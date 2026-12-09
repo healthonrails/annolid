@@ -41,6 +41,13 @@ from annolid.segmentation.body_parts_geometry import (
     compute_masked_geodesic_distances,
     parse_frame_instances_and_seed_parts,
 )
+from annolid.segmentation.body_parts_pipeline import (
+    build_predicted_part_and_keypoint_shapes,
+    clone_temporal_states,
+    plan_bidirectional_sweeps,
+    preserve_and_merge_existing_shapes,
+    strip_atlas_keypoints_from_payload,
+)
 from annolid.segmentation.body_parts_pose import (
     BodyFramePose,
     _compute_geodesic_spine_pair as _compute_geodesic_spine_pair,
@@ -78,14 +85,12 @@ from annolid.utils.annotation_store import (
 )
 from annolid.utils.atomic_io import atomic_write_json
 from annolid.utils.body_part_shapes import (
-    build_body_part_shape_dict,
     extract_body_part_label,
     extract_body_part_parent_instance,
     is_body_part_shape_payload,
     keypoint_axial_polarity,
 )
 from annolid.utils.mask_geometry import tight_mask_bbox
-from annolid.utils.zone_shapes import is_zone_shape_payload
 
 logger = logging.getLogger(__name__)
 
@@ -1836,6 +1841,139 @@ class InstanceBodyPartVideoProcessor:
         with AnnotationStore.write_session(self.results_folder):
             return self._process_video_frames_impl(*args, **kwargs)
 
+    def _resolve_process_frame_bounds(
+        self, frame_paths: Mapping[int, Path], kwargs: Mapping[str, Any]
+    ) -> Tuple[int, int, int]:
+        start_frame = max(0, int(kwargs.get("start_frame", min(frame_paths))))
+        end_arg = kwargs.get("end_frame")
+        if end_arg is None:
+            end_frame = max(frame_paths)
+        elif int(end_arg) < 0:
+            end_frame = (
+                max(0, self.num_frames - 1) if self.num_frames > 0 else max(frame_paths)
+            )
+        else:
+            end_frame = (
+                min(self.num_frames - 1, int(end_arg))
+                if self.num_frames > 0
+                else int(end_arg)
+            )
+        step = max(1, int(kwargs.get("step", 1) or 1))
+        return start_frame, end_frame, step
+
+    def _fit_seed_frames_pass(
+        self,
+        frame_paths: Mapping[int, Path],
+        backbone: Any,
+        stop_event: Any,
+    ) -> Tuple[int, Dict[int, Dict[str, _TemporalInstanceState]], Any, bool]:
+        from annolid.utils.cancellation import torch_cancellable_forward
+
+        seed_frames_fitted = 0
+        seed_snapshots: Dict[int, Dict[str, _TemporalInstanceState]] = {}
+        if self.config.mode not in {"auto", "seeded"}:
+            return seed_frames_fitted, seed_snapshots, backbone, False
+
+        for fnum, fpath in frame_paths.items():
+            if self._should_stop():
+                return seed_frames_fitted, seed_snapshots, backbone, True
+            has_png = fpath.with_suffix(".png").exists()
+            try:
+                payload = load_labelme_json(fpath)
+            except (FileNotFoundError, AnnotationStoreError, ValueError):
+                continue
+            shapes_raw = payload.get("shapes") or []
+            has_explicit_part = any(
+                isinstance(s, Mapping) and is_body_part_shape_payload(s)
+                for s in shapes_raw
+            )
+            if not has_png and not has_explicit_part:
+                continue
+            (
+                p_masks,
+                _p_polys,
+                _p_gids,
+                s_parts,
+                s_kps,
+            ) = parse_frame_instances_and_seed_parts(
+                payload,
+                default_height=self.video_height,
+                default_width=self.video_width,
+                infer_nested_seeds=has_png,
+            )
+            if not p_masks or not s_parts:
+                continue
+            frame_rgb = self.video_loader.load_frame(int(fnum))
+            if backbone is None and self.config.feature_backend in {"dino", "hybrid"}:
+                backbone = getattr(self.segmenter.extractor, "model", None)
+            with torch_cancellable_forward(backbone, stop_event):
+                built = self.segmenter.fit_seed_frame(
+                    frame_rgb,
+                    p_masks,
+                    s_parts,
+                    keypoints_by_instance=s_kps,
+                )
+            if built > 0:
+                seed_frames_fitted += 1
+                seed_snapshots[int(fnum)] = clone_temporal_states(
+                    self.segmenter._temporal_states
+                )
+        return seed_frames_fitted, seed_snapshots, backbone, False
+
+    def _restore_sweep_anchor_state(
+        self,
+        anchor_seed: Optional[int],
+        seed_snapshots: Mapping[int, Mapping[str, _TemporalInstanceState]],
+        polarity_anchor_frame: Optional[int],
+        atlas_anchor_poses: Mapping[str, Any],
+        morph_anchor_headings: Mapping[str, Tuple[float, float]],
+    ) -> None:
+        self.segmenter.reset_temporal_state()
+        if anchor_seed is not None and anchor_seed in seed_snapshots:
+            self.segmenter._temporal_states.update(
+                clone_temporal_states(seed_snapshots[anchor_seed])
+            )
+        elif (
+            anchor_seed is not None
+            and polarity_anchor_frame is not None
+            and anchor_seed == polarity_anchor_frame
+        ):
+            if self.segmenter._atlas_registrar is not None and atlas_anchor_poses:
+                self.segmenter._atlas_registrar._last_pose_by_instance.update(
+                    atlas_anchor_poses
+                )
+            if self.segmenter._morph_predictor is not None and morph_anchor_headings:
+                self.segmenter._morph_predictor._last_heading_by_instance.update(
+                    morph_anchor_headings
+                )
+
+    def _snapshot_polarity_anchor_state(
+        self,
+        fnum: int,
+        polarity_anchor_frame: Optional[int],
+        atlas_anchor_poses: Dict[str, Any],
+        morph_anchor_headings: Dict[str, Tuple[float, float]],
+    ) -> None:
+        if (
+            polarity_anchor_frame is None
+            or int(fnum) != polarity_anchor_frame
+            or atlas_anchor_poses
+            or morph_anchor_headings
+        ):
+            return
+        if self.segmenter._atlas_registrar is not None:
+            from annolid.segmentation.mouse_3d_atlas import Mouse3DPose
+
+            for (
+                k_a,
+                p_a,
+            ) in self.segmenter._atlas_registrar._last_pose_by_instance.items():
+                atlas_anchor_poses[k_a] = Mouse3DPose(**p_a.to_dict())
+        if self.segmenter._morph_predictor is not None:
+            morph_anchor_headings.update(
+                self.segmenter._morph_predictor._last_heading_by_instance
+            )
+
     def _process_video_frames_impl(self, *args: Any, **kwargs: Any) -> str:
         _ = args
         if kwargs.get("stop_event") is not None:
@@ -1852,22 +1990,9 @@ class InstanceBodyPartVideoProcessor:
                 "Track instances first (e.g. with Cutie, SAM2/SAM3, or YOLO), then segment body parts."
             )
 
-        start_frame = max(0, int(kwargs.get("start_frame", min(frame_paths))))
-        end_arg = kwargs.get("end_frame")
-        if end_arg is None:
-            end_frame = max(frame_paths)
-        elif int(end_arg) < 0:
-            end_frame = (
-                max(0, self.num_frames - 1) if self.num_frames > 0 else max(frame_paths)
-            )
-        else:
-            end_frame = (
-                min(self.num_frames - 1, int(end_arg))
-                if self.num_frames > 0
-                else int(end_arg)
-            )
-        step = max(1, int(kwargs.get("step", 1) or 1))
-
+        start_frame, end_frame, step = self._resolve_process_frame_bounds(
+            frame_paths, kwargs
+        )
         stop_event = self._resolve_stop_event()
         from annolid.utils.cancellation import torch_cancellable_forward
 
@@ -1878,63 +2003,11 @@ class InstanceBodyPartVideoProcessor:
         )
 
         # Pass 1: Fit seed frames that contain manual/explicit body-part polygons.
-        seed_frames_fitted = 0
-        seed_snapshots: Dict[int, Dict[str, _TemporalInstanceState]] = {}
-        if self.config.mode in {"auto", "seeded"}:
-            for fnum, fpath in frame_paths.items():
-                if self._should_stop():
-                    return "Body-part segmentation stopped by user."
-                has_png = fpath.with_suffix(".png").exists()
-                try:
-                    payload = load_labelme_json(fpath)
-                except (FileNotFoundError, AnnotationStoreError, ValueError):
-                    continue
-                shapes_raw = payload.get("shapes") or []
-                has_explicit_part = any(
-                    isinstance(s, Mapping) and is_body_part_shape_payload(s)
-                    for s in shapes_raw
-                )
-                if not has_png and not has_explicit_part:
-                    continue
-                (
-                    p_masks,
-                    _p_polys,
-                    _p_gids,
-                    s_parts,
-                    s_kps,
-                ) = parse_frame_instances_and_seed_parts(
-                    payload,
-                    default_height=self.video_height,
-                    default_width=self.video_width,
-                    infer_nested_seeds=has_png,
-                )
-                if not p_masks or not s_parts:
-                    continue
-                frame_rgb = self.video_loader.load_frame(int(fnum))
-                if backbone is None and self.config.feature_backend in {
-                    "dino",
-                    "hybrid",
-                }:
-                    backbone = getattr(self.segmenter.extractor, "model", None)
-                with torch_cancellable_forward(backbone, stop_event):
-                    built = self.segmenter.fit_seed_frame(
-                        frame_rgb,
-                        p_masks,
-                        s_parts,
-                        keypoints_by_instance=s_kps,
-                    )
-                if built > 0:
-                    seed_frames_fitted += 1
-                    seed_snapshots[int(fnum)] = {
-                        k_s: _TemporalInstanceState(
-                            pose=st_s.pose,
-                            part_labels=st_s.part_labels,
-                            work_probs=st_s.work_probs.copy(),
-                            u_grid=st_s.u_grid,
-                            v_grid=st_s.v_grid,
-                        )
-                        for k_s, st_s in self.segmenter._temporal_states.items()
-                    }
+        seed_frames_fitted, seed_snapshots, backbone, stopped = (
+            self._fit_seed_frames_pass(frame_paths, backbone, stop_event)
+        )
+        if stopped:
+            return "Body-part segmentation stopped by user."
 
         # Pass 2: Segment body parts inside tracked instances across target frame range.
         target_frames = [
@@ -1945,9 +2018,6 @@ class InstanceBodyPartVideoProcessor:
         if not target_frames:
             return "No tracked frames matched the requested frame range."
 
-        # Pre-scan Cutie trajectories for 3D atlas / MorphNet modes so forward-in-time
-        # locomotion velocities & the highest-confidence polarity anchor frame drive
-        # bidirectional outward propagation.
         forward_velocities_by_frame: Dict[int, Dict[str, Tuple[float, float]]] = {}
         polarity_anchor_frame: Optional[int] = None
         atlas_anchor_poses: Dict[str, Any] = {}
@@ -1976,31 +2046,9 @@ class InstanceBodyPartVideoProcessor:
             if prescan_stopped:
                 return "Body-part segmentation stopped by user."
 
-        # Bidirectional outward propagation when the earliest seed frame or polarity anchor
-        # frame occurs after start_frame: sweep forward from pivot -> end, then backward!
-        in_range_seeds = sorted(f for f in seed_snapshots if f in set(target_frames))
-        if in_range_seeds and in_range_seeds[0] > target_frames[0]:
-            pivot_seed = in_range_seeds[0]
-            forward_pass = [f for f in target_frames if f >= pivot_seed]
-            backward_pass = [f for f in reversed(target_frames) if f < pivot_seed]
-            ordered_sweeps: List[Tuple[Optional[int], List[int]]] = [
-                (pivot_seed, forward_pass),
-                (pivot_seed, backward_pass),
-            ]
-        elif (
-            polarity_anchor_frame is not None
-            and polarity_anchor_frame > target_frames[0]
-        ):
-            forward_pass = [f for f in target_frames if f >= polarity_anchor_frame]
-            backward_pass = [
-                f for f in reversed(target_frames) if f < polarity_anchor_frame
-            ]
-            ordered_sweeps = [
-                (None, forward_pass),
-                (polarity_anchor_frame, backward_pass),
-            ]
-        else:
-            ordered_sweeps = [(None, target_frames)]
+        ordered_sweeps = plan_bidirectional_sweeps(
+            target_frames, seed_snapshots, polarity_anchor_frame
+        )
 
         self.segmenter.reset_temporal_state()
         frames_processed = 0
@@ -2021,34 +2069,13 @@ class InstanceBodyPartVideoProcessor:
         for anchor_seed, sweep_frames in ordered_sweeps:
             if not sweep_frames:
                 continue
-            self.segmenter.reset_temporal_state()
-            if anchor_seed is not None and anchor_seed in seed_snapshots:
-                for k_s, st_s in seed_snapshots[anchor_seed].items():
-                    self.segmenter._temporal_states[k_s] = _TemporalInstanceState(
-                        pose=st_s.pose,
-                        part_labels=st_s.part_labels,
-                        work_probs=st_s.work_probs.copy(),
-                        u_grid=st_s.u_grid,
-                        v_grid=st_s.v_grid,
-                    )
-            elif (
-                anchor_seed is not None
-                and polarity_anchor_frame is not None
-                and anchor_seed == polarity_anchor_frame
-            ):
-                if self.segmenter._atlas_registrar is not None and atlas_anchor_poses:
-                    for k_a, p_a in atlas_anchor_poses.items():
-                        self.segmenter._atlas_registrar._last_pose_by_instance[k_a] = (
-                            p_a
-                        )
-                if (
-                    self.segmenter._morph_predictor is not None
-                    and morph_anchor_headings
-                ):
-                    for k_m, h_m in morph_anchor_headings.items():
-                        self.segmenter._morph_predictor._last_heading_by_instance[
-                            k_m
-                        ] = h_m
+            self._restore_sweep_anchor_state(
+                anchor_seed,
+                seed_snapshots,
+                polarity_anchor_frame,
+                atlas_anchor_poses,
+                morph_anchor_headings,
+            )
             for fnum in sweep_frames:
                 done_count += 1
                 idx = done_count
@@ -2061,23 +2088,7 @@ class InstanceBodyPartVideoProcessor:
                     continue
 
                 has_png = fpath.with_suffix(".png").exists()
-                parse_payload = payload
-                raw_shapes_for_parse = payload.get("shapes")
-                if isinstance(raw_shapes_for_parse, list) and any(
-                    isinstance(sh, Mapping)
-                    and str(sh.get("description") or "") == "Mouse3DAtlasKeypoint"
-                    for sh in raw_shapes_for_parse
-                ):
-                    parse_payload = dict(payload)
-                    parse_payload["shapes"] = [
-                        sh
-                        for sh in raw_shapes_for_parse
-                        if not (
-                            isinstance(sh, Mapping)
-                            and str(sh.get("description") or "")
-                            == "Mouse3DAtlasKeypoint"
-                        )
-                    ]
+                parse_payload = strip_atlas_keypoints_from_payload(payload)
                 (
                     p_masks,
                     p_polys,
@@ -2116,35 +2127,20 @@ class InstanceBodyPartVideoProcessor:
                 if self._should_stop():
                     return "Body-part segmentation stopped by user."
 
-                # Snapshot anchor-frame 3D pose & MorphNet heading for the backward pass!
-                if (
-                    polarity_anchor_frame is not None
-                    and int(fnum) == polarity_anchor_frame
-                    and not atlas_anchor_poses
-                    and not morph_anchor_headings
-                ):
-                    if self.segmenter._atlas_registrar is not None:
-                        from annolid.segmentation.mouse_3d_atlas import Mouse3DPose
-
-                        for (
-                            k_a,
-                            p_a,
-                        ) in self.segmenter._atlas_registrar._last_pose_by_instance.items():
-                            atlas_anchor_poses[k_a] = Mouse3DPose(**p_a.to_dict())
-                    if self.segmenter._morph_predictor is not None:
-                        morph_anchor_headings.update(
-                            self.segmenter._morph_predictor._last_heading_by_instance
-                        )
+                self._snapshot_polarity_anchor_state(
+                    fnum,
+                    polarity_anchor_frame,
+                    atlas_anchor_poses,
+                    morph_anchor_headings,
+                )
 
                 diag = self.segmenter.last_frame_diagnostics
                 split_sources_set = set(diag.get("split_sources") or ())
                 rec_parents_list = list(diag.get("recovered_parent_instances") or ())
                 resolved_polys = diag.get("resolved_parent_polygons") or {}
                 resolved_gids = diag.get("resolved_group_ids") or {}
-                if split_sources_set:
-                    merged_parent_splits += len(split_sources_set)
-                if rec_parents_list:
-                    recovered_parent_instances += len(rec_parents_list)
+                merged_parent_splits += len(split_sources_set)
+                recovered_parent_instances += len(rec_parents_list)
                 if diag.get("anomalous_area_instances"):
                     anomalous_parent_frames += 1
                 if diag.get("polarity_ambiguous_instances"):
@@ -2160,120 +2156,17 @@ class InstanceBodyPartVideoProcessor:
                         )
                     )
 
-                # Merge predicted body-part shapes while preserving non-body-part shapes & manual seeds!
-                existing_shapes = payload.get("shapes") or []
-                kept_shapes: List[Dict[str, Any]] = []
-                for shape in existing_shapes:
-                    if not isinstance(shape, Mapping):
-                        continue
-                    if is_body_part_shape_payload(shape):
-                        # On manual seed frames, preserve manual seed parts if user drew them;
-                        # on predicted frames, replace body parts cleanly.
-                        if (
-                            has_png
-                            and str(shape.get("description") or "")
-                            != "InstanceBodyPartSeg"
-                        ):
-                            kept_shapes.append(dict(shape))
-                        continue
-                    if (
-                        self.config.emit_estimated_keypoints
-                        and str(shape.get("description") or "")
-                        == "Mouse3DAtlasKeypoint"
-                    ):
-                        continue
-                    # If a shape on a manual frame was auto-inferred as a nested seed part, keep it
-                    # promoted with proper body-part metadata so downstream tools treat it cleanly!
-                    if has_png and s_parts:
-                        raw_lbl = str(shape.get("label") or "").strip()
-                        matched_parent = next(
-                            (
-                                p_name
-                                for p_name, part_dict in s_parts.items()
-                                if raw_lbl in part_dict and raw_lbl != p_name
-                            ),
-                            None,
-                        )
-                        if (
-                            matched_parent is not None
-                            and str(shape.get("shape_type") or "").lower() == "polygon"
-                        ):
-                            promoted = dict(shape)
-                            promoted.update(
-                                build_body_part_shape_dict(
-                                    points=list(shape.get("points") or []),
-                                    parent_instance=matched_parent,
-                                    part_label=raw_lbl,
-                                    group_id=(
-                                        shape.get("group_id")
-                                        if shape.get("group_id") is not None
-                                        else p_gids.get(matched_parent)
-                                    ),
-                                    confidence=1.0,
-                                    mode="manual_seed",
-                                    description=str(
-                                        shape.get("description") or "manual_seed"
-                                    ),
-                                )
-                            )
-                            kept_shapes.append(promoted)
-                            continue
-
-                    shape_copy = dict(shape)
-                    if (
-                        not has_png
-                        and split_sources_set
-                        and not is_zone_shape_payload(shape_copy)
-                        and str(shape_copy.get("shape_type") or "polygon").lower()
-                        == "polygon"
-                    ):
-                        s_inst = str(
-                            shape_copy.get("instance_label")
-                            or shape_copy.get("label")
-                            or ""
-                        ).strip()
-                        matched_split = s_inst if s_inst in split_sources_set else None
-                        if (
-                            matched_split is None
-                            and shape_copy.get("group_id") is not None
-                        ):
-                            s_gid = str(shape_copy.get("group_id")).strip()
-                            matched_split = next(
-                                (
-                                    src
-                                    for src in split_sources_set
-                                    if p_gids.get(src) is not None
-                                    and str(p_gids.get(src)).strip() == s_gid
-                                ),
-                                None,
-                            )
-                        if matched_split is not None and resolved_polys.get(
-                            matched_split
-                        ):
-                            shape_copy["points"] = [
-                                [float(x), float(y)]
-                                for x, y in resolved_polys[matched_split]
-                            ]
-                    kept_shapes.append(shape_copy)
-
-                if not has_png and rec_parents_list:
-                    for rec_lbl in rec_parents_list:
-                        rec_poly = resolved_polys.get(rec_lbl)
-                        if not rec_poly or len(rec_poly) < 3:
-                            continue
-                        kept_shapes.append(
-                            {
-                                "label": rec_lbl,
-                                "instance_label": rec_lbl,
-                                "group_id": resolved_gids.get(rec_lbl),
-                                "shape_type": "polygon",
-                                "points": [[float(x), float(y)] for x, y in rec_poly],
-                                "flags": {"recovered_merged_parent": True},
-                                "description": "RecoveredMergedParent",
-                            }
-                        )
-
-                # Build set of (parent, part) already covered by preserved manual seed shapes on this frame.
+                kept_shapes = preserve_and_merge_existing_shapes(
+                    payload.get("shapes") or [],
+                    has_png=has_png,
+                    emit_estimated_keypoints=bool(self.config.emit_estimated_keypoints),
+                    s_parts=s_parts,
+                    p_gids=p_gids,
+                    split_sources_set=split_sources_set,
+                    rec_parents_list=rec_parents_list,
+                    resolved_polys=resolved_polys,
+                    resolved_gids=resolved_gids,
+                )
                 manual_covered = {
                     (
                         extract_body_part_parent_instance(s),
@@ -2282,104 +2175,39 @@ class InstanceBodyPartVideoProcessor:
                     for s in kept_shapes
                     if is_body_part_shape_payload(s)
                 }
-
-                new_part_shapes: List[Dict[str, Any]] = []
-                for inst_lbl, part_preds in preds_by_inst.items():
-                    if part_preds:
-                        instances_segmented += 1
-                    for part_lbl, pred in part_preds.items():
-                        if (inst_lbl, part_lbl) in manual_covered:
-                            continue
-                        label_override = (
-                            f"{inst_lbl}:{part_lbl}"
-                            if self.config.qualify_label_with_instance
-                            else part_lbl
-                        )
-                        mode_used = self.segmenter._resolve_mode_for_instance(
-                            inst_lbl, kps_by_inst.get(inst_lbl)
-                        )
-                        part_polys = pred.polygons if pred.polygons else (pred.polygon,)
-                        for sub_poly in part_polys:
-                            new_part_shapes.append(
-                                build_body_part_shape_dict(
-                                    points=[[float(x), float(y)] for x, y in sub_poly],
-                                    parent_instance=inst_lbl,
-                                    part_label=part_lbl,
-                                    group_id=pred.group_id,
-                                    label_override=label_override,
-                                    confidence=pred.confidence,
-                                    area_ratio=pred.area_ratio,
-                                    mode=mode_used,
-                                )
+                new_part_shapes, inst_delta, parts_delta, kps_delta = (
+                    build_predicted_part_and_keypoint_shapes(
+                        preds_by_inst,
+                        manual_covered=manual_covered,
+                        kps_by_inst=kps_by_inst,
+                        qualify_label_with_instance=bool(
+                            self.config.qualify_label_with_instance
+                        ),
+                        emit_estimated_keypoints=bool(
+                            self.config.emit_estimated_keypoints
+                        ),
+                        resolve_mode_fn=getattr(
+                            self.segmenter, "_resolve_mode_for_instance", None
+                        ),
+                        last_registration_by_instance=(
+                            getattr(
+                                self.segmenter, "_last_registration_by_instance", None
                             )
-                        parts_emitted += 1
-                        part_counts[part_lbl] += 1
-
-                    reg_res = self.segmenter._last_registration_by_instance.get(
-                        inst_lbl
+                            or {}
+                        ),
+                        part_counts=part_counts,
+                        reg_dice_values=reg_dice_values,
                     )
-                    if reg_res is not None:
-                        reg_dice_values.append(float(reg_res.metrics.dice_final))
-                        if self.config.emit_estimated_keypoints and part_preds:
-                            sample_pred = next(iter(part_preds.values()))
-                            cx0, cy0, cx1, cy1 = sample_pred.crop_bbox
-                            ch_b = max(1, cy1 - cy0)
-                            cw_b = max(1, cx1 - cx0)
-                            wh_b, ww_b = reg_res.work_part_probs.shape[1:]
-                            inv_sx = float(cw_b) / float(max(1, ww_b))
-                            inv_sy = float(ch_b) / float(max(1, wh_b))
-                            kps_emit = dict(reg_res.keypoints_work)
-                            if not kps_emit:
-                                # Fallback: derive canonical 7 mouse keypoints from predicted part masks
-                                from annolid.postprocessing.body_part_to_pose import (
-                                    extract_pose_from_part_masks,
-                                )
-
-                                pm_dict = {
-                                    pl: pr.crop_mask for pl, pr in part_preds.items()
-                                }
-                                derived_kps, _ = extract_pose_from_part_masks(pm_dict)
-                                for kname, kpt in derived_kps.items():
-                                    kps_emit[kname] = (
-                                        float(kpt.x) / max(1e-6, inv_sx),
-                                        float(kpt.y) / max(1e-6, inv_sy),
-                                    )
-                            for kname, (kwx, kwy) in kps_emit.items():
-                                fx = float(cx0) + float(kwx) * inv_sx
-                                fy = float(cy0) + float(kwy) * inv_sy
-                                kp_label = (
-                                    f"{inst_lbl}:{kname}"
-                                    if self.config.qualify_label_with_instance
-                                    else kname
-                                )
-                                new_part_shapes.append(
-                                    {
-                                        "label": kp_label,
-                                        "points": [[round(fx, 2), round(fy, 2)]],
-                                        "group_id": sample_pred.group_id,
-                                        "shape_type": "point",
-                                        "flags": {},
-                                        "visible": True,
-                                        "description": "Mouse3DAtlasKeypoint",
-                                        "display_label": kname,
-                                        "instance_label": inst_lbl,
-                                        "score": round(
-                                            float(reg_res.metrics.confidence), 4
-                                        ),
-                                    }
-                                )
-                                keypoints_emitted += 1
+                )
+                instances_segmented += inst_delta
+                parts_emitted += parts_delta
+                keypoints_emitted += kps_delta
 
                 # Re-anchor temporal state when passing through a subsequent manual seed frame!
                 if fnum in seed_snapshots:
-                    for k_s, st_s in seed_snapshots[fnum].items():
-                        self.segmenter._temporal_states[k_s] = _TemporalInstanceState(
-                            pose=st_s.pose,
-                            part_labels=st_s.part_labels,
-                            work_probs=st_s.work_probs.copy(),
-                            u_grid=st_s.u_grid,
-                            v_grid=st_s.v_grid,
-                        )
+                    self.segmenter._temporal_states.update(
+                        clone_temporal_states(seed_snapshots[fnum])
+                    )
 
                 updated_payload = dict(payload)
                 updated_payload["shapes"] = kept_shapes + new_part_shapes

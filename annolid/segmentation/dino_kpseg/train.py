@@ -5,7 +5,7 @@ import gc
 from pathlib import Path
 import random
 import time
-from typing import Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -134,6 +134,536 @@ from annolid.segmentation.dino_kpseg.tb_logging import (
     log_training_config_and_model,
 )
 from annolid.utils.logger import logger
+
+
+def _prepare_train_batch_tensors(
+    batch: Dict[str, Any], device_str: str
+) -> Tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    Optional[torch.Tensor],
+]:
+    feats = batch["feats"].to(device_str, non_blocking=True)
+    masks = batch["masks"].to(device_str, non_blocking=True)
+    coords = batch.get("coords")
+    coord_mask = batch.get("coord_mask")
+    valid_mask = batch.get("valid_mask")
+    key_padding_mask = batch.get("key_padding_mask")
+
+    if not isinstance(coords, torch.Tensor):
+        coords = torch.zeros(
+            (int(masks.shape[0]), int(masks.shape[1]), 2),
+            dtype=torch.float32,
+            device=device_str,
+        )
+    else:
+        coords = coords.to(device_str, non_blocking=True)
+    if not isinstance(coord_mask, torch.Tensor):
+        coord_mask = torch.zeros(
+            (int(masks.shape[0]), int(masks.shape[1])),
+            dtype=torch.float32,
+            device=device_str,
+        )
+    else:
+        coord_mask = coord_mask.to(device_str, non_blocking=True)
+    if not isinstance(valid_mask, torch.Tensor):
+        valid_mask = torch.ones(
+            (int(masks.shape[0]), 1, int(masks.shape[2]), int(masks.shape[3])),
+            dtype=torch.bool,
+            device=device_str,
+        )
+    else:
+        valid_mask = valid_mask.to(device_str, non_blocking=True)
+    if isinstance(key_padding_mask, torch.Tensor):
+        key_padding_mask = key_padding_mask.to(device_str, non_blocking=True)
+    else:
+        key_padding_mask = None
+    return feats, masks, coords, coord_mask, valid_mask, key_padding_mask
+
+
+def _clip_and_step_optimizer(
+    *,
+    head: torch.nn.Module,
+    opt: torch.optim.Optimizer,
+    ema_head: Optional[torch.nn.Module],
+    ema_decay: float,
+    grad_clip: float,
+    epoch: int,
+    step_label: str,
+) -> Optional[float]:
+    grad_norm_val: Optional[float] = None
+    if float(grad_clip) > 0.0:
+        try:
+            gn = torch.nn.utils.clip_grad_norm_(
+                head.parameters(), max_norm=float(grad_clip)
+            )
+            grad_norm_val = float(gn.detach().cpu().item())
+        except (RuntimeError, TypeError, ValueError):
+            logger.debug(
+                "Failed to clip/record gradient norm at epoch=%d (%s)",
+                int(epoch),
+                step_label,
+                exc_info=True,
+            )
+    opt.step()
+    if ema_head is not None:
+        _ema_update_(ema_head, head, decay=float(ema_decay))
+    opt.zero_grad(set_to_none=True)
+    return grad_norm_val
+
+
+def _sync_epoch_dataset_schedule(
+    *,
+    epoch: int,
+    epochs: int,
+    epoch_sched: Dict[str, Any],
+    prev_aug_enabled: Optional[bool],
+    lr_decay_start_epoch: int,
+    train_ds: Any,
+    val_ds: Any,
+    augment_cfg: DinoKPSEGAugmentConfig,
+    tb_writer: SummaryWriter,
+) -> bool:
+    radius_epoch = float(epoch_sched["radius_epoch"])
+    if bool(epoch_sched["radius_updated"]):
+        train_ds.radius_px = float(radius_epoch)
+        if val_ds is not None:
+            val_ds.radius_px = float(radius_epoch)
+    tb_writer.add_scalar("train/radius_px", float(radius_epoch), epoch)
+    tb_writer.add_scalar(
+        "train/coord_loss_weight", float(epoch_sched["coord_weight_train"]), epoch
+    )
+    tb_writer.add_scalar(
+        "train/aux_loss_scale", float(epoch_sched["aux_scale_train"]), epoch
+    )
+    tb_writer.add_scalar(
+        "train/lr_regularizer_scale",
+        float(epoch_sched["lr_regularizer_scale_train"]),
+        epoch,
+    )
+
+    epoch_aug_enabled = bool(epoch_sched["epoch_aug_enabled"])
+    if prev_aug_enabled is None or bool(prev_aug_enabled) != bool(epoch_aug_enabled):
+        logger.info(
+            "Epoch %d/%d schedule phase: augment=%s lr_decay_started=%s",
+            epoch,
+            int(epochs),
+            "on" if epoch_aug_enabled else "off",
+            "yes" if int(epoch) >= int(lr_decay_start_epoch) else "no",
+        )
+    if bool(train_ds.augment.enabled) != bool(epoch_aug_enabled):
+        train_ds.augment = DinoKPSEGAugmentConfig(
+            enabled=bool(epoch_aug_enabled),
+            hflip_prob=float(augment_cfg.hflip_prob),
+            degrees=float(augment_cfg.degrees),
+            translate=float(augment_cfg.translate),
+            scale=float(augment_cfg.scale),
+            brightness=float(augment_cfg.brightness),
+            contrast=float(augment_cfg.contrast),
+            saturation=float(augment_cfg.saturation),
+            seed=augment_cfg.seed,
+        )
+        if augment_cfg.seed is not None:
+            train_ds.rng = np.random.default_rng(int(augment_cfg.seed) + int(epoch))
+    tb_writer.add_scalar(
+        "train/augment_enabled_epoch",
+        1.0 if bool(epoch_aug_enabled) else 0.0,
+        epoch,
+    )
+    return bool(epoch_aug_enabled)
+
+
+def _run_single_train_epoch(
+    *,
+    epoch: int,
+    epochs: int,
+    head: torch.nn.Module,
+    ema_head: Optional[torch.nn.Module],
+    ema_decay: float,
+    opt: torch.optim.Optimizer,
+    train_loader: Any,
+    device_str: str,
+    freeze_bn_enabled: bool,
+    epoch_sched: Dict[str, Any],
+    accumulate: int,
+    grad_clip: float,
+    patch_size: int,
+    kpt_count: int,
+    bce_type: str,
+    balanced_bce: bool,
+    max_pos_weight: float,
+    focal_alpha: float,
+    focal_gamma: float,
+    dice_loss_weight: float,
+    coord_loss_type: str,
+    inst_loss_weight: float,
+    obj_loss_weight: float,
+    box_loss_weight: float,
+    symmetric_pairs: List[Tuple[int, int]],
+    lr_pairs: List[Tuple[int, int]],
+    orientation_anchor_idx: List[int],
+    lr_pair_margin_px: float,
+    lr_side_loss_margin: float,
+    lr_canonicalize_enabled: bool,
+    log_interval: int,
+    tb_writer: SummaryWriter,
+) -> Dict[str, Any]:
+    train_steps_total = int(len(train_loader))
+    coord_weight_train = float(epoch_sched["coord_weight_train"])
+    aux_scale_train = float(epoch_sched["aux_scale_train"])
+    pair_loss_weight_train = float(epoch_sched["pair_loss_weight_train"])
+    side_loss_weight_train = float(epoch_sched["side_loss_weight_train"])
+
+    head.train()
+    if bool(freeze_bn_enabled):
+        freeze_batchnorm_running_stats(head)
+    if epoch_sched["warmup_lr"] is not None:
+        warm_lr = float(epoch_sched["warmup_lr"])
+        for pg in opt.param_groups:
+            pg["lr"] = float(warm_lr)
+
+    t0 = time.time()
+    train_loss = 0.0
+    train_loss_total = 0.0
+    n_train = 0
+    batch_dice_sum = 0.0
+    batch_dice_count = 0
+    dice_loss_sum = 0.0
+    dice_terms_count = 0
+    coord_loss_sum = 0.0
+    coord_terms_count = 0
+    pair_overlap_sum = 0.0
+    pair_margin_sum = 0.0
+    pair_terms_count = 0
+    side_loss_sum = 0.0
+    side_terms_count = 0
+    lr_canonical_swaps_train = 0
+    grad_norm_sum = 0.0
+    grad_norm_steps = 0
+    oom_train_batches = 0
+    opt.zero_grad(set_to_none=True)
+
+    for batch in train_loader:
+        try:
+            feats, masks, coords, coord_mask, valid_mask, key_padding_mask = (
+                _prepare_train_batch_tensors(batch, device_str)
+            )
+        except RuntimeError as exc:
+            if _is_oom_error(exc):
+                oom_train_batches += 1
+                _clear_device_cache(device_str)
+                opt.zero_grad(set_to_none=True)
+                logger.warning(
+                    "OOM while moving train batch to %s at epoch=%d step=%d; "
+                    "skipping batch (count=%d).",
+                    str(device_str),
+                    int(epoch),
+                    int(n_train + 1),
+                    int(oom_train_batches),
+                )
+                continue
+            raise
+
+        if lr_canonicalize_enabled:
+            masks, coords, coord_mask, n_swaps_batch = (
+                _canonicalize_lr_supervision_tensors(
+                    masks=masks,
+                    coords=coords,
+                    coord_mask=coord_mask,
+                    lr_pairs=lr_pairs,
+                    orientation_anchor_idx=orientation_anchor_idx,
+                    min_side_diff_px=1.0,
+                )
+            )
+            lr_canonical_swaps_train += int(n_swaps_batch)
+
+        try:
+            logits_raw, pred_all = _forward_kpt_logits(
+                head=head,
+                feats=feats,
+                key_padding_mask=key_padding_mask,
+            )
+            loss_outputs = _compute_supervised_losses(
+                logits=logits_raw,
+                pred_all=pred_all,
+                masks=masks,
+                valid_mask=valid_mask,
+                coords=coords,
+                coord_mask=coord_mask,
+                patch_size=int(patch_size),
+                bce_type=str(bce_type),
+                balanced_bce=bool(balanced_bce),
+                max_pos_weight=float(max_pos_weight),
+                focal_alpha=float(focal_alpha),
+                focal_gamma=float(focal_gamma),
+                dice_loss_weight=float(dice_loss_weight),
+                coord_weight=float(coord_weight_train),
+                coord_loss_type=str(coord_loss_type),
+                aux_scale=float(aux_scale_train),
+                inst_loss_weight=float(inst_loss_weight),
+                obj_loss_weight=float(obj_loss_weight),
+                box_loss_weight=float(box_loss_weight),
+            )
+            logits = loss_outputs["logits"]
+            probs = loss_outputs["probs"]
+            loss_base = loss_outputs["loss_base"]
+            loss = loss_outputs["loss_total"]
+            dice_loss = loss_outputs["dice_loss"]
+            coord_loss = loss_outputs["coord_loss"]
+        except RuntimeError as exc:
+            if _is_oom_error(exc):
+                oom_train_batches += 1
+                _clear_device_cache(device_str)
+                opt.zero_grad(set_to_none=True)
+                logger.warning(
+                    "OOM in train forward/loss at epoch=%d step=%d; "
+                    "skipping batch (count=%d).",
+                    int(epoch),
+                    int(n_train + 1),
+                    int(oom_train_batches),
+                )
+                continue
+            raise
+
+        pair_overlap, pair_margin, side_loss = _compute_lr_regularizer_losses(
+            logits=logits,
+            valid_mask=valid_mask,
+            coord_mask=coord_mask,
+            patch_size=int(patch_size),
+            kpt_count=int(kpt_count),
+            symmetric_pairs=symmetric_pairs,
+            pair_loss_weight=float(pair_loss_weight_train),
+            lr_pair_margin_px=float(lr_pair_margin_px),
+            lr_pairs=lr_pairs,
+            orientation_anchor_idx=orientation_anchor_idx,
+            side_loss_weight=float(side_loss_weight_train),
+            lr_side_loss_margin=float(lr_side_loss_margin),
+        )
+        if pair_overlap is not None and pair_margin is not None:
+            loss = loss + float(pair_loss_weight_train) * (pair_overlap + pair_margin)
+        if side_loss is not None:
+            loss = loss + float(side_loss_weight_train) * side_loss
+
+        if not torch.isfinite(loss.detach()).item():
+            logger.warning(
+                "Skipping non-finite loss at epoch=%d step=%d",
+                int(epoch),
+                int(n_train + 1),
+            )
+            opt.zero_grad(set_to_none=True)
+            continue
+        try:
+            (loss / float(accumulate)).backward()
+        except RuntimeError as exc:
+            if _is_oom_error(exc):
+                oom_train_batches += 1
+                _clear_device_cache(device_str)
+                opt.zero_grad(set_to_none=True)
+                logger.warning(
+                    "OOM in train backward at epoch=%d step=%d; "
+                    "skipping batch (count=%d).",
+                    int(epoch),
+                    int(n_train + 1),
+                    int(oom_train_batches),
+                )
+                continue
+            raise
+
+        n_train += 1
+        if (n_train % int(accumulate)) == 0:
+            gn_val = _clip_and_step_optimizer(
+                head=head,
+                opt=opt,
+                ema_head=ema_head,
+                ema_decay=ema_decay,
+                grad_clip=grad_clip,
+                epoch=epoch,
+                step_label=f"step={n_train}",
+            )
+            if gn_val is not None:
+                grad_norm_sum += gn_val
+                grad_norm_steps += 1
+
+        train_loss += float(loss_base.detach().cpu().item())
+        train_loss_total += float(loss.detach().cpu().item())
+        if dice_loss is not None:
+            dice_loss_sum += float(dice_loss.detach().cpu().item())
+            dice_terms_count += 1
+        if coord_loss is not None:
+            coord_loss_sum += float(coord_loss.detach().cpu().item())
+            coord_terms_count += 1
+        if pair_overlap is not None:
+            pair_overlap_sum += float(pair_overlap.detach().cpu().item())
+            pair_margin_sum += (
+                float(pair_margin.detach().cpu().item())
+                if pair_margin is not None
+                else 0.0
+            )
+            pair_terms_count += 1
+        if side_loss is not None:
+            side_loss_sum += float(side_loss.detach().cpu().item())
+            side_terms_count += 1
+
+        if n_train == 1:
+            image_batch = batch.get("image") if isinstance(batch, dict) else None
+            batch_dice_sum += log_train_batch0_qualitative(
+                tb_writer,
+                epoch=int(epoch),
+                logits=logits,
+                probs=probs,
+                masks=masks,
+                image_batch=image_batch,
+            )
+            batch_dice_count += 1
+        if log_interval > 0 and (
+            (n_train % int(log_interval)) == 0 or int(n_train) == int(train_steps_total)
+        ):
+            elapsed_train = max(1e-6, float(time.time() - t0))
+            steps_per_s = float(n_train) / elapsed_train
+            logger.info(
+                "Epoch %d/%d - train step %d/%d (%.1f%%) "
+                "base_loss=%.6f total_loss=%.6f speed=%.2f steps/s",
+                epoch,
+                epochs,
+                n_train,
+                train_steps_total,
+                (100.0 * float(n_train) / max(1.0, float(train_steps_total))),
+                (train_loss / max(1, n_train)),
+                (train_loss_total / max(1, n_train)),
+                steps_per_s,
+            )
+
+    if int(n_train) % int(accumulate) != 0:
+        gn_val = _clip_and_step_optimizer(
+            head=head,
+            opt=opt,
+            ema_head=ema_head,
+            ema_decay=ema_decay,
+            grad_clip=grad_clip,
+            epoch=epoch,
+            step_label="leftover",
+        )
+        if gn_val is not None:
+            grad_norm_sum += gn_val
+            grad_norm_steps += 1
+
+    if int(n_train) <= 0:
+        raise RuntimeError(
+            "No train batches completed in this epoch. "
+            "This often indicates OOM or malformed samples; "
+            "try reducing --batch, --short-side, or --workers."
+        )
+    train_loss /= max(1, n_train)
+    train_loss_total /= max(1, n_train)
+    tb_writer.add_scalar("train/oom_batches_skipped", float(oom_train_batches), epoch)
+    tb_writer.add_scalar(
+        "train/lr_canonical_swaps", float(lr_canonical_swaps_train), epoch
+    )
+    if grad_norm_steps:
+        tb_writer.add_scalar(
+            "train/grad_norm", grad_norm_sum / max(1, grad_norm_steps), epoch
+        )
+    try:
+        tb_writer.add_scalar(
+            "train/lr", float(opt.param_groups[0].get("lr", 0.0)), epoch
+        )
+    except (IndexError, KeyError, RuntimeError, TypeError, ValueError):
+        logger.debug(
+            "Failed to log train/lr scalar at epoch=%d",
+            int(epoch),
+            exc_info=True,
+        )
+    return {
+        "t0": t0,
+        "train_loss": train_loss,
+        "train_loss_total": train_loss_total,
+        "batch_dice_sum": batch_dice_sum,
+        "batch_dice_count": batch_dice_count,
+        "dice_loss_sum": dice_loss_sum,
+        "dice_terms_count": dice_terms_count,
+        "coord_loss_sum": coord_loss_sum,
+        "coord_terms_count": coord_terms_count,
+        "pair_overlap_sum": pair_overlap_sum,
+        "pair_margin_sum": pair_margin_sum,
+        "pair_terms_count": pair_terms_count,
+        "side_loss_sum": side_loss_sum,
+        "side_terms_count": side_terms_count,
+    }
+
+
+def _log_epoch_train_loss_scalars(
+    tb_writer: SummaryWriter, *, epoch: int, train_metrics: Dict[str, Any]
+) -> None:
+    tb_writer.add_scalar("loss/train_base", float(train_metrics["train_loss"]), epoch)
+    tb_writer.add_scalar("loss/train", float(train_metrics["train_loss_total"]), epoch)
+    if train_metrics["dice_terms_count"]:
+        tb_writer.add_scalar(
+            "loss/dice",
+            float(train_metrics["dice_loss_sum"])
+            / max(1, int(train_metrics["dice_terms_count"])),
+            epoch,
+        )
+    if train_metrics["coord_terms_count"]:
+        tb_writer.add_scalar(
+            "loss/coord",
+            float(train_metrics["coord_loss_sum"])
+            / max(1, int(train_metrics["coord_terms_count"])),
+            epoch,
+        )
+    if train_metrics["pair_terms_count"]:
+        denom = max(1, int(train_metrics["pair_terms_count"]))
+        tb_writer.add_scalar(
+            "loss/pair_overlap", float(train_metrics["pair_overlap_sum"]) / denom, epoch
+        )
+        tb_writer.add_scalar(
+            "loss/pair_margin", float(train_metrics["pair_margin_sum"]) / denom, epoch
+        )
+    if train_metrics["side_terms_count"]:
+        tb_writer.add_scalar(
+            "loss/lr_side",
+            float(train_metrics["side_loss_sum"])
+            / max(1, int(train_metrics["side_terms_count"])),
+            epoch,
+        )
+
+
+def _advance_scheduler_and_cleanup_mps(
+    *,
+    scheduler: Any,
+    epoch: int,
+    lr_decay_start_epoch: int,
+    device_str: str,
+) -> None:
+    if scheduler is not None and int(epoch) >= int(lr_decay_start_epoch):
+        try:
+            scheduler.step()
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            logger.debug(
+                "Failed to step LR scheduler at epoch=%d",
+                int(epoch),
+                exc_info=True,
+            )
+    if device_str == "mps":
+        try:
+            torch.mps.synchronize()
+            torch.mps.empty_cache()
+        except (AttributeError, RuntimeError):
+            logger.debug(
+                "Failed to clear MPS cache after epoch=%d",
+                int(epoch),
+                exc_info=True,
+            )
+        try:
+            gc.collect()
+        except (OSError, RuntimeError):
+            logger.debug(
+                "gc.collect() failed after MPS epoch=%d",
+                int(epoch),
+                exc_info=True,
+            )
 
 
 def train(
@@ -872,7 +1402,6 @@ def train(
             prev_aug_enabled: Optional[bool] = None
 
             for epoch in range(1, int(epochs) + 1):
-                train_steps_total = int(len(train_loader))
                 epoch_sched = compute_epoch_schedule_state(
                     epoch=int(epoch),
                     epochs=int(epochs),
@@ -892,395 +1421,56 @@ def train(
                     base_lr=float(base_lr),
                     warmup_epochs=int(warmup_epochs),
                 )
-                radius_epoch = float(epoch_sched["radius_epoch"])
-                if bool(epoch_sched["radius_updated"]):
-                    train_ds.radius_px = float(radius_epoch)
-                    if val_ds is not None:
-                        val_ds.radius_px = float(radius_epoch)
-                tb_writer.add_scalar("train/radius_px", float(radius_epoch), epoch)
-
-                coord_weight_train = float(epoch_sched["coord_weight_train"])
-                tb_writer.add_scalar(
-                    "train/coord_loss_weight", float(coord_weight_train), epoch
+                prev_aug_enabled = _sync_epoch_dataset_schedule(
+                    epoch=int(epoch),
+                    epochs=int(epochs),
+                    epoch_sched=epoch_sched,
+                    prev_aug_enabled=prev_aug_enabled,
+                    lr_decay_start_epoch=int(lr_decay_start_epoch),
+                    train_ds=train_ds,
+                    val_ds=val_ds,
+                    augment_cfg=augment_cfg,
+                    tb_writer=tb_writer,
                 )
-                aux_scale_train = float(epoch_sched["aux_scale_train"])
-                tb_writer.add_scalar(
-                    "train/aux_loss_scale", float(aux_scale_train), epoch
+                train_metrics = _run_single_train_epoch(
+                    epoch=int(epoch),
+                    epochs=int(epochs),
+                    head=head,
+                    ema_head=ema_head,
+                    ema_decay=float(ema_decay),
+                    opt=opt,
+                    train_loader=train_loader,
+                    device_str=device_str,
+                    freeze_bn_enabled=bool(freeze_bn_enabled),
+                    epoch_sched=epoch_sched,
+                    accumulate=int(accumulate),
+                    grad_clip=float(grad_clip),
+                    patch_size=int(patch_size),
+                    kpt_count=int(kpt_count),
+                    bce_type=str(bce_type),
+                    balanced_bce=bool(balanced_bce),
+                    max_pos_weight=float(max_pos_weight),
+                    focal_alpha=float(focal_alpha),
+                    focal_gamma=float(focal_gamma),
+                    dice_loss_weight=float(dice_loss_weight),
+                    coord_loss_type=str(coord_loss_type),
+                    inst_loss_weight=float(inst_loss_weight),
+                    obj_loss_weight=float(obj_loss_weight),
+                    box_loss_weight=float(box_loss_weight),
+                    symmetric_pairs=symmetric_pairs,
+                    lr_pairs=lr_pairs,
+                    orientation_anchor_idx=orientation_anchor_idx,
+                    lr_pair_margin_px=float(lr_pair_margin_px),
+                    lr_side_loss_margin=float(lr_side_loss_margin),
+                    lr_canonicalize_enabled=bool(lr_canonicalize_enabled),
+                    log_interval=int(log_interval),
+                    tb_writer=tb_writer,
                 )
-                lr_regularizer_scale_train = float(
-                    epoch_sched["lr_regularizer_scale_train"]
-                )
-                pair_loss_weight_train = float(epoch_sched["pair_loss_weight_train"])
-                side_loss_weight_train = float(epoch_sched["side_loss_weight_train"])
-                tb_writer.add_scalar(
-                    "train/lr_regularizer_scale",
-                    float(lr_regularizer_scale_train),
-                    epoch,
-                )
-
-                epoch_aug_enabled = bool(epoch_sched["epoch_aug_enabled"])
-                if prev_aug_enabled is None or bool(prev_aug_enabled) != bool(
-                    epoch_aug_enabled
-                ):
-                    logger.info(
-                        "Epoch %d/%d schedule phase: augment=%s lr_decay_started=%s",
-                        epoch,
-                        int(epochs),
-                        "on" if epoch_aug_enabled else "off",
-                        "yes" if int(epoch) >= int(lr_decay_start_epoch) else "no",
-                    )
-                prev_aug_enabled = bool(epoch_aug_enabled)
-                if bool(train_ds.augment.enabled) != bool(epoch_aug_enabled):
-                    train_ds.augment = DinoKPSEGAugmentConfig(
-                        enabled=bool(epoch_aug_enabled),
-                        hflip_prob=float(augment_cfg.hflip_prob),
-                        degrees=float(augment_cfg.degrees),
-                        translate=float(augment_cfg.translate),
-                        scale=float(augment_cfg.scale),
-                        brightness=float(augment_cfg.brightness),
-                        contrast=float(augment_cfg.contrast),
-                        saturation=float(augment_cfg.saturation),
-                        seed=augment_cfg.seed,
-                    )
-                    if augment_cfg.seed is not None:
-                        train_ds.rng = np.random.default_rng(
-                            int(augment_cfg.seed) + int(epoch)
-                        )
-                tb_writer.add_scalar(
-                    "train/augment_enabled_epoch",
-                    1.0 if bool(epoch_aug_enabled) else 0.0,
-                    epoch,
-                )
-
-                head.train()
-                if bool(freeze_bn_enabled):
-                    freeze_batchnorm_running_stats(head)
-                if epoch_sched["warmup_lr"] is not None:
-                    warm_lr = float(epoch_sched["warmup_lr"])
-                    for pg in opt.param_groups:
-                        pg["lr"] = float(warm_lr)
-
-                t0 = time.time()
-                train_loss = 0.0
-                train_loss_total = 0.0
-                n_train = 0
-                batch_dice_sum = 0.0
-                batch_dice_count = 0
-                dice_loss_sum = 0.0
-                dice_terms_count = 0
-                coord_loss_sum = 0.0
-                coord_terms_count = 0
-                pair_overlap_sum = 0.0
-                pair_margin_sum = 0.0
-                pair_terms_count = 0
-                side_loss_sum = 0.0
-                side_terms_count = 0
-                lr_canonical_swaps_train = 0
-                grad_norm_sum = 0.0
-                grad_norm_steps = 0
-                oom_train_batches = 0
-                opt.zero_grad(set_to_none=True)
-
-                for batch in train_loader:
-                    try:
-                        feats = batch["feats"].to(device_str, non_blocking=True)
-                        masks = batch["masks"].to(device_str, non_blocking=True)
-                    except RuntimeError as exc:
-                        if _is_oom_error(exc):
-                            oom_train_batches += 1
-                            _clear_device_cache(device_str)
-                            opt.zero_grad(set_to_none=True)
-                            logger.warning(
-                                "OOM while moving train batch to %s at epoch=%d step=%d; "
-                                "skipping batch (count=%d).",
-                                str(device_str),
-                                int(epoch),
-                                int(n_train + 1),
-                                int(oom_train_batches),
-                            )
-                            continue
-                        raise
-
-                    coords = batch.get("coords")
-                    coord_mask = batch.get("coord_mask")
-                    valid_mask = batch.get("valid_mask")
-                    key_padding_mask = batch.get("key_padding_mask")
-                    if not isinstance(coords, torch.Tensor):
-                        coords = torch.zeros(
-                            (int(masks.shape[0]), int(masks.shape[1]), 2),
-                            dtype=torch.float32,
-                            device=device_str,
-                        )
-                    else:
-                        coords = coords.to(device_str, non_blocking=True)
-                    if not isinstance(coord_mask, torch.Tensor):
-                        coord_mask = torch.zeros(
-                            (int(masks.shape[0]), int(masks.shape[1])),
-                            dtype=torch.float32,
-                            device=device_str,
-                        )
-                    else:
-                        coord_mask = coord_mask.to(device_str, non_blocking=True)
-                    if not isinstance(valid_mask, torch.Tensor):
-                        valid_mask = torch.ones(
-                            (
-                                int(masks.shape[0]),
-                                1,
-                                int(masks.shape[2]),
-                                int(masks.shape[3]),
-                            ),
-                            dtype=torch.bool,
-                            device=device_str,
-                        )
-                    else:
-                        valid_mask = valid_mask.to(device_str, non_blocking=True)
-                    if isinstance(key_padding_mask, torch.Tensor):
-                        key_padding_mask = key_padding_mask.to(
-                            device_str, non_blocking=True
-                        )
-                    else:
-                        key_padding_mask = None
-
-                    if lr_canonicalize_enabled:
-                        (
-                            masks,
-                            coords,
-                            coord_mask,
-                            n_swaps_batch,
-                        ) = _canonicalize_lr_supervision_tensors(
-                            masks=masks,
-                            coords=coords,
-                            coord_mask=coord_mask,
-                            lr_pairs=lr_pairs,
-                            orientation_anchor_idx=orientation_anchor_idx,
-                            min_side_diff_px=1.0,
-                        )
-                        lr_canonical_swaps_train += int(n_swaps_batch)
-
-                    try:
-                        logits_raw, pred_all = _forward_kpt_logits(
-                            head=head,
-                            feats=feats,
-                            key_padding_mask=key_padding_mask,
-                        )
-                        loss_outputs = _compute_supervised_losses(
-                            logits=logits_raw,
-                            pred_all=pred_all,
-                            masks=masks,
-                            valid_mask=valid_mask,
-                            coords=coords,
-                            coord_mask=coord_mask,
-                            patch_size=int(patch_size),
-                            bce_type=str(bce_type),
-                            balanced_bce=bool(balanced_bce),
-                            max_pos_weight=float(max_pos_weight),
-                            focal_alpha=float(focal_alpha),
-                            focal_gamma=float(focal_gamma),
-                            dice_loss_weight=float(dice_loss_weight),
-                            coord_weight=float(coord_weight_train),
-                            coord_loss_type=str(coord_loss_type),
-                            aux_scale=float(aux_scale_train),
-                            inst_loss_weight=float(inst_loss_weight),
-                            obj_loss_weight=float(obj_loss_weight),
-                            box_loss_weight=float(box_loss_weight),
-                        )
-                        logits = loss_outputs["logits"]
-                        probs = loss_outputs["probs"]
-                        loss_base = loss_outputs["loss_base"]
-                        loss = loss_outputs["loss_total"]
-                        dice_loss = loss_outputs["dice_loss"]
-                        coord_loss = loss_outputs["coord_loss"]
-                    except RuntimeError as exc:
-                        if _is_oom_error(exc):
-                            oom_train_batches += 1
-                            _clear_device_cache(device_str)
-                            opt.zero_grad(set_to_none=True)
-                            logger.warning(
-                                "OOM in train forward/loss at epoch=%d step=%d; "
-                                "skipping batch (count=%d).",
-                                int(epoch),
-                                int(n_train + 1),
-                                int(oom_train_batches),
-                            )
-                            continue
-                        raise
-
-                    pair_overlap, pair_margin, side_loss = (
-                        _compute_lr_regularizer_losses(
-                            logits=logits,
-                            valid_mask=valid_mask,
-                            coord_mask=coord_mask,
-                            patch_size=int(patch_size),
-                            kpt_count=int(kpt_count),
-                            symmetric_pairs=symmetric_pairs,
-                            pair_loss_weight=float(pair_loss_weight_train),
-                            lr_pair_margin_px=float(lr_pair_margin_px),
-                            lr_pairs=lr_pairs,
-                            orientation_anchor_idx=orientation_anchor_idx,
-                            side_loss_weight=float(side_loss_weight_train),
-                            lr_side_loss_margin=float(lr_side_loss_margin),
-                        )
-                    )
-                    if pair_overlap is not None and pair_margin is not None:
-                        loss = loss + float(pair_loss_weight_train) * (
-                            pair_overlap + pair_margin
-                        )
-                    if side_loss is not None:
-                        loss = loss + float(side_loss_weight_train) * side_loss
-
-                    if not torch.isfinite(loss.detach()).item():
-                        logger.warning(
-                            "Skipping non-finite loss at epoch=%d step=%d",
-                            int(epoch),
-                            int(n_train + 1),
-                        )
-                        opt.zero_grad(set_to_none=True)
-                        continue
-                    try:
-                        (loss / float(accumulate)).backward()
-                    except RuntimeError as exc:
-                        if _is_oom_error(exc):
-                            oom_train_batches += 1
-                            _clear_device_cache(device_str)
-                            opt.zero_grad(set_to_none=True)
-                            logger.warning(
-                                "OOM in train backward at epoch=%d step=%d; "
-                                "skipping batch (count=%d).",
-                                int(epoch),
-                                int(n_train + 1),
-                                int(oom_train_batches),
-                            )
-                            continue
-                        raise
-
-                    n_train += 1
-                    if (n_train % int(accumulate)) == 0:
-                        if float(grad_clip) > 0.0:
-                            try:
-                                gn = torch.nn.utils.clip_grad_norm_(
-                                    head.parameters(), max_norm=float(grad_clip)
-                                )
-                                grad_norm_sum += float(gn.detach().cpu().item())
-                                grad_norm_steps += 1
-                            except (RuntimeError, TypeError, ValueError):
-                                logger.debug(
-                                    "Failed to clip/record gradient norm at epoch=%d step=%d",
-                                    int(epoch),
-                                    int(n_train),
-                                    exc_info=True,
-                                )
-                        opt.step()
-                        if ema_head is not None:
-                            _ema_update_(ema_head, head, decay=float(ema_decay))
-                        opt.zero_grad(set_to_none=True)
-
-                    train_loss += float(loss_base.detach().cpu().item())
-                    train_loss_total += float(loss.detach().cpu().item())
-                    if dice_loss is not None:
-                        dice_loss_sum += float(dice_loss.detach().cpu().item())
-                        dice_terms_count += 1
-                    if coord_loss is not None:
-                        coord_loss_sum += float(coord_loss.detach().cpu().item())
-                        coord_terms_count += 1
-                    if pair_overlap is not None:
-                        pair_overlap_sum += float(pair_overlap.detach().cpu().item())
-                        pair_margin_sum += (
-                            float(pair_margin.detach().cpu().item())
-                            if pair_margin is not None
-                            else 0.0
-                        )
-                        pair_terms_count += 1
-                    if side_loss is not None:
-                        side_loss_sum += float(side_loss.detach().cpu().item())
-                        side_terms_count += 1
-
-                    if n_train == 1:
-                        image_batch = (
-                            batch.get("image") if isinstance(batch, dict) else None
-                        )
-                        batch_dice_sum += log_train_batch0_qualitative(
-                            tb_writer,
-                            epoch=int(epoch),
-                            logits=logits,
-                            probs=probs,
-                            masks=masks,
-                            image_batch=image_batch,
-                        )
-                        batch_dice_count += 1
-                    if log_interval > 0 and (
-                        (n_train % int(log_interval)) == 0
-                        or int(n_train) == int(train_steps_total)
-                    ):
-                        elapsed_train = max(1e-6, float(time.time() - t0))
-                        steps_per_s = float(n_train) / elapsed_train
-                        logger.info(
-                            "Epoch %d/%d - train step %d/%d (%.1f%%) "
-                            "base_loss=%.6f total_loss=%.6f speed=%.2f steps/s",
-                            epoch,
-                            epochs,
-                            n_train,
-                            train_steps_total,
-                            (
-                                100.0
-                                * float(n_train)
-                                / max(1.0, float(train_steps_total))
-                            ),
-                            (train_loss / max(1, n_train)),
-                            (train_loss_total / max(1, n_train)),
-                            steps_per_s,
-                        )
-
-                if int(n_train) % int(accumulate) != 0:
-                    if float(grad_clip) > 0.0:
-                        try:
-                            gn = torch.nn.utils.clip_grad_norm_(
-                                head.parameters(), max_norm=float(grad_clip)
-                            )
-                            grad_norm_sum += float(gn.detach().cpu().item())
-                            grad_norm_steps += 1
-                        except (RuntimeError, TypeError, ValueError):
-                            logger.debug(
-                                "Failed to clip/record leftover gradient norm at epoch=%d",
-                                int(epoch),
-                                exc_info=True,
-                            )
-                    opt.step()
-                    if ema_head is not None:
-                        _ema_update_(ema_head, head, decay=float(ema_decay))
-                    opt.zero_grad(set_to_none=True)
-
-                if int(n_train) <= 0:
-                    raise RuntimeError(
-                        "No train batches completed in this epoch. "
-                        "This often indicates OOM or malformed samples; "
-                        "try reducing --batch, --short-side, or --workers."
-                    )
-                train_loss /= max(1, n_train)
-                train_loss_total /= max(1, n_train)
-                tb_writer.add_scalar(
-                    "train/oom_batches_skipped", float(oom_train_batches), epoch
-                )
-                tb_writer.add_scalar(
-                    "train/lr_canonical_swaps",
-                    float(lr_canonical_swaps_train),
-                    epoch,
-                )
-                if grad_norm_steps:
-                    tb_writer.add_scalar(
-                        "train/grad_norm",
-                        grad_norm_sum / max(1, grad_norm_steps),
-                        epoch,
-                    )
-                try:
-                    tb_writer.add_scalar(
-                        "train/lr", float(opt.param_groups[0].get("lr", 0.0)), epoch
-                    )
-                except (IndexError, KeyError, RuntimeError, TypeError, ValueError):
-                    logger.debug(
-                        "Failed to log train/lr scalar at epoch=%d",
-                        int(epoch),
-                        exc_info=True,
-                    )
+                t0 = float(train_metrics["t0"])
+                train_loss = float(train_metrics["train_loss"])
+                train_loss_total = float(train_metrics["train_loss_total"])
+                batch_dice_sum = float(train_metrics["batch_dice_sum"])
+                batch_dice_count = int(train_metrics["batch_dice_count"])
 
                 val_result: Optional[ValidationResult] = None
                 if val_loader is not None:
@@ -1357,37 +1547,9 @@ def train(
                 writer.writerow(row)
                 fh.flush()
 
-                tb_writer.add_scalar("loss/train_base", train_loss, epoch)
-                tb_writer.add_scalar("loss/train", train_loss_total, epoch)
-                if dice_terms_count:
-                    tb_writer.add_scalar(
-                        "loss/dice",
-                        dice_loss_sum / max(1, dice_terms_count),
-                        epoch,
-                    )
-                if coord_terms_count:
-                    tb_writer.add_scalar(
-                        "loss/coord",
-                        coord_loss_sum / max(1, coord_terms_count),
-                        epoch,
-                    )
-                if pair_terms_count:
-                    tb_writer.add_scalar(
-                        "loss/pair_overlap",
-                        pair_overlap_sum / max(1, pair_terms_count),
-                        epoch,
-                    )
-                    tb_writer.add_scalar(
-                        "loss/pair_margin",
-                        pair_margin_sum / max(1, pair_terms_count),
-                        epoch,
-                    )
-                if side_terms_count:
-                    tb_writer.add_scalar(
-                        "loss/lr_side",
-                        side_loss_sum / max(1, side_terms_count),
-                        epoch,
-                    )
+                _log_epoch_train_loss_scalars(
+                    tb_writer, epoch=int(epoch), train_metrics=train_metrics
+                )
                 if val_result is not None and val_result.val_loss is not None:
                     log_epoch_val_metrics_and_overlays(
                         tb_writer,
@@ -1473,35 +1635,12 @@ def train(
                     elapsed,
                 )
                 tb_writer.flush()
-                if scheduler is not None and int(epoch) >= int(lr_decay_start_epoch):
-                    try:
-                        scheduler.step()
-                    except (AttributeError, RuntimeError, TypeError, ValueError):
-                        logger.debug(
-                            "Failed to step LR scheduler at epoch=%d",
-                            int(epoch),
-                            exc_info=True,
-                        )
-
-                # Best-effort: keep MPS memory stable on long runs.
-                if device_str == "mps":
-                    try:
-                        torch.mps.synchronize()
-                        torch.mps.empty_cache()
-                    except (AttributeError, RuntimeError):
-                        logger.debug(
-                            "Failed to clear MPS cache after epoch=%d",
-                            int(epoch),
-                            exc_info=True,
-                        )
-                    try:
-                        gc.collect()
-                    except (OSError, RuntimeError):
-                        logger.debug(
-                            "gc.collect() failed after MPS epoch=%d",
-                            int(epoch),
-                            exc_info=True,
-                        )
+                _advance_scheduler_and_cleanup_mps(
+                    scheduler=scheduler,
+                    epoch=int(epoch),
+                    lr_decay_start_epoch=int(lr_decay_start_epoch),
+                    device_str=device_str,
+                )
 
         # Persist a "YOLO-like" loss curve image in TensorBoard (no matplotlib).
         curve = _draw_loss_curve_image(csv_path)

@@ -601,6 +601,654 @@ def _md_table(headers: Sequence[str], rows: Sequence[Sequence[Any]]) -> str:
     return "\n".join([head, sep, *body]) + "\n"
 
 
+def _resolve_report_output_dir(
+    resolved_source: Path,
+    annotation_dir: Optional[Path],
+    output_dir: Optional[Path | str],
+    stem: str,
+) -> Path:
+    if output_dir is not None:
+        out_dir = Path(output_dir).expanduser().resolve()
+    elif resolved_source.is_dir() and annotation_dir is None:
+        out_dir = resolved_source / "analysis_report"
+    else:
+        parent_dir = (
+            annotation_dir.parent
+            if annotation_dir is not None and resolved_source == annotation_dir
+            else resolved_source.parent
+        )
+        out_dir = parent_dir / f"{stem}_analysis_report"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    return out_dir
+
+
+def _run_track_qc_and_gap_sections(
+    tracking_input: Optional[Path],
+    gap_input: Optional[Path],
+    *,
+    schema_path: Optional[Path | str],
+    pose_schema_path: Optional[Path | str],
+    fps: Optional[float],
+    section_notes: List[str],
+) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    track_qc_dict: Optional[Dict[str, Any]] = None
+    if tracking_input is not None:
+        try:
+            tqc = run_track_qc(
+                tracking_input,
+                schema_path=schema_path,
+                pose_schema_path=pose_schema_path,
+                fps=fps,
+                top_k_review=20,
+            )
+            track_qc_dict = tqc.to_dict()
+        except (FileNotFoundError, ValueError, OSError, TrackQCComputationError) as exc:
+            section_notes.append(f"Track QC skipped: {exc}")
+
+    gap_summary_dict: Optional[Dict[str, Any]] = None
+    if gap_input is not None:
+        try:
+            from annolid.postprocessing.tracking_reports import summarize_tracking_gaps
+
+            gap_summary_dict = summarize_tracking_gaps(gap_input, fps=fps)
+        except Exception as exc:
+            section_notes.append(f"Gap analysis skipped: {exc}")
+    return track_qc_dict, gap_summary_dict
+
+
+def _run_kinematics_section(
+    tracking_input: Optional[Path],
+    *,
+    fps: Optional[float],
+    px_per_cm: Optional[float],
+    calibration_path: Optional[Path | str],
+    active_zone: Optional[Path],
+    timestamps_csv: Optional[Path | str],
+    out_dir: Path,
+    include_plots: bool,
+    section_notes: List[str],
+) -> Tuple[Optional[Dict[str, Any]], Dict[str, Optional[str]]]:
+    kinematics_dict: Optional[Dict[str, Any]] = None
+    kinematics_plots: Dict[str, Optional[str]] = {}
+    if tracking_input is None:
+        return kinematics_dict, kinematics_plots
+
+    try:
+        from annolid.postprocessing.kinematics_stats import (
+            CalibrationError,
+            KinematicsComputationError,
+            PlanarCalibration,
+            write_kinematics_report_bundle,
+        )
+    except ModuleNotFoundError as exc:
+        section_notes.append(f"Kinematics skipped: {exc}")
+        return kinematics_dict, kinematics_plots
+
+    resolved_calibration: Any = calibration_path
+    try:
+        if (
+            resolved_calibration is None
+            and px_per_cm is None
+            and active_zone is not None
+            and active_zone.is_file()
+        ):
+            try:
+                resolved_calibration = PlanarCalibration.load(active_zone)
+            except (CalibrationError, OSError, ValueError):
+                resolved_calibration = None
+
+        kin_report = run_kinematics_analysis(
+            tracking_input,
+            fps=fps,
+            px_per_cm=px_per_cm,
+            calibration=resolved_calibration,
+            timestamps=timestamps_csv,
+        )
+        kin_artifacts = write_kinematics_report_bundle(
+            kin_report,
+            out_dir / "kinematics",
+            include_plots=bool(include_plots),
+        )
+        kinematics_dict = kin_report.to_dict()
+        kinematics_dict["artifacts"] = kin_artifacts
+        if include_plots:
+            for plot_key in ("trajectory_plot", "activity_budget_plot"):
+                p_str = kin_artifacts.get(plot_key)
+                if p_str:
+                    kinematics_plots[plot_key] = _encode_plot_data_uri(Path(p_str))
+    except (
+        FileNotFoundError,
+        ValueError,
+        OSError,
+        KinematicsComputationError,
+    ) as exc:
+        section_notes.append(f"Kinematics skipped: {exc}")
+    return kinematics_dict, kinematics_plots
+
+
+def _run_zone_and_body_part_sections(
+    *,
+    active_zone: Optional[Path],
+    video_path: Optional[Path],
+    tracking_csv: Optional[Path],
+    annotation_dir: Optional[Path],
+    stem: str,
+    out_dir: Path,
+    fps: Optional[float],
+    kinematics_dict: Optional[Dict[str, Any]],
+    section_notes: List[str],
+) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    zone_dict: Optional[Dict[str, Any]] = None
+    if active_zone is not None and (
+        tracking_csv is not None or annotation_dir is not None
+    ):
+        try:
+            from annolid.services.zone_analytics import run_zone_analysis
+
+            pseudo_video = (
+                video_path
+                if video_path is not None
+                else (
+                    tracking_csv.parent / f"{stem}.mp4"
+                    if tracking_csv is not None
+                    else annotation_dir.parent / f"{stem}.mp4"  # type: ignore[union-attr]
+                )
+            )
+            z_bundle = run_zone_analysis(
+                pseudo_video,
+                zone_file=active_zone,
+                mode="assay_summary",
+                output_dir=out_dir / "zones",
+            )
+            zone_dict = z_bundle.to_dict()
+        except Exception as exc:
+            section_notes.append(f"Zone analysis skipped: {exc}")
+
+    body_part_dict: Optional[Dict[str, Any]] = None
+    if annotation_dir is not None and annotation_dir.is_dir():
+        try:
+            bp_report = run_standalone_body_part_ethogram(
+                annotation_dir,
+                fps=(
+                    float(fps)
+                    if fps and fps > 0
+                    else float((kinematics_dict or {}).get("fps") or 30.0)
+                ),
+            )
+            bp_summary = bp_report.to_summary_dict()
+            if (
+                int(bp_summary.get("frames_analyzed", 0) or 0) > 0
+                and not bp_report.kinematics_df.empty
+            ):
+                from annolid.postprocessing.body_part_ethogram import (
+                    export_body_part_ethogram_csvs,
+                )
+
+                bp_prefix = out_dir / "body_part_ethogram" / stem
+                bp_prefix.parent.mkdir(parents=True, exist_ok=True)
+                bp_paths = export_body_part_ethogram_csvs(bp_report, bp_prefix)
+                body_part_dict = {
+                    **bp_summary,
+                    "summary": {
+                        "frames_analyzed": bp_summary.get("frames_analyzed", 0),
+                        "instances": ", ".join(bp_summary.get("instances") or []),
+                        "total_contact_bouts": bp_summary.get("total_bouts", 0),
+                        "uncertain_frames": len(bp_report.uncertain_frames),
+                    },
+                    "artifacts": {k: str(v) for k, v in bp_paths.items()},
+                }
+        except Exception as exc:
+            section_notes.append(f"Body-part ethogram skipped: {exc}")
+    return zone_dict, body_part_dict
+
+
+def _run_behavior_sections(
+    *,
+    active_events: Optional[Path],
+    out_dir: Path,
+    project_schema: Optional[ProjectSchema],
+    schema_path: Optional[Path | str],
+    session_duration_s: Optional[float],
+    excl_beh_list: Optional[List[str]],
+    include_modifiers: bool,
+    behavior_bin_size: Optional[float],
+    lat_ref_list: Optional[List[str]],
+    lat_tgt_list: Optional[List[str]],
+    latency_edge: str,
+    latency_max_s: Optional[float],
+    transition_permutations: int,
+    section_notes: List[str],
+) -> Dict[str, Any]:
+    result: Dict[str, Any] = {
+        "behavior_dict": None,
+        "behavior_qc_dict": None,
+        "ethogram_intervals": [],
+        "tb_summary_objs": [],
+        "tb_binned_objs": [],
+        "coocc_objs": [],
+        "latency_objs": [],
+        "obs_transitions": (),
+        "obs_trans_sig": (),
+        "ev_rows_parsed": [],
+    }
+    if active_events is None or not active_events.is_file():
+        return result
+
+    try:
+        ev_rows_parsed = _read_event_rows(active_events)
+        ethogram_intervals, ev_warnings = extract_behavior_intervals(ev_rows_parsed)
+        tb_summary_objs = summarize_intervals(
+            ethogram_intervals,
+            session_duration=session_duration_s,
+            exclude_behaviors=excl_beh_list,
+            include_modifiers=bool(include_modifiers),
+        )
+        tb_binned_objs: List[Any] = []
+        if behavior_bin_size is not None and float(behavior_bin_size) > 0.0:
+            tb_binned_objs = compute_binned_time_budget(
+                ethogram_intervals,
+                float(behavior_bin_size),
+                include_modifiers=bool(include_modifiers),
+            )
+        cat_summary = (
+            summarize_by_category(tb_summary_objs, project_schema)
+            if project_schema is not None
+            else []
+        )
+        coocc_objs = compute_behavior_cooccurrence(ethogram_intervals)
+        latency_objs: List[Any] = []
+        if lat_ref_list:
+            latency_objs = compute_behavior_latency(
+                ethogram_intervals,
+                lat_ref_list,
+                target_behaviors=lat_tgt_list,
+                reference_edge=latency_edge,
+                max_latency_s=latency_max_s,
+            )
+            if not latency_objs:
+                latency_objs = compute_behavior_latency(
+                    ethogram_intervals,
+                    lat_ref_list,
+                    target_behaviors=lat_tgt_list,
+                    reference_edge=latency_edge,
+                    max_latency_s=latency_max_s,
+                    within_subject=False,
+                )
+        obs_transitions = compute_observation_transitions(ethogram_intervals)
+        obs_trans_sig: Tuple[Any, ...] = ()
+        if obs_transitions and int(transition_permutations) > 0:
+            obs_trans_sig = compute_observation_transition_permutations(
+                ethogram_intervals,
+                n_permutations=int(transition_permutations),
+            )
+
+        tb_csv = out_dir / "behavior_time_budget.csv"
+        write_time_budget_csv(tb_summary_objs, tb_csv, schema=project_schema)
+        beh_artifacts: Dict[str, str] = {"time_budget_csv": str(tb_csv)}
+        if coocc_objs:
+            co_csv = out_dir / "behavior_cooccurrence.csv"
+            write_cooccurrence_csv(coocc_objs, co_csv)
+            beh_artifacts["cooccurrence_csv"] = str(co_csv)
+        if latency_objs:
+            lat_csv = out_dir / "behavior_latency.csv"
+            write_latency_csv(latency_objs, lat_csv)
+            beh_artifacts["latency_csv"] = str(lat_csv)
+        if obs_transitions:
+            tr_csv = out_dir / "behavior_transitions.csv"
+            write_transition_matrix_csv(obs_transitions, tr_csv)
+            beh_artifacts["transitions_csv"] = str(tr_csv)
+        if obs_trans_sig:
+            sig_csv = out_dir / "behavior_transition_significance.csv"
+            write_transition_significance_csv(obs_trans_sig, sig_csv)
+            beh_artifacts["transition_significance_csv"] = str(sig_csv)
+
+        behavior_dict = {
+            "events_csv": str(active_events),
+            "time_budget_csv": str(tb_csv),
+            "artifacts": beh_artifacts,
+            "interval_count": len(ethogram_intervals),
+            "session_duration_s": session_duration_s,
+            "include_modifiers": bool(include_modifiers),
+            "exclude_behaviors": excl_beh_list or [],
+            "warnings": list(ev_warnings),
+            "rows": [
+                {
+                    "subject": r.subject,
+                    "behavior": r.behavior,
+                    "modifiers": list(r.modifiers),
+                    "occurrences": int(r.occurrences),
+                    "total_duration": round(float(r.total_duration), 4),
+                    "mean_duration": round(float(r.mean_duration), 4),
+                    "std_duration": round(float(r.std_duration), 4),
+                    "median_duration": round(float(r.median_duration), 4),
+                    "min_duration": round(float(r.min_duration), 4),
+                    "max_duration": round(float(r.max_duration), 4),
+                    "rate_per_min": round(float(r.rate_per_min), 4),
+                    "latency_to_first": round(float(r.latency_to_first), 4),
+                    "percent_of_session": round(float(r.percent_of_session), 4),
+                }
+                for r in tb_summary_objs
+            ],
+            "category_summary": [
+                {
+                    "category": name,
+                    "total_duration": round(float(tot), 4),
+                    "occurrences": int(occ),
+                }
+                for name, tot, occ in cat_summary
+            ],
+            "cooccurrence": [
+                {
+                    "subject_a": c.subject_a,
+                    "behavior_a": c.behavior_a,
+                    "subject_b": c.subject_b,
+                    "behavior_b": c.behavior_b,
+                    "overlap_bouts": int(c.overlap_bouts),
+                    "overlap_duration": round(float(c.overlap_duration), 4),
+                    "pct_of_a": round(float(c.pct_of_a), 2),
+                    "pct_of_b": round(float(c.pct_of_b), 2),
+                    "jaccard_index": round(float(c.jaccard_index), 4),
+                }
+                for c in coocc_objs
+            ],
+            "latency": [
+                {
+                    "subject": lr.subject,
+                    "reference_behavior": lr.reference_behavior,
+                    "target_behavior": lr.target_behavior,
+                    "reference_count": int(lr.reference_count),
+                    "paired_count": int(lr.paired_count),
+                    "censored_count": int(lr.censored_count),
+                    "first_latency": (
+                        round(float(lr.first_latency), 4)
+                        if lr.first_latency is not None
+                        else None
+                    ),
+                    "mean_latency": (
+                        round(float(lr.mean_latency), 4)
+                        if lr.mean_latency is not None
+                        else None
+                    ),
+                    "median_latency": (
+                        round(float(lr.median_latency), 4)
+                        if lr.median_latency is not None
+                        else None
+                    ),
+                }
+                for lr in latency_objs
+            ],
+            "transitions": [e.to_dict() for e in obs_transitions],
+            "transition_significance": [s.to_dict() for s in obs_trans_sig],
+        }
+        result.update(
+            {
+                "behavior_dict": behavior_dict,
+                "ethogram_intervals": ethogram_intervals,
+                "tb_summary_objs": tb_summary_objs,
+                "tb_binned_objs": tb_binned_objs,
+                "coocc_objs": coocc_objs,
+                "latency_objs": latency_objs,
+                "obs_transitions": obs_transitions,
+                "obs_trans_sig": obs_trans_sig,
+                "ev_rows_parsed": ev_rows_parsed,
+            }
+        )
+    except Exception as exc:
+        section_notes.append(f"Behavior time budget skipped: {exc}")
+
+    try:
+        bqc = run_behavior_qc(active_events, schema_path=schema_path)
+        result["behavior_qc_dict"] = bqc.to_dict()
+    except Exception as exc:
+        section_notes.append(f"Behavior QC skipped: {exc}")
+    return result
+
+
+def _run_tracking_stats_section(
+    resolved_source: Path,
+    stem: str,
+    out_dir: Path,
+    section_notes: List[str],
+) -> Optional[Dict[str, Any]]:
+    stats_scan_root = (
+        resolved_source if resolved_source.is_dir() else resolved_source.parent
+    )
+    discovered_stats = discover_tracking_stats_files(stats_scan_root)
+    if not resolved_source.is_dir():
+        discovered_stats = [
+            p for p in discovered_stats if p.name == f"{stem}_tracking_stats.json"
+        ]
+    if not discovered_stats:
+        return None
+    try:
+        import pandas as pd
+
+        ts_artifacts = run_tracking_stats(
+            stats_scan_root,
+            output_dir=out_dir / "tracking_stats",
+            include_plots=False,
+        )
+        ov_df = pd.read_csv(ts_artifacts.overview_csv)
+        if not resolved_source.is_dir() and "video_id" in ov_df.columns:
+            ov_df = ov_df[ov_df["video_id"].astype(str) == stem]
+        unresolved_total = (
+            int(ov_df["bad_shape_events_unresolved"].sum())
+            if not ov_df.empty and "bad_shape_events_unresolved" in ov_df.columns
+            else 0
+        )
+        manual_total = (
+            int(ov_df["manual_frames"].sum())
+            if not ov_df.empty and "manual_frames" in ov_df.columns
+            else 0
+        )
+        abnormal_total = (
+            int(ov_df["abnormal_segment_events"].sum())
+            if not ov_df.empty and "abnormal_segment_events" in ov_df.columns
+            else 0
+        )
+        return {
+            "videos_count": int(len(ov_df)),
+            "manual_frames": manual_total,
+            "abnormal_segment_events": abnormal_total,
+            "unresolved_bad_shapes": unresolved_total,
+            "overview_csv": str(ts_artifacts.overview_csv),
+            "rows": ov_df.to_dict(orient="records") if not ov_df.empty else [],
+        }
+    except Exception as exc:
+        section_notes.append(f"Tracking stats telemetry skipped: {exc}")
+        return None
+
+
+def _collect_report_provenance_extras(
+    *,
+    blinding_manifest: Optional[Path | str],
+    social_hierarchy_report: Optional[Any],
+    usv_coupling_report: Optional[Any],
+    bidirectional_summary: Optional[Mapping[str, Any]],
+    model_checkpoint_paths: Optional[Sequence[Path | str]],
+    irr_summary: Optional[Mapping[str, Any]],
+    section_notes: List[str],
+) -> Dict[str, Any]:
+    blinding_summary: Optional[Dict[str, Any]] = None
+    if blinding_manifest is not None and str(blinding_manifest).strip() != "":
+        try:
+            from annolid.services.blinding import summarize_blinding_status
+
+            blinding_summary = summarize_blinding_status(blinding_manifest)
+        except Exception as exc:
+            section_notes.append(f"Blinding manifest audit skipped: {exc}")
+
+    social_hierarchy_dict: Optional[Dict[str, Any]] = None
+    svg_elo = ""
+    svg_dom_net = ""
+    if social_hierarchy_report is not None:
+        if hasattr(social_hierarchy_report, "to_dict"):
+            social_hierarchy_dict = social_hierarchy_report.to_dict()
+            from annolid.behavior.social_hierarchy import (
+                render_dominance_network_svg,
+                render_elo_trajectories_svg,
+            )
+
+            svg_elo = render_elo_trajectories_svg(social_hierarchy_report)
+            svg_dom_net = render_dominance_network_svg(social_hierarchy_report)
+        elif isinstance(social_hierarchy_report, Mapping):
+            social_hierarchy_dict = dict(social_hierarchy_report)
+
+    usv_coupling_dict: Optional[Dict[str, Any]] = None
+    svg_usv = ""
+    if usv_coupling_report is not None:
+        if hasattr(usv_coupling_report, "to_dict"):
+            usv_coupling_dict = usv_coupling_report.to_dict()
+            from annolid.behavior.usv_coupling import render_usv_coupling_svg
+
+            svg_usv = render_usv_coupling_svg(usv_coupling_report)
+        elif isinstance(usv_coupling_report, Mapping):
+            usv_coupling_dict = dict(usv_coupling_report)
+
+    ckpt_hashes: Dict[str, str] = {}
+    if model_checkpoint_paths:
+        import hashlib
+
+        for raw_cp in model_checkpoint_paths:
+            cp = Path(raw_cp).expanduser().resolve()
+            if cp.is_file():
+                h = hashlib.sha256()
+                with cp.open("rb") as fh:
+                    for chunk in iter(lambda: fh.read(65536), b""):
+                        h.update(chunk)
+                ckpt_hashes[cp.name] = h.hexdigest()
+
+    return {
+        "blinding_summary": blinding_summary,
+        "social_hierarchy_dict": social_hierarchy_dict,
+        "svg_elo": svg_elo,
+        "svg_dom_net": svg_dom_net,
+        "usv_coupling_dict": usv_coupling_dict,
+        "svg_usv": svg_usv,
+        "bidir_dict": (
+            dict(bidirectional_summary)
+            if isinstance(bidirectional_summary, Mapping)
+            else None
+        ),
+        "ckpt_hashes": ckpt_hashes,
+        "irr_dict": dict(irr_summary) if isinstance(irr_summary, Mapping) else None,
+    }
+
+
+def _render_and_write_unified_report_outputs(
+    *,
+    payload: Dict[str, Any],
+    out_dir: Path,
+    tracking_csv: Optional[Path],
+    kinematics_dict: Optional[Dict[str, Any]],
+    zone_dict: Optional[Dict[str, Any]],
+    behavior_dict: Optional[Dict[str, Any]],
+    project_schema: Optional[ProjectSchema],
+    session_duration_s: Optional[float],
+    excl_beh_list: Optional[List[str]],
+    behavior_data: Mapping[str, Any],
+    provenance_extras: Mapping[str, Any],
+    kinematics_plots: Dict[str, Optional[str]],
+    export_xlsx: bool,
+) -> UnifiedReportArtifacts:
+    json_path = out_dir / "analysis_report.json"
+    md_path = out_dir / "analysis_report.md"
+    html_path = out_dir / "analysis_report.html"
+
+    atomic_write_json(json_path, payload, indent=2, ensure_ascii=False)
+    md_text = _compose_markdown_report(payload)
+    atomic_write_text(md_path, md_text, encoding="utf-8")
+
+    ethogram_intervals = behavior_data["ethogram_intervals"]
+    tb_summary_objs = behavior_data["tb_summary_objs"]
+    tb_binned_objs = behavior_data["tb_binned_objs"]
+    latency_objs = behavior_data["latency_objs"]
+    coocc_objs = behavior_data["coocc_objs"]
+    obs_transitions = behavior_data["obs_transitions"]
+    obs_trans_sig = behavior_data["obs_trans_sig"]
+    ev_rows_parsed = behavior_data["ev_rows_parsed"]
+
+    svg_traj = _render_svg_trajectory_preview(tracking_csv)
+    svg_activity = _render_svg_activity_bars(
+        (kinematics_dict or {}).get("instances") or []
+    )
+    svg_zones = _render_svg_zone_occupancy(
+        (zone_dict or {}).get("zone_labels") or [],
+        (zone_dict or {}).get("summary_rows") or [],
+    )
+    svg_raster = (
+        render_ethogram_svg(
+            ethogram_intervals,
+            schema=project_schema,
+            end_time=session_duration_s,
+            exclude_behaviors=excl_beh_list,
+            title="Behavioral Ethogram (State & Point Events)",
+            width=920,
+        )
+        if ethogram_intervals
+        else ""
+    )
+    svg_time_budget = (
+        render_time_budget_svg(
+            tb_summary_objs,
+            schema=project_schema,
+            title="Behavior Time Budget (Duration & Occurrences)",
+            width=920,
+        )
+        if tb_summary_objs
+        else ""
+    )
+    svg_transitions = (
+        render_transitions_svg(
+            obs_transitions,
+            significance_rows=obs_trans_sig or None,
+            title="Behavioral Transition Diagram",
+        )
+        if obs_transitions
+        else ""
+    )
+    xlsx_path: Optional[Path] = None
+    if export_xlsx and (tb_summary_objs or ev_rows_parsed):
+        xlsx_path = out_dir / "analysis_workbook.xlsx"
+        write_behavior_excel_workbook(
+            xlsx_path,
+            time_budget_rows=tb_summary_objs or None,
+            binned_rows=tb_binned_objs or None,
+            latency_rows=latency_objs or None,
+            cooccurrence_rows=coocc_objs or None,
+            transition_edges=obs_transitions or None,
+            transition_significance=obs_trans_sig or None,
+            events_rows=ev_rows_parsed or None,
+        )
+        if behavior_dict is not None:
+            behavior_dict.setdefault("artifacts", {})["xlsx_workbook"] = str(xlsx_path)
+            atomic_write_json(json_path, payload, indent=2, ensure_ascii=False)
+
+    html_text = _compose_html_report(
+        payload,
+        svg_trajectory=svg_traj,
+        svg_activity=svg_activity,
+        svg_zones=svg_zones,
+        svg_raster=svg_raster,
+        svg_time_budget=svg_time_budget,
+        svg_transitions=svg_transitions,
+        svg_elo=provenance_extras["svg_elo"],
+        svg_dominance_network=provenance_extras["svg_dom_net"],
+        svg_usv=provenance_extras["svg_usv"],
+        kinematics_plots=kinematics_plots,
+    )
+    atomic_write_text(html_path, html_text, encoding="utf-8")
+
+    return UnifiedReportArtifacts(
+        output_dir=out_dir,
+        html_path=html_path,
+        markdown_path=md_path,
+        json_path=json_path,
+        payload=payload,
+        xlsx_path=xlsx_path,
+    )
+
+
 def build_unified_analysis_report(
     source_path: Path | str,
     *,
@@ -674,185 +1322,46 @@ def build_unified_analysis_report(
             stem = stem[: -len(suf)]
             break
 
-    if output_dir is not None:
-        out_dir = Path(output_dir).expanduser().resolve()
-    elif resolved_source.is_dir() and annotation_dir is None:
-        out_dir = resolved_source / "analysis_report"
-    else:
-        parent_dir = (
-            annotation_dir.parent
-            if annotation_dir is not None and resolved_source == annotation_dir
-            else resolved_source.parent
-        )
-        out_dir = parent_dir / f"{stem}_analysis_report"
-    out_dir.mkdir(parents=True, exist_ok=True)
-
+    out_dir = _resolve_report_output_dir(
+        resolved_source, annotation_dir, output_dir, stem
+    )
     report_title = title or f"Annolid Scientific Analysis Report — {stem}"
     section_notes: List[str] = []
 
     tracking_input: Optional[Path] = tracking_csv or annotation_dir
     gap_input: Optional[Path] = video_path or tracking_csv or annotation_dir
 
-    # 1. Track QC & Gap Summary
-    track_qc_dict: Optional[Dict[str, Any]] = None
-    if tracking_input is not None:
-        try:
-            tqc = run_track_qc(
-                tracking_input,
-                schema_path=schema_path,
-                pose_schema_path=pose_schema_path,
-                fps=fps,
-                top_k_review=20,
-            )
-            track_qc_dict = tqc.to_dict()
-        except (FileNotFoundError, ValueError, OSError, TrackQCComputationError) as exc:
-            section_notes.append(f"Track QC skipped: {exc}")
+    track_qc_dict, gap_summary_dict = _run_track_qc_and_gap_sections(
+        tracking_input,
+        gap_input,
+        schema_path=schema_path,
+        pose_schema_path=pose_schema_path,
+        fps=fps,
+        section_notes=section_notes,
+    )
+    kinematics_dict, kinematics_plots = _run_kinematics_section(
+        tracking_input,
+        fps=fps,
+        px_per_cm=px_per_cm,
+        calibration_path=calibration_path,
+        active_zone=active_zone,
+        timestamps_csv=timestamps_csv,
+        out_dir=out_dir,
+        include_plots=include_plots,
+        section_notes=section_notes,
+    )
+    zone_dict, body_part_dict = _run_zone_and_body_part_sections(
+        active_zone=active_zone,
+        video_path=video_path,
+        tracking_csv=tracking_csv,
+        annotation_dir=annotation_dir,
+        stem=stem,
+        out_dir=out_dir,
+        fps=fps,
+        kinematics_dict=kinematics_dict,
+        section_notes=section_notes,
+    )
 
-    gap_summary_dict: Optional[Dict[str, Any]] = None
-    if gap_input is not None:
-        try:
-            from annolid.postprocessing.tracking_reports import summarize_tracking_gaps
-
-            gap_summary_dict = summarize_tracking_gaps(gap_input, fps=fps)
-        except Exception as exc:
-            section_notes.append(f"Gap analysis skipped: {exc}")
-
-    # 2. Calibrated Kinematics & Freezing
-    kinematics_dict: Optional[Dict[str, Any]] = None
-    kinematics_plots: Dict[str, Optional[str]] = {}
-    resolved_calibration: Any = calibration_path
-    if tracking_input is not None:
-        try:
-            from annolid.postprocessing.kinematics_stats import (
-                CalibrationError,
-                KinematicsComputationError,
-                PlanarCalibration,
-                write_kinematics_report_bundle,
-            )
-        except ModuleNotFoundError as exc:
-            section_notes.append(f"Kinematics skipped: {exc}")
-        else:
-            try:
-                if (
-                    resolved_calibration is None
-                    and px_per_cm is None
-                    and active_zone is not None
-                    and active_zone.is_file()
-                ):
-                    try:
-                        resolved_calibration = PlanarCalibration.load(active_zone)
-                    except (CalibrationError, OSError, ValueError):
-                        resolved_calibration = None
-
-                kin_report = run_kinematics_analysis(
-                    tracking_input,
-                    fps=fps,
-                    px_per_cm=px_per_cm,
-                    calibration=resolved_calibration,
-                    timestamps=timestamps_csv,
-                )
-                kin_artifacts = write_kinematics_report_bundle(
-                    kin_report,
-                    out_dir / "kinematics",
-                    include_plots=bool(include_plots),
-                )
-                kinematics_dict = kin_report.to_dict()
-                kinematics_dict["artifacts"] = kin_artifacts
-                if include_plots:
-                    for plot_key in ("trajectory_plot", "activity_budget_plot"):
-                        p_str = kin_artifacts.get(plot_key)
-                        if p_str:
-                            kinematics_plots[plot_key] = _encode_plot_data_uri(
-                                Path(p_str)
-                            )
-            except (
-                FileNotFoundError,
-                ValueError,
-                OSError,
-                KinematicsComputationError,
-            ) as exc:
-                section_notes.append(f"Kinematics skipped: {exc}")
-
-    # 3. Spatial Zone & Social Analysis
-    zone_dict: Optional[Dict[str, Any]] = None
-    zone_video_target = video_path or tracking_csv
-    if active_zone is not None and (
-        tracking_csv is not None or annotation_dir is not None
-    ):
-        try:
-            from annolid.services.zone_analytics import run_zone_analysis
-
-            # TrackingResultsAnalyzer resolves companion CSVs by video stem
-            pseudo_video = (
-                video_path
-                if video_path is not None
-                else (
-                    tracking_csv.parent / f"{stem}.mp4"
-                    if tracking_csv is not None
-                    else annotation_dir.parent / f"{stem}.mp4"  # type: ignore[union-attr]
-                )
-            )
-            z_bundle = run_zone_analysis(
-                pseudo_video,
-                zone_file=active_zone,
-                mode="assay_summary",
-                output_dir=out_dir / "zones",
-            )
-            zone_dict = z_bundle.to_dict()
-        except Exception as exc:
-            section_notes.append(f"Zone analysis skipped: {exc}")
-    elif zone_video_target is not None and active_zone is None:
-        # Still check if >=2 animals exist for social proximity summary? Kinematics already covers pairwise distance.
-        pass
-
-    # 4. Body-Part Ethogram
-    body_part_dict: Optional[Dict[str, Any]] = None
-    if annotation_dir is not None and annotation_dir.is_dir():
-        try:
-            bp_report = run_standalone_body_part_ethogram(
-                annotation_dir,
-                fps=(
-                    float(fps)
-                    if fps and fps > 0
-                    else float((kinematics_dict or {}).get("fps") or 30.0)
-                ),
-            )
-            bp_summary = bp_report.to_summary_dict()
-            if (
-                int(bp_summary.get("frames_analyzed", 0) or 0) > 0
-                and not bp_report.kinematics_df.empty
-            ):
-                from annolid.postprocessing.body_part_ethogram import (
-                    export_body_part_ethogram_csvs,
-                )
-
-                bp_prefix = out_dir / "body_part_ethogram" / stem
-                bp_prefix.parent.mkdir(parents=True, exist_ok=True)
-                bp_paths = export_body_part_ethogram_csvs(bp_report, bp_prefix)
-                body_part_dict = {
-                    **bp_summary,
-                    "summary": {
-                        "frames_analyzed": bp_summary.get("frames_analyzed", 0),
-                        "instances": ", ".join(bp_summary.get("instances") or []),
-                        "total_contact_bouts": bp_summary.get("total_bouts", 0),
-                        "uncertain_frames": len(bp_report.uncertain_frames),
-                    },
-                    "artifacts": {k: str(v) for k, v in bp_paths.items()},
-                }
-        except Exception as exc:
-            section_notes.append(f"Body-part ethogram skipped: {exc}")
-
-    # 5. Behavior Time Budget, Transitions, Co-occurrence, Latency & Ethogram QC
-    behavior_dict: Optional[Dict[str, Any]] = None
-    behavior_qc_dict: Optional[Dict[str, Any]] = None
-    ethogram_intervals: List[Any] = []
-    tb_summary_objs: List[Any] = []
-    tb_binned_objs: List[Any] = []
-    coocc_objs: List[Any] = []
-    latency_objs: List[Any] = []
-    obs_transitions: Tuple[Any, ...] = ()
-    obs_trans_sig: Tuple[Any, ...] = ()
-    ev_rows_parsed: List[Any] = []
     excl_beh_list = (
         [str(x).strip() for x in exclude_behaviors if str(x).strip()]
         if exclude_behaviors
@@ -868,213 +1377,33 @@ def build_unified_analysis_report(
         if latency_targets
         else None
     )
-    session_duration_s: Optional[float] = None
-    if kinematics_dict and kinematics_dict.get("duration_s"):
-        session_duration_s = float(kinematics_dict["duration_s"])
-
-    if active_events is not None and active_events.is_file():
-        try:
-            ev_rows_parsed = _read_event_rows(active_events)
-            ethogram_intervals, ev_warnings = extract_behavior_intervals(ev_rows_parsed)
-            tb_summary_objs = summarize_intervals(
-                ethogram_intervals,
-                session_duration=session_duration_s,
-                exclude_behaviors=excl_beh_list,
-                include_modifiers=bool(include_modifiers),
-            )
-            if behavior_bin_size is not None and float(behavior_bin_size) > 0.0:
-                tb_binned_objs = compute_binned_time_budget(
-                    ethogram_intervals,
-                    float(behavior_bin_size),
-                    include_modifiers=bool(include_modifiers),
-                )
-            cat_summary = (
-                summarize_by_category(tb_summary_objs, project_schema)
-                if project_schema is not None
-                else []
-            )
-            coocc_objs = compute_behavior_cooccurrence(ethogram_intervals)
-            if lat_ref_list:
-                latency_objs = compute_behavior_latency(
-                    ethogram_intervals,
-                    lat_ref_list,
-                    target_behaviors=lat_tgt_list,
-                    reference_edge=latency_edge,
-                    max_latency_s=latency_max_s,
-                )
-                if not latency_objs:
-                    latency_objs = compute_behavior_latency(
-                        ethogram_intervals,
-                        lat_ref_list,
-                        target_behaviors=lat_tgt_list,
-                        reference_edge=latency_edge,
-                        max_latency_s=latency_max_s,
-                        within_subject=False,
-                    )
-            obs_transitions = compute_observation_transitions(ethogram_intervals)
-            if obs_transitions and int(transition_permutations) > 0:
-                obs_trans_sig = compute_observation_transition_permutations(
-                    ethogram_intervals,
-                    n_permutations=int(transition_permutations),
-                )
-
-            tb_csv = out_dir / "behavior_time_budget.csv"
-            write_time_budget_csv(tb_summary_objs, tb_csv, schema=project_schema)
-            beh_artifacts: Dict[str, str] = {"time_budget_csv": str(tb_csv)}
-            if coocc_objs:
-                co_csv = out_dir / "behavior_cooccurrence.csv"
-                write_cooccurrence_csv(coocc_objs, co_csv)
-                beh_artifacts["cooccurrence_csv"] = str(co_csv)
-            if latency_objs:
-                lat_csv = out_dir / "behavior_latency.csv"
-                write_latency_csv(latency_objs, lat_csv)
-                beh_artifacts["latency_csv"] = str(lat_csv)
-            if obs_transitions:
-                tr_csv = out_dir / "behavior_transitions.csv"
-                write_transition_matrix_csv(obs_transitions, tr_csv)
-                beh_artifacts["transitions_csv"] = str(tr_csv)
-            if obs_trans_sig:
-                sig_csv = out_dir / "behavior_transition_significance.csv"
-                write_transition_significance_csv(obs_trans_sig, sig_csv)
-                beh_artifacts["transition_significance_csv"] = str(sig_csv)
-
-            behavior_dict = {
-                "events_csv": str(active_events),
-                "time_budget_csv": str(tb_csv),
-                "artifacts": beh_artifacts,
-                "interval_count": len(ethogram_intervals),
-                "session_duration_s": session_duration_s,
-                "include_modifiers": bool(include_modifiers),
-                "exclude_behaviors": excl_beh_list or [],
-                "warnings": list(ev_warnings),
-                "rows": [
-                    {
-                        "subject": r.subject,
-                        "behavior": r.behavior,
-                        "modifiers": list(r.modifiers),
-                        "occurrences": int(r.occurrences),
-                        "total_duration": round(float(r.total_duration), 4),
-                        "mean_duration": round(float(r.mean_duration), 4),
-                        "std_duration": round(float(r.std_duration), 4),
-                        "median_duration": round(float(r.median_duration), 4),
-                        "min_duration": round(float(r.min_duration), 4),
-                        "max_duration": round(float(r.max_duration), 4),
-                        "rate_per_min": round(float(r.rate_per_min), 4),
-                        "latency_to_first": round(float(r.latency_to_first), 4),
-                        "percent_of_session": round(float(r.percent_of_session), 4),
-                    }
-                    for r in tb_summary_objs
-                ],
-                "category_summary": [
-                    {
-                        "category": name,
-                        "total_duration": round(float(tot), 4),
-                        "occurrences": int(occ),
-                    }
-                    for name, tot, occ in cat_summary
-                ],
-                "cooccurrence": [
-                    {
-                        "subject_a": c.subject_a,
-                        "behavior_a": c.behavior_a,
-                        "subject_b": c.subject_b,
-                        "behavior_b": c.behavior_b,
-                        "overlap_bouts": int(c.overlap_bouts),
-                        "overlap_duration": round(float(c.overlap_duration), 4),
-                        "pct_of_a": round(float(c.pct_of_a), 2),
-                        "pct_of_b": round(float(c.pct_of_b), 2),
-                        "jaccard_index": round(float(c.jaccard_index), 4),
-                    }
-                    for c in coocc_objs
-                ],
-                "latency": [
-                    {
-                        "subject": lr.subject,
-                        "reference_behavior": lr.reference_behavior,
-                        "target_behavior": lr.target_behavior,
-                        "reference_count": int(lr.reference_count),
-                        "paired_count": int(lr.paired_count),
-                        "censored_count": int(lr.censored_count),
-                        "first_latency": (
-                            round(float(lr.first_latency), 4)
-                            if lr.first_latency is not None
-                            else None
-                        ),
-                        "mean_latency": (
-                            round(float(lr.mean_latency), 4)
-                            if lr.mean_latency is not None
-                            else None
-                        ),
-                        "median_latency": (
-                            round(float(lr.median_latency), 4)
-                            if lr.median_latency is not None
-                            else None
-                        ),
-                    }
-                    for lr in latency_objs
-                ],
-                "transitions": [e.to_dict() for e in obs_transitions],
-                "transition_significance": [s.to_dict() for s in obs_trans_sig],
-            }
-        except Exception as exc:
-            section_notes.append(f"Behavior time budget skipped: {exc}")
-
-        try:
-            bqc = run_behavior_qc(active_events, schema_path=schema_path)
-            behavior_qc_dict = bqc.to_dict()
-        except Exception as exc:
-            section_notes.append(f"Behavior QC skipped: {exc}")
-
-    # 6. Multi-Video / Recording Tracking Stats Telemetry (*_tracking_stats.json)
-    tracking_stats_dict: Optional[Dict[str, Any]] = None
-    stats_scan_root = (
-        resolved_source if resolved_source.is_dir() else resolved_source.parent
+    session_duration_s: Optional[float] = (
+        float(kinematics_dict["duration_s"])
+        if kinematics_dict and kinematics_dict.get("duration_s")
+        else None
     )
-    discovered_stats = discover_tracking_stats_files(stats_scan_root)
-    if not resolved_source.is_dir():
-        # Restrict to matching stem if analyzing a single video/CSV
-        matching_stats = [
-            p for p in discovered_stats if p.name == f"{stem}_tracking_stats.json"
-        ]
-        discovered_stats = matching_stats
-    if discovered_stats:
-        try:
-            import pandas as pd
+    behavior_data = _run_behavior_sections(
+        active_events=active_events,
+        out_dir=out_dir,
+        project_schema=project_schema,
+        schema_path=schema_path,
+        session_duration_s=session_duration_s,
+        excl_beh_list=excl_beh_list,
+        include_modifiers=include_modifiers,
+        behavior_bin_size=behavior_bin_size,
+        lat_ref_list=lat_ref_list,
+        lat_tgt_list=lat_tgt_list,
+        latency_edge=latency_edge,
+        latency_max_s=latency_max_s,
+        transition_permutations=transition_permutations,
+        section_notes=section_notes,
+    )
+    behavior_dict = behavior_data["behavior_dict"]
+    behavior_qc_dict = behavior_data["behavior_qc_dict"]
 
-            ts_artifacts = run_tracking_stats(
-                stats_scan_root,
-                output_dir=out_dir / "tracking_stats",
-                include_plots=False,
-            )
-            ov_df = pd.read_csv(ts_artifacts.overview_csv)
-            if not resolved_source.is_dir() and "video_id" in ov_df.columns:
-                ov_df = ov_df[ov_df["video_id"].astype(str) == stem]
-            unresolved_total = (
-                int(ov_df["bad_shape_events_unresolved"].sum())
-                if not ov_df.empty and "bad_shape_events_unresolved" in ov_df.columns
-                else 0
-            )
-            manual_total = (
-                int(ov_df["manual_frames"].sum())
-                if not ov_df.empty and "manual_frames" in ov_df.columns
-                else 0
-            )
-            abnormal_total = (
-                int(ov_df["abnormal_segment_events"].sum())
-                if not ov_df.empty and "abnormal_segment_events" in ov_df.columns
-                else 0
-            )
-            tracking_stats_dict = {
-                "videos_count": int(len(ov_df)),
-                "manual_frames": manual_total,
-                "abnormal_segment_events": abnormal_total,
-                "unresolved_bad_shapes": unresolved_total,
-                "overview_csv": str(ts_artifacts.overview_csv),
-                "rows": ov_df.to_dict(orient="records") if not ov_df.empty else [],
-            }
-        except Exception as exc:
-            section_notes.append(f"Tracking stats telemetry skipped: {exc}")
-
+    tracking_stats_dict = _run_tracking_stats_section(
+        resolved_source, stem, out_dir, section_notes
+    )
     overall_status, status_reasons = _compute_overall_quality_status(
         track_qc=track_qc_dict,
         behavior_qc=behavior_qc_dict,
@@ -1093,64 +1422,14 @@ def build_unified_analysis_report(
         or (gap_summary_dict or {}).get("total_frames")
         or 0
     )
-
-    blinding_summary: Optional[Dict[str, Any]] = None
-    if blinding_manifest is not None and str(blinding_manifest).strip() != "":
-        try:
-            from annolid.services.blinding import summarize_blinding_status
-
-            blinding_summary = summarize_blinding_status(blinding_manifest)
-        except Exception as exc:
-            section_notes.append(f"Blinding manifest audit skipped: {exc}")
-
-    social_hierarchy_dict: Optional[Dict[str, Any]] = None
-    svg_elo = ""
-    svg_dom_net = ""
-    if social_hierarchy_report is not None:
-        if hasattr(social_hierarchy_report, "to_dict"):
-            social_hierarchy_dict = social_hierarchy_report.to_dict()
-            from annolid.behavior.social_hierarchy import (
-                render_dominance_network_svg,
-                render_elo_trajectories_svg,
-            )
-
-            svg_elo = render_elo_trajectories_svg(social_hierarchy_report)
-            svg_dom_net = render_dominance_network_svg(social_hierarchy_report)
-        elif isinstance(social_hierarchy_report, Mapping):
-            social_hierarchy_dict = dict(social_hierarchy_report)
-
-    usv_coupling_dict: Optional[Dict[str, Any]] = None
-    svg_usv = ""
-    if usv_coupling_report is not None:
-        if hasattr(usv_coupling_report, "to_dict"):
-            usv_coupling_dict = usv_coupling_report.to_dict()
-            from annolid.behavior.usv_coupling import render_usv_coupling_svg
-
-            svg_usv = render_usv_coupling_svg(usv_coupling_report)
-        elif isinstance(usv_coupling_report, Mapping):
-            usv_coupling_dict = dict(usv_coupling_report)
-
-    bidir_dict: Optional[Dict[str, Any]] = (
-        dict(bidirectional_summary)
-        if isinstance(bidirectional_summary, Mapping)
-        else None
-    )
-
-    ckpt_hashes: Dict[str, str] = {}
-    if model_checkpoint_paths:
-        import hashlib
-
-        for raw_cp in model_checkpoint_paths:
-            cp = Path(raw_cp).expanduser().resolve()
-            if cp.is_file():
-                h = hashlib.sha256()
-                with cp.open("rb") as fh:
-                    for chunk in iter(lambda: fh.read(65536), b""):
-                        h.update(chunk)
-                ckpt_hashes[cp.name] = h.hexdigest()
-
-    irr_dict: Optional[Dict[str, Any]] = (
-        dict(irr_summary) if isinstance(irr_summary, Mapping) else None
+    provenance_extras = _collect_report_provenance_extras(
+        blinding_manifest=blinding_manifest,
+        social_hierarchy_report=social_hierarchy_report,
+        usv_coupling_report=usv_coupling_report,
+        bidirectional_summary=bidirectional_summary,
+        model_checkpoint_paths=model_checkpoint_paths,
+        irr_summary=irr_summary,
+        section_notes=section_notes,
     )
 
     generated_utc = _utc_now_iso()
@@ -1181,18 +1460,18 @@ def build_unified_analysis_report(
             "behavior_time_budget": behavior_dict,
             "behavior_qc": behavior_qc_dict,
             "tracking_stats": tracking_stats_dict,
-            "social_hierarchy": social_hierarchy_dict,
-            "usv_coupling": usv_coupling_dict,
+            "social_hierarchy": provenance_extras["social_hierarchy_dict"],
+            "usv_coupling": provenance_extras["usv_coupling_dict"],
         },
         "notes": section_notes,
         "provenance": {
             "annolid_version": annolid_ver,
             "python_version": sys.version.split()[0],
             "generated_at_utc": generated_utc,
-            "blinding": blinding_summary,
-            "bidirectional_verification": bidir_dict,
-            "model_checkpoints_sha256": ckpt_hashes,
-            "irr": irr_dict,
+            "blinding": provenance_extras["blinding_summary"],
+            "bidirectional_verification": provenance_extras["bidir_dict"],
+            "model_checkpoints_sha256": provenance_extras["ckpt_hashes"],
+            "irr": provenance_extras["irr_dict"],
             "parameters": {
                 "fps": fps,
                 "px_per_cm": px_per_cm,
@@ -1209,92 +1488,20 @@ def build_unified_analysis_report(
     }
     payload["arrive_provenance"] = build_arrive_provenance_card(payload)
 
-    json_path = out_dir / "analysis_report.json"
-    md_path = out_dir / "analysis_report.md"
-    html_path = out_dir / "analysis_report.html"
-
-    atomic_write_json(json_path, payload, indent=2, ensure_ascii=False)
-    md_text = _compose_markdown_report(payload)
-    atomic_write_text(md_path, md_text, encoding="utf-8")
-
-    svg_traj = _render_svg_trajectory_preview(tracking_csv)
-    svg_activity = _render_svg_activity_bars(
-        (kinematics_dict or {}).get("instances") or []
-    )
-    svg_zones = _render_svg_zone_occupancy(
-        (zone_dict or {}).get("zone_labels") or [],
-        (zone_dict or {}).get("summary_rows") or [],
-    )
-    svg_raster = (
-        render_ethogram_svg(
-            ethogram_intervals,
-            schema=project_schema,
-            end_time=session_duration_s,
-            exclude_behaviors=excl_beh_list,
-            title="Behavioral Ethogram (State & Point Events)",
-            width=920,
-        )
-        if ethogram_intervals
-        else ""
-    )
-    svg_time_budget = (
-        render_time_budget_svg(
-            tb_summary_objs,
-            schema=project_schema,
-            title="Behavior Time Budget (Duration & Occurrences)",
-            width=920,
-        )
-        if tb_summary_objs
-        else ""
-    )
-    svg_transitions = (
-        render_transitions_svg(
-            obs_transitions,
-            significance_rows=obs_trans_sig or None,
-            title="Behavioral Transition Diagram",
-        )
-        if obs_transitions
-        else ""
-    )
-    xlsx_path: Optional[Path] = None
-    if export_xlsx and (tb_summary_objs or ev_rows_parsed):
-        xlsx_path = out_dir / "analysis_workbook.xlsx"
-        write_behavior_excel_workbook(
-            xlsx_path,
-            time_budget_rows=tb_summary_objs or None,
-            binned_rows=tb_binned_objs or None,
-            latency_rows=latency_objs or None,
-            cooccurrence_rows=coocc_objs or None,
-            transition_edges=obs_transitions or None,
-            transition_significance=obs_trans_sig or None,
-            events_rows=ev_rows_parsed or None,
-        )
-        if behavior_dict is not None:
-            behavior_dict.setdefault("artifacts", {})["xlsx_workbook"] = str(xlsx_path)
-            atomic_write_json(json_path, payload, indent=2, ensure_ascii=False)
-
-    html_text = _compose_html_report(
-        payload,
-        svg_trajectory=svg_traj,
-        svg_activity=svg_activity,
-        svg_zones=svg_zones,
-        svg_raster=svg_raster,
-        svg_time_budget=svg_time_budget,
-        svg_transitions=svg_transitions,
-        svg_elo=svg_elo,
-        svg_dominance_network=svg_dom_net,
-        svg_usv=svg_usv,
-        kinematics_plots=kinematics_plots,
-    )
-    atomic_write_text(html_path, html_text, encoding="utf-8")
-
-    return UnifiedReportArtifacts(
-        output_dir=out_dir,
-        html_path=html_path,
-        markdown_path=md_path,
-        json_path=json_path,
+    return _render_and_write_unified_report_outputs(
         payload=payload,
-        xlsx_path=xlsx_path,
+        out_dir=out_dir,
+        tracking_csv=tracking_csv,
+        kinematics_dict=kinematics_dict,
+        zone_dict=zone_dict,
+        behavior_dict=behavior_dict,
+        project_schema=project_schema,
+        session_duration_s=session_duration_s,
+        excl_beh_list=excl_beh_list,
+        behavior_data=behavior_data,
+        provenance_extras=provenance_extras,
+        kinematics_plots=kinematics_plots,
+        export_xlsx=export_xlsx,
     )
 
 

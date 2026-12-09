@@ -441,3 +441,399 @@ def test_open_or_start_file_passes_explicit_timeout(
     assert cmd[1] == str(target.resolve())
     assert kwargs["timeout"] == 7.5
     assert kwargs["check"] is False
+
+
+def test_iter_dual_source_frame_paths_and_records_precedence(tmp_path: Path) -> None:
+    from annolid.infrastructure import (
+        iter_dual_source_frame_paths as infra_iter_paths,
+        iter_dual_source_frame_records as infra_iter_records,
+    )
+    from annolid.utils.annotation_store import (
+        iter_dual_source_frame_paths,
+        iter_dual_source_frame_records,
+    )
+
+    assert infra_iter_paths is iter_dual_source_frame_paths
+    assert infra_iter_records is iter_dual_source_frame_records
+
+    clip = tmp_path / "demo_clip"
+    clip.mkdir()
+    disk0 = clip / "demo_clip_000000000.json"
+    disk0.write_text(
+        json.dumps(
+            {"shapes": [{"label": "disk_seed"}], "imagePath": "demo_clip_000000000.png"}
+        ),
+        encoding="utf-8",
+    )
+    store = AnnotationStore(clip / f"demo_clip{AnnotationStore.STORE_SUFFIX}")
+    store.put_frame(
+        0,
+        {"shapes": [{"label": "ndjson_stale"}], "imagePath": "demo_clip_000000000.png"},
+    )
+    store.put_frame(
+        2,
+        {
+            "shapes": [{"label": "ndjson_frame2"}],
+            "imagePath": "demo_clip_000000002.png",
+        },
+    )
+
+    paths = list(iter_dual_source_frame_paths(clip, recursive=True))
+    assert [p.name for p in paths] == [
+        "demo_clip_000000000.json",
+        "demo_clip_000000002.json",
+    ]
+
+    records = list(iter_dual_source_frame_records(clip, recursive=True))
+    assert len(records) == 2
+    assert records[0][0].name == "demo_clip_000000000.json"
+    assert records[0][1] == 0
+    assert records[0][2]["shapes"][0]["label"] == "disk_seed"
+    assert records[1][0].name == "demo_clip_000000002.json"
+    assert records[1][1] == 2
+    assert records[1][2]["shapes"][0]["label"] == "ndjson_frame2"
+
+
+def test_legacy_annotation_scripts_atomic_and_deterministic(tmp_path: Path) -> None:
+    from annolid.annotation.fix_shapes import fix_image_path
+    from annolid.annotation.mot2coco import mot_to_coco
+    from annolid.annotation.qvheighlights import write_jsonl_file
+
+    # fix_shapes rewrites imagePath to basename atomically
+    anno_dir = tmp_path / "annos"
+    anno_dir.mkdir()
+    js = anno_dir / "frame_0001.json"
+    js.write_text(
+        json.dumps({"imagePath": "/old/machine/frame_0001.png", "shapes": []}),
+        encoding="utf-8",
+    )
+    updated = fix_image_path(anno_dir)
+    assert updated == 1
+    assert json.loads(js.read_text(encoding="utf-8"))["imagePath"] == "frame_0001.png"
+    assert [p for p in anno_dir.iterdir() if ".tmp" in p.name] == []
+
+    # qvheighlights writes UTF-8 JSONL atomically
+    jsonl_out = tmp_path / "highlights.jsonl"
+    write_jsonl_file(
+        [{"qid": 1, "query": "café"}, {"qid": 2, "query": "run"}], jsonl_out
+    )
+    parsed_lines = [
+        json.loads(line) for line in jsonl_out.read_text(encoding="utf-8").splitlines()
+    ]
+    assert [item["qid"] for item in parsed_lines] == [1, 2]
+    assert parsed_lines[0]["query"] == "café"
+
+    # mot2coco produces deterministic sorted image IDs across repeated calls
+    mot_file = tmp_path / "gt.txt"
+    mot_file.write_text(
+        "frame,id,x,y,w,h\n000010,1,1,2,3,4\n000002,2,5,6,7,8\n000010,2,9,10,11,12\n",
+        encoding="utf-8",
+    )
+    coco = mot_to_coco(str(mot_file), str(tmp_path))
+    assert [img["file_name"] for img in coco["images"]] == ["000002", "000010"]
+    assert [img["id"] for img in coco["images"]] == [1, 2]
+    assert [ann["image_id"] for ann in coco["annotations"]] == [2, 1, 2]
+
+
+def test_behavior_labeling_service_helpers(tmp_path: Path) -> None:
+    from annolid.services.behavior_labeling import (
+        build_behavior_label_action_payload,
+        build_uniform_intervals,
+        filter_resumed_intervals,
+        is_placeholder_behavior_label,
+        normalize_committed_behavior_prediction,
+        save_behavior_segment_labeling_log,
+        save_behavior_timestamps_csv,
+        select_label_by_motion_affinity,
+    )
+
+    assert is_placeholder_behavior_label("behavior_1") is True
+    assert is_placeholder_behavior_label("grooming") is False
+
+    intervals = build_uniform_intervals(total_frames=65, segment_frames=30)
+    assert intervals == [
+        {"start_frame": 0, "end_frame": 29, "subject": None, "seed_behavior": None},
+        {"start_frame": 30, "end_frame": 59, "subject": None, "seed_behavior": None},
+        {"start_frame": 60, "end_frame": 64, "subject": None, "seed_behavior": None},
+    ]
+
+    remaining, resumed_preds, resumed_skipped = filter_resumed_intervals(
+        intervals,
+        resumed_predictions=[
+            {"start_frame": 0, "end_frame": 29, "label": "walking", "subject": "Agent"}
+        ],
+        resumed_skipped_predictions=[
+            {
+                "start_frame": 30,
+                "end_frame": 59,
+                "label": "no_behavior",
+                "subject": "Agent",
+            }
+        ],
+        default_subject="Agent",
+    )
+    assert remaining == [
+        {"start_frame": 60, "end_frame": 64, "subject": None, "seed_behavior": None}
+    ]
+    assert len(resumed_preds) == 1
+    assert len(resumed_skipped) == 1
+
+    assert (
+        select_label_by_motion_affinity(
+            labels=["resting", "running"], motion_score=12.0
+        )
+        == "running"
+    )
+    assert (
+        select_label_by_motion_affinity(labels=["resting", "running"], motion_score=0.5)
+        == "resting"
+    )
+
+    norm = normalize_committed_behavior_prediction(
+        {
+            "start_frame": 10,
+            "end_frame": 25,
+            "label": "grooming",
+            "confidence": 0.92,
+            "description": "Mouse grooms face.",
+        },
+        resolved_subject="resident",
+    )
+    assert norm["subject"] == "resident"
+    assert norm["classification"] == "grooming"
+
+    class _FakeBehaviorController:
+        def export_rows(self, *, timestamp_fallback):
+            _ = timestamp_fallback
+            return [[0.333, 0.333, "resident", "grooming", "start"]]
+
+    video = tmp_path / "trial.mp4"
+    csv_res = save_behavior_timestamps_csv(
+        str(video),
+        _FakeBehaviorController(),
+        timestamp_estimator=lambda frame: float(frame) / 30.0,
+    )
+    assert csv_res["ok"] is True
+    assert Path(csv_res["path"]).is_file()
+
+    log_res = save_behavior_segment_labeling_log(
+        str(video),
+        mode="uniform",
+        labels_used=["grooming"],
+        segment_frames=30,
+        segment_seconds=1.0,
+        sample_frames_per_segment=4,
+        evaluated_segments=3,
+        skipped_segments=0,
+        predictions=[norm],
+        skipped_predictions=[],
+    )
+    assert log_res["ok"] is True
+    assert Path(log_res["path"]).is_file()
+
+    payload = build_behavior_label_action_payload(
+        {
+            "mode": "uniform",
+            "evaluated_segments": 3,
+            "predictions": [norm],
+            "skipped_segments": 1,
+            "resumed_segments": 1,
+            "segment_frames": 30,
+            "segment_seconds": 1.0,
+            "sample_frames_per_segment": 4,
+            "labels": ["grooming"],
+        },
+        queued=False,
+        in_progress=False,
+        timestamp_result=csv_res,
+        behavior_log_result=log_res,
+    )
+    assert payload["ok"] is True
+    assert payload["labeled_segments"] == 1
+    assert payload["remaining_segments"] == 2
+
+
+def test_body_parts_pipeline_pure_helpers() -> None:
+    from annolid.segmentation.body_parts_pipeline import (
+        plan_bidirectional_sweeps,
+        preserve_and_merge_existing_shapes,
+        strip_atlas_keypoints_from_payload,
+    )
+
+    payload = {
+        "shapes": [
+            {
+                "label": "mouse",
+                "shape_type": "polygon",
+                "points": [[0, 0], [5, 0], [5, 5]],
+            },
+            {
+                "label": "nose",
+                "shape_type": "point",
+                "points": [[2, 2]],
+                "description": "Mouse3DAtlasKeypoint",
+            },
+        ]
+    }
+    stripped = strip_atlas_keypoints_from_payload(payload)
+    assert [s["label"] for s in stripped["shapes"]] == ["mouse"]
+    # Original payload must remain unmutated
+    assert len(payload["shapes"]) == 2
+
+    sweeps = plan_bidirectional_sweeps(
+        [0, 1, 2, 3, 4], seed_snapshots={2: {}}, polarity_anchor_frame=None
+    )
+    assert sweeps == [(2, [2, 3, 4]), (2, [1, 0])]
+
+    kept = preserve_and_merge_existing_shapes(
+        payload["shapes"],
+        has_png=False,
+        emit_estimated_keypoints=True,
+        s_parts={},
+        p_gids={},
+        split_sources_set=set(),
+        rec_parents_list=[],
+        resolved_polys={},
+        resolved_gids={},
+    )
+    assert [s["label"] for s in kept] == ["mouse"]
+
+
+def test_dual_source_iterators_handle_single_file_exclude_and_mixed_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from annolid.utils import annotation_store as store_mod
+
+    clip = tmp_path / "edge_clip"
+    clip.mkdir()
+    single_json = clip / "edge_clip_000000000.json"
+    single_json.write_text(
+        json.dumps(
+            {"shapes": [{"label": "a"}], "imagePath": "edge_clip_000000000.png"}
+        ),
+        encoding="utf-8",
+    )
+
+    # Single-file symmetry for iter_dual_source_frame_records
+    single_recs = list(store_mod.iter_dual_source_frame_records(single_json))
+    assert len(single_recs) == 1
+    assert single_recs[0][0] == single_json
+    assert single_recs[0][1] == 0
+    assert single_recs[0][2]["shapes"][0]["label"] == "a"
+
+    # Mixed legacy/string + int keys in AnnotationStore.iter_records() must not crash
+    # and exclude_json must apply to virtual NDJSON paths too.
+    store_file = clip / f"edge_clip{AnnotationStore.STORE_SUFFIX}"
+    store_file.write_text("", encoding="utf-8")
+    monkeypatch.setattr(
+        AnnotationStore,
+        "iter_records",
+        lambda self: {
+            "legacy_frameless": {"shapes": [{"label": "ignored"}]},
+            2: {
+                "shapes": [{"label": "keep_me"}],
+                "imagePath": "edge_clip_000000002.png",
+            },
+            5: {
+                "shapes": [{"label": "skip_me"}],
+                "imagePath": "edge_clip_000000005.png",
+            },
+        },
+    )
+
+    exclude_frame5 = lambda p: p.name.endswith("000000005.json")  # noqa: E731
+    paths = list(
+        store_mod.iter_dual_source_frame_paths(
+            clip, recursive=False, exclude_json=exclude_frame5
+        )
+    )
+    assert [p.name for p in paths] == [
+        "edge_clip_000000000.json",
+        "edge_clip_000000002.json",
+    ]
+    records = list(
+        store_mod.iter_dual_source_frame_records(
+            clip, recursive=False, exclude_json=exclude_frame5
+        )
+    )
+    assert [rec[0].name for rec in records] == [
+        "edge_clip_000000000.json",
+        "edge_clip_000000002.json",
+    ]
+
+
+def test_polygon_dataset_ignores_non_labelme_metadata_json(tmp_path: Path) -> None:
+    seq_dir = tmp_path / "seq_meta"
+    seq_dir.mkdir()
+    (seq_dir / "dataset_summary.json").write_text(
+        json.dumps({"total_frames": 10, "status": "ok"}), encoding="utf-8"
+    )
+    (seq_dir / "seq_meta_000000000.json").write_text(
+        json.dumps(
+            {
+                "version": "5.0.0",
+                "shapes": [
+                    {
+                        "label": "mouse_a",
+                        "shape_type": "polygon",
+                        "points": [[1, 1], [10, 1], [10, 10], [1, 10]],
+                    }
+                ],
+                "imagePath": "seq_meta_000000000.png",
+            }
+        ),
+        encoding="utf-8",
+    )
+    result = process_sequence(seq_dir, num_points=4)
+    assert len(result["keypoints"]) == 1
+
+
+def test_legacy_scripts_handle_empty_and_malformed_inputs(tmp_path: Path) -> None:
+    from annolid.annotation.mot2coco import mot_to_coco
+    from annolid.annotation.qvheighlights import convert_csv_to_json
+
+    # Empty CSV and orphan event_end rows in qvheighlights
+    empty_csv = tmp_path / "empty.csv"
+    empty_csv.write_text("", encoding="utf-8")
+    empty_out = tmp_path / "empty.jsonl"
+    assert convert_csv_to_json(str(empty_csv), output_file_path=str(empty_out)) == []
+    assert empty_out.read_text(encoding="utf-8") == ""
+
+    orphan_csv = tmp_path / "orphan.csv"
+    orphan_csv.write_text(
+        "timestamp,frame\n00:00:01, (1, 'event_end')\n\n",
+        encoding="utf-8",
+    )
+    orphan_out = tmp_path / "orphan.jsonl"
+    assert convert_csv_to_json(str(orphan_csv), output_file_path=str(orphan_out)) == []
+
+    # Empty and short lines in mot2coco
+    mot_file = tmp_path / "malformed.txt"
+    mot_file.write_text(
+        "frame,id,x,y,w,h\nbad_line\n000001,1,2,3\n000002,1,1,2,3,4\n",
+        encoding="utf-8",
+    )
+    coco = mot_to_coco(str(mot_file), str(tmp_path))
+    assert [img["file_name"] for img in coco["images"]] == ["000002"]
+    assert len(coco["annotations"]) == 1
+
+
+def test_new_helper_modules_have_sorted_all_and_lean_imports() -> None:
+    import ast
+
+    from annolid.segmentation import body_parts_pipeline
+    from annolid.services import behavior_labeling, frame_selection_scoring
+
+    for mod in (behavior_labeling, frame_selection_scoring, body_parts_pipeline):
+        mod_path = Path(mod.__file__)
+        tree = ast.parse(mod_path.read_text(encoding="utf-8"), filename=str(mod_path))
+        all_names = None
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id == "__all__":
+                        all_names = [elt.value for elt in node.value.elts]
+        assert all_names is not None and all_names == sorted(all_names)
+        assert list(mod.__all__) == all_names
+        for sym in all_names:
+            assert hasattr(mod, sym)

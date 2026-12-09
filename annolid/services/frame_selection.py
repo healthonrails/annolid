@@ -41,6 +41,14 @@ from annolid.data.frame_sampling import (
     select_keyframe_indices,
     select_uniform_frame_indices,
 )
+from annolid.services.frame_selection_scoring import (
+    _build_diversity_selected_items,
+    _compute_quality_keep_mask as _compute_quality_keep_mask,
+    _filter_candidate_pool,
+    _format_selection_reason,
+    _normalize_0_1 as _normalize_0_1,
+    _run_diversity_algorithm,
+)
 from annolid.utils.atomic_io import atomic_write_json
 
 logger = logging.getLogger(__name__)
@@ -1127,77 +1135,385 @@ def _compute_embedding_features_for_video(
                 )
 
 
-def _compute_quality_keep_mask(
-    sharpness: np.ndarray,
-    luma: np.ndarray,
+def _empty_frame_selection_result(
     *,
-    min_keep: int,
-) -> np.ndarray:
-    """Filter severely blurred or nearly black frames while preserving at least ``min_keep``."""
-    n = int(sharpness.shape[0])
-    if n == 0 or n <= min_keep:
-        return np.ones((n,), dtype=bool)
-    med_sharp = float(np.median(sharpness)) if n > 0 else 0.0
-    sharp_floor = max(4.0, 0.22 * med_sharp) if med_sharp > 12.0 else 0.0
-    keep = (sharpness >= sharp_floor) & (luma >= 8.0)
-    if int(np.sum(keep)) >= min_keep:
-        return keep
-    # Safety fallback: keep the sharpest min_keep frames.
-    order = np.argsort(-sharpness)
-    fallback = np.zeros((n,), dtype=bool)
-    fallback[order[:min_keep]] = True
-    return fallback
+    vpath: Path,
+    profile: TaskProfile,
+    algo_norm: str,
+    resolved_backend_name: str,
+    cfg: FrameSelectionConfig,
+    out_dir_path: Optional[Path],
+    total_frames: int,
+    fps: float,
+    lo: int,
+    hi: int,
+    candidate_count: int = 0,
+    excluded_labeled_count: int = 0,
+    cancelled: bool = False,
+    embedding_cache_path: Optional[str] = None,
+    embedding_cache_hit: bool = False,
+    query_text: Optional[str] = None,
+) -> FrameSelectionResult:
+    return FrameSelectionResult(
+        video_path=str(vpath),
+        task=profile.key,
+        algo=algo_norm,
+        feature_backend=resolved_backend_name,
+        extract_images=bool(cfg.extract_images),
+        output_dir=str(out_dir_path) if out_dir_path is not None else None,
+        total_video_frames=total_frames,
+        fps=fps,
+        start_frame=lo,
+        end_frame=hi,
+        candidate_count=candidate_count,
+        excluded_labeled_count=excluded_labeled_count,
+        filtered_blur_count=0,
+        selected_items=(),
+        cancelled=cancelled,
+        embedding_cache_path=embedding_cache_path,
+        embedding_cache_hit=embedding_cache_hit,
+        query_text=query_text,
+    )
 
 
-def _normalize_0_1(values: np.ndarray) -> np.ndarray:
-    if values.size == 0:
-        return values.astype(np.float32, copy=False)
-    vmin = float(np.min(values))
-    vmax = float(np.max(values))
-    if vmax - vmin <= 1e-6:
-        return np.zeros_like(values, dtype=np.float32)
-    return ((values - vmin) / (vmax - vmin)).astype(np.float32, copy=False)
-
-
-def _format_selection_reason(
+def _select_structural_frames(
     *,
-    role: str,
-    cluster_id: Optional[int],
-    diversity_score: float,
-    novelty_score: float,
-    motion_score: float,
-    relevance_score: Optional[float],
-) -> str:
-    parts: List[str] = []
-    if role == "boundary":
-        parts.append("Start anchor (VOS seed)")
-    elif role == "representative":
-        if cluster_id is not None:
-            parts.append(f"Cluster #{int(cluster_id) + 1} medoid")
+    vpath: Path,
+    cfg: FrameSelectionConfig,
+    profile: TaskProfile,
+    algo_norm: str,
+    out_dir_path: Optional[Path],
+    ann_dir: Path,
+    total_frames: int,
+    fps: float,
+    lo: int,
+    hi: int,
+    span: int,
+    k_target: int,
+    eff_min_gap: int,
+    labeled_frames: set[int],
+    labeled_in_range: set[int],
+    progress_callback: Optional[Callable[[float, str], None]],
+    is_stopped: Optional[Callable[[], bool]],
+) -> FrameSelectionResult:
+    resolved_backend_name = "none"
+    motion_by_frame: Dict[int, float] = {}
+    role_tag = algo_norm
+    if algo_norm == "uniform":
+        if progress_callback is not None:
+            progress_callback(20.0, f"Selecting {k_target} uniformly spaced frames…")
+        pool = [
+            idx
+            for idx in range(lo, hi + 1)
+            if not (cfg.exclude_labeled and idx in labeled_in_range)
+        ]
+        if not pool:
+            pool = list(range(lo, hi + 1))
+        pos = select_uniform_frame_indices(len(pool), k_target)
+        chosen_indices = [pool[p] for p in pos]
+    elif algo_norm == "random":
+        if progress_callback is not None:
+            progress_callback(20.0, f"Sampling {k_target} random frames…")
+        pool = [
+            idx
+            for idx in range(lo, hi + 1)
+            if not (cfg.exclude_labeled and idx in labeled_in_range)
+        ]
+        if not pool:
+            pool = list(range(lo, hi + 1))
+        rng = np.random.default_rng(int(cfg.seed))
+        if k_target >= len(pool):
+            chosen_indices = list(pool)
         else:
-            parts.append("Representative state")
-    elif role == "diverse_extreme":
-        parts.append("Novel / rare state")
-    elif role == "motion_peak":
-        parts.append("High motion peak")
-    elif role == "uniform":
-        parts.append("Uniform interval")
-    elif role == "random":
-        parts.append("Random sample")
-    elif role == "keyframe":
-        parts.append("Video keyframe")
-    else:
-        parts.append(role)
+            chosen_indices = sorted(
+                int(v) for v in rng.choice(pool, size=k_target, replace=False)
+            )
+    elif algo_norm == "flow":
+        role_tag = "motion_peak"
+        chosen_indices, motion_by_frame = select_flow_frame_indices(
+            vpath,
+            k_target,
+            start_frame=lo,
+            end_frame=hi,
+            max_candidates=max(int(cfg.max_candidates), k_target * 4),
+            min_frame_gap=eff_min_gap,
+            progress_callback=progress_callback,
+            is_stopped=is_stopped,
+        )
+        if cfg.exclude_labeled and labeled_in_range:
+            chosen_indices = [
+                idx for idx in chosen_indices if idx not in labeled_in_range
+            ]
+    else:  # keyframes
+        role_tag = "keyframe"
+        if progress_callback is not None:
+            progress_callback(25.0, "Reading video keyframe timestamps…")
+        max_kf = None if int(cfg.num_frames) == -1 else k_target
+        chosen_indices = select_keyframe_indices(
+            vpath, start_frame=lo, end_frame=hi, max_frames=max_kf
+        )
+        if cfg.exclude_labeled and labeled_in_range:
+            chosen_indices = [
+                idx for idx in chosen_indices if idx not in labeled_in_range
+            ]
 
-    if relevance_score is not None:
-        parts.append(f"match={relevance_score:.2f}")
-    if diversity_score > 0.0:
-        parts.append(f"div={diversity_score:.2f}")
-    elif novelty_score > 0.0:
-        parts.append(f"nov={novelty_score:.2f}")
-    if motion_score >= 0.70:
-        parts.append("high motion")
-    return " · ".join(parts)
+    if is_stopped is not None and is_stopped():
+        return _empty_frame_selection_result(
+            vpath=vpath,
+            profile=profile,
+            algo_norm=algo_norm,
+            resolved_backend_name=resolved_backend_name,
+            cfg=cfg,
+            out_dir_path=out_dir_path,
+            total_frames=total_frames,
+            fps=fps,
+            lo=lo,
+            hi=hi,
+            candidate_count=span,
+            excluded_labeled_count=len(labeled_in_range) if cfg.exclude_labeled else 0,
+            cancelled=True,
+        )
+
+    max_m = max(motion_by_frame.values(), default=0.0)
+    items_list: List[SelectedFrameItem] = []
+    for idx in sorted(set(int(f) for f in chosen_indices)):
+        m_norm = float(motion_by_frame.get(idx, 0.0)) / max_m if max_m > 1e-6 else 0.0
+        items_list.append(
+            SelectedFrameItem(
+                frame_index=idx,
+                timestamp_sec=(float(idx) / fps) if fps > 0.0 else None,
+                motion_score=m_norm,
+                selection_role=role_tag,
+                already_labeled=(idx in labeled_frames),
+                reason=_format_selection_reason(
+                    role=role_tag,
+                    cluster_id=None,
+                    diversity_score=0.0,
+                    novelty_score=0.0,
+                    motion_score=m_norm,
+                    relevance_score=None,
+                ),
+            )
+        )
+    return _finalize_selection_result(
+        vpath=vpath,
+        cfg=cfg,
+        profile=profile,
+        algo_norm=algo_norm,
+        resolved_backend_name=resolved_backend_name,
+        out_dir_path=out_dir_path,
+        ann_dir=ann_dir,
+        total_frames=total_frames,
+        fps=fps,
+        lo=lo,
+        hi=hi,
+        candidate_count=span,
+        excluded_labeled_count=len(labeled_in_range) if cfg.exclude_labeled else 0,
+        filtered_blur_count=0,
+        selected_items=items_list,
+        embedding_cache_path=None,
+        embedding_cache_hit=False,
+        progress_callback=progress_callback,
+        is_stopped=is_stopped,
+    )
+
+
+def _resolve_effective_feature_backend(
+    *,
+    vpath: Path,
+    cfg: FrameSelectionConfig,
+    backend: Optional[Any],
+    precomputed_index: Optional[Any],
+    cache_dir: Optional[Union[str, Path]],
+    span: int,
+    k_target: int,
+    lo: int,
+    hi: int,
+) -> tuple[str, Optional[str]]:
+    requested_backend = str(cfg.feature_backend or "auto").strip().lower()
+    auto_cached_path: Optional[str] = None
+    if backend is not None:
+        return "embedding_instance", None
+    if precomputed_index is not None or cfg.embedding_index_path:
+        return "cached_index", None
+    if requested_backend != "auto":
+        return requested_backend, None
+
+    cached_list = (
+        find_cached_video_embedding_indices(vpath, cache_dir=cache_dir)
+        if cfg.use_embedding_disk_cache
+        else []
+    )
+    # Only auto-reuse a cached .npz index if it has sufficient frames in [lo, hi].
+    effective_backend_mode = "visual_fg"
+    if cached_list:
+        from annolid.services.embedding_search import VideoFrameEmbeddingIndex
+
+        min_needed = min(span, max(k_target, 1))
+        for cand_cache in cached_list:
+            try:
+                loaded_check = VideoFrameEmbeddingIndex.load_npz(cand_cache.path)
+                in_rng = int(
+                    np.sum(
+                        (loaded_check.frame_indices >= lo)
+                        & (loaded_check.frame_indices <= hi)
+                    )
+                )
+                if in_rng >= min_needed:
+                    effective_backend_mode = "cached_index"
+                    auto_cached_path = cand_cache.path
+                    break
+            except Exception:
+                logger.debug(
+                    "Skipping unreadable cached embedding index %s",
+                    cand_cache.path,
+                    exc_info=True,
+                )
+                continue
+    return effective_backend_mode, auto_cached_path
+
+
+def _extract_candidate_features_for_selection(
+    *,
+    vpath: Path,
+    cfg: FrameSelectionConfig,
+    profile: TaskProfile,
+    effective_backend_mode: str,
+    backend: Optional[Any],
+    precomputed_index: Optional[Any],
+    auto_cached_path: Optional[str],
+    cache_dir: Optional[Union[str, Path]],
+    total_frames: int,
+    lo: int,
+    hi: int,
+    span: int,
+    k_target: int,
+    labeled_in_range: set[int],
+    progress_callback: Optional[Callable[[float, str], None]],
+    is_stopped: Optional[Callable[[], bool]],
+) -> Dict[str, Any]:
+    embedding_cache_path: Optional[str] = None
+    embedding_cache_hit = False
+    relevance_scores_all: Optional[np.ndarray] = None
+    sharpness_all: Optional[np.ndarray] = None
+    luma_all: Optional[np.ndarray] = None
+    motion_all: Optional[np.ndarray] = None
+
+    if effective_backend_mode in {
+        "embedding_instance",
+        "embeddinggemma2_onnx",
+        "dinov3",
+        "qwen3vl",
+        "cached_index",
+    }:
+        (
+            cand_indices,
+            feat_matrix,
+            relevance_scores_all,
+            embedding_cache_path,
+            embedding_cache_hit,
+            resolved_backend_name,
+            cancelled,
+        ) = _compute_embedding_features_for_video(
+            vpath,
+            backend_or_name=(
+                backend if backend is not None else effective_backend_mode
+            ),
+            backend_params=cfg.backend_params,
+            total_frames=total_frames,
+            lo=lo,
+            hi=hi,
+            k_target=k_target,
+            max_candidates=max(int(cfg.max_candidates), k_target * 4),
+            query_text=cfg.query_text,
+            precomputed_index=precomputed_index,
+            embedding_index_path=cfg.embedding_index_path or auto_cached_path,
+            use_disk_cache=cfg.use_embedding_disk_cache,
+            cache_dir=cache_dir,
+            progress_callback=progress_callback,
+            is_stopped=is_stopped,
+        )
+        if not cancelled:
+            # Approximate motion energy directly in embedding space (cosine delta to prev frame).
+            if len(cand_indices) > 1:
+                diffs = 1.0 - np.sum(feat_matrix[1:] * feat_matrix[:-1], axis=1)
+                motion_all = np.concatenate([[float(diffs[0])], diffs]).astype(
+                    np.float32, copy=False
+                )
+            else:
+                motion_all = np.zeros((len(cand_indices),), dtype=np.float32)
+    else:
+        resolved_backend_name = (
+            "visual" if effective_backend_mode == "visual" else "visual_fg"
+        )
+        cand_count = min(span, max(int(cfg.max_candidates), k_target * 4))
+        raw_candidates = select_uniform_frame_indices(
+            total_frames, cand_count, start_frame=lo, end_frame=hi
+        )
+        # Ensure already-labeled seeds in range (capped at 120) are represented if needed.
+        if cfg.seed_from_labeled and labeled_in_range:
+            seed_subset = sorted(labeled_in_range)
+            if len(seed_subset) > 120:
+                sub_pos = select_uniform_frame_indices(len(seed_subset), 120)
+                seed_subset = [seed_subset[p] for p in sub_pos]
+            raw_candidates = sorted(set(raw_candidates) | set(seed_subset))
+
+        (
+            cand_indices,
+            thumbs,
+            sharpness_all,
+            luma_all,
+            cancelled,
+        ) = _read_candidate_thumbnails_and_quality(
+            vpath,
+            raw_candidates,
+            resize_width=48,
+            progress_callback=progress_callback,
+            is_stopped=is_stopped,
+        )
+        feat_matrix = np.zeros((0, 0), dtype=np.float32)
+        if not cancelled and cand_indices:
+            if progress_callback is not None:
+                progress_callback(
+                    70.0,
+                    f"Computing {resolved_backend_name} features for {len(cand_indices)} frames…",
+                )
+            if resolved_backend_name == "visual_fg":
+                feat_matrix, motion_all = _compute_foreground_visual_features(
+                    thumbs,
+                    foreground_weight=profile.foreground_weight,
+                    appearance_weight=profile.appearance_weight,
+                    edge_weight=profile.edge_weight,
+                )
+            else:
+                feat_matrix = _normalize_feature_matrix(
+                    np.stack(
+                        [_frame_visual_descriptor(t, resize_width=48) for t in thumbs],
+                        axis=0,
+                    )
+                )
+                grays = [
+                    cv2.cvtColor(t, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
+                    for t in thumbs
+                ]
+                motion_all = np.zeros((len(thumbs),), dtype=np.float32)
+                for i in range(1, len(grays)):
+                    motion_all[i] = float(np.mean(np.abs(grays[i] - grays[i - 1])))
+                if len(thumbs) > 1:
+                    motion_all[0] = motion_all[1]
+
+    return {
+        "cand_indices": cand_indices,
+        "feat_matrix": feat_matrix,
+        "motion_all": motion_all,
+        "sharpness_all": sharpness_all,
+        "luma_all": luma_all,
+        "relevance_scores_all": relevance_scores_all,
+        "embedding_cache_path": embedding_cache_path,
+        "embedding_cache_hit": embedding_cache_hit,
+        "resolved_backend_name": resolved_backend_name,
+        "cancelled": cancelled,
+    }
 
 
 def select_frames_for_labeling(
@@ -1254,21 +1570,17 @@ def select_frames_for_labeling(
         out_dir_path = None
 
     if total_frames <= 0:
-        return FrameSelectionResult(
-            video_path=str(vpath),
-            task=profile.key,
-            algo=algo_norm,
-            feature_backend="none",
-            extract_images=bool(cfg.extract_images),
-            output_dir=str(out_dir_path) if out_dir_path is not None else None,
-            total_video_frames=0,
+        return _empty_frame_selection_result(
+            vpath=vpath,
+            profile=profile,
+            algo_norm=algo_norm,
+            resolved_backend_name="none",
+            cfg=cfg,
+            out_dir_path=out_dir_path,
+            total_frames=0,
             fps=fps,
-            start_frame=0,
-            end_frame=0,
-            candidate_count=0,
-            excluded_labeled_count=0,
-            filtered_blur_count=0,
-            selected_items=(),
+            lo=0,
+            hi=0,
         )
 
     span = hi - lo + 1
@@ -1306,21 +1618,17 @@ def select_frames_for_labeling(
     )
 
     if k_target == 0:
-        return FrameSelectionResult(
-            video_path=str(vpath),
-            task=profile.key,
-            algo=algo_norm,
-            feature_backend="none",
-            extract_images=bool(cfg.extract_images),
-            output_dir=str(out_dir_path) if out_dir_path is not None else None,
-            total_video_frames=total_frames,
+        return _empty_frame_selection_result(
+            vpath=vpath,
+            profile=profile,
+            algo_norm=algo_norm,
+            resolved_backend_name="none",
+            cfg=cfg,
+            out_dir_path=out_dir_path,
+            total_frames=total_frames,
             fps=fps,
-            start_frame=lo,
-            end_frame=hi,
-            candidate_count=0,
-            excluded_labeled_count=0,
-            filtered_blur_count=0,
-            selected_items=(),
+            lo=lo,
+            hi=hi,
         )
 
     # Fast-path when requesting all frames (`num_frames == -1`) without blur/text filtering.
@@ -1367,428 +1675,113 @@ def select_frames_for_labeling(
             is_stopped=is_stopped,
         )
 
-    # ------------------------------------------------------------------
-    # Branch 1: Non-embedding / structural algorithms (uniform, random, flow, keyframes)
-    # ------------------------------------------------------------------
     if algo_norm in {"uniform", "random", "flow", "keyframes"}:
-        resolved_backend_name = "none"
-        motion_by_frame: Dict[int, float] = {}
-        role_tag = algo_norm
-        if algo_norm == "uniform":
-            if progress_callback is not None:
-                progress_callback(
-                    20.0, f"Selecting {k_target} uniformly spaced frames…"
-                )
-            pool = [
-                idx
-                for idx in range(lo, hi + 1)
-                if not (cfg.exclude_labeled and idx in labeled_in_range)
-            ]
-            if not pool:
-                pool = list(range(lo, hi + 1))
-            pos = select_uniform_frame_indices(len(pool), k_target)
-            chosen_indices = [pool[p] for p in pos]
-        elif algo_norm == "random":
-            if progress_callback is not None:
-                progress_callback(20.0, f"Sampling {k_target} random frames…")
-            pool = [
-                idx
-                for idx in range(lo, hi + 1)
-                if not (cfg.exclude_labeled and idx in labeled_in_range)
-            ]
-            if not pool:
-                pool = list(range(lo, hi + 1))
-            rng = np.random.default_rng(int(cfg.seed))
-            if k_target >= len(pool):
-                chosen_indices = list(pool)
-            else:
-                chosen_indices = sorted(
-                    int(v) for v in rng.choice(pool, size=k_target, replace=False)
-                )
-        elif algo_norm == "flow":
-            role_tag = "motion_peak"
-            chosen_indices, motion_by_frame = select_flow_frame_indices(
-                vpath,
-                k_target,
-                start_frame=lo,
-                end_frame=hi,
-                max_candidates=max(int(cfg.max_candidates), k_target * 4),
-                min_frame_gap=eff_min_gap,
-                progress_callback=progress_callback,
-                is_stopped=is_stopped,
-            )
-            if cfg.exclude_labeled and labeled_in_range:
-                chosen_indices = [
-                    idx for idx in chosen_indices if idx not in labeled_in_range
-                ]
-        else:  # keyframes
-            role_tag = "keyframe"
-            if progress_callback is not None:
-                progress_callback(25.0, "Reading video keyframe timestamps…")
-            max_kf = None if int(cfg.num_frames) == -1 else k_target
-            chosen_indices = select_keyframe_indices(
-                vpath, start_frame=lo, end_frame=hi, max_frames=max_kf
-            )
-            if cfg.exclude_labeled and labeled_in_range:
-                chosen_indices = [
-                    idx for idx in chosen_indices if idx not in labeled_in_range
-                ]
-
-        if is_stopped is not None and is_stopped():
-            return FrameSelectionResult(
-                video_path=str(vpath),
-                task=profile.key,
-                algo=algo_norm,
-                feature_backend=resolved_backend_name,
-                extract_images=bool(cfg.extract_images),
-                output_dir=str(out_dir_path) if out_dir_path is not None else None,
-                total_video_frames=total_frames,
-                fps=fps,
-                start_frame=lo,
-                end_frame=hi,
-                candidate_count=span,
-                excluded_labeled_count=len(labeled_in_range)
-                if cfg.exclude_labeled
-                else 0,
-                filtered_blur_count=0,
-                selected_items=(),
-                cancelled=True,
-            )
-
-        max_m = max(motion_by_frame.values(), default=0.0)
-        items_list: List[SelectedFrameItem] = []
-        for idx in sorted(set(int(f) for f in chosen_indices)):
-            m_norm = (
-                float(motion_by_frame.get(idx, 0.0)) / max_m if max_m > 1e-6 else 0.0
-            )
-            items_list.append(
-                SelectedFrameItem(
-                    frame_index=idx,
-                    timestamp_sec=(float(idx) / fps) if fps > 0.0 else None,
-                    motion_score=m_norm,
-                    selection_role=role_tag,
-                    already_labeled=(idx in labeled_frames),
-                    reason=_format_selection_reason(
-                        role=role_tag,
-                        cluster_id=None,
-                        diversity_score=0.0,
-                        novelty_score=0.0,
-                        motion_score=m_norm,
-                        relevance_score=None,
-                    ),
-                )
-            )
-        return _finalize_selection_result(
+        return _select_structural_frames(
             vpath=vpath,
             cfg=cfg,
             profile=profile,
             algo_norm=algo_norm,
-            resolved_backend_name=resolved_backend_name,
             out_dir_path=out_dir_path,
             ann_dir=ann_dir,
             total_frames=total_frames,
             fps=fps,
             lo=lo,
             hi=hi,
-            candidate_count=span,
-            excluded_labeled_count=len(labeled_in_range) if cfg.exclude_labeled else 0,
-            filtered_blur_count=0,
-            selected_items=items_list,
-            embedding_cache_path=None,
-            embedding_cache_hit=False,
+            span=span,
+            k_target=k_target,
+            eff_min_gap=eff_min_gap,
+            labeled_frames=labeled_frames,
+            labeled_in_range=labeled_in_range,
             progress_callback=progress_callback,
             is_stopped=is_stopped,
         )
 
-    # ------------------------------------------------------------------
-    # Branch 2: Feature & Embedding Diversity Algorithms (hybrid, kmeans, farthest)
-    # ------------------------------------------------------------------
-    requested_backend = str(cfg.feature_backend or "auto").strip().lower()
-    auto_cached_path: Optional[str] = None
-    if backend is not None:
-        effective_backend_mode = "embedding_instance"
-    elif precomputed_index is not None or cfg.embedding_index_path:
-        effective_backend_mode = "cached_index"
-    elif requested_backend == "auto":
-        cached_list = (
-            find_cached_video_embedding_indices(vpath, cache_dir=cache_dir)
-            if cfg.use_embedding_disk_cache
-            else []
-        )
-        # Only auto-reuse a cached .npz index if it has sufficient frames in [lo, hi].
-        effective_backend_mode = "visual_fg"
-        if cached_list:
-            from annolid.services.embedding_search import VideoFrameEmbeddingIndex
-
-            min_needed = min(span, max(k_target, 1))
-            for cand_cache in cached_list:
-                try:
-                    loaded_check = VideoFrameEmbeddingIndex.load_npz(cand_cache.path)
-                    in_rng = int(
-                        np.sum(
-                            (loaded_check.frame_indices >= lo)
-                            & (loaded_check.frame_indices <= hi)
-                        )
-                    )
-                    if in_rng >= min_needed:
-                        effective_backend_mode = "cached_index"
-                        auto_cached_path = cand_cache.path
-                        break
-                except Exception:
-                    continue
-    else:
-        effective_backend_mode = requested_backend
-
-    embedding_cache_path: Optional[str] = None
-    embedding_cache_hit = False
-    relevance_scores_all: Optional[np.ndarray] = None
-    sharpness_all: Optional[np.ndarray] = None
-    luma_all: Optional[np.ndarray] = None
-    motion_all: Optional[np.ndarray] = None
-    filtered_blur_count = 0
-
-    if effective_backend_mode in {
-        "embedding_instance",
-        "embeddinggemma2_onnx",
-        "dinov3",
-        "qwen3vl",
-        "cached_index",
-    }:
-        (
-            cand_indices,
-            feat_matrix,
-            relevance_scores_all,
-            embedding_cache_path,
-            embedding_cache_hit,
-            resolved_backend_name,
-            cancelled,
-        ) = _compute_embedding_features_for_video(
-            vpath,
-            backend_or_name=(
-                backend if backend is not None else effective_backend_mode
-            ),
-            backend_params=cfg.backend_params,
+    effective_backend_mode, auto_cached_path = _resolve_effective_feature_backend(
+        vpath=vpath,
+        cfg=cfg,
+        backend=backend,
+        precomputed_index=precomputed_index,
+        cache_dir=cache_dir,
+        span=span,
+        k_target=k_target,
+        lo=lo,
+        hi=hi,
+    )
+    extracted = _extract_candidate_features_for_selection(
+        vpath=vpath,
+        cfg=cfg,
+        profile=profile,
+        effective_backend_mode=effective_backend_mode,
+        backend=backend,
+        precomputed_index=precomputed_index,
+        auto_cached_path=auto_cached_path,
+        cache_dir=cache_dir,
+        total_frames=total_frames,
+        lo=lo,
+        hi=hi,
+        span=span,
+        k_target=k_target,
+        labeled_in_range=labeled_in_range,
+        progress_callback=progress_callback,
+        is_stopped=is_stopped,
+    )
+    cand_indices = extracted["cand_indices"]
+    feat_matrix = extracted["feat_matrix"]
+    resolved_backend_name = extracted["resolved_backend_name"]
+    embedding_cache_path = extracted["embedding_cache_path"]
+    embedding_cache_hit = extracted["embedding_cache_hit"]
+    if extracted["cancelled"]:
+        return _empty_frame_selection_result(
+            vpath=vpath,
+            profile=profile,
+            algo_norm=algo_norm,
+            resolved_backend_name=resolved_backend_name,
+            cfg=cfg,
+            out_dir_path=out_dir_path,
             total_frames=total_frames,
+            fps=fps,
             lo=lo,
             hi=hi,
-            k_target=k_target,
-            max_candidates=max(int(cfg.max_candidates), k_target * 4),
-            query_text=cfg.query_text,
-            precomputed_index=precomputed_index,
-            embedding_index_path=cfg.embedding_index_path or auto_cached_path,
-            use_disk_cache=cfg.use_embedding_disk_cache,
-            cache_dir=cache_dir,
-            progress_callback=progress_callback,
-            is_stopped=is_stopped,
+            cancelled=True,
         )
-        if cancelled:
-            return FrameSelectionResult(
-                video_path=str(vpath),
-                task=profile.key,
-                algo=algo_norm,
-                feature_backend=resolved_backend_name,
-                extract_images=bool(cfg.extract_images),
-                output_dir=str(out_dir_path) if out_dir_path is not None else None,
-                total_video_frames=total_frames,
-                fps=fps,
-                start_frame=lo,
-                end_frame=hi,
-                candidate_count=0,
-                excluded_labeled_count=0,
-                filtered_blur_count=0,
-                selected_items=(),
-                cancelled=True,
-            )
-        # Approximate motion energy directly in embedding space (cosine delta to prev frame).
-        if len(cand_indices) > 1:
-            diffs = 1.0 - np.sum(feat_matrix[1:] * feat_matrix[:-1], axis=1)
-            motion_all = np.concatenate([[float(diffs[0])], diffs]).astype(
-                np.float32, copy=False
-            )
-        else:
-            motion_all = np.zeros((len(cand_indices),), dtype=np.float32)
-    else:
-        resolved_backend_name = (
-            "visual" if effective_backend_mode == "visual" else "visual_fg"
-        )
-        cand_count = min(span, max(int(cfg.max_candidates), k_target * 4))
-        raw_candidates = select_uniform_frame_indices(
-            total_frames, cand_count, start_frame=lo, end_frame=hi
-        )
-        # Ensure already-labeled seeds in range (capped at 120) are represented if needed.
-        if cfg.seed_from_labeled and labeled_in_range:
-            seed_subset = sorted(labeled_in_range)
-            if len(seed_subset) > 120:
-                sub_pos = select_uniform_frame_indices(len(seed_subset), 120)
-                seed_subset = [seed_subset[p] for p in sub_pos]
-            raw_candidates = sorted(set(raw_candidates) | set(seed_subset))
-
-        (
-            cand_indices,
-            thumbs,
-            sharpness_all,
-            luma_all,
-            cancelled,
-        ) = _read_candidate_thumbnails_and_quality(
-            vpath,
-            raw_candidates,
-            resize_width=48,
-            progress_callback=progress_callback,
-            is_stopped=is_stopped,
-        )
-        if cancelled:
-            return FrameSelectionResult(
-                video_path=str(vpath),
-                task=profile.key,
-                algo=algo_norm,
-                feature_backend=resolved_backend_name,
-                extract_images=bool(cfg.extract_images),
-                output_dir=str(out_dir_path) if out_dir_path is not None else None,
-                total_video_frames=total_frames,
-                fps=fps,
-                start_frame=lo,
-                end_frame=hi,
-                candidate_count=0,
-                excluded_labeled_count=0,
-                filtered_blur_count=0,
-                selected_items=(),
-                cancelled=True,
-            )
-
-        if not cand_indices:
-            return FrameSelectionResult(
-                video_path=str(vpath),
-                task=profile.key,
-                algo=algo_norm,
-                feature_backend=resolved_backend_name,
-                extract_images=bool(cfg.extract_images),
-                output_dir=str(out_dir_path) if out_dir_path is not None else None,
-                total_video_frames=total_frames,
-                fps=fps,
-                start_frame=lo,
-                end_frame=hi,
-                candidate_count=0,
-                excluded_labeled_count=0,
-                filtered_blur_count=0,
-                selected_items=(),
-            )
-
-        if progress_callback is not None:
-            progress_callback(
-                70.0,
-                f"Computing {resolved_backend_name} features for {len(cand_indices)} frames…",
-            )
-        if resolved_backend_name == "visual_fg":
-            feat_matrix, motion_all = _compute_foreground_visual_features(
-                thumbs,
-                foreground_weight=profile.foreground_weight,
-                appearance_weight=profile.appearance_weight,
-                edge_weight=profile.edge_weight,
-            )
-        else:
-            feat_matrix = _normalize_feature_matrix(
-                np.stack(
-                    [_frame_visual_descriptor(t, resize_width=48) for t in thumbs],
-                    axis=0,
-                )
-            )
-            grays = [
-                cv2.cvtColor(t, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
-                for t in thumbs
-            ]
-            motion_all = np.zeros((len(thumbs),), dtype=np.float32)
-            for i in range(1, len(grays)):
-                motion_all[i] = float(np.mean(np.abs(grays[i] - grays[i - 1])))
-            if len(thumbs) > 1:
-                motion_all[0] = motion_all[1]
-
     if not cand_indices or feat_matrix.shape[0] == 0:
-        return FrameSelectionResult(
-            video_path=str(vpath),
-            task=profile.key,
-            algo=algo_norm,
-            feature_backend=resolved_backend_name,
-            extract_images=bool(cfg.extract_images),
-            output_dir=str(out_dir_path) if out_dir_path is not None else None,
-            total_video_frames=total_frames,
+        return _empty_frame_selection_result(
+            vpath=vpath,
+            profile=profile,
+            algo_norm=algo_norm,
+            resolved_backend_name=resolved_backend_name,
+            cfg=cfg,
+            out_dir_path=out_dir_path,
+            total_frames=total_frames,
             fps=fps,
-            start_frame=lo,
-            end_frame=hi,
-            candidate_count=0,
-            excluded_labeled_count=0,
-            filtered_blur_count=0,
-            selected_items=(),
+            lo=lo,
+            hi=hi,
             embedding_cache_path=embedding_cache_path,
             embedding_cache_hit=embedding_cache_hit,
             query_text=cfg.query_text,
         )
 
     total_candidates = len(cand_indices)
-    cand_arr = np.asarray(cand_indices, dtype=np.int64)
-
-    # Separate already-labeled seeds from unlabeled candidate pool.
-    labeled_mask = np.asarray(
-        [int(f) in labeled_in_range for f in cand_indices], dtype=bool
-    )
-    seed_features: Optional[np.ndarray] = None
-    if cfg.seed_from_labeled and labeled_in_range:
-        seed_rows: set[int] = set(int(r) for r in np.where(labeled_mask)[0].tolist())
-        # For strided embedding indices where a labeled frame may fall between sampled
-        # indices, map nearby labeled frames to their nearest candidate within stride/2.
-        if len(cand_arr) > 1 and len(seed_rows) < len(labeled_in_range):
-            approx_step = int(max(1, round(float(np.median(np.diff(cand_arr))))))
-            tol = max(1, approx_step // 2)
-            for lf in sorted(labeled_in_range):
-                pos = int(np.argmin(np.abs(cand_arr - int(lf))))
-                if abs(int(cand_arr[pos]) - int(lf)) <= tol:
-                    seed_rows.add(pos)
-        if seed_rows:
-            seed_features = feat_matrix[sorted(seed_rows)]
-
-    keep_mask = np.ones((total_candidates,), dtype=bool)
-    excluded_labeled_count = 0
-    if cfg.exclude_labeled and np.any(labeled_mask):
-        unlabeled_count = int(np.sum(~labeled_mask))
-        if unlabeled_count > 0:
-            keep_mask &= ~labeled_mask
-            excluded_labeled_count = int(np.sum(labeled_mask))
-
-    if (
-        cfg.filter_blur
-        and sharpness_all is not None
-        and luma_all is not None
-        and int(np.sum(keep_mask)) > k_target
-    ):
-        active_rows = np.where(keep_mask)[0]
-        q_mask = _compute_quality_keep_mask(
-            sharpness_all[active_rows],
-            luma_all[active_rows],
-            min_keep=min(len(active_rows), max(k_target, 1)),
-        )
-        filtered_blur_count = int(len(active_rows) - int(np.sum(q_mask)))
-        new_keep = np.zeros_like(keep_mask)
-        new_keep[active_rows[q_mask]] = True
-        keep_mask = new_keep
-
-    pool_rows = np.where(keep_mask)[0]
-    pool_indices = [int(cand_arr[r]) for r in pool_rows.tolist()]
-    pool_features = feat_matrix[pool_rows]
-    pool_rel = (
-        relevance_scores_all[pool_rows] if relevance_scores_all is not None else None
+    (
+        seed_features,
+        pool_rows,
+        pool_indices,
+        pool_features,
+        pool_rel,
+        excluded_labeled_count,
+        filtered_blur_count,
+    ) = _filter_candidate_pool(
+        cand_indices=cand_indices,
+        feat_matrix=feat_matrix,
+        labeled_in_range=labeled_in_range,
+        cfg=cfg,
+        k_target=k_target,
+        sharpness_all=extracted["sharpness_all"],
+        luma_all=extracted["luma_all"],
+        relevance_scores_all=extracted["relevance_scores_all"],
     )
 
-    # When a text focus prompt is supplied, narrow candidate pool to top matching quantile
-    # before running diversity clustering so picks are both relevant AND visually diverse.
     rel_weight = float(cfg.relevance_weight) if pool_rel is not None else 0.0
-    if pool_rel is not None and len(pool_indices) > max(k_target * 3, 12):
-        keep_n = min(len(pool_indices), max(k_target * 4, len(pool_indices) // 3))
-        top_rel_order = np.argsort(-pool_rel)[:keep_n]
-        top_rel_sorted = np.sort(top_rel_order)
-        pool_rows = pool_rows[top_rel_sorted]
-        pool_indices = [int(cand_arr[r]) for r in pool_rows.tolist()]
-        pool_features = feat_matrix[pool_rows]
-        pool_rel = relevance_scores_all[pool_rows]
-
     k_eff = min(k_target, len(pool_indices))
     if progress_callback is not None:
         progress_callback(
@@ -1796,130 +1789,38 @@ def select_frames_for_labeling(
             f"Selecting {k_eff} diverse frames ({algo_norm} · {resolved_backend_name})…",
         )
 
-    role_by_local: Dict[int, str] = {}
-    cluster_labels: Optional[np.ndarray] = None
-    if algo_norm == "kmeans":
-        chosen_local, cluster_labels, _centroids = _kmeans_cluster_medoids(
-            pool_features,
-            k_eff,
-            frame_indices=pool_indices,
-            min_frame_gap=eff_min_gap,
-            seed=int(cfg.seed),
-        )
-        role_by_local = {r: "representative" for r in chosen_local}
-        if include_boundaries and 0 not in set(chosen_local) and len(pool_indices) > 0:
-            if len(chosen_local) >= k_eff and chosen_local:
-                chosen_local = sorted([0] + chosen_local[:-1])
-            else:
-                chosen_local = sorted([0] + chosen_local)
-            role_by_local[0] = "boundary"
-    elif algo_norm == "farthest":
-        chosen_local = sorted(
-            select_farthest_point_indices(
-                pool_features,
-                k_eff,
-                frame_indices=pool_indices,
-                seed_features=seed_features,
-                min_frame_gap=eff_min_gap,
-                relevance_scores=pool_rel,
-                relevance_weight=rel_weight,
-            )
-        )
-        role_by_local = {r: "diverse_extreme" for r in chosen_local}
-        if include_boundaries and 0 not in set(chosen_local) and len(pool_indices) > 0:
-            if len(chosen_local) >= k_eff and chosen_local:
-                chosen_local = sorted([0] + chosen_local[:-1])
-            else:
-                chosen_local = sorted([0] + chosen_local)
-            role_by_local[0] = "boundary"
-    else:  # hybrid
-        chosen_local, role_by_local, cluster_labels = select_hybrid_frame_indices(
-            pool_features,
-            k_eff,
-            frame_indices=pool_indices,
-            seed_features=seed_features,
-            min_frame_gap=eff_min_gap,
-            representative_ratio=rep_ratio,
-            include_start_boundary=include_boundaries,
-            relevance_scores=pool_rel,
-            relevance_weight=rel_weight,
-            seed=int(cfg.seed),
-        )
-
-    # Compute clean diagnostics per chosen frame.
-    motion_norm_all = (
-        _normalize_0_1(motion_all)
-        if motion_all is not None
-        else np.zeros((total_candidates,), dtype=np.float32)
+    chosen_local, role_by_local, cluster_labels = _run_diversity_algorithm(
+        algo_norm=algo_norm,
+        pool_features=pool_features,
+        pool_indices=pool_indices,
+        k_eff=k_eff,
+        seed_features=seed_features,
+        eff_min_gap=eff_min_gap,
+        rep_ratio=rep_ratio,
+        include_boundaries=include_boundaries,
+        pool_rel=pool_rel,
+        rel_weight=rel_weight,
+        seed=int(cfg.seed),
+        kmeans_fn=_kmeans_cluster_medoids,
+        farthest_fn=select_farthest_point_indices,
+        hybrid_fn=select_hybrid_frame_indices,
     )
-    sharp_norm_all = (
-        _normalize_0_1(sharpness_all)
-        if sharpness_all is not None
-        else np.ones((total_candidates,), dtype=np.float32)
+    items = _build_diversity_selected_items(
+        item_cls=SelectedFrameItem,
+        chosen_local=chosen_local,
+        pool_rows=pool_rows,
+        pool_indices=pool_indices,
+        pool_features=pool_features,
+        pool_rel=pool_rel,
+        seed_features=seed_features,
+        role_by_local=role_by_local,
+        cluster_labels=cluster_labels,
+        motion_all=extracted["motion_all"],
+        sharpness_all=extracted["sharpness_all"],
+        total_candidates=total_candidates,
+        fps=fps,
+        labeled_frames=labeled_frames,
     )
-
-    chosen_feats = (
-        pool_features[chosen_local]
-        if chosen_local
-        else np.zeros((0, pool_features.shape[1]), dtype=np.float32)
-    )
-    pairwise_dist: Optional[np.ndarray] = None
-    if chosen_feats.shape[0] > 1:
-        pairwise_dist = np.clip(1.0 - (chosen_feats @ chosen_feats.T), 0.0, 2.0)
-        np.fill_diagonal(pairwise_dist, np.inf)
-
-    global_centroid = np.mean(pool_features, axis=0)
-    gc_norm = float(np.linalg.norm(global_centroid))
-    if gc_norm > 1e-8:
-        global_centroid = global_centroid / gc_norm
-
-    items: List[SelectedFrameItem] = []
-    for pos_in_chosen, local_row in enumerate(chosen_local):
-        orig_row = int(pool_rows[local_row])
-        fidx = int(pool_indices[local_row])
-        vec = pool_features[local_row]
-        div_score = (
-            float(np.min(pairwise_dist[pos_in_chosen]))
-            if pairwise_dist is not None
-            else 0.0
-        )
-        if seed_features is not None and seed_features.shape[0] > 0:
-            nov_score = float(np.min(1.0 - (seed_features @ vec)))
-        else:
-            nov_score = float(max(0.0, 1.0 - float(vec @ global_centroid)))
-        m_score = float(motion_norm_all[orig_row])
-        s_score = float(sharp_norm_all[orig_row])
-        rel_val = float(pool_rel[local_row]) if pool_rel is not None else None
-        role = role_by_local.get(local_row, "representative")
-        cid = (
-            int(cluster_labels[local_row])
-            if cluster_labels is not None and local_row < len(cluster_labels)
-            else None
-        )
-        reason = _format_selection_reason(
-            role=role,
-            cluster_id=cid if role == "representative" else None,
-            diversity_score=div_score,
-            novelty_score=nov_score,
-            motion_score=m_score,
-            relevance_score=rel_val,
-        )
-        items.append(
-            SelectedFrameItem(
-                frame_index=fidx,
-                timestamp_sec=(float(fidx) / fps) if fps > 0.0 else None,
-                cluster_id=cid,
-                diversity_score=div_score,
-                novelty_score=nov_score,
-                motion_score=m_score,
-                sharpness_score=s_score,
-                relevance_score=rel_val,
-                selection_role=role,
-                already_labeled=(fidx in labeled_frames),
-                reason=reason,
-            )
-        )
-
     return _finalize_selection_result(
         vpath=vpath,
         cfg=cfg,
@@ -2171,7 +2072,11 @@ def materialize_selected_frames(
                     try:
                         atomic_write_json(dst_json, payload, indent=2)
                     except OSError:
-                        pass
+                        logger.debug(
+                            "Failed writing copied label JSON %s",
+                            dst_json,
+                            exc_info=True,
+                        )
 
     final_items = tuple(
         SelectedFrameItem(
@@ -2304,7 +2209,11 @@ def build_selection_result_from_indices(
         try:
             save_frame_selection_queue(res, manifest_path)
         except OSError:
-            pass
+            logger.debug(
+                "Failed writing frame selection queue manifest %s",
+                manifest_path,
+                exc_info=True,
+            )
     return res
 
 
