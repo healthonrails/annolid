@@ -11,15 +11,13 @@ from annolid.domain import (
     DEFAULT_SCHEMA_FILENAME,
     default_behavior_spec,
     load_behavior_spec,
-    save_behavior_spec,
 )
-from annolid.core.behavior.catalog import (
-    behavior_catalog_entries,
-    delete_behavior_definition,
-    find_behavior,
-    normalize_behavior_code,
-    update_behavior_definition,
-    upsert_behavior_definition,
+from annolid.gui.controllers._binding import resolve_window_controller
+from annolid.gui.controllers.behavior_catalog_controller import (
+    BehaviorCatalogController,
+)
+from annolid.gui.controllers.training_wizard_controller import (
+    TrainingWizardController,
 )
 from annolid.services.project_workspace import (
     DEFAULT_VIDEO_EXTENSIONS,
@@ -120,240 +118,57 @@ class _ProjectExportBridge(QtCore.QObject):
         self._on_finished(ok, message)
 
 
+def _behavior_catalog_controller_for(host: Any) -> BehaviorCatalogController:
+    return resolve_window_controller(
+        host,
+        mixin_cls=ProjectWorkflowMixin,
+        prop_name="behavior_catalog_controller",
+        cache_attr="_behavior_catalog_controller",
+        factory=BehaviorCatalogController,
+    )
+
+
+def _training_wizard_controller_for(host: Any) -> TrainingWizardController:
+    return resolve_window_controller(
+        host,
+        mixin_cls=ProjectWorkflowMixin,
+        prop_name="training_wizard_controller",
+        cache_attr="_training_wizard_controller",
+        factory=TrainingWizardController,
+    )
+
+
 class ProjectWorkflowMixin:
     """Project schema, wizard workflow, and DINO tool proxy helpers."""
 
+    @property
+    def behavior_catalog_controller(self) -> BehaviorCatalogController:
+        return _behavior_catalog_controller_for(self)
+
+    @property
+    def training_wizard_controller(self) -> TrainingWizardController:
+        return _training_wizard_controller_for(self)
+
     def _behavior_catalog_save_path(self) -> Path:
-        target_path = getattr(self, "project_schema_path", None)
-        if target_path is not None:
-            return Path(target_path)
-        project_root = None
-        try:
-            project_controller = getattr(self, "project_controller", None)
-            if project_controller is not None:
-                project_root = project_controller.get_current_project_path()
-        except Exception:
-            project_root = None
-        if project_root is not None:
-            return Path(project_root) / DEFAULT_SCHEMA_FILENAME
-        video_file = str(getattr(self, "video_file", "") or "").strip()
-        if video_file:
-            return Path(video_file).with_suffix("") / DEFAULT_SCHEMA_FILENAME
-        return Path.cwd() / DEFAULT_SCHEMA_FILENAME
+        return _behavior_catalog_controller_for(self).save_path()
 
     def _refresh_behavior_catalog_views(self) -> None:
-        schema = getattr(self, "project_schema", None)
-        behavior_controller = getattr(self, "behavior_controller", None)
-        if behavior_controller is not None:
-            try:
-                behavior_controller.configure_from_schema(schema)
-            except Exception as exc:
-                logger.debug(
-                    "Failed configuring behavior controller from project schema: %s",
-                    exc,
-                    exc_info=True,
-                )
-        try:
-            self._populate_behavior_controls_from_schema(schema)
-        except Exception as exc:
-            logger.debug(
-                "Failed populating behavior controls from project schema: %s",
-                exc,
-                exc_info=True,
-            )
-        try:
-            self._sync_behavior_flags_from_schema(schema)
-        except Exception as exc:
-            logger.debug(
-                "Failed syncing behavior flags from project schema: %s",
-                exc,
-                exc_info=True,
-            )
-        try:
-            self._update_modifier_controls_for_behavior(
-                getattr(self, "event_type", None)
-            )
-        except Exception as exc:
-            logger.debug(
-                "Failed updating modifier controls for active behavior: %s",
-                exc,
-                exc_info=True,
-            )
-        timeline_panel = getattr(self, "timeline_panel", None)
-        if timeline_panel is not None:
-            try:
-                timeline_panel.refresh_behavior_catalog()
-            except Exception as exc:
-                logger.debug(
-                    "Failed refreshing timeline panel behavior catalog: %s",
-                    exc,
-                    exc_info=True,
-                )
-        try:
-            refresh_overlay = getattr(self, "_refresh_behavior_overlay", None)
-            if callable(refresh_overlay):
-                refresh_overlay()
-        except Exception as exc:
-            logger.debug(
-                "Failed refreshing behavior overlay: %s",
-                exc,
-                exc_info=True,
-            )
+        _behavior_catalog_controller_for(self).refresh_views()
 
     def behavior_catalog_entries(self) -> List[Dict[str, Any]]:
-        return behavior_catalog_entries(getattr(self, "project_schema", None))
+        return _behavior_catalog_controller_for(self).entries()
 
     def _behavior_catalog_entry_for_code(self, code: str) -> Dict[str, Any]:
-        target = find_behavior(getattr(self, "project_schema", None), code)
-        if target is None:
-            return {}
-        return {
-            "code": target.code,
-            "name": target.name,
-            "description": target.description or "",
-            "category_id": target.category_id or "",
-            "modifier_ids": list(target.modifier_ids or []),
-            "key_binding": target.key_binding or "",
-            "is_state": bool(target.is_state),
-            "exclusive_with": list(target.exclusive_with or []),
-            "color": getattr(target, "color", None) or "",
-        }
+        return _behavior_catalog_controller_for(self).entry_for_code(code)
 
     def sync_behavior_catalog_from_ui(self, *, save: bool = True) -> Dict[str, Any]:
-        schema = getattr(self, "project_schema", None)
-        if schema is None:
-            return {"ok": False, "error": "No project schema is loaded."}
-
-        candidate_names: List[str] = []
-        flag_widget = getattr(self, "flag_widget", None)
-        if flag_widget is not None:
-            try:
-                candidate_names.extend(list(flag_widget.behavior_names()))
-            except Exception as exc:
-                logger.debug(
-                    "Failed reading behavior names from flag widget: %s",
-                    exc,
-                    exc_info=True,
-                )
-        timeline_panel = getattr(self, "timeline_panel", None)
-        if timeline_panel is not None:
-            try:
-                candidate_names.extend(
-                    list(timeline_panel._timeline_behavior_catalog())
-                )
-            except Exception as exc:
-                logger.debug(
-                    "Failed reading behavior catalog from timeline panel: %s",
-                    exc,
-                    exc_info=True,
-                )
-        behavior_controller = getattr(self, "behavior_controller", None)
-        if behavior_controller is not None:
-            try:
-                candidate_names.extend(
-                    list(getattr(behavior_controller, "behavior_names", []) or [])
-                )
-            except Exception as exc:
-                logger.debug(
-                    "Failed reading behavior names from behavior controller: %s",
-                    exc,
-                    exc_info=True,
-                )
-        try:
-            candidate_names.extend(
-                [
-                    str(behavior.code)
-                    for behavior in getattr(schema, "behaviors", [])
-                    if getattr(behavior, "code", "")
-                ]
-            )
-        except Exception as exc:
-            logger.debug(
-                "Failed collecting behavior codes from project schema: %s",
-                exc,
-                exc_info=True,
-            )
-
-        unique_codes: List[str] = []
-        for candidate in candidate_names:
-            normalized = normalize_behavior_code(candidate)
-            if normalized and normalized not in unique_codes:
-                unique_codes.append(normalized)
-
-        updated_schema = schema
-        created_codes: List[str] = []
-        for code in unique_codes:
-            if find_behavior(updated_schema, code) is not None:
-                continue
-            updated_schema, ok, _message = upsert_behavior_definition(
-                updated_schema,
-                code=code,
-                name=code,
-                replace_existing=False,
-            )
-            if ok:
-                created_codes.append(code)
-
-        if created_codes:
-            self.project_schema = updated_schema
-            self._refresh_behavior_catalog_views()
-
-        payload: Dict[str, Any] = {
-            "ok": True,
-            "created_count": len(created_codes),
-            "created_codes": created_codes,
-            "behavior_catalog": self.behavior_catalog_entries(),
-        }
-        if save and created_codes:
-            save_result = self.save_behavior_catalog()
-            payload["saved"] = bool(save_result.get("ok", False))
-            if not save_result.get("ok", False):
-                payload["save_error"] = save_result.get("error")
-            else:
-                payload["path"] = save_result.get("path")
-        else:
-            payload["saved"] = False
-        return payload
+        return _behavior_catalog_controller_for(self).sync_from_ui(save=save)
 
     def list_behavior_catalog(self) -> Dict[str, Any]:
-        schema = getattr(self, "project_schema", None)
-        entries = self.behavior_catalog_entries()
-        return {
-            "ok": True,
-            "count": len(entries),
-            "behavior_catalog": entries,
-            "project_schema_path": str(getattr(self, "project_schema_path", "") or ""),
-            "behavior_codes": [
-                str(item.get("code") or "").strip()
-                for item in entries
-                if str(item.get("code") or "").strip()
-            ],
-            "behavior_names": [
-                str(item.get("name") or "").strip()
-                for item in entries
-                if str(item.get("name") or "").strip()
-            ],
-            "project_loaded": bool(schema is not None),
-        }
+        return _behavior_catalog_controller_for(self).list_catalog()
 
     def save_behavior_catalog(self) -> Dict[str, Any]:
-        schema = getattr(self, "project_schema", None)
-        if schema is None:
-            return {"ok": False, "error": "No project schema is loaded."}
-        target_path = self._behavior_catalog_save_path()
-        try:
-            target_path.parent.mkdir(parents=True, exist_ok=True)
-            save_behavior_spec(schema, target_path)
-            self.project_schema_path = target_path
-            self._refresh_behavior_catalog_views()
-            return {
-                "ok": True,
-                "path": str(target_path),
-                "rows": len(schema.behaviors),
-                "behavior_catalog": self.behavior_catalog_entries(),
-            }
-        except Exception as exc:
-            return {"ok": False, "error": str(exc)}
+        return _behavior_catalog_controller_for(self).save_catalog()
 
     def create_behavior_catalog_item(
         self,
@@ -368,11 +183,7 @@ class ProjectWorkflowMixin:
         exclusive_with: Optional[List[str]] = None,
         save: bool = True,
     ) -> Dict[str, Any]:
-        schema = getattr(self, "project_schema", None)
-        if schema is None:
-            return {"ok": False, "error": "No project schema is loaded."}
-        updated_schema, ok, message = upsert_behavior_definition(
-            schema,
+        return _behavior_catalog_controller_for(self).create_item(
             code=code,
             name=name,
             description=description,
@@ -381,24 +192,8 @@ class ProjectWorkflowMixin:
             key_binding=key_binding,
             is_state=is_state,
             exclusive_with=exclusive_with,
+            save=save,
         )
-        if not ok:
-            return {"ok": False, "error": message}
-        self.project_schema = updated_schema
-        self._refresh_behavior_catalog_views()
-        payload = {
-            "ok": True,
-            "message": message,
-            "behavior": self._behavior_catalog_entry_for_code(code),
-        }
-        if save:
-            save_result = self.save_behavior_catalog()
-            payload["saved"] = bool(save_result.get("ok", False))
-            if not save_result.get("ok", False):
-                payload["save_error"] = save_result.get("error")
-            else:
-                payload["path"] = save_result.get("path")
-        return payload
 
     def update_behavior_catalog_item(
         self,
@@ -407,31 +202,11 @@ class ProjectWorkflowMixin:
         updates: Dict[str, Any],
         save: bool = True,
     ) -> Dict[str, Any]:
-        schema = getattr(self, "project_schema", None)
-        if schema is None:
-            return {"ok": False, "error": "No project schema is loaded."}
-        updated_schema, ok, message = update_behavior_definition(
-            schema,
+        return _behavior_catalog_controller_for(self).update_item(
             code=code,
             updates=updates,
+            save=save,
         )
-        if not ok:
-            return {"ok": False, "error": message}
-        self.project_schema = updated_schema
-        self._refresh_behavior_catalog_views()
-        payload = {
-            "ok": True,
-            "message": message,
-            "behavior": self._behavior_catalog_entry_for_code(code),
-        }
-        if save:
-            save_result = self.save_behavior_catalog()
-            payload["saved"] = bool(save_result.get("ok", False))
-            if not save_result.get("ok", False):
-                payload["save_error"] = save_result.get("error")
-            else:
-                payload["path"] = save_result.get("path")
-        return payload
 
     def delete_behavior_catalog_item(
         self,
@@ -439,43 +214,10 @@ class ProjectWorkflowMixin:
         code: str,
         save: bool = True,
     ) -> Dict[str, Any]:
-        schema = getattr(self, "project_schema", None)
-        if schema is None:
-            return {"ok": False, "error": "No project schema is loaded."}
-        target_behavior = find_behavior(schema, code)
-        if target_behavior is None:
-            return {"ok": False, "error": f"Behavior '{code}' not found."}
-        updated_schema, ok, message = delete_behavior_definition(schema, code=code)
-        if not ok:
-            return {"ok": False, "error": message}
-        self.project_schema = updated_schema
-        try:
-            if hasattr(self, "pinned_flags"):
-                pinned_flags = dict(getattr(self, "pinned_flags", {}) or {})
-                if target_behavior.code in pinned_flags:
-                    pinned_flags.pop(target_behavior.code, None)
-                    self.loadFlags(pinned_flags)
-        except Exception as exc:
-            logger.debug(
-                "Failed removing deleted behavior '%s' from pinned flags: %s",
-                target_behavior.code,
-                exc,
-                exc_info=True,
-            )
-        self._refresh_behavior_catalog_views()
-        payload: Dict[str, Any] = {
-            "ok": True,
-            "message": message,
-            "code": target_behavior.code,
-        }
-        if save:
-            save_result = self.save_behavior_catalog()
-            payload["saved"] = bool(save_result.get("ok", False))
-            if not save_result.get("ok", False):
-                payload["save_error"] = save_result.get("error")
-            else:
-                payload["path"] = save_result.get("path")
-        return payload
+        return _behavior_catalog_controller_for(self).delete_item(
+            code=code,
+            save=save,
+        )
 
     def open_project_schema_dialog(self) -> None:
         """Open the schema editor dialog and persist changes."""
@@ -1451,371 +1193,69 @@ class ProjectWorkflowMixin:
         dataset_path: Optional[str] = None,
     ) -> None:
         """Open the training wizard for guided model training or few-shot fine-tuning."""
-        from annolid.gui.training_launch import detect_project_training_dataset
-        from annolid.gui.widgets.training_wizard import TrainingWizard
-
-        resolved_dataset = dataset_path or detect_project_training_dataset(self)
-
-        wizard = TrainingWizard(
-            dataset_path=resolved_dataset,
+        _training_wizard_controller_for(self).open_training_wizard(
             initial_weights=initial_weights,
             initial_backend=initial_backend,
-            parent=self,
+            dataset_path=dataset_path,
         )
-        wizard.training_requested.connect(self._on_training_requested)
-        if hasattr(self, "open_colab_studio"):
-            wizard.colab_requested.connect(
-                lambda cfg: self.open_colab_studio(
-                    initial_tab="train", training_config=cfg
-                )
-            )
-        wizard.exec_()
 
     def _on_training_requested(self, config: dict) -> None:
         """Handle training request from the wizard."""
-        from annolid.gui.training_launch import normalize_training_backend
-
-        backend = normalize_training_backend(config.get("backend", "yolo"))
-
-        if backend == "yolo":
-            started = self._start_yolo_training_from_wizard(config)
-        elif backend == "fast_pose":
-            started = self._start_fastpose_training_from_wizard(config)
-        elif backend == "dino_kpseg":
-            started = self._start_dino_training_from_wizard(config)
-        elif backend == "keypoint_rcnn":
-            started = self._start_keypoint_rcnn_training_from_wizard(config)
-        elif backend == "behavior_classifier":
-            started = self._start_behavior_classifier_training_from_wizard(config)
-        elif backend == "tcn_behavior":
-            started = self._start_tcn_behavior_training_from_wizard(config)
-        elif backend == "polygon_classifier":
-            started = self._start_polygon_classifier_training_from_wizard(config)
-        else:
-            started = self._start_maskrcnn_training_from_wizard(config)
-
-        if started is False:
-            return
-
-        open_tb = bool(config.get("open_tensorboard"))
-        if config.get("open_dashboard") or open_tb:
-            self._open_training_dashboard(
-                initial_tab="tensorboard" if open_tb else "monitor",
-                start_tensorboard=open_tb,
-            )
+        _training_wizard_controller_for(self).on_training_requested(config)
 
     def _start_yolo_training_from_wizard(self, config: dict) -> bool:
         """Start YOLO training with wizard configuration."""
-        try:
-            from annolid.gui.widgets.yolo_training_ui_shared import (
-                default_yolo_plots_enabled,
-            )
-
-            manager = (
-                self.ensure_yolo_training_manager()
-                if hasattr(self, "ensure_yolo_training_manager")
-                else getattr(self, "yolo_training_manager", None)
-            )
-            if manager is None:
-                return False
-
-            selected_model = str(config.get("model") or "yolo11n-seg.pt").strip()
-            selected_candidate = Path(selected_model).expanduser()
-            if selected_candidate.is_file():
-                model_path: Optional[str] = str(selected_candidate.resolve())
-                yolo_model_file = selected_candidate.name
-            else:
-                model_path = None
-                yolo_model_file = selected_model
-
-            train_overrides: dict = {}
-            for key in (
-                "lr0",
-                "lrf",
-                "weight_decay",
-                "patience",
-                "close_mosaic",
-                "optimizer",
-                "cos_lr",
-                "cache",
-            ):
-                if key in config and config[key] is not None:
-                    train_overrides[key] = config[key]
-            freeze_val = config.get("freeze")
-            if freeze_val is not None and int(freeze_val) > 0:
-                train_overrides["freeze"] = int(freeze_val)
-
-            plots_val = (
-                bool(config["plots"])
-                if "plots" in config and config["plots"] is not None
-                else default_yolo_plots_enabled()
-            )
-            resume_val = bool(config.get("resume", False))
-
-            started = bool(
-                manager.start_training(
-                    yolo_model_file=yolo_model_file,
-                    model_path=model_path,
-                    data_config_path=config.get("dataset_path"),
-                    epochs=int(config.get("epochs", 100)),
-                    image_size=int(config.get("imgsz", 640)),
-                    batch_size=int(config.get("batch", 8)),
-                    device=config.get("device", ""),
-                    plots=plots_val,
-                    train_overrides=train_overrides or None,
-                    out_dir=config.get("output_dir"),
-                    resume=resume_val,
-                )
-            )
-            if started:
-                self.statusBar().showMessage(self.tr("YOLO training started"), 3000)
-            return started
-        except Exception as e:
-            QtWidgets.QMessageBox.critical(
-                self,
-                self.tr("Training Error"),
-                self.tr("Failed to start training: %s") % str(e),
-            )
-            return False
+        return _training_wizard_controller_for(self).start_yolo_training_from_wizard(
+            config
+        )
 
     def _start_dino_training_from_wizard(self, config: dict) -> bool:
         """Start DINO KPSEG training with wizard configuration."""
-        try:
-            from annolid.segmentation.dino_kpseg import defaults as dino_defaults
-
-            manager = (
-                self.ensure_dino_kpseg_training_manager()
-                if hasattr(self, "ensure_dino_kpseg_training_manager")
-                else getattr(self, "dino_kpseg_training_manager", None)
-            )
-            if manager is None:
-                return False
-            started = bool(
-                manager.start_training(
-                    data_config_path=config.get("dataset_path"),
-                    data_format=str(config.get("data_format", "auto") or "auto"),
-                    out_dir=config.get("output_dir"),
-                    model_name=config.get("model"),
-                    short_side=config.get("short_side", dino_defaults.SHORT_SIDE),
-                    layers=config.get("layers", dino_defaults.LAYERS),
-                    radius_px=config.get("radius_px", dino_defaults.RADIUS_PX),
-                    hidden_dim=config.get("hidden_dim", dino_defaults.HIDDEN_DIM),
-                    lr=config.get("lr", dino_defaults.LR),
-                    epochs=config.get("epochs", dino_defaults.EPOCHS),
-                    batch_size=config.get("batch", dino_defaults.BATCH),
-                    threshold=config.get("threshold", dino_defaults.THRESHOLD),
-                    bce_type=config.get("bce_type", dino_defaults.BCE_TYPE),
-                    focal_alpha=config.get("focal_alpha", dino_defaults.FOCAL_ALPHA),
-                    focal_gamma=config.get("focal_gamma", dino_defaults.FOCAL_GAMMA),
-                    device=config.get("device", ""),
-                    cache_features=config.get("cache_features", True),
-                    head_type=config.get("head_type", dino_defaults.HEAD_TYPE),
-                    attn_heads=config.get("attn_heads", dino_defaults.ATTN_HEADS),
-                    attn_layers=config.get("attn_layers", dino_defaults.ATTN_LAYERS),
-                    obj_loss_weight=config.get(
-                        "obj_loss_weight", dino_defaults.OBJ_LOSS_WEIGHT
-                    ),
-                    box_loss_weight=config.get(
-                        "box_loss_weight", dino_defaults.BOX_LOSS_WEIGHT
-                    ),
-                    inst_loss_weight=config.get(
-                        "inst_loss_weight", dino_defaults.INST_LOSS_WEIGHT
-                    ),
-                    multitask_aux_warmup_epochs=config.get(
-                        "multitask_aux_warmup_epochs",
-                        dino_defaults.MULTITASK_AUX_WARMUP_EPOCHS,
-                    ),
-                    freeze_bn=config.get("freeze_bn", None),
-                )
-            )
-            if started:
-                self.statusBar().showMessage(
-                    self.tr("DINO KPSEG training started"), 3000
-                )
-            return started
-        except Exception as e:
-            QtWidgets.QMessageBox.critical(
-                self,
-                self.tr("Training Error"),
-                self.tr("Failed to start training: %s") % str(e),
-            )
-            return False
+        return _training_wizard_controller_for(self).start_dino_training_from_wizard(
+            config
+        )
 
     def _start_maskrcnn_training_from_wizard(self, config: dict) -> bool:
         """Start Torchvision Mask R-CNN training with wizard configuration."""
-        return self._start_rcnn_training_from_wizard("maskrcnn", config)
+        return _training_wizard_controller_for(
+            self
+        ).start_maskrcnn_training_from_wizard(config)
 
     def _start_keypoint_rcnn_training_from_wizard(self, config: dict) -> bool:
         """Start Torchvision Keypoint R-CNN training with wizard configuration."""
-        return self._start_rcnn_training_from_wizard("keypoint_rcnn", config)
+        return _training_wizard_controller_for(
+            self
+        ).start_keypoint_rcnn_training_from_wizard(config)
 
     def _start_rcnn_training_from_wizard(self, backend: str, config: dict) -> bool:
         """Delegate wizard Mask R-CNN / Keypoint R-CNN launches to the shared launcher."""
-        launcher = getattr(self, "_launch_rcnn_training", None)
-        if not callable(launcher):
-            self.statusBar().showMessage(
-                self.tr("Torchvision R-CNN training launcher is unavailable."), 5000
-            )
-            return False
-        dataset_path = str(config.get("dataset_path") or "").strip()
-        if not dataset_path:
-            QtWidgets.QMessageBox.warning(
-                self,
-                self.tr("Missing Dataset"),
-                self.tr(
-                    "Please select a COCO dataset folder before starting training."
-                ),
-            )
-            return False
-        return bool(
-            launcher(
-                backend=backend,
-                dataset_path=dataset_path,
-                out_dir=config.get("output_dir"),
-                max_iterations=int(config.get("max_iterations", 2000)),
-                batch_size=int(config.get("batch", 2)),
-                weights=config.get("weights"),
-                base_lr=config.get("base_lr"),
-                score_threshold=config.get("score_threshold"),
-                checkpoint_period=config.get("checkpoint_period"),
-                model_arch=config.get("model_arch"),
-            )
+        return _training_wizard_controller_for(self).start_rcnn_training_from_wizard(
+            backend, config
         )
 
     def _start_fastpose_training_from_wizard(self, config: dict) -> bool:
         """Delegate wizard Annolid FastPose launches to the shared launcher."""
-        launcher = getattr(self, "_launch_fastpose_training", None)
-        if not callable(launcher):
-            self.statusBar().showMessage(
-                self.tr("FastPose training launcher is unavailable."), 5000
-            )
-            return False
-        dataset_path = str(config.get("dataset_path") or "").strip()
-        if not dataset_path:
-            QtWidgets.QMessageBox.warning(
-                self,
-                self.tr("Missing Dataset"),
-                self.tr("Please select a pose dataset before starting training."),
-            )
-            return False
-        return bool(
-            launcher(
-                data_path=dataset_path,
-                out_dir=config.get("output_dir"),
-                backbone=str(config.get("backbone") or "resnet18"),
-                variant=str(config.get("variant") or "small"),
-                mode=str(config.get("mode") or "auto"),
-                input_size=str(config.get("input_size") or "256"),
-                epochs=int(config.get("epochs", 35)),
-                batch_size=int(config.get("batch", 16)),
-                lr=float(config.get("lr", 2.0e-3)),
-                device=config.get("device", "auto"),
-                pretrained=bool(config.get("pretrained", True)),
-                export_onnx=bool(config.get("export_onnx", True)),
-                seed=int(config.get("seed", 42)),
-                pose_schema=config.get("pose_schema"),
-            )
-        )
+        return _training_wizard_controller_for(
+            self
+        ).start_fastpose_training_from_wizard(config)
 
     def _start_behavior_classifier_training_from_wizard(self, config: dict) -> bool:
         """Delegate wizard Behavior Classifier launches to the shared launcher."""
-        launcher = getattr(self, "_launch_behavior_classifier_training", None)
-        if not callable(launcher):
-            self.statusBar().showMessage(
-                self.tr("Behavior Classifier launcher is unavailable."), 5000
-            )
-            return False
-        dataset_path = str(config.get("dataset_path") or "").strip()
-        if not dataset_path:
-            QtWidgets.QMessageBox.warning(
-                self,
-                self.tr("Missing Dataset"),
-                self.tr(
-                    "Please select a labeled video folder before starting training."
-                ),
-            )
-            return False
-        return bool(
-            launcher(
-                video_folder=dataset_path,
-                out_dir=config.get("output_dir"),
-                feature_backbone=str(config.get("feature_backbone") or "dinov3"),
-                epochs=int(config.get("epochs", 10)),
-                batch_size=int(config.get("batch", 1)),
-                learning_rate=float(config.get("learning_rate", 1e-3)),
-                validation_split=float(config.get("validation_split", 0.2)),
-                dinov3_model_name=config.get("dinov3_model_name"),
-                unfreeze_dinov3=bool(config.get("unfreeze_dinov3", False)),
-                transformer_dim=config.get("transformer_dim"),
-                feature_dim=config.get("feature_dim"),
-                device=config.get("device"),
-            )
-        )
+        return _training_wizard_controller_for(
+            self
+        ).start_behavior_classifier_training_from_wizard(config)
 
     def _start_tcn_behavior_training_from_wizard(self, config: dict) -> bool:
         """Delegate wizard TCN Behavior launches to the shared launcher."""
-        launcher = getattr(self, "_launch_tcn_behavior_training", None)
-        if not callable(launcher):
-            self.statusBar().showMessage(
-                self.tr("TCN Behavior launcher is unavailable."), 5000
-            )
-            return False
-        dataset_path = str(config.get("dataset_path") or "").strip()
-        if not dataset_path:
-            QtWidgets.QMessageBox.warning(
-                self,
-                self.tr("Missing Config"),
-                self.tr(
-                    "Please select a TCN behavior YAML config before starting training."
-                ),
-            )
-            return False
-        return bool(
-            launcher(
-                config_path=dataset_path,
-                out_dir=config.get("output_dir"),
-                checkpoint_name=str(config.get("checkpoint_name") or "best_model.pt"),
-                epochs=config.get("epochs"),
-                device=config.get("device"),
-            )
-        )
+        return _training_wizard_controller_for(
+            self
+        ).start_tcn_behavior_training_from_wizard(config)
 
     def _start_polygon_classifier_training_from_wizard(self, config: dict) -> bool:
         """Delegate wizard Polygon Classifier launches to the shared launcher."""
-        launcher = getattr(self, "_launch_polygon_classifier_training", None)
-        if not callable(launcher):
-            self.statusBar().showMessage(
-                self.tr("Polygon Classifier launcher is unavailable."), 5000
-            )
-            return False
-        dataset_path = str(config.get("dataset_path") or "").strip()
-        if not dataset_path:
-            QtWidgets.QMessageBox.warning(
-                self,
-                self.tr("Missing Input"),
-                self.tr(
-                    "Please select a polygon run_config.yaml or train feature CSV."
-                ),
-            )
-            return False
-        return bool(
-            launcher(
-                input_path=dataset_path,
-                out_dir=config.get("output_dir"),
-                model_type=str(config.get("model_type") or "tcn"),
-                test_csv=config.get("test_csv"),
-                run_name=str(config.get("run_name") or "exp"),
-                num_epochs=config.get("epochs"),
-                batch_size=config.get("batch"),
-                learning_rate=config.get("learning_rate"),
-                window_size=config.get("window_size"),
-                hidden_dim=config.get("hidden_dim"),
-                num_residual_blocks=config.get("num_residual_blocks"),
-                kernel_size=config.get("kernel_size"),
-                dropout=config.get("dropout"),
-                device=config.get("device"),
-            )
-        )
+        return _training_wizard_controller_for(
+            self
+        ).start_polygon_classifier_training_from_wizard(config)
 
     def _open_training_dashboard(
         self,
@@ -1825,56 +1265,11 @@ class ProjectWorkflowMixin:
         start_tensorboard: bool = False,
     ) -> None:
         """Open the unified Training Monitor & Visualization Dashboard."""
-        try:
-            open_fn = getattr(self, "open_training_dashboard", None)
-            if callable(open_fn):
-                open_fn(
-                    initial_tab=initial_tab,
-                    run_dir=run_dir,
-                    start_tensorboard=start_tensorboard,
-                )
-                return
-
-            from annolid.gui.widgets.training_dashboard import TrainingDashboardDialog
-
-            dialog = getattr(self, "_training_dashboard_dialog", None)
-            if dialog is None:
-                yolo_manager = (
-                    self.ensure_yolo_training_manager()
-                    if hasattr(self, "ensure_yolo_training_manager")
-                    else getattr(self, "yolo_training_manager", None)
-                )
-                dino_manager = (
-                    self.ensure_dino_kpseg_training_manager()
-                    if hasattr(self, "ensure_dino_kpseg_training_manager")
-                    else getattr(self, "dino_kpseg_training_manager", None)
-                )
-                dialog = TrainingDashboardDialog(settings=self.settings, parent=self)
-                if yolo_manager is not None:
-                    dialog.dashboard.register_training_manager(yolo_manager)
-                if dino_manager is not None:
-                    dialog.dashboard.register_training_manager(dino_manager)
-                dialog.finished.connect(
-                    lambda *_: setattr(self, "_training_dashboard_dialog", None)
-                )
-                dialog.destroyed.connect(
-                    lambda *_: setattr(self, "_training_dashboard_dialog", None)
-                )
-                self._training_dashboard_dialog = dialog
-
-            dialog.show()
-            dialog.setWindowState(dialog.windowState() & ~QtCore.Qt.WindowMinimized)
-            dialog.raise_()
-            dialog.activateWindow()
-            QtWidgets.QApplication.processEvents()
-            if run_dir is not None:
-                dialog.dashboard.select_run_dir(run_dir)
-            if initial_tab:
-                dialog.dashboard.select_tab(initial_tab)
-            if start_tensorboard:
-                dialog.dashboard.start_tensorboard_for_current_scope(switch_to_tab=True)
-        except Exception as e:
-            logger.debug(f"Could not open training dashboard: {e}")
+        _training_wizard_controller_for(self).open_training_dashboard(
+            initial_tab=initial_tab,
+            run_dir=run_dir,
+            start_tensorboard=start_tensorboard,
+        )
 
     def open_labeling_progress_dashboard(self) -> None:
         """Open the labeling progress dashboard (project stats + gamification)."""

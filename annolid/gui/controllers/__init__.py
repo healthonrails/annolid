@@ -10,19 +10,50 @@ _EXPORTS = {
         "annolid.gui.controllers.annotation_controller",
         "AnnotationController",
     ),
+    "BehaviorCatalogController": (
+        "annolid.gui.controllers.behavior_catalog_controller",
+        "BehaviorCatalogController",
+    ),
+    "BehaviorTimeBudgetController": (
+        "annolid.gui.controllers.behavior_time_budget_controller",
+        "BehaviorTimeBudgetController",
+    ),
+    "ColorTimelineController": (
+        "annolid.gui.controllers.color_timeline_controller",
+        "ColorTimelineController",
+    ),
+    "CsvConversionController": (
+        "annolid.gui.controllers.csv_conversion_controller",
+        "CsvConversionController",
+    ),
+    "DepthSamProxyController": (
+        "annolid.gui.controllers.depth_sam_proxy_controller",
+        "DepthSamProxyController",
+    ),
+    "DinoController": ("annolid.gui.controllers.dino", "DinoController"),
+    "FlagsController": ("annolid.gui.controllers.flags", "FlagsController"),
     "InferenceController": (
         "annolid.gui.controllers.inference_controller",
         "InferenceController",
+    ),
+    "MenuController": ("annolid.gui.controllers.menu", "MenuController"),
+    "ModelIdentityController": (
+        "annolid.gui.controllers.model_identity_controller",
+        "ModelIdentityController",
+    ),
+    "PredictionProcessorController": (
+        "annolid.gui.controllers.prediction_processor_controller",
+        "PredictionProcessorController",
     ),
     "ProjectController": (
         "annolid.gui.controllers.project_controller",
         "ProjectController",
     ),
-    "VideoController": ("annolid.gui.controllers.video_controller", "VideoController"),
+    "SchemaBehaviorLoaderController": (
+        "annolid.gui.controllers.schema_behavior_loader_controller",
+        "SchemaBehaviorLoaderController",
+    ),
     "TrackingController": ("annolid.gui.controllers.tracking", "TrackingController"),
-    "MenuController": ("annolid.gui.controllers.menu", "MenuController"),
-    "FlagsController": ("annolid.gui.controllers.flags", "FlagsController"),
-    "DinoController": ("annolid.gui.controllers.dino", "DinoController"),
     "TrackingDataController": (
         "annolid.gui.controllers.tracking_data",
         "TrackingDataController",
@@ -31,22 +62,11 @@ _EXPORTS = {
         "annolid.gui.controllers.tracking_segment_controller",
         "TrackingSegmentController",
     ),
-    "ModelIdentityController": (
-        "annolid.gui.controllers.model_identity_controller",
-        "ModelIdentityController",
+    "TrainingWizardController": (
+        "annolid.gui.controllers.training_wizard_controller",
+        "TrainingWizardController",
     ),
-    "DepthSamProxyController": (
-        "annolid.gui.controllers.depth_sam_proxy_controller",
-        "DepthSamProxyController",
-    ),
-    "CsvConversionController": (
-        "annolid.gui.controllers.csv_conversion_controller",
-        "CsvConversionController",
-    ),
-    "BehaviorTimeBudgetController": (
-        "annolid.gui.controllers.behavior_time_budget_controller",
-        "BehaviorTimeBudgetController",
-    ),
+    "VideoController": ("annolid.gui.controllers.video_controller", "VideoController"),
 }
 
 __all__ = list(_EXPORTS)

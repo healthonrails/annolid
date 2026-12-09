@@ -4,7 +4,18 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from annolid.gui.controllers._binding import resolve_window_controller
 from annolid.gui.controllers.csv_conversion_controller import CsvConversionController
+
+
+def _controller_for(host: object) -> CsvConversionController:
+    return resolve_window_controller(
+        host,
+        mixin_cls=CsvConversionMixin,
+        prop_name="csv_conversion_controller",
+        cache_attr="_csv_conversion_controller",
+        factory=CsvConversionController,
+    )
 
 
 class CsvConversionMixin:
@@ -12,11 +23,7 @@ class CsvConversionMixin:
 
     @property
     def csv_conversion_controller(self) -> CsvConversionController:
-        controller = getattr(self, "_csv_conversion_controller", None)
-        if controller is None:
-            controller = CsvConversionController(self)
-            self._csv_conversion_controller = controller
-        return controller
+        return _controller_for(self)
 
     def convert_json_to_tracked_csv(
         self,
@@ -24,7 +31,7 @@ class CsvConversionMixin:
         include_tracked_output=True,
         force_rewrite_tracking_csv=False,
     ):
-        self.csv_conversion_controller.convert_json_to_tracked_csv(
+        _controller_for(self).convert_json_to_tracked_csv(
             include_tracked_output=bool(include_tracked_output),
             force_rewrite_tracking_csv=bool(force_rewrite_tracking_csv),
         )
@@ -37,7 +44,7 @@ class CsvConversionMixin:
         include_tracked_output=True,
         force_rewrite_tracking_csv=False,
     ):
-        self.csv_conversion_controller.start_csv_conversion(
+        _controller_for(self).start_csv_conversion(
             out_folder,
             csv_output_path,
             include_tracked_output=bool(include_tracked_output),
@@ -45,13 +52,13 @@ class CsvConversionMixin:
         )
 
     def _on_csv_conversion_finished(self, result=None):
-        self.csv_conversion_controller.on_csv_conversion_finished(result)
+        _controller_for(self).on_csv_conversion_finished(result)
 
     def _connect_worker_signals(self):
-        self.csv_conversion_controller.connect_worker_signals()
+        _controller_for(self).connect_worker_signals()
 
     def _cleanup_csv_worker(self):
-        self.csv_conversion_controller.cleanup_csv_worker()
+        _controller_for(self).cleanup_csv_worker()
 
     def _stop_csv_worker(self):
-        self.csv_conversion_controller.stop_csv_worker()
+        _controller_for(self).stop_csv_worker()

@@ -432,7 +432,11 @@ def test_execution_paths_use_layer_imports() -> None:
     )
 
     schema_loader = (
-        repo_root / "annolid" / "gui" / "mixins" / "schema_behavior_loader_mixin.py"
+        repo_root
+        / "annolid"
+        / "gui"
+        / "controllers"
+        / "schema_behavior_loader_controller.py"
     ).read_text(encoding="utf-8")
     assert "from annolid.domain import (" in schema_loader
 
@@ -484,7 +488,19 @@ def test_execution_paths_use_layer_imports() -> None:
         repo_root / "annolid" / "gui" / "mixins" / "prediction_execution_mixin.py"
     ).read_text(encoding="utf-8")
     assert "from annolid.infrastructure import AnnotationStore" in prediction_execution
-    assert "from annolid.infrastructure.filesystem import (" in prediction_execution
+    assert _imports_symbol_from(
+        prediction_execution,
+        "annolid.infrastructure.filesystem",
+        "should_start_predictions_from_frame0",
+    )
+    prediction_processor = (
+        repo_root
+        / "annolid"
+        / "gui"
+        / "controllers"
+        / "prediction_processor_controller.py"
+    ).read_text(encoding="utf-8")
+    assert "from annolid.infrastructure.filesystem import (" in prediction_processor
 
     project_dialog = (
         repo_root / "annolid" / "gui" / "widgets" / "project_dialog.py"
