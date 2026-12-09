@@ -4,7 +4,6 @@ import argparse
 import math
 import os
 from pathlib import Path
-import tempfile
 from typing import Optional, Union
 
 import numpy as np
@@ -12,34 +11,10 @@ import pandas as pd
 
 
 def _atomic_write_csv(df: pd.DataFrame, output_path: Union[str, Path]) -> Path:
+    from annolid.utils.atomic_io import atomic_write_dataframe_csv as _write_csv
+
     target = Path(output_path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: Optional[Path] = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            newline="",
-            dir=str(target.parent),
-            prefix=f".{target.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            tmp_path = Path(handle.name)
-            df.to_csv(handle, index=False)
-            handle.flush()
-            try:
-                os.fsync(handle.fileno())
-            except OSError:
-                pass
-        os.replace(tmp_path, target)
-        tmp_path = None
-    finally:
-        if tmp_path is not None:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+    _write_csv(target, df, index=False)
     return target
 
 

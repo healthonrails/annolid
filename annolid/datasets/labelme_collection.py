@@ -15,8 +15,12 @@ from pathlib import Path
 from typing import Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 import yaml
-from annolid.utils.annotation_store import load_labelme_json
-from annolid.utils.atomic_io import atomic_write_text, install_file
+from annolid.utils.annotation_store import (
+    AnnotationStore,
+    AnnotationStoreError,
+    load_labelme_json,
+)
+from annolid.utils.atomic_io import atomic_write_json, atomic_write_text, install_file
 from annolid.utils.logger import logger
 from annolid.utils.log_paths import (
     APP_LABEL_INDEX_SUBDIR,
@@ -226,11 +230,12 @@ def build_label_index_record(
         "json_path": str(Path(json_path).expanduser().resolve()) if json_path else None,
     }
 
-    if json_path and Path(json_path).exists():
+    if json_path:
+        json_path_obj = Path(json_path)
         payload_data = (
             payload
             if isinstance(payload, dict)
-            else _load_labelme_payload(Path(json_path))
+            else _load_labelme_payload(json_path_obj)
         )
         if isinstance(payload_data, dict):
             shapes = payload_data.get("shapes", [])
@@ -247,8 +252,22 @@ def build_label_index_record(
                 if key in payload_data:
                     record[key] = payload_data.get(key)
 
+        stat_target = json_path_obj
+        if not stat_target.exists():
+            try:
+                candidate_store = AnnotationStore.for_frame_path(
+                    json_path_obj
+                ).store_path
+                if candidate_store.exists():
+                    stat_target = candidate_store
+            except (AnnotationStoreError, OSError, ValueError):
+                logger.debug(
+                    "Failed resolving annotation store stat target for %s",
+                    json_path_obj,
+                    exc_info=True,
+                )
         try:
-            stat = Path(json_path).stat()
+            stat = stat_target.stat()
         except OSError:
             pass
         else:
@@ -321,10 +340,9 @@ def index_labelme_pair(
 ) -> Optional[Dict[str, object]]:
     """Append one labeled pair to an index file (no file copying)."""
     json_path = Path(json_path)
-    if not json_path.exists():
-        return None
-
     payload = _load_labelme_payload(json_path)
+    if not json_path.exists() and payload is None:
+        return None
 
     if not include_empty and not is_labeled_labelme_json(json_path, payload=payload):
         return None
@@ -385,13 +403,19 @@ def collect_labelme_pair(
         manifest_name: Append collection events to this jsonl file in dataset_root.
     """
     json_path = Path(json_path)
-    if not json_path.exists():
+    json_on_disk = json_path.exists()
+    payload = None if json_on_disk else _load_labelme_payload(json_path)
+    if not json_on_disk and payload is None:
         return None
 
-    if not include_empty and not is_labeled_labelme_json(json_path):
+    if not include_empty and not is_labeled_labelme_json(json_path, payload=payload):
         return None
 
-    resolved_image = Path(image_path) if image_path else resolve_image_path(json_path)
+    resolved_image = (
+        Path(image_path)
+        if image_path
+        else resolve_image_path(json_path, payload=payload)
+    )
     if resolved_image is None or not resolved_image.exists():
         return None
 
@@ -416,11 +440,16 @@ def collect_labelme_pair(
     dest_json = dest_dir / json_path.name
     dest_image = dest_dir / resolved_image.name
 
-    _install_file(json_path, dest_json, mode=mode, overwrite=overwrite)
+    if json_on_disk:
+        _install_file(json_path, dest_json, mode=mode, overwrite=overwrite)
+    elif overwrite or not dest_json.exists():
+        _ensure_dir(dest_json.parent)
+        atomic_write_json(dest_json, payload, indent=2)
     _install_file(resolved_image, dest_image, mode=mode, overwrite=overwrite)
 
     manifest_path = dataset_root / manifest_name
     try:
+        json_stat_source = json_path if json_on_disk else dest_json
         record: Dict[str, object] = {
             "collected_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "mode": mode,
@@ -429,9 +458,9 @@ def collect_labelme_pair(
             "source_image": str(resolved_image.resolve()),
             "dest_json": str(dest_json),
             "dest_image": str(dest_image),
-            "source_json_mtime_ns": json_path.stat().st_mtime_ns,
+            "source_json_mtime_ns": json_stat_source.stat().st_mtime_ns,
             "source_image_mtime_ns": resolved_image.stat().st_mtime_ns,
-            "source_json_size": json_path.stat().st_size,
+            "source_json_size": json_stat_source.stat().st_size,
             "source_image_size": resolved_image.stat().st_size,
         }
         _ensure_dir(manifest_path.parent)
@@ -449,6 +478,29 @@ def collect_labelme_pair(
     )
 
 
+def _virtual_json_path_for_store_frame(
+    store_path: Path,
+    frame_num: int,
+    record: Optional[Dict[str, object]] = None,
+) -> Path:
+    store_dir = store_path.parent
+    if isinstance(record, dict):
+        raw_image_path = record.get("imagePath")
+        if (
+            isinstance(raw_image_path, str)
+            and raw_image_path.strip()
+            and "/" not in raw_image_path
+            and "\\" not in raw_image_path
+            and ".." not in raw_image_path
+        ):
+            candidate = (
+                store_dir / Path(raw_image_path.strip()).with_suffix(".json").name
+            )
+            if AnnotationStore.frame_number_from_path(candidate) == int(frame_num):
+                return candidate
+    return store_dir / f"{store_dir.name}_{int(frame_num):09d}.json"
+
+
 def iter_labelme_json_files(source: Path, *, recursive: bool = True) -> Iterator[Path]:
     source = Path(source)
     if source.is_file() and source.suffix.lower() == ".json":
@@ -458,10 +510,43 @@ def iter_labelme_json_files(source: Path, *, recursive: bool = True) -> Iterator
     if not source.exists():
         return
     globber = source.rglob if recursive else source.glob
+    seen_store_frames: Set[Tuple[Path, int]] = set()
     for path in globber("*.json"):
         if is_non_labelme_json(path):
             continue
+        frame_num = AnnotationStore.frame_number_from_path(path)
+        if frame_num is not None:
+            try:
+                seen_store_frames.add((path.parent.resolve(), int(frame_num)))
+            except OSError:
+                seen_store_frames.add((path.parent, int(frame_num)))
         yield path
+
+    for store_path in sorted(globber(f"*{AnnotationStore.STORE_SUFFIX}")):
+        if not store_path.is_file():
+            continue
+        expected_name = f"{store_path.parent.name}{AnnotationStore.STORE_SUFFIX}"
+        if store_path.name != expected_name:
+            continue
+        try:
+            store_dir_key = store_path.parent.resolve()
+        except OSError:
+            store_dir_key = store_path.parent
+        try:
+            records = AnnotationStore(store_path).iter_records()
+        except Exception:
+            continue
+        for frame_num in sorted(records):
+            frame_key = (store_dir_key, int(frame_num))
+            if frame_key in seen_store_frames:
+                continue
+            seen_store_frames.add(frame_key)
+            record = records.get(frame_num)
+            yield _virtual_json_path_for_store_frame(
+                store_path,
+                int(frame_num),
+                record if isinstance(record, dict) else None,
+            )
 
 
 def iter_labelme_pairs(

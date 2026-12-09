@@ -85,19 +85,9 @@ def get_segmentor(
 
 
 def get_freezing_results(results_dir, video_name):
-    filtered_results = []
-    res_files = os.listdir(results_dir)
-    for rf in res_files:
-        if video_name in rf:
-            if "_results.mp4" in rf:
-                filtered_results.append(rf)
-            if "_tracked.mp4" in rf:
-                filtered_results.append(rf)
-            if "_motion.csv" in rf:
-                filtered_results.append(rf)
-            if "nix.csv" in rf:
-                filtered_results.append(rf)
-    return filtered_results
+    from annolid.utils.files import get_freezing_results as _get_freezing_results
+
+    return _get_freezing_results(results_dir, video_name)
 
 
 def fill_missing_predictions(

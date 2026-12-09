@@ -273,6 +273,26 @@ def atomic_write_dataframe_csv(
                 pass
 
 
+def atomic_save_pil_image(image: Any, dest: Union[str, Path]) -> Path:
+    """Atomically save a Pillow image to ``dest`` via a sibling temp file."""
+    target = Path(dest)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    suffix = target.suffix or ".png"
+    tmp_path = target.with_name(
+        f".{target.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp{suffix}"
+    )
+    try:
+        image.save(tmp_path)
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return target
+
+
 def _atomic_copy2(src_path: Path, dst_path: Path) -> None:
     """Copy ``src_path`` to ``dst_path`` atomically via a synced sibling temp file."""
     tmp_path: Optional[Path] = None
@@ -363,6 +383,7 @@ def install_file(
 
 
 __all__ = [
+    "atomic_save_pil_image",
     "atomic_write_bytes",
     "atomic_write_dataframe_csv",
     "atomic_write_json",

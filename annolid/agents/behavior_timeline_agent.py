@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
 
@@ -248,8 +247,9 @@ def build_timeline(
 
 
 def save_timeline_json(timeline: List[Dict[str, Any]], out_path: str) -> None:
-    with open(out_path, "w", encoding="utf-8") as f:
-        json.dump(timeline, f, indent=2)
+    from annolid.utils.atomic_io import atomic_write_json
+
+    atomic_write_json(out_path, timeline, indent=2)
     logger.info(f"Saved timeline to {out_path}")
 
 

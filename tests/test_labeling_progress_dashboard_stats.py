@@ -112,3 +112,73 @@ def test_analyze_labeling_project_annotator_split(tmp_path: Path) -> None:
     assert file_map.get("bob", 0) == 1
     assert shape_map.get("alice", 0) == 1
     assert shape_map.get("bob", 0) == 1
+
+
+def test_analyze_labeling_project_counts_ndjson_store_with_disk_precedence(
+    tmp_path: Path,
+) -> None:
+    from annolid.utils.annotation_store import AnnotationStore
+
+    images = tmp_path / "images"
+    ann = tmp_path / "annotations" / "demo_video"
+    images.mkdir()
+    ann.mkdir(parents=True)
+    for i in range(4):
+        (images / f"demo_video_{i:09d}.png").write_bytes(b"PNG")
+
+    # Frame 0 exists on disk (manual seed) AND in NDJSON store; disk seed must take precedence.
+    _write_labelme_json(
+        ann / "demo_video_000000000.json",
+        label="manual_mouse",
+        annotator="alice",
+    )
+
+    store = AnnotationStore(ann / f"demo_video{AnnotationStore.STORE_SUFFIX}")
+    store.put_frame(
+        0,
+        {
+            "version": "5.0.0",
+            "flags": {"annotator": "bot"},
+            "shapes": [
+                {
+                    "label": "stale_ndjson_mouse",
+                    "points": [[0, 0], [2, 0], [2, 2]],
+                    "shape_type": "polygon",
+                }
+            ],
+            "imagePath": "demo_video_000000000.png",
+        },
+    )
+    store.put_frame(
+        1,
+        {
+            "version": "5.0.0",
+            "flags": {"annotator": "bot"},
+            "shapes": [
+                {
+                    "label": "tracked_mouse",
+                    "points": [[1, 1], [4, 1], [4, 4]],
+                    "shape_type": "polygon",
+                }
+            ],
+            "imagePath": "demo_video_000000001.png",
+        },
+    )
+    store.put_frame(
+        2,
+        {
+            "version": "5.0.0",
+            "flags": {},
+            "shapes": [],
+            "imagePath": "demo_video_000000002.png",
+        },
+    )
+
+    stats = analyze_labeling_project(project_root=tmp_path, annotation_root=ann)
+    assert stats.total_annotation_files == 3
+    assert stats.labeled_files == 2
+    assert stats.total_shapes == 2
+    labels = dict(stats.top_labels)
+    assert labels.get("manual_mouse") == 1
+    assert labels.get("tracked_mouse") == 1
+    assert "stale_ndjson_mouse" not in labels

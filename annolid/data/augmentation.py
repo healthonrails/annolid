@@ -1,5 +1,4 @@
 import imageio
-import json
 from pathlib import Path
 import pandas as pd
 import collections
@@ -89,8 +88,11 @@ class Augmentation(LabelStats):
                         label_file["imageData"] = None
                         label_file["imagePath"] = aug_img_path.name
                         label_file["shapes"][i]["points"] = aug_points.tolist()
-                        with open(aug_json_path, "w") as f:
-                            json.dump(label_file, f, ensure_ascii=False, indent=2)
+                        from annolid.utils.atomic_io import atomic_write_json
+
+                        atomic_write_json(
+                            aug_json_path, label_file, ensure_ascii=False, indent=2
+                        )
 
                     self.augment_list.append(lf)
         return set(self.augment_list)

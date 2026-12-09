@@ -68,10 +68,11 @@ class CalMS21ToLabelme:
                         frame_idx,
                     )
 
-                    # Save LabelMe JSON
+                    # Save LabelMe JSON atomically
+                    from annolid.utils.atomic_io import atomic_write_json
+
                     json_path = video_dir / f"{self.video_name}_{frame_idx:09d}.json"
-                    with open(json_path, "w") as f:
-                        json.dump(labelme_json, f, indent=2)
+                    atomic_write_json(json_path, labelme_json, indent=2)
 
     def _create_labelme_json(
         self,

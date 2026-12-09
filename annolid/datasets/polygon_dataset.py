@@ -15,6 +15,7 @@ from annolid.datasets.polygon_utils import (
     load_annotation,
     resample_polygon,
 )
+from annolid.utils.annotation_store import AnnotationStore
 from annolid.utils.logger import logger
 
 __all__ = [
@@ -26,18 +27,13 @@ __all__ = [
 ]
 
 
-def extract_polygons_from_frame(
-    json_path: Path, num_points: int
-) -> Optional[List[List[List[float]]]]:
-    """Extract and resample up to two polygons from a LabelMe JSON frame."""
-    data = load_annotation(json_path)
-    if data is None:
-        return None
-
+def _extract_polygons_from_payload(
+    data: dict, num_points: int, *, context: str = ""
+) -> List[List[List[float]]]:
     polygons = list_polygons(
         data.get("shapes", []),
         max_polygons=2,
-        context=str(json_path),
+        context=context,
     )
     while len(polygons) < 2:
         polygons.append([])
@@ -49,17 +45,64 @@ def extract_polygons_from_frame(
     return processed
 
 
+def extract_polygons_from_frame(
+    json_path: Path, num_points: int
+) -> Optional[List[List[List[float]]]]:
+    """Extract and resample up to two polygons from a LabelMe JSON frame."""
+    data = load_annotation(json_path)
+    if data is None:
+        return None
+    return _extract_polygons_from_payload(data, num_points, context=str(json_path))
+
+
 def process_sequence(
     sequence_path: Path, num_points: int
 ) -> Dict[str, List[List[List[float]]]]:
-    """Process every frame JSON in a sequence directory."""
-    frames_keypoints: List[List[List[List[float]]]] = []
+    """Process frame annotations from discrete JSON files and AnnotationStore NDJSON."""
+    frames_by_key: Dict[tuple[int, int, str], List[List[List[float]]]] = {}
+    seen_frame_numbers: set[int] = set()
+
     for json_file in sorted(sequence_path.glob("*.json")):
         keypoints = extract_polygons_from_frame(json_file, num_points)
         if keypoints is None:
             logger.warning("Skipping frame %s due to extraction error.", json_file)
             continue
-        frames_keypoints.append(keypoints)
+        frame_num = AnnotationStore.frame_number_from_path(json_file)
+        if frame_num is not None:
+            seen_frame_numbers.add(int(frame_num))
+            key = (0, int(frame_num), json_file.name)
+        else:
+            key = (1, 0, json_file.name)
+        frames_by_key[key] = keypoints
+
+    for store_path in sorted(sequence_path.glob(f"*{AnnotationStore.STORE_SUFFIX}")):
+        if not store_path.is_file():
+            continue
+        try:
+            records = AnnotationStore(store_path).iter_records()
+        except Exception as exc:
+            logger.warning(
+                "Skipping annotation store %s due to read error: %s",
+                store_path,
+                exc,
+            )
+            continue
+        for frame_num in sorted(records):
+            if int(frame_num) in seen_frame_numbers:
+                continue
+            payload = records[frame_num]
+            if not isinstance(payload, dict):
+                continue
+            seen_frame_numbers.add(int(frame_num))
+            frames_by_key[(0, int(frame_num), f"{store_path.name}#{frame_num}")] = (
+                _extract_polygons_from_payload(
+                    payload,
+                    num_points,
+                    context=f"{store_path}#{frame_num}",
+                )
+            )
+
+    frames_keypoints = [frames_by_key[k] for k in sorted(frames_by_key)]
     return {"keypoints": frames_keypoints}
 
 

@@ -64,10 +64,11 @@ def save_json(data: List[Dict[str, Any]], file_path: str) -> None:
         file_path (str): Path to the output JSON file.
     """
     try:
-        with open(file_path, "w") as outfile:
-            json.dump(data, outfile, indent=2)
+        from annolid.utils.atomic_io import atomic_write_json
+
+        atomic_write_json(file_path, data, indent=2)
         print(f"Transformed dataset saved to {file_path}")
-    except IOError:
+    except OSError:
         print(f"Error: Unable to save file at {file_path}")
 
 

@@ -8,10 +8,8 @@ from __future__ import annotations
 
 import csv
 from dataclasses import dataclass, field
-import os
 from pathlib import Path
 import re
-import tempfile
 from typing import Any, Optional, Sequence
 
 import numpy as np
@@ -60,34 +58,10 @@ def sanitize_nix_channel_name(name: str) -> str:
 
 def atomic_write_dataframe_csv(df: pd.DataFrame, output_path: str | Path) -> Path:
     """Atomically write ``df`` to ``output_path`` via temporary file + ``os.replace``."""
+    from annolid.utils.atomic_io import atomic_write_dataframe_csv as _write_csv
+
     target = Path(output_path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: Optional[Path] = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            newline="",
-            dir=str(target.parent),
-            prefix=f".{target.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            tmp_path = Path(handle.name)
-            df.to_csv(handle, index=False)
-            handle.flush()
-            try:
-                os.fsync(handle.fileno())
-            except OSError:
-                pass
-        os.replace(tmp_path, target)
-        tmp_path = None
-    finally:
-        if tmp_path is not None:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+    _write_csv(target, df, index=False)
     return target
 
 

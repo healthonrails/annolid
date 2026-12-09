@@ -1,12 +1,13 @@
 import os
-import json
 import argparse
 import glob
 import logging
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 from annolid.annotation.labelme2binarymasks import LabelMeProcessor
+from annolid.utils.annotation_store import AnnotationStore, load_labelme_json
 
 try:
     from scipy.ndimage import (
@@ -589,9 +590,10 @@ def add_key_points_to_labelme_json(
     int:
         Number of keypoint shapes added or updated.
     """
+    json_path_obj = Path(json_path)
+    is_disk_json = json_path_obj.exists()
     try:
-        with open(json_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        data = load_labelme_json(json_path_obj)
     except Exception as e:
         logging.error(f"Failed to load JSON file {json_path}: {e}")
         return 0
@@ -635,8 +637,19 @@ def add_key_points_to_labelme_json(
 
     if points_written > 0:
         try:
-            with open(json_path, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2)
+            if is_disk_json:
+                from annolid.utils.atomic_io import atomic_write_json
+
+                atomic_write_json(json_path, data, indent=2)
+            else:
+                frame_num = AnnotationStore.frame_number_from_path(json_path_obj)
+                store = AnnotationStore.for_frame_path(json_path_obj)
+                if frame_num is not None and store.store_path.exists():
+                    store.put_frame(int(frame_num), data)
+                else:
+                    from annolid.utils.atomic_io import atomic_write_json
+
+                    atomic_write_json(json_path, data, indent=2)
         except Exception as e:
             logging.error(f"Failed to save updated JSON file {json_path}: {e}")
             return 0
@@ -659,8 +672,7 @@ def extract_ground_truth_keypoints(json_path: str) -> Dict[str, Any]:
         Dictionary mapping keypoint labels to their coordinates.
     """
     try:
-        with open(json_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        data = load_labelme_json(json_path)
     except Exception as e:
         logging.error(f"Error loading {json_path}: {e}")
         return {}
@@ -691,6 +703,44 @@ def main(input_folder: str, instance_names: List[str]) -> Dict[str, int]:
     json_files = sorted(
         glob.glob(os.path.join(input_folder, "**/*.json"), recursive=True)
     )
+    seen_store_frames: set[Tuple[Path, int]] = set()
+    for jf in json_files:
+        jf_path = Path(jf)
+        frame_num = AnnotationStore.frame_number_from_path(jf_path)
+        if frame_num is not None:
+            try:
+                seen_store_frames.add((jf_path.parent.resolve(), int(frame_num)))
+            except OSError:
+                seen_store_frames.add((jf_path.parent, int(frame_num)))
+
+    input_root = Path(input_folder)
+    if input_root.is_dir():
+        for store_path in sorted(input_root.rglob(f"*{AnnotationStore.STORE_SUFFIX}")):
+            if not store_path.is_file():
+                continue
+            expected_name = f"{store_path.parent.name}{AnnotationStore.STORE_SUFFIX}"
+            if store_path.name != expected_name:
+                continue
+            try:
+                store_dir_key = store_path.parent.resolve()
+            except OSError:
+                store_dir_key = store_path.parent
+            try:
+                frame_nums = sorted(AnnotationStore(store_path).iter_records())
+            except Exception:
+                continue
+            for frame_num in frame_nums:
+                key = (store_dir_key, int(frame_num))
+                if key in seen_store_frames:
+                    continue
+                seen_store_frames.add(key)
+                json_files.append(
+                    str(
+                        store_path.parent
+                        / f"{store_path.parent.name}_{int(frame_num):09d}.json"
+                    )
+                )
+        json_files.sort()
     ground_truth_keypoints = None
     processed_files = 0
     points_written = 0

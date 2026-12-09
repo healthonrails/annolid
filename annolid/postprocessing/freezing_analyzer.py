@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import ast
 import logging
 import math
 import os
@@ -27,25 +26,9 @@ logger = logging.getLogger(__name__)
 
 def _parse_rle_mask(raw_mask: Any) -> Optional[dict[str, Any]]:
     """Safely parse a COCO RLE segmentation mask from a CSV cell or dict."""
-    if raw_mask is None:
-        return None
-    if isinstance(raw_mask, dict):
-        if "counts" in raw_mask and "size" in raw_mask:
-            return raw_mask
-        return None
-    if isinstance(raw_mask, (float, np.floating)):
-        return None
-    if isinstance(raw_mask, str):
-        text = raw_mask.strip()
-        if not text or text.lower() in {"none", "nan", "null"}:
-            return None
-        try:
-            parsed = ast.literal_eval(text)
-        except (ValueError, SyntaxError, TypeError):
-            return None
-        if isinstance(parsed, dict) and "counts" in parsed and "size" in parsed:
-            return parsed
-    return None
+    from annolid.postprocessing.glitter_behavior import parse_rle_mask
+
+    return parse_rle_mask(raw_mask)
 
 
 def _safe_finite_float(value: Any) -> Optional[float]:
@@ -64,34 +47,10 @@ def _derive_motion_csv_path(tracking_results_path: str | Path) -> Path:
 
 
 def _atomic_write_dataframe_csv(df: pd.DataFrame, output_path: str | Path) -> Path:
+    from annolid.utils.atomic_io import atomic_write_dataframe_csv as _write_csv
+
     target = Path(output_path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: Optional[Path] = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            newline="",
-            dir=str(target.parent),
-            prefix=f".{target.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            tmp_path = Path(handle.name)
-            df.to_csv(handle, index=False)
-            handle.flush()
-            try:
-                os.fsync(handle.fileno())
-            except OSError:
-                pass
-        os.replace(tmp_path, target)
-        tmp_path = None
-    finally:
-        if tmp_path is not None:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+    _write_csv(target, df, index=False)
     return target
 
 

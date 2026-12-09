@@ -1157,18 +1157,9 @@ class ImageEditingDockWidget(QtWidgets.QDockWidget):
 
 
 def _save_pil_atomic(image: Image.Image, dest: Path) -> None:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    suffix = dest.suffix or ".png"
-    tmp_path = dest.with_name(f".{dest.name}.{os.getpid()}.tmp{suffix}")
-    try:
-        image.save(tmp_path)
-        os.replace(tmp_path, dest)
-    except Exception:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    from annolid.utils.atomic_io import atomic_save_pil_image
+
+    atomic_save_pil_image(image, dest)
 
 
 def _point_to_xy(point) -> Tuple[float, float]:

@@ -18,8 +18,9 @@ class TrackingSegmentMixin:
             Path(self.video_file).suffix + ".segments.json"
         )
         try:
-            with open(sidecar_path, "w") as f:
-                json.dump(segments_as_dicts, f, indent=2)
+            from annolid.utils.atomic_io import atomic_write_json
+
+            atomic_write_json(sidecar_path, segments_as_dicts, indent=2)
             logger.info(f"Saved {len(segments_as_dicts)} segments to {sidecar_path}")
         except Exception as e:
             logger.error(f"Failed to save segments to {sidecar_path}: {e}")

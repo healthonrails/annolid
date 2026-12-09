@@ -13,7 +13,6 @@ CLI launcher pattern.
 from __future__ import annotations
 
 import csv
-import json
 import logging
 import os
 import time
@@ -955,9 +954,10 @@ class KeypointSegmentor:
             except Exception as exc:
                 self.logger.debug("log_pred_examples failed: %s", exc)
 
+        from annolid.utils.atomic_io import atomic_write_json
+
         results_file = Path(self.out_put_dir) / "coco_kp_results.json"
-        with open(results_file, "w") as f:
-            json.dump(results, f)
+        atomic_write_json(results_file, results)
 
         try:
             coco_dt = coco_gt.loadRes(str(results_file))

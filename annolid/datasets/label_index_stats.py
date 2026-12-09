@@ -122,11 +122,10 @@ def build_stats_from_label_index(
             else:
                 path_obj = path_obj.resolve()
 
-        if path_obj.exists():
-            try:
-                payload = load_labelme_json(path_obj)
-            except Exception:
-                payload = None
+        try:
+            payload = load_labelme_json(path_obj)
+        except Exception:
+            payload = None
 
         is_negative = False
         shapes = None

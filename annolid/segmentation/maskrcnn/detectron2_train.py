@@ -8,7 +8,6 @@ detectron2 — no external build-from-source dependency required.
 from __future__ import annotations
 
 import csv
-import json
 import logging
 import os
 import time
@@ -677,9 +676,10 @@ class Segmentor:
             self.logger.info("No detections on validation set.")
             return None
 
+        from annolid.utils.atomic_io import atomic_write_json
+
         results_file = Path(self.out_put_dir) / "coco_results.json"
-        with open(results_file, "w") as f:
-            json.dump(results, f)
+        atomic_write_json(results_file, results)
 
         coco_dt = coco_gt.loadRes(str(results_file))
         coco_eval = COCOeval(coco_gt, coco_dt, "bbox")

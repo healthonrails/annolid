@@ -3,13 +3,12 @@ import json
 import logging
 import re
 import cv2
-import glob as gb
+import glob
 import os
 import os.path as osp
 import subprocess
 import platform
 import shutil
-import glob
 import tempfile
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -468,7 +467,7 @@ def create_tracking_csv_file(
 # Function to clone a Git repository
 
 
-def clone_git_repository(repo_url, destination_path):
+def clone_git_repository(repo_url, destination_path, *, timeout: float = 300.0):
     from urllib.parse import urlparse
 
     url_text = str(repo_url or "").strip()
@@ -479,19 +478,21 @@ def clone_git_repository(repo_url, destination_path):
         raise ValueError(f"Unsupported git repository URL scheme: {parsed.scheme!r}")
     if url_text.lower().startswith("ext::"):
         raise ValueError("Unsupported git ext:: transport.")
-    try:
-        # Create the destination directory if it doesn't exist
-        os.makedirs(destination_path, exist_ok=True)
 
-        # Execute the Git clone command with `--` to prevent option injection.
+    # Create the destination directory if it doesn't exist
+    os.makedirs(destination_path, exist_ok=True)
+
+    # Execute the Git clone command with `--` to prevent option injection.
+    try:
         subprocess.run(
             ["git", "clone", "--", url_text, str(destination_path)],
             check=True,
+            timeout=float(timeout),
         )
-
-        print("Repository cloned successfully.")
-    except Exception as e:
-        print(f"Failed to clone repository: {e}")
+    except Exception as exc:
+        logger.error("Failed to clone repository %s: %s", url_text, exc)
+        raise
+    logger.info("Repository cloned successfully to %s", destination_path)
 
 
 # Function to download a file
@@ -593,17 +594,17 @@ def download_file(
                 )
 
 
-def open_or_start_file(file_name):
+def open_or_start_file(file_name, *, timeout: float = 15.0):
     resolved_target = str(Path(str(file_name)).expanduser().resolve())
     # macOS
     if platform.system() == "Darwin":
-        subprocess.call(("open", resolved_target))
+        subprocess.run(("open", resolved_target), check=False, timeout=timeout)
     # Windows
     elif platform.system() == "Windows":
         os.startfile(resolved_target)
     # linux
     else:
-        subprocess.call(("xdg-open", resolved_target))
+        subprocess.run(("xdg-open", resolved_target), check=False, timeout=timeout)
 
 
 def merge_annotation_folders(
@@ -697,7 +698,7 @@ def create_video_from_images(
         show_width (int): Width of the video display window. Default is 960.
         show_fps (int): Frames per second of the output video. Default is 20.
     """
-    saved_img_paths = gb.glob(img_folder + "/*." + suffix)
+    saved_img_paths = glob.glob(os.path.join(str(img_folder), f"*.{suffix}"))
 
     fps = show_fps
     size = (show_width, show_height)
@@ -754,7 +755,7 @@ def create_gif(
     import imageio
 
     # Get the paths of the images
-    saved_img_paths = gb.glob(os.path.join(str(img_folder), f"*.{suffix}"))
+    saved_img_paths = glob.glob(os.path.join(str(img_folder), f"*.{suffix}"))
 
     # Set the frames per second and size of the images
     fps = show_fps
