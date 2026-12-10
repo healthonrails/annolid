@@ -203,8 +203,8 @@ class AnnolidWindow(AnnolidWindowMixinBundle, AnnolidWindowBase):
         self._pose_schema: Optional[PoseSchema] = None
         self.behavior_controller.configure_from_schema(self.project_schema)
         self.annotation_dir = None
-        self.step_size = 5
-        self.stepSizeWidget = StepSizeWidget(5)
+        self.step_size = 1
+        self.stepSizeWidget = StepSizeWidget(1)
 
         self.prev_shapes = None
         self.pred_worker = None

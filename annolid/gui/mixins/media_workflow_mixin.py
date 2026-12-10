@@ -11,8 +11,7 @@ from qtpy.QtCore import Qt
 
 from annolid.data.audios import AudioLoader
 from annolid.gui.qt_threads import (
-    anchor_thread,
-    configure_worker_thread_stack,
+    attach_worker_to_thread,
     retire_thread,
 )
 from annolid.utils.logger import logger
@@ -200,10 +199,12 @@ class MediaWorkflowMixin:
     def _cancel_audio_loader_job(self) -> None:
         worker = getattr(self, "_audio_loader_worker", None)
         thread = getattr(self, "_audio_loader_thread", None)
+        bridge = getattr(self, "_audio_loader_bridge", None)
         setattr(self, "_audio_loader_worker", None)
         setattr(self, "_audio_loader_thread", None)
-        if thread is not None:
-            retire_thread(thread, worker, wait_ms=200, delete_later=True)
+        setattr(self, "_audio_loader_bridge", None)
+        if thread is not None or bridge is not None:
+            retire_thread(thread, worker, bridge=bridge, wait_ms=200, delete_later=True)
 
     def _ensure_audio_loader_async(self) -> None:
         """Start lazy audio decoding without blocking the UI thread."""
@@ -214,8 +215,17 @@ class MediaWorkflowMixin:
         ).strip()
         if not pending_video:
             return
-        if getattr(self, "_audio_loader_thread", None) is not None:
-            return
+        existing_thread = getattr(self, "_audio_loader_thread", None)
+        if existing_thread is not None:
+            is_running = False
+            try:
+                is_running_fn = getattr(existing_thread, "isRunning", None)
+                is_running = bool(is_running_fn()) if callable(is_running_fn) else True
+            except RuntimeError:
+                is_running = False
+            if is_running:
+                return
+            self._cancel_audio_loader_job()
         pending_fps = float(getattr(self, "_pending_audio_fps", 29.97) or 29.97)
         request_token = f"{pending_video}|{pending_fps:.6f}"
         setattr(self, "_pending_audio_request_token", request_token)
@@ -239,21 +249,24 @@ class MediaWorkflowMixin:
                     return
                 self.loaded.emit(loader, self._token)
 
-        thread = configure_worker_thread_stack(QtCore.QThread())
         worker = _AudioLoaderWorker(pending_video, pending_fps, request_token)
-        worker.moveToThread(thread)
-        anchor_thread(thread, worker)
+        thread, bridge = attach_worker_to_thread(worker, owner=self)
         thread.started.connect(worker.run, QtCore.Qt.QueuedConnection)
-        worker.loaded.connect(
-            self._on_audio_loader_async_ready, QtCore.Qt.QueuedConnection
+        bridge.connect(
+            worker.loaded,
+            self._on_audio_loader_async_ready,
+            arity=2,
         )
-        worker.failed.connect(
-            self._on_audio_loader_async_failed, QtCore.Qt.QueuedConnection
+        bridge.connect(
+            worker.failed,
+            self._on_audio_loader_async_failed,
+            arity=2,
         )
         worker.loaded.connect(thread.quit, QtCore.Qt.DirectConnection)
         worker.failed.connect(thread.quit, QtCore.Qt.DirectConnection)
         setattr(self, "_audio_loader_worker", worker)
         setattr(self, "_audio_loader_thread", thread)
+        setattr(self, "_audio_loader_bridge", bridge)
         thread.start()
 
     @QtCore.Slot(object, str)
@@ -282,11 +295,23 @@ class MediaWorkflowMixin:
             current_frame = int(getattr(self, "frame_number", 0) or 0)
             play_sync = getattr(self, "_play_synchronized_video_audio", None)
             if callable(play_sync):
-                with contextlib.suppress(Exception):
+                try:
                     play_sync(current_frame)
+                except Exception:
+                    logger.debug(
+                        "Failed starting synchronized video audio at frame %s.",
+                        current_frame,
+                        exc_info=True,
+                    )
             else:
-                with contextlib.suppress(Exception):
+                try:
                     self._audio_loader.play(start_frame=current_frame)
+                except Exception:
+                    logger.debug(
+                        "Failed starting video audio playback at frame %s.",
+                        current_frame,
+                        exc_info=True,
+                    )
             if hasattr(self, "_anchor_playback_clock"):
                 self._anchor_playback_clock(current_frame)
 

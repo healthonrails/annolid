@@ -266,6 +266,31 @@ class PlaybackDrawMixin:
                 timer.timeout.connect(self.openNextImg)
                 self.timer = timer
             if not timer.isActive():
+                num_frames = getattr(self, "num_frames", None)
+                try:
+                    total_frames = int(num_frames) if num_frames is not None else 0
+                except (TypeError, ValueError):
+                    total_frames = 0
+                current_frame = int(getattr(self, "frame_number", 0) or 0)
+                if total_frames > 1 and current_frame >= total_frames - 1:
+                    set_frame = getattr(self, "set_frame_number", None)
+                    if callable(set_frame):
+                        prev_suppress = bool(
+                            getattr(self, "_suppress_audio_seek", False)
+                        )
+                        self._suppress_audio_seek = True
+                        try:
+                            set_frame(0)
+                        finally:
+                            self._suppress_audio_seek = prev_suppress
+                    else:
+                        self.frame_number = 0
+                    if int(getattr(self, "frame_number", 0) or 0) >= total_frames - 1:
+                        self.isPlaying = False
+                        self._reset_playback_clock()
+                        if hasattr(self, "_set_play_button_state"):
+                            self._set_play_button_state(False)
+                        return
                 if hasattr(self, "_play_synchronized_video_audio"):
                     self._play_synchronized_video_audio(
                         self.frame_number, ensure_ready=True

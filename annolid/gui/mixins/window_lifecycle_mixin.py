@@ -234,7 +234,7 @@ class WindowLifecycleMixin:
             self.timeline_panel.set_time_range(0, 0)
             self.timeline_panel.set_current_frame(0)
         self._apply_timeline_dock_visibility(video_open=False)
-        self.step_size = 5
+        self.step_size = 1
         self.video_results_folder = None
         self.behavior_controller.clear()
         self.behavior_log_widget.clear()

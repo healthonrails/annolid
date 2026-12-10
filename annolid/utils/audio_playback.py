@@ -136,6 +136,8 @@ def _prepare_audio_array(samples) -> Optional[np.ndarray]:
         # Normalize librosa-style (channels, frames) to PortAudio (frames, channels).
         if arr.shape[0] <= 8 and arr.shape[1] > arr.shape[0]:
             arr = arr.T
+        if arr.shape[1] == 1:
+            arr = arr[:, 0]
         arr = np.ascontiguousarray(arr)
     else:
         arr = np.ascontiguousarray(arr.reshape(-1))
@@ -367,6 +369,120 @@ def _start_output_stream_locked(arr: np.ndarray, sample_rate: int) -> bool:
         return False
 
 
+def _default_output_device_params() -> tuple[Optional[int], Optional[int]]:
+    """Best-effort query of default output device ``(samplerate, max_channels)``."""
+    if sd is None:
+        return None, None
+    query_fn = getattr(sd, "query_devices", None)
+    if not callable(query_fn):
+        return None, None
+    dev = None
+    try:
+        dev = query_fn(kind="output")
+    except TypeError:
+        try:
+            devices = query_fn()
+            if isinstance(devices, (list, tuple)):
+                dev = next(
+                    (
+                        d
+                        for d in devices
+                        if isinstance(d, dict) and d.get("max_output_channels", 0) > 0
+                    ),
+                    None,
+                )
+        except Exception:
+            dev = None
+    except Exception:
+        dev = None
+
+    if not isinstance(dev, dict):
+        return None, None
+
+    dev_sr: Optional[int] = None
+    raw_sr = dev.get("default_samplerate")
+    if raw_sr is not None:
+        try:
+            parsed_sr = float(raw_sr)
+            if math.isfinite(parsed_sr) and parsed_sr > 0.0:
+                dev_sr = int(round(parsed_sr))
+        except (TypeError, ValueError):
+            dev_sr = None
+
+    max_ch: Optional[int] = None
+    raw_ch = dev.get("max_output_channels")
+    if raw_ch is not None:
+        try:
+            parsed_ch = int(raw_ch)
+            if parsed_ch > 0:
+                max_ch = parsed_ch
+        except (TypeError, ValueError):
+            max_ch = None
+
+    return dev_sr, max_ch
+
+
+def _resample_playback_array(arr: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
+    """Resample 1D or 2D ``(frames, channels)`` float32 audio for device playback."""
+    if dst_sr <= 0 or src_sr <= 0 or dst_sr == src_sr or arr.shape[0] == 0:
+        return arr
+    from annolid.core.media.audio import _resample_linear_float32
+
+    target_len = max(1, int(round(arr.shape[0] * (float(dst_sr) / float(src_sr)))))
+    if arr.ndim == 1:
+        return np.ascontiguousarray(
+            _resample_linear_float32(arr, target_len), dtype=np.float32
+        )
+    cols = [
+        _resample_linear_float32(arr[:, ch], target_len)
+        for ch in range(int(arr.shape[1]))
+    ]
+    return np.ascontiguousarray(np.column_stack(cols), dtype=np.float32)
+
+
+def _adapt_audio_for_output_device(
+    arr: np.ndarray,
+    sample_rate: int,
+    *,
+    force_stereo_if_mono: bool = False,
+) -> Optional[tuple[np.ndarray, int]]:
+    """Adapt sample rate and channel layout to the active output device.
+
+    Returns ``(adapted_array, adapted_sr)`` when at least one parameter changed,
+    or ``None`` if no adaptation differs from ``(arr, sample_rate)``.
+    """
+    dev_sr, max_out_ch = _default_output_device_params()
+    target_sr = int(dev_sr) if dev_sr and dev_sr > 0 else 48_000
+    out = arr
+    changed = False
+
+    if target_sr != int(sample_rate):
+        out = _resample_playback_array(out, int(sample_rate), target_sr)
+        changed = True
+
+    channels = 1 if out.ndim == 1 else int(out.shape[1])
+    if max_out_ch is not None and channels > max_out_ch:
+        if max_out_ch == 1:
+            out = np.ascontiguousarray(
+                np.mean(out, axis=1, dtype=np.float32), dtype=np.float32
+            )
+        else:
+            out = np.ascontiguousarray(out[:, :max_out_ch], dtype=np.float32)
+        changed = True
+    elif (
+        force_stereo_if_mono
+        and channels == 1
+        and (max_out_ch is None or max_out_ch >= 2)
+    ):
+        mono = out if out.ndim == 1 else out[:, 0]
+        out = np.ascontiguousarray(np.column_stack((mono, mono)), dtype=np.float32)
+        changed = True
+
+    if not changed:
+        return None
+    return out, target_sr
+
+
 def play_audio_buffer(samples, sample_rate: int, *, blocking: bool = False) -> bool:
     """
     Attempts to play ``samples`` using sounddevice.
@@ -374,7 +490,6 @@ def play_audio_buffer(samples, sample_rate: int, *, blocking: bool = False) -> b
     Returns True when playback started and False when audio was skipped because
     no device is available or an error occurred.
     """
-    global _PLAYBACK_GENERATION
     if samples is None or getattr(samples, "size", 0) == 0:
         return False
     if sample_rate is None or int(sample_rate) <= 0:
@@ -393,11 +508,30 @@ def play_audio_buffer(samples, sample_rate: int, *, blocking: bool = False) -> b
     sr = int(sample_rate)
     with _STREAM_LOCK:
         _close_active_stream_locked()
-        if not blocking and _start_output_stream_locked(arr, sr):
-            return True
+        has_output_stream = getattr(sd, "OutputStream", None) is not None
+        if not blocking and has_output_stream:
+            if _start_output_stream_locked(arr, sr):
+                return True
+            for force_stereo in (False, True):
+                adapted = _adapt_audio_for_output_device(
+                    arr, sr, force_stereo_if_mono=force_stereo
+                )
+                if adapted is None:
+                    continue
+                adapted_arr, adapted_sr = adapted
+                if _start_output_stream_locked(adapted_arr, adapted_sr):
+                    logger.debug(
+                        "Audio OutputStream started after adapting %dHz/%dch -> %dHz/%dch.",
+                        sr,
+                        1 if arr.ndim == 1 else int(arr.shape[1]),
+                        adapted_sr,
+                        1 if adapted_arr.ndim == 1 else int(adapted_arr.shape[1]),
+                    )
+                    return True
 
-        try:
-            sd.play(arr, sr, blocking=blocking)
+        def _try_sd_play(play_arr: np.ndarray, play_sr: int) -> bool:
+            global _PLAYBACK_GENERATION
+            sd.play(play_arr, play_sr, blocking=blocking)
             if not blocking:
                 _PLAYBACK_GENERATION += 1
                 now = time.perf_counter()
@@ -407,16 +541,30 @@ def play_audio_buffer(samples, sample_rate: int, *, blocking: bool = False) -> b
                             "active": True,
                             "has_callback": False,
                             "generation": _PLAYBACK_GENERATION,
-                            "sample_rate": sr,
-                            "total_frames": int(arr.shape[0]),
+                            "sample_rate": play_sr,
+                            "total_frames": int(play_arr.shape[0]),
                             "frames_played": 0,
                             "start_wall_s": now,
                             "last_callback_wall_s": now,
                         }
                     )
             return True
-        except Exception as exc:  # pragma: no cover
-            logger.warning("Audio playback failed and was skipped: %s", exc)
+
+        try:
+            return _try_sd_play(arr, sr)
+        except Exception as first_exc:  # pragma: no cover
+            last_exc: Exception = first_exc
+            for force_stereo in (False, True):
+                adapted = _adapt_audio_for_output_device(
+                    arr, sr, force_stereo_if_mono=force_stereo
+                )
+                if adapted is None:
+                    continue
+                try:
+                    return _try_sd_play(*adapted)
+                except Exception as retry_exc:
+                    last_exc = retry_exc
+            logger.warning("Audio playback failed and was skipped: %s", last_exc)
             return False
 
 

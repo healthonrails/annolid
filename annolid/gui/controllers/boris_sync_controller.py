@@ -469,7 +469,7 @@ class BorisSyncController:
                 win._anchor_playback_clock(getattr(win, "frame_number", 0))
 
     def play_synchronized_video_audio(
-        self, start_frame: Optional[int] = None, *, ensure_ready: bool = False
+        self, start_frame: Optional[int] = None, *, ensure_ready: bool = True
     ) -> None:
         from annolid.utils.audio_playback import play_audio_buffer, stop_audio_playback
 

@@ -900,7 +900,7 @@ class BehaviorInteractionMixin:
         _boris_sync_controller_for(self).on_boris_audio_mix_changed()
 
     def _play_synchronized_video_audio(
-        self, start_frame: Optional[int] = None, *, ensure_ready: bool = False
+        self, start_frame: Optional[int] = None, *, ensure_ready: bool = True
     ) -> None:
         _boris_sync_controller_for(self).play_synchronized_video_audio(
             start_frame, ensure_ready=ensure_ready

@@ -59,7 +59,7 @@ class FramePlaybackController:
                 start_playing()
             set_play_btn = getattr(win, "_set_play_button_state", None)
             if callable(set_play_btn):
-                set_play_btn(True)
+                set_play_btn(bool(getattr(win, "isPlaying", False)))
 
     @staticmethod
     def control_matches_int_value(control: Any, target: int) -> bool:
