@@ -234,6 +234,16 @@ the webhook or forwarding it through a public HTTPS tunnel.
 Outbound WhatsApp Cloud API calls also require an HTTPS, publicly resolvable
 `graph.facebook.com` endpoint before Annolid attaches the access token.
 
+### MCP Server Transport and Destructive Tool Hygiene
+
+The audit also checks enabled MCP servers under `tools.mcp_servers` (`mcpServers`):
+
+- `mcp-invalid-url-<server>` (`high`): flags unsupported URL schemes (such as `file://`) or missing hosts.
+- `mcp-plaintext-http-<server>` (`medium`): flags plaintext `http://` remote MCP endpoints on non-loopback hosts.
+- `mcp-misconfigured-<server>` (`low`): flags enabled servers that define neither `command` nor `url`.
+
+At runtime, Annolid enforces per-server `enabled`, `allow_tools`/`deny_tools`, `max_tools`, and `read_only` filters, skips destructive tools on read-only servers, and routes MCP tools annotated with `destructiveHint=true` through `tool_approval_callback` when interactive approval is enabled.
+
 ### Unsigned Auto Updates
 
 If automatic updates are enabled without strict signature requirements, the audit flags it.

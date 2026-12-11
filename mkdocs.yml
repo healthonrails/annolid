@@ -151,6 +151,7 @@ nav:
       - SAM 3D: sam3d.md
   - Agent and Automation:
       - Overview: agent_and_automation.md
+      - AGENTS.md, Skills & Playbook: agent_skills_and_playbook.md
       - Agent CLI with annolid-run: agent_annolid_run.md
       - Box Integration: agent_box.md
       - MCP: mcp.md

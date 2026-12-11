@@ -12,6 +12,11 @@ or running repeatable workflows through the agent stack.
     <a href="../agent_annolid_run/">Open agent CLI guide</a>
   </article>
   <article class="ann-card">
+    <h3>AGENTS.md, Skills &amp; Playbook</h3>
+    <p>Structure <code>AGENTS.md</code>, on-demand <code>SKILL.md</code> playbooks, context hygiene, and verification loops.</p>
+    <a href="../agent_skills_and_playbook/">Open skills &amp; playbook guide</a>
+  </article>
+  <article class="ann-card">
     <h3>MCP</h3>
     <p>Connect external tools and resources through Model Context Protocol servers.</p>
     <a href="../mcp/">Open MCP guide</a>
@@ -41,15 +46,17 @@ or running repeatable workflows through the agent stack.
 ## Recommended Sequence
 
 1. Start with [Annolid Agent and annolid-run](agent_annolid_run.md) for safe CLI execution.
-2. Configure [MCP](mcp.md) if you need external tools or browser/file bridges.
-3. Set up [Google Integrations](agent_workspace.md) and [Agent Secrets](agent_secrets.md) before enabling integrations.
-4. Review [Agent Security](agent_security.md) and [Memory Subsystem](memory.md) before turning on broader automation.
+2. Review [AGENTS.md, Skills & Power-User Playbook](agent_skills_and_playbook.md) to structure workspace instructions, `.agents/skills` playbooks, and context hygiene.
+3. Configure [MCP](mcp.md) with lean tool filters if you need external tools or browser/file bridges.
+4. Set up [Google Integrations](agent_workspace.md) and [Agent Secrets](agent_secrets.md) before enabling integrations.
+5. Review [Agent Security](agent_security.md) and [Memory Subsystem](memory.md) before turning on broader automation.
 
 ## What Lives Here
 
 - typed agent tool execution,
+- workspace `AGENTS.md`, on-demand `SKILL.md` playbooks, context compaction, and 2-strike recovery,
 - bot-assisted model discovery, training help, and background fine-tuning runs,
-- MCP connectivity,
+- lean MCP connectivity and annotation-aware safety gating,
 - Codex and ACP integration notes,
 - calendar and Google integrations,
 - secret handling,
