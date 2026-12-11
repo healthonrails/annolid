@@ -43,10 +43,22 @@ class MCPConnectionManager:
             return self._get_permission_context()
         return None
 
+    def _active_mcp_servers(self) -> Dict[str, Any]:
+        active: Dict[str, Any] = {}
+        for name, raw_cfg in self.mcp_servers.items():
+            if isinstance(raw_cfg, Mapping):
+                enabled = bool(raw_cfg.get("enabled", True))
+            else:
+                enabled = bool(getattr(raw_cfg, "enabled", True))
+            if enabled:
+                active[name] = raw_cfg
+        return active
+
     def can_share_session(self) -> bool:
-        if not self.mcp_servers:
+        active = self._active_mcp_servers()
+        if not active:
             return False
-        for raw_cfg in self.mcp_servers.values():
+        for raw_cfg in active.values():
             command = str(getattr(raw_cfg, "command", "") or "").strip()
             url = str(getattr(raw_cfg, "url", "") or "").strip()
             if not command and isinstance(raw_cfg, Mapping):
@@ -59,7 +71,7 @@ class MCPConnectionManager:
         return True
 
     def requires_exclusive_run(self) -> bool:
-        return bool(self.mcp_servers) and not self.can_share_session()
+        return bool(self._active_mcp_servers()) and not self.can_share_session()
 
     @asynccontextmanager
     async def run_guard(self):
@@ -119,7 +131,8 @@ class MCPConnectionManager:
 
     async def connect(self) -> None:
         """Acquire a shared or exclusive MCP connection for the current run."""
-        if not self.mcp_servers:
+        active_servers = self._active_mcp_servers()
+        if not active_servers:
             return
         from .tools.mcp import connect_mcp_servers
 
@@ -131,7 +144,7 @@ class MCPConnectionManager:
             self.connecting = True
             try:
                 await stack.__aenter__()
-                await connect_mcp_servers(self.mcp_servers, self._tools, stack)
+                await connect_mcp_servers(active_servers, self._tools, stack)
             except BaseException:
                 await self._cleanup_failed_connect(
                     stack=stack,
@@ -157,7 +170,7 @@ class MCPConnectionManager:
             self.stack = stack
             try:
                 await stack.__aenter__()
-                await connect_mcp_servers(self.mcp_servers, self._tools, stack)
+                await connect_mcp_servers(active_servers, self._tools, stack)
             except BaseException:
                 await self._cleanup_failed_connect(
                     stack=stack,

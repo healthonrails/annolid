@@ -853,23 +853,84 @@ class MCPServerConfig:
     args: list[str] = field(default_factory=list)
     env: Dict[str, str] = field(default_factory=dict)
     url: str = ""
+    enabled: bool = True
+    allow_tools: list[str] = field(default_factory=list)
+    deny_tools: list[str] = field(default_factory=list)
+    max_tools: int = 0
+    read_only: bool = False
+    connect_timeout_seconds: float = 0.0
+    call_timeout_seconds: float = 0.0
 
     @classmethod
     def from_dict(cls, data: Optional[Dict[str, Any]]) -> "MCPServerConfig":
         payload = data or {}
+
+        def _parse_str_list(*keys: str) -> list[str]:
+            for key in keys:
+                raw = payload.get(key)
+                if isinstance(raw, (list, tuple)):
+                    return [str(item).strip() for item in raw if str(item).strip()]
+            return []
+
+        raw_max_tools = payload.get("max_tools", payload.get("maxTools", 0))
+        try:
+            max_tools = (
+                0 if isinstance(raw_max_tools, bool) else max(0, int(raw_max_tools))
+            )
+        except (TypeError, ValueError):
+            max_tools = 0
+
+        raw_connect_timeout = payload.get(
+            "connect_timeout_seconds", payload.get("connectTimeoutSeconds", 0.0)
+        )
+        try:
+            connect_timeout_seconds = (
+                0.0
+                if isinstance(raw_connect_timeout, bool)
+                else max(0.0, float(raw_connect_timeout))
+            )
+        except (TypeError, ValueError):
+            connect_timeout_seconds = 0.0
+
+        raw_call_timeout = payload.get(
+            "call_timeout_seconds", payload.get("callTimeoutSeconds", 0.0)
+        )
+        try:
+            call_timeout_seconds = (
+                0.0
+                if isinstance(raw_call_timeout, bool)
+                else max(0.0, float(raw_call_timeout))
+            )
+        except (TypeError, ValueError):
+            call_timeout_seconds = 0.0
+
         return cls(
             command=str(payload.get("command", "")),
             args=list(payload.get("args", [])),
             env=dict(payload.get("env", {})),
             url=str(payload.get("url", "")),
+            enabled=bool(payload.get("enabled", True)),
+            allow_tools=_parse_str_list("allow_tools", "allowTools"),
+            deny_tools=_parse_str_list("deny_tools", "denyTools"),
+            max_tools=max_tools,
+            read_only=bool(payload.get("read_only", payload.get("readOnly", False))),
+            connect_timeout_seconds=connect_timeout_seconds,
+            call_timeout_seconds=call_timeout_seconds,
         )
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "command": self.command,
-            "args": self.args,
-            "env": self.env,
+            "args": list(self.args),
+            "env": dict(self.env),
             "url": self.url,
+            "enabled": bool(self.enabled),
+            "allow_tools": list(self.allow_tools),
+            "deny_tools": list(self.deny_tools),
+            "max_tools": int(self.max_tools),
+            "read_only": bool(self.read_only),
+            "connect_timeout_seconds": float(self.connect_timeout_seconds),
+            "call_timeout_seconds": float(self.call_timeout_seconds),
         }
 
 

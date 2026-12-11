@@ -639,6 +639,59 @@ def _audit_tool_policy_and_updates(
             )
 
 
+def _audit_mcp_servers(agent_cfg: Any, findings: List[SecurityFinding]) -> None:
+    """Audit configured MCP server transports and basic configuration hygiene."""
+    tools_cfg = getattr(agent_cfg, "tools", None)
+    mcp_servers = getattr(tools_cfg, "mcp_servers", None)
+    if not isinstance(mcp_servers, dict) or not mcp_servers:
+        return
+
+    from urllib.parse import urlparse
+
+    for name, cfg in sorted(mcp_servers.items()):
+        if not bool(getattr(cfg, "enabled", True)):
+            continue
+        command = str(getattr(cfg, "command", "") or "").strip()
+        url = str(getattr(cfg, "url", "") or "").strip()
+        if not command and not url:
+            findings.append(
+                SecurityFinding(
+                    check_id=f"mcp-misconfigured-{name}",
+                    severity="low",
+                    summary=f"MCP server '{name}' has neither command nor url configured.",
+                    details=f"tools.mcp_servers.{name} defines no transport.",
+                    recommendation=(
+                        "Configure either `command` or `url`, or set `enabled: false`."
+                    ),
+                )
+            )
+            continue
+        if url:
+            parsed = urlparse(url)
+            scheme = str(parsed.scheme or "").strip().lower()
+            host = str(parsed.hostname or "").strip().lower()
+            if scheme not in {"http", "https"} or not host:
+                findings.append(
+                    SecurityFinding(
+                        check_id=f"mcp-invalid-url-{name}",
+                        severity="high",
+                        summary=f"MCP server '{name}' uses an unsupported or invalid URL.",
+                        details=f"tools.mcp_servers.{name}.url={url!r}",
+                        recommendation="Use a valid https:// (or loopback http://) URL for remote MCP servers.",
+                    )
+                )
+            elif scheme == "http" and not is_loopback_host(host):
+                findings.append(
+                    SecurityFinding(
+                        check_id=f"mcp-plaintext-http-{name}",
+                        severity="medium",
+                        summary=f"MCP server '{name}' uses plaintext HTTP on a non-loopback host.",
+                        details=f"tools.mcp_servers.{name}.url={url}",
+                        recommendation="Use https:// for non-loopback MCP endpoints so tool calls and credentials stay encrypted in transit.",
+                    )
+                )
+
+
 def run_agent_security_audit(
     *,
     config_path: Path,
@@ -690,6 +743,7 @@ def run_agent_security_audit(
     )
     allowed = set(resolved_policy.allowed_tools)
     _audit_tool_policy_and_updates(agent_cfg, allowed=allowed, findings=findings)
+    _audit_mcp_servers(agent_cfg, findings)
 
     severity_rank = {"high": 3, "medium": 2, "low": 1}
     findings_sorted = sorted(

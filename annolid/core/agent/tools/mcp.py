@@ -1,11 +1,12 @@
 """MCP client: connects to MCP servers and wraps their tools as native annolid tools."""
 
 import asyncio
+import fnmatch
 import hashlib
 import json
 import re
 from contextlib import AsyncExitStack
-from typing import Any, Dict
+from typing import Any, Dict, Mapping, Optional, Sequence
 from urllib.parse import urlsplit
 
 from annolid.utils.logger import logger
@@ -18,6 +19,52 @@ from .resolve import ensure_node_env, resolve_command
 _DEFAULT_MCP_CONNECT_TIMEOUT_S = 30.0
 _DEFAULT_MCP_CALL_TIMEOUT_S = 60.0
 _MCP_ALLOWED_URL_SCHEMES = frozenset({"http", "https"})
+_MCP_MAX_TEXT_CHARS = 50000
+_MCP_HEAD_TEXT_CHARS = 35000
+_MCP_TAIL_TEXT_CHARS = 15000
+
+
+def _extract_mcp_annotations(tool_def: Any) -> tuple[Optional[bool], Optional[bool]]:
+    """Return ``(read_only_hint, destructive_hint)`` from MCP tool annotations."""
+    annotations = getattr(tool_def, "annotations", None)
+    if annotations is None:
+        return None, None
+
+    def _read_hint(camel: str, snake: str) -> Optional[bool]:
+        raw: Any = None
+        if isinstance(annotations, Mapping):
+            if camel in annotations:
+                raw = annotations.get(camel)
+            elif snake in annotations:
+                raw = annotations.get(snake)
+        else:
+            raw = getattr(annotations, camel, None)
+            if raw is None:
+                raw = getattr(annotations, snake, None)
+        if isinstance(raw, bool):
+            return raw
+        return None
+
+    return (
+        _read_hint("readOnlyHint", "read_only_hint"),
+        _read_hint("destructiveHint", "destructive_hint"),
+    )
+
+
+def _matches_mcp_tool_patterns(
+    patterns: Sequence[str], raw_name: str, wrapped_name: str
+) -> bool:
+    candidates = [
+        str(raw_name or "").strip().lower(),
+        str(wrapped_name or "").strip().lower(),
+    ]
+    for pattern in patterns:
+        pat = str(pattern or "").strip().lower()
+        if not pat:
+            continue
+        if any(fnmatch.fnmatchcase(cand, pat) for cand in candidates if cand):
+            return True
+    return False
 
 
 def _validate_mcp_server_url(url: str, *, resolve_dns: bool = False) -> str:
@@ -86,6 +133,8 @@ class MCPToolWrapper(FunctionTool):
         tool_def,
         *,
         call_timeout_seconds: float = _DEFAULT_MCP_CALL_TIMEOUT_S,
+        read_only: Optional[bool] = None,
+        destructive: Optional[bool] = None,
     ):
         self._session = session
         self._original_name = tool_def.name
@@ -93,6 +142,17 @@ class MCPToolWrapper(FunctionTool):
         self._description = tool_def.description or tool_def.name
         self._call_timeout_s = max(
             0.05, float(call_timeout_seconds or _DEFAULT_MCP_CALL_TIMEOUT_S)
+        )
+        read_only_hint, destructive_hint = _extract_mcp_annotations(tool_def)
+        self._destructive = (
+            bool(destructive)
+            if destructive is not None
+            else bool(destructive_hint is True)
+        )
+        self._read_only = (
+            bool(read_only)
+            if read_only is not None
+            else bool(read_only_hint is True and not self._destructive)
         )
         raw_schema = tool_def.inputSchema
         if isinstance(raw_schema, dict):
@@ -113,6 +173,14 @@ class MCPToolWrapper(FunctionTool):
     @property
     def parameters(self) -> dict[str, Any]:
         return self._parameters
+
+    @property
+    def read_only(self) -> bool:
+        return self._read_only
+
+    @property
+    def destructive(self) -> bool:
+        return self._destructive
 
     async def execute(self, **kwargs: Any) -> str:
         from mcp import types
@@ -156,13 +224,17 @@ class MCPToolWrapper(FunctionTool):
 
                 text_payload = _normalize(_strip_tags(text_payload))
 
-            # Cap extremely long outputs
-            if len(text_payload) > 50000:
+            # Cap extremely long outputs while preserving head + tail diagnostics
+            if len(text_payload) > _MCP_MAX_TEXT_CHARS:
+                omitted = len(text_payload) - (
+                    _MCP_HEAD_TEXT_CHARS + _MCP_TAIL_TEXT_CHARS
+                )
                 text_payload = (
-                    text_payload[:50000]
-                    + "\n\n[WARNING: MCP tool response was truncated because it exceeded 50,000 characters. "
+                    text_payload[:_MCP_HEAD_TEXT_CHARS]
+                    + f"\n\n[WARNING: MCP tool response was truncated ({omitted} middle characters omitted because it exceeded 50,000 characters). "
                     "Please refine your query to return more specific data (e.g., using document.body.innerText "
-                    "rather than full HTML elements) to avoid context limit errors.]"
+                    "rather than full HTML elements) to avoid context limit errors.]\n\n"
+                    + text_payload[-_MCP_TAIL_TEXT_CHARS:]
                 )
             return _with_error_prefix(text_payload)
 
@@ -251,6 +323,25 @@ async def connect_mcp_servers(
 
                 c = MCPServerConfig.from_dict(cfg)
 
+            if not bool(getattr(c, "enabled", True)):
+                logger.debug("MCP server '%s': disabled in config, skipping", name)
+                continue
+
+            server_connect_timeout = float(
+                getattr(c, "connect_timeout_seconds", 0.0) or 0.0
+            )
+            effective_connect_timeout = (
+                max(1.0, server_connect_timeout)
+                if server_connect_timeout > 0
+                else timeout_s
+            )
+            server_call_timeout = float(getattr(c, "call_timeout_seconds", 0.0) or 0.0)
+            effective_call_timeout = (
+                max(0.05, server_call_timeout)
+                if server_call_timeout > 0
+                else _DEFAULT_MCP_CALL_TIMEOUT_S
+            )
+
             if c.command:
                 resolved_cmd = resolve_command(c.command)
                 if resolved_cmd is None:
@@ -271,7 +362,7 @@ async def connect_mcp_servers(
                 )
                 read, write = await asyncio.wait_for(
                     stack.enter_async_context(stdio_client(params)),
-                    timeout=timeout_s,
+                    timeout=effective_connect_timeout,
                 )
             elif c.url:
                 url_error = await asyncio.to_thread(
@@ -288,7 +379,7 @@ async def connect_mcp_servers(
 
                 read, write, _ = await asyncio.wait_for(
                     stack.enter_async_context(streamable_http_client(c.url)),
-                    timeout=timeout_s,
+                    timeout=effective_connect_timeout,
                 )
             else:
                 logger.warning(
@@ -298,22 +389,74 @@ async def connect_mcp_servers(
 
             session = await asyncio.wait_for(
                 stack.enter_async_context(ClientSession(read, write)),
-                timeout=timeout_s,
+                timeout=effective_connect_timeout,
             )
-            await asyncio.wait_for(session.initialize(), timeout=timeout_s)
+            await asyncio.wait_for(
+                session.initialize(), timeout=effective_connect_timeout
+            )
 
-            tools = await asyncio.wait_for(session.list_tools(), timeout=timeout_s)
+            tools = await asyncio.wait_for(
+                session.list_tools(), timeout=effective_connect_timeout
+            )
+            allow_patterns = list(getattr(c, "allow_tools", []) or [])
+            deny_patterns = list(getattr(c, "deny_tools", []) or [])
+            max_tools = int(getattr(c, "max_tools", 0) or 0)
+            server_read_only = bool(getattr(c, "read_only", False))
+
+            registered_count = 0
+            skipped_count = 0
             for tool_def in tools.tools:
-                wrapper = MCPToolWrapper(session, name, tool_def)
+                wrapped_name = _build_wrapper_tool_name(name, tool_def.name)
+                if allow_patterns and not _matches_mcp_tool_patterns(
+                    allow_patterns, tool_def.name, wrapped_name
+                ):
+                    skipped_count += 1
+                    continue
+                if deny_patterns and _matches_mcp_tool_patterns(
+                    deny_patterns, tool_def.name, wrapped_name
+                ):
+                    skipped_count += 1
+                    continue
+                read_only_hint, destructive_hint = _extract_mcp_annotations(tool_def)
+                if server_read_only and (
+                    destructive_hint is True or read_only_hint is False
+                ):
+                    skipped_count += 1
+                    logger.debug(
+                        "MCP: skipped non-read-only tool '%s' from read-only server '%s'",
+                        tool_def.name,
+                        name,
+                    )
+                    continue
+                if max_tools > 0 and registered_count >= max_tools:
+                    skipped_count += 1
+                    continue
+                wrapper = MCPToolWrapper(
+                    session,
+                    name,
+                    tool_def,
+                    call_timeout_seconds=effective_call_timeout,
+                    read_only=True if server_read_only else None,
+                    destructive=False if server_read_only else None,
+                )
                 registry.register(wrapper)
+                registered_count += 1
                 logger.debug(
                     "MCP: registered tool '%s' from server '%s'", wrapper.name, name
                 )
 
-            logger.info(
-                "MCP server '%s': connected, %d tools registered",
-                name,
-                len(tools.tools),
-            )
+            if skipped_count:
+                logger.info(
+                    "MCP server '%s': connected, %d tools registered (%d filtered/capped)",
+                    name,
+                    registered_count,
+                    skipped_count,
+                )
+            else:
+                logger.info(
+                    "MCP server '%s': connected, %d tools registered",
+                    name,
+                    registered_count,
+                )
         except Exception as e:
             logger.error("MCP server '%s': failed to connect: %s", name, e)

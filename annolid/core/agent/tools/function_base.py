@@ -35,6 +35,11 @@ class FunctionTool(ABC):
         return False
 
     @property
+    def destructive(self) -> bool:
+        """Whether this tool performs destructive or irreversible actions requiring approval."""
+        return False
+
+    @property
     @abstractmethod
     def description(self) -> str:
         raise NotImplementedError
