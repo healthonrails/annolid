@@ -444,6 +444,10 @@ async def run_single_tool_call(
             )
         if not block_reason and tool_approval_callback is not None:
             risk_reason = classify_destructive_tool_call(canonical_name, args)
+            if not risk_reason:
+                tool_obj = tools.get(canonical_name)
+                if bool(getattr(tool_obj, "destructive", False)):
+                    risk_reason = f"Execute destructive tool '{canonical_name}'"
             if risk_reason:
                 approved = False
                 try:
@@ -992,6 +996,14 @@ def compact_tool_result_for_llm(
             return serialized
 
     omitted = max(0, len(text) - max_chars)
+    head_chars = int(max_chars * 0.65)
+    tail_chars = max(0, max_chars - head_chars)
+    if tail_chars >= 128 and len(text) > head_chars + tail_chars:
+        return (
+            text[:head_chars].rstrip()
+            + f"\n...[tool output truncated for LLM; omitted {omitted} middle chars]...\n"
+            + text[-tail_chars:].lstrip()
+        )
     return (
         text[:max_chars]
         + f"\n...[tool output truncated for LLM; omitted {omitted} chars]"
@@ -1014,6 +1026,8 @@ def is_concurrency_safe_tool_call(
     if name in HIGH_RISK_TOOL_RUNTIME_EXEC or name in HIGH_RISK_TOOL_RUNTIME_AUTOMATION:
         return False
     if classify_destructive_tool_call(name, dict(args or {})) is not None:
+        return False
+    if bool(getattr(tool_obj, "destructive", False)):
         return False
     if bool(getattr(tool_obj, "read_only", False)):
         return True
@@ -1360,6 +1374,17 @@ async def handle_tool_calls_iteration(
         executed_tools=executed_tools,
         explicit_high_risk_intent=explicit_high_risk_intent,
     )
+    if repeated_tool_cycles == 1:
+        messages.append(
+            {
+                "role": "system",
+                "content": (
+                    "The previous tool call repeated identical arguments. "
+                    "Do not repeat the same call again—inspect the error or output, "
+                    "change strategy or arguments, or answer concisely with what is blocking."
+                ),
+            }
+        )
     notify_visualizer(active_node_id, "idle", "Awaiting Tasks", context="idle")
     return (
         False,

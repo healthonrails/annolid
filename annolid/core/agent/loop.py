@@ -154,6 +154,7 @@ class AgentLoop(AgentToolExecutionMixin):
     _MAX_CONCURRENT_READ_ONLY_TOOLS = 4
     _CONTEXT_COMPACT_MAX_MESSAGES = 48
     _CONTEXT_COMPACT_MAX_NON_SYSTEM_MESSAGES = 36
+    _CONTEXT_COMPACT_MAX_CHARS = 160_000
 
     _TOOL_SELECTOR_STOPWORDS: ClassVar[set[str]] = set(TOOL_SELECTOR_STOPWORDS)
     _DEFAULT_TOOL_SELECTION_MAX = DEFAULT_TOOL_SELECTION_MAX
@@ -878,10 +879,19 @@ class AgentLoop(AgentToolExecutionMixin):
     def _plan_context_compaction(
         cls, messages: Sequence[Mapping[str, Any]]
     ) -> ContextCompactionDecision:
+        raw_max_chars = str(os.getenv("ANNOLID_AGENT_CONTEXT_MAX_CHARS", "")).strip()
+        max_chars: Optional[int] = cls._CONTEXT_COMPACT_MAX_CHARS
+        if raw_max_chars:
+            try:
+                parsed = int(raw_max_chars)
+                max_chars = None if parsed <= 0 else max(2_000, parsed)
+            except ValueError:
+                max_chars = cls._CONTEXT_COMPACT_MAX_CHARS
         return plan_context_compaction(
             messages,
             max_messages=cls._CONTEXT_COMPACT_MAX_MESSAGES,
             max_non_system_messages=cls._CONTEXT_COMPACT_MAX_NON_SYSTEM_MESSAGES,
+            max_chars=max_chars,
         )
 
     @classmethod

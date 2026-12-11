@@ -9,6 +9,43 @@ class ContextCompactionDecision:
     messages: Sequence[Dict[str, Any]]
     trimmed_count: int = 0
     skipped_due_to_active_tasks: bool = False
+    trimmed_chars: int = 0
+
+
+def _estimate_message_chars(message: Mapping[str, Any]) -> int:
+    """Estimate serialized prompt characters contributed by a single message."""
+    total = 0
+    content = message.get("content")
+    if isinstance(content, str):
+        total += len(content)
+    elif isinstance(content, Sequence):
+        for part in content:
+            if isinstance(part, Mapping):
+                part_type = str(part.get("type") or "").strip().lower()
+                if part_type == "image_url":
+                    total += 128
+                else:
+                    total += len(str(part.get("text") or part))
+            else:
+                total += len(str(part))
+    elif content is not None:
+        total += len(str(content))
+    tool_calls = message.get("tool_calls")
+    if isinstance(tool_calls, Sequence) and not isinstance(tool_calls, (str, bytes)):
+        for call in tool_calls:
+            if isinstance(call, Mapping):
+                fn = call.get("function")
+                if isinstance(fn, Mapping):
+                    total += len(str(fn.get("name") or ""))
+                    total += len(str(fn.get("arguments") or ""))
+                else:
+                    total += len(str(call))
+            else:
+                total += len(str(call))
+    name = message.get("name")
+    if name:
+        total += len(str(name))
+    return total
 
 
 def has_unresolved_tool_tasks(messages: Sequence[Mapping[str, Any]]) -> bool:
@@ -98,21 +135,30 @@ def plan_context_compaction(
     *,
     max_messages: int = 48,
     max_non_system_messages: int = 36,
+    max_chars: int | None = None,
 ) -> ContextCompactionDecision:
     """Trim older non-system messages while keeping system prompts and tool pairs intact."""
     materialized = [dict(msg) for msg in messages]
     total_count = len(materialized)
     max_total = max(1, int(max_messages))
     max_non_system = max(1, int(max_non_system_messages))
+    char_limit = (
+        max(1, int(max_chars)) if max_chars is not None and int(max_chars) > 0 else None
+    )
+    msg_chars = [_estimate_message_chars(msg) for msg in materialized]
+    total_chars = sum(msg_chars)
 
-    if total_count <= max_total:
-        return ContextCompactionDecision(messages=materialized, trimmed_count=0)
+    if total_count <= max_total and (char_limit is None or total_chars <= char_limit):
+        return ContextCompactionDecision(
+            messages=materialized, trimmed_count=0, trimmed_chars=0
+        )
     if has_unresolved_tool_tasks(materialized):
         # Do not compact while there are unresolved assistant->tool links.
         return ContextCompactionDecision(
             messages=materialized,
             trimmed_count=0,
             skipped_due_to_active_tasks=True,
+            trimmed_chars=0,
         )
 
     system_indices = [
@@ -146,6 +192,16 @@ def plan_context_compaction(
         kept_non_system = kept_non_system[-max_total:]
 
     kept_non_system = _drop_orphaned_tool_indices(materialized, kept_non_system)
+    if char_limit is not None and len(kept_non_system) > 1:
+        system_chars = sum(msg_chars[idx] for idx in kept_system)
+        while len(kept_non_system) > 1 and (
+            system_chars + sum(msg_chars[idx] for idx in kept_non_system) > char_limit
+        ):
+            kept_non_system.pop(0)
+            kept_non_system = _drop_orphaned_tool_indices(materialized, kept_non_system)
+            if not kept_non_system:
+                break
+
     if not kept_non_system and non_system_indices and max_total > len(kept_system):
         # Fallback if the entire kept window consisted of tool messages from one
         # huge call: keep the most recent non-tool message so the turn stays valid.
@@ -173,10 +229,13 @@ def plan_context_compaction(
             for idx in sorted(set(final_system_indices + final_non_system))
         ]
     trimmed = max(0, total_count - len(compacted))
+    compacted_chars = sum(_estimate_message_chars(msg) for msg in compacted)
+    trimmed_chars = max(0, total_chars - compacted_chars)
     return ContextCompactionDecision(
         messages=compacted,
         trimmed_count=trimmed,
         skipped_due_to_active_tasks=False,
+        trimmed_chars=trimmed_chars,
     )
 
 
