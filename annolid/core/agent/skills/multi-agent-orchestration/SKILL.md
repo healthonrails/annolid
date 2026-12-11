@@ -38,6 +38,8 @@ Use `spawn_behavior_subagent(task, profile, label?, skill_names?, wait?)` for fo
 
 ## Delegation Best Practices
 
-1. **Give Self-Contained Prompts**: Include exact file paths (`files`), workspace context, acceptance criteria, and expected outputs — external agents and subagents do not see implicit chat assumptions.
-2. **Respect Sandbox Defaults**: Default to `sandbox="read-only"` unless the user explicitly approves edits (`workspace-write`).
-3. **Clean Up & Verify**: Close completed coding sessions, cancel obsolete tasks, and always verify delegated paths, diffs, and metrics before reporting them to the user.
+1. **Give Self-Contained Prompts (4 Anchors):** Include the exact **goal**, file paths (`files`), **invariants**, and **acceptance check** — external agents and subagents do not see implicit chat assumptions.
+2. **Offload Bulky Read-Only Exploration:** Use `spawn(..., wait=true)` or `delegate_to_agent(..., sandbox="read-only", wait=true)` to isolate noisy codebase surveys or log audits so only a crisp summary enters the main conversation.
+3. **Disjoint Ownership for Parallel Lanes:** Never assign two write-enabled agents to edit the same files concurrently; partition tasks by non-overlapping file paths or branches/worktrees.
+4. **Author vs. Independent Fresh Reviewer:** After non-trivial code edits, run a fresh `sandbox="read-only"` review pass focused on diff scope, root-cause correctness, compatibility/security regressions, and verification proof.
+5. **Respect Sandbox Defaults & Clean Up:** Keep `sandbox="read-only"` unless the user explicitly approves edits (`workspace-write`). Close completed coding sessions, cancel obsolete tasks, and verify delegated diffs and checks before reporting them.

@@ -27,6 +27,7 @@ class SkillRegistry:
     ) -> None:
         self.workspace = Path(workspace)
         self.workspace_skills = self.workspace / "skills"
+        self.workspace_agents_skills = self.workspace / ".agents" / "skills"
         self.builtin_skills = Path(builtin_skills_dir)
         self.managed_skills = Path(managed_skills_dir)
         self._parse_meta = parse_meta
@@ -117,6 +118,7 @@ class SkillRegistry:
     def _iter_skill_roots_by_precedence(self) -> List[Tuple[str, Path]]:
         roots: List[Tuple[str, Path]] = [
             ("workspace", self.workspace_skills),
+            ("workspace_agents", self.workspace_agents_skills),
             ("managed", self.managed_skills),
             ("builtin", self.builtin_skills),
         ]

@@ -13,9 +13,10 @@ Use this skill when users ask to create, update, validate, or debug an Annolid B
 Annolid discovers `SKILL.md` directories in priority order (highest wins on name collision):
 
 1. `<workspace>/skills/<slug>/SKILL.md` (workspace-local custom skills)
-2. `~/.annolid/skills/<slug>/SKILL.md` (managed/shared user skills)
-3. `annolid/core/agent/skills/<slug>/SKILL.md` (built-in Annolid skills)
-4. Extra dirs via `ANNOLID_SKILLS_EXTRA_DIRS` or `skills.load.extraDirs`
+2. `<workspace>/.agents/skills/<slug>/SKILL.md` (repo/project-shared `.agents` skills)
+3. `~/.annolid/skills/<slug>/SKILL.md` (managed/shared user skills)
+4. `annolid/core/agent/skills/<slug>/SKILL.md` (built-in Annolid skills)
+5. Extra dirs via `ANNOLID_SKILLS_EXTRA_DIRS` or `skills.load.extraDirs`
 
 ## Required `SKILL.md` Structure
 
@@ -34,10 +35,10 @@ Use this skill when ...
 ### Frontmatter Contract
 
 - `name`: **must match the directory slug** (`my-skill-slug`).
-- `description`: concise, action-oriented summary used in skill listings and task-hint matching.
-- `metadata` (JSON string or object under `"annolid"`):
-  - `always`: `false` by default; reserve `true` only for universal guardrails.
-  - `tags` (or `keywords`): list of retrieval keywords/phrases to improve task matching.
+- `description`: concise, action-oriented summary used in skill listings and task-hint matching (state *when to use* and, if easily confused, *when not to use*).
+- `metadata` (valid JSON string or YAML object under `"annolid"`; malformed JSON fails manifest validation):
+  - `always`: `false` by default (progressive disclosure = zero prompt tax on unrelated turns); reserve `true` only for tiny universal guardrails (`<=3` active always-skills total).
+  - `tags` (or `keywords`): specific domain keywords/phrases (avoid overly generic single words like `"open"` or `"file"`) to prevent false-positive auto-loading.
   - `os`: optional list from `["darwin", "linux", "win32"]`.
   - `requires`: optional gating (`bins`, `anyBins`, `env`, `config`); only declare binaries the skill actually runs.
 - Optional top-level invocation keys:
@@ -49,7 +50,7 @@ Use this skill when ...
 ## Authoring Rules
 
 1. Reference **only real registered tool names** and verified CLI flags (check `TOOLS.md` or `--help`).
-2. Keep instructions concise, command-oriented, and explicit about safe defaults (`dry_run=true`, `allow_mutation=true`, allowed roots).
+2. Keep instructions concise (aim for `<4 KB` per `SKILL.md`), command-oriented, and explicit about safe defaults (`dry_run=true`, `allow_mutation=true`, `sandbox="read-only"`, allowed roots).
 3. Add `scripts/` or `assets/` only when deterministic code materially improves reliability.
 4. Never embed secrets, credentials, or machine-local absolute paths.
 
@@ -57,7 +58,7 @@ Use this skill when ...
 
 - Refresh in-session: `admin_skills_refresh()`
 - Inspect/debug from CLI:
-  - `annolid-run agent skills inspect`
+  - `annolid-run agent skills inspect` (reports invalid manifests, source counts, and prompt-budget warnings)
   - `annolid-run agent skills refresh`
   - `annolid-run agent skills shadow` (check overridden skills)
   - `annolid-run agent-skill-pool --task-hint "<sample user prompt>"` (verify retrieval ranking)

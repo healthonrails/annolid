@@ -16,6 +16,11 @@ MANIFEST_REL = ".annolid/bootstrap-manifest.json"
 # predate manifest hash tracking, enabling safe in-place upgrades of untouched
 # default files without ever overwriting user customizations.
 _LEGACY_UNMODIFIED_TEMPLATE_HASHES: Dict[str, frozenset[str]] = {
+    "AGENTS.md": frozenset(
+        {
+            "18e6a46423d61e2168f507f3eeb0f5b93745368fcf1614e7023fdada78f61c55",
+        }
+    ),
     "TOOLS.md": frozenset(
         {
             "1ea2c84ac21af66fe3961d05ab7a48b74573eb6e5a72d4ed2b2c4c1f87ef6877",

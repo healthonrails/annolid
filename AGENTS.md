@@ -96,11 +96,12 @@ Unless a task explicitly targets a bug in an Annolid wrapper inside one of these
 
 For every non-trivial task, work in tight, batched phases:
 
-1. **Frame before editing:** State (internally or briefly) the user-visible goal, true root cause & code path, invariants to preserve, blast radius, and testable acceptance target. Ask the user for clarification **only** when genuinely blocking; otherwise proceed with stated assumptions.
-2. **Explore in parallel:** Batch independent searches and full/targeted file reads in the same turn. Avoid re-reading unchanged files or probing vendored trees unnecessarily.
+1. **Frame & plan before editing:** Anchor on **Goal**, **Files/Symbols**, **Invariants**, and **Acceptance Command**. For multi-file edits (`>3` files) or risky changes, write a concise 3–5 bullet plan and blast radius before modifying code. Ask the user for clarification **only** when genuinely blocking; otherwise proceed with stated assumptions.
+2. **Explore in parallel & keep context lean:** Batch independent searches and targeted file reads in the same turn. Offload bulky read-only exploration to subagents when helpful; avoid re-reading unchanged files or probing vendored trees. Load `.agents/skills/*/SKILL.md` or `annolid/core/agent/skills/*/SKILL.md` on demand when triggers match.
 3. **Edit cleanly at the right boundary:** Batch independent edits in parallel. Keep internal implementations clean while preserving external contracts. Update user-facing docs (`README.md`, `docs/`, `RELEASING.md`) in the same change set whenever behavior or CLI/install workflows change.
-4. **Add focused regression coverage:** Write deterministic unit tests targeting the exact failure mode. Isolate `HOME`, settings, and cache directories with `tmp_path` + `monkeypatch` so tests never touch `~/.annolid` or `~/.config/colab-cli`, and avoid live network or unguarded loopback dependencies.
-5. **Validate proportionally (smallest meaningful check first, then expand):** See §6. Fix all reported errors before re-running; do not re-run already-passing suites when no relevant code changed.
+4. **Closed verification loop (Agentic TDD):** For bug fixes, write or run a failing deterministic regression test first (watch it fail), apply the minimal root fix, then re-run to watch it pass. Isolate `HOME`, settings, and cache directories with `tmp_path` + `monkeypatch` so tests never touch `~/.annolid` or `~/.config/colab-cli`, and avoid live network or unguarded loopback dependencies.
+5. **Context hygiene & 2-strike reset:** Keep test/command outputs concise (`-q`, `--tb=short`, bounded tails) so noisy logs do not crowd working context. If the same error fails twice, stop patching symptoms—re-read the error and failing boundary from first principles, change strategy, or escalate cleanly.
+6. **Validate proportionally & audit the diff:** Climb the fast-to-slow verification pyramid in §6 (`ruff` → targeted `pytest` → lean-install/docs/GUI checks). Fix all reported errors before re-running, and audit changed files (`git diff --stat` / diff review) before handoff for scope creep, bare `except:`, and compatibility or security regressions.
 
 ---
 

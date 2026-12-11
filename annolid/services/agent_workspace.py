@@ -56,8 +56,41 @@ def inspect_agent_skills(*, workspace: str | None = None) -> dict:
     resolved_workspace = get_agent_workspace_path(workspace)
     loader = AgentSkillsLoader(workspace=resolved_workspace)
     skills = loader.list_skills(filter_unavailable=False)
-    workspace_skills = [s for s in skills if str(s.get("source") or "") == "workspace"]
+    workspace_sources = {"workspace", "workspace_agents"}
+    workspace_skills = [
+        s for s in skills if str(s.get("source") or "") in workspace_sources
+    ]
     invalid = []
+    source_counts: dict[str, int] = {}
+    always_skills: list[str] = []
+    prompt_budget_warnings: list[str] = []
+    for row in skills:
+        source = str(row.get("source") or "unknown")
+        source_counts[source] = source_counts.get(source, 0) + 1
+        parsed_meta = (
+            row.get("parsed_meta") if isinstance(row.get("parsed_meta"), dict) else {}
+        )
+        name = str(row.get("name") or "").strip()
+        if (
+            name
+            and bool(parsed_meta.get("always"))
+            and not bool(parsed_meta.get("disable_model_invocation"))
+        ):
+            always_skills.append(name)
+            skill_path = Path(str(row.get("path") or ""))
+            try:
+                if skill_path.is_file() and skill_path.stat().st_size > 4000:
+                    prompt_budget_warnings.append(
+                        f"Always-loaded skill '{name}' exceeds 4,000 bytes; prefer always=false for on-demand loading."
+                    )
+            except OSError:
+                pass
+    unique_always = sorted(set(always_skills))
+    if len(unique_always) > 3:
+        prompt_budget_warnings.append(
+            f"{len(unique_always)} skills have always=true ({', '.join(unique_always)}); "
+            "keep <=3 always-loaded skills to avoid system prompt bloat."
+        )
     for row in workspace_skills:
         if bool(row.get("manifest_valid", True)):
             continue
@@ -65,6 +98,7 @@ def inspect_agent_skills(*, workspace: str | None = None) -> dict:
             {
                 "name": str(row.get("name") or ""),
                 "path": str(row.get("path") or ""),
+                "source": str(row.get("source") or ""),
                 "manifest_errors": list(row.get("manifest_errors") or []),
             }
         )
@@ -73,6 +107,11 @@ def inspect_agent_skills(*, workspace: str | None = None) -> dict:
         "workspace_skill_count": len(workspace_skills),
         "invalid_manifest_count": len(invalid),
         "invalid_skills": invalid,
+        "total_skill_count": len(skills),
+        "source_counts": source_counts,
+        "always_skill_count": len(unique_always),
+        "always_skills": unique_always,
+        "prompt_budget_warnings": prompt_budget_warnings,
     }
 
 

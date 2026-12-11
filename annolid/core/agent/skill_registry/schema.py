@@ -194,6 +194,12 @@ def validate_skill_manifest(
     payload = dict(frontmatter or {})
     errors: List[str] = []
 
+    name_val = payload.get("name")
+    if name_val is not None and (
+        not isinstance(name_val, str) or not str(name_val).strip()
+    ):
+        errors.append("name must be a non-empty string when provided")
+
     description = payload.get("description")
     if description is not None and not isinstance(description, str):
         errors.append("description must be a string when provided")
@@ -267,8 +273,10 @@ def validate_skill_manifest(
             loaded = json.loads(metadata)
             if isinstance(loaded, dict):
                 parsed_metadata = loaded
-        except json.JSONDecodeError:
-            pass
+            else:
+                errors.append("metadata JSON string must decode to an object")
+        except json.JSONDecodeError as exc:
+            errors.append(f"metadata string must be valid JSON ({exc.msg})")
     if parsed_metadata:
         scoped_meta = (
             parsed_metadata.get("annolid")
