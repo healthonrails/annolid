@@ -52,3 +52,7 @@ annolid-run tutorial-video validate --spec output/videos/my_demo/storyboard.json
 annolid-run tutorial-video render --spec output/videos/my_demo/storyboard.json --out-dir output/videos/my_demo
 annolid-run tutorial-video render --spec output/videos/my_demo/storyboard.json --out-dir output/videos/my_demo --reuse-voiceover
 ```
+
+## Custom Animated Whiteboard / Concept Explainer Videos
+
+For bespoke beat-synchronized concept explainers (math formulas, live plots, Andrew Ng / 3Blue1Brown-style animated lectures), reuse `annolid.services.explainer_video_kit` (`synthesize_beat_narration`, `render_explainer_video`, `normalize_tts_acronyms`, and cached 1080p `QPainter` lecture primitives). It automatically inherits Annolid's active PDF Speech / Voice Studio settings (`~/.annolid/tts_settings.json` and named profiles) and handles deadlock-free two-pass FFmpeg + EBU R128 loudness normalization + soft `mov_text` captions + `verify_tutorial_video`. See `.agents/skills/explainer-video/SKILL.md` for the starter template and QA-first workflow.
