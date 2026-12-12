@@ -522,10 +522,12 @@ def test_neuroscience_arenas_switch_simulate_and_render(scene_page):
         "light_dark_box",
         "barnes_maze",
         "novel_object",
+        "morris_water_maze",
+        "enriched_habitat",
     )
     page = scene_page("dataset=1&seed=20260719&arena=elevated_plus_maze")
     catalog = page.evaluate("window.annolidTwoMice.getArenas()")
-    assert len(catalog) == 10
+    assert len(catalog) == 12
     assert page.evaluate("window.annolidTwoMice.getArena().id") == "elevated_plus_maze"
 
     invalid_error = page.evaluate(
@@ -610,4 +612,91 @@ def test_neuroscience_arenas_switch_simulate_and_render(scene_page):
         "right_arm",
     }
     live.evaluate("window.annolidTwoMice.disableFlyBrain(1)")
+    live.goto("about:blank")
+
+
+def test_gaussian_splat_pelage_modes_debug_and_memory_lifecycle(scene_page):
+    page = scene_page("dataset=1&seed=20260710")
+    initial = page.evaluate("window.annolidTwoMice.getSplatStats()")
+    assert initial["meshCount"] >= 8
+    assert initial["totalSplats"] > 10000
+    assert initial["activeSplats"] > 0
+    assert initial["stochastic"] is True
+    assert initial["debugMode"] == 0
+
+    # Invalid coat renderer throws RangeError.
+    invalid_coat = page.evaluate(
+        """() => {
+          try { window.annolidTwoMice.setCoatRenderer('NotAMode'); return null; }
+          catch (err) { return err.name; }
+        }"""
+    )
+    assert invalid_coat == "RangeError"
+
+    # Debug inspection modes & stochastic/alpha toggle render cleanly.
+    for mode_name, expected_idx in (
+        ("Ellipsoids", 1),
+        ("LOD Heatmap", 2),
+        ("Hyperreal", 0),
+    ):
+        stats = page.evaluate(
+            "m => window.annolidTwoMice.setSplatDebugMode(m)", mode_name
+        )
+        assert stats["debugMode"] == expected_idx
+        page.evaluate("window.annolidPoseDataset.setFrame(1)")
+
+    alpha_stats = page.evaluate("window.annolidTwoMice.setStochasticMode(false)")
+    assert alpha_stats["stochastic"] is False
+    page.evaluate("window.annolidPoseDataset.setFrame(2)")
+    stoch_stats = page.evaluate("window.annolidTwoMice.setStochasticMode(true)")
+    assert stoch_stats["stochastic"] is True
+
+    # Switching coat renderers (Hybrid Ultra -> Classic Cones -> Gaussian Pelage) preserves GPU resources.
+    before_mem = page.evaluate("window.annolidTwoMice.getDiagnostics().renderer")
+    hybrid_stats = page.evaluate(
+        "window.annolidTwoMice.setCoatRenderer('Hybrid Ultra')"
+    )
+    assert hybrid_stats["totalSplats"] > 10000
+    page.evaluate("window.annolidPoseDataset.setFrame(3)")
+    classic_stats = page.evaluate(
+        "window.annolidTwoMice.setCoatRenderer('Classic Cones')"
+    )
+    assert classic_stats["totalSplats"] < initial["totalSplats"]
+    page.evaluate("window.annolidPoseDataset.setFrame(4)")
+    restored_stats = page.evaluate(
+        "window.annolidTwoMice.setCoatRenderer('Gaussian Pelage')"
+    )
+    assert restored_stats["totalSplats"] == initial["totalSplats"]
+    page.evaluate("window.annolidPoseDataset.setFrame(5)")
+    after_mem = page.evaluate("window.annolidTwoMice.getDiagnostics().renderer")
+    assert after_mem["geometries"] == before_mem["geometries"]
+    assert after_mem["textures"] == before_mem["textures"]
+
+    # Live mode HUD telemetry & Agouti (C3H/HeJ) strain spawn/clear without leaks.
+    live = scene_page("seed=20260710")
+    live.wait_for_function("window.annolidTwoMice.getDiagnostics().time > 0.15")
+    assert "STOCH" in live.locator("#hud-splats").inner_text()
+    assert "LOD" in live.locator("#hud-perf").inner_text()
+    live.locator(".lil-gui.root > .title").click()
+    live.get_by_role("button", name="(!) Clear All", exact=True).click()
+    live.wait_for_function(
+        "window.annolidTwoMice.getDiagnostics().subjects.length === 0"
+    )
+    live.wait_for_timeout(100)
+    empty_mem = live.evaluate("window.annolidTwoMice.getDiagnostics().renderer")
+    strain_select = (
+        live.locator(".controller").filter(has_text="Strains").first.locator("select")
+    )
+    strain_select.select_option(label="Agouti (C3H/HeJ)")
+    live.get_by_role("button", name="(+) Spawn Subject", exact=True).click()
+    live.wait_for_function(
+        "window.annolidTwoMice.getDiagnostics().subjects.length === 1"
+    )
+    spawned = live.evaluate("window.annolidTwoMice.getDiagnostics().subjects[0]")
+    assert spawned["strain"] == "Agouti (C3H/HeJ)"
+    live.get_by_role("button", name="(!) Clear All", exact=True).click()
+    live.wait_for_timeout(100)
+    cleared_mem = live.evaluate("window.annolidTwoMice.getDiagnostics().renderer")
+    assert cleared_mem["geometries"] == empty_mem["geometries"]
+    assert cleared_mem["textures"] == empty_mem["textures"]
     live.goto("about:blank")

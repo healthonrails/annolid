@@ -6,6 +6,7 @@ import {
 } from './annolid_threejs_runtime.js';
 
 import { AnnolidShaders, SPINE_DEFORM_GLSL } from './annolid_shaders.js';
+import { AnnolidGaussianSplatManager } from './annolid_gaussian_splats.js';
 import { createMouseModel } from './two_mice_model.js';
 import {
   createSeededRandom,
@@ -50,6 +51,9 @@ import {
   pickArenaNavigationTarget,
   sampleArenaSpawnPose,
   createArenaVisual,
+  createGaussianCottonNest,
+  createGaussianBeddingTufts,
+  createGaussianArenaAtmosphere,
 } from './two_mice_arenas.js';
 
 const datasetQuery = new URLSearchParams(window.location.search);
@@ -91,6 +95,9 @@ const DATASET_EAR_SPLAY = THREE.MathUtils.clamp(
 );
 const DATASET_TETHER_ANCHOR = datasetQuery.get('tether_anchor') || '';
 const DATASET_POSE_SCHEMA = datasetQuery.get('pose_schema') || '';
+const DATASET_COAT_MODE = (datasetQuery.get('coat_mode') || '').toLowerCase();
+const DATASET_SPLAT_DEBUG = Math.max(0, Math.min(2, Number.parseInt(datasetQuery.get('splat_debug') || '0', 10) || 0));
+const DATASET_STOCHASTIC = datasetQuery.get('stochastic') !== '0';
 const DATASET_SUBJECT_COUNT = THREE.MathUtils.clamp(
   Number.parseInt(datasetQuery.get('subjects') || '2', 10) || 2,
   1,
@@ -205,11 +212,21 @@ const {
   createSupraorbitalWhiskers,
   FUR_DETAIL,
   generateMultiLayerFur,
+  generateGaussianSplatPelage,
+  createGaussianTailRootPlume,
   buildMouseEar,
   createTailBaseFur,
   disposeSubject,
   disposeSharedResources,
 } = createMouseModel(THREE, annolidShaders, appearanceRandom);
+
+const splatManager = new AnnolidGaussianSplatManager(THREE, {
+  splatBudget: IS_SOFTWARE_WEBGL ? 36000 : 110000,
+  autoLod: !DATASET_CAPTURE,
+  stochastic: DATASET_STOCHASTIC,
+  isSoftwareWebGL: IS_SOFTWARE_WEBGL,
+});
+splatManager.setDebugMode(DATASET_SPLAT_DEBUG);
 
 const ENCLOSURE_W = 36, ENCLOSURE_H = 9, ENCLOSURE_D = 26, ENCLOSURE_PAD = 1.6;
 const ENCLOSURE_HALF_X = ENCLOSURE_W * 0.5 - ENCLOSURE_PAD;
@@ -1086,16 +1103,43 @@ class ExpertMouse {
 
     // BODY (with GPU spinal flexure + concertina squash-and-stretch)
     const furLenMul = THREE.MathUtils.clamp(params.furLength ?? 1.0, 0.3, 2.5);
+    const coatMode = params.coatRenderer || 'Gaussian Pelage';
+    const useGaussianCoat = coatMode === 'Gaussian Pelage' || coatMode === 'Hybrid Ultra';
+    const useHybridCones = coatMode === 'Hybrid Ultra';
+    const isAgoutiStrain = Boolean(strain.isAgouti);
+    this.gaussianPelageMaterials = [];
     this.bodyMesh = new THREE.Mesh(bodyGeo, this.bodyMat);
     this.bodyMesh.customDepthMaterial = this.bodyDepthMat;
     this.bodyMesh.scale.set(chonk, chonk, params.bodyLength || 1.0);
     this.bodyMesh.castShadow = true;
     this.rig.add(this.bodyMesh);
-    this.bodyFur = generateMultiLayerFur(deformBody, density, furColor, false, params);
-    this.bodyFur.name = 'body-fur-coat';
     this.spinalMaterials = [this.bodyMat, this.bodyDepthMat];
+    if (useGaussianCoat) {
+      this.bodyFur = generateGaussianSplatPelage(deformBody, density, furColor, false, {
+        ...params,
+        enableSpineFlex: true,
+        stochastic: params.splatStochastic !== false,
+        isAgouti: isAgoutiStrain,
+        splatCountScale: useHybridCones ? 0.72 : 1.0,
+      });
+      if (useHybridCones && density > 0) {
+        const hybridGuard = generateMultiLayerFur(deformBody, density * 0.24, furColor, false, {
+          ...params,
+          furGuardRatio: 1.0,
+        });
+        for (const layer of [...hybridGuard.children]) {
+          this.bodyFur.add(layer);
+        }
+      }
+    } else {
+      this.bodyFur = generateMultiLayerFur(deformBody, density, furColor, false, params);
+    }
+    this.bodyFur.name = 'body-fur-coat';
     for (const furLayer of this.bodyFur.children) {
-      if (furLayer?.material) {
+      if (furLayer?.userData?.isGaussianSplat && furLayer.material) {
+        this.spinalMaterials.push(furLayer.material);
+        this.gaussianPelageMaterials.push(furLayer.material);
+      } else if (furLayer?.material) {
         annolidShaders.applySpinalFlexShader(furLayer.material, { halfLen: PROP.bodyLength });
         this.spinalMaterials.push(furLayer.material);
       }
@@ -1126,18 +1170,37 @@ class ExpertMouse {
     // shoulder-to-neck intersection on pale and hairless coats.
     cervicalCore.receiveShadow = false;
     neckMesh.add(cervicalCore);
-    // Neck coat: dense two-layer pelage bridging head occiput and shoulders
+    // Neck coat: dense pelage bridging head occiput and shoulders
     // seamlessly so no bare shading seam appears between skull and withers.
-    const cervicalCoat = generateMultiLayerFur(
-      deformCervicalCore,
-      density * 0.42,
-      furColor,
-      false,
-      { ...params, furLength: (params.furLength ?? 1.0) * 1.04 }
-    );
+    const cervicalCoat = useGaussianCoat
+      ? generateGaussianSplatPelage(
+        deformCervicalCore,
+        density * 0.44,
+        furColor,
+        false,
+        {
+          ...params,
+          furLength: (params.furLength ?? 1.0) * 1.04,
+          enableSpineFlex: false,
+          stochastic: params.splatStochastic !== false,
+          isAgouti: isAgoutiStrain,
+        }
+      )
+      : generateMultiLayerFur(
+        deformCervicalCore,
+        density * 0.42,
+        furColor,
+        false,
+        { ...params, furLength: (params.furLength ?? 1.0) * 1.04 }
+      );
     const [cervicalUndercoat = null, cervicalGuardHairs = null] = cervicalCoat.children;
     if (cervicalUndercoat) cervicalUndercoat.name = 'cervical-undercoat';
     if (cervicalGuardHairs) cervicalGuardHairs.name = 'cervical-guard-hairs';
+    for (const layer of cervicalCoat.children) {
+      if (layer?.userData?.isGaussianSplat && layer.material) {
+        this.gaussianPelageMaterials.push(layer.material);
+      }
+    }
     cervicalCoat.name = 'cervical-coat';
     this.cervicalUndercoat = cervicalUndercoat;
     this.cervicalGuardHairs = cervicalGuardHairs;
@@ -1152,7 +1215,9 @@ class ExpertMouse {
     this.bellyRestZ = bellyFurAnchor.position.z;
     this.rig.add(bellyFurAnchor);
     // Add short ventral + flank fur to soften the dorsal/ventral transition.
-    const bellyFurCount = Math.floor(7000 * density);
+    // In Gaussian Pelage mode the 360-degree volumetric body splats already wrap the
+    // ventrum seamlessly, saving 7,000 extra cone instances per mouse!
+    const bellyFurCount = useGaussianCoat ? 0 : Math.floor(7000 * density);
     if (bellyFurCount > 0) {
       const bellyFurLen = 0.092 * furLenMul;
       const bfGeo = new THREE.ConeGeometry(0.0065, bellyFurLen, 3);
@@ -1204,7 +1269,29 @@ class ExpertMouse {
     this.head.castShadow = true;
     this.head.receiveShadow = false;
     this.headGroup.add(this.head);
-    this.headFur = generateMultiLayerFur(deformHead, density, furColor, true, params);
+    this.headFur = useGaussianCoat
+      ? generateGaussianSplatPelage(deformHead, density, furColor, true, {
+        ...params,
+        enableSpineFlex: false,
+        stochastic: params.splatStochastic !== false,
+        isAgouti: isAgoutiStrain,
+        splatCountScale: useHybridCones ? 0.75 : 1.0,
+      })
+      : generateMultiLayerFur(deformHead, density, furColor, true, params);
+    if (useGaussianCoat && useHybridCones && density > 0) {
+      const hybridHead = generateMultiLayerFur(deformHead, density * 0.22, furColor, true, {
+        ...params,
+        furGuardRatio: 1.0,
+      });
+      for (const layer of [...hybridHead.children]) {
+        this.headFur.add(layer);
+      }
+    }
+    for (const layer of this.headFur.children) {
+      if (layer?.userData?.isGaussianSplat && layer.material) {
+        this.gaussianPelageMaterials.push(layer.material);
+      }
+    }
     this.headFur.name = 'head-fur-coat';
     this.head.add(this.headFur);
 
@@ -1505,6 +1592,7 @@ class ExpertMouse {
       asymmetryTilt: this.asymmetry.earTiltL,
       asymmetryYaw: this.asymmetry.earYawDelta,
       heightOffset: (strain.earHeightOffset ?? 0.0) + this.asymmetry.earHeightDiff,
+      useGaussianPelage: useGaussianCoat,
     });
     this.head.add(earL);
 
@@ -1520,6 +1608,7 @@ class ExpertMouse {
       asymmetryTilt: this.asymmetry.earTiltR,
       asymmetryYaw: this.asymmetry.earYawDelta,
       heightOffset: (strain.earHeightOffset ?? 0.0) - this.asymmetry.earHeightDiff,
+      useGaussianPelage: useGaussianCoat,
     });
     this.head.add(earR);
 
@@ -1811,7 +1900,12 @@ class ExpertMouse {
     this.tailRoot = new THREE.Mesh(tailRootGeo, tailMat);
     this.tailRoot.castShadow = true;
     this.tailRoot.scale.set(0.96, 0.88, 1.0);
-    const tailBaseFur = createTailBaseFur(furColor, density);
+    const tailBaseFur = useGaussianCoat
+      ? createGaussianTailRootPlume(furColor, density)
+      : createTailBaseFur(furColor, density);
+    if (tailBaseFur?.userData?.isGaussianSplat && tailBaseFur.material) {
+      this.gaussianPelageMaterials.push(tailBaseFur.material);
+    }
     this.tailBaseFur = tailBaseFur;
     this.tailRoot.add(tailBaseFur);
     this.mesh.add(this.tailRoot);
@@ -2291,7 +2385,15 @@ class ExpertMouse {
       uSpineHalfLen: PROP.bodyLength,
     };
     for (const mat of this.spinalMaterials || []) {
-      annolidShaders.updateUniforms(mat, uniformsPayload);
+      if (mat?.uniforms?.uSpineBend) {
+        mat.uniforms.uSpineBend.value = flex.bend;
+        mat.uniforms.uSpineSCurve.value = flex.sCurve;
+        mat.uniforms.uSpineArch.value = flex.arch;
+        mat.uniforms.uAxialStretch.value = flex.stretch;
+        mat.uniforms.uSpineHalfLen.value = PROP.bodyLength;
+      } else {
+        annolidShaders.updateUniforms(mat, uniformsPayload);
+      }
     }
 
     const spNeck = evaluateSpinePoint(0, this.neckRestPosition.y / Math.max(0.4, chonk), this.neckRestPosition.z, flex, PROP.bodyLength);
@@ -6241,6 +6343,19 @@ class ExpertMouse {
     this.bodyMesh.scale.x = this.guiParams.chonkiness + thoraxBreath * 0.35;
     this.bodyMesh.scale.y = this.guiParams.chonkiness + abdomenBreath * 0.3;
     this.bodyMesh.scale.z = this.guiParams.bodyLength + thoraxBreath;
+    if (this.gaussianPelageMaterials?.length) {
+      const velRipple = Math.min(1.0, speed / Math.max(this.maxSpeed, 1.0));
+      const pilo = THREE.MathUtils.clamp(guiParams.piloerection ?? 0.0, 0.0, 1.0);
+      const furLen = THREE.MathUtils.clamp(guiParams.furLength ?? 1.0, 0.3, 2.5);
+      for (const gMat of this.gaussianPelageMaterials) {
+        const u = gMat?.uniforms;
+        if (!u) continue;
+        if (u.uBreathPulse) u.uBreathPulse.value = thoraxBreath * 18.0;
+        if (u.uVelRipple) u.uVelRipple.value = velRipple;
+        if (u.uPiloerection) u.uPiloerection.value = pilo;
+        if (u.uFurLengthScale) u.uFurLengthScale.value = furLen;
+      }
+    }
     this.neckMesh.scale.set(
       this.guiParams.chonkiness + thoraxBreath * 0.18,
       this.guiParams.chonkiness + thoraxBreath * 0.12,
@@ -6694,6 +6809,18 @@ function createHomeCageEnvironment() {
     strips.setColorAt(i, gColor);
   }
   nestGroup.add(strips);
+  // Volumetric 3D Gaussian shredded-cotton nestlet fiber cloud (interactive with mouse wakes!)
+  const gaussianNestCloud = createGaussianCottonNest(THREE, {
+    x: -innerHX + 4.4,
+    z: -innerHZ + 5.1,
+    radiusX: 3.7,
+    radiusZ: 4.1,
+    height: 0.88,
+    count: 2200,
+    seed: simulationSeed,
+    name: 'home-cage-gaussian-nestlet-cloud',
+  });
+  nestGroup.add(gaussianNestCloud);
   group.add(nestGroup);
 
   // Right-wall brushed stainless-steel circular water-port dome & grommet (matching mouse083)
@@ -6751,8 +6878,27 @@ floor.rotation.x = -Math.PI / 2; floor.receiveShadow = true;
 scene.add(floor);
 const floorMarksLayer = createFloorMarks();
 const beddingLayer = createBeddingLayer();
+const openFieldGaussianTufts = createGaussianBeddingTufts(THREE, {
+  halfX: ENCLOSURE_HALF_X + 0.5,
+  halfZ: ENCLOSURE_HALF_Z + 0.5,
+  count: 950,
+  seed: simulationSeed,
+  name: 'open-field-gaussian-bedding-tufts',
+});
+const studioAtmosphere = createGaussianArenaAtmosphere(THREE, {
+  halfX: ENCLOSURE_HALF_X + 1.5,
+  halfZ: ENCLOSURE_HALF_Z + 1.5,
+  maxY: 11.0,
+  count: 200,
+  seed: simulationSeed,
+});
+studioAtmosphere.visible = !DATASET_CAPTURE;
 scene.add(floorMarksLayer);
 scene.add(beddingLayer);
+scene.add(openFieldGaussianTufts);
+scene.add(studioAtmosphere);
+splatManager.register(openFieldGaussianTufts);
+splatManager.register(studioAtmosphere);
 
 const enclosureMat = new THREE.MeshPhysicalMaterial({
   color: 0xd7eef8,
@@ -6796,6 +6942,8 @@ function ensureHomeCageEnvironment() {
     homeCageGroup = createHomeCageEnvironment();
     homeCageGroup.visible = false;
     scene.add(homeCageGroup);
+    splatManager.registerTree(homeCageGroup);
+    splatManager.syncLighting({ keyLight, fillLight, rimLight, hemiLight, ambientLight });
   }
   return { group: homeCageGroup, maps };
 }
@@ -6928,6 +7076,8 @@ const hudElements = {
   resp: document.getElementById('hud-resp'),
   coord: document.getElementById('hud-coord'),
   gait: document.getElementById('hud-gait'),
+  splats: document.getElementById('hud-splats'),
+  perf: document.getElementById('hud-perf'),
 };
 const customArenaGroups = new Map();
 let syncFlyArenaZonePositions = () => {};
@@ -6935,7 +7085,8 @@ let syncFlyArenaZonePositions = () => {};
 // Shared shader engine is initialized with the model factory above.
 const postFX = annolidShaders.createPostProcessing(renderer, {
   vigIntensity: 0.16, vigSoftness: 0.54, grainStrength: 0.004,
-  saturation: 0.98, brightness: 1.0
+  saturation: 0.98, brightness: 1.0,
+  denoiseStrength: 0.62, denoiseEdgeSharpness: 18.0, specGlint: 0.14,
 });
 
 let occluderGroup = null;
@@ -6964,6 +7115,8 @@ if (DATASET_CAPTURE && DATASET_CAMERA_VIEW === 'bottom-up') {
   floor.visible = false;
   floorMarksLayer.visible = false;
   beddingLayer.visible = false;
+  openFieldGaussianTufts.visible = false;
+  studioAtmosphere.visible = false;
   grid.visible = false;
   scene.background = new THREE.Color(0x1b1f24);
   scene.fog = null;
@@ -7050,6 +7203,8 @@ function applyArenaStyle(styleName, options = {}) {
       if (customGroup) {
         customArenaGroups.set(nextArena.id, customGroup);
         scene.add(customGroup);
+        splatManager.registerTree(customGroup);
+        splatManager.syncLighting({ keyLight, fillLight, rimLight, hemiLight, ambientLight });
       }
     }
     if (customGroup) customGroup.visible = true;
@@ -7061,6 +7216,7 @@ function applyArenaStyle(styleName, options = {}) {
   arenaHardwareGroup.visible = isOpenField;
   floorMarksLayer.visible = isOpenField && !isVentral;
   beddingLayer.visible = isLegacy && !isVentral;
+  openFieldGaussianTufts.visible = isOpenField && !isVentral;
   grid.visible = isOpenField && !isVentral;
 
   if (isHomeCage && !isVentral) {
@@ -7204,6 +7360,7 @@ function applyLightingPreset(presetName, options = {}) {
   if (typeof syncSubjectShaderUniforms === 'function') {
     syncSubjectShaderUniforms();
   }
+  splatManager.syncLighting({ keyLight, fillLight, rimLight, hemiLight, ambientLight });
 }
 
 if (DATASET_LIGHTING === 'ir_night') {
@@ -7288,13 +7445,27 @@ const guiParams = {
   propForeLimbLength: PROP.foreLimbLength, propHindLimbLength: PROP.hindLimbLength,
   propForePawSize: PROP.forePawSize, propHindPawSize: PROP.hindPawSize,
   propTailSag: PROP.tailSag,
-  // Fur
+  // Fur & Gaussian Splat Engine
   furGuardRatio: 0.5, furLength: 1.0, furClumpiness: 0.3,
+  coatRenderer: DATASET_COAT_MODE === 'cones'
+    ? 'Classic Cones'
+    : (DATASET_COAT_MODE === 'hybrid' ? 'Hybrid Ultra' : 'Gaussian Pelage'),
+  splatStochastic: DATASET_STOCHASTIC,
+  splatAutoLod: !DATASET_CAPTURE,
+  splatBudget: IS_SOFTWARE_WEBGL ? 36000 : 110000,
+  splatDebugMode: DATASET_SPLAT_DEBUG === 1
+    ? 'Ellipsoids'
+    : (DATASET_SPLAT_DEBUG === 2 ? 'LOD Heatmap' : 'Hyperreal'),
+  piloerection: 0.0,
+  beddingWakeStrength: 1.0,
+  enableStudioAtmosphere: !DATASET_CAPTURE,
   // Shader controls
   enableSSS: true, sssThickness: 0.45, sssWrap: 0.5, sssBacklight: 0.6,
   enableContactAO: true, aoRadius: 1.5, aoIntensity: 0.35,
   enableMicroDetail: true, microScale: 40.0, microStrength: 0.06,
   enablePostFX: DATASET_LIGHTING === 'calms_gray',
+  postDenoise: 0.62,
+  postSpecGlint: 0.14,
   postVignette: DATASET_LIGHTING === 'calms_gray' ? 0.18 : 0.16,
   postGrain: DATASET_LIGHTING === 'calms_gray' ? 0.010 : 0.004,
   postSaturation: DATASET_LIGHTING === 'calms_gray' ? 0.03 : 0.98,
@@ -7349,6 +7520,24 @@ function getStrainProfile(presetName) {
       breathIdleFreq: 12.0, breathMoveFreq: 20.0, tailWaveAmpMul: 1.0, tailWaveFreqMul: 1.0
     };
   }
+  if (presetName === 'Agouti (C3H/HeJ)') {
+    return {
+      isAgouti: true,
+      eyeColor: '#0c0806', eyeRimColor: '#2d1c15',
+      earOuterTransmission: 0.20, earInnerTransmission: 0.32,
+      earInnerSatOffset: 0.04, earInnerLightOffset: 0.015, earOuterRoughness: 0.58,
+      earOuterColor: '#6d5747', earInnerColor: '#b58476',
+      earSkinBlend: 0.22, earInnerSkinBlend: 0.18, earScaleMul: 0.98,
+      earSheenColor: 0xc9a588, earAttenuationColor: 0xb2735f, earAttenuationDistance: 0.14,
+      earYaw: 0.56, earHeightOffset: -0.01, padDarken: 0.92, clawColor: 0xd8cabd,
+      pawColor: '#bf9386', pawPadColor: '#9c7168',
+      noseColor: '#b8857c', tailColor: '#6c5346', tailTransmission: 0.16,
+      whiskerColor: 0xc4b7a8, whiskerOpacity: 0.66, pawSpreadMul: 1.0, toeLenMul: 1.0,
+      gaitAmpMul: 1.04, headIdleYawMul: 1.08, headIdlePitchMul: 1.05,
+      sniffAmpMul: 1.12, breathIdleAmp: 0.013, breathMoveAmp: 0.017,
+      breathIdleFreq: 12.5, breathMoveFreq: 21.0, tailWaveAmpMul: 1.05, tailWaveFreqMul: 1.04,
+    };
+  }
   if (presetName === 'Nude/Hairless') {
     return {
       eyeColor: '#b43044', eyeRimColor: '#d99e9e', isAlbinoEye: true,
@@ -7389,6 +7578,7 @@ function applyStrainPreset(name) {
   if (name === 'BALB/c (White)') { guiParams.furColor = '#eae3d7'; guiParams.skinColor = '#e7aea8'; guiParams.furDensity = 0.92; guiParams.earSize = 0.70 * earScale; }
   if (name === 'C57BL/6 (Black)') { guiParams.furColor = '#151416'; guiParams.skinColor = '#4c3e40'; guiParams.furDensity = 0.96; guiParams.earSize = 0.68 * earScale; }
   if (name === 'CBA (Brown)') { guiParams.furColor = '#684834'; guiParams.skinColor = '#cca090'; guiParams.furDensity = 0.90; guiParams.earSize = 0.68 * earScale; }
+  if (name === 'Agouti (C3H/HeJ)') { guiParams.furColor = '#7d6245'; guiParams.skinColor = '#c99b8c'; guiParams.furDensity = 0.96; guiParams.earSize = 0.70 * earScale; }
   if (name === 'Nude/Hairless') { guiParams.furColor = '#f0c4bc'; guiParams.skinColor = '#efc0b8'; guiParams.furDensity = 0.0; guiParams.earSize = 0.72 * earScale; }
 }
 
@@ -7402,7 +7592,7 @@ function notifyRespawnRequired(key, value, message) {
   alert(message);
 }
 
-gui.add(guiParams, 'presets', ['BALB/c (White)', 'C57BL/6 (Black)', 'CBA (Brown)', 'Nude/Hairless']).name('Strains').onChange(v => {
+gui.add(guiParams, 'presets', ['BALB/c (White)', 'C57BL/6 (Black)', 'CBA (Brown)', 'Agouti (C3H/HeJ)', 'Nude/Hairless']).name('Strains').onChange(v => {
   applyStrainPreset(v);
   gui.controllersRecursive().forEach(c => c.updateDisplay());
 });
@@ -7413,7 +7603,7 @@ function applySubjectWireframe(mouse, enabled) {
   for (const root of [mouse.rig, mouse.tailMesh, mouse.tailRoot]) {
     if (!root) continue;
     root.traverse(child => {
-      if (!child.isMesh || child.isInstancedMesh || trackedNodes.has(child)) return;
+      if (!child.isMesh || child.isInstancedMesh || child.userData?.isGaussianSplat || trackedNodes.has(child)) return;
       const mats = Array.isArray(child.material) ? child.material : [child.material];
       for (const mat of mats) {
         if (mat && mat.colorWrite !== false) mat.wireframe = flag;
@@ -7660,11 +7850,23 @@ lightFolder.add(guiParams, 'lightingPreset', LIGHTING_PRESET_NAMES).name('Lighti
   applyLightingPreset(v);
   gui.controllersRecursive().forEach(c => c.updateDisplay());
 });
-lightFolder.add(guiParams, 'keyIntensity', 0.0, 2.0, 0.05).name('Key Intensity').onChange(v => { keyLight.intensity = v; });
-lightFolder.add(guiParams, 'fillIntensity', 0.0, 2.0, 0.05).name('Fill Intensity').onChange(v => { fillLight.intensity = v; });
-lightFolder.add(guiParams, 'rimIntensity', 0.0, 2.0, 0.05).name('Rim Intensity').onChange(v => { rimLight.intensity = v; });
+lightFolder.add(guiParams, 'keyIntensity', 0.0, 2.0, 0.05).name('Key Intensity').onChange(v => {
+  keyLight.intensity = v;
+  splatManager.syncLighting({ keyLight, fillLight, rimLight, hemiLight, ambientLight });
+});
+lightFolder.add(guiParams, 'fillIntensity', 0.0, 2.0, 0.05).name('Fill Intensity').onChange(v => {
+  fillLight.intensity = v;
+  splatManager.syncLighting({ keyLight, fillLight, rimLight, hemiLight, ambientLight });
+});
+lightFolder.add(guiParams, 'rimIntensity', 0.0, 2.0, 0.05).name('Rim Intensity').onChange(v => {
+  rimLight.intensity = v;
+  splatManager.syncLighting({ keyLight, fillLight, rimLight, hemiLight, ambientLight });
+});
 lightFolder.add(guiParams, 'softboxIntensity', 0.0, 2.0, 0.05).name('Softbox').onChange(v => { softbox.intensity = v; });
-lightFolder.add(guiParams, 'ambientIntensity', 0.0, 2.0, 0.05).name('Ambient Intensity').onChange(v => { ambientLight.intensity = v; });
+lightFolder.add(guiParams, 'ambientIntensity', 0.0, 2.0, 0.05).name('Ambient Intensity').onChange(v => {
+  ambientLight.intensity = v;
+  splatManager.syncLighting({ keyLight, fillLight, rimLight, hemiLight, ambientLight });
+});
 lightFolder.close();
 
 // Quality
@@ -7692,6 +7894,55 @@ qualityFolder.add(guiParams, 'enableAO').name('Contact Shadows').onChange(v => {
   mice.forEach(m => { if (m.contactShadow) m.contactShadow.visible = v; });
 });
 qualityFolder.close();
+
+// Gaussian Splat Engine (inspired by Gaussian-Splat-Lite)
+const splatDebugModeIndex = mode => (mode === 'Ellipsoids' ? 1 : (mode === 'LOD Heatmap' ? 2 : 0));
+function respawnSubjectsWithCurrentCoat() {
+  const snapshots = mice.map(m => ({
+    strain: m.appearance.strain,
+    position: [m.mesh.position.x, m.mesh.position.z],
+    heading: [m.heading.x, m.heading.y],
+    speed: m.velocity.length(),
+    headstage: Boolean(m.hasHeadstage),
+  }));
+  const prevPreset = guiParams.presets;
+  clearMice();
+  for (const snap of snapshots) {
+    applyStrainPreset(snap.strain);
+    spawnMouse({ position: snap.position, heading: snap.heading, speed: snap.speed });
+    if (snap.headstage && mice.length > 0) mice[mice.length - 1].setHeadstageEnabled(true);
+  }
+  applyStrainPreset(prevPreset);
+}
+
+const splatFolder = gui.addFolder('Gaussian Splat Engine');
+splatFolder.add(guiParams, 'coatRenderer', ['Gaussian Pelage', 'Hybrid Ultra', 'Classic Cones'])
+  .name('Coat Renderer')
+  .onChange(() => respawnSubjectsWithCurrentCoat());
+splatFolder.add(guiParams, 'splatStochastic').name('Stochastic Depth (Sort-Free)').onChange(v => {
+  splatManager.setStochasticMode(v);
+});
+splatFolder.add(guiParams, 'splatAutoLod').name('Camera Auto-LOD').onChange(v => {
+  splatManager.autoLod = Boolean(v);
+});
+splatFolder.add(guiParams, 'splatBudget', 10000, 200000, 5000).name('Splat Budget').onChange(v => {
+  splatManager.setSplatBudget(v);
+});
+splatFolder.add(guiParams, 'splatDebugMode', ['Hyperreal', 'Ellipsoids', 'LOD Heatmap'])
+  .name('Splat Inspector')
+  .onChange(v => splatManager.setDebugMode(splatDebugModeIndex(v)));
+splatFolder.add(guiParams, 'piloerection', 0.0, 1.0, 0.05).name('Piloerection (Fluff)');
+splatFolder.add(guiParams, 'beddingWakeStrength', 0.0, 2.0, 0.1).name('Bedding Mouse Wake').onChange(v => {
+  for (const mesh of splatManager.meshes) {
+    if (mesh.material?.uniforms?.uWakeStrength) {
+      mesh.material.uniforms.uWakeStrength.value = v;
+    }
+  }
+});
+splatFolder.add(guiParams, 'enableStudioAtmosphere').name('Studio Dust Motes').onChange(v => {
+  studioAtmosphere.visible = Boolean(v) && !DATASET_CAPTURE;
+});
+splatFolder.close();
 
 // Shaders
 const shaderFolder = gui.addFolder('Shaders');
@@ -7725,6 +7976,12 @@ shaderFolder.add(guiParams, 'microScale', 5.0, 200.0, 5.0).name('Detail Scale').
 shaderFolder.add(guiParams, 'microStrength', 0.0, 0.3, 0.01).name('Detail Strength').onChange(syncSubjectShaderUniforms);
 shaderFolder.add(guiParams, 'enablePostFX').name('Post-Processing').onChange(v => {
   postFX.enabled = v;
+});
+shaderFolder.add(guiParams, 'postDenoise', 0.0, 1.0, 0.05).name('Stochastic Denoise').onChange(v => {
+  postFX.uniforms.uDenoiseStrength.value = v;
+});
+shaderFolder.add(guiParams, 'postSpecGlint', 0.0, 0.4, 0.02).name('Specular Glint').onChange(v => {
+  postFX.uniforms.uSpecGlint.value = v;
 });
 shaderFolder.add(guiParams, 'postVignette', 0.0, 1.0, 0.05).name('Vignette').onChange(v => {
   postFX.uniforms.uVigIntensity.value = v;
@@ -7810,6 +8067,8 @@ function spawnMouse(options = {}) {
     m.tailDyn.lift = -0.04 + random() * 0.03;
   }
   scene.add(m.mesh);
+  splatManager.registerTree(m.mesh);
+  splatManager.syncLighting({ keyLight, fillLight, rimLight, hemiLight, ambientLight });
   syncSubjectShaderUniforms([m]);
   if (guiParams.wireframeMode) applySubjectWireframe(m, true);
   m.syncTrackingVisibility(guiParams.showTrackingKeypoints);
@@ -7820,6 +8079,7 @@ function spawnMouse(options = {}) {
 
 function clearMice() {
   mice.forEach(m => {
+    splatManager.unregisterTree(m.mesh);
     scene.remove(m.mesh);
     disposeSubject(m.mesh);
   });
@@ -9080,12 +9340,41 @@ window.annolidTwoMice = Object.freeze({
     renderer: {
       simulationMs: simulationDurationMs,
       renderMs: renderDurationMs,
-      drawCalls: renderer.info.render.calls,
-      triangles: renderer.info.render.triangles,
+      drawCalls: postFX.lastSceneCalls || renderer.info.render.calls,
+      triangles: postFX.lastSceneTriangles || renderer.info.render.triangles,
       geometries: renderer.info.memory.geometries,
       textures: renderer.info.memory.textures,
+      splats: splatManager.getStats(),
     },
   }),
+  getSplatStats: () => splatManager.getStats(),
+  setCoatRenderer: mode => {
+    const valid = ['Gaussian Pelage', 'Hybrid Ultra', 'Classic Cones'];
+    if (!valid.includes(mode)) {
+      throw new RangeError(`Unknown coat renderer ${JSON.stringify(mode)}; available: ${valid.join(', ')}.`);
+    }
+    guiParams.coatRenderer = mode;
+    respawnSubjectsWithCurrentCoat();
+    splatManager.update(renderer, camera, accumulatedTime, {
+      mice,
+      deterministic: DATASET_CAPTURE,
+    });
+    gui.controllersRecursive().forEach(c => c.updateDisplay());
+    return splatManager.getStats();
+  },
+  setSplatDebugMode: mode => {
+    const idx = typeof mode === 'number' ? mode : splatDebugModeIndex(mode);
+    guiParams.splatDebugMode = idx === 1 ? 'Ellipsoids' : (idx === 2 ? 'LOD Heatmap' : 'Hyperreal');
+    splatManager.setDebugMode(idx);
+    gui.controllersRecursive().forEach(c => c.updateDisplay());
+    return splatManager.getStats();
+  },
+  setStochasticMode: enabled => {
+    guiParams.splatStochastic = Boolean(enabled);
+    splatManager.setStochasticMode(guiParams.splatStochastic);
+    gui.controllersRecursive().forEach(c => c.updateDisplay());
+    return splatManager.getStats();
+  },
   getArenas: () => ARENA_CATALOG.map(summarizeArenaSpec),
   getArena: () => summarizeArenaSpec(activeArena),
   setArena: (idOrLabel, options = {}) => {
@@ -9754,6 +10043,7 @@ function captureDatasetSegmentationMasks() {
       const isSolidPart = Boolean(
         partInfo
         && !isWhisker
+        && !node.userData?.isGaussianSplat
         && node.visible
         && primaryMat
         && primaryMat.colorWrite !== false
@@ -9876,6 +10166,12 @@ if (DATASET_CAPTURE) {
     getFrame: buildDatasetFramePayload,
     setFrame: targetFrame => {
       advanceDatasetFrame(targetFrame);
+      const customArena = customArenaGroups.get(activeArena.id);
+      customArena?.userData?.updateArenaVisual?.(accumulatedTime, mice, 1 / DATASET_SIMULATION_HZ, { keyLight, rimLight });
+      splatManager.update(renderer, camera, accumulatedTime, {
+        mice,
+        deterministic: true,
+      });
       postFX.render(scene, camera, accumulatedTime, controls.target);
       canvas.dataset.datasetReady = 'true';
       return buildDatasetFramePayload();
@@ -9928,6 +10224,7 @@ function disposeSceneResources() {
     animationFrameId = 0;
   }
   clearMice();
+  splatManager.meshes.clear();
   postFX.dispose();
   segmentationRenderTarget?.dispose?.();
   segmentationRenderTarget = null;
@@ -10002,10 +10299,29 @@ function animate() {
     }
   }
   controls.update();
+  const activeCustomArena = customArenaGroups.get(activeArena.id);
+  activeCustomArena?.userData?.updateArenaVisual?.(
+    accumulatedTime,
+    mice,
+    DATASET_CAPTURE ? (1 / DATASET_SIMULATION_HZ) : Math.min(0.05, Math.max(0.004, renderDurationMs / 1000)),
+    { keyLight, rimLight }
+  );
+  splatManager.update(renderer, camera, accumulatedTime, {
+    mice,
+    lastRenderMs: renderDurationMs,
+    deterministic: DATASET_CAPTURE,
+  });
   // Render via post-processing pipeline (passes through if disabled)
   const renderStart = performance.now();
   postFX.render(scene, camera, accumulatedTime, controls.target);
   renderDurationMs = performance.now() - renderStart;
+  if (!DATASET_CAPTURE && hudElements.splats && hudElements.perf) {
+    const sStats = splatManager.getStats();
+    const fps = sStats.emaFrameMs > 0.1 ? Math.min(144, Math.round(1000 / Math.max(6.9, sStats.emaFrameMs))) : 60;
+    const drawCalls = postFX.lastSceneCalls || renderer.info.render.calls;
+    hudElements.splats.innerText = `${(sStats.activeSplats / 1000).toFixed(1)}k (${sStats.stochastic ? 'STOCH' : 'ALPHA'})`;
+    hudElements.perf.innerText = `${fps} FPS · LOD ${sStats.lodPercent}% · ${drawCalls} DC`;
+  }
   updateVisualQaPixelTelemetry();
   if (DATASET_CAPTURE) canvas.dataset.datasetReady = 'true';
   canvas.dataset.sceneReady = 'true';

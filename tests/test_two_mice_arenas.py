@@ -64,6 +64,9 @@ def test_arena_catalog_ids_aliases_and_error_handling():
           tMaze: resolveArenaId('t-maze'),
           barnes: resolveArenaId('barnes'),
           circular: resolveArenaId('circular'),
+          mwm: resolveArenaId('mwm'),
+          waterMaze: resolveArenaId('water maze'),
+          enriched: resolveArenaId('igloo'),
           byLabel: resolveArenaId('Elevated Plus Maze'),
           defaultFallback: resolveArenaId('unknown_xyz', { allowDefault: true }),
         };
@@ -91,7 +94,7 @@ def test_arena_catalog_ids_aliases_and_error_handling():
         }));
         """
     )
-    assert result["count"] == 10
+    assert result["count"] == 12
     assert result["defaultId"] == "open_field"
     assert set(result["ids"]) == {
         "open_field",
@@ -104,6 +107,8 @@ def test_arena_catalog_ids_aliases_and_error_handling():
         "light_dark_box",
         "barnes_maze",
         "novel_object",
+        "morris_water_maze",
+        "enriched_habitat",
     }
     assert result["labels"][0] == "Open Field"
     assert result["labels"][1] == "Home Cage (Bedding)"
@@ -116,6 +121,9 @@ def test_arena_catalog_ids_aliases_and_error_handling():
         "tMaze": "t_maze",
         "barnes": "barnes_maze",
         "circular": "circular_open_field",
+        "mwm": "morris_water_maze",
+        "waterMaze": "morris_water_maze",
+        "enriched": "enriched_habitat",
         "byLabel": "elevated_plus_maze",
         "defaultFallback": "open_field",
     }
@@ -319,6 +327,12 @@ def test_doorway_passage_and_unwalled_cliff_rearing_contracts():
           barnesEscape: classifyArenaZone(barnes, 0, -11),
           norFamiliar: classifyArenaZone(getArenaSpec('novel_object'), -6.4, 1.5),
           norNovel: classifyArenaZone(getArenaSpec('novel_object'), 6.4, 1.5),
+          mwmPlatform: classifyArenaZone(getArenaSpec('morris_water_maze'), 6.2, -5.6),
+          mwmOpposite: classifyArenaZone(getArenaSpec('morris_water_maze'), -6.0, 6.0),
+          enrIgloo: classifyArenaZone(getArenaSpec('enriched_habitat'), -7.0, -5.0),
+          enrNest: classifyArenaZone(getArenaSpec('enriched_habitat'), -10.4, 5.4),
+          enrWheel: classifyArenaZone(getArenaSpec('enriched_habitat'), 6.5, -4.8),
+          enrForage: classifyArenaZone(getArenaSpec('enriched_habitat'), 7.0, 6.4),
         };
 
         console.log(JSON.stringify({
@@ -361,6 +375,12 @@ def test_doorway_passage_and_unwalled_cliff_rearing_contracts():
         "barnesEscape": "escape_quadrant",
         "norFamiliar": "familiar_object_zone",
         "norNovel": "novel_object_zone",
+        "mwmPlatform": "escape_platform",
+        "mwmOpposite": "opposite_quadrant",
+        "enrIgloo": "igloo_zone",
+        "enrNest": "nest_mound",
+        "enrWheel": "running_wheel_zone",
+        "enrForage": "forage_zone",
     }
 
 
@@ -421,7 +441,7 @@ def test_all_custom_arena_threejs_visuals_build_cleanly_in_node():
         console.log(JSON.stringify(built));
         """
     )
-    assert len(result) == 8
+    assert len(result) == 10
     for arena_id, info in result.items():
         assert info["meshCount"] >= 8, f"Expected rich 3D apparatus for {arena_id}"
         assert info["nonFiniteVertices"] == 0, f"Non-finite vertices in {arena_id}"
@@ -445,6 +465,7 @@ def test_corridor_and_doorway_routing_avoids_interior_walls_and_obstacles():
           { id: 'three_chamber', from: [14.2, 5.8], to: [-14.2, 5.8], expectRouted: true },
           { id: 'light_dark_box', from: [10.2, 7.5], to: [-11.6, 7.5], expectRouted: true },
           { id: 'novel_object', from: [-6.4, -8.6], to: [-6.4, 3.4], expectRouted: true },
+          { id: 'enriched_habitat', from: [-15.4, -5.4], to: [15.4, -4.8], expectRouted: true },
           { id: 'open_field', from: [-6.0, 4.0], to: [6.8, -4.8], expectRouted: false },
         ];
 
@@ -675,10 +696,34 @@ def test_arena_atmosphere_metadata_and_instanced_apparatus_visuals():
           }
         });
 
+        const morris = createArenaVisual(THREE, getArenaSpec('morris_water_maze'), {});
+        let morrisHasWaterSurface = false;
+        let morrisHasGaussianFoam = false;
+        morris.traverse(node => {
+          if (node.name === 'morris-water-surface' && node.material?.uniforms?.uMousePositions) {
+            morrisHasWaterSurface = true;
+          }
+          if (node.userData?.isGaussianSplat && node.name === 'morris-water-gaussian-foam') {
+            morrisHasGaussianFoam = true;
+          }
+        });
+
+        const enriched = createArenaVisual(THREE, getArenaSpec('enriched_habitat'), {});
+        let enrichedGaussianMeshes = 0;
+        let enrichedHasUpdateHook = typeof enriched.userData?.updateArenaVisual === 'function';
+        enriched.traverse(node => {
+          if (node.userData?.isGaussianSplat) enrichedGaussianMeshes++;
+        });
+
         console.log(JSON.stringify({
           atmosphereValid,
           cupWireInstancedCount,
           barnesInstanced,
+          morrisHasWaterSurface,
+          morrisHasGaussianFoam,
+          morrisHasUpdateHook: typeof morris.userData?.updateArenaVisual === 'function',
+          enrichedGaussianMeshes,
+          enrichedHasUpdateHook,
         }));
         """
     )
@@ -689,3 +734,8 @@ def test_arena_atmosphere_metadata_and_instanced_apparatus_visuals():
         "barnes-decoy-hole-rims": 17,
         "barnes-hole-wells": 18,
     }
+    assert result["morrisHasWaterSurface"] is True
+    assert result["morrisHasGaussianFoam"] is True
+    assert result["morrisHasUpdateHook"] is True
+    assert result["enrichedGaussianMeshes"] == 2
+    assert result["enrichedHasUpdateHook"] is True

@@ -33,6 +33,7 @@ _THREEJS_ALLOWED_ASSETS = {
     "annolid_threejs_runtime.js",
     "annolid_threejs_css2d.js",
     "annolid_shaders.js",
+    "annolid_gaussian_splats.js",
     "three.core.min.js",
     "three.module.min.js",
     "three_orbit_controls.min.js",

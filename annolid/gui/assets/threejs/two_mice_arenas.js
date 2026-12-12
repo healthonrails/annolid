@@ -12,6 +12,10 @@ import {
   createSeededRandom,
   computeOrientedWallMargin,
 } from './two_mice_simulation.js';
+import {
+  createGaussianSplatMesh,
+  radicalInverseBase2,
+} from './annolid_gaussian_splats.js';
 
 export const DEFAULT_ARENA_ID = 'open_field';
 
@@ -632,6 +636,112 @@ export const ARENA_CATALOG = Object.freeze([
       Object.freeze({ x: 6.4, z: -8.6 }),
       Object.freeze({ x: -12.0, z: -2.4 }),
       Object.freeze({ x: 12.0, z: -2.4 }),
+    ]),
+  }),
+  Object.freeze({
+    id: 'morris_water_maze',
+    label: 'Morris Water Maze',
+    aliases: Object.freeze(['mwm', 'water_maze', 'morris', 'morris water maze', 'water maze']),
+    category: 'Spatial Learning & Memory',
+    description: 'Circular milky-opalescent behavioral water pool with real-time GPU mouse-wake ripples, submerged translucent escape platform, distal cues, and volumetric splash splats.',
+    hudTitle: 'Morris Water Maze · Two Mice',
+    legacyRect: false,
+    isAquatic: true,
+    platform: Object.freeze({ x: 6.2, z: -5.6, radius: 2.35 }),
+    geometry: Object.freeze({
+      type: 'circle',
+      radius: 15.6,
+      walled: true,
+      obstacles: Object.freeze([]),
+    }),
+    bounds: Object.freeze({ minX: -16.2, maxX: 16.2, minZ: -16.2, maxZ: 16.2 }),
+    atmosphere: Object.freeze({ background: 0x1a222b, fogColor: 0x1a222b, fogDensity: 0.0024 }),
+    defaultCamera: Object.freeze({
+      position: Object.freeze([15.5, 22.0, 31.5]),
+      target: Object.freeze([0, 0.35, 0]),
+      topDownHeight: 58,
+    }),
+    flyZones: Object.freeze({
+      reward: Object.freeze({ x: 6.2, z: -5.6, radius: 2.45, color: 0xe6af42 }),
+      hazard: Object.freeze({ x: -6.4, z: 5.8, radius: 2.45, color: 0xd95656 }),
+    }),
+    zones: Object.freeze(['escape_platform', 'target_quadrant', 'opposite_quadrant', 'north_west_quadrant', 'south_east_quadrant']),
+    spawnSlots: Object.freeze([
+      Object.freeze({ position: Object.freeze([-6.8, 6.4]), heading: Object.freeze([0.74, -0.67]) }),
+      Object.freeze({ position: Object.freeze([6.8, 6.4]), heading: Object.freeze([-0.55, -0.83]) }),
+      Object.freeze({ position: Object.freeze([-7.4, -5.2]), heading: Object.freeze([0.88, 0.47]) }),
+      Object.freeze({ position: Object.freeze([0.0, 9.6]), heading: Object.freeze([0.12, -0.99]) }),
+      Object.freeze({ position: Object.freeze([-9.6, 0.0]), heading: Object.freeze([0.99, -0.14]) }),
+      Object.freeze({ position: Object.freeze([9.6, 0.0]), heading: Object.freeze([-0.92, -0.39]) }),
+    ]),
+    navigationWaypoints: Object.freeze([
+      Object.freeze({ x: 6.2, z: -5.6, weight: 1.65 }),
+      Object.freeze({ x: 0.0, z: -10.2, weight: 1.0 }),
+      Object.freeze({ x: 10.2, z: 0.0, weight: 1.0 }),
+      Object.freeze({ x: 0.0, z: 10.2, weight: 0.9 }),
+      Object.freeze({ x: -10.2, z: 0.0, weight: 0.9 }),
+      Object.freeze({ x: 0.0, z: 0.0, weight: 0.75 }),
+    ]),
+    navNodes: Object.freeze([]),
+  }),
+  Object.freeze({
+    id: 'enriched_habitat',
+    label: 'Enriched Burrow Habitat',
+    aliases: Object.freeze(['enriched', 'habitat', 'burrow', 'igloo', 'enriched_cage', 'enriched burrow habitat']),
+    category: 'Enrichment & Naturalistic Ethology',
+    description: 'Naturalistically enriched habitat with translucent red polycarbonate igloo dome, angled stainless running saucer, ceramic forage dish, and volumetric 3D Gaussian cotton nest mound.',
+    hudTitle: 'Enriched Habitat · Two Mice',
+    legacyRect: false,
+    geometry: Object.freeze({
+      type: 'rect',
+      halfX: 18.0,
+      halfZ: 12.6,
+      walled: true,
+      obstacles: Object.freeze([
+        Object.freeze({ type: 'circle', x: -10.8, z: -5.4, radius: 3.15, walled: true, label: 'red_igloo_shelter' }),
+        Object.freeze({ type: 'circle', x: 10.6, z: -4.8, radius: 2.95, walled: true, label: 'running_saucer_wheel' }),
+        Object.freeze({ type: 'circle', x: 10.2, z: 6.4, radius: 1.75, walled: true, label: 'ceramic_forage_dish' }),
+      ]),
+    }),
+    bounds: Object.freeze({ minX: -18.4, maxX: 18.4, minZ: -13.0, maxZ: 13.0 }),
+    atmosphere: Object.freeze({ background: 0x1b1e23, fogColor: 0x1b1e23, fogDensity: 0.0024 }),
+    defaultCamera: Object.freeze({
+      position: Object.freeze([10.0, 22.0, 29.0]),
+      target: Object.freeze([0, 0.7, 0]),
+      topDownHeight: 56,
+    }),
+    flyZones: Object.freeze({
+      reward: Object.freeze({ x: 5.0, z: 6.4, radius: 2.45, color: 0xe6af42 }),
+      hazard: Object.freeze({ x: 0.0, z: -6.4, radius: 2.45, color: 0xd95656 }),
+    }),
+    zones: Object.freeze(['igloo_zone', 'nest_mound', 'running_wheel_zone', 'forage_zone', 'open_habitat']),
+    spawnSlots: Object.freeze([
+      Object.freeze({ position: Object.freeze([-3.2, 2.2]), heading: Object.freeze([0.85, -0.52]) }),
+      Object.freeze({ position: Object.freeze([3.4, -0.4]), heading: Object.freeze([-0.82, 0.57]) }),
+      Object.freeze({ position: Object.freeze([-10.4, 5.4]), heading: Object.freeze([0.92, -0.39]) }),
+      Object.freeze({ position: Object.freeze([3.2, 6.2]), heading: Object.freeze([-0.96, -0.28]) }),
+      Object.freeze({ position: Object.freeze([0.0, -5.8]), heading: Object.freeze([0.15, 0.99]) }),
+      Object.freeze({ position: Object.freeze([0.0, 6.4]), heading: Object.freeze([-0.15, -0.99]) }),
+    ]),
+    navigationWaypoints: Object.freeze([
+      Object.freeze({ x: -10.4, z: 5.4, weight: 1.45 }),
+      Object.freeze({ x: -5.2, z: -5.4, weight: 1.25 }),
+      Object.freeze({ x: 5.2, z: -4.8, weight: 1.25 }),
+      Object.freeze({ x: 5.0, z: 6.4, weight: 1.35 }),
+      Object.freeze({ x: 0.0, z: 0.0, weight: 1.0 }),
+      Object.freeze({ x: -15.4, z: 0.8, weight: 0.85 }),
+      Object.freeze({ x: 15.4, z: 0.8, weight: 0.85 }),
+    ]),
+    navNodes: Object.freeze([
+      Object.freeze({ x: 0.0, z: 0.0 }),
+      Object.freeze({ x: 0.0, z: -6.4 }),
+      Object.freeze({ x: 0.0, z: 6.4 }),
+      Object.freeze({ x: -5.2, z: -5.4 }),
+      Object.freeze({ x: 5.2, z: -4.8 }),
+      Object.freeze({ x: -5.6, z: 5.4 }),
+      Object.freeze({ x: 5.2, z: 6.4 }),
+      Object.freeze({ x: -15.4, z: 0.8 }),
+      Object.freeze({ x: 15.4, z: 0.8 }),
     ]),
   }),
 ]);
@@ -1663,6 +1773,18 @@ export function classifyArenaZone(arena, x, z) {
       if (Math.hypot(x - 6.4, z + 2.4) <= 5.2) return 'novel_object_zone';
       if (Math.abs(x) <= 8.0 && Math.abs(z) <= 8.0) return 'center';
       return 'periphery';
+    case 'morris_water_maze':
+      if (Math.hypot(x - 6.2, z + 5.6) <= 2.65) return 'escape_platform';
+      if (x >= 0 && z <= 0) return 'target_quadrant';
+      if (x < 0 && z > 0) return 'opposite_quadrant';
+      if (x < 0 && z <= 0) return 'north_west_quadrant';
+      return 'south_east_quadrant';
+    case 'enriched_habitat':
+      if (Math.hypot(x + 10.8, z + 5.4) <= 5.4) return 'igloo_zone';
+      if (Math.hypot(x + 10.4, z - 5.4) <= 4.8) return 'nest_mound';
+      if (Math.hypot(x - 10.6, z + 4.8) <= 5.2) return 'running_wheel_zone';
+      if (Math.hypot(x - 10.2, z - 6.4) <= 4.2) return 'forage_zone';
+      return 'open_habitat';
     default:
       return 'arena';
   }
@@ -2934,6 +3056,909 @@ function buildNovelObjectVisual(THREE, spec, shared) {
   return group;
 }
 
+// ═══════════════════════════════════════════════════════════════
+// VOLUMETRIC 3D GAUSSIAN ARENA DRESSING (Cotton Nestlets, Bedding, Atmosphere)
+// ═══════════════════════════════════════════════════════════════
+
+/**
+ * Volumetric 3D Gaussian shredded-cotton nestlet cloud with live mouse-wake parting.
+ * Cotton fibers read dramatically more lifelike as soft anisotropic 3D Gaussians than triangles.
+ */
+export function createGaussianCottonNest(THREE, options = {}) {
+  const cx = Number(options.x ?? -10.4);
+  const cz = Number(options.z ?? 5.4);
+  const radiusX = Number(options.radiusX ?? 3.6);
+  const radiusZ = Number(options.radiusZ ?? 3.1);
+  const height = Number(options.height ?? 1.05);
+  const count = Math.max(80, Math.round(Number(options.count) || 2600));
+  const rng = createSeededRandom(((options.seed ?? 20260710) ^ 0x7A41E9B3) >>> 0);
+
+  const positions = new Float32Array(count * 3);
+  const axisU = new Float32Array(count * 3);
+  const axisV = new Float32Array(count * 3);
+  const scales = new Float32Array(count * 3);
+  const colors = new Float32Array(count * 4);
+  const meta = new Float32Array(count * 4);
+
+  const col = new THREE.Color();
+  const uVec = new THREE.Vector3();
+  const vVec = new THREE.Vector3();
+
+  for (let i = 0; i < count; i++) {
+    // Roberts R2 plastic-constant low-discrepancy cratered nest mound
+    const idx = i + 1;
+    const t = (0.5 + idx * 0.7548776662466927) % 1.0;
+    const ang = ((0.5 + idx * 0.5698402909980532) % 1.0) * Math.PI * 2;
+    const isOuterRim = rng() < 0.64;
+    const radial = isOuterRim
+      ? (0.38 + Math.pow(t, 0.72) * 0.68)
+      : (Math.pow(t, 0.58) * 0.54);
+    const x = cx + Math.cos(ang) * radiusX * radial + (rng() - 0.5) * 0.45;
+    const z = cz + Math.sin(ang) * radiusZ * radial + (rng() - 0.5) * 0.45;
+    const rimBell = Math.exp(-Math.pow((radial - 0.68) / 0.34, 2.0));
+    const bowlH = height * (0.20 + 0.80 * rimBell) * Math.max(0.10, 1.0 - Math.max(0, radial - 0.86) * 2.2);
+    const y = 0.06 + Math.pow(rng(), 0.78) * bowlH;
+
+    // Tangential tangled cotton fiber wisps curling organically around the nest bowl
+    const tangentAng = ang + Math.PI * 0.5 + (rng() - 0.5) * 1.15;
+    uVec.set(
+      Math.cos(tangentAng),
+      (rng() - 0.42) * 0.48,
+      Math.sin(tangentAng)
+    ).normalize();
+    vVec.set(
+      Math.cos(ang) * 0.35 + (rng() - 0.5) * 0.3,
+      0.85 + rng() * 0.35,
+      Math.sin(ang) * 0.35 + (rng() - 0.5) * 0.3
+    );
+    vVec.addScaledVector(uVec, -vVec.dot(uVec)).normalize();
+
+    const isFluffCore = rng() < 0.45;
+    const su = isFluffCore ? (0.14 + rng() * 0.18) : (0.17 + rng() * 0.25);
+    const sv = isFluffCore ? (0.075 + rng() * 0.10) : (0.036 + rng() * 0.055);
+    const sw = isFluffCore ? (0.090 + rng() * 0.12) : (0.044 + rng() * 0.065);
+
+    // Warm unbleached natural cotton fiber tones with rich cratered depth shading
+    const depthShade = 0.64 + (y / Math.max(0.2, height)) * 0.34;
+    col.setHSL(0.098 + (rng() - 0.5) * 0.022, 0.11 + rng() * 0.08, (0.68 + rng() * 0.18) * depthShade);
+
+    const o3 = i * 3;
+    const o4 = i * 4;
+    positions[o3] = x; positions[o3 + 1] = y; positions[o3 + 2] = z;
+    axisU[o3] = uVec.x; axisU[o3 + 1] = uVec.y; axisU[o3 + 2] = uVec.z;
+    axisV[o3] = vVec.x; axisV[o3 + 1] = vVec.y; axisV[o3 + 2] = vVec.z;
+    scales[o3] = su; scales[o3 + 1] = sv; scales[o3 + 2] = sw;
+    colors[o4] = col.r; colors[o4 + 1] = col.g; colors[o4 + 2] = col.b;
+    colors[o4 + 3] = isFluffCore ? (0.76 + rng() * 0.20) : (0.62 + rng() * 0.26);
+    meta[o4] = count > 1 ? i / (count - 1) : 0;
+    meta[o4 + 1] = 0.92;
+    meta[o4 + 2] = rng();
+    meta[o4 + 3] = isFluffCore ? 0.3 : 0.9;
+  }
+
+  return createGaussianSplatMesh(
+    THREE,
+    { count, positions, axisU, axisV, scales, colors, meta },
+    {
+      name: options.name || 'gaussian-cotton-nest-cloud',
+      modifier: 'arena_bedding',
+      stochastic: options.stochastic !== false,
+      sigmaRadius: 2.15,
+      maxSplatPx: 54.0,
+      wakeStrength: options.wakeStrength ?? 1.15,
+      minLodFraction: 0.28,
+    }
+  );
+}
+
+/**
+ * Interactive volumetric 3D Gaussian aspen bedding / sawdust tufts scattered across an arena
+ * that react dynamically to live mouse wakes on the GPU.
+ */
+export function createGaussianBeddingTufts(THREE, options = {}) {
+  const halfX = Number(options.halfX ?? 16.5);
+  const halfZ = Number(options.halfZ ?? 11.5);
+  const count = Math.max(80, Math.round(Number(options.count) || 1800));
+  const obstacles = Array.isArray(options.obstacles) ? options.obstacles : [];
+  const rng = createSeededRandom(((options.seed ?? 20260710) ^ 0x3E7B1C95) >>> 0);
+
+  const positions = new Float32Array(count * 3);
+  const axisU = new Float32Array(count * 3);
+  const axisV = new Float32Array(count * 3);
+  const scales = new Float32Array(count * 3);
+  const colors = new Float32Array(count * 4);
+  const meta = new Float32Array(count * 4);
+  const col = new THREE.Color();
+
+  let kept = 0;
+  for (let attempt = 0; attempt < count * 2 && kept < count; attempt++) {
+    const idx = attempt + 1;
+    const ux = (0.5 + idx * 0.7548776662466927) % 1.0;
+    const uz = (0.5 + idx * 0.5698402909980532) % 1.0;
+    let x = (ux - 0.5) * (halfX * 1.92);
+    let z = (uz - 0.5) * (halfZ * 1.92);
+    // Concentrate a subtle natural drift along arena perimeters
+    if (rng() < 0.28) {
+      if (rng() < 0.5) x = (rng() < 0.5 ? -1 : 1) * (halfX - 0.65 - rng() * 2.2);
+      else z = (rng() < 0.5 ? -1 : 1) * (halfZ - 0.65 - rng() * 2.2);
+    }
+
+    let blocked = false;
+    for (const obs of obstacles) {
+      if (obs.type === 'circle' && Math.hypot(x - obs.x, z - obs.z) < obs.radius + 0.35) {
+        blocked = true;
+        break;
+      }
+    }
+    if (blocked) continue;
+
+    const yaw = rng() * Math.PI * 2;
+    const o3 = kept * 3;
+    const o4 = kept * 4;
+    positions[o3] = x;
+    positions[o3 + 1] = 0.032 + rng() * 0.048;
+    positions[o3 + 2] = z;
+    axisU[o3] = Math.cos(yaw);
+    axisU[o3 + 1] = (rng() - 0.5) * 0.22;
+    axisU[o3 + 2] = Math.sin(yaw);
+    axisV[o3] = (rng() - 0.5) * 0.24;
+    axisV[o3 + 1] = 0.96;
+    axisV[o3 + 2] = (rng() - 0.5) * 0.24;
+
+    const len = 0.055 + rng() * 0.135;
+    scales[o3] = len;
+    scales[o3 + 1] = 0.012 + rng() * 0.016;
+    scales[o3 + 2] = 0.022 + rng() * 0.034;
+
+    const isBarkFleck = rng() < 0.18;
+    if (isBarkFleck) {
+      col.setHSL(0.075 + (rng() - 0.5) * 0.02, 0.28, 0.20 + rng() * 0.12);
+    } else {
+      col.setHSL(0.098 + (rng() - 0.5) * 0.022, 0.30 + rng() * 0.16, 0.44 + rng() * 0.18);
+    }
+    colors[o4] = col.r; colors[o4 + 1] = col.g; colors[o4 + 2] = col.b;
+    colors[o4 + 3] = 0.80 + rng() * 0.18;
+    meta[o4] = 0;
+    meta[o4 + 1] = 0.9;
+    meta[o4 + 2] = rng();
+    meta[o4 + 3] = 0.5;
+    kept++;
+  }
+
+  const denom = Math.max(1, kept - 1);
+  for (let i = 0; i < kept; i++) meta[i * 4] = i / denom;
+  const slice3 = a => (kept === count ? a : a.subarray(0, kept * 3));
+  const slice4 = a => (kept === count ? a : a.subarray(0, kept * 4));
+
+  return createGaussianSplatMesh(
+    THREE,
+    {
+      count: kept,
+      positions: slice3(positions),
+      axisU: slice3(axisU),
+      axisV: slice3(axisV),
+      scales: slice3(scales),
+      colors: slice4(colors),
+      meta: slice4(meta),
+    },
+    {
+      name: options.name || 'gaussian-bedding-tufts',
+      modifier: 'arena_bedding',
+      stochastic: options.stochastic !== false,
+      sigmaRadius: 2.05,
+      maxSplatPx: 26.0,
+      wakeStrength: options.wakeStrength ?? 0.95,
+      minLodFraction: 0.25,
+    }
+  );
+}
+
+/**
+ * Subtle studio softbox atmospheric dust motes rendered as soft alpha-blended 3D Gaussians.
+ */
+export function createGaussianArenaAtmosphere(THREE, options = {}) {
+  const count = Math.max(40, Math.round(Number(options.count) || 220));
+  const halfX = Number(options.halfX ?? 16.5);
+  const halfZ = Number(options.halfZ ?? 12.0);
+  const maxY = Number(options.maxY ?? 11.5);
+  const rng = createSeededRandom(((options.seed ?? 20260710) ^ 0x41B9D7E2) >>> 0);
+
+  const positions = new Float32Array(count * 3);
+  const axisU = new Float32Array(count * 3);
+  const axisV = new Float32Array(count * 3);
+  const scales = new Float32Array(count * 3);
+  const colors = new Float32Array(count * 4);
+  const meta = new Float32Array(count * 4);
+
+  for (let i = 0; i < count; i++) {
+    const o3 = i * 3;
+    const o4 = i * 4;
+    positions[o3] = (rng() - 0.5) * halfX * 1.9;
+    positions[o3 + 1] = 1.2 + rng() * (maxY - 1.2);
+    positions[o3 + 2] = (rng() - 0.5) * halfZ * 1.9;
+    axisU[o3] = 1; axisU[o3 + 1] = 0; axisU[o3 + 2] = 0;
+    axisV[o3] = 0; axisV[o3 + 1] = 1; axisV[o3 + 2] = 0;
+    const r = 0.014 + rng() * 0.020;
+    scales[o3] = r; scales[o3 + 1] = r; scales[o3 + 2] = r;
+    colors[o4] = 0.80; colors[o4 + 1] = 0.77; colors[o4 + 2] = 0.71;
+    colors[o4 + 3] = 0.045 + rng() * 0.065;
+    meta[o4] = count > 1 ? i / (count - 1) : 0;
+    meta[o4 + 1] = 0.5;
+    meta[o4 + 2] = rng();
+    meta[o4 + 3] = 1.0;
+  }
+
+  return createGaussianSplatMesh(
+    THREE,
+    { count, positions, axisU, axisV, scales, colors, meta },
+    {
+      name: 'studio-gaussian-atmosphere-motes',
+      modifier: 'atmosphere',
+      stochastic: false,
+      blending: THREE.NormalBlending,
+      renderOrder: 18,
+      sigmaRadius: 2.35,
+      maxSplatPx: 10.0,
+      minSplatPx: 0.8,
+      driftSpeed: 0.36,
+      minLodFraction: 0.4,
+    }
+  );
+}
+
+// ═══════════════════════════════════════════════════════════════
+// NEW SHOWCASE ARENA #11: MORRIS WATER MAZE (Real-Time GPU Shallow-Water Wakes)
+// ═══════════════════════════════════════════════════════════════
+
+function buildMorrisWaterMazeVisual(THREE, spec, shared) {
+  const group = new THREE.Group();
+  group.name = 'arena-morris-water-maze';
+  const poolR = 15.85;
+  const wallAbove = 4.6;
+  const basinDepth = 4.2;
+  const totalWallH = wallAbove + basinDepth;
+  const platform = spec.platform || { x: 6.2, z: -5.6, radius: 2.35 };
+
+  group.add(createLabSubFloor(THREE, -basinDepth - 0.25, 260, 0x1a222b));
+
+  // Pool basin bottom (light clinical titanium-slate below milky water)
+  const basinMat = new THREE.MeshStandardMaterial({
+    color: 0x8ea0aa,
+    roughness: 0.80,
+    metalness: 0.08,
+  });
+  const basinFloor = new THREE.Mesh(
+    new THREE.CylinderGeometry(poolR + 0.15, poolR + 0.25, 0.36, 72),
+    basinMat
+  );
+  basinFloor.position.y = -basinDepth;
+  basinFloor.receiveShadow = true;
+  group.add(basinFloor);
+
+  // Outer matte galvanized stainless tank shell + inner pool liner
+  const tankOuterMat = new THREE.MeshStandardMaterial({
+    color: 0xbac3cc,
+    roughness: 0.38,
+    metalness: 0.64,
+  });
+  const tankInnerMat = new THREE.MeshStandardMaterial({
+    color: 0xd9e1e6,
+    roughness: 0.56,
+    metalness: 0.08,
+    side: THREE.BackSide,
+  });
+  const outerDrum = new THREE.Mesh(
+    new THREE.CylinderGeometry(poolR + 0.36, poolR + 0.36, totalWallH, 72, 1, true),
+    tankOuterMat
+  );
+  outerDrum.position.y = wallAbove - totalWallH * 0.5;
+  outerDrum.castShadow = true;
+  group.add(outerDrum);
+
+  const innerDrum = new THREE.Mesh(
+    new THREE.CylinderGeometry(poolR, poolR, totalWallH, 72, 1, true),
+    tankInnerMat
+  );
+  innerDrum.position.y = wallAbove - totalWallH * 0.5;
+  innerDrum.receiveShadow = true;
+  group.add(innerDrum);
+
+  // Rolled brushed-stainless top pool rim & 4 external structural ribs
+  const rimMat = new THREE.MeshStandardMaterial({
+    color: 0xcfd6de,
+    roughness: 0.28,
+    metalness: 0.78,
+  });
+  const topRim = new THREE.Mesh(new THREE.TorusGeometry(poolR + 0.18, 0.22, 14, 72), rimMat);
+  topRim.rotation.x = Math.PI / 2;
+  topRim.position.y = wallAbove;
+  topRim.castShadow = true;
+  group.add(topRim);
+
+  // Submerged translucent acrylic escape platform (visible hauntingly beneath milky waterline)
+  const platGroup = new THREE.Group();
+  platGroup.name = 'morris-escape-platform';
+  platGroup.position.set(platform.x, 0, platform.z);
+  const platMat = new THREE.MeshPhysicalMaterial({
+    color: 0xdcebf2,
+    roughness: 0.26,
+    metalness: 0.04,
+    transparent: true,
+    opacity: 0.72,
+    clearcoat: 0.55,
+  });
+  const platTop = new THREE.Mesh(
+    new THREE.CylinderGeometry(platform.radius, platform.radius, 0.28, 36),
+    platMat
+  );
+  platTop.position.y = -0.04;
+  platTop.receiveShadow = true;
+  platGroup.add(platTop);
+  const platPedestal = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.42, 0.58, basinDepth - 0.18, 20),
+    rimMat
+  );
+  platPedestal.position.y = -0.18 - (basinDepth - 0.18) * 0.5;
+  platGroup.add(platPedestal);
+  const platGripRing = new THREE.Mesh(
+    new THREE.TorusGeometry(platform.radius * 0.72, 0.045, 8, 32),
+    new THREE.MeshStandardMaterial({ color: 0x8ea9b8, roughness: 0.55 })
+  );
+  platGripRing.rotation.x = Math.PI / 2;
+  platGripRing.position.y = 0.11;
+  platGroup.add(platGripRing);
+  group.add(platGroup);
+
+  // Real-time GPU Shallow-Water Surface Shader with 6-subject interactive concentric swim wakes,
+  // Kelvin V-wakes, analytic normal perturbation, Schlick Fresnel softbox reflection & platform tint
+  const mousePosUniforms = Array.from({ length: 6 }, () => new THREE.Vector4(0, -100, 0, 0));
+  const mouseVelUniforms = Array.from({ length: 6 }, () => new THREE.Vector3(0, 0, 0));
+  const fogUniforms = THREE.UniformsLib?.fog
+    ? THREE.UniformsUtils.clone(THREE.UniformsLib.fog)
+    : {};
+  const waterUniforms = {
+    ...fogUniforms,
+    uTime: { value: 0.0 },
+    uPoolRadius: { value: poolR },
+    uPlatformPos: { value: new THREE.Vector3(platform.x, platform.z, platform.radius) },
+    uMousePositions: { value: mousePosUniforms },
+    uMouseVelocities: { value: mouseVelUniforms },
+    uMouseCount: { value: 0 },
+    uKeyDir: { value: new THREE.Vector3(-0.26, 0.92, 0.28).normalize() },
+    uRimDir: { value: new THREE.Vector3(0.42, 0.62, -0.66).normalize() },
+  };
+  const waterMat = new THREE.ShaderMaterial({
+    uniforms: waterUniforms,
+    transparent: true,
+    depthWrite: true,
+    fog: Boolean(THREE.UniformsLib?.fog),
+    toneMapped: true,
+    vertexShader: /* glsl */ `
+      uniform float uTime;
+      uniform vec4  uMousePositions[6];
+      uniform vec3  uMouseVelocities[6];
+      uniform int   uMouseCount;
+
+      varying vec3 vWorldPos;
+      varying float vWaveH;
+      varying float vWakeFoam;
+      #ifdef USE_FOG
+        varying float vFogDepth;
+      #endif
+
+      float evalWaterHeight(vec2 xz, out float wakeFoam) {
+        float t = uTime;
+        // Gentle standing basin micro-capillary waves
+        float h = sin(xz.x * 0.65 + t * 1.45) * 0.016
+          + cos(xz.y * 0.78 - t * 1.25) * 0.014
+          + sin((xz.x + xz.y) * 0.52 + t * 1.90) * 0.010;
+        wakeFoam = 0.0;
+        for (int i = 0; i < 6; i++) {
+          if (i >= uMouseCount) break;
+          vec4 mp = uMousePositions[i];
+          vec3 mv = uMouseVelocities[i];
+          vec2 d = xz - mp.xz;
+          float r = length(d);
+          float spd = clamp(mv.y, 0.25, 10.0);
+          float atten = exp(-r * 0.24) * smoothstep(9.5, 0.4, r);
+          // Concentric paddling ripples + bow surge
+          float ripple = sin(r * 3.4 - t * (5.2 + spd * 0.55)) * 0.048 * atten * (0.45 + 0.14 * spd);
+          // Trail wake behind velocity vector
+          vec2 vDir = mv.y > 0.15 ? (mv.xz / mv.y) : vec2(0.0, 1.0);
+          float behind = dot(-d, vDir);
+          float side = abs(d.x * vDir.y - d.y * vDir.x);
+          float vWake = behind > 0.0
+            ? exp(-behind * 0.28) * exp(-abs(side - behind * 0.42) * 1.35) * sin(behind * 3.8 - t * 7.5) * 0.042 * clamp(spd * 0.22, 0.0, 1.0)
+            : 0.0;
+          h += ripple + vWake;
+          wakeFoam += exp(-pow((r - 1.15) / 0.85, 2.0)) * (0.28 + 0.12 * spd)
+            + abs(vWake) * 7.5;
+        }
+        return h;
+      }
+
+      void main() {
+        vec4 wp = modelMatrix * vec4(position, 1.0);
+        float foam = 0.0;
+        float h = evalWaterHeight(wp.xz, foam);
+        wp.y += h;
+        vWorldPos = wp.xyz;
+        vWaveH = h;
+        vWakeFoam = clamp(foam, 0.0, 1.0);
+        vec4 mvPos = viewMatrix * wp;
+        #ifdef USE_FOG
+          vFogDepth = -mvPos.z;
+        #endif
+        gl_Position = projectionMatrix * mvPos;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      precision highp float;
+
+      uniform float uTime;
+      uniform float uPoolRadius;
+      uniform vec3  uPlatformPos;
+      uniform vec4  uMousePositions[6];
+      uniform vec3  uMouseVelocities[6];
+      uniform int   uMouseCount;
+      uniform vec3  uKeyDir;
+      uniform vec3  uRimDir;
+
+      varying vec3  vWorldPos;
+      varying float vWaveH;
+      varying float vWakeFoam;
+      #include <common>
+      #include <fog_pars_fragment>
+
+      float sampleRipple(vec2 xz) {
+        float t = uTime;
+        float h = sin(xz.x * 0.65 + t * 1.45) * 0.020
+          + cos(xz.y * 0.78 - t * 1.25) * 0.018
+          + sin((xz.x - xz.y) * 1.18 + t * 2.35) * 0.012;
+        for (int i = 0; i < 6; i++) {
+          if (i >= uMouseCount) break;
+          vec2 d = xz - uMousePositions[i].xz;
+          float r = length(d);
+          vec3 mv = uMouseVelocities[i];
+          float spd = clamp(mv.y, 0.35, 10.0);
+          float atten = exp(-r * 0.20) * smoothstep(10.5, 0.3, r);
+          h += sin(r * 3.6 - t * (5.4 + spd * 0.55)) * 0.072 * atten * (0.55 + 0.16 * spd);
+          vec2 vDir = mv.y > 0.15 ? (mv.xz / mv.y) : vec2(0.0, 1.0);
+          float behind = dot(-d, vDir);
+          float side = abs(d.x * vDir.y - d.y * vDir.x);
+          if (behind > 0.0) {
+            h += exp(-behind * 0.24) * exp(-abs(side - behind * 0.42) * 1.25) * sin(behind * 3.8 - t * 7.5) * 0.055;
+          }
+        }
+        return h;
+      }
+
+      void main() {
+        vec2 xz = vWorldPos.xz;
+        float eps = 0.12;
+        float hC = sampleRipple(xz);
+        float hX = sampleRipple(xz + vec2(eps, 0.0));
+        float hZ = sampleRipple(xz + vec2(0.0, eps));
+        vec3 n = normalize(vec3(hC - hX, eps * 0.30, hC - hZ));
+
+        vec3 viewD = normalize(cameraPosition - vWorldPos);
+        vec3 keyD = normalize(uKeyDir);
+        vec3 rimD = normalize(uRimDir);
+
+        // Authentic behavioral Morris pool: milky TiO2 opalescent teal-slate water
+        float radialN = clamp(length(xz) / max(1.0, uPoolRadius), 0.0, 1.0);
+        float wallMeniscus = smoothstep(0.84, 1.0, radialN);
+        vec3 deepMilky = vec3(0.38, 0.52, 0.60);
+        vec3 brightMilky = vec3(0.68, 0.78, 0.84);
+        vec3 waterCol = mix(brightMilky, deepMilky, 0.28 + radialN * 0.42);
+
+        // Ghostly translucency silhouette over the submerged escape platform
+        float platDist = length(xz - uPlatformPos.xy);
+        float overPlat = 1.0 - smoothstep(uPlatformPos.z * 0.72, uPlatformPos.z * 1.06, platDist);
+        waterCol = mix(waterCol, vec3(0.84, 0.91, 0.94), overPlat * 0.42);
+
+        // Crisp caustic shimmer + Schlick Fresnel overhead softbox reflection
+        float caustic = 0.5 + 0.5 * sin(xz.x * 2.0 + uTime * 1.9 + hC * 24.0) * cos(xz.y * 2.2 - uTime * 1.6);
+        waterCol *= 0.92 + 0.14 * caustic;
+
+        float ndv = clamp(dot(n, viewD), 0.0, 1.0);
+        float fresnel = 0.05 + 0.95 * pow(1.0 - ndv, 3.8);
+        vec3 skyRefl = vec3(0.90, 0.95, 0.99);
+        vec3 halfK = normalize(viewD + keyD);
+        vec3 halfR = normalize(viewD + rimD);
+        float specK = pow(max(0.0, dot(n, halfK)), 110.0) * 1.25;
+        float specR = pow(max(0.0, dot(n, halfR)), 58.0) * 0.55;
+
+        // Crisp concentric wake foam crest highlight + subtle pool-wall meniscus AO
+        vec3 finalCol = mix(waterCol, skyRefl, fresnel * 0.48)
+          + vec3(1.0, 0.99, 0.95) * (specK + specR)
+          + vec3(0.96, 0.99, 1.0) * vWakeFoam * 0.24;
+        finalCol *= 1.0 - wallMeniscus * 0.24;
+
+        float alpha = mix(0.88, 0.68, overPlat);
+        gl_FragColor = vec4(finalCol, alpha);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+        #include <fog_fragment>
+      }
+    `,
+  });
+
+  const waterGeo = new THREE.CircleGeometry(poolR - 0.04, 84, 0, Math.PI * 2);
+  waterGeo.rotateX(-Math.PI / 2);
+  // Subdivide radial water disc cleanly via Ring-like concentric mesh? CircleGeometry has 1 radial ring,
+  // so build a clean 28x72 radial polar disc so vertices smoothly carry 3D wave height displacement!
+  waterGeo.dispose();
+  const radialRings = 28;
+  const segs = 72;
+  const wPos = [];
+  const wIdx = [];
+  wPos.push(0, 0, 0);
+  for (let r = 1; r <= radialRings; r++) {
+    const rad = (r / radialRings) * (poolR - 0.04);
+    for (let s = 0; s < segs; s++) {
+      const a = (s / segs) * Math.PI * 2;
+      wPos.push(Math.cos(a) * rad, 0, Math.sin(a) * rad);
+    }
+  }
+  for (let s = 0; s < segs; s++) {
+    const next = (s + 1) % segs;
+    wIdx.push(0, 1 + next, 1 + s);
+  }
+  for (let r = 1; r < radialRings; r++) {
+    const ring0 = 1 + (r - 1) * segs;
+    const ring1 = 1 + r * segs;
+    for (let s = 0; s < segs; s++) {
+      const next = (s + 1) % segs;
+      wIdx.push(ring0 + s, ring0 + next, ring1 + s, ring0 + next, ring1 + next, ring1 + s);
+    }
+  }
+  const polarWaterGeo = new THREE.BufferGeometry();
+  polarWaterGeo.setAttribute('position', new THREE.Float32BufferAttribute(wPos, 3));
+  polarWaterGeo.setIndex(wIdx);
+  polarWaterGeo.computeVertexNormals();
+  const waterMesh = new THREE.Mesh(polarWaterGeo, waterMat);
+  waterMesh.name = 'morris-water-surface';
+  waterMesh.position.y = 0.22;
+  waterMesh.renderOrder = 6;
+  group.add(waterMesh);
+
+  // Subtle quadrant demarcation lines suspended just over the rim & 4 distal spatial cue cards
+  const cueDefs = [
+    { angle: -Math.PI / 4, pattern: 'bullseye' },
+    { angle: Math.PI / 4, pattern: 'stripes' },
+    { angle: (3 * Math.PI) / 4, pattern: 'triangle' },
+    { angle: (-3 * Math.PI) / 4, pattern: 'checker' },
+  ];
+  const standMat = new THREE.MeshStandardMaterial({ color: 0x3b424c, roughness: 0.48, metalness: 0.62 });
+  const cueR = 20.6;
+  for (const def of cueDefs) {
+    const ux = Math.cos(def.angle);
+    const uz = Math.sin(def.angle);
+    const cx = ux * cueR;
+    const cz = uz * cueR;
+    const poleH = basinDepth + 7.2;
+    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.18, poleH, 10), standMat);
+    pole.position.set(cx + ux * 0.22, -basinDepth + poleH * 0.5, cz + uz * 0.22);
+    group.add(pole);
+    const backing = new THREE.Mesh(new THREE.BoxGeometry(5.2, 5.2, 0.16), standMat);
+    backing.position.set(cx, 5.4, cz);
+    backing.lookAt(0, 5.4, 0);
+    group.add(backing);
+    const tex = createCanvasCueTexture(THREE, def.pattern);
+    if (tex) {
+      const face = new THREE.Mesh(
+        new THREE.PlaneGeometry(4.8, 4.8),
+        new THREE.MeshStandardMaterial({ map: tex, roughness: 0.72 })
+      );
+      face.position.set(cx - ux * 0.11, 5.4, cz - uz * 0.11);
+      face.lookAt(0, 5.4, 0);
+      group.add(face);
+    }
+  }
+
+  // Volumetric Gaussian water-surface micro-foam droplets responding to mouse swim wakes
+  const foamCount = 520;
+  const rng = createSeededRandom(((shared?.simulationSeed ?? 20260710) ^ 0x294A8C31) >>> 0);
+  const fPos = new Float32Array(foamCount * 3);
+  const fU = new Float32Array(foamCount * 3);
+  const fV = new Float32Array(foamCount * 3);
+  const fS = new Float32Array(foamCount * 3);
+  const fC = new Float32Array(foamCount * 4);
+  const fM = new Float32Array(foamCount * 4);
+  for (let i = 0; i < foamCount; i++) {
+    const r = Math.sqrt(radicalInverseBase2(i + 1)) * (poolR - 1.2);
+    const a = ((i * 0.6180339887498949) % 1.0) * Math.PI * 2;
+    const o3 = i * 3;
+    const o4 = i * 4;
+    fPos[o3] = Math.cos(a) * r;
+    fPos[o3 + 1] = 0.255;
+    fPos[o3 + 2] = Math.sin(a) * r;
+    fU[o3] = Math.cos(a); fU[o3 + 1] = 0; fU[o3 + 2] = Math.sin(a);
+    fV[o3] = 0; fV[o3 + 1] = 1; fV[o3 + 2] = 0;
+    const rad = 0.04 + rng() * 0.08;
+    fS[o3] = rad * 1.5; fS[o3 + 1] = 0.015; fS[o3 + 2] = rad;
+    fC[o4] = 0.94; fC[o4 + 1] = 0.97; fC[o4 + 2] = 0.99; fC[o4 + 3] = 0.28 + rng() * 0.22;
+    fM[o4] = foamCount > 1 ? i / (foamCount - 1) : 0;
+    fM[o4 + 1] = 0.2;
+    fM[o4 + 2] = rng();
+    fM[o4 + 3] = 0.8;
+  }
+  const foamSplats = createGaussianSplatMesh(
+    THREE,
+    { count: foamCount, positions: fPos, axisU: fU, axisV: fV, scales: fS, colors: fC, meta: fM },
+    {
+      name: 'morris-water-gaussian-foam',
+      modifier: 'arena_bedding',
+      stochastic: true,
+      wakeAlphaMask: true,
+      sigmaRadius: 2.1,
+      maxSplatPx: 18.0,
+      wakeStrength: 1.45,
+      minLodFraction: 0.35,
+    }
+  );
+  group.add(foamSplats);
+
+  group.userData.updateArenaVisual = (timeSec, activeMice, _dt, lights) => {
+    waterUniforms.uTime.value = timeSec;
+    if (lights?.keyLight) waterUniforms.uKeyDir.value.copy(lights.keyLight.position).normalize();
+    if (lights?.rimLight) waterUniforms.uRimDir.value.copy(lights.rimLight.position).normalize();
+    if (Array.isArray(activeMice)) {
+      const n = Math.min(6, activeMice.length);
+      waterUniforms.uMouseCount.value = n;
+      for (let i = 0; i < n; i++) {
+        const m = activeMice[i];
+        mousePosUniforms[i].set(
+          m.mesh?.position?.x ?? 0,
+          m.mesh?.position?.y ?? 0,
+          m.mesh?.position?.z ?? 0,
+          1.45
+        );
+        const vx = m.velocity?.x ?? 0;
+        const vz = m.velocity?.y ?? 0;
+        mouseVelUniforms[i].set(vx, Math.hypot(vx, vz), vz);
+      }
+    }
+  };
+
+  return group;
+}
+
+// ═══════════════════════════════════════════════════════════════
+// NEW SHOWCASE ARENA #12: ENRICHED BURROW HABITAT (Gaussian Nest + Igloo + Saucer)
+// ═══════════════════════════════════════════════════════════════
+
+function buildEnrichedHabitatVisual(THREE, spec, shared) {
+  const group = new THREE.Group();
+  group.name = 'arena-enriched-habitat';
+  const hx = spec.geometry.halfX; // 18.0
+  const hz = spec.geometry.halfZ; // 12.6
+  const wallH = 7.6;
+
+  group.add(createLabSubFloor(THREE, -0.38, 260, 0x1b1e23));
+
+  // Warm aspen/bedding floor deck flush at y = 0
+  const floorMat = new THREE.MeshStandardMaterial({
+    color: shared?.labFloorAlbedoMap ? 0xded4be : 0xcfc4ac,
+    map: shared?.labFloorAlbedoMap || null,
+    roughnessMap: shared?.labFloorRoughnessMap || null,
+    normalMap: shared?.labFloorNormalMap || null,
+    normalScale: new THREE.Vector2(0.14, 0.14),
+    roughness: 0.90,
+    metalness: 0.0,
+  });
+  const deck = new THREE.Mesh(new THREE.BoxGeometry(hx * 2 + 0.8, 0.36, hz * 2 + 0.8), floorMat);
+  deck.position.y = -0.18;
+  deck.receiveShadow = true;
+  group.add(deck);
+
+  // Crystal-clear acrylic enclosure walls + anodized aluminum posts & top rails
+  const glassMat = new THREE.MeshPhysicalMaterial({
+    color: 0xdcf0f9,
+    roughness: 0.08,
+    metalness: 0.0,
+    transparent: true,
+    opacity: 0.14,
+    clearcoat: 0.48,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+  });
+  const railMat = new THREE.MeshStandardMaterial({ color: 0xb6bec6, roughness: 0.32, metalness: 0.62 });
+  const outerEdges = [
+    [-hx, -hz, hx, -hz, 0, 1],
+    [hx, -hz, hx, hz, -1, 0],
+    [hx, hz, -hx, hz, 0, -1],
+    [-hx, hz, -hx, -hz, 1, 0],
+  ];
+  for (const [x1, z1, x2, z2, nx, nz] of outerEdges) {
+    addWallSegment(THREE, group, x1, z1, x2, z2, nx, nz, wallH, 0.22, glassMat, railMat);
+  }
+  const postGeo = new THREE.CylinderGeometry(0.20, 0.20, wallH + 0.20, 14);
+  for (const px of [-hx, hx]) {
+    for (const pz of [-hz, hz]) {
+      const post = new THREE.Mesh(postGeo, railMat);
+      post.position.set(px, wallH * 0.5, pz);
+      post.castShadow = true;
+      group.add(post);
+    }
+  }
+
+  // 1. Translucent Crimson-Red Polycarbonate Mouse Igloo Shelter (-10.8, -5.4, R=3.05)
+  // Real vivarium enrichment dome: mice see red as dark refuge while cameras see right through!
+  const igloo = new THREE.Group();
+  igloo.name = 'enriched-red-igloo';
+  igloo.position.set(-10.8, 0, -5.4);
+  const redPolyMat = new THREE.MeshPhysicalMaterial({
+    color: 0xb5142a,
+    roughness: 0.12,
+    metalness: 0.02,
+    clearcoat: 0.92,
+    clearcoatRoughness: 0.08,
+    transparent: true,
+    opacity: 0.62,
+    side: THREE.DoubleSide,
+  });
+  const iglooDome = new THREE.Mesh(
+    new THREE.SphereGeometry(3.05, 32, 20, 0, Math.PI * 2, 0, Math.PI * 0.52),
+    redPolyMat
+  );
+  iglooDome.scale.set(1.0, 0.92, 1.0);
+  iglooDome.castShadow = true;
+  iglooDome.renderOrder = 11;
+  igloo.add(iglooDome);
+  const iglooRim = new THREE.Mesh(
+    new THREE.TorusGeometry(3.04, 0.10, 10, 40),
+    new THREE.MeshStandardMaterial({ color: 0x861020, roughness: 0.34, metalness: 0.10 })
+  );
+  iglooRim.rotation.x = Math.PI / 2;
+  iglooRim.position.y = 0.08;
+  igloo.add(iglooRim);
+  // Darkened arched portal recessed cleanly inside the dome perimeter (zero protruding stub)
+  const archFrameMat = new THREE.MeshStandardMaterial({ color: 0x6c0a18, roughness: 0.26, metalness: 0.08 });
+  const archVoidMat = new THREE.MeshStandardMaterial({ color: 0x1a0307, roughness: 0.96 });
+  const doorGroup = new THREE.Group();
+  doorGroup.position.set(2.08, 0.02, 2.08);
+  doorGroup.rotation.y = Math.PI * 0.25;
+  const archFrame = new THREE.Mesh(new THREE.TorusGeometry(0.92, 0.11, 10, 24, Math.PI), archFrameMat);
+  doorGroup.add(archFrame);
+  const archOpening = new THREE.Mesh(
+    new THREE.CircleGeometry(0.86, 22, 0, Math.PI),
+    archVoidMat
+  );
+  archOpening.position.z = -0.02;
+  doorGroup.add(archOpening);
+  igloo.add(doorGroup);
+  group.add(igloo);
+
+  // 2. Brushed Stainless Angled Exercise Saucer Wheel (10.6, -4.8, R=2.85)
+  const wheelGroup = new THREE.Group();
+  wheelGroup.name = 'enriched-running-saucer';
+  wheelGroup.position.set(10.6, 0, -4.8);
+  const baseSteelMat = new THREE.MeshStandardMaterial({ color: 0x565e68, roughness: 0.44, metalness: 0.68 });
+  const saucerMat = new THREE.MeshPhysicalMaterial({
+    color: 0x3b7a9e,
+    roughness: 0.28,
+    metalness: 0.12,
+    clearcoat: 0.65,
+    clearcoatRoughness: 0.20,
+  });
+  const basePlate = new THREE.Mesh(new THREE.CylinderGeometry(1.75, 1.95, 0.26, 28), baseSteelMat);
+  basePlate.position.y = 0.13;
+  basePlate.castShadow = true;
+  wheelGroup.add(basePlate);
+  const pivotTilt = new THREE.Group();
+  pivotTilt.position.set(0, 1.05, 0);
+  pivotTilt.rotation.z = 0.34;
+  pivotTilt.rotation.x = 0.14;
+  const saucerSpin = new THREE.Group();
+  const saucerCone = new THREE.Mesh(new THREE.CylinderGeometry(0.55, 2.82, 0.95, 36), saucerMat);
+  saucerCone.castShadow = true;
+  saucerCone.receiveShadow = true;
+  saucerSpin.add(saucerCone);
+  // Radial traction ribs aligned tangentially FLUSH along the cone slope (Euler YXZ!)
+  const ribGeo = new THREE.BoxGeometry(0.075, 0.045, 1.96);
+  const ribMat = new THREE.MeshStandardMaterial({ color: 0x245470, roughness: 0.50 });
+  const ribs = new THREE.InstancedMesh(ribGeo, ribMat, 12);
+  const ribDummy = new THREE.Object3D();
+  ribDummy.rotation.order = 'YXZ';
+  const coneSlopeAngle = Math.atan2(0.95, 2.82 - 0.55); // +0.396 rad downward along +Z radial
+  for (let i = 0; i < 12; i++) {
+    const a = (i / 12) * Math.PI * 2;
+    const midR = 1.66;
+    ribDummy.position.set(Math.sin(a) * midR, 0.03, Math.cos(a) * midR);
+    ribDummy.rotation.set(coneSlopeAngle, a, 0);
+    ribDummy.updateMatrix();
+    ribs.setMatrixAt(i, ribDummy.matrix);
+  }
+  ribs.instanceMatrix.needsUpdate = true;
+  saucerSpin.add(ribs);
+  pivotTilt.add(saucerSpin);
+  wheelGroup.add(pivotTilt);
+  group.add(wheelGroup);
+
+  // 3. Glazed Ceramic Forage Dish (10.2, 6.4, R=1.65) + Instanced Lab Chow Pellets
+  const dishGroup = new THREE.Group();
+  dishGroup.name = 'enriched-forage-dish';
+  dishGroup.position.set(10.2, 0, 6.4);
+  const ceramicMat = new THREE.MeshPhysicalMaterial({
+    color: 0xedeae2,
+    roughness: 0.20,
+    metalness: 0.0,
+    clearcoat: 0.85,
+    clearcoatRoughness: 0.14,
+  });
+  const dishOuter = new THREE.Mesh(new THREE.CylinderGeometry(1.62, 1.48, 0.72, 28), ceramicMat);
+  dishOuter.position.y = 0.36;
+  dishOuter.castShadow = true;
+  dishOuter.receiveShadow = true;
+  dishGroup.add(dishOuter);
+  const dishRim = new THREE.Mesh(new THREE.TorusGeometry(1.52, 0.12, 10, 28), ceramicMat);
+  dishRim.rotation.x = Math.PI / 2;
+  dishRim.position.y = 0.72;
+  dishGroup.add(dishRim);
+  const dishBed = new THREE.Mesh(
+    new THREE.CylinderGeometry(1.36, 1.36, 0.12, 24),
+    new THREE.MeshStandardMaterial({ color: 0x4b4235, roughness: 0.92 })
+  );
+  dishBed.position.y = 0.56;
+  dishGroup.add(dishBed);
+  const pelletGeo = new THREE.CapsuleGeometry(0.14, 0.30, 5, 8);
+  const pelletMat = new THREE.MeshStandardMaterial({ color: 0xb79966, roughness: 0.88 });
+  const pellets = new THREE.InstancedMesh(pelletGeo, pelletMat, 18);
+  const pRng = createSeededRandom(0x41D9A2F1);
+  const pDummy = new THREE.Object3D();
+  for (let i = 0; i < 18; i++) {
+    const rad = Math.sqrt(pRng()) * 1.05;
+    const ang = pRng() * Math.PI * 2;
+    pDummy.position.set(Math.cos(ang) * rad, 0.68 + pRng() * 0.14, Math.sin(ang) * rad);
+    pDummy.rotation.set(pRng() * Math.PI, pRng() * Math.PI, pRng() * Math.PI);
+    pDummy.updateMatrix();
+    pellets.setMatrixAt(i, pDummy.matrix);
+  }
+  pellets.instanceMatrix.needsUpdate = true;
+  dishGroup.add(pellets);
+  group.add(dishGroup);
+
+  // 4. Lush Volumetric 3D Gaussian Shredded-Cotton Burrow Nest Mound (-10.4, 5.4)
+  // + Interactive Mouse-Wake Volumetric Gaussian Aspen Bedding Tufts!
+  const cottonNest = createGaussianCottonNest(THREE, {
+    x: -10.4,
+    z: 5.4,
+    radiusX: 3.9,
+    radiusZ: 3.3,
+    height: 1.15,
+    count: 2600,
+    seed: shared?.simulationSeed ?? 20260710,
+  });
+  group.add(cottonNest);
+
+  const aspenTufts = createGaussianBeddingTufts(THREE, {
+    halfX: hx - 0.6,
+    halfZ: hz - 0.6,
+    count: 1800,
+    obstacles: spec.geometry.obstacles,
+    seed: shared?.simulationSeed ?? 20260710,
+  });
+  group.add(aspenTufts);
+
+  // Gentle live rotation on the exercise saucer wheel (accelerates when a mouse investigates nearby)
+  let saucerAngle = 0;
+  group.userData.updateArenaVisual = (_timeSec, activeMice, dt = 0.016) => {
+    let spinRate = 0.35;
+    if (Array.isArray(activeMice)) {
+      for (const m of activeMice) {
+        const d = Math.hypot((m.mesh?.position?.x ?? 0) - 10.6, (m.mesh?.position?.z ?? 0) + 4.8);
+        if (d < 6.0) spinRate = Math.max(spinRate, 2.2 * (1.0 - d / 6.0) + 0.55);
+      }
+    }
+    saucerAngle += spinRate * Math.min(0.05, Math.max(0, dt || 0.016));
+    saucerSpin.rotation.y = saucerAngle;
+  };
+
+  return group;
+}
+
 /**
  * Lazily construct the photoreal Three.js apparatus group for any non-legacy arena.
  * Uses an isolated deterministic PRNG so subject simulation streams remain untouched.
@@ -2960,6 +3985,10 @@ export function createArenaVisual(THREE, arenaSpec, context = {}) {
       return buildBarnesMazeVisual(THREE, context);
     case 'novel_object':
       return buildNovelObjectVisual(THREE, arenaSpec, context);
+    case 'morris_water_maze':
+      return buildMorrisWaterMazeVisual(THREE, arenaSpec, context);
+    case 'enriched_habitat':
+      return buildEnrichedHabitatVisual(THREE, arenaSpec, context);
     default:
       return null;
   }

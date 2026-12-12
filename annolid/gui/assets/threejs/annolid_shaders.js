@@ -519,6 +519,9 @@ const POST_FRAGMENT_GLSL = /* glsl */ `
   uniform float uAperture;
   uniform float uOutputSRGB;
   uniform vec2 uResolution;
+  uniform float uDenoiseStrength;
+  uniform float uDenoiseEdgeSharpness;
+  uniform float uSpecGlint;
 
   varying vec2 vUv;
 
@@ -559,6 +562,61 @@ const POST_FRAGMENT_GLSL = /* glsl */ `
       texture2D(tDiffuse, vUv).g,
       texture2D(tDiffuse, clamp(vUv + caOffset, 0.0, 1.0)).b
     );
+
+    // Depth- and luma-guided cross-bilateral stochastic denoiser
+    // (inspired by Gaussian-Splat-Lite's real-time stochastic denoise pass).
+    // Strictly energy-preserving: melts stochastic splat dither into velvety fur
+    // while keeping silhouettes, whiskers, and eye catchlights razor-sharp.
+    vec2 safeResAll = max(uResolution, vec2(1.0));
+    vec2 texelAll = 1.0 / safeResAll;
+    if (uDenoiseStrength > 0.005 || uSpecGlint > 0.005) {
+      float cLuma = dot(centerRGB, vec3(0.2126, 0.7152, 0.0722));
+      vec3 denSum = centerRGB;
+      float denW = 1.0;
+      vec3 glintSum = vec3(0.0);
+      float denAngle = annolidInterleavedGradientNoise(gl_FragCoord.xy) * 1.5707963;
+      float ca = cos(denAngle);
+      float sa = sin(denAngle);
+      mat2 rot2 = mat2(ca, -sa, sa, ca);
+      float edgeSharp = max(4.0, uDenoiseEdgeSharpness);
+
+      for (int k = 0; k < 8; k++) {
+        float fk = float(k);
+        float ring = k < 4 ? 1.05 : 1.95;
+        float baseAng = (mod(fk, 4.0) * 1.5707963) + (k < 4 ? 0.0 : 0.7853981);
+        vec2 dir2 = rot2 * vec2(cos(baseAng), sin(baseAng)) * ring;
+        vec2 suv = clamp(vUv + dir2 * texelAll, 0.0, 1.0);
+        vec3 sRGB = texture2D(tDiffuse, suv).rgb;
+        float sLuma = dot(sRGB, vec3(0.2126, 0.7152, 0.0722));
+
+        if (uDenoiseStrength > 0.005) {
+          float sd = getLinearDepth(suv);
+          float depthDiff = abs(sd - d);
+          float lumaDiff = abs(sLuma - cLuma);
+          float spatialW = exp(-ring * ring * 0.28);
+          float depthW = exp(-depthDiff * 420.0);
+          float rangeW = exp(-lumaDiff * edgeSharp);
+          float w = spatialW * depthW * rangeW;
+          denSum += sRGB * w;
+          denW += w;
+        }
+        if (uSpecGlint > 0.005) {
+          float hi = max(0.0, sLuma - 1.08);
+          glintSum += sRGB * (hi / max(sLuma, 1e-4)) * (k < 4 ? 0.16 : 0.08);
+        }
+      }
+      if (uDenoiseStrength > 0.005) {
+        centerRGB = mix(
+          centerRGB,
+          denSum / max(denW, 1e-5),
+          clamp(uDenoiseStrength, 0.0, 1.0)
+        );
+      }
+      if (uSpecGlint > 0.005) {
+        centerRGB += glintSum * clamp(uSpecGlint, 0.0, 0.5);
+      }
+    }
+
     vec3 colorSum = centerRGB;
     float weightSum = 1.0;
 
@@ -1117,6 +1175,9 @@ export class AnnolidShaders {
         const sat = opts.saturation ?? 1.0;
         const bright = opts.brightness ?? 1.0;
         const aperture = opts.aperture ?? 1.4;
+        const denoiseStrength = opts.denoiseStrength ?? 0.0;
+        const denoiseEdgeSharpness = opts.denoiseEdgeSharpness ?? 18.0;
+        const specGlint = opts.specGlint ?? 0.0;
         const sizeScratch = new THREE.Vector2();
 
         const getPixelSize = () => {
@@ -1151,7 +1212,10 @@ export class AnnolidShaders {
             uFocusDistance: { value: 0.05 },
             uAperture: { value: aperture },
             uOutputSRGB: { value: renderer.outputColorSpace === THREE.SRGBColorSpace ? 1.0 : 0.0 },
-            uResolution: { value: new THREE.Vector2(initial.width, initial.height) }
+            uResolution: { value: new THREE.Vector2(initial.width, initial.height) },
+            uDenoiseStrength: { value: denoiseStrength },
+            uDenoiseEdgeSharpness: { value: denoiseEdgeSharpness },
+            uSpecGlint: { value: specGlint }
         };
 
         const postMaterial = new THREE.ShaderMaterial({
@@ -1171,11 +1235,17 @@ export class AnnolidShaders {
         const postCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
 
         let enabled = false;
+        let lastSceneCalls = 0;
+        let lastSceneTriangles = 0;
 
         return {
             /** Toggle post-processing on/off */
             get enabled() { return enabled; },
             set enabled(val) { enabled = Boolean(val); },
+
+            /** Draw-call and triangle counts from the scene render pass (preserved across post quad pass) */
+            get lastSceneCalls() { return lastSceneCalls; },
+            get lastSceneTriangles() { return lastSceneTriangles; },
 
             /** Uniforms for live GUI tweaking */
             uniforms: postUniforms,
@@ -1184,6 +1254,8 @@ export class AnnolidShaders {
             render(scene, camera, time = 0, focusTarget = null) {
                 if (!enabled) {
                     renderer.render(scene, camera);
+                    lastSceneCalls = renderer.info?.render?.calls ?? 0;
+                    lastSceneTriangles = renderer.info?.render?.triangles ?? 0;
                     return;
                 }
                 postUniforms.uTime.value = time;
@@ -1203,6 +1275,8 @@ export class AnnolidShaders {
                 // Render scene to offscreen linear HDR target
                 renderer.setRenderTarget(renderTarget);
                 renderer.render(scene, camera);
+                lastSceneCalls = (renderer.info?.render?.calls ?? 0) + 1;
+                lastSceneTriangles = (renderer.info?.render?.triangles ?? 0) + 2;
                 renderer.setRenderTarget(null);
                 // Render tone-mapped + sRGB-encoded post quad to screen
                 renderer.render(postScene, postCamera);

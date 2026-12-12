@@ -121,6 +121,7 @@ def test_threejs_allowed_assets_include_runtime_modules() -> None:
         "annolid_threejs_runtime.js",
         "annolid_threejs_css2d.js",
         "annolid_shaders.js",
+        "annolid_gaussian_splats.js",
         "three.core.min.js",
         "three.module.min.js",
         "three_orbit_controls.min.js",
@@ -143,6 +144,7 @@ def test_threejs_allowed_assets_include_runtime_modules() -> None:
         "two_mice_control.js",
         "two_mice_fly_brain.js",
         "annolid_shaders.js",
+        "annolid_gaussian_splats.js",
         "annolid_threejs_runtime.js",
         "annolid_threejs_css2d.js",
         "three.core.min.js",
@@ -180,6 +182,7 @@ def test_threejs_server_handles_concurrent_module_bursts_over_http11():
         "two_mice_control.js",
         "two_mice_fly_brain.js",
         "annolid_shaders.js",
+        "annolid_gaussian_splats.js",
         "annolid_threejs_runtime.js",
     ] * 3
 

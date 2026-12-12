@@ -1,5 +1,10 @@
 /** Procedural mouse anatomy, coat, and materials. No simulation or UI state. */
 
+import {
+  createGaussianSplatMesh,
+  radicalInverseBase2,
+} from './annolid_gaussian_splats.js';
+
 /** Differentiate the actual deformed surface, including its nonuniform scale. */
 export function createDeformedSurfaceSampler(THREE, deformFn) {
   const axis = new THREE.Vector3();
@@ -3590,6 +3595,420 @@ export function createMouseModel(THREE, annolidShaders, random) {
     return group;
   }
 
+  /**
+   * Generate volumetric anisotropic 3D Gaussian Splat pelage (inspired by Gaussian-Splat-Lite).
+   * Packs undercoat cushion, sleek anisotropic guard hairs, and backlit silhouette vellus
+   * wisps into ONE GPU-instanced draw call with Halton/Van-der-Corput blue-noise sampling
+   * so continuous camera-distance LOD cuts stay spatially uniform with zero popping.
+   */
+  function generateGaussianSplatPelage(deformFn, density, furColor, isHead, furOptions = {}) {
+    const group = new THREE.Group();
+    group.name = isHead ? 'head-gaussian-pelage' : 'body-gaussian-pelage';
+    if (density <= 0) return group;
+
+    const guardRatio = THREE.MathUtils.clamp(furOptions.furGuardRatio ?? 0.5, 0.0, 1.0);
+    const lengthScale = THREE.MathUtils.clamp(furOptions.furLength ?? 1.0, 0.3, 2.5);
+    const clumpiness = THREE.MathUtils.clamp(furOptions.furClumpiness ?? 0.3, 0.0, 1.0);
+    const clumpScale = THREE.MathUtils.clamp(clumpiness / 0.3, 0.0, 3.5);
+    const enableSpineFlex = Boolean(furOptions.enableSpineFlex && !isHead);
+    const stochastic = furOptions.stochastic !== false;
+    const isAgoutiStrain = Boolean(furOptions.isAgouti);
+    const countScale = Number(furOptions.splatCountScale) || 1.0;
+
+    // 13x fewer triangles than bent cones while delivering far softer volumetric pelage
+    const baseBudget = isHead ? 8200 : 18500;
+    const effectiveDensity = Math.max(0.22, density * countScale);
+    const coverageComp = THREE.MathUtils.clamp(1.0 / Math.sqrt(effectiveDensity), 1.0, 1.52);
+    const targetCount = Math.max(120, Math.round(baseBudget * density * countScale));
+    const rngSeed = ((isHead ? 0x6D81A3B5 : 0x4E29C71F) ^ Math.round(density * 997)) >>> 0;
+    const rng = makeIsolatedRng(rngSeed);
+
+    const baseCol = new THREE.Color(furColor);
+    const hsl = {};
+    baseCol.getHSL(hsl);
+    const isPale = hsl.l > 0.65;
+    const isDark = hsl.l < 0.18;
+    const isAgouti = isAgoutiStrain || (hsl.s > 0.16 && hsl.l > 0.12 && hsl.l < 0.62);
+
+    const rootCol = isPale
+      ? baseCol.clone().offsetHSL(0.008, 0.025, -0.055)
+      : (isDark
+        ? baseCol.clone().offsetHSL(0.010, 0.02, -0.020)
+        : baseCol.clone().offsetHSL(0.0, -0.015, -0.065));
+    const tipCol = isAgouti
+      ? baseCol.clone().offsetHSL(0.024, 0.12, 0.09)
+      : (isDark
+        ? baseCol.clone().offsetHSL(0.014, 0.02, 0.058)
+        : baseCol.clone().offsetHSL(0.006, -0.01, isPale ? 0.022 : 0.064));
+    const agoutiDarkTip = isAgouti
+      ? baseCol.clone().offsetHSL(-0.008, -0.02, -0.085)
+      : tipCol;
+    const ventralCol = isAgouti
+      ? new THREE.Color(0xcfbca0)
+      : (isDark
+        ? baseCol.clone().offsetHSL(0.008, 0.0, 0.032)
+        : baseCol.clone().offsetHSL(0.008, -0.04, isPale ? 0.015 : 0.11));
+
+    const positions = new Float32Array(targetCount * 3);
+    const axisU = new Float32Array(targetCount * 3);
+    const axisV = new Float32Array(targetCount * 3);
+    const scales = new Float32Array(targetCount * 3);
+    const colors = new Float32Array(targetCount * 4);
+    const meta = new Float32Array(targetCount * 4);
+
+    const sampleSurface = createDeformedSurfaceSampler(THREE, deformFn);
+    const anchors = isHead ? getHeadFeatureAnchors() : null;
+    const eyeRadius = PROP.eyeSize * 1.72;
+    const pos = new THREE.Vector3();
+    const normal = new THREE.Vector3();
+    const source = new THREE.Vector3();
+    const flowDir = new THREE.Vector3();
+    const orthoNormal = new THREE.Vector3();
+    const backAxis = new THREE.Vector3(0, 0, -1);
+    const colTmp = new THREE.Color();
+
+    let kept = 0;
+    const maxAttempts = Math.ceil(targetCount * 1.45);
+    // Roberts R2 plastic-constant 2D low-discrepancy sequence (zero dyadic/Fibonacci moire
+    // at any continuous LOD prefix [0 .. activeCount))
+    const R2_A1 = 0.7548776662466927;
+    const R2_A2 = 0.5698402909980532;
+    for (let attempt = 0; attempt < maxAttempts && kept < targetCount; attempt++) {
+      const idx = attempt + 1;
+      const u = (0.5 + idx * R2_A1 + (rng() - 0.5) * 0.004) % 1.0;
+      const vv = (0.5 + idx * R2_A2 + (rng() - 0.5) * 0.004) % 1.0;
+      const uSafe = u < 0 ? u + 1.0 : u;
+      const vSafe = vv < 0 ? vv + 1.0 : vv;
+      const theta = uSafe * Math.PI * 2;
+      const phi = Math.acos(2 * vSafe - 1);
+      source.set(
+        Math.sin(phi) * Math.cos(theta),
+        Math.sin(phi) * Math.sin(theta),
+        Math.cos(phi)
+      );
+      const preZ = source.z;
+      const preY = source.y;
+      sampleSurface(source, pos, normal);
+
+      // Head anatomical clearances: never obscure glossy eyes, wet rhinarium, or oral cleft
+      let regionalLenMul = 1.0;
+      if (isHead) {
+        regionalLenMul = 1.0 - THREE.MathUtils.smoothstep(preZ, -0.05, 0.88) * 0.54;
+        const eyeDist = Math.min(
+          pos.distanceTo(anchors.eyeL.position),
+          pos.distanceTo(anchors.eyeR.position)
+        ) / eyeRadius;
+        if (eyeDist < 0.92) continue;
+        if (eyeDist < 1.24) {
+          regionalLenMul *= THREE.MathUtils.smoothstep(eyeDist, 0.90, 1.24);
+        }
+        const noseDist = pos.distanceTo(anchors.nose.position) / 0.135;
+        if (noseDist < 0.90) continue;
+        if (noseDist < 1.22) {
+          regionalLenMul *= THREE.MathUtils.smoothstep(noseDist, 0.88, 1.22);
+        }
+        const mouthDist = pos.distanceTo(anchors.mouth.position) / 0.095;
+        if (mouthDist < 0.86) continue;
+        if (mouthDist < 1.20) {
+          regionalLenMul *= THREE.MathUtils.smoothstep(mouthDist, 0.82, 1.20);
+        }
+      } else if (preZ < -0.6) {
+        regionalLenMul = 1.08;
+      }
+      if (regionalLenMul < 0.14) continue;
+
+      // Classify splat layer: undercoat cushion vs directional guard hair vs backlit halo wisp
+      const layerRoll = rng();
+      const guardThresh = 0.52 - (guardRatio - 0.5) * 0.34;
+      const isUndercoat = layerRoll < guardThresh;
+      const isHaloWisp = !isUndercoat && layerRoll > 0.88;
+
+      if (isHead) {
+        const snoutFlow = THREE.MathUtils.smoothstep(preZ, 0.02, 0.58);
+        flowDir.set(
+          normal.x * THREE.MathUtils.lerp(0.28, 0.22, snoutFlow),
+          THREE.MathUtils.lerp(normal.y * 0.16, -0.06, snoutFlow),
+          THREE.MathUtils.lerp(-1.0, -0.82, snoutFlow)
+        ).normalize();
+      } else {
+        const clump = Math.sin(source.x * 19.0 + preZ * 15.0) * (0.08 * clumpScale);
+        const tailW = 1.0 - THREE.MathUtils.smoothstep(preZ, -0.82, -0.55);
+        const haunchW = (1.0 - THREE.MathUtils.smoothstep(preZ, -0.45, -0.10)) * (1.0 - tailW);
+        const shoulderW = THREE.MathUtils.smoothstep(preZ, 0.25, 0.72);
+        const dorsalW = THREE.MathUtils.smoothstep(preY, 0.08, 0.52);
+        const ventralW = 1.0 - THREE.MathUtils.smoothstep(preY, -0.52, -0.08);
+        const midX = THREE.MathUtils.lerp(0.45, 0.18, dorsalW) * (1.0 - ventralW) + 0.62 * ventralW;
+        const midY = THREE.MathUtils.lerp(normal.y * 0.24 - 0.12, 0.04, dorsalW) * (1.0 - ventralW)
+          + (normal.y * 0.40 - 0.16) * ventralW;
+        const fx = normal.x * (
+          midX * (1.0 - tailW - haunchW - shoulderW)
+          + 0.15 * tailW + 0.52 * haunchW + 0.30 * shoulderW
+        ) + clump * (1.0 - tailW - shoulderW * 0.7) * (1.0 - dorsalW * 0.5);
+        const fy = midY * (1.0 - tailW - haunchW - shoulderW)
+          + (-0.08) * tailW + (normal.y * 0.18 - 0.12) * haunchW + (normal.y * 0.14 - 0.10) * shoulderW;
+        const fz = -0.94 * (1.0 - ventralW * 0.22);
+        flowDir.set(fx, fy, fz).normalize();
+      }
+      if (isUndercoat) flowDir.lerp(backAxis, 0.25).normalize();
+
+      // Tangential combing projection + gentle natural lift from skin
+      flowDir.addScaledVector(normal, -flowDir.dot(normal));
+      if (flowDir.lengthSq() < 1e-8) {
+        flowDir.set(1, 0, 0).addScaledVector(normal, -normal.x);
+      }
+      const lift = isUndercoat ? 0.18 : (isHaloWisp ? 0.24 : 0.11);
+      flowDir.normalize().addScaledVector(normal, lift).normalize();
+
+      orthoNormal.copy(normal).addScaledVector(flowDir, -normal.dot(flowDir));
+      if (orthoNormal.lengthSq() < 1e-8) {
+        orthoNormal.set(0, 1, 0).addScaledVector(flowDir, -flowDir.y);
+      }
+      orthoNormal.normalize();
+
+      // Offset splat center closely along the dermal mesh so pelage hugs silhouette cleanly
+      const headMul = isHead ? 0.65 : 1.0;
+      const skinOffset = (isUndercoat ? 0.006 : (isHaloWisp ? 0.018 : 0.012))
+        * headMul * regionalLenMul * (0.85 + rng() * 0.28);
+      const lenJitter = (0.76 + rng() * 0.42) * regionalLenMul * headMul;
+
+      let su, sv, sw, opacity, layerWeight;
+      const lenComp = 1.0 + (coverageComp - 1.0) * 0.55;
+      if (isUndercoat) {
+        su = 0.052 * lenJitter * lenComp;
+        sv = 0.017 * headMul * coverageComp * (0.82 + rng() * 0.30);
+        sw = 0.026 * headMul * coverageComp * (0.84 + rng() * 0.30);
+        opacity = isPale ? (0.86 + rng() * 0.12) : (0.82 + rng() * 0.14);
+        layerWeight = 0.18;
+      } else if (isHaloWisp) {
+        su = 0.078 * lenJitter * lenComp;
+        sv = 0.011 * headMul * coverageComp * (0.82 + rng() * 0.30);
+        sw = 0.015 * headMul * coverageComp * (0.80 + rng() * 0.30);
+        opacity = isPale ? (0.64 + rng() * 0.22) : (0.58 + rng() * 0.22);
+        layerWeight = 1.0;
+      } else {
+        su = 0.074 * lenJitter * lenComp;
+        sv = 0.010 * headMul * coverageComp * (0.82 + rng() * 0.30);
+        sw = 0.015 * headMul * coverageComp * (0.82 + rng() * 0.30);
+        opacity = isPale ? (0.80 + rng() * 0.16) : (0.76 + rng() * 0.18);
+        layerWeight = 0.65;
+      }
+
+      // Position center halfway along the emerging tuft
+      pos.addScaledVector(normal, skinOffset);
+      pos.addScaledVector(flowDir, su * 0.38);
+
+      // Murine dorsal-to-ventral countershading + optional wild-type agouti ticking
+      const ventralFactor = !isHead ? THREE.MathUtils.smoothstep(-preY, 0.18, 0.72) : 0.0;
+      const dorsalFactor = THREE.MathUtils.smoothstep(preY, 0.12, 0.75);
+      colTmp.copy(baseCol);
+      if (isAgouti) {
+        const tick = rng();
+        if (tick < 0.26) colTmp.lerp(agoutiDarkTip, 0.26 + dorsalFactor * 0.18);
+        else if (tick > 0.64) colTmp.lerp(tipCol, 0.34);
+      } else if (isUndercoat) {
+        colTmp.lerp(rootCol, 0.36);
+      } else if (isHaloWisp) {
+        colTmp.lerp(tipCol, 0.48);
+      }
+      if (ventralFactor > 0.01) {
+        colTmp.lerp(ventralCol, ventralFactor * (isAgouti ? 0.54 : 0.35));
+      }
+      // Micro per-tuft organic melanin variance
+      const shadeJitter = isPale
+        ? (0.96 + rng() * 0.07)
+        : (isDark ? (0.92 + rng() * 0.16) : (0.93 + rng() * 0.14));
+      colTmp.multiplyScalar(shadeJitter);
+
+      const o3 = kept * 3;
+      const o4 = kept * 4;
+      positions[o3] = pos.x;
+      positions[o3 + 1] = pos.y;
+      positions[o3 + 2] = pos.z;
+      axisU[o3] = flowDir.x;
+      axisU[o3 + 1] = flowDir.y;
+      axisU[o3 + 2] = flowDir.z;
+      axisV[o3] = orthoNormal.x;
+      axisV[o3 + 1] = orthoNormal.y;
+      axisV[o3 + 2] = orthoNormal.z;
+      scales[o3] = su;
+      scales[o3 + 1] = sv;
+      scales[o3 + 2] = sw;
+      colors[o4] = colTmp.r;
+      colors[o4 + 1] = colTmp.g;
+      colors[o4 + 2] = colTmp.b;
+      colors[o4 + 3] = opacity;
+      meta[o4] = 0.0; // finalized monotonically below
+      meta[o4 + 1] = isUndercoat ? 0.88 : 0.62;
+      meta[o4 + 2] = rng();
+      meta[o4 + 3] = layerWeight;
+      kept++;
+    }
+
+    if (kept <= 0) return group;
+    const denom = Math.max(1, kept - 1);
+    for (let i = 0; i < kept; i++) {
+      meta[i * 4] = i / denom;
+    }
+
+    const slice3 = a => (kept === targetCount ? a : a.subarray(0, kept * 3));
+    const slice4 = a => (kept === targetCount ? a : a.subarray(0, kept * 4));
+    const splatMesh = createGaussianSplatMesh(
+      THREE,
+      {
+        count: kept,
+        positions: slice3(positions),
+        axisU: slice3(axisU),
+        axisV: slice3(axisV),
+        scales: slice3(scales),
+        colors: slice4(colors),
+        meta: slice4(meta),
+      },
+      {
+        name: isHead ? 'head-gaussian-pelage-splats' : 'body-gaussian-pelage-splats',
+        modifier: 'pelage',
+        stochastic,
+        enableSpineFlex,
+        spineHalfLen: PROP.bodyLength,
+        sigmaRadius: 2.15,
+        maxSplatPx: 46.0,
+        minSplatPx: 0.45,
+        furLengthScale: lengthScale,
+        rootTint: isPale ? [0.95, 0.93, 0.91] : (isDark ? [0.84, 0.82, 0.84] : [0.86, 0.83, 0.80]),
+        tipTint: isPale ? [1.04, 1.03, 1.01] : (isDark ? [1.14, 1.11, 1.12] : [1.12, 1.08, 1.03]),
+        sheenStrength: isPale ? 0.064 : (isDark ? 0.072 : 0.082),
+        anisotropyExp: isPale ? 26.0 : (isDark ? 36.0 : 32.0),
+        aoRadius: 0.72,
+        aoIntensity: 0.18,
+        backlightSSS: isPale ? 0.78 : (isDark ? 0.36 : 0.56),
+        minLodFraction: isHead ? 0.30 : 0.24,
+      }
+    );
+    group.add(splatMesh);
+    return group;
+  }
+
+  /**
+   * Soft volumetric Gaussian vellus rim fuzz along the translucent murine ear helix.
+   */
+  function createGaussianEarRimHalo(furColor, skinColor, density, sideSign = 1) {
+    if (density <= 0) return new THREE.Group();
+    const count = Math.max(40, Math.round(240 * Math.max(0.4, density)));
+    const rng = makeIsolatedRng(sideSign > 0 ? 0x92A4C115 : 0x92A4C116);
+    const furHsl = {};
+    new THREE.Color(furColor).getHSL(furHsl);
+    const tint = furHsl.l < 0.2
+      ? new THREE.Color(furColor).lerp(new THREE.Color(skinColor), 0.28)
+      : new THREE.Color(skinColor).lerp(new THREE.Color(furColor), 0.48).offsetHSL(0, -0.02, 0.08);
+
+    const positions = new Float32Array(count * 3);
+    const axisU = new Float32Array(count * 3);
+    const axisV = new Float32Array(count * 3);
+    const scales = new Float32Array(count * 3);
+    const colors = new Float32Array(count * 4);
+    const meta = new Float32Array(count * 4);
+    const dir = new THREE.Vector3();
+    const nrm = new THREE.Vector3();
+
+    for (let i = 0; i < count; i++) {
+      const t = radicalInverseBase2(i + 1);
+      const angle = -Math.PI * 0.18 + t * Math.PI * 1.36;
+      const pt = shapePinnaPoint(Math.cos(angle) * 0.985, Math.sin(angle) * 0.985, 1.0, -0.004, sideSign);
+      dir.set(Math.cos(angle) * 0.86, Math.sin(angle) * 0.86, -0.16 + (rng() - 0.5) * 0.16).normalize();
+      nrm.set(0, 0, 1).addScaledVector(dir, -dir.z).normalize();
+      const o3 = i * 3;
+      const o4 = i * 4;
+      positions[o3] = pt.x + dir.x * 0.012;
+      positions[o3 + 1] = pt.y + dir.y * 0.012;
+      positions[o3 + 2] = pt.z + dir.z * 0.012;
+      axisU[o3] = dir.x; axisU[o3 + 1] = dir.y; axisU[o3 + 2] = dir.z;
+      axisV[o3] = nrm.x; axisV[o3 + 1] = nrm.y; axisV[o3 + 2] = nrm.z;
+      const s = 0.72 + rng() * 0.50;
+      scales[o3] = 0.024 * s;
+      scales[o3 + 1] = 0.009 * s;
+      scales[o3 + 2] = 0.010 * s;
+      colors[o4] = tint.r; colors[o4 + 1] = tint.g; colors[o4 + 2] = tint.b;
+      colors[o4 + 3] = 0.58;
+      meta[o4] = count > 1 ? i / (count - 1) : 0;
+      meta[o4 + 1] = 0.8;
+      meta[o4 + 2] = rng();
+      meta[o4 + 3] = 1.0;
+    }
+
+    return createGaussianSplatMesh(
+      THREE,
+      { count, positions, axisU, axisV, scales, colors, meta },
+      {
+        name: 'auricular-gaussian-rim-vellus',
+        modifier: 'pelage',
+        stochastic: true,
+        sigmaRadius: 2.4,
+        maxSplatPx: 26.0,
+        backlightSSS: 0.95,
+        sheenStrength: 0.06,
+        minLodFraction: 0.35,
+      }
+    );
+  }
+
+  /**
+   * Volumetric Gaussian sacral fur collar feathering organically onto the emerging tail root.
+   */
+  function createGaussianTailRootPlume(furColor, density) {
+    if (density <= 0) return new THREE.Group();
+    const count = Math.max(60, Math.round(460 * density));
+    const rng = makeIsolatedRng(0x8E31F44A);
+    const col = new THREE.Color(furColor);
+    const positions = new Float32Array(count * 3);
+    const axisU = new Float32Array(count * 3);
+    const axisV = new Float32Array(count * 3);
+    const scales = new Float32Array(count * 3);
+    const colors = new Float32Array(count * 4);
+    const meta = new Float32Array(count * 4);
+    const dir = new THREE.Vector3();
+    const nrm = new THREE.Vector3();
+
+    for (let i = 0; i < count; i++) {
+      const frac = Math.pow(radicalInverseBase2(i + 1), 1.32);
+      const ang = ((i * 0.6180339887498949) % 1.0) * Math.PI * 2;
+      const baseRad = THREE.MathUtils.lerp(0.146, 0.100, frac) * (0.98 + rng() * 0.06);
+      const x = Math.cos(ang) * baseRad * THREE.MathUtils.lerp(1.05, 1.0, frac);
+      const y = Math.sin(ang) * baseRad * THREE.MathUtils.lerp(0.95, 1.0, frac);
+      const z = -0.10 + frac * 0.82;
+      const flare = THREE.MathUtils.lerp(0.24, 0.10, frac);
+      dir.set(Math.cos(ang) * flare, Math.sin(ang) * flare, 0.96).normalize();
+      nrm.set(Math.cos(ang), Math.sin(ang), 0).addScaledVector(dir, -dir.x * Math.cos(ang) - dir.y * Math.sin(ang)).normalize();
+      const o3 = i * 3;
+      const o4 = i * 4;
+      positions[o3] = x; positions[o3 + 1] = y; positions[o3 + 2] = z;
+      axisU[o3] = dir.x; axisU[o3 + 1] = dir.y; axisU[o3 + 2] = dir.z;
+      axisV[o3] = nrm.x; axisV[o3 + 1] = nrm.y; axisV[o3 + 2] = nrm.z;
+      const taper = THREE.MathUtils.lerp(1.15, 0.42, frac);
+      scales[o3] = 0.056 * taper * (0.85 + rng() * 0.30);
+      scales[o3 + 1] = 0.015 * taper;
+      scales[o3 + 2] = 0.020 * taper;
+      const shade = 0.92 + rng() * 0.14;
+      colors[o4] = col.r * shade; colors[o4 + 1] = col.g * shade; colors[o4 + 2] = col.b * shade;
+      colors[o4 + 3] = THREE.MathUtils.lerp(0.84, 0.36, frac);
+      meta[o4] = count > 1 ? i / (count - 1) : 0;
+      meta[o4 + 1] = 0.72;
+      meta[o4 + 2] = rng();
+      meta[o4 + 3] = 0.55;
+    }
+
+    return createGaussianSplatMesh(
+      THREE,
+      { count, positions, axisU, axisV, scales, colors, meta },
+      {
+        name: 'sacral-tail-root-gaussian-plume',
+        modifier: 'pelage',
+        stochastic: true,
+        sigmaRadius: 2.45,
+        maxSplatPx: 34.0,
+        minLodFraction: 0.32,
+      }
+    );
+  }
+
   function createEarBaseFur(furColor, density, sideSign) {
     const count = Math.floor(840 * density);
     if (count <= 0) return new THREE.Group();
@@ -3722,6 +4141,7 @@ export function createMouseModel(THREE, annolidShaders, random) {
     asymmetryTilt,
     asymmetryYaw,
     heightOffset,
+    useGaussianPelage = false,
   }) {
     const ear = new THREE.Group();
     ear.name = sideSign > 0 ? 'left-ear-root-pivot' : 'right-ear-root-pivot';
@@ -3789,7 +4209,9 @@ export function createMouseModel(THREE, annolidShaders, random) {
     rim.castShadow = false;
     pinna.add(rim);
 
-    const rimFuzz = createEarRimFuzz(furColor, skinColor, density, sideSign);
+    const rimFuzz = useGaussianPelage
+      ? createGaussianEarRimHalo(furColor, skinColor, density, sideSign)
+      : createEarRimFuzz(furColor, skinColor, density, sideSign);
     rimFuzz.name = 'auricular-marginal-vellus';
     pinna.add(rimFuzz);
 
@@ -4034,6 +4456,9 @@ export function createMouseModel(THREE, annolidShaders, random) {
     createSupraorbitalWhiskers,
     FUR_DETAIL,
     generateMultiLayerFur,
+    generateGaussianSplatPelage,
+    createGaussianEarRimHalo,
+    createGaussianTailRootPlume,
     buildMouseEar,
     createTailBaseFur,
     disposeSubject,

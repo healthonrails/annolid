@@ -467,6 +467,7 @@ def test_threejs_runtime_and_two_mice_assets_have_no_external_cdn_imports():
         "annolid_threejs_runtime.js",
         "annolid_threejs_css2d.js",
         "annolid_shaders.js",
+        "annolid_gaussian_splats.js",
         "two_mice.html",
         "fly_brain_mouse.html",
         "two_mice_scene.js",
@@ -867,3 +868,383 @@ def test_generate_dataset_rejects_invalid_options_before_browser_launch(
     with pytest.raises(ValueError):
         generate_dataset(tmp_path / "invalid_out", **kwargs)
     assert not (tmp_path / "invalid_out").exists()
+
+
+def test_gaussian_splat_engine_sorting_lod_ply_parser_and_mouse_pelage():
+    result = run_javascript(
+        """
+        import { THREE } from './annolid/gui/assets/threejs/annolid_threejs_runtime.js';
+        import { AnnolidShaders } from './annolid/gui/assets/threejs/annolid_shaders.js';
+        import {
+          radicalInverseBase2,
+          GaussianSplatDepthSorter,
+          createGaussianSplatMesh,
+          AnnolidGaussianSplatManager,
+          detectGaussianSplatPLY,
+          parseGaussianSplatPLY,
+        } from './annolid/gui/assets/threejs/annolid_gaussian_splats.js';
+        import { createMouseModel } from './annolid/gui/assets/threejs/two_mice_model.js';
+        import { createSeededRandom } from './annolid/gui/assets/threejs/two_mice_simulation.js';
+        """
+        + _CANVAS_DOCUMENT_STUB_JS
+        + """
+        // 1. Van der Corput stratified sampling
+        const vdc = [1, 2, 3, 4].map(radicalInverseBase2);
+
+        // 2. Zero-GC 16-bit counting/radix depth sorter (back-to-front & static-camera cache)
+        const sorter = new GaussianSplatDepthSorter(4);
+        const testPositions = new Float32Array([
+          0, 0, -2,   // idx 0: near
+          0, 0, -10,  // idx 1: far
+          0, 0, -5,   // idx 2: mid
+          0, 0, -1,   // idx 3: closest
+        ]);
+        const needsBefore = sorter.needsSort(0, 0, 0, 0, 0, -1, 4);
+        const backToFront = Array.from(sorter.sort(testPositions, 4, 0, 0, 0, 0, 0, -1, false));
+        const needsStatic = sorter.needsSort(0, 0, 0, 0, 0, -1, 4);
+        const frontToBack = Array.from(sorter.sort(testPositions, 4, 0, 0, 0, 0, 0, -1, true));
+
+        // 3. Real binary little-endian 3DGS PLY detection & anisotropic parsing
+        const header = [
+          'ply',
+          'format binary_little_endian 1.0',
+          'element vertex 3',
+          'property float x',
+          'property float y',
+          'property float z',
+          'property float f_dc_0',
+          'property float f_dc_1',
+          'property float f_dc_2',
+          'property float opacity',
+          'property float scale_0',
+          'property float scale_1',
+          'property float scale_2',
+          'property float rot_0',
+          'property float rot_1',
+          'property float rot_2',
+          'property float rot_3',
+          'end_header\\n',
+        ].join('\\n');
+        const headerBytes = new TextEncoder().encode(header);
+        const stride = 14 * 4;
+        const buf = new ArrayBuffer(headerBytes.length + 3 * stride);
+        new Uint8Array(buf, 0, headerBytes.length).set(headerBytes);
+        const dv = new DataView(buf, headerBytes.length);
+        for (let i = 0; i < 3; i++) {
+          const b = i * stride;
+          dv.setFloat32(b + 0, i * 1.5, true);
+          dv.setFloat32(b + 4, 0.5, true);
+          dv.setFloat32(b + 8, -2.0 - i, true);
+          dv.setFloat32(b + 12, 0.8, true);
+          dv.setFloat32(b + 16, 0.2, true);
+          dv.setFloat32(b + 20, -0.4, true);
+          dv.setFloat32(b + 24, 2.2, true); // sigmoid(2.2) ~ 0.90
+          dv.setFloat32(b + 28, -2.0, true); // exp(-2) ~ 0.135
+          dv.setFloat32(b + 32, -3.0, true);
+          dv.setFloat32(b + 36, -3.5, true);
+          dv.setFloat32(b + 40, 1.0, true); // identity quat
+          dv.setFloat32(b + 44, 0.0, true);
+          dv.setFloat32(b + 48, 0.0, true);
+          dv.setFloat32(b + 52, 0.0, true);
+        }
+        const detectedPly = detectGaussianSplatPLY(buf);
+        const parsedPly = parseGaussianSplatPLY(buf);
+        const plyMesh = createGaussianSplatMesh(THREE, parsedPly, {
+          modifier: 'raw3dgs',
+          stochastic: false,
+          sortable: true,
+        });
+
+        // 4. Mouse volumetric Gaussian pelage + manager LOD budget + denoiser postFX
+        const shaders = new AnnolidShaders(THREE);
+        const model = createMouseModel(THREE, shaders, createSeededRandom(55));
+        const bodySplatGroup = model.generateGaussianSplatPelage(
+          model.deformBody,
+          0.5,
+          '#7d6245',
+          false,
+          { enableSpineFlex: true, isAgouti: true, stochastic: true }
+        );
+        const headSplatGroup = model.generateGaussianSplatPelage(
+          model.deformHead,
+          0.5,
+          '#eae3d7',
+          true,
+          { stochastic: true }
+        );
+        const tailPlume = model.createGaussianTailRootPlume('#151416', 0.5);
+        const earHalo = model.createGaussianEarRimHalo('#eae3d7', '#e7aea8', 0.5, 1);
+
+        const bodySplatMesh = bodySplatGroup.children[0];
+        const headSplatMesh = headSplatGroup.children[0];
+        const bodyMeta = bodySplatMesh.geometry.attributes.aSplatMeta.array;
+        let lodMonotonic = true;
+        for (let i = 1; i < bodySplatMesh.userData.gaussianSplat.totalCount; i++) {
+          if (bodyMeta[i * 4] < bodyMeta[(i - 1) * 4] - 1e-6) {
+            lodMonotonic = false;
+            break;
+          }
+        }
+
+        // Verify head pelage respects periorbital eye clearance
+        const anchors = model.getHeadFeatureAnchors();
+        const headPosArr = headSplatMesh.geometry.attributes.aSplatPos.array;
+        let minEyeDist = Infinity;
+        for (let i = 0; i < headSplatMesh.userData.gaussianSplat.totalCount; i++) {
+          const x = headPosArr[i * 3], y = headPosArr[i * 3 + 1], z = headPosArr[i * 3 + 2];
+          const dL = Math.hypot(x - anchors.eyeL.position.x, y - anchors.eyeL.position.y, z - anchors.eyeL.position.z);
+          const dR = Math.hypot(x - anchors.eyeR.position.x, y - anchors.eyeR.position.y, z - anchors.eyeR.position.z);
+          minEyeDist = Math.min(minEyeDist, dL, dR);
+        }
+
+        // Manager budget governor & camera-distance continuous LOD
+        const mgr = new AnnolidGaussianSplatManager(THREE, { splatBudget: 6000, autoLod: true });
+        mgr.registerTree(bodySplatGroup);
+        mgr.registerTree(headSplatGroup);
+        const fakeCam = new THREE.PerspectiveCamera(35, 1.5, 0.1, 200);
+        fakeCam.position.set(0, 12, 48);
+        fakeCam.updateMatrixWorld(true);
+        const fakeRenderer = {
+          getPixelRatio: () => 2,
+          getSize: v => v.set(1200, 800),
+        };
+        mgr.update(fakeRenderer, fakeCam, 1.25, { deterministic: true });
+        const statsFar = mgr.getStats();
+
+        // Toggle stochastic vs alpha soft
+        mgr.setStochasticMode(false);
+        const alphaModeTransparent = bodySplatMesh.material.transparent === true
+          && bodySplatMesh.material.depthWrite === false;
+        mgr.setStochasticMode(true);
+        const stochModeDepthWrite = bodySplatMesh.material.transparent === false
+          && bodySplatMesh.material.depthWrite === true;
+
+        // Verify bilateral denoiser + specular glint in AnnolidShaders postFX
+        const post = shaders.createPostProcessing(
+          { getSize: v => v.set(640, 480), getPixelRatio: () => 1, outputColorSpace: THREE.SRGBColorSpace },
+          { denoiseStrength: 0.65, denoiseEdgeSharpness: 18.0, specGlint: 0.15 }
+        );
+        const hasDenoiseUniforms =
+          post.uniforms.uDenoiseStrength.value === 0.65
+          && post.uniforms.uDenoiseEdgeSharpness.value === 18.0
+          && post.uniforms.uSpecGlint.value === 0.15;
+
+        post.dispose();
+        plyMesh.geometry.dispose();
+        plyMesh.material.dispose();
+        model.disposeSubject(bodySplatGroup);
+        model.disposeSubject(headSplatGroup);
+        model.disposeSubject(tailPlume);
+        model.disposeSubject(earHalo);
+        model.disposeSharedResources();
+
+        console.log(JSON.stringify({
+          vdc,
+          needsBefore,
+          needsStatic,
+          backToFront,
+          frontToBack,
+          detectedPly,
+          parsedPlyCount: parsedPly.count,
+          parsedPlyOpacity: Number(parsedPly.colors[3].toFixed(3)),
+          parsedPlyScale0: Number(parsedPly.scales[0].toFixed(3)),
+          plyHasFogUniform: Boolean(plyMesh.material.uniforms.fogColor),
+          bodySingleDrawCall: bodySplatGroup.children.length === 1 && bodySplatMesh.userData.isGaussianSplat,
+          bodyHasSpineFlex: Boolean(bodySplatMesh.material.uniforms.uSpineBend),
+          lodMonotonic,
+          minEyeDist: Number(minEyeDist.toFixed(4)),
+          statsFarWithinBudget: statsFar.activeSplats > 0 && statsFar.activeSplats <= 6100,
+          statsFarLodReduced: statsFar.lodPercent < 100,
+          alphaModeTransparent,
+          stochModeDepthWrite,
+          hasDenoiseUniforms,
+          tailPlumeIsSplat: Boolean(tailPlume.userData?.isGaussianSplat),
+          earHaloIsSplat: Boolean(earHalo.userData?.isGaussianSplat),
+        }));
+        """,
+        include_simulation=False,
+    )
+    assert result["vdc"] == [0.5, 0.25, 0.75, 0.125]
+    assert result["needsBefore"] is True
+    assert result["needsStatic"] is False
+    assert result["backToFront"] == [1, 2, 0, 3]
+    assert result["frontToBack"] == [3, 0, 2, 1]
+    assert result["detectedPly"] is True
+    assert result["parsedPlyCount"] == 3
+    assert result["parsedPlyOpacity"] == pytest.approx(0.900, abs=0.01)
+    assert result["parsedPlyScale0"] == pytest.approx(0.135, abs=0.005)
+    assert result["plyHasFogUniform"] is True
+    assert result["bodySingleDrawCall"] is True
+    assert result["bodyHasSpineFlex"] is True
+    assert result["lodMonotonic"] is True
+    assert result["minEyeDist"] > 0.14
+    assert result["statsFarWithinBudget"] is True
+    assert result["statsFarLodReduced"] is True
+    assert result["alphaModeTransparent"] is True
+    assert result["stochModeDepthWrite"] is True
+    assert result["hasDenoiseUniforms"] is True
+    assert result["tailPlumeIsSplat"] is True
+    assert result["earHaloIsSplat"] is True
+
+
+def test_gaussian_splat_bounds_active_lod_sorting_ply_hardening_and_manager_sync():
+    """Verify residual edge cases: custom computeBoundingBox/Sphere, local-space active-LOD sorting,
+    stochastic restoration of monotonic LOD order, NaN-scale / misordered-element PLY safety,
+    and immediate manager totalSplats sync on register/unregister."""
+    result = run_javascript(
+        """
+        const { THREE } = await import('./annolid/gui/assets/threejs/annolid_threejs_runtime.js');
+        const {
+          createGaussianSplatMesh,
+          AnnolidGaussianSplatManager,
+          detectGaussianSplatPLY,
+          parseGaussianSplatPLY,
+        } = await import('./annolid/gui/assets/threejs/annolid_gaussian_splats.js');
+
+        // 1. Custom computeBoundingBox/Sphere must reflect aSplatPos, not the unit quad [-1..1]
+        const count = 4;
+        const positions = new Float32Array([
+          10, 0, -2,   // idx 0 (LOD 0.00): near when cam looks along -Z from z=5
+          10, 0, -10,  // idx 1 (LOD 0.33): far
+          10, 0, -6,   // idx 2 (LOD 0.67): mid
+          10, 0, -14,  // idx 3 (LOD 1.00): farthest (dropped at 50% LOD)
+        ]);
+        const axisU = new Float32Array([1,0,0, 1,0,0, 1,0,0, 1,0,0]);
+        const axisV = new Float32Array([0,1,0, 0,1,0, 0,1,0, 0,1,0]);
+        const scales = new Float32Array([0.1,0.1,0.1, 0.1,0.1,0.1, 0.1,0.1,0.1, 0.1,0.1,0.1]);
+        const colors = new Float32Array([1,0,0,0.9, 0,1,0,0.9, 0,0,1,0.9, 1,1,0,0.9]);
+        const meta = new Float32Array([0.0,0.5,0.1,0.5, 0.333,0.5,0.2,0.5, 0.667,0.5,0.3,0.5, 1.0,0.5,0.4,0.5]);
+
+        const mesh = createGaussianSplatMesh(
+          THREE,
+          { count, positions, axisU, axisV, scales, colors, meta },
+          { modifier: 'raw3dgs', stochastic: false, sortable: true }
+        );
+        mesh.geometry.computeBoundingBox();
+        mesh.geometry.computeBoundingSphere();
+        const bboxMinX = mesh.geometry.boundingBox.min.x;
+        const bboxMaxX = mesh.geometry.boundingBox.max.x;
+        const sphereCenterX = mesh.geometry.boundingSphere.center.x;
+
+        // 2. Local-space active-LOD sorting: move & rotate mesh 180 deg around Y, cut LOD to 50% (2 splats)
+        // Only source indices [0, 1] are active; after 180 deg Y rotation, local z=-2 -> world z=+2, local z=-10 -> world z=+10.
+        // Camera at (0, 0, 20) looking along -Z sees local z=-10 (world z=+10) CLOSER than local z=-2 (world z=+2).
+        // So back-to-front order of active prefix [0, 1] must place idx 0 (local z=-2) FIRST, idx 1 (local z=-10) SECOND!
+        mesh.position.set(5, 0, 0);
+        mesh.rotation.y = Math.PI;
+        mesh.updateMatrixWorld(true);
+        const gs = mesh.userData.gaussianSplat;
+        gs.setLodFraction(0.5); // activeCount = 2 (indices 0 & 1)
+        const cam = new THREE.PerspectiveCamera(45, 1, 0.1, 100);
+        cam.position.set(0, 0, 20);
+        cam.lookAt(0, 0, 0);
+        cam.updateMatrixWorld(true);
+        const sortedFirst = gs.sortForCamera(cam);
+        const sortedZ0 = mesh.geometry.attributes.aSplatPos.array[2];
+        const sortedZ1 = mesh.geometry.attributes.aSplatPos.array[5];
+
+        // Now look from opposite side (z=-20 toward +Z): local z=-2 is now CLOSER, so back-to-front flips to [-10, -2]
+        cam.position.set(0, 0, -20);
+        cam.lookAt(0, 0, 0);
+        cam.updateMatrixWorld(true);
+        const sortedFlipped = gs.sortForCamera(cam);
+        const flippedZ0 = mesh.geometry.attributes.aSplatPos.array[2];
+        const flippedZ1 = mesh.geometry.attributes.aSplatPos.array[5];
+
+        // 3. Switching back to stochastic mode must restore original monotonic LOD order
+        gs.setStochasticMode(true);
+        const restoredZ0 = mesh.geometry.attributes.aSplatPos.array[2];
+        const restoredZ1 = mesh.geometry.attributes.aSplatPos.array[5];
+        const restoredMeta0 = mesh.geometry.attributes.aSplatMeta.array[0];
+        const restoredMeta1 = mesh.geometry.attributes.aSplatMeta.array[4];
+
+        // 4. Manager immediately reflects register/unregister totals without needing update()
+        const mgr = new AnnolidGaussianSplatManager(THREE, { splatBudget: 10000 });
+        mgr.register(mesh);
+        const totalAfterRegister = mgr.getStats().totalSplats;
+        mgr.unregister(mesh);
+        const totalAfterUnregister = mgr.getStats().totalSplats;
+
+        // 5. PLY hardening: NaN scale_0..2 produces finite scales; preceding non-empty element rejected
+        const goodHeader = [
+          'ply',
+          'format binary_little_endian 1.0',
+          'element vertex 1',
+          'property float x',
+          'property float y',
+          'property float z',
+          'property float f_dc_0',
+          'property float f_dc_1',
+          'property float f_dc_2',
+          'property float opacity',
+          'property float scale_0',
+          'property float scale_1',
+          'property float scale_2',
+          'property float rot_0',
+          'property float rot_1',
+          'property float rot_2',
+          'property float rot_3',
+          'end_header',
+          '',
+        ].join('\\n');
+        const goodHdrBytes = new TextEncoder().encode(goodHeader);
+        const goodBuf = new ArrayBuffer(goodHdrBytes.byteLength + 14 * 4);
+        new Uint8Array(goodBuf, 0, goodHdrBytes.byteLength).set(goodHdrBytes);
+        const dv = new DataView(goodBuf, goodHdrBytes.byteLength);
+        const vals = [1, 2, 3, 0, 0, 0, 2.0, NaN, Infinity, -Infinity, 1, 0, 0, 0];
+        vals.forEach((v, i) => dv.setFloat32(i * 4, v, true));
+        const parsedNaN = parseGaussianSplatPLY(goodBuf);
+        const nanScalesFinite = Array.from(parsedNaN.scales).every(Number.isFinite);
+
+        const badHeader = [
+          'ply',
+          'format binary_little_endian 1.0',
+          'element chunk 4',
+          'property float min_x',
+          'element vertex 1',
+          'property float x',
+          'property float y',
+          'property float z',
+          'property float f_dc_0',
+          'property float opacity',
+          'property float scale_0',
+          'end_header',
+          '',
+        ].join('\\n');
+        const badBuf = new TextEncoder().encode(badHeader).buffer;
+        const badElementRejected = detectGaussianSplatPLY(badBuf) === false;
+
+        mesh.geometry.dispose();
+        mesh.material.dispose();
+
+        console.log(JSON.stringify({
+          bboxMinX,
+          bboxMaxX,
+          sphereCenterX,
+          sortedFirst,
+          sortedPair: [sortedZ0, sortedZ1],
+          sortedFlipped,
+          flippedPair: [flippedZ0, flippedZ1],
+          restoredPair: [restoredZ0, restoredZ1],
+          restoredMetaMonotonic: restoredMeta0 < restoredMeta1,
+          totalAfterRegister,
+          totalAfterUnregister,
+          nanScalesFinite,
+          badElementRejected,
+        }));
+        """,
+        include_simulation=False,
+    )
+    assert result["bboxMinX"] > 9.0
+    assert result["bboxMaxX"] < 11.0
+    assert result["sphereCenterX"] == pytest.approx(10.0, abs=0.01)
+    assert result["sortedFirst"] is True
+    assert result["sortedPair"] == [-2, -10]
+    assert result["sortedFlipped"] is True
+    assert result["flippedPair"] == [-10, -2]
+    assert result["restoredPair"] == [-2, -10]
+    assert result["restoredMetaMonotonic"] is True
+    assert result["totalAfterRegister"] == 4
+    assert result["totalAfterUnregister"] == 0
+    assert result["nanScalesFinite"] is True
+    assert result["badElementRejected"] is True

@@ -72,6 +72,19 @@ async function boot() {
       createMTLLoaderClass,
       parseGLBBuffer,
     } = await import("./annolid_3d_loaders.js");
+    let gaussianSplatsMod = null;
+    try {
+      gaussianSplatsMod = await import("./annolid_gaussian_splats.js");
+    } catch (_gsErr) {
+      gaussianSplatsMod = null;
+    }
+    const viewerSplatManager = gaussianSplatsMod
+      ? new gaussianSplatsMod.AnnolidGaussianSplatManager(THREE, {
+          splatBudget: 350000,
+          autoLod: true,
+          stochastic: false,
+        })
+      : null;
     const STLLoader = createSTLLoaderClass(THREE);
     const PLYLoader = createPLYLoaderClass(THREE);
     const OBJLoader = createOBJLoaderClass(THREE);
@@ -364,7 +377,7 @@ async function boot() {
         root.traverse((node) => {
           if (!node || (node.userData && node.userData.annolidHelper)) return;
           if (node.isMesh) hasMesh = true;
-          if (node.isPoints) hasPoints = true;
+          if (node.isPoints || (node.userData && node.userData.isGaussianSplat)) hasPoints = true;
         });
       }
       if (btnToggleWireframe) {
@@ -379,8 +392,16 @@ async function boot() {
       meshWireframeEnabled = Boolean(enabled);
       if (!root) return;
       let affected = 0;
+      let affectedSplats = 0;
       root.traverse((node) => {
         if (!node || !node.isMesh || (node.userData && node.userData.annolidHelper)) return;
+        if (node.userData && node.userData.isGaussianSplat) {
+          if (node.material?.uniforms?.uDebugMode) {
+            node.material.uniforms.uDebugMode.value = meshWireframeEnabled ? 1.0 : 0.0;
+            affectedSplats += 1;
+          }
+          return;
+        }
         const mats = Array.isArray(node.material) ? node.material : [node.material];
         mats.forEach((mat) => {
           if (mat && "wireframe" in mat) {
@@ -394,7 +415,13 @@ async function boot() {
         btnToggleWireframe.classList.toggle("active", meshWireframeEnabled);
         btnToggleWireframe.style.color = meshWireframeEnabled ? "#7bc6ff" : "#fff";
       }
-      if (affected > 0) {
+      if (affectedSplats > 0 && affected === 0) {
+        setStatus(
+          meshWireframeEnabled
+            ? "Gaussian ellipsoid inspector enabled."
+            : "Gaussian ellipsoid inspector disabled."
+        );
+      } else if (affected > 0) {
         setStatus(meshWireframeEnabled ? "Mesh wireframe enabled." : "Mesh wireframe disabled.");
       }
     };
@@ -403,8 +430,15 @@ async function boot() {
       if (!root) return;
       pointSizeMultiplier = Math.max(0.15, Math.min(12.0, pointSizeMultiplier * scaleFactor));
       let updated = 0;
+      let updatedSplats = 0;
       root.traverse((node) => {
-        if (!node || !node.isPoints || !node.material) return;
+        if (!node || !node.material) return;
+        if (node.userData && node.userData.isGaussianSplat && node.material.uniforms?.uScaleMul) {
+          node.material.uniforms.uScaleMul.value = pointSizeMultiplier;
+          updatedSplats += 1;
+          return;
+        }
+        if (!node.isPoints) return;
         const mats = Array.isArray(node.material) ? node.material : [node.material];
         mats.forEach((mat) => {
           if (mat && typeof mat.size === "number") {
@@ -417,7 +451,9 @@ async function boot() {
           }
         });
       });
-      if (updated > 0) {
+      if (updatedSplats > 0 && updated === 0) {
+        setStatus(`Splat scale: ${(pointSizeMultiplier * 100).toFixed(0)}%`);
+      } else if (updated > 0) {
         setStatus(`Point size: ${(pointSizeMultiplier * 100).toFixed(0)}%`);
       }
     };
@@ -686,9 +722,14 @@ async function boot() {
     const describeGeometryStats = (obj) => {
       let triangles = 0;
       let points = 0;
+      let splats = 0;
       if (obj) {
         obj.traverse((node) => {
           if (!node || !node.geometry || (node.userData && node.userData.annolidHelper)) return;
+          if (node.userData && node.userData.isGaussianSplat && node.userData.gaussianSplat) {
+            splats += Number(node.userData.gaussianSplat.totalCount) || 0;
+            return;
+          }
           const pos = node.geometry.getAttribute("position");
           if (node.isMesh) {
             const idx = node.geometry.getIndex();
@@ -700,6 +741,7 @@ async function boot() {
         });
       }
       const parts = [];
+      if (splats > 0) parts.push(`${splats.toLocaleString()} splats`);
       if (triangles > 0) parts.push(`${triangles.toLocaleString()} tris`);
       if (points > 0) parts.push(`${points.toLocaleString()} pts`);
       return parts.join(", ");
@@ -905,6 +947,32 @@ async function boot() {
 
     const loadGaussianSplatsPLY = (buffer, addLoadedObject, setStatus) => {
       try {
+        // Upgraded Gaussian-Splat-Lite-inspired anisotropic EWA 3DGS renderer
+        if (gaussianSplatsMod && viewerSplatManager) {
+          const parsed = gaussianSplatsMod.parseGaussianSplatPLY(buffer, {
+            maxSplats: 400000,
+          });
+          const splatMesh = gaussianSplatsMod.createGaussianSplatMesh(THREE, parsed, {
+            name: "gaussian-splat-ply",
+            modifier: "raw3dgs",
+            stochastic: false,
+            sortable: true,
+            sigmaRadius: 2.9,
+            maxSplatPx: 140.0,
+            minSplatPx: 0.35,
+            minLodFraction: 0.25,
+          });
+          viewerSplatManager.meshes.clear();
+          viewerSplatManager.register(splatMesh);
+          addLoadedObject(splatMesh);
+          const strideNote = parsed.strideStep > 1
+            ? ` (subsampled from ${parsed.originalCount.toLocaleString()})`
+            : "";
+          setStatus(
+            `Loaded 3D Gaussian Splats (${parsed.count.toLocaleString()} anisotropic splats${strideNote}).`
+          );
+          return;
+        }
         const header = parsePlyHeaderMetadata(buffer);
         if (!header || header.stride <= 0) throw new Error("Invalid PLY header");
         const littleEndian = header.format === "binary_little_endian";
@@ -6170,6 +6238,9 @@ async function boot() {
 
     const clearGroupAndDispose = (group) => {
       if (!group) return;
+      if (viewerSplatManager) {
+        viewerSplatManager.unregisterTree(group);
+      }
       const disposedGeometries = new Set();
       const disposedMaterials = new Set();
       const nodes = [...group.children];
@@ -6637,6 +6708,11 @@ async function boot() {
       frameTimeEmaMs = frameTimeEmaMs * 0.9 + dtMs * 0.1;
       updateAdaptiveRaymarchQuality();
       controls.update();
+      if (viewerSplatManager && viewerSplatManager.meshes.size > 0) {
+        viewerSplatManager.update(renderer, camera, now * 0.001, {
+          lastRenderMs: dtMs,
+        });
+      }
       renderer.render(scene, camera);
       animationFrameId = window.requestAnimationFrame(tick);
     };
@@ -6679,6 +6755,9 @@ async function boot() {
       clearGroupAndDispose(behaviorLabels);
       clearGroupAndDispose(irisGroup);
       clearGroupAndDispose(handGroup);
+      if (viewerSplatManager) {
+        viewerSplatManager.meshes.clear();
+      }
       clearGroupAndDispose(root);
       if (overlaySphereGeometry) overlaySphereGeometry.dispose();
       if (handSphereGeometry) handSphereGeometry.dispose();
