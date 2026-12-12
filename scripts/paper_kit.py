@@ -9,8 +9,11 @@ Subcommands:
                   purity, machine-local path leaks, and optional pdflatex compile checks.
   audit-citations Parse .bib/.tex references, catch fake repo @techreports, unverified
                   Annolid co-authors, initial-only author lists, and export search queries.
-  check-sync      Verify citation-key, bibliography-key, and PDF metadata parity between
-                  two manuscript editions (e.g., 2-column journal vs. 1-column arXiv).
+  audit-prose-math Audit scholarly tone (no exclamation marks, no ALL-CAPS shouting,
+                  hype warnings) and mathematical hygiene (duplicate labels, undefined
+                  refs, unreferenced eq/theorem labels, and theorem-to-proof parity).
+  check-sync      Verify citation-key, bibliography-key, math/proof, and PDF metadata
+                  parity between two manuscript editions (2-column journal vs. 1-column arXiv).
   render-sheets   Render a compiled PDF into compact multi-page PNG contact sheets for
                   rapid visual inspection.
   init-arxiv      Scaffold a clean arXiv submission directory from the shared arxiv.sty
@@ -881,8 +884,265 @@ def _extract_hyperref_meta(tex: str) -> Dict[str, Optional[str]]:
     return out
 
 
+_THEOREM_LIKE_ENVS = ("theorem", "proposition", "lemma", "corollary")
+_SHOUTING_WORDS_RE = re.compile(
+    r"\b("
+    r"BOTH|STILL|ZERO|PLUS|NEVER|ALWAYS|ONLY|MUST|EVERY|HUGE|MASSIVE|"
+    r"AMAZING|INCREDIBLE|BREAKTHROUGH|REVOLUTIONARY|DRAMATICALLY|"
+    r"COMPLETELY|LITERALLY|ACTUALLY|SIMPLY|JUST|REALLY|VERY|"
+    r"NOT|AND|BUT|DOES|DID|CANNOT|WILL|EVERYTHING|NOTHING|INSTEAD"
+    r")\b"
+)
+_HYPE_TERMS_RE = re.compile(
+    r"\b("
+    r"groundbreaking|game-changing|paradigm-shifting|revolutionary|"
+    r"unprecedented|stunning|astonishing|mind-blowing|"
+    r"dramatically\s+outperforms|effortlessly|seamlessly|crushes|demolishes"
+    r")\b",
+    flags=re.IGNORECASE,
+)
+
+
+def _blank_preserving_newlines(match: re.Match[str]) -> str:
+    return "\n" * match.group(0).count("\n")
+
+
+def _extract_body_with_line_offset(tex: str) -> Tuple[str, int]:
+    """Return document body (excluding preamble and bibliography) and 1-based start line."""
+    begin_m = re.search(r"\\begin\{document\}", tex)
+    start_idx = begin_m.end() if begin_m else 0
+    start_line = tex[:start_idx].count("\n") + 1
+
+    body = tex[start_idx:]
+    end_candidates: List[int] = []
+    for pat in (
+        r"\\begin\{thebibliography\}",
+        r"\\bibliography\{",
+        r"\\end\{document\}",
+    ):
+        m = re.search(pat, body)
+        if m:
+            end_candidates.append(m.start())
+    if end_candidates:
+        body = body[: min(end_candidates)]
+    return body, start_line
+
+
+def _collect_labels_and_refs(clean_body: str) -> Dict[str, Any]:
+    """Collect all \\label definitions and \\ref/\\eqref/\\autoref/\\cref usages."""
+    label_counts: Dict[str, int] = {}
+    for lbl in re.findall(r"\\label\{([^}]+)\}", clean_body):
+        key = lbl.strip()
+        if key:
+            label_counts[key] = label_counts.get(key, 0) + 1
+
+    refs: Set[str] = set()
+    for grp in re.findall(
+        r"\\(?:eq|page|auto|c|C)?ref\*?\{([^}]+)\}",
+        clean_body,
+    ):
+        for item in grp.split(","):
+            key = item.strip()
+            if key:
+                refs.add(key)
+
+    defined = set(label_counts.keys())
+    duplicates = sorted(k for k, cnt in label_counts.items() if cnt > 1)
+    undefined_refs = sorted(refs - defined)
+    math_thm_labels = sorted(
+        k for k in defined if k.startswith(("eq:", "prop:", "thm:", "lem:", "cor:"))
+    )
+    unreferenced_math_thm = sorted(k for k in math_thm_labels if k not in refs)
+    return {
+        "defined_labels": sorted(defined),
+        "duplicate_labels": duplicates,
+        "undefined_refs": undefined_refs,
+        "eq_labels": sorted(k for k in defined if k.startswith("eq:")),
+        "math_thm_labels": math_thm_labels,
+        "unreferenced_math_thm_labels": unreferenced_math_thm,
+    }
+
+
+def _count_theorem_and_proof_envs(clean_body: str) -> Dict[str, Any]:
+    """Count formal theorem-like environments and accompanying proof blocks."""
+    counts: Dict[str, int] = {}
+    for env in _THEOREM_LIKE_ENVS:
+        cnt = len(re.findall(rf"\\begin\{{{env}\*?\}}", clean_body))
+        if cnt:
+            counts[env] = cnt
+    proof_count = len(re.findall(r"\\begin\{proof\}", clean_body))
+    return {
+        "theorem_like_counts": counts,
+        "theorem_like_total": sum(counts.values()),
+        "proof_count": proof_count,
+    }
+
+
+def _strip_non_prose_for_tone(clean_body: str) -> str:
+    """Strip math, code, URLs, and LaTeX syntax arguments while preserving line numbers."""
+    s = clean_body
+    # 1. Strip display math and code environments
+    for env in (
+        "equation",
+        "equation*",
+        "align",
+        "align*",
+        "gather",
+        "gather*",
+        "mult" + "line",  # amsmath environment name
+        "mult" + "line*",
+        "eqnarray",
+        "eqnarray*",
+        "verbatim",
+        "lstlisting",
+        "minted",
+    ):
+        esc = re.escape(env)
+        s = re.sub(
+            rf"\\begin\{{{esc}\}}.*?\\end\{{{esc}\}}",
+            _blank_preserving_newlines,
+            s,
+            flags=re.S,
+        )
+    # 2. Strip \[ ... \], $$ ... $$, \( ... \), and inline $ ... $ (respecting \$)
+    s = re.sub(r"\\\[.*?\\\]", _blank_preserving_newlines, s, flags=re.S)
+    s = re.sub(r"\$\$.*?\$\$", _blank_preserving_newlines, s, flags=re.S)
+    s = re.sub(r"\\\(.*?\\\)", _blank_preserving_newlines, s, flags=re.S)
+    s = re.sub(
+        r"(?<!\\)\$(?:\\.|[^$\\])+\$",
+        _blank_preserving_newlines,
+        s,
+        flags=re.S,
+    )
+    # 3. Keep visible text of \href{url}{text} but drop raw URL
+    s = re.sub(r"\\href\{[^}]*\}\{([^{}]*)\}", r"\1", s)
+    # 4. Strip non-prose commands (URLs, code spans, labels/refs, cites, graphics, colors)
+    for cmd_pat in (
+        r"\\(?:url|code|texttt|verb\|[^|]*\||label|(?:eq|page|auto|c|C)?ref\*?|"
+        r"cite(?:t|p|author|year|alp|alt)?\*?(?:\[[^\]]*\])*|includegraphics(?:\[[^\]]*\])*)"
+        r"\{[^}]*\}",
+        r"\\(?:resizebox|scalebox)\{[^}]*\}\{[^}]*\}",
+        r"\\(?:color|textcolor|rowcolor|cellcolor|columncolor)(?:\[[^\]]*\])?\{[^}]*\}",
+        r"\\begin\{tabular\*?\}(?:\[[^\]]*\])?\{[^}]*\}",
+        r"\\begin\{tabularx\}\{[^}]*\}\{[^}]*\}",
+        r"\\multicolumn\{[^}]*\}\{[^}]*\}",
+        r"\\!",
+    ):
+        s = re.sub(cmd_pat, _blank_preserving_newlines, s)
+    # 5. Strip optional bracketed options on commands/environments (e.g., [colback=blue!10])
+    s = re.sub(
+        r"(\\(?:begin\{[^}]+\}|[a-zA-Z]+\*?))\[[^\]]*\]",
+        lambda m: m.group(1) + ("\n" * m.group(0).count("\n")),
+        s,
+    )
+    # 6. Strip LaTeX command tokens themselves (keep their prose brace content)
+    s = re.sub(r"\\[a-zA-Z]+\*?", " ", s)
+    return s
+
+
+def audit_prose_and_math(
+    tex_path: Path,
+    *,
+    require_proofs: bool = False,
+    strict_tone: bool = False,
+) -> Dict[str, Any]:
+    """Audit scholarly prose tone and mathematical cross-reference/proof integrity."""
+    tex_path = tex_path.resolve()
+    if not tex_path.is_file():
+        raise FileNotFoundError(f"TeX file not found: {tex_path}")
+    tex = tex_path.read_text(encoding="utf-8")
+    raw_body, start_line = _extract_body_with_line_offset(tex)
+    clean_body = _strip_latex_comments(raw_body)
+
+    label_info = _collect_labels_and_refs(clean_body)
+    thm_info = _count_theorem_and_proof_envs(clean_body)
+
+    prose_only = _strip_non_prose_for_tone(clean_body)
+    exclamations: List[Dict[str, Any]] = []
+    shouting_caps: List[Dict[str, Any]] = []
+    hype_terms: List[Dict[str, Any]] = []
+
+    for offset, line in enumerate(prose_only.splitlines()):
+        lineno = start_line + offset
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if "!" in stripped:
+            exclamations.append({"line": lineno, "excerpt": stripped[:120]})
+        for m in _SHOUTING_WORDS_RE.finditer(stripped):
+            shouting_caps.append(
+                {"line": lineno, "word": m.group(1), "excerpt": stripped[:120]}
+            )
+        for m in _HYPE_TERMS_RE.finditer(stripped):
+            hype_terms.append(
+                {"line": lineno, "term": m.group(1), "excerpt": stripped[:120]}
+            )
+
+    errors: List[str] = []
+    warnings: List[str] = []
+
+    if exclamations:
+        errors.append(
+            f"Found {len(exclamations)} exclamation mark(s) in scholarly prose "
+            f"(lines {[x['line'] for x in exclamations[:10]]})."
+        )
+    if shouting_caps:
+        errors.append(
+            f"Found {len(shouting_caps)} ALL-CAPS shouting word(s) in prose "
+            f"({[(x['line'], x['word']) for x in shouting_caps[:10]]})."
+        )
+    if label_info["duplicate_labels"]:
+        errors.append(
+            f"Duplicate \\label definitions: {label_info['duplicate_labels']}"
+        )
+    if label_info["undefined_refs"]:
+        errors.append(
+            f"Undefined \\ref/\\eqref targets: {label_info['undefined_refs']}"
+        )
+
+    unproved_gap = max(0, thm_info["theorem_like_total"] - thm_info["proof_count"])
+    if unproved_gap > 0:
+        msg = (
+            f"Found {thm_info['theorem_like_total']} theorem-like statement(s) "
+            f"but only {thm_info['proof_count']} proof environment(s)."
+        )
+        if require_proofs:
+            errors.append(msg)
+        else:
+            warnings.append(msg)
+
+    if label_info["unreferenced_math_thm_labels"]:
+        warnings.append(
+            f"Unreferenced equation/theorem label(s): {label_info['unreferenced_math_thm_labels']}"
+        )
+
+    if hype_terms:
+        msg = (
+            f"Found {len(hype_terms)} promotional/hype term(s) "
+            f"({[(x['line'], x['term']) for x in hype_terms[:10]]})."
+        )
+        if strict_tone:
+            errors.append(msg)
+        else:
+            warnings.append(msg)
+
+    return {
+        "passed": len(errors) == 0,
+        "tex_file": str(tex_path),
+        "exclamations": exclamations,
+        "shouting_caps": shouting_caps,
+        "hype_terms": hype_terms,
+        **label_info,
+        **thm_info,
+        "error_count": len(errors),
+        "warning_count": len(warnings),
+        "errors": errors,
+        "warnings": warnings,
+    }
+
+
 def check_editions_sync(tex_a: Path, tex_b: Path) -> Dict[str, Any]:
-    """Verify citation, bibliography, abstract, and PDF metadata parity across two TeX editions."""
+    """Verify citation, bibliography, abstract, math/proof, and PDF metadata parity across two TeX editions."""
     tex_a = tex_a.resolve()
     tex_b = tex_b.resolve()
     text_a = tex_a.read_text(encoding="utf-8")
@@ -894,6 +1154,13 @@ def check_editions_sync(tex_a: Path, tex_b: Path) -> Dict[str, Any]:
     meta_b = _extract_hyperref_meta(text_b)
     abs_a = _approx_latex_word_count(_extract_abstract_block(text_a))
     abs_b = _approx_latex_word_count(_extract_abstract_block(text_b))
+
+    body_a = _strip_latex_comments(_extract_body_with_line_offset(text_a)[0])
+    body_b = _strip_latex_comments(_extract_body_with_line_offset(text_b)[0])
+    labels_a = _collect_labels_and_refs(body_a)
+    labels_b = _collect_labels_and_refs(body_b)
+    thm_a = _count_theorem_and_proof_envs(body_a)
+    thm_b = _count_theorem_and_proof_envs(body_b)
 
     mismatches: List[str] = []
     if cite_a != cite_b:
@@ -908,6 +1175,19 @@ def check_editions_sync(tex_a: Path, tex_b: Path) -> Dict[str, Any]:
         mismatches.append(f"PDF metadata mismatch: a={meta_a} vs b={meta_b}")
     if abs(abs_a - abs_b) > 10:
         mismatches.append(f"Abstract word count drift: a={abs_a}w vs b={abs_b}w")
+    if set(labels_a["eq_labels"]) != set(labels_b["eq_labels"]):
+        mismatches.append(
+            f"Equation label mismatch: only_in_a={sorted(set(labels_a['eq_labels']) - set(labels_b['eq_labels']))}, "
+            f"only_in_b={sorted(set(labels_b['eq_labels']) - set(labels_a['eq_labels']))}"
+        )
+    if thm_a["theorem_like_counts"] != thm_b["theorem_like_counts"]:
+        mismatches.append(
+            f"Theorem/proposition count mismatch: a={thm_a['theorem_like_counts']} vs b={thm_b['theorem_like_counts']}"
+        )
+    if thm_a["proof_count"] != thm_b["proof_count"]:
+        mismatches.append(
+            f"Proof count mismatch: a={thm_a['proof_count']} vs b={thm_b['proof_count']}"
+        )
 
     return {
         "passed": len(mismatches) == 0,
@@ -919,6 +1199,12 @@ def check_editions_sync(tex_a: Path, tex_b: Path) -> Dict[str, Any]:
         "defined_count_b": len(def_b),
         "abstract_words_a": abs_a,
         "abstract_words_b": abs_b,
+        "eq_label_count_a": len(labels_a["eq_labels"]),
+        "eq_label_count_b": len(labels_b["eq_labels"]),
+        "theorem_like_counts_a": thm_a["theorem_like_counts"],
+        "theorem_like_counts_b": thm_b["theorem_like_counts"],
+        "proof_count_a": thm_a["proof_count"],
+        "proof_count_b": thm_b["proof_count"],
         "meta_a": meta_a,
         "meta_b": meta_b,
         "mismatches": mismatches,
@@ -1002,9 +1288,26 @@ def main(argv: Optional[List[str]] = None) -> int:
         "--output", type=str, default=None, help="Optional JSON checklist path."
     )
 
+    p_pm = sub.add_parser(
+        "audit-prose-math",
+        help="Audit scholarly prose tone (!, ALL-CAPS, hype) and mathematical labels/proofs.",
+    )
+    p_pm.add_argument("tex_path", type=Path, help="Path to .tex manuscript.")
+    p_pm.add_argument(
+        "--require-proofs",
+        action="store_true",
+        help="Fail if theorem/proposition/lemma/corollary count exceeds proof count.",
+    )
+    p_pm.add_argument(
+        "--strict-tone",
+        action="store_true",
+        help="Treat promotional/hype terms as hard errors instead of warnings.",
+    )
+    p_pm.add_argument("--output", type=str, default=None)
+
     p_sync = sub.add_parser(
         "check-sync",
-        help="Verify citation-key, bib-key, abstract, and metadata parity across two TeX editions.",
+        help="Verify citation-key, bib-key, abstract, math/proof, and metadata parity across two TeX editions.",
     )
     p_sync.add_argument("tex_a", type=Path)
     p_sync.add_argument("tex_b", type=Path)
@@ -1106,6 +1409,29 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(f"  WARN: {warn}", file=sys.stderr)
             return 0 if res["passed"] else 1
 
+        if args.command == "audit-prose-math":
+            res = audit_prose_and_math(
+                args.tex_path,
+                require_proofs=args.require_proofs,
+                strict_tone=args.strict_tone,
+            )
+            _write_optional_json(res, args.output)
+            status = "PASS" if res["passed"] else "FAIL"
+            print(
+                f"[{status}] {Path(res['tex_file']).name}: "
+                f"thms={res['theorem_like_total']}, proofs={res['proof_count']}, "
+                f"eq_labels={len(res['eq_labels'])}, "
+                f"exclamations={len(res['exclamations'])}, "
+                f"shouting={len(res['shouting_caps'])}, "
+                f"hype={len(res['hype_terms'])}, "
+                f"errors={res['error_count']}, warnings={res['warning_count']}"
+            )
+            for err in res["errors"]:
+                print(f"  ERROR: {err}", file=sys.stderr)
+            for warn in res["warnings"]:
+                print(f"  WARN: {warn}", file=sys.stderr)
+            return 0 if res["passed"] else 1
+
         if args.command == "check-sync":
             res = check_editions_sync(args.tex_a, args.tex_b)
             _write_optional_json(res, args.output)
@@ -1114,7 +1440,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 f"[{status}] Sync {Path(res['tex_a']).name} <-> {Path(res['tex_b']).name}: "
                 f"cited={res['cited_count_a']}/{res['cited_count_b']}, "
                 f"defined={res['defined_count_a']}/{res['defined_count_b']}, "
-                f"abs={res['abstract_words_a']}w/{res['abstract_words_b']}w"
+                f"abs={res['abstract_words_a']}w/{res['abstract_words_b']}w, "
+                f"eqs={res['eq_label_count_a']}/{res['eq_label_count_b']}, "
+                f"proofs={res['proof_count_a']}/{res['proof_count_b']}"
             )
             for mismatch in res["mismatches"]:
                 print(f"  MISMATCH: {mismatch}", file=sys.stderr)

@@ -36,9 +36,11 @@ Distills Annolid's end-to-end scientific publishing workflow into a fast, repeat
 .venv/bin/python scripts/paper_kit.py audit paper/<slug>/arxiv/main.tex \
   --max-abstract-words 200 --require-ascii --compile
 
-# 3. Audit citations (repo-techreport/Annolid-author/initial-only checks) & edition parity
+# 3. Audit citations, scholarly prose/math rigor & edition parity
 .venv/bin/python scripts/paper_kit.py audit-citations paper/<slug>/arxiv/references.bib \
   --output /tmp/citation_checklist.json
+.venv/bin/python scripts/paper_kit.py audit-prose-math paper/<slug>/arxiv/main.tex \
+  --require-proofs --strict-tone
 .venv/bin/python scripts/paper_kit.py check-sync \
   paper/<slug>/<slug>.tex paper/<slug>/arxiv/main.tex
 
@@ -57,7 +59,8 @@ Distills Annolid's end-to-end scientific publishing workflow into a fast, repeat
 | :--- | :--- | :--- |
 | `audit <tex_path>` | Checks Abstract word limit & 0 citations, BibTeX/bibitem completeness (0 missing, 0 uncited), non-ASCII bytes, `/Users/` path leaks, and optional clean `pdflatex` compile (0 warnings, 0 overfull `\hbox`). | `--max-abstract-words 200`, `--require-ascii`, `--compile`, `--output report.json` |
 | `audit-citations <bib_or_tex>` | Parses BibTeX entries, catches internal repo `@techreport`s, unverified Annolid co-authors (against `README.md`), multi-year ranges, and initial-only author lists; exports search queries for 100% external verification. | `--output checklist.json` |
-| `check-sync <tex_a> <tex_b>` | Verifies cited-key, defined-bib-key, Abstract length, and PDF `hyperref` metadata parity across 2-column journal and 1-column arXiv editions. | `--output sync.json` |
+| `audit-prose-math <tex_path>` | Audits scholarly tone (0 exclamation marks, 0 ALL-CAPS shouting, hype warnings) and mathematical hygiene (duplicate labels, undefined `\ref`/`\eqref`, unreferenced eq/theorem labels, and theorem-to-proof parity). | `--require-proofs`, `--strict-tone`, `--output report.json` |
+| `check-sync <tex_a> <tex_b>` | Verifies cited-key, defined-bib-key, Abstract length, equation-label, theorem/proof count, and PDF `hyperref` metadata parity across 2-column journal and 1-column arXiv editions. | `--output sync.json` |
 | `render-sheets <pdf_path>` | Renders PDF pages via `pdftoppm` into `2x2` PNG contact sheets (`sheet_01.png`, ...) for rapid visual inspection via `read_file`. | `--out-dir /tmp/...`, `--dpi 130`, `--cols 2`, `--rows 2` |
 | `init-arxiv <target_dir>` | Copies `templates/arxiv.sty`, generates `\pdfoutput=1` `main.tex`, `references.bib`, `Makefile`, `ARXIV_SUBMISSION.md`, and copies vector `*.pdf` figures only (never PNGs). | `--title`, `--subtitle`, `--author`, `--affiliation`, `--email`, `--figures-dir` |
 | `package-arxiv <arxiv_dir>` | Runs `pdflatex` + `bibtex` + `pdflatex` (x3), builds a `COPYFILE_DISABLE=1` `.tar.gz` containing ONLY `.tex/.sty/.bib/.bbl/figures/*.pdf`, and runs an isolated clean-room `pdflatex`-only AutoTeX simulation. | `--output <tar.gz>`, `--tex-file main.tex`, `--skip-cleanroom`, `--report-json` |
@@ -102,7 +105,20 @@ NEVER publish a bibliography drafted from parametric memory — LLMs frequently 
 1. Run `.venv/bin/python scripts/paper_kit.py audit-citations <references.bib> --output /tmp/citation_checklist.json` to catch internal repo `@techreport`s, unverified Annolid co-authors, multi-year placeholders, and initial-only author lists, and generate exact search queries.
 2. Verify **every single entry** (full author list including middle/tail authors, exact title, published venue vs. arXiv preprint, volume/issue/pages, year) via `search_web` (arXiv, PubMed/NIH, Nature, eLife, CVF, PMLR, OpenReview, Google Scholar) or the `citation-checker` skill.
 3. **Canonical Annolid citations**: always copy official Annolid BibTeX from repository `README.md` (`yang2024annolid` = Chen Yang & Thomas A. Cleland, `arXiv:2403.18690`; `yang2023automated` = Chen Yang, Jeremy Forest, Matthew Einhorn, Thomas A. Cleland, `arXiv:2312.07723`). Reference repository modules/notes (`paper/annolid_fastpose/`, `paper/parts_before_points/`, etc.) in prose or Code & Reproducibility rather than as standalone `@techreport` entries.
-4. Run `.venv/bin/python scripts/paper_kit.py check-sync <journal.tex> <arxiv/main.tex>` to confirm zero citation or metadata drift between editions.
+4. Run `.venv/bin/python scripts/paper_kit.py check-sync <journal.tex> <arxiv/main.tex>` to confirm zero citation, math/proof, or metadata drift between editions.
+
+### Phase 4C: Mathematical Rigor & Timeless Senior-Professor Prose Pass
+Before final compilation, elevate the manuscript from working draft to archival, decade-proof scholarship:
+1. **Formalize core derivations**: promote headline theoretical claims into `amsthm` environments (`theorem`, `proposition`, `lemma`, `corollary`, `definition`, `remark` — pre-configured in `.agents/skills/research-paper-studio/templates/arxiv.sty`), each paired with a concise, self-contained `proof`.
+2. **Separate identities from assumptions**: distinguish unconditional algebraic/chain-rule identities from structural hypotheses (e.g., Markov sufficiency $B \to \mathbf{P}^{\star} \to \hat{\mathbf{P}}$, lossless bijection, exchangeability, memoryless channel noise, or population vs. finite-sample $\mathcal{V}$-information). State empirical caveats (such as cluster/group temporal correlation under LOMO/LOVO splits) explicitly alongside the theorem.
+3. **Zero undefined symbols & exact cross-references**: define every symbol at first appearance; match subscripts identically across theorems, proofs, tables, and figures; cite equations and propositions via `\eqref{...}` and `\ref{...}` rather than hardcoded numbers.
+4. **Measured, understated scholarly cadence**: remove all exclamation marks (`!`), ALL-CAPS shouting emphasis (`BOTH`, `ZERO`, `STILL`, `AND`), and promotional hype (`groundbreaking`, `revolutionary`, `crushes`). Let exact effect sizes, CIs, negative results, and explicit boundaries carry the authority.
+5. **Run the automated gate on BOTH editions**:
+   ```bash
+   .venv/bin/python scripts/paper_kit.py audit-prose-math paper/<slug>/arxiv/main.tex --require-proofs --strict-tone
+   .venv/bin/python scripts/paper_kit.py audit-prose-math paper/<slug>/<slug>.tex --require-proofs --strict-tone
+   .venv/bin/python scripts/paper_kit.py check-sync paper/<slug>/<slug>.tex paper/<slug>/arxiv/main.tex
+   ```
 
 ### Phase 5: Clean-Room arXiv Packaging & Visual Proofing
 1. Run `scripts/paper_kit.py package-arxiv` — confirms `COPYFILE_DISABLE=1` tarball excludes `main.pdf`, `.png`, `.aux`, `.log`, `.md`, and `._*`, and passes an isolated `pdflatex`-only AutoTeX simulation with `0` warnings and `0` overfull lines.
