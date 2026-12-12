@@ -1292,3 +1292,246 @@ def test_gaussian_splat_bounds_active_lod_sorting_ply_hardening_and_manager_sync
     assert result["totalAfterUnregister"] == 0
     assert result["nanScalesFinite"] is True
     assert result["badElementRejected"] is True
+
+
+def test_planar_motion_brakes_before_reversing_and_tracks_a_curve_without_sliding():
+    result = run_javascript(
+        """
+        let state = {vx: 0, vz: 0, yaw: 0, yawRate: 0};
+        let peakAcceleration = 0, peakSideways = 0, peakYawAccel = 0;
+        const dt = 1/30;
+        function step(targetSpeed, targetYaw, turnRate = 0) {
+          const old = state;
+          state = stepPlanarMotion({...state, dt, targetSpeed, targetYaw, turnRate, mass: 0.03});
+          const {vx, vz, yaw, yawRate} = state;
+          peakAcceleration = Math.max(peakAcceleration, Math.hypot(vx-old.vx, vz-old.vz)/dt);
+          peakYawAccel = Math.max(peakYawAccel, Math.abs(yawRate-old.yawRate)/dt);
+          peakSideways = Math.max(peakSideways, Math.abs(vx*Math.cos(yaw)-vz*Math.sin(yaw)));
+          return vx*Math.sin(yaw) + vz*Math.cos(yaw);
+        }
+        let speed;
+        for (let i=0; i<120; i++) speed = step(5, 2*i*dt, 2);
+        const yaw = state.yaw;
+        const rate = state.yawRate;
+        const braking = step(-2, yaw);
+        let reverse;
+        for (let i=0; i<30; i++) reverse = step(-2, yaw);
+        for (let i=0; i<30; i++) step(0, yaw);
+        const zeroDt = stepPlanarMotion({vx: 1, vz: 2, yaw: 0.3, yawRate: 0.5, targetYaw: 1, targetSpeed: 3, mass: 0, dt: 0});
+        const badInputs = stepPlanarMotion({vx: NaN, vz: Infinity, yaw: 0, yawRate: 0, targetYaw: NaN, targetSpeed: NaN, mass: NaN, dt: 1/30});
+        const finiteGuard = Object.values(zeroDt).every(Number.isFinite) && Object.values(badInputs).every(Number.isFinite);
+        console.log(JSON.stringify({speed, rate, braking, reverse, peakSideways,
+          peakAcceleration, peakYawAccel, stopped: Math.hypot(state.vx, state.vz), finiteGuard}));
+        """
+    )
+    assert result["speed"] == pytest.approx(5, abs=0.05)
+    assert result["rate"] == pytest.approx(2, abs=0.05)
+    assert 0 < result["braking"] < result["speed"]
+    assert result["reverse"] == pytest.approx(-2, abs=0.05)
+    assert result["stopped"] < 1e-6
+    assert result["peakSideways"] < 0.05
+    assert result["peakAcceleration"] <= 32.001
+    assert result["peakYawAccel"] <= 30.001
+    assert result["finiteGuard"] is True
+
+
+def test_body_contact_conserves_momentum_and_leaves_separating_bodies_alone():
+    result = run_javascript(
+        """
+        const a = {mass: 0.025, velocity: {x: -4, y: 1}};
+        const b = {mass: 0.035, velocity: {x: 2, y: -1}};
+        const hit = {nx: 1, nz: 0, clearance: -0.30};
+        const {moveA, moveB, dvA, dvB} = computeBodyContactResponse(a, b, hit);
+        const separating = computeBodyContactResponse(b, a, hit);
+        console.log(JSON.stringify({moveA, moveB, dvA, dvB, separating}));
+        """
+    )
+    assert result["moveA"] + result["moveB"] == pytest.approx(0.30)
+    assert 25 * result["moveA"] == pytest.approx(35 * result["moveB"])
+    assert 25 * result["dvA"] == pytest.approx(35 * result["dvB"])
+    assert -4 + result["dvA"] == pytest.approx(2 - result["dvB"])
+    assert result["separating"]["dvA"] == result["separating"]["dvB"] == 0
+
+
+def test_syntactic_grooming_chain_progresses_with_3d_elliptical_loops_and_facial_coupling():
+    result = run_javascript(
+        """
+        const duration = 2.6;
+        const stages = [];
+        let maxJump = 0;
+        let prevL = null;
+        const overheadLoop = [];
+        let maxCheekLead = 0;
+        let cheekCoupledYawSign = 0;
+        let cheekCoupledRollSign = 0;
+        let maxOverheadPitch = 0;
+        let maxLickPitch = 0;
+        let maxEarFold = 0;
+        let maxEyeSquint = 0;
+        let minWhiskerSweep = Infinity;
+        let maxWhiskerSweep = -Infinity;
+
+        for (let i = 0; i <= 260; i++) {
+          const t = i * 0.01;
+          const m = evaluateGroomingKinematics('face-wash', t, { side: 1, duration });
+          if (stages[stages.length - 1] !== m.stage) stages.push(m.stage);
+          if (prevL) {
+            const jump = Math.hypot(
+              m.leftTarget.x - prevL.x,
+              m.leftTarget.y - prevL.y,
+              m.leftTarget.z - prevL.z
+            );
+            maxJump = Math.max(maxJump, jump);
+          }
+          prevL = m.leftTarget;
+          if (m.stage === 'elliptical-lick') {
+            maxLickPitch = Math.max(maxLickPitch, m.headPitch);
+          }
+          if (m.stage === 'unilateral-cheek') {
+            if (Math.abs(m.pawLead) > maxCheekLead) {
+              maxCheekLead = Math.abs(m.pawLead);
+              // Head counter-yaws and rolls cheek gently into the higher wiping paw.
+              cheekCoupledYawSign = Math.sign(m.pawLead * m.headYaw);
+              cheekCoupledRollSign = Math.sign(m.pawLead * m.headRoll);
+            }
+          }
+          if (m.stage === 'bilateral-overhead') {
+            maxOverheadPitch = Math.max(maxOverheadPitch, m.headPitch);
+            maxEarFold = Math.max(maxEarFold, m.earFoldL, m.earFoldR);
+            maxEyeSquint = Math.max(maxEyeSquint, m.eyeSquintL, m.eyeSquintR);
+            overheadLoop.push(m.leftTarget);
+          }
+          minWhiskerSweep = Math.min(minWhiskerSweep, m.whiskerSweepL);
+          maxWhiskerSweep = Math.max(maxWhiskerSweep, m.whiskerSweepL);
+        }
+
+        // Measure 2D signed shoelace area in (x, y) over one overhead sweep cycle
+        // to prove genuine elliptical D-loop trajectories instead of a 1D straight line.
+        let loopArea = 0;
+        const cycleSamples = Math.min(overheadLoop.length - 1, 45);
+        for (let i = 0; i < cycleSamples; i++) {
+          const a = overheadLoop[i], b = overheadLoop[i + 1];
+          loopArea += (a.x * b.y - b.x * a.y) * 0.5;
+        }
+
+        // Multi-cycle wrap continuity across t = duration (2.59s -> 2.61s)
+        const beforeWrap = evaluateGroomingKinematics('face-wash', duration - 0.005, { side: 1, duration });
+        const afterWrap = evaluateGroomingKinematics('face-wash', duration + 0.005, { side: 1, duration });
+        const wrapJump = Math.hypot(
+          afterWrap.leftTarget.x - beforeWrap.leftTarget.x,
+          afterWrap.leftTarget.y - beforeWrap.leftTarget.y,
+          afterWrap.leftTarget.z - beforeWrap.leftTarget.z
+        );
+
+        // Flank grooming: rapid nibbling + cephalocaudal sweep + inner whisker fold + non-saturating yaw
+        let minSweep = Infinity, maxSweep = -Infinity;
+        let minJaw = Infinity, maxJaw = -Infinity;
+        let maxFlankHeadYaw = 0;
+        let innerWhiskerFolded = true;
+        for (let i = 0; i <= 240; i++) {
+          const f = evaluateGroomingKinematics('flank-groom', i * 0.01, { side: 1 });
+          minSweep = Math.min(minSweep, f.flankSweep);
+          maxSweep = Math.max(maxSweep, f.flankSweep);
+          minJaw = Math.min(minJaw, f.jawLick);
+          maxJaw = Math.max(maxJaw, f.jawLick);
+          maxFlankHeadYaw = Math.max(maxFlankHeadYaw, Math.abs(f.headYaw));
+          if (!(f.whiskerSweepL < -0.10 && f.whiskerSweepR > 0)) innerWhiskerFolded = false;
+        }
+
+        console.log(JSON.stringify({
+          stages,
+          maxJump,
+          wrapJump,
+          overheadLoopArea: Math.abs(loopArea),
+          maxCheekLead,
+          cheekCoupledYawSign,
+          cheekCoupledRollSign,
+          overheadDucksDeeperThanLick: maxOverheadPitch > maxLickPitch + 0.08,
+          maxEarFold,
+          maxEyeSquint,
+          whiskerSpan: maxWhiskerSweep - minWhiskerSweep,
+          flankSweepSpan: maxSweep - minSweep,
+          flankJawSpan: maxJaw - minJaw,
+          maxFlankHeadYaw,
+          innerWhiskerFolded,
+        }));
+        """
+    )
+    assert result["stages"][:4] == [
+        "elliptical-lick",
+        "unilateral-cheek",
+        "bilateral-overhead",
+        "muzzle-finish",
+    ]
+    assert result["maxJump"] < 0.14
+    assert result["wrapJump"] < 0.08
+    assert result["overheadLoopArea"] > 0.015
+    assert result["maxCheekLead"] > 0.30
+    assert result["cheekCoupledYawSign"] == -1
+    assert result["cheekCoupledRollSign"] == -1
+    assert result["overheadDucksDeeperThanLick"] is True
+    assert result["maxEarFold"] > 0.45
+    assert result["maxEyeSquint"] > 0.65
+    assert result["whiskerSpan"] > 0.14
+    assert result["flankSweepSpan"] > 0.90
+    assert result["flankJawSpan"] > 0.70
+    assert result["maxFlankHeadYaw"] < 1.12
+    assert result["innerWhiskerFolded"] is True
+
+
+def test_head_orientation_integrator_and_saccadic_scanner_are_smooth_bounded_and_deterministic():
+    result = run_javascript(
+        """
+        const originalRandom = Math.random;
+        let state = { pitch: 0, yaw: 0, roll: 0, pitchV: 0, yawV: 0, rollV: 0 };
+        let maxYawStep = 0;
+        let maxPitchStep = 0;
+        const dt = 1 / 30;
+        for (let i = 0; i < 45; i++) {
+          const prev = state;
+          state = stepHeadOrientation(state, { pitch: 0.75, yaw: 1.15, roll: -0.25 }, dt);
+          maxYawStep = Math.max(maxYawStep, Math.abs(state.yaw - prev.yaw) / dt);
+          maxPitchStep = Math.max(maxPitchStep, Math.abs(state.pitch - prev.pitch) / dt);
+        }
+        const clamped = stepHeadOrientation(state, { pitch: 9.0, yaw: -9.0, roll: 9.0 }, 0);
+
+        const scanA = createHeadScanState(42.5);
+        const scanB = createHeadScanState(42.5);
+        const yawsA = [];
+        const yawsB = [];
+        for (let i = 0; i < 120; i++) {
+          stepHeadScanState(scanA, dt, { mode: 'pause-sniff' });
+          stepHeadScanState(scanB, dt, { mode: 'pause-sniff' });
+          yawsA.push(+scanA.targetYaw.toFixed(6));
+          yawsB.push(+scanB.targetYaw.toFixed(6));
+        }
+        const uniqueGlances = new Set(yawsA).size;
+        const stretchScan = createHeadScanState(7.3);
+        for (let i = 0; i < 40; i++) {
+          stepHeadScanState(stretchScan, dt, { mode: 'stretch-attend' });
+        }
+
+        console.log(JSON.stringify({
+          convergedPitch: state.pitch,
+          convergedYaw: state.yaw,
+          convergedRoll: state.roll,
+          maxYawStep,
+          maxPitchStep,
+          clamped: [clamped.pitch, clamped.yaw, clamped.roll],
+          repeatable: JSON.stringify(yawsA) === JSON.stringify(yawsB),
+          uniqueGlances,
+          stretchPitchLow: stretchScan.targetPitch < 0.05,
+          globalRandomUntouched: originalRandom === Math.random,
+        }));
+        """
+    )
+    assert result["convergedPitch"] == pytest.approx(0.75, abs=0.015)
+    assert result["convergedYaw"] == pytest.approx(1.15, abs=0.015)
+    assert result["convergedRoll"] == pytest.approx(-0.25, abs=0.015)
+    assert result["maxYawStep"] <= 8.51
+    assert result["maxPitchStep"] <= 7.21
+    assert result["clamped"] == [1.15, -1.55, 0.45]
+    assert result["repeatable"] is True
+    assert result["uniqueGlances"] >= 4
+    assert result["stretchPitchLow"] is True
+    assert result["globalRandomUntouched"] is True

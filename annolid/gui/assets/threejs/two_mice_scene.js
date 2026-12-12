@@ -12,9 +12,15 @@ import {
   createSeededRandom,
   FixedStepClock,
   wallNormalForce,
+  stepPlanarMotion,
+  computeBodyContactResponse,
   STANCE_CONTACT_LIMITS,
   evaluateSpinePoint,
   computeOrientedWallMargin,
+  evaluateGroomingKinematics,
+  stepHeadOrientation,
+  createHeadScanState,
+  stepHeadScanState,
 } from './two_mice_simulation.js';
 import {
   MOUSE_JOINT_SPEC,
@@ -357,17 +363,68 @@ function getMouseCollisionDiscs(mouse) {
   const bodyScale = THREE.MathUtils.clamp(mouse.guiParams.bodyLength ?? 1.0, 0.65, 1.6);
   const snoutScale = THREE.MathUtils.clamp(mouse.guiParams.snoutLength ?? 1.0, 0.65, 1.6);
   const widthScale = THREE.MathUtils.clamp(mouse.guiParams.chonkiness ?? 1.0, 0.65, 1.6);
+  const spineFlex = mouse.effectiveSpineFlex || mouse.spineFlex;
+  // Project collision spheres through the rig's actual pitch and elevation so
+  // rearing and seated face-wash postures match their true 3D torso/head volume.
+  const rigPitch = mouse.rig ? mouse.rig.rotation.x : 0;
+  const cosPitch = Math.cos(rigPitch);
+  const sinPitch = Math.sin(rigPitch);
+  const baseRigY = mouse.bodyDyn?.y ?? 1.16;
+  const rearPitch = mouse.rearing?.mode !== 'none' ? Math.max(0, mouse.rearing?.angle || 0) : 0;
+  const rigY = mouse.rig
+    ? Math.max(mouse.rig.position.y, baseRigY + Math.sin(rearPitch) * 0.40 * bodyScale)
+    : baseRigY;
+  const rigZ = mouse.rig ? mouse.rig.position.z : 0;
+  const headPivotZ = PROP.bodyLength * 0.73;
   return MOUSE_COLLISION_DISC_LAYOUT.map(({ offset, radius }) => {
     const headExtension = offset > 2.4 ? (snoutScale - 1.0) * 0.55 : 0.0;
-    const sp = evaluateSpinePoint(0, 0, offset, mouse.spineFlex, PROP.bodyLength);
-    const forwardDist = sp.z * bodyScale + headExtension;
-    const lateralDist = sp.x * widthScale;
+    let sp;
+    let rawForward;
+    let rigidLateral = 0;
+    if (offset > headPivotZ) {
+      // Flexible torso stretches up to the atlanto-occipital joint; the skull ahead is rigid.
+      sp = evaluateSpinePoint(0, 0, headPivotZ, spineFlex, PROP.bodyLength);
+      const rigidLead = (offset - headPivotZ) * bodyScale + headExtension;
+      rawForward = sp.z * bodyScale + Math.cos(sp.yaw) * rigidLead;
+      rigidLateral = Math.sin(sp.yaw) * rigidLead;
+    } else {
+      sp = evaluateSpinePoint(0, 0, offset, spineFlex, PROP.bodyLength);
+      rawForward = sp.z * bodyScale + headExtension;
+    }
+    const spineLocalY = sp.y * widthScale;
+    const forwardDist = rigZ + spineLocalY * sinPitch + rawForward * cosPitch;
+    const worldY = rigY + spineLocalY * cosPitch - rawForward * sinPitch;
+    const lateralDist = sp.x * widthScale + rigidLateral;
     return {
       x: mouse.mesh.position.x + heading.x * forwardDist + leftAxisX * lateralDist,
+      y: worldY,
       z: mouse.mesh.position.z + heading.y * forwardDist + leftAxisZ * lateralDist,
-      radius: radius * widthScale * sp.girthScale,
+      radius: radius * widthScale * (offset > headPivotZ ? 1.0 : sp.girthScale),
     };
   });
+}
+
+function getMouseTailObstacleDiscs(mouse) {
+  // Tails travel near the arena floor; smoothly shrink spheres elevated well above
+  // quadrupedal body height (e.g. a rearing head/chest) so floor tails do not deflect
+  // around elevated limbs while smoothly expanding back as the mouse settles.
+  const discs = getMouseCollisionDiscs(mouse);
+  const filtered = [];
+  for (const disc of discs) {
+    const excessLift = Math.max(0, (disc.y ?? 1.16) - 1.25);
+    if (excessLift <= 0) {
+      filtered.push(disc);
+      continue;
+    }
+    const radiusSq = disc.radius * disc.radius - excessLift * excessLift;
+    if (radiusSq > 0.08 * 0.08) {
+      filtered.push({
+        ...disc,
+        radius: Math.sqrt(radiusSq),
+      });
+    }
+  }
+  return filtered;
 }
 
 function findMouseBodyContact(mouseA, mouseB) {
@@ -377,22 +434,25 @@ function findMouseBodyContact(mouseA, mouseB) {
   for (const discA of discsA) {
     for (const discB of discsB) {
       let dx = discA.x - discB.x;
+      const dy = (discA.y ?? 1.16) - (discB.y ?? 1.16);
       let dz = discA.z - discB.z;
-      let distSq = dx * dx + dz * dz;
-      if (distSq < 1e-8) {
+      const horizSq = dx * dx + dz * dz;
+      const distance = Math.sqrt(horizSq + dy * dy);
+      let normalSq = horizSq;
+      if (normalSq < 1e-8) {
         dx = mouseA.mesh.position.x - mouseB.mesh.position.x;
         dz = mouseA.mesh.position.z - mouseB.mesh.position.z;
-        distSq = dx * dx + dz * dz;
+        normalSq = dx * dx + dz * dz;
       }
-      if (distSq < 1e-8) {
+      if (normalSq < 1e-8) {
         dx = -mouseA.heading.y;
         dz = mouseA.heading.x;
-        distSq = 1.0;
+        normalSq = 1.0;
       }
-      const dist = Math.sqrt(distSq);
-      const clearance = dist - discA.radius - discB.radius;
+      const clearance = distance - discA.radius - discB.radius;
       if (clearance < best.clearance) {
-        best = { clearance, nx: dx / dist, nz: dz / dist };
+        const normalLength = Math.sqrt(normalSq);
+        best = { clearance, nx: dx / normalLength, nz: dz / normalLength };
       }
     }
   }
@@ -405,63 +465,31 @@ function resolveMouseBodyOverlap(mouseA, mouseB) {
     const contact = findMouseBodyContact(mouseA, mouseB);
     if (contact.clearance >= -0.001) break;
     touched = true;
-    const overlap = -contact.clearance;
-    const correction = Math.min((overlap + 0.004) * 0.50, 0.42);
-    mouseA.mesh.position.x += contact.nx * correction;
-    mouseA.mesh.position.z += contact.nz * correction;
-    mouseB.mesh.position.x -= contact.nx * correction;
-    mouseB.mesh.position.z -= contact.nz * correction;
-
-    const relativeNormalSpeed = (
-      (mouseA.velocity.x - mouseB.velocity.x) * contact.nx
-      + (mouseA.velocity.y - mouseB.velocity.y) * contact.nz
-    );
-    if (relativeNormalSpeed < 0) {
-      const impulse = Math.min(-relativeNormalSpeed * 0.58, 1.8);
-      mouseA.velocity.x += contact.nx * impulse;
-      mouseA.velocity.y += contact.nz * impulse;
-      mouseB.velocity.x -= contact.nx * impulse;
-      mouseB.velocity.y -= contact.nz * impulse;
-    }
+    const { nx, nz } = contact;
+    const { moveA, moveB, dvA, dvB } = computeBodyContactResponse(mouseA, mouseB, contact);
+    mouseA.mesh.position.x += nx * moveA;
+    mouseA.mesh.position.z += nz * moveA;
+    mouseB.mesh.position.x -= nx * moveB;
+    mouseB.mesh.position.z -= nz * moveB;
+    mouseA.velocity.x += nx * dvA;
+    mouseA.velocity.y += nz * dvA;
+    mouseB.velocity.x -= nx * dvB;
+    mouseB.velocity.y -= nz * dvB;
   }
-  return { touched, contact: findMouseBodyContact(mouseA, mouseB) };
+  return touched;
 }
 
 function resolveAllMouseBodyOverlaps(subjects) {
-  for (let pass = 0; pass < 3; pass++) {
+  // Alternate contact and boundary projections when a mouse is up against a wall.
+  for (let pass = 0; pass < 9; pass++) {
     let corrected = false;
     for (let i = 0; i < subjects.length; i++) {
       for (let j = i + 1; j < subjects.length; j++) {
-        corrected = resolveMouseBodyOverlap(subjects[i], subjects[j]).touched || corrected;
-      }
-    }
-    if (corrected && !activeArena.legacyRect) {
-      for (const mouse of subjects) {
-        const chonk = mouse.guiParams.chonkiness || 1.0;
-        const bodyLen = mouse.guiParams.bodyLength || 1.0;
-        const snoutLen = mouse.guiParams.snoutLength || 1.0;
-        const uprightRed = mouse.rearing.mode === 'wall-supported' ? mouse.rearAmount * 1.45 : 0;
-        const clamped = resolveArenaPosition(
-          activeArena,
-          mouse.mesh.position.x,
-          mouse.mesh.position.z,
-          mouse.velocity.x,
-          mouse.velocity.y,
-          mouse.heading.x,
-          mouse.heading.y,
-          bodyLen,
-          snoutLen,
-          chonk,
-          mouse.spineFlex.stretch,
-          uprightRed,
-          mouse.guiParams.maxSpeed,
-          mouse.wallFollowDir
-        );
-        mouse.mesh.position.x = clamped.x;
-        mouse.mesh.position.z = clamped.z;
+        corrected = resolveMouseBodyOverlap(subjects[i], subjects[j]) || corrected;
       }
     }
     if (!corrected) break;
+    for (const mouse of subjects) mouse.constrainToArena();
   }
 }
 
@@ -878,6 +906,35 @@ function resolveAllMouseContacts(subjects, dt = 0.016) {
   for (const mouse of subjects) mouse.updateTrackingGeometry();
 }
 
+const IDLE_GROOMING_MOTION = Object.freeze({
+  stage: 'idle',
+  stageWeights: Object.freeze({ lick: 0, cheek: 0, overhead: 0, finish: 0, flank: 0 }),
+  leftWashStroke: 0,
+  rightWashStroke: 0,
+  washStroke: 0,
+  pawLead: 0,
+  pawLick: 0,
+  jawLick: 0,
+  flankLick: 0,
+  flankPulse: 0,
+  flankSweep: 0,
+  spineBendDelta: 0,
+  headPitch: 0,
+  headYaw: 0,
+  headRoll: 0,
+  headOffsetX: 0,
+  headOffsetY: 0,
+  headOffsetZ: 0,
+  earFoldL: 0,
+  earFoldR: 0,
+  eyeSquintL: 0,
+  eyeSquintR: 0,
+  whiskerSweepL: 0,
+  whiskerSweepR: 0,
+  leftTarget: Object.freeze({ x: 0.15, y: -0.25, z: 0.58 }),
+  rightTarget: Object.freeze({ x: -0.15, y: -0.25, z: 0.58 }),
+});
+
 // ═══════════════════════════════════════════════════════════════
 // 10. EXPERT MOUSE CLASS (with new anatomy)
 // ═══════════════════════════════════════════════════════════════
@@ -890,11 +947,10 @@ class ExpertMouse {
 
     // Physics state
     this.velocity = new THREE.Vector2(0, 0);
-    this.force = new THREE.Vector2(0, 0);
+    this.steering = new THREE.Vector2(0, 0);
     this.heading = new THREE.Vector2(0, 1);
     this.mass = 0.025 + random() * 0.010;
     this.maxSpeed = params.maxSpeed * (0.90 + random() * 0.18);
-    this.drag = 2.5;
     this.wanderAngle = random() * Math.PI * 2;
     this.wanderRate = 0.8 + random() * 0.6;
     this.wanderStrength = 2.5 + random() * 1.5;
@@ -902,8 +958,6 @@ class ExpertMouse {
     this.speedMult = 0.8 + random() * 0.5;
     this.dir = random() > 0.5 ? 1 : -1;
     this.wallFollowDir = random() > 0.5 ? 1 : -1;
-    this.lastPos = new THREE.Vector2(0, 0);
-    this.stuckTimer = 0;
     this.lowSpeedTimer = 0;
     this.tailSegLen = 0.168;
     this.rearAmount = 0;
@@ -998,6 +1052,13 @@ class ExpertMouse {
       targetWorld: new THREE.Vector2(0, 0),
     };
     this.earPinAmount = 0;
+    this.earPrickAmount = 0;
+    this.headDyn = { pitch: 0, yaw: 0, roll: 0, pitchV: 0, yawV: 0, rollV: 0 };
+    this.headOffsetDyn = { x: 0, y: 0, z: 0 };
+    this.headDynInitialized = false;
+    this.headScan = createHeadScanState(this.timeOffset + 13.7);
+    this.breathPhase = (this.timeOffset * 1.7) % (Math.PI * 2);
+    this.currentBreathFreq = 12.0;
     this.yawErr = 0;
     this.behaviorTimer = 0.8 + random() * 2.4;
     this.pauseTimer = random() * 0.9;
@@ -1850,6 +1911,14 @@ class ExpertMouse {
     this.flyBrainEnabled = false;
     this.flyBrainBehaviorCooldown = 0;
     this.jointBindings = this.createJointBindings();
+    for (const foot of this.footPlants) {
+      foot.flexLimits = foot.joints.map(joint => {
+        const index = this.jointBindings.findIndex(binding =>
+          binding.target === joint.rotation && binding.axis === 'x'
+        );
+        return MOUSE_JOINT_SPEC[index].range;
+      });
+    }
     this.contactFrame = {
       limbStance: { LF: true, RF: true, LH: true, RH: true },
       isMoving: false,
@@ -2209,7 +2278,6 @@ class ExpertMouse {
     // A command replaces spontaneous pauses but lets active postures finish.
     this.pauseTimer = 0;
     this.lowSpeedTimer = 0;
-    this.stuckTimer = 0;
     return this.describeMotorCommand();
   }
 
@@ -2272,6 +2340,9 @@ class ExpertMouse {
         rearingPhase: this.rearing.phase,
         grooming: this.grooming.mode,
         groomingPhase: this.grooming.phase,
+        groomingStage: this.grooming.mode !== 'none'
+          ? (this.lastGroomingMotion?.stage || 'idle')
+          : 'idle',
       },
       command: this.describeMotorCommand(),
     };
@@ -2383,15 +2454,22 @@ class ExpertMouse {
   }
 
   applySpinalRigTransforms(chonk, bodyLenScale) {
-    const poseDamp = Math.max(
-      0.0,
-      (1.0 - (this.groomAmount || 0) * 0.94) * (1.0 - (this.rearAmount || 0) * 0.92)
+    const rearDamp = Math.max(0.0, 1.0 - (this.rearAmount || 0) * 0.92);
+    const groomNorm = THREE.MathUtils.clamp(
+      (this.groomAmount || 0) / Math.max(this.grooming?.peakAmount || 1.0, 0.01),
+      0,
+      1
     );
+    const isFaceWash = this.grooming?.mode === 'face-wash';
+    // Keep genuine spinal C-curl, kyphotic arch, and compact bunching during flank grooming
+    // and subtle sitting arch/bunching during face-wash, while damping locomotor waves.
+    const bendDamp = rearDamp * (isFaceWash ? (1.0 - groomNorm * 0.84) : 1.0);
+    const sCurveDamp = rearDamp * (1.0 - groomNorm * 0.94);
     const flex = {
-      bend: this.spineFlex.bend * poseDamp,
-      sCurve: this.spineFlex.sCurve * poseDamp,
-      arch: this.spineFlex.arch * poseDamp,
-      stretch: this.spineFlex.stretch * poseDamp,
+      bend: this.spineFlex.bend * bendDamp,
+      sCurve: this.spineFlex.sCurve * sCurveDamp,
+      arch: this.spineFlex.arch * rearDamp,
+      stretch: this.spineFlex.stretch * rearDamp,
     };
     this.effectiveSpineFlex = flex;
     const uniformsPayload = {
@@ -2567,25 +2645,22 @@ class ExpertMouse {
   }
 
   getGroomingMotion() {
-    const washCycle = this.grooming.elapsed * 8.6;
-    const leftWashStroke = 0.5 + 0.5 * Math.sin(washCycle);
-    const rightWashStroke = 0.5 + 0.5 * Math.sin(washCycle + 0.72);
-    const washStroke = (leftWashStroke + rightWashStroke) * 0.5;
-    const pawLead = leftWashStroke - rightWashStroke;
-    const pawLick = Math.pow(
-      Math.max(0, 1.0 - Math.max(leftWashStroke, rightWashStroke)),
-      1.35
-    );
-    const flankLick = 0.5 + 0.5 * Math.sin(this.grooming.elapsed * 7.4);
-    return {
-      leftWashStroke,
-      rightWashStroke,
-      washStroke,
-      pawLead,
-      pawLick,
-      flankLick,
-      flankPulse: flankLick * 2.0 - 1.0,
-    };
+    if (this.grooming.mode === 'none' && (this.groomAmount || 0) <= 0) {
+      this.lastGroomingMotion = IDLE_GROOMING_MOTION;
+      return IDLE_GROOMING_MOTION;
+    }
+    const mode = this.grooming.mode === 'flank-groom' ? 'flank-groom' : 'face-wash';
+    const rawDuration = this.grooming.activeDuration;
+    const cycleDuration = Number.isFinite(rawDuration) && rawDuration > 0 && rawDuration <= 4.0
+      ? rawDuration
+      : 2.6;
+    const motion = evaluateGroomingKinematics(mode, this.grooming.elapsed, {
+      side: this.grooming.side || 1,
+      duration: cycleDuration,
+      phaseOffset: (this.timeOffset * 0.019) % (Math.PI * 2),
+    });
+    this.lastGroomingMotion = motion;
+    return motion;
   }
 
   solveIkConstraint(
@@ -2689,8 +2764,8 @@ class ExpertMouse {
     if (this.grooming.mode === 'face-wash' && groomAmount > 0.08) {
       const motion = this.getGroomingMotion();
       const targets = [
-        { plant: this.footPlants[2], stroke: motion.leftWashStroke, side: 1 },
-        { plant: this.footPlants[3], stroke: motion.rightWashStroke, side: -1 },
+        { plant: this.footPlants[2], targetLocal: motion.leftTarget, stroke: motion.leftWashStroke, side: 1 },
+        { plant: this.footPlants[3], targetLocal: motion.rightTarget, stroke: motion.rightWashStroke, side: -1 },
       ];
       const desiredTarget = new THREE.Vector3();
       const constrainedTarget = new THREE.Vector3();
@@ -2698,17 +2773,13 @@ class ExpertMouse {
       const shoulderPosition = new THREE.Vector3();
       const constraintAmount = THREE.MathUtils.smoothstep(
         groomAmount,
-        0.35,
-        0.95
+        0.30,
+        0.92
       );
       this.mesh.updateMatrixWorld(true);
-      for (const { plant, stroke, side } of targets) {
+      for (const { plant, targetLocal, stroke } of targets) {
         const contact = plant.paw._groomingContact;
-        desiredTarget.set(
-          side * THREE.MathUtils.lerp(0.15, 0.29, stroke),
-          THREE.MathUtils.lerp(-0.27, 0.07, stroke) - motion.pawLick * 0.035,
-          THREE.MathUtils.lerp(0.48, 0.44, stroke) + motion.pawLick * 0.025
-        );
+        desiredTarget.set(targetLocal.x, targetLocal.y, targetLocal.z);
         plant.constraintTargetLocal.copy(desiredTarget);
         this.head.localToWorld(desiredTarget);
         contact.updateWorldMatrix(true, false);
@@ -2725,20 +2796,18 @@ class ExpertMouse {
           this.groomingReachDeficit,
           shoulderPosition.distanceTo(desiredTarget) - plant.maximumReach * 0.97
         );
-        const elbowPole = THREE.MathUtils.lerp(
-          plant.joints[1].rotation.x,
-          -1.0,
-          constraintAmount
-        );
+        // Anatomical elbow flex envelope: deeper tuck on high crown/ear sweeps, softer open on muzzle licks.
+        const elbowMin = THREE.MathUtils.lerp(plant.joints[1].rotation.x - 0.35, -1.58, constraintAmount);
+        const elbowMax = THREE.MathUtils.lerp(plant.joints[1].rotation.x + 0.25, -0.52 - stroke * 0.12, constraintAmount);
         this.solveIkConstraint(plant, contact, constrainedTarget, {
-          iterations: 14,
-          jointXOffsets: [0.72, 0.78, 0.92],
+          iterations: 20,
+          jointXOffsets: [0.85, 0.92, 1.15],
           jointXLimits: [
-            [-0.20, 1.10],
-            [elbowPole, elbowPole],
-            [-1.65, -0.20],
+            [-0.25, 1.08],
+            [Math.min(elbowMin, elbowMax), Math.max(elbowMin, elbowMax)],
+            [-1.80, 0.10],
           ],
-          rootZOffset: 0.42,
+          rootZOffset: 0.72,
         });
         contact.updateWorldMatrix(true, false);
         contact.getWorldPosition(currentContact);
@@ -2905,8 +2974,37 @@ class ExpertMouse {
     }
   }
 
+  // During swing or after a released stance there is no horizontal anchor.
+  // Lift the sole by flexing the leg within its joint limits. The vertical
+  // Jacobian of a hinge is the y component of axis × (sole - joint).
+  clearPawFloor(foot, height, scratch) {
+    const { effectorWorld, jointWorld, axisWorld, slopes } = scratch;
+    for (let pass = 0; pass < 4; pass++) {
+      foot.contact.getWorldPosition(effectorWorld);
+      const rise = height - effectorWorld.y;
+      if (rise <= 0.001) break;
+      let normSq = 0.001;
+      for (let i = 0; i < foot.joints.length; i++) {
+        const joint = foot.joints[i];
+        const [lo, hi] = foot.flexLimits[i];
+        jointWorld.setFromMatrixPosition(joint.matrixWorld);
+        axisWorld.set(1, 0, 0).transformDirection(joint.matrixWorld);
+        const slope = axisWorld.z * (effectorWorld.x - jointWorld.x)
+          - axisWorld.x * (effectorWorld.z - jointWorld.z);
+        slopes[i] = (slope < 0 ? joint.rotation.x > lo : joint.rotation.x < hi) ? slope : 0;
+        normSq += slopes[i] * slopes[i];
+      }
+      for (let i = 0; i < foot.joints.length; i++) {
+        const joint = foot.joints[i];
+        const [lo, hi] = foot.flexLimits[i];
+        joint.rotation.x = THREE.MathUtils.clamp(joint.rotation.x + rise * slopes[i] / normSq, lo, hi);
+      }
+    }
+  }
+
   solveFootPlantConstraints(dt = 0.016) {
     const scratch = {
+      slopes: [0, 0, 0],
       jointWorld: new THREE.Vector3(),
       effectorWorld: new THREE.Vector3(),
       toEffector: new THREE.Vector3(),
@@ -2941,6 +3039,11 @@ class ExpertMouse {
         postureHold || this.contactFrame.limbStance[foot.limb] !== false
       );
       if (!inStance) {
+        if (mayTouchGround) {
+          const cpg = this.motor.cpg;
+          const lift = cpg.limbState(cpg.limbIndex(foot.limb)).lift;
+          this.clearPawFloor(foot, 0.055 + 0.17 * lift, scratch);
+        }
         foot.planted = false;
         foot.exhausted = false;
         foot.slip = 0;
@@ -2959,14 +3062,17 @@ class ExpertMouse {
         const mayRecoverAtRest = !this.contactFrame.isMoving
           && this.contactFrame.rear < 0.08
           && this.contactFrame.groom < 0.08;
-        if (!mayReplantDuringBodyPose && !mayRecoverAtRest) continue;
+        if (!mayReplantDuringBodyPose && !mayRecoverAtRest) {
+          this.clearPawFloor(foot, 0.055, scratch);
+          continue;
+        }
         foot.exhausted = false;
         foot.planted = false;
       }
 
-      foot.contact.updateWorldMatrix(true, false);
-      foot.contact.getWorldPosition(scratch.effectorWorld);
       const justPlanted = !foot.planted;
+      if (justPlanted && !postureHold) this.clearPawFloor(foot, 0.055, scratch);
+      foot.contact.getWorldPosition(scratch.effectorWorld);
       if (justPlanted) {
         foot.anchor.copy(scratch.effectorWorld);
         foot.anchor.y = 0.055;
@@ -3004,6 +3110,7 @@ class ExpertMouse {
         foot.slip = 0;
         foot.groundError = 0;
         foot.rejectionReason = 'reach';
+        if (!postureHold) this.clearPawFloor(foot, 0.055, scratch);
         continue;
       }
 
@@ -3082,7 +3189,7 @@ class ExpertMouse {
         if (iteration >= 5 && scratch.effectorWorld.distanceToSquared(foot.anchor) < 0.000025) break;
       }
 
-      foot.contact.updateWorldMatrix(true, false);
+      if (!postureHold) this.clearPawFloor(foot, 0.045, scratch);
       foot.contact.getWorldPosition(scratch.effectorWorld);
       if (justPlanted) {
         foot.anchor.x = scratch.effectorWorld.x;
@@ -3123,6 +3230,7 @@ class ExpertMouse {
         foot.slip = 0;
         foot.groundError = 0;
         foot.rejectionReason = 'contact';
+        if (!postureHold) this.clearPawFloor(foot, 0.055, scratch);
         continue;
       }
       foot.rejectionReason = 'none';
@@ -3147,9 +3255,9 @@ class ExpertMouse {
     );
     const wallSupported = this.rearing.mode === 'wall-supported';
     const faceWash = this.grooming.mode === 'face-wash';
-    const washPulse = faceWash && groomNorm > 0.05
-      ? (this.getGroomingMotion().washStroke || 0)
-      : 0;
+    const groomMotion = faceWash && groomNorm > 0.05
+      ? (this.lastGroomingMotion || this.getGroomingMotion())
+      : null;
 
     for (const foot of this.footPlants) {
       const toes = foot.paw?._toes;
@@ -3170,9 +3278,14 @@ class ExpertMouse {
           splayDelta = -0.06 * rearNorm;
         }
       } else if (foot.isFore && faceWash && groomNorm > 0.05) {
-        // Face-wash grooming: gently cup digits toward muzzle/cheeks.
-        flexDelta = (0.34 + washPulse * 0.10) * groomNorm;
-        splayDelta = -0.05 * groomNorm;
+        // Face-wash grooming: cup each forepaw's digits tightly on its wiping stroke
+        // and relax slightly while licking the palmar pad at the mouth.
+        const pawStroke = foot.side > 0
+          ? (groomMotion?.leftWashStroke || 0)
+          : (groomMotion?.rightWashStroke || 0);
+        const lickRelax = (groomMotion?.pawLick || 0) * 0.08;
+        flexDelta = (0.32 + pawStroke * 0.16 - lickRelax) * groomNorm;
+        splayDelta = (-0.055 + lickRelax * 0.4) * groomNorm;
       } else if (!foot.isFore && (rearNorm > 0.05 || groomNorm > 0.05)) {
         // Planted hindpaws splay slightly wider for bipedal tripod balance.
         const brace = Math.max(rearNorm, groomNorm * 0.75);
@@ -3231,7 +3344,7 @@ class ExpertMouse {
       0,
       -0.16 / Math.max(0.4, chonk),
       -PROP.bodyLength * 0.90,
-      this.spineFlex,
+      this.effectiveSpineFlex || this.spineFlex,
       PROP.bodyLength
     );
     const tailBase = new THREE.Vector3(
@@ -3628,7 +3741,7 @@ class ExpertMouse {
           : ((this.trackId || 0) > (mouse.trackId || 0) ? -1 : 1);
         return {
           mouse,
-          discs: getMouseCollisionDiscs(mouse),
+          discs: getMouseTailObstacleDiscs(mouse),
           directionX: avoidanceAxisX * sideSign,
           directionZ: avoidanceAxisZ * sideSign,
         };
@@ -4623,8 +4736,6 @@ class ExpertMouse {
       this.pauseTimer,
       state.prepareDuration + state.activeDuration + state.settleDuration + 0.25
     );
-    this.stuckTimer = 0;
-    this.velocity.multiplyScalar(0.08);
     return true;
   }
 
@@ -4685,7 +4796,6 @@ class ExpertMouse {
       0,
       1
     );
-    this.velocity.multiplyScalar(Math.exp(-10.0 * dt));
 
     if (
       state.phase === 'settle'
@@ -4713,6 +4823,25 @@ class ExpertMouse {
   startRearing(mode, supportDirection = null, holdDuration = null) {
     if (!['unsupported', 'wall-supported'].includes(mode)) return false;
     if (this.rearing.mode !== 'none' || this.grooming.mode !== 'none') return false;
+
+    // Resolve wall support before mutating rearing state so unwalled cliff edges
+    // fall back cleanly to unsupported rearing without leaving partial state.
+    let resolvedWallSupport = null;
+    if (mode === 'wall-supported' && !activeArena.legacyRect) {
+      const probeDir = (supportDirection && supportDirection.lengthSq() > 1e-8)
+        ? supportDirection.clone().normalize()
+        : this.heading.clone().normalize();
+      resolvedWallSupport = getArenaWallSupportPoint(
+        activeArena,
+        this.mesh.position.x,
+        this.mesh.position.z,
+        probeDir.x,
+        probeDir.y
+      );
+      if (!resolvedWallSupport) {
+        return this.startRearing('unsupported', null, holdDuration);
+      }
+    }
 
     const state = this.rearing;
     state.mode = mode;
@@ -4776,19 +4905,11 @@ class ExpertMouse {
           );
         }
       } else {
-        const wallSupport = getArenaWallSupportPoint(
-          activeArena,
-          this.mesh.position.x,
-          this.mesh.position.z,
-          state.supportDirection.x,
-          state.supportDirection.y
-        );
-        if (!wallSupport) {
-          // Open cliff / unwalled edge (e.g. EPM open arm or Barnes Maze rim): do not lean on empty air.
-          return this.startRearing('unsupported', null, cooldownOverride);
-        }
-        state.supportDirection.set(-wallSupport.normalX, -wallSupport.normalZ).normalize();
-        state.supportPoint.set(wallSupport.x, wallSupport.z);
+        state.supportDirection.set(
+          -resolvedWallSupport.normalX,
+          -resolvedWallSupport.normalZ
+        ).normalize();
+        state.supportPoint.set(resolvedWallSupport.x, resolvedWallSupport.z);
       }
       const wallDistance = (
         (state.supportPoint.x - this.mesh.position.x) * state.supportDirection.x
@@ -4813,7 +4934,6 @@ class ExpertMouse {
       this.pauseTimer,
       state.riseDuration + state.holdDuration + state.settleDuration + 0.2
     );
-    this.velocity.multiplyScalar(0.14);
     return true;
   }
 
@@ -4833,13 +4953,13 @@ class ExpertMouse {
         -context.nearestWall.normalZ
       );
       const nearestIsWalled = context.nearestWall.walled !== false;
-      const impactRear = nearestIsWalled && context.hitWall && context.impactNorm > 0.14;
+      const facingWall = this.heading.dot(supportDirection) > 0.70;
       const nearWall = nearestIsWalled && context.wallDist < context.bodyMargin + 0.55;
       const wallScanOpportunity = Math.sin(
         time * 0.86 + this.timeOffset * 0.031
       ) > 0.992;
-      const supportedRear = nearWall
-        && context.behaviorPause
+      const supportedRear = nearWall && facingWall
+        && (context.behaviorPause || context.hitWall)
         && context.speed < 1.35
         && wallScanOpportunity;
       const openZone = context.wallDist > context.bodyMargin + 1.35;
@@ -4849,7 +4969,7 @@ class ExpertMouse {
         && !this.socialContact
         && openZone;
 
-      if (impactRear || supportedRear) {
+      if (supportedRear) {
         this.startRearing('wall-supported', supportDirection);
       } else if (unsupportedRear) {
         this.startRearing('unsupported');
@@ -4902,7 +5022,6 @@ class ExpertMouse {
     );
     this.rearVel = state.angularVelocity
       / Math.max(state.maxAngle, 0.01) * state.peakAmount;
-    this.velocity.multiplyScalar(Math.exp(-8.0 * dt));
 
     if (
       state.phase === 'settle'
@@ -5116,6 +5235,22 @@ class ExpertMouse {
   }
 
 
+  constrainToArena() {
+    const { bodyLength, snoutLength, chonkiness, maxSpeed } = this.guiParams;
+    const resolved = resolveArenaPosition(
+      activeArena, this.mesh.position.x, this.mesh.position.z,
+      this.velocity.x, this.velocity.y, this.heading.x, this.heading.y,
+      bodyLength, snoutLength, chonkiness, this.spineFlex.stretch,
+      this.rearing.mode === 'wall-supported' ? this.rearAmount * 1.45 : 0,
+      maxSpeed, this.wallFollowDir
+    );
+    this.mesh.position.x = resolved.x;
+    this.mesh.position.z = resolved.z;
+    this.velocity.set(resolved.vx, resolved.vz);
+    this.wallFollowDir = resolved.wallFollowDir;
+    return resolved.hitWall;
+  }
+
   update(time, otherMice = [], hudRef = null, dt = 0.016) {
     dt = Math.min(dt, 0.05);
     let t = time * 2.0 * this.speedMult + this.timeOffset;
@@ -5172,49 +5307,47 @@ class ExpertMouse {
         ? 0.30
         : (this.boutState.mode === 'pause-sniff' ? 0.08 : 0.72));
 
-    // --- FORCE ACCUMULATION ---
-    this.force.set(0, 0);
-    let burst = Math.sin(t * 1.5 + this.burstPhase);
-    burst = 0.7 + 0.3 * Math.max(0, burst);
-    const driveStrength = burst * this.guiParams.wanderForce * (
-      rearingActive || groomingActive ? 0.04 : (isPausing ? 0.14 : boutSpeedFactor)
-    );
-
-    // Thigmotaxis & anticipatory corner steering
+    // Steering preferences set a heading, never a sideways force on the body.
+    const burst = Math.max(0, Math.sin(t * 1.5 + this.burstPhase));
+    const driveStrength = this.guiParams.wanderForce * boutSpeedFactor;
     const px = this.mesh.position.x, pz = this.mesh.position.z;
-    const wallDists = activeArena.legacyRect
-      ? [
-        { dist: ENCLOSURE_HALF_X - px, normalX: -1, normalZ: 0, tangentX: 0, tangentZ: 1, walled: true },
-        { dist: ENCLOSURE_HALF_X + px, normalX: 1, normalZ: 0, tangentX: 0, tangentZ: -1, walled: true },
-        { dist: ENCLOSURE_HALF_Z - pz, normalX: 0, normalZ: -1, tangentX: -1, tangentZ: 0, walled: true },
-        { dist: ENCLOSURE_HALF_Z + pz, normalX: 0, normalZ: 1, tangentX: 1, tangentZ: 0, walled: true },
-      ]
-      : queryArenaWalls(activeArena, px, pz);
-    wallDists.sort((a, b) => a.dist - b.dist);
+    const wallDists = queryArenaWalls(activeArena, px, pz);
     const nearest = wallDists[0] || { dist: 12, normalX: 0, normalZ: 1, tangentX: 1, tangentZ: 0, walled: false };
     const wallDist = nearest.dist;
-    const wallAttr = this.guiParams.wallAttraction;
+    const chonk = this.guiParams.chonkiness || 1.0;
+    const bodyLenScale = this.guiParams.bodyLength || 1.0;
+    const snoutLenScale = this.guiParams.snoutLength || 1.0;
+    const margin = w => computeOrientedWallMargin(
+      this.heading.x, this.heading.y, w.normalX, w.normalZ,
+      bodyLenScale, snoutLenScale, chonk, this.spineFlex.stretch
+    );
+    let speedLimit = Infinity;
+    const wander = Math.sin(time * this.wanderRate + this.wanderAngle)
+      * this.wanderStrength * 0.075;
+    this.steering.set(
+      this.heading.x + this.heading.y * wander,
+      this.heading.y - this.heading.x * wander
+    ).multiplyScalar(driveStrength);
     for (const w of wallDists) {
-      // Unwalled drop-offs (EPM open arms, Barnes Maze rim) repel softly without pulling mice over the cliff.
-      const effectiveAttr = w.walled === false ? 0 : wallAttr;
-      const wallForce = wallNormalForce(w.dist, driveStrength, effectiveAttr, w === nearest);
-      this.force.x += w.normalX * wallForce;
-      this.force.y += w.normalZ * wallForce;
-      // Smooth anticipatory turn along wall tangent when approaching head-on
-      const facingIntoWall = -(this.heading.x * w.normalX + this.heading.y * w.normalZ);
-      if (w.dist < 5.2 && facingIntoWall > 0.25 && !rearingActive && !groomingActive) {
-        const turnUrgency = THREE.MathUtils.clamp((5.2 - w.dist) / 3.4, 0, 1) * facingIntoWall;
-        this.force.x += (w.tangentX * this.wallFollowDir * 1.65 + w.normalX * 0.55)
-          * driveStrength * turnUrgency * 1.8;
-        this.force.y += (w.tangentZ * this.wallFollowDir * 1.65 + w.normalZ * 0.55)
-          * driveStrength * turnUrgency * 1.8;
-      }
+      if (w.dist >= 10) continue;
+      const proximity = 1 - THREE.MathUtils.smoothstep(w.dist, 3, 10);
+      const attraction = w.walled ? this.guiParams.wallAttraction * proximity : 0;
+      const wallForce = wallNormalForce(w.dist, driveStrength, attraction, w === nearest);
+      this.steering.x += w.normalX * wallForce;
+      this.steering.y += w.normalZ * wallForce;
+
+      // Brake before the snout reaches a wall. Approach nearly head-on using
+      // the preferred direction, but preserve the current path on glancing runs.
+      const facing = -(this.heading.x * w.normalX + this.heading.y * w.normalZ);
+      if (facing <= 0) continue;
+      const gap = Math.max(0, w.dist - margin(w));
+      const along = this.heading.x * w.tangentX + this.heading.y * w.tangentZ;
+      const side = Math.abs(along) > 0.25 ? Math.sign(along) : this.wallFollowDir;
+      const urgency = facing * (1 - THREE.MathUtils.smoothstep(gap, 0, 3.8));
+      this.steering.x += (w.tangentX * side * 1.8 + w.normalX * 1.45) * driveStrength * urgency;
+      this.steering.y += (w.tangentZ * side * 1.8 + w.normalZ * 1.45) * driveStrength * urgency;
+      if (facing > 0.18) speedLimit = Math.min(speedLimit, Math.sqrt(32 * gap / facing));
     }
-    const tX = nearest.tangentX * this.wallFollowDir;
-    const tZ = nearest.tangentZ * this.wallFollowDir;
-    const nwF = Math.max(0, 1.0 - wallDist / 4.8);
-    this.force.x += tX * driveStrength * (0.52 + nwF * 1.65);
-    this.force.y += tZ * driveStrength * (0.52 + nwF * 1.65);
 
     // Multi-arm / multi-chamber exploratory guidance (non-legacy arenas only; zero effect on Open Field / Home Cage).
     if (
@@ -5244,43 +5377,16 @@ class ExpertMouse {
         const gdz = navStep.z - pz;
         const gLen = Math.hypot(gdx, gdz);
         if (gLen > 0.5) {
-          this.force.x += (gdx / gLen) * driveStrength * 1.15;
-          this.force.y += (gdz / gLen) * driveStrength * 1.15;
+          this.steering.x += (gdx / gLen) * driveStrength * 1.15;
+          this.steering.y += (gdz / gLen) * driveStrength * 1.15;
         }
-      }
-    }
-
-    if (!guiParams.isPaused && !groomingActive) {
-      this.force.x += (Math.sin(t * 2.3) * 0.34 + (random() - 0.5) * 0.24) * driveStrength * 0.34;
-      this.force.y += (Math.cos(t * 1.7) * 0.34 + (random() - 0.5) * 0.24) * driveStrength * 0.34;
-    }
-
-    // Anti-stuck
-    if (!guiParams.isPaused && !isPausing) {
-      const dxS = px - this.lastPos.x, dzS = pz - this.lastPos.y;
-      this.stuckTimer += dt;
-      if (this.stuckTimer > 1.0) {
-        if (Math.sqrt(dxS * dxS + dzS * dzS) < 0.35) {
-          const escape = new THREE.Vector2(
-            nearest.tangentX * this.wallFollowDir + nearest.normalX * 0.7,
-            nearest.tangentZ * this.wallFollowDir + nearest.normalZ * 0.7
-          );
-          if (escape.lengthSq() < 1e-6) escape.set(Math.cos(t), Math.sin(t));
-          escape.normalize();
-          const escapeForce = 30.0 + (wallDist < 1.5 ? 20.0 : 0.0);
-          this.force.x += escape.x * escapeForce;
-          this.force.y += escape.y * escapeForce;
-          this.yawVel *= 0.5;
-          this.wallFollowDir *= -1;
-        }
-        this.lastPos.set(px, pz); this.stuckTimer = 0;
       }
     }
 
     // Directed resident-intruder social interactions (nose-to-nose, anogenital follow, flank huddle, breakaway)
     const SOCIAL_RADIUS = 11.2;
-    let isColliding = false;
     let nearestSocialDist = Infinity;
+    let nearestBodyClearance = Infinity;
     this.socialContact = false;
     let activeSocialMode = 'none';
     const myBodyScale = this.guiParams.bodyLength || 1.0;
@@ -5292,9 +5398,9 @@ class ExpertMouse {
       const dx = this.mesh.position.x - other.mesh.position.x;
       const dz = this.mesh.position.z - other.mesh.position.z;
       const distSq = dx * dx + dz * dz;
-      const bodyResult = resolveMouseBodyOverlap(this, other);
-      const bodyClearance = bodyResult.contact.clearance;
-      isColliding = bodyResult.touched || bodyClearance < 0.04 || isColliding;
+      // Sense both animals before the shared post-integration contact solve.
+      const bodyClearance = findMouseBodyContact(this, other).clearance;
+      if (bodyClearance < nearestBodyClearance) nearestBodyClearance = bodyClearance;
       if (distSq > 0.001) {
         const dist = Math.sqrt(distSq);
         const otherScale = other.guiParams.bodyLength || 1.0;
@@ -5309,8 +5415,9 @@ class ExpertMouse {
         const preferAnogenital = (dNoseToRump < dNoseToSnout * 0.92)
           || (isResident && dNoseToRump < 6.4 && this.socialState.cooldown <= 0);
 
-        const aimX = preferAnogenital ? otherRumpX : (bodyClearance < 0.95 ? other.mesh.position.x : otherSnoutX);
-        const aimZ = preferAnogenital ? otherRumpZ : (bodyClearance < 0.95 ? other.mesh.position.z : otherSnoutZ);
+        const focus = 3.35 * otherScale * THREE.MathUtils.smoothstep(bodyClearance, 0.3, 1.6);
+        const aimX = preferAnogenital ? otherRumpX : other.mesh.position.x + other.heading.x * focus;
+        const aimZ = preferAnogenital ? otherRumpZ : other.mesh.position.z + other.heading.y * focus;
         const toAimX = aimX - mySnoutX;
         const toAimZ = aimZ - mySnoutZ;
         const aimDist = Math.max(1e-4, Math.hypot(toAimX, toAimZ));
@@ -5330,44 +5437,45 @@ class ExpertMouse {
           if (this.socialState.cooldown > 0 && !isResident) {
             // Energetic post-contact evasive breakaway along enclosure perimeter & nestlet
             activeSocialMode = 'evasive-dart';
-            this.force.x += (tX * 1.55 - dirAimX * 0.65) * this.guiParams.wanderForce * 2.10;
-            this.force.y += (tZ * 1.55 - dirAimZ * 0.65) * this.guiParams.wanderForce * 2.10;
+            const escape = driveStrength * 1.6;
+            this.steering.x += escape * dx / dist;
+            this.steering.y += escape * dz / dist;
           } else if (preferAnogenital && bodyClearance > 0.08) {
             // Resident/initiator briskly trails partner tail-base in active anogenital pursuit
             activeSocialMode = 'anogenital-follow';
             const followGain = (isResident ? 1.85 : 1.05) * (0.45 + 0.55 * socialBand);
-            this.force.x += dirAimX * this.guiParams.wanderForce * followGain;
-            this.force.y += dirAimZ * this.guiParams.wanderForce * followGain;
+            this.steering.x += dirAimX * this.guiParams.wanderForce * followGain;
+            this.steering.y += dirAimZ * this.guiParams.wanderForce * followGain;
             if (dNoseToRump < 2.2) {
               this.socialContact = true;
-              if (other.velocity.lengthSq() > 0.6) {
-                this.velocity.lerp(other.velocity, 0.08);
-              }
             }
           } else if (headDot < -0.25 && dNoseToSnout < 5.5) {
             // Mutual nose-to-nose stretch-attend sniff
             activeSocialMode = 'nose-to-nose';
             if (bodyClearance > 0.32) {
-              this.force.x += dirAimX * driveStrength * 0.85 * socialBand;
-              this.force.y += dirAimZ * driveStrength * 0.85 * socialBand;
-            } else if (DATASET_SCENARIO === 'social_huddle') {
-              this.velocity.multiplyScalar(0.92);
+              this.steering.x += dirAimX * driveStrength * 0.85 * socialBand;
+              this.steering.y += dirAimZ * driveStrength * 0.85 * socialBand;
             }
             if (dNoseToSnout < 2.4) this.socialContact = true;
           } else if (bodyClearance > 0.65) {
             const curiosity = (0.34 + 0.42 * Math.max(0, Math.sin(time * 0.84 + this.timeOffset * 0.13))) * socialBand;
-            this.force.x += dirAimX * driveStrength * curiosity;
-            this.force.y += dirAimZ * driveStrength * curiosity;
+            this.steering.x += dirAimX * driveStrength * curiosity;
+            this.steering.y += dirAimZ * driveStrength * curiosity;
           }
 
+          // Match the partner's departing speed and approach slowly enough
+          // to sniff. Do not brake a mouse that is already breaking away.
+          const approaching = -(dx * this.heading.x + dz * this.heading.y) / dist;
+          if (approaching > 0.25 && bodyClearance < 3.5) {
+            const partnerSpeed = Math.max(0, other.velocity.dot(this.heading));
+            const approachSpeed = Math.max(0, bodyClearance - 0.08) * 2.8;
+            speedLimit = Math.min(speedLimit, partnerSpeed + approachSpeed);
+          }
           if (bodyClearance < 1.35) {
             if (activeSocialMode === 'none') activeSocialMode = 'flank-huddle';
             const side = this.dir;
-            this.force.x += -dirAimZ * side * socialBand * driveStrength * 0.22;
-            this.force.y += dirAimX * side * socialBand * driveStrength * 0.22;
-            if (DATASET_SCENARIO === 'social_huddle') {
-              this.velocity.multiplyScalar(bodyClearance < 0.40 ? 0.955 : 0.985);
-            }
+            this.steering.x += -dirAimZ * side * socialBand * driveStrength * 0.22;
+            this.steering.y += dirAimX * side * socialBand * driveStrength * 0.22;
             this.socialContact = true;
           }
         }
@@ -5376,9 +5484,10 @@ class ExpertMouse {
     this.socialState.mode = activeSocialMode;
     if (!guiParams.isPaused) {
       if (this.socialContact) {
-        this.socialState.duration += dt;
+        if (this.socialState.cooldown <= 0) this.socialState.duration += dt;
         const breakThreshold = DATASET_SCENARIO === 'calms_resident_intruder' ? 0.65 : 1.45;
-        if (this.socialState.duration > breakThreshold && (this.trackId || 1) > 1 && DATASET_SCENARIO !== 'social_huddle') {
+        if (this.socialState.duration > breakThreshold && this.socialState.cooldown <= 0
+          && this.trackId > 1 && DATASET_SCENARIO !== 'social_huddle') {
           this.socialState.cooldown = 1.65 + random() * 1.1;
           this.socialState.duration = 0;
           this.boutState.mode = 'dart-trot';
@@ -5390,198 +5499,59 @@ class ExpertMouse {
     }
     this.socialDistance = nearestSocialDist;
 
-    const preSpeed = this.velocity.length();
-    const isCloseCropDataset = DATASET_CAPTURE && (
-      DATASET_CAMERA_VIEW === 'top-close'
-      || DATASET_CAMERA_VIEW === 'oblique-close'
-      || DATASET_CAMERA_VIEW === 'bottom-up'
-    );
-    const speedCapScale = isCloseCropDataset ? 0.56 : 1.0;
-
-    // Saltatory target-speed assist: brisk darts, moderate walks, genuine stationary sniff pauses
-    if (!guiParams.isPaused && !isPausing && !commandActive) {
-      const modeCruise = this.socialState.mode === 'evasive-dart'
-        ? 0.96
-        : (this.socialState.mode === 'anogenital-follow'
-          ? 0.78
-          : (this.socialContact && DATASET_SCENARIO === 'social_huddle'
-            ? 0.16
-            : (this.boutState.mode === 'dart-trot'
-              ? 0.92
-              : (this.boutState.mode === 'stretch-attend' ? 0.24 : 0.54))));
-      const cruiseTarget = Math.max(
-        this.guiParams.maxSpeed * speedCapScale * modeCruise,
-        this.socialContact ? 0.85 : 1.65
-      );
-      if (preSpeed < cruiseTarget) {
-        const deficit = (cruiseTarget - preSpeed) / Math.max(cruiseTarget, 1e-3);
-        const cruiseDir = this.heading.lengthSq() > 1e-6
-          ? this.heading.clone().normalize()
-          : new THREE.Vector2(Math.cos(t), Math.sin(t)).normalize();
-        const cruiseBoost = (this.guiParams.wanderForce * 5.2 + 12.0) * deficit;
-        this.force.x += cruiseDir.x * cruiseBoost;
-        this.force.y += cruiseDir.y * cruiseBoost;
-      }
-    }
-
-    // Drag (firmer braking during investigative pauses so feet plant crisply without skating).
-    const dragC = this.guiParams.dragCoeff * (
-      isPausing ? 4.2 : (this.boutState.mode === 'dart-trot' || this.socialState.mode === 'evasive-dart' ? 0.72 : (preSpeed < 0.9 ? 0.55 : 0.92))
-    );
-    this.force.x -= this.velocity.x * dragC;
-    this.force.y -= this.velocity.y * dragC;
-
-    // Low-speed rescue: inject motion only if stalled unintentionally outside a pause/social bout.
-    if (!guiParams.isPaused && !isPausing && !this.socialContact && !commandActive) {
-      if (preSpeed < 0.85) this.lowSpeedTimer += dt;
-      else this.lowSpeedTimer = Math.max(0, this.lowSpeedTimer - dt * 0.5);
-      if (this.lowSpeedTimer > 1.05) {
-        const rescueDir = new THREE.Vector2(
-          nearest.tangentX * this.wallFollowDir + nearest.normalX * 0.55,
-          nearest.tangentZ * this.wallFollowDir + nearest.normalZ * 0.55
-        );
-        if (rescueDir.lengthSq() < 1e-6) {
-          if (this.heading.lengthSq() > 1e-6) rescueDir.copy(this.heading);
-          else rescueDir.set(Math.cos(t), Math.sin(t));
-        }
-        rescueDir.normalize();
-        const kickMag = 36.0;
-        this.force.x += rescueDir.x * kickMag;
-        this.force.y += rescueDir.y * kickMag;
-        this.lowSpeedTimer = 0;
-      }
-    }
-
-    // Integration (responsive murine mass scaling so darting bursts accelerate crisply)
     if (!guiParams.isPaused) {
-      if (behaviorPause && !rearingActive && !groomingActive) {
-        this.velocity.multiplyScalar(Math.exp(-9.0 * dt));
-      }
-      let speedCap;
-      if (commandTracking) {
-        // External command: first-order velocity tracking along a commanded
-        // heading that integrates the commanded turn rate (FlyBody-style task
-        // target). Wall and body contacts are still resolved below.
+      let targetYaw = this.yawAngle;
+      let targetSpeed = 0;
+      let turnRate = 0;
+      let effort = 1;
+      if (this.rearing.mode === 'wall-supported') {
+        targetYaw = Math.atan2(this.rearing.supportDirection.x, this.rearing.supportDirection.y);
+      } else if (commandTracking) {
         const command = this.externalCommand;
-        command.heading = Math.atan2(
-          Math.sin(command.heading + command.turnRate * dt),
-          Math.cos(command.heading + command.turnRate * dt)
+        targetYaw = command.heading;
+        turnRate = command.turnRate;
+        targetSpeed = command.forwardSpeed;
+        const angle = targetYaw + turnRate * dt;
+        command.heading = Math.atan2(Math.sin(angle), Math.cos(angle));
+      } else if (!isPausing) {
+        if (this.steering.lengthSq() > 1e-6) targetYaw = Math.atan2(this.steering.x, this.steering.y);
+        const closeCrop = DATASET_CAPTURE && (
+          DATASET_CAMERA_VIEW === 'top-close'
+          || DATASET_CAMERA_VIEW === 'oblique-close'
+          || DATASET_CAMERA_VIEW === 'bottom-up'
         );
-        const tracking = 1.0 - Math.exp(-6.0 * dt);
-        this.velocity.x += (Math.sin(command.heading) * command.forwardSpeed - this.velocity.x) * tracking;
-        this.velocity.y += (Math.cos(command.heading) * command.forwardSpeed - this.velocity.y) * tracking;
-        speedCap = this.guiParams.maxSpeed * 1.24;
-      } else {
-        const effectiveInertia = this.mass * (isCloseCropDataset ? 1000 : 360);
-        const ax = this.force.x / effectiveInertia;
-        const az = this.force.y / effectiveInertia;
-        this.velocity.x += ax * dt; this.velocity.y += az * dt;
-        const dartMul = (this.boutState.mode === 'dart-trot' || this.socialState.mode === 'evasive-dart') ? 1.24 : 1.0;
-        speedCap = this.guiParams.maxSpeed * speedCapScale * dartMul;
+        const cruise = activeSocialMode === 'evasive-dart' ? 0.96
+          : activeSocialMode === 'anogenital-follow' ? 0.78
+            : this.socialContact && DATASET_SCENARIO === 'social_huddle' ? 0.16
+              : this.boutState.mode === 'dart-trot' ? 0.92
+                : this.boutState.mode === 'stretch-attend' ? 0.24 : 0.54;
+        const drive = Math.sqrt(this.guiParams.wanderForce / 9.5);
+        const drag = 1 / (1 + 0.07 * (this.guiParams.dragCoeff - 2.35));
+        const speedCap = this.guiParams.maxSpeed * (closeCrop ? 0.56 : 1);
+        targetSpeed = Math.min(speedLimit, speedCap, speedCap * cruise * drive * drag * (0.86 + 0.14 * burst));
+        effort = drive * (cruise > 0.75 ? 1.1 : 0.75);
       }
-      const cS = this.velocity.length();
-      if (cS > speedCap) this.velocity.multiplyScalar(speedCap / cS);
-      this.mesh.position.x += this.velocity.x * dt;
-      this.mesh.position.z += this.velocity.y * dt;
+      const motion = stepPlanarMotion({
+        vx: this.velocity.x, vz: this.velocity.y, yaw: this.yawAngle, yawRate: this.yawVel,
+        targetYaw, targetSpeed, turnRate, mass: this.mass, dt, drag: this.guiParams.dragCoeff, effort,
+      });
+      this.yawAngle = motion.yaw;
+      this.yawVel = motion.yawRate;
+      this.yawErr += (THREE.MathUtils.clamp(motion.error, -1, 1) - this.yawErr) * (1 - Math.exp(-14 * dt));
+      this.velocity.set(motion.vx, motion.vz);
+      this.mesh.position.x += motion.vx * dt;
+      this.mesh.position.z += motion.vz * dt;
       this.locomotionTime += this.velocity.length() * dt;
     }
-
-    // Orientation-aware wall clearance: allows realistic close wall thigmotaxis (~1.55u flank clearance)
-    // and corner exploration while keeping snout and rump strictly inside enclosure walls.
-    let hitWall = false;
-    let hitXWall = false;
-    let hitZWall = false;
-    const chonk = this.guiParams.chonkiness || 1.0;
-    const bodyLenScale = this.guiParams.bodyLength || 1.0;
-    const snoutLenScale = this.guiParams.snoutLength || 1.0;
-    const uprightReduction = this.rearing.mode === 'wall-supported'
-      ? this.rearAmount * 1.45
-      : 0;
-    const baseBodyMargin = computeOrientedWallMargin(
-      this.heading.x, this.heading.y, nearest.normalX, nearest.normalZ,
-      bodyLenScale, snoutLenScale, chonk, this.spineFlex.stretch
-    );
-
-    if (activeArena.legacyRect) {
-      const marginPosX = Math.max(1.25, computeOrientedWallMargin(
-        this.heading.x, this.heading.y, -1, 0, bodyLenScale, snoutLenScale, chonk, this.spineFlex.stretch
-      ) - uprightReduction);
-      const marginNegX = Math.max(1.25, computeOrientedWallMargin(
-        this.heading.x, this.heading.y, 1, 0, bodyLenScale, snoutLenScale, chonk, this.spineFlex.stretch
-      ) - uprightReduction);
-      const marginPosZ = Math.max(1.25, computeOrientedWallMargin(
-        this.heading.x, this.heading.y, 0, -1, bodyLenScale, snoutLenScale, chonk, this.spineFlex.stretch
-      ) - uprightReduction);
-      const marginNegZ = Math.max(1.25, computeOrientedWallMargin(
-        this.heading.x, this.heading.y, 0, 1, bodyLenScale, snoutLenScale, chonk, this.spineFlex.stretch
-      ) - uprightReduction);
-
-      if (this.mesh.position.x > ENCLOSURE_HALF_X - marginPosX) { this.mesh.position.x = ENCLOSURE_HALF_X - marginPosX; this.velocity.x = -Math.abs(this.velocity.x) * 0.22; hitWall = true; hitXWall = true; }
-      if (this.mesh.position.x < -ENCLOSURE_HALF_X + marginNegX) { this.mesh.position.x = -ENCLOSURE_HALF_X + marginNegX; this.velocity.x = Math.abs(this.velocity.x) * 0.22; hitWall = true; hitXWall = true; }
-      if (this.mesh.position.z > ENCLOSURE_HALF_Z - marginPosZ) { this.mesh.position.z = ENCLOSURE_HALF_Z - marginPosZ; this.velocity.y = -Math.abs(this.velocity.y) * 0.22; hitWall = true; hitZWall = true; }
-      if (this.mesh.position.z < -ENCLOSURE_HALF_Z + marginNegZ) { this.mesh.position.z = -ENCLOSURE_HALF_Z + marginNegZ; this.velocity.y = Math.abs(this.velocity.y) * 0.22; hitWall = true; hitZWall = true; }
-      if (hitWall) {
-        const minTurnSpeed = Math.max(this.guiParams.maxSpeed * 0.42, 2.0);
-        const clearPosX = ENCLOSURE_HALF_X - this.mesh.position.x;
-        const clearNegX = ENCLOSURE_HALF_X + this.mesh.position.x;
-        const clearPosZ = ENCLOSURE_HALF_Z - this.mesh.position.z;
-        const clearNegZ = ENCLOSURE_HALF_Z + this.mesh.position.z;
-        if (hitXWall && !hitZWall) {
-          const turnSignZ = clearPosZ >= clearNegZ ? 1 : -1;
-          this.velocity.y = turnSignZ * Math.max(Math.abs(this.velocity.y), minTurnSpeed);
-          this.wallFollowDir = turnSignZ;
-        } else if (hitZWall && !hitXWall) {
-          const turnSignX = clearPosX >= clearNegX ? 1 : -1;
-          this.velocity.x = turnSignX * Math.max(Math.abs(this.velocity.x), minTurnSpeed);
-          this.wallFollowDir = turnSignX;
-        } else {
-          // Corner: choose axis with more free space.
-          if (Math.max(clearPosX, clearNegX) >= Math.max(clearPosZ, clearNegZ)) {
-            const turnSignX = clearPosX >= clearNegX ? 1 : -1;
-            this.velocity.x = turnSignX * minTurnSpeed;
-          } else {
-            const turnSignZ = clearPosZ >= clearNegZ ? 1 : -1;
-            this.velocity.y = turnSignZ * minTurnSpeed;
-          }
-          this.wallFollowDir *= -1;
-        }
-        // Heading will reorient through angular inertia below.
-      }
-    } else {
-      const resolved = resolveArenaPosition(
-        activeArena,
-        this.mesh.position.x,
-        this.mesh.position.z,
-        this.velocity.x,
-        this.velocity.y,
-        this.heading.x,
-        this.heading.y,
-        bodyLenScale,
-        snoutLenScale,
-        chonk,
-        this.spineFlex.stretch,
-        uprightReduction,
-        this.guiParams.maxSpeed,
-        this.wallFollowDir
-      );
-      this.mesh.position.x = resolved.x;
-      this.mesh.position.z = resolved.z;
-      this.velocity.x = resolved.vx;
-      this.velocity.y = resolved.vz;
-      hitWall = resolved.hitWall;
-      this.wallFollowDir = resolved.wallFollowDir;
-    }
-    const impactNorm = Math.min(
-      this.velocity.length() / Math.max(this.guiParams.maxSpeed, 1e-3),
-      1.0
-    );
+    this.heading.set(Math.sin(this.yawAngle), Math.cos(this.yawAngle));
+    this.mesh.rotation.y = this.yawAngle;
+    const hitWall = this.constrainToArena();
     if (!guiParams.isPaused) {
       const behaviorContext = {
         hitWall,
-        impactNorm,
         nearestWall: nearest,
         wallDist,
-        bodyMargin: baseBodyMargin,
+        bodyMargin: margin(nearest),
         behaviorPause,
         speed: this.velocity.length(),
       };
@@ -5589,49 +5559,11 @@ class ExpertMouse {
       this.updateRearingBehavior(time, dt, behaviorContext);
     }
 
-    // Heading with responsive murine pivot agility
     const speed = this.velocity.length();
-    let isMoving = speed > 0.26
+    const isMoving = (speed > 0.26 || Math.abs(this.yawVel) > 0.35)
       && this.rearing.mode === 'none'
       && this.grooming.mode === 'none';
-    if (!guiParams.isPaused) {
-      let targetYaw = this.yawAngle;
-      if (this.rearing.mode === 'wall-supported') {
-        targetYaw = Math.atan2(
-          this.rearing.supportDirection.x,
-          this.rearing.supportDirection.y
-        );
-      } else if (commandTracking) {
-        // Commanded heading also covers in-place turns and backward walking.
-        targetYaw = this.externalCommand.heading;
-      } else if (isMoving) {
-        targetYaw = Math.atan2(this.velocity.x, this.velocity.y);
-      } else if (this.socialContact && this.socialTarget.lengthSq() > 1e-6) {
-        // Slowly orient forebody toward social partner while investigating
-        const socialYaw = Math.atan2(this.socialTarget.x, this.socialTarget.y);
-        const diff = Math.atan2(Math.sin(socialYaw - this.yawAngle), Math.cos(socialYaw - this.yawAngle));
-        targetYaw = this.yawAngle + THREE.MathUtils.clamp(diff, -0.35, 0.35);
-      } else if (this.force.lengthSq() > 1e-6 && !behaviorPause) {
-        targetYaw = Math.atan2(this.force.x, this.force.y);
-      }
-      const yawErr = Math.atan2(Math.sin(targetYaw - this.yawAngle), Math.cos(targetYaw - this.yawAngle));
-      this.yawErr = yawErr;
-      const yawK = this.rearing.mode === 'wall-supported'
-        ? 24.0
-        : (isColliding ? 20.0 : 15.5);
-      const yawD = 7.4;
-      this.yawVel += (yawK * yawErr - yawD * this.yawVel) * dt;
-      const maxYawRate = this.rearing.mode === 'wall-supported'
-        ? 3.2
-        : (isColliding ? 3.4 : 3.0);
-      this.yawVel = THREE.MathUtils.clamp(this.yawVel, -maxYawRate, maxYawRate);
-      this.yawAngle += this.yawVel * dt;
-      this.yawAngle = Math.atan2(Math.sin(this.yawAngle), Math.cos(this.yawAngle));
-    } else {
-      this.yawErr = 0;
-    }
-    this.heading.set(Math.sin(this.yawAngle), Math.cos(this.yawAngle));
-    this.mesh.rotation.y = this.yawAngle;
+    if (!guiParams.isPaused) this.lowSpeedTimer = isMoving ? 0 : this.lowSpeedTimer + dt;
 
     if (hudRef) {
       let stateText = "EXPLORING";
@@ -5745,6 +5677,7 @@ class ExpertMouse {
     const isFlankGroom = this.grooming.mode === 'flank-groom';
     const qaRigidLock = IS_ANATOMY_QA || Boolean(REARING_QA) || CONTACT_QA === 'framing';
 
+    const groomMotion = this.getGroomingMotion();
     if (qaRigidLock) {
       this.spineFlex.bend = 0;
       this.spineFlex.bendV = 0;
@@ -5755,14 +5688,19 @@ class ExpertMouse {
       this.spineFlex.stretch = 0;
       this.spineFlex.stretchV = 0;
     } else if (GROOMING_QA === 'flank-groom' && guiParams.isPaused) {
-      this.spineFlex.bend = this.grooming.side * 0.42;
-      this.spineFlex.stretch = -0.10;
-      this.spineFlex.arch = 0.08;
+      this.spineFlex.bend = this.grooming.side * 0.44 + groomMotion.spineBendDelta;
+      this.spineFlex.stretch = -0.11;
+      this.spineFlex.arch = 0.095;
+      this.spineFlex.sCurve = 0;
+    } else if (GROOMING_QA === 'face-wash' && guiParams.isPaused) {
+      this.spineFlex.bend = groomMotion.spineBendDelta;
+      this.spineFlex.stretch = -0.095;
+      this.spineFlex.arch = 0.105;
       this.spineFlex.sCurve = 0;
     } else if (!guiParams.isPaused) {
       // Vertical body suspension with gravity (slightly sleeker crouch when darting).
       const crouchOffset = this.boutState.mode === 'dart-trot' ? -0.025 : 0.0;
-      const targetBodyY = 1.16 + Math.min(speedNorm, 1.0) * 0.035 + crouchOffset;
+      const targetBodyY = 1.20 + Math.min(speedNorm, 1.0) * 0.035 + crouchOffset;
       const bodyK = 24.0, bodyD = 8.0, gravity = 3.4;
       this.bodyDyn.vy += (bodyK * (targetBodyY - this.bodyDyn.y) - bodyD * this.bodyDyn.vy - gravity) * dt;
       this.bodyDyn.y += this.bodyDyn.vy * dt;
@@ -5773,35 +5711,53 @@ class ExpertMouse {
 
       // Pitch/roll inertia from accel and turning.
       const targetPitch = THREE.MathUtils.clamp(-forwardAccel * 0.015 + speedNorm * 0.02, -0.16, 0.16);
-      const targetRoll = THREE.MathUtils.clamp(-lateralAccel * 0.02 - turnRate * 0.01, -0.20, 0.20);
+      const targetRoll = THREE.MathUtils.clamp(lateralAccel * 0.009 - turnRate * 0.014, -0.20, 0.20);
       const angK = 18.0, angD = 6.5;
       this.bodyDyn.pitchV += (angK * (targetPitch - this.bodyDyn.pitch) - angD * this.bodyDyn.pitchV) * dt;
       this.bodyDyn.rollV += (angK * (targetRoll - this.bodyDyn.roll) - angD * this.bodyDyn.rollV) * dt;
       this.bodyDyn.pitch += this.bodyDyn.pitchV * dt;
       this.bodyDyn.roll += this.bodyDyn.rollV * dt;
 
-      // 1. Lateral spinal flexion (C-bend into turns, investigative scans, social arcs, and flank grooming)
+      // 1. Lateral spinal flexion (C-bend into turns, pre-turn anticipation, investigative scans, social arcs, and flank grooming)
       let socialSpineLead = 0;
       if (this.socialContact && this.socialTarget.lengthSq() > 1e-6) {
         const sYaw = Math.atan2(this.socialTarget.x, this.socialTarget.y);
         const sRel = Math.atan2(Math.sin(sYaw - this.yawAngle), Math.cos(sYaw - this.yawAngle));
         socialSpineLead = THREE.MathUtils.clamp(sRel * 0.42, -0.28, 0.28);
       }
+      // Subtle pre-turn cervical/thoracic anticipation smoothly ramping in as a pause finishes.
+      let preTurnSpineLead = 0;
+      if (!isMoving && !this.socialContact && !groomingActive && !rearingActive && !commandActive) {
+        const remainingPause = Math.max(
+          this.pauseTimer,
+          this.boutState.mode === 'pause-sniff' ? this.boutState.timer : 0
+        );
+        const wakeBlend = remainingPause > 0
+          ? (1.0 - THREE.MathUtils.smoothstep(remainingPause, 0.02, 0.36))
+          : 0;
+        if (wakeBlend > 0.01 && this.steering.lengthSq() > 1e-4) {
+          const steerYaw = Math.atan2(this.steering.x, this.steering.y);
+          const sDiff = Math.atan2(Math.sin(steerYaw - this.yawAngle), Math.cos(steerYaw - this.yawAngle));
+          preTurnSpineLead = THREE.MathUtils.clamp(sDiff * 0.24, -0.22, 0.22) * wakeBlend;
+        }
+      }
       const idleScanLead = (!isMoving && !this.socialContact && !groomingActive && !rearingActive)
-        ? Math.sin(this.boutState.scanPhase) * 0.12
+        ? THREE.MathUtils.clamp(this.headScan.targetYaw * 0.28, -0.14, 0.14) + preTurnSpineLead
         : 0;
-      const flankCurl = isFlankGroom ? this.grooming.side * groomPoseNorm * 0.44 : 0;
+      const flankCurl = isFlankGroom
+        ? (this.grooming.side * 0.44 + groomMotion.spineBendDelta) * groomPoseNorm
+        : (isFaceWash ? groomMotion.spineBendDelta * groomPoseNorm : 0);
       const faceWashSuppress = isFaceWash ? (1.0 - groomPoseNorm * 0.92) : 1.0;
       const rawTargetBend = (
-        (turnRate * 0.145 + this.yawErr * 0.34 - lateralAccel * 0.012 + socialSpineLead + idleScanLead)
+        (turnRate * 0.175 + this.yawErr * 0.38 - lateralAccel * 0.012 + socialSpineLead + idleScanLead)
         * rearPoseSuppress * faceWashSuppress
       ) + flankCurl;
-      const targetBend = THREE.MathUtils.clamp(rawTargetBend, -0.56, 0.56);
+      const targetBend = THREE.MathUtils.clamp(rawTargetBend, -0.58, 0.58);
 
       // 2. Subtle S-curve counter-undulation phase-locked to the hindlimb CPG
-      const gaitWave = isMoving ? this.motor.spinalWave() * 0.045 : 0;
+      const gaitWave = isMoving ? this.motor.spinalWave() * 0.048 : 0;
       const targetSCurve = THREE.MathUtils.clamp(
-        (gaitWave - this.yawErr * 0.08) * rearPoseSuppress * faceWashSuppress,
+        (gaitWave - this.yawErr * 0.09) * rearPoseSuppress * faceWashSuppress,
         -0.18,
         0.18
       );
@@ -5809,13 +5765,14 @@ class ExpertMouse {
       // 3. Concertina axial squash-and-stretch (matches CalMS21 mouse083 148px..232px axial range)
       let boutStretch = 0;
       if (isFlankGroom) {
-        boutStretch = -0.11 * groomPoseNorm;
+        boutStretch = (-0.105 - groomMotion.flankSweep * 0.035) * groomPoseNorm;
       } else if (isFaceWash) {
-        boutStretch = -0.04 * groomPoseNorm;
+        boutStretch = (-0.095 - groomMotion.stageWeights.overhead * 0.020) * groomPoseNorm;
       } else if (this.socialState.mode === 'nose-to-nose' || this.boutState.mode === 'stretch-attend') {
-        boutStretch = 0.14;
+        const stretchRoom = THREE.MathUtils.smoothstep(nearestBodyClearance, 0.08, 0.65);
+        boutStretch = 0.155 * stretchRoom;
       } else if (this.boutState.mode === 'dart-trot' && isMoving) {
-        boutStretch = 0.08 + Math.min(speedNorm, 1.1) * 0.10;
+        boutStretch = 0.085 + Math.min(speedNorm, 1.1) * 0.105;
       } else if (isMoving) {
         boutStretch = -0.02 + Math.min(speedNorm, 1.0) * 0.11 + THREE.MathUtils.clamp(forwardAccel * 0.008, -0.05, 0.06);
       } else {
@@ -5823,15 +5780,19 @@ class ExpertMouse {
       }
       const targetStretch = THREE.MathUtils.clamp(
         boutStretch * rearPoseSuppress,
-        -0.16,
+        -0.17,
         0.21
       );
 
       // 4. Coupled dorsal kyphotic arch (hunches when bunched/grooming, flattens sleekly when darting)
       const targetArch = THREE.MathUtils.clamp(
-        (-targetStretch * 0.42 + (isFlankGroom ? groomPoseNorm * 0.075 : 0)) * rearPoseSuppress,
+        (
+          -targetStretch * 0.42
+          + (isFlankGroom ? groomPoseNorm * (0.072 + groomMotion.flankSweep * 0.024) : 0)
+          + (isFaceWash ? groomPoseNorm * (0.068 + groomMotion.pawLick * 0.022 + groomMotion.stageWeights.overhead * 0.024) : 0)
+        ) * rearPoseSuppress,
         -0.08,
-        0.14
+        0.15
       );
 
       const spK = 28.0, spD = 9.2;
@@ -5844,11 +5805,16 @@ class ExpertMouse {
       this.spineFlex.stretch += this.spineFlex.stretchV * dt;
       this.spineFlex.arch += this.spineFlex.archV * dt;
 
-      // Ear pin-back during brisk darts, grooming, or close evasive turns
+      // Ear pin-back during brisk darts/evasion and attentive ear prick-forward during risk assessment / rearing.
       const targetEarPin = (this.boutState.mode === 'dart-trot' && speedNorm > 0.65)
-        ? 0.16
-        : (this.socialContact ? 0.08 : 0.0);
-      this.earPinAmount += (targetEarPin - this.earPinAmount) * Math.min(1.0, dt * 8.0);
+        || this.socialState.mode === 'evasive-dart'
+        ? 0.18
+        : (this.socialContact ? 0.06 : 0.0);
+      const targetEarPrick = (this.boutState.mode === 'stretch-attend' && !isMoving)
+        ? 0.85
+        : (rearingActive ? 0.72 : (this.socialState.mode === 'nose-to-nose' ? 0.45 : 0.0));
+      this.earPinAmount += (targetEarPin - this.earPinAmount) * (1.0 - Math.exp(-9.0 * dt));
+      this.earPrickAmount += (targetEarPrick - this.earPrickAmount) * (1.0 - Math.exp(-8.0 * dt));
 
       // Overdamped basal tail carriage, turn lag, and behavior posture (no springy ringing).
       const tailPolarity = this.tailSideBias || ((this.trackId || 1) % 2 === 0 ? -1 : 1);
@@ -6009,9 +5975,12 @@ class ExpertMouse {
       washStroke,
       pawLead,
       pawLick,
+      jawLick,
       flankLick,
       flankPulse,
-    } = this.getGroomingMotion();
+      flankSweep,
+      stageWeights,
+    } = groomMotion;
     if (groom > 0) {
       const groomPose = THREE.MathUtils.clamp(
         groom / Math.max(this.grooming.peakAmount, 0.01),
@@ -6021,41 +5990,46 @@ class ExpertMouse {
       const faceWash = this.grooming.mode === 'face-wash';
 
       if (faceWash) {
-        this.rig.position.y += groomPose * (0.68 + pawLick * 0.04);
-        this.rig.position.z -= groomPose * 0.10;
-        this.rig.rotation.x -= groomPose * (0.56 + pawLick * 0.04);
-        this.rig.rotation.z += pawLead * groomPose * 0.040;
+        // Seated rodent haunch posture: rump settles low above planted heels while
+        // the hunched upper torso pitches upright so both forepaws sweep freely over the face.
+        const overheadLift = (stageWeights?.overhead || 0) * washStroke;
+        this.rig.position.y += groomPose * (0.44 + pawLick * 0.025 + overheadLift * 0.055);
+        this.rig.position.z -= groomPose * (0.20 + overheadLift * 0.04);
+        this.rig.rotation.x -= groomPose * (0.68 + pawLick * 0.025 + overheadLift * 0.065);
+        // Subtle torso counter-lean into asymmetric cheek wipes.
+        this.rig.rotation.z -= pawLead * groomPose * (0.048 + (stageWeights?.cheek || 0) * 0.032);
 
         this.blendForelimbPose(this.armL, {
-          shoulderProtraction: 0.04 + leftWashStroke * 0.02,
-          shoulderX: -0.82 - leftWashStroke * 0.38 - pawLick * 0.04,
-          shoulderZ: -0.20 - leftWashStroke * 0.14,
-          elbowX: -0.66 - leftWashStroke * 0.31 - pawLick * 0.05,
-          wristX: 0.32 + leftWashStroke * 0.32,
-          pawX: 0.14 + leftWashStroke * 0.27,
+          shoulderProtraction: 0.055 + leftWashStroke * 0.045,
+          shoulderX: -0.86 - leftWashStroke * 0.52 - pawLick * 0.04,
+          // Verified sign: -rotZ tucks left paw inward at muzzle; +rotZ flares outward around cheeks/ears.
+          shoulderZ: -0.20 + leftWashStroke * 0.38,
+          elbowX: -0.66 - leftWashStroke * 0.44 - pawLick * 0.05,
+          wristX: 0.30 + leftWashStroke * 0.34,
+          pawX: 0.14 + leftWashStroke * 0.24,
         }, groomPose);
         this.blendForelimbPose(this.armR, {
-          shoulderProtraction: 0.04 + rightWashStroke * 0.02,
-          shoulderX: -0.82 - rightWashStroke * 0.38 - pawLick * 0.04,
-          shoulderZ: 0.20 + rightWashStroke * 0.14,
-          elbowX: -0.66 - rightWashStroke * 0.31 - pawLick * 0.05,
-          wristX: 0.32 + rightWashStroke * 0.32,
-          pawX: 0.14 + rightWashStroke * 0.27,
+          shoulderProtraction: 0.055 + rightWashStroke * 0.045,
+          shoulderX: -0.86 - rightWashStroke * 0.52 - pawLick * 0.04,
+          shoulderZ: 0.20 - rightWashStroke * 0.38,
+          elbowX: -0.66 - rightWashStroke * 0.44 - pawLick * 0.05,
+          wristX: 0.30 + rightWashStroke * 0.34,
+          pawX: 0.14 + rightWashStroke * 0.24,
         }, groomPose);
       } else {
         const side = this.grooming.side;
-        this.rig.position.y -= groomPose * 0.04;
-        this.rig.position.z -= groomPose * 0.08;
-        this.rig.rotation.x += groomPose * 0.07;
-        this.rig.rotation.z += side * groomPose * (0.10 + flankPulse * 0.020);
+        this.rig.position.y -= groomPose * (0.04 + flankSweep * 0.015);
+        this.rig.position.z -= groomPose * (0.08 + flankSweep * 0.02);
+        this.rig.rotation.x += groomPose * (0.07 + flankSweep * 0.02);
+        this.rig.rotation.z += side * groomPose * (0.10 + flankSweep * 0.03 + flankPulse * 0.022);
 
-        const sameSideShoulder = 0.02 - flankLick * 0.04;
+        const sameSideShoulder = 0.02 - flankLick * 0.045 - flankSweep * 0.04;
         const supportShoulder = 0.23 + flankLick * 0.015;
         this.blendForelimbPose(this.armL, {
           shoulderProtraction: 0.02,
           shoulderX: side > 0 ? sameSideShoulder : supportShoulder,
           shoulderZ: side > 0 ? -0.10 : -0.16,
-          elbowX: side > 0 ? -0.30 + flankLick * 0.05 : -0.58,
+          elbowX: side > 0 ? -0.32 + flankLick * 0.05 : -0.58,
           wristX: side > 0 ? 0.16 : 0.22,
           pawX: side > 0 ? 0.10 : 0.12,
         }, groomPose);
@@ -6063,21 +6037,26 @@ class ExpertMouse {
           shoulderProtraction: 0.02,
           shoulderX: side < 0 ? sameSideShoulder : supportShoulder,
           shoulderZ: side < 0 ? 0.10 : 0.16,
-          elbowX: side < 0 ? -0.30 + flankLick * 0.05 : -0.58,
+          elbowX: side < 0 ? -0.32 + flankLick * 0.05 : -0.58,
           wristX: side < 0 ? 0.16 : 0.22,
           pawX: side < 0 ? 0.10 : 0.12,
         }, groomPose);
       }
 
-      const hipTarget = faceWash ? 0.28 : 0.14;
-      const shankTarget = faceWash ? 0.74 : 0.62;
+      const hipTarget = faceWash ? 0.42 : 0.14;
+      const shankTarget = faceWash ? 0.88 : 0.62;
+      const ankleTarget = faceWash ? -0.62 : -0.48;
       this.hindL.rotation.x = THREE.MathUtils.lerp(this.hindL.rotation.x, hipTarget, groomPose);
       this.hindR.rotation.x = THREE.MathUtils.lerp(this.hindR.rotation.x, hipTarget, groomPose);
       this.shankL.rotation.x = THREE.MathUtils.lerp(this.shankL.rotation.x, shankTarget, groomPose);
       this.shankR.rotation.x = THREE.MathUtils.lerp(this.shankR.rotation.x, shankTarget, groomPose);
-      if (this.hindL._ankle) this.hindL._ankle.rotation.x = THREE.MathUtils.lerp(this.hindL._ankle.rotation.x, -0.48, groomPose);
-      if (this.hindR._ankle) this.hindR._ankle.rotation.x = THREE.MathUtils.lerp(this.hindR._ankle.rotation.x, -0.48, groomPose);
-      this.contactShadow.position.set(0, 0.018, -groomPose * 0.35);
+      if (this.hindL._ankle) this.hindL._ankle.rotation.x = THREE.MathUtils.lerp(this.hindL._ankle.rotation.x, ankleTarget, groomPose);
+      if (this.hindR._ankle) this.hindR._ankle.rotation.x = THREE.MathUtils.lerp(this.hindR._ankle.rotation.x, ankleTarget, groomPose);
+      this.contactShadow.position.set(
+        (this.effectiveSpineFlex?.bend || 0) * 0.18 * chonk,
+        0.018,
+        -groomPose * 0.35
+      );
       if (this.contactShadow.material) {
         this.contactShadow.material.opacity = THREE.MathUtils.lerp(0.92, 0.78, groomPose);
       }
@@ -6092,88 +6071,155 @@ class ExpertMouse {
     this.contactFrame.turnRate = turnRate;
     this.contactFrame.forwardAccel = forwardAccel;
 
-    // Head animation with irregular sniff pulses + active 8 Hz exploratory whisking
-    const calmIdle = !isMoving && speed < 0.45 && this.lowSpeedTimer > 0.6;
-    // Irregular sniff: combine multiple frequencies for biological plausibility
-    const sniffBase = Math.sin(time * 40.0 + this.timeOffset);
-    const sniffMod = Math.sin(time * 27.3 + this.timeOffset * 1.7) * 0.4;
-    const sniffBurst = Math.max(0, Math.sin(time * 3.2 + this.timeOffset)) * 0.6;
-    const sniffPulse = (sniffBase + sniffMod) * (0.4 + sniffBurst) * this.motion.sniffAmpMul;
+    // ═══ HEAD, SNOUT, JAW & ASYMMETRIC WHISKER KINEMATICS ═══
+    const calmIdle = !isMoving && speed < 0.45 && this.lowSpeedTimer > 0.6 && this.boutState.mode !== 'stretch-attend';
+    const stretchAttend = !isMoving && !groomingActive && !rearingActive && this.boutState.mode === 'stretch-attend';
+
+    // Update saccadic head scanner on its own deterministic RNG stream (never touches locomotion RNG).
+    let preTurnBiasYaw = 0;
+    if (!isMoving && !this.socialContact && !groomingActive && !rearingActive && !commandActive) {
+      const remainingPause = Math.max(
+        this.pauseTimer,
+        this.boutState.mode === 'pause-sniff' ? this.boutState.timer : 0
+      );
+      const wakeBlend = remainingPause > 0
+        ? (1.0 - THREE.MathUtils.smoothstep(remainingPause, 0.02, 0.36))
+        : 0;
+      if (wakeBlend > 0.01 && this.steering.lengthSq() > 1e-4) {
+        const steerYaw = Math.atan2(this.steering.x, this.steering.y);
+        preTurnBiasYaw = THREE.MathUtils.clamp(
+          Math.atan2(Math.sin(steerYaw - this.yawAngle), Math.cos(steerYaw - this.yawAngle)),
+          -0.55,
+          0.55
+        ) * wakeBlend;
+      }
+    }
+    if (!guiParams.isPaused && !IS_ANATOMY_QA) {
+      if (rearingActive && this.rearing.mode === 'unsupported') {
+        stepHeadScanState(this.headScan, dt, {
+          mode: 'rear-scan',
+          yawScale: this.motion.headIdleYawMul,
+          pitchScale: this.motion.headIdlePitchMul,
+        });
+      } else if (!isMoving && !this.socialContact && !groomingActive && !rearingActive) {
+        stepHeadScanState(this.headScan, dt, {
+          mode: stretchAttend ? 'stretch-attend' : (calmIdle ? 'calm-idle' : 'pause-sniff'),
+          yawScale: this.motion.headIdleYawMul,
+          pitchScale: this.motion.headIdlePitchMul,
+          biasYaw: preTurnBiasYaw,
+        });
+      }
+    }
+
+    // Irregular multi-harmonic sniffing & active 8 Hz exploratory whisking
+    const sniffBase = Math.sin(time * 41.0 + this.timeOffset);
+    const sniffMod = Math.sin(time * 27.3 + this.timeOffset * 1.7) * 0.42;
+    const sniffBurst = Math.max(0, Math.sin(time * 3.2 + this.timeOffset)) * 0.60;
+    const scanSniffGain = stretchAttend
+      ? 1.35
+      : ((rearingActive || this.socialContact) ? 1.25 : (0.75 + 0.45 * (this.headScan.sniffBurst || 0.5)));
+    const sniffPulse = (sniffBase + sniffMod) * (0.40 + sniffBurst) * this.motion.sniffAmpMul * scanSniffGain;
     const whiskSweep = (
-      Math.sin(time * 50.2 + this.timeOffset * 0.9) * 0.085
+      Math.sin(time * 50.2 + this.timeOffset * 0.9) * 0.088
       + Math.sin(time * 31.4 + this.timeOffset * 1.4) * 0.032
-    ) * (calmIdle ? 0.22 : 1.0);
-    if (this.socialContact) {
+    ) * (calmIdle ? 0.24 : 1.0);
+
+    // Unified 3-axis head target (pitch, yaw, roll) + cervical reach offset (x, y, z)
+    let headTargetPitch = 0;
+    let headTargetYaw = this.spineHeadYaw;
+    let headTargetRoll = 0;
+    let headOffTargetX = 0;
+    let headOffTargetY = 0;
+    let headOffTargetZ = 0;
+    let noseLiftY = 0;
+    let nosePulseScale = 1.0;
+    let protractL = 0.04;
+    let protractR = 0.04;
+    let padTiltX = -0.008;
+    let padRollZ = 0;
+
+    if (IS_ANATOMY_QA) {
+      headTargetPitch = 0;
+      headTargetYaw = this.spineHeadYaw;
+      headTargetRoll = 0;
+      protractL = 0.02;
+      protractR = 0.02;
+    } else if (this.socialContact) {
       const targetYaw = Math.atan2(this.socialTarget.x, this.socialTarget.y);
       let relYaw = targetYaw - (this.yawAngle + this.spineHeadYaw);
       if (relYaw > Math.PI) relYaw -= Math.PI * 2;
       if (relYaw < -Math.PI) relYaw += Math.PI * 2;
-      this.headGroup.rotation.y = this.spineHeadYaw
-        + THREE.MathUtils.clamp(relYaw, -0.52, 0.52) + sniffPulse * 0.032;
-      this.headGroup.rotation.x = -0.075 + sniffPulse * 0.030;
-      this.snoutTip.position.y = this.noseRestPosition.y + sniffPulse * 0.024;
-      const noseScalePulse = 1.0 + sniffPulse * 0.018;
-      this.snoutTip.scale.z = this.noseBaseScale.z * this.guiParams.snoutLength * noseScalePulse;
-      this.padL.rotation.y = 0.14 + sniffPulse * 0.060 + whiskSweep * 1.20;
-      this.padR.rotation.y = -0.14 - sniffPulse * 0.060 - whiskSweep * 1.20;
-      this.padL.rotation.x = -0.015 + sniffPulse * 0.008;
-      this.padR.rotation.x = -0.015 + sniffPulse * 0.008;
-      this.padL.rotation.z = sniffPulse * 0.009;
-      this.padR.rotation.z = -sniffPulse * 0.009;
+      const clampedRelYaw = THREE.MathUtils.clamp(relYaw, -0.56, 0.56);
+      headTargetYaw = this.spineHeadYaw + clampedRelYaw + sniffPulse * 0.026;
+      headTargetPitch = -0.082 + sniffPulse * 0.032;
+      headTargetRoll = THREE.MathUtils.clamp(-clampedRelYaw * 0.14, -0.10, 0.10);
+      headOffTargetZ = 0.055;
+      noseLiftY = sniffPulse * 0.025;
+      nosePulseScale = 1.0 + sniffPulse * 0.020;
+      protractL = 0.14 + sniffPulse * 0.055 + whiskSweep * 1.25;
+      protractR = 0.14 + sniffPulse * 0.055 + whiskSweep * 1.25;
+      padTiltX = -0.016 + sniffPulse * 0.008;
+      padRollZ = sniffPulse * 0.009;
     } else if (!isMoving) {
-      if (calmIdle) {
-        this.headGroup.rotation.y = THREE.MathUtils.lerp(this.headGroup.rotation.y, this.spineHeadYaw, 0.15);
-        this.headGroup.rotation.x *= 0.85;
-        this.snoutTip.position.y = this.noseRestPosition.y + sniffPulse * 0.006;
-        this.padL.rotation.y = 0.045 + sniffPulse * 0.012 + whiskSweep;
-        this.padR.rotation.y = -0.045 - sniffPulse * 0.012 - whiskSweep;
-        this.padL.rotation.x = -0.008;
-        this.padR.rotation.x = -0.008;
-        this.padL.rotation.z = 0;
-        this.padR.rotation.z = 0;
+      if (stretchAttend) {
+        headTargetYaw = this.spineHeadYaw + this.headScan.targetYaw * 0.85 + preTurnBiasYaw * 0.35;
+        headTargetPitch = this.headScan.targetPitch - 0.03 + sniffPulse * 0.024;
+        headTargetRoll = this.headScan.targetRoll;
+        headOffTargetY = -0.036;
+        headOffTargetZ = 0.095;
+        noseLiftY = sniffPulse * 0.026;
+        nosePulseScale = 1.0 + sniffPulse * 0.020;
+        protractL = 0.16 + sniffPulse * 0.048 + whiskSweep * 1.15;
+        protractR = 0.16 + sniffPulse * 0.048 + whiskSweep * 1.15;
+        padTiltX = -0.014 + sniffPulse * 0.007;
+        padRollZ = sniffPulse * 0.008;
+      } else if (calmIdle) {
+        headTargetYaw = this.spineHeadYaw + this.headScan.targetYaw * 0.65 + preTurnBiasYaw * 0.45;
+        headTargetPitch = this.headScan.targetPitch + sniffPulse * 0.006;
+        headTargetRoll = this.headScan.targetRoll * 0.65;
+        noseLiftY = sniffPulse * 0.007;
+        protractL = 0.035 + sniffPulse * 0.012 + whiskSweep;
+        protractR = 0.035 + sniffPulse * 0.012 + whiskSweep;
+        padTiltX = -0.008;
       } else {
-        const activeScan = !guiParams.isPaused
-          ? Math.sin(this.boutState.scanPhase) * 0.24
-          : 0;
-        this.headGroup.rotation.y = this.spineHeadYaw + (
-          activeScan
-          + Math.sin(time * 2.1 + this.timeOffset * 0.03) * 0.12
-          + Math.sin(time * 0.73 + this.timeOffset) * 0.045
-        ) * this.motion.headIdleYawMul;
-        this.headGroup.rotation.x = (
-          Math.sin(time * 3.2 + this.timeOffset * 0.05) * 0.048
-          + sniffPulse * 0.018
-        ) * this.motion.headIdlePitchMul;
-        this.snoutTip.position.y = this.noseRestPosition.y + sniffPulse * 0.022;
-        const noseScalePulse = 1.0 + sniffPulse * 0.016;
-        this.snoutTip.scale.z = this.noseBaseScale.z * this.guiParams.snoutLength * noseScalePulse;
-        this.padL.rotation.y = sniffPulse * 0.045 + 0.085 + whiskSweep;
-        this.padR.rotation.y = -sniffPulse * 0.045 - 0.085 - whiskSweep;
-        this.padL.rotation.x = -0.010 + sniffPulse * 0.006;
-        this.padR.rotation.x = -0.010 + sniffPulse * 0.006;
-        this.padL.rotation.z = sniffPulse * 0.007;
-        this.padR.rotation.z = -sniffPulse * 0.007;
+        headTargetYaw = this.spineHeadYaw + this.headScan.targetYaw + preTurnBiasYaw * 0.55;
+        headTargetPitch = this.headScan.targetPitch + sniffPulse * 0.020;
+        headTargetRoll = this.headScan.targetRoll;
+        noseLiftY = sniffPulse * 0.022;
+        nosePulseScale = 1.0 + sniffPulse * 0.017;
+        protractL = 0.095 + sniffPulse * 0.045 + whiskSweep;
+        protractR = 0.095 + sniffPulse * 0.045 + whiskSweep;
+        padTiltX = -0.010 + sniffPulse * 0.006;
+        padRollZ = sniffPulse * 0.007;
       }
     } else {
       const turnAmount = this.velocity.x * this.heading.y - this.velocity.y * this.heading.x;
-      // Expressive rodent head-lead into turns + vestibulo-colic pitch stabilization
+      // Anticipatory rodent head-lead into turns (responds to both steering error and active yaw rate)
       const headLeadYaw = THREE.MathUtils.clamp(
-        this.yawErr * 0.42 + turnRate * 0.045 + turnAmount * 0.045,
-        -0.44,
-        0.44
+        this.yawErr * 0.50 + turnRate * 0.165 + turnAmount * 0.045,
+        -0.54,
+        0.54
       );
-      const headStab = Math.sin(this.locomotionTime * 3.8) * 0.018;
-      this.headGroup.rotation.set(
-        Math.sin(time * 1.8) * 0.026 + headStab - Math.min(speedNorm, 1.0) * 0.022,
-        this.spineHeadYaw + headLeadYaw,
-        -headLeadYaw * 0.08
+      // Vestibulo-colic reflex (VCR): stabilize head level against torso pitch/roll + stride bob.
+      const vcrPitch = -this.bodyDyn.pitch * 0.62 - this.motor.bodyOscillation() * 0.022;
+      const vcrRoll = -this.bodyDyn.roll * 0.56;
+      const runBob = Math.sin(time * 2.1 + this.timeOffset * 0.07) * 0.016;
+      headTargetPitch = THREE.MathUtils.clamp(
+        vcrPitch + runBob - Math.min(speedNorm, 1.0) * 0.032 + sniffPulse * 0.007,
+        -0.28,
+        0.24
       );
-      this.snoutTip.position.y = this.noseRestPosition.y + sniffPulse * 0.010;
-      this.padL.rotation.y = -0.06 + whiskSweep * 1.25;
-      this.padR.rotation.y = 0.06 - whiskSweep * 1.25;
-      this.padL.rotation.x = 0.010; this.padR.rotation.x = 0.010;
-      this.padL.rotation.z = 0; this.padR.rotation.z = 0;
+      headTargetYaw = this.spineHeadYaw + headLeadYaw;
+      headTargetRoll = THREE.MathUtils.clamp(vcrRoll - headLeadYaw * 0.11, -0.19, 0.19);
+      headOffTargetX = THREE.MathUtils.clamp(headLeadYaw * 0.11, -0.065, 0.065);
+      headOffTargetZ = Math.min(speedNorm, 1.0) * 0.032;
+      noseLiftY = sniffPulse * 0.011;
+      protractL = -0.045 + whiskSweep * 1.20;
+      protractR = -0.045 + whiskSweep * 1.20;
+      padTiltX = 0.008;
     }
+
+    // Rearing head counter-pitch (horizon stabilization) + alert air-sniffing glances
     if (rear > 0) {
       const supported = this.rearing.mode === 'wall-supported';
       const poseAmount = THREE.MathUtils.clamp(
@@ -6181,74 +6227,127 @@ class ExpertMouse {
         0,
         1
       );
-      this.headGroup.rotation.x += poseAmount * (supported ? 0.72 : 0.66);
-      if (!supported) {
-        this.headGroup.rotation.y += Math.sin(
-          this.rearing.elapsed * 2.0 + this.timeOffset * 0.015
-        ) * poseAmount * 0.07;
-      }
-    }
-    if (this.lowerLip && this.lowerLipRestY !== undefined) {
-      const lickOpen = groom > 0
-        ? THREE.MathUtils.clamp(groom / Math.max(this.grooming.peakAmount, 0.01), 0, 1)
-          * (this.grooming.mode === 'face-wash' ? pawLick : flankLick) * 0.006
+      const rearScanYaw = !supported && !guiParams.isPaused
+        ? this.headScan.targetYaw * 0.88
+        : (!supported ? Math.sin(this.rearing.elapsed * 2.0 + this.timeOffset * 0.015) * 0.07 : 0);
+      const rearScanPitch = !supported && !guiParams.isPaused
+        ? this.headScan.targetPitch * 0.55 + sniffPulse * 0.018
         : 0;
-      const sniffTwitch = !guiParams.isPaused && !calmIdle
-        ? Math.max(0, sniffPulse) * 0.0018
+      const rearScanRoll = !supported && !guiParams.isPaused
+        ? this.headScan.targetRoll * 0.75
         : 0;
-      this.lowerLip.position.y = this.lowerLipRestY - lickOpen - sniffTwitch;
+      headTargetPitch = THREE.MathUtils.lerp(
+        headTargetPitch,
+        (supported ? 0.72 : 0.66) + rearScanPitch,
+        poseAmount
+      );
+      headTargetYaw = THREE.MathUtils.lerp(
+        headTargetYaw,
+        this.spineHeadYaw + rearScanYaw,
+        poseAmount
+      );
+      headTargetRoll = THREE.MathUtils.lerp(headTargetRoll, rearScanRoll, poseAmount);
+      protractL = THREE.MathUtils.lerp(protractL, 0.13 + sniffPulse * 0.035 + whiskSweep * 1.1, poseAmount);
+      protractR = THREE.MathUtils.lerp(protractR, 0.13 + sniffPulse * 0.035 + whiskSweep * 1.1, poseAmount);
     }
+
+    // Grooming head pose & whisker coupling (syntactic face-wash + sweeping flank-groom)
     if (groom > 0) {
       const groomPose = THREE.MathUtils.clamp(
         groom / Math.max(this.grooming.peakAmount, 0.01),
         0,
         1
       );
-      if (this.grooming.mode === 'face-wash') {
-        this.headGroup.position.y -= groomPose * (
-          0.05 + washStroke * 0.025 + pawLick * 0.015
-        );
-        this.headGroup.position.z -= groomPose * 0.04;
-        this.headGroup.rotation.x = THREE.MathUtils.lerp(
-          this.headGroup.rotation.x,
-          0.50 + washStroke * 0.13 + pawLick * 0.05,
-          groomPose
-        );
-        this.headGroup.rotation.y = THREE.MathUtils.lerp(
-          this.headGroup.rotation.y,
-          -pawLead * 0.13,
-          groomPose
-        );
-        this.headGroup.rotation.z = THREE.MathUtils.lerp(
-          this.headGroup.rotation.z,
-          pawLead * 0.055,
-          groomPose
-        );
-        this.snoutTip.position.y -= groomPose * (
-          washStroke * 0.017 + pawLick * 0.014
-        );
-      } else {
-        const side = this.grooming.side;
-        this.headGroup.position.x += side * groomPose * (0.08 + flankLick * 0.025);
-        this.headGroup.position.y -= groomPose * (0.02 + flankLick * 0.035);
-        this.headGroup.position.z -= groomPose * (0.12 + flankLick * 0.04);
-        this.headGroup.rotation.x = THREE.MathUtils.lerp(
-          this.headGroup.rotation.x,
-          0.15 + flankLick * 0.09,
-          groomPose
-        );
-        this.headGroup.rotation.y = THREE.MathUtils.lerp(
-          this.headGroup.rotation.y,
-          side * (1.30 + flankLick * 0.12),
-          groomPose
-        );
-        this.headGroup.rotation.z = THREE.MathUtils.lerp(
-          this.headGroup.rotation.z,
-          -side * (0.18 + flankLick * 0.035),
-          groomPose
-        );
-        this.snoutTip.position.y -= groomPose * (0.014 + flankLick * 0.026);
+      const isFaceWashMode = this.grooming.mode === 'face-wash';
+      const targetGroomYaw = this.spineHeadYaw + groomMotion.headYaw;
+      headTargetPitch = THREE.MathUtils.lerp(headTargetPitch, groomMotion.headPitch, groomPose);
+      headTargetYaw = THREE.MathUtils.lerp(headTargetYaw, targetGroomYaw, groomPose);
+      headTargetRoll = THREE.MathUtils.lerp(headTargetRoll, groomMotion.headRoll, groomPose);
+      headOffTargetX = THREE.MathUtils.lerp(headOffTargetX, groomMotion.headOffsetX, groomPose);
+      headOffTargetY = THREE.MathUtils.lerp(headOffTargetY, groomMotion.headOffsetY, groomPose);
+      headOffTargetZ = THREE.MathUtils.lerp(headOffTargetZ, groomMotion.headOffsetZ, groomPose);
+      noseLiftY -= groomPose * (
+        isFaceWashMode
+          ? (washStroke * 0.016 + pawLick * 0.016)
+          : (0.014 + flankLick * 0.026)
+      );
+      protractL = THREE.MathUtils.lerp(protractL, groomMotion.whiskerSweepL, groomPose);
+      protractR = THREE.MathUtils.lerp(protractR, groomMotion.whiskerSweepR, groomPose);
+    }
+
+    // Integrate smooth 3-axis head orientation & cervical translation.
+    // On first initialization (including paused QA frames), snap directly to target;
+    // when user pauses mid-simulation, hold cleanly without drift.
+    if (!this.headDynInitialized) {
+      this.headDyn = stepHeadOrientation(
+        this.headDyn,
+        { pitch: headTargetPitch, yaw: headTargetYaw, roll: headTargetRoll },
+        0
+      );
+      this.headOffsetDyn.x = headOffTargetX;
+      this.headOffsetDyn.y = headOffTargetY;
+      this.headOffsetDyn.z = headOffTargetZ;
+      this.headDynInitialized = true;
+    } else if (!guiParams.isPaused) {
+      const headStiffness = groomingActive ? 220 : (this.headScan.saccadeAge < 0.22 ? 195 : 150);
+      const headDamping = groomingActive ? 28 : 23;
+      this.headDyn = stepHeadOrientation(
+        this.headDyn,
+        { pitch: headTargetPitch, yaw: headTargetYaw, roll: headTargetRoll },
+        dt,
+        { stiffness: headStiffness, damping: headDamping }
+      );
+      const offAlpha = 1.0 - Math.exp(-16.0 * dt);
+      this.headOffsetDyn.x += (headOffTargetX - this.headOffsetDyn.x) * offAlpha;
+      this.headOffsetDyn.y += (headOffTargetY - this.headOffsetDyn.y) * offAlpha;
+      this.headOffsetDyn.z += (headOffTargetZ - this.headOffsetDyn.z) * offAlpha;
+    }
+
+    this.headGroup.position.set(
+      spineHeadBaseX + this.headOffsetDyn.x,
+      spineHeadBaseY + this.headOffsetDyn.y,
+      spineHeadBaseZ + this.headOffsetDyn.z
+    );
+    this.headGroup.rotation.set(this.headDyn.pitch, this.headDyn.yaw, this.headDyn.roll);
+    this.snoutTip.position.y = this.noseRestPosition.y + noseLiftY;
+    this.snoutTip.scale.z = this.noseBaseScale.z * this.guiParams.snoutLength * nosePulseScale;
+
+    // Asymmetric rodent whisking (Towal & Hartmann 2006):
+    // - Turning/looking left (+headRelYaw) protracts RIGHT (outer) whiskers forward & retracts LEFT (inner).
+    // - Running flush beside a wall sweeps wall-side whiskers gently back while flaring open-side pad.
+    const headRelYaw = this.headDyn.yaw - this.spineHeadYaw;
+    if (!groomingActive && !IS_ANATOMY_QA) {
+      const turnWhiskAsym = THREE.MathUtils.clamp(headRelYaw * 0.22 + turnRate * 0.025, -0.10, 0.10);
+      protractL -= turnWhiskAsym * 0.72;
+      protractR += turnWhiskAsym;
+      if (nearest.walled && wallDist < 3.4) {
+        const wallStrength = THREE.MathUtils.smoothstep(3.4 - wallDist, 0, 2.0);
+        // Dot inward wall normal with mouse's LEFT vector (heading.y, -heading.x):
+        // negative means wall is on the LEFT side (inward normal points right).
+        const wallOnLeft = -(nearest.normalX * this.heading.y - nearest.normalZ * this.heading.x);
+        protractL -= Math.max(0, wallOnLeft) * wallStrength * 0.085;
+        protractR -= Math.max(0, -wallOnLeft) * wallStrength * 0.085;
       }
+    }
+    // Verified pad sign: negative rotY protracts padL forward (+Z); positive rotY protracts padR forward (+Z).
+    this.padL.rotation.y = -THREE.MathUtils.clamp(protractL, -0.26, 0.28);
+    this.padR.rotation.y = THREE.MathUtils.clamp(protractR, -0.26, 0.28);
+    this.padL.rotation.x = padTiltX;
+    this.padR.rotation.x = padTiltX;
+    this.padL.rotation.z = padRollZ;
+    this.padR.rotation.z = -padRollZ;
+
+    // Lower lip / chin lapping during grooming & micro-twitch during active sniffing
+    if (this.lowerLip && this.lowerLipRestY !== undefined) {
+      const lickOpen = groom > 0
+        ? THREE.MathUtils.clamp(groom / Math.max(this.grooming.peakAmount, 0.01), 0, 1)
+          * jawLick * 0.0125
+        : 0;
+      const sniffTwitch = !guiParams.isPaused && !calmIdle && !IS_ANATOMY_QA
+        ? Math.max(0, sniffPulse) * 0.0022
+        : 0;
+      this.lowerLip.position.y = this.lowerLipRestY - lickOpen - sniffTwitch;
+      this.lowerLip.rotation.x = lickOpen * 16.0;
     }
 
     // The cervical mantle follows a fraction of local head translation and
@@ -6259,11 +6358,11 @@ class ExpertMouse {
     this.neckMesh.position.x += headOffsetX * 0.48;
     this.neckMesh.position.y += headOffsetY * 0.36;
     this.neckMesh.position.z += headOffsetZ * 0.32;
-    this.neckMesh.rotation.x += this.headGroup.rotation.x * 0.24;
+    this.neckMesh.rotation.x += this.headGroup.rotation.x * 0.26;
     this.neckMesh.rotation.y += (this.headGroup.rotation.y - this.spineHeadYaw) * 0.32;
     this.neckMesh.rotation.z += this.headGroup.rotation.z * 0.26;
 
-    // ═══ EAR MICRO-TWITCHES & DYNAMIC PIN-BACK ═══
+    // ═══ EAR MICRO-TWITCHES, ACOUSTIC ORIENTATION, PRICK & GROOMING FOLD ═══
     if (this.earL && this.earR && this.earMicro.baseRotL) {
       if (!guiParams.isPaused) {
         this.earMicro.twitchTimerL += dt;
@@ -6282,37 +6381,48 @@ class ExpertMouse {
         this.earMicro.twitchAngleL *= Math.exp(-4.0 * dt);
         this.earMicro.twitchAngleR *= Math.exp(-4.0 * dt);
       }
-      // Locomotion secondary bounce + aerodynamic/social ear pin-back
+      // Locomotion secondary bounce + acoustic ear orientation + alert prick + aerodynamic pin-back
       const earBounce = isMoving ? Math.sin(this.locomotionTime * 5.0) * 0.022 : 0;
-      const earScan = Math.sin(time * 0.72 + this.timeOffset * 0.013) * 0.026;
+      const earScan = Math.sin(time * 0.72 + this.timeOffset * 0.013) * 0.024;
+      const earGazeSwivel = IS_ANATOMY_QA ? 0 : THREE.MathUtils.clamp(headRelYaw * 0.16, -0.09, 0.09);
       const pin = this.earPinAmount || 0;
-      this.earL.rotation.z = this.earMicro.baseRotL.z + this.earMicro.twitchAngleL + earBounce - pin * 0.28;
-      this.earR.rotation.z = this.earMicro.baseRotR.z + this.earMicro.twitchAngleR - earBounce + pin * 0.28;
-      this.earL.rotation.x = this.earMicro.baseRotL.x - pin * 0.42 + this.earMicro.twitchAngleL * 0.5;
-      this.earR.rotation.x = this.earMicro.baseRotR.x - pin * 0.42 + this.earMicro.twitchAngleR * 0.5;
-      this.earL.rotation.y = this.earMicro.baseRotL.y + earScan + pin * 0.16 + this.earMicro.twitchAngleL * 0.25;
-      this.earR.rotation.y = this.earMicro.baseRotR.y - earScan - pin * 0.16 + this.earMicro.twitchAngleR * 0.25;
+      const prick = IS_ANATOMY_QA ? 0 : (this.earPrickAmount || 0);
+      this.earL.rotation.z = this.earMicro.baseRotL.z + this.earMicro.twitchAngleL + earBounce - pin * 0.28 + prick * 0.07;
+      this.earR.rotation.z = this.earMicro.baseRotR.z + this.earMicro.twitchAngleR - earBounce + pin * 0.28 - prick * 0.07;
+      this.earL.rotation.x = this.earMicro.baseRotL.x - pin * 0.42 + prick * 0.15 + this.earMicro.twitchAngleL * 0.5;
+      this.earR.rotation.x = this.earMicro.baseRotR.x - pin * 0.42 + prick * 0.15 + this.earMicro.twitchAngleR * 0.5;
+      // Verified ear cup sign: +rotY turns both ear cups toward +X (LEFT) gaze direction.
+      this.earL.rotation.y = this.earMicro.baseRotL.y + earScan + earGazeSwivel + pin * 0.16 + this.earMicro.twitchAngleL * 0.25;
+      this.earR.rotation.y = this.earMicro.baseRotR.y - earScan + earGazeSwivel - pin * 0.16 + this.earMicro.twitchAngleR * 0.25;
       if (groom > 0) {
-        const groomPose = THREE.MathUtils.clamp(groom, 0, 1);
+        const groomPose = THREE.MathUtils.clamp(
+          groom / Math.max(this.grooming.peakAmount, 0.01),
+          0,
+          1
+        );
         if (this.grooming.mode === 'face-wash') {
-          this.earL.rotation.x += groomPose * leftWashStroke * 0.075;
-          this.earR.rotation.x += groomPose * rightWashStroke * 0.075;
-          this.earL.rotation.z -= groomPose * leftWashStroke * 0.050;
-          this.earR.rotation.z += groomPose * rightWashStroke * 0.050;
+          // Verified sign: negative rotX folds pinna backward/down; -/+rotZ flattens outward under wiping paws.
+          const foldL = groomMotion.earFoldL || 0;
+          const foldR = groomMotion.earFoldR || 0;
+          this.earL.rotation.x -= groomPose * (0.05 + foldL * 0.48);
+          this.earR.rotation.x -= groomPose * (0.05 + foldR * 0.48);
+          this.earL.rotation.z -= groomPose * (0.04 + foldL * 0.30);
+          this.earR.rotation.z += groomPose * (0.04 + foldR * 0.30);
         } else {
           const side = this.grooming.side;
+          this.earL.rotation.x -= groomPose * (groomMotion.earFoldL || 0) * 0.22;
+          this.earR.rotation.x -= groomPose * (groomMotion.earFoldR || 0) * 0.22;
           this.earL.rotation.y += side > 0
-            ? groomPose * (0.07 + flankLick * 0.025)
+            ? groomPose * (0.08 + flankLick * 0.03)
             : -groomPose * 0.03;
           this.earR.rotation.y += side < 0
-            ? -groomPose * (0.07 + flankLick * 0.025)
+            ? -groomPose * (0.08 + flankLick * 0.03)
             : groomPose * 0.03;
         }
       }
     }
 
-    // Subtle rodent blink/wince cycle. It briefly compresses the glossy eye
-    // layer rather than adding human-like eyelids.
+    // Subtle rodent blink/wince cycle + per-eye protective squint synchronized with paw passage.
     if (this.eyeL && this.eyeR && this.blink) {
       if (!guiParams.isPaused) {
         this.blink.timer += dt;
@@ -6328,23 +6438,20 @@ class ExpertMouse {
       const blinkAmount = this.blink.phase < 1.0
         ? Math.sin(this.blink.phase * Math.PI)
         : 0.0;
-      const groomSquint = (groom > 0 && this.grooming.mode === 'face-wash')
-        ? THREE.MathUtils.clamp(groom / Math.max(this.grooming.peakAmount, 0.01), 0, 1) * 0.34
+      const groomScale = groom > 0
+        ? THREE.MathUtils.clamp(groom / Math.max(this.grooming.peakAmount, 0.01), 0, 1)
         : 0.0;
-      const closeAmount = Math.min(1.0, blinkAmount + groomSquint);
-      const eyeY = 0.92 * (1.0 - closeAmount * 0.60);
-      const corneaY = 0.92 * (1.0 - closeAmount * 0.62);
-      this.eyeL.scale.y = eyeY;
-      this.eyeR.scale.y = eyeY;
-      this.corneaL.scale.y = corneaY;
-      this.corneaR.scale.y = corneaY;
+      const closeL = Math.min(1.0, blinkAmount + groomScale * (groomMotion.eyeSquintL || 0));
+      const closeR = Math.min(1.0, blinkAmount + groomScale * (groomMotion.eyeSquintR || 0));
+      this.eyeL.scale.y = 0.92 * (1.0 - closeL * 0.62);
+      this.eyeR.scale.y = 0.92 * (1.0 - closeR * 0.62);
+      this.corneaL.scale.y = 0.92 * (1.0 - closeL * 0.64);
+      this.corneaR.scale.y = 0.92 * (1.0 - closeR * 0.64);
       if (this.upperLidL && this.lowerLidL && this.upperLidR && this.lowerLidR) {
-        const lidScaleY = 0.80 * (1.0 - closeAmount * 0.52);
-        const lowScaleY = 0.76 * (1.0 - closeAmount * 0.48);
-        this.upperLidL.scale.y = lidScaleY;
-        this.upperLidR.scale.y = lidScaleY;
-        this.lowerLidL.scale.y = lowScaleY;
-        this.lowerLidR.scale.y = lowScaleY;
+        this.upperLidL.scale.y = 0.80 * (1.0 - closeL * 0.54);
+        this.upperLidR.scale.y = 0.80 * (1.0 - closeR * 0.54);
+        this.lowerLidL.scale.y = 0.76 * (1.0 - closeL * 0.50);
+        this.lowerLidR.scale.y = 0.76 * (1.0 - closeR * 0.50);
       }
     }
 
@@ -6352,12 +6459,21 @@ class ExpertMouse {
     // Tracking visibility
     this.syncTrackingVisibility(guiParams.showTrackingKeypoints);
 
-    // Live adjustments — thorax/abdomen breathing differentiation
-    const breathFreq = isMoving ? this.motion.breathMoveFreq : this.motion.breathIdleFreq;
-    const breathAmp = isMoving ? this.motion.breathMoveAmp : this.motion.breathIdleAmp;
-    const breathPhase = time * breathFreq;
-    const thoraxBreath = Math.sin(breathPhase) * breathAmp;
-    const abdomenBreath = Math.sin(breathPhase - 0.4) * breathAmp * 1.3; // abdomen lags & is larger
+    // Live adjustments — continuous-phase thorax/abdomen breathing coupled to locomotor/sniffing arousal
+    const targetBreathFreq = isMoving
+      ? this.motion.breathMoveFreq
+      : ((stretchAttend || this.socialContact || rearingActive)
+        ? this.motion.breathIdleFreq * 1.28
+        : this.motion.breathIdleFreq);
+    const breathAmp = isMoving
+      ? this.motion.breathMoveAmp
+      : (groomingActive ? this.motion.breathIdleAmp * 1.15 : this.motion.breathIdleAmp);
+    if (!guiParams.isPaused) {
+      this.currentBreathFreq += (targetBreathFreq - this.currentBreathFreq) * (1.0 - Math.exp(-4.5 * dt));
+      this.breathPhase = (this.breathPhase + dt * this.currentBreathFreq) % (Math.PI * 200);
+    }
+    const thoraxBreath = Math.sin(this.breathPhase) * breathAmp;
+    const abdomenBreath = Math.sin(this.breathPhase - 0.4) * breathAmp * 1.3; // abdomen lags & is larger
     this.bodyMesh.scale.x = this.guiParams.chonkiness + thoraxBreath * 0.35;
     this.bodyMesh.scale.y = this.guiParams.chonkiness + abdomenBreath * 0.3;
     this.bodyMesh.scale.z = this.guiParams.bodyLength + thoraxBreath;
@@ -6384,10 +6500,11 @@ class ExpertMouse {
       this.guiParams.headSize * 0.94,
       this.guiParams.headSize * 1.03
     );
-    if (calmIdle || (isMoving && !this.socialContact)) {
+    if (calmIdle || (isMoving && !this.socialContact) || IS_ANATOMY_QA) {
       this.resetNoseScale();
     } else {
-      this.snoutTip.scale.x = this.noseBaseScale.x;
+      const nostrilFlare = 1.0 + Math.max(0, sniffPulse) * 0.014;
+      this.snoutTip.scale.x = this.noseBaseScale.x * nostrilFlare;
       this.snoutTip.scale.y = this.noseBaseScale.y;
     }
     this.prevVelocity.copy(this.velocity);
@@ -7167,22 +7284,49 @@ function repositionMiceForArena(arenaSpec) {
     m.heading.copy(dir);
     m.yawAngle = Math.atan2(dir.x, dir.y);
     m.prevHeadingAngle = m.yawAngle;
+    m.yawVel = 0;
+    m.yawErr = 0;
     m.mesh.rotation.y = m.yawAngle;
     const launchSpeed = Math.min(Math.max(m.velocity.length(), 1.2), guiParams.maxSpeed * 0.45);
     m.velocity.set(dir.x * launchSpeed, dir.y * launchSpeed);
     m.prevVelocity.copy(m.velocity);
-    m.lastPos.set(pose.position[0], pose.position[1]);
-    m.stuckTimer = 0;
     m.lowSpeedTimer = 0;
     m.arenaTarget = null;
     m.arenaTargetTimer = 0;
-    if (m.rearing.mode === 'wall-supported') {
+    m.headDyn = { pitch: 0, yaw: 0, roll: 0, pitchV: 0, yawV: 0, rollV: 0 };
+    m.headOffsetDyn.x = 0;
+    m.headOffsetDyn.y = 0;
+    m.headOffsetDyn.z = 0;
+    m.headDynInitialized = false;
+    m.spineFlex.bend = 0; m.spineFlex.bendV = 0;
+    m.spineFlex.sCurve = 0; m.spineFlex.sCurveV = 0;
+    m.spineFlex.arch = 0; m.spineFlex.archV = 0;
+    m.spineFlex.stretch = 0; m.spineFlex.stretchV = 0;
+    m.effectiveSpineFlex = null;
+    m.earPinAmount = 0;
+    m.earPrickAmount = 0;
+    m.lastGroomingMotion = IDLE_GROOMING_MOTION;
+    if (m.grooming.mode !== 'none') {
+      m.grooming.mode = 'none';
+      m.grooming.phase = 'idle';
+      m.grooming.phaseTime = 0;
+      m.grooming.elapsed = 0;
+      m.groomAmount = 0;
+      m.groomVel = 0;
+    }
+    if (m.rearing.mode !== 'none') {
       m.rearing.mode = 'none';
       m.rearing.phase = 'idle';
       m.rearAmount = 0;
       m.rearVel = 0;
       m.rearing.angle = 0;
       m.rearing.angularVelocity = 0;
+      m.rearing.rearFeetPlanted = false;
+      m.rearing.rearSupportReleased = false;
+    }
+    if (m.rig) {
+      m.rig.position.set(0, m.bodyDyn?.y ?? 1.16, 0);
+      m.rig.rotation.set(0, 0, 0);
     }
     for (const foot of m.footPlants) {
       foot.planted = false;
@@ -9660,6 +9804,9 @@ function updateCollisionTelemetry() {
     trackId: mouse.trackId,
     mode: mouse.grooming.mode,
     phase: mouse.grooming.phase,
+    stage: mouse.grooming.mode !== 'none'
+      ? (mouse.lastGroomingMotion?.stage || 'idle')
+      : 'idle',
     amount: Number(mouse.groomAmount.toFixed(4)),
     pawContactError: Number(mouse.groomingPawContactError.toFixed(4)),
     supportError: Number(mouse.groomingSupportError.toFixed(4)),

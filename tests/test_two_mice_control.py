@@ -318,3 +318,70 @@ def test_action_spec_decoder_and_commands_are_bounded_and_deterministic():
         -result["mirroredAbduction"][1]
     )
     assert result["clipUnknownThrows"] is True
+
+
+def test_curved_walk_accounts_for_outer_paw_travel_and_soft_landings():
+    result = run_control(
+        """
+        const straight = C.computeDescendingDrive({ speed: 4, yawRate: 0 });
+        const curved = C.computeDescendingDrive({ speed: 4, yawRate: 2 });
+        const reversed = C.computeDescendingDrive({ speed: 4, yawRate: -2 });
+        const cpg = new C.MouseLimbCPG({ gait: 'walk' });
+        function lift(s) {
+          cpg.phases[0] = s * (1 - cpg.duty);
+          return cpg.limbState(0).lift;
+        }
+        console.log(JSON.stringify({straight: straight.frequencyHz, curved: curved.frequencyHz,
+          reversed: reversed.frequencyHz, lift: [lift(0.001), lift(0.5), lift(0.999)]}));
+        """
+    )
+    assert result["straight"] < result["curved"] == result["reversed"]
+    assert result["lift"] == pytest.approx([0, 1, 0], abs=0.0001)
+
+
+def test_scapular_protraction_and_turning_lateral_stepping_match_body_kinematics():
+    result = run_control(
+        """
+        const cpg = new C.MouseLimbCPG({ gait: 'trot' });
+        // Rest/arrested pose keeps scapula and lateral abduction strictly at neutral even if yaw residual exists.
+        const rest = C.decodeLocomotorTargets(cpg, { turn: 0.9, speedNorm: 0, direction: 1 }, { amplitude: 0 });
+
+        // Force LF to peak forward stroke (swing end -> stance start: phase = 1 - duty, stroke = +1).
+        cpg.phases = [1 - cpg.duty, 1 - cpg.duty, 1 - cpg.duty, 1 - cpg.duty];
+        const straightFwd = C.decodeLocomotorTargets(
+          cpg, { turn: 0, speedNorm: 0.6, direction: 1 }, { amplitude: 0.9 }
+        );
+        const leftTurnPivot = C.decodeLocomotorTargets(
+          cpg, { turn: 0.9, speedNorm: 0.0, direction: 1 }, { amplitude: 0.5 }
+        );
+        const rightTurnPivot = C.decodeLocomotorTargets(
+          cpg, { turn: -0.9, speedNorm: 0.0, direction: 1 }, { amplitude: 0.5 }
+        );
+
+        // Retracted stance end (phase near 1.0 -> stroke = -1).
+        cpg.phases = [0.999, 0.999, 0.999, 0.999];
+        const straightBack = C.decodeLocomotorTargets(
+          cpg, { turn: 0, speedNorm: 0.6, direction: 1 }, { amplitude: 0.9 }
+        );
+
+        console.log(JSON.stringify({
+          restProtract: rest.shoulder_protract_LF,
+          restForeAbductL: rest.shoulder_abduct_LF,
+          restHindAbductL: rest.hip_abduct_LH,
+          fwdProtract: straightFwd.shoulder_protract_LF,
+          backProtract: straightBack.shoulder_protract_LF,
+          leftTurnForeAbductL: leftTurnPivot.shoulder_abduct_LF,
+          rightTurnForeAbductL: rightTurnPivot.shoulder_abduct_LF,
+          leftTurnHindAbductL: leftTurnPivot.hip_abduct_LH,
+          rightTurnHindAbductL: rightTurnPivot.hip_abduct_LH,
+        }));
+        """
+    )
+    assert result["restProtract"] == pytest.approx(0.0, abs=1e-9)
+    assert result["restForeAbductL"] == pytest.approx(-0.04, abs=1e-9)
+    assert result["restHindAbductL"] == pytest.approx(0.0, abs=1e-9)
+    assert result["fwdProtract"] > 0.025
+    assert result["backProtract"] < -0.025
+    # Left turn (+turn) shifts forelimbs toward +X (+rotZ) and hindlimbs toward -X (-rotZ) on touchdown.
+    assert result["leftTurnForeAbductL"] > result["rightTurnForeAbductL"] + 0.12
+    assert result["leftTurnHindAbductL"] < result["rightTurnHindAbductL"] - 0.08

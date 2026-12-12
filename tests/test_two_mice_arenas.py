@@ -739,3 +739,32 @@ def test_arena_atmosphere_metadata_and_instanced_apparatus_visuals():
     assert result["morrisHasUpdateHook"] is True
     assert result["enrichedGaussianMeshes"] == 2
     assert result["enrichedHasUpdateHook"] is True
+
+
+def test_wall_contacts_only_remove_inward_speed_at_each_surface():
+    result = _run_js(
+        """
+        import {resolveArenaPosition, getArenaSpec}
+          from './annolid/gui/assets/threejs/two_mice_arenas.js';
+        const rect = getArenaSpec('open_field');
+        const circle = getArenaSpec('circular_open_field');
+        function resolve(arena, x, z, vx, vz) {
+          const hit = resolveArenaPosition(arena, x, z, vx, vz, 0, 1);
+          return [hit.hitWall, hit.vx, hit.vz];
+        }
+        console.log(JSON.stringify([
+          resolve(rect, 100, 100, 0, 0),
+          resolve(rect, 100, 100, 2, 3),
+          resolve(rect, 100, 0, 2, -3),
+          resolve(rect, 100, 0, -2, 3),
+          resolve(circle, 100, 0, 2, -3),
+        ]));
+        """
+    )
+    assert result == [
+        [True, 0, 0],
+        [True, 0, 0],
+        [True, 0, -3],
+        [True, -2, 3],
+        [True, 0, -3],
+    ]

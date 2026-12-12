@@ -1112,10 +1112,20 @@ export function resolveArenaPosition(
   let nvz = vz;
   let hitWall = false;
   let nextWallFollowDir = wallFollowDir;
-  let lastHitNormalX = 0;
-  let lastHitNormalZ = 0;
   let lastHitTangentX = 0;
   let lastHitTangentZ = 0;
+
+  // Resolve each surface as it is touched. At a corner both normals matter.
+  // Positional correction must never impart speed to a resting animal.
+  function constrainVelocity(nx, nz, tx, tz) {
+    const vn = nvx * nx + nvz * nz;
+    if (vn < 0) {
+      nvx -= nx * vn;
+      nvz -= nz * vn;
+    }
+    lastHitTangentX = tx;
+    lastHitTangentZ = tz;
+  }
 
   const geom = arena.geometry;
   const computeMarginForNormal = (nx, nz) => Math.max(
@@ -1152,22 +1162,22 @@ export function resolveArenaPosition(
       if (px > geom.halfX - mPosX) {
         px = geom.halfX - mPosX;
         hitWall = true; iterMoved = true;
-        lastHitNormalX = -1; lastHitNormalZ = 0; lastHitTangentX = 0; lastHitTangentZ = 1;
+        constrainVelocity(-1, 0, 0, 1);
       }
       if (px < -geom.halfX + mNegX) {
         px = -geom.halfX + mNegX;
         hitWall = true; iterMoved = true;
-        lastHitNormalX = 1; lastHitNormalZ = 0; lastHitTangentX = 0; lastHitTangentZ = -1;
+        constrainVelocity(1, 0, 0, -1);
       }
       if (pz > geom.halfZ - mPosZ) {
         pz = geom.halfZ - mPosZ;
         hitWall = true; iterMoved = true;
-        lastHitNormalX = 0; lastHitNormalZ = -1; lastHitTangentX = -1; lastHitTangentZ = 0;
+        constrainVelocity(0, -1, -1, 0);
       }
       if (pz < -geom.halfZ + mNegZ) {
         pz = -geom.halfZ + mNegZ;
         hitWall = true; iterMoved = true;
-        lastHitNormalX = 0; lastHitNormalZ = 1; lastHitTangentX = 1; lastHitTangentZ = 0;
+        constrainVelocity(0, 1, 1, 0);
       }
     } else if (geom.type === 'circle') {
       const r = Math.hypot(px, pz);
@@ -1180,8 +1190,7 @@ export function resolveArenaPosition(
           px = (px / r) * maxR;
           pz = (pz / r) * maxR;
           hitWall = true; iterMoved = true;
-          lastHitNormalX = nx; lastHitNormalZ = nz;
-          lastHitTangentX = -nz; lastHitTangentZ = nx;
+          constrainVelocity(nx, nz, -nz, nx);
         }
       }
     } else if (geom.type === 'polygon') {
@@ -1203,8 +1212,7 @@ export function resolveArenaPosition(
           px += e.nx * push;
           pz += e.nz * push;
           hitWall = true; iterMoved = true;
-          lastHitNormalX = e.nx; lastHitNormalZ = e.nz;
-          lastHitTangentX = e.tx; lastHitTangentZ = e.tz;
+          constrainVelocity(e.nx, e.nz, e.tx, e.tz);
         }
       }
       for (let i = 0; i < geom.reflexVertices.length; i++) {
@@ -1221,8 +1229,7 @@ export function resolveArenaPosition(
           px += nx * push;
           pz += nz * push;
           hitWall = true; iterMoved = true;
-          lastHitNormalX = nx; lastHitNormalZ = nz;
-          lastHitTangentX = -nz; lastHitTangentZ = nx;
+          constrainVelocity(nx, nz, -nz, nx);
         }
       }
     }
@@ -1236,8 +1243,7 @@ export function resolveArenaPosition(
         px += c.normalX * push;
         pz += c.normalZ * push;
         hitWall = true; iterMoved = true;
-        lastHitNormalX = c.normalX; lastHitNormalZ = c.normalZ;
-        lastHitTangentX = c.tangentX; lastHitTangentZ = c.tangentZ;
+        constrainVelocity(c.normalX, c.normalZ, c.tangentX, c.tangentZ);
       }
     }
 
@@ -1252,14 +1258,8 @@ export function resolveArenaPosition(
     hitWall = true;
   }
 
-  if (hitWall && (lastHitNormalX !== 0 || lastHitNormalZ !== 0)) {
-    const vn = nvx * lastHitNormalX + nvz * lastHitNormalZ;
-    if (vn < 0) {
-      // Gently bounce normal component and deflect along the roomier tangent direction
-      nvx -= lastHitNormalX * vn * 1.22;
-      nvz -= lastHitNormalZ * vn * 1.22;
-    }
-    const minTurnSpeed = Math.max(maxSpeed * 0.36, 1.8);
+  if (lastHitTangentX !== 0 || lastHitTangentZ !== 0) {
+    // Choose a direction for the next steering step, never a collision kick.
     const probeDist = 2.6;
     const clearPos = arenaSignedDistance(
       arena,
@@ -1271,12 +1271,12 @@ export function resolveArenaPosition(
       px - lastHitTangentX * probeDist,
       pz - lastHitTangentZ * probeDist
     );
-    const tangentSign = clearPos >= clearNeg ? 1 : -1;
     const vt = nvx * lastHitTangentX + nvz * lastHitTangentZ;
-    const desiredVt = tangentSign * Math.max(Math.abs(vt), minTurnSpeed);
-    nvx += lastHitTangentX * (desiredVt - vt) * 0.72;
-    nvz += lastHitTangentZ * (desiredVt - vt) * 0.72;
-    nextWallFollowDir = tangentSign;
+    if (Math.abs(clearPos - clearNeg) > 0.15) {
+      nextWallFollowDir = clearPos > clearNeg ? 1 : -1;
+    } else if (Math.abs(vt) > 0.05 * maxSpeed) {
+      nextWallFollowDir = Math.sign(vt);
+    }
   }
 
   return {

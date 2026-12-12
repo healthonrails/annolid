@@ -247,6 +247,8 @@ def test_live_pause_cameras_and_subject_resource_lifecycle(scene_page):
         "rearing_qa=unsupported",
         "rearing_qa=wall-supported",
         "grooming_qa=face-wash",
+        "grooming_qa=flank-groom",
+        "grooming_qa=transition",
         "contact_qa=tail",
     ],
 )
@@ -258,6 +260,55 @@ def test_anatomy_and_behavior_poses_render(scene_page, query):
     assert telemetry["tailOverlap"] == "false"
     if "grooming_qa" in query:
         assert telemetry["groomingActive"] == "true"
+    if query == "grooming_qa=transition":
+        phases = []
+        max_foot_slip = 0.0
+        max_ground_err = 0.0
+        for f in range(13):
+            payload = page.evaluate("i => window.annolidPoseDataset.setFrame(i)", f)
+            obs = page.evaluate("window.annolidTwoMice.getObservation(1)")
+            phases.append(obs["behavior"]["groomingPhase"])
+            max_foot_slip = max(max_foot_slip, payload["image"]["maximum_foot_slip"])
+            max_ground_err = max(
+                max_ground_err, payload["image"]["maximum_paw_ground_error"]
+            )
+        final_obs = page.evaluate("window.annolidTwoMice.getObservation(1)")
+        assert "prepare" in phases and "active" in phases and "settle" in phases
+        assert final_obs["behavior"]["grooming"] == "none"
+        assert final_obs["behavior"]["groomingStage"] == "idle"
+        assert max_foot_slip <= 0.075
+        assert max_ground_err <= 0.10
+    if query == "grooming_qa=flank-groom":
+        obs = page.evaluate("window.annolidTwoMice.getObservation(1)")
+        groom_data = page.evaluate(
+            "JSON.parse(document.querySelector('#c').dataset.groomingBySubject)[0]"
+        )
+        assert abs(obs["spine"]["bend"]) > 0.40
+        assert groom_data["supportError"] <= 0.05
+    if query == "grooming_qa=face-wash":
+        stages = set()
+        max_reach_deficit = 0.0
+        max_paw_err = 0.0
+        max_foot_slip = 0.0
+        for f in range(14):
+            payload = page.evaluate("i => window.annolidPoseDataset.setFrame(i)", f)
+            obs = page.evaluate("window.annolidTwoMice.getObservation(1)")
+            g = page.evaluate(
+                "JSON.parse(document.querySelector('#c').dataset.groomingBySubject)[0]"
+            )
+            stages.add(obs["behavior"]["groomingStage"])
+            max_reach_deficit = max(max_reach_deficit, g["reachDeficit"])
+            max_paw_err = max(max_paw_err, g["pawContactError"])
+            max_foot_slip = max(max_foot_slip, payload["image"]["maximum_foot_slip"])
+        assert {
+            "elliptical-lick",
+            "unilateral-cheek",
+            "bilateral-overhead",
+            "muzzle-finish",
+        }.issubset(stages)
+        assert max_reach_deficit == 0.0
+        assert max_paw_err <= 0.12
+        assert max_foot_slip <= 0.05
     if "contact_qa=tail" in query:
         frame = page.evaluate("window.annolidPoseDataset.getFrame()")
         assert frame["image"]["maximum_tail_segment_length_error"] <= 0.05
@@ -411,7 +462,17 @@ def test_dataset_segmentation_masks_match_viewport_and_subjects(scene_page):
     page = scene_page(
         "dataset=1&seed=20260713&camera_view=oblique-close&scenario=rearing_social"
     )
-    page.evaluate("window.annolidPoseDataset.setFrame(4)")
+    # Verify upright rearing collision clearance across mid-rise (frame 2) and hold (frame 4).
+    for frame_idx in (2, 4):
+        frame_payload = page.evaluate(
+            "f => window.annolidPoseDataset.setFrame(f)", frame_idx
+        )
+        assert not frame_payload["image"]["subject_overlap"], (
+            f"Rearing social overlap on frame {frame_idx}: {frame_payload['image']}"
+        )
+        assert not frame_payload["image"]["tail_overlap"], (
+            f"Rearing social tail overlap on frame {frame_idx}: {frame_payload['image']}"
+        )
     before_gpu = page.evaluate("window.annolidTwoMice.getDiagnostics().renderer")
     seg = page.evaluate("window.annolidPoseDataset.captureSegmentationMasks()")
     after_gpu = page.evaluate("window.annolidTwoMice.getDiagnostics().renderer")

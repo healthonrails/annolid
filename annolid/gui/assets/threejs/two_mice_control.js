@@ -210,12 +210,15 @@ export function computeDescendingDrive({
   const stride = Math.max(0.2, finiteOr(strideLength, DEFAULT_STRIDE_LENGTH))
     * profile.strideScale * (0.80 + 0.35 * Math.min(speedNorm, 1));
   const absYawRate = Math.abs(finiteOr(yawRate, 0));
-  const locomotorHz = absSpeed > MIN_LOCOMOTOR_SPEED ? absSpeed / stride : 0;
-  const turnHz = absYawRate > TURN_STEP_THRESHOLD ? Math.min(3.2, absYawRate * 0.9) : 0;
-  const frequencyHz = arrest ? 0 : clamp(Math.max(locomotorHz, turnHz), 0, MAX_STEP_HZ);
+  // The outer foot sweeps farther than the center of the body on an arc.
+  // Approximate its path from lateral and longitudinal shoulder offsets.
+  const travel = absSpeed > MIN_LOCOMOTOR_SPEED ? absSpeed : 0;
+  const turning = absYawRate > TURN_STEP_THRESHOLD;
+  const sweep = turning ? Math.hypot(travel + 0.6 * absYawRate, 1.6 * absYawRate) : travel;
+  const frequencyHz = arrest ? 0 : clamp(sweep / stride, 0, MAX_STEP_HZ);
   const walkDrive = arrest || frequencyHz <= 0
     ? 0
-    : clamp(Math.max(speedNorm * 1.15, turnHz > 0 ? 0.35 : 0), 0, 1.2);
+    : clamp(Math.max(speedNorm * 1.15, turning ? 0.35 : 0), 0, 1.2);
   const signedForward = forwardSpeed == null ? absSpeed : finiteOr(forwardSpeed, absSpeed);
   return {
     gait,
@@ -352,7 +355,8 @@ export class MouseLimbCPG {
         stance: false,
         progress: s,
         stroke: -Math.cos(Math.PI * s),
-        lift: Math.sin(Math.PI * Math.pow(s, 0.85)),
+        // Zero normal velocity at toe-off and touchdown.
+        lift: Math.sin(Math.PI * s) ** 2,
       };
     }
     const u = (phase - swingEnd) / this.duty;
@@ -394,31 +398,51 @@ export function decodeLocomotorTargets(cpg, drive, {
 } = {}, out = {}) {
   const amp = clamp(finiteOr(amplitude, 0), 0, 1) * clamp(finiteOr(gaitAmpMul, 1), 0.5, 1.5);
   const turn = clamp(finiteOr(drive?.turn, 0), -1, 1);
+  const absTurn = Math.abs(turn);
+  const speedNorm = clamp(finiteOr(drive?.speedNorm, 0), 0, 1.4);
   const direction = drive?.direction === -1 ? -1 : 1;
   const sway = finiteOr(idleSway, 0);
+  // Blend smoothly into differential pivoting when turning sharply at low forward speed.
+  const pivotFactor = clamp(1 - (speedNorm - 0.06) / 0.28, 0, 1) * absTurn;
+  const gait = cpg?.gait || 'trot';
+  const gallopBoost = gait === 'gallop' ? 0.14 : (gait === 'walk' ? -0.06 : 0);
+  // Gate lateral stepping by locomotor amplitude so arrested/stationary mice settle cleanly to neutral.
+  const latTurnAmp = clamp(0.14 + 0.12 * pivotFactor, 0, 0.28) * amp;
+
   for (let index = 0; index < MOUSE_LIMBS.length; index++) {
     const limb = MOUSE_LIMBS[index];
     const isLeft = limb[0] === 'L';
     const sideSign = isLeft ? 1 : -1;
     const state = cpg.limbState(index);
-    // Turning: inner-side limbs take shorter strides (left turn = positive yaw).
-    const turnScale = 1 + (isLeft ? -1 : 1) * 0.32 * turn;
+    const isInner = (turn > 0 && isLeft) || (turn < 0 && !isLeft);
+    // Turning: inner-side limbs shorten their forward stride and pivot gently at near-zero speed.
+    const curvedTurnScale = 1 + (isLeft ? -1 : 1) * 0.34 * turn;
+    const pivotInnerAdjust = isInner ? -0.82 * pivotFactor : 0.08 * pivotFactor;
+    const turnScale = clamp(curvedTurnScale + pivotInnerAdjust, -0.35, 1.42);
     const x = state.stroke * amp * turnScale * direction;
     // Settling swings still clear the floor even when the drive is gone.
-    const h = state.lift * clamp(0.40 + 0.60 * amp, 0, 1);
+    const h = state.lift * clamp(0.40 + 0.60 * amp, 0, 1) * (1 + gallopBoost * 0.5);
+    // Mid-stance push-off cue (late stance retraction adds natural ankle/carpal drive).
+    const pushOff = state.stance ? Math.max(0, (state.progress - 0.55) / 0.45) * amp : 0;
+
     if (limb[1] === 'H') {
-      out[`hip_flex_${limb}`] = -0.24 - 0.24 * x;
-      out[`hip_abduct_${limb}`] = sideSign * 0.03 * h;
-      out[`knee_flex_${limb}`] = 0.56 + 0.26 * h;
-      out[`ankle_flex_${limb}`] = -0.34 - 0.14 * h + 0.08 * x;
-      out[`toe_flex_${limb}`] = 0.02 + 0.22 * h - 0.05 * x;
+      // Hindlimbs counter-step laterally opposite the forequarters during turns (+rotZ moves paw +X left).
+      const hindTurnLat = -turn * state.stroke * latTurnAmp * 0.72;
+      out[`hip_flex_${limb}`] = -0.24 - (0.24 + gallopBoost * 0.16) * x;
+      out[`hip_abduct_${limb}`] = sideSign * 0.03 * h + hindTurnLat;
+      out[`knee_flex_${limb}`] = 0.56 + 0.26 * h - 0.06 * pushOff;
+      out[`ankle_flex_${limb}`] = -0.34 - 0.14 * h + 0.08 * x - 0.07 * pushOff;
+      out[`toe_flex_${limb}`] = 0.02 + 0.22 * h - 0.05 * x + 0.06 * pushOff;
     } else {
-      out[`shoulder_protract_${limb}`] = 0.0;
-      out[`shoulder_flex_${limb}`] = 0.38 - 0.22 * x;
-      out[`shoulder_abduct_${limb}`] = -sideSign * (0.04 + 0.03 * h) + sideSign * sway;
-      out[`elbow_flex_${limb}`] = -0.74 - 0.20 * h;
-      out[`wrist_flex_${limb}`] = 0.24 + 0.34 * h + 0.05 * x;
-      out[`carpal_flex_${limb}`] = 0.12 + 0.18 * h - 0.04 * x;
+      // Forelimbs reach laterally into the turn direction on swing and sweep beneath the turning chest.
+      const foreTurnLat = turn * state.stroke * latTurnAmp;
+      // Scapular glide: cranially protracted (+z) during swing reach, smoothly retracted during stance.
+      out[`shoulder_protract_${limb}`] = 0.042 * x + 0.014 * h;
+      out[`shoulder_flex_${limb}`] = 0.38 - (0.22 + gallopBoost * 0.12) * x;
+      out[`shoulder_abduct_${limb}`] = -sideSign * (0.04 + 0.03 * h) + sideSign * sway + foreTurnLat;
+      out[`elbow_flex_${limb}`] = -0.74 - 0.20 * h + 0.04 * pushOff;
+      out[`wrist_flex_${limb}`] = 0.24 + 0.34 * h + 0.05 * x - 0.05 * pushOff;
+      out[`carpal_flex_${limb}`] = 0.12 + 0.18 * h - 0.04 * x + 0.05 * pushOff;
     }
   }
   for (const joint of MOUSE_JOINT_SPEC) {

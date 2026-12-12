@@ -140,8 +140,10 @@ def test_two_mice_example_preserves_subject_appearance_and_render_readiness():
     assert "const loadedSupportSide = -this.grooming.side" in source
     assert "const flankRepositioningPaw = flankGroomSupport" in source
     assert "const maximumElbowExtension = flankGroomSupport ? -0.46 : -0.50" in source
-    assert "const elbowPole = THREE.MathUtils.lerp" in source
-    assert "[elbowPole, elbowPole]" in source
+    assert "const elbowMin = THREE.MathUtils.lerp" in source
+    assert "const elbowMax = THREE.MathUtils.lerp" in source
+    assert "evaluateGroomingKinematics" in source
+    assert "stepHeadOrientation" in source
     assert "supported ? -0.58 : -1.20" in source
     assert "elbowX: -0.66 - leftWashStroke" in source
     assert "elbowX: 0.66 + leftWashStroke" not in source
