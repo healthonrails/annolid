@@ -144,6 +144,71 @@ class StudioDialogsController:
         except Exception as exc:
             logger.debug("Could not open FastPose Studio: %s", exc)
 
+    def open_vlm_keypoint_draft_studio(
+        self,
+        *,
+        initial_tab: str = "define",
+    ) -> None:
+        """Open the non-modal VLM Keypoint Draft Studio (Zero-Shot Prelabeling & Selective Review)."""
+        win = self._window
+        try:
+            from annolid.gui.widgets.vlm_keypoint_draft_dialog import (
+                VLMKeypointDraftDialog,
+                apply_frame_keypoint_draft_to_window,
+            )
+
+            dialog = getattr(win, "_vlm_keypoint_draft_dialog", None)
+            if dialog is None:
+                dialog = VLMKeypointDraftDialog(
+                    owner_window=win,
+                    initial_tab=initial_tab,
+                    parent=self._parent_widget(),
+                )
+                jump_fn = getattr(win, "_jump_to_frame_from_log", None)
+                if callable(jump_fn):
+                    dialog.jumpToFrameRequested.connect(jump_fn)
+                load_img_fn = getattr(win, "loadFile", None)
+                if callable(load_img_fn):
+                    dialog.openImageRequested.connect(load_img_fn)
+                open_dir_fn = getattr(win, "importDirImages", None)
+                if callable(open_dir_fn):
+                    dialog.openDirectoryRequested.connect(open_dir_fn)
+                open_fp_fn = getattr(win, "open_fastpose_studio", None)
+                if callable(open_fp_fn):
+                    dialog.openFastPoseStudioRequested.connect(
+                        lambda data_src: open_fp_fn(
+                            initial_tab="train",
+                            initial_data_source=str(data_src or "") or None,
+                        )
+                    )
+                open_wb_fn = getattr(win, "open_pose_workbench", None)
+                if callable(open_wb_fn):
+                    dialog.openPoseWorkbenchRequested.connect(
+                        lambda tab: open_wb_fn(initial_tab=str(tab or "qc"))
+                    )
+                dialog.applyFrameDraftRequested.connect(
+                    lambda draft, schema: apply_frame_keypoint_draft_to_window(
+                        win,
+                        draft,
+                        pose_schema=schema,
+                        preserve_manual_edits=dialog.studio.preserve_manual_cb.isChecked(),
+                    )
+                )
+                dialog.finished.connect(
+                    lambda *_: setattr(win, "_vlm_keypoint_draft_dialog", None)
+                )
+                dialog.destroyed.connect(
+                    lambda *_: setattr(win, "_vlm_keypoint_draft_dialog", None)
+                )
+                win._vlm_keypoint_draft_dialog = dialog
+            else:
+                dialog.studio.apply_owner_context()
+                dialog.studio.select_tab(initial_tab)
+
+            self._present_dialog(dialog)
+        except Exception as exc:
+            logger.debug("Could not open VLM Keypoint Draft Studio: %s", exc)
+
     def open_keypoint_moseq_studio(self, *, initial_tab: str = "setup") -> None:
         """Open the non-modal Keypoint-MoSeq Studio (PCA, Kappa Scan, Student-t SLDS, Syllables & Stats)."""
         win = self._window

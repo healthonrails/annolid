@@ -628,6 +628,8 @@ class Shape(object):
                 painter.fillPath(line_path, color)
 
             self._render_queued_vertices(painter)
+            if self.shape_type == "point" and self.points:
+                self._draw_vlm_review_halo(painter)
 
         # Draw the label badge near the shape when enabled.
         show_point_label = self.shape_type == "point" and bool(
@@ -643,8 +645,48 @@ class Shape(object):
         ):
             self._draw_label(painter, image_width, image_height)
 
+    def _draw_vlm_review_halo(self, painter) -> None:
+        """Draw a dashed amber/coral review ring around unverified flagged VLM draft keypoints."""
+        flags = getattr(self, "flags", None)
+        if not isinstance(flags, dict):
+            return
+        if not bool(flags.get("vlm_needs_review")) or bool(
+            flags.get("vlm_manual_verified")
+        ):
+            return
+        if not self.points:
+            return
+        center = self.points[0]
+        scale = max(float(self.scale or 1.0), 1e-6)
+        ring_radius = max(4.0, (float(self.point_size) / scale) * 1.15)
+        pen_width = max(1.0, 2.0 / scale)
+        other = getattr(self, "other_data", None)
+        reason_text = (
+            str(other.get("vlm_review_reason") or "").lower()
+            if isinstance(other, dict)
+            else ""
+        )
+        # Coral red for inter-model disagreement; amber for low self-reported confidence.
+        ring_color = (
+            QtGui.QColor(239, 68, 68, 235)
+            if "disagreement" in reason_text
+            else QtGui.QColor(245, 158, 11, 235)
+        )
+        painter.save()
+        try:
+            painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
+            pen = QtGui.QPen(ring_color, pen_width)
+            pen.setStyle(QtCore.Qt.DashLine)
+            pen.setCapStyle(QtCore.Qt.RoundCap)
+            painter.setPen(pen)
+            painter.setBrush(QtCore.Qt.NoBrush)
+            painter.drawEllipse(center, ring_radius, ring_radius)
+        finally:
+            painter.restore()
+
     def _format_canvas_label_text(self) -> str:
-        is_ocr_shape = bool((getattr(self, "flags", None) or {}).get("ocr"))
+        flags = getattr(self, "flags", None) or {}
+        is_ocr_shape = bool(flags.get("ocr"))
         raw_label = str(self.label or "")
         if (
             is_ocr_shape
@@ -657,6 +699,24 @@ class Shape(object):
             text = raw_label
         if self.group_id is not None:
             text = f"{text} ({self.group_id})"
+        if (
+            self.shape_type == "point"
+            and bool(flags.get("vlm_draft"))
+            and not bool(flags.get("vlm_manual_verified"))
+        ):
+            other = getattr(self, "other_data", None)
+            raw_score = other.get("score") if isinstance(other, dict) else None
+            if raw_score is not None:
+                try:
+                    sc = float(raw_score)
+                    if math.isfinite(sc):
+                        pct = int(round(max(0.0, min(1.0, sc)) * 100.0))
+                        warn = " !" if bool(flags.get("vlm_needs_review")) else ""
+                        text = f"{text} · {pct}%{warn}"
+                except (TypeError, ValueError):
+                    pass
+            elif bool(flags.get("vlm_needs_review")):
+                text = f"{text} !"
         if self.is_locked():
             text = f"{text} [Locked]"
         return text
@@ -1491,6 +1551,8 @@ class MultipoinstShape(Shape):
 
             self.vertex_fill_color = original_vertex_color
             self._render_queued_vertices(painter)
+            if self.shape_type == "point" and self.points:
+                self._draw_vlm_review_halo(painter)
 
     def highlightClear(self):
         """Clear the highlighted point"""

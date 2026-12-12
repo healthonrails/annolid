@@ -69,6 +69,7 @@ _NON_LABELME_JSON_NAMES = frozenset(
         "project.annolid.json",
         "manifest.json",
         "cohort_manifest.json",
+        "vlm_keypoint_draft_session.json",
     }
 )
 

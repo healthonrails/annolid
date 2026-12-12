@@ -104,6 +104,7 @@ nav:
       - Create 3D Animal Digital Twins (Tutorial): tutorials/create_3d_animal_digital_twins.md
       - COCO Data Flow: coco_data_flow.md
       - Pose Estimation Workflow: pose_estimation_workflow.md
+      - VLM Keypoint Draft Studio: vlm_keypoint_draft.md
       - Keypoint-MoSeq Studio: keypoint_moseq.md
       - Keypoint-MoSeq Studio Tutorial (GUI & CLI): tutorials/keypoint_moseq_studio_tutorial.md
       - FastPose Studio Tutorial (GUI): tutorials/fastpose_studio_tutorial.md

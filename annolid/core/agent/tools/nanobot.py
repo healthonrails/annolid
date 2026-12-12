@@ -60,6 +60,7 @@ from .messaging import (
     SpawnTool,
 )
 from .ocr import OcrStatusTool, RunOcrTool
+from .vlm_keypoint_draft import VLMKeypointDraftTool
 from .pdf import DownloadPdfTool, ExtractPdfImagesTool, ExtractPdfTextTool, OpenPdfTool
 from .sandboxed_shell import SandboxedExecTool
 from .shell_sessions import ExecProcessTool, ExecStartTool
@@ -184,6 +185,12 @@ def _register_workspace_and_vcs_tools(
     register_tool(OcrStatusTool())
     register_tool(
         RunOcrTool(
+            allowed_dir=allowed_dir,
+            allowed_read_roots=allowed_read_roots,
+        )
+    )
+    register_tool(
+        VLMKeypointDraftTool(
             allowed_dir=allowed_dir,
             allowed_read_roots=allowed_read_roots,
         )

@@ -47,6 +47,23 @@ MOVE_SPEED = 5.0
 class CanvasInteractionMixin:
     """Mouse/wheel/keyboard events, vertex edits, bounds clamping, and shared-boundary tools."""
 
+    @staticmethod
+    def _mark_vlm_draft_shapes_manually_verified(shapes) -> int:
+        """Clear draft review flags & confidence when a user manually moves VLM keypoints."""
+        if not shapes:
+            return 0
+        from annolid.services.vlm_keypoint_draft import mark_shape_manually_verified
+
+        updated = 0
+        seen: set[int] = set()
+        for shape in shapes:
+            if shape is None or id(shape) in seen:
+                continue
+            seen.add(id(shape))
+            if mark_shape_manually_verified(shape):
+                updated += 1
+        return updated
+
     def _canvas_utils_module(self):
         return _default_utils
 
@@ -926,6 +943,9 @@ class CanvasInteractionMixin:
             if moved_target is not None and self._has_shape_moved_since_backup(
                 moved_target
             ):
+                self._mark_vlm_draft_shapes_manually_verified(
+                    [moved_target, *list(self.selectedShapes or ())]
+                )
                 self._shared_finalize_topology_edit()
                 self.storeShapes()
                 self.shapeMoved.emit()
@@ -945,10 +965,13 @@ class CanvasInteractionMixin:
                 self.selectedShapes[i] = shape
                 shape.selected = True
         else:
+            moved_shapes = []
             for i, shape in enumerate(self.selectedShapesCopy):
                 if self.selectedShapes[i].is_locked():
                     continue
                 self.selectedShapes[i].points = shape.points
+                moved_shapes.append(self.selectedShapes[i])
+            self._mark_vlm_draft_shapes_manually_verified(moved_shapes)
         self.selectedShapesCopy = []
         self.repaint()
         self._shared_finalize_topology_edit()
@@ -1342,6 +1365,7 @@ class CanvasInteractionMixin:
         elif self.editing():
             if self.movingShape and self.selectedShapes:
                 if self._has_shape_moved_since_backup(self.selectedShapes[0]):
+                    self._mark_vlm_draft_shapes_manually_verified(self.selectedShapes)
                     self._shared_finalize_topology_edit()
                     self.storeShapes()
                     self.shapeMoved.emit()

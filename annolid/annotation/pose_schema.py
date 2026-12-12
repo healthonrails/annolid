@@ -347,7 +347,280 @@ POSE_SCHEMA_PRESETS: Dict[str, Dict[str, Any]] = {
             ("left_ankle", "right_ankle"),
         ],
     },
+    "Mouse MARS Frontal (11 keypoints)": {
+        "keypoints": [
+            "nose",
+            "left_ear",
+            "right_ear",
+            "neck",
+            "left_front_paw",
+            "right_front_paw",
+            "left_flank",
+            "right_flank",
+            "left_rear_paw",
+            "right_rear_paw",
+            "tail_base",
+        ],
+        "edges": [
+            ("nose", "left_ear"),
+            ("nose", "right_ear"),
+            ("nose", "neck"),
+            ("left_ear", "neck"),
+            ("right_ear", "neck"),
+            ("neck", "left_front_paw"),
+            ("neck", "right_front_paw"),
+            ("neck", "left_flank"),
+            ("neck", "right_flank"),
+            ("left_flank", "left_rear_paw"),
+            ("right_flank", "right_rear_paw"),
+            ("left_flank", "tail_base"),
+            ("right_flank", "tail_base"),
+        ],
+        "symmetry_pairs": [
+            ("left_ear", "right_ear"),
+            ("left_front_paw", "right_front_paw"),
+            ("left_flank", "right_flank"),
+            ("left_rear_paw", "right_rear_paw"),
+        ],
+        "keypoint_descriptions": {
+            "nose": "Upper tip of the mouse's nose / snout.",
+            "left_ear": "Center of the base of the mouse's anatomical left ear.",
+            "right_ear": "Center of the base of the mouse's anatomical right ear.",
+            "neck": "Midpoint of the neck immediately behind the skull between the ears.",
+            "left_front_paw": "Center of the mouse's anatomical left forepaw.",
+            "right_front_paw": "Center of the mouse's anatomical right forepaw.",
+            "left_flank": "Midpoint along the outer anatomical left side of the torso.",
+            "right_flank": "Midpoint along the outer anatomical right side of the torso.",
+            "left_rear_paw": "Center of the mouse's anatomical left hindpaw.",
+            "right_rear_paw": "Center of the mouse's anatomical right hindpaw.",
+            "tail_base": "Junction where the tail emerges from the rump / body.",
+        },
+    },
+    "Mouse Mirror-Mouse Dual-View (14 keypoints)": {
+        "keypoints": [
+            "nose_side",
+            "left_forepaw_side",
+            "right_forepaw_side",
+            "left_hindpaw_side",
+            "right_hindpaw_side",
+            "tail_base_side",
+            "tail_mid_side",
+            "nose_bottom",
+            "left_forepaw_bottom",
+            "right_forepaw_bottom",
+            "left_hindpaw_bottom",
+            "right_hindpaw_bottom",
+            "tail_base_bottom",
+            "tail_mid_bottom",
+        ],
+        "edges": [
+            ("nose_side", "left_forepaw_side"),
+            ("nose_side", "right_forepaw_side"),
+            ("left_forepaw_side", "left_hindpaw_side"),
+            ("right_forepaw_side", "right_hindpaw_side"),
+            ("left_hindpaw_side", "tail_base_side"),
+            ("right_hindpaw_side", "tail_base_side"),
+            ("tail_base_side", "tail_mid_side"),
+            ("nose_bottom", "left_forepaw_bottom"),
+            ("nose_bottom", "right_forepaw_bottom"),
+            ("left_forepaw_bottom", "left_hindpaw_bottom"),
+            ("right_forepaw_bottom", "right_hindpaw_bottom"),
+            ("left_hindpaw_bottom", "tail_base_bottom"),
+            ("right_hindpaw_bottom", "tail_base_bottom"),
+            ("tail_base_bottom", "tail_mid_bottom"),
+        ],
+        "symmetry_pairs": [
+            ("left_forepaw_side", "right_forepaw_side"),
+            ("left_hindpaw_side", "right_hindpaw_side"),
+            ("left_forepaw_bottom", "right_forepaw_bottom"),
+            ("left_hindpaw_bottom", "right_hindpaw_bottom"),
+        ],
+        "keypoint_descriptions": {
+            "nose_side": "Tip of the nose in the upper side camera view.",
+            "left_forepaw_side": "Center of the anatomical left forepaw in the upper side view.",
+            "right_forepaw_side": "Center of the anatomical right forepaw in the upper side view.",
+            "left_hindpaw_side": "Center of the anatomical left hindpaw in the upper side view.",
+            "right_hindpaw_side": "Center of the anatomical right hindpaw in the upper side view.",
+            "tail_base_side": "Exact junction where the tail leaves the rump in the upper side view.",
+            "tail_mid_side": "Midpoint along the visible tail segment in the upper side view.",
+            "nose_bottom": "Tip of the nose in the lower mirror (underside) view.",
+            "left_forepaw_bottom": "Center of the anatomical left forepaw pad in the lower mirror view.",
+            "right_forepaw_bottom": "Center of the anatomical right forepaw pad in the lower mirror view.",
+            "left_hindpaw_bottom": "Center of the anatomical left hindpaw pad in the lower mirror view.",
+            "right_hindpaw_bottom": "Center of the anatomical right hindpaw pad in the lower mirror view.",
+            "tail_base_bottom": "Exact junction where the tail leaves the body in the lower mirror view.",
+            "tail_mid_bottom": "Midpoint along the visible tail segment in the lower mirror view.",
+        },
+    },
+    "Quadruped AP-10K (17 keypoints)": {
+        "keypoints": [
+            "left_eye",
+            "right_eye",
+            "nose",
+            "neck",
+            "root_of_tail",
+            "left_shoulder",
+            "left_elbow",
+            "left_front_paw",
+            "right_shoulder",
+            "right_elbow",
+            "right_front_paw",
+            "left_hip",
+            "left_knee",
+            "left_back_paw",
+            "right_hip",
+            "right_knee",
+            "right_back_paw",
+        ],
+        "edges": [
+            ("left_eye", "right_eye"),
+            ("left_eye", "nose"),
+            ("right_eye", "nose"),
+            ("nose", "neck"),
+            ("neck", "root_of_tail"),
+            ("neck", "left_shoulder"),
+            ("left_shoulder", "left_elbow"),
+            ("left_elbow", "left_front_paw"),
+            ("neck", "right_shoulder"),
+            ("right_shoulder", "right_elbow"),
+            ("right_elbow", "right_front_paw"),
+            ("root_of_tail", "left_hip"),
+            ("left_hip", "left_knee"),
+            ("left_knee", "left_back_paw"),
+            ("root_of_tail", "right_hip"),
+            ("right_hip", "right_knee"),
+            ("right_knee", "right_back_paw"),
+        ],
+        "symmetry_pairs": [
+            ("left_eye", "right_eye"),
+            ("left_shoulder", "right_shoulder"),
+            ("left_elbow", "right_elbow"),
+            ("left_front_paw", "right_front_paw"),
+            ("left_hip", "right_hip"),
+            ("left_knee", "right_knee"),
+            ("left_back_paw", "right_back_paw"),
+        ],
+        "keypoint_descriptions": {
+            "left_eye": "Center of the animal's anatomical left eye.",
+            "right_eye": "Center of the animal's anatomical right eye.",
+            "nose": "Tip of the animal's nose or muzzle.",
+            "neck": "Base of the neck where the head and neck join the upper torso/withers.",
+            "root_of_tail": "Base of the tail where it joins the rump.",
+            "left_shoulder": "Anatomical left shoulder joint at the top of the foreleg.",
+            "left_elbow": "Anatomical left elbow joint on the foreleg.",
+            "left_front_paw": "Anatomical left front paw, foot, or hoof.",
+            "right_shoulder": "Anatomical right shoulder joint at the top of the foreleg.",
+            "right_elbow": "Anatomical right elbow joint on the foreleg.",
+            "right_front_paw": "Anatomical right front paw, foot, or hoof.",
+            "left_hip": "Anatomical left hip joint (for ungulates/digitigrade mammals, map to stifle per AP-10K).",
+            "left_knee": "Anatomical left hind knee joint (for ungulates/digitigrade mammals, map to hock per AP-10K).",
+            "left_back_paw": "Anatomical left rear paw, foot, or hoof.",
+            "right_hip": "Anatomical right hip joint (for ungulates/digitigrade mammals, map to stifle per AP-10K).",
+            "right_knee": "Anatomical right hind knee joint (for ungulates/digitigrade mammals, map to hock per AP-10K).",
+            "right_back_paw": "Anatomical right rear paw, foot, or hoof.",
+        },
+    },
 }
+
+DEFAULT_KEYPOINT_DESCRIPTIONS: Dict[str, str] = {
+    "nose": "Tip of the animal's nose / snout.",
+    "head": "Center of the head between the eyes or antennae.",
+    "left_eye": "Center of the anatomical left eye.",
+    "right_eye": "Center of the anatomical right eye.",
+    "left_ear": "Base / front edge of the anatomical left ear.",
+    "right_ear": "Base / front edge of the anatomical right ear.",
+    "neck": "Midpoint of the neck directly behind the base of the skull.",
+    "thorax": "Center of the dorsal thorax.",
+    "abdomen": "Center of the abdomen.",
+    "centroid": "Geometric center of the main body torso (excluding tail).",
+    "spine": "Midpoint along the dorsal spine between shoulders and hips.",
+    "center_back": "Midpoint along the dorsal back between neck and tail base.",
+    "mid_back": "Midpoint along the dorsal back between neck and tail base.",
+    "back": "Midpoint along the dorsal back.",
+    "left_shoulder": "Anatomical left shoulder joint.",
+    "right_shoulder": "Anatomical right shoulder joint.",
+    "left_elbow": "Anatomical left elbow joint.",
+    "right_elbow": "Anatomical right elbow joint.",
+    "left_wrist": "Anatomical left wrist joint.",
+    "right_wrist": "Anatomical right wrist joint.",
+    "left_hip": "Anatomical left hip / outer pelvic flank.",
+    "right_hip": "Anatomical right hip / outer pelvic flank.",
+    "left_flank": "Outer midpoint of the anatomical left side of the torso.",
+    "right_flank": "Outer midpoint of the anatomical right side of the torso.",
+    "left_knee": "Anatomical left knee joint.",
+    "right_knee": "Anatomical right knee joint.",
+    "left_ankle": "Anatomical left ankle joint.",
+    "right_ankle": "Anatomical right ankle joint.",
+    "left_forepaw": "Center of the anatomical left forepaw.",
+    "right_forepaw": "Center of the anatomical right forepaw.",
+    "left_front_paw": "Center of the anatomical left front paw.",
+    "right_front_paw": "Center of the anatomical right front paw.",
+    "left_hindpaw": "Center of the anatomical left hindpaw.",
+    "right_hindpaw": "Center of the anatomical right hindpaw.",
+    "left_rear_paw": "Center of the anatomical left rear paw.",
+    "right_rear_paw": "Center of the anatomical right rear paw.",
+    "left_back_paw": "Center of the anatomical left back paw.",
+    "right_back_paw": "Center of the anatomical right back paw.",
+    "tail_base": "Exact junction where the tail meets the body / rump.",
+    "root_tail": "Exact junction where the tail meets the body / rump.",
+    "root_of_tail": "Exact junction where the tail meets the body / rump.",
+    "tail_middle": "Midpoint along the length of the tail.",
+    "tail_mid": "Midpoint along the length of the tail.",
+    "mid_tail": "Midpoint along the length of the tail.",
+    "tail_tip": "Distal tip at the very end of the tail.",
+    "tip_tail": "Distal tip at the very end of the tail.",
+    "tail": "Posterior tail base / caudal fin junction.",
+    "dorsal_fin": "Base of the dorsal fin along the midline.",
+    "left_pectoral": "Tip or base of the anatomical left pectoral fin.",
+    "right_pectoral": "Tip or base of the anatomical right pectoral fin.",
+    "left_wing": "Distal tip of the anatomical left wing.",
+    "right_wing": "Distal tip of the anatomical right wing.",
+    "left_front_leg": "Tarsal tip of the anatomical left front leg.",
+    "right_front_leg": "Tarsal tip of the anatomical right front leg.",
+    "left_mid_leg": "Tarsal tip of the anatomical left middle leg.",
+    "right_mid_leg": "Tarsal tip of the anatomical right middle leg.",
+}
+
+
+def default_keypoint_descriptions(
+    keypoints: Iterable[str],
+    existing: Optional[Mapping[str, str]] = None,
+) -> Dict[str, str]:
+    """Generate plain-language anatomical definitions for ``keypoints``.
+
+    Preserves any non-empty entries from ``existing`` and fills missing entries
+    from ``DEFAULT_KEYPOINT_DESCRIPTIONS`` or a readable human phrase.
+    """
+    existing_norm: Dict[str, str] = {}
+    if isinstance(existing, Mapping):
+        for k, v in existing.items():
+            ck = _clean_name(k)
+            cv = str(v or "").strip()
+            if ck and cv:
+                existing_norm[ck] = cv
+                existing_norm.setdefault(ck.lower(), cv)
+
+    out: Dict[str, str] = {}
+    for raw in keypoints:
+        name = _clean_name(raw)
+        if not name:
+            continue
+        if name in existing_norm:
+            out[name] = existing_norm[name]
+            continue
+        lower = name.lower()
+        if lower in existing_norm:
+            out[name] = existing_norm[lower]
+            continue
+        norm, _ = _normalize_kp_tokens(name)
+        desc = DEFAULT_KEYPOINT_DESCRIPTIONS.get(
+            lower
+        ) or DEFAULT_KEYPOINT_DESCRIPTIONS.get(norm)
+        if not desc:
+            readable = norm.replace("_", " ").strip() or name
+            desc = f"Anatomical landmark: {readable}."
+        out[name] = desc
+    return out
 
 
 def _clean_name(value: Any) -> Optional[str]:
@@ -453,6 +726,16 @@ def get_pose_schema_preset(name: str) -> "PoseSchema":
             f"Unknown pose schema preset {name!r}. "
             f"Available: {', '.join(POSE_SCHEMA_PRESETS)}"
         )
+    raw_descs = spec.get("keypoint_descriptions")
+    keypoint_descriptions = (
+        {
+            str(k).strip(): str(v).strip()
+            for k, v in raw_descs.items()
+            if str(k).strip() and str(v).strip()
+        }
+        if isinstance(raw_descs, Mapping)
+        else {}
+    )
     return PoseSchema(
         version="1.0",
         keypoints=list(spec["keypoints"]),
@@ -461,6 +744,7 @@ def get_pose_schema_preset(name: str) -> "PoseSchema":
         flip_idx=None,
         instances=[],
         instance_separator="_",
+        keypoint_descriptions=keypoint_descriptions,
     )
 
 
@@ -828,6 +1112,7 @@ class PoseSchema:
     instances: List[str] = field(default_factory=list)
     instance_separator: str = "_"
     sequencer: Dict[str, Any] = field(default_factory=dict)
+    keypoint_descriptions: Dict[str, str] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "PoseSchema":
@@ -869,6 +1154,15 @@ class PoseSchema:
         sequencer_raw = data.get("sequencer")
         sequencer = dict(sequencer_raw) if isinstance(sequencer_raw, dict) else {}
 
+        descs_raw = data.get("keypoint_descriptions")
+        keypoint_descriptions: Dict[str, str] = {}
+        if isinstance(descs_raw, Mapping):
+            for k, v in descs_raw.items():
+                ck = _clean_name(k)
+                cv = str(v or "").strip()
+                if ck and cv:
+                    keypoint_descriptions[ck] = cv
+
         return cls(
             version=str(data.get("version") or "1.0"),
             keypoints=keypoints,
@@ -878,6 +1172,7 @@ class PoseSchema:
             instances=instances,
             instance_separator=instance_separator,
             sequencer=sequencer,
+            keypoint_descriptions=keypoint_descriptions,
         )
 
     @classmethod
@@ -918,7 +1213,22 @@ class PoseSchema:
         }
         if isinstance(self.sequencer, dict) and self.sequencer:
             payload["sequencer"] = dict(self.sequencer)
+        if isinstance(self.keypoint_descriptions, dict) and self.keypoint_descriptions:
+            cleaned_descs = {
+                str(k).strip(): str(v).strip()
+                for k, v in self.keypoint_descriptions.items()
+                if str(k).strip() and str(v).strip()
+            }
+            if cleaned_descs:
+                payload["keypoint_descriptions"] = cleaned_descs
         return payload
+
+    def resolved_keypoint_descriptions(self) -> Dict[str, str]:
+        """Return plain-language descriptions for every keypoint in this schema."""
+        return default_keypoint_descriptions(
+            self.keypoints,
+            existing=self.keypoint_descriptions,
+        )
 
     def instance_prefix(self, instance: str) -> str:
         sep = self.instance_separator or "_"

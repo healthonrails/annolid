@@ -43,6 +43,8 @@ __all__ = [
     "_cmd_tracking_stats",
     "_cmd_unified_report",
     "_cmd_verify_bidirectional",
+    "_cmd_vlm_keypoint_audit",
+    "_cmd_vlm_keypoint_draft",
     "_cmd_zone_analysis",
     "_parse_float_csv",
     "_parse_input_size_arg",
@@ -2004,5 +2006,256 @@ def _cmd_keypoint_moseq(args: argparse.Namespace) -> int:
             )
         )
     except (FileNotFoundError, ValueError, RuntimeError, OSError, ImportError) as exc:
+        print(f"[annolid-run] {exc}", file=sys.stderr)
+        return 2
+
+
+def _cmd_vlm_keypoint_draft(
+    args: argparse.Namespace,
+    *,
+    vlm_callable: Optional[Callable[..., Any]] = None,
+) -> int:
+    from annolid.annotation.pose_schema import PoseSchema, get_pose_schema_preset
+    from annolid.services.vlm_keypoint_draft import (
+        KeypointDefinition,
+        KeypointDraftConfig,
+        TargetAnimalSpec,
+        VLMModelSpec,
+        export_keypoint_draft_dataset,
+        load_keypoint_definitions_from_schema,
+        run_vlm_keypoint_draft_batch,
+    )
+    from annolid.utils.llm_settings import load_llm_settings, resolve_llm_config
+
+    try:
+        schema_obj: Optional[PoseSchema] = None
+        kp_defs: list[KeypointDefinition] = []
+        if getattr(args, "pose_schema", None):
+            kp_defs, schema_obj = load_keypoint_definitions_from_schema(
+                args.pose_schema
+            )
+        elif getattr(args, "preset", None):
+            kp_defs, schema_obj = load_keypoint_definitions_from_schema(
+                get_pose_schema_preset(args.preset)
+            )
+
+        overrides: dict[str, str] = {}
+        for raw_item in list(getattr(args, "keypoint_desc", None) or ()):
+            text = str(raw_item or "").strip()
+            if not text:
+                continue
+            if "=" in text:
+                k, v = text.split("=", 1)
+                if k.strip():
+                    overrides[k.strip()] = v.strip()
+            else:
+                overrides[text] = ""
+
+        if not kp_defs and overrides:
+            kp_defs = [
+                KeypointDefinition(name=k, description=v) for k, v in overrides.items()
+            ]
+        elif not kp_defs:
+            kp_defs, schema_obj = load_keypoint_definitions_from_schema(
+                get_pose_schema_preset("Mouse CalMS21 / MARS (7 keypoints)")
+            )
+        elif overrides:
+            existing_names = {d.name for d in kp_defs}
+            kp_defs = [
+                KeypointDefinition(
+                    name=d.name,
+                    description=overrides.get(d.name, d.description),
+                )
+                for d in kp_defs
+            ]
+            for k, v in overrides.items():
+                if k not in existing_names:
+                    kp_defs.append(KeypointDefinition(name=k, description=v))
+
+        targets: list[TargetAnimalSpec] = []
+        raw_targets = list(getattr(args, "target_animal", None) or ())
+        for idx, raw_t in enumerate(raw_targets):
+            t = str(raw_t or "").strip()
+            if not t:
+                continue
+            if "=" in t:
+                inst, desc = t.split("=", 1)
+                targets.append(
+                    TargetAnimalSpec(
+                        instance_label=inst.strip() or f"animal_{idx + 1}",
+                        description=desc.strip(),
+                        group_id=idx if len(raw_targets) > 1 else None,
+                    )
+                )
+            else:
+                targets.append(
+                    TargetAnimalSpec(
+                        instance_label=f"animal_{idx + 1}"
+                        if len(raw_targets) > 1
+                        else "animal",
+                        description=t,
+                        group_id=idx if len(raw_targets) > 1 else None,
+                    )
+                )
+
+        settings = load_llm_settings()
+        prov_arg = getattr(args, "provider", None)
+        model_arg = getattr(args, "model", None)
+        resolved = resolve_llm_config(provider=prov_arg, model=model_arg, persist=False)
+        primary = VLMModelSpec(
+            provider=str(prov_arg or resolved.provider or "gemini").strip().lower(),
+            model=str(model_arg or resolved.model or "gemini-4-neon").strip(),
+            reasoning_effort=str(getattr(args, "reasoning_effort", "") or ""),
+            coord_scale=str(getattr(args, "coord_scale", "auto") or "auto"),
+        )
+        verifiers = [
+            VLMModelSpec.parse(v, default_provider=primary.provider)
+            for v in list(getattr(args, "verifier", None) or ())
+            if str(v or "").strip()
+        ]
+
+        pricing_overrides: dict[str, tuple[float, float]] = {}
+        p_in = getattr(args, "price_input", None)
+        p_out = getattr(args, "price_output", None)
+        if p_in is not None or p_out is not None:
+            pricing_overrides["*"] = (
+                max(0.0, float(p_in or 0.0)),
+                max(0.0, float(p_out or 0.0)),
+            )
+
+        cfg = KeypointDraftConfig(
+            keypoints=kp_defs,
+            primary_model=primary,
+            verifiers=verifiers,
+            targets=targets,
+            view_context=str(getattr(args, "view_context", "") or ""),
+            occlusion_policy=str(
+                getattr(args, "occlusion_policy", "estimate_occluded")
+                or "estimate_occluded"
+            ),
+            coord_scale=str(getattr(args, "coord_scale", "auto") or "auto"),
+            request_confidence=not bool(getattr(args, "no_confidence", False)),
+            confidence_threshold=float(getattr(args, "confidence_threshold", 0.70)),
+            disagreement_cutoff=float(getattr(args, "disagreement_cutoff", 0.05)),
+            consensus_mode=str(getattr(args, "consensus_mode", "primary") or "primary"),
+            crop_from_shapes=bool(getattr(args, "crop_from_shapes", False)),
+            preserve_manual_edits=not bool(getattr(args, "overwrite_manual", False)),
+            redraft_flagged_only=bool(getattr(args, "redraft_flagged_only", False)),
+            prefix_labels_with_instance=(len(targets) > 1),
+            pricing_overrides=pricing_overrides,
+        )
+
+        session = run_vlm_keypoint_draft_batch(
+            args.source_path,
+            cfg,
+            output_dir=getattr(args, "output_dir", None),
+            resume=not bool(getattr(args, "no_resume", False)),
+            pilot_limit=getattr(args, "pilot", None),
+            sample_frames=int(getattr(args, "sample_frames", 20) or 20),
+            min_frame_gap=int(getattr(args, "min_frame_gap", 1) or 1),
+            pose_schema=schema_obj,
+            settings=settings,
+            vlm_callable=vlm_callable,
+        )
+
+        export_res: Optional[dict[str, Any]] = None
+        if getattr(args, "export_format", None):
+            exp_out = getattr(args, "export_out", None) or str(
+                Path(session.output_dir) / f"export_{args.export_format}"
+            )
+            export_res = export_keypoint_draft_dataset(
+                session.output_dir,
+                exp_out,
+                target_format=str(args.export_format),
+                pose_schema_path=session.pose_schema_path or None,
+            )
+
+        stats = session.summary_stats()
+        flagged_queue = session.review_queue(only_flagged=True)
+        payload: dict[str, Any] = {
+            "output_dir": session.output_dir,
+            "pose_schema_path": session.pose_schema_path,
+            "summary": stats,
+            "flagged_count": len(flagged_queue),
+            "flagged_preview": [item.to_dict() for item in flagged_queue[:25]],
+        }
+        if export_res is not None:
+            payload["export"] = export_res
+
+        if getattr(args, "json", False):
+            print(json.dumps(payload, indent=2))
+        else:
+            cost = stats["cost"]
+            unknown_note = (
+                " [partial: unknown model rate; set --price-input/--price-output or ~/.annolid/vlm_pricing.json]"
+                if cost.get("has_unknown_pricing")
+                else ""
+            )
+            print(
+                f"VLM Keypoint Draft completed -> {session.output_dir}\n"
+                f"  Frames: {stats['frames_completed']}/{stats['frames_total']} "
+                f"(failed: {stats['frames_failed']})\n"
+                f"  Keypoints: {stats['keypoints_valid']}/{stats['keypoints_total']} valid "
+                f"({stats['valid_rate']:.1%}), flagged for review: {stats['keypoints_flagged']}, "
+                f"preserved manual: {stats['preserved_manual_keypoints']}\n"
+                f"  Est. cost: ${cost['total_cost_usd']:.4f} "
+                f"(${cost['cost_per_100_frames_usd']:.2f} / 100 frames){unknown_note}"
+            )
+            if export_res is not None:
+                print(
+                    f"  Exported ({export_res.get('target_format')}): "
+                    f"{export_res.get('output_path') or export_res.get('project_dir')}"
+                )
+        return 0
+    except (FileNotFoundError, ValueError, RuntimeError, OSError, ImportError) as exc:
+        print(f"[annolid-run] {exc}", file=sys.stderr)
+        return 2
+
+
+def _cmd_vlm_keypoint_audit(args: argparse.Namespace) -> int:
+    from annolid.annotation.pose_schema import PoseSchema
+    from annolid.services.vlm_keypoint_draft import (
+        evaluate_vlm_draft_against_reference,
+    )
+    from annolid.utils.atomic_io import atomic_write_json
+
+    try:
+        schema = (
+            PoseSchema.load(args.pose_schema)
+            if getattr(args, "pose_schema", None)
+            else None
+        )
+        report = evaluate_vlm_draft_against_reference(
+            args.draft_dir,
+            args.reference_dir,
+            pose_schema=schema,
+            review_fraction=float(getattr(args, "review_fraction", 0.20)),
+            target_calibration_precision=float(getattr(args, "target_precision", 0.95)),
+            min_calibration_accepted=int(getattr(args, "min_accepted", 10)),
+        )
+        if getattr(args, "out_json", None):
+            atomic_write_json(Path(args.out_json).expanduser(), report, indent=2)
+        if getattr(args, "json", False):
+            print(json.dumps(report, indent=2))
+        else:
+            pck10 = report.get("pck", {}).get("PCK@10%")
+            print(
+                f"VLM Keypoint Audit: {report['valid_keypoints']}/{report['total_keypoints']} valid "
+                f"({report['valid_rate']:.1%}) | PCK@10%={pck10 if pck10 is not None else 'n/a'} | "
+                f"Mean error={report['mean_pixel_error']} px | Brier={report['brier_score']}"
+            )
+            sr = report.get("selective_review") or {}
+            if "confidence_gain_vs_random_pp" in sr:
+                print(
+                    f"  Selective review ({int(sr['review_fraction'] * 100)}%): "
+                    f"confidence gain vs random = {sr['confidence_gain_vs_random_pp']:+.2f} pp"
+                )
+            if "disagreement_gain_vs_random_pp" in sr:
+                print(
+                    f"  Selective review ({int(sr['review_fraction'] * 100)}%): "
+                    f"disagreement gain vs random = {sr['disagreement_gain_vs_random_pp']:+.2f} pp"
+                )
+        return 0
+    except (FileNotFoundError, ValueError, RuntimeError, OSError) as exc:
         print(f"[annolid-run] {exc}", file=sys.stderr)
         return 2

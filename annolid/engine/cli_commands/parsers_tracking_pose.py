@@ -1900,6 +1900,206 @@ def _register_pose_render_bench_3d_subparsers(
     tri3d_p.set_defaults(_handler=resolve("_cmd_triangulate_3d"))
 
 
+def _register_vlm_keypoint_draft_subparsers(
+    sub: Any, resolve: Callable[[str], Callable[..., Any]]
+) -> None:
+    vlm_kp_p = sub.add_parser(
+        "vlm-keypoint-draft",
+        help="Draft animal pose keypoints zero-shot using VLMs with confidence & multi-model consensus review (Kawakita 2026).",
+    )
+    vlm_kp_p.add_argument(
+        "source_path",
+        help="Path to an image file, image directory, or video file.",
+    )
+    add_output_dir_argument(
+        vlm_kp_p,
+        help="Output directory for drafted LabelMe JSONs, pose_schema.json, and resumable session manifest.",
+    )
+    add_pose_schema_argument(
+        vlm_kp_p,
+        help="Optional pose_schema.json / .yaml file defining keypoints and plain-language descriptions.",
+    )
+    vlm_kp_p.add_argument(
+        "--preset",
+        default=None,
+        help="Built-in PoseSchema preset name (e.g. 'Mouse CalMS21 / MARS (7 keypoints)', 'Mouse Mirror-Mouse Dual-View (14 keypoints)', 'Quadruped AP-10K (17 keypoints)').",
+    )
+    vlm_kp_p.add_argument(
+        "--keypoint-desc",
+        action="append",
+        default=[],
+        help="Plain-language keypoint definition in 'name=description' form (repeatable).",
+    )
+    vlm_kp_p.add_argument(
+        "--target-animal",
+        action="append",
+        default=[],
+        help="Target animal specification 'instance=description' or plain description (repeatable for multi-animal scenes).",
+    )
+    vlm_kp_p.add_argument(
+        "--view-context",
+        default="",
+        help="Optional camera/scene description included in the prompt.",
+    )
+    vlm_kp_p.add_argument(
+        "--provider",
+        default=None,
+        help="Primary VLM provider (gemini, openai, anthropic, openrouter, ollama, antigravity_cli).",
+    )
+    vlm_kp_p.add_argument(
+        "--model",
+        default=None,
+        help="Primary VLM model name (e.g. gemini-4-neon).",
+    )
+    vlm_kp_p.add_argument(
+        "--reasoning-effort",
+        default="",
+        help="Optional reasoning/thinking effort (low, medium, high, xhigh).",
+    )
+    vlm_kp_p.add_argument(
+        "--verifier",
+        action="append",
+        default=[],
+        help="Optional secondary verifier VLM 'provider:model' for disagreement flagging (repeatable).",
+    )
+    vlm_kp_p.add_argument(
+        "--consensus-mode",
+        choices=("primary", "median"),
+        default="primary",
+        help="Coordinate output rule when verifiers are enabled (default: primary).",
+    )
+    vlm_kp_p.add_argument(
+        "--coord-scale",
+        choices=("auto", "norm_1000", "pixels"),
+        default="auto",
+        help="Coordinate scale requested from VLMs (default: auto).",
+    )
+    vlm_kp_p.add_argument(
+        "--occlusion-policy",
+        choices=(
+            "estimate_occluded",
+            "visible_or_out_of_frame",
+            "visible_occluded_unknown",
+        ),
+        default="estimate_occluded",
+        help="Hidden-keypoint prompting rule (default: estimate_occluded).",
+    )
+    vlm_kp_p.add_argument(
+        "--confidence-threshold",
+        type=float,
+        default=0.70,
+        help="Flag keypoints with self-reported confidence below this threshold (default: 0.70).",
+    )
+    vlm_kp_p.add_argument(
+        "--disagreement-cutoff",
+        type=float,
+        default=0.05,
+        help="Flag keypoints whose verifier distance / diagonal exceeds this cutoff (default: 0.05).",
+    )
+    vlm_kp_p.add_argument(
+        "--no-confidence",
+        action="store_true",
+        help="Omit calibrated PCK@10%% confidence instructions from the prompt.",
+    )
+    vlm_kp_p.add_argument(
+        "--crop-from-shapes",
+        action="store_true",
+        help="Crop around existing polygon/box animal annotations before prompting and project back to full-frame pixels.",
+    )
+    vlm_kp_p.add_argument(
+        "--sample-frames",
+        type=int,
+        default=20,
+        help="Number of frames to sample when source_path is a video (default: 20).",
+    )
+    vlm_kp_p.add_argument(
+        "--min-frame-gap",
+        type=int,
+        default=1,
+        help="Minimum frame spacing when sampling a video (default: 1).",
+    )
+    vlm_kp_p.add_argument(
+        "--pilot",
+        type=int,
+        default=None,
+        help="Cap run to the first N frames for early prompt inspection.",
+    )
+    vlm_kp_p.add_argument(
+        "--no-resume",
+        action="store_true",
+        help="Start fresh instead of resuming an existing session checkpoint.",
+    )
+    vlm_kp_p.add_argument(
+        "--overwrite-manual",
+        action="store_true",
+        help="Allow overwriting manually edited/verified keypoints (by default manual edits are preserved).",
+    )
+    vlm_kp_p.add_argument(
+        "--redraft-flagged-only",
+        action="store_true",
+        help="Only re-draft frames/keypoints previously flagged for review.",
+    )
+    vlm_kp_p.add_argument(
+        "--export-format",
+        default=None,
+        help="Optional immediate export format (deeplabcut_project, deeplabcut_csv, deeplabcut_h5, sleap_slp, coco_json).",
+    )
+    vlm_kp_p.add_argument(
+        "--export-out",
+        default=None,
+        help="Destination path for --export-format.",
+    )
+    vlm_kp_p.add_argument(
+        "--price-input",
+        type=float,
+        default=None,
+        help="Optional custom input token price override (USD per 1M input tokens).",
+    )
+    vlm_kp_p.add_argument(
+        "--price-output",
+        type=float,
+        default=None,
+        help="Optional custom output token price override (USD per 1M output tokens).",
+    )
+    add_json_argument(vlm_kp_p, help="Emit structured JSON summary.")
+    vlm_kp_p.set_defaults(_handler=resolve("_cmd_vlm_keypoint_draft"))
+
+    vlm_audit_p = sub.add_parser(
+        "vlm-keypoint-audit",
+        help="Audit VLM-drafted keypoints against reference human labels (PCK, 5-bin calibration, Brier score, selective-review gain, disagreement cutoff).",
+    )
+    vlm_audit_p.add_argument(
+        "draft_dir",
+        help="Directory of VLM-drafted LabelMe JSON files.",
+    )
+    vlm_audit_p.add_argument(
+        "reference_dir",
+        help="Directory of reference human-annotated LabelMe JSON files.",
+    )
+    add_pose_schema_argument(vlm_audit_p, help="Optional pose_schema.json/.yaml.")
+    vlm_audit_p.add_argument(
+        "--review-fraction",
+        type=float,
+        default=0.20,
+        help="Fraction of predictions reviewed in selective-review gain simulation (default: 0.20).",
+    )
+    vlm_audit_p.add_argument(
+        "--target-precision",
+        type=float,
+        default=0.95,
+        help="Target PCK@10%% precision for calibrating multi-model disagreement cutoff (default: 0.95).",
+    )
+    vlm_audit_p.add_argument(
+        "--min-accepted",
+        type=int,
+        default=10,
+        help="Minimum accepted keypoints required when calibrating disagreement cutoff (default: 10).",
+    )
+    add_out_json_argument(vlm_audit_p, help="Optional path to save audit JSON report.")
+    add_json_argument(vlm_audit_p, help="Print JSON report to stdout.")
+    vlm_audit_p.set_defaults(_handler=resolve("_cmd_vlm_keypoint_audit"))
+
+
 def register_tracking_pose_subparsers(
     sub: Any,
     resolve_handler: Optional[Callable[[str], Callable[..., Any]]] = None,
@@ -1911,3 +2111,4 @@ def register_tracking_pose_subparsers(
     _register_body_part_subparsers(sub, resolve)
     _register_pose_processing_subparsers(sub, resolve)
     _register_pose_render_bench_3d_subparsers(sub, resolve)
+    _register_vlm_keypoint_draft_subparsers(sub, resolve)

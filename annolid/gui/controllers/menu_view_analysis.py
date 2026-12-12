@@ -762,6 +762,7 @@ class MenuViewAnalysisMixin:
                 actions["blinding_manager"],
                 actions["track_qc"],
                 actions["fastpose_studio"],
+                actions["vlm_keypoint_draft_studio"],
                 actions["mouse_body_part_studio"],
                 actions["pose_workbench"],
                 actions["pose_label_qc"],

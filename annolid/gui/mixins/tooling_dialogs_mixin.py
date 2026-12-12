@@ -1297,6 +1297,12 @@ class ToolingDialogsMixin:
             initial_weights=initial_weights,
         )
 
+    def open_vlm_keypoint_draft_studio(self, *, initial_tab: str = "define") -> None:
+        """Open the non-modal VLM Keypoint Draft Studio (Zero-Shot Pose Prelabeling & Selective Review)."""
+        _studio_dialogs_controller_for(self).open_vlm_keypoint_draft_studio(
+            initial_tab=initial_tab
+        )
+
     def open_keypoint_moseq_studio(self, *, initial_tab: str = "setup") -> None:
         """Open the non-modal Keypoint-MoSeq Studio (PCA, Kappa Scan, Student-t SLDS, Syllables & Stats)."""
         _studio_dialogs_controller_for(self).open_keypoint_moseq_studio(

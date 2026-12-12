@@ -220,6 +220,12 @@ class PoseWorkbenchWidget(QtWidgets.QWidget):
         )
         self.open_fastpose_studio_btn.clicked.connect(self._open_fastpose_studio)
         schema_row.addWidget(self.open_fastpose_studio_btn)
+        self.open_vlm_kp_draft_btn = QtWidgets.QPushButton("VLM Keypoint Draft…")
+        self.open_vlm_kp_draft_btn.setToolTip(
+            "Open VLM Keypoint Draft Studio to draft anatomical keypoints zero-shot from plain-language descriptions with confidence-guided selective review"
+        )
+        self.open_vlm_kp_draft_btn.clicked.connect(self._open_vlm_keypoint_draft_studio)
+        schema_row.addWidget(self.open_vlm_kp_draft_btn)
         self.open_kpms_studio_btn = QtWidgets.QPushButton("Keypoint-MoSeq…")
         self.open_kpms_studio_btn.setToolTip(
             "Open Keypoint-MoSeq Studio for unsupervised behavioral syllable discovery, trajectory plots, dendrograms, and cohort stats"
@@ -1182,6 +1188,22 @@ class PoseWorkbenchWidget(QtWidgets.QWidget):
         from annolid.gui.widgets.fastpose_studio_dialog import FastPoseStudioDialog
 
         dlg = FastPoseStudioDialog(owner_window=owner, initial_tab="train", parent=self)
+        dlg.show()
+
+    def _open_vlm_keypoint_draft_studio(self) -> None:
+        owner = self._owner_window
+        if owner is not None and callable(
+            getattr(owner, "open_vlm_keypoint_draft_studio", None)
+        ):
+            owner.open_vlm_keypoint_draft_studio(initial_tab="define")
+            return
+        from annolid.gui.widgets.vlm_keypoint_draft_dialog import (
+            VLMKeypointDraftDialog,
+        )
+
+        dlg = VLMKeypointDraftDialog(
+            owner_window=owner, initial_tab="define", parent=self
+        )
         dlg.show()
 
     def _open_keypoint_moseq_studio(self) -> None:

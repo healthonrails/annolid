@@ -249,6 +249,14 @@ class MenuAiToolsMixin:
                 "icon_name": "train",
             },
             {
+                "name": "vlm_keypoint_draft_studio",
+                "text": w.tr("VLM &Keypoint Draft Studio (Zero-Shot Pose)…"),
+                "slot": w.open_vlm_keypoint_draft_studio,
+                "tip": w.tr(
+                    "Draft anatomical keypoints zero-shot from plain-language descriptions using VLMs, flag uncertain or disagreeing placements for selective human review, preserve manual edits on re-runs, and export to DeepLabCut, SLEAP, or FastPose Studio"
+                ),
+            },
+            {
                 "name": "voice_studio",
                 "text": w.tr("&Voice && Narration Studio…"),
                 "slot": w.open_voice_studio,
@@ -917,6 +925,7 @@ class MenuAiToolsMixin:
                 actions["training_dashboard"],
                 actions["inference_wizard"],
                 actions["fastpose_studio"],
+                actions["vlm_keypoint_draft_studio"],
                 actions["voice_studio"],
                 actions["ocr_studio"],
                 actions["polygon_classifier_workbench"],

@@ -90,6 +90,8 @@ _ROOT_COMMAND_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "benchmark-pose",
             "quantize-pose",
             "triangulate-3d",
+            "vlm-keypoint-draft",
+            "vlm-keypoint-audit",
         ),
     ),
     (
