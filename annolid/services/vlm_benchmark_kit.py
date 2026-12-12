@@ -22,8 +22,11 @@ Core primitives:
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 import concurrent.futures
 from dataclasses import dataclass
+from decimal import Decimal, ROUND_HALF_UP
+from fractions import Fraction
 import json
 import logging
 import math
@@ -828,18 +831,679 @@ def combine_uncertainty_ranks(
     return out
 
 
+def _validate_no_nan(values: Sequence[float], label: str) -> List[float]:
+    out = [float(v) for v in values]
+    for v in out:
+        if math.isnan(v):
+            raise ValueError(f"{label} must not contain NaN values.")
+    return out
+
+
+def _exact_conformal_rank(n: int, alpha: float) -> int:
+    """Compute exact integer ceil((n + 1) * (1 - alpha)) without float64 drift."""
+    a = float(alpha)
+    if math.isnan(a) or not (0.0 < a < 1.0):
+        raise ValueError(f"alpha must lie in (0, 1), got {alpha!r}")
+    frac_a = Fraction(str(a))
+    expr = Fraction(n + 1, 1) * (Fraction(1, 1) - frac_a)
+    return int((expr.numerator + expr.denominator - 1) // expr.denominator)
+
+
+def inductive_rank_scores(
+    cal_values: Sequence[float],
+    eval_values: Sequence[float],
+) -> Tuple[List[float], List[float]]:
+    """Map calibration and evaluation values through a calibration-only empirical CDF.
+
+    Each value ``x`` is mapped to
+    ``(#{v in cal : v < x} + 0.5 * #{v in cal : v == x}) / len(cal)`` in ``[0, 1]``.
+    Evaluation values never influence calibration ranks, preventing transductive
+    leakage in conformal calibration.
+    """
+    cal = _validate_no_nan(cal_values, "cal_values")
+    ev = _validate_no_nan(eval_values, "eval_values")
+    if not cal:
+        raise ValueError("cal_values must be non-empty.")
+    cal_sorted = sorted(cal)
+    n_cal = float(len(cal_sorted))
+
+    def _map(vals: Sequence[float]) -> List[float]:
+        out: List[float] = []
+        for x in vals:
+            lo = bisect_left(cal_sorted, x)
+            hi = bisect_right(cal_sorted, x)
+            out.append((lo + 0.5 * (hi - lo)) / n_cal)
+        return out
+
+    return _map(cal), _map(ev)
+
+
+def inductive_composite_ranks(
+    cal_signals: Mapping[str, Tuple[Sequence[float], float]],
+    eval_signals: Mapping[str, Sequence[float]],
+) -> Tuple[List[float], List[float]]:
+    """Combine multiple uncertainty signals via strictly inductive calibration-only ranks."""
+    active: List[Tuple[str, List[float], List[float], float]] = []
+    for name, (cal_vals, w) in cal_signals.items():
+        wf = float(w)
+        if wf <= 0.0 or not cal_vals:
+            continue
+        if name not in eval_signals:
+            raise ValueError(f"Missing evaluation signal for {name!r}.")
+        active.append(
+            (
+                name,
+                _validate_no_nan(cal_vals, f"cal_signals[{name!r}]"),
+                _validate_no_nan(eval_signals[name], f"eval_signals[{name!r}]"),
+                wf,
+            )
+        )
+    if not active:
+        return [], []
+    n_cal = len(active[0][1])
+    n_eval = len(active[0][2])
+    w_sum = sum(item[3] for item in active)
+    cal_out = [0.0] * n_cal
+    eval_out = [0.0] * n_eval
+    for name, c_vals, e_vals, wf in active:
+        if len(c_vals) != n_cal or len(e_vals) != n_eval:
+            raise ValueError(
+                f"Signal {name!r} length mismatch (expected cal={n_cal}, eval={n_eval})."
+            )
+        c_ranks, e_ranks = inductive_rank_scores(c_vals, e_vals)
+        scale = wf / w_sum
+        for i, r in enumerate(c_ranks):
+            cal_out[i] += scale * r
+        for i, r in enumerate(e_ranks):
+            eval_out[i] += scale * r
+    return cal_out, eval_out
+
+
+def split_conformal_quantile(scores: Sequence[float], alpha: float) -> float:
+    """Return exact finite-sample split conformal (1 - alpha) quantile.
+
+    Computes the ceil((n + 1) * (1 - alpha))-th order statistic of ``scores``
+    using exact rational arithmetic and rejects ``NaN`` inputs. Returns ``+inf``
+    when ``ceil((n + 1) * (1 - alpha)) > n`` so finite-sample coverage >= 1 - alpha
+    holds strictly even for small calibration sets.
+    """
+    n = len(scores)
+    if n == 0:
+        return math.inf
+    k = _exact_conformal_rank(n, alpha)
+    ordered = sorted(_validate_no_nan(scores, "scores"))
+    if k <= 1:
+        return ordered[0]
+    if k > n:
+        return math.inf
+    return ordered[k - 1]
+
+
+def calibrate_conformal_abstention(
+    cal_uncertainty: Sequence[float],
+    cal_is_correct: Sequence[int],
+    *,
+    alpha: float = 0.10,
+) -> Dict[str, float]:
+    """Calibrate logit-free split-conformal abstention on black-box VLM uncertainty.
+
+    Uses the exact nonconformity score:
+        E_i = -inf          if y_hat_i == y_i   (always covered)
+        E_i = -u_i          if y_hat_i != y_i   (covered iff abstained: u_i >= tau)
+
+    For a new sample with uncertainty ``u`` (higher = more uncertain), the
+    conformal set is ``{y_hat}`` (auto-accept) when ``u < tau`` (equivalently
+    ``-u > q_hat``) and the full label space ``Y`` (abstain/review) when
+    ``u >= tau``. Under exchangeability, this guarantees:
+        P(auto_accepted AND wrong) <= alpha
+    i.e., P(Y in C(X)) >= 1 - alpha with zero access to softmax probabilities.
+    """
+    cal_u = _validate_no_nan(cal_uncertainty, "cal_uncertainty")
+    n = len(cal_u)
+    if n != len(cal_is_correct) or n == 0:
+        raise ValueError(
+            "cal_uncertainty and cal_is_correct must be non-empty and equal length."
+        )
+    nonconf: List[float] = [
+        -math.inf if int(ok) else -u for u, ok in zip(cal_u, cal_is_correct)
+    ]
+    q_hat = split_conformal_quantile(nonconf, alpha=float(alpha))
+    # Auto-accept iff -u > q_hat  <=>  u < -q_hat.
+    # When q_hat == -inf (base error rate < alpha), tau = +inf (auto-accept all!).
+    # When q_hat == +inf (too few calibration points), tau = -inf (abstain all!).
+    tau = -q_hat
+    return {
+        "alpha": float(alpha),
+        "target_coverage": round(1.0 - float(alpha), 4),
+        "n_calibration": float(n),
+        "q_hat": float(q_hat),
+        "accept_if_uncertainty_lt": float(tau),
+    }
+
+
+def _smooth_conformal_accept_prob(
+    cal_nonconf_sorted: Sequence[float],
+    eval_uncertainty: float,
+    alpha: float,
+) -> float:
+    """Exact Vovk (2005) smoothed split-conformal auto-accept probability.
+
+    Under uniform tie-breaking ``tau_rand ~ Unif(0, 1)``, candidate label
+    ``y != y_hat`` with score ``e = -u`` is excluded (auto-accepting ``y_hat``)
+    iff ``(n_gt + tau_rand * (n_eq + 1)) / (n + 1) <= alpha``.
+    """
+    n = len(cal_nonconf_sorted)
+    if n == 0:
+        return 0.0
+    e = -float(eval_uncertainty)
+    lo = bisect_left(cal_nonconf_sorted, e)
+    hi = bisect_right(cal_nonconf_sorted, e)
+    n_eq = hi - lo
+    n_gt = n - hi
+    frac_a = Fraction(str(float(alpha)))
+    budget = frac_a * Fraction(n + 1, 1) - Fraction(n_gt, 1)
+    if budget <= 0:
+        return 0.0
+    denom = Fraction(n_eq + 1, 1)
+    if budget >= denom:
+        return 1.0
+    return float(budget / denom)
+
+
+def _fold_conformal_outcomes(
+    *,
+    groups: Sequence[Any],
+    uncertainties: Optional[Sequence[float]],
+    is_correct: Sequence[int],
+    alpha: float,
+    smooth_ties: bool = False,
+    signal_components: Optional[Mapping[str, Tuple[Sequence[float], float]]] = None,
+) -> Tuple[Dict[Any, List[float]], Dict[Any, List[float]], float, float, float, float]:
+    """Run one Leave-One-Group-Out conformal evaluation pass and return per-group arrays."""
+    n = len(groups)
+    if n != len(is_correct) or n == 0:
+        raise ValueError("groups and is_correct must be non-empty and equal length.")
+    if signal_components is None:
+        if uncertainties is None or len(uncertainties) != n:
+            raise ValueError(
+                "Provide either uncertainties (matching length) or signal_components."
+            )
+        u_all = _validate_no_nan(uncertainties, "uncertainties")
+    else:
+        u_all = []
+        for name, (vals, _w) in signal_components.items():
+            if len(vals) != n:
+                raise ValueError(f"signal_components[{name!r}] length mismatch.")
+            _validate_no_nan(vals, f"signal_components[{name!r}]")
+
+    uniq_groups = sorted(set(groups), key=str)
+    if len(uniq_groups) < 2:
+        raise ValueError(
+            "At least 2 distinct groups are required for Leave-One-Group-Out evaluation."
+        )
+
+    covered = 0.0
+    accepted = 0.0
+    accepted_correct = 0.0
+    unreviewed_errors = 0.0
+    per_group_cov: Dict[Any, List[float]] = {}
+    per_group_acc_rate: Dict[Any, List[float]] = {}
+
+    for g in uniq_groups:
+        cal_idx = [i for i in range(n) if groups[i] != g]
+        ev_idx = [i for i in range(n) if groups[i] == g]
+        cal_ok = [int(is_correct[i]) for i in cal_idx]
+
+        if signal_components is not None:
+            cal_sig = {
+                name: ([float(vals[i]) for i in cal_idx], float(w))
+                for name, (vals, w) in signal_components.items()
+            }
+            ev_sig = {
+                name: [float(vals[i]) for i in ev_idx]
+                for name, (vals, _w) in signal_components.items()
+            }
+            cal_u, ev_u = inductive_composite_ranks(cal_sig, ev_sig)
+        else:
+            cal_u = [u_all[i] for i in cal_idx]
+            ev_u = [u_all[i] for i in ev_idx]
+
+        if smooth_ties:
+            cal_nonconf_sorted = sorted(
+                -math.inf if ok else -u for u, ok in zip(cal_u, cal_ok)
+            )
+            tau = 0.0  # unused in smooth branch
+        else:
+            cal = calibrate_conformal_abstention(cal_u, cal_ok, alpha=alpha)
+            tau = float(cal["accept_if_uncertainty_lt"])
+            cal_nonconf_sorted = []
+
+        g_covs: List[float] = []
+        g_acc_flags: List[float] = []
+        for local_pos, idx in enumerate(ev_idx):
+            u = float(ev_u[local_pos])
+            ok = 1 if int(is_correct[idx]) else 0
+            if smooth_ties:
+                p_acc = _smooth_conformal_accept_prob(cal_nonconf_sorted, u, alpha)
+            else:
+                p_acc = 1.0 if u < tau else 0.0
+            accepted += p_acc
+            g_acc_flags.append(p_acc)
+            if ok:
+                accepted_correct += p_acc
+                covered += 1.0
+                g_covs.append(1.0)
+            else:
+                unreviewed_errors += p_acc
+                covered += 1.0 - p_acc
+                g_covs.append(1.0 - p_acc)
+        per_group_cov[g] = g_covs
+        per_group_acc_rate[g] = g_acc_flags
+
+    return (
+        per_group_cov,
+        per_group_acc_rate,
+        covered,
+        accepted,
+        accepted_correct,
+        unreviewed_errors,
+    )
+
+
+def evaluate_group_conformal_abstention(
+    *,
+    groups: Sequence[Any],
+    uncertainties: Optional[Sequence[float]] = None,
+    is_correct: Sequence[int],
+    n_classes: int = 4,
+    alphas: Sequence[float] = (0.05, 0.10, 0.15, 0.20),
+    smooth_ties: bool = False,
+    signal_components: Optional[Mapping[str, Tuple[Sequence[float], float]]] = None,
+) -> Dict[str, Any]:
+    """Run strict Leave-One-Group-Out logit-free conformal abstention evaluation.
+
+    For each held-out animal/video group ``g``, fits split-conformal abstention
+    exclusively on ``groups != g`` (and when ``signal_components`` is supplied,
+    fits inductive ECDF ranks strictly on the calibration split), then evaluates
+    on ``g``. Setting ``smooth_ties=True`` evaluates Vovk (2005) analytical
+    randomized tie-breaking in closed form.
+    """
+    n = len(groups)
+    k_cls = max(2, int(n_classes))
+    uniq_groups = sorted(set(groups), key=str)
+    results: Dict[str, Any] = {}
+    for alpha in alphas:
+        a = float(alpha)
+        (
+            per_group_cov,
+            per_group_acc_rate,
+            covered,
+            accepted,
+            accepted_correct,
+            unreviewed_errors,
+        ) = _fold_conformal_outcomes(
+            groups=groups,
+            uncertainties=uncertainties,
+            is_correct=is_correct,
+            alpha=a,
+            smooth_ties=bool(smooth_ties),
+            signal_components=signal_components,
+        )
+
+        emp_cov = covered / float(n)
+        acc_rate = accepted / float(n)
+        abstain_rate = 1.0 - acc_rate
+        avg_set_size = acc_rate * 1.0 + abstain_rate * float(k_cls)
+        acc_on_accepted = (
+            accepted_correct / float(accepted) if accepted > 1e-12 else None
+        )
+        _cov_mean, cov_lo, cov_hi = compute_cluster_bootstrap_ci(
+            per_group_cov, n_resamples=3000, seed=42
+        )
+        _acc_mean, acc_lo, acc_hi = compute_cluster_bootstrap_ci(
+            per_group_acc_rate, n_resamples=3000, seed=42
+        )
+        results[f"alpha_{a:.2f}"] = {
+            "alpha": a,
+            "smooth_ties": bool(smooth_ties),
+            "target_coverage_pct": round(100.0 * (1.0 - a), 2),
+            "empirical_coverage_pct": round(100.0 * emp_cov, 2),
+            "empirical_coverage_cluster_ci95_pct": [
+                round(100.0 * cov_lo, 2),
+                round(100.0 * cov_hi, 2),
+            ],
+            "unreviewed_error_rate_pct": round(
+                100.0 * (unreviewed_errors / float(n)), 2
+            ),
+            "auto_accept_rate_pct": round(100.0 * acc_rate, 2),
+            "auto_accept_cluster_ci95_pct": [
+                round(100.0 * acc_lo, 2),
+                round(100.0 * acc_hi, 2),
+            ],
+            "human_review_rate_pct": round(100.0 * abstain_rate, 2),
+            "accepted_accuracy_pct": (
+                round(100.0 * acc_on_accepted, 2)
+                if acc_on_accepted is not None
+                else None
+            ),
+            "avg_set_size": round(avg_set_size, 3),
+            "n_samples": n,
+            "n_groups": len(uniq_groups),
+        }
+    return results
+
+
+def evaluate_mondrian_conformal_abstention(
+    *,
+    strata: Sequence[Any],
+    groups: Sequence[Any],
+    uncertainties: Optional[Sequence[float]] = None,
+    is_correct: Sequence[int],
+    n_classes: int = 4,
+    n_classes_by_stratum: Optional[Mapping[Any, int]] = None,
+    alphas: Sequence[float] = (0.05, 0.10, 0.15, 0.20),
+    smooth_ties: bool = False,
+    signal_components: Optional[Mapping[str, Tuple[Sequence[float], float]]] = None,
+) -> Dict[str, Any]:
+    """Run assay-stratified Mondrian Leave-One-Group-Out conformal abstention.
+
+    Calibrates thresholds strictly within each stratum (e.g. each behavioral assay)
+    so heterogeneous token-length distributions and base accuracies cannot induce
+    cross-assay under-coverage in harder domains. Returns both ``per_stratum``
+    and ``mondrian_pooled`` reports.
+    """
+    n = len(strata)
+    if n != len(groups) or n != len(is_correct) or n == 0:
+        raise ValueError(
+            "strata, groups, and is_correct must be non-empty and equal length."
+        )
+    uniq_strata = sorted(set(strata), key=str)
+    per_stratum: Dict[str, Dict[str, Any]] = {}
+    stratum_indices: Dict[Any, List[int]] = {
+        s: [i for i in range(n) if strata[i] == s] for s in uniq_strata
+    }
+
+    for s in uniq_strata:
+        idxs = stratum_indices[s]
+        s_groups = [groups[i] for i in idxs]
+        s_ok = [is_correct[i] for i in idxs]
+        s_u = [uncertainties[i] for i in idxs] if uncertainties is not None else None
+        s_comp = (
+            {
+                name: ([vals[i] for i in idxs], w)
+                for name, (vals, w) in signal_components.items()
+            }
+            if signal_components is not None
+            else None
+        )
+        k_s = (
+            int(n_classes_by_stratum[s])
+            if n_classes_by_stratum and s in n_classes_by_stratum
+            else int(n_classes)
+        )
+        per_stratum[str(s)] = evaluate_group_conformal_abstention(
+            groups=s_groups,
+            uncertainties=s_u,
+            is_correct=s_ok,
+            n_classes=k_s,
+            alphas=alphas,
+            smooth_ties=smooth_ties,
+            signal_components=s_comp,
+        )
+
+    pooled_out: Dict[str, Any] = {}
+    for alpha in alphas:
+        a = float(alpha)
+        key = f"alpha_{a:.2f}"
+        all_group_cov: Dict[str, List[float]] = {}
+        all_group_acc: Dict[str, List[float]] = {}
+        tot_cov = 0.0
+        tot_acc = 0.0
+        tot_acc_ok = 0.0
+        tot_unrev_err = 0.0
+        tot_set_size = 0.0
+        min_s_cov = 100.0
+        max_under_cov = 0.0
+
+        for s in uniq_strata:
+            idxs = stratum_indices[s]
+            s_groups = [groups[i] for i in idxs]
+            s_ok = [is_correct[i] for i in idxs]
+            s_u = (
+                [uncertainties[i] for i in idxs] if uncertainties is not None else None
+            )
+            s_comp = (
+                {
+                    name: ([vals[i] for i in idxs], w)
+                    for name, (vals, w) in signal_components.items()
+                }
+                if signal_components is not None
+                else None
+            )
+            k_s = max(
+                2,
+                int(n_classes_by_stratum[s])
+                if n_classes_by_stratum and s in n_classes_by_stratum
+                else int(n_classes),
+            )
+            g_cov, g_acc, cov, acc, acc_ok, unrev_err = _fold_conformal_outcomes(
+                groups=s_groups,
+                uncertainties=s_u,
+                is_correct=s_ok,
+                alpha=a,
+                smooth_ties=smooth_ties,
+                signal_components=s_comp,
+            )
+            for g, vals in g_cov.items():
+                all_group_cov[f"{s}::{g}"] = vals
+            for g, vals in g_acc.items():
+                all_group_acc[f"{s}::{g}"] = vals
+            tot_cov += cov
+            tot_acc += acc
+            tot_acc_ok += acc_ok
+            tot_unrev_err += unrev_err
+            tot_set_size += acc * 1.0 + (len(idxs) - acc) * float(k_s)
+            s_cov_pct = 100.0 * cov / float(len(idxs))
+            min_s_cov = min(min_s_cov, s_cov_pct)
+            max_under_cov = max(max_under_cov, 100.0 * (1.0 - a) - s_cov_pct)
+
+        emp_cov = tot_cov / float(n)
+        acc_rate = tot_acc / float(n)
+        abstain_rate = 1.0 - acc_rate
+        acc_on_acc = tot_acc_ok / float(tot_acc) if tot_acc > 1e-12 else None
+        _cm, cov_lo, cov_hi = compute_cluster_bootstrap_ci(
+            all_group_cov, n_resamples=3000, seed=42
+        )
+        _am, acc_lo, acc_hi = compute_cluster_bootstrap_ci(
+            all_group_acc, n_resamples=3000, seed=42
+        )
+        pooled_out[key] = {
+            "alpha": a,
+            "smooth_ties": bool(smooth_ties),
+            "target_coverage_pct": round(100.0 * (1.0 - a), 2),
+            "empirical_coverage_pct": round(100.0 * emp_cov, 2),
+            "empirical_coverage_cluster_ci95_pct": [
+                round(100.0 * cov_lo, 2),
+                round(100.0 * cov_hi, 2),
+            ],
+            "min_stratum_coverage_pct": round(min_s_cov, 2),
+            "max_stratum_under_coverage_pp": round(max_under_cov, 2),
+            "unreviewed_error_rate_pct": round(100.0 * (tot_unrev_err / float(n)), 2),
+            "auto_accept_rate_pct": round(100.0 * acc_rate, 2),
+            "auto_accept_cluster_ci95_pct": [
+                round(100.0 * acc_lo, 2),
+                round(100.0 * acc_hi, 2),
+            ],
+            "human_review_rate_pct": round(100.0 * abstain_rate, 2),
+            "accepted_accuracy_pct": (
+                round(100.0 * acc_on_acc, 2) if acc_on_acc is not None else None
+            ),
+            "avg_set_size": round(tot_set_size / float(n), 3),
+            "n_samples": n,
+            "n_groups": len(all_group_cov),
+            "n_strata": len(uniq_strata),
+        }
+
+    return {
+        "mondrian_pooled": pooled_out,
+        "per_stratum": per_stratum,
+    }
+
+
+def round_half_up(value: float, decimals: int = 1) -> float:
+    """Deterministic round-half-up (avoids Python banker's-rounding drift in tables/figures)."""
+    val = float(value)
+    if math.isnan(val) or math.isinf(val):
+        raise ValueError(f"round_half_up requires a finite number, got {value!r}")
+    q = Decimal(1) if decimals <= 0 else Decimal(f"1e-{int(decimals)}")
+    return float(Decimal(str(val)).quantize(q, rounding=ROUND_HALF_UP))
+
+
+def exact_mcnemar_test(
+    correct_a: Sequence[int],
+    correct_b: Sequence[int],
+) -> Dict[str, Any]:
+    """Exact two-sided binomial McNemar test on paired binary correctness indicators.
+
+    ``a_only_correct`` counts items where ``correct_a[i] == 1`` and ``correct_b[i] == 0``.
+    ``b_only_correct`` counts items where ``correct_a[i] == 0`` and ``correct_b[i] == 1``.
+    """
+    n = len(correct_a)
+    if len(correct_b) != n or n == 0:
+        raise ValueError("correct_a and correct_b must be non-empty of equal length.")
+    a_bin = [1 if bool(v) else 0 for v in correct_a]
+    b_bin = [1 if bool(v) else 0 for v in correct_b]
+    a_only = sum(1 for a, b in zip(a_bin, b_bin) if a == 1 and b == 0)
+    b_only = sum(1 for a, b in zip(a_bin, b_bin) if a == 0 and b == 1)
+    disc = a_only + b_only
+    if disc == 0:
+        p_val = 1.0
+    else:
+        k = min(a_only, b_only)
+        tail = sum(math.comb(disc, i) for i in range(k + 1)) / float(2**disc)
+        p_val = min(1.0, 2.0 * tail)
+    acc_a = 100.0 * sum(a_bin) / float(n)
+    acc_b = 100.0 * sum(b_bin) / float(n)
+    return {
+        "n": n,
+        "acc_a_pct": round(acc_a, 4),
+        "acc_b_pct": round(acc_b, 4),
+        "delta_a_minus_b_pp": round(acc_a - acc_b, 4),
+        "a_only_correct": a_only,
+        "b_only_correct": b_only,
+        "discordant": disc,
+        "p_value": round(p_val, 6),
+    }
+
+
+def compute_stratified_zscore_auroc(
+    strata: Sequence[str],
+    uncertainties: Sequence[float],
+    is_correct: Sequence[int],
+) -> Dict[str, Any]:
+    """De-confound pooled error-detection AUROC via within-stratum z-scoring.
+
+    Comparing raw pooled AUROC against within-stratum z-scored AUROC isolates
+    cross-assay difficulty/token-scale confounding from true error ranking power.
+    """
+    n = len(strata)
+    if not (n > 0 and len(uncertainties) == n and len(is_correct) == n):
+        raise ValueError(
+            "strata, uncertainties, and is_correct must be non-empty of equal length."
+        )
+    u_vals = _validate_no_nan(uncertainties, "uncertainties")
+    err_bin = [0 if bool(c) else 1 for c in is_correct]
+    raw_auroc = _auroc_mann_whitney(u_vals, err_bin)
+
+    by_stratum: Dict[str, List[int]] = {}
+    for idx, s in enumerate(strata):
+        by_stratum.setdefault(str(s), []).append(idx)
+
+    z_vals = [0.0] * n
+    per_stratum: Dict[str, Optional[float]] = {}
+    for s, idxs in by_stratum.items():
+        vals = [u_vals[i] for i in idxs]
+        errs = [err_bin[i] for i in idxs]
+        s_auroc = _auroc_mann_whitney(vals, errs)
+        per_stratum[s] = round(s_auroc, 4) if s_auroc is not None else None
+        mu = sum(vals) / float(len(vals))
+        var = sum((v - mu) ** 2 for v in vals) / float(len(vals))
+        sd = math.sqrt(var)
+        for i in idxs:
+            z_vals[i] = (u_vals[i] - mu) / sd if sd > 1e-12 else 0.0
+
+    z_auroc = _auroc_mann_whitney(z_vals, err_bin)
+    confound_delta = (
+        round(raw_auroc - z_auroc, 4)
+        if raw_auroc is not None and z_auroc is not None
+        else None
+    )
+    return {
+        "n": n,
+        "n_strata": len(by_stratum),
+        "raw_pooled_auroc": round(raw_auroc, 4) if raw_auroc is not None else None,
+        "within_stratum_zscore_auroc": (
+            round(z_auroc, 4) if z_auroc is not None else None
+        ),
+        "confounding_delta_auroc": confound_delta,
+        "per_stratum_auroc": per_stratum,
+    }
+
+
+def monte_carlo_active_review_pvalue(
+    active_score: float,
+    random_scores: Sequence[float],
+) -> Dict[str, Any]:
+    """One-sided Phipson-Smyth Monte Carlo p-value comparing active vs random review draws."""
+    draws = _validate_no_nan(random_scores, "random_scores")
+    if not draws:
+        raise ValueError("random_scores must be non-empty.")
+    act = float(active_score)
+    if math.isnan(act):
+        raise ValueError("active_score must not be NaN.")
+    n_trials = len(draws)
+    mean_r = sum(draws) / float(n_trials)
+    sd_r = (
+        math.sqrt(sum((x - mean_r) ** 2 for x in draws) / float(n_trials - 1))
+        if n_trials > 1
+        else 0.0
+    )
+    n_ge = sum(1 for x in draws if x >= act - 1e-12)
+    n_beaten = sum(1 for x in draws if act > x + 1e-12)
+    p_mc = float(1 + n_ge) / float(1 + n_trials)
+    return {
+        "active_score": round(act, 6),
+        "random_mean": round(mean_r, 6),
+        "random_sd": round(sd_r, 6),
+        "delta_vs_random": round(act - mean_r, 6),
+        "n_trials": n_trials,
+        "n_beaten": n_beaten,
+        "p_mc": round(p_mc, 6),
+    }
+
+
 __all__ = [
     "AgyVisionResult",
     "ResumableVLMTaskCache",
     "audit_uncertainty_signals",
+    "calibrate_conformal_abstention",
     "combine_uncertainty_ranks",
     "compute_cluster_bootstrap_ci",
+    "compute_stratified_zscore_auroc",
+    "evaluate_group_conformal_abstention",
+    "evaluate_mondrian_conformal_abstention",
+    "exact_mcnemar_test",
     "extract_json_object",
     "holm_bonferroni_adjust",
+    "inductive_composite_ranks",
+    "inductive_rank_scores",
+    "monte_carlo_active_review_pvalue",
     "paired_cluster_bootstrap_delta",
     "paired_cluster_sign_flip_p",
     "prepare_fullbleed_crop",
     "recommended_agy_timeout_s",
+    "round_half_up",
     "run_agy_vision_json",
+    "split_conformal_quantile",
     "wilson_ci",
 ]

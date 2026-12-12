@@ -57,6 +57,7 @@ class PerceptionRouterTool(FunctionTool):
                     "enum": ["low", "medium", "high"],
                 },
                 "has_cranial_implant_or_tether": {"type": "boolean"},
+                "coat_identical": {"type": "boolean"},
                 "recording_minutes": {"type": "number"},
                 "manual_label_budget": {"type": "integer"},
                 "target_fps": {"type": "number"},
@@ -99,6 +100,7 @@ class PerceptionRouterTool(FunctionTool):
                 has_cranial_implant_or_tether=bool(
                     kwargs.get("has_cranial_implant_or_tether", False)
                 ),
+                coat_identical=bool(kwargs.get("coat_identical", False)),
                 recording_minutes=float(kwargs.get("recording_minutes", 10.0)),
                 manual_label_budget=max(0, int(kwargs.get("manual_label_budget", 0))),
                 target_fps=float(kwargs.get("target_fps", 30.0)),

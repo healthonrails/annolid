@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 from pathlib import Path
 import subprocess
 import sys
@@ -391,3 +392,203 @@ def test_workspace_vlm_research_bench_skill_manifest_present() -> None:
     text = skill_md.read_text(encoding="utf-8")
     assert "name: vlm-research-bench" in text
     assert "vlm_benchmark_kit" in text
+
+
+def test_split_conformal_abstention_finite_sample_coverage_and_efficiency() -> None:
+    from annolid.services.vlm_benchmark_kit import (
+        calibrate_conformal_abstention,
+        evaluate_group_conformal_abstention,
+        split_conformal_quantile,
+    )
+
+    # Exact finite-sample quantile edge cases
+    assert split_conformal_quantile([1.0, 2.0, 3.0, 4.0], alpha=0.50) == 3.0
+    assert math.isinf(split_conformal_quantile([1.0, 2.0], alpha=0.10))
+
+    # Well-separated uncertainty signal (errors have high thinking_tokens, correct low)
+    groups: list[str] = []
+    good_u: list[float] = []
+    flat_u: list[float] = []
+    ok: list[int] = []
+    for g in range(10):
+        for i in range(10):
+            groups.append(f"mouse_{g}")
+            is_err = i >= 8  # 20% error rate
+            ok.append(0 if is_err else 1)
+            good_u.append(2500.0 + 100.0 * i if is_err else 400.0 + 50.0 * i)
+            flat_u.append(0.10)  # flat self_conf with ties!
+
+    cal = calibrate_conformal_abstention(good_u, ok, alpha=0.10)
+    assert cal["target_coverage"] == pytest.approx(0.90)
+    assert 1000.0 < cal["accept_if_uncertainty_lt"] < 3600.0
+
+    res_good = evaluate_group_conformal_abstention(
+        groups=groups, uncertainties=good_u, is_correct=ok, n_classes=4, alphas=(0.10,)
+    )["alpha_0.10"]
+    res_flat = evaluate_group_conformal_abstention(
+        groups=groups, uncertainties=flat_u, is_correct=ok, n_classes=4, alphas=(0.10,)
+    )["alpha_0.10"]
+    assert res_good["empirical_coverage_pct"] >= 90.0
+    assert res_good["auto_accept_rate_pct"] >= 70.0
+    assert res_good["auto_accept_rate_pct"] > res_flat["auto_accept_rate_pct"]
+    assert res_good["avg_set_size"] < res_flat["avg_set_size"]
+
+
+def test_conformal_nan_rational_smooth_inductive_and_mondrian() -> None:
+    from annolid.services.vlm_benchmark_kit import (
+        calibrate_conformal_abstention,
+        evaluate_group_conformal_abstention,
+        evaluate_mondrian_conformal_abstention,
+        inductive_composite_ranks,
+        inductive_rank_scores,
+        split_conformal_quantile,
+    )
+
+    # 1. NaN rejection (prevents silent Timsort corruption)
+    with pytest.raises(ValueError, match="NaN"):
+        split_conformal_quantile([100.0, float("nan"), 1.0, 2.0], alpha=0.50)
+    with pytest.raises(ValueError, match="NaN"):
+        calibrate_conformal_abstention([0.2, float("nan"), 0.8], [1, 0, 0], alpha=0.10)
+    with pytest.raises(ValueError, match="NaN"):
+        inductive_rank_scores([1.0, float("nan")], [2.0])
+
+    # 2. Exact rational ceiling avoids float64 overshoot: n=19, alpha=0.85 => ceil(20*0.15)=3
+    assert split_conformal_quantile([float(i) for i in range(1, 20)], alpha=0.85) == 3.0
+
+    # 3. Inductive rank scores are strictly independent of held-out evaluation values
+    cal_r1, ev_r1 = inductive_rank_scores([10.0, 20.0, 30.0, 40.0], [5.0, 25.0])
+    cal_r2, ev_r2 = inductive_rank_scores([10.0, 20.0, 30.0, 40.0], [500.0, 999.0])
+    assert cal_r1 == cal_r2
+    assert ev_r1 == [0.0, 0.5]
+    assert ev_r2 == [1.0, 1.0]
+
+    c_comp, e_comp = inductive_composite_ranks(
+        {"a": ([1.0, 2.0, 3.0, 4.0], 0.5), "b": ([10.0, 20.0, 30.0, 40.0], 0.5)},
+        {"a": [2.0, 5.0], "b": [10.0, 50.0]},
+    )
+    assert len(c_comp) == 4 and len(e_comp) == 2
+    assert e_comp[1] == pytest.approx(1.0)
+
+    # 4. Smooth tie-breaking recovers analytical ~50% auto-accept on flat tied uncertainty
+    #    with 20% error rate at alpha=0.10, while preserving >=90% coverage
+    groups = [f"g{g}" for g in range(10) for _ in range(10)]
+    ok = [0 if i >= 8 else 1 for _ in range(10) for i in range(10)]
+    flat_u = [0.10] * 100
+    det = evaluate_group_conformal_abstention(
+        groups=groups,
+        uncertainties=flat_u,
+        is_correct=ok,
+        alphas=(0.10,),
+        smooth_ties=False,
+    )["alpha_0.10"]
+    smo = evaluate_group_conformal_abstention(
+        groups=groups,
+        uncertainties=flat_u,
+        is_correct=ok,
+        alphas=(0.10,),
+        smooth_ties=True,
+    )["alpha_0.10"]
+    assert det["auto_accept_rate_pct"] == 0.0
+    assert 40.0 <= smo["auto_accept_rate_pct"] <= 55.0
+    assert smo["empirical_coverage_pct"] >= 89.5
+
+    # 5. Mondrian conformal eliminates cross-assay under-coverage under domain shift
+    strata: list[str] = []
+    m_groups: list[str] = []
+    m_u: list[float] = []
+    m_ok: list[int] = []
+    # Hard domain: 40% error rate, high uncertainty scale (1000..3000)
+    for g in range(6):
+        for i in range(20):
+            strata.append("hard_assay")
+            m_groups.append(f"h{g}")
+            is_err = i >= 12
+            m_ok.append(0 if is_err else 1)
+            m_u.append(2200.0 + 40.0 * i if is_err else 1100.0 + 30.0 * i)
+    # Easy domain: 10% error rate, low uncertainty scale (200..900)
+    for g in range(6):
+        for i in range(20):
+            strata.append("easy_assay")
+            m_groups.append(f"e{g}")
+            is_err = i >= 18
+            m_ok.append(0 if is_err else 1)
+            m_u.append(750.0 + 40.0 * i if is_err else 250.0 + 20.0 * i)
+
+    mond = evaluate_mondrian_conformal_abstention(
+        strata=strata,
+        groups=m_groups,
+        uncertainties=m_u,
+        is_correct=m_ok,
+        alphas=(0.10,),
+    )
+    assert (
+        mond["per_stratum"]["hard_assay"]["alpha_0.10"]["empirical_coverage_pct"]
+        >= 90.0
+    )
+    assert (
+        mond["per_stratum"]["easy_assay"]["alpha_0.10"]["empirical_coverage_pct"]
+        >= 90.0
+    )
+    assert mond["mondrian_pooled"]["alpha_0.10"]["empirical_coverage_pct"] >= 90.0
+    assert mond["mondrian_pooled"]["alpha_0.10"]["max_stratum_under_coverage_pp"] == 0.0
+
+    # 6. Inductive signal_components path inside LOGO evaluator
+    comp_res = evaluate_group_conformal_abstention(
+        groups=m_groups[:120],
+        signal_components={"u1": (m_u[:120], 0.6), "u2": (m_u[:120], 0.4)},
+        is_correct=m_ok[:120],
+        alphas=(0.10,),
+    )["alpha_0.10"]
+    assert comp_res["empirical_coverage_pct"] >= 90.0
+
+    # 7. coat_identical multi-animal kinematics routes to Q3 VOS even at low occlusion
+    plan_ident = recommend_perception_representation(
+        PerceptionTaskSpec(
+            task_goal="kinematics",
+            requires_metric_kinematics=True,
+            requires_environmental_context=False,
+            num_animals=3,
+            occlusion_or_huddle_risk="low",
+            coat_identical=True,
+        )
+    )
+    assert plan_ident.quadrant == QUADRANT_Q3
+    assert plan_ident.paradigm == PARADIGM_BODY_PART_REGIONS
+
+
+def test_reusable_research_stats_helpers() -> None:
+    from annolid.services.vlm_benchmark_kit import (
+        compute_stratified_zscore_auroc,
+        exact_mcnemar_test,
+        monte_carlo_active_review_pvalue,
+        round_half_up,
+    )
+
+    # 1. Deterministic round-half-up (unlike Python banker's rounding)
+    assert round_half_up(90.65, 1) == 90.7
+    assert round_half_up(90.75, 1) == 90.8
+    assert round_half_up(1.25, 1) == 1.3
+
+    # 2. Exact McNemar test (20 fixed vs 7 broken -> p = 0.01916...)
+    a_ok = [1] * 20 + [0] * 7 + [1] * 100
+    b_ok = [0] * 20 + [1] * 7 + [1] * 100
+    mc = exact_mcnemar_test(a_ok, b_ok)
+    assert mc["a_only_correct"] == 20
+    assert mc["b_only_correct"] == 7
+    assert mc["p_value"] == pytest.approx(0.019159, abs=1e-4)
+
+    # 3. Within-stratum z-scored AUROC catches pure domain confounding!
+    # Within each stratum uncertainty is constant (zero true discrimination: 0.5),
+    # yet hard stratum has higher scale and more errors -> raw pooled AUROC > 0.5!
+    strata = ["hard"] * 10 + ["easy"] * 10
+    unc = [1000.0] * 10 + [100.0] * 10
+    is_ok = [0] * 8 + [1] * 2 + [0] * 2 + [1] * 8
+    z_res = compute_stratified_zscore_auroc(strata, unc, is_ok)
+    assert z_res["raw_pooled_auroc"] > 0.75
+    assert z_res["within_stratum_zscore_auroc"] == pytest.approx(0.5)
+    assert z_res["confounding_delta_auroc"] > 0.25
+
+    # 4. Monte Carlo active review p-value (beats 100/100 -> 1/101)
+    mc_p = monte_carlo_active_review_pvalue(0.803, [0.74] * 100)
+    assert mc_p["n_beaten"] == 100
+    assert mc_p["p_mc"] == pytest.approx(1.0 / 101.0, abs=1e-5)

@@ -51,6 +51,7 @@ class PerceptionTaskSpec:
     num_animals: int = 1
     occlusion_or_huddle_risk: str = "low"  # "low" | "medium" | "high"
     has_cranial_implant_or_tether: bool = False
+    coat_identical: bool = False
     recording_minutes: float = 10.0
     manual_label_budget: int = 0
     target_fps: float = 30.0
@@ -90,6 +91,7 @@ class PerceptionTaskSpec:
             "num_animals": int(self.num_animals),
             "occlusion_or_huddle_risk": self.occlusion_or_huddle_risk,
             "has_cranial_implant_or_tether": bool(self.has_cranial_implant_or_tether),
+            "coat_identical": bool(self.coat_identical),
             "recording_minutes": float(self.recording_minutes),
             "manual_label_budget": int(self.manual_label_budget),
             "target_fps": float(self.target_fps),
@@ -148,16 +150,19 @@ def recommend_perception_representation(
 
     - ``Q1`` (``pose_free_vlm_frame_grid``): High extrinsic context, no continuous
       high-FPS kinematic demand, and affordable dense window count
-      (``N_win <= max_dense_vlm_windows`` and ``occ != "high"``).
+      (``N_win <= max_dense_vlm_windows``, default ``900`` windows = ``15 min`` at 1-s
+      windows, and ``occ != "high"``).
     - ``Q2`` (``sparse_keypoints_zero_shot_bootstrap``): Intrinsic kinematics or
-      low-occlusion contact without extrinsic context, no cranial hardware, and
-      low occlusion risk.
-    - ``Q3`` (``body_part_regions_vos``): High/moderate multi-animal occlusion or
-      cranial headstage/tether hardware without extrinsic scene-semantics demand.
+      low-occlusion contact without extrinsic context, no cranial hardware, non-identical
+      coats (or single animal), and low occlusion risk.
+    - ``Q3`` (``body_part_regions_vos``): High/moderate multi-animal occlusion,
+      coat-identical multi-animal cohorts (``num_animals >= 2`` and ``coat_identical=True``),
+      or cranial headstage/tether hardware without extrinsic scene-semantics demand.
     - ``Q4`` (``dual_system_hybrid_cascade``): Joint extrinsic context AND high
       throughput / kinematics / occlusion — flags ``distillation_recommended=True``
-      when ``N_win >= distillation_window_threshold`` (e.g., >=30 min) because
-      adaptive reasoning VLMs exhibit the Call-Savings vs. Token-Savings Mirage.
+      when ``N_win >= distillation_window_threshold`` (default ``1800`` windows =
+      ``30 min`` at 1-s windows) because adaptive reasoning VLMs exhibit the
+      Call-Savings vs. Token-Savings Mirage.
     """
     occ = str(spec.occlusion_or_huddle_risk or "low").strip().lower()
     goal = str(spec.task_goal or "ethogram").strip().lower()
@@ -172,9 +177,9 @@ def recommend_perception_representation(
         "ethogram",
         "hybrid",
     }
-    needs_vos_identity = (multi and occ in {"medium", "high"}) or bool(
-        spec.has_cranial_implant_or_tether
-    )
+    needs_vos_identity = (
+        multi and (occ in {"medium", "high"} or bool(spec.coat_identical))
+    ) or bool(spec.has_cranial_implant_or_tether)
 
     # Q1: High extrinsic context, low kinematic/throughput demand -> SKIP POSE!
     if needs_ctx and not needs_kin and not high_throughput and occ != "high":
@@ -447,10 +452,17 @@ def route_segments_dual_system(
 ) -> Tuple[List[SegmentRoutingDecision], Dict[str, Any]]:
     """Route video segments between fast System-1 perception and System-2 VLM agent.
 
-    Implements Equation (2) of the Dual-System Uncertainty-Gated Cascade verbatim:
+    Implements Equation (4) of the Dual-System Uncertainty-Gated Cascade verbatim:
     ``s(w) = (1 - p_sys1) + alpha_fs * I[L_w/L_med < tau_fs]
              + alpha_ctx * I[y_sys1 in C_ctx]
-             + alpha_soc * I[contact_or_overlap or id_swap or r_drop > tau_drop]``
+             + alpha_soc * I[contact_or_overlap or id_swap >= 0.25 or r_drop > tau_drop]``
+
+    Note on ``foreshortening_threshold``: the default ``0.72`` is calibrated for
+    side-view or deeply compressed rearing postures. Strict overhead top-down
+    cameras (e.g., Sturman OFT, where unsupported rearing median nose-to-tailbase
+    length is ~0.99x session median) exhibit weak 2D foreshortening and should
+    calibrate ``foreshortening_threshold`` on assay-specific reference bouts or
+    set ``alpha_foreshortening=0.0`` to avoid missing overhead rears.
 
     When ``max_vlm_fraction`` is set in ``(0, 1)``, escalates up to
     ``round(max_vlm_fraction * N)`` flagged segments ranked by highest
