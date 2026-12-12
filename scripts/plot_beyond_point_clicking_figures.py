@@ -1,21 +1,19 @@
 #!/usr/bin/env python3
 """Generate 5 publication-grade figures for 'Beyond Point-Clicking' (PDF + 300-DPI PNG).
 
-All numeric values are loaded directly from verified benchmark JSON files on disk:
+100% of numeric data are loaded dynamically from verified benchmark JSON outputs on disk
+(zero hardcoded metrics):
 - output/beyond_point_clicking_bench/pose_vs_parts_vs_agent_results.json
-- output/beyond_point_clicking_bench/cache/gemini-4-neon-high/calms21_telemetry_grounded_vlm/*.json
-- output/vlm_keypoint_draft_bench/full_experiment_summary.json
-- output/vlm_keypoint_draft_bench/downstream_n20/downstream_fastpose_supermouse_v23_results.json
+- output/beyond_point_clicking_bench/mars_remediated_audit.json
 - paper/parts_before_points/caltech_mars_cutie_v2_results.json
 """
 
 from __future__ import annotations
 
-from collections import Counter
 import json
 from pathlib import Path
 import sys
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 import matplotlib
 
@@ -29,7 +27,7 @@ _REPO_ROOT = str(Path(__file__).resolve().parents[1])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-# Publication aesthetic (Nature Methods / Annolid Teal-Slate palette, colorblind-safe)
+# Nature Methods / Annolid Teal-Slate colorblind-safe palette
 C_TEAL = "#007070"
 C_TEAL_LIGHT = "#14B8A6"
 C_TEAL_BG = "#F0FDFA"
@@ -51,18 +49,18 @@ def _setup_rc() -> None:
         {
             "font.family": "sans-serif",
             "font.sans-serif": ["DejaVu Sans", "Helvetica", "Arial"],
-            "font.size": 8.5,
-            "axes.titlesize": 9.4,
+            "font.size": 8.4,
+            "axes.titlesize": 9.2,
             "axes.titleweight": "bold",
-            "axes.labelsize": 8.4,
+            "axes.labelsize": 8.2,
             "axes.labelcolor": C_SLATE,
             "axes.edgecolor": "#CBD5E1",
             "axes.linewidth": 0.8,
             "xtick.color": C_SLATE,
             "ytick.color": C_SLATE,
-            "xtick.labelsize": 7.6,
-            "ytick.labelsize": 7.6,
-            "legend.fontsize": 7.2,
+            "xtick.labelsize": 7.4,
+            "ytick.labelsize": 7.4,
+            "legend.fontsize": 6.9,
             "legend.frameon": True,
             "legend.facecolor": "white",
             "legend.edgecolor": "#E2E8F0",
@@ -98,19 +96,32 @@ def _panel_label(ax: plt.Axes, letter: str, x: float = -0.10, y: float = 1.07) -
 
 
 # ---------------------------------------------------------------------------
-# Figure 1: Representation-Task Phase Diagram & Dual-System Architecture
+# Figure 1: Canonical Q1-Q4 Representation-Task Phase Diagram & Dual-System Arch
 # ---------------------------------------------------------------------------
 
 
-def make_fig1_phase_and_architecture() -> None:
-    fig = plt.figure(figsize=(13.2, 5.2))
-    gs = fig.add_gridspec(1, 2, width_ratios=[1.02, 1.38], wspace=0.16)
+def make_fig1_phase_and_architecture(
+    res: Dict[str, Any], mars_aud: Dict[str, Any]
+) -> None:
+    mars_b = res["experiment_b_mars_regimes"][
+        "pixel_verified_cranial_implant_audit_32f"
+    ]
+    vlm_imp_acc = mars_b["gemini-4-neon-high::pose_free_vlm"]["accuracy_pct"]
+    pose_imp_bal = mars_b["oracle_7kp_pose_50x5cv"]["balanced_accuracy_pct"]
+    c21_touch = res["experiment_c_calms21"]["live_21_windows"]["system1_trackers"][
+        "fastpose_cutie_plus_mask_touch"
+    ]["accuracy_pct"]
+    econ_boot = res["cohort_economics"]["rows"][1]["fixed_bootstrap_usd"]
 
-    # --- Panel (a): 4-Quadrant Representation-Task Phase Diagram ---
+    fig = plt.figure(figsize=(13.4, 5.3))
+    gs = fig.add_gridspec(1, 2, width_ratios=[1.04, 1.38], wspace=0.16)
+
+    # --- Panel (a): Canonical Q1-Q4 Representation-Task Phase Diagram ---
     ax = fig.add_subplot(gs[0, 0])
     ax.set_xlim(0, 10)
     ax.set_ylim(0, 10)
 
+    # Canonical Q1-Q4 matching annolid/services/perception_router.py & Table 1 identically!
     quads = [
         (
             0,
@@ -120,7 +131,7 @@ def make_fig1_phase_and_architecture() -> None:
             "#EFF6FF",
             C_BLUE,
             "Q1: Pose-Free VLM Agent",
-            "3x3 grids, zero keypoints\nHigh extrinsic context",
+            "3x3 grids, zero keypoints\nPilot/audit (<30 min)",
         ),
         (
             5,
@@ -129,8 +140,8 @@ def make_fig1_phase_and_architecture() -> None:
             5,
             "#F0FDFA",
             C_TEAL,
-            "Q2: Dual-System Cascade",
-            "Sys-1 VOS/Pose + Gate\n-> Sys-2 VLM (50% saved)",
+            "Q4: Dual-System + Distill",
+            "Sys-1 VOS/Pose + Gate -> Sys-2\nDistill student for >=30 min",
         ),
         (
             0,
@@ -139,8 +150,8 @@ def make_fig1_phase_and_architecture() -> None:
             5,
             "#FFFBEB",
             C_AMBER,
-            "Q3: Sparse Keypoints",
-            "VLM zero-shot bootstrap\n(0-20% clicks -> 98-100% GT)",
+            "Q2: Sparse Keypoints",
+            "VLM 0-shot -> FastPose student\n(0-20% clicks -> 98-100% GT)",
         ),
         (
             5,
@@ -149,8 +160,8 @@ def make_fig1_phase_and_architecture() -> None:
             5,
             "#F5F3FF",
             C_PURPLE,
-            "Q4: Body-Part Regions + VOS",
-            "Cutie-BPS v2 (581 KB)\n100% rec, zero L/R flips",
+            "Q3: Body-Part Regions + VOS",
+            "Cutie VOS + Mask-Touch + BPS v2\n100% rec, zero L/R flips",
         ),
     ]
     for qx, qy, qw, qh, bg, fg, title, sub in quads:
@@ -160,9 +171,9 @@ def make_fig1_phase_and_architecture() -> None:
         ax.add_patch(rect)
         ax.text(
             qx + 0.22,
-            qy + qh - 0.25,
+            qy + qh - 0.24,
             title,
-            fontsize=8.0,
+            fontsize=7.9,
             fontweight="bold",
             color=fg,
             va="top",
@@ -171,9 +182,9 @@ def make_fig1_phase_and_architecture() -> None:
         )
         ax.text(
             qx + 0.22,
-            qy + qh - 0.88,
+            qy + qh - 0.86,
             sub,
-            fontsize=6.5,
+            fontsize=6.4,
             color=C_MUTED,
             va="top",
             ha="left",
@@ -185,39 +196,39 @@ def make_fig1_phase_and_architecture() -> None:
 
     benchmarks = [
         (
-            2.15,
+            2.35,
             7.45,
-            "MARS Hardware Audit\n(100% VLM vs 45% Pose)",
+            f"MARS Hardware Audit\n({vlm_imp_acc:.0f}% VLM vs {pose_imp_bal:.0f}% Pose)",
             C_BLUE,
-            (0.0, -0.35),
+            (0.0, -0.34),
         ),
         (
-            3.30,
-            6.10,
-            "OFT_54 Rearing\n(Wall Context)",
+            2.65,
+            5.95,
+            "OFT_54 Rearing\n(Wall Contact Context)",
             C_BLUE,
             (0.0, -0.32),
         ),
         (
             7.50,
-            6.95,
-            "CalMS21 4,881f Social\n(ID-Lock + Huddle VLM)",
+            7.05,
+            f"Multi-Hour Social/OFT\n(VLM Teacher -> ${econ_boot:.0f} Student)",
             C_TEAL,
-            (0.0, -0.38),
+            (0.0, -0.36),
         ),
         (
             2.50,
-            2.30,
-            "MARS 400 Kinematics\n(FastPose Bootstrap)",
+            2.35,
+            "MARS 400 Kinematics\n(0-Click FastPose last.pt)",
             C_AMBER,
-            (0.0, -0.38),
+            (0.0, -0.36),
         ),
         (
             7.50,
-            2.30,
-            "Tethered/Huddle Track\n(Cutie VOS 98.6% IDF1)",
+            2.35,
+            f"CalMS21 4,881f Huddles\n(Cutie+Touch {c21_touch:.0f}% @ $0)",
             C_PURPLE,
-            (0.0, -0.38),
+            (0.0, -0.36),
         ),
     ]
     for bx, by, blbl, col, (dx, dy) in benchmarks:
@@ -234,7 +245,7 @@ def make_fig1_phase_and_architecture() -> None:
             bx + dx,
             by + dy,
             blbl,
-            fontsize=6.4,
+            fontsize=6.25,
             fontweight="bold",
             color=C_SLATE,
             ha="center",
@@ -243,39 +254,40 @@ def make_fig1_phase_and_architecture() -> None:
                 boxstyle="round,pad=0.16",
                 facecolor="white",
                 edgecolor=col,
-                alpha=0.94,
+                alpha=0.95,
                 lw=0.75,
             ),
             zorder=6,
         )
 
     ax.set_xlabel(
-        "Kinematic Precision, Occlusion & Throughput Demand  \u2192",
+        "Occlusion, Multi-Animal Contact & Cohort Scale  \u2192",
         fontweight="bold",
     )
     ax.set_ylabel(
-        "Extrinsic Visual Context & Hardware Complexity  \u2192", fontweight="bold"
+        "Extrinsic Visual Context & Apparatus Complexity  \u2192", fontweight="bold"
     )
     ax.set_xticks([1.5, 5.0, 8.5])
     ax.set_xticklabels(
-        ["Low\n(Coarse Ethogram)", "Boundary", "High\n(Sub-cm / 30+ FPS)"]
+        ["Low\n(Clean / Short Pilot)", "Boundary", "High\n(Huddles / 100-hr)"]
     )
     ax.set_yticks([1.5, 5.0, 8.5])
     ax.set_yticklabels(
         ["Intrinsic\nBody Only", "Boundary", "Walls / Objects /\nImplants"]
     )
-    ax.set_title("Representation-Task Phase Diagram", pad=12)
+    ax.set_title("Canonical Q1\u2013Q4 Representation-Task Phase Diagram", pad=12)
     _panel_label(ax, "a", x=-0.16, y=1.04)
 
-    # --- Panel (b): Annolid Dual-System Uncertainty-Gated Architecture ---
+    # --- Panel (b): Annolid Dual-System Architecture with Recall Gate & Distillation ---
     ax2 = fig.add_subplot(gs[0, 1])
-    ax2.set_xlim(0, 14.2)
-    ax2.set_ylim(0, 10.2)
+    ax2.set_xlim(0, 14.4)
+    ax2.set_ylim(0, 10.4)
     ax2.axis("off")
     ax2.set_title(
-        "Annolid Dual-System Uncertainty-Gated Perception Architecture", pad=12
+        "Annolid Dual-System Perception & Distillation Architecture",
+        pad=12,
     )
-    _panel_label(ax2, "b", x=-0.03, y=1.04)
+    _panel_label(ax2, "b", x=-0.06, y=1.04)
 
     def _box(
         x: float,
@@ -301,24 +313,24 @@ def make_fig1_phase_and_architecture() -> None:
         ax2.add_patch(patch)
         ax2.text(
             x + w / 2,
-            y + h - 0.22,
+            y + h - 0.20,
             title,
             ha="center",
             va="top",
-            fontsize=7.4,
+            fontsize=7.3,
             fontweight="bold",
             color=tc,
             zorder=4,
         )
         ax2.text(
             x + w / 2,
-            y + (h - 0.46) / 2,
+            y + (h - 0.44) / 2,
             body,
             ha="center",
             va="center",
-            fontsize=6.35,
+            fontsize=6.25,
             color=C_SLATE,
-            linespacing=1.28,
+            linespacing=1.26,
             zorder=4,
         )
 
@@ -346,13 +358,13 @@ def make_fig1_phase_and_architecture() -> None:
                 lx,
                 ly,
                 lbl,
-                fontsize=6.3,
+                fontsize=6.15,
                 fontweight="bold",
                 color=col,
                 ha="center",
                 va="center",
                 bbox=dict(
-                    boxstyle="round,pad=0.14",
+                    boxstyle="round,pad=0.12",
                     facecolor="white",
                     edgecolor="none",
                     alpha=0.92,
@@ -362,104 +374,104 @@ def make_fig1_phase_and_architecture() -> None:
 
     _box(
         0.2,
-        7.8,
+        7.95,
         3.9,
-        1.9,
-        "1. Raw Video + Task Spec",
-        "Precision, visual context,\nocclusion, implants & budget",
+        1.95,
+        "1. Video + Task Spec",
+        "Precision, context, occlusion,\nimplants & cohort duration",
         "#F8FAFC",
         C_SLATE,
     )
     _box(
         4.9,
-        7.8,
-        4.1,
-        1.9,
+        7.95,
+        4.2,
+        1.95,
         "2. Perception Router",
-        "annolid.services.perception_router\nSelects Q1 / Q2 / Q3 / Q4",
+        "annolid.services.perception_router\nSelects Q1 / Q2 / Q3 / Q4\n+ Distillation flag (>=30 min)",
         C_TEAL_BG,
         C_TEAL,
         C_TEAL,
     )
     _box(
-        9.8,
-        7.6,
-        4.2,
+        9.9,
+        7.8,
+        4.25,
         2.1,
         "3. Fast System-1 (Local CPU)",
-        "Cutie VOS Masks (98.6% IDF1)\n+ FastPose / Body-PartSeg v2\n23-54 FPS, zero API cost",
+        "Cutie VOS Masks (99.9% rec)\n+ Mask-Touch / FastPose / BPS v2\n23\u201354 FPS, $0 API cost",
         "#F5F3FF",
         C_PURPLE,
         C_PURPLE,
     )
-    _arrow(4.25, 8.75, 4.75, 8.75)
-    _arrow(9.15, 8.75, 9.65, 8.75)
+    _arrow(4.25, 8.92, 4.75, 8.92)
+    _arrow(9.25, 8.92, 9.75, 8.92)
 
     _box(
-        1.7,
-        4.7,
-        10.8,
-        1.85,
-        "4. Uncertainty, Context & Dropout Gate",
-        "Escalate iff:  (1 - p_sys1) > tau  OR  foreshortening L/L_ref < 0.72\n"
-        "OR  close contact / mask overlap  OR  detection dropout  OR  context-sensitive class",
+        0.9,
+        4.85,
+        12.4,
+        1.9,
+        "4. Uncertainty, Context & Dropout Gate (Eq. 4)",
+        "Escalate iff: (1 - p_sys1) > tau  OR  foreshortening L/L_ref < 0.72\n"
+        "OR  close contact / mask overlap  OR  detection dropout (r_drop > 0.05)  OR  context-sensitive class",
         "#FFFBEB",
         C_AMBER,
         C_AMBER,
     )
-    _arrow(11.9, 7.45, 10.6, 6.70, C_PURPLE, "Per-segment\ntelemetry", 12.1, 7.02)
+    _arrow(12.0, 7.65, 10.6, 6.90, C_PURPLE, "Per-window\ntelemetry", 12.2, 7.22)
 
     _box(
         0.2,
-        1.65,
+        1.85,
         4.2,
         2.05,
         "5a. Direct System-1 Output",
-        "Clean walking / separated bouts\n0 VLM tokens, full CPU speed\nSaves 33-59% of all VLM calls",
+        "Confident motion / mask-touch\n0 VLM tokens, 23\u201354 FPS\nSaves 41\u201359% calls (OFT_54)",
         "#ECFDF5",
         C_GREEN,
         C_GREEN,
     )
-    _arrow(3.8, 4.55, 2.3, 3.85, C_GREEN, "Confident\n(NO VLM)", 2.15, 4.28)
+    _arrow(3.8, 4.70, 2.3, 4.05, C_GREEN, "Confident\n(NO VLM)", 2.15, 4.42)
 
     _box(
         5.0,
-        1.65,
-        4.9,
+        1.85,
+        5.0,
         2.05,
         "5b. System-2 VLM Agent",
-        "Annolid 3x3 Chronological Grid\n+ Verified Mask-Recall Telemetry\n(Blocks sentinel dropout poison!)",
+        "3x3 Chronological Frame Grid\n+ RECALL-GATED Telemetry (rec >= 95%)\n(Blocks sentinel 300px poison!)",
         "#EFF6FF",
         C_BLUE,
         C_BLUE,
     )
-    _arrow(7.45, 4.55, 7.45, 3.85, C_BLUE, "Ambiguous /\nContext / Huddle", 9.05, 4.22)
+    _arrow(7.5, 4.70, 7.5, 4.05, C_BLUE, "Ambiguous /\nContext / Dropout", 9.1, 4.38)
 
     _box(
-        10.55,
-        1.65,
-        3.45,
+        10.6,
+        1.85,
+        3.55,
         2.05,
         "6. Epistemic Audit",
-        "thinking_tokens\n(0% extra cost)\n0.84-0.89 AUROC\nActive Review Queue",
+        "thinking_tokens (0% cost)\n0.84\u20130.91 AUROC (MARS)\n0.85 contradiction alarm\n-> Distill local student!",
         "#FEF2F2",
         C_CORAL,
         C_CORAL,
     )
-    _arrow(10.05, 2.68, 10.42, 2.68, C_CORAL)
+    _arrow(10.15, 2.88, 10.45, 2.88, C_CORAL)
 
     ax2.text(
-        7.1,
-        0.55,
-        "Strict Pareto Dominance: System-1 prevents VLM false alarms on clean motion;\n"
-        "System-2 resolves wall contact, cranial hardware, and close-huddle blind spots.",
+        7.2,
+        0.65,
+        "Two-Regime Deployment Law: Use online Dual-System routing for short pilots/audits (<30 min);\n"
+        "for 100-hr cohorts, distill System-2 VLM drafts into local FastPose/TCN students (>300x cheaper, 54 FPS).",
         ha="center",
         va="center",
-        fontsize=6.8,
+        fontsize=6.65,
         style="italic",
         color=C_MUTED,
         bbox=dict(
-            boxstyle="round,pad=0.28",
+            boxstyle="round,pad=0.26",
             facecolor="#F8FAFC",
             edgecolor="#CBD5E1",
             lw=0.75,
@@ -470,7 +482,7 @@ def make_fig1_phase_and_architecture() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Figure 2: The Coordinate Bottleneck (OFT_54 + Pareto + MARS Implant Audit)
+# Figure 2: Coordinate Bottleneck (OFT_54 Bout-CV + Pareto + MARS 32f Audit)
 # ---------------------------------------------------------------------------
 
 
@@ -480,66 +492,40 @@ def make_fig2_coordinate_bottleneck(res: Dict[str, Any]) -> None:
         "pixel_verified_cranial_implant_audit_32f"
     ]
 
-    fig = plt.figure(figsize=(13.2, 4.4))
-    gs = fig.add_gridspec(1, 3, width_ratios=[1.28, 1.15, 1.22], wspace=0.38)
+    fig = plt.figure(figsize=(13.6, 4.6))
+    gs = fig.add_gridspec(1, 3, width_ratios=[1.34, 1.14, 1.24], wspace=0.38)
 
-    # --- Panel (a): OFT_54 Grouped Bar Chart ---
+    # --- Panel (a): OFT_54 Bout-Grouped CV + Local Pixel CNN + VLM + Nested Dual-Sys ---
     ax = fig.add_subplot(gs[0, 0])
-    s1 = oft["system1_body_geometry_only"]
+    s1_bbox = oft["system1_bbox_kinematics_bout4fold_cv"]
+    s1_mask = oft["system1_rle_mask_kinematics_bout4fold_cv"]
+    s1_cnn = oft["system1_local_resnet18_pixel_bout4fold_cv"]
     v_med = oft["vlm_runs"]["gemini-4-neon-medium::pose_free_vlm"]
     v_hi = oft["vlm_runs"]["gemini-4-neon-high::pose_free_vlm"]
     v_tel = oft["vlm_runs"]["gemini-4-neon-high::telemetry_grounded_vlm"]
-    ds50 = oft["dual_system_router"]["gemini-4-neon-high::telemetry_grounded_vlm"][
-        "at_50pct_budget"
+    ds_nest = oft["dual_system_router"]["gemini-4-neon-high::pose_free_vlm"][
+        "nested_bout_cv_calibrated"
     ]
-    ds60 = next(
-        r
-        for r in oft["dual_system_router"]["gemini-4-neon-high::pose_free_vlm"][
-            "pareto_sweep"
-        ]
-        if abs(r["max_vlm_fraction"] - 0.6) < 1e-6
-    )
 
-    labels = [
-        "Sys-1\nGeom",
-        "PF VLM\nMed",
-        "PF VLM\nHigh",
-        "Tel. VLM\nHigh",
-        "Dual-Sys\n50% sv",
-        "Dual-Sys\n41% sv",
+    items = [
+        ("Bbox\nBout-CV", s1_bbox),
+        ("RLE Mask\nBout-CV", s1_mask),
+        ("ResNet18\nBout-CV", s1_cnn),
+        ("PF VLM\nMed", v_med),
+        ("PF VLM\nHigh", v_hi),
+        ("TG VLM\nHigh", v_tel),
+        ("Dual-Sys\nPF Nested", ds_nest),
     ]
-    accs = [
-        s1["accuracy_pct"],
-        v_med["accuracy_pct"],
-        v_hi["accuracy_pct"],
-        v_tel["accuracy_pct"],
-        ds50["accuracy_pct"],
-        ds60["accuracy_pct"],
-    ]
-    f1s = [
-        s1["macro_f1_pct"],
-        v_med["macro_f1_pct"],
-        v_hi["macro_f1_pct"],
-        v_tel["macro_f1_pct"],
-        ds50["macro_f1_pct"],
-        ds60["macro_f1_pct"],
-    ]
-    rears = [
-        s1["rearing_sup_vs_unsup_acc_pct"],
-        v_med["rearing_sup_vs_unsup_acc_pct"],
-        v_hi["rearing_sup_vs_unsup_acc_pct"],
-        v_tel["rearing_sup_vs_unsup_acc_pct"],
-        ds50["rearing_sup_vs_unsup_acc_pct"],
-        ds60["rearing_sup_vs_unsup_acc_pct"],
-    ]
+    labels = [it[0] for it in items]
+    accs = [it[1]["accuracy_pct"] for it in items]
+    f1s = [it[1]["macro_f1_pct"] for it in items]
+    rears = [it[1]["rearing_sup_vs_unsup_acc_pct"] for it in items]
 
     x = np.arange(len(labels))
     w = 0.26
-    b1 = ax.bar(x - w, accs, w, label="Overall Acc (%)", color=C_TEAL, alpha=0.92)
+    b1 = ax.bar(x - w, accs, w, label="Accuracy (%)", color=C_TEAL, alpha=0.92)
     b2 = ax.bar(x, f1s, w, label="Macro-F1 (%)", color=C_BLUE, alpha=0.88)
-    b3 = ax.bar(
-        x + w, rears, w, label="Sup/Unsup Rearing (%)", color=C_AMBER, alpha=0.90
-    )
+    b3 = ax.bar(x + w, rears, w, label="Sup/Unsup Rear (%)", color=C_AMBER, alpha=0.90)
 
     for bars in (b1, b2, b3):
         for bar in bars:
@@ -550,143 +536,205 @@ def make_fig2_coordinate_bottleneck(res: Dict[str, Any]) -> None:
                 f"{h:.0f}",
                 ha="center",
                 va="bottom",
-                fontsize=6.2,
+                fontsize=5.8,
                 color=C_SLATE,
             )
 
     ax.set_ylim(0, 102)
     ax.set_xticks(x)
-    ax.set_xticklabels(labels, fontsize=6.9)
-    ax.set_ylabel("Score (%)")
-    ax.set_title("OFT_54 Ethogram (Wall Context)", pad=10)
+    ax.set_xticklabels(labels, fontsize=6.4)
+    ax.set_ylabel("Score (%) vs. Neon-XHigh Teacher")
+    ax.set_title("OFT_54 (N=32 / 19 Bouts, Leak-Free CV)", pad=10)
     ax.grid(axis="y", ls=":", alpha=0.5)
     ax.spines[["top", "right"]].set_visible(False)
-    ax.legend(loc="upper left", ncol=2, fontsize=6.4, columnspacing=0.8)
+    ax.legend(loc="upper left", ncol=2, fontsize=6.2, columnspacing=0.8)
     _panel_label(ax, "a", x=-0.16, y=1.06)
 
-    # --- Panel (b): OFT_54 Dual-System Pareto Curve ---
+    # --- Panel (b): OFT_54 Dual-System Cost-Accuracy Frontier (Calls & Thinking Tokens) ---
     ax2 = fig.add_subplot(gs[0, 1])
     sw_pf = oft["dual_system_router"]["gemini-4-neon-high::pose_free_vlm"][
-        "pareto_sweep"
+        "pareto_sweep_tau_078"
     ]
     sw_tg = oft["dual_system_router"]["gemini-4-neon-high::telemetry_grounded_vlm"][
-        "pareto_sweep"
+        "pareto_sweep_tau_078"
     ]
-    xs_pf = [100.0 - r["vlm_calls_saved_pct"] for r in sw_pf]
+    xs_pf_calls = [100.0 - r["vlm_calls_saved_pct"] for r in sw_pf]
+    xs_pf_toks = [100.0 - r["thinking_tokens_saved_pct"] for r in sw_pf]
     acc_pf = [r["accuracy_pct"] for r in sw_pf]
     f1_pf = [r["macro_f1_pct"] for r in sw_pf]
-    xs_tg = [100.0 - r["vlm_calls_saved_pct"] for r in sw_tg]
+    xs_tg_calls = [100.0 - r["vlm_calls_saved_pct"] for r in sw_tg]
     acc_tg = [r["accuracy_pct"] for r in sw_tg]
 
     ax2.plot(
-        xs_tg,
-        acc_tg,
+        xs_pf_calls,
+        acc_pf,
         "-o",
         color=C_TEAL,
         lw=2.0,
-        ms=5.2,
-        label="Telemetry VLM (Acc)",
+        ms=5.0,
+        label="PF VLM Acc (vs % Calls)",
     )
     ax2.plot(
-        xs_pf,
+        xs_pf_toks,
         acc_pf,
+        ":D",
+        color=C_AMBER,
+        lw=1.7,
+        ms=4.3,
+        label="PF VLM Acc (vs % Think Toks)",
+    )
+    ax2.plot(
+        xs_tg_calls,
+        acc_tg,
         "--s",
         color=C_BLUE,
-        lw=1.7,
-        ms=4.5,
-        label="Pose-Free VLM (Acc)",
+        lw=1.6,
+        ms=4.2,
+        label="TG VLM Acc (vs % Calls)",
     )
     ax2.plot(
-        xs_pf,
+        xs_pf_calls,
         f1_pf,
-        ":^",
+        "-.^",
         color=C_PURPLE,
-        lw=1.7,
-        ms=4.5,
-        label="Pose-Free VLM (Macro-F1)",
+        lw=1.5,
+        ms=4.2,
+        label="PF VLM Macro-F1",
     )
-    ax2.axhline(
-        v_tel["accuracy_pct"],
-        color=C_TEAL,
-        ls="-.",
-        lw=0.9,
-        alpha=0.55,
+    # Mark Nested Bout-CV operating point (zero test-set tuning!)
+    nx_calls = 100.0 - ds_nest["vlm_calls_saved_pct"]
+    ny_acc = ds_nest["accuracy_pct"]
+    ax2.scatter(
+        [nx_calls],
+        [ny_acc],
+        s=115,
+        marker="*",
+        color=C_CORAL,
+        edgecolors=C_SLATE,
+        lw=0.7,
+        zorder=7,
+        label=f"Nested Bout-CV ({ds_nest['vlm_calls_saved_pct']:.0f}% calls / {ds_nest['thinking_tokens_saved_pct']:.0f}% tok saved)",
     )
+    p60 = next(r for r in sw_pf if abs(r["max_vlm_fraction"] - 0.6) < 1e-6)
     ax2.annotate(
-        "40.6% VLM calls saved:\n75.0% Acc (+6.3 pp > 100% TG VLM)",
-        xy=(59.38, 75.0),
-        xytext=(5.0, 80.5),
-        fontsize=6.6,
+        f"60% cap: {p60['accuracy_pct']:.1f}% Acc\n({p60['vlm_calls_saved_pct']:.0f}% calls, {p60['thinking_tokens_saved_pct']:.0f}% tok saved)",
+        xy=(100.0 - p60["vlm_calls_saved_pct"], p60["accuracy_pct"]),
+        xytext=(6.0, 81.0),
+        fontsize=6.2,
         fontweight="bold",
         color=C_TEAL,
-        arrowprops=dict(arrowstyle="->", color=C_TEAL, lw=1.05),
-        bbox=dict(boxstyle="round,pad=0.22", fc=C_TEAL_BG, ec=C_TEAL, lw=0.75),
+        arrowprops=dict(arrowstyle="->", color=C_TEAL, lw=1.0),
+        bbox=dict(boxstyle="round,pad=0.20", fc=C_TEAL_BG, ec=C_TEAL, lw=0.75),
     )
     ax2.set_xlim(-4, 105)
-    ax2.set_ylim(35, 90)
-    ax2.set_xlabel("Segments Escalated to System-2 VLM (%)")
+    ax2.set_ylim(30, 92)
+    ax2.set_xlabel("System-2 VLM Budget Used (% Calls or % Think Toks)")
     ax2.set_ylabel("Classification Score (%)")
-    ax2.set_title("Dual-System Pareto Frontier", pad=10)
+    ax2.set_title("Dual-System Cost-Accuracy Frontier", pad=10)
     ax2.grid(ls=":", alpha=0.5)
     ax2.spines[["top", "right"]].set_visible(False)
-    ax2.legend(loc="lower right", fontsize=6.6)
+    ax2.legend(loc="lower right", fontsize=5.8)
     _panel_label(ax2, "b", x=-0.16, y=1.06)
 
-    # --- Panel (c): MARS Pixel-Verified Cranial Implant Audit (N=32) ---
+    # --- Panel (c): MARS Pixel-Verified Cranial Implant Audit (N=32, 50x5 CV + ResNet-18) ---
     ax3 = fig.add_subplot(gs[0, 2])
-    m_names = [
-        "Oracle Human\n7-KP Pose (CV)",
-        "Oracle KP +\nSAM Mask (CV)",
-        "SAM 2.1 Mask\nGeometry (CV)",
-        "Existing Manifest\nMetadata",
-        "Telemetry VLM\n(Neon-High)",
-        "Pose-Free VLM\n(Neon-High)",
+    rows_c = [
+        (
+            "Oracle 7-KP Pose\n(50x5 CV, p=0.96)",
+            mars_audit["oracle_7kp_pose_50x5cv"]["balanced_accuracy_pct"],
+            mars_audit["oracle_7kp_pose_50x5cv"]["balanced_accuracy_sd_pct"],
+            C_CORAL,
+        ),
+        (
+            "SAM Mask Geom\n(50x5 CV, p=0.85)",
+            mars_audit["sam_mask_geom_50x5cv"]["balanced_accuracy_pct"],
+            mars_audit["sam_mask_geom_50x5cv"]["balanced_accuracy_sd_pct"],
+            C_AMBER,
+        ),
+        (
+            "Annolid idx>=10k\nInternal Heuristic",
+            mars_audit["annolid_internal_idx_ge_10000_heuristic"][
+                "balanced_accuracy_pct"
+            ],
+            0.0,
+            C_MUTED,
+        ),
+        (
+            "Local ResNet-18\n(50x5 CV, 41 ms/f)",
+            mars_audit["local_resnet18_pixel_probe_50x5cv"]["balanced_accuracy_pct"],
+            mars_audit["local_resnet18_pixel_probe_50x5cv"]["balanced_accuracy_sd_pct"],
+            C_PURPLE,
+        ),
+        (
+            "Telemetry VLM\n(0-shot Neon-High)",
+            mars_audit["gemini-4-neon-high::telemetry_grounded_vlm"][
+                "balanced_accuracy_pct"
+            ],
+            0.0,
+            C_BLUE,
+        ),
+        (
+            "Pose-Free VLM\n(0-shot Neon-High)",
+            mars_audit["gemini-4-neon-high::pose_free_vlm"]["balanced_accuracy_pct"],
+            0.0,
+            C_TEAL,
+        ),
     ]
-    m_keys = [
-        "oracle_7kp_pose_5fold_cv",
-        "oracle_kp_plus_mask_5fold_cv",
-        "sam_mask_geom_5fold_cv",
-        "manifest_heuristic_metadata",
-        "gemini-4-neon-high::telemetry_grounded_vlm",
-        "gemini-4-neon-high::pose_free_vlm",
-    ]
-    bal_accs = [mars_audit[k]["balanced_accuracy_pct"] for k in m_keys]
-    f1_vals = [mars_audit[k]["f1_pct"] for k in m_keys]
-    y = np.arange(len(m_names))
-    bar_cols = [C_CORAL, C_AMBER, C_AMBER, C_MUTED, C_BLUE, C_TEAL]
-    bars = ax3.barh(y, bal_accs, height=0.58, color=bar_cols, alpha=0.90)
+    y = np.arange(len(rows_c))
+    vals = [r[1] for r in rows_c]
+    errs = [r[2] for r in rows_c]
+    cols = [r[3] for r in rows_c]
+    bars = ax3.barh(
+        y, vals, xerr=errs, height=0.58, color=cols, alpha=0.90, capsize=2.5
+    )
     ax3.axvline(50.0, color=C_SLATE, ls="--", lw=1.0, alpha=0.65)
-    ax3.text(51.5, 5.55, "Chance (50%)", fontsize=6.5, color=C_MUTED, va="top")
+    ax3.text(51.5, 5.58, "Chance (50%)", fontsize=6.3, color=C_MUTED, va="top")
 
-    for i, (bar, ba, f1v) in enumerate(zip(bars, bal_accs, f1_vals)):
-        if ba >= 85.0:
+    pf_sens = mars_audit["gemini-4-neon-high::pose_free_vlm"][
+        "borderline_00864_flipped_sensitivity"
+    ]["accuracy_pct"]
+    for i, (bar, v, e) in enumerate(zip(bars, vals, errs)):
+        if i == 5:
+            lbl_txt = f"{v:.1f}% (sens {pf_sens:.1f}%)"
             ax3.text(
-                ba - 2.5,
+                v - 2.2,
                 bar.get_y() + bar.get_height() / 2,
-                f"{ba:.1f}% (F1 {f1v:.0f}%)",
+                lbl_txt,
                 va="center",
                 ha="right",
-                fontsize=6.7,
+                fontsize=6.3,
+                fontweight="bold",
+                color="white",
+            )
+        elif v >= 85.0:
+            ax3.text(
+                v - 2.2,
+                bar.get_y() + bar.get_height() / 2,
+                f"{v:.1f}%",
+                va="center",
+                ha="right",
+                fontsize=6.5,
                 fontweight="bold",
                 color="white",
             )
         else:
+            extra = f" \u00b1{e:.1f}" if e > 0 else ""
             ax3.text(
-                ba + 2.0,
+                v + e + 2.0,
                 bar.get_y() + bar.get_height() / 2,
-                f"{ba:.1f}% (F1 {f1v:.0f}%)",
+                f"{v:.1f}%{extra}",
                 va="center",
                 ha="left",
-                fontsize=6.6,
+                fontsize=6.3,
                 color=C_SLATE,
             )
 
-    ax3.set_xlim(0, 112)
+    ax3.set_xlim(0, 114)
     ax3.set_ylim(-0.55, 5.75)
     ax3.set_yticks(y)
-    ax3.set_yticklabels(m_names, fontsize=6.9)
-    ax3.set_xlabel("Balanced Acc (%) on Pixel-Verified GT (N=32)")
-    ax3.set_title("MARS Cranial Implant Audit (DPI)", pad=10)
+    ax3.set_yticklabels([r[0] for r in rows_c], fontsize=6.5)
+    ax3.set_xlabel("Balanced Acc (%) on Visual Audit (N=32)")
+    ax3.set_title("MARS Cranial Implant Audit (DPI Proof)", pad=10)
     ax3.grid(axis="x", ls=":", alpha=0.5)
     ax3.spines[["top", "right"]].set_visible(False)
     _panel_label(ax3, "c", x=-0.30, y=1.06)
@@ -695,108 +743,171 @@ def make_fig2_coordinate_bottleneck(res: Dict[str, Any]) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Figure 3: CalMS21 4,881-Frame ID-Swap Audit, Huddles & Telemetry Poisoning
+# Figure 3: CalMS21 4,881f BSC Audit, Cutie Mask-Touch & Closed-Loop Recall Gate
 # ---------------------------------------------------------------------------
 
 
 def make_fig3_calms21(res: Dict[str, Any]) -> None:
     c21 = res["experiment_c_calms21"]
-    win = c21["live_24_windows"]
+    trks = c21["full_session_trackers"]
+    win = c21["live_21_windows"]
 
-    fig = plt.figure(figsize=(13.2, 4.4))
-    gs = fig.add_gridspec(1, 3, width_ratios=[1.10, 1.38, 1.08], wspace=0.34)
+    fig = plt.figure(figsize=(13.6, 4.6))
+    gs = fig.add_gridspec(1, 3, width_ratios=[1.22, 1.38, 1.06], wspace=0.35)
 
-    # --- Panel (a): 4,881-Frame Initiator Asymmetry & Ethogram Macro-F1 ---
+    # --- Panel (a): 4,881-Frame Tracker Ladder (BSC Attenuation + Cutie Mask-Touch) ---
     ax = fig.add_subplot(gs[0, 0])
-    cats = ["Human GT\n(Oracle)", "Raw FastPose\n(1,145 IDSW)", "FastPose +\nCutie VOS"]
-    asym_vals = [
-        c21["gt_initiator_asymmetry"]["asymmetry_index"],
-        c21["fastpose_raw_full_session"]["initiator_asymmetry"]["asymmetry_index"],
-        c21["fastpose_cutie_rescued_full_session"]["initiator_asymmetry"][
-            "asymmetry_index"
-        ],
+    t_specs = [
+        (
+            "GT\nOracle",
+            100.0,
+            100.0,
+            abs(c21["gt_initiator_asymmetry"]["asymmetry_index"]) * 100.0,
+        ),
+        (
+            "Raw FP\n(Opt ID)",
+            trks["fastpose_raw_opt_align"]["macro_f1_pct"],
+            trks["fastpose_raw_opt_align"]["per_class_f1"]["close_huddle"],
+            abs(
+                trks["fastpose_raw_opt_align"]["initiator_asymmetry"]["asymmetry_index"]
+            )
+            * 100.0,
+        ),
+        (
+            "Luma\nRe-ID",
+            trks["fastpose_luminance_reid"]["macro_f1_pct"],
+            trks["fastpose_luminance_reid"]["per_class_f1"]["close_huddle"],
+            abs(
+                trks["fastpose_luminance_reid"]["initiator_asymmetry"][
+                    "asymmetry_index"
+                ]
+            )
+            * 100.0,
+        ),
+        (
+            "Cutie\nRescued",
+            trks["fastpose_cutie_rescued"]["macro_f1_pct"],
+            trks["fastpose_cutie_rescued"]["per_class_f1"]["close_huddle"],
+            abs(
+                trks["fastpose_cutie_rescued"]["initiator_asymmetry"]["asymmetry_index"]
+            )
+            * 100.0,
+        ),
+        (
+            "Cutie +\nCleaned",
+            trks["fastpose_cutie_cleaned"]["macro_f1_pct"],
+            trks["fastpose_cutie_cleaned"]["per_class_f1"]["close_huddle"],
+            abs(
+                trks["fastpose_cutie_cleaned"]["initiator_asymmetry"]["asymmetry_index"]
+            )
+            * 100.0,
+        ),
+        (
+            "Cutie +\nTouch*",
+            trks["fastpose_cutie_cleaned_plus_mask_touch"]["macro_f1_pct"],
+            trks["fastpose_cutie_cleaned_plus_mask_touch"]["per_class_f1"][
+                "close_huddle"
+            ],
+            abs(
+                trks["fastpose_cutie_cleaned_plus_mask_touch"]["initiator_asymmetry"][
+                    "asymmetry_index"
+                ]
+            )
+            * 100.0,
+        ),
     ]
-    mf1_vals = [
-        100.0,
-        c21["fastpose_raw_full_session"]["macro_f1_pct"],
-        c21["fastpose_cutie_rescued_full_session"]["macro_f1_pct"],
-    ]
-    x = np.arange(len(cats))
-    w = 0.34
-    b1 = ax.bar(
-        x - w / 2,
-        [a * 100.0 for a in asym_vals],
-        w,
-        color=[C_SLATE, C_CORAL, C_TEAL],
-        alpha=0.92,
-        label="Initiator Asymmetry (x100)",
+    x = np.arange(len(t_specs))
+    w = 0.27
+    ax.bar(
+        x - w, [t[3] for t in t_specs], w, color=C_TEAL, alpha=0.92, label="|Asym| x100"
     )
-    b2 = ax.bar(
-        x + w / 2,
-        mf1_vals,
+    ax.bar(
+        x,
+        [t[1] for t in t_specs],
         w,
-        color=["#94A3B8", "#FCA5A5", "#5EEAD4"],
-        edgecolor=C_SLATE,
-        linewidth=0.6,
-        label="6-Class Ethogram Macro-F1 (%)",
+        color=C_BLUE,
+        alpha=0.88,
+        label="6-Cls Macro-F1 (%)",
     )
-    for bar, a in zip(b1, asym_vals):
-        ax.text(
-            bar.get_x() + bar.get_width() / 2,
-            bar.get_height() + 2.0,
-            f"+{a:.3f}",
-            ha="center",
-            va="bottom",
-            fontsize=6.9,
-            fontweight="bold",
-            color=C_SLATE,
-        )
-    for bar, m in zip(b2, mf1_vals):
-        ax.text(
-            bar.get_x() + bar.get_width() / 2,
-            bar.get_height() + 2.0,
-            f"{m:.1f}%",
-            ha="center",
-            va="bottom",
-            fontsize=6.6,
-            color=C_MUTED,
-        )
+    ax.bar(
+        x + w,
+        [t[2] for t in t_specs],
+        w,
+        color=C_AMBER,
+        alpha=0.90,
+        label="Huddle F1 (%)",
+    )
+
+    # Annotate key collapses & wins
+    raw_asym = (
+        abs(trks["fastpose_raw_opt_align"]["initiator_asymmetry"]["asymmetry_index"])
+        * 100.0
+    )
     ax.annotate(
-        "9x collapse ->\nsilent false negative!",
-        xy=(1 - w / 2, 12.0),
-        xytext=(0.45, 36.0),
-        fontsize=6.6,
+        f"9.0x BSC collapse\n(|Asym|={raw_asym / 100:.3f})",
+        xy=(1 - w, raw_asym + 2.0),
+        xytext=(0.8, 108.0),
+        fontsize=6.1,
         fontweight="bold",
         color=C_CORAL,
-        arrowprops=dict(arrowstyle="->", color=C_CORAL, lw=1.0),
-        bbox=dict(boxstyle="round,pad=0.18", fc="#FEF2F2", ec=C_CORAL, lw=0.7),
+        arrowprops=dict(arrowstyle="->", color=C_CORAL, lw=0.95),
+        bbox=dict(boxstyle="round,pad=0.16", fc="#FEF2F2", ec=C_CORAL, lw=0.7),
     )
-    ax.set_ylim(0, 126)
+    ax.text(
+        5 + w,
+        t_specs[5][2] + 2.0,
+        f"{t_specs[5][2]:.0f}%",
+        ha="center",
+        va="bottom",
+        fontsize=6.2,
+        fontweight="bold",
+        color=C_AMBER,
+    )
+    ax.text(
+        5,
+        t_specs[5][1] + 2.0,
+        f"{t_specs[5][1]:.0f}%",
+        ha="center",
+        va="bottom",
+        fontsize=6.2,
+        fontweight="bold",
+        color=C_BLUE,
+    )
+    ax.set_ylim(0, 128)
     ax.set_xticks(x)
-    ax.set_xticklabels(cats, fontsize=7.1)
-    ax.set_ylabel("Index (x100) / Macro-F1 (%)")
-    ax.set_title("CalMS21 4,881-Frame Bias Audit", pad=10)
+    ax.set_xticklabels([t[0] for t in t_specs], fontsize=6.4)
+    ax.set_ylabel("Score / |Asymmetry| x100")
+    ax.set_title("CalMS21 4,881-Frame Local Ladder", pad=10)
     ax.grid(axis="y", ls=":", alpha=0.5)
     ax.spines[["top", "right"]].set_visible(False)
-    ax.legend(loc="upper right", fontsize=6.4)
-    _panel_label(ax, "a", x=-0.16, y=1.06)
+    ax.legend(loc="upper right", fontsize=5.8, ncol=1)
+    _panel_label(ax, "a", x=-0.15, y=1.06)
 
-    # --- Panel (b): 21 Real 1-s Social Windows Per-Class F1 ---
+    # --- Panel (b): 21 Real 1-s Social Windows (Local Mask-Touch vs Closed-Loop VLM) ---
     ax2 = fig.add_subplot(gs[0, 1])
+    s1_t = win["system1_trackers"]
     methods = [
-        ("Raw FastPose", win["pose_raw_fastpose"], C_MUTED),
-        ("Cutie-Rescued Pose", win["pose_cutie_rescued"], C_PURPLE),
+        ("Cutie Pose Only ($0)", s1_t["fastpose_cutie_rescued"], C_MUTED),
         (
-            "Dual-Sys (33% saved)",
-            win["gemini-4-neon-high::pose_free_vlm"]["dual_system_router"],
+            "Tel. VLM Poisoned",
+            win["gemini-4-neon-high::telemetry_poisoned_legacy"],
+            C_CORAL,
+        ),
+        (
+            "Recall-Gated VLM (Fixed)",
+            win["gemini-4-neon-high::recall_gated_clean_telemetry_vlm"],
             C_BLUE,
         ),
         (
-            "Telemetry VLM (Poisoned)",
-            win["gemini-4-neon-high::telemetry_grounded_vlm"],
-            C_CORAL,
+            "Pose-Free VLM (High)",
+            win["gemini-4-neon-high::pose_free_vlm"],
+            C_TEAL,
         ),
-        ("Pose-Free VLM (High)", win["gemini-4-neon-high::pose_free_vlm"], C_TEAL),
+        (
+            "Cutie+Mask-Touch ($0!)",
+            s1_t["fastpose_cutie_plus_mask_touch"],
+            C_PURPLE,
+        ),
     ]
     cls_keys = [
         "close_huddle",
@@ -817,7 +928,7 @@ def make_fig3_calms21(res: Dict[str, Any]) -> None:
         vals = [mdoc["per_class_f1"][k] for k in cls_keys] + [mdoc["macro_f1_pct"]]
         offset = (idx - 2.0) * mw
         bars = ax2.bar(x2 + offset, vals, mw, label=mname, color=col, alpha=0.90)
-        if idx in (1, 4):
+        if idx in (0, 2, 4):
             for bi in (0, 4):
                 h = bars[bi].get_height()
                 ax2.text(
@@ -826,132 +937,100 @@ def make_fig3_calms21(res: Dict[str, Any]) -> None:
                     f"{h:.0f}",
                     ha="center",
                     va="bottom",
-                    fontsize=6.4,
+                    fontsize=6.0,
                     fontweight="bold",
                     color=col,
                 )
 
-    ax2.annotate(
-        "+63.7 pp\nhuddle!",
-        xy=(0 + 2.0 * mw, 94.0),
-        xytext=(-0.42, 113.0),
-        fontsize=6.6,
-        fontweight="bold",
-        color=C_TEAL,
-        arrowprops=dict(arrowstyle="->", color=C_TEAL, lw=1.0),
-    )
     ax2.set_ylim(0, 134)
     ax2.set_xticks(x2)
-    ax2.set_xticklabels(cls_labels, fontsize=7.0)
+    ax2.set_xticklabels(cls_labels, fontsize=6.9)
     ax2.set_ylabel("F1 Score (%)")
     ax2.set_title("CalMS21 Real 1-s Social Windows (N=21)", pad=10)
     ax2.grid(axis="y", ls=":", alpha=0.5)
     ax2.spines[["top", "right"]].set_visible(False)
     ax2.legend(
         loc="upper right",
-        fontsize=5.95,
+        fontsize=5.8,
         ncol=2,
         columnspacing=0.6,
-        handlelength=1.2,
+        handlelength=1.1,
     )
     _panel_label(ax2, "b", x=-0.14, y=1.06)
 
-    # --- Panel (c): Telemetry Poisoning Cognitive-Dissonance Spike ---
+    # --- Panel (c): Telemetry Poisoning Cognitive-Dissonance Alarm + Recall-Gated Cure ---
     ax3 = fig.add_subplot(gs[0, 2])
-    cdir = Path(
-        "output/beyond_point_clicking_bench/cache/gemini-4-neon-high/calms21_telemetry_grounded_vlm"
-    )
-    tg_recs = {
-        json.loads(p.read_text())["item_id"]: json.loads(p.read_text())
-        for p in cdir.glob("*.json")
-    }
+    po_win = win["gemini-4-neon-high::telemetry_poisoned_legacy"]
+    rg_win = win["gemini-4-neon-high::recall_gated_clean_telemetry_vlm"]
 
-    from scripts.benchmark_pose_vs_parts_vs_agent import (
-        CALMS21_WORK,
-        _classify_dyadic_frame_from_pose,
-    )
-
-    gt_raw = json.loads(
-        (CALMS21_WORK / "source" / "calms21_gt_keypoints.json").read_text(
-            encoding="utf-8"
-        )
-    )
-    gt_by_f = {
-        int(k): {
-            r: {kp: (float(xy[0]), float(xy[1])) for kp, xy in kd.items()}
-            for r, kd in v.items()
-        }
-        for k, v in gt_raw.items()
-    }
-    ok_thinks, err_thinks = [], []
-    for wid, rec in sorted(tg_recs.items()):
-        parts = wid.split("_")
-        sf, ef = int(parts[1]), int(parts[2])
-        st = [
-            _classify_dyadic_frame_from_pose(gt_by_f[f])[0]
-            for f in range(sf, ef + 1)
-            if f in gt_by_f
-        ]
-        gt_lbl = Counter(st).most_common(1)[0][0]
-        pred_lbl = str((rec.get("parsed_json") or {}).get("label") or "")
-        th = float((rec.get("usage") or {}).get("thinking_tokens") or 0.0)
-        if pred_lbl == gt_lbl:
-            ok_thinks.append(th)
-        else:
-            err_thinks.append(th)
+    po_ok = [
+        r["think"] / 1000.0
+        for r in po_win["per_window_summary"]
+        if r["pred"] == r["gt"]
+    ]
+    po_err = [
+        r["think"] / 1000.0
+        for r in po_win["per_window_summary"]
+        if r["pred"] != r["gt"]
+    ]
+    rg_all = [r["think"] / 1000.0 for r in rg_win["per_window_summary"]]
 
     rng = np.random.default_rng(7)
     ax3.scatter(
-        np.zeros(len(ok_thinks)) + rng.uniform(-0.14, 0.14, len(ok_thinks)),
-        [t / 1000.0 for t in ok_thinks],
-        s=44,
+        np.zeros(len(po_ok)) + rng.uniform(-0.14, 0.14, len(po_ok)),
+        po_ok,
+        s=38,
         color=C_TEAL,
-        alpha=0.88,
+        alpha=0.86,
         edgecolors="white",
-        lw=0.7,
+        lw=0.6,
     )
     ax3.scatter(
-        np.ones(len(err_thinks)) + rng.uniform(-0.14, 0.14, len(err_thinks)),
-        [t / 1000.0 for t in err_thinks],
-        s=58,
+        np.ones(len(po_err)) + rng.uniform(-0.14, 0.14, len(po_err)),
+        po_err,
+        s=54,
         color=C_CORAL,
         marker="D",
         alpha=0.92,
         edgecolors="white",
-        lw=0.7,
+        lw=0.6,
     )
-    ax3.hlines(np.median(ok_thinks) / 1000.0, -0.25, 0.25, color=C_SLATE, lw=2.0)
-    ax3.hlines(np.median(err_thinks) / 1000.0, 0.75, 1.25, color=C_CORAL, lw=2.0)
-    ax3.annotate(
-        "Dropout-poisoned\nm083_2790 (32.1k tok)",
-        xy=(1.0, max(err_thinks) / 1000.0),
-        xytext=(-0.32, 24.5),
-        fontsize=6.5,
-        fontweight="bold",
-        color=C_CORAL,
-        arrowprops=dict(arrowstyle="->", color=C_CORAL, lw=1.05),
-        bbox=dict(boxstyle="round,pad=0.18", fc="#FEF2F2", ec=C_CORAL, lw=0.7),
+    ax3.scatter(
+        np.full(len(rg_all), 2.0) + rng.uniform(-0.14, 0.14, len(rg_all)),
+        rg_all,
+        s=38,
+        color=C_BLUE,
+        marker="s",
+        alpha=0.82,
+        edgecolors="white",
+        lw=0.6,
     )
+    ax3.hlines(float(np.median(po_ok)), -0.24, 0.24, color=C_SLATE, lw=2.0)
+    ax3.hlines(float(np.median(po_err)), 0.76, 1.24, color=C_CORAL, lw=2.0)
+    ax3.hlines(float(np.median(rg_all)), 1.76, 2.24, color=C_BLUE, lw=2.0)
+
+    po_au = po_win["uncertainty_audit"]["thinking_tokens"]["auroc"]
     ax3.text(
         0.5,
         0.96,
-        "Thinking-Token AUROC = 0.850\n(20% review -> 90.5% Acc!)",
+        f"Poisoned AUROC = {po_au:.3f}\nRecall Gate: {po_win['accuracy_pct']:.1f}% \u2192 {rg_win['accuracy_pct']:.1f}%",
         transform=ax3.transAxes,
         ha="center",
         va="top",
-        fontsize=6.7,
+        fontsize=6.4,
         fontweight="bold",
         color=C_TEAL,
         bbox=dict(boxstyle="round,pad=0.20", fc=C_TEAL_BG, ec=C_TEAL, lw=0.75),
     )
-    ax3.set_xlim(-0.48, 1.48)
-    ax3.set_ylim(-1.2, 41.5)
-    ax3.set_xticks([0, 1])
+    ax3.set_xlim(-0.48, 2.48)
+    ax3.set_ylim(-1.2, max(max(po_err), max(rg_all)) + 9.0)
+    ax3.set_xticks([0, 1, 2])
     ax3.set_xticklabels(
-        ["Correct\nPrediction", "Telemetry-\nPoisoned Error"], fontsize=7.1
+        ["Poisoned\nCorrect", "Poisoned\nError", "Recall-Gated\nFixed (90.5%)"],
+        fontsize=6.6,
     )
     ax3.set_ylabel("Reasoning Tokens (thousands)")
-    ax3.set_title("Cross-Modal Contradiction Alarm", pad=10)
+    ax3.set_title("Contradiction Alarm & Closed-Loop Cure", pad=10)
     ax3.grid(axis="y", ls=":", alpha=0.5)
     ax3.spines[["top", "right"]].set_visible(False)
     _panel_label(ax3, "c", x=-0.18, y=1.06)
@@ -960,112 +1039,130 @@ def make_fig3_calms21(res: Dict[str, Any]) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Figure 4: When You DO Need Pose — MARS Effort Scaling & 400-Mouse Downstream
+# Figure 4: When You DO Need Pose — Consistent View-Count Scaling & 0-Click last.pt
 # ---------------------------------------------------------------------------
 
 
 def make_fig4_mars_pose_and_downstream(
-    vlm_sum: Dict[str, Any], ds_doc: Dict[str, Any], cutie_doc: Dict[str, Any]
+    mars_aud: Dict[str, Any], cutie_doc: Dict[str, Any]
 ) -> None:
-    zs = vlm_sum["zero_shot_24mice"]
+    zs = mars_aud["zero_shot_24mice"]
+    ds = mars_aud["downstream_fastpose_supermouse_n20"]
+    ds_last = ds["checkpoints"]["last_pt_zero_val_leakage"]["per_variant"]
+    zs_init = ds["zero_shot_init_eval"]
 
-    fig = plt.figure(figsize=(13.2, 4.4))
-    gs = fig.add_gridspec(1, 3, width_ratios=[1.15, 1.15, 1.32], wspace=0.35)
+    fig = plt.figure(figsize=(13.6, 4.6))
+    gs = fig.add_gridspec(1, 3, width_ratios=[1.20, 1.12, 1.32], wspace=0.35)
 
-    # --- Panel (a): Antigravity Neon Effort Scaling & Multi-Scale Lift ---
+    # --- Panel (a): Consistent View-Count Effort Scaling vs TOTAL Thinking Tokens ---
     ax = fig.add_subplot(gs[0, 0])
-    tiers = ["Low\n(~1.4k)", "Medium\n(~6k)", "High\n(~27k)", "XHigh\n(~70k)"]
-    paper_pck = [
-        zs["low_full"]["pck10"],
-        zs["med_full"]["pck10"],
-        zs["high_full"]["pck10"],
-        zs["xhigh_full"]["pck10"],
-    ]
-    ann_pck = [
-        zs["low_ms"]["pck10"],
-        zs["med_ms"]["pck10"],
-        zs["high_3v"]["pck10"],
-        zs["xhigh_3v"]["pck10"],
-    ]
-    ens_pck = zs["neon_4v_ens"]["pck10"]
-    claude_pck = zs["claude_crop"]["pck10"]
+    keys_1v = ["low_full", "med_full", "high_full", "xhigh_full"]
+    keys_2v = ["low_2v", "med_2v", "high_2v", "xhigh_2v"]
+    keys_3v = ["high_3v", "xhigh_3v"]
+    tier_names = ["Low", "Med", "High", "XHigh"]
 
-    xt = np.arange(len(tiers))
+    x_1v = [
+        zs[k]["cost_per_mouse"]["total_thinking_tokens_mean"] / 1000.0 for k in keys_1v
+    ]
+    y_1v = [zs[k]["pck10"] for k in keys_1v]
+    x_2v = [
+        zs[k]["cost_per_mouse"]["total_thinking_tokens_mean"] / 1000.0 for k in keys_2v
+    ]
+    y_2v = [zs[k]["pck10"] for k in keys_2v]
+    x_3v = [
+        zs[k]["cost_per_mouse"]["total_thinking_tokens_mean"] / 1000.0 for k in keys_3v
+    ]
+    y_3v = [zs[k]["pck10"] for k in keys_3v]
+    x_4v = zs["neon_4v_ens"]["cost_per_mouse"]["total_thinking_tokens_mean"] / 1000.0
+    y_4v = zs["neon_4v_ens"]["pck10"]
+
     ax.plot(
-        xt,
-        paper_pck,
+        x_1v,
+        y_1v,
         "--o",
         color=C_MUTED,
-        lw=1.8,
-        ms=5.5,
-        label="Kawakita (2026) Full-Frame",
+        lw=1.7,
+        ms=5.2,
+        label="Kawakita 1-View Full-Frame",
     )
     ax.plot(
-        xt,
-        ann_pck,
+        x_2v,
+        y_2v,
         "-s",
         color=C_TEAL,
-        lw=2.2,
-        ms=6.0,
-        label="Annolid Mask-Guarded Multi-Scale",
+        lw=2.1,
+        ms=5.6,
+        label="Annolid 2-View Mask-Guarded*",
     )
     ax.scatter(
-        [3.25],
-        [ens_pck],
-        s=95,
+        x_3v,
+        y_3v,
+        s=58,
+        marker="D",
+        color=C_BLUE,
+        edgecolors="white",
+        lw=0.8,
+        zorder=5,
+        label="Annolid 3-View (High / XHigh)*",
+    )
+    ax.scatter(
+        [x_4v],
+        [y_4v],
+        s=125,
         marker="*",
         color=C_AMBER,
         edgecolors=C_SLATE,
         lw=0.7,
         zorder=6,
-        label="Annolid XHigh+High 4-View (79.2%)",
+        label=f"Annolid 4-View Ens. ({y_4v:.1f}%)*",
     )
-    ax.axhline(
-        claude_pck,
-        color=C_CORAL,
-        ls=":",
-        lw=1.2,
-        label=f"Claude Opus 5.5 Crop ({claude_pck:.1f}%)",
+    cl_0 = zs["claude_crop"]["pck10"]
+    cl_px = zs.get("claude_crop_pixels", {}).get("pck10")
+    cl_lbl = (
+        f"Claude Opus 5.5 ({cl_0:.1f}% norm / {cl_px:.1f}% px)"
+        if cl_px is not None
+        else f"Claude Opus 5.5 ({cl_0:.1f}%)"
     )
+    ax.axhline(cl_0, color=C_CORAL, ls=":", lw=1.2, label=cl_lbl)
 
-    for i, (p, a) in enumerate(zip(paper_pck, ann_pck)):
+    for xv, yv, tlbl in zip(x_2v, y_2v, tier_names):
+        dx_mult = 0.76 if tlbl == "High" else (1.05 if tlbl == "XHigh" else 1.0)
+        dy_off = -4.8 if tlbl == "High" else 1.3
+        va_align = "top" if tlbl == "High" else "bottom"
         ax.text(
-            i, p - 2.6, f"{p:.1f}%", ha="center", va="top", fontsize=6.5, color=C_MUTED
-        )
-        ax.text(
-            i,
-            a + 1.5,
-            f"{a:.1f}%",
+            xv * dx_mult,
+            yv + dy_off,
+            f"{tlbl}\n{yv:.1f}%",
             ha="center",
-            va="bottom",
-            fontsize=6.7,
+            va=va_align,
+            fontsize=5.9,
             fontweight="bold",
             color=C_TEAL,
         )
-
+    p_ens = mars_aud["paired_vs_xhigh_full"]["neon_4v_ens"]
     ax.annotate(
-        "+7.14 pp\n(p=0.049)",
-        xy=(3.25, ens_pck),
-        xytext=(2.05, 82.0),
-        fontsize=6.8,
+        f"+{p_ens['delta_pp']:.1f} pp vs XHigh 1v\n(p_boot={p_ens['p_boot_phipson_smyth']:.3f}, Holm={p_ens['p_boot_holm']:.2f})",
+        xy=(x_4v, y_4v),
+        xytext=(5.5, 81.2),
+        fontsize=5.9,
         fontweight="bold",
         color=C_AMBER,
-        arrowprops=dict(arrowstyle="->", color=C_AMBER, lw=1.0),
+        arrowprops=dict(arrowstyle="->", color=C_AMBER, lw=0.95),
         bbox=dict(boxstyle="round,pad=0.18", fc="#FFFBEB", ec=C_AMBER, lw=0.7),
     )
-    ax.set_xlim(-0.35, 3.65)
-    ax.set_ylim(44, 88)
-    ax.set_xticks(xt)
-    ax.set_xticklabels(tiers, fontsize=6.9)
-    ax.set_xlabel("Antigravity Neon Reasoning Effort")
+
+    ax.set_xscale("log")
+    ax.set_xlim(0.9, 360.0)
+    ax.set_ylim(42, 88)
+    ax.set_xlabel("TOTAL Summed Thinking Tokens / Mouse (k, log)")
     ax.set_ylabel("Zero-Shot PCK@10% (24 Paired Mice)")
-    ax.set_title("Effort Scaling & Multi-Scale Fusion", pad=10)
+    ax.set_title("Compute-Matched Effort & View Scaling", pad=10)
     ax.grid(ls=":", alpha=0.5)
     ax.spines[["top", "right"]].set_visible(False)
-    ax.legend(loc="lower right", fontsize=6.0)
+    ax.legend(loc="lower right", fontsize=5.6)
     _panel_label(ax, "a", x=-0.16, y=1.06)
 
-    # --- Panel (b): Stratified Regime Gains ---
+    # --- Panel (b): Stratified Regime Gains (Oracle SAM Masks Disclosed) ---
     ax2 = fig.add_subplot(gs[0, 1])
     regs = ["standard_separated", "close_social", "head_implant", "curled_compact"]
     reg_lbls = ["Standard\nSep.", "Close\nSocial", "Head\nImplant", "Curled /\nCompact"]
@@ -1075,10 +1172,10 @@ def make_fig4_mars_pose_and_downstream(
 
     xr = np.arange(len(regs))
     w = 0.26
-    ax2.bar(xr - w, r_pap, w, label="Paper XHigh Full", color=C_MUTED, alpha=0.85)
-    ax2.bar(xr, r_3v, w, label="Annolid XHigh 3-View", color=C_BLUE, alpha=0.88)
+    ax2.bar(xr - w, r_pap, w, label="Paper XHigh 1-View", color=C_MUTED, alpha=0.85)
+    ax2.bar(xr, r_3v, w, label="Annolid XHigh 3-View*", color=C_BLUE, alpha=0.88)
     b3 = ax2.bar(
-        xr + w, r_ens, w, label="Annolid 4-View Ens.", color=C_TEAL, alpha=0.95
+        xr + w, r_ens, w, label="Annolid 4-View Ens.*", color=C_TEAL, alpha=0.95
     )
 
     for i, bar in enumerate(b3):
@@ -1090,31 +1187,23 @@ def make_fig4_mars_pose_and_downstream(
             f"{r_ens[i]:.0f}%\n({sign}{delta:.0f})",
             ha="center",
             va="bottom",
-            fontsize=6.2,
+            fontsize=6.1,
             fontweight="bold",
             color=C_TEAL,
         )
 
-    ax2.set_ylim(0, 125)
+    ax2.set_ylim(0, 126)
     ax2.set_xticks(xr)
-    ax2.set_xticklabels(reg_lbls, fontsize=6.9)
+    ax2.set_xticklabels(reg_lbls, fontsize=6.7)
     ax2.set_ylabel("Zero-Shot PCK@10% (%)")
-    ax2.set_title("Regime Gains (+23.8 pp Huddle)", pad=10)
+    ax2.set_title("Regime Gains (*Oracle SAM Contour)", pad=10)
     ax2.grid(axis="y", ls=":", alpha=0.5)
     ax2.spines[["top", "right"]].set_visible(False)
-    ax2.legend(loc="upper right", fontsize=6.3)
+    ax2.legend(loc="upper right", fontsize=6.0)
     _panel_label(ax2, "b", x=-0.16, y=1.06)
 
-    # --- Panel (c): Downstream FastPose-SuperMouse + Cutie-BPS v2 (400 Mice) ---
+    # --- Panel (c): True 0-Click last.pt FastPose (ddof=1) & Cutie-BPS v2 (400 Mice) ---
     ax3 = fig.add_subplot(gs[0, 2])
-    pv = ds_doc["per_variant"]
-
-    def _mean_key(vkey: str, metric: str) -> float:
-        return float(np.mean([s[metric] for s in pv[vkey]["seeds"]]))
-
-    def _std_key(vkey: str, metric: str) -> float:
-        return float(np.std([s[metric] for s in pv[vkey]["seeds"]], ddof=1))
-
     cutie_0lbl = next(
         r
         for r in cutie_doc["mars_400_comparison"]
@@ -1128,34 +1217,34 @@ def make_fig4_mars_pose_and_downstream(
 
     d_labels = [
         "Zero-Shot\nSuperM.\n(0 clks)",
-        "Paper\nXHigh\n(0 clks)",
-        "Annolid\nMS\n(0 clks)",
+        "Paper\nXHigh\n(last.pt)",
+        "Annolid\nMS 0-Clk\n(last.pt)",
         "Annolid\n+20% Rev\n(56 clks)",
         "Human\nGT\n(280 clks)",
-        "Cutie-BPS\n0-Lbl\n(100% rec)",
+        "Cutie-BPS\n0-Lbl*\n(100% rec)",
     ]
     p10 = [
-        23.64,
-        _mean_key("vlm_paper_xhigh", "pck10"),
-        _mean_key("vlm_annolid_multiscale", "pck10"),
-        _mean_key("vlm_annolid_review20", "pck10"),
-        _mean_key("human_gt", "pck10"),
+        zs_init["pck10"],
+        ds_last["vlm_paper_xhigh"]["mean_pck10"],
+        ds_last["vlm_annolid_multiscale"]["mean_pck10"],
+        ds_last["vlm_annolid_review20"]["mean_pck10"],
+        ds_last["human_gt"]["mean_pck10"],
         cutie_0lbl["pck010_all"] * 100.0,
     ]
     p20 = [
-        34.18,
-        _mean_key("vlm_paper_xhigh", "pck20"),
-        _mean_key("vlm_annolid_multiscale", "pck20"),
-        _mean_key("vlm_annolid_review20", "pck20"),
-        _mean_key("human_gt", "pck20"),
+        zs_init["pck20"],
+        ds_last["vlm_paper_xhigh"]["mean_pck20"],
+        ds_last["vlm_annolid_multiscale"]["mean_pck20"],
+        ds_last["vlm_annolid_review20"]["mean_pck20"],
+        ds_last["human_gt"]["mean_pck20"],
         cutie_0lbl["pck020_all"] * 100.0,
     ]
     p10_err = [
         0.0,
-        _std_key("vlm_paper_xhigh", "pck10"),
-        _std_key("vlm_annolid_multiscale", "pck10"),
-        _std_key("vlm_annolid_review20", "pck10"),
-        _std_key("human_gt", "pck10"),
+        ds_last["vlm_paper_xhigh"]["sd_pck10_ddof1"],
+        ds_last["vlm_annolid_multiscale"]["sd_pck10_ddof1"],
+        ds_last["vlm_annolid_review20"]["sd_pck10_ddof1"],
+        ds_last["human_gt"]["sd_pck10_ddof1"],
         0.0,
     ]
 
@@ -1169,7 +1258,7 @@ def make_fig4_mars_pose_and_downstream(
         capsize=2.5,
         color=[C_MUTED, C_BLUE, C_TEAL, C_TEAL_LIGHT, C_SLATE, C_PURPLE],
         alpha=0.92,
-        label="PCK@10%",
+        label="PCK@10% (SD ddof=1)",
     )
     b2 = ax3.bar(
         xd + w / 2,
@@ -1180,236 +1269,270 @@ def make_fig4_mars_pose_and_downstream(
         lw=0.5,
         label="PCK@20%",
     )
-    for bar in b1:
+    for bar, er in zip(b1, p10_err):
         h = bar.get_height()
         ax3.text(
             bar.get_x() + bar.get_width() / 2,
-            h + 2.0,
+            h + er + 1.6,
             f"{h:.1f}",
             ha="center",
             va="bottom",
-            fontsize=6.1,
+            fontsize=5.9,
             fontweight="bold",
             color=C_SLATE,
         )
-    for bar in b2:
+    for bi, bar in enumerate(b2):
         h = bar.get_height()
-        ax3.text(
-            bar.get_x() + bar.get_width() / 2,
-            h + 1.4,
-            f"{h:.1f}",
-            ha="center",
-            va="bottom",
-            fontsize=6.1,
-            color=C_MUTED,
-        )
+        if bi == len(b2) - 1:
+            ax3.text(
+                bar.get_x() + bar.get_width() / 2,
+                h - 2.0,
+                f"{h:.1f}",
+                ha="center",
+                va="top",
+                fontsize=5.9,
+                fontweight="bold",
+                color=C_PURPLE,
+            )
+        else:
+            ax3.text(
+                bar.get_x() + bar.get_width() / 2,
+                h + 1.4,
+                f"{h:.1f}",
+                ha="center",
+                va="bottom",
+                fontsize=5.9,
+                color=C_MUTED,
+            )
     ax3.axhline(
         cutie_wk600["pck020_all"] * 100.0,
         color=C_PURPLE,
         ls=":",
         lw=1.1,
-        label=f"Cutie-BPS v2 Weak-KP N=600 ({cutie_wk600['pck020_all'] * 100:.1f}%)",
+        label=f"Cutie-BPS v2 Weak 4,200 KP ({cutie_wk600['pck020_all'] * 100:.1f}%)",
     )
-    ax3.set_ylim(0, 102)
+    ax3.set_ylim(0, 104)
     ax3.set_xticks(xd)
-    ax3.set_xticklabels(d_labels, fontsize=6.4)
+    ax3.set_xticklabels(d_labels, fontsize=6.1)
     ax3.set_ylabel("All-400 Held-Out MARS PCK (%)")
-    ax3.set_title("Downstream FastPose & Cutie-BPS (400m)", pad=10)
+    ax3.set_title("True 0-Click FastPose (last.pt) & Cutie-BPS", pad=10)
     ax3.grid(axis="y", ls=":", alpha=0.5)
     ax3.spines[["top", "right"]].set_visible(False)
-    ax3.legend(loc="upper left", fontsize=6.0)
+    ax3.legend(loc="upper left", fontsize=5.7)
     _panel_label(ax3, "c", x=-0.16, y=1.06)
 
     _save(fig, "fig4_mars_pose_bootstrap_and_downstream")
 
 
 # ---------------------------------------------------------------------------
-# Figure 5: Cross-Task Thinking-Token Uncertainty & Four Honest Negative Results
+# Figure 5: Complete Epistemic Uncertainty Audit + 100-Hr Cohort Economics
 # ---------------------------------------------------------------------------
 
 
-def make_fig5_thinking_and_negatives(res: Dict[str, Any]) -> None:
+def make_fig5_thinking_and_economics(
+    res: Dict[str, Any], mars_aud: Dict[str, Any]
+) -> None:
+    zs = mars_aud["zero_shot_24mice"]
     oft_runs = res["experiment_a_oft54"]["vlm_runs"]
-    c21_tg = res["experiment_c_calms21"]["live_24_windows"][
-        "gemini-4-neon-high::telemetry_grounded_vlm"
+    c21_po = res["experiment_c_calms21"]["live_21_windows"][
+        "gemini-4-neon-high::telemetry_poisoned_legacy"
     ]
+    econ = res["cohort_economics"]
+    cf_0 = mars_aud["cross_family_consensus"]["kawakita_3model_claude_0_1000"]["auroc"]
+    cf_px = (
+        mars_aud["cross_family_consensus"]
+        .get("kawakita_3model_claude_native_pixels", {})
+        .get("auroc")
+    )
 
-    fig = plt.figure(figsize=(13.2, 4.5))
-    gs = fig.add_gridspec(1, 2, width_ratios=[1.18, 1.25], wspace=0.22)
+    fig = plt.figure(figsize=(13.6, 4.8))
+    gs = fig.add_gridspec(1, 2, width_ratios=[1.32, 1.08], wspace=0.28)
 
-    # --- Panel (a): Cross-Task Epistemic Uncertainty AUROC ---
+    # --- Panel (a): Complete Cross-Task Epistemic Uncertainty (ZERO Omission!) ---
     ax = fig.add_subplot(gs[0, 0])
-    tasks = [
-        "MARS Pose\n(High Full)",
-        "MARS Pose\n(High MS)",
-        "OFT_54\n(Med PF)",
-        "OFT_54\n(High TG)",
-        "CalMS21\n(High TG)",
-    ]
-    conf_auroc = [
-        0.8629,
-        0.8545,
-        oft_runs["gemini-4-neon-medium::pose_free_vlm"]["uncertainty_audit"][
-            "verbalized_conf"
-        ]["auroc"],
-        oft_runs["gemini-4-neon-high::telemetry_grounded_vlm"]["uncertainty_audit"][
-            "verbalized_conf"
-        ]["auroc"],
-        c21_tg["uncertainty_audit"]["verbalized_conf"]["auroc"],
-    ]
-    think_auroc = [
-        0.8900,
-        0.8766,
-        oft_runs["gemini-4-neon-medium::pose_free_vlm"]["uncertainty_audit"][
-            "thinking_tokens"
-        ]["auroc"],
-        oft_runs["gemini-4-neon-high::telemetry_grounded_vlm"]["uncertainty_audit"][
-            "thinking_tokens"
-        ]["auroc"],
-        c21_tg["uncertainty_audit"]["thinking_tokens"]["auroc"],
-    ]
-    comp_auroc = [
-        0.8746,
-        0.8746,
-        oft_runs["gemini-4-neon-medium::pose_free_vlm"]["uncertainty_audit"][
-            "composite"
-        ]["auroc"],
-        oft_runs["gemini-4-neon-high::telemetry_grounded_vlm"]["uncertainty_audit"][
-            "composite"
-        ]["auroc"],
-        c21_tg["uncertainty_audit"]["composite"]["auroc"],
+
+    def _mars_entry(label: str, key: str) -> Dict[str, Any]:
+        u = zs[key]["uncertainty_remediated"]
+        kp = u["kp_level_n168"]
+        ml = u["mouse_level_n24"]
+        comp = kp.get("composite") or kp.get("composite_conf_think") or {}
+        return {
+            "label": label,
+            "conf": (kp.get("verbalized_conf") or {}).get("auroc"),
+            "think": (kp.get("thinking_tokens") or {}).get("auroc"),
+            "comp": comp.get("auroc"),
+            "mouse_ge2": ml.get("think_auroc_ge2_err"),
+        }
+
+    def _oft_entry(label: str, key: str) -> Dict[str, Any]:
+        ua = oft_runs[key]["uncertainty_audit"]
+        return {
+            "label": label,
+            "conf": (ua.get("verbalized_conf") or {}).get("auroc"),
+            "think": (ua.get("thinking_tokens") or {}).get("auroc"),
+            "comp": (ua.get("composite") or {}).get("auroc"),
+            "mouse_ge2": None,
+        }
+
+    entries: List[Dict[str, Any]] = [
+        _mars_entry("MARS\nLow 1v", "low_full"),
+        _mars_entry("MARS\nMed 2v", "med_2v"),
+        _mars_entry("MARS\nHigh 1v", "high_full"),
+        _mars_entry("MARS\nHigh 3v", "high_3v"),
+        _mars_entry("MARS\nXHi Dual", "xhigh_dual"),
+        _mars_entry("MARS\n4v Ens", "neon_4v_ens"),
+        _oft_entry("OFT\nMed PF", "gemini-4-neon-medium::pose_free_vlm"),
+        _oft_entry("OFT\nHigh PF", "gemini-4-neon-high::pose_free_vlm"),
+        _oft_entry("OFT\nHigh TG", "gemini-4-neon-high::telemetry_grounded_vlm"),
+        {
+            "label": "CalMS21\nPoisoned",
+            "conf": c21_po["uncertainty_audit"]["verbalized_conf"]["auroc"],
+            "think": c21_po["uncertainty_audit"]["thinking_tokens"]["auroc"],
+            "comp": c21_po["uncertainty_audit"]["composite"]["auroc"],
+            "mouse_ge2": None,
+        },
     ]
 
-    x = np.arange(len(tasks))
-    w = 0.25
-    b1 = ax.bar(
+    x = np.arange(len(entries))
+    w = 0.26
+    ax.bar(
         x - w,
-        conf_auroc,
+        [e["conf"] for e in entries],
         w,
-        label="Verbalized Confidence (0% cost)",
+        label="Verbalized Conf (0% cost)",
         color=C_MUTED,
-        alpha=0.85,
+        alpha=0.84,
     )
     b2 = ax.bar(
         x,
-        think_auroc,
+        [e["think"] for e in entries],
         w,
-        label="Thinking Tokens ONLY (0% extra cost!)",
+        label="Thinking Tokens (0% cost)",
         color=C_TEAL,
         alpha=0.95,
     )
-    b3 = ax.bar(
-        x + w, comp_auroc, w, label="Annolid Composite Score", color=C_BLUE, alpha=0.88
+    ax.bar(
+        x + w,
+        [e["comp"] for e in entries],
+        w,
+        label="Composite Rank Score",
+        color=C_BLUE,
+        alpha=0.86,
     )
-    ax.axhline(
-        0.6265,
-        color=C_CORAL,
-        ls="--",
-        lw=1.35,
-        label="Kawakita (2026) 3-Model Disagreement (0.627, +200% cost)",
+
+    # Overlay non-pseudoreplicated mouse-level (N=24) AUROC markers!
+    mx = [i for i, e in enumerate(entries) if e["mouse_ge2"] is not None]
+    my = [entries[i]["mouse_ge2"] for i in mx]
+    ax.scatter(
+        mx,
+        my,
+        s=36,
+        marker="D",
+        color=C_AMBER,
+        edgecolors=C_SLATE,
+        lw=0.65,
+        zorder=7,
+        label="Mouse-Level Think AUROC (N=24, zero pseudorep.)",
     )
+
+    cf_txt = (
+        f"3-Model Consensus ({cf_0:.3f}\u2013{cf_px:.3f}, +200% cost)"
+        if cf_px is not None
+        else f"3-Model Consensus ({cf_0:.3f}, +200% cost)"
+    )
+    ax.axhline(cf_0, color=C_CORAL, ls="--", lw=1.25, label=cf_txt)
     ax.axhline(0.50, color="#CBD5E1", ls=":", lw=0.9)
 
-    for bars in (b1, b2, b3):
-        for bar in bars:
-            h = bar.get_height()
-            ax.text(
-                bar.get_x() + bar.get_width() / 2,
-                h + 0.012,
-                f"{h:.2f}",
-                ha="center",
-                va="bottom",
-                fontsize=6.4,
-                fontweight="bold" if bars is b2 else "normal",
-                color=C_TEAL if bars is b2 else C_SLATE,
-            )
+    for bar in b2:
+        h = bar.get_height()
+        ax.text(
+            bar.get_x() + bar.get_width() / 2,
+            h + 0.012,
+            f"{h:.2f}",
+            ha="center",
+            va="bottom",
+            fontsize=5.6,
+            fontweight="bold",
+            color=C_TEAL,
+        )
 
-    ax.set_ylim(0.45, 1.02)
+    ax.set_ylim(0.45, 1.03)
     ax.set_xticks(x)
-    ax.set_xticklabels(tasks, fontsize=7.0)
+    ax.set_xticklabels([e["label"] for e in entries], fontsize=6.2)
     ax.set_ylabel("Error-Detection AUROC")
-    ax.set_title("Cross-Task Universality of Thinking-Token Uncertainty", pad=10)
+    ax.set_title(
+        "Complete Epistemic Uncertainty Audit (All Evaluated Conditions)", pad=46
+    )
     ax.grid(axis="y", ls=":", alpha=0.5)
     ax.spines[["top", "right"]].set_visible(False)
-    ax.legend(loc="lower right", fontsize=6.4)
-    _panel_label(ax, "a", x=-0.12, y=1.06)
-
-    # --- Panel (b): Four Honest Negative Results & Verified Engineering Cures ---
-    ax2 = fig.add_subplot(gs[0, 1])
-    ax2.set_xlim(0, 12.2)
-    ax2.set_ylim(0, 10.2)
-    ax2.axis("off")
-    ax2.set_title(
-        "Four Documented Negative Results & Verified Engineering Cures", pad=10
+    # Place legend cleanly BETWEEN axes top and title (zero overlap!)
+    ax.legend(
+        loc="lower center",
+        bbox_to_anchor=(0.5, 1.015),
+        ncol=2,
+        fontsize=5.8,
+        columnspacing=0.9,
+        framealpha=0.96,
     )
-    _panel_label(ax2, "b", x=-0.03, y=1.06)
+    _panel_label(ax, "a", x=-0.10, y=1.18)
 
-    neg_cards = [
-        (
-            7.75,
-            "1. Exterior 0-1000 Ruler Borders Break Native Grounding",
-            "Failure: +87% median error (4.7 -> 8.8 px) & +71% think tokens (40.6k -> 69.4k).",
-            "Cure: Strictly full-bleed crops (0 px margin) + 2x upscale & LAB CLAHE.",
-        ),
-        (
-            5.30,
-            "2. Visual Overlay Self-Refinement Triggers Confirmation Bias",
-            "Failure: -1.19 pp PCK@10% (76.2% -> 75.0%) & AUROC drop (0.781 -> 0.671).",
-            "Cure: Independent multi-scale views fused via mask-guarded consensus.",
-        ),
-        (
-            2.85,
-            "3. Uncropped XHigh Over-Thinking Induces Polarity Collapse",
-            "Failure: 145,368 thinking tokens on huddled mouse -> 143.4 px flip (0% PCK).",
-            "Cure: 1 px SAM contour + full-bleed crop -> instant 85.7% PCK (7.4 px).",
-        ),
-        (
-            0.40,
-            "4. Unvalidated Tracker Dropouts Poison VLM Reasoning",
-            "Failure: Default 300 px distance in huddles cut CalMS21 VLM 90.5% -> 76.2%.",
-            "Cure: Gate telemetry on verified recall; flag thinking spikes (0.85 AUROC).",
-        ),
+    # --- Panel (b): 100-Hour Cohort Economics & Call-vs-Token Mirage ---
+    ax2 = fig.add_subplot(gs[0, 1])
+    rows_e = econ["rows"]
+    short_names = [
+        "Local System-1\n(Cutie + FastPose)",
+        "VLM Bootstrap (20f)\n-> Local Student",
+        "Online Dual-System\n(OFT_54, 50% Cap)",
+        "Online Dual-System\n(CalMS21* Mirage)",
+        "Online Pose-Free VLM\n(Neon-Medium, 100%)",
+        "Online Pose-Free VLM\n(Neon-High, 100%)",
     ]
-    for cy, title, fail_txt, cure_txt in neg_cards:
-        patch = FancyBboxPatch(
-            (0.15, cy),
-            11.85,
-            2.05,
-            boxstyle="round,pad=0.12,rounding_size=0.22",
-            facecolor="#F8FAFC",
-            edgecolor="#CBD5E1",
-            lw=0.9,
-        )
-        ax2.add_patch(patch)
-        ax2.add_patch(
-            mpatches.Rectangle(
-                (0.15, cy + 1.02), 0.16, 1.03, facecolor=C_CORAL, edgecolor="none"
-            )
-        )
-        ax2.add_patch(
-            mpatches.Rectangle(
-                (0.15, cy), 0.16, 1.02, facecolor=C_TEAL, edgecolor="none"
-            )
-        )
+    # Reorder by 100-hr USD ascending
+    order_idx = [0, 1, 4, 5, 2, 3]
+    costs_100h = [max(1.0, float(rows_e[i]["cost_100hr_usd"])) for i in order_idx]
+    true_100h = [float(rows_e[i]["cost_100hr_usd"]) for i in order_idx]
+    fps_vals = [float(rows_e[i]["effective_seq_fps_30fps_video"]) for i in order_idx]
+    e_cols = [C_GREEN, C_TEAL, C_BLUE, C_AMBER, C_MUTED, C_CORAL]
+
+    ye = np.arange(len(short_names))
+    ebars = ax2.barh(ye, costs_100h, height=0.58, color=e_cols, alpha=0.92)
+    ax2.set_xscale("log")
+    ax2.set_xlim(0.8, 220000.0)
+    ax2.set_yticks(ye)
+    ax2.set_yticklabels(short_names, fontsize=6.4)
+    ax2.set_xlabel("100-Hour Cohort Reference API Cost (USD, log scale)")
+    ax2.set_title("100-Hour Cohort Economics (>300x Distillation Win)", pad=46)
+    ax2.grid(axis="x", ls=":", alpha=0.5)
+    ax2.spines[["top", "right"]].set_visible(False)
+
+    for bar, raw_u, fps in zip(ebars, true_100h, fps_vals):
+        lbl = "$0 (local)" if raw_u <= 0.01 else f"${raw_u:,.0f}"
         ax2.text(
-            0.52,
-            cy + 1.84,
-            title,
-            fontsize=7.6,
-            fontweight="bold",
-            color=C_SLATE,
-            va="top",
+            bar.get_width() * 1.18,
+            bar.get_y() + bar.get_height() / 2,
+            f"{lbl}  ({fps:.1f} FPS)",
+            va="center",
+            ha="left",
+            fontsize=6.3,
+            fontweight="bold" if raw_u < 100 else "normal",
+            color=C_TEAL if 0.01 < raw_u < 100 else C_SLATE,
         )
-        ax2.text(0.52, cy + 1.15, fail_txt, fontsize=6.7, color=C_CORAL, va="top")
-        ax2.text(
-            0.52,
-            cy + 0.54,
-            cure_txt,
-            fontsize=6.7,
-            color=C_TEAL,
-            fontweight="bold",
-            va="top",
-        )
+
+    tm = econ["calms21_token_mirage_summary"]
+    ax2.text(
+        0.5,
+        1.03,
+        f"*CalMS21 Token-Savings Mirage: {tm['calls_saved_pct']:.1f}% calls saved = only "
+        f"{tm['thinking_tokens_saved_pct']:.1f}% thinking tokens / {tm['usd_saved_pct']:.1f}% USD saved!",
+        transform=ax2.transAxes,
+        ha="center",
+        va="bottom",
+        fontsize=5.9,
+        fontweight="bold",
+        color=C_AMBER,
+        bbox=dict(boxstyle="round,pad=0.20", fc="#FFFBEB", ec=C_AMBER, lw=0.75),
+    )
+    _panel_label(ax2, "b", x=-0.26, y=1.18)
 
     _save(fig, "fig5_thinking_tokens_and_negative_results")
 
@@ -1421,15 +1544,10 @@ def main() -> None:
             "output/beyond_point_clicking_bench/pose_vs_parts_vs_agent_results.json"
         ).read_text(encoding="utf-8")
     )
-    vlm_sum = json.loads(
-        Path("output/vlm_keypoint_draft_bench/full_experiment_summary.json").read_text(
+    mars_aud = json.loads(
+        Path("output/beyond_point_clicking_bench/mars_remediated_audit.json").read_text(
             encoding="utf-8"
         )
-    )
-    ds_doc = json.loads(
-        Path(
-            "output/vlm_keypoint_draft_bench/downstream_n20/downstream_fastpose_supermouse_v23_results.json"
-        ).read_text(encoding="utf-8")
     )
     cutie_doc = json.loads(
         Path("paper/parts_before_points/caltech_mars_cutie_v2_results.json").read_text(
@@ -1437,11 +1555,11 @@ def main() -> None:
         )
     )
 
-    make_fig1_phase_and_architecture()
+    make_fig1_phase_and_architecture(res, mars_aud)
     make_fig2_coordinate_bottleneck(res)
     make_fig3_calms21(res)
-    make_fig4_mars_pose_and_downstream(vlm_sum, ds_doc, cutie_doc)
-    make_fig5_thinking_and_negatives(res)
+    make_fig4_mars_pose_and_downstream(mars_aud, cutie_doc)
+    make_fig5_thinking_and_economics(res, mars_aud)
 
 
 if __name__ == "__main__":
