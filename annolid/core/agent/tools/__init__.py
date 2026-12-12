@@ -232,6 +232,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "VideoSampleFramesTool": (".function_video", "VideoSampleFramesTool"),
     "VideoSegmentFrameGridTool": (".function_video", "VideoSegmentFrameGridTool"),
     "VideoSegmentTool": (".function_video", "VideoSegmentTool"),
+    "PerceptionRouterTool": (".perception_router", "PerceptionRouterTool"),
     "VLMKeypointDraftTool": (".vlm_keypoint_draft", "VLMKeypointDraftTool"),
     "WebFetchTool": (".web", "WebFetchTool"),
     "WebSearchTool": (".web", "WebSearchTool"),
@@ -450,6 +451,7 @@ __all__ = [
     "McpBrowserCloseTool",
     "McpBrowserWaitTool",
     "register_mcp_browser_tools",
+    "PerceptionRouterTool",
     "VLMKeypointDraftTool",
 ]
 
