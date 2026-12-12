@@ -651,6 +651,45 @@ def test_mouse_model_dorsal_skull_and_anterior_neck_geometry():
           );
         };
 
+        const limb = model.createForelimbChain(
+          model.fleshMatBase, model.fleshMatBase, {}, 0, '#151416', 'L'
+        );
+        const radius = limb._forearm.children.find(c => c.geometry?.type === 'CapsuleGeometry');
+        const shaft = radius.geometry.attributes.position;
+        const half = radius.geometry.parameters.height / 2;
+        const levels = new Set();
+        for (let i = 0; i < shaft.count; i++) {
+          const y = shaft.getY(i);
+          if (Math.abs(y) < half * 0.99) levels.add(y);
+        }
+        // A threshold on flank x used to introduce a step in the shoulder.
+        let maxShoulderStep = 0;
+        const prev = new THREE.Vector3();
+        for (let i = 0; i <= 600; i++) {
+          const x = i * 0.0005;
+          const pt = new THREE.Vector3(x, Math.sqrt(1 - x*x - 0.48**2), 0.48);
+          model.deformBody(pt);
+          if (i) maxShoulderStep = Math.max(maxShoulderStep, prev.distanceTo(pt));
+          prev.copy(pt);
+        }
+        // Coincident vertices in the ear cup must share a shading normal.
+        const ear = model.buildMouseEar({
+          sideSign: 1, eSize: 0.68, strain: {}, skinColor: '#4c3e40',
+          furColor: '#151416', density: 0, asymmetryTilt: 0, asymmetryYaw: 0,
+          heightOffset: 0, outerMat: model.fleshMatBase, innerMat: model.fleshMatBase
+        });
+        const shell = ear.getObjectByName('pinna-shell').geometry;
+        const {position, normal} = shell.attributes;
+        const seen = new Map();
+        let normalGap = 0;
+        for (let i = 0; i < position.count; i++) {
+          const key = new THREE.Vector3().fromBufferAttribute(position, i)
+            .toArray().map(v => Math.round(v * 1e6)).join(',');
+          const n = new THREE.Vector3().fromBufferAttribute(normal, i);
+          if (seen.has(key)) normalGap = Math.max(normalGap, seen.get(key).distanceTo(n));
+          seen.set(key, n);
+        }
+
         // Dorsal skull midline contour from occiput (zNorm=0.05) to muzzle tip (zNorm=0.98).
         const dorsal = [];
         for (let i = 0; i <= 40; i++) {
@@ -755,6 +794,7 @@ def test_mouse_model_dorsal_skull_and_anterior_neck_geometry():
 
         console.log(JSON.stringify({
           dorsalFiniteAndMidline: dorsal.every((p) => p.finite && Math.abs(p.x) < 1e-9),
+          shaftLevels: levels.size, maxShoulderStep, normalGap,
           headSymmetric,
           bodySymmetric,
           dorsalZMonotonic,
@@ -775,6 +815,10 @@ def test_mouse_model_dorsal_skull_and_anterior_neck_geometry():
         include_simulation=False,
     )
 
+    assert result["shaftLevels"] >= 4
+    assert (result["maxShoulderStep"], result["normalGap"]) == pytest.approx(
+        (0, 0), abs=0.001
+    )
     assert result["dorsalFiniteAndMidline"] is True
     assert result["headSymmetric"] is True
     assert result["bodySymmetric"] is True

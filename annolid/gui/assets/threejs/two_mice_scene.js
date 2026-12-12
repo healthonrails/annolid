@@ -233,7 +233,7 @@ const ENCLOSURE_HALF_X = ENCLOSURE_W * 0.5 - ENCLOSURE_PAD;
 const ENCLOSURE_HALF_Z = ENCLOSURE_D * 0.5 - ENCLOSURE_PAD;
 
 // Contact shadow (elongated murine dual-zone AO footprint under torso + haunches)
-function createContactShadow() {
+function createContactShadow(footPlants) {
   const c = document.createElement('canvas'); c.width = c.height = 128;
   const ctx = c.getContext('2d');
   ctx.save();
@@ -254,6 +254,44 @@ function createContactShadow() {
   mesh.rotation.x = -Math.PI / 2;
   mesh.position.y = 0.016;
   mesh.renderOrder = 5;
+
+  // Project each sole onto the same floor plane. Share the torso texture
+  // and batch all four prints, including when the animal turns or rears.
+  const prints = new THREE.InstancedMesh(geo, mat, footPlants.length);
+  prints.frustumCulled = false;
+  prints.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  prints.renderOrder = 6;
+  mesh.add(prints);
+  const inverse = new THREE.Matrix4();
+  const transform = new THREE.Matrix4();
+  const heel = new THREE.Vector3(), tip = new THREE.Vector3();
+  mesh.updatePrints = () => {
+    if (!mesh.visible) return;
+    mesh.updateWorldMatrix(true, false);
+    inverse.copy(mesh.matrixWorld).invert();
+    let count = 0;
+    for (const foot of footPlants) {
+      foot.contact.getWorldPosition(tip).applyMatrix4(inverse);
+      const weight = 1 - THREE.MathUtils.smoothstep(tip.z, 0.02, 0.24);
+      if (weight <= 0) continue;
+      heel.setFromMatrixPosition(foot.paw.matrixWorld).applyMatrix4(inverse);
+      const dx = (tip.x - heel.x) * mesh.scale.x;
+      const dy = (tip.y - heel.y) * mesh.scale.y;
+      const length = Math.hypot(dx, dy);
+      if (length < 1e-5) continue;
+      const width = (foot.isFore ? 0.15 : 0.18) * weight / length;
+      const span = 0.40 * weight;
+      transform.set(
+        dy * width / mesh.scale.x, dx * span / mesh.scale.x, 0, (tip.x + heel.x) * 0.5,
+        -dx * width / mesh.scale.y, dy * span / mesh.scale.y, 0, (tip.y + heel.y) * 0.5,
+        0, 0, 1, 0.001,
+        0, 0, 0, 1
+      );
+      prints.setMatrixAt(count++, transform);
+    }
+    prints.count = count;
+    prints.instanceMatrix.needsUpdate = true;
+  };
   return mesh;
 }
 
@@ -1066,13 +1104,16 @@ class ExpertMouse {
     // ═══ APPLY GLSL SHADERS ═══
     applySkinShaderStack(this.fleshMat, 0.52);
     this.bodyMat = createCoatMaterial(furColor, skinColor, density, params);
-    // Reuse the subject's procedural coat albedo canvas map on surfaceMat so each
-    // mouse generates 1 albedo map instead of 2 while keeping exact per-subject disposal.
+    // Share one coat albedo texture across the torso, head and limb materials.
     this.surfaceMat = createCoatMaterial(furColor, skinColor, density, params, {
       reuseMap: this.bodyMat.map,
     });
-    this.mesh.userData.ownedMaterials.push(this.surfaceMat, this.bodyMat);
-    for (const coatMat of [this.surfaceMat, this.bodyMat]) {
+    const headMat = createCoatMaterial(furColor, skinColor, density, params, {
+      reuseMap: this.bodyMat.map,
+    });
+    headMat.vertexColors = true;
+    this.mesh.userData.ownedMaterials.push(this.surfaceMat, this.bodyMat, headMat);
+    for (const coatMat of [this.surfaceMat, this.bodyMat, headMat]) {
       if (params.enableContactAO !== false) {
         annolidShaders.applyContactAO(coatMat, {
           groundY: 0.0,
@@ -1260,7 +1301,7 @@ class ExpertMouse {
     this.headRestPosition = this.headGroup.position.clone();
     this.rig.add(this.headGroup);
 
-    this.head = new THREE.Mesh(headGeo, this.surfaceMat);
+    this.head = new THREE.Mesh(headGeo, headMat);
     this.head.name = 'cranium-and-muzzle';
     this.head.position.set(0, 0.14 * chonk, PROP.bodyLength * 0.20);
     this.headCenterOffset = this.head.position.clone();
@@ -1307,71 +1348,39 @@ class ExpertMouse {
     noseMat.transmission = 0.0;
     noseMat.clearcoat = 0.24;
     noseMat.clearcoatRoughness = 0.28;
-    // Heart-shaped rhinarium with median philtrum cleft and comma-shaped alar wings
-    const rhinariumGeo = new THREE.SphereGeometry(0.135, 28, 28);
-    deform(rhinariumGeo, (v) => {
-      const yN = THREE.MathUtils.clamp((v.y / 0.135 + 1) * 0.5, 0, 1);
-      v.x *= 0.76 + yN * 0.34;   // wider dorsolateral narial wings, narrower philtrum tip
+    // Keep the texture meridian on the front of the nose. Recess both
+    // nares directly in the same surface so no insert can disappear under it.
+    const rhinariumGeo = new THREE.SphereGeometry(0.135, 52, 32).rotateY(-Math.PI / 2);
+    const noseTint = new THREE.BufferAttribute(
+      new Float32Array(rhinariumGeo.attributes.position.count * 3), 3
+    );
+    let noseIndex = 0;
+    deform(rhinariumGeo, v => {
+      const height = v.y / 0.135;
+      v.x *= 0.89 + height * 0.24;
       v.y *= 0.68;
       v.z *= 0.66;
-      // Gentle median philtrum sulcus (shallow enough that head mesh never splits nose)
-      if (Math.abs(v.x) < 0.028 && v.z > 0) v.z -= (0.028 - Math.abs(v.x)) * 0.36;
-      // Dorsolateral alar folds framing comma-shaped nostrils
-      const nDist = Math.sqrt(Math.pow(Math.abs(v.x) - 0.038, 2) + Math.pow(v.y - 0.008, 2));
-      if (nDist < 0.052 && v.z > 0.008) v.z += (0.052 - nDist) * 0.30;
+      const front = THREE.MathUtils.smoothstep(v.z, 0, 0.055);
+      const cleft = Math.exp(-((v.x / 0.015) ** 2)) * (1 - THREE.MathUtils.smoothstep(height, -0.1, 0.6));
+      const dx = Math.abs(v.x) - 0.053;
+      const dy = v.y - 0.012 - 0.46 * dx + 6 * dx * dx;
+      const r = Math.hypot(dx / 0.029, dy / 0.014);
+      const opening = 1 - THREE.MathUtils.smoothstep(r, 0.38, 1.22);
+      const lip = Math.exp(-(((r - 1.35) / 0.48) ** 2));
+      v.z += front * (0.008 * lip - 0.015 * opening - 0.009 * cleft);
+      const shade = 1 + front * (0.12 * lip - 0.98 * opening - 0.28 * cleft);
+      noseTint.setXYZ(noseIndex++, shade, shade, shade);
     });
+    rhinariumGeo.setAttribute('color', noseTint);
+    noseMat.vertexColors = true;
     this.snoutTip = new THREE.Mesh(rhinariumGeo, noseMat);
-    this.noseBaseScale = new THREE.Vector3(0.58, 0.46, 0.44);
+    this.noseBaseScale = new THREE.Vector3(0.82, 0.64, 0.52);
     this.snoutTip.scale.set(
       this.noseBaseScale.x,
       this.noseBaseScale.y,
       this.noseBaseScale.z * (params.snoutLength || 1.0)
     );
     this.head.add(this.snoutTip);
-    // Subtle satin moist sheen on the rhinarium apex (not a glossy blister)
-    const moistMat = noseMat.clone();
-    moistMat.roughness = 0.34; moistMat.clearcoat = 0.36;
-    moistMat.clearcoatRoughness = 0.22; moistMat.transmission = 0.0;
-    const moistTip = new THREE.Mesh(new THREE.SphereGeometry(0.044, 14, 14), moistMat);
-    moistTip.scale.set(0.92, 0.60, 0.40);
-    moistTip.position.set(0, 0.010, 0.046);
-    this.snoutTip.add(moistTip);
-    // Comma-shaped narial slits nestled flush inside the alar folds
-    const nostrilMat = new THREE.MeshPhysicalMaterial({
-      color: skinHSL.l > 0.5 ? 0x3a1c1d : 0x1e1112,
-      roughness: 0.84, clearcoat: 0.14, clearcoatRoughness: 0.38
-    });
-    const nSlitGeo = new THREE.CapsuleGeometry(0.0072, 0.014, 8, 8);
-    const nL = new THREE.Mesh(nSlitGeo, nostrilMat);
-    nL.scale.set(0.72, 0.96, 0.48); nL.rotation.z = 0.46;
-    nL.position.set(0.032, 0.000, 0.064); this.snoutTip.add(nL);
-    const nR = new THREE.Mesh(nSlitGeo, nostrilMat);
-    nR.scale.set(0.72, 0.96, 0.48); nR.rotation.z = -0.46;
-    nR.position.set(-0.032, 0.000, 0.064); this.snoutTip.add(nR);
-    // Delicate flush narial rims
-    const rimMoistMat = noseMat.clone();
-    rimMoistMat.roughness = 0.34; rimMoistMat.clearcoat = 0.34; rimMoistMat.transmission = 0.0;
-    for (const s of [1, -1]) {
-      const rim = new THREE.Mesh(new THREE.TorusGeometry(0.011, 0.0022, 8, 12), rimMoistMat);
-      rim.position.set(s * 0.032, 0.001, 0.061);
-      rim.rotation.y = s * 0.40; rim.rotation.z = s * 0.42;
-      this.snoutTip.add(rim);
-    }
-    // Median philtrum cleft
-    const philtrumMat = new THREE.MeshPhysicalMaterial({
-      color: skinHSL.l > 0.5 ? 0x5c2e2f : 0x261516,
-      roughness: 0.68, transparent: true, opacity: 0.44
-    });
-    const philtrum = new THREE.Mesh(new THREE.CapsuleGeometry(0.0036, 0.034, 4, 8), philtrumMat);
-    philtrum.position.set(0, -0.022, 0.060); this.snoutTip.add(philtrum);
-    // Alar wing accents
-    for (const s of [1, -1]) {
-      const alar = new THREE.Mesh(new THREE.SphereGeometry(0.016, 12, 12), noseMat);
-      alar.scale.set(0.84, 0.54, 0.56);
-      alar.position.set(s * 0.036, 0.003, 0.052);
-      this.snoutTip.add(alar);
-    }
-
     // SPLIT RODENT UPPER LIP + ORAL CLEFT + CURVED MURINE INCISORS + LOWER LIP
     // Assembled in mouth-local coordinates (+Z outward, +Y toward nose) and
     // seated inside the recessed sub-philtral oral fossa by placeHeadFeatures().
@@ -1646,7 +1655,7 @@ class ExpertMouse {
       subjectEyeMat.roughness = 0.04;
       subjectEyeMat.envMapIntensity = 0.68;
       subjectEyeMat.emissive = new THREE.Color(0x781c2e);
-      subjectEyeMat.emissiveIntensity = 0.22;
+      subjectEyeMat.emissiveIntensity = 0.055;
       subjectEyeMat.transmission = 0.0;
     } else {
       subjectEyeMat.envMapIntensity = 0.72;
@@ -1678,7 +1687,12 @@ class ExpertMouse {
     });
     // Fuller tapered almond palpebral rims hugging the orbital aperture so the
     // glossy globe nestles naturally inside living murine eyelids.
-    const lidArcGeo = new THREE.TorusGeometry(PROP.eyeSize * 0.94, 0.0155, 10, 24, Math.PI * 0.96);
+    const lidArcGeo = new THREE.TorusGeometry(PROP.eyeSize * 0.88, 0.012, 10, 24, Math.PI);
+    // Tuck both corners behind the globe so the lid tapers into the fur.
+    deform(lidArcGeo, v => {
+      const corner = THREE.MathUtils.smoothstep(Math.abs(v.x) / PROP.eyeSize, 0.48, 0.99);
+      v.z -= corner * PROP.eyeSize * 0.24;
+    });
     const tearArcGeo = new THREE.TorusGeometry(PROP.eyeSize * 0.90, 0.0032, 6, 18, Math.PI * 0.56);
     const localForwardZ = new THREE.Vector3(0, 0, 1);
     // SphereGeometry centers the iris texture on local +X; rotate it onto +Z so
@@ -1694,19 +1708,19 @@ class ExpertMouse {
       const designDir = new THREE.Vector3(sideSign * 0.86, 0.14, 0.48).normalize();
       const outDir = anchor.normal.clone().lerp(designDir, 0.6).normalize();
       const eyeCenter = anchor.position.clone()
-        .addScaledVector(outDir, -PROP.eyeSize * 0.34);
+        .addScaledVector(outDir, -PROP.eyeSize * 0.38);
       eyeCenter.x += offsetAsym;
       const eyeQuat = new THREE.Quaternion().setFromUnitVectors(localForwardZ, outDir);
 
       const eye = new THREE.Mesh(eyeGeo, subjectEyeMat);
-      eye.scale.set(0.98, 0.92, PROP.eyeProtrusion * 0.93);
+      eye.scale.set(1.04, 0.92, PROP.eyeProtrusion * 0.93);
       eye.position.copy(eyeCenter);
       eye.quaternion.copy(eyeQuat);
       eye.castShadow = false;
       this.head.add(eye);
 
       const cornea = new THREE.Mesh(corneaGeo, subjectCorneaMat);
-      cornea.scale.set(0.98, 0.92, PROP.eyeProtrusion * 0.93 + 0.035);
+      cornea.scale.set(1.04, 0.92, PROP.eyeProtrusion * 0.93 + 0.035);
       cornea.position.copy(eyeCenter);
       cornea.quaternion.copy(eyeQuat);
       cornea.castShadow = false;
@@ -1714,18 +1728,18 @@ class ExpertMouse {
 
       // Almond palpebral rim seated tightly where the globe emerges from the orbit
       const lidFrame = new THREE.Group();
-      lidFrame.position.copy(eyeCenter).addScaledVector(outDir, PROP.eyeSize * 0.28);
+      lidFrame.position.copy(eyeCenter).addScaledVector(outDir, PROP.eyeSize * 0.48);
       lidFrame.quaternion.copy(eyeQuat);
       this.head.add(lidFrame);
 
       const upperLid = new THREE.Mesh(lidArcGeo, lidMat);
-      upperLid.rotation.z = Math.PI * 0.02;
-      upperLid.scale.set(1.08, 0.88, 0.78);
+      upperLid.rotation.z = sideSign * 0.055;
+      upperLid.scale.set(1.06, 0.80, 0.78);
       lidFrame.add(upperLid);
 
       const lowerLid = new THREE.Mesh(lidArcGeo, lidMat);
-      lowerLid.rotation.z = Math.PI * 1.02;
-      lowerLid.scale.set(1.06, 0.84, 0.76);
+      lowerLid.rotation.z = upperLid.rotation.z + Math.PI;
+      lowerLid.scale.set(1.06, 0.76, 0.76);
       lidFrame.add(lowerLid);
 
       const tear = new THREE.Mesh(tearArcGeo, tearMeniscusMat);
@@ -1858,11 +1872,14 @@ class ExpertMouse {
     this.maximumTailBendAngle = 0;
 
     // CONTACT SHADOW
-    this.contactShadow = createContactShadow();
+    this.contactShadow = createContactShadow(this.footPlants);
     this.mesh.add(this.contactShadow);
 
     // TAIL — Countershaded annular epidermal scale rings + albedo/normal/roughness relief
     this.tailCount = 45;
+    this.tailInverse = new THREE.Matrix4();
+    this.tailIdeal = Array.from({ length: this.tailCount + 1 }, () => new THREE.Vector3());
+    this.tailCurve = Array.from({ length: this.tailCount + 1 }, () => new THREE.Vector3());
     const tailMat = this.fleshMat.clone();
     tailMat.color.set(strain.tailColor ?? skinColor);
     applySkinShaderStack(tailMat, 0.52);
@@ -3224,10 +3241,13 @@ class ExpertMouse {
     );
     this.rig.updateMatrix();
     tailBase.applyMatrix4(this.rig.matrix);
-    this.mesh.updateMatrixWorld(true);
+    // The mouse transform stays fixed through all tail constraint passes.
+    this.mesh.updateWorldMatrix(true, false);
+    const toWorld = this.mesh.matrixWorld;
+    const toLocal = this.tailInverse.copy(toWorld).invert();
 
     const tailBaseWorld = tailBase.clone();
-    this.mesh.localToWorld(tailBaseWorld);
+    tailBaseWorld.applyMatrix4(toWorld);
     const tailLenMul = this.guiParams.tailLength;
     const segLen = this.tailSegLen * tailLenMul;
 
@@ -3240,7 +3260,7 @@ class ExpertMouse {
       for (const other of otherMice) {
         if (other === this) continue;
         localOther.copy(other.mesh.position);
-        this.mesh.worldToLocal(localOther);
+        localOther.applyMatrix4(toLocal);
         if (localOther.z < 0.8 && localOther.z > -9.0) {
           const dist = Math.hypot(localOther.x, localOther.z);
           if (dist < closestBehindDist) {
@@ -3276,7 +3296,7 @@ class ExpertMouse {
     if (!this.tailSideBias) this.tailSideBias = swayPolarity;
     if (this.tailWorldPoints && this.tailWorldPoints.length === this.tailCount + 1) {
       const midProbe = this.tailWorldPoints[Math.floor(this.tailCount * 0.42)].clone();
-      this.mesh.worldToLocal(midProbe);
+      midProbe.applyMatrix4(toLocal);
       if (Math.abs(midProbe.x) > 0.22) {
         this.tailSideBias = Math.sign(midProbe.x);
       }
@@ -3287,7 +3307,7 @@ class ExpertMouse {
     const sacralYaw = spSacral.yaw;
     const cosSac = Math.cos(sacralYaw);
     const sinSac = Math.sin(sacralYaw);
-    const idealLocal = [];
+    const idealLocal = this.tailIdeal;
     const groomSide = this.grooming.mode === 'flank-groom'
       ? -this.grooming.side
       : naturalSide;
@@ -3363,11 +3383,11 @@ class ExpertMouse {
         + verticalStrideBounce;
       waveY = Math.max(waveY, -1.50);
       const localZ = -i * segLen;
-      idealLocal.push(new THREE.Vector3(
+      idealLocal[i].set(
         tailBase.x + localX * cosSac + localZ * sinSac,
         tailBase.y + waveY,
         tailBase.z - localX * sinSac + localZ * cosSac
-      ));
+      );
     }
 
     // Overdamped world-space tractrix + floor-friction chain:
@@ -3375,16 +3395,16 @@ class ExpertMouse {
     // - Distal ~70% behaves like a supple, heavily damped floor-dragging rod: it stays
     //   calmly planted on the floor when stopped or pivoting, and peels smoothly along
     //   the mouse's actual path when walking forward (zero windshield-wiper sweep or squiggles).
-    const tailCurve = [];
+    const tailCurve = this.tailCurve;
     if (shouldReinitWorld) {
       this.tailWorldPoints = idealLocal.map(pt => {
         const wp = pt.clone();
-        this.mesh.localToWorld(wp);
+        wp.applyMatrix4(toWorld);
         return wp;
       });
       this.tailWorldVel = idealLocal.map(() => new THREE.Vector3());
       for (let i = 0; i <= this.tailCount; i++) {
-        tailCurve.push(idealLocal[i].clone());
+        tailCurve[i].copy(idealLocal[i]);
       }
     } else {
       this.tailWorldPoints[0].copy(tailBaseWorld);
@@ -3428,7 +3448,7 @@ class ExpertMouse {
           const floorY = surfRad + 0.012;
           prevWorldPos.copy(this.tailWorldPoints[i]);
           idealWorld.copy(idealLocal[i]);
-          this.mesh.localToWorld(idealWorld);
+          idealWorld.applyMatrix4(toWorld);
 
           const heightAboveFloor = Math.max(0, prevWorldPos.y - floorY);
           const groundProx = 1.0 - THREE.MathUtils.smoothstep(heightAboveFloor, 0.0, 0.14);
@@ -3589,9 +3609,7 @@ class ExpertMouse {
         }
       }
       for (let i = 0; i <= this.tailCount; i++) {
-        const lp = this.tailWorldPoints[i].clone();
-        this.mesh.worldToLocal(lp);
-        tailCurve.push(lp);
+        tailCurve[i].copy(this.tailWorldPoints[i]).applyMatrix4(toLocal);
       }
     }
     this.tailPrevRootWorld.copy(tailBaseWorld);
@@ -3643,18 +3661,18 @@ class ExpertMouse {
         const idx = centerIndex + offset;
         if (idx <= 0 || idx > this.tailCount) continue;
         worldPoint.copy(tailCurve[idx]);
-        this.mesh.localToWorld(worldPoint);
+        worldPoint.applyMatrix4(toWorld);
         worldPoint.x += shiftX * weight;
         worldPoint.z += shiftZ * weight;
         localPoint.copy(worldPoint);
-        this.mesh.worldToLocal(localPoint);
+        localPoint.applyMatrix4(toLocal);
         tailCurve[idx].x = localPoint.x;
         tailCurve[idx].z = localPoint.z;
       }
     };
     const clampPointToArena = (point, index, feather = false) => {
       worldPoint.copy(point);
-      this.mesh.localToWorld(worldPoint);
+      worldPoint.applyMatrix4(toWorld);
       const surfaceRadius = tailSurfaceRadiusAt(
         index / this.tailCount,
         this.guiParams.tailThickness
@@ -3701,7 +3719,7 @@ class ExpertMouse {
       }
       if (!changed) return 0;
       localPoint.copy(worldPoint);
-      this.mesh.worldToLocal(localPoint);
+      localPoint.applyMatrix4(toLocal);
       point.copy(localPoint);
       const hitWall = index > 0 && (wallShiftX !== 0 || wallShiftZ !== 0);
       if (feather && hitWall) {
@@ -3711,7 +3729,7 @@ class ExpertMouse {
     };
     const projectPointOutsideBodies = (point, index, feather = false) => {
       worldPoint.copy(point);
-      this.mesh.localToWorld(worldPoint);
+      worldPoint.applyMatrix4(toWorld);
       const tailRadius = tailRadiusAt(index);
       let changed = false;
       let totalShiftX = 0;
@@ -3753,7 +3771,7 @@ class ExpertMouse {
       }
       if (!changed) return false;
       localPoint.copy(worldPoint);
-      this.mesh.worldToLocal(localPoint);
+      localPoint.applyMatrix4(toLocal);
       point.x = localPoint.x;
       point.z = localPoint.z;
       if (feather) featherWorldLateralShift(index, totalShiftX, totalShiftZ);
@@ -3763,8 +3781,8 @@ class ExpertMouse {
     const getSegmentContact = (start, end, index) => {
       worldStart.copy(start);
       worldEnd.copy(end);
-      this.mesh.localToWorld(worldStart);
-      this.mesh.localToWorld(worldEnd);
+      worldStart.applyMatrix4(toWorld);
+      worldEnd.applyMatrix4(toWorld);
       const segmentX = worldEnd.x - worldStart.x;
       const segmentZ = worldEnd.z - worldStart.z;
       const segmentLengthSq = segmentX * segmentX + segmentZ * segmentZ;
@@ -3803,8 +3821,8 @@ class ExpertMouse {
     const projectSegmentOutsideBodies = (start, end, index) => {
       worldStart.copy(start);
       worldEnd.copy(end);
-      this.mesh.localToWorld(worldStart);
-      this.mesh.localToWorld(worldEnd);
+      worldStart.applyMatrix4(toWorld);
+      worldEnd.applyMatrix4(toWorld);
       const tailRadius = Math.max(tailRadiusAt(index), tailRadiusAt(index + 1));
       let changed = false;
 
@@ -3855,12 +3873,12 @@ class ExpertMouse {
       if (!changed) return false;
       if (index > 0) {
         localPoint.copy(worldStart);
-        this.mesh.worldToLocal(localPoint);
+        localPoint.applyMatrix4(toLocal);
         start.x = localPoint.x;
         start.z = localPoint.z;
       }
       localPoint.copy(worldEnd);
-      this.mesh.worldToLocal(localPoint);
+      localPoint.applyMatrix4(toLocal);
       end.x = localPoint.x;
       end.z = localPoint.z;
       return true;
@@ -3948,8 +3966,8 @@ class ExpertMouse {
       for (let i = 1; i <= this.tailCount; i++) {
         segPrevWorld.copy(tailCurve[i - 1]);
         segCurrWorld.copy(tailCurve[i]);
-        this.mesh.localToWorld(segPrevWorld);
-        this.mesh.localToWorld(segCurrWorld);
+        segPrevWorld.applyMatrix4(toWorld);
+        segCurrWorld.applyMatrix4(toWorld);
 
         currSegDir.copy(segCurrWorld).sub(segPrevWorld);
         if (currSegDir.lengthSq() < 1e-12) {
@@ -4368,7 +4386,7 @@ class ExpertMouse {
           segPrevWorld.z + stepZ
         );
         prevDirWorld.set(stepX / segLen, stepY / segLen, stepZ / segLen);
-        this.mesh.worldToLocal(segCurrWorld);
+        segCurrWorld.applyMatrix4(toLocal);
         tailCurve[i].copy(segCurrWorld);
       }
 
@@ -4467,7 +4485,7 @@ class ExpertMouse {
     for (let i = 0; i <= this.tailCount; i++) {
       clampPointToArena(tailCurve[i], i);
       worldPoint.copy(tailCurve[i]);
-      this.mesh.localToWorld(worldPoint);
+      worldPoint.applyMatrix4(toWorld);
       const tailRadius = tailRadiusAt(i);
       for (const disc of obstacles) {
         const clearance = Math.hypot(worldPoint.x - disc.x, worldPoint.z - disc.z)
@@ -4528,7 +4546,7 @@ class ExpertMouse {
     if (this.tailWorldPoints && this.tailWorldPoints.length === this.tailCount + 1) {
       for (let i = 0; i <= this.tailCount; i++) {
         this.tailWorldPoints[i].copy(tailCurve[i]);
-        this.mesh.localToWorld(this.tailWorldPoints[i]);
+        this.tailWorldPoints[i].applyMatrix4(toWorld);
       }
     }
     const isTailVisible = this.tailMesh.visible;
@@ -4546,7 +4564,7 @@ class ExpertMouse {
       // Place sacral base fur right at the rump surface exit so feathered hairs overlap the visible shaft.
       this.tailRoot.position.copy(tailCurve[0]).addScaledVector(dir, segLen * 1.85);
       worldPoint.copy(tailCurve[0]).addScaledVector(dir, segLen * 5.2);
-      this.mesh.localToWorld(worldPoint);
+      worldPoint.applyMatrix4(toWorld);
       this.tailRoot.lookAt(worldPoint);
       const scale = 1.0 + (thickMul - 1.0) * 0.7;
       this.tailRoot.scale.set(scale, scale, 1.0);
@@ -6321,8 +6339,8 @@ class ExpertMouse {
       this.corneaL.scale.y = corneaY;
       this.corneaR.scale.y = corneaY;
       if (this.upperLidL && this.lowerLidL && this.upperLidR && this.lowerLidR) {
-        const lidScaleY = 0.88 * (1.0 - closeAmount * 0.52);
-        const lowScaleY = 0.84 * (1.0 - closeAmount * 0.48);
+        const lidScaleY = 0.80 * (1.0 - closeAmount * 0.52);
+        const lowScaleY = 0.76 * (1.0 - closeAmount * 0.48);
         this.upperLidL.scale.y = lidScaleY;
         this.upperLidR.scale.y = lidScaleY;
         this.lowerLidL.scale.y = lowScaleY;
@@ -6382,20 +6400,26 @@ class ExpertMouse {
 function createBeddingLayer(count = 1100) {
   const group = new THREE.Group();
   // Curled, tapered aspen wood-shaving geometry (deterministic, zero RNG calls)
-  const chipGeo = new THREE.PlaneGeometry(1, 1, 3, 5);
+  const chipGeo = new THREE.PlaneGeometry(1, 1, 2, 4);
   chipGeo.rotateX(-Math.PI / 2);
   const chipPos = chipGeo.attributes.position;
+  const chipTint = new THREE.BufferAttribute(new Float32Array(chipPos.count * 3), 3);
   for (let idx = 0; idx < chipPos.count; idx++) {
     let vx = chipPos.getX(idx);
     const vz = chipPos.getZ(idx);
     const endTaper = 1.0 - Math.pow(Math.abs(vz * 2.0), 2.2) * 0.42;
     vx *= endTaper;
     const vy = Math.cos(vz * Math.PI) * 0.38 + vx * vx * 0.90 + Math.sin(vz * 4.0) * 0.12;
+    // Thin torn edges catch light around a darker longitudinal grain.
+    const grain = 0.78 + Math.abs(vx) * 0.53 + vz * 0.11;
+    chipTint.setXYZ(idx, grain, grain * 0.97, grain * 0.90);
     chipPos.setXYZ(idx, vx, vy, vz);
   }
+  chipGeo.setAttribute('color', chipTint);
   chipGeo.computeVertexNormals();
   const chipMat = new THREE.MeshStandardMaterial({
     color: 0xd8c69e,
+    vertexColors: true,
     roughness: 0.90,
     metalness: 0.0,
     side: THREE.DoubleSide,
@@ -7491,13 +7515,13 @@ function getStrainProfile(presetName) {
       eyeColor: '#060505', eyeRimColor: '#221819',
       earOuterTransmission: 0.14, earInnerTransmission: 0.24,
       earInnerSatOffset: 0.032, earInnerLightOffset: 0.015, earOuterRoughness: 0.68,
-      earOuterColor: '#4e4244', earInnerColor: '#8d7270',
+      earOuterColor: '#4e4244', earInnerColor: '#927671',
       earSkinBlend: 0.20, earInnerSkinBlend: 0.16, earScaleMul: 0.96,
       earSheenColor: 0x9c8680, earAttenuationColor: 0x8a5148, earAttenuationDistance: 0.12,
       earYaw: 0.72, earHeightOffset: -0.02, padDarken: 0.92, clawColor: 0xd0c6be,
       pawColor: '#8c6d6b', pawPadColor: '#6e5250',
       noseColor: '#8e6e6e', tailColor: '#4c3e3e', tailTransmission: 0.10,
-      whiskerColor: 0x3a3533, whiskerOpacity: 0.78, pawSpreadMul: 1.0, toeLenMul: 0.98,
+      whiskerColor: 0x85766c, whiskerOpacity: 0.65, pawSpreadMul: 1.0, toeLenMul: 0.98,
       gaitAmpMul: 0.92, headIdleYawMul: 0.82, headIdlePitchMul: 0.88,
       sniffAmpMul: 0.75, breathIdleAmp: 0.010, breathMoveAmp: 0.012,
       breathIdleFreq: 10.0, breathMoveFreq: 18.0, tailWaveAmpMul: 0.85, tailWaveFreqMul: 0.90
@@ -7556,15 +7580,15 @@ function getStrainProfile(presetName) {
     };
   }
   return { // BALB/c default — translucent ruby-rose albino eye + delicate rose pinnae
-    eyeColor: '#ba3044', eyeRimColor: '#e4b2b0', isAlbinoEye: true,
+    eyeColor: '#ba3044', eyeRimColor: '#a65d5a', isAlbinoEye: true,
     earOuterTransmission: 0.36, earInnerTransmission: 0.48,
     earInnerSatOffset: 0.045, earInnerLightOffset: 0.025, earOuterRoughness: 0.54,
-    earOuterColor: '#dcd0cd', earInnerColor: '#e7c1be',
+    earOuterColor: '#dcd0cd', earInnerColor: '#e69e9c',
     earSkinBlend: 0.24, earInnerSkinBlend: 0.20, earScaleMul: 0.96,
     earSheenColor: 0xf4dada, earAttenuationColor: 0xde9ca0, earAttenuationDistance: 0.17,
     earYaw: 0.52, earHeightOffset: -0.01, padDarken: 0.94, clawColor: 0xe6dcd5,
-    pawColor: '#e8c4c0', pawPadColor: '#d6a6a4',
-    noseColor: '#efc2c0', tailColor: '#dfb0ab', tailTransmission: 0.26,
+    pawColor: '#e8a39d', pawPadColor: '#d6a6a4',
+    noseColor: '#efa3a4', tailColor: '#dfb0ab', tailTransmission: 0.26,
     whiskerColor: 0xddd6ce, pawSpreadMul: 1.00, toeLenMul: 1.02,
     gaitAmpMul: 1.0, headIdleYawMul: 1.0, headIdlePitchMul: 1.0,
     sniffAmpMul: 1.0, breathIdleAmp: 0.013, breathMoveAmp: 0.016,
@@ -10172,6 +10196,7 @@ if (DATASET_CAPTURE) {
         mice,
         deterministic: true,
       });
+      for (const mouse of mice) mouse.contactShadow.updatePrints();
       postFX.render(scene, camera, accumulatedTime, controls.target);
       canvas.dataset.datasetReady = 'true';
       return buildDatasetFramePayload();
@@ -10311,6 +10336,7 @@ function animate() {
     lastRenderMs: renderDurationMs,
     deterministic: DATASET_CAPTURE,
   });
+  for (const mouse of mice) mouse.contactShadow.updatePrints();
   // Render via post-processing pipeline (passes through if disabled)
   const renderStart = performance.now();
   postFX.render(scene, camera, accumulatedTime, controls.target);

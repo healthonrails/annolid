@@ -160,7 +160,8 @@ def test_two_mice_example_preserves_subject_appearance_and_render_readiness():
     assert "const legLengthScale = params.legLength" in source
     assert "paw.name = isFore ? 'connected-forepaw' : 'connected-hindpaw'" in source
     assert "rootBridge.name = isFore ? 'forepaw-root-bridge'" in source
-    assert "toe.add(toeTip);" in source
+    assert "mergeIndexedGeometries([phalanxGeo, toeTip])" in model_source
+    assert "toe.add(digit);" in model_source
     assert "toe.add(toePad);" in source
     assert "toe.add(claw);" in source
     assert "paw._groundContact = groundContact;" in source

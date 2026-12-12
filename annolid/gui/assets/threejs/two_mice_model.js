@@ -36,7 +36,7 @@ export function createMouseModel(THREE, annolidShaders, random) {
       neckLength: 1.36, neckGirth: 0.70,
       headSize: 0.96, snoutLength: 1.04, snoutWidth: 0.90, cheekFullness: 0.38,
       earSize: 0.80, earSetBack: -0.38, earYaw: 0.68, earThickness: 0.08,
-      eyeSize: 0.108, eyeSpacing: 0.415, eyeProtrusion: 0.88, eyeYaw: 0.44,
+      eyeSize: 0.124, eyeSpacing: 0.415, eyeProtrusion: 0.88, eyeYaw: 0.44,
       foreLimbLength: 0.94, hindLimbLength: 0.80,
       forePawSize: 1.10, hindPawSize: 1.14,
       tailLength: 1.0, tailThickness: 1.0, tailTaper: 0.88, tailSag: 0.018,
@@ -519,9 +519,9 @@ export function createMouseModel(THREE, annolidShaders, random) {
     ctx.translate(cx, cy);
     ctx.scale(0.5, 1.0);
     const g = ctx.createRadialGradient(0, 0, size * 0.02, 0, 0, size * 0.45);
-    g.addColorStop(0.0, '#d26171');
-    g.addColorStop(0.28, '#b64053');
-    g.addColorStop(0.58, '#8a2537');
+    g.addColorStop(0.0, '#873641');
+    g.addColorStop(0.28, '#9c3640');
+    g.addColorStop(0.58, '#721d2a');
     g.addColorStop(0.84, '#661a28');
     g.addColorStop(1.0, '#5d1c29');
     ctx.fillStyle = g;
@@ -668,18 +668,18 @@ export function createMouseModel(THREE, annolidShaders, random) {
     };
     // Subtle organic auricular vessels curving from the basal concha toward the rim
     for (let i = 0; i < 9; i++) {
-      const a = -Math.PI * 0.58 + (i / 8) * Math.PI * 1.16 + (random() - 0.5) * 0.10;
+      const a = -Math.PI * 1.08 + (i / 8) * Math.PI * 1.16 + (random() - 0.5) * 0.10;
       const r0 = size * 0.07;
       const r1 = size * 0.38 + random() * size * 0.08;
       const x0 = cx + Math.cos(a) * r0;
       const y0 = cy + Math.sin(a) * r0;
       const x1 = cx + Math.cos(a) * r1;
       const y1 = cy + Math.sin(a) * r1;
-      drawVein(x0, y0, x1, y1, 1.15 + random() * 0.85, 0.15 + random() * 0.07, 2);
+      drawVein(x0, y0, x1, y1, 1.45 + random() * 0.95, 0.24 + random() * 0.10, 2);
     }
     // Fine capillary arcade near the outer third of the pinna
     for (let i = 0; i < 26; i++) {
-      const a = -Math.PI * 0.72 + random() * Math.PI * 1.44;
+      const a = -Math.PI * 1.22 + random() * Math.PI * 1.44;
       const r0 = size * (0.14 + random() * 0.15);
       const r1 = size * (0.31 + random() * 0.15);
       const x0 = cx + Math.cos(a) * r0;
@@ -1442,20 +1442,24 @@ export function createMouseModel(THREE, annolidShaders, random) {
     const targetY = v.y * 0.85 + groinTuck - chestDrop;
     v.y = THREE.MathUtils.lerp(v.y, targetY, lowerBlend);
 
-    // Muscular gluteal-haunch and scapular relief so flanks read as living anatomy.
-    if (Math.abs(v.x) > 0.20) {
-      const scapBell = Math.exp(-Math.pow((zNorm - 0.74) / 0.10, 2.0));
-      v.x *= 1.0 + scapBell * 0.036;
-      if (v.y > 0) v.y += scapBell * 0.026;
-      const haunchBell = Math.exp(-Math.pow((zNorm - 0.24) / 0.17, 2.0));
-      v.x *= 1.0 + haunchBell * 0.056;
-      if (v.y < 0.05) v.y -= haunchBell * 0.038;
-    }
+    // Blend shoulder blades and the lower, forward-swept haunch across
+    // the flank. Hard x/y cutoffs produce discontinuities in coat normals.
+    const flank = THREE.MathUtils.smoothstep(Math.abs(v.x), 0.06, 0.52);
+    const scapula = Math.exp(-(((zNorm - 0.735 + v.y * 0.045) / 0.105) ** 2));
+    const hip = Math.exp(-(((zNorm - 0.235 + v.y * 0.068) / 0.146) ** 2));
+    const lower = 1 - THREE.MathUtils.smoothstep(v.y, -0.44, 0.16);
+    const tuck = Math.exp(-(((zNorm - 0.49) / 0.145) ** 2));
+    v.x *= 1 + flank * (scapula * 0.058 + hip * (0.045 + lower * 0.10) - tuck * 0.036);
+    v.y += flank * (scapula * (0.036 - lower * 0.115) - hip * lower * 0.084)
+      + lower * tuck * 0.062;
 
     // Keep rump broadly U-rounded and curve gently downward over the sacrum into
     // the low pelvic base (real crouched mouse rump rather than a floating cone).
-    const sacralDrop = Math.pow(1.0 - THREE.MathUtils.smoothstep(zNorm, 0.0, 0.24), 1.55) * 0.140;
+    const sacralDrop = Math.pow(1.0 - THREE.MathUtils.smoothstep(zNorm, 0.0, 0.24), 1.55) * 0.072;
     v.y -= sacralDrop;
+    // Round the back of the pelvis around the tail insertion.
+    const pelvicCap = 1 - THREE.MathUtils.smoothstep(zNorm, 0.0, 0.18);
+    v.y += pelvicCap * (v.y + sacralDrop) * 0.34;
     if (zNorm < 0.09) {
       const tailBlend = THREE.MathUtils.smoothstep(zNorm, 0.0, 0.09);
       v.x *= 0.96 + tailBlend * 0.04;
@@ -1486,7 +1490,7 @@ export function createMouseModel(THREE, annolidShaders, random) {
     // into an elongated, delicate tapered rostrum with a noticeably lean, tucked mandible
     // so front & side profiles read like a real mouse rather than a round cheek ball.
     const rostral = smooth(zNorm, 0.22, 1.0);
-    v.x *= (1.0 - 0.66 * rostral) * PROP.snoutWidth * 0.77;
+    v.x *= (1.0 - 0.61 * rostral) * PROP.snoutWidth * 0.77;
     const dorsalMask = smooth(v.y, -0.14, 0.24);
     const vertBase = THREE.MathUtils.lerp(0.50, 0.82, dorsalMask);
     v.y *= (1.0 - 0.48 * rostral) * vertBase;
@@ -1501,7 +1505,7 @@ export function createMouseModel(THREE, annolidShaders, random) {
     v.y *= 0.90 + occipitalBlend * 0.10;
     const cheek = Math.exp(-Math.pow((zNorm - 0.46) / 0.18, 2.0));
     const lowerMask = 1.0 - smooth(v.y, -0.12, 0.20);
-    v.x *= 1.0 + cheek * lowerMask * PROP.cheekFullness * 0.088;
+    v.x *= 1.0 + cheek * lowerMask * PROP.cheekFullness * 0.25;
 
     // Retrognathic tucked rodent lower jaw: sweeps cleanly upward from throat to a small
     // recessed chin tucked back underneath the overhanging upper muzzle.
@@ -1519,7 +1523,7 @@ export function createMouseModel(THREE, annolidShaders, random) {
     const orbitZ = Math.exp(-Math.pow((zNorm - 0.64) / 0.11, 2.0));
     const orbitY = Math.exp(-Math.pow((v.y - 0.12) / 0.14, 2.0));
     const latMask = smooth(Math.abs(v.x), 0.12, 0.32);
-    v.x *= 1.0 - orbitZ * orbitY * latMask * 0.112;
+    v.x *= 1.0 - orbitZ * orbitY * latMask * 0.078;
     const browZ = Math.exp(-Math.pow((zNorm - 0.62) / 0.11, 2.0));
     const browY = Math.exp(-Math.pow((v.y - 0.27) / 0.09, 2.0));
     v.x *= 1.0 + browZ * browY * latMask * 0.048;
@@ -1529,7 +1533,7 @@ export function createMouseModel(THREE, annolidShaders, random) {
     const padZ = Math.exp(-Math.pow((zNorm - 0.85) / 0.085, 2.0));
     const padY = Math.exp(-Math.pow((v.y + 0.095) / 0.082, 2.0));
     const padLat = smooth(Math.abs(v.x), 0.022, 0.11);
-    v.x *= 1.0 + padZ * padY * padLat * 0.165;
+    v.x *= 1.0 + padZ * padY * padLat * 0.25;
     v.y -= padZ * padY * padLat * 0.008;
     const philtrumCenter = Math.exp(-Math.pow(v.x / 0.030, 2.0));
     const philtrumZone = smooth(zNorm, 0.86, 0.99) * Math.exp(-Math.pow((v.y + 0.12) / 0.06, 2.0));
@@ -1618,7 +1622,7 @@ export function createMouseModel(THREE, annolidShaders, random) {
     if (headFeatureAnchors) return headFeatureAnchors;
     const nose = findHeadSurfacePoint({ x: 0, y: -0.085, z: 3.0 });
     const tipZ = nose.position.z;
-    const eye = side => findHeadSurfacePoint({ x: side * 0.64, y: 0.14, z: 0.34 * PROP.snoutLength });
+    const eye = side => findHeadSurfacePoint({ x: side * 0.64, y: 0.185, z: 0.34 * PROP.snoutLength });
     const pad = side => findHeadSurfacePoint({ x: side * 0.48, y: nose.position.y - 0.035, z: tipZ - 0.22 });
     const mouth = findHeadSurfacePoint({ x: 0, y: nose.position.y - 0.140, z: tipZ - 0.11 });
     headFeatureAnchors = Object.freeze({
@@ -1776,7 +1780,7 @@ export function createMouseModel(THREE, annolidShaders, random) {
     const funnelTaper = 0.16 + 0.84 * Math.pow(lowerOpen, 0.64);
     // Natural tulip-petal murine dome: slightly ovoid/swept rather than a flat circle.
     const crownTaper = 1.0 - THREE.MathUtils.smoothstep(y, 0.42, 1.0) * 0.075;
-    const midFullness = Math.exp(-Math.pow((y - 0.08) / 0.66, 2.0));
+    const midFullness = Math.exp(-Math.pow((y - 0.04) / 0.72, 2.0));
     const rim = THREE.MathUtils.smoothstep(radius, 0.76, 1.0);
 
     // Smooth C-infinity lateral/medial shaping without any corner kinks:
@@ -1787,7 +1791,7 @@ export function createMouseModel(THREE, annolidShaders, random) {
       - Math.exp(-Math.pow((y + 0.46) / 0.26, 2.0)) * 0.046
     );
     const apexSweep = sideSign * THREE.MathUtils.smoothstep(y, -0.25, 0.96) * 0.036;
-    const px = x * (0.83 + midFullness * 0.055) * funnelTaper * crownTaper
+    const px = x * (0.89 + midFullness * 0.075) * funnelTaper * crownTaper
       + sideSign * lateralFull + apexSweep;
 
     const py = y * 0.96 + 0.040 * THREE.MathUtils.smoothstep(y, -0.25, 0.95);
@@ -1831,23 +1835,36 @@ export function createMouseModel(THREE, annolidShaders, random) {
       - anteriorBaseTuck
       - crownBackFlex
       + rim * 0.068
-      + antihelixArc * 0.052
-      + plicaRidge * 0.048
+      + antihelixArc * 0.080
+      + plicaRidge * 0.072
       + basalWall * 0.040
       - stemRecess
     ) * depthMul + zLift;
     return new THREE.Vector3(px, py, pz);
   }
 
+  // Planar UVs need no split seam. A single center vertex gives the cup
+  // one surface normal instead of a fan of coincident, differently lit poles.
+  function pinnaDiscIndices(rings, segments) {
+    const indices = [];
+    for (let seg = 0; seg < segments; seg++) {
+      const next = (seg + 1) % segments;
+      indices.push(0, 1 + seg, 1 + next);
+      for (let ring = 1; ring < rings; ring++) {
+        const start = 1 + (ring - 1) * segments;
+        const a = start + seg, b = start + next;
+        indices.push(a, a + segments, b, a + segments, b + segments, b);
+      }
+    }
+    return indices;
+  }
+
   function createPinnaShellGeometry(sideSign = 1) {
     const rings = 20;
     const segments = 72;
-    const row = segments + 1;
-    const surfaceVertexCount = (rings + 1) * row;
+    const surfaceVertexCount = 1 + rings * segments;
     const positions = [];
     const uvs = [];
-    const indices = [];
-
     const thicknessAt = (x, y, normalizedRadius) => {
       const rootMass = Math.exp(-(x * x * 4.5 + Math.pow(y + 0.78, 2.0) * 10.0));
       return 0.011 + (1.0 - normalizedRadius) * 0.010 + rootMass * 0.018;
@@ -1856,7 +1873,7 @@ export function createMouseModel(THREE, annolidShaders, random) {
     for (let side = 0; side < 2; side++) {
       for (let ring = 0; ring <= rings; ring++) {
         const normalizedRadius = ring / rings;
-        for (let seg = 0; seg <= segments; seg++) {
+        for (let seg = 0; seg < (ring === 0 ? 1 : segments); seg++) {
           const angle = (seg / segments) * Math.PI * 2;
           const x = Math.cos(angle) * normalizedRadius;
           const y = Math.sin(angle) * normalizedRadius;
@@ -1876,7 +1893,7 @@ export function createMouseModel(THREE, annolidShaders, random) {
     // Rounded mid-margin seam ring so the outer helix curls smoothly from the
     // inner cup onto the posterior back with no harsh paper-cut sidewall.
     const edgeMidStart = surfaceVertexCount * 2;
-    for (let seg = 0; seg <= segments; seg++) {
+    for (let seg = 0; seg < segments; seg++) {
       const angle = (seg / segments) * Math.PI * 2;
       const x = Math.cos(angle);
       const y = Math.sin(angle);
@@ -1897,32 +1914,19 @@ export function createMouseModel(THREE, annolidShaders, random) {
 
     // Group 0: concave inner (anterior) surface. Group 1: convex outer
     // (posterior) surface plus the rounded rolled margin.
-    const innerIndices = [];
-    const outerIndices = [];
-    for (let ring = 0; ring < rings; ring++) {
-      for (let seg = 0; seg < segments; seg++) {
-        const frontA = ring * row + seg;
-        const frontB = frontA + row;
-        innerIndices.push(frontA, frontB, frontA + 1, frontB, frontB + 1, frontA + 1);
-        const backA = surfaceVertexCount + frontA;
-        const backB = surfaceVertexCount + frontB;
-        outerIndices.push(backA, backA + 1, backB, backB, backA + 1, backB + 1);
-      }
-    }
-
-    const outerFront = rings * row;
+    const innerIndices = pinnaDiscIndices(rings, segments);
+    const outerIndices = innerIndices.map(i => surfaceVertexCount + i).reverse();
+    const outerFront = surfaceVertexCount - segments;
     const outerBack = surfaceVertexCount + outerFront;
     for (let seg = 0; seg < segments; seg++) {
-      const frontA = outerFront + seg;
-      const frontB = frontA + 1;
-      const midA = edgeMidStart + seg;
-      const midB = midA + 1;
-      const backA = outerBack + seg;
-      const backB = backA + 1;
+      const next = (seg + 1) % segments;
+      const frontA = outerFront + seg, frontB = outerFront + next;
+      const midA = edgeMidStart + seg, midB = edgeMidStart + next;
+      const backA = outerBack + seg, backB = outerBack + next;
       outerIndices.push(frontA, midA, frontB, frontB, midA, midB);
       outerIndices.push(midA, backA, midB, midB, backA, backB);
     }
-    indices.push(...innerIndices, ...outerIndices);
+    const indices = innerIndices.concat(outerIndices);
 
     const geometry = new THREE.BufferGeometry();
     geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
@@ -1937,14 +1941,13 @@ export function createMouseModel(THREE, annolidShaders, random) {
   function createPinnaSurfaceGeometry(radiusScale = 0.78, depthMul = 1.0, zLift = 0.002, sideSign = 1) {
     const rings = 16;
     const segments = 72;
-    const row = segments + 1;
     const positions = [];
     const uvs = [];
-    const indices = [];
+    const indices = pinnaDiscIndices(rings, segments);
     for (let ring = 0; ring <= rings; ring++) {
       const normalizedRadius = ring / rings;
       const radius = normalizedRadius * radiusScale;
-      for (let seg = 0; seg <= segments; seg++) {
+      for (let seg = 0; seg < (ring === 0 ? 1 : segments); seg++) {
         const angle = (seg / segments) * Math.PI * 2;
         const point = shapePinnaPoint(
           Math.cos(angle) * radius,
@@ -1955,13 +1958,6 @@ export function createMouseModel(THREE, annolidShaders, random) {
         );
         positions.push(point.x, point.y, point.z);
         uvs.push(0.5 + Math.cos(angle) * normalizedRadius * 0.5, 0.5 + Math.sin(angle) * normalizedRadius * 0.5);
-      }
-    }
-    for (let ring = 0; ring < rings; ring++) {
-      for (let seg = 0; seg < segments; seg++) {
-        const a = ring * row + seg;
-        const b = a + row;
-        indices.push(a, b, a + 1, b, b + 1, a + 1);
       }
     }
     const geometry = new THREE.BufferGeometry();
@@ -2021,6 +2017,27 @@ export function createMouseModel(THREE, annolidShaders, random) {
 
   const bodyGeo = deform(new THREE.SphereGeometry(1, 64, 64), deformBody);
   const headGeo = deform(new THREE.SphereGeometry(1, 48, 48), deformHead);
+  // Contact shade in the orbit and a warm transition to the bare muzzle.
+  // Distances follow the same deformed anchors used for eye and nose placement.
+  function shadeFacialContours() {
+    const { eyeL, eyeR, nose } = getHeadFeatureAnchors();
+    const positions = headGeo.attributes.position;
+    const tint = headGeo.attributes.color || new THREE.BufferAttribute(
+      new Float32Array(positions.count * 3), 3
+    );
+    const point = new THREE.Vector3();
+    for (let i = 0; i < positions.count; i++) {
+      point.fromBufferAttribute(positions, i);
+      const orbit = Math.min(point.distanceTo(eyeL.position), point.distanceTo(eyeR.position));
+      const lid = 1 - THREE.MathUtils.smoothstep(orbit / PROP.eyeSize, 0.62, 2.08);
+      const muzzle = 1 - THREE.MathUtils.smoothstep(point.distanceTo(nose.position), 0.055, 0.25);
+      const shade = 1 - lid * 0.56 - muzzle * 0.24;
+      tint.setXYZ(i, shade, shade * (1 - muzzle * 0.12), shade * (1 - muzzle * 0.14));
+    }
+    headGeo.setAttribute('color', tint);
+    tint.needsUpdate = true;
+  }
+  shadeFacialContours();
   const neckGeo = createCervicalMantleGeometry();
   const cervicalCoreGeo = createCervicalCoreGeometry();
   const thighGeo = deform(new THREE.SphereGeometry(1, 32, 32), deformThigh);
@@ -2047,9 +2064,12 @@ export function createMouseModel(THREE, annolidShaders, random) {
     } else {
       targetGeo.setAttribute('position', src);
     }
-    targetGeo.computeVertexNormals();
-    if (targetGeo.attributes.normal) {
+    // Retain the fresh mesh's welded UV seam normals.
+    if (copiedInPlace) {
+      targetGeo.attributes.normal.copyArray(freshGeo.attributes.normal.array);
       targetGeo.attributes.normal.needsUpdate = true;
+    } else {
+      targetGeo.setAttribute('normal', freshGeo.attributes.normal);
     }
     targetGeo.computeBoundingBox();
     targetGeo.computeBoundingSphere();
@@ -2069,6 +2089,7 @@ export function createMouseModel(THREE, annolidShaders, random) {
     );
     headSurfaceGrid = null;
     headFeatureAnchors = null;
+    shadeFacialContours();
     copyGeometryPositionsInPlace(neckGeo, createCervicalMantleGeometry());
     copyGeometryPositionsInPlace(cervicalCoreGeo, createCervicalCoreGeometry());
   }
@@ -2162,7 +2183,7 @@ export function createMouseModel(THREE, annolidShaders, random) {
     if (furColor) {
       const coat = new THREE.Color(furColor);
       const coatHsl = {}; coat.getHSL(coatHsl);
-      const silkyLift = coatHsl.l < 0.25 ? 0.16 : (coatHsl.l > 0.70 ? 0.36 : 0.22);
+      const silkyLift = coatHsl.l < 0.25 ? 0.034 : 0.10;
       const dorsalCoatBlend = coatHsl.l < 0.25 ? 0.12 : (coatHsl.l > 0.70 ? 0.22 : 0.15);
       col.lerp(new THREE.Color(0xf6efec), silkyLift);
       col.lerp(coat, dorsalCoatBlend);
@@ -2213,7 +2234,7 @@ export function createMouseModel(THREE, annolidShaders, random) {
       ? furCol.clone().lerp(new THREE.Color(0xfbf7f4), 0.50)
       : new THREE.Color(pawSkinColor).lerp(new THREE.Color(0xdad2cc), 0.42);
     const geo = new THREE.ConeGeometry(
-      hairRadius ?? (hairLength * (isUndercoat ? 0.145 : 0.125)),
+      hairRadius ?? (hairLength * (isUndercoat ? 0.098 : 0.073)),
       hairLength,
       3
     );
@@ -2434,7 +2455,9 @@ export function createMouseModel(THREE, annolidShaders, random) {
     // Sculpted carpus/tarsus root bridge seamlessly joining wrist/low-hock into the
     // dorsal paw without an abrupt step or protruding heel balloon.
     const rootLength = isFore ? 0.082 : 0.24;
-    const rootBridgeGeo = new THREE.CapsuleGeometry(isFore ? 0.038 : 0.048, rootLength, 10, 14);
+    // Redistribute the same 21 longitudinal intervals from caps to shaft
+    // so the muscle, knuckle and cuff profiles are sampled between joints.
+    const rootBridgeGeo = new THREE.CapsuleGeometry(isFore ? 0.038 : 0.048, rootLength, 6, 14, 9);
     deform(rootBridgeGeo, (rv) => {
       const yN = THREE.MathUtils.clamp((rv.y + rootLength * 0.5) / Math.max(0.01, rootLength), 0, 1);
       // Taper gently into the wrist/calcaneus and flare smoothly toward the dorsal arch.
@@ -2461,10 +2484,10 @@ export function createMouseModel(THREE, annolidShaders, random) {
         const rayRidge = isDorsal
           ? Math.pow(Math.max(0, Math.cos(xNorm * Math.PI * 3.5)), 2.0) * 0.0045 * zN
           : 0;
-        hv.x *= (0.70 + zN * 0.20) * pawScale;
+        hv.x *= (0.54 + zN * 0.42) * pawScale;
         hv.y *= (isDorsal ? 0.34 : 0.30) * (1.0 - zN * 0.16);
-        hv.z *= 1.12 * pawScale;
-        hv.y += rayRidge - zN * zN * 0.020;
+        hv.z *= 1.18 * pawScale;
+        hv.y += rayRidge - zN * zN * 0.025;
       });
       const dorsalHand = new THREE.Mesh(dorsalHandGeo, pawDorsalMat);
       dorsalHand.name = 'forepaw-dorsal-hand';
@@ -2561,6 +2584,16 @@ export function createMouseModel(THREE, annolidShaders, random) {
       }
     }
 
+    // Only rigid cushions share the paw transform. Digital pads stay
+    // attached to their independently flexing toes. Never bake into shared spheres.
+    const cushions = paw.children.filter(child => child.material === padMat);
+    const soleGeometry = mergeIndexedGeometries(cushions.map(cushion => {
+      cushion.updateMatrix();
+      return cushion.geometry.clone().applyMatrix4(cushion.matrix);
+    }));
+    paw.remove(...cushions);
+    paw.add(new THREE.Mesh(soleGeometry, padMat));
+
     // Fine silky pale dorsal paw micro-hairs tapering cleanly before the knuckles.
     paw.add(createPawDorsalMicroFur(isFore, pawScale, strain, furColor, density, sideSign));
 
@@ -2600,7 +2633,7 @@ export function createMouseModel(THREE, annolidShaders, random) {
 
       // Multi-phalanx sculpted digit: slender proximal/middle phalanges with subtle
       // PIP/DIP interphalangeal joint swells and a graceful downward arch onto the pad.
-      const phalanxGeo = new THREE.CapsuleGeometry(toeRadius, toeLen, 10, 14);
+      const phalanxGeo = new THREE.CapsuleGeometry(toeRadius, toeLen, 6, 14, 9);
       deform(phalanxGeo, (pv) => {
         const yN = THREE.MathUtils.clamp((pv.y + toeLen * 0.5) / Math.max(0.01, toeLen), 0, 1);
         const pipSwell = Math.exp(-Math.pow((yN - 0.40) / 0.11, 2.0)) * 0.09;
@@ -2612,11 +2645,8 @@ export function createMouseModel(THREE, annolidShaders, random) {
         // gently arch over the proximal/middle phalanx and curve the distal tip onto the floor.
         pv.z += -Math.sin(yN * Math.PI * 0.88) * 0.008 + Math.pow(yN, 2.1) * 0.024;
       });
-      const phalanx = new THREE.Mesh(phalanxGeo, pawFleshMat);
-      phalanx.position.z = toeLen * 0.46;
-      phalanx.rotation.x = Math.PI / 2;
-      phalanx.castShadow = true;
-      toe.add(phalanx);
+      phalanxGeo.rotateX(Math.PI / 2);
+      phalanxGeo.translate(0, 0, toeLen * 0.46);
 
       // Subtle dorsal metapodial-phalangeal knuckle web blending toe into dorsal paw
       const knuckle = new THREE.Mesh(unitSphere10, pawDorsalMat);
@@ -2625,10 +2655,12 @@ export function createMouseModel(THREE, annolidShaders, random) {
       toe.add(knuckle);
 
       // Rounded fleshy apical digital bulb curving smoothly to kiss the floor
-      const toeTip = new THREE.Mesh(unitSphere10, pawFleshMat);
-      toeTip.scale.set(toeRadius * 0.96 * 1.02, toeRadius * 0.96 * 0.82, toeRadius * 0.96 * 1.08);
-      toeTip.position.set(0, -0.022, toeLen + toeRadius * 0.24);
-      toe.add(toeTip);
+      const toeTip = unitSphere10.clone()
+        .scale(toeRadius * 0.96 * 1.02, toeRadius * 0.96 * 0.82, toeRadius * 0.96 * 1.08)
+        .translate(0, -0.022, toeLen + toeRadius * 0.24);
+      const digit = new THREE.Mesh(mergeIndexedGeometries([phalanxGeo, toeTip]), pawFleshMat);
+      digit.castShadow = true;
+      toe.add(digit);
 
       // Ventral apical digital friction pad beneath the fingertip
       const toePad = new THREE.Mesh(unitSphere10, padMat);
@@ -2640,7 +2672,7 @@ export function createMouseModel(THREE, annolidShaders, random) {
       // emerging cleanly from the dorsal unguicular sheath.
       const clawLength = (isFore ? 0.032 : 0.042) * (0.88 + spec.lenMul * 0.14);
       const clawRadius = (isFore ? 0.0044 : 0.0052) * spec.radMul;
-      const clawGeo = new THREE.CapsuleGeometry(clawRadius, clawLength, 8, 10);
+      const clawGeo = new THREE.CapsuleGeometry(clawRadius, clawLength, 5, 10, 7);
       clawGeo.translate(0, clawLength * 0.5, 0);
       deform(clawGeo, (cv) => {
         const yN = THREE.MathUtils.clamp(
@@ -2745,7 +2777,7 @@ export function createMouseModel(THREE, annolidShaders, random) {
         offsetZ: -triceps * 0.035,
       };
     };
-    const upperArmGeo = new THREE.CapsuleGeometry(0.128 * thickness, uaLen, 10, 14);
+    const upperArmGeo = new THREE.CapsuleGeometry(0.128 * thickness, uaLen, 6, 14, 9);
     deform(upperArmGeo, (uv) => {
       const yN = THREE.MathUtils.clamp((uv.y + uaLen * 0.5) / Math.max(0.01, uaLen), 0, 1);
       const prof = upperArmProfile(yN);
@@ -2787,14 +2819,14 @@ export function createMouseModel(THREE, annolidShaders, random) {
 
     const forearmProfile = yN => {
       const flexorBelly = Math.exp(-Math.pow((yN - 0.70) / 0.30, 2.0)) * 0.28;
-      const t = 0.52 + Math.pow(yN, 0.85) * 0.56 + flexorBelly;
+      const t = 0.48 + Math.pow(yN, 0.85) * 0.48 + flexorBelly * 0.80;
       return {
         rx: 0.092 * thickness * t * 0.94,
         rz: 0.092 * thickness * t * 1.08,
         offsetZ: -flexorBelly * 0.024 + Math.sin(yN * Math.PI) * 0.010,
       };
     };
-    const forearmGeo = new THREE.CapsuleGeometry(0.092 * thickness, faLen, 10, 14);
+    const forearmGeo = new THREE.CapsuleGeometry(0.092 * thickness, faLen, 6, 14, 9);
     deform(forearmGeo, (fv) => {
       const yN = THREE.MathUtils.clamp((fv.y + faLen * 0.5) / Math.max(0.01, faLen), 0, 1);
       const prof = forearmProfile(yN);
@@ -2839,7 +2871,7 @@ export function createMouseModel(THREE, annolidShaders, random) {
       const rz = (0.042 - (1.0 - yN) * 0.010) * thickness;
       return { rx, rz, offsetZ: 0 };
     };
-    const wristCuffGeo = new THREE.CapsuleGeometry(0.044 * thickness, wristCuffLen, 10, 14);
+    const wristCuffGeo = new THREE.CapsuleGeometry(0.044 * thickness, wristCuffLen, 6, 14, 9);
     deform(wristCuffGeo, (wv) => {
       const yN = THREE.MathUtils.clamp((wv.y + wristCuffLen * 0.5) / wristCuffLen, 0, 1);
       const prof = wristCuffProfile(yN);
@@ -3043,7 +3075,7 @@ export function createMouseModel(THREE, annolidShaders, random) {
         offsetZ: -gastroc * 0.038,
       };
     };
-    const shankGeo = new THREE.CapsuleGeometry(0.092 * thickness, shankLen, 10, 14);
+    const shankGeo = new THREE.CapsuleGeometry(0.092 * thickness, shankLen, 6, 14, 9);
     deform(shankGeo, (sv) => {
       const yN = THREE.MathUtils.clamp((sv.y + shankLen * 0.5) / Math.max(0.01, shankLen), 0, 1);
       const prof = shankProfile(yN);
@@ -3095,7 +3127,7 @@ export function createMouseModel(THREE, annolidShaders, random) {
         offsetZ: -(1.0 - yN) * 0.008,
       };
     };
-    const distalCrusGeo = new THREE.CapsuleGeometry(0.054 * thickness, crusLen, 10, 12);
+    const distalCrusGeo = new THREE.CapsuleGeometry(0.054 * thickness, crusLen, 6, 12, 9);
     deform(distalCrusGeo, (cv) => {
       const yN = THREE.MathUtils.clamp((cv.y + crusLen * 0.5) / crusLen, 0, 1);
       const prof = crusProfile(yN);
@@ -3166,7 +3198,7 @@ export function createMouseModel(THREE, annolidShaders, random) {
         offsetZ: 0,
       };
     };
-    const metaGeo = new THREE.CapsuleGeometry(0.048 * thickness, metaLen, 10, 14);
+    const metaGeo = new THREE.CapsuleGeometry(0.048 * thickness, metaLen, 6, 14, 9);
     deform(metaGeo, (mv) => {
       const yN = THREE.MathUtils.clamp((mv.y + metaLen * 0.5) / Math.max(0.01, metaLen), 0, 1);
       const prof = metaProfile(yN);
@@ -3300,7 +3332,7 @@ export function createMouseModel(THREE, annolidShaders, random) {
         const length = THREE.MathUtils.lerp(row.minLength, row.maxLength, caudalFrac)
           * (0.90 + random() * 0.20);
         const rootJitter = random() - 0.5;
-        const liftJitter = (random() - 0.5) * 0.045;
+        const liftJitter = (random() - 0.5) * 0.14;
         const rootY = row.y + (rostralFrac - 0.5) * 0.018 + rootJitter * 0.014;
         const rootZ = row.z + (rostralFrac - 0.5) * 0.11 + (random() - 0.5) * 0.014;
         const forward = row.forward * (0.70 + rostralFrac * 0.46)
@@ -3314,7 +3346,7 @@ export function createMouseModel(THREE, annolidShaders, random) {
         );
         // Natural murine vibrissa arc: emerges gently outward/forward from the
         // mystacial follicle, then sweeps gracefully backward with soft gravity droop.
-        const backSweep = length * (0.28 + caudalFrac * 0.30);
+        const backSweep = length * (0.08 + caudalFrac * 0.53 + rootJitter * 0.22);
         const curve = new THREE.CubicBezierCurve3(
           start,
           new THREE.Vector3(
@@ -3329,7 +3361,7 @@ export function createMouseModel(THREE, annolidShaders, random) {
           ),
           new THREE.Vector3(
             sign * length * 0.98,
-            rootY + (row.lift + liftJitter) * 0.66 + droop * 1.24,
+            rootY + (row.lift + liftJitter) * 1.12 + droop * 1.12,
             rootZ + forward * 0.20 - backSweep
           )
         );
@@ -3630,15 +3662,17 @@ export function createMouseModel(THREE, annolidShaders, random) {
     const isDark = hsl.l < 0.18;
     const isAgouti = isAgoutiStrain || (hsl.s > 0.16 && hsl.l > 0.12 && hsl.l < 0.62);
 
+    // HSL lightness here is linear. Relative pigment changes keep black
+    // roots from clipping to zero and avoid silver flecks on dark guard hairs.
     const rootCol = isPale
       ? baseCol.clone().offsetHSL(0.008, 0.025, -0.055)
       : (isDark
-        ? baseCol.clone().offsetHSL(0.010, 0.02, -0.020)
+        ? baseCol.clone().multiplyScalar(0.80)
         : baseCol.clone().offsetHSL(0.0, -0.015, -0.065));
     const tipCol = isAgouti
       ? baseCol.clone().offsetHSL(0.024, 0.12, 0.09)
       : (isDark
-        ? baseCol.clone().offsetHSL(0.014, 0.02, 0.058)
+        ? baseCol.clone().multiplyScalar(1.48)
         : baseCol.clone().offsetHSL(0.006, -0.01, isPale ? 0.022 : 0.064));
     const agoutiDarkTip = isAgouti
       ? baseCol.clone().offsetHSL(-0.008, -0.02, -0.085)
@@ -3646,7 +3680,7 @@ export function createMouseModel(THREE, annolidShaders, random) {
     const ventralCol = isAgouti
       ? new THREE.Color(0xcfbca0)
       : (isDark
-        ? baseCol.clone().offsetHSL(0.008, 0.0, 0.032)
+        ? baseCol.clone().multiplyScalar(1.65)
         : baseCol.clone().offsetHSL(0.008, -0.04, isPale ? 0.015 : 0.11));
 
     const positions = new Float32Array(targetCount * 3);
@@ -3658,7 +3692,7 @@ export function createMouseModel(THREE, annolidShaders, random) {
 
     const sampleSurface = createDeformedSurfaceSampler(THREE, deformFn);
     const anchors = isHead ? getHeadFeatureAnchors() : null;
-    const eyeRadius = PROP.eyeSize * 1.72;
+    const eyeRadius = PROP.eyeSize * 1.35;
     const pos = new THREE.Vector3();
     const normal = new THREE.Vector3();
     const source = new THREE.Vector3();
@@ -3669,14 +3703,14 @@ export function createMouseModel(THREE, annolidShaders, random) {
 
     let kept = 0;
     const maxAttempts = Math.ceil(targetCount * 1.45);
-    // Roberts R2 plastic-constant 2D low-discrepancy sequence (zero dyadic/Fibonacci moire
-    // at any continuous LOD prefix [0 .. activeCount))
+    // Jitter the R2 sequence in proportion to sample spacing to soften visible rows.
+    const jitter = 0.86 / Math.sqrt(targetCount);
     const R2_A1 = 0.7548776662466927;
     const R2_A2 = 0.5698402909980532;
     for (let attempt = 0; attempt < maxAttempts && kept < targetCount; attempt++) {
       const idx = attempt + 1;
-      const u = (0.5 + idx * R2_A1 + (rng() - 0.5) * 0.004) % 1.0;
-      const vv = (0.5 + idx * R2_A2 + (rng() - 0.5) * 0.004) % 1.0;
+      const u = (0.5 + idx * R2_A1 + (rng() - 0.5) * jitter) % 1.0;
+      const vv = (0.5 + idx * R2_A2 + (rng() - 0.5) * jitter) % 1.0;
       const uSafe = u < 0 ? u + 1.0 : u;
       const vSafe = vv < 0 ? vv + 1.0 : vv;
       const theta = uSafe * Math.PI * 2;
@@ -3766,7 +3800,7 @@ export function createMouseModel(THREE, annolidShaders, random) {
       orthoNormal.normalize();
 
       // Offset splat center closely along the dermal mesh so pelage hugs silhouette cleanly
-      const headMul = isHead ? 0.65 : 1.0;
+      const headMul = isHead ? 0.58 : 1.0;
       const skinOffset = (isUndercoat ? 0.006 : (isHaloWisp ? 0.018 : 0.012))
         * headMul * regionalLenMul * (0.85 + rng() * 0.28);
       const lenJitter = (0.76 + rng() * 0.42) * regionalLenMul * headMul;
@@ -3793,6 +3827,11 @@ export function createMouseModel(THREE, annolidShaders, random) {
         layerWeight = 0.65;
       }
 
+      // Finer tapered guard hairs break up the cushion of short underfur.
+      if (!isUndercoat) {
+        sw *= 0.54;
+        sv *= 0.68;
+      }
       // Position center halfway along the emerging tuft
       pos.addScaledVector(normal, skinOffset);
       pos.addScaledVector(flowDir, su * 0.38);
@@ -4171,7 +4210,7 @@ export function createMouseModel(THREE, annolidShaders, random) {
     backMat.clearcoat = 0.0;
     backMat.sheen = outerHsl.l < 0.2 ? 0.14 : 0.56;
     backMat.sheenColor = outerHsl.l < 0.2
-      ? new THREE.Color(0x221d1f)
+      ? new THREE.Color(0x312a2d)
       : new THREE.Color(furColor).lerp(new THREE.Color(0xffffff), 0.18);
     backMat.sheenRoughness = outerHsl.l < 0.2 ? 0.86 : 0.62;
     if (annolidShaders?.applySSSShader) {
@@ -4291,10 +4330,10 @@ export function createMouseModel(THREE, annolidShaders, random) {
     ear.add(baseFur);
 
     const strainScale = strain.earScaleMul ?? 1.0;
-    const s = eSize * 0.69 * strainScale;
+    const s = eSize * 0.76 * strainScale;
     // Pinnae seat on the posterolateral temporal skull behind the eyes, cupping
     // gently anterolaterally while sweeping organically back along the head contour.
-    const openingYaw = 0.34 + (strain.earYaw ?? PROP.earYaw) * 0.24;
+    const openingYaw = 0.38 + (strain.earYaw ?? PROP.earYaw) * 0.29;
     const root = findHeadSurfacePoint({
       x: sideSign * 0.46,
       y: 0.35,

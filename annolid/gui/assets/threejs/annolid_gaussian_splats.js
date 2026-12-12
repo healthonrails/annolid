@@ -555,6 +555,11 @@ function buildGaussianSplatFragmentShader({
     }
 
     void main() {
+      ${usePelage ? /* glsl */ `
+      // Fade fine strand contrast once the tuft spans only a few pixels.
+      // Evaluate derivatives before any coverage discard.
+      float resolved = 1.0 - smoothstep(0.12, 0.45, fwidth(vSplatCoord.y));
+      ` : ''}
       float r2 = dot(vSplatCoord, vSplatCoord);
       if (r2 > ${sigmaSqStr}) discard;
 
@@ -589,7 +594,11 @@ function buildGaussianSplatFragmentShader({
       // Stochastic Depth Coverage (Gaussian-Splat-Lite sort-free depth-write path)
       if (uStochastic > 0.5) {
         vec2 noiseCoord = gl_FragCoord.xy + vec2(uNoiseFrame * 13.37, uNoiseFrame * 29.71);
-        float threshold = annolidSplatIGN(noiseCoord);
+        // A shared threshold leaves identical holes through every layer.
+        // Rotate coverage by each tuft's stable seed, including during LOD changes.
+        float threshold = ${usePelage || useBedding
+          ? 'fract(annolidSplatIGN(noiseCoord) + vMeta.z)'
+          : 'annolidSplatIGN(noiseCoord)'};
         if (alpha < threshold) discard;
       } else if (alpha < 0.012) {
         discard;
@@ -656,7 +665,7 @@ function buildGaussianSplatFragmentShader({
         // so snow-white BALB/c shows rich 3D sculptural shading instead of blowing out flat!)
         float keyNdotL = dot(n, keyD);
         float wrapKey  = clamp((keyNdotL + 0.30) / 1.30, 0.0, 1.0);
-        float shadowForm = mix(0.68, 1.08, smoothstep(-0.32, 0.72, keyNdotL));
+        float shadowForm = mix(0.88, 1.04, smoothstep(-0.32, 0.72, keyNdotL));
         float wrapFill = clamp((dot(n, fillDir) + 0.36) / 1.36, 0.0, 1.0);
         float rimNdotL = dot(n, rimD);
         float wrapRim  = clamp((rimNdotL + 0.25) / 1.25, 0.0, 1.0);
@@ -664,32 +673,40 @@ function buildGaussianSplatFragmentShader({
 
         float rootOcclusion = mix(0.76 + 0.10 * paleMask, 1.03, tipFrac);
         vec3 lighting = (
-          uAmbientColor * uAmbientIntensity * 0.58
-          + mix(uHemiGround, uHemiSky, hemiMix) * uHemiIntensity * 0.46
+          uAmbientColor * uAmbientIntensity * 0.84
+          + mix(uHemiGround, uHemiSky, hemiMix) * uHemiIntensity * 0.76
           + uKeyColor * uKeyIntensity * wrapKey * 0.44
-          + uFillColor * uFillIntensity * wrapFill * 0.28
+          + uFillColor * uFillIntensity * wrapFill * 0.44
           + uRimColor * uRimIntensity * wrapRim * 0.18
         ) * shadowForm;
+
+        // Approximate the diffuse studio bounce received by the solid coat.
+        lighting += paleMask * (uHemiSky * uHemiIntensity * 0.48
+          + uAmbientColor * uAmbientIntensity * 0.55);
+        float fiberPhase = vSplatCoord.y * (9.0 + vMeta.z * 5.0) + vMeta.z * 6.2831853;
+        strandAlbedo *= 1.0 + resolved * (0.07 + vMeta.w * 0.11) * sin(fiberPhase);
 
         // Marschner-inspired R (cuticle) + TRT (cortex) anisotropic fur sheen
         vec3 halfKey = normalize(viewD + keyD);
         vec3 halfRim = normalize(viewD + rimD);
         vec3 t1 = normalize(tangent - n * 0.09);
         vec3 t2 = normalize(tangent + n * 0.15);
-        float sinTH1 = sqrt(max(0.0, 1.0 - pow(clamp(dot(t1, halfKey), -1.0, 1.0), 2.0)));
-        float sinTH2 = sqrt(max(0.0, 1.0 - pow(clamp(dot(t2, halfKey), -1.0, 1.0), 2.0)));
-        float sinTHR = sqrt(max(0.0, 1.0 - pow(clamp(dot(t1, halfRim), -1.0, 1.0), 2.0)));
+        // pow(negative, 2.0) is undefined in GLSL. Use sin² and halve
+        // the lobe exponents to avoid three square roots per fragment.
+        float h1 = dot(t1, halfKey);
+        float h2 = dot(t2, halfKey);
+        float hr = dot(t1, halfRim);
 
         float keyFacing = smoothstep(-0.22, 0.65, keyNdotL);
         float rimFacing = smoothstep(-0.18, 0.72, rimNdotL);
         float specExp = max(14.0, uAnisotropyExp);
         float sheenScale = uSheenStrength * (0.55 + 0.45 * vMeta.w);
 
-        float specR   = pow(sinTH1, specExp) * sheenScale * keyFacing;
-        float specTRT = pow(sinTH2, max(8.0, specExp * 0.45)) * sheenScale * 0.50 * keyFacing;
-        float specRim = pow(sinTHR, max(12.0, specExp * 0.55)) * sheenScale * 0.52 * rimFacing;
+        float specR   = pow(max(0.0, 1.0 - h1*h1), specExp * 0.5) * sheenScale * keyFacing;
+        float specTRT = pow(max(0.0, 1.0 - h2*h2), max(4.0, specExp * 0.225)) * sheenScale * 0.50 * keyFacing;
+        float specRim = pow(max(0.0, 1.0 - hr*hr), max(6.0, specExp * 0.275)) * sheenScale * 0.52 * rimFacing;
 
-        vec3 darkCuticle = strandAlbedo * 1.9 + vec3(0.015, 0.013, 0.014);
+        vec3 darkCuticle = strandAlbedo * 1.9 + vec3(0.064, 0.061, 0.060);
         vec3 paleCuticle = mix(strandAlbedo, vec3(0.98, 0.96, 0.92), 0.36);
         vec3 cuticleCol  = mix(darkCuticle, paleCuticle, paleMask);
 
@@ -703,7 +720,14 @@ function buildGaussianSplatFragmentShader({
           paleMask
         ) * graze * (0.20 + 0.80 * litHemi) * (0.032 + uBacklightSSS * 0.10) * (0.65 + 0.55 * vMeta.w);
 
-        finalLinear = strandAlbedo * lighting * rootOcclusion
+        // Broad cuticle reflection survives even on strongly pigmented fur.
+        // Keep it tied to the incident lights so shaded flanks stay dark.
+        float darkFiber = 1.0 - smoothstep(0.012, 0.09, coatLuma);
+        vec3 softSheen = darkFiber * (0.019 + 0.044 * graze)
+          * (uKeyColor * uKeyIntensity * wrapKey + uRimColor * uRimIntensity * wrapRim
+            + uHemiIntensity * mix(uHemiGround, uHemiSky, hemiMix));
+
+        finalLinear = strandAlbedo * lighting * rootOcclusion + softSheen
           + cuticleCol * (specR * uKeyIntensity + specRim * uRimIntensity)
           + strandAlbedo * specTRT * uKeyIntensity
           + velvetHalo * (0.65 + 0.35 * uRimIntensity);

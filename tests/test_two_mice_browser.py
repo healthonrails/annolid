@@ -700,3 +700,56 @@ def test_gaussian_splat_pelage_modes_debug_and_memory_lifecycle(scene_page):
     assert cleared_mem["geometries"] == empty_mem["geometries"]
     assert cleared_mem["textures"] == empty_mem["textures"]
     live.goto("about:blank")
+
+
+def test_overlapping_tufts_accumulate_stochastic_coverage(browser):
+    from annolid.gui.widgets.threejs_viewer_server import _ensure_threejs_http_server
+
+    page = browser.new_page()
+    try:
+        page.route(
+            "**/coverage.html",
+            lambda route: route.fulfill(body="<html></html>", content_type="text/html"),
+        )
+        page.goto(f"{_ensure_threejs_http_server()}/threejs/coverage.html")
+        coverage = page.evaluate(
+            """async () => {
+              const {THREE} = await import('./annolid_threejs_runtime.js');
+              const {createGaussianSplatMesh} = await import('./annolid_gaussian_splats.js');
+              const renderer = new THREE.WebGLRenderer({alpha:true});
+              renderer.setSize(64, 64);
+              const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 10);
+              camera.position.z = 3;
+              const pair = values => new Float32Array([...values, ...values]);
+              const results = [];
+              for (const modifier of ['pelage', 'arena_bedding']) {
+                const mesh = createGaussianSplatMesh(THREE, {
+                  count:2, axisU:pair([1,0,0]), axisV:pair([0,1,0]),
+                  scales:pair([0.65,0.65,0.1]), colors:pair([1,1,1,0.5]),
+                  meta:new Float32Array([0,1,0.1,1, 0,1,0.6,1])
+                }, {modifier});
+                mesh.material.uniforms.uViewport.value.set(64,64);
+                const scene = new THREE.Scene();
+                scene.add(mesh);
+                const gl = renderer.getContext();
+                const pixels = new Uint8Array(64*64*4);
+                const covered = count => {
+                  mesh.geometry.instanceCount = count;
+                  renderer.render(scene, camera);
+                  gl.readPixels(0,0,64,64,gl.RGBA,gl.UNSIGNED_BYTE,pixels);
+                  return pixels.filter((v,i) => i%4 === 3 && v).length;
+                };
+                results.push([covered(1), covered(2), covered(2)]);
+                mesh.geometry.dispose();
+                mesh.material.dispose();
+              }
+              renderer.dispose();
+              return results;
+            }"""
+        )
+        for single, double, repeated in coverage:
+            assert single > 0
+            assert double > single * 1.3
+            assert double == repeated
+    finally:
+        page.close()

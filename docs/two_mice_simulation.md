@@ -20,6 +20,32 @@ are illustrative estimates.
 
 ![Two-Mouse Three.js 3D simulation showing procedural C57BL/6 and BALB/c mice on an aspen-bedded open-field floor](imgs/showcase/sim_two_mice_arena.png)
 
+### Fur, bedding and rendering cost
+
+The default Gaussian coat and bedding use a stable seed per tuft so overlapping
+fibers fill gaps without a repeating screen pattern. Some grain remains in close
+views. For smoother stills, append `&stochastic=0` to a seeded URL such as
+`two_mice.html?dataset=1&seed=20260713&camera_view=oblique-close`. This uses
+alpha blending, which can change apparent depth where fibers overlap. Keep
+the renderer, seed, viewport, and frame fixed when comparing captures.
+
+To inspect the muzzle, eyelids, ears, and whiskers, open
+`two_mice.html?dataset=1&seed=20260713&anatomy_qa=head-three-quarter`.
+Add `&anatomy_subject=white` for the BALB/c mouse. Use `anatomy_qa=torso-side`
+to check the shoulder, flank, haunch, and paw profiles. These inspection views
+hide the tail and the second subject. Use ordinary dataset mode for exports.
+
+Paw contact shadows follow the projected soles and fade as the feet lift.
+Shadows are excluded from the segmentation masks. The revised ear and muzzle
+geometry can change projected landmark coordinates and mask boundaries.
+Record the simulator revision with each dataset to reproduce those labels.
+
+The open field uses instanced shavings with shaded edges. Each paw batches its
+fixed pads together while individual toes still flex. The tail solver reuses
+point buffers and a single inverse transform per mouse per update. Inspect
+`window.annolidTwoMice.getDiagnostics().renderer` in the browser console for
+draw calls, triangles, and active splats.
+
 ## Neuroscience behavioral arenas
 
 Switch arenas live from **Simulation Controls → Arena**, launch directly via URL
