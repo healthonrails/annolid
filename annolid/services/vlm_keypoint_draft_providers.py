@@ -193,6 +193,7 @@ def summarize_draft_costs(frames: Iterable[FrameKeypointDraft]) -> DraftCostSumm
     total_requests = 0
     total_in = 0
     total_out = 0
+    total_think = 0
     total_cost = 0.0
     has_unknown_pricing = False
     latencies: List[float] = []
@@ -203,6 +204,8 @@ def summarize_draft_costs(frames: Iterable[FrameKeypointDraft]) -> DraftCostSumm
             total_requests += 1
             total_in += int(u.input_tokens)
             total_out += int(u.output_tokens)
+            if getattr(u, "thinking_tokens", None) is not None:
+                total_think += int(u.thinking_tokens or 0)
             total_cost += float(u.estimated_cost_usd)
             if str(getattr(u, "pricing_source", "table") or "") == "unknown":
                 has_unknown_pricing = True
@@ -221,6 +224,7 @@ def summarize_draft_costs(frames: Iterable[FrameKeypointDraft]) -> DraftCostSumm
         cost_per_1000_frames_usd=per_1000,
         mean_latency_s=mean_lat,
         has_unknown_pricing=has_unknown_pricing,
+        total_thinking_tokens=total_think,
     )
 
 
@@ -229,28 +233,32 @@ VLMCallable = Callable[[str, str, VLMModelSpec], Any]
 
 def _extract_usage_from_callable_result(
     result: Any,
-) -> Tuple[str, Optional[int], Optional[int]]:
+) -> Tuple[str, Optional[int], Optional[int], Optional[int]]:
     if isinstance(result, tuple) and len(result) >= 2:
         text = str(result[0] or "")
         meta = result[1]
         if isinstance(meta, Mapping):
             in_tok = meta.get("input_tokens") or meta.get("prompt_tokens")
             out_tok = meta.get("output_tokens") or meta.get("completion_tokens")
+            think_tok = meta.get("thinking_tokens") or meta.get("thoughts_token_count")
             return (
                 text,
                 int(in_tok) if in_tok is not None else None,
                 int(out_tok) if out_tok is not None else None,
+                int(think_tok) if think_tok is not None else None,
             )
-        return text, None, None
+        return text, None, None, None
     if isinstance(result, Mapping) and "text" in result:
         in_tok = result.get("input_tokens") or result.get("prompt_tokens")
         out_tok = result.get("output_tokens") or result.get("completion_tokens")
+        think_tok = result.get("thinking_tokens") or result.get("thoughts_token_count")
         return (
             str(result.get("text") or ""),
             int(in_tok) if in_tok is not None else None,
             int(out_tok) if out_tok is not None else None,
+            int(think_tok) if think_tok is not None else None,
         )
-    return str(result or ""), None, None
+    return str(result or ""), None, None, None
 
 
 def call_vlm_for_keypoint_draft(
@@ -280,10 +288,13 @@ def call_vlm_for_keypoint_draft(
 
     in_tokens: Optional[int] = None
     out_tokens: Optional[int] = None
+    thinking_tokens: Optional[int] = None
 
     if callable(vlm_callable):
         raw_res = vlm_callable(prompt, img_str, model_spec)
-        raw_text, in_tokens, out_tokens = _extract_usage_from_callable_result(raw_res)
+        raw_text, in_tokens, out_tokens, thinking_tokens = (
+            _extract_usage_from_callable_result(raw_res)
+        )
     else:
         cfg = dict(settings) if settings is not None else load_llm_settings()
         prov = (
@@ -301,14 +312,26 @@ def call_vlm_for_keypoint_draft(
             )
 
             ag_cfg = dict(cfg.get(prov, {}) or {})
+            eff_effort = model_spec.reasoning_effort or str(
+                ag_cfg.get("reasoning_effort") or ""
+            )
+            eff_timeout = float(timeout_s)
+            mod_low = f"{mod} {eff_effort}".lower()
+            if "xhigh" in mod_low or "max" in mod_low:
+                eff_timeout = max(eff_timeout, 900.0)
+            elif "high" in mod_low:
+                eff_timeout = max(eff_timeout, 480.0)
             env_res = run_antigravity_cli_prompt(
-                prompt=f"Analyze the attached image at `{img_str}`.\n\n{prompt}",
+                prompt=(
+                    f"You MUST first call read_file on `{img_str}` to visually inspect "
+                    "the image. Do NOT run shell commands or inspect any other files. "
+                    f"After viewing the image, reply with ONLY the requested JSON.\n\n{prompt}"
+                ),
                 model=mod,
-                reasoning_effort=model_spec.reasoning_effort
-                or str(ag_cfg.get("reasoning_effort") or ""),
+                reasoning_effort=eff_effort,
                 cli_path=str(ag_cfg.get("cli_path") or "agy"),
                 image_paths=[img_str],
-                timeout_seconds=float(timeout_s),
+                timeout_seconds=eff_timeout,
                 cancel_event=cancel_event,
                 allowed_read_roots=[str(Path(img_str).parent)],
             )
@@ -319,16 +342,20 @@ def call_vlm_for_keypoint_draft(
                     in_tokens = int(usage_meta["input_tokens"])
                 if usage_meta.get("output_tokens") is not None:
                     out_tokens = int(usage_meta["output_tokens"])
+                if usage_meta.get("thinking_tokens") is not None:
+                    thinking_tokens = int(usage_meta["thinking_tokens"])
         elif kind == "gemini":
-            raw_text, in_tokens, out_tokens = _call_gemini_structured_vision(
-                prompt=prompt,
-                image_path=img_str,
-                provider=prov,
-                model=mod,
-                settings=cfg,
-                reasoning_effort=model_spec.reasoning_effort,
-                timeout_s=float(timeout_s),
-                cancel_event=cancel_event,
+            raw_text, in_tokens, out_tokens, thinking_tokens = (
+                _call_gemini_structured_vision(
+                    prompt=prompt,
+                    image_path=img_str,
+                    provider=prov,
+                    model=mod,
+                    settings=cfg,
+                    reasoning_effort=model_spec.reasoning_effort,
+                    timeout_s=float(timeout_s),
+                    cancel_event=cancel_event,
+                )
             )
         elif kind == "openai_compat":
             raw_text, in_tokens, out_tokens = _call_openai_compat_structured_vision(
@@ -397,6 +424,7 @@ def call_vlm_for_keypoint_draft(
         model=model_spec.model,
         input_tokens=int(in_tokens),
         output_tokens=int(out_tokens),
+        thinking_tokens=int(thinking_tokens) if thinking_tokens is not None else None,
         estimated_cost_usd=cost,
         latency_s=latency,
         usage_source=usage_source,
@@ -414,7 +442,7 @@ def _call_gemini_structured_vision(
     reasoning_effort: str = "",
     timeout_s: float,
     cancel_event: Optional[threading.Event],
-) -> Tuple[str, Optional[int], Optional[int]]:
+) -> Tuple[str, Optional[int], Optional[int], Optional[int]]:
     from annolid.services.caption_service import (
         _load_image_bytes_and_mime,
         _resolve_provider_api_key,
@@ -447,7 +475,7 @@ def _call_gemini_structured_vision(
             stream=False,
             timeout_s=timeout_s,
         )
-        return text, None, None
+        return text, None, None, None
 
     try:
         client = genai.Client(
@@ -508,6 +536,7 @@ def _call_gemini_structured_vision(
         text,
         int(in_tok) if in_tok is not None else None,
         out_tok,
+        int(thought_tok) if thought_tok is not None else None,
     )
 
 

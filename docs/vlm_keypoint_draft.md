@@ -94,3 +94,17 @@ VLM-drafted points remain standard LabelMe `"point"` shapes compatible with Anno
 
 - **Transparent cost estimation:** Local Ollama runs report `pricing_source="local_free"`, built-in cloud rates report `"table"`, and unknown cloud models explicitly flag `has_unknown_pricing=true` so unpriced models are never mistaken for `$0.00`. Override rates anytime via `--price-input` / `--price-output` (USD per 1M tokens) or `~/.annolid/vlm_pricing.json` (e.g. `{"gemini:my-model": [1.5, 10.0]}`).
 - **Dual storage compatibility:** Batch drafting, reference auditing, and filtered export read both per-frame disk `.json` files and `AnnotationStore` (`*_annotations.ndjson`) records consistently, with per-frame `.json` taking precedence as manual overrides.
+
+## Empirically Validated Annolid Improvements (Caltech MARS + Antigravity Neon)
+
+Benchmarking Kawakita (2026) directly on Caltech MARS Top-View (`output/caltech_mars_top/mars_eval_400`, DOI `10.22002/D1.2011`) with Antigravity Gemini 4 Neon (`low` / `medium` / `high` / `xhigh`) surfaced four production improvements built directly into `annolid.services.vlm_keypoint_draft`:
+
+1. **Full-Bleed 2x CLAHE Cropping (`crop_upscale_factor=2`, `crop_enhance_clahe=True`):** Keeps cropped target regions strictly edge-to-edge (zero exterior border margins so native `0-1000` grounding stays aligned) while 55/45 luminance CLAHE improves low-contrast albino/bright-on-bright subjects.
+2. **Polarity-Guarded, Chirality-Audited Multi-Scale Fusion (`multiscale_fusion=True`, `fuse_multiscale_instance_drafts`, `check_dorsal_chirality`):** Runs global full-frame Pass 1 followed by 100% mask-free local self-cropping Pass 2, fusing coordinates with anatomical chirality and heading-polarity guards.
+3. **Zero-Cost Thinking-Token Uncertainty Side-Channel (`VLMCallUsage.thinking_tokens`, `compute_composite_uncertainty_scores`):** Tracks reasoning tokens emitted by Antigravity CLI and Gemini APIs and combines percentile-ranked thinking tokens, verbalized confidence, and multi-scale disagreement into `VLMKeypointPrediction.composite_uncertainty` to prioritize selective human review.
+4. **Antigravity CLI Reasoning Hardening:** Instructs headless `agy` runs to inspect images directly via `read_file` without extraneous tool calls and automatically floors request timeouts (`>= 480 s` for `high`, `>= 900 s` for `xhigh`/`max`) so deep spatial reasoning turns complete cleanly.
+
+Reproducible benchmark scripts:
+
+- `scripts/benchmark_vlm_keypoint_draft_mars.py` — stratified 4-regime Caltech MARS zero-shot effort scaling, multi-scale/visual-prompt ablations, and uncertainty calibration.
+- `scripts/benchmark_vlm_downstream_fastpose_mars.py` — leak-free `N=20` downstream Annolid FastPose-SuperMouse training comparing Human GT vs unedited Neon XHigh vs Annolid mask-free multi-scale vs 20% composite-uncertainty review across all 400 held-out mice.

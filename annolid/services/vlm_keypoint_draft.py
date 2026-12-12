@@ -37,6 +37,7 @@ from annolid.services.vlm_keypoint_draft_eval import (
     apply_multi_model_consensus,
     build_review_queue,
     calibrate_disagreement_cutoff,
+    compute_composite_uncertainty_scores,
     evaluate_vlm_draft_against_reference,
     export_keypoint_draft_dataset,
     mark_session_keypoint_verified,
@@ -179,8 +180,16 @@ def crop_image_for_bbox(
     out_path: str | Path,
     *,
     padding_ratio: float = DEFAULT_CROP_PADDING_RATIO,
+    upscale_factor: int = 1,
+    enhance_clahe: bool = False,
 ) -> Tuple[Path, Tuple[int, int, int, int]]:
-    """Crop ``image_path`` to padded ``bbox`` and return ``(crop_path, (x0, y0, x1, y1))``."""
+    """Crop ``image_path`` to padded full-bleed ``bbox`` and return ``(crop_path, (x0, y0, x1, y1))``.
+
+    Keeps the crop strictly full-bleed (zero exterior pixel margins) so native 0-1000
+    VLM grounding aligns 1:1 with the cropped image bounds. Optional ``upscale_factor``
+    (e.g. ``2``) and ``enhance_clahe=True`` improve fine anatomical contrast on small
+    or low-contrast subjects (e.g. albino mice on pale bedding).
+    """
     img_w, img_h = read_image_dimensions(image_path)
     x1, y1, x2, y2 = (float(v) for v in bbox)
     if x2 < x1:
@@ -201,13 +210,57 @@ def crop_image_for_bbox(
     if cy1 <= cy0:
         cy1 = min(img_h, cy0 + 1)
 
+    scale = max(1, int(upscale_factor))
     dst = Path(out_path)
     dst.parent.mkdir(parents=True, exist_ok=True)
+
+    # When CLAHE enhancement is requested, prefer OpenCV LAB luminance blending.
+    if enhance_clahe:
+        try:
+            import cv2  # type: ignore
+
+            arr = cv2.imread(str(image_path))
+            if arr is not None:
+                cropped_arr = arr[cy0:cy1, cx0:cx1]
+                if scale > 1:
+                    ch, cw = cropped_arr.shape[:2]
+                    cropped_arr = cv2.resize(
+                        cropped_arr,
+                        (cw * scale, ch * scale),
+                        interpolation=cv2.INTER_CUBIC,
+                    )
+                if cropped_arr.ndim == 3 and cropped_arr.shape[2] >= 3:
+                    lab = cv2.cvtColor(cropped_arr[:, :, :3], cv2.COLOR_BGR2LAB)
+                    l_ch, a_ch, b_ch = cv2.split(lab)
+                    l_eq = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8)).apply(
+                        l_ch
+                    )
+                    eq_bgr = cv2.cvtColor(
+                        cv2.merge([l_eq, a_ch, b_ch]), cv2.COLOR_LAB2BGR
+                    )
+                    cropped_arr = cv2.addWeighted(
+                        eq_bgr, 0.55, cropped_arr[:, :, :3], 0.45, 0
+                    )
+                if cv2.imwrite(str(dst), cropped_arr):
+                    return dst, (cx0, cy0, cx1, cy1)
+        except (ImportError, OSError, ValueError) as exc:
+            logger.debug(
+                "OpenCV CLAHE crop path unavailable for %s: %s", image_path, exc
+            )
+
     try:
         from PIL import Image  # type: ignore
 
         with Image.open(image_path) as img:
             cropped = img.crop((cx0, cy0, cx1, cy1))
+            if scale > 1:
+                resample = getattr(
+                    getattr(Image, "Resampling", Image), "BICUBIC", Image.BICUBIC
+                )
+                cropped = cropped.resize(
+                    (cropped.width * scale, cropped.height * scale),
+                    resample=resample,
+                )
             cropped.save(dst)
             return dst, (cx0, cy0, cx1, cy1)
     except ImportError:
@@ -220,6 +273,13 @@ def crop_image_for_bbox(
         if arr is None:
             raise ValueError(f"Failed reading image via cv2: {image_path}")
         cropped_arr = arr[cy0:cy1, cx0:cx1]
+        if scale > 1:
+            ch, cw = cropped_arr.shape[:2]
+            cropped_arr = cv2.resize(
+                cropped_arr,
+                (cw * scale, ch * scale),
+                interpolation=cv2.INTER_CUBIC,
+            )
         if not cv2.imwrite(str(dst), cropped_arr):
             raise RuntimeError(f"Failed writing cropped image: {dst}")
         return dst, (cx0, cy0, cx1, cy1)
@@ -227,6 +287,200 @@ def crop_image_for_bbox(
         raise RuntimeError(
             "Pillow or OpenCV is required for bounding-box cropping mode."
         ) from exc
+
+
+def check_dorsal_chirality(
+    predictions: Mapping[str, VLMKeypointPrediction],
+) -> Tuple[Optional[bool], Optional[bool]]:
+    """Audit anatomical left/right ear and hip chirality in a dorsal top-down view.
+
+    Uses the ``tail_base -> nose`` heading vector ``f = (fx, fy)`` in standard image
+    coordinates (x right, y down), where anatomical LEFT lies along ``(fy, -fx)``.
+    Returns ``(ear_ok, hip_ok)`` where ``None`` indicates insufficient keypoints.
+    """
+    nose = predictions.get("nose")
+    tail = predictions.get("tail_base")
+    if (
+        nose is None
+        or tail is None
+        or not nose.has_coords
+        or not tail.has_coords
+        or nose.x is None
+        or nose.y is None
+        or tail.x is None
+        or tail.y is None
+    ):
+        return None, None
+    fx = float(nose.x) - float(tail.x)
+    fy = float(nose.y) - float(tail.y)
+    if math.hypot(fx, fy) < 5.0:
+        return None, None
+    lx, ly = fy, -fx
+
+    def _pair_ok(left_name: str, right_name: str) -> Optional[bool]:
+        lp = predictions.get(left_name)
+        rp = predictions.get(right_name)
+        if (
+            lp is None
+            or rp is None
+            or not lp.has_coords
+            or not rp.has_coords
+            or lp.x is None
+            or lp.y is None
+            or rp.x is None
+            or rp.y is None
+        ):
+            return None
+        return (
+            (float(lp.x) - float(rp.x)) * lx + (float(lp.y) - float(rp.y)) * ly
+        ) > 0.0
+
+    return _pair_ok("left_ear", "right_ear"), _pair_ok("left_hip", "right_hip")
+
+
+def fuse_multiscale_instance_drafts(
+    global_preds: Mapping[str, VLMKeypointPrediction],
+    local_preds: Mapping[str, VLMKeypointPrediction],
+    *,
+    crop_diagonal: float,
+    global_weight: float = 0.45,
+    local_weight: float = 0.55,
+    disagreement_cutoff: float = DEFAULT_DISAGREEMENT_CUTOFF,
+    confidence_threshold: float = DEFAULT_CONFIDENCE_THRESHOLD,
+) -> Dict[str, VLMKeypointPrediction]:
+    """Polarity-guarded, chirality-audited fusion of global full-frame + local zoomed predictions.
+
+    When global and local views disagree in heading polarity (dot product < -0.3),
+    retains the global orientation (preventing cropped tail-loss polarity flips) while
+    lowering confidence and recording ``multiscale_disagreement`` for selective review.
+    """
+    diag = max(1.0, float(crop_diagonal))
+    pol_flip = False
+    g_nose, g_tail = global_preds.get("nose"), global_preds.get("tail_base")
+    l_nose, l_tail = local_preds.get("nose"), local_preds.get("tail_base")
+    if (
+        g_nose is not None
+        and g_tail is not None
+        and l_nose is not None
+        and l_tail is not None
+        and g_nose.has_coords
+        and g_tail.has_coords
+        and l_nose.has_coords
+        and l_tail.has_coords
+    ):
+        gvx = float(g_nose.x) - float(g_tail.x)  # type: ignore[arg-type]
+        gvy = float(g_nose.y) - float(g_tail.y)  # type: ignore[arg-type]
+        lvx = float(l_nose.x) - float(l_tail.x)  # type: ignore[arg-type]
+        lvy = float(l_nose.y) - float(l_tail.y)  # type: ignore[arg-type]
+        gn = math.hypot(gvx, gvy)
+        ln = math.hypot(lvx, lvy)
+        if gn >= 5.0 and ln >= 5.0:
+            cos_sim = (gvx * lvx + gvy * lvy) / (gn * ln)
+            pol_flip = cos_sim < -0.3
+
+    ear_g, hip_g = check_dorsal_chirality(global_preds)
+    ear_l, hip_l = check_dorsal_chirality(local_preds)
+
+    fused: Dict[str, VLMKeypointPrediction] = {}
+    all_names = list(dict.fromkeys([*global_preds.keys(), *local_preds.keys()]))
+    for kp_name in all_names:
+        gp = global_preds.get(kp_name)
+        lp = local_preds.get(kp_name)
+        use_g = gp is not None and gp.has_coords
+        use_l = lp is not None and lp.has_coords
+
+        ms_dis: Optional[float] = None
+        if (
+            use_g
+            and use_l
+            and gp is not None
+            and lp is not None
+            and gp.x is not None
+            and gp.y is not None
+            and lp.x is not None
+            and lp.y is not None
+        ):
+            ms_dis = (
+                math.hypot(float(gp.x) - float(lp.x), float(gp.y) - float(lp.y)) / diag
+            )
+
+        if pol_flip and use_g:
+            use_l = False
+        if (
+            kp_name in {"left_ear", "right_ear"}
+            and ear_g is not None
+            and ear_l is not None
+        ):
+            if ear_g and not ear_l:
+                use_l = False
+            elif ear_l and not ear_g:
+                use_g = False
+        if (
+            kp_name in {"left_hip", "right_hip"}
+            and hip_g is not None
+            and hip_l is not None
+        ):
+            if hip_g and not hip_l:
+                use_l = False
+            elif hip_l and not hip_g:
+                use_g = False
+
+        base_src = lp if (use_l and lp is not None) else gp
+        if base_src is None:
+            continue
+        reasons = list(base_src.review_reasons)
+        if use_g and use_l and gp is not None and lp is not None:
+            wg = max(0.05, float(global_weight)) * max(
+                0.15, float(gp.confidence if gp.confidence is not None else 0.5)
+            )
+            wl = max(0.05, float(local_weight)) * max(
+                0.15, float(lp.confidence if lp.confidence is not None else 0.5)
+            )
+            fx = (wg * float(gp.x) + wl * float(lp.x)) / (wg + wl)  # type: ignore[arg-type]
+            fy = (wg * float(gp.y) + wl * float(lp.y)) / (wg + wl)  # type: ignore[arg-type]
+            confs = [c for c in (gp.confidence, lp.confidence) if c is not None]
+            fconf = sum(confs) / float(len(confs)) if confs else None
+        else:
+            fx = base_src.x
+            fy = base_src.y
+            fconf = base_src.confidence
+            if pol_flip and fconf is not None:
+                fconf = min(float(fconf), 0.45)
+
+        if pol_flip and "multiscale_polarity_flip" not in reasons:
+            reasons.append("multiscale_polarity_flip")
+        if (
+            ms_dis is not None
+            and disagreement_cutoff > 0.0
+            and ms_dis > float(disagreement_cutoff)
+            and "multiscale_disagreement" not in reasons
+        ):
+            reasons.append("multiscale_disagreement")
+        if (
+            fconf is not None
+            and fconf < float(confidence_threshold)
+            and "low_confidence" not in reasons
+        ):
+            reasons.append("low_confidence")
+
+        fused[kp_name] = VLMKeypointPrediction(
+            name=kp_name,
+            x=fx,
+            y=fy,
+            confidence=fconf,
+            visibility=base_src.visibility,
+            status=base_src.status,
+            notes=base_src.notes,
+            needs_review=bool(reasons) and not base_src.manual_verified,
+            review_reasons=reasons,
+            manual_verified=base_src.manual_verified,
+            disagreement_norm=base_src.disagreement_norm,
+            multiscale_disagreement=ms_dis,
+            verifier_distances_norm=dict(base_src.verifier_distances_norm),
+            raw_x=base_src.raw_x,
+            raw_y=base_src.raw_y,
+        )
+    return fused
 
 
 def extract_target_bboxes_from_labelme_payload(
@@ -1152,6 +1406,8 @@ def draft_keypoints_for_image(
                     target.bbox,
                     crop_dst,
                     padding_ratio=config.crop_padding_ratio,
+                    upscale_factor=config.crop_upscale_factor,
+                    enhance_clahe=config.crop_enhance_clahe,
                 )
                 call_image_path = crop_path
                 call_w = max(1, cx1 - cx0)
@@ -1273,6 +1529,87 @@ def draft_keypoints_for_image(
                     if pred.has_coords and pred.x is not None and pred.y is not None:
                         pred.x = max(0.0, min(float(img_w - 1), float(pred.x) + ox))
                         pred.y = max(0.0, min(float(img_h - 1), float(pred.y) + oy))
+
+            # Optional Pass-2 mask-free local self-crop & polarity-guarded multi-scale fusion.
+            if config.multiscale_fusion and crop_bbox_used is None:
+                valid_xs = [
+                    float(p.x)
+                    for p in final_preds.values()
+                    if p.has_coords and p.x is not None
+                ]
+                valid_ys = [
+                    float(p.y)
+                    for p in final_preds.values()
+                    if p.has_coords and p.y is not None
+                ]
+                local_bbox = (
+                    target.bbox
+                    if target.bbox is not None
+                    else (
+                        (min(valid_xs), min(valid_ys), max(valid_xs), max(valid_ys))
+                        if len(valid_xs) >= 2
+                        else None
+                    )
+                )
+                if local_bbox is not None:
+                    ms_pad = max(0.35, float(config.crop_padding_ratio))
+                    ms_crop_dst = Path(tmp_dir) / f"ms_crop_{idx}.png"
+                    ms_crop_path, (mx0, my0, mx1, my1) = crop_image_for_bbox(
+                        img_path,
+                        local_bbox,
+                        ms_crop_dst,
+                        padding_ratio=ms_pad,
+                        upscale_factor=max(2, int(config.crop_upscale_factor)),
+                        enhance_clahe=True,
+                    )
+                    mw, mh = max(1, mx1 - mx0), max(1, my1 - my0)
+                    ms_prompt = build_keypoint_draft_prompt(
+                        keypoints=config.keypoints,
+                        image_width=mw,
+                        image_height=mh,
+                        coord_scale=primary_scale,
+                        occlusion_policy=config.occlusion_policy,
+                        request_confidence=config.request_confidence,
+                        target_animal=target,
+                        view_context=config.view_context,
+                        extra_instructions=config.extra_instructions,
+                        is_cropped=True,
+                    )
+                    ms_raw, ms_usage = call_vlm_for_keypoint_draft(
+                        prompt=ms_prompt,
+                        image_path=ms_crop_path,
+                        model_spec=config.primary_model,
+                        settings=settings,
+                        timeout_s=config.timeout_s,
+                        cancel_event=cancel_event,
+                        vlm_callable=vlm_callable,
+                        pricing_overrides=config.pricing_overrides,
+                        image_width=mw,
+                        image_height=mh,
+                    )
+                    usages_out.append(ms_usage)
+                    ms_local_preds, ms_warns = parse_vlm_keypoint_response(
+                        ms_raw,
+                        keypoints=config.keypoints,
+                        image_width=mw,
+                        image_height=mh,
+                        coord_scale=primary_scale,
+                        confidence_threshold=config.confidence_threshold,
+                        flag_occluded=config.flag_occluded,
+                    )
+                    parse_warnings.extend(f"[multiscale] {w}" for w in ms_warns)
+                    for lp in ms_local_preds.values():
+                        if lp.has_coords and lp.x is not None and lp.y is not None:
+                            lp.x = max(0.0, min(float(img_w - 1), float(lp.x) + mx0))
+                            lp.y = max(0.0, min(float(img_h - 1), float(lp.y) + my0))
+                    final_preds = fuse_multiscale_instance_drafts(
+                        final_preds,
+                        ms_local_preds,
+                        crop_diagonal=math.hypot(float(mw), float(mh)),
+                        disagreement_cutoff=config.disagreement_cutoff,
+                        confidence_threshold=config.confidence_threshold,
+                    )
+                    crop_bbox_used = (float(mx0), float(my0), float(mx1), float(my1))
 
             gid = target.group_id
             if gid is None and multi_animal:
@@ -1748,6 +2085,8 @@ __all__ = [
     "build_vlm_labelme_point_shape",
     "calibrate_disagreement_cutoff",
     "call_vlm_for_keypoint_draft",
+    "check_dorsal_chirality",
+    "compute_composite_uncertainty_scores",
     "compute_prompt_hash",
     "crop_image_for_bbox",
     "discover_draft_images",
@@ -1756,6 +2095,7 @@ __all__ = [
     "evaluate_vlm_draft_against_reference",
     "export_keypoint_draft_dataset",
     "extract_target_bboxes_from_labelme_payload",
+    "fuse_multiscale_instance_drafts",
     "is_shape_manually_verified",
     "is_shape_vlm_draft",
     "load_keypoint_definitions_from_schema",

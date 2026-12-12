@@ -181,6 +181,7 @@ class VLMCallUsage:
     model: str = ""
     input_tokens: int = 0
     output_tokens: int = 0
+    thinking_tokens: Optional[int] = None
     estimated_cost_usd: float = 0.0
     latency_s: float = 0.0
     usage_source: str = "estimated"  # "api" | "estimated"
@@ -189,7 +190,7 @@ class VLMCallUsage:
     )
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        payload: Dict[str, Any] = {
             "provider": self.provider,
             "model": self.model,
             "input_tokens": int(self.input_tokens),
@@ -199,14 +200,19 @@ class VLMCallUsage:
             "usage_source": self.usage_source,
             "pricing_source": self.pricing_source,
         }
+        if self.thinking_tokens is not None:
+            payload["thinking_tokens"] = int(self.thinking_tokens)
+        return payload
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "VLMCallUsage":
+        raw_think = data.get("thinking_tokens")
         return cls(
             provider=str(data.get("provider") or ""),
             model=str(data.get("model") or ""),
             input_tokens=int(data.get("input_tokens") or 0),
             output_tokens=int(data.get("output_tokens") or 0),
+            thinking_tokens=int(raw_think) if raw_think is not None else None,
             estimated_cost_usd=float(data.get("estimated_cost_usd") or 0.0),
             latency_s=float(data.get("latency_s") or 0.0),
             usage_source=str(data.get("usage_source") or "estimated"),
@@ -231,6 +237,8 @@ class VLMKeypointPrediction:
     review_reasons: List[str] = field(default_factory=list)
     manual_verified: bool = False
     disagreement_norm: Optional[float] = None
+    multiscale_disagreement: Optional[float] = None
+    composite_uncertainty: Optional[float] = None
     verifier_distances_norm: Dict[str, Optional[float]] = field(default_factory=dict)
     raw_x: Optional[float] = None
     raw_y: Optional[float] = None
@@ -269,6 +277,18 @@ class VLMKeypointPrediction:
             payload["notes"] = self.notes
         if self.disagreement_norm is not None and math.isfinite(self.disagreement_norm):
             payload["disagreement_norm"] = round(float(self.disagreement_norm), 6)
+        if self.multiscale_disagreement is not None and math.isfinite(
+            self.multiscale_disagreement
+        ):
+            payload["multiscale_disagreement"] = round(
+                float(self.multiscale_disagreement), 6
+            )
+        if self.composite_uncertainty is not None and math.isfinite(
+            self.composite_uncertainty
+        ):
+            payload["composite_uncertainty"] = round(
+                float(self.composite_uncertainty), 6
+            )
         if self.verifier_distances_norm:
             payload["verifier_distances_norm"] = {
                 str(k): (
@@ -284,6 +304,8 @@ class VLMKeypointPrediction:
         raw_y = data.get("y")
         raw_conf = data.get("confidence")
         raw_dis = data.get("disagreement_norm")
+        raw_ms_dis = data.get("multiscale_disagreement")
+        raw_comp_unc = data.get("composite_uncertainty")
         return cls(
             name=str(data.get("name") or "").strip(),
             x=float(raw_x) if raw_x is not None else None,
@@ -298,6 +320,12 @@ class VLMKeypointPrediction:
             ],
             manual_verified=bool(data.get("manual_verified", False)),
             disagreement_norm=float(raw_dis) if raw_dis is not None else None,
+            multiscale_disagreement=(
+                float(raw_ms_dis) if raw_ms_dis is not None else None
+            ),
+            composite_uncertainty=(
+                float(raw_comp_unc) if raw_comp_unc is not None else None
+            ),
             verifier_distances_norm={
                 str(k): (float(v) if v is not None else None)
                 for k, v in (data.get("verifier_distances_norm") or {}).items()
@@ -466,6 +494,9 @@ class KeypointDraftConfig:
     flag_occluded: bool = False
     crop_from_shapes: bool = False
     crop_padding_ratio: float = DEFAULT_CROP_PADDING_RATIO
+    crop_upscale_factor: int = 1
+    crop_enhance_clahe: bool = False
+    multiscale_fusion: bool = False
     preserve_manual_edits: bool = True
     redraft_flagged_only: bool = False
     prefix_labels_with_instance: bool = False
@@ -495,6 +526,9 @@ class KeypointDraftConfig:
             "flag_occluded": bool(self.flag_occluded),
             "crop_from_shapes": bool(self.crop_from_shapes),
             "crop_padding_ratio": float(self.crop_padding_ratio),
+            "crop_upscale_factor": max(1, int(self.crop_upscale_factor)),
+            "crop_enhance_clahe": bool(self.crop_enhance_clahe),
+            "multiscale_fusion": bool(self.multiscale_fusion),
             "preserve_manual_edits": bool(self.preserve_manual_edits),
             "redraft_flagged_only": bool(self.redraft_flagged_only),
             "prefix_labels_with_instance": bool(self.prefix_labels_with_instance),
@@ -542,6 +576,9 @@ class KeypointDraftConfig:
             crop_padding_ratio=float(
                 data.get("crop_padding_ratio", DEFAULT_CROP_PADDING_RATIO)
             ),
+            crop_upscale_factor=max(1, int(data.get("crop_upscale_factor", 1))),
+            crop_enhance_clahe=bool(data.get("crop_enhance_clahe", False)),
+            multiscale_fusion=bool(data.get("multiscale_fusion", False)),
             preserve_manual_edits=bool(data.get("preserve_manual_edits", True)),
             redraft_flagged_only=bool(data.get("redraft_flagged_only", False)),
             prefix_labels_with_instance=bool(
@@ -565,6 +602,7 @@ class DraftCostSummary:
     cost_per_1000_frames_usd: float
     mean_latency_s: float
     has_unknown_pricing: bool = False
+    total_thinking_tokens: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -572,6 +610,7 @@ class DraftCostSummary:
             "total_requests": int(self.total_requests),
             "total_input_tokens": int(self.total_input_tokens),
             "total_output_tokens": int(self.total_output_tokens),
+            "total_thinking_tokens": int(self.total_thinking_tokens),
             "total_cost_usd": round(float(self.total_cost_usd), 6),
             "cost_per_100_frames_usd": round(float(self.cost_per_100_frames_usd), 4),
             "cost_per_1000_frames_usd": round(float(self.cost_per_1000_frames_usd), 4),

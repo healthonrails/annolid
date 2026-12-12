@@ -1457,3 +1457,238 @@ def test_dialog_close_safely_cancels_active_worker(tmp_path: Path, monkeypatch) 
         dlg.studio._active_worker is None or not dlg.studio._active_worker.isRunning()
     )
     assert img0.exists()
+
+
+# ---------------------------------------------------------------------------
+# 13. Multi-scale fusion, chirality audit, thinking-token composite uncertainty,
+#     and Antigravity CLI xhigh timeout/prompt hardening
+# ---------------------------------------------------------------------------
+
+
+def test_multiscale_fusion_chirality_and_composite_uncertainty(tmp_path: Path) -> None:
+    from annolid.services.vlm_keypoint_draft import (
+        FrameKeypointDraft,
+        InstanceKeypointDraft,
+        VLMCallUsage,
+        VLMKeypointPrediction,
+        build_review_queue,
+        check_dorsal_chirality,
+        compute_composite_uncertainty_scores,
+        crop_image_for_bbox,
+        fuse_multiscale_instance_drafts,
+        read_image_dimensions,
+    )
+
+    # 1. Dorsal chirality check (facing up: tail_base=(100,150), nose=(100,50) -> left is smaller x)
+    good = {
+        "nose": VLMKeypointPrediction("nose", 100.0, 50.0, 0.9),
+        "tail_base": VLMKeypointPrediction("tail_base", 100.0, 150.0, 0.9),
+        "left_ear": VLMKeypointPrediction("left_ear", 85.0, 70.0, 0.9),
+        "right_ear": VLMKeypointPrediction("right_ear", 115.0, 70.0, 0.9),
+        "left_hip": VLMKeypointPrediction("left_hip", 80.0, 120.0, 0.9),
+        "right_hip": VLMKeypointPrediction("right_hip", 120.0, 120.0, 0.9),
+    }
+    assert check_dorsal_chirality(good) == (True, True)
+
+    swapped_ears = dict(good)
+    swapped_ears["left_ear"] = VLMKeypointPrediction("left_ear", 115.0, 70.0, 0.95)
+    swapped_ears["right_ear"] = VLMKeypointPrediction("right_ear", 85.0, 70.0, 0.95)
+    assert check_dorsal_chirality(swapped_ears) == (False, True)
+
+    # 2. Multi-scale fusion discards chirality-violating local ear swap while blending hips!
+    fused = fuse_multiscale_instance_drafts(good, swapped_ears, crop_diagonal=200.0)
+    assert fused["left_ear"].x == pytest.approx(85.0)
+    assert fused["right_ear"].x == pytest.approx(115.0)
+    assert fused["left_ear"].multiscale_disagreement == pytest.approx(30.0 / 200.0)
+
+    # 3. Polarity flip guard retains global heading & flags low confidence + review
+    flipped_local = {
+        "nose": VLMKeypointPrediction("nose", 100.0, 150.0, 0.9),
+        "tail_base": VLMKeypointPrediction("tail_base", 100.0, 50.0, 0.9),
+    }
+    fused_flip = fuse_multiscale_instance_drafts(
+        good, flipped_local, crop_diagonal=200.0
+    )
+    assert fused_flip["nose"].y == pytest.approx(50.0)
+    assert "multiscale_polarity_flip" in fused_flip["nose"].review_reasons
+    assert fused_flip["nose"].confidence is not None
+    assert fused_flip["nose"].confidence <= 0.45
+
+    # 4. Full-bleed 2x upscale + CLAHE crop preserves exact geometry
+    img = _write_minimal_png(tmp_path / "mouse.png", width=200, height=160)
+    crop_p, (x0, y0, x1, y1) = crop_image_for_bbox(
+        img,
+        (60.0, 40.0, 140.0, 120.0),
+        tmp_path / "crop2x.png",
+        padding_ratio=0.25,
+        upscale_factor=2,
+        enhance_clahe=True,
+    )
+    assert crop_p.is_file()
+    cw, ch = read_image_dimensions(crop_p)
+    assert cw == (x1 - x0) * 2
+    assert ch == (y1 - y0) * 2
+
+    # 5. Composite uncertainty ranks higher thinking_tokens frames higher for review
+    f_easy = FrameKeypointDraft(
+        frame_index=0,
+        image_path="0.png",
+        instances=[
+            InstanceKeypointDraft(
+                instance_label="black",
+                keypoints={
+                    "nose": VLMKeypointPrediction(
+                        "nose", 50.0, 50.0, 0.80, needs_review=True
+                    )
+                },
+            )
+        ],
+        usages=[
+            VLMCallUsage(
+                provider="antigravity_cli",
+                model="gemini-4-neon-xhigh",
+                thinking_tokens=15000,
+            )
+        ],
+    )
+    f_hard = FrameKeypointDraft(
+        frame_index=1,
+        image_path="1.png",
+        instances=[
+            InstanceKeypointDraft(
+                instance_label="white",
+                keypoints={
+                    "nose": VLMKeypointPrediction(
+                        "nose",
+                        50.0,
+                        50.0,
+                        0.80,
+                        needs_review=True,
+                        multiscale_disagreement=0.12,
+                    )
+                },
+            )
+        ],
+        usages=[
+            VLMCallUsage(
+                provider="antigravity_cli",
+                model="gemini-4-neon-xhigh",
+                thinking_tokens=95000,
+            )
+        ],
+    )
+    scores = compute_composite_uncertainty_scores([f_easy, f_hard])
+    assert scores[(1, "white", "nose")] > scores[(0, "black", "nose")]
+    q = build_review_queue([f_easy, f_hard], only_flagged=False)
+    assert q[0].frame_index == 1
+
+
+def test_multiscale_self_crop_end_to_end_and_antigravity_xhigh_hardening(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from annolid.services.vlm_keypoint_draft import (
+        call_vlm_for_keypoint_draft,
+        draft_keypoints_for_image,
+        summarize_draft_costs,
+    )
+
+    img = _write_minimal_png(tmp_path / "arena.png", width=200, height=100)
+    calls: list[dict] = []
+
+    def _two_pass_stub(prompt: str, image_path: str, _spec: VLMModelSpec):
+        is_crop = "cropped around the target animal" in prompt
+        calls.append({"is_crop": is_crop, "image_path": image_path})
+        if not is_crop:
+            return (
+                json.dumps(
+                    {
+                        "keypoints": {
+                            "nose": {
+                                "x": 500,
+                                "y": 400,
+                                "status": "visible",
+                                "confidence": 0.9,
+                            },
+                            "tail_base": {
+                                "x": 500,
+                                "y": 800,
+                                "status": "visible",
+                                "confidence": 0.9,
+                            },
+                        }
+                    }
+                ),
+                {"input_tokens": 1000, "output_tokens": 2000, "thinking_tokens": 1800},
+            )
+        return (
+            json.dumps(
+                {
+                    "keypoints": {
+                        "nose": {
+                            "x": 500,
+                            "y": 200,
+                            "status": "visible",
+                            "confidence": 0.95,
+                        },
+                        "tail_base": {
+                            "x": 500,
+                            "y": 800,
+                            "status": "visible",
+                            "confidence": 0.95,
+                        },
+                    }
+                }
+            ),
+            {"input_tokens": 1000, "output_tokens": 1500, "thinking_tokens": 1200},
+        )
+
+    cfg = KeypointDraftConfig(
+        keypoints=[KeypointDefinition("nose"), KeypointDefinition("tail_base")],
+        primary_model=VLMModelSpec(
+            provider="antigravity_cli", model="gemini-4-neon-xhigh"
+        ),
+        multiscale_fusion=True,
+    )
+    frame = draft_keypoints_for_image(img, cfg, vlm_callable=_two_pass_stub)
+    assert len(calls) == 2
+    assert calls[0]["is_crop"] is False
+    assert calls[1]["is_crop"] is True
+    assert frame.instances[0].keypoints["nose"].multiscale_disagreement is not None
+    cost = summarize_draft_costs([frame])
+    assert cost.total_thinking_tokens == 3000
+
+    # Verify antigravity_cli adapter floors timeout >= 900s for xhigh, instructs read_file,
+    # and records thinking_tokens.
+    captured: dict = {}
+
+    def _fake_agy(**kwargs):
+        captured.update(kwargs)
+        return {
+            "text": '{"keypoints": {"nose": {"x": 500, "y": 500, "status": "visible", "confidence": 0.9}}}',
+            "usage": {
+                "input_tokens": 5000,
+                "output_tokens": 41000,
+                "thinking_tokens": 40500,
+            },
+        }
+
+    import annolid.core.agent.providers.antigravity_cli_provider as agy_mod
+
+    monkeypatch.setattr(agy_mod, "run_antigravity_cli_prompt", _fake_agy)
+    _, usage = call_vlm_for_keypoint_draft(
+        prompt="Locate nose.",
+        image_path=img,
+        model_spec=VLMModelSpec(
+            provider="antigravity_cli",
+            model="gemini-4-neon-xhigh",
+            reasoning_effort="xhigh",
+        ),
+        settings={
+            "provider": "antigravity_cli",
+            "antigravity_cli": {"cli_path": "agy"},
+        },
+        timeout_s=120.0,
+    )
+    assert captured["timeout_seconds"] >= 900.0
+    assert "read_file" in captured["prompt"]
+    assert usage.thinking_tokens == 40500

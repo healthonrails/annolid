@@ -229,6 +229,109 @@ def calibrate_disagreement_cutoff(
 # ---------------------------------------------------------------------------
 
 
+def compute_composite_uncertainty_scores(
+    frames: Iterable[FrameKeypointDraft],
+    *,
+    confidence_weight: float = 0.40,
+    disagreement_weight: float = 0.30,
+    thinking_weight: float = 0.30,
+) -> Dict[Tuple[int, str, str], float]:
+    """Compute percentile-rank composite uncertainty combining confidence, disagreement, and thinking tokens.
+
+    Empirically validated on Caltech MARS with Antigravity Neon: combining the zero-cost
+    ``thinking_tokens`` side-channel with verbalized confidence and multi-scale/verifier
+    disagreement improves error-detection AUROC and 20%-review accuracy over any single signal.
+    Mutates each eligible ``VLMKeypointPrediction.composite_uncertainty`` in place and
+    returns ``{(frame_index, instance_label, keypoint_name): score}`` in ``[0, 1]``.
+    """
+    entries: List[
+        Tuple[Tuple[int, str, str], VLMKeypointPrediction, float, float, float]
+    ] = []
+    for frame in frames:
+        if frame.status != "completed":
+            continue
+        frame_thinks = [
+            float(u.thinking_tokens)
+            for u in frame.usages
+            if getattr(u, "thinking_tokens", None) is not None
+        ]
+        mean_think = (
+            sum(frame_thinks) / float(len(frame_thinks)) if frame_thinks else 0.0
+        )
+        for inst in frame.instances:
+            for kp_name, pred in inst.keypoints.items():
+                u_conf = (
+                    1.0 - float(pred.confidence)
+                    if pred.confidence is not None
+                    else (1.0 if not pred.has_coords else 0.5)
+                )
+                dis = (
+                    float(pred.disagreement_norm)
+                    if pred.disagreement_norm is not None
+                    else (
+                        float(pred.multiscale_disagreement)
+                        if pred.multiscale_disagreement is not None
+                        else 0.0
+                    )
+                )
+                entries.append(
+                    (
+                        (
+                            int(frame.frame_index),
+                            str(inst.instance_label),
+                            str(kp_name),
+                        ),
+                        pred,
+                        u_conf,
+                        dis,
+                        mean_think,
+                    )
+                )
+
+    if not entries:
+        return {}
+
+    def _rank01(values: Sequence[float]) -> List[float]:
+        n = len(values)
+        if n <= 1:
+            return [0.0] * n
+        order = sorted(range(n), key=lambda i: values[i])
+        ranks = [0.0] * n
+        i = 0
+        while i < n:
+            j = i
+            while j + 1 < n and values[order[j + 1]] == values[order[i]]:
+                j += 1
+            avg_rank = 0.5 * (i + j) / float(n - 1)
+            for k in range(i, j + 1):
+                ranks[order[k]] = avg_rank
+            i = j + 1
+        return ranks
+
+    has_dis = any(e[3] > 0.0 for e in entries)
+    has_think = any(e[4] > 0.0 for e in entries)
+    w_c = max(0.0, float(confidence_weight))
+    w_d = max(0.0, float(disagreement_weight)) if has_dis else 0.0
+    w_t = max(0.0, float(thinking_weight)) if has_think else 0.0
+    w_sum = w_c + w_d + w_t
+    if w_sum <= 0.0:
+        w_c, w_d, w_t, w_sum = 1.0, 0.0, 0.0, 1.0
+
+    r_c = _rank01([e[2] for e in entries])
+    r_d = _rank01([e[3] for e in entries]) if has_dis else [0.0] * len(entries)
+    r_t = _rank01([e[4] for e in entries]) if has_think else [0.0] * len(entries)
+
+    out: Dict[Tuple[int, str, str], float] = {}
+    for idx, (key, pred, _uc, _ud, _ut) in enumerate(entries):
+        score = round(
+            (w_c * r_c[idx] + w_d * r_d[idx] + w_t * r_t[idx]) / w_sum,
+            4,
+        )
+        pred.composite_uncertainty = score
+        out[key] = score
+    return out
+
+
 def build_review_queue(
     frames: Iterable[FrameKeypointDraft],
     *,
@@ -281,13 +384,23 @@ def build_review_queue(
                     if pred.confidence is not None
                     else (1.0 if not pred.has_coords else 0.5)
                 )
+                dis_norm = (
+                    pred.disagreement_norm
+                    if pred.disagreement_norm is not None
+                    else pred.multiscale_disagreement
+                )
                 dis_risk = (
-                    min(1.0, float(pred.disagreement_norm) / max(cut, 1e-4))
-                    if pred.disagreement_norm is not None and cut > 0.0
+                    min(1.0, float(dis_norm) / max(cut, 1e-4))
+                    if dis_norm is not None and cut > 0.0
+                    else 0.0
+                )
+                comp_bonus = (
+                    0.5 * float(pred.composite_uncertainty)
+                    if pred.composite_uncertainty is not None
                     else 0.0
                 )
                 missing_bonus = 0.5 if not pred.has_coords else 0.0
-                priority = conf_risk + dis_risk + missing_bonus
+                priority = conf_risk + dis_risk + comp_bonus + missing_bonus
                 if pred.manual_verified:
                     priority = -1.0
 
