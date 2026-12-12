@@ -1,0 +1,302 @@
+\begin{thebibliography}{36}
+\providecommand{\natexlab}[1]{#1}
+\providecommand{\url}[1]{\texttt{#1}}
+\expandafter\ifx\csname urlstyle\endcsname\relax
+  \providecommand{\doi}[1]{doi: #1}\else
+  \providecommand{\doi}{doi: \begingroup \urlstyle{rm}\Url}\fi
+
+\bibitem[Mathis et~al.(2018)Mathis, Mamidanna, Cury, Abe, Murthy, Mathis, and
+  Bethge]{mathis2018deeplabcut}
+Alexander Mathis, Pranav Mamidanna, Kevin~M. Cury, Taiga Abe, Venkatesh~N.
+  Murthy, Mackenzie~Weygandt Mathis, and Matthias Bethge.
+\newblock {DeepLabCut}: markerless pose estimation of user-defined body parts
+  with deep learning.
+\newblock \emph{Nature Neuroscience}, 21\penalty0 (9):\penalty0 1281--1289,
+  2018.
+
+\bibitem[Lauer et~al.(2022)Lauer, Zhou, Ye, Menegas, Schneider, Nath, Rahman,
+  Di~Santo, Soberanes, Feng, Murthy, Lauder, Dulac, Mathis, and
+  Mathis]{lauer2022multi}
+Jessy Lauer, Mu~Zhou, Shaokai Ye, William Menegas, Steffen Schneider, Tanmay
+  Nath, Mohammed~Mostafizur Rahman, Valentina Di~Santo, Daniel Soberanes,
+  Guoping Feng, Venkatesh~N. Murthy, George Lauder, Catherine Dulac,
+  Mackenzie~Weygandt Mathis, and Alexander Mathis.
+\newblock Multi-animal pose estimation, identification and tracking with
+  {DeepLabCut}.
+\newblock \emph{Nature Methods}, 19\penalty0 (4):\penalty0 496--504, 2022.
+
+\bibitem[Pereira et~al.(2022)Pereira, Tabris, Matsliah, Turner, Li,
+  Ravindranath, Papadoyannis, Normand, Deutsch, Wang, McKenzie-Smith, Mitelut,
+  Castro, D'Uva, Kislin, Sanes, Kocher, Wang, Falkner, Shaevitz, and
+  Murthy]{pereira2022sleap}
+Talmo~D. Pereira, Nathaniel Tabris, Arie Matsliah, David~M. Turner, Junyu Li,
+  Shruthi Ravindranath, Eleni~S. Papadoyannis, Edna Normand, David~S. Deutsch,
+  Z.~Yan Wang, Grace~C. McKenzie-Smith, Catalin~C. Mitelut, Marielisa~Diez
+  Castro, John D'Uva, Mikhail Kislin, Dan~H. Sanes, Sarah~D. Kocher, Samuel
+  S.-H. Wang, Annegret~L. Falkner, Joshua~W. Shaevitz, and Mala Murthy.
+\newblock {SLEAP}: A deep learning system for multi-animal pose tracking.
+\newblock \emph{Nature Methods}, 19\penalty0 (4):\penalty0 486--495, 2022.
+
+\bibitem[Segalin et~al.(2021)Segalin, Williams, Karigo, Hui, Zelikowsky, Sun,
+  Perona, Anderson, and Kennedy]{segalin2021mars}
+Cristina Segalin, Jalani Williams, Tomomi Karigo, May Hui, Moriel Zelikowsky,
+  Jennifer~J. Sun, Pietro Perona, David~J. Anderson, and Ann Kennedy.
+\newblock The {Mouse Action Recognition System (MARS)} software pipeline for
+  automated analysis of social behaviors in mice.
+\newblock \emph{eLife}, 10:\penalty0 e63720, 2021.
+
+\bibitem[Biderman et~al.(2024)Biderman, Whiteway, Hurwitz, Greenspan, Lee,
+  Vishnubhotla, Warren, Pedraja, No\-one, Schartner, Huntenburg, Khanal,
+  Meijer, Noel, Pan-Vazquez, Socha, Urai, {The International Brain Laboratory},
+  Cunningham, Sawtell, and Paninski]{biderman2024lightningpose}
+Dan Biderman, Matthew~R. Whiteway, Cole Hurwitz, Nicholas Greenspan, Robert~S.
+  Lee, Ankit Vishnubhotla, Richard Warren, Federico Pedraja, Dillon No\-one,
+  Michael~M. Schartner, Julia~M. Huntenburg, Anup Khanal, Guido~T. Meijer,
+  Jean-Paul Noel, Alejandro Pan-Vazquez, Karolina~Z. Socha, Anne~E. Urai, {The
+  International Brain Laboratory}, John~P. Cunningham, Nathaniel~B. Sawtell,
+  and Liam Paninski.
+\newblock {Lightning Pose}: improved animal pose estimation via semi-supervised
+  learning, {Bayesian} ensembling and cloud-native open-source tools.
+\newblock \emph{Nature Methods}, 21\penalty0 (7):\penalty0 1316--1328, 2024.
+
+\bibitem[Dunn et~al.(2021)Dunn, Marshall, Severson, Aldarondo, Hildebrand,
+  Chettih, Wang, Gellis, Carlson, Aronov, Freiwald, Wang, and
+  {\"O}lveczky]{dunn2021geometric}
+Timothy~W. Dunn, Jesse~D. Marshall, Kyle~S. Severson, Diego~E. Aldarondo, David
+  G.~C. Hildebrand, Selmaan~N. Chettih, William~L. Wang, Amanda~J. Gellis,
+  David~E. Carlson, Dmitriy Aronov, Winrich~A. Freiwald, Fan Wang, and Bence~P.
+  {\"O}lveczky.
+\newblock Geometric deep learning enables {3D} kinematic profiling across
+  species and environments.
+\newblock \emph{Nature Methods}, 18\penalty0 (5):\penalty0 564--573, 2021.
+
+\bibitem[Bola{\~n}os et~al.(2021)Bola{\~n}os, Xiao, Ford, LeDue, Gupta,
+  Doebeli, Hu, Rhodin, and Murphy]{bolanos2021three}
+Luis~A. Bola{\~n}os, Dongsheng Xiao, Nancy~L. Ford, Jeff~M. LeDue, Pankaj~K.
+  Gupta, Carlos Doebeli, Hao Hu, Helge Rhodin, and Timothy~H. Murphy.
+\newblock A three-dimensional virtual mouse generates synthetic training data
+  for behavioral analysis.
+\newblock \emph{Nature Methods}, 18\penalty0 (4):\penalty0 378--381, 2021.
+
+\bibitem[Ye et~al.(2024)Ye, Filippova, Lauer, Schneider, Vidal, Qiu, Mathis,
+  and Mathis]{ye2024superanimal}
+Shaokai Ye, Anastasiia Filippova, Jessy Lauer, Steffen Schneider, Maxime Vidal,
+  Tian Qiu, Alexander Mathis, and Mackenzie~Weygandt Mathis.
+\newblock {SuperAnimal} pretrained pose estimation models for behavioral
+  analysis.
+\newblock \emph{Nature Communications}, 15:\penalty0 5165, 2024.
+
+\bibitem[Hsu and Yttri(2021)]{hsu2021bsoid}
+Alexander~I. Hsu and Eric~A. Yttri.
+\newblock {B-SOiD}, an open-source unsupervised algorithm for identification
+  and fast prediction of behaviors.
+\newblock \emph{Nature Communications}, 12:\penalty0 5188, 2021.
+
+\bibitem[Tillmann et~al.(2024)Tillmann, Hsu, Schwarz, and
+  Yttri]{tillmann2024asoid}
+Jens~F. Tillmann, Alexander~I. Hsu, Martin~K. Schwarz, and Eric~A. Yttri.
+\newblock {A-SOiD}, an active-learning platform for expert-guided,
+  data-efficient discovery of behavior.
+\newblock \emph{Nature Methods}, 21\penalty0 (4):\penalty0 703--711, 2024.
+
+\bibitem[Luxem et~al.(2022)Luxem, Mocellin, Fuhrmann, K{\"u}rsch, Miller,
+  Palop, Remy, and Bauer]{luxem2022vame}
+Kevin Luxem, Petra Mocellin, Falko Fuhrmann, Johannes K{\"u}rsch, Stephanie~R.
+  Miller, Jorge~J. Palop, Stefan Remy, and Pavol Bauer.
+\newblock Identifying behavioral structure from deep variational embeddings of
+  animal motion.
+\newblock \emph{Communications Biology}, 5:\penalty0 1267, 2022.
+
+\bibitem[Miranda et~al.(2023)Miranda, Bordes, P{\"u}tz, Schmidt, and
+  M{\"u}ller-Myhsok]{miranda2023deepof}
+Lucas Miranda, Joeri Bordes, Benno P{\"u}tz, Mathias~V. Schmidt, and Bertram
+  M{\"u}ller-Myhsok.
+\newblock {DeepOF}: a {Python} package for supervised and unsupervised pattern
+  recognition in mice motion tracking data.
+\newblock \emph{Journal of Open Source Software}, 8\penalty0 (86):\penalty0
+  5394, 2023.
+
+\bibitem[Weinreb et~al.(2024)Weinreb, Pearl, Lin, Osman, Zhang, Annapragada,
+  Conlin, Hoffmann, Makowska, Gillis, Jay, Ye, Mathis, Mathis, Pereira,
+  Linderman, and Datta]{weinreb2024moseq}
+Caleb Weinreb, Jonah~E. Pearl, Sherry Lin, Mohammed Abdal~Monium Osman, Libby
+  Zhang, Sidharth Annapragada, Eli Conlin, Red Hoffmann, Sofia Makowska,
+  Winthrop~F. Gillis, Maya Jay, Shaokai Ye, Alexander Mathis,
+  Mackenzie~Weygandt Mathis, Talmo Pereira, Scott~W. Linderman, and
+  Sandeep~Robert Datta.
+\newblock {Keypoint-MoSeq}: parsing behavior by linking point tracking to pose
+  dynamics.
+\newblock \emph{Nature Methods}, 21\penalty0 (7):\penalty0 1329--1339, 2024.
+
+\bibitem[Goodwin et~al.(2024)Goodwin, Choong, Hwang, Pitts, Bloom, Islam,
+  Zhang, Szelenyi, Tong, Newman, Miczek, Wright, McLaughlin, Norville, Eshel,
+  Hristova, Mazziotti, Molina, and Golden]{goodwin2024simba}
+Nastacia~L. Goodwin, Jia~J. Choong, Sophia Hwang, Kayla Pitts, Liana Bloom,
+  Aasiya Islam, Yizhe~Y. Zhang, Eric~R. Szelenyi, Xiaoyu Tong, Emily~L. Newman,
+  Klaus Miczek, Hayden~R. Wright, Ryan~J. McLaughlin, Zayna~C. Norville, Peleg
+  Eshel, Maya Hristova, Claudia~M. Mazziotti, Gabriel~B. Molina, and Sam~A.
+  Golden.
+\newblock {Simple Behavioral Analysis (SimBA)} as a platform for explainable
+  machine learning in behavioral neuroscience.
+\newblock \emph{Nature Neuroscience}, 27:\penalty0 1411--1424, 2024.
+
+\bibitem[Ye et~al.(2023)Ye, Lauer, Zhou, Mathis, and Mathis]{ye2023amadeusgpt}
+Shaokai Ye, Jessy Lauer, Mu~Zhou, Alexander Mathis, and Mackenzie~Weygandt
+  Mathis.
+\newblock {AmadeusGPT}: a natural language interface for interactive animal
+  behavioral analysis.
+\newblock In \emph{Advances in Neural Information Processing Systems
+  (NeurIPS)}, 2023.
+
+\bibitem[Bohnslav et~al.(2021)Bohnslav, Wimalasena, Clausing, Dai, Yarmolinsky,
+  Cruz, Kashlan, Kaplan, Xu, Sloan, Woolf, and
+  Harvey]{bohnslav2021deepethogram}
+James~P. Bohnslav, Nivanthika~K. Wimalasena, Kelsey~J. Clausing, Yu~Y. Dai,
+  David~A. Yarmolinsky, Tom{\'a}s Cruz, Adam~D. Kashlan, M.~Eugenia Kaplan,
+  L.~B. Xu, Steven~A. Sloan, Clifford~J. Woolf, and Christopher~D. Harvey.
+\newblock {DeepEthogram}, a machine learning pipeline for supervised behavior
+  classification from raw pixels.
+\newblock \emph{eLife}, 10:\penalty0 e63377, 2021.
+
+\bibitem[Marks et~al.(2022)Marks, Jin, Sturman, von Ziegler, Kollmorgen,
+  von~der Behrens, Mante, Bohacek, and Yanik]{marks2022sipec}
+Markus Marks, Qiuhan Jin, Oliver Sturman, Lukas von Ziegler, Sepp Kollmorgen,
+  Wolfger von~der Behrens, Valerio Mante, Johannes Bohacek, and Mehmet~Fatih
+  Yanik.
+\newblock Deep-learning-based identification, tracking, pose estimation and
+  behaviour classification of interacting primates and mice in complex
+  environments.
+\newblock \emph{Nature Machine Intelligence}, 4\penalty0 (4):\penalty0
+  331--340, 2022.
+
+\bibitem[Kawakita(2026)]{kawakita2026keypoint}
+Genji Kawakita.
+\newblock Vision--language models as zero-shot annotators for animal pose
+  estimation.
+\newblock \emph{arXiv preprint arXiv:2612.13460}, 2026.
+
+\bibitem[Ke et~al.(2026)Ke, Li, Pradhan, Markowitz, and Wu]{ke2026behaviorvlm}
+J.~Ke, W.~Li, A.~Pradhan, J.~Markowitz, and A.~Wu.
+\newblock {BehaviorVLM}: Unified finetuning-free behavioral understanding with
+  vision-language reasoning.
+\newblock \emph{arXiv preprint arXiv:2603.12176}, 2026.
+
+\bibitem[Sturman et~al.(2020)Sturman, von Ziegler, Schl{\"a}ppi, Akyol,
+  Privitera, Slominski, Grimm, Thieren, Zerbi, Grewe, and
+  Bohacek]{sturman2020deep}
+Oliver Sturman, Lukas von Ziegler, Christa Schl{\"a}ppi, Furkan Akyol, Mattia
+  Privitera, Daria Slominski, Christina Grimm, Laetitia Thieren, Valerio Zerbi,
+  Benjamin Grewe, and Johannes Bohacek.
+\newblock Deep learning-based behavioral analysis reaches human accuracy and is
+  capable of outperforming commercial solutions.
+\newblock \emph{Neuropsychopharmacology}, 45\penalty0 (11):\penalty0
+  1942--1952, 2020.
+
+\bibitem[Sun et~al.(2021)Sun, Karigo, Chakraborty, Mohanty, Wild, Sun, Chen,
+  Anderson, Perona, Yue, and Kennedy]{sun2021calms21}
+Jennifer~J. Sun, Tomomi Karigo, Dipam Chakraborty, Sharada~P. Mohanty, Benjamin
+  Wild, Quan Sun, Chen Chen, David~J. Anderson, Pietro Perona, Yisong Yue, and
+  Ann Kennedy.
+\newblock The {Multi-Agent Behavior Dataset}: Mouse dyadic social interactions.
+\newblock In \emph{Advances in Neural Information Processing Systems (NeurIPS)
+  Datasets and Benchmarks Track}, 2021.
+
+\bibitem[Cover and Thomas(2006)]{cover2006information}
+Thomas~M. Cover and Joy~A. Thomas.
+\newblock \emph{Elements of Information Theory}.
+\newblock John Wiley \& Sons, 2nd edition, 2006.
+
+\bibitem[Xu et~al.(2020)Xu, Zhao, Song, Stewart, and Ermon]{xu2020vinfo}
+Yilun Xu, Shengjia Zhao, Jiaming Song, Russell Stewart, and Stefano Ermon.
+\newblock A theory of usable information under computational constraints.
+\newblock In \emph{International Conference on Learning Representations
+  (ICLR)}, 2020.
+
+\bibitem[{Annolid Research \& Engineering
+  Team}(2026{\natexlab{a}})]{annolid2026fastpose}
+{Annolid Research \& Engineering Team}.
+\newblock {Annolid FastPose}: Real-time {CPU} multi-animal keypoint estimation
+  with {SuperMouse} panoptic pretraining and {Cutie} mask identity anchoring.
+\newblock Technical report, Annolid Technical Report, 2026{\natexlab{a}}.
+\newblock \texttt{paper/annolid\_fastpose/}.
+
+\bibitem[{Annolid Research \& Engineering
+  Team}(2026{\natexlab{b}})]{annolid2026parts}
+{Annolid Research \& Engineering Team}.
+\newblock {Parts Before Points}: Chirality-free body-part regions for zero-shot
+  sim-to-real animal pose estimation ({Cutie-BodyPartSeg v2}).
+\newblock Technical report, Annolid Technical Report, 2026{\natexlab{b}}.
+\newblock \texttt{paper/parts\_before\_points/}.
+
+\bibitem[Madras et~al.(2018)Madras, Pitassi, and Zemel]{madras2018defer}
+David Madras, Toniann Pitassi, and Richard Zemel.
+\newblock Predict responsibly: improving fairness and accuracy by learning to
+  defer.
+\newblock In \emph{Advances in Neural Information Processing Systems
+  (NeurIPS)}, 2018.
+
+\bibitem[Mozannar and Sontag(2020)]{mozannar2020consistent}
+Hussein Mozannar and David Sontag.
+\newblock Consistent estimators for learning to defer to an expert.
+\newblock In \emph{International Conference on Machine Learning (ICML)}, 2020.
+
+\bibitem[Cheng et~al.(2024)Cheng, Oh, Price, Lee, and Schwing]{cheng2024cutie}
+Ho~Kei Cheng, Seoung~Wug Oh, Brian Price, Joon-Young Lee, and Alexander
+  Schwing.
+\newblock Putting the object back into video object segmentation.
+\newblock In \emph{Proceedings of the IEEE/CVF Conference on Computer Vision
+  and Pattern Recognition (CVPR)}, pages 3151--3161, 2024.
+
+\bibitem[Yang et~al.(2024--2026)Yang, Garcia, and Cleland]{yang2024annolid}
+Chen Yang, J.~C.~G. Garcia, and Thomas~A. Cleland.
+\newblock {Annolid}: An instance segmentation-based multiple animal tracking
+  and behavior analysis package.
+\newblock Open-source software, \url{https://github.com/healthonrails/annolid},
+  2024--2026.
+
+\bibitem[Kahneman(2011)]{kahneman2011thinking}
+Daniel Kahneman.
+\newblock \emph{Thinking, Fast and Slow}.
+\newblock Farrar, Straus and Giroux, New York, 2011.
+
+\bibitem[Pu et~al.(2025)Pu, Sajjadi, Garg, and
+  Kornblith]{pu2025thoughtterminator}
+X.~Pu, M.~S. Sajjadi, S.~Garg, and S.~Kornblith.
+\newblock {ThoughtTerminator}: Benchmarking, calibrating, and mitigating
+  overthinking in reasoning models.
+\newblock \emph{arXiv preprint arXiv:2504.13367}, 2025.
+
+\bibitem[Yoon et~al.(2025)Yoon, Kim, Lee, and Seo]{yoon2025reasoning}
+D.~Yoon, S.~Kim, S.~Lee, and M.~Seo.
+\newblock Reasoning models better express their confidence.
+\newblock In \emph{Advances in Neural Information Processing Systems
+  (NeurIPS)}, 2025.
+
+\bibitem[Vovk et~al.(2005)Vovk, Gammerman, and Shafer]{vovk2005algorithmic}
+Vladimir Vovk, Alex Gammerman, and Glenn Shafer.
+\newblock \emph{Algorithmic Learning in a Random World}.
+\newblock Springer, New York, 2005.
+
+\bibitem[Angelopoulos and Bates(2023)]{angelopoulos2023conformal}
+Anastasios~N. Angelopoulos and Stephen Bates.
+\newblock Conformal prediction: A gentle introduction.
+\newblock \emph{Foundations and Trends in Machine Learning}, 16\penalty0
+  (4):\penalty0 494--591, 2023.
+
+\bibitem[Ravi et~al.(2024)Ravi, Gabeur, Hu, Hu, Ryali, Ma, Khedr, R{\"a}dle,
+  Rolland, Gustafson, Mintun, Pan, Alwala, Carion, Wu, Girshick, Doll{\'a}r,
+  and Feichtenhofer]{ravi2024sam2}
+Nikhila Ravi, Valentin Gabeur, Yuan-Ting Hu, Ronghang Hu, Chaitanya Ryali,
+  Tengyu Ma, Haitham Khedr, Roman R{\"a}dle, Chloe Rolland, Laura Gustafson,
+  Eric Mintun, Junting Pan, Kalyan~Vasudev Alwala, Nicolas Carion, Chao-Yuan
+  Wu, Ross Girshick, Piotr Doll{\'a}r, and Christoph Feichtenhofer.
+\newblock {SAM 2}: Segment anything in images and videos.
+\newblock \emph{arXiv preprint arXiv:2408.00714}, 2024.
+
+\bibitem[Gibbs and Cand{\`e}s(2021)]{gibbs2021aci}
+Isaac Gibbs and Emmanuel Cand{\`e}s.
+\newblock Adaptive conformal inference under distribution shift.
+\newblock In \emph{Advances in Neural Information Processing Systems
+  (NeurIPS)}, 2021.
+
+\end{thebibliography}

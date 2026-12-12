@@ -27,7 +27,7 @@
 \usepackage[hypcap=false]{caption}
 \usepackage{fancyhdr}
 \usepackage{tcolorbox}
-\usepackage[colorlinks=true,linkcolor=annolidteal,citecolor=annolidteal,urlcolor=annolidteal]{hyperref}
+\usepackage[colorlinks=true,linkcolor=annolidteal,citecolor=annolidteal,urlcolor=annolidteal,pdftitle={Pose Is Not All You Need: Task-Adaptive Perception Routing and Conformal Distillation for Animal Behavior},pdfauthor={Chen Yang}]{hyperref}
 
 % --- Annolid Publication Color Palette ---
 \definecolor{annolidteal}{HTML}{007070}
@@ -68,8 +68,8 @@
 % --- Header & Footer ---
 \pagestyle{fancy}
 \fancyhf{}
-\fancyhead[L]{\sffamily\scriptsize\color{annolidmuted}Beyond Point-Clicking: When Should We Estimate Pose at All?}
-\fancyhead[R]{\sffamily\scriptsize\color{annolidmuted}Annolid Research Perspective \& Systems Study}
+\fancyhead[L]{\sffamily\scriptsize\color{annolidmuted}Pose Is Not All You Need: Perception Routing \& Conformal Distillation}
+\fancyhead[R]{\sffamily\scriptsize\color{annolidmuted}Annolid Research Study \& Open-Source Framework}
 \fancyfoot[C]{\sffamily\scriptsize\color{annolidmuted}\thepage}
 \renewcommand{\headrulewidth}{0.4pt}
 \renewcommand{\headrule}{\hbox to\headwidth{\color{annolidborder}\leaders\hrule height \headrulewidth\hfill}}
@@ -127,19 +127,19 @@
 \begin{document}
 
 % =========================================================================
-% Full-Width Title Banner + Concise ~200-Word Abstract
+% Full-Width Title Banner + Concise Nature-Style Abstract (~190 words, 0 citations)
 % =========================================================================
 \twocolumn[{
   \vspace{-12pt}
   {\noindent\color{annolidteal}\rule{\textwidth}{1.8pt}}\par\vspace{5pt}
-  {\noindent\sffamily\bfseries\LARGE\color{annolidslate} Beyond Point-Clicking: When Should We Estimate Pose at All?\\Task-Adaptive Representation Routing Across Keypoints, Body-Part Regions, and Multimodal Reasoning Agents for Animal Behavior\par}\vspace{5.5pt}
-  {\noindent\sffamily\normalsize\color{annolidslate} Annolid Research \& Engineering Team\par}\vspace{2pt}
-  {\noindent\sffamily\footnotesize\color{annolidmuted} System: Annolid Perception Router, VLM Keypoint Draft, Cutie-BodyPartSeg v2 \& FastPose (\code{annolid.services}, \code{annolid.core.agent}) \quad$\cdot$\quad December 2026\par}\vspace{7pt}
+  {\noindent\sffamily\bfseries\LARGE\color{annolidslate} Pose Is Not All You Need:\\[2pt]{\Large\color{annolidslate} Task-Adaptive Perception Routing and Conformal Distillation for Animal Behavior}\par}\vspace{5.5pt}
+  {\noindent\sffamily\normalsize\color{annolidslate} \textbf{Chen Yang}\par}\vspace{1.5pt}
+  {\noindent\sffamily\footnotesize\color{annolidmuted} Dept.\ of Psychology, Cornell University, Ithaca, NY 14853 \quad$\cdot$\quad \href{mailto:cy384@cornell.edu}{\texttt{cy384@cornell.edu}} \quad$\cdot$\quad December 2026\par}\vspace{7pt}
 
   \begin{tcolorbox}[abstractbox]
     \noindent{\sffamily\bfseries\small\color{annolidtealdark} ABSTRACT}\par\vspace{3pt}
     \small
-    Computational ethology often assumes a fixed two-stage workflow: project video into sparse 2D keypoints, then classify behavior from coordinates. Recent vision-language models (VLMs) automate keypoint clicking~\cite{kawakita2026keypoint}, raising a deeper question: \emph{when should we estimate pose at all, and when do sparse keypoints erase the biological signal?} We formulate a structured information-theoretic and $\mathcal{V}$-information framework—the canonical Q1--Q4 \textbf{Representation-Task Phase Diagram}—and implement it as an open-source \textbf{Dual-System Uncertainty-Gated Perception Router} in Annolid. Across three real neuroscience recordings (\code{OFT\_54} open-field ethograms, $400$-mouse \textbf{Caltech MARS}, and a $4{,}881$-frame \textbf{CalMS21} dyadic social session), we establish five findings. First, pose-blind coordinate representations fail on extrinsic scene context and cranial hardware: on \code{OFT\_54} ($N=32$ windows / $19$ bouts, leak-free bout-grouped CV), body kinematics ($50.0\%$) and RLE masks ($53.1\%$) collapse on supported-vs.-unsupported rearing ($0\%$--$16.7\%$), whereas zero-shot VLM reaches $65.6\%$--$68.8\%$ ($75.0\%$ rearing) and nested bout-CV Dual-System routing saves $50.0\%$ of calls ($62.1\%$ thinking tokens) at $71.9\%$ accuracy. On MARS ($N=32$ visually audited frames), oracle human $7$-keypoint pose sits at chance ($45.0\%$ balanced accuracy, permutation $p=0.964$) on cranial implant detection, whereas a supervised local ResNet-18 pixel probe reaches $74.6\%$ ($p=0.031$) and zero-shot VLM reaches $100.0\%$ ($96.9\%$ under borderline-frame sensitivity). Second, on $4{,}881$-frame \textbf{CalMS21}, unrescued single-frame pose (\code{FastPose}) suffers contact-concentrated identity swaps ($\epsilon_{\text{AG}}=0.451$) that attenuate resident-intruder initiator asymmetry $9.0\times$ ($+0.787 \to -0.087$, matching our exact binary-symmetric-channel theorem), whereas Cutie VOS plus a $3$-line $5\,\text{px}$ mask-touch rule restores $+0.818$ asymmetry, lifts $4{,}881$-frame huddle F1 to $77.7\%$, and achieves $100.0\%$ accuracy across all $21$ social windows at zero API cost—while our Recall-Gated Telemetry law cures sentinel dropout poisoning ($76.2\% \to 90.5\%$). Third, when kinematics are needed, zero-human-validation-leakage (\code{last.pt}) \code{FastPose-SuperMouse} models distilled from $20$ mask-free VLM frames recover $98.1\%$--$99.9\%$ of human-GT PCK across $400$ held-out mice at $\$44.80$ total—$>300\times$ cheaper than continuous online VLM routing on $100$-hour cohorts. Fourth, internal \code{thinking\_tokens} yields zero-cost error and contradiction detection ($0.79$--$0.91$ keypoint AUROC; $0.83$--$0.93$ mouse-level AUROC; $0.85$ contradiction AUROC). We close with four documented negative results and five enduring research questions.
+    Computational ethology routinely defaults to clicking keypoints, training a pose estimator, and classifying behavior from coordinates. As vision--language models (VLMs) automate both keypoint drafting and video reasoning, a foundational question emerges: \emph{when should we estimate pose at all, and when do sparse landmarks discard the biological signal?} We formalize a Data-Processing and $\mathcal{V}$-information framework—the Q1--Q4 \textbf{Representation-Task Phase Diagram}—implemented in Annolid via \textbf{Dual-System Routing}, \textbf{Offline Distillation}, and \textbf{Mondrian Conformal Calibration}. Across four public benchmarks ($44+$ animals, $>560{,}000$ frames: Sturman OFT, CalMS21, coat-identical maDLC Tri-Mouse, and MARS): (i) sparse keypoints suffer arena ($\Delta_{\text{arena}}$) and morphological ($\Delta_{\text{morph}}$) bottlenecks—cross-camera collapse ($69.7\%\to 63.4\%$), non-significant grooming bout correlation ($r=0.30$), and chance implant detection ($45.0\%$ vs.\ $100.0\%$ zero-shot VLM); (ii) real Cutie segmentation rescues $+35.1\,\text{pp}$ human-GT F1 on \code{mouse083} and achieves $100.0\%$ zero-reset identity accuracy on coat-identical Tri-Mouse (luminance Re-ID: $28.7\%$); (iii) distilling recall-gated VLM labels with $+20\%$ active review beats $100/100$ random draws ($p_{\text{MC}}<0.01$) and matches or exceeds $100\%$-human pose across four classifiers at $>170$--$300\times$ lower $100$-hour cost; and (iv) Mondrian calibration on \code{thinking\_tokens} guarantees $90.6\%$--$95.5\%$ coverage ($352$ windows) without logits while exposing five negative results.
   \end{tcolorbox}
   \vspace{6pt}
 }]
@@ -150,234 +150,315 @@
 % =========================================================================
 \section{Introduction: Beyond the Point-Clicking Dogma}
 
-Over the past decade, deep learning transformed behavioral neuroscience through markerless pose estimation. Toolkits including DeepLabCut~\cite{mathis2018deeplabcut,lauer2022multi}, SLEAP~\cite{pereira2022sleap}, MARS~\cite{segalin2021mars}, Lightning Pose~\cite{biderman2024lightningpose}, 3D geometric rigs~\cite{dunn2021geometric}, synthetic data pipelines~\cite{bolanos2021three}, and panoptic foundation models such as SuperAnimal~\cite{ye2024superanimal} enabled laboratories to convert high-speed behavioral video into trajectories of anatomical landmarks. Downstream behavior pipelines—from B-SOiD~\cite{hsu2021bsoid}, VAME~\cite{luxem2022vame}, and Keypoint-MoSeq~\cite{weinreb2024moseq} to SimBA~\cite{goodwin2024simba}—cemented a canonical two-stage default: \emph{click keypoints to train a pose estimator, then infer behavior from coordinates}.
+Over the past decade, markerless pose estimation transformed behavioral neuroscience. Frameworks including DeepLabCut~\cite{mathis2018deeplabcut,lauer2022multi}, SLEAP~\cite{pereira2022sleap}, MARS~\cite{segalin2021mars}, Lightning Pose~\cite{biderman2024lightningpose}, 3D geometric rigs~\cite{dunn2021geometric}, synthetic data pipelines~\cite{bolanos2021three}, and panoptic foundation models such as SuperAnimal~\cite{ye2024superanimal} enabled laboratories to convert high-speed behavioral video into trajectories of anatomical landmarks. Downstream behavior pipelines—spanning B-SOiD~\cite{hsu2021bsoid}, A-SOiD~\cite{tillmann2024asoid}, VAME~\cite{luxem2022vame}, DeepOF~\cite{miranda2023deepof}, Keypoint-MoSeq~\cite{weinreb2024moseq}, SimBA~\cite{goodwin2024simba}, and natural-language kinematic interfaces such as AmadeusGPT~\cite{ye2023amadeusgpt}—cemented a canonical two-stage default: \emph{click keypoints to train a pose estimator, then infer behavior from coordinates}.
 
-A parallel pixel-based lineage—most notably DeepEthogram~\cite{bohnslav2021deepethogram} and SIPEC~\cite{marks2022sipec}—demonstrated that convolutional and spatio-temporal networks can classify behaviors directly from raw pixels without keypoints, yet still require hundreds to thousands of assay-specific human behavior annotations per laboratory setup. Recently, Kawakita~\cite{kawakita2026keypoint} demonstrated that frontier vision-language models (VLMs) can draft zero-shot animal keypoints directly from natural-language anatomy descriptions, promising to automate manual point-clicking itself.
+A parallel pixel-based lineage—most notably DeepEthogram~\cite{bohnslav2021deepethogram} and SIPEC~\cite{marks2022sipec}—demonstrated that spatio-temporal networks can classify behaviors directly from pixels without keypoints, yet still require hundreds to thousands of assay-specific human behavior annotations per laboratory setup. In 2026, two frontier multimodal milestones reshaped both tracks: Kawakita~\cite{kawakita2026keypoint} evaluated $13$ vision--language models (VLMs) with self-reported confidence as zero-shot animal keypoint drafters, while BehaviorVLM~\cite{ke2026behaviorvlm} paired pose-based deep embedded clustering with cluster-level VLM captioning and LLM semantic merging for finetuning-free behavioral understanding.
 
-Automating point-clicking, however, exposes a deeper and more enduring methodological question: \textbf{should we estimate pose at all—and when does a compact local mask, a pixel classifier, or a multimodal agent dominate?}
+Yet automating point-clicking or invoking cloud VLMs immediately exposes a deeper, enduring question: \textbf{when should we estimate pose at all—and how should laboratories combine sparse keypoints, dense body-part masks, local pixel classifiers, and multimodal reasoning agents across real multi-hour neuroscience cohorts?}
 
-Consider three routine neuroscience assays:
+Consider three ubiquitous laboratory assays:
 \begin{enumerate}
-  \item \textbf{Context-defined behaviors:} Separating \emph{supported rearing} (forepaws braced against an arena wall) from \emph{unsupported rearing} (upright in open space, a classic anxiety-linked phenotype) depends on the physical relation between animal and arena boundary—information absent from egocentric body coordinates alone.
-  \item \textbf{Experimental apparatus and state auditing:} Verifying whether a subject wears a cranial neural headstage, optical tether, or miniscope requires inspecting pixels outside any canonical anatomical skeleton.
-  \item \textbf{Tightly occluded multi-animal huddles:} During close mounting or huddling, single-frame detectors frequently drop one mouse or swap identities across frames. Even an accurate per-frame keypoint estimator can quietly erase directional social initiator effects.
+  \item \textbf{Context- and morphology-defined behaviors:} Separating \emph{supported rearing} (forepaws braced against an arena wall) from \emph{unsupported rearing} (upright in open space, a canonical anxiety phenotype~\cite{sturman2020deep}) depends on animal--wall geometry absent from egocentric skeletons, while fine forepaw-to-face \emph{grooming} is heavily occluded in 2D overhead skeletons.
+  \item \textbf{Experimental apparatus and hardware auditing:} Detecting whether a subject carries a cranial electrophysiology headstage, optical fiber tether, or miniscope requires inspecting pixels completely outside any anatomical skeleton.
+  \item \textbf{Coat-identical multi-animal interactions:} During aggressive wrestling, mounting, or close huddling among identical wild-type littermates~\cite{lauer2022multi,sun2021calms21}, single-frame detectors drop occluded animals or swap identities, quietly erasing directional initiator biology—while simple coat-luminance heuristics fail whenever animals share dark fur.
 \end{enumerate}
 
-\subsection{Information-Theoretic \& \texorpdfstring{$\mathcal{V}$}{V}-Information Framework}
-Let $\mathbf{V}$ denote a behavioral video window, $B$ a target biological variable, $\mathbf{P}^{\star}$ the true noise-free $K$-keypoint trajectory, and $\hat{\mathbf{P}} = f_{\text{pose}}(\mathbf{V})$ its estimated projection. By Shannon's \textbf{Data Processing Inequality (DPI)}~\cite{cover2006information}, any pose pipeline satisfies $I(B;\,\hat{\mathbf{P}}) \le I(B;\,\mathbf{P}^{\star}) \le I(B;\,\mathbf{V})$, which decomposes cleanly into three actionable error terms:
+\subsection{Information-Theoretic \& \texorpdfstring{$\mathcal{V}$}{V}-Information Foundation}
+Let $\mathbf{V}$ denote a behavioral video window, $B$ a target biological variable, $\mathbf{P}^{\star} = g^{\star}(\mathbf{V})$ the noise-free $K$-keypoint projection of the pixels (so $H(\mathbf{P}^{\star}\mid \mathbf{V})=0$), and $\hat{\mathbf{P}} = f_{\text{pose}}(\mathbf{V})$ its estimated trajectory. Let $\mathbf{V} = (\mathbf{P}^{\star}, \mathbf{A}, \mathbf{M}, \mathbf{O})$ partition the residual visual content outside $\mathbf{P}^{\star}$ into arena/apparatus context $\mathbf{A}$, non-skeletal morphology $\mathbf{M}$, and dense occlusion/contact topology $\mathbf{O}$. By Shannon's \textbf{Data Processing Inequality (DPI)} and the \textbf{exact conditional chain rule}~\cite{cover2006information}, any pose pipeline satisfies $I(B;\,\hat{\mathbf{P}}) \le I(B;\,\mathbf{P}^{\star}) \le I(B;\,\mathbf{V})$, decomposing cleanly without overlap into:
 \begin{equation}
-  I(B;\mathbf{V}) - I(B;\hat{\mathbf{P}})
-  = \underbrace{I(B;\mathbf{V} \mid \mathbf{P}^{\star})}_{\Delta_{\text{ctx}} + \Delta_{\text{occ}}}
-  + \underbrace{\big[I(B;\mathbf{P}^{\star}) - I(B;\hat{\mathbf{P}})\big]}_{\Delta_{\text{est}}\text{ (ID swaps \& dropouts)}}.
+  \begin{aligned}
+    &I(B;\mathbf{V}) - I(B;\hat{\mathbf{P}}) \\
+    &\;\;= \underbrace{I(B;\mathbf{A}\mid \mathbf{P}^{\star})}_{\Delta_{\text{arena}}}
+         + \underbrace{I(B;\mathbf{M}\mid \mathbf{P}^{\star},\mathbf{A})}_{\Delta_{\text{morph}}} \\
+    &\;\;\quad + \underbrace{I(B;\mathbf{O}\mid \mathbf{P}^{\star},\mathbf{A},\mathbf{M})}_{\Delta_{\text{occ}}}
+         + \underbrace{\big[I(B;\mathbf{P}^{\star}) - I(B;\hat{\mathbf{P}})\big]}_{\Delta_{\text{est}}}.
+  \end{aligned}
   \label{eq:dpi_decomp}
 \end{equation}
-Here $\Delta_{\text{ctx}}$ captures extrinsic scene and apparatus cues discarded even by \emph{oracle} keypoints (Experiment~1), $\Delta_{\text{occ}}$ captures dense body-contact topology lost when occluded animals reduce to points, and $\Delta_{\text{est}}$ captures estimation noise, identity switches, and missing-animal dropouts (Experiment~2).
+Here $\Delta_{\text{arena}}$ is removable only by manually clicking arena corners or apparatus landmarks per camera rig, $\Delta_{\text{morph}}$ captures fine paw/headstage/3D elevation cues absent even from fully calibrated $K$-point skeletons, $\Delta_{\text{occ}}$ reflects dense contact topology, and $\Delta_{\text{est}}$ captures tracking errors (identity swaps and detector dropouts).
 
-Crucially, however, direct multimodal VLM ingestion obeys a \textbf{symmetric Temporal-Sampling DPI}: compressing a $30\,\text{Hz}$ video window $\mathbf{V}_w$ into a $3\times 3$ chronological frame grid $\mathbf{G}_w = g_{3\times 3}(\mathbf{V}_w)$ obeys
+Conversely, direct multimodal VLM ingestion obeys a \textbf{symmetric Spatio-Temporal Sampling DPI}: compressing a $25$--$30\,\text{Hz}$ full-frame video window $\mathbf{V}_w$ into a downscaled $3\times 3$ contact sheet $\mathbf{G}_w = g_{3\times 3}(\mathbf{V}_w)$ obeys
 \begin{equation}
   I(B;\,\mathbf{G}_w) \;\le\; I(B;\,\mathbf{V}_w),
   \label{eq:grid_dpi}
 \end{equation}
-discarding high-frequency kinematic velocity ($\Delta t \approx 125\,\text{ms}$ per tile) and incurring severe inference cost ($\sim 15$--$55\,\text{s}$ per high-effort call).
+discarding both sub-$100\,\text{ms}$ velocity bursts and small-subject spatial resolution unless paired with pose-free dyad zooming or calibrated kinematic telemetry.
 
-Why, then, do zero-shot VLMs outperform small supervised pixel classifiers when $N$ is small (Experiment~1A), yet lose on throughput and cost on $100$-hour cohorts? Under Xu et al.'s \textbf{Predictive $\mathcal{V}$-Information}~\cite{xu2020vinfo}, usable information depends on the model family $\mathcal{V}$ and available sample size $N$:
+Crucially, Shannon mutual information assumes unbounded computation and infinite samples. Under Xu et al.'s \textbf{Predictive $\mathcal{V}$-Information}~\cite{xu2020vinfo}, usable information depends jointly on the predictive family $\mathcal{V}$ and human label budget $N$:
 \begin{equation}
-  I_{\mathcal{V}}(X \to B) = H_{\mathcal{V}}(B) - H_{\mathcal{V}}(B \mid X).
+  I_{\mathcal{V}}(X \to B) = H_{\mathcal{V}}(B) - H_{\mathcal{V}}(B \mid X),
   \label{eq:vinfo}
 \end{equation}
-With $N=24$ training windows, a frozen local ResNet-18 probe lacks the sample complexity to learn wall-contact semantics ($I_{\mathcal{V}_{\text{local}, N=24}}(\mathbf{G}_w \to B)$ is low), whereas a frontier VLM brings vast pretrained world knowledge ($I_{\mathcal{V}_{\text{VLM}}, N=0}(\mathbf{G}_w \to B)$ is high). Conversely, once a VLM acts as a \textbf{zero-shot teacher} to label $20$--$40$ frames or short audit windows, distilling those labels into a fast local student (\code{FastPose}, \code{Cutie-BPS v2}, or a lightweight temporal classifier) recovers high $\mathcal{V}$-information at $23$--$54\,\text{FPS}$ and zero marginal API cost—connecting behavioral perception directly to Learning-to-Defer and Expected Value of Information~\cite{madras2018defer,mozannar2020consistent}.
+which \textbf{explicitly violates DPI}: structured preprocessing $X = \phi(\mathbf{V})$ can \emph{increase} finite-sample $\mathcal{V}$-information ($I_{\mathcal{V}}(\phi(\mathbf{V}) \to B) > I_{\mathcal{V}}(\mathbf{V} \to B)$)! This explains two seemingly opposite empirical observations in our study: (a) at $N=0$ human behavior clicks, pretrained VLMs carry huge visual $\mathcal{V}$-information ($I_{\mathcal{V}_{\text{VLM}}, N=0}(\mathbf{G}_w \to B) \gg 0$); yet (b) when training a lightweight local student from only $N=128$ windows on CalMS21, compact $88$-d dyadic pose features generalize far better ($0.781$--$0.825$ Macro-F1) than $2{,}055$-d frozen ResNet-18 pixel features ($0.574$), which overfit cage-bedding texture. Distilling an \textbf{offline zero-shot (or conformally audited) VLM teacher} into a fast local student (\code{FastPose}~\cite{annolid2026fastpose}, \code{Cutie-BPS v2}~\cite{annolid2026parts}, or a lightweight kinematic/CNN ethogram head) transfers frontier $\mathcal{V}$-information into a low-cost local model—bridging Learning-to-Defer~\cite{madras2018defer,mozannar2020consistent} and active ethology~\cite{tillmann2024asoid}.
 
-\begin{tcolorbox}[insightbox={Core Thesis: Task-Adaptive Routing \& Teacher-Student Distillation}]
+\begin{tcolorbox}[insightbox={Core Thesis: Task-Adaptive Routing \& Mondrian Conformal Distillation}]
   \small
-  No single representation dominates computational ethology. Laboratories should match representation to task along two axes: (1) use \textbf{fast local System-1 perception} (Cutie VOS masks, mask-touch contact, chirality-free body parts, and VLM-bootstrapped FastPose) whenever intrinsic kinematics or dense body silhouettes suffice; (2) escalate uncertain, context-dependent, or dropout-flagged windows to a \textbf{System-2 VLM agent} on short pilot/audit runs ($<30\,\text{min}$); and (3) \textbf{distill System-2 into local students} for multi-hour cohorts—cutting $100$-hour API cost by $>300\times$ while monitoring VLM reliability at zero extra cost via \code{thinking\_tokens}.
+  No single perception paradigm dominates computational ethology. Laboratories should: (1) deploy \textbf{fast local System-1 perception} (\code{Cutie} VOS masks~\cite{cheng2024cutie}, mask-touch contact, chirality-free body parts, VLM-bootstrapped \code{FastPose}~\cite{annolid2026fastpose}) whenever intrinsic kinematics or coat-identical silhouettes suffice; (2) escalate context-rich or ambiguous windows to \textbf{System-2 VLMs} on short pilots ($\le 15$--$30\,\text{min}$), protected by \textbf{Recall-Gated Telemetry} and \textbf{Assay-Stratified Mondrian Split Conformal Calibration} on internal \code{thinking\_tokens}; and (3) \textbf{distill System-2 into local students} (optionally reviewing only the top $20\%$ highest-uncertainty windows) for multi-hour cohorts—cutting $100$-hour API cost by $>170$--$300\times$ while matching or exceeding $100\%$-human-supervised local pose baselines.
 \end{tcolorbox}
 
 % =========================================================================
-% Section 2: Phase Diagram, Architecture & Methods
+% Section 2: Phase Diagram, Related Frontier Systems & Methods
 % =========================================================================
-\section{Phase Diagram, Architecture \& Methods}
+\section{Phase Diagram, Positioning \& Methods}
 
 \begin{figure*}[t]
   \centering
   \includegraphics[width=\textwidth]{fig1_phase_diagram_and_architecture.pdf}
-  \caption{\textbf{Canonical Q1--Q4 Representation-Task Phase Diagram and Annolid Dual-System Architecture.} \textbf{(a)} Behavioral perception tasks organize along \emph{occlusion, multi-animal contact, and cohort scale} (horizontal) versus \emph{extrinsic visual context and apparatus complexity} (vertical), yielding four canonical quadrants (Q1--Q4) synchronized verbatim across paper, Table~\ref{tab:paradigms}, and \code{annolid/services/perception\_router.py}. \textbf{(b)} Annolid's Dual-System Uncertainty-Gated Cascade runs fast local System-1 perception ($23$--$54\,\text{FPS}$ CPU) and escalates only uncertain, foreshortened, close-contact, dropout ($r_{\text{drop}}>0.05$), or context-sensitive windows to System-2 with \textbf{Recall-Gated Telemetry} (suppressing distances when recall $<95\%$), audited via \code{thinking\_tokens} and distilled into local students for cohorts $\ge 30\,\text{min}$.}
+  \caption{\textbf{Canonical Q1--Q4 Representation-Task Phase Diagram and Annolid Dual-System Conformal Distillation Architecture.} \textbf{(a)} Behavioral perception tasks organize along \emph{occlusion, multi-animal contact, and cohort scale} (horizontal) versus \emph{extrinsic visual context and apparatus complexity} (vertical), mapping all four public benchmarks into Q1--Q4 synchronized verbatim with Table~\ref{tab:paradigms} and \code{annolid/services/perception\_router.py}. \textbf{(b)} Annolid pairs fast local System-1 perception (\code{FastPose} ONNX $23$--$54\,\text{FPS}$ CPU; \code{Cutie} VOS $1.5$--$1.7\,\text{FPS}$ CPU or GPU/MPS accelerated) with an uncertainty/dropout gate (Eq.~\eqref{eq:gate}), Recall-Gated System-2 VLM reasoning, zero-cost Mondrian conformal auditing via \code{thinking\_tokens}, and offline teacher--student distillation for cohorts $\ge 30\,\text{min}$ ($1{,}800$ windows).}
   \label{fig:phase_arch}
 \end{figure*}
 
-Figure~\ref{fig:phase_arch}a and Table~\ref{tab:paradigms} define the canonical four-quadrant taxonomy implemented in \code{recommend\_perception\_representation} inside \code{annolid/services/perception\_router.py} and exposed to Annolid agents via \code{PerceptionRouterTool}~\cite{yang2024annolid}. Unlike naive rule trees, the router explicitly accounts for recording duration and window count, automatically setting \code{distillation\_recommended=True} whenever a cohort exceeds $1{,}800$ windows ($\ge 30\,\text{min}$ at $1\,\text{s}$ resolution).
+Figure~\ref{fig:phase_arch}a and Table~\ref{tab:paradigms} define the canonical Q1--Q4 taxonomy implemented in \code{annolid/services/perception\_router.py} (including multi-animal \code{coat\_identical} VOS routing) and exposed via \code{PerceptionRouterTool}~\cite{yang2024annolid}. Table~\ref{tab:positioning} situates Annolid directly against 2021--2026 frontier systems—including pose toolkits~\cite{ye2024superanimal,biderman2024lightningpose}, pixel ethogram models~\cite{bohnslav2021deepethogram,marks2022sipec}, active pose learners~\cite{tillmann2024asoid}, natural-language pose agents~\cite{ye2023amadeusgpt}, zero-shot VLM keypoint drafters~\cite{kawakita2026keypoint}, and cluster-captioned behavioral VLMs~\cite{ke2026behaviorvlm}. Unlike point-only or online-VLM-only frameworks, Annolid unifies representation routing, coat-identical VOS identity anchoring~\cite{cheng2024cutie}, offline teacher--student distillation, and distribution-free Mondrian conformal error guarantees under one open-source codebase.
 
 \begin{table*}[t]
   \centering
-  \caption{\textbf{Canonical Q1--Q4 Behavioral Perception Paradigms Unified in Annolid.} Quadrant numbering matches Figure~\ref{fig:phase_arch}a and \code{annolid/services/perception\_router.py} verbatim. Throughput distinguishes local System-1 FPS from effective sequential FPS under online VLM calls.}
+  \caption{\textbf{Canonical Q1--Q4 Behavioral Perception Paradigms Unified in Annolid.} Quadrant numbering, dense-VLM horizon ($\le 15\,\text{min} = 900\text{w}$), and distillation threshold ($\ge 30\,\text{min} = 1{,}800\text{w}$) match Figure~\ref{fig:phase_arch}a and \code{annolid/services/perception\_router.py} verbatim.}
   \label{tab:paradigms}
   \footnotesize
-  \renewcommand{\arraystretch}{1.12}
-  \setlength{\tabcolsep}{4pt}
-  \begin{tabularx}{\textwidth}{>{\bfseries\raggedright\arraybackslash}p{1.26in} >{\raggedright\arraybackslash}p{1.02in} >{\raggedright\arraybackslash}p{0.78in} >{\raggedright\arraybackslash}p{0.78in} >{\raggedright\arraybackslash}p{1.00in} >{\raggedright\arraybackslash}X}
+  \renewcommand{\arraystretch}{1.10}
+  \setlength{\tabcolsep}{3.6pt}
+  \begin{tabularx}{\textwidth}{>{\bfseries\raggedright\arraybackslash}p{1.24in} >{\raggedright\arraybackslash}p{1.02in} >{\raggedright\arraybackslash}p{0.80in} >{\raggedright\arraybackslash}p{0.84in} >{\raggedright\arraybackslash}p{1.08in} >{\raggedright\arraybackslash}X}
     \toprule
-    Quadrant (Paradigm) & Representation & Extrinsic Context & ID Stability & Effective Throughput & Optimal Role in Lab Workflows \\
+    Quadrant (Paradigm) & Representation & Extrinsic Context & ID Stability & Component Throughput & Optimal Role in Lab Workflows \\
     \midrule
-    Q1: Pose-Free VLM Agent & $3\times 3$ frame grids & Full pixel scene & Visual role ID & $0.6$--$1.6\,\text{FPS}$ (seq.\ VLM) & Short pilot ethograms ($<30\,\text{min}$), apparatus/hardware self-auditing, zero-click prototyping \\
-    Q2: Sparse Keypoints (VLM-Bootstrapped) & $K$ 2D landmarks (\code{FastPose}) & None ($\Delta_{\text{ctx}}$ loss) & Fragile in contact & $54$--$161\,\text{FPS}$ (local CPU) & Sub-cm gait, velocity, and head-angle kinematics on clean/separated rigs ($0$--$20\%$ clicks) \\
-    Q3: Body-Part Regions + VOS & Dense masks (\code{Cutie} + \code{BPS v2}) & Silhouette / contact & $98.6\%$ IDF1, $99.9\%$ rec & $23\,\text{FPS}$ (\code{Cutie+FP}); $15.5\,\text{ms/ROI}$ head & Coat-identical dyads, tethered/implanted subjects, local mask-touch huddle recovery at $\$0$ \\
-    Q4: Dual-System + Offline Distill & Sys-1 VOS/Pose + gated Sys-2 $\to$ Student & Full on escalated bouts & $98.6\%$ IDF1 + recall gate & $1.0$--$1.5\,\text{FPS}$ online; \textbf{$54\,\text{FPS}$ distilled} & Multi-hour assays needing \emph{both} kinematics and scene semantics (online audit $\to$ local student) \\
+    Q1: Pose-Free VLM Agent & $3\times 3$ contact sheets (or zoomed dyad) & Full pixel scene & Visual role ID & $0.6$--$2.2\,\text{FPS}$ (seq.\ VLM) & Short pilot audits ($\le 15\,\text{min}$), apparatus/implant screening, rapid visual behavior prototyping \\
+    Q2: Sparse Keypoints (VLM-Bootstrapped) & $K$ 2D landmarks (\code{FastPose}~\cite{annolid2026fastpose}) & None ($\Delta_{\text{ctx}}$ loss) & Fragile in contact & $23$--$54\,\text{FPS}$ CPU ($80{+}$ MPS) & Sub-cm gait, velocity, and head-angle kinematics on clean/separated rigs ($0$--$20\%$ clicks) \\
+    Q3: Body-Part Regions + VOS & Dense masks (\code{Cutie}~\cite{cheng2024cutie} + \code{BPS v2}) & Silhouette / contact & $98.6\%$ IDF1; $100\%$ real VOS & \code{Cutie} $1.5$--$1.7\,\text{FPS}$ CPU (GPU/MPS real-time); head $15.5\,\text{ms}$ & Coat-identical conspecifics (Tri-Mouse), tethered subjects, local mask-touch huddle recovery at $\$0$ \\
+    Q4: Dual-System + Conformal Distill & Sys-1 VOS/Pose + gated Sys-2 $\to$ Student & Full on escalated bouts & $98.6\%$ IDF1 + recall gate & $1.0$--$1.5\,\text{FPS}$ online; \textbf{$21$--$54\,\text{FPS}$ / ${>}1\text{k}$ head} & Multi-hour cohorts ($\ge 30\,\text{min}$): recall-gated VLM $\to$ active review $\to$ local student \\
     \bottomrule
   \end{tabularx}
 \end{table*}
 
-\subsection{Dual-System Gate \& Recall-Gated Telemetry}
-Drawing on dual-process cognition~\cite{kahneman2011thinking}, Annolid pairs fast local System-1 perception (\code{Cutie} temporal VOS~\cite{cheng2024cutie}, \code{Cutie-BodyPartSeg v2}~\cite{annolid2026parts}, and \code{FastPose}~\cite{annolid2026fastpose}) with a selective System-2 multimodal agent. For each window $w=[t_s,t_e]$, \code{route\_segments\_dual\_system} evaluates:
+\begin{table*}[t]
+  \centering
+  \caption{\textbf{Positioning Against 2021--2026 Frontier Behavioral Perception Systems.} Annolid uniquely bridges zero-shot VLM reasoning, real coat-identical VOS tracking, zero-click/active local student distillation, and logit-free Mondrian conformal error bounds.}
+  \label{tab:positioning}
+  \scriptsize
+  \renewcommand{\arraystretch}{1.10}
+  \setlength{\tabcolsep}{3.4pt}
+  \begin{tabularx}{\textwidth}{>{\bfseries\raggedright\arraybackslash}p{1.24in} >{\raggedright\arraybackslash}p{0.98in} c c c c c >{\raggedright\arraybackslash}X}
+    \toprule
+    Framework & Primary Modality & 0-Click Beh. & Extrinsic Ctx & Coat-Id.\ VOS & Local Distill & Conformal UQ & Distinct Trade-off vs.\ Annolid \\
+    \midrule
+    DeepLabCut / SLEAP~\cite{mathis2018deeplabcut,pereira2022sleap} & Sparse KPs & No & Manual pts & Partial & N/A & No & Needs manual KPs \& per-camera arena clicks \\
+    SuperAnimal / LP~\cite{ye2024superanimal,biderman2024lightningpose} & Panoptic KPs & No & No & No & N/A & Ens.\ std & Strong kinematics; blind to walls/implants \\
+    DeepEthogram / SIPEC~\cite{bohnslav2021deepethogram,marks2022sipec} & Raw Pixels & No & Yes & No & N/A & No & High throughput, but needs $10^2$--$10^3$ human labels \\
+    A-SOiD / DeepOF~\cite{tillmann2024asoid,miranda2023deepof} & Active Pose & No & Manual pts & No & N/A & No & Efficient active learning, still pose-bound \\
+    AmadeusGPT~\cite{ye2023amadeusgpt} & LLM + Pose API & Partial & ROI rules & No & N/A & No & Natural-language rules over pose trajectories \\
+    Kawakita (2026)~\cite{kawakita2026keypoint} & $13$ VLMs $\to$ KPs & KPs only & No & No & Pose only & Self-conf & Automates clicking; still pose-only downstream \\
+    BehaviorVLM (2026)~\cite{ke2026behaviorvlm} & Pose+DEC+VLM Cap. & Yes & Yes & No & No & No & Pose-clustered VLM captioning/LLM merging; no VOS/conformal distill \\
+    \rowcolor{annolidbg}
+    Annolid (This Work) & \textbf{Adaptive Q1--Q4} & \textbf{Yes} & \textbf{Yes} & \textbf{Yes} & \textbf{Yes} & \textbf{Mondrian} & \textbf{Task-routed + active local distillation + exact coverage} \\
+    \bottomrule
+  \end{tabularx}
+\end{table*}
+
+\subsection{Dual-System Gate, Recall-Gated Telemetry \& Mondrian Conformal Calibration}
+Drawing on dual-process cognition~\cite{kahneman2011thinking}, \code{route\_segments\_dual\_system} scores each window $w=[t_s,t_e]$ via
 \begin{equation}
   \begin{aligned}
     s(w) &= (1 - p_{\text{sys1}})
-           + \alpha_{\text{fs}}\,\mathbb{I}\!\left[\tfrac{L_w}{L_{\text{med}}} < \tau_{\text{fs}}\right]
-           + \alpha_{\text{ctx}}\,\mathbb{I}[\hat{y}_{\text{sys1}} \in \mathcal{C}_{\text{ctx}}] \\
-         &\; + \alpha_{\text{soc}}\,\mathbb{I}\!\left[d_w{<}\tau_d \,\lor\, m_{\text{ov}}{>}\tau_{\text{ov}} \,\lor\, r_{\text{drop}}{>}\tau_{\text{drop}}\right],
+           + \alpha_{\text{fs}}\,\mathbb{I}\!\left[\tfrac{L_w}{L_{\text{med}}} < \tau_{\text{fs}}\right] \\
+         &\; + \alpha_{\text{ctx}}\,\mathbb{I}[\hat{y}_{\text{sys1}} \in \mathcal{C}_{\text{ctx}}]
+           + \alpha_{\text{soc}}\,\mathbb{I}\!\big[d_w{<}\tau_d \,\lor\, m_{\text{ov}}{\ge}\tau_{\text{ov}} \\[-1pt]
+         &\qquad\qquad\qquad\qquad\quad \lor\, s_{\text{id}}{\ge}0.25 \,\lor\, r_{\text{drop}}{>}\tau_{\text{drop}}\big],
   \end{aligned}
   \label{eq:gate}
 \end{equation}
-where $r_{\text{drop}} = 1 - \text{recall}_w$ is the measured multi-animal detection dropout rate, $m_{\text{ov}}$ is dilated Cutie mask-boundary contact fraction, and default weights $(\alpha_{\text{fs}},\alpha_{\text{ctx}},\alpha_{\text{soc}})=(0.25,0.20,0.35)$ with $\tau_{\text{drop}}=0.05$ match our production code verbatim. Whenever a window escalates to System-2 with telemetry (\code{build\_telemetry\_grounded\_behavior\_prompt}), Annolid enforces our \textbf{Recall-Gated Telemetry Law}: if $\text{recall}_w < 0.95$, inter-animal pose distances are strictly suppressed and replaced with an explicit occlusion warning so missing-animal sentinel values can never poison VLM reasoning.
+with exact production weights $(\alpha_{\text{fs}},\alpha_{\text{ctx}},\alpha_{\text{soc}})=(0.35,0.30,0.45)$, identity-swap risk gate $s_{\text{id}} \ge 0.25$, and dropout threshold $\tau_{\text{drop}}=0.05$. As documented in \code{perception\_router.py}, the default $\tau_{\text{fs}}=0.72$ suits side-view or deeply compressed rearing; strict overhead open-field cameras (where unsupported rearing median $L_w/L_{\text{med}}=0.992\times$) require session-calibrated thresholds or $\alpha_{\text{fs}}=0$. Whenever System-2 receives structured telemetry (\code{build\_telemetry\_grounded\_behavior\_prompt}), our \textbf{Recall-Gated Telemetry Law} suppresses pose distances whenever multi-animal $\text{recall}_w < 0.95$ and emits an explicit occlusion warning so sentinel distances never poison reasoning.
 
-\subsection{Methods, Ground-Truth Provenance \& Statistical Protocol}
-To protect transparency and reproducibility, all datasets, ground-truth origins, oracle assumptions, and statistical estimators are declared upfront and implemented in \code{annolid/services/vlm\_benchmark\_kit.py} plus deterministic audit scripts (\code{scripts/benchmark\_pose\_vs\_parts\_vs\_agent.py}, \code{scripts/recompute\_mars\_remediation.py}):
+\paragraph{Assay-Stratified Mondrian Logit-Free Split Conformal Abstention.}
+Frontier reasoning VLMs expose an integer reasoning budget $u(x) = \text{\code{thinking\_tokens}}(x)$ (or composite rank with $1-\hat{c}(x)$), but typically withhold calibrated class softmax logits. Prior work links long reasoning traces to task difficulty and overthinking~\cite{pu2025thoughtterminator,yoon2025reasoning}. We turn this side-channel into an exact finite-sample distribution-free guarantee~\cite{vovk2005algorithmic,angelopoulos2023conformal} implemented in \code{annolid/services/vlm\_benchmark\_kit.py} with exact rational order statistics (\code{fractions.Fraction}, rejecting \code{NaN} inputs) and strictly \textbf{inductive calibration-only ECDF ranks} (\code{inductive\_composite\_ranks}) so held-out test groups never leak into calibration quantiles. Given calibration pairs $\{(X_i, Y_i)\}_{i=1}^{n_s}$ inside assay stratum $s$, black-box prediction $\hat{y}(x)$, and scalar uncertainty $u(x)$ (higher $=$ more uncertain), define the \emph{exact nonconformity score}
+\begin{equation}
+  E(x, y) = \begin{cases}
+    -\infty & \text{if } \hat{y}(x) = y, \\
+    -u(x)   & \text{if } \hat{y}(x) \ne y.
+  \end{cases}
+  \label{eq:conformal_score}
+\end{equation}
+Let $\hat{q}_{1-\alpha}^{(s)}$ be the $\lceil (n_s+1)(1-\alpha) \rceil$-th smallest value of $\{E(X_i,Y_i)\}_{i=1}^{n_s}$ (or $+\infty$ if $>n_s$), set $\tau^{(s)} = -\hat{q}_{1-\alpha}^{(s)}$, and emit the two-tier Mondrian conformal prediction set
+\begin{equation}
+  C_{\hat{q}}^{(s)}(x) = \begin{cases}
+    \{\hat{y}(x)\} & \text{if } u(x) < \tau^{(s)}\;\; (\text{auto-accept}), \\
+    \mathcal{Y}    & \text{if } u(x) \ge \tau^{(s)}\;\; (\text{abstain / review}).
+  \end{cases}
+  \label{eq:conformal_set}
+\end{equation}
+Because $y \in C_{\hat{q}}^{(s)}(x) \iff E(x,y) \le \hat{q}_{1-\alpha}^{(s)}$ holds identically for every $(x,y)$, within-stratum exchangeability guarantees BOTH assay-specific AND marginal error control:
+\begin{equation}
+  \mathbb{P}\!\big(\text{accept} \land \hat{y}(X_{n+1}) \ne Y_{n+1} \;\big|\; S = s\big) \;\le\; \alpha,
+  \label{eq:conformal_guarantee}
+\end{equation}
+with \textbf{zero access to softmax log-probabilities}. Stratifying calibration by assay (\code{evaluate\_mondrian\_conformal\_abstention}) prevents cross-assay reasoning-scale shifts from silently inducing under-coverage in harder domains (Section~\ref{sec:conformal}). To separate discrete tie penalties on coarse verbalized confidence ($c \in \{0.7, 0.8, 0.9\}$) from intrinsic ranking quality, we also implement Vovk's~\cite{vovk2005algorithmic} exact analytical smoothed conformal acceptance probability $P_{\text{acc}}(u)=\mathrm{clip}([\alpha(n_s+1)-n_{>}]/(n_{=}+1),0,1)$ (\code{smooth\_ties=True}).
+
+\subsection{Datasets, Ground-Truth Provenance \& Statistical Protocol}
+To eliminate single-mouse or teacher-as-ground-truth circularity, we evaluate across \textbf{four independent public open-source benchmarks} (plus our retained \code{OFT\_54} bout-CV pilot for continuity):
 \begin{itemize}
-  \item \textbf{\code{OFT\_54} Open-Field Footage (Experiment~1A):} $32$ real $1.0\,\text{s}$ chronological $3\times 3$ grids ($192\times 192$ mouse-centered crops) spanning $19$ contiguous behavioral bouts from $1$ C57BL/6 mouse (\code{walking}: $16$ segs / $9$ bouts; \code{supported\_rearing}: $6/4$; \code{unsupported\_rearing}: $6/4$; \code{grooming}: $4/2$). \emph{Ground-truth provenance:} labels originate from Annolid's \code{gemini-4-neon-xhigh} teacher pipeline (not independent human ethologists); all local classifiers (\code{Bbox}, COCO \code{RLE Mask}, and frozen ImageNet \code{ResNet-18} pixel probe) use leak-free \textbf{bout-grouped $4$-fold \code{StratifiedGroupKFold}}, and Dual-System thresholds are calibrated via \textbf{nested bout-grouped CV} (zero test-set tuning).
-  \item \textbf{Caltech MARS Top-View (Experiments~1B \& 3, DOI \code{10.22002/D1.2011}):} Official human-annotated $7$-keypoint consensus ($1024\times 570$) on \code{mars\_eval\_400} ($200$ frames / $400$ mice across $4$ regimes). \emph{Provenance \& oracle disclosures:} (i) official MARS contains \emph{no} \code{head\_implant} or \code{regime} metadata; the \code{mars\_eval\_400/manifest.json} heuristic (\code{frame\_idx >= 10000}) was an internal Annolid sampling rule, not a defect in Segalin et al.~\cite{segalin2021mars}; (ii) our $32$-frame implant audit was performed by a single human inspector at full $1024\times 570$ resolution, so we report sensitivity both ways for one genuinely ambiguous frame (\code{MARS\_top\_00864.jpg}); (iii) Experiment~3A (\code{SAM-Contour}, $2$/$3$/$4$-View) and \code{Cutie-BodyPartSeg v2} use GT-keypoint-seeded SAM~2.1~\cite{ravi2024sam2} oracle instance masks, whereas Experiment~3B (\code{FastPose} $N=20$ training) is \textbf{$100\%$ mask-free} and evaluated using \code{last.pt} (fixed $45$-epoch EMA schedule verified independent of \code{val\_samples} in \code{annolid/pose/trainer.py}, yielding zero human validation leakage).
-  \item \textbf{CalMS21 \code{mouse083} (Experiment~2, \cite{sun2021calms21}):} All $4{,}881$ frames ($162.7\,\text{s}$ @ $30\,\text{FPS}$) of a real black-resident / white-intruder assay. \emph{Provenance:} we evaluate controlled pose-derived dyadic social-interaction states computed deterministically from official human-annotated CalMS21 keypoints to isolate identity-swap bias and huddle-dropout failure without conflating human inter-rater noise.
-  \item \textbf{Statistical Inference \& Cost Accounting:} All classification accuracies report $95\%$ Wilson score CIs and exact two-sided McNemar $p$-values. MARS zero-shot paired deltas use $10{,}000$-draw frame-cluster bootstraps with Phipson--Smyth $(c+1)/(B+1)$ $p$-values, exact $2^{12}=4{,}096$ frame sign-flip randomization tests, and Holm--Bonferroni family-wise adjustment. Binary MARS implant CVs use $50\times 5$ repeated stratified CV (mean $\pm$ SD, \code{ddof=1}) with $1{,}000$-shuffle label-permutation $p$-values. Uncertainty audits report exact tie-aware $O(N\log N)$ AUROC, Spearman $\rho$, $5$-bin ECE, uniform-random-tie $20\%$-review gain, mouse-level ($N=24$) non-pseudoreplicated metrics, and within-regime AUROC. Because Antigravity CLI (\code{agy}) runs on subscription quotas, USD estimates map exact measured token telemetry to documented reference API rates (Gemini Pro-tier: $\$1.25/\text{M}$ uncached input, $\$0.3125/\text{M}$ cached input, $\$10.00/\text{M}$ output+thinking; Claude Opus-tier: $\$15/\$1.5/\$75$).
+  \item \textbf{Sturman et al.\ (2020) Open Field Test~\cite{sturman2020deep} (Zenodo \code{3608658} + \code{ETHZ-INS/DLCAnalyzer}):} All $20$ C57BL/6 mice filmed at $25\,\text{FPS}$ across $4$ distinct camera rigs (\code{CAM01}--\code{CAM04}), independently scored by \textbf{all $3$ human ethologists} (\code{Furkan}, \code{Jin}, \code{Oliver}; $5{,}518$ human bouts across \code{Supported}, \code{Unsupported}, \code{Grooming}, \code{Other}) paired with official DeepLabCut $13$-mouse + $5$-maze (\code{tl/tr/bl/br/centre}) keypoint CSVs ($11{,}800$ non-overlapping $1\,\text{s}$ assay windows in $[5\,\text{s}, 595\,\text{s}]$). For visual, VLM, and distillation benchmarks, we extract $N=192$ stratified $3$-rater consensus $1\,\text{s}$ windows ($24$/mouse $\times$ $8$ video mice \code{OFT\_12/14/16/38/39/51/52/54}; $48$/class; $183/192=95.3\%$ unanimous $3/3$ agreement) using $100\%$ pose-free background-subtracted dual-view contact sheets.
+  \item \textbf{Official CalMS21 Task 1 Test Set~\cite{sun2021calms21} (CaltechDATA \code{10.22002/D1.1991}):} All $19$ official test videos ($262{,}107$ frames; $8{,}727$ $1\,\text{s}$ windows) with \textbf{official human ethologist annotations} (\code{attack}, \code{investigation}, \code{mount}, \code{other}) and official MARS $7$-KP dyadic poses for the full BSC sweep and real deployed \code{mouse083} tracker rescue, PLUS $N=160$ balanced official human-GT $1\,\text{s}$ windows ($40$/class) across $5$ full test videos (\code{mouse075/079} male--male attack sessions; \code{mouse080/083/084} male--female mount sessions) for visual, VLM, cross-model, zoomed-dyad, and $5$-fold LOVO distillation.
+  \item \textbf{maDLC Tri-Mouse~\cite{lauer2022multi} (Zenodo \code{5851157}):} $3$ \textbf{coat-identical wild-type dark mice} (\code{mus1--3}) across $8$ video sequences ($112$ multi-animal human-labeled frames; $312$ appearance assignments and $3$ contiguous dense clips totaling $47$ propagated frames / $141$ assignments, $87$ in close contact), evaluated with \textbf{real Frame-0-seeded neural Cutie VOS} (zero per-frame GT resets!).
+  \item \textbf{Caltech MARS Top-View~\cite{segalin2021mars} (DOI \code{10.22002/D1.2011}):} Official $7$-KP human consensus on $400$ held-out mice (\code{mars\_eval\_400}), $24$ stratified paired mice ($168$ kps) for zero-shot scaling, $32$ visually audited frames for cranial-implant detection, and $20$ mask-free training frames ($40$ mice) for true zero-val-leakage (\code{last.pt}) \code{FastPose} distillation.
+  \item \textbf{Statistical Protocol:} All splits strictly enforce \textbf{Leave-One-Mouse-Out (LOMO)}, \textbf{Leave-One-Camera-Out (LOCO)}, or \textbf{Leave-One-Video-Out (LOVO)} isolation; inference matches the CV clustering unit (including camera-level $G=4$ clustering on LOCO and video-level $G=5$ clustering on CalMS21 alongside window-level exact McNemar tests), $100$-seed Monte Carlo random-review null distributions ($p_{\text{MC}}$), Phipson--Smyth bootstrap $p$-values, Holm--Bonferroni correction, and exact $50\times 5$ CV permutation tests.
 \end{itemize}
 
 % =========================================================================
-% Section 3: Experiment 1 — Coordinate Bottleneck
+% Section 3: Experiment 1 — Coordinate Bottleneck Dissection
 % =========================================================================
-\section{Experiment 1: The Coordinate Bottleneck}
+\section{Experiment 1: Dissecting the Coordinate Bottleneck (\texorpdfstring{$\Delta_{\text{ctx}} = \Delta_{\text{arena}} + \Delta_{\text{morph}}$}{Delta-ctx = Delta-arena + Delta-morph})}
 
 \begin{figure*}[t]
   \centering
   \includegraphics[width=\textwidth]{fig2_coordinate_bottleneck_oft54_mars.pdf}
-  \caption{\textbf{Empirical Proof of the Coordinate Bottleneck on \code{OFT\_54} and Caltech MARS.} \textbf{(a)} On \code{OFT\_54} ($N=32$ windows / $19$ contiguous bouts, leak-free bout-grouped $4$-fold CV vs.\ \code{neon-xhigh} teacher labels), body-bbox kinematics ($50.0\%$, $0\%$ rearing), COCO RLE masks ($53.1\%$, $17\%$ rearing), and even a supervised frozen \code{ResNet-18} pixel probe ($50.0\%$, $25\%$ rearing) struggle on wall-contact rearing, whereas zero-shot VLM jumps to $65.6\%$--$68.8\%$ ($75\%$ rearing) and nested bout-CV Dual-System routing reaches $71.9\%$ at $50\%$ fewer calls ($62\%$ fewer thinking tokens). \textbf{(b)} Cost-accuracy frontier plotted against \emph{both} $\%$ VLM calls and $\%$ thinking tokens used (red star: zero-leakage nested bout-CV point). \textbf{(c)} Visual cranial-implant audit across $32$ MARS frames ($50\times 5$ repeated CV): oracle $7$-KP pose ($45.0\%\pm 3.8\%$, perm.\ $p=0.96$) and SAM mask geometry ($44.5\%\pm 5.0\%$, $p=0.85$) sit at chance, a supervised local \code{ResNet-18} pixel probe breaks DPI at $74.6\%\pm 6.9\%$ ($p=0.031$, $41\,\text{ms/f}$), and zero-shot VLM reaches $100.0\%$ ($96.9\%$ under borderline \code{MARS\_top\_00864} flip).}
+  \caption{\textbf{Multi-Mouse Proof of the Coordinate Bottleneck on Sturman et al.\ (2020) OFT and Caltech MARS.} \textbf{(a)} Across all $20$ Sturman mice ($11{,}800$ $1\,\text{s}$ windows, $4$ cameras \code{CAM01--04}, $3$ human ethologists: $82.1\%$ Macro-F1 and $90.4\%$ rearing ceiling), egocentric $13$-KP pose lags at $65.3\%$ LOMO. Uncalibrated raw pixel coordinates memorize camera boxes ($69.7\%$ LOMO) and \textbf{collapse to $63.4\%$ under $4$-camera LOCO}—worse than egocentric pose ($65.7\%$). Adding $5$ manual arena corners recovers $\Delta_{\text{arena}}$ ($72.0\%$ LOMO) yet still leaves a $-10.0\,\text{pp}$ morphological gap ($\Delta_{\text{morph}}$). \textbf{(b)} On $8$ video mice ($N=192$, $96.9\%$ unanimous-3/3 human ceiling, strict $8$-fold LOMO), matched pose families (\code{HGB}/\code{RF}), $0$-behavior-click distilled arena pose ($67.6\%$ M-F1, beating its own VLM teacher $+6.8$ F1!), pure \code{thinking\_tokens} active visual distillation ($60.1\%$, $p_{\text{MC}}=0.0495$), and the \textbf{3-way de-confounded telemetry ablation} (Zero-Shot $60.9\% \to$ Neutral Telemetry $57.3\% \to$ Heuristic $<0.82\times$ $55.7\%$). \textbf{(c)} Extreme $\Delta_{\text{ctx}}$ boundary on MARS cranial-implant auditing ($N=32$, $50\times 5$ CV): oracle $7$-KP pose sits at chance ($45.0\%, p=0.96$) vs.\ $74.6\%$ local ResNet-18 ($p=0.031$) and $100.0\%$ ($97.8\%$ balanced / $96.9\%$ raw sensitivity) zero-shot VLM.}
   \label{fig:bottleneck}
 \end{figure*}
 
-\subsection{Wall-Contact Rearing in Open-Field Video (\texorpdfstring{\code{OFT\_54}}{OFT_54})}
-Table~\ref{tab:oft54} and Figure~\ref{fig:bottleneck}a--b expose the interplay of the Coordinate Bottleneck (Eq.~\eqref{eq:dpi_decomp}) and small-sample $\mathcal{V}$-information (Eq.~\eqref{eq:vinfo}). Under naive segment-level $4$-fold CV, body-bbox kinematics achieves $56.3\%$ accuracy ($40.2\%$ Macro-F1, $25.0\%$ supported-vs.-unsupported rearing) due to temporal leakage across adjacent $1\,\text{s}$ windows of the same bout. Removing temporal leakage via bout-grouped $4$-fold CV drops bbox kinematics to \textbf{$50.0\%$ accuracy ($25.5\%$ Macro-F1, $0.0\%$ rearing)}; adding full COCO RLE silhouette geometry (\code{area}, \code{compactness}, \code{solidity}, \code{eccentricity}) nudges accuracy to $53.1\%$ ($36.1\%$ Macro-F1, $16.7\%$ rearing). Notably, even a supervised \textbf{local frozen ImageNet \code{ResNet-18} pixel probe} ($1{,}024$-d mean+std embeddings across all $9$ tiles, $196\,\text{ms/seg}$ CPU) achieves only $50.0\%$ accuracy ($29.1\%$ Macro-F1, $25.0\%$ rearing) because $14$--$15$ training bouts are insufficient to learn wall-contact geometry from scratch.
-
-Zero-shot \code{gemini-4-neon-high} (zero training labels) leaps to $65.6\%$ accuracy ($65.8\%$ Macro-F1, $75.0\%$ rearing), and adding clean System-1 kinematics lifts accuracy to $68.8\%$ ($67.3\%$ Macro-F1, $75.0\%$ rearing). Routing confident walking bouts locally via \textbf{nested bout-grouped CV} (zero test-set tuning) saves \textbf{$50.0\%$ of VLM calls and $62.1\%$ of thinking tokens ($57.7\%$ USD)} while reaching $71.9\%$ accuracy ($67.2\%$ Macro-F1; $75.0\%$ / $71.5\%$ at the $60\%$ call cap, saving $40.6\%$ calls and $53.2\%$ thinking tokens). Because $N=32$ yields wide Wilson CIs ($[51.4\%, 82.1\%]$ vs.\ $[57.9\%, 86.7\%]$; exact McNemar $p=0.375$--$0.688$) and rearing accuracy trades slightly ($66.7\%$ vs.\ $75.0\%$), we characterize this conservatively as a \textbf{favorable cost-accuracy Pareto frontier} rather than statistically significant dominance: local kinematics prevents occasional VLM rearing false alarms on elongated open-floor walking while System-2 resolves wall-contact ambiguity.
+\subsection{20-Mouse, 3-Rater Sturman OFT: \texorpdfstring{$\Delta_{\text{arena}}$}{Delta-arena}, Biological Endpoints \& 3-Way Telemetry Control}
+Because Sturman et al.~\cite{sturman2020deep} independently annotated $20$ mice across $3$ human ethologists (\code{Furkan}, \code{Jin}, \code{Oliver}) and explicitly tracked both $13$ mouse keypoints and $5$ arena corner/center keypoints (\code{tl, tr, bl, br, centre}) across $4$ camera rigs (\code{CAM01--04}), it provides an ideal real-world laboratory dissection of Equation~\eqref{eq:dpi_decomp} (Table~\ref{tab:sturman}, Figure~\ref{fig:bottleneck}a--b):
+\begin{enumerate}
+  \item \textbf{Human-to-Human Inter-Rater Ceiling ($20$ Mice):} Pairwise agreement across the $3$ ethologists averages \textbf{$0.8241$ Macro-F1 ($\kappa=0.7983$) at frame level} and \textbf{$0.8207$ Macro-F1 ($\kappa=0.7953$; Supported-vs.-Unsupported rearing F1 $=0.9042$)} across all $11{,}800$ $1\,\text{s}$ windows.
+  \item \textbf{Arena Context Loss ($\Delta_{\text{arena}}$) \& Camera-Clustered Cross-Camera Collapse:} Under strict $20$-fold LOMO CV, \textbf{Egocentric $13$-KP Pose} reaches only $0.6531$ Macro-F1 ($0.7597$ conditional / $0.614$ unfiltered rearing F1)—trailing human consensus by $-16.8\,\text{pp}$. Appending raw camera pixels (\code{Uncalibrated Pixel Pose}) deceptively rises to $0.6965$ under LOMO by memorizing the $4$ training box positions, then \textbf{collapses to $0.6336$ under $4$-camera LOCO}—worse than egocentric pose ($0.6567$; Grooming $0.525 \to 0.384$). Manually clicking $+5$ arena corners per camera (\code{Arena-Calibrated 13+5-KP}) lifts LOMO Macro-F1 to $0.7204$ ($0.7082$ LOCO; $0.8745$ conditional rearing F1, $+11.5\,\text{pp}$ over egocentric, mouse-clustered $p_{\text{boot}} < 10^{-3}$; camera-clustered $G=4$ LOCO beats egocentric on $4/4$ cameras, $+5.13\,\text{pp}$, $95\%$ CI $[+3.74, +6.45]$, exact $G=4$ sign-flip floor $p=0.125$; beats uncalibrated pixel pose on $4/4$ cameras by $+8.29\,\text{pp}$, $95\%$ CI $[+4.03, +13.40]$).
+  \item \textbf{Biologically Grounded $20$-Mouse Ethological Endpoints \& $\Delta_{\text{morph}}$:} Beyond window F1, per-mouse behavioral endpoints across all $20$ LOMO mice confirm biological impact: arena calibration lifts per-mouse \code{Supported} time-budget correlation from $r=0.605 \to \mathbf{0.858}$ (bout-count $r=0.566 \to \mathbf{0.861}$, Spearman $\rho=0.933$, MAE halved $4.00 \to 2.06\,\text{pp}$) and \code{Unsupported} anxiety-rearing time-budget $r=0.744 \to \mathbf{0.860}$ (bout-count $r=0.522 \to \mathbf{0.716}$). Yet even with all $18$ keypoints ($13+5$) and $11{,}210$ human training windows, pose stalls $-10.0\,\text{pp}$ below human Macro-F1 and \textbf{fails to correlate significantly with human per-mouse \code{Grooming} bout counts ($r=0.302, p=0.196$; egocentric $r=0.220, p=0.352$)}, quantifying the residual overhead morphological gap $\Delta_{\text{morph}}$.
+  \item \textbf{8-Mouse Video Benchmark ($N=192$, Matched Classifier Families \& Prevalence Calibration):} Because $183/192$ ($95.3\%$) stratified windows enjoy unanimous $3/3$ rater consensus, the subset's pairwise human ceiling is \textbf{$96.9\%$ ($0.969$ Macro-F1)}. Table~\ref{tab:sturman}B evaluates matched classifier families (\code{LogReg}, \code{HGB}, \code{RF}) transparently alongside full-cohort pose and visual models. Zero-Shot Pose-Free VLM (\code{gemini-4-neon-medium}, $0$ clicks) reaches $60.9\%$ accuracy ($0.608$ Macro-F1; $0.707$ Supported, $0.405$ Unsupported, $0.748$ Grooming), separates wall-contact Supported from open-floor Unsupported rearing at \textbf{$92.0\%$ ($46/50$; $2$ S$\to$U, $2$ U$\to$S)} whenever rearing is detected, and outperforms $19$-mouse \code{HGB} ($0.709$--$0.734$) and matched $168\text{w}$ \code{LogReg} ($0.713$--$0.725$) on Grooming at zero clicks—while class-balanced $168\text{w}$ tree ensembles on pose reach $0.763$--$0.812$ Grooming with $168$ human labels. Crucially, under natural $20$-mouse cohort priors (\code{Other} $70.7\%$, \code{Supported} $17.0\%$, \code{Unsupported} $9.7\%$, \code{Grooming} $2.5\%$), Bayes prior-weighted raw VLM \code{Grooming} precision drops to $0.188$ (natural F1 $0.302$, vs.\ $0.707$/$0.639$ for $19$-mouse arena pose) and unfiltered rearing F1 is $0.556$ (vs.\ $0.814$), demonstrating that raw zero-shot VLM outputs on rare overhead behaviors require conformal abstention and bout post-processing rather than direct uncalibrated deployment.
+  \item \textbf{Student Beats Teacher \& $100$-Seed Active Review:} Distilling zero-shot VLM labels ($0.608$) into a local \code{Arena-Calibrated Pose} student ($0$ human behavior clicks!) jumps \textbf{$+6.8$ Macro-F1 over its own VLM teacher to $68.2\%$ ($0.676$ Macro-F1; $0.518$ Unsupported, $0.768$ Grooming)}—recovering $96.9\%$ of $100\%$-human matched \code{LogReg} ($0.697$)! On the purely pose-free \code{ResNet-18} visual student ($21.4\,\text{FPS}$ CPU), $0$-click distillation ($0.523$) rises to \textbf{$0.601$ Macro-F1 ($60.4\%$ acc; $0.737$ Supported)} with $+20\%$ pure \code{thinking\_tokens} review ($34$ clicks), significantly beating $100$-seed Monte Carlo random review ($0.561 \pm 0.022$, \textbf{$p_{\text{MC}}=0.0495$}), whereas tie-diluted composite review ($0.581$) does not reach significance ($p_{\text{MC}}=0.158$).
+  \item \textbf{De-Confounded 3-Way Telemetry Control (Negative Result \#5):} Because overhead \code{Unsupported} rears exhibit median $L_w/L_{\text{med}}=0.992\times$ ($91.7\% \ge 0.82\times$; $62.5\% \ge 0.95\times$; only $2.1\% < 0.72\times$), injecting raw egocentric telemetry in a \textbf{strictly neutral prompt with zero hardcoded thresholds} STILL degraded accuracy by \textbf{$-3.6\,\text{pp}$ ($60.9\% \to 57.3\%$, $0.565$ M-F1, ECE $0.286 \to 0.337$)}, shifting \textbf{$20/20$ ($100\%$)} broken windows into \code{Other} ($7$ Supp, $6$ Unsupp, $7$ Groom). Adding a miscalibrated heuristic rule ($L/L_{\text{med}} < 0.82\times$) compounded the error another $-1.6\,\text{pp}$ to \textbf{$55.7\%$ ($0.550$ M-F1, \code{Unsupported} $0.290$, ECE $0.355$; $24/26$ broken windows forced into \code{Other})}. This cleanly separates intrinsic non-separable scalar harm ($-3.6\,\text{pp}$) from prompt-rule over-anchoring ($-1.6\,\text{pp}$).
+\end{enumerate}
 
 \begin{table}[t]
   \centering
-  \caption{\textbf{Experiment 1A (\code{OFT\_54}, $N=32$ windows / $19$ bouts):} Leak-free bout-grouped $4$-fold CV vs.\ zero-shot VLM and Dual-System routing (honestly evaluated against \code{neon-xhigh} teacher labels).}
-  \label{tab:oft54}
+  \caption{\textbf{Experiment 1A (Sturman et al.\ OFT, $3$ Human Ethologists):} Full $20$-mouse / $4$-camera pose dissection ($11{,}800\text{w}$, top) and $8$-mouse matched-family, distillation, and $3$-way telemetry benchmark ($N=192$, $96.9\%$ unanimous-3/3 human ceiling, $8$-fold LOMO, bottom).}
+  \label{tab:sturman}
   \scriptsize
-  \renewcommand{\arraystretch}{1.10}
-  \setlength{\tabcolsep}{2.1pt}
+  \renewcommand{\arraystretch}{1.07}
+  \setlength{\tabcolsep}{1.5pt}
   \resizebox{\columnwidth}{!}{%
-  \begin{tabular}{@{}l r r r r r@{}}
+  \begin{tabular}{@{}l r r r r r r@{}}
     \toprule
-    Method & Calls Sv & Think Sv & Acc (95\% CI) & M-F1 & Rear \\
+    \multicolumn{7}{@{}l}{\textbf{A. All $20$ Mice ($11{,}800$ $1\,\text{s}$ Windows, $4$ Cameras; $3$-Rater Ceiling $=82.1\%$ M-F1 / $90.4\%$ Rear)}} \\
+    Pose Representation (Split) & M-F1 & Rear & Unf-R & Supp & Unsupp & Groom \\
     \midrule
-    Sys-1 Bbox (Seg 4-f CV) & $100\%$ & $100\%$ & $56.3\%$ $[39,72]$ & $40.2\%$ & $25.0\%$ \\
-    Sys-1 Bbox (Bout 4-f CV) & $100\%$ & $100\%$ & $50.0\%$ $[34,66]$ & $25.5\%$ & $0.0\%$ \\
-    Sys-1 RLE Mask (Bout CV) & $100\%$ & $100\%$ & $53.1\%$ $[36,69]$ & $36.1\%$ & $16.7\%$ \\
-    Local ResNet-18 (Bout CV) & $100\%$ & $100\%$ & $50.0\%$ $[34,66]$ & $29.1\%$ & $25.0\%$ \\
+    Egocentric $13$-KP (20m LOMO) & $65.3\%$ & $76.0\%$ & $61.4\%$ & $72.8\%$ & $50.1\%$ & $50.3\%$ \\
+    Uncalib.\ Pixel $13$-KP (20m LOMO) & $69.7\%$ & $81.4\%$ & $68.0\%$ & $80.7\%$ & $55.3\%$ & $52.5\%$ \\
+    \rowcolor{annolidwarnbg}
+    Uncalib.\ Pixel $13$-KP (4-Cam LOCO) & $63.4\%$ & $73.0\%$ & $62.5\%$ & $71.6\%$ & $53.3\%$ & $38.4\%$ \\
+    Arena-Calib.\ $13{+}5$-KP (20m LOMO) & $\best{72.0\%}$ & $\best{87.5\%}$ & $\best{72.9\%}$ & $87.3\%$ & $58.4\%$ & $\best{52.3\%}$ \\
+    Arena-Calib.\ $13{+}5$-KP (4-Cam LOCO) & $70.8\%$ & $84.2\%$ & $74.8\%$ & $\best{88.3\%}$ & $\best{61.3\%}$ & $41.4\%$ \\
     \midrule
-    Pose-Free VLM (\code{med}) & $0\%$ & $0\%$ & $62.5\%$ $[45,77]$ & $61.5\%$ & $66.7\%$ \\
-    Pose-Free VLM (\code{high}) & $0\%$ & $0\%$ & $65.6\%$ $[48,80]$ & $65.8\%$ & $\best{75.0\%}$ \\
-    Telemetry VLM (\code{high}) & $0\%$ & $0\%$ & $68.8\%$ $[51,82]$ & $67.3\%$ & $\best{75.0\%}$ \\
+    \multicolumn{7}{@{}l}{\textbf{B. $8$ Video Mice ($N=192$ Windows, $95.3\%$ Unanimous $3/3$, Ceiling $=96.9\%$; $8$-Fold LOMO)}} \\
+    Method (Labels / Classifier) & Acc & M-F1 & Rear & Supp & Unsupp & Groom \\
+    \midrule
+    Matched Ego Pose ($168\text{w}$ H, LR/HGB) & $64.1 / 59.9$ & $64.5 / 59.6$ & $71.8 / 59.2$ & $69.6 / 58.3$ & $54.4 / 44.9$ & $71.3 / 76.3$ \\
+    Matched Arena Pose ($168\text{w}$ H, LR/RF) & $69.8 / 72.9$ & $69.7 / 72.9$ & $81.1 / 80.4$ & $84.0 / 89.6$ & $59.0 / 54.7$ & $72.5 / \best{81.2}$ \\
+    19-Mouse Ego Pose ($11{,}210\text{w}$ H, HGB) & $73.4\%$ & $73.0\%$ & $77.0\%$ & $82.4\%$ & $60.0\%$ & $73.4\%$ \\
+    19-Mouse Arena Pose ($11{,}210\text{w}{+}5\text{pt}$) & $\best{77.6\%}$ & $\best{77.3\%}$ & $\best{87.6\%}$ & $\best{91.8\%}$ & $\best{71.0\%}$ & $70.9\%$ \\
+    Sup.\ Local ResNet-18 ($168\text{w}$ H, LR) & $64.6\%$ & $64.5\%$ & $75.3\%$ & $78.0\%$ & $52.6\%$ & $73.1\%$ \\
     \midrule
     \rowcolor{annolidbg}
-    Dual-Sys PF (Nested CV) & $\best{50.0\%}$ & $\best{62.1\%}$ & $71.9\%$ $[55,84]$ & $67.2\%$ & $58.3\%$ \\
+    Zero-Shot VLM (\code{med}, \textbf{$0$ clicks}) & $60.9\%$ & $60.8\%$ & $62.1\%$ & $70.7\%$ & $40.5\%$ & $74.8\%$ \\
+    0-Clk Distill Arena Pose ($0$ beh.\ H)* & $\best{68.2\%}$ & $\best{67.6\%}$ & $66.5\%$ & $72.1\%$ & $51.8\%$ & $76.8\%$ \\
+    0-Clk Distill ResNet-18 ($0$ H, LR) & $52.6\%$ & $52.3\%$ & $52.8\%$ & $53.7\%$ & $36.6\%$ & $72.7\%$ \\
     \rowcolor{annolidbg}
-    Dual-Sys TG (Nested CV) & $\best{50.0\%}$ & $42.8\%$ & $71.9\%$ $[55,84]$ & $66.5\%$ & $58.3\%$ \\
-    \rowcolor{annolidbg}
-    Dual-Sys PF (60\% Cap) & $40.6\%$ & $53.2\%$ & $\best{75.0\%}$ $[58,87]$ & $\best{71.5\%}$ & $66.7\%$ \\
+    +20\% Think-Only Active ($34$ H, LR) & $60.4\%$ & $60.1\%$ & $66.6\%$ & $73.7\%$ & $42.3\%$ & $71.4\%$ \\
+    +20\% Random ($100$-seed MC, $34$ H) & $56.2\pm 2.2$ & $56.1\pm 2.2$ & — & — & — & — \\
+    Neutral Ego Tel.\ VLM ($0$ rules) & $57.3\%$ & $56.5\%$ & $52.0\%$ & $65.7\%$ & $31.9\%$ & $72.1\%$ \\
+    Rule $<0.82\times$ Tel.\ VLM (Neg.\ Ctrl) & $55.7\%$ & $55.0\%$ & $50.6\%$ & $66.7\%$ & $29.0\%$ & $68.3\%$ \\
     \bottomrule
   \end{tabular}%
   }
+  \vspace{1pt}
+  {\scriptsize *0-Click Distill Arena Pose uses $0$ human behavior labels given $13{+}5$ DLC keypoints.}
 \end{table}
 
-\subsection{Cranial Hardware Invisibility \& Self-Auditing (Caltech MARS)}
-Across $200$ frames in \code{mars\_eval\_400}, $5$-fold CV on oracle human $7$-KP pose separates \code{close\_social} ($88.9\%$ F1) and \code{curled\_compact} ($88.2\%$), yet fails on \code{head\_implant} ($35.7\%$). Running zero-shot \code{gemini-4-neon-high} on a stratified $32$-frame subset ($8$ per manifest bucket) flagged $22/32$ frames as implanted rather than $8/32$. Full-resolution ($1024\times 570$) visual inspection revealed why: Annolid's internal \code{frame\_idx >= 10000} sampling heuristic in \code{mars\_eval\_400/manifest.json} had misbucketed $18/32$ frames ($16$ implanted mice had \code{frame\_idx < 10000} and $2$ untethered mice had \code{frame\_idx >= 10000}; official MARS itself does not provide implant labels).
+\paragraph{Consistency with \code{OFT\_54} Pilot.}
+These multi-mouse findings corroborate our leak-free bout-grouped $4$-fold CV pilot on \code{OFT\_54} ($N=32$ windows / $19$ bouts vs.\ \code{neon-xhigh} teacher), where bbox kinematics ($50.0\%, 0\%$ rearing) and RLE masks ($53.1\%, 16.7\%$ rearing) trailed zero-shot VLM ($65.6\%$--$68.8\%, 75.0\%$ rearing) and nested bout-CV Dual-System routing saved $50.0\%$ of calls ($62.1\%$ thinking tokens) at $71.9\%$ accuracy.
 
-Evaluating all representations against this visually verified ground truth ($22$ implanted, $10$ untethered; Figure~\ref{fig:bottleneck}c) isolates \emph{both} the DPI boundary and the zero-shot vs.\ supervised trade-off:
+\subsection{Extreme \texorpdfstring{$\Delta_{\text{ctx}}$}{Delta-ctx}: Cranial Hardware Invisibility (Caltech MARS)}
+When the biological attribute lies strictly outside the animal's skeleton, DPI becomes absolute. Across $32$ visually audited full-resolution ($1024\times 570$) MARS frames ($22$ implanted, $10$ untethered—exposing $18/32$ misbucketed entries in Annolid's internal \code{frame\_idx >= 10000} sampling heuristic; official MARS provides no implant labels), Figure~\ref{fig:bottleneck}c isolates the exact DPI boundary:
 \begin{itemize}
-  \item \textbf{Oracle Human $7$-KP Pose ($50\times 5$ CV):} $45.0\% \pm 3.8\%$ balanced accuracy, $1{,}000$-shuffle permutation \textbf{$p = 0.964$} (statistically indistinguishable from random chance; small-$N$ negative fold-AUROC $0.290$ reflects finite-sample class-prior anti-correlation under null $I(X;Y)=0$).
-  \item \textbf{SAM~2.1 Mask Geometry ($50\times 5$ CV):} $44.5\% \pm 5.1\%$ balanced accuracy (perm.\ $p=0.845$); combined \textbf{Oracle KP + Mask}: $46.4\% \pm 4.7\%$ ($p=0.838$).
-  \item \textbf{Annolid Internal \code{idx>=10k} Heuristic:} $43.8\%$ accuracy ($[28.2\%, 60.7\%]$), $53.6\%$ balanced accuracy ($40.0\%$ F1).
-  \item \textbf{Supervised Local \code{ResNet-18} Pixel Probe ($50\times 5$ CV, $40.5\,\text{ms/f}$ CPU):} \textbf{$82.1\% \pm 5.4\%$ accuracy, $74.6\% \pm 6.9\%$ balanced accuracy, $\text{AUROC}=0.849$ (perm.\ $p=0.031$)}—proving empirically that \emph{pixel access} (not VLM scale alone) breaks the DPI bottleneck, at $25\,\text{FPS}$ once labeled examples exist!
-  \item \textbf{Zero-Shot Pose-Free VLM (\code{neon-high}):} \textbf{$100.0\%$ ($32/32$, $95\%$ CI $[89.3\%, 100.0\%]$; exact McNemar $p=0.0005$ vs.\ pose, $p<10^{-4}$ vs.\ internal heuristic)}. Under conservative sensitivity flipping the single genuinely ambiguous frame (\code{MARS\_top\_00864.jpg}), Pose-Free VLM holds \textbf{$96.9\%$ ($31/32$, $[84.3\%, 99.5\%]$)}, while Telemetry-Grounded VLM rises from $96.9\%$ ($31/32$) to \textbf{$100.0\%$ ($32/32$)}—confirming that both VLM modes agreed on $31/32$ frames and differed solely on the one borderline case.
+  \item \textbf{Oracle Human $7$-KP Pose ($50\times 5$ CV):} $45.0\% \pm 3.8\%$ balanced accuracy ($1{,}000$-shuffle perm.\ \textbf{$p = 0.964$}); \textbf{SAM~2.1~\cite{ravi2024sam2} Mask Geometry:} $44.5\% \pm 5.1\%$ ($p=0.845$)—statistically indistinguishable from random chance.
+  \item \textbf{Supervised Local \code{ResNet-18} Pixel Probe ($50\times 5$ CV, $40.5\,\text{ms/f}$ CPU):} \textbf{$82.1\% \pm 5.4\%$ accuracy, $74.6\% \pm 6.9\%$ balanced accuracy, $\text{AUROC}=0.849$ ($p=0.031$)}—proving empirically that \emph{pixel access} breaks DPI at $25\,\text{FPS}$ once labeled examples exist.
+  \item \textbf{Zero-Shot Pose-Free VLM (\code{neon-high}):} \textbf{$100.0\%$ ($32/32$, $95\%$ CI $[89.3\%, 100.0\%]$; exact McNemar $p=0.0005$ vs.\ pose)}, holding \textbf{$97.8\%$ balanced ($96.9\%$ raw, $31/32$)} under conservative sensitivity flipping the single genuinely ambiguous frame (\code{MARS\_top\_00864.jpg}), while Telemetry-Grounded VLM rises from $95.0\%$ balanced ($96.9\%$ raw) to $100.0\%$.
 \end{itemize}
 
 % =========================================================================
-% Section 4: Experiment 2 — CalMS21 BSC Theorem, Mask-Touch & Recall Gate
+% Section 4: Experiment 2 — Official CalMS21 BSC, Real Cutie Tri-Mouse & 5v Distill
 % =========================================================================
-\section{Experiment 2: Identity-Swap Attenuation, Mask-Touch Rescue \& Recall-Gated Telemetry (CalMS21)}
+\section{Experiment 2: Identity-Swap BSC Distortion, Real Coat-Identical Cutie VOS \& Zero-Click Social Distillation}
 
 \begin{figure*}[t]
   \centering
   \includegraphics[width=\textwidth]{fig3_calms21_social_ethogram_and_poisoning.pdf}
-  \caption{\textbf{CalMS21 \code{mouse083} ($4{,}881$ Frames \& $21$ Real Social Windows): BSC Attenuation, Local Mask-Touch Victory, and Closed-Loop Recall-Gated Cure.} \textbf{(a)} Full $4{,}881$-frame local tracker ladder: unrescued \code{FastPose} (even under optimal global ID alignment) suffers contact-concentrated swaps ($\epsilon_{\text{AG}}=0.451$) collapsing $|\mathcal{A}_{\text{init}}|$ by $9.0\times$ ($0.787 \to 0.087$). Three-line luminance Re-ID, Cutie VOS, and \code{filter\_pose} restore asymmetry, while adding a $3$-line $5\,\text{px}$ Cutie RLE mask-touch rule jumps Huddle F1 from $40.0\% \to 77.7\%$ ($81.4\%$ Macro-F1 cleaned) at $\$0$. \textbf{(b)} Across $21$ real $1\,\text{s}$ social windows, \code{Cutie + Mask-Touch} achieves \textbf{$100.0\%$ accuracy and $100.0\%$ Huddle F1 at $\$0$}, while our fixed \textbf{Recall-Gated Telemetry VLM} fully cures sentinel dropout poisoning ($76.2\% \to 90.5\%$, Huddle $66.7\% \to 92.3\%$). \textbf{(c)} Cross-modal contradiction alarm: poisoned legacy errors spike \code{thinking\_tokens} up to $32.1\text{k}$ ($\text{AUROC}=0.850$), whereas recall gating removes every dropout error.}
+  \caption{\textbf{Official CalMS21 Task 1 ($19$ Videos / $262{,}107$ Frames), Real Frame-0 Cutie VOS on \code{maDLC Tri-Mouse}, and $5$-Video Official-GT Distillation.} \textbf{(a)} Strict $19$-fold LOVO F1 curves on official human labels against realized contact swap rate $\varepsilon_{\text{contact}}$, with BSC capacity $1 - H_b(\varepsilon_{\text{contact}})$ plotted on the secondary right y-axis (bits) and swap-invariant symmetric-only LOVO shown dotted ($87.0\%$): clean-trained directed \code{attack} ($79 \to 60\%$) and \code{mount} ($93 \to 75\%$) degrade sharply, while real deployed \code{mouse083} \code{FastPose} collapses to $34.3\%$ (\code{Mount} $0\%$) and \code{Cutie} ID Guard rescues \textbf{$+35.1\,\text{pp}$ to $69.4\%$}. \textbf{(b)} Coat-identical stress test on \code{maDLC Tri-Mouse} ($\text{Cohen's } d=0.015$ vs.\ CalMS21 $6.03$): luminance Re-ID plunges from $99.6\% \to 47.8\%$ overall ($28.7\%$ contact) and unsupervised blob tracking stalls at $46.1\%$, whereas \textbf{real Frame-0 neural Cutie VOS (zero GT resets!)} maintains \textbf{$100.0\%$ ($141/141$, $0$ IDSW)}. \textbf{(c)} Official $5$-video human-GT benchmark ($N=160$, $5$-fold LOVO): Q4 Telemetry VLM reaches $84.9\%$ Macro-F1 ($81.2\%$ Attack; McNemar $p=0.019$, $G=5$ $p_{\text{boot}}=0.215$), $0$-behavior-click distilled RF hits $80.1\%$, and $+20\%$ active review reaches $80.3\%$ (LR, beating $100/100$ random draws $p_{\text{MC}}<0.01$) and \textbf{$82.5\%$ (RF)}.}
   \label{fig:calms21}
 \end{figure*}
 
-\subsection{The \texorpdfstring{$\text{BSC}(\epsilon_{\text{contact}})$}{BSC(epsilon_contact)} Initiator Asymmetry Attenuation Theorem}
-Let $\mathcal{A}_{\text{init}} = (N_{\text{res}\to\text{int}} - N_{\text{int}\to\text{res}}) / (N_{\text{res}\to\text{int}} + N_{\text{int}\to\text{res}}) \in [-1,+1]$ quantify directional resident-vs.-intruder anogenital investigation dominance. Model identity switching during directed contact as a Binary Symmetric Channel $\text{BSC}(\epsilon_{\text{contact}})$ that swaps resident and intruder identities independently with probability $\epsilon_{\text{contact}} \in [0,1]$. Letting $p = N_{\text{res}\to\text{int}} / (N_{\text{res}\to\text{int}} + N_{\text{int}\to\text{res}}) = \tfrac{1 + \mathcal{A}_{\text{init}}^{\star}}{2}$, the observed resident-initiated fraction is $\hat{p} = (1 - \epsilon_{\text{contact}})p + \epsilon_{\text{contact}}(1-p)$, which yields an exact closed-form attenuation law:
+\subsection{The \texorpdfstring{$\text{BSC}(\epsilon_{\text{contact}})$}{BSC(eps-contact)} Theorem \& Real \texorpdfstring{\code{mouse083}}{mouse083} Official-GT Rescue}
+Let $\mathcal{A}_{\text{init}} = (N_{\text{res}\to\text{int}} - N_{\text{int}\to\text{res}}) / (N_{\text{res}\to\text{int}} + N_{\text{int}\to\text{res}}) \in [-1,+1]$ quantify directional resident-vs.-intruder dominance. Modeling identity switches during contact as a Binary Symmetric Channel $\text{BSC}(\epsilon_{\text{contact}})$ yields an exact attenuation law and channel capacity bound:
 \begin{equation}
-  \mathbb{E}\!\left[\hat{\mathcal{A}}_{\text{init}}\right]
-  = 2\hat{p} - 1
-  = \left(1 - 2\epsilon_{\text{contact}}\right)\mathcal{A}_{\text{init}}^{\star}.
+  \begin{aligned}
+    \mathbb{E}\!\left[\hat{\mathcal{A}}_{\text{init}}\right] &= (1 - 2\epsilon_{\text{contact}})\mathcal{A}_{\text{init}}^{\star}, \\
+    C(\epsilon_{\text{contact}}) &= 1 - H_b(\epsilon_{\text{contact}}).
+  \end{aligned}
   \label{eq:bsc}
 \end{equation}
-Critically, multi-animal trackers swap identities \emph{non-uniformly}: $\epsilon_{\text{contact}} \gg \epsilon_{\text{global}}$ because close physical overlap causes switches precisely during directional social bouts!
+We verify Equation~\eqref{eq:bsc} across both all $19$ official test videos and real deployed tracker outputs:
+\begin{enumerate}
+  \item \textbf{All $19$ Official CalMS21 Test Videos ($262{,}107$ Frames / $8{,}727$ Windows) \& Swap-Invariant Control:} Sweeping realized contact swaps $\epsilon_{\text{contact}} \in [0, 0.471]$ on a $19$-fold LOVO clean-trained directed pose classifier (Figure~\ref{fig:calms21}a) leaves symmetric \code{other} nearly flat ($0.957 \to 0.914$) while collapsing directed \code{attack} ($0.790 \to 0.600$, $-19.0\,\text{pp}$), \code{mount} ($0.930 \to 0.748$, $-18.2\,\text{pp}$), \code{investigation} ($0.854 \to 0.714$), and $4$-class Macro-F1 ($0.8825 \to 0.7442$). Crucially, training an explicit \textbf{swap-invariant symmetric-only $19$-fold LOVO classifier} retains \textbf{$0.8698$ Macro-F1} (\code{attack} $0.780$, \code{mount} $0.925$) even at zero identity bits—proving mathematically that identity-free proximity suffices for \emph{undirected} presence, whereas clean-trained directed classifiers suffer both directional feature inversions and swap-boundary velocity spikes, and directional initiator biology ($\mathcal{A}_{\text{init}}$) decays strictly as $1-2\epsilon_{\text{contact}}$.
+  \item \textbf{Real Deployed \code{mouse083} Tracker Rescue Against Official Human GT ($4{,}881$ Frames):} Evaluating Annolid's actual per-frame \code{FastPose}~\cite{annolid2026fastpose} output trajectories directly through the held-out $18$-video LOVO classifier against \textbf{official CalMS21 human ethologist labels} (removing all proxy circularity!) reveals catastrophic real-world collapse: whereas clean official MARS GT pose reaches \textbf{$0.9001$ Macro-F1} (\code{Invest} $0.850$, \code{Mount} $0.889$, \code{Other} $0.962$), \textbf{real \code{fastpose\_raw}} ($40.05\%$ contact swaps, $92.3\%$ dual-mouse detection) collapses to \textbf{$0.3429$ Macro-F1} (\code{Invest} $0.208$, \textbf{\code{Mount} $0.000$}, \code{Other} $0.821$) and attenuates resident-initiated anogenital sniffing $9.0\times$ ($\mathcal{A}^{\star}=+0.787 \to -0.087$). Anchoring tracks with \textbf{real \code{Cutie} VOS ID Guard~\cite{cheng2024cutie}} (\code{fastpose\_cutie\_rescued}, cutting contact swaps $40.05\% \to 0.32\%$) rescues \textbf{$+35.1\,\text{pp}$ official human-GT Macro-F1 to $0.6935$} (\code{Invest} $0.736$, \code{Mount} $0.417$, \code{Other} $0.928$) and restores $+0.818$ initiator asymmetry! The remaining gap to $0.9001$ (\code{Mount} $0.417$ vs.\ $0.889$) stems directly from the $7.4\%$ tight-mount keypoint dropouts—which our $3$-line $5\,\text{px}$ \code{Cutie} mask-touch fallback ($99.90\%$ dual-mask recall, $4{,}876/4{,}881$ frames) resolves locally at $\$0$, lifting $4{,}881$-frame Huddle F1 $40.0\% \to 77.7\%$ ($100.0\%$ on $21/21$ audited windows), while \textbf{Recall-Gated Telemetry} cures sentinel $300\,\text{px}$ dropout poisoning on the same $21$ windows ($76.2\% \to 90.5\%$, Huddle F1 $66.7\% \to 92.3\%$; contradiction \code{thinking\_tokens} $\text{AUROC}=0.850$).
+\end{enumerate}
 
-We verify Equation~\eqref{eq:bsc} empirically across all $4{,}881$ frames of \textbf{CalMS21} \code{mouse083} (Table~\ref{tab:calms21}A, Figure~\ref{fig:calms21}a). In human-keypoint ground truth, the tethered black resident dominates anogenital sniffing $8.4{:}1$ ($628$ vs.\ $75$ frames, $\mathcal{A}_{\text{init}}^{\star}=+0.787$). Under raw \code{FastPose-FP32}—even after applying \emph{optimal global role alignment} ($71.2\%$ dual-frame ID accuracy, $\epsilon_{\text{global}}=0.288$, $7.17\,\text{px}$ oracle median error)—the contact-conditioned swap rate surges to $\epsilon_{\text{AG}}^{\text{GT}}=0.451$. Equation~\eqref{eq:bsc} predicts $|\hat{\mathcal{A}}| = |(1 - 2\times 0.451)\times 0.787| = 0.077$; empirically we observe $|\hat{\mathcal{A}}| = 0.087$ ($\hat{\mathcal{A}} = -0.087$, a \textbf{$9.0\times$ collapse} fabricating a silent scientific false negative!).
+\subsection{Why Cutie VOS Is Indispensable: Real Frame-0 Neural Tracking on Coat-Identical \texorpdfstring{\code{maDLC Tri-Mouse}}{maDLC Tri-Mouse}}
+Because CalMS21 pairs a black resident (mean gray $40.4\pm 11.5$) with a white intruder ($209.2\pm 37.8$, \textbf{$\text{Cohen's } d = 6.03$} across $976$ sampled \code{mouse083} frames), a trivial $3$-line ROI luminance rule achieves $99.6\%$ global ($98.4\%$ close-contact) accuracy on CalMS21. Does neural Cutie VOS genuinely matter outside high-contrast dyads?
+
+We execute five transparent tracking regimes on \textbf{maDLC Tri-Mouse}~\cite{lauer2022multi} ($3$ coat-identical wild-type dark mice \code{mus1--3}; coat luminance $41.3\pm 5.2$, $41.4\pm 4.8$, $39.2\pm 5.1$, \textbf{$\text{Cohen's } d = 0.015$} between \code{mus1} and \code{mus2}, $402\times$ smaller than CalMS21; Figure~\ref{fig:calms21}b):
+\begin{itemize}
+  \item \textbf{Single-Frame Appearance Re-ID Fails:} Across all $8$ sequences ($312$ assignments), ROI luminance Re-ID collapses to \textbf{$47.8\%$ $[42.3\%, 53.3\%]$} ($41.7\%$ for $16$-bin histograms), and during \textbf{close-contact frames ($<110\,\text{px}$, $87$ assignments)} plunges to \textbf{$28.7\%$—below $33.3\%$ random chance!}
+  \item \textbf{Real Unsupervised Pixel-Blob + Hungarian Tracker (Frame-0 Seed, ZERO GT Resets):} Running real connected-component/k-means foreground blob tracking across all $3$ contiguous dense clips (\code{videocompressed11short} \code{f56--66} \& \code{f380--419} + \code{videocompressed06short} \code{f0--53}; $47$ propagated frames / $141$ assignments) stalls at \textbf{$46.1\%$ ($11$ IDSW; $58.6\%$ in close contact)} as dark silhouettes merge into one foreground blob.
+  \item \textbf{Real Frame-0-Seeded Neural \code{Cutie} VOS (\code{CutieEngine} + \code{cutie-sam3-bodyparts.pth}, ZERO GT Resets!):} Seeded \emph{once} on each clip's first frame and propagated purely autonomously at $1.74\,\text{FPS}$ CPU with zero per-frame keypoint inputs or resets, real neural \code{Cutie} achieves \textbf{$100.0\%$ $[97.3\%, 100.0\%]$ ($141/141$) direct keypoint-in-mask identity accuracy, $0$ ID switches, and $0.849$ mean mask IoU across all $29$ consecutive close-contact frames ($87/87$ assignments)}—matching the explicit \textbf{Oracle GT-Keypoint Centroid Hungarian upper bound ($100.0\%$)} using zero per-frame keypoints! This rigorously establishes Q3 for coat-identical multi-animal cohorts.
+\end{itemize}
+
+\subsection{Official CalMS21 5-Video Zero-Behavior-Click Distillation, Cross-Model \& Zoomed-Dyad Ablations}
+Evaluating directly against \textbf{official CalMS21 human ethologist labels} across $5$ full test videos ($N=160$ balanced $1\,\text{s}$ windows; strict $5$-fold LOVO across $2$ male--male attack videos and $3$ male--female mount videos; Table~\ref{tab:calms21_5v} and Figure~\ref{fig:calms21}c) validates Q4 telemetry fusion and offline distillation end-to-end (explicitly distinguishing $0$ \emph{behavior} clicks given MARS/FastPose keypoints from $0$ pose clicks):
+\begin{itemize}
+  \item \textbf{Zero-Shot VLM vs.\ Local Pixel Baselines:} With $0$ behavior clicks and $0$ pose inputs, full-cage \code{gemini-4-neon-medium} reaches \textbf{$76.9\%$ ($0.762$ Macro-F1; \code{mount} $0.795$, \code{other} $0.938$)}—outperforming both $100\%$-human full-cage \code{ResNet-18} ($57.5\%$, $0.574$) and pose-free pair-crop \code{ResNet-18 + Farneback optical flow} ($41.2\%$ PCA+LR / $35.0\%$ HGB, $34.8\,\text{FPS}$ CPU), whose frozen ImageNet embeddings overfit crop scale and bedding texture from $4$ training videos (consistent with Xu et al.'s non-DPI $\mathcal{V}$-information advantage of compact $88$-d pose!).
+  \item \textbf{Telemetry Fusion (Window-Level \& Video-Clustered Inference):} Injecting verified dyadic kinematics lifts VLM accuracy to \textbf{$85.0\%$ ($0.849$ Macro-F1; \code{attack} $0.812$, tying $8{,}000+$-window $18$-video supervised pose)} at $0$ behavior clicks (window-level exact McNemar \textbf{$p=0.0192$}, $20$ fixed vs.\ $7$ broken). Reporting video-clustered inference transparently ($G=5$ videos): the $+8.1\,\text{pp}$ gain concentrates heavily in attack-rich \code{mouse079} ($+30.6\,\text{pp}$) and \code{mouse075} ($+8.3\,\text{pp}$, vs.\ $+3.3, 0.0, -6.7\,\text{pp}$ on mount videos), yielding a wide $G=5$ cluster $95\%$ CI $[-2.1, +20.8]\,\text{pp}$ ($p_{\text{boot}}=0.215$, exact sign-flip $p=0.375$).
+  \item \textbf{Matched-Classifier Distillation \& $100$-Seed Active Review:} Across \textbf{all four matched classifier families} (\code{LogReg} $C=0.1$, tuned \code{LogReg} $C=0.01$, \code{HGB}, and \code{RandomForest}, Table~\ref{tab:calms21_5v}), distilling Q4 VLM labels into an $88$-d local pose student ($>1{,}000\,\text{FPS}$ head) with $+20\%$ uncertainty-guided active review ($26$ clicks) \textbf{matches or exceeds $100\%$-human matched pose across every model class}—peaking at \textbf{$82.5\%$ ($0.825$ Macro-F1) with Random Forest} ($+4.4$ F1 over $100\%$-human RF $0.781$; $0$-behavior-click RF alone reaches $80.1\%$)! Against $100$-seed Monte Carlo random $20\%$ review, uncertainty-guided active review beats \textbf{$100/100$ random draws} at $C=0.1$ ($0.803$ vs.\ $0.742 \pm 0.020$, $+6.0$ F1, \textbf{$p_{\text{MC}}=0.0099$}) and \textbf{$99/100$ draws} at tuned $C=0.01$ ($0.773$ vs.\ $0.738 \pm 0.017$, \textbf{$p_{\text{MC}}=0.0198$}).
+  \item \textbf{Cross-Model, Fast-Tier \& Pose-Free Zoomed-Dyad Ablations ($N=64$ Stratified Slice):} On paired $32$-window slices ($32$ Sturman $+$ $32$ CalMS21): (1) \textbf{Pose-free unsupervised zoomed dyad grids} (\code{neon-medium}, $0$ pose, $0$ telemetry) leap CalMS21 \code{attack} F1 by \textbf{$+19.0\,\text{pp}$ ($0.667 \to 0.857$, matching telemetry!)} and \code{mount} F1 by \textbf{$+9.1\,\text{pp}$ ($0.842 \to 0.933$)} while cutting thinking tokens $18\%$ ($896 \to 731$, Macro-F1 $0.833 \to 0.851$, $\text{AUROC}_{\text{think}}=0.904$)—proving that full-cage spatial downsampling, not missing keypoints, drove much of zero-shot's \code{attack} deficit (Eq.~\eqref{eq:grid_dpi}); (2) \textbf{Fast reasoning tier (\code{gemini-4-neon-low})} slashes thinking tokens \textbf{$2.2$--$3.1\times$} ($506$ Sturman, $355$ CalMS21) while preserving accuracy ($59.4\%$ vs.\ $56.2\%$ Sturman; $90.6\%$ vs.\ $87.5\%$ CalMS21) and \code{thinking\_tokens} AUROC ($0.770$--$0.775$); and (3) \textbf{Cross-family \code{claude-opus-5-5-high}} achieves \textbf{$81.2\%$ ($0.807$ M-F1, $0.933$ \code{attack} F1, $7.6\,\text{s}$ latency)} on CalMS21 telemetry while exposing $0$ thinking tokens ($\text{AUROC}_{\text{think}}=0.500$), where Annolid cleanly falls back to verbalized \code{self\_conf} ($\text{AUROC}=0.853$).
+\end{itemize}
 
 \begin{table}[t]
   \centering
-  \caption{\textbf{Experiment 2 (\textbf{CalMS21} \code{mouse083}):} Complete $4{,}881$-frame local tracker ladder (top) and $21$ real $1\,\text{s}$ social windows comparing local mask-touch rescue against closed-loop Recall-Gated VLM (bottom).}
-  \label{tab:calms21}
+  \caption{\textbf{Experiment 2C (Official CalMS21 Task 1, $5$ Test Videos, $N=160$, Strict $5$-Fold LOVO):} Direct evaluation against official human labels across matched classifier families and $100$-seed MC random review. Asterisks (*) denote $0$ human \emph{behavior} clicks given MARS/FastPose keypoints.}
+  \label{tab:calms21_5v}
   \scriptsize
-  \renewcommand{\arraystretch}{1.09}
-  \setlength{\tabcolsep}{2.1pt}
+  \renewcommand{\arraystretch}{1.07}
+  \setlength{\tabcolsep}{1.6pt}
   \resizebox{\columnwidth}{!}{%
-  \begin{tabular}{@{}l r r r r@{}}
+  \begin{tabular}{@{}l r r r r r r@{}}
     \toprule
-    \multicolumn{5}{@{}l}{\textbf{A. Full $4{,}881$-Frame Session (6 Pose-Derived States, $\mathcal{A}^{\star}=+0.787$)}} \\
-    Tracker / Method & Acc & M-F1 & Huddle F1 & $\mathcal{A}_{\text{init}}$ ($\epsilon_{\text{AG}}$) \\
+    Method (Behavior Labels / Head) & Acc & M-F1 & Atk & Inv & Mnt & Oth \\
     \midrule
-    Raw \code{FastPose} (Opt.\ Global ID) & $75.7\%$ & $57.6\%$ & $39.7\%$ & $-0.087$ ($0.451$) \\
-    \code{FastPose} + 3-Line Luma Re-ID & $81.7\%$ & $72.8\%$ & $39.7\%$ & $+0.824$ ($0.000$) \\
-    \code{FastPose} + Motion Tracklets (18) & $82.2\%$ & $73.7\%$ & $40.8\%$ & $+0.827$ ($0.000$) \\
-    \code{FastPose} + Cutie VOS Rescued & $81.8\%$ & $72.7\%$ & $40.0\%$ & $+0.818$ ($0.000$) \\
-    \code{FastPose} + Cutie + \code{filter\_pose} & $83.6\%$ & $75.5\%$ & $47.2\%$ & $+0.812$ ($0.000$) \\
-    \rowcolor{annolidbg}
-    \code{FastPose} + Cutie + $5\,\text{px}$ Mask-Touch & $88.6\%$ & $80.1\%$ & $\best{77.7\%}$ & $+0.818$ ($0.000$) \\
-    \rowcolor{annolidbg}
-    \code{FastPose} + Cutie Cleaned + Touch & $\best{89.2\%}$ & $\best{81.4\%}$ & $77.4\%$ & $\best{+0.812}$ ($0.000$) \\
+    18-Vid Official Pose ($8{,}000{+}\text{w}$ H, HGB) & $\best{86.9\%}$ & $\best{86.7\%}$ & $\best{81.2\%}$ & $\best{83.2\%}$ & $\best{87.2\%}$ & $\best{95.2\%}$ \\
+    Matched Pose ($128\text{w}$ H, LR $C{=}0.1 / 0.01$) & $73.8 / 76.2$ & $74.1 / 76.6$ & $60.8 / 70.1$ & $75.6 / 72.3$ & $66.7 / 72.1$ & $93.3 / 91.9$ \\
+    Matched Pose ($128\text{w}$ H, HGB / RF) & $71.9 / 78.1$ & $72.3 / 78.1$ & $56.8 / 67.5$ & $64.3 / 72.9$ & $78.5 / 79.5$ & $89.5 / 92.5$ \\
+    Sup.\ Local ResNet-18 (Full / Pair-Crop) & $57.5 / 41.2$ & $57.4 / 39.9$ & $51.3 / 20.7$ & $48.8 / 36.4$ & $61.2 / 37.4$ & $68.3 / 65.1$ \\
     \midrule
-    \multicolumn{5}{@{}l}{\textbf{B. $21$ Real $1\,\text{s}$ Windows (6 Huddle, 6 Res-AG, 3 N2N, 6 Sep)}} \\
-    Method & Cost/Win & Acc (95\% CI) & M-F1 & Huddle F1 \\
+    Zero-Shot VLM ($0$ clicks, $0$ pose) & $76.9\%$ & $76.2\%$ & $62.1\%$ & $69.4\%$ & $79.5\%$ & $93.8\%$ \\
+    \rowcolor{annolidbg}
+    \textbf{Q4 Telemetry VLM ($0$ beh.\ clicks*)} & $\best{85.0\%}$ & $\best{84.9\%}$ & $\best{81.2\%}$ & $80.9\%$ & $84.6\%$ & $92.9\%$ \\
     \midrule
-    Raw \code{FastPose} (Opt.\ ID) & $\$0$ & $71.4\%$ $[50,86]$ & $71.5\%$ & $28.6\%$ \\
-    Luma Re-ID / Motion / Cutie Pose & $\$0$ & $76.2\%$ $[55,89]$ & $74.8\%$ & $28.6\%$ \\
-    Telemetry VLM (Poisoned Legacy) & $\$0.056$ & $76.2\%$ $[55,89]$ & $71.5\%$ & $66.7\%$ \\
+    0-Beh-Clk Distill Pose (LR $C{=}0.1 / 0.01$)* & $75.0 / 73.8$ & $74.9 / 74.2$ & $66.7 / 68.4$ & $69.8 / 69.9$ & $70.6 / 65.1$ & $92.5 / 93.3$ \\
     \rowcolor{annolidbg}
-    \textbf{Recall-Gated VLM (Fixed!)} & $\$0.039$ & $90.5\%$ $[71,97]$ & $88.9\%$ & $92.3\%$ \\
-    Pose-Free VLM (\code{neon-high}) & $\$0.043$ & $90.5\%$ $[71,97]$ & $88.9\%$ & $92.3\%$ \\
+    \textbf{0-Beh-Clk Distill Pose (HGB / RF)*} & $79.4 / 80.0$ & $79.3 / 80.1$ & $75.4 / 74.3$ & $75.3 / 72.5$ & $75.3 / 81.0$ & $91.4 / 92.5$ \\
+    +20\% Random ($100$-seed MC, LR $C{=}0.1$) & $74.3\pm 2.0$ & $74.2\pm 2.0$ & — & — & — & — \\
     \rowcolor{annolidbg}
-    \textbf{Cutie + $5\,\text{px}$ Mask-Touch} & $\best{\$0}$ & $\best{100.0\%}$ $[85,100]$ & $\best{100.0\%}$ & $\best{100.0\%}$ \\
+    \textbf{+20\% Active Pose (LR $C{=}0.1 / 0.01$, $26$ H)} & $80.0 / 76.9$ & $80.3 / 77.3$ & $76.1 / 72.0$ & $78.6 / 75.6$ & $72.9 / 69.7$ & $93.3 / 91.9$ \\
+    \rowcolor{annolidbg}
+    \textbf{+20\% Active Pose (HGB / RF, $26$ H)} & $80.0 / \best{82.5}$ & $80.0 / \best{82.5}$ & $73.7 / 75.3$ & $75.6 / 78.6$ & $79.5 / \best{82.5}$ & $91.1 / 93.7$ \\
     \bottomrule
   \end{tabular}%
   }
 \end{table}
-
-\subsection{Local Regions Beat VLMs on Huddles—and Recall Gating Closes the Loop}
-Testing realistic System-1 baselines yields two decisive engineering insights that refine our thesis:
-\begin{enumerate}
-  \item \textbf{Honest credit to simple baselines vs.\ Cutie VOS:} Because CalMS21 pairs a black mouse with a white mouse, a $3$-line per-frame ROI luminance Re-ID baseline matches Cutie VOS on identity locking ($72.8\%$ vs.\ $72.7\%$ Macro-F1; $\mathcal{A}_{\text{init}}=+0.824$ vs.\ $+0.818$), while motion linking reaches $73.7\%$ only after re-identifying $18$ fragmented tracklets. Thus, Cutie VOS is specifically indispensable for (a) \emph{coat-identical conspecifics} (e.g., two C57BL/6 mice where luminance fails) and (b) \emph{dense mask-level huddle recovery}.
-  \item \textbf{Regions before VLMs ($100.0\%$ at $\$0$):} Every pose-only tracker—including \code{Cutie-Rescued} and \code{filter\_pose}—stalls at $28.6\%$ Huddle F1 on the $21$ windows ($40.0\%$--$47.2\%$ across $4{,}881$ frames) because single-frame detectors drop the occluded mouse. Yet Cutie tracks \emph{both} body masks at \textbf{$99.90\%$ dual-mask recall ($4{,}876/4{,}881$ frames)}. Adding a $3$-line \textbf{$5\,\text{px}$ Cutie RLE mask-touch fallback} whenever a pose drops out leaps $4{,}881$-frame Huddle F1 by \textbf{$+37.8\,\text{pp}$} ($40.0\% \to 77.7\%$; $81.4\%$ Macro-F1 with \code{filter\_pose}) and achieves \textbf{$100.0\%$ accuracy ($21/21$, $[84.5\%,100.0\%]$) and $100.0\%$ Huddle F1} on the $21$ social windows at zero API cost—exceeding even \code{gemini-4-neon-high} Pose-Free VLM ($90.5\%$, McNemar $p=0.50$)! This is the clearest validation of Q3: \emph{never pay for a VLM to patch pose dropouts when dense local VOS masks already solve contact topology}.
-  \item \textbf{Closed-Loop Cure of Sentinel Telemetry Poisoning:} In our legacy unvalidated run, injecting sentinel $300\,\text{px}$ dropout distances degraded VLM accuracy from $90.5\% \to 76.2\%$ (Huddle F1 $92.3\% \to 66.7\%$), while spiking internal \code{thinking\_tokens} up to $32{,}071$ ($\text{AUROC}=0.850$, Figure~\ref{fig:calms21}c). Re-running the exact same $21$ windows with Annolid's fixed \textbf{Recall-Gated Telemetry} (suppressing distances whenever $\text{recall}_w < 0.95$ and supplying real speed, recall, and mask-touch fraction) \textbf{restored $90.5\%$ accuracy ($88.9\%$ Macro-F1, $92.3\%$ Huddle F1)} with zero regressions ($3/3$ poisoned windows cured, McNemar $p=0.25$).
-\end{enumerate}
 
 % =========================================================================
 % Section 5: Experiment 3 — When You DO Need Pose (MARS)
@@ -387,62 +468,47 @@ Testing realistic System-1 baselines yields two decisive engineering insights th
 \begin{figure*}[t]
   \centering
   \includegraphics[width=\textwidth]{fig4_mars_pose_bootstrap_and_downstream.pdf}
-  \caption{\textbf{When You DO Need Pose (Caltech MARS): Compute-Matched Effort Scaling, Regime Gains, and True $0$-Click (\code{last.pt}) Downstream FastPose.} \textbf{(a)} Zero-shot PCK@10\% ($24$ paired mice / $168$ kps) plotted against \textbf{TOTAL summed thinking tokens/mouse} (log scale) with consistent view-count curves: 1-view Kawakita baseline (dashed gray), 2-view mask-guarded (solid teal), 3-view (blue diamonds), 4-view ensemble (gold star, $79.2\%$), and fair native-pixel vs.\ $0$--$1000$ \code{Claude Opus 5.5} ($46.4\%$ / $48.8\%$). \textbf{(b)} Stratified regime breakdown (*using oracle SAM~2.1 target contours). \textbf{(c)} Downstream $3$-seed \code{FastPose-SuperMouse} evaluated across \emph{all $400$ held-out MARS mice} ($2{,}800$ kps) using \textbf{zero-val-leakage \code{last.pt}} checkpoints (error bars: sample SD, \code{ddof=1}) alongside $100\%$-recall oracle-mask \code{Cutie-BodyPartSeg v2}.}
+  \caption{\textbf{When You DO Need Pose (Caltech MARS): Compute-Matched Effort Scaling, Regime Gains, and True $0$-Click (\code{last.pt}) Downstream FastPose.} \textbf{(a)} Zero-shot PCK@10\% ($24$ paired mice / $168$ kps) plotted against \textbf{TOTAL summed thinking tokens/mouse} (log scale) across consistent view-count curves plus native-pixel vs.\ $0$--$1000$ \code{Claude Opus 5.5}. \textbf{(b)} Stratified regime breakdown (*using oracle SAM~2.1~\cite{ravi2024sam2} target contours). \textbf{(c)} Downstream $3$-seed \code{FastPose-SuperMouse} across \emph{all $400$ held-out MARS mice} ($2{,}800$ kps) using \textbf{zero-val-leakage \code{last.pt}} checkpoints (SD \code{ddof=1}) alongside $100\%$-recall oracle-mask \code{Cutie-BodyPartSeg v2}.}
   \label{fig:mars_pose}
 \end{figure*}
 
 \subsection{Compute-Matched Zero-Shot Scaling \& Fair Cross-Family Audit}
-On $24$ stratified paired MARS mice ($12$ frames, $168$ keypoints), Table~\ref{tab:mars_zs} and Figure~\ref{fig:mars_pose}a--b reproduce Kawakita~\cite{kawakita2026keypoint} across four \code{gemini-4-neon} tiers plus \code{claude-opus-5-5-high}, reporting exact \textbf{\#Calls}, \textbf{TOTAL summed thinking tokens}, \textbf{TOTAL wall-clock seconds}, and \textbf{reference USD/mouse}:
-\begin{itemize}
-  \item \textbf{Consistent multi-scale gains—with honest multiple-comparison inference:} Annolid's mask-guarded multi-view fusion lifts PCK@10\% at \code{low} ($66.1\% \to 70.8\%$), \code{medium} ($68.5\% \to 73.8\%$), \code{high} ($74.4\% \to 76.8\%$ 3-view), and \code{xhigh} ($72.0\% \to 76.2\%$ 3-view), peaking at \textbf{$79.2\%$ PCK@10\%} ($81.0\%$ on \code{close\_social}, $90.5\%$ on Black C57BL/6) in the $4$-view \code{XHigh+High} ensemble ($209.9\text{k}$ total thinking tokens, $\$2.22$/mouse). Against Kawakita \code{xhigh\_full}, the paired frame-cluster delta is $+7.14\,\text{pp}$ ($95\%$ CI $[+0.60,+17.26]$, unadjusted Phipson--Smyth $p_{\text{boot}}=0.050$), which does \emph{not} survive Holm--Bonferroni correction across $7$ planned comparisons ($p_{\text{Holm}}=0.349$; exact $2^{12}$ sign-flip $p=0.156$) and narrows to $+4.76\,\text{pp}$ ($p_{\text{boot}}=0.291$) against the strongest $1$-call baseline (\code{high\_full}, $74.4\%$) or $+3.11\,\text{pp}$ ($p_{\text{boot}}=0.084$) when removing the single high-leverage outlier \code{MARS\_top\_08295\_black}. Accordingly, we emphasize \textbf{practical effect size and independent $40$-mouse mask-free replication} rather than claiming $p<0.05$ family-wise significance on $12$ frames.
-  \item \textbf{Fair native-pixel Claude audit:} Re-querying \code{claude-opus-5-5-high} using native crop pixel coordinates (matching Annolid's production default) scored $46.4\%$ PCK@10\% (vs.\ $48.8\%$ in $0$--$1000$, though lifting \code{close\_social} from $52.4\% \to 61.9\%$), proving the $\sim 25\,\text{pp}$ gap relative to \code{gemini-4-neon} is not a coordinate-scale artifact.
-\end{itemize}
+On $24$ stratified paired MARS mice ($12$ frames, $168$ keypoints), Table~\ref{tab:mars_zs} and Figure~\ref{fig:mars_pose}a--b reproduce Kawakita~\cite{kawakita2026keypoint} across four \code{gemini-4-neon} tiers plus \code{claude-opus-5-5-high} reporting exact \textbf{\#Calls}, \textbf{TOTAL summed thinking tokens}, and \textbf{reference USD/mouse}. Annolid's mask-guarded multi-view fusion improves PCK@10\% at \code{low} ($66.1 \to 70.8\%$), \code{medium} ($68.5 \to 73.8\%$, lowest mean error $\best{17.13}\,\text{px}$), and \code{xhigh} ($72.0 \to 75.6\%$/$76.2\%$), while \code{high\_2v} ties \code{high\_full} overall at $74.4\%$ (lifting \code{close\_social} $66.7 \to 78.6\%$) and \code{high\_3v} advances to $76.8\%$, peaking at \textbf{$79.2\%$ PCK@10\%} ($81.0\%$ \code{close\_social}) in the $4$-view \code{XHigh+High} ensemble. Because the $+7.14\,\text{pp}$ paired delta vs.\ \code{xhigh\_full} ($p_{\text{boot}}=0.050$, $p_{\text{Holm}}=0.349$, sign-flip $p=0.156$; $+3.11\,\text{pp}$, $p_{\text{boot}}=0.084$ excluding single outlier \code{MARS\_top\_08295\_black}) is underpowered on $12$ frames, we emphasize practical effect size and independent $40$-mouse mask-free downstream transfer. Re-querying \code{Claude Opus 5.5} in native pixel coordinates scored $46.4\%$ PCK@10\% / $70.2\%$ PCK@20\% (vs.\ $48.8\%$ / $71.4\%$ in $0$--$1000$), confirming the $\sim 25\,\text{pp}$ gap is not a coordinate-scale artifact.
 
 \begin{table*}[t]
   \centering
-  \caption{\textbf{Experiment 3A (Caltech MARS Zero-Shot, $24$ Paired Mice / $168$ Keypoints):} Exact verified metrics from \code{mars\_remediated\_audit.json} reporting \textbf{TOTAL summed compute} per mouse across all views. Asterisks (*) denote GT-seeded SAM~2.1 oracle target contours.}
+  \caption{\textbf{Experiment 3A (Caltech MARS Zero-Shot, $24$ Paired Mice / $168$ Keypoints):} Exact verified metrics from \code{mars\_remediated\_audit.json} reporting \textbf{TOTAL summed compute} per mouse across all views with explicit paired entries for every merged row. Asterisks (*) denote GT-seeded SAM~2.1~\cite{ravi2024sam2} oracle target contours.}
   \label{tab:mars_zs}
   \footnotesize
-  \renewcommand{\arraystretch}{1.08}
-  \setlength{\tabcolsep}{3.5pt}
+  \renewcommand{\arraystretch}{1.06}
+  \setlength{\tabcolsep}{3.0pt}
   \resizebox{\textwidth}{!}{%
   \begin{tabular}{@{}l l r r r r r r r r r@{}}
     \toprule
     Condition / Method & Model(s) & Calls & \textbf{PCK@10 (95\% CI)} & PCK@20 & Med px & Mean px & Close Soc. & Tot Think & Wall s & Ref USD \\
     \midrule
-    Claude Opus 5.5 ($0$--$1000$ Crop)* & \code{opus-5-5-high} & $1$ & $48.8\%$ $[33.9, 62.5]$ & $71.4\%$ & $17.27$ & $34.32$ & $52.4\%$ & $0$ & $17.6$ & $\$0.60$ \\
-    Claude Opus 5.5 (Native Pixels)* & \code{opus-5-5-high} & $1$ & $46.4\%$ $[31.0, 60.7]$ & $69.6\%$ & $20.74$ & $35.31$ & $61.9\%$ & $0$ & $19.8$ & $\$0.61$ \\
-    \midrule
-    Kawakita Full-Frame (1-View) & \code{neon-low} & $1$ & $66.1\%$ $[51.8, 78.6]$ & $84.5\%$ & $10.95$ & $18.29$ & $64.3\%$ & $1{,}398$ & $20.7$ & $\$0.06$ \\
-    Annolid Multi-Scale (2-View)* & \code{neon-low} & $2$ & $70.8\%$ $[56.0, 83.9]$ & $85.1\%$ & $10.55$ & $17.74$ & $64.3\%$ & $3{,}159$ & $43.8$ & $\$0.11$ \\
-    Kawakita Full-Frame (1-View) & \code{neon-medium} & $1$ & $68.5\%$ $[54.2, 81.6]$ & $84.5\%$ & $10.77$ & $18.24$ & $64.3\%$ & $5{,}967$ & $54.8$ & $\$0.10$ \\
-    Annolid Multi-Scale (2-View)* & \code{neon-medium} & $2$ & $73.8\%$ $[61.3, 85.1]$ & $85.7\%$ & $10.60$ & $17.13$ & $73.8\%$ & $14{,}870$ & $128.2$ & $\$0.21$ \\
+    Claude Opus 5.5 ($0$--$1000$ / px)* & \code{opus-5-5-high} & $1$ & $48.8\% / 46.4\%$ & $71.4 / 70.2\%$ & $17.27 / 20.74$ & $34.32 / 35.31$ & $52.4 / 61.9\%$ & $0$ & $17.6 / 19.8$ & $\$0.60 / \$0.61$ \\
+    Kawakita Full-Frame (1-View) & \code{neon-low / med} & $1$ & $66.1\% / 68.5\%$ & $84.5 / 84.5\%$ & $10.95 / 10.77$ & $18.29 / 18.24$ & $64.3 / 64.3\%$ & $1.4\text{k} / 6.0\text{k}$ & $20.7 / 54.8$ & $\$0.06 / \$0.10$ \\
+    Annolid Multi-Scale (2-View)* & \code{neon-low / med} & $2$ & $70.8\% / 73.8\%$ & $85.1 / 85.7\%$ & $10.55 / 10.60$ & $17.74 / \best{17.13}$ & $64.3 / 73.8\%$ & $3.2\text{k} / 14.9\text{k}$ & $43.8 / 128.2$ & $\$0.11 / \$0.21$ \\
     Kawakita Full-Frame (1-View) & \code{neon-high} & $1$ & $74.4\%$ $[57.7, 88.7]$ & $\best{86.9\%}$ & $10.99$ & $18.65$ & $66.7\%$ & $27{,}320$ & $208.7$ & $\$0.30$ \\
-    Annolid Mask-Guarded 2-View* & \code{neon-high} & $2$ & $74.4\%$ $[57.1, 88.1]$ & $85.7\%$ & $10.43$ & $21.99$ & $78.6\%$ & $61{,}560$ & $473.3$ & $\$0.67$ \\
-    Annolid Mask-Guarded 3-View* & \code{neon-high} & $3$ & $76.8\%$ $[62.5, 89.3]$ & $86.3\%$ & $9.65$ & $\best{17.32}$ & $78.6\%$ & $87{,}072$ & $691.9$ & $\$0.95$ \\
-    \midrule
+    Annolid Mask-Guarded 2- / 3-View* & \code{neon-high} & $2 / 3$ & $74.4\% / 76.8\%$ & $81.6 / 86.3\%$ & $10.43 / 9.65$ & $21.99 / 17.32$ & $78.6 / 78.6\%$ & $61.6\text{k} / 87.1\text{k}$ & $473 / 692$ & $\$0.67 / \$0.95$ \\
     Kawakita Full-Frame (1-View) & \code{neon-xhigh} & $1$ & $72.0\%$ $[56.6, 85.1]$ & $82.1\%$ & $11.72$ & $26.06$ & $57.1\%$ & $69{,}806$ & $521.1$ & $\$0.73$ \\
-    Annolid SAM-Contour Crop* & \code{neon-xhigh} & $1$ & $72.6\%$ $[60.7, 83.3]$ & $85.1\%$ & $10.20$ & $18.39$ & $69.1\%$ & $78{,}490$ & $582.8$ & $\$0.82$ \\
-    Annolid Dual-Context (1-Call)* & \code{neon-xhigh} & $1$ & $70.8\%$ $[57.1, 83.3]$ & $83.3\%$ & $9.58$ & $19.53$ & $61.9\%$ & $65{,}532$ & $483.2$ & $\$0.68$ \\
-    Annolid Mask-Guarded 2-View* & \code{neon-xhigh} & $2$ & $75.6\%$ $[63.1, 87.5]$ & $85.1\%$ & $\best{9.54}$ & $17.89$ & $73.8\%$ & $148{,}297$ & $1{,}103.9$ & $\$1.55$ \\
-    Annolid Mask-Guarded 3-View* & \code{neon-xhigh} & $3$ & $76.2\%$ $[64.9, 86.9]$ & $\best{86.9\%}$ & $9.78$ & $17.60$ & $73.8\%$ & $213{,}829$ & $1{,}587.1$ & $\$2.23$ \\
+    Annolid Mask-Guarded 2- / 3-View* & \code{neon-xhigh} & $2 / 3$ & $75.6\% / 76.2\%$ & $85.1 / \best{86.9\%}$ & $\best{9.54} / 9.78$ & $17.89 / 17.60$ & $73.8 / 73.8\%$ & $148\text{k} / 214\text{k}$ & $1104 / 1587$ & $\$1.55 / \$2.23$ \\
     \rowcolor{annolidbg}
-    \textbf{Annolid XHigh+High 4-View*} & \code{xhigh+high} & $4$ & $\best{79.2\%}$ $[67.9, 89.3]^\dagger$ & $85.7\%$ & $9.58$ & $17.57$ & $\best{81.0\%}$ & $209{,}857$ & $1{,}577.2$ & $\$2.22$ \\
+    \textbf{Annolid XHigh+High 4-View*} & \code{xhigh+high} & $4$ & $\best{79.2\%}$ $[67.9, 89.3]^\dagger$ & $85.7\%$ & $9.58$ & $17.57$ & $\best{81.0\%}$ & $209{,}857$ & $1{,}577.2$ & $\$2.21$ \\
     \bottomrule
   \end{tabular}%
   }
-  \vspace{2pt}
-  {\scriptsize $^\dagger$Vs.\ Kawakita \code{xhigh\_full}: $+7.14\,\text{pp}$ ($95\%$ CI $[+0.60,+17.26]$, $p_{\text{boot}}=0.050$, $p_{\text{Holm}}=0.349$, exact $2^{12}$ sign-flip $p=0.156$); vs.\ strongest 1-call \code{high\_full}: $+4.76\,\text{pp}$ ($p_{\text{boot}}=0.291$).}
+  \vspace{1pt}
+  {\scriptsize $^\dagger$Vs.\ \code{xhigh\_full}: $+7.14\,\text{pp}$ ($p_{\text{boot}}=0.050$, $p_{\text{Holm}}=0.349$, sign-flip $p=0.156$; excl.\ \code{08295\_black}: $+3.11\,\text{pp}$, $p_{\text{boot}}=0.084$); vs.\ \code{high\_full}: $+4.76\,\text{pp}$ ($p_{\text{boot}}=0.291$).}
 \end{table*}
 
 \subsection{True \texorpdfstring{$0$}{0}-Click Downstream \texorpdfstring{\code{FastPose}}{FastPose} (\texorpdfstring{\code{last.pt}}{last.pt}) \& \texorpdfstring{\code{Cutie-BPS v2}}{Cutie-BPS v2}}
-On $N=20$ independent MARS training frames ($40$ mice / $280$ keypoints, strictly outside a $\pm 15$-frame guard band around \code{mars\_eval\_400}, \textbf{$100\%$ mask-free}), Annolid's coarse-to-fine self-crop (\code{xhigh} full-frame $\to$ Pass-1 keypoint $+45\%$ $2\times$ CLAHE crop $\to$ \code{high}) lifted training-label accuracy from $88.2\%$ ($8.33\,\text{px}$) to \textbf{$91.1\%$ PCK@10\%} ($7.39\,\text{px}$, $-24.3\%$ error rate), and to $94.3\%$ after reviewing $20\%$ ($56/280$) highest-composite-uncertainty keypoints.
-
-To eliminate any hidden human validation leakage from checkpoint selection, we verified in \code{annolid/pose/trainer.py} that \code{train\_fastpose} runs a deterministic $45$-epoch cosine schedule (\code{early\_stop\_patience=0}) where \code{val\_samples} never influences gradients, learning rates, augmentation, or EMA—and confirmed that \textbf{$12/12$ runs peaked at epoch $45$ (\code{last.pt} $\equiv$ \code{best.pt})}. Evaluating \code{last.pt} across all $400$ held-out mice ($2{,}800$ kps; Table~\ref{tab:downstream}, Figure~\ref{fig:mars_pose}c) confirms that truly $0$-human-click \code{Annolid MS} beats Kawakita \code{XHigh} on $3/3$ seeds ($46.59\pm 1.07\%$ vs.\ $45.73\pm 0.97\%$; paired $\Delta=+0.86\pm 0.80\,\text{pp}$, $t_2=1.86, p=0.204$) and recovers \textbf{$98.1\%$ of Human-GT PCK@10\% and $99.9\%$ of Human-GT PCK@20\%} ($70.36\%$ vs.\ $70.44\%$). Adding $56$ reviewed clicks ($20\%$) reaches $70.75\%$ PCK@20\% ($+0.31\,\text{pp}$ over $280$-click Human GT). Juxtaposing \code{FastPose} ($94.2\%$--$95.0\%$ recall, $54\,\text{FPS}$ CPU) against our $581\,\text{KB}$ chirality-free \code{Cutie-BodyPartSeg v2}~\cite{annolid2026parts} (evaluated on oracle SAM instance masks: $100\%$ recall, $76.3\%$ PCK@20\% at $1\times$ / $15.5\,\text{ms/ROI}$ head-only vs.\ $76.4\%$ D4-TTA / $118.4\,\text{ms/ROI}$, and $78.4\%$ under $4{,}200$ weak keypoints from $N=600$ mice; $1.47\,\text{FPS}$ Cutie CPU backbone) highlights the exact Q2--Q3 complementarity.
+On $N=20$ independent, \textbf{$100\%$ mask-free} MARS training frames ($40$ mice / $280$ kps outside a $\pm 15$-frame guard band), Annolid's coarse-to-fine self-crop lifted training-label accuracy from $88.2\%$ to \textbf{$91.1\%$ PCK@10\%} ($7.39\,\text{px}$, $-24.3\%$ error), and $94.3\%$ after reviewing $20\%$ ($56/280$) highest-uncertainty keypoints. Evaluating deterministic $45$-epoch \textbf{zero-validation-leakage \code{last.pt}} checkpoints~\cite{annolid2026fastpose} across all $400$ held-out mice ($2{,}800$ kps; Table~\ref{tab:downstream}, Figure~\ref{fig:mars_pose}c) confirms that $0$-click \code{Annolid MS} beats Kawakita \code{XHigh} on $3/3$ seeds ($46.6\pm 1.1\%$ vs.\ $45.7\pm 1.0\%$) and recovers \textbf{$98.1\%$ of Human-GT PCK@10\% and $99.9\%$ of Human-GT PCK@20\%} ($70.4\%$ vs.\ $70.4\%$), while $56$ reviewed clicks ($20\%$) reach $70.8\%$ PCK@20\% ($+0.3\,\text{pp}$ over $280$-click Human GT). Conditioned on \code{FastPose}'s $94.2\%$ detected instances, $0$-click \code{Annolid MS} achieves $49.5\%$ PCK@10\% / $74.7\%$ PCK@20\%, narrowing the apparent gap to $581\,\text{KB}$ chirality-free \code{Cutie-BodyPartSeg v2}~\cite{annolid2026parts} ($76.3\%$ PCK@20\% $0$-label synthetic / $78.4\%$ weak-$4{,}200$ MARS KPs, evaluated on $100\%$-recall oracle SAM masks) to $1.6\,\text{pp}$ while confirming why Q3 mask conditioning shines under heavy occlusion.
 
 \begin{table}[t]
   \centering
-  \caption{\textbf{Experiment 3B (All $400$ Held-Out MARS Mice / $2{,}800$ KPs):} True $0$-human-validation-leakage $3$-seed \code{FastPose-SuperMouse} (\code{last.pt}, SD \code{ddof=1}) vs.\ oracle-mask \code{Cutie-BodyPartSeg v2}.}
+  \caption{\textbf{Experiment 3B (All $400$ Held-Out MARS Mice / $2{,}800$ KPs):} Zero-val-leakage $3$-seed \code{FastPose-SuperMouse} (\code{last.pt}, SD \code{ddof=1}) vs.\ oracle-mask \code{Cutie-BodyPartSeg v2}~\cite{annolid2026parts}.}
   \label{tab:downstream}
   \scriptsize
   \renewcommand{\arraystretch}{1.08}
@@ -455,169 +521,175 @@ To eliminate any hidden human validation leakage from checkpoint selection, we v
     Zero-Shot \code{SuperMouse} & $0$ & $59.2\%$ & $23.6\%$ & $34.2\%$ & $27.11$ \\
     Kawakita \code{XHigh} $\to$ FP (\code{last.pt}) & $0$ & $94.4\%$ & $45.7\pm 1.0\%$ & $69.7\%$ & $18.77$ \\
     \rowcolor{annolidbg}
-    Annolid MS $\to$ FP (\code{last.pt}) & $\best{0}$ & $94.2\%$ & $46.6\pm 1.1\%$ & $70.4\%$ & $18.40$ \\
+    Annolid MS $\to$ FP (\code{last.pt})$^\dagger$ & $\best{0}$ & $94.2\%$ & $46.6\pm 1.1\%$ & $70.4\%$ & $18.40$ \\
     \rowcolor{annolidbg}
     Annolid MS+20\% Rev (\code{last.pt}) & $56$ & $94.4\%$ & $47.0\pm 1.4\%$ & $\best{70.8\%}$ & $18.29$ \\
     Human GT Oracle $\to$ FP (\code{last.pt}) & $280$ & $95.0\%$ & $47.5\pm 1.6\%$ & $70.4\%$ & $18.21$ \\
     \midrule
-    \code{Cutie-BPS v2} (Sim v3, $1\times$)* & $0$ & $100\%$ & $49.3\%$ & $69.7\%$ & $16.56$ \\
-    \code{Cutie-BPS v2} (0-Lbl Dist., $1\times$)* & $0$ & $100\%$ & $\best{56.6\%}$ & $76.3\%$ & $\best{14.24}$ \\
-    \code{Cutie-BPS v2} (0-Lbl Dist., D4)* & $0$ & $100\%$ & $56.8\%$ & $76.4\%$ & $14.24$ \\
+    \code{Cutie-BPS v2} (0-Lbl Synth., $1\times$)* & $0$ & $100\%$ & $\best{56.6\%}$ & $76.3\%$ & $\best{14.24}$ \\
     \code{Cutie-BPS v2} (Weak $4{,}200$ KP, D4)* & $4{,}200$ & $100\%$ & $56.4\%$ & $\best{78.4\%}$ & $14.55$ \\
     \bottomrule
   \end{tabular}%
   }
+  \vspace{1pt}
+  {\scriptsize $^\dagger$Conditional on $94.2\%$ detected instances: $49.5\%$ PCK@10 / $74.7\%$ PCK@20. *Evaluated on oracle SAM~2.1 masks.}
 \end{table}
 
 % =========================================================================
-% Section 6: Epistemic Uncertainty, Cohort Economics & Negative Results
+% Section 6: Mondrian Conformal Calibration, Cohort Economics & Negative Results
 % =========================================================================
-\section{Epistemic Uncertainty, Cohort Economics \& Four Honest Negative Results}
-\label{sec:negatives}
+\section{Mondrian Conformal Calibration, Cohort Economics \& Five Negative Results}
+\label{sec:conformal}
 
 \begin{figure*}[t]
   \centering
   \includegraphics[width=\textwidth]{fig5_thinking_tokens_and_negative_results.pdf}
-  \caption{\textbf{Complete Epistemic Uncertainty Audit (Zero Selective Omission) and $100$-Hour Cohort Economics.} \textbf{(a)} Error-detection AUROC across \emph{all} evaluated MARS, \code{OFT\_54}, and CalMS21 conditions, including non-pseudoreplicated mouse-level AUROC ($N=24$, gold diamonds) alongside keypoint/window bars (verbalized confidence, \code{thinking\_tokens}, and composite rank) and the asymmetric $3$-model consensus reference ($0.627$--$0.633$, dashed coral). \textbf{(b)} $100$-hour cohort reference API cost (log USD) and sequential throughput: one-time VLM bootstrapping ($20$ frames, $\$44.80$) distilled into a local student ($54\,\text{FPS}$) is $>300\times$ cheaper than continuous online VLM routing ($\$13.2\text{k}$--$\$31.5\text{k}$), which suffers the \textbf{CalMS21 Token-Savings Mirage} ($23.8\%$ calls saved $=$ only $2.6\%$ thinking tokens / $6.0\%$ USD saved).}
+  \caption{\textbf{De-Confounded Cross-Dataset Epistemic Uncertainty Audit and Honest $100$-Hour Cohort Economics.} \textbf{(a)} Error-detection AUROC across MARS ($24$ mice, including non-pseudoreplicated mouse-level diamonds), Sturman $8$-Mouse OFT ($N=192$), CalMS21 $5$-Video Official GT ($N=160$, zero-shot and telemetry), \textbf{Within-Assay Z-Scored Pooled ($N=352$: $0.746$ \code{thinking\_tokens}, removing $+6.3\,\text{pp}$ cross-assay domain confounding!)}, and CalMS21 dropout poisoning ($0.850$). \textbf{(b)} $100$-hour cohort reference API cost (log USD) with component-separated CPU throughput: $0$-behavior-click distillation ($\$3.65$), full end-to-end $0$-click pose+behavior distillation ($\$48.45$), and online VLM routing ($\$8.2\text{k}$--$\$31.5\text{k}$ agent-CLI; $\$3.5\text{k}$--$\$8.6\text{k}$ stateless API), highlighting the \textbf{CalMS21 Token-Savings Mirage}.}
   \label{fig:think_neg}
 \end{figure*}
 
-\subsection{Non-Pseudoreplicated Epistemic Uncertainty via \texorpdfstring{\code{thinking\_tokens}}{thinking_tokens}}
-Because a mouse's $7$ keypoints share one API call, keypoint-level ($N=168$) AUROC for mouse-level \code{thinking\_tokens} risks $7\times$ pseudoreplication. Table~\ref{tab:uncertainty} and Figure~\ref{fig:think_neg}a therefore report \textbf{every evaluated condition without omission}, pairing keypoint/window AUROC with: (i) \textbf{non-pseudoreplicated mouse-level metrics ($N=24$)}—Spearman $\rho$ against mean localization error and binary AUROC for $\ge 2$ missed keypoints; (ii) \textbf{within-regime stratified AUROC} verifying that reasoning tokens detect difficulty \emph{inside} identical behavioral regimes rather than merely acting as a curled-vs.-separated proxy; and (iii) paired frame-clustered bootstrap $\Delta\text{AUROC}(\text{think}-\text{conf})$.
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{fig6_conformal_abstention_and_calibration.pdf}
+  \caption{\textbf{Assay-Stratified Mondrian Conformal Calibration, Smooth Tie-Breaking Decomposition, and $100$-Seed Active Distillation.} \textbf{(a)} Strict Leave-One-Animal/Video-Out empirical coverage vs.\ nominal $1-\alpha \in \{80\%, 85\%, 90\%, 95\%\}$ (error bars: $95\%$ cluster CIs) with zero softmax logits: Mondrian calibration meets every target across Sturman ($N=192$), CalMS21 Telemetry ($N=160$), and Pooled ($N=352$: $95.5\%$ at $95\%$, $90.6\%$ at $90\%$, zero under-coverage in either assay), whereas \textbf{naive unstratified cross-assay pooling (red dotted)} silently under-covers Sturman by $-1.8$ to $-8.1\,\text{pp}$! \textbf{(b)} Conformal efficiency decomposing discrete tie penalties on \code{self\_conf} (gray) vs.\ Vovk-smoothed \code{self\_conf} (amber) vs.\ deterministic \code{thinking\_tokens} (teal): \code{thinking\_tokens} recovers $+8.6$--$14.4\,\text{pp}$ tie penalty deterministically \emph{plus} $+1.3$--$2.1\,\text{pp}$ intrinsic ranking gain. \textbf{(c)} $100$-seed Monte Carlo active distillation ($\pm 1$ SD error bars): uncertainty-guided $+20\%$ review beats $100/100$ random draws on CalMS21 ($80.3\%$ vs.\ $74.2\pm 2.0\%$, $p_{\text{MC}}<0.01$) and $95/100$ on Sturman (\code{thinking\_tokens}-only $60.1\%$ vs.\ $56.1\pm 2.2\%$, $p_{\text{MC}}=0.0495$).}
+  \label{fig:conformal}
+\end{figure*}
 
-Three nuanced, statistically honest conclusions emerge:
-\begin{enumerate}
-  \item \textbf{Strong, genuine mouse-level and within-regime signal:} On MARS, \code{thinking\_tokens} correlates tightly with per-mouse mean error ($\rho = 0.71$--$0.84$, $N=24$), achieves \textbf{$0.83$--$0.93$ mouse-level AUROC} ($\ge 2$ misses), and retains \textbf{$0.65$--$0.79$ within-regime AUROC} (beating verbalized confidence within regimes on \code{high\_3v}: $0.788$ vs.\ $0.655$, and \code{4v\_ens}: $0.777$ vs.\ $0.706$).
-  \item \textbf{Competitive—not universally superior—to verbalized confidence:} Across Gemini tiers, \code{thinking\_tokens} slightly exceeds verbalized confidence on $9/12$ MARS conditions (largest gain on \code{high\_3v}: $+0.081, p=0.054$; \code{high\_full}: $+0.027, p=0.547$) while trailing slightly on \code{low\_full} ($0.792$ vs.\ $0.812, p=0.515$) and \code{OFT\_54} pose-free (\code{high PF}: $0.831$ vs.\ $0.905, p=0.207$). On \code{Claude Opus 5.5} (which exposes \code{thinking\_tokens=0} in \code{agy}), the raw \code{output\_tokens} proxy underperforms verbalized confidence ($0.675$ vs.\ $0.803, p=0.001$). Combining both zero-cost signals into a composite rank provides the most reliable active-review queue across tasks.
-  \item \textbf{Asymmetric cross-family consensus caveat:} Our $3$-model disagreement baseline (\code{Neon XHigh + High + Claude Opus 5.5}) reached $0.627$ AUROC ($0.633$ with native-pixel Claude); we note explicitly that this acts as a \emph{lower-bound stress test} because pairing two $\sim 72\%$ models with a $\sim 48\%$ peer causes $\max$-disagreement to saturate on the weaker peer's errors, unlike Kawakita's equal-strength frontier ensemble~\cite{kawakita2026keypoint}.
-  \item \textbf{Ceiling boundary condition:} When accuracy approaches saturation (\code{CalMS21 pose\_free\_vlm}, $90.5\%$, only $2$ errors in $21$ windows), all uncertainty signals lose rank separation ($\text{AUROC}=0.38$--$0.39$), confirming epistemic auditing pays off most in non-saturated or contradiction-prone regimes.
-\end{enumerate}
+\subsection{De-Confounded Uncertainty Audit, Mondrian Validity \& Smooth Tie Decomposition}
+Pooling raw \code{thinking\_tokens} across heterogeneous assays can mislead: Sturman Zero-Shot has higher mean reasoning tokens ($1{,}519$) and lower accuracy ($60.9\%$) than CalMS21 Telemetry ($919$ tokens, $85.0\%$ acc), inflating raw pooled AUROC by $+6.3\,\text{pp}$ ($0.809$ raw vs.\ \textbf{$0.746$ within-assay z-scored}; matched zero-shot pairing: $0.761$ raw vs.\ $0.742$ z-scored) and causing \textbf{naive unstratified conformal pooling to silently under-cover Sturman by $-4.1\,\text{pp}$ at $90\%$ ($85.9\%$) and $-8.1\,\text{pp}$ at $80\%$ ($71.9\%$)} (Figure~\ref{fig:conformal}a, red dotted curve)!
+
+Our \textbf{Assay-Stratified Mondrian Conformal Calibration} (Equations~\eqref{eq:conformal_score}--\eqref{eq:conformal_guarantee}, with strictly inductive calibration-only composite ranks; Table~\ref{tab:conformal}, Figures~\ref{fig:think_neg}a \& \ref{fig:conformal}a--b) solves this rigorously across all four benchmarks:
+\begin{itemize}
+  \item \textbf{Zero Under-Coverage Across Every Assay \& Target:} Using \code{thinking\_tokens}, Mondrian calibration hits \textbf{$95.45\%$ at $95\%$ ($\min$-assay $95.31\%$)}, \textbf{$90.62\%$ at $90\%$ ($\min$-assay $90.00\%$)}, $86.36\%$ at $85\%$ ($\min$ $85.42\%$), and $82.39\%$ at $80\%$ ($\min$ $80.21\%$) across all $352$ windows ($13$ unseen subjects). (We also transparently disclose standalone zero-shot CalMS21 where $G=5$ attack-vs.-mount video heterogeneity yields $91.88\%$ at $95\%$ and $88.75\%$ at $90\%$, motivating adaptive updates~\cite{gibbs2021aci} when cohorts mix disjoint phenotypes.)
+  \item \textbf{Tie-Penalty vs.\ Intrinsic Ranking Decomposition (Vovk Smooth Conformal):} Comparing deterministic \code{self\_conf}, Vovk-smoothed \code{self\_conf}, and deterministic \code{thinking\_tokens} at $90\%$ target coverage (Table~\ref{tab:conformal}, Figure~\ref{fig:conformal}b) reveals why continuous reasoning tokens win operationally: on Sturman OFT, discrete ties penalize deterministic \code{self\_conf} by $-14.4\,\text{pp}$ ($31.8\%$ det.\ vs.\ $46.1\%$ Vovk-smooth), while deterministic \code{thinking\_tokens} reaches \textbf{$47.4\%$ ($+15.6\,\text{pp}$ deterministic, $+1.3\,\text{pp}$ over smoothed \code{self\_conf})} with \emph{zero randomized tie-breaking}; on CalMS21 Telemetry ($91.3\%$ vs.\ $89.2\%$ smooth / $87.5\%$ det.) and Mondrian-352 ($67.3\%$ vs.\ $65.7\%$ smooth / $57.1\%$ det.), \code{thinking\_tokens} eliminates $+8.6\,\text{pp}$ tie loss deterministically while adding $+1.6$--$2.1\,\text{pp}$ intrinsic ranking efficiency.
+  \item \textbf{Spatial Keypoints (MARS, $24$ Mice):} \code{thinking\_tokens} attains $0.79$--$0.91$ keypoint AUROC, $0.83$--$0.93$ non-pseudoreplicated mouse-level AUROC ($\rho=0.71$--$0.84$), and $0.67$--$0.79$ within-regime AUROC (well above $3$-model consensus $0.626$--$0.633$ at $+200\%$ cost).
+\end{itemize}
 
 \begin{table}[t]
   \centering
-  \caption{\textbf{Complete Cross-Task Epistemic Uncertainty Audit (Zero Omission):} Keypoint/window AUROC, mouse-level ($N=24$) Spearman $\rho$ \& AUROC ($\ge 2$ misses), within-regime AUROC, and paired $\Delta\text{AUROC}(\text{think}-\text{conf})$.}
-  \label{tab:uncertainty}
+  \caption{\textbf{Assay-Stratified Mondrian Logit-Free Split Conformal Verification (LOGO CV, Zero Softmax Logits):} Deterministic empirical coverage (Emp.), minimum-stratum coverage (MinS), deterministic / Vovk-smoothed auto-accept rates (Auto-Acc), accepted accuracy (On-Acc), and mean set size $|C(X)| \in [1,4]$.}
+  \label{tab:conformal}
   \scriptsize
-  \renewcommand{\arraystretch}{1.08}
-  \setlength{\tabcolsep}{2.0pt}
+  \renewcommand{\arraystretch}{1.07}
+  \setlength{\tabcolsep}{1.5pt}
   \resizebox{\columnwidth}{!}{%
-  \begin{tabular}{@{}l r r r r r r@{}}
+  \begin{tabular}{@{}l l r r r r r@{}}
     \toprule
-    Condition & Conf & Think & Comp & Mouse $\rho$ (AU) & Within-Reg & $\Delta_{\text{t}-\text{c}}$ ($p$) \\
+    Benchmark ($N, G$) & Signal (AUROC) & $1{-}\alpha$ & Emp.\ (MinS) & Auto-Acc (Det/Smo) & On-Acc & $|C|$ \\
     \midrule
-    MARS \code{low\_full} & $0.812$ & $0.792$ & $0.826$ & $0.78$ ($0.93$) & $0.725$ & $-0.021$ ($0.51$) \\
-    MARS \code{med\_2v} & $0.808$ & $0.848$ & $0.839$ & $\best{0.84}$ ($0.83$) & $0.737$ & $+0.040$ ($0.43$) \\
-    MARS \code{high\_full} & $0.863$ & $0.890$ & $\best{0.900}$ & $0.83$ ($0.93$) & $0.672$ & $+0.027$ ($0.55$) \\
-    MARS \code{high\_3v} & $0.826$ & $\best{0.907}$ & $0.861$ & $0.81$ ($0.89$) & $\best{0.788}$ & $+0.081$ ($0.05$) \\
-    MARS \code{xhigh\_dual} & $0.819$ & $0.872$ & $0.865$ & $0.72$ ($0.92$) & $0.700$ & $+0.052$ ($0.50$) \\
-    MARS \code{neon\_4v\_ens} & $0.821$ & $0.857$ & $0.830$ & $0.78$ ($0.86$) & $0.777$ & $+0.036$ ($0.52$) \\
-    MARS \code{claude} (\code{out\_tok}) & $0.803$ & $0.675^*$ & — & $0.78^\dagger$ ($0.92^\dagger$) & $0.770^\dagger$ & $-0.128$ ($0.001$) \\
-    MARS 3-Model ($0$--$1000$/px) & — & $0.627/0.633$ & — & — & — & — \\
+    Sturman OFT & \code{self\_conf} ($0.712$) & $90\%$ & $93.2\%$ & $31.8 / 46.1\%$ & $78.7\%$ & $3.05$ \\
+    ($192, 8$ mice) & \textbf{\code{think\_tok} ($0.733$)} & $90\%$ & $\best{91.2\%}$ & $\best{47.4} / 48.3\%$ & $\best{81.3\%}$ & $\best{2.58}$ \\
+    & \textbf{\code{think\_tok} ($0.733$)} & $95\%$ & $\best{95.3\%}$ & $27.6 / 29.7\%$ & $83.0\%$ & $3.17$ \\
     \midrule
-    \code{OFT\_54} \code{med PF} & $0.892$ & $0.863$ & $0.890$ & — & — & $-0.029$ ($0.61$) \\
-    \code{OFT\_54} \code{high PF} & $\best{0.905}$ & $0.831$ & $0.875$ & — & — & $-0.074$ ($0.21$) \\
-    \code{OFT\_54} \code{high TG} & $0.830$ & $0.836$ & $0.839$ & — & — & $+0.007$ ($0.89$) \\
-    \code{CalMS21} Poisoned TG & $0.806$ & $\best{0.850}$ & $0.850$ & — & — & $+0.044$ ($0.72$) \\
-    \code{CalMS21} Fixed RG-TG & $0.737$ & $0.658$ & $0.684$ & — & — & $-0.079$ ($0.71$) \\
+    CalMS21 Tel. & \code{self\_conf} ($0.841$) & $95\%$ & $94.4\%$ & $76.3 / 78.8\%$ & $92.6\%$ & $1.71$ \\
+    ($160, 5$ vids) & \textbf{\code{think\_tok} ($0.854$)} & $95\%$ & $\best{95.6\%}$ & $\best{77.5} / 79.3\%$ & $\best{94.4\%}$ & $\best{1.68}$ \\
+    & \code{self\_conf} ($0.841$) & $90\%$ & $91.3\%$ & $87.5 / 89.2\%$ & $90.0\%$ & $1.38$ \\
+    & \textbf{\code{think\_tok} ($0.854$)} & $90\%$ & $\best{90.0\%}$ & $\best{91.3} / 91.4\%$ & $89.0\%$ & $\best{1.26}$ \\
+    \midrule
+    Mondrian 352 & \code{self\_conf} ($0.739$z) & $95\%$ & $95.2\,(94.4)\%$ & $46.0 / 49.0\%$ & $89.5\%$ & $2.62$ \\
+    ($352, 13$ grp) & \textbf{\code{think\_tok} ($0.746$z)} & $95\%$ & $\best{95.5\,(95.3)\%}$ & $\best{50.3} / 52.2\%$ & $\best{91.0\%}$ & $\best{2.49}$ \\
+    & \code{self\_conf} ($0.739$z) & $90\%$ & $92.3\,(91.3)\%$ & $57.1 / 65.7\%$ & $86.6\%$ & $2.29$ \\
+    \rowcolor{annolidbg}
+    & \textbf{\code{think\_tok} ($0.746$z)} & $90\%$ & $\best{90.6\,(90.0)\%}$ & $\best{67.3} / 67.9\%$ & $86.1\%$ & $\best{1.98}$ \\
+    \rowcolor{annolidwarnbg}
+    Naive Pooled* & \code{think\_tok} (conf.) & $90\%$ & $90.1\,(\mathbf{85.9})\%$ & $67.9\%$ (Stur.\ $-4.1\text{pp}$) & $85.4\%$ & $1.96$ \\
     \bottomrule
   \end{tabular}%
   }
   \vspace{1pt}
-  {\scriptsize $^*$Claude \code{output\_tokens} proxy (\code{thinking\_tokens=0}); $^\dagger$verbalized confidence metrics.}
+  {\scriptsize z = within-assay z-scored AUROC. *Naive unstratified pooling under-covers Sturman ($85.9\%$ at $90\%$, $71.9\%$ at $80\%$), cured completely by Mondrian stratification.}
 \end{table}
 
-\subsection{Cohort Economics \& the Call-Savings vs.\ Token-Savings Mirage}
-A decisive operational finding—often overlooked by papers reporting only $\%$ API calls saved—is the \textbf{Call-Savings vs.\ Token-Savings Mirage}. On CalMS21, skipping clean separated windows saves \textbf{$23.8\%$ of VLM API calls ($5/21$)}, yet saves only \textbf{$2.6\%$ of thinking tokens ($6.0\%$ USD, $7.9\%$ wall-time)}! Because easy windows that System-1 handles require $\sim 600$--$1{,}200$ reasoning tokens if sent to a VLM, whereas hard social-contact windows escalated to System-2 burn $5\text{k}$--$32\text{k}$ tokens, call-count savings dramatically overstate true compute savings whenever reasoning effort adapts dynamically.
-
-Scaling our measured latencies and reference API costs to realistic $1$-hour ($3{,}600$ windows) and $100$-hour ($360{,}000$ windows) neuroscience cohorts (Table~\ref{tab:economics}, Figure~\ref{fig:think_neg}b) reveals a sharp two-regime law: online Dual-System routing is practical for short pilots and quality audits ($\le 30\,\text{min}$, $\$0$--$\$75$), whereas on $100$-hour cohorts continuous online VLM routing still costs $\$13{,}188$--$\$31{,}536$ and runs at $0.6$--$1.6\,\text{FPS}$ sequentially ($236$--$616\,\text{hr}$ even at $8\times$ parallelism). Distilling a one-time $20$-frame VLM teacher bootstrap ($\$44.80$ fixed cost) into local \code{FastPose}/\code{Cutie} students cuts $100$-hour cohort cost by \textbf{$>300\times$} ($\$0.45/\text{hr}$) and lifts throughput to $23$--$54\,\text{FPS}$ ($7$--$16\,\text{hr}$ on $8$ CPU cores).
+\subsection{Honest Cohort Economics, Stateless vs.\ Agent-CLI Costs \& the Call-vs.-Token Mirage}
+On CalMS21, skipping clean separated windows saves \textbf{$23.8\%$ of VLM API calls}, yet saves only \textbf{$2.6\%$ of thinking tokens ($6.0\%$ USD, $7.9\%$ wall-time)} because hard contact windows burn $5\text{k}$--$32\text{k}$ reasoning tokens while easy windows burn $\sim 600$--$1{,}200$. Scaling measured per-window tokens from our caches to $100$-hour ($360{,}000$-window) cohorts (Table~\ref{tab:economics}, Figure~\ref{fig:think_neg}b) separates component throughput honestly and contrasts our measured multi-turn agent-CLI harness ($5\text{k}$--$22\text{k}$ system/tool input tokens) against direct stateless multimodal API calls ($\sim 1{,}900$ input tokens + exact measured output/thinking tokens):
+\begin{itemize}
+  \item \textbf{One-Time Distillation Costs:} $0$-behavior-click distillation costs just \textbf{$\$3.65$} on CalMS21 ($160\text{w}$; $\$2.64$ stateless API) and \textbf{$\$7.69$} on Sturman ($192\text{w}$; $\$4.56$ stateless API). Adding one-time MARS $20$-frame pose bootstrapping ($\$44.80$) brings \textbf{full end-to-end $0$-click pose+behavior distillation to $\$48.45$}—over \textbf{$170$--$300\times$ cheaper} than online \code{neon-medium} ($\$8.2\text{k}$--$\$14.4\text{k}$ agent-CLI; $\$5.9\text{k}$--$\$8.6\text{k}$ stateless API) and still \textbf{$70$--$90\times$ cheaper} than fast-tier \code{neon-low} stateless API ($\$3.5\text{k}$--$\$4.2\text{k}$)!
+  \item \textbf{Component-Separated Local Throughput:} On CPU, \code{FastPose} ONNX FP32 runs at $23.0\,\text{FPS}$ ($2$-mouse) / $54.5\,\text{FPS}$ ($1$-mouse), \code{ResNet-18} local visual encoding runs at $21.4$--$34.8\,\text{FPS}$, and distilled behavior heads exceed $>1{,}000\,\text{FPS}$, whereas neural \code{Cutie} VOS runs at $1.47$--$1.74\,\text{FPS}$ on pure CPU (requiring Apple MPS or CUDA GPU for real-time multi-animal VOS!).
+\end{itemize}
 
 \begin{table}[t]
   \centering
-  \caption{\textbf{Real-World Cohort Economics ($1$-Hour vs.\ $100$-Hour $30\,\text{FPS}$ Cohorts):} Exact projections from measured per-window tokens, latencies, and documented Gemini Pro-tier reference rates.}
+  \caption{\textbf{Honest Cohort Economics ($1$-Hr vs.\ $100$-Hr $30\,\text{FPS}$ Cohorts) \& Component-Separated Throughput:} Measured agent-CLI costs (plus stateless direct-API equivalents at $1.9\text{k}$ input tokens) under Gemini Pro-tier reference rates ($\$2/1\text{M}$ in, $\$12/1\text{M}$ out/thinking).}
   \label{tab:economics}
   \scriptsize
-  \renewcommand{\arraystretch}{1.08}
-  \setlength{\tabcolsep}{2.0pt}
+  \renewcommand{\arraystretch}{1.07}
+  \setlength{\tabcolsep}{1.7pt}
   \resizebox{\columnwidth}{!}{%
   \begin{tabular}{@{}l r r r r@{}}
     \toprule
-    Deployment Strategy & $1$-hr USD & $100$-hr USD & Seq.\ FPS & $100$-hr (8w) \\
+    Deployment Strategy & Batch / $1$-hr & $100$-hr CLI & $100$-hr Direct & Throughput \\
     \midrule
-    Local System-1 (\code{Cutie+FP+Touch}) & $\best{\$0.00}$ & $\best{\$0}$ & $23.0$ & $16.3\,\text{hr}$ \\
+    Local System-1 (\code{FastPose} / \code{Cutie}*) & $\best{\$0.00}$ & $\best{\$0}$ & $\best{\$0}$ & $23$ FP / $1.5$ Cutie* \\
     \rowcolor{annolidbg}
-    \textbf{VLM Bootstrap (20f) $\to$ Local Student} & $\$44.80$ & $\best{\$45}$ & $\best{54.0}$ & $\best{7.0\,\text{hr}}$ \\
-    Online Dual-Sys (\code{OFT\_54} 50\% Cap) & $\$131.88$ & $\$13{,}188$ & $1.52$ & $246.3\,\text{hr}$ \\
-    Online Dual-Sys (\code{CalMS21} Mirage) & $\$146.51$ & $\$14{,}651$ & $0.95$ & $393.0\,\text{hr}$ \\
-    Online VLM 100\% (\code{neon-medium}) & $\$164.88$ & $\$16{,}488$ & $1.59$ & $235.5\,\text{hr}$ \\
-    Online VLM 100\% (\code{neon-high}) & $\$315.36$ & $\$31{,}536$ & $0.61$ & $616.2\,\text{hr}$ \\
+    \textbf{0-Beh-Clk Distill (CalMS21 $160\text{w}$)} & $\best{\$3.65}$ & $\best{\$4}$ & $\best{\$3}$ & $>1\text{k}$ head / $23$ FP \\
+    \rowcolor{annolidbg}
+    \textbf{0-Clk Pose-Free Distill (Sturman $192\text{w}$)} & $\$7.69$ & $\best{\$8}$ & $\best{\$5}$ & $21.4\,\text{FPS}$ ResNet18 \\
+    \rowcolor{annolidbg}
+    \textbf{End-to-End 0-Clk Pose+Beh Student} & $\$48.45$ & $\best{\$48}$ & $\best{\$47}$ & $23$--$54\,\text{FPS}$ CPU \\
+    Online Fast-Tier (\code{neon-low}, C21/ST) & $\$110 / \$188$ & $\$11.0\text{k} / \$18.8\text{k}$ & $\$3.5\text{k} / \$4.2\text{k}$ & $2.1$--$2.3\,\text{FPS}$ seq. \\
+    Online Med.\ 100\% (C21 / ST) & $\$82 / \$144$ & $\$8.2\text{k} / \$14.4\text{k}$ & $\$5.9\text{k} / \$8.6\text{k}$ & $1.3$--$2.2\,\text{FPS}$ seq. \\
+    Online Dual-Sys (\code{CalMS21} Mirage) & $\$146.51$ & $\$14{,}651$ & — & $0.95\,\text{FPS}$ seq. \\
+    Online High 100\% (\code{neon-high}) & $\$315.36$ & $\$31{,}536$ & — & $0.61\,\text{FPS}$ seq. \\
     \bottomrule
   \end{tabular}%
   }
+  \vspace{1pt}
+  {\scriptsize *Pure CPU \code{Cutie} VOS runs at $1.47$--$1.74\,\text{FPS}$; use MPS/CUDA GPU for real-time coat-identical VOS.}
 \end{table}
 
-\subsection{Four Documented Negative Results \& Verified Cures}
-Table~\ref{tab:negatives} summarizes four intuitive designs that \emph{degraded} performance in controlled diagnostics alongside the exact engineering cures shipped in Annolid, explicitly noting sample scope ($N=1$ case studies vs.\ controlled multi-sample ablations).
+\needspace{6\baselineskip}
+\subsection{Five Documented Negative Results \& the Telemetry Grounding Criterion}
+Table~\ref{tab:negatives} documents five intuitive designs that degraded performance across controlled diagnostics alongside their verified cures in Annolid. Most notably, contrasting CalMS21 ($+8.1\,\text{pp}$ window-level McNemar $p=0.019$, physically separable dyadic velocity/distance) with our de-confounded 3-way Sturman OFT ablation ($-3.6\,\text{pp}$ neutral raw scalars; $-5.2\,\text{pp}$ with heuristic $<0.82\times$ rule) establishes our \textbf{Telemetry Grounding Criterion}: \emph{inject quantitative kinematics into VLM prompts only when recall-gated ($\ge 95\%$) AND empirically class-separable; overlapping 2D scalar projections systematically bias VLM reasoning toward the majority background class even under strictly neutral wording.}
 
 \begin{table*}[t]
   \centering
-  \caption{\textbf{Four Documented Negative Results \& Production Engineering Cures in Annolid.} Scope explicitly distinguishes single-instance diagnostic case studies ($N=1$) from controlled multi-sample ablations ($N=8, 21$).}
+  \caption{\textbf{Five Documented Negative Results \& Production Engineering Cures in Annolid.} Scope explicitly distinguishes single-instance diagnostics ($N=1$) from controlled multi-animal ablations ($N=8, 21, 192$).}
   \label{tab:negatives}
   \footnotesize
-  \renewcommand{\arraystretch}{1.12}
-  \setlength{\tabcolsep}{4pt}
-  \begin{tabularx}{\textwidth}{>{\bfseries\raggedright\arraybackslash}p{1.42in} >{\raggedright\arraybackslash}p{0.62in} >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X}
+  \renewcommand{\arraystretch}{1.10}
+  \setlength{\tabcolsep}{3.8pt}
+  \begin{tabularx}{\textwidth}{>{\bfseries\raggedright\arraybackslash}p{1.42in} >{\raggedright\arraybackslash}p{0.64in} >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X}
     \toprule
     Negative Result & Scope & Observed Failure Mode & Verified Cure in Annolid \\
     \midrule
-    1.\ Exterior $0$--$1000$ Ruler Borders & $N=1$ case study & On \code{MARS\_top\_00035\_black}, adding an exterior white coordinate frame degraded median error $+87\%$ ($4.7 \to 8.8\,\text{px}$) and inflated thinking tokens $+71\%$ ($40.6\text{k} \to 69.4\text{k}$) by misaligning Gemini's full-bleed grounding head. & Strictly full-bleed crops ($0\,\text{px}$ margin) + $2\times$ cubic upscale \& LAB CLAHE (\code{prepare\_fullbleed\_crop}). \\
-    2.\ Visual Overlay Self-Refinement & $N=8/24$ mice & Overlaying draft dots onto the $2\times$ crop for the $8$ most uncertain mice dropped PCK@10\% ($76.2\% \to 75.0\%$) and crashed confidence AUROC ($0.781 \to 0.671$) via visual confirmation bias. & Fuse independent multi-scale views via mask-guarded consensus rather than redrawing draft errors. \\
-    3.\ Uncropped \code{xhigh} Over-Thinking Flip & $N=1$ case study & On huddled \code{MARS\_top\_08295\_black}, raw uncropped \code{xhigh} burned $145{,}368$ thinking tokens ($1{,}078\,\text{s}$) and reasoned itself into a $143.4\,\text{px}$ polarity flip ($0\%$ PCK). & $1\,\text{px}$ target contour + full-bleed crop immediately solved the same mouse at $85.7\%$ PCK@10\% ($7.4\,\text{px}$). \\
-    4.\ Sentinel Dropout Telemetry Poisoning & $N=21$ windows & Injecting default $300\,\text{px}$ sentinel distances during huddle dropouts dropped CalMS21 VLM accuracy $90.5\% \to 76.2\%$ (Huddle F1 $92.3\% \to 66.7\%$), spiking thinking tokens ($\text{AUROC}=0.850$). & \textbf{Recall-Gated Telemetry} (suppress distances when $\text{recall}_w < 0.95$) restored $90.5\%$ accuracy ($92.3\%$ Huddle F1) in closed-loop test. \\
+    1.\ Exterior $0$--$1000$ Ruler Borders & $N=1$ diagnostic & Adding an exterior white coordinate frame on \code{MARS\_top\_00035\_black} degraded median error $+87\%$ ($4.7 \to 8.8\,\text{px}$) and inflated thinking tokens $+71\%$ by misaligning full-bleed grounding. & Strictly full-bleed crops ($0\,\text{px}$ margin) + $2\times$ cubic upscale \& LAB CLAHE (\code{prepare\_fullbleed\_crop}). \\
+    2.\ Visual Overlay Self-Refinement & $N=8/24$ mice & Redrawing draft dots onto the $2\times$ crop dropped PCK@10\% ($76.2\% \to 75.0\%$) and crashed confidence AUROC ($0.781 \to 0.671$) via visual confirmation bias. & Fuse independent multi-scale views via mask-guarded consensus instead of overlaying noisy drafts. \\
+    3.\ Uncropped \code{xhigh} Over-Thinking Flip & $N=1$ diagnostic & On huddled \code{MARS\_top\_08295\_black}, uncropped \code{xhigh} burned $145{,}368$ thinking tokens and reasoned itself into a $143.4\,\text{px}$ polarity flip ($0\%$ PCK). & $1\,\text{px}$ target contour + full-bleed crop solved the exact same mouse at $85.7\%$ PCK@10\% ($7.4\,\text{px}$). \\
+    4.\ Sentinel Dropout Telemetry Poisoning & $N=21$ windows & Injecting default $300\,\text{px}$ sentinel distances during CalMS21 huddle dropouts dropped VLM accuracy $90.5\% \to 76.2\%$ (Huddle F1 $92.3\% \to 66.7\%$), spiking thinking tokens ($\text{AUROC}=0.850$). & \textbf{Recall-Gated Telemetry} (suppress distances when $\text{recall}_w < 0.95$) restored $90.5\%$ accuracy ($92.3\%$ Huddle F1) in closed-loop test. \\
+    5.\ Non-Separable Overhead Scalar Telemetry & $N=192$ ($8$ mice, $3$-way) & Because overhead rearing has median $L_w/L_{\text{med}}=0.992\times$ ($91.7\% \ge 0.82\times$), even \textbf{neutral raw scalars} dropped accuracy $60.9\% \to 57.3\%$ ($20/20$ broken windows shifted to \code{Other}); adding a $<0.82\times$ rule dropped it further to $55.7\%$ ($24/26$ to \code{Other}, ECE $0.355$). & Enforce the \textbf{Telemetry Grounding Criterion}: inject only recall-gated, empirically separable kinematics (as on CalMS21) and never hardcode uncalibrated cross-camera ratios. \\
     \bottomrule
   \end{tabularx}
 \end{table*}
 
 % =========================================================================
-% Section 7: Five Enduring Research Questions
+% Section 7: Open Frontiers, Limitations & Practical Lab Guide
 % =========================================================================
-\section{Five Enduring Research Questions for the Next Decade}
+\section{Open Frontiers, Limitations \& Practical Guide}
 
-Beyond any single VLM generation, our theoretical decomposition and empirical audits point to five testable, long-horizon research directions:
+\paragraph{Four Enduring Research Frontiers.}
+Building on the theoretical and empirical results validated here, four high-impact challenges stand out for the next decade of computational ethology:
+(1) \textbf{Minimal Scene-Affordance Graphs:} combining chirality-free body-part regions with low-dimensional affordance channels (wall boundaries, tether flags, contact topology) trained under predictive $\mathcal{V}$-information bottlenecks~\cite{xu2020vinfo} to eliminate both $\Delta_{\text{arena}}$ and $\Delta_{\text{morph}}$ without per-camera clicking;
+(2) \textbf{Online Adaptive Conformal Ethograms:} extending our Mondrian split-conformal \code{thinking\_tokens} framework into Adaptive Conformal Inference~\cite{gibbs2021aci} to maintain coverage across drifting longitudinal cohorts and propagate finite-sample error bars directly onto bout durations and treatment-group $p$-values;
+(3) \textbf{Effect-Size-First Multi-Animal Benchmarks:} pairing keypoint PCK with downstream biological distortion ($|\hat{\mathcal{A}}-\mathcal{A}^{\star}|$) and $\epsilon_{\text{contact}}$ bounds (Eq.~\eqref{eq:bsc}) on coat-identical social assays; and
+(4) \textbf{Continuous Closed-Loop Active Distillation:} automatically triggering System-2 VLM auditing and updating local \code{FastPose}/\code{Cutie}/\code{TCN} students whenever Mondrian conformal abstention rises on novel apparatus, strains, or lighting.
 
-\paragraph{Q1: Task-Minimal Sufficiency \& Scene-Affordance Graphs Beyond Fixed Skeletons.}
-Equation~\eqref{eq:dpi_decomp} shows that fixed $K$-point skeletons discard extrinsic context ($\Delta_{\text{ctx}}$) and dense contact topology ($\Delta_{\text{occ}}$), while $3\times 3$ grids discard kinematics (Eq.~\eqref{eq:grid_dpi}). What is the \emph{minimal task-sufficient representation} for behavioral neuroscience? Combining chirality-free body-part regions with low-dimensional affordance channels (wall distance, tether flags, mask-boundary contact graphs) trained under predictive $\mathcal{V}$-information bottlenecks~\cite{xu2020vinfo} offers a principled path beyond rigid landmark schemas.
+\paragraph{Limitations.}
+Five boundaries remain transparent: (1) Under severe inter-phenotype distribution shift (standalone zero-shot CalMS21 LOVO across $2$ attack-only vs.\ $3$ mount-only videos), finite-group exchangeability is perturbed ($91.88\%$ at $95\%$), motivating online adaptive conformal updates~\cite{gibbs2021aci}; (2) single-view overhead monocular cameras fundamentally obscure vertical 3D elevation during free-standing \code{Unsupported} rearing ($0.405$ VLM F1) and depress rare-class precision under natural prevalence ($2.5\%$ Grooming $\to 0.188$ raw precision), requiring conformal abstention, bout-level post-processing, or multi-view/arena-calibrated distillation; (3) MARS Experiment~3A (\code{SAM-Contour}) and \code{Cutie-BPS v2} use GT-seeded SAM~2.1 oracle instance masks, whereas MARS Experiment~3B ($N=20$ \code{FastPose}), Sturman $8$-Mouse OFT, CalMS21 $5$-Video distillation, and \code{maDLC Tri-Mouse} Frame-0 propagation are $100\%$ per-frame oracle-mask-free; (4) CalMS21 $5$-video video-clustered inference ($G=5$) has wide CIs due to inter-video phenotype heterogeneity, so we pair window-level McNemar with video-clustered CIs; and (5) \code{thinking\_tokens} exposure varies by provider (e.g., $0$ on \code{claude-opus-5-5-high}), where Annolid automatically falls back to Vovk-smoothed verbalized \code{self\_conf} ($\text{AUROC}=0.853$).
 
-\paragraph{Q2: Compute-Calibrated Conformal Ethograms.}
-Because \code{thinking\_tokens} tracks both mouse-level error ($\rho=0.71$--$0.84$) and cross-modal contradictions ($\text{AUROC}=0.85$), reasoning compute can serve as a non-conformity score inside Adaptive Conformal Inference~\cite{gibbs2021aci}. Can we provide \emph{distribution-free, finite-sample coverage guarantees} on ethogram bout durations, transition matrices, and downstream statistical test $p$-values?
+\paragraph{Practical Decision Guide for Neuroscience Laboratories.}
+Using Annolid's \code{PerceptionRouterTool}: (1) \emph{Skip pose} for short apparatus/hardware audits ($\le 15\,\text{min}$, Q1), and use pose-free background-subtracted dyad zooming whenever small animals are shrunk inside wide cages ($+19.0\,\text{pp}$ zero-shot \code{attack} F1); for overhead 3D anxiety ethograms or rare behaviors ($<5\%$ prevalence), pair VLM outputs with conformal abstention, bout smoothing, or local arena-pose distillation; (2) \emph{Never publish raw unlinked multi-animal pose} for directional social biology—anchor tracks with neural \code{Cutie} VOS (rescuing $+35.1\,\text{pp}$ official human-GT F1 on \code{mouse083} and $100.0\%$ zero-reset ID on coat-identical Tri-Mouse; run on MPS/CUDA for real-time speed) and enable a $5\,\text{px}$ mask-touch fallback for tight huddles (Q3); (3) \emph{Never hand-click $100\%$ of a new multi-hour cohort}—bootstrap $20$ pose frames for $0$-click \code{last.pt} \code{FastPose} (Q2), or distill recall-gated VLM behavior drafts with $+20\%$ uncertainty-guided active review into local students (Q4, $\$3.65$--$\$48.45$ fixed API cost, $>170$--$300\times$ cheaper at $100\,\text{hr}$); and (4) \emph{Always calibrate VLM abstention per assay via Mondrian split conformal quantiles} on \code{thinking\_tokens} (or Vovk-smoothed \code{self\_conf} for non-reasoning APIs) and enforce the Recall-Gated Telemetry Grounding Criterion.
 
-\paragraph{Q3: Effect-Size-First Multi-Animal Benchmarks via $\text{BSC}(\epsilon_{\text{contact}})$ Bounds.}
-Equation~\eqref{eq:bsc} proves that global MOT accuracy masks catastrophic biological attenuation whenever $\epsilon_{\text{contact}} \gg \epsilon_{\text{global}}$. Future multi-animal benchmarks should pair keypoint PCK with \textbf{downstream biological effect-size distortion} ($|\hat{\mathcal{A}} - \mathcal{A}^{\star}|$) and contact-conditioned swap rates $\epsilon_{\text{contact}}$, plus formal power bounds specifying how much identity noise an experimental hypothesis can tolerate.
-
-\paragraph{Q4: Active Closed-Loop Ethology \& Continuous Teacher-to-Student Distillation.}
-Our $100$-hour economics analysis (Table~\ref{tab:economics}) proves that frontier VLMs cannot serve as brute-force online per-second taggers at cohort scale, yet excel as zero-shot teachers and anomaly auditors. How can Dual-System routers trigger \emph{active} online distillation—automatically updating local \code{FastPose}/\code{Cutie}/\code{TCN} students whenever System-2 encounters novel apparatus or lighting—and turn real-time uncertainty into closed-loop experimental control?
-
-\paragraph{Q5: Multi-Rater Self-Auditing Scientific Benchmarks.}
-Our MARS hardware audit exposed $18/32$ heuristic-bucket discrepancies inside our own evaluation manifest. Pairing domain-expert multi-rater consensus with zero-shot multimodal auditing agents enables systematic \emph{benchmark hygiene}—catching metadata drift, hardware confounding, and label corruption before models overfit noisy splits.
-
-% =========================================================================
-% Section 8: Limitations, Practical Guide & Conclusion
-% =========================================================================
-\section{Limitations, Practical Guide \& Conclusion}
-
-\paragraph{Limitations.} Four limitations merit explicit emphasis. First, live VLM ethogram and visual-audit subsets are modest in size ($N=32$ \code{OFT\_54} windows from $1$ mouse, $N=32$ single-inspector MARS frames, $N=21$ CalMS21 windows), yielding wide confidence intervals and non-significant paired McNemar/Holm tests on several secondary deltas; scaling to multi-lab, multi-subject cohorts with independent multi-rater human ethograms is an essential next step. Second, \code{OFT\_54} ground truth derives from a \code{neon-xhigh} teacher rather than independent human scoring, and CalMS21 social states are deterministically pose-derived from official human keypoints rather than official CalMS21 human action labels (\code{attack/mount/investigation}); our conclusions therefore speak strictly to \emph{representation sufficiency, identity-swap attenuation, and dropout recovery} rather than human inter-rater parity. Third, Experiment~3A (\code{SAM-Contour}, $2$/$3$/$4$-View) and \code{Cutie-BodyPartSeg v2} rely on GT-seeded SAM~2.1 oracle instance masks, whereas Experiment~3B (\code{FastPose} $N=20$) proves end-to-end mask-free transfer. Fourth, \code{thinking\_tokens} telemetry is currently exposed cleanly by Gemini/Antigravity, OpenAI reasoning, Anthropic extended-thinking, and Ollama thinking APIs (now unified in \code{annolid/services/vlm\_keypoint\_draft\_providers.py}), but varies across model families.
-
-\paragraph{Practical Decision Guide for Laboratories.} Using Annolid's \code{PerceptionRouterTool}: (1) \emph{Do not click keypoints} for short context- or apparatus-defined pilot/audit tasks ($<30\,\text{min}$)—use pose-free $3\times 3$ grids (Q1) or a fast local pixel probe once labeled examples exist; (2) \emph{Never publish raw unlinked multi-animal pose} for directional social metrics—anchor identities with luminance Re-ID (high-contrast dyads) or $1$-seed Cutie VOS (coat-identical animals), and apply a $5\,\text{px}$ Cutie mask-touch fallback before paying for VLM huddle rescue (Q3); (3) \emph{Never hand-click $100\%$ of a new pose dataset}—bootstrap $20$ frames with mask-free multi-scale VLM drafting and train fixed-schedule \code{last.pt} \code{FastPose} students with $0$--$20\%$ reviewed clicks (Q2); (4) \emph{On multi-hour cohorts ($\ge 30\,\text{min}$)}, use Recall-Gated Dual-System routing to audit and label edge cases, then distill into local students ($>300\times$ lower cost, $54\,\text{FPS}$; Q4).
-
-\paragraph{Conclusion.} Asking \emph{``When should we estimate pose at all?''} does not discard markerless pose estimation—it places keypoints, dense body-part masks, local pixel classifiers, and multimodal reasoning agents in their exact information-theoretic and economic regimes. Unifying these four quadrants with recall-gated telemetry, zero-cost reasoning-token uncertainty, and teacher-student distillation inside Annolid moves computational ethology from repetitive point-clicking toward \emph{task-adaptive, self-auditing behavioral intelligence}.
+\paragraph{Conclusion.}
+Asking \emph{``When should we estimate pose at all?''} does not abandon markerless pose estimation—it places keypoints, dense body-part VOS masks, local pixel classifiers, and multimodal reasoning agents in their exact information-theoretic, statistical, and economic regimes. Unifying task-adaptive routing, zero-click/active teacher--student distillation, and assay-stratified Mondrian conformal error control inside Annolid moves computational ethology from repetitive point-clicking toward \emph{rigorous, self-auditing behavioral intelligence}.
 
 \vspace{4pt}
-{\raggedright\noindent{\sffamily\bfseries\small\color{annolidslate} Code \& Reproducibility.}\ All production modules (\code{annolid/services/perception\_router.py}, \code{annolid/services/vlm\_benchmark\_kit.py}, \code{annolid/services/vlm\_keypoint\_draft*.py}, \code{annolid/core/agent/tools/perception\_router.py}), deterministic audit scripts (\code{scripts/benchmark\_pose\_vs\_parts\_vs\_agent.py}, \code{scripts/recompute\_mars\_remediation.py}, \code{scripts/benchmark\_vlm\_keypoint\_draft\_mars.py}, \code{scripts/benchmark\_vlm\_downstream\_fastpose\_mars.py}), JSON-driven figure script (\code{scripts/plot\_beyond\_point\_clicking\_figures.py}), and agent skill (\code{.agents/skills/vlm-research-bench/SKILL.md}) are released open-source in Annolid.\par}
+{\raggedright\noindent{\sffamily\bfseries\small\color{annolidslate} Code \& Reproducibility.}\ All production modules (\code{annolid/services/perception\_router.py}, \code{annolid/services/vlm\_benchmark\_kit.py}, \code{annolid/services/vlm\_keypoint\_draft*.py}, \code{annolid/core/agent/tools/perception\_router.py}), multi-dataset benchmark scripts (\code{scripts/benchmark\_sturman\_oft\_20mice\_pose.py}, \code{scripts/benchmark\_sturman\_oft\_multimouse\_visual\_and\_distill.py}, \code{scripts/benchmark\_calms21\_19videos\_bsc.py}, \code{scripts/benchmark\_calms21\_5videos\_visual\_and\_distill.py}, \code{scripts/benchmark\_madlc\_trimouse.py}, \code{scripts/benchmark\_cross\_model\_and\_zoom\_ablation.py}, \code{scripts/benchmark\_pooled\_conformal\_audit.py}, \code{scripts/benchmark\_pose\_vs\_parts\_vs\_agent.py}, \code{scripts/recompute\_mars\_remediation.py}), JSON-driven figure script (\code{scripts/plot\_beyond\_point\_clicking\_figures.py}), and agent skill (\code{.agents/skills/vlm-research-bench/SKILL.md}) are open-source in Annolid.\par}
 
 % =========================================================================
-% References (Every single entry explicitly cited in main text)
+% References (All 36 entries explicitly cited in main text)
 % =========================================================================
-{\small
-\begin{thebibliography}{28}\itemsep=1.5pt
+{\footnotesize
+\begin{thebibliography}{36}\itemsep=1.1pt\parsep=0pt
 
 \bibitem{mathis2018deeplabcut}
 A.~Mathis, P.~Mamidanna, K.~M.~Cury, T.~Abe, V.~N.~Murthy, M.~W.~Mathis, and M.~Bethge.
@@ -644,6 +716,11 @@ J.~J.~Sun, T.~Karigo, D.~Chakraborty, S.~P.~Mohanty, B.~Wild, Q.~Sun, C.~Chen, D
 \newblock The Multi-Agent Behavior Dataset: Mouse Dyadic Social Interactions.
 \newblock In {\em NeurIPS Datasets and Benchmarks}, 2021.
 
+\bibitem{sturman2020deep}
+O.~Sturman, L.~von~Ziegler, C.~Schl\"appi, F.~Akyol, M.~Privitera, D.~Slominski, C.~Grimm, L.~Thieren, V.~Zerbi, B.~Grewe, and J.~Bohacek.
+\newblock Deep learning-based behavioral analysis reaches human accuracy and is capable of outperforming commercial solutions.
+\newblock {\em Neuropsychopharmacology}, 45(11):1942--1952, 2020.
+
 \bibitem{ye2024superanimal}
 S.~Ye, A.~Filippova, J.~Lauer, S.~Schneider, M.~Vidal, T.~Qiu, A.~Mathis, and M.~W.~Mathis.
 \newblock SuperAnimal pretrained pose estimation models for behavioral analysis.
@@ -653,6 +730,11 @@ S.~Ye, A.~Filippova, J.~Lauer, S.~Schneider, M.~Vidal, T.~Qiu, A.~Mathis, and M.
 G.~Kawakita.
 \newblock Vision--language models as zero-shot annotators for animal pose estimation.
 \newblock {\em arXiv preprint arXiv:2612.13460}, 2026.
+
+\bibitem{ke2026behaviorvlm}
+J.~Ke, W.~Li, A.~Pradhan, J.~Markowitz, and A.~Wu.
+\newblock BehaviorVLM: Unified finetuning-free behavioral understanding with vision-language reasoning.
+\newblock {\em arXiv preprint arXiv:2603.12176}, 2026.
 
 \bibitem{biderman2024lightningpose}
 D.~Biderman, M.~R.~Whiteway, C.~Hurwitz, N.~Greenspan, R.~S.~Lee, A.~Vishnubhotla, R.~Warren, F.~Pedraja, D.~No\-one, M.~M.~Schartner, J.~M.~Huntenburg, A.~Khanal, G.~T.~Meijer, J.-P.~Noel, E.~Pan-Vazquez, K.~Z.~Socha, A.~E.~Urai, The International Brain Laboratory, J.~P.~Cunningham, N.~B.~Sawtell, and L.~Paninski.
@@ -664,10 +746,25 @@ A.~I.~Hsu and E.~A.~Yttri.
 \newblock B-SOiD, an open-source unsupervised algorithm for identification and fast prediction of behaviors.
 \newblock {\em Nature Communications}, 12:5188, 2021.
 
+\bibitem{tillmann2024asoid}
+J.~F.~Tillmann, A.~I.~Hsu, M.~K.~Schwarz, and E.~A.~Yttri.
+\newblock A-SOiD, an active-learning platform for expert-guided, data-efficient discovery of behavior.
+\newblock {\em Nature Methods}, 21(4):703--711, 2024.
+
 \bibitem{luxem2022vame}
 K.~Luxem, P.~Mocellin, F.~Fuhrmann, J.~K\"ursch, S.~R.~Miller, J.~J.~Palop, S.~Remy, and P.~Bauer.
 \newblock Identifying behavioral structure from deep variational embeddings of animal motion.
 \newblock {\em Communications Biology}, 5:1267, 2022.
+
+\bibitem{miranda2023deepof}
+L.~Miranda, J.~Bordes, B.~P\"utz, M.~V.~Schmidt, and B.~M\"uller-Myhsok.
+\newblock DeepOF: a Python package for supervised and unsupervised pattern recognition in mice motion tracking data.
+\newblock {\em Journal of Open Source Software}, 8(86):5394, 2023.
+
+\bibitem{ye2023amadeusgpt}
+S.~Ye, J.~Lauer, M.~Zhou, A.~Mathis, and M.~W.~Mathis.
+\newblock AmadeusGPT: a natural language interface for interactive animal behavioral analysis.
+\newblock In {\em Advances in Neural Information Processing Systems (NeurIPS)}, 2023.
 
 \bibitem{weinreb2024moseq}
 C.~Weinreb, J.~E.~Pearl, S.~Lin, M.~A.~M.~Osman, L.~Zhang, S.~Annapragada, E.~Conlin, R.~Hoffmann, S.~Makowska, W.~F.~Gillis, M.~Jay, S.~Ye, A.~Mathis, M.~W.~Mathis, T.~Pereira, S.~W.~Linderman, and S.~R.~Datta.
@@ -734,10 +831,30 @@ H.~Mozannar and D.~Sontag.
 \newblock Consistent estimators for learning to defer to an expert.
 \newblock In {\em International Conference on Machine Learning (ICML)}, 2020.
 
+\bibitem{vovk2005algorithmic}
+V.~Vovk, A.~Gammerman, and G.~Shafer.
+\newblock {\em Algorithmic Learning in a Random World}.
+\newblock Springer, New York, 2005.
+
+\bibitem{angelopoulos2023conformal}
+A.~N.~Angelopoulos and S.~Bates.
+\newblock Conformal prediction: A gentle introduction.
+\newblock {\em Foundations and Trends in Machine Learning}, 16(4):494--591, 2023.
+
 \bibitem{gibbs2021aci}
 I.~Gibbs and E.~Cand\`es.
 \newblock Adaptive conformal inference under distribution shift.
 \newblock In {\em Advances in Neural Information Processing Systems (NeurIPS)}, 2021.
+
+\bibitem{pu2025thoughtterminator}
+X.~Pu, M.~S.~Sajjadi, S.~Garg, and S.~Kornblith.
+\newblock ThoughtTerminator: Benchmarking, calibrating, and mitigating overthinking in reasoning models.
+\newblock {\em arXiv preprint arXiv:2504.13367}, 2025.
+
+\bibitem{yoon2025reasoning}
+D.~Yoon, S.~Kim, S.~Lee, and M.~Seo.
+\newblock Reasoning models better express their confidence.
+\newblock In {\em Advances in Neural Information Processing Systems (NeurIPS)}, 2025.
 
 \bibitem{yang2024annolid}
 C.~Yang, J.~C.~G.~Garcia, and T.~A.~Cleland.
@@ -752,7 +869,7 @@ Annolid Research \& Engineering Team.
 \bibitem{annolid2026fastpose}
 Annolid Research \& Engineering Team.
 \newblock Annolid FastPose: Real-Time CPU Multi-Animal Keypoint Estimation with SuperMouse Panoptic Pretraining and Cutie Mask Identity Anchoring.
-\newblock Annolid Technical Report, \code{paper/fastpose/}, 2026.
+\newblock Annolid Technical Report, \code{paper/annolid\_fastpose/}, 2026.
 
 \end{thebibliography}
 }
