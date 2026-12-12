@@ -5,17 +5,19 @@ experiments inside Annolid without eager ML/CV imports so lean ``annolid[gui]``
 installs stay unaffected.
 
 Core primitives:
-- ``ResumableVLMTaskCache``: atomic per-item JSON caching + parallel execution.
+- ``ResumableVLMTaskCache``: traversal-safe atomic per-item JSON cache + parallel executor.
 - ``run_agy_vision_json``: hardened headless Antigravity CLI (``agy``) visual
   runner with ``read_file``-only prompt discipline, effort-aware timeout floors,
-  fenced-JSON extraction, and ``thinking_tokens`` capture.
+  fenced/raw_decode JSON extraction, graceful CLI-missing handling, and
+  ``thinking_tokens`` capture.
 - ``prepare_fullbleed_crop``: edge-to-edge full-bleed 2x crop with optional
-  55/45 LAB CLAHE contrast enhancement and thin target mask contour (zero
-  exterior border padding so native 0-1000 grounding stays 1:1 aligned).
-- ``compute_cluster_bootstrap_ci`` / ``paired_cluster_bootstrap_delta``:
-  frame- or session-clustered 95% bootstrap confidence intervals.
-- ``audit_uncertainty_signals``: AUROC, Spearman rho, 5-bin ECE, 20%-review
-  accuracy gain vs random review, and percentile-rank composite uncertainty.
+  55/45 LAB CLAHE contrast enhancement and shape-checked thin target mask contour
+  (zero exterior border padding so native 0-1000 grounding stays 1:1 aligned).
+- ``compute_cluster_bootstrap_ci``, ``paired_cluster_bootstrap_delta``,
+  ``paired_cluster_sign_flip_p``, ``holm_bonferroni_adjust``, ``wilson_ci``:
+  rigorous clustered resampling, exact small-cluster randomization, and multiple-testing control.
+- ``audit_uncertainty_signals``: tie-aware O(N log N) AUROC, Spearman rho, 5-bin ECE,
+  exact expected random-tie 20%-review accuracy gain, and percentile-rank composite uncertainty.
 """
 
 from __future__ import annotations
@@ -45,7 +47,9 @@ from annolid.utils.atomic_io import atomic_write_json
 
 logger = logging.getLogger(__name__)
 
-_JSON_OBJ_RE = re.compile(r"\{.*\}", re.DOTALL)
+_FENCED_JSON_RE = re.compile(
+    r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE
+)
 
 
 def extract_json_object(raw_text: str) -> Optional[Dict[str, Any]]:
@@ -59,14 +63,29 @@ def extract_json_object(raw_text: str) -> Optional[Dict[str, Any]]:
             return parsed
     except json.JSONDecodeError:
         pass
-    match = _JSON_OBJ_RE.search(text)
-    if not match:
-        return None
-    try:
-        parsed = json.loads(match.group(0))
-        return parsed if isinstance(parsed, dict) else None
-    except json.JSONDecodeError:
-        return None
+
+    for match in _FENCED_JSON_RE.finditer(text):
+        try:
+            parsed = json.loads(match.group(1))
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            continue
+
+    decoder = json.JSONDecoder()
+    idx = 0
+    while idx < len(text):
+        brace = text.find("{", idx)
+        if brace < 0:
+            break
+        try:
+            obj, _end = decoder.raw_decode(text, brace)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+        idx = brace + 1
+    return None
 
 
 def recommended_agy_timeout_s(model: str, requested_timeout_s: float = 0.0) -> int:
@@ -126,12 +145,7 @@ def run_agy_vision_json(
     retries: int = 1,
     validator: Optional[Callable[[Optional[Dict[str, Any]]], bool]] = None,
 ) -> AgyVisionResult:
-    """Run one headless ``agy -p`` visual JSON turn with effort-safe timeouts.
-
-    Always instructs the agent to inspect every attached image with ``read_file``
-    without calling other tools, avoiding print-mode stalls and tool-permission
-    deadlocks while preserving ``usage.thinking_tokens`` for uncertainty auditing.
-    """
+    """Run one headless ``agy -p`` visual JSON turn with effort-safe timeouts."""
     resolved_imgs = [Path(p).expanduser().resolve() for p in image_paths]
     if not resolved_imgs:
         raise ValueError("At least one image path is required.")
@@ -240,6 +254,19 @@ def run_agy_vision_json(
             )
             if is_valid:
                 return last_res
+        except FileNotFoundError:
+            return AgyVisionResult(
+                ok=False,
+                model=str(model),
+                status="CLI_NOT_FOUND",
+                response_text="",
+                parsed_json=None,
+                elapsed_s=time.monotonic() - t0,
+                input_tokens=None,
+                output_tokens=None,
+                thinking_tokens=None,
+                error=f"CLI executable not found: {cli_path}",
+            )
         except subprocess.TimeoutExpired:
             last_res = AgyVisionResult(
                 ok=False,
@@ -265,18 +292,31 @@ def run_agy_vision_json(
     return last_res
 
 
+def _sanitize_cache_segment(raw: str, *, label: str) -> str:
+    text = str(raw or "")
+    if ".." in text or "/" in text or "\\" in text:
+        raise ValueError(f"Invalid cache path segment for {label}: {raw!r}")
+    cleaned = re.sub(r"[^a-zA-Z0-9_.-]+", "_", text).strip(".")
+    if not cleaned or ".." in cleaned:
+        raise ValueError(f"Invalid cache path segment for {label}: {raw!r}")
+    return cleaned
+
+
 class ResumableVLMTaskCache:
-    """Atomic per-item JSON cache + parallel batch executor for VLM experiments."""
+    """Traversal-safe atomic per-item JSON cache + parallel batch executor."""
 
     def __init__(self, cache_root: str | Path) -> None:
-        self.cache_root = Path(cache_root)
+        self.cache_root = Path(cache_root).expanduser().resolve()
         self.cache_root.mkdir(parents=True, exist_ok=True)
 
     def item_path(self, *, model: str, condition: str, item_id: str) -> Path:
-        safe_m = re.sub(r"[^a-zA-Z0-9_.-]+", "_", str(model))
-        safe_c = re.sub(r"[^a-zA-Z0-9_.-]+", "_", str(condition))
-        safe_i = re.sub(r"[^a-zA-Z0-9_.-]+", "_", str(item_id))
-        return self.cache_root / safe_m / safe_c / f"{safe_i}.json"
+        safe_m = _sanitize_cache_segment(model, label="model")
+        safe_c = _sanitize_cache_segment(condition, label="condition")
+        safe_i = _sanitize_cache_segment(item_id, label="item_id")
+        candidate = (self.cache_root / safe_m / safe_c / f"{safe_i}.json").resolve()
+        if not candidate.is_relative_to(self.cache_root):
+            raise ValueError(f"Cache path escaped cache_root: {candidate}")
+        return candidate
 
     def load(
         self, *, model: str, condition: str, item_id: str
@@ -373,13 +413,7 @@ def prepare_fullbleed_crop(
     contour_mask: Optional[Any] = None,
     contour_bgr: Tuple[int, int, int] = (0, 230, 255),
 ) -> Tuple[Path, Dict[str, int]]:
-    """Create a strictly full-bleed (zero exterior margin) zoomed crop for VLM grounding.
-
-    Keeping crops edge-to-edge ensures native 0-1000 VLM visual grounding aligns 1:1
-    with ``[cx0, cx1] x [cy0, cy1]``. Optional 55/45 LAB CLAHE sharpens low-contrast
-    subjects (e.g., albino animals on bright bedding) and optional 1 px mask contour
-    resolves multi-animal identity ambiguity in crowded huddles.
-    """
+    """Create a strictly full-bleed (zero exterior margin) zoomed crop for VLM grounding."""
     import cv2  # type: ignore  # lazy import for lean-install safety
     import numpy as np  # type: ignore
 
@@ -416,6 +450,10 @@ def prepare_fullbleed_crop(
         crop = cv2.addWeighted(eq_bgr, 0.55, crop[:, :, :3], 0.45, 0)
     if contour_mask is not None:
         m_arr = np.asarray(contour_mask)
+        if m_arr.ndim < 2 or m_arr.shape[:2] != (h_img, w_img):
+            raise ValueError(
+                f"contour_mask spatial shape {m_arr.shape[:2]} does not match image {(h_img, w_img)}"
+            )
         m_crop = (m_arr[cy0:cy1, cx0:cx1] > 0).astype(np.uint8)
         if scale > 1:
             m_crop = cv2.resize(
@@ -431,6 +469,23 @@ def prepare_fullbleed_crop(
     if not cv2.imwrite(str(dst), crop):
         raise RuntimeError(f"Failed writing crop image: {dst}")
     return dst, {"cx0": cx0, "cy0": cy0, "cx1": cx1, "cy1": cy1, "cw": cw, "ch": ch}
+
+
+def wilson_ci(
+    successes: int, total: int, *, z: float = 1.95996398454
+) -> Tuple[float, float]:
+    """Return 95% Wilson score interval ``(lo, hi)`` in ``[0, 1]``."""
+    n = int(total)
+    if n <= 0:
+        return 0.0, 1.0
+    p = max(0.0, min(1.0, float(successes) / float(n)))
+    z2 = float(z) * float(z)
+    denom = 1.0 + z2 / float(n)
+    center = (p + z2 / (2.0 * float(n))) / denom
+    half = (
+        float(z) * math.sqrt((p * (1.0 - p) + z2 / (4.0 * float(n))) / float(n))
+    ) / denom
+    return max(0.0, center - half), min(1.0, center + half)
 
 
 def compute_cluster_bootstrap_ci(
@@ -463,6 +518,51 @@ def compute_cluster_bootstrap_ci(
     return point, boots[lo_idx], boots[hi_idx]
 
 
+def paired_cluster_sign_flip_p(
+    group_a: Mapping[Any, Sequence[float]],
+    group_b: Mapping[Any, Sequence[float]],
+    *,
+    max_exact_clusters: int = 16,
+    n_permutations: int = 20000,
+    seed: int = 42,
+) -> float:
+    """Two-sided exact (for G <= 16) or Monte Carlo paired cluster sign-flip randomization p."""
+    keys = [k for k in group_a.keys() if k in group_b]
+    if not keys:
+        return 1.0
+    diffs: List[float] = []
+    for k in keys:
+        va, vb = group_a[k], group_b[k]
+        if len(va) != len(vb):
+            raise ValueError(
+                f"Paired cluster {k!r} has mismatched lengths: {len(va)} vs {len(vb)}"
+            )
+        diffs.append(float(sum(va)) - float(sum(vb)))
+    obs = abs(sum(diffs))
+    if obs == 0.0:
+        return 1.0
+    g = len(diffs)
+    if g <= int(max_exact_clusters):
+        ge = 0
+        total = 1 << g
+        for mask in range(total):
+            s = 0.0
+            for j in range(g):
+                s += diffs[j] if (mask >> j) & 1 else -diffs[j]
+            if abs(s) >= obs - 1e-12:
+                ge += 1
+        return min(1.0, float(ge) / float(total))
+
+    rng = random.Random(int(seed))
+    ge = 0
+    n_p = max(100, int(n_permutations))
+    for _ in range(n_p):
+        s = sum(d if rng.getrandbits(1) else -d for d in diffs)
+        if abs(s) >= obs - 1e-12:
+            ge += 1
+    return min(1.0, float(ge + 1) / float(n_p + 1))
+
+
 def paired_cluster_bootstrap_delta(
     group_a: Mapping[Any, Sequence[float]],
     group_b: Mapping[Any, Sequence[float]],
@@ -470,20 +570,37 @@ def paired_cluster_bootstrap_delta(
     n_resamples: int = 10000,
     seed: int = 42,
 ) -> Dict[str, float]:
-    """Compute paired ``mean(A) - mean(B)`` with 95% cluster-bootstrap CI and two-sided p."""
+    """Compute paired ``mean(A) - mean(B)`` with 95% cluster-bootstrap CI, Phipson-Smyth p, and sign-flip p."""
     keys = [k for k in group_a.keys() if k in group_b]
     if not keys:
-        return {"delta": 0.0, "ci95_lo": 0.0, "ci95_hi": 0.0, "p_boot": 1.0}
-    sa = [float(sum(group_a[k])) for k in keys]
-    sb = [float(sum(group_b[k])) for k in keys]
-    cnts = [max(1, len(group_a[k])) for k in keys]
+        return {
+            "delta": 0.0,
+            "ci95_lo": 0.0,
+            "ci95_hi": 0.0,
+            "p_boot": 1.0,
+            "p_sign_flip": 1.0,
+        }
+    sa: List[float] = []
+    sb: List[float] = []
+    cnts: List[int] = []
+    for k in keys:
+        va, vb = group_a[k], group_b[k]
+        if len(va) != len(vb):
+            raise ValueError(
+                f"Paired cluster {k!r} has mismatched lengths: {len(va)} vs {len(vb)}"
+            )
+        sa.append(float(sum(va)))
+        sb.append(float(sum(vb)))
+        cnts.append(max(1, len(va)))
+
     obs = (sum(sa) - sum(sb)) / float(sum(cnts))
     rng = random.Random(int(seed))
     n_k = len(keys)
+    n_b = max(100, int(n_resamples))
     deltas: List[float] = []
     le_zero = 0
     ge_zero = 0
-    for _ in range(max(100, int(n_resamples))):
+    for _ in range(n_b):
         da = 0.0
         db = 0.0
         ct = 0
@@ -501,48 +618,146 @@ def paired_cluster_bootstrap_delta(
     deltas.sort()
     lo_idx = max(0, int(math.floor(0.025 * (len(deltas) - 1))))
     hi_idx = min(len(deltas) - 1, int(math.ceil(0.975 * (len(deltas) - 1))))
-    p_boot = min(1.0, 2.0 * min(le_zero, ge_zero) / float(len(deltas)))
+    # Phipson-Smyth finite-sample correction avoids impossible p = 0.0
+    p_boot = min(1.0, 2.0 * float(min(le_zero, ge_zero) + 1) / float(n_b + 1))
+    p_sf = paired_cluster_sign_flip_p(group_a, group_b, seed=seed)
     return {
         "delta": obs,
         "ci95_lo": deltas[lo_idx],
         "ci95_hi": deltas[hi_idx],
         "p_boot": p_boot,
+        "p_sign_flip": p_sf,
     }
+
+
+def holm_bonferroni_adjust(p_values: Sequence[float]) -> List[float]:
+    """Return Holm-Bonferroni step-down adjusted p-values preserving input order."""
+    m = len(p_values)
+    if m == 0:
+        return []
+    order = sorted(range(m), key=lambda i: float(p_values[i]))
+    adjusted = [0.0] * m
+    running_max = 0.0
+    for rank, idx in enumerate(order):
+        val = min(1.0, float(p_values[idx]) * float(m - rank))
+        running_max = max(running_max, val)
+        adjusted[idx] = running_max
+    return adjusted
+
+
+def _average_ranks(values: Sequence[float]) -> List[float]:
+    """Compute 1-based average ranks with exact tie handling in O(N log N)."""
+    n = len(values)
+    if n == 0:
+        return []
+    order = sorted(range(n), key=lambda i: float(values[i]))
+    ranks = [0.0] * n
+    i = 0
+    while i < n:
+        j = i
+        v_i = float(values[order[i]])
+        while j + 1 < n and float(values[order[j + 1]]) == v_i:
+            j += 1
+        avg = 0.5 * (i + j) + 1.0
+        for k in range(i, j + 1):
+            ranks[order[k]] = avg
+        i = j + 1
+    return ranks
 
 
 def _auroc_mann_whitney(
     scores: Sequence[float], binary_errors: Sequence[int]
 ) -> Optional[float]:
-    pos = [float(s) for s, y in zip(scores, binary_errors) if int(y) == 1]
-    neg = [float(s) for s, y in zip(scores, binary_errors) if int(y) == 0]
-    if not pos or not neg:
+    """Compute exact tie-aware Mann-Whitney AUROC in O(N log N)."""
+    n = len(scores)
+    if n != len(binary_errors) or n == 0:
         return None
-    wins = 0.0
-    for p in pos:
-        for n in neg:
-            if p > n:
-                wins += 1.0
-            elif p == n:
-                wins += 0.5
-    return wins / float(len(pos) * len(neg))
+    n_pos = sum(1 for y in binary_errors if int(y) == 1)
+    n_neg = n - n_pos
+    if n_pos == 0 or n_neg == 0:
+        return None
+    ranks = _average_ranks(scores)
+    pos_rank_sum = sum(ranks[i] for i in range(n) if int(binary_errors[i]) == 1)
+    u_stat = pos_rank_sum - (n_pos * (n_pos + 1)) / 2.0
+    return u_stat / float(n_pos * n_neg)
+
+
+def _spearman_rho(xs: Sequence[float], ys: Sequence[float]) -> Optional[float]:
+    """Compute exact tie-aware Spearman rank correlation."""
+    n = len(xs)
+    if n != len(ys) or n < 2:
+        return None
+    rx = _average_ranks(xs)
+    ry = _average_ranks(ys)
+    mx = sum(rx) / float(n)
+    my = sum(ry) / float(n)
+    num = sum((a - mx) * (b - my) for a, b in zip(rx, ry))
+    dx = math.sqrt(sum((a - mx) ** 2 for a in rx))
+    dy = math.sqrt(sum((b - my) ** 2 for b in ry))
+    if dx <= 0.0 or dy <= 0.0:
+        return None
+    return num / (dx * dy)
+
+
+def _ece_binned(
+    confidences: Sequence[float], is_correct: Sequence[int], *, n_bins: int = 5
+) -> Optional[float]:
+    """Compute equal-width B-bin Expected Calibration Error for confidences in [0, 1]."""
+    n = len(confidences)
+    if n != len(is_correct) or n == 0:
+        return None
+    vals = [float(c) for c in confidences]
+    if min(vals) < -1e-6 or max(vals) > 1.0 + 1e-6:
+        return None
+    ece = 0.0
+    for b in range(n_bins):
+        lo = b / float(n_bins)
+        hi = (b + 1) / float(n_bins)
+        idxs = [
+            i
+            for i, c in enumerate(vals)
+            if (lo <= c <= hi if b == n_bins - 1 else lo <= c < hi)
+        ]
+        if not idxs:
+            continue
+        mean_c = sum(vals[i] for i in idxs) / float(len(idxs))
+        mean_a = sum(int(is_correct[i]) for i in idxs) / float(len(idxs))
+        ece += (len(idxs) / float(n)) * abs(mean_a - mean_c)
+    return ece
+
+
+def _expected_top_k_errors_tie_aware(
+    scores: Sequence[float], error_bin: Sequence[int], k_rev: int
+) -> float:
+    """Exact expected number of errors captured in top-k under uniform random tie-breaking."""
+    n = len(scores)
+    order = sorted(range(n), key=lambda i: float(scores[i]), reverse=True)
+    rem = int(k_rev)
+    fixed = 0.0
+    i = 0
+    while i < n and rem > 0:
+        j = i
+        v_i = float(scores[order[i]])
+        while j + 1 < n and float(scores[order[j + 1]]) == v_i:
+            j += 1
+        grp = order[i : j + 1]
+        grp_err = float(sum(error_bin[idx] for idx in grp))
+        if len(grp) <= rem:
+            fixed += grp_err
+            rem -= len(grp)
+        else:
+            fixed += grp_err * (float(rem) / float(len(grp)))
+            rem = 0
+        i = j + 1
+    return fixed
 
 
 def _rank01(values: Sequence[float]) -> List[float]:
     n = len(values)
     if n <= 1:
         return [0.0] * n
-    order = sorted(range(n), key=lambda i: values[i])
-    ranks = [0.0] * n
-    i = 0
-    while i < n:
-        j = i
-        while j + 1 < n and values[order[j + 1]] == values[order[i]]:
-            j += 1
-        avg = 0.5 * (i + j) / float(n - 1)
-        for k in range(i, j + 1):
-            ranks[order[k]] = avg
-        i = j + 1
-    return ranks
+    ranks = _average_ranks(values)
+    return [(r - 1.0) / float(n - 1) for r in ranks]
 
 
 def audit_uncertainty_signals(
@@ -550,8 +765,10 @@ def audit_uncertainty_signals(
     is_correct: Sequence[int],
     uncertainties: Mapping[str, Sequence[float]],
     review_fraction: float = 0.20,
+    continuous_errors: Optional[Sequence[float]] = None,
+    confidences_for_ece: Optional[Mapping[str, Sequence[float]]] = None,
 ) -> Dict[str, Dict[str, Optional[float]]]:
-    """Audit multiple uncertainty signals (higher = more uncertain) on binary correctness."""
+    """Audit uncertainty signals (higher = more uncertain) with tie-aware AUROC, Spearman, ECE & review gain."""
     n = len(is_correct)
     if n == 0:
         return {}
@@ -560,17 +777,29 @@ def audit_uncertainty_signals(
     base_acc = 100.0 * sum(correct_bin) / float(n)
     k_rev = max(1, min(n, int(round(float(review_fraction) * n))))
     rand_acc = base_acc + (k_rev / float(n)) * (100.0 - base_acc)
+    err_target = (
+        [float(e) for e in continuous_errors]
+        if continuous_errors is not None and len(continuous_errors) == n
+        else [float(e) for e in error_bin]
+    )
 
     report: Dict[str, Dict[str, Optional[float]]] = {}
     for name, vals in uncertainties.items():
         if len(vals) != n:
             continue
         auroc = _auroc_mann_whitney(vals, error_bin)
-        order = sorted(range(n), key=lambda i: float(vals[i]), reverse=True)
-        fixed = sum(error_bin[i] for i in order[:k_rev])
+        rho = _spearman_rho(vals, err_target)
+        fixed = _expected_top_k_errors_tie_aware(vals, error_bin, k_rev)
         guided_acc = 100.0 * (sum(correct_bin) + fixed) / float(n)
+        ece: Optional[float] = None
+        if confidences_for_ece and name in confidences_for_ece:
+            ece = _ece_binned(confidences_for_ece[name], correct_bin, n_bins=5)
+        elif min(float(v) for v in vals) >= 0.0 and max(float(v) for v in vals) <= 1.0:
+            ece = _ece_binned([1.0 - float(v) for v in vals], correct_bin, n_bins=5)
         report[str(name)] = {
             "auroc": round(auroc, 4) if auroc is not None else None,
+            "spearman_rho": round(rho, 4) if rho is not None else None,
+            "ece_5bin": round(ece, 4) if ece is not None else None,
             "base_acc_pct": round(base_acc, 2),
             "acc_after_review_pct": round(guided_acc, 2),
             "gain_vs_random_pp": round(guided_acc - rand_acc, 2),
@@ -606,8 +835,11 @@ __all__ = [
     "combine_uncertainty_ranks",
     "compute_cluster_bootstrap_ci",
     "extract_json_object",
+    "holm_bonferroni_adjust",
     "paired_cluster_bootstrap_delta",
+    "paired_cluster_sign_flip_p",
     "prepare_fullbleed_crop",
     "recommended_agy_timeout_s",
     "run_agy_vision_json",
+    "wilson_ci",
 ]

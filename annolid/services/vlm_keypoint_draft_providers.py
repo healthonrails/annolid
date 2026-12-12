@@ -358,7 +358,12 @@ def call_vlm_for_keypoint_draft(
                 )
             )
         elif kind == "openai_compat":
-            raw_text, in_tokens, out_tokens = _call_openai_compat_structured_vision(
+            (
+                raw_text,
+                in_tokens,
+                out_tokens,
+                thinking_tokens,
+            ) = _call_openai_compat_structured_vision(
                 prompt=prompt,
                 image_path=img_str,
                 provider=prov,
@@ -369,17 +374,28 @@ def call_vlm_for_keypoint_draft(
                 cancel_event=cancel_event,
             )
         elif kind == "anthropic":
-            raw_text, in_tokens, out_tokens = _call_anthropic_structured_vision(
+            (
+                raw_text,
+                in_tokens,
+                out_tokens,
+                thinking_tokens,
+            ) = _call_anthropic_structured_vision(
                 prompt=prompt,
                 image_path=img_str,
                 provider=prov,
                 model=mod,
                 settings=cfg,
+                reasoning_effort=model_spec.reasoning_effort,
                 timeout_s=float(timeout_s),
                 cancel_event=cancel_event,
             )
         elif kind == "ollama":
-            raw_text, in_tokens, out_tokens = _call_ollama_structured_vision(
+            (
+                raw_text,
+                in_tokens,
+                out_tokens,
+                thinking_tokens,
+            ) = _call_ollama_structured_vision(
                 prompt=prompt,
                 image_path=img_str,
                 model=mod,
@@ -550,7 +566,7 @@ def _call_openai_compat_structured_vision(
     reasoning_effort: str = "",
     timeout_s: float,
     cancel_event: Optional[threading.Event],
-) -> Tuple[str, Optional[int], Optional[int]]:
+) -> Tuple[str, Optional[int], Optional[int], Optional[int]]:
     from annolid.core.agent.providers.openai_stream_utils import apply_reasoning_effort
     from annolid.services.caption_service import (
         _resolve_provider_api_key,
@@ -632,10 +648,20 @@ def _call_openai_compat_structured_vision(
     usage = getattr(result, "usage", None)
     in_tok = getattr(usage, "prompt_tokens", None) if usage is not None else None
     out_tok = getattr(usage, "completion_tokens", None) if usage is not None else None
+    think_tok = None
+    if usage is not None:
+        comp_details = getattr(usage, "completion_tokens_details", None)
+        if comp_details is not None:
+            think_tok = (
+                comp_details.get("reasoning_tokens")
+                if isinstance(comp_details, Mapping)
+                else getattr(comp_details, "reasoning_tokens", None)
+            )
     return (
         text,
         int(in_tok) if in_tok is not None else None,
         int(out_tok) if out_tok is not None else None,
+        int(think_tok) if think_tok is not None else None,
     )
 
 
@@ -647,7 +673,7 @@ def _call_ollama_structured_vision(
     settings: Mapping[str, Any],
     timeout_s: float,
     cancel_event: Optional[threading.Event],
-) -> Tuple[str, Optional[int], Optional[int]]:
+) -> Tuple[str, Optional[int], Optional[int], Optional[int]]:
     from annolid.services.caption_service import _validate_http_url
 
     _check_cancelled(cancel_event)
@@ -684,6 +710,7 @@ def _call_ollama_structured_vision(
         getattr(response, "model_dump", None)
     ):
         response = response.model_dump()
+    think_text = ""
     if isinstance(response, Mapping):
         if response.get("error"):
             raise RuntimeError(str(response["error"]))
@@ -693,19 +720,26 @@ def _call_ollama_structured_vision(
             if isinstance(msg, Mapping)
             else str(getattr(msg, "content", "") or response.get("response") or "")
         ).strip()
+        if isinstance(msg, Mapping):
+            think_text = str(msg.get("thinking") or "").strip()
+        else:
+            think_text = str(getattr(msg, "thinking", "") or "").strip()
         in_tok = response.get("prompt_eval_count")
         out_tok = response.get("eval_count")
     else:
         msg = getattr(response, "message", None)
         text = str(getattr(msg, "content", "") or "").strip()
+        think_text = str(getattr(msg, "thinking", "") or "").strip()
         in_tok = getattr(response, "prompt_eval_count", None)
         out_tok = getattr(response, "eval_count", None)
     if not text:
         raise RuntimeError(f"Empty response from Ollama model '{model}'.")
+    think_tok = max(1, len(think_text) // 4) if think_text else None
     return (
         text,
         int(in_tok) if in_tok is not None else None,
         int(out_tok) if out_tok is not None else None,
+        think_tok,
     )
 
 
@@ -716,9 +750,10 @@ def _call_anthropic_structured_vision(
     provider: str,
     model: str,
     settings: Mapping[str, Any],
+    reasoning_effort: str = "",
     timeout_s: float,
     cancel_event: Optional[threading.Event],
-) -> Tuple[str, Optional[int], Optional[int]]:
+) -> Tuple[str, Optional[int], Optional[int], Optional[int]]:
     from annolid.services.caption_service import (
         _load_image_bytes_and_mime,
         _resolve_provider_api_key,
@@ -765,14 +800,41 @@ def _call_anthropic_structured_vision(
         },
         {"type": "text", "text": prompt},
     ]
-    response = client.messages.create(
-        model=model,
-        max_tokens=2048,
-        messages=[{"role": "user", "content": content_blocks}],
-    )
+    create_kwargs: Dict[str, Any] = {
+        "model": model,
+        "max_tokens": 2048,
+        "messages": [{"role": "user", "content": content_blocks}],
+    }
+    eff = str(reasoning_effort or "").strip().lower()
+    if eff in {"low", "medium", "high", "xhigh", "max"}:
+        budget = {
+            "low": 1024,
+            "medium": 2048,
+            "high": 4096,
+            "xhigh": 8192,
+            "max": 8192,
+        }[eff]
+        create_kwargs["max_tokens"] = budget + 2048
+        create_kwargs["thinking"] = {"type": "enabled", "budget_tokens": budget}
+    try:
+        response = client.messages.create(**create_kwargs)
+    except Exception:
+        if "thinking" not in create_kwargs:
+            raise
+        create_kwargs.pop("thinking", None)
+        create_kwargs["max_tokens"] = 2048
+        response = client.messages.create(**create_kwargs)
+
+    blocks = getattr(response, "content", None) or []
     text = "".join(
         str(getattr(b, "text", "") or "")
-        for b in (getattr(response, "content", None) or [])
+        for b in blocks
+        if str(getattr(b, "type", "text") or "text") != "thinking"
+    ).strip()
+    thinking_text = "".join(
+        str(getattr(b, "thinking", "") or "")
+        for b in blocks
+        if str(getattr(b, "type", "") or "") == "thinking"
     ).strip()
     if not text:
         raise RuntimeError(f"Empty response from Anthropic model '{model}'.")
@@ -780,8 +842,10 @@ def _call_anthropic_structured_vision(
     usage = getattr(response, "usage", None)
     in_tok = getattr(usage, "input_tokens", None) if usage is not None else None
     out_tok = getattr(usage, "output_tokens", None) if usage is not None else None
+    think_tok = max(1, len(thinking_text) // 4) if thinking_text else None
     return (
         text,
         int(in_tok) if in_tok is not None else None,
         int(out_tok) if out_tok is not None else None,
+        think_tok,
     )

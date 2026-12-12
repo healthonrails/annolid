@@ -16,6 +16,10 @@ from annolid.services.perception_router import (
     PARADIGM_DUAL_SYSTEM_HYBRID,
     PARADIGM_POSE_FREE_VLM,
     PARADIGM_SPARSE_KEYPOINTS,
+    QUADRANT_Q1,
+    QUADRANT_Q2,
+    QUADRANT_Q3,
+    QUADRANT_Q4,
     PerceptionTaskSpec,
     SegmentTelemetry,
     build_telemetry_grounded_behavior_prompt,
@@ -28,9 +32,12 @@ from annolid.services.vlm_benchmark_kit import (
     combine_uncertainty_ranks,
     compute_cluster_bootstrap_ci,
     extract_json_object,
+    holm_bonferroni_adjust,
     paired_cluster_bootstrap_delta,
+    paired_cluster_sign_flip_p,
     recommended_agy_timeout_s,
     run_agy_vision_json,
+    wilson_ci,
 )
 
 
@@ -39,6 +46,13 @@ def test_vlm_benchmark_kit_cache_bootstrap_and_uncertainty(
 ) -> None:
     assert extract_json_object('```json\n{"label": "walking"}\n```') == {
         "label": "walking"
+    }
+    # Non-greedy extraction ignores stray prose braces before/after valid JSON
+    assert extract_json_object(
+        'Note {aside}: {"label": "grooming", "confidence": 0.9} end {x}'
+    ) == {
+        "label": "grooming",
+        "confidence": 0.9,
     }
     assert recommended_agy_timeout_s("gemini-4-neon-xhigh") >= 900
     assert recommended_agy_timeout_s("gemini-4-neon-high") >= 480
@@ -76,8 +90,12 @@ def test_vlm_benchmark_kit_cache_bootstrap_and_uncertainty(
     prompt_arg = captured_cmd[captured_cmd.index("-p") + 1]
     assert "read_file" in prompt_arg
 
-    # Resumable cache skips already-valid cached items on second pass
+    # Resumable cache skips already-valid cached items on second pass & blocks path traversal
     cache = ResumableVLMTaskCache(tmp_path / "cache")
+    with pytest.raises(ValueError):
+        cache.item_path(model="..", condition="c", item_id="x")
+    with pytest.raises(ValueError):
+        cache.item_path(model="m", condition="../escape", item_id="x")
     calls = {"n": 0}
 
     def _worker(item: dict) -> dict:
@@ -116,8 +134,15 @@ def test_vlm_benchmark_kit_cache_bootstrap_and_uncertainty(
     assert delta["delta"] > 0.4
     assert delta["ci95_lo"] > 0.0
     assert delta["p_boot"] < 0.05
+    assert 0.0 < delta["p_sign_flip"] <= 1.0
+    assert paired_cluster_sign_flip_p(ga, gb) == pytest.approx(0.125)
+    assert holm_bonferroni_adjust([0.049, 0.30, 0.50]) == pytest.approx(
+        [0.147, 0.60, 0.60]
+    )
+    lo_w, hi_w = wilson_ci(32, 32)
+    assert 0.88 < lo_w < 0.92 and hi_w == pytest.approx(1.0)
 
-    # Uncertainty audit + composite ranks
+    # Uncertainty audit + composite ranks (tie-aware AUROC, Spearman rho, ECE)
     correct = [1, 1, 1, 1, 1, 1, 0, 0, 0, 0]
     u_conf = [0.1, 0.2, 0.15, 0.3, 0.25, 0.2, 0.8, 0.9, 0.85, 0.95]
     u_think = [10, 12, 11, 15, 14, 13, 80, 95, 90, 100]
@@ -128,6 +153,8 @@ def test_vlm_benchmark_kit_cache_bootstrap_and_uncertainty(
         review_fraction=0.20,
     )
     assert rep["composite"]["auroc"] == pytest.approx(1.0)
+    assert rep["composite"]["spearman_rho"] > 0.8
+    assert rep["conf"]["ece_5bin"] is not None
     assert rep["composite"]["gain_vs_random_pp"] > 10.0
 
 
@@ -143,6 +170,7 @@ def test_perception_router_quadrants_dual_system_and_agent_tool() -> None:
         )
     )
     assert p_skip.paradigm == PARADIGM_POSE_FREE_VLM
+    assert p_skip.quadrant == QUADRANT_Q1
     assert p_skip.should_estimate_keypoints is False
 
     # Quadrant 2: High-FPS kinematics, clean single animal -> zero-shot bootstrap pose!
@@ -157,7 +185,22 @@ def test_perception_router_quadrants_dual_system_and_agent_tool() -> None:
         )
     )
     assert p_kp.paradigm == PARADIGM_SPARSE_KEYPOINTS
+    assert p_kp.quadrant == QUADRANT_Q2
     assert p_kp.should_estimate_keypoints is True
+
+    # Medium-occlusion multi-animal kinematics without scene context routes to Q3 (NOT Q4 VLM!)
+    p_med_kin = recommend_perception_representation(
+        PerceptionTaskSpec(
+            task_goal="kinematics",
+            requires_metric_kinematics=True,
+            requires_environmental_context=False,
+            num_animals=2,
+            occlusion_or_huddle_risk="medium",
+        )
+    )
+    assert p_med_kin.paradigm == PARADIGM_BODY_PART_REGIONS
+    assert p_med_kin.quadrant == QUADRANT_Q3
+    assert p_med_kin.should_estimate_keypoints is True
 
     # Quadrant 3: High occlusion / headstage without open-ended context -> body-part VOS!
     p_bp = recommend_perception_representation(
@@ -171,8 +214,9 @@ def test_perception_router_quadrants_dual_system_and_agent_tool() -> None:
         )
     )
     assert p_bp.paradigm == PARADIGM_BODY_PART_REGIONS
+    assert p_bp.quadrant == QUADRANT_Q3
 
-    # Quadrant 4: Joint kinematics + semantic ethogram -> Dual-System Hybrid Cascade!
+    # Quadrant 4: Joint kinematics + semantic ethogram -> Dual-System Hybrid Cascade + distillation!
     p_hyb = recommend_perception_representation(
         PerceptionTaskSpec(
             task_goal="hybrid",
@@ -184,6 +228,8 @@ def test_perception_router_quadrants_dual_system_and_agent_tool() -> None:
         )
     )
     assert p_hyb.paradigm == PARADIGM_DUAL_SYSTEM_HYBRID
+    assert p_hyb.quadrant == QUADRANT_Q4
+    assert p_hyb.distillation_recommended is True
 
     # Dual-system segment routing saves VLM calls on easy walking & escalates rearing/contact
     segs = [
@@ -246,6 +292,37 @@ def test_perception_router_quadrants_dual_system_and_agent_tool() -> None:
     )
     assert "95.0 px" in prompt
     assert "0.61x session median" in prompt
+
+    # Recall-gated telemetry blocks sentinel distances & unmeasured speeds on tracker dropouts
+    dropout_seg = SegmentTelemetry(
+        "s_drop",
+        100,
+        129,
+        "separated",
+        1.0,
+        min_inter_animal_dist_px=300.0,
+        detection_recall=0.0,
+    )
+    d_drop, _ = route_segments_dual_system([dropout_seg])
+    assert d_drop[0].route == "system2_vlm"
+    assert "detection_dropout" in d_drop[0].reasons
+    drop_prompt = build_telemetry_grounded_behavior_prompt(
+        allowed_labels=["close_huddle", "separated"],
+        behavior_definitions={"close_huddle": "Touching"},
+        telemetry=dropout_seg,
+    )
+    assert "RECALL GATE TRIGGERED" in drop_prompt
+    assert "300.0 px" not in drop_prompt
+    assert "0.0 px/frame" not in drop_prompt
+
+    # max_vlm_fraction=1.0 escalates all segments cleanly (including duplicate IDs)
+    dup_segs = [
+        SegmentTelemetry("dup", 0, 10, "walking", 0.99),
+        SegmentTelemetry("dup", 11, 20, "walking", 0.99),
+    ]
+    d_all, s_all = route_segments_dual_system(dup_segs, max_vlm_fraction=1.0)
+    assert s_all["system2_count"] == 2
+    assert all(d.route == "system2_vlm" for d in d_all)
 
     # Agent tool execution
     tool = PerceptionRouterTool()

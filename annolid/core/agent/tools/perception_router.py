@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import Any, List
+from typing import Any, List, Optional
 
 from annolid.services.perception_router import (
     PerceptionTaskSpec,
@@ -13,6 +13,10 @@ from annolid.services.perception_router import (
 )
 
 from .function_base import FunctionTool
+
+
+def _opt_float(value: Any) -> Optional[float]:
+    return float(value) if value is not None else None
 
 
 class PerceptionRouterTool(FunctionTool):
@@ -25,11 +29,10 @@ class PerceptionRouterTool(FunctionTool):
     @property
     def description(self) -> str:
         return (
-            "Decide whether a behavioral neuroscience task needs sparse keypoints, "
-            "chirality-free body-part segmentation, direct pose-free VLM frame-grid "
-            "labeling, or an uncertainty-gated Dual-System cascade (System-1 fast local "
-            "geometry + System-2 telemetry-grounded VLM agent), and optionally route "
-            "video segments under a target VLM call budget."
+            "Decide whether a behavioral neuroscience task needs pose-free VLM frame grids "
+            "(Q1), VLM-bootstrapped sparse keypoints (Q2), chirality-free body-part regions "
+            "with Cutie VOS (Q3), or a Dual-System uncertainty-gated cascade (Q4), and route "
+            "video segments under a target VLM call budget with recall-gated dropout handling."
         )
 
     @property
@@ -56,6 +59,8 @@ class PerceptionRouterTool(FunctionTool):
                 "has_cranial_implant_or_tether": {"type": "boolean"},
                 "recording_minutes": {"type": "number"},
                 "manual_label_budget": {"type": "integer"},
+                "target_fps": {"type": "number"},
+                "window_seconds": {"type": "number"},
                 "segments": {
                     "type": "array",
                     "description": "List of per-segment telemetry dicts for 'route_segments'.",
@@ -63,6 +68,15 @@ class PerceptionRouterTool(FunctionTool):
                 },
                 "max_vlm_fraction": {"type": "number"},
                 "confidence_threshold": {"type": "number"},
+                "foreshortening_threshold": {"type": "number"},
+                "contact_dist_threshold_px": {"type": "number"},
+                "contact_dist_body_lengths": {"type": "number"},
+                "mask_overlap_threshold": {"type": "number"},
+                "dropout_threshold": {"type": "number"},
+                "context_sensitive_labels": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                },
             },
             "required": ["action"],
         }
@@ -87,6 +101,8 @@ class PerceptionRouterTool(FunctionTool):
                 ),
                 recording_minutes=float(kwargs.get("recording_minutes", 10.0)),
                 manual_label_budget=max(0, int(kwargs.get("manual_label_budget", 0))),
+                target_fps=float(kwargs.get("target_fps", 30.0)),
+                window_seconds=float(kwargs.get("window_seconds", 1.0)),
             )
             plan = recommend_perception_representation(spec)
             return json.dumps(
@@ -99,6 +115,7 @@ class PerceptionRouterTool(FunctionTool):
             for idx, item in enumerate(raw_segs):
                 if not isinstance(item, dict):
                     continue
+                extra = item.get("extra")
                 segs.append(
                     SegmentTelemetry(
                         segment_id=str(item.get("segment_id") or f"seg_{idx}"),
@@ -106,36 +123,55 @@ class PerceptionRouterTool(FunctionTool):
                         end_frame=int(item.get("end_frame", 0)),
                         system1_label=str(item.get("system1_label") or "unknown"),
                         system1_confidence=float(item.get("system1_confidence", 0.5)),
-                        mean_speed_px=float(item.get("mean_speed_px", 0.0)),
-                        mean_body_length_px=(
-                            float(item["mean_body_length_px"])
-                            if item.get("mean_body_length_px") is not None
-                            else None
+                        mean_speed_px=_opt_float(item.get("mean_speed_px")),
+                        mean_body_length_px=_opt_float(item.get("mean_body_length_px")),
+                        median_body_length_ref_px=_opt_float(
+                            item.get("median_body_length_ref_px")
                         ),
-                        median_body_length_ref_px=(
-                            float(item["median_body_length_ref_px"])
-                            if item.get("median_body_length_ref_px") is not None
-                            else None
+                        mean_aspect_ratio=_opt_float(item.get("mean_aspect_ratio")),
+                        mean_motion_delta=_opt_float(item.get("mean_motion_delta")),
+                        min_inter_animal_dist_px=_opt_float(
+                            item.get("min_inter_animal_dist_px")
                         ),
-                        mean_motion_delta=float(item.get("mean_motion_delta", 0.0)),
-                        min_inter_animal_dist_px=(
-                            float(item["min_inter_animal_dist_px"])
-                            if item.get("min_inter_animal_dist_px") is not None
-                            else None
+                        nose_to_nose_dist_px=_opt_float(
+                            item.get("nose_to_nose_dist_px")
+                        ),
+                        res_nose_to_int_tail_px=_opt_float(
+                            item.get("res_nose_to_int_tail_px")
+                        ),
+                        int_nose_to_res_tail_px=_opt_float(
+                            item.get("int_nose_to_res_tail_px")
                         ),
                         mask_overlap_ratio=float(item.get("mask_overlap_ratio", 0.0)),
                         id_swap_risk=float(item.get("id_swap_risk", 0.0)),
+                        detection_recall=float(item.get("detection_recall", 1.0)),
+                        extra=dict(extra) if isinstance(extra, dict) else {},
                     )
                 )
-            decisions, summary = route_segments_dual_system(
-                segs,
-                confidence_threshold=float(kwargs.get("confidence_threshold", 0.78)),
-                max_vlm_fraction=(
-                    float(kwargs["max_vlm_fraction"])
-                    if kwargs.get("max_vlm_fraction") is not None
-                    else None
+
+            route_kwargs: dict[str, Any] = {
+                "confidence_threshold": float(kwargs.get("confidence_threshold", 0.78)),
+                "foreshortening_threshold": float(
+                    kwargs.get("foreshortening_threshold", 0.72)
                 ),
-            )
+                "contact_dist_threshold_px": float(
+                    kwargs.get("contact_dist_threshold_px", 95.0)
+                ),
+                "contact_dist_body_lengths": _opt_float(
+                    kwargs.get("contact_dist_body_lengths")
+                ),
+                "mask_overlap_threshold": float(
+                    kwargs.get("mask_overlap_threshold", 0.03)
+                ),
+                "dropout_threshold": float(kwargs.get("dropout_threshold", 0.05)),
+                "max_vlm_fraction": _opt_float(kwargs.get("max_vlm_fraction")),
+            }
+            if kwargs.get("context_sensitive_labels") is not None:
+                route_kwargs["context_sensitive_labels"] = [
+                    str(x) for x in kwargs["context_sensitive_labels"]
+                ]
+
+            decisions, summary = route_segments_dual_system(segs, **route_kwargs)
             return json.dumps(
                 {
                     "summary": summary,
