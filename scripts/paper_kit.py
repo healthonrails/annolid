@@ -1,0 +1,768 @@
+#!/usr/bin/env python3
+"""Reusable LaTeX manuscript auditing, contact-sheet rendering, and arXiv packaging CLI.
+
+Distilled from Annolid's publication workflows to accelerate future research papers
+(Nature Methods 2-column & classic arXiv AutoTeX 1-column packages).
+
+Subcommands:
+  audit          Audit Abstract length/citations, BibTeX/bibitem completeness, ASCII
+                 purity, machine-local path leaks, and optional pdflatex compile checks.
+  render-sheets  Render a compiled PDF into compact multi-page PNG contact sheets for
+                 rapid visual inspection.
+  init-arxiv     Scaffold a clean arXiv submission directory from the shared arxiv.sty
+                 template (including Makefile and ARXIV_SUBMISSION.md).
+  package-arxiv  Compile main.tex + BibTeX, build a clean COPYFILE_DISABLE=1 arXiv
+                 upload .tar.gz (excluding PDFs/PNGs/aux), and run an isolated
+                 clean-room arXiv AutoTeX pdflatex-only verification build.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_ARXIV_STY = (
+    REPO_ROOT
+    / ".agents"
+    / "skills"
+    / "research-paper-studio"
+    / "templates"
+    / "arxiv.sty"
+)
+LOCAL_PATH_PATTERNS = (
+    re.compile(r"/Users/[A-Za-z0-9._-]+/"),
+    re.compile(r"/home/[A-Za-z0-9._-]+/"),
+    re.compile(r"[A-Za-z]:\\Users\\[A-Za-z0-9._-]+\\"),
+)
+
+
+def _strip_latex_comments(text: str) -> str:
+    lines: List[str] = []
+    for line in text.splitlines():
+        # Strip unescaped % comments
+        cleaned = re.sub(r"(?<!\\)%.*$", "", line)
+        lines.append(cleaned)
+    return "\n".join(lines)
+
+
+def _extract_abstract_block(tex: str) -> str:
+    m = re.search(r"\\begin\{abstract\}(.*?)\\end\{abstract\}", tex, flags=re.S)
+    if m:
+        return m.group(1)
+    m = re.search(
+        r"\\begin\{tcolorbox\}\[[^\]]*abstractbox[^\]]*\](.*?)\\end\{tcolorbox\}",
+        tex,
+        flags=re.S,
+    )
+    if m:
+        return m.group(1)
+    return ""
+
+
+def _approx_latex_word_count(snippet: str) -> int:
+    s = _strip_latex_comments(snippet)
+    # Remove banner heading inside tcolorbox abstracts if present
+    s = re.sub(
+        r"\\noindent\{\\sffamily\\bfseries\\small\\color\{[^}]+\}\s*ABSTRACT\}\\par\\vspace\{[^}]+\}",
+        " ",
+        s,
+    )
+    # Preserve single-token LaTeX constructs before stripping commands
+    s = (
+        s.replace("{,}", ",")
+        .replace("\\_", "_")
+        .replace("\\%", "%")
+        .replace("\\&", "&")
+    )
+    s = s.replace("\\,", " ").replace("\\ ", " ")
+    s = re.sub(r"\\(?:to|rightarrow|leftrightarrow)\b", "->", s)
+    # Collapse common formatting wrappers while retaining inner text
+    for _ in range(3):
+        s = re.sub(
+            r"\\(?:textbf|emph|textit|texttt|code|text|mathrm|mathcal|best)\{([^{}]*)\}",
+            r"\1",
+            s,
+        )
+    s = re.sub(r"\\href\{[^}]*\}\{([^{}]*)\}", r"\1", s)
+    # Keep subscripted symbols (e.g. \Delta_{arena}, p_{MC}) as one token
+    s = re.sub(r"([A-Za-z0-9]+)_\{?([A-Za-z0-9]+)\}?", r"\1_\2", s)
+    s = re.sub(r"\\[a-zA-Z]+\*?(?:\[[^\]]*\])?", "", s)
+    s = re.sub(r"[{}$\\~]", "", s)
+    s = s.replace("---", " ").replace("--", "-")
+    tokens = [
+        tok
+        for tok in re.split(r"\s+", s.strip())
+        if tok and not re.fullmatch(r"[-.,;:!?()\[\]<>]+", tok)
+    ]
+    return len(tokens)
+
+
+def _parse_bib_keys(bib_path: Path) -> Set[str]:
+    text = bib_path.read_text(encoding="utf-8")
+    return set(re.findall(r"@\w+\s*\{\s*([^,\s]+)\s*,", text))
+
+
+def _collect_defined_and_cited_keys(
+    tex_path: Path, tex: str
+) -> Tuple[Set[str], Set[str]]:
+    clean = _strip_latex_comments(tex)
+    cited: Set[str] = set()
+    for grp in re.findall(
+        r"\\cite(?:t|p|author|year|alp|alt)?\*?(?:\[[^\]]*\])*\{([^}]+)\}",
+        clean,
+    ):
+        for key in grp.split(","):
+            k = key.strip()
+            if k:
+                cited.add(k)
+
+    defined: Set[str] = set(re.findall(r"\\bibitem(?:\[[^\]]*\])?\{([^}]+)\}", clean))
+    for bib_grp in re.findall(r"\\bibliography\{([^}]+)\}", clean):
+        for name in bib_grp.split(","):
+            stem = name.strip()
+            if not stem:
+                continue
+            cand = tex_path.parent / (stem if stem.endswith(".bib") else f"{stem}.bib")
+            if cand.is_file():
+                defined.update(_parse_bib_keys(cand))
+    return defined, cited
+
+
+def _scan_non_ascii(path: Path) -> List[Dict[str, Any]]:
+    raw = path.read_bytes()
+    issues: List[Dict[str, Any]] = []
+    line_no = 1
+    col_no = 1
+    for byte in raw:
+        if byte == 10:
+            line_no += 1
+            col_no = 1
+            continue
+        if byte > 127:
+            issues.append({"line": line_no, "col": col_no, "byte": byte})
+            if len(issues) >= 10:
+                break
+        col_no += 1
+    return issues
+
+
+def _scan_local_path_leaks(paths: List[Path]) -> List[Dict[str, Any]]:
+    hits: List[Dict[str, Any]] = []
+    for p in paths:
+        if not p.is_file():
+            continue
+        text = p.read_text(encoding="utf-8", errors="ignore")
+        for idx, line in enumerate(text.splitlines(), 1):
+            for pat in LOCAL_PATH_PATTERNS:
+                m = pat.search(line)
+                if m:
+                    hits.append({"file": str(p), "line": idx, "match": m.group(0)})
+    return hits
+
+
+def _parse_pdflatex_log(log_text: str) -> Dict[str, Any]:
+    warnings = [
+        line.strip()
+        for line in log_text.splitlines()
+        if "Warning:" in line or "Undefined" in line
+    ]
+    overfull = [
+        line.strip()
+        for line in log_text.splitlines()
+        if line.lstrip().startswith("Overfull \\hbox")
+    ]
+    pages: Optional[int] = None
+    m = re.search(r"Output written on [^\n]+\((\d+)\s+pages?", log_text)
+    if m:
+        pages = int(m.group(1))
+    return {
+        "pages": pages,
+        "warning_count": len(warnings),
+        "warnings": warnings[:20],
+        "overfull_count": len(overfull),
+        "overfull": overfull[:20],
+    }
+
+
+def _run_tex_compile(
+    work_dir: Path,
+    tex_filename: str,
+    *,
+    run_bibtex: bool,
+    passes_after_bib: int = 3,
+) -> Dict[str, Any]:
+    stem = Path(tex_filename).stem
+    cmd_pdf = [
+        "pdflatex",
+        "-interaction=nonstopmode",
+        "-halt-on-error",
+        tex_filename,
+    ]
+    proc = subprocess.run(
+        cmd_pdf, cwd=work_dir, capture_output=True, text=True, check=False
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"pdflatex pass 1 failed (exit {proc.returncode}):\n{proc.stdout[-1200:]}"
+        )
+
+    bib_output = ""
+    if run_bibtex:
+        bproc = subprocess.run(
+            ["bibtex", stem], cwd=work_dir, capture_output=True, text=True, check=False
+        )
+        bib_output = bproc.stdout + bproc.stderr
+        if bproc.returncode != 0:
+            raise RuntimeError(
+                f"bibtex failed (exit {bproc.returncode}):\n{bib_output}"
+            )
+
+    last_stdout = proc.stdout
+    total_follow = passes_after_bib if run_bibtex else 2
+    for idx in range(total_follow):
+        proc = subprocess.run(
+            cmd_pdf, cwd=work_dir, capture_output=True, text=True, check=False
+        )
+        last_stdout = proc.stdout
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"pdflatex pass {idx + 2} failed (exit {proc.returncode}):\n{last_stdout[-1200:]}"
+            )
+
+    parsed = _parse_pdflatex_log(last_stdout)
+    parsed["bibtex_ran"] = run_bibtex
+    parsed["bibtex_warnings"] = [
+        line.strip()
+        for line in bib_output.splitlines()
+        if "Warning--" in line or "error message" in line.lower()
+    ]
+    return parsed
+
+
+def audit_manuscript(
+    tex_path: Path,
+    *,
+    max_abstract_words: int = 200,
+    require_ascii: bool = False,
+    compile_pdf: bool = False,
+) -> Dict[str, Any]:
+    """Run deterministic structural, citation, hygiene, and optional compile checks."""
+    tex_path = tex_path.resolve()
+    if not tex_path.is_file():
+        raise FileNotFoundError(f"TeX file not found: {tex_path}")
+    tex = tex_path.read_text(encoding="utf-8")
+
+    abs_raw = _extract_abstract_block(tex)
+    abs_words = _approx_latex_word_count(abs_raw) if abs_raw else 0
+    abs_cites = re.findall(
+        r"\\cite(?:t|p|author|year|alp|alt)?\*?(?:\[[^\]]*\])*\{([^}]+)\}",
+        _strip_latex_comments(abs_raw),
+    )
+
+    defined_keys, cited_keys = _collect_defined_and_cited_keys(tex_path, tex)
+    uncited = sorted(defined_keys - cited_keys)
+    missing = sorted(cited_keys - defined_keys)
+
+    sibling_sources = [tex_path]
+    for ext in ("*.sty", "*.bib", "*.bbl"):
+        sibling_sources.extend(sorted(tex_path.parent.glob(ext)))
+
+    non_ascii_map: Dict[str, List[Dict[str, Any]]] = {}
+    for src in sibling_sources:
+        issues = _scan_non_ascii(src)
+        if issues:
+            non_ascii_map[src.name] = issues
+
+    path_leaks = _scan_local_path_leaks(sibling_sources)
+    has_pdfoutput = bool(
+        re.search(r"\\pdfoutput\s*=\s*1", "\n".join(tex.splitlines()[:10]))
+    )
+
+    compile_info: Optional[Dict[str, Any]] = None
+    if compile_pdf:
+        with tempfile.TemporaryDirectory(prefix="paper_kit_audit_") as tmp:
+            tmp_dir = Path(tmp)
+            shutil.copytree(tex_path.parent, tmp_dir / "work", dirs_exist_ok=True)
+            work = tmp_dir / "work"
+            uses_bib = bool(
+                re.search(r"\\bibliography\{[^}]+\}", _strip_latex_comments(tex))
+            )
+            compile_info = _run_tex_compile(work, tex_path.name, run_bibtex=uses_bib)
+
+    failures: List[str] = []
+    if not abs_raw:
+        failures.append("No abstract environment or abstractbox found.")
+    elif abs_words > max_abstract_words:
+        failures.append(
+            f"Abstract word count ({abs_words}) exceeds limit ({max_abstract_words})."
+        )
+    if abs_cites:
+        failures.append(f"Found {len(abs_cites)} citation command(s) inside Abstract.")
+    if missing:
+        failures.append(f"Missing bibliography entries for cited keys: {missing}")
+    if uncited:
+        failures.append(f"Uncited bibliography entries: {uncited}")
+    if require_ascii and non_ascii_map:
+        failures.append(f"Non-ASCII bytes found in: {sorted(non_ascii_map.keys())}")
+    if path_leaks:
+        failures.append(f"Machine-local path leaks detected: {len(path_leaks)}")
+    if compile_info is not None:
+        if compile_info["warning_count"] > 0:
+            failures.append(
+                f"pdflatex emitted {compile_info['warning_count']} warning(s)."
+            )
+        if compile_info["overfull_count"] > 0:
+            failures.append(
+                f"pdflatex emitted {compile_info['overfull_count']} overfull hbox(es)."
+            )
+        if compile_info["bibtex_warnings"]:
+            failures.append(
+                f"bibtex emitted {len(compile_info['bibtex_warnings'])} warning(s)."
+            )
+
+    return {
+        "passed": len(failures) == 0,
+        "tex_file": str(tex_path),
+        "has_pdfoutput_1": has_pdfoutput,
+        "abstract_approx_words": abs_words,
+        "abstract_max_words": max_abstract_words,
+        "abstract_citations": len(abs_cites),
+        "bib_defined_count": len(defined_keys),
+        "bib_cited_count": len(cited_keys),
+        "bib_uncited": uncited,
+        "bib_missing": missing,
+        "non_ascii_files": non_ascii_map,
+        "local_path_leaks": path_leaks,
+        "compile": compile_info,
+        "failures": failures,
+    }
+
+
+def render_contact_sheets(
+    pdf_path: Path,
+    out_dir: Path,
+    *,
+    dpi: int = 130,
+    cols: int = 2,
+    rows: int = 2,
+) -> Dict[str, Any]:
+    """Render PDF pages to compact PNG contact sheets for fast visual inspection."""
+    from PIL import Image
+
+    pdf_path = pdf_path.resolve()
+    out_dir = out_dir.resolve()
+    if not pdf_path.is_file():
+        raise FileNotFoundError(f"PDF not found: {pdf_path}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix="paper_kit_pages_") as tmp:
+        prefix = Path(tmp) / "page"
+        proc = subprocess.run(
+            ["pdftoppm", "-png", "-r", str(int(dpi)), str(pdf_path), str(prefix)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"pdftoppm failed: {proc.stderr}")
+        pages = sorted(Path(tmp).glob("page-*.png"))
+        if not pages:
+            raise RuntimeError("pdftoppm produced zero pages.")
+
+        per_sheet = max(1, int(cols) * int(rows))
+        sheet_paths: List[str] = []
+        for s_idx in range(0, len(pages), per_sheet):
+            batch = pages[s_idx : s_idx + per_sheet]
+            imgs = [Image.open(p) for p in batch]
+            w = max(im.width for im in imgs)
+            h = max(im.height for im in imgs)
+            canvas = Image.new("RGB", (w * cols, h * rows), "white")
+            for k, im in enumerate(imgs):
+                canvas.paste(im, ((k % cols) * w, (k // cols) * h))
+                im.close()
+            canvas.thumbnail((2200, 2800))
+            out_file = out_dir / f"sheet_{(s_idx // per_sheet) + 1:02d}.png"
+            canvas.save(out_file)
+            sheet_paths.append(str(out_file))
+
+    return {
+        "pdf_file": str(pdf_path),
+        "total_pages": len(pages),
+        "sheets": sheet_paths,
+    }
+
+
+def init_arxiv_scaffold(
+    target_dir: Path,
+    *,
+    title: str,
+    subtitle: str,
+    author: str,
+    affiliation: str,
+    email: str,
+    figures_dir: Optional[Path] = None,
+    sty_source: Path = DEFAULT_ARXIV_STY,
+) -> Dict[str, Any]:
+    """Scaffold a clean, upload-ready arXiv LaTeX template directory."""
+    target_dir = target_dir.resolve()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    fig_out = target_dir / "figures"
+    fig_out.mkdir(exist_ok=True)
+
+    if not sty_source.is_file():
+        raise FileNotFoundError(f"Template arxiv.sty not found at: {sty_source}")
+    shutil.copy2(sty_source, target_dir / "arxiv.sty")
+
+    copied_figs: List[str] = []
+    if figures_dir is not None:
+        src_figs = figures_dir.resolve()
+        for pdf_fig in sorted(src_figs.glob("*.pdf")):
+            shutil.copy2(pdf_fig, fig_out / pdf_fig.name)
+            copied_figs.append(f"figures/{pdf_fig.name}")
+
+    full_title = f"{title}: {subtitle}" if subtitle else title
+    short_title = title if len(title) <= 64 else title[:61].rstrip() + "..."
+    clean_email = email.strip().replace("{", "").replace("}", "")
+    subtitle_line = f"\\subtitle{{{subtitle}}}\n" if subtitle else ""
+
+    main_tex = (
+        "\\pdfoutput=1\n"
+        "\\documentclass[10pt]{article}\n\n"
+        "\\usepackage{arxiv}\n"
+        "\\usepackage[\n"
+        "  colorlinks=true,\n"
+        "  linkcolor=arxivteal,\n"
+        "  citecolor=arxivteal,\n"
+        "  urlcolor=arxivteal,\n"
+        f"  pdftitle={{{full_title}}},\n"
+        f"  pdfauthor={{{author}}}\n"
+        "]{hyperref}\n\n"
+        "\\graphicspath{{figures/}}\n\n"
+        f"\\title{{{title}}}\n"
+        f"{subtitle_line}"
+        f"\\shorttitle{{{short_title}}}\n"
+        "\\headertag{Preprint}\n\n"
+        "\\author{%\n"
+        f"  \\textbf{{{author}}}\\\\\n"
+        f"  {affiliation}\\\\\n"
+        f"  \\href{{mailto:{clean_email}}}{{\\texttt{{{clean_email}}}}}%\n"
+        "}\n"
+        "\\date{\\today}\n\n"
+        "\\begin{document}\n\n"
+        "\\maketitle\n\n"
+        "\\begin{abstract}\n"
+        "Replace with a concise, citation-free abstract (<= 200 words).\n"
+        "\\end{abstract}\n\n"
+        "\\section{Introduction}\n"
+        "Introduce the scientific question and quantitative contributions.\n\n"
+        "\\bibliographystyle{unsrtnat}\n"
+        "\\bibliography{references}\n\n"
+        "\\end{document}\n"
+    )
+    (target_dir / "main.tex").write_text(main_tex, encoding="utf-8")
+
+    if not (target_dir / "references.bib").exists():
+        (target_dir / "references.bib").write_text(
+            "% Add BibTeX entries here (pure ASCII LaTeX accents).\n",
+            encoding="utf-8",
+        )
+
+    makefile = (
+        "TARBALL = ../arxiv_submission.tar.gz\n\n"
+        ".PHONY: all pdf bundle clean\n\n"
+        "all: pdf bundle\n\n"
+        "pdf: main.tex arxiv.sty references.bib\n"
+        "\tpdflatex -interaction=nonstopmode -halt-on-error main.tex\n"
+        "\tbibtex main\n"
+        "\tpdflatex -interaction=nonstopmode -halt-on-error main.tex\n"
+        "\tpdflatex -interaction=nonstopmode -halt-on-error main.tex\n"
+        "\tpdflatex -interaction=nonstopmode -halt-on-error main.tex\n\n"
+        "bundle: pdf\n"
+        "\tpython3 ../../../scripts/paper_kit.py package-arxiv . --output $(TARBALL)\n\n"
+        "clean:\n"
+        "\trm -f main.aux main.blg main.log main.out main.toc main.fls main.fdb_latexmk\n"
+    )
+    (target_dir / "Makefile").write_text(makefile, encoding="utf-8")
+
+    submission_md = (
+        f"# arXiv Submission Checklist: {full_title}\n\n"
+        f"- **Title:** `{full_title}`\n"
+        f"- **Author:** `{author}`\n"
+        f"- **Affiliation:** `{affiliation}`\n"
+        f"- **Email:** `{clean_email}`\n"
+        "- **Primary Category:** `cs.CV`\n"
+        "- **Cross-List Categories:** `q-bio.NC`, `cs.AI`, `stat.ML`\n"
+    )
+    (target_dir / "ARXIV_SUBMISSION.md").write_text(submission_md, encoding="utf-8")
+
+    return {
+        "target_dir": str(target_dir),
+        "created_files": [
+            "arxiv.sty",
+            "main.tex",
+            "references.bib",
+            "Makefile",
+            "ARXIV_SUBMISSION.md",
+        ],
+        "copied_figures": copied_figs,
+    }
+
+
+def package_arxiv_tarball(
+    arxiv_dir: Path,
+    output_tarball: Path,
+    *,
+    tex_filename: str = "main.tex",
+    cleanroom_verify: bool = True,
+) -> Dict[str, Any]:
+    """Compile arXiv bundle, pack clean tarball (no PDF/PNG/aux), and verify clean-room AutoTeX."""
+    arxiv_dir = arxiv_dir.resolve()
+    output_tarball = output_tarball.resolve()
+    tex_file = arxiv_dir / tex_filename
+    if not tex_file.is_file():
+        raise FileNotFoundError(f"Main TeX file not found: {tex_file}")
+
+    tex_content = tex_file.read_text(encoding="utf-8")
+    uses_bib = bool(
+        re.search(r"\\bibliography\{[^}]+\}", _strip_latex_comments(tex_content))
+    )
+
+    local_build = _run_tex_compile(arxiv_dir, tex_filename, run_bibtex=uses_bib)
+    stem = tex_file.stem
+    for suffix in (".aux", ".blg", ".log", ".out", ".toc", ".fls", ".fdb_latexmk"):
+        aux = arxiv_dir / f"{stem}{suffix}"
+        if aux.exists():
+            aux.unlink()
+
+    # Collect strictly arXiv-allowed upload files (no compiled main.pdf, no PNG, no .DS_Store)
+    members: List[Path] = [tex_file]
+    for pattern in ("*.sty", "*.cls", "*.bst", "*.bib", "*.bbl"):
+        for cand in sorted(arxiv_dir.glob(pattern)):
+            if cand not in members:
+                members.append(cand)
+    fig_dir = arxiv_dir / "figures"
+    if fig_dir.is_dir():
+        for pdf_fig in sorted(fig_dir.glob("*.pdf")):
+            members.append(pdf_fig)
+
+    output_tarball.parent.mkdir(parents=True, exist_ok=True)
+    prev_copyfile = os.environ.get("COPYFILE_DISABLE")
+    os.environ["COPYFILE_DISABLE"] = "1"
+    try:
+        with tarfile.open(output_tarball, "w:gz") as tf:
+            for item in members:
+                rel = item.relative_to(arxiv_dir).as_posix()
+                tf.add(item, arcname=rel)
+    finally:
+        if prev_copyfile is None:
+            os.environ.pop("COPYFILE_DISABLE", None)
+        else:
+            os.environ["COPYFILE_DISABLE"] = prev_copyfile
+
+    cleanroom_info: Optional[Dict[str, Any]] = None
+    if cleanroom_verify:
+        with tempfile.TemporaryDirectory(prefix="arxiv_cleanroom_") as tmp:
+            cr_dir = Path(tmp)
+            with tarfile.open(output_tarball, "r:gz") as tf:
+                # Safe extraction check against traversal
+                for m in tf.getmembers():
+                    if m.name.startswith("/") or ".." in Path(m.name).parts:
+                        raise ValueError(f"Unsafe archive member: {m.name}")
+                try:
+                    tf.extractall(cr_dir, filter="data")
+                except TypeError:
+                    tf.extractall(cr_dir)
+            # Mimic arXiv AutoTeX: pdflatex ONLY (no bibtex; relies on packaged .bbl)
+            cleanroom_info = _run_tex_compile(cr_dir, tex_filename, run_bibtex=False)
+
+    passed = (
+        local_build["warning_count"] == 0
+        and local_build["overfull_count"] == 0
+        and not local_build["bibtex_warnings"]
+        and (
+            cleanroom_info is None
+            or (
+                cleanroom_info["warning_count"] == 0
+                and cleanroom_info["overfull_count"] == 0
+                and cleanroom_info["pages"] == local_build["pages"]
+            )
+        )
+    )
+    return {
+        "passed": passed,
+        "tarball": str(output_tarball),
+        "tarball_bytes": output_tarball.stat().st_size,
+        "members": [m.relative_to(arxiv_dir).as_posix() for m in members],
+        "local_build": local_build,
+        "cleanroom_autotex": cleanroom_info,
+    }
+
+
+def _write_optional_json(payload: Dict[str, Any], output_path: Optional[str]) -> None:
+    if output_path:
+        dest = Path(output_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Annolid research manuscript audit, visual sheet, and arXiv packaging CLI."
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_audit = sub.add_parser(
+        "audit", help="Audit a LaTeX manuscript for publication/arXiv readiness."
+    )
+    p_audit.add_argument("tex_path", type=Path, help="Path to main .tex file.")
+    p_audit.add_argument("--max-abstract-words", type=int, default=200)
+    p_audit.add_argument("--require-ascii", action="store_true")
+    p_audit.add_argument(
+        "--compile",
+        action="store_true",
+        help="Compile with pdflatex in an isolated temp dir.",
+    )
+    p_audit.add_argument(
+        "--output", type=str, default=None, help="Optional JSON report path."
+    )
+
+    p_sheets = sub.add_parser(
+        "render-sheets", help="Render PDF pages into compact PNG contact sheets."
+    )
+    p_sheets.add_argument("pdf_path", type=Path, help="Path to compiled PDF.")
+    p_sheets.add_argument(
+        "--out-dir",
+        type=Path,
+        required=True,
+        help="Directory for output sheet_*.png files.",
+    )
+    p_sheets.add_argument("--dpi", type=int, default=130)
+    p_sheets.add_argument("--cols", type=int, default=2)
+    p_sheets.add_argument("--rows", type=int, default=2)
+    p_sheets.add_argument("--output", type=str, default=None)
+
+    p_init = sub.add_parser(
+        "init-arxiv",
+        help="Initialize a clean arXiv submission directory from template.",
+    )
+    p_init.add_argument("target_dir", type=Path)
+    p_init.add_argument("--title", required=True)
+    p_init.add_argument("--subtitle", default="")
+    p_init.add_argument("--author", required=True)
+    p_init.add_argument("--affiliation", required=True)
+    p_init.add_argument("--email", required=True)
+    p_init.add_argument("--figures-dir", type=Path, default=None)
+    p_init.add_argument("--output", type=str, default=None)
+
+    p_pkg = sub.add_parser(
+        "package-arxiv",
+        help="Compile, package, and clean-room verify an arXiv .tar.gz.",
+    )
+    p_pkg.add_argument("arxiv_dir", type=Path)
+    p_pkg.add_argument(
+        "--output", type=Path, required=True, help="Output .tar.gz path."
+    )
+    p_pkg.add_argument("--tex-file", default="main.tex")
+    p_pkg.add_argument("--skip-cleanroom", action="store_true")
+    p_pkg.add_argument("--report-json", type=str, default=None)
+
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "audit":
+            res = audit_manuscript(
+                args.tex_path,
+                max_abstract_words=args.max_abstract_words,
+                require_ascii=args.require_ascii,
+                compile_pdf=args.compile,
+            )
+            _write_optional_json(res, args.output)
+            status = "PASS" if res["passed"] else "FAIL"
+            print(
+                f"[{status}] {Path(res['tex_file']).name}: "
+                f"abs~{res['abstract_approx_words']}w (cites={res['abstract_citations']}), "
+                f"bib={res['bib_cited_count']}/{res['bib_defined_count']} "
+                f"(uncited={len(res['bib_uncited'])}, missing={len(res['bib_missing'])}), "
+                f"non_ascii_files={len(res['non_ascii_files'])}, "
+                f"path_leaks={len(res['local_path_leaks'])}"
+            )
+            if res["compile"] is not None:
+                c = res["compile"]
+                print(
+                    f"  compile: {c['pages']} pages, warnings={c['warning_count']}, "
+                    f"overfull={c['overfull_count']}, bib_warnings={len(c['bibtex_warnings'])}"
+                )
+            for fail in res["failures"]:
+                print(f"  FAIL: {fail}", file=sys.stderr)
+            return 0 if res["passed"] else 1
+
+        if args.command == "render-sheets":
+            res = render_contact_sheets(
+                args.pdf_path,
+                args.out_dir,
+                dpi=args.dpi,
+                cols=args.cols,
+                rows=args.rows,
+            )
+            _write_optional_json(res, args.output)
+            print(
+                f"Rendered {res['total_pages']} pages into {len(res['sheets'])} sheet(s): "
+                + ", ".join(res["sheets"])
+            )
+            return 0
+
+        if args.command == "init-arxiv":
+            res = init_arxiv_scaffold(
+                args.target_dir,
+                title=args.title,
+                subtitle=args.subtitle,
+                author=args.author,
+                affiliation=args.affiliation,
+                email=args.email,
+                figures_dir=args.figures_dir,
+            )
+            _write_optional_json(res, args.output)
+            print(
+                f"Initialized arXiv scaffold at {res['target_dir']} "
+                f"({len(res['copied_figures'])} PDF figure(s) copied)."
+            )
+            return 0
+
+        if args.command == "package-arxiv":
+            res = package_arxiv_tarball(
+                args.arxiv_dir,
+                args.output,
+                tex_filename=args.tex_file,
+                cleanroom_verify=not args.skip_cleanroom,
+            )
+            _write_optional_json(res, args.report_json)
+            status = "PASS" if res["passed"] else "FAIL"
+            pages = res["local_build"]["pages"]
+            cr_pages = (
+                res["cleanroom_autotex"]["pages"]
+                if res["cleanroom_autotex"] is not None
+                else "skipped"
+            )
+            print(
+                f"[{status}] Packaged {res['tarball']} ({res['tarball_bytes']:,} bytes, "
+                f"{len(res['members'])} files, local={pages}p, cleanroom={cr_pages}p)"
+            )
+            return 0 if res["passed"] else 1
+    except Exception as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
