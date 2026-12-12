@@ -84,8 +84,8 @@ def test_audit_manuscript_passes_clean_arxiv_source_and_init_scaffold(
     rep = pk.audit_manuscript(repo_arxiv, max_abstract_words=200, require_ascii=True)
     assert rep["passed"], f"Unexpected audit failures: {rep['failures']}"
     assert rep["has_pdfoutput_1"] is True
-    assert rep["bib_cited_count"] == 36
-    assert rep["bib_defined_count"] == 36
+    assert rep["bib_cited_count"] == 35
+    assert rep["bib_defined_count"] == 35
     assert rep["abstract_citations"] == 0
     assert rep["non_ascii_files"] == {}
     assert rep["local_path_leaks"] == []
@@ -99,3 +99,63 @@ def test_workspace_research_paper_studio_skill_and_template_present() -> None:
     text = skill_md.read_text(encoding="utf-8")
     assert "name: research-paper-studio" in text
     assert "paper_kit.py" in text
+
+
+def test_audit_citations_catches_fake_techreport_wrong_annolid_author_and_initial_only(
+    tmp_path: Path,
+) -> None:
+    pk = _load_paper_kit()
+    bad_bib = tmp_path / "bad.bib"
+    bad_bib.write_text(
+        "@misc{yang2024annolid,\n"
+        "  author = {Yang, Chen and Garcia, J. C. G. and Cleland, Thomas A.},\n"
+        "  title = {{Annolid}: package},\n"
+        "  year = {2024--2026}\n"
+        "}\n"
+        "@techreport{annolid2026fastpose,\n"
+        "  author = {{Annolid Team}},\n"
+        "  title = {FastPose},\n"
+        "  institution = {Annolid Technical Report},\n"
+        "  note = {\\texttt{paper/annolid\\_fastpose/}},\n"
+        "  year = {2026}\n"
+        "}\n"
+        "@article{abbrev2025,\n"
+        "  author = {Pu, X. and Sajjadi, M. S.},\n"
+        "  title = {Short Initials Example},\n"
+        "  journal = {arXiv},\n"
+        "  year = {2025}\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    rep = pk.audit_citations(bad_bib)
+    assert not rep["passed"]
+    assert (
+        rep["error_count"] == 3
+    )  # wrong Annolid author + year range + repo techreport
+    assert rep["warning_count"] == 1  # initial-only authors
+    flags_by_key = {e["key"]: e["flags"] for e in rep["entries"]}
+    assert "unverified_annolid_author" in flags_by_key["yang2024annolid"]
+    assert "year_range" in flags_by_key["yang2024annolid"]
+    assert "internal_repo_techreport" in flags_by_key["annolid2026fastpose"]
+    assert "initial_only_authors" in flags_by_key["abbrev2025"]
+
+    # Verified repository references.bib must pass with 0 errors and 0 warnings
+    good_rep = pk.audit_citations(
+        Path("paper/beyond_point_clicking/arxiv/references.bib")
+    )
+    assert good_rep["passed"], f"Errors: {good_rep['errors']}"
+    assert good_rep["entry_count"] == 35
+    assert good_rep["warning_count"] == 0
+
+
+def test_check_editions_sync_passes_on_repo_dual_edition_manuscript() -> None:
+    pk = _load_paper_kit()
+    rep = pk.check_editions_sync(
+        Path("paper/beyond_point_clicking/beyond_point_clicking.tex"),
+        Path("paper/beyond_point_clicking/arxiv/main.tex"),
+    )
+    assert rep["passed"], f"Sync mismatches: {rep['mismatches']}"
+    assert rep["cited_count_a"] == 35
+    assert rep["cited_count_b"] == 35
+    assert rep["defined_count_a"] == 35
+    assert rep["defined_count_b"] == 35

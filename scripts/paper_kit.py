@@ -5,15 +5,19 @@ Distilled from Annolid's publication workflows to accelerate future research pap
 (Nature Methods 2-column & classic arXiv AutoTeX 1-column packages).
 
 Subcommands:
-  audit          Audit Abstract length/citations, BibTeX/bibitem completeness, ASCII
-                 purity, machine-local path leaks, and optional pdflatex compile checks.
-  render-sheets  Render a compiled PDF into compact multi-page PNG contact sheets for
-                 rapid visual inspection.
-  init-arxiv     Scaffold a clean arXiv submission directory from the shared arxiv.sty
-                 template (including Makefile and ARXIV_SUBMISSION.md).
-  package-arxiv  Compile main.tex + BibTeX, build a clean COPYFILE_DISABLE=1 arXiv
-                 upload .tar.gz (excluding PDFs/PNGs/aux), and run an isolated
-                 clean-room arXiv AutoTeX pdflatex-only verification build.
+  audit           Audit Abstract length/citations, BibTeX/bibitem completeness, ASCII
+                  purity, machine-local path leaks, and optional pdflatex compile checks.
+  audit-citations Parse .bib/.tex references, catch fake repo @techreports, unverified
+                  Annolid co-authors, initial-only author lists, and export search queries.
+  check-sync      Verify citation-key, bibliography-key, and PDF metadata parity between
+                  two manuscript editions (e.g., 2-column journal vs. 1-column arXiv).
+  render-sheets   Render a compiled PDF into compact multi-page PNG contact sheets for
+                  rapid visual inspection.
+  init-arxiv      Scaffold a clean arXiv submission directory from the shared arxiv.sty
+                  template (including Makefile and ARXIV_SUBMISSION.md).
+  package-arxiv   Compile main.tex + BibTeX, build a clean COPYFILE_DISABLE=1 arXiv
+                  upload .tar.gz (excluding PDFs/PNGs/aux), and run an isolated
+                  clean-room arXiv AutoTeX pdflatex-only verification build.
 """
 
 from __future__ import annotations
@@ -609,6 +613,318 @@ def package_arxiv_tarball(
     }
 
 
+def _parse_bib_entries(bib_path: Path) -> List[Dict[str, Any]]:
+    """Parse BibTeX entries into structured dicts without third-party dependencies."""
+    text = bib_path.read_text(encoding="utf-8")
+    entries: List[Dict[str, Any]] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        m = re.search(r"@(\w+)\s*\{\s*([^,\s]+)\s*,", text[pos:])
+        if not m:
+            break
+        entry_type = m.group(1).lower()
+        key = m.group(2).strip()
+        start_body = pos + m.end()
+        depth = 1
+        idx = start_body
+        while idx < n and depth > 0:
+            ch = text[idx]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+            idx += 1
+        body = text[start_body : idx - 1]
+        pos = idx
+
+        fields: Dict[str, str] = {}
+        fpos = 0
+        bn = len(body)
+        while fpos < bn:
+            fm = re.search(r"([A-Za-z][A-Za-z0-9_-]*)\s*=\s*", body[fpos:])
+            if not fm:
+                break
+            fname = fm.group(1).lower()
+            vstart = fpos + fm.end()
+            while vstart < bn and body[vstart].isspace():
+                vstart += 1
+            if vstart >= bn:
+                break
+            if body[vstart] == "{":
+                d = 1
+                j = vstart + 1
+                while j < bn and d > 0:
+                    if body[j] == "{":
+                        d += 1
+                    elif body[j] == "}":
+                        d -= 1
+                    j += 1
+                val = body[vstart + 1 : j - 1].strip()
+                fpos = j
+            elif body[vstart] == '"':
+                j = vstart + 1
+                while j < bn and body[j] != '"':
+                    j += 1
+                val = body[vstart + 1 : j].strip()
+                fpos = j + 1
+            else:
+                j = vstart
+                while j < bn and body[j] not in ",\n\r":
+                    j += 1
+                val = body[vstart:j].strip()
+                fpos = j + 1
+            fields[fname] = re.sub(r"\s+", " ", val)
+
+        entries.append(
+            {
+                "key": key,
+                "entry_type": entry_type,
+                "fields": fields,
+            }
+        )
+    return entries
+
+
+def _canonical_annolid_surnames(repo_root: Path = REPO_ROOT) -> Set[str]:
+    """Read verified Annolid author surnames from repository README.md BibTeX blocks."""
+    readme = repo_root / "README.md"
+    surnames: Set[str] = {"yang", "cleland", "forest", "einhorn"}
+    if not readme.is_file():
+        return surnames
+    text = readme.read_text(encoding="utf-8", errors="ignore")
+    for block in re.findall(r"```bibtex(.*?)```", text, flags=re.S):
+        for author_field in re.findall(r"author\s*=\s*\{([^}]+)\}", block, flags=re.I):
+            for person in re.split(r"\s+and\s+", author_field):
+                p = person.strip()
+                if not p:
+                    continue
+                if "," in p:
+                    surname = p.split(",", 1)[0].strip()
+                else:
+                    surname = p.split()[-1].strip()
+                if surname:
+                    surnames.add(surname.lower())
+    return surnames
+
+
+def _extract_surnames_from_bibtex_author(author_field: str) -> List[str]:
+    out: List[str] = []
+    for person in re.split(r"\s+and\s+", author_field):
+        p = person.strip().strip("{}")
+        if not p:
+            continue
+        if "," in p:
+            out.append(p.split(",", 1)[0].strip())
+        else:
+            out.append(p.split()[-1].strip())
+    return out
+
+
+def _all_authors_initial_only(author_field: str) -> bool:
+    people = [p.strip() for p in re.split(r"\s+and\s+", author_field) if p.strip()]
+    if len(people) < 2:
+        return False
+    checked = 0
+    for p in people:
+        if p.startswith("{") and p.endswith("}"):
+            continue
+        if "," in p:
+            given = p.split(",", 1)[1].strip()
+        else:
+            parts = p.split()
+            given = " ".join(parts[:-1]) if len(parts) > 1 else ""
+        if not given:
+            continue
+        checked += 1
+        # Check if every given-name token is just an initial like "X." or "M."
+        tokens = [t for t in re.split(r"[\s.-]+", given) if t]
+        if not tokens or any(len(t) > 1 for t in tokens):
+            return False
+    return checked >= 2
+
+
+def audit_citations(
+    path: Path,
+    *,
+    repo_root: Path = REPO_ROOT,
+) -> Dict[str, Any]:
+    """Audit BibTeX references for common hallucination and metadata issues."""
+    path = path.resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"Citation source not found: {path}")
+
+    bib_files: List[Path] = []
+    if path.suffix.lower() == ".bib":
+        bib_files = [path]
+    elif path.suffix.lower() == ".tex":
+        tex = _strip_latex_comments(path.read_text(encoding="utf-8"))
+        for bib_grp in re.findall(r"\\bibliography\{([^}]+)\}", tex):
+            for name in bib_grp.split(","):
+                stem = name.strip()
+                cand = path.parent / (stem if stem.endswith(".bib") else f"{stem}.bib")
+                if cand.is_file():
+                    bib_files.append(cand)
+        if not bib_files:
+            raise ValueError(
+                f"No external .bib file referenced by {path.name}; pass a .bib file directly."
+            )
+    else:
+        raise ValueError(f"Unsupported citation source extension: {path.suffix}")
+
+    allowed_annolid = _canonical_annolid_surnames(repo_root)
+    records: List[Dict[str, Any]] = []
+    hard_errors: List[str] = []
+    warnings: List[str] = []
+
+    for bf in bib_files:
+        for entry in _parse_bib_entries(bf):
+            key = entry["key"]
+            etype = entry["entry_type"]
+            fields = entry["fields"]
+            author = fields.get("author", "")
+            title = fields.get("title", "")
+            venue = (
+                fields.get("journal")
+                or fields.get("booktitle")
+                or fields.get("publisher")
+                or fields.get("institution")
+                or fields.get("howpublished")
+                or ""
+            )
+            year = fields.get("year", "")
+            note = fields.get("note", "")
+            flags: List[str] = []
+
+            # 1. Catch internal repository notes disguised as standalone @techreport
+            combined_meta = f"{venue} {note} {fields.get('howpublished', '')}"
+            if etype == "techreport" and re.search(
+                r"paper/[A-Za-z0-9_\\-]+/?", combined_meta
+            ):
+                msg = (
+                    f"{key}: internal repo path referenced as standalone @techreport; "
+                    "cite the official software/arXiv paper and list repo path in prose instead."
+                )
+                flags.append("internal_repo_techreport")
+                hard_errors.append(msg)
+
+            # 2. Catch unverified Annolid co-authors (cross-checked against README.md)
+            if (
+                "annolid" in title.lower()
+                or "healthonrails/annolid" in combined_meta.lower()
+            ):
+                surnames = _extract_surnames_from_bibtex_author(author)
+                unknown = [
+                    s
+                    for s in surnames
+                    if s.lower() not in allowed_annolid and "team" not in s.lower()
+                ]
+                if unknown:
+                    msg = (
+                        f"{key}: unverified Annolid author surname(s) {unknown}; "
+                        f"expected subset of {sorted(allowed_annolid)} per README.md."
+                    )
+                    flags.append("unverified_annolid_author")
+                    hard_errors.append(msg)
+
+            # 3. Catch multi-year software range placeholders (e.g., 2024--2026)
+            if re.search(r"\d{4}\s*--\s*\d{4}", year):
+                msg = f"{key}: multi-year range ({year!r}) in year field; use exact publication year."
+                flags.append("year_range")
+                hard_errors.append(msg)
+
+            # 4. Warn when all authors in a BibTeX entry are initial-only (hallucination risk)
+            if _all_authors_initial_only(author):
+                msg = (
+                    f"{key}: all authors use initial-only given names ({author!r}); "
+                    "verify full author names against arXiv/CrossRef/PubMed."
+                )
+                flags.append("initial_only_authors")
+                warnings.append(msg)
+
+            clean_title = re.sub(r"[{}]", "", title)
+            first_surname = (
+                _extract_surnames_from_bibtex_author(author)[0] if author else ""
+            )
+            query = f'"{clean_title}" {first_surname} {year} exact authors venue pages'.strip()
+            records.append(
+                {
+                    "key": key,
+                    "entry_type": etype,
+                    "author": author,
+                    "title": clean_title,
+                    "venue": venue,
+                    "year": year,
+                    "flags": flags,
+                    "search_query": query,
+                }
+            )
+
+    return {
+        "passed": len(hard_errors) == 0,
+        "source": str(path),
+        "entry_count": len(records),
+        "error_count": len(hard_errors),
+        "warning_count": len(warnings),
+        "errors": hard_errors,
+        "warnings": warnings,
+        "entries": records,
+    }
+
+
+def _extract_hyperref_meta(tex: str) -> Dict[str, Optional[str]]:
+    out: Dict[str, Optional[str]] = {"pdftitle": None, "pdfauthor": None}
+    for key in ("pdftitle", "pdfauthor"):
+        m = re.search(rf"{key}\s*=\s*\{{([^}}]+)\}}", tex)
+        if m:
+            out[key] = m.group(1).strip()
+    return out
+
+
+def check_editions_sync(tex_a: Path, tex_b: Path) -> Dict[str, Any]:
+    """Verify citation, bibliography, abstract, and PDF metadata parity across two TeX editions."""
+    tex_a = tex_a.resolve()
+    tex_b = tex_b.resolve()
+    text_a = tex_a.read_text(encoding="utf-8")
+    text_b = tex_b.read_text(encoding="utf-8")
+
+    def_a, cite_a = _collect_defined_and_cited_keys(tex_a, text_a)
+    def_b, cite_b = _collect_defined_and_cited_keys(tex_b, text_b)
+    meta_a = _extract_hyperref_meta(text_a)
+    meta_b = _extract_hyperref_meta(text_b)
+    abs_a = _approx_latex_word_count(_extract_abstract_block(text_a))
+    abs_b = _approx_latex_word_count(_extract_abstract_block(text_b))
+
+    mismatches: List[str] = []
+    if cite_a != cite_b:
+        mismatches.append(
+            f"Cited key mismatch: only_in_a={sorted(cite_a - cite_b)}, only_in_b={sorted(cite_b - cite_a)}"
+        )
+    if def_a != def_b:
+        mismatches.append(
+            f"Defined bibliography key mismatch: only_in_a={sorted(def_a - def_b)}, only_in_b={sorted(def_b - def_a)}"
+        )
+    if meta_a != meta_b:
+        mismatches.append(f"PDF metadata mismatch: a={meta_a} vs b={meta_b}")
+    if abs(abs_a - abs_b) > 10:
+        mismatches.append(f"Abstract word count drift: a={abs_a}w vs b={abs_b}w")
+
+    return {
+        "passed": len(mismatches) == 0,
+        "tex_a": str(tex_a),
+        "tex_b": str(tex_b),
+        "cited_count_a": len(cite_a),
+        "cited_count_b": len(cite_b),
+        "defined_count_a": len(def_a),
+        "defined_count_b": len(def_b),
+        "abstract_words_a": abs_a,
+        "abstract_words_b": abs_b,
+        "meta_a": meta_a,
+        "meta_b": meta_b,
+        "mismatches": mismatches,
+    }
+
+
 def _write_optional_json(payload: Dict[str, Any], output_path: Optional[str]) -> None:
     if output_path:
         dest = Path(output_path)
@@ -676,6 +992,23 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_pkg.add_argument("--tex-file", default="main.tex")
     p_pkg.add_argument("--skip-cleanroom", action="store_true")
     p_pkg.add_argument("--report-json", type=str, default=None)
+
+    p_cite = sub.add_parser(
+        "audit-citations",
+        help="Audit .bib/.tex citations for hallucination red flags and export search queries.",
+    )
+    p_cite.add_argument("source_path", type=Path, help="Path to .bib or .tex file.")
+    p_cite.add_argument(
+        "--output", type=str, default=None, help="Optional JSON checklist path."
+    )
+
+    p_sync = sub.add_parser(
+        "check-sync",
+        help="Verify citation-key, bib-key, abstract, and metadata parity across two TeX editions.",
+    )
+    p_sync.add_argument("tex_a", type=Path)
+    p_sync.add_argument("tex_b", type=Path)
+    p_sync.add_argument("--output", type=str, default=None)
 
     args = parser.parse_args(argv)
     try:
@@ -757,6 +1090,34 @@ def main(argv: Optional[List[str]] = None) -> int:
                 f"[{status}] Packaged {res['tarball']} ({res['tarball_bytes']:,} bytes, "
                 f"{len(res['members'])} files, local={pages}p, cleanroom={cr_pages}p)"
             )
+            return 0 if res["passed"] else 1
+
+        if args.command == "audit-citations":
+            res = audit_citations(args.source_path)
+            _write_optional_json(res, args.output)
+            status = "PASS" if res["passed"] else "FAIL"
+            print(
+                f"[{status}] {Path(res['source']).name}: {res['entry_count']} entries, "
+                f"errors={res['error_count']}, warnings={res['warning_count']}"
+            )
+            for err in res["errors"]:
+                print(f"  ERROR: {err}", file=sys.stderr)
+            for warn in res["warnings"]:
+                print(f"  WARN: {warn}", file=sys.stderr)
+            return 0 if res["passed"] else 1
+
+        if args.command == "check-sync":
+            res = check_editions_sync(args.tex_a, args.tex_b)
+            _write_optional_json(res, args.output)
+            status = "PASS" if res["passed"] else "FAIL"
+            print(
+                f"[{status}] Sync {Path(res['tex_a']).name} <-> {Path(res['tex_b']).name}: "
+                f"cited={res['cited_count_a']}/{res['cited_count_b']}, "
+                f"defined={res['defined_count_a']}/{res['defined_count_b']}, "
+                f"abs={res['abstract_words_a']}w/{res['abstract_words_b']}w"
+            )
+            for mismatch in res["mismatches"]:
+                print(f"  MISMATCH: {mismatch}", file=sys.stderr)
             return 0 if res["passed"] else 1
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
