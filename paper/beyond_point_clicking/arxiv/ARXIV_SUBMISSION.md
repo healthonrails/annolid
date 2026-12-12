@@ -27,7 +27,7 @@ Only files required by arXiv AutoTeX are packaged (no compiled `main.pdf`, no `.
 
 1. `main.tex` (starts with `\pdfoutput=1`, 100% pure ASCII LaTeX)
 2. `arxiv.sty` (self-contained single-column NeurIPS/arXiv style using standard TeXLive packages only)
-3. `references.bib` (complete 36-entry BibTeX database)
+3. `references.bib` (complete 35-entry verified BibTeX database)
 4. `main.bbl` (pre-compiled BibTeX bibliography for direct arXiv `pdflatex` processing)
 5. `figures/fig1_...pdf` through `figures/fig6_...pdf` (6 vector PDF figures)
 
