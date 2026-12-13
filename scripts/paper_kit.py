@@ -1724,7 +1724,7 @@ def sync_journal_to_arxiv(
     body = m_body.group(1)
     body = re.sub(
         r"\\begin\{abstract\}\n\\vspace\{-[^}]+\}\n",
-        "\\begin{abstract}\n",
+        lambda _m: "\\begin{abstract}\n",
         body,
     )
     replacements = (

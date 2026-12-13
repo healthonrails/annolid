@@ -599,3 +599,44 @@ def test_live_repo_papers_longitudinal_and_number_verification() -> None:
         f"beyond_point_clicking snapshot failed: gates={bpc_snap['snapshot']['gates']} "
         f"regressions={bpc_snap['regressions']}"
     )
+
+
+def test_sync_arxiv_from_journal_preserves_literal_begin_abstract(
+    tmp_path: Path,
+) -> None:
+    """sync_arxiv_from_journal must never turn \\begin{abstract} into ASCII backspace."""
+    pk = _load_paper_kit()
+    journal_tex = tmp_path / "journal.tex"
+    arxiv_tex = tmp_path / "arxiv.tex"
+    journal_tex.write_text(
+        "\\documentclass[twocolumn]{article}\n"
+        "\\begin{document}\n"
+        "\\begin{abstract}\n"
+        "\\vspace{-0.45em}\n"
+        "Clean abstract text.\n"
+        "\\end{abstract}\n"
+        "\\section{Intro}\n"
+        "Body text.\n"
+        "\\end{document}\n",
+        encoding="utf-8",
+    )
+    arxiv_tex.write_text(
+        "\\pdfoutput=1\n"
+        "\\documentclass{article}\n"
+        "\\begin{document}\n"
+        "\\maketitle\n"
+        "\\begin{abstract}\n"
+        "Old abstract.\n"
+        "\\end{abstract}\n"
+        "\\end{document}\n",
+        encoding="utf-8",
+    )
+
+    rep = pk.sync_journal_to_arxiv(
+        journal_tex, arxiv_tex, copy_bib=False, copy_figures=False
+    )
+    assert rep["passed"] is True
+    synced = arxiv_tex.read_text(encoding="utf-8")
+    assert "\x08" not in synced
+    assert "\\begin{abstract}\nClean abstract text." in synced
+    assert "\\vspace{-0.45em}" not in synced
