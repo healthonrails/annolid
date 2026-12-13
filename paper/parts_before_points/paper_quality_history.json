@@ -67,6 +67,28 @@
       "p2_open": 0,
       "decision": "Accept (8/8)",
       "notes": "Unanimous 8/8 Accept; all Round-3 camera-ready visual, table, and sync micro-polishes applied and verified."
+    },
+    {
+      "round_id": "round_4_residual_closure_signoff",
+      "date": "2026-12-13",
+      "git_rev": "b3e72cff",
+      "expert_count": 8,
+      "scores": {
+        "expert1_behavioral_neuro": 8.8,
+        "expert2_cvpr_pose": 8.4,
+        "expert3_vos_compression": 9.3,
+        "expert4_geometry_calib": 9.5,
+        "expert5_3d_graphics_adts": 9.1,
+        "expert6_biostatistics": 9.2,
+        "expert7_visual_latex": 9.2,
+        "expert8_eic_citations": 9.5
+      },
+      "panel_mean": 9.12,
+      "p0_open": 0,
+      "p1_open": 0,
+      "p2_open": 0,
+      "decision": "Strong Accept (8/8 Camera-Ready)",
+      "notes": "Post-Round-4 residual-risk closure (29.3M TD HRNet-W32, body-tight multi-lab auto-masks, 3-seed pure-syn MorphNet-v3 + Q_0.25 Target-Z pooling, unified single-session steady-state CPU/MPS latency, DLC-free 5-frame strided Sturman OFT, 8-ep untouched CalMS21 VOS, 0 figure overlaps, 0 PDF margin protrusions >2pt). Unanimous 8/8 Camera-Ready sign-off (pre-fix R4 audit mean 8.34 -> post-fix 9.13/10)."
     }
   ],
   "snapshots": [
@@ -87,6 +109,38 @@
       },
       "metrics": {
         "abstract_words": 195,
+        "bib_cited": 43,
+        "bib_defined": 43,
+        "citation_errors": 0,
+        "citation_warnings": 0,
+        "prose_errors": 0,
+        "prose_warnings": 0,
+        "style_errors": 0,
+        "unescaped_percents": 0,
+        "tabular_mismatches": 0,
+        "leak_hits": 0,
+        "non_ascii_files": 0,
+        "figure_pdfs": 8,
+        "figure_errors": 0
+      }
+    },
+    {
+      "label": "camera-ready-v2",
+      "timestamp_utc": "2026-12-13T18:01:01Z",
+      "git_rev": "b3e72cff",
+      "title": "Parts Before Points: Chirality-Free Anatomical Part Segmentation, Digital Twin Synthesis, and Zero-Label Self-Distillation for Cross-Laboratory Multi-Animal Pose Estimation",
+      "gates": {
+        "audit_primary": true,
+        "audit_citations": true,
+        "audit_prose_math": true,
+        "audit_title_style": true,
+        "audit_arxiv": true,
+        "style_arxiv": true,
+        "edition_sync": true,
+        "audit_figures": true
+      },
+      "metrics": {
+        "abstract_words": 199,
         "bib_cited": 43,
         "bib_defined": 43,
         "citation_errors": 0,
