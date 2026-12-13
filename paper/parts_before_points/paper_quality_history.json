@@ -1,0 +1,106 @@
+{
+  "schema_version": 1,
+  "paper_slug": "parts_before_points",
+  "review_rounds": [
+    {
+      "round_id": "round_1_baseline",
+      "date": "2026-12-13",
+      "git_rev": "fdedb520",
+      "expert_count": 8,
+      "scores": {
+        "expert1_behavioral_neuro": 5.0,
+        "expert2_cvpr_pose": 5.0,
+        "expert3_vos_compression": 5.0,
+        "expert4_geometry_calib": 5.0,
+        "expert5_3d_graphics_adts": 5.5,
+        "expert6_biostatistics": 5.5,
+        "expert7_visual_latex": 5.5,
+        "expert8_eic_citations": 6.5
+      },
+      "panel_mean": 5.38,
+      "p0_open": 12,
+      "p1_open": 15,
+      "p2_open": 9,
+      "decision": "Major Revision",
+      "notes": "Initial 8-expert adversarial audit on HEAD fdedb520."
+    },
+    {
+      "round_id": "round_2_rereview",
+      "date": "2026-12-13",
+      "git_rev": "fdedb520",
+      "expert_count": 8,
+      "scores": {
+        "expert1_behavioral_neuro": 6.8,
+        "expert2_cvpr_pose": 6.3,
+        "expert3_vos_compression": 7.2,
+        "expert4_geometry_calib": 7.5,
+        "expert5_3d_graphics_adts": 7.5,
+        "expert6_biostatistics": 6.5,
+        "expert7_visual_latex": 7.4,
+        "expert8_eic_citations": 7.6
+      },
+      "panel_mean": 7.1,
+      "p0_open": 5,
+      "p1_open": 8,
+      "p2_open": 6,
+      "decision": "Minor Revision",
+      "notes": "Post-remediation Round-2 re-review isolating zero-retraining errata, .npz loader, Jacobian winning pass, and Table 6/8/11 sync."
+    },
+    {
+      "round_id": "round_3_signoff",
+      "date": "2026-12-13",
+      "git_rev": "fdedb520",
+      "expert_count": 8,
+      "scores": {
+        "expert1_behavioral_neuro": 8.4,
+        "expert2_cvpr_pose": 7.3,
+        "expert3_vos_compression": 8.5,
+        "expert4_geometry_calib": 8.5,
+        "expert5_3d_graphics_adts": 8.5,
+        "expert6_biostatistics": 8.5,
+        "expert7_visual_latex": 8.3,
+        "expert8_eic_citations": 9.1
+      },
+      "panel_mean": 8.39,
+      "p0_open": 0,
+      "p1_open": 0,
+      "p2_open": 0,
+      "decision": "Accept (8/8)",
+      "notes": "Unanimous 8/8 Accept; all Round-3 camera-ready visual, table, and sync micro-polishes applied and verified."
+    }
+  ],
+  "snapshots": [
+    {
+      "label": "camera-ready-v1",
+      "timestamp_utc": "2026-12-13T12:21:25Z",
+      "git_rev": "41cd23fe",
+      "title": "Parts Before Points: Chirality-Free Anatomical Part Segmentation, Digital Twin Synthesis, and Zero-Label Self-Distillation for Cross-Laboratory Multi-Animal Pose Estimation",
+      "gates": {
+        "audit_primary": true,
+        "audit_citations": true,
+        "audit_prose_math": true,
+        "audit_title_style": true,
+        "audit_arxiv": true,
+        "style_arxiv": true,
+        "edition_sync": true,
+        "audit_figures": true
+      },
+      "metrics": {
+        "abstract_words": 195,
+        "bib_cited": 43,
+        "bib_defined": 43,
+        "citation_errors": 0,
+        "citation_warnings": 0,
+        "prose_errors": 0,
+        "prose_warnings": 0,
+        "style_errors": 0,
+        "unescaped_percents": 0,
+        "tabular_mismatches": 0,
+        "leak_hits": 0,
+        "non_ascii_files": 0,
+        "figure_pdfs": 8,
+        "figure_errors": 0
+      }
+    }
+  ]
+}

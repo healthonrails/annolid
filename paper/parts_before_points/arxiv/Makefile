@@ -1,4 +1,4 @@
-TARBALL = ../arxiv_submission.tar.gz
+TARBALL = ../arxiv_submission_parts_before_points.tar.gz
 
 .PHONY: all pdf bundle clean
 

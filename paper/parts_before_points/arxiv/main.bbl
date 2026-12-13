@@ -1,0 +1,347 @@
+\begin{thebibliography}{43}
+\providecommand{\natexlab}[1]{#1}
+\providecommand{\url}[1]{\texttt{#1}}
+\expandafter\ifx\csname urlstyle\endcsname\relax
+  \providecommand{\doi}[1]{doi: #1}\else
+  \providecommand{\doi}{doi: \begingroup \urlstyle{rm}\Url}\fi
+
+\bibitem[Mathis et~al.(2018)Mathis, Mamidanna, Cury, Abe, Murthy, Mathis, and
+  Bethge]{mathis2018deeplabcut}
+Alexander Mathis, Pranav Mamidanna, Kevin~M. Cury, Taiga Abe, Venkatesh~N.
+  Murthy, Mackenzie~Weygandt Mathis, and Matthias Bethge.
+\newblock {DeepLabCut}: markerless pose estimation of user-defined body parts
+  with deep learning.
+\newblock \emph{Nature Neuroscience}, 21\penalty0 (9):\penalty0 1281--1289,
+  2018.
+
+\bibitem[Pereira et~al.(2022)Pereira, Tabris, Matsliah, Turner, Li,
+  Ravindranath, Papadoyannis, Normand, Deutsch, Wang, McKenzie-Smith, Mitelut,
+  Castro, D'Uva, Kislin, Sanes, Kocher, Wang, Falkner, Shaevitz, and
+  Murthy]{pereira2022sleap}
+Talmo~D. Pereira, Nathaniel Tabris, Arie Matsliah, David~M. Turner, Junyu Li,
+  Shruthi Ravindranath, Eleni~S. Papadoyannis, Edna Normand, David~S. Deutsch,
+  Z.~Yan Wang, Grace~C. McKenzie-Smith, Catalin~C. Mitelut, Marielisa~Diez
+  Castro, John D'Uva, Mikhail Kislin, Dan~H. Sanes, Sarah~D. Kocher, Samuel
+  S.-H. Wang, Annegret~L. Falkner, Joshua~W. Shaevitz, and Mala Murthy.
+\newblock {SLEAP}: A deep learning system for multi-animal pose tracking.
+\newblock \emph{Nature Methods}, 19\penalty0 (4):\penalty0 486--495, 2022.
+
+\bibitem[Segalin et~al.(2021)Segalin, Williams, Karigo, Hui, Zelikowsky, Sun,
+  Perona, Anderson, and Kennedy]{segalin2021mars}
+Cristina Segalin, Jalani Williams, Tomomi Karigo, May Hui, Moriel Zelikowsky,
+  Jennifer~J. Sun, Pietro Perona, David~J. Anderson, and Ann Kennedy.
+\newblock The {Mouse Action Recognition System (MARS)} software pipeline for
+  automated analysis of social behaviors in mice.
+\newblock \emph{eLife}, 10:\penalty0 e63720, 2021.
+
+\bibitem[Sun et~al.(2021)Sun, Karigo, Chakraborty, Mohanty, Wild, Sun, Chen,
+  Anderson, Perona, Yue, and Kennedy]{sun2021calms21}
+Jennifer~J. Sun, Tomomi Karigo, Dipam Chakraborty, Sharada~P. Mohanty, Benjamin
+  Wild, Quan Sun, Chen Chen, David~J. Anderson, Pietro Perona, Yisong Yue, and
+  Ann Kennedy.
+\newblock The multi-agent behavior dataset: Mouse dyadic social interactions.
+\newblock In \emph{Advances in Neural Information Processing Systems (NeurIPS)
+  Track on Datasets and Benchmarks}, 2021.
+
+\bibitem[Lauer et~al.(2022)Lauer, Zhou, Ye, Menegas, Schneider, Nath, Rahman,
+  Di~Santo, Soberanes, Feng, Murthy, Lauder, Dulac, Mathis, and
+  Mathis]{lauer2022multi}
+Jessy Lauer, Mu~Zhou, Shaokai Ye, William Menegas, Steffen Schneider, Tanmay
+  Nath, Mohammed~Mostafizur Rahman, Valentina Di~Santo, Daniel Soberanes,
+  Guoping Feng, Venkatesh~N. Murthy, George Lauder, Catherine Dulac,
+  Mackenzie~Weygandt Mathis, and Alexander Mathis.
+\newblock Multi-animal pose estimation, identification and tracking with
+  {DeepLabCut}.
+\newblock \emph{Nature Methods}, 19\penalty0 (4):\penalty0 496--504, 2022.
+
+\bibitem[Jocher and Qiu(2024)]{jocher2024yolo11}
+Glenn Jocher and Jing Qiu.
+\newblock Ultralytics {YOLO11}.
+\newblock \url{https://github.com/ultralytics/ultralytics}, 2024.
+
+\bibitem[Ye et~al.(2024)Ye, Filippova, Lauer, Schneider, Vidal, Qiu, Mathis,
+  and Mathis]{ye2024superanimal}
+Shaokai Ye, Anastasiia Filippova, Jessy Lauer, Steffen Schneider, Maxime Vidal,
+  Tian Qiu, Alexander Mathis, and Mackenzie~Weygandt Mathis.
+\newblock {SuperAnimal} pretrained pose estimation models for behavioral
+  analysis.
+\newblock \emph{Nature Communications}, 15:\penalty0 5165, 2024.
+
+\bibitem[He et~al.(2016)He, Zhang, Ren, and Sun]{he2016resnet}
+Kaiming He, Xiangyu Zhang, Shaoqing Ren, and Jian Sun.
+\newblock Deep residual learning for image recognition.
+\newblock In \emph{Proceedings of the IEEE Conference on Computer Vision and
+  Pattern Recognition (CVPR)}, pages 770--778, 2016.
+
+\bibitem[Bola{\~n}os et~al.(2021)Bola{\~n}os, Xiao, Ford, LeDue, Gupta,
+  Doebeli, Hu, Rhodin, and Murphy]{bolanos2021three}
+Luis~A. Bola{\~n}os, Dongsheng Xiao, Nancy~L. Ford, Jeff~M. LeDue, Pankaj~K.
+  Gupta, Carlos Doebeli, Hao Hu, Helge Rhodin, and Timothy~H. Murphy.
+\newblock A three-dimensional virtual mouse generates synthetic training data
+  for behavioral analysis.
+\newblock \emph{Nature Methods}, 18\penalty0 (4):\penalty0 378--381, 2021.
+
+\bibitem[Tobin et~al.(2017)Tobin, Fong, Ray, Schneider, Zaremba, and
+  Abbeel]{tobin2017domain}
+Josh Tobin, Rachel Fong, Alex Ray, Jonas Schneider, Wojciech Zaremba, and
+  Pieter Abbeel.
+\newblock Domain randomization for transferring deep neural networks from
+  simulation to the real world.
+\newblock In \emph{IEEE/RSJ International Conference on Intelligent Robots and
+  Systems (IROS)}, pages 23--30, 2017.
+
+\bibitem[Sturman et~al.(2020)Sturman, von Ziegler, Schl{\"a}ppi, Akyol,
+  Privitera, Slominski, Grimm, Thieren, Zerbi, Grewe, and
+  Bohacek]{sturman2020deep}
+Oliver Sturman, Lukas von Ziegler, Christa Schl{\"a}ppi, Furkan Akyol, Mattia
+  Privitera, Daria Slominski, Christina Grimm, Laetitia Thieren, Valerio Zerbi,
+  Benjamin Grewe, and Johannes Bohacek.
+\newblock Deep learning-based behavioral analysis reaches human accuracy and is
+  capable of outperforming commercial solutions.
+\newblock \emph{Neuropsychopharmacology}, 45\penalty0 (11):\penalty0
+  1942--1952, 2020.
+
+\bibitem[Lin et~al.(2014)Lin, Maire, Belongie, Hays, Perona, Ramanan,
+  Doll{\'a}r, and Zitnick]{lin2014coco}
+Tsung-Yi Lin, Michael Maire, Serge Belongie, James Hays, Pietro Perona, Deva
+  Ramanan, Piotr Doll{\'a}r, and C.~Lawrence Zitnick.
+\newblock Microsoft {COCO}: Common objects in context.
+\newblock In \emph{Proceedings of the European Conference on Computer Vision
+  (ECCV)}, pages 740--755, 2014.
+
+\bibitem[Goodwin et~al.(2024)Goodwin, Choong, Hwang, Pitts, Bloom, Islam,
+  Zhang, Szelenyi, Tong, Newman, Miczek, Wright, McLaughlin, Norville, Eshel,
+  Heshmati, Nilsson, and Golden]{goodwin2024simba}
+Nastacia~L. Goodwin, Jia~J. Choong, Sophia Hwang, Kayla Pitts, Liana Bloom,
+  Aasiya Islam, Yizhe~Y. Zhang, Eric~R. Szelenyi, Xiaoyu Tong, Emily~L. Newman,
+  Klaus Miczek, Hayden~R. Wright, Ryan~J. McLaughlin, Zane~C. Norville, Neir
+  Eshel, Mitra Heshmati, Simon R.~O. Nilsson, and Sam~A. Golden.
+\newblock Simple behavioral analysis ({SimBA}) as a platform for explainable
+  machine learning in behavioral neuroscience.
+\newblock \emph{Nature Neuroscience}, 27\penalty0 (7):\penalty0 1411--1424,
+  2024.
+
+\bibitem[Tillmann et~al.(2024)Tillmann, Hsu, Schwarz, and
+  Yttri]{tillmann2024asoid}
+Jens~F. Tillmann, Alexander~I. Hsu, Martin~K. Schwarz, and Eric~A. Yttri.
+\newblock {A-SOiD}, an active-learning platform for expert-guided,
+  data-efficient discovery of behavior.
+\newblock \emph{Nature Methods}, 21\penalty0 (4):\penalty0 703--711, 2024.
+
+\bibitem[Hsu and Yttri(2021)]{hsu2021bsoid}
+Alexander~I. Hsu and Eric~A. Yttri.
+\newblock {B-SOiD}, an open-source unsupervised algorithm for identification
+  and fast prediction of behaviors.
+\newblock \emph{Nature Communications}, 12:\penalty0 5188, 2021.
+
+\bibitem[Weinreb et~al.(2024)Weinreb, Pearl, Lin, Osman, Zhang, Annapragada,
+  Conlin, Hoffmann, Makowska, Gillis, Jay, Ye, Mathis, Mathis, Pereira,
+  Linderman, and Datta]{weinreb2024keypointmoseq}
+Caleb Weinreb, Jonah~E. Pearl, Sherry Lin, Mohammed Abdal~Monium Osman, Libby
+  Zhang, Sidharth Annapragada, Eli Conlin, Red Hoffmann, Sofia Makowska,
+  Winthrop~F. Gillis, Maya Jay, Shaokai Ye, Alexander Mathis,
+  Mackenzie~Weygandt Mathis, Talmo Pereira, Scott~W. Linderman, and
+  Sandeep~Robert Datta.
+\newblock {Keypoint-MoSeq}: parsing behavior by linking point tracking to pose
+  dynamics.
+\newblock \emph{Nature Methods}, 21\penalty0 (7):\penalty0 1329--1339, 2024.
+
+\bibitem[Dunn et~al.(2021)Dunn, Marshall, Severson, Aldarondo, Hildebrand,
+  Chettih, Wang, Gellis, Carlson, Aronov, Freiwald, Wang, and
+  {\"O}lveczky]{dunn2021geometric}
+Timothy~W. Dunn, Jesse~D. Marshall, Kyle~S. Severson, Diego~E. Aldarondo, David
+  Grant~Colburn Hildebrand, Selmaan~N. Chettih, William~L. Wang, Amanda Gellis,
+  David~Edwin Carlson, Dmitriy Aronov, Winrich~A. Freiwald, Fan Wang, and
+  Bence~P. {\"O}lveczky.
+\newblock Geometric deep learning enables {3D} kinematic profiling across
+  species and environments.
+\newblock \emph{Nature Methods}, 18\penalty0 (5):\penalty0 564--573, 2021.
+
+\bibitem[Karashchuk et~al.(2021)Karashchuk, Rupp, Dickinson, Walling-Bell,
+  Sanders, Azim, Brunton, and Tuthill]{karashchuk2021anipose}
+Pierre Karashchuk, Katie~L. Rupp, Evyn~S. Dickinson, Sarah Walling-Bell,
+  Elischa Sanders, Eiman Azim, Bingni~W. Brunton, and John~C. Tuthill.
+\newblock Anipose: A toolkit for robust markerless {3D} pose estimation.
+\newblock \emph{Cell Reports}, 36\penalty0 (13):\penalty0 109730, 2021.
+
+\bibitem[Zuffi et~al.(2017)Zuffi, Kanazawa, Jacobs, and Black]{zuffi2017smal}
+Silvia Zuffi, Angjoo Kanazawa, David~W. Jacobs, and Michael~J. Black.
+\newblock {3D} menagerie: Modeling the {3D} shape and pose of animals.
+\newblock In \emph{Proceedings of the IEEE Conference on Computer Vision and
+  Pattern Recognition (CVPR)}, pages 5524--5532, 2017.
+
+\bibitem[Mehta et~al.(2020)Mehta, Diaz, Golemo, Pal, and
+  Paull]{mehta2020active}
+Bhairav Mehta, Manfred Diaz, Florian Golemo, Christopher~J. Pal, and Liam
+  Paull.
+\newblock Active domain randomization.
+\newblock In \emph{Proceedings of the Conference on Robot Learning (CoRL)},
+  volume 100, pages 1162--1176, 2020.
+
+\bibitem[Kerbl et~al.(2023)Kerbl, Kopanas, Leimk{\"u}hler, and
+  Drettakis]{kerbl20233dgs}
+Bernhard Kerbl, Georgios Kopanas, Thomas Leimk{\"u}hler, and George Drettakis.
+\newblock {3D} {Gaussian} splatting for real-time radiance field rendering.
+\newblock \emph{ACM Transactions on Graphics (TOG)}, 42\penalty0 (4):\penalty0
+  1--14, 2023.
+
+\bibitem[Ashburner(2007)]{ashburner2007dartel}
+John Ashburner.
+\newblock A fast diffeomorphic image registration algorithm.
+\newblock \emph{NeuroImage}, 38\penalty0 (1):\penalty0 95--113, 2007.
+
+\bibitem[Avants et~al.(2008)Avants, Epstein, Grossman, and Gee]{avants2008syn}
+Brian~B. Avants, Charles~L. Epstein, Murray Grossman, and James~C. Gee.
+\newblock Symmetric diffeomorphic image registration with cross-correlation:
+  evaluating automated labeling of elderly and neurodegenerative brain.
+\newblock \emph{Medical Image Analysis}, 12\penalty0 (1):\penalty0 26--41,
+  2008.
+
+\bibitem[Balakrishnan et~al.(2019)Balakrishnan, Zhao, Sabuncu, Guttag, and
+  Dalca]{balakrishnan2019voxelmorph}
+Guha Balakrishnan, Amy Zhao, Mert~R. Sabuncu, John Guttag, and Adrian~V. Dalca.
+\newblock {VoxelMorph}: A learning framework for deformable medical image
+  registration.
+\newblock \emph{IEEE Transactions on Medical Imaging}, 38\penalty0
+  (8):\penalty0 1788--1800, 2019.
+
+\bibitem[Dalca et~al.(2019)Dalca, Balakrishnan, Guttag, and
+  Sabuncu]{dalca2019diffeo}
+Adrian~V. Dalca, Guha Balakrishnan, John Guttag, and Mert~R. Sabuncu.
+\newblock Unsupervised learning of probabilistic diffeomorphic registration for
+  images and surfaces.
+\newblock \emph{Medical Image Analysis}, 57:\penalty0 226--236, 2019.
+
+\bibitem[Cheng and Schwing(2022)]{cheng2022xmem}
+Ho~Kei Cheng and Alexander~G. Schwing.
+\newblock {XMem}: Long-term video object segmentation with an
+  {Atkinson-Shiffrin} memory model.
+\newblock In \emph{Proceedings of the European Conference on Computer Vision
+  (ECCV)}, pages 640--658, 2022.
+
+\bibitem[Cheng et~al.(2024)Cheng, Oh, Price, Lee, and
+  Schwing]{cheng2024putting}
+Ho~Kei Cheng, Seoung~Wug Oh, Brian Price, Joon-Young Lee, and Alexander~G.
+  Schwing.
+\newblock Putting the object back into video object segmentation.
+\newblock In \emph{Proceedings of the IEEE/CVF Conference on Computer Vision
+  and Pattern Recognition (CVPR)}, pages 3151--3161, 2024.
+
+\bibitem[Kirillov et~al.(2023)Kirillov, Mintun, Ravi, Mao, Rolland, Gustafson,
+  Xiao, Whitehead, Berg, Lo, Doll{\'a}r, and Girshick]{kirillov2023sam}
+Alexander Kirillov, Eric Mintun, Nikhila Ravi, Hanzi Mao, Chlo{\'e} Rolland,
+  Laura Gustafson, Tete Xiao, Spencer Whitehead, Alexander~C. Berg, Wan-Yen Lo,
+  Piotr Doll{\'a}r, and Ross Girshick.
+\newblock Segment anything.
+\newblock In \emph{Proceedings of the IEEE/CVF International Conference on
+  Computer Vision (ICCV)}, pages 4015--4026, 2023.
+
+\bibitem[Ravi et~al.(2025)Ravi, Gabeur, Hu, Hu, Ryali, Ma, Khedr, R{\"a}dle,
+  Rolland, Gustafson, Mintun, Pan, Alwala, Carion, Wu, Girshick, Doll{\'a}r,
+  and Feichtenhofer]{ravi2025sam2}
+Nikhila Ravi, Valentin Gabeur, Yuan-Ting Hu, Ronghang Hu, Chaitanya Ryali,
+  Tengyu Ma, Haitham Khedr, Roman R{\"a}dle, Chlo{\'e} Rolland, Laura
+  Gustafson, Eric Mintun, Junting Pan, Kalyan~Vasudev Alwala, Nicolas Carion,
+  Chao-Yuan Wu, Ross Girshick, Piotr Doll{\'a}r, and Christoph Feichtenhofer.
+\newblock {SAM 2}: Segment anything in images and videos.
+\newblock In \emph{International Conference on Learning Representations
+  (ICLR)}, 2025.
+
+\bibitem[Carion et~al.(2025)Carion, Gustafson, Hu, Debnath, Hu,
+  et~al.]{carion2025sam3}
+Nicolas Carion, Laura Gustafson, Yuan-Ting Hu, Shoubhik Debnath, Ronghang Hu,
+  et~al.
+\newblock {SAM 3}: Segment anything with concepts.
+\newblock \emph{arXiv preprint arXiv:2511.16719}, 2025.
+
+\bibitem[Oquab et~al.(2024)Oquab, Darcet, Moutakanni, Vo, Szafraniec, Khalidov,
+  et~al.]{oquab2024dinov2}
+Maxime Oquab, Timoth{\'e}e Darcet, Th{\'e}o Moutakanni, Huy Vo, Marc
+  Szafraniec, Vasil Khalidov, et~al.
+\newblock {DINOv2}: Learning robust visual features without supervision.
+\newblock \emph{Transactions on Machine Learning Research (TMLR)}, 2024.
+
+\bibitem[Sim{\'e}oni et~al.(2025)Sim{\'e}oni, Vo, Seitzer, Baldassarre, Oquab,
+  Jose, et~al.]{simeoni2025dinov3}
+Oriane Sim{\'e}oni, Huy~V. Vo, Maximilian Seitzer, Federico Baldassarre, Maxime
+  Oquab, Cijo Jose, et~al.
+\newblock {DINOv3}.
+\newblock \emph{arXiv preprint arXiv:2508.10104}, 2025.
+
+\bibitem[Rother et~al.(2004)Rother, Kolmogorov, and Blake]{rother2004grabcut}
+Carsten Rother, Vladimir Kolmogorov, and Andrew Blake.
+\newblock {GrabCut}: Interactive foreground extraction using iterated graph
+  cuts.
+\newblock \emph{ACM Transactions on Graphics (TOG)}, 23\penalty0 (3):\penalty0
+  309--314, 2004.
+
+\bibitem[Nibali et~al.(2018)Nibali, He, Morgan, and
+  Prendergast]{nibali2018dsnt}
+Aiden Nibali, Zhen He, Stuart Morgan, and Luke Prendergast.
+\newblock Numerical coordinate regression with convolutional neural networks.
+\newblock \emph{arXiv preprint arXiv:1801.07372}, 2018.
+
+\bibitem[Salehi et~al.(2017)Salehi, Erdogmus, and Gholipour]{salehi2017tversky}
+Seyed Sadegh~Mohseni Salehi, Deniz Erdogmus, and Ali Gholipour.
+\newblock Tversky loss function for image segmentation using {3D} fully
+  convolutional deep networks.
+\newblock In \emph{International Workshop on Machine Learning in Medical
+  Imaging (MLMI)}, pages 379--387, 2017.
+
+\bibitem[Kirkpatrick et~al.(2017)Kirkpatrick, Pascanu, Rabinowitz, Veness,
+  Desjardins, Rusu, Milan, Quan, Ramalho, Grabska-Barwinska, Hassabis, Clopath,
+  Kumaran, and Hadsell]{kirkpatrick2017ewc}
+James Kirkpatrick, Razvan Pascanu, Neil Rabinowitz, Joel Veness, Guillaume
+  Desjardins, Andrei~A. Rusu, Kieran Milan, John Quan, Tiago Ramalho, Agnieszka
+  Grabska-Barwinska, Demis Hassabis, Claudia Clopath, Dharshan Kumaran, and
+  Raia Hadsell.
+\newblock Overcoming catastrophic forgetting in neural networks.
+\newblock \emph{Proceedings of the National Academy of Sciences}, 114\penalty0
+  (13):\penalty0 3521--3526, 2017.
+
+\bibitem[Guo et~al.(2017)Guo, Pleiss, Sun, and Weinberger]{guo2017calibration}
+Chuan Guo, Geoff Pleiss, Yu~Sun, and Kilian~Q. Weinberger.
+\newblock On calibration of modern neural networks.
+\newblock In \emph{International Conference on Machine Learning (ICML)}, pages
+  1321--1330, 2017.
+
+\bibitem[Genest and Zidek(1986)]{genest1986pooling}
+Christian Genest and James~V. Zidek.
+\newblock Combining probability distributions: A critique and an annotated
+  bibliography.
+\newblock \emph{Statistical Science}, 1\penalty0 (1):\penalty0 114--135, 1986.
+
+\bibitem[Xie et~al.(2020)Xie, Luong, Hovy, and Le]{xie2020self}
+Qizhe Xie, Minh-Thang Luong, Eduard Hovy, and Quoc~V. Le.
+\newblock Self-training with noisy student improves {ImageNet} classification.
+\newblock In \emph{Proceedings of the IEEE/CVF Conference on Computer Vision
+  and Pattern Recognition (CVPR)}, pages 10687--10698, 2020.
+
+\bibitem[Sohn et~al.(2020)Sohn, Berthelot, Carlini, Zhang, Zhang, Raffel,
+  Cubuk, Kurakin, and Li]{sohn2020fixmatch}
+Kihyuk Sohn, David Berthelot, Nicholas Carlini, Zizhao Zhang, Han Zhang,
+  Colin~A. Raffel, Ekin~Dogus Cubuk, Alexey Kurakin, and Chun-Liang Li.
+\newblock {FixMatch}: Simplifying semi-supervised learning with consistency and
+  confidence.
+\newblock In \emph{Advances in Neural Information Processing Systems
+  (NeurIPS)}, volume~33, pages 596--608, 2020.
+
+\bibitem[Yang and Cleland(2024)]{yang2024annolid}
+Chen Yang and Thomas~A. Cleland.
+\newblock {Annolid}: Annotate, segment, and track anything you need.
+\newblock \emph{arXiv preprint arXiv:2403.18690}, 2024.
+
+\bibitem[Ronneberger et~al.(2015)Ronneberger, Fischer, and
+  Brox]{ronneberger2015unet}
+Olaf Ronneberger, Philipp Fischer, and Thomas Brox.
+\newblock {U-Net}: Convolutional networks for biomedical image segmentation.
+\newblock In \emph{Medical Image Computing and Computer-Assisted Intervention
+  (MICCAI)}, pages 234--241, 2015.
+
+\bibitem[Holm(1979)]{holm1979bonferroni}
+Sture Holm.
+\newblock A simple sequentially rejective multiple test procedure.
+\newblock \emph{Scandinavian Journal of Statistics}, 6\penalty0 (2):\penalty0
+  65--70, 1979.
+
+\end{thebibliography}

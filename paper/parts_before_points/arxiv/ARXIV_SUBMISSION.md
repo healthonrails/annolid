@@ -1,6 +1,6 @@
-# arXiv Submission Checklist: Parts Before Points: Chirality-Free Anatomical Part Segmentation and Zero-Label Self-Distillation for Sim-to-Real Multi-Animal Pose Estimation
+# arXiv Submission Checklist: Parts Before Points: Chirality-Free Anatomical Part Segmentation, Digital Twin Synthesis, and Zero-Label Self-Distillation for Cross-Laboratory Multi-Animal Pose Estimation
 
-- **Title:** `Parts Before Points: Chirality-Free Anatomical Part Segmentation and Zero-Label Self-Distillation for Sim-to-Real Multi-Animal Pose Estimation`
+- **Title:** `Parts Before Points: Chirality-Free Anatomical Part Segmentation, Digital Twin Synthesis, and Zero-Label Self-Distillation for Cross-Laboratory Multi-Animal Pose Estimation`
 - **Author:** `Chen Yang`
 - **Affiliation:** `Department of Psychology, Cornell University`
 - **Email:** `cy384@cornell.edu`
