@@ -1,0 +1,176 @@
+% =========================================================================
+% arxiv.sty -- Clean NeurIPS / arXiv Preprint Style Package
+% Self-contained, arXiv AutoTeX-safe (uses only standard TeXLive packages)
+% =========================================================================
+\NeedsTeXFormat{LaTeX2e}
+\ProvidesPackage{arxiv}[2026/12/12 Clean arXiv Preprint Style]
+
+% --- Fonts & Micro-typography ---
+\RequirePackage[T1]{fontenc}
+\RequirePackage[utf8]{inputenc}
+\RequirePackage{mathpazo}
+\RequirePackage[scaled=0.92]{helvet}
+\RequirePackage{courier}
+\RequirePackage{microtype}
+\DisableLigatures[-]{encoding = T1, family = tt*}
+
+% --- Page Geometry (Classic 6.5in x 9.0in NeurIPS / arXiv Preprint) ---
+\RequirePackage[
+  letterpaper,
+  textwidth=6.5in,
+  textheight=9.0in,
+  top=1.0in,
+  headheight=20pt,
+  headsep=16pt,
+  footskip=28pt
+]{geometry}
+
+% --- Color Palette (Subtle Scholarly Teal & Slate) ---
+\RequirePackage[dvipsnames,table]{xcolor}
+\definecolor{arxivteal}{HTML}{006666}
+\definecolor{arxivtealdark}{HTML}{004747}
+\definecolor{arxivslate}{HTML}{1E293B}
+\definecolor{arxivmuted}{HTML}{475569}
+\definecolor{arxivbg}{HTML}{F0FDFA}
+\definecolor{arxivborder}{HTML}{99F6E4}
+\definecolor{arxivwarnbg}{HTML}{FFFBEB}
+\definecolor{arxivwarn}{HTML}{B45309}
+
+% --- Core Math, Graphics, Tables & Lists ---
+\RequirePackage{amsmath,amssymb,amsfonts,amsthm}
+\theoremstyle{plain}
+\newtheorem{theorem}{Theorem}
+\newtheorem{proposition}{Proposition}
+\newtheorem{lemma}{Lemma}
+\newtheorem{corollary}{Corollary}
+\theoremstyle{definition}
+\newtheorem{definition}{Definition}
+\theoremstyle{remark}
+\newtheorem{remark}{Remark}
+\RequirePackage{graphicx}
+\RequirePackage{booktabs}
+\RequirePackage{tabularx}
+\RequirePackage{array}
+\RequirePackage{multirow}
+\RequirePackage{placeins}
+\RequirePackage{needspace}
+\RequirePackage{enumitem}
+\RequirePackage[hypcap=false]{caption}
+\RequirePackage{fancyhdr}
+\RequirePackage{titlesec}
+\RequirePackage{tcolorbox}
+\RequirePackage[numbers,sort&compress]{natbib}
+
+% --- Paragraph & Float Hygiene ---
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5.5pt}
+\setlength{\emergencystretch}{2.2em}
+\renewcommand{\topfraction}{0.95}
+\renewcommand{\bottomfraction}{0.85}
+\renewcommand{\textfraction}{0.05}
+\renewcommand{\floatpagefraction}{0.80}
+
+\setlist[itemize]{itemsep=2pt,topsep=3pt,leftmargin=1.5em}
+\setlist[enumerate]{itemsep=2pt,topsep=3pt,leftmargin=1.6em}
+
+% --- Section Headings ---
+\titleformat{\section}
+  {\sffamily\bfseries\large\color{arxivslate}}
+  {\thesection}{0.6em}{}
+\titlespacing*{\section}{0pt}{14pt}{5pt}
+
+\titleformat{\subsection}
+  {\sffamily\bfseries\normalsize\color{arxivtealdark}}
+  {\thesubsection}{0.55em}{}
+\titlespacing*{\subsection}{0pt}{10pt}{3.5pt}
+
+\titleformat{\paragraph}[runin]
+  {\sffamily\bfseries\normalsize\color{arxivslate}}
+  {}{0pt}{}[\ ]
+\titlespacing*{\paragraph}{0pt}{6pt}{0.45em}
+
+% --- Captions ---
+\captionsetup{
+  font=small,
+  labelfont={bf,sf,color=arxivslate},
+  textfont={color=arxivslate},
+  justification=justified,
+  singlelinecheck=false,
+  skip=5pt
+}
+
+% --- Running Headers & Footers ---
+\newcommand{\@shorttitle}{}
+\newcommand{\shorttitle}[1]{\gdef\@shorttitle{#1}}
+\newcommand{\@headertag}{Preprint}
+\newcommand{\headertag}[1]{\gdef\@headertag{#1}}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\sffamily\footnotesize\color{arxivmuted}\@shorttitle}
+\fancyhead[R]{\sffamily\footnotesize\color{arxivmuted}\@headertag}
+\fancyfoot[C]{\sffamily\footnotesize\color{arxivmuted}\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\headrule}{\hbox to\headwidth{\color{black!20}\leaders\hrule height \headrulewidth\hfill}}
+
+% --- Title Block (Classic NeurIPS / arXiv Ruled Header) ---
+\newcommand{\@subtitle}{}
+\newcommand{\subtitle}[1]{\gdef\@subtitle{#1}}
+
+\renewcommand{\maketitle}{%
+  \thispagestyle{plain}%
+  \begin{center}%
+    \vspace*{-0.25in}%
+    \rule{\linewidth}{2.0pt}\\[0.22in]%
+    {\sffamily\bfseries\LARGE\color{arxivslate}\@title\par}%
+    \ifx\@subtitle\@empty\else
+      \vspace{0.08in}%
+      {\sffamily\bfseries\large\color{arxivslate}\@subtitle\par}%
+    \fi
+    \vspace{0.18in}%
+    \rule{\linewidth}{0.7pt}\\[0.20in]%
+    {\normalsize \@author\par}%
+    \ifx\@date\@empty\else
+      \vspace{0.08in}%
+      {\small\color{arxivmuted}\@date\par}%
+    \fi
+  \end{center}%
+  \vspace{0.14in}%
+}
+
+% --- Abstract Environment ---
+\renewenvironment{abstract}{%
+  \begin{center}%
+    {\sffamily\bfseries\normalsize\color{arxivslate}Abstract}%
+  \end{center}%
+  \vspace{-0.4em}%
+  \begin{quote}\small\setlength{\parskip}{4pt}%
+}{%
+  \end{quote}%
+  \vspace{0.4em}%
+}
+
+% --- Callout Boxes ---
+\tcbset{
+  insightbox/.style={
+    colback=arxivbg,
+    colframe=arxivteal,
+    boxrule=0.65pt,
+    arc=2.5pt,
+    left=8pt,right=8pt,top=6pt,bottom=6pt,
+    fonttitle=\sffamily\bfseries\small\color{white},
+    coltitle=white,
+    colbacktitle=arxivteal,
+    title=#1
+  }
+}
+
+% --- Code & Emphasis Helpers ---
+\let\origunderscore\_
+\newcommand{\code}[1]{{\texttt{\small\def\_{\origunderscore\allowbreak}#1}}}
+\newcommand{\best}[1]{\textbf{#1}}
+
+% --- Bibliography Spacing ---
+\setlength{\bibsep}{3.0pt plus 0.5pt}
+
+\endinput
