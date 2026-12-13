@@ -604,6 +604,13 @@ class MenuViewAnalysisMixin:
                 "Open the FlyBody 3D model example in Three.js with in-viewer live controls"
             ),
         )
+        w.open_simulation_studio_action = self._action_factory(
+            w.tr("Simulation Studio…"),
+            w.open_simulation_studio,
+            tip=w.tr(
+                "Open the unified Simulation Studio for MuJoCo Mouse assays, Rat NCAP, FlyBody, Three.js simulators, and pose replay"
+            ),
+        )
         w.open_simulation_3d_viewer_action = self._action_factory(
             w.tr("Open Simulation Output…"),
             w.open_simulation_3d_viewer,
@@ -702,7 +709,10 @@ class MenuViewAnalysisMixin:
         self._add_menu_sections(
             simulation,
             [
-                (w.threejs_example_two_mice_action,),
+                (
+                    w.threejs_example_two_mice_action,
+                    w.open_simulation_studio_action,
+                ),
                 (
                     w.open_simulation_3d_viewer_action,
                     w.run_simulation_3d_viewer_action,

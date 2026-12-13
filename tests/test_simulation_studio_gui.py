@@ -1,0 +1,391 @@
+"""Tests for Annolid Simulation Studio service, 3D viewer bridge, and Qt GUI."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import time
+from types import SimpleNamespace
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ.setdefault("ANNOLID_DISABLE_BOT_AUTOSTART", "1")
+
+
+def _get_qapp():
+    from qtpy import QtWidgets
+
+    app = QtWidgets.QApplication.instance()
+    if app is None:
+        app = QtWidgets.QApplication([])
+    return app
+
+
+def _pump_until(app, predicate, *, timeout_sec: float = 10.0) -> bool:
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        app.processEvents()
+        if predicate():
+            return True
+        time.sleep(0.02)
+    app.processEvents()
+    return bool(predicate())
+
+
+def test_simulation_studio_service_probes_templates_and_discovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    from annolid.services.simulation_studio import (
+        MouseSimulationStudioRequest,
+        build_blender_export_assets_command,
+        build_live_mouse_mujoco_viewer_command,
+        discover_simulation_runs,
+        generate_mapping_template_file,
+        inspect_blender_asset_dir,
+        probe_simulation_runtimes,
+        summarize_key_assay_readout,
+    )
+
+    # Asset inspection on synthetic folder with skin + fur PNGs + organ OBJ
+    asset_dir = tmp_path / "mujoco_assets"
+    asset_dir.mkdir()
+    (asset_dir / "mouse_body_skin.npz").write_bytes(b"fake")
+    (asset_dir / "mouse_fur_agouti.png").write_bytes(b"png")
+    (asset_dir / "mouse_ear_L.obj").write_text("v 0 0 0\n", encoding="utf-8")
+
+    info = inspect_blender_asset_dir(asset_dir)
+    assert info["ready"] is True
+    assert info["has_skin"] is True
+    assert "agouti" in info["fur_textures"]
+    assert "ear_L" in info["organ_meshes"]
+
+    status = probe_simulation_runtimes(
+        mesh_dir=asset_dir, include_external_probes=False
+    )
+    assert status.blender_assets["has_skin"] is True
+
+    # Mapping templates across all 4 backends
+    for backend in ("mouse_mujoco", "flybody", "rat_ncap", "identity"):
+        tpl = generate_mapping_template_file(backend, tmp_path / f"{backend}_map.json")
+        assert tpl.is_file()
+        data = json.loads(tpl.read_text(encoding="utf-8"))
+        assert isinstance(data, dict)
+
+    # Live viewer command construction
+    cmd = build_live_mouse_mujoco_viewer_command(
+        MouseSimulationStudioRequest(
+            task="social_dyad",
+            strain="c57bl6",
+            partner_strain="balbc",
+            duration_sec=12.0,
+            seed=42,
+            mesh_dir=str(asset_dir),
+            out_dir=str(tmp_path / "out"),
+        )
+    )
+    assert "--viewer" in cmd
+    assert "social_dyad" in cmd
+    assert "c57bl6" in cmd
+    assert "balbc" in cmd
+
+    # Blender asset export command passes target dir directly to --export-mujoco-assets
+    bl_cmd = build_blender_export_assets_command(
+        asset_dir, blender_executable="/usr/bin/blender"
+    )
+    flag_idx = bl_cmd.index("--export-mujoco-assets")
+    assert bl_cmd[flag_idx + 1] == str(asset_dir.resolve())
+    assert "--mujoco-assets-dir" not in bl_cmd
+    assert "--output-blend" in bl_cmd
+
+    # Saved run discovery
+    reports_dir = tmp_path / "runs" / "reports"
+    reports_dir.mkdir(parents=True)
+    (reports_dir / "t_maze_agouti_report.json").write_text(
+        json.dumps(
+            {
+                "metadata": {"task": "t_maze", "strain": "agouti", "seed": 9},
+                "metrics": {
+                    "task": "t_maze",
+                    "duration_sec": 10.0,
+                    "total_distance_m": 0.25,
+                    "peak_speed_mps": 0.21,
+                    "n_ethogram_bouts": 5,
+                    "chosen_arm": "left",
+                    "correct_choice": True,
+                    "vte_duration_sec": 1.66,
+                },
+                "ethogram_bouts": [
+                    {
+                        "subject": "mouse",
+                        "behavior": "vte_scan",
+                        "start_sec": 1.0,
+                        "stop_sec": 2.66,
+                        "duration_sec": 1.66,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    runs = discover_simulation_runs(tmp_path / "runs")
+    assert len(runs) == 1
+    assert runs[0].task == "t_maze"
+    assert "Correct" in summarize_key_assay_readout(runs[0].metrics)
+
+
+def test_viewer_export_supports_mouse_mujoco_ndjson(tmp_path: Path) -> None:
+    from annolid.simulation import export_simulation_view_payload
+
+    ndjson_path = tmp_path / "open_field_agouti_annolid.ndjson"
+    record = {
+        "version": "Annolid",
+        "video_name": "mouse_mujoco_open_field_agouti",
+        "frame_index": 0,
+        "timestamp_sec": 0.0,
+        "otherData": {
+            "simulation": {
+                "adapter": "mouse_mujoco",
+                "run_metadata": {
+                    "task": "open_field",
+                    "strain": "agouti",
+                    "viewer_edges": [["nose", "neck"], ["neck", "spine_mid"]],
+                },
+                "state": {
+                    "site_targets": {
+                        "nose": [0.05, 0.01, 0.02],
+                        "neck": [0.02, 0.01, 0.02],
+                        "spine_mid": [0.0, 0.01, 0.02],
+                    },
+                    "qpos": [0.0, 0.01, 0.024],
+                },
+            }
+        },
+    }
+    ndjson_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+
+    out_path = export_simulation_view_payload(ndjson_path, out_dir=tmp_path)
+    payload = json.loads(out_path.read_text(encoding="utf-8"))
+
+    assert payload["adapter"] == "mouse_mujoco"
+    assert payload["edges"] == [["nose", "neck"], ["neck", "spine_mid"]]
+    assert payload["metadata"]["coordinate_system"]["up_axis"] == "Y"
+    assert payload["environment"]["floor"]["type"] == "plane"
+    assert payload["display"]["show_edges"] is True
+    # MuJoCo Z-up meters (x=0.05, y=0.01, z=0.02) -> Three.js Y-up decimeters (0.5, 0.2, -0.1)
+    nose_pt = next(p for p in payload["frames"][0]["points"] if p["label"] == "nose")
+    assert nose_pt["x"] == pytest.approx(0.5)
+    assert nose_pt["y"] == pytest.approx(0.2)
+    assert nose_pt["z"] == pytest.approx(-0.1)
+
+
+def test_ethogram_and_preview_widgets_render_cleanly(tmp_path: Path) -> None:
+    app = _get_qapp()
+    from qtpy import QtGui
+
+    from annolid.gui.widgets.simulation_studio_widgets import (
+        EthogramTimelineWidget,
+        SimulationPreviewWidget,
+    )
+
+    timeline = EthogramTimelineWidget()
+    timeline.resize(520, 150)
+    timeline.show()
+    app.processEvents()
+    timeline.set_ethogram(
+        [
+            {
+                "subject": "resident",
+                "behavior": "social_nose_sniff",
+                "start_sec": 0.0,
+                "stop_sec": 3.5,
+                "duration_sec": 3.5,
+            },
+            {
+                "subject": "intruder",
+                "behavior": "rear",
+                "start_sec": 1.0,
+                "stop_sec": 2.5,
+                "duration_sec": 1.5,
+            },
+        ],
+        duration_sec=5.0,
+        behavior_fractions={"social_nose_sniff": 0.7, "rear": 0.3},
+    )
+    pix = timeline.grab()
+    assert not pix.isNull()
+    timeline.close()
+
+    preview = SimulationPreviewWidget()
+    preview.resize(400, 260)
+    img_path = tmp_path / "sample.png"
+    img = QtGui.QImage(160, 90, QtGui.QImage.Format_RGB32)
+    img.fill(QtGui.QColor("#334155"))
+    assert img.save(str(img_path))
+    assert preview.set_image(img_path) is True
+    assert preview.current_image_path == img_path
+    assert preview.set_image(tmp_path / "missing.png") is False
+    preview.close()
+
+
+def test_simulation_studio_dialog_tabs_signals_and_live_mujoco_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    app = _get_qapp()
+    from qtpy import QtCore
+
+    from annolid.gui.widgets.simulation_studio_dialog import SimulationStudioDialog
+
+    out_dir = tmp_path / "sim_out"
+    dlg = SimulationStudioDialog(
+        initial_output_dir=out_dir,
+        initial_mesh_dir=None,
+        auto_probe_external=False,
+    )
+    try:
+        assert dlg.tabs.count() == 4
+        # Partner strain disabled on single-mouse Open Field, enabled on Social Dyad & All
+        assert dlg.partner_strain_combo.isEnabled() is False
+        for row in range(dlg.task_list.count()):
+            item = dlg.task_list.item(row)
+            if item.data(QtCore.Qt.UserRole) == "social_dyad":
+                dlg.task_list.setCurrentRow(row)
+                break
+        assert dlg.partner_strain_combo.isEnabled() is True
+
+        # Switch back to Open Field for a fast live 500 Hz MuJoCo background run
+        dlg.task_list.setCurrentRow(0)
+        dlg.duration_spin.setValue(0.4)
+        dlg.render_video_box.setChecked(False)
+        req = dlg.build_mouse_request_from_ui()
+        assert req.task == "open_field"
+        assert req.render_video is False
+
+        # Verify Multi-Species tab signals
+        seen_examples: list[str] = []
+        seen_flybody: list[str] = []
+        seen_sim2real: list[bool] = []
+        dlg.openThreejsExampleRequested.connect(seen_examples.append)
+        dlg.runLiveFlybodyRequested.connect(seen_flybody.append)
+        dlg.openSim2RealRequested.connect(lambda: seen_sim2real.append(True))
+
+        dlg.openThreejsExampleRequested.emit("two_mice_html")
+        dlg.runLiveFlybodyRequested.emit("walk_imitation")
+        dlg.openSim2RealRequested.emit()
+        assert seen_examples == ["two_mice_html"]
+        assert seen_flybody == ["walk_imitation"]
+        assert seen_sim2real == [True]
+
+        # Run real MuJoCo open_field physics in background QThread!
+        dlg._on_run_mouse_clicked()
+        assert _pump_until(
+            app,
+            lambda: dlg._worker is None and dlg._current_run is not None,
+            timeout_sec=15.0,
+        )
+        run = dlg._current_run
+        assert run is not None
+        assert run.task == "open_field"
+        assert run.report_path is not None and run.report_path.is_file()
+        assert run.boris_csv_path is not None and run.boris_csv_path.is_file()
+        assert run.annolid_ndjson_path is not None and run.annolid_ndjson_path.is_file()
+        assert dlg.metrics_table.rowCount() >= 5
+        assert dlg.open_3d_track_btn.isEnabled() is True
+        assert dlg.history_table.rowCount() == 1
+
+        # Clicking Open 3D Track emits the exported NDJSON path
+        opened_tracks: list[str] = []
+        dlg.openSimulationInViewerRequested.connect(opened_tracks.append)
+        dlg.open_3d_track_btn.click()
+        assert opened_tracks == [str(run.annolid_ndjson_path)]
+
+        # Run History comparison works cleanly
+        dlg.history_table.selectRow(0)
+        dlg._on_compare_selected_history_runs()
+        assert "Open Field" in dlg.comparison_text.toPlainText()
+    finally:
+        dlg.close()
+
+
+def test_simulation_studio_pose_replay_and_controller_wiring(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    app = _get_qapp()
+    from qtpy import QtWidgets
+
+    from annolid.gui.controllers.simulation_viewer_controller import (
+        SimulationViewerController,
+    )
+    from annolid.gui.widgets.simulation_studio_dialog import SimulationStudioDialog
+
+    # 1. Pose-to-Simulation Replay tab drives workflow in background and emits viewer signal
+    pose_file = tmp_path / "pose.json"
+    pose_file.write_text("{}", encoding="utf-8")
+    map_file = tmp_path / "map.json"
+    map_file.write_text("{}", encoding="utf-8")
+    expected_out = tmp_path / "replayed.ndjson"
+
+    captured_requests = []
+
+    def _fake_workflow(req):
+        captured_requests.append(req)
+        expected_out.write_text("{}\n", encoding="utf-8")
+        return expected_out
+
+    dlg = SimulationStudioDialog(
+        initial_tab="pose_replay",
+        initial_output_dir=tmp_path / "out",
+        run_pose_workflow_fn=_fake_workflow,
+        auto_probe_external=False,
+    )
+    try:
+        assert dlg.tabs.currentIndex() == 2
+        dlg.replay_input_edit.setText(str(pose_file))
+        dlg.replay_mapping_edit.setText(str(map_file))
+        dlg.replay_output_edit.setText(str(expected_out))
+        opened: list[str] = []
+        dlg.openSimulationInViewerRequested.connect(opened.append)
+        dlg._on_run_pose_replay_clicked()
+        assert _pump_until(app, lambda: len(opened) == 1, timeout_sec=5.0)
+        assert opened == [str(expected_out)]
+        assert captured_requests[0].backend == "mouse_mujoco"
+    finally:
+        dlg.close()
+
+    # 2. Controller singleton wiring connects signals cleanly to main window
+    shown_sims: list[str] = []
+    opened_examples: list[str] = []
+    s2r_calls: list[bool] = []
+
+    class _FakeWindow(QtWidgets.QMainWindow):
+        def _resolve_threejs_manager(self):
+            return SimpleNamespace(show_simulation_in_viewer=shown_sims.append)
+
+        def open_threejs_example(self, key: str) -> None:
+            opened_examples.append(key)
+
+        def open_sim2real_studio(self) -> None:
+            s2r_calls.append(True)
+
+    win = _FakeWindow()
+    ctrl = SimulationViewerController(win)
+    studio1 = ctrl.open_simulation_studio(auto_probe_external=False)
+    studio2 = ctrl.open_simulation_studio(
+        initial_tab="simulators", auto_probe_external=False
+    )
+    try:
+        assert studio1 is studio2
+        assert studio1.tabs.currentIndex() == 1
+        studio1.openSimulationInViewerRequested.emit("/tmp/demo.ndjson")
+        studio1.openThreejsExampleRequested.emit("rat_ncap_html")
+        studio1.openSim2RealRequested.emit()
+        assert shown_sims == ["/tmp/demo.ndjson"]
+        assert opened_examples == ["rat_ncap_html"]
+        assert s2r_calls == [True]
+    finally:
+        studio1.close()
+        win.close()

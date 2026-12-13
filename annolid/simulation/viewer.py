@@ -119,6 +119,18 @@ def _infer_edges_from_labels(labels: List[str]) -> List[List[str]]:
     add(["thorax", "torso"], ["right_forepaw", "finger_sensor_r", "hand_r"])
     add(["pelvis"], ["left_hindpaw", "toe_sensor_l", "foot_l"])
     add(["pelvis"], ["right_hindpaw", "toe_sensor_r", "foot_r"])
+    # Mouse 14-keypoint quadruped skeleton edges
+    add(["nose"], ["neck"])
+    add(["neck"], ["left_ear"])
+    add(["neck"], ["right_ear"])
+    add(["neck"], ["spine_mid"])
+    add(["spine_mid"], ["left_hip"])
+    add(["spine_mid"], ["right_hip"])
+    add(["spine_mid"], ["tail_base"])
+    add(["neck"], ["left_forepaw"])
+    add(["neck"], ["right_forepaw"])
+    add(["left_hip"], ["left_hindpaw"])
+    add(["right_hip"], ["right_hindpaw"])
     for seg, prefix in (
         ("t1_left", "left_front"),
         ("t1_right", "right_front"),
@@ -199,7 +211,7 @@ def build_simulation_view_payload(path: str | Path) -> Dict[str, Any]:
 
     metadata = dict(mapping_metadata.get("metadata") or {})
     coordinate_system = dict(mapping_metadata.get("coordinate_system") or {})
-    explicit_edges = _extract_edges(metadata)
+    explicit_edges = _extract_edges(metadata) or _extract_edges(run_metadata)
     return {
         "kind": "annolid-simulation-v1",
         "title": title or source.stem,
@@ -354,6 +366,74 @@ def _attach_rat_ncap_viewer_assets(payload: Dict[str, Any]) -> Dict[str, Any]:
     return enriched
 
 
+def _attach_mouse_mujoco_viewer_assets(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalize MuJoCo Z-up meter mouse tracks to Three.js Y-up decimeters with arena floor."""
+    adapter = str(payload.get("adapter") or "").strip().lower()
+    if adapter not in {"mouse_mujoco", "mouse", "mouse-mujoco"}:
+        return payload
+    frames = payload.get("frames") or []
+    if not frames:
+        return payload
+
+    enriched = dict(payload)
+    meta = dict(enriched.get("metadata") or {})
+    coord = dict(meta.get("coordinate_system") or {})
+    world_scale = 10.0  # 1 m -> 10 Three.js decimeters (mouse ~0.85 units long)
+    if str(coord.get("up_axis") or "").upper() != "Y":
+        converted_frames: List[Dict[str, Any]] = []
+        for frame in frames:
+            if not isinstance(frame, dict):
+                continue
+            item = dict(frame)
+            raw_pts = item.get("points")
+            if isinstance(raw_pts, list):
+                item["points"] = [
+                    {
+                        "label": str(pt.get("label") or ""),
+                        "x": round(float(pt["x"]) * world_scale, 5),
+                        "y": round(float(pt["z"]) * world_scale, 5),
+                        "z": round(-float(pt["y"]) * world_scale, 5),
+                    }
+                    for pt in raw_pts
+                    if isinstance(pt, dict) and all(k in pt for k in ("x", "y", "z"))
+                ]
+            converted_frames.append(item)
+        enriched["frames"] = converted_frames
+        coord["units"] = "decimeters"
+        coord["up_axis"] = "Y"
+        meta["coordinate_system"] = coord
+        enriched["metadata"] = meta
+
+    env = dict(enriched.get("environment") or {})
+    env.setdefault(
+        "floor",
+        {
+            "type": "plane",
+            "size": [6.0, 6.0],
+            "position": [0.0, 0.0, 0.0],
+            "color": "#94a3b8",
+            "gridColor": "#475569",
+        },
+    )
+    enriched["environment"] = env
+
+    display = dict(enriched.get("display") or {})
+    display.setdefault("show_points", True)
+    display.setdefault("show_labels", True)
+    display.setdefault("show_edges", True)
+    display.setdefault("show_trails", True)
+    enriched["display"] = display
+    enriched.setdefault(
+        "playback",
+        {
+            "autoplay": True,
+            "loop": True,
+            "interval_ms": 20,
+        },
+    )
+    return enriched
+
+
 def export_simulation_view_payload(
     source_path: str | Path, *, out_dir: str | Path | None = None
 ) -> Path:
@@ -376,6 +456,7 @@ def export_simulation_view_payload(
     payload = build_simulation_view_payload(source)
     payload = _attach_flybody_viewer_assets(payload, target_dir)
     payload = _attach_rat_ncap_viewer_assets(payload)
+    payload = _attach_mouse_mujoco_viewer_assets(payload)
     out_path.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
     logger.info(
         "Exported simulation viewer payload to %s in %.1fms",

@@ -505,6 +505,11 @@ class ViewerToolsMixin:
             run_logged_subprocess_fn=_run_logged_subprocess
         )
 
+    def open_simulation_studio(self, *, initial_tab: str = "mouse_mujoco"):
+        return _simulation_viewer_controller_for(self).open_simulation_studio(
+            initial_tab=initial_tab
+        )
+
     def open_simulation_3d_viewer(self) -> None:
         _simulation_viewer_controller_for(self).open_simulation_3d_viewer()
 

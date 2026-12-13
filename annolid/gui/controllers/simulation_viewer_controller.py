@@ -706,6 +706,7 @@ class SimulationViewerController:
         backend_combo = QtWidgets.QComboBox(dialog)
         backend_combo.addItem("FlyBody", "flybody")
         backend_combo.addItem("Rat NCAP (Rat v2)", "rat_ncap")
+        backend_combo.addItem("Mouse MuJoCo (Mus musculus)", "mouse_mujoco")
         backend_combo.addItem("Identity", "identity")
 
         input_edit = QtWidgets.QLineEdit(dialog)
@@ -914,3 +915,115 @@ class SimulationViewerController:
         thread.started.connect(worker.run)
         progress.show()
         thread.start()
+
+    def open_simulation_studio(
+        self,
+        *,
+        initial_tab: str = "mouse_mujoco",
+        auto_probe_external: bool = True,
+    ) -> Any:
+        """Open the unified non-modal Annolid Simulation Studio dialog."""
+        from annolid.gui.widgets.simulation_studio_dialog import SimulationStudioDialog
+
+        win = self._window
+        dialog = getattr(win, "_simulation_studio_dialog", None)
+        if dialog is None:
+            pose_hint = (
+                str(getattr(win, "filename", "") or "").strip()
+                or str(getattr(win, "video_file", "") or "").strip()
+                or None
+            )
+            if pose_hint and Path(pose_hint).suffix.lower() not in {".json", ".ndjson"}:
+                pose_hint = None
+
+            dialog = SimulationStudioDialog(
+                initial_tab=initial_tab,
+                initial_pose_input=pose_hint,
+                flybody_status_fn=summarize_flybody_status,
+                auto_probe_external=auto_probe_external,
+                parent=self._parent_widget(),
+            )
+
+            def _open_sim_in_3d(sim_path: str) -> None:
+                resolve_mgr = getattr(win, "_resolve_threejs_manager", None)
+                manager = (
+                    resolve_mgr()
+                    if callable(resolve_mgr)
+                    else getattr(win, "threejs_manager", None)
+                )
+                if manager is None:
+                    QtWidgets.QMessageBox.warning(
+                        self._parent_widget(),
+                        self._tr("Simulation Viewer"),
+                        self._tr("Three.js canvas is not available in this session."),
+                    )
+                    return
+                manager.show_simulation_in_viewer(sim_path)
+                self._show_status_message(
+                    self._tr("Simulation opened in 3D viewer."), 4000
+                )
+
+            def _open_video(video_path: str) -> None:
+                for method_name in ("open_video_file", "openVideo", "loadFile"):
+                    fn = getattr(win, method_name, None)
+                    if callable(fn):
+                        try:
+                            fn(video_path)
+                            return
+                        except Exception:
+                            logger.debug(
+                                "Simulation Studio could not open video via %s",
+                                method_name,
+                                exc_info=True,
+                            )
+                from qtpy import QtGui
+
+                QtGui.QDesktopServices.openUrl(
+                    QtCore.QUrl.fromLocalFile(str(Path(video_path).resolve()))
+                )
+
+            def _open_example(example_id: str) -> None:
+                fn = getattr(win, "open_threejs_example", None)
+                if callable(fn):
+                    fn(example_id)
+
+            dialog.openSimulationInViewerRequested.connect(_open_sim_in_3d)
+            dialog.openVideoInAppRequested.connect(_open_video)
+            dialog.openThreejsExampleRequested.connect(_open_example)
+            dialog.runLiveFlybodyRequested.connect(
+                lambda beh: self.handle_flybody_viewer_command("start", beh)
+            )
+            dialog.openFlybodyStatusRequested.connect(
+                self._win_method(
+                    "show_flybody_status_dialog", self.show_flybody_status_dialog
+                )
+            )
+            dialog.installFlybodyRequested.connect(
+                self._win_method(
+                    "install_flybody_optional", self.install_flybody_optional
+                )
+            )
+            dialog.openRatNcapStatusRequested.connect(
+                self._win_method(
+                    "show_rat_ncap_status_dialog", self.show_rat_ncap_status_dialog
+                )
+            )
+            s2r_fn = getattr(win, "open_sim2real_studio", None)
+            if callable(s2r_fn):
+                dialog.openSim2RealRequested.connect(s2r_fn)
+
+            dialog.finished.connect(
+                lambda *_: setattr(win, "_simulation_studio_dialog", None)
+            )
+            dialog.destroyed.connect(
+                lambda *_: setattr(win, "_simulation_studio_dialog", None)
+            )
+            win._simulation_studio_dialog = dialog
+        else:
+            dialog.select_tab(initial_tab)
+
+        dialog.show()
+        dialog.setWindowState(dialog.windowState() & ~QtCore.Qt.WindowMinimized)
+        dialog.raise_()
+        dialog.activateWindow()
+        return dialog
