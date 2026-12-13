@@ -16,6 +16,7 @@ every printed character stays >= 6.0 pt inside both 2-column (6.875 in) and
 
 from __future__ import annotations
 
+from decimal import Decimal, ROUND_HALF_UP
 import json
 import os
 from pathlib import Path
@@ -32,6 +33,12 @@ import matplotlib.patches as mpatches
 from matplotlib.patches import FancyArrowPatch, FancyBboxPatch
 import matplotlib.pyplot as plt
 import numpy as np
+
+
+def _rhu(value: float, decimals: int = 1) -> str:
+    q = Decimal("1") if decimals == 0 else Decimal("1." + "0" * decimals)
+    return str(Decimal(str(value)).quantize(q, rounding=ROUND_HALF_UP))
+
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PAPER_DIR = REPO_ROOT / "paper" / "parts_before_points"
@@ -230,7 +237,7 @@ def build_fig1_pipeline() -> None:
                 lbl,
                 ha="center",
                 va="center",
-                fontsize=7.1,
+                fontsize=7.3,
                 fontweight="bold",
                 color=col,
                 bbox=dict(
@@ -296,10 +303,10 @@ def build_fig1_pipeline() -> None:
     ax.text(
         1.975,
         1.42,
-        "head · snout · ear · torso · tail",
+        "head·snout·ear·torso·tail",
         ha="center",
         va="center",
-        fontsize=6.9,
+        fontsize=7.25,
         fontweight="bold",
         color=C_MUTED,
         zorder=5,
@@ -343,7 +350,7 @@ def build_fig1_pipeline() -> None:
         1.98,
         "2c. MorphNet-v3 (234K SVF)",
         "Dual-gated 5-step SVF U-Net\n"
-        "≤0.0008% SVF warp folding\n"
+        "≤0.0015% SVF fold (3S pure-syn)\n"
         "COV polarity · cross-lab peak",
         "#FDF2F8",
         C_DARK_PURP,
@@ -368,15 +375,15 @@ def build_fig1_pipeline() -> None:
     ax.text(
         10.35,
         6.78,
-        "• Scale s_p = max(24, √|M_p|)\n"
+        "• Scale sₚ = max(24, √|Mₚ|)\n"
         "• Headstage merge & grouping\n"
         "• Weighted heading vote ĥ\n"
         "• Parametric s ∈ {−1, +1}:\n"
-        "  n̂_L = s·(−ĥ_y, ĥ_x) [0 chiral]\n"
+        "  n̂ₗ = s(−ĥᵧ, ĥₓ) [0 chiral]\n"
         "• Oracle: 5.91 px (91.3% MARS)",
         ha="center",
         va="top",
-        fontsize=7.1,
+        fontsize=7.25,
         color=C_SLATE,
         linespacing=1.24,
         zorder=4,
@@ -415,7 +422,7 @@ def build_fig1_pipeline() -> None:
         1.05,
         -0.52,
         "ĥ (nose)",
-        fontsize=7.1,
+        fontsize=7.25,
         fontweight="bold",
         color=C_SLATE,
         ha="center",
@@ -423,8 +430,8 @@ def build_fig1_pipeline() -> None:
     ax_ch.text(
         0.38,
         0.80,
-        "n̂_L (L-ear)",
-        fontsize=7.1,
+        "n̂ₗ (L-ear)",
+        fontsize=7.25,
         fontweight="bold",
         color=C_BLUE,
         ha="center",
@@ -433,12 +440,12 @@ def build_fig1_pipeline() -> None:
         0.38,
         -0.82,
         "R-ear",
-        fontsize=7.1,
+        fontsize=7.25,
         fontweight="bold",
         color=C_DARK_PURP,
         ha="center",
     )
-    ax_ch.text(-0.70, -0.62, "tail", fontsize=7.1, color=C_TEAL, ha="center")
+    ax_ch.text(-0.70, -0.62, "tail", fontsize=7.25, color=C_TEAL, ha="center")
 
     # Column 4: Zero-Label Real-World Deployment Arms
     _card(
@@ -462,7 +469,7 @@ def build_fig1_pipeline() -> None:
         4.04,
         1.98,
         "4b. Calib. Log-Opinion Pool",
-        "Syn-val entropy z-calib (0 real)\n"
+        "Syn/Target-Z calib (0 real)\n"
         "Polarity-gated log-opinion pool\n"
         "13-lab TVM5K + TriMouse + MARS",
         "#EFF6FF",
@@ -578,12 +585,12 @@ def build_fig2_pareto() -> None:
         zorder=4,
     )
     for i, (v, h_e, sw) in enumerate(zip(p50s, hi_e, swps)):
-        dx_a = -0.09 if i == 1 else (0.09 if i == 2 else 0.0)
-        dy_a = 3.2 if i == 1 else 0.85
+        dx_a = -0.10 if i == 1 else (-0.03 if i == 2 else (0.12 if i == 3 else 0.0))
+        dy_a = 4.9 if i == 1 else (0.85 if i == 2 else (5.0 if i == 3 else 0.85))
         ax1.text(
             i + dx_a,
             v + h_e + dy_a,
-            f"{v:.1f}\n({sw:.1f}%)",
+            f"{_rhu(v, 1)}\n({_rhu(sw, 1)}%)",
             ha="center",
             va="bottom",
             fontsize=7.0,
@@ -593,7 +600,7 @@ def build_fig2_pareto() -> None:
         )
     ax1.set_xticks(xs)
     ax1.set_xticklabels([lbl for _, lbl, _ in order], fontsize=7.0)
-    ax1.set_ylim(0, 42.5)
+    ax1.set_ylim(0, 44.5)
     ax1.set_ylabel("Median Error p50 (px) ↓", fontsize=8.4)
     ax1.set_title(
         "A. Zero-Label Progression (p50 & Swap)", loc="left", pad=6, fontsize=8.9
@@ -903,22 +910,23 @@ def build_fig4_ablations() -> None:
     )
     for i, (c_v, h_v) in enumerate(zip(cent_px, head_px)):
         # Keep every label strictly clear of taller neighbor bars and the legend
-        dx_l = -0.08 if i in (0, 1) else -0.05
-        dy_l = 4.2 if i == 1 else 1.4
+        dx_l = -0.04 if i == 0 else (-0.06 if i == 1 else -0.04)
+        dy_l = 8.4 if i == 1 else 1.5
         ax1.text(
             i - w / 2 + dx_l,
             c_v + dy_l,
-            f"{c_v:.1f}",
+            _rhu(c_v, 1),
             ha="center",
             va="bottom",
             fontsize=7.2,
             color=C_SLATE,
         )
+        dx_r = 0.02 if i == 0 else (0.10 if i == 1 else 0.06)
         ax1.text(
-            i + 0.03 if i in (0, 2) else i + w / 2 + 0.14,
-            h_v + 1.4,
-            f"{h_v:.1f}",
-            ha="left" if i in (0, 2) else "center",
+            i + w / 2 + dx_r,
+            h_v + 1.5,
+            _rhu(h_v, 1),
+            ha="center",
             va="bottom",
             fontsize=7.2,
             fontweight="bold",
@@ -1055,9 +1063,9 @@ def build_fig4_ablations() -> None:
         ["All\nPCK16", "Res.\nPCK16", "All\nPCK32", "Res.\nSwap↓"],
         fontsize=7.2,
     )
-    ax2.set_ylim(0, 124)
+    ax2.set_ylim(0, 148)
     ax2.set_yticks([0, 20, 40, 60, 80, 100])
-    ax2_r.set_ylim(0, 18)
+    ax2_r.set_ylim(0, 19)
     ax2.set_ylabel("PCK Accuracy (%) ↑", fontsize=8.0)
     ax2_r.set_ylabel("Res. Swap (%) ↓", color=C_MUTED, fontsize=7.8)
     ax2_r.tick_params(axis="y", labelsize=7.3, colors=C_MUTED)
@@ -1070,13 +1078,13 @@ def build_fig4_ablations() -> None:
     ax2.yaxis.grid(True, ls="--", alpha=0.3, zorder=0)
     ax2.spines["top"].set_visible(False)
     ax2_r.spines["top"].set_visible(False)
-    ax2.legend(loc="upper left", fontsize=7.1)
+    ax2.legend(loc="upper left", fontsize=7.1, framealpha=0.95)
 
     # Panel (c): VOS vs VOS-Detector Fusion across both 300-frame clips
     ax3 = fig.add_subplot(gs[0, 2])
     cats_c = [
         "Cutie\nPose",
-        "Cutie\nPartS",
+        "Cutie\nParts",
         "YOLO\nSeg",
         "Fus.\n0-sd",
         "Fus.\nf0-GT",
@@ -1111,7 +1119,7 @@ def build_fig4_ablations() -> None:
             ax3.text(
                 i - 0.04,
                 v0 + 0.9,
-                f"{v0:.1f}",
+                _rhu(v0, 1),
                 ha="right",
                 va="bottom",
                 fontsize=7.0,
@@ -1120,7 +1128,7 @@ def build_fig4_ablations() -> None:
             ax3.text(
                 i + wc / 2,
                 v4 + 0.9,
-                f"{v4:.1f}",
+                _rhu(v4, 1),
                 ha="center",
                 va="bottom",
                 fontsize=7.0,
@@ -1132,7 +1140,7 @@ def build_fig4_ablations() -> None:
             ax3.text(
                 i - wc / 2,
                 v0 + 0.9,
-                f"{v0:.1f}",
+                _rhu(v0, 1),
                 ha="center",
                 va="bottom",
                 fontsize=7.0,
@@ -1141,7 +1149,7 @@ def build_fig4_ablations() -> None:
             ax3.text(
                 i + wc / 2,
                 v4 * 0.50,
-                f"{v4:.1f}",
+                _rhu(v4, 1),
                 ha="center",
                 va="center",
                 rotation=90,
@@ -1151,11 +1159,11 @@ def build_fig4_ablations() -> None:
                 zorder=5,
             )
         else:
-            # i in (3, 4): Fus. 0-sd (15.0 / 18.4) and Fus. f0-GT (16.2 / 18.1)
+            # i in (3, 4): Fus. 0-sd (15.0 / 18.4) and Fus. f0-GT (16.3 / 18.1)
             ax3.text(
                 i - wc / 2,
                 v0 * 0.50,
-                f"{v0:.1f}",
+                _rhu(v0, 1),
                 ha="center",
                 va="center",
                 rotation=90,
@@ -1167,7 +1175,7 @@ def build_fig4_ablations() -> None:
             ax3.text(
                 i + wc / 2,
                 v4 + 1.0,
-                f"{v4:.1f}",
+                _rhu(v4, 1),
                 ha="center",
                 va="bottom",
                 fontsize=7.0,

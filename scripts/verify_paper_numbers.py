@@ -3,7 +3,7 @@
 
 Verifies numeric cells of Tables 1, 2, 3 (detector rows), 5, 6, 7, 8, 9, 10,
 and 11 in both the two-column journal edition (``parts_before_points.tex``) and
-the single-column arXiv edition (``arxiv/main.tex``) against the four
+the single-column arXiv edition (``arxiv/main.tex``) against the five
 authoritative JSON bundles using strict ``ROUND_HALF_UP`` decimal rounding.
 Also checks 11/11 edition table parity, unescaped percent signs, path/internal-
 name leaks, and prose rounding.
@@ -58,6 +58,7 @@ def verify_tables_for_edition(
     j2: dict[str, Any],
     j3: dict[str, Any],
     j4: dict[str, Any],
+    j5: dict[str, Any],
 ) -> list[str]:
     errors: list[str] = []
     tag = tex_path.name
@@ -479,12 +480,99 @@ def verify_tables_for_edition(
         rhu(dt4_s0["by_group"]["curled_compact"]["pck020"], 1),
     )
 
+    # 6e. Residual-suite HRNet-W32, HRNet-W18s & FastPose-v2.4 27kp rows in Table 6
+    hr_b = j5["parts"]["hrnet_baselines"]
+    for needle, key in [
+        ("FastPose-TVM5K HRN18s", "fastpose_tvm5k_hrnet18s"),
+        ("FastPose-v2.4 27kp N=10*", "fastpose_tvm5k_mars_n10_replay"),
+        ("FastPose-v2.4 27kp N=50*", "fastpose_tvm5k_mars_n50_replay"),
+    ]:
+        row = find_row(t6, needle)
+        d = hr_b[key]["mars_400"]
+        lo, hi = d["uncond_pck020_ci95_cluster"]
+        assert_eq(errors, f"{tag} T6 {key} rec", row[2], rhu(d["recall_pct"], 1))
+        exp_pck = f"{rhu(d['uncond_pck020'], 1)} [{rhu(lo, 1)}, {rhu(hi, 1)}] ({rhu(d['matched_pck020'], 1)})"
+        assert_eq(errors, f"{tag} T6 {key} pck", row[3], exp_pck)
+        assert_eq(errors, f"{tag} T6 {key} p50", row[4], rhu(d["matched_p50_norm"], 3))
+        assert_eq(errors, f"{tag} T6 {key} pol", row[5], rhu(d["matched_polarity"], 1))
+        assert_eq(errors, f"{tag} T6 {key} swp", row[6], rhu(d["matched_swap"], 1))
+        b = rhu(d["by_strain"]["black_c57"], 0)
+        w = rhu(d["by_strain"]["white_balbc"], 0)
+        assert_eq(errors, f"{tag} T6 {key} B/W", row[8], f"{b}/{w}")
+        assert_eq(
+            errors,
+            f"{tag} T6 {key} Std",
+            row[9],
+            rhu(d["by_group"]["standard_separated"]["uncond_pck020"], 1),
+        )
+        assert_eq(
+            errors,
+            f"{tag} T6 {key} Soc",
+            row[10],
+            rhu(d["by_group"]["close_social"]["uncond_pck020"], 1),
+        )
+        assert_eq(
+            errors,
+            f"{tag} T6 {key} Impl",
+            row[11],
+            rhu(d["by_group"]["head_implant"]["uncond_pck020"], 1),
+        )
+        assert_eq(
+            errors,
+            f"{tag} T6 {key} Curl",
+            row[12],
+            rhu(d["by_group"]["curled_compact"]["uncond_pck020"], 1),
+        )
+
+    td_row = find_row(t6, "TD HRNet-W32")
+    td_m = hr_b["topdown_hrnet_w32_tvm5k"]["mars_400"]
+    lo, hi = td_m["pck020_ci95_cluster"]
+    assert_eq(
+        errors,
+        f"{tag} T6 TD-HRN32 pck",
+        td_row[3],
+        f"{rhu(td_m['pck020'], 1)} [{rhu(lo, 1)}, {rhu(hi, 1)}]",
+    )
+    assert_eq(errors, f"{tag} T6 TD-HRN32 p50", td_row[4], rhu(td_m["p50_norm"], 3))
+    assert_eq(errors, f"{tag} T6 TD-HRN32 pol", td_row[5], rhu(td_m["polarity"], 1))
+    assert_eq(errors, f"{tag} T6 TD-HRN32 swp", td_row[6], rhu(td_m["swap"], 1))
+    assert_eq(
+        errors,
+        f"{tag} T6 TD-HRN32 B/W",
+        td_row[8],
+        f"{rhu(td_m['by_strain']['black_c57'], 0)}/{rhu(td_m['by_strain']['white_balbc'], 0)}",
+    )
+    assert_eq(
+        errors,
+        f"{tag} T6 TD-HRN32 Std",
+        td_row[9],
+        rhu(td_m["by_group"]["standard_separated"]["pck020"], 1),
+    )
+    assert_eq(
+        errors,
+        f"{tag} T6 TD-HRN32 Soc",
+        td_row[10],
+        rhu(td_m["by_group"]["close_social"]["pck020"], 1),
+    )
+    assert_eq(
+        errors,
+        f"{tag} T6 TD-HRN32 Impl",
+        td_row[11],
+        rhu(td_m["by_group"]["head_implant"]["pck020"], 1),
+    )
+    assert_eq(
+        errors,
+        f"{tag} T6 TD-HRN32 Curl",
+        td_row[12],
+        rhu(td_m["by_group"]["curled_compact"]["pck020"], 1),
+    )
+
     # ------------------------------------------------------------------
-    # Table 7: tab:latency
+    # Table 7: tab:latency (Unified single-session steady-state CPU & MPS)
     # ------------------------------------------------------------------
     t7 = extract_table_rows(tex, "tab:latency")
     lat = j4["auto_mask_latency"]["full_latency_breakdown"]
-    sup_lat = j4["supplement"]["cutie_orig_35m_latency"]["cpu"]
+    rlat = j5["parts"]["mps_latency"]
     assert_contains(
         errors,
         f"{tag} T7 P2P CPU",
@@ -497,39 +585,64 @@ def verify_tables_for_edition(
         find_row(t7, "P2P-Distill")[2],
         f"{rhu(lat['mps']['yolo11n_pose_p2p_ms_per_frame'], 1)} ms ({rhu(lat['mps']['yolo11n_pose_p2p_fps'], 1)} FPS)",
     )
-    assert_contains(
-        errors,
-        f"{tag} T7 Cutie35 CPU",
-        find_row(t7, "Cutie 35.0M")[1],
-        f"{rhu(sup_lat['cutie_orig_35m_streaming_ms'], 1)} ms",
-    )
-    assert_contains(
-        errors,
-        f"{tag} T7 Cutie15 CPU",
-        find_row(t7, "Cutie 15.8M")[1],
-        f"{rhu(lat['cpu']['cutie_sam3_streaming_ms_per_frame'], 1)} ms",
-    )
-    assert_contains(
-        errors,
-        f"{tag} T7 Glue CPU",
-        find_row(t7, "ROI Crop")[1],
-        f"{rhu(sup_lat['roi_crop_and_warp_glue_2roi_ms'], 1)} ms",
-    )
-    assert_contains(
-        errors,
-        f"{tag} T7 Stream CPU",
-        find_row(t7, "Streaming VOS (Cutie")[1],
-        f"{rhu(lat['cpu']['streaming_vos_total_ms'], 1)} ms ({rhu(lat['cpu']['streaming_vos_fps'], 2)} FPS)",
-    )
-    with_glue_ms = (
-        lat["cpu"]["streaming_vos_total_ms"] + sup_lat["roi_crop_and_warp_glue_2roi_ms"]
-    )
-    assert_contains(
-        errors,
-        f"{tag} T7 Stream+Glue",
-        find_row(t7, "Streaming VOS (+ROI")[1],
-        f"{rhu(with_glue_ms, 1)} ms ({rhu(1000.0 / with_glue_ms, 2)} FPS)",
-    )
+    for col_i, dev in [(1, "cpu"), (2, "mps")]:
+        d = rlat[dev]
+        assert_contains(
+            errors,
+            f"{tag} T7 Cutie35 {dev}",
+            find_row(t7, "Cutie 35.0M")[col_i],
+            f"{rhu(d['cutie_orig_35m_streaming_ms'], 1)} ms",
+        )
+        assert_contains(
+            errors,
+            f"{tag} T7 Cutie15 {dev}",
+            find_row(t7, "Cutie 15.8M")[col_i],
+            f"{rhu(d['cutie_comp_15m_streaming_ms'], 1)} ms ({rhu(d['cutie_speedup_x'], 2)}x)",
+        )
+        assert_contains(
+            errors,
+            f"{tag} T7 DecodeROI {dev}",
+            find_row(t7, "Mask Decode + Sync")[col_i],
+            f"{rhu(d['mask_decode_roi_transfer_2roi_ms'], 1)} ms",
+        )
+        assert_contains(
+            errors,
+            f"{tag} T7 CropWarp {dev}",
+            find_row(t7, "ROI Crop + Prev-Prob")[col_i],
+            f"{rhu(d['roi_sample_warp_2roi_ms'], 2)} ms",
+        )
+        assert_contains(
+            errors,
+            f"{tag} T7 Head {dev}",
+            find_row(t7, "Cutie-BPS v2 Head")[col_i],
+            f"{rhu(d['cutie_bps_v2_head_2roi_ms'], 1)} / {rhu(d['cutie_bps_v2_head_per_roi_ms'], 1)} ms",
+        )
+        assert_contains(
+            errors,
+            f"{tag} T7 Solver {dev}",
+            find_row(t7, "Geometric Solver")[col_i],
+            f"{rhu(d['pose_solver_2roi_ms'], 2)} ms",
+        )
+        assert_contains(
+            errors,
+            f"{tag} T7 StreamNoGlue {dev}",
+            find_row(t7, "Streaming VOS (No Glue)")[col_i],
+            f"{rhu(d['streaming_vos_no_glue_ms'], 1)} ms ({rhu(d['streaming_vos_no_glue_fps'], 2)} FPS)",
+        )
+        assert_contains(
+            errors,
+            f"{tag} T7 StreamE2E {dev}",
+            find_row(t7, "Streaming VOS (Full E2E")[col_i],
+            f"{rhu(d['streaming_vos_e2e_measured_ms'], 1)} ms ({rhu(d['streaming_vos_e2e_measured_fps'], 2)} FPS)",
+        )
+        c1 = f"{int(rhu(d['cold_auto_detect_1x_ms'], 0)):,}"
+        c2 = f"{int(rhu(d['cold_auto_detect_2x_ms'], 0)):,}"
+        assert_contains(
+            errors,
+            f"{tag} T7 ColdAuto {dev}",
+            find_row(t7, "Cold Auto-Det.")[col_i],
+            f"{c1} / {c2} ms",
+        )
 
     # ------------------------------------------------------------------
     # Table 8: tab:dtv4_multilab
@@ -635,21 +748,16 @@ def verify_tables_for_edition(
             rhu(d["dt_v4_val"]["sem5_miou"]["mean"], 3),
         )
 
-    # 8c. MorphNet-v3 & Hybrid rows
+    # 8c. MorphNet-v3 (s42 controls + 3-seed pure-syn/all_iso) & 3-seed Calibrated Pooling
     ma = j4["morphnet_and_hybrid"]["morphnet_audit"]
     e3 = j3["experiment_3_morphnet_and_hybrid"]
     for needle, key, e3_key in [
-        ("MorphNet-v3 (svf_only)", "morphnet_v3_svf_only", None),
-        ("MorphNet-v3 (direct_only)", "morphnet_v3_direct_only", None),
+        ("MorphNet-v3 (svf_only", "morphnet_v3_svf_only", None),
+        ("MorphNet-v3 (direct_only", "morphnet_v3_direct_only", None),
         (
             "MorphNet-v3 (Atlas,",
             "morphnet_v3_atlas_dual_gated",
             "morphnet_v3_atlas_0shot",
-        ),
-        (
-            "MorphNet-v3 (DT-v4,",
-            "morphnet_v3_dt_v4_dual_gated",
-            "morphnet_v3_dt_v4_0shot",
         ),
     ]:
         row = find_row(t8, needle)
@@ -671,8 +779,12 @@ def verify_tables_for_edition(
         )
         if e3_key is not None:
             p7 = pooled_7unt(e3[e3_key]["trimouse_3mice"]["by_group"])
-            exp_tm = f"{rhu(d['trimouse_3mice']['pck020'], 1)} (7unt: {rhu(p7, 1)})"
-            assert_eq(errors, f"{tag} T8 {key} trim", row[5], exp_tm)
+            assert_eq(
+                errors,
+                f"{tag} T8 {key} trim",
+                row[5],
+                f"{rhu(d['trimouse_3mice']['pck020'], 1)} (7unt: {rhu(p7, 1)})",
+            )
         else:
             assert_eq(
                 errors,
@@ -687,74 +799,182 @@ def verify_tables_for_edition(
             rhu(d["trimouse_3mice"]["polarity"], 1),
         )
 
-    ch = j4["morphnet_and_hybrid"]["calibrated_hybrid"]["benchmarks"]
-    for needle, mkey in [
-        ("Uncal. Linear Blend", "uncal_linear_blend"),
-        ("Cal. Polarity-Gated Log-Pool", "cal_polarity_gated_log_pool"),
+    m3_t = j5["parts"]["morphnet_3seed_target_calib"]["morphnet_3seed_tiers"]
+    for needle, key in [
+        ("MorphNet-v3 Pure-Syn", "morphnet_v3_dt_v4_core_puresyn"),
+        ("MorphNet-v3 (dt_v4_all", "morphnet_v3_dt_v4_all_iso"),
     ]:
         row = find_row(t8, needle)
+        d = m3_t[key]
         assert_eq(
             errors,
-            f"{tag} T8 {mkey} mars",
+            f"{tag} T8 {key} mars",
             row[2],
-            rhu(ch["mars_400"]["modes"][mkey]["pck020"], 1),
+            f"{rhu(d['mars_400_roi64_pck020']['mean'], 1)}+/-{rhu(d['mars_400_roi64_pck020']['sd'], 1)}",
         )
         assert_eq(
             errors,
-            f"{tag} T8 {mkey} tvm",
+            f"{tag} T8 {key} tvm",
             row[3],
-            rhu(ch["tvm5k_13labs"]["modes"][mkey]["pck020"], 1),
+            f"{rhu(d['tvm5k_pck020']['mean'], 1)}+/-{rhu(d['tvm5k_pck020']['sd'], 1)}",
         )
+        assert_eq(
+            errors,
+            f"{tag} T8 {key} tvmpol",
+            row[4],
+            rhu(d["tvm5k_polarity"]["mean"], 1),
+        )
+        assert_eq(
+            errors,
+            f"{tag} T8 {key} trim",
+            row[5],
+            f"{rhu(d['trimouse_pck020']['mean'], 1)}+/-{rhu(d['trimouse_pck020']['sd'], 1)} (7u: {rhu(d['trimouse_7unt_pooled']['mean'], 1)}+/-{rhu(d['trimouse_7unt_pooled']['sd'], 1)})",
+        )
+        assert_eq(
+            errors,
+            f"{tag} T8 {key} trimpol",
+            row[6],
+            rhu(d["trimouse_polarity"]["mean"], 1),
+        )
+
+    p3 = j5["parts"]["morphnet_3seed_target_calib"]["pooling_3seed_target_calib"]
+    for needle, mkey in [
+        ("SynVal-Z Log-Pool", "synval_z_log_pool"),
+        ("Target-Z Log-Pool", "target_z_log_pool"),
+    ]:
+        row = find_row(t8, needle)
+        for col_i, bk in [(2, "mars_400"), (3, "tvm5k_13labs"), (5, "trimouse_3mice")]:
+            v = p3[bk]["modes_3seed_ddof1"][mkey]["pck020"]
+            assert_eq(
+                errors,
+                f"{tag} T8 {mkey} {bk}",
+                row[col_i],
+                f"{rhu(v['mean'], 1)}+/-{rhu(v['sd'], 1)}",
+            )
         assert_eq(
             errors,
             f"{tag} T8 {mkey} tvmpol",
             row[4],
-            rhu(ch["tvm5k_13labs"]["modes"][mkey]["polarity"], 1),
-        )
-        assert_eq(
-            errors,
-            f"{tag} T8 {mkey} trim",
-            row[5],
-            rhu(ch["trimouse_3mice"]["modes"][mkey]["pck020"], 1),
+            rhu(p3["tvm5k_13labs"]["modes_3seed_ddof1"][mkey]["polarity"]["mean"], 1),
         )
         assert_eq(
             errors,
             f"{tag} T8 {mkey} trimpol",
             row[6],
-            rhu(ch["trimouse_3mice"]["modes"][mkey]["polarity"], 1),
+            rhu(p3["trimouse_3mice"]["modes_3seed_ddof1"][mkey]["polarity"]["mean"], 1),
         )
 
-    # 8d. Raw-RGB baselines
-    for needle, key in [
-        ("FastPose-TVM5K (OOD", "supermouse_tvm5k_r18"),
-        ("FastPose-TVM5K + MARS N=10", "fastpose_tvm5k_mars_n10"),
-        ("FastPose-TVM5K + MARS N=50", "fastpose_tvm5k_mars_n50"),
-        ("ImageNet-R18 MARS N=200", "imagenet_r18_mars_n200"),
+    # 8d. Zero-GT-Box multi-lab auto-mask pipelines
+    am = j5["parts"]["automask_multilab"]
+    for needle, bsrc, head_k in [
+        ("P2P-Box\\toSAM2+Cutie-v2", "p2p_distill", "cutie_v2_dt_v4_full0L"),
+        ("FP7kp-Box\\toSAM2+MorphNet", "fastpose_tvm5k", "morphnet_v3_dt_v4"),
+        ("FP7kp-Box\\toSAM2+Cutie-v2", "fastpose_tvm5k", "cutie_v2_dt_v4_full0L"),
     ]:
         row = find_row(t8, needle)
-        d = j4["external_baselines"][key]
-        m = d["mars_400"]
-        tv = d["tvm5k_13labs"]
-        tr = d["trimouse_3mice"]
+        tv_top = am[f"tvm5k_13labs__{bsrc}"]
+        tr_top = am[f"trimouse_3mice__{bsrc}"]
+        tv = tv_top[head_k]
+        tr = tr_top[head_k]
         assert_eq(
             errors,
-            f"{tag} T8d {key} mars",
+            f"{tag} T8d {needle} tvm",
+            row[3],
+            f"{rhu(tv['uncond_pck020'], 1)}/{rhu(tv['matched_pck020'], 1)} @{rhu(tv_top['recall_pct'], 0)}",
+        )
+        assert_eq(
+            errors, f"{tag} T8d {needle} tvmpol", row[4], rhu(tv["matched_polarity"], 1)
+        )
+        assert_eq(
+            errors,
+            f"{tag} T8d {needle} trim",
+            row[5],
+            f"{rhu(tr['uncond_pck020'], 1)}/{rhu(tr['matched_pck020'], 1)} @{rhu(tr_top['recall_pct'], 0)} (7u: {rhu(tr['untouched_7vid_pooled_pck020'], 1)})",
+        )
+        assert_eq(
+            errors,
+            f"{tag} T8d {needle} trimpol",
+            row[6],
+            rhu(tr["matched_polarity"], 1),
+        )
+
+    # 8e. Supervised Top-Down HRNet-W32 & Raw-RGB FastPose baselines
+    td_t8 = find_row(t8, "TD HRNet-W32")
+    td_all = hr_b["topdown_hrnet_w32_tvm5k"]
+    assert_eq(
+        errors,
+        f"{tag} T8e TD-HRN32 mars",
+        td_t8[2],
+        f"{rhu(td_all['mars_400']['pck020'], 1)} (100%)",
+    )
+    assert_eq(
+        errors,
+        f"{tag} T8e TD-HRN32 tvm",
+        td_t8[3],
+        f"{rhu(td_all['tvm5k_13labs']['pck020'], 1)} (100%)",
+    )
+    assert_eq(
+        errors,
+        f"{tag} T8e TD-HRN32 tvmpol",
+        td_t8[4],
+        rhu(td_all["tvm5k_13labs"]["polarity"], 1),
+    )
+    assert_eq(
+        errors,
+        f"{tag} T8e TD-HRN32 trim",
+        td_t8[5],
+        f"{rhu(td_all['trimouse_3mice']['pck020'], 1)} (100%; 7u: {rhu(td_all['trimouse_3mice']['untouched_7vid_pooled_pck020'], 1)})",
+    )
+    assert_eq(
+        errors,
+        f"{tag} T8e TD-HRN32 trimpol",
+        td_t8[6],
+        rhu(td_all["trimouse_3mice"]["polarity"], 1),
+    )
+
+    for needle, src_dict, key in [
+        ("FastPose-TVM5K R18 (Raw)", j4["external_baselines"], "supermouse_tvm5k_r18"),
+        ("FastPose-TVM5K HRN18s (Raw)", hr_b, "fastpose_tvm5k_hrnet18s"),
+        (
+            "FastPose-TVM5K + N=10 (no rep.)",
+            j4["external_baselines"],
+            "fastpose_tvm5k_mars_n10",
+        ),
+        (
+            "FastPose-TVM5K + N=50 (no rep.)",
+            j4["external_baselines"],
+            "fastpose_tvm5k_mars_n50",
+        ),
+        ("FastPose-v2.4 27kp N=10", hr_b, "fastpose_tvm5k_mars_n10_replay"),
+        ("FastPose-v2.4 27kp N=50", hr_b, "fastpose_tvm5k_mars_n50_replay"),
+        ("ImageNet-R18 MARS N=200", j4["external_baselines"], "imagenet_r18_mars_n200"),
+    ]:
+        row = find_row(t8, needle)
+        d = src_dict[key]
+        m, tv, tr = d["mars_400"], d["tvm5k_13labs"], d["trimouse_3mice"]
+        assert_eq(
+            errors,
+            f"{tag} T8e {key} mars",
             row[2],
             f"{rhu(m['uncond_pck020'], 1)}/{rhu(m['matched_pck020'], 1)} @{rhu(m['recall_pct'], 0)}",
         )
         assert_eq(
             errors,
-            f"{tag} T8d {key} tvm",
+            f"{tag} T8e {key} tvm",
             row[3],
             f"{rhu(tv['uncond_pck020'], 1)}/{rhu(tv['matched_pck020'], 1)} @{rhu(tv['recall_pct'], 0)}",
         )
         assert_eq(
-            errors, f"{tag} T8d {key} tvmpol", row[4], rhu(tv["matched_polarity"], 1)
+            errors, f"{tag} T8e {key} tvmpol", row[4], rhu(tv["matched_polarity"], 1)
         )
-        exp_tr = f"{rhu(tr['uncond_pck020'], 1)}/{rhu(tr['matched_pck020'], 1)} @{rhu(tr['recall_pct'], 0)} (7unt: {rhu(tr['untouched_7vid_pooled_pck020'], 1)})"
-        assert_eq(errors, f"{tag} T8d {key} trim", row[5], exp_tr)
         assert_eq(
-            errors, f"{tag} T8d {key} trimpol", row[6], rhu(tr["matched_polarity"], 1)
+            errors,
+            f"{tag} T8e {key} trim",
+            row[5],
+            f"{rhu(tr['uncond_pck020'], 1)}/{rhu(tr['matched_pck020'], 1)} @{rhu(tr['recall_pct'], 0)} (7u: {rhu(tr['untouched_7vid_pooled_pck020'], 1)})",
+        )
+        assert_eq(
+            errors, f"{tag} T8e {key} trimpol", row[6], rhu(tr["matched_polarity"], 1)
         )
 
     # ------------------------------------------------------------------
@@ -874,6 +1094,50 @@ def verify_tables_for_edition(
             rhu(d["trimouse_3mice"]["uncond_pck020"], 1),
         )
 
+    fp_nr = find_row(t9, "FastPose-TVM5K (20m/100m)")
+    nr10 = j4["external_baselines"]["fastpose_tvm5k_mars_n10"]
+    nr50 = j4["external_baselines"]["fastpose_tvm5k_mars_n50"]
+    assert_eq(
+        errors,
+        f"{tag} T9 fp_nr mars",
+        fp_nr[1],
+        f"{rhu(nr10['mars_400']['uncond_pck020'], 1)}/{rhu(nr50['mars_400']['uncond_pck020'], 1)}",
+    )
+    assert_eq(
+        errors,
+        f"{tag} T9 fp_nr tvm",
+        fp_nr[2],
+        f"{rhu(nr10['tvm5k_13labs']['uncond_pck020'], 1)}/{rhu(nr50['tvm5k_13labs']['uncond_pck020'], 1)}",
+    )
+    assert_eq(
+        errors,
+        f"{tag} T9 fp_nr trim",
+        fp_nr[3],
+        f"{rhu(nr10['trimouse_3mice']['uncond_pck020'], 1)}/{rhu(nr50['trimouse_3mice']['uncond_pck020'], 1)}",
+    )
+
+    fp_rep = find_row(t9, "FastPose-v2.4 27kp (20m/100m)")
+    r10 = hr_b["fastpose_tvm5k_mars_n10_replay"]
+    r50 = hr_b["fastpose_tvm5k_mars_n50_replay"]
+    assert_eq(
+        errors,
+        f"{tag} T9 fp_rep mars",
+        fp_rep[1],
+        f"{rhu(r10['mars_400']['uncond_pck020'], 1)}/{rhu(r50['mars_400']['uncond_pck020'], 1)}",
+    )
+    assert_eq(
+        errors,
+        f"{tag} T9 fp_rep tvm",
+        fp_rep[2],
+        f"{rhu(r10['tvm5k_13labs']['uncond_pck020'], 1)}/{rhu(r50['tvm5k_13labs']['uncond_pck020'], 1)}",
+    )
+    assert_eq(
+        errors,
+        f"{tag} T9 fp_rep trim",
+        fp_rep[3],
+        f"{rhu(r10['trimouse_3mice']['uncond_pck020'], 1)}/{rhu(r50['trimouse_3mice']['uncond_pck020'], 1)}",
+    )
+
     # ------------------------------------------------------------------
     # Table 10: tab:sturman_oft
     # ------------------------------------------------------------------
@@ -938,6 +1202,36 @@ def verify_tables_for_edition(
     sim_temp_row = find_row(t10, "Sim v3 Sil+Parts + Temp.")
     assert_contains(errors, f"{tag} T10 sim_v3_temp win_dir", sim_temp_row[8], "1/8")
 
+    # 10c. DLC-Free detection & 5-frame strided (+/-12f) MorphNet temporal kinematics
+    st_df = j5["parts"]["sturman_dlcfree_temporal"]["lovo_table"]
+    for needle, key in [
+        ("DLC-Free Static Cutie Parts (0 DLC)", "dlcfree_static_cutie_0dlc"),
+        ("DLC-Free Temp. Sil. (5-fr +/- 12f, 0 DLC)", "dlcfree_temp_sil_0dlc"),
+        ("DLC-Free Temp. Sil+Parts (MorphNet, 0 DLC)", "dlcfree_temp_parts_0dlc"),
+        ("DLC-Free Static Cutie + Temp. DLC", "dlcfree_static_cutie_plus_temp_dlc"),
+        ("DLC-Free Temp. Sil. + Temp. DLC", "dlcfree_temp_sil_plus_temp_dlc"),
+        ("DLC-Free Temp. Sil+Parts (MorphNet)+DLC", "dlcfree_temp_parts_plus_temp_dlc"),
+    ]:
+        row = find_row(t10, needle)
+        d = st_df[key]
+        assert_eq(
+            errors, f"{tag} T10c {key} pooled", row[1], rhu(d["pooled_macro_f1"], 1)
+        )
+        assert_eq(
+            errors,
+            f"{tag} T10c {key} 8v",
+            row[2],
+            f"{rhu(d['vid8_mean_f1'], 1)} +/- {rhu(d['vid8_sd_f1'], 1)}",
+        )
+        assert_eq(
+            errors, f"{tag} T10c {key} 6unt", row[3], rhu(d["untouched6_mean_f1"], 1)
+        )
+        pc = d["per_class_f1"]
+        assert_eq(errors, f"{tag} T10c {key} groom", row[4], rhu(pc["Grooming"], 1))
+        assert_eq(errors, f"{tag} T10c {key} unsup", row[5], rhu(pc["Unsupported"], 1))
+        assert_eq(errors, f"{tag} T10c {key} supp", row[6], rhu(pc["Supported"], 1))
+        assert_eq(errors, f"{tag} T10c {key} expl", row[7], rhu(pc["Exploring"], 1))
+
     # ------------------------------------------------------------------
     # Table 11: tab:ablations
     # ------------------------------------------------------------------
@@ -981,30 +1275,51 @@ def verify_tables_for_edition(
             )
 
     cm = j4["calms21_streaming"]["modes"]
+    t11_3ep_rows = [r for r in t11 if len(r) >= 5 and "/" in r[1]]
     for needle, key in [
         ("Cold Single-Frame", "cold_single_frame"),
         ("True Streaming VOS", "true_streaming_vos_only"),
     ]:
-        row = find_row(t11, needle)
+        row = find_row(t11_3ep_rows, needle)
         d = cm[key]
         assert_eq(
             errors,
-            f"{tag} T11 {key} pck",
+            f"{tag} T11 3ep {key} pck",
             row[1],
             f"{rhu(d['all_3ep']['pck020'], 1)} / {rhu(d['untouched_2ep']['pck020'], 1)}",
         )
         assert_eq(
-            errors, f"{tag} T11 {key} all_pol", row[2], rhu(d["all_3ep"]["polarity"], 1)
+            errors,
+            f"{tag} T11 3ep {key} all_pol",
+            row[2],
+            rhu(d["all_3ep"]["polarity"], 1),
         )
         assert_eq(
             errors,
-            f"{tag} T11 {key} unt_pol",
+            f"{tag} T11 3ep {key} unt_pol",
             row[3],
             rhu(d["untouched_2ep"]["polarity"], 1),
         )
         assert_eq(
-            errors, f"{tag} T11 {key} cswp", row[4], rhu(d["curled_all"]["swap"], 1)
+            errors, f"{tag} T11 3ep {key} cswp", row[4], rhu(d["curled_all"]["swap"], 1)
         )
+
+    # 11c. Expanded 8-episode strictly untouched CalMS21 block
+    c8 = j5["parts"]["calms21_expanded"]["modes_pooled"]
+    t11_8ep_rows = [
+        r for r in t11 if len(r) >= 5 and "/" not in r[1] and "+/-" not in r[1]
+    ]
+    for needle, key, expect_wins in [
+        ("Cold Single-Frame", "cold_single_frame", False),
+        ("True Streaming VOS", "true_streaming_vos_only", True),
+    ]:
+        row = find_row(t11_8ep_rows, needle)
+        d = c8[key]
+        assert_eq(errors, f"{tag} T11 8ep {key} pck", row[1], rhu(d["pck020"], 1))
+        assert_eq(errors, f"{tag} T11 8ep {key} pol", row[2], rhu(d["polarity"], 1))
+        exp_swp = f"{rhu(d['swap'], 1)} (7/8)" if expect_wins else rhu(d["swap"], 1)
+        assert_eq(errors, f"{tag} T11 8ep {key} swp", row[3], exp_swp)
+        assert_eq(errors, f"{tag} T11 8ep {key} cswp", row[4], rhu(d["curled_swap"], 1))
 
     # ------------------------------------------------------------------
     # Hygiene & prose consistency checks
@@ -1020,6 +1335,26 @@ def verify_tables_for_edition(
         errors.append(
             f"[PROSE ROUNDING] {tag}: '$r=0.875$' should be '$r=0.876$' (0.8755 half-up, matching Table 5)"
         )
+    for stale_needle, fix_hint in [
+        ("1.27$\\times$", "stale CPU speedup (use 1.18x steady-state)"),
+        (">93\\%", "false on 8-ep CalMS21 (882/960 = 91.9%; use 91.9--93.6%)"),
+        (
+            "0.0008\\%",
+            "stale single-seed MorphNet folding ceiling (use <=0.0015% 3-seed)",
+        ),
+        (
+            "anterior--posterior swaps",
+            "swap metric is left/right (L/R) ear+hip swap, not AP",
+        ),
+        (
+            "Table~\\ref{tab:dtv4_multilab}d): raw-RGB",
+            "supervised block moved to Table 8e",
+        ),
+    ]:
+        if stale_needle in tex:
+            errors.append(
+                f"[STALE PROSE] {tag}: contains {stale_needle!r} ({fix_hint})"
+            )
 
     return errors
 
@@ -1028,7 +1363,7 @@ def check_hygiene() -> list[str]:
     errors: list[str] = []
     forbidden = [
         ("file:///Users/", "machine-local file:// link"),
-        ("/Users/chenyang", "machine-local absolute path"),
+        ("/Users/", "machine-local absolute path"),
         ("run_9of10_peer_review", "internal peer-review script name"),
         ("remediation_v2_results", "internal peer-review JSON name"),
     ]
@@ -1055,13 +1390,14 @@ def main() -> int:
     j2 = json.loads((PAPER_DIR / "caltech_mars_cutie_v2_results.json").read_text())
     j3 = json.loads((PAPER_DIR / "digital_twin_v4_benchmark_results.json").read_text())
     j4 = json.loads((PAPER_DIR / "parts_before_points_eval_suite.json").read_text())
+    j5 = json.loads((PAPER_DIR / "parts_before_points_residual_suite.json").read_text())
 
     all_errors: list[str] = []
     for tex_path in [
         PAPER_DIR / "parts_before_points.tex",
         PAPER_DIR / "arxiv" / "main.tex",
     ]:
-        all_errors.extend(verify_tables_for_edition(tex_path, j1, j2, j3, j4))
+        all_errors.extend(verify_tables_for_edition(tex_path, j1, j2, j3, j4, j5))
     all_errors.extend(check_hygiene())
 
     j_tex = (PAPER_DIR / "parts_before_points.tex").read_text()

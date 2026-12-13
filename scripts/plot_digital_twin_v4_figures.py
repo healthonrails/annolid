@@ -199,9 +199,10 @@ def plot_fig6(
     mars_data: Mapping[str, Any],
     suite: Mapping[str, Any],
     dtv4: Mapping[str, Any],
+    residual: Mapping[str, Any],
 ) -> None:
-    """Print-scale Figure 6 (>= 6.0 pt printed) with uniform cluster CIs and clear Panel D legend."""
-    fig = plt.figure(figsize=(7.6, 6.25), dpi=300)
+    """Print-scale Figure 6 (>= 6.0 pt printed) with uniform cluster CIs, HRNet-W32, & clear Panel D."""
+    fig = plt.figure(figsize=(7.6, 6.40), dpi=300)
     gs = gridspec.GridSpec(
         2,
         2,
@@ -305,6 +306,7 @@ def plot_fig6(
         ]
     )
 
+    hr_td = residual["parts"]["hrnet_baselines"]["topdown_hrnet_w32_tvm5k"]["mars_400"]
     mask_rows: list[tuple[str, float, float, float, str]] = [
         (
             "Cutie-Pose v1 (0L)",
@@ -315,6 +317,13 @@ def plot_fig6(
                 by_name["Cutie-Pose v1 (582KB, Sim v3)"]["pck020_all_ci"][1] * 100.0,
             ),
             C_VERM,
+        ),
+        (
+            "TD HRNet-W32 (3.95K)",
+            float(hr_td["pck020"]),
+            float(hr_td["pck020_ci95_cluster"][0]),
+            float(hr_td["pck020_ci95_cluster"][1]),
+            "#64748B",
         ),
         (
             "Cutie-BPS v1 (0L)",
@@ -415,7 +424,7 @@ def plot_fig6(
         va="top",
     )
     oracle = by_name["Weak-KP->Part->Pose Oracle"]["pck020_all"] * 100.0
-    ax_a.axvline(oracle, color=C_SLATE, ls="--", lw=1.0, zorder=2)
+    ax_a.axvline(oracle, color=C_SLATE, ls="--", lw=0.95, zorder=1)
     ax_a.text(
         oracle - 1.5,
         0.15,
@@ -425,7 +434,8 @@ def plot_fig6(
         fontsize=7.2,
         fontweight="bold",
         color=C_SLATE,
-        bbox=dict(boxstyle="round,pad=0.14", fc="white", ec="#CBD5E1", alpha=0.9),
+        bbox=dict(boxstyle="round,pad=0.14", fc="white", ec="#CBD5E1", alpha=1.0),
+        zorder=6,
     )
     for y, v, he in zip(y_pos, vals, hi_err):
         ax_a.text(
@@ -437,14 +447,14 @@ def plot_fig6(
             fontsize=7.2,
             fontweight="bold" if v >= 76.0 else "normal",
             color=C_SLATE,
-            bbox=dict(boxstyle="square,pad=0.05", fc="white", ec="none", alpha=0.88),
+            bbox=dict(boxstyle="square,pad=0.06", fc="white", ec="none", alpha=1.0),
             zorder=5,
         )
 
     ax_a.set_yticks(y_pos)
     ax_a.set_yticklabels([r[0] for r in all_rows], fontsize=7.3)
     ax_a.invert_yaxis()
-    ax_a.set_xlim(0, 105)
+    ax_a.set_xlim(0, 112)
     ax_a.set_xlabel("Uncond. PCK@0.20L (%) [Cluster 95% CI]", fontsize=7.8)
     ax_a.xaxis.grid(True, ls="--", alpha=0.35, zorder=0)
     ax_a.spines["top"].set_visible(False)
@@ -457,12 +467,12 @@ def plot_fig6(
     ax_b = fig.add_subplot(gs[0, 1])
     b_entries = [
         (
-            "FastP.\n3.95K",
+            "FP\n3.95K",
             ext["supermouse_tvm5k_r18"]["mars_400"]["by_strain"]["black_c57"],
             ext["supermouse_tvm5k_r18"]["mars_400"]["by_strain"]["white_balbc"],
         ),
         (
-            "Cutie\nPose",
+            "Pose\nv1",
             by_name["Cutie-Pose v1 (582KB, Sim v3)"]["per_strain"]["black_c57"][
                 "pck020_all"
             ]
@@ -471,6 +481,11 @@ def plot_fig6(
                 "pck020_all"
             ]
             * 100.0,
+        ),
+        (
+            "HRN\nW32",
+            float(hr_td["by_strain"]["black_c57"]),
+            float(hr_td["by_strain"]["white_balbc"]),
         ),
         (
             "BPS1\nSim3",
@@ -484,7 +499,7 @@ def plot_fig6(
             * 100.0,
         ),
         (
-            "BPS2\nSim3",
+            "v2\nSim3",
             by_name["Cutie-BodyPartSeg v2 (Sim v3, 1x)"]["per_strain"]["black_c57"][
                 "pck020_all"
             ]
@@ -495,7 +510,7 @@ def plot_fig6(
             * 100.0,
         ),
         (
-            "v2+0L\nSim3",
+            "+0L\nSim3",
             by_name["Cutie-BPS v2 + 0-Label MARS Distill (1x)"]["per_strain"][
                 "black_c57"
             ]["pck020_all"]
@@ -506,7 +521,7 @@ def plot_fig6(
             * 100.0,
         ),
         (
-            "DT-v4\n+0L",
+            "DT4\n+0L",
             e1b_s42["dt_v4_full_distill0"]["mars_400"]["by_strain"]["black_c57"],
             e1b_s42["dt_v4_full_distill0"]["mars_400"]["by_strain"]["white_balbc"],
         ),
@@ -552,18 +567,18 @@ def plot_fig6(
             ha="center",
             va="bottom",
             fontsize=7.2,
-            fontweight="bold" if i in (0, 3, 5) else "normal",
-            color=C_VERM if i == 0 else C_BLUE,
+            fontweight="bold" if i in (0, 2, 5, 6) else "normal",
+            color=C_VERM if i in (0, 2) else C_BLUE,
         )
     ax_b.set_xticks(xb)
-    ax_b.set_xticklabels([e[0] for e in b_entries], fontsize=7.0)
-    ax_b.set_ylim(0, 112)
+    ax_b.set_xticklabels([e[0] for e in b_entries], fontsize=7.25)
+    ax_b.set_ylim(0, 114)
     ax_b.set_ylabel("Uncond. PCK@0.20L (%)", fontsize=7.8)
     ax_b.yaxis.grid(True, ls="--", alpha=0.35, zorder=0)
     ax_b.spines["top"].set_visible(False)
     ax_b.spines["right"].set_visible(False)
     ax_b.legend(
-        loc="upper left", ncol=2, fontsize=7.1, columnspacing=0.6, handlelength=1.0
+        loc="upper left", ncol=2, fontsize=7.25, columnspacing=0.6, handlelength=1.0
     )
     ax_b.set_title("B. White Coat Recovery (1x)", loc="left", pad=5, fontsize=8.2)
 
@@ -693,7 +708,7 @@ def plot_fig6(
     # Fair Backbone paired bars: MARS, TVM5K (if present), TriMouse
     has_tvm = "tvm5k_13labs_pck020" in fb["cutie_base_mega_orig_retrained"]
     if has_tvm:
-        xf = np.array([3.95, 4.85, 5.75])
+        xf = np.array([4.15, 5.30, 6.45])
         fb_lbls = ["MARS", "TVM", "TriM"]
         orig_m = [
             fb["cutie_base_mega_orig_retrained"]["mars_400_pck020"]["mean"],
@@ -715,7 +730,7 @@ def plot_fig6(
             fb["cutie_sam3_bodyparts_retrained"]["tvm5k_13labs_pck020"]["sd"],
             fb["cutie_sam3_bodyparts_retrained"]["trimouse_pck020"]["sd"],
         ]
-        bw_f = 0.34
+        bw_f = 0.42
     else:
         xf = np.array([4.05, 5.05])
         fb_lbls = ["MARS\nPCK", "TriM\nPCK"]
@@ -747,7 +762,7 @@ def plot_fig6(
         edgecolor=C_SLATE,
         linewidth=0.5,
         error_kw={"elinewidth": 0.75, "ecolor": C_SLATE},
-        label="Orig 35M (134MB)",
+        label="Orig 35M",
         zorder=3,
     )
     ax_d.bar(
@@ -760,61 +775,63 @@ def plot_fig6(
         edgecolor=C_SLATE,
         linewidth=0.5,
         error_kw={"elinewidth": 0.75, "ecolor": C_SLATE},
-        label="Comp 15.8M (30MB)",
+        label="Comp 15.8M",
         zorder=3,
     )
     for i in range(len(xf)):
-        dy_l = 3.2 if i == 0 else 1.5
-        dx_l = -0.08 if i == 0 else -0.04
-        dx_r = 0.08 if i == 0 else 0.04
+        dy_l = 4.2 if i == 0 else 1.8
+        dx_l = -0.09 if i == 0 else -0.07
+        dx_r = 0.09 if i == 0 else 0.07
         ax_d.text(
             xf[i] - bw_f / 2 + dx_l,
             orig_m[i] + orig_s[i] + dy_l,
             rhu(orig_m[i], 0),
             ha="center",
             va="bottom",
-            fontsize=7.0,
+            fontsize=7.25,
             color=C_SLATE,
         )
         ax_d.text(
             xf[i] + bw_f / 2 + dx_r,
-            comp_m[i] + comp_s[i] + 1.5,
+            comp_m[i] + comp_s[i] + 1.8,
             rhu(comp_m[i], 0),
             ha="center",
             va="bottom",
-            fontsize=7.0,
+            fontsize=7.25,
             fontweight="bold",
             color=C_DARK_PURP,
         )
 
     ax_d.text(
         1.32,
-        73.0,
+        75.0,
         "3D-OOD\n(mIoU×100)",
         ha="center",
-        fontsize=7.2,
+        fontsize=7.25,
         fontweight="bold",
         color=C_TEAL,
     )
     ax_d.text(
         float(np.mean(xf)),
-        73.0,
+        75.0,
         "Fair Backbone\n(3-Seed PCK)",
         ha="center",
-        fontsize=7.2,
+        fontsize=7.25,
         fontweight="bold",
         color=C_DARK_PURP,
     )
     ax_d.set_xticks(list(xd) + list(xf))
-    ax_d.set_xticklabels(["v1", "v2\nD4", "0L\nD4", "DT4\n1x"] + fb_lbls, fontsize=7.1)
-    ax_d.set_ylim(0, 108)
+    ax_d.set_xticklabels(["v1", "v2\nD4", "0L\nD4", "DT4\n1x"] + fb_lbls, fontsize=7.25)
+    ax_d.set_xlim(-0.55, float(xf[-1]) + 0.65)
+    ax_d.set_ylim(0, 118)
+    ax_d.set_yticks([0, 20, 40, 60, 80, 100])
     ax_d.set_ylabel("mIoU×100 | PCK@0.20L (%)", fontsize=7.8)
     ax_d.yaxis.grid(True, ls="--", alpha=0.35, zorder=0)
     ax_d.spines["top"].set_visible(False)
     ax_d.spines["right"].set_visible(False)
-    # Legend cleanly at top — ZERO overlap with any bar or divider!
+    # Compact legend cleanly at upper right — ZERO overlap with y-tick 100 or right edge!
     ax_d.legend(
-        loc="upper center", ncol=2, fontsize=6.8, columnspacing=0.5, handlelength=0.9
+        loc="upper right", ncol=2, fontsize=7.15, columnspacing=0.45, handlelength=0.85
     )
     ax_d.set_title("D. 3D-OOD & Fair Backbone Audit", loc="left", pad=5, fontsize=8.4)
 
@@ -826,7 +843,11 @@ def plot_fig6(
 # =============================================================================
 
 
-def plot_fig7(dtv4: Mapping[str, Any], suite: Mapping[str, Any]) -> None:
+def plot_fig7(
+    dtv4: Mapping[str, Any],
+    suite: Mapping[str, Any],
+    residual: Mapping[str, Any],
+) -> None:
     """Print-scale Figure 7 (>= 6.0 pt printed) with clean Panel D spacing & Raw-RGB separation."""
     fig = plt.figure(figsize=(7.6, 6.65), dpi=300)
     gs = gridspec.GridSpec(
@@ -968,7 +989,7 @@ def plot_fig7(dtv4: Mapping[str, Any], suite: Mapping[str, Any]) -> None:
                         rhu(mv, 1),
                         ha="center",
                         va="bottom",
-                        fontsize=7.1,
+                        fontsize=7.25,
                         fontweight="bold" if mi == 4 else "normal",
                         color=C_SLATE,
                     )
@@ -999,7 +1020,7 @@ def plot_fig7(dtv4: Mapping[str, Any], suite: Mapping[str, Any]) -> None:
     ax_b.spines["top"].set_visible(False)
     ax_b.spines["right"].set_visible(False)
     ax_b.legend(
-        loc="upper right", ncol=2, fontsize=7.0, columnspacing=0.5, handlelength=0.9
+        loc="upper right", ncol=2, fontsize=7.25, columnspacing=0.5, handlelength=0.9
     )
     ax_b.set_title("B. 3-Seed Ladder & E1b (ddof=1)", loc="left", pad=5, fontsize=8.3)
 
@@ -1042,11 +1063,11 @@ def plot_fig7(dtv4: Mapping[str, Any], suite: Mapping[str, Any]) -> None:
     )
     im = ax_c.imshow(mat, aspect="auto", cmap="YlGnBu", vmin=0.0, vmax=85.0)
     ax_c.set_xticks(np.arange(len(hm_models)))
-    ax_c.set_xticklabels([m[0] for m in hm_models], fontsize=7.1)
+    ax_c.set_xticklabels([m[0] for m in hm_models], fontsize=7.25)
     ax_c.set_yticks(np.arange(len(labs_sorted)))
     ax_c.set_yticklabels(
         [f"{short_lab.get(k, k)} ({int(base_grp[k]['n'])})" for k in labs_sorted],
-        fontsize=7.2,
+        fontsize=7.25,
     )
     row_max = mat.max(axis=1)
     for li in range(mat.shape[0]):
@@ -1059,7 +1080,7 @@ def plot_fig7(dtv4: Mapping[str, Any], suite: Mapping[str, Any]) -> None:
                 rhu(v, 0) if v >= 10.0 else rhu(v, 1),
                 ha="center",
                 va="center",
-                fontsize=7.1,
+                fontsize=7.25,
                 fontweight="bold" if is_best else "normal",
                 color="white" if v >= 48.0 else C_SLATE,
             )
@@ -1070,19 +1091,20 @@ def plot_fig7(dtv4: Mapping[str, Any], suite: Mapping[str, Any]) -> None:
         "C. 13-Lab Transfer (TVM5K; Bold=Max)", loc="left", pad=5, fontsize=8.4
     )
 
-    # ── PANEL D: Dual-Architecture Transfer, Calibrated Pool & Raw-RGB Reference Line ──
+    # ── PANEL D: 3-Seed Dual-Arch, Pure-Syn MorphNet, Target-Z Pool & Raw OOD Ref ──
     ax_d = fig.add_subplot(gs[1, 1])
-    ch = suite["morphnet_and_hybrid"]["calibrated_hybrid"]["benchmarks"]
+    m3 = residual["parts"]["morphnet_3seed_target_calib"]
+    mp_ps = m3["morphnet_3seed_tiers"]["morphnet_v3_dt_v4_core_puresyn"]
+    pool3 = m3["pooling_3seed_target_calib"]
     ext = suite["external_baselines"]["supermouse_tvm5k_r18"]
     d_benches = [
         ("MARS 400\n(4 Reg.)", "mars_400"),
         ("TVM5K\n(13 Labs)", "tvm5k_13labs"),
         ("TriMouse\n(3M Id.)", "trimouse_3mice"),
     ]
-    # Use 3-seed means for Cutie-v2 (consistent with Panel B!) and mark calibrated pool (s42) explicitly
     d_series = [
         (
-            "Sim3+0L (3S)",
+            "Sim3+0L",
             [
                 float(e1b_t["sim_v3_distill0"][bk]["pck020"]["mean"])
                 for _, bk in d_benches
@@ -1090,7 +1112,7 @@ def plot_fig7(dtv4: Mapping[str, Any], suite: Mapping[str, Any]) -> None:
             C_GRAY,
         ),
         (
-            "DT4+0L (3S)",
+            "DT4+0L",
             [
                 float(e1b_t["dt_v4_full_distill0"][bk]["pck020"]["mean"])
                 for _, bk in d_benches
@@ -1098,19 +1120,34 @@ def plot_fig7(dtv4: Mapping[str, Any], suite: Mapping[str, Any]) -> None:
             C_TEAL,
         ),
         (
-            "Morph (Atlas)",
-            [float(e3["morphnet_v3_atlas_0shot"][bk]["pck020"]) for _, bk in d_benches],
-            C_ORANGE,
-        ),
-        (
-            "Morph (DT-v4)",
-            [float(e3["morphnet_v3_dt_v4_0shot"][bk]["pck020"]) for _, bk in d_benches],
+            "Morph PureSyn",
+            [
+                float(mp_ps["mars_400_roi64_pck020"]["mean"]),
+                float(mp_ps["tvm5k_pck020"]["mean"]),
+                float(mp_ps["trimouse_pck020"]["mean"]),
+            ],
             C_DARK_PURP,
         ),
         (
-            "Cal. Pool (s42)",
+            "SynZ Pool",
             [
-                float(ch[bk]["modes"]["cal_polarity_gated_log_pool"]["pck020"])
+                float(
+                    pool3[bk]["modes_3seed_ddof1"]["synval_z_log_pool"]["pck020"][
+                        "mean"
+                    ]
+                )
+                for _, bk in d_benches
+            ],
+            C_ORANGE,
+        ),
+        (
+            "TargetZ Pool",
+            [
+                float(
+                    pool3[bk]["modes_3seed_ddof1"]["target_z_log_pool"]["pck020"][
+                        "mean"
+                    ]
+                )
                 for _, bk in d_benches
             ],
             C_BLUE,
@@ -1130,28 +1167,29 @@ def plot_fig7(dtv4: Mapping[str, Any], suite: Mapping[str, Any]) -> None:
             label=slbl,
             zorder=3,
         )
-        # Stagger vertical offsets cleanly so ZERO bar labels touch across all 3 clusters!
         for bi, (rect, v) in enumerate(zip(bars_d, vals)):
+            # Uniform above-bar labels with subtle vertical stagger so ZERO labels collide
             if bi == 0:
-                y_bump = [1.5, 6.2, 1.4, -8.5, 4.8][si]
+                y_bump = [1.5, 9.5, 1.5, 9.5, 1.5][si]
             elif bi == 1:
-                y_bump = [1.5, 1.5, 4.2, 6.5, 1.5][si]
+                y_bump = [1.5, 1.5, 9.0, 5.2, 1.5][si]
             else:
-                y_bump = [1.5, 1.5, 1.5, -9.5, 2.5][si]
-            txt_col = "white" if y_bump < 0 else C_SLATE
+                y_bump = [1.5, 1.5, 9.2, 1.2, 1.5][si]
             ax_d.text(
                 rect.get_x() + rect.get_width() * 0.50,
                 v + y_bump,
                 rhu(v, 0),
                 ha="center",
                 va="bottom",
-                fontsize=7.0,
-                fontweight="bold" if si in (1, 3, 4) else "normal",
-                color=txt_col,
+                fontsize=7.2,
+                fontweight="bold" if si in (1, 2, 4) else "normal",
+                color=C_SLATE,
+                bbox=dict(
+                    boxstyle="square,pad=0.03", fc="white", ec="none", alpha=0.85
+                ),
                 zorder=6,
             )
 
-    # Draw cluster-spanning dashed horizontal reference line for Raw-RGB FastPose-TVM5K (OOD only: MARS & TriM)
     sm_mars = float(ext["mars_400"]["uncond_pck020"])
     sm_mars_m = float(ext["mars_400"]["matched_pck020"])
     sm_tri = float(ext["trimouse_3mice"]["uncond_pck020"])
@@ -1164,48 +1202,48 @@ def plot_fig7(dtv4: Mapping[str, Any], suite: Mapping[str, Any]) -> None:
         colors=C_VERM,
         linestyles="--",
         linewidth=1.55,
-        label="FastPose OOD (Raw)",
+        label="FastPose Raw",
         zorder=7,
     )
     ax_d.text(
-        xd[0],
-        sm_mars - 3.2,
-        f"Raw OOD: {rhu(sm_mars, 1)}%\n({rhu(sm_mars_m, 1)}% matched)",
+        xd[0] + 0.02,
+        sm_mars - 3.0,
+        f"Raw: {rhu(sm_mars, 1)}%\n({rhu(sm_mars_m, 1)}% m.)",
         ha="center",
         va="top",
-        fontsize=6.9,
+        fontsize=7.15,
         fontweight="bold",
         color=C_VERM,
-        bbox=dict(boxstyle="round,pad=0.12", fc="white", ec=C_VERM, alpha=0.92),
+        bbox=dict(boxstyle="round,pad=0.10", fc="white", ec=C_VERM, alpha=0.95),
         zorder=8,
     )
     ax_d.text(
-        xd[2] - 0.14,
-        sm_tri + 5.5,
-        f"Raw OOD: {rhu(sm_tri, 1)}%\n({rhu(sm_tri_m, 1)}% matched)",
+        xd[2] - 0.04,
+        sm_tri + 16.5,
+        f"Raw: {rhu(sm_tri, 1)}%\n({rhu(sm_tri_m, 1)}% m.)",
         ha="center",
         va="bottom",
-        fontsize=6.9,
+        fontsize=7.15,
         fontweight="bold",
         color=C_VERM,
-        bbox=dict(boxstyle="round,pad=0.12", fc="white", ec=C_VERM, alpha=0.92),
+        bbox=dict(boxstyle="round,pad=0.10", fc="white", ec=C_VERM, alpha=0.95),
         zorder=8,
     )
 
     ax_d.set_xticks(xd)
     ax_d.set_xticklabels([b[0] for b in d_benches], fontsize=7.4)
-    ax_d.set_xlim(-0.55, 2.62)
+    ax_d.set_xlim(-0.56, 2.58)
     ax_d.set_ylabel("Uncond. PCK@0.20L (%) [Masked]", fontsize=7.8)
-    ax_d.set_ylim(0, 134)
+    ax_d.set_ylim(0, 152)
     ax_d.set_yticks([0, 20, 40, 60, 80, 100])
     ax_d.yaxis.grid(True, ls="--", alpha=0.35, zorder=0)
     ax_d.spines["top"].set_visible(False)
     ax_d.spines["right"].set_visible(False)
     ax_d.legend(
-        loc="upper left", ncol=2, fontsize=6.9, columnspacing=0.5, handlelength=1.0
+        loc="upper left", ncol=2, fontsize=7.15, columnspacing=0.45, handlelength=0.95
     )
     ax_d.set_title(
-        "D. Dual-Arch, Log-Pool & Raw OOD Ref.", loc="left", pad=5, fontsize=8.4
+        "D. 3-Seed Dual-Arch & Target-Z Pool", loc="left", pad=5, fontsize=8.4
     )
 
     _save_fig(fig, "fig7_digital_twin_v4_multilab")
@@ -1216,9 +1254,13 @@ def plot_fig7(dtv4: Mapping[str, Any], suite: Mapping[str, Any]) -> None:
 # =============================================================================
 
 
-def plot_fig8(dtv4: Mapping[str, Any], suite: Mapping[str, Any]) -> None:
-    """Print-scale Figure 8 (>= 6.0 pt printed) fixing Panel A zorder, Panel C arrow, & Panel D honesty."""
-    fig = plt.figure(figsize=(7.6, 6.45), dpi=300)
+def plot_fig8(
+    dtv4: Mapping[str, Any],
+    suite: Mapping[str, Any],
+    residual: Mapping[str, Any],
+) -> None:
+    """Print-scale Figure 8 (>= 6.0 pt printed) with Replay FT, DLC-Free Temporal OFT, & 8-Ep CalMS21."""
+    fig = plt.figure(figsize=(7.6, 6.60), dpi=300)
     gs = gridspec.GridSpec(
         2,
         2,
@@ -1268,8 +1310,8 @@ def plot_fig8(dtv4: Mapping[str, Any], suite: Mapping[str, Any]) -> None:
         "s-",
         color=C_ORANGE,
         lw=1.5,
-        ms=4.5,
-        label="Sim v3 + Weak-KP",
+        ms=4.3,
+        label="Sim3 Replay",
         zorder=3,
     )
     ax_a.plot(
@@ -1278,8 +1320,8 @@ def plot_fig8(dtv4: Mapping[str, Any], suite: Mapping[str, Any]) -> None:
         "D-",
         color=C_BLUE,
         lw=1.7,
-        ms=4.8,
-        label="DT-v4 + Weak-KP",
+        ms=4.6,
+        label="DT4 Replay",
         zorder=4,
     )
     # Draw Real-Only Scratch on top (zorder=6) so gray N=200 dot (76.1%) is clearly visible!
@@ -1290,8 +1332,8 @@ def plot_fig8(dtv4: Mapping[str, Any], suite: Mapping[str, Any]) -> None:
         color=C_SLATE,
         mfc=C_GRAY,
         lw=1.6,
-        ms=5.4,
-        label="Real-Only (581KB)",
+        ms=5.2,
+        label="Real (581KB)",
         zorder=6,
     )
     ax_a.axhline(
@@ -1299,11 +1341,13 @@ def plot_fig8(dtv4: Mapping[str, Any], suite: Mapping[str, Any]) -> None:
         color=C_TEAL,
         ls="-.",
         lw=1.7,
-        label=f"DT4+0L (N=0: {rhu(z_distill, 1)}%)",
+        label=f"DT4+0L ({rhu(z_distill, 1)}%)",
         zorder=5,
     )
 
-    r18_x = [3.0, 4.0]
+    # Align ALL raw-RGB models strictly by REAL MARS MICE (10f=20m, 50f=100m, 200f=400m)!
+    # x_ticks: 0->0, 1->10, 2->25, 3->50, 4->200, 5->400 real mice
+    r18_x = [3.33, 5.0]  # 50f=100m, 200f=400m
     r18_y = [
         float(ext["imagenet_r18_mars_n50"]["mars_400"]["uncond_pck020"]),
         float(ext["imagenet_r18_mars_n200"]["mars_400"]["uncond_pck020"]),
@@ -1314,23 +1358,79 @@ def plot_fig8(dtv4: Mapping[str, Any], suite: Mapping[str, Any]) -> None:
         "^:",
         color=C_DARK_PURP,
         lw=1.4,
-        ms=5.8,
-        label="ImgNet-R18 (Raw, 2N)",
+        ms=5.5,
+        label="ImgNet-R18",
+        zorder=5,
+    )
+    # Include BOTH FastPose-TVM5K (no rep., v2.3) AND FastPose-v2.4 (27kp-FT) at 20m & 100m
+    fp_nr_x = [1.67, 3.33]  # 10f=20m, 50f=100m
+    fp_nr_y = [
+        float(ext["fastpose_tvm5k_mars_n10"]["mars_400"]["uncond_pck020"]),
+        float(ext["fastpose_tvm5k_mars_n50"]["mars_400"]["uncond_pck020"]),
+    ]
+    ax_a.plot(
+        fp_nr_x,
+        fp_nr_y,
+        "P--",
+        color=C_PURPLE,
+        lw=1.3,
+        ms=5.2,
+        label="FP-v2.3 (FT)",
+        zorder=5,
+    )
+    hr_b = residual["parts"]["hrnet_baselines"]
+    fp_rep_x = [1.67, 3.33]  # 10f=20m, 50f=100m
+    fp_rep_y = [
+        float(hr_b["fastpose_tvm5k_mars_n10_replay"]["mars_400"]["uncond_pck020"]),
+        float(hr_b["fastpose_tvm5k_mars_n50_replay"]["mars_400"]["uncond_pck020"]),
+    ]
+    ax_a.plot(
+        fp_rep_x,
+        fp_rep_y,
+        "v--",
+        color=C_VERM,
+        lw=1.35,
+        ms=5.2,
+        label="FP-v2.4 (27kp)",
         zorder=5,
     )
     ax_a.text(
-        2.85,
-        r18_y[0] + 1.0,
-        rhu(r18_y[0], 1),
-        ha="right",
+        1.52,
+        fp_nr_y[0] + 3.2,
+        rhu(fp_nr_y[0], 1),
+        ha="center",
         va="bottom",
+        fontsize=7.2,
+        color=C_PURPLE,
+        fontweight="bold",
+        bbox=dict(boxstyle="square,pad=0.04", fc="white", ec="none", alpha=0.88),
+        zorder=6,
+    )
+    ax_a.text(
+        3.33,
+        fp_nr_y[1] + 2.0,
+        rhu(fp_nr_y[1], 1),
+        ha="center",
+        va="bottom",
+        fontsize=7.2,
+        color=C_PURPLE,
+        fontweight="bold",
+        bbox=dict(boxstyle="square,pad=0.04", fc="white", ec="none", alpha=0.88),
+        zorder=6,
+    )
+    ax_a.text(
+        3.50,
+        r18_y[0] - 0.5,
+        rhu(r18_y[0], 1),
+        ha="left",
+        va="center",
         fontsize=7.2,
         color=C_DARK_PURP,
         fontweight="bold",
     )
     ax_a.text(
-        4.0,
-        r18_y[1] + 1.4,
+        5.0,
+        r18_y[1] + 1.6,
         rhu(r18_y[1], 1),
         ha="center",
         va="bottom",
@@ -1342,8 +1442,8 @@ def plot_fig8(dtv4: Mapping[str, Any], suite: Mapping[str, Any]) -> None:
     ax_a.annotate(
         f"0L ({rhu(z_distill, 1)}%) beats\nReal N=200 ({rhu(y_real[-1], 1)}%)",
         xy=(x_pos[-1], y_real[-1]),
-        xytext=(1.35, 84.8),
-        fontsize=7.1,
+        xytext=(1.75, 88.0),
+        fontsize=7.2,
         fontweight="bold",
         color=C_TEAL,
         ha="center",
@@ -1352,21 +1452,21 @@ def plot_fig8(dtv4: Mapping[str, Any], suite: Mapping[str, Any]) -> None:
             color=C_TEAL,
             lw=0.95,
             shrinkB=5,
-            connectionstyle="arc3,rad=-0.12",
+            connectionstyle="arc3,rad=-0.10",
         ),
         zorder=7,
     )
-    ax_a.set_xticks(x_pos)
-    ax_a.set_xticklabels([f"N={n}" for n in ns], fontsize=7.5)
-    ax_a.set_xlim(-0.25, 4.45)
-    ax_a.set_xlabel("Real Weak-KP Instances (R18: frames)", fontsize=7.8)
+    ax_a.set_xticks([0, 1, 2, 3, 4, 5])
+    ax_a.set_xticklabels(["0", "10", "25", "50", "200", "400"], fontsize=7.4)
+    ax_a.set_xlim(-0.25, 5.35)
+    ax_a.set_xlabel("Real MARS Mice (N; 10f=20m, 200f=400m)", fontsize=7.5)
     ax_a.set_ylabel("MARS 400 PCK@0.20L (%)", fontsize=7.8)
-    ax_a.set_ylim(42, 95)
+    ax_a.set_ylim(38, 97)
     ax_a.yaxis.grid(True, ls="--", alpha=0.35)
     ax_a.spines["top"].set_visible(False)
     ax_a.spines["right"].set_visible(False)
     ax_a.legend(
-        loc="lower left", ncol=2, fontsize=6.9, handlelength=1.1, columnspacing=0.5
+        loc="lower left", ncol=2, fontsize=7.15, handlelength=1.1, columnspacing=0.45
     )
     ax_a.set_title(
         "A. Few-Shot Efficiency (MARS, s42)", loc="left", pad=5, fontsize=8.4
@@ -1431,7 +1531,7 @@ def plot_fig8(dtv4: Mapping[str, Any], suite: Mapping[str, Any]) -> None:
             yv3[-1],
             f"{rhu(yv3[-1], 1)}%",
             va="center",
-            fontsize=7.1,
+            fontsize=7.25,
             color=C_ORANGE,
         )
 
@@ -1440,38 +1540,44 @@ def plot_fig8(dtv4: Mapping[str, Any], suite: Mapping[str, Any]) -> None:
     ax_b.set_xlim(-0.2, 4.72)
     ax_b.set_xlabel("MARS Weak-KP Budget (Unseen Labs)", fontsize=7.8)
     ax_b.set_ylabel("Cross-Lab PCK@0.20L (%)", fontsize=7.8)
-    ax_b.set_ylim(0, 64)
+    ax_b.set_ylim(0, 66)
     ax_b.yaxis.grid(True, ls="--", alpha=0.35)
     ax_b.spines["top"].set_visible(False)
     ax_b.spines["right"].set_visible(False)
     ax_b.legend(
-        loc="upper left", ncol=2, fontsize=6.9, columnspacing=0.5, handlelength=1.2
+        loc="upper left", ncol=2, fontsize=7.25, columnspacing=0.45, handlelength=1.8
     )
     ax_b.set_title(
         "B. Cross-Lab Retention on Adaptation", loc="left", pad=5, fontsize=8.4
     )
 
-    # ── PANEL C: De-Confounded Sturman OFT (Zero Arrow/Text Collision + Honest Unadj. p!) ──
+    # ── PANEL C: De-Confounded & DLC-Free Temporal (±12f) Sturman OFT ──
     ax_c = fig.add_subplot(gs[1, 0])
     st = suite["sturman_oft"]["ablation_table"]
+    st_df = residual["parts"]["sturman_dlcfree_temporal"]["lovo_table"]
     st_rows = [
-        ("Silhouette-Only", "silhouette_only", C_GRAY),
-        ("Static DLC (12d)", "static_dlc_12d", C_MUTED),
-        ("Sil + Static DLC", "sil_plus_static_dlc", "#64748B"),
-        ("DT4+Sil+Static", "dt_v4_full_distill0_sil_parts_plus_static_dlc", C_SKY),
-        ("Temp. DLC (±12f)", "temporal_dlc_36d", C_ORANGE),
-        ("Sil + Temp. DLC", "sil_plus_temporal_dlc", "#CA8A04"),
-        ("DT4 Parts+Temp", "dt_v4_full_distill0_parts_only_plus_temporal_dlc", C_BLUE),
+        ("Static DLC (12d)", st["static_dlc_12d"], C_MUTED),
+        ("DLC-Free Sil (±12f)", st_df["dlcfree_temp_sil_0dlc"], "#64748B"),
+        ("DLC-Free Morph (±12f)", st_df["dlcfree_temp_parts_0dlc"], C_SKY),
+        (
+            "DT4+Sil+Static DLC",
+            st["dt_v4_full_distill0_sil_parts_plus_static_dlc"],
+            C_BLUE,
+        ),
+        ("Temp. DLC (±12f)", st["temporal_dlc_36d"], C_ORANGE),
+        ("Sil + Temp. DLC", st["sil_plus_temporal_dlc"], "#94A3B8"),
+        ("DLC-Free Sil+Temp", st_df["dlcfree_temp_sil_plus_temp_dlc"], "#CA8A04"),
+        ("DLC-Free Morph+Temp", st_df["dlcfree_temp_parts_plus_temp_dlc"], C_DARK_PURP),
         (
             "DT4 Sil+Parts+Temp",
-            "dt_v4_full_distill0_sil_parts_plus_temporal_dlc",
+            st["dt_v4_full_distill0_sil_parts_plus_temporal_dlc"],
             C_TEAL,
         ),
     ]
-    yc = [0, 1, 2, 3, 5.1, 6.1, 7.1, 8.1]
-    pooled = [float(st[k]["pooled_macro_f1"]) for _, k, _ in st_rows]
-    v8_m = [float(st[k]["vid8_mean_f1"]) for _, k, _ in st_rows]
-    v8_s = [float(st[k]["vid8_sd_f1"]) for _, k, _ in st_rows]
+    yc = [0, 1, 2, 3, 5.1, 6.05, 7.0, 7.95, 8.9]
+    pooled = [float(rec["pooled_macro_f1"]) for _, rec, _ in st_rows]
+    v8_m = [float(rec["vid8_mean_f1"]) for _, rec, _ in st_rows]
+    v8_s = [float(rec["vid8_sd_f1"]) for _, rec, _ in st_rows]
     ax_c.barh(
         yc,
         pooled,
@@ -1497,8 +1603,8 @@ def plot_fig8(dtv4: Mapping[str, Any], suite: Mapping[str, Any]) -> None:
     ax_c.text(
         2.0,
         3.85,
-        "Static Single-Frame",
-        fontsize=7.0,
+        "0-DLC / Static",
+        fontsize=7.2,
         fontweight="bold",
         color=C_MUTED,
         va="bottom",
@@ -1506,8 +1612,8 @@ def plot_fig8(dtv4: Mapping[str, Any], suite: Mapping[str, Any]) -> None:
     ax_c.text(
         2.0,
         4.25,
-        "Temporal DLC (±12f)",
-        fontsize=7.0,
+        "+ Temporal DLC (±12f)",
+        fontsize=7.2,
         fontweight="bold",
         color=C_TEAL,
         va="top",
@@ -1521,41 +1627,38 @@ def plot_fig8(dtv4: Mapping[str, Any], suite: Mapping[str, Any]) -> None:
             va="center",
             ha="left",
             fontsize=7.2,
-            fontweight="bold" if yi == yc[-1] else "normal",
+            fontweight="bold" if yi in (yc[-1], yc[-2]) else "normal",
             color=C_SLATE,
         )
-    # Place honest unadjusted callout box cleanly in top-right open space — ZERO overlap with 53.7%/56.7%!
     ax_c.text(
-        111.0,
-        1.40,
-        "vs Sil+Temp:\np=0.039 (unadj.)\nvs Temp DLC:\np=0.078 (n.s.)",
-        fontsize=6.8,
+        142.0,
+        1.55,
+        "Morph+T vs Sil+T:\np=0.055 (vs DLC .38)\nDT4+Sil+T vs Sil+T:\np=0.039* (Holm .27)",
+        fontsize=7.1,
         fontweight="bold",
         color=C_TEAL,
         ha="center",
         va="center",
-        bbox=dict(boxstyle="round,pad=0.15", fc="white", ec=C_TEAL, alpha=0.95),
+        bbox=dict(boxstyle="round,pad=0.14", fc="white", ec=C_TEAL, alpha=0.96),
         zorder=6,
     )
     ax_c.set_yticks(yc)
-    ax_c.set_yticklabels([r[0] for r in st_rows], fontsize=7.1)
+    ax_c.set_yticklabels([r[0] for r in st_rows], fontsize=7.2)
     ax_c.invert_yaxis()
-    ax_c.set_xlim(0, 142)
+    ax_c.set_xlim(0, 186)
     ax_c.set_xticks([0, 25, 50, 75, 100])
     ax_c.set_xlabel("LOVO Macro-F1 (%) [Bars: Pool; Dots: 8v±SD]", fontsize=7.4)
     ax_c.xaxis.grid(True, ls="--", alpha=0.35, zorder=0)
     ax_c.spines["top"].set_visible(False)
     ax_c.spines["right"].set_visible(False)
-    ax_c.set_title(
-        "C. Sturman OFT (Uniform fp32, ±12f)", loc="left", pad=5, fontsize=8.4
-    )
+    ax_c.set_title("C. Sturman OFT (DLC-Free & ±12f)", loc="left", pad=5, fontsize=8.4)
 
-    # ── PANEL D: Component Controls & Streaming VOS (Honest Positive & Negative Deltas!) ──
+    # ── PANEL D: Component Controls & 8-Ep Untouched Streaming VOS ──
     ax_d = fig.add_subplot(gs[1, 1])
     ablations = suite["ablations"]["tiers_3seed_ddof1"]
     ctrl = suite["e1b_3seed_clusters"]["component_controls"]
     e1_d = suite["e1b_3seed_clusters"]["e1_3seed_ddof1_converted"]
-    c_str = suite["calms21_streaming"]["modes"]
+    c8 = residual["parts"]["calms21_expanded"]["modes_pooled"]
 
     ablation_pairs = [
         (
@@ -1617,10 +1720,10 @@ def plot_fig8(dtv4: Mapping[str, Any], suite: Mapping[str, Any]) -> None:
             "Cones",
         ),
         (
-            "Stream VOS*\n(CalMS21 s42)",
-            float(c_str["cold_single_frame"]["all_3ep"]["pck020"]),
+            "8-Ep CalMS21\n(L/R Swp↓; p=.023)",
+            float(c8["cold_single_frame"]["swap"]),
             0.0,
-            float(c_str["true_streaming_vos_only"]["all_3ep"]["pck020"]),
+            float(c8["true_streaming_vos_only"]["swap"]),
             0.0,
             "Cold",
             "Strm",
@@ -1630,10 +1733,11 @@ def plot_fig8(dtv4: Mapping[str, Any], suite: Mapping[str, Any]) -> None:
     bh = 0.36
     for yi, (ttl, vb, sb, vn, sn, lb, ln) in enumerate(ablation_pairs):
         diff = vn - vb
+        is_swap_row = yi == 6
         c_new = (
-            C_VERM
-            if diff < 0
-            else (C_BLUE if yi == 6 else (C_PURPLE if yi == 5 else C_TEAL))
+            C_BLUE
+            if is_swap_row
+            else (C_VERM if diff < 0 else (C_PURPLE if yi == 5 else C_TEAL))
         )
         ax_d.barh(
             yi + bh / 2,
@@ -1665,27 +1769,26 @@ def plot_fig8(dtv4: Mapping[str, Any], suite: Mapping[str, Any]) -> None:
             f"{lb} {rhu(vb, 1)}",
             va="center",
             ha="left",
-            fontsize=7.0,
+            fontsize=7.25,
             color=C_MUTED,
         )
         sign = "+" if diff >= 0 else ""
-        extra = " (Pol83%)" if yi == 6 else ""
         ax_d.text(
             vn + sn + 2.4,
             yi - bh / 2,
-            f"{ln} {rhu(vn, 1)} ({sign}{rhu(diff, 1)}){extra}",
+            f"{ln} {rhu(vn, 1)} ({sign}{rhu(diff, 1)})",
             va="center",
             ha="left",
-            fontsize=7.0,
+            fontsize=7.25,
             fontweight="bold",
-            color=C_VERM if diff < 0 else C_SLATE,
+            color=C_BLUE if is_swap_row else (C_VERM if diff < 0 else C_SLATE),
         )
     ax_d.set_yticks(yd)
-    ax_d.set_yticklabels([a[0] for a in ablation_pairs], fontsize=7.0)
+    ax_d.set_yticklabels([a[0] for a in ablation_pairs], fontsize=7.25)
     ax_d.invert_yaxis()
-    ax_d.set_xlim(0, 130)
+    ax_d.set_xlim(0, 142)
     ax_d.set_xticks([0, 20, 40, 60, 80, 100])
-    ax_d.set_xlabel("PCK@0.20L (%) [3-Seed ± SD; *s42, †Real2Sim]", fontsize=7.2)
+    ax_d.set_xlabel("PCK@0.20L (%) / L/R Swap (%) [3S±SD; †Real2Sim]", fontsize=7.15)
     ax_d.xaxis.grid(True, ls="--", alpha=0.35, zorder=0)
     ax_d.spines["top"].set_visible(False)
     ax_d.spines["right"].set_visible(False)
@@ -1707,12 +1810,13 @@ def main() -> None:
     mars_data = _load_json("caltech_mars_cutie_v2_results.json")
     dtv4 = _load_json("digital_twin_v4_benchmark_results.json")
     suite = _load_json("parts_before_points_eval_suite.json")
+    residual = _load_json("parts_before_points_residual_suite.json")
     if "6" in args.figs:
-        plot_fig6(mars_data, suite, dtv4)
+        plot_fig6(mars_data, suite, dtv4, residual)
     if "7" in args.figs:
-        plot_fig7(dtv4, suite)
+        plot_fig7(dtv4, suite, residual)
     if "8" in args.figs:
-        plot_fig8(dtv4, suite)
+        plot_fig8(dtv4, suite, residual)
 
 
 if __name__ == "__main__":

@@ -3893,8 +3893,8 @@ def run_calms21_streaming_vos(device: str) -> Dict[str, Any]:
                     ep_tags.append(vname)
                     curled_tags.append(bool(meta.get("is_curled", False)))
 
-                    # For corrected frames, use canonical 180-deg rotated ROI re-inference
-                    # (true rotational equivariance instead of naive centroid inversion!)
+                    # For corrected frames, use 180-deg rotated ROI head re-inference
+                    # instead of naive centroid inversion.
                     if idx in corr_set:
                         pr_rot, _ = predict_cutie_body_part_probs(
                             head_dev,
