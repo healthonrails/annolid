@@ -1,41 +1,56 @@
 #!/usr/bin/env python3
-"""Reusable LaTeX manuscript auditing, contact-sheet rendering, and arXiv packaging CLI.
+"""Reusable LaTeX manuscript auditing, styling, review tracking, and arXiv packaging CLI.
 
 Distilled from Annolid's publication workflows to accelerate future research papers
-(Nature Methods 2-column & classic arXiv AutoTeX 1-column packages).
+(Nature Methods 2-column & classic arXiv AutoTeX 1-column packages) and keep
+manuscript quality deterministically regression-testable across time.
 
 Subcommands:
-  audit           Audit Abstract length/citations, BibTeX/bibitem completeness, ASCII
-                  purity, machine-local path leaks, and optional pdflatex compile checks.
-  audit-citations Parse .bib/.tex references, catch fake repo @techreports, unverified
-                  Annolid co-authors, initial-only author lists, and export search queries.
-  audit-prose-math Audit scholarly tone (no exclamation marks, no ALL-CAPS shouting,
-                  hype warnings) and mathematical hygiene (duplicate labels, undefined
-                  refs, unreferenced eq/theorem labels, and theorem-to-proof parity).
-  check-sync      Verify citation-key, bibliography-key, math/proof, and PDF metadata
-                  parity between two manuscript editions (2-column journal vs. 1-column arXiv).
-  render-sheets   Render a compiled PDF into compact multi-page PNG contact sheets for
-                  rapid visual inspection.
-  init-arxiv      Scaffold a clean arXiv submission directory from the shared arxiv.sty
-                  template (including Makefile and ARXIV_SUBMISSION.md).
-  package-arxiv   Compile main.tex + BibTeX, build a clean COPYFILE_DISABLE=1 arXiv
-                  upload .tar.gz (excluding PDFs/PNGs/aux), and run an isolated
-                  clean-room arXiv AutoTeX pdflatex-only verification build.
+  audit             Audit Abstract length/citations, BibTeX/bibitem completeness, ASCII
+                    purity, machine-local path leaks, and optional pdflatex compile checks.
+  audit-citations   Parse .bib/.tex references, catch fake repo @techreports, unverified
+                    Annolid co-authors, initial-only author lists, and export search queries.
+  audit-prose-math  Audit scholarly tone (no exclamation marks, no ALL-CAPS shouting,
+                    hype warnings) and mathematical hygiene (duplicate labels, undefined
+                    refs, unreferenced eq/theorem labels, and theorem-to-proof parity).
+  audit-title-style Audit title quality/length/hype, author line breaks, volatile \\date{\\today},
+                    unescaped %, tabular column specs, governance sections, and scratch leaks.
+  audit-figures     Audit PDF figure sizes (<=6 MB), SHA-256 sync with arxiv/figures/, and
+                    (when PyMuPDF is installed) print-scale minimum/median font sizes.
+  check-sync        Verify citation-key, bibliography-key, abstract, math/proof, and PDF
+                    metadata parity between two manuscript editions.
+  sync-arxiv        Deterministically sync body, .bib, and PDF figures from a 2-column
+                    journal .tex into a 1-column arXiv main.tex and verify edition sync.
+  snapshot          Run full manuscript gates, compare against paper_quality_history.json
+                    to catch regressions across time, and optionally record a new snapshot.
+  record-review     Append a structured multi-expert peer-review round (scores, P0/P1/P2
+                    counts, editorial decision) to paper_quality_history.json.
+  render-sheets     Render a compiled PDF into compact multi-page PNG contact sheets for
+                    rapid visual inspection.
+  init-arxiv        Scaffold a clean arXiv submission directory from the shared arxiv.sty
+                    template (including Makefile and ARXIV_SUBMISSION.md).
+  package-arxiv     Compile main.tex + BibTeX, build a clean COPYFILE_DISABLE=1 arXiv
+                    upload .tar.gz (excluding PDFs/PNGs/aux), and run an isolated
+                    clean-room arXiv AutoTeX pdflatex-only verification build.
 """
 
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
+from decimal import Decimal, ROUND_HALF_UP
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import statistics
 import subprocess
 import sys
 import tarfile
 import tempfile
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -465,7 +480,7 @@ def init_arxiv_scaffold(
         f"  {affiliation}\\\\\n"
         f"  \\href{{mailto:{clean_email}}}{{\\texttt{{{clean_email}}}}}%\n"
         "}\n"
-        "\\date{\\today}\n\n"
+        "\\date{}\n\n"
         "\\begin{document}\n\n"
         "\\maketitle\n\n"
         "\\begin{abstract}\n"
@@ -485,8 +500,14 @@ def init_arxiv_scaffold(
             encoding="utf-8",
         )
 
+    slug = target_dir.parent.name if target_dir.name == "arxiv" else target_dir.name
+    tarball_name = (
+        f"../arxiv_submission_{slug}.tar.gz"
+        if slug and slug not in (".", "/")
+        else "../arxiv_submission.tar.gz"
+    )
     makefile = (
-        "TARBALL = ../arxiv_submission.tar.gz\n\n"
+        f"TARBALL = {tarball_name}\n\n"
         ".PHONY: all pdf bundle clean\n\n"
         "all: pdf bundle\n\n"
         "pdf: main.tex arxiv.sty references.bib\n"
@@ -1211,11 +1232,1032 @@ def check_editions_sync(tex_a: Path, tex_b: Path) -> Dict[str, Any]:
     }
 
 
+def _atomic_write_text(dest: Path, text: str) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent)
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp_name, dest)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def _write_optional_json(payload: Dict[str, Any], output_path: Optional[str]) -> None:
     if output_path:
-        dest = Path(output_path)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        _atomic_write_text(Path(output_path), json.dumps(payload, indent=2) + "\n")
+
+
+# ---------------------------------------------------------------------------
+# Shared deterministic rounding & LaTeX table-verification helpers
+# ---------------------------------------------------------------------------
+
+
+def round_half_up(value: float, ndigits: int = 1) -> str:
+    """Format a float using strict ROUND_HALF_UP (avoids Python banker's rounding drift)."""
+    q = Decimal("1") if ndigits == 0 else Decimal("1." + "0" * ndigits)
+    return str(Decimal(str(value)).quantize(q, rounding=ROUND_HALF_UP))
+
+
+def round_half_up_no_lead_zero(value: float, ndigits: int = 3) -> str:
+    """Format a float with ROUND_HALF_UP and drop leading '0' for compact tables (e.g. .321)."""
+    s = round_half_up(value, ndigits)
+    return s[1:] if s.startswith("0.") else s
+
+
+def strip_tex_cell(cell: str) -> str:
+    """Strip common LaTeX formatting macros from a table cell while preserving numeric tokens."""
+    s = cell.strip()
+    for _ in range(4):
+        s = re.sub(
+            r"\\(?:textbf|emph|textit|texttt|code|mathrm|best)\{([^{}]*)\}", r"\1", s
+        )
+    s = (
+        s.replace("\\,", " ")
+        .replace("\\ ", " ")
+        .replace("\\_", "_")
+        .replace("~", " ")
+        .replace("$", "")
+    )
+    s = s.replace("\\pm", "+/-").replace("\\times", "x").replace("\\%", "%")
+    s = s.replace("{=}", "=").replace("\\approx", "~").replace("\\le", "<=")
+    s = re.sub(r"\\eqref\{[^}]+\}", "", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def extract_table_rows(tex: str, label: str) -> List[List[str]]:
+    """Extract cleaned data rows from the tabular inside the table matching ``label``."""
+    for m in re.finditer(r"\\begin\{table\*?\}.*?\\end\{table\*?\}", tex, flags=re.S):
+        block = m.group(0)
+        if f"\\label{{{label}}}" in block:
+            break
+    else:
+        raise ValueError(f"Table label {label!r} not found")
+    tm = re.search(
+        r"\\begin\{tabular\}\{[^}]+\}(.*?)\\end\{tabular\}", block, flags=re.S
+    )
+    if not tm:
+        raise ValueError(f"tabular not found in {label!r}")
+    body = tm.group(1)
+    rows: List[List[str]] = []
+    for raw_line in body.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("%"):
+            continue
+        if any(
+            line.startswith(cmd)
+            for cmd in (
+                "\\toprule",
+                "\\midrule",
+                "\\bottomrule",
+                "\\cmidrule",
+                "\\multicolumn",
+            )
+        ):
+            continue
+        if "\\\\" not in line:
+            continue
+        line = line.split("\\\\")[0].strip()
+        cells = [strip_tex_cell(c) for c in line.split("&")]
+        rows.append(cells)
+    return rows
+
+
+def find_table_row(rows: Sequence[List[str]], needle: str, col: int = 0) -> List[str]:
+    """Return the unique row whose ``col`` contains ``needle``."""
+    matches = [r for r in rows if col < len(r) and needle in r[col]]
+    if len(matches) != 1:
+        raise ValueError(
+            f"Expected 1 row matching {needle!r} in col {col}, got {len(matches)}: "
+            f"{[r[col] for r in matches if col < len(r)]}"
+        )
+    return matches[0]
+
+
+def _count_tabular_spec_cols(spec: str) -> int:
+    """Count effective columns in a LaTeX tabular column specification string."""
+    # Remove @{...}, !{...}, >{...}, <{...} blocks and expand *{N}{...}
+    s = spec
+    for _ in range(4):
+        s = re.sub(
+            r"\*\{(\d+)\}\{([^{}]*)\}",
+            lambda m: m.group(2) * int(m.group(1)),
+            s,
+        )
+    out: List[str] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch in "@!><":
+            i += 1
+            if i < n and s[i] == "{":
+                depth = 1
+                i += 1
+                while i < n and depth > 0:
+                    if s[i] == "{":
+                        depth += 1
+                    elif s[i] == "}":
+                        depth -= 1
+                    i += 1
+            continue
+        if ch in "pmb":
+            # p{...}, m{...}, b{...} count as 1 column
+            out.append(ch)
+            i += 1
+            if i < n and s[i] == "{":
+                depth = 1
+                i += 1
+                while i < n and depth > 0:
+                    if s[i] == "{":
+                        depth += 1
+                    elif s[i] == "}":
+                        depth -= 1
+                    i += 1
+            continue
+        if ch in "lcrXSc":
+            out.append(ch)
+        i += 1
+    return len(out)
+
+
+def check_tabular_column_specs(tex: str) -> List[Dict[str, Any]]:
+    """Verify every non-multicolumn row inside every tabular matches its declared column count."""
+    issues: List[Dict[str, Any]] = []
+    for tm in re.finditer(
+        r"\\begin\{tabular\}\{([^{}]+(?:\{[^{}]*\}[^{}]*)*)\}(.*?)\\end\{tabular\}",
+        tex,
+        flags=re.S,
+    ):
+        spec = tm.group(1)
+        declared = _count_tabular_spec_cols(spec)
+        body = tm.group(2)
+        base_line = tex[: tm.start()].count("\n") + 1
+        for offset, raw_line in enumerate(body.splitlines()):
+            line = raw_line.strip()
+            if not line or line.startswith("%"):
+                continue
+            if any(
+                line.startswith(cmd)
+                for cmd in (
+                    "\\toprule",
+                    "\\midrule",
+                    "\\bottomrule",
+                    "\\cmidrule",
+                    "\\hline",
+                    "\\cline",
+                )
+            ):
+                continue
+            if "\\\\" not in line:
+                continue
+            row_text = re.sub(r"(?<!\\)%.*$", "", line.split("\\\\")[0]).strip()
+            if not row_text:
+                continue
+            # Count effective cells honoring \multicolumn{k}{...}{...}
+            # Split on unescaped &
+            raw_cells = re.split(r"(?<!\\)&", row_text)
+            effective = 0
+            for cell in raw_cells:
+                mc = re.search(r"\\multicolumn\{(\d+)\}", cell)
+                if mc:
+                    effective += int(mc.group(1))
+                else:
+                    effective += 1
+            if effective != declared:
+                issues.append(
+                    {
+                        "line": base_line + offset,
+                        "spec": spec,
+                        "declared_cols": declared,
+                        "row_cols": effective,
+                        "excerpt": row_text[:100],
+                    }
+                )
+    return issues
+
+
+def check_unescaped_percent(tex: str) -> List[Dict[str, Any]]:
+    """Detect likely unescaped '%' signs inside prose/table numbers or text (e.g. '42%')."""
+    issues: List[Dict[str, Any]] = []
+    for lineno, line in enumerate(tex.splitlines(), 1):
+        stripped = line.lstrip()
+        if stripped.startswith("%"):
+            continue
+        m_pct = re.search(r"(?<!\\)%(?!\s*$)", line)
+        if not m_pct:
+            continue
+        before = line[: m_pct.start()]
+        if before == "" or before.endswith((" ", "\t", "{", "}")):
+            continue
+        if re.search(r"[0-9A-Za-z)]$", before):
+            issues.append({"line": lineno, "excerpt": line.strip()[:120]})
+    return issues
+
+
+# ---------------------------------------------------------------------------
+# Reusable Title, Style, Governance & Hygiene Auditor
+# ---------------------------------------------------------------------------
+
+_TITLE_HYPE_RE = re.compile(
+    r"\b("
+    r"novel|sota|state-of-the-art|revolutionary|groundbreaking|breakthrough|"
+    r"game-changing|paradigm-shifting|unprecedented|simple\s+and\s+effective"
+    r")\b",
+    flags=re.IGNORECASE,
+)
+_SCRATCH_LEAK_PATTERNS = (
+    ("run_9of10_peer_review", "internal peer-review script name"),
+    ("remediation_v2_results", "internal peer-review JSON name"),
+    ("file:///Users/", "machine-local file:// link"),
+    ("/Users/", "machine-local macOS absolute path"),
+    ("/home/", "machine-local Linux absolute path"),
+)
+_DRAFT_PLACEHOLDER_RE = re.compile(r"\b(TODO|FIXME|TBD|XXX)\b")
+_GOVERNANCE_CHECKS = (
+    (
+        "limitations_or_discussion",
+        re.compile(r"\\section\{[^}]*(?:Discussion|Limitation)", re.I),
+    ),
+    ("code_availability", re.compile(r"Code\s+Availability", re.I)),
+    ("data_availability", re.compile(r"Data\s+Availability", re.I)),
+    (
+        "ethics_statement",
+        re.compile(
+            r"(?:Animal\s+)?Ethics|Institutional\s+Animal|Broader\s+Impact", re.I
+        ),
+    ),
+    (
+        "funding_and_competing_interests",
+        re.compile(r"Funding|Competing\s+Interests", re.I),
+    ),
+)
+
+
+def _extract_balanced_command(tex: str, cmd: str) -> str:
+    """Extract the brace-balanced argument of a LaTeX macro like ``\\title{...}``."""
+    m = re.search(rf"\\{re.escape(cmd)}\*?\s*\{{", tex)
+    if not m:
+        return ""
+    i = m.end()
+    depth = 1
+    n = len(tex)
+    while i < n and depth > 0:
+        ch = tex[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        i += 1
+    return tex[m.end() : i - 1].strip() if depth == 0 else ""
+
+
+def audit_title_and_style(
+    tex_path: Path,
+    *,
+    min_title_words: int = 5,
+    max_title_words: int = 24,
+    max_title_chars: int = 190,
+    strict_title: bool = False,
+    forbid_today: bool = True,
+    require_governance: bool = False,
+    check_companion_md: bool = True,
+    forbidden_terms: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """Audit title quality, author/date macros, table/percent hygiene, governance, and leaks."""
+    tex_path = tex_path.resolve()
+    if not tex_path.is_file():
+        raise FileNotFoundError(f"TeX file not found: {tex_path}")
+    tex = tex_path.read_text(encoding="utf-8")
+
+    raw_title = _extract_balanced_command(tex, "title")
+    if not raw_title:
+        raw_title = _extract_hyperref_meta(tex).get("pdftitle") or ""
+    clean_title = re.sub(r"\\vspace\{[^}]*\}", " ", raw_title)
+    clean_title = clean_title.replace("\\\\", " ")
+    for _ in range(3):
+        clean_title = re.sub(
+            r"\\(?:textbf|emph|textit|texttt|Large|large|LARGE)\{([^{}]*)\}",
+            r" \1 ",
+            clean_title,
+        )
+    clean_title = re.sub(r"\\[a-zA-Z]+\*?", " ", clean_title)
+    clean_title = re.sub(r"[{}$~]", " ", clean_title)
+    clean_title = re.sub(r"\s+", " ", clean_title).strip()
+    title_words = [w for w in re.split(r"\s+", clean_title) if w]
+    title_word_count = len(title_words)
+    title_char_count = len(clean_title)
+    title_hype = [m.group(1) for m in _TITLE_HYPE_RE.finditer(clean_title)]
+
+    # Check \author single-backslash line-break footgun (breaks Page 1 centering!)
+    raw_author = _extract_balanced_command(tex, "author")
+    single_backslash_author = bool(re.search(r"(?<!\\)\\[ \t]*\n", raw_author))
+
+    # Check volatile \date{\today}
+    raw_date = _extract_balanced_command(tex, "date")
+    uses_date_today = bool(re.search(r"\\today\b", raw_date))
+
+    unescaped_percents = check_unescaped_percent(tex)
+    tabular_mismatches = check_tabular_column_specs(tex)
+
+    # Governance checklist
+    governance: Dict[str, bool] = {
+        name: bool(pat.search(tex)) for name, pat in _GOVERNANCE_CHECKS
+    }
+    missing_governance = [k for k, ok in governance.items() if not ok]
+
+    # Scratch / internal / path leak scan on .tex and optional companion .md
+    leak_hits: List[Dict[str, Any]] = []
+    scan_files: List[Path] = [tex_path]
+    if check_companion_md:
+        cand_md = tex_path.with_suffix(".md")
+        if cand_md.is_file():
+            scan_files.append(cand_md)
+    extra_forbidden = list(forbidden_terms or [])
+    for sf in scan_files:
+        text = sf.read_text(encoding="utf-8", errors="replace")
+        for lineno, line in enumerate(text.splitlines(), 1):
+            for needle, reason in _SCRATCH_LEAK_PATTERNS:
+                if needle in line:
+                    leak_hits.append(
+                        {
+                            "file": sf.name,
+                            "line": lineno,
+                            "reason": reason,
+                            "token": needle,
+                        }
+                    )
+            if not line.lstrip().startswith("%"):
+                for dm in _DRAFT_PLACEHOLDER_RE.finditer(line):
+                    leak_hits.append(
+                        {
+                            "file": sf.name,
+                            "line": lineno,
+                            "reason": "draft placeholder",
+                            "token": dm.group(1),
+                        }
+                    )
+            for term in extra_forbidden:
+                if term and term in line:
+                    leak_hits.append(
+                        {
+                            "file": sf.name,
+                            "line": lineno,
+                            "reason": "forbidden term",
+                            "token": term,
+                        }
+                    )
+
+    errors: List[str] = []
+    warnings: List[str] = []
+
+    if not clean_title:
+        errors.append("Missing or empty \\title{...} command.")
+    else:
+        if title_word_count < min_title_words or title_word_count > max_title_words:
+            msg = (
+                f"Title word count ({title_word_count}) outside recommended "
+                f"[{min_title_words}, {max_title_words}] range."
+            )
+            (errors if strict_title else warnings).append(msg)
+        if title_char_count > max_title_chars:
+            msg = (
+                f"Title character count ({title_char_count}) exceeds {max_title_chars}."
+            )
+            (errors if strict_title else warnings).append(msg)
+        if title_hype:
+            msg = f"Promotional/generic title term(s): {title_hype}."
+            (errors if strict_title else warnings).append(msg)
+
+    if single_backslash_author:
+        errors.append(
+            "Single backslash '\\' at end of line inside \\author{...}; use '\\\\' for line breaks."
+        )
+    if uses_date_today:
+        msg = "Found volatile \\date{\\today}; prefer \\date{} for reproducible builds."
+        (errors if forbid_today else warnings).append(msg)
+    if unescaped_percents:
+        errors.append(
+            f"Found {len(unescaped_percents)} likely unescaped '%' sign(s) "
+            f"(lines {[x['line'] for x in unescaped_percents[:10]]})."
+        )
+    if tabular_mismatches:
+        errors.append(
+            f"Found {len(tabular_mismatches)} tabular column-spec mismatch(es) "
+            f"(lines {[x['line'] for x in tabular_mismatches[:10]]})."
+        )
+    if leak_hits:
+        errors.append(
+            f"Found {len(leak_hits)} hygiene/path/placeholder leak(s): "
+            f"{[(x['file'], x['line'], x['token']) for x in leak_hits[:10]]}"
+        )
+    if missing_governance:
+        msg = f"Missing recommended governance/discussion section(s): {missing_governance}."
+        (errors if require_governance else warnings).append(msg)
+
+    return {
+        "passed": len(errors) == 0,
+        "tex_file": str(tex_path),
+        "title": clean_title,
+        "title_word_count": title_word_count,
+        "title_char_count": title_char_count,
+        "title_hype_terms": title_hype,
+        "single_backslash_author": single_backslash_author,
+        "uses_date_today": uses_date_today,
+        "unescaped_percents": unescaped_percents,
+        "tabular_mismatches": tabular_mismatches,
+        "governance": governance,
+        "missing_governance": missing_governance,
+        "leak_hits": leak_hits,
+        "error_count": len(errors),
+        "warning_count": len(warnings),
+        "errors": errors,
+        "warnings": warnings,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Deterministic Dual-Edition Sync (2-column Journal -> 1-column arXiv)
+# ---------------------------------------------------------------------------
+
+
+def sync_journal_to_arxiv(
+    journal_tex: Path,
+    arxiv_tex: Path,
+    *,
+    copy_bib: bool = True,
+    copy_figures: bool = True,
+    fix_date_today: bool = True,
+) -> Dict[str, Any]:
+    """Deterministically sync document body, bibliography, and PDF figures to arXiv edition."""
+    journal_tex = journal_tex.resolve()
+    arxiv_tex = arxiv_tex.resolve()
+    if not journal_tex.is_file():
+        raise FileNotFoundError(f"Journal TeX not found: {journal_tex}")
+    if not arxiv_tex.is_file():
+        raise FileNotFoundError(f"arXiv TeX not found: {arxiv_tex}")
+
+    src = journal_tex.read_text(encoding="utf-8")
+    dst = arxiv_tex.read_text(encoding="utf-8")
+
+    m_body = re.search(r"(\\begin\{abstract\}.*)", src, flags=re.S)
+    if not m_body:
+        raise ValueError(f"Could not locate \\begin{{abstract}} in {journal_tex}")
+    m_pre = re.search(r"^(.*?\\maketitle\s*\n)", dst, flags=re.S)
+    if not m_pre:
+        raise ValueError(f"Could not locate \\maketitle in {arxiv_tex}")
+
+    preamble = m_pre.group(1)
+    if fix_date_today:
+        preamble = re.sub(r"\\date\{\\today\}", r"\\date{}", preamble)
+
+    body = m_body.group(1)
+    body = re.sub(
+        r"\\begin\{abstract\}\n\\vspace\{-[^}]+\}\n",
+        "\\begin{abstract}\n",
+        body,
+    )
+    replacements = (
+        ("\\begin{figure*}[t]", "\\begin{figure}[tbp]"),
+        ("\\begin{figure*}[tb]", "\\begin{figure}[tbp]"),
+        ("\\begin{figure*}", "\\begin{figure}[tbp]"),
+        ("\\end{figure*}", "\\end{figure}"),
+        ("\\begin{figure}[t]", "\\begin{figure}[tbp]"),
+        ("\\begin{table*}[t]", "\\begin{table}[tbp]"),
+        ("\\begin{table*}[tb]", "\\begin{table}[tbp]"),
+        ("\\begin{table*}", "\\end{table*}"),  # overwritten below cleanly
+    )
+    # Apply clean ordered replacements
+    for old, new in replacements[:-1]:
+        body = body.replace(old, new)
+    body = body.replace("\\begin{table*}", "\\begin{table}[tbp]")
+    body = body.replace("\\end{table*}", "\\end{table}")
+    body = body.replace("\\begin{table}[t]", "\\begin{table}[tbp]")
+    body = body.replace("\\textwidth", "\\linewidth")
+    body = body.replace("\\columnwidth", "\\linewidth")
+
+    merged = preamble.rstrip() + "\n\n" + body
+    _atomic_write_text(arxiv_tex, merged)
+
+    copied_bib: Optional[str] = None
+    if copy_bib:
+        src_bib = journal_tex.parent / "references.bib"
+        dst_bib = arxiv_tex.parent / "references.bib"
+        if src_bib.is_file():
+            shutil.copy2(src_bib, dst_bib)
+            copied_bib = dst_bib.name
+
+    copied_figs: List[str] = []
+    if copy_figures:
+        src_figs = journal_tex.parent / "figures"
+        dst_figs = arxiv_tex.parent / "figures"
+        if src_figs.is_dir():
+            dst_figs.mkdir(parents=True, exist_ok=True)
+            for pdf_fig in sorted(src_figs.glob("*.pdf")):
+                shutil.copy2(pdf_fig, dst_figs / pdf_fig.name)
+                copied_figs.append(pdf_fig.name)
+
+    sync_report = check_editions_sync(journal_tex, arxiv_tex)
+    return {
+        "passed": sync_report["passed"],
+        "journal_tex": str(journal_tex),
+        "arxiv_tex": str(arxiv_tex),
+        "copied_bib": copied_bib,
+        "copied_figures": copied_figs,
+        "sync_report": sync_report,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Reusable Print-Scale & SHA-256 Figure Asset Auditor
+# ---------------------------------------------------------------------------
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def audit_figures_print_scale(
+    figures_dir: Path,
+    *,
+    arxiv_figures_dir: Optional[Path] = None,
+    max_file_mb: float = 6.0,
+    min_printed_pt: float = 5.4,
+    journal_width_in: float = 6.875 * 0.96,
+    arxiv_width_in: float = 6.5 * 0.96,
+) -> Dict[str, Any]:
+    """Audit PDF figures for file-size limits, arXiv SHA-256 parity, and print-scale fonts."""
+    figures_dir = figures_dir.resolve()
+    if not figures_dir.is_dir():
+        raise FileNotFoundError(f"Figures directory not found: {figures_dir}")
+
+    pdfs = sorted(figures_dir.glob("*.pdf"))
+    try:
+        import fitz  # type: ignore[import-not-found]
+    except Exception:
+        fitz = None
+
+    records: List[Dict[str, Any]] = []
+    errors: List[str] = []
+    warnings: List[str] = []
+
+    for pdf in pdfs:
+        size_mb = pdf.stat().st_size / (1024.0 * 1024.0)
+        sha = _sha256_file(pdf)
+        rec: Dict[str, Any] = {
+            "name": pdf.name,
+            "size_mb": round(size_mb, 3),
+            "sha256": sha[:16],
+        }
+        if size_mb > max_file_mb:
+            errors.append(
+                f"{pdf.name}: size {size_mb:.2f} MB exceeds {max_file_mb:.1f} MB limit."
+            )
+
+        if arxiv_figures_dir is not None:
+            arxiv_pdf = arxiv_figures_dir.resolve() / pdf.name
+            if not arxiv_pdf.is_file():
+                rec["arxiv_synced"] = False
+                errors.append(f"{pdf.name}: missing in {arxiv_figures_dir}")
+            else:
+                synced = _sha256_file(arxiv_pdf) == sha
+                rec["arxiv_synced"] = synced
+                if not synced:
+                    errors.append(f"{pdf.name}: SHA-256 mismatch vs {arxiv_pdf}")
+
+        if fitz is not None:
+            try:
+                doc = fitz.open(pdf)
+            except Exception as exc:
+                errors.append(f"{pdf.name}: unreadable PDF ({exc})")
+                records.append(rec)
+                continue
+            try:
+                page = doc[0]
+                width_in = float(page.rect.width) / 72.0
+                height_in = float(page.rect.height) / 72.0
+                sizes: List[float] = []
+                for blk in page.get_text("dict").get("blocks", []):
+                    for ln in blk.get("lines", []):
+                        for sp in ln.get("spans", []):
+                            if str(sp.get("text", "")).strip():
+                                sizes.append(float(sp["size"]))
+                rec["width_in"] = round(width_in, 2)
+                rec["height_in"] = round(height_in, 2)
+                if sizes and width_in > 0:
+                    j_scale = min(1.0, journal_width_in / width_in)
+                    a_scale = min(1.0, arxiv_width_in / width_in)
+                    min_native = min(sizes)
+                    med_native = statistics.median(sizes)
+                    rec["min_printed_journal_pt"] = round(min_native * j_scale, 2)
+                    rec["med_printed_journal_pt"] = round(med_native * j_scale, 2)
+                    rec["min_printed_arxiv_pt"] = round(min_native * a_scale, 2)
+                    rec["med_printed_arxiv_pt"] = round(med_native * a_scale, 2)
+                    if rec["min_printed_arxiv_pt"] < min_printed_pt:
+                        warnings.append(
+                            f"{pdf.name}: min printed arXiv font {rec['min_printed_arxiv_pt']} pt "
+                            f"< {min_printed_pt} pt (width={width_in:.2f} in)"
+                        )
+            finally:
+                doc.close()
+        records.append(rec)
+
+    if not pdfs:
+        errors.append(f"No PDF figures found in {figures_dir}")
+
+    return {
+        "passed": len(errors) == 0,
+        "figures_dir": str(figures_dir),
+        "arxiv_figures_dir": str(arxiv_figures_dir.resolve())
+        if arxiv_figures_dir
+        else None,
+        "pdf_count": len(pdfs),
+        "pymupdf_available": fitz is not None,
+        "figures": records,
+        "error_count": len(errors),
+        "warning_count": len(warnings),
+        "errors": errors,
+        "warnings": warnings,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Longitudinal Across-Time Manuscript Quality & Peer-Review Regression Ledger
+# ---------------------------------------------------------------------------
+
+
+def _git_head_short(cwd: Path = REPO_ROOT) -> str:
+    """Resolve short HEAD commit hash using pure-Python .git fallback when git CLI is unavailable."""
+    git_dir = cwd / ".git"
+    head_file = git_dir / "HEAD"
+    try:
+        if head_file.is_file():
+            head_txt = head_file.read_text(encoding="utf-8").strip()
+            if head_txt.startswith("ref:"):
+                ref_path = git_dir / head_txt.split(":", 1)[1].strip()
+                if ref_path.is_file():
+                    sha = ref_path.read_text(encoding="utf-8").strip()
+                    if sha:
+                        return sha[:8]
+                packed = git_dir / "packed-refs"
+                ref_name = head_txt.split(":", 1)[1].strip()
+                if packed.is_file():
+                    for line in packed.read_text(encoding="utf-8").splitlines():
+                        if not line or line.startswith("#") or line.startswith("^"):
+                            continue
+                        parts = line.split()
+                        if len(parts) == 2 and parts[1] == ref_name:
+                            return parts[0][:8]
+            elif len(head_txt) >= 7:
+                return head_txt[:8]
+    except Exception:
+        pass
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip()
+    except Exception:
+        pass
+    return "unknown"
+
+
+def _discover_paper_layout(paper_dir: Path) -> Dict[str, Optional[Path]]:
+    """Locate journal .tex, arXiv main.tex, references.bib, and figure directories."""
+    paper_dir = paper_dir.resolve()
+    slug = paper_dir.name
+    journal_tex: Optional[Path] = paper_dir / f"{slug}.tex"
+    if not journal_tex.is_file():
+        top_texs = sorted(p for p in paper_dir.glob("*.tex"))
+        journal_tex = top_texs[0] if top_texs else None
+
+    arxiv_tex: Optional[Path] = paper_dir / "arxiv" / "main.tex"
+    if not arxiv_tex.is_file():
+        arxiv_tex = None
+
+    figs_dir: Optional[Path] = paper_dir / "figures"
+    if not figs_dir.is_dir():
+        figs_dir = None
+
+    arxiv_figs_dir: Optional[Path] = paper_dir / "arxiv" / "figures"
+    if not arxiv_figs_dir.is_dir():
+        arxiv_figs_dir = None
+
+    return {
+        "journal_tex": journal_tex,
+        "arxiv_tex": arxiv_tex,
+        "figures_dir": figs_dir,
+        "arxiv_figures_dir": arxiv_figs_dir,
+    }
+
+
+def evaluate_review_progression(history: Dict[str, Any]) -> Dict[str, Any]:
+    """Check longitudinal multi-expert review progression for score/P0 regressions."""
+    rounds: List[Dict[str, Any]] = list(history.get("review_rounds", []))
+    regressions: List[str] = []
+    means: List[float] = []
+    for idx, rnd in enumerate(rounds):
+        scores = rnd.get("scores", {})
+        if scores:
+            mean_val = round(sum(float(v) for v in scores.values()) / len(scores), 2)
+        else:
+            mean_val = float(rnd.get("panel_mean", 0.0))
+        means.append(mean_val)
+        if idx > 0:
+            prev = rounds[idx - 1]
+            prev_mean = means[idx - 1]
+            if mean_val + 1e-6 < prev_mean:
+                regressions.append(
+                    f"Review panel mean regressed from {prev_mean:.2f} ({prev.get('round_id')}) "
+                    f"to {mean_val:.2f} ({rnd.get('round_id')})."
+                )
+            prev_p0 = int(prev.get("p0_open", 0))
+            curr_p0 = int(rnd.get("p0_open", 0))
+            if curr_p0 > prev_p0:
+                regressions.append(
+                    f"Open P0 defects increased from {prev_p0} ({prev.get('round_id')}) "
+                    f"to {curr_p0} ({rnd.get('round_id')})."
+                )
+    return {
+        "passed": len(regressions) == 0,
+        "round_count": len(rounds),
+        "panel_means": means,
+        "latest_mean": means[-1] if means else None,
+        "total_gain": round(means[-1] - means[0], 2) if len(means) >= 2 else 0.0,
+        "regressions": regressions,
+    }
+
+
+def record_review_round(
+    paper_dir: Path,
+    *,
+    round_id: str,
+    scores: Dict[str, float],
+    decision: str,
+    p0_open: int = 0,
+    p1_open: int = 0,
+    p2_open: int = 0,
+    notes: str = "",
+    history_path: Optional[Path] = None,
+    date_str: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Append a structured multi-expert peer-review round to paper_quality_history.json."""
+    paper_dir = paper_dir.resolve()
+    hist_file = (
+        history_path.resolve()
+        if history_path is not None
+        else paper_dir / "paper_quality_history.json"
+    )
+    if hist_file.is_file():
+        history = json.loads(hist_file.read_text(encoding="utf-8"))
+    else:
+        history = {
+            "schema_version": 1,
+            "paper_slug": paper_dir.name,
+            "review_rounds": [],
+            "snapshots": [],
+        }
+
+    if not scores:
+        raise ValueError("scores must contain at least one expert rating")
+    panel_mean = round(sum(float(v) for v in scores.values()) / len(scores), 2)
+    entry = {
+        "round_id": round_id,
+        "date": date_str or datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+        "git_rev": _git_head_short(),
+        "expert_count": len(scores),
+        "scores": {k: float(v) for k, v in scores.items()},
+        "panel_mean": panel_mean,
+        "p0_open": int(p0_open),
+        "p1_open": int(p1_open),
+        "p2_open": int(p2_open),
+        "decision": decision,
+        "notes": notes,
+    }
+    rounds = [
+        r for r in history.get("review_rounds", []) if r.get("round_id") != round_id
+    ]
+    rounds.append(entry)
+    history["review_rounds"] = rounds
+    _atomic_write_text(hist_file, json.dumps(history, indent=2) + "\n")
+    prog = evaluate_review_progression(history)
+    return {
+        "history_file": str(hist_file),
+        "recorded_round": entry,
+        "progression": prog,
+    }
+
+
+def snapshot_manuscript_quality(
+    paper_dir: Path,
+    *,
+    history_path: Optional[Path] = None,
+    label: Optional[str] = None,
+    record: bool = False,
+    check_regression: bool = True,
+    compile_pdf: bool = False,
+    require_ascii_primary: bool = False,
+    require_proofs: bool = False,
+    strict_tone: bool = True,
+    max_abstract_words: int = 200,
+    forbid_today: bool = True,
+    forbidden_terms: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """Run all manuscript gates and compare against historical snapshots to prevent regressions."""
+    paper_dir = paper_dir.resolve()
+    layout = _discover_paper_layout(paper_dir)
+    primary_tex = layout["journal_tex"] or layout["arxiv_tex"]
+    if primary_tex is None:
+        raise FileNotFoundError(f"No .tex manuscript found inside {paper_dir}")
+
+    audit_primary = audit_manuscript(
+        primary_tex,
+        max_abstract_words=max_abstract_words,
+        require_ascii=require_ascii_primary or (primary_tex == layout["arxiv_tex"]),
+        compile_pdf=compile_pdf,
+    )
+    prose_primary = audit_prose_and_math(
+        primary_tex,
+        require_proofs=require_proofs,
+        strict_tone=strict_tone,
+    )
+    style_primary = audit_title_and_style(
+        primary_tex,
+        forbid_today=forbid_today,
+        forbidden_terms=forbidden_terms,
+    )
+
+    bib_candidates = [
+        primary_tex.parent / "references.bib",
+        *(
+            [layout["arxiv_tex"].parent / "references.bib"]
+            if layout["arxiv_tex"] is not None
+            else []
+        ),
+    ]
+    bib_cand = next((p for p in bib_candidates if p.is_file()), None)
+    if bib_cand is not None:
+        cite_report = audit_citations(bib_cand)
+    else:
+        cite_report = {
+            "passed": True,
+            "source": str(primary_tex),
+            "entry_count": audit_primary["bib_defined_count"],
+            "error_count": 0,
+            "warning_count": 0,
+            "errors": [],
+            "warnings": [],
+            "entries": [],
+        }
+
+    audit_arxiv = None
+    style_arxiv = None
+    sync_report = None
+    if layout["journal_tex"] is not None and layout["arxiv_tex"] is not None:
+        audit_arxiv = audit_manuscript(
+            layout["arxiv_tex"],
+            max_abstract_words=max_abstract_words,
+            require_ascii=True,
+            compile_pdf=compile_pdf,
+        )
+        style_arxiv = audit_title_and_style(
+            layout["arxiv_tex"],
+            forbid_today=forbid_today,
+            check_companion_md=False,
+            forbidden_terms=forbidden_terms,
+        )
+        sync_report = check_editions_sync(layout["journal_tex"], layout["arxiv_tex"])
+
+    fig_report = None
+    if layout["figures_dir"] is not None:
+        fig_report = audit_figures_print_scale(
+            layout["figures_dir"],
+            arxiv_figures_dir=layout["arxiv_figures_dir"],
+        )
+
+    gates = {
+        "audit_primary": audit_primary["passed"],
+        "audit_citations": cite_report["passed"],
+        "audit_prose_math": prose_primary["passed"],
+        "audit_title_style": style_primary["passed"],
+        "audit_arxiv": audit_arxiv["passed"] if audit_arxiv is not None else True,
+        "style_arxiv": style_arxiv["passed"] if style_arxiv is not None else True,
+        "edition_sync": sync_report["passed"] if sync_report is not None else True,
+        "audit_figures": fig_report["passed"] if fig_report is not None else True,
+    }
+    metrics = {
+        "abstract_words": audit_primary["abstract_approx_words"],
+        "bib_cited": audit_primary["bib_cited_count"],
+        "bib_defined": audit_primary["bib_defined_count"],
+        "citation_errors": cite_report["error_count"],
+        "citation_warnings": cite_report["warning_count"],
+        "prose_errors": prose_primary["error_count"],
+        "prose_warnings": prose_primary["warning_count"],
+        "style_errors": style_primary["error_count"]
+        + (style_arxiv["error_count"] if style_arxiv else 0),
+        "unescaped_percents": len(style_primary["unescaped_percents"])
+        + (len(style_arxiv["unescaped_percents"]) if style_arxiv else 0),
+        "tabular_mismatches": len(style_primary["tabular_mismatches"])
+        + (len(style_arxiv["tabular_mismatches"]) if style_arxiv else 0),
+        "leak_hits": len(style_primary["leak_hits"])
+        + (len(style_arxiv["leak_hits"]) if style_arxiv else 0),
+        "non_ascii_files": len(audit_primary["non_ascii_files"])
+        + (len(audit_arxiv["non_ascii_files"]) if audit_arxiv else 0),
+        "figure_pdfs": fig_report["pdf_count"] if fig_report else 0,
+        "figure_errors": fig_report["error_count"] if fig_report else 0,
+    }
+
+    hist_file = (
+        history_path.resolve()
+        if history_path is not None
+        else paper_dir / "paper_quality_history.json"
+    )
+    history: Dict[str, Any] = (
+        json.loads(hist_file.read_text(encoding="utf-8"))
+        if hist_file.is_file()
+        else {
+            "schema_version": 1,
+            "paper_slug": paper_dir.name,
+            "review_rounds": [],
+            "snapshots": [],
+        }
+    )
+
+    regressions: List[str] = []
+    if check_regression:
+        rev_prog = evaluate_review_progression(history)
+        regressions.extend(rev_prog["regressions"])
+        prev_snaps = history.get("snapshots", [])
+        if prev_snaps:
+            prev = prev_snaps[-1]
+            prev_gates = prev.get("gates", {})
+            for gname, prev_ok in prev_gates.items():
+                if prev_ok and not gates.get(gname, False):
+                    regressions.append(
+                        f"Gate {gname!r} regressed from PASS ({prev.get('label')}) to FAIL."
+                    )
+            prev_metrics = prev.get("metrics", {})
+            for mkey in (
+                "citation_errors",
+                "prose_errors",
+                "style_errors",
+                "unescaped_percents",
+                "tabular_mismatches",
+                "leak_hits",
+                "non_ascii_files",
+                "figure_errors",
+            ):
+                if mkey in prev_metrics and metrics[mkey] > int(prev_metrics[mkey]):
+                    regressions.append(
+                        f"Metric {mkey!r} regressed from {prev_metrics[mkey]} to {metrics[mkey]}."
+                    )
+
+    snap = {
+        "label": label or datetime.now(timezone.utc).strftime("snap-%Y%m%dT%H%M%SZ"),
+        "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "git_rev": _git_head_short(),
+        "title": style_primary["title"],
+        "gates": gates,
+        "metrics": metrics,
+    }
+    if record:
+        snaps = [
+            s for s in history.get("snapshots", []) if s.get("label") != snap["label"]
+        ]
+        snaps.append(snap)
+        history["snapshots"] = snaps
+        _atomic_write_text(hist_file, json.dumps(history, indent=2) + "\n")
+
+    all_gates_passed = all(gates.values())
+    return {
+        "passed": all_gates_passed and len(regressions) == 0,
+        "paper_dir": str(paper_dir),
+        "history_file": str(hist_file),
+        "snapshot": snap,
+        "all_gates_passed": all_gates_passed,
+        "regressions": regressions,
+        "review_progression": evaluate_review_progression(history),
+    }
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -1312,6 +2354,79 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_sync.add_argument("tex_a", type=Path)
     p_sync.add_argument("tex_b", type=Path)
     p_sync.add_argument("--output", type=str, default=None)
+
+    p_ts = sub.add_parser(
+        "audit-title-style",
+        help="Audit title quality/length/hype, author line breaks, date, unescaped %, tabular specs, governance, and leaks.",
+    )
+    p_ts.add_argument("tex_path", type=Path)
+    p_ts.add_argument("--min-title-words", type=int, default=5)
+    p_ts.add_argument("--max-title-words", type=int, default=24)
+    p_ts.add_argument("--max-title-chars", type=int, default=190)
+    p_ts.add_argument("--strict-title", action="store_true")
+    p_ts.add_argument("--allow-today", action="store_true")
+    p_ts.add_argument("--require-governance", action="store_true")
+    p_ts.add_argument("--no-companion-md", action="store_true")
+    p_ts.add_argument("--forbidden-term", action="append", default=[])
+    p_ts.add_argument("--output", type=str, default=None)
+
+    p_sa = sub.add_parser(
+        "sync-arxiv",
+        help="Deterministically sync body, references.bib, and PDF figures from 2-col journal .tex to 1-col arXiv main.tex.",
+    )
+    p_sa.add_argument("journal_tex", type=Path)
+    p_sa.add_argument("arxiv_tex", type=Path)
+    p_sa.add_argument("--no-copy-bib", action="store_true")
+    p_sa.add_argument("--no-copy-figures", action="store_true")
+    p_sa.add_argument("--output", type=str, default=None)
+
+    p_fig = sub.add_parser(
+        "audit-figures",
+        help="Audit PDF figures for <=6 MB size, SHA-256 sync with arxiv/figures/, and print-scale font floors.",
+    )
+    p_fig.add_argument("figures_dir", type=Path)
+    p_fig.add_argument("--arxiv-figures-dir", type=Path, default=None)
+    p_fig.add_argument("--max-file-mb", type=float, default=6.0)
+    p_fig.add_argument("--min-printed-pt", type=float, default=5.4)
+    p_fig.add_argument("--output", type=str, default=None)
+
+    p_snap = sub.add_parser(
+        "snapshot",
+        help="Run full manuscript gates, check regressions against paper_quality_history.json, and optionally record snapshot.",
+    )
+    p_snap.add_argument("paper_dir", type=Path)
+    p_snap.add_argument("--history", type=Path, default=None)
+    p_snap.add_argument("--label", type=str, default=None)
+    p_snap.add_argument("--record", action="store_true")
+    p_snap.add_argument("--no-regression-check", action="store_true")
+    p_snap.add_argument("--compile", action="store_true")
+    p_snap.add_argument("--require-ascii-primary", action="store_true")
+    p_snap.add_argument("--require-proofs", action="store_true")
+    p_snap.add_argument("--soft-tone", action="store_true")
+    p_snap.add_argument("--max-abstract-words", type=int, default=200)
+    p_snap.add_argument("--allow-today", action="store_true")
+    p_snap.add_argument("--forbidden-term", action="append", default=[])
+    p_snap.add_argument("--output", type=str, default=None)
+
+    p_rev = sub.add_parser(
+        "record-review",
+        help="Record a structured multi-expert peer-review round in paper_quality_history.json.",
+    )
+    p_rev.add_argument("paper_dir", type=Path)
+    p_rev.add_argument("--round-id", required=True)
+    p_rev.add_argument(
+        "--scores-json",
+        required=True,
+        help="JSON dict mapping expert roles to numeric scores out of 10.",
+    )
+    p_rev.add_argument("--decision", required=True)
+    p_rev.add_argument("--p0-open", type=int, default=0)
+    p_rev.add_argument("--p1-open", type=int, default=0)
+    p_rev.add_argument("--p2-open", type=int, default=0)
+    p_rev.add_argument("--notes", default="")
+    p_rev.add_argument("--date", default=None)
+    p_rev.add_argument("--history", type=Path, default=None)
+    p_rev.add_argument("--output", type=str, default=None)
 
     args = parser.parse_args(argv)
     try:
@@ -1447,6 +2562,123 @@ def main(argv: Optional[List[str]] = None) -> int:
             for mismatch in res["mismatches"]:
                 print(f"  MISMATCH: {mismatch}", file=sys.stderr)
             return 0 if res["passed"] else 1
+
+        if args.command == "audit-title-style":
+            res = audit_title_and_style(
+                args.tex_path,
+                min_title_words=args.min_title_words,
+                max_title_words=args.max_title_words,
+                max_title_chars=args.max_title_chars,
+                strict_title=args.strict_title,
+                forbid_today=not args.allow_today,
+                require_governance=args.require_governance,
+                check_companion_md=not args.no_companion_md,
+                forbidden_terms=args.forbidden_term,
+            )
+            _write_optional_json(res, args.output)
+            status = "PASS" if res["passed"] else "FAIL"
+            print(
+                f"[{status}] {Path(res['tex_file']).name}: "
+                f"title={res['title_word_count']}w/{res['title_char_count']}c, "
+                f"unescaped_%={len(res['unescaped_percents'])}, "
+                f"tab_mismatch={len(res['tabular_mismatches'])}, "
+                f"leaks={len(res['leak_hits'])}, "
+                f"errors={res['error_count']}, warnings={res['warning_count']}"
+            )
+            for err in res["errors"]:
+                print(f"  ERROR: {err}", file=sys.stderr)
+            for warn in res["warnings"]:
+                print(f"  WARN: {warn}", file=sys.stderr)
+            return 0 if res["passed"] else 1
+
+        if args.command == "sync-arxiv":
+            res = sync_journal_to_arxiv(
+                args.journal_tex,
+                args.arxiv_tex,
+                copy_bib=not args.no_copy_bib,
+                copy_figures=not args.no_copy_figures,
+            )
+            _write_optional_json(res, args.output)
+            status = "PASS" if res["passed"] else "FAIL"
+            print(
+                f"[{status}] Synced {Path(res['journal_tex']).name} -> {Path(res['arxiv_tex']).name}: "
+                f"bib={res['copied_bib']}, figures={len(res['copied_figures'])}"
+            )
+            for mismatch in res["sync_report"]["mismatches"]:
+                print(f"  MISMATCH: {mismatch}", file=sys.stderr)
+            return 0 if res["passed"] else 1
+
+        if args.command == "audit-figures":
+            res = audit_figures_print_scale(
+                args.figures_dir,
+                arxiv_figures_dir=args.arxiv_figures_dir,
+                max_file_mb=args.max_file_mb,
+                min_printed_pt=args.min_printed_pt,
+            )
+            _write_optional_json(res, args.output)
+            status = "PASS" if res["passed"] else "FAIL"
+            print(
+                f"[{status}] {res['pdf_count']} PDF figure(s) in {Path(res['figures_dir']).name}: "
+                f"errors={res['error_count']}, warnings={res['warning_count']}"
+            )
+            for err in res["errors"]:
+                print(f"  ERROR: {err}", file=sys.stderr)
+            for warn in res["warnings"]:
+                print(f"  WARN: {warn}", file=sys.stderr)
+            return 0 if res["passed"] else 1
+
+        if args.command == "snapshot":
+            res = snapshot_manuscript_quality(
+                args.paper_dir,
+                history_path=args.history,
+                label=args.label,
+                record=args.record,
+                check_regression=not args.no_regression_check,
+                compile_pdf=args.compile,
+                require_ascii_primary=args.require_ascii_primary,
+                require_proofs=args.require_proofs,
+                strict_tone=not args.soft_tone,
+                max_abstract_words=args.max_abstract_words,
+                forbid_today=not args.allow_today,
+                forbidden_terms=args.forbidden_term,
+            )
+            _write_optional_json(res, args.output)
+            status = "PASS" if res["passed"] else "FAIL"
+            snap = res["snapshot"]
+            prog = res["review_progression"]
+            print(
+                f"[{status}] Snapshot {snap['label']} ({Path(res['paper_dir']).name}): "
+                f"gates={sum(snap['gates'].values())}/{len(snap['gates'])}, "
+                f"regressions={len(res['regressions'])}, "
+                f"review_rounds={prog['round_count']} (latest={prog['latest_mean']})"
+            )
+            for reg in res["regressions"]:
+                print(f"  REGRESSION: {reg}", file=sys.stderr)
+            return 0 if res["passed"] else 1
+
+        if args.command == "record-review":
+            parsed_scores = json.loads(args.scores_json)
+            res = record_review_round(
+                args.paper_dir,
+                round_id=args.round_id,
+                scores=parsed_scores,
+                decision=args.decision,
+                p0_open=args.p0_open,
+                p1_open=args.p1_open,
+                p2_open=args.p2_open,
+                notes=args.notes,
+                history_path=args.history,
+                date_str=args.date,
+            )
+            _write_optional_json(res, args.output)
+            rnd = res["recorded_round"]
+            prog = res["progression"]
+            status = "PASS" if prog["passed"] else "FAIL"
+            print(
+                f"[{status}] Recorded {rnd['round_id']}: mean={rnd['panel_mean']}/10 "
+                f"({rnd['expert_count']} experts, P0={rnd['p0_open']}, decision={rnd['decision']})"
+            )
+            return 0 if prog["passed"] else 1
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
