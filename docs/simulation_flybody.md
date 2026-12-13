@@ -153,7 +153,7 @@ Three.js viewer.
 Menu path:
 
 ```text
-View -> 3D Examples -> Open Simulation Output…
+View -> 3D & Reconstruction -> Simulation -> Open Simulation Output…
 ```
 
 What it shows:
@@ -181,7 +181,7 @@ If you do not already have simulation NDJSON, the GUI can run the workflow for
 you:
 
 ```text
-View -> 3D Examples -> Run Simulation to 3D Viewer…
+View -> 3D & Reconstruction -> Simulation -> Run Simulation to 3D Viewer…
 ```
 
 That dialog accepts:
@@ -199,7 +199,7 @@ To inspect whether the optional FlyBody runtime is actually ready before
 launching the example:
 
 ```text
-View -> 3D Examples -> FlyBody Status…
+View -> 3D & Reconstruction -> Simulation -> FlyBody Status…
 ```
 
 The setup dialog reports:
@@ -221,12 +221,12 @@ Runtime discovery order currently prefers:
 
 Annolid does not install FlyBody by default. Opening the FlyBody example or
 the 3D viewer uses the Three.js workflow directly; install/update FlyBody only
-if you want live behavior rollouts via `View -> 3D Examples -> Install FlyBody…`
+if you want live behavior rollouts via `View -> 3D & Reconstruction -> Simulation -> Install FlyBody…`
 or `Install / Update` from the setup dialog.
 
 ## 3B. FlyBody Example Uses the Local Repo When Present
 
-The `View -> 3D Examples -> FlyBody 3D Example` entry is now the fast path. It
+The `View -> 3D & Reconstruction -> 3D Examples -> FlyBody 3D Example` entry is now the fast path. It
 opens the FlyBody mesh/example immediately and does not block on a live rollout.
 The same Three.js viewer now owns FlyBody live controls, so Annolid no longer
 needs separate menu items for each behavior.
@@ -295,7 +295,7 @@ built-in skeleton-only fallback.
 To install FlyBody from the GUI instead of doing it manually:
 
 ```text
-View -> 3D Examples -> Install FlyBody…
+View -> 3D & Reconstruction -> Simulation -> Install FlyBody…
 ```
 
 That action:

@@ -256,7 +256,7 @@ async function boot() {
     const setMoveModeEnabled = (enabled) => {
       moveModeEnabled = Boolean(enabled);
       if (btnToggleMoveMode) {
-        btnToggleMoveMode.classList.toggle("active", moveModeEnabled);
+        btnToggleMoveMode.setAttribute("aria-pressed", String(moveModeEnabled));
       }
     };
 
@@ -382,7 +382,7 @@ async function boot() {
       }
       if (btnToggleWireframe) {
         btnToggleWireframe.hidden = !hasMesh;
-        btnToggleWireframe.classList.toggle("active", hasMesh && meshWireframeEnabled);
+        btnToggleWireframe.setAttribute("aria-pressed", String(hasMesh && meshWireframeEnabled));
       }
       if (btnPointSizeDown) btnPointSizeDown.hidden = !hasPoints;
       if (btnPointSizeUp) btnPointSizeUp.hidden = !hasPoints;
@@ -412,8 +412,7 @@ async function boot() {
         });
       });
       if (btnToggleWireframe) {
-        btnToggleWireframe.classList.toggle("active", meshWireframeEnabled);
-        btnToggleWireframe.style.color = meshWireframeEnabled ? "#7bc6ff" : "#fff";
+        btnToggleWireframe.setAttribute("aria-pressed", String(meshWireframeEnabled));
       }
       if (affectedSplats > 0 && affected === 0) {
         setStatus(
@@ -561,7 +560,7 @@ async function boot() {
         } else {
           axesHelper.visible = !axesHelper.visible;
         }
-        btnToggleAxes.style.color = axesHelper.visible ? "#fff" : "#888";
+        btnToggleAxes.setAttribute("aria-pressed", String(axesHelper.visible));
       };
     }
 
@@ -569,7 +568,7 @@ async function boot() {
       btnToggleTheme.onclick = () => {
         const isWhite = document.body.classList.toggle("white-theme");
         scene.background = new THREE.Color(isWhite ? 0xd9e2ec : 0x121824);
-        btnToggleTheme.style.color = isWhite ? "#333" : "#fff";
+        btnToggleTheme.setAttribute("aria-pressed", String(isWhite));
       };
     }
 
@@ -577,21 +576,21 @@ async function boot() {
     if (btnToggleAutoRotate) {
       btnToggleAutoRotate.onclick = () => {
         controls.autoRotate = !controls.autoRotate;
-        btnToggleAutoRotate.style.color = controls.autoRotate ? "#fff" : "#888";
+        btnToggleAutoRotate.setAttribute("aria-pressed", String(controls.autoRotate));
       };
     }
     if (btnToggleVolumePanel) {
       btnToggleVolumePanel.onclick = () => {
         if (!volumePanelEl || btnToggleVolumePanel.hidden) return;
         volumePanelEl.hidden = !volumePanelEl.hidden;
-        btnToggleVolumePanel.style.color = volumePanelEl.hidden ? "#888" : "#fff";
+        syncVolumeToolbarButton();
+        refreshVolumePanelLayout();
       };
     }
     if (btnToggleRealtime) {
       btnToggleRealtime.onclick = () => {
         realtimeEnabled = !realtimeEnabled;
-        btnToggleRealtime.style.color = realtimeEnabled ? "#fff" : "#ff3366";
-        btnToggleRealtime.style.background = realtimeEnabled ? "rgba(255, 255, 255, 0.08)" : "rgba(255, 51, 102, 0.2)";
+        btnToggleRealtime.setAttribute("aria-pressed", String(realtimeEnabled));
         setStatus(realtimeEnabled ? "Real-time updates resumed" : "Real-time updates paused");
       };
     }
@@ -4232,7 +4231,7 @@ async function boot() {
 
     const syncVolumeToolbarButton = () => {
       if (!btnToggleVolumePanel) return;
-      btnToggleVolumePanel.style.color = !volumePanelEl || volumePanelEl.hidden ? "#888" : "#fff";
+      btnToggleVolumePanel.setAttribute("aria-pressed", String(Boolean(volumePanelEl && !volumePanelEl.hidden)));
     };
 
     const stopVolumeSlicePlayback = () => {
@@ -5826,6 +5825,8 @@ async function boot() {
       positionFlybodyControls();
       refreshVolumePanelLayout();
     };
+    const toolbarObserver = new ResizeObserver(onLayoutResize);
+    if (toolbarEl) toolbarObserver.observe(toolbarEl);
     window.addEventListener("resize", onLayoutResize, { passive: true });
 
     const disposeMaterialResources = (mat) => {
@@ -6730,6 +6731,7 @@ async function boot() {
       window.removeEventListener("pointerup", stopMoveDrag);
       window.removeEventListener("pointercancel", stopMoveDrag);
       window.removeEventListener("resize", onResize);
+      toolbarObserver.disconnect();
       window.removeEventListener("resize", onLayoutResize);
       window.removeEventListener("keydown", onViewerKeyDown);
       if (canvasResizeObserver) {

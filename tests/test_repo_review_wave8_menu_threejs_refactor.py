@@ -535,6 +535,42 @@ def test_menu_mixins_specs_pose_threejs_and_view_toggles(
         # 3D actions and examples submenu
         controller._create_threejs_and_view_actions()
         assert window.threejs_examples_menu.title() == "3D Examples"
+        examples = window.threejs_examples_menu.actions()
+        assert window.install_flybody_action not in examples
+        mouse = window.threejs_example_two_mice_action
+        assert mouse not in examples
+        assert mouse.text() == "Mouse Behavior Simulator"
+        controller._actions.update(
+            {
+                spec["name"]: QtWidgets.QAction(spec["text"], window)
+                for spec in [*view_specs, *ai_specs]
+            }
+        )
+        menu = controller._build_3d_menu()
+        submenus = {a.menu().title(): a.menu() for a in menu.actions() if a.menu()}
+        assert list(submenus) == ["3D Examples", "Simulation", "Brain 3D"]
+        assert submenus["Simulation"].actions()[0] is mouse
+        assert window.install_flybody_action in submenus["Simulation"].actions()
+        assert (
+            window.open_simulation_3d_viewer_action in submenus["Simulation"].actions()
+        )
+        assert (
+            controller._actions["brain_3d_hide_region_on_plane"]
+            in submenus["Brain 3D"].actions()
+        )
+        assert controller._actions["open_3d"] in menu.actions()
+        window.threejs_manager = None
+        menu.aboutToShow.emit()
+        assert not window.toggle_threejs_view_action.isEnabled()
+        viewer = QtWidgets.QWidget(window)
+        window._viewer_stack.addWidget(viewer)
+        window.threejs_manager = SimpleNamespace(viewer_widget=lambda: viewer)
+        window._viewer_stack.setCurrentWidget(viewer)
+        menu.aboutToShow.emit()
+        assert window.toggle_threejs_view_action.isEnabled()
+        assert window.toggle_threejs_view_action.isChecked()
+        window.toggle_threejs_view_action.trigger()
+        assert window.active_views[-1] == "canvas"
         window.threejs_example_two_mice_action.trigger()
         assert window.opened_examples == ["two_mice_html"]
 

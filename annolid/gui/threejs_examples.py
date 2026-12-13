@@ -184,7 +184,7 @@ def _build_two_mice_html(_out: Path) -> Path:
     return _resolve_or_generate_bundled_html(
         "two_mice.html",
         _out,
-        title="Annolid Three.js Two Mice Example",
+        title="Annolid Mouse Behavior Simulator",
     )
 
 

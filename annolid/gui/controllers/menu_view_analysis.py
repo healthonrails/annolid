@@ -95,7 +95,7 @@ class MenuViewAnalysisMixin:
                 "text": w.tr("Open &3D File…"),
                 "slot": self._open_3d_file,
                 "tip": w.tr(
-                    "Open a 3D model file (STL, OBJ, PLY, GLB, GLTF, CSV, XYZ) in Three.js viewer. OBJ files with MTL material files are supported."
+                    "Choose a model, point cloud, volume, panorama, or simulation file."
                 ),
                 "icon_path": here / "icons/visualization.png",
             },
@@ -537,9 +537,11 @@ class MenuViewAnalysisMixin:
 
         # 3D Viewer action
         w.open_3d_viewer_action = self._action_factory(
-            w.tr("3D Viewer…"),
+            w.tr("View Current Source in 3D…"),
             w.open_3d_viewer,
-            tip=w.tr("Open Three.js 3D model/simulation viewer"),
+            tip=w.tr(
+                "Use the current 3D source or choose a file if none is available."
+            ),
         )
         w.close_3d_viewer_action = self._action_factory(
             w.tr("Close 3D View"),
@@ -568,9 +570,9 @@ class MenuViewAnalysisMixin:
             checked=False,
         )
         w.toggle_threejs_view_action = self._action_factory(
-            w.tr("3D View"),
+            w.tr("Show 3D View"),
             self._toggle_threejs_view,
-            tip=w.tr("Show or hide the current 3D view"),
+            tip=w.tr("Switch between the loaded 3D view and the canvas."),
             checkable=True,
             enabled=True,
             checked=False,
@@ -651,9 +653,11 @@ class MenuViewAnalysisMixin:
             tip=w.tr("Open the standalone Brain 3D point cloud viewer in a browser"),
         )
         w.threejs_example_two_mice_action = self._action_factory(
-            w.tr("Two Mice"),
+            w.tr("Mouse Behavior Simulator"),
             lambda: w.open_threejs_example("two_mice_html"),
-            tip=w.tr("Open an animated importmap-based Three.js point cloud"),
+            tip=w.tr(
+                "Simulate mouse behavior in configurable arenas with adjustable subjects and cameras."
+            ),
         )
         w.threejs_example_fly_brain_mouse_action = self._action_factory(
             w.tr("Fly-Brain Mouse"),
@@ -668,24 +672,91 @@ class MenuViewAnalysisMixin:
             tip=w.tr("Open the interactive 3D Swarm Command Center visualization"),
         )
         w.threejs_examples_menu = QtWidgets.QMenu(w.tr("3D Examples"), w)
-        w.threejs_examples_menu.addAction(w.threejs_example_helix_action)
-        w.threejs_examples_menu.addAction(w.threejs_example_wave_action)
-        w.threejs_examples_menu.addAction(w.threejs_example_sphere_action)
-        w.threejs_examples_menu.addAction(w.threejs_example_torus_stl_action)
-        w.threejs_examples_menu.addAction(w.threejs_example_flybody_action)
-        w.threejs_examples_menu.addAction(w.threejs_example_rat_ncap_payload_action)
-        w.threejs_examples_menu.addSeparator()
-        w.threejs_examples_menu.addAction(w.open_simulation_3d_viewer_action)
-        w.threejs_examples_menu.addAction(w.run_simulation_3d_viewer_action)
-        w.threejs_examples_menu.addAction(w.flybody_status_action)
-        w.threejs_examples_menu.addAction(w.install_flybody_action)
-        w.threejs_examples_menu.addAction(w.rat_ncap_status_action)
-        w.threejs_examples_menu.addSeparator()
-        w.threejs_examples_menu.addAction(w.threejs_example_brain_viewer_action)
-        w.threejs_examples_menu.addAction(w.threejs_example_two_mice_action)
-        w.threejs_examples_menu.addAction(w.threejs_example_fly_brain_mouse_action)
-        w.threejs_examples_menu.addAction(w.threejs_example_rat_ncap_action)
-        w.threejs_examples_menu.addAction(w.threejs_example_swarm_visualizer_action)
+        self._add_menu_sections(
+            w.threejs_examples_menu,
+            [
+                (
+                    w.threejs_example_fly_brain_mouse_action,
+                    w.threejs_example_flybody_action,
+                    w.threejs_example_rat_ncap_action,
+                    w.threejs_example_rat_ncap_payload_action,
+                ),
+                (
+                    w.threejs_example_brain_viewer_action,
+                    w.threejs_example_swarm_visualizer_action,
+                ),
+                (
+                    w.threejs_example_helix_action,
+                    w.threejs_example_sphere_action,
+                    w.threejs_example_wave_action,
+                    w.threejs_example_torus_stl_action,
+                ),
+            ],
+        )
+
+    def _build_3d_menu(self) -> QtWidgets.QMenu:
+        w = self._window
+        actions = self._actions
+        menu = QtWidgets.QMenu(w.tr("3D && Reconstruction"), w)
+        simulation = QtWidgets.QMenu(w.tr("Simulation"), menu)
+        self._add_menu_sections(
+            simulation,
+            [
+                (w.threejs_example_two_mice_action,),
+                (
+                    w.open_simulation_3d_viewer_action,
+                    w.run_simulation_3d_viewer_action,
+                    actions["sim2real_studio"],
+                ),
+                (w.flybody_status_action, w.install_flybody_action),
+                (w.rat_ncap_status_action,),
+            ],
+        )
+        brain = QtWidgets.QMenu(w.tr("Brain 3D"), menu)
+        self._add_menu_sections(
+            brain,
+            [
+                (actions["build_brain_3d_model"], actions["open_brain_3d_session"]),
+                (
+                    actions["regenerate_brain_3d_coronal"],
+                    actions["apply_coronal_edits_to_brain_3d"],
+                ),
+                (
+                    actions["brain_3d_create_region_on_plane"],
+                    actions["brain_3d_hide_region_on_plane"],
+                    actions["brain_3d_restore_region_on_plane"],
+                ),
+                (actions["open_brain_3d_preview"],),
+            ],
+        )
+        self._add_menu_sections(
+            menu,
+            [
+                (
+                    actions["open_3d"],
+                    w.open_3d_viewer_action,
+                    w.toggle_threejs_view_action,
+                ),
+                (w.threejs_examples_menu.menuAction(), simulation.menuAction()),
+                (
+                    brain.menuAction(),
+                    actions["sam3d_reconstruct"],
+                    actions["sam3d_settings"],
+                ),
+            ],
+        )
+        menu.aboutToShow.connect(self._sync_3d_view_action)
+        return menu
+
+    def _sync_3d_view_action(self) -> None:
+        # A visibility toggle must never start the default example on an empty session.
+        manager = getattr(self._window, "threejs_manager", None)
+        self._window.toggle_threejs_view_action.setEnabled(
+            manager is not None and manager.viewer_widget() is not None
+        )
+        self._set_checked_safely(
+            "toggle_threejs_view_action", self._is_threejs_view_active()
+        )
 
     def _settings_profile_action_specs(self) -> dict[str, dict[str, dict]]:
         workflows = {
@@ -786,27 +857,8 @@ class MenuViewAnalysisMixin:
         # VIEW MENU - Display toggles and 3D visualization
         # ============================================================
         w.menus.view.aboutToShow.connect(self._update_view_menu_states)
-        view_3d_menu = QtWidgets.QMenu(w.tr("3D && Reconstruction"), w)
-        self._add_menu_sections(
-            view_3d_menu,
-            [
-                (
-                    w.open_3d_viewer_action,
-                    w.close_3d_viewer_action,
-                ),
-                (w.threejs_examples_menu.menuAction(),),
-                (actions["sam3d_reconstruct"],),
-                (
-                    actions["build_brain_3d_model"],
-                    actions["open_brain_3d_session"],
-                    actions["regenerate_brain_3d_coronal"],
-                    actions["apply_coronal_edits_to_brain_3d"],
-                    actions["open_brain_3d_preview"],
-                ),
-            ],
-        )
         view_sections = [
-            (self._docks_menu.menuAction(),),
+            (self._docks_menu.menuAction(), self._build_3d_menu().menuAction()),
             (
                 w.actions.fitSelection,
                 w.actions.showAllPolygons,
@@ -832,7 +884,6 @@ class MenuViewAnalysisMixin:
                 w.patch_similarity_action,
                 w.pca_map_action,
             ),
-            (view_3d_menu.menuAction(),),
             (w.recording_menu.menuAction(),),
             (actions["glitter2"],),
         ]

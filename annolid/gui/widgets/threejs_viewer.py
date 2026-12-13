@@ -268,67 +268,74 @@ class ThreeJsViewerWidget(QtWidgets.QWidget):
     <canvas id="annolidThreeCanvas"></canvas>
   </div>
 
-  <div id="annolidThreeToolbar">
-    <div class="tool-group">
-      <button class="tool-btn" id="btnHome" title="Reset Camera">
-        <svg viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8h5z"/></svg>
+  <details id="annolidThreeToolbar" open>
+    <summary>3D controls</summary>
+    <div class="tool-rows">
+      <div class="tool-group" role="group" aria-label="View">
+        <span aria-hidden="true">View</span>
+        <button class="tool-btn" id="btnHome" aria-label="Reset Camera" title="Reset Camera">
+          <svg viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8h5z"/></svg>
+        </button>
+        <button class="tool-btn" id="btnViewX" aria-label="Sagittal (X) View" title="Sagittal (X) View">X</button>
+        <button class="tool-btn" id="btnViewY" aria-label="Coronal (Y) View" title="Coronal (Y) View">Y</button>
+        <button class="tool-btn" id="btnViewZ" aria-label="Axial (Z) View" title="Axial (Z) View">Z</button>
+      </div>
+      <div class="tool-group" role="group" aria-label="Flip">
+        <span aria-hidden="true">Flip</span>
+        <button class="tool-btn" id="btnFlipX" aria-label="Flip X" title="Flip X">X</button>
+        <button class="tool-btn" id="btnFlipY" aria-label="Flip Y" title="Flip Y">Y</button>
+        <button class="tool-btn" id="btnFlipZ" aria-label="Flip Z" title="Flip Z">Z</button>
+      </div>
+      <div class="tool-group" role="group" aria-label="Turn 90°">
+        <span aria-hidden="true">Turn 90°</span>
+        <button class="tool-btn" id="btnRotateX" aria-label="Rotate X 90°" title="Rotate X 90°">X</button>
+        <button class="tool-btn" id="btnRotateY" aria-label="Rotate Y 90°" title="Rotate Y 90°">Y</button>
+        <button class="tool-btn" id="btnRotateZ" aria-label="Rotate Z 90°" title="Rotate Z 90°">Z</button>
+      </div>
+      <div class="tool-group" id="toolGroupObjectTransform" role="group" aria-label="Position">
+        <span aria-hidden="true">Position</span>
+        <button class="tool-btn" id="btnToggleMoveMode" aria-pressed="false" title="Move mode (or hold Shift while dragging)" aria-label="Toggle move mode">
+          <svg viewBox="0 0 24 24" width="18" height="18">
+            <path fill="currentColor" d="M12 2l3 3h-2v4h4V7l3 3-3 3v-2h-4v4h2l-3 3-3-3h2v-4H7v2l-3-3 3-3v2h4V5H9l3-3z"/>
+          </svg>
+        </button>
+        <button class="tool-btn" id="btnCenterObject" title="Center loaded object" aria-label="Center object">
+          <svg viewBox="0 0 24 24" width="18" height="18">
+            <path fill="currentColor" d="M11 3v2.07A7.002 7.002 0 005.07 11H3v2h2.07A7.002 7.002 0 0011 18.93V21h2v-2.07A7.002 7.002 0 0018.93 13H21v-2h-2.07A7.002 7.002 0 0013 5.07V3h-2zm1 4a5 5 0 110 10 5 5 0 010-10zm0 3a2 2 0 100 4 2 2 0 000-4z"/>
+          </svg>
+        </button>
+        <button class="tool-btn" id="btnResetObjectMove" title="Reset object translation" aria-label="Reset object move">
+          <svg viewBox="0 0 24 24" width="18" height="18">
+            <path fill="currentColor" d="M12 5V2L7 7l5 5V9c2.76 0 5 2.24 5 5a5 5 0 01-8.66 3.54l-1.42 1.42A7 7 0 1019 14c0-3.87-3.13-7-7-7z"/>
+          </svg>
+        </button>
+      </div>
+      <div class="tool-group" role="group" aria-label="Display">
+        <span aria-hidden="true">Display</span>
+        <button class="tool-btn" id="btnToggleAxes" aria-pressed="false" aria-label="Toggle Axes" title="Toggle Axes">
+          <svg viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M13 1.07V9h7c.55 0 1 .45 1 1v2c0 .55-.45 1-1 1h-7v7.93c0 .55-.45 1-1 1h-2c-.55 0-1-.45-1-1V13H3c-.55 0-1-.45-1-1v-2c0-.55.45-1 1-1h7V1.07c0-.55.45-1 1-1h2c.55 0 1 .45 1 1z"/></svg>
+        </button>
+        <button class="tool-btn" id="btnToggleTheme" aria-pressed="false" aria-label="Light theme" title="Toggle Theme">
+          <svg viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M12 22c5.52 0 10-4.48 10-10S17.52 2 12 2 2 6.48 2 12s4.48 10 10 10zm1-17.93c3.94.49 7 3.85 7 7.93s-3.06 7.44-7 7.93V4.07z"/></svg>
+        </button>
+        <button class="tool-btn" id="btnToggleAutoRotate" aria-pressed="false" aria-label="Auto Rotate" title="Auto Rotate">
+          <svg viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M12 4V1L8 5l4 4V6c3.31 0 6 2.69 6 6 0 1.01-.25 1.97-.7 2.8l1.46 1.46A7.93 7.93 0 0020 12c0-4.42-3.58-8-8-8zm0 14c-3.31 0-6-2.69-6-6 0-1.01.25-1.97.7-2.8L5.24 7.74A7.93 7.93 0 004 12c0 4.42 3.58 8 8 8v3l4-4-4-4v3z"/></svg>
+        </button>
+        <button class="tool-btn" id="btnToggleRealtime" aria-pressed="true" aria-label="Toggle Real-time Updates" title="Toggle Real-time Updates">
+        <svg viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-1 14H9V8h2v8zm4 0h-2V8h2v8z"/></svg>
       </button>
-      <button class="tool-btn" id="btnViewX" title="Sagittal (X) View">X</button>
-      <button class="tool-btn" id="btnViewY" title="Coronal (Y) View">Y</button>
-      <button class="tool-btn" id="btnViewZ" title="Axial (Z) View">Z</button>
+      </div>
+      <div class="tool-group" role="group" aria-label="Inspect">
+        <span aria-hidden="true">Inspect</span>
+        <button class="tool-btn" id="btnToggleWireframe" aria-pressed="false" aria-label="Toggle Mesh Wireframe (W)" title="Toggle Mesh Wireframe (W)" hidden>Wire</button>
+        <button class="tool-btn" id="btnPointSizeDown" aria-label="Decrease Point Size ([)" title="Decrease Point Size ([)" hidden>P-</button>
+        <button class="tool-btn" id="btnPointSizeUp" aria-label="Increase Point Size (])" title="Increase Point Size (])" hidden>P+</button>
+        <button class="tool-btn" id="btnToggleVolumePanel" aria-pressed="false" aria-label="Volume Look" title="Volume Look" hidden>
+        <svg viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M4 7h10v2H4V7Zm0 8h16v2H4v-2Zm0-4h16v2H4v-2Zm12-5h4v4h-4V6Zm-6 8h4v4h-4v-4Z"/></svg>
+      </button>
+      </div>
     </div>
-    <div class="tool-sep"></div>
-    <div class="tool-group">
-      <button class="tool-btn" id="btnFlipX" title="Flip X">fX</button>
-      <button class="tool-btn" id="btnFlipY" title="Flip Y">fY</button>
-      <button class="tool-btn" id="btnFlipZ" title="Flip Z">fZ</button>
-    </div>
-    <div class="tool-sep"></div>
-    <div class="tool-group">
-      <button class="tool-btn" id="btnRotateX" title="Rotate X 90°">rX</button>
-      <button class="tool-btn" id="btnRotateY" title="Rotate Y 90°">rY</button>
-      <button class="tool-btn" id="btnRotateZ" title="Rotate Z 90°">rZ</button>
-    </div>
-    <div class="tool-sep"></div>
-    <div class="tool-group">
-      <button class="tool-btn" id="btnToggleAxes" title="Toggle Axes">
-        <svg viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M13 1.07V9h7c.55 0 1 .45 1 1v2c0 .55-.45 1-1 1h-7v7.93c0 .55-.45 1-1 1h-2c-.55 0-1-.45-1-1V13H3c-.55 0-1-.45-1-1v-2c0-.55.45-1 1-1h7V1.07c0-.55.45-1 1-1h2c.55 0 1 .45 1 1z"/></svg>
-      </button>
-      <button class="tool-btn" id="btnToggleTheme" title="Toggle Theme">
-        <svg viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M12 22c5.52 0 10-4.48 10-10S17.52 2 12 2 2 6.48 2 12s4.48 10 10 10zm1-17.93c3.94.49 7 3.85 7 7.93s-3.06 7.44-7 7.93V4.07z"/></svg>
-      </button>
-      <button class="tool-btn" id="btnToggleAutoRotate" title="Auto Rotate">
-        <svg viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M12 4V1L8 5l4 4V6c3.31 0 6 2.69 6 6 0 1.01-.25 1.97-.7 2.8l1.46 1.46A7.93 7.93 0 0020 12c0-4.42-3.58-8-8-8zm0 14c-3.31 0-6-2.69-6-6 0-1.01.25-1.97.7-2.8L5.24 7.74A7.93 7.93 0 004 12c0 4.42 3.58 8 8 8v3l4-4-4-4v3z"/></svg>
-      </button>
-      <button class="tool-btn" id="btnToggleWireframe" title="Toggle Mesh Wireframe (W)" hidden>WF</button>
-      <button class="tool-btn" id="btnPointSizeDown" title="Decrease Point Size ([)" hidden>P-</button>
-      <button class="tool-btn" id="btnPointSizeUp" title="Increase Point Size (])" hidden>P+</button>
-    </div>
-    <div class="tool-sep"></div>
-    <button class="tool-btn" id="btnToggleRealtime" title="Toggle Real-time Updates">
-      <svg viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-1 14H9V8h2v8zm4 0h-2V8h2v8z"/></svg>
-    </button>
-    <div class="tool-group" id="toolGroupObjectTransform">
-      <button class="tool-btn" id="btnToggleMoveMode" title="Move mode (or hold Shift while dragging)" aria-label="Toggle move mode">
-        <svg viewBox="0 0 24 24" width="18" height="18">
-          <path fill="currentColor" d="M12 2l3 3h-2v4h4V7l3 3-3 3v-2h-4v4h2l-3 3-3-3h2v-4H7v2l-3-3 3-3v2h4V5H9l3-3z"/>
-        </svg>
-      </button>
-      <button class="tool-btn" id="btnCenterObject" title="Center loaded object" aria-label="Center object">
-        <svg viewBox="0 0 24 24" width="18" height="18">
-          <path fill="currentColor" d="M11 3v2.07A7.002 7.002 0 005.07 11H3v2h2.07A7.002 7.002 0 0011 18.93V21h2v-2.07A7.002 7.002 0 0018.93 13H21v-2h-2.07A7.002 7.002 0 0013 5.07V3h-2zm1 4a5 5 0 110 10 5 5 0 010-10zm0 3a2 2 0 100 4 2 2 0 000-4z"/>
-        </svg>
-      </button>
-      <button class="tool-btn" id="btnResetObjectMove" title="Reset object translation" aria-label="Reset object move">
-        <svg viewBox="0 0 24 24" width="18" height="18">
-          <path fill="currentColor" d="M12 5V2L7 7l5 5V9c2.76 0 5 2.24 5 5a5 5 0 01-8.66 3.54l-1.42 1.42A7 7 0 1019 14c0-3.87-3.13-7-7-7z"/>
-        </svg>
-      </button>
-    </div>
-    <button class="tool-btn" id="btnToggleVolumePanel" title="Volume Look" hidden>
-      <svg viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M4 7h10v2H4V7Zm0 8h16v2H4v-2Zm0-4h16v2H4v-2Zm12-5h4v4h-4V6Zm-6 8h4v4h-4v-4Z"/></svg>
-    </button>
-  </div>
+  </details>
 
   <div id="annolidThreeIndicators">
     <div class="indicator" id="indRotate">Rotating</div>

@@ -1,6 +1,6 @@
-# Two-mouse Three.js simulation
+# Mouse Behavior Simulator
 
-Open **Three.js Examples → Two Mice** in the GUI, or ask Annolid Bot:
+Open **View → 3D & Reconstruction → Simulation → Mouse Behavior Simulator** in the GUI, or ask Annolid Bot:
 
 ```text
 open threejs example two mice

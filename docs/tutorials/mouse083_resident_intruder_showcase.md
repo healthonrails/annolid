@@ -175,7 +175,7 @@ Open the actual generated HTML5 report right in your browser:
 
 ## 7. Pairing Real Assays with 3D Simulation Twins
 
-Need ground-truth pose, body-part masks, or controlled occlusion scenarios before running a large cohort? Annolid ships an offline **Two-Mouse 3D Three.js Simulation** (`View → 3D Examples → Two Mice`) modeled on the same black C57BL/6 + white BALB/c paradigm, plus **Fly-Brain LIF Connectome Mode** and **Instance Body Part Segmentation** evaluation benchmarks.
+Need ground-truth pose, body-part masks, or controlled occlusion scenarios before running a large cohort? Annolid ships an offline **Mouse Behavior Simulator** (`View → 3D & Reconstruction → Simulation → Mouse Behavior Simulator`) modeled on the same black C57BL/6 + white BALB/c paradigm, plus **Fly-Brain LIF Connectome Mode** and **Instance Body Part Segmentation** evaluation benchmarks.
 
 ### Two-Mouse 3D Pose & Benchmark Twin
 

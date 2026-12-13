@@ -35,7 +35,7 @@ Depending on your research goal, Annolid lets you work in **both directions**:
 
 | Goal | Starting Input | Best Workflow in Annolid | Jump To |
 | --- | --- | --- | --- |
-| Explore an interactive 3D Mouse, Rat, or Fly twin immediately | None (built-in) | **View → 3D & Reconstruction → 3D Examples** | [Step 1](#step-1-launch-and-customize-an-interactive-3d-digital-twin-gui) |
+| Explore an interactive 3D Mouse, Rat, or Fly twin immediately | None (built-in) | **View → 3D & Reconstruction** → **Simulation** for mice or **3D Examples** for rats and flies | [Step 1](#step-1-launch-and-customize-an-interactive-3d-digital-twin-gui) |
 | Clone your lab arena & camera into a 3D twin to train pose/part models | 1+ unlabeled `.mp4` videos | **AI & Models → Sim-to-Real Studio…** / `annolid-run sim2real` | [Step 2](#step-2-clone-your-lab-video-into-a-matched-3d-digital-twin-sim-to-real) |
 | Drive a 3D digital twin from tracked real-animal video poses | Tracked `pose.ndjson` (+ optional `depth.ndjson`) | **Run Simulation to 3D Viewer…** / `annolid-run predict simulation_runner` | [Step 3](#step-3-drive-a-3d-digital-twin-from-real-animal-tracking-real-to-sim) |
 | Run in-silico spinal ablations, optogenetics, or associative learning | Python script | `annolid.simulation` (`RatNCAPController`, `FlyBrainController`) | [Step 4](#step-4-run-in-silico-biomechanical-and-neural-circuit-experiments-python) |
@@ -62,12 +62,16 @@ Install optional backends only when you need headless synthetic rendering or MuJ
 
 The fastest way to create and explore a 3D digital twin is inside Annolid's built-in offline Three.js 3D viewer.
 
-### 1A. Mouse 3D Digital Twin (Multi-Strain & 10 Arenas)
+Under **View → 3D & Reconstruction**, use **Open 3D File…** to choose a file or **View Current Source in 3D…** to open a supported image or TIFF stack from the canvas. Uncheck **Show 3D View** to return to the canvas and check it again to resume the loaded view.
+
+In the embedded model viewer, expand or collapse **3D controls** with a click or by pressing Enter while the heading has focus. **View** changes the camera, **Flip** and **Turn 90°** transform the model, and **Position** moves or recenters it. **Inspect** shows tools for the loaded data, such as wireframe for meshes and point size for point clouds.
+
+### 1A. Mouse 3D Digital Twin (Multi-Strain & 12 Arenas)
 
 1. Launch Annolid (`annolid`).
-2. Open **View → 3D & Reconstruction → 3D Examples → Two Mice** (or type `open threejs example two mice` in **Annolid Bot**).
+2. Open **View → 3D & Reconstruction → Simulation → Mouse Behavior Simulator** (or type `open threejs example two mice` in **Annolid Bot**).
 3. Use the **Simulation Controls** drawer in the top-right corner to build your digital twin setup:
-   - **Arena:** Switch live among 10 calibrated neuroscience apparatuses—`Open Field`, `Home Cage (Bedding)`, `Circular Open Field`, `Elevated Plus Maze`, `Y-Maze`, `T-Maze`, `Three-Chamber Social`, `Light-Dark Box`, `Barnes Maze`, and `Novel Object (NOR)`.
+   - **Arena:** Choose from 12 arenas, including `Open Field`, `Home Cage (Bedding)`, `Circular Open Field`, `Elevated Plus Maze`, `Y-Maze`, `T-Maze`, `Three-Chamber Social`, `Light-Dark Box`, `Barnes Maze`, and `Novel Object (NOR)`.
    - **Subjects & Coats:** Spawn 1–6 subjects, choose coat strains (such as black `C57BL/6` and white `BALB/c`), and adjust **Proportions**, **Fur Detail**, and optional neuroscience **Headstage / Miniscope** attachments.
    - **Behavior & Camera:** Switch gaits (`walk`, `trot`, `gallop`), toggle **Pose Skeleton Overlay** (13 anatomical keypoints), adjust slow-motion playback (`0.25×`–`1.5×`), or attach a follow camera to any mouse.
 
@@ -92,7 +96,7 @@ The fastest way to create and explore a 3D digital twin is inside Annolid's buil
 ### 1C. *Drosophila* FlyBody 3D Twin & Connectome Optogenetics
 
 1. Open **View → 3D & Reconstruction → 3D Examples → FlyBody 3D Example** to inspect the articulated 3D *Drosophila* twin with interactive timeline scrubbing and 3D camera controls.
-2. Open **View → 3D & Reconstruction → 3D Examples → Fly-Brain → Mouse** to experiment with Annolid's **LIF Spiking Connectome** panel—trigger live Chrimson optogenetic buttons (`Walk DNp09`, `Moonwalk MDN`, `Freeze Pair1`, `Groom aDN1`, `Escape LC4→DNp01`) and `Reward (PAM DA)` / `Punish (PPL1 DA)` associative Mushroom Body plasticity while watching real-time neural spike rasters drive the 3D body.
+2. Open **View → 3D & Reconstruction → 3D Examples → Fly-Brain Mouse** to experiment with Annolid's **LIF Spiking Connectome** panel—trigger live Chrimson optogenetic buttons (`Walk DNp09`, `Moonwalk MDN`, `Freeze Pair1`, `Groom aDN1`, `Escape LC4→DNp01`) and `Reward (PAM DA)` / `Punish (PPL1 DA)` associative Mushroom Body plasticity while watching real-time neural spike rasters drive the 3D body.
 
 ![FlyBody 3D Drosophila digital twin inside Annolid's Three.js simulation viewer with timeline and camera controls](../imgs/showcase/sim_flybody_3d.png)
 *Figure 5: Articulated Drosophila FlyBody 3D digital twin inside Annolid's Three.js viewer with timeline scrubbing and joint telemetry.*
@@ -218,10 +222,10 @@ annolid-run predict simulation_runner \
 
 Or run and view directly inside Annolid's desktop GUI:
 
-1. Open **View → 3D & Reconstruction → 3D Examples → Run Simulation to 3D Viewer…**.
+1. Open **View → 3D & Reconstruction → Simulation → Run Simulation to 3D Viewer…**.
 2. Pick **Backend** (`Rat NCAP (Rat v2)`, `FlyBody`, or `Identity`), browse to your **Input** (`pose.ndjson`), **Mapping** (`.yaml`), optional **Depth** (`depth.ndjson`), set **Smoothing** (`one_euro` or `kalman`), and choose an **Output** `.ndjson` path.
 3. Click **OK** to fit the 3D digital twin and stream it straight into the Three.js 3D viewer.
-4. To reopen any saved digital twin rollout later, click **View → 3D & Reconstruction → 3D Examples → Open FlyBody / Simulation Output…** and choose your `.ndjson` or `.json` file.
+4. To reopen any saved digital twin rollout later, click **View → 3D & Reconstruction → Simulation → Open Simulation Output…** and choose your `.ndjson` or `.json` file.
 
 ---
 
@@ -329,7 +333,7 @@ from annolid.simulation import (
 - **Low GPU memory in the 3D viewer:** Reduce **Fur Detail** before spawning additional mice, or switch **Quality Mode** down in the Mouse 3D control drawer.
 - **Keep exploring:**
   - [Digital Animal 3D Twins & Neural Control](../digital_animal_neurocontrol.md)
-  - [Two-Mouse 3D Simulation](../two_mice_simulation.md)
+  - [Mouse Behavior Simulator](../two_mice_simulation.md)
   - [Rat NCAP 3D Simulation](../simulation_rat_ncap.md)
   - [Simulation and FlyBody](../simulation_flybody.md)
   - [Sim-to-Real Studio (3D Simulation → Colab)](../sim2real_colab_workflow.md)

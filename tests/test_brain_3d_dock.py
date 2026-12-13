@@ -196,3 +196,23 @@ def test_brain_3d_session_dock_quick_state_buttons_emit_expected_state() -> None
         ]
     finally:
         dock.close()
+
+
+def test_region_edits_require_a_loaded_plane_and_selection():
+    _ensure_qapp()
+    dock = Brain3DSessionDockWidget()
+    try:
+        dock.set_summary(region_count=1, source_page_count=1, plane_count=2)
+        assert not dock.create_region_button.isEnabled()
+        dock.set_regions([{"region_id": "r1"}])
+        assert dock.create_region_button.isEnabled()
+        dock.set_regions([])
+        assert not dock.hide_region_button.isEnabled()
+        assert not dock.state_combo.isEnabled()
+        assert dock.open_preview_button.isEnabled()
+        dock.set_summary(region_count=1, source_page_count=1, plane_count=0)
+        dock.set_regions([{"region_id": "r1"}])
+        assert not dock.apply_state_button.isEnabled()
+        assert dock.rebuild_button.isEnabled()
+    finally:
+        dock.close()

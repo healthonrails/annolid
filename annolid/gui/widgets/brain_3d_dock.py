@@ -31,44 +31,63 @@ class Brain3DSessionDockWidget(QtWidgets.QDockWidget):
         self.summary_label = QtWidgets.QLabel("", container)
         self.summary_label.setWordWrap(True)
         layout.addWidget(self.summary_label)
-        self.highlight_summary_label = QtWidgets.QLabel("", container)
-        self.highlight_summary_label.setWordWrap(True)
-        layout.addWidget(self.highlight_summary_label)
-
         plane_row = QtWidgets.QHBoxLayout()
         plane_row.addWidget(QtWidgets.QLabel("Coronal Plane", container))
         self.plane_spin = QtWidgets.QSpinBox(container)
+        self.plane_spin.setAccessibleName("Coronal plane")
         self.plane_spin.setRange(0, 0)
         self.plane_spin.valueChanged.connect(self._on_plane_changed)
         plane_row.addWidget(self.plane_spin, stretch=1)
         layout.addLayout(plane_row)
 
+        highlight_row = QtWidgets.QHBoxLayout()
+        highlight_row.addWidget(QtWidgets.QLabel("Highlight", container))
+        self.highlight_mode_combo = QtWidgets.QComboBox(container)
+        self.highlight_mode_combo.setAccessibleName("Highlight")
+        self.highlight_mode_combo.addItem("Selection only", "region_only")
+        self.highlight_mode_combo.addItem("Same label group", "label_group")
+        self.highlight_mode_combo.currentIndexChanged.connect(
+            self._emit_highlight_mode_changed
+        )
+        highlight_row.addWidget(self.highlight_mode_combo, stretch=1)
+        layout.addLayout(highlight_row)
+
+        self.highlight_summary_label = QtWidgets.QLabel("", container)
+        self.highlight_summary_label.setWordWrap(True)
+        layout.addWidget(self.highlight_summary_label)
+
         self.region_list = QtWidgets.QListWidget(container)
+        self.region_list.setSizePolicy(
+            QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Ignored
+        )
+        self.region_list.setMinimumHeight(4 * self.region_list.fontMetrics().height())
         self.region_list.currentItemChanged.connect(self._on_region_selection_changed)
         layout.addWidget(self.region_list, stretch=1)
+
+        self.region_list.setAccessibleName("Regions on current plane")
+        self.region_group = QtWidgets.QGroupBox(
+            "Selected region on this plane", container
+        )
+        region_layout = QtWidgets.QVBoxLayout(self.region_group)
+        layout.addWidget(self.region_group)
 
         state_row = QtWidgets.QHBoxLayout()
         state_row.addWidget(QtWidgets.QLabel("State", container))
         self.state_combo = QtWidgets.QComboBox(container)
+        self.state_combo.setAccessibleName("Region state")
         self.state_combo.addItem("Present", "present")
         self.state_combo.addItem("Hidden", "hidden")
         self.state_combo.addItem("Created", "created")
         state_row.addWidget(self.state_combo, stretch=1)
-        self.apply_state_button = QtWidgets.QPushButton("Apply Region State", container)
+        self.apply_state_button = QtWidgets.QPushButton("Apply", container)
         self.apply_state_button.clicked.connect(self._emit_apply_region_state)
         state_row.addWidget(self.apply_state_button)
-        layout.addLayout(state_row)
+        region_layout.addLayout(state_row)
 
-        quick_state_row = QtWidgets.QGridLayout()
-        self.create_region_button = QtWidgets.QPushButton(
-            "Create Region On Plane", container
-        )
-        self.hide_region_button = QtWidgets.QPushButton(
-            "Hide Region On Plane", container
-        )
-        self.restore_region_button = QtWidgets.QPushButton(
-            "Restore Region On Plane", container
-        )
+        quick_state_row = QtWidgets.QHBoxLayout()
+        self.create_region_button = QtWidgets.QPushButton("Create", container)
+        self.hide_region_button = QtWidgets.QPushButton("Hide", container)
+        self.restore_region_button = QtWidgets.QPushButton("Restore", container)
         self.create_region_button.clicked.connect(
             lambda: self._emit_direct_region_state("created")
         )
@@ -78,23 +97,14 @@ class Brain3DSessionDockWidget(QtWidgets.QDockWidget):
         self.restore_region_button.clicked.connect(
             lambda: self._emit_direct_region_state("present")
         )
-        quick_state_row.addWidget(self.create_region_button, 0, 0)
-        quick_state_row.addWidget(self.hide_region_button, 0, 1)
-        quick_state_row.addWidget(self.restore_region_button, 1, 0, 1, 2)
-        layout.addLayout(quick_state_row)
+        quick_state_row.addWidget(self.create_region_button)
+        quick_state_row.addWidget(self.hide_region_button)
+        quick_state_row.addWidget(self.restore_region_button)
+        region_layout.addLayout(quick_state_row)
 
-        highlight_row = QtWidgets.QHBoxLayout()
-        highlight_row.addWidget(QtWidgets.QLabel("Highlight", container))
-        self.highlight_mode_combo = QtWidgets.QComboBox(container)
-        self.highlight_mode_combo.addItem("Selection only", "region_only")
-        self.highlight_mode_combo.addItem("Selection + same label group", "label_group")
-        self.highlight_mode_combo.currentIndexChanged.connect(
-            self._emit_highlight_mode_changed
-        )
-        highlight_row.addWidget(self.highlight_mode_combo, stretch=1)
-        layout.addLayout(highlight_row)
-
-        actions_row = QtWidgets.QGridLayout()
+        model_group = QtWidgets.QGroupBox("Model and preview", container)
+        layout.addWidget(model_group)
+        actions_row = QtWidgets.QGridLayout(model_group)
         self.rebuild_button = QtWidgets.QPushButton("Build Model", container)
         self.rebuild_button.clicked.connect(self.rebuildRequested.emit)
         self.regenerate_button = QtWidgets.QPushButton("Regenerate Coronal", container)
@@ -107,25 +117,24 @@ class Brain3DSessionDockWidget(QtWidgets.QDockWidget):
         self.open_preview_button.clicked.connect(self.openPreviewRequested.emit)
         actions_row.addWidget(self.rebuild_button, 0, 0)
         actions_row.addWidget(self.regenerate_button, 0, 1)
-        actions_row.addWidget(self.apply_edits_button, 1, 0, 1, 2)
-        actions_row.addWidget(self.open_preview_button, 2, 0, 1, 2)
-        layout.addLayout(actions_row)
+        actions_row.addWidget(self.apply_edits_button, 1, 0)
+        actions_row.addWidget(self.open_preview_button, 1, 1)
 
-        self.setWidget(container)
+        scroll = QtWidgets.QScrollArea(self)
+        scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(container)
+        self.setWidget(scroll)
         self._set_enabled(False)
 
     def _set_enabled(self, enabled: bool) -> None:
         self.plane_spin.setEnabled(bool(enabled))
         self.region_list.setEnabled(bool(enabled))
-        self.state_combo.setEnabled(bool(enabled))
-        self.apply_state_button.setEnabled(bool(enabled))
+        self.region_group.setEnabled(enabled and bool(self.selected_region_id()))
         self.regenerate_button.setEnabled(bool(enabled))
         self.apply_edits_button.setEnabled(bool(enabled))
         self.open_preview_button.setEnabled(bool(enabled))
         self.highlight_mode_combo.setEnabled(bool(enabled))
-        self.create_region_button.setEnabled(bool(enabled))
-        self.hide_region_button.setEnabled(bool(enabled))
-        self.restore_region_button.setEnabled(bool(enabled))
 
     def set_summary(
         self,
@@ -172,7 +181,7 @@ class Brain3DSessionDockWidget(QtWidgets.QDockWidget):
                 source = str(region.get("source", "model") or "model")
                 points = int(region.get("points_count", 0) or 0)
                 item = QtWidgets.QListWidgetItem(
-                    f"{label} | state={state} | source={source} | points={points}"
+                    f"{label} · {state} · {source} · {points} points"
                 )
                 item.setData(QtCore.Qt.UserRole, region_id)
                 self.region_list.addItem(item)
@@ -234,7 +243,7 @@ class Brain3DSessionDockWidget(QtWidgets.QDockWidget):
                 if str(self.state_combo.itemData(idx) or "") == state:
                     self.state_combo.setCurrentIndex(idx)
                     break
-        self.apply_state_button.setEnabled(bool(region_id))
+        self.region_group.setEnabled(self.plane_spin.isEnabled() and bool(region_id))
         if not bool(getattr(self, "_suppress_region_selection_signal", False)):
             self.regionSelectionChanged.emit(str(region_id or ""))
 

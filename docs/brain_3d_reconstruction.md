@@ -17,16 +17,16 @@ This is an additive workflow. Existing 2D annotation projects still work as befo
 ## Quick Start
 
 1. Open your sagittal stack and annotations in Annolid.
-2. Go to `View -> Build Brain 3D Model...`.
+2. Go to `View -> 3D & Reconstruction -> Brain 3D -> Build Brain 3D Model...`.
 3. Configure output and smoothing/snapping settings.
 4. Click OK to build the canonical model.
-5. Open the dock with `View -> Open Brain 3D Session`.
-6. Generate or refresh coronal planes with `View -> Regenerate Coronal Planes`.
-7. Optionally open the 3D preview with `View -> Open Brain 3D Preview`.
+5. Open the dock with `View -> 3D & Reconstruction -> Brain 3D -> Open Brain 3D Session`.
+6. Generate or refresh coronal planes with `View -> 3D & Reconstruction -> Brain 3D -> Regenerate Coronal Planes`.
+7. Optionally open the 3D preview with `View -> 3D & Reconstruction -> Brain 3D -> Open Brain 3D Preview`.
 
 ## Main Actions
 
-These actions are available in `View`:
+These actions are available in `View -> 3D & Reconstruction -> Brain 3D`:
 
 - `Build Brain 3D Model...`
 - `Open Brain 3D Session`
@@ -37,7 +37,7 @@ These actions are available in `View`:
 - `Hide Region On Plane`
 - `Restore Region On Plane`
 
-The Brain 3D Session dock also includes Create/Hide/Restore buttons.
+In the Brain 3D Session dock, choose a coronal plane and select a region to enable **Create**, **Hide**, and **Restore**. The **Model and preview** group applies edits to the model and opens the preview.
 
 ## Build Settings Explained
 
@@ -118,7 +118,7 @@ When comparing generated coronal contours to reference coronal TIFF overlays:
 
 ### “No Brain 3D model found”
 
-Run `View -> Build Brain 3D Model...` first.
+Run `View -> 3D & Reconstruction -> Brain 3D -> Build Brain 3D Model...` first.
 
 ### Coronal edits do not seem to persist
 

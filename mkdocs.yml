@@ -98,7 +98,7 @@ nav:
       - Video Depth Anything: video_depth_anything.md
       - Brain 3D Reconstruction: brain_3d_reconstruction.md
       - Simulation and FlyBody: simulation_flybody.md
-      - Two-Mouse 3D Simulation: two_mice_simulation.md
+      - Mouse Behavior Simulator: two_mice_simulation.md
       - Rat NCAP 3D Simulation: simulation_rat_ncap.md
       - Digital Animal 3D Twins & Neural Control: digital_animal_neurocontrol.md
       - Create 3D Animal Digital Twins (Tutorial): tutorials/create_3d_animal_digital_twins.md
