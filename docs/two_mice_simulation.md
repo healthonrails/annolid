@@ -7,18 +7,28 @@ open threejs example two mice
 ```
 
 The scene starts with a black C57BL/6 mouse and a snow-ivory BALB/c mouse on a
-matte anti-glare arena floor with curled aspen wood shavings. Models include
-multi-layer clumped fur with anisotropic guard-hair sheen, a sleek tapered skull
-with split upper-lip cushions, recessed oral cleft, curved ivory incisors, and
-tucked lower lip/chin, strain-calibrated rhinarium and almond palpebral rims,
-unified cupped vascularized ear pinnae, a monotonically tapered cervical bridge, crouched furred limbs with grounded articulated paws,
-mystacial and supraorbital vibrissae, and a countershaded annular-ringed tail.
-Exploration includes wall following, active rhythmic whisking, pauses to sniff,
-social investigation, rearing, and grooming. This is a procedural visualization,
-not a validated animal biomechanics model. Heart rate and respiration in the HUD
-are illustrative estimates.
+matte arena floor with curled aspen shavings. The mice follow walls, pause to
+sniff, investigate each other, rear, and groom. The animation is procedural.
+Its movements have not been validated against measured animal biomechanics.
+Heart rate and respiration in the HUD are illustrative estimates.
 
 ![Two-Mouse Three.js 3D simulation showing procedural C57BL/6 and BALB/c mice on an aspen-bedded open-field floor](imgs/showcase/sim_two_mice_arena.png)
+
+## Anatomy and movement
+
+- During grooming, the lower incisors, lip, and chin move together on a jaw
+  hinge. The upper incisors stay fixed as the lips part and the tongue extends.
+- The elbows, wrists, and knees fold early in a step. The toes curl as the paw
+  lifts and spread on landing. Each toe carries its own pad and curved claw.
+  During face washing the forepaws turn inward to follow the muzzle and cheeks.
+- The tail lifts as the mouse accelerates and settles more slowly as it stops.
+  Its tapered, rounded tip follows the last segment of the tail.
+
+To step through a face wash, open
+`two_mice.html?dataset=1&seed=20260713&fps=30&grooming_qa=face-wash`.
+Call `window.annolidPoseDataset.setFrame(i)` in the browser console with
+increasing frame numbers starting at 0. Sampling at 30 fps makes the brief
+tongue and paw movements easier to see.
 
 ### Fur, bedding and rendering cost
 
@@ -36,9 +46,9 @@ to check the shoulder, flank, haunch, and paw profiles. These inspection views
 hide the tail and the second subject. Use ordinary dataset mode for exports.
 
 Paw contact shadows follow the projected soles and fade as the feet lift.
-Shadows are excluded from the segmentation masks. The revised ear and muzzle
-geometry can change projected landmark coordinates and mask boundaries.
-Record the simulator revision with each dataset to reproduce those labels.
+Segmentation masks follow toe flexion and exclude the shadows. Changes to the
+geometry and motion can shift mask edges and projected keypoints. Record the
+simulator revision with each dataset to reproduce those labels.
 
 The open field uses instanced shavings with shaded edges. Each paw batches its
 fixed pads together while individual toes still flex. The tail solver reuses

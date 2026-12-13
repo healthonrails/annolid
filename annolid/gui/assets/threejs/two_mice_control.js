@@ -422,15 +422,20 @@ export function decodeLocomotorTargets(cpg, drive, {
     const x = state.stroke * amp * turnScale * direction;
     // Settling swings still clear the floor even when the drive is gone.
     const h = state.lift * clamp(0.40 + 0.60 * amp, 0, 1) * (1 + gallopBoost * 0.5);
-    // Mid-stance push-off cue (late stance retraction adds natural ankle/carpal drive).
-    const pushOff = state.stance ? Math.max(0, (state.progress - 0.55) / 0.45) * amp : 0;
+    // Carry late-stance extension through toe-off instead of dropping it
+    // at phase wrap. Fold the elbow and knee early, then reach for landing.
+    const pushPhase = state.stance
+      ? clamp((state.progress - 0.55) / 0.45, 0, 1)
+      : 1 - clamp(state.progress / 0.28, 0, 1);
+    const pushOff = pushPhase * pushPhase * (3 - 2 * pushPhase) * amp;
+    const fold = h * (1 + 0.34 * Math.cos(Math.PI * state.progress));
 
     if (limb[1] === 'H') {
       // Hindlimbs counter-step laterally opposite the forequarters during turns (+rotZ moves paw +X left).
       const hindTurnLat = -turn * state.stroke * latTurnAmp * 0.72;
       out[`hip_flex_${limb}`] = -0.24 - (0.24 + gallopBoost * 0.16) * x;
       out[`hip_abduct_${limb}`] = sideSign * 0.03 * h + hindTurnLat;
-      out[`knee_flex_${limb}`] = 0.56 + 0.26 * h - 0.06 * pushOff;
+      out[`knee_flex_${limb}`] = 0.56 + 0.26 * fold - 0.06 * pushOff;
       out[`ankle_flex_${limb}`] = -0.34 - 0.14 * h + 0.08 * x - 0.07 * pushOff;
       out[`toe_flex_${limb}`] = 0.02 + 0.22 * h - 0.05 * x + 0.06 * pushOff;
     } else {
@@ -440,8 +445,8 @@ export function decodeLocomotorTargets(cpg, drive, {
       out[`shoulder_protract_${limb}`] = 0.042 * x + 0.014 * h;
       out[`shoulder_flex_${limb}`] = 0.38 - (0.22 + gallopBoost * 0.12) * x;
       out[`shoulder_abduct_${limb}`] = -sideSign * (0.04 + 0.03 * h) + sideSign * sway + foreTurnLat;
-      out[`elbow_flex_${limb}`] = -0.74 - 0.20 * h + 0.04 * pushOff;
-      out[`wrist_flex_${limb}`] = 0.24 + 0.34 * h + 0.05 * x - 0.05 * pushOff;
+      out[`elbow_flex_${limb}`] = -0.74 - 0.20 * fold + 0.04 * pushOff;
+      out[`wrist_flex_${limb}`] = 0.24 + 0.34 * fold + 0.05 * x - 0.05 * pushOff;
       out[`carpal_flex_${limb}`] = 0.12 + 0.18 * h - 0.04 * x + 0.05 * pushOff;
     }
   }

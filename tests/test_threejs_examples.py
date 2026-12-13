@@ -162,10 +162,14 @@ def test_two_mice_example_preserves_subject_appearance_and_render_readiness():
     assert "const legLengthScale = params.legLength" in source
     assert "paw.name = isFore ? 'connected-forepaw' : 'connected-hindpaw'" in source
     assert "rootBridge.name = isFore ? 'forepaw-root-bridge'" in source
-    assert "mergeIndexedGeometries([phalanxGeo, toeTip])" in model_source
     assert "toe.add(digit);" in model_source
-    assert "toe.add(toePad);" in source
-    assert "toe.add(claw);" in source
+    # Body-part masks must follow flexing toes, including intermediate poses.
+    mask_shader = source.split("function getSegmentationIdMaterial(", 1)[1].split(
+        "fragmentShader:", 1
+    )[0]
+    assert "#include <morphtarget_pars_vertex>" in mask_shader
+    assert "#include <morphtarget_vertex>" in mask_shader
+    assert "vec4(transformed, 1.0)" in mask_shader
     assert "paw._groundContact = groundContact;" in source
     assert "paw.add(toeTip)" not in source
     assert "paw.position.set(sign * 0.035, -0.13, 0.07)" in source

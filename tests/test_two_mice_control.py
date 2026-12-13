@@ -385,3 +385,23 @@ def test_scapular_protraction_and_turning_lateral_stepping_match_body_kinematics
     # Left turn (+turn) shifts forelimbs toward +X (+rotZ) and hindlimbs toward -X (-rotZ) on touchdown.
     assert result["leftTurnForeAbductL"] > result["rightTurnForeAbductL"] + 0.12
     assert result["leftTurnHindAbductL"] < result["rightTurnHindAbductL"] - 0.08
+
+
+def test_limb_targets_do_not_snap_at_toe_off():
+    result = run_control(
+        """
+        const cpg = new C.MouseLimbCPG({ gait: 'walk' });
+        function targets(p) {
+          cpg.phases.fill(p);
+          return C.decodeLocomotorTargets(cpg, { turn: 0, speedNorm: 0.6, direction: 1 }, { amplitude: 1 });
+        }
+        const before = targets(1 - 1e-7), after = targets(1e-7);
+        const delta = Math.max(...Object.keys(before).map(k => Math.abs(after[k] - before[k])));
+        const early = targets((1 - cpg.duty) * 0.33);
+        const late = targets((1 - cpg.duty) * 0.67);
+        console.log(JSON.stringify({delta, early, late}));
+        """
+    )
+    assert result["delta"] < 0.0001
+    assert result["early"]["knee_flex_LH"] > result["late"]["knee_flex_LH"]
+    assert result["early"]["elbow_flex_LF"] < result["late"]["elbow_flex_LF"]

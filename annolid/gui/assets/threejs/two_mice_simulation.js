@@ -227,6 +227,14 @@ function smoothstepScalar(edge0, edge1, x) {
   return t * t * (3 - 2 * t);
 }
 
+// Smooth speed changes in simulation time. A tail that has just been
+// carried high should settle more gradually than it lifts into a run.
+export function stepTailCarry(carry, speedFraction, dt) {
+  const target = smoothstepScalar(0.45, 0.92, speedFraction);
+  const rate = target > carry ? 12 : 7;
+  return carry + (target - carry) * -Math.expm1(-rate * Math.max(0, dt));
+}
+
 function lerpScalar(a, b, t) {
   return a + (b - a) * t;
 }
@@ -488,12 +496,12 @@ export function evaluateGroomingKinematics(mode, elapsed, {
   // Coupled head kinematics (relative to upright seated torso pitch ~ -0.68 rad):
   // - Head bows visibly down below horizontal (cervical pitch up to ~1.06 rad!)
   //   as both paws sweep high over the crown/ears in Stage III, then lifts back
-  //   to ~0.70 rad as paws descend to the mouth to lick.
+  //   as the paws descend to the mouth to lick.
   // - Head actively counter-yaws & rolls cheek INTO the higher wiping paw in Stage II.
   const overheadDuck = nwOverhead * Math.pow(washStroke, 1.15) * 0.36;
   const lickNod = nwLick * (0.05 + 0.05 * Math.sin(thetaLickL));
   const headPitch = clampScalar(
-    0.66
+    0.75
       + washStroke * 0.16
       + overheadDuck
       + pawLick * 0.09
@@ -504,8 +512,10 @@ export function evaluateGroomingKinematics(mode, elapsed, {
   // Present wiping cheek forward (-pawLead yaw) and press cheek firmly into paw (-pawLead roll).
   const headYaw = clampScalar(-pawLead * (0.20 + nwCheek * 0.22), -0.42, 0.42);
   const headRoll = clampScalar(-pawLead * (0.11 + nwCheek * 0.15), -0.28, 0.28);
-  const headOffsetY = -(0.055 + washStroke * 0.028 + overheadDuck * 0.14 + pawLick * 0.026);
-  const headOffsetZ = -(0.045 + overheadDuck * 0.10 + pawLick * 0.022);
+  // Draw the muzzle back between the rising wrists so the forelimbs can
+  // reach the lips without lengthening either segment of the arm.
+  const headOffsetY = -(0.065 + washStroke * 0.028 + overheadDuck * 0.14 + pawLick * 0.026);
+  const headOffsetZ = -(0.17 + overheadDuck * 0.10 + pawLick * 0.022);
 
   // Ear fold-back peaks right as each paw passes high and posterior near the ear rim.
   const earFoldL = clampScalar(

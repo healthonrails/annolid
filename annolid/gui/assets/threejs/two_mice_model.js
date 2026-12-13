@@ -2234,7 +2234,7 @@ export function createMouseModel(THREE, annolidShaders, random) {
       ? furCol.clone().lerp(new THREE.Color(0xfbf7f4), 0.50)
       : new THREE.Color(pawSkinColor).lerp(new THREE.Color(0xdad2cc), 0.42);
     const geo = new THREE.ConeGeometry(
-      hairRadius ?? (hairLength * (isUndercoat ? 0.098 : 0.073)),
+      hairRadius ?? (hairLength * (isUndercoat ? 0.062 : 0.049)),
       hairLength,
       3
     );
@@ -2332,6 +2332,36 @@ export function createMouseModel(THREE, annolidShaders, random) {
     return inst;
   }
 
+  function shapeDorsalHand(hv, pawScale) {
+    const zN = THREE.MathUtils.clamp((hv.z / 0.098 + 1) * 0.5, 0, 1);
+    const xNorm = THREE.MathUtils.clamp(hv.x / 0.098, -1, 1);
+    const isDorsal = hv.y > 0;
+    // Subtle 4-ray metacarpal relief on the dorsum
+    const rayRidge = isDorsal
+      ? Math.pow(Math.max(0, Math.cos(xNorm * Math.PI * 3.5)), 2.0) * 0.0045 * zN
+      : 0;
+    hv.x *= (0.54 + zN * 0.42) * pawScale;
+    hv.y *= (isDorsal ? 0.34 : 0.42) * (1.0 - zN * 0.16);
+    hv.z *= 1.18 * pawScale;
+    hv.y += rayRidge - zN * zN * 0.025;
+  }
+
+  function shapeDorsalFoot(fv, pawScale) {
+    const zN = THREE.MathUtils.clamp((fv.z / 0.118 + 1) * 0.5, 0, 1);
+    const xNorm = THREE.MathUtils.clamp(fv.x / 0.118, -1, 1);
+    const isDorsal = fv.y > 0;
+    const widthProfile = 0.52 + Math.pow(zN, 0.85) * 0.30;
+    const rayRidge = isDorsal
+      ? Math.pow(Math.max(0, Math.cos(xNorm * Math.PI * 4.5)), 2.0) * 0.0052
+        * THREE.MathUtils.smoothstep(zN, 0.20, 0.90)
+      : 0;
+    fv.x *= widthProfile * pawScale;
+    fv.y *= (isDorsal ? 0.30 : 0.42) + (1.0 - zN) * 0.07;
+    fv.z *= 1.66 * pawScale;
+    // Natural plantar arch + gentle downward taper toward the distal metatarsal heads
+    fv.y += rayRidge + Math.sin(zN * Math.PI) * 0.008 - zN * 0.020;
+  }
+
   function createPawDorsalMicroFur(isFore, pawScale, strain, furColor, density, sideSign) {
     if (density <= 0) return new THREE.Group();
     const count = Math.floor((isFore ? 150 : 230) * Math.max(0.45, density));
@@ -2340,7 +2370,7 @@ export function createMouseModel(THREE, annolidShaders, random) {
       (isFore ? 0x6A31F100 : 0x6A31F200) + (sideSign > 0 ? 1 : 2)
     );
     const hairLen = (isFore ? 0.022 : 0.026) * pawScale;
-    const geo = new THREE.ConeGeometry(hairLen * 0.10, hairLen, 3);
+    const geo = new THREE.ConeGeometry(hairLen * 0.047, hairLen, 3);
     geo.translate(0, hairLen * 0.5, 0);
     softenFurBladeNormals(geo, 0, 0.80, 0, 0.35);
     // Real murine dorsal paw micro-hairs are fine, pale silky-ivory to warm silver,
@@ -2349,7 +2379,7 @@ export function createMouseModel(THREE, annolidShaders, random) {
     const coatHsl = {}; coat.getHSL(coatHsl);
     const paleSilk = new THREE.Color(strain.pawColor ?? '#e6b0a7').lerp(
       new THREE.Color(0xf9f5f2),
-      coatHsl.l > 0.65 ? 0.78 : 0.62
+      coatHsl.l > 0.65 ? 0.47 : 0.20
     );
     const proxTint = coatHsl.l > 0.65
       ? paleSilk.clone().lerp(coat, 0.55)
@@ -2371,26 +2401,16 @@ export function createMouseModel(THREE, annolidShaders, random) {
     for (let i = 0; i < count; i++) {
       const zFrac = Math.pow(rng(), 0.88); // 0 = proximal wrist/tarsus, 1 = knuckle line
       const u = (rng() - 0.5) * 2.0; // [-1, 1] across width
-      const lateralEllip = Math.sqrt(Math.max(0.08, 1.0 - u * u * 0.78));
-      let x;
-      let y;
-      let z;
-      if (isFore) {
-        const halfW = THREE.MathUtils.lerp(0.044, 0.068, zFrac) * pawScale;
-        x = u * halfW;
-        z = THREE.MathUtils.lerp(-0.042, 0.104, zFrac) * pawScale;
-        const archY = 0.011 * lateralEllip * (1.0 - zFrac * 0.42) - zFrac * zFrac * 0.014;
-        y = -0.018 + archY;
-      } else {
-        const halfW = THREE.MathUtils.lerp(0.046, 0.082, zFrac) * pawScale;
-        x = u * halfW;
-        z = THREE.MathUtils.lerp(-0.185, 0.175, zFrac) * pawScale;
-        const archY = 0.015 * lateralEllip * (1.0 - zFrac * 0.36)
-          + Math.sin(zFrac * Math.PI) * 0.006 - zFrac * 0.014;
-        y = -0.019 + archY;
-      }
-      dummy.position.set(x, y, z);
-      dir.set(u * 0.18 + (rng() - 0.5) * 0.08, 0.10 - zFrac * 0.14, 0.96).normalize();
+      // Sample the deformed skin so hair roots follow the arch.
+      const radius = isFore ? 0.098 : 0.118;
+      const z = zFrac * 1.38 - 0.84;
+      const x = u * 0.86 * Math.sqrt(1 - z * z);
+      dummy.position.set(x, Math.sqrt(1 - x * x - z * z), z).multiplyScalar(radius);
+      if (isFore) shapeDorsalHand(dummy.position, pawScale);
+      else shapeDorsalFoot(dummy.position, pawScale);
+      dummy.position.y -= 0.024;
+      dummy.position.z += isFore ? 0.048 : 0.064;
+      dir.set(u * 0.14 + (rng() - 0.5) * 0.12, 0.16 - zFrac * 0.20, 0.96).normalize();
       dummy.quaternion.setFromUnitVectors(up, dir);
       const lenScale = THREE.MathUtils.lerp(1.12, 0.52, zFrac) * (0.76 + rng() * 0.42);
       dummy.scale.set(0.85, lenScale, 0.85);
@@ -2401,6 +2421,138 @@ export function createMouseModel(THREE, annolidShaders, random) {
       inst.instanceColor.setXYZ(i, col.r * shade, col.g * shade, col.b * shade);
     }
     return inst;
+  }
+
+  // Local +Z points out of the muzzle. Keep the maxilla fixed and hinge the
+  // entire lower arcade about a point behind the chin.
+  function createMouth(coat, noseColor) {
+    const group = new THREE.Group();
+    group.name = 'murine-mouth-assembly';
+    const labial = new THREE.MeshStandardMaterial({
+      color: noseColor.clone().multiplyScalar(0.46),
+      roughness: 0.58,
+    });
+    const shadow = new THREE.MeshStandardMaterial({ color: 0x32141c, roughness: 0.94 });
+    const enamel = new THREE.MeshStandardMaterial({
+      color: 0xdeb375, roughness: 0.29, vertexColors: true,
+    });
+    const tissue = new THREE.MeshStandardMaterial({ color: 0xb75e67, roughness: 0.38 });
+    const add = (parent, name, geometry, material, x, y, z) => {
+      const mesh = new THREE.Mesh(geometry, material);
+      mesh.name = name;
+      mesh.position.set(x, y, z);
+      parent.add(mesh);
+      return mesh;
+    };
+    const ellipsoid = (x, y, z) => new THREE.SphereGeometry(1, 24, 16).scale(x, y, z);
+    const cavity = deform(ellipsoid(0.068, 0.012, 0.021), v => {
+      const side = v.x / 0.068;
+      v.y *= 1 - 0.72 * side * side;
+      v.z -= 0.022 * side * side;
+    });
+    const recess = add(group, 'oral-cleft-recess', cavity,
+      shadow, 0, -0.004, -0.01);
+    const jaw = new THREE.Group();
+    jaw.name = 'mandible';
+    jaw.position.set(0, 0.028, -0.27);
+    group.add(jaw);
+    const chin = new THREE.Group();
+    chin.name = 'lower-lip-and-chin';
+    chin.position.copy(jaw.position).negate();
+    jaw.add(chin);
+    // Taper the tint across the muzzle to meet the shaded facial mesh.
+    function shadePad(surface, upper) {
+      const pos = surface.attributes.position;
+      const colors = new THREE.BufferAttribute(new Float32Array(pos.count * 3), 3);
+      for (let i = 0; i < pos.count; i++) {
+        const t = THREE.MathUtils.smoothstep(pos.getY(i), -0.01, 0.055);
+        const tone = upper ? 0.96 - 0.21 * t : 1 - 0.10 * t;
+        colors.setXYZ(i, tone, tone * (1 - 0.06 * t), tone * (1 - 0.08 * t));
+      }
+      surface.setAttribute('color', colors);
+      return surface;
+    }
+    add(chin, 'furred-chin-cushion', shadePad(ellipsoid(0.094, 0.043, 0.084), false),
+      coat, 0, -0.040, -0.063);
+    const lowerLip = deform(ellipsoid(0.066, 0.006, 0.014), v => {
+      const side = Math.abs(v.x) / 0.066;
+      v.y -= 0.007 * side ** 2;
+      v.z -= 0.029 * side ** 2;
+    });
+    add(chin, 'mucosal-lower-lip', lowerLip, labial, 0, -0.011, 0.014);
+
+    // Rounded labial face with a paler worn edge and a bevel on the inside.
+    function incisor(width, height, depth, direction) {
+      const geo = new THREE.BoxGeometry(width, height, depth, 8, 10, 4);
+      const tint = new THREE.BufferAttribute(new Float32Array(geo.attributes.position.count * 3), 3);
+      let index = 0;
+      deform(geo, v => {
+        const s = 0.5 - direction * v.y / height;
+        const x = v.x * 2 / width;
+        const front = v.z / depth + 0.5;
+        v.z += (0.26 * (1 - x * x) + 0.21 * Math.sin(s * Math.PI) - 0.14 * s * s) * depth;
+        v.y += direction * height * s ** 4 * (0.26 * (1 - front) + 0.06 * x * x);
+        v.x *= 0.91 + 0.09 * Math.sin(Math.PI * s);
+        const edge = THREE.MathUtils.smoothstep(s, 0.78, 1);
+        tint.setXYZ(index++, 1, 0.85 + 0.42 * edge, 0.68 + 1.45 * edge);
+      });
+      geo.setAttribute('color', tint);
+      return geo;
+    }
+    const upper = incisor(0.022, 0.028, 0.014, 1);
+    const lower = incisor(0.018, 0.029, 0.012, -1);
+    // A shallow split at the midline and receding mouth corners. Continue
+    // the upper pads back into the snout so no tooth roots show at rest.
+    const lipEdge = t => -0.008 + 0.003 * Math.exp(-((t / 0.14) ** 2)) - 0.014 * t * t;
+    const lipDepth = t => 0.021 - 0.049 * t * t;
+    const cushion = deform(ellipsoid(0.072, 0.053, 0.052), v => {
+      const x = v.x + 0.034;
+      const t = Math.max(0, x / 0.090);
+      v.x = x < 0 ? x * 0.035 : x;
+      v.y += 0.047 + lipEdge(t);
+      v.z += lipDepth(t) - 0.024 - Math.max(0, v.y - 0.020) * 0.86;
+    });
+    shadePad(cushion, true);
+    const margin = deform(ellipsoid(0.046, 0.0025, 0.005), v => {
+      const t = (v.x / 0.046 + 1) * 0.5;
+      v.y += lipEdge(t);
+      v.z += lipDepth(t);
+    });
+    const lips = [1, -1].map(side => {
+      const label = side > 0 ? 'left' : 'right';
+      add(group, label + '-upper-incisor', upper, enamel, side * 0.0113, 0.010, 0.009);
+      add(chin, label + '-lower-incisor', lower, enamel, side * 0.0093, -0.018, -0.004);
+      const lip = new THREE.Group();
+      lip.scale.x = side;
+      group.add(lip);
+      add(lip, label + '-upper-lip-lobe', cushion, coat, 0, 0, 0);
+      add(lip, label + '-upper-lip-margin', margin, labial, 0.045, 0, 0);
+      return lip;
+    });
+    const tongueGeo = deform(ellipsoid(0.022, 0.0075, 0.049), v => {
+      const t = v.z / 0.049;
+      v.x *= 1 - t * 0.15;
+      v.y += 0.006 * t * t - 0.0016 * Math.exp(-((v.x / 0.004) ** 2));
+    });
+    const tongue = add(group, 'tongue', tongueGeo, tissue, 0, 0, 0);
+    function setOralPose(lick, sniff = 0) {
+      const open = THREE.MathUtils.clamp(lick, 0, 1);
+      jaw.rotation.x = 0.155 * open;
+      recess.scale.y = 0.64 + 2.16 * open;
+      recess.position.y = -0.004 - 0.018 * open;
+      for (const lip of lips) {
+        lip.position.y = 0.014 * open + 0.001 * sniff;
+        lip.position.x = lip.scale.x * (0.0006 + 0.0005 * open);
+      }
+      // The tongue clears the incisor edges only after the jaw opens.
+      const reach = THREE.MathUtils.smoothstep(open, 0.26, 1);
+      tongue.visible = reach > 0;
+      tongue.position.set(0, -0.012 - 0.012 * open, -0.047 + 0.094 * reach);
+      tongue.rotation.x = 0.24 * reach;
+      tongue.scale.y = 0.42 + 0.58 * reach;
+    }
+    setOralPose(0);
+    return { group, setOralPose };
   }
 
   function createPaw(mat, isFore = false, strain = {}, furColor = null, side = 'L', density = 1.0) {
@@ -2476,19 +2628,7 @@ export function createMouseModel(THREE, annolidShaders, random) {
       // Sculpted murine dorsal manus with integrated metacarpal ray contours
       // and soft interdigital slope down toward the knuckle web.
       const dorsalHandGeo = new THREE.SphereGeometry(0.098, 22, 20);
-      deform(dorsalHandGeo, (hv) => {
-        const zN = THREE.MathUtils.clamp((hv.z / 0.098 + 1) * 0.5, 0, 1);
-        const xNorm = THREE.MathUtils.clamp(hv.x / 0.098, -1, 1);
-        const isDorsal = hv.y > 0;
-        // Subtle 4-ray metacarpal relief on the dorsum
-        const rayRidge = isDorsal
-          ? Math.pow(Math.max(0, Math.cos(xNorm * Math.PI * 3.5)), 2.0) * 0.0045 * zN
-          : 0;
-        hv.x *= (0.54 + zN * 0.42) * pawScale;
-        hv.y *= (isDorsal ? 0.34 : 0.30) * (1.0 - zN * 0.16);
-        hv.z *= 1.18 * pawScale;
-        hv.y += rayRidge - zN * zN * 0.025;
-      });
+      deform(dorsalHandGeo, v => shapeDorsalHand(v, pawScale));
       const dorsalHand = new THREE.Mesh(dorsalHandGeo, pawDorsalMat);
       dorsalHand.name = 'forepaw-dorsal-hand';
       dorsalHand.position.set(0, -0.024, 0.048);
@@ -2528,21 +2668,7 @@ export function createMouseModel(THREE, annolidShaders, random) {
       // Sleek elongated plantigrade murine pes: slender calcaneal heel tapering
       // smoothly across an arched metatarsus with integrated 5-ray dorsal relief.
       const dorsalFootGeo = new THREE.SphereGeometry(0.118, 24, 22);
-      deform(dorsalFootGeo, (fv) => {
-        const zN = THREE.MathUtils.clamp((fv.z / 0.118 + 1) * 0.5, 0, 1);
-        const xNorm = THREE.MathUtils.clamp(fv.x / 0.118, -1, 1);
-        const isDorsal = fv.y > 0;
-        const widthProfile = 0.52 + Math.pow(zN, 0.85) * 0.30;
-        const rayRidge = isDorsal
-          ? Math.pow(Math.max(0, Math.cos(xNorm * Math.PI * 4.5)), 2.0) * 0.0052
-            * THREE.MathUtils.smoothstep(zN, 0.20, 0.90)
-          : 0;
-        fv.x *= widthProfile * pawScale;
-        fv.y *= (isDorsal ? 0.30 : 0.28) + (1.0 - zN) * 0.07;
-        fv.z *= 1.66 * pawScale;
-        // Natural plantar arch + gentle downward taper toward the distal metatarsal heads
-        fv.y += rayRidge + Math.sin(zN * Math.PI) * 0.008 - zN * 0.020;
-      });
+      deform(dorsalFootGeo, v => shapeDorsalFoot(v, pawScale));
       const dorsalFoot = new THREE.Mesh(dorsalFootGeo, pawDorsalMat);
       dorsalFoot.name = 'hindpaw-dorsal-foot';
       dorsalFoot.position.set(0, -0.024, 0.064);
@@ -2552,13 +2678,13 @@ export function createMouseModel(THREE, annolidShaders, random) {
       // Elongated plantar sole + 6 true murine plantar pads (calcaneal heel,
       // 2 asymmetric metatarsal pads, and 4 interdigital cushions) kissing the floor.
       const sole = new THREE.Mesh(unitSphere16, padMat);
-      sole.scale.set(0.098 * 0.66 * pawScale, 0.098 * 0.22, 0.098 * 1.54 * pawScale);
+      sole.scale.set(0.098 * 0.66 * pawScale, 0.098 * 0.24, 0.098 * 1.76 * pawScale);
       sole.position.set(0, -0.066, 0.064);
       paw.add(sole);
 
       const heelPad = new THREE.Mesh(unitSphere12, padMat);
-      heelPad.scale.set(0.042 * 0.76, 0.042 * 0.34, 0.042 * 1.04);
-      heelPad.position.set(0, -0.064, -0.140 * pawScale);
+      heelPad.scale.set(0.042 * 0.76, 0.042 * 0.50, 0.042 * 1.52);
+      heelPad.position.set(0, -0.056, -0.140 * pawScale);
       paw.add(heelPad);
 
       const midPad = new THREE.Mesh(unitSphere12, padMat);
@@ -2602,7 +2728,7 @@ export function createMouseModel(THREE, annolidShaders, random) {
     const spread = baseSpread * pawSpreadMul * pawScale;
 
     const clawLocalMat = clawMat.clone();
-    clawLocalMat.color.set(strain.clawColor ?? 0xf0e7dc);
+    clawLocalMat.color.set(strain.clawColor ?? 0xf0e7dc).lerp(pawBaseColor, 0.28);
 
     // Anatomically handed murine digit formulas (indexed medial -> lateral):
     // Forepaw (manus): D2..D5 (D3 longest, D5 shortest & splayed) + medial pollex above.
@@ -2629,80 +2755,81 @@ export function createMouseModel(THREE, annolidShaders, random) {
       toe.name = `${isFore ? 'fore' : 'hind'}-digit-${i + 1}`;
       const toeLen = (isFore ? 0.140 : 0.194)
         * (strain.toeLenMul ?? 1.0) * spec.lenMul * pawScale;
-      const toeRadius = (isFore ? 0.0118 : 0.0132) * spec.radMul;
-
-      // Multi-phalanx sculpted digit: slender proximal/middle phalanges with subtle
-      // PIP/DIP interphalangeal joint swells and a graceful downward arch onto the pad.
-      const phalanxGeo = new THREE.CapsuleGeometry(toeRadius, toeLen, 6, 14, 9);
-      deform(phalanxGeo, (pv) => {
-        const yN = THREE.MathUtils.clamp((pv.y + toeLen * 0.5) / Math.max(0.01, toeLen), 0, 1);
-        const pipSwell = Math.exp(-Math.pow((yN - 0.40) / 0.11, 2.0)) * 0.09;
-        const dipSwell = Math.exp(-Math.pow((yN - 0.74) / 0.10, 2.0)) * 0.07;
-        const taper = (1.06 - yN * 0.34) * (1.0 + pipSwell + dipSwell);
-        pv.x *= taper;
-        pv.z *= taper * 0.90;
-        // After rotation.x = +PI/2, local +Z maps to toe -Y (toward the floor):
-        // gently arch over the proximal/middle phalanx and curve the distal tip onto the floor.
-        pv.z += -Math.sin(yN * Math.PI * 0.88) * 0.008 + Math.pow(yN, 2.1) * 0.024;
+      // A single continuous surface from the web to the digital pulp. Slight
+      // changes in girth describe the joints without beads at the fingertips.
+      const toeRadius = (isFore ? 0.0148 : 0.0165) * spec.radMul;
+      const shaft = new THREE.CapsuleGeometry(toeRadius, toeLen, 4, 12, 18);
+      shaft.rotateX(Math.PI / 2);
+      shaft.translate(0, 0, toeLen * 0.46);
+      const arch = t => 0.010 * Math.sin(t * Math.PI) - 0.034 * t * t;
+      deform(shaft, v => {
+        const t = THREE.MathUtils.clamp(v.z / (toeLen * 0.92), 0, 1);
+        const bump = (center, span) => Math.exp(-(((t - center) / span) ** 2));
+        const taper = 1.16 - 0.48 * t + 0.19 * bump(0.41, 0.09)
+          + 0.12 * bump(0.72, 0.08) + 0.23 * bump(0.98, 0.13);
+        v.x *= taper;
+        v.y = v.y * taper * 0.91 + arch(t);
       });
-      phalanxGeo.rotateX(Math.PI / 2);
-      phalanxGeo.translate(0, 0, toeLen * 0.46);
 
-      // Subtle dorsal metapodial-phalangeal knuckle web blending toe into dorsal paw
-      const knuckle = new THREE.Mesh(unitSphere10, pawDorsalMat);
-      knuckle.scale.set(toeRadius * 1.18 * 1.06, toeRadius * 1.18 * 0.70, toeRadius * 1.18 * 1.15);
-      knuckle.position.set(0, -0.002, 0.006);
-      toe.add(knuckle);
-
-      // Rounded fleshy apical digital bulb curving smoothly to kiss the floor
-      const toeTip = unitSphere10.clone()
-        .scale(toeRadius * 0.96 * 1.02, toeRadius * 0.96 * 0.82, toeRadius * 0.96 * 1.08)
-        .translate(0, -0.022, toeLen + toeRadius * 0.24);
-      const digit = new THREE.Mesh(mergeIndexedGeometries([phalanxGeo, toeTip]), pawFleshMat);
+      // Bend the distal half around the knuckle. A precomputed morph blends
+      // the crease, while a rigid pivot carries the pad and claw together.
+      const joint = new THREE.Group();
+      joint.name = 'distal-phalange';
+      joint.position.set(0, arch(0.42), toeLen * 0.92 * 0.42);
+      toe.add(joint);
+      const curlAngle = 0.56;
+      const curled = deform(shaft.clone(), v => {
+        const weight = THREE.MathUtils.smoothstep(v.z / toeLen, 0.27, 0.51);
+        const a = curlAngle * weight;
+        const y = v.y - joint.position.y, z = v.z - joint.position.z;
+        v.y = joint.position.y + Math.cos(a) * y - Math.sin(a) * z;
+        v.z = joint.position.z + Math.sin(a) * y + Math.cos(a) * z;
+      });
+      shaft.morphAttributes.position = [curled.attributes.position];
+      shaft.morphAttributes.normal = [curled.attributes.normal];
+      const digit = new THREE.Mesh(shaft, pawFleshMat);
       digit.castShadow = true;
       toe.add(digit);
 
-      // Ventral apical digital friction pad beneath the fingertip
       const toePad = new THREE.Mesh(unitSphere10, padMat);
-      toePad.scale.set(toeRadius * 1.10 * 0.94, toeRadius * 1.10 * 0.50, toeRadius * 1.10 * 1.06);
-      toePad.position.set(0, -0.028, toeLen * 0.84);
-      toe.add(toePad);
+      toePad.name = 'digital-pad';
+      toePad.scale.set(toeRadius * 0.98, toeRadius * 0.58, toeRadius * 1.42);
+      toePad.position.set(0, -0.042, toeLen * 0.89).sub(joint.position);
+      joint.add(toePad);
 
-      // Tapered, laterally compressed, downward-curved keratin falcula claw
-      // emerging cleanly from the dorsal unguicular sheath.
-      const clawLength = (isFore ? 0.032 : 0.042) * (0.88 + spec.lenMul * 0.14);
-      const clawRadius = (isFore ? 0.0044 : 0.0052) * spec.radMul;
-      const clawGeo = new THREE.CapsuleGeometry(clawRadius, clawLength, 5, 10, 7);
+      // Embed the broad root in the nail bed, then sweep the tip down.
+      const clawLength = (isFore ? 0.022 : 0.028) * (0.88 + spec.lenMul * 0.14);
+      const clawRadius = toeRadius * 0.59;
+      const clawGeo = new THREE.CapsuleGeometry(clawRadius, clawLength, 4, 10, 8);
       clawGeo.translate(0, clawLength * 0.5, 0);
-      deform(clawGeo, (cv) => {
-        const yN = THREE.MathUtils.clamp(
-          (cv.y + clawRadius) / (clawLength + clawRadius * 2),
-          0,
-          1
-        );
-        // Laterally compressed keratin blade tapering cleanly to a fine crescent point
-        cv.x *= (0.76 - yN * 0.62);
-        cv.z *= (1.06 - yN * 0.72);
-        // Downward crescent falcula curve (+Z maps to -Y after rotation.x = +PI/2)
-        cv.z += Math.pow(yN, 1.85) * (isFore ? 0.015 : 0.018);
+      deform(clawGeo, v => {
+        const t = THREE.MathUtils.clamp((v.y + clawRadius) / (clawLength + clawRadius * 2), 0, 1);
+        v.x *= 0.89 - t * 0.82;
+        v.z = v.z * (1.12 - t) + t ** 2.25 * 0.020;
       });
       const claw = new THREE.Mesh(clawGeo, clawLocalMat);
-      claw.rotation.x = Math.PI / 2 + (isFore ? 0.22 : 0.19);
-      claw.position.set(0, -0.020, toeLen + toeRadius * 0.16);
+      claw.name = 'claw';
+      claw.rotation.x = Math.PI / 2 + 0.08;
+      claw.position.set(0, -0.028, toeLen * 0.92 + toeRadius * 0.78).sub(joint.position);
       claw.castShadow = true;
-      toe.add(claw);
+      joint.add(claw);
 
       const xPos = sideSign * spec.xMul * spread;
       const zPos = ((isFore ? 0.106 : 0.178) - spec.zBack) * pawScale;
-      const yPos = (isFore ? -0.036 : -0.038) + spec.zBack * 0.06;
+      const yPos = (isFore ? -0.039 : -0.044) - spec.zBack * 0.06;
       const baseRotY = sideSign * spec.yaw;
-      const baseRotX = isFore ? 0.11 + spec.zBack * 0.35 : 0.09 + spec.zBack * 0.25;
+      const baseRotX = isFore ? 0.085 : 0.075;
       toe.position.set(xPos, yPos, zPos);
       toe.rotation.y = baseRotY;
       toe.rotation.x = baseRotX;
       paw.add(toe);
       toes.push({
         group: toe,
+        setCurl(amount) {
+          const flex = THREE.MathUtils.clamp(amount, 0, 1);
+          joint.rotation.x = flex * curlAngle;
+          digit.morphTargetInfluences[0] = flex;
+        },
         baseRotX,
         baseRotY,
         spreadSign: sideSign * Math.sign(spec.xMul || (i - (digitSpecs.length - 1) * 0.5)),
@@ -2724,6 +2851,21 @@ export function createMouseModel(THREE, annolidShaders, random) {
       groomingContact.position.set(0, -0.056, 0.15);
       paw.add(groomingContact);
       paw._groomingContact = groomingContact;
+      paw.poseFaceWash = (arc, amount, target) => {
+        // Map each sweep onto the same surface as the skull. Leave room for
+        // the cheek fur and bring the pads together under the lip at the low point.
+        const muzzle = THREE.MathUtils.smoothstep(arc.z, 0.32, 0.62);
+        // Touch the lips with the distal pads, then wipe with the palm.
+        groomingContact.position.set(0, -0.056 - 0.042 * muzzle, 0.15 + 0.064 * muzzle);
+        target.set(arc.x, arc.y + 0.05, arc.z * (0.64 + 0.36 * muzzle)).normalize();
+        deformHead(target);
+        target.x += sideSign * (0.075 - 0.05 * muzzle);
+        target.y -= 0.035 * muzzle;
+        target.z += 0.024 * muzzle;
+        // Rotate around the long axis of the paw, keeping the pads against
+        // the face as the digits travel from the muzzle up to the brow.
+        paw.rotation.z = -sideSign * (1.77 + 0.54 * muzzle) * amount;
+      };
     }
     return paw;
   }
@@ -2819,7 +2961,7 @@ export function createMouseModel(THREE, annolidShaders, random) {
 
     const forearmProfile = yN => {
       const flexorBelly = Math.exp(-Math.pow((yN - 0.70) / 0.30, 2.0)) * 0.28;
-      const t = 0.48 + Math.pow(yN, 0.85) * 0.48 + flexorBelly * 0.80;
+      const t = 0.55 + Math.pow(yN, 0.85) * 0.41 + flexorBelly * 0.88;
       return {
         rx: 0.092 * thickness * t * 0.94,
         rz: 0.092 * thickness * t * 1.08,
@@ -3120,7 +3262,7 @@ export function createMouseModel(THREE, annolidShaders, random) {
     // to the low grounded calcaneal hock (replaces the exposed 45-deg bare stick).
     const crusLen = 0.168;
     const crusProfile = yN => {
-      const t = 0.88 + yN * 0.18;
+      const t = 0.94 + yN * 0.28 + 0.12 * Math.sin(yN * Math.PI);
       return {
         rx: 0.054 * thickness * t * 0.92,
         rz: 0.054 * thickness * t * 1.06,
@@ -3332,15 +3474,15 @@ export function createMouseModel(THREE, annolidShaders, random) {
         const length = THREE.MathUtils.lerp(row.minLength, row.maxLength, caudalFrac)
           * (0.90 + random() * 0.20);
         const rootJitter = random() - 0.5;
-        const liftJitter = (random() - 0.5) * 0.14;
-        const rootY = row.y + (rostralFrac - 0.5) * 0.018 + rootJitter * 0.014;
+        const liftJitter = (random() - 0.5) * 0.21;
+        const rootY = row.y + (rostralFrac - 0.5) * 0.018 + rootJitter * 0.026;
         const rootZ = row.z + (rostralFrac - 0.5) * 0.11 + (random() - 0.5) * 0.014;
         const forward = row.forward * (0.70 + rostralFrac * 0.46)
           + (random() - 0.5) * 0.036;
         const droop = row.droop * (0.75 + caudalFrac * 0.42)
           + (random() - 0.5) * 0.022;
         const start = new THREE.Vector3(
-          sign * (0.010 + caudalFrac * 0.022 + rowIndex * 0.002),
+          sign * (-0.048 + caudalFrac * 0.025 + rowIndex * 0.002),
           rootY,
           rootZ
         );
@@ -3365,7 +3507,7 @@ export function createMouseModel(THREE, annolidShaders, random) {
             rootZ + forward * 0.20 - backSweep
           )
         );
-        const rootRadius = 0.0027 + caudalFrac * 0.0010;
+        const rootRadius = 0.0015 + caudalFrac * 0.0009;
         geometries.push(createTaperedWhiskerGeometry(curve, 12, rootRadius, 0.00028, 5));
       }
     });
@@ -4489,6 +4631,7 @@ export function createMouseModel(THREE, annolidShaders, random) {
     neckGeo,
     cervicalCoreGeo,
     rebuildSharedAnatomyGeometries,
+    createMouth,
     createForelimbChain,
     createHindlimbChain,
     createAnatomicalWhiskers,

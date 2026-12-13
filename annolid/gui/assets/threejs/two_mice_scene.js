@@ -13,6 +13,7 @@ import {
   FixedStepClock,
   wallNormalForce,
   stepPlanarMotion,
+  stepTailCarry,
   computeBodyContactResponse,
   STANCE_CONTACT_LIMITS,
   evaluateSpinePoint,
@@ -213,6 +214,7 @@ const {
   neckGeo,
   cervicalCoreGeo,
   rebuildSharedAnatomyGeometries,
+  createMouth,
   createForelimbChain,
   createHindlimbChain,
   createAnatomicalWhiskers,
@@ -519,7 +521,9 @@ function tailSurfaceRadiusAt(p, thickness = 1.0) {
 function createDynamicTailTubeGeometry(segmentCount, radialSegments = 14) {
   const ringCount = segmentCount + 1;
   const ringStride = radialSegments + 1;
-  const sideVertexCount = ringCount * ringStride;
+  // Two extra latitude rings round off the end without adding joints to
+  // the contact solver or changing the final landmark.
+  const sideVertexCount = (ringCount + 2) * ringStride;
   const capStride = radialSegments + 1;
   const startCapOffset = sideVertexCount;
   const endCapOffset = startCapOffset + capStride;
@@ -531,15 +535,15 @@ function createDynamicTailTubeGeometry(segmentCount, radialSegments = 14) {
   const uvs = new Float32Array(vertexCount * 2);
   const indices = [];
 
-  for (let ring = 0; ring < ringCount; ring++) {
-    const v = ring / segmentCount;
+  for (let ring = 0; ring < ringCount + 2; ring++) {
+    const v = ring <= segmentCount ? ring / segmentCount : 1 + (ring - segmentCount) * 0.002;
     for (let side = 0; side <= radialSegments; side++) {
       const vertex = ring * ringStride + side;
       uvs[vertex * 2] = side / radialSegments;
       uvs[vertex * 2 + 1] = v;
     }
   }
-  for (let ring = 0; ring < segmentCount; ring++) {
+  for (let ring = 0; ring < segmentCount + 2; ring++) {
     const row = ring * ringStride;
     const nextRow = (ring + 1) * ringStride;
     for (let side = 0; side < radialSegments; side++) {
@@ -595,7 +599,7 @@ function createDynamicTailTubeGeometry(segmentCount, radialSegments = 14) {
   return geometry;
 }
 
-function updateDynamicTailTubeGeometry(geometry, points, thickness = 1.0, shading = null) {
+function updateDynamicTailTubeGeometry(geometry, points, thickness, shading, uniformRadius = null) {
   const state = geometry.userData.tailTube;
   if (!state || points.length < state.ringCount) return;
   const positions = geometry.attributes.position.array;
@@ -680,9 +684,9 @@ function updateDynamicTailTubeGeometry(geometry, points, thickness = 1.0, shadin
     binormals[frameOffset + 2] = bz;
 
     const frac = ring / (ringCount - 1);
-    const radius = tailSurfaceRadiusAt(frac, thickness);
+    const radius = uniformRadius ?? tailSurfaceRadiusAt(frac, thickness);
     // Subtle dorsoventral muscular ovality at sacral base fading to circular distally.
-    const ovality = 1.0 - THREE.MathUtils.smoothstep(frac, 0.0, 0.30);
+    const ovality = uniformRadius == null ? 1.0 - THREE.MathUtils.smoothstep(frac, 0.0, 0.30) : 0;
     const dorsalScale = 1.0 - ovality * 0.07;
     const lateralScale = 1.0 + ovality * 0.07;
     const rootBlend = 1.0 - THREE.MathUtils.smoothstep(frac, 0.0, 0.16);
@@ -710,6 +714,7 @@ function updateDynamicTailTubeGeometry(geometry, points, thickness = 1.0, shadin
       vertexNormals[vertexOffset + 1] = rny;
       vertexNormals[vertexOffset + 2] = rnz;
 
+      if (uniformRadius != null) continue;
       // Strain-aware murine countershading + subtle vascular lateral blush + root/tip gradient.
       const lateralBand = Math.pow(Math.abs(sine), 1.6) * (1.0 - frac * 0.42);
       if (isDark) {
@@ -736,49 +741,39 @@ function updateDynamicTailTubeGeometry(geometry, points, thickness = 1.0, shadin
     }
   }
 
-  const tipDomeExtrude = tailSurfaceRadiusAt(1.0, thickness) * 0.85;
-  for (const cap of [
-    { ring: 0, offset: state.startCapOffset, center: state.startCenter, sign: -1, extrude: 0 },
-    { ring: ringCount - 1, offset: state.endCapOffset, center: state.endCenter, sign: 1, extrude: tipDomeExtrude },
-  ]) {
-    const frameOffset = cap.ring * 3;
-    const centerOffset = cap.center * 3;
-    const capNx = tangents[frameOffset] * cap.sign;
-    const capNy = tangents[frameOffset + 1] * cap.sign;
-    const capNz = tangents[frameOffset + 2] * cap.sign;
-    positions[centerOffset] = points[cap.ring].x + capNx * cap.extrude;
-    positions[centerOffset + 1] = points[cap.ring].y + capNy * cap.extrude;
-    positions[centerOffset + 2] = points[cap.ring].z + capNz * cap.extrude;
-    vertexNormals[centerOffset] = capNx;
-    vertexNormals[centerOffset + 1] = capNy;
-    vertexNormals[centerOffset + 2] = capNz;
-    const sampleOffset = (cap.ring * ringStride) * 3;
-    vertexColors[centerOffset] = vertexColors[sampleOffset];
-    vertexColors[centerOffset + 1] = vertexColors[sampleOffset + 1];
-    vertexColors[centerOffset + 2] = vertexColors[sampleOffset + 2];
-    for (let side = 0; side < radialSegments; side++) {
-      const sourceOffset = (cap.ring * ringStride + side) * 3;
-      const targetOffset = (cap.offset + side) * 3;
-      positions[targetOffset] = positions[sourceOffset];
-      positions[targetOffset + 1] = positions[sourceOffset + 1];
-      positions[targetOffset + 2] = positions[sourceOffset + 2];
-      if (cap.extrude > 0) {
-        // Blend distal cap rim normal between tube radial normal and tip tangent for a rounded dome.
-        let rnx = vertexNormals[sourceOffset] * 0.55 + capNx * 0.45;
-        let rny = vertexNormals[sourceOffset + 1] * 0.55 + capNy * 0.45;
-        let rnz = vertexNormals[sourceOffset + 2] * 0.55 + capNz * 0.45;
-        const rnLen = Math.max(Math.hypot(rnx, rny, rnz), 1e-7);
-        vertexNormals[targetOffset] = rnx / rnLen;
-        vertexNormals[targetOffset + 1] = rny / rnLen;
-        vertexNormals[targetOffset + 2] = rnz / rnLen;
-      } else {
-        vertexNormals[targetOffset] = capNx;
-        vertexNormals[targetOffset + 1] = capNy;
-        vertexNormals[targetOffset + 2] = capNz;
+  const last = ringCount - 1;
+  const radius = uniformRadius ?? tailSurfaceRadiusAt(1, thickness);
+  for (let band = 1; band <= 2; band++) {
+    const angle = band * Math.PI / 6;
+    const along = Math.sin(angle), radial = Math.cos(angle);
+    for (let side = 0; side <= radialSegments; side++) {
+      const src = (last * ringStride + side) * 3;
+      const dst = src + band * ringStride * 3;
+      for (let axis = 0; axis < 3; axis++) {
+        const n = vertexNormals[src + axis] * radial + tangents[last * 3 + axis] * along;
+        vertexNormals[dst + axis] = n;
+        positions[dst + axis] = points[last].getComponent(axis) + radius * n;
+        vertexColors[dst + axis] = vertexColors[src + axis];
       }
-      vertexColors[targetOffset] = vertexColors[sourceOffset];
-      vertexColors[targetOffset + 1] = vertexColors[sourceOffset + 1];
-      vertexColors[targetOffset + 2] = vertexColors[sourceOffset + 2];
+    }
+  }
+  for (const distal of [false, true]) {
+    const ring = distal ? last : 0;
+    const rim = distal ? last + 2 : 0;
+    const offset = distal ? state.endCapOffset : state.startCapOffset;
+    const center = distal ? state.endCenter : state.startCenter;
+    for (let axis = 0; axis < 3; axis++) {
+      const normal = tangents[ring * 3 + axis] * (distal ? 1 : -1);
+      positions[center * 3 + axis] = points[ring].getComponent(axis) + (distal ? radius * normal : 0);
+      vertexNormals[center * 3 + axis] = normal;
+      vertexColors[center * 3 + axis] = vertexColors[rim * ringStride * 3 + axis];
+      for (let side = 0; side < radialSegments; side++) {
+        const src = (rim * ringStride + side) * 3 + axis;
+        const dst = (offset + side) * 3 + axis;
+        positions[dst] = positions[src];
+        vertexNormals[dst] = distal ? vertexNormals[src] : normal;
+        vertexColors[dst] = vertexColors[src];
+      }
     }
   }
 
@@ -1028,7 +1023,7 @@ class ExpertMouse {
     this.yawAngle = this.prevHeadingAngle;
     this.yawVel = 0;
     this.bodyDyn = { y: 1.10, vy: 0, pitch: 0, pitchV: 0, roll: 0, rollV: 0 };
-    this.tailDyn = { sway: 0, swayV: 0, lift: 0, liftV: 0 };
+    this.tailDyn = { sway: 0, swayV: 0, lift: 0, liftV: 0, carry: 0 };
     this.spineFlex = {
       bend: 0, bendV: 0,
       sCurve: 0, sCurveV: 0,
@@ -1443,148 +1438,10 @@ class ExpertMouse {
       this.noseBaseScale.z * (params.snoutLength || 1.0)
     );
     this.head.add(this.snoutTip);
-    // SPLIT RODENT UPPER LIP + ORAL CLEFT + CURVED MURINE INCISORS + LOWER LIP
-    // Assembled in mouth-local coordinates (+Z outward, +Y toward nose) and
-    // seated inside the recessed sub-philtral oral fossa by placeHeadFeatures().
-    this.mouthGroup = new THREE.Group();
-    this.mouthGroup.name = 'murine-mouth-assembly';
+    const oralRig = createMouth(headMat, noseMat.color);
+    this.mouthGroup = oralRig.group;
+    this.setOralPose = oralRig.setOralPose;
     this.head.add(this.mouthGroup);
-
-    const oralCavityMat = new THREE.MeshStandardMaterial({
-      color: skinHSL.l > 0.5 ? 0x8e5960 : 0x221014,
-      roughness: 0.90,
-      metalness: 0.0,
-    });
-    const oralCavityGeo = new THREE.SphereGeometry(0.030, 12, 10);
-    this.mouth = new THREE.Mesh(oralCavityGeo, oralCavityMat);
-    this.mouth.name = 'oral-cleft-recess';
-    this.mouth.scale.set(0.96, 0.38, 0.28);
-    this.mouth.position.set(0, -0.005, -0.013);
-    this.mouth.castShadow = false;
-    this.mouthGroup.add(this.mouth);
-
-    // Subtle median philtrum shadow crease linking rhinarium to the split upper lip
-    const philtrumCreaseMat = new THREE.MeshStandardMaterial({
-      color: skinHSL.l > 0.5 ? 0xc2a8a8 : 0x20181a,
-      roughness: 0.90,
-      metalness: 0.0,
-      transparent: true,
-      opacity: 0.26,
-    });
-    const philtrumCrease = new THREE.Mesh(
-      new THREE.CapsuleGeometry(0.0022, 0.036, 4, 6),
-      philtrumCreaseMat
-    );
-    philtrumCrease.name = 'philtrum-sulcus';
-    philtrumCrease.position.set(0, 0.030, 0.000);
-    this.mouthGroup.add(philtrumCrease);
-
-    // Soft mucosal lip tint blended organically toward surrounding muzzle coat/skin
-    const labialSkinMat = new THREE.MeshStandardMaterial({
-      color: noseMat.color.clone()
-        .lerp(new THREE.Color(skinColor), 0.32)
-        .lerp(new THREE.Color(furColor), skinHSL.l > 0.5 ? 0.16 : 0.38),
-      roughness: 0.68,
-      metalness: 0.0,
-      envMapIntensity: 0.28,
-    });
-
-    // Split rodent upper lip: smooth furred bilateral pads tucked seamlessly
-    // into the muzzle with soft inverted-Y mucosal edges hugging the incisors.
-    const upperLipGeo = new THREE.SphereGeometry(0.028, 10, 10);
-    const upperLipRimGeo = new THREE.CapsuleGeometry(0.0036, 0.028, 4, 6);
-    this.upperLips = [1, -1].map(s => {
-      const upperLip = new THREE.Mesh(upperLipGeo, this.surfaceMat);
-      upperLip.name = s > 0 ? 'left-upper-lip-lobe' : 'right-upper-lip-lobe';
-      upperLip.scale.set(1.36, 0.82, 0.52);
-      upperLip.position.set(s * 0.027, 0.016, -0.009);
-      upperLip.rotation.z = -s * 0.42;
-      upperLip.userData.side = s;
-      upperLip.castShadow = false;
-      this.mouthGroup.add(upperLip);
-
-      const lipRim = new THREE.Mesh(upperLipRimGeo, labialSkinMat);
-      lipRim.name = s > 0 ? 'left-upper-lip-margin' : 'right-upper-lip-margin';
-      lipRim.position.set(s * 0.019, 0.007, 0.000);
-      lipRim.rotation.z = s * (Math.PI * 0.5 - 0.48);
-      lipRim.scale.set(0.84, 1.0, 0.56);
-      lipRim.castShadow = false;
-      this.mouthGroup.add(lipRim);
-      return upperLip;
-    });
-
-    // Murine incisors: warm ivory-cream labial enamel, curved chisel profile.
-    const enamelMat = new THREE.MeshStandardMaterial({
-      color: skinHSL.l > 0.5 ? 0xf2e3be : 0xecddb6,
-      roughness: 0.16,
-      metalness: 0.02,
-      envMapIntensity: 1.30,
-    });
-    const buildIncisorGeo = (w, h, d, curveSign = 1) => {
-      const geo = new THREE.BoxGeometry(w, h, d, 2, 6, 1);
-      deform(geo, (tv) => {
-        // yN = 0 at gum root, 1 at occlusal chisel tip
-        const yN = curveSign > 0
-          ? THREE.MathUtils.clamp((h * 0.5 - tv.y) / Math.max(1e-4, h), 0, 1)
-          : THREE.MathUtils.clamp((tv.y + h * 0.5) / Math.max(1e-4, h), 0, 1);
-        // Gentle labial convexity & natural backward chisel curve toward tip
-        const xN = tv.x / Math.max(1e-4, w * 0.5);
-        tv.z += (1.0 - xN * xN) * d * 0.24;
-        tv.z += Math.sin(yN * Math.PI) * 0.0042 - yN * yN * 0.0052;
-        // Narrow slightly into a crisp chisel bevel at the biting tip
-        tv.x *= 1.0 - yN * 0.16;
-        tv.z *= 1.0 - yN * 0.52;
-      });
-      return geo;
-    };
-    const upperIncisorGeo = buildIncisorGeo(0.0094, 0.022, 0.0085, 1);
-    this.upperIncisors = [1, -1].map(s => {
-      const tooth = new THREE.Mesh(upperIncisorGeo, enamelMat);
-      tooth.name = s > 0 ? 'left-upper-incisor' : 'right-upper-incisor';
-      // Tucked organically behind the closed split upper lip (sub-terminal murine mouth)
-      // so resting front views stay photorealistic without exposed cartoon buck-teeth.
-      tooth.position.set(s * 0.0058, 0.002, -0.0095);
-      tooth.rotation.z = -s * 0.04;
-      tooth.rotation.x = 0.14;
-      tooth.castShadow = false;
-      this.mouthGroup.add(tooth);
-      return tooth;
-    });
-    const lowerIncisorGeo = buildIncisorGeo(0.0076, 0.017, 0.0068, -1);
-    this.lowerIncisors = [1, -1].map(s => {
-      const tooth = new THREE.Mesh(lowerIncisorGeo, enamelMat);
-      tooth.name = s > 0 ? 'left-lower-incisor' : 'right-lower-incisor';
-      tooth.position.set(s * 0.0048, -0.011, -0.0125);
-      tooth.rotation.z = s * 0.04;
-      tooth.rotation.x = -0.16;
-      tooth.castShadow = false;
-      this.mouthGroup.add(tooth);
-      return tooth;
-    });
-
-    // Soft rose lower lip hugging cleanly beneath the incisor tips, backed by
-    // a small rounded furred chin cushion.
-    this.lowerLip = new THREE.Group();
-    this.lowerLip.name = 'lower-lip-and-chin';
-    this.lowerLip.position.set(0, -0.016, -0.003);
-    const chinCushion = new THREE.Mesh(new THREE.SphereGeometry(0.026, 10, 10), this.surfaceMat);
-    chinCushion.name = 'furred-chin-cushion';
-    chinCushion.scale.set(1.22, 0.56, 0.58);
-    chinCushion.position.set(0, -0.010, -0.008);
-    chinCushion.castShadow = false;
-    this.lowerLip.add(chinCushion);
-    const lowerLipEdge = new THREE.Mesh(
-      new THREE.CapsuleGeometry(0.0062, 0.021, 4, 8),
-      labialSkinMat
-    );
-    lowerLipEdge.name = 'mucosal-lower-lip';
-    lowerLipEdge.rotation.z = Math.PI / 2;
-    lowerLipEdge.scale.set(0.84, 1.0, 0.56);
-    lowerLipEdge.position.set(0, 0.003, 0.002);
-    lowerLipEdge.castShadow = false;
-    this.lowerLip.add(lowerLipEdge);
-    this.mouthGroup.add(this.lowerLip);
-    this.lowerLipRestY = this.lowerLip.position.y;
 
     // WHISKERS — Mystacial pad array + supraorbital & genal tactile vibrissae
     const wColor = strain.whiskerColor ?? (skinHSL.l > 0.5 ? 0xe6e0d8 : 0xb5aba2);
@@ -2426,32 +2283,8 @@ class ExpertMouse {
       curve.getPoint(i / this.tetherSegments, this.tetherPoints[i]);
       this.mesh.worldToLocal(this.tetherPoints[i]);
     }
-    updateDynamicTailTubeGeometry(this.tetherMesh.geometry, this.tetherPoints, 0.42);
-    // Keep tether thickness uniform rather than tapered like a biological tail
-    const state = this.tetherMesh.geometry.userData.tailTube;
-    if (state) {
-      const posArr = this.tetherMesh.geometry.attributes.position.array;
-      const nrmArr = this.tetherMesh.geometry.attributes.normal.array;
-      const colArr = this.tetherMesh.geometry.attributes.color.array;
-      const cableR = 0.082;
-      for (let ring = 0; ring < state.ringCount; ring++) {
-        const pt = this.tetherPoints[ring];
-        for (let side = 0; side <= state.radialSegments; side++) {
-          const vOff = (ring * state.ringStride + side) * 3;
-          const rx = nrmArr[vOff];
-          const ry = nrmArr[vOff + 1];
-          const rz = nrmArr[vOff + 2];
-          posArr[vOff] = pt.x + rx * cableR;
-          posArr[vOff + 1] = pt.y + ry * cableR;
-          posArr[vOff + 2] = pt.z + rz * cableR;
-          colArr[vOff] = 1.0;
-          colArr[vOff + 1] = 1.0;
-          colArr[vOff + 2] = 1.0;
-        }
-      }
-      this.tetherMesh.geometry.attributes.position.needsUpdate = true;
-      this.tetherMesh.geometry.attributes.color.needsUpdate = true;
-    }
+    // The headstage cable uses the same swept tube, including its end caps.
+    updateDynamicTailTubeGeometry(this.tetherMesh.geometry, this.tetherPoints, 1, null, 0.082);
   }
 
   applySpinalRigTransforms(chonk, bodyLenScale) {
@@ -2780,7 +2613,7 @@ class ExpertMouse {
       this.mesh.updateMatrixWorld(true);
       for (const { plant, targetLocal, stroke } of targets) {
         const contact = plant.paw._groomingContact;
-        desiredTarget.set(targetLocal.x, targetLocal.y, targetLocal.z);
+        plant.paw.poseFaceWash(targetLocal, constraintAmount, desiredTarget);
         plant.constraintTargetLocal.copy(desiredTarget);
         this.head.localToWorld(desiredTarget);
         contact.updateWorldMatrix(true, false);
@@ -3017,6 +2850,8 @@ class ExpertMouse {
     this.maximumPawGroundError = 0;
 
     for (const foot of this.footPlants) {
+      // Start from the neutral sole before ground contact or a new wipe.
+      if (foot.isFore) foot.paw.rotation.z = 0;
       const flankGroomSupport = foot.isFore
         && this.grooming.mode === 'flank-groom'
         && this.contactFrame.rear < 0.08;
@@ -3295,10 +3130,9 @@ class ExpertMouse {
       } else if (state && !state.stance) {
         // Airborne swing: curl digits softly on lift-off & mid-swing, then extend
         // open right before paw touchdown.
-        const curlEnvelope = Math.sin(Math.PI * Math.pow(state.progress, 0.72));
-        const preLandOpen = THREE.MathUtils.smoothstep(state.progress, 0.72, 1.0);
-        flexDelta = 0.28 * curlEnvelope - 0.06 * preLandOpen;
-        splayDelta = -0.04 * curlEnvelope + 0.04 * preLandOpen;
+        const curlEnvelope = state.lift * (1 + 0.40 * Math.cos(Math.PI * state.progress));
+        flexDelta = 0.25 * curlEnvelope - 0.015;
+        splayDelta = 0.032 - 0.076 * curlEnvelope;
       } else if (foot.planted) {
         // Weight-bearing stance: relaxed floor-kissing digits with slight load splay.
         flexDelta = -0.015;
@@ -3308,7 +3142,9 @@ class ExpertMouse {
       for (let i = 0; i < toes.length; i++) {
         const toe = toes[i];
         const outerMul = toe.isOuter ? 1.18 : 1.0;
-        toe.group.rotation.x = toe.baseRotX + flexDelta * (toe.isOuter ? 0.92 : 1.06);
+        const curl = flexDelta * (toe.isOuter ? 0.92 : 1.06);
+        toe.setCurl(curl * 1.8);
+        toe.group.rotation.x = toe.baseRotX + (curl > 0 ? curl * 0.56 : curl);
         toe.group.rotation.y = toe.baseRotY + toe.spreadSign * splayDelta * outerMul;
       }
     }
@@ -3397,11 +3233,9 @@ class ExpertMouse {
     const gaitDrive = Math.max(speedNorm, motorAmp * 0.75)
       * (1.0 - rearNorm * 0.92)
       * (1.0 - groomNorm * 0.90);
-    // Real mice drag the distal 65% of the tail along the floor during slow exploration/rest
-    // and only elevate it into a sleek horizontal counterbalance beam during brisk trots/darts.
-    const trotCarry = THREE.MathUtils.smoothstep(speedNorm, 0.45, 0.92)
-      * (1.0 - rearNorm)
-      * (1.0 - groomNorm);
+    // Let the base lead acceleration and settling. Distal points trail it
+    // through the existing world-space drag and ground constraints.
+    const trotCarry = this.tailDyn.carry * (1 - rearNorm) * (1 - groomNorm);
     const alertCarry = (this.boutState.mode === 'dart-trot' ? 0.14 : 0)
       + (this.socialContact ? 0.04 : 0);
 
@@ -4076,6 +3910,7 @@ class ExpertMouse {
 
       // Seed root exit tangent from the mouse's backward heading in world space.
       prevDirWorld.set(-this.heading.x, 0, -this.heading.y).normalize();
+      let prevMinY = tailSurfaceRadiusAt(0, this.guiParams.tailThickness) + 0.012;
 
       for (let i = 1; i <= this.tailCount; i++) {
         segPrevWorld.copy(tailCurve[i - 1]);
@@ -4101,10 +3936,13 @@ class ExpertMouse {
         // free-tip relaxation above prevents pig-tail hooks in open space.
         const maxRad = THREE.MathUtils.degToRad(THREE.MathUtils.lerp(9.5, 11.5, p));
 
-        // 1. Suppress non-physical aerial rope buckling + smooth sqrt-flare landing
-        //    so slow/resting tails slope cleanly from the rump onto the floor by p~0.35.
-        const heightAboveFloor = Math.max(0, segPrevWorld.y - minY);
-        const maxDownSlope = -Math.sqrt(THREE.MathUtils.clamp(heightAboveFloor / 0.28, 0, 1)) * 0.48;
+        // 1. Ease into contact over several vertebrae. Limiting the drop
+        //    to a fraction of the remaining clearance avoids a sharp kink
+        //    where the first segment reaches the floor, at any tail length.
+        const clearance = Math.max(0, segPrevWorld.y - prevMinY);
+        const maxDrop = clearance / 3.5 + (prevMinY - minY);
+        const maxDownSlope = -Math.min(0.48, maxDrop / Math.max(segLen, 1e-6));
+        prevMinY = minY;
         const maxUpSlope = THREE.MathUtils.lerp(0.20, 0.14, p);
         if (currSegDir.y < maxDownSlope || currSegDir.y > maxUpSlope) {
           currSegDir.y = THREE.MathUtils.clamp(currSegDir.y, maxDownSlope, maxUpSlope);
@@ -5836,7 +5674,8 @@ class ExpertMouse {
         -0.60,
         0.60
       );
-      const trotElevate = THREE.MathUtils.smoothstep(speedNorm, 0.45, 0.92)
+      this.tailDyn.carry = stepTailCarry(this.tailDyn.carry, speedNorm, dt);
+      const trotElevate = this.tailDyn.carry
         * rearPoseSuppress
         * (1.0 - groomPoseNorm);
       const dartAlert = (this.boutState.mode === 'dart-trot' && speedNorm > 0.55 ? 0.08 : 0)
@@ -6005,7 +5844,7 @@ class ExpertMouse {
         this.rig.rotation.z -= pawLead * groomPose * (0.048 + (stageWeights?.cheek || 0) * 0.032);
 
         this.blendForelimbPose(this.armL, {
-          shoulderProtraction: 0.055 + leftWashStroke * 0.045,
+          shoulderProtraction: 0.145 - leftWashStroke * 0.095,
           shoulderX: -0.86 - leftWashStroke * 0.52 - pawLick * 0.04,
           // Verified sign: -rotZ tucks left paw inward at muzzle; +rotZ flares outward around cheeks/ears.
           shoulderZ: -0.20 + leftWashStroke * 0.38,
@@ -6014,7 +5853,7 @@ class ExpertMouse {
           pawX: 0.14 + leftWashStroke * 0.24,
         }, groomPose);
         this.blendForelimbPose(this.armR, {
-          shoulderProtraction: 0.055 + rightWashStroke * 0.045,
+          shoulderProtraction: 0.145 - rightWashStroke * 0.095,
           shoulderX: -0.86 - rightWashStroke * 0.52 - pawLick * 0.04,
           shoulderZ: 0.20 - rightWashStroke * 0.38,
           elbowX: -0.66 - rightWashStroke * 0.44 - pawLick * 0.05,
@@ -6342,18 +6181,8 @@ class ExpertMouse {
     this.padL.rotation.z = padRollZ;
     this.padR.rotation.z = -padRollZ;
 
-    // Lower lip / chin lapping during grooming & micro-twitch during active sniffing
-    if (this.lowerLip && this.lowerLipRestY !== undefined) {
-      const lickOpen = groom > 0
-        ? THREE.MathUtils.clamp(groom / Math.max(this.grooming.peakAmount, 0.01), 0, 1)
-          * jawLick * 0.0125
-        : 0;
-      const sniffTwitch = !guiParams.isPaused && !calmIdle && !IS_ANATOMY_QA
-        ? Math.max(0, sniffPulse) * 0.0022
-        : 0;
-      this.lowerLip.position.y = this.lowerLipRestY - lickOpen - sniffTwitch;
-      this.lowerLip.rotation.x = lickOpen * 16.0;
-    }
+    this.setOralPose(groomPoseNorm * jawLick, !guiParams.isPaused && !calmIdle && !IS_ANATOMY_QA
+      ? Math.max(0, sniffPulse) : 0);
 
     // The cervical mantle follows a fraction of local head translation and
     // extra atlanto-occipital rotation relative to the curved cervical spine.
@@ -6495,10 +6324,13 @@ class ExpertMouse {
         if (u.uFurLengthScale) u.uFurLengthScale.value = furLen;
       }
     }
+    // Shorten the cervical mantle with the tucked head so its upper rim
+    // stays under the skull instead of protruding between the ears.
+    const neckTuck = isFaceWash ? groomPoseNorm : 0;
     this.neckMesh.scale.set(
       this.guiParams.chonkiness + thoraxBreath * 0.18,
-      this.guiParams.chonkiness + thoraxBreath * 0.12,
-      1.0 + thoraxBreath * 0.10
+      (this.guiParams.chonkiness + thoraxBreath * 0.12) * (1 - 0.20 * neckTuck),
+      (1.0 + thoraxBreath * 0.10) * (1 - 0.28 * neckTuck)
     );
     this.head.scale.set(
       this.guiParams.headSize * 0.92,
@@ -7339,6 +7171,7 @@ function repositionMiceForArena(arenaSpec) {
       foot.slip = 0;
     }
     m.tailWorldPoints = null;
+    m.tailDyn.carry = 0;
     m.tailWorldVel = null;
     m.mesh.updateMatrixWorld(true);
     placed.push(pose.position);
@@ -10120,8 +9953,11 @@ function getSegmentationIdMaterial(r, g, b, side = THREE.FrontSide) {
         uIdColor: { value: new THREE.Vector4(r / 255, g / 255, b / 255, 1.0) },
       },
       vertexShader: `
+        #include <morphtarget_pars_vertex>
         void main() {
-          vec4 mvPosition = vec4(position, 1.0);
+          #include <begin_vertex>
+          #include <morphtarget_vertex>
+          vec4 mvPosition = vec4(transformed, 1.0);
           #ifdef USE_INSTANCING
             mvPosition = instanceMatrix * mvPosition;
           #endif

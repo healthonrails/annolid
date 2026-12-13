@@ -1535,3 +1535,114 @@ def test_head_orientation_integrator_and_saccadic_scanner_are_smooth_bounded_and
     assert result["uniqueGlances"] >= 4
     assert result["stretchPitchLow"] is True
     assert result["globalRandomUntouched"] is True
+
+
+def test_mouth_and_digit_articulation_keeps_rigid_attachments():
+    result = run_javascript(
+        """
+        import { THREE } from './annolid/gui/assets/threejs/annolid_threejs_runtime.js';
+        import { createMouseModel } from './annolid/gui/assets/threejs/two_mice_model.js';
+        import { createSeededRandom } from './annolid/gui/assets/threejs/two_mice_simulation.js';
+        """
+        + _CANVAS_DOCUMENT_STUB_JS
+        + """
+        const model = createMouseModel(THREE, null, createSeededRandom(15));
+        const { group, setOralPose } = model.createMouth(model.fleshMatBase, new THREE.Color('#95615c'));
+        const at = n => n.getWorldPosition(new THREE.Vector3());
+        const upper = group.getObjectByName('left-upper-incisor');
+        const lower = group.getObjectByName('left-lower-incisor');
+        const lip = group.getObjectByName('mucosal-lower-lip');
+        const tongue = group.getObjectByName('tongue');
+        const start = at(lower), fixed = at(upper), gap = start.distanceTo(at(lip));
+        const tucked = !tongue.visible;
+        setOralPose(1);
+        const drop = start.y - at(lower).y;
+        const lipError = Math.abs(at(lower).distanceTo(at(lip)) - gap);
+        const extended = tongue.visible && at(tongue).z > at(upper).z;
+        setOralPose(0);
+        const returnError = at(lower).distanceTo(start) + at(upper).distanceTo(fixed);
+        const checks = [];
+        for (const side of ['L','R']) {
+          for (const make of [model.createForelimbChain, model.createHindlimbChain]) {
+            const leg = make(model.fleshMatBase, model.fleshMatBase, {}, 0, '#151416', side);
+            const paw = leg._paw;
+            const anchor = at(paw._groundContact);
+            for (const toe of paw._toes) {
+              const claw = toe.group.getObjectByName('claw');
+              const pad = toe.group.getObjectByName('digital-pad');
+              const base = at(claw), span = base.distanceTo(at(pad));
+              toe.setCurl(1);
+              const bend = base.y - at(claw).y;
+              const stretch = Math.abs(span - at(claw).distanceTo(at(pad)));
+              toe.setCurl(0);
+              checks.push(bend > 0.008 && stretch < 1e-6 && at(claw).distanceTo(base) < 1e-6
+                && anchor.distanceTo(at(paw._groundContact)) < 1e-6);
+            }
+            model.disposeSubject(leg);
+          }
+        }
+        console.log(JSON.stringify({drop, lipError, tucked, extended, returnError, checks}));
+        """,
+        include_simulation=False,
+    )
+    assert result["drop"] > 0.02
+    assert result["lipError"] < 1e-6
+    assert result["tucked"] and result["extended"]
+    assert result["returnError"] < 1e-6
+    assert result["checks"] == [True] * 18
+
+
+def test_tail_carry_rises_and_settles_in_simulation_time():
+    result = run_javascript(
+        """
+        function sequence(hz) {
+          let carry = 0;
+          for (let i = 0; i < hz / 2; i++) carry = stepTailCarry(carry, 1, 1 / hz);
+          const high = carry;
+          const paused = stepTailCarry(carry, 0, 0);
+          const braking = stepTailCarry(carry, 0, 0.1);
+          for (let i = 0; i < hz; i++) carry = stepTailCarry(carry, 0, 1 / hz);
+          return [high, paused, braking, carry];
+        }
+        console.log(JSON.stringify([sequence(30), sequence(120)]));
+        """
+    )
+    assert result[0] == pytest.approx(result[1])
+    high, paused, braking, rest = result[0]
+    assert 0.99 < high == paused < 1
+    assert 0.4 < braking < 0.6
+    assert 0 <= rest < 0.001
+
+
+def test_face_wash_palms_turn_inward_and_follow_the_muzzle():
+    result = run_javascript(
+        """
+        import { THREE } from './annolid/gui/assets/threejs/annolid_threejs_runtime.js';
+        import { createMouseModel } from './annolid/gui/assets/threejs/two_mice_model.js';
+        import { createSeededRandom } from './annolid/gui/assets/threejs/two_mice_simulation.js';
+        """
+        + _CANVAS_DOCUMENT_STUB_JS
+        + """
+        const model = createMouseModel(THREE, null, createSeededRandom(15));
+        const mouth = model.getHeadFeatureAnchors().mouth.position;
+        const checks = [1, -1].map(side => {
+          const limb = model.createForelimbChain(model.fleshMatBase, model.fleshMatBase,
+            {}, 0, '#151416', side === 1 ? 'L' : 'R');
+          const paw = limb._paw;
+          const target = new THREE.Vector3();
+          const lick = {x: side * 0.145, y: -0.255, z: 0.62};
+          paw.poseFaceWash(lick, 1, target);
+          const nearLip = target.distanceTo(mouth) < 0.18;
+          const lickRoll = side * paw.rotation.z;
+          paw.poseFaceWash({x: side * 0.405, y: 0.485, z: -0.02}, 1, target);
+          const wipeRoll = side * paw.rotation.z;
+          const raised = target.y > 0.35 && target.x * side > 0.32;
+          paw.poseFaceWash(lick, 0, target);
+          return nearLip && raised && lickRoll < wipeRoll && wipeRoll < -1.5
+            && paw.rotation.z === 0;
+        });
+        console.log(JSON.stringify(checks));
+        """,
+        include_simulation=False,
+    )
+    assert result == [True, True]
