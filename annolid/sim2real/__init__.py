@@ -1,5 +1,15 @@
 """Annolid Sim-to-Real package: example-video environment matching, 3D Mouse/Fly simulation datasets, Colab iterative fine-tuning, evaluation, and reporting."""
 
+from .active_twin import (
+    ADTS_REGIME_SCENARIOS,
+    ActiveTwinDiagnosis,
+    UnlabeledInstanceObservation,
+    apply_bidirectional_temporal_polarity_lock,
+    build_adts_dataset_plan,
+    diagnose_unlabeled_failure_regimes,
+    extract_unlabeled_silhouette_features,
+    summarize_adts_plan,
+)
 from .analyzer import analyze_example_videos, build_default_sim_config
 from .evaluator import evaluate_iteration_outputs, suggest_next_iteration
 from .generators import (
@@ -15,6 +25,7 @@ from .models import (
     MOUSE_ARENAS,
     MOUSE_CALMS7_KEYPOINT_NAMES,
     MOUSE_CAMERA_VIEWS,
+    MOUSE_COAT_MODES,
     MOUSE_COAT_PAIRS,
     MOUSE_EXPORT_LEVELS,
     MOUSE_FINE_PART_NAMES,
@@ -57,12 +68,15 @@ from .reporting import generate_sim2real_reports
 from .service import Sim2RealWorkflowService
 
 __all__ = [
+    "ADTS_REGIME_SCENARIOS",
+    "ActiveTwinDiagnosis",
     "FLY_BEHAVIORS",
     "FLY_CAMERA_VIEWS",
     "FLY_KEYPOINT_NAMES",
     "MOUSE_ARENAS",
     "MOUSE_CALMS7_KEYPOINT_NAMES",
     "MOUSE_CAMERA_VIEWS",
+    "MOUSE_COAT_MODES",
     "MOUSE_COAT_PAIRS",
     "MOUSE_EXPORT_LEVELS",
     "MOUSE_FINE_PART_NAMES",
@@ -92,12 +106,17 @@ __all__ = [
     "SimDatasetConfig",
     "SimIterationAdjustment",
     "SimIterationEvaluation",
+    "UnlabeledInstanceObservation",
     "VideoEnvironmentProfile",
     "analyze_example_videos",
+    "apply_bidirectional_temporal_polarity_lock",
     "apply_environment_photometry",
+    "build_adts_dataset_plan",
     "build_default_sim_config",
     "composite_foreground_onto_background",
+    "diagnose_unlabeled_failure_regimes",
     "evaluate_iteration_outputs",
+    "extract_unlabeled_silhouette_features",
     "generate_fly_sim_dataset",
     "generate_mouse_3d_dataset",
     "generate_rat_3d_dataset",
@@ -108,4 +127,5 @@ __all__ = [
     "match_foreground_and_composite",
     "select_video_photometry_profile",
     "suggest_next_iteration",
+    "summarize_adts_plan",
 ]

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Optional
 
@@ -72,45 +73,82 @@ def composite_foreground_onto_background(
     return np.clip(out, 0.0, 255.0).astype(np.uint8)
 
 
+def apply_video_codec_artifacts(
+    bgr: np.ndarray,
+    *,
+    rng: np.random.Generator,
+    quality_range: tuple[int, int] = (42, 78),
+) -> np.ndarray:
+    """Simulate real laboratory MP4/MJPEG compression artifacts without altering geometry."""
+    q_lo = max(15, min(95, int(quality_range[0])))
+    q_hi = max(q_lo, min(98, int(quality_range[1])))
+    quality = int(rng.integers(q_lo, q_hi + 1))
+    ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+    if not ok:
+        return bgr
+    decoded = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+    return decoded if decoded is not None else bgr
+
+
+_apply_video_codec_artifacts = apply_video_codec_artifacts
+
+
 def apply_environment_photometry(
     bgr: np.ndarray,
     profile: VideoEnvironmentProfile,
     *,
     strength: float = 0.75,
     domain_randomization: float = 0.25,
+    codec_artifact_prob: float = 0.0,
     rng: Optional[np.random.Generator] = None,
 ) -> np.ndarray:
     """Match a rendered synthetic BGR image to an example video's photometric profile.
 
     Pure pixel-intensity transformation: geometry, masks, and keypoints remain exact.
     """
-    alpha = float(np.clip(strength, 0.0, 1.0))
-    dr = float(np.clip(domain_randomization, 0.0, 1.0))
-    if alpha <= 1e-4 and dr <= 1e-4:
-        return bgr.copy()
-
+    alpha = (
+        float(np.clip(strength, 0.0, 1.0)) if math.isfinite(float(strength)) else 0.0
+    )
+    dr = (
+        float(np.clip(domain_randomization, 0.0, 1.0))
+        if math.isfinite(float(domain_randomization))
+        else 0.0
+    )
+    codec_prob = (
+        float(np.clip(codec_artifact_prob, 0.0, 1.0))
+        if math.isfinite(float(codec_artifact_prob))
+        else 0.0
+    )
     gen = rng if rng is not None else np.random.default_rng(0)
     out = bgr.copy()
+    if alpha <= 1e-4 and dr <= 1e-4:
+        if codec_prob > 0.0 and float(gen.random()) < codec_prob:
+            out = apply_video_codec_artifacts(out, rng=gen)
+        return out
 
     # 1. Reinhard Lab color/contrast transfer toward the real example video.
     if alpha > 1e-4 and len(profile.lab_mean) == 3 and len(profile.lab_std) == 3:
-        lab = cv2.cvtColor(out, cv2.COLOR_BGR2LAB).astype(np.float32)
-        src_mean = lab.reshape(-1, 3).mean(axis=0)
-        src_std = np.maximum(lab.reshape(-1, 3).std(axis=0), 4.0)
         tgt_mean = np.asarray(profile.lab_mean, dtype=np.float32)
-        tgt_std = np.maximum(np.asarray(profile.lab_std, dtype=np.float32), 4.0)
+        tgt_std_raw = np.asarray(profile.lab_std, dtype=np.float32)
+        if np.all(np.isfinite(tgt_mean)) and np.all(np.isfinite(tgt_std_raw)):
+            lab = cv2.cvtColor(out, cv2.COLOR_BGR2LAB).astype(np.float32)
+            src_mean = lab.reshape(-1, 3).mean(axis=0)
+            src_std = np.maximum(lab.reshape(-1, 3).std(axis=0), 4.0)
+            tgt_std = np.maximum(tgt_std_raw, 4.0)
 
-        if dr > 0.0:
-            tgt_mean = tgt_mean + gen.normal(0.0, 10.0 * dr, size=3).astype(np.float32)
-            tgt_std = tgt_std * (
-                1.0 + gen.uniform(-0.18 * dr, 0.18 * dr, size=3)
-            ).astype(np.float32)
+            if dr > 0.0:
+                tgt_mean = tgt_mean + gen.normal(0.0, 10.0 * dr, size=3).astype(
+                    np.float32
+                )
+                tgt_std = tgt_std * (
+                    1.0 + gen.uniform(-0.18 * dr, 0.18 * dr, size=3)
+                ).astype(np.float32)
 
-        scale = np.clip(tgt_std / src_std, 0.45, 2.2)
-        matched_lab = (lab - src_mean) * scale + tgt_mean
-        blended_lab = (1.0 - alpha) * lab + alpha * matched_lab
-        blended_lab = np.clip(blended_lab, 0.0, 255.0).astype(np.uint8)
-        out = cv2.cvtColor(blended_lab, cv2.COLOR_LAB2BGR)
+            scale = np.clip(tgt_std / src_std, 0.45, 2.2)
+            matched_lab = (lab - src_mean) * scale + tgt_mean
+            blended_lab = (1.0 - alpha) * lab + alpha * matched_lab
+            blended_lab = np.clip(blended_lab, 0.0, 255.0).astype(np.uint8)
+            out = cv2.cvtColor(blended_lab, cv2.COLOR_LAB2BGR)
 
     # 2. Match monochrome / IR desaturation if the example recording is grayscale.
     if profile.is_grayscale and alpha > 0.15:
@@ -149,6 +187,9 @@ def apply_environment_photometry(
             np.float32
         )
         out = np.clip(out.astype(np.float32) + noise, 0.0, 255.0).astype(np.uint8)
+
+    if codec_prob > 0.0 and float(gen.random()) < codec_prob:
+        out = apply_video_codec_artifacts(out, rng=gen)
 
     return out
 
@@ -241,6 +282,7 @@ def match_foreground_and_composite(
     strength: float = 0.75,
     domain_randomization: float = 0.25,
     feather_radius: int = 3,
+    codec_artifact_prob: float = 0.0,
     rng: Optional[np.random.Generator] = None,
 ) -> np.ndarray:
     """Match rendered 3D foreground to the real recording's optics before compositing onto real background.
@@ -280,4 +322,11 @@ def match_foreground_and_composite(
         composited = np.clip(
             composited.astype(np.float32) * gain + bias, 0.0, 255.0
         ).astype(np.uint8)
+    codec_prob = (
+        float(np.clip(codec_artifact_prob, 0.0, 1.0))
+        if math.isfinite(float(codec_artifact_prob))
+        else 0.0
+    )
+    if codec_prob > 0.0 and float(gen.random()) < codec_prob:
+        composited = apply_video_codec_artifacts(composited, rng=gen)
     return composited

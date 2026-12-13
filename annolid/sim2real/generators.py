@@ -54,6 +54,7 @@ from .models import (
 )
 from .photometry import (
     apply_environment_photometry,
+    apply_video_codec_artifacts,
     composite_foreground_onto_background,
     load_reference_background,
     match_foreground_and_composite,
@@ -75,6 +76,15 @@ TWO_MICE_SCENE_NAME = "two_mice.html"
 RAT_NCAP_SCENE_NAME = "rat_ncap.html"
 TWO_MICE_SCENE_REL = f"annolid/gui/assets/threejs/{TWO_MICE_SCENE_NAME}"
 RAT_NCAP_SCENE_REL = f"annolid/gui/assets/threejs/{RAT_NCAP_SCENE_NAME}"
+
+
+def _resolve_codec_artifact_prob(config: SimDatasetConfig) -> float:
+    raw = getattr(config, "codec_artifact_prob", 0.0)
+    try:
+        val = float(raw or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    return float(np.clip(val, 0.0, 1.0)) if math.isfinite(val) else 0.0
 
 
 def _resolve_mouse_subject_count(
@@ -296,6 +306,7 @@ def _render_procedural_mouse_frames(
         "c57_pair": [(35, 35, 38), (44, 42, 46)],
         "balbc_pair": [(225, 222, 220), (212, 208, 206)],
         "cba_pair": [(70, 95, 130), (62, 86, 118)],
+        "agouti_pair": [(78, 102, 128), (72, 96, 120)],
         "nude_pair": [(165, 175, 215), (155, 166, 208)],
     }.get(config.coat_pair, [(36, 36, 40), (222, 220, 218)])
 
@@ -542,6 +553,7 @@ def _render_procedural_mouse_frames(
                     if k_name in all_kps
                 ]
 
+            codec_prob = _resolve_codec_artifact_prob(config)
             if frame_bg is not None and config.composite_on_real_background:
                 canvas = match_foreground_and_composite(
                     canvas,
@@ -551,6 +563,7 @@ def _render_procedural_mouse_frames(
                     match_photometry=bool(config.match_example_photometry),
                     strength=config.photometry_strength,
                     domain_randomization=config.domain_randomization,
+                    codec_artifact_prob=codec_prob,
                     rng=rng,
                 )
             elif frame_profile is not None and config.match_example_photometry:
@@ -559,8 +572,11 @@ def _render_procedural_mouse_frames(
                     frame_profile,
                     strength=config.photometry_strength,
                     domain_randomization=config.domain_randomization,
+                    codec_artifact_prob=codec_prob,
                     rng=rng,
                 )
+            elif codec_prob > 0.0 and float(rng.random()) < codec_prob:
+                canvas = apply_video_codec_artifacts(canvas, rng=rng)
 
             instances: list[dict[str, Any]] = []
             for tid in sorted(int(x) for x in np.unique(track_map) if int(x) > 0):
@@ -699,6 +715,13 @@ def generate_mouse_3d_dataset(
                     query_dict["lighting"] = config.lighting
                 if config.coat_pair and config.coat_pair != "default":
                     query_dict["coat_pair"] = config.coat_pair
+                coat_mode = (
+                    str(getattr(config, "coat_mode", "gaussian") or "gaussian")
+                    .strip()
+                    .lower()
+                )
+                if coat_mode in {"cones", "hybrid"}:
+                    query_dict["coat_mode"] = coat_mode
                 if config.occluder and config.occluder != "none":
                     query_dict["occluder"] = config.occluder
                 if config.headstage and config.headstage != "none":
@@ -714,6 +737,7 @@ def generate_mouse_3d_dataset(
                 track_map, fine_map, coarse_map = _decode_segmentation_rle(
                     captured.seg_payload
                 )
+                codec_prob = _resolve_codec_artifact_prob(config)
                 if frame_bg is not None and config.composite_on_real_background:
                     bgr = match_foreground_and_composite(
                         bgr,
@@ -723,6 +747,7 @@ def generate_mouse_3d_dataset(
                         match_photometry=bool(config.match_example_photometry),
                         strength=config.photometry_strength,
                         domain_randomization=config.domain_randomization,
+                        codec_artifact_prob=codec_prob,
                         rng=rng,
                     )
                 elif frame_profile is not None and config.match_example_photometry:
@@ -731,8 +756,11 @@ def generate_mouse_3d_dataset(
                         frame_profile,
                         strength=config.photometry_strength,
                         domain_randomization=config.domain_randomization,
+                        codec_artifact_prob=codec_prob,
                         rng=rng,
                     )
+                elif codec_prob > 0.0 and float(rng.random()) < codec_prob:
+                    bgr = apply_video_codec_artifacts(bgr, rng=rng)
 
                 payload = captured.payload
                 payload_kp_names = list(
@@ -1224,14 +1252,18 @@ def _render_procedural_fly_frames(
                     }
                 )
 
+            codec_prob = _resolve_codec_artifact_prob(config)
             if profile is not None and config.match_example_photometry:
                 canvas = apply_environment_photometry(
                     canvas,
                     profile,
                     strength=config.photometry_strength,
                     domain_randomization=config.domain_randomization,
+                    codec_artifact_prob=codec_prob,
                     rng=rng,
                 )
+            elif codec_prob > 0.0 and float(rng.random()) < codec_prob:
+                canvas = apply_video_codec_artifacts(canvas, rng=rng)
 
             safe_behavior = _sanitize_stem_token(behavior, f"behavior_{b_idx}")
             stem = f"fly_{safe_behavior}_f{f_idx:04d}"
@@ -1459,14 +1491,18 @@ def generate_fly_sim_dataset(
                             }
                         )
 
+                codec_prob = _resolve_codec_artifact_prob(config)
                 if profile is not None and config.match_example_photometry:
                     out_bgr = apply_environment_photometry(
                         out_bgr,
                         profile,
                         strength=config.photometry_strength,
                         domain_randomization=config.domain_randomization,
+                        codec_artifact_prob=codec_prob,
                         rng=rng,
                     )
+                elif codec_prob > 0.0 and float(rng.random()) < codec_prob:
+                    out_bgr = apply_video_codec_artifacts(out_bgr, rng=rng)
 
                 safe_raw_stem = _sanitize_stem_token(
                     rframe.get("stem"), f"frame_{idx:04d}"
@@ -1665,14 +1701,18 @@ def _render_procedural_rat_frames(
             for pm in part_masks.values():
                 full_mask |= pm
 
+            codec_prob = _resolve_codec_artifact_prob(config)
             if profile is not None and config.match_example_photometry:
                 canvas = apply_environment_photometry(
                     canvas,
                     profile,
                     strength=config.photometry_strength,
                     domain_randomization=config.domain_randomization,
+                    codec_artifact_prob=codec_prob,
                     rng=rng,
                 )
+            elif codec_prob > 0.0 and float(rng.random()) < codec_prob:
+                canvas = apply_video_codec_artifacts(canvas, rng=rng)
 
             polys = _mask_to_polygons(full_mask, min_area=14.0)
             parts: dict[str, list[list[list[float]]]] = {}
@@ -1807,14 +1847,18 @@ def generate_rat_3d_dataset(
                     bgr = composite_foreground_onto_background(
                         bgr, track_map > 0, ref_bg
                     )
+                codec_prob = _resolve_codec_artifact_prob(config)
                 if profile is not None and config.match_example_photometry:
                     bgr = apply_environment_photometry(
                         bgr,
                         profile,
                         strength=config.photometry_strength,
                         domain_randomization=config.domain_randomization,
+                        codec_artifact_prob=codec_prob,
                         rng=rng,
                     )
+                elif codec_prob > 0.0 and float(rng.random()) < codec_prob:
+                    bgr = apply_video_codec_artifacts(bgr, rng=rng)
 
                 subj_by_track: dict[int, dict[str, Any]] = {}
                 for subj in captured.payload.get("subjects") or []:

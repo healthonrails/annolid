@@ -92,6 +92,8 @@ MOUSE_ARENAS: tuple[str, ...] = (
     "light_dark_box",
     "barnes_maze",
     "novel_object",
+    "morris_water_maze",
+    "enriched_habitat",
 )
 
 MOUSE_CAMERA_VIEWS: tuple[str, ...] = (
@@ -115,7 +117,14 @@ MOUSE_COAT_PAIRS: tuple[str, ...] = (
     "c57_pair",
     "balbc_pair",
     "cba_pair",
+    "agouti_pair",
     "nude_pair",
+)
+
+MOUSE_COAT_MODES: tuple[str, ...] = (
+    "gaussian",
+    "hybrid",
+    "cones",
 )
 
 MOUSE_OCCLUDERS: tuple[str, ...] = (
@@ -139,6 +148,11 @@ MOUSE_SCENARIOS: tuple[str, ...] = (
     "calms_resident_intruder",
     "calms_corner_huddle",
     "calms_corner_right",
+    "face_wash_groom",
+    "wall_rear_explore",
+    "sharp_turn_pivot",
+    "trimouse_identical_huddle",
+    "bright_bedding_groom",
 )
 
 FLY_BEHAVIORS: tuple[str, ...] = (
@@ -445,6 +459,7 @@ class SimDatasetConfig:
     camera_view: str = "top-close"
     lighting: str = "default"
     coat_pair: str = "default"
+    coat_mode: str = "gaussian"
     occluder: str = "none"
     headstage: str = "none"
     headstage_style: str = "winged_wide"
@@ -463,6 +478,7 @@ class SimDatasetConfig:
     photometry_strength: float = 0.75
     composite_on_real_background: bool = False
     domain_randomization: float = 0.25
+    codec_artifact_prob: float = 0.0
     real_labeled_dir: Optional[str] = None
     real_oversample_factor: int = 2
     export_coco: bool = False

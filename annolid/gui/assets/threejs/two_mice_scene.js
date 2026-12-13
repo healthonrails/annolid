@@ -78,7 +78,7 @@ const GROOMING_QA = datasetQuery.get('grooming_qa');
 const ANATOMY_QA = datasetQuery.get('anatomy_qa');
 const DATASET_CAMERA_VIEW = datasetQuery.get('camera_view');
 const DATASET_SCENARIO = datasetQuery.get('scenario');
-const DATASET_COAT_PAIR = datasetQuery.get('coat_pair') || '';
+const DATASET_COAT_PAIR = (datasetQuery.get('coat_pair') || '').toLowerCase();
 const DATASET_LIGHTING = datasetQuery.get('lighting') || '';
 const DATASET_OCCLUDER = datasetQuery.get('occluder') || '';
 const DATASET_ARENA = datasetQuery.get('arena') || '';
@@ -104,8 +104,9 @@ const DATASET_POSE_SCHEMA = datasetQuery.get('pose_schema') || '';
 const DATASET_COAT_MODE = (datasetQuery.get('coat_mode') || '').toLowerCase();
 const DATASET_SPLAT_DEBUG = Math.max(0, Math.min(2, Number.parseInt(datasetQuery.get('splat_debug') || '0', 10) || 0));
 const DATASET_STOCHASTIC = datasetQuery.get('stochastic') !== '0';
+const rawSubjectCount = Number.parseInt(datasetQuery.get('subjects') || '2', 10);
 const DATASET_SUBJECT_COUNT = THREE.MathUtils.clamp(
-  Number.parseInt(datasetQuery.get('subjects') || '2', 10) || 2,
+  Number.isFinite(rawSubjectCount) ? rawSubjectCount : 2,
   1,
   6
 );
@@ -5487,7 +5488,9 @@ class ExpertMouse {
         if (this.socialState.cooldown <= 0) this.socialState.duration += dt;
         const breakThreshold = DATASET_SCENARIO === 'calms_resident_intruder' ? 0.65 : 1.45;
         if (this.socialState.duration > breakThreshold && this.socialState.cooldown <= 0
-          && this.trackId > 1 && DATASET_SCENARIO !== 'social_huddle') {
+          && this.trackId > 1
+          && DATASET_SCENARIO !== 'social_huddle'
+          && DATASET_SCENARIO !== 'trimouse_identical_huddle') {
           this.socialState.cooldown = 1.65 + random() * 1.1;
           this.socialState.duration = 0;
           this.boutState.mode = 'dart-trot';
@@ -5522,7 +5525,9 @@ class ExpertMouse {
         );
         const cruise = activeSocialMode === 'evasive-dart' ? 0.96
           : activeSocialMode === 'anogenital-follow' ? 0.78
-            : this.socialContact && DATASET_SCENARIO === 'social_huddle' ? 0.16
+            : this.socialContact
+              && (DATASET_SCENARIO === 'social_huddle'
+                || DATASET_SCENARIO === 'trimouse_identical_huddle') ? 0.16
               : this.boutState.mode === 'dart-trot' ? 0.92
                 : this.boutState.mode === 'stretch-attend' ? 0.24 : 0.54;
         const drive = Math.sqrt(this.guiParams.wanderForce / 9.5);
@@ -7346,6 +7351,8 @@ function repositionMiceForArena(arenaSpec) {
   }
 }
 
+let guiParamsReady = false;
+
 function applyArenaStyle(styleName, options = {}) {
   const prevArena = activeArena;
   const nextArena = getArenaSpec(styleName);
@@ -7419,7 +7426,7 @@ function applyArenaStyle(styleName, options = {}) {
 
   // Match scene background & atmospheric fog to each arena's studio floor so
   // elevated & dark-studio arenas never reveal a bright sky horizon gap.
-  const activePreset = typeof guiParams !== 'undefined'
+  const activePreset = guiParamsReady
     ? LIGHTING_PRESETS[guiParams.lightingPreset]
     : null;
   if (!isVentral && !DATASET_LIGHTING && (!activePreset || activePreset.background == null)) {
@@ -7463,7 +7470,7 @@ function applyArenaStyle(styleName, options = {}) {
       classifyArenaZone(nextArena, mice[0].mesh.position.x, mice[0].mesh.position.z)
     );
   }
-  if (options.reframeCamera !== false && typeof guiParams !== 'undefined') {
+  if (options.reframeCamera !== false && guiParamsReady) {
     if (!DATASET_CAPTURE) {
       frameCameraView();
     } else if (!DATASET_CAMERA_VIEW && !ANATOMY_QA && !REARING_QA && !CONTACT_QA) {
@@ -7511,7 +7518,7 @@ function applyLightingPreset(presetName, options = {}) {
     }
   }
 
-  if (typeof guiParams !== 'undefined') {
+  if (guiParamsReady) {
     guiParams.lightingPreset = presetName in LIGHTING_PRESETS ? presetName : 'Studio Daylight';
     guiParams.keyIntensity = preset.key;
     guiParams.fillIntensity = preset.fill;
@@ -7645,6 +7652,7 @@ const guiParams = {
   flyBrainShowZones: true,
   resetFlyPlasticity: () => resetAllFlyBrainPlasticity(),
 };
+guiParamsReady = true;
 postFX.enabled = guiParams.enablePostFX;
 postFX.uniforms.uVigIntensity.value = guiParams.postVignette;
 postFX.uniforms.uGrainStrength.value = guiParams.postGrain;
@@ -8272,35 +8280,22 @@ const initialSlot0 = activeArena.legacyRect
 const initialSlot1 = activeArena.legacyRect
   ? { position: [3.3, 2.6], heading: [-1.0, -0.12] }
   : activeArena.spawnSlots[1];
-if (DATASET_COAT_PAIR === 'c57_pair' || DATASET_COAT_PAIR === 'black_pair') {
-  applyStrainPreset('C57BL/6 (Black)');
+const resolvedCoatStrain = DATASET_COAT_PAIR === 'c57_pair' || DATASET_COAT_PAIR === 'black_pair'
+  ? 'C57BL/6 (Black)'
+  : (DATASET_COAT_PAIR === 'balbc_pair' || DATASET_COAT_PAIR === 'white_pair'
+    ? 'BALB/c (White)'
+    : (DATASET_COAT_PAIR === 'cba_pair' || DATASET_COAT_PAIR === 'brown_pair'
+      ? 'CBA (Brown)'
+      : (DATASET_COAT_PAIR === 'agouti_pair' || DATASET_COAT_PAIR === 'c3h_pair'
+        ? 'Agouti (C3H/HeJ)'
+        : (DATASET_COAT_PAIR === 'nude_pair' || DATASET_COAT_PAIR === 'hairless_pair'
+          ? 'Nude/Hairless'
+          : null))));
+if (resolvedCoatStrain) {
+  applyStrainPreset(resolvedCoatStrain);
   spawnMouse({ position: initialSlot0.position, heading: initialSlot0.heading, speed: 0.9 });
   if (DATASET_SUBJECT_COUNT >= 2) {
-    applyStrainPreset('C57BL/6 (Black)');
-    gui.controllersRecursive().forEach(c => c.updateDisplay());
-    spawnMouse({ position: initialSlot1.position, heading: initialSlot1.heading, speed: 0.85 });
-  }
-} else if (DATASET_COAT_PAIR === 'balbc_pair' || DATASET_COAT_PAIR === 'white_pair') {
-  applyStrainPreset('BALB/c (White)');
-  spawnMouse({ position: initialSlot0.position, heading: initialSlot0.heading, speed: 0.9 });
-  if (DATASET_SUBJECT_COUNT >= 2) {
-    applyStrainPreset('BALB/c (White)');
-    gui.controllersRecursive().forEach(c => c.updateDisplay());
-    spawnMouse({ position: initialSlot1.position, heading: initialSlot1.heading, speed: 0.85 });
-  }
-} else if (DATASET_COAT_PAIR === 'cba_pair' || DATASET_COAT_PAIR === 'brown_pair') {
-  applyStrainPreset('CBA (Brown)');
-  spawnMouse({ position: initialSlot0.position, heading: initialSlot0.heading, speed: 0.9 });
-  if (DATASET_SUBJECT_COUNT >= 2) {
-    applyStrainPreset('CBA (Brown)');
-    gui.controllersRecursive().forEach(c => c.updateDisplay());
-    spawnMouse({ position: initialSlot1.position, heading: initialSlot1.heading, speed: 0.85 });
-  }
-} else if (DATASET_COAT_PAIR === 'nude_pair' || DATASET_COAT_PAIR === 'hairless_pair') {
-  applyStrainPreset('Nude/Hairless');
-  spawnMouse({ position: initialSlot0.position, heading: initialSlot0.heading, speed: 0.9 });
-  if (DATASET_SUBJECT_COUNT >= 2) {
-    applyStrainPreset('Nude/Hairless');
+    applyStrainPreset(resolvedCoatStrain);
     gui.controllersRecursive().forEach(c => c.updateDisplay());
     spawnMouse({ position: initialSlot1.position, heading: initialSlot1.heading, speed: 0.85 });
   }
@@ -8316,13 +8311,13 @@ if (DATASET_COAT_PAIR === 'c57_pair' || DATASET_COAT_PAIR === 'black_pair') {
 if (DATASET_SUBJECT_COUNT > 2) {
   const extraSpawns = activeArena.legacyRect
     ? [
-      { strain: 'C57BL/6 (Black)', position: [-3.4, 2.5], heading: [0.85, -0.52], speed: 0.88 },
-      { strain: 'BALB/c (White)', position: [3.5, -2.5], heading: [-0.85, 0.52], speed: 0.86 },
-      { strain: 'C57BL/6 (Black)', position: [0.0, -3.2], heading: [0.15, 0.98], speed: 0.84 },
-      { strain: 'BALB/c (White)', position: [0.0, 3.2], heading: [-0.15, -0.98], speed: 0.84 },
+      { strain: resolvedCoatStrain || 'C57BL/6 (Black)', position: [-3.4, 2.5], heading: [0.85, -0.52], speed: 0.88 },
+      { strain: resolvedCoatStrain || 'BALB/c (White)', position: [3.5, -2.5], heading: [-0.85, 0.52], speed: 0.86 },
+      { strain: resolvedCoatStrain || 'C57BL/6 (Black)', position: [0.0, -3.2], heading: [0.15, 0.98], speed: 0.84 },
+      { strain: resolvedCoatStrain || 'BALB/c (White)', position: [0.0, 3.2], heading: [-0.15, -0.98], speed: 0.84 },
     ]
     : activeArena.spawnSlots.slice(2).map((slot, idx) => ({
-      strain: idx % 2 === 0 ? 'C57BL/6 (Black)' : 'BALB/c (White)',
+      strain: resolvedCoatStrain || (idx % 2 === 0 ? 'C57BL/6 (Black)' : 'BALB/c (White)'),
       position: slot.position,
       heading: slot.heading,
       speed: 0.86,
@@ -9191,6 +9186,108 @@ if (DATASET_CAPTURE && DATASET_SCENARIO && mice.length >= 1) {
       placeMouse(mouseB, 7.2, -5.4, 0.55, 0.83, 4.20);
       mouseB.boutState.mode = 'dart-trot';
       mouseB.boutState.timer = 1.30;
+    }
+  } else if (DATASET_SCENARIO === 'face_wash_groom') {
+    // Digital Twin v4: 4-stage syntactic face-wash grooming in seated haunch posture
+    // paired with an active exploring/investigating partner.
+    placeMouse(mouseA, -1.85, 0.45, 0.58, 0.81, 0.0);
+    mouseA.startGrooming('face-wash', 8.0);
+    mouseA.grooming.phase = 'active';
+    mouseA.grooming.phaseTime = 0;
+    mouseA.grooming.elapsed = 0.08;
+    mouseA.groomAmount = mouseA.grooming.peakAmount;
+    mouseA.groomVel = 0;
+    if (mouseB) {
+      placeMouse(mouseB, 3.35, -1.10, -0.82, 0.57, 1.85);
+      mouseB.groomCooldown = 999;
+      mouseB.rearCooldown = 999;
+    }
+  } else if (DATASET_SCENARIO === 'wall_rear_explore') {
+    // Digital Twin v4: wall-supported bipedal rearing against the active arena's
+    // perimeter wall (or unsupported rearing on unwalled elevated platforms)
+    // plus an actively exploring/turning partner in the open zone.
+    const supportDir = new THREE.Vector2(0, -1);
+    const hasNorthWall = Boolean(
+      activeArena.legacyRect
+      || activeArena.geometry?.kind === 'circle'
+      || activeArena.geometry?.kind === 'water_maze'
+    );
+    if (hasNorthWall) {
+      const wallNorthZ = activeArena.legacyRect
+        ? -ENCLOSURE_HALF_Z
+        : -(activeArena.geometry?.radius ?? ENCLOSURE_HALF_Z);
+      placeMouse(mouseA, -1.20, wallNorthZ + 4.15, 0, -1, 0.0);
+      mouseA.startRearing('wall-supported', supportDir, 4.5);
+    } else {
+      placeMouse(mouseA, -1.20, -1.20, 0, -1, 0.0);
+      mouseA.startRearing('unsupported', supportDir, 4.5);
+    }
+    if (mouseB) {
+      placeMouse(mouseB, 3.60, 1.80, -0.76, -0.65, 2.40);
+      mouseB.groomCooldown = 999;
+      mouseB.rearCooldown = 999;
+    }
+  } else if (DATASET_SCENARIO === 'sharp_turn_pivot') {
+    // Digital Twin v4: high-curvature turning, differential pivoting, and lateral C-bend dynamics.
+    placeMouse(mouseA, -3.20, -1.60, 0.96, -0.28, 3.40);
+    mouseA.boutState.mode = 'dart-trot';
+    mouseA.boutState.timer = 1.40;
+    mouseA.wanderAngle = mouseA.yawAngle + 1.45;
+    mouseA.groomCooldown = 999;
+    mouseA.rearCooldown = 999;
+    if (mouseB) {
+      placeMouse(mouseB, 3.10, 1.70, -0.94, 0.34, 3.20);
+      mouseB.boutState.mode = 'dart-trot';
+      mouseB.boutState.timer = 1.25;
+      mouseB.wanderAngle = mouseB.yawAngle - 1.50;
+      mouseB.groomCooldown = 999;
+      mouseB.rearCooldown = 999;
+    }
+  } else if (DATASET_SCENARIO === 'trimouse_identical_huddle') {
+    // Digital Twin v4: crowded multi-mouse (N>=3) social cluster + compact curl
+    // modeling maDLC Tri-Mouse identical-coat occlusion regimes.
+    placeMouse(mouseA, -2.55, -0.55, 0.92, 0.39, 1.55);
+    mouseA.groomCooldown = 999;
+    mouseA.rearCooldown = 999;
+    if (mouseB) {
+      placeMouse(mouseB, 2.45, -0.65, -0.94, 0.34, 0.0);
+      mouseB.startGrooming('flank-groom', 5.0);
+      mouseB.grooming.side = -1;
+      mouseB.grooming.phase = 'active';
+      mouseB.grooming.elapsed = 0.18;
+      mouseB.groomAmount = mouseB.grooming.peakAmount;
+      mouseB.groomVel = 0;
+    }
+    for (let mi = 2; mi < mice.length; mi++) {
+      const angle = (mi - 2) * 1.65 + 0.55;
+      placeMouse(
+        mice[mi],
+        Math.cos(angle) * 2.40,
+        2.35 + Math.sin(angle) * 0.95,
+        -Math.cos(angle),
+        -0.85,
+        1.65
+      );
+      mice[mi].groomCooldown = 999;
+      mice[mi].rearCooldown = 999;
+    }
+  } else if (DATASET_SCENARIO === 'bright_bedding_groom') {
+    // Digital Twin v4: compact defensive flank-curl + face-wash stress case targeting
+    // low-contrast bright-coat subjects (e.g., white BALB/c on speckled bedding).
+    placeMouse(mouseA, -2.10, 0.85, 0.80, -0.60, 0.0);
+    mouseA.startGrooming('face-wash', 6.5);
+    mouseA.grooming.phase = 'active';
+    mouseA.grooming.elapsed = 0.25;
+    mouseA.groomAmount = mouseA.grooming.peakAmount;
+    mouseA.groomVel = 0;
+    if (mouseB) {
+      placeMouse(mouseB, 2.25, -0.80, -0.55, 0.84, 0.0);
+      mouseB.startGrooming('flank-groom', 6.5);
+      mouseB.grooming.side = 1;
+      mouseB.grooming.phase = 'active';
+      mouseB.grooming.elapsed = 0.14;
+      mouseB.groomAmount = mouseB.grooming.peakAmount;
+      mouseB.groomVel = 0;
     }
   }
 }
