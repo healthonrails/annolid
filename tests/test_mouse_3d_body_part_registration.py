@@ -1559,3 +1559,17 @@ def test_fig5_qualitative_panel_normalizes_legacy_capacity_labels(
     assert Path(created["fig5_png"]).is_file()
     assert "Sup 1.49M+Aug\n(N=200)" in seen_titles
     assert all("1.2M" not in title for title in seen_titles)
+
+
+def test_morphnet_predictor_reset_temporal_state_clears_winning_candidate_idx() -> None:
+    """reset_temporal_state() clears both heading cache and winning candidate index."""
+    cfg = MousePartMorphNetConfig(preset="micro")
+    model = build_mouse_part_morph_net(cfg)
+    pred = MousePartMorphNetPredictor(model, device="cpu")
+    pred._last_heading_by_instance[1] = (1.0, 0.0)
+    pred._last_winning_candidate_idx = 3
+
+    pred.reset_temporal_state()
+
+    assert pred._last_heading_by_instance == {}
+    assert pred._last_winning_candidate_idx == 0

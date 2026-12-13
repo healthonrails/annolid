@@ -1353,6 +1353,7 @@ class MousePartMorphNetPredictor:
 
     def reset_temporal_state(self) -> None:
         self._last_heading_by_instance.clear()
+        self._last_winning_candidate_idx = 0
 
     def _run_raw_forward(
         self, x_np: np.ndarray
