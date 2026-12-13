@@ -1329,6 +1329,7 @@ class MousePartMorphNetPredictor:
             self.cfg = model.cfg
         self.metadata: Dict[str, Any] = dict(metadata or {})
         self._last_heading_by_instance: Dict[str, Tuple[float, float]] = {}
+        self._last_winning_candidate_idx: int = 0
 
     @classmethod
     def from_checkpoint(
@@ -1594,6 +1595,7 @@ class MousePartMorphNetPredictor:
                     default=best_sc - 1.0,
                 )
                 polarity_margin = float(max(0.0, best_sc - second_sc))
+                self._last_winning_candidate_idx = int(best_idx)
                 _, rot_deg, fg_probs_rot, warped_m_rot, disp_norm_rot = cand_results[
                     best_idx
                 ]
@@ -1603,8 +1605,10 @@ class MousePartMorphNetPredictor:
                     else:
                         polarity_cue = "cov_head"
             else:
+                self._last_winning_candidate_idx = 0
                 fg_probs_rot, warped_m_rot, disp_norm_rot = p0, wm0, d0
         else:
+            self._last_winning_candidate_idx = 0
             fg_probs_rot, warped_m_rot, disp_norm_rot, _, _ = _forward_at_angle(rot_deg)
 
         # Rotate predictions back to square crop frame (keep continuous before upsampling!)

@@ -259,8 +259,10 @@ def predict_cutie_body_part_probs(
 
     Because the semantic body-part taxonomy (``head``, ``snout``, ``ear``,
     ``torso``, ``tail``) is strictly chirality-free, ``d4_tta=True`` averages
-    predictions over the dihedral symmetry group :math:`D_4` (4 rotations x 2
-    reflections) with exact equivariance. Setting ``clamp_to_mask=True`` enforces
+    head predictions over the dihedral symmetry group :math:`D_4` (4 rotations x 2
+    reflections) applied to the cropped ROI feature tensors (head-level
+    augmentation rather than end-to-end frozen-backbone equivariance). Setting
+    ``clamp_to_mask=True`` enforces
     strict parent-mask containment (0 px leakage) and complete foreground
     support (preventing low-contrast foreground pixels from collapsing to class 0).
 
