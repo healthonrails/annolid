@@ -2467,7 +2467,7 @@ def stage_plot(results_path: Path, out_fig_dir: Path) -> None:
     strain_keys = [
         ("Cutie-Pose v1 (582KB, Sim v3)", "Cutie-Pose\nv1"),
         ("Cutie-BodyPartSeg v1 (580KB, Sim v3)", "Cutie-BPS\nv1"),
-        ("Cutie-BodyPartSeg v2 (Sim v3 + D4-TTA)", "Cutie-BPS v2\n(Sim v3)"),
+        ("Cutie-BodyPartSeg v2 (Sim v3, 1x)", "Cutie-BPS v2\n(Sim v3, 1x)"),
         ("Cutie-BPS v2 + 0-Label MARS Distill (D4)", "Cutie-BPS v2\n(0-Lbl MARS)"),
         ("Parts2Points-Distill (Gated)", "P2P-Distill\n(0-Lbl)"),
         ("Cutie-BPS v2 + Weak-KP MARS (N=600, D4)", "Cutie-BPS v2\n(Weak-KP 600)"),
@@ -2531,7 +2531,7 @@ def stage_plot(results_path: Path, out_fig_dir: Path) -> None:
     hm_keys = [
         ("Cutie-Pose v1 (582KB, Sim v3)", "Cutie-Pose v1"),
         ("Cutie-BodyPartSeg v1 (580KB, Sim v3)", "Cutie-BPS v1"),
-        ("Cutie-BodyPartSeg v2 (Sim v3 + D4-TTA)", "Cutie-BPS v2 (Sim v3)"),
+        ("Cutie-BodyPartSeg v2 (Sim v3, 1x)", "Cutie-BPS v2 (Sim v3, 1x)"),
         ("Parts2Points-Distill (Gated)", "P2P-Distill (0 real)"),
         ("Cutie-BPS v2 + 0-Label MARS Distill (D4)", "Cutie-BPS v2 (0-Lbl MARS)"),
         ("Hybrid Cutie-BPS v2 + MorphNet (0-Label)", "Hybrid Cutie-v2 + MorphNet"),
@@ -2575,7 +2575,7 @@ def stage_plot(results_path: Path, out_fig_dir: Path) -> None:
     d3 = data.get("threejs_9scen_dense_eval", {})
     d3_order = [
         ("Cutie-BodyPartSeg v1 (Sim v3)", "Cutie-BPS v1\n(Sim v3)"),
-        ("Cutie-BodyPartSeg v2 (Sim v3 + D4-TTA)", "Cutie-BPS v2\n(Sim v3)"),
+        ("Cutie-BodyPartSeg v2 (Sim v3, 1x)", "Cutie-BPS v2\n(Sim v3, 1x)"),
         ("Cutie-BPS v2 + 0-Label MARS Distill (D4)", "Cutie-BPS v2\n(0-Lbl MARS)"),
         ("Cutie-BPS v2 + Weak-KP MARS (N=200)", "Cutie-BPS v2\n(Weak N=200)"),
         ("Cutie-BPS v2 + Weak-KP MARS (N=600)", "Cutie-BPS v2\n(Weak N=600)"),
