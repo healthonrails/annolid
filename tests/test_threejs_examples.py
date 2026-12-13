@@ -475,3 +475,28 @@ def test_attach_flybody_mesh_parts_applies_default_mesh_scale(
     assert "v 1.000000 0.000000 0.000000" in part_obj
     assert "v 0.000000 2.000000 0.000000" in part_obj
     assert "v 0.000000 0.000000 3.000000" in part_obj
+
+
+def test_two_mice_live_bottom_camera_contract() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    scene_source = (
+        repo_root / "annolid/gui/assets/threejs/two_mice_scene.js"
+    ).read_text(encoding="utf-8")
+    doc_source = (repo_root / "docs/two_mice_simulation.md").read_text(encoding="utf-8")
+
+    for token in (
+        "'Bottom up', 'Below black', 'Below white'",
+        "function syncArenaVisibility()",
+        "function syncSplatLighting()",
+        "const activeKeyLight = !DATASET_CAPTURE && ventralLight.visible ? ventralLight : keyLight;",
+        "const arenaFog = scene.fog;",
+        "scene.fog = arenaFog;",
+        "ventralLight: ventralLight.visible",
+        "floorVisible:",
+        "shadowsVisible:",
+    ):
+        assert token in scene_source
+
+    assert doc_source.startswith("# Mouse Behavior Simulator")
+    for label in ("`Bottom up`", "`Below black`", "`Below white`"):
+        assert label in doc_source

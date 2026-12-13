@@ -96,8 +96,12 @@ arena-specific Fly-Brain sensory zone locations, camera framing, and live HUD
 ## Viewing and playback
 
 Drag to orbit, scroll to zoom, and use **Simulation Controls → Camera** for an
-overview, a view from above, or a camera that follows either strain. The follow
-camera preserves your orbit angle while moving with the subject.
+overview, a view from above, a bottom-up view (`Bottom up`, `Below black`,
+`Below white`), or a camera that follows either strain. The follow and ventral
+follow cameras preserve your orbit angle while moving with the subject. Bottom-up
+views hide opaque arena floors, bedding, enclosures, and contact shadows, switch
+to ventral illumination, and restore the active arena when returning to an
+overhead or oblique view.
 
 - **Pause Simulation** freezes motion and contact solving. The camera and pose-skeleton
   overlay remain usable while paused.
@@ -281,4 +285,4 @@ camera controls, resource cleanup, selected anatomy/rearing/grooming poses
 `head-three-quarter`, `head-top`, and `mouth-front`), and the motor-control API
 (in-place turning, commanded walking, foot slip).
 `window.annolidTwoMice.getDiagnostics()` exposes a read-only snapshot of simulation
-time, subject positions, and renderer resource counts for diagnostics.
+time, camera state, subject positions, and renderer resource counts for diagnostics.

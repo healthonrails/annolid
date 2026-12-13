@@ -6746,7 +6746,7 @@ function ensureHomeCageEnvironment() {
     homeCageGroup.visible = false;
     scene.add(homeCageGroup);
     splatManager.registerTree(homeCageGroup);
-    splatManager.syncLighting({ keyLight, fillLight, rimLight, hemiLight, ambientLight });
+    syncSplatLighting();
   }
   return { group: homeCageGroup, maps };
 }
@@ -6913,7 +6913,19 @@ if (DATASET_OCCLUDER === 'wire_bars') {
   scene.add(occluderGroup);
 }
 
-if (DATASET_CAPTURE && DATASET_CAMERA_VIEW === 'bottom-up') {
+const ventralBackground = new THREE.Color(0x65717b);
+const ventralLight = new THREE.DirectionalLight(0xf6f8ff, DATASET_CAPTURE ? 0.92 : 1.62);
+function syncSplatLighting() {
+  splatManager.syncLighting({
+    keyLight: !DATASET_CAPTURE && ventralLight.visible ? ventralLight : keyLight,
+    fillLight, rimLight, hemiLight, ambientLight,
+  });
+}
+ventralLight.position.set(2, -14, 3);
+ventralLight.visible = DATASET_CAPTURE && DATASET_CAMERA_VIEW === 'bottom-up';
+scene.add(ventralLight);
+
+if (ventralLight.visible) {
   // Ventral glass-floor imaging: hide opaque bedding/floor from below and add ventral illumination.
   floor.visible = false;
   floorMarksLayer.visible = false;
@@ -6923,10 +6935,6 @@ if (DATASET_CAPTURE && DATASET_CAMERA_VIEW === 'bottom-up') {
   grid.visible = false;
   scene.background = new THREE.Color(0x1b1f24);
   scene.fog = null;
-  const ventralLight = new THREE.DirectionalLight(0xf6f8ff, 0.92);
-  ventralLight.position.set(2.0, -14.0, 3.0);
-  ventralLight.castShadow = false;
-  scene.add(ventralLight);
 }
 
 function repositionMiceForArena(arenaSpec) {
@@ -7011,6 +7019,21 @@ function repositionMiceForArena(arenaSpec) {
 
 let guiParamsReady = false;
 
+function syncArenaVisibility() {
+  const below = ventralLight.visible;
+  const open = activeArena.id === 'open_field';
+  for (const [id, group] of customArenaGroups) group.visible = !below && id === activeArena.id;
+  if (homeCageGroup) homeCageGroup.visible = !below && activeArena.id === 'home_cage';
+  floor.visible = beddingLayer.visible = activeArena.legacyRect && !below;
+  floorMarksLayer.visible = openFieldGaussianTufts.visible = grid.visible = open && !below;
+  // Keep the legacy enclosure in exported open-field captures.
+  enclosureBox.visible = enclosureEdges.visible = arenaHardwareGroup.visible = open && (!below || DATASET_CAPTURE);
+  studioAtmosphere.visible = !below && !DATASET_CAPTURE && guiParams.enableStudioAtmosphere;
+  for (const mouse of mice) {
+    if (mouse.contactShadow) mouse.contactShadow.visible = !below && guiParams.enableAO;
+  }
+}
+
 function applyArenaStyle(styleName, options = {}) {
   const prevArena = activeArena;
   const nextArena = getArenaSpec(styleName);
@@ -7019,10 +7042,6 @@ function applyArenaStyle(styleName, options = {}) {
   const isOpenField = nextArena.id === 'open_field';
   const isLegacy = nextArena.legacyRect;
   const isVentral = DATASET_CAPTURE && DATASET_CAMERA_VIEW === 'bottom-up';
-
-  for (const [arenaId, grp] of customArenaGroups.entries()) {
-    grp.visible = arenaId === nextArena.id && !isVentral;
-  }
 
   if (!isLegacy && !isVentral) {
     let customGroup = customArenaGroups.get(nextArena.id);
@@ -7037,24 +7056,13 @@ function applyArenaStyle(styleName, options = {}) {
         customArenaGroups.set(nextArena.id, customGroup);
         scene.add(customGroup);
         splatManager.registerTree(customGroup);
-        splatManager.syncLighting({ keyLight, fillLight, rimLight, hemiLight, ambientLight });
+        syncSplatLighting();
       }
     }
-    if (customGroup) customGroup.visible = true;
   }
 
-  floor.visible = isLegacy && !isVentral;
-  enclosureBox.visible = isOpenField;
-  enclosureEdges.visible = isOpenField;
-  arenaHardwareGroup.visible = isOpenField;
-  floorMarksLayer.visible = isOpenField && !isVentral;
-  beddingLayer.visible = isLegacy && !isVentral;
-  openFieldGaussianTufts.visible = isOpenField && !isVentral;
-  grid.visible = isOpenField && !isVentral;
-
   if (isHomeCage && !isVentral) {
-    const { group: hcGroup, maps: hcMaps } = ensureHomeCageEnvironment();
-    hcGroup.visible = true;
+    const { maps: hcMaps } = ensureHomeCageEnvironment();
     // Fit the textured bedding plane cleanly inside the rounded polycarbonate shoebox base
     floor.scale.set(0.732, 0.688, 1.0);
     floorMat.color.setHex(0xd4c7af);
@@ -7067,7 +7075,6 @@ function applyArenaStyle(styleName, options = {}) {
     floorMat.clearcoat = 0.0;
     floorMat.needsUpdate = true;
   } else {
-    if (homeCageGroup) homeCageGroup.visible = false;
     if (isOpenField) {
       floor.scale.set(1.0, 1.0, 1.0);
       floorMat.color.setHex(0xf4f5f2);
@@ -7081,6 +7088,8 @@ function applyArenaStyle(styleName, options = {}) {
       floorMat.needsUpdate = true;
     }
   }
+
+  syncArenaVisibility();
 
   // Match scene background & atmospheric fog to each arena's studio floor so
   // elevated & dark-studio arenas never reveal a bright sky horizon gap.
@@ -7193,7 +7202,7 @@ function applyLightingPreset(presetName, options = {}) {
   if (typeof syncSubjectShaderUniforms === 'function') {
     syncSubjectShaderUniforms();
   }
-  splatManager.syncLighting({ keyLight, fillLight, rimLight, hemiLight, ambientLight });
+  syncSplatLighting();
 }
 
 if (DATASET_LIGHTING === 'ir_night') {
@@ -7448,7 +7457,8 @@ function applySubjectWireframe(mouse, enabled) {
 
 function syncSubjectShaderUniforms(targets = mice) {
   const subjectList = Array.isArray(targets) ? targets : mice;
-  _shaderKeyDirScratch.copy(keyLight.position).normalize();
+  const activeKeyLight = !DATASET_CAPTURE && ventralLight.visible ? ventralLight : keyLight;
+  _shaderKeyDirScratch.copy(activeKeyLight.position).normalize();
   _shaderRimDirScratch.copy(rimLight.position).normalize();
   for (const mouse of subjectList) {
     const materials = new Set(mouse.mesh.userData?.ownedMaterials || []);
@@ -7562,7 +7572,10 @@ controlFolder.add(guiParams, 'arenaStyle', ARENA_LABELS)
   .name('Arena').onChange(v => applyArenaStyle(v, { repositionMice: true, reframeCamera: true }));
 controlFolder.add(guiParams, 'isPaused').name('Pause Simulation');
 controlFolder.add(guiParams, 'playbackSpeed', 0.25, 1.5, 0.25).name('Playback Speed');
-controlFolder.add(guiParams, 'cameraView', ['Both mice', 'Follow black', 'Follow white', 'Top down', 'Home cage top'])
+controlFolder.add(guiParams, 'cameraView', [
+  'Both mice', 'Follow black', 'Follow white', 'Top down', 'Home cage top',
+  'Bottom up', 'Below black', 'Below white',
+])
   .name('Camera').onChange(frameCameraView);
 controlFolder.add(guiParams, 'addSubject').name('(+) Spawn Subject');
 controlFolder.add(guiParams, 'clearSubjects').name('(!) Clear All');
@@ -7686,20 +7699,20 @@ lightFolder.add(guiParams, 'lightingPreset', LIGHTING_PRESET_NAMES).name('Lighti
 });
 lightFolder.add(guiParams, 'keyIntensity', 0.0, 2.0, 0.05).name('Key Intensity').onChange(v => {
   keyLight.intensity = v;
-  splatManager.syncLighting({ keyLight, fillLight, rimLight, hemiLight, ambientLight });
+  syncSplatLighting();
 });
 lightFolder.add(guiParams, 'fillIntensity', 0.0, 2.0, 0.05).name('Fill Intensity').onChange(v => {
   fillLight.intensity = v;
-  splatManager.syncLighting({ keyLight, fillLight, rimLight, hemiLight, ambientLight });
+  syncSplatLighting();
 });
 lightFolder.add(guiParams, 'rimIntensity', 0.0, 2.0, 0.05).name('Rim Intensity').onChange(v => {
   rimLight.intensity = v;
-  splatManager.syncLighting({ keyLight, fillLight, rimLight, hemiLight, ambientLight });
+  syncSplatLighting();
 });
 lightFolder.add(guiParams, 'softboxIntensity', 0.0, 2.0, 0.05).name('Softbox').onChange(v => { softbox.intensity = v; });
 lightFolder.add(guiParams, 'ambientIntensity', 0.0, 2.0, 0.05).name('Ambient Intensity').onChange(v => {
   ambientLight.intensity = v;
-  splatManager.syncLighting({ keyLight, fillLight, rimLight, hemiLight, ambientLight });
+  syncSplatLighting();
 });
 lightFolder.close();
 
@@ -7724,9 +7737,7 @@ qualityFolder.add(guiParams, 'qualityMode', ['Photo', 'Realtime', 'Low']).name('
   postFX.resize();
   gui.controllersRecursive().forEach(c => c.updateDisplay());
 });
-qualityFolder.add(guiParams, 'enableAO').name('Contact Shadows').onChange(v => {
-  mice.forEach(m => { if (m.contactShadow) m.contactShadow.visible = v; });
-});
+qualityFolder.add(guiParams, 'enableAO').name('Contact Shadows').onChange(syncArenaVisibility);
 qualityFolder.close();
 
 // Gaussian Splat Engine (inspired by Gaussian-Splat-Lite)
@@ -7773,9 +7784,7 @@ splatFolder.add(guiParams, 'beddingWakeStrength', 0.0, 2.0, 0.1).name('Bedding M
     }
   }
 });
-splatFolder.add(guiParams, 'enableStudioAtmosphere').name('Studio Dust Motes').onChange(v => {
-  studioAtmosphere.visible = Boolean(v) && !DATASET_CAPTURE;
-});
+splatFolder.add(guiParams, 'enableStudioAtmosphere').name('Studio Dust Motes').onChange(syncArenaVisibility);
 splatFolder.close();
 
 // Shaders
@@ -7902,10 +7911,11 @@ function spawnMouse(options = {}) {
   }
   scene.add(m.mesh);
   splatManager.registerTree(m.mesh);
-  splatManager.syncLighting({ keyLight, fillLight, rimLight, hemiLight, ambientLight });
+  syncSplatLighting();
   syncSubjectShaderUniforms([m]);
   if (guiParams.wireframeMode) applySubjectWireframe(m, true);
   m.syncTrackingVisibility(guiParams.showTrackingKeypoints);
+  if (m.contactShadow) m.contactShadow.visible = guiParams.enableAO && !ventralLight.visible;
   mice.push(m);
   hudElements.count.innerText = mice.length;
   if (guiParams.flyBrainEnabled && flyBrainRuntimeReady) syncFlyBrainMode();
@@ -7986,11 +7996,6 @@ if (DATASET_SUBJECT_COUNT > 2) {
     spawnMouse({ position: spec.position, heading: spec.heading, speed: spec.speed });
   }
   gui.controllersRecursive().forEach(c => c.updateDisplay());
-}
-if (DATASET_CAPTURE && DATASET_CAMERA_VIEW === 'bottom-up') {
-  mice.forEach(m => {
-    if (m.contactShadow) m.contactShadow.visible = false;
-  });
 }
 if (DATASET_HEADSTAGE) {
   if ((DATASET_HEADSTAGE === 'resident' || DATASET_HEADSTAGE === '1' || DATASET_HEADSTAGE === 'both') && mice[0]) {
@@ -9076,13 +9081,33 @@ function buildDatasetFramePayload() {
 // ═══════════════════════════════════════════════════════════════
 // 15. RENDER LOOP
 // ═══════════════════════════════════════════════════════════════
+function followedMouse() {
+  if (!guiParams.cameraView.startsWith('Follow ') && !guiParams.cameraView.startsWith('Below ')) return null;
+  const strain = guiParams.cameraView.endsWith('black') ? 'C57BL/6 (Black)' : 'BALB/c (White)';
+  return mice.find(mouse => mouse.appearance.strain === strain);
+}
+
 function frameCameraView() {
   if (DATASET_CAPTURE) return;
-  const subject = mice.find(mouse => mouse.appearance.strain === (
-    guiParams.cameraView === 'Follow black' ? 'C57BL/6 (Black)' : 'BALB/c (White)'
-  ));
+  const view = guiParams.cameraView;
+  const below = view === 'Bottom up' || view.startsWith('Below ');
+  const subject = followedMouse();
+  ventralLight.visible = below;
+  syncSplatLighting();
+  syncSubjectShaderUniforms();
+  syncArenaVisibility();
+  controls.minPolarAngle = below ? Math.PI / 2 + 0.02 : 0;
+  controls.maxPolarAngle = below ? Math.PI : Math.PI / 2 - 0.02;
   camera.up.set(0, 1, 0);
-  if (guiParams.cameraView.startsWith('Follow') && subject) {
+  camera.fov = THREE.MathUtils.lerp(34, 50, THREE.MathUtils.clamp((0.90 - camera.aspect) / 0.45, 0, 1));
+  if (below) {
+    controls.target.copy(subject ? subject.mesh.position : cameraTarget);
+    controls.target.y = 0.5;
+    const distance = subject ? 16.5 : activeArena.defaultCamera.topDownHeight;
+    camera.position.copy(controls.target);
+    camera.position.y -= distance / Math.min(1, Math.max(0.25, camera.aspect || 1));
+    camera.position.z += 0.01;
+  } else if (subject) {
     controls.target.copy(subject.mesh.position).y = 1.0;
     camera.position.copy(controls.target).add(new THREE.Vector3(8.5, 3.8, 8.5));
   } else if (guiParams.cameraView === 'Top down') {
@@ -9092,24 +9117,23 @@ function frameCameraView() {
   } else if (guiParams.cameraView === 'Home cage top') {
     camera.up.set(0, 0, -1);
     camera.fov = 25.5;
-    camera.updateProjectionMatrix();
     controls.target.set(0, 0.25, 0);
     camera.position.set(0, 56.5, 0.02);
   } else {
     controls.target.copy(cameraTarget);
     camera.position.copy(cameraBasePosition);
   }
+  camera.updateProjectionMatrix();
   controls.update();
 }
 
 const cameraFollowDelta = new THREE.Vector3();
 function followCamera(dt) {
-  if (DATASET_CAPTURE || !guiParams.cameraView.startsWith('Follow')) return;
-  const strain = guiParams.cameraView === 'Follow black' ? 'C57BL/6 (Black)' : 'BALB/c (White)';
-  const subject = mice.find(mouse => mouse.appearance.strain === strain);
+  if (DATASET_CAPTURE) return;
+  const subject = followedMouse();
   if (!subject) return;
   cameraFollowDelta.copy(subject.mesh.position);
-  cameraFollowDelta.y = 1.0;
+  cameraFollowDelta.y = ventralLight.visible ? 0.5 : 1.0;
   cameraFollowDelta.sub(controls.target).multiplyScalar(1 - Math.exp(-4 * dt));
   controls.target.add(cameraFollowDelta);
   camera.position.add(cameraFollowDelta);
@@ -9261,6 +9285,13 @@ window.annolidTwoMice = Object.freeze({
   getDiagnostics: () => ({
     time: accumulatedTime,
     paused: guiParams.isPaused,
+    camera: {
+      position: camera.position.toArray(),
+      target: controls.target.toArray(),
+      ventralLight: ventralLight.visible,
+      floorVisible: floor.visible || Boolean(homeCageGroup?.visible || customArenaGroups.get(activeArena.id)?.visible),
+      shadowsVisible: mice.some(m => m.contactShadow.visible),
+    },
     simulationHz: DATASET_SIMULATION_HZ,
     arena: activeArena.id,
     arenaLabel: activeArena.label,
@@ -10256,7 +10287,15 @@ function animate() {
   for (const mouse of mice) mouse.contactShadow.updatePrints();
   // Render via post-processing pipeline (passes through if disabled)
   const renderStart = performance.now();
+  const arenaBackground = scene.background;
+  const arenaFog = scene.fog;
+  if (!DATASET_CAPTURE && ventralLight.visible) {
+    scene.background = ventralBackground;
+    scene.fog = null;
+  }
   postFX.render(scene, camera, accumulatedTime, controls.target);
+  scene.background = arenaBackground;
+  scene.fog = arenaFog;
   renderDurationMs = performance.now() - renderStart;
   if (!DATASET_CAPTURE && hudElements.splats && hudElements.perf) {
     const sStats = splatManager.getStats();

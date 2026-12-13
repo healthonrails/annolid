@@ -127,6 +127,66 @@ def test_deformed_coat_normals_follow_ellipsoid_and_poles(scene_page):
     assert result > 0.999
 
 
+def test_live_bottom_camera_and_arena_restore(scene_page):
+    page = scene_page("seed=123")
+    page.locator(".lil-gui.root > .title").click()
+    pause = (
+        page.locator(".controller").filter(has_text="Pause Simulation").locator("input")
+    )
+    pause.check()
+    camera = page.locator(".controller").filter(has_text="Camera").locator("select")
+
+    def diagnostics():
+        return page.evaluate("window.annolidTwoMice.getDiagnostics()")
+
+    initial = diagnostics()
+    for view in ("Bottom up", "Below black", "Below white"):
+        camera.select_option(label=view)
+        state = diagnostics()
+        assert state["subjects"] == initial["subjects"]
+        cam = state["camera"]
+        assert cam["position"][1] < 0 and cam["ventralLight"]
+        assert not cam["floorVisible"] and not cam["shadowsVisible"]
+        if view.startswith("Below "):
+            subject = initial["subjects"][int("white" in view)]
+            assert cam["target"][::2] == pytest.approx(subject["position"][::2])
+    for arena in ("home_cage", "y_maze", "open_field"):
+        page.evaluate("id => window.annolidTwoMice.setArena(id)", arena)
+        assert not diagnostics()["camera"]["floorVisible"]
+        camera.select_option(label="Both mice")
+        cam = diagnostics()["camera"]
+        assert cam["position"][1] > 0 and not cam["ventralLight"]
+        assert cam["floorVisible"] and cam["shadowsVisible"]
+        camera.select_option(label="Bottom up")
+
+    # Newly spawned subjects stay shadow-free while viewing from below.
+    page.get_by_role("button", name="(+) Spawn Subject", exact=True).click()
+    page.wait_for_function(
+        "window.annolidTwoMice.getDiagnostics().subjects.length === 3"
+    )
+    assert not diagnostics()["camera"]["shadowsVisible"]
+
+    # Ventral follow tracks the moving subject when simulation resumes.
+    camera.select_option(label="Below black")
+    before_move = diagnostics()
+    pause.uncheck()
+    page.wait_for_function(
+        "t => window.annolidTwoMice.getDiagnostics().time > t + 0.35",
+        arg=before_move["time"],
+    )
+    after_move = diagnostics()
+    cam = after_move["camera"]
+    assert cam["position"][1] < 0 and cam["ventralLight"]
+    assert not cam["floorVisible"] and not cam["shadowsVisible"]
+    assert cam["target"][::2] != pytest.approx(before_move["camera"]["target"][::2])
+
+    # Returning to Both mice restores the arena and contact shadows cleanly.
+    camera.select_option(label="Both mice")
+    restored = diagnostics()["camera"]
+    assert restored["position"][1] > 0 and not restored["ventralLight"]
+    assert restored["floorVisible"] and restored["shadowsVisible"]
+
+
 def test_live_pause_cameras_and_subject_resource_lifecycle(scene_page):
     page = scene_page("seed=123")
     page.wait_for_function("window.annolidTwoMice.getDiagnostics().time > 0.2")
