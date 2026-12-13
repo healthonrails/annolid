@@ -78,6 +78,8 @@ def test_audit_manuscript_passes_clean_arxiv_source_and_init_scaffold(
     assert tex_text.startswith("\\pdfoutput=1")
     assert "cy384@cornell.edu" in tex_text
     assert "{cy384}" not in tex_text
+    assert "\\date{}" in tex_text
+    assert "\\date{\\today}" not in tex_text
 
     # 2. Verify live manuscript in repo passes static audit cleanly
     repo_arxiv = Path("paper/beyond_point_clicking/arxiv/main.tex")
@@ -92,14 +94,32 @@ def test_audit_manuscript_passes_clean_arxiv_source_and_init_scaffold(
 
 
 def test_workspace_research_paper_studio_skill_and_template_present() -> None:
-    skill_md = Path(".agents/skills/research-paper-studio/SKILL.md")
-    arxiv_sty = Path(".agents/skills/research-paper-studio/templates/arxiv.sty")
+    skill_dir = Path(".agents/skills/research-paper-studio")
+    skill_md = skill_dir / "SKILL.md"
+    arxiv_sty = skill_dir / "templates/arxiv.sty"
     assert skill_md.is_file()
     assert arxiv_sty.is_file()
     text = skill_md.read_text(encoding="utf-8")
     assert "name: research-paper-studio" in text
     assert "paper_kit.py" in text
-    assert "audit-prose-math" in text
+    for subcmd in (
+        "audit-prose-math",
+        "audit-title-style",
+        "sync-arxiv",
+        "audit-figures",
+        "snapshot",
+        "record-review",
+    ):
+        assert subcmd in text
+    for wf in (
+        "workflows/innovation_and_title.md",
+        "workflows/writing_style_and_rigor.md",
+        "workflows/peer_review_and_revision.md",
+        "workflows/longitudinal_testing.md",
+    ):
+        wf_path = skill_dir / wf
+        assert wf_path.is_file(), f"Missing reusable workflow playbook: {wf_path}"
+        assert wf in text
     sty_text = arxiv_sty.read_text(encoding="utf-8")
     for env in (
         "theorem",
@@ -249,3 +269,333 @@ def test_audit_prose_and_math_catches_defects_and_passes_repo_editions(
         assert len(clean["exclamations"]) == 0
         assert len(clean["shouting_caps"]) == 0
         assert len(clean["hype_terms"]) == 0
+
+
+def test_round_half_up_and_table_parsing_helpers() -> None:
+    pk = _load_paper_kit()
+    # Critical .5 ties that drift under Python's banker's rounding
+    assert pk.round_half_up(22.95, 1) == "23.0"
+    assert pk.round_half_up(31.65, 1) == "31.7"
+    assert pk.round_half_up(81.55, 1) == "81.6"
+    assert pk.round_half_up(0.8755, 3) == "0.876"
+    assert pk.round_half_up_no_lead_zero(0.3214, 3) == ".321"
+
+    sample_tex = (
+        "\\begin{table}[t]\n"
+        "\\label{tab:demo}\n"
+        "\\begin{tabular}{@{}lcc@{}}\n"
+        "\\toprule\n"
+        "\\textbf{Model} & \\textbf{A} & \\textbf{B} \\\\\n"
+        "\\midrule\n"
+        "\\multicolumn{3}{@{}l}{\\emph{Block}} \\\\\n"
+        "\\texttt{Ours} & \\textbf{77.4 $\\pm$ 0.1} & 0.514 \\\\\n"
+        "BadRow & 1.0 & 2.0 & 3.0 \\\\\n"
+        "\\bottomrule\n"
+        "\\end{tabular}\n"
+        "\\end{table}\n"
+    )
+    rows = pk.extract_table_rows(sample_tex, "tab:demo")
+    ours = pk.find_table_row(rows, "Ours")
+    assert ours == ["Ours", "77.4 +/- 0.1", "0.514"]
+
+    mismatches = pk.check_tabular_column_specs(sample_tex)
+    assert len(mismatches) == 1
+    assert mismatches[0]["declared_cols"] == 3
+    assert mismatches[0]["row_cols"] == 4
+
+
+def test_audit_title_and_style_catches_defects_and_preserves_adjacent_macros(
+    tmp_path: Path,
+) -> None:
+    pk = _load_paper_kit()
+    bad_tex = tmp_path / "demo.tex"
+    bad_tex.write_text(
+        "\\documentclass{article}\n"
+        "\\title{\\vspace{-1em}\\Large\\textbf{A Novel Revolutionary Method}}\n"
+        "\\author{%\n"
+        "  Chen Yang\\\n"
+        "  Cornell University\n"
+        "}\n"
+        "\\date{\\today}\n"
+        "\\begin{document}\n"
+        "\\maketitle\n"
+        "Accuracy reached 85% with TODO placeholder.\n"
+        "\\begin{tabular}{@{}lc@{}}\n"
+        "A & B & C \\\\\n"
+        "\\end{tabular}\n"
+        "\\end{document}\n",
+        encoding="utf-8",
+    )
+    bad_md = tmp_path / "demo.md"
+    bad_md.write_text(
+        "See [paper](file:///Users/alice/paper.tex) and SuperMouse baseline.\n",
+        encoding="utf-8",
+    )
+
+    rep = pk.audit_title_and_style(
+        bad_tex,
+        strict_title=True,
+        forbid_today=True,
+        require_governance=True,
+        forbidden_terms=["SuperMouse"],
+    )
+    assert not rep["passed"]
+    # Adjacent \Large\textbf{A ...} must NOT eat the first word "A"
+    assert rep["title"] == "A Novel Revolutionary Method"
+    assert rep["title_word_count"] == 4
+    assert [t.lower() for t in rep["title_hype_terms"]] == ["novel", "revolutionary"]
+    assert rep["single_backslash_author"] is True
+    assert rep["uses_date_today"] is True
+    assert len(rep["unescaped_percents"]) == 1
+    assert len(rep["tabular_mismatches"]) == 1
+    assert len(rep["missing_governance"]) == 5
+    tokens = {h["token"] for h in rep["leak_hits"]}
+    assert {"TODO", "file:///Users/", "SuperMouse"} <= tokens
+
+
+def _write_valid_pdf(path: Path, text: str = "Axis 8pt", fontsize: float = 8.0) -> None:
+    """Create a tiny valid 1-page vector PDF (7.2x3.5 in) for figure audit tests."""
+    try:
+        import fitz  # type: ignore[import-not-found]
+
+        doc = fitz.open()
+        page = doc.new_page(width=7.2 * 72.0, height=3.5 * 72.0)
+        page.insert_text((36, 72), text, fontsize=fontsize)
+        doc.save(path)
+        doc.close()
+        return
+    except Exception:
+        # Pure-stdlib minimal valid 1-page empty PDF fallback when PyMuPDF is absent
+        path.write_bytes(
+            b"%PDF-1.4\n"
+            b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+            b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+            b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 518 252] >> endobj\n"
+            b"xref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n"
+            b"0000000058 00000 n \n0000000115 00000 n \n"
+            b"trailer << /Size 4 /Root 1 0 R >>\nstartxref\n190\n%%EOF\n"
+        )
+
+
+def test_sync_journal_to_arxiv_and_audit_figures(tmp_path: Path) -> None:
+    pk = _load_paper_kit()
+    paper_dir = tmp_path / "my_paper"
+    arxiv_dir = paper_dir / "arxiv"
+    figs_dir = paper_dir / "figures"
+    figs_dir.mkdir(parents=True)
+    arxiv_dir.mkdir(parents=True)
+
+    _write_valid_pdf(figs_dir / "fig1.pdf", text="Label A", fontsize=8.0)
+    (paper_dir / "references.bib").write_text(
+        "@article{smith2025demo,\n"
+        "  author = {Smith, Jane},\n"
+        "  title = {Structured Demo},\n"
+        "  journal = {Journal of Demos},\n"
+        "  year = {2025}\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    journal_tex = paper_dir / "my_paper.tex"
+    journal_tex.write_text(
+        "\\documentclass[10pt,twocolumn]{article}\n"
+        "\\hypersetup{pdftitle={Structured Demo Paper}, pdfauthor={Jane Smith}}\n"
+        "\\title{\\Large\\textbf{Structured Demo Paper for Multi-Lab Tracking}}\n"
+        "\\author{Jane Smith}\n"
+        "\\date{}\n"
+        "\\begin{document}\n"
+        "\\maketitle\n"
+        "\\begin{abstract}\n"
+        "\\vspace{-0.4em}\n"
+        "A concise citation-free abstract.\n"
+        "\\end{abstract}\n"
+        "\\section{Introduction}\n"
+        "Prior work~\\cite{smith2025demo} shows gains.\n"
+        "\\begin{figure*}[t]\\includegraphics[width=0.96\\textwidth]{figures/fig1.pdf}\\end{figure*}\n"
+        "\\begin{table*}[t]\\begin{tabular}{@{}lc@{}}A & 1 \\\\\\end{tabular}\\end{table*}\n"
+        "\\bibliography{references}\n"
+        "\\end{document}\n",
+        encoding="utf-8",
+    )
+    arxiv_tex = arxiv_dir / "main.tex"
+    arxiv_tex.write_text(
+        "\\pdfoutput=1\n"
+        "\\documentclass[10pt]{article}\n"
+        "\\hypersetup{pdftitle={Structured Demo Paper}, pdfauthor={Jane Smith}}\n"
+        "\\title{Structured Demo Paper for Multi-Lab Tracking}\n"
+        "\\author{Jane Smith}\n"
+        "\\date{\\today}\n"
+        "\\begin{document}\n"
+        "\\maketitle\n"
+        "\\end{document}\n",
+        encoding="utf-8",
+    )
+
+    sync_res = pk.sync_journal_to_arxiv(journal_tex, arxiv_tex)
+    assert sync_res["passed"], f"Sync failed: {sync_res['sync_report']['mismatches']}"
+    assert sync_res["copied_bib"] == "references.bib"
+    assert sync_res["copied_figures"] == ["fig1.pdf"]
+    synced_txt = arxiv_tex.read_text(encoding="utf-8")
+    assert "\\date{}" in synced_txt
+    assert "\\begin{figure}[tbp]" in synced_txt
+    assert "\\begin{table}[tbp]" in synced_txt
+    assert "\\textwidth" not in synced_txt
+
+    fig_ok = pk.audit_figures_print_scale(
+        figs_dir, arxiv_figures_dir=arxiv_dir / "figures"
+    )
+    assert fig_ok["passed"], f"Unexpected figure errors: {fig_ok['errors']}"
+
+    # Corrupt arxiv figure -> audit_figures_print_scale must detect SHA mismatch
+    _write_valid_pdf(arxiv_dir / "figures" / "fig1.pdf", text="Stale", fontsize=8.0)
+    fig_bad = pk.audit_figures_print_scale(
+        figs_dir, arxiv_figures_dir=arxiv_dir / "figures"
+    )
+    assert not fig_bad["passed"]
+    assert any("SHA-256 mismatch" in e for e in fig_bad["errors"])
+
+
+def test_longitudinal_review_and_snapshot_regression_detection(tmp_path: Path) -> None:
+    pk = _load_paper_kit()
+    paper_dir = tmp_path / "long_paper"
+    arxiv_dir = paper_dir / "arxiv"
+    figs_dir = paper_dir / "figures"
+    figs_dir.mkdir(parents=True)
+    arxiv_dir.mkdir(parents=True)
+    _write_valid_pdf(figs_dir / "fig1.pdf", text="Clean", fontsize=8.0)
+    (paper_dir / "references.bib").write_text(
+        "@article{doe2025test,\n"
+        "  author = {Doe, Alex},\n"
+        "  title = {Longitudinal Benchmark},\n"
+        "  journal = {Nature Methods},\n"
+        "  year = {2025}\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    clean_journal = paper_dir / "long_paper.tex"
+    clean_journal.write_text(
+        "\\documentclass[10pt,twocolumn]{article}\n"
+        "\\hypersetup{pdftitle={Longitudinal Benchmark Study}, pdfauthor={Alex Doe}}\n"
+        "\\title{Longitudinal Benchmark Study for Animal Tracking}\n"
+        "\\author{Alex Doe}\n"
+        "\\date{}\n"
+        "\\begin{document}\n"
+        "\\maketitle\n"
+        "\\begin{abstract}\n"
+        "Concise summary of benchmark findings across three laboratories.\n"
+        "\\end{abstract}\n"
+        "\\section{Introduction}\n"
+        "We extend prior work~\\cite{doe2025test} with 95\\% recall.\n"
+        "\\section{Discussion}\n"
+        "\\paragraph{Code Availability.} Repo.\n"
+        "\\paragraph{Data Availability.} Public.\n"
+        "\\paragraph{Animal Ethics.} None.\n"
+        "\\paragraph{Funding and Competing Interests.} None.\n"
+        "\\bibliography{references}\n"
+        "\\end{document}\n",
+        encoding="utf-8",
+    )
+    arxiv_tex = arxiv_dir / "main.tex"
+    arxiv_tex.write_text(
+        "\\pdfoutput=1\n"
+        "\\documentclass[10pt]{article}\n"
+        "\\hypersetup{pdftitle={Longitudinal Benchmark Study}, pdfauthor={Alex Doe}}\n"
+        "\\title{Longitudinal Benchmark Study for Animal Tracking}\n"
+        "\\author{Alex Doe}\n"
+        "\\date{}\n"
+        "\\begin{document}\n"
+        "\\maketitle\n"
+        "\\end{document}\n",
+        encoding="utf-8",
+    )
+    assert pk.sync_journal_to_arxiv(clean_journal, arxiv_tex)["passed"]
+
+    # Record improving review rounds + clean baseline snapshot
+    r1 = pk.record_review_round(
+        paper_dir,
+        round_id="r1",
+        scores={"e1": 5.5, "e2": 6.0},
+        decision="Major Revision",
+        p0_open=3,
+        date_str="2026-12-01",
+    )
+    assert r1["progression"]["passed"]
+    r2 = pk.record_review_round(
+        paper_dir,
+        round_id="r2",
+        scores={"e1": 8.5, "e2": 8.7},
+        decision="Accept",
+        p0_open=0,
+        date_str="2026-12-10",
+    )
+    assert r2["progression"]["passed"]
+    assert r2["progression"]["total_gain"] == 2.85
+
+    s1 = pk.snapshot_manuscript_quality(
+        paper_dir, label="v1", record=True, require_ascii_primary=True
+    )
+    assert s1["passed"], f"Baseline snapshot failed: {s1}"
+
+    # Introduce a regression (unescaped % in journal tex) -> snapshot MUST fail with regression
+    clean_journal.write_text(
+        clean_journal.read_text(encoding="utf-8").replace("95\\%", "95%"),
+        encoding="utf-8",
+    )
+    s2 = pk.snapshot_manuscript_quality(
+        paper_dir, label="v2-bad", record=False, require_ascii_primary=True
+    )
+    assert not s2["passed"]
+    assert any("audit_title_style" in reg for reg in s2["regressions"])
+    assert any("unescaped_percents" in reg for reg in s2["regressions"])
+
+    # Introduce a review score regression -> progression MUST fail
+    r3_bad = pk.record_review_round(
+        paper_dir,
+        round_id="r3_regressed",
+        scores={"e1": 7.0, "e2": 7.0},
+        decision="Major Revision",
+        p0_open=1,
+        date_str="2026-12-12",
+    )
+    assert not r3_bad["progression"]["passed"]
+    assert len(r3_bad["progression"]["regressions"]) == 2
+
+
+def test_live_repo_papers_longitudinal_and_number_verification() -> None:
+    """Across-time regression guard for both flagship manuscripts in paper/."""
+    pk = _load_paper_kit()
+
+    # 1. Parts Before Points: all 8 gates, longitudinal quality history, & JSON number parity
+    p2p_snap = pk.snapshot_manuscript_quality(
+        Path("paper/parts_before_points"),
+        require_ascii_primary=True,
+        strict_tone=True,
+        forbid_today=True,
+        forbidden_terms=["SuperMouse"],
+    )
+    assert p2p_snap["passed"], (
+        f"parts_before_points snapshot failed: gates={p2p_snap['snapshot']['gates']} "
+        f"regressions={p2p_snap['regressions']}"
+    )
+    assert p2p_snap["review_progression"]["round_count"] >= 3
+    assert p2p_snap["review_progression"]["latest_mean"] >= 8.0
+
+    # Run deterministic JSON -> LaTeX table verifier for Parts Before Points
+    v_spec = importlib.util.spec_from_file_location(
+        "verify_paper_numbers", Path("scripts/verify_paper_numbers.py").resolve()
+    )
+    assert v_spec is not None and v_spec.loader is not None
+    v_mod = importlib.util.module_from_spec(v_spec)
+    v_spec.loader.exec_module(v_mod)
+    assert v_mod.main() == 0
+
+    # 2. Beyond Point Clicking: all 8 gates remain regression-free
+    bpc_snap = pk.snapshot_manuscript_quality(
+        Path("paper/beyond_point_clicking"),
+        require_proofs=True,
+        strict_tone=True,
+        forbid_today=False,
+    )
+    assert bpc_snap["passed"], (
+        f"beyond_point_clicking snapshot failed: gates={bpc_snap['snapshot']['gates']} "
+        f"regressions={bpc_snap['regressions']}"
+    )
