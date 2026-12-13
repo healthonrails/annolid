@@ -14,6 +14,7 @@ import {
   wallNormalForce,
   stepPlanarMotion,
   stepTailCarry,
+  blinkClosure,
   computeBodyContactResponse,
   STANCE_CONTACT_LIMITS,
   evaluateSpinePoint,
@@ -113,9 +114,10 @@ const DATASET_SUBJECT_COUNT = THREE.MathUtils.clamp(
 );
 const ANATOMY_QA_VIEWS = new Set([
   'ears', 'ears-front', 'torso-side', 'torso-front',
-  'head-side', 'head-three-quarter', 'head-top', 'mouth-front',
+  'head-side', 'head-three-quarter', 'head-top', 'mouth-front', 'eye-side', 'nose-front',
 ]);
 const IS_ANATOMY_QA = ANATOMY_QA_VIEWS.has(ANATOMY_QA);
+const INSPECT_WHITE = IS_ANATOMY_QA && datasetQuery.get('anatomy_subject') === 'white';
 const IS_TORSO_ANATOMY_QA = ANATOMY_QA === 'torso-side'
   || ANATOMY_QA === 'torso-front';
 
@@ -186,13 +188,9 @@ const {
   tailAlbedoMap,
   tailRoughnessMap,
   tailNormalMap,
-  albinoEyeIrisMap,
   earNormalMap,
   earRoughnessMap,
   earAlbedoMap,
-  noseAlbedoMap,
-  noseNormalMap,
-  noseRoughnessMap,
   labFloorAlbedoMap,
   labFloorRoughnessMap,
   labFloorNormalMap,
@@ -200,8 +198,6 @@ const {
   urineSpotTexture,
   shadowSmudgeTexture,
   fleshMatBase,
-  eyeMat,
-  corneaMat,
   createCoatMaterial,
   enhanceFurMaterial,
   deform,
@@ -214,6 +210,9 @@ const {
   neckGeo,
   cervicalCoreGeo,
   rebuildSharedAnatomyGeometries,
+  createFacialDown,
+  createEye,
+  createRhinarium,
   createMouth,
   createForelimbChain,
   createHindlimbChain,
@@ -1167,6 +1166,7 @@ class ExpertMouse {
     });
     const headMat = createCoatMaterial(furColor, skinColor, density, params, {
       reuseMap: this.bodyMat.map,
+      noseColor: strain.noseColor ?? skinColor,
     });
     headMat.vertexColors = true;
     this.mesh.userData.ownedMaterials.push(this.surfaceMat, this.bodyMat, headMat);
@@ -1392,54 +1392,18 @@ class ExpertMouse {
     }
     this.headFur.name = 'head-fur-coat';
     this.head.add(this.headFur);
+    if (density > 0) this.headFur.add(createFacialDown(headMat));
 
-    // SNOUT — Compact heart-shaped murine rhinarium with pavimentous dermal texture
+    // Seat the small exposed nasal pad inside the furred muzzle.
     const noseMat = this.fleshMat.clone();
     noseMat.color.set(strain.noseColor ?? skinColor);
     applySkinShaderStack(noseMat, 0.45);
-    noseMat.map = noseAlbedoMap;
-    noseMat.normalMap = noseNormalMap;
-    noseMat.normalScale = new THREE.Vector2(0.28, 0.28);
-    noseMat.roughnessMap = noseRoughnessMap;
-    noseMat.roughness = 0.50;
-    noseMat.transmission = 0.0;
-    noseMat.clearcoat = 0.24;
-    noseMat.clearcoatRoughness = 0.28;
-    // Keep the texture meridian on the front of the nose. Recess both
-    // nares directly in the same surface so no insert can disappear under it.
-    const rhinariumGeo = new THREE.SphereGeometry(0.135, 52, 32).rotateY(-Math.PI / 2);
-    const noseTint = new THREE.BufferAttribute(
-      new Float32Array(rhinariumGeo.attributes.position.count * 3), 3
-    );
-    let noseIndex = 0;
-    deform(rhinariumGeo, v => {
-      const height = v.y / 0.135;
-      v.x *= 0.89 + height * 0.24;
-      v.y *= 0.68;
-      v.z *= 0.66;
-      const front = THREE.MathUtils.smoothstep(v.z, 0, 0.055);
-      const cleft = Math.exp(-((v.x / 0.015) ** 2)) * (1 - THREE.MathUtils.smoothstep(height, -0.1, 0.6));
-      const dx = Math.abs(v.x) - 0.053;
-      const dy = v.y - 0.012 - 0.46 * dx + 6 * dx * dx;
-      const r = Math.hypot(dx / 0.029, dy / 0.014);
-      const opening = 1 - THREE.MathUtils.smoothstep(r, 0.38, 1.22);
-      const lip = Math.exp(-(((r - 1.35) / 0.48) ** 2));
-      v.z += front * (0.008 * lip - 0.015 * opening - 0.009 * cleft);
-      const shade = 1 + front * (0.12 * lip - 0.98 * opening - 0.28 * cleft);
-      noseTint.setXYZ(noseIndex++, shade, shade, shade);
-    });
-    rhinariumGeo.setAttribute('color', noseTint);
-    noseMat.vertexColors = true;
-    this.snoutTip = new THREE.Mesh(rhinariumGeo, noseMat);
-    this.noseBaseScale = new THREE.Vector3(0.82, 0.64, 0.52);
-    this.snoutTip.scale.set(
-      this.noseBaseScale.x,
-      this.noseBaseScale.y,
-      this.noseBaseScale.z * (params.snoutLength || 1.0)
-    );
+    this.snoutTip = createRhinarium(noseMat, density > 0 ? furColor : null);
+    this.noseBaseScale = new THREE.Vector3(0.54, 0.56, 0.55);
     this.head.add(this.snoutTip);
     const oralRig = createMouth(headMat, noseMat.color);
     this.mouthGroup = oralRig.group;
+    this.mouthGroup.scale.x = 0.76;
     this.setOralPose = oralRig.setOralPose;
     this.head.add(this.mouthGroup);
 
@@ -1560,125 +1524,9 @@ class ExpertMouse {
     this.baseEarScaleL = earL.scale.clone();
     this.baseEarScaleR = earR.scale.clone();
 
-    // EYES — Lateral almond palpebral rims + wet tear meniscus + dual-layer globe/cornea
-    const subjectEyeMat = eyeMat.clone();
-    subjectEyeMat.color.set(strain.eyeColor ?? '#060505');
-    subjectEyeMat.attenuationColor = subjectEyeMat.color.clone();
-    const eyeHsl = {};
-    subjectEyeMat.color.getHSL(eyeHsl);
-    if (strain.isAlbinoEye || eyeHsl.l > 0.14) {
-      // Authentic BALB/c & Nude albino eye: deep translucent ruby-garnet retinal core
-      // without transmission > 0 (eliminates white refraction stripe & double render pass).
-      subjectEyeMat.color.setHex(0xffffff);
-      subjectEyeMat.map = albinoEyeIrisMap;
-      subjectEyeMat.roughness = 0.04;
-      subjectEyeMat.envMapIntensity = 0.68;
-      subjectEyeMat.emissive = new THREE.Color(0x781c2e);
-      subjectEyeMat.emissiveIntensity = 0.055;
-      subjectEyeMat.transmission = 0.0;
-    } else {
-      subjectEyeMat.envMapIntensity = 0.72;
-    }
-    const subjectCorneaMat = corneaMat.clone();
-    subjectCorneaMat.attenuationColor = subjectEyeMat.color.clone().offsetHSL(0, 0, 0.08);
-    subjectCorneaMat.envMapIntensity = (strain.isAlbinoEye || eyeHsl.l > 0.14) ? 0.80 : 0.92;
-    const lidMat = new THREE.MeshPhysicalMaterial({
-      color: new THREE.Color(strain.eyeRimColor ?? 0x221717).lerp(
-        new THREE.Color(skinColor),
-        (strain.isAlbinoEye || eyeHsl.l > 0.14) ? 0.46 : 0.24
-      ),
-      roughness: 0.62,
-      metalness: 0.0,
-      sheen: 0.24,
-      sheenColor: new THREE.Color(skinColor),
-      clearcoat: 0.12,
-      clearcoatRoughness: 0.42,
-    });
-    const tearMeniscusMat = new THREE.MeshPhysicalMaterial({
-      color: new THREE.Color(strain.eyeRimColor ?? 0x2a1b1b).lerp(new THREE.Color(0xf6e6e4), 0.14),
-      roughness: 0.06,
-      metalness: 0.0,
-      clearcoat: 0.90,
-      clearcoatRoughness: 0.06,
-      transparent: true,
-      opacity: 0.18,
-      depthWrite: false,
-    });
-    // Fuller tapered almond palpebral rims hugging the orbital aperture so the
-    // glossy globe nestles naturally inside living murine eyelids.
-    const lidArcGeo = new THREE.TorusGeometry(PROP.eyeSize * 0.88, 0.012, 10, 24, Math.PI);
-    // Tuck both corners behind the globe so the lid tapers into the fur.
-    deform(lidArcGeo, v => {
-      const corner = THREE.MathUtils.smoothstep(Math.abs(v.x) / PROP.eyeSize, 0.48, 0.99);
-      v.z -= corner * PROP.eyeSize * 0.24;
-    });
-    const tearArcGeo = new THREE.TorusGeometry(PROP.eyeSize * 0.90, 0.0032, 6, 18, Math.PI * 0.56);
-    const localForwardZ = new THREE.Vector3(0, 0, 1);
-    // SphereGeometry centers the iris texture on local +X; rotate it onto +Z so
-    // the pupil looks along the eye's outward axis and the UV seam stays hidden.
-    const eyeGeo = new THREE.SphereGeometry(PROP.eyeSize, 28, 28).rotateY(-Math.PI / 2);
-    const corneaGeo = new THREE.SphereGeometry(PROP.eyeSize + 0.0045, 28, 28).rotateY(-Math.PI / 2);
-    const headAnchors = getHeadFeatureAnchors();
-
-    const buildEyeAssembly = (sideSign, offsetAsym) => {
-      // Murine eyes are lateral (~60 deg from the midline) and sit half-buried
-      // in the orbital fossa, emerging cleanly from fleshy almond palpebral rims.
-      const anchor = sideSign > 0 ? headAnchors.eyeL : headAnchors.eyeR;
-      const designDir = new THREE.Vector3(sideSign * 0.86, 0.14, 0.48).normalize();
-      const outDir = anchor.normal.clone().lerp(designDir, 0.6).normalize();
-      const eyeCenter = anchor.position.clone()
-        .addScaledVector(outDir, -PROP.eyeSize * 0.38);
-      eyeCenter.x += offsetAsym;
-      const eyeQuat = new THREE.Quaternion().setFromUnitVectors(localForwardZ, outDir);
-
-      const eye = new THREE.Mesh(eyeGeo, subjectEyeMat);
-      eye.scale.set(1.04, 0.92, PROP.eyeProtrusion * 0.93);
-      eye.position.copy(eyeCenter);
-      eye.quaternion.copy(eyeQuat);
-      eye.castShadow = false;
-      this.head.add(eye);
-
-      const cornea = new THREE.Mesh(corneaGeo, subjectCorneaMat);
-      cornea.scale.set(1.04, 0.92, PROP.eyeProtrusion * 0.93 + 0.035);
-      cornea.position.copy(eyeCenter);
-      cornea.quaternion.copy(eyeQuat);
-      cornea.castShadow = false;
-      this.head.add(cornea);
-
-      // Almond palpebral rim seated tightly where the globe emerges from the orbit
-      const lidFrame = new THREE.Group();
-      lidFrame.position.copy(eyeCenter).addScaledVector(outDir, PROP.eyeSize * 0.48);
-      lidFrame.quaternion.copy(eyeQuat);
-      this.head.add(lidFrame);
-
-      const upperLid = new THREE.Mesh(lidArcGeo, lidMat);
-      upperLid.rotation.z = sideSign * 0.055;
-      upperLid.scale.set(1.06, 0.80, 0.78);
-      lidFrame.add(upperLid);
-
-      const lowerLid = new THREE.Mesh(lidArcGeo, lidMat);
-      lowerLid.rotation.z = upperLid.rotation.z + Math.PI;
-      lowerLid.scale.set(1.06, 0.76, 0.76);
-      lidFrame.add(lowerLid);
-
-      const tear = new THREE.Mesh(tearArcGeo, tearMeniscusMat);
-      tear.rotation.z = Math.PI * 1.22;
-      tear.position.set(0, -0.002, 0.003);
-      lidFrame.add(tear);
-
-      return { eye, cornea, upperLid, lowerLid };
-    };
-
-    const leftEyeSet = buildEyeAssembly(1, this.asymmetry.eyeOffsetL);
-    const rightEyeSet = buildEyeAssembly(-1, this.asymmetry.eyeOffsetR);
-    this.eyeL = leftEyeSet.eye;
-    this.eyeR = rightEyeSet.eye;
-    this.corneaL = leftEyeSet.cornea;
-    this.corneaR = rightEyeSet.cornea;
-    this.upperLidL = leftEyeSet.upperLid;
-    this.lowerLidL = leftEyeSet.lowerLid;
-    this.upperLidR = rightEyeSet.upperLid;
-    this.lowerLidR = rightEyeSet.lowerLid;
+    this.leftEye = createEye(1, this.asymmetry.eyeOffsetL, strain, furColor, skinColor, density);
+    this.rightEye = createEye(-1, this.asymmetry.eyeOffsetR, strain, furColor, skinColor, density);
+    this.head.add(this.leftEye.group, this.rightEye.group);
 
     // ═══ LIMBS (anatomically correct chains) ═══
     const legLengthScale = params.legLength ?? 1.0;
@@ -2206,23 +2054,18 @@ class ExpertMouse {
     };
   }
 
-  resetNoseScale() {
-    this.snoutTip.scale.set(
-      this.noseBaseScale.x,
-      this.noseBaseScale.y,
-      this.noseBaseScale.z * (this.guiParams.snoutLength || 1.0)
-    );
-  }
-
   // ── Face: place nose, mouth, lips and whisker pads on the head surface ──
   placeHeadFeatures() {
     const anchors = getHeadFeatureAnchors();
     const Z = new THREE.Vector3(0, 0, 1);
     // Rhinarium: seated cleanly into the blunt muzzle dome, facing along its normal.
     const nose = anchors.nose;
+    const length = this.guiParams.snoutLength || 1.0;
+    this.snoutTip.scale.copy(this.noseBaseScale);
+    this.snoutTip.scale.z *= length;
     this.noseRestPosition = nose.position.clone()
-      .addScaledVector(nose.normal, -0.024);
-    this.noseRestPosition.x += this.asymmetry.noseYaw * 0.55;
+      .addScaledVector(nose.normal, -0.023 * length);
+    this.noseRestPosition.x += this.asymmetry.noseYaw * 0.22;
     this.snoutTip.position.copy(this.noseRestPosition);
     this.snoutTip.quaternion.setFromUnitVectors(
       Z,
@@ -2235,7 +2078,7 @@ class ExpertMouse {
       .lerp(new THREE.Vector3(0, -0.24, 0.97).normalize(), 0.45)
       .normalize();
     this.mouthGroup.position.copy(mouth.position)
-      .addScaledVector(mouth.normal, 0.002);
+      .addScaledVector(mouth.normal, -0.012);
     this.mouthGroup.quaternion.setFromUnitVectors(Z, mouthForward);
     // Whisker follicle pads on the mystacial cushions.
     this.padL.position.copy(anchors.padL.position).addScaledVector(anchors.padL.normal, -0.012);
@@ -2395,7 +2238,8 @@ class ExpertMouse {
       this.guiParams.headSize * 1.03
     );
     this.placeHeadFeatures();
-    this.resetNoseScale();
+    this.leftEye.place();
+    this.rightEye.place();
     this.armRestZ = PROP.bodyLength * 0.70;
     this.hindRestZ = -PROP.bodyLength * 0.36;
     this.bellyRestZ = PROP.bodyLength * 0.56;
@@ -5093,7 +4937,9 @@ class ExpertMouse {
   update(time, otherMice = [], hudRef = null, dt = 0.016) {
     dt = Math.min(dt, 0.05);
     let t = time * 2.0 * this.speedMult + this.timeOffset;
-    if (!guiParams.isPaused) {
+    // Anatomy views hold the pose across capture frames. A spontaneous
+    // bout would replace the inspection pause and walk out of the close-up.
+    if (!guiParams.isPaused && !IS_ANATOMY_QA) {
       this.behaviorTimer -= dt;
       this.pauseTimer = Math.max(0, this.pauseTimer - dt);
       this.socialState.cooldown = Math.max(0, this.socialState.cooldown - dt);
@@ -6153,7 +5999,7 @@ class ExpertMouse {
       spineHeadBaseZ + this.headOffsetDyn.z
     );
     this.headGroup.rotation.set(this.headDyn.pitch, this.headDyn.yaw, this.headDyn.roll);
-    this.snoutTip.position.y = this.noseRestPosition.y + noseLiftY;
+    this.snoutTip.position.y = this.noseRestPosition.y + noseLiftY * 0.48;
     this.snoutTip.scale.z = this.noseBaseScale.z * this.guiParams.snoutLength * nosePulseScale;
 
     // Asymmetric rodent whisking (Towal & Hartmann 2006):
@@ -6256,38 +6102,21 @@ class ExpertMouse {
       }
     }
 
-    // Subtle rodent blink/wince cycle + per-eye protective squint synchronized with paw passage.
-    if (this.eyeL && this.eyeR && this.blink) {
-      if (!guiParams.isPaused) {
-        this.blink.timer += dt;
-        if (this.blink.timer > this.blink.interval) {
-          this.blink.timer = 0;
-          this.blink.interval = 2.6 + random() * 7.2;
-          this.blink.phase = 0.0;
-        }
-        if (this.blink.phase < 1.0) {
-          this.blink.phase = Math.min(1.0, this.blink.phase + dt * 6.5);
-        }
+    // Keep both globes fixed while independent lids follow the wiping paws.
+    if (!guiParams.isPaused) {
+      this.blink.timer += dt;
+      if (this.blink.timer > this.blink.interval) {
+        this.blink.timer = 0;
+        this.blink.interval = 2.6 + random() * 7.2;
+        this.blink.phase = 0.0;
       }
-      const blinkAmount = this.blink.phase < 1.0
-        ? Math.sin(this.blink.phase * Math.PI)
-        : 0.0;
-      const groomScale = groom > 0
-        ? THREE.MathUtils.clamp(groom / Math.max(this.grooming.peakAmount, 0.01), 0, 1)
-        : 0.0;
-      const closeL = Math.min(1.0, blinkAmount + groomScale * (groomMotion.eyeSquintL || 0));
-      const closeR = Math.min(1.0, blinkAmount + groomScale * (groomMotion.eyeSquintR || 0));
-      this.eyeL.scale.y = 0.92 * (1.0 - closeL * 0.62);
-      this.eyeR.scale.y = 0.92 * (1.0 - closeR * 0.62);
-      this.corneaL.scale.y = 0.92 * (1.0 - closeL * 0.64);
-      this.corneaR.scale.y = 0.92 * (1.0 - closeR * 0.64);
-      if (this.upperLidL && this.lowerLidL && this.upperLidR && this.lowerLidR) {
-        this.upperLidL.scale.y = 0.80 * (1.0 - closeL * 0.54);
-        this.upperLidR.scale.y = 0.80 * (1.0 - closeR * 0.54);
-        this.lowerLidL.scale.y = 0.76 * (1.0 - closeL * 0.50);
-        this.lowerLidR.scale.y = 0.76 * (1.0 - closeR * 0.50);
+      if (this.blink.phase < 1.0) {
+        this.blink.phase = Math.min(1.0, this.blink.phase + dt * 6.5);
       }
     }
+    const blinkAmount = blinkClosure(this.blink.phase);
+    this.leftEye.setClosure(blinkAmount + groomPoseNorm * groomMotion.eyeSquintL);
+    this.rightEye.setClosure(blinkAmount + groomPoseNorm * groomMotion.eyeSquintR);
 
     // Tail geometry is refreshed after final body contact resolution.
     // Tracking visibility
@@ -6337,13 +6166,9 @@ class ExpertMouse {
       this.guiParams.headSize * 0.94,
       this.guiParams.headSize * 1.03
     );
-    if (calmIdle || (isMoving && !this.socialContact) || IS_ANATOMY_QA) {
-      this.resetNoseScale();
-    } else {
-      const nostrilFlare = 1.0 + Math.max(0, sniffPulse) * 0.014;
-      this.snoutTip.scale.x = this.noseBaseScale.x * nostrilFlare;
-      this.snoutTip.scale.y = this.noseBaseScale.y;
-    }
+    let sniffGain = calmIdle ? 0.18 : (isMoving && !this.socialContact ? 0.48 : 1);
+    if (IS_ANATOMY_QA) sniffGain = ANATOMY_QA === 'nose-front' ? 1 : 0;
+    this.snoutTip.morphTargetInfluences[0] = THREE.MathUtils.clamp(sniffPulse * sniffGain, 0, 1);
     this.prevVelocity.copy(this.velocity);
 
     this.updateTrackingGeometry();
@@ -7500,13 +7325,13 @@ function getStrainProfile(presetName) {
       eyeColor: '#060505', eyeRimColor: '#221819',
       earOuterTransmission: 0.14, earInnerTransmission: 0.24,
       earInnerSatOffset: 0.032, earInnerLightOffset: 0.015, earOuterRoughness: 0.68,
-      earOuterColor: '#4e4244', earInnerColor: '#927671',
+      earOuterColor: '#6c5246', earInnerColor: '#ba9580',
       earSkinBlend: 0.20, earInnerSkinBlend: 0.16, earScaleMul: 0.96,
       earSheenColor: 0x9c8680, earAttenuationColor: 0x8a5148, earAttenuationDistance: 0.12,
       earYaw: 0.72, earHeightOffset: -0.02, padDarken: 0.92, clawColor: 0xd0c6be,
       pawColor: '#8c6d6b', pawPadColor: '#6e5250',
-      noseColor: '#8e6e6e', tailColor: '#4c3e3e', tailTransmission: 0.10,
-      whiskerColor: 0x85766c, whiskerOpacity: 0.65, pawSpreadMul: 1.0, toeLenMul: 0.98,
+      noseColor: '#a47565', tailColor: '#4c3e3e', tailTransmission: 0.10,
+      whiskerColor: 0x80756f, whiskerOpacity: 0.46, pawSpreadMul: 1.0, toeLenMul: 0.98,
       gaitAmpMul: 0.92, headIdleYawMul: 0.82, headIdlePitchMul: 0.88,
       sniffAmpMul: 0.75, breathIdleAmp: 0.010, breathMoveAmp: 0.012,
       breathIdleFreq: 10.0, breathMoveFreq: 18.0, tailWaveAmpMul: 0.85, tailWaveFreqMul: 0.90
@@ -7567,14 +7392,14 @@ function getStrainProfile(presetName) {
   return { // BALB/c default — translucent ruby-rose albino eye + delicate rose pinnae
     eyeColor: '#ba3044', eyeRimColor: '#a65d5a', isAlbinoEye: true,
     earOuterTransmission: 0.36, earInnerTransmission: 0.48,
-    earInnerSatOffset: 0.045, earInnerLightOffset: 0.025, earOuterRoughness: 0.54,
-    earOuterColor: '#dcd0cd', earInnerColor: '#e69e9c',
+    earInnerSatOffset: 0.008, earInnerLightOffset: 0.055, earOuterRoughness: 0.54,
+    earOuterColor: '#dcd0cd', earInnerColor: '#f4dfd2',
     earSkinBlend: 0.24, earInnerSkinBlend: 0.20, earScaleMul: 0.96,
     earSheenColor: 0xf4dada, earAttenuationColor: 0xde9ca0, earAttenuationDistance: 0.17,
     earYaw: 0.52, earHeightOffset: -0.01, padDarken: 0.94, clawColor: 0xe6dcd5,
     pawColor: '#e8a39d', pawPadColor: '#d6a6a4',
-    noseColor: '#efa3a4', tailColor: '#dfb0ab', tailTransmission: 0.26,
-    whiskerColor: 0xddd6ce, pawSpreadMul: 1.00, toeLenMul: 1.02,
+    noseColor: '#f4b5ae', tailColor: '#dfb0ab', tailTransmission: 0.26,
+    whiskerColor: 0xf9f6ef, whiskerOpacity: 0.48, pawSpreadMul: 1.00, toeLenMul: 1.02,
     gaitAmpMul: 1.0, headIdleYawMul: 1.0, headIdlePitchMul: 1.0,
     sniffAmpMul: 1.0, breathIdleAmp: 0.013, breathMoveAmp: 0.016,
     breathIdleFreq: 12.0, breathMoveFreq: 20.0, tailWaveAmpMul: 1.0, tailWaveFreqMul: 1.0
@@ -8133,7 +7958,7 @@ if (resolvedCoatStrain) {
     spawnMouse({ position: initialSlot1.position, heading: initialSlot1.heading, speed: 0.85 });
   }
 } else {
-  applyStrainPreset('C57BL/6 (Black)');
+  applyStrainPreset(INSPECT_WHITE && DATASET_SUBJECT_COUNT === 1 ? 'BALB/c (White)' : 'C57BL/6 (Black)');
   spawnMouse({ position: initialSlot0.position, heading: initialSlot0.heading, speed: 0.9 });
   if (DATASET_SUBJECT_COUNT >= 2) {
     applyStrainPreset('BALB/c (White)');
@@ -8780,9 +8605,7 @@ function renderFlyBrainMonitor(time, force = false) {
 }
 
 if (IS_ANATOMY_QA) {
-  const anatomySubjectIndex = datasetQuery.get('anatomy_subject') === 'white' ? 1 : 0;
-  const subject = mice[anatomySubjectIndex];
-  const observer = mice[1 - anatomySubjectIndex];
+  const subject = INSPECT_WHITE && mice[1] ? mice[1] : mice[0];
   subject.mesh.position.set(0, 0, 0);
   subject.velocity.set(0, 0);
   subject.prevVelocity.set(0, 0);
@@ -8794,11 +8617,14 @@ if (IS_ANATOMY_QA) {
   subject.rearCooldown = 999;
   subject.tailMesh.visible = false;
   subject.tailRoot.visible = false;
-  observer.mesh.visible = false;
-  observer.mesh.position.set(8.0, 0, 5.0);
-  observer.velocity.set(0, 0);
-  observer.prevVelocity.set(0, 0);
-  observer.pauseTimer = 999;
+  for (const observer of mice) {
+    if (observer === subject) continue;
+    observer.mesh.visible = false;
+    if (observer === mice[0] || observer === mice[1]) observer.mesh.position.set(8.0, 0, 5.0);
+    observer.velocity.set(0, 0);
+    observer.prevVelocity.set(0, 0);
+    observer.pauseTimer = 999;
+  }
   guiParams.isPaused = true;
 }
 
@@ -9323,6 +9149,19 @@ window.addEventListener('resize', () => {
       .multiplyScalar(1.0 + portraitFit * 0.42)
       .add(anatomyTarget);
     controls.target.copy(anatomyTarget);
+  } else if (ANATOMY_QA === 'eye-side' || ANATOMY_QA === 'nose-front') {
+    const eye = ANATOMY_QA === 'eye-side';
+    controls.minDistance = 0.55;
+    camera.fov = THREE.MathUtils.lerp(eye ? 22 : 17, 36, portraitFit);
+    camera.up.set(0, 1, 0);
+    if (eye) {
+      controls.target.set(0.31, 1.54, -2.76);
+      camera.position.set(0.89, 0.18, -0.51);
+    } else {
+      controls.target.set(0, 1.40, -3.50);
+      camera.position.set(0.13, 0.095, -1);
+    }
+    camera.position.multiplyScalar(cameraDistanceScale).add(controls.target);
   } else if (ANATOMY_QA === 'head-side' || ANATOMY_QA === 'head-three-quarter' || ANATOMY_QA === 'head-top' || ANATOMY_QA === 'mouth-front') {
     // Close head/neck/mouth inspection views (subject faces -Z at the origin).
     const isMouthFront = ANATOMY_QA === 'mouth-front';
@@ -9809,9 +9648,7 @@ function updateCollisionTelemetry() {
   })));
   if (ANATOMY_QA) {
     canvas.dataset.anatomyQa = ANATOMY_QA;
-    canvas.dataset.anatomySubject = datasetQuery.get('anatomy_subject') === 'white'
-      ? 'white'
-      : 'black';
+    canvas.dataset.anatomySubject = INSPECT_WHITE ? 'white' : 'black';
     canvas.dataset.torsoQa = IS_TORSO_ANATOMY_QA ? 'true' : 'false';
     canvas.dataset.torsoProportions = JSON.stringify({
       bodyLength: PROP.bodyLength,

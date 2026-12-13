@@ -479,7 +479,8 @@ export function createMouseModel(THREE, annolidShaders, random) {
     const g = ctx.createRadialGradient(cx, cy, size * 0.04, cx, cy, size * 0.48);
     g.addColorStop(0.0, '#180f11');
     g.addColorStop(0.32, '#2d1c1f');
-    g.addColorStop(0.50, '#9c7e80');
+    g.addColorStop(0.48, '#3e2422');
+    g.addColorStop(0.51, '#997169');
     g.addColorStop(0.78, '#d4bcbd');
     g.addColorStop(0.92, '#785c5e');
     g.addColorStop(1.0, '#4a3638');
@@ -507,33 +508,29 @@ export function createMouseModel(THREE, annolidShaders, random) {
     const rng = makeIsolatedRng(0x7A1B0E42);
     const c = document.createElement('canvas'); c.width = c.height = size;
     const ctx = c.getContext('2d');
-    // Authentic BALB/c & Nude albino eye: unpigmented translucent iris & retina give
-    // a warm glowing ruby-rose central pupil ringed by deeper vascular garnet-claret.
-    // SphereGeometry maps u across 360 deg and v across 180 deg, so scale X by 0.5
-    // in equirectangular UV space for a true spherical iris with zero side-view banding.
-    ctx.fillStyle = '#5d1c29';
+    // Keep the pupil and iris close in value under diffuse arena light.
+    ctx.fillStyle = '#34151b';
     ctx.fillRect(0, 0, size, size);
     const cx = size * 0.5;
     const cy = size * 0.5;
     ctx.save();
     ctx.translate(cx, cy);
-    ctx.scale(0.5, 1.0);
     const g = ctx.createRadialGradient(0, 0, size * 0.02, 0, 0, size * 0.45);
-    g.addColorStop(0.0, '#873641');
-    g.addColorStop(0.28, '#9c3640');
-    g.addColorStop(0.58, '#721d2a');
-    g.addColorStop(0.84, '#661a28');
-    g.addColorStop(1.0, '#5d1c29');
+    g.addColorStop(0.0, '#42141e');
+    g.addColorStop(0.44, '#561d28');
+    g.addColorStop(0.58, '#64212b');
+    g.addColorStop(0.73, '#61202a');
+    g.addColorStop(1.0, '#34151b');
     ctx.fillStyle = g;
     ctx.beginPath();
     ctx.arc(0, 0, size * 0.46, 0, Math.PI * 2);
     ctx.fill();
     ctx.lineCap = 'round';
-    for (let i = 0; i < 96; i++) {
-      const a = (i / 96) * Math.PI * 2 + (rng() - 0.5) * 0.05;
-      const r0 = size * (0.14 + rng() * 0.05);
-      const r1 = size * (0.32 + rng() * 0.05);
-      ctx.strokeStyle = `rgba(232,148,162,${0.050 + rng() * 0.042})`;
+    for (let i = 0; i < 256; i++) {
+      const a = (i / 256) * Math.PI * 2 + (rng() - 0.5) * 0.05;
+      const r0 = size * (0.215 + rng() * 0.066);
+      const r1 = size * (0.36 + rng() * 0.05);
+      ctx.strokeStyle = i % 2 ? 'rgba(52,8,14,0.14)' : 'rgba(234,136,154,0.07)';
       ctx.lineWidth = 0.65 + rng() * 0.50;
       ctx.beginPath();
       ctx.moveTo(Math.cos(a) * r0, Math.sin(a) * r0);
@@ -736,13 +733,6 @@ export function createMouseModel(THREE, annolidShaders, random) {
     ring.addColorStop(1.0, 'rgba(120,40,40,0.0)');
     ctx.fillStyle = ring;
     ctx.fillRect(0, 0, size, size);
-    // Median philtrum sulcus shading
-    ctx.strokeStyle = 'rgba(118,68,68,0.28)';
-    ctx.lineWidth = 2.2;
-    ctx.beginPath();
-    ctx.moveTo(cx, cy - size * 0.05);
-    ctx.quadraticCurveTo(cx, cy + size * 0.08, cx, cy + size * 0.22);
-    ctx.stroke();
     // Fine pavimentous rhinarium papillae
     for (let i = 0; i < 650; i++) {
       const x = random() * size;
@@ -758,27 +748,50 @@ export function createMouseModel(THREE, annolidShaders, random) {
     tex.colorSpace = THREE.SRGBColorSpace;
     return tex;
   }
+  // A broken network of fine creases between raised skin cells. Use a
+  // wrapped grid so the normal field also joins on the UV meridian.
   function createNoseNormalMap(size = 256) {
-    const c = document.createElement('canvas'); c.width = c.height = size;
-    const ctx = c.getContext('2d');
-    ctx.fillStyle = '#8080ff';
-    ctx.fillRect(0, 0, size, size);
-    // Pavimentous dermal pebble bumps characteristic of rodent rhinarium
-    for (let i = 0; i < 920; i++) {
-      const x = random() * size;
-      const y = random() * size;
-      const r = 0.8 + random() * 1.5;
-      ctx.fillStyle = 'rgba(146,146,255,0.45)';
-      ctx.beginPath();
-      ctx.arc(x - r * 0.22, y - r * 0.22, r, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.fillStyle = 'rgba(110,112,250,0.32)';
-      ctx.beginPath();
-      ctx.arc(x + r * 0.25, y + r * 0.25, r * 0.85, 0, Math.PI * 2);
-      ctx.fill();
+    const cols = 40, rows = 23;
+    const cells = Array.from({ length: cols * rows }, () => ({
+      x: 0.1 + random() * 0.8, y: 0.1 + random() * 0.8, height: 0.6 + random() * 0.4,
+    }));
+    const relief = new Float32Array(size * size);
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        const u = x * cols / size, v = y * rows / size;
+        let first = Infinity, second = Infinity, height = 0;
+        for (let j = Math.floor(v) - 1; j <= Math.floor(v) + 1; j++) {
+          for (let i = Math.floor(u) - 1; i <= Math.floor(u) + 1; i++) {
+            const cell = cells[((j + rows) % rows) * cols + (i + cols) % cols];
+            const d = (u - i - cell.x) ** 2 + (v - j - cell.y) ** 2;
+            if (d < first) {
+              second = first;
+              first = d;
+              height = cell.height;
+            } else if (d < second) second = d;
+          }
+        }
+        relief[y * size + x] = height * THREE.MathUtils.smoothstep(second - first, 0, 0.38);
+      }
     }
-    const tex = new THREE.CanvasTexture(c);
-    tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
+    const pixels = new Uint8Array(size * size * 4);
+    const at = (x, y) => relief[((y + size) % size) * size + (x + size) % size];
+    const n = new THREE.Vector3();
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        n.set(at(x - 1, y) - at(x + 1, y), at(x, y - 1) - at(x, y + 1), 1.6).normalize();
+        const offset = (y * size + x) * 4;
+        pixels[offset] = 128 + 127 * n.x;
+        pixels[offset + 1] = 128 + 127 * n.y;
+        pixels[offset + 2] = 128 + 127 * n.z;
+        pixels[offset + 3] = 255;
+      }
+    }
+    const tex = new THREE.DataTexture(pixels, size, size);
+    tex.magFilter = THREE.LinearFilter;
+    tex.minFilter = THREE.LinearMipmapLinearFilter;
+    tex.generateMipmaps = true;
+    tex.needsUpdate = true;
     return tex;
   }
   function createNoseRoughnessMap(size = 256) {
@@ -1190,15 +1203,15 @@ export function createMouseModel(THREE, annolidShaders, random) {
   });
   // Two-layer eye with subtle iris stroma depth + ultra-clear wet tear-film cornea
   const eyeMat = new THREE.MeshPhysicalMaterial({
-    color: 0x050404, map: eyeIrisMap, roughness: 0.06, metalness: 0.0,
-    clearcoat: 1.0, clearcoatRoughness: 0.025, envMapIntensity: 0.85,
+    color: 0x050404, map: eyeIrisMap, roughness: 0.32, metalness: 0.0,
+    clearcoat: 0.50, clearcoatRoughness: 0.11, envMapIntensity: 0.21,
     ior: 1.38,
   });
   const corneaMat = new THREE.MeshPhysicalMaterial({
-    color: 0xffffff, transparent: true, opacity: 0.032,
+    color: 0xceebff, transparent: true, opacity: 0.015,
     depthWrite: false,
     roughness: 0.015, metalness: 0.0, ior: 1.376,
-    clearcoat: 1.0, clearcoatRoughness: 0.018, envMapIntensity: 0.92,
+    clearcoat: 1.0, clearcoatRoughness: 0.065, envMapIntensity: 0.52,
   });
 
   function createHairlessSkinAlbedoMap(colorHex, size = 256) {
@@ -1253,6 +1266,7 @@ export function createMouseModel(THREE, annolidShaders, random) {
     return tex;
   }
 
+  const muzzleCenter = new THREE.Vector3();
   function createCoatMaterial(furColor, skinColor, density, params, options = {}) {
     const fur = new THREE.Color(furColor);
     const skin = new THREE.Color(skinColor);
@@ -1290,6 +1304,27 @@ export function createMouseModel(THREE, annolidShaders, random) {
           : new THREE.Vector2(0.10 + density * 0.06, 0.11 + density * 0.07)),
       roughnessMap: isHairless ? null : coatRoughnessMap,
     });
+    if (options.noseColor && !isHairless) {
+      // Thinning fur reveals skin even in a dark strain. Blend the two
+      // pigments in linear light before the coat lighting and vertex shade.
+      const skinTint = new THREE.Color(options.noseColor);
+      material.customProgramCacheKey = () => 'mouse-muzzle';
+      material.onBeforeCompile = shader => {
+        shader.uniforms.uMuzzleCenter = { value: muzzleCenter };
+        shader.uniforms.uMuzzleSkin = { value: skinTint };
+        shader.vertexShader = 'uniform vec3 uMuzzleCenter; varying float vBareSkin;\n' +
+          shader.vertexShader.replace('#include <begin_vertex>', `
+            #include <begin_vertex>
+            float d = length((position - uMuzzleCenter) * vec3(0.93, 1.1, 1.0));
+            vBareSkin = 0.57 * (1.0 - smoothstep(0.026, 0.177, d));
+          `);
+        shader.fragmentShader = 'uniform vec3 uMuzzleSkin; varying float vBareSkin;\n' +
+          shader.fragmentShader.replace('#include <map_fragment>', `
+            #include <map_fragment>
+            diffuseColor.rgb = mix(diffuseColor.rgb, uMuzzleSkin, vBareSkin);
+          `);
+      };
+    }
     if (!isHairless && annolidShaders?.applyFurShader && params?.enableFurShader !== false) {
       const rootCol = fur.clone().offsetHSL(0.005, 0.01, isPale ? -0.030 : -0.020);
       const tipCol = isDark
@@ -1535,9 +1570,11 @@ export function createMouseModel(THREE, annolidShaders, random) {
     const padLat = smooth(Math.abs(v.x), 0.022, 0.11);
     v.x *= 1.0 + padZ * padY * padLat * 0.25;
     v.y -= padZ * padY * padLat * 0.008;
-    const philtrumCenter = Math.exp(-Math.pow(v.x / 0.030, 2.0));
-    const philtrumZone = smooth(zNorm, 0.86, 0.99) * Math.exp(-Math.pow((v.y + 0.12) / 0.06, 2.0));
-    v.z -= philtrumCenter * philtrumZone * 0.018;
+    // The short-haired upper lip rises to meet the nose on either side
+    // of a fine vertical cleft. Keep the opening under the tip recessed.
+    const philtrumCenter = Math.exp(-Math.pow(v.x / 0.014, 2.0));
+    const philtrumZone = smooth(zNorm, 0.91, 0.99) * Math.exp(-Math.pow((v.y + 0.082) / 0.055, 2.0));
+    v.z += (0.022 - 0.017 * philtrumCenter) * philtrumZone;
     // Recessed sub-terminal oral fossa tucked underneath the overhanging rhinarium.
     const oralX = Math.exp(-Math.pow(v.x / 0.054, 2.0));
     const oralY = Math.exp(-Math.pow((v.y + 0.175) / 0.052, 2.0));
@@ -1620,10 +1657,13 @@ export function createMouseModel(THREE, annolidShaders, random) {
   let headFeatureAnchors = null;
   function getHeadFeatureAnchors() {
     if (headFeatureAnchors) return headFeatureAnchors;
-    const nose = findHeadSurfacePoint({ x: 0, y: -0.085, z: 3.0 });
+    // Sample the midline directly. A closest-point search at the front
+    // can pick either raised lip as the proportions change.
+    const nose = { position: new THREE.Vector3(), normal: new THREE.Vector3() };
+    headSurfaceSampler(new THREE.Vector3(0, 0.165, 1).normalize(), nose.position, nose.normal);
     const tipZ = nose.position.z;
-    const eye = side => findHeadSurfacePoint({ x: side * 0.64, y: 0.185, z: 0.34 * PROP.snoutLength });
-    const pad = side => findHeadSurfacePoint({ x: side * 0.48, y: nose.position.y - 0.035, z: tipZ - 0.22 });
+    const eye = side => findHeadSurfacePoint({ x: side * 0.58, y: 0.185, z: 0.39 * PROP.snoutLength });
+    const pad = side => findHeadSurfacePoint({ x: side * 0.24, y: nose.position.y - 0.035, z: tipZ - 0.15 });
     const mouth = findHeadSurfacePoint({ x: 0, y: nose.position.y - 0.140, z: tipZ - 0.11 });
     headFeatureAnchors = Object.freeze({
       nose,
@@ -1778,8 +1818,8 @@ export function createMouseModel(THREE, annolidShaders, random) {
     const xm = x * sideSign;
     const lowerOpen = THREE.MathUtils.smoothstep(y, -0.98, 0.04);
     const funnelTaper = 0.16 + 0.84 * Math.pow(lowerOpen, 0.64);
-    // Natural tulip-petal murine dome: slightly ovoid/swept rather than a flat circle.
-    const crownTaper = 1.0 - THREE.MathUtils.smoothstep(y, 0.42, 1.0) * 0.075;
+    // Keep a rounded upper helix above the narrower ear base.
+    const crownWidth = 1.0 + THREE.MathUtils.smoothstep(y, 0.24, 0.96) * 0.072;
     const midFullness = Math.exp(-Math.pow((y - 0.04) / 0.72, 2.0));
     const rim = THREE.MathUtils.smoothstep(radius, 0.76, 1.0);
 
@@ -1791,10 +1831,10 @@ export function createMouseModel(THREE, annolidShaders, random) {
       - Math.exp(-Math.pow((y + 0.46) / 0.26, 2.0)) * 0.046
     );
     const apexSweep = sideSign * THREE.MathUtils.smoothstep(y, -0.25, 0.96) * 0.036;
-    const px = x * (0.89 + midFullness * 0.075) * funnelTaper * crownTaper
+    const px = x * (0.89 + midFullness * 0.075) * funnelTaper * crownWidth
       + sideSign * lateralFull + apexSweep;
 
-    const py = y * 0.96 + 0.040 * THREE.MathUtils.smoothstep(y, -0.25, 0.95);
+    const py = y * 0.96 - 0.040 * THREE.MathUtils.smoothstep(y, 0.32, 1.0);
 
     // Deeper acoustic conchal bowl + sculpted helical curl + prominent murine
     // antihelix/plica cartilaginous folds so pinnae read as living organic petals.
@@ -2016,11 +2056,13 @@ export function createMouseModel(THREE, annolidShaders, random) {
   };
 
   const bodyGeo = deform(new THREE.SphereGeometry(1, 64, 64), deformBody);
-  const headGeo = deform(new THREE.SphereGeometry(1, 48, 48), deformHead);
+  const buildHeadSurface = () => deform(new THREE.SphereGeometry(1, 96, 72), deformHead);
+  const headGeo = buildHeadSurface();
   // Contact shade in the orbit and a warm transition to the bare muzzle.
   // Distances follow the same deformed anchors used for eye and nose placement.
   function shadeFacialContours() {
     const { eyeL, eyeR, nose } = getHeadFeatureAnchors();
+    muzzleCenter.copy(nose.position);
     const positions = headGeo.attributes.position;
     const tint = headGeo.attributes.color || new THREE.BufferAttribute(
       new Float32Array(positions.count * 3), 3
@@ -2029,9 +2071,11 @@ export function createMouseModel(THREE, annolidShaders, random) {
     for (let i = 0; i < positions.count; i++) {
       point.fromBufferAttribute(positions, i);
       const orbit = Math.min(point.distanceTo(eyeL.position), point.distanceTo(eyeR.position));
-      const lid = 1 - THREE.MathUtils.smoothstep(orbit / PROP.eyeSize, 0.62, 2.08);
-      const muzzle = 1 - THREE.MathUtils.smoothstep(point.distanceTo(nose.position), 0.055, 0.25);
-      const shade = 1 - lid * 0.56 - muzzle * 0.24;
+      const lid = 1 - THREE.MathUtils.smoothstep(orbit / PROP.eyeSize, 0.67, 1.55);
+      const muzzle = 1 - THREE.MathUtils.smoothstep(point.distanceTo(nose.position), 0.034, 0.20);
+      const groove = Math.exp(-((point.x / 0.011) ** 2)) * muzzle
+        * THREE.MathUtils.smoothstep(nose.position.y - point.y, 0.015, 0.052);
+      const shade = 1 - lid * 0.44 - groove * 0.48;
       tint.setXYZ(i, shade, shade * (1 - muzzle * 0.12), shade * (1 - muzzle * 0.14));
     }
     headGeo.setAttribute('color', tint);
@@ -2083,13 +2127,15 @@ export function createMouseModel(THREE, annolidShaders, random) {
       bodyGeo,
       deform(new THREE.SphereGeometry(1, 64, 64), deformBody)
     );
-    copyGeometryPositionsInPlace(
-      headGeo,
-      deform(new THREE.SphereGeometry(1, 48, 48), deformHead)
-    );
+    copyGeometryPositionsInPlace(headGeo, buildHeadSurface());
     headSurfaceGrid = null;
     headFeatureAnchors = null;
     shadeFacialContours();
+    if (downProfile !== facialDownProfile()) {
+      facialDownGeo.dispose();
+      facialDownGeo.copy(buildFacialDown());
+      downProfile = facialDownProfile();
+    }
     copyGeometryPositionsInPlace(neckGeo, createCervicalMantleGeometry());
     copyGeometryPositionsInPlace(cervicalCoreGeo, createCervicalCoreGeometry());
   }
@@ -2423,6 +2469,374 @@ export function createMouseModel(THREE, annolidShaders, random) {
     return inst;
   }
 
+  // Sample the underlying triangles so the skull and the moving nasal
+  // pad each carry their own fringe.
+  function facialDownProfile() {
+    return [PROP.snoutLength, PROP.snoutWidth, PROP.cheekFullness, PROP.eyeSize].join('/');
+  }
+
+  function buildFacialDown(surface = headGeo) {
+    const nasal = surface !== headGeo;
+    const rng = makeIsolatedRng(0x70c428f5);
+    const { eyeL, eyeR, nose } = getHeadFeatureAnchors();
+    const { position, uv, color } = surface.attributes;
+    const indices = surface.index.array;
+    const a = new THREE.Vector3(), b = a.clone(), c = a.clone();
+    const normal = a.clone(), root = a.clone(), flow = a.clone(), across = a.clone();
+    const p = a.clone();
+    const sides = [-1, 1, 0];
+    const positions = [], normals = [], colors = [], uvs = [];
+    for (let k = 0; k < indices.length; k += 3) {
+      a.fromBufferAttribute(position, indices[k]);
+      if (a.z < 0) continue;
+      b.fromBufferAttribute(position, indices[k + 1]).sub(a);
+      c.fromBufferAttribute(position, indices[k + 2]).sub(a);
+      normal.crossVectors(b, c);
+      const eye = a.x > 0 ? eyeL : eyeR;
+      // Sample by triangle area, tapering the density out across the
+      // cheek so the fine coat merges with the larger fur tufts.
+      const distance = Math.min(a.distanceTo(eye.position) - PROP.eyeSize, a.distanceTo(nose.position));
+      const density = nasal ? 13500
+        : THREE.MathUtils.lerp(17000, 2800, THREE.MathUtils.smoothstep(distance, 0.075, 0.28));
+      const count = Math.floor(normal.length() * density + rng());
+      normal.normalize();
+      for (let j = 0; j < count; j++) {
+        const u = Math.sqrt(rng()), v = rng();
+        root.copy(a).addScaledVector(b, u * v).addScaledVector(c, u * (1 - v));
+        let len;
+        if (nasal) {
+          // A sparse fringe high on the bridge, clear of the opening
+          // and the deforming alar rims throughout the sniff cycle.
+          const edge = 0.032 + 0.045 * THREE.MathUtils.smoothstep(root.y, 0.025, 0.064);
+          if (root.z > edge || root.y < -0.054 || root.z > edge * (0.60 + 0.40 * rng())) continue;
+          flow.set(root.x * 3, root.y * 6 + (rng() - 0.5) * 0.6, -1);
+          len = 0.008 + 0.024 * rng();
+        } else {
+          const orbit = root.distanceTo(eye.position) / PROP.eyeSize;
+          const muzzle = root.distanceTo(nose.position);
+          if (orbit < 0.74 || muzzle < 0.042) continue;
+          const nearEye = orbit <= 1.9;
+          flow.subVectors(root, nearEye ? eye.position : nose.position).normalize();
+          const cheek = THREE.MathUtils.smoothstep(Math.min(muzzle, (orbit - 1) * PROP.eyeSize), 0.07, 0.25);
+          // Comb away from the eyelid before sweeping back over the cheek.
+          const sweep = nearEye ? THREE.MathUtils.smoothstep(orbit, 0.82, 1.54) : 0.78;
+          flow.z -= sweep + cheek * 1.18;
+          flow.y += (rng() - 0.5) * 0.40 - cheek * 0.12;
+          const clearance = nearEye ? orbit : muzzle * 10;
+          len = (0.012 + 0.034 * rng()) * (1 + 0.64 * cheek)
+            * THREE.MathUtils.smoothstep(clearance, 0.10, 1.21);
+        }
+        flow.addScaledVector(normal, -normal.dot(flow)).normalize();
+        across.crossVectors(flow, normal).multiplyScalar(0.00051 + 0.00056 * rng());
+        const blend = (attr, channel) => attr.getComponent(indices[k], channel) * (1 - u)
+          + attr.getComponent(indices[k + 1], channel) * u * v
+          + attr.getComponent(indices[k + 2], channel) * u * (1 - v);
+        const tx = blend(uv, 0), ty = blend(uv, 1);
+        const red = blend(color, 0), green = blend(color, 1), blue = blend(color, 2);
+        const tone = 0.66 + 0.73 * rng();
+        for (const side of sides) {
+          const tip = side === 0;
+          p.copy(root);
+          if (tip) p.addScaledVector(flow, len).addScaledVector(normal, len * (0.22 + rng() * 0.33));
+          else p.addScaledVector(across, side);
+          positions.push(p.x, p.y, p.z);
+          normals.push(normal.x, normal.y, normal.z);
+          uvs.push(tx, ty);
+          const shade = tone * (tip ? 1.43 : 0.89);
+          colors.push(shade * red, shade * green, shade * blue);
+        }
+      }
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+    geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+    geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+    return geo;
+  }
+
+  let downProfile = facialDownProfile();
+  const facialDownGeo = buildFacialDown();
+  function createFacialDown(headMaterial) {
+    const down = new THREE.Mesh(facialDownGeo, headMaterial);
+    down.name = 'periorbital-and-muzzle-down';
+    return down;
+  }
+
+  // Concentrate vertices around the front of the pad. Both nasal passages,
+  // the septum and the surrounding skin share a single continuous surface.
+  function buildRhinariumGeometry() {
+    const surface = new THREE.SphereGeometry(1, 120, 72);
+    const pos = surface.attributes.position;
+    const tint = new THREE.BufferAttribute(new Float32Array(pos.count * 3), 3);
+    const smooth = THREE.MathUtils.smoothstep;
+    const flare = surface.clone();
+    const flared = flare.attributes.position;
+    for (let i = 0; i < pos.count; i++) {
+      const u = surface.attributes.uv.getX(i) - 0.5;
+      const v = surface.attributes.uv.getY(i) - 0.5;
+      const lon = u * Math.PI * 2 - 0.60 * Math.sin(u * Math.PI * 2);
+      const lat = v * Math.PI - 0.30 * Math.sin(v * Math.PI * 2);
+      const h = Math.sin(lat);
+      const x = Math.sin(lon) * Math.cos(lat) * (0.116 + 0.010 * h);
+      const y = h * 0.084;
+      const z = Math.cos(lon) * Math.cos(lat) * 0.096;
+      const front = smooth(z, 0, 0.032);
+      const midline = Math.exp(-((x / 0.012) ** 2));
+      const cleft = midline * (1 - smooth(h, -0.30, 0.51));
+      // The nostril curves up toward the wing. An overhanging upper edge
+      // shades the recess while the shallower lower edge catches the light.
+      const dx = (Math.abs(x) - 0.058) / 0.030;
+      const dy = (y - 0.006 - 0.014 * dx + 0.002 * dx * dx) / 0.012;
+      const r = Math.hypot(dx, dy / (1.0 - 0.13 * dx));
+      const hollow = 1 - smooth(r, 0.44, 1.10);
+      const rim = Math.exp(-(((r - 1.24) / 0.41) ** 2));
+      const upper = smooth(dy, -0.65, 0.65);
+      const wing = Math.exp(-(((Math.abs(x) - 0.074) / 0.041) ** 2) - ((y / 0.049) ** 2));
+      const depth = z + front * (0.009 * wing + (0.004 + 0.005 * upper) * rim
+        - 0.026 * hollow - 0.009 * cleft);
+      const py = y - front * 0.003 * upper * rim + 0.009 * midline * Math.max(0, -h);
+      pos.setXYZ(i, x, py, depth);
+      const shade = 1 - front * (0.42 * cleft + 0.16 * (1 - smooth(h, -0.86, -0.18)));
+      const light = shade * (1 - 0.72 * front * (1 - smooth(r, 0.51, 1.19)));
+      tint.setXYZ(i, light, light * (1 - 0.16 * rim), light * (1 - 0.12 * rim));
+
+      // Local alar dilation leaves the insertion and central groove still.
+      const lift = front * (1 - smooth(r, 1.1, 2.35)) * smooth(Math.abs(x), 0.012, 0.036);
+      flared.setXYZ(i, x + Math.sign(x) * lift * (0.004 + 0.003 * dx),
+        py + lift * (0.002 + 0.005 * dy), depth + 0.003 * lift);
+    }
+    for (const geo of [surface, flare]) {
+      geo.computeVertexNormals();
+      weldParametricSeamNormals(geo, geo.parameters.widthSegments, geo.parameters.heightSegments);
+    }
+    surface.setAttribute('color', tint);
+    surface.morphAttributes.position = [flared];
+    surface.morphAttributes.normal = [flare.attributes.normal];
+    return surface;
+  }
+
+  const rhinariumGeo = buildRhinariumGeometry();
+  const noseFringeGeo = buildFacialDown(rhinariumGeo);
+
+  function createRhinarium(material, furColor = null) {
+    material.map = noseAlbedoMap;
+    material.normalMap = noseNormalMap;
+    material.normalScale = new THREE.Vector2(0.34, 0.34);
+    material.roughnessMap = noseRoughnessMap;
+    material.roughness = 0.92;
+    material.envMapIntensity = 0.46;
+    material.transmission = 0;
+    material.clearcoat = 0.18;
+    material.clearcoatRoughness = 0.34;
+    material.vertexColors = true;
+    // Specular and scattering light bypass albedo. Attenuate those too
+    // inside the recessed nares using the same interpolated cavity shade.
+    const compileSkin = material.onBeforeCompile;
+    const skinKey = material.customProgramCacheKey();
+    material.customProgramCacheKey = () => skinKey + '|rhinarium';
+    material.onBeforeCompile = (shader, renderer) => {
+      compileSkin.call(material, shader, renderer);
+      shader.fragmentShader = shader.fragmentShader.replace('#include <opaque_fragment>', `
+        outgoingLight *= 0.28 + 0.72 * smoothstep(0.0, 0.78, vColor.r);
+        #include <opaque_fragment>
+      `);
+    };
+    const pad = new THREE.Mesh(rhinariumGeo, material);
+    pad.name = 'rhinarium';
+    if (furColor !== null) {
+      const fringe = new THREE.Mesh(noseFringeGeo, new THREE.MeshStandardMaterial({
+        color: new THREE.Color(furColor).lerp(material.color, 0.58),
+        vertexColors: true, roughness: 0.94,
+      }));
+      fringe.name = 'nasal-bridge-down';
+      pad.add(fringe);
+    }
+    return pad;
+  }
+
+  // Material samples follow the lid rows, so the wet margin travels with
+  // the lid and can't separate from the eye during a blink.
+  const lidRows = [0, 0.015, 0.032, 0.064, 0.10, 0.14, 0.19, 0.25, 0.33, 0.41, 0.49, 0.58, 0.68, 0.78, 0.89, 1];
+  const lidRoughnessMap = new THREE.DataTexture(new Uint8Array(
+    lidRows.slice().reverse().flatMap(t => [0, t < 0.032 ? 42 : t < 0.064 ? 118 : 208, 0, 255])
+  ), 1, lidRows.length);
+  lidRoughnessMap.minFilter = lidRoughnessMap.magFilter = THREE.LinearFilter;
+  lidRoughnessMap.needsUpdate = true;
+
+  // Fine hairs run away from the moist margin. Attaching the grain to
+  // the lid UVs keeps it on the fold as the aperture changes shape.
+  function createLidDownMap() {
+    const rng = makeIsolatedRng(0x4a11de);
+    const canvas = document.createElement('canvas');
+    canvas.width = 512;
+    canvas.height = 256;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    for (let i = 0; i < 5200; i++) {
+      const x = rng() * canvas.width, y = 48 + rng() * 208;
+      const length = 5 + rng() * 28;
+      ctx.strokeStyle = `rgba(96,77,66,${0.01 + rng() * 0.084})`;
+      ctx.lineWidth = 0.55 + 1.25 * rng();
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      ctx.lineTo(x + ((x - 256) / 160 + rng() - 0.5) * length, y + length);
+      ctx.stroke();
+    }
+    const map = new THREE.CanvasTexture(canvas);
+    map.colorSpace = THREE.SRGBColorSpace;
+    return map;
+  }
+  const lidDownMap = createLidDownMap();
+
+  function createEye(side, offset, strain, furColor, skinColor, density = 1) {
+    const radius = PROP.eyeSize;
+    const group = new THREE.Group();
+    group.name = side > 0 ? 'left-eye' : 'right-eye';
+    const iris = eyeMat.clone();
+    iris.color.set(strain.eyeColor ?? '#060505');
+    const albino = strain.isAlbinoEye || iris.color.getHSL({}).l > 0.14;
+    if (albino) {
+      iris.color.setHex(0xffffff);
+      iris.map = albinoEyeIrisMap;
+    } else {
+      iris.color.lerp(new THREE.Color(0x513327), 0.50);
+    }
+    // Project the iris onto the outward hemisphere. A spherical UV unwrap
+    // would stretch the pupil and leave the radial fibers around the back.
+    const globe = new THREE.SphereGeometry(radius, 64, 44);
+    const { position, uv } = globe.attributes;
+    const shade = new THREE.BufferAttribute(new Float32Array(position.count * 3), 3);
+    shade.setUsage(THREE.DynamicDrawUsage);
+    for (let i = 0; i < position.count; i++) {
+      uv.setXY(i, 0.5 + 0.52 * position.getX(i) / radius, 0.5 + 0.52 * position.getY(i) / radius);
+    }
+    globe.setAttribute('color', shade);
+    iris.vertexColors = true;
+    const eye = new THREE.Mesh(globe, iris);
+    eye.scale.set(1.04, 0.92, PROP.eyeProtrusion * 0.93);
+    const cornea = new THREE.Mesh(globe, corneaMat);
+    cornea.scale.copy(eye.scale).multiplyScalar(1.012);
+    group.add(eye, cornea);
+
+    function place() {
+      const anchors = getHeadFeatureAnchors();
+      const anchor = side > 0 ? anchors.eyeL : anchors.eyeR;
+      const forward = new THREE.Vector3(side * 0.78, 0.12, 0.63).normalize();
+      const out = anchor.normal.clone().lerp(forward, 0.44).normalize();
+      group.position.copy(anchor.position).addScaledVector(out, -radius * 0.43);
+      group.position.x += offset;
+      group.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), out);
+      group.rotateZ(side * 0.055);
+    }
+    place();
+
+    // Each row follows the ellipsoid. The first row forms the moist inner
+    // margin, the last disappears under the coat. Only the aperture moves.
+    const rows = lidRows;
+    const cols = 48;
+    const flesh = new THREE.Color(strain.eyeRimColor ?? 0x231717);
+    const skin = new THREE.Color(skinColor);
+    const coat = new THREE.Color(furColor);
+    const lidMaterial = new THREE.MeshStandardMaterial({
+      map: density > 0 ? lidDownMap : null,
+      vertexColors: true, roughness: 1, roughnessMap: lidRoughnessMap, normalMap: noseNormalMap,
+      normalScale: new THREE.Vector2(0.16, 0.16),
+    });
+    const rng = makeIsolatedRng(side > 0 ? 0x11da : 0x11db);
+    function buildLid(upper) {
+      const geometry = new THREE.PlaneGeometry(1, 1, cols, rows.length - 1);
+      // The upper and lower surfaces run in opposite directions.
+      if (upper) {
+        const faces = geometry.index.array;
+        for (let i = 0; i < faces.length; i += 3) {
+          const a = faces[i];
+          faces[i] = faces[i + 1];
+          faces[i + 1] = a;
+        }
+      }
+      const { position, normal } = geometry.attributes;
+      position.setUsage(THREE.DynamicDrawUsage);
+      normal.setUsage(THREE.DynamicDrawUsage);
+      const tint = new THREE.BufferAttribute(new Float32Array(position.count * 3), 3);
+      const color = new THREE.Color();
+      for (let j = 0; j < rows.length; j++) {
+        const t = rows[j];
+        color.copy(flesh).lerp(skin, 0.24).lerp(coat, THREE.MathUtils.smoothstep(t, 0.025, 0.29));
+        const crease = Math.exp(-(((t - 0.23) / 0.066) ** 2));
+        color.multiplyScalar(j === 0 ? 0.18 : j === 1 ? 0.49 : 0.63 - 0.13 * crease + 0.20 * t);
+        for (let i = 0; i <= cols; i++) {
+          const tone = 0.89 + 0.22 * rng();
+          tint.setXYZ(j * (cols + 1) + i, tone * color.r, tone * color.g, tone * color.b);
+        }
+      }
+      geometry.setAttribute('color', tint);
+      geometry.boundingSphere = new THREE.Sphere(new THREE.Vector3(), radius * 1.5);
+      const mesh = new THREE.Mesh(geometry, lidMaterial);
+      mesh.name = upper ? 'upper-eyelid' : 'lower-eyelid';
+      group.add(mesh);
+      return mesh;
+    }
+    const upperLid = buildLid(true);
+    const lowerLid = buildLid(false);
+    let previous = -1;
+    function setClosure(amount) {
+      const closed = THREE.MathUtils.clamp(amount, 0, 1);
+      if (closed === previous) return;
+      previous = closed;
+      // The upper lid shades more of the iris as it descends.
+      const top = THREE.MathUtils.lerp(0.66, -0.094, closed);
+      for (let i = 0; i < position.count; i++) {
+        const clearance = top - position.getY(i) / radius;
+        const light = 0.22 + 0.78 * THREE.MathUtils.smoothstep(clearance, 0, 0.54);
+        shade.setXYZ(i, light, light, light);
+      }
+      shade.needsUpdate = true;
+      for (const lid of [upperLid, lowerLid]) {
+        const sign = lid === upperLid ? 1 : -1;
+        const geometry = lid.geometry;
+        const pos = geometry.attributes.position;
+        for (let i = 0; i <= cols; i++) {
+          const angle = Math.PI * (i / cols - 0.5);
+          const u = Math.sin(angle), span = Math.cos(angle);
+          // The nasal corner tapers slightly lower than the outer corner.
+          const corner = 0.078 * side * u;
+          const seam = corner - 0.094 * span * span;
+          const open = corner + (sign > 0 ? 0.66 : -0.57)
+            * Math.pow(span, 1.35) * (1 + 0.10 * side * u);
+          const edge = THREE.MathUtils.lerp(open, seam, closed);
+          const cornerWidth = 0.756 + 0.034 * side * u;
+          for (let j = 0; j < rows.length; j++) {
+            const t = rows[j];
+            const x = THREE.MathUtils.lerp(cornerWidth, 1.24, t) * u;
+            const y = THREE.MathUtils.lerp(edge, sign * 1.24 * span, t);
+            const r = Math.hypot(x, y);
+            // Extend along the tangent into the orbit beyond the limbus.
+            const z = r < 0.76 ? Math.sqrt(1 - r * r) : (1 - 0.76 * r) / Math.sqrt(1 - 0.76 ** 2);
+            const fold = Math.exp(-(((t - 0.104) / 0.090) ** 2));
+            const depth = z + 0.009 + 0.022 * fold + 0.045 * t;
+            pos.setXYZ(j * (cols + 1) + i, radius * cornea.scale.x * x,
+              radius * cornea.scale.y * y, radius * cornea.scale.z * depth);
+          }
+        }
+        pos.needsUpdate = true;
+        geometry.computeVertexNormals();
+        // Ease the fold into the surrounding skin normal in eye-local
+        // space. A spherical normal right up to the join outlines a disc.
+        const normal = geometry.attributes.normal;
+        for (let i = 0; i < normal.count; i++) {
+          const depth = pos.getZ(i) / (radius * cornea.scale.z);
+          const weight = THREE.MathUtils.smoothstep(depth, 0.30, 0.88);
+          normal.setXYZ(i, normal.getX(i) * weight, normal.getY(i) * weight,
+            THREE.MathUtils.lerp(1, normal.getZ(i), weight));
+        }
+      }
+    }
+    setClosure(0);
+    return { group, eye, cornea, upperLid, lowerLid, setClosure, place };
+  }
+
   // Local +Z points out of the muzzle. Keep the maxilla fixed and hinge the
   // entire lower arcade about a point behind the chin.
   function createMouth(coat, noseColor) {
@@ -2503,14 +2917,14 @@ export function createMouseModel(THREE, annolidShaders, random) {
     const lower = incisor(0.018, 0.029, 0.012, -1);
     // A shallow split at the midline and receding mouth corners. Continue
     // the upper pads back into the snout so no tooth roots show at rest.
-    const lipEdge = t => -0.008 + 0.003 * Math.exp(-((t / 0.14) ** 2)) - 0.014 * t * t;
-    const lipDepth = t => 0.021 - 0.049 * t * t;
+    const lipEdge = t => -0.008 + 0.005 * Math.exp(-((t / 0.20) ** 2)) - 0.006 * t * t;
+    const lipDepth = t => 0.021 - 0.075 * t * t;
     const cushion = deform(ellipsoid(0.072, 0.053, 0.052), v => {
       const x = v.x + 0.034;
       const t = Math.max(0, x / 0.090);
       v.x = x < 0 ? x * 0.035 : x;
       v.y += 0.047 + lipEdge(t);
-      v.z += lipDepth(t) - 0.024 - Math.max(0, v.y - 0.020) * 0.86;
+      v.z += lipDepth(t) - 0.029 - Math.max(0, v.y - 0.014) * 1.10;
     });
     shadePad(cushion, true);
     const margin = deform(ellipsoid(0.046, 0.0025, 0.005), v => {
@@ -2520,7 +2934,7 @@ export function createMouseModel(THREE, annolidShaders, random) {
     });
     const lips = [1, -1].map(side => {
       const label = side > 0 ? 'left' : 'right';
-      add(group, label + '-upper-incisor', upper, enamel, side * 0.0113, 0.010, 0.009);
+      add(group, label + '-upper-incisor', upper, enamel, side * 0.0113, 0.012, 0.004);
       add(chin, label + '-lower-incisor', lower, enamel, side * 0.0093, -0.018, -0.004);
       const lip = new THREE.Group();
       lip.scale.x = side;
@@ -3447,13 +3861,23 @@ export function createMouseModel(THREE, annolidShaders, random) {
   function createAnatomicalWhiskers(colorHex, isLeft, opacity = 0.52) {
     const group = new THREE.Group();
     const sign = isLeft ? 1 : -1;
+    const { padL, padR } = getHeadFeatureAnchors();
+    const pad = isLeft ? padL : padR;
+    function follicle(x, y, z) {
+      const target = new THREE.Vector3(sign * x, y, z).add(pad.position);
+      const socket = findHeadSurfacePoint(target);
+      // Bury each root along its own normal, allowing for the arc it
+      // traces as the whole pad protracts and retracts about its pivot.
+      const local = socket.position.sub(pad.position);
+      const radius = Math.hypot(local.x, local.z);
+      return local.addScaledVector(socket.normal, -(0.012 + 0.30 * radius));
+    }
     const material = new THREE.MeshBasicMaterial({
       color: colorHex,
       transparent: true,
       opacity,
       depthWrite: false,
       side: THREE.DoubleSide,
-      alphaToCoverage: true,
       vertexColors: true,
     });
     // Five mystacial macrovibrissae rows (A-E) + subtle short rostral microvibrissae.
@@ -3466,48 +3890,45 @@ export function createMouseModel(THREE, annolidShaders, random) {
       { y: -0.086, z: 0.028, count: 4, minLength: 0.52, maxLength: 0.86, forward: 0.20, lift: -0.168, droop: -0.120 },
     ];
     const geometries = [];
-    rows.forEach((row, rowIndex) => {
+    rows.forEach(row => {
       for (let i = 0; i < row.count; i++) {
         // i=0 is rostral (shorter, more forward), higher i is caudal (longer, wider sweep)
-        const caudalFrac = (i + 1) / (row.count + 1);
+        const caudalFrac = i / (row.count - 1);
         const rostralFrac = 1.0 - caudalFrac;
         const length = THREE.MathUtils.lerp(row.minLength, row.maxLength, caudalFrac)
           * (0.90 + random() * 0.20);
         const rootJitter = random() - 0.5;
-        const liftJitter = (random() - 0.5) * 0.21;
+        const liftJitter = (random() - 0.5) * 0.29;
         const rootY = row.y + (rostralFrac - 0.5) * 0.018 + rootJitter * 0.026;
-        const rootZ = row.z + (rostralFrac - 0.5) * 0.11 + (random() - 0.5) * 0.014;
-        const forward = row.forward * (0.70 + rostralFrac * 0.46)
-          + (random() - 0.5) * 0.036;
+        const rootZ = row.z + (rostralFrac - 0.5) * 0.14 + (random() - 0.5) * 0.020;
+        const forward = row.forward + 0.31 * rostralFrac + (random() - 0.5) * 0.14;
         const droop = row.droop * (0.75 + caudalFrac * 0.42)
           + (random() - 0.5) * 0.022;
-        const start = new THREE.Vector3(
-          sign * (-0.048 + caudalFrac * 0.025 + rowIndex * 0.002),
-          rootY,
-          rootZ
-        );
-        // Natural murine vibrissa arc: emerges gently outward/forward from the
-        // mystacial follicle, then sweeps gracefully backward with soft gravity droop.
-        const backSweep = length * (0.08 + caudalFrac * 0.53 + rootJitter * 0.22);
+        const start = follicle(-0.70 * rootZ - 0.32 * Math.abs(rootY), rootY, rootZ);
+        // Short anterior strands probe ahead. Longer posterior strands
+        // bow across the cheek, with a wider vertical fan at the extremes.
+        const backSweep = length * (0.10 + caudalFrac * 0.78 + rootJitter * 0.18);
+        const rise = row.lift * 2.35 + liftJitter;
+        const spread = length * (0.98 - 0.32 * rostralFrac * rostralFrac);
         const curve = new THREE.CubicBezierCurve3(
           start,
           new THREE.Vector3(
-            sign * length * 0.34,
-            rootY + (row.lift + liftJitter) * 0.22 + droop * 0.08,
-            rootZ + forward * 0.38
+            sign * spread * 0.30,
+            rootY + rise * 0.21 - droop * 0.30,
+            rootZ + forward * 0.44 - backSweep * 0.13
           ),
           new THREE.Vector3(
-            sign * length * 0.74,
-            rootY + (row.lift + liftJitter) * 0.54 + droop * 0.52 + rootJitter * 0.024,
-            rootZ + forward * 0.42 - backSweep * 0.52
+            sign * spread * 0.84,
+            rootY + rise * 0.72 + droop * 0.18 + rootJitter * 0.055,
+            rootZ + forward * 0.84 - backSweep * 0.53
           ),
           new THREE.Vector3(
-            sign * length * 0.98,
-            rootY + (row.lift + liftJitter) * 1.12 + droop * 1.12,
-            rootZ + forward * 0.20 - backSweep
+            sign * spread,
+            rootY + rise + droop,
+            rootZ + forward - backSweep
           )
         );
-        const rootRadius = 0.0015 + caudalFrac * 0.0009;
+        const rootRadius = 0.00115 + caudalFrac * 0.00062;
         geometries.push(createTaperedWhiskerGeometry(curve, 12, rootRadius, 0.00028, 5));
       }
     });
@@ -3515,7 +3936,7 @@ export function createMouseModel(THREE, annolidShaders, random) {
     for (let m = 0; m < 5; m++) {
       const mf = m / 4;
       const mLen = 0.095 + mf * 0.075 + random() * 0.025;
-      const start = new THREE.Vector3(sign * (0.008 + mf * 0.015), -0.092 - mf * 0.010, 0.068 + (1 - mf) * 0.036);
+      const start = follicle(-0.10 + mf * 0.060, -0.040 - mf * 0.025, 0.090 - mf * 0.075);
       const curve = new THREE.CubicBezierCurve3(
         start,
         new THREE.Vector3(start.x + sign * mLen * 0.42, start.y - mLen * 0.18, start.z + mLen * 0.38),
@@ -3541,7 +3962,6 @@ export function createMouseModel(THREE, annolidShaders, random) {
       opacity,
       depthWrite: false,
       side: THREE.DoubleSide,
-      alphaToCoverage: true,
       vertexColors: true,
     });
     // Two supraorbital brow tactile hairs + one postorbital genal hair merged into 1 draw call
@@ -3902,8 +4322,8 @@ export function createMouseModel(THREE, annolidShaders, random) {
       if (isHead) {
         const snoutFlow = THREE.MathUtils.smoothstep(preZ, 0.02, 0.58);
         flowDir.set(
-          normal.x * THREE.MathUtils.lerp(0.28, 0.22, snoutFlow),
-          THREE.MathUtils.lerp(normal.y * 0.16, -0.06, snoutFlow),
+          normal.x * THREE.MathUtils.lerp(0.28, 0.22, snoutFlow) + (rng() - 0.5) * 0.18,
+          THREE.MathUtils.lerp(normal.y * 0.16, -0.06, snoutFlow) + (rng() - 0.5) * 0.18,
           THREE.MathUtils.lerp(-1.0, -0.82, snoutFlow)
         ).normalize();
       } else {
@@ -3973,6 +4393,13 @@ export function createMouseModel(THREE, annolidShaders, random) {
       if (!isUndercoat) {
         sw *= 0.54;
         sv *= 0.68;
+      }
+      if (isHead) {
+        // Short, narrow facial guard hairs above a softer undercoat.
+        const width = isUndercoat ? 0.70 : 0.48;
+        sw *= width;
+        sv *= width;
+        opacity *= isUndercoat ? 0.55 : 0.78;
       }
       // Position center halfway along the emerging tuft
       pos.addScaledVector(normal, skinOffset);
@@ -4547,13 +4974,13 @@ export function createMouseModel(THREE, annolidShaders, random) {
   // Shared assets survive subject disposal and can be used by later spawns.
   // ═══════════════════════════════════════════════════════════════
   const sharedResources = new Set([
-    bodyGeo, headGeo, neckGeo, cervicalCoreGeo, thighGeo,
+    bodyGeo, headGeo, neckGeo, cervicalCoreGeo, thighGeo, rhinariumGeo, facialDownGeo, noseFringeGeo,
     earGeo, earGeoR, earInnerGeo, earInnerGeoR, earRimGeo, earRimGeoR,
     unitSphere10, unitSphere12, unitSphere16,
     fleshMatBase, clawMat, eyeMat, corneaMat, padNormalMap,
     coatNormalMap, coatRoughnessMap,
     tailAlbedoMap, tailRoughnessMap, tailNormalMap,
-    eyeIrisMap, albinoEyeIrisMap, earNormalMap, earRoughnessMap, earAlbedoMap, noseAlbedoMap, noseNormalMap,
+    eyeIrisMap, albinoEyeIrisMap, lidRoughnessMap, lidDownMap, earNormalMap, earRoughnessMap, earAlbedoMap, noseAlbedoMap, noseNormalMap,
     noseRoughnessMap, labFloorAlbedoMap, labFloorRoughnessMap, labFloorNormalMap,
     pawSkinMaps.digitNormal, pawSkinMaps.dorsalAlbedo, pawSkinMaps.dorsalNormal,
     urineSpotTexture, shadowSmudgeTexture,
@@ -4631,6 +5058,9 @@ export function createMouseModel(THREE, annolidShaders, random) {
     neckGeo,
     cervicalCoreGeo,
     rebuildSharedAnatomyGeometries,
+    createFacialDown,
+    createEye,
+    createRhinarium,
     createMouth,
     createForelimbChain,
     createHindlimbChain,

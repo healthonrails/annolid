@@ -242,6 +242,8 @@ def test_live_pause_cameras_and_subject_resource_lifecycle(scene_page):
     [
         "anatomy_qa=torso-side",
         "anatomy_qa=head-three-quarter",
+        "anatomy_qa=eye-side&anatomy_subject=white&fps=30&seed=20260713",
+        "anatomy_qa=nose-front&subjects=1",
         "anatomy_qa=mouth-front",
         "anatomy_qa=ears-front&anatomy_subject=white",
         "rearing_qa=unsupported",
@@ -258,6 +260,13 @@ def test_anatomy_and_behavior_poses_render(scene_page, query):
     assert float(telemetry["pixelLuminanceRange"]) > 20
     assert telemetry["subjectOverlap"] == "false"
     assert telemetry["tailOverlap"] == "false"
+    if "anatomy_qa=eye-side" in query:
+        # Keep the eye in the macro view through the first seeded blink.
+        initial = page.evaluate("window.annolidTwoMice.getObservation(2)")
+        page.evaluate("window.annolidPoseDataset.setFrame(99)")
+        final = page.evaluate("window.annolidTwoMice.getObservation(2)")
+        assert final["position"] == pytest.approx(initial["position"], abs=1e-5)
+        assert final["heading"] == pytest.approx(initial["heading"], abs=1e-5)
     if "grooming_qa" in query:
         assert telemetry["groomingActive"] == "true"
     if query == "grooming_qa=transition":

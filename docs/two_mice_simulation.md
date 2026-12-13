@@ -16,6 +16,11 @@ Heart rate and respiration in the HUD are illustrative estimates.
 
 ## Anatomy and movement
 
+- The eyelids slide over the cornea, close briefly, then reopen more slowly.
+  During a face wash, each eye narrows as the paw on that side approaches.
+- The nostril rims widen during a sniff while the central groove stays in place.
+  Short hairs follow the nasal bridge. The front whiskers reach ahead of the
+  nose and the longer whiskers sweep back across the cheeks.
 - During grooming, the lower incisors, lip, and chin move together on a jaw
   hinge. The upper incisors stay fixed as the lips part and the tongue extends.
 - The elbows, wrists, and knees fold early in a step. The toes curl as the paw
@@ -29,6 +34,13 @@ To step through a face wash, open
 Call `window.annolidPoseDataset.setFrame(i)` in the browser console with
 increasing frame numbers starting at 0. Sampling at 30 fps makes the brief
 tongue and paw movements easier to see.
+
+For a close-up of the eyelids or nostrils, open
+`two_mice.html?dataset=1&seed=20260713&fps=30&anatomy_qa=eye-side`
+or replace `eye-side` with `nose-front`. Step through frames as above.
+The nose view keeps the head still so you can see the nostrils move.
+Append `&anatomy_subject=white` or `&anatomy_subject=black` to compare
+the eyelid margins and the transition from skin to fur on each coat.
 
 ### Fur, bedding and rendering cost
 

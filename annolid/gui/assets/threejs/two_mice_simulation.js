@@ -235,6 +235,12 @@ export function stepTailCarry(carry, speedFraction, dt) {
   return carry + (target - carry) * -Math.expm1(-rate * Math.max(0, dt));
 }
 
+// The downstroke is faster than reopening. Include a complete seal even
+// at the fixed 30 Hz simulation step (the second sample is at phase 0.433).
+export function blinkClosure(phase) {
+  return smoothstepScalar(0, 0.37, phase) * (1 - smoothstepScalar(0.47, 1, phase));
+}
+
 function lerpScalar(a, b, t) {
   return a + (b - a) * t;
 }

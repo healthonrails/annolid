@@ -558,7 +558,7 @@ function buildGaussianSplatFragmentShader({
       ${usePelage ? /* glsl */ `
       // Fade fine strand contrast once the tuft spans only a few pixels.
       // Evaluate derivatives before any coverage discard.
-      float resolved = 1.0 - smoothstep(0.12, 0.45, fwidth(vSplatCoord.y));
+      float resolved = 1.0 - smoothstep(0.065, 0.24, fwidth(vSplatCoord.y));
       ` : ''}
       float r2 = dot(vSplatCoord, vSplatCoord);
       if (r2 > ${sigmaSqStr}) discard;
@@ -683,8 +683,14 @@ function buildGaussianSplatFragmentShader({
         // Approximate the diffuse studio bounce received by the solid coat.
         lighting += paleMask * (uHemiSky * uHemiIntensity * 0.48
           + uAmbientColor * uAmbientIntensity * 0.55);
-        float fiberPhase = vSplatCoord.y * (9.0 + vMeta.z * 5.0) + vMeta.z * 6.2831853;
-        strandAlbedo *= 1.0 + resolved * (0.07 + vMeta.w * 0.11) * sin(fiberPhase);
+        // Sample irregular, slightly splayed strands across the tuft. A
+        // repeating sine across each ellipse reads as bands in close-ups.
+        float crossHair = vSplatCoord.y * (7.0 + 4.0 * vMeta.z - tipFrac)
+          + (vMeta.z - 0.5) * vSplatCoord.x * vSplatCoord.x;
+        float strand = fract((floor(crossHair) + vMeta.z) * 0.618034);
+        strand = fract(strand * (strand + 7.13));
+        float edge = smoothstep(0.26, 0.50, abs(fract(crossHair) - 0.5));
+        float fiberTone = resolved * ((strand - 0.5) * 0.52 - 0.18 * (edge - 0.24));
 
         // Marschner-inspired R (cuticle) + TRT (cortex) anisotropic fur sheen
         vec3 halfKey = normalize(viewD + keyD);
@@ -731,6 +737,7 @@ function buildGaussianSplatFragmentShader({
           + cuticleCol * (specR * uKeyIntensity + specRim * uRimIntensity)
           + strandAlbedo * specTRT * uKeyIntensity
           + velvetHalo * (0.65 + 0.35 * uRimIntensity);
+        finalLinear *= 1.0 + fiberTone;
 
         // Ground-proximity contact AO matching skin meshes
         float groundDist = max(0.0, vWorldPos.y - uAOGroundY);

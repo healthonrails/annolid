@@ -1646,3 +1646,138 @@ def test_face_wash_palms_turn_inward_and_follow_the_muzzle():
         include_simulation=False,
     )
     assert result == [True, True]
+
+
+def test_blink_closes_over_stationary_eyes_and_reopens_at_30hz():
+    result = run_javascript(
+        """
+        import { THREE } from './annolid/gui/assets/threejs/annolid_threejs_runtime.js';
+        import { createMouseModel } from './annolid/gui/assets/threejs/two_mice_model.js';
+        import { createSeededRandom, blinkClosure } from './annolid/gui/assets/threejs/two_mice_simulation.js';
+        """
+        + _CANVAS_DOCUMENT_STUB_JS
+        + """
+        const model = createMouseModel(THREE, null, createSeededRandom(16));
+        const left = model.createEye(1, 0, {}, '#201515', '#876060');
+        const right = model.createEye(-1, 0, {}, '#201515', '#876060');
+        const point = (lid,i) => new THREE.Vector3().fromBufferAttribute(lid.geometry.attributes.position, i);
+        const cols = left.upperLid.geometry.parameters.widthSegments;
+        const gap = set => point(set.upperLid, cols/2).y - point(set.lowerLid, cols/2).y;
+        const initial = gap(left), fixed = left.cornea.scale.clone();
+        const samples = Array.from({length: 6}, (_,i) => blinkClosure(i * 6.5 / 30));
+        let worstSeam = 0, minRadius = Infinity;
+        for (const c of samples) {
+          left.setClosure(c);
+          for (let i=0; i<=cols; i++) {
+            const upper = point(left.upperLid, i);
+            const lower = point(left.lowerLid, i);
+            if (c===1) worstSeam = Math.max(worstSeam, upper.distanceTo(lower));
+            for (const p of [upper,lower]) {
+              minRadius = Math.min(minRadius, p.divide(fixed).length() / left.cornea.geometry.parameters.radius);
+            }
+          }
+          if (!left.cornea.scale.equals(fixed) || gap(right)!==initial) throw Error("coupled lids or compressed eye");
+        }
+        console.log(JSON.stringify({samples, initial, worstSeam, minRadius, reopened:gap(left)}));
+        """,
+        include_simulation=False,
+    )
+    assert result["samples"][0] == result["samples"][-1] == 0
+    assert result["samples"][2] == 1
+    assert result["worstSeam"] < 1e-6
+    assert result["minRadius"] >= 1
+    assert result["reopened"] == result["initial"] > 0
+
+
+def test_sniff_moves_both_nostril_rims_without_stretching_the_nose():
+    result = run_javascript(
+        """
+        import { THREE } from './annolid/gui/assets/threejs/annolid_threejs_runtime.js';
+        import { createMouseModel } from './annolid/gui/assets/threejs/two_mice_model.js';
+        import { createSeededRandom } from './annolid/gui/assets/threejs/two_mice_simulation.js';
+        """
+        + _CANVAS_DOCUMENT_STUB_JS
+        + """
+        const model = createMouseModel(THREE, null, createSeededRandom(17));
+        const nose = model.createRhinarium(model.fleshMatBase.clone());
+        const geo = nose.geometry;
+        const flare = geo.morphAttributes.position[0], base = geo.attributes.position;
+        let left=0, right=0, drift=0;
+        for (let i=0;i<base.count;i++) {
+          const p = new THREE.Vector3().fromBufferAttribute(base,i);
+          const step = new THREE.Vector3().fromBufferAttribute(flare,i).sub(p);
+          if (p.z<=0 || Math.abs(p.x)<0.01) drift=Math.max(drift,step.length());
+          if (p.x<0) left=Math.max(left,-step.x);
+          else right=Math.max(right,step.x);
+        }
+        const furred = model.createRhinarium(model.fleshMatBase.clone(), '#151416');
+        const hasFringe = pad => Boolean(pad.getObjectByName('nasal-bridge-down'));
+        const centers = [model.getHeadFeatureAnchors().nose.position.x];
+        for (const length of [0.8, 2]) {
+          model.PROP.snoutLength = length;
+          model.rebuildSharedAnatomyGeometries();
+          centers.push(model.getHeadFeatureAnchors().nose.position.x);
+        }
+        console.log(JSON.stringify({
+          left, right, centers, drift, normalCount: geo.morphAttributes.normal[0].count,
+          count: base.count, fringes: [hasFringe(nose), hasFringe(furred)],
+        }));
+        """,
+        include_simulation=False,
+    )
+    assert result["normalCount"] == result["count"]
+    assert max(map(abs, result["centers"])) < 1e-6
+    assert result["fringes"] == [False, True]
+    assert result["left"] == pytest.approx(result["right"], abs=1e-6)
+    assert result["left"] > 0.002
+    assert result["drift"] < 1e-6
+
+
+def test_whisker_fans_sweep_from_attached_roots_ahead_of_nose_and_past_cheeks():
+    fans = run_javascript(
+        """
+        import { THREE } from './annolid/gui/assets/threejs/annolid_threejs_runtime.js';
+        import { createMouseModel } from './annolid/gui/assets/threejs/two_mice_model.js';
+        import { createSeededRandom } from './annolid/gui/assets/threejs/two_mice_simulation.js';
+        """
+        + _CANVAS_DOCUMENT_STUB_JS
+        + """
+        const model = createMouseModel(THREE, null, createSeededRandom(18));
+        const {padL, padR, nose, eyeL} = model.getHeadFeatureAnchors();
+        const skull = new THREE.Mesh(model.headGeo, new THREE.MeshBasicMaterial({side: THREE.BackSide}));
+        const fans = [padL, padR].map(pad => {
+          const fan = model.createAnatomicalWhiskers('#eee', pad === padL);
+          const {position, uv} = fan.children[0].geometry.attributes;
+          const sign = pad === padL ? 1 : -1;
+          const pivot = pad.position.clone().addScaledVector(pad.normal, -0.012);
+          const outward = new THREE.Vector3(sign, 0, 0);
+          const up = new THREE.Vector3(0, 1, 0);
+          const tips = [];
+          let detached = 0;
+          for (let i = 0; i < position.count; i++) {
+            if (uv.getY(i) !== 0) continue;
+            const point = new THREE.Vector3().fromBufferAttribute(position, i);
+            if (uv.getX(i) === 1) tips.push(point.add(pivot));
+            if (uv.getX(i) === 0) {
+              for (const yaw of [-0.28, 0, 0.26]) {
+                const root = point.clone().applyAxisAngle(up, sign * yaw).add(pivot);
+                if (!new THREE.Raycaster(root, outward).intersectObject(skull).length) detached++;
+              }
+            }
+          }
+          return {
+            detached,
+            forward: tips.filter(t => t.z > nose.position.z + 0.05).length,
+            back: tips.filter(t => t.z < eyeL.position.z).length,
+            upper: tips.some(t => t.y > eyeL.position.y),
+            lower: tips.some(t => t.y < -eyeL.position.y),
+          };
+        });
+        console.log(JSON.stringify(fans));
+        """,
+        include_simulation=False,
+    )
+    for fan in fans:
+        assert fan["detached"] == 0
+        assert fan["forward"] >= 3 and fan["back"] >= 3
+        assert fan["upper"] and fan["lower"]
