@@ -1503,9 +1503,17 @@ _GOVERNANCE_CHECKS = (
 
 def _extract_balanced_command(tex: str, cmd: str) -> str:
     """Extract the brace-balanced argument of a LaTeX macro like ``\\title{...}``."""
+    span = _find_balanced_command_span(tex, cmd)
+    if span is None:
+        return ""
+    return tex[span[0] : span[1]].strip()
+
+
+def _find_balanced_command_span(tex: str, cmd: str) -> Optional[Tuple[int, int]]:
+    """Return ``(arg_start, arg_end)`` inside braces for ``\\cmd{...}``, or None."""
     m = re.search(rf"\\{re.escape(cmd)}\*?\s*\{{", tex)
     if not m:
-        return ""
+        return None
     i = m.end()
     depth = 1
     n = len(tex)
@@ -1519,7 +1527,503 @@ def _extract_balanced_command(tex: str, cmd: str) -> str:
         elif ch == "}":
             depth -= 1
         i += 1
-    return tex[m.end() : i - 1].strip() if depth == 0 else ""
+    return (m.end(), i - 1) if depth == 0 else None
+
+
+def _replace_balanced_command(
+    tex: str, cmd: str, replacement_arg: str
+) -> Tuple[str, bool]:
+    """Replace the brace-balanced argument of the first ``\\cmd{...}`` occurrence."""
+    span = _find_balanced_command_span(tex, cmd)
+    if span is None:
+        return tex, False
+    return tex[: span[0]] + replacement_arg + tex[span[1] :], True
+
+
+def _clean_latex_title(raw_title: str) -> str:
+    """Normalize a LaTeX ``\\title`` argument into plain single-line text."""
+    clean_title = re.sub(r"\\vspace\{[^}]*\}", " ", raw_title)
+    clean_title = clean_title.replace("\\\\", " ")
+    for _ in range(3):
+        clean_title = re.sub(
+            r"\\(?:textbf|emph|textit|texttt|Large|large|LARGE)\{([^{}]*)\}",
+            r" \1 ",
+            clean_title,
+        )
+    clean_title = re.sub(r"\\[a-zA-Z]+\*?", " ", clean_title)
+    clean_title = re.sub(r"[{}$~]", " ", clean_title)
+    return re.sub(r"\s+", " ", clean_title).strip()
+
+
+def _default_short_title(title: str, max_chars: int = 64) -> str:
+    """Derive a concise <=64-char running header from a full paper title."""
+    clean = re.sub(r"\s+", " ", title).strip()
+    if len(clean) <= max_chars:
+        return clean
+    if ":" in clean:
+        lead, sub = [p.strip() for p in clean.split(":", 1)]
+        for sep in (" for ", " via ", " with ", " using ", " in ", " on "):
+            if sep in sub:
+                cand = f"{lead}: {sub.split(sep, 1)[0].strip()}"
+                if len(cand) <= max_chars:
+                    return cand
+        if len(lead) <= max_chars:
+            return lead
+    words = clean.split()
+    out: List[str] = []
+    for w in words:
+        cand = " ".join(out + [w])
+        if len(cand) > max_chars:
+            break
+        out.append(w)
+    return " ".join(out) or clean[:max_chars].rstrip()
+
+
+def _replace_hyperref_field(tex: str, field: str, value: str) -> Tuple[str, bool]:
+    """Replace ``field={...}`` inside ``\\hypersetup`` or ``\\usepackage[...]{hyperref}``."""
+    pat = re.compile(rf"(\b{re.escape(field)}\s*=\s*\{{)[^{{}}]*(\}})")
+    new_tex, count = pat.subn(
+        lambda m: f"{m.group(1)}{value}{m.group(2)}", tex, count=1
+    )
+    return new_tex, count > 0
+
+
+def check_title_parity(
+    paper_dir: Path,
+    *,
+    max_short_title_chars: int = 64,
+) -> Dict[str, Any]:
+    """Verify title parity across journal .tex, arXiv main.tex, submission checklist, and .md."""
+    paper_dir = paper_dir.resolve()
+    layout = _discover_paper_layout(paper_dir)
+    surfaces: Dict[str, str] = {}
+    short_titles: Dict[str, str] = {}
+
+    journal_tex = layout["journal_tex"]
+    if journal_tex and journal_tex.is_file():
+        j_txt = journal_tex.read_text(encoding="utf-8")
+        j_title = _clean_latex_title(_extract_balanced_command(j_txt, "title"))
+        if j_title:
+            surfaces["journal_title"] = j_title
+        j_pdf = (_extract_hyperref_meta(j_txt).get("pdftitle") or "").strip()
+        if j_pdf:
+            surfaces["journal_pdftitle"] = j_pdf
+        m_hdr = re.search(r"\\fancyhead\[[^\]]*\]\{", j_txt)
+        if m_hdr:
+            # Extract balanced content of \fancyhead[C]{...}
+            i = m_hdr.end()
+            depth = 1
+            while i < len(j_txt) and depth > 0:
+                if j_txt[i] == "\\" and i + 1 < len(j_txt):
+                    i += 2
+                    continue
+                if j_txt[i] == "{":
+                    depth += 1
+                elif j_txt[i] == "}":
+                    depth -= 1
+                i += 1
+            if depth == 0:
+                hdr_raw = j_txt[m_hdr.end() : i - 1]
+                hdr_clean = re.sub(r"\\color\{[^}]*\}", " ", hdr_raw)
+                hdr_clean = _clean_latex_title(hdr_clean)
+                if hdr_clean:
+                    short_titles["journal_header"] = hdr_clean
+        comp_md = journal_tex.with_suffix(".md")
+        if comp_md.is_file():
+            for ln in comp_md.read_text(
+                encoding="utf-8", errors="replace"
+            ).splitlines():
+                if ln.startswith("# "):
+                    surfaces["companion_md_h1"] = ln[2:].strip()
+                    break
+
+    arxiv_tex = layout["arxiv_tex"]
+    if arxiv_tex and arxiv_tex.is_file():
+        a_txt = arxiv_tex.read_text(encoding="utf-8")
+        a_title = _clean_latex_title(_extract_balanced_command(a_txt, "title"))
+        if a_title:
+            surfaces["arxiv_title"] = a_title
+        a_pdf = (_extract_hyperref_meta(a_txt).get("pdftitle") or "").strip()
+        if a_pdf:
+            surfaces["arxiv_pdftitle"] = a_pdf
+        a_short = _clean_latex_title(_extract_balanced_command(a_txt, "shorttitle"))
+        if a_short:
+            short_titles["arxiv_shorttitle"] = a_short
+        checklist_md = arxiv_tex.parent / "ARXIV_SUBMISSION.md"
+        if checklist_md.is_file():
+            c_txt = checklist_md.read_text(encoding="utf-8", errors="replace")
+            for ln in c_txt.splitlines():
+                if ln.startswith("# arXiv Submission Checklist:"):
+                    surfaces["arxiv_checklist_h1"] = ln.split(":", 1)[1].strip()
+                m_t = re.match(r"^-\s+\*\*Title:\*\*\s+`([^`]+)`", ln.strip())
+                if m_t:
+                    surfaces["arxiv_checklist_title"] = m_t.group(1).strip()
+
+    canonical = (
+        surfaces.get("journal_title")
+        or surfaces.get("arxiv_title")
+        or next(iter(surfaces.values()), "")
+    )
+    mismatches: List[str] = []
+    if not canonical:
+        mismatches.append("No manuscript title found across paper directory surfaces.")
+    else:
+        for key, val in surfaces.items():
+            if val != canonical:
+                mismatches.append(f"Title mismatch in {key}: {val!r} != {canonical!r}")
+    for key, val in short_titles.items():
+        if len(val) > max_short_title_chars:
+            mismatches.append(
+                f"Running header {key} ({len(val)} chars) exceeds {max_short_title_chars} chars."
+            )
+    if (
+        "journal_header" in short_titles
+        and "arxiv_shorttitle" in short_titles
+        and short_titles["journal_header"] != short_titles["arxiv_shorttitle"]
+    ):
+        mismatches.append(
+            f"Running header mismatch: journal={short_titles['journal_header']!r} "
+            f"!= arxiv={short_titles['arxiv_shorttitle']!r}"
+        )
+
+    return {
+        "passed": len(mismatches) == 0,
+        "paper_dir": str(paper_dir),
+        "canonical_title": canonical,
+        "surfaces": surfaces,
+        "short_titles": short_titles,
+        "mismatches": mismatches,
+    }
+
+
+def set_paper_title(
+    paper_dir: Path,
+    title: str,
+    *,
+    short_title: Optional[str] = None,
+    journal_line_break_before: Optional[str] = None,
+    strict_title: bool = True,
+) -> Dict[str, Any]:
+    """Atomically update a manuscript's title across journal, arXiv, checklist, and Markdown."""
+    paper_dir = paper_dir.resolve()
+    clean_title = re.sub(r"\s+", " ", title).strip()
+    if not clean_title:
+        raise ValueError("Title cannot be empty.")
+    resolved_short = (
+        re.sub(r"\s+", " ", short_title).strip()
+        if short_title
+        else _default_short_title(clean_title)
+    )
+    if len(resolved_short) > 64:
+        raise ValueError(
+            f"short_title ({len(resolved_short)} chars) exceeds 64-char running-header limit."
+        )
+
+    layout = _discover_paper_layout(paper_dir)
+    updated_files: List[str] = []
+
+    journal_tex = layout["journal_tex"]
+    if journal_tex and journal_tex.is_file():
+        j_txt = journal_tex.read_text(encoding="utf-8")
+        j_body_title = clean_title
+        if (
+            journal_line_break_before
+            and f" {journal_line_break_before}" in j_body_title
+        ):
+            j_body_title = j_body_title.replace(
+                f" {journal_line_break_before}",
+                f"\\\\{journal_line_break_before}",
+                1,
+            )
+        old_raw = _extract_balanced_command(j_txt, "title")
+        if "\\textbf{" in old_raw:
+            m_pre = re.match(r"^(.*\\textbf\{)", old_raw, flags=re.S)
+            m_suf = re.search(r"(\}(?:\\vspace\{[^}]*\})?)\s*$", old_raw, flags=re.S)
+            if m_pre and m_suf:
+                new_title_arg = f"{m_pre.group(1)}{j_body_title}{m_suf.group(1)}"
+            else:
+                new_title_arg = j_body_title
+        else:
+            new_title_arg = j_body_title
+        j_txt, _ = _replace_balanced_command(j_txt, "title", new_title_arg)
+        j_txt, _ = _replace_hyperref_field(j_txt, "pdftitle", clean_title)
+        j_txt = re.sub(
+            r"(\\fancyhead\[C\]\{\\small\\color\{[^}]+\})[^{}]*(\})",
+            lambda m: f"{m.group(1)}{resolved_short}{m.group(2)}",
+            j_txt,
+            count=1,
+        )
+        _atomic_write_text(journal_tex, j_txt)
+        updated_files.append(str(journal_tex))
+
+        comp_md = journal_tex.with_suffix(".md")
+        if comp_md.is_file():
+            md_txt = comp_md.read_text(encoding="utf-8")
+            new_md, cnt = re.subn(
+                r"^# .+$", f"# {clean_title}", md_txt, count=1, flags=re.M
+            )
+            if cnt:
+                _atomic_write_text(comp_md, new_md)
+                updated_files.append(str(comp_md))
+
+    arxiv_tex = layout["arxiv_tex"]
+    if arxiv_tex and arxiv_tex.is_file():
+        a_txt = arxiv_tex.read_text(encoding="utf-8")
+        a_txt, _ = _replace_balanced_command(a_txt, "title", clean_title)
+        a_txt, _ = _replace_balanced_command(a_txt, "shorttitle", resolved_short)
+        a_txt, _ = _replace_hyperref_field(a_txt, "pdftitle", clean_title)
+        _atomic_write_text(arxiv_tex, a_txt)
+        updated_files.append(str(arxiv_tex))
+
+        checklist_md = arxiv_tex.parent / "ARXIV_SUBMISSION.md"
+        if checklist_md.is_file():
+            c_txt = checklist_md.read_text(encoding="utf-8")
+            c_txt = re.sub(
+                r"^# arXiv Submission Checklist:.*$",
+                f"# arXiv Submission Checklist: {clean_title}",
+                c_txt,
+                count=1,
+                flags=re.M,
+            )
+            c_txt = re.sub(
+                r"^(-\s+\*\*Title:\*\*\s+)`[^`]+`",
+                lambda m: f"{m.group(1)}`{clean_title}`",
+                c_txt,
+                count=1,
+                flags=re.M,
+            )
+            _atomic_write_text(checklist_md, c_txt)
+            updated_files.append(str(checklist_md))
+
+    parity = check_title_parity(paper_dir)
+    primary = journal_tex or arxiv_tex
+    style_rep = (
+        audit_title_and_style(primary, strict_title=strict_title)
+        if primary and primary.is_file()
+        else {"passed": True, "errors": [], "warnings": []}
+    )
+    return {
+        "passed": parity["passed"] and style_rep["passed"],
+        "title": clean_title,
+        "short_title": resolved_short,
+        "updated_files": updated_files,
+        "parity": parity,
+        "style": style_rep,
+    }
+
+
+_TELEGRAPHIC_PROSE_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\buncond\.", re.I), "telegraphic 'uncond.' (write 'unconditional')"),
+    (re.compile(r"\bTemp\.(?:\s|\\)"), "telegraphic 'Temp.' (write 'temporal')"),
+    (re.compile(r"\b0-Lbl\b"), "telegraphic '0-Lbl' (write 'zero-label')"),
+    (re.compile(r"(?<!\w)w/\s"), "telegraphic 'w/' (write 'with')"),
+    (
+        re.compile(r"\bapprox\.(?:\s|\\)", re.I),
+        "telegraphic 'approx.' (write 'approximately')",
+    ),
+    (re.compile(r"\bunlab\.", re.I), "telegraphic 'unlab.' (write 'unlabeled')"),
+)
+
+
+def _strip_floats_and_non_narrative(body: str) -> str:
+    """Remove tables, figures, algorithms, equations, and metadata blocks while preserving exact line numbers."""
+    s = body
+    for env in (
+        "table",
+        "table*",
+        "figure",
+        "figure*",
+        "algorithm",
+        "algorithm*",
+        "tabular",
+        "tabular*",
+        "tabularx",
+        "abstract",
+    ):
+        esc = re.escape(env)
+        s = re.sub(
+            rf"\\begin\{{{esc}\}}.*?\\end\{{{esc}\}}",
+            _blank_preserving_newlines,
+            s,
+            flags=re.S,
+        )
+    s = re.sub(
+        r"\\(?:section|subsection|subsubsection|paragraph)\*?(?:\[[^\]]*\])?\{[^}]*\}",
+        lambda m: "\x00PARA\x00" + ("\n" * m.group(0).count("\n")),
+        s,
+    )
+    s = re.sub(r"\\item(?:\[[^\]]*\])?", "\x00PARA\x00", s)
+    s = re.sub(
+        r"\\(?:begin|end)\{(?:enumerate|itemize|description)\}(?:\[[^\]]*\])?",
+        lambda m: "\x00PARA\x00" + ("\n" * m.group(0).count("\n")),
+        s,
+    )
+    s = re.sub(
+        r"\\bibliography\{[^}]*\}|\\bibliographystyle\{[^}]*\}",
+        _blank_preserving_newlines,
+        s,
+    )
+    return _strip_non_prose_for_tone(s)
+
+
+def audit_readability(
+    tex_path: Path,
+    *,
+    max_paragraph_words: int = 240,
+    max_sentence_words: int = 75,
+    max_semicolons_per_sentence: int = 3,
+    strict: bool = False,
+) -> Dict[str, Any]:
+    """Audit narrative readability: wall-of-text paragraphs, marathon sentences, and telegraphic shorthand."""
+    tex_path = tex_path.resolve()
+    if not tex_path.is_file():
+        raise FileNotFoundError(f"TeX file not found: {tex_path}")
+    raw = tex_path.read_text(encoding="utf-8")
+    body, body_offset = _extract_body_with_line_offset(raw)
+    clean_body = _strip_latex_comments(body)
+    prose = _strip_floats_and_non_narrative(clean_body)
+
+    # Split into paragraphs preserving exact 1-based line numbers
+    paragraphs: List[Tuple[int, str]] = []
+    buf: List[str] = []
+    start_line = body_offset
+    for rel_idx, line in enumerate(prose.splitlines()):
+        cur_line = body_offset + rel_idx
+        if "\x00PARA\x00" in line:
+            parts = line.split("\x00PARA\x00")
+            head = parts[0].strip()
+            if head:
+                if not buf:
+                    start_line = cur_line
+                buf.append(head)
+            if buf:
+                paragraphs.append((start_line, " ".join(buf)))
+                buf = []
+            for seg in parts[1:-1]:
+                seg_s = seg.strip()
+                if seg_s:
+                    paragraphs.append((cur_line, seg_s))
+            tail = parts[-1].strip()
+            if tail:
+                start_line = cur_line
+                buf.append(tail)
+            continue
+        stripped = line.strip()
+        if not stripped:
+            if buf:
+                paragraphs.append((start_line, " ".join(buf)))
+                buf = []
+        else:
+            if not buf:
+                start_line = cur_line
+            buf.append(stripped)
+    if buf:
+        paragraphs.append((start_line, " ".join(buf)))
+
+    para_lengths: List[int] = []
+    long_paragraphs: List[Dict[str, Any]] = []
+    sent_lengths: List[int] = []
+    long_sentences: List[Dict[str, Any]] = []
+    semicolon_sentences: List[Dict[str, Any]] = []
+    telegraphic_hits: List[Dict[str, Any]] = []
+
+    abbrev_guard = re.compile(
+        r"\b(e\.g|i\.e|et al|vs|Fig|Figs|Eq|Eqs|Tab|Sec|No|Dr|Prof|Ref)\."
+    )
+    for ln, para in paragraphs:
+        clean_p = re.sub(r"[{}`~]", " ", para)
+        clean_p = re.sub(r"\s+", " ", clean_p).strip()
+        words = [w for w in clean_p.split() if re.search(r"[A-Za-z0-9]", w)]
+        if len(words) < 8:
+            continue
+        para_lengths.append(len(words))
+        if len(words) > max_paragraph_words:
+            long_paragraphs.append(
+                {"line": ln, "words": len(words), "excerpt": clean_p[:110]}
+            )
+
+        for pat, desc in _TELEGRAPHIC_PROSE_PATTERNS:
+            for m in pat.finditer(clean_p):
+                telegraphic_hits.append(
+                    {
+                        "line": ln,
+                        "token": m.group(0).strip(),
+                        "reason": desc,
+                        "excerpt": clean_p[max(0, m.start() - 25) : m.end() + 25],
+                    }
+                )
+
+        # Sentence segmentation with common scholarly abbreviation protection
+        protected = abbrev_guard.sub(r"\1<DOT>", clean_p)
+        protected = re.sub(r"(\d)\.(\d)", r"\1<DOT>\2", protected)
+        for raw_sent in re.split(r"(?<=[.!?])\s+(?=[A-Z0-9(])", protected):
+            sent = raw_sent.replace("<DOT>", ".").strip()
+            s_words = [w for w in sent.split() if re.search(r"[A-Za-z0-9]", w)]
+            if len(s_words) < 4:
+                continue
+            sent_lengths.append(len(s_words))
+            if len(s_words) > max_sentence_words:
+                long_sentences.append(
+                    {"line": ln, "words": len(s_words), "excerpt": sent[:110]}
+                )
+            semi_cnt = sent.count(";")
+            if semi_cnt > max_semicolons_per_sentence:
+                semicolon_sentences.append(
+                    {"line": ln, "semicolons": semi_cnt, "excerpt": sent[:110]}
+                )
+
+    def _median(vals: List[int]) -> float:
+        if not vals:
+            return 0.0
+        s_vals = sorted(vals)
+        mid = len(s_vals) // 2
+        if len(s_vals) % 2:
+            return float(s_vals[mid])
+        return round((s_vals[mid - 1] + s_vals[mid]) / 2.0, 1)
+
+    errors: List[str] = []
+    warnings: List[str] = []
+    bucket = errors if strict else warnings
+
+    if long_paragraphs:
+        bucket.append(
+            f"Found {len(long_paragraphs)} wall-of-text paragraph(s) > {max_paragraph_words} words "
+            f"(lines {[x['line'] for x in long_paragraphs[:8]]})."
+        )
+    if long_sentences:
+        bucket.append(
+            f"Found {len(long_sentences)} marathon sentence(s) > {max_sentence_words} words "
+            f"(lines {[x['line'] for x in long_sentences[:8]]})."
+        )
+    if semicolon_sentences:
+        bucket.append(
+            f"Found {len(semicolon_sentences)} sentence(s) with > {max_semicolons_per_sentence} semicolons "
+            f"(lines {[x['line'] for x in semicolon_sentences[:8]]})."
+        )
+    if telegraphic_hits:
+        bucket.append(
+            f"Found {len(telegraphic_hits)} telegraphic shorthand token(s) in prose: "
+            f"{[(x['line'], x['token']) for x in telegraphic_hits[:8]]}."
+        )
+
+    return {
+        "passed": len(errors) == 0,
+        "tex_file": str(tex_path),
+        "paragraph_count": len(para_lengths),
+        "median_paragraph_words": _median(para_lengths),
+        "max_paragraph_words": max(para_lengths) if para_lengths else 0,
+        "sentence_count": len(sent_lengths),
+        "median_sentence_words": _median(sent_lengths),
+        "max_sentence_words": max(sent_lengths) if sent_lengths else 0,
+        "long_paragraphs": long_paragraphs,
+        "long_sentences": long_sentences,
+        "semicolon_sentences": semicolon_sentences,
+        "telegraphic_hits": telegraphic_hits,
+        "error_count": len(errors),
+        "warning_count": len(warnings),
+        "errors": errors,
+        "warnings": warnings,
+    }
 
 
 def audit_title_and_style(
@@ -1543,17 +2047,7 @@ def audit_title_and_style(
     raw_title = _extract_balanced_command(tex, "title")
     if not raw_title:
         raw_title = _extract_hyperref_meta(tex).get("pdftitle") or ""
-    clean_title = re.sub(r"\\vspace\{[^}]*\}", " ", raw_title)
-    clean_title = clean_title.replace("\\\\", " ")
-    for _ in range(3):
-        clean_title = re.sub(
-            r"\\(?:textbf|emph|textit|texttt|Large|large|LARGE)\{([^{}]*)\}",
-            r" \1 ",
-            clean_title,
-        )
-    clean_title = re.sub(r"\\[a-zA-Z]+\*?", " ", clean_title)
-    clean_title = re.sub(r"[{}$~]", " ", clean_title)
-    clean_title = re.sub(r"\s+", " ", clean_title).strip()
+    clean_title = _clean_latex_title(raw_title)
     title_words = [w for w in re.split(r"\s+", clean_title) if w]
     title_word_count = len(title_words)
     title_char_count = len(clean_title)
@@ -2428,6 +2922,33 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_rev.add_argument("--history", type=Path, default=None)
     p_rev.add_argument("--output", type=str, default=None)
 
+    p_st = sub.add_parser(
+        "set-title",
+        help="Atomically update a manuscript title across journal .tex, arXiv main.tex, checklist, and companion .md.",
+    )
+    p_st.add_argument("paper_dir", type=Path)
+    p_st.add_argument("--title", required=True)
+    p_st.add_argument("--short-title", default=None)
+    p_st.add_argument(
+        "--journal-break-before",
+        default=None,
+        help="Optional phrase before which to insert a LaTeX line break (\\\\) in the 2-column journal title.",
+    )
+    p_st.add_argument("--no-strict-title", action="store_true")
+    p_st.add_argument("--output", type=str, default=None)
+
+    p_read = sub.add_parser(
+        "audit-readability",
+        help="Audit narrative prose readability (wall-of-text paragraphs, marathon sentences, semicolon piles, telegraphic shorthand) and optional cross-file title parity.",
+    )
+    p_read.add_argument("tex_path", type=Path)
+    p_read.add_argument("--max-paragraph-words", type=int, default=240)
+    p_read.add_argument("--max-sentence-words", type=int, default=75)
+    p_read.add_argument("--max-semicolons", type=int, default=3)
+    p_read.add_argument("--strict", action="store_true")
+    p_read.add_argument("--check-title-parity", action="store_true")
+    p_read.add_argument("--output", type=str, default=None)
+
     args = parser.parse_args(argv)
     try:
         if args.command == "audit":
@@ -2679,6 +3200,59 @@ def main(argv: Optional[List[str]] = None) -> int:
                 f"({rnd['expert_count']} experts, P0={rnd['p0_open']}, decision={rnd['decision']})"
             )
             return 0 if prog["passed"] else 1
+
+        if args.command == "set-title":
+            res = set_paper_title(
+                args.paper_dir,
+                args.title,
+                short_title=args.short_title,
+                journal_line_break_before=args.journal_break_before,
+                strict_title=not args.no_strict_title,
+            )
+            _write_optional_json(res, args.output)
+            status = "PASS" if res["passed"] else "FAIL"
+            print(
+                f"[{status}] Updated title across {len(res['updated_files'])} file(s): "
+                f"{res['title']!r} (short={res['short_title']!r})"
+            )
+            for msg in res["parity"]["mismatches"]:
+                print(f"  PARITY: {msg}", file=sys.stderr)
+            for err in res["style"].get("errors", []):
+                print(f"  ERROR: {err}", file=sys.stderr)
+            return 0 if res["passed"] else 1
+
+        if args.command == "audit-readability":
+            res = audit_readability(
+                args.tex_path,
+                max_paragraph_words=args.max_paragraph_words,
+                max_sentence_words=args.max_sentence_words,
+                max_semicolons_per_sentence=args.max_semicolons,
+                strict=args.strict,
+            )
+            parity_ok = True
+            if args.check_title_parity:
+                parity = check_title_parity(args.tex_path.resolve().parent)
+                res["title_parity"] = parity
+                parity_ok = parity["passed"]
+                if not parity_ok:
+                    res["passed"] = False
+            _write_optional_json(res, args.output)
+            status = "PASS" if res["passed"] else "FAIL"
+            print(
+                f"[{status}] {Path(res['tex_file']).name}: "
+                f"paras={res['paragraph_count']} (med={res['median_paragraph_words']}w, max={res['max_paragraph_words']}w), "
+                f"sents={res['sentence_count']} (med={res['median_sentence_words']}w, max={res['max_sentence_words']}w), "
+                f"telegraphic={len(res['telegraphic_hits'])}, "
+                f"errors={res['error_count']}, warnings={res['warning_count']}"
+            )
+            for err in res["errors"]:
+                print(f"  ERROR: {err}", file=sys.stderr)
+            for warn in res["warnings"]:
+                print(f"  WARN: {warn}", file=sys.stderr)
+            if args.check_title_parity and not parity_ok:
+                for msg in res["title_parity"]["mismatches"]:
+                    print(f"  PARITY: {msg}", file=sys.stderr)
+            return 0 if res["passed"] else 1
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1

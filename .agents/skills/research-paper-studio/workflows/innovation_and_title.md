@@ -40,14 +40,14 @@ A strong research title is **memorable, specific, discoverable, and zero-hype**.
 <Iconic 2–4 Word Principle>: <Concrete Mechanism(s)> for <Specific Scientific Problem>
 ```
 Examples from Annolid:
-- *Parts Before Points: Chirality-Free Anatomical Part Segmentation, Digital Twin Synthesis, and Zero-Label Self-Distillation for Cross-Laboratory Multi-Animal Pose Estimation* (18 words, 172 chars)
+- *Parts Before Points: Anatomy-First Digital Twins for Cross-Laboratory Multi-Animal Pose* (10 words, 87 chars; crisp two-line fit)
 - *Beyond Point Clicking: Visual-Language Perception and Conformal Active Review for Ethological Behavior Analysis*
 
-### Hard Title Rules (Enforced via `paper_kit.py audit-title-style`)
-1. **Length target:** `8–22` words (`<= 180` characters; hard warning outside `[5, 24]` words or `> 190` chars).
+### Hard Title Rules (Enforced via `paper_kit.py audit-title-style` & `set-title`)
+1. **Length target:** `8–16` words ideal (`<= 120` chars for a balanced 2-line display; hard warning outside `[5, 24]` words or `> 190` chars).
 2. **Zero hype / empty adjectives:** Never use `Novel`, `New`, `SOTA`, `State-of-the-Art`, `Revolutionary`, `Groundbreaking`, `Breakthrough`, `Simple and Effective`, `Unified Framework` (without concrete nouns).
 3. **Exact scope alignment:** Never promise "Universal", "Zero-Shot" (if headline relies on transductive unlabeled distillation), or "Open-Source" (if license is non-commercial `CC BY-NC 4.0`). Match the exact scope proven by the tables.
-4. **Metadata parity:** `\title{...}`, `pdftitle={...}` in `\hypersetup`, companion `<slug>.md`, and `arxiv/ARXIV_SUBMISSION.md` must match verbatim. Keep `\shorttitle{...}` `<= 64` characters for clean running headers.
+4. **Cross-surface metadata parity:** `\title{...}`, `pdftitle={...}` in `\hypersetup`, companion `<slug>.md`, and `arxiv/ARXIV_SUBMISSION.md` must match verbatim. Keep `\shorttitle{...}` and running headers `<= 64` characters. Use `scripts/paper_kit.py set-title` to update all surfaces atomically and `audit-readability --check-title-parity` to verify zero drift.
 
 ---
 

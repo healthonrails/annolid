@@ -44,14 +44,21 @@ Distills Annolid's complete scientific publishing lifecycle into modular, repeat
 .venv/bin/python scripts/paper_kit.py sync-arxiv \
   paper/<slug>/<slug>.tex paper/<slug>/arxiv/main.tex
 
-# 3. Run the complete audit gate suite (compile, citations, tone/math, title/style, figures, sync)
+# 3. Run the complete audit gate suite (compile, citations, tone/math, title/style, readability, figures, sync)
 .venv/bin/python scripts/paper_kit.py audit paper/<slug>/<slug>.tex --max-abstract-words 200 --require-ascii --compile
 .venv/bin/python scripts/paper_kit.py audit paper/<slug>/arxiv/main.tex --max-abstract-words 200 --require-ascii --compile
 .venv/bin/python scripts/paper_kit.py audit-citations paper/<slug>/references.bib
 .venv/bin/python scripts/paper_kit.py audit-prose-math paper/<slug>/<slug>.tex --strict-tone
-.venv/bin/python scripts/paper_kit.py audit-title-style paper/<slug>/<slug>.tex --require-governance
+.venv/bin/python scripts/paper_kit.py audit-title-style paper/<slug>/<slug>.tex --strict-title --require-governance
+.venv/bin/python scripts/paper_kit.py audit-readability paper/<slug>/<slug>.tex --strict --check-title-parity
 .venv/bin/python scripts/paper_kit.py audit-figures paper/<slug>/figures --arxiv-figures-dir paper/<slug>/arxiv/figures
 .venv/bin/python scripts/paper_kit.py check-sync paper/<slug>/<slug>.tex paper/<slug>/arxiv/main.tex
+
+# Optional: atomically update the title across journal, arXiv, checklist, and companion Markdown
+.venv/bin/python scripts/paper_kit.py set-title paper/<slug> \
+  --title "Iconic Principle: Concrete Mechanism for Target Problem" \
+  --short-title "Iconic Principle: Concrete Mechanism" \
+  --journal-break-before "for"
 
 # 4. Longitudinal across-time testing: record review round & snapshot without regressions
 .venv/bin/python scripts/paper_kit.py record-review paper/<slug> \
@@ -72,6 +79,8 @@ Distills Annolid's complete scientific publishing lifecycle into modular, repeat
 | `audit-citations <bib_or_tex>` | Parses BibTeX entries, catches internal repo `@techreport`s, unverified Annolid co-authors, multi-year ranges, and initial-only author lists; exports search queries. | `--output checklist.json` |
 | `audit-prose-math <tex_path>` | Checks scholarly tone (`0` `!`, `0` ALL-CAPS shouting, hype warnings) and math hygiene (duplicate labels, undefined refs, unreferenced eq/thm labels, theorem-to-proof parity). | `--require-proofs`, `--strict-tone` |
 | `audit-title-style <tex_path>` | Checks title length/hype, single-`\` `\author` line-break bug, volatile `\date{\today}`, unescaped `%`, `tabular` column specs, governance sections, and scratch/path leaks in `.tex` + companion `.md`. | `--strict-title`, `--allow-today`, `--require-governance`, `--forbidden-term` |
+| `set-title <paper_dir>` | Atomically updates the title and `<=64`-char running header across journal `.tex`, `arxiv/main.tex`, `arxiv/ARXIV_SUBMISSION.md`, and companion `<slug>.md`, then verifies title parity and style gates. | `--title`, `--short-title`, `--journal-break-before` |
+| `audit-readability <tex_path>` | Audits narrative prose readability: flags wall-of-text paragraphs (`>240w`), marathon sentences (`>75w`), semicolon piles (`>3`), telegraphic shorthand (`uncond.`, `Temp.`, `0-Lbl`), and cross-file title parity. | `--max-paragraph-words`, `--max-sentence-words`, `--strict`, `--check-title-parity` |
 | `audit-figures <figures_dir>` | Checks PDF figure sizes (`<=6 MB`), SHA-256 parity vs. `arxiv/figures/`, and print-scale minimum/median font sizes (when PyMuPDF is installed). | `--arxiv-figures-dir`, `--max-file-mb 6.0`, `--min-printed-pt 5.4` |
 | `check-sync <tex_a> <tex_b>` | Verifies cited-key, bib-key, Abstract word count, equation-label, theorem/proof count, and PDF `hyperref` metadata parity across both editions. | `--output sync.json` |
 | `sync-arxiv <journal> <arxiv>` | Deterministically syncs `\begin{abstract}...\end{document}`, `references.bib`, and `figures/*.pdf` from 2-column journal `.tex` into 1-column `arxiv/main.tex` and runs `check-sync`. | `--no-copy-bib`, `--no-copy-figures` |

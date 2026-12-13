@@ -15,6 +15,11 @@ Reusable style, statistical reporting, visual design, and governance contract di
    - Reserve *"significantly improves"* strictly for comparisons surviving pre-specified multiple-testing adjustment (`p_Holm < 0.05`) on independent clusters.
    - Use *"suggestively improves"* / *"exploratory additive lift"* whenever an effect is significant only unadjusted (`p < 0.05`, `p_Holm >= 0.05`) or underpowered on untouched subsets, and report ALL three numbers (`p_unadj`, `p_Holm`, untouched-subset `p`).
    - State exact failure bounds and negative trade-offs right beside headline wins (e.g., residual coat gaps, OOD entropy routing skew, negative ablation deltas).
+4. **Pleasant, readable narrative flow (enforced via `paper_kit.py audit-readability --strict`):**
+   - **Lead with the takeaway:** Open each Results paragraph with one plain-English sentence stating the scientific finding before presenting supporting metrics, confidence intervals, and p-values.
+   - **Break walls of text:** Keep narrative paragraphs under `240` words (target median `60–110` words) and individual sentences under `75` words (target median `20–30` words). Split multi-clause `(i)...; (ii)...; (iii)...` marathons (`>3` semicolons) into crisp consecutive sentences.
+   - **Eliminate telegraphic lab-note shorthand in body prose:** Keep compact abbreviations (`uncond.`, `Temp.`, `0-Lbl`, `w/`) inside tight table cells only; spell out natural English (`unconditional`, `temporal`, `zero-label`, `from X to Y` instead of bare `X -> Y` arrows) in prose.
+   - **Preserve every verified number:** Polishing cadence must never drop a p-value, CI, Holm adjustment, protocol qualifier, or `\eqref{...}` reference; verify afterward with `audit-prose-math`, `audit-readability --strict --check-title-parity`, and the paper's JSON→LaTeX verifier.
 
 ---
 

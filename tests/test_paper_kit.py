@@ -579,6 +579,14 @@ def test_live_repo_papers_longitudinal_and_number_verification() -> None:
     assert p2p_snap["review_progression"]["round_count"] >= 3
     assert p2p_snap["review_progression"]["latest_mean"] >= 8.0
 
+    # Verify Parts Before Points cross-surface title parity & strict narrative readability
+    p2p_parity = pk.check_title_parity(Path("paper/parts_before_points"))
+    assert p2p_parity["passed"], f"Title parity failed: {p2p_parity['mismatches']}"
+    p2p_read = pk.audit_readability(
+        Path("paper/parts_before_points/parts_before_points.tex"), strict=True
+    )
+    assert p2p_read["passed"], f"Readability failed: {p2p_read['errors']}"
+
     # Run deterministic JSON -> LaTeX table verifier for Parts Before Points
     v_spec = importlib.util.spec_from_file_location(
         "verify_paper_numbers", Path("scripts/verify_paper_numbers.py").resolve()
@@ -640,3 +648,113 @@ def test_sync_arxiv_from_journal_preserves_literal_begin_abstract(
     assert "\x08" not in synced
     assert "\\begin{abstract}\nClean abstract text." in synced
     assert "\\vspace{-0.45em}" not in synced
+
+
+def test_set_paper_title_and_check_title_parity(tmp_path: Path) -> None:
+    pk = _load_paper_kit()
+    paper_dir = tmp_path / "demo_paper"
+    arxiv_dir = paper_dir / "arxiv"
+    arxiv_dir.mkdir(parents=True)
+
+    journal_tex = paper_dir / "demo_paper.tex"
+    journal_tex.write_text(
+        "\\documentclass[twocolumn]{article}\n"
+        "\\hypersetup{pdftitle={Old Title}, pdfauthor={Chen Yang}}\n"
+        "\\fancyhead[C]{\\small\\color{gray!70!black}Old Short}\n"
+        "\\title{\\vspace{-2em}\\Large\\textbf{Old Title\\ Old Sub}\\vspace{-0.5em}}\n"
+        "\\author{Chen Yang}\n"
+        "\\date{}\n"
+        "\\begin{document}\n\\maketitle\n\\end{document}\n",
+        encoding="utf-8",
+    )
+    arxiv_tex = arxiv_dir / "main.tex"
+    arxiv_tex.write_text(
+        "\\pdfoutput=1\n"
+        "\\documentclass{article}\n"
+        "\\usepackage[pdftitle={Old Title}, pdfauthor={Chen Yang}]{hyperref}\n"
+        "\\title{Old Title}\n"
+        "\\shorttitle{Old Short}\n"
+        "\\author{Chen Yang}\n"
+        "\\date{}\n"
+        "\\begin{document}\n\\maketitle\n\\end{document}\n",
+        encoding="utf-8",
+    )
+    checklist_md = arxiv_dir / "ARXIV_SUBMISSION.md"
+    checklist_md.write_text(
+        "# arXiv Submission Checklist: Old Title\n\n- **Title:** `Old Title`\n",
+        encoding="utf-8",
+    )
+    companion_md = paper_dir / "demo_paper.md"
+    companion_md.write_text("# Old Title\n\nSummary.\n", encoding="utf-8")
+
+    new_title = "Parts Before Points: Anatomy-First Digital Twins for Multi-Animal Pose"
+    res = pk.set_paper_title(
+        paper_dir,
+        new_title,
+        journal_line_break_before="for",
+    )
+    assert res["passed"], f"set_paper_title failed: {res}"
+    assert res["short_title"] == "Parts Before Points: Anatomy-First Digital Twins"
+    assert len(res["updated_files"]) == 4
+    assert "\\\\for Multi-Animal Pose" in journal_tex.read_text(encoding="utf-8")
+    assert res["parity"]["passed"]
+    assert len(res["parity"]["surfaces"]) == 7
+
+    # Drifting companion Markdown title must be caught by check_title_parity
+    companion_md.write_text("# Drifted Title\n\nSummary.\n", encoding="utf-8")
+    drifted = pk.check_title_parity(paper_dir)
+    assert not drifted["passed"]
+    assert any("companion_md_h1" in m for m in drifted["mismatches"])
+
+
+def test_audit_readability_catches_walls_marathons_and_shorthand(
+    tmp_path: Path,
+) -> None:
+    pk = _load_paper_kit()
+    dense_tex = tmp_path / "dense.tex"
+    long_sent = (
+        "This marathon sentence keeps adding clause after clause; "
+        "it piles on details w/ telegraphic uncond. metrics; "
+        "it mentions Temp. kinematics and 0-Lbl shorthand; "
+        "it stretches well past seventy-five words with extra filler "
+        "that forces the reader to hold too many clauses in working memory "
+        "without ever pausing for breath or delivering a crisp takeaway "
+        "across multiple nested clauses and redundant modifiers; "
+        "finally it concludes with one more semicolon."
+    )
+    dense_tex.write_text(
+        "\\documentclass{article}\n"
+        "\\begin{document}\n"
+        "\\section{Results}\n"
+        f"{long_sent}\n"
+        "\\end{document}\n",
+        encoding="utf-8",
+    )
+    rep = pk.audit_readability(
+        dense_tex,
+        max_paragraph_words=50,
+        max_sentence_words=50,
+        max_semicolons_per_sentence=2,
+        strict=True,
+    )
+    assert not rep["passed"]
+    assert len(rep["long_paragraphs"]) == 1
+    assert rep["long_paragraphs"][0]["line"] == 4
+    assert len(rep["long_sentences"]) == 1
+    assert len(rep["semicolon_sentences"]) == 1
+    tokens = {h["token"] for h in rep["telegraphic_hits"]}
+    assert {"w/", "uncond.", "Temp.", "0-Lbl"} <= tokens
+
+    clean_tex = tmp_path / "clean.tex"
+    clean_tex.write_text(
+        "\\documentclass{article}\n"
+        "\\begin{document}\n"
+        "\\section{Results}\n"
+        "Separating part semantics from handedness improves cross-laboratory transfer. "
+        "Across three independent seeds, the zero-label model lowers median error cleanly.\n"
+        "\\end{document}\n",
+        encoding="utf-8",
+    )
+    ok = pk.audit_readability(clean_tex, strict=True)
+    assert ok["passed"]
+    assert ok["warning_count"] == 0
