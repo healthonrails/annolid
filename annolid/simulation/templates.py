@@ -99,6 +99,61 @@ def generate_rat_ncap_mapping_template(
     )
 
 
+def generate_mouse_mujoco_mapping_template(
+    *,
+    keypoints: Sequence[str],
+    pose_schema: PoseSchema | None = None,
+) -> SimulationMapping:
+    """Generate a Mus musculus MuJoCo digital twin keypoint-to-site mapping template."""
+    from annolid.simulation.mouse_mujoco import MOUSE_KEYPOINT_TO_SITE
+
+    ordered_keypoints = _normalize_keypoints(keypoints, pose_schema=pose_schema)
+    keypoint_to_site = {
+        name: MOUSE_KEYPOINT_TO_SITE.get(
+            _sanitize_name(name), f"kp_{_sanitize_name(name)}"
+        )
+        for name in ordered_keypoints
+        if name
+    }
+    site_to_joint = {
+        "kp_nose": "head_pitch",
+        "kp_neck": "neck_pitch",
+        "kp_spine_mid": "lumbar_pitch",
+        "kp_left_forepaw": "elbow_L_flex",
+        "kp_right_forepaw": "elbow_R_flex",
+        "kp_left_hindpaw": "knee_L_flex",
+        "kp_right_hindpaw": "knee_R_flex",
+        "kp_tail_mid": "tail_2_yaw",
+    }
+    metadata = {
+        "template": "mouse_mujoco",
+        "species": "mus_musculus",
+        "body_model": "annolid-mouse-mujoco-v1",
+        "notes": [
+            "Sites align 1:1 with Annolid's Blender Mus musculus digital twin keypoints.",
+            "Keep units in meters when combining with Annolid depth.ndjson lifting.",
+            "Supported tasks: open_field, novel_object, foraging, elevated_plus_maze, t_maze, social_dyad.",
+        ],
+    }
+    return simulation_mapping_from_dict(
+        {
+            "backend": "mouse_mujoco",
+            "keypoint_to_site": keypoint_to_site,
+            "site_to_joint": site_to_joint,
+            "coordinate_system": {
+                "units": "meters",
+                "camera_intrinsics": {
+                    "fx": None,
+                    "fy": None,
+                    "cx": None,
+                    "cy": None,
+                },
+            },
+            "metadata": metadata,
+        }
+    )
+
+
 def save_simulation_mapping_template(
     mapping: SimulationMapping,
     path: str | Path,

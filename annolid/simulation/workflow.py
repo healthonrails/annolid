@@ -24,6 +24,10 @@ def build_simulation_adapter(name: str):
         from annolid.simulation.adapters.rat_ncap import RatNCAPAdapter
 
         return RatNCAPAdapter()
+    if label in {"mouse_mujoco", "mouse", "mouse-mujoco"}:
+        from annolid.simulation.adapters.mouse_mujoco import MouseMuJoCoAdapter
+
+        return MouseMuJoCoAdapter()
     raise ValueError(f"Unsupported simulation backend: {name}")
 
 

@@ -44,7 +44,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import bmesh
 import bpy
@@ -4805,7 +4805,326 @@ def parse_args() -> argparse.Namespace:
         default="",
         help="Optional JSON path for 3D world and per-camera 2D pixel keypoints.",
     )
+    parser.add_argument(
+        "--export-mujoco-assets",
+        default="",
+        help="Optional output directory for MuJoCo-aligned anatomical .obj visual meshes.",
+    )
     return parser.parse_args(argv)
+
+
+def _write_obj_atomic(
+    out_path: Path,
+    verts_mj: Sequence[Tuple[float, float, float]],
+    tris: Sequence[Tuple[int, int, int]],
+) -> None:
+    """Atomically write a triangulated Wavefront OBJ mesh in MuJoCo meters."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        "# Annolid Blender -> MuJoCo Mus musculus visual mesh (meters, +X forward, +Z up)"
+    ]
+    for vx, vy, vz in verts_mj:
+        lines.append(f"v {vx:.6f} {vy:.6f} {vz:.6f}")
+    for a, b, c in tris:
+        lines.append(f"f {a + 1} {b + 1} {c + 1}")
+    payload = "\n".join(lines) + "\n"
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(out_path.parent),
+            prefix=f".{out_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(payload)
+        os.replace(tmp_path, out_path)
+    except BaseException:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _write_png_simple(out_path: Path, rgb_u8: np.ndarray) -> None:
+    """Write a pure-Python/zlib RGB PNG (no PIL required inside Blender's Python)."""
+    import struct
+    import zlib
+
+    h, w, _ = rgb_u8.shape
+    raw = b"".join(b"\x00" + rgb_u8[y].tobytes() for y in range(h))
+
+    def chunk(tag: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    png_bytes = (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", zlib.compress(raw, level=6))
+        + chunk(b"IEND", b"")
+    )
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=str(out_path.parent),
+            prefix=f".{out_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(png_bytes)
+        os.replace(tmp_path, out_path)
+    except BaseException:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _generate_mujoco_fur_textures(out_dir: Path, size: int = 512) -> List[Path]:
+    """Synthesize directional fine fur-stroke & countershading textures for MuJoCo skin."""
+    rng = np.random.default_rng(1234)
+    ys, xs = np.mgrid[0:size, 0:size].astype(np.float32)
+    u = xs / float(
+        size - 1
+    )  # 0..1 around body circumference (0.5 = dorsal, 0/1 = belly)
+    v = ys / float(size - 1)  # 0..1 caudal (tail) -> rostral (nose)
+
+    # Fine rostro-caudal hair-strand grain streaks (stretched along V axis!)
+    noise_base = rng.normal(0.0, 1.0, size=(size // 4, size)).astype(np.float32)
+    streaks = np.repeat(noise_base, 4, axis=0)
+    for _ in range(3):
+        streaks = (
+            np.roll(streaks, 1, axis=0) + np.roll(streaks, -1, axis=0) + streaks * 2.0
+        ) / 4.0
+    fine = rng.normal(0.0, 0.35, size=(size, size)).astype(np.float32)
+    grain = np.clip(0.5 + 0.24 * streaks + 0.08 * fine, 0.0, 1.0)
+    # Dorsal midline (u=0.5) vs pale countershaded belly (u near 0 or 1)
+    dorsal = np.clip(np.maximum(np.sin(u * math.pi), 0.0) ** 1.35, 0.0, 1.0)
+    dorsal_saddle = np.exp(-(((u - 0.5) / 0.16) ** 2)) * (1.0 - 0.45 * v)
+
+    strain_specs = {
+        "agouti": {
+            "dorsal": np.array([0.46, 0.34, 0.21], dtype=np.float32),
+            "tick_dark": np.array([0.16, 0.11, 0.07], dtype=np.float32),
+            "belly": np.array([0.74, 0.68, 0.59], dtype=np.float32),
+        },
+        "c57bl6": {
+            "dorsal": np.array([0.14, 0.14, 0.16], dtype=np.float32),
+            "tick_dark": np.array([0.05, 0.05, 0.06], dtype=np.float32),
+            "belly": np.array([0.21, 0.21, 0.23], dtype=np.float32),
+        },
+        "balbc": {
+            "dorsal": np.array([0.93, 0.91, 0.87], dtype=np.float32),
+            "tick_dark": np.array([0.82, 0.79, 0.74], dtype=np.float32),
+            "belly": np.array([0.96, 0.94, 0.91], dtype=np.float32),
+        },
+    }
+    saved: List[Path] = []
+    for skey, sp in strain_specs.items():
+        base = (
+            sp["belly"][None, None, :] * (1.0 - dorsal[:, :, None])
+            + sp["dorsal"][None, None, :] * dorsal[:, :, None]
+        )
+        # Subtle agouti/coat ticking along directional hair strands + darker dorsal saddle
+        tick_w = (1.0 - grain) * (0.45 if skey == "agouti" else 0.28)
+        col = (
+            base * (1.0 - tick_w[:, :, None])
+            + sp["tick_dark"][None, None, :] * tick_w[:, :, None]
+        )
+        col *= 1.0 - (0.16 if skey == "agouti" else 0.06) * dorsal_saddle[:, :, None]
+        rgb_u8 = np.clip(col * 255.0, 0.0, 255.0).astype(np.uint8)
+        out_png = out_dir / f"mouse_fur_{skey}.png"
+        _write_png_simple(out_png, rgb_u8)
+        saved.append(out_png)
+    return saved
+
+
+def export_mujoco_visual_assets(
+    out_dir: Path, arm_obj: bpy.types.Object, body_obj: bpy.types.Object
+) -> List[Path]:
+    """Export MuJoCo-aligned deformable Blender body skin (.npz), fur maps & organ .obj meshes."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    bones = arm_obj.data.bones
+
+    def b2mj(v: Vector) -> Vector:
+        # Pure +90 deg Z rotation: Blender (-Y fwd, +X left, +Z up) -> MuJoCo (+X fwd, +Y left, +Z up)
+        return Vector((-float(v.y), float(v.x), float(v.z)))
+
+    def bone_origin_mj(bname: str) -> Vector:
+        return b2mj(bones[bname].head_local)
+
+    # Align Blender body coordinate origin to MuJoCo pelvis rest frame (0, 0, 0)
+    # MuJoCo rest frame: pelvis=(0,0,0), thorax=(+0.025,0,0.001), head=(+0.0495,0,0.0038),
+    # nose=(+0.0745,0,0.0012), tail_base=(-0.0185,0,-0.0018), paw bottom z=-0.0235.
+    bl_tail_mj = b2mj(bones["tail_01"].head_local)
+    bl_nose_mj = b2mj(bones["head"].tail_local)
+    bl_len_x = max(float(bl_nose_mj.x - bl_tail_mj.x), 1e-4)
+    mj_len_x = 0.0745 - (-0.0185)  # 0.093 m nose-to-tail-base
+    scale_x = mj_len_x / bl_len_x
+    # Find lowest vertex Z in Blender body (wrist/ankle bottom) to align with MuJoCo Z=-0.0175
+    min_bl_z = min(float(v.co.z) for v in body_obj.data.vertices)
+    bl_pelvis_ref = Vector(
+        (bl_tail_mj.x + 0.0185 / scale_x, 0.0, min_bl_z + 0.0178 / scale_x)
+    )
+
+    def to_mj_skin_space(v_bl: Vector) -> Vector:
+        vm = b2mj(v_bl)
+        return (vm - bl_pelvis_ref) * scale_x
+
+    # 1. Export decimated smooth deformable body skin (.npz) for MuJoCo MjSpec.add_skin()
+    tmp_mesh = body_obj.data.copy()
+    tmp_obj = bpy.data.objects.new("Tmp_MuJoCo_SkinExport", tmp_mesh)
+    bpy.context.scene.collection.objects.link(tmp_obj)
+    try:
+        dec = tmp_obj.modifiers.new("MuJoCoSkinDecimate", "DECIMATE")
+        dec.ratio = min(1.0, 6200.0 / max(1.0, float(len(tmp_mesh.polygons))))
+        bpy.context.view_layer.objects.active = tmp_obj
+        bpy.ops.object.modifier_apply(modifier=dec.name)
+        tmp_mesh = tmp_obj.data
+        tmp_mesh.calc_loop_triangles()
+
+        n_v = len(tmp_mesh.vertices)
+        verts = np.empty((n_v, 3), dtype=np.float32)
+        for i, v in enumerate(tmp_mesh.vertices):
+            p = to_mj_skin_space(v.co)
+            verts[i] = (p.x, p.y, p.z)
+
+        tris = np.array(
+            [
+                (int(t.vertices[0]), int(t.vertices[1]), int(t.vertices[2]))
+                for t in tmp_mesh.loop_triangles
+            ],
+            dtype=np.int32,
+        )
+
+        # Clean anatomical cylindrical UVs (u=0.5 dorsal midline, u=0/1 belly, v=0 tail -> 1 nose)
+        vx, vy, vz = verts[:, 0], verts[:, 1], verts[:, 2]
+        ang = np.arctan2(vy, vz - 0.001)  # 0 at dorsal top (+Z), +-pi at belly (-Z)
+        u_uv = np.clip(0.5 + ang / (2.0 * math.pi), 0.001, 0.999)
+        v_uv = np.clip(
+            (vx - vx.min()) / max(float(vx.max() - vx.min()), 1e-4), 0.001, 0.999
+        )
+        texcoords = np.stack([u_uv, v_uv], axis=-1).astype(np.float32)
+
+        # Exact MuJoCo body rest positions & bone segments for smooth LBS weights
+        mj_bones: Tuple[
+            Tuple[str, Tuple[float, float, float], Tuple[float, float, float], float],
+            ...,
+        ] = (
+            ("pelvis", (0.0000, 0.0000, 0.0000), (-0.015, 0.0, 0.000), 0.015),
+            ("lumbar", (0.0090, 0.0000, 0.0010), (0.019, 0.0, 0.001), 0.014),
+            ("thorax", (0.0250, 0.0000, 0.0010), (0.038, 0.0, 0.001), 0.013),
+            ("neck", (0.0420, 0.0000, 0.0028), (0.048, 0.0, 0.003), 0.011),
+            ("head", (0.0495, 0.0000, 0.0038), (0.072, 0.0, 0.001), 0.013),
+            (
+                "upper_arm_L",
+                (0.0355, 0.0095, -0.0015),
+                (0.0335, 0.0095, -0.0105),
+                0.0085,
+            ),
+            ("forearm_L", (0.0335, 0.0095, -0.0105), (0.0360, 0.0095, -0.0195), 0.0075),
+            (
+                "upper_arm_R",
+                (0.0355, -0.0095, -0.0015),
+                (0.0335, -0.0095, -0.0105),
+                0.0085,
+            ),
+            (
+                "forearm_R",
+                (0.0335, -0.0095, -0.0105),
+                (0.0360, -0.0095, -0.0195),
+                0.0075,
+            ),
+            ("thigh_L", (-0.0025, 0.0115, -0.0018), (-0.0003, 0.0115, -0.0118), 0.0095),
+            ("shank_L", (-0.0003, 0.0115, -0.0118), (0.0010, 0.0115, -0.0218), 0.0080),
+            (
+                "thigh_R",
+                (-0.0025, -0.0115, -0.0018),
+                (-0.0003, -0.0115, -0.0118),
+                0.0095,
+            ),
+            (
+                "shank_R",
+                (-0.0003, -0.0115, -0.0118),
+                (0.0010, -0.0115, -0.0218),
+                0.0080,
+            ),
+        )
+        n_b = len(mj_bones)
+        w_mat = np.zeros((n_v, n_b), dtype=np.float64)
+        for bi, (bname, h_pt, t_pt, sig) in enumerate(mj_bones):
+            hp = np.array(h_pt, dtype=np.float64)
+            tp = np.array(t_pt, dtype=np.float64)
+            ab = tp - hp
+            ab2 = max(float(np.dot(ab, ab)), 1e-10)
+            t_proj = np.clip(np.sum((verts - hp) * ab, axis=1) / ab2, 0.0, 1.0)
+            d2 = np.sum((verts - (hp + t_proj[:, None] * ab)) ** 2, axis=1)
+            w_mat[:, bi] = np.exp(-d2 / (2.0 * sig * sig))
+        # Keep top 4 influences per vertex and normalize
+        top4 = np.argsort(-w_mat, axis=1)[:, :4]
+        w_clean = np.zeros_like(w_mat)
+        rows = np.arange(n_v)[:, None]
+        w_clean[rows, top4] = w_mat[rows, top4]
+        w_clean /= np.maximum(w_clean.sum(axis=1, keepdims=True), 1e-12)
+
+        body_names = np.array([b[0] for b in mj_bones])
+        bind_pos = np.array([b[1] for b in mj_bones], dtype=np.float32)
+        skin_path = out_dir / "mouse_body_skin.npz"
+        np.savez_compressed(
+            str(skin_path),
+            verts=verts,
+            texcoords=texcoords,
+            faces=tris,
+            body_names=body_names,
+            bind_pos=bind_pos,
+            weights=w_clean.astype(np.float32),
+        )
+    finally:
+        bpy.data.objects.remove(tmp_obj, do_unlink=True)
+        bpy.data.meshes.remove(tmp_mesh, do_unlink=True)
+
+    exported: List[Path] = [skin_path]
+    exported.extend(_generate_mujoco_fur_textures(out_dir, size=512))
+
+    # 2. Export rigid organ OBJ meshes anchored directly in their MuJoCo parent body frames
+    mj_head_orig = Vector((0.0495, 0.0, 0.0038))
+    mj_ear_L_orig = Vector((0.0510, 0.0066, 0.0090))
+    mj_ear_R_orig = Vector((0.0510, -0.0066, 0.0090))
+    specs: Tuple[Tuple[str, str, Vector], ...] = (
+        ("ear_L", "Mouse_Ear_L", mj_ear_L_orig),
+        ("ear_R", "Mouse_Ear_R", mj_ear_R_orig),
+        ("eye_L", "Mouse_Eye_Cornea_L", mj_head_orig),
+        ("eye_R", "Mouse_Eye_Cornea_R", mj_head_orig),
+        ("rhinarium", "Mouse_Rhinarium", mj_head_orig),
+        ("forepaw_L", "Mouse_Paw_Skin_Fore_L", Vector((0.0360, 0.0095, -0.0195))),
+        ("forepaw_R", "Mouse_Paw_Skin_Fore_R", Vector((0.0360, -0.0095, -0.0195))),
+        ("hindpaw_L", "Mouse_Paw_Skin_Hind_L", Vector((0.0010, 0.0115, -0.0218))),
+        ("hindpaw_R", "Mouse_Paw_Skin_Hind_R", Vector((0.0010, -0.0115, -0.0218))),
+    )
+
+    for key, obj_name, target_body_orig in specs:
+        obj = bpy.data.objects.get(obj_name)
+        if obj is None or obj.type != "MESH":
+            continue
+        mesh = obj.data
+        mesh.calc_loop_triangles()
+        verts_mj: List[Tuple[float, float, float]] = []
+        for v in mesh.vertices:
+            vm = to_mj_skin_space(v.co) - target_body_orig
+            verts_mj.append((float(vm.x), float(vm.y), float(vm.z)))
+        tris_list = [
+            (int(t.vertices[0]), int(t.vertices[1]), int(t.vertices[2]))
+            for t in mesh.loop_triangles
+        ]
+        target = out_dir / f"mouse_{key}.obj"
+        _write_obj_atomic(target, verts_mj, tris_list)
+        exported.append(target)
+    return exported
 
 
 def main() -> None:
@@ -4855,6 +5174,15 @@ def main() -> None:
             export_apply=False,
         )
         print(f"[MouseTwin] Exported lightweight rigged GLB: {glb_path}")
+
+    if args.export_mujoco_assets:
+        mj_dir = Path(args.export_mujoco_assets).resolve()
+        exported_objs = export_mujoco_visual_assets(
+            mj_dir, built["armature"], built["body"]
+        )
+        print(
+            f"[MouseTwin] Exported {len(exported_objs)} MuJoCo visual assets -> {mj_dir}"
+        )
 
     if args.render_dir:
         rdir = Path(args.render_dir).resolve()
