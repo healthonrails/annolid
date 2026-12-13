@@ -155,6 +155,38 @@
         "figure_pdfs": 8,
         "figure_errors": 0
       }
+    },
+    {
+      "label": "camera-ready-v3-anatomy-first",
+      "timestamp_utc": "2026-12-13T18:58:42Z",
+      "git_rev": "b1635d9d",
+      "title": "Parts Before Points: Anatomy-First Digital Twins for Cross-Laboratory Multi-Animal Pose",
+      "gates": {
+        "audit_primary": true,
+        "audit_citations": true,
+        "audit_prose_math": true,
+        "audit_title_style": true,
+        "audit_arxiv": true,
+        "style_arxiv": true,
+        "edition_sync": true,
+        "audit_figures": true
+      },
+      "metrics": {
+        "abstract_words": 198,
+        "bib_cited": 43,
+        "bib_defined": 43,
+        "citation_errors": 0,
+        "citation_warnings": 0,
+        "prose_errors": 0,
+        "prose_warnings": 0,
+        "style_errors": 0,
+        "unescaped_percents": 0,
+        "tabular_mismatches": 0,
+        "leak_hits": 0,
+        "non_ascii_files": 0,
+        "figure_pdfs": 8,
+        "figure_errors": 0
+      }
     }
   ]
 }
