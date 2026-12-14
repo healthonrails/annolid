@@ -476,9 +476,9 @@ def test_fly_brain_optogenetics_silencing_synaptic_noise_and_mb_plasticity() -> 
         )
 
     w_acq = ctrl_mb.plasticity_weights()
-    assert w_acq["odor_a_approach"] > 1.35
+    assert 0.90 <= w_acq["odor_a_approach"] <= 1.0
     assert w_acq["odor_a_avoid"] < 0.70
-    assert w_acq["odor_b_avoid"] > 1.35
+    assert 0.90 <= w_acq["odor_b_avoid"] <= 1.0
     assert w_acq["odor_b_approach"] < 0.70
 
     # Test Odor A alone -> drives approach/forward walking (DNp09 > MDN)
@@ -590,5 +590,335 @@ def test_fly_brain_optogenetics_silencing_synaptic_noise_and_mb_plasticity() -> 
     mb_diag = ctrl_2k.sparse_mb.diagnostics()
     assert mb_diag["n_kcs"] == 2000
     assert mb_diag["plastic_synapses"] == 4000
+    assert mb_diag["learning_rule"] == "compartmentalized_ltd"
+    assert mb_diag["spiking_kcs"] is True
+    assert mb_diag["kc_total_spikes"] > 0
+    assert float(np.max(ctrl_2k.sparse_mb.w_approach)) <= 1.0 + 1e-9
+    assert float(np.max(ctrl_2k.sparse_mb.w_avoid)) <= 1.0 + 1e-9
     assert vals[0] > 0.2 and vals[1] > 0.2
     assert vals[2] < -0.2 and vals[3] < -0.2
+
+
+def test_round1_root_cause_regressions() -> None:
+    """Regression suite covering wide-angle undistortion, 2-of-4 consensus, gap imputation,
+    midline roll guard, V0d/V0v/V3 ODE dissociation, Dale's law, tripod convergence,
+    Trial-0 MB neutrality, and blind Drosophila DN-state identification.
+    """
+    from annolid.simulation import (
+        build_canonical_fly_connectome,
+        impute_missing_pose3d_frames,
+        infer_fly_descending_circuit_phenotype,
+        solve_quadruped_2link_sagittal_ik,
+    )
+    from annolid.simulation.biomechanics import estimate_rat_v2_root_pose
+
+    # 1. Strong wide-angle barrel undistortion converges via damped 2x2 Newton-Raphson
+    cam_wide = CameraCalibration.from_look_at(
+        name="wide",
+        position=[0.6, 0.5, 0.45],
+        target=[0.0, 0.0, 0.05],
+        fx=500.0,
+        fy=500.0,
+        cx=320.0,
+        cy=240.0,
+        distortion=(-0.45, 0.18, 0.002, -0.002),
+    )
+    u_gt, v_gt, _ = cam_wide.project([0.16, -0.11, 0.08], apply_distortion=False)
+    u_d, v_d, _ = cam_wide.project([0.16, -0.11, 0.08], apply_distortion=True)
+    u_inv, v_inv = cam_wide.undistort_point(u_d, v_d)
+    assert math.hypot(u_inv - u_gt, v_inv - v_gt) < 1e-5
+
+    # 2. Minimal 2-view pair consensus recovers exact 3D point even with 2-of-4 outliers
+    cams = _make_rig_cameras(4)
+    pt_gt = np.array([0.08, -0.03, 0.06], dtype=np.float64)
+    obs = []
+    for idx, (cname, cam) in enumerate(cams.items()):
+        u, v, _ = cam.project(pt_gt, apply_distortion=True)
+        if idx in (0, 2):
+            u += 60.0
+            v -= 50.0
+        obs.append((cam, (u, v), 0.9))
+    pt_con, d_con = triangulate_point_multiview(
+        obs, outlier_reproj_thresh_px=10.0, outlier_strategy="consensus"
+    )
+    assert np.linalg.norm(np.asarray(pt_con) - pt_gt) < 1e-3
+    assert set(d_con["rejected_views"]) == {"cam0", "cam2"}
+
+    # 3. 3D gap imputation bridges <2-view dropout gaps with lowered confidence
+    f0 = Pose3DFrame(
+        0, "v.mp4", 0.0, points={"nose": (0.0, 0.0, 0.0)}, scores={"nose": 0.9}
+    )
+    f1 = Pose3DFrame(1, "v.mp4", 0.02, points={}, scores={})
+    f2 = Pose3DFrame(
+        2, "v.mp4", 0.04, points={"nose": (0.02, 0.0, 0.0)}, scores={"nose": 0.9}
+    )
+    imputed, imp_diag = impute_missing_pose3d_frames([f0, f1, f2])
+    assert imp_diag["imputed_points"] == 1
+    assert imputed[1].points["nose"][0] == pytest.approx(0.01, abs=1e-6)
+    assert imputed[1].scores["nose"] < 0.5
+
+    # 4. Midline-only trunk landmarks (no bilateral ears) never hallucinate Kabsch roll
+    midline = {
+        "torso_center": np.array([0.0, 0.0, 0.05]),
+        "thorax": np.array([0.045, 0.002, 0.056]),
+        "neck": np.array([0.082, -0.002, 0.064]),
+        "head": np.array([0.112, 0.003, 0.068]),
+        "nose": np.array([0.145, -0.002, 0.064]),
+    }
+    _, roll_mid, _, _ = estimate_rat_v2_root_pose(midline)
+    assert roll_mid == pytest.approx(0.0, abs=1e-9)
+
+    # 5. Exact 2-link analytical sagittal IK recovers exact forward-kinematic joint angles
+    l1, l2 = 0.044, 0.042
+    q1_true, q2_true = -0.35, 1.05
+    paw_x = -l1 * math.sin(q1_true) - l2 * math.sin(q1_true + q2_true)
+    paw_z = -l1 * math.cos(q1_true) - l2 * math.cos(q1_true + q2_true)
+    q1_est, q2_est, abd_est = solve_quadruped_2link_sagittal_ik(
+        (paw_x, 0.0, paw_z), (0.0, 0.0, 0.0), l1, l2
+    )
+    assert q1_est == pytest.approx(q1_true, abs=1e-6)
+    assert q2_est == pytest.approx(q2_true, abs=1e-6)
+    assert abd_est == pytest.approx(0.0, abs=1e-6)
+
+    # 6. Emergent spinal ODE reproduces Bellardita & Kiehn (2015) V0d vs V0v dissociation
+    v0v_walk = run_rat_ncap_rollout(
+        steps=160, behavior="trot", target_speed=0.16, ablation="v0v", seed=7
+    )
+    v0v_trot = run_rat_ncap_rollout(
+        steps=160, behavior="trot", target_speed=0.45, ablation="v0v", seed=7
+    )
+    v0d_walk = run_rat_ncap_rollout(
+        steps=160, behavior="trot", target_speed=0.16, ablation="v0d", seed=7
+    )
+    v0d_trot = run_rat_ncap_rollout(
+        steps=160, behavior="trot", target_speed=0.45, ablation="v0d", seed=7
+    )
+    assert v0v_walk["frames"][-1]["gait"] == "walk"
+    assert v0v_trot["frames"][-1]["gait"] == "bound"
+    assert v0d_walk["frames"][-1]["gait"] == "bound"
+    assert v0d_trot["frames"][-1]["gait"] == "trot"
+
+    # 7. Canonical fly connectome strictly obeys Dale's law on 100% of edges
+    canon = build_canonical_fly_connectome()
+    pop_nt = {p.key: p.neurotransmitter for p in canon.populations}
+    violations = [
+        e
+        for e in canon.connections
+        if e.neurotransmitter is not None and e.neurotransmitter != pop_nt[e.pre]
+    ]
+    assert violations == []
+
+    # 8. Fixed Kuramoto tripod CPG locks to ~180 deg from random phases & blind DN ID works
+    spec = _walking_spec()
+    act_names = spec.name.split("\t")
+    ctrl_w = FlyBrainController(
+        spec, behavior="walk_imitation", dynamics="spiking", seed=7
+    )
+    ctrl_w._leg_phases = np.random.default_rng(17).uniform(0.0, math.tau, 6)
+    trace: dict[str, list[float]] = {nm: [] for nm in act_names}
+    for _ in range(450):
+        a = ctrl_w.step({"walker/touch": np.ones(6)}, dt=0.002)
+        for i_n, nm in enumerate(act_names):
+            trace[nm].append(float(a[i_n]))
+    inf_w = infer_fly_descending_circuit_phenotype(
+        {k: v[200:] for k, v in trace.items()}, dt=0.002
+    )
+    assert inf_w["inferred_circuit"] == "dnp09_forward_walk"
+    assert inf_w["tripod_phase_deg"] > 165.0
+
+    # 9. Balanced opponent MB competition guarantees exact 0.0 naive Trial-0 valence
+    ctrl_0 = FlyBrainController(
+        spec,
+        behavior="walk_imitation",
+        connectome=build_plastic_fly_connectome(spiking=False, seed=7),
+        dynamics="rate",
+        seed=7,
+        enable_plasticity=True,
+        suppress_behavior_drive=True,
+        sparse_mb_kcs=2000,
+    )
+    pat0 = np.random.default_rng(5).exponential(1.0, size=50)
+    for _ in range(35):
+        ctrl_0.step({"walker/touch": np.ones(6), "odor_pattern": pat0}, dt=0.004)
+    assert ctrl_0.rate("DNp09_L") - ctrl_0.rate("MDN") == pytest.approx(0.0, abs=1e-9)
+
+
+def test_round2_root_cause_regressions() -> None:
+    """Lock in all Round 2 adversarial peer-review fixes across lifting, rat_ncap, biomechanics, and fly_brain."""
+    from annolid.simulation.biomechanics import (
+        infer_fly_descending_circuit_phenotype,
+    )
+    from annolid.simulation.fly_brain import (
+        SparseMushroomBodyMemory,
+        build_canonical_fly_connectome,
+    )
+    from annolid.simulation.lifting import Pose3DFrame, impute_missing_pose3d_frames
+    from annolid.simulation.rat_ncap import (
+        RatNCAPController,
+        classify_quadruped_gait,
+    )
+
+    # 1. Frame-index-aware 3D imputation interpolates by true frame_index spacing (not list index)
+    f0 = Pose3DFrame(0, "v.mp4", 0.0, {"nose": (0.0, 0.0, 0.0)}, {"nose": 0.9}, {})
+    f2 = Pose3DFrame(2, "v.mp4", 0.04, {}, {}, {})
+    f8 = Pose3DFrame(8, "v.mp4", 0.16, {"nose": (8.0, 0.0, 0.0)}, {"nose": 0.9}, {})
+    imp, _ = impute_missing_pose3d_frames(
+        [f0, f2, f8], labels=["nose"], max_gap_frames=8
+    )
+    assert imp[1].points["nose"][0] == pytest.approx(2.0, abs=1e-6)
+
+    # 2. classify_quadruped_gait classifies transitional 0.50 m/s gallop rather than falling through to walk
+    assert (
+        classify_quadruped_gait(
+            speed_mps=0.50,
+            phase_offsets_rel_fr={"FR": 0.0, "FL": 0.25, "HL": 0.75, "HR": 0.50},
+            stance_fraction=0.55,
+        )
+        == "gallop"
+    )
+
+    # 3. RatNCAPController.compute_keypoints_3d respects torso roll
+    r_ctrl = RatNCAPController()
+    r_ctrl.roll = 0.0
+    kp_flat = r_ctrl.compute_keypoints_3d()
+    r_ctrl.roll = 0.35
+    kp_roll = r_ctrl.compute_keypoints_3d()
+    assert abs(kp_roll["left_ear"][2] - kp_flat["left_ear"][2]) > 0.003
+
+    # 4. analytical_2link maps posture-centered offsets into qpos without clipping elbows to +40 deg
+    r_trot = run_rat_ncap_rollout(steps=60, behavior="trot", target_speed=0.50, seed=7)
+    ik_2l = solve_rat_v2_ik_frame(
+        r_trot["frames"][-1]["keypoints_3d"],
+        limb_ik_mode="analytical_2link",
+        temporal_regularization=0.0,
+    )
+    assert "nominal_limb_angles_rad" in ik_2l
+    assert ik_2l["joint_limit_violations"] == 0
+
+    # 5. Full 7-edge bipartite tripod metric rejects a synthetic non-tripod pacing gait
+    t = np.arange(300) * 0.002
+    pace_tr = {}
+    for lg in ("T1_left", "T2_left", "T3_left", "T1_right", "T2_right", "T3_right"):
+        ph = 0.0 if lg.endswith("_left") else math.pi
+        pace_tr[f"coxa_{lg}"] = 0.35 * np.sin(math.tau * 10.0 * t + ph)
+        pace_tr[f"coxa_twist_{lg}"] = -0.35 * np.cos(math.tau * 10.0 * t + ph)
+        pace_tr[f"adhere_claw_{lg}"] = (np.sin(math.tau * 10.0 * t + ph) < 0.0).astype(
+            float
+        )
+    pace_tr["femur_T2_left"] = np.zeros_like(t)
+    pace_tr["femur_T2_right"] = np.zeros_like(t)
+    inf_pace = infer_fly_descending_circuit_phenotype(pace_tr, dt=0.002)
+    assert inf_pace["tripod_phase_deg"] < 95.0
+    assert inf_pace["inferred_circuit"] == "non_tripod_gait"
+
+    # 6. Anatomical MDN -> Pair1 -| DNp09 & Tarsal_Contact_L/R (with FeCO_Load alias)
+    canon = build_canonical_fly_connectome()
+    names = {p.cell_type for p in canon.populations}
+    assert "Tarsal_Contact_L" in names and "VNC_MDN_Inh" not in names
+    spec = _walking_spec()
+    c_mdn = FlyBrainController(
+        spec, behavior="walk_imitation", connectome=canon, dynamics="rate", seed=7
+    )
+    c_mdn.stimulate_cell_type("MDN", 2.2, duration_sec=0.3)
+    for _ in range(100):
+        c_mdn.step({"walker/touch": np.ones(6)}, dt=0.002)
+    assert c_mdn.rate("Pair1") > 0.70
+    assert c_mdn.rate("DNp09_L") < 0.05
+    assert c_mdn.rate("FeCO_Load_L") == pytest.approx(c_mdn.rate("Tarsal_Contact_L"))
+
+    # 7. SparseMushroomBodyMemory.reset_state() and record_spikes=False preserve spike count
+    mb = SparseMushroomBodyMemory(
+        n_pns=50, n_kcs=200, active_fraction=0.10, spiking_kcs=True, seed=3
+    )
+    p = np.random.default_rng(3).exponential(1.0, size=50)
+    mb.encode_odor(p, step_dt=0.030, record_spikes=True)
+    n_before = mb.diagnostics()["kc_total_spikes"]
+    assert n_before > 0
+    mb.reset_state(clear_eligibility=True)
+    assert float(np.max(np.abs(mb.eligibility))) == 0.0
+    mb.encode_odor(p, step_dt=0.030, record_spikes=False)
+    assert mb.diagnostics()["kc_total_spikes"] == n_before
+
+
+def test_round3_root_cause_regressions() -> None:
+    """Regression coverage for Round 3 peer-review code catches."""
+    from annolid.simulation.fly_brain import (
+        SparseSynapticWeights,
+        build_canonical_fly_connectome,
+    )
+    from annolid.simulation.rat_ncap import RatRhythmGenerationCircuit
+
+    # 1. solve_rat_v2_ik_frame posture centering is strictly invariant to elevated world-Z floor
+    r_trot = run_rat_ncap_rollout(steps=50, behavior="trot", target_speed=0.50, seed=7)
+    kp0 = r_trot["frames"][-1]["keypoints_3d"]
+    kp_elev = {k: [v[0], v[1], v[2] + 0.50] for k, v in kp0.items()}
+    ik0 = solve_rat_v2_ik_frame(kp0, limb_ik_mode="analytical_2link")
+    ik_e = solve_rat_v2_ik_frame(kp_elev, limb_ik_mode="analytical_2link")
+    assert np.allclose(ik0["qpos"], ik_e["qpos"], atol=1e-6)
+
+    # 2. Low-speed bounding (0.05..0.16 m/s) is classified as V0 deficit, never intact_bound
+    r_low_b = run_rat_ncap_rollout(
+        steps=140,
+        behavior="trot",
+        target_speed=0.10,
+        ablation="v0v_v0d",
+        ablation_scale=0.0,
+        seed=7,
+    )
+    inf_low_b = infer_spinal_circuit_phenotype(
+        [f["keypoints_3d"] for f in r_low_b["frames"][40:]], dt=0.02
+    )
+    assert inf_low_b["phenotype_class"] == "v0_commissural_deficit_phenotype"
+    assert inf_low_b["v0_integrity_index"] < 0.35
+
+    # 3. FeCO_Load_L alias works in set_ablation()
+    canon = build_canonical_fly_connectome()
+    spec = _walking_spec()
+    c_ab = FlyBrainController(
+        spec, behavior="walk_imitation", connectome=canon, dynamics="rate", seed=7
+    )
+    c_ab.set_ablation("FeCO_Load_L", 0.0)
+    for _ in range(40):
+        c_ab.step({"walker/touch": np.ones(6)}, dt=0.002)
+    assert c_ab.rate("Tarsal_Contact_L") == 0.0
+
+    # 4. FlyBrainController preserves float32 state vectors across reset() and step()
+    for dyn in ("spiking", "rate"):
+        c_f32 = FlyBrainController(
+            spec, behavior="walk_imitation", connectome=canon, dynamics=dyn, seed=7
+        )
+        n_nodes = c_f32._num_nodes
+        c_f32._base_weights = SparseSynapticWeights(
+            (n_nodes, n_nodes),
+            c_f32._base_weights._post_idx,
+            np.repeat(
+                np.arange(n_nodes, dtype=np.int32),
+                np.diff(c_f32._base_weights._pre_indptr),
+            ),
+            c_f32._base_weights._data,
+            dtype=np.float32,
+        )
+        c_f32._weights = c_f32._base_weights
+        c_f32._state_dtype = np.dtype(np.float32)
+        c_f32._tau = c_f32._tau.astype(np.float32)
+        c_f32._bias = c_f32._bias.astype(np.float32)
+        c_f32._node_activity_scale = c_f32._node_activity_scale.astype(np.float32)
+        c_f32._voltage = c_f32._voltage.astype(np.float32)
+        c_f32._rates = c_f32._rates.astype(np.float32)
+        c_f32._syn_conductance = c_f32._syn_conductance.astype(np.float32)
+        c_f32._refractory_rem = c_f32._refractory_rem.astype(np.float32)
+        c_f32.reset()
+        assert c_f32._voltage.dtype == np.float32
+        c_f32.step({"walker/touch": np.ones(6)}, dt=0.002)
+        assert c_f32._voltage.dtype == np.float32
+        assert c_f32._rates.dtype == np.float32
+        assert c_f32._syn_conductance.dtype == np.float32
+        assert c_f32._refractory_rem.dtype == np.float32
+
+    # 5. RatRhythmGenerationCircuit composite osc lognormal noise has exact log-std sigma_syn
+    prod_vals = []
+    for sd in range(1000, 2200):
+        rg = RatRhythmGenerationCircuit(rg_noise_std=0.40, seed=sd)
+        s_glob = abs(rg.weights["osc_flxext_i"] / rg._base_weights["osc_flxext_i"])
+        prod_vals.append(s_glob * rg.limb_weight_scales["FR"]["osc"])
+    assert abs(float(np.std(np.log(prod_vals))) - 0.40) < 0.03

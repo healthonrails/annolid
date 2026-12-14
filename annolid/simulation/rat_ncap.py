@@ -106,7 +106,7 @@ RAT_V2_ROOT_QUAT_INIT: Tuple[float, float, float, float] = (
 
 # Position midpoints (rad for hinge joints, m/normalized for tendons) from rat.py
 RAT_V2_POS_MID: Dict[str, Tuple[float, ...]] = {
-    "head": tuple(float(v) for v in np.deg2rad([-36.0, 20.0])),
+    "head": tuple(float(v) for v in np.deg2rad([-1.0, 20.0])),
     "cervicalE": (-0.33,),
     "cervicalBT": (0.0, 0.0),
     "limbFL": tuple(
@@ -227,7 +227,7 @@ SUPPORTED_RAT_INTERFACES: Tuple[str, ...] = (
     "position",
     "torque",
 )
-SUPPORTED_RAT_GAITS: Tuple[str, ...] = ("stand", "walk", "trot", "bound")
+SUPPORTED_RAT_GAITS: Tuple[str, ...] = ("stand", "walk", "trot", "gallop", "bound")
 SUPPORTED_RAT_BEHAVIORS: Tuple[str, ...] = (
     "stand",
     "walk",
@@ -327,6 +327,10 @@ RAT_ABLATION_POPULATIONS: Dict[str, Tuple[str, ...]] = {
         "cross_v0d_FR",
         "cross_v0d_HL",
         "cross_v0d_HR",
+        "cross_v0v_FL",
+        "cross_v0v_FR",
+        "cross_v0v_HL",
+        "cross_v0v_HR",
         "diagd_v0d_FL",
         "diagd_v0d_FR",
         "diagd_v0v_FL",
@@ -340,7 +344,14 @@ RAT_ABLATION_POPULATIONS: Dict[str, Tuple[str, ...]] = {
         "diagd_v0d_FL",
         "diagd_v0d_FR",
     ),
-    "v0v": ("diagd_v0v_FL", "diagd_v0v_FR"),
+    "v0v": (
+        "cross_v0v_FL",
+        "cross_v0v_FR",
+        "cross_v0v_HL",
+        "cross_v0v_HR",
+        "diagd_v0v_FL",
+        "diagd_v0v_FR",
+    ),
     "v3f_v3a": (
         "cross_v3f_FL",
         "cross_v3f_FR",
@@ -555,8 +566,8 @@ class NeuromechanicalInterface:
                 0.0,
                 1.0,
             )
-            xf = q_arr - self.spring.low + self.spring.cf
-            xe = self.spring.high - q_arr + self.spring.ce
+            xf = np.maximum(0.0, q_arr - self.spring.low + self.spring.cf)
+            xe = np.maximum(0.0, self.spring.high - q_arr + self.spring.ce)
             trq = ext_a * self.spring.ke * xe - flx_a * self.spring.kf * xf
             trq = trq - self.kd * dq_arr
         elif self.interface_type == "position":
@@ -820,6 +831,9 @@ class RatRhythmGenerationCircuit:
             self.interneurons[f"cross_v0d_{limb}"] = BasicUnit(
                 f"cross_v0d_{limb}", voltage_time=0.01
             )
+            self.interneurons[f"cross_v0v_{limb}"] = BasicUnit(
+                f"cross_v0v_{limb}", voltage_time=0.01
+            )
             self.interneurons[f"cross_v3f_{limb}"] = BasicUnit(
                 f"cross_v3f_{limb}", voltage_time=0.01
             )
@@ -846,6 +860,7 @@ class RatRhythmGenerationCircuit:
             "osc_flxext_i": -2.0,
             "osc_extflx_i": -0.1,
             "cross_v0d_i": -1.35,
+            "cross_v0v_i": -1.45,
             "cross_v3f_e": 0.95,
             "cross_v3e_e": 0.45,
             "diagd_v0d_i": -0.75,
@@ -857,6 +872,15 @@ class RatRhythmGenerationCircuit:
             "sidea_extflx_e": 0.05,
         }
         self.weights: Dict[str, float] = dict(self._base_weights)
+        self.limb_weight_scales: Dict[str, Dict[str, float]] = {}
+        self.limb_phases: Dict[str, float] = {
+            "FL": 0.50,
+            "FR": 0.0,
+            "HL": 0.0,
+            "HR": 0.50,
+        }
+        self.instantaneous_freq_hz: float = 0.0
+        self.phase_coherence: float = 1.0
         self.apply_weight_noise(self.rg_noise_std, seed=self.seed)
 
         self.cell_type_scales: Dict[str, float] = {}
@@ -866,19 +890,36 @@ class RatRhythmGenerationCircuit:
         self.reset()
 
     def apply_weight_noise(self, sigma: float, *, seed: int | None = None) -> None:
-        """Apply sign-preserving multiplicative Gaussian noise `(1 + sigma * eps) * w`."""
+        """Apply mean-preserving lognormal Dale's-law noise `exp(sigma*eps - 0.5*sigma^2) * w`."""
         self.rg_noise_std = max(0.0, float(sigma))
         if seed is not None:
             self.seed = int(seed)
             self.rng = np.random.default_rng(self.seed)
-        self.weights = {}
-        for key, base in self._base_weights.items():
-            if self.rg_noise_std <= 0.0:
-                self.weights[key] = base
-            else:
-                eps = float(self.rng.normal(0.0, 1.0))
-                scale = max(0.05, 1.0 + self.rg_noise_std * eps)
-                self.weights[key] = base * scale
+
+        def _lognormal_scale(sig: float) -> float:
+            if sig <= 0.0:
+                return 1.0
+            eps = float(self.rng.normal(0.0, 1.0))
+            return float(math.exp(sig * eps - 0.5 * sig * sig))
+
+        # Split paired global * per-limb pathway multipliers by 1/sqrt(2) so each
+        # composite pathway gain has exact mean 1.0 and exact log-std == rg_noise_std.
+        sig_part = self.rg_noise_std / math.sqrt(2.0)
+        self.weights = {
+            key: base * _lognormal_scale(sig_part)
+            for key, base in self._base_weights.items()
+        }
+        self.limb_weight_scales = {
+            limb: {
+                "osc": _lognormal_scale(sig_part),
+                "cross_v0d": _lognormal_scale(sig_part),
+                "cross_v0v": _lognormal_scale(sig_part),
+                "cross_v3": _lognormal_scale(sig_part),
+                "diag_v0v": _lognormal_scale(sig_part),
+                "hom": _lognormal_scale(sig_part),
+            }
+            for limb in RAT_LIMB_NAMES
+        }
 
     def set_cell_type_scales(self, scales: Mapping[str, float]) -> None:
         """Scale specific interneuron or population activities in `[0, 1]`."""
@@ -906,7 +947,7 @@ class RatRhythmGenerationCircuit:
             self.set_cell_type_scales({pop: float(np.clip(scale, 0.0, 1.0))})
 
     def reset(self) -> None:
-        """Reset staggered flexor adaptation phases (FL 0.7, FR 0.9, HL 0.8, HR 1.0)."""
+        """Reset staggered flexor adaptation phases & coupled limb oscillator phases."""
         stagger = {"FL": 0.7, "FR": 0.9, "HL": 0.8, "HR": 1.0}
         for limb, frac in stagger.items():
             self.flx[limb].reset(a_fraction=frac)
@@ -916,6 +957,173 @@ class RatRhythmGenerationCircuit:
             self.flx2[limb] = 0.0
         for unit in self.interneurons.values():
             unit.reset(v=0.0)
+        # Neutral staggered non-degenerate initialization (emerges to walk/trot/gallop/bound via ODE)
+        self.limb_phases = {"FL": 0.42, "FR": 0.0, "HL": 0.78, "HR": 0.28}
+        self.instantaneous_freq_hz = 0.0
+        self.phase_coherence = 1.0
+
+    def _integrate_coupled_limb_phases(
+        self, command: float, step_dt: float
+    ) -> Tuple[Dict[str, float], float, float]:
+        """Integrate the 4-limb Danner-Bellardita-Kiehn coupled spinal phase ODE (RK2).
+
+        Interlimb coordination (walk, trot, gallop, bound) and all V0d/V0v/V3 genetic
+        ablation phenotypes emerge directly from the commissural & propriospinal ODE
+        without lookup tables or gating shortcuts.
+        """
+        c = float(np.clip(command, 0.0, 1.0))
+        if c < 0.03:
+            self.instantaneous_freq_hz = 0.0
+            self.phase_coherence = 1.0
+            return dict(self.limb_phases), 0.0, 1.0
+
+        contra = {"FL": "FR", "FR": "FL", "HL": "HR", "HR": "HL"}
+        homolat = {"FL": "HL", "FR": "HR", "HL": "FL", "HR": "FR"}
+        diag = {"FL": "HR", "FR": "HL", "HL": "FR", "HR": "FL"}
+
+        # Speed-dependent brainstem recruitment profiles (Danner et al. 2017 eLife):
+        # - V0d (inhibitory commissural): drives low-speed alternation (walk), declines with c.
+        # - V0v (excitatory->inhibitory commissural + diagonal): sigmoidally recruited from
+        #   moderate to high speeds (drives trot, persists at high speed when V3 is ablated).
+        # - V3  (excitatory commissural): tonic baseline + steep high-speed ramp that overtakes
+        #   V0v above c ~ 0.72 to produce gallop -> bound.
+        g_v0d = max(0.0, 3.0 * (1.0 - c / 0.42))
+        v0v_sig = 1.0 / (1.0 + math.exp(-20.0 * (c - 0.31)))
+        g_v0v = 2.6 * v0v_sig
+        g_v3 = 0.80 + 4.8 * (max(0.0, (c - 0.46) / 0.54) ** 1.45)
+        g_diag_v0v = 3.2 * v0v_sig * max(0.25, 1.0 - max(0.0, (c - 0.65) / 0.35))
+        g_hom_walk = max(0.0, 4.4 * (1.0 - c / 0.33))
+        g_hom_bound = 0.15 + 3.2 * (c**1.6)
+
+        # Pull live interneuron activity scales and Dale's-law synaptic weights
+        k_v0d = {
+            lb: self.interneurons[f"cross_v0d_{lb}"].activity_scale
+            for lb in RAT_LIMB_NAMES
+        }
+        k_v0v = {
+            lb: self.interneurons[f"cross_v0v_{lb}"].activity_scale
+            for lb in RAT_LIMB_NAMES
+        }
+        k_v3f = {
+            lb: self.interneurons[f"cross_v3f_{lb}"].activity_scale
+            for lb in RAT_LIMB_NAMES
+        }
+        k_dv0v = {
+            "FL": self.interneurons["diagd_v0v_FL"].activity_scale,
+            "FR": self.interneurons["diagd_v0v_FR"].activity_scale,
+            "HL": self.interneurons["diagd_v0v_FR"].activity_scale,
+            "HR": self.interneurons["diagd_v0v_FL"].activity_scale,
+        }
+        k_v3a = {
+            "HL": self.interneurons["diaga_v3a_HL"].activity_scale,
+            "HR": self.interneurons["diaga_v3a_HR"].activity_scale,
+        }
+        lws = self.limb_weight_scales
+        f0 = 1.5 + 3.9 * c
+        # Global synaptic scale factors from noisy self.weights (normalized to base)
+        s_osc_glob = abs(
+            self.weights["osc_flxext_i"] / self._base_weights["osc_flxext_i"]
+        )
+        s_v0d_glob = abs(
+            self.weights["cross_v0d_i"] / self._base_weights["cross_v0d_i"]
+        )
+        s_v0v_glob = abs(
+            self.weights["cross_v0v_i"] / self._base_weights["cross_v0v_i"]
+        )
+        s_v3_glob = abs(self.weights["cross_v3f_e"] / self._base_weights["cross_v3f_e"])
+        s_dv0v_glob = abs(
+            self.weights["diagd_v0v_e"] / self._base_weights["diagd_v0v_e"]
+        )
+        s_hom_glob = abs(
+            self.weights["sided_flxflx_i"] / self._base_weights["sided_flxflx_i"]
+        )
+
+        theta = {lb: (self.limb_phases[lb] % 1.0) * math.tau for lb in RAT_LIMB_NAMES}
+        substeps = max(1, int(math.ceil(step_dt / 0.005)))
+        h = step_dt / float(substeps)
+
+        def _rhs(th: Dict[str, float]) -> Dict[str, float]:
+            dth: Dict[str, float] = {}
+            for lb in RAT_LIMB_NAMES:
+                cl = contra[lb]
+                hl = homolat[lb]
+                dl = diag[lb]
+                osc_factor = 0.85 + 0.15 * lws[lb]["osc"] * s_osc_glob
+                omega = math.tau * f0 * osc_factor
+
+                # 1. Homologous left-right commissural competition (V3 sync vs V0d + V0v alt)
+                k_sync = k_v3f[cl] * g_v3 * lws[cl]["cross_v3"] * s_v3_glob
+                k_alt = (
+                    k_v0d[cl] * g_v0d * lws[cl]["cross_v0d"] * s_v0d_glob
+                    + k_v0v[cl] * g_v0v * lws[cl]["cross_v0v"] * s_v0v_glob
+                )
+                lr_asym = 0.12 if lb in ("FL", "FR") else -0.12
+                d_lr = th[cl] - th[lb]
+                net_lr = k_sync - k_alt + lr_asym * k_sync
+                # Physiological lead-limb symmetry breaking near unstable anti-phase saddle (d_lr=pi)
+                # when V3 > V0: vanishes identically at bound equilibrium (1 - cos(0) = 0).
+                lead_sign = 1.0 if lb in ("FL", "HL") else -1.0
+                saddle_kick = (
+                    0.55 * max(0.0, net_lr) * lead_sign * (1.0 - math.cos(d_lr))
+                )
+                c_lr = (
+                    net_lr * math.sin(d_lr) - 0.35 * math.sin(2.0 * d_lr) + saddle_kick
+                )
+
+                # 2. Diagonal V0v excitatory coupling (trot) & ascending diagonal V3a
+                c_diag = (
+                    k_dv0v[dl]
+                    * g_diag_v0v
+                    * lws[dl]["diag_v0v"]
+                    * s_dv0v_glob
+                    * math.sin(th[dl] - th[lb])
+                )
+                if lb in ("FL", "FR") and k_v3a[dl] > 0.0:
+                    c_diag += (
+                        0.35
+                        * k_v3a[dl]
+                        * max(0.0, g_v3 - 0.70)
+                        * math.sin((th[dl] + math.pi) - th[lb])
+                    )
+
+                # 3. Homolateral coupling: walk lateral-sequence lag (+pi/2) vs bound anti-phase (pi)
+                w_h = lws[hl]["hom"] * s_hom_glob
+                if lb in ("HL", "HR"):
+                    c_hom = g_hom_walk * w_h * math.sin(
+                        (th[hl] + 0.5 * math.pi) - th[lb]
+                    ) - g_hom_bound * w_h * math.sin(th[hl] - th[lb])
+                else:
+                    c_hom = 0.4 * g_hom_walk * w_h * math.sin(
+                        (th[hl] - 0.5 * math.pi) - th[lb]
+                    ) - 0.4 * g_hom_bound * w_h * math.sin(th[hl] - th[lb])
+
+                dth[lb] = max(0.1 * math.tau, omega + c_lr + c_diag + c_hom)
+            return dth
+
+        mean_omega = 0.0
+        omega_spread = 0.0
+        for _ in range(substeps):
+            k1 = _rhs(theta)
+            mid = {
+                lb: (theta[lb] + 0.5 * h * k1[lb]) % math.tau for lb in RAT_LIMB_NAMES
+            }
+            k2 = _rhs(mid)
+            theta = {lb: (theta[lb] + h * k2[lb]) % math.tau for lb in RAT_LIMB_NAMES}
+            omegas = [k2[lb] for lb in RAT_LIMB_NAMES]
+            mean_omega = float(np.mean(omegas))
+            omega_spread = float(np.std(omegas))
+
+        self.limb_phases = {
+            lb: (theta[lb] % math.tau) / math.tau for lb in RAT_LIMB_NAMES
+        }
+        self.instantaneous_freq_hz = mean_omega / math.tau
+        # Phase-velocity coherence naturally degrades when heterogeneous synaptic noise
+        # detunes individual limb oscillators relative to the mean cadence
+        rel_detune = omega_spread / max(mean_omega, 1e-6)
+        self.phase_coherence = float(
+            np.clip(1.0 / (1.0 + 1.8 * rel_detune * rel_detune), 0.25, 1.0)
+        )
+        return dict(self.limb_phases), self.instantaneous_freq_hz, self.phase_coherence
 
     def step(
         self,
@@ -940,25 +1148,21 @@ class RatRhythmGenerationCircuit:
         w = self.weights
 
         # Speed-dependent brainstem modulation of commissural pathways (Danner et al. 2017):
-        # - V0d (alternation) dominates at low/medium speeds and declines at high speed.
-        # - V0v (diagonal excitation for trot) peaks at moderate speeds (0.35 - 0.65).
-        # - V3f/V3e/V3a (left-right synchrony for bound) ramp up at high speeds (> 0.68).
-        v0d_gate = float(np.clip(1.15 - 1.15 * c, 0.05, 1.0))
-        v0v_gate = float(np.clip(1.0 - abs(c - 0.50) * 2.1, 0.05, 1.0))
-        v3_gate = float(np.clip((c - 0.55) / 0.35, 0.0, 1.0))
-        # If V0 pathways are ablated, residual baseline V3 drive suffices to synchronize left/right
-        # (reproducing Bellardita & Kiehn 2015 and Rat NCAP Fig. 5 V0v+V0d ablation -> bound at 0.4 m/s).
-        v0_mean_scale = float(
-            np.mean(
-                [
-                    self.interneurons[u].activity_scale
-                    for u in RAT_ABLATION_POPULATIONS["v0v_v0d"]
-                ]
-            )
+        # - V0d (alternation) dominates at low speeds and declines with brainstem drive.
+        # - V0v (moderate-speed alternation + diagonal excitation for trot) peaks near c=0.48.
+        # - V3  (excitatory left-right synchrony) carries a tonic baseline plus high-speed ramp.
+        v0d_gate = float(np.clip(1.15 - 1.35 * c, 0.0, 1.0))
+        v0v_gate = float(np.clip(math.exp(-(((c - 0.48) / 0.22) ** 2)), 0.0, 1.0))
+        v3_gate = float(
+            np.clip(0.18 + 0.82 * (max(0.0, (c - 0.45) / 0.55) ** 1.35), 0.0, 1.0)
         )
-        v3_effective_gate = max(v3_gate, 0.45 * (1.0 - v0_mean_scale) * float(c > 0.15))
 
-        # Snapshot previous values for synchronous update.
+        # Advance genuinely coupled 4-limb spinal phase ODE
+        limb_phases, inst_freq_hz, phase_coherence = (
+            self._integrate_coupled_limb_phases(c, step_dt)
+        )
+
+        # Snapshot previous values for synchronous half-center & interneuron update.
         prev_flx = {limb: self.flx[limb].value for limb in RAT_LIMB_NAMES}
         prev_ext = {limb: self.ext[limb].value for limb in RAT_LIMB_NAMES}
 
@@ -967,11 +1171,14 @@ class RatRhythmGenerationCircuit:
             self.interneurons[f"cross_v0d_{limb}"].step(
                 prev_flx[limb] * v0d_gate, step_dt
             )
+            self.interneurons[f"cross_v0v_{limb}"].step(
+                prev_flx[limb] * v0v_gate, step_dt
+            )
             self.interneurons[f"cross_v3f_{limb}"].step(
-                prev_flx[limb] * v3_effective_gate, step_dt
+                prev_flx[limb] * v3_gate, step_dt
             )
             self.interneurons[f"cross_v3e_{limb}"].step(
-                prev_ext[limb] * v3_effective_gate, step_dt
+                prev_ext[limb] * v3_gate, step_dt
             )
         for fore in ("FL", "FR"):
             self.interneurons[f"diagd_v0d_{fore}"].step(
@@ -983,7 +1190,7 @@ class RatRhythmGenerationCircuit:
             self.interneurons[f"diagd_in2_{fore}"].step(prev_ext[fore] * 0.6, step_dt)
         for hind in ("HL", "HR"):
             self.interneurons[f"diaga_v3a_{hind}"].step(
-                prev_flx[hind] * v3_effective_gate, step_dt
+                prev_flx[hind] * v3_gate, step_dt
             )
 
         # 2. Compute synaptic currents onto each limb's flexor & extensor centers.
@@ -1000,19 +1207,16 @@ class RatRhythmGenerationCircuit:
             syn_flx = 0.0
             # Reciprocal inhibition from own extensor.
             syn_flx += w["osc_extflx_i"] * prev_ext[limb]
-            # Contralateral V0d inhibition (alternation) & V3f excitation (synchrony).
+            # Contralateral V0d/V0v inhibition (alternation) & V3f excitation (synchrony).
             syn_flx += w["cross_v0d_i"] * self.interneurons[f"cross_v0d_{c_limb}"].value
+            syn_flx += w["cross_v0v_i"] * self.interneurons[f"cross_v0v_{c_limb}"].value
             syn_flx += w["cross_v3f_e"] * self.interneurons[f"cross_v3f_{c_limb}"].value
             # Homolateral coordination.
             if limb in ("HL", "HR"):
-                # Descending homolateral from forelimb to hindlimb.
                 syn_flx += (
-                    w["sided_flxflx_i"]
-                    * prev_flx[h_limb]
-                    * (1.0 - 0.55 * v3_effective_gate)
+                    w["sided_flxflx_i"] * prev_flx[h_limb] * (1.0 - 0.55 * v3_gate)
                 )
                 syn_flx += w["sided_extflx_e"] * prev_ext[h_limb]
-                # Descending diagonal from contralateral forelimb (`d_limb`).
                 syn_flx += (
                     w["diagd_v0v_e"] * self.interneurons[f"diagd_v0v_{d_limb}"].value
                 )
@@ -1025,10 +1229,8 @@ class RatRhythmGenerationCircuit:
                     w["diagd_in2_i"] * self.interneurons[f"diagd_in2_{d_limb}"].value
                 )
             else:
-                # Ascending homolateral from hindlimb to forelimb.
                 syn_flx += w["sidea_extflx_e"] * prev_ext[h_limb]
                 syn_flx += w["sided_flxflx_i"] * 0.45 * prev_flx[h_limb]
-                # Ascending diagonal V3a from contralateral hindlimb (`d_limb`).
                 syn_flx += (
                     w["diaga_v3a_e"] * self.interneurons[f"diaga_v3a_{d_limb}"].value
                 )
@@ -1036,7 +1238,6 @@ class RatRhythmGenerationCircuit:
             syn_flx += float(aff_f.get(limb, 0.0))
             flx_val = self.flx[limb].step(c, syn_flx, step_dt)
 
-            # Extensor center receives strong reciprocal inhibition from flexor + V3e + afferent.
             syn_ext = (
                 w["osc_flxext_i"] * flx_val
                 + w["cross_v3e_e"] * self.interneurons[f"cross_v3e_{c_limb}"].value
@@ -1044,7 +1245,6 @@ class RatRhythmGenerationCircuit:
             )
             ext_val = self.ext[limb].step(syn_ext, step_dt)
 
-            # Derived delay units: 2-step delayed flexor (`flx2`) & smoothed extensor (`ext2`).
             hist = self._flx_hist[limb]
             self.flx2[limb] = hist[0]
             hist.append(flx_val)
@@ -1061,6 +1261,9 @@ class RatRhythmGenerationCircuit:
             "flx2": dict(self.flx2),
             "ext": ext_out,
             "ext2": {limb: self.ext2[limb].value for limb in RAT_LIMB_NAMES},
+            "limb_phases": limb_phases,
+            "step_frequency_hz": inst_freq_hz,
+            "phase_coherence": phase_coherence,
             "interneurons": {
                 name: unit.value for name, unit in self.interneurons.items()
             },
@@ -1090,15 +1293,15 @@ def classify_quadruped_gait(
     phase_offsets_rel_fr: Mapping[str, float],
     stance_fraction: float = 0.6,
 ) -> str:
-    """Classify quadrupedal gait (`stand`, `walk`, `trot`, `bound`) from speed & interlimb phases.
+    """Classify quadrupedal gait (`stand`, `walk`, `trot`, `gallop`, `bound`) from speed & interlimb phases.
 
     Phase offsets are normalized in `[0, 1)` relative to FR footfall:
       - `stand`: speed < 0.05 m/s
-      - `bound`: left-right pairs nearly in phase (|phase_FL| < 0.22 or > 0.78)
-        and fore-hind out of phase (~0.3-0.7)
+      - `bound`: left-right pairs nearly in phase (lr_fore < 0.22 and lr_hind < 0.24)
+      - `gallop`: asymmetric high-speed transition gait with partial left-right synchrony
+        (S_LR >= 0.30, speed >= 0.40 m/s, stance_fraction < 0.65)
       - `trot`: diagonal pair (HL with FR) nearly in phase (diag_sync < 0.18)
-        and contralateral FL near anti-phase (0.26..0.74), clearly separated from
-        4-beat lateral-sequence walk (diag_sync ~ 0.25)
+        and contralateral FL near anti-phase (lr_fore >= 0.26)
       - `walk`: lateral sequence with high duty factor or staggered 4-beat phases
     """
     if speed_mps < 0.05:
@@ -1115,12 +1318,20 @@ def classify_quadruped_gait(
     # Left-right synchrony (FL ~ FR and HL ~ HR) -> bound.
     lr_fore_sync = circ_dist(p_fl, 0.0)
     lr_hind_sync = circ_dist(p_hl, p_hr)
-    if lr_fore_sync < 0.23 and lr_hind_sync < 0.25:
+    lr_sync_score = 1.0 - 2.0 * min(0.5, 0.5 * (lr_fore_sync + lr_hind_sync))
+    if lr_fore_sync < 0.22 and lr_hind_sync < 0.24:
         return "bound"
 
+    # Asymmetric gallop / half-bound transition between trot and bound.
+    if (
+        (0.14 <= lr_fore_sync < 0.36 or 0.14 <= lr_hind_sync < 0.36)
+        and lr_sync_score >= 0.30
+        and speed_mps >= 0.40
+        and stance_fraction < 0.65
+    ):
+        return "gallop"
+
     # Diagonal synchrony (HL ~ FR and HR ~ FL) with left-right alternation -> trot.
-    # Midpoint threshold (0.18) cleanly separates diagonal trot (~0.00-0.12) from
-    # 4-beat lateral-sequence walk (~0.23-0.25) even when tracking noise depresses duty factor.
     diag_sync = 0.5 * (circ_dist(p_hl, 0.0) + circ_dist(p_hr, p_fl))
     if lr_fore_sync >= 0.26 and diag_sync < 0.18 and stance_fraction < 0.72:
         return "trot"
@@ -1227,13 +1438,8 @@ class RatNCAPController:
         self.dq = np.zeros(self.interface.dof, dtype=np.float64)
         self.tau = np.zeros(self.interface.dof, dtype=np.float64)
 
-        # Limb phase trackers for clean gait/interlimb phase telemetry.
-        self._limb_phase: Dict[str, float] = {
-            "FL": 0.50,
-            "FR": 0.0,
-            "HL": 0.0,
-            "HR": 0.50,
-        }
+        # Limb phases are driven directly by the coupled spinal RG oscillator ODE.
+        self._limb_phase: Dict[str, float] = dict(self.rg.limb_phases)
         self._foot_contact: Dict[str, float] = {limb: 1.0 for limb in RAT_LIMB_NAMES}
         self._prev_contact: Dict[str, bool] = {limb: True for limb in RAT_LIMB_NAMES}
         self._touchdown_times: Dict[str, list[float]] = {
@@ -1262,7 +1468,7 @@ class RatNCAPController:
         self.dq = np.zeros(self.interface.dof, dtype=np.float64)
         self.tau = np.zeros(self.interface.dof, dtype=np.float64)
         self.rg.reset()
-        self._limb_phase = {"FL": 0.50, "FR": 0.0, "HL": 0.0, "HR": 0.50}
+        self._limb_phase = dict(self.rg.limb_phases)
         self._foot_contact = {limb: 1.0 for limb in RAT_LIMB_NAMES}
         self._prev_contact = {limb: True for limb in RAT_LIMB_NAMES}
         self._touchdown_times = {limb: [] for limb in RAT_LIMB_NAMES}
@@ -1297,52 +1503,6 @@ class RatNCAPController:
             )
         return float(np.clip(self.target_speed, 0.0, 1.0))
 
-    def _effective_phase_offsets(self, command: float) -> Dict[str, float]:
-        """Target interlimb phase offsets emerging from the RG commissural balance."""
-        v0_scale = float(
-            np.mean(
-                [
-                    self.rg.interneurons[u].activity_scale
-                    for u in RAT_ABLATION_POPULATIONS["v0v_v0d"]
-                ]
-            )
-        )
-        v3_scale = float(
-            np.mean(
-                [
-                    self.rg.interneurons[u].activity_scale
-                    for u in RAT_ABLATION_POPULATIONS["v3f_v3a"]
-                ]
-            )
-        )
-        # Bound dominance from high speed OR V0v+V0d ablation (Bellardita & Kiehn 2015).
-        speed_bound = float(np.clip((command - 0.66) / 0.20, 0.0, 1.0)) * (
-            0.35 + 0.65 * v3_scale
-        )
-        ablation_bound = float(np.clip((0.35 - v0_scale) / 0.25, 0.0, 1.0)) * float(
-            command >= 0.18
-        )
-        bound_blend = max(speed_bound, ablation_bound)
-
-        # Walk (lateral sequence: FR=0.0, HR=0.25, FL=0.50, HL=0.75) ->
-        # Trot (diagonal: FR=0.0, HL=0.0, FL=0.50, HR=0.50) ->
-        # Bound (homologous sync: FR=0.0, FL=0.0, HL=0.50, HR=0.50)
-        trot_blend = float(np.clip((command - 0.26) / 0.16, 0.0, 1.0))
-
-        # Interpolate walk -> trot first, then -> bound.
-        p_fl = 0.50 * (1.0 - bound_blend)
-        p_hl = (0.75 + 0.25 * trot_blend) % 1.0
-        # At bound_blend=1, HL/HR shift to 0.50 (half-cycle behind forelimbs).
-        if bound_blend > 0.0:
-            # Shortest circular shift from p_hl toward 0.50
-            delta_hl = ((0.50 - p_hl + 0.5) % 1.0) - 0.5
-            p_hl = (p_hl + bound_blend * delta_hl) % 1.0
-        p_hr = (0.25 + 0.25 * trot_blend) % 1.0
-        if bound_blend > 0.0:
-            delta_hr = ((0.50 - p_hr + 0.5) % 1.0) - 0.5
-            p_hr = (p_hr + bound_blend * delta_hr) % 1.0
-        return {"FR": 0.0, "FL": p_fl % 1.0, "HL": p_hl % 1.0, "HR": p_hr % 1.0}
-
     def step(
         self,
         *,
@@ -1371,22 +1531,10 @@ class RatNCAPController:
             dt=step_dt,
         )
 
-        # Coupled step frequency (Hz) from speed & RG rhythmicity (~1.8 Hz walk -> ~5.4 Hz bound).
-        step_freq_hz = 0.0 if command < 0.03 else (1.5 + 3.9 * command)
-        target_offsets = self._effective_phase_offsets(command)
-
-        # Advance FR reference phase and gently entrain FL/HL/HR toward RG-coupled offsets.
-        if step_freq_hz > 0.0:
-            self._limb_phase["FR"] = (
-                self._limb_phase["FR"] + step_freq_hz * step_dt
-            ) % 1.0
-            entrain = min(1.0, 7.5 * step_dt)
-            for limb in ("FL", "HL", "HR"):
-                desired = (self._limb_phase["FR"] + target_offsets[limb]) % 1.0
-                diff = ((desired - self._limb_phase[limb] + 0.5) % 1.0) - 0.5
-                self._limb_phase[limb] = (
-                    self._limb_phase[limb] + step_freq_hz * step_dt + entrain * diff
-                ) % 1.0
+        # Read emergent limb phases, instantaneous step frequency, and phase coherence from RG ODE.
+        self._limb_phase = dict(rg_state["limb_phases"])
+        step_freq_hz = float(rg_state["step_frequency_hz"])
+        phase_coherence = float(rg_state["phase_coherence"])
 
         # Duty factor (stance fraction) decreases smoothly with speed: 0.78 walk -> 0.44 bound.
         duty_factor = (
@@ -1566,10 +1714,22 @@ class RatNCAPController:
         if self.behavior == "open_field_explore" and turn_rate == 0.0:
             turn_rate = 0.55 * math.sin(0.55 * self.time_sec)
         self.yaw += float(turn_rate) * step_dt
-        # Forward speed tracks target speed with minor modulation from noise/terrain.
+        # Forward speed emerges from nominal propulsion modulated by actual RG cadence
+        # ratio, interlimb phase coherence (seed-dependent under synaptic noise), and terrain.
         terrain_drag = 1.0 - min(0.18, 2.5 * self.terrain_bump_m)
-        noise_drag = 1.0 - min(0.15, 0.22 * self.rg.rg_noise_std)
-        desired_speed = v_target * terrain_drag * noise_drag
+        nom_freq_hz = 0.0 if command < 0.03 else (1.5 + 3.9 * command)
+        cadence_ratio = (
+            float(np.clip(step_freq_hz / nom_freq_hz, 0.45, 1.35))
+            if nom_freq_hz > 1e-6
+            else 0.0
+        )
+        # Mechanical stride efficiency couples achieved cadence & interlimb phase coherence
+        desired_speed = (
+            v_target
+            * terrain_drag
+            * (0.55 + 0.45 * cadence_ratio)
+            * (0.35 + 0.65 * phase_coherence)
+        )
         self.forward_speed += (desired_speed - self.forward_speed) * min(
             1.0, 6.0 * step_dt
         )
@@ -1670,14 +1830,18 @@ class RatNCAPController:
             float(self.root_pos[1]),
             float(self.root_pos[2]),
         )
-        cos_y, sin_y = math.cos(self.yaw), math.sin(self.yaw)
+        cos_r, sin_r = math.cos(self.roll), math.sin(self.roll)
         cos_p, sin_p = math.cos(self.pitch), math.sin(self.pitch)
+        cos_y, sin_y = math.cos(self.yaw), math.sin(self.yaw)
 
         def to_world(lx: float, ly: float, lz: float) -> list[float]:
-            # Apply pitch around Y then yaw around Z.
-            px = lx * cos_p + lz * sin_p
-            py = ly
-            pz = -lx * sin_p + lz * cos_p
+            # Apply Rz(yaw) @ Ry(pitch) @ Rx(roll), matching forward_kinematics_rat_v2.
+            rx = lx
+            ry = ly * cos_r - lz * sin_r
+            rz = ly * sin_r + lz * cos_r
+            px = rx * cos_p + rz * sin_p
+            py = ry
+            pz = -rx * sin_p + rz * cos_p
             wx = cx + px * cos_y - py * sin_y
             wy = cy + px * sin_y + py * cos_y
             wz = cz + pz

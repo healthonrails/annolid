@@ -6,14 +6,9 @@ import json
 import math
 from pathlib import Path
 import tempfile
-from typing import Any, Dict, Iterable, Mapping, Sequence
+from typing import Any, ClassVar, Dict, Iterable, Mapping, Sequence
 
 import numpy as np
-
-try:
-    from scipy import sparse as _sp
-except Exception:  # pragma: no cover - optional fallback when scipy is absent
-    _sp = None
 
 
 CONNECTOME_RELEASE_METADATA: Dict[str, Any] = {
@@ -25,7 +20,7 @@ CONNECTOME_RELEASE_METADATA: Dict[str, Any] = {
         "manc:v1.2.1",
     ],
     "reference_scale": {
-        "cns_neurons": 166700,
+        "cns_neurons": 166691,
         "cns_synapses": 125000000,
     },
 }
@@ -155,11 +150,13 @@ def neurotransmitter_polarity(
 
 
 class SparseSynapticWeights:
-    """Memory-efficient `O(|E|)` sparse synaptic weight operator supporting 166k+ neurons.
+    """Pure-NumPy presynaptic-CSR sparse synaptic operator supporting 166k+ neurons.
 
-    Uses `scipy.sparse.csr_matrix` when available and falls back to vectorized
-    NumPy coordinate-list scatter-add so large whole-CNS graphs never allocate
-    `O(N^2)` RAM.
+    Stores only compact presynaptic CSR arrays (`_pre_indptr`, `_post_idx`, `_data`)
+    with zero SciPy dependency and zero duplicate COO copies, enabling
+    `O(sum_{i in S} d_out(i))` event-driven edge traversal (`O(|V| + sum_{i in S} d_out(i))`
+    total substep including `bincount` output allocation and LIF update) in < 140 MB
+    live RAM at MaleCNS scale (166,691 neurons, 16.67M synapses).
     """
 
     def __init__(
@@ -168,80 +165,172 @@ class SparseSynapticWeights:
         post_indices: np.ndarray,
         pre_indices: np.ndarray,
         values: np.ndarray,
+        *,
+        dtype: np.dtype | type | None = None,
+        _pre_sorted: bool = False,
+        _pre_indptr: np.ndarray | None = None,
     ) -> None:
         self.shape = (int(shape[0]), int(shape[1]))
-        self._post = np.asarray(post_indices, dtype=np.int32)
-        self._pre = np.asarray(pre_indices, dtype=np.int32)
-        self._values = np.asarray(values, dtype=np.float64)
-        self._csr = (
-            _sp.csr_matrix(
-                (self._values, (self._post, self._pre)),
-                shape=self.shape,
-                dtype=np.float64,
+        n_pre = self.shape[1]
+        if dtype is None:
+            resolved_dtype = (
+                np.float32
+                if int(np.asarray(post_indices).size) >= 500_000
+                else np.float64
             )
-            if _sp is not None
-            else None
-        )
+        else:
+            resolved_dtype = np.dtype(dtype)
+        self._dtype = np.dtype(resolved_dtype)
+
+        if _pre_sorted and _pre_indptr is not None:
+            self._pre_indptr = np.asarray(_pre_indptr, dtype=np.int32)
+            self._post_idx = np.asarray(post_indices, dtype=np.int32)
+            self._data = np.asarray(values, dtype=self._dtype)
+            return
+
+        post_arr = np.asarray(post_indices, dtype=np.int32).reshape(-1)
+        pre_arr = np.asarray(pre_indices, dtype=np.int32).reshape(-1)
+        val_arr = np.asarray(values, dtype=self._dtype).reshape(-1)
+        if pre_arr.size == 0:
+            self._pre_indptr = np.zeros(n_pre + 1, dtype=np.int32)
+            self._post_idx = np.empty(0, dtype=np.int32)
+            self._data = np.empty(0, dtype=self._dtype)
+            return
+
+        # Sort by presynaptic neuron index for O(active_edges) event-driven slice gather
+        order = np.argsort(pre_arr, kind="mergesort")
+        pre_sorted = pre_arr[order]
+        self._post_idx = np.ascontiguousarray(post_arr[order], dtype=np.int32)
+        self._data = np.ascontiguousarray(val_arr[order], dtype=self._dtype)
+        counts = np.bincount(pre_sorted, minlength=n_pre)
+        indptr = np.empty(n_pre + 1, dtype=np.int32)
+        indptr[0] = 0
+        np.cumsum(counts, out=indptr[1:])
+        self._pre_indptr = indptr
 
     @property
     def nnz(self) -> int:
-        return int(self._csr.nnz) if self._csr is not None else int(self._values.size)
+        return int(self._data.size)
+
+    @property
+    def nbytes(self) -> int:
+        return int(self._pre_indptr.nbytes + self._post_idx.nbytes + self._data.nbytes)
 
     def matvec(self, x: np.ndarray) -> np.ndarray:
-        vec = np.asarray(x, dtype=np.float64).reshape(-1)
-        if self._csr is not None:
-            return np.asarray(self._csr @ vec, dtype=np.float64)
-        out = np.zeros(self.shape[0], dtype=np.float64)
-        if self._values.size > 0:
-            np.add.at(out, self._post, self._values * vec[self._pre])
-        return out
+        vec = np.asarray(x, dtype=self._dtype).reshape(-1)
+        if self._data.size == 0:
+            return np.zeros(self.shape[0], dtype=self._dtype)
+        nz_pre = np.flatnonzero(vec != 0.0)
+        if nz_pre.size == 0:
+            return np.zeros(self.shape[0], dtype=self._dtype)
+        if nz_pre.size * 4 < self.shape[1]:
+            starts = self._pre_indptr[nz_pre]
+            ends = self._pre_indptr[nz_pre + 1]
+            lens = ends - starts
+            total = int(np.sum(lens))
+            if total == 0:
+                return np.zeros(self.shape[0], dtype=self._dtype)
+            cum = np.cumsum(lens)
+            offsets = np.repeat(starts, lens) + (
+                np.arange(total, dtype=np.int32) - np.repeat(cum - lens, lens)
+            )
+            scales = np.repeat(vec[nz_pre], lens)
+            return np.bincount(
+                self._post_idx[offsets],
+                weights=self._data[offsets] * scales,
+                minlength=self.shape[0],
+            ).astype(self._dtype, copy=False)
+        deg = np.diff(self._pre_indptr)
+        weights = self._data * np.repeat(vec, deg)
+        return np.bincount(
+            self._post_idx, weights=weights, minlength=self.shape[0]
+        ).astype(self._dtype, copy=False)
 
     def propagate_spikes(self, spike_indices: np.ndarray) -> np.ndarray:
-        """Event-driven `O(|active spikes|)` postsynaptic propagation for LIF networks."""
+        """Pure-NumPy event-driven `O(sum_{i in S} d_out(i))` edge gather + `O(|V|)` bincount."""
         idx = np.asarray(spike_indices, dtype=np.int32).reshape(-1)
-        if idx.size == 0:
-            return np.zeros(self.shape[0], dtype=np.float64)
-        vec = np.zeros(self.shape[1], dtype=np.float64)
-        vec[idx] = 1.0
-        return self.matvec(vec)
+        if idx.size == 0 or self._data.size == 0:
+            return np.zeros(self.shape[0], dtype=self._dtype)
+        starts = self._pre_indptr[idx]
+        ends = self._pre_indptr[idx + 1]
+        lens = ends - starts
+        total = int(np.sum(lens))
+        if total == 0:
+            return np.zeros(self.shape[0], dtype=self._dtype)
+        cum = np.cumsum(lens)
+        offsets = np.repeat(starts, lens) + (
+            np.arange(total, dtype=np.int32) - np.repeat(cum - lens, lens)
+        )
+        return np.bincount(
+            self._post_idx[offsets],
+            weights=self._data[offsets],
+            minlength=self.shape[0],
+        ).astype(self._dtype, copy=False)
 
     def __matmul__(self, other: np.ndarray) -> np.ndarray:
         return self.matvec(other)
 
     def __getitem__(self, key: tuple[int, int]) -> float:
         row, col = int(key[0]), int(key[1])
-        if self._csr is not None:
-            return float(self._csr[row, col])
-        mask = (self._post == row) & (self._pre == col)
-        return float(np.sum(self._values[mask])) if np.any(mask) else 0.0
+        s = int(self._pre_indptr[col])
+        e = int(self._pre_indptr[col + 1])
+        if s >= e:
+            return 0.0
+        post_slice = self._post_idx[s:e]
+        mask = post_slice == row
+        return float(np.sum(self._data[s:e][mask])) if np.any(mask) else 0.0
 
     def to_dense(self) -> np.ndarray:
-        if self._csr is not None:
-            return self._csr.toarray()
         dense = np.zeros(self.shape, dtype=np.float64)
-        if self._values.size > 0:
-            np.add.at(dense, (self._post, self._pre), self._values)
+        if self._data.size == 0:
+            return dense
+        deg = np.diff(self._pre_indptr)
+        pre_ids = np.repeat(np.arange(self.shape[1], dtype=np.int32), deg)
+        np.add.at(dense, (self._post_idx, pre_ids), self._data)
         return dense
 
     def with_multiplicative_noise(
-        self, sigma: float, rng: np.random.Generator
+        self,
+        sigma: float,
+        rng: np.random.Generator,
+        *,
+        pathway_groups: np.ndarray | None = None,
     ) -> SparseSynapticWeights:
-        """Return a copy with Dale's-law sign-preserving multiplicative Gaussian noise."""
+        """Return a copy with mean-preserving lognormal Dale's-law synaptic noise.
+
+        Each multiplicative factor is `exp(sigma * eps - 0.5 * sigma^2) > 0`, ensuring
+        `E[scale] = 1` (zero clamping bias) and exact synaptic sign preservation.
+        When `pathway_groups` is provided (integer group ID per presynaptic edge or per
+        pre/post cell-type pair), edges in the same pathway share one lognormal draw.
+        """
         noise_std = max(0.0, float(sigma))
-        if noise_std <= 0.0 or self._values.size == 0:
+        if noise_std <= 0.0 or self._data.size == 0:
             return SparseSynapticWeights(
                 shape=self.shape,
-                post_indices=self._post.copy(),
-                pre_indices=self._pre.copy(),
-                values=self._values.copy(),
+                post_indices=self._post_idx.copy(),
+                pre_indices=np.empty(0, dtype=np.int32),
+                values=self._data.copy(),
+                dtype=self._dtype,
+                _pre_sorted=True,
+                _pre_indptr=self._pre_indptr.copy(),
             )
-        eps = rng.normal(0.0, 1.0, size=self._values.size)
-        scale = np.maximum(0.05, 1.0 + noise_std * eps)
+        if pathway_groups is not None:
+            grp = np.asarray(pathway_groups, dtype=np.int64).reshape(-1)
+            uniq, inv = np.unique(grp, return_inverse=True)
+            eps_grp = rng.normal(0.0, 1.0, size=uniq.size)
+            scale_grp = np.exp(noise_std * eps_grp - 0.5 * noise_std * noise_std)
+            scale = scale_grp[inv]
+        else:
+            eps = rng.normal(0.0, 1.0, size=self._data.size)
+            scale = np.exp(noise_std * eps - 0.5 * noise_std * noise_std)
         return SparseSynapticWeights(
             shape=self.shape,
-            post_indices=self._post.copy(),
-            pre_indices=self._pre.copy(),
-            values=self._values * scale,
+            post_indices=self._post_idx.copy(),
+            pre_indices=np.empty(0, dtype=np.int32),
+            values=(self._data * scale).astype(self._dtype, copy=False),
+            dtype=self._dtype,
+            _pre_sorted=True,
+            _pre_indptr=self._pre_indptr.copy(),
         )
 
 
@@ -413,8 +502,8 @@ def build_canonical_fly_connectome() -> ConnectomeGraph:
         ),
         NeuronPopulation("Haltere_Roll_L", "sensory", "ach", "L", 0.005, 0.0, 30),
         NeuronPopulation("Haltere_Roll_R", "sensory", "ach", "R", 0.005, 0.0, 30),
-        NeuronPopulation("FeCO_Load_L", "sensory", "ach", "L", 0.010, 0.0, 70),
-        NeuronPopulation("FeCO_Load_R", "sensory", "ach", "R", 0.010, 0.0, 70),
+        NeuronPopulation("Tarsal_Contact_L", "sensory", "ach", "L", 0.010, 0.0, 70),
+        NeuronPopulation("Tarsal_Contact_R", "sensory", "ach", "R", 0.010, 0.0, 70),
         # Central Complex (CX), Lateral Accessory Lobe (LAL), and SEZ
         NeuronPopulation(
             "CX_Forward_Goal", "central_complex", "ach", "bilateral", 0.025, 0.0, 32
@@ -430,8 +519,10 @@ def build_canonical_fly_connectome() -> ConnectomeGraph:
         NeuronPopulation(
             "Flight_Command", "central_complex", "oa", "bilateral", 0.015, 0.0, 14
         ),
-        # Ascending Neurons (VNC -> Brain)
-        NeuronPopulation("AN_Contact", "ascending", "ach", "bilateral", 0.012, 0.0, 20),
+        # Ascending Neurons (VNC -> Brain; GABAergic Fraenkel tarsal-contact inhibition)
+        NeuronPopulation(
+            "AN_Contact", "ascending", "gaba", "bilateral", 0.012, 0.0, 20
+        ),
         NeuronPopulation("AN_Stride_L", "ascending", "ach", "L", 0.015, 0.0, 12),
         NeuronPopulation("AN_Stride_R", "ascending", "ach", "R", 0.015, 0.0, 12),
         # Neck-Connective Descending Neurons (Brain -> VNC)
@@ -456,11 +547,10 @@ def build_canonical_fly_connectome() -> ConnectomeGraph:
         ),
         NeuronPopulation("VNC_Turn_L", "vnc_premotor", "ach", "L", 0.012, 0.0, 24),
         NeuronPopulation("VNC_Turn_R", "vnc_premotor", "ach", "R", 0.012, 0.0, 24),
+        NeuronPopulation("VNC_Turn_Inh_L", "vnc_premotor", "gaba", "L", 0.010, 0.0, 24),
+        NeuronPopulation("VNC_Turn_Inh_R", "vnc_premotor", "gaba", "R", 0.010, 0.0, 24),
         NeuronPopulation(
             "VNC_Reverse", "vnc_premotor", "ach", "bilateral", 0.012, 0.0, 16
-        ),
-        NeuronPopulation(
-            "VNC_MDN_Inh", "vnc_premotor", "gaba", "bilateral", 0.012, 0.0, 12
         ),
         NeuronPopulation(
             "VNC_Groom_T1", "vnc_premotor", "ach", "bilateral", 0.014, 0.0, 20
@@ -513,23 +603,24 @@ def build_canonical_fly_connectome() -> ConnectomeGraph:
         SynapticConnection("SEZ_Groom", "Pair1", 200),
         SynapticConnection("aDN1", "Pair1", 140),
         SynapticConnection("aDN1", "VNC_Groom_T1", 260),
-        # Pair1 GABAergic Arrest of Walking DNs and VNC Drive
-        SynapticConnection("Pair1", "DNp09_L", 240, "gaba"),
-        SynapticConnection("Pair1", "DNp09_R", 240, "gaba"),
+        # Pair1 GABAergic Arrest of Forward Walking DNs and VNC Forward Drive
+        SynapticConnection("Pair1", "DNp09_L", 260, "gaba"),
+        SynapticConnection("Pair1", "DNp09_R", 260, "gaba"),
         SynapticConnection("Pair1", "VNC_Walk_Drive", 260, "gaba"),
-        # Anterior Aversive Tactile -> Moonwalker (MDN) Backward Walking
+        # Anterior Aversive Tactile -> Moonwalker (MDN) Backward Walking + Pair1 Forward Arrest
+        # (Carreira-Rosario et al., eLife 2018: MDN excites Pair1 to halt forward DNp09 while
+        # directly recruiting backward VNC_Reverse premotor pools.)
         SynapticConnection("Tactile_Ant", "MDN", 250),
-        SynapticConnection("MDN", "VNC_MDN_Inh", 200),
-        SynapticConnection("VNC_MDN_Inh", "DNp09_L", 220, "gaba"),
-        SynapticConnection("VNC_MDN_Inh", "DNp09_R", 220, "gaba"),
+        SynapticConnection("MDN", "Pair1", 260, gain=1.35),
         SynapticConnection("MDN", "VNC_Reverse", 280),
-        SynapticConnection("MDN", "VNC_Walk_Drive", 230),
+        SynapticConnection("VNC_Reverse", "MN_Stride_L", 220),
+        SynapticConnection("VNC_Reverse", "MN_Stride_R", 220),
         # Looming Visual Threat -> LC4 -> Giant Fiber (DNp01) Escape Jump & Takeoff
         SynapticConnection("LC4_Looming", "DNp01", 340),
         SynapticConnection("LC4_Looming", "Flight_Command", 160),
         SynapticConnection("DNp01", "VNC_Jump", 420),
-        SynapticConnection("DNp01", "DNg02_L", 180),
-        SynapticConnection("DNp01", "DNg02_R", 180),
+        SynapticConnection("DNp01", "DNg02_L", 340, gain=1.65),
+        SynapticConnection("DNp01", "DNg02_R", 340, gain=1.65),
         # Flight Command, Ocelli & Haltere Attitude Stabilization -> DNg02 & Steering MNs
         SynapticConnection("Flight_Command", "DNg02_L", 230, "oa"),
         SynapticConnection("Flight_Command", "DNg02_R", 230, "oa"),
@@ -546,13 +637,13 @@ def build_canonical_fly_connectome() -> ConnectomeGraph:
         SynapticConnection("Haltere_Roll_R", "MN_Roll_R", 240),
         SynapticConnection("DNg02_L", "WTct_Wing_L", 260),
         SynapticConnection("DNg02_R", "WTct_Wing_R", 260),
-        # Proprioceptive Tarsal Load -> Ascending & VNC Stance Feedback (Fraenkel tarsal reflex)
-        SynapticConnection("FeCO_Load_L", "AN_Contact", 140),
-        SynapticConnection("FeCO_Load_R", "AN_Contact", 140),
-        SynapticConnection("AN_Contact", "DNg02_L", 190, "gaba"),
-        SynapticConnection("AN_Contact", "DNg02_R", 190, "gaba"),
-        SynapticConnection("FeCO_Load_L", "MN_Stride_L", 55),
-        SynapticConnection("FeCO_Load_R", "MN_Stride_R", 55),
+        # Tarsal Substrate-Contact Mechanoreceptors -> Ascending & VNC Stance Feedback (Fraenkel reflex)
+        SynapticConnection("Tarsal_Contact_L", "AN_Contact", 170),
+        SynapticConnection("Tarsal_Contact_R", "AN_Contact", 170),
+        SynapticConnection("AN_Contact", "DNg02_L", 260, "gaba"),
+        SynapticConnection("AN_Contact", "DNg02_R", 260, "gaba"),
+        SynapticConnection("Tarsal_Contact_L", "MN_Stride_L", 55),
+        SynapticConnection("Tarsal_Contact_R", "MN_Stride_R", 55),
         SynapticConnection("AN_Stride_L", "PFL3_R", 30),
         SynapticConnection("AN_Stride_R", "PFL3_L", 30),
         # Descending Locomotor & Steering Drive -> VNC Thoracic Motor Pools
@@ -565,9 +656,11 @@ def build_canonical_fly_connectome() -> ConnectomeGraph:
         SynapticConnection("VNC_Walk_Drive", "MN_Stride_L", 220),
         SynapticConnection("VNC_Walk_Drive", "MN_Stride_R", 220),
         SynapticConnection("VNC_Turn_L", "MN_Stride_R", 150),
-        SynapticConnection("VNC_Turn_L", "MN_Stride_L", 130, "gaba"),
+        SynapticConnection("VNC_Turn_L", "VNC_Turn_Inh_L", 160),
+        SynapticConnection("VNC_Turn_Inh_L", "MN_Stride_L", 130, "gaba"),
         SynapticConnection("VNC_Turn_R", "MN_Stride_L", 150),
-        SynapticConnection("VNC_Turn_R", "MN_Stride_R", 130, "gaba"),
+        SynapticConnection("VNC_Turn_R", "VNC_Turn_Inh_R", 160),
+        SynapticConnection("VNC_Turn_Inh_R", "MN_Stride_R", 130, "gaba"),
     )
 
     return ConnectomeGraph(
@@ -711,7 +804,7 @@ def build_plastic_fly_connectome(
     # Note: plastic KC -> MBON drive is modulated online by FlyBrainController's 3-factor rule,
     # while MBON -> downstream valence pathways are fixed connectome projections.
     mb_edges = (
-        SynapticConnection("MBON_Approach", "CX_Forward_Goal", 210),
+        SynapticConnection("MBON_Approach", "CX_Forward_Goal", 380),
         SynapticConnection("MBON_Approach", "PFL3_L", 90),
         SynapticConnection("MBON_Avoid", "MDN", 240),
         SynapticConnection("MBON_Avoid", "PFL2_Brake", 140),
@@ -1026,9 +1119,10 @@ class SparseMushroomBodyMemory:
 
     Models antennal-lobe Projection Neuron (PN) -> Kenyon Cell (KC) random sparse
     expansion (~6 PN claws per KC), global APL GABAergic winner-take-all sparsification
-    (~5% active KCs per odor), presynaptic eligibility traces, and three-factor
-    PAM/PPL1 dopaminergic plasticity across all `2 * n_kcs` KC -> MBON synapses.
-    Pure NumPy, zero optional ML dependencies.
+    (~5% active KCs per odor), presynaptic eligibility traces, and compartmentalized
+    three-factor PAM/PPL1 dopaminergic LTD plasticity (`Hige et al. 2015`; `Cohn et al.
+    2015`) across all `2 * n_kcs` KC -> MBON synapses. Supports both rate encoding and
+    biophysical LIF spiking KCs with inhibitory APL feedback.
     """
 
     def __init__(
@@ -1038,17 +1132,23 @@ class SparseMushroomBodyMemory:
         n_kcs: int = 2000,
         claws_per_kc: int = 6,
         active_fraction: float = 0.05,
-        learning_rate: float = 2.6,
+        learning_rate: float = 3.8,
         eligibility_tau_sec: float = 0.09,
+        learning_rule: str = "compartmentalized_ltd",
+        spiking_kcs: bool = False,
         seed: int = 7,
     ) -> None:
         self.n_pns = max(4, int(n_pns))
         self.n_kcs = max(32, int(n_kcs))
         self.claws_per_kc = min(max(2, int(claws_per_kc)), self.n_pns)
-        self.active_fraction = float(np.clip(active_fraction, 0.01, 0.5))
+        self.active_fraction = float(np.clip(active_fraction, 0.01, 0.55))
         self.k_active = max(2, int(round(self.n_kcs * self.active_fraction)))
         self.learning_rate = float(learning_rate)
         self.eligibility_tau_sec = max(1e-3, float(eligibility_tau_sec))
+        self.learning_rule = (
+            str(learning_rule or "compartmentalized_ltd").strip().lower()
+        )
+        self.spiking_kcs = bool(spiking_kcs)
         self.seed = int(seed)
 
         rng = np.random.default_rng(self.seed + 31337)
@@ -1065,15 +1165,41 @@ class SparseMushroomBodyMemory:
         self.w_avoid = np.ones(self.n_kcs, dtype=np.float64)
         self.eligibility = np.zeros(self.n_kcs, dtype=np.float64)
         self.last_kc_activity = np.zeros(self.n_kcs, dtype=np.float64)
+        # Spiking LIF KC + inhibitory APL state (used when spiking_kcs=True)
+        self._kc_v = np.full(self.n_kcs, -52.0, dtype=np.float64)
+        self._kc_ref = np.zeros(self.n_kcs, dtype=np.float64)
+        self._kc_rate = np.zeros(self.n_kcs, dtype=np.float64)
+        self._apl_inhibition = 0.0
+        self._kc_total_spikes = 0
 
     def reset(self) -> None:
         self.w_approach.fill(1.0)
         self.w_avoid.fill(1.0)
         self.eligibility.fill(0.0)
         self.last_kc_activity.fill(0.0)
+        self._kc_v.fill(-52.0)
+        self._kc_ref.fill(0.0)
+        self._kc_rate.fill(0.0)
+        self._apl_inhibition = 0.0
+        self._kc_total_spikes = 0
 
-    def encode_odor(self, pn_pattern: Sequence[float] | np.ndarray) -> np.ndarray:
-        """Project a PN odor vector into APL-sparsified KC activity (top-k active)."""
+    def reset_state(self, *, clear_eligibility: bool = False) -> None:
+        """Reset transient KC membrane, refractory, and firing-rate states (preserving weights)."""
+        self.last_kc_activity.fill(0.0)
+        self._kc_v.fill(-52.0)
+        self._kc_ref.fill(0.0)
+        self._kc_rate.fill(0.0)
+        if clear_eligibility:
+            self.eligibility.fill(0.0)
+
+    def encode_odor(
+        self,
+        pn_pattern: Sequence[float] | np.ndarray,
+        *,
+        step_dt: float = 0.004,
+        record_spikes: bool = True,
+    ) -> np.ndarray:
+        """Project a PN odor vector into APL-sparsified KC activity (rate or LIF spiking)."""
         pn = np.asarray(pn_pattern, dtype=np.float64).reshape(-1)
         if pn.size < self.n_pns:
             pn = np.pad(pn, (0, self.n_pns - pn.size))
@@ -1081,16 +1207,63 @@ class SparseMushroomBodyMemory:
             pn = pn[: self.n_pns]
         pn = np.maximum(0.0, pn)
         if float(np.max(pn)) <= 1e-8:
+            if self.spiking_kcs:
+                decay = math.exp(-max(1e-4, float(step_dt)) / 0.015)
+                self._kc_rate *= decay
+                self._kc_v = -52.0 + (self._kc_v + 52.0) * decay
             self.last_kc_activity.fill(0.0)
             return self.last_kc_activity
 
         raw = np.sum(pn[self._claw_idx] * self._claw_weights, axis=1)
-        # Global APL GABAergic inhibition: keep top `k_active` Kenyon cells
+        # Global APL GABAergic inhibition sets the quantile threshold for target active_fraction
         thresh = float(
             np.partition(raw, self.n_kcs - self.k_active)[self.n_kcs - self.k_active]
         )
+        self._apl_inhibition = thresh
+        supra = np.maximum(0.0, raw - thresh)
+
+        if self.spiking_kcs:
+            # Integrate biophysical LIF KCs (V_rest=-52 mV, V_th=-45 mV, tau_m=10 ms, tau_ref=2.2 ms)
+            # with global APL subtractive inhibition so only top-k KCs cross firing threshold!
+            max_supra = max(float(np.max(supra)), 1e-6)
+            drive_mv = np.where(
+                raw >= thresh,
+                10.5 + 16.0 * (supra / max_supra),
+                2.0 * (raw / max(thresh, 1e-6)),
+            )
+            sub_dt = 0.0005
+            n_sub = max(1, int(round(max(1e-4, float(step_dt)) / sub_dt)))
+            h = float(step_dt) / float(n_sub)
+            rate_decay = math.exp(-h / 0.018)
+            for _ in range(n_sub):
+                self._kc_ref = np.maximum(0.0, self._kc_ref - h)
+                active = self._kc_ref <= 0.0
+                dv = ((-52.0 - self._kc_v) + drive_mv) / 0.010
+                self._kc_v = np.where(
+                    active, np.clip(self._kc_v + h * dv, -70.0, -35.0), -52.0
+                )
+                spk = self._kc_v >= -45.0
+                self._kc_rate *= rate_decay
+                if np.any(spk):
+                    if record_spikes:
+                        self._kc_total_spikes += int(np.sum(spk))
+                    self._kc_v[spk] = -52.0
+                    self._kc_ref[spk] = 0.0022
+                    self._kc_rate[spk] = np.minimum(1.0, self._kc_rate[spk] + 0.55)
+            sparse_act = np.where(raw >= thresh, self._kc_rate, 0.0)
+            nz = np.flatnonzero(sparse_act > 0.0)
+            if nz.size > self.k_active:
+                order = np.argsort(sparse_act[nz])[::-1][: self.k_active]
+                masked = np.zeros(self.n_kcs, dtype=np.float64)
+                masked[nz[order]] = sparse_act[nz[order]]
+                sparse_act = masked
+            norm = float(np.sum(sparse_act))
+            if norm > 1e-9:
+                sparse_act = sparse_act / norm
+            self.last_kc_activity = sparse_act
+            return sparse_act
+
         sparse_act = np.where(raw >= thresh, np.maximum(0.0, raw - 0.82 * thresh), 0.0)
-        # Enforce exact <= k_active sparsity when ties occur
         nz = np.flatnonzero(sparse_act > 0.0)
         if nz.size > self.k_active:
             order = np.argsort(sparse_act[nz])[::-1][: self.k_active]
@@ -1100,7 +1273,6 @@ class SparseMushroomBodyMemory:
             sparse_act = masked
         norm = float(np.sum(sparse_act))
         if norm > 1e-9:
-            # Normalize L1 sum to ~1.0 so downstream MBON drive is scale-invariant in n_kcs
             sparse_act = sparse_act / norm
         self.last_kc_activity = sparse_act
         return sparse_act
@@ -1113,16 +1285,50 @@ class SparseMushroomBodyMemory:
     def update(
         self, kc_activity: np.ndarray, pam: float, ppl1: float, step_dt: float
     ) -> None:
-        """Three-factor PAM/PPL1 dopaminergic plasticity across all `2 * n_kcs` synapses."""
+        """Three-factor PAM/PPL1 dopaminergic plasticity across all `2 * n_kcs` synapses.
+
+        Default (`compartmentalized_ltd`): biologically faithful Drosophila MB LTD
+        (`Hige et al. 2015`; `Cohn et al. 2015`):
+          - PAM reward dopamine depresses `KC -> MBON_Avoid` (disinhibiting approach)
+            and permits heterosynaptic recovery of `KC -> MBON_Approach` toward 1.0.
+          - PPL1 aversive dopamine depresses `KC -> MBON_Approach` (disinhibiting
+            avoidance) and permits heterosynaptic recovery of `KC -> MBON_Avoid` toward 1.0.
+        """
         decay = math.exp(-max(1e-5, float(step_dt)) / self.eligibility_tau_sec)
-        # Peak-normalized per-KC eligibility so sparse active KCs receive strong synaptic updates
         peak = float(np.max(kc_activity))
         kc_norm = (kc_activity / peak) if peak > 1e-9 else kc_activity
         self.eligibility = self.eligibility * decay + (1.0 - decay) * kc_norm
         if pam <= 0.05 and ppl1 <= 0.05:
             return
+        dt_val = float(step_dt)
+        if self.learning_rule == "compartmentalized_ltd":
+            if pam > 0.05:
+                dep_avd = self.learning_rate * self.eligibility * float(pam) * dt_val
+                rec_app = (
+                    0.85
+                    * self.learning_rate
+                    * self.eligibility
+                    * float(pam)
+                    * (1.0 - self.w_approach)
+                    * dt_val
+                )
+                self.w_avoid = np.clip(self.w_avoid - dep_avd, 0.05, 1.0)
+                self.w_approach = np.clip(self.w_approach + rec_app, 0.05, 1.0)
+            if ppl1 > 0.05:
+                dep_app = self.learning_rate * self.eligibility * float(ppl1) * dt_val
+                rec_avd = (
+                    0.85
+                    * self.learning_rate
+                    * self.eligibility
+                    * float(ppl1)
+                    * (1.0 - self.w_avoid)
+                    * dt_val
+                )
+                self.w_approach = np.clip(self.w_approach - dep_app, 0.05, 1.0)
+                self.w_avoid = np.clip(self.w_avoid + rec_avd, 0.05, 1.0)
+            return
         da_diff = float(pam) - float(ppl1)
-        delta = self.learning_rate * self.eligibility * da_diff * float(step_dt)
+        delta = self.learning_rate * self.eligibility * da_diff * dt_val
         self.w_approach = np.clip(self.w_approach + delta, 0.05, 2.50)
         self.w_avoid = np.clip(self.w_avoid - delta, 0.05, 2.50)
 
@@ -1134,6 +1340,10 @@ class SparseMushroomBodyMemory:
             "plastic_synapses": 2 * self.n_kcs,
             "active_kcs": active_n,
             "active_fraction": round(active_n / float(self.n_kcs), 4),
+            "target_active_fraction": round(self.active_fraction, 4),
+            "learning_rule": self.learning_rule,
+            "spiking_kcs": self.spiking_kcs,
+            "kc_total_spikes": int(self._kc_total_spikes),
             "mean_w_approach": round(float(np.mean(self.w_approach)), 4),
             "mean_w_avoid": round(float(np.mean(self.w_avoid)), 4),
         }
@@ -1169,9 +1379,11 @@ class FlyBrainController:
         control_timestep: float = 0.002,
         enable_plasticity: bool = False,
         synaptic_noise_std: float = 0.0,
+        pathway_correlated_noise: bool = False,
         suppress_behavior_drive: bool = False,
         sparse_mb_kcs: int = 0,
         sparse_mb_pns: int = 50,
+        sparse_mb_active_fraction: float = 0.05,
     ) -> None:
         if behavior not in SUPPORTED_FLYBODY_BEHAVIORS:
             raise ValueError(
@@ -1187,10 +1399,13 @@ class FlyBrainController:
         self.enable_plasticity = bool(enable_plasticity or int(sparse_mb_kcs) > 0)
         self.suppress_behavior_drive = bool(suppress_behavior_drive)
         self.synaptic_noise_std = max(0.0, float(synaptic_noise_std))
+        self.pathway_correlated_noise = bool(pathway_correlated_noise)
         self.sparse_mb: SparseMushroomBodyMemory | None = (
             SparseMushroomBodyMemory(
                 n_pns=int(sparse_mb_pns),
                 n_kcs=int(sparse_mb_kcs),
+                active_fraction=float(sparse_mb_active_fraction),
+                spiking_kcs=(dyn_mode == "spiking"),
                 seed=int(seed),
             )
             if int(sparse_mb_kcs) > 0
@@ -1210,11 +1425,14 @@ class FlyBrainController:
         self._base_weights, self._tau, self._bias, self._idx = (
             self.connectome.compile_sparse()
         )
+        self._state_dtype = self._base_weights._dtype
+        self._tau = np.asarray(self._tau, dtype=self._state_dtype)
+        self._bias = np.asarray(self._bias, dtype=self._state_dtype)
         self._weights = self._base_weights
         self._cell_groups = self.connectome.cell_type_groups()
         self._num_nodes = len(self.connectome.populations)
 
-        self._node_activity_scale = np.ones(self._num_nodes, dtype=np.float64)
+        self._node_activity_scale = np.ones(self._num_nodes, dtype=self._state_dtype)
         self._ablations: Dict[str, float] = {}
         self._stimulations: list[Dict[str, Any]] = []
 
@@ -1232,10 +1450,10 @@ class FlyBrainController:
         self._plasticity_lr = 1.85
         self._eligibility_tau_sec = 0.09
 
-        self._voltage = np.zeros(self._num_nodes, dtype=np.float64)
-        self._rates = np.zeros(self._num_nodes, dtype=np.float64)
-        self._syn_conductance = np.zeros(self._num_nodes, dtype=np.float64)
-        self._refractory_rem = np.zeros(self._num_nodes, dtype=np.float64)
+        self._voltage = np.zeros(self._num_nodes, dtype=self._state_dtype)
+        self._rates = np.zeros(self._num_nodes, dtype=self._state_dtype)
+        self._syn_conductance = np.zeros(self._num_nodes, dtype=self._state_dtype)
+        self._refractory_rem = np.zeros(self._num_nodes, dtype=self._state_dtype)
         self._last_step_spikes = 0
         self._total_spikes = 0
 
@@ -1271,20 +1489,46 @@ class FlyBrainController:
         self._altitude_integral = 0.0
         self._last_sensory_summary: Dict[str, float] = {}
         if self.synaptic_noise_std > 0.0:
-            self.apply_synaptic_noise(self.synaptic_noise_std, seed=self.seed)
+            self.apply_synaptic_noise(
+                self.synaptic_noise_std,
+                seed=self.seed,
+                pathway_correlated=self.pathway_correlated_noise,
+            )
         self.reset()
 
-    def apply_synaptic_noise(self, sigma: float, *, seed: int | None = None) -> None:
-        """Apply Dale's-law sign-preserving multiplicative synaptic noise to connectome weights."""
+    def _edge_pathway_groups(self) -> np.ndarray:
+        """Assign identical group ID to all synapses sharing `(pre_cell_type, post_cell_type)`."""
+        ct_names = sorted({p.cell_type for p in self.connectome.populations})
+        ct_to_id = {name: i for i, name in enumerate(ct_names)}
+        node_ct = np.asarray(
+            [ct_to_id[p.cell_type] for p in self.connectome.populations],
+            dtype=np.int64,
+        )
+        n_ct = max(1, len(ct_names))
+        deg = np.diff(self._base_weights._pre_indptr)
+        pre_ids = np.repeat(np.arange(self._num_nodes, dtype=np.int32), deg)
+        post_ids = self._base_weights._post_idx
+        return node_ct[pre_ids] * n_ct + node_ct[post_ids]
+
+    def apply_synaptic_noise(
+        self,
+        sigma: float,
+        *,
+        seed: int | None = None,
+        pathway_correlated: bool = False,
+    ) -> None:
+        """Apply mean-preserving lognormal Dale's-law synaptic noise to connectome weights."""
         self.synaptic_noise_std = max(0.0, float(sigma))
+        self.pathway_correlated_noise = bool(pathway_correlated)
         if self.synaptic_noise_std <= 0.0:
             self._weights = self._base_weights
             return
         noise_rng = np.random.default_rng(
             int(self.seed if seed is None else seed) + 7919
         )
+        groups = self._edge_pathway_groups() if pathway_correlated else None
         self._weights = self._base_weights.with_multiplicative_noise(
-            self.synaptic_noise_std, noise_rng
+            self.synaptic_noise_std, noise_rng, pathway_groups=groups
         )
 
     def stimulate_cell_type(
@@ -1332,15 +1576,17 @@ class FlyBrainController:
 
     def _rebuild_ablation_mask(self) -> None:
         self._node_activity_scale.fill(1.0)
-        for name, scale in self._ablations.items():
+        for raw_name, scale in self._ablations.items():
+            name = self._resolve_cell_type(raw_name)
             # Allow bilateral prefix shortcuts like "DNp09", "LAL_Inh", "DNa02"
             targets = []
             if name in self._cell_groups:
                 targets.append(name)
             else:
                 for suffix in ("_L", "_R"):
-                    if f"{name}{suffix}" in self._cell_groups:
-                        targets.append(f"{name}{suffix}")
+                    resolved = self._resolve_cell_type(f"{raw_name}{suffix}")
+                    if resolved in self._cell_groups:
+                        targets.append(resolved)
             for target in targets:
                 self._node_activity_scale[self._cell_groups[target]] = scale
             if not targets and name in self._idx:
@@ -1361,9 +1607,9 @@ class FlyBrainController:
         self._rng = np.random.default_rng(self.seed)
         if self.dynamics == "spiking":
             # Heterogeneous resting initialization around V_rest (-52 mV) to prevent artificial synchrony
-            self._voltage = self._LIF_V_REST_MV + self._rng.uniform(
-                -1.5, 1.5, size=self._num_nodes
-            )
+            self._voltage = (
+                self._LIF_V_REST_MV + self._rng.uniform(-1.5, 1.5, size=self._num_nodes)
+            ).astype(self._state_dtype, copy=False)
         else:
             self._voltage.fill(0.0)
         self._rates.fill(0.0)
@@ -1391,34 +1637,50 @@ class FlyBrainController:
 
     def _integrate_neural_state(self, ext_drive: np.ndarray, total_dt: float) -> int:
         has_ablation = bool(self._ablations)
+        sd = self._state_dtype
+        zero_s = sd.type(0.0)
+        one_s = sd.type(1.0)
         if self.dynamics == "spiking":
             sub_dt = 0.0002  # 0.2 ms biophysical LIF integration step
             substeps = max(1, int(round(total_dt / sub_dt)))
             dt = total_dt / float(substeps)
-            syn_decay = math.exp(-dt / self._LIF_TAU_SYN_SEC)
-            rate_decay = math.exp(-dt / self._LIF_TAU_RATE_SEC)
+            dt_s = sd.type(dt)
+            syn_decay = sd.type(math.exp(-dt / self._LIF_TAU_SYN_SEC))
+            rate_decay = sd.type(math.exp(-dt / self._LIF_TAU_RATE_SEC))
             # Normalize spike impulse so ~90 Hz sustained firing maps to rate ~ 1.0
-            spike_rate_jump = 1.0 / (90.0 * self._LIF_TAU_RATE_SEC)
-            drive_mv = (self._bias + ext_drive) * self._LIF_DRIVE_SCALE_MV
+            spike_rate_jump = sd.type(1.0 / (90.0 * self._LIF_TAU_RATE_SEC))
+            v_rest = sd.type(self._LIF_V_REST_MV)
+            v_reset = sd.type(self._LIF_V_RESET_MV)
+            v_thresh = sd.type(self._LIF_V_THRESH_MV)
+            v_min = sd.type(-75.0)
+            v_max = sd.type(-35.0)
+            g_min = sd.type(-35.0)
+            g_max = sd.type(45.0)
+            ref_sec = sd.type(self._LIF_REFRACTORY_SEC)
+            syn_scale = sd.type(self._LIF_SYN_SCALE_MV)
+            drive_mv = (
+                (self._bias + ext_drive.astype(sd, copy=False))
+                * sd.type(self._LIF_DRIVE_SCALE_MV)
+            ).astype(sd, copy=False)
             step_spikes = 0
 
             for _ in range(substeps):
                 self._syn_conductance *= syn_decay
-                self._refractory_rem = np.maximum(0.0, self._refractory_rem - dt)
-                active = self._refractory_rem <= 0.0
+                self._refractory_rem = np.maximum(
+                    zero_s, self._refractory_rem - dt_s
+                ).astype(sd, copy=False)
+                active = self._refractory_rem <= zero_s
                 if has_ablation:
-                    active = active & (self._node_activity_scale > 0.0)
+                    active = active & (self._node_activity_scale > zero_s)
                 dv = (
-                    (self._LIF_V_REST_MV - self._voltage)
-                    + self._syn_conductance
-                    + drive_mv
+                    (v_rest - self._voltage) + self._syn_conductance + drive_mv
                 ) / self._tau
                 self._voltage = np.where(
                     active,
-                    np.clip(self._voltage + dt * dv, -75.0, -35.0),
-                    self._LIF_V_RESET_MV,
-                )
-                spiked_idx = np.flatnonzero(self._voltage >= self._LIF_V_THRESH_MV)
+                    np.clip(self._voltage + dt_s * dv, v_min, v_max),
+                    v_reset,
+                ).astype(sd, copy=False)
+                spiked_idx = np.flatnonzero(self._voltage >= v_thresh)
                 self._rates *= rate_decay
                 if spiked_idx.size > 0:
                     if has_ablation:
@@ -1430,18 +1692,17 @@ class FlyBrainController:
                         spiked_idx = spiked_idx[keep]
                 if spiked_idx.size > 0:
                     step_spikes += int(spiked_idx.size)
-                    self._voltage[spiked_idx] = self._LIF_V_RESET_MV
-                    self._refractory_rem[spiked_idx] = self._LIF_REFRACTORY_SEC
+                    self._voltage[spiked_idx] = v_reset
+                    self._refractory_rem[spiked_idx] = ref_sec
                     self._rates[spiked_idx] = np.minimum(
-                        1.0, self._rates[spiked_idx] + spike_rate_jump
+                        one_s, self._rates[spiked_idx] + spike_rate_jump
                     )
                     postsyn_mv = (
-                        self._weights.propagate_spikes(spiked_idx)
-                        * self._LIF_SYN_SCALE_MV
-                    )
+                        self._weights.propagate_spikes(spiked_idx) * syn_scale
+                    ).astype(sd, copy=False)
                     self._syn_conductance = np.clip(
-                        self._syn_conductance + postsyn_mv, -35.0, 45.0
-                    )
+                        self._syn_conductance + postsyn_mv, g_min, g_max
+                    ).astype(sd, copy=False)
             if has_ablation:
                 self._rates *= self._node_activity_scale
             self._last_step_spikes = step_spikes
@@ -1449,12 +1710,19 @@ class FlyBrainController:
             return step_spikes
 
         neural_substeps = max(1, int(math.ceil(total_dt / 0.001)))
-        sub_dt = total_dt / float(neural_substeps)
+        sub_dt_s = sd.type(total_dt / float(neural_substeps))
+        ext_s = ext_drive.astype(sd, copy=False)
+        r_min = sd.type(-4.0)
+        r_max = sd.type(6.0)
         for _ in range(neural_substeps):
-            synaptic_input = (self._weights @ self._rates) + self._bias + ext_drive
+            synaptic_input = (self._weights @ self._rates) + self._bias + ext_s
             dv = (-self._voltage + synaptic_input) / self._tau
-            self._voltage = np.clip(self._voltage + sub_dt * dv, -4.0, 6.0)
-            self._rates = np.tanh(np.maximum(0.0, self._voltage))
+            self._voltage = np.clip(self._voltage + sub_dt_s * dv, r_min, r_max).astype(
+                sd, copy=False
+            )
+            self._rates = np.tanh(np.maximum(zero_s, self._voltage)).astype(
+                sd, copy=False
+            )
             if has_ablation:
                 self._rates *= self._node_activity_scale
         self._last_step_spikes = 0
@@ -1475,11 +1743,21 @@ class FlyBrainController:
         ext_drive = self._encode_sensory_drive(obs, 0.001)
         self._integrate_neural_state(ext_drive, max(0.002, float(duration_sec)))
 
+    _CELL_TYPE_ALIASES: ClassVar[Dict[str, str]] = {
+        "FeCO_Load_L": "Tarsal_Contact_L",
+        "FeCO_Load_R": "Tarsal_Contact_R",
+        "FeCO_Load": "Tarsal_Contact",
+    }
+
+    def _resolve_cell_type(self, cell_type: str) -> str:
+        return self._CELL_TYPE_ALIASES.get(cell_type, cell_type)
+
     def rate(self, cell_type: str) -> float:
-        group = self._cell_groups.get(cell_type)
+        key = self._resolve_cell_type(cell_type)
+        group = self._cell_groups.get(key)
         if group is not None and group.size > 0:
             return float(np.mean(self._rates[group]))
-        idx = self._idx.get(cell_type)
+        idx = self._idx.get(key)
         if idx is None:
             return 0.0
         return float(self._rates[idx])
@@ -1531,51 +1809,82 @@ class FlyBrainController:
             elig = self._plastic_eligibility[kc_name]
             if elig <= 0.02:
                 continue
-            # PAM reward dopamine strengthens approach & depresses avoidance;
-            # PPL1 aversive dopamine strengthens avoidance & depresses approach.
-            delta_app = self._plasticity_lr * elig * (pam - ppl1) * step_dt
-            delta_avd = self._plasticity_lr * elig * (ppl1 - pam) * step_dt
-            self._plastic_weights[f"{prefix}_approach"] = float(
-                np.clip(
-                    self._plastic_weights[f"{prefix}_approach"] + delta_app, 0.15, 2.50
+            # Compartmentalized LTD with bounded heterosynaptic recovery in [0.05, 1.0]:
+            # PAM depresses avoid & recovers approach; PPL1 depresses approach & recovers avoid.
+            w_app = self._plastic_weights[f"{prefix}_approach"]
+            w_avd = self._plastic_weights[f"{prefix}_avoid"]
+            if pam > 0.05:
+                w_avd = float(
+                    np.clip(
+                        w_avd - self._plasticity_lr * elig * pam * step_dt, 0.05, 1.0
+                    )
                 )
-            )
-            self._plastic_weights[f"{prefix}_avoid"] = float(
-                np.clip(
-                    self._plastic_weights[f"{prefix}_avoid"] + delta_avd, 0.15, 2.50
+                w_app = float(
+                    np.clip(
+                        w_app
+                        + 0.85
+                        * self._plasticity_lr
+                        * elig
+                        * pam
+                        * (1.0 - w_app)
+                        * step_dt,
+                        0.05,
+                        1.0,
+                    )
                 )
-            )
+            if ppl1 > 0.05:
+                w_app = float(
+                    np.clip(
+                        w_app - self._plasticity_lr * elig * ppl1 * step_dt, 0.05, 1.0
+                    )
+                )
+                w_avd = float(
+                    np.clip(
+                        w_avd
+                        + 0.85
+                        * self._plasticity_lr
+                        * elig
+                        * ppl1
+                        * (1.0 - w_avd)
+                        * step_dt,
+                        0.05,
+                        1.0,
+                    )
+                )
+            self._plastic_weights[f"{prefix}_approach"] = w_app
+            self._plastic_weights[f"{prefix}_avoid"] = w_avd
 
     def _set_drive(self, vec: np.ndarray, cell_type: str, value: float) -> None:
-        group = self._cell_groups.get(cell_type)
+        key = self._resolve_cell_type(cell_type)
+        group = self._cell_groups.get(key)
         if group is not None and group.size > 0:
             vec[group] += float(value)
             return
-        idx = self._idx.get(cell_type)
+        idx = self._idx.get(key)
         if idx is not None:
             vec[idx] += float(value)
             return
         # Allow bilateral prefix shortcuts like "DNp09" -> DNp09_L + DNp09_R
         for suffix in ("_L", "_R"):
-            g = self._cell_groups.get(f"{cell_type}{suffix}")
+            g = self._cell_groups.get(f"{key}{suffix}")
             if g is not None and g.size > 0:
                 vec[g] += float(value)
 
     def _encode_sensory_drive(
         self, obs: Mapping[str, Any], step_dt: float
     ) -> np.ndarray:
-        drive = np.zeros(self._num_nodes, dtype=np.float64)
+        drive = np.zeros(self._num_nodes, dtype=self._state_dtype)
 
-        # 1. Proprioceptive tarsal contact -> FeCO_Load_L / FeCO_Load_R
+        # 1. Tarsal substrate-contact mechanoreceptors -> Tarsal_Contact_L / Tarsal_Contact_R
         touch = np.asarray(obs.get("walker/touch", ()), dtype=np.float64).reshape(-1)
         if touch.size >= 6:
-            left_load = float(np.mean(np.clip(touch[0::2], 0.0, 5.0))) / 2.5
-            right_load = float(np.mean(np.clip(touch[1::2], 0.0, 5.0))) / 2.5
+            left_load = float(np.mean(np.clip(touch[0::2], 0.0, 5.0))) / 1.15
+            right_load = float(np.mean(np.clip(touch[1::2], 0.0, 5.0))) / 1.15
         else:
-            left_load = 0.35 if not self._is_flight_spec else 0.0
-            right_load = 0.35 if not self._is_flight_spec else 0.0
-        self._set_drive(drive, "FeCO_Load_L", min(1.5, left_load))
-        self._set_drive(drive, "FeCO_Load_R", min(1.5, right_load))
+            left_load = 0.85 if not self._is_flight_spec else 0.0
+            right_load = 0.85 if not self._is_flight_spec else 0.0
+        self._set_drive(drive, "Tarsal_Contact_L", min(1.5, left_load))
+        self._set_drive(drive, "Tarsal_Contact_R", min(1.5, right_load))
 
         # Ascending stride efference copy
         left_swing = float(
@@ -1732,22 +2041,25 @@ class FlyBrainController:
             if self.sparse_mb is not None:
                 odor_pat = obs.get("odor_pattern")
                 if odor_pat is not None:
-                    kc_act = self.sparse_mb.encode_odor(odor_pat)
+                    kc_act = self.sparse_mb.encode_odor(odor_pat, step_dt=step_dt)
                     s_app, s_avd = self.sparse_mb.compute_mbon_drives(kc_act)
                     mbon_app_drive += s_app
                     mbon_avd_drive += s_avd
                 else:
                     self.sparse_mb.last_kc_activity.fill(0.0)
-            # Mutual valence competition between MBON_Approach and MBON_Avoid
+            # Balanced opponent valence competition (strictly 0.0 drive at naive Trial-0 w_app == w_avd).
+            # Approach uses a slightly larger input gain (4.40 vs 3.40) to match 2-hop
+            # MBON_Approach -> CX_Forward_Goal -> DNp09 vs 1-hop MBON_Avoid -> MDN ignition thresholds.
+            valence_diff = mbon_app_drive - mbon_avd_drive
             self._set_drive(
                 drive,
                 "MBON_Approach",
-                max(0.0, 1.35 * mbon_app_drive - 0.75 * mbon_avd_drive),
+                max(0.0, 4.40 * valence_diff),
             )
             self._set_drive(
                 drive,
                 "MBON_Avoid",
-                max(0.0, 1.35 * mbon_avd_drive - 0.75 * mbon_app_drive),
+                max(0.0, -3.40 * valence_diff),
             )
 
         # 6. Timed optogenetic current injections (Chrimson / Halorhodopsin)
@@ -1773,6 +2085,7 @@ class FlyBrainController:
     def _advance_vnc_oscillators(self, obs: Mapping[str, Any], step_dt: float) -> None:
         del obs
         walk_drive = self.rate("VNC_Walk_Drive")
+        reverse_drive = self.rate("VNC_Reverse")
         arrest_drive = self.rate("Pair1")
         groom_drive = self.rate("VNC_Groom_T1")
         jump_drive = max(self.rate("DNp01"), self.rate("VNC_Jump"))
@@ -1783,7 +2096,11 @@ class FlyBrainController:
         elif self._jump_timer > 0.0:
             self._jump_timer = max(0.0, self._jump_timer - step_dt)
 
-        effective_walk = max(0.0, walk_drive * (1.0 - 0.92 * arrest_drive))
+        # Pair1 specifically arrests forward walking while MDN -> VNC_Reverse drives backward stepping.
+        effective_walk = max(
+            walk_drive * (1.0 - 0.92 * arrest_drive),
+            0.95 * reverse_drive,
+        )
         step_freq_hz = 11.0 * effective_walk if effective_walk > 0.05 else 0.0
 
         dphi = np.full(len(_LEG_IDS), math.tau * step_freq_hz, dtype=np.float64)
@@ -1793,7 +2110,8 @@ class FlyBrainController:
                 coupling = 0.0
                 for neighbor in _LEG_INHIBITORY_NEIGHBORS[leg]:
                     j = leg_to_i[neighbor]
-                    coupling -= 2.4 * math.sin(
+                    # Positive +sin(phi_i - phi_j) makes anti-phase (pi, tripod) globally stable
+                    coupling += 5.5 * math.sin(
                         self._leg_phases[i] - self._leg_phases[j]
                     )
                 dphi[i] += coupling
@@ -1898,7 +2216,9 @@ class FlyBrainController:
                     self._set_act(action, f"tarsus_{leg}", -0.10)
                 continue
 
-            side_gain = (stride_l if is_left else stride_r) * (1.0 - 0.9 * arrest)
+            # Pair1 arrests forward walking while VNC_Reverse drives backward stepping cleanly.
+            fwd_arrest = arrest * max(0.0, 1.0 - reverse_rate / 0.45)
+            side_gain = (stride_l if is_left else stride_r) * (1.0 - 0.9 * fwd_arrest)
             if side_gain < 0.04:
                 self._set_act(action, f"adhere_claw_{leg}", 0.85)
                 self._set_act(action, f"femur_{leg}", 0.12)
@@ -1969,6 +2289,10 @@ class FlyBrainController:
             self._set_act(action, "wing_pitch_left", 0.0)
             self._set_act(action, "wing_pitch_right", 0.0)
             return
+        if not self._is_flight_spec and mean_wing >= 0.25 and self._has_legs:
+            # Release tarsal claws when actively flying in a unified leg+wing full-body spec
+            for lg in _LEG_IDS:
+                self._set_act(action, f"adhere_claw_{lg}", 0.0)
 
         # Connectome Haltere + Ocellar chemical MNs + monosynaptic haltere->b1 electrical gap-junction reflex
         pitch_ang = math.atan2(

@@ -86,22 +86,65 @@ class CameraCalibration:
         return u, v, z
 
     def undistort_point(
-        self, u_px: float, v_px: float, *, iterations: int = 8
+        self,
+        u_px: float,
+        v_px: float,
+        *,
+        iterations: int = 12,
+        damping: float = 1e-9,
     ) -> Tuple[float, float]:
-        """Invert Brown-Conrady distortion back to undistorted pixel coordinates."""
+        """Invert Brown-Conrady distortion via damped analytic 2x2 Newton-Raphson."""
         if not self.distortion:
             return float(u_px), float(v_px)
         xd = (float(u_px) - float(self.cx)) / float(self.fx)
         yd = (float(v_px) - float(self.cy)) / float(self.fy)
         x, y = xd, yd
+        fx_d, fy_d, j00, j01, j10, j11 = _distort_normalized_and_jacobian(
+            x, y, self.distortion
+        )
+        err_x = fx_d - xd
+        err_y = fy_d - yd
+        err_sq = err_x * err_x + err_y * err_y
+        lam = max(float(damping), 1e-12)
         for _ in range(max(1, int(iterations))):
-            fx_d, fy_d = _distort_normalized(x, y, self.distortion)
-            err_x = fx_d - xd
-            err_y = fy_d - yd
-            if err_x * err_x + err_y * err_y < 1e-18:
+            if err_sq < 1e-22:
                 break
-            x -= err_x
-            y -= err_y
+            # Damped Gauss-Newton / Newton step on J^T J + lam I
+            a00 = j00 * j00 + j10 * j10 + lam
+            a01 = j00 * j01 + j10 * j11
+            a11 = j01 * j01 + j11 * j11 + lam
+            g0 = j00 * err_x + j10 * err_y
+            g1 = j01 * err_x + j11 * err_y
+            det = a00 * a11 - a01 * a01
+            if abs(det) < 1e-18:
+                lam *= 10.0
+                continue
+            dx = -(a11 * g0 - a01 * g1) / det
+            dy = -(-a01 * g0 + a00 * g1) / det
+            # Backtracking line search for global convergence under strong barrel distortion
+            step_scale = 1.0
+            accepted = False
+            for _ls in range(8):
+                cand_x = x + step_scale * dx
+                cand_y = y + step_scale * dy
+                c_fx, c_fy, cj00, cj01, cj10, cj11 = _distort_normalized_and_jacobian(
+                    cand_x, cand_y, self.distortion
+                )
+                c_ex = c_fx - xd
+                c_ey = c_fy - yd
+                c_sq = c_ex * c_ex + c_ey * c_ey
+                if c_sq < err_sq:
+                    x, y = cand_x, cand_y
+                    err_x, err_y, err_sq = c_ex, c_ey, c_sq
+                    j00, j01, j10, j11 = cj00, cj01, cj10, cj11
+                    lam = max(1e-12, lam * 0.3)
+                    accepted = True
+                    break
+                step_scale *= 0.5
+            if not accepted:
+                lam = min(1e6, lam * 10.0)
+                if lam >= 1e6:
+                    break
         return float(self.fx) * x + float(self.cx), float(self.fy) * y + float(self.cy)
 
     @classmethod
@@ -209,6 +252,28 @@ def _distort_normalized(
     return x_d, y_d
 
 
+def _distort_normalized_and_jacobian(
+    x: float, y: float, distortion: Sequence[float]
+) -> Tuple[float, float, float, float, float, float]:
+    k1 = float(distortion[0]) if len(distortion) > 0 else 0.0
+    k2 = float(distortion[1]) if len(distortion) > 1 else 0.0
+    p1 = float(distortion[2]) if len(distortion) > 2 else 0.0
+    p2 = float(distortion[3]) if len(distortion) > 3 else 0.0
+    k3 = float(distortion[4]) if len(distortion) > 4 else 0.0
+    r2 = x * x + y * y
+    r4 = r2 * r2
+    r6 = r4 * r2
+    radial = 1.0 + k1 * r2 + k2 * r4 + k3 * r6
+    dradial_dr2 = k1 + 2.0 * k2 * r2 + 3.0 * k3 * r4
+    x_d = x * radial + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x)
+    y_d = y * radial + p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y
+    j00 = radial + 2.0 * x * x * dradial_dr2 + 2.0 * p1 * y + 6.0 * p2 * x
+    j01 = 2.0 * x * y * dradial_dr2 + 2.0 * p1 * x + 2.0 * p2 * y
+    j10 = 2.0 * x * y * dradial_dr2 + 2.0 * p1 * x + 2.0 * p2 * y
+    j11 = radial + 2.0 * y * y * dradial_dr2 + 6.0 * p1 * y + 2.0 * p2 * x
+    return x_d, y_d, j00, j01, j10, j11
+
+
 def load_depth_records(path: str | Path) -> Dict[int, Dict[str, Any]]:
     depth_path = Path(path).expanduser()
     records: Dict[int, Dict[str, Any]] = {}
@@ -290,12 +355,28 @@ def _solve_dlt_weighted(
     proj_matrices: Sequence[np.ndarray],
     pixels: Sequence[Tuple[float, float]],
     weights: Sequence[float],
+    *,
+    calibs: Sequence[CameraCalibration] | None = None,
 ) -> np.ndarray:
     rows: list[np.ndarray] = []
-    for proj, (u, v), w in zip(proj_matrices, pixels, weights):
-        sw = math.sqrt(max(float(w), 1e-6))
-        rows.append(sw * (u * proj[2, :] - proj[0, :]))
-        rows.append(sw * (v * proj[2, :] - proj[1, :]))
+    if calibs is not None:
+        # Calibrated-ray DLT in normalized camera coordinates improves SVD conditioning
+        for calib, (u, v), w in zip(calibs, pixels, weights):
+            sw = math.sqrt(max(float(w), 1e-6))
+            xn = (float(u) - float(calib.cx)) / float(calib.fx)
+            yn = (float(v) - float(calib.cy)) / float(calib.fy)
+            rt = np.hstack([calib.rotation, calib.translation.reshape(3, 1)])
+            rows.append(sw * (xn * rt[2, :] - rt[0, :]))
+            rows.append(sw * (yn * rt[2, :] - rt[1, :]))
+    else:
+        for proj, (u, v), w in zip(proj_matrices, pixels, weights):
+            sw = math.sqrt(max(float(w), 1e-6))
+            r0 = u * proj[2, :] - proj[0, :]
+            r1 = v * proj[2, :] - proj[1, :]
+            n0 = max(float(np.linalg.norm(r0[:3])), 1e-12)
+            n1 = max(float(np.linalg.norm(r1[:3])), 1e-12)
+            rows.append(sw * (r0 / n0))
+            rows.append(sw * (r1 / n1))
     design = np.asarray(rows, dtype=np.float64)
     _, _, vh = np.linalg.svd(design, full_matrices=False)
     homog = vh[-1, :]
@@ -304,25 +385,55 @@ def _solve_dlt_weighted(
     return (homog[:3] / homog[3]).astype(np.float64)
 
 
+def _huber_reproj_objective(
+    x: np.ndarray,
+    calibs: Sequence[CameraCalibration],
+    pixels: Sequence[Tuple[float, float]],
+    weights: Sequence[float],
+    huber_delta_px: float,
+) -> Tuple[float, bool]:
+    total = 0.0
+    all_front = True
+    delta = max(float(huber_delta_px), 1e-6)
+    for calib, (u_obs, v_obs), w in zip(calibs, pixels, weights):
+        cam = calib.rotation @ x + calib.translation
+        z = float(cam[2])
+        if z <= 1e-6:
+            all_front = False
+            total += max(float(w), 1e-6) * 1e12
+            continue
+        inv_z = 1.0 / z
+        ru = calib.fx * float(cam[0]) * inv_z + calib.cx - u_obs
+        rv = calib.fy * float(cam[1]) * inv_z + calib.cy - v_obs
+        err = math.hypot(ru, rv)
+        rho = 0.5 * err * err if err <= delta else delta * (err - 0.5 * delta)
+        total += max(float(w), 1e-6) * rho
+    return total, all_front
+
+
 def _refine_point_gauss_newton(
     x_init: np.ndarray,
     calibs: Sequence[CameraCalibration],
     pixels: Sequence[Tuple[float, float]],
     weights: Sequence[float],
     *,
-    max_iters: int = 10,
+    max_iters: int = 12,
     huber_delta_px: float = 4.0,
 ) -> np.ndarray:
     x = np.asarray(x_init, dtype=np.float64).copy()
+    delta = max(float(huber_delta_px), 1e-6)
+    cost, init_front = _huber_reproj_objective(x, calibs, pixels, weights, delta)
     lam = 1e-4
     for _ in range(max(1, int(max_iters))):
         jtj = np.zeros((3, 3), dtype=np.float64)
         jtr = np.zeros(3, dtype=np.float64)
+        valid_views = 0
         for calib, (u_obs, v_obs), w in zip(calibs, pixels, weights):
             cam = calib.rotation @ x + calib.translation
             z = float(cam[2])
-            if abs(z) < 1e-6:
+            if z <= 1e-6:
                 continue
+            valid_views += 1
             inv_z = 1.0 / z
             inv_z2 = inv_z * inv_z
             u_pred = calib.fx * float(cam[0]) * inv_z + calib.cx
@@ -330,7 +441,7 @@ def _refine_point_gauss_newton(
             ru = u_pred - u_obs
             rv = v_pred - v_obs
             err = math.hypot(ru, rv)
-            huber = 1.0 if err <= huber_delta_px else (huber_delta_px / max(err, 1e-9))
+            huber = 1.0 if err <= delta else (delta / max(err, 1e-9))
             eff_w = max(float(w), 1e-6) * huber
 
             r0, r1, r2 = calib.rotation[0], calib.rotation[1], calib.rotation[2]
@@ -339,13 +450,31 @@ def _refine_point_gauss_newton(
 
             jtj += eff_w * (np.outer(ju, ju) + np.outer(jv, jv))
             jtr += eff_w * (ju * ru + jv * rv)
-        jtj_damped = jtj + lam * np.eye(3, dtype=np.float64)
-        try:
-            delta = -np.linalg.solve(jtj_damped, jtr)
-        except np.linalg.LinAlgError:
+        if valid_views < 2:
             break
-        x = x + delta
-        if float(np.linalg.norm(delta)) < 1e-8:
+        accepted = False
+        for _lm in range(6):
+            jtj_damped = jtj + lam * np.eye(3, dtype=np.float64)
+            try:
+                step = -np.linalg.solve(jtj_damped, jtr)
+            except np.linalg.LinAlgError:
+                lam = min(1e6, lam * 10.0)
+                continue
+            x_cand = x + step
+            cand_cost, cand_front = _huber_reproj_objective(
+                x_cand, calibs, pixels, weights, delta
+            )
+            if cand_front and (not init_front or cand_cost <= cost + 1e-12):
+                x = x_cand
+                cost = cand_cost
+                init_front = True
+                lam = max(1e-8, lam / 3.0)
+                accepted = True
+                if float(np.linalg.norm(step)) < 1e-8:
+                    return x
+                break
+            lam = min(1e6, lam * 10.0)
+        if not accepted:
             break
     return x
 
@@ -357,8 +486,11 @@ def _reprojection_errors(
 ) -> list[float]:
     errs: list[float] = []
     for calib, (u_obs, v_obs) in zip(calibs, pixels):
-        u_pred, v_pred, _ = calib.project(point_3d, apply_distortion=False)
-        errs.append(float(math.hypot(u_pred - u_obs, v_pred - v_obs)))
+        u_pred, v_pred, z_cam = calib.project(point_3d, apply_distortion=False)
+        if z_cam <= 1e-6:
+            errs.append(1e6)
+        else:
+            errs.append(float(math.hypot(u_pred - u_obs, v_pred - v_obs)))
     return errs
 
 
@@ -367,13 +499,16 @@ def triangulate_point_multiview(
     *,
     min_score: float = 0.0,
     refine_gauss_newton: bool = True,
-    max_gn_iters: int = 10,
+    max_gn_iters: int = 12,
+    huber_delta_px: float = 4.0,
     outlier_reproj_thresh_px: float | None = 12.0,
+    outlier_strategy: str = "consensus",
 ) -> Tuple[Tuple[float, float, float], Dict[str, Any]]:
     """Triangulate a single 3D world point from >=2 calibrated camera observations.
 
-    Uses confidence-weighted DLT initialization, optional leave-one-out outlier view
-    rejection when >=3 views are available, and Huber-weighted Gauss-Newton refinement.
+    Uses calibrated-ray weighted DLT initialization, minimal 2-view consensus (or
+    iterative leave-one-out) outlier view rejection when >=3 views are available,
+    cheirality enforcement (`z_cam > 0`), and Huber Levenberg-Marquardt refinement.
     """
     filtered = [
         (calib, calib.undistort_point(float(uv[0]), float(uv[1])), float(score))
@@ -395,20 +530,57 @@ def triangulate_point_multiview(
         sub_p = [pixels[i] for i in indices]
         sub_w = [scores[i] for i in indices]
         sub_m = [proj_mats[i] for i in indices]
-        pt = _solve_dlt_weighted(sub_m, sub_p, sub_w)
+        pt = _solve_dlt_weighted(sub_m, sub_p, sub_w, calibs=sub_c)
         if refine_gauss_newton:
             pt = _refine_point_gauss_newton(
-                pt, sub_c, sub_p, sub_w, max_iters=max_gn_iters
+                pt,
+                sub_c,
+                sub_p,
+                sub_w,
+                max_iters=max_gn_iters,
+                huber_delta_px=huber_delta_px,
             )
         return pt, _reprojection_errors(pt, sub_c, sub_p)
 
-    active_indices = list(range(len(filtered)))
+    n_views = len(filtered)
+    active_indices = list(range(n_views))
     rejected_views: list[str] = []
     pt, errs = _fit_subset(active_indices)
+    strategy = str(outlier_strategy or "consensus").strip().lower()
 
-    # Iteratively prune single-view outliers when >=3 cameras remain
     if outlier_reproj_thresh_px is not None and outlier_reproj_thresh_px > 0.0:
-        while len(active_indices) >= 3 and max(errs) > float(outlier_reproj_thresh_px):
+        thresh = float(outlier_reproj_thresh_px)
+        if strategy == "consensus" and n_views >= 3 and max(errs) > thresh:
+            # Minimal 2-view pair consensus (MSAC-style): handles both 1-of-4 and 2-of-4 outliers!
+            best_key: Tuple[int, float] | None = None
+            best_inliers: list[int] | None = None
+            for i in range(n_views):
+                for j in range(i + 1, n_views):
+                    pair_pt, pair_errs = _fit_subset([i, j])
+                    if max(pair_errs) > 1e5:
+                        continue
+                    all_errs = _reprojection_errors(pair_pt, calibs, pixels)
+                    inliers = [k for k, e in enumerate(all_errs) if e <= thresh]
+                    if len(inliers) < 2:
+                        continue
+                    # Maximize inlier count; break ties by minimum truncated squared error
+                    trunc_err = float(sum(min(e, thresh) ** 2 for e in all_errs))
+                    key = (-len(inliers), trunc_err)
+                    if best_key is None or key < best_key:
+                        best_key = key
+                        best_inliers = inliers
+            if best_inliers is not None and len(best_inliers) < n_views:
+                cand_pt, cand_errs = _fit_subset(best_inliers)
+                if max(cand_errs) < max(errs):
+                    inlier_set = set(best_inliers)
+                    rejected_views = [
+                        calibs[k].name for k in range(n_views) if k not in inlier_set
+                    ]
+                    active_indices = list(best_inliers)
+                    pt, errs = cand_pt, cand_errs
+
+        # Iterative leave-one-out cleanup (primary when strategy=='loo', fallback after consensus)
+        while len(active_indices) >= 3 and max(errs) > thresh:
             best_drop: int | None = None
             best_max_err = max(errs)
             best_fit: Tuple[np.ndarray, list[float]] | None = None
@@ -427,12 +599,19 @@ def triangulate_point_multiview(
             pt, errs = best_fit
 
     rmse_px = float(math.sqrt(float(np.mean(np.square(errs))))) if errs else 0.0
+    mean_score = float(np.mean([scores[i] for i in active_indices]))
+    view_ratio = float(len(active_indices)) / float(max(n_views, 1))
+    view_weighted_score = mean_score * view_ratio
+    cheiral_ok = bool(all(e < 1e5 for e in errs)) if errs else False
     diag = {
         "reprojection_rmse_px": round(rmse_px, 4),
         "max_reprojection_px": round(float(max(errs)) if errs else 0.0, 4),
         "used_views": [calibs[i].name for i in active_indices],
         "rejected_views": rejected_views,
-        "mean_score": round(float(np.mean([scores[i] for i in active_indices])), 4),
+        "view_count": len(active_indices),
+        "mean_score": round(mean_score, 4),
+        "view_weighted_score": round(view_weighted_score, 4),
+        "cheiral": cheiral_ok,
     }
     return (float(pt[0]), float(pt[1]), float(pt[2])), diag
 
@@ -443,7 +622,10 @@ def triangulate_multiview_pose_frames(
     *,
     min_score: float = 0.0,
     refine_gauss_newton: bool = True,
+    huber_delta_px: float = 4.0,
     outlier_reproj_thresh_px: float | None = 12.0,
+    outlier_strategy: str = "consensus",
+    view_count_confidence: bool = True,
 ) -> Tuple[list[Pose3DFrame], Dict[str, Any]]:
     """Triangulate synchronized multi-camera `Pose2DFrame` streams into 3D `Pose3DFrame`s."""
     missing_calibs = [cam for cam in views_by_camera if cam not in calibrations]
@@ -455,10 +637,12 @@ def triangulate_multiview_pose_frames(
         for frame in cam_frames:
             frames_by_idx.setdefault(int(frame.frame_index), {})[cam_name] = frame
 
+    total_cams = max(1, len(views_by_camera))
     lifted: list[Pose3DFrame] = []
     all_reproj: list[float] = []
     rejected_total = 0
     triangulated_points = 0
+    total_candidate_points = 0
 
     for frame_idx in sorted(frames_by_idx):
         cam_map = frames_by_idx[frame_idx]
@@ -476,6 +660,7 @@ def triangulate_multiview_pose_frames(
         per_point_diag: Dict[str, Dict[str, Any]] = {}
 
         for label in all_labels:
+            total_candidate_points += 1
             obs: list[Tuple[CameraCalibration, Tuple[float, float], float]] = []
             for cam_name, frame in cam_map.items():
                 if label in frame.points:
@@ -488,10 +673,17 @@ def triangulate_multiview_pose_frames(
                 obs,
                 min_score=min_score,
                 refine_gauss_newton=refine_gauss_newton,
+                huber_delta_px=huber_delta_px,
                 outlier_reproj_thresh_px=outlier_reproj_thresh_px,
+                outlier_strategy=outlier_strategy,
             )
             points_3d[label] = pt_3d
-            scores_3d[label] = float(diag["mean_score"])
+            if view_count_confidence:
+                # Scale confidence by fraction of rig cameras contributing valid inlier rays
+                rig_ratio = float(diag["view_count"]) / float(total_cams)
+                scores_3d[label] = round(float(diag["mean_score"]) * rig_ratio, 4)
+            else:
+                scores_3d[label] = float(diag["mean_score"])
             per_point_diag[label] = diag
             all_reproj.append(float(diag["reprojection_rmse_px"]))
             rejected_total += len(diag["rejected_views"])
@@ -523,10 +715,17 @@ def triangulate_multiview_pose_frames(
             )
         )
 
+    completeness = (
+        float(triangulated_points) / float(total_candidate_points)
+        if total_candidate_points > 0
+        else 1.0
+    )
     summary = {
         "frames": len(lifted),
         "cameras": sorted(views_by_camera.keys()),
         "triangulated_points": triangulated_points,
+        "candidate_points": total_candidate_points,
+        "completeness": round(completeness, 4),
         "rejected_outlier_views": rejected_total,
         "mean_reprojection_rmse_px": round(float(np.mean(all_reproj)), 4)
         if all_reproj
@@ -536,6 +735,118 @@ def triangulate_multiview_pose_frames(
         else 0.0,
     }
     return lifted, summary
+
+
+def impute_missing_pose3d_frames(
+    frames_3d: Sequence[Pose3DFrame],
+    *,
+    labels: Sequence[str] | None = None,
+    max_gap_frames: int = 8,
+    imputed_confidence: float = 0.20,
+) -> Tuple[list[Pose3DFrame], Dict[str, Any]]:
+    """Temporally interpolate transient `<2`-view 3D keypoint dropout gaps.
+
+    Assigns low confidence (`imputed_confidence`) to interpolated landmarks so
+    downstream confidence-weighted PBD adjusts them to satisfy bone-length priors
+    without distorting high-confidence observed neighbors.
+    """
+    if not frames_3d:
+        return [], {
+            "completeness_before": 1.0,
+            "completeness_after": 1.0,
+            "imputed_points": 0,
+        }
+    n = len(frames_3d)
+    if labels is not None:
+        all_labels = [str(lbl) for lbl in labels]
+    else:
+        seen: set[str] = set()
+        all_labels = []
+        for f in frames_3d:
+            for lbl in f.points:
+                if lbl not in seen:
+                    seen.add(lbl)
+                    all_labels.append(lbl)
+
+    pts_out = [dict(f.points) for f in frames_3d]
+    scores_out = [dict(f.scores) for f in frames_3d]
+    obs_before = sum(1 for f in frames_3d for lbl in all_labels if lbl in f.points)
+    total_slots = max(1, n * len(all_labels))
+    imputed_count = 0
+    max_gap = max(1, int(max_gap_frames))
+    imp_conf = float(np.clip(imputed_confidence, 0.05, 1.0))
+
+    frame_indices = [int(f.frame_index) for f in frames_3d]
+    use_frame_idx = all(frame_indices[i + 1] > frame_indices[i] for i in range(n - 1))
+
+    for lbl in all_labels:
+        valid_idx = [i for i in range(n) if lbl in frames_3d[i].points]
+        if not valid_idx or len(valid_idx) == n:
+            continue
+        # Bridge interior gaps up to max_gap_frames via frame-index-aware linear interpolation
+        for pos in range(len(valid_idx) - 1):
+            i0 = valid_idx[pos]
+            i1 = valid_idx[pos + 1]
+            span = (
+                (frame_indices[i1] - frame_indices[i0]) if use_frame_idx else (i1 - i0)
+            )
+            gap = span - 1
+            if gap <= 0 or gap > max_gap:
+                continue
+            p0 = np.asarray(frames_3d[i0].points[lbl], dtype=np.float64)
+            p1 = np.asarray(frames_3d[i1].points[lbl], dtype=np.float64)
+            for k in range(i0 + 1, i1):
+                alpha = (
+                    float(frame_indices[k] - frame_indices[i0]) / float(span)
+                    if use_frame_idx
+                    else float(k - i0) / float(i1 - i0)
+                )
+                interp = (1.0 - alpha) * p0 + alpha * p1
+                pts_out[k][lbl] = (float(interp[0]), float(interp[1]), float(interp[2]))
+                scores_out[k][lbl] = imp_conf
+                imputed_count += 1
+        # Edge hold for short leading/trailing boundary gaps (<= min(2, max_gap))
+        edge_lim = min(2, max_gap)
+        first_v = valid_idx[0]
+        lead_gap = (
+            (frame_indices[first_v] - frame_indices[0]) if use_frame_idx else first_v
+        )
+        if 0 < lead_gap <= edge_lim:
+            p_first = frames_3d[first_v].points[lbl]
+            for k in range(0, first_v):
+                pts_out[k][lbl] = p_first
+                scores_out[k][lbl] = imp_conf
+                imputed_count += 1
+        last_v = valid_idx[-1]
+        trail_gap = (
+            (frame_indices[n - 1] - frame_indices[last_v])
+            if use_frame_idx
+            else (n - 1 - last_v)
+        )
+        if 0 < trail_gap <= edge_lim:
+            p_last = frames_3d[last_v].points[lbl]
+            for k in range(last_v + 1, n):
+                pts_out[k][lbl] = p_last
+                scores_out[k][lbl] = imp_conf
+                imputed_count += 1
+
+    out_frames = [
+        Pose3DFrame(
+            frame_index=f.frame_index,
+            video_name=f.video_name,
+            timestamp_sec=f.timestamp_sec,
+            points=pts_out[i],
+            scores=scores_out[i],
+            source_record=dict(f.source_record),
+        )
+        for i, f in enumerate(frames_3d)
+    ]
+    obs_after = sum(1 for f in out_frames for lbl in all_labels if lbl in f.points)
+    return out_frames, {
+        "completeness_before": round(obs_before / float(total_slots), 4),
+        "completeness_after": round(obs_after / float(total_slots), 4),
+        "imputed_points": imputed_count,
+    }
 
 
 def _compute_bone_length_cv(
@@ -613,8 +924,12 @@ def enforce_anatomical_skeleton_constraints(
                 d = float(np.linalg.norm(pb - pa))
                 if d > 1e-9:
                     vals.append(d)
-                    wa = max(float(f.scores.get(a, 1.0)), 1e-3)
-                    wb = max(float(f.scores.get(b, 1.0)), 1e-3)
+                    wa = max(float(f.scores.get(a, 1.0)), 1e-3) ** float(
+                        confidence_power
+                    )
+                    wb = max(float(f.scores.get(b, 1.0)), 1e-3) ** float(
+                        confidence_power
+                    )
                     wts.append(math.sqrt(wa * wb))
         if vals:
             target_lengths[(a, b)] = _weighted_median(vals, wts)
@@ -656,7 +971,9 @@ def enforce_anatomical_skeleton_constraints(
 
             # Mild anchor pull toward original observation proportional to confidence
             for label, p_orig in orig_pts[f_idx].items():
-                conf = float(np.clip(scores.get(label, 1.0), 0.05, 1.0))
+                conf = float(np.clip(scores.get(label, 1.0), 0.05, 1.0)) ** float(
+                    confidence_power
+                )
                 anchor = 0.08 * conf
                 pts[label] = (1.0 - anchor) * pts[label] + anchor * p_orig
 
