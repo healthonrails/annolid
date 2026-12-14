@@ -111,3 +111,11 @@ annolid-run sim2real generate \
 ```
 
 Keypoints exported for `yolo_pose` follow the 16-point **Rat v2** skeleton (`nose`, `head`, `left_ear`, `right_ear`, `neck`, `thorax`, `torso_center`, `lumbar`, `pelvis`, `tail_base`, `tail_mid`, `tail_tip`, `left_forepaw`, `right_forepaw`, `left_hindpaw`, `right_hindpaw`).
+
+---
+
+## Related Multi-Species Digital Twin Docs
+
+- [Multi-Species 3D Digital Twins & High-Detail Anatomy](multi_species_digital_twins.md) — side-by-side anatomical, shading, biomechanical, and neural-control comparison across Mouse, Long-Evans Rat v2, *Drosophila* FlyBody, and custom species.
+- [Digital Animal 3D Twins & Neural Control](digital_animal_neurocontrol.md)
+- [Step-by-Step Tutorial: Creating 3D Animal Digital Twins](tutorials/create_3d_animal_digital_twins.md)

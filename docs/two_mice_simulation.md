@@ -29,6 +29,9 @@ Heart rate and respiration in the HUD are illustrative estimates.
 - The tail lifts as the mouse accelerates and settles more slowly as it stops.
   Its tapered, rounded tip follows the last segment of the tail.
 
+- **Macro external anatomy & live sexing**: includes branching auricular vasculature, tragus/antitragus & deepened external auditory meatus, flat-nailed medial pollex + carpal vibrissae + vascular-core claws, genal/submental vibrissae, lateral caudal veins + ventral caudal artery, and live **External Sex** (`Female`: 10 mammary papillae + vaginal cleft + short AGD; `Male`: scrotal bulges + long AGD) inspectable via `Macro Snout`, `Macro Ear`, `Macro Paws`, `Macro Tail`, and ventral (`Bottom up`, `Below black`, `Below white`) camera presets.
+- **Live MuJoCo 6-assay viewer & other species**: open **View → 3D & Reconstruction → Simulation → Simulation Studio…** or **3D Examples → MuJoCo Mouse 3D Behavior** to watch live closed-loop MuJoCo mouse rollouts with Blender-matched studio lighting, alpha-blended 3DGS pelage, and 1,104 inter-scale tail micro-bristles. For side-by-side high-detail comparisons across **Mouse**, **Long-Evans Rat v2**, ***Drosophila* FlyBody**, and additional species, see [Multi-Species 3D Digital Twins & Anatomy](multi_species_digital_twins.md).
+
 To step through a face wash, open
 `two_mice.html?dataset=1&seed=20260713&fps=30&grooming_qa=face-wash`.
 Call `window.annolidPoseDataset.setFrame(i)` in the browser console with

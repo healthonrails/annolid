@@ -24,6 +24,7 @@ This page summarizes the main workflows supported by Annolid today. Start with t
 | Use Annolid Bot or external tools | [Annolid Bot Workflow](#2-annolid-bot-workflow) |
 | Run local CPU OCR on videos, multi-page PDFs, or images (Cutie-style `Pred` + LayoutNet tables) | [Local OCR (`OCRia-nano-1`)](ocr_ocria_nano.md) and [OCR Tutorial](tutorials/ocr_video_pdf_tutorial.md) |
 | Estimate depth or build 3D outputs | [Depth Workflow](#5-depth-workflow) and [Optional 3D Workflows](#6-optional-3d-workflows) |
+| Explore high-detail 3D digital twins across Mouse, Rat v2, *Drosophila* FlyBody & custom species | [Multi-Species 3D Digital Twins & Anatomy](multi_species_digital_twins.md) and [Create 3D Animal Digital Twins](tutorials/create_3d_animal_digital_twins.md) |
 
 ## 1. Standard GUI Video Workflow
 

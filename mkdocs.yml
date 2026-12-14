@@ -100,6 +100,7 @@ nav:
       - Simulation and FlyBody: simulation_flybody.md
       - Mouse Behavior Simulator: two_mice_simulation.md
       - Rat NCAP 3D Simulation: simulation_rat_ncap.md
+      - Multi-Species 3D Digital Twins & Anatomy: multi_species_digital_twins.md
       - Digital Animal 3D Twins & Neural Control: digital_animal_neurocontrol.md
       - Create 3D Animal Digital Twins (Tutorial): tutorials/create_3d_animal_digital_twins.md
       - COCO Data Flow: coco_data_flow.md

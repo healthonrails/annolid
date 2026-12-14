@@ -332,6 +332,7 @@ from annolid.simulation import (
 - **Running Sim-to-Real without Chromium or MuJoCo:** Annolid never silently swaps in a fallback renderer. To test a pipeline on a headless machine without Chromium/MuJoCo, explicitly pass `--allow-fallback` (or check **Allow procedural fallback…** in Sim-to-Real Studio Tab 2); the generated manifest explicitly records provenance (`procedural_mouse_fallback` or `procedural_fly_fallback`).
 - **Low GPU memory in the 3D viewer:** Reduce **Fur Detail** before spawning additional mice, or switch **Quality Mode** down in the Mouse 3D control drawer.
 - **Keep exploring:**
+  - [Multi-Species 3D Digital Twins & High-Detail Anatomy](../multi_species_digital_twins.md)
   - [Digital Animal 3D Twins & Neural Control](../digital_animal_neurocontrol.md)
   - [Mouse Behavior Simulator](../two_mice_simulation.md)
   - [Rat NCAP 3D Simulation](../simulation_rat_ncap.md)

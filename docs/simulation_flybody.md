@@ -519,6 +519,8 @@ annolid-run predict flybody \
 
 ## Related Pages
 
+- [Multi-Species 3D Digital Twins & High-Detail Anatomy](multi_species_digital_twins.md)
+- [Digital Animal 3D Twins & Neural Control](digital_animal_neurocontrol.md)
 - [Workflows](workflows.md)
 - [Reference](reference.md)
 - [Model Plugin Help](model_plugin_help.md)

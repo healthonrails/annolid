@@ -128,6 +128,7 @@ print(mb_ctrl.plasticity_weights())
 
 ## Related Documentation
 
+- [Multi-Species 3D Digital Twins & High-Detail Anatomy](multi_species_digital_twins.md)
 - [Step-by-Step Tutorial: Creating 3D Animal Digital Twins](tutorials/create_3d_animal_digital_twins.md)
 - [Simulation and FlyBody](simulation_flybody.md)
 - [Rat NCAP 3D Simulation](simulation_rat_ncap.md)
