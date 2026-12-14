@@ -82,3 +82,13 @@ result = render_explainer_video(
 )
 print(result.to_dict())
 ```
+
+## Full-Bleed Cinema Showcases & Sizzle Reels (`annolid.services.cinema_video_kit`)
+
+For cinematic 3D digital-twin demos, before/after look-dev wipes, and music-driven sizzle reels, pair `explainer_video_kit` with `annolid.services.cinema_video_kit` (all heavy dependencies lazily imported):
+
+- **Live Video Clip Compositing**: `VideoClipReader` & `CinemaAssetStore` read real MP4 clips (`get_qimage`, `get_at_frac`, `get_at_time`) directly into offscreen `QPainter` scenes.
+- **Intersect-Safe Cinema Primitives**: `draw_cover_image` (`Qt.IntersectClip`), `draw_contain_image`, `draw_vignette`, `draw_glass_box`, `draw_cinema_badge`, `draw_cinema_lower_third`, `draw_callout_chip`, `draw_chapter_bar`, `draw_wipe_comparison` (glowing split-screen slider comparing two static or live `QImage` sources), and `draw_audio_spectrum`.
+- **Studio Soundtrack & Sidechain Ducking**: `synthesize_studio_soundtrack(..., energy="documentary" | "sizzle")` creates an original electronic-science stereo track + 16-band FFT `audio_reactive.json` (with pure-NumPy filter fallbacks if `scipy` is absent), and `mix_voiceover_with_ducked_music(...)` smoothly sidechain-ducks the music beneath Annolid Voice Studio narration.
+- **Standalone Two-Pass Cinema Encode**: `encode_cinema_video_two_pass(...)` encodes frame callbacks directly to 1080p H.264 + EBU R128 `loudnorm` + `48 kHz` stereo AAC + `+faststart` + `verify_tutorial_video(...)`.
+- **Live Three.js Mouse Capture**: `annolid.simulation.mouse_cinema_capture` (`capture_mouse_cinema_clips`, `build_hero_orbit_specs`, `build_macro_sweep_specs`, `build_ventral_sexing_specs`, `build_arena_orbit_specs`, `build_dyad_follow_specs`) deterministically records 30 FPS WebGL + MuJoCo clips and synchronized `telemetry.json`.
