@@ -174,6 +174,7 @@ _ROOT_COMMAND_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         (
             "doctor",
             "runtime",
+            "digital-twins",
             "validate-agent-output",
             "validate-agent-tools",
             "citations-list",
@@ -597,6 +598,99 @@ def register_utility_subparsers(
 ) -> None:
     """Register agent validation and BibTeX citation subparsers."""
     resolve = resolve_handler or _make_handler_resolver()
+
+    dt_p = sub.add_parser(
+        "digital-twins",
+        help="List, download, verify, or manage cached Digital Twin release asset packs.",
+    )
+    dt_sub = dt_p.add_subparsers(dest="dt_action", required=True)
+
+    dt_list = dt_sub.add_parser(
+        "list",
+        help="List Digital Twin asset packs and their bundled/cached status.",
+    )
+    dt_list.add_argument(
+        "--cache-dir", default=None, help="Override cache root directory."
+    )
+    dt_list.add_argument(
+        "--verify",
+        action="store_true",
+        help="Re-hash cached files against pinned SHA-256 receipts.",
+    )
+    dt_list.add_argument("--json", action="store_true", help="Emit JSON output.")
+    dt_list.set_defaults(_handler=resolve("_cmd_digital_twins"))
+
+    dt_dl = dt_sub.add_parser(
+        "download",
+        help="Download, SHA-256 verify, and cache Digital Twin release asset pack(s).",
+    )
+    dt_dl.add_argument(
+        "pack_id",
+        nargs="?",
+        default=None,
+        help="Pack id (e.g. mouse_blender_studio or mouse_mujoco_runtime).",
+    )
+    dt_dl.add_argument(
+        "--all", action="store_true", help="Download all cataloged digital twin packs."
+    )
+    dt_dl.add_argument(
+        "--force",
+        action="store_true",
+        help="Force re-download and re-verify even if already cached.",
+    )
+    dt_dl.add_argument(
+        "--verify",
+        action="store_true",
+        help="Verify every existing cached file hash before reusing.",
+    )
+    dt_dl.add_argument(
+        "--cache-dir", default=None, help="Override cache root directory."
+    )
+    dt_dl.add_argument("--json", action="store_true", help="Emit JSON output.")
+    dt_dl.set_defaults(_handler=resolve("_cmd_digital_twins"))
+
+    dt_verify = dt_sub.add_parser(
+        "verify",
+        help="Re-hash and verify cached Digital Twin asset pack integrity.",
+    )
+    dt_verify.add_argument(
+        "pack_id", nargs="?", default=None, help="Optional pack id to verify."
+    )
+    dt_verify.add_argument(
+        "--cache-dir", default=None, help="Override cache root directory."
+    )
+    dt_verify.add_argument("--json", action="store_true", help="Emit JSON output.")
+    dt_verify.set_defaults(_handler=resolve("_cmd_digital_twins"))
+
+    dt_path = dt_sub.add_parser(
+        "path",
+        help="Print the local bundled or cached path for a Digital Twin pack.",
+    )
+    dt_path.add_argument("pack_id", help="Pack id to resolve.")
+    dt_path.add_argument(
+        "--auto-download",
+        action="store_true",
+        help="Automatically download and verify if not present locally.",
+    )
+    dt_path.add_argument(
+        "--cache-dir", default=None, help="Override cache root directory."
+    )
+    dt_path.add_argument("--json", action="store_true", help="Emit JSON output.")
+    dt_path.set_defaults(_handler=resolve("_cmd_digital_twins"))
+
+    dt_clear = dt_sub.add_parser(
+        "clear",
+        help="Remove cached Digital Twin asset pack(s) from the local cache.",
+    )
+    dt_clear.add_argument("pack_id", nargs="?", default=None, help="Pack id to remove.")
+    dt_clear.add_argument(
+        "--all", action="store_true", help="Remove all cached digital twin packs."
+    )
+    dt_clear.add_argument(
+        "--cache-dir", default=None, help="Override cache root directory."
+    )
+    dt_clear.add_argument("--json", action="store_true", help="Emit JSON output.")
+    dt_clear.set_defaults(_handler=resolve("_cmd_digital_twins"))
 
     val_p = sub.add_parser(
         "validate-agent-output",

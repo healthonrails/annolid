@@ -24,6 +24,10 @@ from annolid.gui.widgets.simulation_studio_widgets import (
     EthogramTimelineWidget,
     SimulationPreviewWidget,
 )
+from annolid.services.digital_twin_assets import (
+    ensure_digital_twin_pack,
+    get_digital_twin_pack_status,
+)
 from annolid.services.simulation_studio import (
     FLYBODY_BEHAVIORS,
     MOUSE_CAMERA_PRESETS,
@@ -155,6 +159,7 @@ class SimulationStudioDialog(QtWidgets.QDialog):
             Callable[..., List[MouseSimulationRunSummary]]
         ] = None,
         run_pose_workflow_fn: Optional[Callable[..., Any]] = None,
+        ensure_pack_fn: Optional[Callable[..., Path]] = None,
         auto_probe_external: bool = True,
         parent: Optional[QtWidgets.QWidget] = None,
     ) -> None:
@@ -165,6 +170,7 @@ class SimulationStudioDialog(QtWidgets.QDialog):
         self._flybody_status_fn = flybody_status_fn
         self._run_mouse_batch_fn = run_mouse_batch_fn or run_mouse_mujoco_studio_batch
         self._run_pose_workflow_fn = run_pose_workflow_fn or run_simulation_workflow
+        self._ensure_pack_fn = ensure_pack_fn or ensure_digital_twin_pack
         self._auto_probe_external = bool(auto_probe_external)
 
         self._worker: Optional[_SimulationTaskWorker] = None
@@ -239,6 +245,7 @@ class SimulationStudioDialog(QtWidgets.QDialog):
             export_boris_csv=bool(self.export_boris_box.isChecked()),
             export_annolid_ndjson=bool(self.export_ndjson_box.isChecked()),
             export_mjcf_xml=bool(self.export_mjcf_box.isChecked()),
+            auto_download_assets=bool(self.auto_download_assets_box.isChecked()),
         )
 
     # ------------------------------------------------------------------ #
@@ -457,15 +464,15 @@ class SimulationStudioDialog(QtWidgets.QDialog):
         form.addRow(self.tr("Render Camera"), self.camera_combo)
         layout.addWidget(params_group)
 
-        # Blender deformable skin visual assets
+        # Blender deformable skin & verified Digital Twin release packs
         visual_group = QtWidgets.QGroupBox(
-            self.tr("Visual Realism (Blender Skin Assets)"), container
+            self.tr("Visual Realism (Digital Twin Assets && Cache)"), container
         )
         visual_lay = QtWidgets.QVBoxLayout(visual_group)
         mesh_row = QtWidgets.QHBoxLayout()
         self.mouse_mesh_dir_edit = QtWidgets.QLineEdit(visual_group)
         self.mouse_mesh_dir_edit.setPlaceholderText(
-            self.tr("Optional: output/blender_mouse_digital_twin/mujoco_assets")
+            self.tr("Auto-discovered bundled/cached MuJoCo mouse skin assets")
         )
         self.mouse_mesh_dir_edit.textChanged.connect(
             lambda *_: self._refresh_blender_asset_badge()
@@ -488,6 +495,51 @@ class SimulationStudioDialog(QtWidgets.QDialog):
         skin_status_row.addWidget(self.blender_asset_detail_label, 1)
         skin_status_row.addWidget(self.export_blender_btn)
         visual_lay.addLayout(skin_status_row)
+
+        self.auto_download_assets_box = QtWidgets.QCheckBox(
+            self.tr("Auto-download && cache missing runtime assets (SHA-256 verified)"),
+            visual_group,
+        )
+        self.auto_download_assets_box.setChecked(True)
+        visual_lay.addWidget(self.auto_download_assets_box)
+
+        packs_row = QtWidgets.QHBoxLayout()
+        self.highres_pack_status_label = QtWidgets.QLabel("", visual_group)
+        self.highres_pack_status_label.setWordWrap(True)
+        self.highres_pack_status_label.setStyleSheet("color: #64748b; font-size: 11px;")
+        visual_lay.addWidget(self.highres_pack_status_label)
+
+        self.download_runtime_pack_btn = QtWidgets.QPushButton(
+            self.tr("Download Skin Cache"), visual_group
+        )
+        self.download_runtime_pack_btn.setToolTip(
+            self.tr(
+                "Download and SHA-256 verify the standalone MuJoCo Mouse Runtime "
+                "asset pack (1.8 MB) from GitHub Releases in the background."
+            )
+        )
+        self.download_runtime_pack_btn.clicked.connect(
+            lambda: self._on_download_digital_twin_pack_clicked("mouse_mujoco_runtime")
+        )
+        self._busy_buttons.append(self.download_runtime_pack_btn)
+
+        self.download_highres_pack_btn = QtWidgets.QPushButton(
+            self.tr("Download High-Res Blender/GLB…"), visual_group
+        )
+        self.download_highres_pack_btn.setToolTip(
+            self.tr(
+                "Download and SHA-256 verify the High-Res Blender & GLB Studio Pack "
+                "(160.2 MB: 4 .blend twins, .glb, keypoint JSONs, macro plates) in the background."
+            )
+        )
+        self.download_highres_pack_btn.clicked.connect(
+            self._on_highres_pack_action_clicked
+        )
+        self._busy_buttons.append(self.download_highres_pack_btn)
+
+        packs_row.addWidget(self.download_runtime_pack_btn)
+        packs_row.addWidget(self.download_highres_pack_btn, 1)
+        visual_lay.addLayout(packs_row)
         layout.addWidget(visual_group)
 
         # Outputs & destination folder
@@ -1124,6 +1176,91 @@ class SimulationStudioDialog(QtWidgets.QDialog):
                 self.tr("Export mouse skin & organ meshes via: ")
                 + str(status.blender_executable)
             )
+        self._refresh_digital_twin_pack_status()
+
+    def _refresh_digital_twin_pack_status(self) -> None:
+        highres = get_digital_twin_pack_status("mouse_blender_studio")
+        if highres.ready and highres.local_path is not None:
+            self.highres_pack_status_label.setText(
+                self.tr(f"High-Res Blender/GLB Pack: {highres.detail}")
+            )
+            self.download_highres_pack_btn.setText(self.tr("Open High-Res Pack"))
+        else:
+            self.highres_pack_status_label.setText(
+                self.tr(f"High-Res Blender/GLB Pack: {highres.detail}")
+            )
+            self.download_highres_pack_btn.setText(
+                self.tr("Download High-Res Pack (160 MB)…")
+            )
+
+        runtime_pack = get_digital_twin_pack_status("mouse_mujoco_runtime")
+        if runtime_pack.cached_path is not None:
+            self.download_runtime_pack_btn.setText(self.tr("Use Cached Skin"))
+        elif runtime_pack.bundled_path is not None:
+            self.download_runtime_pack_btn.setText(self.tr("Cache Skin Copy"))
+        else:
+            self.download_runtime_pack_btn.setText(self.tr("Download Skin (1.8 MB)"))
+
+    def _on_highres_pack_action_clicked(self) -> None:
+        status = get_digital_twin_pack_status("mouse_blender_studio")
+        if status.ready and status.local_path is not None:
+            self._open_local_path(str(status.local_path))
+            return
+        self._on_download_digital_twin_pack_clicked("mouse_blender_studio")
+
+    def _on_download_digital_twin_pack_clicked(
+        self,
+        pack_id: str,
+        *,
+        force_redownload: bool = False,
+    ) -> None:
+        status = get_digital_twin_pack_status(pack_id)
+        if (
+            pack_id == "mouse_mujoco_runtime"
+            and status.cached_path is not None
+            and not force_redownload
+        ):
+            self.mouse_mesh_dir_edit.setText(str(status.cached_path))
+            self._append_log(
+                f"Using verified cached runtime skin pack: {status.cached_path}"
+            )
+            self.status_label.setText(self.tr("Using cached MuJoCo mouse skin assets."))
+            return
+
+        prefer_bundled = False
+
+        def _task(
+            log_callback: Callable[[str], None],
+            progress_callback: Callable[[int, str], None],
+            cancel_event: threading.Event,
+        ) -> str:
+            path = self._ensure_pack_fn(
+                pack_id,
+                prefer_bundled=prefer_bundled,
+                force_redownload=force_redownload,
+                progress_callback=progress_callback,
+                log_callback=log_callback,
+                cancel_event=cancel_event,
+            )
+            return str(path)
+
+        def _done(installed_dir: str) -> None:
+            self.progress_bar.setValue(100)
+            if pack_id == "mouse_mujoco_runtime":
+                self.mouse_mesh_dir_edit.setText(installed_dir)
+            self._refresh_blender_asset_badge()
+            self._refresh_digital_twin_pack_status()
+            self.status_label.setText(
+                self.tr(f"Digital twin pack verified & cached: {installed_dir}")
+            )
+            self._append_log(f"Ready: {installed_dir}")
+
+        self._start_worker(
+            _task,
+            busy_label=self.tr(f"Downloading & verifying {status.title}…"),
+            on_success=_done,
+            indeterminate=False,
+        )
 
     def _refresh_blender_asset_badge(self) -> None:
         info = inspect_blender_asset_dir(

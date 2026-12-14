@@ -6,6 +6,16 @@ Annolid's 3D digital-twin stack applies the same anatomical, biomechanical, neur
 *Annolid's three built-in high-detail 3D digital twin families running offline in Three.js WebGL and optional MuJoCo physics.*
 
 > **One-command install with bundled digital twin assets**: Install the desktop GUI, embedded 3D WebGL viewer, and MuJoCo physics runtime with `pip install "annolid[gui,webengine,simulation]"` (or `pip install "annolid[simulation]"` for headless Python/CLI rollouts). The Three.js 3DGS mouse/rat scenes, `rat_v2_skin.glb`, and the Blender-sculpted MuJoCo mouse deformable skin, 3 laboratory-strain fur textures (`agouti`, `c57bl6`, `balbc`), and 9 macro anatomical organ meshes ship directly inside the `annolid` package and are discovered automatically by **Simulation Studio**.
+>
+> **On-demand SHA-256 Verified GitHub Release Asset Packs**: High-resolution Blender `.blend` source twins, portable PBR `.glb` models, 3D anatomical keypoint JSONs, macro Cycles studio plates (`mouse_blender_studio`, 160.2 MB), and a standalone MuJoCo runtime pack (`mouse_mujoco_runtime`, 1.8 MB) are also hosted on GitHub Releases and can be downloaded smoothly in the background and cached locally (`~/.cache/annolid/digital_twins`, override via `ANNOLID_DIGITAL_TWIN_CACHE_DIR`):
+>
+> ```bash
+> annolid-run digital-twins list
+> annolid-run digital-twins download mouse_blender_studio
+> annolid-run digital-twins verify
+> ```
+>
+> Every download enforces HTTPS-only GitHub Release hosts, anti-SSRF IP pinning, streaming size caps, constant-time SHA-256 verification prior to extraction, safe zip-slip/symlink/extension filtering, and atomic cache promotion. Set `ANNOLID_OFFLINE=1` to disable network access in air-gapped environments.
 
 ---
 

@@ -136,6 +136,22 @@ python -m pip install --upgrade -e ".[gui]"
 
 To remove a one-line installer setup, delete the install directory after saving any user data stored inside it.
 
+## Digital Twin Release Asset Packs & Verified Cache
+
+To keep wheels and frozen desktop archives fast while still giving researchers 1-click access to high-resolution source scenes, Annolid splits Digital Twin assets into two layers:
+
+1. **Bundled Runtime Assets (always offline-ready)**: The compact MuJoCo Mouse deformable skin, 3 lab-strain fur textures, 9 macro organ `.obj` meshes (`annolid/simulation/assets/mouse_mujoco/`, 3.5 MB), and Three.js WebGL/3DGS assets (`annolid/gui/assets/threejs/`, 4.3 MB) ship inside PyPI wheels, sdists, and frozen macOS/Linux bundles.
+2. **Optional GitHub Release Packs (SHA-256 verified background cache)**: Standalone release archives (`mouse_mujoco_runtime` and the 160.2 MB `mouse_blender_studio` pack containing 4 high-resolution `.blend` files, `.glb`, keypoint JSONs, and macro Cycles plates) are downloaded on demand in a cancellable background thread into `~/.cache/annolid/digital_twins/<pack_id>/<version>/` (or `ANNOLID_DIGITAL_TWIN_CACHE_DIR` / `$XDG_CACHE_HOME/annolid/digital_twins`):
+
+```bash
+annolid-run digital-twins list
+annolid-run digital-twins download mouse_blender_studio
+annolid-run digital-twins verify
+annolid-run digital-twins path mouse_blender_studio
+```
+
+Downloads use HTTPS-only trusted GitHub Release host allowlists, DNS IP pinning (`safe_urlopen`), bounded streaming reads, mandatory SHA-256 verification before zip extraction, per-member zip-slip/symlink/extension/zip-bomb checks, embedded `MANIFEST.json` cross-checking, and atomic staging promotion. Set `ANNOLID_OFFLINE=1` to prevent network requests in air-gapped workstations.
+
 ## Release Validation
 
 Before publishing a release, run the smallest checks that cover the changed surface:

@@ -21,6 +21,15 @@ import sys
 import tempfile
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from annolid.infrastructure.digital_twin_assets import (
+    DigitalTwinOfflineError,
+    get_cached_pack_dir,
+)
+from annolid.services.digital_twin_assets import (
+    ensure_digital_twin_pack,
+    list_digital_twin_packs,
+    resolve_digital_twin_pack,
+)
 from annolid.simulation.mouse_mujoco import (
     MOUSE_STRAIN_PALETTES,
     SUPPORTED_MOUSE_STRAINS,
@@ -205,6 +214,9 @@ def discover_default_blender_asset_dir(
             Path.home() / ".annolid" / "mujoco_mouse_assets",
         ]
     )
+    cached_pack = get_cached_pack_dir("mouse_mujoco_runtime")
+    if cached_pack is not None:
+        candidates.append(cached_pack)
     bundled = default_bundled_mouse_mujoco_asset_dir()
     if bundled is not None:
         candidates.append(bundled)
@@ -219,6 +231,34 @@ def discover_default_blender_asset_dir(
         ):
             return resolved
     return None
+
+
+def ensure_mouse_mujoco_assets(
+    *,
+    search_roots: Sequence[str | Path] | None = None,
+    auto_download: bool = True,
+    background: bool = False,
+    cache_dir: str | Path | None = None,
+    progress_callback: Callable[[int, str], None] | None = None,
+    log_callback: Callable[[str], None] | None = None,
+    cancel_event: Any | None = None,
+) -> Optional[Path]:
+    """Return local/bundled/cached MuJoCo mouse assets, optionally downloading & verifying."""
+    existing = discover_default_blender_asset_dir(search_roots=search_roots)
+    if existing is not None:
+        return existing
+    if not auto_download:
+        return None
+    return resolve_digital_twin_pack(
+        "mouse_mujoco_runtime",
+        cache_dir=cache_dir,
+        auto_download=True,
+        background=background,
+        prefer_bundled=True,
+        progress_callback=progress_callback,
+        log_callback=log_callback,
+        cancel_event=cancel_event,
+    )
 
 
 def inspect_blender_asset_dir(asset_dir: str | Path | None) -> Dict[str, Any]:
@@ -304,6 +344,7 @@ class SimulationRuntimeStatus:
     flybody_ready: bool = False
     flybody_detail: str = ""
     video_render_ready: bool = False
+    digital_twin_packs: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
 
 def probe_simulation_runtimes(
@@ -336,6 +377,12 @@ def probe_simulation_runtimes(
     )
     status.blender_assets = inspect_blender_asset_dir(resolved_mesh_dir)
     status.blender_executable = discover_blender_executable()
+    try:
+        status.digital_twin_packs = {
+            pack.pack_id: pack.to_dict() for pack in list_digital_twin_packs()
+        }
+    except Exception:
+        status.digital_twin_packs = {}
 
     if include_external_probes:
         try:
@@ -403,6 +450,7 @@ class MouseSimulationStudioRequest:
     export_boris_csv: bool = True
     export_annolid_ndjson: bool = True
     export_mjcf_xml: bool = True
+    auto_download_assets: bool = True
 
 
 @dataclass
@@ -516,6 +564,23 @@ def run_mouse_mujoco_studio_batch(
     out_dir.mkdir(parents=True, exist_ok=True)
     if request.mesh_dir is None:
         discovered = discover_default_blender_asset_dir()
+        if discovered is None and bool(request.auto_download_assets):
+            try:
+                log(
+                    "Local MuJoCo mouse skin assets not found; downloading verified "
+                    "mouse_mujoco_runtime pack from GitHub Releases…"
+                )
+                discovered = ensure_digital_twin_pack(
+                    "mouse_mujoco_runtime",
+                    progress_callback=prog,
+                    log_callback=log,
+                    cancel_event=cancel_event,
+                )
+            except DigitalTwinOfflineError as exc:
+                log(
+                    f"Offline mode active ({exc}); continuing with procedural mouse geometry."
+                )
+                discovered = None
         mesh_dir = str(discovered) if discovered is not None else None
     elif str(request.mesh_dir).strip():
         mesh_dir = str(Path(request.mesh_dir).expanduser().resolve())
@@ -884,6 +949,7 @@ __all__ = [
     "discover_blender_executable",
     "discover_default_blender_asset_dir",
     "discover_simulation_runs",
+    "ensure_mouse_mujoco_assets",
     "generate_mapping_template_file",
     "inspect_blender_asset_dir",
     "probe_simulation_runtimes",

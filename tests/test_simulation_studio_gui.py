@@ -496,3 +496,57 @@ def test_bundled_mouse_mujoco_assets_are_discovered_automatically(
     )
     discovered = discover_default_blender_asset_dir()
     assert discovered == bundled.resolve()
+
+
+def test_simulation_studio_background_digital_twin_pack_download(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("ANNOLID_DIGITAL_TWIN_CACHE_DIR", str(tmp_path / "dt_cache"))
+    app = _get_qapp()
+
+    from annolid.gui.widgets.simulation_studio_dialog import SimulationStudioDialog
+
+    fake_pack_dir = tmp_path / "downloaded_highres_pack"
+    fake_pack_dir.mkdir()
+    (fake_pack_dir / "mouse_digital_twin_agouti.glb").write_bytes(b"glb")
+
+    calls: list[str] = []
+
+    def _fake_ensure_pack(
+        pack_id: str,
+        *,
+        progress_callback=None,
+        log_callback=None,
+        cancel_event=None,
+        **_kwargs,
+    ) -> Path:
+        _ = cancel_event
+        calls.append(pack_id)
+        if log_callback:
+            log_callback(f"Downloading {pack_id} in background...")
+        if progress_callback:
+            progress_callback(45, "Downloading mock pack...")
+            progress_callback(100, "Verified mock pack.")
+        return fake_pack_dir
+
+    dlg = SimulationStudioDialog(
+        initial_output_dir=tmp_path / "runs",
+        ensure_pack_fn=_fake_ensure_pack,
+        auto_probe_external=False,
+    )
+    try:
+        assert dlg.auto_download_assets_box.isChecked() is True
+        assert dlg.build_mouse_request_from_ui().auto_download_assets is True
+
+        dlg._on_download_digital_twin_pack_clicked("mouse_blender_studio")
+        assert _pump_until(
+            app,
+            lambda: dlg._worker is None and len(calls) == 1,
+            timeout_sec=5.0,
+        )
+        assert calls == ["mouse_blender_studio"]
+        assert dlg.progress_bar.value() == 100
+        assert str(fake_pack_dir) in dlg.log_text.toPlainText()
+    finally:
+        dlg.close()

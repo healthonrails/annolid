@@ -19,6 +19,7 @@ __all__ = [
     "_cmd_citations_list",
     "_cmd_citations_remove",
     "_cmd_citations_upsert",
+    "_cmd_digital_twins",
     "_cmd_dinov3_models",
     "_cmd_doctor",
     "_cmd_list_models",
@@ -55,6 +56,163 @@ def _cmd_list_models(_: argparse.Namespace) -> int:
     ]
     print(json.dumps(rows, indent=2))
     return 0
+
+
+def _cmd_digital_twins(args: argparse.Namespace) -> int:
+    from annolid.infrastructure.digital_twin_assets import (
+        DIGITAL_TWIN_ASSET_CATALOG,
+        DigitalTwinAssetError,
+    )
+    from annolid.services.digital_twin_assets import (
+        clear_digital_twin_cache,
+        ensure_digital_twin_pack,
+        get_digital_twin_cache_dir,
+        list_digital_twin_packs,
+        resolve_digital_twin_pack,
+        verify_digital_twin_packs,
+    )
+
+    action = str(getattr(args, "dt_action", "list") or "list").strip().lower()
+    cache_dir = getattr(args, "cache_dir", None)
+    as_json = bool(getattr(args, "json", False))
+
+    try:
+        if action == "list":
+            verify = bool(getattr(args, "verify", False))
+            packs = list_digital_twin_packs(cache_dir=cache_dir, verify_files=verify)
+            payload = {
+                "cache_dir": str(get_digital_twin_cache_dir(cache_dir)),
+                "packs": [p.to_dict() for p in packs],
+            }
+            if as_json:
+                print(json.dumps(payload, indent=2))
+            else:
+                print(f"Digital Twin Cache: {payload['cache_dir']}")
+                for p in packs:
+                    loc = str(p.local_path) if p.local_path else "-"
+                    print(
+                        f"  {p.pack_id:<22} [{p.source:<14}] "
+                        f"{p.size_mb:>6.2f} MB  sha256:{p.sha256[:12]}  {loc}"
+                    )
+            return 0
+
+        if action == "download":
+            pack_ids: list[str] = []
+            if bool(getattr(args, "all", False)):
+                pack_ids = list(DIGITAL_TWIN_ASSET_CATALOG)
+            else:
+                raw_id = getattr(args, "pack_id", None)
+                if not raw_id:
+                    print(
+                        "Error: provide a pack_id or pass --all.",
+                        file=sys.stderr,
+                    )
+                    return 2
+                pack_ids = [str(raw_id)]
+
+            force = bool(getattr(args, "force", False))
+            results: list[dict[str, Any]] = []
+            for pid in pack_ids:
+                last_pct = [-1]
+
+                def _progress(
+                    pct: int, msg: str, *, _last: list[int] = last_pct
+                ) -> None:
+                    if as_json:
+                        return
+                    if pct != _last[0] and (pct == 100 or pct % 10 == 0):
+                        _last[0] = pct
+                        print(f"[{pct:3d}%] {msg}", file=sys.stderr)
+
+                installed = ensure_digital_twin_pack(
+                    pid,
+                    cache_dir=cache_dir,
+                    prefer_bundled=False,
+                    force_redownload=force,
+                    verify_existing=bool(getattr(args, "verify", False)),
+                    progress_callback=_progress,
+                )
+                results.append(
+                    {
+                        "pack_id": pid,
+                        "status": "cached",
+                        "path": str(installed),
+                    }
+                )
+            if as_json:
+                print(json.dumps(results, indent=2))
+            else:
+                for row in results:
+                    print(f"{row['pack_id']}: {row['path']}")
+            return 0
+
+        if action == "verify":
+            pack_id = getattr(args, "pack_id", None)
+            reports = verify_digital_twin_packs(pack_id, cache_dir=cache_dir)
+            all_ok = all(bool(r.get("verified")) for r in reports if r.get("cached"))
+            if as_json:
+                print(json.dumps(reports, indent=2))
+            else:
+                for r in reports:
+                    state = (
+                        "OK"
+                        if r.get("verified")
+                        else ("NOT_CACHED" if not r.get("cached") else "FAILED")
+                    )
+                    print(f"  {r['pack_id']:<22} [{state:<10}] {r.get('reason', '')}")
+            return 0 if all_ok else 1
+
+        if action == "path":
+            pack_id = str(getattr(args, "pack_id", "") or "").strip()
+            auto_dl = bool(getattr(args, "auto_download", False))
+            resolved = resolve_digital_twin_pack(
+                pack_id,
+                cache_dir=cache_dir,
+                auto_download=auto_dl,
+                background=False,
+            )
+            if resolved is None:
+                print(
+                    f"Digital twin pack {pack_id!r} is not cached locally. "
+                    f"Run `annolid-run digital-twins download {pack_id}` or pass --auto-download.",
+                    file=sys.stderr,
+                )
+                return 1
+            if as_json:
+                print(json.dumps({"pack_id": pack_id, "path": str(resolved)}, indent=2))
+            else:
+                print(str(resolved))
+            return 0
+
+        if action == "clear":
+            pack_id = (
+                None
+                if bool(getattr(args, "all", False))
+                else getattr(args, "pack_id", None)
+            )
+            if pack_id is None and not bool(getattr(args, "all", False)):
+                print(
+                    "Error: provide a pack_id or pass --all.",
+                    file=sys.stderr,
+                )
+                return 2
+            removed = clear_digital_twin_cache(pack_id, cache_dir=cache_dir)
+            payload = {"removed": [str(p) for p in removed]}
+            if as_json:
+                print(json.dumps(payload, indent=2))
+            else:
+                if not removed:
+                    print("No cached digital twin packs removed.")
+                else:
+                    for p in removed:
+                        print(f"Removed: {p}")
+            return 0
+
+        print(f"Unknown digital-twins action: {action!r}", file=sys.stderr)
+        return 2
+    except (DigitalTwinAssetError, ValueError, OSError, InterruptedError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
 
 
 def _cmd_dinov3_models(args: argparse.Namespace) -> int:
