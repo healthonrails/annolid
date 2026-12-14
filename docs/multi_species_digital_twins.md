@@ -43,6 +43,61 @@ Annolid's mouse digital twin matches offline **Blender Cycles** macro look-dev i
   - **View → 3D & Reconstruction → Simulation → Mouse Behavior Simulator** (`two_mice.html` with 12 arenas, `External Sex` toggle, and `Macro Snout / Ear / Paws / Tail` cameras).
 - **Deep dive**: [Mouse Behavior Simulator](two_mice_simulation.md)
 
+### Animated Blender mice in an offline Three.js viewer
+
+**Mouse Study** is a standalone viewer for the Agouti, C57BL/6 and BALB/c
+models. Open `Mouse Study.html` in a WebGL 2 browser with gzip
+`DecompressionStream` support. Drag to orbit, scroll to zoom, or choose
+**Portrait** to inspect the moving whisker fans. Scrubbing pauses playback.
+Switching coats preserves the camera and time. **Fur** reveals the underlying
+skin. **Landmarks** shows the nose path and highlights the four paws in gold.
+
+**Save CSV** samples all 14 bone-attached landmarks at 30 Hz, including
+occluded points. Each row has a zero-based frame index, time in seconds and
+world coordinates in meters. The glTF axes are +X toward the mouse's left
+in its rest pose, +Y up and +Z toward its nose. For a Blender point
+`(x, y, z)`, the CSV contains `(x, z, -y)`. The 120 samples omit the repeated
+endpoint at four seconds.
+
+The investigation cycle is a procedural animation with two sniffing bouts,
+independent ear flicks and a delayed tail sweep. It keeps the paws planted.
+The motion parameters are illustrative. Use the separate MuJoCo assays above
+for simulated locomotion and interactions.
+
+#### Rebuild the models and viewer
+
+From the repository root, put Blender on your PATH and use a fresh output
+folder. The commands below use Blender's bundled Python for the Blender steps.
+They were tested with Blender 5.3.1 and Node 20.20.1.
+
+```bash
+out=output/mouse_study
+mkdir -p "$out"
+for strain in agouti c57bl6 balbc; do
+  pose=neutral
+  if [ "$strain" = agouti ]; then pose=alert; fi
+  blender -b --factory-startup --python-exit-code 1 \
+    -P scripts/create_blender_mouse_digital_twin.py -- \
+    --strain "$strain" --pose "$pose" --output-blend "$out/base_$strain.blend" || exit 1
+  blender -b --factory-startup "$out/base_$strain.blend" --python-exit-code 1 \
+    -P scripts/create_mouse_motion_study.py -- \
+    --strain "$strain" --output-dir "$out" || exit 1
+done
+npm install --prefix "$out" --no-audit --no-fund three@0.186.1 esbuild@0.25.3
+node scripts/mouse_study/build.mjs "$out"
+```
+
+Keep the strain argument consistent with the base scene. The motion script
+saves a new animated `.blend` with native Cycles hair, then exports a
+`.glb` with 32 bones, a tapered mesh coat, whisker tubes and baked ear and
+tail colors. The web skin weights are optimized for this stationary clip.
+Use the Blender source for further rigging and full-resolution hair.
+The HTML embeds the three GLBs and the Three.js runtime and works without
+a server. No generated assets are required for the desktop app.
+
+With Playwright Chromium installed, check the exported files and viewer using
+`ANNOLID_MOUSE_STUDY_DIR="$out" .venv/bin/pytest -q tests/test_mouse_motion_study.py`.
+
 ---
 
 ## 2. Long-Evans Rat (*Rattus norvegicus*, Rat v2) — 41-Bone GPU-Skinned Biomechanics

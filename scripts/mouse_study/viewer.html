@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mouse study · Annolid</title>
+<style>
+*{box-sizing:border-box}
+body{background:#09151b;color:#faf4e6;font:15px system-ui;margin:0}
+canvas{display:block;width:100%;height:100%;position:fixed;inset:0}
+header,footer{position:fixed;left:4vw;right:4vw;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;pointer-events:none}
+header{top:5vh}footer{bottom:5vh}section{display:flex;gap:5px;align-items:center;pointer-events:auto;flex-wrap:wrap}
+h1{font:normal clamp(24px,3vw,48px) Georgia,serif;letter-spacing:-.04em;margin:4px 0}
+small,output{font:12px ui-monospace,monospace;letter-spacing:.1em;color:#9ae8dc}
+button,select{background:#102129e0;border:1px solid #92b5bd66;border-radius:24px;color:inherit;padding:10px 17px;font:inherit;cursor:pointer}
+button:hover,select:hover{border-color:#aaf9e6}
+button[aria-pressed=true]{background:#abecdc;color:#102129}
+input{accent-color:#abecdc;width:clamp(100px,16vw,320px)}
+#status{position:fixed;top:44%;left:10%;width:80%;text-align:center}
+@media(max-width:740px){button,select{padding:8px 11px;font-size:13px}header,footer{left:5vw;right:5vw}footer{bottom:3vh}}
+</style>
+</head>
+<body>
+<canvas aria-label="Animated mouse. Drag to orbit. Scroll or pinch to zoom."></canvas>
+<header>
+<div><small>ANNOLID &nbsp; / &nbsp; MUS MUSCULUS</small><h1>Mouse study</h1></div>
+<section>
+<select aria-label="Coat" id="strain"><option value="agouti">Agouti</option><option value="c57bl6">C57BL/6</option><option value="balbc">BALB/c</option></select>
+<button id="whole">Full body</button><button id="macro">Portrait</button>
+</section>
+</header>
+<footer>
+<section>
+<button id="play">Pause</button>
+<input aria-label="Seconds" id="time" type="range" min="0" max="4" step="0.001" value="0">
+<output id="clock" for="time"></output>
+</section>
+<section>
+<button id="coat" aria-pressed="true">Fur</button>
+<button id="markers" aria-pressed="false">Landmarks</button>
+<button id="download" disabled title="Export 14 landmarks at 30 Hz in meters">Save CSV</button>
+<button id="orbit" aria-pressed="false">Orbit</button>
+</section>
+</footer>
+<div role="status" id="status">Preparing the mouse…</div>
