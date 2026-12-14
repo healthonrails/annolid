@@ -250,14 +250,14 @@ def pack_numpy_rgba_image(
     return img
 
 
-def synthesize_ear_biological_map(size: int = 1024, seed: int = 77) -> bpy.types.Image:
-    """Synthesize packed 1024x1024 auricular tissue map with fractal branching vessels.
+def synthesize_ear_biological_map(size: int = 2048, seed: int = 77) -> bpy.types.Image:
+    """Synthesize packed 2048x2048 auricular tissue map with fractal branching vessels.
 
     Channels:
       R: Primary & secondary dichotomous branching auricular arteries/veins (Murray's law)
       G: Fine sub-marginal capillary plexus blush & micro-venules
-      B: Anatomical cartilage thickness (1.0 thick basal root/antihelix -> 0.16 thin scapha)
-      A: Radial dermal crease & fine follicular pore micro-bump height
+      B: Anatomical cartilage thickness (1.0 thick basal root/tragus/antihelix -> 0.14 thin scapha)
+      A: Dermal micro-pore pebble relief, cartilage creases & fine vessel elevation bump height
     """
     rng = np.random.default_rng(seed)
     ys, xs = np.mgrid[0:size, 0:size].astype(np.float32)
@@ -338,11 +338,13 @@ def synthesize_ear_biological_map(size: int = 1024, seed: int = 77) -> bpy.types
         )
 
     # Central auricular artery + medial & lateral marginal trunks (real murine ear vasculature!)
-    grow_vessel(0.50, 0.05, math.pi * 0.50 + 0.04, 0.24, 0.0065, 0, 5)
-    grow_vessel(0.47, 0.08, math.pi * 0.66, 0.22, 0.0054, 0, 5)
-    grow_vessel(0.53, 0.08, math.pi * 0.34, 0.22, 0.0054, 0, 5)
-    grow_vessel(0.45, 0.14, math.pi * 0.80, 0.16, 0.0038, 1, 4)
-    grow_vessel(0.55, 0.14, math.pi * 0.20, 0.16, 0.0038, 1, 4)
+    grow_vessel(0.50, 0.05, math.pi * 0.50 + 0.04, 0.24, 0.0068, 0, 6)
+    grow_vessel(0.47, 0.08, math.pi * 0.66, 0.22, 0.0056, 0, 6)
+    grow_vessel(0.53, 0.08, math.pi * 0.34, 0.22, 0.0056, 0, 6)
+    grow_vessel(0.44, 0.14, math.pi * 0.80, 0.17, 0.0040, 1, 5)
+    grow_vessel(0.56, 0.14, math.pi * 0.20, 0.17, 0.0040, 1, 5)
+    grow_vessel(0.49, 0.16, math.pi * 0.56, 0.15, 0.0032, 2, 5)
+    grow_vessel(0.51, 0.16, math.pi * 0.44, 0.15, 0.0032, 2, 5)
 
     # Fast bounding-box rasterization of all curved vessel segments onto 1024x1024 grid
     main_veins = np.zeros((size, size), dtype=np.float32)
@@ -381,60 +383,74 @@ def synthesize_ear_biological_map(size: int = 1024, seed: int = 77) -> bpy.types
     main_veins *= rim_fade
     fine_caps *= rim_fade
 
-    # 2. Cartilage thickness map (thick at basal concha & antihelix ridge, paper-thin upper scapha)
+    # 2. Cartilage thickness map (thick at basal concha, tragus/antitragus & antihelix; thin scapha)
     basal_thick = np.exp(-(((u - 0.50) / 0.28) ** 2 + ((v - 0.14) / 0.24) ** 2))
+    tragus_thick = np.exp(-(((u - 0.36) / 0.11) ** 2 + ((v - 0.26) / 0.10) ** 2))
+    antitragus_thick = np.exp(-(((u - 0.64) / 0.10) ** 2 + ((v - 0.25) / 0.09) ** 2))
     antihelix_d = np.hypot((u - 0.51) * 2.3, (v - 0.44) * 1.9) - 0.54
-    antihelix_thick = np.exp(-(antihelix_d * antihelix_d) * 24.0) * np.clip(
-        (0.72 - v) / 0.35, 0.0, 1.0
+    antihelix_thick = np.exp(-(antihelix_d * antihelix_d) * 26.0) * np.clip(
+        (0.74 - v) / 0.35, 0.0, 1.0
     )
     thickness = np.clip(
-        0.18 + 0.72 * basal_thick + 0.26 * antihelix_thick + 0.12 * (1.0 - rad),
-        0.12,
+        0.16
+        + 0.68 * basal_thick
+        + 0.34 * tragus_thick
+        + 0.26 * antitragus_thick
+        + 0.28 * antihelix_thick
+        + 0.10 * (1.0 - rad),
+        0.10,
         1.0,
     )
 
-    # 3. Organic multi-scale irregular dermal micro-grain + subtle anatomical folds (zero periodic spokes!)
-    # Generate smooth low-frequency organic wrinkles via separable box-filtered noise
-    n_coarse = rng.normal(0.0, 1.0, size=(size // 8, size // 8)).astype(np.float32)
-    n_up = np.repeat(np.repeat(n_coarse, 8, axis=0), 8, axis=1)
-    # 3-pass separable blur for smooth C1 organic skin undulation
-    for _ in range(3):
+    # 3. Multi-scale irregular dermal micro-grain + cartilage folds + subtle follicular pores
+    n_coarse = rng.normal(0.0, 1.0, size=(size // 16, size // 16)).astype(np.float32)
+    n_up = np.repeat(np.repeat(n_coarse, 16, axis=0), 16, axis=1)
+    for _ in range(4):
         n_up = (
-            np.roll(n_up, 2, axis=0)
-            + np.roll(n_up, -2, axis=0)
-            + np.roll(n_up, 2, axis=1)
-            + np.roll(n_up, -2, axis=1)
+            np.roll(n_up, 3, axis=0)
+            + np.roll(n_up, -3, axis=0)
+            + np.roll(n_up, 3, axis=1)
+            + np.roll(n_up, -3, axis=1)
             + n_up * 2.0
         ) / 6.0
-    n_med = rng.normal(0.0, 1.0, size=(size // 2, size // 2)).astype(np.float32)
-    n_med_up = np.repeat(np.repeat(n_med, 2, axis=0), 2, axis=1)
-    n_fine = rng.normal(0.0, 0.14, size=(size, size)).astype(np.float32)
-    # Subtle anatomical basal cartilage fold creases near concha entrance
+    n_med = rng.normal(0.0, 1.0, size=(size // 4, size // 4)).astype(np.float32)
+    n_med_up = np.repeat(np.repeat(n_med, 4, axis=0), 4, axis=1)
+    n_fine = rng.normal(0.0, 0.15, size=(size, size)).astype(np.float32)
+    # Fine follicular pore pits & dermal micro-stippling visible at extreme macro zoom
+    pore_wave = np.sin(u * 145.0 + n_up * 2.2) * np.sin(v * 145.0 - n_up * 1.9)
+    pore_pits = -0.055 * np.clip(pore_wave - 0.55, 0.0, 1.0)
     basal_fold = (
-        0.08
-        * np.sin((v - 0.18) * 18.0 + n_up * 1.6)
+        0.09
+        * np.sin((v - 0.18) * 19.0 + n_up * 1.6)
         * np.exp(-(((v - 0.28) / 0.22) ** 2))
     )
     bump = np.clip(
-        0.50 + 0.14 * n_up + 0.06 * n_med_up + n_fine + basal_fold + 0.20 * main_veins,
+        0.50
+        + 0.13 * n_up
+        + 0.06 * n_med_up
+        + n_fine
+        + pore_pits
+        + basal_fold
+        + 0.24 * main_veins
+        + 0.08 * fine_caps,
         0.0,
         1.0,
     )
 
     rgba = np.stack([main_veins, fine_caps, thickness, bump], axis=-1)
     return pack_numpy_rgba_image(
-        "Tex_Mouse_Ear_Biological_1024", rgba, colorspace="Non-Color"
+        "Tex_Mouse_Ear_Biological_2048", rgba, colorspace="Non-Color"
     )
 
 
-def synthesize_tail_scale_map(size: int = 1024, seed: int = 91) -> bpy.types.Image:
-    """Synthesize packed 1024x1024 staggered imbricate annular murine tail scale maps.
+def synthesize_tail_scale_map(size: int = 2048, seed: int = 91) -> bpy.types.Image:
+    """Synthesize packed 2048x2048 staggered imbricate annular murine tail scale maps.
 
     Channels:
-      R: Epidermal scale bump height (188 staggered imbricate annular scale rings x 22 tiles)
+      R: Epidermal scale bump height (188 staggered imbricate annular scale rings x 22 tiles + striations)
       G: Scale sulcus ambient-occlusion / pigment shade multiplier
-      B: Lateral caudal vein visibility (subdermal warmth at u=0.25 & u=0.75)
-      A: Micro-roughness variation (smoother scale crown, matte sulcus crease)
+      B: Lateral caudal vein visibility (subdermal cool venous vessels at u=0.25 & u=0.75)
+      A: Micro-roughness variation (glossier keratin scale crown, matte sulcus crease)
     """
     rng = np.random.default_rng(seed)
     ys, xs = np.mgrid[0:size, 0:size].astype(np.float32)
@@ -445,7 +461,7 @@ def synthesize_tail_scale_map(size: int = 1024, seed: int = 91) -> bpy.types.Ima
     n_cols = 22.0
 
     # Slight organic ring waviness so rings feel biological, never machined threads
-    ring_wobble = 0.22 * np.sin(u * 2.0 * math.pi * 3.0 + v * 16.0) + 0.12 * np.cos(
+    ring_wobble = 0.20 * np.sin(u * 2.0 * math.pi * 3.0 + v * 16.0) + 0.10 * np.cos(
         u * 2.0 * math.pi * 7.0 - v * 28.0
     )
     v_ring = v * n_rings + ring_wobble
@@ -464,50 +480,68 @@ def synthesize_tail_scale_map(size: int = 1024, seed: int = 91) -> bpy.types.Ima
     tile_hash = ((ring_idx * 73856093) ^ (col_idx * 19349663)) & 0xFFFF
     tile_jit = (tile_hash.astype(np.float32) / 65535.0) - 0.5
 
-    # Imbricate overlapping scale profile: sharp recess at ring_frac~0, smooth domed plate to 0.88
-    ring_profile = np.clip(ring_frac / 0.14, 0.0, 1.0) * (
-        1.0 - 0.18 * np.clip((ring_frac - 0.85) / 0.15, 0.0, 1.0)
+    # Imbricate overlapping scale profile: crisp recess at ring_frac~0, smooth domed plate to 0.88
+    ring_profile = np.clip(ring_frac / 0.13, 0.0, 1.0) * (
+        1.0 - 0.22 * np.clip((ring_frac - 0.84) / 0.16, 0.0, 1.0)
     )
-    # Domed circumferential tile profile with fine lateral inter-scale seam
-    tile_dome = np.sin(col_frac * math.pi) ** 0.32
+    # Domed circumferential tile profile with crisp lateral inter-scale seam & keratin striations
+    tile_dome = np.maximum(np.sin(col_frac * math.pi), 0.0) ** 0.30
+    keratin_striation = 0.024 * np.sin(col_frac * math.pi * 7.0 + tile_jit * 5.0)
+    # Subtle 3-hair triplet follicle dimples nestled at distal lip (ring_frac~0.92, col_frac=0.30/0.50/0.70)
+    pit_v = np.exp(-(((ring_frac - 0.91) / 0.055) ** 2))
+    pit_u = (
+        np.exp(-(((col_frac - 0.30) / 0.055) ** 2))
+        + np.exp(-(((col_frac - 0.50) / 0.060) ** 2))
+        + np.exp(-(((col_frac - 0.70) / 0.055) ** 2))
+    )
+    follicle_pits = -0.14 * pit_v * pit_u
+
     # Fade scales softly at fleshy furred sacral root (v < 0.06) and rounded tip (v > 0.96)
     env = np.clip((v - 0.03) / 0.08, 0.0, 1.0) * (
         1.0 - np.clip((v - 0.95) / 0.05, 0.0, 1.0)
     )
 
-    micro_grain = rng.normal(0.0, 0.035, size=(size, size)).astype(np.float32)
+    micro_grain = rng.normal(0.0, 0.032, size=(size, size)).astype(np.float32)
     height = np.clip(
         0.5
         + env
-        * (0.44 * (ring_profile * (0.72 + 0.28 * tile_dome) - 0.5) + 0.06 * tile_jit)
+        * (
+            0.46 * (ring_profile * (0.70 + 0.30 * tile_dome) - 0.5)
+            + keratin_striation
+            + follicle_pits
+            + 0.06 * tile_jit
+        )
         + micro_grain,
         0.0,
         1.0,
     )
 
-    # Inter-ring sulcus AO + subtle per-tile pigment variation
+    # Inter-ring sulcus AO + triplet follicle shading + subtle per-tile pigment variation
     sulcus_shade = np.clip(
-        0.74 + 0.28 * ring_profile * (0.85 + 0.15 * tile_dome) + 0.07 * tile_jit,
-        0.52,
+        0.70
+        + 0.32 * ring_profile * (0.84 + 0.16 * tile_dome)
+        + 0.07 * tile_jit
+        + 0.55 * follicle_pits,
+        0.46,
         1.0,
     )
     sulcus_shade = 1.0 - env * (1.0 - sulcus_shade)
 
-    # Subtle subdermal lateral caudal veins running along left/right sides (u=0.25 and u=0.75)
+    # Subdermal lateral caudal veins running along left/right sides (u=0.25 and u=0.75)
     d_v1 = np.minimum(np.abs(u - 0.25), 1.0 - np.abs(u - 0.25))
     d_v2 = np.minimum(np.abs(u - 0.75), 1.0 - np.abs(u - 0.75))
-    lat_vein = (np.exp(-((d_v1 / 0.032) ** 2)) + np.exp(-((d_v2 / 0.032) ** 2))) * (
-        1.0 - np.clip((v - 0.65) / 0.35, 0.0, 1.0)
+    lat_vein = (np.exp(-((d_v1 / 0.028) ** 2)) + np.exp(-((d_v2 / 0.028) ** 2))) * (
+        1.0 - np.clip((v - 0.72) / 0.28, 0.0, 1.0)
     )
 
-    # Roughness: slightly glossier keratin crowns (0.36), slightly rougher sulci (0.64)
+    # Roughness: slightly glossier keratin crowns (0.34), matte sulcus creases (0.68)
     rough = np.clip(
-        0.62 - 0.24 * ring_profile * tile_dome * env + 0.05 * tile_jit, 0.28, 0.80
+        0.64 - 0.28 * ring_profile * tile_dome * env + 0.05 * tile_jit, 0.26, 0.82
     )
 
     rgba = np.stack([height, sulcus_shade, np.clip(lat_vein, 0.0, 1.0), rough], axis=-1)
     return pack_numpy_rgba_image(
-        "Tex_Mouse_Tail_Scales_1024", rgba, colorspace="Non-Color"
+        "Tex_Mouse_Tail_Scales_2048", rgba, colorspace="Non-Color"
     )
 
 
@@ -721,11 +755,11 @@ class HeadSurfaceAtlas:
         self.sources = np.asarray(sources, dtype=np.float64)
         self.pts = np.asarray(pts, dtype=np.float64)
 
-        nose_p, nose_n = sample_deformed_head(np.array([0.0, 0.145, 1.0]))
+        nose_p, nose_n = sample_deformed_head(np.array([0.0, 0.035, 1.0]))
         tip_z = float(nose_p[2])
         self.anchors: Dict[str, Tuple[np.ndarray, np.ndarray]] = {
             "nose": (nose_p, nose_n),
-            "mouth": self.find(x=0.0, y=float(nose_p[1]) - 0.145, z=tip_z - 0.13),
+            "mouth": self.find(x=0.0, y=float(nose_p[1]) - 0.140, z=tip_z - 0.12),
             "eyeL": self.find(x=0.58, y=0.185, z=0.39 * PROP["snoutLength"]),
             "eyeR": self.find(x=-0.58, y=0.185, z=0.39 * PROP["snoutLength"]),
             # Mystacial pads positioned lower & anterior so whiskers never sweep across cornea!
@@ -786,42 +820,48 @@ def shape_pinna_point(
     )
     py = (y * 0.99 - 0.025 * smoothstep(0.45, 1.0, y)) * bio_wave
 
-    # Graceful shallow-cupped conchal saucer + soft anterior helix curl + antihelix/tragus relief
-    concha_bowl = math.exp(-((xm + 0.04) ** 2 * 2.2 + (y + 0.24) ** 2 * 1.9))
-    canal_pit = math.exp(-((xm + 0.06) ** 2 * 12.0 + (y + 0.50) ** 2 * 10.0))
+    # Graceful shallow-cupped conchal saucer + visible External Auditory Meatus + tragus/antitragus/antihelix
+    concha_bowl = math.exp(-((xm + 0.03) ** 2 * 2.2 + (y + 0.20) ** 2 * 1.9))
+    # Deeply recessed External Auditory Meatus positioned visibly inside the open ventral conchal bowl
+    canal_pit = math.exp(-((xm - 0.03) ** 2 * 18.0 + (y + 0.22) ** 2 * 16.0))
+    canal_throat = math.exp(-((xm - 0.03) ** 2 * 48.0 + (y + 0.23) ** 2 * 42.0))
     upper_scapha = max(0.0, 1.0 - radius * radius) * smoothstep(-0.35, 0.58, y)
     upper_cup_mask = smoothstep(-0.48, 0.30, y)
-    side_curl = (x * x) * (0.145 * upper_cup_mask + 0.055)
+    side_curl = (x * x) * (0.155 * upper_cup_mask + 0.060)
     medial_curl = (
         smoothstep(0.20, 0.98, -xm)
         * smoothstep(-0.25, 0.50, y)
-        * (1.0 - smoothstep(0.62, 0.98, y) * 0.55)
-        * 0.072
+        * (1.0 - smoothstep(0.62, 0.98, y) * 0.52)
+        * 0.082
     )
-    ant_base_tuck = smoothstep(0.10, 0.92, -xm) * smoothstep(0.16, 0.92, -y) * 0.055
+    ant_base_tuck = smoothstep(0.06, 0.88, -xm) * smoothstep(0.10, 0.90, -y) * 0.115
     crown_back = smoothstep(0.42, 1.0, y) * 0.042
-    antihelix_d = math.hypot((xm - 0.04) * 1.15, (y + 0.10) * 0.95) - 0.52
-    antihelix_arc = math.exp(-(antihelix_d * antihelix_d) * 34.0) * smoothstep(
-        -0.54, 0.40, y
+    antihelix_d = math.hypot((xm - 0.04) * 1.15, (y + 0.04) * 0.95) - 0.52
+    antihelix_arc = math.exp(-(antihelix_d * antihelix_d) * 38.0) * smoothstep(
+        -0.46, 0.48, y
     )
     plica_ridge = math.exp(
-        -((xm + 0.04) ** 2 * 4.8 + (y + 0.26 - xm * 0.16) ** 2 * 36.0)
+        -((xm + 0.02) ** 2 * 5.2 + (y + 0.10 - xm * 0.16) ** 2 * 44.0)
     )
-    tragus_lobe = math.exp(-((xm + 0.32) ** 2 * 16.0 + (y + 0.44) ** 2 * 18.0))
-    stem_recess = smoothstep(0.48, 1.0, -y) * 0.115
+    # Sculpted anterior Tragus & posterior Antitragus cartilaginous baffles framing the meatus!
+    tragus_lobe = math.exp(-((xm + 0.24) ** 2 * 22.0 + (y + 0.20) ** 2 * 24.0))
+    antitragus_lobe = math.exp(-((xm - 0.27) ** 2 * 22.0 + (y + 0.23) ** 2 * 24.0))
+    stem_recess = smoothstep(0.36, 0.98, -y) * 0.195
 
     pz = (
-        -concha_bowl * 0.34
-        - canal_pit * 0.14
-        - upper_scapha * 0.17
+        -concha_bowl * 0.36
+        - canal_pit * 0.26
+        - canal_throat * 0.22
+        - upper_scapha * 0.18
         + side_curl
         + medial_curl
         - ant_base_tuck
         - crown_back
-        + rim * 0.055
-        + antihelix_arc * 0.085
-        + plica_ridge * 0.068
-        + tragus_lobe * 0.082
+        + rim * 0.068
+        + antihelix_arc * 0.125
+        + plica_ridge * 0.095
+        + tragus_lobe * 0.145
+        + antitragus_lobe * 0.110
         - stem_recess
     ) * depth_mul + z_lift
     return np.array([px, py, pz], dtype=np.float64)
@@ -1189,51 +1229,61 @@ def build_unified_body_mesh(
 def build_rhinarium(
     head_atlas: HeadSurfaceAtlas, collection: bpy.types.Collection
 ) -> bpy.types.Object:
-    """Build heart/Y-shaped split-philtrum murine rhinarium with crisp curved dark nares."""
-    u_segs, v_segs = 104, 64
+    """Build macro-detailed split-philtrum murine rhinarium with comma nares & upper-lip cleft."""
+    u_segs, v_segs = 128, 80
     verts: List[Tuple[float, float, float]] = []
     uvs: List[Tuple[float, float]] = []
     faces: List[Tuple[int, ...]] = []
 
     nose_p, nose_n = head_atlas.anchors["nose"]
-    nose_scale = Vector((0.58, 0.56, 0.62))
-    nose_pos_h = nose_p + nose_n * 0.005
+    nose_scale = Vector((0.82, 0.78, 0.80))
+    nose_pos_h = nose_p - nose_n * 0.012
     z_ax = Vector((0.0, 0.0, 1.0))
-    fwd = Vector((nose_n[0], nose_n[1], nose_n[2])).lerp(z_ax, 0.58).normalized()
+    fwd = Vector((nose_n[0], nose_n[1], nose_n[2])).lerp(z_ax, 0.72).normalized()
     q_orient = z_ax.rotation_difference(fwd)
 
     cavity_vals: List[float] = []
 
     for iv in range(v_segs + 1):
         v = iv / v_segs
-        lat = (v - 0.5) * math.pi - 0.30 * math.sin((v - 0.5) * 2.0 * math.pi)
+        lat = (v - 0.5) * math.pi - 0.32 * math.sin((v - 0.5) * 2.0 * math.pi)
         h = math.sin(lat)
         clat = math.cos(lat)
         for iu in range(u_segs):
             u = iu / u_segs
-            lon = (u - 0.5) * 2.0 * math.pi - 0.60 * math.sin((u - 0.5) * 2.0 * math.pi)
-            # Subtle heart/Y-shaped murine rhinarium silhouette (broader upper bridge, split base)
-            x = math.sin(lon) * clat * (0.114 + 0.018 * h)
-            y = h * 0.082
-            z = math.cos(lon) * clat * 0.098
-            front = smoothstep(0.0, 0.028, z)
-            midline = math.exp(-((x / 0.011) ** 2))
-            cleft = midline * (1.0 - smoothstep(-0.32, 0.48, h))
-            # Crisp comma-shaped lateral nostrils opening anterolaterally
-            dx = (abs(x) - 0.056) / 0.032
-            dy = (y - 0.004 - 0.018 * dx + 0.003 * dx * dx) / 0.014
-            r = math.hypot(dx, dy / max(0.28, 1.0 - 0.16 * dx))
-            hollow = 1.0 - smoothstep(0.38, 1.06, r)
-            rim = math.exp(-(((r - 1.24) / 0.38) ** 2))
-            upper = smoothstep(-0.65, 0.65, dy)
-            wing = math.exp(-(((abs(x) - 0.074) / 0.040) ** 2) - ((y / 0.048) ** 2))
-            depth = z + front * (
-                0.011 * wing
-                + (0.005 + 0.006 * upper) * rim
-                - 0.040 * hollow
-                - 0.014 * cleft
+            lon = (u - 0.5) * 2.0 * math.pi - 0.62 * math.sin((u - 0.5) * 2.0 * math.pi)
+            # Crisp heart/Y-shaped murine rhinarium (broad upper nasal bridge, deep split philtrum)
+            x = math.sin(lon) * clat * (0.118 + 0.020 * h)
+            y = h * 0.086
+            z = math.cos(lon) * clat * 0.102
+            front = smoothstep(0.0, 0.026, z)
+            midline = math.exp(-((x / 0.010) ** 2))
+            cleft = midline * (1.0 - smoothstep(-0.36, 0.52, h))
+            # Paired ventral Labium superius (split upper-lip) cushions flanking the philtrum
+            lip_cushion = math.exp(-(((abs(x) - 0.044) / 0.032) ** 2)) * math.exp(
+                -(((h + 0.58) / 0.34) ** 2)
             )
-            py = y - front * 0.004 * upper * rim + 0.010 * midline * max(0.0, -h)
+            # Crisp comma-shaped lateral External Nares opening anterolaterally with raised alar rim
+            dx = (abs(x) - 0.056) / 0.031
+            dy = (y - 0.005 - 0.020 * dx + 0.004 * dx * dx) / 0.0135
+            r = math.hypot(dx, dy / max(0.26, 1.0 - 0.18 * dx))
+            hollow = 1.0 - smoothstep(0.32, 1.02, r)
+            rim = math.exp(-(((r - 1.22) / 0.34) ** 2))
+            upper = smoothstep(-0.60, 0.65, dy)
+            wing = math.exp(-(((abs(x) - 0.075) / 0.038) ** 2) - ((y / 0.046) ** 2))
+            depth = z + front * (
+                0.014 * wing
+                + 0.012 * lip_cushion
+                + (0.007 + 0.008 * upper) * rim
+                - 0.054 * hollow
+                - 0.022 * cleft
+            )
+            py = (
+                y
+                - front * 0.005 * upper * rim
+                + 0.012 * midline * max(0.0, -h)
+                - front * 0.006 * lip_cushion
+            )
 
             p_loc = Vector((x * nose_scale.x, py * nose_scale.y, depth * nose_scale.z))
             p_h = q_orient @ p_loc + Vector(nose_pos_h)
@@ -1241,11 +1291,11 @@ def build_rhinarium(
             bv = t2b_vec(p_b.x, p_b.y, p_b.z)
             verts.append((bv.x, bv.y, bv.z))
             uvs.append((u, v))
-            # Deep dark realistic nostril interiors & philtrum groove AO
-            shade = (1.0 - front * (0.58 * cleft)) * (
-                1.0 - 0.94 * front * (1.0 - smoothstep(0.42, 1.12, r))
+            # Deep dark realistic nostril vestibules & crisp philtrum cleft AO
+            shade = (1.0 - front * (0.72 * cleft)) * (
+                1.0 - 0.96 * front * (1.0 - smoothstep(0.36, 1.08, r))
             )
-            cavity_vals.append(clamp(shade, 0.03, 1.0))
+            cavity_vals.append(clamp(shade, 0.02, 1.0))
 
     for iv in range(v_segs):
         r0 = iv * u_segs
@@ -1280,7 +1330,7 @@ def build_pinna_ear(
 ) -> bpy.types.Object:
     """Build deeply cupped dual-material pinna (slot 0: inner concha, slot 1: outer back/rim)."""
     tag = "L" if side_sign > 0 else "R"
-    rings, segs = 24, 72
+    rings, segs = 32, 96
     surf_verts = 1 + rings * segs
     raw_pts: List[np.ndarray] = []
     uvs: List[Tuple[float, float]] = []
@@ -1589,10 +1639,10 @@ def build_eye_assembly(
 
 def build_mouth_and_incisors(
     head_atlas: HeadSurfaceAtlas, collection: bpy.types.Collection
-) -> Tuple[bpy.types.Object, bpy.types.Object]:
-    """Build recessed oral cleft tucked invisibly under split upper lip + curved incisors."""
+) -> Tuple[bpy.types.Object, bpy.types.Object, bpy.types.Object]:
+    """Build split Labium superius/inferius cushions, recessed oral cleft & hypselodont incisors."""
     mouth_p, mouth_n = head_atlas.anchors["mouth"]
-    mouth_pos_h = Vector(mouth_p) - Vector(mouth_n) * 0.034
+    mouth_pos_h = Vector(mouth_p) - Vector(mouth_n) * 0.022
     z_ax = Vector((0.0, 0.0, 1.0))
     m_fwd = (
         Vector(mouth_n).lerp(Vector((0.0, -0.26, 0.96)).normalized(), 0.45).normalized()
@@ -1611,21 +1661,32 @@ def build_mouth_and_incisors(
     ) -> bpy.types.Object:
         bm = bmesh.new()
         bmesh.ops.create_cube(bm, size=1.0)
-        bmesh.ops.subdivide_edges(bm, edges=bm.edges, cuts=5, use_grid_fill=True)
+        bmesh.ops.subdivide_edges(bm, edges=bm.edges, cuts=6, use_grid_fill=True)
+        uv_layer = bm.loops.layers.uv.new("UVMap")
         for v in bm.verts:
             vx, vy, vz = v.co.x * width, v.co.y * height, v.co.z * depth
-            s = 0.5 - direction * vy / height
+            s = clamp(0.5 - direction * vy / height, 0.0, 1.0)
             xn = vx * 2.0 / width
             front = vz / depth + 0.5
+            # Curved hypselodont rodent chisel profile (convex labial enamel, beveled lingual dentin)
             vz += (
-                0.26 * (1.0 - xn * xn) + 0.21 * math.sin(s * math.pi) - 0.14 * s * s
+                0.30 * (1.0 - xn * xn) + 0.24 * math.sin(s * math.pi) - 0.16 * s * s
             ) * depth
-            vy += direction * height * (s**4) * (0.26 * (1.0 - front) + 0.06 * xn * xn)
-            vx *= 0.91 + 0.09 * math.sin(math.pi * s)
-            p_loc = Vector(((vx + x_off) * 0.76, vy + y_off, vz + z_off - 0.015))
+            vy += (
+                direction * height * (s**3.5) * (0.30 * (1.0 - front) + 0.06 * xn * xn)
+            )
+            vx *= 0.90 + 0.10 * math.sin(math.pi * s)
+            p_loc = Vector(((vx + x_off) * 0.78, vy + y_off, vz + z_off - 0.008))
             p_h = q_m @ p_loc + mouth_pos_h
             p_b = head_local_to_body_t(p_h)
             v.co = t2b_vec(p_b.x, p_b.y, p_b.z)
+        for face in bm.faces:
+            for loop in face.loops:
+                # Store labial-front vs bevel UV so shader renders amber labial enamel + ivory chisel edge
+                loop[uv_layer].uv = (
+                    0.5 + clamp(loop.vert.normal.y * -0.5, -0.5, 0.5),
+                    clamp(0.5 + loop.vert.normal.z * 0.5, 0.0, 1.0),
+                )
         mesh = bpy.data.meshes.new(name)
         bm.to_mesh(mesh)
         bm.free()
@@ -1634,11 +1695,12 @@ def build_mouth_and_incisors(
         collection.objects.link(o)
         return o
 
+    # Upper pair (broader curved amber-enamel incisors) & lower pair (slender steeper chisel incisors)
     teeth = [
-        place_tooth("Tmp_UI_L", 0.011, 0.012, 0.004, 0.022, 0.028, 0.014, 1.0),
-        place_tooth("Tmp_UI_R", -0.011, 0.012, 0.004, 0.022, 0.028, 0.014, 1.0),
-        place_tooth("Tmp_LI_L", 0.009, -0.018, -0.004, 0.018, 0.028, 0.012, -1.0),
-        place_tooth("Tmp_LI_R", -0.009, -0.018, -0.004, 0.018, 0.028, 0.012, -1.0),
+        place_tooth("Tmp_UI_L", 0.0115, 0.008, 0.010, 0.023, 0.036, 0.016, 1.0),
+        place_tooth("Tmp_UI_R", -0.0115, 0.008, 0.010, 0.023, 0.036, 0.016, 1.0),
+        place_tooth("Tmp_LI_L", 0.0090, -0.022, 0.002, 0.018, 0.034, 0.013, -1.0),
+        place_tooth("Tmp_LI_R", -0.0090, -0.022, 0.002, 0.018, 0.034, 0.013, -1.0),
     ]
     bpy.ops.object.select_all(action="DESELECT")
     for t in teeth:
@@ -1649,20 +1711,36 @@ def build_mouth_and_incisors(
     incisors.name = "Mouse_Incisors"
 
     def recess_deform(v: np.ndarray) -> np.ndarray:
-        x, y, z = float(v[0]) * 0.042, float(v[1]) * 0.007, float(v[2]) * 0.012
-        side = x / 0.042
-        y *= 1.0 - 0.72 * side * side
+        x, y, z = float(v[0]) * 0.044, float(v[1]) * 0.010, float(v[2]) * 0.014
+        side = x / 0.044
+        y *= 1.0 - 0.70 * side * side
         z -= 0.016 * side * side
-        # Deeply recessed sub-philtral oral shadow (invisible from front/3-quarter view)
-        p_loc = Vector((x * 0.65, y - 0.030, z - 0.088))
+        p_loc = Vector((x * 0.68, y - 0.022, z - 0.042))
         p_h = q_m @ p_loc + mouth_pos_h
         p_b = head_local_to_body_t(p_h)
         return np.array([p_b.x, p_b.y, p_b.z], dtype=np.float64)
 
     cleft = create_deformed_uv_sphere_mesh(
-        "Mouse_Oral_Cleft", recess_deform, u_segs=24, v_segs=14, collection=collection
+        "Mouse_Oral_Cleft", recess_deform, u_segs=28, v_segs=16, collection=collection
     )
-    return incisors, cleft
+
+    # Sculpted pink Labium inferius (lower lip cushion) + split Labium superius inner margins
+    def lower_lip_deform(v: np.ndarray) -> np.ndarray:
+        x, y, z = float(v[0]) * 0.042, float(v[1]) * 0.018, float(v[2]) * 0.022
+        arch = -0.008 * ((x / 0.042) ** 2)
+        p_loc = Vector((x * 0.85, y - 0.042 + arch, z - 0.012))
+        p_h = q_m @ p_loc + mouth_pos_h
+        p_b = head_local_to_body_t(p_h)
+        return np.array([p_b.x, p_b.y, p_b.z], dtype=np.float64)
+
+    lower_lip = create_deformed_uv_sphere_mesh(
+        "Mouse_Lower_Lip",
+        lower_lip_deform,
+        u_segs=32,
+        v_segs=18,
+        collection=collection,
+    )
+    return incisors, cleft, lower_lip
 
 
 def build_paw(
@@ -1748,37 +1826,58 @@ def build_paw(
         add_ellipsoid(
             skin_parts,
             f"Tmp_Pollex_{tag}",
-            (-side_sign * 0.060 * paw_scale, -0.044, 0.028),
-            (0.015, 0.012, 0.020),
+            (-side_sign * 0.068 * paw_scale, -0.044, 0.032 * paw_scale),
+            (0.017 * paw_scale, 0.013, 0.022 * paw_scale),
+            None,
+            (14, 12),
+        )
+        # Vestigial Pollex (Digit I) flat keratin nail plate (distinct from curved claws on II-V!)
+        add_ellipsoid(
+            claw_parts,
+            f"Tmp_PollexNail_{tag}",
+            (-side_sign * 0.076 * paw_scale, -0.038, 0.040 * paw_scale),
+            (0.011 * paw_scale, 0.0045, 0.013 * paw_scale),
             None,
             (12, 10),
         )
+        # Subtle recessed palmar base beneath the 5 discrete raised Palmar Pads
+        add_ellipsoid(
+            skin_parts,
+            f"Tmp_PalmBase_{tag}",
+            (0.0, -0.046, 0.048 * paw_scale),
+            (0.056 * paw_scale, 0.016, 0.068 * paw_scale),
+        )
+        # 2 Proximal Carpal Palmar Pads: Hypothenar (lateral) & Thenar (medial)
         add_ellipsoid(
             pad_parts,
-            f"Tmp_Palm_{tag}",
-            (0.0, -0.058, 0.054),
-            (0.054 * paw_scale, 0.018, 0.066 * paw_scale),
+            f"Tmp_CPad_Hypo_{tag}",
+            (side_sign * 0.030 * paw_scale, -0.062, -0.004 * paw_scale),
+            (0.024 * paw_scale, 0.015, 0.028 * paw_scale),
+            None,
+            (16, 12),
         )
         add_ellipsoid(
             pad_parts,
-            f"Tmp_CPad_{tag}",
-            (side_sign * 0.024 * paw_scale, -0.056, -0.012),
-            (0.024, 0.012, 0.026),
+            f"Tmp_TPad_Thenar_{tag}",
+            (-side_sign * 0.032 * paw_scale, -0.062, 0.002 * paw_scale),
+            (0.022 * paw_scale, 0.015, 0.026 * paw_scale),
+            None,
+            (16, 12),
         )
-        add_ellipsoid(
-            pad_parts,
-            f"Tmp_TPad_{tag}",
-            (-side_sign * 0.026 * paw_scale, -0.056, -0.006),
-            (0.022, 0.012, 0.024),
-        )
+        # 3 Distal Interdigital Palmar Pads (between digits II-III, III-IV, IV-V -> 5 pads total!)
         for pi in range(3):
+            u_ip = pi - 1.0
             add_ellipsoid(
                 pad_parts,
                 f"Tmp_IPad_{tag}_{pi}",
-                ((pi - 1) * 0.032 * paw_scale, -0.064, 0.102 * paw_scale),
-                (0.019 * paw_scale, 0.011, 0.021 * paw_scale),
+                (
+                    side_sign * u_ip * 0.034 * paw_scale,
+                    -0.068,
+                    (0.096 - abs(u_ip) * 0.010) * paw_scale,
+                ),
+                (0.020 * paw_scale, 0.014, 0.022 * paw_scale),
                 None,
-                (12, 10),
+                (16, 12),
             )
     else:
 
@@ -1786,65 +1885,88 @@ def build_paw(
             zn = clamp((p[2] / 0.118 + 1.0) * 0.5, 0.0, 1.0)
             xn = clamp(p[0] / 0.118, -1.0, 1.0)
             is_d = p[1] > 0.0
-            wp = 0.52 + (zn**0.85) * 0.34
+            wp = 0.50 + (zn**0.85) * 0.36
+            # Visible dorsal extensor metatarsal tendon ridges under thin translucent hindpaw skin
             ray = (
-                (max(0.0, math.cos(xn * math.pi * 4.5)) ** 2)
-                * 0.007
-                * smoothstep(0.20, 0.90, zn)
+                (max(0.0, math.cos(xn * math.pi * 4.6)) ** 2)
+                * 0.011
+                * smoothstep(0.18, 0.90, zn)
                 if is_d
                 else 0.0
             )
             x = p[0] * wp * paw_scale
             y = (
-                p[1] * ((0.30 if is_d else 0.40) + (1.0 - zn) * 0.07)
+                p[1] * ((0.30 if is_d else 0.38) + (1.0 - zn) * 0.07)
                 + ray
                 + math.sin(zn * math.pi) * 0.008
                 - zn * 0.018
             )
-            z = p[2] * 1.74 * paw_scale
+            z = p[2] * 1.78 * paw_scale
             return np.array([x, y, z], dtype=np.float64)
 
         add_ellipsoid(
             skin_parts,
             f"Tmp_DFoot_{tag}",
-            (0.0, -0.020, 0.080),
+            (0.0, -0.018, 0.080),
             (0.118, 0.118, 0.118),
             shape_foot,
-            (30, 24),
+            (36, 26),
         )
+        # Elongated Tarsus & prominent Calcaneus heel prominence
         add_ellipsoid(
             skin_parts,
             f"Tmp_TBridge_{tag}",
-            (0.0, -0.004, -0.145),
-            (0.066, 0.054, 0.148),
+            (0.0, -0.004, -0.150),
+            (0.064, 0.052, 0.156),
             None,
-            (20, 14),
+            (22, 16),
+        )
+        add_ellipsoid(
+            skin_parts,
+            f"Tmp_Calcaneus_{tag}",
+            (0.0, -0.036, -0.228 * paw_scale),
+            (0.042 * paw_scale, 0.034, 0.058 * paw_scale),
+            None,
+            (18, 14),
+        )
+        # Subtle recessed plantar sole skin framing the 6 discrete raised Plantar Pads
+        add_ellipsoid(
+            skin_parts,
+            f"Tmp_SoleBase_{tag}",
+            (0.0, -0.048, 0.055),
+            (0.062 * paw_scale, 0.016, 0.184 * paw_scale),
+        )
+        # 2 Staggered Proximal Plantar (Tarsal/Metatarsal) Pads
+        add_ellipsoid(
+            pad_parts,
+            f"Tmp_ProxPlantar_Med_{tag}",
+            (-side_sign * 0.026 * paw_scale, -0.066, 0.038 * paw_scale),
+            (0.022 * paw_scale, 0.015, 0.028 * paw_scale),
+            None,
+            (16, 12),
         )
         add_ellipsoid(
             pad_parts,
-            f"Tmp_Sole_{tag}",
-            (0.0, -0.060, 0.072),
-            (0.065 * paw_scale, 0.018, 0.176 * paw_scale),
+            f"Tmp_ProxPlantar_Lat_{tag}",
+            (side_sign * 0.024 * paw_scale, -0.066, -0.018 * paw_scale),
+            (0.022 * paw_scale, 0.015, 0.028 * paw_scale),
+            None,
+            (16, 12),
         )
-        add_ellipsoid(
-            pad_parts,
-            f"Tmp_Heel_{tag}",
-            (0.0, -0.052, -0.140 * paw_scale),
-            (0.036, 0.022, 0.064),
-        )
+        # 4 Distal Interdigital Plantar Pads (between digits I-II, II-III, III-IV, IV-V -> 6 pads total!)
         for pi in range(4):
             u = pi - 1.5
             add_ellipsoid(
                 pad_parts,
                 f"Tmp_HPad_{tag}_{pi}",
                 (
-                    side_sign * u * 0.029 * paw_scale,
-                    -0.066,
-                    (0.180 - abs(u) * 0.012) * paw_scale,
+                    side_sign * u * 0.030 * paw_scale,
+                    -0.069,
+                    (0.172 - abs(u) * 0.016) * paw_scale,
                 ),
-                (0.019 * paw_scale, 0.011, 0.021 * paw_scale),
+                (0.020 * paw_scale, 0.014, 0.023 * paw_scale),
                 None,
-                (12, 10),
+                (16, 12),
             )
 
     spread = (0.035 if is_fore else 0.032) * paw_scale
@@ -1873,58 +1995,58 @@ def build_paw(
         ty0 = (-0.038 if is_fore else -0.042) - z_back * 0.05
         d_rot = Euler((0.08, side_sign * d_yaw, 0.0), "XYZ").to_matrix()
 
-        # High-detail articulated murine digits with subtle phalangeal knuckle rings!
+        # High-detail articulated murine digits with crisp phalangeal knuckle rings & skin folds!
         t_pts: List[Vector] = []
         t_rads: List[Tuple[float, float]] = []
-        for s in range(17):
-            frac = s / 16.0
-            arch = 0.014 * math.sin(frac * math.pi) - 0.033 * frac * frac
+        for s in range(21):
+            frac = s / 20.0
+            arch = 0.015 * math.sin(frac * math.pi) - 0.033 * frac * frac
             knuckle_bump = (
-                0.20 * math.exp(-(((frac - 0.36) / 0.08) ** 2))
-                + 0.16 * math.exp(-(((frac - 0.68) / 0.08) ** 2))
-                + 0.22 * math.exp(-(((frac - 0.95) / 0.11) ** 2))
+                0.22 * math.exp(-(((frac - 0.34) / 0.075) ** 2))
+                + 0.18 * math.exp(-(((frac - 0.67) / 0.075) ** 2))
+                + 0.24 * math.exp(-(((frac - 0.94) / 0.10) ** 2))
             )
-            # Fine murine digital transverse skin-fold rings!
-            skin_folds = 0.042 * math.sin(frac * math.pi * 11.0) * (1.0 - 0.5 * frac)
+            # Crisp murine digital transverse epidermal skin-fold rings visible under macro zoom!
+            skin_folds = 0.065 * math.sin(frac * math.pi * 13.0) * (1.0 - 0.45 * frac)
             taper = 1.14 - 0.44 * frac + knuckle_bump + skin_folds
             p_d = d_rot @ Vector((0.0, arch, frac * toe_len)) + Vector((tx0, ty0, tz0))
             t_pts.append(local_to_body(p_d))
             t_rads.append((toe_r * taper, toe_r * taper * 0.90))
         skin_parts.append(
             create_tube_along_points(
-                f"Tmp_Toe_{tag}_{di}", t_pts, t_rads, 14, True, collection
+                f"Tmp_Toe_{tag}_{di}", t_pts, t_rads, 16, True, collection
             )
         )
 
-        tip_pad_loc = d_rot @ Vector((0.0, -0.038, toe_len * 0.90)) + Vector(
+        tip_pad_loc = d_rot @ Vector((0.0, -0.040, toe_len * 0.90)) + Vector(
             (tx0, ty0, tz0)
         )
         add_ellipsoid(
             pad_parts,
             f"Tmp_DPad_{tag}_{di}",
             (tip_pad_loc.x, tip_pad_loc.y, tip_pad_loc.z),
-            (toe_r * 1.08, toe_r * 0.62, toe_r * 1.48),
+            (toe_r * 1.10, toe_r * 0.68, toe_r * 1.50),
             None,
-            (10, 8),
+            (12, 10),
         )
 
-        # Delicate longer curved translucent keratin claws resting gently forward
-        c_len = (0.044 if is_fore else 0.054) * (0.9 + len_mul * 0.12)
-        c_r = toe_r * 0.54
+        # Curved translucent keratin claws (ungues) with UV gradient for pink vascular quick core
+        c_len = (0.048 if is_fore else 0.058) * (0.9 + len_mul * 0.12)
+        c_r = toe_r * 0.56
         c_pts: List[Vector] = []
         c_rads: List[Tuple[float, float]] = []
-        for s in range(8):
-            f = s / 7.0
-            cy = -0.020 - (f**1.85) * 0.025 + 0.005 * math.sin(f * math.pi)
-            cz = toe_len * 0.91 + f * c_len
+        for s in range(11):
+            f = s / 10.0
+            cy = -0.019 - (f**1.85) * 0.027 + 0.006 * math.sin(f * math.pi)
+            cz = toe_len * 0.90 + f * c_len
             p_c = d_rot @ Vector((0.0, cy, cz)) + Vector((tx0, ty0, tz0))
             c_pts.append(local_to_body(p_c))
-            rx = max(0.0010, c_r * (0.92 - f * 0.88))
-            ry = max(0.0012, c_r * (1.14 - f * 0.92))
+            rx = max(0.0009, c_r * (0.94 - f * 0.90))
+            ry = max(0.0011, c_r * (1.18 - f * 0.93))
             c_rads.append((rx, ry))
         claw_parts.append(
             create_tube_along_points(
-                f"Tmp_Claw_{tag}_{di}", c_pts, c_rads, 10, True, collection
+                f"Tmp_Claw_{tag}_{di}", c_pts, c_rads, 12, True, collection
             )
         )
 
@@ -1974,8 +2096,8 @@ def build_scaled_tail(
     tail_centers_t: List[Vector], collection: bpy.types.Collection
 ) -> bpy.types.Object:
     """Build high-resolution murine tail with 188 geometric annular epidermal scale rings."""
-    n_rings = 196
-    rad_segs = 32
+    n_rings = 240
+    rad_segs = 40
     src = np.array([[p.x, p.y, p.z] for p in tail_centers_t], dtype=np.float64)
     t_src = np.linspace(0.0, 1.0, len(src))
     t_dst = np.linspace(0.0, 1.0, n_rings)
@@ -2017,9 +2139,11 @@ def build_scaled_tail(
         ring_phase = (f * 188.0) % 1.0
         ring_bump = (ring_phase**0.62 - 0.5) * 0.044 * scale_env
 
-        for s in range(rad_segs):
+        # Duplicate circumferential seam vertex (rad_segs + 1) so u wraps cleanly 0.0 -> 1.0
+        # with ZERO backward UV interpolation stripe along the dorsal ridge!
+        for s in range(rad_segs + 1):
             u = s / rad_segs
-            ang = u * 2.0 * math.pi
+            ang = ((s % rad_segs) / rad_segs) * 2.0 * math.pi
             stagger = 0.5 if (int(f * 188.0) % 2) else 0.0
             tile_bump = (
                 math.sin((u * 22.0 + stagger) * 2.0 * math.pi) * 0.014 * scale_env
@@ -2034,12 +2158,12 @@ def build_scaled_tail(
             verts.append((bv.x, bv.y, bv.z))
             uvs.append((u, f))
 
+    stride = rad_segs + 1
     for i in range(n_rings - 1):
-        r0 = i * rad_segs
-        r1 = (i + 1) * rad_segs
+        r0 = i * stride
+        r1 = (i + 1) * stride
         for s in range(rad_segs):
-            sn = (s + 1) % rad_segs
-            faces.append((r0 + s, r0 + sn, r1 + sn, r1 + s))
+            faces.append((r0 + s, r0 + s + 1, r1 + s + 1, r1 + s))
 
     tip_c = centers[-1] + tangents[-1] * (
         tail_radius_at(1.0, PROP["tailThickness"]) * 0.75
@@ -2048,10 +2172,9 @@ def build_scaled_tail(
     tip_idx = len(verts)
     verts.append((bt.x, bt.y, bt.z))
     uvs.append((0.5, 1.0))
-    last = (n_rings - 1) * rad_segs
+    last = (n_rings - 1) * stride
     for s in range(rad_segs):
-        sn = (s + 1) % rad_segs
-        faces.append((tip_idx, last + s, last + sn))
+        faces.append((tip_idx, last + s, last + s + 1))
 
     obj = build_mesh_object("Mouse_Tail", verts, faces, uvs, collection=collection)
     bm = bmesh.new()
@@ -2379,21 +2502,29 @@ def build_ear_materials(
         base_col.inputs["B"].default_value = (*c_b, 1.0)
         nt.links.new(rim_fac.outputs["Result"], base_col.inputs["Factor"])
 
-        # Subtle dark auditory canal recess shadow right at the bottom of the inner concha!
+        # Deep dark External Auditory Meatus tunnel shadow visible inside open ventral conchal bowl!
         col_after_canal = base_col.outputs["Result"]
         if not is_outer:
+            canal_sub = nt.nodes.new("ShaderNodeVectorMath")
+            canal_sub.operation = "SUBTRACT"
+            canal_sub.inputs[1].default_value = (0.50, 0.39, 0.0)
+            nt.links.new(tc.outputs["UV"], canal_sub.inputs[0])
+            canal_dist = nt.nodes.new("ShaderNodeVectorMath")
+            canal_dist.operation = "LENGTH"
+            nt.links.new(canal_sub.outputs["Vector"], canal_dist.inputs[0])
+
             canal_fac = nt.nodes.new("ShaderNodeMapRange")
-            canal_fac.inputs["From Min"].default_value = 0.05
-            canal_fac.inputs["From Max"].default_value = 0.22
-            canal_fac.inputs["To Min"].default_value = 0.65
+            canal_fac.inputs["From Min"].default_value = 0.045
+            canal_fac.inputs["From Max"].default_value = 0.155
+            canal_fac.inputs["To Min"].default_value = 0.94
             canal_fac.inputs["To Max"].default_value = 0.0
-            nt.links.new(rad_len.outputs["Value"], canal_fac.inputs["Value"])
+            nt.links.new(canal_dist.outputs["Value"], canal_fac.inputs["Value"])
             canal_mix = nt.nodes.new("ShaderNodeMix")
             canal_mix.data_type = "RGBA"
             canal_mix.inputs["B"].default_value = (
-                c_a[0] * 0.22,
-                c_a[1] * 0.18,
-                c_a[2] * 0.18,
+                c_a[0] * 0.06,
+                c_a[1] * 0.04,
+                c_a[2] * 0.04,
                 1.0,
             )
             nt.links.new(canal_fac.outputs["Result"], canal_mix.inputs["Factor"])
@@ -2504,24 +2635,46 @@ def build_rhinarium_material(strain: Dict[str, Any]) -> bpy.types.Material:
     mul.inputs["A"].default_value = (*strain["nose_color"], 1.0)
     nt.links.new(cav.outputs["Color"], mul.inputs["B"])
 
-    # Fine Voronoi dermal papillae catching pinpoint moist specular glints
-    voronoi = nt.nodes.new("ShaderNodeTexVoronoi")
-    voronoi.inputs["Scale"].default_value = 3200.0
-    nt.links.new(tc.outputs["Object"], voronoi.inputs["Vector"])
+    # Two-scale Voronoi dermal cobblestone papillae catching pinpoint moist specular glints
+    vor_primary = nt.nodes.new("ShaderNodeTexVoronoi")
+    vor_primary.inputs["Scale"].default_value = 2400.0
+    nt.links.new(tc.outputs["Object"], vor_primary.inputs["Vector"])
+
+    vor_micro = nt.nodes.new("ShaderNodeTexVoronoi")
+    vor_micro.inputs["Scale"].default_value = 6400.0
+    nt.links.new(tc.outputs["Object"], vor_micro.inputs["Vector"])
+
+    bump_mix = nt.nodes.new("ShaderNodeMath")
+    bump_mix.operation = "MULTIPLY_ADD"
+    bump_mix.inputs[1].default_value = 0.72
+    nt.links.new(vor_primary.outputs["Distance"], bump_mix.inputs[0])
+    micro_w = nt.nodes.new("ShaderNodeMath")
+    micro_w.operation = "MULTIPLY"
+    micro_w.inputs[1].default_value = 0.28
+    nt.links.new(vor_micro.outputs["Distance"], micro_w.inputs[0])
+    nt.links.new(micro_w.outputs["Value"], bump_mix.inputs[2])
 
     bump = nt.nodes.new("ShaderNodeBump")
-    bump.inputs["Strength"].default_value = 0.28
-    bump.inputs["Distance"].default_value = 0.00010
-    nt.links.new(voronoi.outputs["Distance"], bump.inputs["Height"])
+    bump.inputs["Strength"].default_value = 0.64
+    bump.inputs["Distance"].default_value = 0.00024
+    nt.links.new(bump_mix.outputs["Value"], bump.inputs["Height"])
+
+    # Subtle moist roughness modulation: glossier raised dermal tiles, matte sulci
+    rough_rng = nt.nodes.new("ShaderNodeMapRange")
+    rough_rng.inputs["From Min"].default_value = 0.05
+    rough_rng.inputs["From Max"].default_value = 0.75
+    rough_rng.inputs["To Min"].default_value = 0.22
+    rough_rng.inputs["To Max"].default_value = 0.48
+    nt.links.new(vor_primary.outputs["Distance"], rough_rng.inputs["Value"])
 
     nt.links.new(mul.outputs["Result"], bsdf.inputs["Base Color"])
+    nt.links.new(rough_rng.outputs["Result"], bsdf.inputs["Roughness"])
     nt.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
-    bsdf.inputs["Roughness"].default_value = 0.36
-    bsdf.inputs["Coat Weight"].default_value = 0.44
-    bsdf.inputs["Coat Roughness"].default_value = 0.16
-    bsdf.inputs["Subsurface Weight"].default_value = 0.58
-    bsdf.inputs["Subsurface Scale"].default_value = 0.0010
-    bsdf.inputs["Subsurface Radius"].default_value = (1.0, 0.30, 0.24)
+    bsdf.inputs["Coat Weight"].default_value = 0.62
+    bsdf.inputs["Coat Roughness"].default_value = 0.11
+    bsdf.inputs["Subsurface Weight"].default_value = 0.62
+    bsdf.inputs["Subsurface Scale"].default_value = 0.0011
+    bsdf.inputs["Subsurface Radius"].default_value = (1.0, 0.28, 0.22)
 
     nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
     return mat
@@ -2709,6 +2862,7 @@ def build_tail_material(
 
     tex = nt.nodes.new("ShaderNodeTexImage")
     tex.image = tail_scale_img
+    tex.extension = "REPEAT"
     nt.links.new(tc.outputs["UV"], tex.inputs["Vector"])
 
     sep_c = nt.nodes.new("ShaderNodeSeparateColor")
@@ -2734,29 +2888,52 @@ def build_tail_material(
     base_mix.inputs["B"].default_value = (*strain["tail_dorsal"], 1.0)
     nt.links.new(dorsal_fac.outputs["Result"], base_mix.inputs["Factor"])
 
-    # Subtle lateral caudal vein vascular warmth
+    # Subdermal lateral caudal veins (cool bluish-rose) + Ventral caudal artery (warm crimson at u=0.50)
     vein_scale = nt.nodes.new("ShaderNodeMath")
     vein_scale.operation = "MULTIPLY"
-    vein_scale.inputs[1].default_value = 0.34 if strain["is_albino"] else 0.16
+    vein_scale.inputs[1].default_value = 0.42 if strain["is_albino"] else 0.24
     nt.links.new(sep_c.outputs["Blue"], vein_scale.inputs[0])
 
     vein_mix = nt.nodes.new("ShaderNodeMix")
     vein_mix.data_type = "RGBA"
-    vein_mix.inputs["B"].default_value = (*strain["ear_vein"], 1.0)
+    vein_mix.inputs["B"].default_value = (
+        (0.32, 0.24, 0.42, 1.0) if strain["is_albino"] else (0.24, 0.16, 0.26, 1.0)
+    )
     nt.links.new(vein_scale.outputs["Value"], vein_mix.inputs["Factor"])
     nt.links.new(base_mix.outputs["Result"], vein_mix.inputs["A"])
+
+    # Ventral caudal artery along ventral midline (u = 0.50, fading gently toward distal tip)
+    art_sub = nt.nodes.new("ShaderNodeMath")
+    art_sub.operation = "SUBTRACT"
+    art_sub.inputs[1].default_value = 0.50
+    nt.links.new(sep.outputs["X"], art_sub.inputs[0])
+    art_abs = nt.nodes.new("ShaderNodeMath")
+    art_abs.operation = "ABSOLUTE"
+    nt.links.new(art_sub.outputs["Value"], art_abs.inputs[0])
+    art_band = nt.nodes.new("ShaderNodeMapRange")
+    art_band.inputs["From Min"].default_value = 0.008
+    art_band.inputs["From Max"].default_value = 0.042
+    art_band.inputs["To Min"].default_value = 0.36 if strain["is_albino"] else 0.20
+    art_band.inputs["To Max"].default_value = 0.0
+    nt.links.new(art_abs.outputs["Value"], art_band.inputs["Value"])
+
+    art_mix = nt.nodes.new("ShaderNodeMix")
+    art_mix.data_type = "RGBA"
+    art_mix.inputs["B"].default_value = (0.58, 0.12, 0.14, 1.0)
+    nt.links.new(art_band.outputs["Result"], art_mix.inputs["Factor"])
+    nt.links.new(vein_mix.outputs["Result"], art_mix.inputs["A"])
 
     # Multiply by crisp annular epidermal sulcus shade
     col_mul = nt.nodes.new("ShaderNodeMix")
     col_mul.data_type = "RGBA"
     col_mul.blend_type = "MULTIPLY"
-    col_mul.inputs["Factor"].default_value = 0.92
-    nt.links.new(vein_mix.outputs["Result"], col_mul.inputs["A"])
+    col_mul.inputs["Factor"].default_value = 0.94
+    nt.links.new(art_mix.outputs["Result"], col_mul.inputs["A"])
     nt.links.new(sep_c.outputs["Green"], col_mul.inputs["B"])
 
     bump = nt.nodes.new("ShaderNodeBump")
-    bump.inputs["Strength"].default_value = 0.42
-    bump.inputs["Distance"].default_value = 0.00022
+    bump.inputs["Strength"].default_value = 0.54
+    bump.inputs["Distance"].default_value = 0.00026
     nt.links.new(sep_c.outputs["Red"], bump.inputs["Height"])
 
     nt.links.new(col_mul.outputs["Result"], bsdf.inputs["Base Color"])
@@ -2776,7 +2953,7 @@ def build_tail_material(
 def build_paw_and_detail_materials(
     strain: Dict[str, Any],
 ) -> Dict[str, bpy.types.Material]:
-    """Create skin, palmar/plantar pad, keratin claw, tooth enamel, and oral cleft shaders."""
+    """Create macro-detailed paw skin, palmar/plantar pad, vascular claw, incisor & mucosal shaders."""
     mats: Dict[str, bpy.types.Material] = {}
 
     def make_skin(
@@ -2785,57 +2962,154 @@ def build_paw_and_detail_materials(
         rough: float,
         sss: float,
         coat: float,
+        *,
+        is_pad: bool = False,
     ) -> bpy.types.Material:
         m = bpy.data.materials.new(name)
         nt = enable_nodes(m)
         bsdf = nt.nodes.get("Principled BSDF")
         tc = nt.nodes.new("ShaderNodeTexCoord")
-        noise = nt.nodes.new("ShaderNodeTexNoise")
-        noise.inputs["Scale"].default_value = 1600.0
-        noise.inputs["Detail"].default_value = 5.0
+
+        # Subtle organic vascular micro-mottling (living translucent dermal perfusion)
+        mottle = nt.nodes.new("ShaderNodeTexNoise")
+        mottle.inputs["Scale"].default_value = 420.0 if is_pad else 280.0
+        mottle.inputs["Detail"].default_value = 5.0
+        nt.links.new(tc.outputs["Object"], mottle.inputs["Vector"])
+
+        col_mix = nt.nodes.new("ShaderNodeMix")
+        col_mix.data_type = "RGBA"
+        col_mix.inputs["A"].default_value = (
+            color[0] * 0.86,
+            color[1] * 0.78,
+            color[2] * 0.78,
+            1.0,
+        )
+        col_mix.inputs["B"].default_value = (
+            min(1.0, color[0] * 1.08),
+            min(1.0, color[1] * 1.05),
+            min(1.0, color[2] * 1.05),
+            1.0,
+        )
+        nt.links.new(mottle.outputs["Fac"], col_mix.inputs["Factor"])
+
+        # Dermal micro-wrinkles on skin vs dermatoglyphic sweat-gland Voronoi papillae on pads
+        detail_tex = (
+            nt.nodes.new("ShaderNodeTexVoronoi")
+            if is_pad
+            else nt.nodes.new("ShaderNodeTexNoise")
+        )
+        detail_tex.inputs["Scale"].default_value = 3400.0 if is_pad else 2200.0
+        if not is_pad:
+            detail_tex.inputs["Detail"].default_value = 6.0
+        nt.links.new(tc.outputs["Object"], detail_tex.inputs["Vector"])
+
         bump = nt.nodes.new("ShaderNodeBump")
-        bump.inputs["Strength"].default_value = 0.18
-        bump.inputs["Distance"].default_value = 0.00012
-        nt.links.new(tc.outputs["Object"], noise.inputs["Vector"])
-        nt.links.new(noise.outputs["Fac"], bump.inputs["Height"])
+        bump.inputs["Strength"].default_value = 0.28 if is_pad else 0.24
+        bump.inputs["Distance"].default_value = 0.00014
+        nt.links.new(
+            detail_tex.outputs["Distance"] if is_pad else detail_tex.outputs["Fac"],
+            bump.inputs["Height"],
+        )
+        nt.links.new(col_mix.outputs["Result"], bsdf.inputs["Base Color"])
         nt.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
-        bsdf.inputs["Base Color"].default_value = (*color, 1.0)
         bsdf.inputs["Roughness"].default_value = rough
         bsdf.inputs["Subsurface Weight"].default_value = sss
         bsdf.inputs["Subsurface Scale"].default_value = 0.0014
-        bsdf.inputs["Subsurface Radius"].default_value = (1.0, 0.32, 0.26)
+        bsdf.inputs["Subsurface Radius"].default_value = (1.0, 0.30, 0.24)
         bsdf.inputs["Coat Weight"].default_value = coat
-        bsdf.inputs["Coat Roughness"].default_value = 0.26
-        bsdf.inputs["Sheen Weight"].default_value = 0.24
+        bsdf.inputs["Coat Roughness"].default_value = 0.14 if is_pad else 0.24
+        bsdf.inputs["Sheen Weight"].default_value = 0.20
         return m
 
     mats["paw_skin"] = make_skin(
-        "Mat_Mouse_PawSkin", strain["paw_skin"], 0.48, 0.68, 0.15
+        "Mat_Mouse_PawSkin", strain["paw_skin"], 0.46, 0.70, 0.18, is_pad=False
     )
-    mats["paw_pad"] = make_skin("Mat_Mouse_PawPad", strain["paw_pad"], 0.38, 0.76, 0.26)
+    mats["paw_pad"] = make_skin(
+        "Mat_Mouse_PawPad", strain["paw_pad"], 0.30, 0.80, 0.52, is_pad=True
+    )
+    mats["mucosal"] = make_skin(
+        "Mat_Mouse_Mucosal",
+        (
+            min(1.0, strain["nose_color"][0] * 1.02),
+            strain["nose_color"][1] * 0.90,
+            strain["nose_color"][2] * 0.92,
+        ),
+        0.34,
+        0.82,
+        0.44,
+        is_pad=True,
+    )
+    mats["mammary"] = make_skin(
+        "Mat_Mouse_Mammary",
+        (
+            min(1.0, strain["paw_pad"][0] * 1.05),
+            strain["paw_pad"][1] * 0.86,
+            strain["paw_pad"][2] * 0.86,
+        ),
+        0.42,
+        0.78,
+        0.24,
+        is_pad=False,
+    )
 
+    # Translucent keratin claws with UV-driven pink vascular quick (nail matrix) at proximal base!
     claw = bpy.data.materials.new("Mat_Mouse_Claw")
-    bsdf = enable_nodes(claw).nodes.get("Principled BSDF")
-    bsdf.inputs["Base Color"].default_value = (*strain["claw_color"], 1.0)
-    bsdf.inputs["Roughness"].default_value = 0.18
-    bsdf.inputs["Transmission Weight"].default_value = 0.32
+    cnt = enable_nodes(claw)
+    bsdf = cnt.nodes.get("Principled BSDF")
+    tc_c = cnt.nodes.new("ShaderNodeTexCoord")
+    sep_c = cnt.nodes.new("ShaderNodeSeparateXYZ")
+    cnt.links.new(tc_c.outputs["UV"], sep_c.inputs["Vector"])
+    claw_ramp = cnt.nodes.new("ShaderNodeValToRGB")
+    cr = claw_ramp.color_ramp
+    cr.elements[0].position = 0.08
+    cr.elements[0].color = (
+        min(1.0, strain["paw_pad"][0] * 0.95),
+        strain["paw_pad"][1] * 0.62,
+        strain["paw_pad"][2] * 0.60,
+        1.0,
+    )
+    mid_e = cr.elements.new(0.50)
+    mid_e.color = (*strain["claw_color"], 1.0)
+    cr.elements[-1].position = 0.90
+    cr.elements[-1].color = (0.85, 0.79, 0.69, 1.0)
+    cnt.links.new(sep_c.outputs["Y"], claw_ramp.inputs["Fac"])
+    cnt.links.new(claw_ramp.outputs["Color"], bsdf.inputs["Base Color"])
+    bsdf.inputs["Roughness"].default_value = 0.12
+    bsdf.inputs["Transmission Weight"].default_value = 0.62
     bsdf.inputs["IOR"].default_value = 1.54
-    bsdf.inputs["Coat Weight"].default_value = 0.62
+    bsdf.inputs["Subsurface Weight"].default_value = 0.30
+    bsdf.inputs["Subsurface Scale"].default_value = 0.0008
+    bsdf.inputs["Coat Weight"].default_value = 0.78
+    bsdf.inputs["Coat Roughness"].default_value = 0.07
     mats["claw"] = claw
 
+    # Hypselodont rodent incisors: characteristic iron-pigmented amber labial enamel -> ivory bevel!
     enamel = bpy.data.materials.new("Mat_Mouse_Incisor")
-    bsdf = enable_nodes(enamel).nodes.get("Principled BSDF")
-    bsdf.inputs["Base Color"].default_value = (0.76, 0.56, 0.28, 1.0)
-    bsdf.inputs["Roughness"].default_value = 0.18
-    bsdf.inputs["Coat Weight"].default_value = 0.65
-    bsdf.inputs["Subsurface Weight"].default_value = 0.25
+    ent = enable_nodes(enamel)
+    bsdf = ent.nodes.get("Principled BSDF")
+    tc_e = ent.nodes.new("ShaderNodeTexCoord")
+    sep_e = ent.nodes.new("ShaderNodeSeparateXYZ")
+    ent.links.new(tc_e.outputs["UV"], sep_e.inputs["Vector"])
+    en_ramp = ent.nodes.new("ShaderNodeValToRGB")
+    er = en_ramp.color_ramp
+    er.elements[0].position = 0.25
+    er.elements[0].color = (0.92, 0.86, 0.72, 1.0)  # pale ivory dentin chisel edge
+    er.elements[1].position = 0.72
+    er.elements[1].color = (0.82, 0.48, 0.14, 1.0)  # golden-amber rodent labial enamel
+    ent.links.new(sep_e.outputs["X"], en_ramp.inputs["Fac"])
+    ent.links.new(en_ramp.outputs["Color"], bsdf.inputs["Base Color"])
+    bsdf.inputs["Roughness"].default_value = 0.14
+    bsdf.inputs["Coat Weight"].default_value = 0.78
+    bsdf.inputs["Coat Roughness"].default_value = 0.08
+    bsdf.inputs["Subsurface Weight"].default_value = 0.28
     bsdf.inputs["Subsurface Scale"].default_value = 0.0008
     mats["incisor"] = enamel
 
     oral = bpy.data.materials.new("Mat_Mouse_Oral")
     bsdf = enable_nodes(oral).nodes.get("Principled BSDF")
-    bsdf.inputs["Base Color"].default_value = (0.06, 0.020, 0.025, 1.0)
-    bsdf.inputs["Roughness"].default_value = 0.65
+    bsdf.inputs["Base Color"].default_value = (0.08, 0.024, 0.030, 1.0)
+    bsdf.inputs["Roughness"].default_value = 0.45
+    bsdf.inputs["Coat Weight"].default_value = 0.40
     mats["oral"] = oral
 
     return mats
@@ -3022,6 +3296,7 @@ def generate_body_pelage_layer(
     count: int,
     layer_kind: str,
     seed: int = 42,
+    ventral_clear_zones: Sequence[Tuple[Vector, float]] = (),
 ) -> bpy.types.Object:
     """Generate tangent-marched, 2-tier Voronoi clumped murine fur curves.
 
@@ -3051,10 +3326,25 @@ def generate_body_pelage_layer(
     d_mouth = np.linalg.norm(pts_b - np.array(mouth_b), axis=1)
 
     eye_r_world = PROP["eyeSize"] * SCALE * 0.88
-    nose_r_world = 0.00080
-    mouth_r_world = 0.00050
+    nose_r_world = 0.00042
+    mouth_r_world = 0.00042
 
     keep = (d_eye > eye_r_world) & (d_nose > nose_r_world) & (d_mouth > mouth_r_world)
+    # Softly part ventral fur around mammary papillae areolae and anogenital openings
+    for z_center, z_rad in ventral_clear_zones:
+        d_zone = np.linalg.norm(
+            pts_b - np.array([z_center.x, z_center.y, z_center.z], dtype=np.float64),
+            axis=1,
+        )
+        # Hairless core (0.75 * r) with feathered sparse rim out to 1.35 * r
+        z_keep = (d_zone > z_rad * 0.78) & (
+            (d_zone > z_rad * 1.45)
+            | (
+                rng.random(len(pts_b))
+                < np.clip((d_zone - z_rad * 0.78) / max(z_rad * 0.67, 1e-6), 0.0, 1.0)
+            )
+        )
+        keep &= z_keep
     if is_facial:
         # Smooth probabilistic density feathering across snout -> brow -> cheeks -> crown (ZERO hard circle!)
         face_prob = np.clip((0.036 - d_nose) / 0.022, 0.0, 1.0)
@@ -3358,41 +3648,155 @@ def generate_tail_hairs(
     strain: Dict[str, Any],
     material: bpy.types.Material,
     collection: bpy.types.Collection,
-    count: int = 8500,
+    count: int = 12000,
     seed: int = 108,
 ) -> bpy.types.Object:
-    """Generate lush sacral tail-root plume & ~8.5k fine caudal scale-margin bristle hairs."""
+    """Generate sacral tail-root fur collar + biologically ordered 3-hair inter-scale triplets!"""
     rng = np.random.default_rng(seed)
-    pts_b, nrms_b, uvs = sample_mesh_triangles(tail_obj, count * 2, rng)
-    v_frac = uvs[:, 1]
-    prob = np.where(v_frac < 0.15, 1.0, 0.42)
-    idx = np.flatnonzero(rng.random(len(v_frac)) < prob)[:count]
-    pts_b, nrms_b, uvs = pts_b[idx], nrms_b[idx], uvs[idx]
-    v_frac = uvs[:, 1]
-    n_c = len(pts_b)
 
+    # 1. Plush sacral tail-base transition collar (v < 0.14) sampled smoothly off tail mesh
+    n_collar = max(300, int(count * 0.24))
+    c_pts, c_nrms, c_uvs = sample_mesh_triangles(tail_obj, n_collar * 9, rng)
+    c_vf = c_uvs[:, 1]
+    c_prob = np.clip((0.15 - c_vf) / 0.13, 0.0, 1.0) ** 1.25
+    c_idx = np.flatnonzero(rng.random(len(c_vf)) < c_prob)[:n_collar]
+    c_pts, c_nrms, c_uvs = c_pts[c_idx], c_nrms[c_idx], c_uvs[c_idx]
+
+    src_t = np.array([[p.x, p.y, p.z] for p in tail_centers_t], dtype=np.float64)
+    t_src = np.linspace(0.0, 1.0, len(src_t))
+
+    def sample_tail_frame(
+        v_arr: np.ndarray,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        cx = np.interp(v_arr, t_src, src_t[:, 0])
+        cy = np.interp(v_arr, t_src, src_t[:, 1])
+        cz = np.interp(v_arr, t_src, src_t[:, 2])
+        dv = 0.004
+        v1 = np.clip(v_arr + dv, 0.0, 1.0)
+        v0 = np.clip(v_arr - dv, 0.0, 1.0)
+        tx = np.interp(v1, t_src, src_t[:, 0]) - np.interp(v0, t_src, src_t[:, 0])
+        ty = np.interp(v1, t_src, src_t[:, 1]) - np.interp(v0, t_src, src_t[:, 1])
+        tz = np.interp(v1, t_src, src_t[:, 2]) - np.interp(v0, t_src, src_t[:, 2])
+        tang = np.stack([tx, ty, tz], axis=-1)
+        tang /= np.maximum(np.linalg.norm(tang, axis=1, keepdims=True), 1e-9)
+        up_ref = np.tile(np.array([0.0, 1.0, 0.0]), (len(v_arr), 1))
+        right = np.cross(tang, up_ref)
+        right /= np.maximum(np.linalg.norm(right, axis=1, keepdims=True), 1e-9)
+        up = np.cross(right, tang)
+        up /= np.maximum(np.linalg.norm(up, axis=1, keepdims=True), 1e-9)
+        centers = np.stack([cx, cy, cz], axis=-1)
+        return centers, tang, right, up
+
+    # 2. Anatomically ordered 3-HAIR TRIPLETS behind every epidermal scale tile (188 annuli x 22 tiles)!
+    n_rings_ann = 188
+    n_cols = 22
+    target_triplets = max(300, int((count - len(c_pts)) // 3))
+    # Select evenly distributed rings covering the entire scaled tail shaft (0.06 .. 0.96)
+    ring_step = max(1, int(round((170 * n_cols) / max(target_triplets, 1))))
+    u_list: List[float] = []
+    v_list: List[float] = []
+    role_list: List[
+        int
+    ] = []  # 0 = central longer bristle, -1/+1 = flanking shorter bristles
+
+    slot_counter = 0
+    for r_i in range(11, 181):
+        stagger = 0.5 if (r_i & 1) else 0.0
+        for col_i in range(n_cols):
+            slot_counter += 1
+            if slot_counter % ring_step != 0:
+                continue
+            v_edge = (r_i + 0.92) / float(n_rings_ann)
+            u_center = ((col_i + 0.5 - stagger) / float(n_cols)) % 1.0
+            # Triplet: central bristle + left/right flanking bristles at +/- 0.22 of tile width
+            for role, du_tile in ((-1, -0.21), (0, 0.0), (1, 0.21)):
+                u_val = (u_center + du_tile / float(n_cols)) % 1.0
+                v_wob = (
+                    0.20 * math.sin(u_val * 2.0 * math.pi * 3.0 + v_edge * 16.0)
+                    + 0.10 * math.cos(u_val * 2.0 * math.pi * 7.0 - v_edge * 28.0)
+                ) / float(n_rings_ann)
+                u_list.append(u_val)
+                v_list.append(clamp(v_edge - v_wob, 0.05, 0.97))
+                role_list.append(role)
+
+    u_arr = np.asarray(u_list, dtype=np.float64)
+    v_arr = np.asarray(v_list, dtype=np.float64)
+    role_arr = np.asarray(role_list, dtype=np.int32)
+
+    centers_t, tang_t, right_t, up_t = sample_tail_frame(v_arr)
+    radii_t = np.array(
+        [tail_radius_at(float(vf), PROP["tailThickness"]) for vf in v_arr],
+        dtype=np.float64,
+    )
+    ang = u_arr * 2.0 * math.pi
+    radial_t = up_t * np.cos(ang)[:, None] + right_t * np.sin(ang)[:, None]
+    trip_pts_t = centers_t + radial_t * (radii_t * 1.006)[:, None]
+
+    # Convert Three.js anatomy coordinates -> Blender meters
+    trip_pts_b = np.stack(
+        [trip_pts_t[:, 0] * SCALE, -trip_pts_t[:, 2] * SCALE, trip_pts_t[:, 1] * SCALE],
+        axis=-1,
+    )
+    trip_nrms_b = np.stack([radial_t[:, 0], -radial_t[:, 2], radial_t[:, 1]], axis=-1)
+    trip_nrms_b /= np.maximum(np.linalg.norm(trip_nrms_b, axis=1, keepdims=True), 1e-9)
+    trip_tang_b = np.stack([tang_t[:, 0], -tang_t[:, 2], tang_t[:, 1]], axis=-1)
+    trip_tang_b /= np.maximum(np.linalg.norm(trip_tang_b, axis=1, keepdims=True), 1e-9)
+    trip_uvs = np.stack([u_arr, v_arr], axis=-1)
+
+    # Combine collar + triplets cleanly
     src_b = np.array(
         [tuple(t2b_vec(p.x, p.y, p.z)) for p in tail_centers_t], dtype=np.float64
     )
-    t_idx = np.clip((v_frac * (len(src_b) - 2)).astype(np.int32), 0, len(src_b) - 2)
-    tang = src_b[t_idx + 1] - src_b[t_idx]
-    tang /= np.maximum(np.linalg.norm(tang, axis=1, keepdims=True), 1e-9)
-    tang = tang - np.sum(tang * nrms_b, axis=1, keepdims=True) * nrms_b
-    tang /= np.maximum(np.linalg.norm(tang, axis=1, keepdims=True), 1e-9)
+    c_tidx = np.clip(
+        (c_uvs[:, 1] * (len(src_b) - 2)).astype(np.int32), 0, len(src_b) - 2
+    )
+    c_tang = src_b[c_tidx + 1] - src_b[c_tidx]
+    c_tang /= np.maximum(np.linalg.norm(c_tang, axis=1, keepdims=True), 1e-9)
+    c_tang -= np.sum(c_tang * c_nrms, axis=1, keepdims=True) * c_nrms
+    c_tang /= np.maximum(np.linalg.norm(c_tang, axis=1, keepdims=True), 1e-9)
 
-    root_blend = np.clip(1.0 - v_frac / 0.17, 0.0, 1.0)
-    lengths = (0.00095 + 0.0036 * (root_blend**1.4)) * (0.72 + 0.56 * rng.random(n_c))
+    pts_b = np.vstack([c_pts, trip_pts_b])
+    nrms_b = np.vstack([c_nrms, trip_nrms_b])
+    tang_b = np.vstack([c_tang, trip_tang_b])
+    uvs = np.vstack([c_uvs, trip_uvs])
+    is_collar = np.zeros(len(pts_b), dtype=bool)
+    is_collar[: len(c_pts)] = True
+    is_center_bristle = np.zeros(len(pts_b), dtype=bool)
+    is_center_bristle[len(c_pts) :] = role_arr == 0
+    splay_sign = np.zeros(len(pts_b), dtype=np.float64)
+    splay_sign[len(c_pts) :] = role_arr.astype(np.float64)
+
+    v_frac = uvs[:, 1]
+    n_c = len(pts_b)
+    root_blend = np.clip(1.0 - v_frac / 0.16, 0.0, 1.0)
+    # Central triplet bristle (~0.62 mm, ~1.4 scale lengths) + flanking pair (~0.42 mm)
+    # Short, fine, closely appressed so the overlapping annular epidermal scales & veins shine clearly!
+    triplet_len = np.where(is_center_bristle, 0.00062, 0.00042) * (
+        1.0 - 0.28 * np.clip((v_frac - 0.55) / 0.45, 0.0, 1.0)
+    )
+    collar_len = 0.00095 + 0.0032 * (root_blend**1.35)
+    lengths = np.where(is_collar, collar_len, triplet_len) * (
+        0.88 + 0.24 * rng.random(n_c)
+    )
+
+    # Slight natural lateral splay for the left/right hairs of each 3-hair triplet
+    lat_vec = np.cross(nrms_b, tang_b)
+    lat_vec /= np.maximum(np.linalg.norm(lat_vec, axis=1, keepdims=True), 1e-9)
+    lift = np.where(is_collar, 0.22 + 0.14 * root_blend, 0.17)
+    dir_v = tang_b + nrms_b * lift[:, None] + lat_vec * (splay_sign * 0.18)[:, None]
+    dir_v /= np.maximum(np.linalg.norm(dir_v, axis=1, keepdims=True), 1e-9)
 
     n_pts = 3
     t_steps = np.linspace(0.0, 1.0, n_pts)[None, :, None]
-    lift = 0.20 + 0.14 * root_blend
-    dir_v = tang + nrms_b * lift[:, None]
-    dir_v /= np.maximum(np.linalg.norm(dir_v, axis=1, keepdims=True), 1e-9)
-    pts_out = (pts_b - nrms_b * 0.00004)[:, None, :] + dir_v[:, None, :] * (
+    pts_out = (pts_b - nrms_b * 0.00002)[:, None, :] + dir_v[:, None, :] * (
         lengths[:, None, None] * t_steps
     )
 
-    r_root = 0.000020 + 0.000018 * root_blend
+    r_root = np.where(
+        is_collar,
+        0.000020 + 0.000016 * root_blend,
+        np.where(is_center_bristle, 0.000013, 0.000010),
+    )
     radii = r_root[:, None] * np.array([1.0, 0.65, 0.14], dtype=np.float32)[None, :]
 
     return create_hair_curves_object(
@@ -3495,9 +3899,9 @@ def generate_ear_and_paw_fuzz(
 
         n_pts = 3
         t_steps = np.linspace(0.0, 1.0, n_pts)[None, :, None]
-        pts_out = pts_b[:, None, :] + (flow + 0.14 * nrms_b)[:, None, :] * (
-            lengths[:, None, None] * t_steps
-        )
+        pts_out = (pts_b + 0.00004 * nrms_b)[:, None, :] + (flow + 0.16 * nrms_b)[
+            :, None, :
+        ] * (lengths[:, None, None] * t_steps)
         radii = (0.000014 + 0.000012 * root_w)[:, None] * np.array(
             [1.0, 0.6, 0.12], dtype=np.float32
         )[None, :]
@@ -3646,31 +4050,92 @@ def generate_vibrissae(
             all_pts.append(eval_cubic(p0, p1, p2, p3))
             all_rads.append(0.000020 * (np.linspace(1.0, 0.16, n_pts) ** 1.15))
 
-        # Supraorbital brow & postorbital genal tactile vibrissae (arching gracefully ABOVE eye)
+        # Supraorbital brow (4), Genal cheek (3), and Submental chin tactile vibrissae
         eye_p, _ = head_atlas.anchors["eyeL" if side_sign > 0 else "eyeR"]
         ex = float(eye_p[0])
-        brow_specs = [
+        brow_and_genal_specs = [
+            # Supraorbital vibrissae arching gracefully ABOVE the orbit
             (
-                Vector((ex * 0.88, 0.34, 0.46)),
-                Vector((ex + side_sign * 0.36, 0.66, 0.26)),
+                Vector((ex * 0.86, 0.35, 0.48)),
+                Vector((ex + side_sign * 0.38, 0.70, 0.30)),
                 0.000026,
             ),
             (
-                Vector((ex * 0.90, 0.32, 0.39)),
-                Vector((ex + side_sign * 0.42, 0.56, 0.12)),
+                Vector((ex * 0.89, 0.34, 0.42)),
+                Vector((ex + side_sign * 0.44, 0.64, 0.16)),
+                0.000025,
+            ),
+            (
+                Vector((ex * 0.91, 0.31, 0.35)),
+                Vector((ex + side_sign * 0.40, 0.52, 0.04)),
+                0.000022,
+            ),
+            # Genal (cheek) vibrissae caudoventral to the eye
+            (
+                Vector((ex * 1.03, -0.02, 0.22)),
+                Vector((ex + side_sign * 0.52, -0.06, -0.06)),
+                0.000026,
+            ),
+            (
+                Vector((ex * 1.04, -0.07, 0.18)),
+                Vector((ex + side_sign * 0.48, -0.14, -0.12)),
                 0.000024,
             ),
             (
-                Vector((ex * 1.04, -0.04, 0.20)),
-                Vector((ex + side_sign * 0.48, -0.08, -0.08)),
-                0.000025,
+                Vector((ex * 1.01, -0.11, 0.26)),
+                Vector((ex + side_sign * 0.38, -0.16, 0.02)),
+                0.000021,
             ),
         ]
-        for p0, p3, r0 in brow_specs:
+        for p0, p3, r0 in brow_and_genal_specs:
             p1 = p0.lerp(p3, 0.35) + Vector((side_sign * 0.06, 0.05, 0.02))
             p2 = p0.lerp(p3, 0.72) + Vector((side_sign * 0.04, 0.02, -0.01))
             all_pts.append(eval_cubic(p0, p1, p2, p3))
-            all_rads.append(r0 * (np.linspace(1.0, 0.14, n_pts) ** 1.15))
+            all_rads.append(r0 * (np.linspace(1.0, 0.12, n_pts) ** 1.18))
+
+        # Submental tactile hairs under the mandible/chin (Landmark #10)
+        mouth_p, _ = head_atlas.anchors["mouth"]
+        for sm in range(5):
+            sf = sm / 4.0
+            sm_len = 0.20 + sf * 0.12 + float(rng.random()) * 0.04
+            p0 = Vector(mouth_p) + Vector(
+                (side_sign * (0.04 + sf * 0.08), -0.06 - sf * 0.03, -0.05 - sf * 0.14)
+            )
+            p1 = p0 + Vector((side_sign * sm_len * 0.32, -sm_len * 0.38, sm_len * 0.26))
+            p2 = p0 + Vector((side_sign * sm_len * 0.68, -sm_len * 0.58, sm_len * 0.36))
+            p3 = p0 + Vector((side_sign * sm_len * 0.96, -sm_len * 0.66, sm_len * 0.30))
+            all_pts.append(eval_cubic(p0, p1, p2, p3))
+            all_rads.append(0.000018 * (np.linspace(1.0, 0.14, n_pts) ** 1.15))
+
+        # Ultra-delicate palpebral micro-eyelash cilia fringing upper eyelid margin
+        r_eye = PROP["eyeSize"] * 1.05
+        eye_p_l, eye_n_l = head_atlas.anchors["eyeL" if side_sign > 0 else "eyeR"]
+        fwd_pref = Vector((side_sign * 0.78, 0.12, 0.63)).normalized()
+        out_dir = Vector(eye_n_l).lerp(fwd_pref, 0.44).normalized()
+        eye_center_h = Vector(eye_p_l) - out_dir * (r_eye * 0.34)
+        q_eye = Vector((0.0, 0.0, 1.0)).rotation_difference(out_dir) @ Quaternion(
+            (0.0, 0.0, 1.0), side_sign * 0.055
+        )
+        c_s = Vector((1.04, 0.94, PROP["eyeProtrusion"] * 0.96)) * 1.022
+        for ci in range(14):
+            ang_c = math.pi * ((ci + 0.5) / 14.0 - 0.5) * 0.84
+            uc, spc = math.sin(ang_c), math.cos(ang_c)
+            lx = (0.97 + 0.015 * side_sign * uc) * uc
+            ly = 0.045 * side_sign * uc + 0.89 * (spc**1.18)
+            rad_c = min(0.93, math.hypot(lx, ly))
+            lz = math.sqrt(max(0.0, 1.0 - rad_c * rad_c)) + 0.018
+            base_loc = Vector(
+                (r_eye * c_s.x * lx, r_eye * c_s.y * ly, r_eye * c_s.z * lz)
+            )
+            out_loc = Vector((lx * 0.18, 0.55, 0.82)).normalized() * (
+                0.048 + 0.018 * spc
+            )
+            p0 = q_eye @ base_loc + eye_center_h
+            p3 = q_eye @ (base_loc + out_loc) + eye_center_h
+            p1 = p0.lerp(p3, 0.36) + (q_eye @ Vector((0.0, 0.008, 0.006)))
+            p2 = p0.lerp(p3, 0.72) + (q_eye @ Vector((0.0, 0.012, 0.002)))
+            all_pts.append(eval_cubic(p0, p1, p2, p3))
+            all_rads.append(0.000011 * (np.linspace(1.0, 0.12, n_pts) ** 1.10))
 
     return create_hair_curves_object(
         "Mouse_Vibrissae",
@@ -3680,6 +4145,298 @@ def generate_vibrissae(
         material,
         collection,
     )
+
+
+def generate_carpal_vibrissae(
+    forepaw_anchors: Dict[str, Tuple[int, Vector, float]],
+    material: bpy.types.Material,
+    collection: bpy.types.Collection,
+) -> Dict[str, bpy.types.Object]:
+    """Generate tactile Carpal Vibrissae emerging behind the 5 palmar pads at each forewrist."""
+    out: Dict[str, bpy.types.Object] = {}
+    n_pts = 8
+    ts = np.linspace(0.0, 1.0, n_pts)
+    paw_scale = PROP["forePawSize"]
+
+    for bone_key, (side_sign, anchor_t, yaw_t) in forepaw_anchors.items():
+        rot_y = Euler((0.0, yaw_t, 0.0), "XYZ").to_matrix()
+        curves_pts: List[np.ndarray] = []
+        curves_rads: List[np.ndarray] = []
+        # 3 characteristic ventromedial wrist tactile bristles sweeping caudomedially
+        specs = (
+            (-0.048, -0.056, -0.046, 0.16, -0.16, -0.10),
+            (-0.044, -0.058, -0.060, 0.19, -0.18, -0.14),
+            (-0.036, -0.054, -0.072, 0.14, -0.13, -0.16),
+        )
+        for lx, ly, lz, spread_x, drop_y, sweep_z in specs:
+            p0_l = Vector((side_sign * lx * paw_scale, ly, lz * paw_scale))
+            p3_l = p0_l + Vector(
+                (-side_sign * spread_x * paw_scale, drop_y * 0.20, sweep_z * paw_scale)
+            )
+            p1_l = p0_l.lerp(p3_l, 0.35) + Vector((0.0, -0.010, 0.010))
+            p2_l = p0_l.lerp(p3_l, 0.72) + Vector((0.0, -0.014, 0.004))
+            c = np.empty((n_pts, 3), dtype=np.float64)
+            for k, t in enumerate(ts):
+                mt = 1.0 - t
+                pl = (
+                    p0_l * (mt**3)
+                    + p1_l * (3.0 * mt * mt * t)
+                    + p2_l * (3.0 * mt * t * t)
+                    + p3_l * (t**3)
+                )
+                pb = rot_y @ pl + anchor_t
+                bv = t2b_vec(pb.x, pb.y, pb.z)
+                c[k] = (bv.x, bv.y, bv.z)
+            curves_pts.append(c)
+            curves_rads.append(0.000024 * (np.linspace(1.0, 0.12, n_pts) ** 1.15))
+
+        out[bone_key] = create_hair_curves_object(
+            f"Mouse_Carpal_Vibrissae_{bone_key.split('.')[-1]}",
+            np.vstack(curves_pts),
+            np.concatenate(curves_rads),
+            n_pts,
+            material,
+            collection,
+        )
+    return out
+
+
+def build_ventral_and_anogenital_anatomy(
+    sex: str,
+    body_bvh: BVHTree,
+    detail_mats: Dict[str, bpy.types.Material],
+    collection: bpy.types.Collection,
+) -> Tuple[
+    List[Tuple[bpy.types.Object, str]], List[Tuple[Vector, float]], Dict[str, Any]
+]:
+    """Build sex-specific ventral mammary papillae (5 pairs in female) & anogenital (AGD) landmarks.
+
+    Returns:
+      - List of ``(mesh_object, bone_name)`` to bind cleanly to the armature
+      - List of ``(world_center_blender, clear_radius_m)`` zones for soft ventral fur parting
+      - Structured anatomical landmark dictionary (including exact AGD in millimeters)
+    """
+    sex_norm = "male" if str(sex or "female").strip().lower() == "male" else "female"
+    bound_objs: List[Tuple[bpy.types.Object, str]] = []
+    clear_zones: List[Tuple[Vector, float]] = []
+    landmarks: Dict[str, Any] = {"sex": sex_norm, "mammary_papillae_count": 0}
+
+    def project_ventral(tx: float, tz: float) -> Tuple[Vector, Vector]:
+        """Cast a vertical ray upward at exact (tx, tz) to hit the true ventral belly surface."""
+        ray_origin = t2b_vec(tx, -2.4, tz)
+        loc, nrm, _fi, _dist = body_bvh.ray_cast(ray_origin, Vector((0.0, 0.0, 1.0)))
+        if loc is not None:
+            n_v = Vector(nrm).normalized()
+            if n_v.z > 0.0:
+                n_v = -n_v
+            return Vector(loc), n_v
+        probe_b = t2b_vec(tx, -0.75, tz)
+        loc_n, nrm_n, _fi2, _dist2 = body_bvh.find_nearest(probe_b)
+        if loc_n is None:
+            return t2b_vec(tx, -0.78, tz), Vector((0.0, 0.0, -1.0))
+        return Vector(loc_n), Vector(nrm_n).normalized()
+
+    def build_bump_part(
+        name: str,
+        center_b: Vector,
+        normal_b: Vector,
+        rx: float,
+        ry: float,
+        rz: float,
+        mat: bpy.types.Material,
+        *,
+        dimple_depth: float = 0.0,
+        cleft_aspect: float = 1.0,
+        segs: Tuple[int, int] = (20, 14),
+    ) -> bpy.types.Object:
+        z_ax = Vector((0.0, 0.0, 1.0))
+        q = z_ax.rotation_difference(normal_b)
+        bm = bmesh.new()
+        bmesh.ops.create_uvsphere(
+            bm, u_segments=segs[0], v_segments=segs[1], radius=1.0
+        )
+        for v in bm.verts:
+            ux, uy, uz = v.co.x, v.co.y, v.co.z
+            lx, ly, lz = ux * rx, uy * ry, uz * rz
+            if dimple_depth > 0.0 and uz > 0.0:
+                r_c = math.hypot(ux / max(cleft_aspect, 0.2), uy)
+                pit = math.exp(-((r_c / 0.42) ** 2))
+                lz -= dimple_depth * pit * uz
+            v.co = center_b + (q @ Vector((lx, ly, lz)))
+        mesh = bpy.data.meshes.new(name)
+        bm.to_mesh(mesh)
+        bm.free()
+        mesh.polygons.foreach_set("use_smooth", [True] * len(mesh.polygons))
+        obj = bpy.data.objects.new(name, mesh)
+        obj.data.materials.append(mat)
+        obj["annolid_body_part"] = "torso"
+        collection.objects.link(obj)
+        return obj
+
+    # 1. Female Mammary Line: 5 symmetric pairs = 10 Mammary Papillae (3 Thoracic + 2 Inguinal)
+    if sex_norm == "female":
+        nipple_specs = (
+            ("Thoracic_1", 1.04, 0.30, "thorax"),
+            ("Thoracic_2", 0.54, 0.35, "thorax"),
+            ("Thoracic_3", 0.04, 0.35, "lumbar"),
+            ("Inguinal_1", -0.58, 0.33, "pelvis"),
+            ("Inguinal_2", -1.04, 0.26, "pelvis"),
+        )
+        mam_coords: Dict[str, List[float]] = {}
+        for label, tz, tx_abs, bone_name in nipple_specs:
+            for side_sign, stag in ((1, "L"), (-1, "R")):
+                pos_b, nrm_b = project_ventral(side_sign * tx_abs, tz)
+                # Subtle delicate rose areola halo + tiny elevated central mammary papilla dome
+                areola = build_bump_part(
+                    f"Mouse_Mammary_Areola_{label}_{stag}",
+                    pos_b - nrm_b * 0.00016,
+                    nrm_b,
+                    0.00120,
+                    0.00120,
+                    0.00036,
+                    detail_mats["mammary"],
+                    segs=(18, 12),
+                )
+                papilla = build_bump_part(
+                    f"Mouse_Mammary_Papilla_{label}_{stag}",
+                    pos_b + nrm_b * 0.00018,
+                    nrm_b,
+                    0.00048,
+                    0.00048,
+                    0.00072,
+                    detail_mats["mucosal"],
+                    segs=(16, 12),
+                )
+                bound_objs.append((areola, bone_name))
+                bound_objs.append((papilla, bone_name))
+                clear_zones.append((pos_b, 0.0017))
+                mam_coords[f"{label}_{stag}"] = [
+                    round(float(pos_b.x), 6),
+                    round(float(pos_b.y), 6),
+                    round(float(pos_b.z), 6),
+                ]
+        landmarks["mammary_papillae_count"] = 10
+        landmarks["mammary_papillae"] = mam_coords
+
+    # 2. Anogenital Region & Sexing Landmarks (AGD: ~1.8x longer in males than females!)
+    anus_pos, anus_nrm = project_ventral(0.0, -1.66)
+    anus_rim = build_bump_part(
+        "Mouse_Anus",
+        anus_pos - anus_nrm * 0.00010,
+        anus_nrm,
+        0.00112,
+        0.00098,
+        0.00050,
+        detail_mats["mucosal"],
+        dimple_depth=0.00062,
+        segs=(22, 14),
+    )
+    anus_core = build_bump_part(
+        "Mouse_Anus_Aperture",
+        anus_pos + anus_nrm * 0.00010,
+        anus_nrm,
+        0.00046,
+        0.00040,
+        0.00026,
+        detail_mats["oral"],
+        segs=(16, 10),
+    )
+    bound_objs.extend([(anus_rim, "pelvis"), (anus_core, "pelvis")])
+    clear_zones.append((anus_pos, 0.0020))
+
+    if sex_norm == "female":
+        # Female: short AGD (~5.0 mm) + delicate Vaginal Opening cleft directly between papilla & anus
+        vag_pos, vag_nrm = project_ventral(0.0, -1.48)
+        vag_rim = build_bump_part(
+            "Mouse_Vaginal_Opening",
+            vag_pos - vag_nrm * 0.00008,
+            vag_nrm,
+            0.00105,
+            0.00122,
+            0.00046,
+            detail_mats["mucosal"],
+            dimple_depth=0.00058,
+            cleft_aspect=0.52,
+            segs=(20, 14),
+        )
+        vag_cleft = build_bump_part(
+            "Mouse_Vaginal_Cleft",
+            vag_pos + vag_nrm * 0.00012,
+            vag_nrm,
+            0.00030,
+            0.00068,
+            0.00024,
+            detail_mats["oral"],
+            segs=(14, 10),
+        )
+        gp_pos, gp_nrm = project_ventral(0.0, -1.30)
+        genital_pap = build_bump_part(
+            "Mouse_Genital_Papilla",
+            gp_pos + gp_nrm * 0.00022,
+            gp_nrm,
+            0.00095,
+            0.00100,
+            0.00110,
+            detail_mats["mucosal"],
+            dimple_depth=0.00034,
+            segs=(20, 14),
+        )
+        bound_objs.extend(
+            [
+                (vag_rim, "pelvis"),
+                (vag_cleft, "pelvis"),
+                (genital_pap, "pelvis"),
+            ]
+        )
+        clear_zones.extend([(vag_pos, 0.0018), (gp_pos, 0.0020)])
+        landmarks["vaginal_opening"] = [
+            round(float(vag_pos.x), 6),
+            round(float(vag_pos.y), 6),
+            round(float(vag_pos.z), 6),
+        ]
+    else:
+        # Male: ~1.8x longer AGD (~8.6 mm), larger prominent Genital Papilla/Prepuce & bilateral Scrotal bulges!
+        gp_pos, gp_nrm = project_ventral(0.0, -1.04)
+        genital_pap = build_bump_part(
+            "Mouse_Genital_Papilla_Prepuce",
+            gp_pos + gp_nrm * 0.00048,
+            gp_nrm,
+            0.00155,
+            0.00175,
+            0.00185,
+            detail_mats["mucosal"],
+            dimple_depth=0.00050,
+            segs=(24, 16),
+        )
+        bound_objs.append((genital_pap, "pelvis"))
+        clear_zones.append((gp_pos, 0.0022))
+        for side_sign, stag in ((1, "L"), (-1, "R")):
+            sc_pos, sc_nrm = project_ventral(side_sign * 0.16, -1.42)
+            scrotum = build_bump_part(
+                f"Mouse_Scrotal_Bulge_{stag}",
+                sc_pos - sc_nrm * 0.00055,
+                sc_nrm,
+                0.0026,
+                0.0034,
+                0.0017,
+                detail_mats["paw_skin"],
+                segs=(20, 14),
+            )
+            bound_objs.append((scrotum, "pelvis"))
+
+    agd_mm = (gp_pos - anus_pos).length * 1000.0
+    landmarks["anus"] = [
+        round(float(anus_pos.x), 6),
+        round(float(anus_pos.y), 6),
+        round(float(anus_pos.z), 6),
+    ]
+    landmarks["genital_papilla"] = [
+        round(float(gp_pos.x), 6),
+        round(float(gp_pos.y), 6),
+        round(float(gp_pos.z), 6),
+    ]
+    landmarks["anogenital_distance_mm"] = round(float(agd_mm), 2)
+    return bound_objs, clear_zones, landmarks
 
 
 # ---------------------------------------------------------------------------
@@ -3696,6 +4453,7 @@ def build_armature_and_keypoints(
     mouse_collection: bpy.types.Collection,
     kp_collection: bpy.types.Collection,
     pose: str = "alert",
+    extra_bone_bindings: Sequence[Tuple[bpy.types.Object, str]] = (),
 ) -> Tuple[bpy.types.Object, Dict[str, bpy.types.Object]]:
     arm_data = bpy.data.armatures.new("Mouse_Rig_Data")
     arm_data.display_type = "STICK"
@@ -3835,6 +4593,21 @@ def build_armature_and_keypoints(
         )
         weights[:, bi] = np.exp(-d2 / (2.0 * loc_sig * loc_sig))
 
+    # 1. Rigidly lock bony cranium & muzzle (tz >= 2.38) 100% to `head` bone so facial organs
+    #    (rhinarium, eyelids, eyes, incisors, vibrissae) NEVER shear relative to furred snout!
+    head_idx = next((bi for bi, (bn, _, _) in enumerate(bone_segs) if bn == "head"), -1)
+    if head_idx >= 0:
+        v_tz = -v_co[:, 1] / SCALE
+        v_ty = v_co[:, 2] / SCALE
+        # Apply cranial rigid-lock strictly to the head/muzzle region (above forelegs: v_ty > -0.62)
+        hl_t = np.clip((v_tz - 1.98) / 0.42, 0.0, 1.0)
+        head_lock = (
+            hl_t * hl_t * (3.0 - 2.0 * hl_t) * np.clip((v_ty + 0.62) / 0.24, 0.0, 1.0)
+        )
+        weights /= np.maximum(np.sum(weights, axis=1, keepdims=True), 1e-12)
+        weights *= (1.0 - head_lock)[:, None]
+        weights[:, head_idx] += head_lock
+
     weights /= np.maximum(np.sum(weights, axis=1, keepdims=True), 1e-12)
     for bi, (bname, _, _) in enumerate(bone_segs):
         vg = body_obj.vertex_groups.new(name=bname)
@@ -3901,6 +4674,9 @@ def build_armature_and_keypoints(
     for key, objs in paw_groups.items():
         for po in objs:
             bind_to_bone(po, key)
+    for extra_obj, extra_bone in extra_bone_bindings:
+        if extra_bone in arm_data.bones:
+            bind_to_bone(extra_obj, extra_bone)
 
     pb = arm_obj.pose.bones
     for b in pb:
@@ -4208,23 +4984,55 @@ def build_environment_and_lights(
         shape="RECTANGLE",
         spread_deg=80.0,
     )
+    # Dedicated soft upward laboratory glass-rig fill light (active ONLY for ventral/paw_ventral views!)
+    ventral_fill = add_area_light(
+        "Light_Ventral_GlassRig",
+        loc=(-0.03, -0.02, -0.18),
+        target=(0.0, 0.0, 0.008),
+        energy=1.35 if not strain["is_albino"] else 0.92,
+        size_x=0.34,
+        size_y=0.38,
+        color=(1.00, 0.99, 0.97),
+        shape="RECTANGLE",
+        spread_deg=110.0,
+    )
+    ventral_fill.hide_render = True
+    ventral_fill.hide_viewport = True
+
+
+def _set_ventral_rig_mode(enabled: bool) -> None:
+    """Toggle opaque floor & upward bounce light for crystal-clear ventral glass-rig macro views."""
+    floor = bpy.data.objects.get("Studio_Floor_Cyclorama")
+    if floor is not None:
+        floor.hide_render = bool(enabled)
+    vlight = bpy.data.objects.get("Light_Ventral_GlassRig")
+    if vlight is not None:
+        vlight.hide_render = not bool(enabled)
 
 
 def build_cameras(
     focus_eye_world: Vector,
     env_collection: bpy.types.Collection,
+    kp_objs: Optional[Dict[str, bpy.types.Object]] = None,
 ) -> Dict[str, bpy.types.Object]:
-    """Create 5 macro photography & neuroscience tracking cameras (incl. paw/tail macro!)."""
+    """Create 11 macro photography, ventral glass-rig & neuroscience tracking cameras."""
     cams: Dict[str, bpy.types.Object] = {}
+    bpy.context.view_layer.update()
+
+    def kp_w(name: str, fallback: Tuple[float, float, float]) -> Vector:
+        if kp_objs and name in kp_objs:
+            return kp_objs[name].matrix_world.translation.copy()
+        return Vector(fallback)
 
     def add_cam(
         key: str,
         name: str,
-        loc: Tuple[float, float, float],
-        target: Tuple[float, float, float],
+        loc: Tuple[float, float, float] | Vector,
+        target: Tuple[float, float, float] | Vector,
         lens_mm: float,
         fstop: float,
         focus_pt: Optional[Vector] = None,
+        explicit_euler: Optional[Tuple[float, float, float]] = None,
     ) -> None:
         cdata = bpy.data.cameras.new(name)
         cdata.lens = lens_mm
@@ -4232,15 +5040,20 @@ def build_cameras(
         cdata.clip_start = 0.001
         cdata.clip_end = 50.0
         cdata.dof.use_dof = fstop > 0.0
+        loc_v = Vector(loc)
+        tgt_v = Vector(target)
         if fstop > 0.0:
-            fp = focus_pt if focus_pt is not None else Vector(target)
-            cdata.dof.focus_distance = (fp - Vector(loc)).length
+            fp = focus_pt if focus_pt is not None else tgt_v
+            cdata.dof.focus_distance = (fp - loc_v).length
             cdata.dof.aperture_fstop = fstop
         cobj = bpy.data.objects.new(name, cdata)
         env_collection.objects.link(cobj)
-        cobj.location = Vector(loc)
-        direction = Vector(target) - Vector(loc)
-        cobj.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
+        cobj.location = loc_v
+        if explicit_euler is not None:
+            cobj.rotation_euler = Euler(explicit_euler, "XYZ")
+        else:
+            direction = tgt_v - loc_v
+            cobj.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
         cams[key] = cobj
 
     # 1. Hero 3/4 Wildlife Macro Portrait (low eye-level natural DSLR perspective + subtle DoF)
@@ -4287,7 +5100,7 @@ def build_cameras(
         lens_mm=68.0,
         fstop=0.0,
     )
-    # 5. Low Macro Ground-Level Paw & Tail Inspection Camera
+    # 5. Low Macro Ground-Level Paw & Forelimb Inspection Camera
     add_cam(
         "detail",
         "Cam_Macro_Paws",
@@ -4295,6 +5108,82 @@ def build_cameras(
         target=(-0.004, -0.016, 0.006),
         lens_mm=95.0,
         fstop=16.0,
+    )
+
+    # 6-11. Dedicated Extreme Macro & Ventral Glass-Rig Examination Cameras
+    nose_w = kp_w("nose", (0.0, -0.056, 0.014))
+    earR_w = kp_w("right_ear", (-0.011, -0.024, 0.029))
+    fpR_w = kp_w("right_forepaw", (-0.007, -0.033, 0.002))
+    hpR_w = kp_w("right_hindpaw", (-0.011, 0.014, 0.002))
+    tail_mid_w = kp_w("tail_mid", (0.004, 0.088, 0.004))
+
+    # 6. Snout Macro: Rhinarium cobblestone, comma nares, split philtrum, amber incisors & submental hairs
+    snout_tgt = nose_w + Vector((0.001, 0.002, -0.0018))
+    add_cam(
+        "snout_macro",
+        "Cam_Macro_Snout",
+        loc=nose_w + Vector((-0.026, -0.044, -0.004)),
+        target=snout_tgt,
+        lens_mm=108.0,
+        fstop=0.0,
+        focus_pt=nose_w,
+    )
+    # 7. Ear Macro: Full Pinna vascular tree, Tragus, Antitragus, Antihelix & External Auditory Meatus
+    ear_tgt = earR_w + Vector((0.001, 0.001, 0.0020))
+    add_cam(
+        "ear_macro",
+        "Cam_Macro_Ear",
+        loc=earR_w + Vector((-0.046, -0.032, 0.009)),
+        target=ear_tgt,
+        lens_mm=86.0,
+        fstop=0.0,
+        focus_pt=ear_tgt,
+    )
+    # 8. Paws Dorsal/Lateral Macro: Manus 4 digits + vascular claws + Pes metatarsal tendons
+    paw_tgt = fpR_w.lerp(hpR_w, 0.16) + Vector((0.001, -0.002, 0.0015))
+    add_cam(
+        "paws_macro",
+        "Cam_Macro_Paws_Closeup",
+        loc=fpR_w + Vector((-0.044, -0.032, 0.014)),
+        target=paw_tgt,
+        lens_mm=110.0,
+        fstop=0.0,
+        focus_pt=fpR_w,
+    )
+    # 9. Ventral Glass-Rig Paw Comparison: horizontal wide macro of 4-digit Manus (left: flat Pollex + 5 Palmar Pads + Carpal Vibrissae) vs 5-digit Pes (right: 6 Plantar Pads + Calcaneus)
+    fpL_w = kp_w("left_forepaw", (0.004, -0.029, 0.001))
+    hpL_w = kp_w("left_hindpaw", (0.008, 0.010, 0.001))
+    pv_x = 0.25 * (fpL_w.x + fpR_w.x + hpL_w.x + hpR_w.x)
+    pv_y = 0.5 * (min(fpL_w.y, fpR_w.y) + max(hpL_w.y, hpR_w.y))
+    pv_tgt = Vector((pv_x, pv_y, 0.001))
+    add_cam(
+        "paw_ventral",
+        "Cam_Ventral_Paws",
+        loc=Vector((pv_x, pv_y, -0.128)),
+        target=pv_tgt,
+        lens_mm=78.0,
+        fstop=0.0,
+        explicit_euler=(math.pi, 0.0, math.pi * 0.5),
+    )
+    # 10. Tail Macro: 2048px overlapping epidermal Annuli, 3-hair triplets & lateral caudal vein
+    add_cam(
+        "tail_macro",
+        "Cam_Macro_Tail",
+        loc=tail_mid_w + Vector((-0.026, -0.011, 0.010)),
+        target=tail_mid_w,
+        lens_mm=132.0,
+        fstop=0.0,
+        focus_pt=tail_mid_w,
+    )
+    # 11. Ventral Glass-Rig Full Belly & Anogenital (AGD) / Mammary Line Examination Camera
+    add_cam(
+        "ventral",
+        "Cam_Ventral_Anatomy",
+        loc=Vector((0.0, 0.004, -0.240)),
+        target=Vector((0.0, 0.004, 0.004)),
+        lens_mm=62.0,
+        fstop=0.0,
+        explicit_euler=(math.pi, 0.0, 0.0),
     )
     return cams
 
@@ -4379,6 +5268,7 @@ def export_keypoints_json(
     cams: Dict[str, bpy.types.Object],
     strain_key: str,
     pose: str,
+    anatomy_landmarks: Optional[Dict[str, Any]] = None,
 ) -> None:
     scene = bpy.context.scene
     res_x = scene.render.resolution_x
@@ -4413,6 +5303,7 @@ def export_keypoints_json(
         "resolution": [res_x, res_y],
         "keypoints_3d_m": kp_3d,
         "keypoints_2d_px": kp_2d_by_cam,
+        "external_anatomy": anatomy_landmarks or {},
     }
     out_path.parent.mkdir(parents=True, exist_ok=True)
     serialized = json.dumps(payload, indent=2) + "\n"
@@ -4446,10 +5337,12 @@ def build_mouse_digital_twin(
     samples: int = 112,
     res_x: int = 1440,
     res_y: int = 1080,
+    sex: str = "female",
 ) -> Dict[str, Any]:
     if strain_key not in STRAINS:
         raise ValueError(f"Unknown strain '{strain_key}'. Choose from {list(STRAINS)}")
     strain = STRAINS[strain_key]
+    sex_norm = "male" if str(sex or "female").strip().lower() == "male" else "female"
 
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
@@ -4464,11 +5357,11 @@ def build_mouse_digital_twin(
         scene.collection.children.link(c)
 
     print(
-        f"[MouseTwin] Building hyper-real {strain['label']} (pose={pose}, fur_density={fur_density:.2f})..."
+        f"[MouseTwin] Building hyper-real {strain['label']} ({sex_norm}, pose={pose}, fur_density={fur_density:.2f})..."
     )
-    # Synthesize & pack 1024x1024 biological ear vascular tree & tail epidermal scale maps
-    ear_bio_img = synthesize_ear_biological_map(size=1024, seed=77)
-    tail_scale_img = synthesize_tail_scale_map(size=1024, seed=91)
+    # Synthesize & pack 2048x2048 biological ear vascular tree & tail epidermal scale maps
+    ear_bio_img = synthesize_ear_biological_map(size=2048, seed=77)
+    tail_scale_img = synthesize_tail_scale_map(size=2048, seed=91)
 
     head_atlas = HeadSurfaceAtlas()
     tail_centers_t = compute_tail_curve_t(pose)
@@ -4476,14 +5369,18 @@ def build_mouse_digital_twin(
     # 1. Unified crouched watertight organic body mesh
     body_obj = build_unified_body_mesh(col_mouse, tail_centers_t)
     body_obj.data.materials.append(build_body_skin_material(strain))
+    body_obj["annolid_body_part"] = "torso"
 
-    # 2. Heart/Y-shaped Rhinarium, Deeply Cupped Dual-Material Pinnae, Optical Eyes + Meniscus
+    # 2. Split-Philtrum Rhinarium, Sculpted Pinnae (Tragus + Meatus), Optical Eyes + Meniscus
     rhinarium = build_rhinarium(head_atlas, col_mouse)
     rhinarium.data.materials.append(build_rhinarium_material(strain))
+    rhinarium["annolid_body_part"] = "snout"
 
     ear_inner_mat, ear_outer_mat = build_ear_materials(strain, ear_bio_img)
     ear_L = build_pinna_ear(1, head_atlas, col_mouse, asymmetry_tilt=0.028)
     ear_R = build_pinna_ear(-1, head_atlas, col_mouse, asymmetry_tilt=-0.024)
+    ear_L["annolid_body_part"] = "left_ear"
+    ear_R["annolid_body_part"] = "right_ear"
     for e_o in (ear_L, ear_R):
         e_o.data.materials.append(ear_inner_mat)
         e_o.data.materials.append(ear_outer_mat)
@@ -4493,6 +5390,8 @@ def build_mouse_digital_twin(
     iris_R, cornea_R, lid_R, men_R, eyeR_w = build_eye_assembly(
         -1, head_atlas, col_mouse
     )
+    for o in (iris_L, iris_R, cornea_L, cornea_R, lid_L, lid_R, men_L, men_R):
+        o["annolid_body_part"] = "head"
     for o in (iris_L, iris_R):
         o.data.materials.append(iris_mat)
     for o in (cornea_L, cornea_R):
@@ -4502,27 +5401,31 @@ def build_mouse_digital_twin(
     for o in (men_L, men_R):
         o.data.materials.append(meniscus_mat)
 
-    incisors, oral_cleft = build_mouth_and_incisors(head_atlas, col_mouse)
+    incisors, oral_cleft, lower_lip = build_mouth_and_incisors(head_atlas, col_mouse)
     detail_mats = build_paw_and_detail_materials(strain)
     incisors.data.materials.append(detail_mats["incisor"])
     oral_cleft.data.materials.append(detail_mats["oral"])
+    lower_lip.data.materials.append(detail_mats["mucosal"])
+    for o in (incisors, oral_cleft, lower_lip):
+        o["annolid_body_part"] = "snout"
 
-    # 3. Handed Dainty Forepaws (natural asymmetric stride!) & Elongated Plantigrade Hindpaws
+    # 3. Handed Manus Forepaws (4 digits + flat-nailed Pollex + 5 Palmar Pads) & Pes Hindpaws (5 digits + 6 Plantar Pads + Calcaneus)
     paw_groups: Dict[str, List[bpy.types.Object]] = {}
     paw_skin_by_bone: Dict[str, bpy.types.Object] = {}
+    forepaw_anchors: Dict[str, Tuple[int, Vector, float]] = {}
     all_paw_objs: List[bpy.types.Object] = []
     for s, tag in ((1, "L"), (-1, "R")):
+        side_part = "left" if s > 0 else "right"
         z_stride = 0.12 if s > 0 else -0.06
-        f_skin, f_pad, f_claw = build_paw(
-            True,
-            s,
-            Vector((s * 0.37, -0.925, 1.88 + z_stride)),
-            s * 0.14,
-            col_mouse,
-        )
+        f_anchor = Vector((s * 0.37, -0.925, 1.88 + z_stride))
+        f_yaw = s * 0.14
+        forepaw_anchors[f"forepaw.{tag}"] = (s, f_anchor, f_yaw)
+        f_skin, f_pad, f_claw = build_paw(True, s, f_anchor, f_yaw, col_mouse)
         f_skin.data.materials.append(detail_mats["paw_skin"])
         f_pad.data.materials.append(detail_mats["paw_pad"])
         f_claw.data.materials.append(detail_mats["claw"])
+        for o in (f_skin, f_pad, f_claw):
+            o["annolid_body_part"] = f"{side_part}_forelimb"
         paw_groups[f"forepaw.{tag}"] = [f_skin, f_pad, f_claw]
         paw_skin_by_bone[f"forepaw.{tag}"] = f_skin
         all_paw_objs.extend([f_skin, f_pad, f_claw])
@@ -4533,15 +5436,37 @@ def build_mouse_digital_twin(
         h_skin.data.materials.append(detail_mats["paw_skin"])
         h_pad.data.materials.append(detail_mats["paw_pad"])
         h_claw.data.materials.append(detail_mats["claw"])
+        for o in (h_skin, h_pad, h_claw):
+            o["annolid_body_part"] = f"{side_part}_hindlimb"
         paw_groups[f"hindpaw.{tag}"] = [h_skin, h_pad, h_claw]
         paw_skin_by_bone[f"hindpaw.{tag}"] = h_skin
         all_paw_objs.extend([h_skin, h_pad, h_claw])
 
-    # 4. High-res Annular Epidermal Scaled Tail
+    # 4. High-res Annular Epidermal Scaled Tail (Cauda)
     tail_obj = build_scaled_tail(tail_centers_t, col_mouse)
     tail_obj.data.materials.append(build_tail_material(strain, tail_scale_img))
+    tail_obj["annolid_body_part"] = "tail"
 
-    # 5. 4-Population Multi-Scale Clumped Volumetric Pelage + Gossamer Vibrissae
+    # 4b. Ventral Mammary Papillae (5 pairs in female) & Anogenital Region (AGD sexing landmarks)
+    body_bvh = build_mesh_bvh(body_obj)
+    ventral_bindings, ventral_clear_zones, anatomy_landmarks = (
+        build_ventral_and_anogenital_anatomy(sex_norm, body_bvh, detail_mats, col_mouse)
+    )
+    anatomy_landmarks["annolid_fine_body_parts"] = [
+        "head",
+        "snout",
+        "left_ear",
+        "right_ear",
+        "neck",
+        "torso",
+        "left_forelimb",
+        "right_forelimb",
+        "left_hindlimb",
+        "right_hindlimb",
+        "tail",
+    ]
+
+    # 5. Multi-Scale Clumped Volumetric Pelage + Complete Vibrissae + Tail 3-Hair Triplets
     undercoat_mat = build_hair_material("Mat_Mouse_Undercoat", strain, mode="undercoat")
     guard_mat = build_hair_material("Mat_Mouse_GuardHair", strain, mode="guard")
     facial_mat = build_hair_material("Mat_Mouse_FacialFur", strain, mode="facial")
@@ -4562,12 +5487,11 @@ def build_mouse_digital_twin(
     n_face = max(500, int(34000 * fur_density))
     n_limb = max(400, int(14000 * fur_density))
     n_fly = max(300, int(12500 * fur_density))
-    n_tail_h = max(400, int(8500 * fur_density))
+    n_tail_h = max(600, int(12000 * fur_density))
 
     print(
         f"[MouseTwin] Grooming {n_under + n_guard + n_face + n_limb + n_fly + n_tail_h:,} multi-scale clumped volumetric hair strands..."
     )
-    body_bvh = build_mesh_bvh(body_obj)
     clump_guides = build_voronoi_clump_guides(
         body_obj, n_macro=760, n_micro=4200, seed=707
     )
@@ -4584,6 +5508,7 @@ def build_mouse_digital_twin(
         count=n_under,
         layer_kind="undercoat",
         seed=101,
+        ventral_clear_zones=ventral_clear_zones,
     )
     guard_obj = generate_body_pelage_layer(
         "Mouse_Fur_GuardCoat",
@@ -4597,6 +5522,7 @@ def build_mouse_digital_twin(
         count=n_guard,
         layer_kind="guard",
         seed=202,
+        ventral_clear_zones=ventral_clear_zones,
     )
     face_down_obj = generate_body_pelage_layer(
         "Mouse_Fur_FacialDown",
@@ -4656,8 +5582,9 @@ def build_mouse_digital_twin(
         seed=505,
     )
     vibrissae_obj = generate_vibrissae(head_atlas, whisker_mat, col_fur, seed=606)
+    carpal_vib_map = generate_carpal_vibrissae(forepaw_anchors, whisker_mat, col_fur)
 
-    # 6. Hierarchical Armature Rigging + 13 Canonical Annolid Keypoints
+    # 6. Hierarchical Armature Rigging + 14 Canonical Annolid Keypoints
     head_children = [
         rhinarium,
         iris_L,
@@ -4670,6 +5597,7 @@ def build_mouse_digital_twin(
         men_R,
         incisors,
         oral_cleft,
+        lower_lip,
         vibrissae_obj,
     ]
     ear_groups: Dict[str, List[bpy.types.Object]] = {
@@ -4678,6 +5606,8 @@ def build_mouse_digital_twin(
     }
     for bkey, pf_obj in paw_fuzz_map.items():
         paw_groups[bkey].append(pf_obj)
+    for bkey, cv_obj in carpal_vib_map.items():
+        paw_groups[bkey].append(cv_obj)
 
     arm_obj, kp_objs = build_armature_and_keypoints(
         head_atlas=head_atlas,
@@ -4690,14 +5620,15 @@ def build_mouse_digital_twin(
         mouse_collection=col_mouse,
         kp_collection=col_kp,
         pose=pose,
+        extra_bone_bindings=ventral_bindings,
     )
 
     shift_z = ground_mouse_to_floor(arm_obj, all_paw_objs)
     eyeR_world_final = eyeR_w + Vector((0.0, 0.0, shift_z))
 
-    # 7. Tactile Environment, Wildlife Softbox Lighting & 5 Pre-Framed Cameras
+    # 7. Tactile Environment, Wildlife Softbox Lighting & 11 Macro/Ventral Cameras
     build_environment_and_lights(strain, scene_mode, col_env)
-    cams = build_cameras(eyeR_world_final, col_env)
+    cams = build_cameras(eyeR_world_final, col_env, kp_objs=kp_objs)
     scene.camera = cams["hero"]
 
     configure_cycles_render(samples, res_x, res_y)
@@ -4714,7 +5645,8 @@ def build_mouse_digital_twin(
         len(o.data.curves) for o in col_fur.objects if o.type == "CURVES"
     )
     print(
-        f"[MouseTwin] Ready: body_polys={len(body_obj.data.polygons):,}, "
+        f"[MouseTwin] Ready ({sex_norm}, AGD={anatomy_landmarks['anogenital_distance_mm']:.2f}mm, "
+        f"nipples={anatomy_landmarks['mammary_papillae_count']}): body_polys={len(body_obj.data.polygons):,}, "
         f"total_hair_curves={total_curves:,}, bones={len(arm_obj.data.bones)}, "
         f"ground_shift_mm={shift_z * 1000:.2f}"
     )
@@ -4733,6 +5665,7 @@ def build_mouse_digital_twin(
         ],
         "cameras": cams,
         "keypoints": kp_objs,
+        "anatomy_landmarks": anatomy_landmarks,
     }
 
 
@@ -4750,6 +5683,12 @@ def parse_args() -> argparse.Namespace:
         choices=list(STRAINS.keys()),
         default="agouti",
         help="Laboratory mouse coat strain preset.",
+    )
+    parser.add_argument(
+        "--sex",
+        choices=("female", "male"),
+        default="female",
+        help="External anatomical sex (female: 5 pairs mammary papillae + short AGD; male: long AGD + scrotal bulge).",
     )
     parser.add_argument(
         "--pose",
@@ -4793,7 +5732,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--cameras",
         default="hero,face,side,top,detail",
-        help="Comma-separated camera keys to render (hero,face,side,top,detail).",
+        help=(
+            "Comma-separated camera keys to render "
+            "(hero,face,side,top,detail,snout_macro,ear_macro,paws_macro,paw_ventral,tail_macro,ventral)."
+        ),
     )
     parser.add_argument(
         "--export-glb",
@@ -5144,6 +6086,7 @@ def main() -> None:
         samples=args.samples,
         res_x=res_x,
         res_y=res_y,
+        sex=args.sex,
     )
 
     if args.output_blend:
@@ -5155,9 +6098,16 @@ def main() -> None:
     if args.export_keypoints:
         kp_path = Path(args.export_keypoints).resolve()
         export_keypoints_json(
-            kp_path, built["keypoints"], built["cameras"], args.strain, args.pose
+            kp_path,
+            built["keypoints"],
+            built["cameras"],
+            args.strain,
+            args.pose,
+            anatomy_landmarks=built.get("anatomy_landmarks"),
         )
-        print(f"[MouseTwin] Exported 13 Annolid keypoints: {kp_path}")
+        print(
+            f"[MouseTwin] Exported 14 Annolid keypoints & external anatomy: {kp_path}"
+        )
 
     if args.export_glb:
         glb_path = Path(args.export_glb).resolve()
@@ -5193,13 +6143,20 @@ def main() -> None:
             if ckey not in built["cameras"]:
                 print(f"[MouseTwin] Skipping unknown camera '{ckey}'")
                 continue
+            is_ventral_cam = ckey in {"ventral", "paw_ventral"}
+            _set_ventral_rig_mode(is_ventral_cam)
             scene.camera = built["cameras"][ckey]
-            out_img = rdir / f"{args.strain}_{ckey}.png"
+            sex_suffix = f"_{args.sex}" if is_ventral_cam else ""
+            out_img = rdir / f"{args.strain}{sex_suffix}_{ckey}.png"
             scene.render.filepath = str(out_img)
             print(
                 f"[MouseTwin] Rendering {ckey} -> {out_img} ({res_x}x{res_y} @ {args.samples} spp)..."
             )
-            bpy.ops.render.render(write_still=True)
+            try:
+                bpy.ops.render.render(write_still=True)
+            finally:
+                if is_ventral_cam:
+                    _set_ventral_rig_mode(False)
             print(f"[MouseTwin] Finished {out_img}")
 
 
