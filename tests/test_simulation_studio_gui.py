@@ -173,12 +173,81 @@ def test_viewer_export_supports_mouse_mujoco_ndjson(tmp_path: Path) -> None:
     assert payload["edges"] == [["nose", "neck"], ["neck", "spine_mid"]]
     assert payload["metadata"]["coordinate_system"]["up_axis"] == "Y"
     assert payload["environment"]["floor"]["type"] == "plane"
-    assert payload["display"]["show_edges"] is True
+    assert payload["mesh"]["type"] == "mouse_mujoco_twin"
+    assert payload["mesh"]["task"] == "open_field"
+    assert payload["mesh"]["strain"] == "agouti"
+    assert payload["mesh"]["is_dyad"] is False
+    assert payload["display"]["show_trails"] is True
+    assert payload["display"]["show_edges"] is False
     # MuJoCo Z-up meters (x=0.05, y=0.01, z=0.02) -> Three.js Y-up decimeters (0.5, 0.2, -0.1)
     nose_pt = next(p for p in payload["frames"][0]["points"] if p["label"] == "nose")
     assert nose_pt["x"] == pytest.approx(0.5)
     assert nose_pt["y"] == pytest.approx(0.2)
     assert nose_pt["z"] == pytest.approx(-0.1)
+
+
+def test_viewer_export_preserves_mouse_mujoco_social_dyad_and_arena(
+    tmp_path: Path,
+) -> None:
+    from annolid.simulation import export_simulation_view_payload
+
+    ndjson_path = tmp_path / "social_dyad_annolid.ndjson"
+    record = {
+        "version": "Annolid",
+        "video_name": "mouse_mujoco_social_dyad_agouti",
+        "frame_index": 0,
+        "timestamp_sec": 0.04,
+        "otherData": {
+            "simulation": {
+                "adapter": "mouse_mujoco",
+                "behavior": "social_nose_sniff",
+                "run_metadata": {
+                    "task": "social_dyad",
+                    "strain": "agouti",
+                    "partner_strain": "balbc",
+                    "arena": {"task": "social_dyad", "half": 0.21},
+                },
+                "state": {
+                    "root_pos": [-0.08, -0.02, 0.0242],
+                    "root_euler": [0.0, 0.0, 0.25],
+                    "site_targets": {"nose": [-0.01, -0.01, 0.024]},
+                    "qpos": [-0.08, -0.02, 0.0242],
+                },
+                "agents": {
+                    "resident": {
+                        "strain": "agouti",
+                        "behavior": "social_nose_sniff",
+                        "root_pos": [-0.08, -0.02, 0.0242],
+                        "root_euler": [0.0, 0.0, 0.25],
+                        "speed_mps": 0.06,
+                        "keypoints_3d": {"nose": [-0.01, -0.01, 0.024]},
+                    },
+                    "intruder": {
+                        "strain": "balbc",
+                        "behavior": "approach",
+                        "root_pos": [0.08, 0.02, 0.0242],
+                        "root_euler": [0.0, 0.0, -2.8],
+                        "speed_mps": 0.08,
+                        "keypoints_3d": {"nose": [0.01, 0.01, 0.024]},
+                    },
+                },
+            }
+        },
+    }
+    ndjson_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+
+    out_path = export_simulation_view_payload(ndjson_path, out_dir=tmp_path)
+    payload = json.loads(out_path.read_text(encoding="utf-8"))
+
+    assert payload["mesh"]["type"] == "mouse_mujoco_twin"
+    assert payload["mesh"]["is_dyad"] is True
+    assert payload["mesh"]["partner_strain"] == "balbc"
+    assert payload["mesh"]["arena"]["half"] == pytest.approx(0.21)
+    frame0 = payload["frames"][0]
+    assert frame0["behavior"] == "social_nose_sniff"
+    assert frame0["root_pos"] == [-0.08, -0.02, 0.0242]
+    assert set(frame0["agents"].keys()) == {"resident", "intruder"}
+    assert frame0["agents"]["intruder"]["root_euler"] == [0.0, 0.0, -2.8]
 
 
 def test_ethogram_and_preview_widgets_render_cleanly(tmp_path: Path) -> None:

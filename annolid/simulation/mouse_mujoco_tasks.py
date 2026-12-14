@@ -591,6 +591,7 @@ class _ForagingPolicy:
         self.collect_radius = float(ctx["collect_radius"])
         self.collected = [False] * len(self.pellets)
         self.collection_times: List[float] = []
+        self.pellet_collected_times: List[Optional[float]] = [None] * len(self.pellets)
         self.eat_timer = 0.0
         self.done_roam_angle = 0.0
 
@@ -625,7 +626,9 @@ class _ForagingPolicy:
         if best_i >= 0:
             if best_d < self.collect_radius:
                 self.collected[best_i] = True
-                self.collection_times.append(round(float(t_sec), 3))
+                t_collected = round(float(t_sec), 3)
+                self.collection_times.append(t_collected)
+                self.pellet_collected_times[best_i] = t_collected
                 self.eat_timer = 0.90
                 # Visually hide consumed pellet below floor inside MuJoCo
                 bid = mujoco.mj_name2id(
@@ -738,6 +741,7 @@ class _TMazePolicy:
         self.vte_elapsed = 0.0
         self.choice_time: Optional[float] = None
         self.reward_collected = False
+        self.reward_collected_time: Optional[float] = None
 
     def step(
         self,
@@ -774,6 +778,7 @@ class _TMazePolicy:
             if d_rew < 0.038:
                 self.phase = "reward"
                 self.reward_collected = True
+                self.reward_collected_time = round(float(t_sec), 3)
                 bid = mujoco.mj_name2id(
                     model, mujoco.mjtObj.mjOBJ_BODY, "reward_pellet"
                 )
@@ -1134,8 +1139,18 @@ def run_mouse_behavior_task(
                     "strain": agents[i].strain,
                     "behavior": lbls[i],
                     "root_pos": [round(float(v), 6) for v in post_poses[i]["pos"]],
+                    "root_euler": [
+                        round(float(post_poses[i]["roll"]), 5),
+                        round(float(post_poses[i]["pitch"]), 5),
+                        round(float(post_poses[i]["yaw"]), 5),
+                    ],
                     "speed_mps": round(float(post_poses[i]["horiz_speed"]), 5),
+                    "contacts": {
+                        k: round(float(v), 4)
+                        for k, v in post_poses[i]["contacts"].items()
+                    },
                     "keypoints_3d": post_kps[i],
+                    "body_poses": body_poses[i],
                 }
                 for i in range(len(agents))
             }
@@ -1245,6 +1260,56 @@ def run_mouse_behavior_task(
             }
         )
 
+    arena_meta: Dict[str, Any] = {"task": task}
+    if task == "open_field":
+        arena_meta.update(
+            {
+                "half": float(ctx["half"]),
+                "center_half": float(ctx["center_half"]),
+            }
+        )
+    elif task == "novel_object":
+        arena_meta.update(
+            {
+                "half": float(ctx["half"]),
+                "familiar_xy": [float(v) for v in ctx["familiar_xy"]],
+                "novel_xy": [float(v) for v in ctx["novel_xy"]],
+                "investigate_radius": float(ctx["investigate_radius"]),
+            }
+        )
+    elif task == "foraging" and forage_policy is not None:
+        arena_meta.update(
+            {
+                "half": float(ctx["half"]),
+                "pellets": [[float(x), float(y)] for x, y in ctx["pellets"]],
+                "pellet_collected_times_sec": list(
+                    forage_policy.pellet_collected_times
+                ),
+                "collection_times_sec": list(forage_policy.collection_times),
+            }
+        )
+    elif task == "elevated_plus_maze":
+        arena_meta.update(
+            {
+                "elev": float(ctx["elev"]),
+                "arm_len": float(ctx["arm_len"]),
+                "arm_w": float(ctx["arm_w"]),
+            }
+        )
+    elif task == "t_maze" and tmaze_policy is not None:
+        arena_meta.update(
+            {
+                "baited_arm": str(ctx["baited_arm"]),
+                "reward_xy": [float(v) for v in ctx["reward_xy"]],
+                "arm_w": float(ctx["arm_w"]),
+                "stem_len": 0.28,
+                "goal_len": float(ctx["goal_len"]),
+                "reward_collected_time_sec": tmaze_policy.reward_collected_time,
+            }
+        )
+    else:
+        arena_meta["half"] = float(ctx.get("half", 0.21))
+
     return MouseTaskResult(
         task=task,
         strain=strain,
@@ -1259,6 +1324,7 @@ def run_mouse_behavior_task(
             "task_description": MOUSE_TASK_DESCRIPTIONS[task],
             "strain": strain,
             "partner_strain": partner_strain,
+            "arena": arena_meta,
             "keypoints": list(MOUSE_KEYPOINT_NAMES),
             "skeleton_edges": [list(e) for e in MOUSE_SKELETON_EDGES],
             "physics_dt": float(model.opt.timestep),
@@ -1349,6 +1415,7 @@ def export_task_annolid_ndjson(result: MouseTaskResult, out_path: str | Path) ->
         "task": result.task,
         "strain": result.strain,
         "partner_strain": result.partner_strain,
+        "arena": result.metadata.get("arena") or {"task": result.task},
         "metrics": result.metrics,
         "viewer_edges": [list(e) for e in MOUSE_SKELETON_EDGES],
     }

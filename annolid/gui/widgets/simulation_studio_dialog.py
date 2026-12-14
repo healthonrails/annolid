@@ -592,7 +592,7 @@ class SimulationStudioDialog(QtWidgets.QDialog):
 
         quick_bar = QtWidgets.QHBoxLayout()
         self.open_3d_track_btn = QtWidgets.QPushButton(
-            self.tr("Open 3D Track in Annolid"), preview_box
+            self.tr("Open Live 3D Twin in Viewer"), preview_box
         )
         self.open_3d_track_btn.setEnabled(False)
         self.open_3d_track_btn.clicked.connect(self._on_open_current_3d_track)
@@ -720,6 +720,13 @@ class SimulationStudioDialog(QtWidgets.QDialog):
                     lambda _checked=False, p=preset: self._jump_to_mouse_preset(p)
                 )
                 btn_row.addWidget(btn)
+            watch_3d_btn = QtWidgets.QPushButton(self.tr("Watch 3D Example"), card)
+            watch_3d_btn.clicked.connect(
+                lambda: self.openThreejsExampleRequested.emit(
+                    "mouse_mujoco_simulation_json"
+                )
+            )
+            btn_row.addWidget(watch_3d_btn)
         elif kind == "threejs_example":
             open_btn = QtWidgets.QPushButton(
                 self.tr("Launch Interactive 3D Simulation"), card

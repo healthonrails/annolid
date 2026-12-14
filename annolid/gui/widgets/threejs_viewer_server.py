@@ -49,6 +49,7 @@ _THREEJS_ALLOWED_ASSETS = {
     "two_mice_simulation.js",
     "two_mice_control.js",
     "two_mice_fly_brain.js",
+    "mouse_mujoco_viewer_bridge.js",
     "rat_ncap.html",
     "rat_ncap_scene.js",
     "rat_ncap_circuit.js",

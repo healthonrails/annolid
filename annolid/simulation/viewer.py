@@ -207,6 +207,15 @@ def build_simulation_view_payload(path: str | Path) -> Dict[str, Any]:
             frame_entry["body_poses"] = dict(state["body_poses"])
         if isinstance(state.get("model_pose"), dict):
             frame_entry["model_pose"] = dict(state["model_pose"])
+        if isinstance(state.get("root_pos"), list):
+            frame_entry["root_pos"] = list(state["root_pos"])
+        if isinstance(state.get("root_euler"), list):
+            frame_entry["root_euler"] = list(state["root_euler"])
+        behavior = simulation.get("behavior") or diagnostics.get("behavior")
+        if behavior:
+            frame_entry["behavior"] = str(behavior)
+        if isinstance(simulation.get("agents"), dict):
+            frame_entry["agents"] = dict(simulation["agents"])
         frames.append(frame_entry)
 
     metadata = dict(mapping_metadata.get("metadata") or {})
@@ -367,7 +376,7 @@ def _attach_rat_ncap_viewer_assets(payload: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _attach_mouse_mujoco_viewer_assets(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """Normalize MuJoCo Z-up meter mouse tracks to Three.js Y-up decimeters with arena floor."""
+    """Attach the live Three.js Mus musculus digital twin, 6-assay arena, and Y-up decimeter frames."""
     adapter = str(payload.get("adapter") or "").strip().lower()
     if adapter not in {"mouse_mujoco", "mouse", "mouse-mujoco"}:
         return payload
@@ -377,8 +386,9 @@ def _attach_mouse_mujoco_viewer_assets(payload: Dict[str, Any]) -> Dict[str, Any
 
     enriched = dict(payload)
     meta = dict(enriched.get("metadata") or {})
+    run_meta = dict(meta.get("run_metadata") or {})
     coord = dict(meta.get("coordinate_system") or {})
-    world_scale = 10.0  # 1 m -> 10 Three.js decimeters (mouse ~0.85 units long)
+    world_scale = 10.0  # 1 m -> 10 Three.js decimeters (mouse ~0.94 units nose-to-rump)
     if str(coord.get("up_axis") or "").upper() != "Y":
         converted_frames: List[Dict[str, Any]] = []
         for frame in frames:
@@ -404,6 +414,35 @@ def _attach_mouse_mujoco_viewer_assets(payload: Dict[str, Any]) -> Dict[str, Any
         meta["coordinate_system"] = coord
         enriched["metadata"] = meta
 
+    task = str(run_meta.get("task") or "open_field").strip().lower() or "open_field"
+    strain = str(run_meta.get("strain") or "agouti").strip().lower() or "agouti"
+    partner_strain = (
+        str(run_meta.get("partner_strain") or "balbc").strip().lower() or "balbc"
+    )
+    sex = str(run_meta.get("sex") or "female").strip().lower() or "female"
+    arena_meta = dict(run_meta.get("arena") or {"task": task})
+    arena_meta.setdefault("task", task)
+    is_dyad = task == "social_dyad" or any(
+        isinstance(frame, dict)
+        and isinstance(frame.get("agents"), dict)
+        and len(frame["agents"]) > 1
+        for frame in enriched.get("frames") or []
+    )
+
+    enriched.setdefault(
+        "mesh",
+        {
+            "type": "mouse_mujoco_twin",
+            "strain": strain,
+            "partner_strain": partner_strain,
+            "sex": sex,
+            "task": task,
+            "world_scale": world_scale,
+            "is_dyad": is_dyad,
+            "arena": arena_meta,
+        },
+    )
+
     env = dict(enriched.get("environment") or {})
     env.setdefault(
         "floor",
@@ -418,9 +457,9 @@ def _attach_mouse_mujoco_viewer_assets(payload: Dict[str, Any]) -> Dict[str, Any
     enriched["environment"] = env
 
     display = dict(enriched.get("display") or {})
-    display.setdefault("show_points", True)
-    display.setdefault("show_labels", True)
-    display.setdefault("show_edges", True)
+    display.setdefault("show_points", False)
+    display.setdefault("show_labels", False)
+    display.setdefault("show_edges", False)
     display.setdefault("show_trails", True)
     enriched["display"] = display
     enriched.setdefault(

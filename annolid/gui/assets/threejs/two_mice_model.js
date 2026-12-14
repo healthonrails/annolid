@@ -330,6 +330,22 @@ export function createMouseModel(THREE, annolidShaders, random) {
       ctx.fillRect(0, y0, size, Math.max(1.0, rowH * 0.07));
     }
 
+    // 2b. Subdermal caudal vasculature: bilateral Lateral Caudal Veins (u=0.25, 0.75)
+    //     and Ventral Caudal Artery (u=0.50) subtly visible through translucent dermis.
+    const drawVesselBand = (uCenter, widthFrac, rgbaCenter) => {
+      const cx = uCenter * size;
+      const halfW = widthFrac * size;
+      const g = ctx.createLinearGradient(cx - halfW, 0, cx + halfW, 0);
+      g.addColorStop(0.0, 'rgba(0,0,0,0)');
+      g.addColorStop(0.5, rgbaCenter);
+      g.addColorStop(1.0, 'rgba(0,0,0,0)');
+      ctx.fillStyle = g;
+      ctx.fillRect(cx - halfW, 0, halfW * 2, size);
+    };
+    drawVesselBand(0.25, 0.036, 'rgba(92,68,116,0.16)');
+    drawVesselBand(0.75, 0.036, 'rgba(92,68,116,0.16)');
+    drawVesselBand(0.50, 0.028, 'rgba(176,56,64,0.15)');
+
     // 3. Murine scale-margin caudal hair triplets (3 short fine hairs emerging caudally per scale).
     ctx.lineCap = 'round';
     for (let r = 0; r < ringRows; r++) {
@@ -664,16 +680,24 @@ export function createMouseModel(THREE, annolidShaders, random) {
       }
     };
     // Subtle organic auricular vessels curving from the basal concha toward the rim
-    for (let i = 0; i < 9; i++) {
-      const a = -Math.PI * 1.08 + (i / 8) * Math.PI * 1.16 + (random() - 0.5) * 0.10;
-      const r0 = size * 0.07;
-      const r1 = size * 0.38 + random() * size * 0.08;
+    // (3-order dichotomous branching arborization visible under macro magnification).
+    for (let i = 0; i < 11; i++) {
+      const a = -Math.PI * 1.10 + (i / 10) * Math.PI * 1.20 + (random() - 0.5) * 0.09;
+      const r0 = size * 0.06;
+      const r1 = size * 0.39 + random() * size * 0.08;
       const x0 = cx + Math.cos(a) * r0;
       const y0 = cy + Math.sin(a) * r0;
       const x1 = cx + Math.cos(a) * r1;
       const y1 = cy + Math.sin(a) * r1;
-      drawVein(x0, y0, x1, y1, 1.45 + random() * 0.95, 0.24 + random() * 0.10, 2);
+      drawVein(x0, y0, x1, y1, 1.55 + random() * 0.95, 0.28 + random() * 0.10, 3);
     }
+    // Deepened basal External Auditory Meatus entrance vignette inside conchal bowl
+    const meatusGrad = ctx.createRadialGradient(cx, cy + maxR * 0.14, size * 0.01, cx, cy + maxR * 0.14, maxR * 0.24);
+    meatusGrad.addColorStop(0.0, 'rgba(36,16,18,0.44)');
+    meatusGrad.addColorStop(0.45, 'rgba(78,34,36,0.18)');
+    meatusGrad.addColorStop(1.0, 'rgba(0,0,0,0.0)');
+    ctx.fillStyle = meatusGrad;
+    ctx.fillRect(0, 0, size, size);
     // Fine capillary arcade near the outer third of the pinna
     for (let i = 0; i < 26; i++) {
       const a = -Math.PI * 1.22 + random() * Math.PI * 1.44;
@@ -3049,12 +3073,45 @@ export function createMouseModel(THREE, annolidShaders, random) {
       dorsalHand.castShadow = true;
       paw.add(dorsalHand);
 
-      // True medial vestigial pollex (D1 thumb nub) mirrored cleanly per side
+      // True medial vestigial pollex (D1 thumb nub) capped with a distinct flat keratin nail plate
       const pollex = new THREE.Mesh(unitSphere10, pawFleshMat);
       pollex.name = 'forepaw-medial-pollex';
       pollex.scale.set(0.0155 * 0.84, 0.0155 * 0.66, 0.0155 * 1.14);
       pollex.position.set(-sideSign * 0.062 * pawScale, -0.052, 0.028);
       paw.add(pollex);
+
+      const pollexNailMat = clawMat.clone();
+      pollexNailMat.color.set(strain.clawColor ?? 0xf0e7dc).lerp(pawBaseColor, 0.35);
+      pollexNailMat.clearcoat = 0.72;
+      pollexNailMat.roughness = 0.16;
+      const pollexNail = new THREE.Mesh(unitSphere10, pollexNailMat);
+      pollexNail.name = 'forepaw-pollex-nail';
+      pollexNail.scale.set(0.0115 * pawScale, 0.0028 * pawScale, 0.0135 * pawScale);
+      pollexNail.position.set(-sideSign * 0.064 * pawScale, -0.044, 0.036);
+      pollexNail.rotation.z = sideSign * 0.32;
+      paw.add(pollexNail);
+
+      // Ventromedial Carpal Vibrissae (3 curved wrist tactile bristles per forelimb)
+      const carpalGeos = [];
+      for (let cv = 0; cv < 3; cv++) {
+        const cvLen = (0.145 + cv * 0.038) * pawScale;
+        const p0 = new THREE.Vector3(-sideSign * 0.038 * pawScale, -0.046 - cv * 0.006, -0.022 - cv * 0.012);
+        const p1 = p0.clone().add(new THREE.Vector3(-sideSign * cvLen * 0.30, -cvLen * 0.18, -cvLen * 0.20));
+        const p2 = p0.clone().add(new THREE.Vector3(-sideSign * cvLen * 0.72, -cvLen * 0.28, -cvLen * 0.44));
+        const p3 = p0.clone().add(new THREE.Vector3(-sideSign * cvLen * 1.02, -cvLen * 0.24, -cvLen * 0.64));
+        carpalGeos.push(createTaperedWhiskerGeometry(new THREE.CubicBezierCurve3(p0, p1, p2, p3), 8, 0.0014, 0.00024, 4));
+      }
+      const carpalMat = new THREE.MeshBasicMaterial({
+        color: strain.whiskerColor ?? 0xd8cfc6,
+        transparent: true,
+        opacity: 0.54,
+        depthWrite: false,
+        vertexColors: true,
+      });
+      const carpalMesh = new THREE.Mesh(mergeIndexedGeometries(carpalGeos), carpalMat);
+      carpalMesh.name = 'forepaw-carpal-vibrissae';
+      carpalMesh.castShadow = false;
+      paw.add(carpalMesh);
 
       // Central palmar cushion + 5 true murine palmar pads (thenar, hypothenar, 3 interdigital)
       const palm = new THREE.Mesh(unitSphere16, padMat);
@@ -3142,7 +3199,13 @@ export function createMouseModel(THREE, annolidShaders, random) {
     const spread = baseSpread * pawSpreadMul * pawScale;
 
     const clawLocalMat = clawMat.clone();
-    clawLocalMat.color.set(strain.clawColor ?? 0xf0e7dc).lerp(pawBaseColor, 0.28);
+    clawLocalMat.color.setHex(0xffffff);
+    clawLocalMat.vertexColors = true;
+    clawLocalMat.clearcoat = 0.76;
+    clawLocalMat.clearcoatRoughness = 0.09;
+    clawLocalMat.roughness = 0.14;
+    const clawBaseQuickCol = pawBaseColor.clone().multiplyScalar(0.92);
+    const clawTipHornCol = new THREE.Color(strain.clawColor ?? 0xf0e7dc).lerp(new THREE.Color(0xf6efe4), 0.32);
 
     // Anatomically handed murine digit formulas (indexed medial -> lateral):
     // Forepaw (manus): D2..D5 (D3 longest, D5 shortest & splayed) + medial pollex above.
@@ -3216,11 +3279,19 @@ export function createMouseModel(THREE, annolidShaders, random) {
       const clawRadius = toeRadius * 0.59;
       const clawGeo = new THREE.CapsuleGeometry(clawRadius, clawLength, 4, 10, 8);
       clawGeo.translate(0, clawLength * 0.5, 0);
+      const clawTint = new THREE.BufferAttribute(
+        new Float32Array(clawGeo.attributes.position.count * 3), 3
+      );
+      const clawColTmp = new THREE.Color();
+      let clawVIdx = 0;
       deform(clawGeo, v => {
         const t = THREE.MathUtils.clamp((v.y + clawRadius) / (clawLength + clawRadius * 2), 0, 1);
         v.x *= 0.89 - t * 0.82;
         v.z = v.z * (1.12 - t) + t ** 2.25 * 0.020;
+        clawColTmp.copy(clawBaseQuickCol).lerp(clawTipHornCol, THREE.MathUtils.smoothstep(t, 0.14, 0.76));
+        clawTint.setXYZ(clawVIdx++, clawColTmp.r, clawColTmp.g, clawColTmp.b);
       });
+      clawGeo.setAttribute('color', clawTint);
       const claw = new THREE.Mesh(clawGeo, clawLocalMat);
       claw.name = 'claw';
       claw.rotation.x = Math.PI / 2 + 0.08;
@@ -3964,11 +4035,22 @@ export function createMouseModel(THREE, annolidShaders, random) {
       side: THREE.DoubleSide,
       vertexColors: true,
     });
-    // Two supraorbital brow tactile hairs + one postorbital genal hair merged into 1 draw call
+    // Supraorbital brow (3), genal cheek (3), and submental chin (4) tactile vibrissae
+    // merged into 1 single draw call per side.
     const specs = [
-      { root: [sign * 0.38, 0.31, 0.46], tip: [sign * 0.66, 0.58, 0.34], r: 0.0022 },
-      { root: [sign * 0.40, 0.29, 0.40], tip: [sign * 0.74, 0.50, 0.20], r: 0.0020 },
-      { root: [sign * 0.46, 0.02, 0.24], tip: [sign * 0.84, 0.02, 0.00], r: 0.0021 },
+      // Supraorbital brow
+      { root: [sign * 0.37, 0.31, 0.46], tip: [sign * 0.68, 0.59, 0.34], r: 0.0022 },
+      { root: [sign * 0.39, 0.30, 0.40], tip: [sign * 0.75, 0.52, 0.20], r: 0.0020 },
+      { root: [sign * 0.41, 0.27, 0.34], tip: [sign * 0.72, 0.42, 0.08], r: 0.0018 },
+      // Genal cheek vibrissae
+      { root: [sign * 0.46, 0.04, 0.26], tip: [sign * 0.86, 0.05, 0.02], r: 0.0021 },
+      { root: [sign * 0.48, -0.03, 0.20], tip: [sign * 0.84, -0.06, -0.06], r: 0.0019 },
+      { root: [sign * 0.47, -0.09, 0.14], tip: [sign * 0.78, -0.15, -0.10], r: 0.0017 },
+      // Submental chin tactile whiskers
+      { root: [sign * 0.06, -0.22, 0.72], tip: [sign * 0.20, -0.34, 0.80], r: 0.0013 },
+      { root: [sign * 0.10, -0.24, 0.64], tip: [sign * 0.26, -0.37, 0.72], r: 0.0013 },
+      { root: [sign * 0.14, -0.25, 0.55], tip: [sign * 0.32, -0.38, 0.60], r: 0.0012 },
+      { root: [sign * 0.17, -0.26, 0.46], tip: [sign * 0.35, -0.39, 0.48], r: 0.0012 },
     ];
     const geometries = specs.map(s => {
       const p0 = new THREE.Vector3(...s.root);
@@ -4870,27 +4952,38 @@ export function createMouseModel(THREE, annolidShaders, random) {
     ear.add(concha);
 
     const tragus = new THREE.Mesh(
-      new THREE.CapsuleGeometry(0.015, 0.055, 8, 10),
+      new THREE.CapsuleGeometry(0.016, 0.060, 8, 10),
       foldMat
     );
     tragus.name = 'auricular-tragus-fold';
-    tragus.position.set(-sideSign * 0.052, 0.22, cupDepthAt(-sideSign * 0.052, 0.22) + 0.002);
+    tragus.position.set(-sideSign * 0.056, 0.23, cupDepthAt(-sideSign * 0.056, 0.23) + 0.005);
     tragus.rotation.z = sideSign * 0.38;
-    tragus.scale.set(0.82, 0.82, 0.30);
+    tragus.scale.set(0.86, 0.84, 0.34);
     tragus.castShadow = false;
     ear.add(tragus);
 
+    const antitragus = new THREE.Mesh(
+      new THREE.CapsuleGeometry(0.015, 0.054, 8, 10),
+      foldMat
+    );
+    antitragus.name = 'auricular-antitragus-fold';
+    antitragus.position.set(sideSign * 0.058, 0.21, cupDepthAt(sideSign * 0.058, 0.21) + 0.004);
+    antitragus.rotation.z = -sideSign * 0.32;
+    antitragus.scale.set(0.84, 0.80, 0.32);
+    antitragus.castShadow = false;
+    ear.add(antitragus);
+
     const canalMat = new THREE.MeshStandardMaterial({
-      color: new THREE.Color(innerMat.color).multiplyScalar(0.32),
-      roughness: 0.94,
+      color: new THREE.Color(innerMat.color).multiplyScalar(0.14),
+      roughness: 0.96,
       transparent: true,
-      opacity: 0.50,
+      opacity: 0.78,
       depthWrite: false,
     });
     const canal = new THREE.Mesh(unitSphere12, canalMat);
     canal.name = 'ear-canal-shadow';
-    canal.position.set(-sideSign * 0.012, 0.18, cupDepthAt(-sideSign * 0.012, 0.18) + 0.002);
-    canal.scale.set(0.050 * 0.76, 0.050 * 0.48, 0.050 * 0.10);
+    canal.position.set(-sideSign * 0.008, 0.22, cupDepthAt(-sideSign * 0.008, 0.22) + 0.003);
+    canal.scale.set(0.056 * 0.82, 0.056 * 0.56, 0.056 * 0.14);
     ear.add(canal);
 
     const baseFur = createEarBaseFur(furColor, density, sideSign);
@@ -4969,6 +5062,159 @@ export function createMouseModel(THREE, annolidShaders, random) {
     return inst;
   }
 
+
+  /**
+   * Ventral external anatomy & biological sexing landmarks seated flush on `deformBody`:
+   *   - Female: 5 symmetric pairs (10) Mammary Papillae (3 thoracic + 2 inguinal),
+   *             Anal Opening, Vaginal Opening cleft, compact Genital Papilla (short AGD).
+   *   - Male:   0 mammary papillae, Anal Opening, bilateral Scrotal Bulges,
+   *             prominent Genital Papilla / Prepuce (~1.7x longer AGD).
+   */
+  function createVentralAnatomy({ sex = 'female', strain = {}, fleshMat = null } = {}) {
+    const group = new THREE.Group();
+    group.name = 'ventral-external-anatomy';
+    group.userData.annolidBodyPart = 'torso';
+    const femaleGroup = new THREE.Group();
+    femaleGroup.name = 'female-mammary-and-vulva';
+    const maleGroup = new THREE.Group();
+    maleGroup.name = 'male-prepuce-and-scrotum';
+    group.add(femaleGroup, maleGroup);
+
+    const baseSkin = new THREE.Color(strain.pawColor ?? strain.noseColor ?? '#dfb0a8');
+    const mucosalMat = (fleshMat ? fleshMat.clone() : new THREE.MeshStandardMaterial()).setValues
+      ? (() => {
+        const m = fleshMat ? fleshMat.clone() : new THREE.MeshStandardMaterial();
+        m.color.copy(baseSkin).lerp(new THREE.Color(0xd98c92), 0.36);
+        m.roughness = 0.46;
+        m.clearcoat = 0.24;
+        m.clearcoatRoughness = 0.32;
+        m.transmission = 0;
+        return m;
+      })()
+      : new THREE.MeshStandardMaterial({ color: 0xd9969a, roughness: 0.46 });
+    const areolaMat = mucosalMat.clone();
+    areolaMat.color.copy(baseSkin).lerp(new THREE.Color(0xe6b5b2), 0.42);
+    areolaMat.roughness = 0.58;
+    areolaMat.clearcoat = 0.08;
+    const scrotalMat = mucosalMat.clone();
+    scrotalMat.color.copy(baseSkin).lerp(new THREE.Color(0xdfb8b0), 0.50);
+    scrotalMat.roughness = 0.70;
+    scrotalMat.clearcoat = 0.04;
+    const apertureMat = new THREE.MeshStandardMaterial({ color: 0x3b181f, roughness: 0.88 });
+
+    const sampleBelly = (sx, sz) => {
+      const sy = -Math.sqrt(Math.max(0.04, 1.0 - sx * sx - sz * sz));
+      const p = new THREE.Vector3(sx, sy, sz).normalize();
+      deformBody(p);
+      return p;
+    };
+    const addEllipsoid = (parent, name, pos, scaleVec, mat) => {
+      const m = new THREE.Mesh(unitSphere12, mat);
+      m.name = name;
+      m.position.copy(pos);
+      m.scale.copy(scaleVec);
+      m.castShadow = false;
+      m.userData.annolidBodyPart = 'torso';
+      parent.add(m);
+      return m;
+    };
+
+    // 1. Shared Anal Opening ventral to tail base
+    const anusPos = sampleBelly(0.0, -0.74);
+    anusPos.y += 0.006;
+    addEllipsoid(group, 'ventral-anus-rim', anusPos, new THREE.Vector3(0.062, 0.024, 0.056), mucosalMat);
+    addEllipsoid(
+      group,
+      'ventral-anus-aperture',
+      anusPos.clone().add(new THREE.Vector3(0, -0.012, 0)),
+      new THREE.Vector3(0.026, 0.016, 0.024),
+      apertureMat
+    );
+
+    // 2. Female: 5 pairs (10) Mammary Papillae + Vaginal Opening cleft + short-AGD Genital Papilla
+    const nippleRows = [
+      { label: 'thoracic-1', sz: 0.42, sx: 0.34 },
+      { label: 'thoracic-2', sz: 0.22, sx: 0.38 },
+      { label: 'thoracic-3', sz: 0.02, sx: 0.37 },
+      { label: 'inguinal-1', sz: -0.22, sx: 0.34 },
+      { label: 'inguinal-2', sz: -0.42, sx: 0.27 },
+    ];
+    for (const row of nippleRows) {
+      for (const sideSign of [1, -1]) {
+        const stag = sideSign > 0 ? 'L' : 'R';
+        const p = sampleBelly(sideSign * row.sx, row.sz);
+        p.y += 0.014;
+        addEllipsoid(
+          femaleGroup,
+          `mammary-areola-${row.label}-${stag}`,
+          p,
+          new THREE.Vector3(0.044, 0.014, 0.046),
+          areolaMat
+        );
+        addEllipsoid(
+          femaleGroup,
+          `mammary-papilla-${row.label}-${stag}`,
+          p.clone().add(new THREE.Vector3(0, -0.014, 0)),
+          new THREE.Vector3(0.018, 0.020, 0.018),
+          mucosalMat
+        );
+      }
+    }
+    const vagPos = sampleBelly(0.0, -0.64);
+    vagPos.y += 0.006;
+    addEllipsoid(femaleGroup, 'female-vaginal-opening', vagPos, new THREE.Vector3(0.054, 0.022, 0.068), mucosalMat);
+    addEllipsoid(
+      femaleGroup,
+      'female-vaginal-cleft',
+      vagPos.clone().add(new THREE.Vector3(0, -0.012, 0)),
+      new THREE.Vector3(0.018, 0.015, 0.040),
+      apertureMat
+    );
+    const fGpPos = sampleBelly(0.0, -0.54);
+    fGpPos.y += 0.004;
+    addEllipsoid(femaleGroup, 'female-genital-papilla', fGpPos, new THREE.Vector3(0.048, 0.040, 0.050), mucosalMat);
+
+    // 3. Male: Prominent elongated-AGD Genital Papilla / Prepuce + bilateral Scrotal Bulges
+    const mGpPos = sampleBelly(0.0, -0.42);
+    mGpPos.y += 0.002;
+    addEllipsoid(maleGroup, 'male-genital-papilla-prepuce', mGpPos, new THREE.Vector3(0.080, 0.068, 0.092), mucosalMat);
+    addEllipsoid(
+      maleGroup,
+      'male-prepuce-tip',
+      mGpPos.clone().add(new THREE.Vector3(0, -0.046, 0.014)),
+      new THREE.Vector3(0.026, 0.018, 0.026),
+      apertureMat
+    );
+    for (const sideSign of [1, -1]) {
+      const stag = sideSign > 0 ? 'L' : 'R';
+      const scPos = sampleBelly(sideSign * 0.18, -0.60);
+      scPos.y += 0.010;
+      addEllipsoid(
+        maleGroup,
+        `male-scrotal-bulge-${stag}`,
+        scPos,
+        new THREE.Vector3(0.155, 0.080, 0.195),
+        scrotalMat
+      );
+    }
+
+    let currentSex = 'female';
+    const setSex = nextSex => {
+      currentSex = String(nextSex || 'female').toLowerCase().startsWith('m') ? 'male' : 'female';
+      femaleGroup.visible = currentSex === 'female';
+      maleGroup.visible = currentSex === 'male';
+      group.userData.sex = currentSex;
+    };
+    setSex(sex);
+
+    return {
+      group,
+      femaleGroup,
+      maleGroup,
+      setSex,
+      getSex: () => currentSex,
+    };
+  }
 
   // ═══════════════════════════════════════════════════════════════
   // Shared assets survive subject disposal and can be used by later spawns.
@@ -5066,6 +5312,8 @@ export function createMouseModel(THREE, annolidShaders, random) {
     createHindlimbChain,
     createAnatomicalWhiskers,
     createSupraorbitalWhiskers,
+    createTaperedWhiskerGeometry,
+    createVentralAnatomy,
     FUR_DETAIL,
     generateMultiLayerFur,
     generateGaussianSplatPelage,

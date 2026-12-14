@@ -103,6 +103,9 @@ const DATASET_EAR_SPLAY = THREE.MathUtils.clamp(
 );
 const DATASET_TETHER_ANCHOR = datasetQuery.get('tether_anchor') || '';
 const DATASET_POSE_SCHEMA = datasetQuery.get('pose_schema') || '';
+const DATASET_SEX = (datasetQuery.get('sex') || 'female').toLowerCase().startsWith('m')
+  ? 'male'
+  : 'female';
 const DATASET_COAT_MODE = (datasetQuery.get('coat_mode') || '').toLowerCase();
 const DATASET_SPLAT_DEBUG = Math.max(0, Math.min(2, Number.parseInt(datasetQuery.get('splat_debug') || '0', 10) || 0));
 const DATASET_STOCHASTIC = datasetQuery.get('stochastic') !== '0';
@@ -218,6 +221,7 @@ const {
   createHindlimbChain,
   createAnatomicalWhiskers,
   createSupraorbitalWhiskers,
+  createVentralAnatomy,
   FUR_DETAIL,
   generateMultiLayerFur,
   generateGaussianSplatPelage,
@@ -1243,6 +1247,16 @@ class ExpertMouse {
       }
     }
     this.bodyMesh.add(this.bodyFur);
+    this.bodyMesh.userData.annolidBodyPart = 'torso';
+    this.ventralAnatomy = createVentralAnatomy({
+      sex: params.subjectSex || DATASET_SEX,
+      strain,
+      fleshMat: this.fleshMat,
+    });
+    this.bodyMesh.add(this.ventralAnatomy.group);
+    this.setSex = nextSex => {
+      if (this.ventralAnatomy) this.ventralAnatomy.setSex(nextSex);
+    };
 
     // Tapered cervical mantle: broad at the shoulders, narrower under the
     // occiput, and long enough to remain connected while the head bends.
@@ -1258,6 +1272,7 @@ class ExpertMouse {
     neckMesh.castShadow = false;
     neckMesh.receiveShadow = false;
     this.neckMesh = neckMesh;
+    this.neckMesh.userData.annolidBodyPart = 'neck';
     this.neckRestPosition = neckMesh.position.clone();
     this.neckRestRotation = neckMesh.rotation.clone();
     this.rig.add(neckMesh);
@@ -1360,6 +1375,7 @@ class ExpertMouse {
 
     this.head = new THREE.Mesh(headGeo, headMat);
     this.head.name = 'cranium-and-muzzle';
+    this.head.userData.annolidBodyPart = 'head';
     this.head.position.set(0, 0.14 * chonk, PROP.bodyLength * 0.20);
     this.headCenterOffset = this.head.position.clone();
     // Cast shadow onto the arena floor so the ears connect seamlessly to the skull
@@ -1399,10 +1415,12 @@ class ExpertMouse {
     noseMat.color.set(strain.noseColor ?? skinColor);
     applySkinShaderStack(noseMat, 0.45);
     this.snoutTip = createRhinarium(noseMat, density > 0 ? furColor : null);
+    this.snoutTip.userData.annolidBodyPart = 'snout';
     this.noseBaseScale = new THREE.Vector3(0.54, 0.56, 0.55);
     this.head.add(this.snoutTip);
     const oralRig = createMouth(headMat, noseMat.color);
     this.mouthGroup = oralRig.group;
+    this.mouthGroup.userData.annolidBodyPart = 'snout';
     this.mouthGroup.scale.x = 0.76;
     this.setOralPose = oralRig.setOralPose;
     this.head.add(this.mouthGroup);
@@ -1506,6 +1524,8 @@ class ExpertMouse {
 
     // Store ear refs for micro-motion and live GUI scaling
     this.earL = earL; this.earR = earR;
+    earL.userData.annolidBodyPart = 'left_ear';
+    earR.userData.annolidBodyPart = 'right_ear';
     if (Math.abs(DATASET_EAR_SPLAY - 1.0) > 1e-3) {
       const latShift = (DATASET_EAR_SPLAY - 1.0) * 0.42;
       earL.position.x += latShift;
@@ -1533,8 +1553,10 @@ class ExpertMouse {
     const legThicknessScale = params.legThickness ?? 1.0;
     // Hindlimbs
     this.hindL = createHindlimbChain(this.surfaceMat, this.fleshMat, strain, density, furColor, 'L', legLengthScale, legThicknessScale);
+    this.hindL.userData.annolidBodyPart = 'left_hindlimb';
     this.rig.add(this.hindL);
     this.hindR = createHindlimbChain(this.surfaceMat, this.fleshMat, strain, density, furColor, 'R', legLengthScale, legThicknessScale);
+    this.hindR.userData.annolidBodyPart = 'right_hindlimb';
     this.rig.add(this.hindR);
     this.hindRestZ = this.hindL.position.z;
     this.hindRestPosL = this.hindL.position.clone();
@@ -1542,8 +1564,10 @@ class ExpertMouse {
 
     // Forelimbs
     this.armL = createForelimbChain(this.surfaceMat, this.fleshMat, strain, density, furColor, 'L', legLengthScale, legThicknessScale);
+    this.armL.userData.annolidBodyPart = 'left_forelimb';
     this.rig.add(this.armL);
     this.armR = createForelimbChain(this.surfaceMat, this.fleshMat, strain, density, furColor, 'R', legLengthScale, legThicknessScale);
+    this.armR.userData.annolidBodyPart = 'right_forelimb';
     this.rig.add(this.armR);
     this.armRestZ = this.armL.position.z;
     this.armRestPosL = this.armL.position.clone();
@@ -7230,6 +7254,7 @@ const guiParams = {
   playbackSpeed: 1.0, cameraView: 'Both mice',
   addSubject: () => spawnMouse(), clearSubjects: () => clearMice(),
   presets: 'BALB/c (White)',
+  subjectSex: DATASET_SEX === 'male' ? 'Male' : 'Female',
   // Body part controls (standard shoebox home cage is ~35x21 cm vs ~50x36 cm open field,
   // so adult mice span ~23% of home-cage width just like mouse083_task1_annotator1.mp4)
   tailLength: isHomeCageDefault ? 1.14 : 0.94,
@@ -7554,6 +7579,9 @@ traitFolder.addColor(guiParams, 'furColor').name('Fur Pigment').onFinishChange(v
 traitFolder.addColor(guiParams, 'skinColor').name('Skin Pigment').onFinishChange(v => {
   notifyRespawnRequired('skinColor', v, 'Skin pigment applies to newly spawned subjects.');
 });
+traitFolder.add(guiParams, 'subjectSex', ['Female', 'Male']).name('External Sex').onChange(v => {
+  mice.forEach(m => m.setSex?.(v));
+});
 traitFolder.add(guiParams, 'chonkiness', 0.5, 2.0).name('Fatness / Mass').onChange(syncPausedAnatomy);
 traitFolder.add(guiParams, 'earSize', 0.5, 2.0).name('Ear Magnitude').onChange(v => {
   mice.forEach(m => m.setLiveEarSize(v));
@@ -7575,6 +7603,7 @@ controlFolder.add(guiParams, 'playbackSpeed', 0.25, 1.5, 0.25).name('Playback Sp
 controlFolder.add(guiParams, 'cameraView', [
   'Both mice', 'Follow black', 'Follow white', 'Top down', 'Home cage top',
   'Bottom up', 'Below black', 'Below white',
+  'Macro Snout', 'Macro Ear', 'Macro Paws', 'Macro Tail',
 ])
   .name('Camera').onChange(frameCameraView);
 controlFolder.add(guiParams, 'addSubject').name('(+) Spawn Subject');
@@ -9081,7 +9110,40 @@ function buildDatasetFramePayload() {
 // ═══════════════════════════════════════════════════════════════
 // 15. RENDER LOOP
 // ═══════════════════════════════════════════════════════════════
+const _macroTargetScratch = new THREE.Vector3();
+const _macroOffsetScratch = new THREE.Vector3();
+function resolveMacroFocus(view, subject) {
+  if (!subject) return null;
+  subject.mesh.updateWorldMatrix(true, true);
+  const hx = subject.heading?.x ?? Math.sin(subject.mesh.rotation.y);
+  const hz = subject.heading?.y ?? Math.cos(subject.mesh.rotation.y);
+  const lx = hz;
+  const lz = -hx;
+  if (view === 'Macro Snout' && subject.snoutTip) {
+    subject.snoutTip.getWorldPosition(_macroTargetScratch);
+    _macroOffsetScratch.set(hx * 2.1 - lx * 1.15, 0.25, hz * 2.1 - lz * 1.15);
+    return { target: _macroTargetScratch, offset: _macroOffsetScratch };
+  }
+  if (view === 'Macro Ear' && subject.earR) {
+    subject.earR.getWorldPosition(_macroTargetScratch);
+    _macroOffsetScratch.set(hx * 1.2 - lx * 2.2, 0.45, hz * 1.2 - lz * 2.2);
+    return { target: _macroTargetScratch, offset: _macroOffsetScratch };
+  }
+  if (view === 'Macro Paws' && subject.armR?._paw) {
+    subject.armR._paw.getWorldPosition(_macroTargetScratch);
+    _macroOffsetScratch.set(hx * 1.6 - lx * 2.3, 0.85, hz * 1.6 - lz * 2.3);
+    return { target: _macroTargetScratch, offset: _macroOffsetScratch };
+  }
+  if (view === 'Macro Tail' && subject.poseNodes?.tailmid) {
+    subject.poseNodes.tailmid.getWorldPosition(_macroTargetScratch);
+    _macroOffsetScratch.set(-lx * 2.4 + hx * 0.4, 1.15, -lz * 2.4 + hz * 0.4);
+    return { target: _macroTargetScratch, offset: _macroOffsetScratch };
+  }
+  return null;
+}
+
 function followedMouse() {
+  if (guiParams.cameraView.startsWith('Macro ')) return mice[0] || null;
   if (!guiParams.cameraView.startsWith('Follow ') && !guiParams.cameraView.startsWith('Below ')) return null;
   const strain = guiParams.cameraView.endsWith('black') ? 'C57BL/6 (Black)' : 'BALB/c (White)';
   return mice.find(mouse => mouse.appearance.strain === strain);
@@ -9091,16 +9153,28 @@ function frameCameraView() {
   if (DATASET_CAPTURE) return;
   const view = guiParams.cameraView;
   const below = view === 'Bottom up' || view.startsWith('Below ');
+  const isMacro = view.startsWith('Macro ');
   const subject = followedMouse();
   ventralLight.visible = below;
   syncSplatLighting();
   syncSubjectShaderUniforms();
   syncArenaVisibility();
+  controls.minDistance = isMacro ? 0.85 : 3.5;
   controls.minPolarAngle = below ? Math.PI / 2 + 0.02 : 0;
   controls.maxPolarAngle = below ? Math.PI : Math.PI / 2 - 0.02;
   camera.up.set(0, 1, 0);
-  camera.fov = THREE.MathUtils.lerp(34, 50, THREE.MathUtils.clamp((0.90 - camera.aspect) / 0.45, 0, 1));
-  if (below) {
+  camera.fov = THREE.MathUtils.lerp(
+    isMacro ? 26 : 34,
+    isMacro ? 38 : 50,
+    THREE.MathUtils.clamp((0.90 - camera.aspect) / 0.45, 0, 1)
+  );
+  if (isMacro && subject) {
+    const macro = resolveMacroFocus(view, subject);
+    if (macro) {
+      controls.target.copy(macro.target);
+      camera.position.copy(macro.target).add(macro.offset);
+    }
+  } else if (below) {
     controls.target.copy(subject ? subject.mesh.position : cameraTarget);
     controls.target.y = 0.5;
     const distance = subject ? 16.5 : activeArena.defaultCamera.topDownHeight;
@@ -9132,6 +9206,15 @@ function followCamera(dt) {
   if (DATASET_CAPTURE) return;
   const subject = followedMouse();
   if (!subject) return;
+  if (guiParams.cameraView.startsWith('Macro ')) {
+    const macro = resolveMacroFocus(guiParams.cameraView, subject);
+    if (macro) {
+      cameraFollowDelta.copy(macro.target).sub(controls.target).multiplyScalar(1 - Math.exp(-8 * dt));
+      controls.target.add(cameraFollowDelta);
+      camera.position.add(cameraFollowDelta);
+    }
+    return;
+  }
   cameraFollowDelta.copy(subject.mesh.position);
   cameraFollowDelta.y = ventralLight.visible ? 0.5 : 1.0;
   cameraFollowDelta.sub(controls.target).multiplyScalar(1 - Math.exp(-4 * dt));

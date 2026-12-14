@@ -176,6 +176,7 @@ async function boot() {
     const root = new THREE.Group();
     scene.add(root);
     let simulationRatModel = null;
+    let simulationMouseModel = null;
 
     window.annolidZoomView = (factor = 1.0) => {
       const zoomFactor = Math.min(10.0, Math.max(0.1, Number(factor) || 1.0));
@@ -190,7 +191,7 @@ async function boot() {
     };
 
     window.annolidResetView = () => {
-      if (simulationRatModel || (root && root.children && root.children.length > 0)) {
+      if (simulationRatModel || simulationMouseModel || (root && root.children && root.children.length > 0)) {
         resetCamera();
         return;
       }
@@ -343,6 +344,10 @@ async function boot() {
     const resetCamera = () => {
       if (simulationRatModel) {
         frameRatSimulationCamera(simulationRatModel);
+        return;
+      }
+      if (simulationMouseModel) {
+        frameMouseSimulationCamera(simulationMouseModel);
         return;
       }
       if (!root) return;
@@ -1317,6 +1322,7 @@ async function boot() {
     const simulationModelRoot = new THREE.Group();
     const simulationBodyPartsRoot = new THREE.Group();
     const simulationRatRoot = new THREE.Group();
+    const simulationMouseRoot = new THREE.Group();
     const simulationVolumeRoot = new THREE.Group();
     const atlasMeshRoot = new THREE.Group();
     const simulationSlices = new THREE.Group();
@@ -1328,6 +1334,7 @@ async function boot() {
     simulationRoot.add(simulationModelRoot);
     simulationRoot.add(simulationBodyPartsRoot);
     simulationRoot.add(simulationRatRoot);
+    simulationRoot.add(simulationMouseRoot);
     simulationRoot.add(simulationVolumeRoot);
     simulationRoot.add(atlasMeshRoot);
     simulationRoot.add(simulationSlices);
@@ -1343,6 +1350,12 @@ async function boot() {
     let simulationRatFollow = true;
     let simulationRatPrevRootPos = null;
     let simulationRatTrailCache = new Map();
+    let simulationMouseLoadSeq = 0;
+    let simulationMouseStrain = "agouti";
+    let simulationMouseSex = "female";
+    let simulationMouseCamPreset = "follow";
+    let simulationMousePrevRootPos = null;
+    let simulationMouseTrailCache = new Map();
     let simulationDisplayOverrides = {};
     let simulationFrameIndex = 0;
     let simulationPlaying = false;
@@ -1473,6 +1486,16 @@ async function boot() {
       simulationRatPrevRootPos = pos.clone();
     };
 
+    const frameMouseSimulationCamera = (mouseModel, presetOverride) => {
+      if (!mouseModel) return;
+      const preset = String(presetOverride || simulationMouseCamPreset || "follow").toLowerCase();
+      simulationMouseCamPreset = preset;
+      mouseModel.frameCamera(preset, camera, controls);
+      const isVentral = preset === "ventral";
+      scene.background = new THREE.Color(isVentral ? 0x10141c : 0xd8dfe8);
+      simulationMousePrevRootPos = mouseModel.root ? mouseModel.root.position.clone() : null;
+    };
+
     const rebuildFlybodyControls = () => {
       if (!flybodyControlsEl) return;
       flybodyControlsEl.innerHTML = "";
@@ -1585,6 +1608,137 @@ async function boot() {
             rebuildFlybodyControls();
           });
           flybodyControlsEl.appendChild(btn);
+        });
+
+        flybodyControlsEl.hidden = false;
+        positionFlybodyControls();
+        return;
+      }
+      if (adapter === "mouse_mujoco") {
+        const titleEl = document.createElement("div");
+        titleEl.className = "three-toolbar-subtitle";
+        titleEl.textContent = "Mouse Digital Twin";
+        titleEl.title = "Drag to move Mouse Digital Twin controls";
+        titleEl.addEventListener("pointerdown", (event) => {
+          if (!flybodyControlsEl) return;
+          const rect = flybodyControlsEl.getBoundingClientRect();
+          flybodyDragState = {
+            offsetX: event.clientX - rect.left,
+            offsetY: event.clientY - rect.top,
+          };
+          flybodyControlsEl.classList.add("dragging");
+          window.addEventListener("pointermove", onFlybodyDragMove);
+          window.addEventListener("pointerup", stopFlybodyDrag);
+          window.addEventListener("pointercancel", stopFlybodyDrag);
+        });
+        flybodyControlsEl.appendChild(titleEl);
+
+        const makeMouseBtn = (label, tip, active, attrs, onClick) => {
+          const btn = document.createElement("button");
+          btn.className = "tool-btn flybody-tool-btn";
+          btn.style.width = "auto";
+          btn.style.minWidth = "28px";
+          btn.style.padding = "0 7px";
+          btn.style.fontSize = "11px";
+          btn.textContent = label;
+          btn.title = tip;
+          Object.entries(attrs || {}).forEach(([k, v]) => btn.setAttribute(k, v));
+          if (active) btn.classList.add("active");
+          btn.addEventListener("click", onClick);
+          flybodyControlsEl.appendChild(btn);
+          return btn;
+        };
+
+        [
+          ["agouti", "Agouti", "Wild-type Agouti coat"],
+          ["c57bl6", "C57BL/6", "C57BL/6J Black coat"],
+          ["balbc", "BALB/c", "BALB/c Albino coat"],
+        ].forEach(([strainId, shortLabel, tip]) => {
+          makeMouseBtn(
+            shortLabel,
+            tip,
+            simulationMouseStrain === strainId,
+            { "data-mouse-strain": strainId },
+            () => {
+              simulationMouseStrain = strainId;
+              if (simulationMouseModel) {
+                simulationMouseModel.setStrain(strainId);
+                renderSimulationFrame(simulationFrameIndex);
+              }
+              rebuildFlybodyControls();
+            }
+          );
+        });
+
+        [
+          ["female", "♀", "Female external anatomy (10 mammary papillae, short AGD)"],
+          ["male", "♂", "Male external anatomy (scrotal bulges, long AGD)"],
+        ].forEach(([sexId, shortLabel, tip]) => {
+          makeMouseBtn(
+            shortLabel,
+            tip,
+            simulationMouseSex === sexId,
+            { "data-mouse-sex": sexId },
+            () => {
+              simulationMouseSex = sexId;
+              if (simulationMouseModel) {
+                simulationMouseModel.setSex(sexId);
+                renderSimulationFrame(simulationFrameIndex);
+              }
+              rebuildFlybodyControls();
+            }
+          );
+        });
+
+        [
+          ["follow", "Follow", "3/4 close tracking shot of the acting mouse"],
+          ["arena", "Arena", "Full 3D behavioral apparatus overview"],
+          ["top", "Top", "Overhead behavioral ethology camera"],
+          ["snout", "Snout", "Macro inspection: cobblestone rhinarium & mystacial vibrissae"],
+          ["ear", "Ear", "Macro inspection: branching auricular vasculature, tragus & antitragus"],
+          ["paws", "Paws", "Macro inspection: manus pollex flat nail, palmar pads & carpal vibrissae"],
+          ["tail", "Tail", "Macro inspection: annular scales & lateral caudal vein"],
+          ["ventral", "Ventral", "Upward glass-rig view for palmar/plantar pads & sexing anatomy"],
+        ].forEach(([camId, shortLabel, tip]) => {
+          makeMouseBtn(
+            shortLabel,
+            tip,
+            simulationMouseCamPreset === camId,
+            { "data-mouse-cam": camId },
+            () => {
+              simulationMouseCamPreset = camId;
+              if (simulationMouseModel) {
+                frameMouseSimulationCamera(simulationMouseModel, camId);
+                renderSimulationFrame(simulationFrameIndex);
+              }
+              rebuildFlybodyControls();
+            }
+          );
+        });
+
+        const baseDisplay = (simulationPayload && simulationPayload.display) || {};
+        const effectiveBool = (key, fallback) => {
+          if (Object.prototype.hasOwnProperty.call(simulationDisplayOverrides, key)) {
+            return Boolean(simulationDisplayOverrides[key]);
+          }
+          return baseDisplay[key] !== undefined ? Boolean(baseDisplay[key]) : fallback;
+        };
+        [
+          ["show_points", "KPs", "Toggle 14 anatomical 3D keypoints", false],
+          ["show_edges", "Skel", "Toggle quadruped skeleton overlay", false],
+          ["show_trails", "Trail", "Toggle nose & paw trajectory trails", true],
+        ].forEach(([key, shortLabel, tip, fallback]) => {
+          makeMouseBtn(
+            shortLabel,
+            tip,
+            effectiveBool(key, fallback),
+            { "data-mouse-toggle": key },
+            () => {
+              simulationDisplayOverrides[key] = !effectiveBool(key, fallback);
+              renderSimulationFrame(simulationFrameIndex);
+              rebuildFlybodyControls();
+            }
+          );
         });
 
         flybodyControlsEl.hidden = false;
@@ -2559,6 +2713,16 @@ async function boot() {
           if (activeDns.length) {
             lines.push(`Active DNs: ${activeDns.join(" ")}`);
           }
+        }
+      }
+      if (simulationMouseModel) {
+        const meshInfo = (simulationPayload && simulationPayload.mesh) || {};
+        lines.push(`Task: ${String(meshInfo.task || simulationMouseModel.task || "open_field").replace(/_/g, " ")}`);
+        lines.push(`Strain / Sex: ${simulationMouseStrain} · ${simulationMouseSex}`);
+        lines.push(`Camera: ${simulationMouseCamPreset}`);
+        const liveTelemetry = simulationMouseModel.getSummaryTelemetry();
+        if (liveTelemetry) {
+          lines.push(`Live: ${liveTelemetry}`);
         }
       }
       metaEl.textContent = lines.join("\n");
@@ -5267,6 +5431,99 @@ async function boot() {
             }
           });
         }
+      } else if (simulationMouseModel) {
+        simulationMouseModel.applyRolloutFrame(frame);
+        const curPos = simulationMouseModel.root.position;
+        if (simulationMouseCamPreset === "follow" && simulationMousePrevRootPos) {
+          const dx = curPos.x - simulationMousePrevRootPos.x;
+          const dy = curPos.y - simulationMousePrevRootPos.y;
+          const dz = curPos.z - simulationMousePrevRootPos.z;
+          if (Math.abs(dx) + Math.abs(dy) + Math.abs(dz) > 1e-6) {
+            camera.position.x += dx;
+            camera.position.y += dy;
+            camera.position.z += dz;
+            controls.target.x += dx;
+            controls.target.y += dy;
+            controls.target.z += dz;
+            controls.update();
+          }
+        } else if (["snout", "ear", "paws", "tail", "ventral"].includes(simulationMouseCamPreset)) {
+          simulationMouseModel.frameCamera(simulationMouseCamPreset, camera, controls);
+        }
+        simulationMousePrevRootPos = curPos.clone();
+
+        const mouseKps = simulationMouseModel.getWorldKeypoints();
+        Object.entries(mouseKps).forEach(([kpName, wp]) => {
+          pointMap.set(kpName, wp);
+        });
+        orderedPoints.forEach((pt, ptIdx) => {
+          if (!pt || typeof pt !== "object") return;
+          const x = Number(pt.x);
+          const y = Number(pt.y);
+          const z = Number(pt.z);
+          if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return;
+          const label = String(pt.label || `point_${ptIdx}`);
+          const posVec = new THREE.Vector3(x, y, z);
+          pointMap.set(label, posVec);
+          const color = new THREE.Color().setHSL((ptIdx * 0.13) % 1, 0.82, 0.54);
+          if (showPoints) {
+            const sphere = new THREE.Mesh(
+              new THREE.SphereGeometry(0.024, 12, 12),
+              new THREE.MeshStandardMaterial({
+                color,
+                emissive: color.clone().multiplyScalar(0.32),
+                roughness: 0.35,
+                metalness: 0.06,
+              })
+            );
+            sphere.position.copy(posVec);
+            simulationPoints.add(sphere);
+          }
+          if (showLabels) {
+            const labelSprite = createBehaviorLabelSprite(label, `#${color.getHexString()}`);
+            if (labelSprite) {
+              labelSprite.scale.set(0.55, 0.14, 1);
+              labelSprite.position.set(x, y + 0.055, z);
+              simulationLabels.add(labelSprite);
+            }
+          }
+        });
+
+        const trailSample = {};
+        ["nose", "left_forepaw", "right_forepaw", "left_hindpaw", "right_hindpaw", "tail_tip"].forEach((k) => {
+          const v = mouseKps[k] || pointMap.get(k);
+          if (v) trailSample[k] = v.clone();
+        });
+        simulationMouseTrailCache.set(safeIndex, trailSample);
+        if (showTrails) {
+          const trailStart = Math.max(0, safeIndex - 42);
+          const trailSpecs = [
+            ["nose", 0xf97316],
+            ["left_forepaw", 0x0284c7],
+            ["right_forepaw", 0x059669],
+            ["tail_tip", 0x7c3aed],
+          ];
+          trailSpecs.forEach(([kpName, hex]) => {
+            const pts = [];
+            for (let i = trailStart; i <= safeIndex; i += 1) {
+              const cached = simulationMouseTrailCache.get(i);
+              if (cached && cached[kpName]) {
+                pts.push(cached[kpName]);
+              }
+            }
+            if (pts.length > 1) {
+              const trail = new THREE.Line(
+                new THREE.BufferGeometry().setFromPoints(pts),
+                new THREE.LineBasicMaterial({
+                  color: hex,
+                  transparent: true,
+                  opacity: 0.56,
+                })
+              );
+              simulationTrails.add(trail);
+            }
+          });
+        }
       } else if (useGaussianSplat) {
         ensureVolumeLayerState(metadata);
         orderedPoints.forEach((pt, ptIdx) => {
@@ -5441,7 +5698,15 @@ async function boot() {
         entry.group.quaternion.set(qx, qy, qz, qw);
       });
       updateSimulationMeta(frame);
-      setStatus(`Viewing ${title}: frame ${safeIndex + 1} / ${frames.length}`);
+      if (simulationMouseModel) {
+        const liveTelemetry = simulationMouseModel.getSummaryTelemetry();
+        setStatus(
+          `Viewing ${title}: frame ${safeIndex + 1} / ${frames.length}`
+            + (liveTelemetry ? ` · ${liveTelemetry}` : "")
+        );
+      } else {
+        setStatus(`Viewing ${title}: frame ${safeIndex + 1} / ${frames.length}`);
+      }
     };
 
     const loadSimulationPayload = (payload) => {
@@ -5498,6 +5763,9 @@ async function boot() {
       const isRatSkinnedMesh = Boolean(
         (payload.mesh && payload.mesh.type === "rat_v2_skinned") || adapter === "rat_ncap"
       );
+      const isMouseTwinMesh = Boolean(
+        (payload.mesh && payload.mesh.type === "mouse_mujoco_twin") || adapter === "mouse_mujoco"
+      );
       const nextMeshKey = isRatSkinnedMesh
         ? JSON.stringify({
             type: "rat_v2_skinned",
@@ -5508,7 +5776,34 @@ async function boot() {
             ),
             world_scale: Number((payload.mesh && payload.mesh.world_scale) || 10.0),
           })
-        : JSON.stringify(payload.mesh || null);
+        : isMouseTwinMesh
+          ? JSON.stringify({
+              type: "mouse_mujoco_twin",
+              strain: String(
+                (payload.mesh && payload.mesh.strain)
+                  || ((metadata.run_metadata || {}).strain)
+                  || "agouti"
+              ),
+              partner_strain: String(
+                (payload.mesh && payload.mesh.partner_strain)
+                  || ((metadata.run_metadata || {}).partner_strain)
+                  || "balbc"
+              ),
+              sex: String(
+                (payload.mesh && payload.mesh.sex)
+                  || ((metadata.run_metadata || {}).sex)
+                  || "female"
+              ),
+              task: String(
+                (payload.mesh && payload.mesh.task)
+                  || ((metadata.run_metadata || {}).task)
+                  || "open_field"
+              ),
+              is_dyad: Boolean(payload.mesh && payload.mesh.is_dyad),
+              world_scale: Number((payload.mesh && payload.mesh.world_scale) || 10.0),
+              arena: (payload.mesh && payload.mesh.arena) || ((metadata.run_metadata || {}).arena) || null,
+            })
+          : JSON.stringify(payload.mesh || null);
       const nextEnvironmentKey = JSON.stringify({
         adapter,
         environment: payload.environment || null,
@@ -5528,10 +5823,18 @@ async function boot() {
         simulationRatModel = null;
         simulationRatPrevRootPos = null;
         simulationRatTrailCache = new Map();
+        simulationMouseLoadSeq += 1;
+        if (simulationMouseModel && typeof simulationMouseModel.dispose === "function") {
+          simulationMouseModel.dispose();
+        }
+        simulationMouseModel = null;
+        simulationMousePrevRootPos = null;
+        simulationMouseTrailCache = new Map();
         simulationDisplayOverrides = {};
         clearGroupAndDispose(simulationModelRoot);
         clearGroupAndDispose(simulationBodyPartsRoot);
         clearGroupAndDispose(simulationRatRoot);
+        clearGroupAndDispose(simulationMouseRoot);
         simulationBodyPartMap = new Map();
         simulationCategoryState = new Map();
         simulationMeshKey = nextMeshKey;
@@ -5552,7 +5855,7 @@ async function boot() {
         root.add(simulationRoot);
       }
       const floor = payload.environment && payload.environment.floor ? payload.environment.floor : null;
-      if (shouldReloadEnvironment && floor && floor.type === "plane") {
+      if (shouldReloadEnvironment && floor && floor.type === "plane" && !isMouseTwinMesh) {
         const floorSize = Array.isArray(floor.size) ? floor.size : [5, 5];
         const floorPos = Array.isArray(floor.position) ? floor.position : [0, 0, -0.132];
         const width = isRatSkinnedMesh ? Math.max(96, Number(floorSize[0] || 14) * 4) : Number(floorSize[0] || 5) * 2;
@@ -5602,6 +5905,17 @@ async function boot() {
             || "black_hooded"
         );
       }
+      if (isMouseTwinMesh && shouldReloadMesh) {
+        const meshCfg = (payload.mesh && typeof payload.mesh === "object") ? payload.mesh : {};
+        const runMeta = (metadata && metadata.run_metadata) || {};
+        simulationMouseStrain = String(meshCfg.strain || runMeta.strain || "agouti").toLowerCase();
+        simulationMouseSex = String(meshCfg.sex || runMeta.sex || "female").toLowerCase();
+        const taskName = String(meshCfg.task || runMeta.task || "open_field").toLowerCase();
+        const isDyadTask = Boolean(meshCfg.is_dyad) || taskName === "social_dyad";
+        simulationMouseCamPreset = (isDyadTask || taskName === "elevated_plus_maze" || taskName === "t_maze")
+          ? "arena"
+          : "follow";
+      }
       rebuildFlybodyControls();
       if (!shouldReloadMesh) {
         if (payload.mesh && payload.mesh.type === "flybody_parts") {
@@ -5612,6 +5926,55 @@ async function boot() {
             categoryPanelEl.hidden = true;
           }
         }
+      } else if (isMouseTwinMesh) {
+        const reqSeq = ++simulationMouseLoadSeq;
+        const meshCfg = (payload.mesh && typeof payload.mesh === "object") ? payload.mesh : {};
+        const runMeta = (metadata && metadata.run_metadata) || {};
+        const strainId = simulationMouseStrain;
+        const partnerStrainId = String(meshCfg.partner_strain || runMeta.partner_strain || "balbc");
+        const sexId = simulationMouseSex;
+        const taskName = String(meshCfg.task || runMeta.task || "open_field");
+        const arenaSpec = meshCfg.arena || runMeta.arena || { task: taskName };
+        const worldScale = Number(meshCfg.world_scale || 10.0);
+        const isDyad = Boolean(meshCfg.is_dyad) || taskName === "social_dyad";
+        document.body.removeAttribute("data-threejs-mouse-ready");
+        if (renderer && renderer.shadowMap) {
+          renderer.shadowMap.enabled = true;
+          renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+        }
+        if (renderer && "toneMapping" in renderer && THREE.ACESFilmicToneMapping !== undefined) {
+          renderer.toneMapping = THREE.ACESFilmicToneMapping;
+          renderer.toneMappingExposure = 1.06;
+        }
+        scene.background = new THREE.Color(0xd8dfe8);
+        import("./mouse_mujoco_viewer_bridge.js")
+          .then(({ createMouseMujocoDigitalTwin }) => createMouseMujocoDigitalTwin(THREE, {
+            strain: strainId,
+            partnerStrain: partnerStrainId,
+            sex: sexId,
+            task: taskName,
+            arena: arenaSpec,
+            worldScale,
+            isDyad,
+          }))
+          .then((mouseModel) => {
+            if (reqSeq !== simulationMouseLoadSeq) {
+              if (mouseModel && typeof mouseModel.dispose === "function") {
+                mouseModel.dispose();
+              }
+              return;
+            }
+            simulationMouseModel = mouseModel;
+            simulationMouseRoot.add(mouseModel.sceneGroup);
+            renderSimulationFrame(simulationFrameIndex);
+            frameMouseSimulationCamera(mouseModel, simulationMouseCamPreset);
+            rebuildFlybodyControls();
+            document.body.setAttribute("data-threejs-mouse-ready", "1");
+            setStatus(`Loaded ${title} (Live Mus musculus Digital Twin · ${taskName.replace(/_/g, " ")}).`);
+          })
+          .catch((err) => {
+            console.warn("Failed to load Mouse MuJoCo digital twin in simulation viewer:", err);
+          });
       } else if (isRatSkinnedMesh) {
         const reqSeq = ++simulationRatLoadSeq;
         const coatId = simulationRatCoat;
@@ -5798,7 +6161,9 @@ async function boot() {
       }
       if (simulationRatModel) {
         frameRatSimulationCamera(simulationRatModel);
-      } else if (!isRatSkinnedMesh) {
+      } else if (simulationMouseModel) {
+        frameMouseSimulationCamera(simulationMouseModel, simulationMouseCamPreset);
+      } else if (!isRatSkinnedMesh && !isMouseTwinMesh) {
         fitCameraToObject(simulationRoot);
       }
       setStatus(`Loaded ${title} (${(payload.adapter || "simulation").toUpperCase()}).`);
@@ -6750,6 +7115,13 @@ async function boot() {
         simulationRatModel = null;
       }
       clearGroupAndDispose(simulationRatRoot);
+      if (simulationMouseModel) {
+        if (typeof simulationMouseModel.dispose === "function") {
+          simulationMouseModel.dispose();
+        }
+        simulationMouseModel = null;
+      }
+      clearGroupAndDispose(simulationMouseRoot);
       clearGroupAndDispose(simulationVolumeRoot);
       clearGroupAndDispose(atlasMeshRoot);
       clearGroupAndDispose(poseKeypoints);

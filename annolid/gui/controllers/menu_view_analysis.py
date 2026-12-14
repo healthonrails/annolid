@@ -666,6 +666,13 @@ class MenuViewAnalysisMixin:
                 "Simulate mouse behavior in configurable arenas with adjustable subjects and cameras."
             ),
         )
+        w.threejs_example_mouse_mujoco_action = self._action_factory(
+            w.tr("MuJoCo Mouse 3D Behavior"),
+            lambda: w.open_threejs_example("mouse_mujoco_simulation_json"),
+            tip=w.tr(
+                "Watch a hyper-realistic Mus musculus digital twin act out a live MuJoCo behavioral assay inside the Three.js viewer"
+            ),
+        )
         w.threejs_example_fly_brain_mouse_action = self._action_factory(
             w.tr("Fly-Brain Mouse"),
             lambda: w.open_threejs_example("fly_brain_mouse_html"),
@@ -683,6 +690,7 @@ class MenuViewAnalysisMixin:
             w.threejs_examples_menu,
             [
                 (
+                    w.threejs_example_mouse_mujoco_action,
                     w.threejs_example_fly_brain_mouse_action,
                     w.threejs_example_flybody_action,
                     w.threejs_example_rat_ncap_action,

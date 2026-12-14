@@ -39,6 +39,7 @@ THREEJS_EXAMPLE_IDS = (
     "torus_knot_stl",
     "flybody_simulation_json",
     "rat_ncap_simulation_json",
+    "mouse_mujoco_simulation_json",
     "brain_viewer_html",
     "two_mice_html",
     "fly_brain_mouse_html",
@@ -160,6 +161,7 @@ def generate_threejs_example(example_id: str, out_dir: str | Path) -> Path:
         "torus_knot_stl": _build_torus_knot_stl,
         "flybody_simulation_json": _build_flybody_simulation_json,
         "rat_ncap_simulation_json": _build_rat_ncap_simulation_json,
+        "mouse_mujoco_simulation_json": _build_mouse_mujoco_simulation_json,
         "brain_viewer_html": _build_brain_viewer_html,
         "two_mice_html": _build_two_mice_html,
         "fly_brain_mouse_html": _build_fly_brain_mouse_html,
@@ -216,6 +218,209 @@ def _build_rat_ncap_simulation_json(out: Path) -> Path:
         seed=7,
     )
     path.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+    return path
+
+
+def _build_mouse_mujoco_simulation_json(out: Path) -> Path:
+    """Build a live 3D Mus musculus behavioral rollout payload for the Three.js viewer."""
+    from annolid.simulation.viewer import (
+        _attach_mouse_mujoco_viewer_assets,
+        build_simulation_view_payload,
+    )
+
+    path = out / "mouse_mujoco_simulation.json"
+    try:
+        import mujoco  # noqa: F401
+    except ImportError:
+        mujoco = None
+
+    if mujoco is not None:
+        from annolid.simulation.mouse_mujoco_tasks import (
+            MouseBehaviorTaskConfig,
+            export_task_annolid_ndjson,
+            run_mouse_behavior_task,
+        )
+
+        result = run_mouse_behavior_task(
+            MouseBehaviorTaskConfig(
+                task="novel_object",
+                strain="agouti",
+                duration_sec=5.0,
+                control_dt=0.04,
+                seed=7,
+            )
+        )
+        tmp_ndjson = out / ".mouse_mujoco_example_tmp.ndjson"
+        try:
+            export_task_annolid_ndjson(result, tmp_ndjson)
+            payload = build_simulation_view_payload(tmp_ndjson)
+            payload = _attach_mouse_mujoco_viewer_assets(payload)
+            payload["title"] = "MuJoCo Mouse 3D Behavior (Novel Object Recognition)"
+        finally:
+            tmp_ndjson.unlink(missing_ok=True)
+        atomic_write_text(
+            path,
+            json.dumps(payload, separators=(",", ":")),
+            encoding="utf-8",
+        )
+        return path
+
+    # Deterministic kinematics fallback when optional `mujoco` is not installed
+    labels = [
+        "nose",
+        "left_ear",
+        "right_ear",
+        "neck",
+        "spine_mid",
+        "left_hip",
+        "right_hip",
+        "tail_base",
+        "tail_mid",
+        "tail_tip",
+        "left_forepaw",
+        "right_forepaw",
+        "left_hindpaw",
+        "right_hindpaw",
+    ]
+    edges = [
+        ["nose", "neck"],
+        ["neck", "left_ear"],
+        ["neck", "right_ear"],
+        ["neck", "spine_mid"],
+        ["spine_mid", "left_hip"],
+        ["spine_mid", "right_hip"],
+        ["spine_mid", "tail_base"],
+        ["tail_base", "tail_mid"],
+        ["tail_mid", "tail_tip"],
+        ["neck", "left_forepaw"],
+        ["neck", "right_forepaw"],
+        ["left_hip", "left_hindpaw"],
+        ["right_hip", "right_hindpaw"],
+    ]
+
+    def _world_pt(
+        ox: float,
+        oy: float,
+        cos_y: float,
+        sin_y: float,
+        lx: float,
+        ly: float,
+        lz: float,
+    ) -> list[float]:
+        return [
+            round(ox + lx * cos_y - ly * sin_y, 5),
+            round(oy + lx * sin_y + ly * cos_y, 5),
+            round(lz, 5),
+        ]
+
+    frames: list[dict[str, object]] = []
+    n_frames = 120
+    for i in range(n_frames):
+        t_sec = round(i * 0.04, 4)
+        frac = i / max(1, n_frames - 1)
+        if frac < 0.35:
+            p = frac / 0.35
+            mx = 0.065 * p
+            my = -0.085 + 0.135 * p
+            yaw = math.atan2(0.135, 0.065)
+            behavior = "trot"
+            speed = 0.14
+        elif frac < 0.55:
+            mx, my, yaw = 0.065, 0.050, 0.48
+            behavior = "sniff"
+            speed = 0.015
+        elif frac < 0.72:
+            mx, my, yaw = 0.065, 0.050, 0.42
+            behavior = "rear"
+            speed = 0.005
+        elif frac < 0.86:
+            mx, my, yaw = 0.060, 0.045, 0.30
+            behavior = "groom"
+            speed = 0.0
+        else:
+            p = (frac - 0.86) / 0.14
+            mx = 0.060 - 0.11 * p
+            my = 0.045 + 0.01 * p
+            yaw = math.pi - 0.1
+            behavior = "walk"
+            speed = 0.10
+        cy, sy = math.cos(yaw), math.sin(yaw)
+
+        rear_lift = 0.036 if behavior == "rear" else 0.0
+        sway = 0.012 * math.sin(t_sec * 5.0)
+        kps = {
+            "nose": _world_pt(mx, my, cy, sy, 0.072, 0.0, 0.024 + rear_lift),
+            "left_ear": _world_pt(
+                mx, my, cy, sy, 0.044, 0.014, 0.036 + rear_lift * 0.85
+            ),
+            "right_ear": _world_pt(
+                mx, my, cy, sy, 0.044, -0.014, 0.036 + rear_lift * 0.85
+            ),
+            "neck": _world_pt(mx, my, cy, sy, 0.036, 0.0, 0.026 + rear_lift * 0.65),
+            "spine_mid": _world_pt(
+                mx, my, cy, sy, 0.008, 0.0, 0.026 + rear_lift * 0.35
+            ),
+            "left_hip": _world_pt(mx, my, cy, sy, -0.010, 0.014, 0.022),
+            "right_hip": _world_pt(mx, my, cy, sy, -0.010, -0.014, 0.022),
+            "tail_base": _world_pt(mx, my, cy, sy, -0.020, 0.0, 0.018),
+            "tail_mid": _world_pt(mx, my, cy, sy, -0.058, sway, 0.009),
+            "tail_tip": _world_pt(mx, my, cy, sy, -0.098, -sway * 1.4, 0.004),
+            "left_forepaw": _world_pt(
+                mx, my, cy, sy, 0.034, 0.013, 0.004 + rear_lift * 0.7
+            ),
+            "right_forepaw": _world_pt(
+                mx, my, cy, sy, 0.034, -0.013, 0.004 + rear_lift * 0.7
+            ),
+            "left_hindpaw": _world_pt(mx, my, cy, sy, -0.012, 0.016, 0.004),
+            "right_hindpaw": _world_pt(mx, my, cy, sy, -0.012, -0.016, 0.004),
+        }
+        frames.append(
+            {
+                "frame_index": i,
+                "timestamp_sec": t_sec,
+                "behavior": behavior,
+                "root_pos": [round(mx, 5), round(my, 5), 0.0242],
+                "root_euler": [0.0, 0.0, round(yaw, 5)],
+                "points": [
+                    {"label": lbl, "x": c[0], "y": c[1], "z": c[2]}
+                    for lbl, c in kps.items()
+                ],
+                "qpos": [round(mx, 5), round(my, 5), 0.0242],
+                "diagnostics": {"behavior": behavior, "speed_mps": speed},
+                "dry_run": True,
+            }
+        )
+    payload = _attach_mouse_mujoco_viewer_assets(
+        {
+            "kind": "annolid-simulation-v1",
+            "title": "MuJoCo Mouse 3D Behavior (Novel Object Recognition)",
+            "adapter": "mouse_mujoco",
+            "labels": labels,
+            "edges": edges,
+            "metadata": {
+                "run_metadata": {
+                    "task": "novel_object",
+                    "strain": "agouti",
+                    "sex": "female",
+                    "arena": {
+                        "task": "novel_object",
+                        "half": 0.22,
+                        "familiar_xy": [-0.090, 0.075],
+                        "novel_xy": [0.090, 0.075],
+                        "investigate_radius": 0.072,
+                    },
+                },
+                "mapping_metadata": {},
+                "coordinate_system": {"units": "meters", "up_axis": "Z"},
+            },
+            "frames": frames,
+        }
+    )
+    atomic_write_text(
+        path,
+        json.dumps(payload, separators=(",", ":")),
+        encoding="utf-8",
+    )
     return path
 
 

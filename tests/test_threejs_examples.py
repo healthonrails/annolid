@@ -500,3 +500,69 @@ def test_two_mice_live_bottom_camera_contract() -> None:
     assert doc_source.startswith("# Mouse Behavior Simulator")
     for label in ("`Bottom up`", "`Below black`", "`Below white`"):
         assert label in doc_source
+
+
+def test_mouse_macro_anatomy_and_mujoco_threejs_bridge_contract(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    assets = repo_root / "annolid/gui/assets/threejs"
+    model_source = (assets / "two_mice_model.js").read_text(encoding="utf-8")
+    scene_source = (assets / "two_mice_scene.js").read_text(encoding="utf-8")
+    bridge_source = (assets / "mouse_mujoco_viewer_bridge.js").read_text(
+        encoding="utf-8"
+    )
+    viewer_source = (assets / "annolid_threejs_viewer.js").read_text(encoding="utf-8")
+
+    # Macro external anatomy features added to two_mice_model.js & two_mice_scene.js
+    for token in (
+        "forepaw-pollex-nail",
+        "forepaw-carpal-vibrissae",
+        "auricular-antitragus-fold",
+        "function createVentralAnatomy(",
+        "female-mammary-and-vulva",
+        "male-scrotal-bulge-",
+        "Lateral Caudal Veins",
+    ):
+        assert token in model_source
+
+    for token in (
+        "'Macro Snout'",
+        "'Macro Ear'",
+        "'Macro Paws'",
+        "'Macro Tail'",
+        "External Sex",
+        "annolidBodyPart",
+    ):
+        assert token in scene_source
+
+    # Live MuJoCo digital twin bridge & main Three.js viewer integration
+    for token in (
+        "export class MouseMujocoDigitalTwinScene",
+        "export function createMouseMujocoDigitalTwin(",
+        "export function buildMouseTaskArena(",
+        "elevated_plus_maze",
+        "novel_object",
+        "social_dyad",
+    ):
+        assert token in bridge_source
+
+    for token in (
+        'import("./mouse_mujoco_viewer_bridge.js")',
+        'adapter === "mouse_mujoco"',
+        'payload.mesh.type === "mouse_mujoco_twin"',
+        "data-threejs-mouse-ready",
+    ):
+        assert token in viewer_source
+
+    # Server whitelist includes bridge JS
+    from annolid.gui.widgets.threejs_viewer_server import _THREEJS_ALLOWED_ASSETS
+
+    assert "mouse_mujoco_viewer_bridge.js" in _THREEJS_ALLOWED_ASSETS
+
+    # Example generator produces valid live digital-twin payload
+    ex_path = generate_threejs_example("mouse_mujoco_simulation_json", tmp_path)
+    payload = json.loads(ex_path.read_text(encoding="utf-8"))
+    assert payload["kind"] == "annolid-simulation-v1"
+    assert payload["adapter"] == "mouse_mujoco"
+    assert payload["mesh"]["type"] == "mouse_mujoco_twin"
+    assert payload["mesh"]["task"] == "novel_object"
+    assert len(payload["frames"]) >= 50
