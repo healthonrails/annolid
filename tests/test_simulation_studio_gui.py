@@ -458,3 +458,41 @@ def test_simulation_studio_pose_replay_and_controller_wiring(
     finally:
         studio1.close()
         win.close()
+
+
+def test_bundled_mouse_mujoco_assets_are_discovered_automatically(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    from annolid.services.simulation_studio import (
+        discover_default_blender_asset_dir,
+        inspect_blender_asset_dir,
+    )
+    from annolid.simulation import default_bundled_mouse_mujoco_asset_dir
+
+    bundled = default_bundled_mouse_mujoco_asset_dir()
+    assert bundled is not None and bundled.is_dir()
+    info = inspect_blender_asset_dir(bundled)
+    assert info["ready"] is True
+    assert info["has_skin"] is True
+    assert set(info["fur_textures"]) == {"agouti", "c57bl6", "balbc"}
+    assert {
+        "ear_L",
+        "ear_R",
+        "eye_L",
+        "eye_R",
+        "forepaw_L",
+        "forepaw_R",
+        "hindpaw_L",
+        "hindpaw_R",
+        "rhinarium",
+    }.issubset(set(info["organ_meshes"]))
+
+    # Even with an empty cwd/HOME and no repo output/ folder, discovery falls back to bundled assets.
+    monkeypatch.setattr(
+        "annolid.services.simulation_studio.default_repo_root",
+        lambda: tmp_path / "no_repo_checkout",
+    )
+    discovered = discover_default_blender_asset_dir()
+    assert discovered == bundled.resolve()

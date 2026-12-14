@@ -147,6 +147,7 @@ OPTIONAL_MODEL_STACK_EXCLUDES = [
     "iopath",
     "lap",
     "mediapipe",
+    "mujoco",
     "sam2",
     "sam3",
     "segment_anything",
@@ -419,6 +420,9 @@ a = Analysis(
         ("annolid/icons/*", "annolid/icons"),
         ("annolid/gui/icons/*", "annolid/gui/icons"),
         ("annolid/gui/assets/*", "annolid/gui/assets"),
+        *_collect_tree_datas(
+            ROOT, "annolid/simulation/assets", {".npz", ".obj", ".png"}
+        ),
         *copy_metadata("annolid"),
     ],
     # The launcher and stable namespace packages defer imports with importlib.

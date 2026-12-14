@@ -24,6 +24,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from annolid.simulation.mouse_mujoco import (
     MOUSE_STRAIN_PALETTES,
     SUPPORTED_MOUSE_STRAINS,
+    default_bundled_mouse_mujoco_asset_dir,
     discover_blender_mujoco_meshes,
     normalize_mouse_strain,
 )
@@ -204,6 +205,9 @@ def discover_default_blender_asset_dir(
             Path.home() / ".annolid" / "mujoco_mouse_assets",
         ]
     )
+    bundled = default_bundled_mouse_mujoco_asset_dir()
+    if bundled is not None:
+        candidates.append(bundled)
     for cand in candidates:
         try:
             resolved = cand.expanduser().resolve()
@@ -510,11 +514,13 @@ def run_mouse_mujoco_studio_batch(
         else default_mouse_sim_output_dir().resolve()
     )
     out_dir.mkdir(parents=True, exist_ok=True)
-    mesh_dir = (
-        str(Path(request.mesh_dir).expanduser().resolve())
-        if str(request.mesh_dir or "").strip()
-        else None
-    )
+    if request.mesh_dir is None:
+        discovered = discover_default_blender_asset_dir()
+        mesh_dir = str(discovered) if discovered is not None else None
+    elif str(request.mesh_dir).strip():
+        mesh_dir = str(Path(request.mesh_dir).expanduser().resolve())
+    else:
+        mesh_dir = None
 
     total_tasks = len(tasks)
     summaries: List[MouseSimulationRunSummary] = []

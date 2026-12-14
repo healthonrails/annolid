@@ -71,6 +71,7 @@ from annolid.simulation.mouse_mujoco import (
     MouseMotorCommand,
     MouseSpinalCPGController,
     build_mouse_mjcf,
+    default_bundled_mouse_mujoco_asset_dir,
     discover_blender_mujoco_meshes,
     normalize_mouse_strain,
 )
@@ -180,6 +181,7 @@ __all__ = [
     "MouseSpinalCPGController",
     "MouseTaskResult",
     "build_mouse_mjcf",
+    "default_bundled_mouse_mujoco_asset_dir",
     "build_task_scene_spec",
     "discover_blender_mujoco_meshes",
     "export_ethogram_boris_csv",

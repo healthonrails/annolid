@@ -88,6 +88,7 @@ def test_list_capabilities_exposes_professional_install_tiers() -> None:
         "bot",
         "onnx",
         "scientific",
+        "simulation",
         "webengine",
         "pdf",
         "model_downloads",

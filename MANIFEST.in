@@ -15,6 +15,7 @@ recursive-include annolid *.yaml *.yml *.json *.txt *.txt.gz *.md *.qrc *.html *
 recursive-include annolid *.js
 recursive-include annolid *.png *.jpg *.jpeg *.gif *.svg *.ico *.icns
 include annolid/gui/assets/threejs/*.glb
+recursive-include annolid/simulation/assets *.npz *.obj *.png
 include annolid/annotation/labels_interaction
 
 # Exclude editor settings, local env files, and build artifacts (even if present locally).

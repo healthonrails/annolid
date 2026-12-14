@@ -83,6 +83,7 @@ BUNDLE_FORBIDDEN_RUNTIME_NAMES = {
     "hydra",
     "librosa",
     "matplotlib",
+    "mujoco",
     "numba",
     "omegaconf",
     "onnxruntime",

@@ -62,6 +62,12 @@ webengine = [
     "PySide6-Addons>=6.7.0",
 ]
 
+simulation = [
+    # MuJoCo 3D physics & biomechanics for Mouse Digital Twins, Rat NCAP, and FlyBody.
+    'mujoco>=3.0.0; python_version < "3.15"',
+    "scipy>=1.5.2",
+]
+
 onnx = [
     # CPU ONNX Runtime for SAM / TapNext / VideoMT ONNX inference.
     "onnxruntime>=1.23.2",
@@ -297,6 +303,7 @@ memory = [
 
 all = [
     "PySide6-Addons>=6.7.0",
+    'mujoco>=3.0.0; python_version < "3.15"',
     "scipy>=1.5.2",
     "scikit-learn>=1.7.2",
     'scikit-image>=0.20.0; python_version < "3.15"',
@@ -428,6 +435,8 @@ annolid = [
     "core/agent/workspace/**/*.sh",
     "detector/configs/*.json",
     "gui/assets/threejs/*.glb",
+    "simulation/assets/**/*.npz",
+    "simulation/assets/**/*.obj",
     "tracker/cowtracker/cowtracker/thirdparty/vggt/VENDORED_MANIFEST.json",
 ]
 

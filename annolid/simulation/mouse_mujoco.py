@@ -204,8 +204,19 @@ def require_mujoco() -> Any:
     except ImportError as exc:  # pragma: no cover - environment-dependent
         raise RuntimeError(
             "MuJoCo is required for mouse physics simulation. "
-            "Install it with: pip install mujoco"
+            'Install it with: pip install "annolid[simulation]" (or pip install mujoco)'
         ) from exc
+
+
+def default_bundled_mouse_mujoco_asset_dir() -> Path | None:
+    """Return the package-bundled Blender MuJoCo mouse visual asset directory if present."""
+    bundled = Path(__file__).resolve().parent / "assets" / "mouse_mujoco"
+    if bundled.is_dir() and (
+        (bundled / "mouse_body_skin.npz").is_file()
+        or bool(discover_blender_mujoco_meshes(bundled))
+    ):
+        return bundled
+    return None
 
 
 @dataclass(frozen=True)

@@ -203,6 +203,26 @@ CAPABILITIES: dict[str, RuntimeCapability] = {
         docs_url=INSTALL_DOCS_URL,
         description="Qt WebEngine add-ons for embedded PDF.js, Three.js 3D, and web dashboards.",
     ),
+    "simulation": RuntimeCapability(
+        name="simulation",
+        title="3D Digital Twin Physics (MuJoCo)",
+        category="3d",
+        approx_download_mb=35,
+        dependencies=(
+            RuntimeDependency(
+                "mujoco",
+                "mujoco>=3.0.0",
+                max_python_exclusive=(3, 15),
+            ),
+            RuntimeDependency("scipy", "scipy>=1.5.2"),
+        ),
+        package_specs=("annolid[simulation]",),
+        docs_url=INSTALL_DOCS_URL,
+        description=(
+            "MuJoCo rigid-body & deformable-skin physics runtime for "
+            "Mouse Digital Twins, Rat NCAP, and FlyBody behavioral assays."
+        ),
+    ),
     "ml": RuntimeCapability(
         name="ml",
         title="Core ML & Vision Backbones",
