@@ -1,0 +1,128 @@
+{
+  "schema_version": 1,
+  "paper_slug": "pixels_to_circuits",
+  "review_rounds": [
+    {
+      "round_id": "round_1_baseline",
+      "date": "2026-12-14",
+      "git_rev": "47397cd4",
+      "expert_count": 8,
+      "scores": {
+        "expert1_neuroethology": 3.5,
+        "expert2_cvpr_3d": 4.0,
+        "expert3_biomechanics_mujoco": 3.0,
+        "expert4_math_signal": 4.5,
+        "expert5_connectomics_systems": 4.5,
+        "expert6_biostatistics": 4.5,
+        "expert7_visual_latex": 4.0,
+        "expert8_eic_citations": 4.5
+      },
+      "panel_mean": 4.06,
+      "p0_open": 21,
+      "p1_open": 25,
+      "p2_open": 20,
+      "decision": "Reject / Major Revision",
+      "notes": "Initial 8-expert adversarial Round 1 audit."
+    },
+    {
+      "round_id": "round_2_revision",
+      "date": "2026-12-14",
+      "git_rev": "47397cd4",
+      "expert_count": 8,
+      "scores": {
+        "expert1_neuroethology": 6.2,
+        "expert2_cvpr_3d": 6.0,
+        "expert3_biomechanics_mujoco": 5.5,
+        "expert4_math_signal": 6.5,
+        "expert5_connectomics_systems": 7.2,
+        "expert6_biostatistics": 6.5,
+        "expert7_visual_latex": 7.4,
+        "expert8_eic_citations": 8.5
+      },
+      "panel_mean": 6.72,
+      "p0_open": 10,
+      "p1_open": 18,
+      "p2_open": 15,
+      "decision": "Major Revision",
+      "notes": "Round 2 8-expert adversarial re-review: huge gains (+2.66 mean); remaining surgical P0/P1 fixes in Exp 1F depth GT, Exp 1D hash seed, zero-phase 1-Euro, Exp 2 KKT/torque, Prop 2 kf/ke swap, 2-link qpos, Exp 4D MB readout/order, Exp 4A 6-DN independence, MDN->Pair1, zhang2025mimicmjx authors, and Fig legend/label polish."
+    },
+    {
+      "round_id": "round_3_revision",
+      "date": "2026-12-14",
+      "git_rev": "47397cd4",
+      "expert_count": 8,
+      "scores": {
+        "expert1_neuroethology": 8.1,
+        "expert2_cvpr_3d": 8.5,
+        "expert3_biomechanics_mujoco": 8.8,
+        "expert4_math_signal": 8.6,
+        "expert5_connectomics_systems": 8.6,
+        "expert6_biostatistics": 7.8,
+        "expert7_visual_latex": 8.2,
+        "expert8_eic_citations": 9.4
+      },
+      "panel_mean": 8.5,
+      "p0_open": 1,
+      "p1_open": 11,
+      "p2_open": 12,
+      "decision": "Minor Revision (1 P0 remaining)",
+      "notes": "Round 3 8-expert sign-off review (mean 8.50/10): only 1 P0 remained (Exp 3E deterministic rg_noise_std=0.0 across 5 seeds), plus minor code/figure/text polish (elevated-floor IK Z, V0 floor 0.05 m/s, >=110 deg tripod gate, float32 state preservation, FeCO alias ablation, confidence_power PBD consistency, clear_eligibility, 4 figure legend/label polishes, flafter + Table 5 width, column-indexed verifier)."
+    },
+    {
+      "round_id": "round_4_camera_ready",
+      "date": "2026-12-14",
+      "git_rev": "47397cd4",
+      "expert_count": 8,
+      "scores": {
+        "expert1_neuroethology": 9.2,
+        "expert2_cvpr_3d": 9.3,
+        "expert3_biomechanics_mujoco": 9.4,
+        "expert4_math_signal": 9.4,
+        "expert5_connectomics_systems": 9.3,
+        "expert6_biostatistics": 9.6,
+        "expert7_visual_latex": 9.4,
+        "expert8_eic_citations": 9.8
+      },
+      "panel_mean": 9.43,
+      "p0_open": 0,
+      "p1_open": 0,
+      "p2_open": 12,
+      "decision": "Strong Recommend to Publish (Unanimous Camera-Ready Sign-Off)",
+      "notes": "Round 4 8-expert unanimous camera-ready sign-off (mean 9.43/10, range 9.2-9.8, 0 P0, 0 P1): all Round 3 code, Exp 3E stochasticity, Exp 4D subthreshold silencing + cluster SD, Exp 4E fresh-vector full-scan, figure zero-overlap, flafter + Table 5 margin, column-indexed verifier, and governance items independently verified."
+    }
+  ],
+  "snapshots": [
+    {
+      "label": "camera-ready-v1",
+      "timestamp_utc": "2026-12-14T07:32:11Z",
+      "git_rev": "47397cd4",
+      "title": "From Poses to Circuits: Structural Priors for Bidirectional 3D Biomechanics and Causal Neural Control",
+      "gates": {
+        "audit_primary": true,
+        "audit_citations": true,
+        "audit_prose_math": true,
+        "audit_title_style": true,
+        "audit_arxiv": true,
+        "style_arxiv": true,
+        "edition_sync": true,
+        "audit_figures": true
+      },
+      "metrics": {
+        "abstract_words": 196,
+        "bib_cited": 46,
+        "bib_defined": 46,
+        "citation_errors": 0,
+        "citation_warnings": 0,
+        "prose_errors": 0,
+        "prose_warnings": 0,
+        "style_errors": 0,
+        "unescaped_percents": 0,
+        "tabular_mismatches": 0,
+        "leak_hits": 0,
+        "non_ascii_files": 0,
+        "figure_pdfs": 5,
+        "figure_errors": 0
+      }
+    }
+  ]
+}

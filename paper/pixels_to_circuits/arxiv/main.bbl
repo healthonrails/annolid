@@ -1,0 +1,397 @@
+\begin{thebibliography}{46}
+\providecommand{\natexlab}[1]{#1}
+\providecommand{\url}[1]{\texttt{#1}}
+\expandafter\ifx\csname urlstyle\endcsname\relax
+  \providecommand{\doi}[1]{doi: #1}\else
+  \providecommand{\doi}{doi: \begingroup \urlstyle{rm}\Url}\fi
+
+\bibitem[Krakauer et~al.(2017)Krakauer, Ghazanfar, G{\'o}mez-Mar{\'i}n,
+  MacIver, and Poeppel]{krakauer2017neuroscience}
+John~W. Krakauer, Asif~A. Ghazanfar, Alex G{\'o}mez-Mar{\'i}n, Malcolm~A.
+  MacIver, and David Poeppel.
+\newblock Neuroscience needs behavior: Correcting a reductionist bias.
+\newblock \emph{Neuron}, 93\penalty0 (3):\penalty0 480--490, 2017.
+\newblock \doi{10.1016/j.neuron.2016.12.041}.
+
+\bibitem[Datta et~al.(2019)Datta, Anderson, Branson, Perona, and
+  Leifer]{datta2019computational}
+Sandeep~Robert Datta, David~J. Anderson, Kristin Branson, Pietro Perona, and
+  Andrew Leifer.
+\newblock Computational neuroethology: A call to action.
+\newblock \emph{Neuron}, 104\penalty0 (1):\penalty0 11--24, 2019.
+\newblock \doi{10.1016/j.neuron.2019.09.038}.
+
+\bibitem[Mathis et~al.(2018)Mathis, Mamidanna, Cury, Abe, Murthy, Mathis, and
+  Bethge]{mathis2018deeplabcut}
+Alexander Mathis, Pranav Mamidanna, Kevin~M. Cury, Taiga Abe, Venkatesh~N.
+  Murthy, Mackenzie~Weygandt Mathis, and Matthias Bethge.
+\newblock {DeepLabCut}: markerless pose estimation of user-defined body parts
+  with deep learning.
+\newblock \emph{Nature Neuroscience}, 21\penalty0 (9):\penalty0 1281--1289,
+  2018.
+\newblock \doi{10.1038/s41593-018-0209-y}.
+
+\bibitem[Pereira et~al.(2022)Pereira, Tabris, Matsliah, Turner, Li,
+  Ravindranath, Papadoyannis, Normand, Deutsch, Wang, McKenzie-Smith, Mitelut,
+  Castro, D'Uva, Kislin, Sanes, Kocher, Wang, Falkner, Shaevitz, and
+  Murthy]{pereira2022sleap}
+Talmo~D. Pereira, Nathaniel Tabris, Arie Matsliah, David~M. Turner, Junyu Li,
+  Shruthi Ravindranath, Eleni~S. Papadoyannis, Edna Normand, David~S. Deutsch,
+  Z.~Yan Wang, Grace~C. McKenzie-Smith, Catalin~C. Mitelut, Marielisa~Diez
+  Castro, John D'Uva, Mikhail Kislin, Dan~H. Sanes, Sarah~D. Kocher, Samuel
+  S.-H. Wang, Annegret~L. Falkner, Joshua~W. Shaevitz, and Mala Murthy.
+\newblock {SLEAP}: A deep learning system for multi-animal pose tracking.
+\newblock \emph{Nature Methods}, 19\penalty0 (4):\penalty0 486--495, 2022.
+\newblock \doi{10.1038/s41592-022-01426-1}.
+
+\bibitem[Karashchuk et~al.(2021)Karashchuk, Rupp, Dickinson, Walling-Bell,
+  Sanders, Azim, Brunton, and Tuthill]{karashchuk2021anipose}
+Pierre Karashchuk, Katie~L. Rupp, Evyn~S. Dickinson, Sarah Walling-Bell,
+  Elischa Sanders, Eiman Azim, Bingni~W. Brunton, and John~C. Tuthill.
+\newblock Anipose: A toolkit for robust markerless {3D} pose estimation.
+\newblock \emph{Cell Reports}, 36\penalty0 (13):\penalty0 109730, 2021.
+\newblock \doi{10.1016/j.celrep.2021.109730}.
+
+\bibitem[Dunn et~al.(2021)Dunn, Marshall, Severson, Aldarondo, Hildebrand,
+  Chettih, Wang, Gellis, Carlson, Aronov, Freiwald, Wang, and
+  {\"O}lveczky]{dunn2021dannce}
+Timothy~W. Dunn, Jesse~D. Marshall, Kyle~S. Severson, Diego~E. Aldarondo, David
+  G.~C. Hildebrand, Selmaan~N. Chettih, William~L. Wang, Amanda~J. Gellis,
+  David~E. Carlson, Dmitriy Aronov, Winrich~A. Freiwald, Fan Wang, and Bence~P.
+  {\"O}lveczky.
+\newblock Geometric deep learning enables {3D} kinematic profiling across
+  species and environments.
+\newblock \emph{Nature Methods}, 18\penalty0 (5):\penalty0 564--573, 2021.
+\newblock \doi{10.1038/s41592-021-01106-6}.
+
+\bibitem[Yang and Cleland(2024)]{yang2024annolid}
+Chen Yang and Thomas~A. Cleland.
+\newblock {Annolid}: Annotate, segment, and track anything you need.
+\newblock \emph{arXiv preprint arXiv:2403.18690}, 2024.
+
+\bibitem[Weinreb et~al.(2024)Weinreb, Pearl, Lin, Osman, Zhang, Annapragada,
+  Conlin, Hoffmann, Makowska, Gillis, Jay, Ye, Mathis, Mathis, Pereira,
+  Linderman, and Datta]{weinreb2024keypointmoseq}
+Caleb Weinreb, Jonah~E. Pearl, Sherry Lin, Mohammed Abdal~Monium Osman, Libby
+  Zhang, Sidharth Annapragada, Eli Conlin, Red Hoffmann, Sofia Makowska,
+  Winthrop~F. Gillis, Maya Jay, Shaokai Ye, Alexander Mathis,
+  Mackenzie~Weygandt Mathis, Talmo Pereira, Scott~W. Linderman, and
+  Sandeep~Robert Datta.
+\newblock {Keypoint-MoSeq}: Parsing behavior by linking point tracking to pose
+  dynamics.
+\newblock \emph{Nature Methods}, 21\penalty0 (7):\penalty0 1329--1339, 2024.
+\newblock \doi{10.1038/s41592-024-02318-2}.
+
+\bibitem[Schneider et~al.(2023)Schneider, Lee, and Mathis]{schneider2023cebra}
+Steffen Schneider, Jin~Hwa Lee, and Mackenzie~Weygandt Mathis.
+\newblock Learnable latent embeddings for joint behavioural and neural
+  analysis.
+\newblock \emph{Nature}, 617\penalty0 (7960):\penalty0 360--368, 2023.
+\newblock \doi{10.1038/s41586-023-06031-6}.
+
+\bibitem[Aldarondo et~al.(2024)Aldarondo, Merel, Marshall, Hasenclever,
+  Klibaite, Gellis, Tassa, Wayne, Botvinick, and
+  {\"O}lveczky]{aldarondo2024virtualrodent}
+Diego Aldarondo, Josh Merel, Jesse~D. Marshall, Leonard Hasenclever, Ugne
+  Klibaite, Amanda Gellis, Yuval Tassa, Greg Wayne, Matthew Botvinick, and
+  Bence~P. {\"O}lveczky.
+\newblock A virtual rodent predicts the structure of neural activity across
+  behaviours.
+\newblock \emph{Nature}, 632\penalty0 (8025):\penalty0 594--602, 2024.
+\newblock \doi{10.1038/s41586-024-07633-4}.
+
+\bibitem[Bhattasali et~al.(2022)Bhattasali, Zador, and
+  Engel]{bhattasali2022ncap}
+Nikhil~X. Bhattasali, Anthony~M. Zador, and Tatiana~A. Engel.
+\newblock Neural circuit architectural priors for embodied control.
+\newblock In \emph{Advances in Neural Information Processing Systems
+  (NeurIPS)}, volume~35, pages 12744--12759, 2022.
+
+\bibitem[Bhattasali et~al.(2026)Bhattasali, Cui, Pinto, and
+  Lindsay]{bhattasali2026ratncap}
+Nikhil~X. Bhattasali, Jaron Cui, Lerrel Pinto, and Grace~W. Lindsay.
+\newblock Neural circuit architectural priors for rat locomotion.
+\newblock In \emph{Advances in Neural Information Processing Systems
+  (NeurIPS)}, 2026.
+\newblock arXiv:2611.23364.
+
+\bibitem[Zhang et~al.(2025)Zhang, Yang, Sirbu, Abe, W{\"a}rnberg, Leonardis,
+  Aldarondo, Lee, Prasad, Foat, Bian, Park, Bhatt, Patel, Saunders, Barbano,
+  Nagamori, Thanawalla, Huang, Plum, Beck, Flavell, Labonte, Richards, Brunton,
+  Azim, {\"O}lveczky, and Pereira]{zhang2025mimicmjx}
+Charles~Y. Zhang, Yuanjia Yang, Aidan Sirbu, Elliott T.~T. Abe, Emil
+  W{\"a}rnberg, Eric~J. Leonardis, Diego~E. Aldarondo, Adam Lee, Aaditya
+  Prasad, Jason Foat, Kaiwen Bian, Joshua Park, Rusham Bhatt, Vyom~N. Patel,
+  Hutton Saunders, Austin~O. Barbano, Akira Nagamori, Ayesha~R. Thanawalla,
+  Kee~Wui Huang, Fabian Plum, Hendrik~K. Beck, Steven~W. Flavell, David
+  Labonte, Blake~A. Richards, Bingni~W. Brunton, Eiman Azim, Bence~P.
+  {\"O}lveczky, and Talmo~D. Pereira.
+\newblock {MIMIC-MJX}: Neuromechanical emulation of animal behavior.
+\newblock \emph{arXiv preprint arXiv:2511.20532}, 2025.
+
+\bibitem[Wang-Chen et~al.(2024)Wang-Chen, Stimpfling, Lam, {\"O}zdil, Genoud,
+  Hurtak, and Ramdya]{wangchen2024neuromechfly2}
+Sibo Wang-Chen, Victor~Alfred Stimpfling, Thomas Ka~Chung Lam, Pembe~Gizem
+  {\"O}zdil, Louise Genoud, Femke Hurtak, and Pavan Ramdya.
+\newblock {NeuroMechFly} v2: Simulating embodied sensorimotor control in adult
+  \emph{Drosophila}.
+\newblock \emph{Nature Methods}, 21\penalty0 (12):\penalty0 2353--2362, 2024.
+\newblock \doi{10.1038/s41592-024-02497-y}.
+
+\bibitem[Vaxenburg et~al.(2025)Vaxenburg, Siwanowicz, Merel, Robie, Morrow,
+  Novati, Stefanidi, Both, Card, Reiser, Botvinick, Branson, Tassa, and
+  Turaga]{vaxenburg2025flybody}
+Roman Vaxenburg, Igor Siwanowicz, Josh Merel, Alice~A. Robie, Carmen Morrow,
+  Guido Novati, Zinovia Stefanidi, Gert-Jan Both, Gwyneth~M. Card, Michael~B.
+  Reiser, Matthew~M. Botvinick, Kristin~M. Branson, Yuval Tassa, and
+  Srinivas~C. Turaga.
+\newblock Whole-body physics simulation of fruit fly locomotion.
+\newblock \emph{Nature}, 643\penalty0 (8074):\penalty0 1312--1320, 2025.
+\newblock \doi{10.1038/s41586-025-09029-4}.
+
+\bibitem[Dorkenwald et~al.(2024)Dorkenwald, Matsliah, Sterling, Schlegel, Yu,
+  McKellar, et~al.]{dorkenwald2024flywire}
+Sven Dorkenwald, Arie Matsliah, Amy~R. Sterling, Philipp Schlegel, Szi-Chieh
+  Yu, Claire~E. McKellar, et~al.
+\newblock Neuronal wiring diagram of an adult brain.
+\newblock \emph{Nature}, 634\penalty0 (8032):\penalty0 124--138, 2024.
+\newblock \doi{10.1038/s41586-024-07558-y}.
+
+\bibitem[Takemura et~al.(2024)Takemura, Hayworth, Huang, Januszewski, Lu,
+  Marin, Preibisch, Xu, Bogovic, Champion, Cheong, et~al.]{takemura2024manc}
+Shin-ya Takemura, Kenneth~J. Hayworth, Gary~B. Huang, Micha{\l} Januszewski,
+  Zhiyuan Lu, Elizabeth~C. Marin, Stephan Preibisch, C.~Shan Xu, John Bogovic,
+  Andrew~S. Champion, Han S.~J. Cheong, et~al.
+\newblock A connectome of the male \emph{Drosophila} ventral nerve cord.
+\newblock \emph{eLife}, 13:\penalty0 RP97769, 2024.
+\newblock \doi{10.7554/eLife.97769}.
+
+\bibitem[Shiu et~al.(2024)Shiu, Sterne, Spiller, Franconville, Sandoval, Zhou,
+  Simha, Kang, Yu, Kim, Dorkenwald, Matsliah, Schlegel, Yu, McKellar, Sterling,
+  Costa, Eichler, Bates, Eckstein, Funke, Jefferis, Murthy, Bidaye, Hampel,
+  Seeds, and Scott]{shiu2024drosophilalif}
+Philip~K. Shiu, Gabriella~R. Sterne, Nico Spiller, Romain Franconville, Andrea
+  Sandoval, Joie Zhou, Neha Simha, Chan~Hyuk Kang, Seongbong Yu, Jinseop~S.
+  Kim, Sven Dorkenwald, Arie Matsliah, Philipp Schlegel, Szi-Chieh Yu,
+  Claire~E. McKellar, Amy Sterling, Marta Costa, Katharina Eichler,
+  Alexander~Shakeel Bates, Nils Eckstein, Jan Funke, Gregory S. X.~E. Jefferis,
+  Mala Murthy, Salil~S. Bidaye, Stefanie Hampel, Andrew~M. Seeds, and Kristin
+  Scott.
+\newblock A \emph{Drosophila} computational brain model reveals sensorimotor
+  processing.
+\newblock \emph{Nature}, 634\penalty0 (8032):\penalty0 210--219, 2024.
+\newblock \doi{10.1038/s41586-024-07763-9}.
+
+\bibitem[Berg et~al.(2026)Berg, Beckett, Costa, Schlegel, Januszewski, Marin,
+  Nern, Preibisch, Qiu, Takemura, et~al.]{berg2026malecns}
+Stuart Berg, Isabella~R. Beckett, Marta Costa, Philipp Schlegel, Micha{\l}
+  Januszewski, Elizabeth~C. Marin, Aljoscha Nern, Stephan Preibisch, Wei Qiu,
+  Shin-ya Takemura, et~al.
+\newblock Sexual dimorphism in the complete \emph{Drosophila} male central
+  nervous system connectome.
+\newblock \emph{Cell}, 189\penalty0 (18):\penalty0 5504--5526.e15, 2026.
+\newblock \doi{10.1016/j.cell.2026.08.015}.
+
+\bibitem[Danner et~al.(2017)Danner, Shevtsova, Frigon, and
+  Rybak]{danner2017spinal}
+Simon~M. Danner, Natalia~A. Shevtsova, Alain Frigon, and Ilya~A. Rybak.
+\newblock Computational modeling of spinal circuits controlling limb
+  coordination and gaits in quadrupeds.
+\newblock \emph{eLife}, 6:\penalty0 e31050, 2017.
+\newblock \doi{10.7554/eLife.31050}.
+
+\bibitem[Todorov et~al.(2012)Todorov, Erez, and Tassa]{todorov2012mujoco}
+Emanuel Todorov, Tom Erez, and Yuval Tassa.
+\newblock {MuJoCo}: A physics engine for model-based control.
+\newblock In \emph{IEEE/RSJ International Conference on Intelligent Robots and
+  Systems (IROS)}, pages 5026--5033, 2012.
+\newblock \doi{10.1109/IROS.2012.6386109}.
+
+\bibitem[Bellardita and Kiehn(2015)]{bellardita2015v0}
+Carmelo Bellardita and Ole Kiehn.
+\newblock Phenotypic characterization of speed-associated gait changes in mice
+  reveals modular organization of locomotor networks.
+\newblock \emph{Current Biology}, 25\penalty0 (11):\penalty0 1426--1436, 2015.
+\newblock \doi{10.1016/j.cub.2015.04.005}.
+
+\bibitem[Marshall et~al.(2021)Marshall, Klibaite, Gellis, Aldarondo,
+  {\"O}lveczky, and Dunn]{marshall2021pair}
+Jesse~D. Marshall, Ugne Klibaite, Amanda Gellis, Diego~E. Aldarondo, Bence~P.
+  {\"O}lveczky, and Timothy~W. Dunn.
+\newblock The {PAIR-R24M} dataset for multi-animal {3D} pose estimation.
+\newblock In \emph{Advances in Neural Information Processing Systems (NeurIPS)
+  Track on Datasets and Benchmarks}, 2021.
+
+\bibitem[Conrady(1919)]{conrady1919decentered}
+A.~E. Conrady.
+\newblock Decentred lens-systems.
+\newblock \emph{Monthly Notices of the Royal Astronomical Society}, 79\penalty0
+  (5):\penalty0 384--390, 1919.
+\newblock \doi{10.1093/mnras/79.5.384}.
+
+\bibitem[Brown(1966)]{brown1966decentering}
+Duane~C. Brown.
+\newblock Decentering distortion of lenses.
+\newblock \emph{Photogrammetric Engineering}, 32\penalty0 (3):\penalty0
+  444--462, 1966.
+
+\bibitem[Hartley and Zisserman(2004)]{hartley2004mvg}
+Richard Hartley and Andrew Zisserman.
+\newblock \emph{Multiple View Geometry in Computer Vision}.
+\newblock Cambridge University Press, 2nd edition, 2004.
+
+\bibitem[Huber(1964)]{huber1964robust}
+Peter~J. Huber.
+\newblock Robust estimation of a location parameter.
+\newblock \emph{The Annals of Mathematical Statistics}, 35\penalty0
+  (1):\penalty0 73--101, 1964.
+\newblock \doi{10.1214/aoms/1177703732}.
+
+\bibitem[M{\"u}ller et~al.(2007)M{\"u}ller, Heidelberger, Hennix, and
+  Ratcliff]{muller2007pbd}
+Matthias M{\"u}ller, Bruno Heidelberger, Marcus Hennix, and John Ratcliff.
+\newblock Position based dynamics.
+\newblock \emph{Journal of Visual Communication and Image Representation},
+  18\penalty0 (2):\penalty0 109--118, 2007.
+\newblock \doi{10.1016/j.jvcir.2007.01.005}.
+
+\bibitem[Talpalar et~al.(2013)Talpalar, Bouvier, Borgius, Fortin, Pierani, and
+  Kiehn]{talpalar2013v0}
+Adolfo~E. Talpalar, Julien Bouvier, Lotta Borgius, Gilles Fortin, Alessandra
+  Pierani, and Ole Kiehn.
+\newblock Dual-mode operation of neuronal networks involved in left--right
+  alternation.
+\newblock \emph{Nature}, 500\penalty0 (7460):\penalty0 85--88, 2013.
+\newblock \doi{10.1038/nature12286}.
+
+\bibitem[Alexander and Jayes(1983)]{alexander1983froude}
+R.~McN. Alexander and A.~S. Jayes.
+\newblock A dynamic similarity hypothesis for the gaits of quadrupedal mammals.
+\newblock \emph{Journal of Zoology}, 201\penalty0 (1):\penalty0 135--152, 1983.
+\newblock \doi{10.1111/j.1469-7998.1983.tb04266.x}.
+
+\bibitem[Heglund and Taylor(1988)]{heglund1988speed}
+Norman~C. Heglund and C.~Richard Taylor.
+\newblock Speed, stride frequency and energy cost per stride: how do they
+  change with body size and gait?
+\newblock \emph{Journal of Experimental Biology}, 138\penalty0 (1):\penalty0
+  301--318, 1988.
+\newblock \doi{10.1242/jeb.138.1.301}.
+
+\bibitem[Carreira-Rosario et~al.(2018)Carreira-Rosario, Zarin, Clark, Manning,
+  Fetter, Cardona, and Doe]{carreirarosario2018mdn}
+Arnaldo Carreira-Rosario, Aref~Arzan Zarin, Matthew~Q. Clark, Laurina Manning,
+  Richard~D. Fetter, Albert Cardona, and Chris~Q. Doe.
+\newblock {MDN} brain descending neurons coordinately activate backward and
+  inhibit forward locomotion.
+\newblock \emph{eLife}, 7:\penalty0 e38554, 2018.
+\newblock \doi{10.7554/eLife.38554}.
+
+\bibitem[Hige et~al.(2015)Hige, Aso, Modi, Rubin, and Turner]{hige2015mb}
+Toshihide Hige, Yoshinori Aso, Mehrab~N. Modi, Gerald~M. Rubin, and Glenn~C.
+  Turner.
+\newblock Heterosynaptic plasticity underlies aversive olfactory learning in
+  \emph{Drosophila}.
+\newblock \emph{Neuron}, 88\penalty0 (5):\penalty0 985--998, 2015.
+\newblock \doi{10.1016/j.neuron.2015.11.003}.
+
+\bibitem[Cohn et~al.(2015)Cohn, Morantte, and Ruta]{cohn2015mb}
+Raphael Cohn, Ianessa Morantte, and Vanessa Ruta.
+\newblock Coordinated and compartmentalized neuromodulation shapes sensory
+  processing in \emph{Drosophila}.
+\newblock \emph{Cell}, 163\penalty0 (7):\penalty0 1742--1755, 2015.
+\newblock \doi{10.1016/j.cell.2015.11.019}.
+
+\bibitem[Caron et~al.(2013)Caron, Ruta, Abbott, and Axel]{caron2013random}
+Sophie J.~C. Caron, Vanessa Ruta, L.~F. Abbott, and Richard Axel.
+\newblock Random convergence of olfactory inputs in the \emph{Drosophila}
+  mushroom body.
+\newblock \emph{Nature}, 497\penalty0 (7447):\penalty0 113--117, 2013.
+\newblock \doi{10.1038/nature12063}.
+
+\bibitem[Lin et~al.(2014)Lin, Bygrave, de~Calignon, Lee, and
+  Miesenb{\"o}ck]{lin2014apl}
+Andrew~C. Lin, Alexei~M. Bygrave, Alix de~Calignon, Tzumin Lee, and Gero
+  Miesenb{\"o}ck.
+\newblock Sparse, decorrelated odor coding in the mushroom body enhances
+  learned odor discrimination.
+\newblock \emph{Nature Neuroscience}, 17\penalty0 (4):\penalty0 559--568, 2014.
+\newblock \doi{10.1038/nn.3660}.
+
+\bibitem[Savitzky and Golay(1964)]{savitzky1964savgol}
+Abraham Savitzky and Marcel J.~E. Golay.
+\newblock Smoothing and differentiation of data by simplified least squares
+  procedures.
+\newblock \emph{Analytical Chemistry}, 36\penalty0 (8):\penalty0 1627--1639,
+  1964.
+\newblock \doi{10.1021/ac60214a047}.
+
+\bibitem[Casiez et~al.(2012)Casiez, Roussel, and Vogel]{casiez2012oneeuro}
+G{\'e}ry Casiez, Nicolas Roussel, and Daniel Vogel.
+\newblock {1-Euro} filter: A simple speed-based low-pass filter for noisy input
+  in interactive systems.
+\newblock In \emph{Proceedings of the SIGCHI Conference on Human Factors in
+  Computing Systems (CHI)}, pages 2527--2530, 2012.
+\newblock \doi{10.1145/2207676.2208639}.
+
+\bibitem[Hildebrand(1965)]{hildebrand1965gaits}
+Milton Hildebrand.
+\newblock Symmetrical gaits of horses.
+\newblock \emph{Science}, 150\penalty0 (3697):\penalty0 701--708, 1965.
+\newblock \doi{10.1126/science.150.3697.701}.
+
+\bibitem[Hildebrand(1976)]{hildebrand1976gaits}
+Milton Hildebrand.
+\newblock Analysis of tetrapod gaits: General considerations and symmetrical
+  gaits.
+\newblock In Richard~M. Herman, Sten Grillner, Paul S.~G. Stein, and Douglas~G.
+  Stuart, editors, \emph{Neural Control of Locomotion}, pages 203--236. Plenum
+  Press, New York, 1976.
+
+\bibitem[Machado et~al.(2015)Machado, Darmohray, Fayad, Marques, and
+  Carey]{machado2015locomouse}
+Ana~S. Machado, Dana~M. Darmohray, Jo{\~a}o Fayad, Hugo~G. Marques, and
+  Megan~R. Carey.
+\newblock A quantitative framework for whole-body coordination reveals specific
+  deficits in freely walking ataxic mice.
+\newblock \emph{eLife}, 4:\penalty0 e07892, 2015.
+\newblock \doi{10.7554/eLife.07892}.
+
+\bibitem[Zhang et~al.(2022)Zhang, Shevtsova, Deska-Gauthier, Mackay, Dougherty,
+  Danner, Zhang, and Rybak]{zhang2022v3}
+Han Zhang, Natalia~A. Shevtsova, Dylan Deska-Gauthier, Colin Mackay,
+  Kimberly~J. Dougherty, Simon~M. Danner, Ying Zhang, and Ilya~A. Rybak.
+\newblock The role of {V3} neurons in speed-dependent interlimb coordination
+  during locomotion in mice.
+\newblock \emph{eLife}, 11:\penalty0 e73424, 2022.
+\newblock \doi{10.7554/eLife.73424}.
+
+\bibitem[Kabsch(1976)]{kabsch1976rotation}
+Wolfgang Kabsch.
+\newblock A solution for the best rotation to relate two sets of vectors.
+\newblock \emph{Acta Crystallographica Section A}, 32\penalty0 (5):\penalty0
+  922--923, 1976.
+\newblock \doi{10.1107/S0567739476001873}.
+
+\bibitem[Kuhn and Tucker(1951)]{kuhn1951nonlinear}
+Harold~W. Kuhn and Albert~W. Tucker.
+\newblock Nonlinear programming.
+\newblock In \emph{Proceedings of the Second Berkeley Symposium on Mathematical
+  Statistics and Probability}, pages 481--492, 1951.
+
+\bibitem[Holm(1979)]{holm1979bonferroni}
+Sture Holm.
+\newblock A simple sequentially rejective multiple test procedure.
+\newblock \emph{Scandinavian Journal of Statistics}, 6\penalty0 (2):\penalty0
+  65--70, 1979.
+
+\bibitem[Fraenkel(1932)]{fraenkel1932flight}
+Gottfried Fraenkel.
+\newblock Untersuchungen {\"u}ber die {Koordination} von {Reflexen} und
+  automatisch-nerv{\"o}sen {Rhythmen} bei {Insekten}. {I}. {Die} {Flugreflexe}
+  der {Insekten} und ihre {Koordination}.
+\newblock \emph{Zeitschrift f{\"u}r vergleichende Physiologie}, 16\penalty0
+  (2):\penalty0 371--393, 1932.
+\newblock \doi{10.1007/BF00338754}.
+
+\end{thebibliography}

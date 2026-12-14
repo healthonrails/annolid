@@ -1,60 +1,99 @@
 \documentclass[10pt,twocolumn,letterpaper]{article}
 
-\usepackage[letterpaper,textwidth=6.95in,textheight=9.05in,columnsep=0.28in,top=0.92in]{geometry}
-\usepackage{newtxtext,newtxmath}
-\usepackage{amsmath}
-\usepackage{graphicx}
-\usepackage{booktabs}
-\usepackage{multirow}
-\usepackage{xcolor}
+\usepackage[margin=0.66in,top=0.76in,bottom=0.68in,headheight=18pt,headsep=10pt,columnsep=0.22in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{mathpazo}
+\usepackage[scaled=0.90]{helvet}
+\usepackage{courier}
 \usepackage{microtype}
-\usepackage{hyperref}
-\usepackage{caption}
+\DisableLigatures[-]{encoding = T1, family = tt*}
+\usepackage{graphicx}
+\graphicspath{{paper/pixels_to_circuits/figures/}{figures/}}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{multirow}
+\usepackage{placeins}
+\usepackage{flafter}
+\usepackage{needspace}
+\usepackage{relsize}
 \usepackage{enumitem}
 \usepackage{titlesec}
+\usepackage[dvipsnames,table]{xcolor}
+\usepackage[hypcap=false]{caption}
 \usepackage{fancyhdr}
-\usepackage{flushend}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage[colorlinks=true,linkcolor=annolidblue,citecolor=annolidblue,urlcolor=annolidblue,
+  pdftitle={From Poses to Circuits: Structural Priors for Bidirectional 3D Biomechanics and Causal Neural Control},
+  pdfauthor={Chen Yang}]{hyperref}
 
-\titleformat{\section}{\large\bfseries}{\thesection}{0.6em}{}
-\titleformat{\subsection}{\normalsize\bfseries}{\thesubsection}{0.55em}{}
-\titlespacing*{\section}{0pt}{7pt plus 1.5pt minus 1pt}{2.8pt plus 0.6pt}
-\titlespacing*{\subsection}{0pt}{5pt plus 1pt minus 0.8pt}{2pt plus 0.4pt}
-\titlespacing*{\paragraph}{0pt}{3.2pt plus 0.5pt minus 0.4pt}{0.55em}
+\definecolor{annolidblue}{HTML}{005A8D}
+\definecolor{annolidslate}{HTML}{1E293B}
+\definecolor{annolidmuted}{HTML}{475569}
+\definecolor{annolidrule}{HTML}{CBD5E1}
 
-\hypersetup{
-  colorlinks=true,
-  linkcolor=blue!55!black,
-  citecolor=blue!55!black,
-  urlcolor=blue!55!black,
-  pdftitle={From Pixels to Circuits: Bidirectional 3D Biomechanical Digital Twins and Mechanistic Neural Control Across Species in Annolid},
-  pdfauthor={Anonymous Authors}
+\theoremstyle{plain}
+\newtheorem{proposition}{Proposition}
+\theoremstyle{remark}
+\newtheorem{remark}{Remark}
+
+\titleformat{\section}
+  {\sffamily\bfseries\large\color{annolidslate}}
+  {\color{annolidblue}\thesection.}{0.45em}{}[\vspace{1pt}{\color{annolidrule}\titlerule[0.7pt]}]
+\titlespacing*{\section}{0pt}{8.5pt plus 1.5pt minus 1pt}{3.5pt plus 0.5pt}
+
+\titleformat{\subsection}
+  {\sffamily\bfseries\normalsize\color{annolidblue}}
+  {\thesubsection}{0.45em}{}
+\titlespacing*{\subsection}{0pt}{5.5pt plus 1pt minus 0.5pt}{2.2pt plus 0.4pt}
+
+\titleformat{\paragraph}[runin]
+  {\sffamily\bfseries\small\color{annolidslate}}
+  {}{0pt}{}[\ ]
+\titlespacing*{\paragraph}{0pt}{3.2pt plus 0.5pt minus 0.4pt}{0.45em}
+
+\captionsetup{
+  font=footnotesize,
+  labelfont={bf,sf,color=annolidslate},
+  textfont={color=annolidslate},
+  justification=raggedright,
+  singlelinecheck=false,
+  skip=3.5pt
 }
 
 \pagestyle{fancy}
 \fancyhf{}
-\renewcommand{\headrulewidth}{0pt}
-\fancyhead[C]{\small\color{gray!70!black}From Pixels to Circuits \quad$\cdot$\quad Bidirectional 3D Biomechanical Digital Twins \& Neural Control}
-\fancyfoot[C]{\small\thepage}
+\fancyhead[C]{\sffamily\scriptsize\color{annolidmuted}From Poses to Circuits: 3D Biomechanics \& Neural Control}
+\fancyfoot[C]{\sffamily\scriptsize\color{annolidmuted}\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\headrule}{\hbox to\headwidth{\color{annolidrule}\leaders\hrule height \headrulewidth\hfill}}
 \fancypagestyle{plain}{%
   \fancyhf{}
+  \fancyfoot[C]{\sffamily\scriptsize\color{annolidmuted}\thepage}
   \renewcommand{\headrulewidth}{0pt}
-  \fancyhead[C]{\small\color{gray!70!black}Preprint \quad$\cdot$\quad November 2026}
-  \fancyfoot[C]{\small\thepage}
 }
 
-\captionsetup{font=footnotesize,labelfont=bf,skip=3.5pt}
-\setlength{\textfloatsep}{7.5pt plus 1.5pt minus 1.5pt}
-\setlength{\dbltextfloatsep}{8.5pt plus 1.5pt minus 1.5pt}
-\setlength{\floatsep}{6.5pt plus 1.5pt minus 1.5pt}
-\setlength{\intextsep}{6.5pt plus 1.5pt minus 1.5pt}
-\renewcommand{\topfraction}{0.92}
-\renewcommand{\dbltopfraction}{0.92}
-\renewcommand{\textfraction}{0.07}
+\setlength{\textfloatsep}{6pt plus 1.5pt minus 1.5pt}
+\setlength{\dbltextfloatsep}{7pt plus 1.5pt minus 1.5pt}
+\setlength{\floatsep}{5pt plus 1.5pt minus 1.5pt}
+\setlength{\intextsep}{5pt plus 1.5pt minus 1.5pt}
+\renewcommand{\topfraction}{0.72}
+\renewcommand{\dbltopfraction}{0.62}
+\renewcommand{\textfraction}{0.15}
 
-\title{\vspace{-2.0em}\Large\textbf{From Pixels to Circuits: Bidirectional 3D Biomechanical Digital Twins\\and Mechanistic Neural Control Across Species in Annolid}\vspace{-0.4em}}
+\widowpenalty=10000
+\clubpenalty=10000
+
+\newcommand{\code}[1]{{\texttt{\relscale{0.92}#1}}}
+
+\title{\vspace{-2.0em}\sffamily\bfseries\Large From Poses to Circuits: Structural Priors for Bidirectional 3D Biomechanics and Causal Neural Control\vspace{-0.4em}}
 
 \author{
-  Anonymous Authors
+  Chen Yang\\
+  \small Department of Psychology, Cornell University, Ithaca, NY 14853\\
+  \small \texttt{cy384@cornell.edu}
 }
 \date{\vspace{-1.4em}}
 
@@ -66,522 +105,629 @@
 \setlength{\abovedisplayskip}{4.5pt}
 \setlength{\belowdisplayskip}{4.5pt}
 
-% =========================================================================
-% ABSTRACT
-% =========================================================================
 \begin{abstract}
 \vspace{-0.3em}
-A central ambition of computational neuroethology is to move seamlessly from video recordings of freely behaving animals to mechanistic explanations of the bodies and neural circuits that generate those movements. In practice, however, the field remains split across two largely disconnected worlds. Top-down embodied reinforcement-learning platforms produce fluid locomotion in physics engines, yet rely on GPU clusters and black-box policies that lack identified biological cell types. Conversely, bottom-up connectome and spinal-circuit models preserve neurobiological identity, yet remain isolated from multi-view video tracking, anatomical 3D reconstruction, and inverse biomechanics.
-
-Here we introduce a lightweight, bidirectional digital-twin framework inside Annolid that unites video kinematics, physically grounded 3D bodies, and mechanistic neural controllers across three model organisms: \emph{Rattus norvegicus}, \emph{Mus musculus}, and \emph{Drosophila melanogaster}. First, we combine distortion-aware multi-view triangulation, leave-one-out outlier rejection, robust monocular depth lifting, and rigid-skeleton Position-Based Dynamics to reconstruct anatomically faithful 3D trajectories, cutting 4-camera localization error by 45.1\% under severe jitter ($\sigma=6$\,px, Wilcoxon $p=1.6\times 10^{-11}$), shrinking bone-length variability 60-fold, and rejecting 100\% of 65\,px single-view outliers. Second, we pair cross-schema body-scale alignment with bounded 31-degree-of-freedom rodent inverse kinematics and an exact closed-form Karush--Kuhn--Tucker solver for antagonistic spring-muscle forces, auditing the entire pipeline against independent rigid-body rat (0.36\,kg) and mouse (25.6\,g) quadrupeds in MuJoCo~3.5.0. Third, invoking Froude dynamic similarity alongside stride-windowed Hilbert phase analysis, we blindly infer brainstem drive and speed-matched $V0$ and $V3$ spinal interneuron deficits at 100.0\% accuracy (180/180 trials at 4\,mm noise, McNemar $p=1.5\times 10^{-33}$), transferring zero-shot to noisy MuJoCo rats (92--100\%) and to millimeter-scale DANNCE mice experiencing 8\% paw occlusion (92--100\%). Fourth, we equip whole-CNS \emph{Drosophila} spiking connectomes with in-silico optogenetics, Kir2.1 silencing, and dopaminergic Mushroom Body plasticity---including a 2,000-Kenyon-cell sparse olfactory memory that learns ten odors and reverses a single contingency without disrupting the other nine---while demonstrating that 78-neuropil modular connectivity accelerates full 166,700-neuron MaleCNS substeps by 19--23\% (2.95--13.67\,ms) within 200\,MB of CPU memory. Together, these advances bring causal, cross-species neuro-biomechanical modeling directly into routine desktop behavioral workflows.
+Linking markerless animal pose tracking to mechanistic neural-circuit hypotheses remains fragmented across heavy simulator stacks and black-box embeddings.
+We introduce a deterministic pure-NumPy framework inside Annolid showing that four structural priors---rigid skeletal geometry, exact antagonistic spring-muscle mechanics, shared spectral--Hilbert phase inference, and sparse modular connectomics---close the bidirectional loop between 3D kinematics and causal neural control on a single CPU.
+Across $N=24$ multi-view trajectories, damped Newton undistortion, two-view minimal-subset consensus, and confidence-weighted rigid position-based dynamics lower 4-camera 4\,px error from 4.07 to 2.61\,mm ($p_{\mathrm{Holm}}=2.50\times 10^{-6}$), cut 2-of-4 outlier error from 5.50 to 2.12\,mm, and reduce spiked MuJoCo ray-cast depth error from 23.44 to 0.85\,mm.
+In rodents, a coupled spinal phase ODE reproduces all five $V0_d$/$V0_v$/$V3$ genetic gait phenotypes and yields 96.1\% 6-class blind circuit ID at 3\,mm noise, transferring zero-shot to unsupported MuJoCo rats (100.0\%) and millimeter-unit mice (100.0\%).
+In \emph{Drosophila}, a 0-Dale-violation connectome (56 types, 1,506 spiking neurons) reaches 99.2\% blind 6-descending-neuron ID, validates 5\% spiking Kenyon-cell memory across 10 seeds, and runs 166,691-neuron MaleCNS-scale full-LIF substeps in 1.55\,ms using 136.69\,MB live RAM.
+All benchmarks are simulated, establishing a foundation for prospective \emph{in-vivo} and electron-microscopy deployment.
 \end{abstract}
 
 % =========================================================================
-% 1. INTRODUCTION
-% =========================================================================
 \section{Introduction}
+% =========================================================================
 
-Watch a mouse accelerate across a runway or a fruit fly break from walking into grooming, and one immediately confronts the central puzzle of motor neuroscience: how does a nervous system sculpt agile, adaptive behavior through a compliant physical body~\cite{krakauer2017neuroscience,datta2019computational}? Over the past two years, three lines of research have converged to make this question tractable at unprecedented resolution. Deep markerless pose estimators now track dozens of anatomical landmarks across multiple views~\cite{mathis2018deeplabcut,pereira2022sleap,dunn2021dannce,karashchuk2021anipose}, feeding latent behavioral-neural embeddings that dissect movement into sub-second motifs~\cite{weinreb2024keypointmoseq,schneider2023cebra}. In parallel, anatomically calibrated musculoskeletal bodies in MuJoCo~\cite{todorov2012mujoco} and GPU-accelerated MJX---including the Virtual Rodent~\cite{aldarondo2024virtualrodent}, FlyBody~\cite{vaxenburg2025flybody}, NeuroMechFly~v2~\cite{wangchen2024neuromechfly2}, MIMIC-MJX~\cite{zhang2025mimicmjx}, and the 38-degree-of-freedom Rat~v2 model~\cite{bhattasali2026ratncap}---capture ground contact, wing aerodynamics, and antagonistic joint compliance. At the same time, complete electron-microscopy wiring diagrams of the \emph{Drosophila} brain and ventral nerve cord---FlyWire~\cite{dorkenwald2024flywire}, MANC~\cite{takemura2024manc}, and MaleCNS~v1.0 spanning 166,700 neurons~\cite{berg2025malecns}---have catalyzed biophysical Leaky Integrate-and-Fire (LIF) brain simulations~\cite{shiu2024drosophilalif}, while mammalian spinal circuit priors (\emph{Rat NCAP})~\cite{bhattasali2022ncap,bhattasali2026ratncap} explain how speed-dependent gaits and genetic ablation phenotypes~\cite{bellardita2015v0,danner2017spinal} emerge from identified commissural interneurons without imitation learning.
+Understanding how neural circuits orchestrate embodied animal behavior requires bidirectional tools connecting observable body movement to mechanistic circuit dynamics~\cite{krakauer2017neuroscience,datta2019computational}.
+On the perception side, deep markerless pose trackers such as DeepLabCut~\cite{mathis2018deeplabcut}, SLEAP~\cite{pereira2022sleap}, Anipose~\cite{karashchuk2021anipose}, DANNCE~\cite{dunn2021dannce}, and Annolid~\cite{yang2024annolid} extract multi-keypoint kinematics at scale, while latent-state models such as Keypoint-MoSeq~\cite{weinreb2024keypointmoseq} and CEBRA~\cite{schneider2023cebra} uncover low-dimensional behavioral and neural manifolds.
+On the mechanistic side, GPU-accelerated neuromechanical simulators---including the virtual rodent~\cite{aldarondo2024virtualrodent}, Rat NCAP~\cite{bhattasali2022ncap,bhattasali2026ratncap}, MIMIC-MJX~\cite{zhang2025mimicmjx}, NeuroMechFly~v2~\cite{wangchen2024neuromechfly2}, and FlyBody~\cite{vaxenburg2025flybody}---together with adult \emph{Drosophila} connectomes~\cite{dorkenwald2024flywire,takemura2024manc,shiu2024drosophilalif,berg2026malecns} enable closed-loop embodied simulation.
 
-Yet for an experimental neuroethologist working at the bench, a frustrating \emph{two-way integration chasm} still separates these tools. Moving from video to mechanism (\emph{Real-to-Sim}), raw pose estimates stretch and compress rigid bones, lose limbs to single-camera occlusions, and terminate as unstructured 3D point clouds. They yield neither anatomically valid joint trajectories, nor muscle activations, nor quantitative hypotheses about which spinal or descending circuits produced an observed behavioral deficit. Moving in the reverse direction (\emph{Sim-to-Real}), deep reinforcement-learning controllers excel at mimicking kinematics, but their hidden units bear no one-to-one correspondence to genetically defined cell types ($V0_d$, $V0_v$, $V3$, DNp09, MDN, Pair1, or aDN1). Meanwhile, specialist simulators often demand heavy JAX and GPU stacks that sit awkwardly outside everyday annotation software.
+Despite these advances, everyday neuroscience laboratories still face a wide engineering and conceptual chasm between kinematic tracking and circuit modeling.
+First, standard 3D lifting pipelines frequently conflate temporal smoothing with anatomical constraints, diverge under strong wide-angle lens distortion, fail when two cameras suffer simultaneous keypoint outliers, and ignore depth-sensor boundary spikes.
+Second, forward circuit simulators and inverse biomechanical diagnostics rarely share exact mathematical interfaces, leaving open whether lightweight pure-CPU surrogates recover physically faithful joint kinematics, ground-reaction torques, or cross-species scaling laws.
+Third, existing rodent spinal models~\cite{danner2017spinal,bhattasali2026ratncap} and insect connectome controllers~\cite{shiu2024drosophilalif,vaxenburg2025flybody} are usually studied as separate codebases rather than through a shared bidirectional inference architecture.
 
 \begin{figure*}[t]
   \centering
-  \includegraphics[width=0.98\textwidth]{figures/fig1_architecture.pdf}
-  \caption{\textbf{Bidirectional neuro-biomechanical digital twin architecture in Annolid.} (1)~Single- or multi-view video tracking, depth maps, and temporal filters supply raw behavioral measurements. (2)~Distortion-aware multi-view triangulation, leave-one-out outlier rejection, robust depth lifting, and rigid-skeleton Position-Based Dynamics (PBD) recover anatomically consistent 3D trajectories (cutting bone-length variability by 98.3\%). (3)~Cross-schema alignment, Sim(3) body-scale normalization, Kabsch trunk fitting, bounded 31-DOF inverse kinematics, and an exact closed-form KKT antagonistic spring-muscle solver link observed motion to musculoskeletal states, audited against independent MuJoCo~3.5.0 rat and mouse quadrupeds alongside optional FlyBody physics and Three.js rendering. (4)~Mechanistic controllers span mammalian spinal rhythm generation ($V0_d$/$V0_v$/$V3_f$/$V3_a$) scaled by Froude similarity and sparse \emph{Drosophila} whole-CNS LIF connectomes supporting optogenetics, Kir2.1 silencing, and 2,000-Kenyon-cell dopaminergic plasticity.}
-  \label{fig:arch}
+  \includegraphics[width=0.96\textwidth]{fig1_architecture.pdf}
+  \caption{\textbf{Unified structural-priors architecture for bidirectional 3D biomechanics and causal neural control inside Annolid.} Four lightweight pure-NumPy structural priors connect calibrated 2D observations to mechanistic neural circuits in both directions: (1) damped Newton Brown--Conrady undistortion, two-view minimal-subset consensus (MSAC) with Huber Levenberg--Marquardt (LM), and confidence-weighted rigid position-based dynamics (PBD); (2) Sim(3) axial scaling, Kabsch and closed-form two-link limb inverse kinematics (IK), and exact Karush--Kuhn--Tucker (KKT) antagonistic spring-muscle inversion cross-validated against unsupported MuJoCo physics; (3A) a coupled mammalian $V0_d$/$V0_v$/$V3$ spinal phase ODE and (3B) a 0-Dale-violation \emph{Drosophila} connectome with a 2,000-KC spiking Mushroom Body and event-driven MaleCNS-scale pre-CSR propagation; and (bottom) a shared band-pass Hilbert phase and spectral estimator closing the inverse loop across both species. Every number shown is drawn directly from the deterministic benchmark JSON artifact.}
+  \label{fig:architecture}
 \end{figure*}
 
-In this work, we close that bidirectional loop directly inside Annolid (Figure~\ref{fig:arch}) using a strictly lean pure-NumPy core that runs faster than real time on an ordinary laptop CPU while interoperating seamlessly with MuJoCo physics and browser-based 3D visualization. Rather than treating tracking, biomechanics, and neural control as separate pipelines, we organize them around four coupled capabilities:
+In this work, we advance a single unifying thesis: \emph{encoding four explicit geometric, biomechanical, signal-processing, and connectomic structural priors directly in pure NumPy bridges 3D pose lifting, cross-species inverse biomechanics, and causal neural circuit modeling on a single laptop CPU without mandatory deep-learning or physics-engine runtime dependencies.}
+Rather than replacing full GPU physics engines or experimental recordings, these structural priors yield transparent analytical guarantees, expose exact failure boundaries against full contact-coupled physics, and run interactively inside lean desktop installations of Annolid~\cite{yang2024annolid} (Figure~\ref{fig:architecture}).
 
-\paragraph{Anatomically faithful 3D lifting from imperfect cameras.}
-We pair Brown--Conrady lens undistortion, confidence-weighted Direct Linear Transform (DLT) initialization, leave-one-out outlier pruning, and Huber Gauss--Newton refinement with monocular depth lifting and \emph{rigid-skeleton} Position-Based Dynamics (PBD). Explicitly separating rigid axial bones from articulated limb chords resolves a subtle failure mode in standard skeleton smoothing and exposes a clean bias--variance tradeoff between spatial-only and temporally regularized projection across Gaussian jitter, extreme single-view outliers, and heavy camera dropout.
+\paragraph{Scope boundaries and honesty.}
+To keep every claim unambiguous, we draw three explicit empirical boundaries up front.
+First, all 3D multi-view, physical ray-cast depth, and unsupported multi-body rodent benchmarks are evaluated in synthetic and MuJoCo~3.5.0~\cite{todorov2012mujoco} environments rather than recorded \emph{in-vivo} transgenic animal videos~\cite{bellardita2015v0,marshall2021pair}.
+Second, our \emph{Drosophila} sensorimotor controller implements a 56-cell-type canonical motif connectome (expanded to 1,506 spiking neurons, or 1,570 with 64 Mushroom Body interface neurons, plus 2,000 spiking Kenyon cells) evaluated in open-loop motor decoding, whereas our 166,691-neuron scaling benchmark evaluates synthetic 78-neuropil modular graphs matched to the size, degree, and weight statistics of \texttt{male-cns:v1.0}~\cite{berg2026malecns} rather than downloaded electron-microscopy edge tables.
+Third, our unsupported floating-base MuJoCo audits drive five self-stabilized regimes (stand, walk, trot, fore--hind alternating $V0$-deficit bound, and $V3$-deficit high-speed trot) via clock-driven PD trajectory tracking with vestibular roll/pitch/yaw feedback rather than closed-loop spinal-ODE torque feedback, and sustaining high-speed aerial intact bounding ($\ge 0.80$\,m/s) remains beyond open-loop PD control.
 
-\paragraph{Cross-species inverse kinematics, exact muscle-force inversion, and an independent physics audit.}
-We introduce automatic ingestion of widely used rodent landmark conventions (including DANNCE/Rat7M, Anipose, LocoMouse, and SLEAP), isotropic Sim(3) unit and body-scale detection, Kabsch 6-DOF trunk alignment, anatomically bounded 31-DOF inverse kinematics, and a closed-form Karush--Kuhn--Tucker (KKT) solver for antagonistic spring-muscle activations. To avoid the circularity of testing an inverse solver only on data from its own generative model, we audit our pipeline against two independent rigid-body quadrupeds built in MuJoCo~3.5.0---a 0.36\,kg rat and a 25.6\,g mouse---establishing both where kinematic transfer excels and where decoupled surrogate torques diverge from full contact-coupled Lagrangian mechanics.
-
-\paragraph{Cross-species blind inference of hidden spinal circuit states.}
-By diagnosing three statistical artifacts that corrupt noisy gait analysis---Rayleigh velocity inflation, broadband phase noise, and a tight walk-versus-trot symmetry boundary---and invoking Alexander \& Jayes' Froude dynamic similarity~\cite{alexander1983froude}, we construct a noise-robust estimator that blindly infers brainstem drive and distinguishes speed-matched $V0$ and $V3$ commissural interneuron deficits directly from 3D tracks, generalizing zero-shot across both physics engines and mammalian body sizes even under intermittent paw occlusion.
-
-\paragraph{Causal perturbations, sparse olfactory memory, and modular whole-CNS scaling in \emph{Drosophila}.}
-Finally, we extend sparse Compressed Sparse Row (CSR) whole-CNS connectomes with timed Chrimson optogenetics, Kir2.1 silencing, Dale's-law synaptic noise, and three-factor dopaminergic Mushroom Body plasticity scaling up to a 2,000-Kenyon-cell (KC) sparse associative memory. We verify closed-loop motor outputs across five natural behaviors, prove that multi-neuron population redundancy confers noise resilience over single-unit rate approximations, and benchmark complete 166,700-neuron MaleCNS~v1.0 spiking substeps on biologically clustered 78-neuropil graphs against random Erd\H{o}s--R\'enyi baselines.
-
-% =========================================================================
-% 2. RELATED WORK
-% =========================================================================
-\section{The Emerging Landscape of Embodied Neuroethology}
-
-The past two years have witnessed rapid convergence across behavioral tracking, musculoskeletal simulation, and circuit-constrained control (Table~\ref{tab:landscape}). Three complementary traditions frame our contribution.
-
-\begin{table*}[t]
-\centering
-\caption{\textbf{Synthesis of recent frameworks spanning digital animal behavior, 3D biomechanics, and neural control.} Annolid unites markerless 3D lifting, bounded inverse kinematics and muscle-force inversion, cell-type-specific causal perturbations, and Sim-to-Real supervision in a pure-NumPy desktop core with optional MuJoCo interoperability.}
-\label{tab:landscape}
-\scriptsize
-\setlength{\tabcolsep}{3.4pt}
-\resizebox{\textwidth}{!}{%
-\begin{tabular}{@{}lcccccc@{}}
-\toprule
-\textbf{Framework / Study} & \textbf{Benchmarked Species} & \textbf{Neural Control Paradigm} & \textbf{3D Lifting / IK} & \textbf{Muscle ID} & \textbf{Cell-Type Causal} & \textbf{Core Runtime} \\
-\midrule
-Anipose~\cite{karashchuk2021anipose} / DANNCE~\cite{dunn2021dannce} & Multi / Rodent & None (Tracking) & Multi-view / 3D CNN & No & No & Python / PyTorch \\
-Virtual Rodent~\cite{aldarondo2024virtualrodent} & Rat & Black-box Deep RL & External MoCap & No & No & MuJoCo + GPU RL \\
-MIMIC-MJX / STAC-MJX~\cite{zhang2025mimicmjx} & Rat / Mouse / Fly & Imitation Deep RL & GPU MJX IK & No & No & JAX + MuJoCo-MJX \\
-FlyBody~\cite{vaxenburg2025flybody} & \emph{Drosophila} & Deep RL (Walk/Flight) & Optional IK & No & No & MuJoCo + dm\_control \\
-NeuroMechFly~v2~\cite{wangchen2024neuromechfly2} & \emph{Drosophila} & Hierarchical CPG + Vision & Replay / Sim & No & Partial (CPG) & MuJoCo (FlyGym) \\
-FlyWire LIF~\cite{shiu2024drosophilalif} & \emph{Drosophila} & Whole-Brain Spiking LIF & Disembodied & No & Yes (Opto/Lesion) & Brian2 / PyTorch \\
-Rat NCAP~\cite{bhattasali2026ratncap} & Rat (Rat~v2) & Spinal CPG Priors (RL) & Forward Sim & Spring-Muscle & Yes ($V0$/$V3$ Ablation) & MuJoCo / MJX + JAX \\
-\midrule
-\textbf{Annolid Digital Twin (Ours)} & \textbf{Rat + Mouse + Fly} & \textbf{MaleCNS LIF + Rat NCAP} & \textbf{Multi-View + Depth + IK} & \textbf{Exact KKT ID} & \textbf{Opto + Kir2.1 + $V0$/$V3$} & \textbf{Pure NumPy (+Opt.\ MJ)} \\
-\bottomrule
-\end{tabular}}
-\end{table*}
-
-\paragraph{Top-down embodied reinforcement learning.}
-A major breakthrough of the virtual-animal paradigm is the demonstration that artificial policies trained to imitate physical behavior spontaneously organize internal representations resembling biological motor circuits. Aldarondo et~al.~\cite{aldarondo2024virtualrodent} showed that latent states of a MuJoCo virtual rat predict motor cortical and striatal population dynamics better than kinematics alone because the policy must solve inverse dynamics under gravity and contact. Vaxenburg et~al.~\cite{vaxenburg2025flybody} extended this approach to \emph{FlyBody}, an anatomically rich fruit fly capable of walking and vision-guided flight, while Zhang et~al.~\cite{zhang2025mimicmjx} scaled imitation learning across rodents, flies, stick insects, and nematodes via GPU-parallel \emph{MIMIC-MJX}. Despite their expressive power, end-to-end policies remain opaque to genetic perturbation: one cannot silence $V0_d$ commissural interneurons or activate Moonwalker descending neurons inside a standard multilayer perceptron, and training requires substantial GPU infrastructure.
-
-\paragraph{Bottom-up mechanistic and connectome-constrained control.}
-Working from anatomy upward, whole-CNS electron microscopy of \emph{Drosophila}---spanning the 139,000-neuron FlyWire female brain~\cite{dorkenwald2024flywire}, the 23,000-neuron MANC ventral nerve cord~\cite{takemura2024manc}, and the 166,700-neuron MaleCNS~v1.0 wiring diagram~\cite{berg2025malecns}---has enabled whole-brain spiking models that predict behavioral responses to targeted optogenetic perturbations~\cite{shiu2024drosophilalif}, complemented by biomechanical testbeds such as NeuroMechFly~v2~\cite{wangchen2024neuromechfly2}. In mammals, biophysical network models by Danner et~al.~\cite{danner2017spinal} explained how speed-recruited commissural ($V0_d$, $V0_v$, $V3$) and long propriospinal pathways orchestrate gait transitions and account for Bellardita \& Kiehn's~\cite{bellardita2015v0} discovery that $V0$ ablation forces trotting mice into premature bounding. Recently, Bhattasali et~al.~\cite{bhattasali2026ratncap} embedded these spinal architectural priors (\emph{Rat NCAP}) inside a 38-DOF Rat~v2 body driven by antagonistic spring muscles, achieving emergent walk--trot--bound transitions without imitation targets.
-
-\paragraph{3D pose reconstruction and behavioral quantification.}
-On the experimental side, calibrated triangulation suites such as Anipose~\cite{karashchuk2021anipose} and volumetric networks such as DANNCE~\cite{dunn2021dannce} recover 3D markerless keypoints, while Keypoint-MoSeq~\cite{weinreb2024keypointmoseq} and CEBRA~\cite{schneider2023cebra} uncover behavioral syllables and joint neural-behavioral manifolds. Still, most ethology workflows stop at Cartesian trajectories, leaving a gulf between pose estimation and mechanistic circuit testing. Annolid bridges all three layers in one accessible, desktop-ready environment.
-
-% =========================================================================
-% 3. ARCHITECTURE & MATHEMATICAL FORMULATION
-% =========================================================================
-\section{Architecture and Mathematical Formulation}
-
-\subsection{From Noisy Multi-View Cameras to Anatomically Consistent 3D Motion}
-
-\paragraph{Calibrated triangulation and consensus outlier pruning.}
-In a multi-camera arena with $M$ synchronized views, each camera $c \in \{1,\dots,M\}$ is characterized by intrinsics $\mathbf{K}_c = (f_x, f_y, c_x, c_y)$, world-to-camera extrinsics $(\mathbf{R}_c, \mathbf{t}_c)$, and Brown--Conrady lens distortion $\mathbf{d}_c = (k_1, k_2, p_1, p_2, k_3)$. Because lens distortion warps peripheral keypoints across wide-angle behavioral cages, raw 2D detections $\mathbf{u}_c = (u_c, v_c)$ with confidence $s_c$ are first undistorted by fixed-point inversion of the radial-tangential distortion map. Whenever a landmark appears in $M \ge 2$ views, we form an initial 3D estimate $\mathbf{X}_0 \in \mathbb{R}^3$ via confidence-weighted Direct Linear Transform (DLT) singular value decomposition on the rows $\sqrt{s_c}(u_c \mathbf{p}_{c,3}^\top - \mathbf{p}_{c,1}^\top)$ and $\sqrt{s_c}(v_c \mathbf{p}_{c,3}^\top - \mathbf{p}_{c,2}^\top)$ of the projection matrix $\mathbf{P}_c = \mathbf{K}_c[\mathbf{R}_c \mid \mathbf{t}_c]$, and refine $\mathbf{X}$ with damped Gauss--Newton iterations under a Huber robust loss ($\delta = 4$\,px):
-\begin{equation}
-  \min_{\mathbf{X}\in\mathbb{R}^3} \sum_{c \in \mathcal{V}} s_c \, \rho_\delta\!\left(\left\|\pi_c(\mathbf{X}) - \mathbf{u}_c\right\|_2\right).
-\end{equation}
-
-Real pose detectors occasionally suffer catastrophic single-view identity swaps or reflection glitches that pull ordinary least-squares triangulation centimeters off target. When $|\mathcal{V}| \ge 3$ and the worst reprojection residual exceeds a threshold $\tau_{\mathrm{out}}$, greedy leave-one-out consensus pruning removes whichever single view yields the largest reduction in worst-case reprojection error before final refinement. For single-camera setups paired with depth sensors or monocular depth estimators, our depth lifter supports both subpixel bilinear interpolation (for smooth depth maps) and spike-resistant $(2r+1)\times(2r+1)$ median-patch sampling (for noisy depth boundaries), transforming lifted camera coordinates into world space via $\mathbf{X}_w = \mathbf{R}_c^\top(\mathbf{X}_c - \mathbf{t}_c)$.
-
-\paragraph{Rigid-skeleton Position-Based Dynamics.}
-Even after robust triangulation, independent frame-by-frame estimates violate skeletal geometry: cranial and vertebral segments expand and contract from frame to frame. A tempting remedy is to constrain every edge of a visualization skeleton to a constant length. However, that approach carries an anatomical trap: chord distances linking the thorax or pelvis directly to a paw naturally shorten and lengthen by tens of millimeters across stance and swing. Constraining those articulated chords injects systematic bias even into noiseless recordings.
-
-We therefore restrict geometric projection strictly to the set of \emph{rigid} anatomical segments $\mathcal{E}_{\mathrm{rigid}}$---the 11 cranial, axial, and caudal bones of the rodent skeleton---while leaving articulated limb chords unconstrained. Canonical segment lengths $L_{ij}$ are learned automatically from the confidence-weighted temporal median across the recording. Each frame is then projected onto the rigid-bone manifold via confidence-weighted Position-Based Dynamics (PBD), paired with optional Laplacian temporal acceleration smoothing ($\lambda_t \in [0, 0.15]$):
-\begin{align}
-  \Delta \mathbf{x}_i &= +\frac{w_i^{-1}}{w_i^{-1} + w_j^{-1}}\, \alpha \left(\|\mathbf{x}_j - \mathbf{x}_i\| - L_{ij}\right)\hat{\mathbf{u}}_{ij}, \\
-  \Delta \mathbf{x}_j &= -\frac{w_j^{-1}}{w_i^{-1} + w_j^{-1}}\, \alpha \left(\|\mathbf{x}_j - \mathbf{x}_i\| - L_{ij}\right)\hat{\mathbf{u}}_{ij},
-\end{align}
-where inverse-mass weights $w_i = \max(s_i, 0.05)^p$ anchor high-confidence detections while drawing uncertain or partially occluded endpoints smoothly back onto the bone manifold. Separating spatial projection ($\lambda_t = 0$) from temporal damping ($\lambda_t = 0.15$) lets experimentalists preserve sharp kinematics in sub-pixel calibrated rigs while suppressing severe triangulation noise in noisier recordings.
-
-\subsection{Cross-Species Body Alignment, Inverse Kinematics, and Antagonistic Muscle Forces}
-
-\paragraph{Cross-schema normalization and Kabsch trunk alignment.}
-Behavioral laboratories rarely share identical keypoint names, length units, or animal sizes: volumetric DANNCE and Rat7M exports report millimeter landmarks such as anterior head, spine segments, and hand/foot sites, whereas Anipose, LocoMouse, SLEAP, and MuJoCo use distinct labels in meters or centimeters. To eliminate tedious manual preprocessing, our ingestion stage maps case-insensitive aliases across these common conventions onto canonical rodent anatomy, bridges brief tracking dropouts by linear interpolation across missing frames, and inspects the temporal median of pairwise cranial and trunk distances relative to canonical Rat~v2 proportions ($d_{\mathrm{obs}} / d_{\mathrm{ref}}$). This automatically identifies both measurement units (millimeters if $>15\times$ canonical, centimeters if $>2.5\times$, else meters) and isotropic Sim(3) body scale $s$. Scales near unity ($s \in [0.80, 1.25]$) snap to $1.0$ to preserve canonical rat calibration, whereas a 25\,g laboratory mouse is automatically detected at $s \approx 0.35$.
-
-To construct an egocentric body frame without leaking limb motion into trunk pose, we align the seven rigid anterior and cranial landmarks (torso center, thorax, neck, head, nose, and both ears) onto canonical local coordinates $\mathbf{L}_k$ via Kabsch singular value decomposition ($\mathbf{H} = \sum_k \bar{\mathbf{L}}_k \bar{\mathbf{W}}_k^\top = \mathbf{U}\boldsymbol{\Sigma}\mathbf{V}^\top$, $\mathbf{R} = \mathbf{V}\mathrm{diag}(1,1,\det(\mathbf{V}\mathbf{U}^\top))\mathbf{U}^\top$). Estimating root translation from the full seven-landmark centroid $\mathbf{r} = \bar{\mathbf{W}} - \mathbf{R}\bar{\mathbf{L}}$ rather than a single torso marker attenuates root-position jitter by $\sqrt{7} \approx 2.65\times$, preventing common-mode noise from masquerading as synchronous paw motion. Transforming posterior trunk and paw coordinates into body-local space $\mathbf{p}_{\mathrm{loc}} = \mathbf{R}^\top(\mathbf{p}_w - \mathbf{r})$, we recover lumbar bending and all four limb joint chains (8~DOFs per forelimb, 6~DOFs per hindlimb; 31 locomotion DOFs in total) from sagittal excursion $\Delta x$, lateral abduction $\Delta y$, and paw elevation above a robust sequence ground plane ($z_{\mathrm{ground}} = P_{15}(z_{\mathrm{paws}}) - 4$\,mm), strictly clamped within physiological Rat~v2 joint limits.
-
-\paragraph{Exact closed-form muscle-force inversion.}
-In Rat NCAP~\cite{bhattasali2026ratncap}, every joint $j \in \{1,\dots,31\}$ is actuated by an antagonistic flexor--extensor pair of linear spring muscles whose reparameterized stiffnesses $(k_{f,j}, k_{e,j})$ and offsets $(c_{f,j}, c_{e,j})$ match exact equilibrium at co-activation $a_f = a_e = 1, q = q_{\mathrm{eq}}$:
-\begin{align}
-  \tau_j &= a_{e,j} A_j(q_j) - a_{f,j} B_j(q_j) - k_{d,j} \dot{q}_j, \\
-  A_j(q_j) &= k_{e,j}(q^{\mathrm{hi}}_j - q_j + c_{e,j}) \ge 0, \nonumber\\
-  B_j(q_j) &= k_{f,j}(q_j - q^{\mathrm{lo}}_j + c_{f,j}) \ge 0. \nonumber
-\end{align}
-Recovering two muscle activations $(a_{f,j}, a_{e,j}) \in [0,1]^2$ from a single required surrogate torque $\tau_{\mathrm{req},j} = I_j \ddot{q}_j + d_j \dot{q}_j$ is mathematically underdetermined because opposing muscles can co-contract without altering net torque. Rather than running slow iterative optimization at every frame, we formulate the strictly convex minimum-deviation problem around physiological baseline tone $c_0 = 0.45$:
-\begin{equation}
-  \min_{a_e, a_f \in [0,1]} \tfrac{1}{2}\!\big[(a_e - c_0)^2 + (a_f - c_0)^2\big]
-  \;\;\text{s.t.}\;\; A a_e - B a_f = y,
-\end{equation}
-with $y = \tau_{\mathrm{req}} + k_d \dot{q}$. Because the objective is quadratic with one linear equality constraint, its unique global optimum admits an $O(1)$ closed-form KKT solution:
-\begin{equation}
-  \lambda^\star = \frac{y - (A - B)c_0}{A^2 + B^2}, \;\; a_e^\star = c_0 + \lambda^\star A, \;\; a_f^\star = c_0 - \lambda^\star B,
-\end{equation}
-followed by exact active-set projection onto $[0,1]^2$ whenever a muscle saturates. This reproduces feasible surrogate torques to machine precision ($0.0000$\,Nm residual) while reporting positive and negative mechanical power $P^\pm = \sum_j (\tau_j \dot{q}_j)^\pm$, effective joint stiffness $k_{\mathrm{eff},j} = a_{e,j} k_{e,j} + a_{f,j} k_{f,j}$, and Cost of Transport $\mathrm{CoT} = \overline{|P|} / (mg\bar{v})$.
-
-\subsection{Inferring Hidden Spinal Circuit States from Freely Moving Kinematics}
-
-A central goal of behavioral phenotyping is to infer hidden neural circuit alterations non-invasively from gait videos. Doing so reliably in the presence of realistic 3D tracking jitter requires overcoming three distinct failure modes that quietly break naive kinematic classifiers:
-
-\begin{enumerate}[leftmargin=*,itemsep=1.4pt,topsep=2pt]
-  \item \textbf{Rayleigh velocity inflation.} Naive frame-to-frame speed $\|\mathbf{r}_{t+1}-\mathbf{r}_t\|/\Delta t$ rectifies isotropic tracking noise into a strictly positive speed bias of $\frac{\sqrt{\pi}}{2}\frac{\sqrt{2}\sigma_r}{\Delta t} \approx 0.13$\,m/s at $\sigma_{\mathrm{3D}}=4$\,mm, turning stationary animals into apparent walkers. Computing median displacement velocity over a stride-scale window $W = \lfloor 0.20/\Delta t \rfloor$ reduces phantom speed tenfold without biasing steady progression.
-  \item \textbf{Broadband phase noise and high-frequency mouse cadences.} Under 3D jitter, vertical paw clearance ($\sim$15--24\,mm in rats; $\sim$5--8\,mm in mice) carries more than an order of magnitude higher signal-to-noise ratio than noisy horizontal hip excursion. After interpolating occluded frames, we identify dominant step frequency across $f_{\mathrm{step}} \in [0.8, \min(14.0, 0.48/\Delta t)]$\,Hz---spanning both 1.7--5.5\,Hz rats and 2.5--12\,Hz mice~\cite{bellardita2015v0}---extract amplitude-weighted circular interlimb phase offsets $(\phi_{\mathrm{FL}}, \phi_{\mathrm{HL}}, \phi_{\mathrm{HR}})$ relative to the front-right paw via bandpass Hilbert analysis around $[0.55 f_{\mathrm{step}}, 1.65 f_{\mathrm{step}}]$, and estimate stance duty factor $\beta$ using an edge-preserving three-tap rolling median.
-  \item \textbf{The walk-versus-trot symmetry boundary.} Tracking jitter depresses apparent duty factor $\beta$ below $0.72$, forcing classification to rely on diagonal-couplet synchrony $d_{\mathrm{diag}} = \tfrac{1}{2}[d_\circ(\phi_{\mathrm{HL}}, 0) + d_\circ(\phi_{\mathrm{HR}}, \phi_{\mathrm{FL}})]$. Because an ideal four-beat lateral-sequence walk has $d_{\mathrm{diag}} = 0.25$, a loose cutoff ($d_{\mathrm{diag}} < 0.24$) leaves virtually zero noise margin and collapses walks into trots. Setting the decision boundary at the principled Hildebrand midpoint $d_{\mathrm{diag}} < 0.18$ cleanly separates diagonal trots ($0.00\text{--}0.12$) from four-beat walks ($0.23\text{--}0.25$) even under substantial vertical noise.
+\paragraph{Contributions.}
+\begin{enumerate}[leftmargin=*,itemsep=1pt,topsep=1.5pt]
+  \item \textbf{Calibrated 3D lifting with geometric and outlier guarantees (Section~\ref{sec:exp1}):} We combine damped analytic $2\times 2$ Newton--Raphson Brown--Conrady undistortion~\cite{conrady1919decentered,brown1966decentering}, calibrated-ray DLT~\cite{hartley2004mvg}, two-view minimal-subset consensus with Huber Levenberg--Marquardt~\cite{huber1964robust}, view-count-weighted rigid PBD~\cite{muller2007pbd}, and gap imputation, proving an irreducible zero-noise bias lower bound for non-rigid all-edge constraints (Proposition~\ref{prop:pbd}) and separating spatial bone projection from zero-phase temporal filters across $N=24$ independent trajectories and non-circular MuJoCo \code{mj\_ray} depth maps.
+  \item \textbf{Emergent coupled mammalian spinal dynamics and matched-speed MuJoCo actuators (Section~\ref{sec:exp2}):} Replacing lookup-based phase schedules with a coupled 4-limb Danner--Bellardita--Kiehn spinal phase ODE~\cite{talpalar2013v0,bellardita2015v0,danner2017spinal} produces emergent walk--trot--gallop--bound transitions, all five canonical $V0_d$/$V0_v$/$V3$ genetic dissociation phenotypes, and mean-preserving lognormal noise variance, while matched-speed ($N=5$ seeds) unsupported MuJoCo actuation verifies exact Proposition~\ref{prop:kkt}(2) KKT spring-muscle realization ($0.000$\,mN$\cdot$m tracking error) versus fixed-gain and stiff torque control.
+  \item \textbf{Exact KKT muscle inversion, Rayleigh speed-bias theory, and zero-skyhook MuJoCo audits (Section~\ref{sec:exp3}):} We prove exact KKT spring-muscle optimality and its pose-dependent feasibility envelope (Proposition~\ref{prop:kkt}), and derive the exact 2D Rayleigh speed-bias floor for multi-landmark centroids versus Kabsch root lever-arm variance (Proposition~\ref{prop:rayleigh}). We audit posture-centered \code{qpos} two-link IK and per-limb contact-masked torques against 100\%-unsupported MuJoCo~3.5.0 rats and Buckingham-$\Pi$ scaled millimeter-unit mice~\cite{alexander1983froude}, test zero-shot transfer to a distinct 26-DOF mouse model, and contrast isometric Froude scaling against species-calibrated mouse threshold normalization ($0.78$\,m/s)~\cite{heglund1988speed,bellardita2015v0}.
+  \item \textbf{Dale-compliant \emph{Drosophila} connectomics, bidirectional DN identification, spiking MB plasticity, and MaleCNS-scale CPU pre-CSR (Section~\ref{sec:exp4}):} We eliminate Dale's-law and anatomical violations across 56 cell types (including anatomical \code{MDN} $\to$ \code{Pair1} $\dashv$ \code{DNp09} arrest~\cite{carreirarosario2018mdn}) and close the bidirectional loop with 99.2\% blind 6-descending-neuron kinematic identification under a unified leg+wing schema. We isolate synaptic multiplicity from spiking dynamics in a $2\times 2$ factorial design ($N=30$ connectomes, 60\,ms window average), validate 10-seed shuffled-order compartmentalized LTD~\cite{hige2015mb,cohn2015mb} with spiking Kenyon cells and APL gating~\cite{caron2013random,lin2014apl}, and run complete 166,691-neuron \code{float32} LIF pre-CSR substeps $24.2\times$ faster than full scans in 136.69\,MB live RAM.
 \end{enumerate}
 
-A further obstacle arises when transferring a rat spinal classifier to mice: a 25\,g mouse trots and bounds at markedly lower absolute speeds than a 360\,g rat. Rather than re-tuning species-specific speed cutoffs, we appeal to Alexander \& Jayes' classic \emph{Froude dynamic similarity hypothesis}~\cite{alexander1983froude}, which predicts that geometrically similar quadrupeds transition between gaits at matched dimensionless Froude numbers $\mathrm{Fr} = v^2 / (gL)$. Using the automatically inferred body scale $s = L / L_{\mathrm{rat}}$, we map physical speed $\bar{v}$ to canonical Froude-equivalent speed $\tilde{v} = \bar{v} / \sqrt{s}$. Combining $\tilde{v}$ with left--right synchrony $S_{\mathrm{LR}} = 1 - 2\min(0.5, \tfrac{1}{2}[d_\circ(\phi_{\mathrm{FL}}, 0) + d_\circ(\phi_{\mathrm{HL}}, \phi_{\mathrm{HR}})])$ yields inferred brainstem drive $\hat{c} = \mathrm{clip}(\tilde{v}, 0, 1)$ and two mechanistic commissural integrity indices grounded in Bellardita \& Kiehn~\cite{bellardita2015v0} and Danner et~al.~\cite{danner2017spinal}:
+% =========================================================================
+\section{Related Work}
+% =========================================================================
+
+\paragraph{Multi-view 3D pose lifting and spatiotemporal filtering.}
+Calibrated multi-camera pipelines such as Anipose~\cite{karashchuk2021anipose}, DANNCE~\cite{dunn2021dannce}, and PAIR-R24M~\cite{marshall2021pair} reconstruct 3D animal skeletons via triangulated 2D detections or volumetric CNNs.
+In multi-view geometry~\cite{hartley2004mvg}, robust triangulation typically pairs Huber M-estimation~\cite{huber1964robust} with leave-one-out view pruning, while temporal post-processing relies on Savitzky--Golay polynomials~\cite{savitzky1964savgol}, zero-phase adaptive 1-Euro low-pass filters~\cite{casiez2012oneeuro}, or skeletal bone constraints~\cite{muller2007pbd}.
+Our lifting module directly tests where leave-one-out fails (two simultaneous outlier views), separates spatial rigid-bone PBD from temporal damping, and replaces divergent fixed-point lens inversion with damped $2\times 2$ Newton--Raphson~\cite{conrady1919decentered,brown1966decentering}.
+
+\paragraph{Mammalian spinal locomotor circuits and cross-species scaling.}
+Quadruped gait organization follows classical Hildebrand phase diagrams~\cite{hildebrand1965gaits,hildebrand1976gaits} and dynamic similarity laws~\cite{alexander1983froude,heglund1988speed}, while genetic ablation studies in mice establish distinct speed-dependent roles for inhibitory $V0_d$ and excitatory-to-inhibitory $V0_v$ commissural interneurons~\cite{talpalar2013v0,bellardita2015v0,machado2015locomouse}, and computational and experimental analyses examine excitatory $V3$ synchronization across fast gaits~\cite{danner2017spinal,zhang2022v3}.
+Recent embodied models pair anatomical MuJoCo bodies~\cite{todorov2012mujoco} with reinforcement learning~\cite{aldarondo2024virtualrodent,zhang2025mimicmjx} or biologically constrained NCAP priors~\cite{bhattasali2022ncap,bhattasali2026ratncap}.
+We bridge these traditions by exposing both an emergent coupled spinal ODE and a blind inverse diagnostic audited against unsupported floating-base MuJoCo physics.
+
+\paragraph{\emph{Drosophila} connectomics, Mushroom Body memory, and whole-CNS simulation.}
+Complete wiring diagrams of the adult fly brain~\cite{dorkenwald2024flywire}, ventral nerve cord~\cite{takemura2024manc}, and full male CNS~\cite{berg2026malecns} have enabled leaky integrate-and-fire (LIF) brain simulations~\cite{shiu2024drosophilalif} and biomechanical fly simulators~\cite{wangchen2024neuromechfly2,vaxenburg2025flybody}, complementing circuit dissections of descending-neuron action selection such as \code{MDN}--\code{Pair1} walking reversal~\cite{carreirarosario2018mdn}.
+In parallel, olfactory associative learning in the Mushroom Body relies on random projection-neuron expansion~\cite{caron2013random}, APL-enforced 5\% Kenyon-cell sparsity~\cite{lin2014apl}, and dopamine-gated compartmentalized long-term depression (LTD) at KC-to-MBON synapses~\cite{hige2015mb,cohn2015mb}.
+Our framework unifies Dale-compliant descending sensorimotor control, spiking compartmentalized LTD, blind kinematic descending-neuron inference, and a zero-SciPy event-driven presynaptic CSR engine sized for the full 166,691-neuron male CNS.
+
+% =========================================================================
+\section{Methods and Theoretical Guarantees}
+% =========================================================================
+
+All algorithms reside in Annolid's pure-NumPy core (\code{annolid/simulation/}), importing zero optional ML or physics packages at module import time.
+To keep notation unambiguous across domains, we denote 2D detector noise by $\sigma_{\mathrm{px}}$, 3D keypoint noise by $\sigma_{\mathrm{3D}}$ (with horizontal component $\sigma_{xy}$), lognormal synaptic noise by $\sigma_{\mathrm{syn}}$, and Huber scale by $\delta_{\mathrm{H}}$.
+
+\subsection{Multi-View 3D Lifting, Consensus Triangulation, and Rigid PBD}
+
+\paragraph{Damped $2\times 2$ Newton--Raphson undistortion.}
+Given normalized coordinates $(x,y)$ and Brown--Conrady distortion $\mathbf{d}=(k_1,k_2,p_1,p_2,k_3)$~\cite{conrady1919decentered,brown1966decentering}, the forward map $\mathbf{f}_{\mathbf{d}}(x,y)=(x_d,y_d)$ satisfies
+\begin{equation}
+  \begin{bmatrix} x_d \\ y_d \end{bmatrix}
+  = \rho(r^2)\begin{bmatrix} x \\ y \end{bmatrix}
+  + \begin{bmatrix} 2p_1 x y + p_2(r^2+2x^2) \\ p_1(r^2+2y^2) + 2p_2 x y \end{bmatrix},
+  \label{eq:brown_conrady}
+\end{equation}
+where $r^2=x^2+y^2$ and $\rho(r^2)=1+k_1 r^2+k_2 r^4+k_3 r^6$.
+Because naive fixed-point iteration oscillates or diverges near wide-angle corners where the Jacobian departs from the identity, we invert~\eqref{eq:brown_conrady} via damped Gauss--Newton updates on the analytic $2\times 2$ Jacobian $\mathbf{J}=\partial\mathbf{f}_{\mathbf{d}}/\partial(x,y)$:
+\begin{equation}
+  \Delta\mathbf{x} = -\bigl(\mathbf{J}^\top\mathbf{J}+\lambda_{\mathrm{GN}}\mathbf{I}_2\bigr)^{-1}\mathbf{J}^\top\bigl(\mathbf{f}_{\mathbf{d}}(\mathbf{x})-\mathbf{x}_d\bigr),
+  \label{eq:newton_undistort}
+\end{equation}
+with monotone backtracking acceptance on $\|\mathbf{f}_{\mathbf{d}}(\mathbf{x})-\mathbf{x}_d\|_2^2$ and adaptive damping $\lambda_{\mathrm{GN}}>0$.
+
+\paragraph{Calibrated-ray DLT, two-view consensus, and Huber Levenberg--Marquardt.}
+For camera $m\in\{1,\dots,M\}$ with pinhole projection $\pi_m:\mathbb{R}^3\to\mathbb{R}^2$, undistorted pixel detection $\mathbf{u}_m\in\mathbb{R}^2$ from~\eqref{eq:newton_undistort}, and extrinsics $[\mathbf{R}_m\mid\mathbf{t}_m]$, calibrated-ray DLT~\cite{hartley2004mvg} minimizes algebraic ray residuals on normalized camera coordinates (avoiding pixel-scale conditioning skew) and enforces cheirality $z_m = (\mathbf{R}_m\mathbf{X}+\mathbf{t}_m)_3 > 10^{-6}$ (flagged explicitly via \code{cheiral} in diagnostics).
+When $M\ge 3$ and outlier gating threshold $\tau_{\mathrm{px}}$ is active, standard leave-one-out pruning fails whenever two cameras are simultaneously corrupted, because every $(M-1)$-view subset retains an outlier.
+We therefore solve minimal two-view hypotheses across all $\binom{M}{2}$ cheiral camera pairs, selecting the consensus inlier set $\mathcal{I}\subseteq\{1,\dots,M\}$ via lexicographic inlier-cardinality maximization with truncated quadratic (MSAC) tie-breaking, and refine $\mathbf{X}\in\mathbb{R}^3$ via Huber Levenberg--Marquardt~\cite{huber1964robust} with strict objective acceptance:
+\begin{equation}
+  \min_{\mathbf{X}\in\mathbb{R}^3}\;\sum_{m\in\mathcal{I}} \omega_m\,\rho_{\delta_{\mathrm{H}}}\!\Bigl(\bigl\|\pi_m(\mathbf{X})-\mathbf{u}_m\bigr\|_2\Bigr),
+  \label{eq:huber_lm}
+\end{equation}
+where $\omega_m\in(0,1]$ is the 2D keypoint confidence and $\rho_{\delta_{\mathrm{H}}}$ is the Huber loss with scale $\delta_{\mathrm{H}}$ (default 4.0\,px; note that fixed $\delta_{\mathrm{H}}$ trades slight L1-regime efficiency on high-noise outlier-free Gaussian sweeps for outlier robustness).
+Each triangulated 3D landmark refined by~\eqref{eq:huber_lm} receives a view-count-weighted confidence $\kappa_{3\mathrm{D}} = \bar{\omega}_{\mathcal{I}}\cdot(|\mathcal{I}|/M)$, where $\bar{\omega}_{\mathcal{I}}$ is the mean inlier 2D confidence, so landmarks supported by fewer cameras yield gracefully during downstream skeletal projection.
+Short temporal occlusions ($|\mathcal{I}|<2$) up to 8 frames are linearly imputed across frame-index spacing (with 2-frame boundary hold) at low confidence ($\kappa_{3\mathrm{D}}=0.20$) prior to skeletal refinement.
+
+\paragraph{Confidence-weighted rigid PBD and irreducible articulated bias.}
+Given a graph $\mathcal{E}$ of anatomical edges with sequence-median reference lengths $\bar{L}_{ij}$, confidence-weighted position-based dynamics (PBD)~\cite{muller2007pbd} iteratively projects each edge $(i,j)\in\mathcal{E}$ by splitting the length correction $(d_{ij}-\bar{L}_{ij})$ inversely proportional to endpoint confidences $\kappa_i,\kappa_j$, combined with optional temporal damping $\lambda_t\in[0,1)$.
+Crucially, constraining articulated limb chords whose true Euclidean separation varies over the gait cycle introduces unavoidable bias even on noise-free detections:
+
+\begin{proposition}[Zero-noise MAD lower bound for articulated PBD]
+\label{prop:pbd}
+Let $\mathbf{X}^{\star}_t\in\mathbb{R}^{|V|\times 3}$ be a noise-free 3D skeleton sequence with true edge distances $d^{\star}_{ij}(t)=\|\mathbf{X}^{\star}_{t,i}-\mathbf{X}^{\star}_{t,j}\|_2$ and constant PBD targets $\bar{L}_{ij}=\mathrm{Med}_t(d^{\star}_{ij}(t))$.
+Suppose $\hat{\mathbf{X}}_t$ satisfies all distance constraints exactly ($\|\hat{\mathbf{X}}_{t,i}-\hat{\mathbf{X}}_{t,j}\|_2=\bar{L}_{ij}$ for all $(i,j)\in\mathcal{E}$).
+If $\mathcal{E}$ contains a subset of articulated edges $\mathcal{E}_{\mathrm{art}}\subseteq\mathcal{E}$ of maximum vertex degree $\Delta_{\mathrm{art}}\le 2$, then the mean per-joint position error obeys
+\begin{equation}
+  \frac{1}{T|V|}\sum_{t=1}^{T}\sum_{v\in V}\|\hat{\mathbf{X}}_{t,v}-\mathbf{X}^{\star}_{t,v}\|_2
+  \;\ge\;
+  \frac{1}{2|V|}\sum_{(i,j)\in\mathcal{E}_{\mathrm{art}}}\mathrm{MAD}\!\bigl(d^{\star}_{ij}\bigr),
+  \label{eq:pbd_lower_bound}
+\end{equation}
+where $\mathrm{MAD}(d^{\star}_{ij}) = \frac{1}{T}\sum_{t=1}^{T}|d^{\star}_{ij}(t)-\bar{L}_{ij}|$ denotes the mean absolute deviation from the sequence median.
+\end{proposition}
+
+\begin{proof}
+For any frame $t$ and edge $(i,j)\in\mathcal{E}_{\mathrm{art}}$, the reverse triangle inequality gives
 \begin{align}
-  I_{V0} &= \begin{cases} 1 - S_{\mathrm{LR}} & \text{if } \tilde{v} \in [0.16, 0.66]\text{\,m/s}, \\ 1 & \text{otherwise}, \end{cases} \\
-  I_{V3} &= \begin{cases} S_{\mathrm{LR}} & \text{if } \tilde{v} > 0.66\text{\,m/s}, \\ 1 & \text{otherwise}. \end{cases}
+  |d^{\star}_{ij}(t)-\bar{L}_{ij}|
+  &= \bigl|\|\mathbf{X}^{\star}_{t,i}-\mathbf{X}^{\star}_{t,j}\|_2 - \|\hat{\mathbf{X}}_{t,i}-\hat{\mathbf{X}}_{t,j}\|_2\bigr| \nonumber\\
+  &\le \|\hat{\mathbf{X}}_{t,i}-\mathbf{X}^{\star}_{t,i}\|_2 + \|\hat{\mathbf{X}}_{t,j}-\mathbf{X}^{\star}_{t,j}\|_2.
+  \label{eq:pbd_tri}
 \end{align}
-Premature left--right synchrony inside the moderate trot regime ($I_{V0} \to 0$) diagnoses a $V0$ commissural deficit, whereas persistent alternation at high galloping speeds ($I_{V3} \to 0$, $\tilde{v} \ge 0.72$\,m/s) diagnoses a $V3$ synchrony deficit.
+Because every vertex is incident to at most $\Delta_{\mathrm{art}}\le 2$ edges in $\mathcal{E}_{\mathrm{art}}$, summing~\eqref{eq:pbd_tri} over $(i,j)\in\mathcal{E}_{\mathrm{art}}$ counts each vertex norm $\|\hat{\mathbf{X}}_{t,v}-\mathbf{X}^{\star}_{t,v}\|_2$ at most twice.
+Dividing by $2|V|$ and averaging over $t=1,\dots,T$ establishes~\eqref{eq:pbd_lower_bound}.
+\end{proof}
 
-\subsection{Connectome-Constrained Spiking Control, Causal Perturbations, and Olfactory Memory}
+Proposition~\ref{prop:pbd} explains why Annolid restricts default skeletal constraints to the 11 rigid cranial--axial segments $\mathcal{E}_{\mathrm{rig}}$ (12 landmarks, $\mathrm{MAD}\approx 0$) while leaving the 4 articulated paws free of rigid torso-chord tethers.
 
-To bring the same bidirectional workflow to invertebrate neuroethology, Annolid compiles \emph{Drosophila} Brain+VNC wiring diagrams---ranging from compact 55-population canonical circuits (79 pathways) and individual-neuron spiking expansions (1,470 neurons, 15,860 synapses; 1,534 neurons and 16,340 synapses with associative plasticity) to external MaleCNS~v1.0, FlyWire, and MANC connectivity tables---into $O(|E|)$ Compressed Sparse Row (CSR) synaptic operators. Synaptic weights respect \emph{Drosophila} neurotransmitter polarity (acetylcholine $+1$, GABA $-1$, central glutamate-gated chloride channels $-0.6$, neuromuscular glutamate $+1$, octopamine $+0.85$, dopamine $+0.5$, and serotonin $-0.3$). In spiking mode, each neuron integrates biophysical Leaky Integrate-and-Fire dynamics ($V_{\mathrm{rest}}=-52$\,mV, $V_{\mathrm{th}}=-45$\,mV, refractory period $\tau_{\mathrm{ref}}=2.2$\,ms, synaptic decay $\tau_{\mathrm{syn}}=5$\,ms, substep $\Delta t_{\mathrm{sub}}=0.2$\,ms) with event-driven sparse spike propagation.
+\subsection{Cross-Species Sim(3) Scaling, Analytical Limb IK, and Exact KKT Muscle Inversion}
 
-Four experimental neuroscience interventions operate natively on these networks: timed Chrimson optogenetic depolarization of any chosen cell class; graded Kir2.1 hyperpolarizing silencing ($k \in [0,1]$ across both rate and spiking substeps); Dale's-law sign-preserving multiplicative synaptic variability ($\max(0.05, 1+\sigma\epsilon)$); and three-factor dopaminergic Mushroom Body plasticity. Beyond a canonical two-odor reversal circuit, we implement a high-dimensional sparse olfactory memory modeled directly on \emph{Drosophila} Mushroom Body anatomy: 50 antennal-lobe Projection Neurons (PNs) project randomly onto $N_{\mathrm{KC}} = 2{,}000$ Kenyon cells with 6 input claws per KC, an Anterior Paired Lateral (APL) global GABAergic interneuron enforces exact 5\% winner-take-all sparsity ($100$ active KCs per odor), and per-KC eligibility traces ($\tau_e = 90$\,ms) drive 4,000 online plastic synapses onto approach and avoidance output neurons (MBONs) under opposing PAM (reward) and PPL1 (punishment) dopaminergic reinforcement: $\Delta w_{k,\mathrm{app}} = \eta e_k (\mathrm{PAM}-\mathrm{PPL1})\Delta t$, $\Delta w_{k,\mathrm{avd}} = -\Delta w_{k,\mathrm{app}}$, bounded in $[0.15, 2.50]$.
+\paragraph{Axial Sim(3) scaling and Kabsch fallback.}
+To ingest heterogeneous 3D schemas (Rat~v2, DANNCE/PAIR-R24M millimeters, Anipose, and 26-DOF \code{mouse\_mujoco.py} via \code{kp\_} prefix stripping and hip-midpoint \code{pelvis} synthesis), \code{estimate\_rodent\_body\_scale} computes median axial trunk segment lengths prioritized over allometric ear width, supports explicit \code{units} (\code{auto}, \code{m}, \code{cm}, \code{mm}, detecting millimeter scales at $>50\times$ and centimeter scales at $>10\times$ the rat reference), narrows the rat unit-snap band to $[0.85,1.18]$, and exposes \code{raw\_body\_scale\_unsnapped}.
+Root orientation is estimated via Kabsch SVD~\cite{kabsch1976rotation} whenever bilateral ear landmarks provide sufficient cross-axis singular value ($s_2>0.010$\,m), and automatically falls back to gravity-aligned yaw--pitch (exact zero roll) when only midline landmarks exist, preventing collinear roll singularities.
+For sagittal limb kinematics, we expose both a 31-DOF kinematic synergy mapping and an exact closed-form two-link planar IK solver (\code{solve\_quadruped\_2link\_sagittal\_ik}) that maps hip/shoulder and knee/elbow angles into posture-centered Rat~v2 \code{qpos} offsets relative to nominal standing geometry without clipping elbows or knees against joint limits.
+
+\paragraph{Exact KKT antagonistic spring-muscle inversion.}
+In Rat NCAP~\cite{bhattasali2026ratncap}, each joint $j$ with angle $q_j\in[q_j^{\mathrm{lo}},q_j^{\mathrm{hi}}]$, rest angle $q_{\mathrm{eq},j}\in(q_j^{\mathrm{lo}},q_j^{\mathrm{hi}})$, stiffness $k_{\mathrm{eq},j}>0$, and viscous damping $b_j>0$ is actuated by antagonistic flexor and extensor linear springs ($k_{f,j},k_{e,j}>0$) with non-negative normalized activations $u_{f,j},u_{e,j}\in[0,1]$:
+\begin{equation}
+  \tau_j = u_{e,j}\,A_j(q_j) - u_{f,j}\,B_j(q_j) - b_j\dot{q}_j,
+  \label{eq:spring_muscle}
+\end{equation}
+where $A_j(q_j)=k_{e,j}\max(0,\,x_{e,j}(q_j))$ and $B_j(q_j)=k_{f,j}\max(0,\,x_{f,j}(q_j))$, with tendon extensions $x_{e,j}(q_j):=q_j^{\mathrm{hi}}-q_j+c_{e,j}$ and $x_{f,j}(q_j):=q_j-q_j^{\mathrm{lo}}+c_{f,j}$, and slack offsets $c_{f,j}=\tau_{\max,j}/k_{f,j}-(q_j^{\mathrm{hi}}-q_j^{\mathrm{lo}})$ and $c_{e,j}=\tau_{\max,j}/k_{e,j}-(q_j^{\mathrm{hi}}-q_j^{\mathrm{lo}})$.
+Given required inverse-dynamics torque $\tau_j^{\mathrm{req}}$ ($|\tau_j^{\mathrm{req}}|\le\tau_{\max,j}$) under~\eqref{eq:spring_muscle} and baseline co-contraction $u_0\in[0,1]$, we minimize activation energy around $(u_0,u_0)$:
+
+\begin{proposition}[Exact KKT spring-muscle optimality and feasibility envelope]
+\label{prop:kkt}
+Consider the box-constrained quadratic program for joint $j$ at state $(q_j,\dot{q}_j)$ with target spring torque $y_j=\tau_j^{\mathrm{req}}+b_j\dot{q}_j$:
+\begin{equation}
+  \begin{gathered}
+    \min_{u_{e,j},u_{f,j}\in[0,1]}\;\tfrac{1}{2}(u_{e,j}-u_0)^2+\tfrac{1}{2}(u_{f,j}-u_0)^2 \\
+    \text{subject to}\quad A_j u_{e,j} - B_j u_{f,j} = y_j.
+  \end{gathered}
+  \label{eq:kkt_qp}
+\end{equation}
+\begin{enumerate}[leftmargin=*,itemsep=1pt,topsep=1pt]
+  \item \emph{Feasibility and non-reversal:} With equilibrium-balanced spring constants $k_{f,j}=k_{\mathrm{eq},j}(q_{\mathrm{eq},j}-q_j^{\mathrm{lo}})/(q_j^{\mathrm{hi}}-q_j^{\mathrm{lo}})$ and $k_{e,j}=k_{\mathrm{eq},j}(q_j^{\mathrm{hi}}-q_{\mathrm{eq},j})/(q_j^{\mathrm{hi}}-q_j^{\mathrm{lo}})$ (which yield $\tau_j(q_{\mathrm{eq},j})=0$ at $u_e=u_f=1, \dot{q}_j=0$), non-negative tendon extensions $x_{f,j}(q_j),x_{e,j}(q_j)\ge 0$ hold for all $q_j\in[q_j^{\mathrm{lo}},q_j^{\mathrm{hi}}]$ (equivalently $c_{f,j},c_{e,j}\ge 0$) if and only if
+  \begin{equation}
+    \tau_{\max,j} \;\ge\; k_{\mathrm{eq},j}\max\bigl(q_{\mathrm{eq},j}-q_j^{\mathrm{lo}},\;q_j^{\mathrm{hi}}-q_{\mathrm{eq},j}\bigr).
+    \label{eq:kkt_feas_env}
+  \end{equation}
+  \item \emph{Exact KKT optimum:} Whenever $A_j^2+B_j^2>0$ and $y_j\in[-B_j,A_j]$ (with $|\tau_j^{\mathrm{req}}|\le\tau_{\max,j}$), the unique global optimum of~\eqref{eq:kkt_qp} is obtained in $O(1)$ time by evaluating the unconstrained multiplier $\lambda^{\star} = \bigl(y_j - (A_j-B_j)u_0\bigr)/(A_j^2+B_j^2)$, setting $(u_{e,j},u_{f,j})=(u_0+\lambda^{\star}A_j,\,u_0-\lambda^{\star}B_j)$, and---if one variable exceeds $[0,1]$---clamping that variable to its active bound and solving the remaining linear equality directly, achieving zero torque residual $|\tau_j-\tau_j^{\mathrm{req}}|=0$.
+\end{enumerate}
+\end{proposition}
+
+\begin{proof}
+For part (1), $x_{f,j}(q_j)\ge 0$ for all $q_j\in[q_j^{\mathrm{lo}},q_j^{\mathrm{hi}}]$ iff $c_{f,j}\ge 0$; substituting $k_{f,j}>0$ yields $\tau_{\max,j}\ge k_{f,j}(q_j^{\mathrm{hi}}-q_j^{\mathrm{lo}})=k_{\mathrm{eq},j}(q_{\mathrm{eq},j}-q_j^{\mathrm{lo}})$.
+Symmetrically, $x_{e,j}(q_j)\ge 0$ on $[q_j^{\mathrm{lo}},q_j^{\mathrm{hi}}]$ iff $c_{e,j}\ge 0 \iff \tau_{\max,j}\ge k_{\mathrm{eq},j}(q_j^{\mathrm{hi}}-q_{\mathrm{eq},j})$, proving~\eqref{eq:kkt_feas_env}.
+When~\eqref{eq:kkt_feas_env} is violated (as occurs in upstream Rat~NCAP parameters on \code{finger\_L/R}, where $c_{f}=-0.5329$\,rad induces a $30.5^\circ$ flexor slack zone), clamping $x_{f,j},x_{e,j}\ge 0$ prevents unphysical negative-tension sign reversals.
+For part (2), the objective in~\eqref{eq:kkt_qp} is strictly convex over the nonempty compact line segment $\mathcal{F}_j=\{(u_e,u_f)\in[0,1]^2 : A_j u_e - B_j u_f = y_j\}$ whenever $y_j\in[-B_j,A_j]$.
+By the Karush--Kuhn--Tucker conditions~\cite{kuhn1951nonlinear}, stationarity requires $u_{e,j}-u_0-\lambda A_j+\mu_{e}^{+}-\mu_{e}^{-}=0$ and $u_{f,j}-u_0+\lambda B_j+\mu_{f}^{+}-\mu_{f}^{-}=0$.
+If the unconstrained projection $(u_e^{\star},u_f^{\star})=(u_0+\lambda^{\star}A_j,u_0-\lambda^{\star}B_j)$ lies in $[0,1]^2$, all box multipliers vanish and it is the unique minimizer.
+Moreover, both coordinates cannot simultaneously violate $[0,1]$ when $y_j\in[-B_j,A_j]$ and $u_0\in[0,1]$: if $\lambda^{\star}>0$ yielded $u_e^{\star}>1$ and $u_f^{\star}<0$, then $y_j = A_j u_e^{\star} - B_j u_f^{\star} > A_j$ (contradiction; symmetrically for $\lambda^{\star}<0$).
+Hence at most one coordinate violates $[0,1]$; convexity on the 1D segment $\mathcal{F}_j$ ensures clamping that coordinate to its violated bound and solving for its partner via $(y_j+B_j u_{f,j})/A_j$ or $(A_j u_{e,j}-y_j)/B_j$ yields a feasible point in $[0,1]^2$ with strictly positive denominator, satisfying~\eqref{eq:kkt_qp} and $|\tau_j-\tau_j^{\mathrm{req}}|=0$ exactly.
+\end{proof}
+
+\subsection{Coupled Mammalian Spinal ODE and Centroid Speed-Bias Theory}
+
+\paragraph{Emergent 4-limb spinal phase ODE.}
+Rather than interpolating lookup-table phase schedules, \code{RatRhythm\allowbreak Generation\allowbreak Circuit} integrates four coupled limb oscillators $\theta_\ell\in[0,2\pi)$ ($\ell\in\{\mathrm{FL},\mathrm{FR},\mathrm{HL},\mathrm{HR}\}$) with 4-substep RK2 under dimensionless brainstem drive $c\in[0,1]$ (mapped linearly from target locomotor speed $v_{\mathrm{target}}$)~\cite{danner2017spinal,bellardita2015v0,talpalar2013v0}:
+\begin{align}
+  \dot{\theta}_\ell &= 2\pi f_0(c)\,\xi_\ell + \bigl(k_{\mathrm{sync},\ell}-k_{\mathrm{alt},\ell}\bigr)\sin(\theta_{\bar{\ell}}-\theta_\ell) \nonumber\\
+  &\;\;- k_{2}\sin\bigl(2(\theta_{\bar{\ell}}-\theta_\ell)\bigr) + k_{\mathrm{diag},\ell}\sin(\theta_{d(\ell)}-\theta_\ell) \nonumber\\
+  &\;\;+ k_{V3a,\ell}\sin(\theta_{d(\ell)}+\pi-\theta_\ell) \nonumber\\
+  &\;\;+ k_{\mathrm{hom,w},\ell}\sin(\theta_{h(\ell)}-\theta_\ell-\alpha_{h,\ell}) \nonumber\\
+  &\;\;+ k_{\mathrm{hom,b},\ell}\sin(\theta_{h(\ell)}-\theta_\ell-\pi) + s_{\mathrm{lead},\ell}\,\varepsilon_{\mathrm{esc}}(\theta_{\bar{\ell}}-\theta_\ell),
+  \label{eq:spinal_ode}
+\end{align}
+where $f_0(c)$ is baseline step frequency, $\xi_\ell = 0.85 + 0.15\,\eta_{\mathrm{osc},\ell}$ is a damped per-limb frequency factor (with composite lognormal multiplier $\eta_{\mathrm{osc},\ell}$), and $\bar{\ell}$, $h(\ell)$, and $d(\ell)$ denote contralateral, homolateral, and diagonal partners.
+Here $k_{\mathrm{alt},\ell}$ sums low-speed inhibitory $V0_d$ and sigmoidally recruited $V0_v$ commissural gains, $k_{\mathrm{sync},\ell}$ carries tonic plus high-speed $V3$ drive (with fore--hind asymmetry), and $k_2=0.35$ destabilizes $0$/$\pi$ into transitional gallop.
+In addition, $k_{\mathrm{diag},\ell}$ and forelimb ascending $k_{V3a,\ell}$ regulate diagonal trot versus bound coupling, $k_{\mathrm{hom,w},\ell},k_{\mathrm{hom,b},\ell}$ enforce walk ($\alpha_{h,\ell}=\pm\pi/2$) and bound ($\pi$) homolateral phasing (attenuated $0.4\times$ on forelimbs), and $s_{\mathrm{lead},\ell}\in\{+1,-1\}$ provides opposite-signed left--right saddle escape $\varepsilon_{\mathrm{esc}}$ vanishing at synchronous bound ($\theta_{\bar{\ell}}=\theta_\ell$).
+Parallel flexor--extensor half-center units modulate burst envelopes (25\% blend) while~\eqref{eq:spinal_ode} governs interlimb coordination.
+Dale's-law synaptic noise enters via mean-preserving lognormal multipliers $\exp(\sigma_{\mathrm{syn}}\epsilon - \frac{1}{2}\sigma_{\mathrm{syn}}^2)$ ($\epsilon\sim\mathcal{N}(0,1)$, splitting hierarchical global and per-limb draws by $1/\sqrt{2}$ so each composite pathway gain has exact log-standard deviation $\sigma_{\mathrm{syn}}$).
+Walk, trot, gallop, and bound---plus the experimental $V0_d$, $V0_v$, and $V0_d+V0_v$ ablations~\cite{talpalar2013v0,bellardita2015v0} and Danner et al.'s computational $V3$-ablation prediction~\cite{danner2017spinal} (noting \emph{in-vivo} \texttt{V3OFF} speed-reduction and destabilization caveats~\cite{zhang2022v3})---emerge purely from~\eqref{eq:spinal_ode}.
+
+\paragraph{Multi-landmark centroid speed estimator and Rayleigh bias floor.}
+Computing horizontal speed from frame-to-frame single-point differences inflates standing noise above walking speed thresholds, while using Kabsch root translation adds rotational lever-arm noise whenever the root offset $\mathbf{r}_0$ lies off the landmark centroid.
+Instead, we compute windowed 2D displacement speed over stride window $W\Delta t$ from the $K=7$ anterior/cranial trunk centroid $\bar{\mathbf{W}}_{t,xy}=\frac{1}{K}\sum_{k=1}^{K}\mathbf{X}_{t,k,xy}$:
+
+\begin{proposition}[Centroid Rayleigh speed-bias floor and Kabsch lever-arm variance]
+\label{prop:rayleigh}
+Let a stationary rigid body have $K$ landmarks corrupted independently per frame by isotropic 3D Gaussian noise with horizontal covariance $\sigma_{xy}^2\mathbf{I}_2$ (and independent vertical variance $\sigma_{xy}^2$).
+Then the windowed centroid speed estimator $\hat{v}_t = \|\bar{\mathbf{W}}_{t+W,xy}-\bar{\mathbf{W}}_{t,xy}\|_2 / (W\Delta t)$ follows a scaled Rayleigh distribution with scale parameter $\beta = \sqrt{2/K}\,\sigma_{xy}/(W\Delta t)$, giving exact mean and median spurious speed bias:
+\begin{equation}
+  \mathbb{E}[\hat{v}_t] = \frac{\sqrt{\pi}\,\sigma_{xy}}{\sqrt{K}\,W\Delta t},
+  \qquad
+  \mathrm{Med}[\hat{v}_t] = \frac{2\sqrt{\ln 2}\,\sigma_{xy}}{\sqrt{K}\,W\Delta t}.
+  \label{eq:rayleigh_floor}
+\end{equation}
+Moreover, any Kabsch root estimator $\hat{\mathbf{p}}_{\mathrm{root},t}=\bar{\mathbf{W}}_t-\hat{\mathbf{R}}_t\mathbf{r}_0$ displaced by lever arm $\mathbf{r}_0$ from the landmark centroid incurs strictly larger single-frame horizontal position variance
+\begin{align*}
+  \mathrm{tr}\,\mathrm{Cov}(\delta\hat{\mathbf{p}}_{\mathrm{root},xy})
+  &= \frac{2\sigma_{xy}^2}{K} + \mathrm{tr}\,\mathrm{Cov}\!\bigl((\hat{\mathbf{R}}_t\mathbf{r}_0)_{xy}\bigr) \\
+  &\approx \frac{2\sigma_{xy}^2}{K} + \mathrm{tr}\,\mathrm{Cov}\!\bigl((\delta\hat{\boldsymbol{\omega}}_t\times\mathbf{R}_t\mathbf{r}_0)_{xy}\bigr),
+\end{align*}
+reducing for a level body to $\frac{2\sigma_{xy}^2}{K} + \|\mathbf{r}_{0,xy}\|_2^2\,\mathrm{Var}(\delta\hat{\vartheta}_{\mathrm{yaw}})$ under purely planar yaw error $\delta\hat{\vartheta}_{\mathrm{yaw}}$ (and doubling for $W$-frame differences $\Delta\hat{\mathbf{p}}_{\mathrm{root},xy}$).
+\end{proposition}
+
+\begin{proof}
+Since $\bar{\mathbf{W}}_{t,xy}$ averages $K$ independent isotropic 2D Gaussians of variance $\sigma_{xy}^2$, $\bar{\mathbf{W}}_{t,xy}\sim\mathcal{N}(\mathbf{m}_{xy},\frac{\sigma_{xy}^2}{K}\mathbf{I}_2)$.
+For $W\ge 1$, the difference $\Delta\bar{\mathbf{W}}_{t,xy}=\bar{\mathbf{W}}_{t+W,xy}-\bar{\mathbf{W}}_{t,xy}$ has independent components $\Delta x,\Delta y\sim\mathcal{N}(0,\frac{2\sigma_{xy}^2}{K})$.
+Hence $\|\Delta\bar{\mathbf{W}}_{t,xy}\|_2 \sim \mathrm{Rayleigh}(\sigma_{\mathrm{R}})$ with $\sigma_{\mathrm{R}}=\sqrt{2/K}\,\sigma_{xy}$.
+Using the exact Rayleigh identities $\mathbb{E}[R]=\sigma_{\mathrm{R}}\sqrt{\pi/2}$ and $\mathrm{Med}[R]=\sigma_{\mathrm{R}}\sqrt{2\ln 2}$, dividing by $W\Delta t$ yields~\eqref{eq:rayleigh_floor}.
+For a Kabsch root $\hat{\mathbf{p}}_{\mathrm{root},t}=\bar{\mathbf{W}}_t-\hat{\mathbf{R}}_t\mathbf{r}_0$, under i.i.d.\ isotropic Gaussian landmark noise the sample centroid $\bar{\mathbf{W}}_t$ is statistically independent of the centered deviations $\{\mathbf{W}_{t,k}-\bar{\mathbf{W}}_t\}_{k=1}^K$ that uniquely determine the SVD rotation $\hat{\mathbf{R}}_t$.
+Therefore the cross-covariance vanishes identically, giving $\mathrm{tr}\,\mathrm{Cov}(\delta\hat{\mathbf{p}}_{\mathrm{root},xy}) = \frac{2\sigma_{xy}^2}{K} + \mathrm{tr}\,\mathrm{Cov}((\hat{\mathbf{R}}_t\mathbf{r}_0)_{xy})$, which strictly exceeds $\frac{2\sigma_{xy}^2}{K}$ whenever $(\hat{\mathbf{R}}_t\mathbf{r}_0)_{xy}$ has nonzero variance (with first-order perturbation $\delta(\hat{\mathbf{R}}_t\mathbf{r}_0)\approx\delta\hat{\boldsymbol{\omega}}_t\times\mathbf{R}_t\mathbf{r}_0$).
+\end{proof}
+
+At $K=7$ landmarks and $W=10$ frames ($\Delta t=0.02$\,s),~\eqref{eq:rayleigh_floor} achieves an exact $10\sqrt{7}\approx 26.46\times$ attenuation of spurious speed bias, keeping standing noise at $\sigma_{xy}=4$\,mm to just 1.34\,cm/s mean (1.26\,cm/s median)---nearly $4\times$ below the 5.0\,cm/s locomotion onset threshold.
+
+\paragraph{Shared Hilbert--spectral phase estimator and cross-species scaling.}
+To infer interlimb coordination robustly on both synthetic rollouts and unsupported floating-base quadrupeds (where body roll and pitch contaminate vertical paw height), \code{infer\_spinal\_circuit\_phenotype} automatically selects between normalized sagittal fore-aft swing and vertical paw clearance using cadence-band spectral purity (peak power in $[0.8, 14]$\,Hz divided by total AC spectral power across all nonzero frequencies, prioritizing sagittal swing unless clearance exceeds $1/0.85\times$ sagittal purity).
+A zero-phase FFT band-pass discrete Hilbert transform then extracts amplitude-weighted circular mean relative phases $\varphi_{\ell,\mathrm{FR}}$ and weighted phase-locking value (PLV).
+To avoid mistaking periodic steady-state hopping for a transition, genuine gait transitions require both high speed variance and a monotonic half-clip speed shift ($>0.22$\,m/s).
+Left--right synchrony $S_{\mathrm{LR}} = 1 - 2\min(0.5,\frac{1}{2}(d_{\mathrm{FL,FR}}+d_{\mathrm{HL,HR}}))$, where $d_{a,b}\in[0,0.5]$ denotes normalized-cycle circular phase distance, separates intact regimes from $V0$ deficits ($v_{\mathrm{eq}}\in[0.05,0.66]$\,m/s with bound) and $V3$ deficits ($v_{\mathrm{eq}}\ge 0.80$\,m/s with alternating gait), leaving an explicit intact transition band $(0.66,0.80)$\,m/s so fast intact trots or gallops never trigger false $V3$ diagnoses.
+For cross-species speed normalization, isometric Buckingham-$\Pi$ simulation models strictly obey Froude scaling $v_{\mathrm{eq}}=v/s^{0.50}$~\cite{alexander1983froude} (default), whereas biological mouse-to-rat transfer requires species-calibrated bound-threshold normalization ($v_{\mathrm{eq}}=v\cdot(0.80/v_{\mathrm{bound}})$, e.g.\ $v_{\mathrm{bound}}=0.78$\,m/s for adult mice~\cite{bellardita2015v0}) because Rat~NCAP compresses rat bound onset to 0.80\,m/s relative to a real 359\,g rat's $\approx 1.23$\,m/s Heglund--Taylor transition ($v_{\mathrm{tg}}\approx 1.54\,M^{0.216}\propto L^{0.65}$~\cite{heglund1988speed}).
+
+\subsection{\emph{Drosophila} Connectome, Spiking MB Plasticity, and Pure-NumPy Pre-CSR}
+
+\paragraph{Dale-compliant canonical connectome and shared bidirectional DN inference.}
+We audit Annolid's canonical \emph{Drosophila} sensorimotor connectome and resolve all Dale's-law and anatomical violations.
+Specifically, we rename tarsal contact mechanoreceptors to \code{Tarsal\_Contact\_L/R} (retaining \code{FeCO\_Load\_L/R} as an alias), assign ascending tarsal-contact neurons (\code{AN\_Contact}) pure GABAergic identity, and separate contralateral turning inhibition into dedicated GABAergic relays (\code{VNC\_Turn\_Inh\_L/R}).
+We also replace retrograde VNC-to-brain inhibition with the biological \code{MDN} $\to$ \code{Pair1} $\dashv$ \code{DNp09} arrest pathway~\cite{carreirarosario2018mdn} while routing \code{MDN} $\to$ \code{VNC\_Reverse} directly to thoracic stride pools, yielding 56 cell types and 80 directed pathways with 0 Dale violations (1,506 expanded LIF neurons and 16,537 synapses; 1,570 LIF neurons when augmented with 64 Mushroom Body interface neurons).
+We also fix an inverted sign in the 7-edge bipartite tripod Kuramoto leg-oscillator coupling ($\dot{\psi}_i \mathrel{+}= 5.5\sum_j G_{ij}\sin(\psi_j-\psi_i-\Delta_{ij})$ with $G_{ij}\in\{0,1\}$ and $\Delta_{ij}=\pi$, equivalently $+5.5\sum_j G_{ij}\sin(\psi_i-\psi_j)$), ensuring global convergence from arbitrary initial phases to exact $180^\circ$ contralateral and ipsilateral anti-phase tripod alternation.
+Crucially, \code{infer\_fly\_descending\_circuit\_phenotype} applies the \emph{exact same} band-pass Hilbert phase (evaluated across all 3 contralateral + 4 ipsilateral tripod edges with a $\ge 110^\circ$ anti-phase tripod gate so pacing and synchronous hopping cannot spoof tripod walking) and cadence-band RMS estimator to observable fly leg kinematics (\code{DNp09}, \code{MDN}, \code{Pair1}) alongside postural and wingbeat kinematics (\code{aDN1}, \code{DNp01}, \code{DNg02}) under a unified leg+wing channel schema without inspecting neural states.
+
+\paragraph{Spiking 2,000-KC + APL Mushroom Body with compartmentalized LTD.}
+Following biological \emph{Drosophila} olfaction~\cite{caron2013random,lin2014apl,hige2015mb,cohn2015mb}, 50 antennal-lobe projection neurons project randomly (6 inputs/KC) onto 2,000 leaky integrate-and-fire Kenyon cells regulated by phenomenological quantile $k$-winner-take-all APL gating (default 5\% sparsity, 100 active KCs).
+Associative learning updates 4,000 plastic KC-to-MBON synapses ($w_{\mathrm{app}},w_{\mathrm{avd}}\in[0.05,1.0]$, initialized identically at 1.0) via biologically faithful compartmentalized LTD: reward dopamine (\code{PAM}) depresses $w_{\mathrm{avd}}$ while permitting heterosynaptic recovery of $w_{\mathrm{app}}$, and punishment dopamine (\code{PPL1}) depresses $w_{\mathrm{app}}$ while recovering $w_{\mathrm{avd}}$.
+Rectified opponent-difference drive ($\max(0,\gamma_{+}(s_{\mathrm{app}}-s_{\mathrm{avd}}))$ for \code{MBON\_Approach} and $\max(0,\gamma_{-}(s_{\mathrm{avd}}-s_{\mathrm{app}}))$ for \code{MBON\_Avoid}, with $\gamma_{+}=4.40,\gamma_{-}=3.40$ balancing two-hop versus one-hop downstream LIF ignition) guarantees exact $0.000$ naive Trial-0 valence bias in both rate and LIF modes.
+
+\paragraph{Zero-SciPy event-driven presynaptic CSR engine.}
+To scale spiking connectomes to the full 166,691-neuron \texttt{male-cns:v1.0}~\cite{berg2026malecns} on a single CPU without SciPy, \code{SparseSynapticWeights} stores synapses in compact presynaptic compressed sparse row (pre-CSR) arrays (\code{\_pre\_indptr}, \code{\_post\_idx}, \code{\_data}, automatically cast to \code{float32} above $5\times 10^5$ edges with zero duplicate COO copies retained; controller state vectors match \code{float32}).
+Given the active presynaptic spike index set $\mathcal{S}_t$, event-driven propagation computes postsynaptic current via vectorized slice-and-scatter accumulation:
+\begin{equation}
+  \mathbf{g}_t = \mathrm{bincount}\!\Bigl(\mathbf{p}[\mathcal{J}(\mathcal{S}_t)],\;\text{weights}=\mathbf{w}[\mathcal{J}(\mathcal{S}_t)]\Bigr),
+  \label{eq:pre_csr}
+\end{equation}
+where $\mathbf{p}$ and $\mathbf{w}$ are the contiguous postsynaptic index and synaptic weight arrays and $\mathcal{J}(\mathcal{S}_t)$ gathers the CSR slices for active spikes $\mathcal{S}_t$.
+Edge traversal runs in $O(\sum_{i\in\mathcal{S}_t} d_{\mathrm{out}}(i))$ time, yielding $O(|V|+\sum_{i\in\mathcal{S}_t} d_{\mathrm{out}}(i))$ total substep complexity including the $O(|V|)$ \code{bincount} output buffer and LIF state update instead of scanning all $|E|$ edges.
 
 % =========================================================================
-% 4. RESULTS
+\section{Experimental Results}
 % =========================================================================
-\section{Results}
 
-All quantitative evaluations execute deterministically on a standard CPU directly against Annolid's production simulation modules. Uncertainty is reported as 2,000-resample bootstrap 95\% confidence intervals (CIs), and paired comparisons are assessed using two-sided Wilcoxon signed-rank, Mann--Whitney~$U$, and exact McNemar tests.
+All benchmarks were executed deterministically on a single Apple~M2 CPU (64\,KB L1D, 4\,MB L2 cache, Python~3.13.3, NumPy~2.4.3, SciPy~1.17.0, MuJoCo~3.5.0, \code{OMP\_NUM\_THREADS=1}, \code{OPENBLAS\_NUM\_THREADS=1}, \code{PYTHONHASHSEED=0}) via a single reproducible script (\code{scripts/\allowbreak run\_neurotwin\_\allowbreak publication\_\allowbreak benchmarks.py}).
+Cluster-level inference treats each independent trajectory, rollout, or network seed as one statistical unit, reporting bootstrap 95\% CIs (2,000 resamples) for continuous errors, Wilson score 95\% CIs for proportions, two-sided paired Wilcoxon signed-rank or unpaired Mann--Whitney $U$ tests, and per-experiment Holm--Bonferroni family-wise error control~\cite{holm1979bonferroni} ($p_{\mathrm{Holm}}$, with family sizes $m=21$ in Experiment~1, $m=2$ in Experiment~3, and $m=19$ in Experiment~4).
 
-\subsection{Rigid-Skeleton Projection Suppresses Tracking Noise, Outliers, and View Dropouts}
+\subsection{Experiment 1: Multi-View 3D Lifting, Outliers, Dropout, and Physical Ray-Cast Depth}
+\label{sec:exp1}
 
-We first evaluated multi-view reconstruction across calibrated 2-, 3-, and 4-camera arenas with realistic Brown--Conrady lens distortion over 60 trotting frames (960 reconstructed 3D landmarks per condition), sweeping 2D Gaussian detector jitter ($\sigma \in [0, 8]$\,px), 20\% single-view 65\,px outlier glitches, 30\% random camera-dropout occlusions, and monocular depth lifting with and without depth-sensor spikes (Figure~\ref{fig:exp1} and Table~\ref{tab:exp1}).
+\begin{table*}[t]
+  \centering
+  \caption{\textbf{Multi-view 3D lifting ablation across $N=24$ independent diverse trajectories.} All MPJPE values are in millimeters (16-keypoint full body and 12-keypoint rigid subset \code{R12}); 95\% CIs are cluster bootstrap across the 24 trajectories. All temporal baselines (Temporal-Only, Savitzky--Golay, zero-phase forward--backward 1-Euro) are zero-phase. Across all noisy regimes ($\sigma_{\mathrm{px}}\ge 2$\,px), spatial rigid PBD ($\lambda_t=0$) improves strictly over Huber LM, and Rigid PBD+Temp ($\lambda_t=0.15$) outperforms every baseline while cutting rigid bone-length CV by $>42\times$.}
+  \label{tab:exp1_sweep}
+  \footnotesize
+  \setlength{\tabcolsep}{2.2pt}
+  \begin{tabular}{@{}ccrrrrrrrrrrr@{}}
+    \toprule
+    \textbf{Cam} & $\sigma_{\mathrm{px}}$ & \textbf{DLT} & \textbf{LM} & \textbf{Tmp} & \textbf{SG} & \textbf{1-Euro} & \textbf{Spatial} & \textbf{Rig.+Tmp} & \textbf{All-Edges} & \textbf{R12 Tmp} & \textbf{R12 Rig} & \textbf{Bone CV} \\
+     & (px) & (mm) & (mm) & (mm) & (mm) & (mm) & (mm) & \textbf{[95\% CI]} & (mm) & (mm) & (mm) & (Bef.$\to$Aft.,\%) \\
+    \midrule
+    2 & 4 & 6.43 & 6.37 & 4.06 & 4.14 & 4.24 & 5.50 & \textbf{3.73}\,[3.62, 3.86] & 4.32 & 3.96 & \textbf{3.53} & 16.84$\to$\textbf{0.35} \\
+    3 & 4 & 4.63 & 4.66 & 3.08 & 3.18 & 3.42 & 4.16 & \textbf{2.91}\,[2.79, 3.05] & 3.62 & 2.94 & \textbf{2.72} & 10.91$\to$\textbf{0.23} \\
+    \midrule
+    4 & 0 & \textbf{0.00} & \textbf{0.00} & 0.95 & 1.05 & 1.98 & 0.11 & 0.98\,[0.74, 1.25] & 2.21 & 0.76 & 0.80 & 0.30$\to$\textbf{0.06} \\
+    4 & 2 & 1.99 & 1.95 & 1.68 & 1.79 & 2.36 & 1.72 & \textbf{1.59}\,[1.41, 1.79] & 2.60 & 1.51 & \textbf{1.39} & 4.71$\to$\textbf{0.11} \\
+    4 & 4 & 3.99 & 4.07 & 2.76 & 2.86 & 3.16 & 3.64 & \textbf{2.61}\,[2.48, 2.76] & 3.37 & 2.61 & \textbf{2.42} & 9.59$\to$\textbf{0.21} \\
+    4 & 8 & 7.98 & 8.47 & 5.19 & 5.29 & 5.25 & 7.50 & \textbf{4.99}\,[4.87, 5.10] & 5.40 & 5.07 & \textbf{4.80} & 18.81$\to$\textbf{0.36} \\
+    \bottomrule
+  \end{tabular}
+\end{table*}
 
 \begin{figure*}[t]
   \centering
-  \includegraphics[width=0.98\textwidth]{figures/fig2_multiview_3d_lifting.pdf}
-  \caption{\textbf{Multi-view 3D reconstruction, rigid-skeleton ablation, occlusion stress tests, and monocular depth lifting.} (a)~4-camera 3D localization error across 2D detector noise (shaded 95\% bootstrap CIs): spatial-only rigid PBD ($\lambda_t=0$) preserves sub-millimeter precision at $\sigma \le 1$\,px (0.063 and 0.847\,mm vs.\ 0.946\,mm raw Gauss--Newton), whereas adding temporal smoothing ($\lambda_t=0.15$) reduces error by 45.1\% at $\sigma=6$\,px (6.03 $\to$ 3.31\,mm, $p=1.6\times 10^{-11}$). Naive all-edge PBD locks articulated limb chords and introduces a 2.06\,mm bias even with noiseless detections. (b)~Leave-one-out consensus pruning rejects 100.0\% of 65\,px single-view outliers (374/374), and rigid PBD cuts 30\% camera-dropout error by 41.6\% ($p \le 1.7\times 10^{-11}$). (c)~Monocular depth lifting: bilinear interpolation lowers clean error by 13.4\% ($p=1.9\times 10^{-9}$), while $3\times 3$ median-patch filtering cuts 8\%-spike error by 63.0\% ($p=4.4\times 10^{-5}$).}
+  \includegraphics[width=0.96\textwidth]{fig2_multiview_3d_lifting.pdf}
+  \caption{\textbf{Multi-view 3D lifting, multi-outlier consensus, and physical ray-cast depth lifting ($N=24$ trajectories; $N=20$ depth poses).} \textbf{(a)} 4-camera 16-keypoint full-body MPJPE ablation isolating pure spatial rigid PBD ($\lambda_t=0$) from temporal-only damping and showing the zero-noise bias floor of All-Edges (Proposition~\ref{prop:pbd}). \textbf{(b)} Multi-view outlier stress tests: leave-one-out (Huber+LOO) breaks down under simultaneous 2-of-4 55\,px outliers (5.50\,mm), whereas two-view MSAC consensus + rigid PBD reduces error to 2.12\,mm ($p_{\mathrm{Holm}}=2.50\times 10^{-6}$). \textbf{(c)} Physical CPU MuJoCo exact \code{mj\_ray} depth lifting with 0.0\% border clipping (log scale): nearest sampling reaches 0.06\,mm on clean geometry, whereas under 2\,mm noise + 8\% depth spikes, $3\times 3$ median filtering reduces error from 23.44\,mm (nearest) and 24.52\,mm (bilinear) down to 0.85\,mm ($p_{\mathrm{Holm}}=1.72\times 10^{-5}$).}
   \label{fig:exp1}
 \end{figure*}
 
-\begin{table}[t]
-\centering
-\caption{\textbf{Multi-view triangulation, PBD ablation, outlier stress, and 30\% view dropout (60 frames, 960 keypoints).} Mean 3D MPJPE (mm) with 95\% bootstrap CIs and paired Wilcoxon $p$-values comparing temporally regularized rigid-skeleton PBD against DLT+GN.}
-\label{tab:exp1}
-\scriptsize
-\setlength{\tabcolsep}{2.3pt}
-\resizebox{\columnwidth}{!}{%
-\begin{tabular}{@{}lrrrrrr@{}}
-\toprule
-\textbf{Setting} & \textbf{DLT+GN} & \textbf{Rigid} & \textbf{Rigid} & \textbf{All-Edge} & \textbf{Bone CV (\%)} & \textbf{Wilcoxon} \\
- & (mm) & ($\lambda_t=0$) & ($\lambda_t=0.15$) [95\% CI] & (mm) & Before $\to$ After & $p$-value \\
-\midrule
-4-Cam, $\sigma=0$\,px & \textbf{0.00} & 0.06 & 0.85 [0.75, 0.94] & 2.06 & 0.18 $\to$ 0.02 & $1.6\mathrm{e}{-11}$ \\
-4-Cam, $\sigma=1$\,px & 0.95 & \textbf{0.85} & 1.02 [0.95, 1.11] & 2.16 & 2.23 $\to$ 0.04 & $7.4\mathrm{e}{-2}$ \\
-4-Cam, $\sigma=2$\,px & 1.88 & 1.66 & \textbf{1.41} [1.33, 1.48] & 2.40 & 4.60 $\to$ 0.08 & $8.8\mathrm{e}{-11}$ \\
-3-Cam, $\sigma=4$\,px & 4.61 & 4.11 & \textbf{2.66} [2.57, 2.75] & 3.35 & 10.18 $\to$ 0.21 & $1.6\mathrm{e}{-11}$ \\
-2-Cam, $\sigma=4$\,px & 6.18 & 5.35 & \textbf{3.44} [3.30, 3.59] & 3.98 & 15.50 $\to$ 0.26 & $1.6\mathrm{e}{-11}$ \\
-4-Cam, $\sigma=6$\,px & 6.03 & 5.28 & \textbf{3.31} [3.18, 3.44] & 3.94 & 13.91 $\to$ 0.23 & $1.6\mathrm{e}{-11}$ \\
-4-Cam, $\sigma=8$\,px & 8.32 & 7.42 & \textbf{4.74} [4.55, 4.96] & 5.16 & 17.56 $\to$ 0.34 & $1.6\mathrm{e}{-11}$ \\
-\midrule
-3-Cam + 20\% 65px Out.$^\dagger$ & 7.96$^\ddagger$ & --- & \textbf{1.56} [1.42, 1.74] & --- & 8.81 $\to$ 0.23 & $1.8\mathrm{e}{-11}$ \\
-4-Cam + 20\% 65px Out.$^\dagger$ & 6.21$^\ddagger$ & --- & \textbf{1.26} [1.19, 1.33] & --- & 3.70 $\to$ 0.07 & $1.6\mathrm{e}{-11}$ \\
-3-Cam + 30\% Dropout & 5.01 & --- & \textbf{2.93} [2.81, 3.05] & --- & 11.28 $\to$ 0.26 & $1.7\mathrm{e}{-11}$ \\
-4-Cam + 30\% Dropout & 4.25 & --- & \textbf{2.48} [2.38, 2.59] & --- & 9.86 $\to$ 0.21 & $1.6\mathrm{e}{-11}$ \\
-\bottomrule
-\multicolumn{7}{@{}l@{}}{\tiny $^\dagger$100.0\% outlier rejection (183/183 in 3-cam, 191/191 in 4-cam; $\tau=10$\,px). $^\ddagger$Unprotected DLT baseline.}
-\end{tabular}}
-\end{table}
+\paragraph{Spatial rigid PBD vs.\ zero-phase temporal smoothing ($N=24$ trajectories).}
+We generated $N=24$ independent diverse 40-frame Rat~v2 trajectories (6 walk, 6 trot, 6 bound, 6 open-field exploration) projected through calibrated 2-, 3-, and 4-camera rigs with Brown--Conrady distortion across $\sigma_{\mathrm{px}}\in\{0,1,2,4,6,8\}$\,px (Table~\ref{tab:exp1_sweep} and Figure~\ref{fig:exp1}a).
+Decomposing temporal smoothing from spatial geometry confirms both contributions cleanly: on 4 cameras at $\sigma_{\mathrm{px}}=4$\,px, pure spatial rigid PBD ($\lambda_t=0$) lowers 16-keypoint MPJPE from 4.07\,mm (Huber LM) to 3.64\,mm and lowers the 12-landmark rigid skeleton error from 4.02 to 3.45\,mm ($p_{\mathrm{Holm}}=2.50\times 10^{-6}$).
+Combining rigid PBD with mild zero-phase temporal damping ($\lambda_t=0.15$) reaches 2.61\,mm overall (2.42\,mm on Rigid-12), significantly outperforming matched Temporal-Only damping (2.76\,mm overall, 2.61\,mm Rigid-12; $p_{\mathrm{Holm}}=2.50\times 10^{-6}$), Savitzky--Golay~\cite{savitzky1964savgol} (2.86\,mm), and zero-phase forward--backward 1-Euro filtering~\cite{casiez2012oneeuro} (3.16\,mm), while collapsing rigid bone-length CV $45.9\times$ from 9.59\% to 0.21\%.
+Conversely, constraining all 15 edges including the four articulated limb chords incurs 1.72\,mm zero-noise error with spatial-only PBD ($\lambda_t=0$) and 2.21\,mm with temporal damping (Rigid-12 leakage 1.53\,mm at 0\,px and 2.82\,mm at 4\,px), strictly exceeding the exact Proposition~\ref{prop:pbd} analytical lower bound of 0.78\,mm (versus 0.11\,mm for spatial-only rigid PBD).
 
-Four clear lessons emerge from these controlled perturbations. First, decoupling spatial bone projection from temporal smoothing cleanly resolves the low-noise bias--variance tradeoff. At zero detector noise, spatial-only rigid PBD ($\lambda_t=0$) introduces a negligible 0.063\,mm residual from subtle lumbar bending and already improves upon raw Gauss--Newton triangulation at $\sigma=1$\,px (0.85 vs.\ 0.95\,mm). Once tracking noise reaches typical behavioral video levels ($\sigma \ge 2$\,px), enabling mild temporal regularization ($\lambda_t=0.15$) delivers large gains, cutting 4-camera $\sigma=6$\,px error by 45.1\% (6.03 $\to$ 3.31\,mm, Wilcoxon $p=1.6\times 10^{-11}$) while collapsing bone-length coefficient of variation 60-fold (13.91\% $\to$ 0.23\%, a 98.3\% reduction). By contrast, naively projecting all visualization edges locks articulated paw chords and injects a 2.06\,mm bias even on exact 2D detections.
+\paragraph{Wide-angle undistortion, heterogeneous confidence, 2-of-4 outliers, and 30\% dropout.}
+On 200 wide-angle barrel-lens corner points ($k_1=-0.45, k_2=0.05, p_1=0.003, p_2=-0.003$, normalized radius $0.60$--$0.90$), 8-step fixed-point iteration fails to converge ($>5$\,px residual after 8 steps) on 37.0\% of points (2.58\,px median, 28.16\,px max error), whereas damped $2\times 2$ Newton inversion~\eqref{eq:newton_undistort} achieves $7.09\times 10^{-12}$\,px median ($4.07\times 10^{-8}$\,px max) error within the same 8 steps.
+Under heterogeneous camera quality (25\% degraded 12\,px views scored at 0.15 vs.\ 2.5\,px views at 0.95), confidence-weighted Huber LM lowers error from 4.17 to 3.16\,mm; downstream unweighted PBD (\code{confidence\_power=0}) reaches 2.16\,mm and confidence-weighted PBD reaches 2.14\,mm versus 2.71\,mm for fully uniform weighting ($p_{\mathrm{Holm}}=2.50\times 10^{-6}$).
+Across four multi-view outlier regimes (Table~\ref{tab:exp1_stress} and Figure~\ref{fig:exp1}b), leave-one-out pruning matches MSAC on single-view corruptions ($p_{\mathrm{Holm}}\ge 0.77$) but collapses on simultaneous 2-of-4 55\,px outliers (5.50\,mm, nearly identical to unprotected DLT at 5.65\,mm), whereas two-view MSAC consensus cuts error to 2.61\,mm ($p_{\mathrm{Holm}}=2.50\times 10^{-6}$ vs.\ LOO) and 2.12\,mm with rigid PBD ($p_{\mathrm{Holm}}=2.50\times 10^{-6}$ vs.\ DLT).
+Under true independent 30\% per-camera keypoint dropout at $\sigma_{\mathrm{px}}=4$\,px (Table~\ref{tab:exp1_stress}), gap imputation lifts 3D completeness from 78.6\% to 99.9\% (3 cams) and from 91.9\% to 100.0\% (4 cams), while rigid PBD lowers imputed MPJPE from 5.40 to 3.73\,mm (3 cams) and from 5.00 to 3.20\,mm (4 cams; both $p_{\mathrm{Holm}}=2.50\times 10^{-6}$); ablating view-count confidence scaling increases error to 3.77\,mm ($p_{\mathrm{Holm}}=2.56\times 10^{-4}$) and 3.24\,mm ($p_{\mathrm{Holm}}=3.20\times 10^{-4}$).
 
-Second, leave-one-out consensus pruning eliminates 100.0\% of severe 65\,px single-camera outliers (183/183 in 3-camera rigs and 191/191 in 4-camera rigs), reducing 3-camera error more than fivefold (7.96 $\to$ 1.56\,mm, $p=1.8\times 10^{-11}$). Third, when 30\% of single-camera observations drop out randomly at $\sigma=4$\,px (281--301 missing observations), rigid-skeleton PBD cuts 3D reconstruction error by 41.6\% in both 3- and 4-camera setups (5.01 $\to$ 2.93\,mm and 4.25 $\to$ 2.48\,mm, $p \le 1.7\times 10^{-11}$). Fourth, in monocular depth lifting, bilinear sampling reduces clean-depth error by 13.4\% relative to nearest-neighbor lookup (16.09 $\to$ 13.93\,mm, $p=1.9\times 10^{-9}$), whereas $3\times 3$ median-patch filtering cuts 8\%-spike depth corruption by 63.0\% (44.43 $\to$ 16.45\,mm, $p=4.4\times 10^{-5}$).
+\begin{table*}[t]
+  \centering
+  \caption{\textbf{Multi-view outlier stress, independent 30\% camera dropout with gap imputation, and physical MuJoCo exact \code{mj\_ray} depth lifting.} Values are mean MPJPE (mm) and cluster bootstrap 95\% CIs across $N=24$ trajectories (or $N=20$ independent MuJoCo poses for physical depth, 0.0\% border clipping). Rightmost $p_{\mathrm{Holm}}$ ($m=21$) compares: MSAC+PBD vs.\ DLT (outliers; Dual 2-of-4 MSAC alone vs.\ LOO is also $2.50\times 10^{-6}$), Imp.+PBD vs.\ Linear (dropout), and Median $3\times 3$ vs.\ Nearest (depth).}
+  \label{tab:exp1_stress}
+  \footnotesize
+  \setlength{\tabcolsep}{3.0pt}
+  \begin{tabular}{@{}lrrrrrrr@{}}
+    \toprule
+    \textbf{Outlier Stress Scenario} & \textbf{DLT} & \textbf{Hub.} & \textbf{LOO} & \textbf{MSAC} & \textbf{+Tmp} & \textbf{MSAC+PBD [95\% CI]} & $p_{\mathrm{Holm}}$ \\
+    \midrule
+    1-of-3 (65\,px, 20\%) & 8.07 & 4.69 & 2.23 & 2.23 & 1.98 & \textbf{1.84} [1.65, 2.05] & $2.50\times 10^{-6}$ \\
+    1-of-4 (65\,px, 20\%) & 6.10 & 1.79 & 1.51 & 1.51 & 1.48 & \textbf{1.42} [1.22, 1.65] & $2.50\times 10^{-6}$ \\
+    Moderate 1-of-4 (25\,px, $\sigma_{\mathrm{px}}=4$) & 5.26 & 4.45 & 4.37 & 4.36 & 2.94 & \textbf{2.77} [2.64, 2.90] & $2.50\times 10^{-6}$ \\
+    Dual 2-of-4 (55\,px, 15\%) & 5.65 & 4.32 & 5.50 & 2.61 & 2.38 & \textbf{2.12} [1.92, 2.32] & $2.50\times 10^{-6}$ \\
+    \midrule
+    \textbf{30\% Dropout ($\sigma_{\mathrm{px}}=4$\,px)} & \textbf{Bef.} & \textbf{Aft.} & \textbf{Obs.\ LM} & \textbf{Obs.\ PBD} & \textbf{Lin.} & \textbf{Imp.+PBD [95\% CI]} & $p_{\mathrm{Holm}}$ \\
+    \midrule
+    3-Camera Rig & 78.6\% & 99.9\% & 5.43 & 3.95 & 5.40 & \textbf{3.73} [3.55, 3.93] & $2.50\times 10^{-6}$ \\
+    4-Camera Rig & 91.9\% & 100.0\% & 5.01 & 3.27 & 5.00 & \textbf{3.20} [3.05, 3.36] & $2.50\times 10^{-6}$ \\
+    \midrule
+    \textbf{MuJoCo Depth ($N=20$)} & \textbf{Clip.} & \textbf{Near.} & \textbf{Bilin.} & \textbf{Med.\ $3\times 3$} & \multicolumn{2}{r}{\textbf{Med.\ $3\times 3$ [95\% CI]}} & $p_{\mathrm{Holm}}$ \\
+    \midrule
+    Clean Physical Ray-Cast & 0.0\% & \textbf{0.06} & 0.07 & 0.34 & \multicolumn{2}{r}{[0.33, 0.36]} & $1.72\times 10^{-5}$ \\
+    2\,mm + 8\% Depth Spikes & 0.0\% & 23.44 & 24.52 & \textbf{0.85} & \multicolumn{2}{r}{[0.78, 0.91]} & $1.72\times 10^{-5}$ \\
+    \bottomrule
+  \end{tabular}
+\end{table*}
 
-\subsection{Mammalian Spinal Priors Reproduce Gait Transitions and Actuator Scaling Laws}
+\paragraph{Non-circular physical MuJoCo ray-cast depth lifting (0.0\% border clipping).}
+Using CPU \code{mujoco.mj\_multiRay} over $N=20$ independent unsupported MuJoCo rat poses (with anatomical ear spheres attached to \code{head\_body}, overhead wide-FOV camera centered over the animal, 100\% body-surface hits, 0.0\% border clipping) and independent exact sub-pixel \code{mujoco.mj\_ray} surface ground truth, nearest sampling recovers clean dorsal surfaces to 0.06\,mm (bilinear 0.07\,mm, $p_{\mathrm{Holm}}=0.164$; $3\times 3$ median 0.34\,mm due to capsule curvature smoothing, $p_{\mathrm{Holm}}=1.72\times 10^{-5}$).
+Under 2\,mm Gaussian sensor noise plus 8\% flying-pixel depth spikes, nearest (23.44\,mm) and bilinear (24.52\,mm) fail catastrophically while $3\times 3$ median filtering cuts error $27.7\times$ to 0.85\,mm (Figure~\ref{fig:exp1}c, $p_{\mathrm{Holm}}=1.72\times 10^{-5}$ vs.\ nearest).
 
-Next, we examined the forward neuromechanics of Annolid's mammalian spinal controller by sweeping 17 brainstem speed commands ($v \in [0.00, 0.96]$\,m/s) across five levels of $V0_v{+}V0_d$ commissural interneuron activity ($k_{V0} \in \{1.0, 0.75, 0.50, 0.25, 0.0\}$), selective $V3_f{+}V3_a$ ablations, all four biomechanical actuator interfaces, 3\,cm uneven terrain, and 10 random seeds of Dale's-law rhythm-generator synaptic noise up to $\sigma = 0.40$ (Figure~\ref{fig:exp2} and Table~\ref{tab:exp2}).
+\subsection{Experiment 2: Emergent Mammalian Spinal Dynamics and Coupled MuJoCo Actuators}
+\label{sec:exp2}
+
+\paragraph{Emergent 5-genotype dissociation and 20-seed Dale's-law noise.}
+Integrating the coupled spinal phase ODE~\eqref{eq:spinal_ode} across target speed $v_{\mathrm{target}}\in[0,0.96]$\,m/s and $V0$ activity scales $k_{V0}\in\{1.0,0.75,0.50,0.25,0.0\}$ yields a smooth dose-dependent transition map spanning all five gaits---stand, walk, trot, gallop (emerging at intermediate $k_{V0}\in\{0.25,0.50\}$ and $v_{\mathrm{target}}\in[0.42,0.66]$\,m/s), and bound---directly from the ODE without lookup overrides (Figure~\ref{fig:exp2}a).
+All five canonical phenotypes---the experimental intact and $V0_d$/$V0_v$ ablations~\cite{talpalar2013v0,bellardita2015v0} together with Danner et al.'s computational $V3$-ablation prediction~\cite{danner2017spinal} (subject to \emph{in-vivo} \texttt{V3OFF} caveats~\cite{zhang2022v3})---emerge directly from the coupled dynamics.
+\emph{Intact} circuits transition smoothly from walk ($0.16$\,m/s, $S_{\mathrm{LR}}=0.01$) through trot ($0.24$--$0.72$\,m/s, $S_{\mathrm{LR}}\le 0.06$) to bound ($0.88$\,m/s, $S_{\mathrm{LR}}=0.99$), whereas complete \emph{$V0_v+V0_d$ ablation} locks the animal into bounding at all speeds ($S_{\mathrm{LR}}=0.91$--$1.00$).
+Selective \emph{$V0_v$-only ablation} preserves low-speed walk ($0.16$--$0.24$\,m/s) while abolishing trot into bound at $\ge 0.45$\,m/s, whereas \emph{$V0_d$-only ablation} disrupts low-speed walk ($0.16$\,m/s, $S_{\mathrm{LR}}=0.86$) while preserving intermediate trotting ($0.45$--$0.72$\,m/s, $S_{\mathrm{LR}}\le 0.06$).
+Finally, \emph{$V3$ ablation} abolishes high-speed bounding and maintains strict trotting ($S_{\mathrm{LR}}=0.00$) at $0.88$\,m/s.
+Across $N=20$ independent noise seeds at $0.50$\,m/s trotting (Figure~\ref{fig:exp2}b), variance-matched mean-preserving lognormal perturbations produce realistic inter-seed speed dispersion ($\mathrm{SD}=0.0032$\,m/s at $\sigma_{\mathrm{syn}}=0.10$ rising to $0.0178$\,m/s at $\sigma_{\mathrm{syn}}=0.50$) while retaining 100.5\% mean speed and 85.0\% trot preservation (Wilson 95\% CI $[64.0, 94.8]\%$) at $\sigma_{\mathrm{syn}}=0.50$.
 
 \begin{figure*}[t]
   \centering
-  \includegraphics[width=0.98\textwidth]{figures/fig3_rat_ncap_biomechanics.pdf}
-  \caption{\textbf{Mammalian spinal gait phase map and actuator energetics.} (a)~Sweeping brainstem drive against $V0_v{+}V0_d$ commissural activity reproduces smooth stand--walk--trot--bound transitions for intact circuits ($k_{V0} \ge 0.25$) and complete collapse of the moderate-speed trot regime into premature bounding upon $V0$ ablation ($k_{V0}=0.0$). (b)~Mean positive mechanical power across four neuromechanical interfaces over flat walking, trotting, bounding, and 3\,cm bumpy terrain. (c)~Left--right limb synchrony jumps sharply upon $V0_v{+}V0_d$ ablation across the shaded moderate-speed diagnostic trot band (0.18--0.66\,m/s), matching mouse genetics~\cite{bellardita2015v0}.}
+  \includegraphics[width=0.96\textwidth]{fig3_rat_ncap_biomechanics.pdf}
+  \caption{\textbf{Emergent mammalian spinal ODE dynamics and matched-speed coupled MuJoCo actuator energetics.} \textbf{(a)} Emergent left--right synchrony ($S_{\mathrm{LR}}$) and 5-gait phase map (S: stand, W: walk, T: trot, G: gallop, B: bound) across brainstem speed and graded $V0$ inhibition directly from~\eqref{eq:spinal_ode}. \textbf{(b)} 20-seed variance-matched lognormal Dale's-law synaptic noise sweep showing genuine inter-seed SD error bars while preserving $\ge 85.0\%$ trotting up to $\sigma_{\mathrm{syn}}=0.50$. \textbf{(c)} Matched-speed ($N=5$ seeds, $\bar{v}\approx 0.45$\,m/s) dimensionless Cost of Transport with 95\% CI whiskers driving an identical 100\%-unsupported 0.359\,kg MuJoCo~3.5.0 quadruped (\code{xfrc\_applied==0.0}): exact KKT spring-muscle actuation (\code{KKT Muscle}, CoT 12.1) reproduces \code{Pos+Stiff} (12.1) with 0.000\,mN$\cdot$m error and saves 30.5\% CoT over stiff critically damped \code{Torque} (17.4).}
   \label{fig:exp2}
 \end{figure*}
 
+\paragraph{Matched-speed physically coupled unsupported MuJoCo actuator comparison ($N=5$ seeds).}
+To eliminate speed-confounded and chattering artifacts, we evaluated all four Rat NCAP neuromechanical interfaces driving the \emph{exact same} 14-DOF, 0.359\,kg unsupported floating-base MuJoCo~3.5.0 quadruped at matched trotting speed ($\bar{v}\approx 0.45$\,m/s across $N=5$ cadence/stride-perturbed seeds, \code{xfrc\_applied==0.0}, $\mathrm{CoT}=\overline{\sum_j|\tau_j\dot{q}_j|}/(mg\bar{v})$; Table~\ref{tab:exp2_actuators} and Figure~\ref{fig:exp2}c).
+Solving the exact active-set Proposition~\ref{prop:kkt}(2) KKT system online, the \code{flexor\_extensor} spring-muscle interface reproduces the target adaptive \code{position\_stiffness} torque trajectory to \textbf{0.000\,mN$\cdot$m} RMSE (0.0\% infeasibility across all substeps) and matches its mechanical Cost of Transport identically (12.12 [11.56, 12.80], 19.18\,W, 259.2\,mN$\cdot$m RMS torque, GRF 100.5\% $mg$).
+Both compliant adaptive interfaces achieve 30.5\% lower CoT than critically damped $1.5\times$-gain stiff \code{torque} tracking (CoT 17.42 [16.78, 18.06], 29.10\,W, 345.3\,mN$\cdot$m), while fixed-gain \code{position} achieves slightly lower CoT (11.04 [10.82, 11.34]) at the cost of sacrificing swing--stance stiffness modulation.
+
 \begin{table}[t]
-\centering
-\caption{\textbf{Actuator interface comparison across gaits and 3\,cm uneven terrain.} Reporting peak-to-peak joint excursion and RMS angular velocity alongside mechanical power explains why open-loop spring muscles deliver higher power than gain-attenuated proportional tracking.}
-\label{tab:exp2}
-\scriptsize
-\setlength{\tabcolsep}{2.3pt}
-\resizebox{\columnwidth}{!}{%
-\begin{tabular}{@{}llrrrrrr@{}}
-\toprule
-\textbf{Actuator Interface} & \textbf{Regime} & \textbf{Pos.\ Pwr} & \textbf{Neg.\ Pwr} & \textbf{Mean $k_{\mathrm{eff}}$} & \textbf{Joint Exc.} & \textbf{RMS $|\dot{q}|$} & \textbf{CoT} \\
- & ($v$, m/s) & (W) & (W) & (Nm/rad) & (ptp$^\circ$) & (rad/s) & \\
-\midrule
-\multirow{4}{*}{Antagonistic Spring} & Walk (0.22) & 0.637 & -0.007 & 0.173 & 4.33 & 0.617 & 0.85 \\
- & Trot (0.50) & 1.484 & -0.029 & 0.163 & 4.98 & 0.893 & 0.88 \\
- & Bound (0.88) & 4.465 & -0.969 & 0.147 & 4.80 & 1.365 & 1.80 \\
- & Bumpy (0.44) & 1.375 & -0.026 & 0.164 & 5.04 & 0.866 & 0.92 \\
-\midrule
-Variable-Stiffness PD & Trot (0.50) & 0.142 & -0.003 & 0.202 & 1.52 & 0.238 & 0.08 \\
-Fixed-Gain PD & Trot (0.50) & 0.382 & -0.010 & 0.301 & 2.09 & 0.392 & 0.23 \\
-Direct Torque & Trot (0.50) & 0.434 & -0.008 & 0.000 & 2.04 & 0.414 & 0.26 \\
-\bottomrule
-\end{tabular}}
+  \centering
+  \caption{\textbf{Matched-speed coupled unsupported MuJoCo~3.5.0 actuator energetics (0.359\,kg rat, $N=5$ seeds, \code{xfrc\_applied==0.0}).} Exact KKT muscle realization (\code{FE}) tracks \code{Position+Stiffness} to 0.000\,mN$\cdot$m (0.0\% infeas.).}
+  \label{tab:exp2_actuators}
+  \footnotesize
+  \setlength{\tabcolsep}{2.0pt}
+  \begin{tabular}{@{}lrrrrr@{}}
+    \toprule
+    \textbf{Interface} & $\bar{v}$ & \textbf{GRF} & \textbf{Abs.\ $P$} & \textbf{RMS $\tau$} & \textbf{CoT [95\% CI]} \\
+     & (m/s) & (\%\,$mg$) & (W) & (mN$\cdot$m) & (dim.) \\
+    \midrule
+    KKT Muscle (FE) & 0.449 & 100.5 & 19.18 & 259.2 & 12.12\,[11.56, 12.80] \\
+    Position+Stiffness & 0.449 & 100.5 & 19.18 & 259.2 & 12.12\,[11.56, 12.80] \\
+    Fixed Position & 0.451 & 101.3 & \textbf{17.52} & \textbf{246.4} & \textbf{11.04}\,[10.82, 11.34] \\
+    Stiff Torque ($1.5\times$) & 0.475 & 102.2 & 29.10 & 345.3 & 17.42\,[16.78, 18.06] \\
+    \bottomrule
+  \end{tabular}
 \end{table}
 
-With intact commissural wiring ($k_{V0}=1.0$), the spinal controller transitions smoothly with increasing brainstem drive from quiet stance ($0$\,Hz, duty factor $\beta=1.0$) to four-beat walking (0.06--0.24\,m/s, 1.73--2.44\,Hz, $\beta=0.71\text{--}0.78$), diagonal trotting (0.30--0.72\,m/s, 2.67--4.31\,Hz, left--right synchrony $S_{\mathrm{LR}}=0.11\text{--}0.16$), a brief transitional regime at 0.78\,m/s ($S_{\mathrm{LR}}=0.42$), and full-speed bounding (0.84--0.96\,m/s, 4.78--5.24\,Hz, $S_{\mathrm{LR}}=0.71\text{--}0.80$). Complete $V0_v{+}V0_d$ ablation ($k_{V0}=0.0$) eliminates alternating trotting altogether, snapping $S_{\mathrm{LR}}$ to 0.83--0.91 across the entire 0.18--0.72\,m/s band---reproducing the classic mouse genetic ablation phenotype~\cite{bellardita2015v0}. Conversely, $V3_f{+}V3_a$ ablation leaves walking and trotting intact up to 0.60\,m/s while preventing synchronized bounding at 0.84--0.92\,m/s ($\phi_{\mathrm{FL}}=0.43\text{--}0.47$). Even under substantial Dale's-law rhythm-generator noise ($\sigma=0.40$ across 10 seeds), trot coordination remains 100.0\% intact with 88.6\% speed retention.
+\subsection{Experiment 3: Blind Spinal Circuit ID, Unsupported MuJoCo Audits, and Cross-Species Scaling}
+\label{sec:exp3}
 
-Comparing all four biomechanical interfaces at identical 0.50\,m/s trotting speed reveals an instructive actuator-scaling effect (Table~\ref{tab:exp2}). Antagonistic spring muscles deliver $10.5\times$ more positive mechanical power than variable-stiffness proportional-derivative (PD) tracking (1.484 vs.\ 0.142\,W) not because of numerical instability, but because open-loop antagonistic commands $(a_e - a_f)$ act across the muscle's full torque envelope $\tau_{\max}$, generating $3.3\times$ wider joint excursions ($4.98^\circ$ vs.\ $1.52^\circ$) and $3.75\times$ faster RMS angular velocities (0.893 vs.\ 0.238\,rad/s) than gain-attenuated proportional feedback $(k_{\mathrm{eq}}\cdot s_{kp})(q_{\mathrm{target}}-q)$. Reporting excursion and angular velocity alongside mechanical power is therefore essential whenever comparing biological muscle models against robotic joint controllers.
+\paragraph{6-class blind spinal identification and full IK--KKT noise sweep ($N=180$ trials).}
+Across $N=180$ continuous-speed trials (30 per class across yaw- and position-varied intact stand, walk, trot, bound, $V0$-deficit, and $V3$-deficit) and 3D keypoint noise $\sigma_{\mathrm{3D}}\in[0,8]$\,mm (Table~\ref{tab:exp3_sweep} and Figure~\ref{fig:exp3}a), blind identification degrades smoothly and monotonically from 99.4\% at 0--1\,mm (Wilson 95\% CI $[96.9, 99.9]\%$) to 96.1\% at 3\,mm ($[92.2, 98.1]\%$), 95.6\% at 4\,mm, 94.4\% at 6\,mm, and 92.2\% at 8\,mm ($[87.4, 95.3]\%$), with 0/12 false $V3$ diagnoses across the intact transition band $[0.68, 0.78]$\,m/s at both 0\,mm and 3\,mm noise.
+All non-walk classes retain 100.0\% recall across 0--8\,mm, whereas slow-walk recall declines monotonically from 96.7\% to 53.3\% at 8\,mm because low-cadence paw displacement has smaller velocity SNR under isotropic 3D jitter than trotting or bounding.
+At 3\,mm noise, mechanistic integrity scores separate intact from ablated cohorts cleanly (Exp~3 Holm family $m=2$): $I_{V0}=0.980$ vs.\ $0.181$ ($p_{\mathrm{Holm}}=6.02\times 10^{-11}$) and $I_{V3}=0.946$ vs.\ $0.015$ ($p_{\mathrm{Holm}}=6.02\times 10^{-11}$).
+On clean ground-truth joint angles, the KKT muscle solver~\eqref{eq:kkt_qp} achieves 0.000\,mN$\cdot$m RMSE and 0.0\% infeasibility (verifying Proposition~\ref{prop:kkt}), while noisy IK-driven joint differentiation across all 30 trot trials transparently raises torque residuals from 22.9\,mN$\cdot$m (95\% CI $[22.0, 24.0]$, 9.7\% infeasible at 0\,mm IK projection error) to 60.3\,mN$\cdot$m ($[59.2, 61.5]$) at 3\,mm and 107.8\,mN$\cdot$m ($[106.3, 109.4]$, 30.5\% infeasible) at 8\,mm (Table~\ref{tab:exp3_sweep}).
 
-\subsection{Blind Spinal Circuit Identification Transfers Across Physics Engines and Rodent Species}
-
-\paragraph{In-model inverse kinematics and 180-trial blind classification.}
-On clean Rat~v2 trotting trajectories, our 31-DOF inverse kinematics solver achieves 5.56\,mm forward-kinematic RMSE, $r=0.968$ sagittal joint correlation ($0.995^\circ$ angle RMSE), zero joint-limit violations across all noise levels (0--8\,mm), and exact 0.000000\,Nm KKT torque residual on ground-truth joint tracks. To stress-test circuit inference under realistic tracking noise, we evaluated 180 blind trials spanning six classes (30 randomized speeds and seeds per class), pairing intact standing, walking, trotting, and bounding directly against speed-matched $V0$ deficits ($v \in [0.32, 0.58]$\,m/s, overlapping intact trot) and $V3$ deficits ($v \in [0.84, 0.96]$\,m/s, overlapping intact bound).
-
-Figure~\ref{fig:exp3}a--b contrasts our Kabsch, stride-windowed, bandpass-Hilbert identifier against a conventional single-anchor raw-sagittal baseline. At $\sigma_{\mathrm{3D}}=2$\,mm, our estimator reaches 99.4\% accuracy [95\% CI: 98.3, 100.0] versus 81.7\% for the baseline (McNemar $p=4.1\times 10^{-9}$, Macro-F1 $=0.994$). At $\sigma_{\mathrm{3D}}=4$\,mm, tightening the Hildebrand diagonal-synchrony boundary ($d_{\mathrm{diag}} < 0.18$) eliminates walk--trot ambiguity altogether: overall accuracy reaches 100.0\% (180/180) versus 38.9\% for the baseline (+61.1 percentage points, McNemar $p=1.5\times 10^{-33}$), scoring 30/30 across every class. Both mechanistic biomarkers cleanly separate speed-matched lesions from intact controls ($I_{V0}=0.074$ vs.\ $0.922$, Mann--Whitney $p=1.5\times 10^{-11}$, F1 $=1.000$; $I_{V3}=0.252$ vs.\ $0.886$, $p=1.5\times 10^{-11}$, F1 $=1.000$). Even at severe 8--10\,mm tracking noise---where the baseline collapses to chance (17.2\% and 16.7\%)---our identifier preserves 97.2\% [94.4, 99.4] (+80.0\,pts, $p=9.0\times 10^{-44}$) and 86.1\% [80.6, 90.6] accuracy ($p=4.7\times 10^{-38}$), sustaining $V0$ F1 of 0.984/0.968 and $V3$ F1 of 1.000/1.000.
+\begin{table}[t]
+  \centering
+  \caption{\textbf{6-class blind spinal phenotype ID ($N=180$ trials) and $N=30$-trial noisy IK--KKT residual audit.} Clean ground-truth $q(t)$ achieves 0.000\,mN$\cdot$m KKT error (0.0\% infeasible); IK-driven differentiation across all 30 trot trials exposes finite-difference torque saturation.}
+  \label{tab:exp3_sweep}
+  \footnotesize
+  \setlength{\tabcolsep}{3.4pt}
+  \begin{tabular}{@{}rrrrrr@{}}
+    \toprule
+    $\sigma_{\mathrm{3D}}$ & \textbf{6-Class Acc.} & \textbf{Walk} & \textbf{IK RMSE} & \textbf{KKT Res.} & \textbf{Infeas.} \\
+    (mm) & \textbf{\% [95\% CI]} & \textbf{Rec.} & (mm) & (mN$\cdot$m) & (\%) \\
+    \midrule
+    0 & 99.4 [96.9, 99.9] & 96.7\% & 5.61 & 22.9 & 9.7 \\
+    1 & 99.4 [96.9, 99.9] & 96.7\% & 5.99 & 28.8 & 12.0 \\
+    2 & 97.2 [93.7, 98.8] & 83.3\% & 7.08 & 45.0 & 15.2 \\
+    3 & 96.1 [92.2, 98.1] & 76.7\% & 8.54 & 60.3 & 18.6 \\
+    4 & 95.6 [91.5, 97.7] & 73.3\% & 10.21 & 72.0 & 21.6 \\
+    6 & 94.4 [90.1, 97.0] & 66.7\% & 13.93 & 93.2 & 27.1 \\
+    8 & 92.2 [87.4, 95.3] & 53.3\% & 17.74 & 107.8 & 30.5 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
 
 \begin{figure*}[t]
   \centering
-  \includegraphics[width=0.98\textwidth]{figures/fig4_real2sim_inversion.pdf}
-  \caption{\textbf{Six-class blind spinal circuit identification (180 trials) and cross-species MuJoCo~3.5.0 physics validation.} (a)~Blind classification accuracy with 95\% bootstrap CIs across 3D noise: our estimator reaches 99.4--100.0\% at $\sigma \le 4$\,mm and 97.2\% at 8\,mm (+80.0\,pts over baseline, $p=9.0\times 10^{-44}$) while holding $V0$ and $V3$ deficit F1 between 0.968 and 1.000. Orange stars show zero-shot transfer to an independent 0.36\,kg rat in MuJoCo (100\%, 100\%, 92\% at 0, 2, 4\,mm), and pink diamonds show cross-species transfer to a 25.6\,g mouse exported in DANNCE millimeter coordinates with 8\% paw occlusion (100\%, 100\%, 92\% at 0, 0.7, 1.4\,mm). (b)~Exact 180/180 confusion matrix at $\sigma=4$\,mm. (c)~Independent MuJoCo~3.5.0 physics audit: out-of-model sagittal joint correlation stays high ($r=0.86\text{--}0.90$ in rat; $0.84\text{--}0.90$ in mouse), while comparing decoupled KKT torques against full MuJoCo Lagrangian dynamics exposes the exact 7.7--16.4$\times$ surrogate-inertia gap.}
+  \includegraphics[width=0.96\textwidth]{fig4_real2sim_inversion.pdf}
+  \caption{\textbf{Blind spinal phenotype identification, Rayleigh speed-bias verification, and cross-species mouse calibration.} \textbf{(a)} Blind classification accuracy with Wilson 95\% CIs across $N=180$ continuous-speed rat trials and zero-shot transfer to 100\%-unsupported MuJoCo~3.5.0 rats (100.0\%) and millimeter-unit mice (100.0\%) under 8\% transient paw occlusion. \textbf{(b)} Empirical verification of Proposition~\ref{prop:rayleigh}: exact theory (dotted) overlays both single-point $W=1$ and 7-landmark centroid $W=10$ velocity (1.35 vs.\ 1.34\,cm/s at 4\,mm, $26.2\times$ attenuation), removing the Kabsch lever-arm penalty (2.24\,cm/s). \textbf{(c)} Uninterrupted Bellardita \& Kiehn~\cite{bellardita2015v0} mouse calibration ($N=45$ independent stochastic trials across 0.20--0.95\,m/s): isometric Froude ($v/\sqrt{s}$) pushes healthy 0.55--0.75\,m/s trots into the $V3$ zone (55.6\% accuracy), whereas species-calibrated threshold normalization ($v_{\mathrm{bound}}=0.78$\,m/s) preserves 100.0\% accuracy.}
   \label{fig:exp3}
 \end{figure*}
 
-\paragraph{Breaking single-model circularity across two species in MuJoCo~3.5.0.}
-A classic pitfall of inverse-modeling benchmarks is testing an estimator only on trajectories drawn from its own forward equations. To eliminate single-model circularity and probe real-world cross-species transfer, we constructed two wholly independent articulated quadrupeds in MuJoCo~3.5.0~\cite{todorov2012mujoco} with real gravity ($-9.81$\,m/s$^2$) and frictional foot--floor contacts, sharing zero forward kinematics with Annolid's spinal controller (Table~\ref{tab:mujoco} and Figure~\ref{fig:exp3}c). The first model represents a 0.36\,kg laboratory rat (RK4 integration, $\Delta t=2$\,ms, 10.8--18.5\,mm paw lift, 53.9--56.7\,mm stride). The second represents a 25.6\,g \emph{Mus musculus} (implicit integration, $\Delta t=1$\,ms, $0.35\times$ linear scale) driven at Bellardita \& Kiehn's~\cite{bellardita2015v0} empirical mouse step cadences (2.67\,Hz walk, 6.00\,Hz trot and $V0$-deficit, 10.00\,Hz bound and $V3$-deficit), exported directly in millimeter-scale DANNCE/Rat7M site names and corrupted with both 3D Gaussian noise and 8\% random paw-occlusion dropout.
+\paragraph{Empirical verification of Proposition~\ref{prop:rayleigh}.}
+On stationary standing skeletons corrupted with $\sigma_{\mathrm{3D}}\in\{2,4,6,8\}$\,mm across 30 Monte Carlo replicates (Figure~\ref{fig:exp3}b), single-point frame differences ($W=1$) produce 35.37\,cm/s bias at 4\,mm (theory~\eqref{eq:rayleigh_floor}: 35.45\,cm/s), Kabsch root translation ($W=10$) suffers rotational lever-arm inflation at 2.24\,cm/s, and our 7-landmark centroid ($W=10$) matches exact theory at 1.35\,cm/s (theory: 1.34\,cm/s, $26.2\times$ attenuation).
 
-\begin{table}[t]
-\centering
-\caption{\textbf{Cross-species validation on independent MuJoCo~3.5.0 quadrupeds (0.36\,kg rat and 25.6\,g mouse in DANNCE millimeter schema).} Zero-shot kinematic and spinal phenotype transfer succeeds across both species ($r=0.84\text{--}0.90$, zero joint-limit violations, 92--100\% noisy/occluded transfer), while auditing decoupled KKT torques against full MuJoCo Lagrangian dynamics demarcates physical torque accuracy.}
-\label{tab:mujoco}
-\scriptsize
-\setlength{\tabcolsep}{2.1pt}
-\resizebox{\columnwidth}{!}{%
-\begin{tabular}{@{}lrrrrrr@{}}
-\toprule
-\textbf{0.36\,kg Rat (MuJoCo)} & \textbf{Blind} & \textbf{Paw Lift} & \textbf{IK $r$} & \textbf{MJ Swing / Stance} & \textbf{KKT ID} & \textbf{Torque} \\
- & \textbf{Match} & (mm) & (0 viol.) & $\tau_{\mathrm{RMS}}$ (Nm) & $\tau_{\mathrm{RMS}}$ (Nm) & $r_{\mathrm{full}}$ \\
-\midrule
-Walk (0.17\,m/s) & \checkmark & 15.2 & 0.896 & 0.025 / 0.066 & 0.545 & 0.410 \\
-Trot (0.46\,m/s) & \checkmark & 18.5 & 0.872 & 0.043 / 0.052 & 0.777 & 0.400 \\
-$V0$-Deficit (0.47\,m/s) & \checkmark & 15.2 & 0.891 & 0.041 / 0.108 & 0.787 & 0.559 \\
-Bound (0.84\,m/s) & \checkmark & 10.8 & 0.875 & 0.080 / 0.136 & 0.837 & 0.548 \\
-$V3$-Deficit (0.87\,m/s) & \checkmark & 16.2 & 0.859 & 0.074 / 0.088 & 0.842 & 0.287 \\
-\multicolumn{7}{@{}l@{}}{\textbf{Rat noisy transfer (25/$\sigma$):} 0\,mm: \textbf{100\%}; 2\,mm: \textbf{100\%} [100,100]; 4\,mm: \textbf{92\%} [80,100].} \\
-\midrule
-\textbf{25.6\,g Mouse (DANNCE mm)} & \textbf{Match} & \textbf{Unit / $s$} & \textbf{IK $r$} & \textbf{$v$ (m/s)} & \textbf{$\tilde{v}_{\mathrm{Fr}}$ (m/s)} & \textbf{$f$ (Hz)} \\
-\midrule
-Walk & \checkmark & mm / 0.35 & 0.898 & 0.116 & 0.196 & 2.67 \\
-Trot & \checkmark & mm / 0.35 & 0.865 & 0.264 & 0.446 & 6.00 \\
-$V0$-Deficit & \checkmark & mm / 0.35 & 0.867 & 0.238 & 0.402 & 6.00 \\
-Bound & \checkmark & mm / 0.35 & 0.853 & 0.446 & 0.754 & 10.00 \\
-$V3$-Deficit & \checkmark & mm / 0.35 & 0.841 & 0.464 & 0.785 & 10.00 \\
-\multicolumn{7}{@{}l@{}}{\textbf{Mouse + 8\% occlusion (25/$\sigma$):} 0\,mm: \textbf{100\%}; 0.7\,mm: \textbf{100\%}; 1.4\,mm: \textbf{92\%} [80,100].} \\
-\bottomrule
-\end{tabular}}
-\end{table}
+\paragraph{100\%-unsupported MuJoCo~3.5.0 Rat and Buckingham-$\Pi$ Mouse audits.}
+To audit our pure-NumPy inverse pipeline against full contact-coupled rigid-body mechanics with \emph{zero} artificial body stabilization, we simulated 25 distinct unsupported 6-DOF floating-base MuJoCo~3.5.0 trials each (5 seeds $\times$ 5 regimes: stand, walk, trot, true fore--hind alternating $V0$-deficit bound, and constant-stance-velocity $V3$-deficit fast trot) driven by clock-based PD tracking with vestibular roll/pitch/yaw stabilization.
+We ran this battery on both a 359.0\,g rat ($s=1.0$, meter units) and a Buckingham-$\Pi$ dynamically scaled 25.7\,g mouse ($s=0.415$, mass $s^3$, timestep $\Delta t\sqrt{s}$, exported in DANNCE millimeter units; Table~\ref{tab:exp3_mujoco}).
+Every trial maintained \code{max\_xfrc\_applied==0.0}, realistic floor weight support (GRF 97.9--101.7\% $mg$), upright roll ($\le 16.1^\circ$ rat, $\le 15.2^\circ$ mouse) and realistic fore--aft bounding pitch ($\le 23.0^\circ$ rat, $\le 24.5^\circ$ mouse; $\le 9.1^\circ$ across stand, walk, trot, and $V3$), and machine-precision inverse-dynamics self-consistency ($\|\mathbf{q}_{\mathrm{inv}}-\mathbf{q}_{\mathrm{act}}\|_\infty \le 4.0\times 10^{-15}$\,N$\cdot$m after calling \code{mj\_forward} prior to \code{mj\_inverse}).
 
-Three findings stand out from Table~\ref{tab:mujoco}. First, inverse kinematics and blind circuit classification transfer zero-shot to independent rigid-body physics: all five rat phenotypes match cleanly at 0 and 2\,mm noise (100.0\%, 25/25) and remain at 92.0\% [80, 100] under 4\,mm noise, with sagittal joint correlation $r=0.859\text{--}0.896$ and zero joint-limit violations. Second, automatic scale normalization and Froude similarity bridge rats to mice without retuning a single parameter. Given raw millimeter DANNCE coordinates of the 25.6\,g mouse, Annolid automatically detects millimeter units and scale $s=0.350$, rescales physical speeds (0.116--0.464\,m/s) via $\tilde{v}=v/\sqrt{s}$ onto canonical Froude-equivalent rat speeds (0.196--0.785\,m/s), tracks 2.67--10.00\,Hz step frequencies ($r=0.841\text{--}0.898$, zero violations), and achieves 100.0\%, 100.0\%, and 92.0\% blind accuracy across 0, 0.7, and 1.4\,mm noise (0, 2, and 4\,mm rat-equivalent) despite 8\% random paw occlusion.
+\paragraph{Posture-centered \code{qpos} IK, contact-masked torques, and blind transfer.}
+Sim(3) auto-scaling recovered exact units and body scale ($1.000$ rat; $0.415$ mouse).
+Evaluating actual body-local posture-centered \code{qpos} outputs from \code{solve\_rat\_v2\_ik\_frame} across all 5 trot trials per species (never bypassing \code{qpos} joint limits), closed-form two-link sagittal IK with known hip/shoulder attachment geometry recovered true MuJoCo joint trajectories with signed Pearson correlations $r=0.990$/$0.979$ (proximal/distal, min $r=0.933$) and raw RMSE $5.16^\circ$/$3.59^\circ$ (centered $4.04^\circ$/$3.43^\circ$) on rat, and $r=0.990$/$0.982$ (min $r=0.942$) with raw RMSE $5.09^\circ$/$3.44^\circ$ (centered $4.01^\circ$/$3.15^\circ$) on mouse.
+Using uncalibrated default Rat~v2 hip/shoulder attachment geometry degrades correlation to $0.950$/$0.888$ (raw RMSE $11.06^\circ$/$14.79^\circ$ rat) and $0.944$/$0.899$ ($11.16^\circ$/$14.29^\circ$ mouse), quantifying geometric template sensitivity.
+Comparing actual \code{biomechanics.py} unclipped diagonal $k_{\mathrm{eq}}$-scaled surrogate torques against MuJoCo \code{mj\_inverse} under per-limb foot-contact masking revealed a $3.57\times$ overall overestimation on rat ($2.71\times$ stance, $4.45\times$ swing) and $3.33\times$ on mouse ($2.47\times$ stance, $4.21\times$ swing), because the diagonal $k_{\mathrm{eq}}$ proxy exceeds true lightweight limb inertia during swing while stance ground reaction forces raise true MuJoCo torque.
+Despite this absolute-torque gap, blind 5-class spinal phenotype identification with locomotion-onset $V0$ bounds and spectral-purity margin achieved \textbf{100.0\%} (25/25, Wilson 95\% CI $[86.7, 100.0]\%$) across every clean and noisy/occluded condition on both unsupported rats and unsupported millimeter-unit mice (Table~\ref{tab:exp3_mujoco}).
 
-Third, auditing decoupled inverse dynamics against MuJoCo's full Lagrangian solver establishes honest physical boundaries. True rigid-body limb torques in MuJoCo (0.025--0.080\,Nm during swing; 0.052--0.136\,Nm during stance with ground reaction forces) are 7.7--16.4$\times$ smaller than Annolid's decoupled KKT surrogate (0.545--0.842\,Nm, waveform correlation $r=0.29\text{--}0.56$), because Rat NCAP's 50\,Hz compliant surrogate relies on artificial stability inertia ($I_{\mathrm{eff}} = 0.008\,k_{\mathrm{eq}}$) and omits contact Jacobian loads $\mathbf{J}_c^\top \mathbf{f}_c$. Pure-NumPy KKT inversion is therefore well suited to rapid, zero-dependency Rat NCAP diagnostics and relative gait-power comparisons, whereas absolute physiological joint-torque estimation properly belongs in Annolid's optional MuJoCo backend.
+\begin{table*}[t]
+  \centering
+  \caption{\textbf{100\%-unsupported (\code{xfrc\_applied==0.0}) MuJoCo~3.5.0 Rat (359.0\,g) and DANNCE-mm Mouse (25.7\,g) cross-validation.} All 50 trials (25 per species across 5 regimes, including true fore--hind alternating $V0$-deficit bounding) preserve floor weight support (GRF 97.9--101.7\% $mg$) and exact \code{mj\_inverse} consistency ($\le 4.0\times 10^{-15}$\,N$\cdot$m). 2-link IK is audited from actual body-local posture-centered \code{qpos} across all 5 trot trials; blind 5-class ID achieves 25/25 (Wilson 95\% CI $[86.7, 100.0]\%$) across every condition for both species.}
+  \label{tab:exp3_mujoco}
+  \footnotesize
+  \setlength{\tabcolsep}{2.5pt}
+  \begin{tabular}{@{}lrrrrrrrrrrr@{}}
+    \toprule
+    \textbf{MuJoCo Species} & \textbf{Det.} & \textbf{Max Roll /} & \textbf{2-Link Signed $r$} & \textbf{Raw RMSE} & \textbf{Surr./MJ} & \textbf{Inv.\ Err.} & \multicolumn{5}{c}{\textbf{Blind 5-Class ID (\% of 25 trials)}} \\
+    \cmidrule(l){8-12}
+    (\code{xfrc==0.0}) & \textbf{Scale} & \textbf{Pitch} & (Prox.\ / Dist.) & (Prox.\ / Dist.) & \textbf{$\tau$ Ratio} & (N$\cdot$m) & 0\,mm & 0+occ & 2+occ & 4+occ & 6+occ \\
+    \midrule
+    Rat 359.0\,g (m) & 1.000 & $16.1^\circ$/$23.0^\circ$ & 0.990 / 0.979 & $5.16^\circ$ / $3.59^\circ$ & $3.57\times$ & $4.0\times 10^{-15}$ & \textbf{100.0} & \textbf{100.0} & \textbf{100.0} & \textbf{100.0} & \textbf{100.0} \\
+    Mouse 25.7\,g (mm) & 0.415 & $15.2^\circ$/$24.5^\circ$ & 0.990 / 0.982 & $5.09^\circ$ / $3.44^\circ$ & $3.33\times$ & $4.9\times 10^{-17}$ & \textbf{100.0} & \textbf{100.0} & \textbf{100.0} & \textbf{100.0} & \textbf{100.0} \\
+    \bottomrule
+  \end{tabular}
+\end{table*}
 
-\subsection{Connectome Multiplicity, Sparse Olfactory Memory, and Modular Whole-CNS Scaling}
+\paragraph{Distinct 26-DOF mouse anatomy and uninterrupted biological mouse speed calibration.}
+Zero-shot ingestion of Annolid's anatomically distinct 26-DOF \code{mouse\_mujoco.py} model (3 open-field seeds, \code{kp\_} landmarks with synthesized hip-midpoint \code{pelvis}) recovered axial scale $0.324$, while revealing a 28.53\,mm physical IK RMSE attributable to limb-attachment and tail proportion differences between the mouse XML and the Rat~v2 template.
+Furthermore, we tested empirical Bellardita \& Kiehn~\cite{bellardita2015v0} adult mouse locomotor speeds across $N=45$ genuinely distinct stochastic trials (9 uninterrupted speeds $0.20, 0.35, 0.45, 0.55, 0.65, 0.70, 0.75, 0.85, 0.95$\,m/s $\times$ 5 independent seeds with $\sigma_{\mathrm{syn}}=0.12$ spinal noise, $\pm 1.5\%$ speed jitter, and $0.50$\,mm 3D tracking noise at $s=0.35$; max inter-seed thorax difference $31.45$\,mm; Figure~\ref{fig:exp3}c).
+This uninterrupted sweep exposes a sharp boundary between scaling laws: isometric Froude scaling ($v/\sqrt{s}$) maps healthy 0.55--0.75\,m/s mouse trots to 0.93--1.27\,m/s rat-equivalent speed, causing false $V3$-deficit calls (55.6\% accuracy, Wilson 95\% CI $[41.2, 69.1]\%$), whereas species-calibrated threshold normalization ($v_{\mathrm{bound}}=0.78$\,m/s) achieves \textbf{100.0\%} accuracy (45/45, $[92.1, 100.0]\%$) across the full speed range.
 
-\paragraph{Behavioral selectivity, motor verification, and causal perturbations.}
-Across five canonical \emph{Drosophila} behaviors---forward walking, backward moonwalking, antennal grooming, Giant Fiber escape, and flight---both the compact 55-population rate model and the expanded 1,470-neuron (15,860-synapse) spiking LIF connectome achieve 100.0\% (5/5) descending-neuron selectivity (Figure~\ref{fig:exp4}a). Inspecting decoded motor commands directly in 1,470-neuron spiking mode confirms biomechanically coherent actuation: forward walking locks contralateral tripod legs near anti-phase ($\Delta\phi_{\mathrm{T1}} = 169.3^\circ$, claw duty 0.85, forward stroke $+1$); backward walking recruits ventral nerve cord reversal pools (rate 0.888, flipping stroke sign to $-1$); grooming releases foreleg claws (0.00) with high coxa elevation (0.846) while anchoring mid- and hindleg claws (0.95); Giant Fiber escape releases all six claws (0.00) with ballistic mesothoracic femur jump thrust (1.35); and flight drives wingbeat pattern-generator frequency trim (0.896).
+\subsection{Experiment 4: \emph{Drosophila} Connectome, Bidirectional DN ID, Spiking MB, and MaleCNS Scaling}
+\label{sec:exp4}
+
+\paragraph{Motor verification, causal interventions, and blind 6-DN identification.}
+Our revised canonical \emph{Drosophila} connectome comprises 56 cell types and 80 pathways (1,506 expanded LIF neurons, 16,537 synapses; 1,570 LIF neurons when augmented with 64 Mushroom Body interface neurons) with 0 Dale's-law violations.
+Simulated over 10 full stride cycles (1.0\,s) from randomized leg phases in 1,506-neuron LIF mode, open-loop walking converges to $179.19^\circ$ tripod anti-phase ($\mathrm{PLV}=0.9990$), 0.467 claw adhesion duty factor, and $+0.949$ decoded forward stroke direction ($-0.949$ under Moonwalker backward walking, $177.98^\circ$, $\mathrm{PLV}=0.9993$).
+Applying our shared 7-edge Hilbert--spectral estimator (with its $\ge 110^\circ$ tripod anti-phase gate rejecting pacing and synchronous hopping) blindly to 120 genuinely distinct seeded rollouts per noise level (6 classes $\times$ 20 independent simulations under a uniform leg+wing full-body channel schema) achieves \textbf{99.2\%} identification accuracy (119/120, Wilson 95\% CI $[95.4, 99.9]\%$; the lone miss flags one slow-converging randomized initialization as \code{non\_tripod\_gait}) across $\sigma_{\mathrm{rad}}\in\{0.00, 0.05, 0.10, 0.15, 0.20\}$\,rad, closing the bidirectional loop in \emph{Drosophila} with the exact same signal-processing primitive used for rodents.
+Across all ten optogenetic and silencing benchmarks (Table~\ref{tab:exp4_causal}), 56-population rate and 1,506-neuron LIF dynamics exhibit 100\% concordant causal responses.
+\code{Chrimson MDN} recruits \code{Pair1} ($0.91$/$0.89$) to silence \code{DNp09} ($0.938\to 0.000$ rate; $0.866\to 0.000$ LIF), while \code{Chrimson MDN + Kir2.1 Pair1} restores \code{DNp09} completely ($0.938$/$0.866$), verifying the anatomical \code{MDN} $\to$ \code{Pair1} $\dashv$ \code{DNp09} arrest motif~\cite{carreirarosario2018mdn}.
+Similarly, concurrent walking plus antennal dust arrests \code{DNp09} via \code{Pair1} ($0.92$/$0.89$) and \code{Kir2.1 Pair1} disinhibits \code{DNp09} fully while leaving \code{aDN1} grooming active.
+In escape circuits, \code{Kir2.1 DNp01} abolishes both \code{VNC\_Jump} and looming-recruited \code{DNg02} ($0.000$), whereas \code{Chrimson DNp01} triggers both \code{VNC\_Jump} ($0.843$/$0.924$) and \code{DNg02} ($0.721$/$0.881$) concordantly in rate and LIF modes.
+Under a disclosed permissive \code{Flight\_Command} bias ($1.15$), grounded tarsal contact fires GABAergic \code{AN\_Contact} ($0.906$/$0.887$) to silence \code{DNg02} ($0.000$), whereas tarsal loss silences \code{AN\_Contact} ($0.000$) and releases \code{DNg02} flight command ($0.658$/$0.814$), reproducing the Fraenkel tarsal reflex~\cite{fraenkel1932flight}.
+
+\begin{table*}[t]
+  \centering
+  \caption{\textbf{Causal optogenetic and genetic silencing verification across 56-population Rate and 1,506-neuron LIF \emph{Drosophila} connectomes (0 Dale's-law violations).} Values are steady-state normalized firing rates. Abbreviations: \code{P1} = \code{Pair1}, \code{Jump} = \code{VNC\_Jump}, \code{AN\_C} = \code{AN\_Contact}, \code{GF} = giant fiber (\code{DNp01}), \code{FC} = permissive \code{Flight\_Command} bias ($1.15$). Both dynamics show 100\% causal concordance across all ten perturbations.}
+  \label{tab:exp4_causal}
+  \footnotesize
+  \setlength{\tabcolsep}{2.5pt}
+  \begin{tabular}{@{}lrrrrrrrrrr@{}}
+    \toprule
+    \textbf{Causal Perturbation Condition} & \multicolumn{5}{c}{\textbf{56-Pop Rate Dynamics}} & \multicolumn{5}{c}{\textbf{1,506-Neuron LIF Dynamics}} \\
+    \cmidrule(lr){2-6}\cmidrule(l){7-11}
+     & \code{DNp09} & \code{P1/MDN} & \code{Jump} & \code{DNg02} & \code{AN\_C} & \code{DNp09} & \code{P1/MDN} & \code{Jump} & \code{DNg02} & \code{AN\_C} \\
+    \midrule
+    Walk Baseline & 0.938 & 0.00/0.00 & 0.000 & 0.000 & 0.906 & 0.866 & 0.00/0.00 & 0.000 & 0.000 & 0.887 \\
+    \code{Chrimson MDN} (walk) & \textbf{0.000} & \textbf{0.91}/\textbf{0.98} & 0.000 & 0.000 & 0.906 & \textbf{0.000} & \textbf{0.89}/\textbf{0.88} & 0.000 & 0.000 & 0.887 \\
+    \code{Chrimson MDN}+\code{Kir2.1 P1} & \textbf{0.938} & \textbf{0.00}/\textbf{0.98} & 0.000 & 0.000 & 0.906 & \textbf{0.866} & \textbf{0.00}/\textbf{0.88} & 0.000 & 0.000 & 0.887 \\
+    Walk+Groom (Intact \code{P1}) & \textbf{0.000} & \textbf{0.92}/0.00 & 0.000 & 0.000 & 0.906 & \textbf{0.000} & \textbf{0.89}/0.00 & 0.000 & 0.000 & 0.887 \\
+    Walk+Groom (\code{Kir2.1 P1}) & \textbf{0.938} & \textbf{0.00}/0.00 & 0.000 & 0.000 & 0.906 & \textbf{0.866} & \textbf{0.00}/0.00 & 0.000 & 0.000 & 0.887 \\
+    Escape Loom (Intact \code{GF}) & 0.939 & 0.00/0.00 & \textbf{0.739} & \textbf{0.827} & 0.906 & 0.872 & 0.00/0.00 & \textbf{0.917} & \textbf{0.894} & 0.893 \\
+    Escape Loom (\code{Kir2.1 GF}) & 0.939 & 0.00/0.00 & \textbf{0.000} & \textbf{0.000} & 0.906 & 0.872 & 0.00/0.00 & \textbf{0.000} & \textbf{0.000} & 0.893 \\
+    \code{Chrimson DNp01} (walk) & 0.938 & 0.00/0.00 & \textbf{0.843} & \textbf{0.721} & 0.906 & 0.866 & 0.00/0.00 & \textbf{0.924} & \textbf{0.881} & 0.887 \\
+    Fraenkel Ground (\code{FC=1.15}) & 0.938 & 0.00/0.00 & 0.000 & \textbf{0.000} & \textbf{0.906} & 0.866 & 0.00/0.00 & 0.000 & \textbf{0.000} & \textbf{0.887} \\
+    Fraenkel Air (\code{FC=1.15}) & 0.938 & 0.00/0.00 & 0.000 & \textbf{0.658} & \textbf{0.000} & 0.866 & 0.00/0.00 & 0.000 & \textbf{0.814} & \textbf{0.000} \\
+    \bottomrule
+  \end{tabular}
+\end{table*}
 
 \begin{figure*}[t]
   \centering
-  \includegraphics[width=0.98\textwidth]{figures/fig5_drosophila_connectome.pdf}
-  \caption{\textbf{\emph{Drosophila} connectome selectivity, spiking dopaminergic plasticity, and modular MaleCNS scaling.} (a)~Normalized descending-neuron firing rates across five natural behaviors in the 1,470-neuron LIF connectome (100\% selectivity). (b)~Three-factor PAM/PPL1 acquisition and contingency reversal in both 1,534-neuron biophysical LIF spiking (solid) and 61-population rate dynamics (dashed): rewarded Odor~A and punished Odor~B diverge cleanly ($+0.91$ vs.\ $-0.83$ in LIF) and invert after Trial~9 ($-0.59$ vs.\ $+0.40$). (c)~Complete MaleCNS~v1.0 (166,700 neurons) LIF substep latency comparing biologically clustered 78-neuropil modular CSR (80\% intra-neuropil, lognormal weights) against random Erd\H{o}s--R\'enyi graphs alongside total RAM across 2.0M, 8.3M, and 16.7M directed edges: neuropil locality cuts CPU latency by 19.0--22.7\%.}
+  \includegraphics[width=0.96\textwidth]{fig5_drosophila_connectome.pdf}
+  \caption{\textbf{\emph{Drosophila} multiplicity factorial, 10-seed spiking Mushroom Body ablation, and confound-free MaleCNS-scale CPU pre-CSR scaling.} \textbf{(a)} Full 5-cell multiplicity factorial ($N=30$ shared independently wired connectomes, 60\,ms temporal window average): cellular multiplicity (56-pop $\to$ 1,506-N i.i.d.\ rate) cuts \code{DNp09} deviation $4.25\times$ ($p_{\mathrm{Holm}}=1.07\times 10^{-3}$), whereas pathway-correlated perturbations forfeit this buffering. \textbf{(b)} 10-seed shuffled-order spiking 2,000-KC + APL Mushroom Body compartmentalized LTD ablation: linear MBON readout stays near 99--100\% (\code{Clean MBON} $\ge$ \code{Noisy MBON}), whereas downstream LIF motor readout (\code{Clean LIF}: 98.0\% $\to$ 22.0\%) and unreversed rewarded-odor retention (\code{Unrev.\ Rew.}: 95.0\% $\to$ 0.0\%) collapse via cross-odor LTD co-depression as sparsity relaxes from 5\% to 50\% ($p_{\mathrm{Holm}}=0.0254$). \textbf{(c)} Confound-free 166,691-neuron, 16.67M-edge MaleCNS complete \code{float32} LIF pre-CSR scaling (136.69\,MB live RAM): event-driven propagation accelerates 1.0\% active bursts $24.2\times$ over matched \code{float32} full scans (1.55 vs.\ 37.45\,ms), while 78-neuropil IDs reduce runtime by 5.9--17.3\% over identically wired permuted graphs ($0.00$ numerical error).}
   \label{fig:exp4}
 \end{figure*}
 
-Eight targeted optogenetic and silencing interventions in the 1,470-neuron spiking connectome confirm mechanistic fidelity (Table~\ref{tab:exp4_causal}). Timed Chrimson activation of MDN, Pair1, aDN1, or DNp01 overrides ongoing forward walking into backward moonwalking (DNp09 drops from 0.85 to 0.01), quiet arrest (0.85 $\to$ 0.00), antennal grooming (0.85 $\to$ 0.01), or Giant Fiber takeoff (DNp01 jumps from 0.00 to 0.97). Conversely, Kir2.1 silencing dissects exact disinhibitory motifs: silencing ventral nerve cord inhibitory interneurons downstream of MDN during combined walking and MDN drive rescues DNp09 forward walking (0.00 $\to$ 0.86); silencing DNp01 abolishes escape (0.93 $\to$ 0.00); and silencing ascending tarsal-contact neurons breaks the classic Fraenkel flight-inhibition reflex, releasing wing-power DNg02 neurons (0.00 $\to$ 0.78) even while tarsal sensors remain loaded.
+\paragraph{De-confounded $2\times 2$ multiplicity factorial ($N=30$ independently wired connectomes).}
+To separate cellular multiplicity from spiking nonlinearity and noise correlation without single-instant spike-jitter artifacts, we built 30 shared independently wired 1,506-neuron connectomes across cells and averaged \code{DNp09} over a 60\,ms steady-state window at $\sigma_{\mathrm{syn}}=0.50$ (Figure~\ref{fig:exp4}a and Table~\ref{tab:exp4_systems}; Exp~4 Holm family $m=19$).
+Expanding 56 lumped rate populations (10.13\% mean $|\Delta\mathrm{DNp09}|$, CV 13.34\%) to 1,506 individual rate neurons with independent per-synapse noise cuts deviation $4.25\times$ to 2.38\% (CV 2.65\%, $p_{\mathrm{Holm}}=1.07\times 10^{-3}$), whereas forcing pathway-correlated noise across the same 1,506 neurons degrades deviation back to 7.13\% (CV 9.63\%, $p_{\mathrm{Holm}}=0.0128$ vs.\ i.i.d.).
+In 1,506-neuron LIF mode, 60\,ms temporal averaging eliminates single-frame spike sawtooth artifacts (baseline $\sigma_{\mathrm{syn}}=0$ wiring dispersion 0.68\%), yielding 2.46\% i.i.d.\ deviation (CV 1.69\%, $p_{\mathrm{Holm}}=1.47\times 10^{-3}$ vs.\ 56-pop rate).
+Under pathway-correlated LIF noise, mean deviation rises $2.4\times$ to 5.85\% and inter-network CV inflates $5.5\times$ to 9.35\% ($\mathrm{SD}=0.077$ vs.\ $0.014$), while two-sided Mann--Whitney $U$ on medians is non-significant ($p_{\mathrm{Holm}}=1.00$) because positive gain draws saturate near the LIF refractory ceiling while negative draws create a heavy lower tail.
 
-\begin{table}[t]
-\centering
-\caption{\textbf{In-silico Chrimson optogenetics and Kir2.1 silencing in the 1,470-neuron LIF \emph{Drosophila} connectome.}}
-\label{tab:exp4_causal}
-\scriptsize
-\setlength{\tabcolsep}{2.5pt}
-\resizebox{\columnwidth}{!}{%
-\begin{tabular}{@{}lllrr@{}}
-\toprule
-\textbf{Intervention} & \textbf{Behavioral Shift} & \textbf{Readout} & \textbf{Before} & \textbf{After} \\
-\midrule
-Chrimson MDN & Walk $\to$ Moonwalk & MDN / DNp09 & 0.00 / 0.85 & \textbf{0.89} / \textbf{0.01} \\
-Chrimson Pair1 & Walk $\to$ Arrest & Pair1 / DNp09 & 0.00 / 0.85 & \textbf{0.88} / \textbf{0.00} \\
-Chrimson aDN1 & Walk $\to$ Groom & aDN1 / DNp09 & 0.00 / 0.85 & \textbf{0.89} / \textbf{0.01} \\
-Chrimson DNp01 & Walk $\to$ Escape & DNp01 & 0.00 & \textbf{0.97} \\
-\midrule
-Kir2.1 Pair1 & Groom (Arrest Loss) & Pair1 & 0.84 & \textbf{0.00} \\
-Kir2.1 VNC MDN-Inh. & Walk+MDN (Disinhib.) & DNp09 & 0.00 & \textbf{0.86} \\
-Kir2.1 DNp01 & Escape $\to$ Flight & DNp01 & 0.93 & \textbf{0.00} \\
-Kir2.1 Tarsal Contact & Walk $\to$ Flight (Fraenkel) & DNg02 & 0.00 & \textbf{0.78} \\
-\bottomrule
-\end{tabular}}
-\end{table}
+\paragraph{10-seed shuffled-order spiking 2,000-KC + APL Mushroom Body sparsity ablation.}
+In full 1,570-neuron + 2,000-KC LIF spiking mode with compartmentalized LTD, naive Trial-0 odor valence equals exact $0.000$ in both rate and LIF controllers.
+Across $N=10$ independent random-wiring and shuffled-order 10-odor seeds (5 reward, 5 aversive, full KC and eligibility reset + 30\,ms integration per probe, plus 200 noisy probes/seed and selective Odor-0 reversal; Table~\ref{tab:exp4_systems} and Figure~\ref{fig:exp4}b), direct MBON compartment decoding remains high across all sparsities with matched \code{Clean MBON} $\ge$ \code{Noisy MBON} (100.0\% vs.\ 99.90\% at 5\%, 99.0\% vs.\ 98.85\% at 20\%, 100.0\% vs.\ 99.55\% at 50\%; $p_{\mathrm{Holm}}=1.00$ across sparsities on noisy MBON probes).
+Crucially, however, downstream behavioral LIF decoding (\code{DNp09}--\code{MDN}) exposes the exact functional role of sparse APL gating.
 
-\paragraph{Population multiplicity confers resilience to synaptic noise.}
-Why do real insect brains devote dozens of parallel neurons to a single descending or premotor pathway rather than relying on one lumped unit? Sweeping Dale's-law multiplicative synaptic noise ($\sigma \in [0, 0.7]$) across 15 random seeds and three behaviors ($N=45$ trials per noise level) yields a striking computational answer. The 55-population rate model degrades steadily from 100.0\% selectivity ($\sigma \le 0.1$) to 95.6\% ($\sigma=0.3$), 84.4\% [73.3, 93.3] ($\sigma=0.5$), 80.0\% [68.8, 91.1] ($\sigma=0.6$), and 77.8\% [64.4, 88.9] ($\sigma=0.7$). Over the exact same perturbations, the 1,470-neuron LIF connectome preserves 100.0\% (45/45) circuit selectivity (exact McNemar $p=0.0156$ at $\sigma=0.5$, $p=0.0039$ at $\sigma=0.6$, and $p=0.0020$ at $\sigma=0.7$). Biological neuron multiplicity acts directly as a structural variance-reduction prior across parallel projection fibers.
+Biological 5\% sparsity (100 active KCs, 34.7k training KC spikes) achieves \textbf{98.0\% $\pm$ 4.2\%} clean LIF recall across $N=10$ seeds (only 2.0\% silent), 100.0\% Odor-0 reversal, and \textbf{95.0\% $\pm$ 10.5\%} retention on the four unreversed rewarded odors (0.0\% flipped negative; pooled 9-odor retention 97.8\% $\pm$ 4.7\%, mean drift 0.098).
+Relaxing APL inhibition to 20\% (400 KCs) and 50\% (1,000 KCs, 337.6k spikes, $9.7\times$ higher metabolic cost) causes severe cross-odor compartmentalized LTD co-depression across overlapping KCs, attenuating the rectified opponent valence margin $|s_{\mathrm{app}}-s_{\mathrm{avd}}|$ below the downstream LIF firing threshold (subthreshold silencing rises from 2.0\% to 16.0\% and 78.0\% of probes).
+Consequently, clean LIF recall drops to 84.0\% $\pm$ 8.4\% and 22.0\% $\pm$ 18.7\%, unreversed rewarded-odor retention collapses to 20.0\% $\pm$ 25.8\% and \textbf{0.0\% $\pm$ 0.0\%} (with 47.5\% actively flipped aversive, leaving pooled 9-odor accuracy at a 55.6\% all-aversive majority floor), and unreversed valence drift inflates $5.9\times$ to 0.582 (all eight 5\% vs.\ 20\% and 5\% vs.\ 50\% cluster-level $N=10$ paired Wilcoxon tests $p_{\mathrm{Holm}}\in[0.0254, 0.0273]$).
 
-\paragraph{Spiking olfactory reversal and 2,000-Kenyon-cell sparse memory.}
-In closed-loop associative conditioning (Figure~\ref{fig:exp4}b), three-factor PAM/PPL1 synaptic plasticity operates smoothly inside both 61-population rate dynamics and the expanded 1,534-neuron (16,340-synapse) biophysical LIF spiking connectome. In spiking mode, naive neutral odor responses (0.00, 0.00) diverge over eight acquisition trials into robust approach toward rewarded Odor~A ($w_A^{\mathrm{app}}=1.46$, valence $+0.910$) and avoidance of punished Odor~B ($w_B^{\mathrm{avd}}=1.47$, valence $-0.826$). Swapping contingencies at Trial~9 produces clean extinction across Trials~14--16 and complete spiking behavioral reversal by Trial~20 ($-0.595$ vs.\ $+0.397$; rate mode: $+0.922 / -0.792 \to -0.732 / +0.908$).
+\paragraph{Confound-free 166,691-neuron MaleCNS-scale complete \code{float32} LIF pre-CSR scaling.}
+Finally, we benchmarked our pure-NumPy event-driven pre-CSR engine~\eqref{eq:pre_csr} executing a \emph{complete} \code{float32} LIF substep (synaptic propagation, conductance decay, refractory decrement, Euler membrane integration, threshold spike detection, and firing-rate update) on a 166,691-neuron, 16,669,100-edge (out-degree 100) 78-neuropil modular graph matched in scale to \texttt{male-cns:v1.0}~\cite{berg2026malecns}.
+We compared this layout against an \emph{identically wired} randomly permuted node-ID copy (exact numerical equivalence error $0.00\times 10^0$) and a degree-matched Erd\H{o}s--R\'enyi graph receiving uniformly permuted presynaptic IDs, using 15 fresh spike vectors per active fraction (Table~\ref{tab:exp4_systems} and Figure~\ref{fig:exp4}c).
+Steady-state live \code{tracemalloc} memory (including all \code{float32} LIF state vectors) is \textbf{136.69\,MB} (matching exact array byte footprint 136.69\,MB), while peak one-time CSR construction RAM reaches 468.07\,MB for temporary COO sorting buffers freed immediately after build.
+At 1.0\% neuropil-localized active bursts (1,667 spikes), complete \code{float32} LIF pre-CSR finishes in \textbf{1.55\,ms} (IQR 0.089\,ms; pure synaptic propagation 0.92\,ms), delivering a \textbf{24.2$\times$ speedup} over a matched \code{float32} fresh-vector full-edge scan (37.45\,ms).
+Isolating hardware cache locality on identically wired graphs under localized sensory/motor bursts, 78-neuropil modular ID ordering cuts runtime across all five active fractions: 9.1\% (0.1\%, $p_{\mathrm{Holm}}=0.0254$), 7.7\% (0.5\%, $p_{\mathrm{Holm}}=0.0020$), 5.9\% (1.0\%, $p_{\mathrm{Holm}}=0.0273$), 14.9\% (2.0\%, $p_{\mathrm{Holm}}=0.0128$), and 17.3\% (5.0\% spikes: 6.38 vs.\ 7.71\,ms, $p_{\mathrm{Holm}}=0.0011$).
+By contrast, under uniform whole-brain random spiking (1.0\% active: 1.88 vs.\ 1.91\,ms, $+1.3\%$; 5.0\% active: 7.11 vs.\ 7.50\,ms, $+5.2\%$), modular ordering yields a far smaller effect, confirming that the 5.9--17.3\% cache reduction arises primarily from neuropil-localized activity matching the 78-module index layout.
 
-To move beyond two-channel toy conditioning, we coupled our pure-NumPy 2,000-KC APL-sparsified Mushroom Body (50 PNs $\to$ 2,000 KCs, 6 claws per KC, exact 5\% sparsity yielding 100 active KCs, and 4,000 plastic KC$\to$MBON synapses) directly into the 1,534-neuron LIF connectome and trained ten distinct 50-dimensional odors (five rewarded CS$+$, five punished CS$-$) in 2.98\,s on CPU. The spiking network achieved 100.0\% (10/10) clean discrimination (CS$+$ valences $+0.744$ to $+0.938$ vs.\ CS$-$ valences $-0.725$ to $-0.891$) and 100.0\% (10/10) generalization under 20\% Gaussian projection-neuron noise. Most revealingly, selectively reversing \emph{only} Odor~\#0 from reward to punishment without retraining the other nine odors inverted Odor~\#0's spiking motor valence from $+0.744$ to $-0.727$ while preserving exact learned valences for 9/9 (100\%) non-target odors ($+0.857$ to $+0.903$ and $-0.652$ to $-0.829$). Sparse APL-gated Kenyon-cell coding thus prevents catastrophic forgetting directly inside a spiking whole-CNS motor loop.
+\begin{table*}[t]
+  \centering
+  \caption{\textbf{\emph{Drosophila} multiplicity factorial ($N=30$ connectomes, 60\,ms window, $\sigma_{\mathrm{syn}}=0.50$), 10-seed shuffled-order spiking 2,000-KC + APL Mushroom Body ablation, and 166,691-neuron MaleCNS complete \code{float32} LIF pre-CSR scaling (136.69\,MB live / 468.07\,MB peak build RAM, $0.00$ equivalence error).} \textbf{Sel.} denotes dominant-circuit selectivity (top output remains \code{dnp09\_forward\_walk}); MB accuracies report cluster-level mean $\pm$ SD across $N=10$ seeds (with \textbf{Unrev.\ Rew.} tracking the 4 unreversed rewarded odors to avoid the 55.6\% all-aversive majority floor); Exp~4 Holm family $m=19$.}
+  \label{tab:exp4_systems}
+  \footnotesize
+  \setlength{\tabcolsep}{2.2pt}
+  \begin{tabular}{@{}lrrrrrr@{}}
+    \toprule
+    \textbf{Multiplicity ($\sigma_{\mathrm{syn}}=0.50$, $N=30$)} & $|\Delta\mathrm{DNp09}|$ \textbf{[95\% CI]} & \textbf{CV} & \textbf{Sel.} & \multicolumn{3}{r}{$p_{\mathrm{Holm}}$ (Mann--Whitney $U$)} \\
+    \midrule
+    56-pop Rate (i.i.d.) & 10.13\% [6.71, 14.03] & 13.34\% & 96.7\% & \multicolumn{3}{r}{reference} \\
+    1,506-N Rate (i.i.d.) & \textbf{2.38\%} [1.67, 3.19] & \textbf{2.65\%} & \textbf{100.0\%} & \multicolumn{3}{r}{$1.07\times 10^{-3}$ (vs.\ 56-pop)} \\
+    1,506-N Rate (pathway-corr.) & 7.13\% [4.66, 9.87] & 9.63\% & 96.7\% & \multicolumn{3}{r}{$0.0128$ (vs.\ 1,506-N i.i.d.)} \\
+    1,506-N LIF (i.i.d.) & \textbf{2.46\%} [1.90, 3.06] & \textbf{1.69\%} & \textbf{100.0\%} & \multicolumn{3}{r}{$1.47\times 10^{-3}$ (vs.\ 56-pop)} \\
+    1,506-N LIF (pathway-corr.) & 5.85\% [3.18, 9.17] & 9.35\% & 100.0\% & \multicolumn{3}{r}{$1.00$ (vs.\ 1,506-N LIF i.i.d.)} \\
+    \midrule
+    \textbf{Spiking 2,000-KC MB ($N=10$)} & \textbf{Clean LIF ($\pm$SD)} & \textbf{Cln./Nsy.\ MBON} & \textbf{Rev.} & \textbf{Unrev.\ Rew.} & \textbf{Drift} & \textbf{Spikes} \\
+    \midrule
+    5\% APL Sparsity (100 KCs) & \textbf{98.0\%} $\pm$ 4.2\% & \textbf{100.0\%} / \textbf{99.90\%} & \textbf{100.0\%} & \textbf{95.0\%} $\pm$ 10.5\% & \textbf{0.098} & \textbf{34.7k} \\
+    20\% APL Sparsity (400 KCs) & 84.0\% $\pm$ 8.4\% & 99.0\% / 98.85\% & 100.0\% & 20.0\% $\pm$ 25.8\% & 0.442 & 136.6k \\
+    50\% APL Sparsity (1,000 KCs) & 22.0\% $\pm$ 18.7\% & 100.0\% / 99.55\% & 100.0\% & 0.0\% $\pm$ 0.0\% & 0.582 & 337.6k \\
+    \midrule
+    \textbf{MaleCNS 166,691\,N (16.67M E)} & \textbf{Spikes} & \textbf{78-Mod.\ (ms)} & \textbf{IQR (ms)} & \textbf{Perm.\ (ms)} & \textbf{ER (ms)} & \textbf{Red.\ (\%)} \\
+    \midrule
+    0.1\% Active (localized burst) & 167 & \textbf{0.72} & 0.014 & 0.79 & 0.74 & $+9.1\%$ \\
+    0.5\% Active (localized burst) & 833 & \textbf{1.06} & 0.051 & 1.15 & 1.28 & $+7.7\%$ \\
+    1.0\% Active ($24.2\times$ vs.\ scan) & 1,667 & \textbf{1.55} & 0.089 & 1.65 & 1.65 & $+5.9\%$ \\
+    2.0\% Active (localized burst) & 3,334 & \textbf{2.52} & 0.159 & 2.96 & 2.87 & $+14.9\%$ \\
+    5.0\% Active (localized burst) & 8,335 & \textbf{6.38} & 0.516 & 7.71 & 7.66 & $\mathbf{+17.3\%}$ \\
+    \bottomrule
+  \end{tabular}
+\end{table*}
 
-\paragraph{Single-CPU throughput and modular MaleCNS~v1.0 scaling.}
-Table~\ref{tab:throughput} profiles end-to-end desktop CPU performance alongside \emph{complete} LIF substep scaling---comprising membrane integration, refractory gating, spike detection, conductance decay, and sparse CSR propagation---up to MaleCNS~v1.0 scale (166,700 neurons). Because MaleCNS's $\sim$125M chemical synapses coalesce into $\sim$8--17M unique directed neuron-to-neuron edges, we evaluate mean out-degrees of 12 (2.00M edges), 50 (8.34M edges), and 100 (16.67M edges). Crucially, replacing random Erd\H{o}s--R\'enyi graphs with biologically structured 78-neuropil modular CSR topologies (80\% intra-neuropil connectivity, 20\% long-range projection fibers, lognormal weights) improves CPU cache locality and cuts full MaleCNS substep latency by 19.0--22.7\%---down to 2.95, 7.12, and 13.67\,ms across 2.0M, 8.3M, and 16.7M directed edges---while keeping total memory below 200\,MB (31.2--199.0\,MB) with zero GPU hardware.
-
-\begin{table}[t]
-\centering
-\caption{\textbf{Single-CPU throughput and full-LIF MaleCNS~v1.0 scaling (166,700 neurons, random Erd\H{o}s--R\'enyi vs.\ 78-neuropil modular CSR, zero GPU).}}
-\label{tab:throughput}
-\scriptsize
-\setlength{\tabcolsep}{2.2pt}
-\resizebox{\columnwidth}{!}{%
-\begin{tabular}{@{}lrrrr@{}}
-\toprule
-\textbf{Closed-Loop Workload} & \textbf{Nodes/DOFs} & \textbf{Latency} & \textbf{Rate} & \textbf{Real-Time} \\
- & & (ms/step) & (steps/s) & \textbf{Speedup} \\
-\midrule
-Rat NCAP Rollout (31 DOF, 50\,Hz) & 22 & 0.355 & 2,819 & \textbf{56.4$\times$} \\
-Rat~v2 IK + KKT Muscle ID & 31 & 0.405 & 2,470 & \textbf{49.4$\times$} \\
-Fly Connectome Rate (55 pops, 500\,Hz) & 55 & 0.128 & 7,832 & \textbf{15.7$\times$} \\
-Fly Connectome LIF (0.2\,ms sub) & 1,470 & 0.457 & 2,189 & \textbf{4.38$\times$} \\
-\midrule
-\textbf{Whole-CNS LIF Substep Scaling} & \textbf{Edges} & \textbf{ER LIF (ms)} & \textbf{78-Neuropil LIF} & \textbf{Total RAM} \\
-\midrule
-10,000 N (mean out-deg 12) & 0.12M & 0.172 & --- & 1.87\,MB \\
-50,000 N (mean out-deg 12) & 0.60M & 0.874 & --- & 9.35\,MB \\
-166,700 N (MaleCNS, deg 12) & 2.00M & 3.811 & \textbf{2.947} ($-22.7\%$) & 31.16\,MB \\
-166,700 N (MaleCNS, deg 50) & 8.34M & 8.789 & \textbf{7.117} ($-19.0\%$) & 103.64\,MB \\
-\textbf{166,700 N (MaleCNS, deg 100)} & \textbf{16.67M} & 17.253 & \textbf{13.666} ($-20.8\%$) & \textbf{198.98\,MB} \\
-\bottomrule
-\end{tabular}}
-\end{table}
-
-% =========================================================================
-% 5. DISCUSSION
 % =========================================================================
 \section{Discussion}
-
-\paragraph{Design principles for accessible neuro-biomechanical twins.}
-Across four sets of cross-species benchmarks, our results point to four practical principles for linking experimental ethology with mechanistic modeling. First, \emph{respecting anatomical rigidity beats blanket smoothing}: constraining articulated limb tethers corrupts 3D reconstruction even on perfect detections, whereas rigid-skeleton PBD protects anatomical fidelity across Gaussian jitter, 65\,px outliers, and 30\% view dropouts. Practitioners should pair spatial-only projection ($\lambda_t=0$) with sub-pixel calibrated cages and mild temporal damping ($\lambda_t=0.15$) with noisier field recordings.
-
-Second, \emph{classical biomechanics provides natural bridges across species and simulators}. Combining Sim(3) body-scale normalization with Alexander \& Jayes' Froude similarity~\cite{alexander1983froude}, stride-windowed velocity, bandpass Hilbert paw phase, and a principled diagonal-couplet boundary ($d_{\mathrm{diag}}<0.18$) allows a spinal circuit classifier calibrated on rats to diagnose speed-matched $V0$ and $V3$ deficits with 100\% accuracy at 4\,mm noise and transfer zero-shot to independent MuJoCo rats and 25.6\,g DANNCE-mm mice at 92--100\% accuracy---even when nearly one in twelve paw detections vanishes under occlusion.
-
-Third, \emph{honest physical auditing clarifies when lightweight surrogates suffice}. Comparing our closed-form KKT muscle solver directly against full contact-coupled Lagrangian dynamics in MuJoCo reveals that surrogate stability inertia overestimates absolute rigid-body joint torques by 7.7--16.4$\times$. Lightweight pure-NumPy inversion is ideal for rapid, zero-dependency spinal diagnostics and relative energetic trends, whereas absolute ground-reaction load estimation should invoke a full physics engine.
-
-Fourth, \emph{biological circuit organization doubles as computational engineering}. Expanding lumped rate populations into parallel spiking neurons confers statistically significant resistance to synaptic noise ($p=0.0020$); 5\% APL-enforced Kenyon-cell sparsity prevents catastrophic interference across ten odors and selective single-odor reversal inside 4,000 plastic synapses; and 78-neuropil modular clustering accelerates 166,700-neuron MaleCNS spiking substeps by 19--23\% through hardware cache locality inside under 200\,MB of RAM.
-
-\paragraph{Limitations and experimental horizons.}
-Although independent dual-species MuJoCo audits, high-dimensional 2,000-KC spiking plasticity, and modular whole-CNS scaling resolve the primary methodological gaps, three exciting empirical frontiers remain. First, blind $V0$ and $V3$ spinal identification has not yet been tested on recorded \emph{in-vivo} multi-view videos of live transgenic rodent cohorts such as Bellardita \& Kiehn~\cite{bellardita2015v0} or PAIR-R24M; our validated DANNCE and Anipose millimeter-unit Sim(3) ingestion pipeline now prepares Annolid directly for prospective laboratory benchmarking. Second, while our 78-neuropil modular CSR graphs match the spatial clustering and lognormal weight statistics of MaleCNS~v1.0, running closed-loop sensorimotor navigation directly on the full published \texttt{male-cns:v1.0} connectivity release remains an important next step. Third, embedding our 2,000-KC sparse Mushroom Body inside turbulent 3D odor-plume arenas with MuJoCo FlyBody~\cite{vaxenburg2025flybody} will enable closed-loop studies of associative foraging in realistic physics.
-
-\paragraph{Reproducibility and lean computational footprint.}
-All lifting, inverse-biomechanics, spinal-control, and connectome engines reside inside Annolid's pure-NumPy simulation core with zero mandatory PyTorch, JAX, SciPy, or MuJoCo dependencies at import time, ensuring compatibility with lean desktop installations. Every figure, table, confidence interval, and hypothesis test reported here is reproduced from a single deterministic CPU benchmark script and archived JSON artifact distributed alongside the open-source codebase.
-
 % =========================================================================
-% 6. CONCLUSION
+
+\paragraph{Four unifying principles for CPU-accessible neuro-biomechanical twins.}
+Across four cross-species benchmarks, four operational principles emerge.
+First, \emph{geometric priors must match anatomical degrees of freedom}: Proposition~\ref{prop:pbd} and Table~\ref{tab:exp1_sweep} show that enforcing fixed chord lengths across articulated limbs injects 1.72--2.21\,mm of zero-noise error (strictly above the 0.78\,mm analytical lower bound), whereas restricting PBD to rigid cranial--axial bones pairs cleanly with two-view MSAC consensus and view-count confidence to cut both multi-outlier error (5.50$\to$2.12\,mm) and bone jitter ($45.9\times$).
+Second, \emph{exact physical auditing separates valid diagnostic surrogates from full contact dynamics}: our zero-skyhook MuJoCo~3.5.0 audits confirm that body-local posture-centered pure-NumPy two-link IK recovers true joint trajectories to $r\ge 0.933$ ($\le 5.16^\circ$ RMSE with known attachment geometry; $11.06$--$14.79^\circ$ under an uncalibrated default template) and drives 100.0\% blind spinal circuit identification across both rats and millimeter-unit mice.
+At the same time, the audit exposes a $3.33$--$3.57\times$ unclipped surrogate torque overestimation ($2.47$--$2.71\times$ stance, $4.21$--$4.45\times$ swing), directing practitioners to invoke a full contact solver whenever absolute joint loads are needed.
+
+Third, \emph{signal-processing and biological scaling priors transfer across species}: the same band-pass Hilbert--spectral estimator diagnoses both rodent spinal commissural integrity and \emph{Drosophila} descending-neuron states blindly under unified channel schemas, while species-calibrated bound-threshold normalization ($0.78$\,m/s) fixes the false $V3$-deficit failure of isometric Froude scaling across real mouse trotting speeds ($55.6\%\to 100.0\%$)~\cite{bellardita2015v0,heglund1988speed}.
+Fourth, \emph{biological circuit motifs double as CPU systems priors}: independent parallel synapses buffer synaptic noise $4.25\times$, 5\% APL Kenyon-cell sparsity prevents cross-odor LTD co-depression and subthreshold LIF silencing ($95.0\%\to 0.0\%$ unreversed rewarded retention, $5.9\times$ lower drift, $9.7\times$ fewer spikes), and event-driven presynaptic CSR executes complete 166,691-neuron \code{float32} MaleCNS LIF substeps in 1.55\,ms inside 136.69\,MB live RAM without SciPy or GPUs.
+
+\paragraph{Limitations.}
+Five boundaries remain transparent and guide prospective experimental work.
+First, all multi-view, depth, and blind rodent circuit-identification benchmarks are evaluated in synthetic and MuJoCo~3.5.0 simulations rather than recorded \emph{in-vivo} multi-camera videos of transgenic rodents~\cite{bellardita2015v0,marshall2021pair}; validating our millimeter-unit Sim(3) pipeline on real laboratory captures is the primary empirical next step.
+Second, our unsupported floating-base MuJoCo audits drive five self-stabilized regimes (stand, walk, trot, fore--hind alternating $V0$-deficit bound, and $V3$-deficit fast trot) via clock-driven PD trajectory tracking with vestibular roll/pitch/yaw feedback; sustaining high-speed aerial intact bounding ($\ge 0.80$\,m/s) or closed-loop spinal-ODE torque control in MuJoCo requires closed-loop pitch/MPC or reinforcement-learning feedback beyond open-loop PD tracking.
+Third, zero-shot IK transfer onto Annolid's anatomically distinct 26-DOF \code{mouse\_mujoco.py} geometry exhibits a 28.53\,mm RMSE (and uncalibrated default hip/shoulder attachment geometry degrades MuJoCo rat/mouse raw angle RMSE from 3.4--5.2$^\circ$ to 11.1--14.8$^\circ$), underscoring the value of species-specific skeletal templates for fine kinematic reconstruction.
+Fourth, our \emph{Drosophila} motor benchmarks test a 56-type canonical motif connectome in open-loop motor decoding rather than closed-loop FlyBody aerodynamics~\cite{vaxenburg2025flybody}, and our 166,691-neuron scaling uses synthetic modular graphs matched to \texttt{male-cns:v1.0} statistics (requiring 468.07\,MB peak build RAM before settling to 136.69\,MB live RAM) rather than downloaded electron-microscopy connectivity tables~\cite{berg2026malecns}.
+Fifth, our 99.2\% blind 6-DN identification evaluates additive white kinematic jitter rather than real multi-view fly tracking dropouts and partial leg occlusions.
+
 % =========================================================================
 \section{Conclusion}
+% =========================================================================
 
-Understanding how neural circuits govern embodied behavior requires tools that flow effortlessly in both directions---from raw pixels to anatomical forces and circuit hypotheses, and from genetically targeted neural perturbations back to simulated movement. By uniting robust 3D lifting, cross-species inverse biomechanics, Froude-scaled spinal circuit identification, and sparse whole-CNS \emph{Drosophila} spiking connectomes inside a lean, deterministic CPU framework, Annolid lowers the barrier between everyday behavioral observation and causal neuroethology.
+Closing the loop between markerless behavioral kinematics and mechanistic neural-circuit control does not require monolithic black-box models or cluster-scale hardware.
+By embedding rigid skeletal geometry, KKT antagonistic spring-muscle mechanics, shared spectral--Hilbert phase inference, and sparse modular connectomics into Annolid's deterministic pure-NumPy simulation core, we provide a transparent, rigorously audited bidirectional testbed spanning multi-view 3D lifting, unsupported quadruped physics, and whole-CNS \emph{Drosophila} spiking dynamics on a single CPU.
 
 % =========================================================================
-% REFERENCES
+\needspace{5\baselineskip}
+\section*{Governance, Reproducibility, and Ethics}
 % =========================================================================
-\begin{thebibliography}{99}
-\setlength{\itemsep}{1.1pt}
-\scriptsize
 
-\bibitem{aldarondo2024virtualrodent}
-D.~Aldarondo, J.~Merel, J.~D. Marshall, L.~Hasenclever, U.~Klibaite, A.~Gellis, Y.~Tassa, G.~Wayne, M.~Botvinick, and B.~P. {\"O}lveczky.
-\newblock A virtual rodent predicts the structure of neural activity across behaviours.
-\newblock {\em Nature}, 632:594--602, 2024.
+\paragraph{Code Availability.}
+All production modules under \code{annolid/\allowbreak simulation/} (\code{lifting.py}, \code{biomechanics.py}, \code{rat\_ncap.py}, \code{fly\_brain.py}), the test suite (\code{tests/\allowbreak test\_\allowbreak simulation\_\allowbreak digital\_\allowbreak twin\_\allowbreak neurocontrol.py}), the benchmark driver (\code{scripts/\allowbreak run\_\allowbreak neurotwin\_\allowbreak publication\_\allowbreak benchmarks.py}), and the JSON verifier (\code{scripts/\allowbreak verify\_\allowbreak pixels\_\allowbreak to\_\allowbreak circuits\_\allowbreak numbers.py}) are publicly available under the \textbf{CC BY-NC 4.0} license at \url{https://github.com/healthonrails/annolid}.
 
-\bibitem{alexander1983froude}
-R.~M. Alexander and A.~S. Jayes.
-\newblock A dynamic similarity hypothesis for the gaits of quadrupedal mammals.
-\newblock {\em Journal of Zoology}, 201(1):135--152, 1983.
+\paragraph{Data Availability.}
+All benchmark inputs, trajectories, MuJoCo XML definitions, and full-precision metrics (\code{paper/\allowbreak pixels\_to\_circuits/\allowbreak benchmark\_results.json}) are generated deterministically from seeded code with zero external dataset downloads required; execution hardware, cache hierarchy, thread-pinning flags, git commit, and software versions (Apple~M2, 64\,KB L1D / 4\,MB L2, macOS arm64, Python~3.13.3, NumPy~2.4.3, SciPy~1.17.0, MuJoCo~3.5.0, \code{OMP\_NUM\_THREADS=1}, \code{PYTHONHASHSEED=0}) are recorded in the archived JSON metadata.
 
-\bibitem{bellardita2015v0}
-C.~Bellardita and O.~Kiehn.
-\newblock Phenotypic characterization of speed-associated gait changes in mice reveals modular organization of locomotor networks.
-\newblock {\em Current Biology}, 25(11):1426--1436, 2015.
+\paragraph{Animal Ethics.}
+No live animals were used, handled, or recorded in this study. All rodent and \emph{Drosophila} experiments were conducted purely \emph{in silico} using anatomical models and published neurobiological parameters, supporting the 3Rs (Replacement, Reduction, Refinement) by allowing researchers to screen neural perturbation hypotheses computationally before conducting \emph{in-vivo} genetic or optogenetic experiments.
 
-\bibitem{berg2025malecns}
-S.~Berg, I.~R. Beckett, M.~Costa, P.~Schlegel, HHMI Janelia FlyEM Project Team, et~al.
-\newblock Sexual dimorphism in the complete connectome of the \emph{Drosophila} male central nervous system (\texttt{male-cns:v1.0}).
-\newblock {\em bioRxiv}, doi:10.1101/2025.10.09.680999, 2025.
+\paragraph{Broader Impact.}
+Accessible CPU-based neuro-biomechanical tools democratize quantitative motor-control and connectomics research for laboratories lacking GPU clusters. Because synthetic circuit inference can misclassify real biological phenotypes when morphology or scaling assumptions drift, our explicit KKT feasibility bounds, MuJoCo torque-ratio audits, and Froude-versus-species-calibrated scaling diagnostics are designed to prevent over-interpretation of surrogate outputs in experimental biology.
 
-\bibitem{bhattasali2022ncap}
-N.~X. Bhattasali, A.~M. Zador, and T.~A. Engel.
-\newblock Neural circuit architectural priors for embodied control.
-\newblock In {\em Advances in Neural Information Processing Systems (NeurIPS)}, 2022.
+\paragraph{Funding and Competing Interests.}
+This research received no specific commercial grant. The author declares no competing financial or non-financial interests.
 
-\bibitem{bhattasali2026ratncap}
-N.~X. Bhattasali, J.~Cui, L.~Pinto, and G.~W. Lindsay.
-\newblock Neural circuit architectural priors for rat locomotion.
-\newblock In {\em Advances in Neural Information Processing Systems (NeurIPS)} / {\em arXiv preprint arXiv:2611.23364}, 2026.
-
-\bibitem{danner2017spinal}
-S.~M. Danner, N.~A. Shevtsova, A.~Frigon, and I.~A. Rybak.
-\newblock Computational modeling of spinal circuits controlling limb coordination and gaits in quadrupeds.
-\newblock {\em eLife}, 6:e31050, 2017.
-
-\bibitem{datta2019computational}
-S.~R. Datta, D.~J. Anderson, K.~Branson, P.~Perona, and A.~Leifer.
-\newblock Computational neuroethology: A call to action.
-\newblock {\em Neuron}, 104(1):11--24, 2019.
-
-\bibitem{dorkenwald2024flywire}
-S.~Dorkenwald, A.~Matsliah, A.~R. Sterling, P.~Schlegel, S.-c.~Yu, C.~E. McKellar, et~al.
-\newblock Neuronal wiring diagram of an adult brain.
-\newblock {\em Nature}, 634:124--138, 2024.
-
-\bibitem{dunn2021dannce}
-T.~W. Dunn, J.~D. Marshall, K.~S. Severson, D.~E. Aldarondo, D.~G.~C. Hildebrand, S.~N. Chettih, W.~L. Wang, A.~J. Gellis, D.~E. Carlson, D.~Aronov, W.~A. Freiwald, F.~Wang, and B.~P. {\"O}lveczky.
-\newblock Geometric deep learning enables 3D kinematic profiling across species and environments.
-\newblock {\em Nature Methods}, 18:564--573, 2021.
-
-\bibitem{karashchuk2021anipose}
-P.~Karashchuk, K.~L. Rupp, E.~S. Dickinson, S.~Walling-Bell, E.~Sanders, E.~Azim, B.~W. Brunton, and J.~C. Tuthill.
-\newblock Anipose: A toolkit for robust markerless 3D pose estimation.
-\newblock {\em Cell Reports}, 36(13):109730, 2021.
-
-\bibitem{krakauer2017neuroscience}
-J.~W. Krakauer, A.~A. Ghazanfar, A.~Gomez-Marin, M.~A. MacIver, and D.~Poeppel.
-\newblock Neuroscience needs behavior: Correcting a reductionist bias.
-\newblock {\em Neuron}, 93(3):480--490, 2017.
-
-\bibitem{mathis2018deeplabcut}
-A.~Mathis, P.~Mamidanna, K.~M. Cury, T.~Abe, V.~N. Murthy, M.~W. Mathis, and M.~Bethge.
-\newblock DeepLabCut: Markerless pose estimation of user-defined body parts with deep learning.
-\newblock {\em Nature Neuroscience}, 21:1281--1289, 2018.
-
-\bibitem{pereira2022sleap}
-T.~D. Pereira, N.~Tabris, A.~Matsliah, D.~M. Turner, J.~Li, S.~Ravindranath, E.~S. Papadoyannis, E.~Normand, D.~S. Deutsch, Z.~Y. Wang, G.~C. McKenzie-Smith, C.~C. Mitelut, M.~D. Castro, J.~D'Uva, S.~Kislin, D.~H. Sanes, S.~D. Kocher, S.~S.-H. Wang, A.~L. Falkner, J.~W. Shaevitz, and M.~Murthy.
-\newblock SLEAP: A deep learning system for multi-animal pose tracking.
-\newblock {\em Nature Methods}, 19:486--495, 2022.
-
-\bibitem{schneider2023cebra}
-S.~Schneider, J.~H. Lee, and M.~W. Mathis.
-\newblock Learnable latent embeddings for joint behavioural and neural analysis.
-\newblock {\em Nature}, 617:360--368, 2023.
-
-\bibitem{shiu2024drosophilalif}
-P.~K. Shiu, G.~R. Sterne, N.~Spiller, R.~Franconville, A.~Sandoval, J.~Zhou, N.~Simha, C.~H. Kang, S.~Yu, J.~S. Kim, S.~Dorkenwald, A.~Matsliah, P.~Schlegel, S.-c.~Yu, C.~E. McKellar, A.~Sterling, M.~Costa, K.~Eichler, A.~S. Bates, N.~Eckstein, J.~Funke, G.~S.~X.~E. Jefferis, M.~Murthy, S.~Bidaye, S.~Seung, and K.~Scott.
-\newblock A \emph{Drosophila} computational brain model reveals sensorimotor processing.
-\newblock {\em Nature}, 634:210--219, 2024.
-
-\bibitem{takemura2024manc}
-S.-y.~Takemura, K.~J. Hayworth, G.~B. Huang, M.~Januszewski, Z.~Lu, E.~C. Marin, S.~Preibisch, C.~S. Xu, J.~Bogovic, A.~S. Champion, H.~S.~J. Cheong, et~al.
-\newblock A connectome of the male \emph{Drosophila} ventral nerve cord.
-\newblock {\em eLife}, 13:RP97769, 2024.
-
-\bibitem{todorov2012mujoco}
-E.~Todorov, T.~Erez, and Y.~Tassa.
-\newblock MuJoCo: A physics engine for model-based control.
-\newblock In {\em IEEE/RSJ International Conference on Intelligent Robots and Systems (IROS)}, pages 5026--5033, 2012.
-
-\bibitem{vaxenburg2025flybody}
-R.~Vaxenburg, I.~Siwanowicz, J.~Merel, A.~A. Robie, C.~Morrow, G.~Novati, Z.~Stefanidi, G.~M. Card, M.~B. Reiser, M.~M. Botvinick, K.~M. Branson, Y.~Tassa, and S.~C. Turaga.
-\newblock Whole-body physics simulation of fruit fly locomotion.
-\newblock {\em Nature}, 640:729--738, 2025.
-
-\bibitem{wangchen2024neuromechfly2}
-S.~Wang-Chen, V.~A. Stimpfling, T.~K.~C. Lam, P.~{\"O}zdil, L.~Genoud, F.~Hurtak, and P.~Ramdya.
-\newblock NeuroMechFly v2: Simulating embodied sensorimotor control in adult \emph{Drosophila}.
-\newblock {\em Nature Methods}, 21:2353--2362, 2024.
-
-\bibitem{weinreb2024keypointmoseq}
-C.~Weinreb, J.~E. Pearl, S.~Lin, M.~A.~M. Osman, L.~Zhang, S.~Annapragada, E.~Conlin, R.~Hoffmann, S.~Makowska, W.~F. Gillis, M.~Jay, S.~Ye, A.~Mathis, M.~W. Mathis, T.~Pereira, S.~W. Linderman, and S.~R. Datta.
-\newblock Keypoint-MoSeq: Parsing behavior by linking point tracking to pose dynamics.
-\newblock {\em Nature Methods}, 21:1329--1339, 2024.
-
-\bibitem{zhang2025mimicmjx}
-C.~Y. Zhang, Y.~Yang, A.~Sirbu, E.~T.~T. Abe, E.~W{\"a}rnberg, E.~J. Leonardis, D.~E. Aldarondo, A.~Lee, A.~Prasad, J.~Foat, K.~Bian, J.~Park, R.~Bhatt, V.~N. Patel, H.~Saunders, A.~O. Barbano, A.~Nagamori, A.~R. Thanawalla, K.~W. Huang, F.~Plum, H.~K. Beck, S.~W. Flavell, D.~Labonte, B.~A. Richards, B.~W. Brunton, E.~Azim, B.~P. {\"O}lveczky, and T.~D. Pereira.
-\newblock MIMIC-MJX: Neuromechanical emulation of animal behavior.
-\newblock {\em arXiv preprint arXiv:2511.20532}, 2025.
-
-\end{thebibliography}
+% =========================================================================
+% REFERENCES (Natbib + Verified BibTeX)
+% =========================================================================
+{\footnotesize
+\bibliographystyle{unsrtnat}
+\bibliography{references}
+}
 
 \end{document}

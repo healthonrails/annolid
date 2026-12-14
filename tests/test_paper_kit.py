@@ -608,6 +608,40 @@ def test_live_repo_papers_longitudinal_and_number_verification() -> None:
         f"regressions={bpc_snap['regressions']}"
     )
 
+    # 3. From Poses to Circuits: all 8 gates, 4-round longitudinal quality history,
+    #    strict readability, title parity, and column-indexed JSON number verifier
+    ptc_snap = pk.snapshot_manuscript_quality(
+        Path("paper/pixels_to_circuits"),
+        require_ascii_primary=True,
+        require_proofs=True,
+        strict_tone=True,
+        forbid_today=True,
+    )
+    assert ptc_snap["passed"], (
+        f"pixels_to_circuits snapshot failed: gates={ptc_snap['snapshot']['gates']} "
+        f"regressions={ptc_snap['regressions']}"
+    )
+    assert ptc_snap["review_progression"]["round_count"] >= 4
+    assert ptc_snap["review_progression"]["latest_mean"] >= 9.0
+    ptc_parity = pk.check_title_parity(Path("paper/pixels_to_circuits"))
+    assert ptc_parity["passed"], (
+        f"pixels_to_circuits title parity failed: {ptc_parity['mismatches']}"
+    )
+    ptc_read = pk.audit_readability(
+        Path("paper/pixels_to_circuits/pixels_to_circuits.tex"), strict=True
+    )
+    assert ptc_read["passed"], (
+        f"pixels_to_circuits readability failed: {ptc_read['errors']}"
+    )
+    v_ptc_spec = importlib.util.spec_from_file_location(
+        "verify_pixels_to_circuits_numbers",
+        Path("scripts/verify_pixels_to_circuits_numbers.py").resolve(),
+    )
+    assert v_ptc_spec is not None and v_ptc_spec.loader is not None
+    v_ptc_mod = importlib.util.module_from_spec(v_ptc_spec)
+    v_ptc_spec.loader.exec_module(v_ptc_mod)
+    assert v_ptc_mod.main() == 0
+
 
 def test_sync_arxiv_from_journal_preserves_literal_begin_abstract(
     tmp_path: Path,
