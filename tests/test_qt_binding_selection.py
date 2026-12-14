@@ -118,6 +118,20 @@ def test_filtered_stderr_suppresses_known_tsm_warning() -> None:
     assert sink.getvalue() == "normal warning line\n"
 
 
+def test_filtered_stderr_filters_multiline_chunk_line_by_line() -> None:
+    sink = io.StringIO()
+    filtered = runtime._FilteredStderr(
+        sink,
+        runtime._MACOS_SUPPRESSED_STDERR_SUBSTRINGS,
+    )
+    filtered.write(
+        "before line\n"
+        "2026-12-13 20:21:32.470 python3[9190:61710059] TSMSendMessageToUIServer: CFMessagePortSendRequest FAILED(-1) to send to port com.apple.tsm.uiserver\n"
+        "after line\n"
+    )
+    assert sink.getvalue() == "before line\nafter line\n"
+
+
 def test_configure_qt_runtime_installs_macos_stderr_filter(monkeypatch) -> None:
     env: dict[str, str] = {}
     monkeypatch.setattr(runtime.os, "environ", env, raising=False)
@@ -132,3 +146,71 @@ def test_configure_qt_runtime_installs_macos_stderr_filter(monkeypatch) -> None:
     runtime.configure_qt_runtime()
 
     assert isinstance(runtime.sys.stderr, runtime._FilteredStderr)
+
+
+def test_macos_fd_stderr_filter_suppresses_raw_posix_fd2_tsm_messages() -> None:
+    import subprocess
+    import sys
+
+    if sys.platform != "darwin":
+        return
+
+    env = dict(os.environ)
+    env.pop("PYTEST_CURRENT_TEST", None)
+    env["ANNOLID_SUPPRESS_MACOS_TSM_WARNING"] = "1"
+    code = (
+        "import os, sys; "
+        "from annolid.infrastructure.runtime import configure_qt_runtime; "
+        "configure_qt_runtime(); "
+        "os.write(2, b'2026-12-13 20:21:32.470 python3[9190:61710059] "
+        "TSMSendMessageToUIServer: CFMessagePortSendRequest FAILED(-1) "
+        "to send to port com.apple.tsm.uiserver\\n'); "
+        "os.write(2, b'2026-12-13 20:21:32.471 python3[9190:61710059] '); "
+        "os.write(2, b'TSMSendMessageToUIServer: CFMessagePortSendRequest FAILED(-1) "
+        "to send to port com.apple.tsm.uiserver\\n'); "
+        "os.write(2, b'real C stderr line\\n'); "
+        "print('real python stderr line', file=sys.stderr)"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+        timeout=30,
+    )
+    assert res.returncode == 0
+    assert "TSMSendMessageToUIServer" not in res.stderr
+    assert "com.apple.tsm.uiserver" not in res.stderr
+    assert "real C stderr line" in res.stderr
+    assert "real python stderr line" in res.stderr
+
+
+def test_macos_fd_stderr_filter_can_be_disabled_via_env() -> None:
+    import subprocess
+    import sys
+
+    if sys.platform != "darwin":
+        return
+
+    env = dict(os.environ)
+    env.pop("PYTEST_CURRENT_TEST", None)
+    env["ANNOLID_SUPPRESS_MACOS_TSM_WARNING"] = "0"
+    code = (
+        "import os; "
+        "from annolid.infrastructure.runtime import configure_qt_runtime; "
+        "configure_qt_runtime(); "
+        "os.write(2, b'2026-12-13 20:21:32.470 python3[9190:61710059] "
+        "TSMSendMessageToUIServer: CFMessagePortSendRequest FAILED(-1) "
+        "to send to port com.apple.tsm.uiserver\\n')"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+        timeout=30,
+    )
+    assert res.returncode == 0
+    assert "TSMSendMessageToUIServer" in res.stderr

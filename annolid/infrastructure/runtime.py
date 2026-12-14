@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import atexit
+import io
 import logging
 import os
+import select
 import sys
+import threading
 from importlib import util as importlib_util
 from pathlib import Path
 from typing import IO
@@ -22,21 +26,202 @@ _QTWEBENGINE_DEFAULT_CHROMIUM_FLAGS = ("--disable-skia-graphite",)
 
 _QTWEBENGINE_UNSUPPORTED_CHROMIUM_FLAGS = ("--use-gl=desktop",)
 _MACOS_SUPPRESSED_STDERR_SUBSTRINGS = (
-    "TSMSendMessageToUIServer: CFMessagePortSendRequest FAILED(-1)",
+    "TSMSendMessageToUIServer: CFMessagePortSendRequest FAILED",
     "to send to port com.apple.tsm.uiserver",
 )
 
+_MACOS_FD_STDERR_LOCK = threading.Lock()
+_MACOS_FD_STDERR_FILTER: _PosixStderrLineFilter | None = None
+
+
+def _write_all_fd(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    written = 0
+    total = len(view)
+    while written < total:
+        try:
+            step = os.write(fd, view[written:])
+        except InterruptedError:
+            continue
+        except OSError:
+            return
+        if step <= 0:
+            return
+        written += step
+
+
+def _stream_targets_fd(stream: object, expected_fd: int) -> bool:
+    if stream is None or isinstance(stream, io.StringIO):
+        return False
+    fileno_fn = getattr(stream, "fileno", None)
+    if not callable(fileno_fn):
+        return False
+    try:
+        return int(fileno_fn()) == expected_fd
+    except (AttributeError, OSError, TypeError, ValueError, io.UnsupportedOperation):
+        return False
+
+
+class _PosixStderrLineFilter:
+    """Redirect a POSIX file descriptor (fd 2) through a line-filtering pipe.
+
+    macOS HIToolbox/CoreFoundation logs ``TSMSendMessageToUIServer`` directly to
+    POSIX ``STDERR_FILENO`` via ``CFLog``/``NSLog``, bypassing Python's
+    ``sys.stderr``. Filtering at the OS file-descriptor boundary drops those
+    benign noise lines while forwarding all other native and Python stderr lines
+    verbatim.
+    """
+
+    def __init__(
+        self,
+        suppressed: tuple[str, ...],
+        *,
+        target_fd: int = 2,
+        coalesce_timeout_s: float = 0.03,
+    ) -> None:
+        self._target_fd = int(target_fd)
+        self._suppressed_bytes = tuple(
+            token.encode("utf-8", errors="ignore") for token in suppressed if token
+        )
+        self._coalesce_timeout_s = max(0.005, float(coalesce_timeout_s))
+        self._lock = threading.Lock()
+        self._stopped = False
+
+        saved_fd = os.dup(self._target_fd)
+        if hasattr(os, "set_inheritable"):
+            os.set_inheritable(saved_fd, False)
+        try:
+            read_fd, write_fd = os.pipe()
+        except Exception:
+            os.close(saved_fd)
+            raise
+        if hasattr(os, "set_inheritable"):
+            os.set_inheritable(read_fd, False)
+            os.set_inheritable(write_fd, False)
+
+        self._saved_fd = saved_fd
+        self._read_fd = read_fd
+
+        try:
+            if sys.stderr is not None:
+                sys.stderr.flush()
+        except (OSError, ValueError):
+            pass
+
+        try:
+            os.dup2(write_fd, self._target_fd)
+        except Exception:
+            os.close(read_fd)
+            os.close(write_fd)
+            os.close(saved_fd)
+            raise
+        os.close(write_fd)
+
+        self._thread = threading.Thread(
+            target=self._drain_loop,
+            name="annolid-macos-stderr-filter",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _emit_if_allowed(self, data: bytes) -> None:
+        if not data:
+            return
+        if any(token in data for token in self._suppressed_bytes):
+            return
+        _write_all_fd(self._saved_fd, data)
+
+    def _drain_loop(self) -> None:
+        pending = bytearray()
+        read_fd = self._read_fd
+        try:
+            while True:
+                if pending:
+                    try:
+                        ready, _, _ = select.select(
+                            [read_fd], [], [], self._coalesce_timeout_s
+                        )
+                    except (OSError, ValueError):
+                        ready = []
+                    if not ready:
+                        self._emit_if_allowed(bytes(pending))
+                        pending.clear()
+                        continue
+                try:
+                    chunk = os.read(read_fd, 4096)
+                except InterruptedError:
+                    continue
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                pending.extend(chunk)
+                while True:
+                    nl = pending.find(b"\n")
+                    if nl < 0:
+                        break
+                    line = bytes(pending[: nl + 1])
+                    del pending[: nl + 1]
+                    self._emit_if_allowed(line)
+            if pending:
+                self._emit_if_allowed(bytes(pending))
+        finally:
+            try:
+                os.close(read_fd)
+            except OSError:
+                pass
+
+    def stop(self) -> None:
+        with self._lock:
+            if self._stopped:
+                return
+            self._stopped = True
+            try:
+                if sys.stderr is not None:
+                    sys.stderr.flush()
+            except (OSError, ValueError):
+                pass
+            try:
+                os.dup2(self._saved_fd, self._target_fd)
+            except OSError:
+                pass
+
+        self._thread.join(timeout=0.25)
+        if not self._thread.is_alive():
+            try:
+                os.close(self._saved_fd)
+            except OSError:
+                pass
+
 
 class _FilteredStderr:
-    def __init__(self, stream: IO[str], suppressed: tuple[str, ...]) -> None:
+    def __init__(
+        self,
+        stream: IO[str],
+        suppressed: tuple[str, ...],
+        *,
+        isatty_override: bool | None = None,
+    ) -> None:
         self._stream = stream
         self._suppressed = tuple(suppressed)
+        self._isatty_override = isatty_override
 
     def write(self, text: str) -> int:
         message = str(text or "")
-        if message and any(token in message for token in self._suppressed):
-            return len(message)
-        return int(self._stream.write(message))
+        if not message:
+            return 0
+        if "\n" not in message:
+            if any(token in message for token in self._suppressed):
+                return len(message)
+            return int(self._stream.write(message))
+        kept = [
+            line
+            for line in message.splitlines(keepends=True)
+            if not any(token in line for token in self._suppressed)
+        ]
+        if kept:
+            self._stream.write("".join(kept))
+        return len(message)
 
     def writelines(self, lines) -> None:
         for line in lines:
@@ -45,8 +230,30 @@ class _FilteredStderr:
     def flush(self) -> None:
         self._stream.flush()
 
+    def isatty(self) -> bool:
+        if self._isatty_override is not None:
+            return self._isatty_override
+        fn = getattr(self._stream, "isatty", None)
+        return bool(fn()) if callable(fn) else False
+
     def __getattr__(self, name: str):
         return getattr(self._stream, name)
+
+
+def _install_macos_fd_stderr_filter() -> None:
+    global _MACOS_FD_STDERR_FILTER
+    with _MACOS_FD_STDERR_LOCK:
+        if _MACOS_FD_STDERR_FILTER is not None:
+            return
+        try:
+            fd_filter = _PosixStderrLineFilter(
+                _MACOS_SUPPRESSED_STDERR_SUBSTRINGS,
+                target_fd=2,
+            )
+        except OSError:
+            return
+        _MACOS_FD_STDERR_FILTER = fd_filter
+        atexit.register(fd_filter.stop)
 
 
 def _configure_macos_stderr_filter() -> None:
@@ -60,9 +267,29 @@ def _configure_macos_stderr_filter() -> None:
     }:
         return
     current = sys.stderr
-    if current is None or isinstance(current, _FilteredStderr):
+    if current is None:
         return
-    sys.stderr = _FilteredStderr(current, _MACOS_SUPPRESSED_STDERR_SUBSTRINGS)
+
+    original_isatty: bool | None = None
+    should_install_fd_filter = (
+        "PYTEST_CURRENT_TEST" not in os.environ
+        or os.environ.get("ANNOLID_FORCE_FD_STDERR_FILTER") == "1"
+    ) and _stream_targets_fd(current, 2)
+    if should_install_fd_filter:
+        isatty_fn = getattr(current, "isatty", None)
+        if callable(isatty_fn):
+            try:
+                original_isatty = bool(isatty_fn())
+            except (OSError, ValueError):
+                original_isatty = None
+        _install_macos_fd_stderr_filter()
+
+    if not isinstance(current, _FilteredStderr):
+        sys.stderr = _FilteredStderr(
+            current,
+            _MACOS_SUPPRESSED_STDERR_SUBSTRINGS,
+            isatty_override=original_isatty,
+        )
 
 
 def _append_env_flags(var_name: str, flags: tuple[str, ...]) -> None:

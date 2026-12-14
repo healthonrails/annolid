@@ -215,6 +215,9 @@ class ComposeResult:
 
 def _ensure_offscreen_qt_app() -> Any:
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from annolid.infrastructure.runtime import configure_qt_runtime
+
+    configure_qt_runtime()
     from qtpy import QtWidgets
 
     app = QtWidgets.QApplication.instance()

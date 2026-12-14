@@ -997,6 +997,9 @@ def ensure_offscreen_qt_app():
     """Create or return an offscreen ``QApplication`` safe for headless renders."""
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     os.environ.setdefault("ANNOLID_DISABLE_BOT_AUTOSTART", "1")
+    from annolid.infrastructure.runtime import configure_qt_runtime
+
+    configure_qt_runtime()
     from qtpy import QtWidgets
 
     app = QtWidgets.QApplication.instance()
