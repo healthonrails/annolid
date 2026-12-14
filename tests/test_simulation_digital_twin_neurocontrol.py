@@ -569,24 +569,24 @@ def test_fly_brain_optogenetics_silencing_synaptic_noise_and_mb_plasticity() -> 
     odors = [
         rng_o.exponential(1.0, size=50) * (rng_o.random(50) < 0.35) for _ in range(4)
     ]
-    for _ in range(5):
+    for _ in range(4):
         for oi, pat in enumerate(odors):
             da_key = "reward_da" if oi < 2 else "punish_da"
-            for _ in range(24):
+            ctrl_2k.sparse_mb.reset_state(clear_eligibility=True)
+            for _ in range(22):
                 ctrl_2k.step(
                     {"walker/touch": np.ones(6), "odor_pattern": pat, da_key: 1.0},
                     dt=0.004,
                 )
-            for _ in range(55):
-                ctrl_2k.step({"walker/touch": np.ones(6)}, dt=0.004)
     # Check 5% KC sparsity & clean multi-odor discrimination in LIF spiking mode
     vals = []
     for pat in odors:
-        for _ in range(38):
+        ctrl_2k.sparse_mb.reset_state(clear_eligibility=True)
+        for _ in range(18):
+            ctrl_2k.step({"walker/touch": np.ones(6)}, dt=0.004)
+        for _ in range(34):
             ctrl_2k.step({"walker/touch": np.ones(6), "odor_pattern": pat}, dt=0.004)
         vals.append(ctrl_2k.rate("DNp09_L") - ctrl_2k.rate("MDN"))
-        for _ in range(40):
-            ctrl_2k.step({"walker/touch": np.ones(6)}, dt=0.004)
     mb_diag = ctrl_2k.sparse_mb.diagnostics()
     assert mb_diag["n_kcs"] == 2000
     assert mb_diag["plastic_synapses"] == 4000

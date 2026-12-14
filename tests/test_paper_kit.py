@@ -365,7 +365,11 @@ def _write_valid_pdf(path: Path, text: str = "Axis 8pt", fontsize: float = 8.0) 
         doc.close()
         return
     except Exception:
-        # Pure-stdlib minimal valid 1-page empty PDF fallback when PyMuPDF is absent
+        # Pure-stdlib minimal valid 1-page empty PDF fallback when PyMuPDF is absent.
+        # Embed a comment carrying `text` so distinct fixtures have distinct SHA-256 hashes.
+        safe_comment = (
+            text.replace("\r", " ").replace("\n", " ").encode("ascii", "ignore")
+        )
         path.write_bytes(
             b"%PDF-1.4\n"
             b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
@@ -373,7 +377,9 @@ def _write_valid_pdf(path: Path, text: str = "Axis 8pt", fontsize: float = 8.0) 
             b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 518 252] >> endobj\n"
             b"xref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n"
             b"0000000058 00000 n \n0000000115 00000 n \n"
-            b"trailer << /Size 4 /Root 1 0 R >>\nstartxref\n190\n%%EOF\n"
+            b"trailer << /Size 4 /Root 1 0 R >>\nstartxref\n190\n% "
+            + safe_comment
+            + b"\n%%EOF\n"
         )
 
 

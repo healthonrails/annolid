@@ -174,6 +174,7 @@ class SimulationStudioDialog(QtWidgets.QDialog):
         self._auto_probe_external = bool(auto_probe_external)
 
         self._worker: Optional[_SimulationTaskWorker] = None
+        self._active_workers: List[_SimulationTaskWorker] = []
         self._viewer_processes: List[QtCore.QProcess] = []
         self._busy_buttons: List[QtWidgets.QAbstractButton] = []
         self._current_run: Optional[MouseSimulationRunSummary] = None
@@ -195,13 +196,14 @@ class SimulationStudioDialog(QtWidgets.QDialog):
             else discover_default_blender_asset_dir()
         )
         if mesh_dir is not None:
+            self.mouse_mesh_dir_edit.blockSignals(True)
             self.mouse_mesh_dir_edit.setText(str(mesh_dir))
+            self.mouse_mesh_dir_edit.blockSignals(False)
 
         if initial_pose_input:
             self.replay_input_edit.setText(str(initial_pose_input))
 
         self._on_task_selection_changed()
-        self._refresh_blender_asset_badge()
         self.refresh_runtime_status(include_external=self._auto_probe_external)
         self.refresh_history(select_latest_if_empty=True)
         self.select_tab(initial_tab)
@@ -1135,6 +1137,9 @@ class SimulationStudioDialog(QtWidgets.QDialog):
             self.mujoco_badge.setText(self.tr("MuJoCo: not installed"))
             self.mujoco_badge.setStyleSheet(_badge_style("missing"))
 
+        self.blender_asset_detail_label.setText(
+            str(status.blender_assets.get("summary") or "")
+        )
         if status.blender_assets.get("has_skin"):
             self.skin_badge.setText(self.tr("Blender Skin: Ready"))
             self.skin_badge.setStyleSheet(_badge_style("ready"))
@@ -1176,27 +1181,44 @@ class SimulationStudioDialog(QtWidgets.QDialog):
                 self.tr("Export mouse skin & organ meshes via: ")
                 + str(status.blender_executable)
             )
-        self._refresh_digital_twin_pack_status()
+        self._refresh_digital_twin_pack_status(packs=status.digital_twin_packs)
 
-    def _refresh_digital_twin_pack_status(self) -> None:
-        highres = get_digital_twin_pack_status("mouse_blender_studio")
-        if highres.ready and highres.local_path is not None:
-            self.highres_pack_status_label.setText(
-                self.tr(f"High-Res Blender/GLB Pack: {highres.detail}")
-            )
+    def _refresh_digital_twin_pack_status(
+        self, *, packs: Optional[Dict[str, Dict[str, Any]]] = None
+    ) -> None:
+        if packs and "mouse_blender_studio" in packs:
+            hp = packs["mouse_blender_studio"]
+            hp_ready = bool(hp.get("ready"))
+            hp_local = hp.get("local_path")
+            hp_detail = str(hp.get("detail") or "")
+        else:
+            highres = get_digital_twin_pack_status("mouse_blender_studio")
+            hp_ready = bool(highres.ready)
+            hp_local = highres.local_path
+            hp_detail = str(highres.detail)
+
+        self.highres_pack_status_label.setText(
+            self.tr(f"High-Res Blender/GLB Pack: {hp_detail}")
+        )
+        if hp_ready and hp_local is not None:
             self.download_highres_pack_btn.setText(self.tr("Open High-Res Pack"))
         else:
-            self.highres_pack_status_label.setText(
-                self.tr(f"High-Res Blender/GLB Pack: {highres.detail}")
-            )
             self.download_highres_pack_btn.setText(
                 self.tr("Download High-Res Pack (160 MB)…")
             )
 
-        runtime_pack = get_digital_twin_pack_status("mouse_mujoco_runtime")
-        if runtime_pack.cached_path is not None:
+        if packs and "mouse_mujoco_runtime" in packs:
+            rp = packs["mouse_mujoco_runtime"]
+            rp_cached = rp.get("cached_path")
+            rp_bundled = rp.get("bundled_path")
+        else:
+            runtime_pack = get_digital_twin_pack_status("mouse_mujoco_runtime")
+            rp_cached = runtime_pack.cached_path
+            rp_bundled = runtime_pack.bundled_path
+
+        if rp_cached is not None:
             self.download_runtime_pack_btn.setText(self.tr("Use Cached Skin"))
-        elif runtime_pack.bundled_path is not None:
+        elif rp_bundled is not None:
             self.download_runtime_pack_btn.setText(self.tr("Cache Skin Copy"))
         else:
             self.download_runtime_pack_btn.setText(self.tr("Download Skin (1.8 MB)"))
@@ -1338,12 +1360,17 @@ class SimulationStudioDialog(QtWidgets.QDialog):
 
         worker = _SimulationTaskWorker(fn, parent=self)
         self._worker = worker
+        self._active_workers.append(worker)
 
         def _cleanup() -> None:
             if self._worker is worker:
                 self._worker = None
-            worker.deleteLater()
             self._set_busy(False)
+
+        def _on_thread_finished() -> None:
+            if worker in self._active_workers:
+                self._active_workers.remove(worker)
+            worker.deleteLater()
 
         def _on_ok(result: Any) -> None:
             try:
@@ -1352,27 +1379,26 @@ class SimulationStudioDialog(QtWidgets.QDialog):
                 _cleanup()
 
         def _on_err(exc: Any) -> None:
-            try:
-                if isinstance(exc, InterruptedError):
-                    self.status_label.setText(self.tr("Simulation stopped by user."))
-                    self._append_log("Canceled by user.")
-                elif on_error is not None and isinstance(exc, Exception):
-                    on_error(exc)
-                else:
-                    self.status_label.setText(self.tr("Simulation failed."))
-                    self._append_log(f"ERROR: {exc}")
-                    QtWidgets.QMessageBox.warning(
-                        self,
-                        self.tr("Simulation Studio"),
-                        str(exc),
-                    )
-            finally:
-                _cleanup()
+            _cleanup()
+            if isinstance(exc, InterruptedError):
+                self.status_label.setText(self.tr("Simulation stopped by user."))
+                self._append_log("Canceled by user.")
+            elif on_error is not None and isinstance(exc, Exception):
+                on_error(exc)
+            else:
+                self.status_label.setText(self.tr("Simulation failed."))
+                self._append_log(f"ERROR: {exc}")
+                QtWidgets.QMessageBox.warning(
+                    self,
+                    self.tr("Simulation Studio"),
+                    str(exc),
+                )
 
         worker.logLine.connect(self._append_log)
         worker.progressChanged.connect(self._on_worker_progress)
         worker.succeeded.connect(_on_ok)
         worker.failed.connect(_on_err)
+        worker.finished.connect(_on_thread_finished)
         worker.start()
 
     def _on_worker_progress(self, pct: int, message: str) -> None:
@@ -1776,9 +1802,15 @@ class SimulationStudioDialog(QtWidgets.QDialog):
     # ------------------------------------------------------------------ #
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:  # noqa: N802
-        if self._worker is not None and self._worker.isRunning():
-            self._worker.request_cancel()
-            self._worker.wait(1500)
+        for worker in list(self._active_workers):
+            try:
+                if worker.isRunning():
+                    worker.request_cancel()
+                    worker.wait(1500)
+            except RuntimeError:
+                pass
+        self._active_workers.clear()
+        self._worker = None
         for proc in list(self._viewer_processes):
             try:
                 if proc.state() != QtCore.QProcess.NotRunning:

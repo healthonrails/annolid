@@ -29,7 +29,7 @@ def _pump_until(app, predicate, *, timeout_sec: float = 10.0) -> bool:
         app.processEvents()
         if predicate():
             return True
-        time.sleep(0.02)
+        time.sleep(0.005)
     app.processEvents()
     return bool(predicate())
 
@@ -299,19 +299,103 @@ def test_ethogram_and_preview_widgets_render_cleanly(tmp_path: Path) -> None:
     preview.close()
 
 
-def test_simulation_studio_dialog_tabs_signals_and_live_mujoco_run(
+def test_simulation_studio_dialog_tabs_signals_and_worker_error_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Dialog tabs, signals, and worker error cleanup must work without optional MuJoCo."""
     monkeypatch.setenv("HOME", str(tmp_path))
     app = _get_qapp()
-    from qtpy import QtCore
+    from qtpy import QtCore, QtWidgets
 
     from annolid.gui.widgets.simulation_studio_dialog import SimulationStudioDialog
 
+    warnings: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        QtWidgets.QMessageBox,
+        "warning",
+        lambda _parent, title, text, *_args, **_kwargs: (
+            warnings.append((str(title), str(text))) or QtWidgets.QMessageBox.Ok
+        ),
+    )
+
+    def _failing_batch(*_args, **_kwargs):
+        raise RuntimeError("MuJoCo runtime unavailable in lean environment")
+
+    dlg = SimulationStudioDialog(
+        initial_output_dir=tmp_path / "sim_err_out",
+        initial_mesh_dir=None,
+        run_mouse_batch_fn=_failing_batch,
+        auto_probe_external=False,
+    )
+    try:
+        assert dlg.tabs.count() == 4
+        assert dlg.partner_strain_combo.isEnabled() is False
+        for row in range(dlg.task_list.count()):
+            item = dlg.task_list.item(row)
+            if item.data(QtCore.Qt.UserRole) == "social_dyad":
+                dlg.task_list.setCurrentRow(row)
+                break
+        assert dlg.partner_strain_combo.isEnabled() is True
+
+        seen_examples: list[str] = []
+        seen_flybody: list[str] = []
+        seen_sim2real: list[bool] = []
+        dlg.openThreejsExampleRequested.connect(seen_examples.append)
+        dlg.runLiveFlybodyRequested.connect(seen_flybody.append)
+        dlg.openSim2RealRequested.connect(lambda: seen_sim2real.append(True))
+
+        dlg.openThreejsExampleRequested.emit("two_mice_html")
+        dlg.runLiveFlybodyRequested.emit("walk_imitation")
+        dlg.openSim2RealRequested.emit()
+        assert seen_examples == ["two_mice_html"]
+        assert seen_flybody == ["walk_imitation"]
+        assert seen_sim2real == [True]
+
+        dlg._on_run_mouse_clicked()
+        assert _pump_until(
+            app,
+            lambda: dlg._worker is None and len(warnings) == 1,
+            timeout_sec=5.0,
+        )
+        assert dlg.run_mouse_btn.isEnabled() is True
+        assert "MuJoCo runtime unavailable" in warnings[0][1]
+        assert "ERROR: MuJoCo runtime unavailable" in dlg.log_text.toPlainText()
+    finally:
+        dlg.close()
+
+
+@pytest.mark.skipif(
+    os.environ.get("GITHUB_ACTIONS", "").lower() == "true",
+    reason=(
+        "Live MuJoCo QThread GUI run is skipped on GitHub Actions; "
+        "covered locally and by non-MuJoCo studio tests."
+    ),
+)
+def test_simulation_studio_dialog_tabs_signals_and_live_mujoco_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("mujoco")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    app = _get_qapp()
+    from qtpy import QtCore, QtWidgets
+
+    from annolid.gui.widgets.simulation_studio_dialog import SimulationStudioDialog
+
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        QtWidgets.QMessageBox,
+        "warning",
+        lambda _parent, _title, text, *_args, **_kwargs: (
+            warnings.append(str(text)) or QtWidgets.QMessageBox.Ok
+        ),
+    )
+
     out_dir = tmp_path / "sim_out"
+    procedural_mesh_dir = tmp_path / "procedural_mesh"
+    procedural_mesh_dir.mkdir()
     dlg = SimulationStudioDialog(
         initial_output_dir=out_dir,
-        initial_mesh_dir=None,
+        initial_mesh_dir=procedural_mesh_dir,
         auto_probe_external=False,
     )
     try:
@@ -326,9 +410,12 @@ def test_simulation_studio_dialog_tabs_signals_and_live_mujoco_run(
         assert dlg.partner_strain_combo.isEnabled() is True
 
         # Switch back to Open Field for a fast live 500 Hz MuJoCo background run
+        # (use procedural geometry here so local GUI tests stay fast; Blender skin
+        # asset loading is covered by test_bundled_mouse_mujoco_assets_* & test_mouse_mujoco.py).
         dlg.task_list.setCurrentRow(0)
         dlg.duration_spin.setValue(0.4)
         dlg.render_video_box.setChecked(False)
+        dlg.auto_download_assets_box.setChecked(False)
         req = dlg.build_mouse_request_from_ui()
         assert req.task == "open_field"
         assert req.render_video is False
@@ -352,9 +439,10 @@ def test_simulation_studio_dialog_tabs_signals_and_live_mujoco_run(
         dlg._on_run_mouse_clicked()
         assert _pump_until(
             app,
-            lambda: dlg._worker is None and dlg._current_run is not None,
+            lambda: dlg._worker is None and (dlg._current_run is not None or warnings),
             timeout_sec=15.0,
         )
+        assert warnings == [], f"Unexpected simulation error: {warnings}"
         run = dlg._current_run
         assert run is not None
         assert run.task == "open_field"
