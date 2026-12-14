@@ -21,88 +21,91 @@ export const MOUSE_TWIN_STRAINS = Object.freeze({
   agouti: Object.freeze({
     id: 'agouti',
     label: 'Agouti (Wild-Type)',
-    furColor: '#7d6245',
-    skinColor: '#c99b8c',
+    furColor: '#5c4733',
+    skinColor: '#c99c92',
     isAgouti: true,
     isAlbinoEye: false,
-    eyeColor: '#0c0806',
-    eyeRimColor: '#2d1c15',
-    earOuterColor: '#6d5747',
-    earInnerColor: '#b58476',
+    eyeColor: '#090605',
+    eyeRimColor: '#251712',
+    earOuterColor: '#8d6b65',
+    earInnerColor: '#bc8f86',
     earSkinBlend: 0.22,
     earInnerSkinBlend: 0.18,
-    earOuterTransmission: 0.20,
-    earInnerTransmission: 0.32,
-    earOuterRoughness: 0.58,
-    earSheenColor: 0xc9a588,
+    earOuterTransmission: 0.24,
+    earInnerTransmission: 0.36,
+    earOuterRoughness: 0.52,
+    earSheenColor: 0xd8b8ae,
     earYaw: 0.56,
     earScaleMul: 0.98,
-    pawColor: '#bf9386',
-    pawPadColor: '#9c7168',
+    pawColor: '#e4bab4',
+    pawPadColor: '#cf9590',
     padDarken: 0.92,
-    clawColor: 0xd8cabd,
-    noseColor: '#b8857c',
-    tailColor: '#6c5346',
-    whiskerColor: 0xc4b7a8,
-    whiskerOpacity: 0.66,
+    clawColor: 0xf4eee6,
+    noseColor: '#e4969a',
+    tailColor: '#845d56',
+    tailBristleColor: 0x5c3e26,
+    whiskerColor: 0xede6dd,
+    whiskerOpacity: 0.86,
     tailShading: { isDark: false, isMid: true },
   }),
   c57bl6: Object.freeze({
     id: 'c57bl6',
     label: 'C57BL/6J (Black)',
-    furColor: '#171619',
-    skinColor: '#4c3e40',
+    furColor: '#161518',
+    skinColor: '#564748',
     isAgouti: false,
     isAlbinoEye: false,
     eyeColor: '#060505',
     eyeRimColor: '#221819',
-    earOuterColor: '#6c5246',
-    earInnerColor: '#ba9580',
+    earOuterColor: '#7a5e52',
+    earInnerColor: '#c49d8a',
     earSkinBlend: 0.20,
     earInnerSkinBlend: 0.16,
-    earOuterTransmission: 0.14,
-    earInnerTransmission: 0.24,
-    earOuterRoughness: 0.68,
-    earSheenColor: 0x9c8680,
+    earOuterTransmission: 0.16,
+    earInnerTransmission: 0.28,
+    earOuterRoughness: 0.62,
+    earSheenColor: 0xa69088,
     earYaw: 0.70,
     earScaleMul: 0.96,
-    pawColor: '#8c6d6b',
-    pawPadColor: '#6e5250',
+    pawColor: '#9c7d7b',
+    pawPadColor: '#7a5d5b',
     padDarken: 0.92,
-    clawColor: 0xd0c6be,
-    noseColor: '#a47565',
-    tailColor: '#4c3e3e',
-    whiskerColor: 0x8c807a,
-    whiskerOpacity: 0.50,
+    clawColor: 0xe8e0d8,
+    noseColor: '#b58478',
+    tailColor: '#584848',
+    tailBristleColor: 0x26201e,
+    whiskerColor: 0xb6aca4,
+    whiskerOpacity: 0.66,
     tailShading: { isDark: true, isMid: false },
   }),
   balbc: Object.freeze({
     id: 'balbc',
     label: 'BALB/c (Albino)',
-    furColor: '#ece5da',
-    skinColor: '#e7aea8',
+    furColor: '#f2ece3',
+    skinColor: '#eeb7b1',
     isAgouti: false,
     isAlbinoEye: true,
     eyeColor: '#ba3044',
     eyeRimColor: '#a65d5a',
-    earOuterColor: '#dcd0cd',
-    earInnerColor: '#f4dfd2',
+    earOuterColor: '#e4d6d2',
+    earInnerColor: '#f8e3d9',
     earSkinBlend: 0.24,
     earInnerSkinBlend: 0.20,
-    earOuterTransmission: 0.36,
-    earInnerTransmission: 0.48,
-    earOuterRoughness: 0.54,
-    earSheenColor: 0xf4dada,
+    earOuterTransmission: 0.38,
+    earInnerTransmission: 0.50,
+    earOuterRoughness: 0.48,
+    earSheenColor: 0xfae4e4,
     earYaw: 0.52,
     earScaleMul: 0.96,
-    pawColor: '#e8a39d',
-    pawPadColor: '#d6a6a4',
+    pawColor: '#f0b8b2',
+    pawPadColor: '#e0aba8',
     padDarken: 0.94,
-    clawColor: 0xe6dcd5,
-    noseColor: '#f4b5ae',
-    tailColor: '#dfb0ab',
-    whiskerColor: 0xf9f6ef,
-    whiskerOpacity: 0.52,
+    clawColor: 0xf4eee8,
+    noseColor: '#f7b9b4',
+    tailColor: '#e8bab4',
+    tailBristleColor: 0xdfd5cb,
+    whiskerColor: 0xfcfaf6,
+    whiskerOpacity: 0.68,
     tailShading: { isDark: false, isMid: false },
   }),
 });
@@ -232,8 +235,192 @@ function updateScaledTailTube(THREE, geo, points, scaleMul = 0.15) {
 }
 
 /**
+ * Build an offline Cycles-matched 3-softbox photographic studio HDR environment
+ * via PMREMGenerator so glossy wet eye corneas get crisp studio catchlights,
+ * the wet rhinarium gleams naturally, and pearly claws & fur catch warm speculars.
+ */
+function createBlenderStudioEnvironment(THREE, renderer) {
+  if (!renderer || typeof THREE.PMREMGenerator !== 'function') {
+    return null;
+  }
+  const studio = new THREE.Scene();
+  studio.background = new THREE.Color(0x9e988e);
+
+  // Soft warm cyclorama enclosure
+  const dome = new THREE.Mesh(
+    new THREE.SphereGeometry(18, 24, 16),
+    new THREE.MeshBasicMaterial({ color: 0xb5afa6, side: THREE.BackSide })
+  );
+  studio.add(dome);
+
+  // Warm stone floor bounce below horizon
+  const floor = new THREE.Mesh(
+    new THREE.CircleGeometry(16, 24),
+    new THREE.MeshBasicMaterial({ color: 0x8a847b })
+  );
+  floor.rotation.x = -Math.PI / 2;
+  floor.position.y = -3.0;
+  studio.add(floor);
+
+  const addSoftbox = (pos, target, size, hex, mul) => {
+    const col = new THREE.Color(hex).multiplyScalar(mul);
+    const panel = new THREE.Mesh(
+      new THREE.PlaneGeometry(size[0], size[1]),
+      new THREE.MeshBasicMaterial({ color: col, side: THREE.DoubleSide })
+    );
+    panel.position.set(pos[0], pos[1], pos[2]);
+    panel.lookAt(target[0], target[1], target[2]);
+    studio.add(panel);
+  };
+
+  // Overhead broad studio cyclorama softbox
+  addSoftbox([0, 9.5, 0], [0, 0, 0], [10.0, 10.0], 0xfffbf4, 2.4);
+  // Crisp front-right hero key softbox -> throws iconic white circular catchlight onto eye corneas!
+  addSoftbox([4.8, 5.2, 5.8], [0, 0, 0], [3.4, 2.8], 0xffffff, 7.8);
+  // Secondary front-left eye catchlight kicker
+  addSoftbox([-4.6, 4.4, 5.4], [0, 0, 0], [2.2, 2.0], 0xfff8ee, 5.4);
+  // Warm golden backlight rim strip -> ignites translucent ears & feathery fur silhouette
+  addSoftbox([-2.0, 4.6, -7.5], [0, 0, 0], [9.5, 3.2], 0xffe6c2, 4.6);
+  // Warm side bounce fill
+  addSoftbox([7.2, 1.8, -1.5], [0, 0, 0], [5.5, 4.0], 0xf5efe6, 2.1);
+
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  const rt = pmrem.fromScene(studio, 0.025);
+  studio.traverse((n) => {
+    if (n.geometry) n.geometry.dispose();
+    if (n.material) n.material.dispose();
+  });
+  pmrem.dispose();
+  return {
+    texture: rt.texture,
+    dispose() {
+      rt.dispose();
+    },
+  };
+}
+
+/** Soft dual-zone radial belly contact-AO shadow disc matching Cycles studio floor contact. */
+function createBellyContactShadow(THREE, worldScale = 10.0) {
+  const c = document.createElement('canvas');
+  c.width = 128;
+  c.height = 128;
+  const ctx = c.getContext('2d');
+  const g = ctx.createRadialGradient(64, 66, 6, 64, 64, 58);
+  g.addColorStop(0.0, 'rgba(14, 11, 9, 0.70)');
+  g.addColorStop(0.42, 'rgba(18, 15, 12, 0.44)');
+  g.addColorStop(0.75, 'rgba(22, 18, 15, 0.14)');
+  g.addColorStop(1.0, 'rgba(22, 18, 15, 0.0)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, 128, 128);
+  const tex = new THREE.CanvasTexture(c);
+  const mat = new THREE.MeshBasicMaterial({
+    map: tex,
+    transparent: true,
+    depthWrite: false,
+    opacity: 0.88,
+  });
+  const s = worldScale / 10.0;
+  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(0.68 * s, 1.18 * s), mat);
+  mesh.rotation.x = -Math.PI / 2;
+  mesh.position.set(0, 0.003 * s, 0.22 * s);
+  mesh.name = 'belly-contact-ao-shadow';
+  return mesh;
+}
+
+/** GPU-instanced hair-thin inter-scale tail micro-bristles (matching Blender macro tail). */
+function createTailBristleInstancedMesh(THREE, bristleColorHex, ringCount = 92, perRing = 12) {
+  const count = ringCount * perRing;
+  // Hair-thin 0.9 mm micro-bristle (~0.09 mm base diameter) emerging rearward from scale pockets
+  const geo = new THREE.ConeGeometry(0.00046, 0.0095, 3, 1, true);
+  geo.translate(0, 0.00475, 0);
+  const mat = new THREE.MeshStandardMaterial({
+    color: bristleColorHex,
+    roughness: 0.56,
+    metalness: 0.0,
+    side: THREE.DoubleSide,
+  });
+  const inst = new THREE.InstancedMesh(geo, mat, count);
+  inst.name = 'tail-interscale-bristles';
+  inst.castShadow = false;
+  inst.receiveShadow = false;
+  inst.frustumCulled = false;
+  inst.userData.bristleConfig = { ringCount, perRing };
+  return inst;
+}
+
+const _bristleDummy = {
+  pos: null,
+  quat: null,
+  scale: null,
+  mat: null,
+  dir: null,
+  upAxis: null,
+};
+
+function updateTailBristles(THREE, inst, points, scaleMul = 0.15) {
+  if (!inst || !inst.userData?.bristleConfig || points.length < 4) return;
+  const { ringCount, perRing } = inst.userData.bristleConfig;
+  if (!_bristleDummy.pos) {
+    _bristleDummy.pos = new THREE.Vector3();
+    _bristleDummy.quat = new THREE.Quaternion();
+    _bristleDummy.scale = new THREE.Vector3();
+    _bristleDummy.mat = new THREE.Matrix4();
+    _bristleDummy.dir = new THREE.Vector3();
+    _bristleDummy.upAxis = new THREE.Vector3(0, 1, 0);
+  }
+  const tang = new THREE.Vector3();
+  const up = new THREE.Vector3(0, 1, 0);
+  const right = new THREE.Vector3();
+  const orthoUp = new THREE.Vector3();
+  const center = new THREE.Vector3();
+  const nPts = points.length;
+
+  let idx = 0;
+  for (let r = 0; r < ringCount; r++) {
+    const frac = 0.04 + (r / Math.max(1, ringCount - 1)) * 0.93;
+    const fIdx = frac * (nPts - 1);
+    const i0 = Math.min(nPts - 2, Math.floor(fIdx));
+    const t = fIdx - i0;
+    center.lerpVectors(points[i0], points[i0 + 1], t);
+    tang.subVectors(points[Math.min(nPts - 1, i0 + 1)], points[Math.max(0, i0)]).normalize();
+    if (Math.abs(tang.y) > 0.92) up.set(1, 0, 0);
+    else up.set(0, 1, 0);
+    right.crossVectors(tang, up).normalize();
+    orthoUp.crossVectors(right, tang).normalize();
+
+    const rad = tailRadiusAt(frac, 1.0) * scaleMul;
+    const lenMul = (1.15 - frac * 0.58) * (scaleMul / 0.15);
+    const ringPhase = (r % 2) * (Math.PI / perRing);
+    for (let s = 0; s < perRing; s++) {
+      const ang = (s / perRing) * Math.PI * 2 + ringPhase;
+      const ca = Math.cos(ang);
+      const sa = Math.sin(ang);
+      const nx = orthoUp.x * ca + right.x * sa;
+      const ny = orthoUp.y * ca + right.y * sa;
+      const nz = orthoUp.z * ca + right.z * sa;
+      _bristleDummy.pos.set(
+        center.x + nx * rad * 0.96,
+        center.y + ny * rad * 0.96,
+        center.z + nz * rad * 0.96
+      );
+      // Lie sleekly rearward along tail shaft (~14 deg off surface, like real Mus musculus caudal hairs)
+      _bristleDummy.dir.set(
+        tang.x * 0.96 + nx * 0.25,
+        tang.y * 0.96 + ny * 0.25,
+        tang.z * 0.96 + nz * 0.25
+      ).normalize();
+      _bristleDummy.quat.setFromUnitVectors(_bristleDummy.upAxis, _bristleDummy.dir);
+      _bristleDummy.scale.set(lenMul, lenMul, lenMul);
+      _bristleDummy.mat.compose(_bristleDummy.pos, _bristleDummy.quat, _bristleDummy.scale);
+      inst.setMatrixAt(idx++, _bristleDummy.mat);
+    }
+  }
+  inst.instanceMatrix.needsUpdate = true;
+}
+
+/**
  * Single hyper-realistic articulated Mus musculus digital twin actor built
- * directly on Annolid's `two_mice_model.js` anatomical geometry & shaders.
+ * directly on Annolid's `two_mice_model.js` anatomical geometry & 3DGS pelage.
  */
 class LiveMouseActor {
   constructor(THREE, modelLib, annolidShaders, {
@@ -296,6 +483,20 @@ class LiveMouseActor {
       this.tailMesh.material?.dispose?.();
       this.tailGroup.remove(this.tailMesh);
     }
+    if (this.tailBristles) {
+      this.tailBristles.geometry?.dispose?.();
+      this.tailBristles.material?.dispose?.();
+      this.tailGroup.remove(this.tailBristles);
+    }
+    if (this.contactShadow) {
+      this.contactShadow.geometry?.dispose?.();
+      this.contactShadow.material?.map?.dispose?.();
+      this.contactShadow.material?.dispose?.();
+      this.root.remove(this.contactShadow);
+    }
+
+    this.contactShadow = createBellyContactShadow(THREE, this.worldScale);
+    this.root.add(this.contactShadow);
 
     const rig = new THREE.Group();
     rig.name = `mouse_rig_${this.agentName}`;
@@ -311,12 +512,13 @@ class LiveMouseActor {
       furColor,
       skinColor,
       furDensity: density,
-      furGuardRatio: 0.52,
-      furLength: 1.0,
-      furClumpiness: 0.30,
+      furGuardRatio: 0.56,
+      furLength: 1.24,
+      furClumpiness: 0.36,
       enableSSS: true,
       enableContactAO: true,
       enableMicroDetail: true,
+      isAgouti: Boolean(strain.isAgouti),
     };
 
     const bodyMat = lib.createCoatMaterial(furColor, skinColor, density, params);
@@ -330,13 +532,13 @@ class LiveMouseActor {
     const fleshMat = lib.fleshMatBase.clone();
     fleshMat.color.set(skinColor);
     fleshMat.transmission = 0.0;
-    fleshMat.roughness = 0.60;
+    fleshMat.roughness = 0.52;
 
     this.spinalMaterials = [];
     this.annolidShaders.applySpinalFlexShader(bodyMat, { halfLen: PROP.bodyLength });
     this.spinalMaterials.push(bodyMat);
 
-    // 1. Torso + Multi-Layer Fur + Ventral Sexing Anatomy (Mammary Papillae / AGD)
+    // 1. Torso + Hybrid Ultra 3D Gaussian Splat Volumetric Pelage + Ventral Sexing Anatomy
     const bodyMesh = new THREE.Mesh(lib.bodyGeo, bodyMat);
     bodyMesh.name = 'torso';
     bodyMesh.userData.annolidBodyPart = 'torso';
@@ -345,9 +547,17 @@ class LiveMouseActor {
     rig.add(bodyMesh);
     this.bodyMesh = bodyMesh;
 
-    const bodyFur = lib.generateMultiLayerFur(lib.deformBody, density * 0.72, furColor, false, params);
+    const bodyFur = lib.generateGaussianSplatPelage(lib.deformBody, density, furColor, false, {
+      ...params,
+      enableSpineFlex: true,
+      stochastic: false,
+      isAgouti: Boolean(strain.isAgouti),
+      splatCountScale: 1.0,
+    });
     for (const layer of bodyFur.children) {
-      if (layer?.material) {
+      if (layer?.userData?.isGaussianSplat && layer.material) {
+        this.spinalMaterials.push(layer.material);
+      } else if (layer?.material) {
         this.annolidShaders.applySpinalFlexShader(layer.material, { halfLen: PROP.bodyLength });
         this.spinalMaterials.push(layer.material);
       }
@@ -361,18 +571,24 @@ class LiveMouseActor {
     });
     bodyMesh.add(this.ventralAnatomy.group);
 
-    // 2. Cervical Mantle
+    // 2. Cervical Mantle with Volumetric 3DGS Pelage Bridge
     const neckMesh = new THREE.Mesh(lib.cervicalCoreGeo, surfaceMat);
     neckMesh.name = 'neck';
     neckMesh.userData.annolidBodyPart = 'neck';
     neckMesh.position.set(0, 0.14, PROP.bodyLength * 0.78);
     neckMesh.castShadow = true;
+    neckMesh.receiveShadow = false;
     rig.add(neckMesh);
     this.neckMesh = neckMesh;
-    const neckFur = lib.generateMultiLayerFur(lib.deformCervicalCore, density * 0.36, furColor, false, params);
+    const neckFur = lib.generateGaussianSplatPelage(lib.deformCervicalCore, density * 0.56, furColor, false, {
+      ...params,
+      enableSpineFlex: false,
+      stochastic: false,
+      isAgouti: Boolean(strain.isAgouti),
+    });
     neckMesh.add(neckFur);
 
-    // 3. Articulated Head + Cobblestone Rhinarium + Mouth/Incisors + Eyes + Ears + Vibrissae
+    // 3. Articulated Head + Silky Alpha-Blended 3DGS Facial Pelage + Wet Rose Rhinarium + Glossy Eyes + Ears + Vibrissae
     const headGroup = new THREE.Group();
     headGroup.name = 'head_pivot';
     headGroup.position.set(0, 0.18, PROP.bodyLength * 0.73);
@@ -386,21 +602,40 @@ class LiveMouseActor {
     head.position.set(0, 0.14, PROP.bodyLength * 0.20);
     head.scale.set(PROP.headSize * 0.92, PROP.headSize * 0.94, PROP.headSize * 1.03);
     head.castShadow = true;
+    head.receiveShadow = false;
     headGroup.add(head);
     this.head = head;
 
-    const headFur = lib.generateMultiLayerFur(lib.deformHead, density * 0.65, furColor, true, params);
+    const headFur = lib.generateGaussianSplatPelage(lib.deformHead, density, furColor, true, {
+      ...params,
+      enableSpineFlex: false,
+      stochastic: false,
+      isAgouti: Boolean(strain.isAgouti),
+      splatCountScale: 1.05,
+    });
     head.add(headFur);
     if (density > 0) headFur.add(lib.createFacialDown(headMat));
 
     const anchors = lib.getHeadFeatureAnchors();
     const noseMat = fleshMat.clone();
     noseMat.color.set(strain.noseColor);
+    this.annolidShaders.applySSSShader(noseMat, {
+      scatterColor: [0.98, 0.42, 0.44],
+      thickness: 0.46,
+      distortion: 0.25,
+      wrap: 0.55,
+      backlight: 0.48,
+    });
     const snoutTip = lib.createRhinarium(noseMat, density > 0 ? furColor : null);
+    // Boost wet mucosal clearcoat after createRhinarium so the rhinarium shines like Blender Cycles
+    noseMat.roughness = 0.26;
+    noseMat.clearcoat = 0.88;
+    noseMat.clearcoatRoughness = 0.14;
+    noseMat.envMapIntensity = 1.45;
     snoutTip.userData.annolidBodyPart = 'snout';
-    snoutTip.position.copy(anchors.nose.position).addScaledVector(anchors.nose.normal, -0.025);
+    snoutTip.position.copy(anchors.nose.position).addScaledVector(anchors.nose.normal, -0.020);
     snoutTip.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), anchors.nose.normal);
-    snoutTip.scale.set(0.54, 0.56, 0.55);
+    snoutTip.scale.set(0.64, 0.64, 0.63);
     head.add(snoutTip);
     this.snoutTip = snoutTip;
 
@@ -419,109 +654,109 @@ class LiveMouseActor {
     this.padL.add(lib.createAnatomicalWhiskers(strain.whiskerColor, true, strain.whiskerOpacity));
     this.padR.add(lib.createAnatomicalWhiskers(strain.whiskerColor, false, strain.whiskerOpacity));
     head.add(this.padL, this.padR);
-    head.add(lib.createSupraorbitalWhiskers(strain.whiskerColor, true, strain.whiskerOpacity * 0.86));
-    head.add(lib.createSupraorbitalWhiskers(strain.whiskerColor, false, strain.whiskerOpacity * 0.86));
+    head.add(lib.createSupraorbitalWhiskers(strain.whiskerColor, true, strain.whiskerOpacity * 0.90));
+    head.add(lib.createSupraorbitalWhiskers(strain.whiskerColor, false, strain.whiskerOpacity * 0.90));
 
-    // Ears with branching auricular vasculature, tragus, antitragus & external auditory meatus
+    // Translucent rose-mauve ears with delicate capillary trees, tragus, antitragus & Gaussian rim fuzz
     const isPaleEar = strain.earInnerTransmission > 0.34;
     const earOuterMat = fleshMat.clone();
     earOuterMat.color.set(strain.earOuterColor).lerp(new THREE.Color(skinColor), strain.earSkinBlend);
     earOuterMat.map = lib.earAlbedoMap;
     earOuterMat.roughnessMap = lib.earRoughnessMap;
     earOuterMat.normalMap = lib.earNormalMap;
-    earOuterMat.normalScale = new THREE.Vector2(0.18, 0.16);
-    earOuterMat.roughness = Math.min(0.88, strain.earOuterRoughness + 0.08);
+    earOuterMat.normalScale = new THREE.Vector2(0.16, 0.15);
+    earOuterMat.roughness = Math.min(0.78, strain.earOuterRoughness + 0.06);
     earOuterMat.side = THREE.DoubleSide;
     this.annolidShaders.applySSSShader(earOuterMat, {
-      scatterColor: isPaleEar ? [0.98, 0.44, 0.40] : [0.68, 0.30, 0.28],
-      thickness: isPaleEar ? 0.52 : 0.30,
+      scatterColor: isPaleEar ? [1.0, 0.46, 0.42] : [0.88, 0.38, 0.34],
+      thickness: isPaleEar ? 0.56 : 0.44,
       distortion: 0.28,
-      wrap: 0.50,
-      backlight: isPaleEar ? 0.75 : 0.44,
+      wrap: 0.56,
+      backlight: isPaleEar ? 0.84 : 0.68,
     });
     const earInnerMat = fleshMat.clone();
     earInnerMat.color.set(strain.earInnerColor).lerp(new THREE.Color(skinColor), strain.earInnerSkinBlend);
     earInnerMat.map = lib.earAlbedoMap;
     earInnerMat.roughnessMap = lib.earRoughnessMap;
     earInnerMat.normalMap = lib.earNormalMap;
-    earInnerMat.normalScale = new THREE.Vector2(0.20, 0.18);
-    earInnerMat.roughness = 0.84;
+    earInnerMat.normalScale = new THREE.Vector2(0.18, 0.16);
+    earInnerMat.roughness = 0.72;
     earInnerMat.side = THREE.DoubleSide;
     this.annolidShaders.applySSSShader(earInnerMat, {
-      scatterColor: isPaleEar ? [1.0, 0.42, 0.38] : [0.74, 0.32, 0.30],
-      thickness: isPaleEar ? 0.56 : 0.36,
+      scatterColor: isPaleEar ? [1.0, 0.44, 0.40] : [0.94, 0.40, 0.36],
+      thickness: isPaleEar ? 0.60 : 0.48,
       distortion: 0.30,
-      wrap: 0.52,
-      backlight: isPaleEar ? 0.84 : 0.52,
+      wrap: 0.58,
+      backlight: isPaleEar ? 0.90 : 0.74,
     });
 
     this.earL = lib.buildMouseEar({
       sideSign: 1,
-      eSize: 0.76,
+      eSize: 0.78,
       strain,
       skinColor,
       furColor,
-      density: density * 0.65,
+      density: density * 0.78,
       outerMat: earOuterMat,
       innerMat: earInnerMat,
       asymmetryTilt: 0.02,
       asymmetryYaw: 0.02,
       heightOffset: 0.0,
-      useGaussianPelage: false,
+      useGaussianPelage: true,
     });
     this.earL.userData.annolidBodyPart = 'left_ear';
     this.earR = lib.buildMouseEar({
       sideSign: -1,
-      eSize: 0.76,
+      eSize: 0.78,
       strain,
       skinColor,
       furColor,
-      density: density * 0.65,
+      density: density * 0.78,
       outerMat: earOuterMat,
       innerMat: earInnerMat,
       asymmetryTilt: -0.02,
       asymmetryYaw: -0.02,
       heightOffset: 0.0,
-      useGaussianPelage: false,
+      useGaussianPelage: true,
     });
     this.earR.userData.annolidBodyPart = 'right_ear';
     this.earBaseRotL = this.earL.rotation.clone();
     this.earBaseRotR = this.earR.rotation.clone();
     head.add(this.earL, this.earR);
 
-    this.leftEye = lib.createEye(1, 0, strain, furColor, skinColor, density * 0.65);
-    this.rightEye = lib.createEye(-1, 0, strain, furColor, skinColor, density * 0.65);
+    this.leftEye = lib.createEye(1, 0, strain, furColor, skinColor, density * 0.78);
+    this.rightEye = lib.createEye(-1, 0, strain, furColor, skinColor, density * 0.78);
     head.add(this.leftEye.group, this.rightEye.group);
 
-    // 4. Articulated Forelimbs (Manus: 4 digits + flat Pollex nail + 5 palmar pads + carpal vibrissae)
-    //    & Hindlimbs (Pes: 5 digits + 6 plantar pads + Calcaneus)
-    this.armL = lib.createForelimbChain(surfaceMat, fleshMat, strain, density * 0.55, furColor, 'L', 1.04, 1.05);
-    this.armR = lib.createForelimbChain(surfaceMat, fleshMat, strain, density * 0.55, furColor, 'R', 1.04, 1.05);
-    this.hindL = lib.createHindlimbChain(surfaceMat, fleshMat, strain, density * 0.55, furColor, 'L', 1.04, 1.05);
-    this.hindR = lib.createHindlimbChain(surfaceMat, fleshMat, strain, density * 0.55, furColor, 'R', 1.04, 1.05);
+    // 4. Articulated Forelimbs (creamy Agouti forearm socks + rosy manus + pearly claws + carpal vibrissae)
+    //    & Hindlimbs (5-digit pes + 6 plantar pads + Calcaneus)
+    this.armL = lib.createForelimbChain(surfaceMat, fleshMat, strain, density * 0.68, furColor, 'L', 1.04, 1.05);
+    this.armR = lib.createForelimbChain(surfaceMat, fleshMat, strain, density * 0.68, furColor, 'R', 1.04, 1.05);
+    this.hindL = lib.createHindlimbChain(surfaceMat, fleshMat, strain, density * 0.68, furColor, 'L', 1.04, 1.05);
+    this.hindR = lib.createHindlimbChain(surfaceMat, fleshMat, strain, density * 0.68, furColor, 'R', 1.04, 1.05);
     this.armL.userData.annolidBodyPart = 'left_forelimb';
     this.armR.userData.annolidBodyPart = 'right_forelimb';
     this.hindL.userData.annolidBodyPart = 'left_hindlimb';
     this.hindR.userData.annolidBodyPart = 'right_hindlimb';
     rig.add(this.armL, this.armR, this.hindL, this.hindR);
 
-    // 5. Seamless Annular Scaled Tail with Subdermal Lateral Caudal Veins & Ventral Artery
+    // 5. Seamless Annular Scaled Tail + Inter-Scale Micro-Bristles + Lateral Caudal Veins
     const tailGeo = createScaledTailTube(THREE, 24, 14);
     const tailMat = fleshMat.clone();
     tailMat.color.set(strain.tailColor);
     tailMat.map = lib.tailAlbedoMap;
     tailMat.roughnessMap = lib.tailRoughnessMap;
     tailMat.normalMap = lib.tailNormalMap;
-    tailMat.normalScale = new THREE.Vector2(0.42, 0.42);
-    tailMat.roughness = 0.68;
-    tailMat.clearcoat = 0.14;
-    tailMat.clearcoatRoughness = 0.36;
+    tailMat.normalScale = new THREE.Vector2(0.68, 0.68);
+    tailMat.roughness = 0.60;
+    tailMat.clearcoat = 0.22;
+    tailMat.clearcoatRoughness = 0.30;
     this.annolidShaders.applySSSShader(tailMat, {
-      scatterColor: strain.isAlbinoEye ? [0.96, 0.38, 0.36] : [0.68, 0.28, 0.24],
-      thickness: strain.isAlbinoEye ? 0.56 : 0.30,
-      distortion: 0.25,
-      wrap: 0.46,
-      backlight: strain.isAlbinoEye ? 0.68 : 0.35,
+      scatterColor: strain.isAlbinoEye ? [0.98, 0.40, 0.38] : [0.82, 0.34, 0.30],
+      thickness: strain.isAlbinoEye ? 0.58 : 0.42,
+      distortion: 0.26,
+      wrap: 0.50,
+      backlight: strain.isAlbinoEye ? 0.72 : 0.46,
     });
     this.tailMesh = new THREE.Mesh(tailGeo, tailMat);
     this.tailMesh.name = 'tail';
@@ -530,8 +765,21 @@ class LiveMouseActor {
     this.tailMesh.receiveShadow = true;
     this.tailGroup.add(this.tailMesh);
 
-    // Sacral tail-root fur collar blending rump cleanly into tail shaft
-    const tailBaseFur = lib.createTailBaseFur(furColor, density * 0.65);
+    this.tailBristles = createTailBristleInstancedMesh(
+      THREE,
+      strain.tailBristleColor ?? 0x6f4a2d,
+      92,
+      12
+    );
+    this.tailGroup.add(this.tailBristles);
+
+    // Volumetric sacral tail-root fur plume blending rump cleanly into annular tail shaft
+    const tailBaseFur = typeof lib.createGaussianTailRootPlume === 'function'
+      ? lib.createGaussianTailRootPlume(furColor, density * 0.85, {
+          isAgouti: Boolean(strain.isAgouti),
+          stochastic: false,
+        })
+      : lib.createTailBaseFur(furColor, density * 0.75);
     tailBaseFur.position.set(0, -0.06, -PROP.bodyLength * 0.94);
     tailBaseFur.rotation.y = Math.PI;
     rig.add(tailBaseFur);
@@ -620,11 +868,17 @@ class LiveMouseActor {
     const spineArch = this.groomSmooth * 0.14 - this.rearSmooth * 0.04 + Math.sin(this.gaitPhase * 2.0) * 0.022 * gaitAmp;
     const stretchVal = 0.06 * gaitAmp * Math.cos(this.gaitPhase * 2.0) - this.groomSmooth * 0.12;
     for (const mat of this.spinalMaterials) {
-      this.annolidShaders.updateUniforms(mat, {
-        uSpineBend: this.spineBendSmooth,
-        uSpineArch: spineArch,
-        uAxialStretch: stretchVal,
-      });
+      if (mat?.uniforms?.uSpineBend) {
+        mat.uniforms.uSpineBend.value = this.spineBendSmooth;
+        if (mat.uniforms.uSpineArch) mat.uniforms.uSpineArch.value = spineArch;
+        if (mat.uniforms.uAxialStretch) mat.uniforms.uAxialStretch.value = stretchVal;
+      } else {
+        this.annolidShaders.updateUniforms(mat, {
+          uSpineBend: this.spineBendSmooth,
+          uSpineArch: spineArch,
+          uAxialStretch: stretchVal,
+        });
+      }
     }
 
     // Head orientation (tracks MuJoCo nose/neck vector + VTE scan + head-dip + grooming duck)
@@ -844,6 +1098,9 @@ class LiveMouseActor {
       this._tailCurvePts[i].y = Math.max(deckY + 0.016, this._tailCurvePts[i].y);
     }
     updateScaledTailTube(THREE, this.tailMesh.geometry, this._tailCurvePts, this.modelScale);
+    if (this.tailBristles) {
+      updateTailBristles(THREE, this.tailBristles, this._tailCurvePts, this.modelScale);
+    }
   }
 
   getMacroTarget(partName, outTarget, outOffset) {
@@ -856,24 +1113,32 @@ class LiveMouseActor {
     const lz = -fx;
     const s = this.worldScale / 10.0;
 
+    if (partName === 'hero' && this.bodyMesh) {
+      // Iconic Blender Cycles low 3/4 wildlife portrait framing (agouti_hero.png)
+      this.bodyMesh.getWorldPosition(outTarget);
+      outTarget.x += fx * 0.10 * s;
+      outTarget.z += fz * 0.10 * s;
+      outOffset.set((fx * 0.88 - lx * 1.18) * s, 0.44 * s, (fz * 0.88 - lz * 1.18) * s);
+      return true;
+    }
     if (partName === 'snout' && this.snoutTip) {
       this.snoutTip.getWorldPosition(outTarget);
-      outOffset.set((fx * 0.42 - lx * 0.22) * s, 0.06 * s, (fz * 0.42 - lz * 0.22) * s);
+      outOffset.set((fx * 0.34 - lx * 0.18) * s, 0.04 * s, (fz * 0.34 - lz * 0.18) * s);
       return true;
     }
     if (partName === 'ear' && this.earR) {
       this.earR.getWorldPosition(outTarget);
-      outOffset.set((fx * 0.24 - lx * 0.42) * s, 0.12 * s, (fz * 0.24 - lz * 0.42) * s);
+      outOffset.set((fx * 0.20 - lx * 0.34) * s, 0.09 * s, (fz * 0.20 - lz * 0.34) * s);
       return true;
     }
     if (partName === 'paws' && this.armR?._paw) {
       this.armR._paw.getWorldPosition(outTarget);
-      outOffset.set((fx * 0.32 - lx * 0.46) * s, 0.18 * s, (fz * 0.32 - lz * 0.46) * s);
+      outOffset.set((fx * 0.26 - lx * 0.36) * s, 0.14 * s, (fz * 0.26 - lz * 0.36) * s);
       return true;
     }
     if (partName === 'tail') {
-      outTarget.copy(this._tailCurvePts[Math.floor(this._tailCurvePts.length * 0.45)]);
-      outOffset.set((-lx * 0.42 + fx * 0.08) * s, 0.22 * s, (-lz * 0.42 + fz * 0.08) * s);
+      outTarget.copy(this._tailCurvePts[Math.floor(this._tailCurvePts.length * 0.42)]);
+      outOffset.set((-lx * 0.24 + fx * 0.06) * s, 0.13 * s, (-lz * 0.24 + fz * 0.06) * s);
       return true;
     }
     if (partName === 'ventral') {
@@ -889,6 +1154,15 @@ class LiveMouseActor {
     if (this.tailMesh) {
       this.tailMesh.geometry?.dispose?.();
       this.tailMesh.material?.dispose?.();
+    }
+    if (this.tailBristles) {
+      this.tailBristles.geometry?.dispose?.();
+      this.tailBristles.material?.dispose?.();
+    }
+    if (this.contactShadow) {
+      this.contactShadow.geometry?.dispose?.();
+      this.contactShadow.material?.map?.dispose?.();
+      this.contactShadow.material?.dispose?.();
     }
   }
 }
@@ -911,15 +1185,16 @@ export function buildMouseTaskArena(THREE, modelLib, arenaSpec = {}, worldScale 
   propsGroup.name = 'arena_props_group';
   group.add(propsGroup);
 
-  // Studio matte anti-glare lab floor (reuses procedural PVC textures from two_mice_model.js)
+  // Warm-stone Cycles photographic studio floor (subtle PVC grain)
   const floorSize = task === 'elevated_plus_maze' ? 10.0 * (s / 10.0) : 7.4 * (s / 10.0);
   const floorMat = new THREE.MeshStandardMaterial({
+    color: 0xc8c3bb,
     map: modelLib.labFloorAlbedoMap,
     roughnessMap: modelLib.labFloorRoughnessMap,
     normalMap: modelLib.labFloorNormalMap,
-    normalScale: new THREE.Vector2(0.14, 0.14),
-    roughness: 0.88,
-    metalness: 0.02,
+    normalScale: new THREE.Vector2(0.10, 0.10),
+    roughness: 0.90,
+    metalness: 0.0,
   });
   const floorMesh = new THREE.Mesh(new THREE.PlaneGeometry(floorSize, floorSize), floorMat);
   floorMesh.rotation.x = -Math.PI / 2;
@@ -1202,6 +1477,8 @@ export class MouseMujocoDigitalTwinScene {
     arena = null,
     worldScale = 10.0,
     isDyad = false,
+    renderer = null,
+    splatManager = null,
   } = {}) {
     this.THREE = THREE;
     this.worldScale = Number(worldScale) || 10.0;
@@ -1209,6 +1486,7 @@ export class MouseMujocoDigitalTwinScene {
     this.strain = normalizeStrainKey(strain);
     this.partnerStrain = normalizeStrainKey(partnerStrain);
     this.sex = normalizeSexKey(sex);
+    this.splatManager = splatManager || null;
 
     this.sceneGroup = new THREE.Group();
     this.sceneGroup.name = 'mouse_mujoco_digital_twin_scene';
@@ -1216,15 +1494,19 @@ export class MouseMujocoDigitalTwinScene {
     const rng = createSeededRandom(20261214);
     this.annolidShaders = new AnnolidShaders(THREE);
     this.modelLib = createMouseModel(THREE, this.annolidShaders, rng);
+    this._studioEnv = createBlenderStudioEnvironment(THREE, renderer);
+    this.studioEnvMap = this._studioEnv ? this._studioEnv.texture : null;
 
-    // Balanced daylight wildlife studio lighting + soft shadow key + upward ventral glass-rig light
-    this.hemiLight = new THREE.HemisphereLight(0xfff8ee, 0x767c84, 0.68);
+    // Warm-neutral 3-point Blender Cycles studio rig + upward ventral glass-rig light
+    this.ambientLight = new THREE.AmbientLight(0xf6f2ec, 0.18);
+    this.sceneGroup.add(this.ambientLight);
+    this.hemiLight = new THREE.HemisphereLight(0xfefbf6, 0x8e867c, 0.62);
     this.sceneGroup.add(this.hemiLight);
-    this.studioKeyLight = new THREE.DirectionalLight(0xfffaf0, 0.92);
-    this.studioKeyLight.position.set(2.2, 5.4, 2.6);
+    this.studioKeyLight = new THREE.DirectionalLight(0xfffaf2, 1.48);
+    this.studioKeyLight.position.set(2.4, 5.2, 2.8);
     this.studioKeyLight.castShadow = true;
     this.studioKeyLight.shadow.mapSize.set(2048, 2048);
-    this.studioKeyLight.shadow.radius = 2.5;
+    this.studioKeyLight.shadow.radius = 3.0;
     this.studioKeyLight.shadow.camera.near = 0.5;
     this.studioKeyLight.shadow.camera.far = 16;
     const sc = 2.65 * (this.worldScale / 10.0);
@@ -1235,7 +1517,13 @@ export class MouseMujocoDigitalTwinScene {
     this.studioKeyLight.shadow.bias = -0.0003;
     this.studioKeyLight.shadow.normalBias = 0.012;
     this.sceneGroup.add(this.studioKeyLight);
-    this.ventralLight = new THREE.DirectionalLight(0xfffaf2, 1.55);
+    this.fillLight = new THREE.DirectionalLight(0xf4f0ea, 0.62);
+    this.fillLight.position.set(-3.4, 2.8, 2.2);
+    this.sceneGroup.add(this.fillLight);
+    this.rimLight = new THREE.DirectionalLight(0xffe6c4, 1.05);
+    this.rimLight.position.set(-1.8, 3.4, -4.4);
+    this.sceneGroup.add(this.rimLight);
+    this.ventralLight = new THREE.DirectionalLight(0xfffaf2, 1.65);
     this.ventralLight.position.set(0.2, -5.0, 0.2);
     this.ventralLight.visible = false;
     this.sceneGroup.add(this.ventralLight);
@@ -1251,7 +1539,7 @@ export class MouseMujocoDigitalTwinScene {
       strainKey: this.strain,
       sex: this.sex,
       worldScale: this.worldScale,
-      furDensity: isDyad ? 0.56 : 0.72,
+      furDensity: isDyad ? 0.72 : 1.0,
     });
     this.actors.set(primary.agentName, primary);
     this.actorList.push(primary);
@@ -1265,7 +1553,7 @@ export class MouseMujocoDigitalTwinScene {
         strainKey: this.partnerStrain,
         sex: this.sex,
         worldScale: this.worldScale,
-        furDensity: 0.56,
+        furDensity: 0.72,
       });
       this.actors.set('intruder', partner);
       this.actorList.push(partner);
@@ -1274,6 +1562,23 @@ export class MouseMujocoDigitalTwinScene {
 
     this.ventralMode = false;
     this.cameraPreset = 'follow';
+    this.syncSplats();
+  }
+
+  syncSplats() {
+    if (!this.splatManager) return;
+    this.splatManager.registerTree(this.sceneGroup);
+    if (typeof this.splatManager.setStochasticMode === 'function') {
+      // Smooth sorted alpha-blended Gaussian splats (zero binary stipple noise at macro zoom)
+      this.splatManager.setStochasticMode(false);
+    }
+    this.splatManager.syncLighting({
+      keyLight: this.ventralMode ? this.ventralLight : this.studioKeyLight,
+      fillLight: this.fillLight,
+      rimLight: this.rimLight,
+      hemiLight: this.hemiLight,
+      ambientLight: this.ambientLight,
+    });
   }
 
   _getActorForSlot(idx, name, strainKey) {
@@ -1285,7 +1590,9 @@ export class MouseMujocoDigitalTwinScene {
         this.actors.set(name, existing);
       }
       if (idx > 0 && strainKey) {
+        const prev = existing.strainKey;
         existing.setStrain(strainKey);
+        if (existing.strainKey !== prev) this.syncSplats();
       }
       return existing;
     }
@@ -1294,17 +1601,22 @@ export class MouseMujocoDigitalTwinScene {
       strainKey: strainKey || this.partnerStrain,
       sex: this.sex,
       worldScale: this.worldScale,
-      furDensity: 0.56,
+      furDensity: 0.72,
     });
     this.actors.set(name, actor);
     this.actorList.push(actor);
     this.sceneGroup.add(actor.sceneGroup);
+    this.syncSplats();
     return actor;
   }
 
   setStrain(strainKey) {
     this.strain = normalizeStrainKey(strainKey);
+    if (this.splatManager) {
+      this.splatManager.unregisterTree(this.primaryActor.sceneGroup);
+    }
     this.primaryActor.setStrain(this.strain);
+    this.syncSplats();
   }
 
   setSex(sex) {
@@ -1318,6 +1630,10 @@ export class MouseMujocoDigitalTwinScene {
     this.ventralMode = Boolean(enabled);
     this.arena.setVentralGlassMode(this.ventralMode);
     this.ventralLight.visible = this.ventralMode;
+    for (const actor of this.actors.values()) {
+      if (actor.contactShadow) actor.contactShadow.visible = !this.ventralMode;
+    }
+    this.syncSplats();
   }
 
   applyRolloutFrame(frame) {
@@ -1421,10 +1737,11 @@ export class MouseMujocoDigitalTwinScene {
     const target = new THREE.Vector3();
     const offset = new THREE.Vector3();
 
-    if (['snout', 'ear', 'paws', 'tail', 'ventral'].includes(this.cameraPreset)) {
+    if (['hero', 'snout', 'ear', 'paws', 'tail', 'ventral'].includes(this.cameraPreset)) {
       if (this.primaryActor.getMacroTarget(this.cameraPreset, target, offset)) {
         controls.target.copy(target);
         camera.position.copy(target).add(offset);
+        camera.fov = this.cameraPreset === 'hero' ? 38 : (this.cameraPreset === 'ventral' ? 46 : 42);
         camera.near = 0.005;
         camera.far = 160;
         camera.updateProjectionMatrix();
@@ -1432,6 +1749,7 @@ export class MouseMujocoDigitalTwinScene {
         return;
       }
     }
+    camera.fov = 50;
 
     if (this.cameraPreset === 'top') {
       const h = this.task === 'elevated_plus_maze' ? 6.6 : 5.8;
@@ -1462,6 +1780,14 @@ export class MouseMujocoDigitalTwinScene {
   }
 
   dispose() {
+    if (this.splatManager) {
+      this.splatManager.unregisterTree(this.sceneGroup);
+    }
+    if (this._studioEnv) {
+      this._studioEnv.dispose();
+      this._studioEnv = null;
+      this.studioEnvMap = null;
+    }
     for (const actor of this.actors.values()) {
       actor.dispose();
     }

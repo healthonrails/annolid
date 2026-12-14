@@ -619,13 +619,25 @@ async function boot() {
       else el.classList.remove("active");
     };
 
-    scene.add(new THREE.AmbientLight(0x90a8ff, 0.55));
+    const viewerAmbientLight = new THREE.AmbientLight(0x90a8ff, 0.55);
+    scene.add(viewerAmbientLight);
     const keyLight = new THREE.DirectionalLight(0xffffff, 1.1);
     keyLight.position.set(3, 5, 8);
     scene.add(keyLight);
     const rimLight = new THREE.DirectionalLight(0xb1d5ff, 0.45);
     rimLight.position.set(-4, 2, -6);
     scene.add(rimLight);
+    const setMouseStudioLightingMode = (enabled, envMap = null) => {
+      viewerAmbientLight.visible = !enabled;
+      keyLight.visible = !enabled;
+      rimLight.visible = !enabled;
+      if (enabled && envMap) {
+        scene.environment = envMap;
+        if ("environmentIntensity" in scene) scene.environmentIntensity = 0.92;
+      } else if (!enabled) {
+        scene.environment = null;
+      }
+    };
 
     const isPanoramaImageExt = (value) => {
       const lower = String(value || "").toLowerCase();
@@ -1492,7 +1504,7 @@ async function boot() {
       simulationMouseCamPreset = preset;
       mouseModel.frameCamera(preset, camera, controls);
       const isVentral = preset === "ventral";
-      scene.background = new THREE.Color(isVentral ? 0x10141c : 0xd8dfe8);
+      scene.background = new THREE.Color(isVentral ? 0x10141c : 0xc0bbb3);
       simulationMousePrevRootPos = mouseModel.root ? mouseModel.root.position.clone() : null;
     };
 
@@ -1691,13 +1703,14 @@ async function boot() {
         });
 
         [
+          ["hero", "Hero", "Blender-matched low 3/4 wildlife portrait of the living mouse"],
           ["follow", "Follow", "3/4 close tracking shot of the acting mouse"],
           ["arena", "Arena", "Full 3D behavioral apparatus overview"],
           ["top", "Top", "Overhead behavioral ethology camera"],
-          ["snout", "Snout", "Macro inspection: cobblestone rhinarium & mystacial vibrissae"],
+          ["snout", "Snout", "Macro inspection: wet cobblestone rhinarium & mystacial vibrissae"],
           ["ear", "Ear", "Macro inspection: branching auricular vasculature, tragus & antitragus"],
-          ["paws", "Paws", "Macro inspection: manus pollex flat nail, palmar pads & carpal vibrissae"],
-          ["tail", "Tail", "Macro inspection: annular scales & lateral caudal vein"],
+          ["paws", "Paws", "Macro inspection: creamy wrist cuff, pollex flat nail & carpal vibrissae"],
+          ["tail", "Tail", "Macro inspection: annular scales, inter-scale bristles & caudal veins"],
           ["ventral", "Ventral", "Upward glass-rig view for palmar/plantar pads & sexing anatomy"],
         ].forEach(([camId, shortLabel, tip]) => {
           makeMouseBtn(
@@ -5447,7 +5460,7 @@ async function boot() {
             controls.target.z += dz;
             controls.update();
           }
-        } else if (["snout", "ear", "paws", "tail", "ventral"].includes(simulationMouseCamPreset)) {
+        } else if (["hero", "snout", "ear", "paws", "tail", "ventral"].includes(simulationMouseCamPreset)) {
           simulationMouseModel.frameCamera(simulationMouseCamPreset, camera, controls);
         }
         simulationMousePrevRootPos = curPos.clone();
@@ -5828,6 +5841,7 @@ async function boot() {
           simulationMouseModel.dispose();
         }
         simulationMouseModel = null;
+        setMouseStudioLightingMode(false);
         simulationMousePrevRootPos = null;
         simulationMouseTrailCache = new Map();
         simulationDisplayOverrides = {};
@@ -5944,9 +5958,9 @@ async function boot() {
         }
         if (renderer && "toneMapping" in renderer && THREE.ACESFilmicToneMapping !== undefined) {
           renderer.toneMapping = THREE.ACESFilmicToneMapping;
-          renderer.toneMappingExposure = 1.06;
+          renderer.toneMappingExposure = 1.04;
         }
-        scene.background = new THREE.Color(0xd8dfe8);
+        scene.background = new THREE.Color(0xc0bbb3);
         import("./mouse_mujoco_viewer_bridge.js")
           .then(({ createMouseMujocoDigitalTwin }) => createMouseMujocoDigitalTwin(THREE, {
             strain: strainId,
@@ -5956,6 +5970,8 @@ async function boot() {
             arena: arenaSpec,
             worldScale,
             isDyad,
+            renderer,
+            splatManager: viewerSplatManager,
           }))
           .then((mouseModel) => {
             if (reqSeq !== simulationMouseLoadSeq) {
@@ -5965,6 +5981,7 @@ async function boot() {
               return;
             }
             simulationMouseModel = mouseModel;
+            setMouseStudioLightingMode(true, mouseModel.studioEnvMap);
             simulationMouseRoot.add(mouseModel.sceneGroup);
             renderSimulationFrame(simulationFrameIndex);
             frameMouseSimulationCamera(mouseModel, simulationMouseCamPreset);

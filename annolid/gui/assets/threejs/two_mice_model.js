@@ -653,7 +653,7 @@ export function createMouseModel(THREE, annolidShaders, random) {
     // Organic branching auricular microvasculature (curved, soft contrast so
     // the pinna reads as delicate translucent living tissue rather than spokes).
     const drawVein = (x0, y0, x1, y1, width, opacity, branches) => {
-      ctx.strokeStyle = `rgba(176,88,90,${opacity})`;
+      ctx.strokeStyle = `rgba(164,58,62,${opacity})`;
       ctx.lineWidth = width;
       ctx.lineCap = 'round';
       ctx.beginPath();
@@ -668,33 +668,33 @@ export function createMouseModel(THREE, annolidShaders, random) {
       ctx.moveTo(x0, y0);
       ctx.bezierCurveTo(c1x, c1y, c2x, c2y, x1, y1);
       ctx.stroke();
-      if (branches > 0 && width > 0.45) {
+      if (branches > 0 && width > 0.36) {
         for (let b = 0; b < 2; b++) {
-          const bt = 0.45 + random() * 0.38;
-          const bx = x0 + dx * bt + (random() - 0.5) * 14;
-          const by = y0 + dy * bt + (random() - 0.5) * 14;
-          const bx2 = bx + dx * 0.32 + (random() - 0.5) * size * 0.16;
-          const by2 = by + dy * 0.32 - random() * size * 0.10;
-          drawVein(bx, by, bx2, by2, width * 0.58, opacity * 0.72, branches - 1);
+          const bt = 0.42 + random() * 0.40;
+          const bx = x0 + dx * bt + (random() - 0.5) * 12;
+          const by = y0 + dy * bt + (random() - 0.5) * 12;
+          const bx2 = bx + dx * 0.30 + (random() - 0.5) * size * 0.15;
+          const by2 = by + dy * 0.30 - random() * size * 0.10;
+          drawVein(bx, by, bx2, by2, width * 0.58, opacity * 0.74, branches - 1);
         }
       }
     };
-    // Subtle organic auricular vessels curving from the basal concha toward the rim
-    // (3-order dichotomous branching arborization visible under macro magnification).
-    for (let i = 0; i < 11; i++) {
-      const a = -Math.PI * 1.10 + (i / 10) * Math.PI * 1.20 + (random() - 0.5) * 0.09;
-      const r0 = size * 0.06;
-      const r1 = size * 0.39 + random() * size * 0.08;
+    // Delicate translucent auricular capillary trees curving from the basal concha
+    // (3-order dichotomous branching arborization matching Blender Cycles macro ears).
+    for (let i = 0; i < 12; i++) {
+      const a = -Math.PI * 1.10 + (i / 11) * Math.PI * 1.20 + (random() - 0.5) * 0.09;
+      const r0 = size * 0.055;
+      const r1 = size * 0.36 + random() * size * 0.09;
       const x0 = cx + Math.cos(a) * r0;
       const y0 = cy + Math.sin(a) * r0;
       const x1 = cx + Math.cos(a) * r1;
       const y1 = cy + Math.sin(a) * r1;
-      drawVein(x0, y0, x1, y1, 1.55 + random() * 0.95, 0.28 + random() * 0.10, 3);
+      drawVein(x0, y0, x1, y1, 0.95 + random() * 0.55, 0.24 + random() * 0.09, 3);
     }
-    // Deepened basal External Auditory Meatus entrance vignette inside conchal bowl
-    const meatusGrad = ctx.createRadialGradient(cx, cy + maxR * 0.14, size * 0.01, cx, cy + maxR * 0.14, maxR * 0.24);
-    meatusGrad.addColorStop(0.0, 'rgba(36,16,18,0.44)');
-    meatusGrad.addColorStop(0.45, 'rgba(78,34,36,0.18)');
+    // Deepened warm burgundy-crimson External Auditory Meatus entrance vignette inside conchal bowl
+    const meatusGrad = ctx.createRadialGradient(cx, cy + maxR * 0.14, size * 0.01, cx, cy + maxR * 0.14, maxR * 0.25);
+    meatusGrad.addColorStop(0.0, 'rgba(58,16,18,0.48)');
+    meatusGrad.addColorStop(0.42, 'rgba(116,38,40,0.22)');
     meatusGrad.addColorStop(1.0, 'rgba(0,0,0,0.0)');
     ctx.fillStyle = meatusGrad;
     ctx.fillRect(0, 0, size, size);
@@ -1220,22 +1220,22 @@ export function createMouseModel(THREE, annolidShaders, random) {
     sheen: 0.24, sheenColor: new THREE.Color(0xead2cc), sheenRoughness: 0.68,
   });
   const clawMat = new THREE.MeshPhysicalMaterial({
-    color: 0xece2d6, roughness: 0.28, metalness: 0.0,
-    clearcoat: 0.62, clearcoatRoughness: 0.20,
-    sheen: 0.16, sheenColor: new THREE.Color(0xfff5e8), sheenRoughness: 0.45,
+    color: 0xf4eee6, roughness: 0.16, metalness: 0.0,
+    clearcoat: 0.90, clearcoatRoughness: 0.10, envMapIntensity: 1.45,
+    sheen: 0.18, sheenColor: new THREE.Color(0xfff8f0), sheenRoughness: 0.38,
     ior: 1.54,
   });
-  // Two-layer eye with subtle iris stroma depth + ultra-clear wet tear-film cornea
+  // Two-layer eye with subtle iris stroma depth + ultra-clear wet tear-film cornea catchlights
   const eyeMat = new THREE.MeshPhysicalMaterial({
-    color: 0x050404, map: eyeIrisMap, roughness: 0.32, metalness: 0.0,
-    clearcoat: 0.50, clearcoatRoughness: 0.11, envMapIntensity: 0.21,
+    color: 0x050404, map: eyeIrisMap, roughness: 0.14, metalness: 0.0,
+    clearcoat: 0.92, clearcoatRoughness: 0.04, envMapIntensity: 1.45,
     ior: 1.38,
   });
   const corneaMat = new THREE.MeshPhysicalMaterial({
-    color: 0xceebff, transparent: true, opacity: 0.015,
+    color: 0xe6f4ff, transparent: true, opacity: 0.06,
     depthWrite: false,
-    roughness: 0.015, metalness: 0.0, ior: 1.376,
-    clearcoat: 1.0, clearcoatRoughness: 0.065, envMapIntensity: 0.52,
+    roughness: 0.010, metalness: 0.0, ior: 1.42,
+    clearcoat: 1.0, clearcoatRoughness: 0.018, envMapIntensity: 2.85,
   });
 
   function createHairlessSkinAlbedoMap(colorHex, size = 256) {
@@ -3461,7 +3461,20 @@ export function createMouseModel(THREE, annolidShaders, random) {
       fv.z *= prof.rz / (0.092 * thickness);
       fv.z += prof.offsetZ;
     });
-    const forearmMesh = new THREE.Mesh(forearmGeo, surfaceMat);
+    const forearmBaseCol = new THREE.Color(furColor);
+    const forearmDistalCol = strain.isAgouti
+      ? forearmBaseCol.clone().lerp(new THREE.Color('#ded3c4'), 0.68)
+      : forearmBaseCol.clone();
+    let forearmMat = surfaceMat;
+    if (strain.isAgouti && density > 0) {
+      applyCuffVertexGradient(forearmGeo, faLen, -1, forearmBaseCol, forearmDistalCol);
+      forearmMat = surfaceMat.clone();
+      forearmMat.map = null;
+      forearmMat.color.setHex(0xffffff);
+      forearmMat.vertexColors = true;
+      forearmMat.roughness = 0.88;
+    }
+    const forearmMesh = new THREE.Mesh(forearmGeo, forearmMat);
     forearmMesh.position.y = -faLen * 0.5;
     forearmMesh.castShadow = true;
     forearm.add(forearmMesh);
@@ -3473,13 +3486,22 @@ export function createMouseModel(THREE, annolidShaders, random) {
     wrist.name = `${side}-wrist`;
     wrist.position.set(0, -faLen - 0.018, 0.03);
     wrist.rotation.x = FORELIMB_NEUTRAL.wristX;
-    const wristJoint = new THREE.Mesh(unitSphere10, surfaceMat);
+    const wristJointMat = strain.isAgouti && density > 0
+      ? (() => {
+        const m = surfaceMat.clone();
+        m.map = null;
+        m.color.copy(forearmDistalCol);
+        m.roughness = 0.88;
+        return m;
+      })()
+      : surfaceMat;
+    const wristJoint = new THREE.Mesh(unitSphere10, wristJointMat);
     wristJoint.scale.set(0.044 * thickness * 0.94, 0.044 * thickness * 0.90, 0.044 * thickness * 0.96);
     wristJoint.castShadow = false;
     wrist.add(wristJoint);
 
     const wristCuffMat = skinMat.clone();
-    const furColFore = new THREE.Color(furColor);
+    const furColFore = strain.isAgouti ? forearmDistalCol.clone() : new THREE.Color(furColor);
     const dorsalColFore = computePawDorsalColor(strain, furColor);
     wristCuffMat.color.setHex(0xffffff);
     wristCuffMat.vertexColors = true;
@@ -3551,23 +3573,31 @@ export function createMouseModel(THREE, annolidShaders, random) {
       coverCaps: true,
       seed: 0x31F00100 + seedOffset,
     }));
+    // Agouti wild-type mice have distinctive creamy-ivory furry distal forearm "socks"
+    // transitioning smoothly into translucent rosy pink manus digits.
+    const forearmFurCol = strain.isAgouti
+      ? `#${new THREE.Color(furColor).lerp(new THREE.Color('#dfd4c4'), 0.54).getHexString()}`
+      : furColor;
+    const wristFurCol = strain.isAgouti
+      ? `#${new THREE.Color(furColor).lerp(new THREE.Color('#e8dfd3'), 0.72).getHexString()}`
+      : furColor;
     forearmMesh.add(createLimbFurSleeve({
       profileFn: forearmProfile,
       span: faLen,
-      count: Math.floor(2400 * density),
-      furColor,
+      count: Math.floor(3200 * density),
+      furColor: forearmFurCol,
       pawSkinColor: strain.pawColor ?? '#e6b0a7',
-      hairLength: 0.046,
+      hairLength: 0.056,
       distalDirY: -1,
       seed: 0x31F00200 + seedOffset,
     }));
     wristCuff.add(createLimbFurSleeve({
       profileFn: wristCuffProfile,
       span: wristCuffLen,
-      count: Math.floor(960 * density),
-      furColor,
+      count: Math.floor(1100 * density),
+      furColor: wristFurCol,
       pawSkinColor: strain.pawColor ?? '#e6b0a7',
-      hairLength: 0.030,
+      hairLength: 0.036,
       distalDirY: -1,
       featherDistal: true,
       seed: 0x31F00300 + seedOffset,
@@ -4314,15 +4344,15 @@ export function createMouseModel(THREE, annolidShaders, random) {
         ? baseCol.clone().multiplyScalar(0.80)
         : baseCol.clone().offsetHSL(0.0, -0.015, -0.065));
     const tipCol = isAgouti
-      ? baseCol.clone().offsetHSL(0.024, 0.12, 0.09)
+      ? baseCol.clone().offsetHSL(0.022, 0.10, 0.095)
       : (isDark
         ? baseCol.clone().multiplyScalar(1.48)
         : baseCol.clone().offsetHSL(0.006, -0.01, isPale ? 0.022 : 0.064));
     const agoutiDarkTip = isAgouti
-      ? baseCol.clone().offsetHSL(-0.008, -0.02, -0.085)
+      ? baseCol.clone().offsetHSL(-0.008, -0.02, -0.095)
       : tipCol;
     const ventralCol = isAgouti
-      ? new THREE.Color(0xcfbca0)
+      ? new THREE.Color(0xe0d4c2)
       : (isDark
         ? baseCol.clone().multiplyScalar(1.65)
         : baseCol.clone().offsetHSL(0.008, -0.04, isPale ? 0.015 : 0.11));
@@ -4397,9 +4427,9 @@ export function createMouseModel(THREE, annolidShaders, random) {
 
       // Classify splat layer: undercoat cushion vs directional guard hair vs backlit halo wisp
       const layerRoll = rng();
-      const guardThresh = 0.52 - (guardRatio - 0.5) * 0.34;
+      const guardThresh = 0.50 - (guardRatio - 0.5) * 0.34;
       const isUndercoat = layerRoll < guardThresh;
-      const isHaloWisp = !isUndercoat && layerRoll > 0.88;
+      const isHaloWisp = !isUndercoat && layerRoll > 0.84;
 
       if (isHead) {
         const snoutFlow = THREE.MathUtils.smoothstep(preZ, 0.02, 0.58);
@@ -4487,21 +4517,27 @@ export function createMouseModel(THREE, annolidShaders, random) {
       pos.addScaledVector(normal, skinOffset);
       pos.addScaledVector(flowDir, su * 0.38);
 
-      // Murine dorsal-to-ventral countershading + optional wild-type agouti ticking
-      const ventralFactor = !isHead ? THREE.MathUtils.smoothstep(-preY, 0.18, 0.72) : 0.0;
+      // Murine dorsal-to-ventral countershading (including creamy Agouti chin/throat) + wild-type agouti ticking
+      const ventralFactor = isHead
+        ? (isAgouti ? THREE.MathUtils.smoothstep(-preY, 0.12, 0.62) * (1.0 - THREE.MathUtils.smoothstep(preZ, 0.68, 0.92)) : 0.0)
+        : THREE.MathUtils.smoothstep(-preY, 0.14, 0.68);
       const dorsalFactor = THREE.MathUtils.smoothstep(preY, 0.12, 0.75);
       colTmp.copy(baseCol);
       if (isAgouti) {
+        // Soft natural espresso-umber dorsal saddle + fine multi-tonal agouti ticking
+        if (dorsalFactor > 0.18) {
+          colTmp.lerp(agoutiDarkTip, dorsalFactor * (isHead ? 0.12 : 0.18));
+        }
         const tick = rng();
-        if (tick < 0.26) colTmp.lerp(agoutiDarkTip, 0.26 + dorsalFactor * 0.18);
-        else if (tick > 0.64) colTmp.lerp(tipCol, 0.34);
+        if (tick < 0.22) colTmp.lerp(agoutiDarkTip, 0.22 + dorsalFactor * 0.14);
+        else if (tick > 0.64) colTmp.lerp(tipCol, 0.30);
       } else if (isUndercoat) {
         colTmp.lerp(rootCol, 0.36);
       } else if (isHaloWisp) {
         colTmp.lerp(tipCol, 0.48);
       }
       if (ventralFactor > 0.01) {
-        colTmp.lerp(ventralCol, ventralFactor * (isAgouti ? 0.54 : 0.35));
+        colTmp.lerp(ventralCol, ventralFactor * (isAgouti ? 0.68 : 0.35));
       }
       // Micro per-tuft organic melanin variance
       const shadeJitter = isPale
