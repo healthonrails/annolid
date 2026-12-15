@@ -1,0 +1,545 @@
+\pdfoutput=1
+\documentclass[10pt]{article}
+
+\usepackage{arxiv}
+\usepackage[
+  colorlinks=true,
+  linkcolor=arxivteal,
+  citecolor=arxivteal,
+  urlcolor=arxivteal,
+  pdftitle={Sign Before Fit: Two-Axis Non-Normal Connectome Dynamics and Embodied Whole-Brain Control in the Mouse},
+  pdfauthor={Chen Yang}
+]{hyperref}
+
+\graphicspath{{figures/}}
+
+\title{Sign Before Fit: Two-Axis Non-Normal Connectome Dynamics and Embodied Whole-Brain Control in the Mouse}
+\shorttitle{Sign Before Fit: Embodied Mouse Whole-Brain Dynamics}
+\headertag{Preprint}
+
+\author{%
+  \textbf{Chen Yang}\\
+  Department of Psychology, Cornell University, Ithaca, NY 14853\\
+  \href{mailto:cy384@cornell.edu}{\texttt{cy384@cornell.edu}}%
+}
+\date{}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+Predicting how multi-area brain circuits respond to causal interventions from passive recordings is structurally underdetermined: unsigned, sign-shuffled, symmetrized, and unconstrained recurrent models match anatomical models on observational forecasting yet invert multi-hop perturbations.
+We introduce a four-scale mouse whole-brain framework inside Annolid showing that enforcing directed Dale-signed connectivity before fitting reconciles \emph{in-vivo} state dynamics, non-normal theory, causal prior preservation, and embodied control.
+Across 39 Neuropixels sessions (10 mice, 33,958 neurons) and 11,983 visual-cortex two-photon neurons ($N=1$), all seven animal-level endpoints survive Holm correction ($p_{\mathrm{Holm}}\le 0.0195$), separating active desynchronization (pre-stimulus noise correlation falling in 10/10 mice; quiet $\rho(1)$ dropping 0.223 to 0.169 in 9/10 mice) from opposite-sign pupil persistence (pre-stimulus correlation and slow offset each rising in 9/10 mice).
+On the 213-region Allen connectome, a 426-state Dale-compliant Jacobian matches nonlinear dynamics to $3.01\times 10^{-12}$, separating local balanced gain ($1.93\times$) from long-range amplification ($2.30\times$--$2.62\times$) and stability margins ($-44.0$ vs.\ $-36.1\,\mathrm{s}^{-1}$).
+Across 14 models in 5-fold cross-validation (44.7\% unobserved pairs), only directed Dale-signed Allen connectomes preserve 4/4 optogenetic polarities across 100\% of seeds.
+Coupled zero-shortcut to a 26-DOF MuJoCo mouse, the connectome yields emergent basal-ganglia orienting in rate (70\%) and spiking LIF (60\%) modes, pure-kinematic alignment ($r=+0.423$), and $>98\%$ reafference dominance.
+\end{abstract}
+
+% =========================================================================
+\section{Introduction}
+% =========================================================================
+
+Linking mesoscale neuroanatomy to brain-wide state dynamics and embodied behavior is a central goal of systems neuroscience~\cite{oh2014mesoscale,harris2019hierarchical,steinmetz2019distributed,stringer2019spontaneous}.
+High-density Neuropixels probes and widefield calcium imaging measure tens of thousands of neurons across cortical and subcortical structures during sensory decisions and spontaneous movements~\cite{steinmetz2019distributed,stringer2019spontaneous,musall2019single}.
+In parallel, viral tract-tracing and anatomical hierarchy atlases provide directed mesoscale projection weights across the mouse brain~\cite{oh2014mesoscale,harris2019hierarchical,wang2020allen}, while physics engines enable closed-loop neuromechanical emulation~\cite{todorov2012mujoco,aldarondo2024virtualrodent,vaxenburg2025flybody,zhang2025mimicmjx}.
+
+Bridging passive neural recordings, mechanistic circuit theory, and closed-loop physical control exposes three recurring structural gaps.
+First, empirical state analyses routinely conflate task engagement, spontaneous body movement, pupil-linked arousal, zero-lag population synchrony, and slow baseline drift~\cite{harris2011cortical,murray2014hierarchy,mcginley2015waking,musall2019single}.
+Without matched spontaneous pre-stimulus windows and amplitude-versus-decay decomposition, single-metric autocorrelation shifts can obscure whether engagement and arousal act along one axis or two opposite-sign axes.
+Second, dynamical models fitted purely to passive recordings face severe observational equivalence because multi-probe cohorts leave nearly half of inter-area pathways unobserved: dense, unsigned, sign-shuffled, or symmetrized recurrent networks can match anatomical models on held-out forecasting while violating Dale's principle~\cite{eccles1954cholinergic} and inverting multi-hop causal interventions such as striatal-to-nigral-to-midbrain disinhibition~\cite{roseberry2016celltype,lappalainen2024connectome}.
+Third, embodied neural controllers often mix sensory rangefinders into kinematic regressors, gate motor decoders externally by behavioral state, or compare unmatched surgical trajectories across wall collisions, confounding anatomical routing with shortcut pathways and reafferent feedback~\cite{crapse2008corollary,bhattasali2022ncap,shiu2024drosophilalif}.
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=0.96\linewidth]{fig1_architecture.pdf}
+  \caption{\textbf{Four-scale architecture of the Sign Before Fit framework inside Annolid.} Integrating four published mouse neuroscience datasets (Allen Oh~2014 mesoscale connectome, Harris~2019 hierarchy, Steinmetz~2019 Neuropixels, and Stringer~2019 two-photon imaging) with a shared pure-NumPy biophysics configuration for Stages~2 and~4 (\code{annolid/\allowbreak simulation/\allowbreak mouse\_brain.py}) and a differentiable PyTorch counterpart (\code{CausalDisynPVNet}) for Stage~3 links confound-controlled \emph{in-vivo} two-axis dissociation (Stage~1), exact 213-region non-normal Dale-compliant E/I theory (Stage~2), 5-fold mouse-disjoint causal prior preservation across 14 models (Stage~3), and zero-shortcut closed-loop 26-DOF MuJoCo embodiment in rate and 1,520-neuron spiking LIF modes (Stage~4). All reported values are drawn directly from \code{paper/\allowbreak sign\_before\_fit/\allowbreak benchmark\_results.json}.}
+  \label{fig:architecture}
+\end{figure}
+
+We advance a single unifying thesis: \emph{enforcing directed Dale-signed mesoscale connectivity before parameter fitting---and modulating it along orthogonal engagement and arousal axes---separates fast synchrony suppression from slow arousal persistence, decomposes local versus long-range non-normal gain, preserves multi-hop causal identifiability where passive fitting fails, and anchors zero-shortcut embodied motor control} (Figure~\ref{fig:architecture}).
+
+\paragraph{Scope boundaries and honesty.}
+To keep every claim rigorously calibrated, we state five explicit boundaries up front.
+First, our empirical analyses reanalyze publicly released Neuropixels~\cite{steinmetz2019distributed} and two-photon~\cite{stringer2019spontaneous} datasets; the Stringer two-photon verification spans all 11,983 recorded neurons from a single mouse ($N=1$), providing cross-modality consistency rather than population generalization, and even wheel-quiescent (\code{wheel == 0}) Steinmetz trials retain residual facial motion ($1.8\times$) and anticipatory licking ($26\times$).
+Second, in Stage~1, active-versus-passive Isocortex firing rates drop for \emph{both} regular-spiking (RS) and fast-spiking (FS) units, and the resulting $\log(\mathrm{RS}/\mathrm{FS})$ shift becomes non-significant on wheel-quiescent and within-session controls; we therefore report differential FS suppression without claiming VIP--SST--PV disinhibition.
+Third, in Stage~3, leave-one-target-out causal-orthogonalized residual correlations are small ($+0.0224$), and untrained Step-0 Dale models already satisfy all four biological polarity checks; Stage~3 therefore demonstrates \emph{structural causal prior preservation} under observational training across 44.7\% unobserved pathways rather than de-novo causal graph discovery from passive spikes.
+Fourth, in Stage~4, our MuJoCo mouse (\code{MouseSpinalCPGController}, compiled mass 30.54\,g, 26 actuated / 32 total DOFs) is a hybrid kinematic central-pattern-generator (CPG) plus root-wrench (\code{data.xfrc\_applied}) surrogate rather than a muscle-tendon ground-reaction-force model.
+Fifth, undirected motor-encoding topography ($R^2 \ge 0$, Stage~4B) is inherently sign-blind, and untrained cortical silencing (\code{VISp}, \code{MOs}) does not abolish contralateral choices~\cite{zatkahaas2021sensory} while state-invariant passive decoding slows reaction time without collapsing high-contrast choice---precisely demarcating where hardwired subcortical anatomy ends and task-learned plasticity or motor gating begins.
+
+\paragraph{Contributions.}
+\begin{enumerate}[leftmargin=*,itemsep=1pt,topsep=1.5pt]
+  \item \textbf{Matched-window two-axis \emph{in-vivo} dissociation (Section~\ref{sec:stage1}):} Across 39 Steinmetz sessions (10 mice, 33,958 neurons) and all 11,983 Stringer visual-cortex neurons, all seven strictly animal-level ($N=10$ mice) primary endpoints survive Holm correction ($p_{\mathrm{Holm}}\le 0.0195$). Separating lag-1 synchrony $\rho(1)$ from decay ratio $\rho(2)/\rho(1)$ shows that active engagement suppresses zero-lag synchrony and pre-stimulus noise correlation (10/10 mice all; 8/10 wheel-quiescent) without altering intrinsic decay rate, whereas high pupil arousal elevates slow Murray offset $B$ (9/10 mice) and \emph{increases} spontaneous pre-stimulus noise correlation (9/10 mice).
+  \item \textbf{Exact 213-region non-normal E/I decomposition (Section~\ref{sec:stage2}):} We construct a zero-bleed 213-region Allen connectome (167 glutamatergic, 46 GABAergic) whose $426\times 426$ Dale-compliant Jacobian matches finite-difference linearization of the nonlinear Runge--Kutta simulator to $3.01\times 10^{-12}$, prove both full-state and projection-population subblock normal ceilings (Proposition~\ref{prop:nonnormal}), and separate matched 426-state local balanced E--PV amplification ($W=0$, $1.93\times$) from directed long-range amplification ($2.30\times$--$2.62\times$) and stability-margin widening ($-44.0$ vs.\ $-36.1\,\mathrm{s}^{-1}$).
+  \item \textbf{De-confounded causal prior preservation (Section~\ref{sec:stage3}):} We prove that per-timestep QR projection onto the causal global-mean history strictly nullifies all exponential smoothers (Proposition~\ref{prop:qr_ema}). Across 14 architectures $\times$ 5 mouse-disjoint folds $\times$ 3 seeds (210 runs, strictly nested per-fold inner-CV, uniform learning rate), de-confounding controls (\code{allen\_free\_sign}, \code{dense\_dale}, \code{sign\_shuffled\_allen}) prove that neither Allen sparsity alone nor arbitrary Dale sign balance suffices: only directed Dale-signed Allen connectomes preserve all four optogenetic polarities including joint two-hop basal-ganglia disinhibition across 100\% of seeds.
+  \item \textbf{Zero-shortcut embodied MuJoCo twin and matched-replay surgery (Section~\ref{sec:stage4}):} Enforcing fixed decoder gain, strict peripheral-only inputs, and pure 6-DOF body kinematics reproduces emergent contralateral orienting under unilateral \code{L-SNr} silencing in both continuous rate (70\%, $N=10$, Fisher $p=0.0031$) and 1,520-neuron spiking LIF (60\% vs.\ 30\% intact, $N=20/30$, Fisher $p=0.0451$) twins, zero-shot \emph{in-vivo} motor-map alignment ($r=+0.423$, $p=0.0082$) that outperforms Maslov--Sneppen rewiring (Williams $p=0.0454$), $>98\%$ reafference dominance under matched-trajectory $2\times 2$ surgery ($p=6.52\times 10^{-9}$, Holm Williams $p=0.016$), and upright floor-clearance-verified locomotion across six ethological assays.
+\end{enumerate}
+
+% =========================================================================
+\section{Related Work}
+% =========================================================================
+
+\paragraph{Brain-wide behavioral states, synchrony, and movement coding.}
+Cortical population states transition from low-frequency synchronized fluctuations during quiet immobility to desynchronized regimes during active engagement and locomotion~\cite{harris2011cortical,fu2014cortical,mcginley2015waking}.
+Exponential autocorrelation fits with slow baseline offsets capture cortical timescale hierarchies~\cite{murray2014hierarchy,harris2019hierarchical}, yet uninstructed facial and body movements explain large fractions of single-trial neural variance brain-wide~\cite{steinmetz2019distributed,stringer2019spontaneous,musall2019single}.
+In primary visual cortex, locomotion engages a vasoactive intestinal peptide (VIP) $\dashv$ somatostatin (SST) $\dashv$ pyramidal disinhibitory circuit~\cite{fu2014cortical}, whereas extracellular spike trough-to-peak width primarily separates putative fast-spiking parvalbumin-positive (PV+) interneurons from regular-spiking pyramidal neurons~\cite{bartho2004characterization}.
+Rigorous wheel-quiescent, pre-stimulus, response-conditioned, and separate RS/FS rate controls are therefore essential to avoid misattributing population-level synchrony shifts to specific interneuron motifs.
+
+\paragraph{Non-normal E/I dynamics and connectome-constrained models.}
+Because biological synapses obey Dale's principle~\cite{eccles1954cholinergic} and mesoscale projections are directed~\cite{oh2014mesoscale}, biological Jacobians are strongly non-normal~\cite{trefethen2005spectra}.
+Local balanced amplification and feedforward Schur chains generate rapid transient gain in asymptotically stable networks~\cite{murphy2009balanced,goldman2009memory,hennequin2014optimal}.
+At the macroscale, structural-to-functional connectivity models link tractography to resting correlations~\cite{honey2009predicting,demirtas2019hierarchical}, while detailed V1~\cite{billeh2020systematic} and insect connectome models~\cite{lappalainen2024connectome,shiu2024drosophilalif} show that anatomical wiring sharply constrains functional dynamics.
+Our work unites local balanced E--PV amplification with the complete 213-region mouse connectome while directly contrasting observational forecasting against multi-hop causal identifiability across 14 structured and unconstrained baselines~\cite{maslov2002specificity}.
+
+\paragraph{Embodied neuromechanical digital twins.}
+Embodied simulators built on MuJoCo~\cite{todorov2012mujoco} link neural controllers to articulated rodent and insect bodies, including the virtual rodent~\cite{aldarondo2024virtualrodent}, MIMIC-MJX~\cite{zhang2025mimicmjx}, FlyBody~\cite{vaxenburg2025flybody}, and neural architectural priors~\cite{bhattasali2022ncap}.
+In basal-ganglia motor control, tonic GABAergic inhibition from substantia nigra pars reticulata (\code{SNr}) gates midbrain locomotor and orienting circuits (\code{MRN}, \code{SCm})~\cite{roseberry2016celltype}, while motor corollary discharge interacts with physical sensory reafference~\cite{crapse2008corollary}.
+Built inside Annolid's desktop simulation stack~\cite{yang2024annolid}, our twin evaluates closed-loop whole-brain control under strictly peripheral sensory entry, state-invariant brainstem/M1 decoding, and trajectory-matched causal surgeries.
+
+% =========================================================================
+\section{Methods and Theoretical Guarantees}
+% =========================================================================
+
+All production connectome, linear-systems, rate, spiking LIF, and MuJoCo modules reside in \code{annolid/\allowbreak simulation/\allowbreak mouse\_brain.py}, \code{mouse\_mujoco.py}, and \code{mouse\_mujoco\_tasks.py}, importing zero optional ML or physics dependencies at module load time.
+
+\subsection{Connectome Asset and Empirical Protocols (Stage~1)}
+
+\paragraph{Zero-bleed 213-region and disjoint 38-region connectomes.}
+We compiled \code{allen\_mouse\_connectome\_v1.json} from the Allen Mouse Brain Connectivity Atlas~\cite{oh2014mesoscale}, the Allen cortical--thalamic hierarchy~\cite{harris2019hierarchical}, and CCFv3 coordinates~\cite{wang2020allen}.
+Diagonal injection-site bleed is zeroed, and each region receives a curated predominant neurotransmitter polarity: 167 glutamatergic (GLU) and 46 GABAergic (GABA) areas across \code{whole\_213}, and 38 non-overlapping nuclei (\code{core\_38}: 33 GLU and 5 GABA---namely \code{ACB}, \code{CP}, \code{GPe}, \code{LS}, and \code{SNr}---merging laminar Steinmetz labels \code{SCig} into \code{SCm} and \code{SCsg} into \code{SCs}) matched to Neuropixels coverage.
+Nineteen \code{whole\_213} regions (four within \code{core\_38}: \code{MRN}, \code{PAG}, \code{SCm}, and \code{SCs}) carry explicit \code{mixed\_or\_modulatory} metadata tags mapped to their dominant sign, while Stage~1 empirical summaries span 39 recorded areas (\code{core\_38} plus \code{ZI}, which is excluded from the 38-node connectome model).
+Every downloaded empirical archive file is checked against a pinned SHA-256 digest before loading.
+
+\paragraph{Empirical cohorts, matched windows, and animal-level inference.}
+We analyzed all 39 Neuropixels sessions from Steinmetz et al.~\cite{steinmetz2019distributed} (10 mice, 33,958 neurons, 10\,ms spike-count bins, 10,050 active visual-decision trials, 4,370 passive replay trials).
+Autocorrelation functions (ACFs) were decomposed via Murray et al.~\cite{murray2014hierarchy},
+\begin{equation}
+  R(\Delta t) = A \exp\!\left(-\frac{\Delta t}{\tau_{\mathrm{exp}}}\right) + B,
+  \label{eq:murray_acf}
+\end{equation}
+separating fast decay $\tau_{\mathrm{exp}}$ from slow trial-to-trial baseline offset $B$.
+On strictly wheel-quiescent trials (\code{wheel == 0}), we further separated per-trial-demeaned zero-lag population synchrony (lag-1 autocorrelation $\rho(1)$ and integrated within-trial ACF) from intrinsic decay rate ($\rho(2)/\rho(1)$ and quiet Murray $\tau_{\mathrm{exp}}$), and quantified residual pre-stimulus facial motion and licking.
+To evaluate engagement and arousal on an \emph{identical} uncontaminated spontaneous window without stimulus-evoked or choice-conditioned confounds, we computed inter-area noise functional connectivity (Noise FC) strictly in the 0.5\,s pre-stimulus baseline (\code{:50}), alongside response-conditioned post-stimulus pupil FC and quadratically time-detrended within-session engaged-versus-disengaged splits.
+All seven prespecified primary Stage~1 hypotheses were tested strictly at the animal level ($N=10$ mice, two-sided paired Wilcoxon signed-rank test) with 7-way Holm--Bonferroni familywise control~\cite{holm1979simple}; area-level and pair-level diagnostics (including 223 deduplicated pairs with 10,000-permutation Mantel/QAP tests~\cite{mantel1967detection}) are reported separately as secondary characterizations.
+Extracellular spike waveforms were analyzed across all 27 clean-waveform sessions (8 mice, 7,094 unclipped \code{Isocortex} units out of 24,529 clean whole-brain units; FS $<0.40$\,ms, RS $\ge 0.40$\,ms~\cite{bartho2004characterization}), reporting RS and FS firing rates separately across active/passive, \code{wheel == 0}, and detrended within-session splits.
+Cross-modality verification analyzed all 11,983 two-photon visual-cortex neurons over 7,018 frames (5,000 train, 2,018 test; $N=1$ mouse) from Stringer et al.~\cite{stringer2019spontaneous} without subsampling, using contiguous-bout lags (lags 3, 5, and 10 to avoid OASIS lag-1 ringing~\cite{friedrich2017oasis}) with within-animal neuron-level Wilcoxon tests (not population inference) and strictly train-only truncated SVD.
+
+\subsection{Unified 213-Region Non-Normal E/I Theory (Stage~2)}
+
+One shared dataclass, \code{MouseBrainBiophysicsConfig}, parameterizes both the analytical $2n\times 2n$ linear operator (\code{build\_ei\_jacobian}) and the nonlinear second-order Runge--Kutta (RK2) simulator (\code{\_eval\_rate\_rhs}).
+Each region $i\in\{1,\dots,n\}$ maintains a projection population $r_i$ (glutamatergic indicator $d_{\mathcal{E},i}=1$ if $i\in\mathcal{E}$, GABAergic indicator $d_{\mathcal{G},i}=1$ if $i\in\mathcal{G}$) and a strictly local PV+ inhibitory population $p_i$.
+With row-normalized anatomical matrix $A\ge 0$, excitatory/inhibitory projections $A_{\mathcal{E}} = A\Pi_{\mathcal{E}}$ and $A_{\mathcal{G}} = A\Pi_{\mathcal{G}}$, and behavioral state $(e,a)\in[0,1]^2$ (engagement $e$, arousal $a$), the exact linearized Jacobian in units of $\mathrm{s}^{-1}$ is
+\begin{equation}
+  J(e,a) =
+  \begin{bmatrix}
+    J_{EE} & J_{EI} \\
+    J_{IE} & J_{II}
+  \end{bmatrix},
+  \label{eq:ei_jacobian}
+\end{equation}
+whose four $n\times n$ blocks match \code{build\_ei\_jacobian} term-for-term:
+{\small
+\begin{align}
+  J_{EE} &= \mathrm{diag}\!\bigl(-\lambda + w_{\mathrm{loc}}\mathbf{d}_{\mathcal{E}} - w_{\mathrm{gaba,loc}}\mathbf{d}_{\mathcal{G}}\bigr) \nonumber \\
+         &\quad + g_{\mathrm{long}} A_{\mathcal{E}} - g_{\mathrm{gaba}} A_{\mathcal{G}}, \nonumber \\
+  J_{EI} &= -\mathrm{diag}\!\bigl(k(e)\circ w_{\mathrm{loc}}\mathbf{d}_{\mathcal{E}} + k_{\mathrm{gaba}}\mathbf{d}_{\mathcal{G}}\bigr), \nonumber \\
+  J_{IE} &= \mathrm{diag}\!\bigl(w_{\mathrm{loc}}\mathbf{d}_{\mathcal{E}}\bigr)
+            + \rho_{\mathrm{ff}} g_{\mathrm{long}} A_{\mathcal{E}}
+            - \rho_{\mathrm{GABA}\to I} g_{\mathrm{gaba}} A_{\mathcal{G}}, \nonumber \\
+  J_{II} &= \mathrm{diag}\!\bigl(-\lambda - k(e)\circ w_{\mathrm{loc}}\mathbf{d}_{\mathcal{E}} - k_{\mathrm{gaba}}\mathbf{d}_{\mathcal{G}}\bigr),
+  \label{eq:ei_blocks}
+\end{align}
+}%
+where $\lambda(e,a)$, $w_{\mathrm{loc}}(e,a)$, $g_{\mathrm{long}}(e,a)$, and $g_{\mathrm{gaba}}(e,a)$ are state-dependent rate constants (in $\mathrm{s}^{-1}$), $k_i(e) = k_{EI,\mathrm{base}} - \mathbf{1}_{i\in\mathrm{ctx}} k_{EI,\mathrm{ctx}}(e)$ applies cortical engagement disinhibition while raising membrane leak $\lambda$, pupil arousal lowers $\lambda$ via $-\lambda_{\mathrm{aro}}$, and GABAergic nuclei carry negative local self-coupling ($-w_{\mathrm{gaba,loc}}$) with zero diagonal in $J_{IE}$.
+Programmatic auditing (\code{audit\_ei\_jacobian\_dale\_violations}) inspects every long-range, off-diagonal PV, and diagonal PV entry (including $J_{n+j,n+j}\le 0$) to enforce zero Dale violations.
+
+Steady-state covariances $J C + C J^T + Q = 0$ are solved via Cayley-transformed Smith squared-doubling~\cite{smith1968matrix} under two-component noise $Q(e,a) = I_{2n} + \sigma_g(e,a)^2 u u^T$ with $u = [\mathbf{1}_n^T,\; 0.5\,\mathbf{1}_n^T]^T$ (or $u=\mathbf{1}_n$ for single-population $n\times n$ systems) and under a fixed isotropic ablation $Q = I$.
+We quantify normalized asymmetry $\mathrm{Sym.} = \|J - J^T\|_F / \|J\|_F$, Henrici departure from normality $\mathrm{Henr.} = \sqrt{\max(0, \|J\|_F^2 - \sum_k |\lambda_k|^2)} / \|J\|_F$, continuous integrated autocorrelation time $\tau_{\mathrm{int},i} = [(-J)^{-1}C]_{ii}/C_{ii}$, and Stage-1-matched discrete 10\,ms ACF integral $\tau_{10,i} = 10\,\mathrm{ms}\sum_{k=1}^{25}\rho_i(10k\,\mathrm{ms})$ truncated at the first crossing below $0.02$.
+Matrix exponentials $e^{Jt}$ use trace-shifted [6/6] Pad\'e scaling-and-squaring~\cite{higham2005scaling} with golden-section peak refinement on both full-state $\|e^{Jt}\|_2$ and projection-population subblock $\|[e^{Jt}]_{EE}\|_2$.
+To separate local balanced E--PV amplification from long-range connectome effects cleanly, we evaluate: (i) the single-population $n\times n$ symmetric normal null $J_{\mathrm{sym}} = -\lambda I_n + g_{\mathrm{single}} A_{\mathrm{sym}}$ with $A_{\mathrm{sym}} = D^{-1/2}\tfrac{1}{2}(A+A^T)D^{-1/2}$ built from row-normalized $A$ and $g_{\mathrm{single}} = \min(0.85\lambda, g_{\mathrm{long}})$; (ii) matched 426-state disconnected local E/I ($W=0$); and (iii) matched 426-state symmetric and unsigned E/I connectomes.
+
+\begin{proposition}[Normal-Null Ceiling and Non-Normal Amplification]
+\label{prop:nonnormal}
+Let $J\in\mathbb{R}^{m\times m}$ be Hurwitz-stable ($\alpha(J)=\max_k \operatorname{Re}\lambda_k(J)<0$), with Hermitian part $\mathcal{H}(J)=\tfrac{1}{2}(J+J^T)$ and numerical abscissa $\omega(J)=\lambda_{\max}(\mathcal{H}(J))$.
+\begin{enumerate}[leftmargin=*,itemsep=0.5pt,topsep=1pt]
+  \item If $J$ is normal ($J J^T = J^T J$), then $\|e^{Jt}\|_2 = e^{\alpha(J)t} \le 1$ for all $t\ge 0$, with $\sup_{t\ge 0}\|e^{Jt}\|_2 = 1$ attained uniquely at $t=0$.
+  \item For any $J$, $\left.\frac{d}{dt}\|e^{Jt}\|_2\right|_{t=0^+} = \omega(J)$; hence whenever $\omega(J)>0$, $\sup_{t\ge 0}\|e^{Jt}\|_2 > 1$ despite $\lim_{t\to\infty}\|e^{Jt}\|_2 = 0$.
+  \item For any $2n\times 2n$ block operator with projection-population projector $P_E = [I_n,\; 0]$ ($[e^{Jt}]_{EE} = P_E e^{Jt} P_E^T$), submultiplicativity gives $\|[e^{Jt}]_{EE}\|_2 \le \|e^{Jt}\|_2$ (so any normal $J$ also obeys $\sup_{t\ge 0}\|[e^{Jt}]_{EE}\|_2 = 1$), while $\left.\frac{d}{dt}\|[e^{Jt}]_{EE}\|_2\right|_{t=0^+} = \omega(J_{EE})$.
+\end{enumerate}
+\end{proposition}
+\begin{proof}
+For (1), normality yields unitary diagonalization $J = U\Lambda U^*$, so $\|e^{Jt}\|_2 = \max_k |e^{\lambda_k t}| = e^{\alpha(J)t} < 1$ for all $t>0$ and equals $1$ at $t=0$.
+For (2), any trajectory $x(t)=e^{Jt}x_0$ satisfies $\frac{d}{dt}\|x(t)\|_2^2 = 2x(t)^T\mathcal{H}(J)x(t) \le 2\omega(J)\|x(t)\|_2^2$ by Rayleigh--Ritz; Gr\"onwall's inequality gives $\|e^{Jt}\|_2 \le e^{\omega(J)t}$, so $\limsup_{t\to 0^+} (\|e^{Jt}\|_2 - 1)/t \le \omega(J)$.
+Conversely, for a unit eigenvector $v$ of $\mathcal{H}(J)$ with eigenvalue $\omega(J)$, $\|e^{Jt}\|_2 \ge \|e^{Jt}v\|_2 = \sqrt{1 + 2\omega(J)t + O(t^2)} = 1 + \omega(J)t + O(t^2)$, giving $\liminf_{t\to 0^+} (\|e^{Jt}\|_2 - 1)/t \ge \omega(J)$.
+By the squeeze theorem, $\left.\frac{d}{dt}\|e^{Jt}\|_2\right|_{t=0^+} = \omega(J)$~\cite{trefethen2005spectra}, forcing $\|e^{Jt}\|_2 > 1$ for small $t>0$ whenever $\omega(J)>0$, while Hurwitz stability forces $\|e^{Jt}\|_2 \to 0$ as $t\to\infty$.
+For (3), $\|P_E\|_2 = 1$ gives $\|[e^{Jt}]_{EE}\|_2 \le \|e^{Jt}\|_2$ (hence $\le 1$ when $J$ is normal), and $[e^{Jt}]_{EE} = I_n + t J_{EE} + O(t^2)$ yields initial slope $\omega(J_{EE})$ by the same Rayleigh--Ritz and squeeze argument on $u\in\mathbb{R}^n$.
+\end{proof}
+
+\subsection{Causal Orthogonalization and 5-Fold Cross-Validation (Stage~3)}
+
+Stage~3 evaluates 14 differentiable PyTorch recurrent architectures (\code{CausalDisynPVNet}, a differentiable counterpart to the Stage~2/4 NumPy simulator operating on 100\,ms trial bins with \code{softplus} firing nonlinearity, power-compressed prior weights $(W_{\mathrm{raw}}/p_{10})^{0.45}$, observed-area teacher-forcing gain \code{tf\_gain=0.75}, and 1D pupil-only modulation) across all 10 Steinmetz mice (33 sessions with $\ge 4$ disjoint \code{core\_38} areas) in 5 mouse-disjoint outer folds $\times$ 3 seeds (210 runs, 240 steps, uniform AdamW learning rate $2.8\times 10^{-2}$).
+To eliminate hyperparameter leakage completely, \code{dense\_ei\_tuned} selects L2 regularization over $\{0.05, 0.20, 0.50, 1.50, 5.0\}$ strictly via nested inner-CV inside \emph{each} outer fold (disjoint 2-mouse inner validation split; selected grid values $[1.5, 5.0, 1.5, 5.0, 0.2]$ across folds 0--4).
+Three de-confounding controls factorize anatomical support from synaptic sign: \code{allen\_free\_sign} (exact Allen binary support, unconstrained learnable signs), \code{dense\_dale} (all-to-all off-diagonal support with Dale sign enforcement), and \code{sign\_shuffled\_allen} (intact Allen weights with fold-permuted 33/5 neurotransmitter signs).
+Active parameter counts exclude masked zero entries (e.g., GABAergic columns of $W_{\Delta,I}$ and $w_{IE}$).
+
+\begin{proposition}[Exact Nullification of Causal Global-Mean Smoothers]
+\label{prop:qr_ema}
+Let $Y\in\mathbb{R}^{K\times T}$ be held-out trial activity and $G\in\mathbb{R}^{K\times T}$ the observed-area global-mean history, with $K > T$ (enforced by $K\ge 35 > T=25$).
+At each step $t\in\{1,\dots,T-1\}$, let $H_t = [\mathbf{1}_K,\; G_{:,0},\;\dots,\; G_{:,t-1}] \in \mathbb{R}^{K\times(t+1)}$ have reduced QR factor $Q_t\in\mathbb{R}^{K\times(t+1)}$ with orthonormal columns satisfying $\operatorname{col}(H_t) \subseteq \operatorname{col}(Q_t)$ (with equality under full column rank or rank-revealing QR/SVD), and define $P_t^\perp = I_K - Q_t Q_t^T$.
+Define the pooled \code{OrthoRes} correlation as Pearson's $r$ between the concatenated residual vectors $(P_t^\perp \hat{y}_t)_{t=1}^{T-1}$ and $(P_t^\perp Y_{:,t})_{t=1}^{T-1}$, guarded to $0$ whenever either concatenated vector has standard deviation $< 10^{-7}$.
+Then any causal linear global-mean predictor $\hat{y}_t = c_t\mathbf{1}_K + \sum_{s=0}^{t-1} w_{t,s} G_{:,s}$ (including all exponential moving averages of decay $\alpha\in(0,1)$) yields $P_t^\perp \hat{y}_t = \mathbf{0}_K$ for every $t$ and identically zero \code{OrthoRes}.
+\end{proposition}
+\begin{proof}
+Because $\mathbf{1}_K$ and $G_{:,s}$ ($0\le s\le t-1$) are columns of $H_t$, linearity gives $\hat{y}_t \in \operatorname{col}(H_t) \subseteq \operatorname{col}(Q_t)$, so $P_t^\perp \hat{y}_t = (I_K - Q_t Q_t^T)\hat{y}_t = \mathbf{0}_K$ for all $t=1,\dots,T-1$.
+Since $K > T$, $\operatorname{rank}(Q_t) = t+1 \le T < K$, so $P_t^\perp$ has rank $K-(t+1)\ge 1$ and remains non-trivial on $Y_{:,t}$, while the concatenated prediction vector is identically $\mathbf{0}$ (zero variance), triggering the guard and returning exactly $0$.
+\end{proof}
+
+Optogenetic perturbations silence eight nuclei (\code{VISp}, \code{MOs}, \code{SSp}, \code{CP}, \code{SNr}, \code{SCm}, \code{LGd}, \code{CA1}) averaged across \emph{all} test sessions per outer fold, auditing: (i) programmatic $2n\times 2n$ Dale compliance; (ii) row-normalized cross-seed concordance (\code{RowSeedCaus}) and learned-delta concordance (\code{Lrn$\Delta$}); and (iii) four biological polarity checks, requiring \emph{joint} three-condition mechanistic disinhibition ($\Delta_{\mathrm{CP}\to\mathrm{SNr}} > 0 \;\land\; \Delta_{\mathrm{SNr}\to\mathrm{MRN/TH}} > 0 \;\land\; \Delta_{\mathrm{CP}\to\mathrm{MRN/TH}} < 0$) for the two-hop basal-ganglia pass~\cite{roseberry2016celltype}, plus feedforward \code{VISp} drive to visual cortex ($<0$).
+
+\subsection{Zero-Shortcut Closed-Loop MuJoCo Twin (Stage~4)}
+
+Bilateral \code{core\_38} rate (\code{rate\_ei}) and balanced spiking (\code{spiking\_lif}: 1,520 neurons, 694,992 synapses, 0 Dale violations) dynamics couple to Annolid's articulated MuJoCo~3.5.0 mouse (compiled mass 30.54\,g, 26 actuated hinge DOFs, 32 total DOFs) via \code{MouseSpinalCPGController(seed=seed)}, which applies calibrated root propulsion and attitude stabilization wrenches (\code{data.xfrc\_applied}: forward $[-0.20, 0.24]\,\mathrm{N}$ with pitch-attenuated thrust, lateral $\pm 0.16\,\mathrm{N}$, yaw $\pm 0.0085\,\mathrm{N\cdot m}$, roll $\pm 0.0040\,\mathrm{N\cdot m}$, pitch $\pm 0.010\,\mathrm{N\cdot m}$) and a whisker-triggered wall-avoidance reflex (\code{enable\_wall\_reflex=True}, so reflexive turning modulations enter sensory reafference rather than cortical efference copy).
+
+To eliminate every shortcut identified in auditing, we enforce six strict architectural constraints.
+First, visual 2AFC uses state-invariant fixed decoder gain (\code{fixed\_decoder\_gain=True}, removing external engagement multipliers) after a 0.25\,s quiescence hold ($\max|\mathrm{yaw}|=0.0000$\,rad).
+Second, Stage~4B--C enforce \code{strict\_peripheral\_only=True} (zero direct external drive to \code{PAG}, \code{CA1}, or \code{ACB}, and zero oracle goal-bearing gaze bias), restricting external inputs strictly to seven peripheral nuclei (\code{LGd}, \code{SCs}, \code{TT}, \code{VPM}, \code{VPL}, \code{PO}, \code{MRN}) and evaluating the remaining 31 strictly unstimulated downstream areas (\code{Dn-31}) alongside \code{All-38}.
+Third, primary motor-encoding maps use pure 6-DOF post-step body kinematics ($[v_x, |v_x|, \dot{\psi}, |\dot{\psi}|, \theta, \phi]$, excluding exogenous whisker rangefinders), while 9-DOF sensorimotor maps are logged separately.
+Fourth, \code{efference\_copy\_cut} severs strictly motor-to-sensory projections (\code{MOs}, \code{MOp}, \code{SCm} $\to$ sensory targets, 3.19\% residual multi-hop leakage) without amputating \code{MRN} reafference or \code{CP} $\dashv$ \code{SNr}.
+Fifth, Stage~4C replays identical intact physical trajectories (\code{poses\_history} and \code{inputs\_history}, bit-exact $0.0$ live-vs-replay discrepancy via deep-copied pose snapshots) across all four $2\times 2$ arms.
+Sixth, elevated whisker rays ($+11.5^\circ$ lateral, $+16.3^\circ$ center) and bounded \code{sniff} posture keep empty-floor nose height at 13.31\,mm with 0/150 whisker floor strikes (160.0\,mm clearance across left, center, and right rays), and hard upright-physics assertions verify zero flips across every 8.0\,s Stage~4B rollout ($\max|\mathrm{roll}| = 0.1794$\,rad, $\min z_{\mathrm{nose}} = 11.39$\,mm).
+Dependent rank correlations are compared using the parametric Steiger--Williams approximation~\cite{steiger1980tests}, proportions report Wilson 95\% CIs~\cite{wilson1927probable}, and discrete 2AFC rate shifts use two-sided Fisher exact tests.
+
+% =========================================================================
+\section{Experimental Results}
+% =========================================================================
+
+\subsection{Stage 1: Matched-Window Two-Axis Dissociation in Vivo}
+\label{sec:stage1}
+
+Separating movement confounds, zero-lag population synchrony, slow baseline offsets, and spontaneous pre-stimulus windows reveals a clean opposite-sign double dissociation between active task engagement (Axis~1) and pupil-linked arousal (Axis~2) across all 10 Steinmetz mice (Figure~\ref{fig:stage1} and Table~\ref{tab:stage1_empirical}).
+Every one of the seven prespecified animal-level ($N=10$ mice) primary endpoints survives 7-way Holm--Bonferroni correction ($p_{\mathrm{Holm}} \le 0.0195$).
+
+\paragraph{Axis 1 (Engagement): synchrony and pre-stimulus coupling suppression.}
+Because passive Steinmetz blocks exhibit higher pre-stimulus wheel velocity than active blocks (0.375 vs.\ 0.083), Eq.~\eqref{eq:murray_acf} shows that naive PSTH-subtracted ACF compression ($35.00 \to 24.21$\,ms, $p=6.84\times 10^{-5}$) is dominated by slow offset $B$ dropping ($0.0951 \to 0.0658$, $p=0.0011$) rather than Murray $\tau_{\mathrm{exp}}$ ($52.99$ vs.\ $58.73$\,ms, $p=0.309$), and actually flips sign on strictly wheel-quiescent (\code{wheel == 0}) trials ($17.96 \to 21.40$\,ms, $p=0.0168$).
+Removing per-trial baselines on \code{wheel == 0} trials exposes a robust drop in within-trial population synchrony: lag-1 autocorrelation $\rho(1)$ falls from $0.1903$ to $0.1403$ across 39 areas ($p=2.34\times 10^{-4}$) and in 9 of 10 mice ($0.2229 \to 0.1688$, $p_{\mathrm{Holm}}=0.0195$; integrated within-trial sync $4.922 \to 3.576$\,ms in 31/39 areas and 9/10 mice, $p_{\mathrm{Holm}}=0.0195$; Figure~\ref{fig:stage1}A).
+Critically, this compression reflects \emph{zero-lag synchrony amplitude} rather than faster intrinsic decay: the lag-2-to-lag-1 decay ratio $\rho(2)/\rho(1)$ is unchanged ($0.6502$ vs.\ $0.6431$, $p=0.849$), quiet Murray $\tau_{\mathrm{exp}}$ (median) is unchanged ($37.30$ vs.\ $44.06$\,ms, $p=0.614$), and quiet Murray $B$ is non-significant across mice ($p=0.322$, though rising across 39 pooled areas from $0.0390 \to 0.0562$, $p=0.0075$).
+We also note transparently that even when \code{wheel == 0}, active pre-stimulus blocks retain higher facial motion ($1.8\times$: $0.409$ vs.\ $0.226$) and licking ($26\times$: $2.34\times 10^{-3}$ vs.\ $9.0\times 10^{-5}$).
+On the uncontaminated spontaneous pre-stimulus (\code{:50}) window, inter-area Noise FC falls in \textbf{10 of 10 mice} across all trials ($0.0868 \to 0.0335$, $p_{\mathrm{Holm}}=0.0137$) and in \textbf{8 of 10 mice} on strictly \code{wheel == 0} trials ($0.0443 \to 0.0281$, $p_{\mathrm{Holm}}=0.0195$).
+By contrast, quadratically detrended within-session engaged-versus-disengaged splits are non-significant at the mouse level for both timescale ($6/10$ mice, $p=0.770$) and pre-stimulus or post-stimulus Noise FC ($6/10$ mice, $p=0.432$ and $p=0.232$).
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=0.96\linewidth]{fig2_two_axis_in_vivo.pdf}
+  \caption{\textbf{Confound-controlled two-axis \emph{in-vivo} state dissociation (Stage~1).} \textbf{A.}~Wheel-quiescent (\code{wheel == 0}) within-trial lag-1 synchrony $\rho(1)$ drops from passive to active states in 9 of 10 mice ($p_{\mathrm{Holm}}=0.0195$) while decay ratio $\rho(2)/\rho(1)$ is unchanged ($p=0.849$); spontaneous pre-stimulus Noise FC drops in 10/10 mice (8/10 quiet). \textbf{B.}~Within active sessions, high pupil arousal produces the opposite sign: PSTH-subtracted autocorrelation lengthens in 30/39 areas and 10/10 mice ($p_{\mathrm{Holm}}=0.0137$) via elevated Murray offset $B$ (9/10 mice), while spontaneous pre-stimulus Noise FC \emph{increases} in 9/10 mice ($p_{\mathrm{Holm}}=0.0195$). \textbf{C.}~Isocortex waveform sorting (7,094 unclipped units, 8 mice) shows both FS and RS rates decrease in active blocks, with quiet $\log(\mathrm{RS}/\mathrm{FS})$ attenuating to $p=0.109$. \textbf{D.}~Deduplicated 223-pair Mantel SC--FC coupling and full-cohort Stringer two-photon motor hierarchy (all 11,983 neurons, $N=1$ mouse).}
+  \label{fig:stage1}
+\end{figure}
+
+\paragraph{Axis 2 (Pupil arousal): opposite-sign slow persistence and spontaneous coupling.}
+Within active sessions, high pupil diameter lengthens PSTH-subtracted autocorrelation in 30 of 39 areas ($20.76 \to 25.49$\,ms) and \textbf{10 of 10 mice} ($17.53 \to 22.54$\,ms, $p_{\mathrm{Holm}}=0.0137$; Figure~\ref{fig:stage1}B).
+This lengthening is driven by elevated slow Murray offset $B$ in 9 of 10 mice ($0.0366 \to 0.0561$ mouse mean; $0.0520 \to 0.0674$ across areas, $p_{\mathrm{Holm}}=0.0195$) rather than faster exponential decay (area Murray $\tau_{\mathrm{exp}}$: $63.84 \to 62.65$\,ms, $p=0.0750$), persists in low-face-motion quiet trials ($14.98 \to 18.51$\,ms, $p=0.0078$), and leaves fast within-trial synchrony invariant ($3.914$ vs.\ $3.898$\,ms, $p=0.777$).
+Crucially, on the exact matched spontaneous pre-stimulus (\code{:50}) window, high pupil \emph{increases} inter-area Noise FC in \textbf{9 of 10 mice} ($0.0300 \to 0.0386$, $p_{\mathrm{Holm}}=0.0195$)---the exact opposite sign of active engagement's 10/10-mouse drop (further restricting active trials to strictly \code{wheel == 0} reduces the qualifying sample to $N=7$ mice and yields a null shift, $0.0300 \to 0.0313$, $p=0.8125$).
+Although unconditioned post-stimulus pupil FC drops ($0.0775 \to 0.0700$, $p=0.0098$), conditioning on trial choice eliminates that drop completely ($5/10$ mice, $p=0.770$), showing that the apparent post-stimulus drop reflected behavioral-response mixture rather than spontaneous decorrelation.
+
+\paragraph{Isocortex RS/FS rates, Mantel SC--FC, and full-cohort Stringer 2P.}
+Across 52 neocortical area-sessions (8 mice, 7,094 unclipped \code{Isocortex} units; Figure~\ref{fig:stage1}C), active blocks lower \emph{both} putative FS firing rates ($4.064 \to 2.311$\,Hz, 7/8 mice, $p=0.0234$) and RS rates ($1.543 \to 1.293$\,Hz, 6/8 mice, $p=0.148$).
+Because FS decreases proportionally more than RS, $\log(\mathrm{RS}/\mathrm{FS})$ is positive in 8/8 mice across all trials ($+0.460$ pre-stimulus, $+0.285$ evoked, $p=0.0078$), but attenuates to non-significance on \code{wheel == 0} trials ($+0.301$, 7/8 mice, $p=0.109$) and vanishes on detrended within-session engagement ($-0.0105$, $p=0.945$) and pupil ($-0.0226$, $p=0.641$) splits.
+Across 223 unique area pairs (Figure~\ref{fig:stage1}D), active Noise FC tracks the Allen Ornstein--Uhlenbeck (OU) resolvent strongly ($g=0.50$: $r=+0.482$, Mantel $p=1.0\times 10^{-4}$; $g=0.85$: $r=+0.463$, $p=2.0\times 10^{-4}$) versus Euclidean distance ($r=+0.091$, $p=0.300$), while active-minus-passive $\Delta\mathrm{FC}$ is non-significant under Mantel permutation ($r=+0.116$, $p=0.308$).
+Across all 11,983 Stringer visual-cortex neurons ($N=1$ mouse, zero subsampling), contiguous-bout running compresses lags 3, 5, and 10 ($p\le 5.83\times 10^{-122}$), and train-only SVD recovers the leak-free motor variance hierarchy on both PC1 (pupil $0.156$, running $0.273$, 30D face $0.822$) and variance-weighted top-20 components ($0.018$, $0.102$, $0.277$).
+
+\begin{table}[tbp]
+  \centering
+  \caption{\textbf{Stage~1 confound-controlled \emph{in-vivo} endpoints across 39 Steinmetz Neuropixels sessions (10 mice, 33,958 neurons).} Top block: all 7 strictly animal-level ($N=10$ mice) prespecified primary endpoints controlled via 7-way Holm--Bonferroni ($p_{\mathrm{Holm}}\le 0.0195$). Bottom block: secondary confound diagnostics, waveform rates ($N=8$ mice), and pair/area checks reported transparently without mixing inferential units.}
+  \label{tab:stage1_empirical}
+  \scriptsize
+  \setlength{\tabcolsep}{1.1pt}
+  \begin{tabular}{@{}llllrr@{}}
+    \toprule
+    \textbf{Empirical Endpoint (Top: $N=10$ Primary)} & \textbf{Unit} & \textbf{Condition A $\to$ B} & \textbf{Direction \& Consistency} & \textbf{Raw $p$} & \textbf{$p_{\mathrm{Holm}}$} \\
+    \midrule
+    Pre-stim (\code{:50}) Noise FC (Pas $\to$ Act, all) & 10 mice & 0.0868 $\to$ 0.0335 & Lower in Active: \textbf{10/10 mice} & 0.0020 & \textbf{0.0137} \\
+    Pre-stim (\code{:50}) Noise FC (Pas $\to$ Act, \code{wheel=0}) & 10 mice & 0.0443 $\to$ 0.0281 & Lower when quiet: \textbf{8/10 mice} & 0.0098 & \textbf{0.0195} \\
+    Quiet (\code{wheel=0}) within-trial sync (Pas $\to$ Act) & 10 mice & 5.704 $\to$ 4.124\,ms & Lower sync: \textbf{9/10 mice} (31/39a) & 0.0039 & \textbf{0.0195} \\
+    Quiet (\code{wheel=0}) lag-1 sync $\rho(1)$ (Pas $\to$ Act) & 10 mice & 0.2229 $\to$ 0.1688 & Lower $\rho(1)$: \textbf{9/10 mice} & 0.0137 & \textbf{0.0195} \\
+    Pupil PSTH-sub.\ $\tau$ (Lo $\to$ Hi, within-Active) & 10 mice & 17.53 $\to$ 22.54\,ms & Longer: \textbf{10/10 mice} (30/39a) & 0.0020 & \textbf{0.0137} \\
+    Pupil Murray slow offset $B$ (Lo $\to$ Hi) & 10 mice & 0.0366 $\to$ 0.0561 & Higher slow $B$: \textbf{9/10 mice} & 0.0039 & \textbf{0.0195} \\
+    Pre-stim (\code{:50}) Noise FC (Pupil Lo $\to$ Hi) & 10 mice & 0.0300 $\to$ 0.0386 & \textbf{Higher} (opposite): \textbf{9/10 mice} & 0.0039 & \textbf{0.0195} \\
+    \midrule
+    Quiet decay ratio $\rho(2)/\rho(1)$ / Murray $\tau_{\mathrm{exp}}$ (med.) & 28 / 39a & 0.650 $\to$ 0.643 / 37.3 $\to$ 44.1 & Intrinsic decay invariant (n.s.) & 0.8489 / 0.6143 & --- \\
+    Detrended Dis $\to$ Eng ($\tau$ / pre-stim FC) & 10 mice & 20.41 $\to$ 20.07 / 0.033 $\to$ 0.032 & Null within-session (6/10m each) & 0.7695 / 0.4316 & --- \\
+    Response-conditioned post-stim Pupil FC & 10 mice & 0.0651 $\to$ 0.0616 & Null once choice-conditioned (5/10m) & 0.7695 & --- \\
+    Isocortex FS / RS firing rate (Pas $\to$ Act) & 8 mice & FS 4.06 $\to$ 2.31; RS 1.54 $\to$ 1.29 & Both drop; quiet ratio $p=0.109$ & 0.0234 / 0.1484 & --- \\
+    Unique-pair Active OU SC--FC ($g=0.50$ / Dist) & 223 pairs & $r=+0.482$ vs.\ $+0.091$ & 10,000-perm Mantel ($p=10^{-4}$ / 0.30) & 0.0001 / 0.2998 & --- \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Stage 2: Exact 213-Region Non-Normal Theory and Local vs.\ Long-Range Decomposition}
+\label{sec:stage2}
+
+Central finite-difference linearization of the unilateral, zero-delay (instantaneous) vector field of the nonlinear RK2 simulator (\code{\_eval\_rate\_rhs}) around its tonic fixed point agrees with Eq.~\eqref{eq:ei_jacobian}--\eqref{eq:ei_blocks} to relative Frobenius error $3.01\times 10^{-12}$ on \code{core\_38} with zero Dale violations (whereas full stochastic RK2 rollouts additionally incorporate CCFv3 conduction delays and $[0, 5]$ firing-rate clipping).
+Evaluating matched 426-state comparators alongside the 213-state symmetric normal null cleanly decomposes local balanced E--PV amplification from long-range directed Dale connectivity (Figure~\ref{fig:stage2} and Table~\ref{tab:stage2_theory}).
+
+Consistent with Proposition~\ref{prop:nonnormal}, the 213-state degree-normalized symmetric normal null exhibits exact zero symmetry error, zero Henrici non-normality, and a strict transient gain ceiling of $1.000\times$ at $t=0.00$\,ms (Dale compliance is N/A on single-population unsigned operators).
+Switching to the matched 426-state disconnected local E/I comparator ($W=0$) generates 60--73\% of the excess projection-population transient gain (60.3\% passive, 71.5\% active, 72.5\% high-pupil; 64--74\% of excess full-state $\|e^{Jt}\|_2$) purely via local balanced E--PV amplification ($1.611\times \to 1.930\times \to 2.173\times$; full-state $\|e^{Jt}\|_2$: $2.422\times \to 3.072\times \to 3.564\times$) with identically zero anatomical SC--FC coupling ($0.000$).
+Adding the directed Dale-signed Allen connectome ($W\neq 0$) contributes an additional $+0.37\times$ to $+0.45\times$ of long-range projection-population transient gain ($2.013\times$ at $31.75$\,ms $\to$ $2.301\times$ at $12.67$\,ms $\to$ $2.618\times$ at $14.12$\,ms; full-state $3.227\times \to 3.812\times \to 4.454\times$; Figure~\ref{fig:stage2}A), reproduces both directions of the two-axis timescale plane ($60.44 \to 23.49 \to 26.16$\,ms; Figure~\ref{fig:stage2}B), and widens the Hurwitz stability margin ($\alpha(J) = -44.01\,\mathrm{s}^{-1}$) relative to matched 426-state symmetric ($-36.21\,\mathrm{s}^{-1}$) and unsigned ($-36.07\,\mathrm{s}^{-1}$) E/I connectomes because long-range GABAergic pathways dampen runaway positive feedback.
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=0.96\linewidth]{fig3_nonnormal_213_theory.pdf}
+  \caption{\textbf{Exact 213-region non-normal Dale-signed E/I decomposition and noise-covariance ablation (Stage~2).} \textbf{A.}~Smooth 2\,ms-step [6/6] Pad\'e matrix-exponential gain curves on the complete 213-region Allen connectome (167 GLU / 46 GABA, 0 violations), comparing the 213-state normal null ($1.00\times$), the matched 426-state disconnected local E/I comparator ($W=0$, $1.93\times$), and full directed Dale-signed Allen states ($2.01\times$--$2.62\times$). \textbf{B.}~Two-axis state plane clipped to $[0,1]^2$ over all 213 regions showing integrated timescale shading ($\tau_{\mathrm{int}}$) and peak transient gain contours ($2.00\times$--$3.00\times$). \textbf{C1--C3.}~Native-unit comparison of two-component covariance $Q(e,a)$ (solid) versus fixed $Q=I$ (hatched), separating intrinsic Jacobian control of $\tau$ from common-mode suppression ($\sigma_g$) of global FC and SC--FC coupling.}
+  \label{fig:stage2}
+\end{figure}
+
+Comparing two-component noise $Q(e,a)$ against fixed $Q=I$ (Figure~\ref{fig:stage2}C and Table~\ref{tab:stage2_theory}) confirms that non-normal transient gain ($2.013\times \to 2.301\times \to 2.618\times$) and two-axis timescale shifts ($59.32 \to 23.43 \to 26.16$\,ms) are intrinsic to $J(e,a)$, whereas suppressing global FC ($0.0716 \to 0.0145 \to 0.0085$) and unmasking active SC--FC coupling ($+0.292 \to +0.532 \to +0.665$) specifically require dampening shared common-mode drive $\sigma_g(e,a)$ ($0.380 \to 0.128 \to 0.032$).
+Stochastic nonlinear RK2 Monte Carlo simulations on \code{core\_38} (20\,s trajectories) match the passive-to-active transitions and high-pupil timescale lengthening ($\tau_{10\mathrm{ms}}$: $59.26 \to 22.28 \to 25.35$\,ms; mean FC: $0.1043 \to 0.0447 \to 0.0445$, plateauing alongside SC--FC $r$: $+0.1496 \to +0.2233 \to +0.2221$; 0 Dale violations).
+
+\begin{table}[tbp]
+  \centering
+  \caption{\textbf{Stage~2 analytical 213-region spectral, stability-margin, and Lyapunov metrics (167 GLU / 46 GABA).} Matched 426-state comparators separate local balanced E--PV amplification ($W=0$) from directed long-range Dale stabilization ($\alpha(J) = -44.01$ vs.\ $-36.21$/$-36.07\,\mathrm{s}^{-1}$); Dale compliance is N/A on single-population 213-state unsigned normal nulls, 0 violations across all Dale-signed 426-state rows (167 GLU / 46 GABA), and 8,418 (\code{Symmetric Local E/I}) and 4,552 (\code{Unsigned Local E/I}) biological Dale violations when audited against reference Allen neurotransmitter signs (213 GLU / 0 GABA).}
+  \label{tab:stage2_theory}
+  \scriptsize
+  \setlength{\tabcolsep}{1.8pt}
+  \begin{tabular}{@{}lcrrrrrrrrr@{}}
+    \toprule
+    \textbf{213-Region Model \& State ($m$ States)} & \textbf{Noise $Q$} & \textbf{Sym.} & \textbf{Henr.} & \textbf{$\alpha(J)$ ($\mathrm{s}^{-1}$)} & \textbf{Peak EE} & \textbf{$t_{\mathrm{pk}}$ (ms)} & \textbf{$\tau_{\mathrm{int}}$ (ms)} & \textbf{$\tau_{10}$ (ms)} & \textbf{Glob.\ FC} & \textbf{SC--FC $r$} \\
+    \midrule
+    Normal / Symmetric Null (Passive, 213, N/A) & $Q(e,a)$ & 0.000 & 0.000 & $-7.13$ & $1.000\times$ & 0.00 & 75.25 & 63.29 & 0.3021 & $+0.406$ \\
+    Normal / Symmetric Null (Active, 213, N/A) & $Q(e,a)$ & 0.000 & 0.000 & $-21.28$ & $1.000\times$ & 0.00 & 20.01 & 14.84 & 0.0458 & $+0.755$ \\
+    Local E/I Disconnected ($W=0$, Passive, 426) & $Q(e,a)$ & 1.365 & 0.965 & $-21.63$ & $1.611\times$ & 22.12 & 58.44 & 52.73 & 0.0395 & $+0.000$ \\
+    Local E/I Disconnected ($W=0$, Active, 426) & $Q(e,a)$ & 1.382 & 0.977 & $-54.38$ & $1.930\times$ & 9.89 & 23.17 & 18.05 & 0.0047 & $+0.000$ \\
+    Local E/I Disconnected ($W=0$, Hi-Pupil, 426) & $Q(e,a)$ & 1.389 & 0.982 & $-47.38$ & $2.173\times$ & 11.16 & 25.80 & 20.62 & 0.0003 & $+0.000$ \\
+    Symmetric Local E/I (Active, 426) & $Q(e,a)$ & 1.387 & 0.981 & $-36.21$ & $2.334\times$ & 13.02 & 26.53 & 21.21 & 0.0114 & $\mathbf{+0.883}$ \\
+    Unsigned Local E/I (Active, 426) & $Q(e,a)$ & 1.387 & 0.981 & $-36.07$ & $2.387\times$ & 13.43 & 26.51 & 21.20 & 0.0121 & $+0.877$ \\
+    \textbf{Dale-EI Allen (Passive, 426)} & $Q(e,a)$ & 1.365 & 0.965 & $-16.05$ & $2.013\times$ & 31.75 & 60.44 & 54.56 & 0.0716 & $+0.292$ \\
+    \textbf{Dale-EI Allen (Active Engaged, 426)} & $Q(e,a)$ & 1.382 & 0.977 & $\mathbf{-44.01}$ & $2.301\times$ & 12.67 & 23.49 & 18.35 & 0.0145 & $+0.532$ \\
+    \textbf{Dale-EI Allen (Active + Hi-Pupil, 426)} & $Q(e,a)$ & 1.389 & 0.982 & $-40.21$ & $\mathbf{2.618\times}$ & 14.12 & 26.16 & 20.93 & 0.0085 & $+0.665$ \\
+    Dale-EI Allen (Passive, Fixed $Q$, 426) & $Q=I$ & 1.365 & 0.965 & $-16.05$ & $2.013\times$ & 31.75 & 59.32 & 53.56 & 0.0071 & $+0.730$ \\
+    Dale-EI Allen (Active, Fixed $Q$, 426) & $Q=I$ & 1.382 & 0.977 & $-44.01$ & $2.301\times$ & 12.67 & 23.43 & 18.28 & 0.0070 & $+0.705$ \\
+    Dale-EI Allen (Act+Pupil, Fixed $Q$, 426) & $Q=I$ & 1.389 & 0.982 & $-40.21$ & $\mathbf{2.618\times}$ & 14.12 & 26.16 & 20.93 & 0.0080 & $+0.675$ \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Stage 3: De-Confounded Causal Prior Preservation Across 14 Models}
+\label{sec:stage3}
+
+Auditing the 33 Steinmetz sessions explains structurally why passive forecasting cannot identify multi-hop causal graphs: \textbf{44.67\%} of all directed \code{core\_38} pairs ($628/1{,}406$ ordered; $314/703$ unordered) are \emph{never co-recorded} in any session, including $0/33$ sessions for (\code{SNr}, \code{MRN}), (\code{CP}, \code{MRN}), (\code{VISp}, \code{VISpm}), and $0/33$ sessions containing \code{MOp}.
+Consistent with Proposition~\ref{prop:qr_ema}, causal full-history QR orthogonalization yields exact $0.0000$ \code{OrthoRes} for trivial exponential smoothers (\code{ema\_alpha\_70}, \code{ema\_alpha\_30}).
+Across all 14 architectures, training reliably reduces loss and transforms open-loop PSTH forecasting from negative initialization to strong held-out accuracy (e.g., \code{dale\_disyn\_pv\_allen}: loss $0.910 \to 0.483$, Full PSTH $-0.280 \to +0.391$; \code{dense\_ei\_tuned}: loss $2.826 \to 1.152$, Full PSTH $-0.241 \to +0.249$).
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=0.96\linewidth]{fig4_causal_identifiability.pdf}
+  \caption{\textbf{Observational equivalence versus multi-hop causal prior preservation across 14 models and 10 Steinmetz mice (Stage~3).} Five-fold mouse-disjoint CV over 33 sessions (210 runs, strictly nested per-fold inner-CV, uniform learning rate $2.8\times 10^{-2}$). \textbf{A.}~Broken x-axis separating free-sign/dense models (\code{RowSeedCaus} $0.041$--$0.094$) from sign-constrained/prior-anchored architectures ($0.824$--$0.991$) versus causal-orthogonalized \code{OrthoRes} ($\pm$SEM across 10 mice; \code{static\_disyn\_pv\_allen} at $0.981, +0.0223$ overlaps \code{dale\_disyn\_pv\_allen} and is listed in Table~\ref{tab:stage3_pareto}). \textbf{B.}~Self-masked optogenetic perturbation matrix ($\Delta$ rate) for \code{dale\_disyn\_pv\_allen} averaged across all test sessions per fold. \textbf{C.}~Four-test biological optogenetic polarity audit across 10 of 14 representative models ($\Delta$ rate $\pm$ SD across $N=15$ fold-seeds) with zoomed 2-hop inset ($\mathrm{CP}\dashv\mathrm{SNr}\dashv\mathrm{MRN/TH}<0$): only directed Dale-signed Allen connectomes pass 4/4 (100\% of seeds).}
+  \label{fig:stage3}
+\end{figure}
+
+Under strict causal orthogonalization, \code{dale\_disyn\_pv\_allen} achieves 0 Dale violations, $+0.391\pm 0.117$ Full PSTH, and $+0.0224\pm 0.0245$ \code{OrthoRes} (Figure~\ref{fig:stage3} and Table~\ref{tab:stage3_pareto}).
+It significantly outperforms \code{dense\_dale} on \code{OrthoRes} in \textbf{10 of 10 mice} ($\Delta=+0.0328$, $p_{\mathrm{raw}}=0.0020$, 13-way $p_{\mathrm{Holm}}=0.0254$), and trends ahead of \code{allen\_free\_sign} ($9/10$ mice, $p_{\mathrm{raw}}=0.0137$, $p_{\mathrm{Holm}}=0.150$), \code{dense\_ei\_lowreg} ($9/10$, $p_{\mathrm{raw}}=0.0098$, $p_{\mathrm{Holm}}=0.117$), and strictly nested \code{dense\_ei\_tuned} ($8/10$, $p_{\mathrm{raw}}=0.0371$, $p_{\mathrm{Holm}}=0.371$).
+We note three informative observational nuances honestly: \code{dale\_no\_ffpv\_allen} attains the highest Full PSTH ($+0.448\pm 0.140$) because omitting uncalibrated initial feedforward PV inhibition yields a stronger Step-0 PSTH ($+0.461$); \code{static\_disyn\_pv\_allen} matches \code{dale\_disyn\_pv\_allen} closely ($+0.0223$ \code{OrthoRes}, 4/4 on 100\% of seeds), confirming that static-weight Allen priors share prior-anchored causality without pupil-gated dynamics; and \code{OrthoRes} edges slightly down from Step-0 ($+0.0240 \to +0.0224$) because the multi-task loss weights PSTH ($2.5\times$) above residual imputation ($0.75\times$), while free-sign models converge to higher training loss ($0.849$--$1.484$ vs.\ $0.483$) due to unconstrained sign-flip optimization instability rather than under-parameterization.
+
+Most importantly, the three de-confounding controls isolate the exact causal roles of support, sign, and directionality (Figure~\ref{fig:stage3}A,C and Table~\ref{tab:stage3_pareto}):
+\begin{itemize}[leftmargin=*,itemsep=1pt,topsep=1.5pt]
+  \item \textbf{Anatomical sparsity without Dale sign fails (\code{allen\_free\_sign}):} Given exact Allen support but free learnable signs, \code{allen\_free\_sign} incurs 920 Dale violations, collapses in cross-seed causal concordance ($0.094\pm 0.061$; learned-delta concordance $0.096$), and scores 1/4 ($6.7\%$ 4-of-4 seed pass).
+  \item \textbf{Dale sign without Allen topology fails two-hop routing (\code{dense\_dale}):} Adding Dale constraints to a dense graph raises concordance 20$\times$ over \code{dense\_ei\_tuned} ($0.041 \to 0.824$) and restores 3/4 one-hop polarities (0 violations), yet yields negative \code{OrthoRes} ($-0.0105$) and inverts the two-hop basal-ganglia chain ($+0.0387$, 0\% joint pass).
+  \item \textbf{Correct sign assignment, not merely 33/5 balance, is required (\code{sign\_shuffled\_allen}):} Randomly permuting the 5 GABAergic labels (\code{ACB}, \code{CP}, \code{GPe}, \code{LS}, \code{SNr}) on intact Allen weights matches observational \code{OrthoRes} ($+0.0235$, $p_{\mathrm{Holm}}=1.00$), yet collapses to 1/4 (0\% pass) with inverted \code{SNr} ($-0.0389$) and \code{CP} ($-0.0709$) polarities.
+  \item \textbf{Observational equivalence persists for unsigned and symmetrized nulls:} \code{unsigned\_disyn\_pv} ($+0.0227$), \code{symmetric\_dale\_disyn\_pv} ($+0.0256$, which also inflates edge density from 781 directed to 1,080 symmetric nonzeros), and \code{symmetric\_unsigned\_pv} ($+0.0315$) match or edge \code{dale\_disyn\_pv\_allen} on \code{OrthoRes}, yet fail joint four-test causality on 100\% of seeds (0\% pass), whereas all four directed Dale-signed Allen variants pass 4/4 on 100\% of trained and Step-0 seeds (\code{RowSeedCaus} $0.981$--$0.991$, \code{Lrn$\Delta$} $0.948$--$0.981$).
+\end{itemize}
+Because high \code{RowSeedCaus} reflects prior-anchored stability around Step-0 ($0.964 \to 0.981$), Stage~3 establishes that enforcing directed Dale signs before fitting protects multi-hop causal fidelity during observational training across sparse, partially observed neural recordings.
+
+\begin{table}[tbp]
+  \centering
+  \caption{\textbf{Stage~3 five-fold mouse-disjoint cross-validation across all 14 architectures and 10 Steinmetz mice (33 sessions, 210 runs, uniform LR $2.8\times 10^{-2}$).} \textbf{Par.} counts active unmasked parameters; \textbf{Viol.} reports $2n\times 2n$ Dale violations; \textbf{Sym.} reports post-training magnitude symmetry error; \textbf{Full PSTH} and \textbf{OrthoRes} report mean $\pm$ SD across $N=10$ held-out mice; \textbf{Lrn$\Delta$} reports learned-delta concordance; \textbf{Bio} requires joint 3-condition 2-hop disinhibition (trained / Step-0 4-of-4 seed pass \%); \code{Dense E/I Tuned} selects per-fold inner-CV regs $[1.5, 5.0, 1.5, 5.0, 0.2]$.}
+  \label{tab:stage3_pareto}
+  \scriptsize
+  \setlength{\tabcolsep}{1.2pt}
+  \begin{tabular}{@{}lrrrrrrrrrrrr@{}}
+    \toprule
+    \textbf{Model Architecture} & \textbf{Par.} & \textbf{Viol.} & \textbf{Sym.} & \textbf{Full PSTH} & \textbf{OrthoRes ($\pm$SD)} & \textbf{SeedCaus} & \textbf{Lrn$\Delta$} & \textbf{SNr} & \textbf{CP} & \textbf{2-Hop} & \textbf{VISp} & \textbf{Bio (Tr/S0)} \\
+    \midrule
+    \emph{Global EMAs ($\alpha=0.70,0.30$)} & 1 & --- & --- & --- & 0.0000 & --- & --- & --- & --- & --- & --- & --- \\
+    \textbf{Dale Disyn-PV (Ours)} & 1,788 & \textbf{0} & 0.935 & $+0.391\pm 0.117$ & $+0.0224\pm 0.0245$ & $0.981$ & $0.979$ & $+0.0377$ & $+0.0825$ & $-0.0023$ & $-0.0754$ & \textbf{4/4 (100/100)} \\
+    Dale Unif-PV Allen & 1,104 & \textbf{0} & 0.942 & $+0.387\pm 0.116$ & $+0.0233\pm 0.0250$ & $0.989$ & $0.981$ & $+0.0379$ & $+0.0831$ & $-0.0023$ & $-0.0705$ & \textbf{4/4 (100/100)} \\
+    Dale No-PV Allen & 1,066 & \textbf{0} & 0.934 & $\mathbf{+0.448}\pm 0.140$ & $+0.0210\pm 0.0263$ & $\mathbf{0.991}$ & $0.948$ & $+0.0377$ & $+0.0809$ & $-0.0022$ & $-0.1086$ & \textbf{4/4 (100/100)} \\
+    Static Disyn-PV Allen & 1,712 & \textbf{0} & 0.935 & $+0.381\pm 0.116$ & $+0.0223\pm 0.0245$ & $0.981$ & $0.979$ & $+0.0375$ & $+0.0826$ & $-0.0023$ & $-0.0741$ & \textbf{4/4 (100/100)} \\
+    Unsigned Disyn-PV & 1,847 & 123 & 0.928 & $+0.366\pm 0.110$ & $+0.0227\pm 0.0235$ & $0.977$ & $0.971$ & $-0.0332$ & $-0.0609$ & $-0.0037$ & $-0.0746$ & 1/4 (0/0) \\
+    Sign-Shuffled Allen & 1,730 & 235 & 0.935 & $+0.368\pm 0.110$ & $+0.0235\pm 0.0299$ & $0.980$ & $0.980$ & $-0.0389$ & $-0.0709$ & $-0.0049$ & $-0.0081$ & 1/4 (0/0) \\
+    Allen Free-Sign & 1,846 & 920 & 1.090 & $+0.252\pm 0.087$ & $+0.0027\pm 0.0121$ & $0.094$ & $0.096$ & $-0.0269$ & $-0.0491$ & $+0.0017$ & $-0.0615$ & 1/4 (6.7/13.3) \\
+    Symm.\ Dale Disyn-PV & 1,359 & \textbf{0} & 0.000 & $+0.358\pm 0.138$ & $+0.0256\pm 0.0262$ & $0.987$ & $0.982$ & $+0.0550$ & $+0.0690$ & $+0.0479$ & $-0.0801$ & 3/4 (0/0) \\
+    Symm.\ Unsigned PV & 1,365 & 253 & 0.000 & $+0.302\pm 0.128$ & $\mathbf{+0.0315}\pm 0.0210$ & $0.984$ & $0.965$ & $-0.0345$ & $-0.0439$ & $-0.0280$ & $-0.0722$ & 1/4 (0/0) \\
+    Distance Dale PV & 1,769 & \textbf{0} & 0.382 & $+0.300\pm 0.117$ & $+0.0043\pm 0.0214$ & $0.985$ & $0.983$ & $+0.0417$ & $+0.0366$ & $+0.0153$ & $-0.0640$ & 3/4 (0/0) \\
+    Rewired Dale Maslov & 1,788 & \textbf{0} & 1.185 & $+0.346\pm 0.144$ & $+0.0132\pm 0.0277$ & $0.981$ & $0.977$ & $+0.0270$ & $+0.0048$ & $+0.0046$ & $-0.0623$ & 3/4 (0/0) \\
+    Dense Dale & 2,912 & \textbf{0} & 0.291 & $+0.349\pm 0.126$ & $-0.0105\pm 0.0241$ & $0.824$ & $0.882$ & $+0.0372$ & $+0.0504$ & $+0.0387$ & $-0.0487$ & 3/4 (0/0) \\
+    Dense E/I Tuned (CV) & 3,096 & 1,711 & 0.868 & $+0.249\pm 0.048$ & $+0.0018\pm 0.0132$ & $0.041$ & $0.040$ & $-0.0761$ & $-0.0253$ & $-0.0503$ & $-0.0275$ & 1/4 (6.7/13.3) \\
+    Dense E/I LowReg & 3,096 & 1,648 & 0.851 & $+0.221\pm 0.054$ & $-0.0029\pm 0.0110$ & $0.054$ & $0.036$ & $-0.0574$ & $-0.0123$ & $-0.0393$ & $-0.0565$ & 1/4 (0/13.3) \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Stage 4: Zero-Shortcut Embodied MuJoCo Twin and Matched-Replay Surgery}
+\label{sec:stage4}
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=0.96\linewidth]{fig5_embodied_mujoco.pdf}
+  \caption{\textbf{Zero-shortcut closed-loop embodied MuJoCo digital twin benchmarks (Stage~4).} \textbf{A.}~Fixed-gain visual 2AFC psychometrics with Wilson 95\% CIs under strictly peripheral vision (\code{LGd}, \code{SCs}) and brainstem/M1 decoding (\code{SCm}, \code{MOp}, \code{MRN}), including discrete markers for spiking LIF intact ($N=30$) and spiking LIF \code{L-SNr} silencing ($N=20$, 60.0\% rightward vs.\ 30.0\% intact, Fisher $p=0.0451$; 100\% rightward among responding trials). \textbf{B.}~Zero-shot pure 6-DOF body-kinematic alignment to Steinmetz recordings distinguishing 7 driven peripheral nuclei (orange squares) from 31 strictly unstimulated downstream areas (\code{Dn-31}, blue circles). \textbf{C1--C2.}~Pure-kinematic \code{All-38} alignment across dynamic connectome nulls plus static 1-hop proxy (C1) and matched-trajectory replay $2\times 2$ surgery showing \code{Dn-31} mean $R^2$ versus independent-noise floor (dashed; C2, $^{***}p\le 6.52\times 10^{-9}$). \textbf{D.}~Matched 3.0\,s speeds ($\pm$SD, $N=3$/assay; Dead $N=1$) across Open Field (OFT), Novel Object Recognition (NOR), Foraging (For), Elevated Plus Maze (EPM), T-Maze (T-Mz), Social Dyad (Soc), Spiking LIF, and Dead-Brain control.}
+  \label{fig:stage4}
+\end{figure}
+
+\paragraph{Stage 4A: Fixed-gain 2AFC, Rate and Spiking LIF \code{L-SNr} disinhibition, and honest boundaries.}
+With state-invariant fixed decoder gain and pre-stimulus quiescence ($\max|\mathrm{yaw@onset}| = 0.0000$\,rad), intact active rate control achieves symmetric high-contrast discrimination ($-1.0$: 0\% R / 100\% L, $0.348$\,s; $+1.0$: 100\% R, $0.386$\,s) and 100\% NoGo at zero contrast (Table~\ref{tab:stage4_2afc} and Figure~\ref{fig:stage4}A).
+Removing the external engagement multiplier reveals an informative negative boundary: intrinsic passive state alone does \emph{not} abolish high-contrast choice ($100\%$ at $\pm 1.0$) and modestly slows RT ($0.386 \to 0.388$\,s at $+1.0$; $0.542 \to 0.588$\,s at $+0.50$), demonstrating that \emph{in-vivo} passive disengagement requires active striatal/brainstem motor gating beyond cortical non-normality alone.
+Likewise, untrained unilateral \code{L-VISp} and \code{L-MOs} silencing yield minor $+1.0$ RT slowing ($0.432$\,s and $0.406$\,s) closely matching the \code{L-SSp} control ($0.410$\,s), because direct \code{LGd}/\code{SCs} $\to$ \code{SCm}/\code{MRN} paths mediate innate orienting and untrained Oh et al.~\cite{oh2014mesoscale} \code{SSp}$\to$\code{MOp} density ($0.6849$) nearly matches \code{MOs}$\to$\code{MOp} ($0.7155$).
+
+By contrast, unilateral \code{L-SNr} silencing drives emergent \textbf{70.0\%} rightward orienting at zero visual contrast in continuous rate mode ($N=10$, 0\% L, 30\% NoGo, Wilson CI [39.7\%, 89.2\%], Fisher $p=0.0031$ vs.\ 0\% intact) strictly via Allen's GABAergic $\mathrm{SNr}\dashv\mathrm{MRN}/\mathrm{TH}\to\mathrm{MOp}$ disinhibitory circuit~\cite{roseberry2016celltype}.
+Crucially, the exact same emergent basal-ganglia disinhibition replicates in the 1,520-neuron balanced spiking LIF twin (0 Dale violations): intact LIF ($N=30$/contrast) scores 100\% left at $-1.0$ ($0.293$\,s), 100\% right at $+1.0$ ($0.321$\,s), and 30.0\% R / 20.0\% L / 50.0\% NoGo at zero contrast, whereas unilateral \code{L-SNr} silencing in spiking LIF ($N=20$) shifts zero-contrast choices to \textbf{60.0\% R / 0.0\% L / 40.0\% NoGo} (Wilson CI [38.7\%, 78.1\%], two-sided Fisher $p=0.0451$; 12/12 responding trials turn rightward).
+
+\begin{table}[tbp]
+  \centering
+  \caption{\textbf{Stage~4A fixed-gain closed-loop MuJoCo visual 2AFC psychometrics (\% rightward choice and mean RT in seconds; zero-contrast cell also notes \%L/\%NG).} State-invariant decoding (\code{fixed\_decoder\_gain=True}) with peripheral-only vision ($\max|\mathrm{yaw@onset}| = 0.0000$\,rad) verifies emergent \code{L-SNr} disinhibition in both continuous rate ($N=10$, Fisher $p=0.0031$) and spiking LIF ($N=20$ vs.\ $N=30$, Fisher $p=0.0451$).}
+  \label{tab:stage4_2afc}
+  \scriptsize
+  \setlength{\tabcolsep}{2.0pt}
+  \begin{tabular}{@{}lrrrrrrr@{}}
+    \toprule
+    \textbf{Condition (Seeds / Contrast)} & \textbf{$-1.0$} & \textbf{$-0.50$} & \textbf{$-0.25$} & \textbf{$0.0$ (\%R; \%L/\%NG)} & \textbf{$+0.25$} & \textbf{$+0.50$} & \textbf{$+1.0$} \\
+    \midrule
+    \textbf{Intact Active (Rate, $N=10$)} & 0\% (0.35) & 0\% (0.49) & 0\% (0.76) & 0\% (0/100, NG) & 50\% (0.75) & 100\% (0.54) & 100\% (0.39) \\
+    Passive Disengaged (Rate, $N=10$) & 0\% (0.37) & 0\% (0.49) & 0\% (0.74) & 0\% (0/100, NG) & 80\% (0.80) & 100\% (0.59) & 100\% (0.39) \\
+    \textbf{Left SNr Silenced (Rate, $N=10$)} & 0\% (0.61) & 0\% (0.86) & 0\% (NG) & \textbf{70\%} (0/30, 0.78) & 100\% (0.48) & 100\% (0.33) & 100\% (0.26) \\
+    Left VISp Silenced (Rate, $N=10$) & 0\% (0.34) & 0\% (0.46) & 0\% (0.75) & 0\% (0/100, NG) & 40\% (0.83) & 100\% (0.66) & 100\% (0.43) \\
+    Left MOs Silenced (Rate, $N=10$) & 0\% (0.34) & 0\% (0.45) & 0\% (0.83) & 0\% (0/100, NG) & 60\% (0.92) & 100\% (0.61) & 100\% (0.41) \\
+    Left SSp Control (Rate, $N=10$) & 0\% (0.34) & 0\% (0.45) & 0\% (0.76) & 0\% (0/100, NG) & 50\% (0.86) & 100\% (0.61) & 100\% (0.41) \\
+    \textbf{Spiking LIF Intact (1,520 units, $N=30$)} & 0\% (0.29) & --- & --- & 30.0\% (20/50, 0.73) & --- & --- & 100\% (0.32) \\
+    \textbf{Spiking LIF Left SNr ($N=20$)} & --- & --- & --- & \textbf{60.0\%} (0/40, 0.75) & --- & --- & --- \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\paragraph{Stage 4B--C: Pure body-kinematic alignment, sign-blindness, and matched-replay reafference dominance.}
+Under strictly peripheral-only inputs and pure 6-DOF body kinematics (excluding whisker rangefinders; 8.0\,s $\times$ 2 seeds across four assays, all passing upright-physics checks with $\max|\mathrm{roll}|=0.1794$\,rad and $\min z_{\mathrm{nose}}=11.39$\,mm), zero-shot intact closed-loop locomotion aligns significantly with held-out Steinmetz motor maps across \code{All-38} ($r=+0.4227$, $p=0.0082$; Figure~\ref{fig:stage4}B--C1 and Table~\ref{tab:stage4_nulls_2x2}), significantly outperforming Maslov--Sneppen rewiring ($+0.1018\pm 0.1584$, Williams $p=0.0454$) and exceeding the static 1-hop baseline from all 7 peripheral nuclei ($+0.1929$, $p=0.246$).
+On the strictly unstimulated \code{Dn-31} subset alone, pure 6-DOF body kinematics yields a positive trend ($r=+0.3222$, $p=0.0771$; rewired $-0.0781\pm 0.1564$, Williams $p=0.0678$) that exactly matches the 9-DOF sensorimotor map ($r=+0.3222$, $p=0.0771$), confirming that eliminating whisker floor strikes removes spurious whisker-body correlations.
+Equally telling, the \code{unsigned} ($r=+0.4623$) and \code{symmetric} ($r=+0.4581$) connectomes match or edge \code{intact} on undirected motor-encoding topography (Williams $p\ge 0.751$ vs.\ intact): because $R^2\ge 0$ is sign-blind, passive second-order motor topography alone cannot disambiguate Dale's sign, whereas directed causal interventions (Stage~3 and Stage~4A \code{L-SNr}) do.
+
+Replaying identical intact trajectories (\code{poses\_history} and \code{inputs\_history}) across all four Stage~4C $2\times 2$ surgery arms eliminates wall-collision trajectory confounds completely (independent-noise signed excess $-0.00344$, clipped floor $0.00092$; Figure~\ref{fig:stage4}C2 and Table~\ref{tab:stage4_nulls_2x2}).
+Severing motor-to-sensory efference copy (\code{reaff\_only\_no\_ec}) while preserving peripheral reafference leaves \textbf{99.6\%} of \code{All-38} motor $R^2$ ($0.0725 \to 0.0722$) and \textbf{98.9\%} of \code{Dn-31} motor $R^2$ ($0.0379 \to 0.0375$, subtle paired Wilcoxon $p=0.0033$) intact, preserving \code{All-38} alignment ($r=+0.4146$, $p=0.0097$, Holm-adjusted Williams $p=0.205$).
+Conversely, clamping physical reafference while retaining efference copy (\code{ec\_only\_no\_reaff}) collapses \code{All-38} motor $R^2$ $6.5\times$ ($0.0725 \to 0.0112$) and \code{Dn-31} $R^2$ $4.5\times$ ($0.0379 \to 0.0085$, paired Wilcoxon $p=6.52\times 10^{-9}$ versus both intact and \code{reaff\_only}) while collapsing \code{All-38} rank alignment to $r=-0.0571$ (Holm-adjusted Williams $p=0.016$ vs.\ intact), indistinguishable from the \code{neither\_control} ($0.0108$ / $0.0081$, $r=-0.0448$, Wilcoxon $p=2.79\times 10^{-9}$, Holm Williams $p=0.016$).
+Under trajectory-matched evaluation, physical sensory reafference thus accounts for $>98\%$ of brain-wide pure body-kinematic encoding and is required for Steinmetz rank alignment.
+
+\begin{table}[tbp]
+  \centering
+  \caption{\textbf{Stage~4B pure 6-DOF body-kinematic null comparison and Stage~4C matched-trajectory replay $2\times 2$ surgery (8.0\,s $\times$ 2 seeds, strict peripheral-only, 3.19\% EC leakage, noise floor $0.0009$).} All Stage~4B rollouts pass upright-physics checks ($\max|\mathrm{roll}|=0.1794$\,rad, $\min z_{\mathrm{nose}}=11.39$\,mm). Stage~4B reports pure 6-DOF body kinematics (\code{All-38}, strictly unstimulated \code{Dn-31}) and 9-DOF sensorimotor \code{Dn-31} (\textbf{SM 31}); Stage~4C reports paired \code{Dn-31} Wilcoxon $p$ on $R^2$ magnitude and Holm-adjusted Williams $p$ on rank alignment.}
+  \label{tab:stage4_nulls_2x2}
+  \scriptsize
+  \setlength{\tabcolsep}{1.8pt}
+  \begin{tabular}{@{}lrrrrrr@{}}
+    \toprule
+    \textbf{Stage 4B: Connectome Nulls (Pure 6-DOF Body)} & \textbf{All-38 $R^2$} & \textbf{Dn-31 $R^2$} & \textbf{All-38 $r$ ($p$)} & \textbf{Dn-31 $r$ ($p$)} & \textbf{SM 31 $r$} & \textbf{Will.\ $p$ (38/31)} \\
+    \midrule
+    \textbf{Intact Allen (Closed-Loop, Dale)} & 0.0725 & 0.0379 & $+0.4227$ (\textbf{0.0082}) & $+0.3222$ (0.0771) & $+0.3222$ & --- \\
+    Unsigned Null (Closed-Loop, Sign-Blind) & 0.0744 & 0.0361 & $\mathbf{+0.4623}$ (0.0035) & $\mathbf{+0.3685}$ (0.0413) & $+0.3657$ & 0.7505 / 0.8050 \\
+    Symmetric Null (Closed-Loop) & 0.0649 & 0.0360 & $+0.4581$ (0.0038) & $+0.3540$ (0.0507) & $\mathbf{+0.3706}$ & 0.8078 / 0.8775 \\
+    Distance Null (Closed-Loop) & \textbf{0.0790} & 0.0471 & $+0.2494$ (0.1311) & $+0.1133$ (0.5439) & $+0.0706$ & 0.2806 / 0.3402 \\
+    Maslov--Sneppen Rewired (5 draws) & --- & \textbf{0.0733} & $+0.1018\pm 0.1584$ & $-0.0781\pm 0.1564$ & $-0.1906$ & \textbf{0.0454} / 0.0678 \\
+    \emph{Static 1-Hop Proxy (7 Periph.\ Nuclei)} & --- & --- & $+0.1929$ (0.2459) & $-0.0004$ (0.9983) & --- & --- \\
+    \midrule
+    \textbf{Stage 4C: Matched-Replay $2\times 2$ Surgery} & \textbf{All-38 $R^2$} & \textbf{Dn-31 $R^2$} & \textbf{All-38 $r$ ($p$)} & \textbf{Dn-31 $r$ ($p$)} & \textbf{Wilc.\ $p$ ($R^2$)} & \textbf{Will.\ $p_{\mathrm{H}}$ (38/31)} \\
+    \midrule
+    \textbf{Intact (EC + Reafference)} & \textbf{0.0725} & \textbf{0.0379} & $\mathbf{+0.4227}$ (0.0082) & $\mathbf{+0.3222}$ (0.0771) & --- & --- \\
+    Reafference Only (\code{ec\_cut}, 98.9\% $R^2$) & 0.0722 & 0.0375 & $+0.4146$ (0.0097) & $+0.3105$ (0.0891) & 0.0033 & 0.205 / 0.258 \\
+    Efference Copy Only (\code{reaff\_clamp}) & 0.0112 & 0.0085 & $-0.0571$ (0.7333) & $-0.0718$ (0.7011) & $\mathbf{6.52\times 10^{-9}}$ & \textbf{0.016} / 0.258 \\
+    Neither Control (Both Cut) & 0.0108 & 0.0081 & $-0.0448$ (0.7896) & $-0.0714$ (0.7027) & $\mathbf{2.79\times 10^{-9}}$ & \textbf{0.016} / 0.258 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\paragraph{Stage 4D: Floor-clearance-verified locomotion across six assays and spiking LIF.}
+Across all six matched 3.0\,s assays ($N=3$ seeds each), bilateral \code{spiking\_lif}, and the all-silenced dead-brain control, every rollout remains upright and finite with zero Dale violations, tight roll stability ($\max|\mathrm{roll}| \le 0.1299$\,rad), and positive nose clearance ($\min z_{\mathrm{nose}} \ge 0.0093$\,m; empty-floor \code{sniff} clearance $0.01331$\,m with 0/150 whisker floor hits across 160.0\,mm rays; Table~\ref{tab:stage4_assays} and Figure~\ref{fig:stage4}D).
+Natural exploratory speeds span open field ($6.84$\,cm/s), T-maze ($5.88$\,cm/s), novel object recognition ($5.79$\,cm/s), elevated plus maze ($5.54$\,cm/s, elevated arm $\min z_{\mathrm{nose}}=0.1508$\,m), foraging ($4.56$\,cm/s), and social dyad ($3.47$\,cm/s).
+Bilateral spiking LIF sustains open-field exploration ($0.1432$\,m at $4.77$\,cm/s, 91,461 spikes, $\min z_{\mathrm{nose}}=0.0131$\,m, pure motor $R^2=0.0990$), whereas silencing all 38 nuclei halts motion completely ($0.0015$\,m, $0.05$\,cm/s, $\max|\mathrm{roll}|=0.0002$\,rad).
+
+\begin{table}[tbp]
+  \centering
+  \caption{\textbf{Stage~4D matched 3.0\,s closed-loop MuJoCo ethological assays, bilateral spiking LIF, and dead-brain control (30.54\,g mouse, $N=3$ seeds per active assay; Dead $N=1$).} Every rollout passes upright finite-physics and 0-Dale audits; pure 6-DOF body-kinematic $R^2$, $\max|\mathrm{roll}|$ (rad), and $\min z_{\mathrm{nose}}$ (m) are reported across all eight rows.}
+  \label{tab:stage4_assays}
+  \scriptsize
+  \setlength{\tabcolsep}{2.2pt}
+  \begin{tabular}{@{}lrrrrrr@{}}
+    \toprule
+    \textbf{Assay / Control (3.0\,s)} & \textbf{Distance (m $\pm$ SD)} & \textbf{Speed (cm/s $\pm$ SD)} & \textbf{Body $R^2$} & \textbf{Max $|\mathrm{roll}|$ (rad)} & \textbf{Min Nose $z$ (m)} & \textbf{Viol.} \\
+    \midrule
+    Open Field (Rate) & $\mathbf{0.2051}\pm 0.0018$ & $\mathbf{6.84}\pm 0.06$ & \textbf{0.1335} & 0.0848 & $+0.0127$ & 0 \\
+    Novel Object Recognition (Rate) & $0.1738\pm 0.0040$ & $5.79\pm 0.13$ & 0.1225 & 0.1291 & $+0.0093$ & 0 \\
+    Foraging (Rate) & $0.1369\pm 0.0059$ & $4.56\pm 0.20$ & 0.0658 & 0.0913 & $+0.0126$ & 0 \\
+    Elevated Plus Maze (Rate) & $0.1663\pm 0.0111$ & $5.54\pm 0.37$ & 0.1137 & 0.0963 & $+0.1508$ & 0 \\
+    T-Maze Corridor (Rate) & $0.1764\pm 0.0054$ & $5.88\pm 0.18$ & 0.1230 & 0.1299 & $+0.0115$ & 0 \\
+    Social Dyad (Rate) & $0.1042\pm 0.0051$ & $3.47\pm 0.17$ & 0.0631 & 0.1233 & $+0.0133$ & 0 \\
+    Open Field Spiking LIF (1,520 units, 91,461 spk) & $0.1432\pm 0.0064$ & $4.77\pm 0.22$ & 0.0990 & 0.1181 & $+0.0131$ & 0 \\
+    Open Field Dead-Brain Control (All Silenced) & 0.0015 & 0.05 & --- & 0.0002 & $+0.0153$ & 0 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+% =========================================================================
+\section{Discussion}
+% =========================================================================
+
+\paragraph{Why enforcing anatomical signs before fitting matters.}
+A single structural principle unifies all four scales: \emph{correlational second-order statistics underdetermine causal sign, whereas multi-hop interventions depend critically on it}.
+In Stage~3, where 44.7\% of directed pairs are never co-recorded, unsigned, sign-shuffled, and symmetrized models match or edge \code{dale\_disyn\_pv\_allen} on \code{OrthoRes} ($+0.0227$--$+0.0315$ vs.\ $+0.0224$) yet fail joint four-test causality on 100\% of seeds.
+Our de-confounding controls pinpoint the factorization cleanly: Allen support without Dale sign (\code{allen\_free\_sign}) collapses to $0.094$ concordance and 1/4 polarity; Dale sign without Allen topology (\code{dense\_dale}) recovers $0.824$ concordance and 1-hop signs but fails 2-hop disinhibition ($+0.0387$) and \code{OrthoRes} ($-0.0105$, losing 10/10 mice, $p_{\mathrm{Holm}}=0.0254$); and biologically correct region-specific signs outperform permuted 33/5 sign balance (\code{sign\_shuffled\_allen}, 1/4).
+In Stage~4, the same duality reappears: undirected motor-encoding topography ($R^2 \ge 0$) is sign-blind (\code{unsigned} $+0.462$ vs.\ \code{intact} $+0.423$), whereas directed basal-ganglia silencing (\code{L-SNr}) requires Dale-signed GABAergic inhibition to produce emergent zero-contrast contralateral orienting across both rate (70\%) and spiking LIF (60\%) regimes.
+
+\paragraph{Two-axis state modulation and local vs.\ long-range amplification.}
+Stage~1 and Stage~2 jointly resolve why single-axis arousal theories miss empirical signatures.
+Matched spontaneous pre-stimulus windows show that active engagement suppresses zero-lag synchrony ($\rho(1)$, 9/10 mice) and inter-area Noise FC (10/10 all, 8/10 quiet) without altering intrinsic decay rate ($\rho(2)/\rho(1)$ $p=0.849$), whereas high pupil arousal elevates slow Murray offset $B$ (9/10 mice) and \emph{increases} pre-stimulus Noise FC (9/10 mice).
+Stage~2's matched 426-state comparators further show that local balanced E--PV amplification ($W=0$) supplies 60--73\% of excess projection-population transient gain ($1.93\times$ active), while directed Dale-signed long-range projections add extra amplification ($2.30\times$--$2.62\times$), generate anatomical SC--FC coupling, and widen the Hurwitz stability margin ($-44.0$ vs.\ $-36.1\,\mathrm{s}^{-1}$).
+
+\paragraph{Limitations and future directions.}
+Five explicit limitations bound our conclusions.
+First, Stage~1 \code{wheel == 0} trials retain residual facial motion ($1.8\times$: $0.409$ vs.\ $0.226$) and licking ($26\times$), restricting pre-stimulus pupil FC to wheel-quiescent active trials leaves $N=7$ qualifying mice with a null shift ($0.0300 \to 0.0313$, $p=0.8125$), active Isocortex FS and RS firing rates both decrease (precluding a VIP--SST--PV disinhibition claim), detrended within-session engagement splits are mouse-level null, Mantel $\Delta\mathrm{FC}$ is non-significant ($p=0.308$), 19 \code{whole\_213} regions (4 in \code{core\_38}) are mixed/modulatory nuclei assigned to dominant polarity, and Stringer two-photon validation spans $N=1$ mouse.
+Second, Stage~2 models pupil-arousal persistence via leak-conductance reduction ($-\lambda_{\mathrm{aro}}$), whereas Stage~1 shows empirical pupil lengthening operates primarily via slow baseline offset $B$ and pre-stimulus coupling elevation; CCFv3 centroids are bundled for \code{core\_38} rather than all 213 areas.
+Third, Stage~3 \code{dale\_no\_ffpv\_allen} achieves higher Full PSTH ($+0.448$) than \code{dale\_disyn\_pv\_allen} ($+0.391$), \code{OrthoRes} gains over free-sign dense baselines do not survive 13-way Holm correction ($p_{\mathrm{Holm}}\ge 0.117$), and Step-0 Dale models already achieve 4/4 polarity, emphasizing prior preservation over de-novo causal discovery.
+Fourth, Stage~4 relies on a hybrid kinematic-CPG plus root-wrench biomechanical surrogate (30.54\,g) with whisker wall-avoidance reflexes rather than muscle-tendon contact propulsion, and pure 6-DOF body-kinematic alignment on strictly unstimulated \code{Dn-31} ($r=+0.322$, $p=0.077$) remains below $p=0.05$ despite exceeding rewiring ($-0.078$).
+Fifth, untrained cortical lesions (\code{L-VISp}, \code{L-MOs}) and state-invariant passive decoding highlight that task-learned corticofugal plasticity and active striatal motor gating remain essential next steps.
+
+% =========================================================================
+\section{Conclusion}
+% =========================================================================
+
+Building credible whole-brain digital twins requires evaluating neural models jointly against confound-controlled \emph{in-vivo} physiology, exact dynamical theory, multi-hop causal interventions, and zero-shortcut embodied physics.
+By enforcing directed Dale-signed mesoscale connectivity before parameter fitting inside Annolid, we reconcile two-axis state dissociation, local-versus-long-range non-normal stability, 100\%-reliable multi-hop causal preservation, and rate-plus-spiking closed-loop rodent control on a single desktop CPU.
+
+% =========================================================================
+\section*{Governance, Reproducibility, and Ethics}
+% =========================================================================
+
+\paragraph{Code Availability.}
+All production simulation modules (\code{annolid/\allowbreak simulation/\allowbreak mouse\_brain.py}, \code{mouse\_mujoco.py}, \code{mouse\_mujoco\_tasks.py}), the bundled connectome asset (\code{annolid/\allowbreak simulation/\allowbreak assets/\allowbreak mouse\_brain/\allowbreak allen\_mouse\_connectome\_v1.json}), the Three.js 3DGS viewer bridge (\code{annolid/\allowbreak gui/\allowbreak assets/\allowbreak threejs/\allowbreak mouse\_mujoco\_viewer\_bridge.js}), the SHA-256 dataset fetcher (\code{scripts/\allowbreak fetch\_mouse\_neuroscience\_datasets.py}), the 4-stage benchmark suite (\code{scripts/\allowbreak run\_mouse\_neurotwin\_breakthrough\_suite.py}), figure generator (\code{scripts/\allowbreak plot\_sign\_before\_fit\_figures.py}), and deterministic JSON verifier (\code{scripts/\allowbreak verify\_sign\_before\_fit\_numbers.py}) are publicly available under the \textbf{CC BY-NC 4.0} license at \url{https://github.com/healthonrails/annolid}.
+
+\paragraph{Data Availability.}
+All four integrated empirical datasets are publicly available from their original archives: Allen Mouse Brain Connectivity Atlas (Oh et al.~\cite{oh2014mesoscale}, \url{https://connectivity.brain-map.org/}, DOI \code{10.1038/nature13186}), Allen Cortical--Thalamic Hierarchy (Harris et al.~\cite{harris2019hierarchical}, DOI \code{10.1038/s41586-019-1716-z}), Steinmetz et al.~\cite{steinmetz2019distributed} Neuropixels archive (\url{https://figshare.com/articles/dataset/Dataset_from_Steinmetz_et_al_2019/9598406}, DOI \code{10.1038/s41586-019-1787-x}, fetched via the Neuromatch Academy packaged \code{.npz} derivative), and Stringer et al.~\cite{stringer2019spontaneous} two-photon archive (\url{https://figshare.com/articles/dataset/Recordings_of_ten_thousand_neurons_in_visual_cortex_during_spontaneous_behaviors/6163622}, DOI \code{10.1126/science.aav7893}, fetched via the Neuromatch Academy packaged \code{.npy} derivative).
+Full-precision benchmark outputs and runtime provenance (macOS arm64, Python~3.13.3, NumPy~2.4.3, SciPy~1.17.0, PyTorch~2.10.0, MuJoCo~3.5.0, \code{OMP\_NUM\_THREADS=1}, \code{PYTHONHASHSEED=0}, 1476.78\,s end-to-end) are archived in \code{paper/\allowbreak sign\_before\_fit/\allowbreak benchmark\_results.json}.
+
+\paragraph{Animal Ethics.}
+No new live animal experiments were conducted.
+All empirical analyses reanalyzed publicly released rodent electrophysiology, imaging, and tract-tracing datasets collected under institutional animal care approvals reported in their source publications, while all perturbation and behavioral assays were performed strictly \emph{in silico} in support of the 3Rs (Replacement, Reduction, Refinement).
+
+\paragraph{Broader Impact.}
+CPU-runnable whole-brain digital twins allow laboratories without GPU clusters to screen optogenetic and state-modulation hypotheses prior to invasive experiments.
+Because connectome-constrained surrogates omit task-learned plasticity and muscle-tendon biomechanics, our observational-equivalence diagnostics, sign-blindness findings, negative cortical-lesion boundaries, and hybrid-surrogate disclosures are intended to prevent over-interpretation of simulated perturbations.
+
+\paragraph{Funding and Competing Interests.}
+No external grant funding was received for this work.
+The author declares no competing financial or non-financial interests.
+
+% =========================================================================
+% REFERENCES (Natbib + Verified BibTeX)
+% =========================================================================
+{\footnotesize
+\bibliographystyle{unsrtnat}
+\bibliography{references}
+}
+
+\end{document}

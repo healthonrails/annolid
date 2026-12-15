@@ -1271,25 +1271,59 @@ def round_half_up_no_lead_zero(value: float, ndigits: int = 3) -> str:
     return s[1:] if s.startswith("0.") else s
 
 
-def strip_tex_cell(cell: str) -> str:
+def round_half_up_signed(
+    value: float, ndigits: int = 3, *, unicode_minus: bool = False
+) -> str:
+    """Format a signed float with explicit ``+``/``-`` prefix using strict ROUND_HALF_UP."""
+    s = round_half_up(abs(float(value)), ndigits)
+    minus = "\u2212" if unicode_minus else "-"
+    return f"+{s}" if float(value) >= 0.0 else f"{minus}{s}"
+
+
+def strip_tex_cell(cell: str, *, normalize_arrows: bool = False) -> str:
     """Strip common LaTeX formatting macros from a table cell while preserving numeric tokens."""
     s = cell.strip()
     for _ in range(4):
         s = re.sub(
-            r"\\(?:textbf|emph|textit|texttt|code|mathrm|best)\{([^{}]*)\}", r"\1", s
+            r"\\(?:textbf|mathbf|emph|textit|texttt|code|mathrm|best)\{([^{}]*)\}",
+            r"\1",
+            s,
         )
     s = (
         s.replace("\\,", " ")
         .replace("\\ ", " ")
+        .replace("\\.", ".")
         .replace("\\_", "_")
         .replace("~", " ")
         .replace("$", "")
     )
     s = s.replace("\\pm", "+/-").replace("\\times", "x").replace("\\%", "%")
+    if normalize_arrows:
+        s = s.replace("\\to", "->")
     s = s.replace("{=}", "=").replace("\\approx", "~").replace("\\le", "<=")
     s = re.sub(r"\\eqref\{[^}]+\}", "", s)
     s = re.sub(r"\s+", " ", s).strip()
     return s
+
+
+def expect_cell_token(cell: str, token: str, label: str, errors: List[str]) -> None:
+    """Assert ``token`` appears inside the LaTeX-stripped table cell ``cell``."""
+    cleaned = strip_tex_cell(cell, normalize_arrows=True)
+    if token not in cleaned:
+        errors.append(f"{label}: expected '{token}' in '{cleaned}'")
+
+
+def check_no_inverted_cis(obj: Any, path: str, errors: List[str]) -> None:
+    """Recursively verify that every ``*_ci95`` 2-element interval obeys ``lo <= hi``."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k.endswith("_ci95") and isinstance(v, list) and len(v) == 2:
+                if float(v[0]) > float(v[1]) + 1e-12:
+                    errors.append(f"Inverted CI at {path}.{k}: {v}")
+            check_no_inverted_cis(v, f"{path}.{k}", errors)
+    elif isinstance(obj, list):
+        for i, item in enumerate(obj):
+            check_no_inverted_cis(item, f"{path}[{i}]", errors)
 
 
 def extract_table_rows(tex: str, label: str) -> List[List[str]]:

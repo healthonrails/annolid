@@ -1,0 +1,333 @@
+\begin{thebibliography}{38}
+\providecommand{\natexlab}[1]{#1}
+\providecommand{\url}[1]{\texttt{#1}}
+\expandafter\ifx\csname urlstyle\endcsname\relax
+  \providecommand{\doi}[1]{doi: #1}\else
+  \providecommand{\doi}{doi: \begingroup \urlstyle{rm}\Url}\fi
+
+\bibitem[Oh et~al.(2014)Oh, Harris, Ng, Winslow, Cain, et~al.]{oh2014mesoscale}
+Seung~Wook Oh, Julie~A. Harris, Lydia Ng, Brent Winslow, Nicholas Cain, et~al.
+\newblock A mesoscale connectome of the mouse brain.
+\newblock \emph{Nature}, 508\penalty0 (7495):\penalty0 207--214, 2014.
+\newblock \doi{10.1038/nature13186}.
+
+\bibitem[Harris et~al.(2019)Harris, Mihalas, Hirokawa, Whitesell, Choi,
+  et~al.]{harris2019hierarchical}
+Julie~A. Harris, Stefan Mihalas, Karla~E. Hirokawa, Jennifer~D. Whitesell,
+  Hannah Choi, et~al.
+\newblock Hierarchical organization of cortical and thalamic connectivity.
+\newblock \emph{Nature}, 575\penalty0 (7781):\penalty0 195--202, 2019.
+\newblock \doi{10.1038/s41586-019-1716-z}.
+
+\bibitem[Steinmetz et~al.(2019)Steinmetz, Zatka-Haas, Carandini, and
+  Harris]{steinmetz2019distributed}
+Nicholas~A. Steinmetz, Peter Zatka-Haas, Matteo Carandini, and Kenneth~D.
+  Harris.
+\newblock Distributed coding of choice, action and engagement across the mouse
+  brain.
+\newblock \emph{Nature}, 576\penalty0 (7786):\penalty0 266--273, 2019.
+\newblock \doi{10.1038/s41586-019-1787-x}.
+
+\bibitem[Stringer et~al.(2019)Stringer, Pachitariu, Steinmetz, Reddy,
+  Carandini, and Harris]{stringer2019spontaneous}
+Carsen Stringer, Marius Pachitariu, Nicholas Steinmetz, Charu~Bai Reddy, Matteo
+  Carandini, and Kenneth~D. Harris.
+\newblock Spontaneous behaviors drive multidimensional, brainwide activity.
+\newblock \emph{Science}, 364\penalty0 (6437):\penalty0 eaav7893, 2019.
+\newblock \doi{10.1126/science.aav7893}.
+
+\bibitem[Musall et~al.(2019)Musall, Kaufman, Juavinett, Gluf, and
+  Churchland]{musall2019single}
+Simon Musall, Matthew~T. Kaufman, Ashley~L. Juavinett, Steven Gluf, and Anne~K.
+  Churchland.
+\newblock Single-trial neural dynamics are dominated by richly varied
+  movements.
+\newblock \emph{Nature Neuroscience}, 22\penalty0 (10):\penalty0 1677--1686,
+  2019.
+\newblock \doi{10.1038/s41593-019-0502-4}.
+
+\bibitem[Wang et~al.(2020)Wang, Ding, Li, Royall, Feng, et~al.]{wang2020allen}
+Quanxin Wang, Song-Lin Ding, Yang Li, Josh Royall, David Feng, et~al.
+\newblock The {Allen} mouse brain common coordinate framework: A {3D} reference
+  atlas.
+\newblock \emph{Cell}, 181\penalty0 (4):\penalty0 936--953.e20, 2020.
+\newblock \doi{10.1016/j.cell.2020.04.007}.
+
+\bibitem[Todorov et~al.(2012)Todorov, Erez, and Tassa]{todorov2012mujoco}
+Emanuel Todorov, Tom Erez, and Yuval Tassa.
+\newblock {MuJoCo}: A physics engine for model-based control.
+\newblock In \emph{IEEE/RSJ International Conference on Intelligent Robots and
+  Systems (IROS)}, pages 5026--5033, 2012.
+\newblock \doi{10.1109/IROS.2012.6386109}.
+
+\bibitem[Aldarondo et~al.(2024)Aldarondo, Merel, Marshall, Hasenclever,
+  Klibaite, Gellis, Tassa, Wayne, Botvinick, and
+  {\"O}lveczky]{aldarondo2024virtualrodent}
+Diego Aldarondo, Josh Merel, Jesse~D. Marshall, Leonard Hasenclever, Ugne
+  Klibaite, Amanda Gellis, Yuval Tassa, Greg Wayne, Matthew Botvinick, and
+  Bence~P. {\"O}lveczky.
+\newblock A virtual rodent predicts the structure of neural activity across
+  behaviours.
+\newblock \emph{Nature}, 632\penalty0 (8025):\penalty0 594--602, 2024.
+\newblock \doi{10.1038/s41586-024-07633-4}.
+
+\bibitem[Vaxenburg et~al.(2025)Vaxenburg, Siwanowicz, Merel, Robie, Morrow,
+  Novati, Stefanidi, Both, Card, Reiser, Botvinick, Branson, Tassa, and
+  Turaga]{vaxenburg2025flybody}
+Roman Vaxenburg, Igor Siwanowicz, Josh Merel, Alice~A. Robie, Carmen Morrow,
+  Guido Novati, Zinovia Stefanidi, Gert-Jan Both, Gwyneth~M. Card, Michael~B.
+  Reiser, Matthew~M. Botvinick, Kristin~M. Branson, Yuval Tassa, and
+  Srinivas~C. Turaga.
+\newblock Whole-body physics simulation of fruit fly locomotion.
+\newblock \emph{Nature}, 643\penalty0 (8074):\penalty0 1312--1320, 2025.
+\newblock \doi{10.1038/s41586-025-09029-4}.
+
+\bibitem[Zhang et~al.(2025)Zhang, Yang, Sirbu, Abe, W{\"a}rnberg, Leonardis,
+  Aldarondo, Lee, Prasad, Foat, Bian, Park, Bhatt, Patel, Saunders, Barbano,
+  Nagamori, Thanawalla, Huang, Plum, Beck, Flavell, Labonte, Richards, Brunton,
+  Azim, {\"O}lveczky, and Pereira]{zhang2025mimicmjx}
+Charles~Y. Zhang, Yuanjia Yang, Aidan Sirbu, Elliott T.~T. Abe, Emil
+  W{\"a}rnberg, Eric~J. Leonardis, Diego~E. Aldarondo, Adam Lee, Aaditya
+  Prasad, Jason Foat, Kaiwen Bian, Joshua Park, Rusham Bhatt, Vyom~N. Patel,
+  Hutton Saunders, Austin~O. Barbano, Akira Nagamori, Ayesha~R. Thanawalla,
+  Kee~Wui Huang, Fabian Plum, Hendrik~K. Beck, Steven~W. Flavell, David
+  Labonte, Blake~A. Richards, Bingni~W. Brunton, Eiman Azim, Bence~P.
+  {\"O}lveczky, and Talmo~D. Pereira.
+\newblock {MIMIC-MJX}: Neuromechanical emulation of animal behavior.
+\newblock \emph{arXiv preprint arXiv:2511.20532}, 2025.
+\newblock \doi{10.48550/arXiv.2511.20532}.
+
+\bibitem[Harris and Thiele(2011)]{harris2011cortical}
+Kenneth~D. Harris and Alexander Thiele.
+\newblock Cortical state and attention.
+\newblock \emph{Nature Reviews Neuroscience}, 12\penalty0 (9):\penalty0
+  509--523, 2011.
+\newblock \doi{10.1038/nrn3084}.
+
+\bibitem[Murray et~al.(2014)Murray, Bernacchia, Freedman, Romo, Wallis, Cai,
+  Padoa-Schioppa, Pasternak, Seo, Lee, and Wang]{murray2014hierarchy}
+John~D. Murray, Alberto Bernacchia, David~J. Freedman, Ranulfo Romo,
+  Jonathan~D. Wallis, Xinying Cai, Camillo Padoa-Schioppa, Tatiana Pasternak,
+  Hyojung Seo, Daeyeol Lee, and Xiao-Jing Wang.
+\newblock A hierarchy of intrinsic timescales across primate cortex.
+\newblock \emph{Nature Neuroscience}, 17\penalty0 (12):\penalty0 1661--1663,
+  2014.
+\newblock \doi{10.1038/nn.3862}.
+
+\bibitem[McGinley et~al.(2015)McGinley, Vinck, Reimer, Batista-Brito, Zagha,
+  Cadwell, Tolias, Cardin, and McCormick]{mcginley2015waking}
+Matthew~J. McGinley, Martin Vinck, Jacob Reimer, Renata Batista-Brito, Edward
+  Zagha, Cathryn~R. Cadwell, Andreas~S. Tolias, Jessica~A. Cardin, and David~A.
+  McCormick.
+\newblock Waking state: Rapid variations modulate neural and behavioral
+  responses.
+\newblock \emph{Neuron}, 87\penalty0 (6):\penalty0 1143--1161, 2015.
+\newblock \doi{10.1016/j.neuron.2015.09.012}.
+
+\bibitem[Eccles et~al.(1954)Eccles, Fatt, and Koketsu]{eccles1954cholinergic}
+John~Carew Eccles, Paul Fatt, and Kichinosuke Koketsu.
+\newblock Cholinergic and inhibitory synapses in a pathway from motor-axon
+  collaterals to motoneurones.
+\newblock \emph{The Journal of Physiology}, 126\penalty0 (3):\penalty0
+  524--562, 1954.
+\newblock \doi{10.1113/jphysiol.1954.sp005226}.
+
+\bibitem[Roseberry et~al.(2016)Roseberry, Lee, Lalive, Wilbrecht, Bonci, and
+  Kreitzer]{roseberry2016celltype}
+Thomas~K. Roseberry, A.~Moses Lee, Arnaud~L. Lalive, Linda Wilbrecht, Antonello
+  Bonci, and Anatol~C. Kreitzer.
+\newblock Cell-type-specific control of brainstem locomotor circuits by basal
+  ganglia.
+\newblock \emph{Cell}, 164\penalty0 (3):\penalty0 526--537, 2016.
+\newblock \doi{10.1016/j.cell.2015.12.037}.
+
+\bibitem[Lappalainen et~al.(2024)Lappalainen, Tschopp, Prakhya, McGill, Nern,
+  Shinomiya, Takemura, Gruntman, Macke, and Turaga]{lappalainen2024connectome}
+Janne~K. Lappalainen, Fabian~D. Tschopp, Sridhama Prakhya, Mason McGill,
+  Aljoscha Nern, Kazunori Shinomiya, Shin-ya Takemura, Eyal Gruntman, Jakob~H.
+  Macke, and Srinivas~C. Turaga.
+\newblock Connectome-constrained networks predict neural activity across the
+  fly visual system.
+\newblock \emph{Nature}, 634\penalty0 (8036):\penalty0 1132--1140, 2024.
+\newblock \doi{10.1038/s41586-024-07939-3}.
+
+\bibitem[Crapse and Sommer(2008)]{crapse2008corollary}
+Trinity~B. Crapse and Marc~A. Sommer.
+\newblock Corollary discharge across the animal kingdom.
+\newblock \emph{Nature Reviews Neuroscience}, 9\penalty0 (8):\penalty0
+  587--600, 2008.
+\newblock \doi{10.1038/nrn2457}.
+
+\bibitem[Bhattasali et~al.(2022)Bhattasali, Zador, and
+  Engel]{bhattasali2022ncap}
+Nikhil~X. Bhattasali, Anthony~M. Zador, and Tatiana~A. Engel.
+\newblock Neural circuit architectural priors for embodied control.
+\newblock In \emph{Advances in Neural Information Processing Systems
+  (NeurIPS)}, volume~35, pages 12744--12759, 2022.
+
+\bibitem[Shiu et~al.(2024)Shiu, Sterne, Spiller, Franconville, Sandoval, Zhou,
+  Simha, Kang, Yu, Kim, Dorkenwald, Matsliah, Schlegel, Yu, McKellar, Sterling,
+  Costa, Eichler, Bates, Eckstein, Funke, Jefferis, Murthy, Bidaye, Hampel,
+  Seeds, and Scott]{shiu2024drosophilalif}
+Philip~K. Shiu, Gabriella~R. Sterne, Nico Spiller, Romain Franconville, Andrea
+  Sandoval, Joie Zhou, Neha Simha, Chan~Hyuk Kang, Seongbong Yu, Jinseop~S.
+  Kim, Sven Dorkenwald, Arie Matsliah, Philipp Schlegel, Szi-Chieh Yu,
+  Claire~E. McKellar, Amy Sterling, Marta Costa, Katharina Eichler,
+  Alexander~Shakeel Bates, Nils Eckstein, Jan Funke, Gregory S. X.~E. Jefferis,
+  Mala Murthy, Salil~S. Bidaye, Stefanie Hampel, Andrew~M. Seeds, and Kristin
+  Scott.
+\newblock A \emph{Drosophila} computational brain model reveals sensorimotor
+  processing.
+\newblock \emph{Nature}, 634\penalty0 (8032):\penalty0 210--219, 2024.
+\newblock \doi{10.1038/s41586-024-07763-9}.
+
+\bibitem[Zatka-Haas et~al.(2021)Zatka-Haas, Steinmetz, Carandini, and
+  Harris]{zatkahaas2021sensory}
+Peter Zatka-Haas, Nicholas~A. Steinmetz, Matteo Carandini, and Kenneth~D.
+  Harris.
+\newblock Sensory coding and the causal impact of mouse cortex in a visual
+  decision.
+\newblock \emph{eLife}, 10:\penalty0 e63163, 2021.
+\newblock \doi{10.7554/eLife.63163}.
+
+\bibitem[Fu et~al.(2014)Fu, Tucciarone, Espinosa, Sheng, Darcy, Nicoll, Huang,
+  and Stryker]{fu2014cortical}
+Yu~Fu, Jason~M. Tucciarone, J.~Sebastian Espinosa, Nengyin Sheng, Daniel~P.
+  Darcy, Roger~A. Nicoll, Z.~Josh Huang, and Michael~P. Stryker.
+\newblock A cortical circuit for gain control by behavioral state.
+\newblock \emph{Cell}, 156\penalty0 (6):\penalty0 1139--1152, 2014.
+\newblock \doi{10.1016/j.cell.2014.01.050}.
+
+\bibitem[Barth{\'o} et~al.(2004)Barth{\'o}, Hirase, Monconduit, Zugaro, Harris,
+  and Buzs{\'a}ki]{bartho2004characterization}
+Peter Barth{\'o}, Hajime Hirase, Lena{\"i}c Monconduit, Michael Zugaro,
+  Kenneth~D. Harris, and Gy{\"o}rgy Buzs{\'a}ki.
+\newblock Characterization of neocortical principal cells and interneurons by
+  network interactions and extracellular features.
+\newblock \emph{Journal of Neurophysiology}, 92\penalty0 (1):\penalty0
+  600--608, 2004.
+\newblock \doi{10.1152/jn.01170.2003}.
+
+\bibitem[Trefethen and Embree(2005)]{trefethen2005spectra}
+Lloyd~N. Trefethen and Mark Embree.
+\newblock \emph{Spectra and Pseudospectra: The Behavior of Nonnormal Matrices
+  and Operators}.
+\newblock Princeton University Press, Princeton, NJ, 2005.
+\newblock ISBN 978-0-691-11946-5.
+
+\bibitem[Murphy and Miller(2009)]{murphy2009balanced}
+Brendan~K. Murphy and Kenneth~D. Miller.
+\newblock Balanced amplification: A new mechanism of selective amplification of
+  neural activity patterns.
+\newblock \emph{Neuron}, 61\penalty0 (4):\penalty0 635--648, 2009.
+\newblock \doi{10.1016/j.neuron.2009.02.005}.
+
+\bibitem[Goldman(2009)]{goldman2009memory}
+Mark~S. Goldman.
+\newblock Memory without feedback in a neural network.
+\newblock \emph{Neuron}, 61\penalty0 (4):\penalty0 621--634, 2009.
+\newblock \doi{10.1016/j.neuron.2008.12.012}.
+
+\bibitem[Hennequin et~al.(2014)Hennequin, Vogels, and
+  Gerstner]{hennequin2014optimal}
+Guillaume Hennequin, Tim~P. Vogels, and Wulfram Gerstner.
+\newblock Optimal control of transient dynamics in balanced networks supports
+  generation of complex movements.
+\newblock \emph{Neuron}, 82\penalty0 (6):\penalty0 1394--1406, 2014.
+\newblock \doi{10.1016/j.neuron.2014.04.045}.
+
+\bibitem[Honey et~al.(2009)Honey, Sporns, Cammoun, Gigandet, Thiran, Meuli, and
+  Hagmann]{honey2009predicting}
+Christopher~J. Honey, Olaf Sporns, Leila Cammoun, Xavier Gigandet,
+  Jean-Philippe Thiran, Reto Meuli, and Patric Hagmann.
+\newblock Predicting human resting-state functional connectivity from
+  structural connectivity.
+\newblock \emph{Proceedings of the National Academy of Sciences}, 106\penalty0
+  (6):\penalty0 2035--2040, 2009.
+\newblock \doi{10.1073/pnas.0811168106}.
+
+\bibitem[Demirta{\c{s}} et~al.(2019)Demirta{\c{s}}, Burt, Helmer, Ji, Adkinson,
+  Glasser, Van~Essen, Sotiropoulos, Anticevic, and
+  Murray]{demirtas2019hierarchical}
+Murat Demirta{\c{s}}, Joshua~B. Burt, Markus Helmer, Jie~Lisa Ji, Brendan~D.
+  Adkinson, Matthew~F. Glasser, David~C. Van~Essen, Stamatios~N. Sotiropoulos,
+  Alan Anticevic, and John~D. Murray.
+\newblock Hierarchical heterogeneity across human cortex shapes large-scale
+  neural dynamics.
+\newblock \emph{Neuron}, 101\penalty0 (6):\penalty0 1181--1194.e13, 2019.
+\newblock \doi{10.1016/j.neuron.2019.01.017}.
+
+\bibitem[Billeh et~al.(2020)Billeh, Cai, Gratiy, Dai, Iyer, Gouwens,
+  Abbasi-Asl, Jia, Siegle, Olsen, Koch, Mihalas, and
+  Arkhipov]{billeh2020systematic}
+Yazan~N. Billeh, Binghuang Cai, Sergey~L. Gratiy, Kael Dai, Ramakrishnan Iyer,
+  Nathan~W. Gouwens, Reza Abbasi-Asl, Xiaoxuan Jia, Joshua~H. Siegle, Shawn~R.
+  Olsen, Christof Koch, Stefan Mihalas, and Anton Arkhipov.
+\newblock Systematic integration of structural and functional data into
+  multi-scale models of mouse primary visual cortex.
+\newblock \emph{Neuron}, 106\penalty0 (3):\penalty0 388--403.e18, 2020.
+\newblock \doi{10.1016/j.neuron.2020.01.040}.
+
+\bibitem[Maslov and Sneppen(2002)]{maslov2002specificity}
+Sergei Maslov and Kim Sneppen.
+\newblock Specificity and stability in topology of protein networks.
+\newblock \emph{Science}, 296\penalty0 (5569):\penalty0 910--913, 2002.
+\newblock \doi{10.1126/science.1065103}.
+
+\bibitem[Yang and Cleland(2024)]{yang2024annolid}
+Chen Yang and Thomas~A. Cleland.
+\newblock {Annolid}: Annotate, segment, and track anything you need.
+\newblock \emph{arXiv preprint arXiv:2403.18690}, 2024.
+\newblock \doi{10.48550/arXiv.2403.18690}.
+
+\bibitem[Holm(1979)]{holm1979simple}
+Sture Holm.
+\newblock A simple sequentially rejective multiple test procedure.
+\newblock \emph{Scandinavian Journal of Statistics}, 6\penalty0 (2):\penalty0
+  65--70, 1979.
+\newblock \doi{10.2307/4615733}.
+
+\bibitem[Mantel(1967)]{mantel1967detection}
+Nathan Mantel.
+\newblock The detection of disease clustering and a generalized regression
+  approach.
+\newblock \emph{Cancer Research}, 27\penalty0 (2 Part 1):\penalty0 209--220,
+  1967.
+
+\bibitem[Friedrich et~al.(2017)Friedrich, Zhou, and
+  Paninski]{friedrich2017oasis}
+Johannes Friedrich, Pengcheng Zhou, and Liam Paninski.
+\newblock Fast online deconvolution of calcium imaging data.
+\newblock \emph{PLOS Computational Biology}, 13\penalty0 (3):\penalty0
+  e1005423, 2017.
+\newblock \doi{10.1371/journal.pcbi.1005423}.
+
+\bibitem[Smith(1968)]{smith1968matrix}
+Russell~Arthur Smith.
+\newblock Matrix equation {$XA + BX = C$}.
+\newblock \emph{SIAM Journal on Applied Mathematics}, 16\penalty0 (1):\penalty0
+  198--201, 1968.
+\newblock \doi{10.1137/0116017}.
+
+\bibitem[Higham(2005)]{higham2005scaling}
+Nicholas~J. Higham.
+\newblock The scaling and squaring method for the matrix exponential revisited.
+\newblock \emph{SIAM Journal on Matrix Analysis and Applications}, 26\penalty0
+  (4):\penalty0 1179--1193, 2005.
+\newblock \doi{10.1137/04061101X}.
+
+\bibitem[Steiger(1980)]{steiger1980tests}
+James~H. Steiger.
+\newblock Tests for comparing elements of a correlation matrix.
+\newblock \emph{Psychological Bulletin}, 87\penalty0 (2):\penalty0 245--251,
+  1980.
+\newblock \doi{10.1037/0033-2909.87.2.245}.
+
+\bibitem[Wilson(1927)]{wilson1927probable}
+Edwin~Bidwell Wilson.
+\newblock Probable inference, the law of succession, and statistical inference.
+\newblock \emph{Journal of the American Statistical Association}, 22\penalty0
+  (158):\penalty0 209--212, 1927.
+\newblock \doi{10.1080/01621459.1927.10502953}.
+
+\end{thebibliography}

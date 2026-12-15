@@ -281,6 +281,28 @@ def test_round_half_up_and_table_parsing_helpers() -> None:
     assert pk.round_half_up(81.55, 1) == "81.6"
     assert pk.round_half_up(0.8755, 3) == "0.876"
     assert pk.round_half_up_no_lead_zero(0.3214, 3) == ".321"
+    assert pk.round_half_up_signed(-0.00225, 4) == "-0.0023"
+    assert pk.round_half_up_signed(0.04785, 4) == "+0.0479"
+    assert pk.round_half_up_signed(-0.5, 1, unicode_minus=True) == "\u22120.5"
+    assert (
+        pk.strip_tex_cell(r"$\mathbf{0.1} \to 0.2\times 10^{-3}$")
+        == r"0.1 \to 0.2x 10^{-3}"
+    )
+    assert (
+        pk.strip_tex_cell(
+            r"$\mathbf{0.1} \to 0.2\times 10^{-3}$", normalize_arrows=True
+        )
+        == "0.1 -> 0.2x 10^{-3}"
+    )
+    cell_errs: list[str] = []
+    pk.expect_cell_token(r"\textbf{+0.4227} (0.0082)", "+0.4227", "ok_cell", cell_errs)
+    pk.expect_cell_token(r"\textbf{+0.4227}", "+0.9999", "bad_cell", cell_errs)
+    assert len(cell_errs) == 1 and "bad_cell" in cell_errs[0]
+    ci_errs: list[str] = []
+    pk.check_no_inverted_cis(
+        {"a_ci95": [1.0, 2.0], "nested": [{"b_ci95": [5.0, 4.0]}]}, "root", ci_errs
+    )
+    assert len(ci_errs) == 1 and "b_ci95" in ci_errs[0]
 
     sample_tex = (
         "\\begin{table}[t]\n"
@@ -763,6 +785,69 @@ def test_live_repo_papers_longitudinal_and_number_verification() -> None:
         )
         assert not any(
             n.endswith((".aux", ".log", ".out", ".blg", ".png")) for n in ma_names
+        )
+        for member in tf.getmembers():
+            if member.isfile() and member.name.endswith(
+                (".tex", ".sty", ".bib", ".bbl")
+            ):
+                extracted = tf.extractfile(member)
+                assert extracted is not None
+                body = extracted.read().decode("utf-8", errors="ignore")
+                assert "/Users/" not in body, f"Local path leak in {member.name}"
+
+    # 6. Sign Before Fit: all 8 gates, 3-round unanimous-accept longitudinal quality history,
+    #    strict readability, title parity, Tables 1-6 JSON/LaTeX verifier, & arXiv tarball
+    sbf_dir = Path("paper/sign_before_fit")
+    sbf_snap = pk.snapshot_manuscript_quality(
+        sbf_dir,
+        require_ascii_primary=True,
+        require_proofs=True,
+        strict_tone=True,
+        forbid_today=True,
+    )
+    assert sbf_snap["passed"], (
+        f"sign_before_fit snapshot failed: gates={sbf_snap['snapshot']['gates']} "
+        f"regressions={sbf_snap['regressions']}"
+    )
+    assert sbf_snap["review_progression"]["round_count"] >= 3
+    assert sbf_snap["review_progression"]["latest_mean"] >= 9.0
+    assert sbf_snap["review_progression"]["regressions"] == []
+    sbf_hist = json.loads(
+        (sbf_dir / "paper_quality_history.json").read_text(encoding="utf-8")
+    )
+    sbf_latest_round = sbf_hist["review_rounds"][-1]
+    assert sbf_latest_round["p0_open"] == 0
+    assert sbf_latest_round["p1_open"] == 0
+    assert "Strong Recommend" in sbf_latest_round["decision"]
+    sbf_parity = pk.check_title_parity(sbf_dir)
+    assert sbf_parity["passed"], (
+        f"sign_before_fit title parity failed: {sbf_parity['mismatches']}"
+    )
+    sbf_read = pk.audit_readability(sbf_dir / "sign_before_fit.tex", strict=True)
+    assert sbf_read["passed"], (
+        f"sign_before_fit readability failed: {sbf_read['errors']}"
+    )
+    v_sbf_spec = importlib.util.spec_from_file_location(
+        "verify_sign_before_fit_numbers",
+        Path("scripts/verify_sign_before_fit_numbers.py").resolve(),
+    )
+    assert v_sbf_spec is not None and v_sbf_spec.loader is not None
+    v_sbf_mod = importlib.util.module_from_spec(v_sbf_spec)
+    v_sbf_spec.loader.exec_module(v_sbf_mod)
+    assert v_sbf_mod.main() == 0
+
+    sbf_tar = sbf_dir / "arxiv_submission_sign_before_fit.tar.gz"
+    assert sbf_tar.is_file()
+    assert sbf_tar.stat().st_size <= 6 * 1024 * 1024
+    with tarfile.open(sbf_tar, "r:gz") as tf:
+        sbf_names = set(tf.getnames())
+        assert {"main.tex", "arxiv.sty", "references.bib", "main.bbl"} <= sbf_names
+        assert (
+            sum(1 for n in sbf_names if n.startswith("figures/") and n.endswith(".pdf"))
+            == 5
+        )
+        assert not any(
+            n.endswith((".aux", ".log", ".out", ".blg", ".png")) for n in sbf_names
         )
         for member in tf.getmembers():
             if member.isfile() and member.name.endswith(
