@@ -96,6 +96,9 @@ class PoseAugmentConfig:
     cutout_prob: float = 0.20
     anisotropic_scale_jitter: float = 0.0
     local_contrast_prob: float = 0.0
+    # FastPose v3 figure-ground polarity & bright-coat IR washout invariance (zero inference cost):
+    polarity_invert_prob: float = 0.0
+    bg_washout_prob: float = 0.0
 
 
 def adapt_augment_config_for_samples(
@@ -158,6 +161,8 @@ def adapt_augment_config_for_samples(
         cutout_prob=min(float(cfg.cutout_prob), 0.12),
         anisotropic_scale_jitter=cfg.anisotropic_scale_jitter,
         local_contrast_prob=cfg.local_contrast_prob,
+        polarity_invert_prob=getattr(cfg, "polarity_invert_prob", 0.0),
+        bg_washout_prob=getattr(cfg, "bg_washout_prob", 0.0),
     )
 
 
@@ -1399,6 +1404,41 @@ def _augment_pose_sample_impl(
                 np.uint8
             )
 
+    # 5. FastPose v3 figure-ground polarity & IR bright-coat washout invariance.
+    # Luminance inversion (255 - I) preserves 100% of geometric contours and keypoint coordinates
+    # while transforming dark-on-light animals into light-on-dark (and bright-on-bright) coats.
+    # Polarity inversion and IR washout are mutually exclusive so a single frame is never
+    # double-corrupted, preserving clean foreground/background detector recall.
+    pol_prob = max(0.0, float(getattr(cfg, "polarity_invert_prob", 0.0) or 0.0))
+    wash_prob = max(0.0, float(getattr(cfg, "bg_washout_prob", 0.0) or 0.0))
+    if pol_prob > 0.0 or wash_prob > 0.0:
+        r_pol = float(rng.random())
+        if r_pol < pol_prob:
+            if float(rng.random()) < 0.75:
+                # Full luminance inversion (with optional monochrome conversion matching IR cameras).
+                inv = 255 - img
+                if float(rng.random()) < 0.30:
+                    gray = cv2.cvtColor(inv, cv2.COLOR_RGB2GRAY)
+                    inv = np.repeat(gray[:, :, None], 3, axis=2)
+                img = inv
+            else:
+                # Soft inverted-contrast blend (partial polarity flip + monochrome IR shift).
+                gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY).astype(np.float32)
+                inv_g = 255.0 - gray
+                gain = float(rng.uniform(0.65, 0.95))
+                bias = float(rng.uniform(12.0, 50.0))
+                out_g = np.clip(inv_g * gain + bias, 0.0, 255.0).astype(np.uint8)
+                img = np.repeat(out_g[:, :, None], 3, axis=2)
+        elif r_pol < pol_prob + wash_prob:
+            # Simulate bright-on-bright IR bedding washout (high luminance floor + mild contrast drop).
+            gain = float(rng.uniform(0.65, 0.90))
+            floor_lift = float(rng.uniform(25.0, 68.0))
+            arr_f = img.astype(np.float32)
+            if float(rng.random()) < 0.35:
+                g_f = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY).astype(np.float32)
+                arr_f = np.repeat(g_f[:, :, None], 3, axis=2)
+            img = np.clip(arr_f * gain + floor_lift, 0.0, 255.0).astype(np.uint8)
+
     return img, kps, def_m
 
 
@@ -1427,8 +1467,17 @@ def draw_gaussian_2d(
     cx: float,
     cy: float,
     sigma: float,
+    *,
+    unbiased: bool = False,
 ) -> None:
-    """In-place max-blend a 2D Gaussian peak centered at integer ``(int(cx), int(cy))``."""
+    """In-place max-blend a 2D Gaussian peak.
+
+    When ``unbiased=False`` (v2 default), centers the Gaussian at integer ``(round(cx), round(cy))``.
+    When ``unbiased=True`` (FastPose v3), centers at exact continuous ``(cx, cy)`` and normalizes
+    by the nearest integer grid value so ``heatmap[iy, ix] == 1.0`` (preserving exact focal-loss
+    positive anchors) while ``log(heatmap)`` keeps identical first and second spatial derivatives
+    to the exact continuous Gaussian for DARK quadratic Taylor decoding.
+    """
     h, w = int(heatmap.shape[0]), int(heatmap.shape[1])
     ix = int(round(cx))
     iy = int(round(cy))
@@ -1441,9 +1490,18 @@ def draw_gaussian_2d(
     y1 = min(h - 1, iy + radius)
     if x1 < x0 or y1 < y0:
         return
-    xs = np.arange(x0, x1 + 1, dtype=np.float32) - float(ix)
-    ys = np.arange(y0, y1 + 1, dtype=np.float32) - float(iy)
-    g = np.exp(-(xs[None, :] ** 2 + ys[:, None] ** 2) / (2.0 * float(sigma) ** 2))
+    inv_2s2 = 1.0 / (2.0 * float(sigma) ** 2)
+    if unbiased:
+        xs = np.arange(x0, x1 + 1, dtype=np.float32) - float(cx)
+        ys = np.arange(y0, y1 + 1, dtype=np.float32) - float(cy)
+        d2 = xs[None, :] ** 2 + ys[:, None] ** 2
+        d2_peak = float(ix - float(cx)) ** 2 + float(iy - float(cy)) ** 2
+        g = np.minimum(1.0, np.exp(-(d2 - d2_peak) * inv_2s2)).astype(np.float32)
+        g[iy - y0, ix - x0] = 1.0
+    else:
+        xs = np.arange(x0, x1 + 1, dtype=np.float32) - float(ix)
+        ys = np.arange(y0, y1 + 1, dtype=np.float32) - float(iy)
+        g = np.exp(-(xs[None, :] ** 2 + ys[:, None] ** 2) * inv_2s2)
     patch = heatmap[y0 : y1 + 1, x0 : x1 + 1]
     np.maximum(patch, g, out=patch)
 
@@ -1458,6 +1516,7 @@ def build_single_targets(
     sigma_hm: Optional[float] = None,
     sigma_simcc: float = 3.0,
     defined_mask: Optional[np.ndarray] = None,
+    unbiased_gaussian: bool = False,
 ) -> Dict[str, torch.Tensor]:
     """Build single-animal supervision tensors (supports stride-2 or stride-4 heatmaps)."""
     h_in, w_in = int(input_hw[0]), int(input_hw[1])
@@ -1503,7 +1562,9 @@ def build_single_targets(
             coords[ki, 1] = y
             gx = x / float(eff_stride) - 0.5
             gy = y / float(eff_stride) - 0.5
-            draw_gaussian_2d(hm[ki], gx, gy, eff_sigma)
+            draw_gaussian_2d(
+                hm[ki], gx, gy, eff_sigma, unbiased=bool(unbiased_gaussian)
+            )
 
             gx_1d = np.exp(-((xs_grid - x) ** 2) * inv_2s2)
             gy_1d = np.exp(-((ys_grid - y) ** 2) * inv_2s2)
@@ -1533,6 +1594,9 @@ def build_multi_targets(
     kp_offset_radius: int = 1,
     defined_mask: Optional[np.ndarray] = None,
     center_keypoint_indices: Optional[Sequence[int]] = None,
+    unbiased_gaussian: bool = False,
+    center_mode: str = "bbox",
+    kp_offset_max: float = 0.75,
 ) -> Dict[str, torch.Tensor]:
     """Build single-stage multi-animal CenterPose (stride-4) + Local Heatmap Snap (stride-2/4) targets.
 
@@ -1577,6 +1641,8 @@ def build_multi_targets(
     center_offsets = np.zeros((2 * k, h_c, w_c), dtype=np.float32)
     center_mask = np.zeros((1, h_c, w_c), dtype=np.float32)
     center_kp_valid = np.zeros((k, h_c, w_c), dtype=np.float32)
+    center_scale = np.ones((2, h_c, w_c), dtype=np.float32)
+    center_area = np.ones((1, h_c, w_c), dtype=np.float32)
     kp_hm = np.zeros((k, h_k, w_k), dtype=np.float32)
     kp_offsets = np.zeros((2 * k, h_k, w_k), dtype=np.float32)
     kp_off_mask = np.zeros((k, h_k, w_k), dtype=np.float32)
@@ -1584,11 +1650,15 @@ def build_multi_targets(
     center_owner_dist = np.full((h_c, w_c), float("inf"), dtype=np.float32)
     kp_owner_dist = np.full((k, h_k, w_k), float("inf"), dtype=np.float32)
 
-    # Pass 1: Gather valid instances and centers for inter-instance adaptive spacing.
+    # Pass 1: Gather valid instances, centers, and characteristic COCO OKS scales.
     inst_records: List[
-        Tuple[float, float, int, int, List[Tuple[int, float, float]]]
+        Tuple[
+            float, float, int, int, float, float, float, List[Tuple[int, float, float]]
+        ]
     ] = []
     kp_positions_by_type: List[List[Tuple[float, float]]] = [[] for _ in range(k)]
+    cmode = str(center_mode or "bbox").strip().lower()
+    off_clip = max(0.75, float(kp_offset_max))
 
     for inst_i in range(int(kps_xyv.shape[0])):
         inst = kps_xyv[inst_i]
@@ -1613,13 +1683,25 @@ def build_multi_targets(
 
         xs = [p[1] for p in center_pts]
         ys = [p[2] for p in center_pts]
-        cx_px = 0.5 * (min(xs) + max(xs))
-        cy_px = 0.5 * (min(ys) + max(ys))
+        if cmode == "anatomical_centroid":
+            # Core-body centroid stays anchored on torso even during curled C-shape postures.
+            cx_px = float(sum(xs)) / float(len(xs))
+            cy_px = float(sum(ys)) / float(len(ys))
+        else:
+            cx_px = 0.5 * (min(xs) + max(xs))
+            cy_px = 0.5 * (min(ys) + max(ys))
+        all_xs = [p[1] for p in valid_pts]
+        all_ys = [p[2] for p in valid_pts]
+        bw_g = max(2.0, (max(all_xs) - min(all_xs)) / float(stride))
+        bh_g = max(2.0, (max(all_ys) - min(all_ys)) / float(stride))
+        diag_g = math.hypot(bw_g, bh_g)
+        area_g = max(16.0, bw_g * bh_g, (0.5 * diag_g) ** 2)
+
         cx_g = cx_px / float(stride) - 0.5
         cy_g = cy_px / float(stride) - 0.5
         cxi = max(0, min(w_c - 1, int(round(cx_g))))
         cyi = max(0, min(h_c - 1, int(round(cy_g))))
-        inst_records.append((cx_g, cy_g, cxi, cyi, valid_pts))
+        inst_records.append((cx_g, cy_g, cxi, cyi, bw_g, bh_g, area_g, valid_pts))
         for ki, px, py in valid_pts:
             kp_positions_by_type[ki].append(
                 (px / float(eff_kp_stride) - 0.5, py / float(eff_kp_stride) - 0.5)
@@ -1628,17 +1710,25 @@ def build_multi_targets(
     k_rad = max(0, int(kp_offset_radius))
 
     # Pass 2: Render adaptive center & keypoint heatmaps and nearest-owner offset fields.
-    for idx_i, (cx_g, cy_g, cxi, cyi, valid_pts) in enumerate(inst_records):
+    for idx_i, (cx_g, cy_g, cxi, cyi, bw_g, bh_g, area_g, valid_pts) in enumerate(
+        inst_records
+    ):
         sig_c = float(sigma_center)
         if bool(adaptive_sigma) and len(inst_records) > 1:
             d_nn = min(
                 math.hypot(cx_g - ox_g, cy_g - oy_g)
-                for idx_j, (ox_g, oy_g, _oxi, _oyi, _vp) in enumerate(inst_records)
+                for idx_j, (ox_g, oy_g, *_rest) in enumerate(inst_records)
                 if idx_j != idx_i
             )
             if math.isfinite(d_nn):
                 sig_c = max(0.75, min(sig_c, 0.32 * d_nn))
-        draw_gaussian_2d(center_hm[0], float(cxi), float(cyi), sig_c)
+        draw_gaussian_2d(
+            center_hm[0],
+            float(cx_g) if unbiased_gaussian else float(cxi),
+            float(cy_g) if unbiased_gaussian else float(cyi),
+            sig_c,
+            unbiased=bool(unbiased_gaussian),
+        )
 
         for dy in (-1, 0, 1):
             ny = cyi + dy
@@ -1653,6 +1743,9 @@ def build_multi_targets(
                     continue
                 center_owner_dist[ny, nx] = float(d_own)
                 center_mask[0, ny, nx] = 1.0
+                center_scale[0, ny, nx] = float(bw_g)
+                center_scale[1, ny, nx] = float(bh_g)
+                center_area[0, ny, nx] = float(area_g)
                 center_kp_valid[:, ny, nx] = 0.0
                 for ki, px, py in valid_pts:
                     kp_gx = px / float(stride) - 0.5
@@ -1661,7 +1754,7 @@ def build_multi_targets(
                     center_offsets[2 * ki + 1, ny, nx] = kp_gy - float(ny)
                     center_kp_valid[ki, ny, nx] = 1.0
 
-        # High-resolution (stride-2) local keypoint heatmaps + nearest-owner neighborhood offsets.
+        # High-resolution (stride-2/4) local keypoint heatmaps + nearest-owner neighborhood offsets.
         for ki, px, py in valid_pts:
             kp_gx = px / float(eff_kp_stride) - 0.5
             kp_gy = py / float(eff_kp_stride) - 0.5
@@ -1677,7 +1770,13 @@ def build_multi_targets(
                 ]
                 if others:
                     sig_k = max(0.85, min(sig_k, 0.32 * min(others)))
-            draw_gaussian_2d(kp_hm[ki], float(kxi), float(kyi), sig_k)
+            draw_gaussian_2d(
+                kp_hm[ki],
+                float(kp_gx) if unbiased_gaussian else float(kxi),
+                float(kp_gy) if unbiased_gaussian else float(kyi),
+                sig_k,
+                unbiased=bool(unbiased_gaussian),
+            )
 
             for dy in range(-k_rad, k_rad + 1):
                 ny = kyi + dy
@@ -1692,17 +1791,17 @@ def build_multi_targets(
                         continue
                     kp_owner_dist[ki, ny, nx] = float(d_kown)
                     kp_offsets[2 * ki, ny, nx] = float(
-                        np.clip(kp_gx - float(nx), -0.75, 0.75)
+                        np.clip(kp_gx - float(nx), -off_clip, off_clip)
                     )
                     kp_offsets[2 * ki + 1, ny, nx] = float(
-                        np.clip(kp_gy - float(ny), -0.75, 0.75)
+                        np.clip(kp_gy - float(ny), -off_clip, off_clip)
                     )
                     kp_off_mask[ki, ny, nx] = 1.0
 
     # Pass 3: Carve Voronoi separation troughs between close-contact animal centers
     # so penalty-reduced focal loss strongly suppresses merged double-hump bridges.
     if bool(adaptive_sigma) and len(inst_records) > 1:
-        peak_cells = {(cxi, cyi) for _cx, _cy, cxi, cyi, _vp in inst_records}
+        peak_cells = {(rec[2], rec[3]) for rec in inst_records}
         for i in range(len(inst_records)):
             cxi_a, cyi_a = inst_records[i][2], inst_records[i][3]
             for j in range(i + 1, len(inst_records)):
@@ -1728,6 +1827,8 @@ def build_multi_targets(
         "center_offsets": torch.from_numpy(center_offsets),
         "center_mask": torch.from_numpy(center_mask),
         "center_kp_valid": torch.from_numpy(center_kp_valid),
+        "center_scale": torch.from_numpy(center_scale),
+        "center_area": torch.from_numpy(center_area),
         "kp_hm": torch.from_numpy(kp_hm),
         "kp_offsets": torch.from_numpy(kp_offsets),
         "kp_off_mask": torch.from_numpy(kp_off_mask),
@@ -1757,6 +1858,9 @@ class FastPoseTorchDataset(Dataset):
         kp_offset_radius: int = 1,
         center_keypoint_indices: Optional[Sequence[int]] = None,
         preprocess_mode: str = "standard",
+        unbiased_gaussian: bool = False,
+        center_mode: str = "bbox",
+        kp_offset_max: float = 0.75,
     ) -> None:
         self.samples = list(samples)
         self.mode = str(mode).strip().lower()
@@ -1780,6 +1884,9 @@ class FastPoseTorchDataset(Dataset):
             else None
         )
         self.preprocess_mode = str(preprocess_mode or "standard").strip().lower()
+        self.unbiased_gaussian = bool(unbiased_gaussian)
+        self.center_mode = str(center_mode or "bbox").strip().lower()
+        self.kp_offset_max = float(kp_offset_max)
 
     def set_epoch(self, epoch: int) -> None:
         self._epoch = int(epoch)
@@ -1841,6 +1948,7 @@ class FastPoseTorchDataset(Dataset):
                 kp_stride=self.kp_stride,
                 num_keypoints=self.num_keypoints,
                 defined_mask=def_mask,
+                unbiased_gaussian=self.unbiased_gaussian,
             )
         else:
             targets = build_multi_targets(
@@ -1855,6 +1963,9 @@ class FastPoseTorchDataset(Dataset):
                 kp_offset_radius=self.kp_offset_radius,
                 defined_mask=def_mask,
                 center_keypoint_indices=self.center_keypoint_indices,
+                unbiased_gaussian=self.unbiased_gaussian,
+                center_mode=self.center_mode,
+                kp_offset_max=self.kp_offset_max,
             )
         return {
             "image": x_tensor,

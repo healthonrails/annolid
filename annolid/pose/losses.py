@@ -80,9 +80,13 @@ def bone_vector_loss(
     valid_mask: torch.Tensor,
     edges: Sequence[Tuple[int, int]],
     *,
-    norm_scale: float = 1.0,
+    norm_scale: float | torch.Tensor = 1.0,
 ) -> torch.Tensor:
-    """Fully vectorized skeleton bone-vector consistency loss (zero GPU-CPU syncs)."""
+    """Fully vectorized skeleton bone-vector consistency loss (zero GPU-CPU syncs).
+
+    ``norm_scale`` may be a scalar float (frame-level normalization) or a per-instance
+    tensor broadcastable to ``pred_coords[..., :1, :1]`` (instance-scale normalization).
+    """
     k = int(pred_coords.shape[-2])
     valid_edges = [
         (int(a), int(b)) for a, b in edges if 0 <= int(a) < k and 0 <= int(b) < k
@@ -95,7 +99,12 @@ def bone_vector_loss(
     dst = torch.tensor(
         [e[1] for e in valid_edges], device=pred_coords.device, dtype=torch.long
     )
-    scale = max(float(norm_scale), 1.0)
+    if isinstance(norm_scale, torch.Tensor):
+        scale: float | torch.Tensor = torch.clamp(
+            norm_scale.to(device=pred_coords.device, dtype=pred_coords.dtype), min=1.0
+        )
+    else:
+        scale = max(float(norm_scale), 1.0)
     pair_valid = (
         valid_mask.index_select(-1, src) * valid_mask.index_select(-1, dst)
     ).to(pred_coords.dtype)
@@ -109,7 +118,7 @@ def bone_vector_loss(
 
 
 class FastPoseLoss(nn.Module):
-    """Unified composite loss for ``single`` and ``multi`` FastPoseNet v2 modes."""
+    """Unified composite loss for ``single`` and ``multi`` FastPoseNet v2/v3 modes."""
 
     def __init__(
         self,
@@ -120,6 +129,10 @@ class FastPoseLoss(nn.Module):
         stride: int = 4,
         bone_weight: Optional[float] = None,
         center_offset_beta: float = 0.012,
+        scale_normalized_loss: bool = False,
+        oks_weight: float = 0.0,
+        oks_sigma: float = 0.10,
+        scale_weight: float = 0.0,
     ) -> None:
         super().__init__()
         self.mode = str(mode).strip().lower()
@@ -128,6 +141,10 @@ class FastPoseLoss(nn.Module):
         self.stride = int(stride)
         self.bone_weight = None if bone_weight is None else float(bone_weight)
         self.center_offset_beta = float(center_offset_beta)
+        self.scale_normalized_loss = bool(scale_normalized_loss)
+        self.oks_weight = float(oks_weight)
+        self.oks_sigma = float(oks_sigma)
+        self.scale_weight = float(scale_weight)
 
     def forward(
         self,
@@ -271,27 +288,71 @@ class FastPoseLoss(nn.Module):
         gt_coff = targets["center_offsets"].reshape(b, k, 2, hc, wc)
         grid_scale = float(max(hc, wc))
         c_denom = torch.clamp(c_valid.sum(), min=1.0)
-        coff_loss = (
-            F.smooth_l1_loss(
-                pred_coff / grid_scale,
-                gt_coff / grid_scale,
-                beta=self.center_offset_beta,
-                reduction="none",
-            ).sum(dim=2)
-            * c_valid
-        ).sum() / c_denom
+
+        c_area = targets.get("center_area")
+        if self.scale_normalized_loss and c_area is not None:
+            # Per-instance characteristic scale s_i = sqrt(max(A_i, 16)) in stride-4 grid cells,
+            # giving small animals (Openfield/TriMouse) identical relative gradient strength to MARS.
+            inst_scale = torch.sqrt(
+                torch.clamp(c_area.to(pred_coff.dtype), min=16.0)
+            ).unsqueeze(2)  # (B, 1, 1, H_c, W_c)
+            eff_beta = max(float(self.center_offset_beta), 0.04)
+            coff_loss = (
+                F.smooth_l1_loss(
+                    pred_coff / inst_scale,
+                    gt_coff / inst_scale,
+                    beta=eff_beta,
+                    reduction="none",
+                ).sum(dim=2)
+                * c_valid
+            ).sum() / c_denom
+        else:
+            coff_loss = (
+                F.smooth_l1_loss(
+                    pred_coff / grid_scale,
+                    gt_coff / grid_scale,
+                    beta=self.center_offset_beta,
+                    reduction="none",
+                ).sum(dim=2)
+                * c_valid
+            ).sum() / c_denom
+
+        # Optional direct differentiable COCO OKS loss on active center proposals.
+        if self.oks_weight > 0.0 and c_area is not None:
+            area_b = torch.clamp(
+                c_area.to(pred_coff.dtype), min=16.0
+            )  # (B, 1, H_c, W_c)
+            d2 = ((pred_coff - gt_coff) ** 2).sum(dim=2)  # (B, K, H_c, W_c)
+            oks_denom = 2.0 * area_b * ((2.0 * self.oks_sigma) ** 2)
+            oks_sim = torch.exp(-d2 / torch.clamp(oks_denom, min=1e-4))
+            oks_loss = ((1.0 - oks_sim) * c_valid).sum() / c_denom
+        else:
+            oks_loss = pred_coff.new_tensor(0.0)
 
         active_cells = c_valid.sum(dim=1) > 0.5
         p_act = pred_coff.permute(0, 3, 4, 1, 2)[active_cells]
         if p_act.shape[0] > 0:
             g_act = gt_coff.permute(0, 3, 4, 1, 2)[active_cells]
             v_act = c_valid.permute(0, 2, 3, 1)[active_cells]
+            if self.scale_normalized_loss and c_area is not None:
+                s_act = (
+                    torch.sqrt(
+                        torch.clamp(
+                            c_area[:, 0].to(pred_coff.dtype)[active_cells], min=16.0
+                        )
+                    )
+                    .unsqueeze(-1)
+                    .unsqueeze(-1)
+                )
+                b_norm: float | torch.Tensor = s_act
+            else:
+                b_norm = grid_scale
             b_loss = bone_vector_loss(
                 p_act,
                 g_act,
                 v_act,
                 self.skeleton_edges,
-                norm_scale=grid_scale,
+                norm_scale=b_norm,
             )
         else:
             b_loss = pred_coff.new_tensor(0.0)
@@ -307,7 +368,24 @@ class FastPoseLoss(nn.Module):
             c_mask_exp.sum(), min=1.0
         )
 
-        # High-resolution (stride-2) local keypoint sub-pixel offsets.
+        # Optional per-instance (w_grid, h_grid) log-scale regression at active centers.
+        if (
+            self.scale_weight > 0.0
+            and "center_scale" in outputs
+            and "center_scale" in targets
+        ):
+            pred_sc = torch.log(torch.clamp(outputs["center_scale"], min=1.0))
+            gt_sc = torch.log(
+                torch.clamp(targets["center_scale"].to(pred_sc.dtype), min=1.0)
+            )
+            sc_mask = c_mask.expand(-1, 2, -1, -1)
+            scale_loss = (
+                F.smooth_l1_loss(pred_sc, gt_sc, beta=0.1, reduction="none") * sc_mask
+            ).sum() / torch.clamp(sc_mask.sum(), min=1.0)
+        else:
+            scale_loss = pred_coff.new_tensor(0.0)
+
+        # High-resolution (stride-2/4) local keypoint sub-pixel offsets.
         k_mask = targets["kp_off_mask"].to(outputs["kp_offsets"].dtype)
         if dm4 is not None:
             k_mask = k_mask * dm4.to(k_mask.dtype)
@@ -319,13 +397,19 @@ class FastPoseLoss(nn.Module):
             * k_mask
         ).sum() / torch.clamp(k_mask.sum(), min=1.0)
 
-        bw_multi = 18.0 if self.bone_weight is None else self.bone_weight
+        coff_w = 5.5 if (self.scale_normalized_loss and c_area is not None) else 40.0
+        default_bw = (
+            2.5 if (self.scale_normalized_loss and c_area is not None) else 18.0
+        )
+        bw_multi = default_bw if self.bone_weight is None else self.bone_weight
         total = (
             1.5 * c_hm_loss
             + 2.5 * k_hm_loss
-            + 40.0 * coff_loss
+            + coff_w * coff_loss
             + bw_multi * b_loss
             + 0.8 * c_vis_loss
             + 5.0 * koff_loss
+            + self.oks_weight * oks_loss
+            + self.scale_weight * scale_loss
         )
         return total, {}

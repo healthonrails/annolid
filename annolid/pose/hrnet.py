@@ -187,6 +187,9 @@ class TopDownTrainConfig:
     brightness_jitter: float = 0.22
     contrast_jitter: float = 0.22
     gamma_jitter: float = 0.22
+    polarity_invert_prob: float = 0.0
+    bg_washout_prob: float = 0.0
+    select_best_on_val: bool = True
 
 
 @dataclass
@@ -692,6 +695,8 @@ class _TopDownCropDataset(Dataset):
         brightness_jitter: float = 0.22,
         contrast_jitter: float = 0.22,
         gamma_jitter: float = 0.22,
+        polarity_invert_prob: float = 0.0,
+        bg_washout_prob: float = 0.0,
         defined_occluded_weight: float = 0.0,
         seed: int = 42,
         cache_images: bool = True,
@@ -717,6 +722,8 @@ class _TopDownCropDataset(Dataset):
         self.brightness_jitter = float(brightness_jitter)
         self.contrast_jitter = float(contrast_jitter)
         self.gamma_jitter = float(gamma_jitter)
+        self.polarity_invert_prob = float(polarity_invert_prob)
+        self.bg_washout_prob = float(bg_washout_prob)
         self.defined_occluded_weight = float(defined_occluded_weight)
         self._base_seed = int(seed)
         self._epoch = 0
@@ -880,6 +887,38 @@ class _TopDownCropDataset(Dataset):
                 )
                 img_f = np.power(img_f / 255.0, gamma) * 255.0
             crop_img = np.clip(img_f, 0.0, 255.0).astype(np.uint8)
+            if self.polarity_invert_prob > 0.0 or self.bg_washout_prob > 0.0:
+                r_pol = float(rng.random())
+                if r_pol < self.polarity_invert_prob:
+                    if float(rng.random()) < 0.75:
+                        inv = 255 - crop_img
+                        if float(rng.random()) < 0.30:
+                            g_inv = cv2.cvtColor(inv, cv2.COLOR_RGB2GRAY)
+                            inv = np.repeat(g_inv[:, :, None], 3, axis=2)
+                        crop_img = inv
+                    else:
+                        g_f = cv2.cvtColor(crop_img, cv2.COLOR_RGB2GRAY).astype(
+                            np.float32
+                        )
+                        inv_g = 255.0 - g_f
+                        gain = float(rng.uniform(0.65, 0.95))
+                        bias = float(rng.uniform(12.0, 50.0))
+                        out_g = np.clip(inv_g * gain + bias, 0.0, 255.0).astype(
+                            np.uint8
+                        )
+                        crop_img = np.repeat(out_g[:, :, None], 3, axis=2)
+                elif r_pol < self.polarity_invert_prob + self.bg_washout_prob:
+                    gain = float(rng.uniform(0.65, 0.90))
+                    floor_lift = float(rng.uniform(25.0, 68.0))
+                    arr_w = crop_img.astype(np.float32)
+                    if float(rng.random()) < 0.35:
+                        gw = cv2.cvtColor(crop_img, cv2.COLOR_RGB2GRAY).astype(
+                            np.float32
+                        )
+                        arr_w = np.repeat(gw[:, :, None], 3, axis=2)
+                    crop_img = np.clip(arr_w * gain + floor_lift, 0.0, 255.0).astype(
+                        np.uint8
+                    )
 
         # Build unbiased UDP Gaussian target heatmaps & exact 3-state gradient mask weights.
         hh, ww = self.hm_hw
@@ -981,14 +1020,26 @@ def load_topdown_init_weights(
 
 
 def _create_topdown_ort_session(
-    onnx_path: Path, *, ort_provider: str = "auto"
+    onnx_path: Path,
+    *,
+    ort_provider: str = "auto",
+    ort_num_threads: Optional[int] = None,
+    ort_allow_spinning: Optional[bool] = None,
 ) -> Tuple[Any, str]:
     import onnxruntime as ort
 
     sess_opts = ort.SessionOptions()
     sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-    sess_opts.intra_op_num_threads = _optimal_ort_cpu_threads()
+    sess_opts.intra_op_num_threads = (
+        max(1, int(ort_num_threads))
+        if ort_num_threads is not None
+        else _optimal_ort_cpu_threads()
+    )
     sess_opts.inter_op_num_threads = 1
+    if ort_allow_spinning is not None:
+        sess_opts.add_session_config_entry(
+            "session.intra_op.allow_spinning", "1" if ort_allow_spinning else "0"
+        )
     avail = set(ort.get_available_providers())
     req = str(ort_provider or "auto").strip().lower()
     if req == "cpu":
@@ -1021,6 +1072,8 @@ class TopDownPosePredictor:
         backend: str = "auto",
         device: str = "auto",
         ort_provider: str = "auto",
+        ort_num_threads: Optional[int] = None,
+        ort_allow_spinning: Optional[bool] = None,
         flip_tta: bool = True,
         use_dark: bool = True,
         kp_threshold: float = 0.0,
@@ -1059,7 +1112,10 @@ class TopDownPosePredictor:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
             self.config = TopDownPoseConfig.from_dict(meta["config"])
             self._ort_session, self.active_provider = _create_topdown_ort_session(
-                self.weights_path, ort_provider=ort_provider
+                self.weights_path,
+                ort_provider=ort_provider,
+                ort_num_threads=ort_num_threads,
+                ort_allow_spinning=ort_allow_spinning,
             )
             self._ort_input_name = self._ort_session.get_inputs()[0].name
         else:
@@ -1850,6 +1906,8 @@ def train_topdown_pose(
         brightness_jitter=float(cfg.brightness_jitter),
         contrast_jitter=float(cfg.contrast_jitter),
         gamma_jitter=float(cfg.gamma_jitter),
+        polarity_invert_prob=float(cfg.polarity_invert_prob),
+        bg_washout_prob=float(cfg.bg_washout_prob),
         defined_occluded_weight=float(cfg.defined_occluded_weight),
         seed=int(cfg.seed),
     )
@@ -1899,12 +1957,16 @@ def train_topdown_pose(
         num_workers=int(cfg.num_workers),
         drop_last=False,
     )
-    va_loader = DataLoader(
-        va_ds,
-        batch_size=max(1, min(int(cfg.batch_size), len(va_ds))),
-        shuffle=False,
-        num_workers=int(cfg.num_workers),
-        drop_last=False,
+    va_loader: Optional[DataLoader] = (
+        DataLoader(
+            va_ds,
+            batch_size=max(1, min(int(cfg.batch_size), len(va_ds))),
+            shuffle=False,
+            num_workers=int(cfg.num_workers),
+            drop_last=False,
+        )
+        if len(va_ds) > 0
+        else None
     )
 
     criterion = TopDownHeatmapLoss()
@@ -2010,7 +2072,11 @@ def train_topdown_pose(
             "train_loss": round(train_loss, 7),
         }
 
-        if ep % val_every == 0 or ep == total_epochs:
+        if (
+            va_loader is not None
+            and bool(cfg.select_best_on_val)
+            and (ep % val_every == 0 or ep == total_epochs)
+        ):
             eval_model = ema.ema if (ema is not None and ema.updates > 0) else model
             eval_model.eval()
             va_loss_sum = 0.0
@@ -2068,8 +2134,9 @@ def train_topdown_pose(
     last_state = {
         k: v.detach().cpu().clone() for k, v in final_model.state_dict().items()
     }
-    if best_state is None:
+    if best_state is None or not bool(cfg.select_best_on_val):
         best_state = last_state
+        best_epoch = total_epochs
 
     best_ckpt = out_dir / "best.pt"
     last_ckpt = out_dir / "last.pt"

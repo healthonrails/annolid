@@ -98,6 +98,17 @@ class FastPoseConfig:
     pretrained: bool = False
     use_sppf: bool = True
     preprocess_mode: str = "standard"  # "standard" | "clahe" | "clahe_blend"
+    # FastPose v3 upgrades (all default to v2 values for full checkpoint compatibility):
+    kp_offset_max: float = (
+        0.75  # v3 uses 1.55 so 3x3 neighbor offsets are never clipped
+    )
+    predict_scale: bool = (
+        False  # v3 adds 2-ch stride-4 (w_grid, h_grid) instance scale head
+    )
+    fuse_hrnet_s32: bool = False  # v3 fuses HRNet stage-4 stride-32 branch into s16
+    subpixel_mode: str = (
+        "centroid"  # "centroid" (v2) | "dark" (v3 quadratic Taylor + UDP flip)
+    )
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -115,6 +126,10 @@ class FastPoseConfig:
             "pretrained": bool(self.pretrained),
             "use_sppf": bool(self.use_sppf),
             "preprocess_mode": str(self.preprocess_mode),
+            "kp_offset_max": float(self.kp_offset_max),
+            "predict_scale": bool(self.predict_scale),
+            "fuse_hrnet_s32": bool(self.fuse_hrnet_s32),
+            "subpixel_mode": str(self.subpixel_mode),
         }
 
     @classmethod
@@ -143,7 +158,29 @@ class FastPoseConfig:
             pretrained=bool(data.get("pretrained", False)),
             use_sppf=bool(data.get("use_sppf", True)),
             preprocess_mode=str(data.get("preprocess_mode", "standard")),
+            kp_offset_max=float(data.get("kp_offset_max", 0.75)),
+            predict_scale=bool(data.get("predict_scale", False)),
+            fuse_hrnet_s32=bool(data.get("fuse_hrnet_s32", False)),
+            subpixel_mode=str(data.get("subpixel_mode", "centroid")),
         )
+
+
+def _fuse_conv1d_bn1d_weights(
+    conv: nn.Conv1d, bn: nn.BatchNorm1d
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Fold ``Conv1d + BatchNorm1d`` into equivalent ``(weight, bias)`` tensors."""
+    w = conv.weight
+    b = conv.bias if conv.bias is not None else torch.zeros(w.shape[0], device=w.device)
+    gamma = bn.weight
+    beta = bn.bias
+    mean = bn.running_mean
+    var = bn.running_var
+    eps = bn.eps
+    std = torch.sqrt(var + eps)
+    scale = gamma / std
+    w_fused = w * scale.reshape(-1, 1, 1)
+    b_fused = (b - mean) * scale + beta
+    return w_fused, b_fused
 
 
 def _fuse_conv_bn_weights(
@@ -618,6 +655,7 @@ class _HRNetEncoder(nn.Module):
         arch: str = "hrnet_w32",
         pretrained: bool = True,
         in_channels: int = 3,
+        fuse_s32: bool = False,
     ) -> None:
         super().__init__()
         try:
@@ -673,6 +711,16 @@ class _HRNetEncoder(nn.Module):
             self.stage4_channels[1],
             self.stage4_channels[2],
         )
+        self.fuse_s32 = bool(fuse_s32)
+        if self.fuse_s32:
+            self.s32_proj: Optional[ConvBNAct] = ConvBNAct(
+                self.stage4_channels[3],
+                self.stage4_channels[2],
+                kernel_size=1,
+                act=False,
+            )
+        else:
+            self.s32_proj = None
 
     def _run_stages(self, x: torch.Tensor) -> Tuple[torch.Tensor, List[torch.Tensor]]:
         s2 = self.act1(self.bn1(self.conv1(x)))
@@ -701,7 +749,24 @@ class _HRNetEncoder(nn.Module):
         self, x: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         s2, yl = self._run_stages(x)
-        return s2, yl[0], yl[1], yl[2]
+        s16 = yl[2]
+        if self.fuse_s32 and self.s32_proj is not None and len(yl) >= 4:
+            s32_p = self.s32_proj(yl[3])
+            h32, w32 = int(s32_p.shape[2]), int(s32_p.shape[3])
+            h16, w16 = int(s16.shape[2]), int(s16.shape[3])
+            if h32 * 2 == h16 and w32 * 2 == w16:
+                s32_up = F.interpolate(
+                    s32_p, scale_factor=2.0, mode="bilinear", align_corners=False
+                )
+            else:
+                s32_up = F.interpolate(
+                    s32_p,
+                    size=(h16, w16),
+                    mode="bilinear",
+                    align_corners=False,
+                )
+            s16 = s16 + s32_up
+        return s2, yl[0], yl[1], s16
 
     @torch.no_grad()
     def fuse(self) -> None:
@@ -886,11 +951,21 @@ class _SingleAnimalHead(nn.Module):
 
 
 class _MultiAnimalHead(nn.Module):
-    """Stride-4 Context CenterPose + Stride-2 High-Resolution Local Keypoint Heatmap & Offset head."""
+    """Stride-4 Context CenterPose + Stride-2/4 Local Keypoint Heatmap & Offset head."""
 
-    def __init__(self, kp_ch: int, ctx_ch: int, num_keypoints: int) -> None:
+    def __init__(
+        self,
+        kp_ch: int,
+        ctx_ch: int,
+        num_keypoints: int,
+        *,
+        kp_offset_max: float = 0.75,
+        predict_scale: bool = False,
+    ) -> None:
         super().__init__()
         self.num_keypoints = int(num_keypoints)
+        self.kp_offset_max = float(kp_offset_max)
+        self.predict_scale = bool(predict_scale)
 
         # Branch 1 (stride-4): fast dense residual tower on SPPF-enriched FPN features.
         self.center_tower = nn.Sequential(
@@ -910,7 +985,16 @@ class _MultiAnimalHead(nn.Module):
         )
         nn.init.constant_(self.center_kp_vis.bias, 0.0)
 
-        # Branch 2 (stride-2): lean high-resolution local keypoint heatmaps + sub-pixel offsets.
+        if self.predict_scale:
+            self.center_scale: Optional[nn.Conv2d] = nn.Conv2d(
+                ctx_ch, 2, kernel_size=1, bias=True
+            )
+            nn.init.zeros_(self.center_scale.weight)
+            nn.init.constant_(self.center_scale.bias, 1.5)
+        else:
+            self.center_scale = None
+
+        # Branch 2 (stride-2/4): lean high-resolution local keypoint heatmaps + sub-pixel offsets.
         self.kp_tower = nn.Sequential(
             ConvBNAct(kp_ch, kp_ch, kernel_size=3, act=True),
             ConvBNAct(kp_ch, kp_ch, kernel_size=3, act=True),
@@ -929,13 +1013,16 @@ class _MultiAnimalHead(nn.Module):
     ) -> Dict[str, torch.Tensor]:
         cf = self.center_tower(feat_ctx)
         kf = self.kp_tower(feat_kp)
-        return {
+        out = {
             "center_logits": self.center_hm(cf),
             "center_offsets": self.center_offsets(cf),
             "center_kp_vis": self.center_kp_vis(cf),
             "kp_logits": self.kp_hm(kf),
-            "kp_offsets": torch.tanh(self.kp_offsets(kf)) * 0.75,
+            "kp_offsets": torch.tanh(self.kp_offsets(kf)) * self.kp_offset_max,
         }
+        if self.predict_scale and self.center_scale is not None:
+            out["center_scale"] = F.softplus(self.center_scale(cf)) + 1.0
+        return out
 
 
 class FastPoseNet(nn.Module):
@@ -981,6 +1068,7 @@ class FastPoseNet(nn.Module):
                 arch=bb_name,
                 pretrained=bool(config.pretrained),
                 in_channels=int(config.in_channels),
+                fuse_s32=bool(config.fuse_hrnet_s32),
             )
             c0, c1, c2, c3 = self.encoder.out_channels
             fpn_dim = max(fpn_dim, 96 if bb_name == "hrnet_w32" else 64)
@@ -1041,7 +1129,13 @@ class FastPoseNet(nn.Module):
                 kp_head_dim, fpn_dim, config.num_keypoints, kp_stride=eff_kp_stride
             )
         else:
-            self.head = _MultiAnimalHead(kp_head_dim, fpn_dim, config.num_keypoints)
+            self.head = _MultiAnimalHead(
+                kp_head_dim,
+                fpn_dim,
+                config.num_keypoints,
+                kp_offset_max=float(config.kp_offset_max),
+                predict_scale=bool(config.predict_scale),
+            )
 
         self._is_fused = False
 
@@ -1095,13 +1189,35 @@ class FastPoseNet(nn.Module):
 
     @torch.no_grad()
     def fuse_for_inference(self) -> "FastPoseNet":
-        """Algebraically fuse all RepConv, Conv+BN, and encoder BN blocks for fast inference/ONNX."""
+        """Algebraically fuse all RepConv, Conv2d+BN2d, Conv1d+BN1d, and encoder BN blocks."""
         self.eval()
         if hasattr(self.encoder, "fuse"):
             self.encoder.fuse()
         for mod in self.modules():
             if isinstance(mod, (RepConvBlock, ConvBNAct)):
                 mod.fuse()
+            elif isinstance(mod, nn.Sequential):
+                for idx in range(len(mod) - 1):
+                    if isinstance(mod[idx], nn.Conv1d) and isinstance(
+                        mod[idx + 1], nn.BatchNorm1d
+                    ):
+                        conv1d = mod[idx]
+                        bn1d = mod[idx + 1]
+                        w, b = _fuse_conv1d_bn1d_weights(conv1d, bn1d)
+                        fused = nn.Conv1d(
+                            conv1d.in_channels,
+                            conv1d.out_channels,
+                            kernel_size=conv1d.kernel_size,
+                            stride=conv1d.stride,
+                            padding=conv1d.padding,
+                            dilation=conv1d.dilation,
+                            groups=conv1d.groups,
+                            bias=True,
+                        ).to(device=w.device, dtype=w.dtype)
+                        fused.weight.copy_(w)
+                        fused.bias.copy_(b)
+                        mod[idx] = fused
+                        mod[idx + 1] = nn.Identity()
         self._is_fused = True
         return self
 
@@ -1213,8 +1329,10 @@ def decode_multi_animal(
     use_kp_snap: bool = True,
     exclusive_assignment: str = "hungarian",
     pose_nms_oks: float = 0.70,
+    subpixel_mode: str = "centroid",
+    adaptive_snap: bool = False,
 ) -> List[List[Dict[str, Any]]]:
-    """Decode Stride-4 CenterPose + Stride-2 Local Keypoint Snap with Hungarian matching & Pose-OKS NMS."""
+    """Decode Stride-4 CenterPose + Stride-2/4 Local Keypoint Snap with Hungarian matching & Pose-OKS NMS."""
     import numpy as np
 
     from annolid.pose.predictor import _decode_multi_np
@@ -1235,4 +1353,6 @@ def decode_multi_animal(
         use_kp_snap=use_kp_snap,
         exclusive_assignment=exclusive_assignment,
         pose_nms_oks=pose_nms_oks,
+        subpixel_mode=subpixel_mode,
+        adaptive_snap=adaptive_snap,
     )

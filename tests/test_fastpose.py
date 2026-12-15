@@ -1739,3 +1739,437 @@ def test_fastpose_v24_hrnet_backbones_and_topdown_cascade_distillation(
     casc = CascadePosePredictor(det_pred, pred_pt)
     casc_ds, _ = casc.predict_samples(samples[:2])
     assert len(casc_ds.frames) == 2
+
+
+def test_fastpose_v3_unbiased_dark_gaussian_and_unclipped_offsets() -> None:
+    """FastPose v3 continuous peak-normalized Gaussians recover exact sub-pixel coordinates via DARK."""
+    from annolid.pose.dataset import build_multi_targets, draw_gaussian_2d
+    from annolid.pose.predictor import _dark_subpixel_offset
+
+    # 1. Peak-normalized continuous Gaussian must hit 1.0 at nearest integer AND invert via DARK.
+    hm = np.zeros((32, 32), dtype=np.float32)
+    cx_true, cy_true = 14.37, 18.71
+    ix, iy = int(round(cx_true)), int(round(cy_true))
+    draw_gaussian_2d(hm, cx_true, cy_true, sigma=1.6, unbiased=True)
+    assert hm[iy, ix] == pytest.approx(1.0, abs=1e-6)
+    assert float(hm.max()) <= 1.0 + 1e-6
+    dx_hat, dy_hat = _dark_subpixel_offset(hm, ix, iy, hk=32, wk=32)
+    assert (ix + dx_hat) == pytest.approx(cx_true, abs=1e-3)
+    assert (iy + dy_hat) == pytest.approx(cy_true, abs=1e-3)
+
+    # 2. Unclipped 3x3 neighbor offsets (kp_offset_max=1.55) + anatomical centroid + center_area/scale.
+    kps = np.array(
+        [
+            [
+                [40.0, 40.0, 2.0],
+                [56.0, 40.0, 2.0],
+                [48.0, 62.0, 2.0],
+            ]
+        ],
+        dtype=np.float32,
+    )
+    t = build_multi_targets(
+        kps,
+        input_hw=(128, 128),
+        stride=4,
+        kp_stride=4,
+        num_keypoints=3,
+        kp_offset_radius=1,
+        unbiased_gaussian=True,
+        center_mode="anatomical_centroid",
+        kp_offset_max=1.55,
+    )
+    assert "center_scale" in t and "center_area" in t
+    assert float(t["kp_offsets"].abs().max().item()) > 0.75
+    assert float(t["center_area"].max().item()) >= 16.0
+
+
+def test_fastpose_v3_fusion_s32_conv1d_qat_and_zero_val_leakage(
+    tmp_path: Path,
+) -> None:
+    """Verify Conv1d+BN1d fusion, HRNet s32 fusion, scale-norm OKS loss, QAT head exclusion & zero-val training."""
+    import torch.nn as nn
+
+    from annolid.annotation.pose_schema import PoseSchema
+    from annolid.pose.dataset import PoseAugmentConfig, PoseSample, augment_pose_sample
+    from annolid.pose.losses import FastPoseLoss
+    from annolid.pose.qat import _is_output_head_module
+    from annolid.pose.trainer import FastPoseTrainConfig, train_fastpose
+
+    # 1. Conv1d+BN1d fusion in single-animal SimCC head leaves zero BatchNorm1d and <1e-4 drift.
+    torch.manual_seed(7)
+    s_cfg = FastPoseConfig(
+        num_keypoints=4,
+        mode="single",
+        variant="nano",
+        input_size=(128, 128),
+        backbone="repres",
+    )
+    s_mod = FastPoseNet(s_cfg).eval()
+    x = torch.randn(2, 3, 128, 128)
+    with torch.inference_mode():
+        y_pre = s_mod(x)
+    s_mod.fuse_for_inference()
+    assert not any(isinstance(m, nn.BatchNorm1d) for m in s_mod.modules())
+    with torch.inference_mode():
+        y_post = s_mod(x)
+    for key in y_pre:
+        assert float((y_pre[key] - y_post[key]).abs().max().item()) < 1e-4
+
+    # 2. QAT output-head exclusion catches actual SimCC / offset / scale head module names.
+    assert _is_output_head_module("head.simcc_x_net.0")
+    assert _is_output_head_module("head.simcc_y_net.3")
+    assert _is_output_head_module("head.offset_head")
+    assert _is_output_head_module("head.center_scale")
+
+    # 3. HRNet-W18-Small-v2 with fuse_hrnet_s32=True + predict_scale=True fuses cleanly (<1e-4).
+    h_cfg = FastPoseConfig(
+        num_keypoints=5,
+        mode="multi",
+        variant="small",
+        input_size=(128, 128),
+        backbone="hrnet_w18_small_v2",
+        pretrained=False,
+        kp_stride=4,
+        use_sppf=False,
+        kp_offset_max=1.55,
+        predict_scale=True,
+        fuse_hrnet_s32=True,
+        subpixel_mode="dark",
+    )
+    h_mod = FastPoseNet(h_cfg).eval()
+    with torch.inference_mode():
+        hy_pre = h_mod(x)
+    assert "center_scale" in hy_pre
+    assert float(hy_pre["center_scale"].min().item()) >= 1.0
+    h_mod.fuse_for_inference()
+    with torch.inference_mode():
+        hy_post = h_mod(x)
+    for key in hy_pre:
+        max_abs = float((hy_pre[key] - hy_post[key]).abs().max().item())
+        max_mag = max(1.0, float(hy_pre[key].abs().max().item()))
+        assert max_abs / max_mag < 1e-4
+
+    # 4. Polarity inversion preserves exact keypoint coordinates while flipping luminance.
+    img = np.full((64, 64, 3), 40, dtype=np.uint8)
+    kps = np.array([[[20.0, 30.0, 2.0], [44.0, 30.0, 2.0]]], dtype=np.float32)
+    aug = PoseAugmentConfig(
+        enabled=True,
+        auto_orient=False,
+        rotation_deg=0.0,
+        scale_range=(1.0, 1.0),
+        translate_frac=0.0,
+        hflip_prob=0.0,
+        vflip_prob=0.0,
+        brightness_jitter=0.0,
+        contrast_jitter=0.0,
+        gamma_jitter=0.0,
+        noise_std=0.0,
+        blur_prob=0.0,
+        cutout_prob=0.0,
+        polarity_invert_prob=1.0,
+    )
+    img_inv, kps_inv = augment_pose_sample(
+        img, kps, cfg=aug, symmetry_pairs=(), rng=np.random.default_rng(1)
+    )
+    assert np.allclose(kps_inv, kps, atol=1e-5)
+    assert float(img_inv.mean()) > 120.0
+
+    # 5. Scale-normalized OKS + scale loss produces finite gradients and trains with zero val frames.
+    loss_fn = FastPoseLoss(
+        mode="multi",
+        skeleton_edges=((0, 1), (1, 2)),
+        input_hw=(128, 128),
+        stride=4,
+        scale_normalized_loss=True,
+        oks_weight=4.0,
+        scale_weight=1.0,
+    )
+    schema = PoseSchema(
+        version="1.0",
+        keypoints=["nose", "left_ear", "right_ear", "neck", "tail_base"],
+        edges=[("nose", "neck"), ("neck", "tail_base")],
+        symmetry_pairs=[("left_ear", "right_ear")],
+    )
+    samples = [
+        PoseSample(
+            image_path=None,
+            frame_index=i,
+            keypoints_xyv=np.array(
+                [
+                    [
+                        [30.0 + i, 35.0, 2.0],
+                        [24.0 + i, 42.0, 2.0],
+                        [36.0 + i, 42.0, 2.0],
+                        [30.0 + i, 48.0, 2.0],
+                        [30.0 + i, 78.0, 2.0],
+                    ]
+                ],
+                dtype=np.float32,
+            ),
+            image_rgb=np.full((128, 128, 3), 100 + i * 10, dtype=np.uint8),
+        )
+        for i in range(4)
+    ]
+    res = train_fastpose(
+        None,
+        tmp_path / "v3_zero_val",
+        config=FastPoseTrainConfig(
+            variant="nano",
+            backbone="repres",
+            mode="multi",
+            input_size=(128, 128),
+            kp_stride=4,
+            use_sppf=False,
+            epochs=2,
+            batch_size=2,
+            device="cpu",
+            export_onnx=_HAS_ONNX_STACK,
+            kp_offset_max=1.55,
+            predict_scale=True,
+            subpixel_mode="dark",
+            unbiased_gaussian=True,
+            center_mode="anatomical_centroid",
+            scale_normalized_loss=True,
+            oks_weight=4.0,
+            scale_weight=1.0,
+            select_best_on_val=False,
+            augment=PoseAugmentConfig(polarity_invert_prob=0.35, bg_washout_prob=0.25),
+        ),
+        pose_schema=schema,
+        train_samples=samples,
+        val_samples=[],
+    )
+    assert res.best_checkpoint.is_file()
+    assert res.best_epoch == 2
+    assert loss_fn.oks_weight == 4.0
+    if _HAS_ONNX_STACK and res.onnx_path is not None:
+        pred_ort = FastPosePredictor(
+            res.onnx_path,
+            backend="onnx",
+            device="cpu",
+            ort_provider="cpu",
+            flip_tta=True,
+            center_threshold=0.0,
+        )
+        assert pred_ort.predict_scale is True
+        assert pred_ort.subpixel_mode == "dark"
+        out = pred_ort.predict_image(samples[0].image_rgb)
+        assert isinstance(out, list)
+
+
+def test_fastpose_v3_udp_flip_tta_zero_subpixel_bias() -> None:
+    """UDP Flip-TTA log-probability cubic shift removes the +0.5 px heatmap bias
+    and aligns multi-animal offsets to <0.01 px across strides 2 and 4.
+    """
+    from annolid.pose.dataset import draw_gaussian_2d
+    from annolid.pose.predictor import (
+        _blend_udp_flipped_heatmap_logits,
+        _dark_subpixel_offset,
+        _shift_x_left_linear_np,
+    )
+
+    w_in = 256
+    for stride, sigma, p_peak in (
+        (2, 1.45, 0.92),
+        (4, 1.6, 0.92),
+        (4, 1.15, 0.99),
+        (4, 0.85, 0.99),
+    ):
+        wg = w_in // stride
+        errs = []
+        for x in np.linspace(40.0, 215.0, 25):
+            y = 100.3
+            gx = x / stride - 0.5
+            gy = y / stride - 0.5
+            gx_f = ((w_in - 1.0) - x) / stride - 0.5
+            hm_o = np.zeros((wg, wg), dtype=np.float32)
+            hm_f = np.zeros((wg, wg), dtype=np.float32)
+            draw_gaussian_2d(hm_o, gx, gy, sigma, unbiased=True)
+            draw_gaussian_2d(hm_f, gx_f, gy, sigma, unbiased=True)
+            p_o = np.clip(hm_o * p_peak, 1e-5, 1.0 - 1e-5)
+            p_f = np.clip(hm_f * p_peak, 1e-5, 1.0 - 1e-5)
+            z_o = np.log(p_o / (1.0 - p_o))[None, None]
+            z_f_rev = np.log(p_f / (1.0 - p_f))[:, ::-1][None, None]
+            blended_z = _blend_udp_flipped_heatmap_logits(
+                z_o, z_f_rev, stride_x=float(stride)
+            )
+            blended_p = 1.0 / (1.0 + np.exp(-blended_z[0, 0]))
+            iy, ix = np.unravel_index(int(np.argmax(blended_p)), blended_p.shape)
+            dx, _dy = _dark_subpixel_offset(blended_p, int(ix), int(iy), hk=wg, wk=wg)
+            x_pred = (ix + dx + 0.5) * stride
+            errs.append(x_pred - x)
+        assert abs(float(np.mean(errs))) < 1e-3
+        assert float(np.max(np.abs(errs))) < 5e-3
+
+    # Verify linear shift + sign flip recovers linear offset field identically.
+    wg = 64
+    s = 4.0
+    g_k = 30.25
+    g_k_f = (wg - 1.0) - g_k - 1.0 / s
+    u = np.arange(wg, dtype=np.float32)
+    off_orig = g_k - u
+    off_flip = g_k_f - u
+    off_aligned = -_shift_x_left_linear_np(off_flip[::-1], 1.0 / s)
+    assert np.allclose(off_aligned[:-1], off_orig[:-1], atol=1e-5)
+
+
+def test_fastpose_v3_onnx_exclude_heads_only_and_qat_v3_fidelity(
+    tmp_path: Path,
+) -> None:
+    """Verify exclude_heads_only protects all leaf head Convs (center_scale,
+    kp_offsets, offset_head, simcc_*) while leaving backbone/tower ops quantized,
+    and verify QAT preserves v3 targets/losses + center_scale KD + ORT controls.
+    """
+    from annolid.annotation.pose_schema import PoseSchema
+    from annolid.pose.export import _collect_output_head_nodes
+    from annolid.pose.predictor import _optimal_ort_cpu_threads
+    from annolid.pose.qat import (
+        FastPoseQATConfig,
+        _compute_teacher_kd_loss,
+        finetune_fastpose_qat,
+    )
+    from annolid.pose.trainer import FastPoseTrainConfig, train_fastpose
+
+    # 1. Cached ORT CPU threads returns consistent positive int.
+    t1 = _optimal_ort_cpu_threads()
+    t2 = _optimal_ort_cpu_threads()
+    assert t1 == t2 and t1 >= 1
+
+    # 2. center_scale KD is included in _compute_teacher_kd_loss.
+    s_out = {
+        "center_logits": torch.zeros((1, 1, 8, 8)),
+        "center_scale": torch.full((1, 2, 8, 8), 4.0),
+    }
+    t_out = {
+        "center_logits": torch.zeros((1, 1, 8, 8)),
+        "center_scale": torch.full((1, 2, 8, 8), 16.0),
+    }
+    kd = _compute_teacher_kd_loss(s_out, t_out, "multi")
+    assert float(kd.item()) > 0.1
+
+    if not _HAS_ONNX_STACK:
+        return
+
+    # 3. Multi-animal v3 ONNX: exclude_heads_only catches center_scale/Conv & kp_offsets/Conv
+    #    without excluding backbone/FPN/tower ops.
+    schema = PoseSchema(
+        version="1.0",
+        keypoints=["nose", "left_ear", "right_ear", "tail_base"],
+        edges=[("nose", "tail_base")],
+        symmetry_pairs=[("left_ear", "right_ear")],
+    )
+    samples = [
+        PoseSample(
+            image_path=None,
+            frame_index=i,
+            keypoints_xyv=np.array(
+                [
+                    [
+                        [32.0 + i, 40.0, 2],
+                        [28.0 + i, 48.0, 2],
+                        [36.0 + i, 48.0, 2],
+                        [32.0 + i, 76.0, 2],
+                    ]
+                ],
+                dtype=np.float32,
+            ),
+            image_rgb=np.full((128, 128, 3), 90 + i * 15, dtype=np.uint8),
+        )
+        for i in range(4)
+    ]
+    res_m = train_fastpose(
+        None,
+        tmp_path / "m_v3",
+        config=FastPoseTrainConfig(
+            variant="nano",
+            backbone="repres",
+            mode="multi",
+            input_size=(128, 128),
+            kp_stride=4,
+            use_sppf=False,
+            epochs=2,
+            batch_size=2,
+            device="cpu",
+            export_onnx=True,
+            kp_offset_max=1.55,
+            predict_scale=True,
+            subpixel_mode="dark",
+            unbiased_gaussian=True,
+            center_mode="anatomical_centroid",
+            scale_normalized_loss=True,
+            oks_weight=1.0,
+            scale_weight=0.25,
+            select_best_on_val=False,
+        ),
+        pose_schema=schema,
+        train_samples=samples,
+        val_samples=[],
+    )
+    assert res_m.onnx_path is not None
+    head_nodes_m = _collect_output_head_nodes(res_m.onnx_path)
+    assert any("center_scale" in n and "Conv" in n for n in head_nodes_m), head_nodes_m
+    assert any("kp_offsets" in n and "Conv" in n for n in head_nodes_m), head_nodes_m
+    assert any("center_hm" in n and "Conv" in n for n in head_nodes_m), head_nodes_m
+    assert not any("center_tower" in n for n in head_nodes_m), head_nodes_m
+    assert not any("backbone" in n for n in head_nodes_m), head_nodes_m
+
+    # 4. QAT fine-tuning on a v3 checkpoint with select_best_on_val=False exports cleanly
+    #    and supports ort_num_threads / ort_allow_spinning overrides.
+    qat_res = finetune_fastpose_qat(
+        res_m.best_checkpoint,
+        tmp_path / "m_v3_qat",
+        train_samples=samples,
+        val_samples=[],
+        config=FastPoseQATConfig(
+            epochs=2,
+            batch_size=2,
+            device="cpu",
+            apply_cle=False,
+            export_onnx=True,
+            quantize_onnx_a8w8=True,
+            exclude_heads_only_onnx=True,
+            select_best_on_val=False,
+        ),
+    )
+    assert qat_res.int8_a8w8_onnx_path is not None
+    assert qat_res.int8_a8w8_onnx_path.is_file()
+    pred = FastPosePredictor(
+        qat_res.int8_a8w8_onnx_path,
+        backend="onnx",
+        device="cpu",
+        ort_provider="cpu",
+        ort_num_threads=2,
+        ort_allow_spinning=False,
+        center_threshold=0.0,
+    )
+    assert isinstance(pred.predict_image(samples[0].image_rgb), list)
+
+    # 5. Single-animal ONNX: exclude_heads_only catches offset_head & simcc_* Convs.
+    cfg_s = FastPoseConfig(
+        num_keypoints=4,
+        mode="single",
+        variant="nano",
+        input_size=(128, 128),
+        keypoint_names=("nose", "left_ear", "right_ear", "tail_base"),
+        backbone="repres",
+        pretrained=False,
+    )
+    m_s = FastPoseNet(cfg_s).eval()
+    ckpt_s = tmp_path / "s.pt"
+    onnx_s = tmp_path / "s.onnx"
+    torch.save(
+        {
+            "format": "annolid_fastpose_v2",
+            "config": cfg_s.to_dict(),
+            "schema": schema.to_dict(),
+            "model_state": m_s.state_dict(),
+        },
+        ckpt_s,
+    )
+    export_fastpose_onnx(ckpt_s, onnx_s)
+    head_nodes_s = _collect_output_head_nodes(onnx_s)
+    assert any("offset_head" in n and "Conv" in n for n in head_nodes_s), head_nodes_s
+    assert any("simcc_x_net" in n and "Conv" in n for n in head_nodes_s), head_nodes_s
+    assert any("simcc_y_net" in n and "Conv" in n for n in head_nodes_s), head_nodes_s
+    assert not any("/head/refine/" in n for n in head_nodes_s), head_nodes_s

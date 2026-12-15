@@ -17,6 +17,7 @@ from annolid.utils.safe_torch_load import safe_torch_load
 __all__ = [
     "SINGLE_OUTPUT_NAMES",
     "MULTI_OUTPUT_NAMES",
+    "MULTI_SCALE_OUTPUT_NAMES",
     "export_fastpose_onnx",
     "quantize_fastpose_onnx_int8",
     "onnx_metadata_path_for",
@@ -37,6 +38,8 @@ MULTI_OUTPUT_NAMES: Tuple[str, ...] = (
     "kp_logits",
     "kp_offsets",
 )
+
+MULTI_SCALE_OUTPUT_NAMES: Tuple[str, ...] = MULTI_OUTPUT_NAMES + ("center_scale",)
 
 
 def onnx_metadata_path_for(onnx_path: str | Path) -> Path:
@@ -82,7 +85,12 @@ def export_fastpose_onnx(
     model.load_state_dict(payload["model_state"])
     model.fuse_for_inference()
 
-    output_names = SINGLE_OUTPUT_NAMES if cfg.mode == "single" else MULTI_OUTPUT_NAMES
+    if cfg.mode == "single":
+        output_names = SINGLE_OUTPUT_NAMES
+    elif bool(cfg.predict_scale):
+        output_names = MULTI_SCALE_OUTPUT_NAMES
+    else:
+        output_names = MULTI_OUTPUT_NAMES
     wrapper = _FastPoseOnnxWrapper(model, output_names).eval()
 
     h_in, w_in = cfg.input_size
@@ -151,6 +159,7 @@ def _collect_sensitive_quant_nodes(onnx_path: Path) -> list[str]:
         "center_hm",
         "center_offsets",
         "center_kp_vis",
+        "center_scale",
         "kp_hm",
         "kp_offsets",
     )
@@ -176,11 +185,14 @@ def _collect_sensitive_quant_nodes(onnx_path: Path) -> list[str]:
 
 
 def _collect_output_head_nodes(onnx_path: Path) -> list[str]:
-    """Identify only final output-head Conv/Linear nodes feeding graph outputs.
+    """Identify final output-head Conv/Gemm and output-producing nodes to keep in FP32.
 
-    Unlike :func:`_collect_sensitive_quant_nodes`, this keeps all backbone and FPN
-    activation blocks quantized in fast INT8 (preventing mid-graph FP32/INT8 ping-pong)
-    while preserving full FP32 sub-pixel precision on the final prediction tensors.
+    Unlike :func:`_collect_sensitive_quant_nodes`, this keeps all backbone, FPN,
+    and head-tower blocks quantized in fast INT8 (preventing mid-graph FP32/INT8
+    ping-pong) while preserving full FP32 sub-pixel precision on every leaf
+    prediction head (including ``center_scale``, ``kp_offsets``, ``offset_head``,
+    and ``simcc_x_net``/``simcc_y_net`` whose Conv/Gemm precedes trailing
+    ``Tanh``/``Softplus``/``Add`` graph outputs).
     """
     try:
         import onnx
@@ -189,10 +201,42 @@ def _collect_output_head_nodes(onnx_path: Path) -> list[str]:
     model = onnx.load(str(onnx_path))
     graph = model.graph
     out_names = {o.name for o in graph.output}
+    leaf_markers = (
+        "/head/center_hm/",
+        "/head/center_offsets/",
+        "/head/center_kp_vis/",
+        "/head/center_scale/",
+        "/head/kp_hm/",
+        "/head/kp_offsets/",
+        "/head/hm_head/",
+        "/head/offset_head/",
+        "/head/simcc_x_net/",
+        "/head/simcc_y_net/",
+        "/head/simcc_x_fc/",
+        "/head/simcc_y_fc/",
+        "/head/vis_fc/",
+        "head.center_hm",
+        "head.center_offsets",
+        "head.center_kp_vis",
+        "head.center_scale",
+        "head.kp_hm",
+        "head.kp_offsets",
+        "head.hm_head",
+        "head.offset_head",
+        "head.simcc_x_net",
+        "head.simcc_y_net",
+        "head.simcc_x_fc",
+        "head.simcc_y_fc",
+        "head.vis_fc",
+    )
     exclude: set[str] = set()
     for node in graph.node:
         nname = str(node.name or "")
-        if nname and any(o in out_names for o in node.output):
+        if not nname:
+            continue
+        if any(o in out_names for o in node.output) or any(
+            m in nname for m in leaf_markers
+        ):
             exclude.add(nname)
     return sorted(exclude)
 

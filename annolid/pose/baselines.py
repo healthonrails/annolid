@@ -1073,6 +1073,7 @@ def train_and_eval_dlc_resnet50(
     seed: int = 42,
     score_threshold: float = 0.20,
     return_model: bool = False,
+    val_best_checkpoint: bool = True,
 ) -> Dict[str, Any]:
     """Train & benchmark a DeepLabCut-style pretrained ResNet-50 + stride-4 locref model."""
     import copy
@@ -1199,7 +1200,11 @@ def train_and_eval_dlc_resnet50(
             loss.backward()
             opt.step()
         sched.step()
-        if len(ds_va) > 0 and (ep % val_every == 0 or ep == total_ep):
+        if (
+            bool(val_best_checkpoint)
+            and len(ds_va) > 0
+            and (ep % val_every == 0 or ep == total_ep)
+        ):
             model.eval()
             vl, vn = 0.0, 0
             with torch.inference_mode():
@@ -1214,7 +1219,7 @@ def train_and_eval_dlc_resnet50(
             if vl / max(1, vn) < best_vl:
                 best_vl = vl / max(1, vn)
                 best_st = copy.deepcopy(model.state_dict())
-    if best_st is not None:
+    if bool(val_best_checkpoint) and best_st is not None:
         model.load_state_dict(best_st)
     sync_torch_device(device)
     train_seconds = time.perf_counter() - t0

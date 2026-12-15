@@ -123,6 +123,18 @@ class FastPoseTrainConfig:
     center_keypoint_indices: Optional[Tuple[int, ...]] = None
     keypoint_map: Optional[Dict[str, str]] = None
     preprocess_mode: str = "standard"  # "standard" | "clahe" | "clahe_blend"
+    # FastPose v3 model, target, loss & zero-val-leakage options (v2 defaults preserved):
+    kp_offset_max: float = 0.75
+    predict_scale: bool = False
+    fuse_hrnet_s32: bool = False
+    subpixel_mode: str = "centroid"
+    unbiased_gaussian: bool = False
+    center_mode: str = "bbox"  # "bbox" | "anatomical_centroid"
+    scale_normalized_loss: bool = False
+    oks_weight: float = 0.0
+    oks_sigma: float = 0.10
+    scale_weight: float = 0.0
+    select_best_on_val: bool = True  # False -> deterministic last.pt (zero val leakage)
 
 
 @dataclass(frozen=True)
@@ -272,7 +284,12 @@ def _quick_val_rmse(
             else:
                 # For multi-animal validation RMSE, match decoded instances to GT center peaks.
                 preds_batch = decode_multi_animal(
-                    outputs, input_hw=input_hw, center_threshold=0.35
+                    outputs,
+                    input_hw=input_hw,
+                    center_threshold=0.35,
+                    subpixel_mode=model.config.subpixel_mode,
+                    adaptive_snap=model.config.predict_scale
+                    or (model.config.subpixel_mode == "dark"),
                 )
                 gt_chm = batch["targets"]["center_hm"].numpy()
                 gt_coff = batch["targets"]["center_offsets"].numpy()
@@ -341,6 +358,90 @@ def _quick_val_rmse(
     mean_loss = total_loss / float(n_batches)
     rmse = float(math.sqrt(sum(sq_errs) / len(sq_errs))) if sq_errs else None
     return mean_loss, rmse
+
+
+def _build_pose_loaders(
+    tr_list: Sequence[PoseSample],
+    va_list: Sequence[PoseSample],
+    *,
+    cfg: FastPoseTrainConfig,
+    model_cfg: FastPoseConfig,
+    sym_indices: Tuple[Tuple[int, int], ...],
+) -> Tuple[FastPoseTorchDataset, DataLoader, Optional[DataLoader]]:
+    """Construct training/validation FastPose datasets and DataLoaders."""
+    eff_aug = (
+        adapt_augment_config_for_samples(
+            tr_list, cfg.augment, symmetry_pairs=sym_indices
+        )
+        if bool(cfg.auto_orient_augment)
+        else cfg.augment
+    )
+    common_ds_kwargs: Dict[str, Any] = {
+        "mode": model_cfg.mode,
+        "num_keypoints": model_cfg.num_keypoints,
+        "input_hw": model_cfg.input_size,
+        "stride": model_cfg.stride,
+        "kp_stride": model_cfg.kp_stride,
+        "symmetry_pairs": sym_indices,
+        "sigma_center": float(cfg.sigma_center),
+        "sigma_kp": cfg.sigma_kp,
+        "adaptive_sigma": bool(cfg.adaptive_target_sigma),
+        "kp_offset_radius": int(cfg.kp_offset_radius),
+        "center_keypoint_indices": cfg.center_keypoint_indices,
+        "preprocess_mode": model_cfg.preprocess_mode,
+        "unbiased_gaussian": bool(cfg.unbiased_gaussian),
+        "center_mode": str(cfg.center_mode or "bbox"),
+        "kp_offset_max": float(cfg.kp_offset_max),
+    }
+    train_ds = FastPoseTorchDataset(
+        tr_list,
+        augment=eff_aug,
+        seed=int(cfg.seed),
+        **common_ds_kwargs,
+    )
+    val_ds = FastPoseTorchDataset(
+        va_list,
+        augment=None,
+        seed=int(cfg.seed) + 1000,
+        **common_ds_kwargs,
+    )
+
+    eff_batch = max(1, min(int(cfg.batch_size), len(train_ds)))
+    train_sampler = None
+    if bool(cfg.balanced_group_sampling) and len(tr_list) > 1:
+        from annolid.pose.panoptic import compute_balanced_group_weights
+
+        weights = compute_balanced_group_weights(
+            tr_list, power=float(cfg.balanced_group_power)
+        )
+        gen = torch.Generator()
+        gen.manual_seed(int(cfg.seed))
+        train_sampler = WeightedRandomSampler(
+            weights=torch.as_tensor(weights, dtype=torch.double),
+            num_samples=len(tr_list),
+            replacement=True,
+            generator=gen,
+        )
+    train_loader = DataLoader(
+        train_ds,
+        batch_size=eff_batch,
+        shuffle=(train_sampler is None),
+        sampler=train_sampler,
+        num_workers=int(cfg.num_workers),
+        drop_last=False,
+    )
+    val_loader: Optional[DataLoader] = (
+        DataLoader(
+            val_ds,
+            batch_size=max(1, min(int(cfg.batch_size), len(val_ds))),
+            shuffle=False,
+            num_workers=int(cfg.num_workers),
+            drop_last=False,
+        )
+        if len(val_ds) > 0
+        else None
+    )
+    return train_ds, train_loader, val_loader
 
 
 def train_fastpose(
@@ -415,6 +516,10 @@ def train_fastpose(
         pretrained=bool(cfg.pretrained),
         use_sppf=bool(cfg.use_sppf),
         preprocess_mode=str(cfg.preprocess_mode or "standard").strip().lower(),
+        kp_offset_max=float(cfg.kp_offset_max),
+        predict_scale=bool(cfg.predict_scale),
+        fuse_hrnet_s32=bool(cfg.fuse_hrnet_s32),
+        subpixel_mode=str(cfg.subpixel_mode or "centroid").strip().lower(),
     )
 
     schema_path = out_dir / "pose_schema.json"
@@ -475,78 +580,12 @@ def train_fastpose(
     )
     ema = _ModelEMA(model, decay=float(cfg.ema_decay)) if cfg.ema_decay > 0.0 else None
 
-    eff_aug = (
-        adapt_augment_config_for_samples(
-            tr_list, cfg.augment, symmetry_pairs=sym_indices
-        )
-        if bool(cfg.auto_orient_augment)
-        else cfg.augment
-    )
-    train_ds = FastPoseTorchDataset(
+    train_ds, train_loader, val_loader = _build_pose_loaders(
         tr_list,
-        mode=mode,
-        num_keypoints=len(kp_names),
-        input_hw=(h_in, w_in),
-        stride=model_cfg.stride,
-        kp_stride=model_cfg.kp_stride,
-        symmetry_pairs=sym_indices,
-        augment=eff_aug,
-        seed=int(cfg.seed),
-        sigma_center=float(cfg.sigma_center),
-        sigma_kp=cfg.sigma_kp,
-        adaptive_sigma=bool(cfg.adaptive_target_sigma),
-        kp_offset_radius=int(cfg.kp_offset_radius),
-        center_keypoint_indices=cfg.center_keypoint_indices,
-        preprocess_mode=model_cfg.preprocess_mode,
-    )
-    val_ds = FastPoseTorchDataset(
         va_list,
-        mode=mode,
-        num_keypoints=len(kp_names),
-        input_hw=(h_in, w_in),
-        stride=model_cfg.stride,
-        kp_stride=model_cfg.kp_stride,
-        symmetry_pairs=sym_indices,
-        augment=None,
-        seed=int(cfg.seed) + 1000,
-        sigma_center=float(cfg.sigma_center),
-        sigma_kp=cfg.sigma_kp,
-        adaptive_sigma=bool(cfg.adaptive_target_sigma),
-        kp_offset_radius=int(cfg.kp_offset_radius),
-        center_keypoint_indices=cfg.center_keypoint_indices,
-        preprocess_mode=model_cfg.preprocess_mode,
-    )
-
-    eff_batch = max(1, min(int(cfg.batch_size), len(train_ds)))
-    train_sampler = None
-    if bool(cfg.balanced_group_sampling) and len(tr_list) > 1:
-        from annolid.pose.panoptic import compute_balanced_group_weights
-
-        weights = compute_balanced_group_weights(
-            tr_list, power=float(cfg.balanced_group_power)
-        )
-        gen = torch.Generator()
-        gen.manual_seed(int(cfg.seed))
-        train_sampler = WeightedRandomSampler(
-            weights=torch.as_tensor(weights, dtype=torch.double),
-            num_samples=len(tr_list),
-            replacement=True,
-            generator=gen,
-        )
-    train_loader = DataLoader(
-        train_ds,
-        batch_size=eff_batch,
-        shuffle=(train_sampler is None),
-        sampler=train_sampler,
-        num_workers=int(cfg.num_workers),
-        drop_last=False,
-    )
-    val_loader = DataLoader(
-        val_ds,
-        batch_size=max(1, min(int(cfg.batch_size), len(val_ds))),
-        shuffle=False,
-        num_workers=int(cfg.num_workers),
-        drop_last=False,
+        cfg=cfg,
+        model_cfg=model_cfg,
+        sym_indices=sym_indices,
     )
 
     criterion = FastPoseLoss(
@@ -556,6 +595,10 @@ def train_fastpose(
         stride=model_cfg.stride,
         bone_weight=cfg.bone_loss_weight,
         center_offset_beta=float(cfg.center_offset_beta),
+        scale_normalized_loss=bool(cfg.scale_normalized_loss),
+        oks_weight=float(cfg.oks_weight),
+        oks_sigma=float(cfg.oks_sigma),
+        scale_weight=float(cfg.scale_weight),
     )
 
     use_split_lr = (
@@ -679,17 +722,21 @@ def train_fastpose(
             train_loss = running_loss / max(1, n_steps)
 
             should_validate = (
-                epoch == total_epochs
-                or epoch == 1
-                or (epoch % val_every == 0)
-                or cfg.early_stop_patience > 0
+                val_loader is not None
+                and bool(cfg.select_best_on_val)
+                and (
+                    epoch == total_epochs
+                    or epoch == 1
+                    or (epoch % val_every == 0)
+                    or cfg.early_stop_patience > 0
+                )
             )
             row: Dict[str, float] = {
                 "epoch": float(epoch),
                 "lr": float(optimizer.param_groups[0]["lr"]),
                 "train_loss": round(train_loss, 6),
             }
-            if should_validate:
+            if should_validate and val_loader is not None:
                 eval_model = (
                     ema.ema
                     if (
@@ -754,8 +801,9 @@ def train_fastpose(
     last_state = {
         k: v.detach().cpu().clone() for k, v in final_model.state_dict().items()
     }
-    if best_state is None:
+    if best_state is None or not bool(cfg.select_best_on_val):
         best_state = last_state
+        best_epoch = len(history)
 
     best_ckpt = out_dir / "best.pt"
     last_ckpt = out_dir / "last.pt"

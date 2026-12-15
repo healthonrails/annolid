@@ -94,12 +94,13 @@ def apply_cross_layer_equalization(
     *,
     target_peak: float = 6.0,
 ) -> Dict[str, Any]:
-    """Analytical Cross-Layer Equalization (CLE) for MobileNetV3-Small activation outliers.
+    """Approximate Cross-Layer Equalization (CLE) for MobileNetV3-Small activation outliers.
 
     Redistributes extreme per-channel BN/Conv scales (e.g. ImageNet-pretrained stem
-    ``[-91, +96]`` spikes) analytically into downstream depthwise, Squeeze-Excite,
-    and FPN lateral weights in zero training epochs so 8-bit activation quantization
-    operates over a compact dynamic range. Safe no-op on non-MobileNetV3 backbones.
+    ``[-91, +96]`` spikes) into downstream depthwise, Squeeze-Excite, and FPN lateral
+    weights in zero training epochs (approximate under non-homogeneous ``Hardswish``,
+    serving as pre-QAT initialization) so 8-bit activation quantization operates over a
+    compact dynamic range. Safe no-op on non-MobileNetV3 backbones.
     """
     was_training = model.training
     model.eval()
@@ -270,6 +271,7 @@ class FastPoseQATConfig:
     calibration_method: str = "minmax"
     calibration_percentile: float = 99.9
     max_calibration_samples: int = 32
+    select_best_on_val: bool = True
 
 
 @dataclass(frozen=True)
@@ -364,9 +366,13 @@ def _is_output_head_module(name: str) -> bool:
         "head.center_hm",
         "head.center_offsets",
         "head.center_kp_vis",
+        "head.center_scale",
         "head.kp_hm",
         "head.kp_offsets",
         "head.hm_head",
+        "head.offset_head",
+        "head.simcc_x_net",
+        "head.simcc_y_net",
         "head.simcc_x_fc",
         "head.simcc_y_fc",
         "head.vis_fc",
@@ -611,6 +617,12 @@ def _compute_teacher_kd_loss(
                 losses.append(
                     w * F.mse_loss(student_out[key], teacher_out[key].detach())
                 )
+        if "center_scale" in student_out and "center_scale" in teacher_out:
+            s_log = torch.log(torch.clamp(student_out["center_scale"], min=1.0))
+            t_log = torch.log(
+                torch.clamp(teacher_out["center_scale"].detach(), min=1.0)
+            )
+            losses.append(0.5 * F.mse_loss(s_log, t_log))
     if not losses:
         return torch.zeros((), device=next(iter(student_out.values())).device)
     return torch.stack(losses).mean()
@@ -672,9 +684,32 @@ def finetune_fastpose_qat(
         for p in teacher.parameters():
             p.requires_grad_(False)
 
+    tr_cfg = (
+        payload.get("train_config")
+        if isinstance(payload.get("train_config"), dict)
+        else {}
+    )
+    unbiased_gaussian = bool(
+        tr_cfg.get("unbiased_gaussian", model_cfg.subpixel_mode == "dark")
+    )
+    center_mode = str(
+        tr_cfg.get(
+            "center_mode",
+            "anatomical_centroid" if model_cfg.predict_scale else "bbox",
+        )
+    )
+    kp_offset_max = float(tr_cfg.get("kp_offset_max", model_cfg.kp_offset_max))
+    sigma_center = float(tr_cfg.get("sigma_center", 1.6))
+    sigma_kp = tr_cfg.get("sigma_kp", None)
+    adaptive_sigma = bool(tr_cfg.get("adaptive_target_sigma", True))
+    kp_offset_radius = int(tr_cfg.get("kp_offset_radius", 1))
+    center_keypoint_indices = tr_cfg.get("center_keypoint_indices", None)
+
     eff_aug = augment or PoseAugmentConfig(
         rotation_deg=180.0 if model_cfg.mode == "multi" else 45.0,
         gamma_jitter=0.25,
+        polarity_invert_prob=float(tr_cfg.get("polarity_invert_prob", 0.0)),
+        bg_washout_prob=float(tr_cfg.get("bg_washout_prob", 0.0)),
     )
     train_ds = FastPoseTorchDataset(
         list(train_samples),
@@ -686,7 +721,15 @@ def finetune_fastpose_qat(
         symmetry_pairs=model_cfg.symmetry_pairs,
         augment=eff_aug,
         seed=int(qcfg.seed),
+        sigma_center=sigma_center,
+        sigma_kp=sigma_kp,
+        adaptive_sigma=adaptive_sigma,
+        kp_offset_radius=kp_offset_radius,
+        center_keypoint_indices=center_keypoint_indices,
         preprocess_mode=model_cfg.preprocess_mode,
+        unbiased_gaussian=unbiased_gaussian,
+        center_mode=center_mode,
+        kp_offset_max=kp_offset_max,
     )
     val_ds = FastPoseTorchDataset(
         list(val_samples) if val_samples else list(train_samples)[:16],
@@ -698,7 +741,15 @@ def finetune_fastpose_qat(
         symmetry_pairs=model_cfg.symmetry_pairs,
         augment=None,
         seed=int(qcfg.seed) + 1000,
+        sigma_center=sigma_center,
+        sigma_kp=sigma_kp,
+        adaptive_sigma=adaptive_sigma,
+        kp_offset_radius=kp_offset_radius,
+        center_keypoint_indices=center_keypoint_indices,
         preprocess_mode=model_cfg.preprocess_mode,
+        unbiased_gaussian=unbiased_gaussian,
+        center_mode=center_mode,
+        kp_offset_max=kp_offset_max,
     )
     bs = max(1, min(int(qcfg.batch_size), len(train_ds)))
     train_loader = DataLoader(train_ds, batch_size=bs, shuffle=True, drop_last=False)
@@ -708,8 +759,8 @@ def finetune_fastpose_qat(
 
     max_act_before = measure_max_hidden_activation(model, val_loader, device)
 
-    # Analytical Cross-Layer Equalization (CLE) before QAT: collapses MobileNetV3-Small
-    # outlier channels (e.g. 96.1 -> ~5.5) analytically before STE fine-tuning begins.
+    # Cross-Layer Equalization (CLE) initialization before QAT: collapses MobileNetV3-Small
+    # outlier channels (e.g. 98.7 -> ~27.0) before STE fine-tuning begins.
     if bool(qcfg.apply_cle):
         calib_batches: List[torch.Tensor] = []
         for bi, batch in enumerate(val_loader):
@@ -728,6 +779,16 @@ def finetune_fastpose_qat(
         skeleton_edges=model_cfg.skeleton_edges,
         input_hw=model_cfg.input_size,
         stride=model_cfg.stride,
+        bone_weight=tr_cfg.get("bone_loss_weight", None),
+        center_offset_beta=float(tr_cfg.get("center_offset_beta", 0.012)),
+        scale_normalized_loss=bool(
+            tr_cfg.get("scale_normalized_loss", model_cfg.predict_scale)
+        ),
+        oks_weight=float(tr_cfg.get("oks_weight", 0.0)),
+        oks_sigma=float(tr_cfg.get("oks_sigma", 0.10)),
+        scale_weight=float(
+            tr_cfg.get("scale_weight", 0.25 if model_cfg.predict_scale else 0.0)
+        ),
     )
     optimizer = torch.optim.AdamW(
         model.parameters(),
@@ -796,21 +857,24 @@ def finetune_fastpose_qat(
             scheduler.step()
 
             # Validate WITH fake-quant hooks active so best epoch optimizes quantized accuracy.
-            val_loss, val_rmse = _quick_val_rmse(model, val_loader, criterion, device)
-            # Only consider checkpoints after BN stabilization (or best overall if short run).
-            if math.isfinite(val_loss) and (
-                val_loss < best_val_loss or best_state is None
-            ):
-                best_val_loss = val_loss
-                best_val_rmse = val_rmse
-                best_epoch = epoch
-                best_state = {
-                    k: v.detach().cpu().clone() for k, v in model.state_dict().items()
-                }
+            if bool(qcfg.select_best_on_val):
+                val_loss, val_rmse = _quick_val_rmse(
+                    model, val_loader, criterion, device
+                )
+                if math.isfinite(val_loss) and (
+                    val_loss < best_val_loss or best_state is None
+                ):
+                    best_val_loss = val_loss
+                    best_val_rmse = val_rmse
+                    best_epoch = epoch
+                    best_state = {
+                        k: v.detach().cpu().clone()
+                        for k, v in model.state_dict().items()
+                    }
     finally:
         qat_hooks.remove()
 
-    if best_state is None:
+    if best_state is None or not bool(qcfg.select_best_on_val):
         best_state = {
             k: v.detach().cpu().clone() for k, v in model.state_dict().items()
         }

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import functools
 import json
 import logging
 import math
@@ -33,6 +34,7 @@ from annolid.pose.dataset import (
 )
 from annolid.pose.export import (
     MULTI_OUTPUT_NAMES,
+    MULTI_SCALE_OUTPUT_NAMES,
     SINGLE_OUTPUT_NAMES,
     onnx_metadata_path_for,
 )
@@ -176,10 +178,38 @@ def _pose_pair_oks_input_space(
     bh = max(1.0, max(ys) - min(ys))
     diag = max(8.0, math.hypot(bw, bh))
     area = max(64.0, bw * bh, (0.5 * diag) ** 2)
-    denom = 2.0 * area * (float(sigma) ** 2) * 2.0
+    denom = 2.0 * area * ((2.0 * float(sigma)) ** 2)
     if denom <= 1e-12:
         return 0.0
     return float(sum(math.exp(-d2 / denom) for d2 in shared_d2) / float(len(shared_d2)))
+
+
+def _dark_subpixel_offset(
+    hm_2d: np.ndarray, gx: int, gy: int, *, hk: int, wk: int
+) -> Tuple[float, float]:
+    """2D quadratic Taylor (DARK) log-space sub-pixel Newton offset around ``(gx, gy)``.
+
+    For peak-normalized continuous Gaussians ``g(x,y) = exp(-((x-cx)^2+(y-cy)^2)/(2*s^2) + C)``,
+    ``-H^{-1} grad(log g)`` recovers the exact sub-pixel offset ``(cx - gx, cy - gy)``.
+    """
+    if gx <= 0 or gx >= wk - 1 or gy <= 0 or gy >= hk - 1:
+        return 0.0, 0.0
+    patch = np.maximum(hm_2d[gy - 1 : gy + 2, gx - 1 : gx + 2], 1e-6).astype(np.float64)
+    lp = np.log(patch)
+    dx = 0.5 * (lp[1, 2] - lp[1, 0])
+    dy = 0.5 * (lp[2, 1] - lp[0, 1])
+    dxx = lp[1, 2] - 2.0 * lp[1, 1] + lp[1, 0]
+    dyy = lp[2, 1] - 2.0 * lp[1, 1] + lp[0, 1]
+    dxy = 0.25 * (lp[2, 2] - lp[2, 0] - lp[0, 2] + lp[0, 0])
+    det = dxx * dyy - dxy * dxy
+    # Require strictly concave local Hessian (dxx < 0, dyy < 0, det > 0).
+    if dxx >= -1e-6 or dyy >= -1e-6 or det <= 1e-6:
+        return 0.0, 0.0
+    off_x = -(dyy * dx - dxy * dy) / det
+    off_y = -(-dxy * dx + dxx * dy) / det
+    off_x = float(np.clip(off_x, -0.5, 0.5))
+    off_y = float(np.clip(off_y, -0.5, 0.5))
+    return off_x, off_y
 
 
 def _refine_snapped_keypoint(
@@ -193,10 +223,18 @@ def _refine_snapped_keypoint(
     wk: int,
     k_stride_x: float,
     k_stride_y: float,
+    subpixel_mode: str = "centroid",
 ) -> Tuple[float, float]:
-    """Blend learned sub-pixel offset with power-sharpened 3x3 local heatmap centroid."""
+    """Sub-pixel refinement combining learned offset with DARK Taylor or 3x3 centroid."""
     ox = float(k_off_bi[2 * ki, gy, gx])
     oy = float(k_off_bi[2 * ki + 1, gy, gx])
+    if str(subpixel_mode or "centroid").strip().lower() == "dark":
+        dkx, dky = _dark_subpixel_offset(k_hm_bi_ki, gx, gy, hk=hk, wk=wk)
+        # Fuse unclipped learned offset (60%) with unbiased DARK Taylor peak (40%).
+        px_f = (0.60 * (gx + ox) + 0.40 * (gx + dkx) + 0.5) * k_stride_x
+        py_f = (0.60 * (gy + oy) + 0.40 * (gy + dky) + 0.5) * k_stride_y
+        return float(px_f), float(py_f)
+
     ly0, ly1 = max(0, gy - 1), min(hk - 1, gy + 1)
     lx0, lx1 = max(0, gx - 1), min(wk - 1, gx + 1)
     lp = np.maximum(k_hm_bi_ki[ly0 : ly1 + 1, lx0 : lx1 + 1], 0.0)
@@ -229,19 +267,26 @@ def _decode_multi_np(
     use_kp_snap: bool = True,
     exclusive_assignment: str = "hungarian",
     pose_nms_oks: float = 0.70,
+    subpixel_mode: str = "centroid",
+    adaptive_snap: bool = False,
 ) -> List[List[Dict[str, Any]]]:
-    """Pure-NumPy FastPose v2.2 multi-animal decoder.
+    """Pure-NumPy FastPose v2.2/v3 multi-animal decoder.
 
-    Combines Stride-4 CenterPose proposals with Stride-2 local keypoint snap,
+    Combines Stride-4 CenterPose proposals with Stride-2/4 local keypoint snap,
     globally optimal per-keypoint Hungarian (bipartite) peak assignment across
-    co-occurring instances, and Pose-OKS duplicate suppression so close social
-    huddles retain high recall without duplicate ghosts.
+    co-occurring instances, optional scale-adaptive snap radii and DARK Taylor
+    sub-pixel refinement (FastPose v3), and Pose-OKS duplicate suppression.
     """
     center_hm = _sigmoid_np(np.ascontiguousarray(outputs["center_logits"]))
     c_off_np = np.ascontiguousarray(outputs["center_offsets"])
     c_vis_np = _sigmoid_np(np.ascontiguousarray(outputs["center_kp_vis"]))
     kp_hm = _sigmoid_np(np.ascontiguousarray(outputs["kp_logits"]))
     k_off_np = np.ascontiguousarray(outputs["kp_offsets"])
+    c_scale_np = (
+        np.ascontiguousarray(outputs["center_scale"])
+        if "center_scale" in outputs
+        else None
+    )
 
     b, _1, hc, wc = center_hm.shape
     _b, k, hk, wk = kp_hm.shape
@@ -254,9 +299,8 @@ def _decode_multi_np(
     c_peaks_np = (center_hm * (center_hm == _max_pool_3x3_np(center_hm)))[:, 0]
     k_peaks_np = kp_hm * (kp_hm == _max_pool_3x3_np(kp_hm))
 
-    snap_rx = max(1, int(math.ceil(float(snap_radius_px) / max(k_stride_x, 1e-6))))
-    snap_ry = max(1, int(math.ceil(float(snap_radius_px) / max(k_stride_y, 1e-6))))
-    sigma_px = max(4.0, 0.45 * float(snap_radius_px))
+    base_snap_r = float(snap_radius_px)
+    use_adaptive_snap = bool(adaptive_snap) or (c_scale_np is not None)
     assign_mode = str(exclusive_assignment or "hungarian").strip().lower()
     use_pose_nms = float(pose_nms_oks) > 0.0
     cand_limit = (
@@ -300,12 +344,31 @@ def _decode_multi_np(
                 rx_px = (cx_i + dx_s + 0.5) * c_stride_x
                 ry_px = (cy_i + dy_s + 0.5) * c_stride_y
                 rough.append((rx_px, ry_px, vis_p))
+            if use_adaptive_snap:
+                if c_scale_np is not None:
+                    sw_px = float(c_scale_np[bi, 0, cy_i, cx_i]) * c_stride_x
+                    sh_px = float(c_scale_np[bi, 1, cy_i, cx_i]) * c_stride_y
+                    inst_s_px = math.sqrt(max(sw_px * sh_px, 64.0))
+                else:
+                    rxs = [r[0] for r in rough if r[2] >= 0.25] or [r[0] for r in rough]
+                    rys = [r[1] for r in rough if r[2] >= 0.25] or [r[1] for r in rough]
+                    sw_px = max(8.0, max(rxs) - min(rxs))
+                    sh_px = max(8.0, max(rys) - min(rys))
+                    inst_s_px = math.sqrt(max(sw_px * sh_px, 64.0))
+                cand_snap_r = float(
+                    np.clip(0.38 * inst_s_px, 8.0, max(30.0, base_snap_r))
+                )
+            else:
+                cand_snap_r = base_snap_r
+            cand_sigma_px = max(3.5, 0.45 * cand_snap_r)
             kept_centers.append((cx_px, cy_px))
             candidates.append(
                 {
                     "score": c_score,
                     "center": (cx_px, cy_px),
                     "rough": rough,
+                    "snap_r": cand_snap_r,
+                    "sigma_px": cand_sigma_px,
                     "keypoints": [(float("nan"), float("nan"), 0.0)] * k,
                     "valid_count": 0,
                 }
@@ -316,7 +379,7 @@ def _decode_multi_np(
             continue
 
         n_cands = len(candidates)
-        # Stage 2: Snap rough keypoints to Stride-2 local kp_hm peaks.
+        # Stage 2: Snap rough keypoints to Stride-2/4 local kp_hm peaks.
         if assign_mode == "hungarian" and bool(use_kp_snap) and n_cands > 1:
             for ki in range(k):
                 py_all, px_all = (k_peaks_np[bi, ki] >= float(kp_threshold)).nonzero()
@@ -347,9 +410,6 @@ def _decode_multi_np(
                 claimed_peak_idx: set[int] = set()
                 n_peaks = len(peaks)
                 if n_peaks > 0:
-                    # Rectangular cost matrix maximizing sum of linear affinities (-aff);
-                    # unmatched diagonal slots have 0.0 cost so a strong peak is never
-                    # sacrificed for weak distant noise peaks.
                     cost_mat: List[List[Optional[float]]] = [
                         [None] * (n_peaks + n_cands) for _ in range(n_cands)
                     ]
@@ -357,11 +417,13 @@ def _decode_multi_np(
                     min_aff = max(0.05, 0.25 * float(kp_threshold))
                     for ci, cand in enumerate(candidates):
                         rx_px, ry_px, _vis_p = cand["rough"][ki]
+                        c_snap_r = float(cand["snap_r"])
+                        c_sig = float(cand["sigma_px"])
                         cost_mat[ci][n_peaks + ci] = 0.0
                         for pi, (_gx, _gy, pk_px, pk_py, hm_v) in enumerate(peaks):
                             d_px = math.hypot(pk_px - rx_px, pk_py - ry_px)
-                            if d_px <= float(snap_radius_px):
-                                aff = hm_v * math.exp(-0.5 * (d_px / sigma_px) ** 2)
+                            if d_px <= c_snap_r:
+                                aff = hm_v * math.exp(-0.5 * (d_px / c_sig) ** 2)
                                 if aff >= min_aff:
                                     cost_mat[ci][pi] = -aff
                                     any_edge = True
@@ -374,18 +436,19 @@ def _decode_multi_np(
                 for ci, cand in enumerate(candidates):
                     rx_px, ry_px, vis_p = cand["rough"][ki]
                     c_score = float(cand["score"])
+                    c_snap_r = float(cand["snap_r"])
+                    c_sig = float(cand["sigma_px"])
                     chosen_pi = matched_peak.get(ci)
 
-                    # Occlusion-safe shared snap if two close animals truly share 1 merged peak.
                     if chosen_pi is None and n_peaks > 0 and float(claim_penalty) > 0.0:
                         best_aff = -1.0
                         best_pi: Optional[int] = None
-                        shared_r = 0.65 * float(snap_radius_px)
+                        shared_r = 0.65 * c_snap_r
                         for pi, (_gx, _gy, pk_px, pk_py, hm_v) in enumerate(peaks):
                             d_px = math.hypot(pk_px - rx_px, pk_py - ry_px)
                             if d_px > shared_r:
                                 continue
-                            aff = hm_v * math.exp(-0.5 * (d_px / sigma_px) ** 2)
+                            aff = hm_v * math.exp(-0.5 * (d_px / c_sig) ** 2)
                             if pi in claimed_peak_idx:
                                 aff *= float(claim_penalty)
                             if aff > best_aff:
@@ -406,6 +469,7 @@ def _decode_multi_np(
                             wk=wk,
                             k_stride_x=k_stride_x,
                             k_stride_y=k_stride_y,
+                            subpixel_mode=subpixel_mode,
                         )
                         kp_sc = float(math.sqrt(max(0.0, hm_v * max(vis_p, 0.25))))
                         cand["keypoints"][ki] = (px_f, py_f, kp_sc)
@@ -424,6 +488,10 @@ def _decode_multi_np(
             claimed_peaks: set[Tuple[int, int, int]] = set()
             for cand in candidates:
                 c_score = float(cand["score"])
+                c_snap_r = float(cand["snap_r"])
+                c_sig = float(cand["sigma_px"])
+                snap_rx = max(1, int(math.ceil(c_snap_r / max(k_stride_x, 1e-6))))
+                snap_ry = max(1, int(math.ceil(c_snap_r / max(k_stride_y, 1e-6))))
                 for ki in range(k):
                     rx_px, ry_px, vis_p = cand["rough"][ki]
                     rkx = rx_px / k_stride_x - 0.5
@@ -445,10 +513,10 @@ def _decode_multi_np(
                             pk_px = (gx + 0.5) * k_stride_x
                             pk_py = (gy + 0.5) * k_stride_y
                             d_px = math.hypot(pk_px - rx_px, pk_py - ry_px)
-                            if d_px > float(snap_radius_px):
+                            if d_px > c_snap_r:
                                 continue
                             hm_v = float(patch[pr, pc])
-                            aff = hm_v * math.exp(-0.5 * (d_px / sigma_px) ** 2)
+                            aff = hm_v * math.exp(-0.5 * (d_px / c_sig) ** 2)
                             if (ki, gx, gy) in claimed_peaks:
                                 aff *= float(claim_penalty)
                             if aff > best_score:
@@ -469,6 +537,7 @@ def _decode_multi_np(
                             wk=wk,
                             k_stride_x=k_stride_x,
                             k_stride_y=k_stride_y,
+                            subpixel_mode=subpixel_mode,
                         )
                         kp_sc = float(
                             math.sqrt(max(0.0, best_raw_hm * max(vis_p, 0.25)))
@@ -511,8 +580,9 @@ def _decode_multi_np(
     return batch_results
 
 
+@functools.lru_cache(maxsize=1)
 def _optimal_ort_cpu_threads() -> int:
-    """Return optimal intra-op CPU thread count (uses Apple Silicon P-core count when available)."""
+    """Return optimal intra-op CPU thread count (cached; uses Apple Silicon P-core count when available)."""
     cpu_cnt = int(os.cpu_count() or 4)
     if platform.system() == "Darwin":
         try:
@@ -534,6 +604,72 @@ def _optimal_ort_cpu_threads() -> int:
     return max(1, min(8, cpu_cnt))
 
 
+def _shift_x_left_linear_np(arr: np.ndarray, delta: float) -> np.ndarray:
+    """Evaluate ``arr[..., x + delta]`` along the last axis using monotonic linear interpolation."""
+    w = int(arr.shape[-1])
+    d = float(delta)
+    if w <= 1 or abs(d) < 1e-9:
+        return arr
+    out = np.empty_like(arr)
+    out[..., :-1] = (1.0 - d) * arr[..., :-1] + d * arr[..., 1:]
+    out[..., -1] = arr[..., -1]
+    return out
+
+
+def _shift_x_left_cubic_np(arr: np.ndarray, delta: float) -> np.ndarray:
+    """Evaluate ``arr[..., x + delta]`` along the last axis using 4-point Lagrange cubic interpolation.
+
+    Exact for quadratic/cubic functions (such as Gaussian log-probability fields),
+    falling back to linear interpolation at the 1-cell borders.
+    """
+    w = int(arr.shape[-1])
+    d = float(delta)
+    if w <= 1 or abs(d) < 1e-9:
+        return arr
+    if w < 4:
+        return _shift_x_left_linear_np(arr, d)
+    out = np.empty_like(arr)
+    wm1 = -d * (1.0 - d) * (2.0 - d) / 6.0
+    w0 = (1.0 + d) * (1.0 - d) * (2.0 - d) / 2.0
+    w1 = (1.0 + d) * d * (2.0 - d) / 2.0
+    w2 = -(1.0 + d) * d * (1.0 - d) / 6.0
+    out[..., 1:-2] = (
+        wm1 * arr[..., :-3]
+        + w0 * arr[..., 1:-2]
+        + w1 * arr[..., 2:-1]
+        + w2 * arr[..., 3:]
+    )
+    out[..., 0] = (1.0 - d) * arr[..., 0] + d * arr[..., 1]
+    out[..., -2] = (1.0 - d) * arr[..., -2] + d * arr[..., -1]
+    out[..., -1] = arr[..., -1]
+    return out
+
+
+def _blend_udp_flipped_heatmap_logits(
+    orig_logits: np.ndarray,
+    flip_logits_rev: np.ndarray,
+    *,
+    stride_x: float,
+) -> np.ndarray:
+    """Blend original and flipped heatmap logits with exact UDP ``1/s_x`` log-prob alignment.
+
+    Because ``log(sigmoid(z))`` of a Gaussian heatmap is a smooth quadratic without
+    the ``p -> 1`` logit singularity, shifting ``log(sigmoid(flip_logits_rev))`` by
+    ``+1/stride_x`` grid cells via 4-point Lagrange cubic interpolation removes the
+    ``+1.0`` px naive-reversal bias to ``< 1e-3`` px under DARK decoding.
+    """
+    delta = 1.0 / max(1.0, float(stride_x))
+    p_orig = _sigmoid_np(orig_logits.astype(np.float32, copy=False))
+    z_flip = np.clip(flip_logits_rev.astype(np.float32, copy=False), -40.0, 40.0)
+    log_p_flip = -np.logaddexp(0.0, -z_flip)
+    log_p_aligned = _shift_x_left_cubic_np(log_p_flip, delta)
+    # Per-channel uniform downward shift prevents >0 overshoot without clipping peak curvature.
+    peak_over = np.maximum(0.0, log_p_aligned.max(axis=(-2, -1), keepdims=True))
+    p_flip_aligned = np.exp(log_p_aligned - peak_over)
+    p_avg = np.clip(0.5 * (p_orig + p_flip_aligned), 1e-6, 1.0 - 1e-6)
+    return np.log(p_avg / (1.0 - p_avg)).astype(orig_logits.dtype, copy=False)
+
+
 class FastPosePredictor:
     """Unified high-speed predictor supporting fused PyTorch (.pt) and ONNX Runtime (.onnx)."""
 
@@ -544,6 +680,8 @@ class FastPosePredictor:
         backend: str = "auto",
         device: str = "auto",
         ort_provider: str = "auto",
+        ort_num_threads: Optional[int] = None,
+        ort_allow_spinning: Optional[bool] = None,
         flip_tta: bool = False,
         score_threshold: float = 0.25,
         center_threshold: float = 0.35,
@@ -597,6 +735,12 @@ class FastPosePredictor:
             )
         self.backend = req_backend
         self.ort_provider = str(ort_provider or "auto").strip().lower()
+        self.ort_num_threads = (
+            max(1, int(ort_num_threads)) if ort_num_threads is not None else None
+        )
+        self.ort_allow_spinning = (
+            bool(ort_allow_spinning) if ort_allow_spinning is not None else None
+        )
         self.active_providers: Tuple[str, ...] = ()
 
         self._torch_model = None
@@ -604,6 +748,8 @@ class FastPosePredictor:
         self._ort_session = None
         self._ort_output_names: Tuple[str, ...] = ()
         self.preprocess_mode: str = "standard"
+        self.subpixel_mode: str = "centroid"
+        self.predict_scale: bool = False
 
         if self.backend == "onnx":
             self._init_onnx(device=device, ort_provider=self.ort_provider)
@@ -624,6 +770,10 @@ class FastPosePredictor:
         self.preprocess_mode = (
             str(cfg_dict.get("preprocess_mode", "standard")).strip().lower()
         )
+        self.subpixel_mode = (
+            str(cfg_dict.get("subpixel_mode", "centroid")).strip().lower()
+        )
+        self.predict_scale = bool(cfg_dict.get("predict_scale", False))
         self.input_size = (
             int(cfg_dict["input_size"][0]),
             int(cfg_dict["input_size"][1]),
@@ -636,15 +786,27 @@ class FastPosePredictor:
             if isinstance(meta.get("schema"), dict) and meta["schema"].get("keypoints")
             else PoseSchema(version="1.0", keypoints=list(self.keypoint_names))
         )
+        default_multi_names = (
+            MULTI_SCALE_OUTPUT_NAMES if self.predict_scale else MULTI_OUTPUT_NAMES
+        )
         self._ort_output_names = tuple(
             meta.get("output_names")
-            or (SINGLE_OUTPUT_NAMES if self.mode == "single" else MULTI_OUTPUT_NAMES)
+            or (SINGLE_OUTPUT_NAMES if self.mode == "single" else default_multi_names)
         )
 
         sess_opts = ort.SessionOptions()
         sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        sess_opts.intra_op_num_threads = _optimal_ort_cpu_threads()
+        sess_opts.intra_op_num_threads = (
+            self.ort_num_threads
+            if self.ort_num_threads is not None
+            else _optimal_ort_cpu_threads()
+        )
         sess_opts.inter_op_num_threads = 1
+        if self.ort_allow_spinning is not None:
+            sess_opts.add_session_config_entry(
+                "session.intra_op.allow_spinning",
+                "1" if self.ort_allow_spinning else "0",
+            )
         avail = set(ort.get_available_providers())
         req_p = str(ort_provider or "auto").strip().lower()
         dev_norm = str(device or "auto").strip().lower()
@@ -680,6 +842,8 @@ class FastPosePredictor:
         cfg = FastPoseConfig.from_dict(payload["config"])
         self.mode = cfg.mode
         self.preprocess_mode = str(cfg.preprocess_mode or "standard").strip().lower()
+        self.subpixel_mode = str(cfg.subpixel_mode or "centroid").strip().lower()
+        self.predict_scale = bool(cfg.predict_scale)
         self.input_size = cfg.input_size
         self.keypoint_names = cfg.keypoint_names
         raw_schema = payload.get("schema")
@@ -728,12 +892,26 @@ class FastPosePredictor:
                 perm[ri] = li
 
         out = dict(orig_outputs)
+        udp_align = self.subpixel_mode == "dark"
+        w_in = float(x_np.shape[3])
         if self.mode == "single":
             hm_f = flip_out["hm_logits"][:, perm, :, ::-1]
             sx_f = flip_out["simcc_x"][:, perm, ::-1]
+            if udp_align and sx_f.shape[-1] > 1:
+                # Align (W-1)-x training flip convention with pixel-center SimCC bins.
+                sx_aligned = np.empty_like(sx_f)
+                sx_aligned[:, :, :-1] = sx_f[:, :, 1:]
+                sx_aligned[:, :, -1] = sx_f[:, :, -1]
+                sx_f = sx_aligned
             sy_f = flip_out["simcc_y"][:, perm, :]
             vis_f = flip_out["vis_logits"][:, perm]
-            out["hm_logits"] = 0.5 * (orig_outputs["hm_logits"] + hm_f)
+            if udp_align:
+                hm_stride_x = w_in / float(max(1, hm_f.shape[-1]))
+                out["hm_logits"] = _blend_udp_flipped_heatmap_logits(
+                    orig_outputs["hm_logits"], hm_f, stride_x=hm_stride_x
+                )
+            else:
+                out["hm_logits"] = 0.5 * (orig_outputs["hm_logits"] + hm_f)
             out["simcc_x"] = 0.5 * (orig_outputs["simcc_x"] + sx_f)
             out["simcc_y"] = 0.5 * (orig_outputs["simcc_y"] + sy_f)
             out["vis_logits"] = 0.5 * (orig_outputs["vis_logits"] + vis_f)
@@ -742,24 +920,48 @@ class FastPosePredictor:
             c_vis_f = flip_out["center_kp_vis"][:, perm, :, ::-1]
             k_hm_f = flip_out["kp_logits"][:, perm, :, ::-1]
 
-            # Swap (x, y) channel pairs & negate dx on flipped offsets.
             b, _2k, hc, wc = orig_outputs["center_offsets"].shape
+            c_stride_x = w_in / float(max(1, wc))
+            _b, _2k2, hk, wk = orig_outputs["kp_offsets"].shape
+            k_stride_x = w_in / float(max(1, wk))
+
             c_off_f = flip_out["center_offsets"][:, :, :, ::-1].reshape(b, k, 2, hc, wc)
             c_off_f = c_off_f[:, perm].copy()
-            c_off_f[:, :, 0] = -c_off_f[:, :, 0]
-            c_off_f = c_off_f.reshape(b, 2 * k, hc, wc)
-
-            _b, _2k2, hk, wk = orig_outputs["kp_offsets"].shape
             k_off_f = flip_out["kp_offsets"][:, :, :, ::-1].reshape(b, k, 2, hk, wk)
             k_off_f = k_off_f[:, perm].copy()
-            k_off_f[:, :, 0] = -k_off_f[:, :, 0]
+
+            if udp_align:
+                c_delta = 1.0 / max(1.0, c_stride_x)
+                k_delta = 1.0 / max(1.0, k_stride_x)
+                out["center_logits"] = _blend_udp_flipped_heatmap_logits(
+                    orig_outputs["center_logits"], c_hm_f, stride_x=c_stride_x
+                )
+                out["kp_logits"] = _blend_udp_flipped_heatmap_logits(
+                    orig_outputs["kp_logits"], k_hm_f, stride_x=k_stride_x
+                )
+                c_vis_f = _shift_x_left_linear_np(c_vis_f, c_delta)
+                # Shifting the reversed offset tensor to u = (W_g-1)-g-1/s_x cancels the -1/s_x term.
+                c_off_f = _shift_x_left_linear_np(c_off_f, c_delta)
+                c_off_f[:, :, 0] = -c_off_f[:, :, 0]
+                k_off_f = _shift_x_left_linear_np(k_off_f, k_delta)
+                k_off_f[:, :, 0] = -k_off_f[:, :, 0]
+            else:
+                out["center_logits"] = 0.5 * (orig_outputs["center_logits"] + c_hm_f)
+                out["kp_logits"] = 0.5 * (orig_outputs["kp_logits"] + k_hm_f)
+                c_off_f[:, :, 0] = -c_off_f[:, :, 0]
+                k_off_f[:, :, 0] = -k_off_f[:, :, 0]
+
+            c_off_f = c_off_f.reshape(b, 2 * k, hc, wc)
             k_off_f = k_off_f.reshape(b, 2 * k, hk, wk)
 
-            out["center_logits"] = 0.5 * (orig_outputs["center_logits"] + c_hm_f)
             out["center_offsets"] = 0.5 * (orig_outputs["center_offsets"] + c_off_f)
             out["center_kp_vis"] = 0.5 * (orig_outputs["center_kp_vis"] + c_vis_f)
-            out["kp_logits"] = 0.5 * (orig_outputs["kp_logits"] + k_hm_f)
             out["kp_offsets"] = 0.5 * (orig_outputs["kp_offsets"] + k_off_f)
+            if "center_scale" in orig_outputs and "center_scale" in flip_out:
+                c_sc_f = flip_out["center_scale"][:, :, :, ::-1]
+                if udp_align:
+                    c_sc_f = _shift_x_left_linear_np(c_sc_f, 1.0 / max(1.0, c_stride_x))
+                out["center_scale"] = 0.5 * (orig_outputs["center_scale"] + c_sc_f)
         return out
 
     def _forward_numpy_batch(self, x_np: np.ndarray) -> Dict[str, np.ndarray]:
@@ -847,6 +1049,8 @@ class FastPosePredictor:
                 use_kp_snap=self.use_kp_snap,
                 exclusive_assignment=self.exclusive_assignment,
                 pose_nms_oks=self.pose_nms_oks,
+                subpixel_mode=self.subpixel_mode,
+                adaptive_snap=self.predict_scale or (self.subpixel_mode == "dark"),
             )
             for inst_dicts, meta in zip(decoded_multi, metas):
                 out_insts: List[PoseInstance] = []
