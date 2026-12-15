@@ -1784,10 +1784,45 @@ def test_fastpose_v3_unbiased_dark_gaussian_and_unclipped_offsets() -> None:
     assert float(t["center_area"].max().item()) >= 16.0
 
 
+def test_fastpose_v3_hrnet_s32_timm_fusion() -> None:
+    """Verify timm-backed HRNet-W18-Small-v2 with fuse_hrnet_s32=True + predict_scale=True fuses cleanly."""
+    pytest.importorskip("timm")
+    torch.manual_seed(7)
+    x = torch.randn(2, 3, 128, 128)
+    h_cfg = FastPoseConfig(
+        num_keypoints=5,
+        mode="multi",
+        variant="small",
+        input_size=(128, 128),
+        backbone="hrnet_w18_small_v2",
+        pretrained=False,
+        kp_stride=4,
+        use_sppf=False,
+        kp_offset_max=1.55,
+        predict_scale=True,
+        fuse_hrnet_s32=True,
+        subpixel_mode="dark",
+    )
+    h_mod = FastPoseNet(h_cfg).train()
+    _ = h_mod(x)
+    h_mod.eval()
+    with torch.inference_mode():
+        hy_pre = h_mod(x)
+    assert "center_scale" in hy_pre
+    assert float(hy_pre["center_scale"].min().item()) >= 1.0
+    h_mod.fuse_for_inference()
+    with torch.inference_mode():
+        hy_post = h_mod(x)
+    for key in hy_pre:
+        max_abs = float((hy_pre[key] - hy_post[key]).abs().max().item())
+        max_mag = max(1.0, float(hy_pre[key].abs().max().item()))
+        assert max_abs / max_mag < 1e-4
+
+
 def test_fastpose_v3_fusion_s32_conv1d_qat_and_zero_val_leakage(
     tmp_path: Path,
 ) -> None:
-    """Verify Conv1d+BN1d fusion, HRNet s32 fusion, scale-norm OKS loss, QAT head exclusion & zero-val training."""
+    """Verify Conv1d+BN1d fusion, multi-animal scale fusion, scale-norm OKS loss, QAT head exclusion & zero-val training."""
     import torch.nn as nn
 
     from annolid.annotation.pose_schema import PoseSchema
@@ -1822,32 +1857,33 @@ def test_fastpose_v3_fusion_s32_conv1d_qat_and_zero_val_leakage(
     assert _is_output_head_module("head.offset_head")
     assert _is_output_head_module("head.center_scale")
 
-    # 3. HRNet-W18-Small-v2 with fuse_hrnet_s32=True + predict_scale=True fuses cleanly (<1e-4).
-    h_cfg = FastPoseConfig(
+    # 3. Multi-animal v3 with predict_scale=True fuses cleanly (<1e-4) without optional timm.
+    m_cfg = FastPoseConfig(
         num_keypoints=5,
         mode="multi",
         variant="small",
         input_size=(128, 128),
-        backbone="hrnet_w18_small_v2",
+        backbone="repres",
         pretrained=False,
         kp_stride=4,
         use_sppf=False,
         kp_offset_max=1.55,
         predict_scale=True,
-        fuse_hrnet_s32=True,
         subpixel_mode="dark",
     )
-    h_mod = FastPoseNet(h_cfg).eval()
+    m_mod = FastPoseNet(m_cfg).train()
+    _ = m_mod(x)
+    m_mod.eval()
     with torch.inference_mode():
-        hy_pre = h_mod(x)
-    assert "center_scale" in hy_pre
-    assert float(hy_pre["center_scale"].min().item()) >= 1.0
-    h_mod.fuse_for_inference()
+        my_pre = m_mod(x)
+    assert "center_scale" in my_pre
+    assert float(my_pre["center_scale"].min().item()) >= 1.0
+    m_mod.fuse_for_inference()
     with torch.inference_mode():
-        hy_post = h_mod(x)
-    for key in hy_pre:
-        max_abs = float((hy_pre[key] - hy_post[key]).abs().max().item())
-        max_mag = max(1.0, float(hy_pre[key].abs().max().item()))
+        my_post = m_mod(x)
+    for key in my_pre:
+        max_abs = float((my_pre[key] - my_post[key]).abs().max().item())
+        max_mag = max(1.0, float(my_pre[key].abs().max().item()))
         assert max_abs / max_mag < 1e-4
 
     # 4. Polarity inversion preserves exact keypoint coordinates while flipping luminance.
