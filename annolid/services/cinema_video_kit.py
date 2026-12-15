@@ -844,16 +844,182 @@ def draw_glass_box(
     opacity: float = 1.0,
 ) -> None:
     """Paint a translucent obsidian glass card with crisp accent stroke."""
-    from qtpy import QtGui
+    from qtpy import QtCore, QtGui
 
     p.save()
     p.setOpacity(opacity)
     path = QtGui.QPainterPath()
     path.addRoundedRect(rect, radius, radius)
     p.fillPath(path, QtGui.QColor(11, 17, 30, bg_alpha))
+    p.setBrush(QtCore.Qt.NoBrush)
     p.setPen(QtGui.QPen(QtGui.QColor(accent_hex), 1.6))
     p.drawPath(path)
     p.restore()
+
+
+def draw_card_vignette(
+    p: Any,
+    rect: Any,
+    *,
+    radius: float = 18.0,
+    strength: float = 0.42,
+) -> None:
+    """Paint an inset rounded top/bottom vignette over an embedded clip card."""
+    from qtpy import QtCore, QtGui
+
+    p.save()
+    clip = QtGui.QPainterPath()
+    clip.addRoundedRect(rect, radius, radius)
+    p.setClipPath(clip, QtCore.Qt.IntersectClip)
+    grad = QtGui.QLinearGradient(rect.x(), rect.y(), rect.x(), rect.bottom())
+    grad.setColorAt(0.0, QtGui.QColor(6, 10, 20, int(110 * strength)))
+    grad.setColorAt(0.32, QtGui.QColor(6, 10, 20, 0))
+    grad.setColorAt(0.68, QtGui.QColor(6, 10, 20, 0))
+    grad.setColorAt(1.0, QtGui.QColor(6, 10, 20, int(235 * strength)))
+    p.setPen(QtCore.Qt.NoPen)
+    p.setBrush(grad)
+    p.drawRect(rect)
+    p.restore()
+
+
+def draw_progress_bar(
+    p: Any,
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    frac: float,
+    color: str,
+    *,
+    bg_alpha: int = 165,
+    radius: float = 5.0,
+) -> None:
+    """Paint a crisp dark-track progress/telemetry bar filled to ``frac`` in [0, 1]."""
+    from qtpy import QtCore, QtGui
+
+    p.save()
+    p.setPen(QtCore.Qt.NoPen)
+    p.setBrush(QtGui.QColor(9, 15, 28, bg_alpha))
+    p.drawRoundedRect(QtCore.QRectF(x, y, w, h), radius, radius)
+    fw = max(0.0, min(w, w * clamp01(frac)))
+    if fw > 1.0:
+        p.setBrush(QtGui.QColor(color))
+        p.drawRoundedRect(QtCore.QRectF(x, y, fw, h), radius, radius)
+    p.restore()
+
+
+def draw_fitted_text(
+    p: Any,
+    rect: Any,
+    text: str,
+    *,
+    size: int = 24,
+    min_size: int = 13,
+    bold: bool = False,
+    mono: bool = False,
+    color: str = "#F8FAFC",
+    align: int | None = None,
+    alpha: float = 1.0,
+    palette: ExplainerPalette = DARK_LECTURE_PALETTE,
+) -> None:
+    """Draw single-line text, shrinking point size down to ``min_size`` so it fits ``rect``."""
+    from qtpy import QtCore, QtGui
+
+    p.save()
+    p.setOpacity(clamp01(alpha))
+    fam = palette.font_mono if mono else palette.font_ui
+    cur = int(size)
+    while cur > int(min_size):
+        f = make_font(fam, cur, bold=bold)
+        fm = QtGui.QFontMetricsF(f)
+        if fm.horizontalAdvance(text) <= rect.width() - 4.0:
+            break
+        cur -= 1
+    p.setFont(make_font(fam, cur, bold=bold))
+    p.setPen(QtGui.QColor(color))
+    flags = (
+        int(QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter)
+        if align is None
+        else int(align)
+    )
+    p.drawText(rect, flags, text)
+    p.restore()
+
+
+def synthesize_narrated_ducked_audio(
+    scenes: Sequence[Any],
+    out_dir: str | Path,
+    *,
+    audio_subdir: str = "audio",
+    bpm: float = 114.0,
+    energy: str = "documentary",
+    seed: int = 20261215,
+    music_idle_gain: float = 0.26,
+    music_duck_gain: float = 0.08,
+    voice_gain: float = 1.10,
+    extra_pronunciations: Mapping[str, str] | None = None,
+    normalize_acronyms: bool = True,
+    add_chimes: bool = True,
+    silent: bool = False,
+    reuse_existing: bool = False,
+    profile: str | None = None,
+    engine: str | None = None,
+    voice: str | None = None,
+    prompt_path: str | None = None,
+    speed: float | None = None,
+    lang: str | None = None,
+) -> dict[str, Any]:
+    """Synthesize beat narration and mix it with a sidechain-ducked studio soundtrack."""
+    from annolid.services.explainer_video_kit import synthesize_beat_narration
+
+    base_dir = Path(out_dir)
+    audio_dir = base_dir / audio_subdir
+    audio_dir.mkdir(parents=True, exist_ok=True)
+    music_wav = audio_dir / "documentary_music.wav"
+    reactive_json = audio_dir / "documentary_reactive.json"
+    raw_voice_backup = audio_dir / "voiceover_dry.wav"
+
+    narration = synthesize_beat_narration(
+        scenes,
+        base_dir,
+        reuse_existing=reuse_existing,
+        silent=silent,
+        profile=profile,
+        engine=engine,
+        voice=voice,
+        prompt_path=prompt_path,
+        speed=speed,
+        lang=lang,
+        normalize_acronyms=normalize_acronyms,
+        extra_pronunciations=extra_pronunciations,
+        add_chimes=add_chimes,
+    )
+    total_s = float(narration.timeline["total_duration_s"])
+    shutil.copy2(narration.master_audio_path, raw_voice_backup)
+    synthesize_studio_soundtrack(
+        music_wav,
+        reactive_json,
+        duration_s=total_s + 0.5,
+        bpm=bpm,
+        energy=energy,
+        seed=seed,
+    )
+    mix_voiceover_with_ducked_music(
+        raw_voice_backup,
+        music_wav,
+        narration.master_audio_path,
+        music_idle_gain=music_idle_gain,
+        music_duck_gain=music_duck_gain,
+        voice_gain=voice_gain,
+    )
+    return {
+        "duration_s": total_s,
+        "voice_description": narration.voice_description,
+        "master_audio_path": str(narration.master_audio_path),
+        "raw_voice_path": str(raw_voice_backup),
+        "music_wav_path": str(music_wav),
+        "reactive_json_path": str(reactive_json),
+    }
 
 
 def draw_cinema_badge(
@@ -890,6 +1056,7 @@ def draw_cinema_badge(
     path = QtGui.QPainterPath()
     path.addRoundedRect(rect, h * 0.5, h * 0.5)
     p.fillPath(path, QtGui.QColor(11, 17, 30, bg_alpha))
+    p.setBrush(QtCore.Qt.NoBrush)
     p.setPen(QtGui.QPen(QtGui.QColor(accent_hex), 1.6))
     p.drawPath(path)
     if dot:
@@ -1334,15 +1501,19 @@ __all__ = [
     "VideoClipReader",
     "draw_audio_spectrum",
     "draw_callout_chip",
+    "draw_card_vignette",
     "draw_chapter_bar",
     "draw_cinema_badge",
     "draw_cinema_lower_third",
     "draw_contain_image",
     "draw_cover_image",
+    "draw_fitted_text",
     "draw_glass_box",
+    "draw_progress_bar",
     "draw_vignette",
     "draw_wipe_comparison",
     "encode_cinema_video_two_pass",
     "mix_voiceover_with_ducked_music",
+    "synthesize_narrated_ducked_audio",
     "synthesize_studio_soundtrack",
 ]

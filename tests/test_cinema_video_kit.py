@@ -250,3 +250,67 @@ def test_wipe_comparison_preserves_intersect_clip_between_left_and_right() -> No
     c_right = canvas.pixelColor(240, 100)
     assert c_left.red() > 180 and c_left.blue() < 80
     assert c_right.blue() > 180 and c_right.red() < 80
+
+
+def test_glass_box_and_cinema_badge_ignore_leaked_painter_brush() -> None:
+    pytest.importorskip("qtpy")
+    from qtpy import QtCore, QtGui
+
+    from annolid.services.explainer_video_kit import ensure_offscreen_qt_app
+
+    ensure_offscreen_qt_app()
+
+    canvas = QtGui.QImage(320, 220, QtGui.QImage.Format_RGB888)
+    canvas.fill(QtGui.QColor("#0B1221"))
+    painter = QtGui.QPainter(canvas)
+    try:
+        # Simulate a caller leaving a bright amber fill brush active on the painter
+        painter.setBrush(QtGui.QColor("#FBBF24"))
+        ckit.draw_glass_box(
+            painter, QtCore.QRectF(20, 20, 140, 80), accent_hex="#38BDF8", bg_alpha=240
+        )
+        ckit.draw_cinema_badge(painter, 20, 120, "TEST BADGE", accent_hex="#34D399")
+        ckit.draw_card_vignette(painter, QtCore.QRectF(180, 20, 120, 120), radius=14.0)
+        ckit.draw_progress_bar(painter, 180, 160, 120, 16, 0.75, "#38BDF8")
+        ckit.draw_fitted_text(
+            painter,
+            QtCore.QRectF(20, 170, 140, 28),
+            "Very Long Text That Shrinks Cleanly Inside Its Box",
+            size=24,
+            min_size=10,
+        )
+    finally:
+        painter.end()
+
+    # Interior of glass box & badge must stay dark obsidian, never overwritten by bright amber!
+    box_center = canvas.pixelColor(90, 60)
+    assert box_center.red() < 40 and box_center.green() < 40 and box_center.blue() < 60
+    badge_bg = canvas.pixelColor(110, 137)
+    assert badge_bg.red() < 60 or badge_bg.green() > 100
+    bar_filled = canvas.pixelColor(210, 168)
+    assert bar_filled.blue() > 150
+
+
+def test_synthesize_narrated_ducked_audio_silent_preview(tmp_path: Path) -> None:
+    from annolid.services.explainer_video_kit import BeatSpec, ExplainerSceneSpec
+
+    scenes = [
+        ExplainerSceneSpec(
+            id="s1",
+            chapter_title="Intro",
+            short_tab="Intro",
+            beats=[BeatSpec("b1", "Short test narration beat.")],
+        )
+    ]
+    res = ckit.synthesize_narrated_ducked_audio(
+        scenes,
+        tmp_path,
+        bpm=116.0,
+        energy="documentary",
+        seed=123,
+        silent=True,
+    )
+    assert res["duration_s"] > 0.5
+    assert Path(res["master_audio_path"]).is_file()
+    assert Path(res["music_wav_path"]).is_file()
+    assert Path(res["reactive_json_path"]).is_file()
