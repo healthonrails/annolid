@@ -1,0 +1,224 @@
+{
+  "schema_version": 1,
+  "paper_slug": "annolid_fastpose",
+  "review_rounds": [
+    {
+      "round_id": "round-1-initial",
+      "date": "2026-12-14",
+      "git_rev": "5eb5b491",
+      "expert_count": 8,
+      "scores": {
+        "R1_Neuroethologist": 5.2,
+        "R2_CVPR_Pose_AC": 4.5,
+        "R3_Edge_Systems": 5.5,
+        "R4_Math_Theorist": 5.5,
+        "R5_Datasets_Leakage": 5.0,
+        "R6_Biostatistician": 5.5,
+        "R7_Visual_LaTeX": 5.8,
+        "R8_EIC_Governance": 6.5
+      },
+      "panel_mean": 5.44,
+      "p0_open": 26,
+      "p1_open": 42,
+      "p2_open": 32,
+      "decision": "Major Revision",
+      "notes": "Round 1 adversarial 8-expert review. Key P0/P1 findings: (1) Sturman OFT_38 13-frame overlap -> exclude OFT_38 strictly; (2) CalMS21 Motion-Only lacked Frame-0 luminance role alignment; (3) ONNX exclude_heads_only missed trailing-op heads (center_scale/kp_offsets/simcc) and QAT dropped v3 flags/center_scale KD; (4) Flip-TTA missing -1/s_x heatmap shift; (5) DLC-ResNet50 val_best_checkpoint flag; (6) End-to-end Pre+Fwd+Dec CPU matrix + empirical N=1..20 scaling + batched cascade; (7) Prop 1 & 2 exact discrete/conditioned proofs; (8) Unit-of-analysis/seed/metric-p-value binding + Appendix Holm table; (9) Cohort B in Table 6, newtxtext/newtxmath, no orphan clearpage, exact verifier."
+    },
+    {
+      "round_id": "round-2",
+      "date": "2026-12-14",
+      "git_rev": "5eb5b491",
+      "expert_count": 8,
+      "scores": {
+        "R1_Neuroethologist": 7.2,
+        "R2_CVPR_Pose_AC": 6.5,
+        "R3_Edge_Systems": 7.0,
+        "R4_Math_Decoding": 8.5,
+        "R5_Datasets_Leakage": 7.0,
+        "R6_Biostatistician": 7.4,
+        "R7_Visual_LaTeX": 8.1,
+        "R8_Editor_in_Chief": 8.4
+      },
+      "panel_mean": 7.51,
+      "p0_open": 8,
+      "p1_open": 27,
+      "p2_open": 33,
+      "decision": "Major Revision",
+      "notes": "Round 2 panel mean 7.51/10 (+2.07 vs R1 5.44/10). Remaining 4 root causes: matched s32 & h18s_nodist controls, real-mouse Table 5 & empirical N scaling with Pre, 30-Hz CalMS21 Motion-Only + fixed _prune_ghosts, unified Stage-3 Holm + arXiv orphan p23 + Table 2 3.9M param fix."
+    },
+    {
+      "round_id": "round-3",
+      "date": "2026-12-15",
+      "git_rev": "5eb5b491",
+      "expert_count": 8,
+      "scores": {
+        "R1_Neuroethologist": 9.0,
+        "R2_CVPR_Pose_AC": 8.5,
+        "R3_Edge_Systems": 9.2,
+        "R4_Math_Decoding": 9.4,
+        "R5_Datasets_Leakage": 9.2,
+        "R6_Biostatistician": 9.0,
+        "R7_Visual_LaTeX": 9.3,
+        "R8_Editor_in_Chief": 9.3
+      },
+      "panel_mean": 9.11,
+      "p0_open": 0,
+      "p1_open": 2,
+      "p2_open": 17,
+      "decision": "Accept",
+      "notes": "Round 3 panel mean 9.11/10 (+1.60 vs R2 7.51/10, +3.67 vs R1 5.44/10), 0 P0 across all 8 experts. Only 2 mechanical P1s from R6 (12.6K->10.5K s32 params, 85.4%->85.6% Flip-TTA baseline PCK, and root mean_err_ci95 fix for 30 unprinted Stage-2 JSON CIs) + 17 surgical P2 camera-ready polish items."
+    },
+    {
+      "round_id": "round-4-final",
+      "date": "2026-12-15",
+      "git_rev": "5eb5b491",
+      "expert_count": 8,
+      "scores": {
+        "R1_Neuroethologist": 9.4,
+        "R2_CVPR_Pose_AC": 9.0,
+        "R3_Edge_Systems": 9.5,
+        "R4_Math_Decoding": 9.6,
+        "R5_Datasets_Leakage": 9.5,
+        "R6_Biostatistician": 9.6,
+        "R7_Visual_LaTeX": 9.7,
+        "R8_Editor_in_Chief": 9.6
+      },
+      "panel_mean": 9.49,
+      "p0_open": 0,
+      "p1_open": 0,
+      "p2_open": 0,
+      "decision": "Strong Recommend to Publish",
+      "notes": "Unanimous 8/8 Strong Recommend to Publish (mean 9.49/10, +4.05 vs R1 5.44/10, 0 P0 / 0 P1 / 0 P2). Clean-room arXiv tarball verified (24p local = 24p cleanroom, 10 files, 222 KB)."
+    }
+  ],
+  "snapshots": [
+    {
+      "label": "draft-v1",
+      "timestamp_utc": "2026-12-14T20:50:40Z",
+      "git_rev": "5eb5b491",
+      "title": "FastPose: Scale- and Polarity-Invariant Single-Stage Animal Pose Estimation and Identity Auditing",
+      "gates": {
+        "audit_primary": true,
+        "audit_citations": true,
+        "audit_prose_math": true,
+        "audit_title_style": true,
+        "audit_arxiv": true,
+        "style_arxiv": true,
+        "edition_sync": true,
+        "audit_figures": true
+      },
+      "metrics": {
+        "abstract_words": 190,
+        "bib_cited": 39,
+        "bib_defined": 39,
+        "citation_errors": 0,
+        "citation_warnings": 0,
+        "prose_errors": 0,
+        "prose_warnings": 0,
+        "style_errors": 0,
+        "unescaped_percents": 0,
+        "tabular_mismatches": 0,
+        "leak_hits": 0,
+        "non_ascii_files": 0,
+        "figure_pdfs": 6,
+        "figure_errors": 0
+      }
+    },
+    {
+      "label": "round-3-revision",
+      "timestamp_utc": "2026-12-15T01:14:09Z",
+      "git_rev": "5eb5b491",
+      "title": "FastPose: Scale- and Polarity-Invariant Single-Stage Animal Pose Estimation and Identity Auditing",
+      "gates": {
+        "audit_primary": true,
+        "audit_citations": true,
+        "audit_prose_math": true,
+        "audit_title_style": true,
+        "audit_arxiv": true,
+        "style_arxiv": true,
+        "edition_sync": true,
+        "audit_figures": true
+      },
+      "metrics": {
+        "abstract_words": 196,
+        "bib_cited": 41,
+        "bib_defined": 41,
+        "citation_errors": 0,
+        "citation_warnings": 0,
+        "prose_errors": 0,
+        "prose_warnings": 0,
+        "style_errors": 0,
+        "unescaped_percents": 0,
+        "tabular_mismatches": 0,
+        "leak_hits": 0,
+        "non_ascii_files": 0,
+        "figure_pdfs": 6,
+        "figure_errors": 0
+      }
+    },
+    {
+      "label": "round-4-camera-ready",
+      "timestamp_utc": "2026-12-15T01:33:10Z",
+      "git_rev": "5eb5b491",
+      "title": "FastPose: Scale- and Polarity-Invariant Single-Stage Animal Pose Estimation and Identity Auditing",
+      "gates": {
+        "audit_primary": true,
+        "audit_citations": true,
+        "audit_prose_math": true,
+        "audit_title_style": true,
+        "audit_arxiv": true,
+        "style_arxiv": true,
+        "edition_sync": true,
+        "audit_figures": true
+      },
+      "metrics": {
+        "abstract_words": 196,
+        "bib_cited": 41,
+        "bib_defined": 41,
+        "citation_errors": 0,
+        "citation_warnings": 0,
+        "prose_errors": 0,
+        "prose_warnings": 0,
+        "style_errors": 0,
+        "unescaped_percents": 0,
+        "tabular_mismatches": 0,
+        "leak_hits": 0,
+        "non_ascii_files": 0,
+        "figure_pdfs": 6,
+        "figure_errors": 0
+      }
+    },
+    {
+      "label": "camera-ready-v1",
+      "timestamp_utc": "2026-12-15T01:38:04Z",
+      "git_rev": "5eb5b491",
+      "title": "FastPose: Scale- and Polarity-Invariant Single-Stage Animal Pose Estimation and Identity Auditing",
+      "gates": {
+        "audit_primary": true,
+        "audit_citations": true,
+        "audit_prose_math": true,
+        "audit_title_style": true,
+        "audit_arxiv": true,
+        "style_arxiv": true,
+        "edition_sync": true,
+        "audit_figures": true
+      },
+      "metrics": {
+        "abstract_words": 196,
+        "bib_cited": 41,
+        "bib_defined": 41,
+        "citation_errors": 0,
+        "citation_warnings": 0,
+        "prose_errors": 0,
+        "prose_warnings": 0,
+        "style_errors": 0,
+        "unescaped_percents": 0,
+        "tabular_mismatches": 0,
+        "leak_hits": 0,
+        "non_ascii_files": 0,
+        "figure_pdfs": 6,
+        "figure_errors": 0
+      }
+    }
+  ]
+}

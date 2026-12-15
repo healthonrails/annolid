@@ -1,0 +1,631 @@
+\pdfoutput=1
+\documentclass[10pt]{article}
+
+\usepackage{arxiv}
+\usepackage[
+  colorlinks=true,
+  linkcolor=arxivteal,
+  citecolor=arxivteal,
+  urlcolor=arxivteal,
+  pdftitle={FastPose: Scale- and Polarity-Invariant Single-Stage Animal Pose Estimation and Identity Auditing},
+  pdfauthor={Chen Yang}
+]{hyperref}
+
+\graphicspath{{figures/}}
+
+\title{FastPose: Scale- and Polarity-Invariant Single-Stage Animal Pose Estimation and Identity Auditing}
+\shorttitle{FastPose: Scale- and Polarity-Invariant Animal Pose}
+\headertag{Preprint}
+
+\author{%
+  \textbf{Chen Yang}\\
+  Department of Psychology, Cornell University\\
+  \href{mailto:cy384@cornell.edu}{\texttt{cy384@cornell.edu}}%
+}
+\date{}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+Single-stage animal pose estimators offer constant-time CPU neural inference yet suffer from bimodal tail-pull, cross-scale gradient dilution, white-coat contrast collapse, and identity drift. We present \textbf{FastPose v3}, an integrated single-stage pose and identity-auditing pipeline inside Annolid uniting peak-normalized continuous DARK targets, anatomical centroids, unclipped offsets, scale-normalized OKS supervision, scale-adaptive snapping, and zero-overhead training-time polarity invariance. Across six neuroscience archives forming seven leak-free suites, FastPose v3 reaches 58.3\% ($N{=}200$) and 63.7\% ($N{=}400$; 65.0\% UDP Flip-TTA) OKS@0.10 mAP on Caltech MARS (+20.4--23.1 points over YOLO11n-Pose) and 92.5--92.7\% PCK / 81.0--81.4\% OKS on 8-video maDLC Tri-Mouse LVO (+51.2--51.6 OKS over YOLO11n-Pose). Polarity invariance lifts zero-shot WhiteMice PCK from 28.4\% to 69.9\% on HRNet-W32 ($p_{\text{Holm}}=9.86\times 10^{-34}$) and 0.0\% to 27.7\% single-stage ($p_{\text{Holm}}=4.46\times 10^{-25}$). End-to-end pure-CPU INT8 models run at 60.7--157.9\,FPS on Apple M2, with 0.57\,MB CLE+QAT MobileNetV3-Small reaching 73.6\% MARS PCK (+59.2 over PTQ). Native 30\,Hz Voronoi Re-ID lifts 5-video CalMS21 ethology from 37.0\% to 60.0\% HGB Macro-F1 (61.2\% LogReg; Cutie RLE: 98.3\% IDF1 / 4 IDSW on \code{mouse083}), and a 7.37\,MB INT8 cascade (38.6\,FPS) matches 25M GPU DLC ResNet-50 across 7 disjoint Sturman OFT videos (60.6\% vs.\ 60.7\% HGB; 57.2\% vs.\ 52.9\% LogReg, $p=0.016$).
+\end{abstract}
+
+% =========================================================================
+\section{Introduction}
+% =========================================================================
+
+Quantitative behavioral neuroscience relies on multi-animal pose estimation to measure social interaction, aggression, grooming, and rearing across long laboratory recordings~\cite{mathis2018deeplabcut,lauer2022multi,pereira2022sleap,segalin2021mars,sun2021calms21,sturman2020deep}. Many behavioral laboratories operate on laptop CPUs or shared workstations without dedicated GPUs, yet must track multiple rodents across diverse cages, lighting setups, coat colors, and camera resolutions. Two-stage top-down pipelines scale linearly with animal count ($\mathcal{O}(1+N)$) and require separate detector weights, whereas single-stage multi-animal estimators perform constant-time $\mathcal{O}(1)$ neural inference per frame~\cite{zhou2019centernet,geng2021dekr,lu2024rtmo}.
+
+Systematic audits of single-stage pose estimators across real neuroscience corpora expose four coupled failure modes:
+\begin{enumerate}[leftmargin=*,itemsep=1pt,topsep=1.5pt]
+  \item \textbf{Bimodal tail-pull and target discretization:} Global spatial soft-argmax (Differentiable Spatial to Numerical Transform, DSNT)~\cite{nibali2018dsnt} averages secondary peaks and background mass across the full heatmap, pulling keypoints toward the frame center whenever clutter or secondary limbs appear. Meanwhile, integer-rounded heatmap centers introduce quantization bias on fast-moving limbs~\cite{zhang2020dark,huang2020udp}, compounded in our earlier baseline by clipped $\pm 0.75$-cell offset targets.
+  \item \textbf{Cross-scale gradient dilution and fixed snap geometry:} Normalizing center-to-keypoint offsets by the global image dimension weakens gradients on small mice relative to close-up recordings, while a fixed pixel snap radius either misses distant keypoints on large mice or steals peaks from neighboring animals during close social huddles.
+  \item \textbf{Cross-laboratory white-coat contrast collapse:} Multi-laboratory corpora such as TopViewMouse-5K~\cite{ye2024superanimal} contain predominantly dark mice on light arenas. Models trained with standard photometry collapse zero-shot on bright white BALB/c or albino strains, dropping to 28.4\% Percentage of Correct Keypoints (PCK) even with a 29.3M-parameter top-down HRNet-W32 and 0.0\% with a single-stage detector.
+  \item \textbf{Edge quantization collapse and multi-animal identity drift:} Post-training INT8 quantization (PTQ) collapses depthwise-separable backbones such as MobileNetV3-Small~\cite{howard2019mobilenetv3,nagel2019dfq}, oversubscribed multi-threading increases latency jitter on hybrid performance/efficiency-core (P/E-core) CPUs, and motion-only linking swaps resident and intruder identities during prolonged contact.
+\end{enumerate}
+
+We introduce \textbf{FastPose v3}, an integrated single-stage pose framework and identity-auditing system built into Annolid~\cite{yang2024annolid} (Figure~\ref{fig:arch}). Throughout this paper, \emph{FastPose v2.2} denotes our prior single-stage multi-animal baseline on Caltech MARS (integer Gaussians, $\pm 0.75$-cell offsets, image-normalized losses, fixed snapping), \emph{FastPose v2.3} denotes our panoptic multi-laboratory baseline with 3-state gradient masking, and \emph{FastPose v3} denotes the full proposed framework.
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=0.98\linewidth]{figures/fig1_architecture.pdf}
+  \caption{\textbf{Overview of the FastPose v3 architecture, continual panoptic transfer, and multi-animal identity auditing.} Top row: four core stages linking polarity-invariant training augmentation, algebraically fused multi-scale trunks (top-down FPN with optional stage-4 \code{s32} toggle), unbiased continuous DARK / scale-OKS geometry heads, and pure-CPU edge quantization with Voronoi Re-ID and Cutie RLE auditing. Bottom row: deduplicated 10-lab panoptic pretraining, zero-validation-leakage few-shot replay, and regime selection between single-stage INT8 inference and a 7.37\,MB detector-free INT8 cascade for wide-field open-field arenas.}
+  \label{fig:arch}
+\end{figure}
+
+FastPose v3 addresses all four failure modes at their mathematical and systems boundaries. First, we analyze local-window soft-argmax (Proposition~\ref{prop:tailpull}) and prove on the discrete integer lattice that peak-normalized continuous Distribution-Aware Coordinate Representation of Keypoints (DARK)~\cite{zhang2020dark} targets preserve exact focal-loss positive anchors while yielding exact discrete central-difference Newton recovery (Proposition~\ref{prop:dark}), paired with anatomical centroid anchors, unclipped $\pm 1.55$-cell offsets, and zero-bias cubic Unbiased Data Processing (UDP)~\cite{huang2020udp} horizontal-flip test-time augmentation (Flip-TTA). Second, we introduce gradient-balanced per-instance scale-normalized offset/bone losses, direct differentiable Object Keypoint Similarity (OKS) supervision~\cite{lin2014coco,ronchi2017benchmarking,maji2022yolopose,lu2024rtmo}, and a 98--162-parameter \code{center\_scale} branch driving scale-adaptive Hungarian snapping~\cite{kuhn1955hungarian}. Third, we add mutually exclusive figure-ground polarity-inversion ($255 - I$) and infrared (IR) bright-bedding washout augmentation during training---incurring zero extra labels, parameters, or inference latency---alongside 3-state panoptic gradient masking, teacher distillation, and continual memory replay. Fourth, we unite algebraic 2D and 1D Conv-BN fusion, cross-layer equalization with 8-bit activation / 8-bit weight quantization-aware training (CLE+QAT \code{A8W8}) protecting all leaf output heads, P-core-matched ONNX Runtime (ORT) intra-op thread capping, mask-free Voronoi Hue-Saturation-Value + CIELAB (HSV+LAB) appearance re-identification (Re-ID), and Cutie run-length-encoded (RLE) video object segmentation (VOS) auditing~\cite{cheng2024cutie}.
+
+\paragraph{Explicit Protocol Boundaries.} To eliminate ambiguity and data leakage observed in prior animal-pose studies, we enforce four strict experimental boundaries:
+\begin{itemize}[leftmargin=*,itemsep=0.5pt,topsep=1.5pt]
+  \item \emph{Zero validation leakage:} All Caltech MARS, few-shot adaptation, Leave-Videos-Out (LVO), and single-animal runs hold out zero target validation frames and evaluate deterministic \code{last.pt} weights (3 seeds: 42, 43, 44 for MARS and few-shot; seed 42 for panoptic OOD, decoder, and downstream video audits). Stage-2 panoptic pretraining selects \code{best.pt} strictly on a 184-frame internal validation split carved from the 10 source laboratories, leaving both the 182-frame IID test split and all four OOD laboratories untouched.
+  \item \emph{Exact MD5 deduplication and video disjointness:} We audit all 5,377 TopViewMouse-5K V2 images~\cite{ye2024superanimal} by grayscale pixel MD5 hash, removing 32 internal duplicates and 5 train--test overlaps, and verify zero MD5 overlap across train, validation, in-distribution (IID) test, 50 real empty negatives (\code{MausHaus} 26, \code{BM} 21, \code{3CSI} 2, \code{LDB} 1), and all out-of-distribution (OOD) laboratories. On Sturman Open-Field Test (OFT)~\cite{sturman2020deep}, we audit frame overlap against Bohacek TopViewMouse-5K frames, exclude \code{OFT\_38} (13 shared frames) from both training and evaluation, and evaluate strictly on the remaining 7 disjoint videos.
+  \item \emph{Raw-RGB vs.\ GT-box separation:} Detector-free single-stage and pure-CPU INT8 cascade pipelines (zero ground-truth boxes) are always reported separately from top-down ground-truth-box (GT-box) upper bounds.
+  \item \emph{Reference pose vs.\ human ethology GT:} On CalMS21~\cite{sun2021calms21}, we explicitly label the released keypoint tracks as MARS automated reference outputs rather than manual clicks, while evaluating downstream behavior classification strictly against official human-ethologist labels across all 5 local CalMS21 videos (52,184 frames tracked at native 30\,Hz) under fair Frame-0 torso-luminance role alignment and 7 strictly video-disjoint three-rater Sturman OFT videos (106,661 frames)~\cite{sturman2020deep}.
+\end{itemize}
+
+\paragraph{Contributions.}
+\begin{enumerate}[leftmargin=*,itemsep=0.5pt,topsep=1.5pt]
+  \item \textbf{Unbiased continuous geometry and scale-OKS supervision:} We prove conditioned tail-pull suppression (Proposition~\ref{prop:tailpull}) and exact discrete lattice DARK recovery for peak-normalized Gaussians (Proposition~\ref{prop:dark}), paired with anatomical centroid anchors, unclipped offsets, scale-normalized OKS loss, learned scale-adaptive snapping, and zero-bias cubic UDP Flip-TTA. On Caltech MARS, FastPose v3 improves 3-seed COCO OKS@0.10 mAP over v2.2 by +3.6 percentage points at $N{=}200$ (58.3\% vs.\ 54.7\%) and +2.7 points at $N{=}400$ (63.7\% vs.\ 61.0\%; 65.0\% with UDP Flip-TTA), beating COCO-pretrained YOLO11n-Pose~\cite{jocher2024yolo11} by +23.1 and +20.4 points ($p_{\text{Holm}}=1.59\times 10^{-28}$ on matched per-frame OKS). A strictly schedule-matched causal ablation ($25$\,ep, batch 16) further verifies that stage-4 stride-32 fusion (\code{fuse\_hrnet\_s32=True}) raises $N{=}200$ HRNet-W18s OKS@0.10 by +3.4 points (56.2\% to 59.6\%) and OKS@0.05 by +3.8 points (26.1\% to 29.9\%, paired $p_W=0.028$, $p_{\text{sf}}=0.061$).
+  \item \textbf{Zero-cost cross-family polarity invariance:} Mutually exclusive luminance inversion and IR washout lift top-down HRNet-W32 zero-shot PCK from 28.4\% to 69.9\% on unseen Golden Lab WhiteMice ($p_{\text{Holm}}=9.86\times 10^{-34}$; 71.8\% on 3.9M HRNet-W18s) and from 61.5\% to 75.6\% on unseen Caltech MARS ($p_{\text{Holm}}=9.20\times 10^{-20}$; white BALB/c 35.0\% to 62.1\%), while rescuing single-stage WhiteMice from 0.0\% to 27.7\% unconditional / 52.4\% matched ($p_{\text{Holm}}=4.46\times 10^{-25}$).
+  \item \textbf{Zero-val-leakage few-shot replay and strict 8-video LVO:} Across four unseen laboratories with zero extra validation frames (unified 8-test Holm family), panoptic memory replay decisively beats ImageNet initialization at low budgets ($N{=}5$--$15$), closing guard-banded WhiteMice recall to 98.6\% (78.7\% PCK vs.\ 35.8\% ImageNet, $p_{\text{Holm}}=1.08\times 10^{-10}$). At full 5-video maDLC Tri-Mouse LVO ($N{=}53$), an ImageNet-init FastPose v3 control reaches 92.7\% PCK / 81.4\% OKS (matching 92.5\% / 81.0\% replay, $p=0.89$, and beating YOLO11n-Pose by +30.8 points PCK / +51.6 points OKS), separating architectural gain from few-shot replay gain.
+  \item \textbf{Edge CPU systems, CLE+QAT, and empirical crowd scaling:} Algebraic 2D+1D Conv-BN fusion, leaf-head-protected 12-epoch CLE+QAT \code{A8W8} (rescuing 0.57\,MB MobileNetV3-Small from 14.5\% PTQ collapse to 73.6\% PCK, surpassing FP32 72.8\%, at 123.2--130.2\,FPS), and Apple M2 4 P-core ORT thread capping deliver 60.7--157.9\,FPS end-to-end pure-CPU INT8 inference on real mouse frames (732--760\,MB peak RSS) and a directly measured 9.7$\times$ full-pipeline speedup over batched two-stage cascades at $N{=}20$ active animals.
+  \item \textbf{Multi-video identity auditing and human-GT ethology:} On 4,881-frame CalMS21 \code{mouse083}, mask-free Voronoi Re-ID reaches 97.1\% IDF1 (97.7\% after uniform ghost pruning) and external-mask Cutie RLE auditing locks 2 canonical IDs at 98.3\% IDF1 with 4 CLEAR-MOT identity switches (IDSW; 288$\times$ reduction). Across all 5 CalMS21 videos (52,184 frames tracked at native 30\,Hz) under fair Frame-0 role alignment, Voronoi Re-ID sustains 99.8\% identity consistency and lifts 5-video Leave-One-Video-Out (LOVO) human ethology by +23.0 points over 30\,Hz motion-only linking (60.0\% vs.\ 37.0\% Histogram Gradient Boosting, HGB Macro-F1; 5/5 videos improved, $r=0.975$ time-budget correlation; 61.2\% Logistic Regression, LogReg, matching GPU MARS 60.8\%). On 3 short coat-identical \code{maDLC Tri-Mouse} clips (50 frames / 150 assignments), Cutie Pose ID matches motion linking at 100.0\% accuracy while detecting 3/3 synthetically injected mid-clip swaps. Across 7 strictly video-disjoint Sturman OFT videos (106,661 frames, 3 cameras, 3 raters), a 7.37\,MB (6.9M-parameter) pure-CPU INT8 cascade (38.6\,FPS) resolves tiny-animal aliasing, beating single-stage ResNet-18 in 6/7 videos ($p_{\text{sf}}=0.031$) and matching 25M GPU DLC ResNet-50 on LOVO HGB (60.6\% vs.\ 60.7\%, $p_{\text{sf}}=0.828$) while significantly outperforming DLC on LogReg (57.2\% vs.\ 52.9\%, 7/7 videos, $p_{\text{sf}}=0.016$; descriptive RF advantage 61.1\% vs.\ 59.5\%, $p_{\text{sf}}=0.344$).
+\end{enumerate}
+
+% =========================================================================
+\section{Related Work}
+% =========================================================================
+
+\paragraph{Markerless Animal Pose and Foundation Models.} Supervised animal pose toolkits---DeepLabCut (DLC)~\cite{mathis2018deeplabcut}, multi-animal DLC (maDLC)~\cite{lauer2022multi}, SLEAP~\cite{pereira2022sleap}, Lightning Pose~\cite{biderman2024lightningpose}, and MARS~\cite{segalin2021mars}---deliver strong within-laboratory accuracy using U-Net~\cite{ronneberger2015unet} or ResNet~\cite{he2016resnet} backbones on GPUs. Multi-laboratory foundation models such as SuperAnimal~\cite{ye2024superanimal} pool heterogeneous corpora (including TopViewMouse-5K) with memory replay for zero-shot inference and rapid fine-tuning. In human pose estimation, single-stage detectors such as CenterNet~\cite{zhou2019centernet} and DEKR~\cite{geng2021dekr} pair dense keypoint heatmaps with center-to-keypoint offset regression, whereas YOLO-Pose~\cite{maji2022yolopose}, RTMO~\cite{lu2024rtmo}, and YOLO11-Pose~\cite{jocher2024yolo11} adopt direct differentiable OKS regression or 1D SimCC classification~\cite{li2022simcc}, and RTMPose~\cite{jiang2023rtmpose} couples a top-down detector with real-time SimCC crops. FastPose v3 bridges these traditions for commodity-CPU neuroscience by uniting compact multi-scale backbones (ShuffleNetV2~\cite{ma2018shufflenetv2}, MobileNetV3~\cite{howard2019mobilenetv3}, ResNet-18~\cite{he2016resnet}, HRNet~\cite{wang2021hrnet}) with unbiased heatmap-plus-SimCC decoding, direct scale-normalized OKS supervision, 3-state panoptic masking, and zero-cost polarity invariance.
+
+\paragraph{Sub-Pixel Decoding, Quantization, and Multi-Animal Identity.} Global DSNT soft-argmax~\cite{nibali2018dsnt} enables end-to-end coordinate supervision, whereas UDP~\cite{huang2020udp} and DARK~\cite{zhang2020dark} remove coordinate-transform and heatmap-discretization bias. We unify conditioned local-window soft-argmax with peak-normalized discrete DARK inversion and zero-bias cubic UDP flip alignment. For edge deployment, RepVGG-style algebraic Conv-BN fusion~\cite{ding2021repvgg} and data-free cross-layer equalization (CLE)~\cite{nagel2019dfq} suppress activation outliers prior to INT8 quantization. Multi-animal identity trackers combine visual appearance (idtracker.ai~\cite{romero2019idtrackerai}, TRex~\cite{walter2021trex}, AlphaTracker~\cite{chen2023alphatracker}), Hungarian assignment~\cite{kuhn1955hungarian}, Savitzky--Golay (SavGol)~\cite{savitzky1964smoothing} and 1{\euroglyph} filtering~\cite{casiez2012oneeuro}, and memory-based VOS (Cutie~\cite{cheng2024cutie}, SAM~2~\cite{ravi2025sam2}), evaluated via MOT IDF1~\cite{ristani2016idf1} and CLEAR-MOT Multiple Object Tracking Accuracy (MOTA) and IDSW~\cite{bernardin2008clearmot} ahead of downstream ethology toolkits such as SimBA~\cite{goodwin2024simba}, Sturman OFT classifiers~\cite{sturman2020deep}, and Keypoint-MoSeq~\cite{weinreb2024moseq}. FastPose v3 attaches mask-free Voronoi Re-ID and Cutie RLE auditing directly to pure-CPU single-stage pose streams.
+
+% =========================================================================
+\section{Method: FastPose v3}
+% =========================================================================
+
+\subsection{Unified Single-Stage Architecture and Algebraic Fusion}
+\label{sec:arch}
+
+FastPose v3 maps a letterboxed RGB frame $I \in \mathbb{R}^{3 \times H \times W}$ through a selectable stride-16 truncated multi-scale encoder---ShuffleNetV2-1.0$\times$ truncated at \code{stage3} (0.44M multi-animal / 0.37M single-animal parameters), MobileNetV3-Small truncated at stride 16 (0.34M), ResNet-18 truncated at \code{layer3} (3.23M multi / 3.02M single), or HRNet-W18-Small-v2 (4.29M)---into a lightweight top-down Feature Pyramid Network (FPN) neck producing a shared stride-4 feature map $F \in \mathbb{R}^{C \times H_4 \times W_4}$ (multi-animal mode uses \code{kp\_stride=4} and \code{use\_sppf=False}; single-animal mode adds stride-2 spatial refinement).
+
+\paragraph{Optional Stage-4 Stride-32 Fusion in HRNet-W18s.} Compact HRNet-W18-Small-v2 backbones expose a fourth stage-4 stride-32 stream $Y_{32}$. FastPose v3 provides an optional toggle (\code{fuse\_hrnet\_s32}, enabled by default in v3 HRNet-W18s presets while dataclass defaults preserve v2 backward compatibility) that projects $Y_{32}$ through a $1{\times}1$ Conv-BN layer (without nonlinearity, \code{act=False}), upsamples by $2\times$ bilinear interpolation, and adds it residually to the stride-16 stream $Y_{16}$ prior to top-down FPN fusion. Our strictly schedule-matched causal ablation in Section~\ref{sec:res_mars} ($25$\,epochs, batch size 16) shows that \code{fuse\_hrnet\_s32=True} adds +3.4 points OKS@0.10 (56.2\% to 59.6\%) and +3.8 points OKS@0.05 (26.1\% to 29.9\%) on close-up MARS $N{=}200$ while adding only 10.5K parameters (10,512).
+
+\paragraph{Unified 2D and 1D Algebraic Conv-BN Fusion.} Prior inference exports fused \code{Conv2d+BatchNorm2d} blocks~\cite{ding2021repvgg} while leaving SimCC's 1D refinement blocks (\code{Conv1d+BatchNorm1d}) unfused. For each output channel $c$ with convolution weights $\mathbf{W}_c$, optional bias $b_c$, BatchNorm running statistics $(\mu_c, \sigma_c^2)$, affine parameters $(\gamma_c, \beta_c)$, and stability constant $\varepsilon$, FastPose v3 algebraically folds every 2D and 1D BatchNorm layer into its preceding convolution via~\eqref{eq:bnfuse} prior to ONNX export:
+\begin{equation}
+  \label{eq:bnfuse}
+  \widetilde{\mathbf{W}}_c = \frac{\gamma_c}{\sqrt{\sigma_c^2 + \varepsilon}}\,\mathbf{W}_c, \qquad
+  \tilde{b}_c = \beta_c + \frac{\gamma_c\,(b_c - \mu_c)}{\sqrt{\sigma_c^2 + \varepsilon}},
+\end{equation}
+achieving relative numerical equivalence $< 10^{-4}$ while removing BatchNorm memory traffic across both spatial and 1D coordinate heads.
+
+\subsection{Unbiased Continuous Geometry and Sub-Pixel Decoding}
+\label{sec:geom}
+
+\paragraph{Single-Animal Local-Window Decoding.} In single-animal mode, the head predicts stride-2 2D keypoint heatmaps $H_k \in \mathbb{R}^{H_2 \times W_2}$ and 1D SimCC marginals $(s_{k,x}, s_{k,y})$~\cite{li2022simcc} (retaining an auxiliary $\pm 0.75$-bounded \code{offset\_head} for backward-compatible DSNT training while inference decodes via local-window soft-argmax). Global soft-argmax~\cite{nibali2018dsnt} incurs severe localization bias whenever a secondary peak or background floor carries nonzero probability mass:
+
+\begin{proposition}[Bimodal Tail-Pull Bias and Conditioned Local-Window Suppression]
+\label{prop:tailpull}
+Let $p(u) = (1 - \alpha)\,p_1(u) + \alpha\,p_2(u)$ be a normalized discrete probability map over a $d$-dimensional integer grid $\mathcal{G} \subset \mathbb{Z}^d$ ($d \in \{1, 2\}$), combining a true mode $p_1$ with mean $\mu_1$ and a spurious secondary component $p_2$ with mean $\mu_2 = \mu_1 + \Delta$ carrying mass $\alpha \in (0, 1)$. Then:
+\begin{enumerate}[leftmargin=*,itemsep=0.5pt,topsep=1pt]
+  \item Global soft-argmax $\hat{\mu}_{\text{glob}} = \sum_{u \in \mathcal{G}} u\,p(u)$ incurs exact linear bias $\|\hat{\mu}_{\text{glob}} - \mu_1\|_2 = \alpha\,\|\Delta\|_2$.
+  \item Let $\mathcal{N}_r(u^\star) = \{u \in \mathcal{G} : \|u - u^\star\|_\infty \le r\}$ ($r \in \mathbb{Z}_{\ge 0}$) denote the local window around $u^\star = \arg\max_{u \in \mathcal{G}} p(u)$, and let $\hat{\mu}_{\text{loc}} = \sum_{u \in \mathcal{N}_r(u^\star)} u\,p(u) / \sum_{u \in \mathcal{N}_r(u^\star)} p(u)$. Conditioned on the mode-dominance event $u^\star = \mathrm{round}(\mu_1)$ (so $\|u^\star - \mu_1\|_\infty \le \tfrac{1}{2}$):
+  \begin{itemize}[leftmargin=*,itemsep=0pt,topsep=1pt]
+    \item \emph{Case A (isotropic Gaussian secondary mode $p_2$ of scale $\sigma$):} whenever $\|\Delta\|_2 > \sqrt{d}\,(r + \tfrac{1}{2})$, every $u \in \mathcal{N}_r(u^\star)$ satisfies $\|u - \mu_2\|_2 \ge \|\Delta\|_2 - \sqrt{d}\,(r + \tfrac{1}{2})$, suppressing the unnormalized secondary density inside $\mathcal{N}_r(u^\star)$ exponentially by $\exp\!\big(-(\|\Delta\|_2 - \sqrt{d}(r + \tfrac{1}{2}))^2 / (2\sigma^2)\big)$.
+    \item \emph{Case B (uniform background floor $p_2(u) = |\mathcal{G}|^{-1}$):} restricting support to $\mathcal{N}_r(u^\star)$ shrinks total background mass linearly by the area ratio $|\mathcal{N}_r(u^\star)| / |\mathcal{G}| \le (2r+1)^d / |\mathcal{G}|$.
+  \end{itemize}
+  Under mode dominance, $\hat{\mu}_{\text{loc}}$ is strictly bounded by $\|\hat{\mu}_{\text{loc}} - \mu_1\|_\infty \le r + \tfrac{1}{2}$. (Conversely, if clutter or noise overwhelms the true mode so that $u^\star \neq \mathrm{round}(\mu_1)$, this local bound no longer applies.)
+\end{enumerate}
+\end{proposition}
+
+\begin{proof}
+Part~(1) follows immediately from linearity of expectation: $\sum_u u\,p(u) = (1-\alpha)\mu_1 + \alpha(\mu_1 + \Delta) = \mu_1 + \alpha\Delta$. For Part~(2), every $u \in \mathcal{N}_r(u^\star)$ lies in the convex enclosing $\ell_\infty$ ball $B_\infty(u^\star, r) = \{z \in \mathbb{R}^d : \|z - u^\star\|_\infty \le r\}$, so the convex combination $\hat{\mu}_{\text{loc}}$ satisfies $\|\hat{\mu}_{\text{loc}} - u^\star\|_\infty \le r$; combining with $\|u^\star - \mu_1\|_\infty \le \tfrac{1}{2}$ via the triangle inequality gives $\|\hat{\mu}_{\text{loc}} - \mu_1\|_\infty \le r + \tfrac{1}{2}$. For Case~A, every $u \in \mathcal{N}_r(u^\star)$ satisfies $\|u - \mu_1\|_2 \le \sqrt{d}\,\|u - \mu_1\|_\infty \le \sqrt{d}\,(r + \tfrac{1}{2})$, so the reverse triangle inequality gives $\|u - \mu_2\|_2 \ge \|\Delta\|_2 - \sqrt{d}\,(r + \tfrac{1}{2}) > 0$, yielding the stated exponential factor in the Gaussian density. For Case~B, summing $p_2(u) = |\mathcal{G}|^{-1}$ over at most $(2r+1)^d$ lattice cells in $\mathcal{N}_r(u^\star)$ gives total background mass $\le \alpha\,(2r+1)^d / |\mathcal{G}|$.
+\end{proof}
+
+Accordingly, FastPose v3 decodes single-animal keypoints with unit-temperature ($T{=}1$) local-window soft-argmax over a $5{\times}5$ 2D peak neighborhood ($r{=}2$) fused with a 9-bin 1D SimCC local window ($r{=}4$, gated whenever 2D and SimCC agree within 6\,px), requiring zero retraining on existing weights (contrasted in Section~\ref{sec:res_decode} against our earlier \emph{v1 global blend}, a fixed 50/50 average of global 2D DSNT and global 1D SimCC soft-argmax).
+
+\paragraph{Multi-Animal Unbiased DARK Targets and Anatomical Centroids.} In multi-animal mode, the stride-4 head predicts a center heatmap $\hat{C} \in \mathbb{R}^{1 \times H_4 \times W_4}$, per-keypoint heatmaps $\hat{H} \in \mathbb{R}^{K \times H_4 \times W_4}$, dense center-to-keypoint displacements $\hat{O}^{(c)} \in \mathbb{R}^{2K \times H_4 \times W_4}$, keypoint visibilities $\hat{V} \in \mathbb{R}^{K \times H_4 \times W_4}$, local keypoint sub-pixel offsets $\hat{O}^{(k)} \in \mathbb{R}^{2K \times H_4 \times W_4}$, and a 2-channel instance-scale branch $\hat{S} = \mathrm{softplus}(\cdot) + 1.0 \in \mathbb{R}^{2 \times H_4 \times W_4}$ (98--162 parameters for head widths $C_{\text{head}} \in \{48, 80\}$).
+
+We resolve three coupled target-discretization defects:
+\begin{enumerate}[leftmargin=*,itemsep=0.5pt,topsep=1.5pt]
+  \item \emph{Anatomical centroid centers:} Bounding-box midpoints jump sharply when a thin tail swings across the arena. FastPose v3 anchors each instance at the mean coordinate of its visible core torso keypoints (or all visible keypoints when core indices are absent).
+  \item \emph{Unclipped local offsets:} Earlier $\mathrm{tanh}$ scaling clipped local keypoint offsets at $\pm 0.75$ grid cells, truncating targets at active neighbor cells ($r{=}1$) whose true offset reaches $\pm 1.5$ cells. Widening the bound to \code{kp\_offset\_max=1.55} removes target clipping while preserving bounded activations for INT8 quantization.
+  \item \emph{Peak-normalized continuous DARK targets:} Integer-centered Gaussians discard sub-pixel location from the heatmap, whereas unnormalized continuous Gaussians evaluate strictly below $1.0$ at the nearest integer cell $(i_x, i_y)$ and break penalty-reduced focal loss~\cite{zhou2019centernet}, which requires exact $Y_{i_x, i_y} = 1$ positive anchors.
+\end{enumerate}
+
+\begin{proposition}[Discrete Lattice Peak-Normalized DARK Equivalence]
+\label{prop:dark}
+Let $g_{\text{cont}}(u,v) = \exp(-[(u-\mu_x)^2 + (v-\mu_y)^2] / (2\sigma^2))$ be an isotropic 2D Gaussian with continuous center $\boldsymbol{\mu} = (\mu_x, \mu_y)$ in the strict interior of the Voronoi cell of integer lattice site $\mathbf{i} = (i_x, i_y) \in \mathbb{Z}^2$ (i.e., $|\mu_x - i_x| < \tfrac{1}{2}$, $|\mu_y - i_y| < \tfrac{1}{2}$). Define the peak-normalized target
+\begin{equation}
+  \label{eq:peaknorm}
+  g_{\text{norm}}(u, v) = \min\!\left(1,\; \frac{g_{\text{cont}}(u, v)}{g_{\text{cont}}(i_x, i_y)}\right).
+\end{equation}
+Suppose the $3{\times}3$ integer stencil $\mathcal{S}(\mathbf{i}) = \{i_x{-}1, i_x, i_x{+}1\} \times \{i_y{-}1, i_y, i_y{+}1\}$ lies strictly inside the heatmap domain and satisfies $g_{\text{norm}}(u,v) > \epsilon_{\log} = 10^{-6}$ (so the log floor is inactive). Let $\ell(u,v) = \log g_{\text{norm}}(u,v)$, and let the discrete central finite differences at $\mathbf{i}$ be $D_x \ell = \tfrac{1}{2}(\ell_{1,0} - \ell_{-1,0})$, $D_y \ell = \tfrac{1}{2}(\ell_{0,1} - \ell_{0,-1})$, $D_{xx}\ell = \ell_{1,0} - 2\ell_{0,0} + \ell_{-1,0}$, $D_{yy}\ell = \ell_{0,1} - 2\ell_{0,0} + \ell_{0,-1}$, and $D_{xy}\ell = \tfrac{1}{4}(\ell_{1,1} - \ell_{1,-1} - \ell_{-1,1} + \ell_{-1,-1})$, where $\ell_{a,b} = \ell(i_x{+}a, i_y{+}b)$. Then: (i) $g_{\text{norm}}(i_x, i_y) = 1$ exactly, preserving focal-loss positive anchors; and (ii) the discrete DARK Newton step $\hat{\boldsymbol{\mu}} = \mathbf{i} - \mathbf{H}_D^{-1}\mathbf{g}_D$ with $\mathbf{g}_D = (D_x \ell, D_y \ell)^\top$ and $\mathbf{H}_D = \bigl[\begin{smallmatrix} D_{xx}\ell & D_{xy}\ell \\ D_{xy}\ell & D_{yy}\ell \end{smallmatrix}\bigr]$ recovers $\boldsymbol{\mu} = (\mu_x, \mu_y)$ identically.
+\end{proposition}
+
+\begin{proof}
+Property~(i) follows by evaluating~\eqref{eq:peaknorm} at $(u,v) = \mathbf{i}$. Because $|\mu_x - i_x| < \tfrac{1}{2}$ and $|\mu_y - i_y| < \tfrac{1}{2}$, every lattice point $(u,v) \in \mathcal{S}(\mathbf{i}) \setminus \{\mathbf{i}\}$ satisfies $(u-\mu_x)^2 + (v-\mu_y)^2 > (i_x-\mu_x)^2 + (i_y-\mu_y)^2$, so $g_{\text{cont}}(u,v) / g_{\text{cont}}(\mathbf{i}) < 1$ and the $\min(1,\cdot)$ clamp is strictly inactive on $\mathcal{S}(\mathbf{i})$. Consequently, $\ell(u,v) = -\frac{(u-\mu_x)^2 + (v-\mu_y)^2}{2\sigma^2} + c$ is an exact degree-2 polynomial on $\mathcal{S}(\mathbf{i})$ with constant $c = -\log g_{\text{cont}}(\mathbf{i})$. Direct substitution into the central finite-difference stencils cancels $c$ and gives $D_x \ell = -(i_x - \mu_x)/\sigma^2$, $D_y \ell = -(i_y - \mu_y)/\sigma^2$, $D_{xx}\ell = D_{yy}\ell = -1/\sigma^2$, and $D_{xy}\ell = 0$. Therefore $\mathbf{i} - \mathbf{H}_D^{-1}\mathbf{g}_D = \mathbf{i} - (-\sigma^2 \mathbf{I}_2)(-(\mathbf{i} - \boldsymbol{\mu})/\sigma^2) = \boldsymbol{\mu}$.
+\end{proof}
+
+\begin{remark}[Half-Integer Ties, Concavity Guard, and Close-Contact Overlap]
+At exact half-integer coordinates (e.g., $\mu_x = i_x + \tfrac{1}{2}$), two adjacent cells attain $g_{\text{norm}} = 1$, preserving the discrete identity on either cell's stencil. At inference, \code{\_dark\_subpixel\_offset} enforces strict local concavity ($D_{xx}\ell < -10^{-6}$, $D_{yy}\ell < -10^{-6}$, $\det \mathbf{H}_D > 10^{-6}$) and clips the Newton step to $[-0.5, 0.5]$ grid cells, falling back to zero offset on degenerate saddles. In crowded multi-animal frames where per-instance heatmaps are merged by elementwise $\max$, an overlapping neighbor within $\mathcal{S}(\mathbf{i})$ can perturb the stencil; FastPose v3 therefore blends 60\% unclipped local offset $\hat{O}^{(k)}$ with 40\% discrete DARK Newton refinement.
+\end{remark}
+
+For optional horizontal Flip-TTA with horizontal output stride $s_x$, shifting flipped heatmaps by an integer cell incurs $(s_x{-}1)/2$\,px bias after blending on pixel-centered grids~\cite{huang2020udp}. Instead, FastPose v3 aligns flipped probability maps via exact 4-point Lagrange cubic interpolation in log-probability space by $\Delta x = -1/s_x$ grid cells, paired with a per-channel uniform downward shift preventing peak overshoot above $\log 1 = 0$ without clipping local curvature. Alongside linear shifts on offsets, visibilities, and scales, this alignment yields $< 3\times 10^{-4}$\,px bias at stride 2 and $< 3\times 10^{-6}$\,px at stride 4 even at sharp $p_{\text{peak}}=0.99, \sigma=0.85$ peaks.
+
+\subsection{Scale-Normalized OKS Loss and Adaptive Bipartite Snapping}
+\label{sec:scaleoks}
+
+For instance $i$ with ground-truth bounding box $(w_i, h_i)$ measured in stride-4 grid cells, let $A_i = \max(16,\; w_i h_i,\; (w_i^2 + h_i^2)/4)$ denote its stabilized area and $s_i = \sqrt{A_i}$ its characteristic linear scale. Prior single-stage losses normalized center-to-keypoint offsets $\hat{O}^{(c)}$ and skeleton bone vectors by the constant image extent $G = \max(H_4, W_4)$, starving small animals ($s_i \approx 6$ cells) relative to close-up mice ($s_i \approx 14$ cells) by more than $2\times$ in gradient magnitude.
+
+FastPose v3 supervises center-to-keypoint displacements across active nearest-owner $3{\times}3$ center cells $\mathcal{C}$ ($N_{\text{act}} = |\mathcal{C}|$ active center-cell positions across the batch): it normalizes Smooth-L1 offsets ($\beta{=}0.04$, operating in the linear regime for relative residuals $>0.04$) and bone-vector differences by per-instance $s_i$, adds direct differentiable COCO OKS supervision~\cite{maji2022yolopose,lu2024rtmo} over the set $\Omega$ of valid visible and lab-defined active-cell keypoint pairs ($\sigma_{\text{OKS}} = 0.10$, displacements $\mathbf{o}_{c,k}^{(c)} = \mathbf{p}_{c,k} - \mathbf{c}$ in stride-4 cells), and supervises the 2-channel scale head $\hat{\mathbf{s}}_c = (\hat{w}_c, \hat{h}_c)$ against $\mathbf{s}_c = (w_c, h_c)$ in stride-4 cells (averaged over both width/height channels with Smooth-L1 $\beta{=}0.1$) via~\eqref{eq:scaleoks}:
+\begin{align}
+  \label{eq:scaleoks}
+  \mathcal{L}_{\text{OKS}} &= \frac{1}{|\Omega|}\sum_{(c,k)\in\Omega}\!\left[1 - \exp\!\left(-\frac{\|\hat{\mathbf{o}}_{c,k}^{(c)} - \mathbf{o}_{c,k}^{(c)}\|_2^2}{2 A_c (2\sigma_{\text{OKS}})^2}\right)\right], \\
+  \mathcal{L}_{\text{scale}} &= \frac{1}{2 N_{\text{act}}}\sum_{c\in\mathcal{C}}\sum_{j\in\{w,h\}}\mathrm{SmoothL1}_{0.1}\!\big(\log \hat{s}_{c,j}, \log s_{c,j}\big).
+\end{align}
+Because replacing $G \approx 80$ with $s_i \approx 10$ amplifies coordinate residuals by $\sim 7\times$, we preserve the baseline heatmap-to-regression gradient equilibrium by rebalancing $\lambda_{\text{off}}=5.5$, $\lambda_{\text{bone}}=2.5$, $\lambda_{\text{OKS}}=1.0$, and $\lambda_{\text{scale}}=0.25$ alongside $\lambda_{\text{center}}=1.5$, $\lambda_{\text{kp}}=2.5$, $\lambda_{\text{vis}}=0.8$, and $\lambda_{\text{koff}}=5.0$. During causal piloting on Caltech MARS, naive unscaled weights ($\lambda_{\text{off}}=12.0, \lambda_{\text{OKS}}=4.0$) starved center-heatmap recall ($96.8\% \to 95.8\%$); gradient rebalancing restored recall while capturing our full OKS mAP gain.
+
+At decode time, multiplying $\hat{\mathbf{s}}_i$ by stride 4 yields pixel extent $(\hat{w}_i^{\text{px}}, \hat{h}_i^{\text{px}})$, setting an instance-specific snapping radius $R_{\text{snap},i} = \mathrm{clip}(0.38\,\sqrt{\max(\hat{w}_i^{\text{px}} \hat{h}_i^{\text{px}}, 64)},\; 8.0,\; 30.0)$\,px and affinity bandwidth $\sigma_{\text{aff},i} = \max(3.5, 0.45\,R_{\text{snap},i})$. Global Hungarian assignment~\cite{kuhn1955hungarian} matches rough center proposals to keypoint peaks preferentially without stealing, with a soft fallback (\code{claim\_penalty=0.25}) permitting shared peak snapping only when an instance otherwise lacks an unclaimed candidate during tight occlusion.
+
+\subsection{Polarity-Invariance, Panoptic Masking, and Continual Replay}
+\label{sec:polinv}
+
+\paragraph{Mutually Exclusive Polarity-Invariance and IR Washout.} Standard brightness/contrast jitter preserves the sign of figure-ground contrast, leaving models trained on dark-on-light mice blind to white BALB/c or albino strains. FastPose v3 draws a single uniform variable $U \sim \mathrm{Uniform}(0,1)$ per training sample with $p_{\text{pol}} + p_{\text{wash}} \le 1$: if $U < p_{\text{pol}}$, we apply full or soft-monochrome luminance inversion ($255 - I$, preserving 100\% of geometric contours and keypoint coordinates); else if $U < p_{\text{pol}} + p_{\text{wash}}$, we apply bright-bedding IR washout ($I' = \mathrm{clip}(\alpha I + \beta, 0, 255)$, $\alpha \in [0.65, 0.90]$, $\beta \in [25, 68]$); otherwise the image is photometrically unmodified. Mutual exclusion avoids double-corrupting short-schedule batches and adds zero parameters or inference cost. We set $(p_{\text{pol}}, p_{\text{wash}}) = (0.35, 0.12)$ for 10-lab panoptic pretraining and $(0.15, 0.08)$ for in-domain fine-tuning.
+
+\paragraph{3-State Panoptic Gradient Masking, Distillation, and Replay.} Across multi-laboratory datasets with heterogeneous 4- to 27-keypoint schemas~\cite{ye2024superanimal}, each sample carries a binary channel mask $m_k \in \{0,1\}$ distinguishing \emph{defined-visible}, \emph{defined-occluded}, and \emph{undefined-in-lab} keypoints, zeroing all heatmap, offset, visibility, and bone gradients on undefined slots. To densify sparse schemas, we distill pseudo-labels onto undefined slots from a Flip-TTA polarity-invariant top-down HRNet-W32 teacher (confidence $\ge 0.45$, filling 34,909 / 58,368 undefined slots across 3,240 / 3,487 frames). During few-shot adaptation to a new laboratory, we preserve all 27 panoptic channels via teacher memory replay~\cite{ye2024superanimal} (replaying high-confidence teacher predictions on target-unannotated channels at threshold $0.50$) with zero target validation frames.
+
+\subsection{Edge Quantization, Thread Capping, and Identity Auditing}
+\label{sec:edge}
+
+\paragraph{Leaf-Head-Protected CLE+QAT \code{A8W8} and Hybrid-Core Thread Capping.} Depthwise-separable backbones such as MobileNetV3-Small exhibit large channel-wise weight variance that destroys uniform INT8 PTQ~\cite{nagel2019dfq}. FastPose v3 applies cross-layer weight equalization (CLE) followed by 12-epoch activation-bounded QAT with exponential moving average (EMA) asymmetric UINT8 observers, full v3 loss and knowledge distillation (KD) supervision ($\lambda_{\text{KD}}=0.5$, including log-space \code{center\_scale} KD; exact hyperparameters in Appendix~\ref{app:details}), and strict leaf-head FP32 protection (\code{exclude\_heads\_only\_onnx=True}), keeping all final prediction convolutions (\code{center\_hm}, \code{center\_offsets}, \code{center\_kp\_vis}, \code{center\_scale}, \code{kp\_hm}, \code{kp\_offsets}, and single-animal SimCC/heatmap heads) in FP32 while quantizing the entire backbone, FPN, and intermediate towers in INT8. On hybrid P/E-core CPUs (Apple M2: 4 P-cores + 4 E-cores), Annolid queries macOS \code{hw.perflevel0.physicalcpu} once (cached) and caps ONNX Runtime's Eigen thread pool to \code{intra\_op\_num\_threads=4}, avoiding heterogeneous spin-wait contention across E-cores. We execute QDQ INT8 graphs on deterministic \code{CPUExecutionProvider} rather than \code{CoreMLExecutionProvider}, which partitions QDQ operators across CPU/ANE fallbacks with higher synchronization latency.
+
+\paragraph{Mask-Free Voronoi Re-ID and Cutie RLE Pose ID Auditing.} For multi-animal videos, FastPose exposes two progressive identity tiers:
+\begin{enumerate}[leftmargin=*,itemsep=0.5pt,topsep=1.5pt]
+  \item \emph{Mask-free Voronoi appearance Re-ID:} On each frame, pixels inside each animal's skeletal neighborhood are partitioned by Voronoi ownership (excluding pixels closer to a rival animal) to extract compact HSV+LAB coat descriptors integrated into Hungarian track linking~\cite{kuhn1955hungarian} alongside SavGol~\cite{savitzky1964smoothing} / 1{\euroglyph}~\cite{casiez2012oneeuro} bone-bounded filtering.
+  \item \emph{Cutie RLE Pose ID Auditing:} When video object segmentation masks from Cutie~\cite{cheng2024cutie} are available, Annolid scores keypoint-to-mask containment directly from compressed RLE masks, auto-corrects whole-instance swaps, flags chimeric skeletons spanning two masks, and condenses thousands of frames into a prioritized queue of high-risk audit spans for rapid human review.
+\end{enumerate}
+
+% =========================================================================
+\section{Experimental Protocol and Dataset Hygiene}
+% =========================================================================
+
+We evaluate FastPose v3 across six public behavioral neuroscience archives organized into seven leak-free evaluation suites spanning single- and multi-animal arenas, dark and white mouse strains, cranial implants, and downstream human-annotated ethograms:
+\begin{itemize}[leftmargin=*,itemsep=0.5pt,topsep=1.5pt]
+  \item \textbf{Caltech MARS Top-View}~\cite{segalin2021mars} (DOI \code{10.22002/D1.2011}): Multi-session black C57BL/6 resident + white BALB/c intruder pairs (7 KP). Evaluation uses the locked 200-frame / 400-mouse \code{mars\_eval\_400} test split (200 black, 200 white; 41 close-contact frames $<100$\,px vs.\ 159 separated frames); because MARS releases globally shuffled frame indices without per-session IDs, training pools sample 2/3 from archive index block \code{0..9,999} and 1/3 from non-test block \code{10,000..14,999} under strict $\pm 15$-frame index guard-band exclusion around every test frame, with zero external validation frames and a visually verified 32-frame cranial-implant subset (22 implant-present, 10 implant-absent).
+  \item \textbf{Deduplicated TopViewMouse-5K V2}~\cite{ye2024superanimal} (DOI \code{10.5281/zenodo.13757509}): Our grayscale MD5 pixel audit across all 5,114 raw train and 263 raw test images removed 32 internal duplicates and 5 train--test exact overlaps, and verified zero MD5 leakage across train, internal validation, IID test, 50 real empty arena frames (\code{MausHaus} 26, \code{BM} 21, \code{3CSI} 2, \code{LDB} 1), and all OOD labs. Holding out three complete laboratories (\code{openfield-Pranav}, \code{TriMouse}, \code{Golden Lab WhiteMice}) yields 10 source labs: 3,487 train frames, 184 internal validation frames carved strictly from the 10 source labs (used solely for Stage-2 \code{best.pt} selection), and 182 untouched IID test frames.
+  \item \textbf{Held-Out OOD Laboratories (4 Unseen Labs):} We evaluate four unseen labs: (1) \code{DLC-Openfield} (54 official human-GT test frames, 4 KP)~\cite{mathis2018deeplabcut} and (2) official 8-video \code{maDLC Tri-Mouse} (DOI \nolinkurl{10.5281/zenodo.5851157}; 112 frames / 336 coat-identical C57BL/6 mice, 12 KP, split strictly LVO with 5 train videos = 53 frames and 3 unseen test videos = 59 frames)~\cite{lauer2022multi}. We further hold out (3) \code{Golden Lab WhiteMice} (210 frames / 420 coat-identical white mice, 8 KP, using a temporally contiguous 150-train-pool / 60-late-test split separated by a 134-frame gap from index 12,202 to 12,336 for few-shot adaptation) and (4) external \code{Caltech MARS} (200 frames / 400 mice, 7 KP).
+  \item \textbf{Human-GT Open-Field 13-KP (\code{TVM5K OFT}):} 108 real Bohacek-lab open-field frames with 13 anatomical keypoints (78 train / 30 held-out test frame-level split, zero validation leakage) for 5-decoder and matched single-animal PyTorch architectural comparisons.
+  \item \textbf{Multi-Video Downstream Ethology Cohorts:} Cohort~A uses all 5 local \code{CalMS21} Task-1 test videos (DOI \nolinkurl{10.22002/D1.1991}; \nolinkurl{mouse075/079/080/083/084}, 52,184 frames tracked at native 30\,Hz = 1,737 1-s human windows: 1,076 \code{other}, 487 \code{investigation}, 90 \code{attack}, 84 \code{mount})~\cite{sun2021calms21} under fair Frame-0 torso-luminance role alignment, plus full 4,881-frame \code{mouse083} MOT/Cutie ablation against MARS reference tracks. Cohort~B evaluates 3 dense clips (50 frames / 150 assignments) from unseen \code{maDLC Tri-Mouse} videos for Frame-0 CutieEngine + LVO FastPose v3 auditing. Cohort~C uses 7 strictly video-disjoint \code{Sturman OFT} videos (DOI \nolinkurl{10.5281/zenodo.3608658}; \nolinkurl{OFT_12/14/16/39/51/52/54}, 106,661 frames at $576{\times}928$, 3 camera rigs \nolinkurl{CAM02/03/04}, 4,244 three-rater windows: 2,908 \code{Other}, 703 \code{Supported}, 486 \code{Unsupported}, 147 \code{Grooming})~\cite{sturman2020deep}. We exclude \code{OFT\_38} (\code{CAM01}, 13 frames overlapping TVM5K \code{OFT}) from both single-stage training (\code{oft95}) and evaluation; Stage-2 \code{td\_hrnet18s\_polinv} saw 98 Bohacek \code{OFT} frames during 10-lab panoptic pretraining but zero frames from any of the 7 evaluated Sturman videos (verified by mouse-crop pixel-$L_1$ scan, ensuring zero video or mouse-frame overlap; LOCO3 thus tests camera generalization of the downstream behavior classifier across the three held-out rigs). Downstream Sturman classifiers use matched 5-Hz egocentric 11-KP features omitting Sturman's 5 arena-corner markers for camera-agnostic testing.
+\end{itemize}
+
+\paragraph{Metrics, Seed Scope, and Statistical Rigor.} Pose evaluations report unconditional and matched \code{PCK@0.20}$L$ ($L$: nose-to-tail-base length), GT-bbox COCO \code{OKS@0.10} mAP~\cite{lin2014coco,ronchi2017benchmarking} (falling back to keypoint-span area when GT boxes are absent), strict \code{OKS@0.05} mAP, root-mean-square error (RMSE), recall, left/right swap rate, and unannotated keypoint drop count (\code{drop23}: number of the 23 panoptic channels not annotated in 4-KP Openfield that collapse to $<10\%$ recall). \emph{Multi-seed vs.\ single-seed scope:} Tables~\ref{tab:mars} and~\ref{tab:fewshot} report 3-seed unbiased mean $\pm$ SD ($\text{ddof}=1$, seeds 42--44); Table~\ref{tab:panoptic}, Table~\ref{tab:decode}, Stage-1 sub-diagnostics (\code{fuse\_hrnet\_s32}, Flip-TTA, CLE+QAT, close-contact/implant/per-keypoint breakdowns), and Table~\ref{tab:downstream} use deterministic seed-42 checkpoints. Pairwise statistical tests use paired cluster bootstrap 95\% confidence intervals (CIs, 2,000 resamples; reducing to frame-level bootstrap when $G{=}n$ on single-frame corpora without video IDs, and video-clustered resampling when $G \in \{3, 5, 7, 8\}$), exact/permutation cluster sign-flip $p$-values ($p_{\text{sf}}$), and two-sided paired Wilcoxon tests with family-wise Holm--Bonferroni correction ($p_{\text{Holm}}$)~\cite{holm1979bonferroni}; complete family summaries appear in Appendix Table~\ref{tab:holm_appendix}. All CPU timings use a unified end-to-end (RGB letterbox preprocessing + ORT forward + keypoint decode on real mouse frames with $\ge 1$ decoded instance asserted) 5-repeat steady-state harness with thermal cooldowns on Apple M2 CPU (4 P-core threads unless swept).
+
+\arxivbarrier
+\arxivneedspace{12\baselineskip}
+% =========================================================================
+\section{Results}
+% =========================================================================
+
+\subsection{Caltech MARS: Causal Ablation, YOLO11n-Pose, and CLE+QAT}
+\label{sec:res_mars}
+
+Table~\ref{tab:mars} and Figure~\ref{fig:mars} summarize our zero-validation-leakage 3-seed causal ablation on Caltech MARS. Adding Contrast Limited Adaptive Histogram Equalization (\code{v2.2+CLAHE}) acts as a null control, leaving PCK (82.6\%) and OKS@0.05 (24.3\%) unchanged or slightly lower. Enabling v3's unbiased geometry (\code{v3 R18 Geom}: peak-normalized continuous DARK, anatomical centroids, unclipped $\pm 1.55$ offsets) lifts OKS@0.10 from 54.7\% to 56.4\% (+1.7 points), lifts strict OKS@0.05 from 25.0\% to 26.8\% (+1.8 points), and lowers RMSE from 24.3 to 23.0\,px. Adding gradient-balanced scale-normalized OKS loss and learned scale-adaptive snapping (\code{v3 R18 Scale-OKS}) raises OKS@0.10 to \textbf{58.3\%} (+3.6 points over v2.2) and OKS@0.05 to \textbf{27.6\%} (+2.6 points), while upgrading the trunk to HRNet-W18s (\code{v3 H18s Scale-OKS}) reaches \textbf{83.2\%} PCK, \textbf{58.3\%} OKS@0.10, and \textbf{28.4\%} OKS@0.05 (+3.4 points), cutting left/right swaps from 4.6\% to 3.6\%.
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=0.98\linewidth]{figures/fig2_mars_ablation_and_coat_rescue.pdf}
+  \caption{\textbf{Caltech MARS zero-val-leakage 3-seed causal ablation, $N{=}400$ scale-up, and MobileNetV3-Small \code{A8W8} rescue.} (A) Monotonic COCO OKS@0.10 and strict OKS@0.05 gains across v3 components at $N{=}200$ (error bars denote mean $\pm$ SD across 3 seeds), surpassing COCO-pretrained YOLO11n-Pose by +23.1 points OKS@0.10 and 9.0$\times$ OKS@0.05. (B) Consistent advantage at $N{=}400$ (63.7\% OKS@0.10; 65.0\% with zero-bias UDP Flip-TTA on seed 42 vs.\ 43.3\% YOLO11n-Pose; peach/vermilion bars denote YOLO11n-Pose PCK/OKS10). (C) Leaf-head-protected 12-epoch CLE+QAT \code{A8W8} rescues MobileNetV3-Small from catastrophic PTQ collapse (14.5\% to 73.6\% PCK, +59.2 points, surpassing FP32 72.8\%) in 0.57\,MB.}
+  \label{fig:mars}
+\end{figure}
+
+\begin{table}[tbp]
+  \centering
+  \caption{\textbf{Caltech MARS (\code{mars\_eval\_400}, 200 frames / 400 mice) zero-val-leakage 3-seed results (mean $\pm$ SD, ddof=1).} All runs evaluate deterministic \code{last.pt} with zero target validation frames (FastPose: 25 epochs; YOLO11n-Pose: 40 epochs at \code{imgsz=320}, stride-8 head). Bold marks the best value (and ties) within each budget block.}
+  \label{tab:mars}
+  \narrowtablesize
+  \setlength{\tabcolsep}{\narrowtabcolsep}
+  \renewcommand{\arraystretch}{1.04}
+  \begin{tabular}{@{}lcccccc@{}}
+    \toprule
+    \textbf{Model} & \textbf{Params} & \textbf{PCK$\uparrow$} & \textbf{OKS10$\uparrow$} & \textbf{OKS05$\uparrow$} & \textbf{RMSE$\downarrow$} & \textbf{Swp$\downarrow$} \\
+    & (M) & (\%) & (\%) & (\%) & (px) & (\%) \\
+    \midrule
+    \multicolumn{7}{@{}l}{\emph{$N{=}200$ training frames (3 seeds; $\pm 15$f guard band)}} \\
+    YOLO11n (40ep) & 2.69 & 79.5$\pm$0.3 & 35.2$\pm$3.2 & 3.1$\pm$0.9 & 27.1 & 3.9 \\
+    v2.2 R18 Base & 3.23 & 82.6$\pm$0.2 & 54.7$\pm$0.6 & 25.0$\pm$0.1 & 24.3 & 4.6 \\
+    v2.2 R18 +CLAHE & 3.23 & 82.6$\pm$0.3 & 55.3$\pm$0.4 & 24.3$\pm$0.2 & 24.9 & 4.2 \\
+    v3 R18 Geom & 3.23 & 81.7$\pm$0.8 & 56.4$\pm$1.1 & 26.8$\pm$0.8 & \textbf{23.0} & 4.0 \\
+    v3 R18 Scale-OKS & 3.23 & 82.8$\pm$0.3 & \textbf{58.3$\pm$1.1} & 27.6$\pm$1.6 & 23.4 & 4.1 \\
+    v3 R18 +PolInv & 3.23 & 81.6$\pm$0.6 & 56.4$\pm$0.9 & 25.7$\pm$1.3 & 24.5 & 3.8 \\
+    v3 H18s Scale-OKS & 4.29 & \textbf{83.2$\pm$0.0} & \textbf{58.3$\pm$1.7} & \textbf{28.4$\pm$1.7} & 23.1 & 3.6 \\
+    v3 H18s +PolInv & 4.29 & 82.5$\pm$0.1 & 58.1$\pm$0.4 & 27.3$\pm$0.9 & 23.6 & \textbf{3.2} \\
+    v3 ShuffleNetV2 & 0.44 & 73.5$\pm$0.1 & 39.5$\pm$2.1 & 10.4$\pm$1.6 & 32.4 & 5.5 \\
+    v3 MV3-Small & 0.34 & 71.5$\pm$1.1 & 34.7$\pm$1.7 & 7.3$\pm$1.3 & 34.6 & 7.0 \\
+    \midrule
+    \multicolumn{7}{@{}l}{\emph{$N{=}400$ training frames (3 seeds; $\pm 15$f guard band)}} \\
+    YOLO11n (40ep) & 2.69 & 81.8$\pm$0.5 & 43.3$\pm$1.4 & 6.7$\pm$0.8 & 25.7 & 3.3 \\
+    v2.2 R18 Base & 3.23 & 85.1$\pm$0.7 & 61.0$\pm$1.2 & 30.8$\pm$1.1 & 21.7 & 3.6 \\
+    v3 R18 Scale-OKS & 3.23 & 85.4$\pm$0.4 & 63.6$\pm$0.6 & 32.9$\pm$0.2 & \textbf{20.6} & \textbf{2.7} \\
+    v3 H18s Scale-OKS & 4.29 & \textbf{85.6$\pm$0.4} & \textbf{63.7$\pm$0.8} & \textbf{34.0$\pm$1.0} & 20.8 & 3.3 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\paragraph{Causal \code{fuse\_hrnet\_s32}, UDP Flip-TTA, and Per-Frame Calibration.} Three targeted seed-42 diagnostics sharpen the causal picture:
+\begin{itemize}[leftmargin=*,itemsep=0.5pt,topsep=1.5pt]
+  \item \emph{Strictly schedule-matched causal \code{fuse\_hrnet\_s32} ablation:} Comparing \code{v3 H18s Scale-OKS} at $N{=}200$ (seed 42) under an identical schedule (25 epochs, batch size 16) shows that enabling \code{fuse\_hrnet\_s32=True} improves every aggregate metric over \code{fuse\_hrnet\_s32=False}: PCK rises from 82.4\% to \textbf{83.2\%} (+0.8 points), OKS@0.10 from 56.2\% to \textbf{59.6\%} (+3.4 points), OKS@0.05 from 26.1\% to \textbf{29.9\%} (+3.8 points), recall from 97.0\% to \textbf{97.5\%}, RMSE drops from 24.0 to \textbf{23.0\,px}, and left/right swaps drop from 4.1\% to \textbf{3.3\%} (paired per-frame OKS $\Delta=+0.007$, 95\% CI $[-0.0001, 0.0134]$, $p_W=0.028$, $p_{\text{sf}}=0.061$). We therefore enable \code{fuse\_hrnet\_s32=True} by default in v3 HRNet-W18s presets.
+  \item \emph{Zero-bias cubic UDP Flip-TTA:} Applying our 4-point Lagrange cubic log-probability shift with uniform peak-overshoot protection on seed-42 checkpoints lifts \code{N=200 H18s} from 59.6\% to \textbf{61.0\%} OKS@0.10 (29.9\% to \textbf{32.1\%} OKS@0.05 and 83.2\% to \textbf{83.6\%} PCK) and \code{N=400 R18} from 64.3\% to \textbf{64.4\%} (33.0\% to \textbf{33.3\%} OKS@0.05, 85.5\% to \textbf{85.6\%} PCK). On \code{N=400 H18s}, Flip-TTA raises OKS@0.10 from 63.1\% to \textbf{65.0\%} and OKS@0.05 from 33.8\% to \textbf{35.9\%}, lifting PCK from 85.6\% to \textbf{86.1\%} while lowering RMSE from 20.5 to \textbf{19.4\,px}.
+  \item \emph{Per-frame vs.\ dataset-level calibration:} On in-domain MARS---where every frame already contains one black mouse and one white mouse---adding polarity inversion incurs a slight in-domain OKS dip (58.3\% to 56.4\% on R18; 58.3\% to 58.1\% on H18s) while lowering swaps to 3.2\%. Across all 12 seed-42 per-frame paired Wilcoxon tests comparing v3 against v2.2 (Appendix Table~\ref{tab:holm_appendix}), 0/12 survive Holm correction ($p_{\text{Holm}} \ge 0.309$; strongest unadjusted $p=0.044$ on $N{=}400$ R18 mean OKS). Thus v3's consistent +2.7--3.6-point 3-seed COCO OKS mAP gain reflects sharper high-threshold precision and confidence ranking rather than a large shift in mean per-frame OKS.
+\end{itemize}
+
+\paragraph{YOLO11n-Pose, Close Contact, and Per-Keypoint Breakdown.} Under identical zero-leakage splits, COCO-pretrained YOLO11n-Pose (2.69M, trained 40 epochs at \code{imgsz=320}, stride-8 pose head, vs.\ FastPose's 25 epochs) achieves strong box recall on seed 42 (97.8\%) yet suffers large fine-localization error ($p_{50}=17.8$\,px vs.\ 9.4\,px for \code{v3 H18s} / 9.7\,px for \code{v3 R18}), yielding 3-seed means of 35.2\% OKS@0.10 and 3.1\% OKS@0.05 at $N{=}200$ (43.3\% / 6.7\% at $N{=}400$). On matched per-frame OKS (seed 42), FastPose v3 beats YOLO11n-Pose by $\Delta\text{OKS}=+0.105$ ($p_{\text{sf}}=5.0\times 10^{-5}$, $p_{\text{Holm}}=1.59\times 10^{-28}$) and $\Delta\text{PCK@0.10}L=+20.9$\,pp ($p_{\text{Holm}}=9.54\times 10^{-29}$) at $N{=}200$, and by $\Delta\text{OKS}=+0.098$ ($p_{\text{Holm}}=1.59\times 10^{-28}$) and $\Delta\text{PCK@0.10}L=+19.6$\,pp ($p_{\text{Holm}}=1.78\times 10^{-27}$) at $N{=}400$, while achieving markedly stronger active quality-control (Active-QC) error-detection Area Under the Receiver Operating Characteristic curve (AUROC: 0.819 vs.\ 0.536 for errors $>16$\,px). Stratifying \code{mars\_eval\_400} (seed 42) into close-contact frames ($<100$\,px inter-mouse centroid distance, 41/200 frames) vs.\ separated frames (159/200) shows that v3 boosts close-contact kp-OKS@0.10 from 37.5\% (\code{v2.2}, 2.8\% swap) to \textbf{44.5\%} (\code{v3 R18}, 1.4\% swap) and \textbf{44.4\%} (\code{v3 H18s}) vs.\ 26.4\% for YOLO11n-Pose (6.9\% swap) at $N{=}200$, reaching \textbf{47.4\%} vs.\ 27.5\% at $N{=}400$. Candidly, close-contact center recall on \code{v3 H18s} ($N{=}400$) drops from 100.0\% (separated, 88.8\% PCK) to 86.6\% (73.2\% PCK), slightly below YOLO11n-Pose's box recall during close huddles (89.0\% at $N{=}400$, 91.5\% at $N{=}200$). Per-keypoint error analysis on \code{v3 H18s} ($N{=}400$, seed 42) reveals sharp median localization across all seven landmarks ($p_{50}=6.2$--$12.2$\,px), with heavy-tailed occlusion RMSE concentrated on \code{tail\_base} (35.3\,px RMSE / 6.2\,px $p_{50}$) and \code{nose} (30.3 / 7.3\,px) compared with torso anchors (\code{neck} 16.9 / 7.7\,px, \code{left\_ear} 20.9 / 7.5\,px, \code{right\_ear} 22.4 / 7.8\,px, \code{left\_hip} 24.9 / 11.9\,px, and \code{right\_hip} 28.5 / 12.2\,px).
+
+\paragraph{Coat, Implant, and CLE+QAT Diagnostics.} Even in-domain, an honest coat gap persists (\code{v3 H18s} $N{=}200$ seed 42: black 92.6\% PCK / 18.3\,px RMSE vs.\ white 73.7\% / 27.1\,px, 1.48$\times$ RMSE ratio). On the 32 visually verified implant frames (22 implant-present, 10 implant-absent; frame-level, both mice pooled), \code{v3 R18 Scale-OKS} (seed 42) reaches 86.4\% PCK (23.5\,px RMSE) with implants vs.\ 80.5\% (31.6\,px) without. Static per-channel INT8 (seed 42) preserves matched FP32 accuracy across backbones: \code{v3 R18} $N{=}200$ (FP32 58.8\% $\to$ INT8 59.7\% OKS), \code{v3 R18} $N{=}400$ (FP32 64.3\% / 19.7\,px $\to$ INT8 64.2\% OKS / 20.0\,px RMSE), \code{v3 H18s} $N{=}200$ (FP32 59.6\% $\to$ INT8 59.3\% OKS), and \code{v3 ShuffleNetV2} $N{=}200$ (FP32 73.5\% PCK / 40.4\% OKS / 31.5\,px $\to$ INT8 72.8\% / 39.8\% / 32.6\,px). By contrast, PTQ collapses MobileNetV3-Small from 72.8\% to 14.5\% PCK (189.7\,px RMSE); our leaf-head-protected 12-epoch v3 CLE+QAT \code{A8W8} cuts peak hidden activation from 98.73 to 27.00 and restores \textbf{73.6\%} PCK / \textbf{36.3\%} OKS / \textbf{34.5\,px} RMSE (+59.2 points over PTQ, exceeding FP32 72.8\% PCK and 35.5\,px RMSE in 0.57\,MB; Figure~\ref{fig:mars}C).
+
+\arxivbarrier
+\subsection{Panoptic 10-Lab Pretraining and Cross-Family White-Coat Rescue}
+\label{sec:res_panoptic}
+
+Having established within-laboratory precision on Caltech MARS, we next evaluate cross-laboratory generalization from the deduplicated 10-lab TopViewMouse-5K training split (3,487 frames) to untouched 10-lab IID frames and four completely unseen laboratories (Table~\ref{tab:panoptic}, Figure~\ref{fig:panoptic}).
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=0.98\linewidth]{figures/fig3_panoptic_4lab_ood_transfer.pdf}
+  \caption{\textbf{Deduplicated 10-lab Panoptic transfer and cross-family white-coat rescue across four unseen laboratories.} (A) Top-down GT-box upper bounds: adding zero-cost polarity invariance rescues HRNet-W32 by +41.5 points on unseen Golden Lab WhiteMice ($p_{\text{Holm}}=9.86\times 10^{-34}$) and +27.1 points on unseen MARS white BALB/c mice with zero IID tax; compact 3.9M HRNet-W18s +PolInv reaches 71.8\% WhiteMice PCK. (B) Detector-free Raw-RGB pipelines (0 GT boxes): 3-state gradient masking prevents Openfield/Tri-Mouse collapse, polarity invariance lifts single-stage WhiteMice from 0.0\% to 27.7\% ($p_{\text{Holm}}=4.46\times 10^{-25}$), and the pure-CPU INT8 cascade achieves 75.3--92.7\% matched PCK across unseen labs (diamonds), isolating single-stage white-on-white recall as the primary zero-shot bottleneck.}
+  \label{fig:panoptic}
+\end{figure}
+
+\begin{table}[tbp]
+  \centering
+  \caption{\textbf{Deduplicated 10-lab Panoptic pretraining evaluated strictly zero-shot (seed 42) on untouched 10-lab IID and four unseen OOD laboratories.} Cells report unconditional PCK@0.20$L$ (\%) / COCO OKS@0.10 mAP (\%) ($\uparrow$); matched PCK (\%) appears in parentheses where detector recall is the bottleneck. $^\S$TriM LVO applies zero-leakage 5-video (53f) Hungarian vocabulary alignment on the 12-KP Tri-Mouse schema (strict zero-shot direct scores reported in text). Top-down GT-box upper bounds are separated from detector-free Raw-RGB pipelines. Bold marks best per block.}
+  \label{tab:panoptic}
+  \widetablesize
+  \setlength{\tabcolsep}{\widetabcolsep}
+  \renewcommand{\arraystretch}{1.04}
+  \begin{tabular}{@{}lcccccc@{}}
+    \toprule
+    \textbf{Model / Protocol} & \textbf{IID 10-Lab$\uparrow$} & \textbf{Openfield$\uparrow$} & \textbf{TriM LVO$^\S\uparrow$} & \textbf{WhiteMice$\uparrow$} & \textbf{MARS All$\uparrow$} & \textbf{MARS White$\uparrow$} \\
+    & (182f, 27KP) & (54f, 4KP) & (59f, 12KP) & (210f, 8KP) & (200f, 7KP) & (200 mice) \\
+    \midrule
+    \multicolumn{7}{@{}l}{\emph{Top-Down GT-Box Upper Bounds (256$\times$256, Flip-TTA + DARK; FP32)}} \\
+    TD HRNet-W32 Std (29.3M) & \textbf{97.4} / 95.9 & \textbf{100.0 / 95.9} & \textbf{93.0 / 80.8} & 28.4 / 7.9 & 61.5 / 33.9 & 35.0 \\
+    TD HRNet-W32 +PolInv (29.3M) & 97.3 / \textbf{96.5} & \textbf{100.0} / 94.5 & 92.0 / 78.3 & 69.9 / 58.0 & \textbf{75.6 / 43.5} & \textbf{62.1} \\
+    TD HRNet-W18s +PolInv (3.9M) & 96.7 / 95.4 & \textbf{100.0} / 94.0 & 91.0 / 75.4 & \textbf{71.8 / 59.0} & 73.1 / 40.3 & 59.6 \\
+    \midrule
+    \multicolumn{7}{@{}l}{\emph{Single-Stage Raw-RGB (Zero GT Boxes; 192$\times$256; FP32 unless labeled INT8)}} \\
+    v2.3 R18 NoGradMask & 81.3 / 66.8 & 66.2 / 44.1 & 52.3 / 11.7 & 0.0 / 0.0 (0.0) & 29.8 / 8.9 & 0.5 (2.4) \\
+    v2.3 R18 +GradMask & 81.7 / 69.0 & \textbf{88.0} / 63.2 & \textbf{78.9 / 59.4} & 0.0 / 0.0 (0.0) & 30.5 / 11.7 & 0.5 (2.6) \\
+    v3 R18 +PolInv (NoDist) & 81.1 / 65.7 & 83.8 / 60.2 & 75.6 / 57.0 & \textbf{27.7 / 14.0} (52.4) & 31.5 / 11.6 & 8.6 (29.6) \\
+    v3 R18 +PolInv Distilled & 80.9 / 63.5 & \textbf{88.0 / 72.1} & 77.6 / 55.3 & 1.3 / 1.0 (35.8) & 32.0 / 12.1 & 6.5 (32.5) \\
+    v3 H18s +PolInv (NoDist) & \textbf{86.1 / 75.7} & \textbf{88.0} / 59.9 & 49.3 / 36.7 & 2.3 / 1.8 (44.6) & 28.1 / 9.7 & 11.6 (\textbf{43.1}) \\
+    v3 H18s +PolInv Distilled & 83.6 / 70.9 & 86.1 / 63.8 & 53.4 / 41.5 & 10.1 / 7.3 (\textbf{55.7}) & \textbf{34.7 / 13.9} & \textbf{12.9} (41.7) \\
+    v3 ShuffleNet Distilled (FP32) & 70.0 / 52.6 & \textbf{88.0} / 67.0 & 59.8 / 37.6 & 1.0 / 0.7 (27.9) & 21.2 / 5.0 & 10.1 (36.9) \\
+    v3 ShuffleNet Distilled (0.82\,MB INT8) & 68.1 / 48.9 & 80.1 / 57.0 & 56.1 / 31.3 & 1.4 / 0.5 (25.4) & 20.9 / 4.9 & 10.1 (35.6) \\
+    \midrule
+    \multicolumn{7}{@{}l}{\emph{Detector-Free Pure-CPU INT8 Cascades (Zero GT Boxes, Zero GPU; Matched PCK in Parens)}} \\
+    Cascade H18s$\to$H18s INT8 (9.1\,MB) & \textbf{91.1} / 86.4 & \textbf{89.8} / 81.1 & \textbf{53.3} / 45.2 (\textbf{92.7}) & \textbf{11.6 / 9.9} (\textbf{77.3}) & \textbf{40.6 / 24.8} (\textbf{75.3}) & \textbf{14.0 (48.3)} \\
+    Cascade H18s$\to$W32 INT8 (33.4\,MB) & 90.6 / \textbf{86.6} & \textbf{89.8 / 84.2} & 52.8 / \textbf{45.5} (92.0) & 10.2 / 8.7 (67.5) & 39.8 / 23.9 (73.7) & 13.1 (45.3) \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\paragraph{Cross-Family Polarity-Invariance and Standalone INT8 Parity.} Standard top-down HRNet-W32 (29.3M parameters) excels on dark-mouse labs (97.4\% IID, 100.0\% Openfield, 93.0\% Tri-Mouse LVO) yet collapses to 28.4\% PCK (7.9\% OKS) on unseen Golden Lab WhiteMice and 35.0\% on unseen MARS white BALB/c mice. Adding zero-cost polarity-invariance augmentation lifts HRNet-W32 to \textbf{69.9\%} PCK / \textbf{58.0\%} OKS on WhiteMice (+41.5 points PCK, 7.4$\times$ OKS, $p_{\text{Holm}}=9.86\times 10^{-34}$) and \textbf{75.6\%} PCK on MARS (+14.1 points overall, $p_{\text{Holm}}=9.20\times 10^{-20}$; white BALB/c 35.0\% to \textbf{62.1\%}, black C57BL/6 88.0\% to \textbf{89.1\%}), while slightly raising IID OKS (95.9\% to 96.5\%). Compact top-down HRNet-W18s +PolInv (3.9M exact parameters, 3,879,883) matches or exceeds HRNet-W32 on WhiteMice (\textbf{71.8\%} PCK / \textbf{59.0\%} OKS). Furthermore, static INT8 quantization preserves full top-down accuracy across all six columns: \code{TD HRNet-W18s +PolInv INT8} (4.30\,MB) reaches 96.8\% / 95.1\% IID, 100.0\% / 93.2\% Openfield, 91.6\% / 75.0\% Tri-Mouse, 71.8\% / 58.3\% WhiteMice, and 73.5\% / 40.7\% MARS (60.0\% white), while \code{TD HRNet-W32 +PolInv INT8} (28.55\,MB) reaches 97.4\% / 96.0\% IID, 69.9\% / 58.2\% WhiteMice, and 74.8\% / 42.7\% MARS (61.4\% white).
+
+\paragraph{3-State Masking and Strictly Matched Distillation Ablation.} On raw RGB without GT boxes, 3-state gradient masking (\code{v2.3 +GradMask} vs.\ \code{NoGradMask}) lifts Openfield PCK from 66.2\% to 88.0\% while driving \code{drop23} from 14.7 to \textbf{0.0}, and raises strictly zero-shot direct Tri-Mouse PCK from 41.0\% to 62.8\% (exact video-cluster $p_{\text{sf}}=0.008$ across $G{=}8$ videos, $p_{\text{Holm}}=3.69\times 10^{-19}$). Direct zero-shot Tri-Mouse PCK for the remaining single-stage models is 60.4\% on \code{v3 R18 NoDist}, 63.2\% on \code{v3 R18 Dist}, 43.2\% on \code{v3 H18s NoDist}, 46.6\% on \code{v3 H18s Dist}, and 48.7\% on \code{v3 ShuffleNet Dist}, rising to the $^\S$TriM LVO column after 5-video Hungarian vocabulary alignment. Without polarity invariance, single-stage models detect 0/420 mice (0.0\%) on WhiteMice and score 2.6\% matched PCK on MARS white mice, whereas \code{v3 R18 +PolInv} lifts WhiteMice to \textbf{27.7\%} unconditional / 52.4\% matched ($p_{\text{Holm}}=4.46\times 10^{-25}$). Our strictly schedule-matched \code{v3 H18s +PolInv (NoDist)} control (12 epochs, $p_{\text{wash}}{=}0.12$, identical to \code{v3 H18s Distilled}) cleanly isolates teacher pseudo-label distillation: on \code{v3 H18s}, distillation improves \emph{all four unseen OOD labs}---Openfield OKS (59.9\% to \textbf{63.8\%}), Tri-Mouse LVO (49.3\% to \textbf{53.4\%}), WhiteMice (2.3\% to \textbf{10.1\%} unconditional, 44.6\% to \textbf{55.7\%} matched, recall 5.0\% to 18.1\%), and MARS (28.1\% to \textbf{34.7\%})---at the cost of $-2.5$ points on 10-lab IID (86.1\% to 83.6\%). By contrast, on \code{v3 R18}, distillation improves dark-mouse OOD (Openfield OKS 60.2\% to 72.1\%, Tri-Mouse 75.6\% to 77.6\%) while collapsing WhiteMice recall from 52.4\% to 3.6\% (unconditional 27.7\% to 1.3\%) due to dark-skewed teacher pseudo-labels; practitioners prioritizing R18 zero-shot white-coat recall should disable distillation. Across backbones, \code{v3 H18s} trades higher IID and MARS precision for lower zero-shot Tri-Mouse center recall than \code{v3 R18} (49.3--53.4\% vs.\ 75.6--77.6\%, closed to 92.5--92.7\% at $N{=}53$).
+
+\paragraph{Detector-Free INT8 Cascades and Empty-Arena Calibration.} Separating FP32 and INT8 rows for \code{v3 ShuffleNet Distilled} documents an honest INT8 drop on IID (70.0\% to 68.1\%) and Openfield (88.0\% to 80.1\%) while preserving MARS (21.2\% to 20.9\%) in 0.82\,MB. Pairing \code{v3 H18s} with \code{TD HRNet-W18s} in a 9.1\,MB detector-free pure-CPU INT8 cascade reaches \textbf{91.1\%} IID PCK (86.4\% OKS), \textbf{89.8\%} Openfield PCK, and \textbf{92.7\%} Tri-Mouse / \textbf{77.3\%} WhiteMice / \textbf{75.3\%} MARS (\textbf{48.3\%} MARS white) matched PCK, isolating single-stage center recall on low-contrast white-on-white bedding (3.6--52.4\% across all \code{+PolInv} models) as the primary zero-shot gap while recognizing that residual white-coat localization error remains open. On 50 strictly held-out real empty arena frames across four laboratories (\code{MausHaus} 26, \code{BM} 21, \code{3CSI} 2, \code{LDB} 1), all seven single-stage panoptic checkpoints trigger false positives on 12--16\% of frames (6--8/50), establishing a concrete calibration baseline for empty-frame mining.
+
+\subsection{Zero-Val-Leakage Few-Shot Replay and 8-Video LVO}
+\label{sec:res_fewshot}
+
+When laboratories can label even 5--15 target frames, continual adaptation closes the zero-shot recall gap without sacrificing panoptic capability. Table~\ref{tab:fewshot} and Figure~\ref{fig:fewshot} evaluate adaptation from panoptic \code{v3 H18s Distilled} across all four unseen laboratories with \textbf{zero target validation frames} (3 seeds, deterministic \code{last.pt}; all 8 primary comparisons adjusted under a single unified 8-test Holm--Bonferroni family):
+\begin{itemize}[leftmargin=*,itemsep=0.5pt,topsep=1.5pt]
+  \item \textbf{DLC-Openfield ($N{=}10$):} Teacher memory replay reaches \textbf{96.5\% $\pm$ 2.1\%} PCK (vs.\ 33.5\% ImageNet, $p_{\text{Holm}}=7.87\times 10^{-9}$), keeps \code{drop23 = 0.0} (vs.\ 7.5 ImageNet and 0.1 naive fine-tuning), and retains \textbf{56.7\%} source 10-lab IID OKS (vs.\ 51.2\% naive FT and 0.2\% ImageNet). Candidly, naive fine-tuning achieves higher target OKS@0.10 (88.2\% vs.\ 82.0\%) by specializing all capacity to the 4 target keypoints, reflecting a clean stability--plasticity trade-off when multi-lab retention is desired.
+  \item \textbf{Official 8-Video maDLC Tri-Mouse Strict LVO (5 train $\to$ 3 unseen videos):} At low label budgets, panoptic replay jumps from 31.1\% to \textbf{87.3\% $\pm$ 1.4\%} PCK at $N{=}5$ (1.9\% to \textbf{71.4\%} OKS) and from 50.3\% to \textbf{89.1\% $\pm$ 2.5\%} PCK at $N{=}15$ (13.6\% to \textbf{73.7\%} OKS; frame-level $p_{\text{Holm}}=1.40\times 10^{-10}$, with 3/3 unseen videos improved; because only $G{=}3$ unseen test videos exist, the minimum achievable exact two-sided cluster sign-flip $p$-value is $p_{\text{sf}}=0.25$, which we report transparently alongside the frame-level test). At full $N{=}53$, our ImageNet-init FastPose v3 control reaches \textbf{92.7\% $\pm$ 0.8\%} PCK / \textbf{81.4\%} OKS (statistically indistinguishable from 92.5\% / 81.0\% replay, $p=0.89$, and beating COCO-pretrained YOLO11n-Pose 61.9\% / 29.8\% by \textbf{+30.8 points PCK} and \textbf{+51.6 points OKS}, both $p_{\text{Holm}}=1.40\times 10^{-10}$), proving that the $N{=}53$ margin over YOLO11n-Pose is \emph{architectural} while Panoptic Replay drives the massive +56.2-point ($N{=}5$) and +38.8-point ($N{=}15$) few-shot gains.
+  \item \textbf{Guard-Banded Golden Lab WhiteMice ($N{=}10$) and Caltech MARS ($N{=}10, 50$):} On our strictly temporally contiguous 60-frame WhiteMice holdout (134-frame gap from training pool), zero-shot \code{pan\_v3\_h18s\_dist} scores 9.8\% PCK / 8.0\% OKS (18.3\% recall, 53.4\% matched, 34.9\,px mean error, 95\% CI $[28.1, 43.4]$). Just 10 labeled white-mouse frames lift single-stage recall to \textbf{98.6\%}, raising unconditional PCK to \textbf{78.7\% $\pm$ 0.3\%} and OKS to \textbf{65.3\%} (vs.\ 35.8\% / 6.3\% ImageNet, $\Delta=+43.9$\,pp, 95\% CI $[+39.3, +48.3]$, $p_{\text{Holm}}=1.08\times 10^{-10}$). On MARS, $N{=}10$ replay/sliced adaptation jumps from 12.7\% to \textbf{66.7--68.1\%} PCK ($p_{\text{Holm}}=2.46\times 10^{-33}$), and $N{=}50$ replay reaches \textbf{77.7\% $\pm$ 0.8\%} PCK / \textbf{46.9\%} OKS ($p_{\text{Holm}}=2.80\times 10^{-5}$).
+\end{itemize}
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=0.98\linewidth]{figures/fig4_fewshot_lvo_and_forgetting.pdf}
+  \caption{\textbf{Zero-validation-leakage 3-seed few-shot continual adaptation across four unseen laboratories.} (A) Panoptic v3 Replay decisively beats ImageNet initialization at low budgets across all four unseen labs (error bars denote mean $\pm$ SD across 3 seeds), including strictly temporally contiguous guard-banded WhiteMice* (78.7\% vs.\ 35.8\% PCK in 10 frames, 134-frame gap). (B) Strict 8-video maDLC Tri-Mouse LVO ($N{=}53 \to 3$ unseen videos): ImageNet-init FastPose v3 (92.7\% PCK / 81.4\% OKS) matches Panoptic Replay (92.5\% / 81.0\%) and surpasses YOLO11n-Pose (61.9\% / 29.8\%) by +30.8 points PCK / +51.6 points OKS. (C) Continual retention audit on Openfield ($N{=}10$): memory replay preserves zero \code{drop23} (\code{d23}) and highest 10-lab IID OKS retention (56.7\%).}
+  \label{fig:fewshot}
+\end{figure}
+
+\begin{table}[tbp]
+  \centering
+  \caption{\textbf{Zero-val-leakage 3-seed few-shot adaptation and strict 8-video maDLC Tri-Mouse LVO.} Zero target validation frames are used; $p$-values report unified 8-test family-wise $p_{\text{Holm}}$ (seed 42) comparing Pan.\ Replay against ImageNet within each block, and both TriM $N{=}53$ v3 rows against YOLO11n-Pose ($^\dagger$marks Tri-Mouse $G{=}3$ videos where exact $p_{\text{sf}}=0.25$ and 3/3 videos improved; $^*$denotes strictly temporally contiguous 134-frame guard-banded WhiteMice holdout). Bold marks best per block.}
+  \label{tab:fewshot}
+  \narrowtablesize
+  \setlength{\tabcolsep}{\narrowtabcolsep}
+  \renewcommand{\arraystretch}{1.04}
+  \begin{tabular}{@{}lccccc@{}}
+    \toprule
+    \textbf{Unseen Lab ($N$)} & \textbf{Method} & \textbf{PCK$\uparrow$} & \textbf{OKS10$\uparrow$} & \textbf{Rec.$\uparrow$} & \textbf{$p_{\text{Holm}}$} \\
+    & & (\%) & (\%) & (\%) & \\
+    \midrule
+    Openfield (10) & ImageNet & 33.5$\pm$24.3 & 12.5 & 75.9 & -- \\
+    Openfield (10) & Naive FT & 94.6$\pm$3.7 & \textbf{88.2} & 96.9 & -- \\
+    Openfield (10) & Pan.\ Replay & \textbf{96.5$\pm$2.1} & 82.0 & \textbf{98.8} & $7.9{\times}10^{-9}$ \\
+    \midrule
+    TriM LVO (5) & ImageNet & 31.1$\pm$5.3 & 1.9 & \textbf{99.6} & -- \\
+    TriM LVO (5) & Pan.\ Replay & \textbf{87.3$\pm$1.4} & \textbf{71.4} & 99.4 & $1.4{\times}10^{-10\dagger}$ \\
+    TriM LVO (15) & ImageNet & 50.3$\pm$7.6 & 13.6 & 99.3 & -- \\
+    TriM LVO (15) & Pan.\ Replay & \textbf{89.1$\pm$2.5} & \textbf{73.7} & \textbf{99.6} & $1.4{\times}10^{-10\dagger}$ \\
+    TriM LVO (53) & YOLO11n & 61.9$\pm$7.5 & 29.8 & 99.6 & -- \\
+    TriM LVO (53) & v3 ImageNet & \textbf{92.7$\pm$0.8} & \textbf{81.4} & 99.8 & $1.4{\times}10^{-10\dagger}$ \\
+    TriM LVO (53) & v3 Replay & 92.5$\pm$0.5 & 81.0 & \textbf{100.0} & $1.4{\times}10^{-10\dagger}$ \\
+    \midrule
+    WhiteMice$^*$ (10) & ImageNet & 35.8$\pm$4.5 & 6.3 & \textbf{99.7} & -- \\
+    WhiteMice$^*$ (10) & Pan.\ Replay & \textbf{78.7$\pm$0.3} & \textbf{65.3} & 98.6 & $1.1{\times}10^{-10}$ \\
+    \midrule
+    MARS (10) & ImageNet & 12.7$\pm$2.3 & 0.0 & 81.1 & -- \\
+    MARS (10) & Pan.\ Sliced & \textbf{68.1$\pm$2.6} & 33.6 & \textbf{88.4} & -- \\
+    MARS (10) & Pan.\ Replay & 66.7$\pm$3.0 & \textbf{33.8} & 87.2 & $2.5{\times}10^{-33}$ \\
+    MARS (50) & ImageNet & 73.4$\pm$1.9 & 41.0 & 92.3 & -- \\
+    MARS (50) & Pan.\ Replay & \textbf{77.7$\pm$0.8} & \textbf{46.9} & \textbf{93.9} & $2.8{\times}10^{-5}$ \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Dual Human-GT Decoder Audit and Single-Animal Baselines}
+\label{sec:res_decode}
+
+Turning to single-animal open-field localization, Table~\ref{tab:decode} and Figure~\ref{fig:hw}A confirm Proposition~\ref{prop:tailpull} without retraining on identical 0.37M \code{FastPose v3 ShuffleNetV2} checkpoints across two real human-GT corpora. Global 2D soft-argmax collapses to 179.1\,px RMSE (1.4\% PCK) on DLC-Openfield (4 KP) and 149.5\,px RMSE (0.3\% PCK) on TVM5K OFT (13 KP), while the v1 global blend (50/50 global 2D DSNT + global 1D SimCC) still incurs 92.8\,px and 81.7\,px RMSE. Switching strictly at decode time to local-window soft-argmax slashes RMSE to \textbf{18.6\,px} on Openfield ($p_{\text{Holm}}=6.50\times 10^{-10}$; reducing per-frame mean Euclidean error vs.\ SimCC-only by $-1.66$\,px, $p_{\text{Holm}}=5.32\times 10^{-4}$; statistically tied with hard argmax, $\Delta=+0.001$\,px, $p_{\text{Holm}}=0.935$) and 32.8\,px on TVM5K OFT ($p_{\text{Holm}}=7.45\times 10^{-9}$; reducing per-frame mean Euclidean error vs.\ hard argmax by $-0.22$\,px, $p_{\text{Holm}}=5.67\times 10^{-4}$). Candidly, on TVM5K OFT 13-KP, SimCC-only achieves slightly lower RMSE (29.7 vs.\ 32.8\,px) and higher OKS (20.0\% vs.\ 18.7\%; paired per-frame mean error difference $+1.26$\,px not significant, $p_{\text{Holm}}=0.096$), whereas local-window soft-argmax attains the highest PCK (32.1\% vs.\ 29.3\%). On the same zero-val-leakage 78-train / 30-test TVM5K OFT 13-KP benchmark, \code{FastPose v3 R18} (3.02M) reaches \textbf{53.8\%} PCK and \textbf{46.3\%} OKS@0.10 ($p_{50}=12.8$\,px, 51.8\% swap), outperforming matched in-house PyTorch architectural reimplementations of 13.27M \code{DLC-ResNet50} (24.5\% PCK, 9.9\% OKS, $p_{50}=20.9$\,px, 50.6\% swap; trained with \code{val\_best\_checkpoint=False}) and 4.39M \code{SLEAP-UNet} (24.2\% PCK, 10.4\% OKS, lowest mean RMSE 22.0\,px and 42.0\% swap, $p_{50}=18.9$\,px); even 0.37M \code{FastPose v3 ShuffleNetV2} (60.5\% swap) surpasses both heavier reimplementations on PCK (32.1\%) and OKS (18.7\%).
+
+\begin{table}[tbp]
+  \centering
+  \caption{\textbf{Zero-retraining 5-decoder audit on two real human-GT corpora (identical 0.37M \code{FastPose v3 ShuffleNetV2} checkpoints) and matched zero-val-leakage single-animal contenders on TVM5K OFT 13-KP ($N{=}78 \to 30$, seed 42).} $^\ddagger$Matched in-house PyTorch architectural reimplementations evaluated at \code{last.pt}; $p_{50}$ denotes median keypoint Euclidean error (px). Bold marks best per block.}
+  \label{tab:decode}
+  \narrowtablesize
+  \setlength{\tabcolsep}{\narrowtabcolsep}
+  \renewcommand{\arraystretch}{1.04}
+  \begin{tabular}{@{}lcccc@{}}
+    \toprule
+    \textbf{Decoder / Single-Animal Model} & \multicolumn{2}{c}{\textbf{Openfield (4-KP)}} & \multicolumn{2}{c}{\textbf{TVM5K OFT (13-KP)}} \\
+    \cmidrule(lr){2-3}\cmidrule(lr){4-5}
+    & \textbf{RMSE$\downarrow$} & \textbf{PCK/OKS$\uparrow$} & \textbf{RMSE$\downarrow$} & \textbf{PCK/OKS$\uparrow$} \\
+    & (px) & (\%) & (px) & (\%) \\
+    \midrule
+    Global Soft-Argmax (2D only) & 179.1 & 1.4 / 0.0 & 149.5 & 0.3 / 0.0 \\
+    Global Soft-Argmax (v1 blend) & 92.8 & 8.3 / 0.0 & 81.7 & 1.4 / 0.1 \\
+    Global Soft-Argmax (SimCC) & 20.9 & \textbf{97.7} / 73.3 & \textbf{29.7} & 29.3 / \textbf{20.0} \\
+    Hard Argmax & 18.8 & 95.4 / 77.5 & 32.9 & 31.3 / 18.1 \\
+    Local-Window Soft-Argmax & \textbf{18.6} & 95.4 / \textbf{77.6} & 32.8 & \textbf{32.1} / 18.7 \\
+    \midrule
+    \multicolumn{5}{@{}l}{\emph{TVM5K OFT 13-KP Contenders (Params; $p_{50}$ in parens; Swp\% in text)}} \\
+    DLC-ResNet50$^\ddagger$ (13.27M) & -- & -- & 31.3 (20.9) & 24.5 / 9.9 \\
+    SLEAP-UNet$^\ddagger$ (4.39M) & -- & -- & \textbf{22.0} (18.9) & 24.2 / 10.4 \\
+    FP v3 ShuffleV2 (0.37M) & -- & -- & 32.8 (18.8) & 32.1 / 18.7 \\
+    FP v3 ResNet-18 (3.02M) & -- & -- & 24.2 (\textbf{12.8}) & \textbf{53.8 / 46.3} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{End-to-End CPU Matrix, Thread Capping, and Empirical Crowd Scaling}
+\label{sec:res_hw}
+
+Practical CPU deployment depends on total frame time---preprocessing, neural forward pass, and keypoint decoding on real frames with active animal detections---rather than raw network FLOPs alone. Table~\ref{tab:hw} and Figure~\ref{fig:hw}B--C report unified single-session 5-repeat steady-state end-to-end Apple M2 pure-CPU timings (with thermal cooldowns, peak RSS 732--760\,MB, and $\ge 1$ decoded mouse instance asserted per model) across all FastPose variants and ONNX-exported \code{YOLO11n-Pose FP32} (320$^2$, including real NMS decode). Static INT8 accelerates end-to-end ResNet-18 by $2.33\times$ (36.0 to \textbf{83.9\,FPS} at $b{=}1$; 82.9\,FPS at $b{=}8$; 3.22\,MB), outpacing \code{YOLO11n-Pose FP32} (72.6\,FPS at $b{=}1$, 76.3\,FPS at $b{=}8$, 10.33\,MB) while also delivering +20.4--23.1 points higher MARS OKS@0.10. \code{v3 H18s INT8} runs at \textbf{60.7--62.6\,FPS} (4.83\,MB), \code{v3 Shuffle INT8} reaches \textbf{112.6--119.4\,FPS} ($192{\times}320$) and \textbf{157.9--175.0\,FPS} ($192{\times}256$, 0.82\,MB), and our 0.57\,MB \code{CLE+QAT} MobileNetV3-Small reaches \textbf{123.2--130.2\,FPS}.
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=0.98\linewidth]{figures/fig5_decoding_qat_hardware.pdf}
+  \caption{\textbf{Zero-retraining 5-decoder verification and unified end-to-end Apple M2 pure-CPU profiling on real mouse frames.} (A) Local-window soft-argmax removes global bimodal tail-pull on both DLC-Openfield (179.1 to 18.6\,px, $p_{\text{Holm}}=6.5\times 10^{-10}$) and TVM5K OFT 13-KP (149.5 to 32.8\,px, $p_{\text{Holm}}=7.5\times 10^{-9}$). (B) Interleaved thermal-controlled end-to-end hybrid-core thread scaling on Apple M2 (4P+4E): 4 P-core threads peak cleanly on \code{v3 H18s INT8} (60.7 vs.\ 58.5\,FPS at 8T) and eliminate 8-thread jitter on \code{v3 R18 INT8} (28.8$\times$ higher SD at 8T: $\pm 6.9$ vs.\ $\pm 0.2$\,FPS). (C) Directly measured full-pipeline (\code{Pre+Fwd+Dec}) empirical crowd scaling ($N{=}1$--$20$ active decoded instances): single-stage neural forward remains near-constant (10.5--12.4\,ms) while Python decode scales mildly (1.1 to 14.7\,ms), delivering 9.7$\times$ end-to-end speedup over a batched ($b{=}32$) cascade at $N{=}20$.}
+  \label{fig:hw}
+\end{figure}
+
+\begin{table}[tbp]
+  \centering
+  \caption{\textbf{Unified end-to-end (Pre / Fwd / Dec) 5-repeat steady-state Apple M2 pure-CPU ONNX Runtime matrix on real mouse frames (4 P-core threads, $\ge 1$ decoded instance asserted, process peak RSS 732--760\,MB).} Latency reports $b{=}1$ mean preprocessing / neural forward / keypoint decode (total ms; Pre is 4.9\,ms on $570{\times}1024$ MARS frames vs.\ 2.3\,ms on TVM5K Openfield; YOLO11n Dec = 0.034\,ms rounds to 0.0); FPS columns report mean$\pm$SD. Bold marks overall smallest size, lowest latency, and fastest $b{=}1$/$b{=}8$ FPS.}
+  \label{tab:hw}
+  \hwtablesize
+  \setlength{\tabcolsep}{\hwtabcolsep}
+  \renewcommand{\arraystretch}{1.04}
+  \begin{tabular}{@{}lcccc@{}}
+    \toprule
+    \textbf{Model (Input)} & \textbf{Size$\downarrow$} & \textbf{Pre/Fwd/Dec$\downarrow$} & \textbf{b1 FPS$\uparrow$} & \textbf{b8 FPS$\uparrow$} \\
+    & (MB) & (Tot ms) & & \\
+    \midrule
+    v3 R18 FP32 (192$\times$320) & 12.32 & 4.9/22.3/0.5 (27.8) & 36.0$\pm$0.4 & 31.6$\pm$2.1 \\
+    v3 R18 INT8 (192$\times$320) & 3.22 & 4.9/6.5/0.5 (11.9) & 83.9$\pm$0.2 & 82.9$\pm$0.4 \\
+    v3 H18s FP32 (192$\times$320) & 16.48 & 5.1/31.1/0.6 (36.8) & 27.2$\pm$0.3 & 26.8$\pm$1.4 \\
+    v3 H18s INT8 (192$\times$320) & 4.83 & 4.9/11.2/0.5 (16.5) & 60.7$\pm$3.8 & 62.6$\pm$0.3 \\
+    v3 Shuffle INT8 (192$\times$320) & 0.82 & 4.9/3.5/0.5 (8.9) & 112.6$\pm$2.4 & 119.4$\pm$0.4 \\
+    v3 MV3 FP32 (192$\times$320) & 1.34 & 4.9/5.2/0.5 (10.6) & 94.6$\pm$0.2 & 92.9$\pm$2.3 \\
+    v3 MV3 CLE+QAT (192$\times$320) & \textbf{0.57} & 4.9/2.7/0.5 (8.1) & 123.2$\pm$2.9 & 130.2$\pm$0.3 \\
+    YOLO11n FP32 (320$^2$) & 10.33 & 4.3/9.4/0.0 (13.8) & 72.6$\pm$0.6 & 76.3$\pm$0.6 \\
+    Pan v3 Shuffle INT8 (192$\times$256) & 0.82 & 2.3/3.2/0.9 (\textbf{6.3}) & \textbf{157.9$\pm$0.6} & \textbf{175.0$\pm$3.4} \\
+    Pan v3 H18s INT8 (192$\times$256) & 4.84 & 2.3/9.1/0.9 (12.2) & 81.7$\pm$2.9 & 86.2$\pm$0.8 \\
+    TD HRNet-W18s INT8 (256$^2$) & 4.30 & 1.2/9.3/0.3 (10.8) & 92.8$\pm$1.7 & 90.3$\pm$7.0 \\
+    TD HRNet-W32 FP32 (256$^2$) & 108.98 & 1.3/89.0/0.3 (90.6) & 11.0$\pm$0.2 & 8.6$\pm$1.8 \\
+    TD HRNet-W32 INT8 (256$^2$) & 28.55 & 1.9/46.1/0.5 (48.5) & 20.8$\pm$2.3 & 25.0$\pm$1.8 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+Interleaved thermal-controlled sweeps of ORT intra-op thread count reveal a clear hybrid-core contention effect (Figure~\ref{fig:hw}B): on \code{v3 R18 INT8}, throughput rises cleanly from 38.4$\pm$0.2\,FPS (1T) to 59.0$\pm$1.1\,FPS (2T) and saturates at \textbf{83.9$\pm$0.2\,FPS} (4T, matching Apple M2's 4 P-cores), whereas 8T adds virtually no mean gain (84.2$\pm$6.9\,FPS) at the cost of \textbf{28.8$\times$ higher SD}. On \code{v3 H18s INT8}, throughput strictly peaks at 4 P-core threads (\textbf{60.7$\pm$3.8\,FPS} vs.\ 28.4$\pm$0.2 at 1T and 44.0$\pm$0.4 at 2T) before dropping to 58.5$\pm$2.1\,FPS at 8T. An interleaved spin-wait audit (\code{allow\_spinning=0}) confirms that disabling Eigen busy-spinning eliminates 8T jitter on \code{v3 H18s} (57.6$\pm$1.9 to 55.5$\pm$0.4\,FPS, 4.9$\times$ lower SD), whereas keeping default spinning at 4 P-core threads maximizes throughput (60.3 vs.\ 52.7\,FPS on H18s; 80.4 vs.\ 74.9\,FPS on R18). Finally, directly measuring full end-to-end (\code{Pre+Fwd+active-$N$ Dec}) crowd scaling with $N \in \{1, 2, 5, 10, 20\}$ active decoded instances per frame (via injected $N$-peak output grids; Figure~\ref{fig:hw}C) confirms that single-stage \code{pan\_v3\_h18s INT8} keeps preprocessing (2.7--3.2\,ms) and neural forward (10.5--12.4\,ms) near-constant while Python Hungarian+DARK decode scales mildly from 1.1\,ms ($N{=}1$, 70.0\,FPS) to 14.7\,ms ($N{=}20$, 33.1\,FPS), outperforming a batched ($b{=}32$) \code{H18s$\to$H18s INT8} cascade (36.9\,FPS at $N{=}1$ down to 3.4\,FPS at $N{=}20$) by 1.9$\times$ ($N{=}1$), 2.6$\times$ ($N{=}2$), 4.5$\times$ ($N{=}5$), 6.8$\times$ ($N{=}10$), and \textbf{9.7$\times$} at $N{=}20$.
+
+\arxivbarrier
+\subsection{Multi-Video Identity Auditing and Human-GT Ethology}
+\label{sec:res_downstream}
+
+To test whether FastPose v3's pose precision and edge throughput translate into reliable biological behavior classification, Table~\ref{tab:downstream} and Figure~\ref{fig:etho} evaluate all three biological cohorts across four evaluation blocks (A1/A2/B/C), totaling 158,895 video frames.
+
+\begin{figure}[tbp]
+  \centering
+  \includegraphics[width=0.98\linewidth]{figures/fig6_multivideo_tracking_and_ethology.pdf}
+  \caption{\textbf{Multi-video identity continuity and downstream human-annotated ethology.} (A) Full 4,881-frame CalMS21 \code{mouse083} (vs.\ MARS automated reference): dashed divider separates mask-free CPU tiers (Voronoi Re-ID: 97.1\% IDF1; 97.7\% after uniform ghost pruning) from external-mask Cutie RLE auditing (98.3\% IDF1, 4 CLEAR-MOT IDSW, 288$\times$ reduction). (B) All 5 CalMS21 videos (52,184 frames tracked at native 30\,Hz) under fair Frame-0 role alignment: pure-CPU \code{v3 INT8 + Voronoi Re-ID} lifts 5-video LOVO 4-class human ethology by +23.0 points over 30\,Hz motion-only linking (60.0\% vs.\ 37.0\% HGB; 61.2\% LogReg; hollow circles show individual 5-video HGB folds). (C) Strictly video-disjoint 7-video Sturman OFT (106,661 frames, 3 cameras, 3 raters; \code{OFT\_38} excluded; hollow circles show 7-video HGB folds): a 7.37\,MB (6.9M-param) pure-CPU INT8 cascade (38.6\,FPS) beats single-stage R18 in 6/7 videos ($p_{\text{sf}}=0.031$) and reaches parity with 25M GPU DLC ResNet-50 (60.6\% vs.\ 60.7\% LOVO HGB).}
+  \label{fig:etho}
+\end{figure}
+
+\begin{table}[tbp]
+  \centering
+  \caption{\textbf{End-to-end multi-video tracking continuity and downstream human-annotated ethology across CalMS21 (5 videos, 52,184 frames tracked at native 30\,Hz), maDLC Tri-Mouse (3 coat-identical dense clips, 50 frames / 150 assignments), and strictly video-disjoint Sturman OFT (7 videos, 106,661 frames, 3 cameras, 3 raters; \code{OFT\_38} excluded).} Bold marks best per cohort block (and ties).}
+  \label{tab:downstream}
+  \widetablesize
+  \setlength{\tabcolsep}{\widetabcolsep}
+  \renewcommand{\arraystretch}{1.04}
+  \begin{tabular}{@{}lcccccc@{}}
+    \toprule
+    \multicolumn{7}{@{}l}{\textbf{Cohort A1: Full 4,881-Frame CalMS21 \code{mouse083} Identity Ablation (vs.\ MARS Automated Reference; 30\,Hz CPU)}} \\
+    \textbf{Tracking / Audit Pipeline} & \textbf{Track IDs$\downarrow$} & \textbf{IDF1$\uparrow$} & \textbf{MOTA$\uparrow$} & \textbf{IDSW$\downarrow$} & \textbf{Global RMSE$\downarrow$} & \textbf{Chimera$\downarrow$} \\
+    & (count) & (\%) & (\%) & (count) & (px) & (frames) \\
+    \midrule
+    Raw FastPose v3 INT8 (3.22\,MB) & 3 & 69.2 & 83.6 & 1,151 & 170.4 & 79 \\
+    Motion-Only + SavGol Filter & 4 & 74.0 & 94.9 & 33 & 83.8 & 81 \\
+    Mask-Free Voronoi Re-ID + Filter & 9 & 97.1 & 94.9 & 32 & \textbf{15.8} & 78 \\
+    Cutie RLE Pose ID + Filter (ext.\ VOS) & \textbf{2} & \textbf{98.3} & \textbf{96.6} & \textbf{4} & 16.3 & \textbf{35} \\
+    \midrule
+    \multicolumn{7}{@{}l}{\textbf{Cohort A2: 5-Video CalMS21 4-Class Human Ethology (52,184f / 1,737 windows; Native 30\,Hz Fair Role Align; 5-Vid LOVO)}} \\
+    \textbf{Pose Source (Native 30\,Hz)} & \textbf{ID Consist.$\uparrow$} & \textbf{HGB F1$\uparrow$} & \textbf{LR F1$\uparrow$} & \textbf{RF F1$\uparrow$} & \textbf{Invest.\ F1$\uparrow$} & \textbf{Mount / Attack$\uparrow$} \\
+    & (\%) & (\%) & (\%) & (\%) & (\%) & (\%) \\
+    \midrule
+    FastPose v3 Motion-Only (30\,Hz Fair) & 53.6 & 37.0 & 34.0 & 35.1 & 44.9 & 14.5 / 10.6 \\
+    FastPose v3 Raw INT8 (30\,Hz Fair) & 56.0 & 45.7 & 47.7 & 44.0 & 68.0 & 16.8 / 4.4 \\
+    FastPose v3 INT8 + Voronoi Re-ID & 99.8 & 60.0 & \textbf{61.2} & 57.8 & 79.1 & 37.3 / 29.0 \\
+    MARS Reference Pose (2-Stage GPU) & \textbf{100.0} & \textbf{71.5} & 60.8 & \textbf{67.1} & \textbf{81.8} & \textbf{64.2 / 44.7} \\
+    \midrule
+    \multicolumn{7}{@{}l}{\textbf{Cohort B: Real 3-Identical-Mouse \code{maDLC Tri-Mouse} Dense Clips (3 Unseen Clips, 50f / 150 Assigns; LVO FastPose v3)}} \\
+    \textbf{Identity Auditing Mode} & \textbf{Frames} & \textbf{Assigns} & \textbf{ID Acc.$\uparrow$} & \textbf{Min Clip$\uparrow$} & \textbf{Max Clip$\uparrow$} & \textbf{Swap Detect$\uparrow$} \\
+    & (count) & (count) & (\%) & (\%) & (\%) & ($\pm 2$f, clips) \\
+    \midrule
+    Raw Frame-Wise LVO FastPose v3 & 50 & 150 & 78.7 & 63.0 & 88.9 & -- \\
+    Motion-Only Hungarian Linking & 50 & 150 & \textbf{100.0} & \textbf{100.0} & \textbf{100.0} & -- \\
+    Frame-0 CutieEngine Pose ID Audit & 50 & 150 & \textbf{100.0} & \textbf{100.0} & \textbf{100.0} & \textbf{3 / 3 (100\%)} \\
+    \midrule
+    \multicolumn{7}{@{}l}{\textbf{Cohort C: Disjoint 7-Video Sturman OFT 3-Rater Ethology (106,661f / 4,244 windows; 3 Cameras; \code{OFT\_38} Excluded)}} \\
+    \textbf{Pose Pipeline (Size / CPU $b{=}8$ FPS)} & \textbf{LOVO HGB$\uparrow$} & \textbf{LOVO LR$\uparrow$} & \textbf{LOVO RF$\uparrow$} & \textbf{LOCO3 HGB$\uparrow$} & \textbf{LOCO3 LR / RF$\uparrow$} & \textbf{Unsupp.\ / Groom$\uparrow$} \\
+    & (\%) & (\%) & (\%) & (\%) & (\%) & (LOVO HGB \%) \\
+    \midrule
+    v3 ShuffleNet INT8 (0.79\,MB, 101.2\,FPS) & 41.4 & 41.9 & 40.8 & 39.7 & 42.1 / 38.5 & 14.4 / 16.0 \\
+    v3 ResNet-18 INT8 (3.06\,MB, 70.5\,FPS) & 49.8 & 47.5 & 50.0 & 46.3 & 46.3 / 43.4 & 23.1 / 30.8 \\
+    DLC ResNet-50 (25M, GPU) & \textbf{60.7} & 52.9 & 59.5 & \textbf{59.9} & 52.4 / \textbf{57.0} & 43.2 / \textbf{42.0} \\
+    v3 INT8 Cascade (7.37\,MB, 38.6\,FPS) & 60.6 & \textbf{57.2} & \textbf{61.1} & 57.8 & \textbf{57.7} / \textbf{57.0} & \textbf{47.2} / 38.9 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\paragraph{Cohort A1: Full 4,881-Frame \code{mouse083} Identity and Ghost-Pruning Audit.} On full 4,881-frame \code{mouse083} (30\,Hz; \code{mouse083} contains 0 attack bouts and serves as a social-tracking benchmark against MARS automated reference tracks), raw \code{v3 INT8} suffers 1,151 CLEAR-MOT IDSW (69.2\% IDF1, 170.4\,px global RMSE), while motion-only linking drifts to 74.0\% IDF1 (83.8\,px RMSE) and drops sharply to 45.7\% IDF1 if subsampled to 5\,Hz. Mask-free Voronoi Re-ID reaches \textbf{97.1\%} IDF1 and \textbf{15.8\,px} global RMSE (95.9\% PCK@32) with zero segmentation masks (emitting 9 track IDs from brief re-entry and ghost fragments before pruning). Applying uniform 2-instance ghost pruning (removing 84 third-instance false alarms on both mask-free trackers) lifts Motion-Only to 74.5\% IDF1 / 96.0\% MOTA / 27 IDSW / 27 chimeras and Voronoi Re-ID to \textbf{97.7\%} IDF1 / \textbf{96.1\%} MOTA / 22 IDSW / \textbf{15.6\,px} RMSE / 28 chimeras. Thus uniform ghost pruning explains most apparent chimera reduction across trackers (27--28 vs.\ 35). By contrast, Cutie RLE Pose ID auditing (requiring external Cutie VOS masks) uniquely locks exactly \textbf{2 canonical track IDs}, achieves the highest \textbf{98.3\%} IDF1 and \textbf{96.6\%} MOTA, cuts IDSW 288$\times$ to \textbf{4}, and compresses manual verification by \textbf{26.8$\times$} (3,832 auto-corrected frames; 1,049 needs-review frames = 21.5\% grouped into 422 audit spans).
+
+\paragraph{Cohort A2: Native 30\,Hz 5-Video CalMS21 Fair Human Social Ethology.} Across all 5 CalMS21 videos tracked end-to-end at \textbf{native 30\,Hz} (52,184 frames) under fair Frame-0 torso-luminance role alignment, pure-CPU \code{v3 INT8 + Voronoi Re-ID} sustains \textbf{99.8\%} resident/intruder consistency (vs.\ 53.6\% 30\,Hz motion-only and 56.0\% raw). It lifts 5-video LOVO 4-class human ethology by \textbf{+23.0 points} pooled HGB Macro-F1 (37.0\% to \textbf{60.0\%}; per-video mean 33.3$\pm$4.6\% to 53.4$\pm$7.5\%, improving \textbf{5/5 videos}, exact $p_{\text{sf}}=0.0625$, the minimum achievable for $G{=}5$). It also raises per-video social-interaction time-budget correlation (non-\code{other} fraction, $n{=}5$) from $r{=}0.868$ to \textbf{$r{=}0.975$} (matching GPU MARS $r{=}0.975$), slightly exceeds GPU MARS on LogReg (\textbf{61.2\%} vs.\ 60.8\%), and reaches 57.8\% RF. Candidly, pure-CPU single-stage Voronoi Re-ID still trails 2-stage GPU MARS on close-contact \code{mount} (37.3\% vs.\ 64.2\%, $-26.9$\,pp) and rapid \code{attack} (29.0\% vs.\ 44.7\%, $-15.7$\,pp; Voronoi vs.\ MARS per-video HGB $\Delta=-6.3$\,pp, 0/5 videos, $p_{\text{sf}}=0.0625$), directly reflecting single-stage occlusion recall during tight mounting stacks while matching MARS closely on \code{investigation} (79.1\% vs.\ 81.8\%).
+
+\paragraph{Cohort B: Real 3-Identical-Mouse \code{maDLC Tri-Mouse} Cutie Auditing.} To test identity auditing when coat color provides zero cue, Table~\ref{tab:downstream} (Cohort B) evaluates our LVO-trained FastPose v3 on 3 short contiguous dense clips (50 frames / 150 assignments of 3 visually identical dark C57BL/6 mice) paired with a Frame-0-seeded \code{CutieEngine}. Raw frame-wise LVO FastPose v3 achieves 78.7\% semantic ID accuracy (63.0--88.9\% per clip), whereas both motion linking and Cutie Pose ID achieve \textbf{100.0\%} (150/150 assignments); because motion linking already tracks cleanly over these short 9--30-frame segments, we test swap detection via controlled synthetic mid-clip identity-swap injection (\code{mus1} $\leftrightarrow$ \code{mus2}), where Cutie Pose ID flags \textbf{100.0\%} (3/3 clips) of injected swaps within $\pm 2$ frames of the true boundary.
+
+\paragraph{Cohort C: Strictly Video-Disjoint 7-Video Sturman OFT (106,661 Frames, 3-Rater GT).} In Sturman's $576{\times}928$ wide-field open-field videos, the mouse spans only 58.3\,px nose-to-tail-base (6.3\% of frame width). Compressing full frames to $192{\times}256$ shrinks the entire 13-keypoint mouse to 16.1\,px, aliasing fine head-curl (\code{Grooming}) and vertical foreshortening (\code{Unsupported} rearing) in single-stage models (41.4\% ShuffleNet INT8 / 49.8\% ResNet-18 INT8 LOVO HGB Macro-F1). Deploying our \textbf{7.37\,MB (6.9M-parameter) detector-free pure-CPU INT8 cascade} (\code{oft95\_v3\_r18\_int8} 3.02M + \code{td\_hrnet18s\_polinv\_int8} 3.88M, pretrained on 10-lab panoptic data per Section~4, on a $256{\times}256$ crop at \textbf{38.6\,FPS pure CPU}, $b{=}8$ end-to-end, zero GT boxes, \code{OFT\_38} excluded from both training and test) resolves this aliasing: LOVO HGB Macro-F1 jumps \textbf{+10.8 points} pooled (+12.6\,pp per-video, beating single-stage R18 in \textbf{6/7 videos}, exact $p_{\text{sf}}=0.031$) to \textbf{60.6\%} (59.9$\pm$3.9\% per-video). Across the 7 strictly disjoint videos, the pure-CPU cascade achieves statistical parity with Sturman's 25M GPU DLC ResNet-50 on LOVO HGB (60.6\% vs.\ 60.7\%, per-video $\Delta=-0.5$\,pp, $p_{\text{sf}}=0.828$), significantly outperforms DLC on LOVO LogReg (\textbf{57.2\%} vs.\ 52.9\%, per-video $+4.2$\,pp, \textbf{7/7 videos}, exact $p_{\text{sf}}=0.016$) and 3-camera Leave-One-Camera-Out (LOCO3) LogReg (\textbf{57.7\%} vs.\ 52.4\%), and shows a descriptive point advantage on LOVO RF (\textbf{61.1\%} vs.\ 59.5\%, 5/7 videos, $p_{\text{sf}}=0.344$, not statistically significant). It ties DLC on LOCO3 RF (57.0\% vs.\ 57.0\%), trails slightly on LOCO3 HGB (57.8\% vs.\ 59.9\%), and leads on fine \code{Unsupported} rearing (\textbf{47.2\%} vs.\ 43.2\%) while trailing modestly on rare \code{Grooming} (38.9\% vs.\ 42.0\%, 147 windows = 3.5\%).
+
+% =========================================================================
+\section{Discussion, Limitations, and Governance}
+% =========================================================================
+
+Our multi-corpus evaluation distills two design principles for CPU-accessible computational ethology. First, addressing sub-pixel discretization, cross-scale gradient dilution, and leaf-head INT8 sensitivity at their mathematical boundaries unlocks substantial high-threshold precision over both earlier single-stage heads and modern direct-regression detectors such as YOLO11n-Pose while preserving $\mathcal{O}(1)$ neural forward latency. Second, decoupling \emph{photometric contrast invariance} from \emph{spatial crop resolution} clarifies both when zero-cost polarity inversion succeeds (+41.5 points zero-shot on top-down HRNet-W32) and when a compact 7.37\,MB (6.9M-parameter) pure-CPU INT8 cascade is needed to overcome wide-field Nyquist aliasing.
+
+\paragraph{Practical Deployment Regime Guide.} Based on our empirical benchmarks, practitioners can match FastPose v3 configurations directly to recording geometry and compute budgets:
+\begin{enumerate}[leftmargin=*,itemsep=0.5pt,topsep=1.5pt]
+  \item \emph{Close-up multi-animal social cages ($\ge 10\%$ frame width, CPU-only):} Use single-stage \code{v3 R18 INT8} (3.22\,MB, 83.9\,FPS) or \code{v3 H18s INT8} with \code{fuse\_hrnet\_s32=True} (4.83\,MB, 60.7\,FPS) plus 4 P-core thread capping; add mask-free Voronoi Re-ID for distinct-coat pairs (99.8\% identity consistency) or Frame-0 Cutie RLE auditing when animals share identical coats or require audit spans.
+  \item \emph{Ultra-constrained edge / high-throughput screening:} Use 0.57\,MB \code{CLE+QAT MV3-Small} (123.2--130.2\,FPS) or 0.82\,MB \code{ShuffleNetV2 INT8} (112.6--175.0\,FPS), reserving 10--15 labeled target frames with Panoptic Replay when onboarding a novel laboratory or white-coat strain.
+  \item \emph{Wide-field tiny-animal arenas ($<7\%$ frame width, 1--2 animals):} Use the 7.37\,MB (6.9M-parameter) detector-free pure-CPU INT8 cascade (38.6\,FPS) to eliminate Nyquist keypoint aliasing without GPU hardware.
+  \item \emph{Crowded arenas ($N \ge 5$--$20$ animals):} Prefer single-stage INT8 to retain near-constant forward latency (4.5--9.7$\times$ faster end-to-end than batched cascades).
+\end{enumerate}
+
+\paragraph{Limitations.} Five explicit boundaries merit future work:
+\begin{enumerate}[leftmargin=*,itemsep=0.5pt,topsep=1.5pt]
+  \item \textbf{Single-stage zero-shot white-on-white center recall:} While polarity invariance lifts top-down HRNet-W18s to 71.8\% PCK on unseen Golden Lab WhiteMice and our INT8 cascade reaches 77.3\% matched PCK (48.3\% on MARS white), single-stage zero-shot center recall on bright white-on-white bedding remains 3.6--52.4\% across \code{+PolInv} checkpoints (with dark-skewed teacher distillation hurting ResNet-18 white recall) until 10 target frames are supplied (jumping to 98.6\% recall / 78.7\% PCK). Foreground-motion priors or polarity-balanced distillation are promising zero-shot remedies.
+  \item \textbf{Empty-arena false positives:} On 50 strictly held-out real empty arenas across four laboratories, single-stage panoptic models trigger false detections on 12--16\% of frames; explicit hard-negative empty-frame mining across diverse bedding textures should precede unattended multi-day deployments.
+  \item \textbf{Close-contact occlusion and wide-field Nyquist scaling:} Single-stage center recall drops during tight dyadic huddles ($<100$\,px: 86.6\% vs.\ 100.0\% separated on MARS $N{=}400$, contributing to the remaining CalMS21 \code{mount}/\code{attack} gap vs.\ two-stage GPU MARS), while full-frame $192{\times}256$ single-stage inference under-resolves mice spanning $<7\%$ of frame width unless paired with the INT8 cascade or higher input resolution.
+  \item \textbf{Single-view 2D occlusion and species scope:} Top-down 2D keypoints inevitably lose visibility during vertical mounting stacks, and all seven suites evaluate laboratory mice; cross-species generalization (rats, zebrafish, flies) and multi-view 3D lifting remain future work.
+  \item \textbf{Single-host hardware scope:} Our steady-state CPU timings reflect one Apple M2 host; extending end-to-end profiling to x86 AVX-512 workstations and ARM single-board computers remains future work.
+\end{enumerate}
+
+\paragraph{Code Availability.} All FastPose v3 model, loss, augmentation, QAT, ONNX export, tracking, and Cutie Pose ID auditing modules (\nolinkurl{annolid/pose/}, \nolinkurl{annolid/postprocessing/cutie_pose_id_correction.py}) together with our leak-free evaluation, revision, figure-generation, and number-verification scripts (\nolinkurl{scripts/fastpose_v3_data.py}, \nolinkurl{scripts/run_fastpose_v3_publication_suite.py}, \nolinkurl{scripts/run_fastpose_v3_downstream_suite.py}, \nolinkurl{scripts/run_fastpose_v3_r1_revisions.py}, \nolinkurl{scripts/plot_fastpose_v3_figures.py}, \nolinkurl{scripts/verify_fastpose_paper_numbers.py}) are publicly available in Annolid (\url{https://github.com/healthonrails/annolid}~\cite{yang2024annolid}) under the Creative Commons Attribution-NonCommercial 4.0 International License (\code{CC BY-NC 4.0}, \url{https://creativecommons.org/licenses/by-nc/4.0/}).
+
+\paragraph{Data Availability.} Every benchmark corpus is publicly accessible from its original archive (subject to each dataset's upstream license): Caltech MARS Top-View (DOI \nolinkurl{10.22002/D1.2011})~\cite{segalin2021mars}, SuperAnimal TopViewMouse-5K V2 (DOI \nolinkurl{10.5281/zenodo.13757509}; includes \code{Golden Lab WhiteMice} and \code{TVM5K OFT 13-KP})~\cite{ye2024superanimal}, DLC-Openfield (\url{https://github.com/DeepLabCut/DeepLabCut})~\cite{mathis2018deeplabcut}, maDLC Tri-Mouse (DOI \nolinkurl{10.5281/zenodo.5851157})~\cite{lauer2022multi}, CalMS21 (DOI \nolinkurl{10.22002/D1.1991}, \code{CC BY-NC-SA 4.0})~\cite{sun2021calms21}, and Sturman et al.\ OFT (DOI \nolinkurl{10.5281/zenodo.3608658})~\cite{sturman2020deep}. Our canonical evaluation output is archived at \nolinkurl{paper/annolid_fastpose/fastpose_v3_eval_suite.json}.
+
+\paragraph{Animal Ethics.} No new live animal experiments were conducted for this study. All analyses use previously published, publicly released behavioral datasets collected under institutional animal care approvals documented in their original publications.
+
+\paragraph{Broader Impact.} Enabling high-precision multi-animal pose estimation and identity auditing on standard laboratory CPUs lowers hardware barriers for behavioral neuroscience, pharmacology, and animal welfare monitoring. Because zero-shot models can exhibit strain-contrast bias or empty-arena false positives on novel setups, practitioners should verify detections with Active-QC confidence triage and Cutie audit spans before biological inference.
+
+\paragraph{Acknowledgments, Funding, and Competing Interests.} This work was conducted in the Computational Physiology Laboratory, Department of Psychology, Cornell University. No external grant funding was received for this work. The author declares no competing financial or non-financial interests.
+
+% =========================================================================
+\section{Conclusion}
+% =========================================================================
+
+We introduced \textbf{FastPose v3}, a scale- and polarity-invariant single-stage animal pose framework and identity-auditing pipeline inside Annolid. By resolving bimodal tail-pull, discrete lattice DARK target discretization, scale-unbalanced gradients, white-coat contrast collapse, and depthwise-separable INT8 fragility at their mathematical and systems boundaries, FastPose v3 reaches 58.3--63.7\% COCO OKS@0.10 mAP on Caltech MARS (65.0\% with zero-bias UDP Flip-TTA, beating YOLO11n-Pose by +20.4--23.1 points; matched \code{fuse\_hrnet\_s32=True} adds +3.4 points OKS@0.10). On strict 8-video maDLC Tri-Mouse LVO, it reaches 92.5--92.7\% PCK / 81.0--81.4\% OKS (+51.2--51.6 points OKS over YOLO11n-Pose) while running end-to-end on real mouse frames at 60.7--157.9\,FPS purely on an Apple M2 CPU and rescuing 0.57\,MB MobileNetV3-Small CLE+QAT to 73.6\% PCK.
+
+Across four unseen laboratories, training-time polarity invariance lifts zero-shot white-mouse localization across both top-down HRNet (+41.5 points on Golden Lab WhiteMice, $p_{\text{Holm}}=9.86\times 10^{-34}$) and single-stage models (+27.7 points, $p_{\text{Holm}}=4.46\times 10^{-25}$). With zero target validation frames, panoptic memory replay adapts to novel rigs in 5--15 frames, closing guard-banded WhiteMice to 78.7\% PCK / 98.6\% recall in 10 frames ($p_{\text{Holm}}=1.08\times 10^{-10}$). Finally, native 30\,Hz mask-free Voronoi Re-ID lifts 5-video CalMS21 human ethology from 37.0\% to 60.0\% HGB Macro-F1 ($r{=}0.975$ time-budget correlation; 61.2\% LogReg) under fair role alignment, while Cutie RLE auditing reaches 98.3\% IDF1 / 4 IDSW on \code{mouse083} and 100\% accuracy with 3/3 synthetic swap detection on short 3-identical-mouse Tri-Mouse clips. Across 7 strictly disjoint Sturman OFT videos, our 7.37\,MB (6.9M-parameter) pure-CPU INT8 cascade matches 25M GPU DLC ResNet-50 on HGB (60.6\% vs.\ 60.7\%) while significantly outperforming DLC on LogReg (57.2\% vs.\ 52.9\%, $p_{\text{sf}}=0.016$; descriptive RF 61.1\% vs.\ 59.5\%). Together, these components establish a reproducible, CPU-accessible foundation for quantitative computational ethology.
+
+\FloatBarrier
+% =========================================================================
+\appendix
+\section{Statistical Summary, Implementation, and Dataset Audit}
+\label{app:details}
+% =========================================================================
+
+Table~\ref{tab:holm_appendix} compiles the exact paired statistical tests across all Holm--Bonferroni families and video-cluster downstream comparisons referenced in the main text.
+
+\begin{table}[tbp]
+  \centering
+  \caption{\textbf{Exact paired statistical tests across Holm--Bonferroni families and video-cluster downstream comparisons (seed 42 unless multi-video LOVO).} Reports paired unit count ($n$), independent cluster count ($G$), mean paired difference ($\Delta$), 2,000-resample cluster bootstrap 95\% CI, exact/permutation cluster sign-flip $p_{\text{sf}}$, two-sided paired Wilcoxon $p_{\text{W}}$, and family-wise Holm-adjusted $p_{\text{Holm}}$.}
+  \label{tab:holm_appendix}
+  \widetablesize
+  \setlength{\tabcolsep}{\widetabcolsep}
+  \renewcommand{\arraystretch}{1.02}
+  \begin{tabular}{@{}llcccccc@{}}
+    \toprule
+    \textbf{Family} & \textbf{Comparison (Metric)} & \textbf{$n$ / $G$} & \textbf{$\Delta$} & \textbf{95\% CI} & \textbf{$p_{\text{sf}}$} & \textbf{$p_{\text{W}}$} & \textbf{$p_{\text{Holm}}$} \\
+    \midrule
+    Stage 1 (YOLO) & MARS $N{=}200$ v3 H18s vs.\ YOLO11n (OKS) & 200 / 200 & $+0.105$ & $[0.092, 0.117]$ & $5.0{\times}10^{-5}$ & $5.30{\times}10^{-29}$ & $1.59{\times}10^{-28}$ \\
+    Stage 1 (YOLO) & MARS $N{=}200$ v3 H18s vs.\ YOLO11n (PCK10) & 200 / 200 & $+0.209$ & $[0.186, 0.232]$ & $5.0{\times}10^{-5}$ & $2.38{\times}10^{-29}$ & $9.54{\times}10^{-29}$ \\
+    Stage 1 (YOLO) & MARS $N{=}400$ v3 H18s vs.\ YOLO11n (OKS) & 200 / 200 & $+0.098$ & $[0.087, 0.110]$ & $5.0{\times}10^{-5}$ & $6.78{\times}10^{-29}$ & $1.59{\times}10^{-28}$ \\
+    Stage 1 (YOLO) & MARS $N{=}400$ v3 H18s vs.\ YOLO11n (PCK10) & 200 / 200 & $+0.196$ & $[0.173, 0.219]$ & $5.0{\times}10^{-5}$ & $1.78{\times}10^{-27}$ & $1.78{\times}10^{-27}$ \\
+    Stage 1 (s32) & MARS $N{=}200$ H18s s32=True vs.\ False (OKS) & 200 / 200 & $+0.007$ & $[-0.0001, 0.0134]$ & $0.061$ & $0.028$ & -- \\
+    Stage 1 (v2.2) & MARS $N{=}400$ v3 R18 vs.\ v2.2 (OKS; best of 12) & 200 / 200 & $+0.004$ & $[-0.004, 0.011]$ & -- & $0.044$ & $0.309$ \\
+    \midrule
+    Stage 2 (OOD) & TD W32 +PolInv vs.\ Std (WhiteMice PCK) & 210 / 210 & $+0.415$ & $[0.385, 0.444]$ & $5.0{\times}10^{-5}$ & $1.23{\times}10^{-34}$ & $9.86{\times}10^{-34}$ \\
+    Stage 2 (OOD) & TD W32 +PolInv vs.\ Std (MARS PCK) & 200 / 200 & $+0.141$ & $[0.118, 0.165]$ & $5.0{\times}10^{-5}$ & $1.53{\times}10^{-20}$ & $9.20{\times}10^{-20}$ \\
+    Stage 2 (OOD) & SS v3 R18 +PolInv vs.\ v2.3 (WhiteMice PCK) & 210 / 210 & $+0.275$ & $[0.240, 0.311]$ & $5.0{\times}10^{-5}$ & $6.37{\times}10^{-26}$ & $4.46{\times}10^{-25}$ \\
+    Stage 2 (OOD) & SS v2.3 +GM vs.\ NoGM (Tri-Mouse PCK) & 112 / 8 & $+0.218$ & $[0.181, 0.272]$ & $0.008$ & $7.38{\times}10^{-20}$ & $3.69{\times}10^{-19}$ \\
+    \midrule
+    Stage 3 (FS) & Openfield $N{=}10$ Replay vs.\ ImageNet (PCK) & 54 / 54 & $+0.394$ & $[0.301, 0.495]$ & $5.0{\times}10^{-5}$ & $3.94{\times}10^{-9}$ & $7.87{\times}10^{-9}$ \\
+    Stage 3 (FS) & Tri-Mouse $N{=}5$ Replay vs.\ ImageNet (PCK) & 59 / 3 & $+0.559$ & $[0.521, 0.642]$ & $0.250$ & $2.34{\times}10^{-11}$ & $1.40{\times}10^{-10}$ \\
+    Stage 3 (FS) & Tri-Mouse $N{=}15$ Replay vs.\ ImageNet (PCK) & 59 / 3 & $+0.449$ & $[0.384, 0.605]$ & $0.250$ & $2.34{\times}10^{-11}$ & $1.40{\times}10^{-10}$ \\
+    Stage 3 (FS) & Tri-Mouse $N{=}53$ v3 ImageNet vs.\ YOLO11n (PCK) & 59 / 3 & $+0.249$ & $[0.241, 0.274]$ & $0.250$ & $2.33{\times}10^{-11}$ & $1.40{\times}10^{-10}$ \\
+    Stage 3 (FS) & Tri-Mouse $N{=}53$ v3 Replay vs.\ YOLO11n (PCK) & 59 / 3 & $+0.250$ & $[0.223, 0.272]$ & $0.250$ & $2.35{\times}10^{-11}$ & $1.40{\times}10^{-10}$ \\
+    Stage 3 (FS) & Tri-Mouse $N{=}53$ v3 Replay vs.\ ImageNet (PCK) & 59 / 3 & $+0.002$ & $[-0.019, 0.008]$ & $1.000$ & $0.894$ & -- \\
+    Stage 3 (FS) & WhiteMice$^*$ $N{=}10$ Replay vs.\ ImageNet (PCK) & 60 / 60 & $+0.439$ & $[0.393, 0.483]$ & $5.0{\times}10^{-5}$ & $1.54{\times}10^{-11}$ & $1.08{\times}10^{-10}$ \\
+    Stage 3 (FS) & MARS $N{=}10$ Replay vs.\ ImageNet (PCK) & 200 / 200 & $+0.538$ & $[0.503, 0.570]$ & $5.0{\times}10^{-5}$ & $3.08{\times}10^{-34}$ & $2.46{\times}10^{-33}$ \\
+    Stage 3 (FS) & MARS $N{=}50$ Replay vs.\ ImageNet (PCK) & 200 / 200 & $+0.051$ & $[0.029, 0.074]$ & $1.5{\times}10^{-4}$ & $2.80{\times}10^{-5}$ & $2.80{\times}10^{-5}$ \\
+    \midrule
+    Stage 4 (Dec) & Openfield Local vs.\ Global 2D (px err) & 54 / 54 & $-159.589$ & $[-171.438, -146.272]$ & $5.0{\times}10^{-5}$ & $1.63{\times}10^{-10}$ & $6.50{\times}10^{-10}$ \\
+    Stage 4 (Dec) & Openfield Local vs.\ SimCC-only (px err) & 54 / 54 & $-1.660$ & $[-3.558, -0.116]$ & $0.049$ & $2.66{\times}10^{-4}$ & $5.32{\times}10^{-4}$ \\
+    Stage 4 (Dec) & Openfield Local vs.\ Hard Argmax (px err) & 54 / 54 & $+0.001$ & $[-0.082, 0.084]$ & $0.990$ & $0.935$ & $0.935$ \\
+    Stage 4 (Dec) & TVM5K OFT Local vs.\ Global 2D (px err) & 30 / 30 & $-115.256$ & $[-132.933, -98.517]$ & $5.0{\times}10^{-5}$ & $1.86{\times}10^{-9}$ & $7.45{\times}10^{-9}$ \\
+    Stage 4 (Dec) & TVM5K OFT Local vs.\ Hard Argmax (px err) & 30 / 30 & $-0.222$ & $[-0.326, -0.120]$ & $5.5{\times}10^{-4}$ & $2.83{\times}10^{-4}$ & $5.67{\times}10^{-4}$ \\
+    Stage 4 (Dec) & TVM5K OFT Local vs.\ SimCC-only (px err) & 30 / 30 & $+1.256$ & $[0.029, 2.528]$ & $0.077$ & $0.096$ & $0.096$ \\
+    \midrule
+    Stage 5 (Vid) & CalMS21 Voronoi vs.\ Motion-Only (LOVO HGB) & 5 / 5 & $+0.202$ & -- & $0.063$ & $0.063$ & -- \\
+    Stage 5 (Vid) & CalMS21 Voronoi vs.\ MARS Ref (LOVO HGB) & 5 / 5 & $-0.063$ & -- & $0.063$ & $0.063$ & -- \\
+    Stage 5 (Vid) & Sturman7 Cascade vs.\ R18 INT8 (LOVO HGB) & 7 / 7 & $+0.126$ & -- & $0.031$ & $0.031$ & -- \\
+    Stage 5 (Vid) & Sturman7 Cascade vs.\ DLC R50 (LOVO HGB) & 7 / 7 & $-0.005$ & -- & $0.828$ & $0.813$ & -- \\
+    Stage 5 (Vid) & Sturman7 Cascade vs.\ DLC R50 (LOVO LR) & 7 / 7 & $+0.042$ & -- & $0.016$ & $0.016$ & -- \\
+    Stage 5 (Vid) & Sturman7 Cascade vs.\ DLC R50 (LOVO RF) & 7 / 7 & $+0.022$ & -- & $0.344$ & $0.438$ & -- \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\paragraph{TopViewMouse-5K V2 MD5 Deduplication, Schema Alignment, and QAT Hyperparameters.} Hashing all 5,114 raw training PNGs and 263 raw test PNGs revealed 32 internal training duplicates and 5 exact train--test duplicates concentrated in \code{Chan Lab BlackMice}. Removing all duplicates prior to lab-level partitioning verified zero shared pixel MD5 hashes between training (3,487 frames), internal validation (184 frames), untouched 10-lab IID test (182 frames), the 50 held-out empty arena frames (\code{MausHaus} 26, \code{BM} 21, \code{3CSI} 2, \code{LDB} 1), and the three held-out TVM5K OOD laboratories (\code{openfield-Pranav} 54 test frames, \code{Golden Lab WhiteMice} 210 frames, plus official 8-video \code{maDLC Tri-Mouse} 112 frames). All seven Caltech MARS / CalMS21 keypoints (\code{nose}, \code{left\_ear}, \code{right\_ear}, \code{neck}, \code{left\_hip}, \code{right\_hip}, \code{tail\_base}) map one-to-one by canonical name into the 27-keypoint panoptic schema (whose 21 core torso/head indices exclude the six tail-segment landmarks \code{tail1}--\code{tail5} and \code{tail\_end}). For MobileNetV3-Small \code{CLE+QAT A8W8}, we apply cross-layer weight equalization (\code{cle\_target\_peak=5.5}) followed by 12 QAT epochs (batch size 8, learning rate $4{\times}10^{-4}$, activation clip bound $6.0$, activation range penalty $0.02$, distillation weight $\lambda_{\text{KD}}=0.50$, 32 training calibration frames, and \code{exclude\_heads\_only\_onnx=True}).
+
+\paragraph{CalMS21 Ethology Features, Class Counts, and Fair Native 30\,Hz Role Alignment.} Cohort~A uses all 5 CalMS21 Task-1 test videos that distribute local full-frame RGB recordings alongside official human-ethologist labels and MARS reference tracks (the remaining 14 Task-1 test clips distribute only pre-extracted pose arrays without RGB video). Across the 5 videos (52,184 frames at native 30\,Hz = 1,737 1-s human-annotated windows), per-video class distributions are \code{mouse075} (67 attack, 74 investigation, 1 mount, 458 other), \code{mouse079} (23 attack, 279 investigation, 0 mount, 280 other), \code{mouse080} (0 attack, 83 investigation, 26 mount, 97 other), \code{mouse083} (0 attack, 38 investigation, 19 mount, 105 other), and \code{mouse084} (0 attack, 13 investigation, 38 mount, 136 other). Initializing resident (darker C57BL/6) vs.\ intruder (brighter BALB/c) roles symmetrically from Frame-0 torso luminance for raw, motion-only, and Voronoi Re-ID pipelines isolates multi-frame identity maintenance at native 30\,Hz (53.6\% motion-only and 56.0\% raw vs.\ 99.8\% Voronoi Re-ID). Brief missed detections are forward-filled prior to computing 22 directed and symmetric dyadic pose channels (inter-centroid, nose-to-nose, minimum-keypoint, directed nose-to-tail-base/centroid distances, body alignment, directed facing angles, speeds, approach velocities, body lengths/ratio, hip widths) summarized over 1-s windows (5 samples at 5\,Hz extracted from native 30\,Hz tracks) by mean, SD, 10th, and 90th percentiles (88 features). Downstream LOVO classifiers use identical deterministic settings across all pose sources: \code{Hist\-Gradient\-Boosting\-Classifier} (\code{max\_depth=5}, \code{max\_iter=150}), standardized \code{Logistic\-Regression} (\code{class\_weight="balanced"}), and \code{Random\-Forest\-Classifier} (150 trees, \code{max\_depth=12}, \code{class\_weight="balanced\_subsample"}).
+
+\paragraph{Cohort B Per-Clip Breakdown and Cohort C Sturman OFT Protocol.} Across the three held-out dense Tri-Mouse clips (\code{videocompressed11short} clip~0: 9 frames / 27 assignments; clip~1: 30 frames / 90 assignments; \code{videocompressed06short} clip~0: 11 frames / 33 assignments), raw LVO FastPose v3 semantic ID accuracy was 63.0\%, 88.9\%, and 63.6\% (78.7\% overall), while both motion linking and Frame-0 CutieEngine Pose ID achieved 100.0\% on every clip (150/150 assignments), with 3/3 mid-clip synthetically injected swaps flagged within $\pm 2$ frames. On Sturman OFT, mouse-crop pixel-$L_1$ scanning against Bohacek's 108 TVM5K \code{OFT} frames flagged 13 overlapping frames solely inside \code{OFT\_38} (\code{CAM01}); removing those 13 frames from single-stage training (\code{oft95}) and holding out \code{OFT\_38} completely ensures zero video or mouse-frame overlap across all 7 evaluated videos (\code{OFT\_12/14/16/39/51/52/54}, 3 cameras \code{CAM02/03/04}). Three-rater human ground truth is formed by 2-of-3 rater majority agreement per frame followed by 1-s (5-frame at 5\,Hz) window majority class, paired with 12 strictly egocentric pose channels (body/head/trunk/tail ratios, ear/body/hip widths, nose-to-center distance, head-trunk cosine, center/nose speeds, heading angular speed) summarized by mean, SD, min, and max (48 features) under the same three classifiers.
+
+\FloatBarrier
+{\bibsize
+\bibliographystyle{unsrtnat}
+\bibliography{references}
+}
+
+\end{document}

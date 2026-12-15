@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
+import tarfile
 
 
 def _load_paper_kit():
@@ -647,6 +649,68 @@ def test_live_repo_papers_longitudinal_and_number_verification() -> None:
     v_ptc_mod = importlib.util.module_from_spec(v_ptc_spec)
     v_ptc_spec.loader.exec_module(v_ptc_mod)
     assert v_ptc_mod.main() == 0
+
+    # 4. FastPose: all 8 gates, 4-round longitudinal quality history,
+    #    strict readability, title parity, JSON/LaTeX verifier, and clean-room arXiv tarball
+    fp_dir = Path("paper/annolid_fastpose")
+    fp_snap = pk.snapshot_manuscript_quality(
+        fp_dir,
+        require_ascii_primary=True,
+        require_proofs=True,
+        strict_tone=True,
+        forbid_today=True,
+    )
+    assert fp_snap["passed"], (
+        f"annolid_fastpose snapshot failed: gates={fp_snap['snapshot']['gates']} "
+        f"regressions={fp_snap['regressions']}"
+    )
+    assert fp_snap["review_progression"]["round_count"] >= 4
+    assert fp_snap["review_progression"]["latest_mean"] >= 9.0
+    assert fp_snap["review_progression"]["regressions"] == []
+    fp_hist = json.loads(
+        (fp_dir / "paper_quality_history.json").read_text(encoding="utf-8")
+    )
+    latest_round = fp_hist["review_rounds"][-1]
+    assert latest_round["p0_open"] == 0
+    assert latest_round["p1_open"] == 0
+    assert latest_round["decision"] == "Strong Recommend to Publish"
+    fp_parity = pk.check_title_parity(fp_dir)
+    assert fp_parity["passed"], (
+        f"annolid_fastpose title parity failed: {fp_parity['mismatches']}"
+    )
+    fp_read = pk.audit_readability(fp_dir / "annolid_fastpose.tex", strict=True)
+    assert fp_read["passed"], (
+        f"annolid_fastpose readability failed: {fp_read['errors']}"
+    )
+    v_fp_spec = importlib.util.spec_from_file_location(
+        "verify_fastpose_paper_numbers",
+        Path("scripts/verify_fastpose_paper_numbers.py").resolve(),
+    )
+    assert v_fp_spec is not None and v_fp_spec.loader is not None
+    v_fp_mod = importlib.util.module_from_spec(v_fp_spec)
+    v_fp_spec.loader.exec_module(v_fp_mod)
+    assert v_fp_mod.main() == 0
+
+    fp_tar = fp_dir / "arxiv_submission_annolid_fastpose.tar.gz"
+    assert fp_tar.is_file()
+    with tarfile.open(fp_tar, "r:gz") as tf:
+        names = set(tf.getnames())
+        assert {"main.tex", "arxiv.sty", "references.bib", "main.bbl"} <= names
+        assert (
+            sum(1 for n in names if n.startswith("figures/") and n.endswith(".pdf"))
+            == 6
+        )
+        assert not any(
+            n.endswith((".aux", ".log", ".out", ".blg", ".png")) for n in names
+        )
+        for member in tf.getmembers():
+            if member.isfile() and member.name.endswith(
+                (".tex", ".sty", ".bib", ".bbl")
+            ):
+                extracted = tf.extractfile(member)
+                assert extracted is not None
+                body = extracted.read().decode("utf-8", errors="ignore")
+                assert "/Users/" not in body, f"Local path leak in {member.name}"
 
 
 def test_sync_arxiv_from_journal_preserves_literal_begin_abstract(
