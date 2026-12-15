@@ -427,11 +427,16 @@ class InstanceBodyPartSegmenter:
                 instance_label=inst_label,
                 polarity_override=self.config.atlas_polarity_override,
                 velocity_xy=vel_work,
+                camera_view=self.config.atlas_camera_view,
             )
             self._last_registration_by_instance[inst_label] = res
             return list(res.part_names), res.work_part_probs
 
         if active_mode == "atlas_hybrid":
+            from annolid.segmentation.body_part_benchmark_metrics import (
+                fuse_body_part_posteriors_bayesian,
+            )
+
             pred = self.morph_predictor
             syn_res = self.atlas_registrar.register_crop(
                 crop,
@@ -447,18 +452,37 @@ class InstanceBodyPartSegmenter:
                     instance_label=inst_label,
                     polarity_override=self.config.atlas_polarity_override,
                     velocity_xy=vel_work,
+                    camera_view=self.config.atlas_camera_view,
                 )
-                fused = (
-                    0.55 * nn_res.work_part_probs + 0.45 * syn_res.work_part_probs
-                ).astype(np.float32)
-                fused[:, ~crop.work_mask] = 0.0
-                denom = np.sum(fused, axis=0, keepdims=True)
-                fused = np.where(
-                    denom > 1e-6,
-                    fused / np.maximum(denom, 1e-6),
+                fused, unc = fuse_body_part_posteriors_bayesian(
+                    nn_res.work_part_probs,
                     syn_res.work_part_probs,
-                ).astype(np.float32)
+                    crop.work_mask,
+                    pool_mode="moe",
+                )
                 syn_res.work_part_probs = fused
+                if (
+                    nn_res.square_part_probs.shape == syn_res.square_part_probs.shape
+                    and nn_res.square_fixed_mask.shape
+                    == syn_res.square_fixed_mask.shape
+                ):
+                    sq_fused, _ = fuse_body_part_posteriors_bayesian(
+                        nn_res.square_part_probs,
+                        syn_res.square_part_probs,
+                        syn_res.square_fixed_mask,
+                        pool_mode="moe",
+                    )
+                    syn_res.square_part_probs = sq_fused
+                syn_res.metrics.folded_pixel_ratio = round(
+                    max(
+                        float(syn_res.metrics.folded_pixel_ratio),
+                        float(nn_res.metrics.folded_pixel_ratio),
+                    ),
+                    4,
+                )
+                syn_res.metrics.confidence = round(
+                    float(np.clip(1.0 - unc, 0.0, 1.0)), 4
+                )
             self._last_registration_by_instance[inst_label] = syn_res
             return list(syn_res.part_names), syn_res.work_part_probs
 
@@ -1683,6 +1707,14 @@ class InstanceBodyPartVideoProcessor:
                     runtime.get("atlas_polarity_override", "auto")
                 ),
                 atlas_work_size=int(runtime.get("atlas_work_size", 96)),
+                atlas_syn_iterations=tuple(
+                    int(v) for v in runtime.get("atlas_syn_iterations", (18, 12))
+                ),
+                atlas_syn_grad_sigma=float(runtime.get("atlas_syn_grad_sigma", 2.6)),
+                morph_net_preset=str(runtime.get("morph_net_preset", "micro")),
+                auto_bootstrap_morph_net=_runtime_bool(
+                    runtime.get("auto_bootstrap_morph_net", True)
+                ),
                 morph_net_checkpoint=(
                     str(runtime["morph_net_checkpoint"]).strip()
                     if runtime.get("morph_net_checkpoint")

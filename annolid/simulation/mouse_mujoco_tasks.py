@@ -178,6 +178,7 @@ class MouseBehaviorTaskConfig:
     mesh_dir: str | None = None
     partner_mesh_dir: str | None = None
     baited_arm: str = "left"  # used for t_maze ("left" | "right")
+    randomize_episode: bool = False  # randomize start pose/waypoints/arm from seed
 
 
 @dataclass
@@ -221,25 +222,36 @@ def build_task_scene_spec(
             f'size="{center_half:.4f} {center_half:.4f} 0.0003" '
             f'rgba="0.52 0.68 0.78 0.22" contype="0" conaffinity="0"/>'
         )
+        if cfg.randomize_episode:
+            sx = float(rng.uniform(-0.12, 0.12))
+            sy = float(rng.uniform(-0.12, 0.12))
+            syaw = float(rng.uniform(-math.pi, math.pi))
+        else:
+            sx, sy, syaw = -0.085, -0.105, 0.18
         agents = [
             MouseAgentSpec(
                 name="mouse",
                 strain=strain,
-                start_pos=(-0.085, -0.105, 0.0242),
-                start_yaw=0.18,
+                start_pos=(sx, sy, 0.0242),
+                start_yaw=syaw,
                 mesh_dir=cfg.mesh_dir,
             )
         ]
         xml = build_mouse_mjcf(
             agents, world_body_xml=world_xml, floor_size=(0.34, 0.34)
         )
-        ctx = {"half": half, "center_half": center_half}
+        ctx = {
+            "half": half,
+            "center_half": center_half,
+            "randomize_episode": bool(cfg.randomize_episode),
+        }
         return agents, xml, ctx
 
     if task == "novel_object":
         half = 0.22
-        fam_xy = (-0.090, 0.075)
-        nov_xy = (0.090, 0.075)
+        swap_objs = bool(cfg.randomize_episode and rng.random() < 0.5)
+        fam_xy = (0.090, 0.075) if swap_objs else (-0.090, 0.075)
+        nov_xy = (-0.090, 0.075) if swap_objs else (0.090, 0.075)
         world_xml = (
             _wall_box_xml(half=half, height=0.10)
             + f"""
@@ -255,12 +267,18 @@ def build_task_scene_spec(
       <site name="site_novel" pos="0 0 0.018" size="0.003" rgba="0.9 0.3 0.2 0.0"/>
     </body>"""
         )
+        if cfg.randomize_episode:
+            sx = float(rng.uniform(-0.11, 0.11))
+            sy = float(rng.uniform(-0.13, -0.04))
+            syaw = float(rng.uniform(-math.pi, math.pi))
+        else:
+            sx, sy, syaw = 0.0, -0.090, math.pi * 0.5
         agents = [
             MouseAgentSpec(
                 name="mouse",
                 strain=strain,
-                start_pos=(0.0, -0.090, 0.0242),
-                start_yaw=math.pi * 0.5,
+                start_pos=(sx, sy, 0.0242),
+                start_yaw=syaw,
                 mesh_dir=cfg.mesh_dir,
             )
         ]
@@ -272,24 +290,37 @@ def build_task_scene_spec(
             "familiar_xy": fam_xy,
             "novel_xy": nov_xy,
             "investigate_radius": 0.072,
+            "randomize_episode": bool(cfg.randomize_episode),
         }
         return agents, xml, ctx
 
     if task == "foraging":
         half = 0.22
-        pellets = [
-            (0.085, -0.075),
-            (0.095, 0.095),
-            (-0.095, 0.080),
-        ]
-        # Deterministic slight jitter per seed
-        jittered = [
-            (
-                round(px + float(rng.uniform(-0.015, 0.015)), 4),
-                round(py + float(rng.uniform(-0.015, 0.015)), 4),
-            )
-            for px, py in pellets
-        ]
+        if cfg.randomize_episode:
+            jittered = [
+                (
+                    round(float(rng.uniform(-0.13, 0.13)), 4),
+                    round(float(rng.uniform(-0.13, 0.13)), 4),
+                )
+                for _ in range(3)
+            ]
+            sx = float(rng.uniform(-0.12, 0.12))
+            sy = float(rng.uniform(-0.12, 0.12))
+            syaw = float(rng.uniform(-math.pi, math.pi))
+        else:
+            pellets = [
+                (0.085, -0.075),
+                (0.095, 0.095),
+                (-0.095, 0.080),
+            ]
+            jittered = [
+                (
+                    round(px + float(rng.uniform(-0.015, 0.015)), 4),
+                    round(py + float(rng.uniform(-0.015, 0.015)), 4),
+                )
+                for px, py in pellets
+            ]
+            sx, sy, syaw = -0.090, -0.095, 0.15
         pellet_xml_parts = []
         for idx, (px, py) in enumerate(jittered):
             pellet_xml_parts.append(
@@ -305,8 +336,8 @@ def build_task_scene_spec(
             MouseAgentSpec(
                 name="mouse",
                 strain=strain,
-                start_pos=(-0.090, -0.095, 0.0242),
-                start_yaw=0.15,
+                start_pos=(sx, sy, 0.0242),
+                start_yaw=syaw,
                 mesh_dir=cfg.mesh_dir,
             )
         ]
@@ -317,6 +348,7 @@ def build_task_scene_spec(
             "half": half,
             "pellets": jittered,
             "collect_radius": 0.052,
+            "randomize_episode": bool(cfg.randomize_episode),
         }
         return agents, xml, ctx
 
@@ -348,12 +380,18 @@ def build_task_scene_spec(
     <geom name="epm_lip_sw" type="box" pos="{-arm_w:.4f} {-(arm_w + arm_len * 0.5):.4f} {elev + 0.002:.4f}" size="0.002 {arm_len * 0.5:.4f} 0.002" rgba="0.72 0.78 0.84 0.5"/>
     <geom name="epm_lip_se" type="box" pos="{arm_w:.4f} {-(arm_w + arm_len * 0.5):.4f} {elev + 0.002:.4f}" size="0.002 {arm_len * 0.5:.4f} 0.002" rgba="0.72 0.78 0.84 0.5"/>"""
         extra_cams = f"""    <camera name="cam_epm_iso" pos="0.34 -0.34 {elev + 0.28:.4f}" xyaxes="0.71 0.71 0 -0.36 0.36 0.86" fovy="46"/>"""
+        if cfg.randomize_episode:
+            side = 1.0 if rng.random() < 0.5 else -1.0
+            sx = side * float(rng.uniform(0.085, 0.135))
+            syaw = (math.pi if side > 0 else 0.0) + float(rng.uniform(-0.25, 0.25))
+        else:
+            sx, syaw = -0.11, 0.0
         agents = [
             MouseAgentSpec(
                 name="mouse",
                 strain=strain,
-                start_pos=(-0.11, 0.0, elev + 0.0242),
-                start_yaw=0.0,
+                start_pos=(sx, 0.0, elev + 0.0242),
+                start_yaw=syaw,
                 mesh_dir=cfg.mesh_dir,
             )
         ]
@@ -364,7 +402,13 @@ def build_task_scene_spec(
             floor_size=(0.60, 0.60),
             floor_z=0.0,
         )
-        ctx = {"elev": elev, "arm_len": arm_len, "arm_w": arm_w}
+        ctx = {
+            "elev": elev,
+            "arm_len": arm_len,
+            "arm_w": arm_w,
+            "randomize_episode": bool(cfg.randomize_episode),
+            "seed": int(cfg.seed),
+        }
         return agents, xml, ctx
 
     if task == "t_maze":
@@ -373,9 +417,18 @@ def build_task_scene_spec(
         goal_len = 0.19
         wall_h = 0.095
         wt = 0.006
-        baited = (
-            "right" if str(cfg.baited_arm).strip().lower().startswith("r") else "left"
-        )
+        if cfg.randomize_episode:
+            baited = "right" if rng.random() < 0.5 else "left"
+            sy = float(rng.uniform(-0.215, -0.135))
+            syaw = math.pi * 0.5 + float(rng.uniform(-0.32, 0.32))
+        else:
+            baited = (
+                "right"
+                if str(cfg.baited_arm).strip().lower().startswith("r")
+                else "left"
+            )
+            sy = -0.175
+            syaw = math.pi * 0.5
         reward_x = goal_len - 0.040 if baited == "right" else -(goal_len - 0.040)
         reward_y = 0.0
         world_xml = f"""
@@ -397,8 +450,8 @@ def build_task_scene_spec(
             MouseAgentSpec(
                 name="mouse",
                 strain=strain,
-                start_pos=(0.0, -0.175, 0.0242),
-                start_yaw=math.pi * 0.5,
+                start_pos=(0.0, sy, 0.0242),
+                start_yaw=syaw,
                 mesh_dir=cfg.mesh_dir,
             )
         ]
@@ -410,30 +463,46 @@ def build_task_scene_spec(
             "reward_xy": (reward_x, reward_y),
             "arm_w": arm_w,
             "goal_len": goal_len,
+            "randomize_episode": bool(cfg.randomize_episode),
+            "seed": int(cfg.seed),
         }
         return agents, xml, ctx
 
     # social_dyad: two distinct physically simulated mice!
     half = 0.21
     world_xml = _wall_box_xml(half=half, height=0.10)
+    if cfg.randomize_episode:
+        ang0 = float(rng.uniform(-math.pi, math.pi))
+        rad0 = float(rng.uniform(0.090, 0.125))
+        r_pos = (rad0 * math.cos(ang0), rad0 * math.sin(ang0), 0.0242)
+        i_pos = (-rad0 * math.cos(ang0), -rad0 * math.sin(ang0), 0.0242)
+        r_yaw = float(rng.uniform(-math.pi, math.pi))
+        i_yaw = float(rng.uniform(-math.pi, math.pi))
+    else:
+        r_pos, r_yaw = (-0.105, -0.030, 0.0242), 0.18
+        i_pos, i_yaw = (0.105, 0.030, 0.0242), math.pi + 0.18
     agents = [
         MouseAgentSpec(
             name="resident",
             strain=strain,
-            start_pos=(-0.105, -0.030, 0.0242),
-            start_yaw=0.18,
+            start_pos=r_pos,
+            start_yaw=r_yaw,
             mesh_dir=cfg.mesh_dir,
         ),
         MouseAgentSpec(
             name="intruder",
             strain=partner_strain,
-            start_pos=(0.105, 0.030, 0.0242),
-            start_yaw=math.pi + 0.18,
+            start_pos=i_pos,
+            start_yaw=i_yaw,
             mesh_dir=cfg.partner_mesh_dir,
         ),
     ]
     xml = build_mouse_mjcf(agents, world_body_xml=world_xml, floor_size=(0.32, 0.32))
-    ctx = {"half": half}
+    ctx = {
+        "half": half,
+        "randomize_episode": bool(cfg.randomize_episode),
+        "seed": int(cfg.seed),
+    }
     return agents, xml, ctx
 
 
@@ -461,6 +530,30 @@ class _OpenFieldPolicy:
             (-0.02, -0.01, "center_sniff"),
         ]
         self.wp_idx = 0
+        if bool(ctx.get("randomize_episode", False)):
+            perm = self.rng.permutation(len(self.waypoints))
+            self.waypoints = [
+                (
+                    float(
+                        np.clip(
+                            self.waypoints[int(k)][0]
+                            + float(self.rng.uniform(-0.028, 0.028)),
+                            -m,
+                            m,
+                        )
+                    ),
+                    float(
+                        np.clip(
+                            self.waypoints[int(k)][1]
+                            + float(self.rng.uniform(-0.028, 0.028)),
+                            -m,
+                            m,
+                        )
+                    ),
+                    self.waypoints[int(k)][2],
+                )
+                for k in perm
+            ]
         self.state = "travel"
         self.state_timer = 0.0
 
@@ -536,6 +629,20 @@ class _NovelObjectPolicy:
             ((0.02, -0.09), "explore", 0.0),
         ]
         self.idx = 0
+        if bool(ctx.get("randomize_episode", False)):
+            rng_n = np.random.default_rng(int(seed) + 211)
+            self.idx = int(rng_n.integers(0, len(self.schedule)))
+            self.schedule = [
+                (
+                    (
+                        float(wxy[0] + rng_n.uniform(-0.025, 0.025)),
+                        float(wxy[1] + rng_n.uniform(-0.025, 0.025)),
+                    ),
+                    act,
+                    float(dur * rng_n.uniform(0.65, 1.35)) if dur > 0 else 0.0,
+                )
+                for wxy, act, dur in self.schedule
+            ]
         self.dwell = 0.0
         self.dwelling = False
 
@@ -673,6 +780,11 @@ class _ElevatedPlusMazePolicy:
             (-0.125, 0.0, "closed_pause", 1.00),
         ]
         self.idx = 0
+        if bool(ctx.get("randomize_episode", False)):
+            rng_e = np.random.default_rng(int(ctx.get("seed", 0)) + 307)
+            if rng_e.random() < 0.5:
+                self.waypoints = list(reversed(self.waypoints))
+            self.idx = int(rng_e.integers(0, len(self.waypoints)))
         self.dwell = 0.0
         self.dwelling = False
         self.head_dip_bouts = 0
@@ -737,7 +849,13 @@ class _TMazePolicy:
         self.baited_arm = str(ctx["baited_arm"])
         self.reward_xy = np.asarray(ctx["reward_xy"], dtype=np.float64)
         self.phase = "stem"  # stem -> vte -> turn_arm -> goal_arm -> reward
-        self.vte_timer = 1.65
+        self.vte_timer = (
+            float(
+                np.random.default_rng(int(ctx.get("seed", 0)) + 409).uniform(0.75, 2.15)
+            )
+            if bool(ctx.get("randomize_episode", False))
+            else 1.65
+        )
         self.vte_elapsed = 0.0
         self.choice_time: Optional[float] = None
         self.reward_collected = False
@@ -816,6 +934,30 @@ class _SocialDyadPolicy:
             (0.09, -0.09),
         ]
         self.intr_idx = 0
+        if bool(ctx.get("randomize_episode", False)):
+            rng_s = np.random.default_rng(int(ctx.get("seed", 0)) + 503)
+            perm_s = rng_s.permutation(len(self.intruder_waypoints))
+            self.intruder_waypoints = [
+                (
+                    float(
+                        np.clip(
+                            self.intruder_waypoints[int(k)][0]
+                            + rng_s.uniform(-0.03, 0.03),
+                            -0.14,
+                            0.14,
+                        )
+                    ),
+                    float(
+                        np.clip(
+                            self.intruder_waypoints[int(k)][1]
+                            + rng_s.uniform(-0.03, 0.03),
+                            -0.14,
+                            0.14,
+                        )
+                    ),
+                )
+                for k in perm_s
+            ]
 
     def step(
         self,

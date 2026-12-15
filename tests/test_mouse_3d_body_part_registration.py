@@ -1573,3 +1573,342 @@ def test_morphnet_predictor_reset_temporal_state_clears_winning_candidate_idx() 
 
     assert pred._last_heading_by_instance == {}
     assert pred._last_winning_candidate_idx == 0
+
+
+def test_ants_syn_discrete_diffeomorphic_barrier_eliminates_folding() -> None:
+    """Discrete barrier projection guarantees strictly positive det(I + grad u) > 0."""
+    from annolid.segmentation.ants_registration import (
+        _enforce_discrete_diffeomorphic_barrier,
+    )
+
+    S = 64
+    yy, xx = np.mgrid[0:S, 0:S].astype(np.float32)
+    # Construct a deliberately folded displacement field (sharp opposing spike)
+    u_folded = np.zeros((2, S, S), dtype=np.float32)
+    u_folded[0] = 6.0 * np.exp(-((xx - 32.0) ** 2 + (yy - 32.0) ** 2) / 10.0)
+    u_folded[1] = -5.5 * np.exp(-((xx - 34.0) ** 2 + (yy - 30.0) ** 2) / 10.0)
+    assert float(np.min(compute_jacobian_determinant(u_folded))) <= 0.0
+
+    u_clean, projected = _enforce_discrete_diffeomorphic_barrier(u_folded, min_det=0.05)
+    assert projected is True
+    jac_clean = compute_jacobian_determinant(u_clean)
+    assert float(np.min(jac_clean)) > 0.05
+    assert float(np.mean(jac_clean <= 0.0)) == 0.0
+
+    # End-to-end registrar on a ragged synthetic silhouette must produce 0.000% folding
+    rgb, rendered = _make_synthetic_mouse_frame(
+        Mouse3DPose(yaw_deg=35.0, spine_bend=0.65, tail_length_ratio=0.0),
+        image_size=(160, 160),
+    )
+    rng = np.random.default_rng(7)
+    ragged = rendered.binary_mask.copy()
+    # Carve jagged boundary notches mimicking noisy SAM 2.1 masks
+    edge = ragged & (cv2.erode(ragged.astype(np.uint8), np.ones((5, 5), np.uint8)) == 0)
+    ragged[edge & (rng.random(ragged.shape) < 0.35)] = False
+    reg = ANTsMouseAtlasRegistrar(
+        ANTsRegistrationConfig(
+            work_size=64, pyramid_sizes=(32, 64), syn_iterations=(10, 8)
+        )
+    )
+    res_pair = reg.register_instance(rgb, ragged, crop_size=128)
+    assert res_pair is not None
+    _crop, reg_res = res_pair
+    assert reg_res.metrics.folded_pixel_ratio == 0.0
+    assert reg_res.metrics.min_jacobian > 0.0
+
+
+def test_morph_net_displacement_rotation_jacobian_invariance() -> None:
+    """Inverse-rotating a displacement field preserves det(I + grad u) across angles."""
+    import math
+    from annolid.segmentation.mouse_part_network import _rotate_square_array
+
+    S = 64
+    yy, xx = np.mgrid[0:S, 0:S].astype(np.float32)
+    cx = cy = 0.5 * (S - 1)
+    dx_rot = 0.25 * (xx - cx) + 0.10 * (yy - cy)
+    dy_rot = -0.05 * (xx - cx) + 0.20 * (yy - cy)
+    expected_det = 1.5050
+
+    for rot_deg in (30.0, 45.0, 90.0, -60.0):
+        rad = math.radians(-rot_deg)
+        cr, sr = math.cos(rad), math.sin(rad)
+        dx_r = _rotate_square_array(cr * dx_rot + sr * dy_rot, -rot_deg)
+        dy_r = _rotate_square_array(-sr * dx_rot + cr * dy_rot, -rot_deg)
+        det_j = compute_jacobian_determinant(np.stack([dx_r, dy_r], axis=0))
+        assert abs(float(np.mean(det_j[20:44, 20:44])) - expected_det) < 0.01
+
+
+def test_morph_net_dual_scale_trunk_zoom_and_v4_augmentations() -> None:
+    """Dual-scale trunk zoom isolates long tails and preserves 0 px leakage + polarity aug."""
+    from annolid.segmentation.mouse_part_network import _extract_trunk_zoom_mask
+    from annolid.segmentation.mouse_part_network_training import (
+        _augment_photometric_domain,
+        _maybe_strip_tail_for_trunk_zoom,
+    )
+
+    rgb, rendered = _make_synthetic_mouse_frame(
+        Mouse3DPose(yaw_deg=15.0, tail_length_ratio=1.15, tail_curl=0.15),
+        image_size=(200, 200),
+    )
+    split = _extract_trunk_zoom_mask(rendered.binary_mask)
+    assert split is not None
+    trunk_m, tail_m = split
+    assert np.array_equal(trunk_m | tail_m, rendered.binary_mask)
+    assert not np.any(trunk_m & tail_m)
+
+    cfg = MousePartMorphNetConfig.from_preset("micro", camera_view="auto")
+    model = build_mouse_part_morph_net(cfg)
+    pred = MousePartMorphNetPredictor(model, device="cpu", dual_scale_trunk_zoom=True)
+    out = pred.predict_instance(rgb, rendered.binary_mask, crop_size=160)
+    assert out is not None
+    crop_obj, res = out
+    assert res.work_part_probs.shape[0] == len(cfg.part_names)
+    # Zero containment leakage outside work_mask
+    assert float(res.work_part_probs[:, ~crop_obj.work_mask].max()) == 0.0
+    # Complete foreground support inside work_mask
+    fg_sum = res.work_part_probs.sum(axis=0)[crop_obj.work_mask]
+    assert float(np.min(fg_sum)) > 0.99
+
+    # Polarity inversion & tailless crop helper
+    rng = np.random.default_rng(11)
+    inv_rgb = _augment_photometric_domain(
+        rgb, rng, polarity_invert_prob=1.0, bg_washout_prob=0.0
+    )
+    assert inv_rgb is not None and inv_rgb.shape == rgb.shape
+    m_notail, p_notail = _maybe_strip_tail_for_trunk_zoom(
+        rendered.binary_mask,
+        rendered.part_map,
+        cfg.part_names,
+        rng,
+        prob=1.0,
+    )
+    tail_id = list(cfg.part_names).index("tail") + 1
+    assert not np.any(p_notail == tail_id)
+    assert int(m_notail.sum()) < int(rendered.binary_mask.sum())
+
+
+def test_production_atlas_hybrid_uses_bayesian_moe_and_orientation_uncertainty(
+    tmp_path: Path,
+) -> None:
+    """Production atlas_hybrid forwards camera_view and uses Bayesian MoE with valid confidence."""
+    from annolid.segmentation.body_part_benchmark_metrics import (
+        compute_orientation_aware_uncertainty,
+    )
+
+    cfg = MousePartMorphNetConfig.from_preset("micro", camera_view="auto")
+    model = build_mouse_part_morph_net(cfg)
+    ckpt = tmp_path / "micro_test.pt"
+    save_morph_net_checkpoint(model, ckpt)
+
+    rgb, rendered = _make_synthetic_mouse_frame(
+        Mouse3DPose(
+            yaw_deg=0.0, elevation_deg=45.0, body_pitch_deg=55.0, tail_length_ratio=0.0
+        ),
+        image_size=(160, 160),
+    )
+    seg = InstanceBodyPartSegmenter(
+        BodyPartSegmentationConfig(
+            mode="atlas_hybrid",
+            atlas_camera_view="oblique",
+            atlas_work_size=64,
+            atlas_syn_iterations=(6, 4),
+            morph_net_checkpoint=str(ckpt),
+            device="cpu",
+        )
+    )
+    preds = seg.segment_frame(
+        rgb,
+        {"mouse": rendered.binary_mask},
+    )
+    assert preds
+    last_reg = seg._last_registration_by_instance["mouse"]
+    assert 0.0 <= last_reg.metrics.confidence <= 1.0
+    assert last_reg.metrics.folded_pixel_ratio == 0.0
+
+    # Orientation-aware Active-QC uncertainty flags ambiguous polarity & poor warp fit
+    p_sharp = np.zeros((5, 16, 16), dtype=np.float32)
+    p_sharp[0] = 0.92
+    p_sharp[1:] = 0.02
+    m_sq = np.ones((16, 16), dtype=bool)
+    u_confident = compute_orientation_aware_uncertainty(
+        p_sharp, m_sq, polarity_margin=0.60, sil_dice=0.92
+    )
+    u_ambiguous = compute_orientation_aware_uncertainty(
+        p_sharp, m_sq, polarity_margin=0.01, sil_dice=0.55
+    )
+    assert u_ambiguous > u_confident + 0.15
+
+
+def test_mujoco_skinned_mouse_and_rat_v2_cpu_renderers() -> None:
+    """Bundled MuJoCo+Blender mouse and Rat v2 digital twins render cleanly on pure CPU."""
+    from annolid.simulation.mouse_mujoco_atlas import (
+        MuJoCoSkinnedMouseRenderer,
+        RatV2SkinnedRenderer,
+    )
+
+    # Rat species atlas proportion swap
+    rat_atlas = Mouse3DAtlas(species="rat")
+    assert rat_atlas.species == "rat"
+    assert rat_atlas.BASE_TAIL_LENGTH > Mouse3DAtlas(species="mouse").BASE_TAIL_LENGTH
+
+    # Long-Evans Rat v2 GLB CPU renderer (zero MuJoCo required)
+    rat_ren = RatV2SkinnedRenderer()
+    rat_crops = rat_ren.generate_rat_eval_dataset(
+        num_samples=2, image_size=(128, 128), seed=42
+    )
+    assert len(rat_crops) == 2
+    for c in rat_crops:
+        assert c.rgb.shape == (128, 128, 3)
+        assert int(c.binary_mask.sum()) > 100
+        assert set(np.unique(c.semantic_part_map).tolist()) >= {0, 1, 4}
+
+    # MuJoCo + Blender Mouse CPU renderer (optional mujoco extra)
+    pytest.importorskip("mujoco")
+    mouse_ren = MuJoCoSkinnedMouseRenderer()
+    mouse_crops = mouse_ren.generate_mujoco_physics_dataset(
+        tasks=("open_field",),
+        strains=("agouti",),
+        camera_views=("top",),
+        frames_per_combo=1,
+        image_size=(128, 128),
+        seed=42,
+    )
+    assert len(mouse_crops) >= 1
+    mc0 = mouse_crops[0]
+    assert mc0.rgb.shape == (128, 128, 3)
+    assert int(mc0.binary_mask.sum()) > 100
+    assert len(mc0.keypoints_2d) == 14
+    assert set(np.unique(mc0.semantic_part_map).tolist()) >= {0, 1, 2, 3, 4}
+
+
+def test_round1_simplex_fallback_rat_lbs_direct_no_svf_and_episode_diversity() -> None:
+    """Regression coverage for Proposition 1 fallback, 41-bone Rat LBS, direct_no_svf, and MuJoCo episodes."""
+    from annolid.segmentation.ants_registration import _fill_uncovered_work_probs
+    from annolid.segmentation.body_part_benchmark_metrics import (
+        compute_fixed_threshold_failure_auroc,
+        compute_risk_coverage_aurc,
+    )
+    from annolid.segmentation.mouse_part_network import (
+        MousePartMorphNetConfig,
+        MousePartMorphNetPredictor,
+        build_mouse_part_morph_net,
+    )
+    from annolid.simulation.mouse_mujoco_atlas import (
+        MuJoCoSkinnedMouseRenderer,
+        RatV2SkinnedRenderer,
+    )
+
+    # 1. Zero-overlap pullback uniform-simplex fallback (Proposition 1)
+    m = np.zeros((12, 12), dtype=bool)
+    m[3:9, 3:9] = True
+    empty_probs = np.zeros((5, 12, 12), dtype=np.float32)
+    filled = _fill_uncovered_work_probs(empty_probs, m)
+    assert np.allclose(filled[:, m].sum(axis=0), 1.0, atol=1e-5)
+    assert np.allclose(filled[:, m], 0.2, atol=1e-5)
+    assert np.all(filled[:, ~m] == 0.0)
+
+    # 2. Fixed-threshold failure AUROC & AURC
+    u_vals = [0.9, 0.8, 0.2, 0.1]
+    s_vals = [0.2, 0.4, 0.8, 0.9]
+    assert (
+        compute_fixed_threshold_failure_auroc(u_vals, s_vals, failure_threshold=0.50)
+        == 1.0
+    )
+    aurc = compute_risk_coverage_aurc(u_vals, s_vals)
+    assert aurc is not None and 0.0 < aurc < 0.5
+
+    # 3. True 41-bone Rat v2 LBS bind-pose exactness, limb articulation, and UV textures
+    rat_ren = RatV2SkinnedRenderer()
+    assert rat_ren.num_joints == 41
+    assert set(rat_ren.coat_textures.keys()) == {"black_hooded", "cinnamon", "gray"}
+    v_bind_lbs = rat_ren._articulate_rat_verts()
+    assert float(np.max(np.abs(v_bind_lbs - rat_ren.verts_bind))) < 1e-5
+    v_trot = rat_ren._articulate_rat_verts(
+        gait_phase=1.2, spine_bend=0.4, head_yaw=0.25
+    )
+    limb_mask = np.isin(rat_ren.vert_fine_id, [7, 8, 9, 10])
+    assert (
+        float(
+            np.max(
+                np.linalg.norm(
+                    v_trot[limb_mask] - rat_ren.verts_bind[limb_mask], axis=1
+                )
+            )
+        )
+        > 0.005
+    )
+
+    # 4. Genuinely warp-free direct_no_svf + batched COV parity vs sequential COV
+    pytest.importorskip("torch")
+    cfg_ns = MousePartMorphNetConfig(head_mode="direct_no_svf", use_polarity_head=True)
+    net_ns = build_mouse_part_morph_net(cfg_ns)
+    pred_batch = MousePartMorphNetPredictor(
+        net_ns, device="cpu", compute_diagnostics=False, batch_orientations=True
+    )
+    pred_seq = MousePartMorphNetPredictor(
+        net_ns, device="cpu", compute_diagnostics=True, batch_orientations=False
+    )
+    atlas = Mouse3DAtlas()
+    rr = atlas.render(
+        Mouse3DPose(yaw_deg=35.0, elevation_deg=90.0),
+        image_size=(128, 128),
+        granularity="semantic",
+    )
+    rgb = np.full((128, 128, 3), 120, dtype=np.uint8)
+    rgb[rr.binary_mask] = (45, 48, 52)
+    out_b = pred_batch.predict_instance(rgb, rr.binary_mask)
+    out_s = pred_seq.predict_instance(rgb, rr.binary_mask)
+    assert out_b is not None and out_s is not None
+    assert np.allclose(out_b[1].work_part_probs, out_s[1].work_part_probs, atol=1e-4)
+    assert np.all(out_b[1].displacement_xy == 0.0)
+    assert out_b[1].square_atlas_rigid is None
+
+    # 5. MuJoCo multi-episode randomization produces distinct trajectories
+    pytest.importorskip("mujoco")
+    mren = MuJoCoSkinnedMouseRenderer()
+    ep_crops = mren.generate_mujoco_physics_dataset(
+        tasks=("open_field",),
+        strains=("agouti",),
+        camera_views=("top",),
+        frames_per_combo=2,
+        episodes_per_assay=2,
+        randomize_episodes=True,
+        morph_jitter=0.08,
+        image_size=(96, 96),
+        seed=123,
+    )
+    assert len(ep_crops) == 2
+    assert ep_crops[0].metadata["episode_id"] != ep_crops[1].metadata["episode_id"]
+    p0 = np.array(ep_crops[0].keypoints_3d["nose"])
+    p1 = np.array(ep_crops[1].keypoints_3d["nose"])
+    assert float(np.linalg.norm(p0 - p1)) > 0.02
+
+
+def test_mujoco_model_cache_prevents_aliasing_and_exports_orientation_qc() -> None:
+    """Verify bounded identity cache prevents id(model) aliasing and Active-QC export."""
+    import annolid.segmentation.body_part_benchmark_metrics as bbm
+    from annolid.simulation.mouse_mujoco_atlas import MuJoCoSkinnedMouseRenderer
+
+    assert "compute_orientation_aware_uncertainty" in bbm.__all__
+
+    class _DummyModel:
+        def __init__(self, nbody: int) -> None:
+            self.nbody = nbody
+            self.nsite = 14
+            self.ngeom = 20
+            self.nq = 26
+
+    ren = MuJoCoSkinnedMouseRenderer()
+    entries = []
+    for i in range(12):
+        dm = _DummyModel(10 + i)
+        e = ren._get_model_cache_entry(dm)
+        e["body_ids"]["m0"] = {"root": i}
+        entries.append((dm, e))
+    # Bounded LRU cache keeps <= 8 strong refs, preventing memory leaks and id recycling
+    assert len(ren._model_cache) <= 8
+    # Same live object still hits cleanly
+    assert ren._get_model_cache_entry(entries[-1][0])["body_ids"]["m0"]["root"] == 11
+    # Distinct object with identical shape attributes never aliases an existing entry
+    clone = _DummyModel(entries[-1][0].nbody)
+    assert ren._get_model_cache_entry(clone)["body_ids"] == {}

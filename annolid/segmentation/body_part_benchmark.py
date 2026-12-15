@@ -256,6 +256,7 @@ def train_supervised_roi_unet_baseline(
     device: Optional[str] = None,
     seed: int = 42,
     use_domain_aug: bool = False,
+    select_best_on_val: bool = True,
 ) -> SupervisedROIUNetPredictor:
     """Train a standard supervised ROI U-Net body-part segmentation model from scratch."""
     import torch
@@ -431,7 +432,7 @@ def train_supervised_roi_unet_baseline(
                     k: v.detach().cpu().clone() for k, v in model.state_dict().items()
                 }
 
-    if best_sd is not None:
+    if best_sd is not None and bool(select_best_on_val):
         model.load_state_dict(best_sd, strict=True)
     model.eval()
     return SupervisedROIUNetPredictor(
@@ -665,7 +666,11 @@ def make_hybrid_predictor(
         pred_full[cy0:cy1, cx0:cx1] = np.where(
             crop.crop_mask, np.argmax(probs, axis=0) + 1, 0
         ).astype(np.uint8)
-        return pred_full, float(syn_res.metrics.folded_pixel_ratio), unc
+        comb_fold = max(
+            float(syn_res.metrics.folded_pixel_ratio),
+            float(nn_res.metrics.folded_pixel_ratio),
+        )
+        return pred_full, comb_fold, unc
 
     return _predict, _reset
 

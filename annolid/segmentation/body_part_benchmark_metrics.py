@@ -320,7 +320,7 @@ def compute_pairwise_significance(
         vals_ref = [float(getattr(ref_map[k], metric)) for k in common]
         vals_cur = [float(getattr(cur_map[k], metric)) for k in common]
         diffs = np.asarray(vals_ref) - np.asarray(vals_cur)
-        mean_diff, ci_lo, ci_hi = bootstrap_ci(diffs, n_boot=1500, seed=2026)
+        mean_diff, ci_lo, ci_hi = bootstrap_ci(diffs, n_boot=2000, seed=2026)
         p_raw = paired_wilcoxon_p(vals_ref, vals_cur)
 
         # Polarity McNemar exact test on jointly checked instances
@@ -658,6 +658,37 @@ def compute_foreground_entropy_uncertainty(
     return float(np.clip(np.mean(ent[m]), 0.0, 1.0))
 
 
+def compute_orientation_aware_uncertainty(
+    probs_khw: np.ndarray,
+    mask_hw: np.ndarray,
+    *,
+    polarity_margin: Optional[float] = None,
+    sil_dice: Optional[float] = None,
+    pol_weight: float = 0.45,
+    sil_weight: float = 0.25,
+) -> float:
+    """Composite Active-QC uncertainty combining pixel entropy, COV polarity ambiguity, and warp fit.
+
+    Resolves the multi-laboratory Active-QC calibration failure where a 180-degree
+    flipped canonical prediction produces falsely low pixel-level entropy ``H(P)``
+    while exhibiting a small orientation margin ``polarity_margin`` or poor warped
+    silhouette Dice ``sil_dice``.
+    """
+    h_ent = compute_foreground_entropy_uncertainty(probs_khw, mask_hw)
+    terms: List[Tuple[float, float]] = [(1.0, h_ent)]
+    if polarity_margin is not None and math.isfinite(float(polarity_margin)):
+        # Smooth saturation: margin=0 -> 1.0 uncertainty, margin>=0.40 -> ~0.07
+        pol_unc = float(math.exp(-6.5 * max(0.0, float(polarity_margin))))
+        terms.append((max(0.0, float(pol_weight)), pol_unc))
+    if sil_dice is not None and math.isfinite(float(sil_dice)):
+        sil_unc = float(np.clip(1.0 - float(sil_dice), 0.0, 1.0))
+        terms.append((max(0.0, float(sil_weight)), sil_unc))
+    w_sum = sum(w for w, _ in terms)
+    if w_sum <= 1e-9:
+        return h_ent
+    return float(np.clip(sum(w * v for w, v in terms) / w_sum, 0.0, 1.0))
+
+
 def fuse_body_part_posteriors_bayesian(
     probs_nn: np.ndarray,
     probs_syn: np.ndarray,
@@ -672,9 +703,11 @@ def fuse_body_part_posteriors_bayesian(
     Uses bounded entropy-confidence weighting ``w_k(x) ∝ alpha_k * (1 - H_nn(x))^beta`` in
     linear opinion-pool space (``pool_mode='moe'``) to avoid geometric zero-veto on fine
     appendages (ears/snout), while supporting ``pool_mode='log_opinion'`` for controlled
-    ablations. By the Jensen decomposition of a Mixture-of-Experts, the fused predictive
-    entropy ``H(P_fuse) = E_w[H(P_i)] + JSD_w(P_nn || P_syn)`` exactly combines aleatoric
-    branch entropy and weighted physics-vs-neural epistemic JSD disagreement for Active QC.
+    ablations. Under class-uniform gates (e.g., fine-11 ``alpha_k = 0.55``), the fused
+    normalized entropy ``h(P_fuse) = (E_w[H(P_i)] + JSD_w(P_nn || P_syn)) / ln K`` exactly
+    combines aleatoric branch entropy and weighted epistemic JSD disagreement; under
+    class-specific semantic-5 priors (``alpha_k in [0.50, 0.70]``) it serves as a close
+    normalized total-entropy surrogate.
     """
     m = np.asarray(mask_hw, dtype=bool)
     K = int(probs_nn.shape[0])
@@ -735,7 +768,8 @@ def fuse_body_part_posteriors_bayesian(
             np.clip(0.50 * h_fuse + 0.50 * float(np.mean(jsd_norm[m])), 0.0, 1.0)
         )
     else:
-        # Exact MoE total predictive entropy: H(P_fuse) = E_w[H] + JSD_w(P_nn || P_syn)
+        # Normalized total predictive entropy h(P_fuse) = H(P_fuse)/ln(K)
+        # (exact Jensen decomposition (E_w[H] + JSD_w)/ln(K) for class-uniform gates)
         uncertainty = float(np.clip(h_fuse, 0.0, 1.0))
     return fused, uncertainty
 
@@ -760,6 +794,42 @@ def compute_failure_detection_auroc(
     diff = pos[:, None] - neg[None, :]
     wins = float(np.sum(diff > 1e-12)) + 0.5 * float(np.sum(np.abs(diff) <= 1e-12))
     return float(wins / float(pos.size * neg.size))
+
+
+def compute_fixed_threshold_failure_auroc(
+    uncertainties: Sequence[float],
+    scores: Sequence[float],
+    *,
+    failure_threshold: float = 0.50,
+) -> Optional[float]:
+    """Model-invariant Mann-Whitney ROC-AUC for flagging failures ``score < failure_threshold``."""
+    u = np.asarray(uncertainties, dtype=np.float64)
+    s = np.asarray(scores, dtype=np.float64)
+    if u.size < 4 or float(np.std(u)) < 1e-12:
+        return None
+    is_fail = s < float(failure_threshold)
+    pos = u[is_fail]
+    neg = u[~is_fail]
+    if pos.size == 0 or neg.size == 0:
+        return None
+    diff = pos[:, None] - neg[None, :]
+    wins = float(np.sum(diff > 1e-12)) + 0.5 * float(np.sum(np.abs(diff) <= 1e-12))
+    return float(wins / float(pos.size * neg.size))
+
+
+def compute_risk_coverage_aurc(
+    uncertainties: Sequence[float],
+    scores: Sequence[float],
+) -> Optional[float]:
+    """Area Under Risk-Coverage curve (AURC; lower is better) with risk ``1 - score``."""
+    u = np.asarray(uncertainties, dtype=np.float64)
+    s = np.asarray(scores, dtype=np.float64)
+    if u.size < 2:
+        return None
+    order = np.argsort(u, kind="mergesort")
+    risks = np.clip(1.0 - s[order], 0.0, 1.0)
+    cum_risk = np.cumsum(risks) / np.arange(1, risks.size + 1, dtype=np.float64)
+    return float(np.mean(cum_risk))
 
 
 def compute_selective_miou_curve(
@@ -1185,6 +1255,7 @@ __all__ = [
     "compute_binary_j_and_f",
     "compute_failure_detection_auroc",
     "compute_foreground_entropy_uncertainty",
+    "compute_orientation_aware_uncertainty",
     "compute_pairwise_significance",
     "compute_selective_miou_curve",
     "evaluate_method_on_samples",

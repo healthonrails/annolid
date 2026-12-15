@@ -82,6 +82,8 @@ class ANTsRegistrationConfig:
     taper_polarity_weight: float = 0.09
     rgb_polarity_weight: float = 0.08
     polarity_ambiguity_threshold: float = 0.035
+    enforce_diffeomorphic_barrier: bool = True
+    min_jacobian_det: float = 0.05
 
     def __post_init__(self) -> None:
         self.camera_view = str(self.camera_view or "auto").strip().lower()
@@ -316,6 +318,10 @@ def _fill_uncovered_work_probs(
             idx_m = np.clip(labels[missing] - 1, 0, vy.size - 1)
             out[:, missing] = out[:, vy[idx_m], vx[idx_m]]
             w_sum = np.sum(out, axis=0)
+    elif np.any(missing):
+        # Zero-overlap fallback: assign uniform simplex mass across K parts on M
+        out[:, missing] = 1.0 / float(out.shape[0])
+        w_sum = np.sum(out, axis=0)
     denom = w_sum[None, :, :]
     return np.where(denom > 1e-6, out / np.maximum(denom, 1e-6), 0.0).astype(np.float32)
 
@@ -647,6 +653,7 @@ def _estimate_tail_and_polarity_cues(
     # curled C/U-shaped mice never confuse geodesic u_map with linear PCA orientation.
     has_thin_tail = False
     tail_to_core_vec: Optional[Tuple[float, float]] = None
+    protruding_tail_mask: Optional[np.ndarray] = None
     if fg_u.size >= 24:
         dt_px = cv2.distanceTransform(
             mask_bool.astype(np.uint8), cv2.DIST_L2, 5
@@ -694,6 +701,7 @@ def _estimate_tail_and_polarity_cues(
                         )
                         if cc_span >= 0.20 * max(12.0, body_span_sq):
                             has_thin_tail = True
+                            protruding_tail_mask = cc_lbl == best_cc
                             cy_s, cx_s = np.nonzero(core_mask)
                             vx = float(cx_s.mean() - tx_s.mean())
                             vy = float(cy_s.mean() - ty_s.mean())
@@ -846,6 +854,7 @@ def _estimate_tail_and_polarity_cues(
     return {
         "has_thin_tail": has_thin_tail,
         "tail_to_core_vec": tail_to_core_vec,
+        "protruding_tail_mask": protruding_tail_mask,
         "taper_vec": taper_vec,
         "rgb_anterior_vec": rgb_anterior_vec,
         "velocity_vec": velocity_vec,
@@ -1238,7 +1247,57 @@ def _run_syn_2d(
     phi_forward = compose_displacements(u1, u2_inv)
     # Pushforward Phi^{-1}(q) = phi_2(phi_1^{-1}(q)) maps Moving Atlas q -> Fixed Target coords
     phi_inverse = compose_displacements(u2, u1_inv)
+    if bool(getattr(config, "enforce_diffeomorphic_barrier", True)):
+        phi_forward, projected = _enforce_discrete_diffeomorphic_barrier(
+            phi_forward,
+            min_det=float(getattr(config, "min_jacobian_det", 0.05)),
+        )
+        if projected:
+            phi_inverse = invert_displacement_fixed_point(
+                phi_forward, init_inv=phi_inverse, iterations=5
+            )
     return phi_forward, phi_inverse
+
+
+def _enforce_discrete_diffeomorphic_barrier(
+    disp_xy: np.ndarray,
+    *,
+    min_det: float = 0.05,
+    max_iters: int = 12,
+) -> Tuple[np.ndarray, bool]:
+    """Project a discrete displacement field onto the fold-free set ``det(I + grad u) > min_det``.
+
+    Because ``u = 0`` satisfies ``det(I) = 1.0 > min_det``, adaptive local elastic
+    smoothing coupled with monotone damping is guaranteed to terminate with strictly
+    positive discrete Jacobian determinant at every pixel (0.000% folding).
+    """
+    u = disp_xy.astype(np.float32, copy=True)
+    target_det = float(max(1e-4, min(0.5, min_det)))
+    jac = compute_jacobian_determinant(u)
+    if float(np.min(jac)) > target_det:
+        return u, False
+
+    for step in range(max_iters):
+        sigma = 0.9 + 0.35 * float(step)
+        u_sm = smooth_displacement_field(u, sigma)
+        # First try pure elastic smoothing on folded neighborhoods; if still folded, damp
+        jac_sm = compute_jacobian_determinant(u_sm)
+        if float(np.min(jac_sm)) > target_det:
+            return u_sm, True
+        damp = 0.86 if step < 6 else 0.72
+        u = (u_sm * damp).astype(np.float32, copy=False)
+        if float(np.min(compute_jacobian_determinant(u))) > target_det:
+            return u, True
+
+    # Analytic worst-case exact fallback: scale u by alpha in [0, 1] via binary search
+    lo, hi = 0.0, 1.0
+    for _ in range(12):
+        mid = 0.5 * (lo + hi)
+        if float(np.min(compute_jacobian_determinant(u * mid))) > target_det:
+            lo = mid
+        else:
+            hi = mid
+    return (u * lo).astype(np.float32, copy=False), True
 
 
 class ANTsMouseAtlasRegistrar:
@@ -1910,6 +1969,8 @@ class ANTsMouseAtlasRegistrar:
                     nx = src_xs[idx_map]
                     for k_idx in range(K):
                         warped_probs[k_idx, uncovered] = warped_probs[k_idx, ny, nx]
+            elif np.any(uncovered):
+                warped_probs[:, uncovered] = 1.0 / float(K)
             warped_probs[:, ~square_mask] = 0.0
             denom = np.sum(warped_probs, axis=0, keepdims=True)
             warped_probs = np.where(

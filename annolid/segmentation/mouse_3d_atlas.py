@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 import math
-from typing import Any, Dict, List, Tuple
+from typing import Any, ClassVar, Dict, List, Tuple
 
 import cv2
 import numpy as np
@@ -267,6 +267,35 @@ class Mouse3DAtlas:
     BASE_NECK_LENGTH: float = 0.14
     BASE_HEAD_LENGTH: float = 0.44
     BASE_TAIL_LENGTH: float = 0.96
+
+    _SPECIES_PROPORTIONS: ClassVar[Dict[str, Dict[str, float]]] = {
+        "mouse": {
+            "BASE_TORSO_LENGTH": 1.00,
+            "BASE_TORSO_HALF_W": 0.250,
+            "BASE_TORSO_HALF_H": 0.238,
+            "BASE_NECK_LENGTH": 0.14,
+            "BASE_HEAD_LENGTH": 0.44,
+            "BASE_TAIL_LENGTH": 0.96,
+        },
+        "rat": {
+            # Adult Rattus norvegicus (Long-Evans) allometry: longer/broader trunk,
+            # smaller cranium-to-trunk ratio, and longer thick-based tail vs Mus musculus.
+            "BASE_TORSO_LENGTH": 1.18,
+            "BASE_TORSO_HALF_W": 0.275,
+            "BASE_TORSO_HALF_H": 0.260,
+            "BASE_NECK_LENGTH": 0.12,
+            "BASE_HEAD_LENGTH": 0.35,
+            "BASE_TAIL_LENGTH": 1.05,
+        },
+    }
+
+    def __init__(self, *, species: str = "mouse") -> None:
+        sp = str(species or "mouse").strip().lower()
+        if sp not in self._SPECIES_PROPORTIONS:
+            sp = "mouse"
+        self.species = sp
+        for attr, val in self._SPECIES_PROPORTIONS[sp].items():
+            setattr(self, attr, float(val))
 
     def build_primitives(
         self,

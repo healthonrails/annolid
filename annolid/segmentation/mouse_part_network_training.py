@@ -8,6 +8,7 @@ without PyTorch remain completely unaffected.
 from __future__ import annotations
 
 from dataclasses import asdict
+import hashlib
 import math
 from pathlib import Path
 import threading
@@ -259,6 +260,22 @@ def generate_synthetic_morph_dataset(
     }
 
 
+def _effective_svf_loss_weights(
+    cfg: MousePartMorphNetConfig,
+    train_config: MorphNetTrainConfig,
+) -> Tuple[float, float, float]:
+    """Return ``(silhouette_w, smoothness_w, jacobian_w)`` honoring ``cfg.head_mode``."""
+    no_svf = cfg.head_mode == "direct_no_svf"
+    sil_w = 0.0 if no_svf else float(train_config.silhouette_loss_weight)
+    sm_w = 0.0 if no_svf else float(train_config.smoothness_loss_weight)
+    jac_w = (
+        0.0
+        if cfg.head_mode in {"direct_only", "direct_no_svf"}
+        else float(train_config.jacobian_loss_weight)
+    )
+    return sil_w, sm_w, jac_w
+
+
 def train_mouse_part_morph_net(
     train_config: MorphNetTrainConfig,
     *,
@@ -275,6 +292,7 @@ def train_mouse_part_morph_net(
         compute_morph_net_loss,
         count_model_parameters,
         export_morph_net_onnx,
+        load_morph_net_checkpoint,
         resolve_morph_device,
         save_morph_net_checkpoint,
         verify_morph_net_onnx_parity,
@@ -325,6 +343,12 @@ def train_mouse_part_morph_net(
         train_m = []
         train_has_lbl = []
 
+        pol_p = float(getattr(train_config, "polarity_invert_prob", 0.0) or 0.0)
+        wash_p = float(getattr(train_config, "bg_washout_prob", 0.0) or 0.0)
+        tailless_p = float(
+            getattr(train_config, "dual_scale_tailless_prob", 0.0) or 0.0
+        )
+
         for idx in range(int(train_config.num_train_samples)):
             if cancel_event is not None and cancel_event.is_set():
                 raise InterruptedError("Training cancelled by user.")
@@ -335,15 +359,62 @@ def train_mouse_part_morph_net(
                 camera_view=cfg.camera_view,
                 include_tail_prob=train_config.include_tail_prob,
             )
-            xf, yf, mf = _prepare_training_sample(
+            m_tr, p_tr = _maybe_strip_tail_for_trunk_zoom(
                 rendered.binary_mask,
                 rendered.part_map,
-                syn_rgb,
+                cfg.part_names,
+                rng_train,
+                prob=tailless_p,
+            )
+            rgb_tr = (
+                _augment_photometric_domain(
+                    syn_rgb,
+                    rng_train,
+                    polarity_invert_prob=pol_p,
+                    bg_washout_prob=wash_p,
+                )
+                if (pol_p > 0.0 or wash_p > 0.0)
+                else syn_rgb
+            )
+            xf, yf, mf = _prepare_training_sample(
+                m_tr,
+                p_tr,
+                rgb_tr,
                 cfg,
                 rng_train,
                 is_train=True,
                 rgb_dropout_prob=train_config.rgb_dropout_prob,
                 true_yaw_deg=rendered.pose.yaw_deg,
+            )
+            train_x.append(xf)
+            train_y.append(yf)
+            train_m.append(mf)
+            train_has_lbl.append(True)
+
+        # Optional extra labeled digital-twin crops (e.g., MuJoCo+Blender / DT-v4 pure-synthetic)
+        extra_samples = list(getattr(train_config, "extra_labeled_samples", None) or ())
+        for e_rgb, e_mask, e_pmap in extra_samples:
+            m_bool = np.asarray(e_mask, dtype=bool)
+            p_u8 = np.where(m_bool, np.asarray(e_pmap, dtype=np.uint8), 0)
+            m_tr, p_tr = _maybe_strip_tail_for_trunk_zoom(
+                m_bool, p_u8, cfg.part_names, rng_train, prob=tailless_p
+            )
+            yaw_gt = _estimate_gt_anterior_yaw_deg(p_tr, cfg.part_names)
+            rgb_tr = _augment_photometric_domain(
+                e_rgb,
+                rng_train,
+                polarity_invert_prob=pol_p,
+                bg_washout_prob=wash_p,
+            )
+            xf, yf, mf = _prepare_training_sample(
+                m_tr,
+                p_tr,
+                rgb_tr,
+                cfg,
+                rng_train,
+                is_train=True,
+                rgb_dropout_prob=train_config.rgb_dropout_prob,
+                true_yaw_deg=yaw_gt,
             )
             train_x.append(xf)
             train_y.append(yf)
@@ -505,18 +576,16 @@ def train_mouse_part_morph_net(
                 )
                 else None
             )
-            eff_jac_w = (
-                0.0
-                if cfg.head_mode == "direct_only"
-                else float(train_config.jacobian_loss_weight)
+            eff_sil_w, eff_sm_w, eff_jac_w = _effective_svf_loss_weights(
+                cfg, train_config
             )
             loss, stats = compute_morph_net_loss(
                 out,
                 yb,
                 mb,
                 has_part_label=hb,
-                silhouette_weight=train_config.silhouette_loss_weight,
-                smoothness_weight=train_config.smoothness_loss_weight,
+                silhouette_weight=eff_sil_w,
+                smoothness_weight=eff_sm_w,
                 jacobian_weight=eff_jac_w,
                 polarity_neg_logit=pol_neg,
                 polarity_weight=(
@@ -549,17 +618,15 @@ def train_mouse_part_morph_net(
                 yb = vy_t[start : start + bs].to(device)
                 mb = vm_t[start : start + bs].to(device)
                 out = model(xb)
-                eff_jac_w = (
-                    0.0
-                    if cfg.head_mode == "direct_only"
-                    else float(train_config.jacobian_loss_weight)
+                eff_sil_w, eff_sm_w, eff_jac_w = _effective_svf_loss_weights(
+                    cfg, train_config
                 )
                 _vl, vstats = compute_morph_net_loss(
                     out,
                     yb,
                     mb,
-                    silhouette_weight=train_config.silhouette_loss_weight,
-                    smoothness_weight=train_config.smoothness_loss_weight,
+                    silhouette_weight=eff_sil_w,
+                    smoothness_weight=eff_sm_w,
                     jacobian_weight=eff_jac_w,
                     polarity_weight=0.0,
                 )
@@ -600,7 +667,9 @@ def train_mouse_part_morph_net(
             f"val_dice={val_dice:.3f} | warp_sil_dice={val_sil:.3f}"
         )
 
-    if best_state is not None:
+    if best_state is not None and bool(
+        getattr(train_config, "select_best_on_val", True)
+    ):
         model.load_state_dict(best_state, strict=True)
 
     ckpt_path_str: Optional[str] = None
@@ -627,8 +696,11 @@ def train_mouse_part_morph_net(
     onnx_parity: Optional[float] = None
     if train_config.export_onnx_path is not None:
         try:
+            export_src = model
+            if ckpt_path_str is not None:
+                export_src, _ = load_morph_net_checkpoint(ckpt_path_str, device="cpu")
             exported = export_morph_net_onnx(
-                model,
+                export_src,
                 train_config.export_onnx_path,
                 metadata={
                     "param_count": param_count,
@@ -640,7 +712,7 @@ def train_mouse_part_morph_net(
             onnx_path_str = str(exported)
             try:
                 onnx_parity = round(
-                    float(verify_morph_net_onnx_parity(model, exported)), 8
+                    float(verify_morph_net_onnx_parity(export_src, exported)), 8
                 )
             except Exception:
                 onnx_parity = None
@@ -697,11 +769,35 @@ def _estimate_gt_anterior_yaw_deg(
     return math.degrees(math.atan2(dy, dx))
 
 
+def _maybe_strip_tail_for_trunk_zoom(
+    mask_bool: np.ndarray,
+    part_u8: np.ndarray,
+    part_names: Sequence[str],
+    rng: np.random.Generator,
+    *,
+    prob: float = 0.0,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Randomly crop away tail pixels during training to match dual-scale trunk zoom."""
+    if float(prob) <= 0.0 or float(rng.random()) >= float(prob):
+        return mask_bool, part_u8
+    if "tail" not in part_names:
+        return mask_bool, part_u8
+    tail_id = list(part_names).index("tail") + 1
+    non_tail = mask_bool & (part_u8 != tail_id)
+    if int(np.count_nonzero(non_tail)) < 32:
+        return mask_bool, part_u8
+    p_new = np.where(non_tail, part_u8, 0).astype(np.uint8)
+    return non_tail, p_new
+
+
 def _augment_photometric_domain(
     rgb: Optional[np.ndarray],
     rng: np.random.Generator,
+    *,
+    polarity_invert_prob: float = 0.0,
+    bg_washout_prob: float = 0.0,
 ) -> Optional[np.ndarray]:
-    """Apply photometric & IR-monochrome domain augmentation for OOD robustness."""
+    """Apply photometric, IR-monochrome, polarity-inversion, and bright-coat washout aug."""
     if rgb is None or rgb.size == 0:
         return rgb
     arr = rgb.astype(np.float32)
@@ -714,6 +810,22 @@ def _augment_photometric_domain(
     arr = arr * alpha + beta
     if float(rng.random()) < 0.35:
         arr = arr + rng.normal(0.0, float(rng.uniform(2.0, 7.0)), size=arr.shape)
+    arr = np.clip(arr, 0.0, 255.0)
+
+    # Optional coat-polarity inversion (255 - I) & bright-coat IR washout invariance
+    p_inv = max(0.0, float(polarity_invert_prob))
+    p_wash = max(0.0, float(bg_washout_prob))
+    if p_inv > 0.0 or p_wash > 0.0:
+        r = float(rng.random())
+        if r < p_inv:
+            arr = 255.0 - arr
+            if float(rng.random()) < 0.35:
+                g = 0.299 * arr[..., 0] + 0.587 * arr[..., 1] + 0.114 * arr[..., 2]
+                arr = np.stack([g, g, g], axis=-1)
+        elif r < p_inv + p_wash:
+            gain = float(rng.uniform(0.65, 0.90))
+            lift = float(rng.uniform(25.0, 68.0))
+            arr = arr * gain + lift
     return np.clip(arr, 0.0, 255.0).astype(np.uint8)
 
 
@@ -729,6 +841,10 @@ def fine_tune_mouse_part_morph_net(
     weight_decay: float = 1e-4,
     rgb_dropout_prob: float = 0.18,
     photometric_aug: bool = True,
+    polarity_invert_prob: float = 0.0,
+    bg_washout_prob: float = 0.0,
+    dual_scale_tailless_prob: float = 0.0,
+    select_best_on_val: bool = True,
     atlas_replay_samples: int = 0,
     anchor_weight: float = 1e-3,
     silhouette_loss_weight: float = 0.35,
@@ -790,16 +906,28 @@ def fine_tune_mouse_part_morph_net(
     for rgb_raw, mask_raw, pmap_raw in labeled_samples:
         m_bool = np.asarray(mask_raw, dtype=bool)
         p_u8 = np.where(m_bool, np.asarray(pmap_raw, dtype=np.uint8), 0)
-        yaw_gt = _estimate_gt_anterior_yaw_deg(p_u8, cfg.part_names)
         for rep_i in range(copies_per_sample):
+            m_tr, p_tr = _maybe_strip_tail_for_trunk_zoom(
+                m_bool,
+                p_u8,
+                cfg.part_names,
+                rng,
+                prob=float(dual_scale_tailless_prob) if rep_i > 0 else 0.0,
+            )
+            yaw_gt = _estimate_gt_anterior_yaw_deg(p_tr, cfg.part_names)
             rgb_aug = (
-                _augment_photometric_domain(rgb_raw, rng)
+                _augment_photometric_domain(
+                    rgb_raw,
+                    rng,
+                    polarity_invert_prob=float(polarity_invert_prob),
+                    bg_washout_prob=float(bg_washout_prob),
+                )
                 if (photometric_aug and rep_i > 0)
                 else rgb_raw
             )
             xf, yf, mf = _prepare_training_sample(
-                m_bool,
-                p_u8,
+                m_tr,
+                p_tr,
                 rgb_aug,
                 cfg,
                 rng,
@@ -986,13 +1114,18 @@ def fine_tune_mouse_part_morph_net(
                 k: v.detach().cpu().clone() for k, v in model.state_dict().items()
             }
 
-    if best_state is not None:
+    if best_state is not None and bool(select_best_on_val):
         model.load_state_dict(best_state, strict=True)
     model.eval()
 
     ckpt_str: Optional[str] = None
     ckpt_kb = 0.0
     if save_path is not None:
+        base_sha: Optional[str] = None
+        if base_checkpoint:
+            bp = Path(base_checkpoint)
+            if bp.is_file():
+                base_sha = hashlib.sha256(bp.read_bytes()).hexdigest()[:16]
         saved = save_morph_net_checkpoint(
             model,
             save_path,
@@ -1002,7 +1135,10 @@ def fine_tune_mouse_part_morph_net(
                 "best_val_dice": round(best_val_dice, 4),
                 "num_labeled": len(labeled_samples),
                 "atlas_replay_samples": n_replay,
-                "base_checkpoint": str(base_checkpoint) if base_checkpoint else None,
+                "base_checkpoint": (
+                    Path(base_checkpoint).name if base_checkpoint else None
+                ),
+                "base_checkpoint_sha256": base_sha,
             },
             fp16=True,
         )

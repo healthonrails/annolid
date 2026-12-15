@@ -817,12 +817,12 @@ class MouseBodyPartStudioDialog(QtWidgets.QDialog):
         arch_form = QtWidgets.QFormLayout(arch_grp)
 
         self.train_preset_combo = QtWidgets.QComboBox()
-        self.train_preset_combo.addItem(self.tr("Micro (~87K params, 64px)"), "micro")
+        self.train_preset_combo.addItem(self.tr("Micro (~99K params, 64px)"), "micro")
         self.train_preset_combo.addItem(
-            self.tr("Balanced (~190K params, 64px)"), "balanced"
+            self.tr("Balanced (~234K params, 64px)"), "balanced"
         )
         self.train_preset_combo.addItem(
-            self.tr("High Detail (~334K params, 96px)"), "high_detail"
+            self.tr("High Detail (~397K params, 96px)"), "high_detail"
         )
         self.train_preset_combo.setCurrentIndex(1)
         self.train_preset_combo.currentIndexChanged.connect(self._update_preset_hint)
