@@ -569,7 +569,7 @@ def test_longitudinal_review_and_snapshot_regression_detection(tmp_path: Path) -
 
 
 def test_live_repo_papers_longitudinal_and_number_verification() -> None:
-    """Across-time regression guard for both flagship manuscripts in paper/."""
+    """Across-time regression guard for flagship manuscripts in paper/."""
     pk = _load_paper_kit()
 
     # 1. Parts Before Points: all 8 gates, longitudinal quality history, & JSON number parity
@@ -702,6 +702,67 @@ def test_live_repo_papers_longitudinal_and_number_verification() -> None:
         )
         assert not any(
             n.endswith((".aux", ".log", ".out", ".blg", ".png")) for n in names
+        )
+        for member in tf.getmembers():
+            if member.isfile() and member.name.endswith(
+                (".tex", ".sty", ".bib", ".bbl")
+            ):
+                extracted = tf.extractfile(member)
+                assert extracted is not None
+                body = extracted.read().decode("utf-8", errors="ignore")
+                assert "/Users/" not in body, f"Local path leak in {member.name}"
+
+    # 5. MorphAtlas: all 8 gates, 3-round unanimous-accept longitudinal quality history,
+    #    strict readability, title parity, Tables 1-8 JSON/LaTeX verifier, & arXiv tarball
+    ma_dir = Path("paper/morphatlas")
+    ma_snap = pk.snapshot_manuscript_quality(
+        ma_dir,
+        require_ascii_primary=True,
+        require_proofs=True,
+        strict_tone=True,
+        forbid_today=True,
+    )
+    assert ma_snap["passed"], (
+        f"morphatlas snapshot failed: gates={ma_snap['snapshot']['gates']} "
+        f"regressions={ma_snap['regressions']}"
+    )
+    assert ma_snap["review_progression"]["round_count"] >= 3
+    assert ma_snap["review_progression"]["latest_mean"] >= 9.0
+    assert ma_snap["review_progression"]["regressions"] == []
+    ma_hist = json.loads(
+        (ma_dir / "paper_quality_history.json").read_text(encoding="utf-8")
+    )
+    ma_latest_round = ma_hist["review_rounds"][-1]
+    assert ma_latest_round["p0_open"] == 0
+    assert ma_latest_round["p1_open"] == 0
+    assert "Strong Recommend" in ma_latest_round["decision"]
+    ma_parity = pk.check_title_parity(ma_dir)
+    assert ma_parity["passed"], (
+        f"morphatlas title parity failed: {ma_parity['mismatches']}"
+    )
+    ma_read = pk.audit_readability(ma_dir / "morphatlas.tex", strict=True)
+    assert ma_read["passed"], f"morphatlas readability failed: {ma_read['errors']}"
+    v_ma_spec = importlib.util.spec_from_file_location(
+        "verify_morphatlas_paper_numbers",
+        Path("scripts/verify_morphatlas_paper_numbers.py").resolve(),
+    )
+    assert v_ma_spec is not None and v_ma_spec.loader is not None
+    v_ma_mod = importlib.util.module_from_spec(v_ma_spec)
+    v_ma_spec.loader.exec_module(v_ma_mod)
+    assert v_ma_mod.main() == 0
+
+    ma_tar = ma_dir / "arxiv_submission_morphatlas.tar.gz"
+    assert ma_tar.is_file()
+    assert ma_tar.stat().st_size <= 6 * 1024 * 1024
+    with tarfile.open(ma_tar, "r:gz") as tf:
+        ma_names = set(tf.getnames())
+        assert {"main.tex", "arxiv.sty", "references.bib", "main.bbl"} <= ma_names
+        assert (
+            sum(1 for n in ma_names if n.startswith("figures/") and n.endswith(".pdf"))
+            == 6
+        )
+        assert not any(
+            n.endswith((".aux", ".log", ".out", ".blg", ".png")) for n in ma_names
         )
         for member in tf.getmembers():
             if member.isfile() and member.name.endswith(

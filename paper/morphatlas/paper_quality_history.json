@@ -1,0 +1,106 @@
+{
+  "schema_version": 1,
+  "paper_slug": "morphatlas",
+  "review_rounds": [
+    {
+      "round_id": "round-1",
+      "date": "2026-12-15",
+      "git_rev": "f3db20a5",
+      "expert_count": 8,
+      "scores": {
+        "R1_Neuroethologist": 6.2,
+        "R2_CVPR_Area_Chair": 4.5,
+        "R3_Edge_Systems": 5.5,
+        "R4_Math_Theorist": 6.5,
+        "R5_Leakage_Auditor": 4.5,
+        "R6_Biostatistician": 4.0,
+        "R7_Visual_LaTeX_Editor": 6.4,
+        "R8_Editor_in_Chief": 6.8
+      },
+      "panel_mean": 5.55,
+      "p0_open": 16,
+      "p1_open": 18,
+      "p2_open": 14,
+      "decision": "Major Revision",
+      "notes": "Round-1 8-expert adversarial review (mean 5.55/10). Major root-cause catches across DT-v4/Sim-v3 simulator provenance, v4_fine11 ROI alignment bug, MuJoCo episode diversity, Rat v2 41-bone LBS + rat-ncap MIT attribution, MARS N=22 implanted-resident audit, genuinely warp-free No-SVF Direct+COV ablation, 3-seed-averaged dual-granularity cluster tests + complete Table 5 Holm families, matched beta=0.45 log-opinion, full CPU Pareto + torch-free RSS, Propositions 1-2 proofs, and LaTeX/figure layout."
+    },
+    {
+      "round_id": "round-2",
+      "date": "2026-12-15",
+      "git_rev": "f3db20a5",
+      "expert_count": 8,
+      "scores": {
+        "R1": 8.3,
+        "R2": 7.2,
+        "R3": 8.0,
+        "R4": 8.8,
+        "R5": 7.2,
+        "R6": 7.8,
+        "R7": 8.4,
+        "R8": 8.8
+      },
+      "panel_mean": 8.06,
+      "p0_open": 4,
+      "p1_open": 27,
+      "p2_open": 31,
+      "decision": "Minor Revision",
+      "notes": "Round 2 8-expert panel (mean=8.06, +2.51 over R1). Four remaining P0s: mixed Dec14/Dec15 checkpoint & stale v4_ft base lineage (R2/R5), unseen-simulator wording contradiction (R5), Fig 5A legend clip (R7); plus P1 reporting/table/verifier/profiler items."
+    },
+    {
+      "round_id": "round-3",
+      "date": "2026-12-15",
+      "git_rev": "f3db20a5",
+      "expert_count": 8,
+      "scores": {
+        "R1": 9.1,
+        "R2": 8.5,
+        "R3": 9.2,
+        "R4": 9.6,
+        "R5": 9.4,
+        "R6": 9.4,
+        "R7": 9.6,
+        "R8": 9.5
+      },
+      "panel_mean": 9.29,
+      "p0_open": 0,
+      "p1_open": 0,
+      "p2_open": 8,
+      "decision": "Strong Recommend (Unanimous 8/8 Accept)",
+      "notes": "Round 3 unanimous 8/8 Accept / Strong Accept (mean=9.29/10, +3.74 over R1, 0 P0, 0 P1). Clean single-cohort 72-checkpoint pure-CPU rebuild with cryptographic base_checkpoint_sha256 provenance, exact 1-to-1 iso-data 511K U-Net control, 63/63 Holm rows across all 6 families, Tables 1--8 automated verification (0 errors), 0 LaTeX/BibTeX/Overfull/Underfull-vbox warnings, and clean-room verified 2.74 MB arXiv tarball."
+    }
+  ],
+  "snapshots": [
+    {
+      "label": "camera-ready-v1",
+      "timestamp_utc": "2026-12-15T11:49:29Z",
+      "git_rev": "f3db20a5",
+      "title": "MorphAtlas: Diffeomorphic 3D-Atlas Registration and Physics-Grounded Neural Morphing for Animal Anatomy",
+      "gates": {
+        "audit_primary": true,
+        "audit_citations": true,
+        "audit_prose_math": true,
+        "audit_title_style": true,
+        "audit_arxiv": true,
+        "style_arxiv": true,
+        "edition_sync": true,
+        "audit_figures": true
+      },
+      "metrics": {
+        "abstract_words": 196,
+        "bib_cited": 43,
+        "bib_defined": 43,
+        "citation_errors": 0,
+        "citation_warnings": 0,
+        "prose_errors": 0,
+        "prose_warnings": 0,
+        "style_errors": 0,
+        "unescaped_percents": 0,
+        "tabular_mismatches": 0,
+        "leak_hits": 0,
+        "non_ascii_files": 0,
+        "figure_pdfs": 6,
+        "figure_errors": 0
+      }
+    }
+  ]
+}
