@@ -202,6 +202,11 @@ class MouseMuJoCoAdapter(SimulationAdapter):
         baited_arm = str(
             initial_state.get("baited_arm") or self._config.get("baited_arm") or "left"
         )
+        controller_mode = str(
+            initial_state.get("controller_mode")
+            or self._config.get("controller_mode")
+            or "heuristic"
+        )
 
         if bool(self._config.get("dry_run", False)):
             dry_frames = [
@@ -242,6 +247,7 @@ class MouseMuJoCoAdapter(SimulationAdapter):
             mesh_dir=str(mesh_dir) if mesh_dir else None,
             partner_mesh_dir=str(partner_mesh_dir) if partner_mesh_dir else None,
             baited_arm=baited_arm,
+            controller_mode=controller_mode,
         )
         result = run_mouse_behavior_task(cfg)
         sim_frames: list[SimulationFrameResult] = []

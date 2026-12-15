@@ -811,23 +811,60 @@ class LiveMouseActor {
     this.behavior = behavior;
     this.speedMps = speed;
 
-    // Position & orient root in Three.js Y-up decimeters
-    const [wx, wy, wz] = mjToThree(rawPos, s);
+    // Position & orient root in Three.js Y-up decimeters.
+    // Align mesh center to anatomical spine_mid (rather than rear pelvis) so nose,
+    // paws, objects, and caudal tail_1..tail_8 line up 1:1 with MuJoCo geometry.
     const mjRoll = Number(euler[0] || 0);
     const mjPitch = Number(euler[1] || 0);
     const mjYaw = Number(euler[2] || 0);
+    const centerPosMj = Array.isArray(kps.spine_mid) && kps.spine_mid.length >= 3
+      ? [
+          Number(kps.spine_mid[0]),
+          Number(kps.spine_mid[1]),
+          Number(rawPos[2] || 0.0242),
+        ]
+      : [
+          Number(rawPos[0] || 0) + Math.cos(mjYaw) * 0.0135,
+          Number(rawPos[1] || 0) + Math.sin(mjYaw) * 0.0135,
+          Number(rawPos[2] || 0.0242),
+        ];
+    const [wxRaw, wyRaw, wzRaw] = mjToThree(centerPosMj, s);
 
-    const dt = clamp(timeSec - this.lastTimeSec, 0, 0.12);
-    const yawDelta = dt > 1e-4 ? wrapAngle(mjYaw - this.lastYaw) : 0;
-    const yawRate = dt > 1e-4 ? clamp(yawDelta / dt, -5.0, 5.0) : 0;
+    const rawDt = timeSec - this.lastTimeSec;
+    const isSeek = !this._hasPoseInit || rawDt <= 1e-5 || rawDt > 0.18;
+    const dt = isSeek ? 0.0 : clamp(rawDt, 0, 0.12);
+    const posBlend = isSeek ? 1.0 : (1 - Math.exp(-22.0 * dt));
+    const rotBlend = isSeek ? 1.0 : (1 - Math.exp(-16.0 * dt));
+
+    if (isSeek) {
+      this._smoothX = wxRaw;
+      this._smoothY = wyRaw;
+      this._smoothZ = wzRaw;
+      this._smoothYaw = mjYaw;
+      this._smoothPitch = mjPitch;
+      this._smoothRoll = mjRoll;
+      this._smoothHeadYaw = 0;
+      this._smoothHeadPitch = 0.04;
+      this._hasPoseInit = true;
+    } else {
+      this._smoothX += (wxRaw - this._smoothX) * posBlend;
+      this._smoothY += (wyRaw - this._smoothY) * posBlend;
+      this._smoothZ += (wzRaw - this._smoothZ) * posBlend;
+      this._smoothYaw = wrapAngle(this._smoothYaw + wrapAngle(mjYaw - this._smoothYaw) * rotBlend);
+      this._smoothPitch += (mjPitch - this._smoothPitch) * rotBlend;
+      this._smoothRoll += (mjRoll - this._smoothRoll) * rotBlend;
+    }
+
+    const yawDelta = dt > 1e-4 ? wrapAngle(this._smoothYaw - this.lastYaw) : 0;
+    const yawRate = dt > 1e-4 ? clamp(yawDelta / dt, -4.2, 4.2) : 0;
     this.lastTimeSec = timeSec;
-    this.lastYaw = mjYaw;
+    this.lastYaw = this._smoothYaw;
 
-    // Seat root at floor/deck plane; preserve vertical lift above nominal pelvis height (0.242 dm)
+    // Seat root cleanly at floor/deck plane (prevents vertical hover or floor sink)
     const nominalPelvisY = deckY + 0.242 * (s / 10.0);
-    const extraLift = clamp(wy - nominalPelvisY, -0.04, 0.45);
-    this.root.position.set(wx, deckY + Math.max(0, extraLift * 0.55), wz);
-    this.root.rotation.set(0, mjYaw + Math.PI * 0.5, 0);
+    const extraLift = clamp(this._smoothY - nominalPelvisY, -0.02, 0.35);
+    this.root.position.set(this._smoothX, deckY + Math.max(0, extraLift * 0.45), this._smoothZ);
+    this.root.rotation.set(0, this._smoothYaw + Math.PI * 0.5, 0);
 
     // Behavioral state envelopes (rearing, grooming, sniffing, VTE scanning, eating)
     const isRear = behavior === 'rear';
@@ -853,11 +890,11 @@ class LiveMouseActor {
     const breath = Math.sin(timeSec * breathFreq) * (speed > 0.04 ? 0.016 : 0.012);
     this.bodyMesh.scale.set(1.0 + breath * 1.15, 1.0 + breath * 0.7, 1.0);
 
-    const gaitBounce = Math.abs(Math.sin(this.gaitPhase)) * 0.032 * gaitAmp;
+    const gaitBounce = Math.abs(Math.sin(this.gaitPhase)) * 0.026 * gaitAmp;
     const rearPitch = -0.74 * this.rearSmooth - 0.56 * this.groomSmooth;
-    const basePitch = clamp(mjPitch * 0.55, -0.35, 0.35) * (1.0 - Math.max(this.rearSmooth, this.groomSmooth));
+    const basePitch = clamp(this._smoothPitch * 0.48, -0.28, 0.28) * (1.0 - Math.max(this.rearSmooth, this.groomSmooth));
     this.rig.rotation.x = basePitch + rearPitch;
-    this.rig.rotation.z = clamp(mjRoll * 0.35, -0.22, 0.22);
+    this.rig.rotation.z = clamp(this._smoothRoll * 0.28, -0.18, 0.18);
     this.rig.position.y = this.rigBaseY
       + (gaitBounce + this.rearSmooth * 0.72 + this.groomSmooth * 0.44) * this.modelScale;
     this.rig.position.z = this.rigBaseZ - (this.rearSmooth * 0.42 + this.groomSmooth * 0.34) * this.modelScale;
@@ -895,10 +932,10 @@ class LiveMouseActor {
       const horiz = Math.hypot(dx, dz);
       if (horiz > 1e-4) {
         const noseYawThree = Math.atan2(dx, dz);
-        const relYaw = wrapAngle(noseYawThree - (mjYaw + Math.PI * 0.5));
-        headYaw = clamp(relYaw * 0.85, -0.78, 0.78);
+        const relYaw = wrapAngle(noseYawThree - (this._smoothYaw + Math.PI * 0.5));
+        headYaw = clamp(relYaw * 0.85, -0.72, 0.72);
         const relPitch = -Math.atan2(dy, horiz);
-        headPitch = clamp(relPitch * 0.75, -0.45, 0.65);
+        headPitch = clamp(relPitch * 0.70, -0.42, 0.58);
       }
     }
     if (isVte) {
@@ -926,7 +963,12 @@ class LiveMouseActor {
       headRoll = headRoll * (1 - this.groomSmooth) + groomKin.headRoll * this.groomSmooth;
     }
 
-    this.headGroup.rotation.set(headPitch, headYaw, headRoll);
+    // Smooth head gaze transitions to eliminate frame-to-frame micro-jitter
+    const headBlend = isSeek ? 1.0 : (1 - Math.exp(-15.0 * dt));
+    this._smoothHeadYaw += (headYaw - this._smoothHeadYaw) * headBlend;
+    this._smoothHeadPitch += (headPitch - this._smoothHeadPitch) * headBlend;
+    const smoothHeadRoll = -this._smoothHeadYaw * 0.14;
+    this.headGroup.rotation.set(this._smoothHeadPitch, this._smoothHeadYaw, smoothHeadRoll);
     this.headGroup.position.copy(this.headRestPos);
     if (groomKin && this.groomSmooth > 0.05) {
       this.headGroup.position.x += groomKin.headOffsetX * this.groomSmooth;
@@ -1053,15 +1095,27 @@ class LiveMouseActor {
     this.rig.localToWorld(worldTailBase);
     tailControls.push(worldTailBase);
 
-    // Prefer full 8-link MuJoCo tail body_poses when exported, else tail_mid + tail_tip keypoints
+    // Prefer full 8-link MuJoCo tail body_poses when exported, filtering out any
+    // caudal link that lies ahead of the sacral tail root so the spline never kinks.
+    const backDir = new THREE.Vector3(
+      -Math.sin(this._smoothYaw + Math.PI * 0.5),
+      0,
+      -Math.cos(this._smoothYaw + Math.PI * 0.5)
+    );
     let usedTailLinks = false;
+    let lastRearProj = 0.0;
     for (let ti = 1; ti <= 8; ti++) {
       const key = `tail_${ti}`;
       const bp = bPoses[key];
       if (bp && Array.isArray(bp.position)) {
         const [tx, ty, tz] = mjToThree(bp.position, s);
-        tailControls.push(new THREE.Vector3(tx, Math.max(deckY + 0.025, ty), tz));
-        usedTailLinks = true;
+        const pt = new THREE.Vector3(tx, Math.max(deckY + 0.024, ty), tz);
+        const relProj = (pt.x - worldTailBase.x) * backDir.x + (pt.z - worldTailBase.z) * backDir.z;
+        if (relProj > lastRearProj + 0.025) {
+          tailControls.push(pt);
+          lastRearProj = relProj;
+          usedTailLinks = true;
+        }
       }
     }
     if (!usedTailLinks) {

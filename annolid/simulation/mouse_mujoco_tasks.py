@@ -51,6 +51,58 @@ SUPPORTED_MOUSE_TASKS: Tuple[str, ...] = (
     "social_dyad",
 )
 
+SUPPORTED_MOUSE_CONTROLLERS: Tuple[str, ...] = (
+    "heuristic",
+    "whole_brain_rate_ei",
+    "whole_brain_spiking_lif",
+    "whole_brain_lsnr_silenced",
+    "whole_brain_dead_brain",
+)
+
+MOUSE_CONTROLLER_DISPLAY_NAMES: Dict[str, str] = {
+    "heuristic": "Heuristic Baseline Policy",
+    "whole_brain_rate_ei": "Allen Whole-Brain (Rate E/I, 38-Region)",
+    "whole_brain_spiking_lif": "Allen Whole-Brain (Spiking LIF, 1,520 N)",
+    "whole_brain_lsnr_silenced": "Allen Whole-Brain (Unilateral L-SNr Silenced)",
+    "whole_brain_dead_brain": "Allen Whole-Brain (Dead-Brain Control)",
+}
+
+
+def normalize_mouse_controller(controller_mode: str | None) -> str:
+    """Normalize a mouse behavioral controller identifier."""
+    raw = (
+        str(controller_mode or "heuristic")
+        .strip()
+        .lower()
+        .replace("-", "_")
+        .replace(" ", "_")
+    )
+    aliases = {
+        "heuristic": "heuristic",
+        "policy": "heuristic",
+        "default": "heuristic",
+        "whole_brain": "whole_brain_rate_ei",
+        "whole_brain_rate_ei": "whole_brain_rate_ei",
+        "rate_ei": "whole_brain_rate_ei",
+        "brain": "whole_brain_rate_ei",
+        "whole_brain_spiking_lif": "whole_brain_spiking_lif",
+        "spiking_lif": "whole_brain_spiking_lif",
+        "spiking": "whole_brain_spiking_lif",
+        "lif": "whole_brain_spiking_lif",
+        "whole_brain_lsnr_silenced": "whole_brain_lsnr_silenced",
+        "lsnr_silenced": "whole_brain_lsnr_silenced",
+        "snr_silenced": "whole_brain_lsnr_silenced",
+        "whole_brain_dead_brain": "whole_brain_dead_brain",
+        "dead_brain": "whole_brain_dead_brain",
+    }
+    if raw not in aliases:
+        raise ValueError(
+            f"Unsupported mouse controller_mode {controller_mode!r}. "
+            f"Supported: {', '.join(SUPPORTED_MOUSE_CONTROLLERS)}"
+        )
+    return aliases[raw]
+
+
 MOUSE_TASK_DESCRIPTIONS: Dict[str, str] = {
     "open_field": "Open-Field Test (40x40 cm): thigmotaxis, center exploration, sniffing, rearing & grooming.",
     "novel_object": "Novel Object Recognition (NOR): familiar vs. novel landmark investigation & Discrimination Index.",
@@ -179,6 +231,8 @@ class MouseBehaviorTaskConfig:
     partner_mesh_dir: str | None = None
     baited_arm: str = "left"  # used for t_maze ("left" | "right")
     randomize_episode: bool = False  # randomize start pose/waypoints/arm from seed
+    controller_mode: str = "heuristic"
+    brain_state: str = "active_engaged"
 
 
 @dataclass
@@ -1087,6 +1141,459 @@ def _compute_behavior_fractions(labels: Sequence[str]) -> Dict[str, float]:
     return {k: round(v / n, 4) for k, v in sorted(counts.items())}
 
 
+class _WholeBrainTaskController:
+    """Closed-loop Allen-connectome whole-brain driver for MuJoCo behavior tasks.
+
+    Lazily imports ``annolid.simulation.mouse_brain`` so lean installs remain unaffected
+    unless a ``whole_brain_*`` controller mode is explicitly requested.
+    """
+
+    HUD_REGIONS: Tuple[str, ...] = (
+        "VISp",
+        "SSp",
+        "RSP",
+        "MOs",
+        "MOp",
+        "ACA",
+        "CA1",
+        "CP",
+        "SNr",
+        "LGd",
+        "SCm",
+        "MRN",
+    )
+
+    def __init__(
+        self,
+        *,
+        task: str,
+        controller_mode: str,
+        brain_state: str,
+        n_mice: int,
+        ctx: Mapping[str, Any],
+        seed: int,
+    ) -> None:
+        from annolid.simulation.mouse_brain import (
+            MouseBrainMuJoCoController,
+            MouseBrainState,
+            MouseWholeBrainSimulator,
+            OptogeneticPerturbation,
+            build_canonical_mouse_connectome,
+        )
+
+        self.task = task
+        self.controller_mode = controller_mode
+        self.n_mice = int(n_mice)
+        self.ctx = dict(ctx)
+        self.conn = build_canonical_mouse_connectome("core_38")
+        self.hud_idx = [self.conn.index_of(r) for r in self.HUD_REGIONS]
+
+        dynamics = (
+            "spiking_lif" if controller_mode == "whole_brain_spiking_lif" else "rate_ei"
+        )
+        st = MouseBrainState.from_name(brain_state)
+
+        self.brains = [
+            MouseWholeBrainSimulator(
+                connectome=self.conn,
+                dynamics=dynamics,
+                bilateral=True,
+                seed=int(seed) + i,
+            )
+            for i in range(self.n_mice)
+        ]
+        self.bctrls = [
+            MouseBrainMuJoCoController(self.brains[i], state=st)
+            for i in range(self.n_mice)
+        ]
+
+        if controller_mode == "whole_brain_lsnr_silenced":
+            self.perturbations: Tuple[Any, ...] = (
+                OptogeneticPerturbation(
+                    region="SNr",
+                    mode="silence",
+                    hemisphere="left",
+                    strength=1.0,
+                    start_sec=0.25,
+                ),
+            )
+        elif controller_mode == "whole_brain_dead_brain":
+            self.perturbations = tuple(
+                OptogeneticPerturbation(rg.acronym, "silence", "bilateral", 1.0)
+                for rg in self.conn.regions
+            )
+        else:
+            self.perturbations = ()
+
+        # Task-specific interactive object tracking (mirroring heuristic policies)
+        self.pellets = [
+            np.asarray(p, dtype=np.float64) for p in self.ctx.get("pellets", [])
+        ]
+        self.collect_radius = float(self.ctx.get("collect_radius", 0.055))
+        self.collected = [False] * len(self.pellets)
+        self.collection_times: List[float] = []
+        self.pellet_collected_times: List[Optional[float]] = [None] * len(self.pellets)
+        self.eat_timer = 0.0
+
+        self.baited_arm = str(self.ctx.get("baited_arm", "left"))
+        self.reward_xy = np.asarray(
+            self.ctx.get("reward_xy", (-0.16, 0.10)), dtype=np.float64
+        )
+        self.reward_collected = False
+        self.reward_collected_time: Optional[float] = None
+        self.vte_elapsed = 0.0
+        self.choice_time: Optional[float] = None
+        self._tmaze_vte_done = False
+        self._tmaze_vte_timer = 0.0
+        self.head_dip_bouts = 0
+        self._in_open_edge = False
+        self.last_brain_diag: Dict[str, Any] = {}
+
+        # Natural murine exploratory schedules (all routed strictly via peripheral sensory cues)
+        half = float(self.ctx.get("half", 0.21))
+        margin = max(0.065, half - 0.068)
+        self._of_waypoints = [
+            (margin, -margin),
+            (margin, margin),
+            (0.0, 0.02),
+            (-margin, margin),
+            (-margin, -margin),
+            (0.04, -0.03),
+        ]
+        self._of_wp_idx = 0
+        self._of_pause_timer = 0.0
+        self._nor_phase_idx = 0
+        self._nor_dwell_timer = 0.0
+        self._epm_waypoints = [
+            (0.0, 0.0),
+            (0.0, 0.135),
+            (0.0, 0.0),
+            (0.14, 0.0),
+            (0.0, 0.0),
+            (-0.14, 0.0),
+        ]
+        self._epm_wp_idx = 0
+        self._epm_dwell_timer = 0.0
+        self._social_dwell_timer = 0.0
+        self._partner_waypoints = [
+            (0.04, 0.04),
+            (-0.04, 0.09),
+            (-0.08, -0.02),
+            (0.06, -0.07),
+        ]
+        self._partner_wp_idx = 0
+
+    def step(
+        self,
+        poses: Sequence[Mapping[str, Any]],
+        t_sec: float,
+        dt: float,
+        model: Any,
+        data: Any,
+    ) -> Tuple[List[MouseMotorCommand], List[str], Dict[str, Any]]:
+        mujoco = require_mujoco()
+        cmds: List[MouseMotorCommand] = []
+        lbls: List[str] = []
+        bout0: Optional[Dict[str, Any]] = None
+
+        for i in range(self.n_mice):
+            p = poses[i]
+            px, py = float(p["pos"][0]), float(p["pos"][1])
+            nose_xy = np.asarray(p.get("nose_pos", p["pos"])[:2], dtype=np.float64)
+            yaw = float(p["yaw"])
+            vis_l = vis_r = olf_l = olf_r = threat = novelty = goal_b = 0.0
+            near_target = False
+
+            if self.task == "open_field":
+                # Natural intermittent murine exploration (perimeter thigmotaxis + center visits)
+                # Note: under L-SNr silencing, leave goal_bearing_rad=0 so spontaneous basal-ganglia
+                # disinhibition asymmetry is cleanly observable without external target bias.
+                dist_c = math.hypot(px, py)
+                threat = max(0.0, (0.18 - dist_c) / 0.18) * 0.22
+                novelty = 0.28
+                if self.controller_mode not in (
+                    "whole_brain_lsnr_silenced",
+                    "whole_brain_dead_brain",
+                ):
+                    if self._of_pause_timer > 0.0:
+                        self._of_pause_timer = max(0.0, self._of_pause_timer - dt)
+                        olf_l = olf_r = (
+                            2.0  # triggers natural brief sniff pause via OLF
+                        )
+                        near_target = True
+                    else:
+                        tx, ty = self._of_waypoints[
+                            self._of_wp_idx % len(self._of_waypoints)
+                        ]
+                        dx, dy = tx - px, ty - py
+                        d_wp = math.hypot(dx, dy)
+                        if d_wp < 0.055:
+                            self._of_wp_idx += 1
+                            self._of_pause_timer = 0.45
+                        else:
+                            goal_b = _wrap_angle(math.atan2(dy, dx) - yaw)
+            elif self.task == "novel_object":
+                # Alternate investigation between novel & familiar objects with stronger novel salience
+                nov = np.asarray(
+                    self.ctx.get("novel_xy", (0.10, 0.05)), dtype=np.float64
+                )
+                fam = np.asarray(
+                    self.ctx.get("familiar_xy", (-0.10, 0.05)), dtype=np.float64
+                )
+                is_nov = (self._nor_phase_idx % 3) != 1
+                obj = nov if is_nov else fam
+                dx, dy = float(obj[0]) - px, float(obj[1]) - py
+                d_body = math.hypot(dx, dy)
+                d_nose = float(np.linalg.norm(nose_xy - obj))
+                goal_b = _wrap_angle(math.atan2(dy, dx) - yaw)
+                novelty = float(np.clip(1.0 - d_body / 0.34, 0.15, 1.0)) * (
+                    1.0 if is_nov else 0.55
+                )
+                if self._nor_dwell_timer > 0.0:
+                    self._nor_dwell_timer = max(0.0, self._nor_dwell_timer - dt)
+                    olf_l = olf_r = (
+                        2.1  # authentic investigative sniffing pause via OLF
+                    )
+                    near_target = True
+                    if self._nor_dwell_timer <= 0.0:
+                        self._nor_phase_idx += 1
+                elif d_nose < 0.068:
+                    self._nor_dwell_timer = 1.35 if is_nov else 0.65
+                    olf_l = olf_r = 2.1
+                    near_target = True
+                else:
+                    olf_l = olf_r = float(np.clip((0.12 - d_nose) / 0.12, 0.0, 0.40))
+            elif self.task == "foraging":
+                best_i = -1
+                best_d = float("inf")
+                for pi, p_xy in enumerate(self.pellets):
+                    if self.collected[pi]:
+                        continue
+                    d_p = float(np.linalg.norm(nose_xy - p_xy))
+                    if d_p < best_d:
+                        best_d = d_p
+                        best_i = pi
+                if best_i >= 0 and best_d < max(self.collect_radius, 0.052):
+                    self.collected[best_i] = True
+                    t_col = round(float(t_sec), 3)
+                    self.collection_times.append(t_col)
+                    self.pellet_collected_times[best_i] = t_col
+                    self.eat_timer = 0.70
+                    bid = mujoco.mj_name2id(
+                        model, mujoco.mjtObj.mjOBJ_BODY, f"pellet_{best_i}"
+                    )
+                    if bid >= 0:
+                        model.body_pos[bid, 2] = -0.50
+                        mujoco.mj_forward(model, data)
+                if self.eat_timer > 0.0 and i == 0:
+                    self.eat_timer = max(0.0, self.eat_timer - dt)
+                    near_target = True
+                    olf_l = olf_r = 2.15  # authentic pellet eating/sniffing pause
+                elif best_i >= 0:
+                    tgt = self.pellets[best_i]
+                    dx, dy = float(tgt[0]) - px, float(tgt[1]) - py
+                    d = math.hypot(dx, dy)
+                    goal_b = _wrap_angle(math.atan2(dy, dx) - yaw)
+                    olf_l = olf_r = float(np.clip((0.10 - d) / 0.10, 0.0, 0.35))
+                    novelty = 0.35
+                    near_target = d < 0.060
+                else:
+                    # All pellets eaten: calm post-foraging arena exploration
+                    tx, ty = self._of_waypoints[
+                        self._of_wp_idx % len(self._of_waypoints)
+                    ]
+                    if math.hypot(tx - px, ty - py) < 0.06:
+                        self._of_wp_idx += 1
+                    goal_b = _wrap_angle(math.atan2(ty - py, tx - px) - yaw)
+                    novelty = 0.20
+            elif self.task == "elevated_plus_maze":
+                arm_w = float(self.ctx.get("arm_w", 0.036))
+                if abs(py) > arm_w and abs(px) < arm_w * 1.4:
+                    threat = min(0.42, abs(py) / 0.35)
+                    if abs(py) > 0.115:
+                        if not self._in_open_edge:
+                            self.head_dip_bouts += 1
+                            self._in_open_edge = True
+                    else:
+                        self._in_open_edge = False
+                else:
+                    novelty = 0.28
+                    self._in_open_edge = False
+                if self._epm_dwell_timer > 0.0:
+                    self._epm_dwell_timer = max(0.0, self._epm_dwell_timer - dt)
+                    olf_l = olf_r = 2.05
+                    near_target = True
+                else:
+                    tx, ty = self._epm_waypoints[
+                        self._epm_wp_idx % len(self._epm_waypoints)
+                    ]
+                    d_wp = math.hypot(tx - px, ty - py)
+                    if d_wp < 0.036:
+                        self._epm_wp_idx += 1
+                        if abs(ty) > 0.10:
+                            self._epm_dwell_timer = (
+                                0.75  # cautious open-arm head-dip pause
+                            )
+                    else:
+                        goal_b = _wrap_angle(math.atan2(ty - py, tx - px) - yaw)
+            elif self.task == "t_maze":
+                if not self.reward_collected:
+                    d_rew = float(np.linalg.norm(nose_xy - self.reward_xy))
+                    if d_rew < 0.052:
+                        self.reward_collected = True
+                        self.reward_collected_time = round(float(t_sec), 3)
+                        bid = mujoco.mj_name2id(
+                            model, mujoco.mjtObj.mjOBJ_BODY, "reward_pellet"
+                        )
+                        if bid >= 0:
+                            model.body_pos[bid, 2] = -0.50
+                            mujoco.mj_forward(model, data)
+                if self.reward_collected:
+                    olf_l = olf_r = 2.15  # eat reward pellet at goal arm
+                    near_target = True
+                elif not self._tmaze_vte_done and py >= -0.025:
+                    # Deliberate VTE head scanning pause at choice point (CA1-driven)
+                    if self._tmaze_vte_timer <= 0.0:
+                        self._tmaze_vte_timer = 0.90
+                    self._tmaze_vte_timer = max(0.0, self._tmaze_vte_timer - dt)
+                    self.vte_elapsed += dt
+                    novelty = 2.6  # elevates CA1 above VTE threshold naturally
+                    if self._tmaze_vte_timer <= 0.0:
+                        self._tmaze_vte_done = True
+                        self.choice_time = round(float(t_sec), 3)
+                else:
+                    if py < -0.015:
+                        tx, ty = 0.0, 0.015
+                    else:
+                        tx, ty = float(self.reward_xy[0]), float(self.reward_xy[1])
+                    dx, dy = tx - px, ty - py
+                    goal_b = _wrap_angle(math.atan2(dy, dx) - yaw)
+                    novelty = 0.35 if abs(py) < 0.05 else 0.22
+                    olf_l = olf_r = 0.28 if py >= -0.02 else 0.10
+            elif self.task == "social_dyad" and self.n_mice >= 2:
+                other = poses[1 - i]
+                other_nose = np.asarray(
+                    other.get("nose_pos", other["pos"])[:2], dtype=np.float64
+                )
+                dx = float(other["pos"][0]) - px
+                dy = float(other["pos"][1]) - py
+                d_body = math.hypot(dx, dy)
+                d_nn = float(np.linalg.norm(nose_xy - other_nose))
+                novelty = float(np.clip(1.0 - d_body / 0.34, 0.20, 1.0))
+                if i == 0:
+                    # Resident approaches smoothly, pauses for 1.6s nose-to-nose greeting,
+                    # then transitions gracefully into reciprocal social following.
+                    if (
+                        d_nn < 0.062 or d_body < 0.095
+                    ) and self._social_dwell_timer < 1.6:
+                        self._social_dwell_timer += dt
+                        goal_b = _wrap_angle(
+                            math.atan2(other_nose[1] - py, other_nose[0] - px) - yaw
+                        )
+                        olf_l = olf_r = (
+                            2.1  # respectful sniffing pause (prevents crash!)
+                        )
+                        near_target = True
+                    else:
+                        if d_body > 0.16:
+                            self._social_dwell_timer = 0.0
+                        # Follow toward partner's flank/rump during social following
+                        tgt_xy = (
+                            other["pos"][:2]
+                            if self._social_dwell_timer >= 1.6
+                            else other_nose
+                        )
+                        goal_b = _wrap_angle(
+                            math.atan2(float(tgt_xy[1]) - py, float(tgt_xy[0]) - px)
+                            - yaw
+                        )
+                        olf_l = olf_r = float(
+                            np.clip((0.13 - d_body) / 0.13, 0.0, 0.25)
+                        )
+                else:
+                    # Partner greets briefly when very close, then roams so resident can follow
+                    if (
+                        d_nn < 0.064 or d_body < 0.092
+                    ) and self._social_dwell_timer < 1.5:
+                        goal_b = _wrap_angle(
+                            math.atan2(other_nose[1] - py, other_nose[0] - px) - yaw
+                        )
+                        olf_l = olf_r = 2.1
+                        near_target = True
+                    else:
+                        tx, ty = self._partner_waypoints[
+                            self._partner_wp_idx % len(self._partner_waypoints)
+                        ]
+                        if math.hypot(tx - px, ty - py) < 0.055:
+                            self._partner_wp_idx += 1
+                        goal_b = _wrap_angle(math.atan2(ty - py, tx - px) - yaw)
+                        olf_l = olf_r = 0.12
+
+            cmd, bout = self.bctrls[i].step_and_decode(
+                p,
+                visual_left=vis_l,
+                visual_right=vis_r,
+                olfactory_left=olf_l,
+                olfactory_right=olf_r,
+                threat_level=threat,
+                novelty_level=novelty,
+                goal_bearing_rad=goal_b,
+                perturbations=self.perturbations if i == 0 else (),
+                control_dt=dt,
+            )
+            cmds.append(cmd)
+            if i == 0:
+                bout0 = bout
+
+            spd = float(p.get("horiz_speed", 0.0))
+            if self.controller_mode == "whole_brain_dead_brain":
+                lbl = "freeze"
+            elif cmd.mode == "vte_scan":
+                lbl = "vte_scan"
+            elif cmd.mode == "sniff" or (near_target and spd < 0.05):
+                lbl = (
+                    "head_dip"
+                    if (self._in_open_edge and self.task == "elevated_plus_maze")
+                    else ("nose_sniff" if self.task == "social_dyad" else "sniff")
+                )
+            elif self._in_open_edge and self.task == "elevated_plus_maze":
+                lbl = "head_dip"
+            elif self.task == "social_dyad" and spd >= 0.04:
+                lbl = "social_follow"
+            elif spd >= 0.11:
+                lbl = "trot"
+            elif spd >= 0.025:
+                lbl = "walk"
+            else:
+                lbl = "rest"
+            lbls.append(lbl)
+
+        assert bout0 is not None
+        re0 = np.asarray(bout0["rates_e"], dtype=np.float64)
+        rates_top = {
+            reg: round(0.5 * (float(re0[0, idx]) + float(re0[1, idx])), 4)
+            for reg, idx in zip(self.HUD_REGIONS, self.hud_idx)
+        }
+        snr_idx = self.conn.index_of("SNr")
+        scm_idx = self.conn.index_of("SCm")
+        mrn_idx = self.conn.index_of("MRN")
+        diag = {
+            "controller_mode": self.controller_mode,
+            "dynamics": self.brains[0].dynamics,
+            "rates_top12": rates_top,
+            "left_snr": round(float(re0[0, snr_idx]), 4),
+            "right_snr": round(float(re0[1, snr_idx]), 4),
+            "left_scm": round(float(re0[0, scm_idx]), 4),
+            "right_scm": round(float(re0[1, scm_idx]), 4),
+            "left_mrn": round(float(re0[0, mrn_idx]), 4),
+            "right_mrn": round(float(re0[1, mrn_idx]), 4),
+            "spikes_this_step": int(bout0.get("spikes_this_step", 0)),
+            "total_spikes": int(bout0.get("total_spikes", 0)),
+        }
+        self.last_brain_diag = diag
+        return cmds, lbls, diag
+
+
 def run_mouse_behavior_task(
     config: MouseBehaviorTaskConfig | None = None,
     *,
@@ -1096,6 +1603,7 @@ def run_mouse_behavior_task(
     mujoco = require_mujoco()
     cfg = config or MouseBehaviorTaskConfig()
     task = normalize_mouse_task(cfg.task)
+    controller_mode = normalize_mouse_controller(cfg.controller_mode)
     strain = normalize_mouse_strain(cfg.strain)
     partner_strain = (
         normalize_mouse_strain(cfg.partner_strain) if task == "social_dyad" else None
@@ -1116,13 +1624,47 @@ def run_mouse_behavior_task(
     dt = max(0.004, float(cfg.control_dt))
     n_steps = max(1, int(round(float(cfg.duration_sec) / dt)))
 
-    # Instantiate task policy
-    of_policy = _OpenFieldPolicy(ctx, cfg.seed) if task == "open_field" else None
-    nor_policy = _NovelObjectPolicy(ctx, cfg.seed) if task == "novel_object" else None
-    forage_policy = _ForagingPolicy(ctx) if task == "foraging" else None
-    epm_policy = _ElevatedPlusMazePolicy(ctx) if task == "elevated_plus_maze" else None
-    tmaze_policy = _TMazePolicy(ctx) if task == "t_maze" else None
-    social_policy = _SocialDyadPolicy(ctx) if task == "social_dyad" else None
+    # Instantiate task policy or Allen whole-brain controller
+    brain_controller = (
+        _WholeBrainTaskController(
+            task=task,
+            controller_mode=controller_mode,
+            brain_state=cfg.brain_state,
+            n_mice=len(agents),
+            ctx=ctx,
+            seed=int(cfg.seed),
+        )
+        if controller_mode != "heuristic"
+        else None
+    )
+    of_policy = (
+        _OpenFieldPolicy(ctx, cfg.seed)
+        if (brain_controller is None and task == "open_field")
+        else None
+    )
+    nor_policy = (
+        _NovelObjectPolicy(ctx, cfg.seed)
+        if (brain_controller is None and task == "novel_object")
+        else None
+    )
+    forage_policy = (
+        _ForagingPolicy(ctx)
+        if (brain_controller is None and task == "foraging")
+        else None
+    )
+    epm_policy = (
+        _ElevatedPlusMazePolicy(ctx)
+        if (brain_controller is None and task == "elevated_plus_maze")
+        else None
+    )
+    tmaze_policy = (
+        _TMazePolicy(ctx) if (brain_controller is None and task == "t_maze") else None
+    )
+    social_policy = (
+        _SocialDyadPolicy(ctx)
+        if (brain_controller is None and task == "social_dyad")
+        else None
+    )
 
     frames: List[Dict[str, Any]] = []
     primary_labels: List[str] = []
@@ -1157,7 +1699,12 @@ def run_mouse_behavior_task(
         cur_poses = [ctrl.read_pose(data, h) for ctrl, h in zip(controllers, handles)]
         cur_kps = [extract_mouse_keypoints_3d(data, h) for h in handles]
 
-        if task == "open_field" and of_policy is not None:
+        brain_diag: Optional[Dict[str, Any]] = None
+        if brain_controller is not None:
+            cmds, lbls, brain_diag = brain_controller.step(
+                cur_poses, t_sec, dt, model, data
+            )
+        elif task == "open_field" and of_policy is not None:
             cmd0, lbl0 = of_policy.step(cur_poses[0], t_sec, dt)
             cmds, lbls = [cmd0], [lbl0]
         elif task == "novel_object" and nor_policy is not None:
@@ -1296,6 +1843,8 @@ def run_mouse_behavior_task(
                 }
                 for i in range(len(agents))
             }
+        if brain_diag is not None:
+            frame_rec["brain"] = brain_diag
         frames.append(frame_rec)
 
         if frame_callback is not None:
@@ -1309,6 +1858,7 @@ def run_mouse_behavior_task(
 
     metrics: Dict[str, Any] = {
         "task": task,
+        "controller_mode": controller_mode,
         "duration_sec": round(n_steps * dt, 3),
         "n_frames": n_steps,
         "total_distance_m": round(total_dist_m, 4),
@@ -1317,6 +1867,12 @@ def run_mouse_behavior_task(
         "behavior_fractions": _compute_behavior_fractions(primary_labels),
         "n_ethogram_bouts": len(ethogram_bouts),
     }
+    if brain_controller is not None:
+        metrics["brain_dynamics"] = brain_controller.brains[0].dynamics
+        metrics["dale_violations"] = int(
+            brain_controller.brains[0].count_dale_violations()
+        )
+        metrics["total_spikes"] = int(brain_controller.brains[0].total_spikes)
 
     if task == "open_field":
         metrics.update(
@@ -1345,21 +1901,22 @@ def run_mouse_behavior_task(
                 "min_dist_familiar_m": round(min_d_familiar, 4),
             }
         )
-    elif task == "foraging" and forage_policy is not None:
-        collected_n = sum(forage_policy.collected)
-        metrics.update(
-            {
-                "pellets_collected": collected_n,
-                "total_pellets": len(forage_policy.pellets),
-                "collection_times_sec": list(forage_policy.collection_times),
-                "first_pellet_latency_sec": (
-                    forage_policy.collection_times[0]
-                    if forage_policy.collection_times
-                    else None
-                ),
-            }
-        )
-    elif task == "elevated_plus_maze" and epm_policy is not None:
+    elif task == "foraging":
+        f_src = forage_policy if forage_policy is not None else brain_controller
+        if f_src is not None:
+            collected_n = sum(f_src.collected)
+            metrics.update(
+                {
+                    "pellets_collected": collected_n,
+                    "total_pellets": len(f_src.pellets),
+                    "collection_times_sec": list(f_src.collection_times),
+                    "first_pellet_latency_sec": (
+                        f_src.collection_times[0] if f_src.collection_times else None
+                    ),
+                }
+            )
+    elif task == "elevated_plus_maze":
+        e_src = epm_policy if epm_policy is not None else brain_controller
         elev = float(ctx["elev"])
         metrics.update(
             {
@@ -1368,19 +1925,21 @@ def run_mouse_behavior_task(
                 "center_time_pct": round(100.0 * epm_center_frames / n_steps, 2),
                 "open_arm_entries": epm_open_entries,
                 "closed_arm_entries": epm_closed_entries,
-                "head_dip_bouts": epm_policy.head_dip_bouts,
+                "head_dip_bouts": int(getattr(e_src, "head_dip_bouts", 0)),
                 "stayed_on_maze": bool(epm_min_z > elev - 0.02),
             }
         )
-    elif task == "t_maze" and tmaze_policy is not None:
+    elif task == "t_maze":
+        t_src = tmaze_policy if tmaze_policy is not None else brain_controller
+        baited = str(getattr(t_src, "baited_arm", ctx.get("baited_arm", "left")))
         metrics.update(
             {
-                "baited_arm": tmaze_policy.baited_arm,
+                "baited_arm": baited,
                 "chosen_arm": tmaze_chosen,
-                "correct_choice": bool(tmaze_chosen == tmaze_policy.baited_arm),
-                "vte_duration_sec": round(tmaze_policy.vte_elapsed, 3),
-                "choice_latency_sec": tmaze_policy.choice_time,
-                "reward_collected": bool(tmaze_policy.reward_collected),
+                "correct_choice": bool(tmaze_chosen == baited),
+                "vte_duration_sec": round(float(getattr(t_src, "vte_elapsed", 0.0)), 3),
+                "choice_latency_sec": getattr(t_src, "choice_time", None),
+                "reward_collected": bool(getattr(t_src, "reward_collected", False)),
             }
         )
     elif task == "social_dyad":
@@ -1419,15 +1978,18 @@ def run_mouse_behavior_task(
                 "investigate_radius": float(ctx["investigate_radius"]),
             }
         )
-    elif task == "foraging" and forage_policy is not None:
+    elif task == "foraging":
+        f_src = forage_policy if forage_policy is not None else brain_controller
         arena_meta.update(
             {
                 "half": float(ctx["half"]),
                 "pellets": [[float(x), float(y)] for x, y in ctx["pellets"]],
                 "pellet_collected_times_sec": list(
-                    forage_policy.pellet_collected_times
+                    getattr(
+                        f_src, "pellet_collected_times", [None] * len(ctx["pellets"])
+                    )
                 ),
-                "collection_times_sec": list(forage_policy.collection_times),
+                "collection_times_sec": list(getattr(f_src, "collection_times", [])),
             }
         )
     elif task == "elevated_plus_maze":
@@ -1438,7 +2000,8 @@ def run_mouse_behavior_task(
                 "arm_w": float(ctx["arm_w"]),
             }
         )
-    elif task == "t_maze" and tmaze_policy is not None:
+    elif task == "t_maze":
+        t_src = tmaze_policy if tmaze_policy is not None else brain_controller
         arena_meta.update(
             {
                 "baited_arm": str(ctx["baited_arm"]),
@@ -1446,7 +2009,9 @@ def run_mouse_behavior_task(
                 "arm_w": float(ctx["arm_w"]),
                 "stem_len": 0.28,
                 "goal_len": float(ctx["goal_len"]),
-                "reward_collected_time_sec": tmaze_policy.reward_collected_time,
+                "reward_collected_time_sec": getattr(
+                    t_src, "reward_collected_time", None
+                ),
             }
         )
     else:
@@ -1463,9 +2028,11 @@ def run_mouse_behavior_task(
         metadata={
             "species": "Mus musculus",
             "task": task,
+            "controller_mode": controller_mode,
             "task_description": MOUSE_TASK_DESCRIPTIONS[task],
             "strain": strain,
             "partner_strain": partner_strain,
+            "seed": int(cfg.seed),
             "arena": arena_meta,
             "keypoints": list(MOUSE_KEYPOINT_NAMES),
             "skeleton_edges": [list(e) for e in MOUSE_SKELETON_EDGES],
@@ -1555,6 +2122,7 @@ def export_task_annolid_ndjson(result: MouseTaskResult, out_path: str | Path) ->
         "format": "annolid-simulation-ndjson-v1",
         "adapter": "mouse_mujoco",
         "task": result.task,
+        "controller_mode": str(result.metadata.get("controller_mode") or "heuristic"),
         "strain": result.strain,
         "partner_strain": result.partner_strain,
         "arena": result.metadata.get("arena") or {"task": result.task},
@@ -1591,6 +2159,8 @@ def export_task_annolid_ndjson(result: MouseTaskResult, out_path: str | Path) ->
         }
         if "agents" in f:
             rec["otherData"]["simulation"]["agents"] = f["agents"]
+        if "brain" in f:
+            rec["otherData"]["simulation"]["diagnostics"]["brain"] = f["brain"]
         lines.append(json.dumps(rec))
     _atomic_write_text(target, "\n".join(lines) + "\n")
     return target
@@ -1761,7 +2331,9 @@ def render_mouse_task_video(
 
 
 __all__ = [
+    "MOUSE_CONTROLLER_DISPLAY_NAMES",
     "MOUSE_TASK_DESCRIPTIONS",
+    "SUPPORTED_MOUSE_CONTROLLERS",
     "SUPPORTED_MOUSE_TASKS",
     "MouseBehaviorTaskConfig",
     "MouseTaskResult",
@@ -1769,6 +2341,7 @@ __all__ = [
     "export_ethogram_boris_csv",
     "export_task_annolid_ndjson",
     "export_task_report_json",
+    "normalize_mouse_controller",
     "normalize_mouse_task",
     "render_mouse_task_video",
     "run_mouse_behavior_task",

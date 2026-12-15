@@ -31,12 +31,14 @@ from annolid.services.digital_twin_assets import (
 from annolid.services.simulation_studio import (
     FLYBODY_BEHAVIORS,
     MOUSE_CAMERA_PRESETS,
+    MOUSE_CONTROLLER_DISPLAY_NAMES,
     MOUSE_STRAIN_DISPLAY_NAMES,
     MOUSE_TASK_DESCRIPTIONS,
     MOUSE_TASK_DISPLAY_NAMES,
     MOUSE_TASK_READOUT_HINTS,
     POSE_REPLAY_BACKENDS,
     SIMULATOR_CATALOG,
+    SUPPORTED_MOUSE_CONTROLLERS,
     SUPPORTED_MOUSE_STRAINS,
     SUPPORTED_MOUSE_TASKS,
     MouseSimulationRunSummary,
@@ -248,6 +250,7 @@ class SimulationStudioDialog(QtWidgets.QDialog):
             export_annolid_ndjson=bool(self.export_ndjson_box.isChecked()),
             export_mjcf_xml=bool(self.export_mjcf_box.isChecked()),
             auto_download_assets=bool(self.auto_download_assets_box.isChecked()),
+            controller_mode=str(self.controller_combo.currentData() or "heuristic"),
         )
 
     # ------------------------------------------------------------------ #
@@ -428,6 +431,12 @@ class SimulationStudioDialog(QtWidgets.QDialog):
         form = QtWidgets.QFormLayout(params_group)
         form.setSpacing(6)
 
+        self.controller_combo = QtWidgets.QComboBox(params_group)
+        for ctrl_id in SUPPORTED_MOUSE_CONTROLLERS:
+            self.controller_combo.addItem(
+                MOUSE_CONTROLLER_DISPLAY_NAMES.get(ctrl_id, ctrl_id), ctrl_id
+            )
+
         self.strain_combo = QtWidgets.QComboBox(params_group)
         self.partner_strain_combo = QtWidgets.QComboBox(params_group)
         for strain in SUPPORTED_MOUSE_STRAINS:
@@ -458,6 +467,7 @@ class SimulationStudioDialog(QtWidgets.QDialog):
         for cam_label, cam_id, _split in MOUSE_CAMERA_PRESETS:
             self.camera_combo.addItem(cam_label, cam_id)
 
+        form.addRow(self.tr("Neural Controller"), self.controller_combo)
         form.addRow(self.tr("Mouse Strain"), self.strain_combo)
         form.addRow(self.tr("Partner Strain"), self.partner_strain_combo)
         form.addRow(self.tr("Duration"), self.duration_spin)

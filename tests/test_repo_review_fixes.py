@@ -62,6 +62,8 @@ def test_lean_install_entrypoints_import_without_optional_extras() -> None:
             "annolid.colab.service",
             "annolid.sim2real",
             "annolid.services.training_monitor_cli",
+            "annolid.simulation",
+            "annolid.simulation.mouse_brain",
             "annolid.simulation.mouse_mujoco_atlas",
             "annolid.segmentation.mouse_part_network",
         ]

@@ -2,7 +2,7 @@
 
 Bridges Annolid's Blender hyper-realistic mouse digital twin (``agouti``, ``c57bl6``,
 ``balbc``) into real MuJoCo rigid-body physics at real murine scale (~8.5 cm
-nose-to-rump body, ~8.2 cm articulated tail, ~28 g mass, 14 canonical Annolid
+nose-to-rump body, ~8.2 cm articulated tail, 30.54 g compiled mass, 14 canonical Annolid
 keypoint sites, paw contact sensors, whisker rangefinders, and vestibular sensors).
 
 This module intentionally avoids top-level imports of ``mujoco`` so lean Annolid
@@ -24,7 +24,7 @@ MOUSE_MUJOCO_METADATA: Dict[str, Any] = {
     "species": "Mus musculus",
     "body_length_m": 0.085,
     "tail_length_m": 0.082,
-    "nominal_mass_kg": 0.028,
+    "nominal_mass_kg": 0.03054,
     "actuated_dofs": 26,
     "physics_dt": 0.002,
     "control_dt": 0.02,
@@ -770,9 +770,9 @@ def build_mouse_mjcf(
                   {whiskers_xml}
                   <geom name="{prefix}col_head" type="capsule" fromto="0.002 0 0.000 0.019 0 -0.0020" size="0.0062" friction="0.50 0.01 0.005" mass="0" group="{cg}"/>
                   <site name="{prefix}kp_nose" pos="0.0250 0 -0.0026" size="0.0015" rgba="1 0.2 0.6 0.0"/>
-                  <site name="{prefix}whisker_center" pos="0.0252 0 -0.0020" zaxis="1 0 0" size="0.0010" rgba="1 1 0 0.0"/>
-                  <site name="{prefix}whisker_left" pos="0.0215 0.0048 -0.0015" zaxis="0.78 0.62 0" size="0.0010" rgba="1 1 0 0.0"/>
-                  <site name="{prefix}whisker_right" pos="0.0215 -0.0048 -0.0015" zaxis="0.78 -0.62 0" size="0.0010" rgba="1 1 0 0.0"/>
+                  <site name="{prefix}whisker_center" pos="0.0252 0 -0.0010" zaxis="0.96 0 0.28" size="0.0010" rgba="1 1 0 0.0"/>
+                  <site name="{prefix}whisker_left" pos="0.0215 0.0048 -0.0008" zaxis="0.77 0.61 0.20" size="0.0010" rgba="1 1 0 0.0"/>
+                  <site name="{prefix}whisker_right" pos="0.0215 -0.0048 -0.0008" zaxis="0.77 -0.61 0.20" size="0.0010" rgba="1 1 0 0.0"/>
                   <body name="{prefix}ear_L" pos="0.0015 0.0066 0.0052">
                     <inertial pos="0 0.002 0.004" mass="0.00012" diaginertia="4e-9 4e-9 4e-9"/>
                     <joint name="{prefix}ear_L_pitch" type="hinge" axis="0 1 0" range="-0.45 0.45" damping="0.0008" armature="0.00004"/>
@@ -1078,10 +1078,10 @@ class MouseSpinalCPGController:
         """Read current pelvis position, orientation, heading, velocity, contacts & whiskers."""
         q0 = handles.root_qpos_adr
         v0 = handles.root_qvel_adr
-        pos = np.asarray(data.qpos[q0 : q0 + 3], dtype=np.float64)
-        quat = np.asarray(data.qpos[q0 + 3 : q0 + 7], dtype=np.float64)
-        linvel = np.asarray(data.qvel[v0 : v0 + 3], dtype=np.float64)
-        angvel = np.asarray(data.qvel[v0 + 3 : v0 + 6], dtype=np.float64)
+        pos = np.asarray(data.qpos[q0 : q0 + 3], dtype=np.float64).copy()
+        quat = np.asarray(data.qpos[q0 + 3 : q0 + 7], dtype=np.float64).copy()
+        linvel = np.asarray(data.qvel[v0 : v0 + 3], dtype=np.float64).copy()
+        angvel = np.asarray(data.qvel[v0 + 3 : v0 + 6], dtype=np.float64).copy()
         roll, pitch, yaw = quat_to_euler_xyz(quat)
 
         fwd_xy = np.array([math.cos(yaw), math.sin(yaw)], dtype=np.float64)
@@ -1099,7 +1099,7 @@ class MouseSpinalCPGController:
 
         nose_sid = handles.keypoint_site_ids.get("nose", -1)
         nose_pos = (
-            np.asarray(data.site_xpos[nose_sid], dtype=np.float64)
+            np.asarray(data.site_xpos[nose_sid], dtype=np.float64).copy()
             if nose_sid >= 0
             else pos + np.array([math.cos(yaw) * 0.055, math.sin(yaw) * 0.055, 0.0])
         )
@@ -1233,11 +1233,11 @@ class MouseSpinalCPGController:
             # Alert olfactory investigation: 6.8 Hz nose bobbing, forward reach, perked ears
             bob = math.sin(self.sniff_phase)
             sway = math.sin(self.sniff_phase * 0.35)
-            q["lumbar_pitch"] = 0.06
-            q["thorax_pitch"] = 0.12
-            q["neck_pitch"] = 0.14 + 0.08 * bob
+            q["lumbar_pitch"] = 0.01
+            q["thorax_pitch"] = 0.02
+            q["neck_pitch"] = 0.03 + 0.025 * bob
             q["head_pitch"] = _clamp(
-                0.16 + 0.14 * bob + cmd.head_pitch_bias, -0.55, 0.55
+                0.03 + 0.025 * bob + cmd.head_pitch_bias, -0.35, 0.35
             )
             q["neck_yaw"] = _clamp(0.18 * sway + cmd.head_yaw_bias * 0.55, -0.55, 0.55)
             q["head_yaw"] = _clamp(0.24 * sway + cmd.head_yaw_bias, -0.65, 0.65)
@@ -1355,7 +1355,7 @@ class MouseSpinalCPGController:
             abs(float(linvel[2])) < 0.12 and pose["pos"][2] > -0.01
         )
 
-        # Inertia-calibrated vestibular-spinal reflexes (~28g mouse: Ixx~4e-6, Iyy~1.8e-5, mg~0.28N)
+        # Inertia-calibrated vestibular-spinal reflexes (30.54g mouse: Ixx~4e-6, Iyy~1.8e-5, mg~0.30N)
         fx, fy, fz = 0.0, 0.0, 0.0
         tx, ty, tz = 0.0, 0.0, 0.0
 
@@ -1370,16 +1370,28 @@ class MouseSpinalCPGController:
         w_roll_local = cy * angvel[0] + sy * angvel[1]
         w_pitch_local = -sy * angvel[0] + cy * angvel[1]
 
-        tau_roll = _clamp(-0.0024 * roll - 0.00026 * w_roll_local, -0.0035, 0.0035)
+        tau_roll = _clamp(-0.0024 * roll - 0.00038 * w_roll_local, -0.0040, 0.0040)
         tau_pitch = _clamp(
-            -0.022 * (pitch - target_pitch) - 0.0016 * w_pitch_local, -0.016, 0.016
+            -0.014 * (pitch - target_pitch) - 0.0012 * w_pitch_local, -0.010, 0.010
         )
         tx = cy * tau_roll - sy * tau_pitch
         ty = sy * tau_roll + cy * tau_pitch
 
         if grounded:
+            # Attenuate forward drive during roll tilt or nose-down stumble to prevent vault flips
+            roll_scale = _clamp(
+                1.0 - 1.6 * abs(roll) - 1.5 * max(0.0, pitch - 0.12), 0.0, 1.0
+            )
+            desired_yaw_rate = (
+                _clamp(float(cmd.turn_rate_rad_s), -3.5, 3.5)
+                if mode in ("walk", "trot", "sniff", "vte_scan")
+                else 0.0
+            )
+            # Natural murine turn-speed coupling: decelerate smoothly into tight arcs
+            # to suppress sideways skidding while preserving crisp forward glides.
+            turn_brake = 1.0 / (1.0 + 0.22 * abs(desired_yaw_rate))
             desired_spd = (
-                max(0.0, float(cmd.target_speed_mps))
+                max(0.0, float(cmd.target_speed_mps)) * roll_scale * turn_brake
                 if mode in ("walk", "trot")
                 else 0.0
             )
@@ -1388,19 +1400,15 @@ class MouseSpinalCPGController:
             lat_spd = float(np.dot(linvel[:2], lat_vec))
 
             stride_pulse = (
-                1.0 + 0.14 * math.sin(2.0 * self.phase) if desired_spd > 0.01 else 1.0
+                1.0 + 0.10 * math.sin(2.0 * self.phase) if desired_spd > 0.01 else 1.0
             )
-            f_fwd = _clamp(3.0 * fwd_err * stride_pulse, -0.38, 0.50)
-            f_lat = _clamp(-1.4 * lat_spd, -0.24, 0.24)
+            f_fwd = _clamp(2.0 * fwd_err * stride_pulse, -0.20, 0.24)
+            # Calibrated lateral paw traction suppresses sideways crab-slip without solver bounce
+            f_lat = _clamp(-1.5 * lat_spd, -0.16, 0.16)
             fx = cy * f_fwd - sy * f_lat
             fy = sy * f_fwd + cy * f_lat
 
-            desired_yaw_rate = (
-                _clamp(float(cmd.turn_rate_rad_s), -3.5, 3.5)
-                if mode in ("walk", "trot", "sniff", "vte_scan")
-                else 0.0
-            )
-            tz = _clamp(0.0055 * (desired_yaw_rate - angvel[2]), -0.0085, 0.0085)
+            tz = _clamp(0.0056 * (desired_yaw_rate - angvel[2]), -0.0085, 0.0085)
 
             if mode == "rear":
                 elev = _clamp(

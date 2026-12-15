@@ -38,13 +38,16 @@ from annolid.simulation.mouse_mujoco import (
     normalize_mouse_strain,
 )
 from annolid.simulation.mouse_mujoco_tasks import (
+    MOUSE_CONTROLLER_DISPLAY_NAMES,
     MOUSE_TASK_DESCRIPTIONS,
+    SUPPORTED_MOUSE_CONTROLLERS,
     SUPPORTED_MOUSE_TASKS,
     MouseBehaviorTaskConfig,
     MouseTaskResult,
     export_ethogram_boris_csv,
     export_task_annolid_ndjson,
     export_task_report_json,
+    normalize_mouse_controller,
     normalize_mouse_task,
     render_mouse_task_video,
     run_mouse_behavior_task,
@@ -451,6 +454,7 @@ class MouseSimulationStudioRequest:
     export_annolid_ndjson: bool = True
     export_mjcf_xml: bool = True
     auto_download_assets: bool = True
+    controller_mode: str = "heuristic"
 
 
 @dataclass
@@ -480,6 +484,15 @@ def _check_canceled(cancel_event: Any | None) -> None:
             raise InterruptedError("Simulation canceled by user.")
 
 
+def _run_artifact_tag(
+    task: str, strain: str, controller_mode: str = "heuristic"
+) -> str:
+    ctrl = normalize_mouse_controller(controller_mode)
+    if ctrl == "heuristic":
+        return f"{task}_{strain}"
+    return f"{task}_{strain}_{ctrl}"
+
+
 def _export_single_task_artifacts(
     result: MouseTaskResult,
     *,
@@ -487,7 +500,10 @@ def _export_single_task_artifacts(
     request: MouseSimulationStudioRequest,
     media_paths: Sequence[Path],
 ) -> MouseSimulationRunSummary:
-    tag = f"{result.task}_{result.strain}"
+    ctrl_mode = str(
+        result.metadata.get("controller_mode") or request.controller_mode or "heuristic"
+    )
+    tag = _run_artifact_tag(result.task, result.strain, ctrl_mode)
     report_path = export_task_report_json(
         result, out_dir / "reports" / f"{tag}_report.json"
     )
@@ -603,6 +619,7 @@ def run_mouse_mujoco_studio_batch(
         prog(base_pct, f"Running {label} ({idx + 1}/{total_tasks})…")
         log(f"[{idx + 1}/{total_tasks}] Running {label} (strain={strain})…")
 
+        controller_mode = normalize_mouse_controller(request.controller_mode)
         cfg = MouseBehaviorTaskConfig(
             task=task_name,
             strain=strain,
@@ -611,12 +628,13 @@ def run_mouse_mujoco_studio_batch(
             control_dt=max(0.004, float(request.control_dt)),
             seed=int(request.seed),
             mesh_dir=mesh_dir,
+            controller_mode=controller_mode,
         )
 
         n_steps = max(1, int(round(cfg.duration_sec / cfg.control_dt)))
         media_paths: List[Path] = []
         if request.render_video:
-            tag = f"{task_name}_{strain}"
+            tag = _run_artifact_tag(task_name, strain, controller_mode)
             result, media_paths = render_mouse_task_video(
                 cfg,
                 out_video=out_dir / "videos" / f"{tag}.mp4",
@@ -796,7 +814,11 @@ def discover_simulation_runs(root_dir: str | Path) -> List[MouseSimulationRunSum
         task = str(metrics.get("task") or meta.get("task") or "open_field")
         strain = str(meta.get("strain") or "agouti")
         partner = meta.get("partner_strain")
-        tag = f"{task}_{strain}"
+        tag = (
+            rep.stem[: -len("_report")]
+            if rep.stem.endswith("_report")
+            else f"{task}_{strain}"
+        )
         kf_dir = root / "keyframes"
         keyframes = sorted(kf_dir.glob(f"{tag}_kf*.png")) if kf_dir.is_dir() else []
         runs.append(
@@ -930,6 +952,7 @@ __all__ = [
     "DEFAULT_MOUSE_SIM_OUTPUT_REL",
     "FLYBODY_BEHAVIORS",
     "MOUSE_CAMERA_PRESETS",
+    "MOUSE_CONTROLLER_DISPLAY_NAMES",
     "MOUSE_STRAIN_DISPLAY_NAMES",
     "MOUSE_STRAIN_PALETTES",
     "MOUSE_TASK_DESCRIPTIONS",
@@ -937,6 +960,7 @@ __all__ = [
     "MOUSE_TASK_READOUT_HINTS",
     "POSE_REPLAY_BACKENDS",
     "SIMULATOR_CATALOG",
+    "SUPPORTED_MOUSE_CONTROLLERS",
     "SUPPORTED_MOUSE_STRAINS",
     "SUPPORTED_MOUSE_TASKS",
     "MouseSimulationRunSummary",

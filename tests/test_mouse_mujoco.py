@@ -311,3 +311,52 @@ def test_deformable_skin_compiles_with_synthetic_npz(tmp_path: Path) -> None:
     assert model.nskin == 1
     assert model.nskinvert == 3
     assert len(SUPPORTED_MOUSE_TASKS) == 6
+
+
+def test_whole_brain_controller_modes_in_behavior_tasks(tmp_path: Path) -> None:
+    """Verify Allen whole-brain rate_ei, spiking_lif & dead-brain modes run cleanly."""
+    res_rate = run_mouse_behavior_task(
+        MouseBehaviorTaskConfig(
+            task="novel_object",
+            strain="agouti",
+            duration_sec=1.2,
+            control_dt=0.04,
+            seed=7,
+            controller_mode="whole_brain_rate_ei",
+        )
+    )
+    assert res_rate.metadata["controller_mode"] == "whole_brain_rate_ei"
+    assert res_rate.metrics["dale_violations"] == 0
+    assert res_rate.metrics["total_distance_m"] > 0.01
+    assert "brain" in res_rate.frames[0]
+    assert "SNr" in res_rate.frames[0]["brain"]["rates_top12"]
+
+    res_lif = run_mouse_behavior_task(
+        MouseBehaviorTaskConfig(
+            task="open_field",
+            strain="agouti",
+            duration_sec=0.8,
+            control_dt=0.04,
+            seed=7,
+            controller_mode="whole_brain_spiking_lif",
+        )
+    )
+    assert res_lif.metrics["dale_violations"] == 0
+    assert res_lif.metrics["total_spikes"] > 1000
+
+    res_dead = run_mouse_behavior_task(
+        MouseBehaviorTaskConfig(
+            task="open_field",
+            strain="agouti",
+            duration_sec=0.8,
+            control_dt=0.04,
+            seed=7,
+            controller_mode="whole_brain_dead_brain",
+        )
+    )
+    assert res_dead.metrics["total_distance_m"] < 0.005
+
+    ndjson_p = export_task_annolid_ndjson(res_rate, tmp_path / "wb_nor.ndjson")
+    assert ndjson_p.is_file()
+    first_row = ndjson_p.read_text(encoding="utf-8").splitlines()[0]
+    assert "whole_brain_rate_ei" in first_row

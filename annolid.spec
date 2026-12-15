@@ -421,7 +421,7 @@ a = Analysis(
         ("annolid/gui/icons/*", "annolid/gui/icons"),
         ("annolid/gui/assets/*", "annolid/gui/assets"),
         *_collect_tree_datas(
-            ROOT, "annolid/simulation/assets", {".npz", ".obj", ".png"}
+            ROOT, "annolid/simulation/assets", {".json", ".npz", ".obj", ".png"}
         ),
         *copy_metadata("annolid"),
     ],

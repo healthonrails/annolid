@@ -435,6 +435,7 @@ annolid = [
     "core/agent/workspace/**/*.sh",
     "detector/configs/*.json",
     "gui/assets/threejs/*.glb",
+    "simulation/assets/**/*.json",
     "simulation/assets/**/*.npz",
     "simulation/assets/**/*.obj",
     "tracker/cowtracker/cowtracker/thirdparty/vggt/VENDORED_MANIFEST.json",
