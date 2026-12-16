@@ -508,11 +508,9 @@ class WorkflowActionsMixin:
                 initial_video_path=video_file,
                 initial_tab=initial_tab,
                 auto_refresh_account=not bool(os.environ.get("PYTEST_CURRENT_TEST")),
-                parent=self,
+                parent=None,
             )
-            open_dir_fn = getattr(self, "importDirImages", None)
-            if callable(open_dir_fn):
-                dialog.openPredictionsRequested.connect(open_dir_fn)
+            dialog.openPredictionsRequested.connect(self._open_colab_predictions_target)
             if hasattr(dialog, "openTrainingDashboardRequested"):
                 dialog.openTrainingDashboardRequested.connect(
                     lambda run_dir: self.open_training_dashboard(
@@ -539,6 +537,41 @@ class WorkflowActionsMixin:
         dialog.raise_()
         dialog.activateWindow()
         return dialog
+
+    def _open_colab_predictions_target(self, target_path: str) -> None:
+        """Open a downloaded Colab output video, file, or prediction folder in Annolid."""
+        raw = str(target_path or "").strip()
+        if not raw:
+            return
+        path = Path(raw)
+        video_suffixes = {".mp4", ".avi", ".mov", ".mkv", ".webm"}
+        if path.is_file() and path.suffix.lower() in video_suffixes:
+            open_video_fn = getattr(self, "openVideo", None)
+            if callable(open_video_fn):
+                open_video_fn(
+                    from_video_list=True,
+                    video_path=str(path),
+                    programmatic_call=True,
+                )
+                self._bring_main_window_to_front()
+                return
+        if path.is_dir():
+            open_dir_fn = getattr(self, "importDirImages", None)
+            if callable(open_dir_fn):
+                open_dir_fn(str(path))
+                self._bring_main_window_to_front()
+                return
+        if path.is_file():
+            load_file_fn = getattr(self, "loadFile", None)
+            if callable(load_file_fn):
+                load_file_fn(str(path))
+                self._bring_main_window_to_front()
+
+    def _bring_main_window_to_front(self) -> None:
+        for attr in ("raise_", "activateWindow"):
+            fn = getattr(self, attr, None)
+            if callable(fn):
+                fn()
 
     def train_on_colab(self):
         """Open Google Colab Studio (backward-compatible entry point for menu/toolbar)."""

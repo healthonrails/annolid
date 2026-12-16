@@ -1,143 +1,25 @@
-"""Reusable Qt widgets, background worker, and pure helpers for Google Colab Studio."""
+"""Reusable Qt widgets, background worker, and re-exported helpers for Google Colab Studio."""
 
 from __future__ import annotations
 
 import threading
-from pathlib import Path
-from typing import Any, Callable, Optional, Sequence
+import webbrowser
+from typing import Any, Callable, Optional
 
 from qtpy import QtCore, QtGui, QtWidgets
 
 from annolid.colab import ColabAuthRequiredError, ColabMetricPoint
-
-_PREFERRED_PLOT_FILENAMES: tuple[str, ...] = (
-    "results.png",
-    "confusion_matrix_normalized.png",
-    "confusion_matrix.png",
-    "BoxPR_curve.png",
-    "MaskPR_curve.png",
-    "val_batch0_pred.jpg",
-    "train_batch0.jpg",
+from annolid.colab.auth import sanitize_oauth_authorization_code
+from annolid.gui.widgets.colab_dialog_helpers import (
+    _format_duration as _format_duration,
+    build_metrics_chart_series as build_metrics_chart_series,
+    collect_monitor_plot_paths as collect_monitor_plot_paths,
+    find_best_checkpoint as find_best_checkpoint,
+    format_account_banner_fields as format_account_banner_fields,
+    format_friendly_colab_error as format_friendly_colab_error,
+    resolve_backend_for_sign_in_method as resolve_backend_for_sign_in_method,
+    resolve_colab_open_target as resolve_colab_open_target,
 )
-
-
-def _format_duration(seconds: float) -> str:
-    """Format elapsed seconds as ``HH:MM:SS``."""
-    total = max(0, int(seconds))
-    hrs, rem = divmod(total, 3600)
-    mins, secs = divmod(rem, 60)
-    return f"{hrs:02d}:{mins:02d}:{secs:02d}"
-
-
-def build_metrics_chart_series(
-    points: Sequence[ColabMetricPoint],
-) -> tuple[
-    list[tuple[str, tuple[int, int, int], list[tuple[int, float]]]],
-    list[tuple[str, tuple[int, int, int], list[tuple[int, float]]]],
-]:
-    """Extract loss and mAP50 plotting series from Colab metric points."""
-    loss_series: list[tuple[str, tuple[int, int, int], list[tuple[int, float]]]] = []
-    train_pts = [
-        (p.step, float(p.train_loss)) for p in points if p.train_loss is not None
-    ]
-    val_pts = [(p.step, float(p.val_loss)) for p in points if p.val_loss is not None]
-    if train_pts:
-        loss_series.append(("Train Loss", (37, 99, 235), train_pts))
-    if val_pts:
-        loss_series.append(("Val Loss", (234, 88, 12), val_pts))
-
-    metric_series: list[tuple[str, tuple[int, int, int], list[tuple[int, float]]]] = []
-    box_pts = [(p.step, float(p.map50)) for p in points if p.map50 is not None]
-    mask_pts = [
-        (p.step, float(p.mask_map50)) for p in points if p.mask_map50 is not None
-    ]
-    if box_pts:
-        metric_series.append(("Box mAP50", (22, 163, 74), box_pts))
-    if mask_pts:
-        metric_series.append(("Mask mAP50", (13, 148, 136), mask_pts))
-
-    return loss_series, metric_series
-
-
-def collect_monitor_plot_paths(output_dir: Path) -> list[Path]:
-    """Discover and rank generated training plot images under ``output_dir``."""
-    if not output_dir.is_dir():
-        return []
-    imgs = [
-        p
-        for p in output_dir.rglob("*")
-        if p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg"}
-    ]
-    imgs.sort(
-        key=lambda p: (
-            _PREFERRED_PLOT_FILENAMES.index(p.name)
-            if p.name in _PREFERRED_PLOT_FILENAMES
-            else len(_PREFERRED_PLOT_FILENAMES),
-            p.name,
-        )
-    )
-    return imgs
-
-
-def find_best_checkpoint(downloaded_files: Sequence[str]) -> Optional[str]:
-    """Return the highest-priority trained checkpoint path from downloaded files."""
-    candidates = [Path(p) for p in list(downloaded_files or ()) if str(p).strip()]
-    preferred_names = ("best.pt", "model_final.pth", "best.pth", "last.pt")
-    for target_name in preferred_names:
-        for cand in candidates:
-            if cand.name.lower() == target_name:
-                return str(cand)
-    for cand in candidates:
-        if cand.suffix.lower() in {".pt", ".pth", ".ckpt", ".onnx"}:
-            return str(cand)
-    return None
-
-
-def resolve_backend_for_sign_in_method(choice: str, *, has_colab_cli: bool) -> str:
-    """Map a Colab sign-in dialog choice to the target execution backend."""
-    return {
-        "personal": "cli",
-        "colab-cli": "cli",
-        "oauth2": "api",
-        "adc": "cli" if has_colab_cli else "api",
-        "drive": "notebook",
-    }.get(str(choice or "").strip().lower(), "auto")
-
-
-def format_account_banner_fields(info: dict[str, Any]) -> dict[str, str]:
-    """Normalize account-info payload into banner/tab display strings."""
-    data = dict(info or {})
-    signed_in = bool(data.get("signed_in"))
-    email = str(data.get("email") or "").strip()
-    provider = str(data.get("provider") or "").strip()
-    balance = str(data.get("compute_balance") or "").strip()
-    rate = str(data.get("usage_rate") or "").strip()
-    expires = str(data.get("expires_in") or "").strip()
-    active = data.get("active_assignments")
-
-    if signed_in:
-        who = email or "Connected Google Account"
-        usage_bits = [b for b in (balance, rate) if b]
-        if active is not None:
-            usage_bits.append(f"{active} active")
-        return {
-            "signed_in": "1",
-            "dot_style": "color: #16a34a;",
-            "who": who,
-            "usage": " · ".join(usage_bits) if usage_bits else (provider or ""),
-            "provider": provider or "—",
-            "balance": " · ".join(b for b in (balance, rate) if b) or "—",
-            "expiry": f"Expires in {expires}" if expires else "Active",
-        }
-    return {
-        "signed_in": "",
-        "dot_style": "color: #d97706;",
-        "who": "",
-        "usage": "",
-        "provider": provider or "—",
-        "balance": "—",
-        "expiry": "—",
-    }
 
 
 class _ColabMetricsChartWidget(QtWidgets.QWidget):
@@ -194,7 +76,7 @@ class _ColabMetricsChartWidget(QtWidgets.QWidget):
         self._draw_panel(
             painter,
             right_rect,
-            title="Validation mAP50",
+            title="Validation Metric (mAP50 / Dice)",
             series=metric_series,
             empty_text="Waiting for validation metrics…",
             fixed_unit_range=True,
@@ -329,6 +211,105 @@ class _ColabMetricsChartWidget(QtWidgets.QWidget):
                 painter.drawEllipse(pt, 3.0, 3.0)
 
 
+class ColabAuthCodeDialog(QtWidgets.QDialog):
+    """Friendly 3-step dialog for pasting Google's one-time sign-in code."""
+
+    def __init__(
+        self,
+        auth_url: str = "",
+        *,
+        parent: Optional[QtWidgets.QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._auth_url = str(auth_url or "").strip()
+        self.setWindowTitle(self.tr("Finish Signing In with Google"))
+        self.setMinimumWidth(520)
+
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setSpacing(10)
+
+        heading = QtWidgets.QLabel(self.tr("Complete Your Personal Gmail Sign-In"))
+        h_font = heading.font()
+        h_font.setPointSize(max(11, h_font.pointSize() + 2))
+        h_font.setBold(True)
+        heading.setFont(h_font)
+        layout.addWidget(heading)
+
+        steps = QtWidgets.QLabel(
+            self.tr(
+                "1. Sign in with your personal Gmail account in the browser tab that just opened.\n"
+                "2. Approve Google Colab & Drive access, then copy the authorization code shown by Google.\n"
+                "3. Paste the code below and click Finish Sign-In."
+            )
+        )
+        steps.setWordWrap(True)
+        layout.addWidget(steps)
+
+        if self._auth_url:
+            link_row = QtWidgets.QHBoxLayout()
+            self.open_browser_btn = QtWidgets.QPushButton(
+                self.tr("Open Sign-In Page Again")
+            )
+            self.open_browser_btn.clicked.connect(
+                lambda: webbrowser.open(self._auth_url)
+            )
+            self.copy_link_btn = QtWidgets.QPushButton(self.tr("Copy Sign-In Link"))
+            self.copy_link_btn.clicked.connect(self._on_copy_link)
+            link_row.addWidget(self.open_browser_btn)
+            link_row.addWidget(self.copy_link_btn)
+            link_row.addStretch()
+            layout.addLayout(link_row)
+
+        input_row = QtWidgets.QHBoxLayout()
+        self.code_edit = QtWidgets.QLineEdit()
+        self.code_edit.setPlaceholderText(
+            self.tr("Paste authorization code here (e.g. 4/0A…)")
+        )
+        self.code_edit.textChanged.connect(self._on_code_changed)
+        self.paste_btn = QtWidgets.QPushButton(self.tr("Paste from Clipboard"))
+        self.paste_btn.clicked.connect(self._on_paste_clipboard)
+        input_row.addWidget(self.code_edit, 1)
+        input_row.addWidget(self.paste_btn)
+        layout.addLayout(input_row)
+
+        note = QtWidgets.QLabel(
+            self.tr(
+                "Tip: Each sign-in link works once — always copy the code from the newest browser tab."
+            )
+        )
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #6b7280;")
+        layout.addWidget(note)
+
+        buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel
+        )
+        self._ok_btn = buttons.button(QtWidgets.QDialogButtonBox.Ok)
+        if self._ok_btn is not None:
+            self._ok_btn.setText(self.tr("Finish Sign-In"))
+            self._ok_btn.setEnabled(False)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.code_edit.setFocus()
+
+    def _on_copy_link(self) -> None:
+        if self._auth_url:
+            QtWidgets.QApplication.clipboard().setText(self._auth_url)
+
+    def _on_paste_clipboard(self) -> None:
+        clip = QtWidgets.QApplication.clipboard().text()
+        if clip:
+            self.code_edit.setText(sanitize_oauth_authorization_code(clip))
+
+    def _on_code_changed(self, text: str) -> None:
+        if self._ok_btn is not None:
+            self._ok_btn.setEnabled(bool(sanitize_oauth_authorization_code(text)))
+
+    def authorization_code(self) -> str:
+        return sanitize_oauth_authorization_code(self.code_edit.text())
+
+
 class ColabSignInDialog(QtWidgets.QDialog):
     """Guided Google Colab sign-in prompt shown when credentials are missing or expired."""
 
@@ -342,21 +323,32 @@ class ColabSignInDialog(QtWidgets.QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(self.tr("Sign In to Your Google Colab Account"))
-        self.setMinimumWidth(560)
+        self.setMinimumWidth(600)
 
         layout = QtWidgets.QVBoxLayout(self)
         layout.setSpacing(10)
 
-        title = QtWidgets.QLabel(self.tr("Sign In to Google Colab"))
+        title = QtWidgets.QLabel(self.tr("Sign In with Your Personal Gmail Account"))
         font = title.font()
         font.setPointSize(max(11, font.pointSize() + 2))
         font.setBold(True)
         title.setFont(font)
         layout.addWidget(title)
 
-        reason_label = QtWidgets.QLabel(str(reason or ""))
-        reason_label.setWordWrap(True)
-        layout.addWidget(reason_label)
+        intro = QtWidgets.QLabel(
+            self.tr(
+                "Connect your personal Gmail account (Colab Free, Pro, or Pro+) to run "
+                "GPU training/inference and save results to Google Drive — no Google Cloud account needed."
+            )
+        )
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+
+        if str(reason or "").strip():
+            reason_label = QtWidgets.QLabel(str(reason).strip())
+            reason_label.setWordWrap(True)
+            reason_label.setStyleSheet("color: #6b7280;")
+            layout.addWidget(reason_label)
 
         cli_installed = bool((auth_status.get("colab_cli") or {}).get("installed"))
         has_oauth_client = bool(
@@ -364,80 +356,90 @@ class ColabSignInDialog(QtWidgets.QDialog):
         )
         has_gcloud = bool((auth_status.get("adc") or {}).get("gcloud_installed"))
 
-        options_group = QtWidgets.QGroupBox(self.tr("Choose how to sign in"))
+        options_group = QtWidgets.QGroupBox(self.tr("Recommended"))
         opt_layout = QtWidgets.QVBoxLayout(options_group)
         self._button_group = QtWidgets.QButtonGroup(self)
         self._radios: list[tuple[str, QtWidgets.QRadioButton]] = []
 
-        def _add_option(key: str, text: str, checked: bool = False) -> None:
+        def _add_option(
+            target_layout: QtWidgets.QVBoxLayout,
+            key: str,
+            text: str,
+            checked: bool = False,
+        ) -> None:
             rb = QtWidgets.QRadioButton(text)
             rb.setChecked(checked)
             self._button_group.addButton(rb)
             self._radios.append((key, rb))
-            opt_layout.addWidget(rb)
+            target_layout.addWidget(rb)
 
         personal_hint = (
-            self.tr(
-                "Sign in with my personal Google Colab account — automatic browser sign-in (Recommended)"
-            )
-            if has_gcloud
-            else (
-                self.tr(
-                    "Sign in with my personal Google Colab account — opens browser sign-in (Recommended)"
-                )
-                if cli_installed
-                else self.tr(
-                    "Sign in with my personal Google Colab account — installs official Colab CLI automatically, no GCP setup needed (Recommended)"
-                )
-            )
-        )
-        _add_option("personal", personal_hint, checked=True)
-
-        cli_label = (
-            self.tr(
-                "Colab CLI OAuth2 (`colab --auth=oauth2` — browser + paste authorization code)"
-            )
+            self.tr("Sign in with my personal Gmail (Colab + Drive — no Google Cloud)")
             if cli_installed
             else self.tr(
-                "Install & sign in via Colab CLI OAuth2 (personal Google account, no `gcloud` required)"
+                "Sign in with my personal Gmail (auto-setup — no Google Cloud)"
             )
         )
-        _add_option("colab-cli", cli_label)
-
-        adc_label = (
-            self.tr(
-                "Google Cloud ADC (`gcloud` detected — automatic localhost browser sign-in)"
-            )
-            if has_gcloud
-            else self.tr("Google Cloud ADC (requires `gcloud` CLI)")
-        )
-        _add_option("adc", adc_label)
-
-        oauth_label = (
-            self.tr(
-                "Shared Annolid Google OAuth2 (Colab REST API + Drive — OAuth client JSON detected)"
-            )
-            if has_oauth_client
-            else self.tr(
-                "Shared Annolid Google OAuth2 (Colab REST API + Drive — requires OAuth client JSON)"
-            )
-        )
-        _add_option("oauth2", oauth_label)
-
-        _add_option(
-            "drive",
-            self.tr("Google Drive OAuth only (for Drive-synced notebooks)"),
-        )
+        _add_option(opt_layout, "personal", personal_hint, checked=True)
 
         if allow_notebook_fallback:
             _add_option(
+                opt_layout,
                 "notebook",
                 self.tr(
-                    "Continue without signing in — generate a Colab .ipynb notebook instead"
+                    "Continue without signing in — save a Colab notebook (.ipynb) to open manually"
                 ),
             )
 
         layout.addWidget(options_group)
+
+        # Keep optional/advanced auth methods tucked away so first-time users see a clean choice
+        self.advanced_toggle = QtWidgets.QToolButton()
+        self.advanced_toggle.setText(
+            self.tr("More sign-in options (Local Drive OAuth / Google Cloud)")
+        )
+        self.advanced_toggle.setCheckable(True)
+        self.advanced_toggle.setChecked(False)
+        self.advanced_toggle.setArrowType(QtCore.Qt.RightArrow)
+        self.advanced_toggle.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
+        layout.addWidget(self.advanced_toggle)
+
+        self.advanced_group = QtWidgets.QGroupBox()
+        self.advanced_group.setVisible(False)
+        adv_layout = QtWidgets.QVBoxLayout(self.advanced_group)
+
+        _add_option(
+            adv_layout,
+            "drive",
+            self.tr(
+                "Local Google Drive API sync only (requires Desktop OAuth client JSON)"
+            )
+            if not has_oauth_client
+            else self.tr("Sign in for local Google Drive API sync (OAuth JSON ready)"),
+        )
+
+        oauth_label = (
+            self.tr(
+                "Shared Annolid Google OAuth2 — Local Drive + Colab REST API (OAuth JSON ready)"
+            )
+            if has_oauth_client
+            else self.tr(
+                "Shared Annolid Google OAuth2 — Local Drive + Colab REST API (requires OAuth JSON)"
+            )
+        )
+        _add_option(adv_layout, "oauth2", oauth_label)
+
+        adc_label = (
+            self.tr("Google Cloud ADC [Optional / Advanced] (`gcloud` detected)")
+            if has_gcloud
+            else self.tr(
+                "Google Cloud ADC [Optional / Advanced] (requires `gcloud` CLI)"
+            )
+        )
+        _add_option(adv_layout, "adc", adc_label)
+
+        self.advanced_toggle.toggled.connect(self._on_toggle_advanced)
+        layout.addWidget(self.advanced_group)
 
         buttons = QtWidgets.QDialogButtonBox(
             QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel
@@ -448,6 +450,12 @@ class ColabSignInDialog(QtWidgets.QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+
+    def _on_toggle_advanced(self, checked: bool) -> None:
+        self.advanced_group.setVisible(bool(checked))
+        self.advanced_toggle.setArrowType(
+            QtCore.Qt.DownArrow if checked else QtCore.Qt.RightArrow
+        )
 
     def selected_action(self) -> str:
         for key, rb in self._radios:
@@ -512,6 +520,7 @@ class _ColabTaskWorker(QtCore.QObject):
 
 
 __all__ = [
+    "ColabAuthCodeDialog",
     "ColabSignInDialog",
     "_ColabMetricsChartWidget",
     "_ColabTaskWorker",
@@ -520,5 +529,7 @@ __all__ = [
     "collect_monitor_plot_paths",
     "find_best_checkpoint",
     "format_account_banner_fields",
+    "format_friendly_colab_error",
     "resolve_backend_for_sign_in_method",
+    "resolve_colab_open_target",
 ]

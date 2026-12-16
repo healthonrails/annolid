@@ -450,3 +450,336 @@ def test_colab_gui_personal_account_banner_switch_and_live_monitor(
     assert dlg.monitor_plot_combo.count() == 1
     assert dlg.monitor_open_output_btn.isEnabled() is True
     dlg.close()
+
+
+def test_colab_gui_fastpose_preset_weights_and_drive_folder_pull(
+    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from annolid.gui.widgets.colab_dialog_widgets import find_best_checkpoint
+
+    assert find_best_checkpoint(["/tmp/a.csv", "/tmp/best.onnx"]) == "/tmp/best.onnx"
+
+    auth = ColabAuthManager(
+        credentials_file=str(tmp_path / "missing_creds.json"),
+        token_file=str(tmp_path / "missing_token.json"),
+    )
+    svc = ColabWorkflowService(auth_manager=auth, home_dir=tmp_path / "colab_home")
+    dlg = ColabStudioDialog(service=svc)
+
+    # Prefilling FastPose switches preset combo to FastPose presets & preserves init_weights
+    init_ckpt = tmp_path / "warm_start.pt"
+    init_ckpt.write_bytes(b"ckpt")
+    dlg.prefill_training_config(
+        {
+            "backend": "fast_pose",
+            "dataset_path": str(tmp_path),
+            "preset": "multi_v4_hrnet",
+            "init_weights": str(init_ckpt),
+            "epochs": 40,
+            "batch": 8,
+            "distill_cwd_weight": 0.5,
+        }
+    )
+    assert dlg.train_model_combo.currentData() == "fast_pose"
+    assert dlg.train_preset_combo.currentData() == "multi_v4_hrnet"
+    assert dlg.train_weights_combo.currentText() == str(init_ckpt)
+    assert "--distill-cwd-weight 0.5" in dlg.train_extra_args_edit.text()
+
+    captured_reqs: list = []
+    monkeypatch.setattr(
+        dlg,
+        "_launch_train_request",
+        lambda req, **_k: captured_reqs.append(req),
+    )
+    dlg._start_train_job(force_notebook=True)
+    assert len(captured_reqs) == 1
+    assert captured_reqs[0].model == "fast_pose"
+    assert captured_reqs[0].preset == "multi_v4_hrnet"
+    assert captured_reqs[0].weights == str(init_ckpt)
+
+    # Default YOLO weight preset is NOT forwarded to FastPose
+    dlg.train_weights_combo.setCurrentText("yolo11n-seg.pt")
+    dlg._start_train_job(force_notebook=True)
+    assert captured_reqs[1].weights is None
+
+    # Pull Drive Folder button invokes pull_results with user-entered Drive folder
+    pulled_targets: list[str] = []
+    monkeypatch.setattr(
+        QtWidgets.QInputDialog,
+        "getText",
+        staticmethod(lambda *_a, **_k: ("Annolid/colab/remote_job_99", True)),
+    )
+    monkeypatch.setattr(
+        svc,
+        "pull_results",
+        lambda target, **_k: (
+            pulled_targets.append(target),
+            ColabJobRecord(
+                job_id="pull_99",
+                kind="pull",
+                model="",
+                backend="notebook",
+                accelerator="",
+                status="completed",
+                drive_folder=target,
+            ),
+        )[1],
+    )
+    dlg._on_pull_drive_folder_clicked()
+    for _ in range(200):
+        qapp.processEvents()
+        if pulled_targets and dlg._worker_thread is None:
+            break
+        if dlg._worker_thread is not None:
+            dlg._worker_thread.wait(15)
+    assert pulled_targets == ["Annolid/colab/remote_job_99"]
+
+    # Sign-in dialog keeps personal Gmail + Drive as default even when gcloud is installed
+    sign_in_with_gcloud = ColabSignInDialog(
+        reason="Sign in required.",
+        auth_status={
+            "colab_cli": {"installed": True},
+            "oauth_colab": {"has_credentials_file": False},
+            "adc": {"gcloud_installed": True},
+        },
+        allow_notebook_fallback=True,
+    )
+    assert sign_in_with_gcloud.selected_action() == "personal"
+    personal_radio_text = sign_in_with_gcloud._radios[0][1].text().lower()
+    assert "personal gmail" in personal_radio_text
+    assert "no google cloud" in personal_radio_text
+    sign_in_with_gcloud.close()
+
+    # Train tab Mount Drive checkbox forwards mount_drive=True
+    dlg.train_mount_drive_check.setChecked(True)
+    captured_reqs.clear()
+    dlg._start_train_job(force_notebook=True)
+    assert captured_reqs[0].mount_drive is True
+
+    # Advanced sections start collapsed for a clean first-time experience
+    assert dlg.train_advanced_toggle.isChecked() is False
+    assert dlg.predict_advanced_toggle.isChecked() is False
+    assert dlg.train_advanced_group.isHidden() is True
+    assert dlg.predict_advanced_group.isHidden() is True
+    dlg.train_advanced_toggle.setChecked(True)
+    assert dlg.train_advanced_group.isHidden() is False
+
+    # Sign-in dialog hides advanced Google Cloud / OAuth options behind toggle
+    assert sign_in_with_gcloud.advanced_toggle.isChecked() is False
+    assert sign_in_with_gcloud.advanced_group.isHidden() is True
+
+    # Guided auth-code dialog cleans pasted URLs & toggles OK button state
+    from annolid.gui.widgets.colab_dialog_widgets import (
+        ColabAuthCodeDialog,
+        format_friendly_colab_error,
+    )
+
+    code_dlg = ColabAuthCodeDialog(auth_url="https://accounts.google.com/o/oauth2/auth")
+    assert code_dlg._ok_btn is not None
+    assert code_dlg._ok_btn.isEnabled() is False
+    code_dlg.code_edit.setText(
+        "https://sdk.cloud.google.com/applicationdefaultauthcode.html?code=4%2F0A_clean_code&scope=openid"
+    )
+    assert code_dlg._ok_btn.isEnabled() is True
+    assert code_dlg.authorization_code() == "4/0A_clean_code"
+    code_dlg.close()
+
+    # Plain-English error formatter preserves detail while adding guidance
+    friendly_grant = format_friendly_colab_error("invalid_grant: expired")
+    assert "sign-in code" in friendly_grant.lower()
+    assert "invalid_grant: expired" in friendly_grant
+    friendly_quota = format_friendly_colab_error("requires a quota project")
+    assert "personal gmail" in friendly_quota.lower()
+    dlg.close()
+
+
+def test_colab_gui_open_target_monitor_replay_and_video_routing(
+    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from qtpy import QtGui
+    from annolid.gui.mixins.workflow_actions_mixin import WorkflowActionsMixin
+    from annolid.gui.widgets.colab_dialog_widgets import (
+        collect_monitor_plot_paths,
+        resolve_colab_open_target,
+    )
+
+    out_dir = tmp_path / "colab_cutie_e2e"
+    out_dir.mkdir()
+    full_vid = out_dir / "mouse083_cutie_bodypart_finetuned_full.mp4"
+    cmp_vid = out_dir / "mouse083_before_vs_after_300f.mp4"
+    full_vid.write_bytes(b"x" * 200)
+    cmp_vid.write_bytes(b"x" * 50)
+    lm_dir = out_dir / "mouse083_bodyparts_labelme"
+    lm_dir.mkdir()
+    (lm_dir / "f0.json").write_text("{}", encoding="utf-8")
+    (out_dir / "results.csv").write_text(
+        "epoch,train_loss,val_fg_dice,lr\n"
+        "2,0.8645,0.5300,0.001494\n"
+        "48,0.5374,0.6853,0.0\n",
+        encoding="utf-8",
+    )
+    mosaic_img = QtGui.QImage(64, 36, QtGui.QImage.Format_RGB32)
+    mosaic_img.fill(QtGui.QColor("#336699"))
+    mosaic_path = out_dir / "mouse083_highlight_mosaic.jpg"
+    assert mosaic_img.save(str(mosaic_path))
+
+    # resolve_colab_open_target prefers *_full.mp4 when no predictions/ dir exists
+    assert resolve_colab_open_target(out_dir) == full_vid
+    # collect_monitor_plot_paths discovers mosaic previews cleanly
+    assert mosaic_path in collect_monitor_plot_paths(out_dir)
+
+    # inspect_job_in_monitor loads GPU name, VRAM, 48-epoch curves, mosaic, and summary lines
+    auth = ColabAuthManager(
+        credentials_file=str(tmp_path / "missing_creds.json"),
+        token_file=str(tmp_path / "missing_token.json"),
+    )
+    svc = ColabWorkflowService(auth_manager=auth, home_dir=tmp_path / "colab_home")
+    rec = ColabJobRecord(
+        job_id="colab_cutie_bodypart_mouse083_e2e",
+        kind="train",
+        model="cutie_bodypart_seg",
+        backend="cli",
+        accelerator="T4",
+        status="completed",
+        session_name="annolid-cutie-bp-e2e",
+        local_output_dir=str(out_dir),
+        downloaded_files=[str(full_vid), str(mosaic_path)],
+        result_summary={
+            "gpu_name": "Tesla T4",
+            "gpu_vram_gb": 14.56,
+            "elapsed_seconds": 1602.69,
+            "artifact_count": 63,
+            "summary_lines": ["Sem-5 mIoU: 0.5149 -> 0.6256 (+0.1107)"],
+        },
+    )
+    svc.job_store.save(rec)
+    dlg = ColabStudioDialog(service=svc, initial_tab="jobs")
+    dlg.jobs_table.selectRow(0)
+    dlg.inspect_job_in_monitor(rec)
+    assert dlg.monitor_gpu_label.text() == "Tesla T4"
+    assert dlg._kpi_values["train_loss"].text() == "0.5374"
+    assert dlg._kpi_values["mask_map50"].text() == "0.6853"
+    assert dlg._kpi_values["step"].text() == "48/48"
+    assert "Sem-5 mIoU" in dlg.log_view.toPlainText()
+    assert dlg.monitor_plot_combo.count() >= 1
+
+    # Load Predictions emits the resolved full video path
+    emitted: list[str] = []
+    dlg.openPredictionsRequested.connect(emitted.append)
+    dlg._on_load_selected_predictions()
+    assert emitted == [str(full_vid)]
+    dlg.close()
+
+    # WorkflowActionsMixin routes video paths to openVideo and folders to importDirImages
+    class _DummyHost(WorkflowActionsMixin):
+        def __init__(self):
+            self.opened_videos: list[str] = []
+            self.opened_dirs: list[str] = []
+            self.opened_files: list[str] = []
+
+        def openVideo(
+            self,
+            _value=False,
+            from_video_list=False,
+            video_path=None,
+            programmatic_call=False,
+        ):
+            _ = (_value, from_video_list, programmatic_call)
+            self.opened_videos.append(str(video_path))
+
+        def importDirImages(self, dirpath):
+            self.opened_dirs.append(str(dirpath))
+
+        def loadFile(self, filepath):
+            self.opened_files.append(str(filepath))
+
+    host = _DummyHost()
+    host._open_colab_predictions_target(str(full_vid))
+    host._open_colab_predictions_target(str(lm_dir))
+    assert host.opened_videos == [str(full_vid)]
+    assert host.opened_dirs == [str(lm_dir)]
+
+
+def test_colab_studio_non_blocking_startup_passive_refresh_and_coalesced_logs(
+    qapp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    auth = ColabAuthManager(
+        credentials_file=str(tmp_path / "missing_creds.json"),
+        token_file=str(tmp_path / "missing_token.json"),
+    )
+    monkeypatch.setattr(auth, "find_colab_cli", lambda: "/usr/local/bin/colab")
+
+    # Opening ColabStudioDialog must NEVER run a synchronous `colab version` subprocess on the UI thread
+    monkeypatch.setattr(
+        "annolid.colab.auth.subprocess.run",
+        lambda *_a, **_k: (_ for _ in ()).throw(
+            AssertionError("blocking subprocess.run called on UI thread")
+        ),
+    )
+    svc = ColabWorkflowService(auth_manager=auth, home_dir=tmp_path / "colab_home")
+    dlg = ColabStudioDialog(service=svc, initial_tab="auth")
+    assert dlg.log_view.maximumBlockCount() == 4000
+
+    # Passive account refresh updates account banner without locking action buttons
+    monkeypatch.setattr(
+        svc,
+        "get_account_info",
+        lambda: {
+            "signed_in": True,
+            "email": "researcher@gmail.com",
+            "provider": "colab-cli (oauth2)",
+            "compute_balance": "0.00 compute units",
+            "active_assignments": 0,
+        },
+    )
+    dlg._start_passive_account_refresh()
+    assert dlg.run_train_btn.isEnabled() is True
+    assert dlg.header_sign_in_btn.isEnabled() is True
+    for _ in range(200):
+        qapp.processEvents()
+        if dlg._account_thread is None:
+            break
+        dlg._account_thread.wait(15)
+    assert "researcher@gmail.com" in dlg.header_account_label.text()
+
+    # Active worker coalesces rapid log lines until flush
+    class _RunningThread:
+        def isRunning(self) -> bool:
+            return True
+
+    dlg._worker_thread = _RunningThread()  # type: ignore[assignment]
+    for i in range(1, 51):
+        dlg._append_log(f"Epoch {i}/50 | train_loss=0.5000 | val_fg_dice=0.7000")
+    assert len(dlg._pending_log_lines) == 50
+    assert dlg._log_flush_timer.isActive() is True
+    dlg._flush_pending_logs()
+    assert dlg._pending_log_lines == []
+    assert dlg._kpi_values["step"].text() == "50/50"
+    assert "Epoch 50/50" in dlg.log_view.toPlainText()
+    dlg._worker_thread = None
+    dlg.close()
+
+
+def test_colab_dialog_helpers_pure_non_qt_and_reexported() -> None:
+    import ast
+
+    from annolid.gui.widgets import colab_dialog_helpers, colab_dialog_widgets
+
+    helpers_path = (
+        Path(__file__).resolve().parents[1]
+        / "annolid"
+        / "gui"
+        / "widgets"
+        / "colab_dialog_helpers.py"
+    )
+    tree = ast.parse(helpers_path.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert not alias.name.startswith(("qtpy", "PySide6", "PyQt"))
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            assert not node.module.startswith(("qtpy", "PySide6", "PyQt"))
+
+    assert list(colab_dialog_helpers.__all__) == sorted(colab_dialog_helpers.__all__)
+    for sym in colab_dialog_helpers.__all__:
+        assert getattr(colab_dialog_widgets, sym) is getattr(colab_dialog_helpers, sym)

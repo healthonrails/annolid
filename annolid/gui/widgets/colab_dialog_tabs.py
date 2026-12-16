@@ -45,8 +45,8 @@ class ColabStudioTabsMixin:
         title_label.setFont(title_font)
         subtitle = QtWidgets.QLabel(
             self.tr(
-                "Sign in with your own personal Google Colab account to train models, "
-                "run GPU inference, and monitor training live from Annolid."
+                "Sign in with your personal Gmail account (Google Colab + Google Drive) — "
+                "no Google Cloud setup required."
             )
         )
         subtitle.setWordWrap(True)
@@ -55,12 +55,22 @@ class ColabStudioTabsMixin:
         header_row.addLayout(title_box, 1)
 
         backend_box = QtWidgets.QHBoxLayout()
-        backend_box.addWidget(QtWidgets.QLabel(self.tr("Execution Backend:")))
+        backend_box.addWidget(QtWidgets.QLabel(self.tr("Mode:")))
         self.backend_combo = QtWidgets.QComboBox()
         self.backend_combo.addItem(self.tr("Auto (Recommended)"), "auto")
-        self.backend_combo.addItem(self.tr("Colab CLI (google-colab-cli)"), "cli")
-        self.backend_combo.addItem(self.tr("Colab REST API (v1beta)"), "api")
-        self.backend_combo.addItem(self.tr("Drive / .ipynb Notebook"), "notebook")
+        self.backend_combo.addItem(
+            self.tr("Personal Gmail Direct Run (Colab CLI)"), "cli"
+        )
+        self.backend_combo.addItem(
+            self.tr("Browser Notebook (.ipynb + Drive)"), "notebook"
+        )
+        self.backend_combo.addItem(self.tr("Colab REST API (Advanced)"), "api")
+        self.backend_combo.setToolTip(
+            self.tr(
+                "Leave on Auto (Recommended) to run directly with your personal Gmail account, "
+                "or pick Browser Notebook to save an .ipynb file."
+            )
+        )
         backend_box.addWidget(self.backend_combo)
         header_row.addLayout(backend_box)
         root.addLayout(header_row)
@@ -149,15 +159,32 @@ class ColabStudioTabsMixin:
         layout = QtWidgets.QVBoxLayout(page)
         layout.setSpacing(10)
 
-        # Friendly Personal Google Colab Account card
+        # Simple 3-step Quick Start bar for first-time users
+        qs_frame = QtWidgets.QFrame()
+        qs_frame.setFrameShape(QtWidgets.QFrame.StyledPanel)
+        qs_layout = QtWidgets.QHBoxLayout(qs_frame)
+        qs_layout.setContentsMargins(10, 6, 10, 6)
+        qs_label = QtWidgets.QLabel(
+            self.tr(
+                "<b>Quick Start:</b>  "
+                "1. Sign in with your personal Gmail  →  "
+                "2. Pick your dataset or video in <i>Train</i> / <i>Inference</i>  →  "
+                "3. Click <b>Run on Colab</b> (results download automatically & can back up to Google Drive)"
+            )
+        )
+        qs_label.setWordWrap(True)
+        qs_layout.addWidget(qs_label, 1)
+        layout.addWidget(qs_frame)
+
+        # Friendly Personal Gmail Account card
         personal_group = QtWidgets.QGroupBox(
-            self.tr("Personal Google Colab Account (Recommended)")
+            self.tr("Personal Gmail Account — Colab && Google Drive (Recommended)")
         )
         p_layout = QtWidgets.QVBoxLayout(personal_group)
         p_intro = QtWidgets.QLabel(
             self.tr(
-                "Sign in with your own personal Google account (Colab Free, Pro, or Pro+) "
-                "to run Annolid GPU training and inference — no Google Cloud project setup required."
+                "Sign in with your personal Gmail account (Colab Free, Pro, or Pro+) "
+                "for GPU training, inference, and Google Drive mounting — no Google Cloud project required."
             )
         )
         p_intro.setWordWrap(True)
@@ -338,15 +365,32 @@ class ColabStudioTabsMixin:
             self.tr("Open Selected in Browser")
         )
         self.open_session_url_btn.clicked.connect(self._on_open_selected_session_url)
+        self.mount_drive_session_btn = QtWidgets.QPushButton(
+            self.tr("Mount Personal Drive")
+        )
+        self.mount_drive_session_btn.setToolTip(
+            self.tr(
+                "Mount your personal Google Drive (/content/drive/MyDrive) inside the selected Colab runtime"
+            )
+        )
+        self.mount_drive_session_btn.clicked.connect(
+            self._on_mount_drive_selected_session
+        )
         self.check_specs_btn = QtWidgets.QPushButton(self.tr("Check Eligible GPUs"))
         self.check_specs_btn.clicked.connect(self._on_check_specs)
         self.stop_session_btn = QtWidgets.QPushButton(self.tr("Stop Selected Runtime"))
         self.stop_session_btn.clicked.connect(self._on_stop_selected_session)
         self._action_buttons.extend(
-            [self.refresh_sessions_btn, self.check_specs_btn, self.stop_session_btn]
+            [
+                self.refresh_sessions_btn,
+                self.mount_drive_session_btn,
+                self.check_specs_btn,
+                self.stop_session_btn,
+            ]
         )
         rt_btns.addWidget(self.refresh_sessions_btn)
         rt_btns.addWidget(self.open_session_url_btn)
+        rt_btns.addWidget(self.mount_drive_session_btn)
         rt_btns.addWidget(self.check_specs_btn)
         rt_btns.addWidget(self.stop_session_btn)
         rt_btns.addStretch()
@@ -361,6 +405,18 @@ class ColabStudioTabsMixin:
             QtCore.Qt.DownArrow if checked else QtCore.Qt.RightArrow
         )
 
+    def _on_toggle_train_advanced(self, checked: bool) -> None:
+        self.train_advanced_group.setVisible(bool(checked))
+        self.train_advanced_toggle.setArrowType(
+            QtCore.Qt.DownArrow if checked else QtCore.Qt.RightArrow
+        )
+
+    def _on_toggle_predict_advanced(self, checked: bool) -> None:
+        self.predict_advanced_group.setVisible(bool(checked))
+        self.predict_advanced_toggle.setArrowType(
+            QtCore.Qt.DownArrow if checked else QtCore.Qt.RightArrow
+        )
+
     def _build_train_tab(self) -> QtWidgets.QWidget:
         page = QtWidgets.QWidget()
         layout = QtWidgets.QVBoxLayout(page)
@@ -371,6 +427,7 @@ class ColabStudioTabsMixin:
         self.train_model_combo = QtWidgets.QComboBox()
         for model_name in TRAIN_MODEL_CHOICES:
             self.train_model_combo.addItem(model_name, model_name)
+        self.train_model_combo.currentIndexChanged.connect(self._on_train_model_changed)
         form.addRow(self.tr("Model:"), self.train_model_combo)
 
         ds_row = QtWidgets.QHBoxLayout()
@@ -437,20 +494,52 @@ class ColabStudioTabsMixin:
         self.train_gpu_combo = QtWidgets.QComboBox()
         for acc in SUPPORTED_ACCELERATORS:
             self.train_gpu_combo.addItem(acc, acc)
+        self.train_mount_drive_check = QtWidgets.QCheckBox(
+            self.tr("Back up results to my Google Drive")
+        )
+        self.train_mount_drive_check.setToolTip(
+            self.tr(
+                "Mount your personal Google Drive inside Colab (`colab drivemount`) and save outputs to Drive (no Google Cloud needed)"
+            )
+        )
+        self.train_plots_check = QtWidgets.QCheckBox(self.tr("Save training plots"))
+        self.train_plots_check.setChecked(True)
+        hw_row.addWidget(QtWidgets.QLabel(self.tr("GPU:")))
+        hw_row.addWidget(self.train_gpu_combo)
+        hw_row.addWidget(self.train_mount_drive_check)
+        hw_row.addWidget(self.train_plots_check)
+        hw_row.addStretch()
+        form.addRow(self.tr("Colab GPU & Drive:"), hw_row)
+
+        layout.addLayout(form)
+
+        # Collapsible Advanced Colab & Drive Options (clean defaults hidden until needed)
+        self.train_advanced_toggle = QtWidgets.QToolButton()
+        self.train_advanced_toggle.setText(self.tr("Advanced Colab && Drive Options"))
+        self.train_advanced_toggle.setCheckable(True)
+        self.train_advanced_toggle.setChecked(False)
+        self.train_advanced_toggle.setArrowType(QtCore.Qt.RightArrow)
+        self.train_advanced_toggle.setToolButtonStyle(
+            QtCore.Qt.ToolButtonTextBesideIcon
+        )
+        self.train_advanced_toggle.toggled.connect(self._on_toggle_train_advanced)
+        layout.addWidget(self.train_advanced_toggle)
+
+        self.train_advanced_group = QtWidgets.QGroupBox()
+        self.train_advanced_group.setVisible(False)
+        adv_form = QtWidgets.QFormLayout(self.train_advanced_group)
+
+        sess_row = QtWidgets.QHBoxLayout()
         self.train_session_edit = QtWidgets.QLineEdit()
         self.train_session_edit.setPlaceholderText(
             self.tr("Optional session name (reuse or create, e.g. annolid-gpu)")
         )
         self.train_high_mem_check = QtWidgets.QCheckBox(self.tr("High-RAM"))
         self.train_keep_rt_check = QtWidgets.QCheckBox(self.tr("Keep runtime alive"))
-        self.train_plots_check = QtWidgets.QCheckBox(self.tr("Save plots"))
-        self.train_plots_check.setChecked(True)
-        hw_row.addWidget(self.train_gpu_combo)
-        hw_row.addWidget(self.train_session_edit, 1)
-        hw_row.addWidget(self.train_high_mem_check)
-        hw_row.addWidget(self.train_keep_rt_check)
-        hw_row.addWidget(self.train_plots_check)
-        form.addRow(self.tr("Colab Hardware:"), hw_row)
+        sess_row.addWidget(self.train_session_edit, 1)
+        sess_row.addWidget(self.train_high_mem_check)
+        sess_row.addWidget(self.train_keep_rt_check)
+        adv_form.addRow(self.tr("Session & RAM:"), sess_row)
 
         out_row = QtWidgets.QHBoxLayout()
         self.train_output_edit = QtWidgets.QLineEdit()
@@ -463,18 +552,20 @@ class ColabStudioTabsMixin:
         out_btn.clicked.connect(lambda: self._browse_dir_into(self.train_output_edit))
         out_row.addWidget(self.train_output_edit, 1)
         out_row.addWidget(out_btn)
-        form.addRow(self.tr("Local Output Dir:"), out_row)
+        adv_form.addRow(self.tr("Local Output Dir:"), out_row)
 
         drive_row = QtWidgets.QHBoxLayout()
         self.train_drive_folder_edit = QtWidgets.QLineEdit("Annolid/colab")
-        self.train_upload_drive_check = QtWidgets.QCheckBox(self.tr("Sync to Drive"))
+        self.train_upload_drive_check = QtWidgets.QCheckBox(
+            self.tr("Upload .ipynb to Drive")
+        )
         self.train_upload_drive_check.setChecked(True)
         self.train_open_browser_check = QtWidgets.QCheckBox(self.tr("Open in browser"))
         self.train_open_browser_check.setChecked(True)
         drive_row.addWidget(self.train_drive_folder_edit, 1)
         drive_row.addWidget(self.train_upload_drive_check)
         drive_row.addWidget(self.train_open_browser_check)
-        form.addRow(self.tr("Drive Folder:"), drive_row)
+        adv_form.addRow(self.tr("Drive Folder:"), drive_row)
 
         self.train_install_spec_combo = QtWidgets.QComboBox()
         self.train_install_spec_combo.setEditable(True)
@@ -487,7 +578,7 @@ class ColabStudioTabsMixin:
                 "PyPI release (`annolid`) or latest GitHub main (`git+https://...`) installed on the Colab VM."
             )
         )
-        form.addRow(self.tr("Colab Pip Spec:"), self.train_install_spec_combo)
+        adv_form.addRow(self.tr("Colab Pip Spec:"), self.train_install_spec_combo)
 
         self.train_extra_args_edit = QtWidgets.QLineEdit()
         self.train_extra_args_edit.setPlaceholderText(
@@ -495,17 +586,20 @@ class ColabStudioTabsMixin:
                 "Optional extra annolid-run train args (e.g. --patience 30 --cos-lr)"
             )
         )
-        form.addRow(self.tr("Extra CLI Args:"), self.train_extra_args_edit)
-
-        layout.addLayout(form)
+        adv_form.addRow(self.tr("Extra CLI Args:"), self.train_extra_args_edit)
+        layout.addWidget(self.train_advanced_group)
 
         actions = QtWidgets.QHBoxLayout()
         self.run_train_btn = QtWidgets.QPushButton(self.tr("Run Training on Colab"))
+        self.run_train_btn.setStyleSheet(
+            "QPushButton { background-color: #2563eb; color: white; font-weight: bold; padding: 6px 14px; border-radius: 4px; }"
+            "QPushButton:disabled { background-color: #93c5fd; }"
+        )
         self.run_train_btn.clicked.connect(
             lambda: self._start_train_job(force_notebook=False)
         )
         self.gen_train_nb_btn = QtWidgets.QPushButton(
-            self.tr("Generate .ipynb Notebook")
+            self.tr("Save Colab Notebook (.ipynb)")
         )
         self.gen_train_nb_btn.clicked.connect(
             lambda: self._start_train_job(force_notebook=True)
@@ -606,17 +700,49 @@ class ColabStudioTabsMixin:
         self.predict_gpu_combo = QtWidgets.QComboBox()
         for acc in SUPPORTED_ACCELERATORS:
             self.predict_gpu_combo.addItem(acc, acc)
+        self.predict_mount_drive_check = QtWidgets.QCheckBox(
+            self.tr("Back up results to my Google Drive")
+        )
+        self.predict_mount_drive_check.setToolTip(
+            self.tr(
+                "Mount your personal Google Drive inside Colab (`colab drivemount`) and save outputs to Drive (no Google Cloud needed)"
+            )
+        )
+        hw_row.addWidget(QtWidgets.QLabel(self.tr("GPU:")))
+        hw_row.addWidget(self.predict_gpu_combo)
+        hw_row.addWidget(self.predict_mount_drive_check)
+        hw_row.addStretch()
+        form.addRow(self.tr("Colab GPU & Drive:"), hw_row)
+
+        layout.addLayout(form)
+
+        # Collapsible Advanced Colab & Drive Options
+        self.predict_advanced_toggle = QtWidgets.QToolButton()
+        self.predict_advanced_toggle.setText(self.tr("Advanced Colab && Drive Options"))
+        self.predict_advanced_toggle.setCheckable(True)
+        self.predict_advanced_toggle.setChecked(False)
+        self.predict_advanced_toggle.setArrowType(QtCore.Qt.RightArrow)
+        self.predict_advanced_toggle.setToolButtonStyle(
+            QtCore.Qt.ToolButtonTextBesideIcon
+        )
+        self.predict_advanced_toggle.toggled.connect(self._on_toggle_predict_advanced)
+        layout.addWidget(self.predict_advanced_toggle)
+
+        self.predict_advanced_group = QtWidgets.QGroupBox()
+        self.predict_advanced_group.setVisible(False)
+        adv_form = QtWidgets.QFormLayout(self.predict_advanced_group)
+
+        sess_row = QtWidgets.QHBoxLayout()
         self.predict_session_edit = QtWidgets.QLineEdit()
         self.predict_session_edit.setPlaceholderText(
             self.tr("Optional session name (reuse warm session or create)")
         )
         self.predict_high_mem_check = QtWidgets.QCheckBox(self.tr("High-RAM"))
         self.predict_keep_rt_check = QtWidgets.QCheckBox(self.tr("Keep runtime alive"))
-        hw_row.addWidget(self.predict_gpu_combo)
-        hw_row.addWidget(self.predict_session_edit, 1)
-        hw_row.addWidget(self.predict_high_mem_check)
-        hw_row.addWidget(self.predict_keep_rt_check)
-        form.addRow(self.tr("Colab Hardware:"), hw_row)
+        sess_row.addWidget(self.predict_session_edit, 1)
+        sess_row.addWidget(self.predict_high_mem_check)
+        sess_row.addWidget(self.predict_keep_rt_check)
+        adv_form.addRow(self.tr("Session & RAM:"), sess_row)
 
         out_row = QtWidgets.QHBoxLayout()
         self.predict_output_edit = QtWidgets.QLineEdit()
@@ -629,11 +755,13 @@ class ColabStudioTabsMixin:
         out_btn.clicked.connect(lambda: self._browse_dir_into(self.predict_output_edit))
         out_row.addWidget(self.predict_output_edit, 1)
         out_row.addWidget(out_btn)
-        form.addRow(self.tr("Local Output Dir:"), out_row)
+        adv_form.addRow(self.tr("Local Output Dir:"), out_row)
 
         drive_row = QtWidgets.QHBoxLayout()
         self.predict_drive_folder_edit = QtWidgets.QLineEdit("Annolid/colab")
-        self.predict_upload_drive_check = QtWidgets.QCheckBox(self.tr("Sync to Drive"))
+        self.predict_upload_drive_check = QtWidgets.QCheckBox(
+            self.tr("Upload .ipynb to Drive")
+        )
         self.predict_upload_drive_check.setChecked(True)
         self.predict_open_browser_check = QtWidgets.QCheckBox(
             self.tr("Open in browser")
@@ -642,7 +770,7 @@ class ColabStudioTabsMixin:
         drive_row.addWidget(self.predict_drive_folder_edit, 1)
         drive_row.addWidget(self.predict_upload_drive_check)
         drive_row.addWidget(self.predict_open_browser_check)
-        form.addRow(self.tr("Drive Folder:"), drive_row)
+        adv_form.addRow(self.tr("Drive Folder:"), drive_row)
 
         self.predict_install_spec_combo = QtWidgets.QComboBox()
         self.predict_install_spec_combo.setEditable(True)
@@ -655,29 +783,32 @@ class ColabStudioTabsMixin:
                 "PyPI release (`annolid`) or latest GitHub main (`git+https://...`) installed on the Colab VM."
             )
         )
-        form.addRow(self.tr("Colab Pip Spec:"), self.predict_install_spec_combo)
+        adv_form.addRow(self.tr("Colab Pip Spec:"), self.predict_install_spec_combo)
 
         self.predict_classes_edit = QtWidgets.QLineEdit()
         self.predict_classes_edit.setPlaceholderText(
             self.tr("Optional YOLOE text classes (e.g. mouse,arena)")
         )
-        form.addRow(self.tr("Classes (optional):"), self.predict_classes_edit)
+        adv_form.addRow(self.tr("Classes (optional):"), self.predict_classes_edit)
 
         self.predict_extra_args_edit = QtWidgets.QLineEdit()
         self.predict_extra_args_edit.setPlaceholderText(
             self.tr("Optional extra annolid-run predict args")
         )
-        form.addRow(self.tr("Extra CLI Args:"), self.predict_extra_args_edit)
-
-        layout.addLayout(form)
+        adv_form.addRow(self.tr("Extra CLI Args:"), self.predict_extra_args_edit)
+        layout.addWidget(self.predict_advanced_group)
 
         actions = QtWidgets.QHBoxLayout()
         self.run_predict_btn = QtWidgets.QPushButton(self.tr("Run Inference on Colab"))
+        self.run_predict_btn.setStyleSheet(
+            "QPushButton { background-color: #2563eb; color: white; font-weight: bold; padding: 6px 14px; border-radius: 4px; }"
+            "QPushButton:disabled { background-color: #93c5fd; }"
+        )
         self.run_predict_btn.clicked.connect(
             lambda: self._start_predict_job(force_notebook=False)
         )
         self.gen_predict_nb_btn = QtWidgets.QPushButton(
-            self.tr("Generate .ipynb Notebook")
+            self.tr("Save Colab Notebook (.ipynb)")
         )
         self.gen_predict_nb_btn.clicked.connect(
             lambda: self._start_predict_job(force_notebook=True)
@@ -851,6 +982,7 @@ class ColabStudioTabsMixin:
 
         self.log_view = QtWidgets.QPlainTextEdit()
         self.log_view.setReadOnly(True)
+        self.log_view.setMaximumBlockCount(4000)
         mono = QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.FixedFont)
         self.log_view.setFont(mono)
         layout.addWidget(self.log_view, 1)
@@ -887,16 +1019,26 @@ class ColabStudioTabsMixin:
         inspect_btn.clicked.connect(self._on_inspect_selected_job)
         self.pull_job_btn = QtWidgets.QPushButton(self.tr("Pull Results from Drive"))
         self.pull_job_btn.clicked.connect(self._on_pull_selected_job)
+        self.pull_drive_folder_btn = QtWidgets.QPushButton(
+            self.tr("Pull Drive Folder…")
+        )
+        self.pull_drive_folder_btn.setToolTip(
+            self.tr(
+                "Pull finished outputs from any Google Drive job folder path (e.g. Annolid/colab/<job_id>)"
+            )
+        )
+        self.pull_drive_folder_btn.clicked.connect(self._on_pull_drive_folder_clicked)
         open_colab_btn = QtWidgets.QPushButton(self.tr("Open in Colab"))
         open_colab_btn.clicked.connect(self._on_open_selected_job_url)
         open_out_btn = QtWidgets.QPushButton(self.tr("Open Output Folder"))
         open_out_btn.clicked.connect(self._on_open_selected_job_folder)
         load_preds_btn = QtWidgets.QPushButton(self.tr("Load Predictions in Annolid"))
         load_preds_btn.clicked.connect(self._on_load_selected_predictions)
-        self._action_buttons.append(self.pull_job_btn)
+        self._action_buttons.extend([self.pull_job_btn, self.pull_drive_folder_btn])
         job_btns.addWidget(refresh_jobs_btn)
         job_btns.addWidget(inspect_btn)
         job_btns.addWidget(self.pull_job_btn)
+        job_btns.addWidget(self.pull_drive_folder_btn)
         job_btns.addWidget(open_colab_btn)
         job_btns.addWidget(open_out_btn)
         job_btns.addWidget(load_preds_btn)
@@ -996,7 +1138,21 @@ class ColabStudioTabsMixin:
             self.train_output_edit.setText(str(config["output_dir"]))
 
         extra_tokens: list[str] = []
-        if model_name == "fast_pose":
+        if model_name == "yolo" and config.get("preset"):
+            p_idx = self.train_preset_combo.findData(str(config["preset"]).strip())
+            if p_idx >= 0:
+                self.train_preset_combo.setCurrentIndex(p_idx)
+        elif model_name == "fast_pose":
+            if config.get("preset"):
+                preset_val = str(config["preset"]).strip()
+                p_idx = self.train_preset_combo.findData(preset_val)
+                if p_idx < 0 and preset_val:
+                    self.train_preset_combo.addItem(preset_val, preset_val)
+                    p_idx = self.train_preset_combo.findData(preset_val)
+                if p_idx >= 0:
+                    self.train_preset_combo.setCurrentIndex(p_idx)
+            if config.get("init_weights"):
+                self.train_weights_combo.setCurrentText(str(config["init_weights"]))
             if config.get("backbone"):
                 extra_tokens.extend(["--backbone", str(config["backbone"])])
             if config.get("variant"):
@@ -1016,6 +1172,10 @@ class ColabStudioTabsMixin:
                 extra_tokens.append("--no-onnx")
             if config.get("lr"):
                 extra_tokens.extend(["--lr", str(config["lr"])])
+            if config.get("distill_cwd_weight") is not None:
+                extra_tokens.extend(
+                    ["--distill-cwd-weight", str(config["distill_cwd_weight"])]
+                )
         elif model_name == "behavior_classifier":
             if config.get("feature_backbone"):
                 extra_tokens.extend(
@@ -1267,21 +1427,40 @@ class ColabStudioTabsMixin:
         st = self._monitor_parser.state
         st.stage = rec.status or "completed"
         st.colab_url = rec.colab_url
-        st.artifact_count = len(rec.downloaded_files)
-        elapsed = (rec.result_summary or {}).get("elapsed_seconds")
+        summary = dict(rec.result_summary or {})
+        gpu_name = str(summary.get("gpu_name") or rec.accelerator or "").strip()
+        if gpu_name:
+            st.gpu_name = gpu_name
+        gpu_mem = str(summary.get("gpu_mem") or "").strip()
+        if not gpu_mem and summary.get("gpu_vram_gb"):
+            gpu_mem = f"{summary['gpu_vram_gb']} GB"
+        if gpu_mem:
+            st.gpu_mem_used = gpu_mem
+        st.artifact_count = int(
+            summary.get("artifact_count") or len(rec.downloaded_files)
+        )
+        elapsed = summary.get("elapsed_seconds")
         if elapsed is not None:
             self.monitor_elapsed_label.setText(_format_duration(float(elapsed)))
         else:
             self.monitor_elapsed_label.setText("—")
+        summary_lines = summary.get("summary_lines")
+        if isinstance(summary_lines, list) and summary_lines:
+            self._monitor_raw_lines = [str(line) for line in summary_lines]
+            self.log_view.setPlainText("\n".join(self._monitor_raw_lines))
         self._render_monitor_state()
         self._populate_monitor_outputs(rec.local_output_dir)
         self.select_tab("monitor")
 
     def _clear_monitor_log(self) -> None:
         self._monitor_raw_lines.clear()
+        if hasattr(self, "_pending_log_lines"):
+            self._pending_log_lines.clear()
         self.log_view.clear()
 
     def _apply_log_filter(self, query: str) -> None:
+        if hasattr(self, "_flush_pending_logs"):
+            self._flush_pending_logs()
         needle = str(query or "").strip().lower()
         if not needle:
             self.log_view.setPlainText("\n".join(self._monitor_raw_lines))

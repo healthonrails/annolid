@@ -26,13 +26,16 @@ from annolid.colab import (
 )
 from annolid.gui.widgets.colab_dialog_tabs import ColabStudioTabsMixin
 from annolid.gui.widgets.colab_dialog_widgets import (
+    ColabAuthCodeDialog,
     ColabSignInDialog,
     _ColabMetricsChartWidget,
     _ColabTaskWorker,
     _format_duration,
     find_best_checkpoint,
     format_account_banner_fields,
+    format_friendly_colab_error,
     resolve_backend_for_sign_in_method,
+    resolve_colab_open_target,
 )
 
 
@@ -62,6 +65,8 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
         self._service = service or ColabWorkflowService()
         self._worker_thread: Optional[QtCore.QThread] = None
         self._worker: Optional[_ColabTaskWorker] = None
+        self._account_thread: Optional[QtCore.QThread] = None
+        self._account_worker: Optional[_ColabTaskWorker] = None
         self._cancel_event: Optional[threading.Event] = None
         self._sessions_cache: list[ColabRuntimeInfo] = []
         self._jobs_cache: list[ColabJobRecord] = []
@@ -72,15 +77,21 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
         self._pending_after_cleanup: Optional[Callable[[], None]] = None
         self._run_pending_after_cleanup: bool = False
 
-        # Live monitor state
+        # Live monitor state (coalesced log/chart flushing keeps UI responsive during training)
         self._monitor_parser = ColabLogMonitorParser()
         self._monitor_started_at: Optional[float] = None
         self._monitor_raw_lines: list[str] = []
+        self._pending_log_lines: list[str] = []
+        self._monitor_dirty: bool = False
         self._monitor_output_dir: Optional[Path] = None
         self._monitor_plot_paths: list[Path] = []
         self._elapsed_timer = QtCore.QTimer(self)
         self._elapsed_timer.setInterval(1000)
         self._elapsed_timer.timeout.connect(self._tick_elapsed_timer)
+        self._log_flush_timer = QtCore.QTimer(self)
+        self._log_flush_timer.setInterval(100)
+        self._log_flush_timer.setSingleShot(True)
+        self._log_flush_timer.timeout.connect(self._flush_pending_logs)
 
         self._build_ui()
         self._apply_initial_paths(
@@ -93,7 +104,7 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
         self.select_tab(initial_tab)
 
         if auto_refresh_account:
-            safe_single_shot(self, 150, self._on_refresh_account_clicked)
+            safe_single_shot(self, 150, self._start_passive_account_refresh)
 
     # ------------------------------------------------------------------ #
     # Service sync & Background Task Runner
@@ -126,15 +137,36 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
             return
         line = str(text)
         self._monitor_raw_lines.append(line)
+        if len(self._monitor_raw_lines) > 10000:
+            del self._monitor_raw_lines[:2000]
         if self._monitor_parser.feed_line(line):
-            self._render_monitor_state()
+            self._monitor_dirty = True
         needle = self.log_filter_edit.text().strip().lower()
         if not needle or needle in line.lower():
-            self.log_view.appendPlainText(line)
+            self._pending_log_lines.append(line)
+        worker_active = (
+            self._worker_thread is not None and self._worker_thread.isRunning()
+        )
+        if worker_active:
+            if not self._log_flush_timer.isActive():
+                self._log_flush_timer.start()
+        else:
+            self._flush_pending_logs()
+
+    def _flush_pending_logs(self) -> None:
+        if self._log_flush_timer.isActive():
+            self._log_flush_timer.stop()
+        if self._pending_log_lines:
+            batch = "\n".join(self._pending_log_lines)
+            self._pending_log_lines.clear()
+            self.log_view.appendPlainText(batch)
             if self.log_autoscroll_check.isChecked():
                 sb = self.log_view.verticalScrollBar()
                 if sb is not None:
                     sb.setValue(sb.maximum())
+        if self._monitor_dirty:
+            self._monitor_dirty = False
+            self._render_monitor_state()
 
     def _schedule_after_cleanup(self, fn: Callable[[], None]) -> None:
         if self._worker_thread is None or not self._worker_thread.isRunning():
@@ -205,19 +237,11 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
     ) -> None:
         code_val: Optional[str] = None
         try:
-            prompt = self.tr(
-                "Approve Google Colab access in the browser window that just opened, "
-                "then paste the authorization code shown by Google below:"
-            )
-            if auth_url:
-                prompt += f"\n\nSign-in URL:\n{auth_url}"
-            text, ok = QtWidgets.QInputDialog.getText(
-                self,
-                self.tr("Google Colab Authorization Code"),
-                prompt,
-            )
-            if ok and str(text or "").strip():
-                code_val = str(text).strip()
+            dlg = ColabAuthCodeDialog(auth_url=auth_url, parent=self)
+            if dlg.exec_() == QtWidgets.QDialog.Accepted:
+                cleaned = dlg.authorization_code()
+                if cleaned:
+                    code_val = cleaned
         finally:
             if isinstance(holder, dict):
                 holder["code"] = code_val
@@ -226,6 +250,7 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
 
     @QtCore.Slot(str, object)
     def _on_worker_ok(self, task_name: str, result: object) -> None:
+        self._flush_pending_logs()
         self._active_retry_factory = None
         self._set_busy(False, self.tr("Done"))
         self.progress_bar.setValue(100)
@@ -267,6 +292,8 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
         elif task_name == "stop_session":
             self._append_log("Runtime stopped.")
             self._schedule_after_cleanup(self._on_refresh_sessions)
+        elif task_name == "mount_drive":
+            self._append_log("Personal Google Drive mounted on Colab runtime.")
         elif task_name == "doctor" and isinstance(result, dict):
             self._append_log(
                 f"Diagnostics ({'live' if result.get('live') else 'offline'}): "
@@ -280,6 +307,13 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
                 )
                 self._append_log(
                     f"  [{badge}] {check.get('name')}: {check.get('detail')}"
+                )
+            drive_probe = (result.get("live_probes") or {}).get("google_drive") or {}
+            if drive_probe.get("ok") is True and drive_probe.get("storage_limit_bytes"):
+                used_gb = drive_probe.get("storage_usage_bytes", 0) / (1024**3)
+                limit_gb = drive_probe.get("storage_limit_bytes", 0) / (1024**3)
+                self._append_log(
+                    f"  [INFO] Google Drive storage: {used_gb:.2f} GB / {limit_gb:.2f} GB"
                 )
         elif task_name in {"train", "predict", "pull"} and isinstance(
             result, ColabJobRecord
@@ -307,6 +341,17 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
                 self._append_log(
                     f"Downloaded {len(result.downloaded_files)} file(s) -> {result.local_output_dir}"
                 )
+            elif result.status == "notebook_ready":
+                if result.drive_notebook_id:
+                    self.status_label.setText(
+                        self.tr(
+                            "Notebook uploaded to Google Drive — run it in Colab, then click Pull Results"
+                        )
+                    )
+                elif result.notebook_path:
+                    self.status_label.setText(
+                        self.tr("Notebook saved: %s") % Path(result.notebook_path).name
+                    )
             if task_name == "train" and result.status == "completed":
                 ckpt = self._find_best_checkpoint(result.downloaded_files)
                 if ckpt:
@@ -317,6 +362,7 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
 
     @QtCore.Slot(str, str)
     def _on_worker_auth_required(self, task_name: str, message: str) -> None:
+        self._flush_pending_logs()
         self._elapsed_timer.stop()
         retry_factory = self._active_retry_factory
         self._active_retry_factory = None
@@ -350,6 +396,7 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
 
     @QtCore.Slot(str, str)
     def _on_worker_error(self, task_name: str, message: str) -> None:
+        self._flush_pending_logs()
         self._elapsed_timer.stop()
         self._active_retry_factory = None
         self._pending_after_cleanup = None
@@ -365,7 +412,7 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
         QtWidgets.QMessageBox.warning(
             self,
             self.tr("Google Colab Error"),
-            message,
+            format_friendly_colab_error(message),
         )
 
     @QtCore.Slot()
@@ -398,6 +445,8 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
             )
             self.header_account_label.setText(self.tr("Signed in: %s") % who)
             self.header_usage_label.setText(fields["usage"])
+            self.header_sign_in_btn.setText(self.tr("Reconnect"))
+            self.header_sign_in_btn.setStyleSheet("")
             self.account_email_label.setText(who)
             self.account_provider_label.setText(fields["provider"])
             self.account_balance_label.setText(fields["balance"])
@@ -406,16 +455,30 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
             self.header_account_dot.setStyleSheet(fields["dot_style"])
             self.header_account_label.setText(self.tr("Not signed in to Google Colab"))
             self.header_usage_label.setText(
-                self.tr("Click Sign In with Google to use your personal Colab account")
+                self.tr(
+                    "Click Sign In with Gmail to connect your personal Colab & Drive"
+                )
+            )
+            self.header_sign_in_btn.setText(self.tr("Sign In with Gmail"))
+            self.header_sign_in_btn.setStyleSheet(
+                "QPushButton { background-color: #2563eb; color: white; font-weight: bold; padding: 4px 10px; border-radius: 4px; }"
+                "QPushButton:disabled { background-color: #93c5fd; }"
             )
             self.account_email_label.setText(self.tr("Not signed in"))
             self.account_provider_label.setText(fields["provider"])
             self.account_balance_label.setText(fields["balance"])
             self.account_expiry_label.setText(fields["expiry"])
 
-    def refresh_auth_status(self) -> dict[str, Any]:
+    def _quick_auth_status(self) -> dict[str, Any]:
+        """Read auth status without spawning a blocking `colab version` subprocess on the UI thread."""
         svc = self._current_service()
-        status = svc.auth_status()
+        try:
+            return svc.auth_status(include_cli_version=False)
+        except TypeError:
+            return svc.auth_status()
+
+    def refresh_auth_status(self) -> dict[str, Any]:
+        status = self._quick_auth_status()
         self.auth_summary_label.setText(
             f"Recommended backend: {status['recommended_backend']} — {status['summary']}"
         )
@@ -460,9 +523,7 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
                     self.tr("Colab ready (%s)") % status["recommended_backend"]
                 )
                 self.header_usage_label.setText(
-                    self.tr(
-                        "Click Check Account to view your Google email & compute balance"
-                    )
+                    self.tr("Click Check Account to view email & balance")
                 )
                 self.account_email_label.setText(
                     self.tr("Credentials detected — click Check Account")
@@ -470,6 +531,43 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
             else:
                 self._apply_account_info({"signed_in": False})
         return status
+
+    def _start_passive_account_refresh(self) -> None:
+        """Query signed-in Google account in the background without locking UI buttons."""
+        if self._account_thread is not None and self._account_thread.isRunning():
+            return
+        svc = self._current_service()
+
+        def _task(**_kwargs: Any) -> dict[str, Any]:
+            return svc.get_account_info()
+
+        from annolid.gui.qt_threads import (
+            anchor_thread,
+            configure_worker_thread_stack,
+        )
+
+        thread = configure_worker_thread_stack(QtCore.QThread())
+        worker = _ColabTaskWorker("account_info_passive", _task)
+        worker.moveToThread(thread)
+        anchor_thread(thread, worker)
+
+        def _on_ok(_name: str, res: object) -> None:
+            if isinstance(res, dict):
+                self._apply_account_info(res)
+
+        def _on_done() -> None:
+            self._account_worker = None
+            self._account_thread = None
+
+        thread.started.connect(worker.run)
+        worker.finished_ok.connect(_on_ok)
+        worker.finished_ok.connect(thread.quit, QtCore.Qt.DirectConnection)
+        worker.finished_error.connect(thread.quit, QtCore.Qt.DirectConnection)
+        worker.finished_auth_required.connect(thread.quit, QtCore.Qt.DirectConnection)
+        thread.finished.connect(_on_done)
+        self._account_worker = worker
+        self._account_thread = thread
+        thread.start()
 
     def _on_refresh_account_clicked(self) -> None:
         svc = self._current_service()
@@ -513,7 +611,7 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
         reason: str,
         allow_notebook_fallback: bool = True,
     ) -> Optional[str]:
-        status = self._current_service().auth_status()
+        status = self._quick_auth_status()
         dlg = ColabSignInDialog(
             reason=reason,
             auth_status=status,
@@ -655,6 +753,28 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
                     row_idx, col_idx, QtWidgets.QTableWidgetItem(str(val))
                 )
 
+    def _on_mount_drive_selected_session(self) -> None:
+        row = self.sessions_table.currentRow()
+        if row < 0 or row >= len(self._sessions_cache):
+            QtWidgets.QMessageBox.information(
+                self,
+                self.tr("Mount Personal Drive"),
+                self.tr("Select an active Colab CLI runtime row first."),
+            )
+            return
+        rt = self._sessions_cache[row]
+        target = rt.session_name or rt.name
+        svc = self._current_service()
+
+        def _task(log_callback=None, **_kwargs: Any) -> str:
+            return svc.mount_drive(target, log_callback=log_callback)
+
+        self._run_background(
+            "mount_drive",
+            _task,
+            status_text=self.tr("Mounting personal Google Drive on %s…") % target,
+        )
+
     def _on_stop_selected_session(self) -> None:
         row = self.sessions_table.currentRow()
         if row < 0 or row >= len(self._sessions_cache):
@@ -686,7 +806,7 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
         b = str(backend or "auto").strip().lower()
         if b == "notebook":
             return "notebook"
-        status = self._current_service().auth_status()
+        status = self._quick_auth_status()
         needs_auth = (
             (b == "auto" and not (status["cli_ready"] or status["api_ready"]))
             or (b == "cli" and not status["cli_ready"])
@@ -764,6 +884,58 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
             ),
         )
 
+    _YOLO_TRAIN_PRESETS: tuple[str, ...] = (
+        "balanced",
+        "small_dataset",
+        "fast",
+        "high_accuracy",
+    )
+    _FASTPOSE_TRAIN_PRESETS: tuple[str, ...] = (
+        "single_v4_accuracy",
+        "multi_v4_hrnet",
+        "multi_balanced",
+        "single_cpu_fast",
+        "multi_large_arena",
+    )
+    _YOLO_WEIGHT_PRESETS: frozenset[str] = frozenset(
+        {
+            "yolo11n-seg.pt",
+            "yolo11s-seg.pt",
+            "yolo11n-pose.pt",
+            "yolo11s-pose.pt",
+            "yolo11n.pt",
+            "yolo26s-seg.pt",
+            "yolo26s-pose.pt",
+        }
+    )
+
+    def _on_train_model_changed(self, _index: int = 0) -> None:
+        if not hasattr(self, "train_preset_combo"):
+            return
+        model_name = str(self.train_model_combo.currentData() or "yolo")
+        prev_preset = str(self.train_preset_combo.currentData() or "")
+        self.train_preset_combo.blockSignals(True)
+        self.train_preset_combo.clear()
+        self.train_preset_combo.addItem("(none)", "")
+        choices = (
+            self._FASTPOSE_TRAIN_PRESETS
+            if model_name == "fast_pose"
+            else self._YOLO_TRAIN_PRESETS
+        )
+        for p in choices:
+            self.train_preset_combo.addItem(p, p)
+        restore_idx = self.train_preset_combo.findData(prev_preset)
+        self.train_preset_combo.setCurrentIndex(restore_idx if restore_idx >= 0 else 0)
+        self.train_preset_combo.blockSignals(False)
+        self.train_preset_combo.setEnabled(model_name in {"yolo", "fast_pose"})
+
+        if hasattr(self, "train_weights_combo"):
+            cur_w = self.train_weights_combo.currentText().strip()
+            if model_name == "fast_pose" and cur_w in self._YOLO_WEIGHT_PRESETS:
+                self.train_weights_combo.setCurrentText("")
+            elif model_name == "yolo" and not cur_w:
+                self.train_weights_combo.setCurrentText("yolo11n-seg.pt")
+
     def _start_train_job(self, *, force_notebook: bool) -> None:
         dataset_path = self.train_dataset_edit.text().strip()
         if not dataset_path:
@@ -792,19 +964,25 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
             for tok in extra_tokens
         )
         no_weights_models = {
-            "fast_pose",
             "tcn_behavior",
             "behavior_classifier",
             "polygon_classifier",
         }
+        raw_weights = self.train_weights_combo.currentText().strip()
+        if model_name in no_weights_models:
+            effective_weights = None
+        elif model_name == "fast_pose":
+            effective_weights = (
+                raw_weights
+                if raw_weights and raw_weights not in self._YOLO_WEIGHT_PRESETS
+                else None
+            )
+        else:
+            effective_weights = raw_weights or None
         req = ColabTrainRequest(
             model=model_name,
             dataset_path=dataset_path,
-            weights=(
-                None
-                if model_name in no_weights_models
-                else (self.train_weights_combo.currentText().strip() or None)
-            ),
+            weights=effective_weights,
             epochs=epochs_val
             if model_name not in {"maskrcnn_detectron2", "keypoint_rcnn"}
             else None,
@@ -826,7 +1004,7 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
             ),
             preset=(
                 (str(self.train_preset_combo.currentData() or "") or None)
-                if model_name == "yolo"
+                if model_name in {"yolo", "fast_pose"}
                 else None
             ),
             plots=bool(self.train_plots_check.isChecked())
@@ -843,6 +1021,7 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
             output_dir=self.train_output_edit.text().strip() or None,
             drive_folder=self.train_drive_folder_edit.text().strip() or "Annolid/colab",
             upload_to_drive=bool(self.train_upload_drive_check.isChecked()),
+            mount_drive=bool(self.train_mount_drive_check.isChecked()),
             open_browser=bool(self.train_open_browser_check.isChecked()),
             annolid_install_spec=self.train_install_spec_combo.currentText().strip()
             or "annolid",
@@ -943,6 +1122,7 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
             drive_folder=self.predict_drive_folder_edit.text().strip()
             or "Annolid/colab",
             upload_to_drive=bool(self.predict_upload_drive_check.isChecked()),
+            mount_drive=bool(self.predict_mount_drive_check.isChecked()),
             open_browser=bool(self.predict_open_browser_check.isChecked()),
             annolid_install_spec=self.predict_install_spec_combo.currentText().strip()
             or "annolid",
@@ -970,6 +1150,8 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
                 self.jobs_table.setItem(
                     row_idx, col_idx, QtWidgets.QTableWidgetItem(str(val))
                 )
+        if jobs:
+            self.jobs_table.resizeColumnsToContents()
         return jobs
 
     def _selected_job(self) -> Optional[ColabJobRecord]:
@@ -1003,6 +1185,34 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
             "pull",
             _task,
             status_text=self.tr("Pulling results for %s…") % rec.job_id,
+        )
+
+    def _on_pull_drive_folder_clicked(self) -> None:
+        default_root = (
+            self.train_drive_folder_edit.text().strip()
+            if hasattr(self, "train_drive_folder_edit")
+            else "Annolid/colab"
+        ) or "Annolid/colab"
+        folder_path, ok = QtWidgets.QInputDialog.getText(
+            self,
+            self.tr("Pull Results from Google Drive Folder"),
+            self.tr(
+                "Enter the Google Drive job folder path (e.g. Annolid/colab/train_yolo_...):"
+            ),
+            text=default_root,
+        )
+        target = str(folder_path or "").strip()
+        if not ok or not target:
+            return
+        svc = self._current_service()
+
+        def _task(log_callback=None, **_kwargs: Any) -> ColabJobRecord:
+            return svc.pull_results(target, log_callback=log_callback)
+
+        self._run_background(
+            "pull",
+            _task,
+            status_text=self.tr("Pulling Drive folder %s…") % target,
         )
 
     def _on_open_selected_job_url(self) -> None:
@@ -1040,13 +1250,12 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
             )
             return
         out_root = Path(rec.local_output_dir)
-        preds_dir = out_root / "predictions"
-        target = preds_dir if preds_dir.is_dir() else out_root
-        if not target.is_dir():
+        target = resolve_colab_open_target(out_root)
+        if target is None or not target.exists():
             QtWidgets.QMessageBox.warning(
                 self,
-                self.tr("Folder Not Found"),
-                self.tr("Output directory not found: %s") % str(target),
+                self.tr("Outputs Not Found"),
+                self.tr("Output path not found: %s") % str(out_root),
             )
             return
         self.openPredictionsRequested.emit(str(target))
@@ -1069,7 +1278,7 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
         self._append_log(f"Copied to clipboard: {text}")
 
     def _copy_adc_command(self) -> None:
-        status = self._current_service().auth_status()
+        status = self._quick_auth_status()
         self._copy_text(str(status["adc"]["setup_command"]))
 
     def _browse_credentials_file(self) -> None:
@@ -1186,6 +1395,8 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
 
     def closeEvent(self, event: Any) -> None:
         self._elapsed_timer.stop()
+        if hasattr(self, "_log_flush_timer"):
+            self._log_flush_timer.stop()
         if self._worker_thread is not None and self._worker_thread.isRunning():
             reply = QtWidgets.QMessageBox.question(
                 self,
@@ -1199,10 +1410,14 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
             self._cancel_active_task()
             self._worker_thread.quit()
             self._worker_thread.wait(2000)
+        if self._account_thread is not None and self._account_thread.isRunning():
+            self._account_thread.quit()
+            self._account_thread.wait(500)
         super().closeEvent(event)
 
 
 __all__ = [
+    "ColabAuthCodeDialog",
     "ColabSignInDialog",
     "ColabStudioDialog",
     "ColabStudioTabsMixin",
