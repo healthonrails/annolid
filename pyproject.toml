@@ -547,3 +547,29 @@ select = [
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["RUF012"]
+
+[tool.coverage.run]
+source = ["annolid"]
+omit = [
+    "*/annolid/detector/countgd/*",
+    "*/annolid/detector/yolov5/*",
+    "*/annolid/segmentation/SAM/*",
+    "*/annolid/segmentation/cutie_vos/*",
+    "*/annolid/segmentation/yolact/*",
+    "*/annolid/segmentation/MEDIAR/*",
+    "*/annolid/depth/video_depth_anything/*",
+    "*/annolid/tracker/cowtracker/cowtracker/thirdparty/*",
+    "*/annolid/gui/assets/*",
+]
+
+[tool.coverage.report]
+precision = 1
+show_missing = false
+skip_empty = true
+exclude_also = [
+    "if __name__ == .__main__.:",
+    "if TYPE_CHECKING:",
+    "pragma: no cover",
+    "@overload",
+    "raise NotImplementedError",
+]

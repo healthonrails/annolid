@@ -234,14 +234,16 @@ jobs:
           # Avoid pulling huge CUDA runtime wheels in CI: install CPU-only PyTorch explicitly,
           # then install Annolid (and its declared dependencies) from pyproject.toml.
           uv pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
-          uv pip install ".[gui,test]"
+          uv pip install ".[gui,test]" "pytest-cov>=5.0.0"
           uv pip check
 
       - name: Test with pytest (base)
         run: |
           set -euo pipefail
           source .venv/bin/activate
-          pytest -o log_cli=false --durations=25 --ignore=tests/test_sam3_prompt_transaction_contract.py
+          pytest -o log_cli=false --durations=25 \
+            --cov=annolid --cov-config=pyproject.toml --cov-report= \
+            --ignore=tests/test_sam3_prompt_transaction_contract.py
 
       - name: Install SAM3 optional dependencies
         run: |
@@ -255,10 +257,38 @@ jobs:
           set -euo pipefail
           source .venv/bin/activate
           if ls tests/test_sam3*.py >/dev/null 2>&1; then
-            pytest -q -o log_cli=false tests/test_sam3*.py
+            pytest -q -o log_cli=false \
+              --cov=annolid --cov-config=pyproject.toml --cov-append --cov-report= \
+              tests/test_sam3*.py
           else
             echo "No SAM3-specific tests found."
           fi
+
+      - name: Generate coverage report and badge
+        run: |
+          set -euo pipefail
+          source .venv/bin/activate
+          mkdir -p coverage-artifacts
+          coverage report --rcfile=pyproject.toml --precision=1
+          coverage xml --rcfile=pyproject.toml -o coverage-artifacts/coverage.xml
+          python scripts/generate_coverage_badge.py \
+            --xml coverage-artifacts/coverage.xml \
+            --out coverage-artifacts/coverage.json \
+            --summary-out coverage-artifacts/coverage-summary.md
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            cat coverage-artifacts/coverage-summary.md >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
+      - name: Upload coverage artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-report
+          path: |
+            coverage-artifacts/coverage.xml
+            coverage-artifacts/coverage.json
+            coverage-artifacts/coverage-summary.md
+          retention-days: 30
+          if-no-files-found: error
 
       - name: Agent eval gate (skills/routing/prompt changes)
         env:
@@ -305,6 +335,66 @@ jobs:
             --report "${EVAL_TMP}/agent_eval_report.json" \
             --max-regressions 0 \
             --min-pass-rate 1.0
+
+  coverage-badge:
+    name: Publish coverage badge
+    needs: [build]
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download coverage artifacts
+        uses: actions/download-artifact@v7
+        with:
+          name: coverage-report
+          path: coverage-artifacts
+
+      - name: Publish coverage.json to badges branch
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          test -s coverage-artifacts/coverage.json
+          WORK_DIR="$(mktemp -d)"
+          trap 'rm -rf "${WORK_DIR}"' EXIT
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${GITHUB_TOKEN}" | base64 -w0)"
+          REPO_URL="https://github.com/${REPO}.git"
+
+          if git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" \
+            ls-remote --exit-code --heads "${REPO_URL}" badges >/dev/null 2>&1; then
+            git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" \
+              clone --depth 1 --branch badges "${REPO_URL}" "${WORK_DIR}"
+          else
+            git init -b badges "${WORK_DIR}"
+            git -C "${WORK_DIR}" remote add origin "${REPO_URL}"
+          fi
+
+          cp coverage-artifacts/coverage.json "${WORK_DIR}/coverage.json"
+          cat > "${WORK_DIR}/README.md" <<'EOF'
+          # Annolid CI Badges
+
+          This orphan branch is updated automatically by `.github/workflows/CI.yml`
+          on `main` builds and hosts Shields.io endpoint JSON files (such as
+          `coverage.json`) rendered in the repository README.
+          EOF
+
+          cd "${WORK_DIR}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if [ -n "$(git status --porcelain)" ]; then
+            SHORT_SHA="${COMMIT_SHA:0:7}"
+            git add coverage.json README.md
+            git commit -m "chore(ci): update coverage badge (${SHORT_SHA})"
+            git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" push origin badges
+          else
+            echo "Coverage badge unchanged; skipping push."
+          fi
 
   docs:
     name: Strict docs build check

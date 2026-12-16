@@ -1,23 +1,29 @@
 # Annolid
 
-[![Annolid Build](https://github.com/healthonrails/annolid/workflows/Annolid%20CI/badge.svg)](https://github.com/healthonrails/annolid/actions)
-[![Annolid Release](https://img.shields.io/github/v/release/healthonrails/annolid?display_name=tag)](https://github.com/healthonrails/annolid/releases/latest)
+[![Annolid CI](https://github.com/healthonrails/annolid/actions/workflows/CI.yml/badge.svg)](https://github.com/healthonrails/annolid/actions/workflows/CI.yml)
+[![Coverage](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/healthonrails/annolid/badges/coverage.json)](https://github.com/healthonrails/annolid/actions/workflows/CI.yml)
+[![Release](https://img.shields.io/github/v/release/healthonrails/annolid?display_name=tag)](https://github.com/healthonrails/annolid/releases/latest)
+[![PyPI](https://img.shields.io/pypi/v/annolid)](https://pypi.org/project/annolid/)
+[![Python](https://img.shields.io/pypi/pyversions/annolid)](https://pypi.org/project/annolid/)
 [![DOI](https://zenodo.org/badge/290017987.svg)](https://zenodo.org/badge/latestdoi/290017987)
 [![Downloads](https://pepy.tech/badge/annolid)](https://pepy.tech/project/annolid)
-[![Arxiv](https://img.shields.io/badge/cs.CV-2403.18690-b31b1b?logo=arxiv&logoColor=red)](https://arxiv.org/abs/2403.18690)
+[![arXiv](https://img.shields.io/badge/arXiv-2403.18690-b31b1b?logo=arxiv&logoColor=white)](https://arxiv.org/abs/2403.18690)
+[![arXiv:2612.20160](https://img.shields.io/badge/arXiv-2612.20160-b31b1b?logo=arxiv&logoColor=white)](https://arxiv.org/abs/2612.20160)
+[![License: CC BY-NC 4.0](https://img.shields.io/badge/License-CC_BY--NC_4.0-lightgrey.svg)](LICENSE)
 
-> Annotate, segment, track, and analyze animals in research videos.
+> Annotate, segment, track, simulate, and quantify animal behavior in one reproducible workspace.
 
-Annolid brings image and video annotation, instance segmentation, multi-animal tracking, keypoint tracking, and behavior analysis into a desktop application with companion command-line tools. Start with a representative labeled frame, track or propagate annotations, review difficult moments, and export results for analysis.
+Annolid combines a fast desktop annotation GUI (`annolid`), a composable CLI (`annolid-run`), multi-animal segmentation and pose tracking, quantitative behavior and ethogram reporting, offline 3D animal digital twins, and an optional multimodal assistant (**Annolid Bot**). Start from a single representative labeled frame, propagate masks and anatomical landmarks across videos, audit and repair tracking anomalies, and export publication-ready statistics and self-contained HTML5/SVG reports.
 
-[User guide](https://annolid.com) · [Getting started](docs/getting_started.md) · [Model Zoo](docs/model_zoo.md) · [Tutorials](docs/tutorials.md) · [Report an issue](https://github.com/healthonrails/annolid/issues) · [YouTube](https://www.youtube.com/@annolid)
+[Documentation Portal](https://annolid.com) · [Getting Started](docs/getting_started.md) · [Live Example Report](https://annolid.com/portal/assets/reports/mouse083_report.html) · [Model Zoo](docs/model_zoo.md) · [Tutorials](docs/tutorials.md) · [Report an Issue](https://github.com/healthonrails/annolid/issues) · [YouTube](https://www.youtube.com/@annolid)
 
 ![Annolid desktop interface for video annotation and instance segmentation](docs/imgs/annolid_ui.png)
 
-**See it in action:** [Resident-intruder walkthrough (`mouse083_task1_annotator1`)](docs/tutorials/mouse083_resident_intruder_showcase.md) · [Two-Mouse & Fly-Brain 3D Simulation](docs/two_mice_simulation.md) · [Tracking four interacting mice with one labeled frame — a 10-minute experiment](https://youtu.be/PNbPA649r78).
+**See it in action:** [Resident-Intruder Walkthrough (`mouse083_task1_annotator1`)](docs/tutorials/mouse083_resident_intruder_showcase.md) · [Multi-Species 3D Digital Twins](docs/multi_species_digital_twins.md) · [Live HTML5/SVG Report](https://annolid.com/portal/assets/reports/mouse083_report.html) · [Tracking four interacting mice with one labeled frame (10-min video)](https://youtu.be/PNbPA649r78)
 
 ## Table of Contents
 
+- [Visual Tour](#visual-tour)
 - [What You Can Do](#what-you-can-do)
 - [Quick Start](#quick-start)
 - [Your First Tracking Session](#your-first-tracking-session)
@@ -26,6 +32,7 @@ Annolid brings image and video annotation, instance segmentation, multi-animal t
 - [Annotation and Data](#annotation-and-data)
 - [Tutorials and Specialized Workflows](#tutorials-and-specialized-workflows)
 - [Troubleshooting and Support](#troubleshooting-and-support)
+- [Development, Testing, and Coverage](#development-testing-and-coverage)
 - [Citing Annolid](#citing-annolid)
 - [Publications](#publications)
 - [Additional Resources](#additional-resources)
@@ -33,24 +40,35 @@ Annolid brings image and video annotation, instance segmentation, multi-animal t
 - [Contributing](#contributing)
 - [License](#license)
 
+## Visual Tour
+
+| Multi-Animal Masks & 14 Keypoints | Ethograms, Kinematics & Track QC |
+| --- | --- |
+| ![Animated multi-animal polygon, 14-keypoint skeleton, and behavior tracking demo on mouse083_task1_annotator1](docs/imgs/showcase/mouse083_tracking_demo.gif) | ![Ethogram timeline raster, inter-animal centroid proximity curve, thigmotaxis arena trajectories, and behavior time budget](docs/imgs/showcase/mouse083_ethogram_kinematics.png) |
+| Track instance masks and named landmarks across real home-cage recordings ([walkthrough](docs/tutorials/mouse083_resident_intruder_showcase.md)). | Quantify time budgets, proximity, zone trajectories, and Track QC gaps in one command ([reporting guide](docs/reporting_and_statistics.md)). |
+
+![Annolid three-species 3D animal digital twins showing Mouse 3D, 41-bone Long-Evans Rat v2, and Drosophila FlyBody](docs/imgs/digital_twins/01_three_species_digital_twins.png)
+*Offline 3D animal digital twins (Mouse, 41-bone Long-Evans Rat v2, and Drosophila FlyBody) in Three.js WebGL and optional MuJoCo physics ([digital twins guide](docs/multi_species_digital_twins.md)).*
+
 ## What You Can Do
 
-| Goal | Annolid workflow |
+| Capability | Annolid workflow |
 | --- | --- |
-| Annotate images and videos | Draw polygons, boxes, keypoints, and zones; save LabelMe-compatible annotations. |
-| Track multiple animals | Use labeled seed frames with segmentation and tracking models, then review masks and identities. |
-| Follow body parts | Propagate named keypoints with DINOv3, TAPNext ONNX, or CoWTracker workflows. |
-| Score and analyze behavior | Record events with Timeline and Flags; export time budgets, bout counts, and zone metrics. |
-| Run reproducible model jobs | Train, predict, and evaluate through model plugins with `annolid-run`. |
-| Audit, diff, merge & back up projects | Run Project Health Doctor, compare runs with canvas ghost overlays, sync/merge dual-storage annotations, and create SHA-256 verified snapshots. |
-| Work with large images | Use optional tiled TIFF backends and atlas overlays. |
-| Use an assistant in the GUI | Open Annolid Bot for multimodal assistance, model execution, and optional tool integrations. |
+| **Annotate images & videos** | Draw polygons, boxes, oriented rectangles, 3-point circles, keypoints, and zones directly on video; seed shapes with text prompts (GroundingDINO/SAM, CountGD, Florence-2) and save LabelMe-compatible JSON + NDJSON dual storage. |
+| **Track multiple animals & audit IDs** | Propagate seed frames with **Cutie**, **SAM3**, or **YOLO/YOLOE**; isolate swaps with **Bidirectional Cutie** verification, **Track QC**, **Identity Governor**, and Cutie mask-guided **Pose ID Audit**. |
+| **Estimate pose & interoperate** | Train and deploy **FastPose** (PyTorch, ONNX, INT8), track sparse keypoints with **DINOv3**, **TAPNext ONNX**, or **CoWTracker**, and import/export **DeepLabCut**, **SLEAP**, **Lightning Pose**, **SimBA**, **B-SOiD**, **VAME**, **Keypoint-MoSeq**, `movement`, and DANDI-ready **NWB (`ndx-pose`)**. |
+| **Segment & register body parts** | Partition tracked whole-animal masks into anatomical body parts using **Cutie Body-Part Segmentation**, **3D Mouse Atlas ANTs SyN**, or **MousePartMorphNet**, decode keypoints from parts, and score contact ethograms. |
+| **Score behavior & publish reports** | Code BORIS-compatible ethograms with **Timeline** and **Flags**, discover unsupervised syllables in **Keypoint-MoSeq Studio**, compute calibrated kinematics, freezing, spatial zones, inter-rater reliability (IRR), and social hierarchy, and export self-contained **HTML5/SVG/Excel** reports. |
+| **Simulate 3D twins & Sim-to-Real** | Run offline Three.js + MuJoCo **Mouse**, **Rat v2 (NCAP)**, and ***Drosophila* FlyBody** digital twins, synthesize labeled datasets in **Sim-to-Real Studio**, and launch remote GPU training on **Google Colab**. |
+| **Audit, diff, merge & back up projects** | Run **Project Health Doctor**, compare runs with canvas ghost overlays, sync or merge dual-storage annotations, create leakage-free group splits, and back up with SHA-256 checksummed snapshots. |
+| **Large images, depth & local OCR** | Navigate tiled TIFF / OME-TIFF slides with brain atlas overlays, estimate video depth (**Video Depth Anything**), and run local CPU OCR (**OCRia-nano-1**) on video overlays, PDFs, and images. |
+| **Assist workflows with Annolid Bot** | Open the in-app **Annolid Bot** dock for multimodal chat, typed `annolid-run` execution, sandboxed shell analysis, and optional **MCP** / cloud integrations. |
 
-Model backends and integrations have different dependency and hardware requirements. Follow the linked [workflow guides](docs/workflows.md) before installing optional features.
+Optional model backends and viewers have distinct hardware and package requirements. The lean GUI installs fast and fetches optional runtimes on demand; check the [Workflow Guides](docs/workflows.md) and [Packaging Guide](docs/packaging.md) for details.
 
 ## Quick Start
 
-The one-line installer sets up a source checkout and an isolated environment. Its default `gui` profile installs a small, fast desktop GUI and annotation shell (`PySide6-Essentials`), and automatically installs large optional runtimes (PyTorch, ONNX Runtime, Cutie, SAM3, YOLO, embedded 3D/web viewers) on demand when you first use them.
+The one-line installer sets up a source checkout and an isolated virtual environment. Its default `gui` profile installs a lightweight desktop annotation shell (`PySide6-Essentials`) and installs heavier optional runtimes (PyTorch, ONNX Runtime, Cutie, SAM3, YOLO, MuJoCo, embedded WebEngine viewers) on demand when first used.
 
 ### macOS / Linux
 
@@ -64,9 +82,9 @@ curl -sSL https://raw.githubusercontent.com/healthonrails/annolid/main/install.s
 irm https://raw.githubusercontent.com/healthonrails/annolid/main/install.ps1 | iex
 ```
 
-### Launch and update
+### Launch and Update
 
-After a successful default venv installation, open the install folder printed by the installer:
+After a default venv installation, open the install folder printed by the installer:
 
 | Platform | Launch Annolid | Update Annolid |
 | --- | --- | --- |
@@ -74,71 +92,82 @@ After a successful default venv installation, open the install folder printed by
 | Windows | `Launch Annolid.cmd` | `Update Annolid.cmd` |
 | Linux | `Launch Annolid.desktop` | `Update Annolid.desktop` |
 
-These shortcuts activate the environment for you. Linux may require marking the `.desktop` file as trusted; the adjacent `.sh` launcher also works from a terminal. For a manual launch, use the environment activation command printed by the installer, then run `annolid`.
+These shortcuts activate the environment automatically. On Linux, you may need to mark `.desktop` files as trusted (the adjacent `.sh` launcher also works from a terminal). For a manual launch, activate the environment printed by the installer and run `annolid`.
 
-Before updating, save your annotations and close Annolid. Update shortcuts reuse your install choices and follow the checkout's source branch. See [launch and update details](docs/installation.md#launch-and-update-without-activating-an-environment) for update behavior and recovery guidance.
+Save your annotations and close Annolid before updating. Update shortcuts reuse your install profile and follow the checkout's branch. See [launch and update details](docs/installation.md#launch-and-update-without-activating-an-environment) for recovery guidance.
 
 ## Your First Tracking Session
 
-1. **Open a short video** in Annolid. You can annotate video directly; extracting frames first is optional.
-2. **Choose a clear seed frame** and draw a polygon around each animal. Use stable instance names such as `mouse_1` and `mouse_2`.
-3. **Save the annotations**, then run tracking or propagation from that frame using your selected model workflow.
-4. **Review a short segment**, especially overlap, occlusion, and fast movement. Correct masks or identities where errors begin before processing a long recording.
-5. **Save and export** the annotations or analysis outputs you need. Add behavior events or zones when they are part of your experiment.
+1. **Open a short video** in Annolid (`annolid video.mp4`). Direct video annotation is supported without pre-extracting frames.
+2. **Choose a clear seed frame** and draw a polygon around each animal using stable instance labels such as `mouse_1` and `mouse_2` (add named keypoints or arena zones if needed).
+3. **Save the annotations**, then run tracking or propagation from that frame using your chosen backend (e.g., Cutie, SAM3, or DINOv3 keypoints).
+4. **Review a short segment**, focusing on close contact, occlusion, and fast movement. Use **Track QC** or **Bidirectional Cutie** to pinpoint and fix early drift or identity swaps before processing long recordings.
+5. **Save and export** annotations, pose tracks, ethograms, zone metrics, or a unified HTML5/SVG report.
 
-The [Getting Started guide](docs/getting_started.md) walks through a first session. See [Core Workflows](docs/workflows.md) for tracking, correction, and export paths.
+See the [Getting Started guide](docs/getting_started.md) for a 20-minute walkthrough and [Core Workflows](docs/workflows.md) for tracking, proofreading, and export details.
 
 ## Installation Options
 
-Annolid requires **Python 3.10 or newer**; the default GUI/core workflow supports Python 3.10–3.15. Python 3.11 or 3.12 is a practical starting point for shared lab environments. Optional model backends may have additional requirements.
+Annolid requires **Python 3.10 or newer** (Python 3.10–3.15 is supported for the core/GUI workflow; **Python 3.11 or 3.12** is recommended for shared lab workstations).
 
-### Choose an installer profile
+### 1. Installer Profiles & On-Demand Runtime Management
 
-| Profile | Included extras beyond the GUI |
+| Profile | Included extras beyond the lean GUI (`PySide6-Essentials`) |
 | --- | --- |
 | `gui` (default) / `minimal` | Lean desktop GUI & annotation shell; heavy ML/tracking/viewer runtimes install on demand |
-| `tracking` | `ml,tracking,cutie` (pre-warms PyTorch, ONNX, DINOv3, YOLO, and Cutie upfront) |
+| `tracking` | `ml,tracking,cutie` (PyTorch, ONNX Runtime, DINOv3, YOLO, and Cutie pre-installed) |
 | `workstation` | `ml,tracking,cutie,sam3,training,webengine,pdf` |
 | `full` | `all` |
 
-For example, to pre-warm tracking and workstation tools upfront on macOS or Linux:
+Pre-warm a workstation setup upfront on macOS or Linux:
 
 ```bash
 curl -sSL https://raw.githubusercontent.com/healthonrails/annolid/main/install.sh | bash -s -- --profile workstation
 ```
 
-You can also inspect, pre-install, or export offline wheelhouse bundles for air-gapped lab machines anytime from the GUI (**Settings → Runtime & Optional Packages…**) or the CLI:
+Inspect, install, verify, or package air-gapped offline wheelhouse bundles anytime from the GUI (**Settings → Runtime & Optional Packages…**) or the CLI:
 
 ```bash
 annolid-run runtime status
 annolid-run runtime check
 annolid-run runtime install tracking sam3
 annolid-run runtime bundle tracking sam3 --out ./annolid-wheelhouse
+annolid-run runtime verify-bundle ./annolid-wheelhouse
 annolid-run runtime install tracking sam3 --wheelhouse ./annolid-wheelhouse --offline
 ```
 
-See [One-Line Installer Choices](docs/one_line_install_choices.md) for Windows profile selection, offline wheelhouse flags, CPU/GPU options, custom paths, and non-interactive installation.
+See [One-Line Installer Choices](docs/one_line_install_choices.md) for Windows flags, CPU/GPU options, custom install paths, and non-interactive mode.
 
-### Install into an existing Python environment
-
-Activate your environment first, then install the lean GUI shell:
+### 2. Install into an Existing Python Environment (`pip`)
 
 ```bash
+# Lean desktop GUI (fast install; optional runtimes install on demand)
 python -m pip install "annolid[gui]"
 annolid
+
+# Common tracking workstation extras upfront
+python -m pip install "annolid[gui,ml,tracking,cutie]"
+
+# Desktop GUI + embedded 3D WebGL viewer + MuJoCo digital twins
+python -m pip install "annolid[gui,webengine,simulation]"
 ```
 
-`annolid[gui]` uses `PySide6-Essentials` so you are up and running quickly, and installs optional runtimes when you open a model, tracker, or embedded viewer. To pre-install common tracking runtimes upfront:
+For manual ONNX Runtime GPU setup, Conda environment manifests, and the full extras matrix, see the [Installation guide](docs/installation.md) and [Packaging guide](docs/packaging.md).
+
+### 3. Prebuilt Desktop Archives & Docker
+
+- **Prebuilt desktop archives (macOS / Linux):** Download the lean standalone archives (`Annolid-macOS.zip` or `Annolid-Linux.tar.gz`) with SHA-256 checksums from [GitHub Releases](https://github.com/healthonrails/annolid/releases/latest). See [Desktop Release Status](docs/packaging.md#desktop-release-status) for macOS quarantine and isolated user-runtime notes.
+- **Docker Compose (`cli`, `gui`, `gpu` profiles):** Run headless CLI jobs, Linux X11 GUI sessions, or NVIDIA CUDA containers directly from [docker/compose.yaml](docker/compose.yaml):
 
 ```bash
-python -m pip install "annolid[gui,ml,tracking,cutie]"
+# Headless CLI container
+docker compose -f docker/compose.yaml --profile cli run --rm annolid-cli list-models
+
+# NVIDIA CUDA GPU workstation container
+ANNOLID_DATA_DIR=/path/to/videos docker compose -f docker/compose.yaml --profile gpu run --rm annolid-gpu annolid-run list-models
 ```
 
-The installer also handles ONNX Runtime provider selection. For manual GPU setup, Conda, and the full extras list, follow the [Installation guide](docs/installation.md).
-
-### Develop from source
-
-With Git and `uv` available:
+### 4. Develop from Source (`uv`)
 
 ```bash
 git clone --recurse-submodules https://github.com/healthonrails/annolid.git
@@ -161,83 +190,141 @@ annolid
 annolid
 ```
 
-Add extras needed for your work, such as `.[gui,ml,tracking,cutie]`. See [uv Setup](docs/install_with_uv.md) and [Contributing](CONTRIBUTING.md) for more details.
+Install additional extras as needed (for example, `.[gui,ml,tracking,cutie]` or `.[gui,test]`). See [uv Setup](docs/install_with_uv.md) and [Contributing](CONTRIBUTING.md).
 
 ## Command-Line Workflows
 
-Run these commands in the environment where Annolid is installed:
+Run `annolid-run` inside your active Annolid environment to automate training, tracking QC, pose conversion, ethogram analysis, and project maintenance:
 
 ```bash
+# Discover commands, model plugins, and pretrained Model Zoo entries
 annolid --help
 annolid-run --help
 annolid-run list-models
+annolid-run model-zoo list
 annolid-run help train
 annolid-run help predict
-```
 
-For model-specific options, use `annolid-run help train <model>` or `annolid-run help predict <model>`, replacing `<model>` with a plugin name from `list-models`. Supported training plugins can use the [YAML run-config templates](annolid/configs/runs); explicit CLI flags override those settings.
+# Audit multi-animal tracks and generate an active-learning review queue
+annolid-run track-qc session_tracked.csv --expected-instances 2 --fps 30
 
-For example, summarize exported behavior events in 60-second bins using your project schema:
+# Generate a self-contained HTML5/SVG + Markdown + JSON + Excel report
+annolid-run report session.mp4 \
+    --events-csv session_events.csv \
+    --zone-file session_zones.json \
+    --fps 30 \
+    --px-per-cm 12.5 \
+    --xlsx \
+    --output-dir ./session_report
 
-```bash
-python -m annolid.behavior.time_budget exported_events.csv \
+# Summarize behavior events in 60-second bins with a project schema
+annolid-run time-budget session_events.csv \
     --schema project.annolid.json \
     --bin-size 60 \
     -o time_budget.csv
+
+# Export Annolid pose/tracking annotations to DeepLabCut, SLEAP, SimBA, or Keypoint-MoSeq
+annolid-run export-pose ./labeled_frames --format deeplabcut-csv -o tracks_dlc.csv
+
+# Audit project dual-storage health and create a SHA-256 verified snapshot
+annolid-run doctor ./project_dir --training-ready
+annolid-run annotations snapshot ./project_dir -o project_backup.zip
+
+# Manage SHA-256 verified 3D digital twin asset packs
+annolid-run digital-twins list
 ```
 
-See [CLI Model Workflows](docs/workflows.md#3-cli-model-workflow) and [Annolid Agent and annolid-run](docs/agent_annolid_run.md) for model execution and automation.
+For model-specific flags, run `annolid-run help train <model>` or `annolid-run help predict <model>`. Training plugins accept [YAML run-config templates](annolid/configs/runs) with explicit CLI flag overrides. See [CLI Model Workflows](docs/workflows.md#3-cli-model-workflow) and [Agent CLI (`annolid-run`)](docs/agent_annolid_run.md).
 
 ## Annotation and Data
 
-- **Keep names consistent.** Use stable animal identities and body-part names such as `nose` and `tail_base`. Define behavior labels before scoring and use the same definitions across annotators.
-- **Review tracking separately from training.** A seed frame can initialize propagation; training a model across animals or recordings requires representative examples. Choose annotation volume based on reviewed results rather than a fixed frame count.
-- **Keep video-frame JSON and PNG files together.** By default, video annotations store the image in a sidecar PNG instead of embedding it in every JSON. Set `store_video_frame_data: true` when self-contained frame JSON is required.
-- **Customize labels and flags.** Use `annolid --labels /path/to/labels.txt` or `annolid --flags "digging,rearing,grooming"`. Save changes with the GUI's Save action.
-- **Adjust label colors for review.** Right-click a label in **Labels** or a shape in **Label Instances**, then select **Change color**. The preference is stored in app settings without changing LabelMe JSON files.
-- **Configure defaults.** Annolid uses `~/.labelmerc` (`C:\Users\<username>\.labelmerc` on Windows). Supply a different configuration with `annolid --config /path/to/config.yaml`.
+- **Keep names consistent.** Use stable animal identities (e.g., `mouse_1`, `mouse_2`) and body-part names (`nose`, `tail_base`). Define behavior codes and modifiers before scoring across annotators.
+- **Review tracking separately from training.** One clear seed frame can initialize propagation; training a reusable detector or pose model across recordings requires diverse, representative frames (`annolid-run extract-frames --algo kmeans`).
+- **Keep video-frame JSON and PNG sidecars together.** Video frames default to sidecar PNGs (or compact `*_annotations.ndjson` stores) rather than embedding base64 images in every JSON. Set `store_video_frame_data: true` when self-contained frame JSONs are needed.
+- **Customize labels and flags on launch.** Use `annolid --labels /path/to/labels.txt` or `annolid --flags "digging,rearing,grooming"`.
+- **Customize review colors non-destructively.** Right-click a label in **Labels** or a shape in **Label Instances** → **Change color** to update app display settings without rewriting LabelMe JSON files.
+- **Configure defaults.** Annolid reads `~/.labelmerc` (`C:\Users\<username>\.labelmerc` on Windows); override per session with `annolid --config /path/to/config.yaml`.
 
-See the [labeling guide](docs/labeling_guide.md) (what to label, shape choices, worked examples, and COCO export pitfalls), the [legacy LabelMe reference](annolid/annotation/labelme.md), [behavior labeling tutorial](docs/tutorials/behavior_timeline_flags_bot.md), and [zone analysis guide](docs/zone_analysis.md) for detailed controls and output formats.
+See the [Labeling Guide](docs/labeling_guide.md), [Legacy LabelMe Reference](annolid/annotation/labelme.md), [Behavior Labeling Tutorial](docs/tutorials/behavior_timeline_flags_bot.md), and [Zone Analysis Guide](docs/zone_analysis.md).
 
 ## Tutorials and Specialized Workflows
 
 | Workflow | Guide |
 | --- | --- |
-| Pretrained models by behavioral paradigm & few-shot fine-tuning | [Pretrained Model Zoo](docs/model_zoo.md) |
-| Project health doctor, run diff, sync/merge & checksummed snapshots | [Project Health & Annotation Ops](docs/project_health_and_annotation_ops.md) |
-| Behavior events, Timeline, and Flags | [Behavior labeling](docs/tutorials/behavior_timeline_flags_bot.md) |
+| Complete real-data walkthrough (`mouse083`) | [Resident-Intruder Showcase](docs/tutorials/mouse083_resident_intruder_showcase.md) |
+| Pretrained models by paradigm & few-shot fine-tuning | [Pretrained Model Zoo](docs/model_zoo.md) |
+| End-to-end pose estimation & FastPose Studio | [Pose Estimation Workflow](docs/pose_estimation_workflow.md), [FastPose Studio Tutorial](docs/tutorials/fastpose_studio_tutorial.md) |
+| DeepLabCut, SLEAP, Lightning Pose, SimBA & NWB interop | [Pose Interoperability](docs/pose_interoperability.md) |
+| Sparse body-part tracking (zero-shot) | [DINOv3](docs/dinov3_keypoint_tracking.md), [TAPNext ONNX](docs/tapnext.md), [CoWTracker](docs/cowtracker.md) |
+| Intra-instance body-part segmentation & 3D registration | [Body-Part Segmentation](docs/body_part_segmentation.md), [3D Mouse Registration Tutorial](docs/tutorials/mouse_body_part_registration_tutorial.md) |
+| SAM3 & YOLO / YOLOE tracking and fine-tuning | [SAM3](docs/sam3.md), [YOLO & YOLOE Workflow](docs/yolo_workflow.md) |
+| Bidirectional Cutie, Identity Governor & Pose ID Audit | [Bidirectional Cutie](docs/bidirectional_cutie.md), [Identity Governor](docs/identity_governor.md), [Cutie Pose ID Audit](docs/cutie_pose_id_audit.md) |
+| Behavior events, BORIS ethograms & HTML5/SVG reports | [Behavior Labeling](docs/tutorials/behavior_timeline_flags_bot.md), [Reporting & Analysis Studio](docs/reporting_and_statistics.md) |
 | Unsupervised behavioral syllables (Keypoint-MoSeq) | [Keypoint-MoSeq Studio](docs/keypoint_moseq.md), [Step-by-Step Tutorial](docs/tutorials/keypoint_moseq_studio_tutorial.md) |
-| Zones and assay summaries | [Zone Analysis](docs/zone_analysis.md) |
-| Sparse body-part tracking | [DINOv3](docs/dinov3_keypoint_tracking.md), [TAPNext ONNX](docs/tapnext.md), [CoWTracker](docs/cowtracker.md) |
-| SAM3 segmentation and tracking | [SAM3](docs/sam3.md) |
-| Large TIFFs and atlas overlays | [Large Image Guide](docs/large_image_guide.md), [Atlas Overlay Workflow](docs/atlas_overlay_workflow.md) |
-| Video depth estimation | [Video Depth Anything](docs/video_depth_anything.md) |
-| Local CPU OCR (videos, PDFs & images) | [OCRia-nano-1 Guide](docs/ocr_ocria_nano.md), [OCR Tutorial](docs/tutorials/ocr_video_pdf_tutorial.md) |
-| Annolid Bot and external tools | [Agent and Automation](docs/agent_and_automation.md), [MCP](docs/mcp.md) |
+| Zones, place preference & assay summaries | [Zone Analysis](docs/zone_analysis.md) |
+| Multi-species 3D digital twins, neurocontrol & Sim-to-Real | [Multi-Species Digital Twins](docs/multi_species_digital_twins.md), [Mouse Simulator](docs/two_mice_simulation.md), [Sim-to-Real & Colab](docs/sim2real_colab_workflow.md) |
+| Project health doctor, run diff, merge & checksummed backups | [Project Health & Annotation Ops](docs/project_health_and_annotation_ops.md) |
+| Large TIFFs, atlas overlays & 3D brain reconstruction | [Large Image Guide](docs/large_image_guide.md), [Atlas Overlay Workflow](docs/atlas_overlay_workflow.md), [Brain 3D Reconstruction](docs/brain_3d_reconstruction.md) |
+| Video depth, frame search, local OCR & voice studio | [Video Depth Anything](docs/video_depth_anything.md), [Behavior Embedding Search](docs/behavior_embedding_search.md), [Local OCR (`OCRia-nano-1`)](docs/ocr_ocria_nano.md), [Voice & Narration](docs/voice_and_narration.md) |
+| Google Colab remote GPU training & inference | [Google Colab Guide](docs/google_colab.md) |
+| Annolid Bot, skills, security & MCP integrations | [Agent and Automation](docs/agent_and_automation.md), [MCP](docs/mcp.md) |
 
-Browse the [tutorial index](docs/tutorials.md) for notebooks and additional examples, or watch the [Annolid video playlist](https://www.youtube.com/playlist?list=PLYp4D9Y-8_dRXPOtfGu48W5ENtfKn-Owc).
+Browse the full [Tutorial Index](docs/tutorials.md) for local Jupyter Book notebooks and Colab recipes, or watch the [Annolid Video Playlist](https://www.youtube.com/playlist?list=PLYp4D9Y-8_dRXPOtfGu48W5ENtfKn-Owc).
 
 ## Troubleshooting and Support
 
 | Symptom | First step |
 | --- | --- |
 | `annolid` command is not found | Use the launch shortcut or activate the environment printed by the installer. |
-| `qtpy.QtBindingsNotFoundError` | In the active environment, run `python -m pip install "annolid[gui]"` (or `python -m pip install -e ".[gui]"` from a source checkout). |
-| Video import/export or codec errors | Check FFmpeg availability and try a short sample video; see [installation notes](docs/installation.md#common-post-install-notes). |
-| A model or integration is unavailable | Check its workflow guide for required extras and checkpoints; inspect CLI options with `annolid-run help predict <model>`. |
-| ONNX Runtime GPU validation fails | Activate the installer-created environment and follow the repair command printed by the installer. |
+| `qtpy.QtBindingsNotFoundError` | In the active environment, run `python -m pip install "annolid[gui]"` (or `python -m pip install -e ".[gui]"` from source). |
+| Video import/export or codec errors | Check FFmpeg availability and test a short sample clip; see [post-install notes](docs/installation.md#common-post-install-notes). |
+| A model or viewer extra is unavailable | Run `annolid-run runtime status` or open **Settings → Runtime & Optional Packages…** to inspect and install missing extras. |
+| ONNX Runtime GPU validation fails | Activate the installer-created environment and run the repair command printed by the installer. |
+| macOS Gatekeeper blocks downloaded `Annolid.app` | Run `xattr -dr com.apple.quarantine Annolid.app` or allow it under **System Settings → Privacy & Security → Open Anyway**. |
 | An update stops on local edits or Git history | Follow the [update recovery guidance](docs/installation.md#launch-and-update-without-activating-an-environment), then rerun the update shortcut. |
 
-For help, join the [Annolid Google Group](https://groups.google.com/g/annolid). For bugs or feature requests, [open an issue](https://github.com/healthonrails/annolid/issues) with your OS, Python and Annolid versions, installation method, reproduction steps, and the exact error or traceback.
+For community Q&A, join the [Annolid Google Group](https://groups.google.com/g/annolid). For bugs or feature requests, [open an issue](https://github.com/healthonrails/annolid/issues) with your OS, Python and Annolid versions, installation method, reproduction steps, and the full error traceback.
+
+## Development, Testing, and Coverage
+
+Run linting, architectural checks, and headless tests from the repository `.venv`:
+
+```bash
+export QT_QPA_PLATFORM=offscreen
+export ANNOLID_DISABLE_BOT_AUTOSTART=1
+
+# Formatting, lint, environment manifests, and architecture ratchets
+.venv/bin/ruff format --check --config pyproject.toml annolid tests scripts
+.venv/bin/ruff check --config pyproject.toml annolid tests scripts
+.venv/bin/python scripts/check_environment.py --mode repo
+.venv/bin/python scripts/check_quality_ratchet.py
+
+# Headless test suite with local line coverage (requires pytest-cov)
+.venv/bin/pytest --cov=annolid --cov-config=pyproject.toml --cov-report=term-missing \
+    --ignore=tests/test_sam3_prompt_transaction_contract.py
+```
+
+**How the Coverage badge works:** On every push and pull request, [Annolid CI](.github/workflows/CI.yml) runs both the base and SAM3 test suites under `pytest-cov` using `[tool.coverage.*]` in [pyproject.toml](pyproject.toml) (excluding vendored third-party trees under `annolid/`), posts a subpackage breakdown to the workflow summary, uploads `coverage.xml` as a build artifact, and updates the live Shields.io endpoint JSON (`badges` branch `coverage.json`) on `main` builds.
 
 ## Citing Annolid
 
 If you use Annolid in your research, please cite:
 
-- **Preprint:** [Annolid: Annotation, Instance Segmentation, and Tracking Toolkit](https://arxiv.org/abs/2403.18690)
-- **Zenodo:** Find the latest release DOI via the badge at the top of this README.
+- **Perception Routing & Conformal Distillation (2026):** [Pose Is Not All You Need: Task-Adaptive Perception Routing and Conformal Distillation for Animal Behavior](https://arxiv.org/abs/2612.20160) ([manuscript & benchmarks](paper/beyond_point_clicking/README.md))
+- **Annolid Toolkit (2024):** [Annolid: Annotate, Segment, and Track Anything You Need](https://arxiv.org/abs/2403.18690)
+- **Zenodo:** Find the latest release DOI via the Zenodo badge at the top of this README.
 
 ```bibtex
+@misc{yang2026pose,
+      title={Pose Is Not All You Need: Task-Adaptive Perception Routing and Conformal Distillation for Animal Behavior},
+      author={Chen Yang},
+      year={2026},
+      eprint={2612.20160},
+      archivePrefix={arXiv},
+      primaryClass={cs.AI},
+      url={https://arxiv.org/abs/2612.20160}
+}
+
 @misc{yang2024annolid,
       title={Annolid: Annotate, Segment, and Track Anything You Need},
       author={Chen Yang and Thomas A. Cleland},
@@ -281,13 +368,13 @@ If you use Annolid in your research, please cite:
 
 ## Acknowledgements
 
-Annolid's tracking module integrates **Cutie** for enhanced video object segmentation. If you use this feature, please cite *Putting the Object Back into Video Object Segmentation* (Cheng *et al.*, 2023) and the [Cutie repository](https://github.com/hkchengrex/Cutie).
-
-The counting tool integrates **CountGD**; cite the original CountGD publication and repository when you rely on this module in your research.
+- **Cutie:** Annolid's video object segmentation tracking integrates **Cutie** (*Putting the Object Back into Video Object Segmentation*, Cheng *et al.*, 2023; [Cutie repository](https://github.com/hkchengrex/Cutie)).
+- **CountGD:** The counting workflow integrates **CountGD**; please cite the original CountGD publication and repository when relying on this module.
+- **LabelMe, SAM, DINOv3, MuJoCo & FlyBody:** Annolid builds on open-source annotation, vision, and biomechanics ecosystems—please cite upstream models and datasets used in your pipeline.
 
 ## Contributing
 
-Contributions are welcome! Review the [contribution guidelines](CONTRIBUTING.md) and [engineering standard](AGENTS.md), open an issue to discuss major changes, and run relevant tests before submitting a pull request.
+Contributions are welcome! Review the [contribution guidelines](CONTRIBUTING.md) and [engineering standard](AGENTS.md), open an issue to discuss major changes, and run the checks in [Development, Testing, and Coverage](#development-testing-and-coverage) before opening a pull request.
 
 ## License
 

@@ -15,3 +15,19 @@ Publication-ready manuscript, 6 JSON-driven vector figures, and reproducible mul
 3. **maDLC Tri-Mouse** (`Zenodo 5851157`, `3` coat-identical dark wild-type mice evaluated with **real Frame-0-seeded neural Cutie VOS [0 GT resets]**, unsupervised foreground-blob tracking, appearance Re-ID, and explicit Oracle GT-Centroid upper bound)
 4. **Caltech MARS Top-View** (`24`-mouse compute-matched VLM effort scaling, `32`-frame cranial implant DPI audit, and `400`-mouse zero-val-leakage `last.pt` `FastPose` + `Cutie-BodyPartSeg v2`)
 5. **Assay-Stratified Mondrian Conformal & Economics Audit** (`N=352` human-GT windows across `13` unseen subjects with inductive calibration-only ranks, Vovk smooth tie-breaking decomposition, naive-pooling confounding audit, and agent-CLI vs. stateless direct-API cost tables)
+
+## Citation
+
+Preprint on arXiv: [https://arxiv.org/abs/2612.20160](https://arxiv.org/abs/2612.20160)
+
+```bibtex
+@misc{yang2026pose,
+      title={Pose Is Not All You Need: Task-Adaptive Perception Routing and Conformal Distillation for Animal Behavior},
+      author={Chen Yang},
+      year={2026},
+      eprint={2612.20160},
+      archivePrefix={arXiv},
+      primaryClass={cs.AI},
+      url={https://arxiv.org/abs/2612.20160}
+}
+```
