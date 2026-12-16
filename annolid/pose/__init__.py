@@ -12,14 +12,18 @@ from typing import Any
 __all__ = [
     "FASTPOSE_VARIANTS",
     "FastPoseConfig",
+    "TrueRepConv3x3",
     "FastPoseNet",
     "FastPoseLoss",
+    "teacher_udp_flip_tta_forward",
+    "compute_fastpose_kd_loss",
     "FastPoseTrainConfig",
     "FastPoseTrainResult",
     "FastPosePredictor",
     "train_fastpose",
     "export_fastpose_onnx",
     "quantize_fastpose_onnx_int8",
+    "letterbox_and_normalize_batch_rgb",
     "load_video_pose_samples",
     "split_pose_samples_temporal",
     "recommend_input_size",
@@ -68,8 +72,14 @@ __all__ = [
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "FASTPOSE_VARIANTS": ("annolid.pose.model", "FASTPOSE_VARIANTS"),
     "FastPoseConfig": ("annolid.pose.model", "FastPoseConfig"),
+    "TrueRepConv3x3": ("annolid.pose.model", "TrueRepConv3x3"),
     "FastPoseNet": ("annolid.pose.model", "FastPoseNet"),
     "FastPoseLoss": ("annolid.pose.losses", "FastPoseLoss"),
+    "teacher_udp_flip_tta_forward": (
+        "annolid.pose.losses",
+        "teacher_udp_flip_tta_forward",
+    ),
+    "compute_fastpose_kd_loss": ("annolid.pose.losses", "compute_fastpose_kd_loss"),
     "FastPoseTrainConfig": ("annolid.pose.trainer", "FastPoseTrainConfig"),
     "FastPoseTrainResult": ("annolid.pose.trainer", "FastPoseTrainResult"),
     "train_fastpose": ("annolid.pose.trainer", "train_fastpose"),
@@ -78,6 +88,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "quantize_fastpose_onnx_int8": (
         "annolid.pose.export",
         "quantize_fastpose_onnx_int8",
+    ),
+    "letterbox_and_normalize_batch_rgb": (
+        "annolid.pose.dataset",
+        "letterbox_and_normalize_batch_rgb",
     ),
     "load_video_pose_samples": ("annolid.pose.dataset", "load_video_pose_samples"),
     "split_pose_samples_temporal": (

@@ -378,9 +378,10 @@ def decode_heatmaps_dark_np(
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Decode ``(B, K, H_hm, W_hm)`` heatmaps to crop-space ``(B, K, 2)`` coords & ``(B, K)`` scores.
 
-    Combines DARK quadratic Taylor expansion in log-heatmap space around each argmax peak
-    with a fallback to quarter-pixel neighbor refinement when the local Hessian is ill-conditioned.
-    Uses exact UDP pixel-center mapping ``coord_px = coord_hm * (W_in - 1) / (W_hm - 1)``.
+    Combines vectorized DARK quadratic Taylor expansion in log-heatmap space around each
+    argmax peak with a fallback to quarter-pixel neighbor refinement when the local
+    Hessian is ill-conditioned. Uses exact UDP pixel-center mapping
+    ``coord_px = coord_hm * (W_in - 1) / (W_hm - 1)``.
     """
     hm = np.asarray(heatmaps, dtype=np.float32)
     b, k, hh, ww = hm.shape
@@ -388,51 +389,60 @@ def decode_heatmaps_dark_np(
     sx = float(max(1, in_w - 1)) / float(max(1, ww - 1))
     sy = float(max(1, in_h - 1)) / float(max(1, hh - 1))
 
-    coords = np.zeros((b, k, 2), dtype=np.float32)
-    scores = np.zeros((b, k), dtype=np.float32)
-
     flat = hm.reshape(b, k, -1)
     idx = np.argmax(flat, axis=-1)  # (B, K)
     maxvals = np.take_along_axis(flat, idx[..., None], axis=-1)[..., 0]
-    scores[:] = np.clip(maxvals, 0.0, 1.0)
+    scores = np.clip(maxvals, 0.0, 1.0).astype(np.float32)
 
     ys_i = (idx // ww).astype(np.int64)
     xs_i = (idx % ww).astype(np.int64)
+    fx = xs_i.astype(np.float64)
+    fy = ys_i.astype(np.float64)
 
-    for bi in range(b):
-        for ki in range(k):
-            px = int(xs_i[bi, ki])
-            py = int(ys_i[bi, ki])
-            fx = float(px)
-            fy = float(py)
-            if 1 <= px < ww - 1 and 1 <= py < hh - 1:
-                patch = hm[bi, ki, py - 1 : py + 2, px - 1 : px + 2]
-                if bool(use_dark) and float(patch[1, 1]) > 1e-4:
-                    # DARK Taylor expansion in log space: delta = -H^{-1} * grad
-                    lp = np.log(np.maximum(patch, 1e-6))
-                    dx = 0.5 * (lp[1, 2] - lp[1, 0])
-                    dy = 0.5 * (lp[2, 1] - lp[0, 1])
-                    dxx = lp[1, 2] - 2.0 * lp[1, 1] + lp[1, 0]
-                    dyy = lp[2, 1] - 2.0 * lp[1, 1] + lp[0, 1]
-                    dxy = 0.25 * (lp[2, 2] - lp[2, 0] - lp[0, 2] + lp[0, 0])
-                    det = dxx * dyy - dxy * dxy
-                    if dxx < -1e-5 and dyy < -1e-5 and det > 1e-6:
-                        off_x = -(dyy * dx - dxy * dy) / det
-                        off_y = -(-dxy * dx + dxx * dy) / det
-                        if abs(off_x) <= 0.75 and abs(off_y) <= 0.75:
-                            fx += float(np.clip(off_x, -0.5, 0.5))
-                            fy += float(np.clip(off_y, -0.5, 0.5))
-                        else:
-                            fx += 0.25 * float(np.sign(patch[1, 2] - patch[1, 0]))
-                            fy += 0.25 * float(np.sign(patch[2, 1] - patch[0, 1]))
-                    else:
-                        fx += 0.25 * float(np.sign(patch[1, 2] - patch[1, 0]))
-                        fy += 0.25 * float(np.sign(patch[2, 1] - patch[0, 1]))
-                else:
-                    fx += 0.25 * float(np.sign(patch[1, 2] - patch[1, 0]))
-                    fy += 0.25 * float(np.sign(patch[2, 1] - patch[0, 1]))
-            coords[bi, ki, 0] = fx * sx
-            coords[bi, ki, 1] = fy * sy
+    interior = (xs_i >= 1) & (xs_i < ww - 1) & (ys_i >= 1) & (ys_i < hh - 1)
+    if np.any(interior):
+        bi, ki = np.nonzero(interior)
+        px = xs_i[bi, ki]
+        py = ys_i[bi, ki]
+        p00 = hm[bi, ki, py - 1, px - 1]
+        p01 = hm[bi, ki, py - 1, px]
+        p02 = hm[bi, ki, py - 1, px + 1]
+        p10 = hm[bi, ki, py, px - 1]
+        p11 = hm[bi, ki, py, px]
+        p12 = hm[bi, ki, py, px + 1]
+        p20 = hm[bi, ki, py + 1, px - 1]
+        p21 = hm[bi, ki, py + 1, px]
+        p22 = hm[bi, ki, py + 1, px + 1]
+        fb_x = 0.25 * np.sign(p12 - p10)
+        fb_y = 0.25 * np.sign(p21 - p01)
+        if bool(use_dark):
+            l00 = np.log(np.maximum(p00, 1e-6))
+            l01 = np.log(np.maximum(p01, 1e-6))
+            l02 = np.log(np.maximum(p02, 1e-6))
+            l10 = np.log(np.maximum(p10, 1e-6))
+            l11 = np.log(np.maximum(p11, 1e-6))
+            l12 = np.log(np.maximum(p12, 1e-6))
+            l20 = np.log(np.maximum(p20, 1e-6))
+            l21 = np.log(np.maximum(p21, 1e-6))
+            l22 = np.log(np.maximum(p22, 1e-6))
+            dx = 0.5 * (l12 - l10)
+            dy = 0.5 * (l21 - l01)
+            dxx = l12 - 2.0 * l11 + l10
+            dyy = l21 - 2.0 * l11 + l01
+            dxy = 0.25 * (l22 - l20 - l02 + l00)
+            det = dxx * dyy - dxy * dxy
+            ok_h = (p11 > 1e-4) & (dxx < -1e-5) & (dyy < -1e-5) & (det > 1e-6)
+            safe_det = np.where(ok_h, det, 1.0)
+            off_x = -(dyy * dx - dxy * dy) / safe_det
+            off_y = -(-dxy * dx + dxx * dy) / safe_det
+            ok = ok_h & (np.abs(off_x) <= 0.75) & (np.abs(off_y) <= 0.75)
+            fx[bi, ki] += np.where(ok, np.clip(off_x, -0.5, 0.5), fb_x)
+            fy[bi, ki] += np.where(ok, np.clip(off_y, -0.5, 0.5), fb_y)
+        else:
+            fx[bi, ki] += fb_x
+            fy[bi, ki] += fb_y
+
+    coords = np.stack([fx * sx, fy * sy], axis=-1).astype(np.float32)
     return coords, scores
 
 

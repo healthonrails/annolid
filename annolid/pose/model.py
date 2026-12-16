@@ -27,7 +27,6 @@ Design principles validated on real lab videos (Apple Silicon MPS, CUDA, CPU, ON
 from __future__ import annotations
 
 from dataclasses import dataclass
-import math
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
@@ -38,6 +37,7 @@ __all__ = [
     "FASTPOSE_VARIANTS",
     "FastPoseConfig",
     "RepConvBlock",
+    "TrueRepConv3x3",
     "RepResBlock",
     "DWConvNeXtBlock",
     "FastPoseNet",
@@ -109,6 +109,12 @@ class FastPoseConfig:
     subpixel_mode: str = (
         "centroid"  # "centroid" (v2) | "dark" (v3 quadratic Taylor + UDP flip)
     )
+    # FastPose v4 edge-accuracy & reparameterization options (default to v2/v3 values):
+    head_act: str = "silu"  # "silu" | "relu"
+    use_repvgg_heads: bool = (
+        False  # True -> TrueRepConv3x3 (3x3+1x1+IdBN) fused to 1x 3x3 Conv at inference
+    )
+    compact_heads: bool = False  # True -> leaner edge heads (single: 1-conv refine + shared SimCC + no DSNT; multi: 2-conv center + 1-conv kp)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -130,6 +136,9 @@ class FastPoseConfig:
             "predict_scale": bool(self.predict_scale),
             "fuse_hrnet_s32": bool(self.fuse_hrnet_s32),
             "subpixel_mode": str(self.subpixel_mode),
+            "head_act": str(self.head_act),
+            "use_repvgg_heads": bool(self.use_repvgg_heads),
+            "compact_heads": bool(self.compact_heads),
         }
 
     @classmethod
@@ -162,6 +171,9 @@ class FastPoseConfig:
             predict_scale=bool(data.get("predict_scale", False)),
             fuse_hrnet_s32=bool(data.get("fuse_hrnet_s32", False)),
             subpixel_mode=str(data.get("subpixel_mode", "centroid")),
+            head_act=str(data.get("head_act", "silu")),
+            use_repvgg_heads=bool(data.get("use_repvgg_heads", False)),
+            compact_heads=bool(data.get("compact_heads", False)),
         )
 
 
@@ -270,8 +282,81 @@ class RepConvBlock(nn.Module):
         del self.conv3, self.bn3, self.conv1, self.bn1
 
 
+def _make_activation(act_type: str = "silu") -> nn.Module:
+    norm = str(act_type or "silu").strip().lower()
+    if norm == "relu":
+        return nn.ReLU(inplace=True)
+    if norm == "none":
+        return nn.Identity()
+    return nn.SiLU(inplace=True)
+
+
+class TrueRepConv3x3(nn.Module):
+    """Full RepVGG 3x3 + 1x1 + Identity-BN block that fuses algebraically into ONE 3x3 Conv2d.
+
+    Gives multi-branch gradient flow and small-sample generalization during training while
+    collapsing to a single bias-enabled 3x3 Conv2d + activation at inference (zero extra FLOPs).
+    """
+
+    def __init__(
+        self,
+        in_ch: int,
+        out_ch: int,
+        *,
+        act_type: str = "silu",
+        use_identity: bool = True,
+    ) -> None:
+        super().__init__()
+        self.in_ch = int(in_ch)
+        self.out_ch = int(out_ch)
+        self.use_id = bool(use_identity and self.in_ch == self.out_ch)
+        self.conv3 = nn.Conv2d(self.in_ch, self.out_ch, 3, padding=1, bias=False)
+        self.bn3 = nn.BatchNorm2d(self.out_ch)
+        self.conv1 = nn.Conv2d(self.in_ch, self.out_ch, 1, padding=0, bias=False)
+        self.bn1 = nn.BatchNorm2d(self.out_ch)
+        self.bn_id: Optional[nn.BatchNorm2d] = (
+            nn.BatchNorm2d(self.out_ch) if self.use_id else None
+        )
+        self.act = _make_activation(act_type)
+        self.fused_conv: Optional[nn.Conv2d] = None
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.fused_conv is not None:
+            return self.act(self.fused_conv(x))
+        out = self.bn3(self.conv3(x)) + self.bn1(self.conv1(x))
+        if self.bn_id is not None:
+            out = out + self.bn_id(x)
+        return self.act(out)
+
+    @torch.no_grad()
+    def fuse(self) -> None:
+        if self.fused_conv is not None:
+            return
+        w3, b3 = _fuse_conv_bn_weights(self.conv3, self.bn3)
+        w1, b1 = _fuse_conv_bn_weights(self.conv1, self.bn1)
+        w_tot = w3 + F.pad(w1, (1, 1, 1, 1))
+        b_tot = b3 + b1
+        if self.bn_id is not None:
+            c = self.in_ch
+            id_w = torch.zeros((c, c, 3, 3), device=w3.device, dtype=w3.dtype)
+            idx = torch.arange(c, device=w3.device)
+            id_w[idx, idx, 1, 1] = 1.0
+            std = torch.sqrt(self.bn_id.running_var + self.bn_id.eps)
+            scale = self.bn_id.weight / std
+            w_tot = w_tot + id_w * scale.reshape(-1, 1, 1, 1)
+            b_tot = b_tot + (0.0 - self.bn_id.running_mean) * scale + self.bn_id.bias
+        fused = nn.Conv2d(
+            self.in_ch, self.out_ch, kernel_size=3, padding=1, bias=True
+        ).to(device=w_tot.device, dtype=w_tot.dtype)
+        fused.weight.copy_(w_tot)
+        fused.bias.copy_(b_tot)
+        self.fused_conv = fused
+        del self.conv3, self.bn3, self.conv1, self.bn1
+        self.bn_id = None
+
+
 class ConvBNAct(nn.Module):
-    """Standard Conv2d + BatchNorm2d + SiLU block with algebraic BN fusion."""
+    """Standard Conv2d + BatchNorm2d + activation block with algebraic BN fusion."""
 
     def __init__(
         self,
@@ -284,6 +369,7 @@ class ConvBNAct(nn.Module):
         dilation: int = 1,
         groups: int = 1,
         act: bool = True,
+        act_type: str = "silu",
     ) -> None:
         super().__init__()
         pad = (
@@ -302,7 +388,7 @@ class ConvBNAct(nn.Module):
             bias=False,
         )
         self.bn: Optional[nn.BatchNorm2d] = nn.BatchNorm2d(out_ch)
-        self.act = nn.SiLU(inplace=True) if act else nn.Identity()
+        self.act = _make_activation(act_type) if act else nn.Identity()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         y = self.conv(x)
@@ -334,11 +420,25 @@ class ConvBNAct(nn.Module):
 class RepResBlock(nn.Module):
     """Hardware-friendly dense 3x3 residual block with algebraic BN fusion (2 Conv2ds)."""
 
-    def __init__(self, channels: int) -> None:
+    def __init__(
+        self, channels: int, *, act_type: str = "silu", use_rep: bool = False
+    ) -> None:
         super().__init__()
-        self.conv1 = ConvBNAct(channels, channels, kernel_size=3, stride=1, act=True)
-        self.conv2 = ConvBNAct(channels, channels, kernel_size=3, stride=1, act=False)
-        self.act = nn.SiLU(inplace=True)
+        if use_rep:
+            self.conv1: nn.Module = TrueRepConv3x3(
+                channels, channels, act_type=act_type, use_identity=True
+            )
+            self.conv2: nn.Module = TrueRepConv3x3(
+                channels, channels, act_type="none", use_identity=False
+            )
+        else:
+            self.conv1 = ConvBNAct(
+                channels, channels, kernel_size=3, stride=1, act=True, act_type=act_type
+            )
+            self.conv2 = ConvBNAct(
+                channels, channels, kernel_size=3, stride=1, act=False
+            )
+        self.act = _make_activation(act_type)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.act(x + self.conv2(self.conv1(x)))
@@ -347,14 +447,18 @@ class RepResBlock(nn.Module):
 class SPPFBlock(nn.Module):
     """Fast Spatial Pyramid Pooling for global full-frame receptive field at stride-16."""
 
-    def __init__(self, channels: int, pool_size: int = 5) -> None:
+    def __init__(
+        self, channels: int, pool_size: int = 5, *, act_type: str = "silu"
+    ) -> None:
         super().__init__()
         mid = max(16, int(channels) // 2)
-        self.cv1 = ConvBNAct(channels, mid, kernel_size=1, act=True)
+        self.cv1 = ConvBNAct(channels, mid, kernel_size=1, act=True, act_type=act_type)
         self.pool = nn.MaxPool2d(
             kernel_size=int(pool_size), stride=1, padding=int(pool_size) // 2
         )
-        self.cv2 = ConvBNAct(mid * 4, channels, kernel_size=1, act=True)
+        self.cv2 = ConvBNAct(
+            mid * 4, channels, kernel_size=1, act=True, act_type=act_type
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         y0 = self.cv1(x)
@@ -847,7 +951,7 @@ class _RepResEncoder(nn.Module):
 
 
 class _SingleAnimalHead(nn.Module):
-    """Stride-2 Hybrid 2D Spatial Soft-Argmax (DSNT) + 1D SimCC head (CoreML-native)."""
+    """Stride-2 Hybrid 2D Heatmap + 1D SimCC head (CoreML-native, optional compact v4 edge path)."""
 
     def __init__(
         self,
@@ -856,41 +960,55 @@ class _SingleAnimalHead(nn.Module):
         num_keypoints: int,
         *,
         kp_stride: int = 2,
+        act_type: str = "silu",
+        use_rep: bool = False,
+        compact: bool = False,
     ) -> None:
         super().__init__()
         self.num_keypoints = int(num_keypoints)
         self.kp_stride = int(kp_stride)
-        self.refine = nn.Sequential(
-            ConvBNAct(kp_ch, kp_ch, kernel_size=3, act=True),
-            ConvBNAct(kp_ch, kp_ch, kernel_size=3, act=True),
-        )
+        self.compact = bool(compact)
+
+        def _blk3(c: int) -> nn.Module:
+            if use_rep:
+                return TrueRepConv3x3(c, c, act_type=act_type, use_identity=True)
+            return ConvBNAct(c, c, kernel_size=3, act=True, act_type=act_type)
+
+        if self.compact:
+            self.refine = nn.Sequential(_blk3(kp_ch))
+        else:
+            self.refine = nn.Sequential(_blk3(kp_ch), _blk3(kp_ch))
         self.hm_head = nn.Conv2d(kp_ch, self.num_keypoints, kernel_size=1, bias=True)
         nn.init.constant_(self.hm_head.bias, -2.19)
 
-        self.offset_head = nn.Conv2d(
-            kp_ch, self.num_keypoints * 2, kernel_size=1, bias=True
-        )
-        nn.init.zeros_(self.offset_head.weight)
-        nn.init.zeros_(self.offset_head.bias)
+        if not self.compact:
+            self.offset_head: Optional[nn.Conv2d] = nn.Conv2d(
+                kp_ch, self.num_keypoints * 2, kernel_size=1, bias=True
+            )
+            nn.init.zeros_(self.offset_head.weight)
+            nn.init.zeros_(self.offset_head.bias)
+            # 1D SimCC branches (upsample by kp_stride -> full pixel resolution with static factor).
+            self.simcc_proj: Optional[nn.Module] = _blk3(kp_ch)
+        else:
+            self.offset_head = None
+            self.simcc_proj = None
 
-        # 1D SimCC branches (upsample by kp_stride -> full pixel resolution with static factor).
-        self.simcc_proj = ConvBNAct(kp_ch, kp_ch, kernel_size=3, act=True)
         self.simcc_x_net = nn.Sequential(
             nn.Conv1d(kp_ch, kp_ch, kernel_size=5, padding=2, bias=False),
             nn.BatchNorm1d(kp_ch),
-            nn.SiLU(inplace=True),
+            _make_activation(act_type),
             nn.Conv1d(kp_ch, self.num_keypoints, kernel_size=1, bias=True),
         )
         self.simcc_y_net = nn.Sequential(
             nn.Conv1d(kp_ch, kp_ch, kernel_size=5, padding=2, bias=False),
             nn.BatchNorm1d(kp_ch),
-            nn.SiLU(inplace=True),
+            _make_activation(act_type),
             nn.Conv1d(kp_ch, self.num_keypoints, kernel_size=1, bias=True),
         )
 
         self.vis_fc = nn.Sequential(
             nn.Linear(ctx_ch, max(32, ctx_ch // 2)),
-            nn.SiLU(inplace=True),
+            _make_activation(act_type),
             nn.Linear(max(32, ctx_ch // 2), self.num_keypoints),
         )
 
@@ -904,33 +1022,36 @@ class _SingleAnimalHead(nn.Module):
         h_in, w_in = int(input_hw[0]), int(input_hw[1])
         f = self.refine(feat_kp)
         hm_logits = self.hm_head(f)  # (B, K, H_k, W_k)
-        offsets = torch.tanh(self.offset_head(f)) * 0.75  # (B, 2K, H_k, W_k)
 
-        b, k, hk, wk = hm_logits.shape
-        if torch.onnx.is_in_onnx_export():
-            hk_i = max(1, h_in // self.kp_stride)
-            wk_i = max(1, w_in // self.kp_stride)
-        else:
-            hk_i = max(1, int(hk))
-            wk_i = max(1, int(wk))
+        coords_dsnt: Optional[torch.Tensor] = None
+        if not self.compact and self.offset_head is not None:
+            offsets = torch.tanh(self.offset_head(f)) * 0.75  # (B, 2K, H_k, W_k)
 
-        probs = F.softmax(hm_logits.reshape(b, k, hk_i * wk_i), dim=-1).reshape(
-            b, k, hk_i, wk_i
-        )
-        stride_x = float(w_in) / float(wk_i)
-        stride_y = float(h_in) / float(hk_i)
-        xs = (torch.arange(wk_i, device=f.device, dtype=f.dtype) + 0.5) * stride_x
-        ys = (torch.arange(hk_i, device=f.device, dtype=f.dtype) + 0.5) * stride_y
-        exp_x = (probs.sum(dim=2) * xs.view(1, 1, wk_i)).sum(dim=-1)
-        exp_y = (probs.sum(dim=3) * ys.view(1, 1, hk_i)).sum(dim=-1)
+            b, k, hk, wk = hm_logits.shape
+            if torch.onnx.is_in_onnx_export():
+                hk_i = max(1, h_in // self.kp_stride)
+                wk_i = max(1, w_in // self.kp_stride)
+            else:
+                hk_i = max(1, int(hk))
+                wk_i = max(1, int(wk))
 
-        off_xy = offsets.reshape(b, k, 2, hk_i, wk_i)
-        dx = (probs * off_xy[:, :, 0]).sum(dim=(2, 3)) * stride_x
-        dy = (probs * off_xy[:, :, 1]).sum(dim=(2, 3)) * stride_y
-        coords_dsnt = torch.stack([exp_x + dx, exp_y + dy], dim=-1)
+            probs = F.softmax(hm_logits.reshape(b, k, hk_i * wk_i), dim=-1).reshape(
+                b, k, hk_i, wk_i
+            )
+            stride_x = float(w_in) / float(wk_i)
+            stride_y = float(h_in) / float(hk_i)
+            xs = (torch.arange(wk_i, device=f.device, dtype=f.dtype) + 0.5) * stride_x
+            ys = (torch.arange(hk_i, device=f.device, dtype=f.dtype) + 0.5) * stride_y
+            exp_x = (probs.sum(dim=2) * xs.view(1, 1, wk_i)).sum(dim=-1)
+            exp_y = (probs.sum(dim=3) * ys.view(1, 1, hk_i)).sum(dim=-1)
+
+            off_xy = offsets.reshape(b, k, 2, hk_i, wk_i)
+            dx = (probs * off_xy[:, :, 0]).sum(dim=(2, 3)) * stride_x
+            dy = (probs * off_xy[:, :, 1]).sum(dim=(2, 3)) * stride_y
+            coords_dsnt = torch.stack([exp_x + dx, exp_y + dy], dim=-1)
 
         # 1D SimCC marginal logits with static scale_factor upsampling (CoreML-friendly).
-        sf = self.simcc_proj(f)
+        sf = self.simcc_proj(f) if self.simcc_proj is not None else f
         feat_x = sf.mean(dim=2) + sf.amax(dim=2)
         feat_y = sf.mean(dim=3) + sf.amax(dim=3)
         up_factor = float(self.kp_stride)
@@ -958,13 +1079,15 @@ class _SingleAnimalHead(nn.Module):
         pooled = feat_ctx.mean(dim=(2, 3)) + feat_ctx.amax(dim=(2, 3))
         vis_logits = self.vis_fc(pooled)
 
-        return {
+        out = {
             "hm_logits": hm_logits,
-            "coords_dsnt": coords_dsnt,
             "simcc_x": simcc_x,
             "simcc_y": simcc_y,
             "vis_logits": vis_logits,
         }
+        if coords_dsnt is not None:
+            out["coords_dsnt"] = coords_dsnt
+        return out
 
 
 class _MultiAnimalHead(nn.Module):
@@ -978,17 +1101,30 @@ class _MultiAnimalHead(nn.Module):
         *,
         kp_offset_max: float = 0.75,
         predict_scale: bool = False,
+        act_type: str = "silu",
+        use_rep: bool = False,
+        compact: bool = False,
     ) -> None:
         super().__init__()
         self.num_keypoints = int(num_keypoints)
         self.kp_offset_max = float(kp_offset_max)
         self.predict_scale = bool(predict_scale)
 
-        # Branch 1 (stride-4): fast dense residual tower on SPPF-enriched FPN features.
-        self.center_tower = nn.Sequential(
-            RepResBlock(ctx_ch),
-            ConvBNAct(ctx_ch, ctx_ch, kernel_size=3, act=True),
-        )
+        def _blk3(c: int) -> nn.Module:
+            if use_rep:
+                return TrueRepConv3x3(c, c, act_type=act_type, use_identity=True)
+            return ConvBNAct(c, c, kernel_size=3, act=True, act_type=act_type)
+
+        # Branch 1 (stride-4): fast dense residual tower on FPN features.
+        if compact:
+            self.center_tower = nn.Sequential(
+                RepResBlock(ctx_ch, act_type=act_type, use_rep=use_rep)
+            )
+        else:
+            self.center_tower = nn.Sequential(
+                RepResBlock(ctx_ch, act_type=act_type, use_rep=use_rep),
+                _blk3(ctx_ch),
+            )
         self.center_hm = nn.Conv2d(ctx_ch, 1, kernel_size=1, bias=True)
         nn.init.constant_(self.center_hm.bias, -2.19)
 
@@ -1012,10 +1148,10 @@ class _MultiAnimalHead(nn.Module):
             self.center_scale = None
 
         # Branch 2 (stride-2/4): lean high-resolution local keypoint heatmaps + sub-pixel offsets.
-        self.kp_tower = nn.Sequential(
-            ConvBNAct(kp_ch, kp_ch, kernel_size=3, act=True),
-            ConvBNAct(kp_ch, kp_ch, kernel_size=3, act=True),
-        )
+        if compact:
+            self.kp_tower = nn.Sequential(_blk3(kp_ch))
+        else:
+            self.kp_tower = nn.Sequential(_blk3(kp_ch), _blk3(kp_ch))
         self.kp_hm = nn.Conv2d(kp_ch, self.num_keypoints, kernel_size=1, bias=True)
         nn.init.constant_(self.kp_hm.bias, -2.19)
 
@@ -1109,23 +1245,34 @@ class FastPoseNet(nn.Module):
                 "'resnet18', 'shufflenet_v2', 'mobilenet_v3_small', 'hrnet_w18_small_v2', or 'hrnet_w32'."
             )
 
+        head_act = str(getattr(config, "head_act", "silu") or "silu").strip().lower()
+        use_rep_heads = bool(getattr(config, "use_repvgg_heads", False))
+        compact_heads = bool(getattr(config, "compact_heads", False))
+
+        def _fpn_smooth(ch: int) -> nn.Module:
+            if use_rep_heads:
+                return TrueRepConv3x3(ch, ch, act_type=head_act, use_identity=True)
+            return ConvBNAct(ch, ch, kernel_size=3, act=True, act_type=head_act)
+
         # Global receptive field pyramid pooling at stride-16 (toggleable for ablations).
         self.sppf: nn.Module = (
-            SPPFBlock(c3, pool_size=5) if bool(config.use_sppf) else nn.Identity()
+            SPPFBlock(c3, pool_size=5, act_type=head_act)
+            if bool(config.use_sppf)
+            else nn.Identity()
         )
 
         # Shift-equivariant dual-resolution FPN (stride-4 context + stride-2 high-res).
         self.lat3 = ConvBNAct(c3, fpn_dim, kernel_size=1, act=False)
         self.lat2 = ConvBNAct(c2, fpn_dim, kernel_size=1, act=False)
         self.lat1 = ConvBNAct(c1, fpn_dim, kernel_size=1, act=False)
-        self.fpn_smooth2 = ConvBNAct(fpn_dim, fpn_dim, kernel_size=3, act=True)
-        self.fpn_smooth1 = ConvBNAct(fpn_dim, fpn_dim, kernel_size=3, act=True)
+        self.fpn_smooth2 = _fpn_smooth(fpn_dim)
+        self.fpn_smooth1 = _fpn_smooth(fpn_dim)
 
         self.use_p2 = int(config.kp_stride) <= 2
         if self.use_p2:
             self.lat0 = ConvBNAct(c0, p2_dim, kernel_size=1, act=False)
             self.p4_to_p2 = ConvBNAct(fpn_dim, p2_dim, kernel_size=1, act=False)
-            self.fpn_smooth0 = ConvBNAct(p2_dim, p2_dim, kernel_size=3, act=True)
+            self.fpn_smooth0: Optional[nn.Module] = _fpn_smooth(p2_dim)
             kp_head_dim = p2_dim
             eff_kp_stride = 2
         else:
@@ -1143,7 +1290,13 @@ class FastPoseNet(nn.Module):
         self.mode = mode
         if mode == "single":
             self.head: nn.Module = _SingleAnimalHead(
-                kp_head_dim, fpn_dim, config.num_keypoints, kp_stride=eff_kp_stride
+                kp_head_dim,
+                fpn_dim,
+                config.num_keypoints,
+                kp_stride=eff_kp_stride,
+                act_type=head_act,
+                use_rep=use_rep_heads,
+                compact=compact_heads,
             )
         else:
             self.head = _MultiAnimalHead(
@@ -1152,6 +1305,9 @@ class FastPoseNet(nn.Module):
                 config.num_keypoints,
                 kp_offset_max=float(config.kp_offset_max),
                 predict_scale=bool(config.predict_scale),
+                act_type=head_act,
+                use_rep=use_rep_heads,
+                compact=compact_heads,
             )
 
         self._is_fused = False
@@ -1211,7 +1367,7 @@ class FastPoseNet(nn.Module):
         if hasattr(self.encoder, "fuse"):
             self.encoder.fuse()
         for mod in self.modules():
-            if isinstance(mod, (RepConvBlock, ConvBNAct)):
+            if isinstance(mod, (RepConvBlock, TrueRepConv3x3, ConvBNAct)):
                 mod.fuse()
             elif isinstance(mod, nn.Sequential):
                 for idx in range(len(mod) - 1):
@@ -1248,89 +1404,24 @@ def decode_single_animal(
     input_hw: Tuple[int, int],
     score_threshold: float = 0.25,
     min_present_keypoints: int = 1,
+    subpixel_mode: str = "centroid",
 ) -> List[List[Tuple[float, float, float]]]:
-    """Decode single-animal outputs using bias-free Local-Window Peak Soft-Argmax.
-
-    Combines a 5x5 local softmax around the 2D stride-2 heatmap argmax peak with a
-    9-bin local softmax around the 1D SimCC argmax peak (avoiding bimodal global
-    soft-argmax tail-pull bias while preserving sub-pixel precision).
-    """
+    """Decode single-animal outputs using Local-Window Soft-Argmax or DARK + peak-constrained SimCC."""
     import numpy as np
 
-    hm_logits = outputs["hm_logits"]  # (B, K, H_k, W_k)
-    simcc_x = outputs["simcc_x"]  # (B, K, W)
-    simcc_y = outputs["simcc_y"]  # (B, K, H)
-    vis_logits = outputs["vis_logits"]  # (B, K)
+    from annolid.pose.predictor import _decode_single_np
 
-    h_in, w_in = int(input_hw[0]), int(input_hw[1])
-    b, k, hk, wk = hm_logits.shape
-    st_x = float(w_in) / float(max(1, wk))
-    st_y = float(h_in) / float(max(1, hk))
-
-    hm_peak = torch.sigmoid(hm_logits.amax(dim=(2, 3)))
-    vis_prob = torch.sigmoid(vis_logits)
-    scores = torch.sqrt(torch.clamp(hm_peak * vis_prob, min=0.0))
-
-    hm_np = hm_logits.detach().cpu().numpy()
-    sx_np = simcc_x.detach().cpu().numpy()
-    sy_np = simcc_y.detach().cpu().numpy()
-    sc_np = scores.detach().cpu().numpy()
-
-    results: List[List[Tuple[float, float, float]]] = []
-    for bi in range(b):
-        present = int((sc_np[bi] >= float(score_threshold)).sum())
-        if present < int(min_present_keypoints):
-            results.append([])
-            continue
-        kps: List[Tuple[float, float, float]] = []
-        for ki in range(k):
-            score_val = float(sc_np[bi, ki])
-            if score_val < float(score_threshold):
-                kps.append((float("nan"), float("nan"), score_val))
-                continue
-
-            # 1. Local 5x5 softmax around the 2D stride-2 heatmap peak.
-            hmap = hm_np[bi, ki]
-            flat = int(np.argmax(hmap))
-            py, px = divmod(flat, wk)
-            y0, y1 = max(0, py - 2), min(hk - 1, py + 2)
-            x0, x1 = max(0, px - 2), min(wk - 1, px + 2)
-            patch = hmap[y0 : y1 + 1, x0 : x1 + 1]
-            p_exp = np.exp(patch - float(patch.max()))
-            p_w = p_exp / max(float(p_exp.sum()), 1e-12)
-            xs = np.arange(x0, x1 + 1, dtype=np.float32)
-            ys = np.arange(y0, y1 + 1, dtype=np.float32)
-            hx_px = (float((p_w * xs[None, :]).sum()) + 0.5) * st_x
-            hy_px = (float((p_w * ys[:, None]).sum()) + 0.5) * st_y
-
-            # 2. Local 9-bin softmax around the 1D SimCC peaks.
-            sx_row = sx_np[bi, ki]
-            ix = int(np.argmax(sx_row))
-            ax0, ax1 = max(0, ix - 4), min(w_in - 1, ix + 4)
-            px1 = np.exp(sx_row[ax0 : ax1 + 1] - float(sx_row[ax0 : ax1 + 1].max()))
-            px1 /= max(float(px1.sum()), 1e-12)
-            simx = float(
-                (px1 * (np.arange(ax0, ax1 + 1, dtype=np.float32) + 0.5)).sum()
-            )
-
-            sy_row = sy_np[bi, ki]
-            iy = int(np.argmax(sy_row))
-            ay0, ay1 = max(0, iy - 4), min(h_in - 1, iy + 4)
-            py1 = np.exp(sy_row[ay0 : ay1 + 1] - float(sy_row[ay0 : ay1 + 1].max()))
-            py1 /= max(float(py1.sum()), 1e-12)
-            simy = float(
-                (py1 * (np.arange(ay0, ay1 + 1, dtype=np.float32) + 0.5)).sum()
-            )
-
-            # Blend when 2D peak and 1D SimCC agree; trust 2D heatmap if 1D projection diverges.
-            if math.hypot(simx - hx_px, simy - hy_px) <= 6.0:
-                fx = 0.5 * hx_px + 0.5 * simx
-                fy = 0.5 * hy_px + 0.5 * simy
-            else:
-                fx, fy = hx_px, hy_px
-            kps.append((float(fx), float(fy), score_val))
-        results.append(kps)
-    return results
+    np_outputs = {
+        k: np.ascontiguousarray(v.detach().cpu().contiguous().numpy())
+        for k, v in outputs.items()
+    }
+    return _decode_single_np(
+        np_outputs,
+        input_hw=input_hw,
+        score_threshold=score_threshold,
+        min_present_keypoints=min_present_keypoints,
+        subpixel_mode=subpixel_mode,
+    )
 
 
 def decode_multi_animal(
@@ -1348,6 +1439,9 @@ def decode_multi_animal(
     pose_nms_oks: float = 0.70,
     subpixel_mode: str = "centroid",
     adaptive_snap: bool = False,
+    rescore_alpha: Optional[float] = None,
+    lever_arm_beta: float = 0.25,
+    subpixel_center: bool = True,
 ) -> List[List[Dict[str, Any]]]:
     """Decode Stride-4 CenterPose + Stride-2/4 Local Keypoint Snap with Hungarian matching & Pose-OKS NMS."""
     import numpy as np
@@ -1372,4 +1466,7 @@ def decode_multi_animal(
         pose_nms_oks=pose_nms_oks,
         subpixel_mode=subpixel_mode,
         adaptive_snap=adaptive_snap,
+        rescore_alpha=rescore_alpha,
+        lever_arm_beta=lever_arm_beta,
+        subpixel_center=subpixel_center,
     )

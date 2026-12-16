@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import csv
 from dataclasses import asdict, dataclass, field
+import logging
 import math
 import os
 from pathlib import Path
@@ -29,7 +30,11 @@ from annolid.pose.dataset import (
     load_pose_samples,
     split_pose_samples,
 )
-from annolid.pose.losses import FastPoseLoss
+from annolid.pose.losses import (
+    FastPoseLoss,
+    compute_fastpose_kd_loss,
+    teacher_udp_flip_tta_forward,
+)
 from annolid.pose.model import (
     FastPoseConfig,
     FastPoseNet,
@@ -38,6 +43,8 @@ from annolid.pose.model import (
 )
 from annolid.utils.atomic_io import atomic_write_json
 from annolid.utils.devices import get_device
+
+logger = logging.getLogger(__name__)
 
 
 def _atomic_torch_save(payload: Any, dest: Path) -> None:
@@ -135,6 +142,22 @@ class FastPoseTrainConfig:
     oks_sigma: float = 0.10
     scale_weight: float = 0.0
     select_best_on_val: bool = True  # False -> deterministic last.pt (zero val leakage)
+    # FastPose v4 edge-accuracy, adaptive EMA & teacher distillation options:
+    head_act: str = "silu"  # "silu" | "relu"
+    use_repvgg_heads: bool = (
+        False  # True -> TrueRepConv3x3 fused into 1x 3x3 at inference
+    )
+    compact_heads: bool = False  # True -> leaner edge heads
+    single_v4_loss: bool = False  # True -> conflict-free v4 single-animal loss
+    adaptive_ema: bool = (
+        True  # scales EMA time constant to updates/epoch to prevent small-N lag
+    )
+    teacher_weights: Optional[str] = (
+        None  # optional frozen FastPose .pt teacher for DWPose/CWD KD
+    )
+    distill_weight: float = 0.5
+    distill_flip_tta: bool = True
+    distill_cwd_weight: float = 1.5
 
 
 @dataclass(frozen=True)
@@ -204,8 +227,11 @@ def sync_torch_device(device: torch.device) -> None:
 class _ModelEMA:
     """Vectorized Exponential Moving Average shadow copy for fast MPS/CUDA updates."""
 
-    def __init__(self, model: FastPoseNet, decay: float = 0.99) -> None:
+    def __init__(
+        self, model: FastPoseNet, decay: float = 0.99, *, tau_warmup: float = 20.0
+    ) -> None:
         self.decay = float(decay)
+        self.tau_warmup = max(1.0, float(tau_warmup))
         self.ema = copy.deepcopy(model).eval()
         for p in self.ema.parameters():
             p.requires_grad_(False)
@@ -225,7 +251,7 @@ class _ModelEMA:
     @torch.no_grad()
     def update(self, model: FastPoseNet) -> None:
         self.updates += 1
-        d = self.decay * (1.0 - math.exp(-float(self.updates) / 20.0))
+        d = self.decay * (1.0 - math.exp(-float(self.updates) / self.tau_warmup))
         if self._ema_float:
             try:
                 torch._foreach_mul_(self._ema_float, d)
@@ -235,6 +261,46 @@ class _ModelEMA:
                     dst.mul_(d).add_(src.detach(), alpha=1.0 - d)
         for dst, src in self._pairs_other:
             dst.copy_(src)
+
+
+def _build_decoupled_param_groups(
+    model: FastPoseNet,
+    *,
+    lr: float,
+    backbone_lr_mult: float,
+    weight_decay: float,
+    use_split_lr: bool,
+    extra_decay_params: Sequence[torch.nn.Parameter] = (),
+) -> List[Dict[str, Any]]:
+    """Build AdamW param groups that exempt 1D biases and normalization scales from weight decay."""
+    bb_ids = {id(p) for p in model.backbone_parameters()} if use_split_lr else set()
+    bb_decay, bb_nodecay, hd_decay, hd_nodecay = [], [], [], []
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        is_nodecay = p.ndim < 2 or name.endswith(".bias")
+        if id(p) in bb_ids:
+            (bb_nodecay if is_nodecay else bb_decay).append(p)
+        else:
+            (hd_nodecay if is_nodecay else hd_decay).append(p)
+    for p in extra_decay_params:
+        if p.requires_grad:
+            (hd_nodecay if p.ndim < 2 else hd_decay).append(p)
+    groups: List[Dict[str, Any]] = []
+    bb_lr = float(lr) * float(backbone_lr_mult)
+    if bb_decay:
+        groups.append(
+            {"params": bb_decay, "lr": bb_lr, "weight_decay": float(weight_decay)}
+        )
+    if bb_nodecay:
+        groups.append({"params": bb_nodecay, "lr": bb_lr, "weight_decay": 0.0})
+    if hd_decay:
+        groups.append(
+            {"params": hd_decay, "lr": float(lr), "weight_decay": float(weight_decay)}
+        )
+    if hd_nodecay:
+        groups.append({"params": hd_nodecay, "lr": float(lr), "weight_decay": 0.0})
+    return groups
 
 
 def _quick_val_rmse(
@@ -267,6 +333,7 @@ def _quick_val_rmse(
                     input_hw=input_hw,
                     score_threshold=0.0,
                     min_present_keypoints=0,
+                    subpixel_mode=model.config.subpixel_mode,
                 )
                 gt_coords = batch["targets"]["coords"].numpy()
                 gt_valid = batch["targets"]["valid"].numpy()
@@ -444,6 +511,110 @@ def _build_pose_loaders(
     return train_ds, train_loader, val_loader
 
 
+def _resolve_training_samples(
+    data_source: Optional[str | Path | PoseDataset],
+    *,
+    pose_schema: Optional[PoseSchema | str | Path],
+    source_format: str,
+    train_samples: Optional[Sequence[PoseSample]],
+    val_samples: Optional[Sequence[PoseSample]],
+    cfg: FastPoseTrainConfig,
+) -> Tuple[List[PoseSample], List[PoseSample], PoseSchema]:
+    """Load or unpack explicit train/val pose samples and their resolved schema."""
+    if train_samples is not None and val_samples is not None:
+        if not isinstance(pose_schema, PoseSchema):
+            if pose_schema is not None:
+                schema = PoseSchema.load(pose_schema)
+            else:
+                raise ValueError(
+                    "pose_schema is required when passing explicit train_samples/val_samples."
+                )
+        else:
+            schema = pose_schema
+        return list(train_samples), list(val_samples), schema
+
+    if data_source is None:
+        raise ValueError(
+            "data_source is required when train_samples/val_samples are not given."
+        )
+    all_samples, schema = load_pose_samples(
+        data_source, pose_schema=pose_schema, source_format=source_format
+    )
+    if not all_samples:
+        raise ValueError(f"No valid pose samples found in: {data_source}")
+    tr_list, va_list = split_pose_samples(
+        all_samples, val_fraction=float(cfg.val_fraction), seed=int(cfg.seed)
+    )
+    return tr_list, va_list, schema
+
+
+def _setup_ema_and_teacher(
+    cfg: FastPoseTrainConfig,
+    model: FastPoseNet,
+    *,
+    mode: str,
+    num_keypoints: int,
+    steps_per_epoch: int,
+    device: torch.device,
+) -> Tuple[
+    int,
+    Optional[_ModelEMA],
+    Optional[FastPoseNet],
+    Optional[torch.nn.Module],
+    Optional[Tuple[int, int]],
+]:
+    """Build optional EMA tracker and frozen same-schema distillation teacher."""
+    ema_every = max(1, int(cfg.ema_every))
+    if cfg.ema_decay > 0.0:
+        if bool(cfg.adaptive_ema):
+            updates_per_ep = max(1.0, float(steps_per_epoch) / float(ema_every))
+            max_tau = 1.0 / max(1e-4, 1.0 - min(0.9999, float(cfg.ema_decay)))
+            tau_upd = max(4.0, min(max_tau, 1.2 * updates_per_ep))
+            eff_ema_decay = 1.0 - 1.0 / tau_upd
+            ema: Optional[_ModelEMA] = _ModelEMA(
+                model, decay=eff_ema_decay, tau_warmup=max(4.0, 0.5 * tau_upd)
+            )
+        else:
+            ema = _ModelEMA(model, decay=float(cfg.ema_decay), tau_warmup=20.0)
+    else:
+        ema = None
+
+    teacher_model: Optional[FastPoseNet] = None
+    cwd_proj: Optional[torch.nn.Module] = None
+    teacher_hw: Optional[Tuple[int, int]] = None
+    if cfg.teacher_weights and float(cfg.distill_weight) > 0.0:
+        from annolid.utils.safe_torch_load import safe_torch_load
+
+        t_payload = safe_torch_load(
+            Path(cfg.teacher_weights).expanduser().resolve(), map_location="cpu"
+        )
+        if (
+            not isinstance(t_payload, dict)
+            or "config" not in t_payload
+            or "model_state" not in t_payload
+        ):
+            raise ValueError(f"Invalid teacher checkpoint: {cfg.teacher_weights}")
+        t_cfg = FastPoseConfig.from_dict(t_payload["config"])
+        if t_cfg.mode != mode or int(t_cfg.num_keypoints) != int(num_keypoints):
+            raise ValueError(
+                f"Teacher checkpoint ({t_cfg.mode}, K={t_cfg.num_keypoints}) does not match "
+                f"student ({mode}, K={num_keypoints})."
+            )
+        teacher_model = FastPoseNet(t_cfg)
+        teacher_model.load_state_dict(t_payload["model_state"])
+        teacher_model.eval().to(device)
+        for p in teacher_model.parameters():
+            p.requires_grad_(False)
+        teacher_hw = t_cfg.input_size
+        if float(cfg.distill_cwd_weight) > 0.0:
+            s_ctx_ch = int(model.lat1.conv.out_channels)
+            t_ctx_ch = int(teacher_model.lat1.conv.out_channels)
+            cwd_proj = torch.nn.Conv2d(
+                s_ctx_ch, t_ctx_ch, kernel_size=1, bias=False
+            ).to(device)
+    return ema_every, ema, teacher_model, cwd_proj, teacher_hw
+
+
 def train_fastpose(
     data_source: Optional[str | Path | PoseDataset],
     output_dir: str | Path,
@@ -469,31 +640,14 @@ def train_fastpose(
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(int(cfg.seed))
 
-    if train_samples is not None and val_samples is not None:
-        if not isinstance(pose_schema, PoseSchema):
-            if pose_schema is not None:
-                schema = PoseSchema.load(pose_schema)
-            else:
-                raise ValueError(
-                    "pose_schema is required when passing explicit train_samples/val_samples."
-                )
-        else:
-            schema = pose_schema
-        tr_list = list(train_samples)
-        va_list = list(val_samples)
-    else:
-        if data_source is None:
-            raise ValueError(
-                "data_source is required when train_samples/val_samples are not given."
-            )
-        all_samples, schema = load_pose_samples(
-            data_source, pose_schema=pose_schema, source_format=source_format
-        )
-        if not all_samples:
-            raise ValueError(f"No valid pose samples found in: {data_source}")
-        tr_list, va_list = split_pose_samples(
-            all_samples, val_fraction=float(cfg.val_fraction), seed=int(cfg.seed)
-        )
+    tr_list, va_list, schema = _resolve_training_samples(
+        data_source,
+        pose_schema=pose_schema,
+        source_format=source_format,
+        train_samples=train_samples,
+        val_samples=val_samples,
+        cfg=cfg,
+    )
 
     all_for_meta = tr_list + va_list
     mode, kp_names, edge_indices, sym_indices = infer_pose_metadata(
@@ -520,6 +674,9 @@ def train_fastpose(
         predict_scale=bool(cfg.predict_scale),
         fuse_hrnet_s32=bool(cfg.fuse_hrnet_s32),
         subpixel_mode=str(cfg.subpixel_mode or "centroid").strip().lower(),
+        head_act=str(cfg.head_act or "silu").strip().lower(),
+        use_repvgg_heads=bool(cfg.use_repvgg_heads),
+        compact_heads=bool(cfg.compact_heads),
     )
 
     schema_path = out_dir / "pose_schema.json"
@@ -578,7 +735,6 @@ def train_fastpose(
         if cfg.freeze_bn_stats is not None
         else (bool(cfg.init_weights) and len(tr_list) < 64)
     )
-    ema = _ModelEMA(model, decay=float(cfg.ema_decay)) if cfg.ema_decay > 0.0 else None
 
     train_ds, train_loader, val_loader = _build_pose_loaders(
         tr_list,
@@ -586,6 +742,15 @@ def train_fastpose(
         cfg=cfg,
         model_cfg=model_cfg,
         sym_indices=sym_indices,
+    )
+
+    ema_every, ema, teacher_model, cwd_proj, teacher_hw = _setup_ema_and_teacher(
+        cfg,
+        model,
+        mode=mode,
+        num_keypoints=len(kp_names),
+        steps_per_epoch=len(train_loader),
+        device=device,
     )
 
     criterion = FastPoseLoss(
@@ -599,27 +764,23 @@ def train_fastpose(
         oks_weight=float(cfg.oks_weight),
         oks_sigma=float(cfg.oks_sigma),
         scale_weight=float(cfg.scale_weight),
+        symmetry_pairs=sym_indices,
+        single_v4_loss=bool(cfg.single_v4_loss) or bool(cfg.compact_heads),
     )
 
     use_split_lr = (
         bool(cfg.pretrained) and str(cfg.backbone).lower() != "repres"
     ) or bool(cfg.init_weights)
-    if use_split_lr:
-        param_groups = [
-            {
-                "params": model.backbone_parameters(),
-                "lr": float(cfg.lr) * float(cfg.backbone_lr_mult),
-            },
-            {"params": model.head_parameters(), "lr": float(cfg.lr)},
-        ]
-    else:
-        param_groups = [{"params": model.parameters(), "lr": float(cfg.lr)}]
-
-    optimizer = torch.optim.AdamW(
-        param_groups,
+    param_groups = _build_decoupled_param_groups(
+        model,
         lr=float(cfg.lr),
+        backbone_lr_mult=float(cfg.backbone_lr_mult),
         weight_decay=float(cfg.weight_decay),
+        use_split_lr=use_split_lr,
+        extra_decay_params=list(cwd_proj.parameters()) if cwd_proj is not None else (),
     )
+
+    optimizer = torch.optim.AdamW(param_groups, lr=float(cfg.lr))
     total_epochs = max(1, int(cfg.epochs))
     warmup_ep = max(0, min(int(cfg.warmup_epochs), total_epochs - 1))
 
@@ -658,8 +819,43 @@ def train_fastpose(
         csv_fh = None
         csv_writer = None
 
+    def _forward_and_loss(
+        batch_imgs: torch.Tensor, batch_targets: Dict[str, torch.Tensor]
+    ) -> torch.Tensor:
+        if teacher_model is not None:
+            f_kp, f_ctx = model.forward_features(batch_imgs)
+            if mode == "single":
+                outputs_i = model.head(
+                    f_kp,
+                    f_ctx,
+                    input_hw=(int(batch_imgs.shape[2]), int(batch_imgs.shape[3])),
+                )
+            else:
+                outputs_i = model.head(f_kp, f_ctx)
+            base_loss, _m = criterion(outputs_i, batch_targets)
+            t_out, t_ctx = teacher_udp_flip_tta_forward(
+                teacher_model,
+                batch_imgs,
+                sym_indices,
+                use_flip_tta=bool(cfg.distill_flip_tta),
+                teacher_hw=teacher_hw,
+            )
+            kd_loss = compute_fastpose_kd_loss(
+                outputs_i,
+                t_out,
+                batch_targets,
+                mode=mode,
+                student_ctx=f_ctx,
+                teacher_ctx=t_ctx,
+                cwd_proj=cwd_proj,
+                cwd_weight=float(cfg.distill_cwd_weight),
+            )
+            return base_loss + float(cfg.distill_weight) * kd_loss
+        outputs_i = model(batch_imgs)
+        base_loss, _m = criterion(outputs_i, batch_targets)
+        return base_loss
+
     global_step = 0
-    ema_every = max(1, int(cfg.ema_every))
     was_cancelled = False
     try:
         for epoch in range(1, total_epochs + 1):
@@ -685,10 +881,10 @@ def train_fastpose(
                     for k, v in batch["targets"].items()
                 }
                 optimizer.zero_grad(set_to_none=True)
+
                 if use_amp and scaler is not None:
                     with torch.amp.autocast("cuda"):
-                        outputs = model(imgs)
-                        loss, _m = criterion(outputs, targets)
+                        loss = _forward_and_loss(imgs, targets)
                     scaler.scale(loss).backward()
                     if cfg.grad_clip > 0:
                         scaler.unscale_(optimizer)
@@ -698,8 +894,7 @@ def train_fastpose(
                     scaler.step(optimizer)
                     scaler.update()
                 else:
-                    outputs = model(imgs)
-                    loss, _m = criterion(outputs, targets)
+                    loss = _forward_and_loss(imgs, targets)
                     loss.backward()
                     if cfg.grad_clip > 0:
                         torch.nn.utils.clip_grad_norm_(
@@ -828,7 +1023,8 @@ def train_fastpose(
             from annolid.pose.export import export_fastpose_onnx
 
             onnx_path = export_fastpose_onnx(best_ckpt, out_dir / "best.onnx")
-        except Exception:
+        except Exception as exc:
+            logger.warning("Optional post-training ONNX export failed: %s", exc)
             onnx_path = None
 
     sync_torch_device(device)

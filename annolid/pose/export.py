@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 import shutil
+import tempfile
 from typing import Any, Dict, Optional, Sequence, Tuple
 
 import numpy as np
@@ -14,8 +16,11 @@ from annolid.pose.model import FastPoseConfig, FastPoseNet
 from annolid.utils.atomic_io import atomic_write_json
 from annolid.utils.safe_torch_load import safe_torch_load
 
+logger = logging.getLogger(__name__)
+
 __all__ = [
     "SINGLE_OUTPUT_NAMES",
+    "SINGLE_COMPACT_OUTPUT_NAMES",
     "MULTI_OUTPUT_NAMES",
     "MULTI_SCALE_OUTPUT_NAMES",
     "export_fastpose_onnx",
@@ -26,6 +31,13 @@ __all__ = [
 SINGLE_OUTPUT_NAMES: Tuple[str, ...] = (
     "hm_logits",
     "coords_dsnt",
+    "simcc_x",
+    "simcc_y",
+    "vis_logits",
+)
+
+SINGLE_COMPACT_OUTPUT_NAMES: Tuple[str, ...] = (
+    "hm_logits",
     "simcc_x",
     "simcc_y",
     "vis_logits",
@@ -86,7 +98,11 @@ def export_fastpose_onnx(
     model.fuse_for_inference()
 
     if cfg.mode == "single":
-        output_names = SINGLE_OUTPUT_NAMES
+        output_names = (
+            SINGLE_COMPACT_OUTPUT_NAMES
+            if bool(getattr(cfg, "compact_heads", False))
+            else SINGLE_OUTPUT_NAMES
+        )
     elif bool(cfg.predict_scale):
         output_names = MULTI_SCALE_OUTPUT_NAMES
     else:
@@ -317,12 +333,14 @@ def quantize_fastpose_onnx_int8(
     activation_bits: int = 8,
     calibration_method: str = "minmax",
     calibration_percentile: float = 99.9,
+    preprocess_graph: bool = True,
 ) -> Path:
     """Static QDQ INT8/A16W8 quantization for fast CPU ONNX Runtime inference.
 
     Uses per-channel weight quantization (``per_channel=True``) by default to
     preserve small-norm depthwise/grouped filters. Supports ``calibration_method``
-    in ``{"minmax", "percentile", "entropy"}`` and optional ``exclude_heads_only``
+    in ``{"minmax", "percentile", "entropy"}``, ONNX Runtime ``quant_pre_process``
+    graph optimization (``preprocess_graph=True``), and optional ``exclude_heads_only``
     (keeps only final output-producing ops in FP32 without mid-graph transitions).
     Copies the ``.fastpose.json`` metadata sidecar beside the quantized model.
     """
@@ -335,7 +353,7 @@ def quantize_fastpose_onnx_int8(
         quantize_static,
     )
 
-    from annolid.pose.dataset import letterbox_image_and_keypoints, normalize_rgb_to_chw
+    from annolid.pose.dataset import letterbox_and_normalize_batch_rgb
 
     act_bits = int(activation_bits)
     if act_bits not in (8, 16):
@@ -372,7 +390,6 @@ def quantize_fastpose_onnx_int8(
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     cfg_d = meta["config"]
     input_hw = (int(cfg_d["input_size"][0]), int(cfg_d["input_size"][1]))
-    num_k = int(cfg_d["num_keypoints"])
     preprocess_mode = str(cfg_d.get("preprocess_mode", "standard")).strip().lower()
 
     out_path = (
@@ -382,17 +399,11 @@ def quantize_fastpose_onnx_int8(
     )
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    empty_kps = np.zeros((0, num_k, 3), dtype=np.float32)
-    calib_inputs = []
-    for img in list(calibration_images_rgb)[: max(1, int(max_calibration_samples))]:
-        lb, _, _ = letterbox_image_and_keypoints(img, empty_kps, input_hw)
-        calib_inputs.append(
-            {
-                "image": normalize_rgb_to_chw(lb, preprocess_mode=preprocess_mode)[
-                    None
-                ].astype(np.float32)
-            }
-        )
+    cal_imgs = list(calibration_images_rgb)[: max(1, int(max_calibration_samples))]
+    cal_batch, _ = letterbox_and_normalize_batch_rgb(
+        cal_imgs, input_hw, preprocess_mode=preprocess_mode
+    )
+    calib_inputs = [{"image": cal_batch[i : i + 1]} for i in range(len(cal_batch))]
 
     class _ArrayCalibReader(CalibrationDataReader):
         def __init__(self, items):
@@ -401,23 +412,42 @@ def quantize_fastpose_onnx_int8(
         def get_next(self):
             return next(self._iter, None)
 
-    excl: set[str] = set(str(n) for n in (nodes_to_exclude or ()))
-    if exclude_sensitive_ops:
-        excl.update(_collect_sensitive_quant_nodes(src_path))
-    elif exclude_heads_only:
-        excl.update(_collect_output_head_nodes(src_path))
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        quant_input_path = src_path
+        if bool(preprocess_graph):
+            try:
+                from onnxruntime.quantization.shape_inference import quant_pre_process
 
-    quantize_static(
-        model_input=str(src_path),
-        model_output=str(out_path),
-        calibration_data_reader=_ArrayCalibReader(calib_inputs),
-        quant_format=QuantFormat.QDQ,
-        activation_type=act_qtype,
-        weight_type=QuantType.QInt8,
-        per_channel=bool(per_channel),
-        nodes_to_exclude=sorted(excl) if excl else None,
-        calibrate_method=calib_enum,
-        extra_options=extra_opts,
-    )
+                prep_path = Path(tmp_dir) / "prep.onnx"
+                quant_pre_process(
+                    str(src_path), str(prep_path), skip_symbolic_shape=True
+                )
+                if prep_path.is_file():
+                    quant_input_path = prep_path
+            except Exception as exc:
+                logger.warning(
+                    "ONNX quant_pre_process failed (%s); falling back to raw FP32 graph.",
+                    exc,
+                )
+                quant_input_path = src_path
+
+        excl: set[str] = set(str(n) for n in (nodes_to_exclude or ()))
+        if exclude_sensitive_ops:
+            excl.update(_collect_sensitive_quant_nodes(quant_input_path))
+        elif exclude_heads_only:
+            excl.update(_collect_output_head_nodes(quant_input_path))
+
+        quantize_static(
+            model_input=str(quant_input_path),
+            model_output=str(out_path),
+            calibration_data_reader=_ArrayCalibReader(calib_inputs),
+            quant_format=QuantFormat.QDQ,
+            activation_type=act_qtype,
+            weight_type=QuantType.QInt8,
+            per_channel=bool(per_channel),
+            nodes_to_exclude=sorted(excl) if excl else None,
+            calibrate_method=calib_enum,
+            extra_options=extra_opts,
+        )
     shutil.copyfile(meta_path, onnx_metadata_path_for(out_path))
     return out_path
