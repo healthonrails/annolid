@@ -452,3 +452,285 @@ def test_colab_auth_manager_account_info_and_switch_account_logout(
     assert out["cleared_colab_cli"] is True
     assert out["cleared_adc"] is True
     assert not prefs.exists()
+
+
+def test_google_oauth_handles_permission_error_and_drive_reauth_hint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    creds = tmp_path / "creds.json"
+    token = tmp_path / "token.json"
+    token.write_text(
+        json.dumps(
+            {
+                "token": "old",
+                "refresh_token": "revoked-ref",
+                "scopes": [GoogleOAuthHelper.DRIVE_SCOPE],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(
+        GoogleOAuthHelper, "is_oauth_available", staticmethod(lambda: True)
+    )
+
+    # Unreadable credentials/token path returns structured status instead of raising
+    real_is_file = Path.is_file
+
+    def _deny_target(self: Path) -> bool:
+        if self == creds:
+            raise PermissionError("sandbox denied")
+        return real_is_file(self)
+
+    monkeypatch.setattr(Path, "is_file", _deny_target)
+    st = GoogleOAuthHelper.inspect_auth_status(
+        credentials_file=str(creds),
+        token_file=str(tmp_path / "missing_tok.json"),
+        required_scopes=[GoogleOAuthHelper.DRIVE_SCOPE],
+    )
+    assert st["ready"] is False
+    assert "unable to access" in st["reason"].lower()
+
+    # Drive re-auth hint must point specifically to `--method drive`
+    monkeypatch.setattr(Path, "is_file", real_is_file)
+    assert "--method drive" in GoogleOAuthHelper._reauth_cli_hint("Google Drive")
+    assert "--method oauth2" in GoogleOAuthHelper._reauth_cli_hint("Google Colab")
+
+    # Failing `colab version` must not capture traceback lines as version text
+    mgr = ColabAuthManager(credentials_file=str(creds), token_file=str(token))
+    monkeypatch.setattr(mgr, "find_colab_cli", lambda: "/usr/local/bin/colab")
+    monkeypatch.setattr(
+        "annolid.colab.auth.subprocess.run",
+        lambda *a, **k: SimpleNamespace(
+            returncode=1, stdout="", stderr="Traceback (most recent call last):\nBoom\n"
+        ),
+    )
+    assert mgr.inspect_colab_cli()["version"] == ""
+
+
+def test_colab_auth_manager_quota_project_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    adc_file = tmp_path / "adc.json"
+    adc_file.write_text(
+        json.dumps({"type": "authorized_user", "quota_project_id": "proj-from-adc"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(adc_file))
+    for env_key in (
+        "ANNOLID_COLAB_QUOTA_PROJECT",
+        "GOOGLE_CLOUD_QUOTA_PROJECT",
+        "GOOGLE_CLOUD_PROJECT",
+        "GCLOUD_PROJECT",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
+
+    mgr = ColabAuthManager(
+        credentials_file=str(tmp_path / "missing_c.json"),
+        token_file=str(tmp_path / "missing_t.json"),
+    )
+    monkeypatch.setattr(
+        GoogleOAuthHelper,
+        "get_adc_credentials",
+        classmethod(
+            lambda cls, **_k: (
+                SimpleNamespace(token="adc-tok", quota_project_id="proj-from-adc"),
+                None,
+            )
+        ),
+    )
+    assert mgr.get_colab_api_access_token(auth_mode="adc") == "adc-tok"
+    assert mgr.get_colab_api_quota_project() == "proj-from-adc"
+
+    # Explicit env override wins
+    monkeypatch.setenv("GOOGLE_CLOUD_QUOTA_PROJECT", "proj-env")
+    assert mgr.get_colab_api_quota_project() == "proj-env"
+
+
+def test_google_drive_readonly_lookup_pagination_retry_and_overwrite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    create_calls: list[dict] = []
+    update_calls: list[dict] = []
+    list_calls: list[dict] = []
+    sleep_delays: list[float] = []
+
+    class _FakeResp:
+        def __init__(self, status: int, retry_after: str | None = None):
+            self.status = status
+            self._hdrs = {"retry-after": retry_after} if retry_after is not None else {}
+
+        def get(self, key: str, default=None):
+            return self._hdrs.get(key.lower(), default)
+
+    class _TransientErr(RuntimeError):
+        def __init__(self, status: int, retry_after: str | None = None):
+            super().__init__(f"HTTP {status}")
+            self.resp = _FakeResp(status, retry_after=retry_after)
+
+    flaky_list_done = {"n": 0}
+
+    class _FakeReq:
+        def __init__(self, fn):
+            self._fn = fn
+
+        def execute(self):
+            return self._fn()
+
+    class _FakeFilesResource:
+        def list(self, **kwargs):
+            list_calls.append(dict(kwargs))
+
+            def _exec():
+                q = str(kwargs.get("q") or "")
+                # Simulate missing folder for read-only lookup
+                if "name='MissingFolder'" in q:
+                    return {"files": []}
+                if "name='Annolid'" in q:
+                    return {"files": [{"id": "fld-root", "name": "Annolid"}]}
+                if "name='existing.txt'" in q:
+                    return {
+                        "files": [
+                            {
+                                "id": "existing-id-1",
+                                "name": "existing.txt",
+                                "modifiedTime": "2026-01-02T00:00:00Z",
+                            }
+                        ]
+                    }
+                # Paginated folder listing with transient 429 on first call
+                if "'fld-paged' in parents" in q:
+                    flaky_list_done["n"] += 1
+                    if flaky_list_done["n"] == 1:
+                        raise _TransientErr(429, retry_after="0.25")
+                    token = kwargs.get("pageToken")
+                    if not token:
+                        return {
+                            "files": [{"id": "f1", "name": "a.txt"}],
+                            "nextPageToken": "page-2",
+                        }
+                    return {"files": [{"id": "f2", "name": "b.txt"}]}
+                return {"files": []}
+
+            return _FakeReq(_exec)
+
+        def create(self, **kwargs):
+            create_calls.append(dict(kwargs))
+            return _FakeReq(lambda: {"id": "created-1", "name": kwargs["body"]["name"]})
+
+        def update(self, **kwargs):
+            update_calls.append(dict(kwargs))
+            return _FakeReq(lambda: {"id": kwargs["fileId"], "name": "existing.txt"})
+
+    class _FakeDriveService:
+        def files(self):
+            return _FakeFilesResource()
+
+    tool = GoogleDriveTool(allowed_local_roots=[tmp_path])
+    tool._service = _FakeDriveService()
+    monkeypatch.setattr(
+        "annolid.core.agent.tools.google_drive.time.sleep", sleep_delays.append
+    )
+
+    # 1. Read-only folder lookup returns "" on missing segment and NEVER creates a folder
+    assert tool.find_folder_path_sync("Annolid/MissingFolder") == ""
+    assert create_calls == []
+
+    # 2. Pagination + Retry-After on transient 429
+    items = tool.list_folder_files_sync("fld-paged", max_results=10)
+    assert [it["id"] for it in items] == ["f1", "f2"]
+    assert sleep_delays == [0.25]
+    assert any(c.get("orderBy") == "modifiedTime desc" for c in list_calls)
+
+    # 3. Empty (0-byte) file overwrite uses files().update(..., resumable=False) without creating duplicate
+    empty_file = tmp_path / "existing.txt"
+    empty_file.write_bytes(b"")
+    res = tool.upload_local_file_sync(
+        empty_file,
+        remote_folder_id="fld-root",
+        overwrite_existing=True,
+    )
+    assert res["status"] == "updated"
+    assert res["file"]["id"] == "existing-id-1"
+    assert len(update_calls) == 1
+    assert create_calls == []
+
+
+def test_personal_login_uses_gmail_oauth2_not_gcloud_adc_and_links_drive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    prefs = tmp_path / "auth_prefs.json"
+    creds = tmp_path / "client.json"
+    token = tmp_path / "token.json"
+    creds.write_text('{"installed": {"client_id": "cid"}}', encoding="utf-8")
+
+    mgr = ColabAuthManager(
+        credentials_file=str(creds),
+        token_file=str(token),
+        prefs_file=prefs,
+    )
+    # Even when gcloud is installed AND stale prefs say "adc", personal login
+    # must use personal Gmail `--auth=oauth2` and never invoke gcloud ADC.
+    mgr._save_auth_prefs({"colab_cli_auth_mode": "adc"})
+    monkeypatch.setattr(mgr, "find_colab_cli", lambda: "/usr/local/bin/colab")
+    monkeypatch.setattr(mgr, "find_gcloud_cli", lambda: "/opt/homebrew/bin/gcloud")
+    monkeypatch.setattr(
+        GoogleOAuthHelper, "is_oauth_available", staticmethod(lambda: True)
+    )
+
+    seen_cmds: list[list[str]] = []
+
+    class _FakeLoginPopen:
+        def __init__(self, cmd, **_kwargs):
+            seen_cmds.append(list(cmd))
+            self.stdout = iter(["Authenticated as personal@gmail.com\n"])
+            self.stdin = None
+            self._rc = 0
+
+        def wait(self, timeout=None):
+            _ = timeout
+            return self._rc
+
+        def poll(self):
+            return self._rc
+
+        def terminate(self):
+            pass
+
+    monkeypatch.setattr("annolid.colab.auth.subprocess.Popen", _FakeLoginPopen)
+
+    drive_login_scopes: list[list[str]] = []
+
+    def _fake_drive_login(cls, *, scopes, **_kw):
+        drive_login_scopes.append(list(scopes))
+        return SimpleNamespace(token="drive-tok")
+
+    monkeypatch.setattr(
+        GoogleOAuthHelper,
+        "login_interactive",
+        classmethod(_fake_drive_login),
+    )
+
+    res = mgr.login(method="personal", include_drive=True, open_browser=False)
+    assert res["ok"] is True
+    assert res["method"] == "colab-cli"
+    assert res["cli_auth_mode"] == "oauth2"
+    assert res["drive_oauth_linked"] is True
+    assert seen_cmds[0] == ["/usr/local/bin/colab", "--auth=oauth2", "sessions"]
+    assert not any("gcloud" in str(c) for c in seen_cmds)
+    assert mgr.resolve_colab_cli_auth_mode() == "oauth2"
+    assert drive_login_scopes == [[GoogleOAuthHelper.DRIVE_SCOPE]]
+
+
+def test_sanitize_oauth_authorization_code_variants():
+    from annolid.colab.auth import sanitize_oauth_authorization_code
+
+    assert sanitize_oauth_authorization_code("  4/0A-plain-code  ") == "4/0A-plain-code"
+    assert sanitize_oauth_authorization_code('"4/0A-quoted"') == "4/0A-quoted"
+    assert (
+        sanitize_oauth_authorization_code(
+            "https://sdk.cloud.google.com/applicationdefaultauthcode.html?code=4%2F0A_url_code&scope=openid"
+        )
+        == "4/0A_url_code"
+    )
+    assert sanitize_oauth_authorization_code("   ") == ""

@@ -1,11 +1,11 @@
 # Google Colab Training and Inference
 
-Annolid supports authenticating with **Google Colab** and **Google Drive** to run GPU/TPU model training and video/image inference remotely from the **GUI**, the **`annolid-run colab` CLI**, or **Annolid Bot**.
+Annolid supports authenticating with your **personal Gmail account** (Google Colab + Google Drive — **no Google Cloud project required by default**) to run GPU/TPU model training and video/image inference remotely from the **GUI**, the **`annolid-run colab` CLI**, or **Annolid Bot**.
 
 Supported models include:
 
-- **Training:** `yolo`, `dino_kpseg`, `maskrcnn_detectron2`, `keypoint_rcnn`, `tcn_behavior`, `polygon_classifier`, `behavior_classifier`
-- **Inference:** `yolo_labelme` (exports LabelMe JSON + tracking CSVs), `yolo`, `dino_kpseg`, `maskrcnn_detectron2`, `keypoint_rcnn`
+- **Training:** `yolo`, `fast_pose`, `dino_kpseg`, `maskrcnn_detectron2`, `keypoint_rcnn`, `tcn_behavior`, `polygon_classifier`, `behavior_classifier`
+- **Inference:** `yolo_labelme` (exports LabelMe JSON + tracking CSVs), `yolo`, `fast_pose`, `dino_kpseg`, `maskrcnn_detectron2`, `keypoint_rcnn`
 
 ## Choose Your Execution Backend
 
@@ -34,23 +34,27 @@ annolid-run colab doctor
 annolid-run colab doctor --live
 ```
 
-### Option A: Official Google Colab CLI (Fastest on macOS / Linux)
+### Option A: Personal Gmail Account — Default (No Google Cloud Required)
 
-Works with personal Google accounts and Colab Free/Pro/Pro+ tiers without creating a Google Cloud OAuth app:
+Works with personal Gmail accounts (Colab Free, Pro, or Pro+) and grants both Google Colab and personal Google Drive access (`colab --auth=oauth2` + `colab drivemount`) without creating a Google Cloud project or installing `gcloud`:
 
 ```bash
-# Install automatically if missing and sign in:
-annolid-run colab auth login --method colab-cli --install-cli
-
-# Or install manually first:
-uv tool install google-colab-cli
-# or: pip install google-colab-cli
-annolid-run colab auth login --method colab-cli
+# Default personal Gmail sign-in (installs official `google-colab-cli` automatically if missing):
+annolid-run colab auth login
+# equivalent explicit flag:
+annolid-run colab auth login --method personal
 ```
 
-Note: `colab --auth=oauth2` opens a Google sign-in URL and displays an authorization code tied to that exact run (PKCE). Always approve the newest browser tab opened by the current command and paste the code promptly. If `gcloud` is installed, Option C (`--method adc`) uses an automatic `localhost` browser redirect with no code copy/paste and also powers `google-colab-cli`.
+Mount your personal Google Drive inside any Colab runtime (or pass `--mount-drive` on `train`/`predict` to sync outputs automatically to `/content/drive/MyDrive/Annolid/colab/<job_id>`):
 
-### Option B: Shared Annolid Google OAuth2 (Colab API + Google Drive Sync)
+```bash
+annolid-run colab mount-drive annolid-gpu
+annolid-run colab train yolo --data /path/to/data.yaml --gpu T4 --mount-drive
+```
+
+Note: `colab --auth=oauth2` opens a Google sign-in URL and displays an authorization code tied to that exact run (PKCE). Approve the newest browser tab opened by the current command and paste the code promptly.
+
+### Option B: Shared Annolid Google OAuth2 (Optional: Local Drive API Sync & Colab REST API)
 
 Uses Annolid's shared OAuth files (`~/.annolid/agent/google_oauth_credentials.json` and `~/.annolid/agent/google_oauth_token.json`, mode `0600`):
 
@@ -71,15 +75,23 @@ annolid-run colab auth login --method oauth2
 annolid-run colab auth login --method drive
 ```
 
-### Option C: Google Cloud Application Default Credentials (ADC)
+### Option C: Google Cloud Application Default Credentials (Optional / Advanced)
 
-Recommended when `gcloud` is installed — opens your browser with automatic `localhost` redirect (no code copy/paste) and automatically configures `google-colab-cli` (`--cli-auth auto` -> `adc`):
+Only needed if you specifically want to use `gcloud` ADC instead of personal Gmail sign-in:
 
 ```bash
 annolid-run colab auth login --method adc
 ```
 
 On Google's consent screen, make sure **all** requested permission checkboxes (including Google Cloud and Google Colab) are selected before clicking **Continue**.
+
+If you also use `--backend api` (`colaboratory.googleapis.com/v1beta`) with ADC credentials, configure a Google Cloud quota project (automatically sent via `X-Goog-User-Project`):
+
+```bash
+gcloud auth application-default set-quota-project <YOUR_GCP_PROJECT_ID>
+# or per-command:
+export GOOGLE_CLOUD_QUOTA_PROJECT=<YOUR_GCP_PROJECT_ID>
+```
 
 Or run `gcloud` directly:
 
@@ -178,11 +190,19 @@ annolid-run colab train yolo \
   --open-browser
 ```
 
-After running the notebook in Colab, pull the trained weights (`best.pt`, metrics, plots) back locally:
+After running the notebook in Colab, inspect or pull the trained weights (`best.pt`, `best.onnx`, metrics, plots) back locally:
 
 ```bash
+annolid-run colab drive status
+annolid-run colab drive ls --folder Annolid/colab
 annolid-run colab jobs
 annolid-run colab pull <job_id> --output ./colab_runs/pulled
+```
+
+If Google Drive OAuth needs to be refreshed independently of `google-colab-cli`, run:
+
+```bash
+annolid-run colab auth login --method drive
 ```
 
 ## 4. Run Inference on Google Colab
@@ -206,7 +226,7 @@ annolid-run colab predict yolo_labelme \
 3. In the top **Personal Account Bar** (or the **Account & Runtimes** tab), click **Sign In with Google** to connect your own personal Google Colab account (Free, Pro, or Pro+) — no Google Cloud project setup required. Your signed-in email, compute-unit balance, and active runtimes appear directly in the header, and **Switch Account** lets another lab member sign out and log into their own personal account cleanly.
 4. In **Train on Colab** or **Inference on Colab**, launch headless Colab jobs (with optional warm **Session Name** reuse and **Colab Pip Spec** selection) or generate a Drive-synced `.ipynb` notebook. When training completes, `best.pt` is automatically prefilled into the Inference tab.
 5. In **Live Monitor** (opened automatically when a direct run starts), watch real-time **Stage**, **GPU (`nvidia-smi`)**, **Elapsed Timer**, **Epoch/Step Progress**, **KPI Metric Cards** (`Train Loss`, `Box mAP50`, `Mask mAP50`, `GPU Mem`, `Artifacts`), **Live Loss & mAP50 Curves**, **Training Plots Preview** (`results.png`, `confusion_matrix.png`, validation overlays), **Open Runtime in Colab Browser**, and a **filterable live log console** with Copy/Save/Auto-scroll.
-6. In **Jobs & Notebooks**, click **Inspect in Monitor** to replay any past run's `results.csv` curves and plots, pull outputs from Google Drive, open output folders, click **Load Predictions in Annolid** to import LabelMe predictions directly onto the canvas, or launch curated official Annolid Colab notebooks.
+6. In **Jobs & Notebooks**, click **Inspect in Monitor** to replay any past run's `results.csv` curves, summary lines, and preview/plot images, pull outputs from Google Drive, open output folders, click **Load Predictions in Annolid** to open either a LabelMe predictions directory or a rendered output video (`.mp4`) directly in the main Annolid window, or launch curated official Annolid Colab notebooks. Account checks run passively in the background and live logs are batched so the UI stays responsive throughout training.
 
 ## 6. Annolid Bot Integration
 

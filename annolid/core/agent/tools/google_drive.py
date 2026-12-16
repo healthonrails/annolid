@@ -319,9 +319,10 @@ class GoogleDriveTool(FunctionTool):
                 if "insufficientpermissions" in message.lower() or "403" in message:
                     return (
                         "Error: Google Drive returned 403 insufficient permissions. "
-                        "Re-authorize Google OAuth with drive scope by setting "
-                        "`tools.googleAuth.allowInteractiveAuth=true` and running a "
-                        "drive action from an interactive Annolid session."
+                        "Re-authorize Google Drive OAuth via "
+                        "`annolid-run colab auth login --method drive` (or set "
+                        "`tools.googleAuth.allowInteractiveAuth=true` and run a "
+                        "drive action from an interactive Annolid session)."
                     )
                 return f"Error: Google Drive request failed: {exc}"
             return "Error: Unsupported action."
@@ -443,9 +444,101 @@ class GoogleDriveTool(FunctionTool):
                 )
         return resolved
 
+    _TRANSIENT_HTTP_STATUSES: ClassVar[frozenset[int]] = frozenset(
+        {429, 500, 502, 503, 504}
+    )
+    _MAX_API_RETRIES: ClassVar[int] = 4
+    _RETRY_BASE_SECONDS: ClassVar[float] = 1.0
+
     @staticmethod
     def _escape_drive_query_value(value: str) -> str:
         return str(value or "").replace("\\", "\\\\").replace("'", "\\'")
+
+    @classmethod
+    def _retry_delay_seconds(cls, attempt: int, exc: Exception | None = None) -> float:
+        retry_after = None
+        resp = getattr(exc, "resp", None) if exc is not None else None
+        if resp is not None:
+            raw_hdr = (
+                resp.get("retry-after")
+                if hasattr(resp, "get")
+                else getattr(resp, "retry-after", None)
+            )
+            if raw_hdr is not None:
+                try:
+                    parsed = float(str(raw_hdr).strip())
+                    if parsed >= 0:
+                        retry_after = min(30.0, parsed)
+                except ValueError:
+                    retry_after = None
+        if retry_after is not None:
+            return retry_after
+        return min(30.0, float(cls._RETRY_BASE_SECONDS) * (2**attempt))
+
+    def _sleep_retry(self, attempt: int, exc: Exception | None = None) -> None:
+        delay = self._retry_delay_seconds(attempt, exc)
+        if delay > 0:
+            time.sleep(delay)
+
+    def _execute_with_retry(
+        self, request: Any, *, max_retries: int | None = None
+    ) -> Any:
+        limit = (
+            self._MAX_API_RETRIES if max_retries is None else max(0, int(max_retries))
+        )
+        for attempt in range(limit + 1):
+            try:
+                return request.execute()
+            except Exception as exc:
+                status = int(getattr(getattr(exc, "resp", None), "status", 0) or 0)
+                is_transient_http = status in self._TRANSIENT_HTTP_STATUSES
+                is_transient_net = isinstance(
+                    exc, (TimeoutError, ConnectionError, OSError)
+                ) and not isinstance(exc, (FileNotFoundError, PermissionError))
+                if (is_transient_http or is_transient_net) and attempt < limit:
+                    self._sleep_retry(attempt, exc)
+                    continue
+                raise
+
+    def _find_drive_folder_path(
+        self,
+        service: Any,
+        folder_path: str,
+        *,
+        supports_all_drives: bool,
+    ) -> str:
+        """Read-only lookup for a nested Drive folder path; returns '' if missing."""
+        cleaned = str(folder_path or "").strip().strip("/")
+        if not cleaned:
+            return ""
+        parent_id = ""
+        for part in [p.strip() for p in cleaned.split("/") if p.strip()]:
+            escaped = self._escape_drive_query_value(part)
+            parent_clause = (
+                f" and '{self._escape_drive_query_value(parent_id)}' in parents"
+                if parent_id
+                else " and 'root' in parents"
+            )
+            q = (
+                "mimeType='application/vnd.google-apps.folder' "
+                f"and name='{escaped}' and trashed=false{parent_clause}"
+            )
+            res = self._execute_with_retry(
+                service.files().list(
+                    q=q,
+                    pageSize=1,
+                    fields="files(id,name)",
+                    includeItemsFromAllDrives=True,
+                    supportsAllDrives=bool(supports_all_drives),
+                )
+            )
+            files = list(res.get("files") or [])
+            if not files:
+                return ""
+            parent_id = str(files[0].get("id") or "")
+            if not parent_id:
+                return ""
+        return parent_id
 
     def _ensure_drive_folder_path(
         self,
@@ -469,16 +562,14 @@ class GoogleDriveTool(FunctionTool):
                 "mimeType='application/vnd.google-apps.folder' "
                 f"and name='{escaped}' and trashed=false{parent_clause}"
             )
-            res = (
-                service.files()
-                .list(
+            res = self._execute_with_retry(
+                service.files().list(
                     q=q,
                     pageSize=1,
                     fields="files(id,name)",
                     includeItemsFromAllDrives=True,
                     supportsAllDrives=bool(supports_all_drives),
                 )
-                .execute()
             )
             files = list(res.get("files") or [])
             if files:
@@ -490,17 +581,46 @@ class GoogleDriveTool(FunctionTool):
             }
             if parent_id:
                 body["parents"] = [parent_id]
-            created = (
-                service.files()
-                .create(
+            created = self._execute_with_retry(
+                service.files().create(
                     body=body,
                     fields="id,name",
                     supportsAllDrives=bool(supports_all_drives),
                 )
-                .execute()
             )
             parent_id = str(created.get("id") or "")
         return parent_id
+
+    def _find_existing_file_by_name(
+        self,
+        service: Any,
+        *,
+        file_name: str,
+        folder_id: str,
+        supports_all_drives: bool,
+    ) -> dict[str, Any] | None:
+        escaped_name = self._escape_drive_query_value(str(file_name))
+        parent_clause = (
+            f" and '{self._escape_drive_query_value(folder_id)}' in parents"
+            if folder_id
+            else " and 'root' in parents"
+        )
+        q = (
+            f"name='{escaped_name}' and trashed=false "
+            f"and mimeType!='application/vnd.google-apps.folder'{parent_clause}"
+        )
+        res = self._execute_with_retry(
+            service.files().list(
+                q=q,
+                pageSize=10,
+                orderBy="modifiedTime desc",
+                fields="files(id,name,size,modifiedTime,webViewLink)",
+                includeItemsFromAllDrives=True,
+                supportsAllDrives=bool(supports_all_drives),
+            )
+        )
+        files = list(res.get("files") or [])
+        return files[0] if files else None
 
     def _find_existing_file_by_name_and_size(
         self,
@@ -518,16 +638,14 @@ class GoogleDriveTool(FunctionTool):
             else " and 'root' in parents"
         )
         q = f"name='{escaped_name}' and trashed=false{parent_clause}"
-        res = (
-            service.files()
-            .list(
+        res = self._execute_with_retry(
+            service.files().list(
                 q=q,
                 pageSize=10,
                 fields="files(id,name,size,modifiedTime,webViewLink)",
                 includeItemsFromAllDrives=True,
                 supportsAllDrives=bool(supports_all_drives),
             )
-            .execute()
         )
         for row in list(res.get("files") or []):
             try:
@@ -554,10 +672,13 @@ class GoogleDriveTool(FunctionTool):
         supports_all_drives: bool,
         chunk_size_mb: int,
         mimetype: str | None = None,
+        existing_file_id: str = "",
     ) -> dict[str, Any]:
         from googleapiclient.errors import HttpError
         from googleapiclient.http import MediaFileUpload
 
+        size_bytes = int(local_path.stat().st_size)
+        use_resumable = size_bytes > 0
         chunk_size = max(1, min(64, int(chunk_size_mb))) * 1024 * 1024
         resolved_mimetype = str(mimetype or "").strip() or self._guess_upload_mimetype(
             local_path
@@ -565,18 +686,29 @@ class GoogleDriveTool(FunctionTool):
         media = MediaFileUpload(
             str(local_path),
             mimetype=resolved_mimetype,
-            resumable=True,
-            chunksize=chunk_size,
+            resumable=use_resumable,
+            chunksize=chunk_size if use_resumable else -1,
         )
-        body: dict[str, Any] = {"name": local_path.name}
-        if folder_id:
-            body["parents"] = [folder_id]
-        request = service.files().create(
-            body=body,
-            media_body=media,
-            fields="id,name,size,md5Checksum,webViewLink,modifiedTime",
-            supportsAllDrives=bool(supports_all_drives),
-        )
+        fields = "id,name,size,md5Checksum,webViewLink,modifiedTime"
+        if existing_file_id:
+            request = service.files().update(
+                fileId=existing_file_id,
+                media_body=media,
+                fields=fields,
+                supportsAllDrives=bool(supports_all_drives),
+            )
+        else:
+            body: dict[str, Any] = {"name": local_path.name}
+            if folder_id:
+                body["parents"] = [folder_id]
+            request = service.files().create(
+                body=body,
+                media_body=media,
+                fields=fields,
+                supportsAllDrives=bool(supports_all_drives),
+            )
+        if not use_resumable:
+            return dict(self._execute_with_retry(request) or {})
         retries = 0
         result = None
         while result is None:
@@ -584,9 +716,15 @@ class GoogleDriveTool(FunctionTool):
                 _status, result = request.next_chunk()
             except HttpError as exc:
                 status = int(getattr(getattr(exc, "resp", None), "status", 0) or 0)
-                if status in {429, 500, 502, 503, 504} and retries < 5:
+                if status in self._TRANSIENT_HTTP_STATUSES and retries < 5:
+                    self._sleep_retry(retries, exc)
                     retries += 1
-                    time.sleep(min(30, 2**retries))
+                    continue
+                raise
+            except (TimeoutError, ConnectionError, OSError) as exc:
+                if retries < 5:
+                    self._sleep_retry(retries, exc)
+                    retries += 1
                     continue
                 raise
         return dict(result or {})
@@ -630,9 +768,15 @@ class GoogleDriveTool(FunctionTool):
                         status = int(
                             getattr(getattr(exc, "resp", None), "status", 0) or 0
                         )
-                        if status in {429, 500, 502, 503, 504} and retries < 5:
+                        if status in self._TRANSIENT_HTTP_STATUSES and retries < 5:
+                            self._sleep_retry(retries, exc)
                             retries += 1
-                            time.sleep(min(30, 2**retries))
+                            continue
+                        raise
+                    except (TimeoutError, ConnectionError, OSError) as exc:
+                        if retries < 5:
+                            self._sleep_retry(retries, exc)
+                            retries += 1
                             continue
                         raise
             tmp_path.replace(local_path)
@@ -675,6 +819,17 @@ class GoogleDriveTool(FunctionTool):
             ensure_ascii=True,
         )
 
+    def find_folder_path_sync(
+        self, folder_path: str, *, supports_all_drives: bool = True
+    ) -> str:
+        """Read-only lookup for a nested Google Drive folder path (never creates folders)."""
+        service = self._get_service()
+        return self._find_drive_folder_path(
+            service,
+            folder_path,
+            supports_all_drives=supports_all_drives,
+        )
+
     def ensure_folder_path_sync(
         self, folder_path: str, *, supports_all_drives: bool = True
     ) -> str:
@@ -694,6 +849,7 @@ class GoogleDriveTool(FunctionTool):
         supports_all_drives: bool = True,
         chunk_size_mb: int = 8,
         skip_if_exists: bool = False,
+        overwrite_existing: bool = False,
         mimetype: str | None = None,
     ) -> dict[str, Any]:
         service = self._get_service()
@@ -717,6 +873,16 @@ class GoogleDriveTool(FunctionTool):
             )
             if existing is not None:
                 return {"status": "skipped_existing", "file": existing}
+        existing_id = ""
+        if overwrite_existing:
+            existing_by_name = self._find_existing_file_by_name(
+                service,
+                file_name=file_path.name,
+                folder_id=folder_id,
+                supports_all_drives=supports_all_drives,
+            )
+            if existing_by_name is not None:
+                existing_id = str(existing_by_name.get("id") or "").strip()
         uploaded = self._upload_file_resumable(
             service,
             local_path=file_path,
@@ -724,8 +890,12 @@ class GoogleDriveTool(FunctionTool):
             supports_all_drives=supports_all_drives,
             chunk_size_mb=chunk_size_mb,
             mimetype=mimetype,
+            existing_file_id=existing_id,
         )
-        return {"status": "uploaded", "file": uploaded}
+        return {
+            "status": "updated" if existing_id else "uploaded",
+            "file": uploaded,
+        }
 
     def download_remote_file_sync(
         self,
@@ -745,6 +915,21 @@ class GoogleDriveTool(FunctionTool):
             chunk_size_mb=chunk_size_mb,
         )
 
+    def delete_remote_file_sync(
+        self,
+        file_id: str,
+        *,
+        supports_all_drives: bool = True,
+    ) -> dict[str, Any]:
+        service = self._get_service()
+        self._execute_with_retry(
+            service.files().delete(
+                fileId=file_id,
+                supportsAllDrives=bool(supports_all_drives),
+            )
+        )
+        return {"deleted_file_id": file_id}
+
     def list_folder_files_sync(
         self,
         folder_id: str,
@@ -755,18 +940,28 @@ class GoogleDriveTool(FunctionTool):
         service = self._get_service()
         safe_folder_id = self._escape_drive_query_value(folder_id)
         q = f"'{safe_folder_id}' in parents and trashed=false"
-        payload = (
-            service.files()
-            .list(
-                q=q,
-                pageSize=max(1, min(100, int(max_results))),
-                fields="files(id,name,mimeType,size,modifiedTime,webViewLink)",
-                includeItemsFromAllDrives=True,
-                supportsAllDrives=bool(supports_all_drives),
-            )
-            .execute()
-        )
-        return list(payload.get("files") or [])
+        target = max(1, min(1000, int(max_results)))
+        collected: list[dict[str, Any]] = []
+        page_token: str | None = None
+        while len(collected) < target:
+            remaining = target - len(collected)
+            kwargs: dict[str, Any] = {
+                "q": q,
+                "pageSize": min(100, remaining),
+                "orderBy": "modifiedTime desc",
+                "fields": "files(id,name,mimeType,size,modifiedTime,webViewLink),nextPageToken",
+                "includeItemsFromAllDrives": True,
+                "supportsAllDrives": bool(supports_all_drives),
+            }
+            if page_token:
+                kwargs["pageToken"] = page_token
+            payload = self._execute_with_retry(service.files().list(**kwargs))
+            batch = list(payload.get("files") or [])
+            collected.extend(batch)
+            page_token = str(payload.get("nextPageToken") or "").strip() or None
+            if not page_token or not batch:
+                break
+        return collected[:target]
 
     def _is_realtime_detect_video(self, path: Path) -> bool:
         parts = [p.lower() for p in path.parts]
@@ -956,9 +1151,8 @@ class GoogleDriveTool(FunctionTool):
         )
 
     def _list_files(self, service: Any, query: str, max_results: int) -> str:
-        payload = (
-            service.files()
-            .list(
+        payload = self._execute_with_retry(
+            service.files().list(
                 q=query or None,
                 pageSize=max(1, min(100, int(max_results))),
                 fields=(
@@ -968,14 +1162,12 @@ class GoogleDriveTool(FunctionTool):
                 includeItemsFromAllDrives=True,
                 supportsAllDrives=True,
             )
-            .execute()
         )
         return json.dumps(payload, ensure_ascii=True)
 
     def _get_file(self, service: Any, file_id: str, supports_all_drives: bool) -> str:
-        payload = (
-            service.files()
-            .get(
+        payload = self._execute_with_retry(
+            service.files().get(
                 fileId=file_id,
                 fields=(
                     "id,name,mimeType,description,createdTime,modifiedTime,"
@@ -983,7 +1175,6 @@ class GoogleDriveTool(FunctionTool):
                 ),
                 supportsAllDrives=bool(supports_all_drives),
             )
-            .execute()
         )
         return json.dumps(payload, ensure_ascii=True)
 
@@ -1000,24 +1191,24 @@ class GoogleDriveTool(FunctionTool):
         }
         if parent_id:
             body["parents"] = [parent_id]
-        payload = (
-            service.files()
-            .create(
+        payload = self._execute_with_retry(
+            service.files().create(
                 body=body,
                 fields="id,name,webViewLink",
                 supportsAllDrives=bool(supports_all_drives),
             )
-            .execute()
         )
         return json.dumps({"created": payload}, ensure_ascii=True)
 
     def _delete_file(
         self, service: Any, file_id: str, supports_all_drives: bool
     ) -> str:
-        service.files().delete(
-            fileId=file_id,
-            supportsAllDrives=bool(supports_all_drives),
-        ).execute()
+        self._execute_with_retry(
+            service.files().delete(
+                fileId=file_id,
+                supportsAllDrives=bool(supports_all_drives),
+            )
+        )
         return json.dumps({"deleted_file_id": file_id}, ensure_ascii=True)
 
 

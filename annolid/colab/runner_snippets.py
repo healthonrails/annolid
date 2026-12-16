@@ -80,22 +80,42 @@ def filter_supported_cli_flags(cmd: list[str], log_fn=print) -> list[str]:
         "--imgsz",
         "--batch",
         "--save-video",
+        "--init-weights",
+        "--score-threshold",
+        "--input-size",
+        "--backbone",
+        "--variant",
+        "--mode",
+        "--distill-cwd-weight",
+        "--pose-rescore-alpha",
     }
-    optional_bool_flags = {"--resume", "--save-csv", "--plots"}
+    optional_bool_flags = {
+        "--resume",
+        "--save-csv",
+        "--plots",
+        "--temporal-smooth",
+        "--appearance-reid",
+        "--no-onnx",
+        "--pretrained",
+    }
     filtered = list(cmd[: sub_idx + 2])
     i = sub_idx + 2
     while i < len(cmd):
         tok = cmd[i]
-        if tok in optional_value_flags and tok not in supported:
+        flag_name, has_eq, _inline_val = tok.partition("=")
+        if flag_name in optional_value_flags and flag_name not in supported:
             log_fn(
-                f"[WARN] Installed remote annolid does not support {tok}; skipping "
+                f"[WARN] Installed remote annolid does not support {flag_name}; skipping "
                 "(pass --annolid-spec git+https://github.com/healthonrails/annolid.git for latest CLI flags)."
             )
-            i += 2 if i + 1 < len(cmd) and not cmd[i + 1].startswith("-") else 1
+            if has_eq:
+                i += 1
+            else:
+                i += 2 if i + 1 < len(cmd) and not cmd[i + 1].startswith("-") else 1
             continue
-        if tok in optional_bool_flags and tok not in supported:
+        if flag_name in optional_bool_flags and flag_name not in supported:
             log_fn(
-                f"[WARN] Installed remote annolid does not support {tok}; skipping "
+                f"[WARN] Installed remote annolid does not support {flag_name}; skipping "
                 "(pass --annolid-spec git+https://github.com/healthonrails/annolid.git for latest CLI flags)."
             )
             i += 1
@@ -127,18 +147,54 @@ def ensure_yolo_labelme_qt_bindings(model_name: str, install_fn, log_fn=None) ->
 
 SNIPPET_PACKAGE_OUTPUT_DIR = """\
 def package_output_dir(output_dir: Path, output_archive: Path) -> list[str]:
+    import os as _os
+
     artifacts: list[str] = []
-    with zipfile.ZipFile(output_archive, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for path in sorted(output_dir.rglob("*")):
-            if not path.is_file():
-                continue
-            rel = path.relative_to(output_dir).as_posix()
-            zf.write(path, rel)
-            artifacts.append(rel)
+    output_archive.parent.mkdir(parents=True, exist_ok=True)
+    tmp_archive = output_archive.with_name(f".{output_archive.name}.tmp")
+    try:
+        with zipfile.ZipFile(tmp_archive, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for path in sorted(output_dir.rglob("*")):
+                if path.is_symlink() and not path.exists():
+                    continue
+                if not path.is_file():
+                    continue
+                if path.name.endswith(".tmp"):
+                    continue
+                rel = path.relative_to(output_dir).as_posix()
+                zf.write(path, rel)
+                artifacts.append(rel)
+        _os.replace(str(tmp_archive), str(output_archive))
+    except Exception:
+        try:
+            if tmp_archive.exists():
+                tmp_archive.unlink()
+        except OSError:
+            pass
+        raise
     return artifacts
 """
 
+SNIPPET_ATOMIC_COPY_TO_DRIVE = """\
+def atomic_copy_to_drive(src: Path, dst: Path) -> None:
+    import os as _os
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dst = dst.with_name(f".{dst.name}.tmp")
+    try:
+        shutil.copy2(src, tmp_dst)
+        _os.replace(str(tmp_dst), str(dst))
+    except Exception:
+        try:
+            if tmp_dst.exists():
+                tmp_dst.unlink()
+        except OSError:
+            pass
+        raise
+"""
+
 __all__ = [
+    "SNIPPET_ATOMIC_COPY_TO_DRIVE",
     "SNIPPET_ENSURE_YOLO_LABELME_QT",
     "SNIPPET_FILTER_SUPPORTED_CLI_FLAGS",
     "SNIPPET_NORMALIZE_YOLO_YAML",

@@ -23,6 +23,7 @@ class GoogleColabTool(FunctionTool):
         "list_sessions",
         "list_jobs",
         "list_templates",
+        "list_drive_folder",
         "stop_session",
         "generate_notebook",
         "train",
@@ -81,7 +82,7 @@ class GoogleColabTool(FunctionTool):
                 "action": {"type": "string", "enum": sorted(self._ACTIONS)},
                 "model": {
                     "type": "string",
-                    "description": "Model plugin name (yolo, yolo_labelme, dino_kpseg, maskrcnn_detectron2, keypoint_rcnn).",
+                    "description": "Model plugin name (yolo, yolo_labelme, fast_pose, dino_kpseg, maskrcnn_detectron2, keypoint_rcnn).",
                 },
                 "mode": {
                     "type": "string",
@@ -97,6 +98,7 @@ class GoogleColabTool(FunctionTool):
                     "description": "Local video/image/folder for inference.",
                 },
                 "weights": {"type": "string"},
+                "preset": {"type": "string"},
                 "epochs": {"type": "integer", "minimum": 1},
                 "batch": {"type": "integer", "minimum": 1},
                 "imgsz": {"type": "integer", "minimum": 32},
@@ -181,6 +183,10 @@ class GoogleColabTool(FunctionTool):
             return svc.run_diagnostics(live=bool(kwargs.get("live", False)))
         if action_name == "list_templates":
             return {"templates": svc.list_templates()}
+        if action_name == "list_drive_folder":
+            folder = str(kwargs.get("drive_folder") or self._default_drive_folder)
+            limit = int(kwargs.get("limit", 50) or 50)
+            return svc.list_drive_folder(folder, max_results=limit)
         if action_name == "list_jobs":
             limit = int(kwargs.get("limit", 20) or 20)
             return {"jobs": [j.to_dict() for j in svc.list_jobs(limit=limit)]}
@@ -231,6 +237,7 @@ class GoogleColabTool(FunctionTool):
                 model=str(kwargs.get("model") or "yolo"),
                 dataset_path=dataset_path,
                 weights=weights_raw,
+                preset=(str(kwargs.get("preset") or "").strip() or None),
                 epochs=kwargs.get("epochs"),
                 batch=kwargs.get("batch"),
                 imgsz=kwargs.get("imgsz"),

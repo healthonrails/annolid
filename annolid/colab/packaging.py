@@ -13,6 +13,7 @@ import yaml
 
 from .models import ColabPredictRequest, ColabTrainRequest
 from .runner_snippets import (
+    SNIPPET_ATOMIC_COPY_TO_DRIVE,
     SNIPPET_ENSURE_YOLO_LABELME_QT,
     SNIPPET_FILTER_SUPPORTED_CLI_FLAGS,
     SNIPPET_NORMALIZE_YOLO_YAML,
@@ -70,6 +71,28 @@ def _is_local_weight_file(weights: Optional[str]) -> Optional[Path]:
     if candidate.is_file():
         return candidate.resolve()
     return None
+
+
+def _write_weight_with_sidecars(
+    zf: zipfile.ZipFile,
+    local_weights: Path,
+    *,
+    allowed_read_roots: Optional[Sequence[Path]] = None,
+) -> tuple[str, int]:
+    """Write a local weight file (plus FastPose ``.fastpose.json`` / ONNX ``.data`` sidecars) into ``zf``."""
+    weights_entry = f"weights/{local_weights.name}"
+    zf.write(local_weights, weights_entry)
+    written = 1
+    if local_weights.suffix.lower() == ".onnx":
+        for sidecar in (
+            local_weights.with_suffix(".fastpose.json"),
+            local_weights.with_name(f"{local_weights.name}.data"),
+        ):
+            if sidecar.is_file():
+                checked = _validate_allowed_read(sidecar, allowed_read_roots)
+                zf.write(checked, f"weights/{checked.name}")
+                written += 1
+    return weights_entry, written
 
 
 @dataclass(frozen=True)
@@ -607,17 +630,19 @@ def package_training_dataset(
             if matches:
                 entry = sorted(matches, key=len)[0]
                 break
+        extra_weight_count = 0
         if local_weights is not None:
-            weights_entry = f"weights/{local_weights.name}"
             with zipfile.ZipFile(
                 archive_path, "a", compression=zipfile.ZIP_DEFLATED
             ) as zf:
-                zf.write(local_weights, weights_entry)
+                weights_entry, extra_weight_count = _write_weight_with_sidecars(
+                    zf, local_weights, allowed_read_roots=allowed_read_roots
+                )
         return StagedInputBundle(
             archive_path=archive_path,
             dataset_entry=entry,
             weights_entry=weights_entry,
-            file_count=len(members) + (1 if weights_entry else 0),
+            file_count=len(members) + extra_weight_count,
             archive_bytes=int(archive_path.stat().st_size),
         )
 
@@ -748,10 +773,11 @@ def package_training_dataset(
             extra_added += 1
 
     if local_weights is not None:
-        weights_entry = f"weights/{local_weights.name}"
         with zipfile.ZipFile(archive_path, "a", compression=zipfile.ZIP_DEFLATED) as zf:
-            zf.write(local_weights, weights_entry)
-        extra_added += 1
+            weights_entry, added_w = _write_weight_with_sidecars(
+                zf, local_weights, allowed_read_roots=allowed_read_roots
+            )
+        extra_added += added_w
 
     if extra_added > 0:
         return StagedInputBundle(
@@ -801,9 +827,10 @@ def package_inference_inputs(
             )
 
         if local_weights is not None:
-            weights_entry = f"weights/{local_weights.name}"
-            zf.write(local_weights, weights_entry)
-            file_count += 1
+            weights_entry, added_w = _write_weight_with_sidecars(
+                zf, local_weights, allowed_read_roots=allowed_read_roots
+            )
+            file_count += added_w
 
         if dataset_dir:
             ds_path = Path(str(dataset_dir).strip()).expanduser().resolve()
@@ -970,6 +997,15 @@ def build_remote_train_command(
             cmd.append("--resume")
     elif model == "fast_pose":
         cmd.extend(["--data", remote_data, "--output", remote_output_root])
+        if request.preset:
+            cmd.extend(["--preset", str(request.preset)])
+        has_extra_init_weights = any(
+            str(tok).strip() == "--init-weights"
+            or str(tok).strip().startswith("--init-weights=")
+            for tok in request.extra_args
+        )
+        if remote_weights and not has_extra_init_weights:
+            cmd.extend(["--init-weights", remote_weights])
         if request.epochs is not None:
             cmd.extend(["--epochs", str(int(request.epochs))])
         if request.batch is not None:
@@ -1308,6 +1344,8 @@ def run_cmd(cmd: list[str], *, check: bool = True) -> int:
 
 {SNIPPET_PACKAGE_OUTPUT_DIR}
 
+{SNIPPET_ATOMIC_COPY_TO_DRIVE}
+
 def _pip_install(spec: str) -> None:
     uv_bin = shutil.which("uv")
     if uv_bin:
@@ -1364,6 +1402,7 @@ def ensure_annolid_installed() -> None:
 def main() -> None:
     started = time.time()
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    os.environ.setdefault("ANNOLID_DISABLE_BOT_AUTOSTART", "1")
     JOB_ROOT.mkdir(parents=True, exist_ok=True)
     INPUT_DIR.mkdir(parents=True, exist_ok=True)
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -1414,8 +1453,8 @@ def main() -> None:
 
     if DRIVE_JOB_DIR is not None and DRIVE_JOB_DIR.parent.exists():
         DRIVE_JOB_DIR.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(OUTPUT_ARCHIVE, DRIVE_JOB_DIR / OUTPUT_ARCHIVE.name)
-        shutil.copy2(RESULT_MANIFEST, DRIVE_JOB_DIR / RESULT_MANIFEST.name)
+        atomic_copy_to_drive(OUTPUT_ARCHIVE, DRIVE_JOB_DIR / OUTPUT_ARCHIVE.name)
+        atomic_copy_to_drive(RESULT_MANIFEST, DRIVE_JOB_DIR / RESULT_MANIFEST.name)
         log(f"Synced outputs to Google Drive: {{DRIVE_JOB_DIR}}")
 
     log(f"Finished in {{elapsed_s}}s ({{len(artifacts)}} artifacts).")
@@ -1426,9 +1465,22 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as _exc:
+        _err_payload = {{
+            "job_id": JOB_ID,
+            "kind": JOB_KIND,
+            "model": MODEL_NAME,
+            "status": "failed",
+            "error": str(_exc),
+        }}
+        try:
+            JOB_ROOT.mkdir(parents=True, exist_ok=True)
+            RESULT_MANIFEST.write_text(json.dumps(_err_payload, indent=2), encoding="utf-8")
+            if DRIVE_JOB_DIR is not None and DRIVE_JOB_DIR.parent.exists():
+                atomic_copy_to_drive(RESULT_MANIFEST, DRIVE_JOB_DIR / RESULT_MANIFEST.name)
+        except Exception:
+            pass
         print(
-            "ANNOLID_COLAB_ERROR_JSON="
-            + json.dumps({{"job_id": JOB_ID, "status": "failed", "error": str(_exc)}}),
+            "ANNOLID_COLAB_ERROR_JSON=" + json.dumps(_err_payload),
             flush=True,
         )
         raise

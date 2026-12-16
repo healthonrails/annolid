@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import urllib.parse
 import webbrowser
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -20,6 +21,22 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_GOOGLE_CREDENTIALS_FILE = "~/.annolid/agent/google_oauth_credentials.json"
 DEFAULT_GOOGLE_TOKEN_FILE = "~/.annolid/agent/google_oauth_token.json"
+
+
+def sanitize_oauth_authorization_code(raw: str) -> str:
+    """Clean a pasted Google OAuth code (handles quotes, whitespace, or full redirect URLs)."""
+    text = str(raw or "").strip().strip("'\"")
+    if not text:
+        return ""
+    # If the user pasted the entire redirect URL instead of just the code, extract `code=...`.
+    if "://" in text or ("code=" in text and ("?" in text or "&" in text)):
+        parsed = urllib.parse.urlparse(text)
+        qs = urllib.parse.parse_qs(parsed.query or text.split("?", 1)[-1])
+        codes = qs.get("code")
+        if codes and codes[0].strip():
+            return codes[0].strip()
+    # Keep first non-empty whitespace-delimited token if user pasted trailing text/newlines.
+    return text.splitlines()[0].strip().strip("'\"")
 
 
 class ColabAuthRequiredError(RuntimeError):
@@ -100,6 +117,9 @@ class ColabAuthManager:
             if prefs_file is not None
             else Path.home() / ".annolid" / "colab" / "auth_prefs.json"
         )
+        self._last_api_auth_source: str = ""
+        self._last_api_quota_project: str = ""
+        self._cli_version_cache: dict[str, str] = {}
 
     def _read_auth_prefs(self) -> dict[str, Any]:
         try:
@@ -158,6 +178,8 @@ class ColabAuthManager:
         for fallback in (
             Path.home() / ".local" / "bin" / "colab",
             Path(sys.executable).resolve().parent / "colab",
+            Path("/opt/homebrew/bin/colab"),
+            Path("/usr/local/bin/colab"),
         ):
             if fallback.is_file() and os.access(fallback, os.X_OK):
                 return str(fallback)
@@ -170,6 +192,10 @@ class ColabAuthManager:
         for fallback in (
             Path("/opt/homebrew/bin/gcloud"),
             Path("/usr/local/bin/gcloud"),
+            Path.home() / "google-cloud-sdk" / "bin" / "gcloud",
+            Path("/opt/homebrew/share/google-cloud-sdk/bin/gcloud"),
+            Path("/usr/local/share/google-cloud-sdk/bin/gcloud"),
+            Path("/usr/lib/google-cloud-sdk/bin/gcloud"),
         ):
             if fallback.is_file() and os.access(fallback, os.X_OK):
                 return str(fallback)
@@ -213,24 +239,33 @@ class ColabAuthManager:
             log_callback(f"Installed google-colab-cli at {installed}")
         return installed
 
-    def inspect_colab_cli(self) -> dict[str, Any]:
+    def inspect_colab_cli(self, *, include_version: bool = True) -> dict[str, Any]:
         cli_path = self.find_colab_cli()
         system_name = platform.system().lower()
         native_os_supported = system_name in {"darwin", "linux"}
         version_text = ""
         if cli_path:
-            try:
-                proc = subprocess.run(
-                    [cli_path, "version"],
-                    capture_output=True,
-                    text=True,
-                    timeout=5,
-                    check=False,
-                )
-                lines = (proc.stdout or proc.stderr or "").strip().splitlines()
-                version_text = lines[0].strip() if lines else ""
-            except Exception:
-                version_text = ""
+            cached = self._cli_version_cache.get(cli_path)
+            if cached is not None:
+                version_text = cached
+            elif include_version:
+                try:
+                    proc = subprocess.run(
+                        [cli_path, "version"],
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                        check=False,
+                    )
+                    if proc.returncode == 0:
+                        lines = (proc.stdout or proc.stderr or "").strip().splitlines()
+                        version_text = lines[0].strip() if lines else ""
+                    else:
+                        version_text = ""
+                except Exception:
+                    version_text = ""
+                if version_text:
+                    self._cli_version_cache[cli_path] = version_text
         sessions_file = Path.home() / ".config" / "colab-cli" / "sessions.json"
         token_file = Path.home() / ".config" / "colab-cli" / "token.json"
         try:
@@ -248,8 +283,8 @@ class ColabAuthManager:
             "pip_install_command": "pip install google-colab-cli",
         }
 
-    def get_auth_status(self) -> dict[str, Any]:
-        cli_info = self.inspect_colab_cli()
+    def get_auth_status(self, *, include_cli_version: bool = True) -> dict[str, Any]:
+        cli_info = self.inspect_colab_cli(include_version=include_cli_version)
         oauth_colab = GoogleOAuthHelper.inspect_auth_status(
             credentials_file=self.credentials_file,
             token_file=self.token_file,
@@ -284,9 +319,9 @@ class ColabAuthManager:
         else:
             recommended_backend = "notebook"
             summary = (
-                "No direct Colab runtime auth configured yet. Install `google-colab-cli`, "
-                "sign in with Google OAuth / gcloud ADC, or generate a local .ipynb "
-                "notebook for Colab browser upload."
+                "No direct Colab runtime auth configured yet. Sign in with your personal "
+                "Gmail account (`annolid-run colab auth login --method personal`) — no "
+                "Google Cloud setup required — or generate a local .ipynb notebook."
             )
 
         return {
@@ -314,15 +349,17 @@ class ColabAuthManager:
         auth_code_callback: Optional[Callable[[str], Optional[str]]] = None,
     ) -> dict[str, Any]:
         selected = str(method or "auto").strip().lower()
+        requested_personal = selected == "personal"
         if selected == "personal":
+            # Always sign in with the user's personal Gmail account via official
+            # `google-colab-cli` OAuth2 (grants Colab + Drive access with ZERO
+            # Google Cloud setup). Never hijack personal sign-in to `gcloud` ADC.
             if (
                 platform.system().lower() in {"darwin", "linux"}
                 and not self.find_colab_cli()
             ):
                 self.install_colab_cli(log_callback=log_callback)
-            if self.find_gcloud_cli():
-                selected = "adc"
-            elif self.find_colab_cli():
+            if self.find_colab_cli():
                 selected = "colab-cli"
             elif Path(self.credentials_file).expanduser().is_file():
                 selected = "oauth2"
@@ -343,12 +380,14 @@ class ColabAuthManager:
             else:
                 raise ColabAuthRequiredError(
                     "No Colab authentication tool or OAuth client file found.\n"
-                    "Choose one of:\n"
-                    "  1. Install the official Google Colab CLI (personal Google account, no GCP project needed):\n"
-                    "     uv tool install google-colab-cli\n"
-                    "  2. Or configure a Google Cloud OAuth client JSON at:\n"
+                    "Recommended (personal Gmail account — no Google Cloud required):\n"
+                    "  1. Sign in with your personal Gmail account (installs official Colab CLI):\n"
+                    "     annolid-run colab auth login --method personal\n"
+                    "     (or manually: uv tool install google-colab-cli)\n"
+                    "Optional / advanced:\n"
+                    "  2. Configure a Desktop OAuth client JSON for local Drive/Colab API at:\n"
                     f"     {Path(self.credentials_file).expanduser()}\n"
-                    "  3. Or install `gcloud` CLI and run:\n"
+                    "  3. Or use Google Cloud ADC (`gcloud`):\n"
                     f"     {GoogleOAuthHelper.inspect_adc_status()['setup_command']}",
                     backend="auto",
                     auth_status=self.get_auth_status(),
@@ -361,15 +400,22 @@ class ColabAuthManager:
             if not cli_path:
                 raise ColabAuthRequiredError(
                     "Official `google-colab-cli` (`colab`) not found on PATH. "
-                    "Install with `uv tool install google-colab-cli` (or pass `--install-cli`).",
+                    "Sign in with your personal Gmail account using "
+                    "`annolid-run colab auth login --method personal` (or `uv tool install google-colab-cli`).",
                     backend="cli",
                     auth_status=self.get_auth_status(),
                 )
-            cli_mode = self.resolve_colab_cli_auth_mode()
+            # Personal Gmail login (`method="personal"`) always uses `--auth=oauth2`
+            # (Google's public InstalledAppFlow with Colab + Drive scopes, zero
+            # Google Cloud setup). Explicit `method="colab-cli"` honors the active
+            # resolved mode (which defaults to `oauth2` unless pinned/saved as `adc`).
+            cli_mode = (
+                "oauth2" if requested_personal else self.resolve_colab_cli_auth_mode()
+            )
             cmd = [cli_path, f"--auth={cli_mode}", "sessions"]
             if log_callback is not None:
                 log_callback(
-                    f"Launching Google Colab CLI browser sign-in (`colab --auth={cli_mode} sessions`)..."
+                    f"Launching personal Gmail Colab sign-in (`colab --auth={cli_mode} sessions`)..."
                 )
             proc = subprocess.Popen(
                 cmd,
@@ -425,18 +471,21 @@ class ColabAuthManager:
                         if auth_code_callback is not None and proc.stdin is not None:
                             code_submitted = True
                             pasted = auth_code_callback(auth_url)
-                            if not pasted or not str(pasted).strip():
+                            clean_code = sanitize_oauth_authorization_code(pasted or "")
+                            if not clean_code:
                                 self._terminate_subprocess(proc)
                                 raise ColabAuthRequiredError(
                                     "Google Colab sign-in was cancelled before entering the authorization code.",
                                     backend="cli",
                                     auth_status=self.get_auth_status(),
                                 )
-                            proc.stdin.write(str(pasted).strip() + "\n")
+                            proc.stdin.write(clean_code + "\n")
                             proc.stdin.flush()
                         elif log_callback is not None:
                             log_callback(
-                                "Enter the authorization code from your browser and press Enter:"
+                                "\nStep 1: Sign in with your personal Gmail account in the browser tab that opened.\n"
+                                "Step 2: Approve Colab & Drive access and click Copy on the code Google shows.\n"
+                                "Step 3: Paste the authorization code below and press Enter:"
                             )
                 if timed_out.is_set():
                     raise subprocess.TimeoutExpired(cmd, 300)
@@ -461,10 +510,45 @@ class ColabAuthManager:
                     auth_status=self.get_auth_status(),
                 )
             self._save_auth_prefs({"colab_cli_auth_mode": cli_mode})
+            drive_oauth_linked = False
+            if include_drive:
+                drive_status = GoogleOAuthHelper.inspect_auth_status(
+                    credentials_file=self.credentials_file,
+                    token_file=self.token_file,
+                    required_scopes=[GoogleOAuthHelper.DRIVE_SCOPE],
+                )
+                if (
+                    drive_status.get("has_credentials_file")
+                    and drive_status.get("oauth_dependencies_installed")
+                    and not drive_status.get("ready")
+                ):
+                    try:
+                        if log_callback is not None:
+                            log_callback(
+                                "Signing in your personal Google account for local Google Drive sync..."
+                            )
+                        GoogleOAuthHelper.login_interactive(
+                            credentials_file=self.credentials_file,
+                            token_file=self.token_file,
+                            scopes=[GoogleOAuthHelper.DRIVE_SCOPE],
+                            merge_existing_scopes=True,
+                            open_browser=open_browser,
+                        )
+                        drive_oauth_linked = True
+                    except Exception as drive_exc:
+                        if log_callback is not None:
+                            log_callback(
+                                f"[WARN] Colab sign-in succeeded, but local Google Drive OAuth "
+                                f"was skipped ({drive_exc}). You can still mount personal Drive "
+                                "on Colab VMs (`--mount-drive`) or run `annolid-run colab auth login --method drive`."
+                            )
+                elif drive_status.get("ready"):
+                    drive_oauth_linked = True
             return {
                 "ok": True,
                 "method": "colab-cli",
                 "cli_auth_mode": cli_mode,
+                "drive_oauth_linked": drive_oauth_linked,
                 "output": output_text,
                 "status": self.get_auth_status(),
             }
@@ -842,6 +926,8 @@ class ColabAuthManager:
                     )
                     token = str(getattr(creds, "token", "") or "").strip()
                     if token:
+                        self._last_api_auth_source = "oauth2"
+                        self._last_api_quota_project = ""
                         return token
                 except Exception as exc:
                     errors.append(f"OAuth2: {exc}")
@@ -850,11 +936,23 @@ class ColabAuthManager:
 
         if mode in {"auto", "adc"}:
             try:
-                creds, _project = GoogleOAuthHelper.get_adc_credentials(
+                creds, project = GoogleOAuthHelper.get_adc_credentials(
                     scopes=GoogleOAuthHelper.ADC_COLAB_SCOPES
                 )
                 token = str(getattr(creds, "token", "") or "").strip()
                 if token:
+                    self._last_api_auth_source = "adc"
+                    adc_qp = str(
+                        getattr(creds, "quota_project_id", "") or project or ""
+                    ).strip()
+                    if not adc_qp:
+                        adc_qp = str(
+                            GoogleOAuthHelper.inspect_adc_status().get(
+                                "quota_project_id"
+                            )
+                            or ""
+                        ).strip()
+                    self._last_api_quota_project = adc_qp
                     return token
             except Exception as exc:
                 errors.append(f"ADC: {exc}")
@@ -863,6 +961,8 @@ class ColabAuthManager:
 
         env_token = str(os.environ.get("ANNOLID_COLAB_ACCESS_TOKEN") or "").strip()
         if env_token:
+            self._last_api_auth_source = "env"
+            self._last_api_quota_project = ""
             return env_token
 
         detail = " | ".join(errors) if errors else "No valid Colab credentials found."
@@ -872,6 +972,21 @@ class ColabAuthManager:
             backend="api",
             auth_status=self.get_auth_status(),
         )
+
+    def get_colab_api_quota_project(self) -> str:
+        """Resolve quota project header (`X-Goog-User-Project`) for Colab REST API calls."""
+        for env_key in ("ANNOLID_COLAB_QUOTA_PROJECT", "GOOGLE_CLOUD_QUOTA_PROJECT"):
+            val = str(os.environ.get(env_key) or "").strip()
+            if val:
+                return val
+        if self._last_api_auth_source == "adc":
+            if self._last_api_quota_project:
+                return self._last_api_quota_project
+            for env_key in ("GOOGLE_CLOUD_PROJECT", "GCLOUD_PROJECT"):
+                val = str(os.environ.get(env_key) or "").strip()
+                if val:
+                    return val
+        return ""
 
     def create_drive_tool(
         self,

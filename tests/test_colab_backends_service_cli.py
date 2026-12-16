@@ -984,3 +984,402 @@ def test_colab_cli_backend_session_parsing_timeout_flag_and_remote_error_marker(
     assert summary == (
         "PERMISSION_DENIED: The colaboratory.googleapis.com API requires a quota project."
     )
+
+
+def test_colab_api_quota_project_header_401_refresh_and_403_hint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    auth = ColabAuthManager(
+        credentials_file=str(tmp_path / "c.json"),
+        token_file=str(tmp_path / "t.json"),
+    )
+    tokens = iter(["expired-tok", "fresh-tok"])
+    monkeypatch.setattr(auth, "get_colab_api_access_token", lambda **_k: next(tokens))
+    monkeypatch.setattr(auth, "get_colab_api_quota_project", lambda: "my-gcp-proj")
+
+    api = ColabApiBackend(auth)
+    api._RETRY_BASE_SECONDS = 0.0
+
+    seen_headers: list[dict[str, str]] = []
+
+    class _FakeResp:
+        def __init__(self, payload: bytes):
+            self._buf = io.BytesIO(payload)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def read(self, n: int = -1) -> bytes:
+            return self._buf.read(n)
+
+    def _refresh_on_401(req, timeout=None):
+        _ = timeout
+        hdrs = {k.lower(): v for k, v in req.header_items()}
+        seen_headers.append(hdrs)
+        if len(seen_headers) == 1:
+            raise urllib.error.HTTPError(
+                req.full_url, 401, "Unauthorized", {}, io.BytesIO(b"expired")
+            )
+        return _FakeResp(b'{"runtimeSpecs": []}')
+
+    monkeypatch.setattr(
+        "annolid.colab.backends.urllib.request.urlopen", _refresh_on_401
+    )
+    assert api.list_runtime_specs() == []
+    assert len(seen_headers) == 2
+    assert seen_headers[0]["authorization"] == "Bearer expired-tok"
+    assert seen_headers[1]["authorization"] == "Bearer fresh-tok"
+    assert seen_headers[0]["x-goog-user-project"] == "my-gcp-proj"
+
+    # HTTP 403 quota-project error surfaces actionable set-quota-project fix
+    monkeypatch.setattr(auth, "get_colab_api_access_token", lambda **_k: "adc-tok")
+
+    def _quota_403(req, timeout=None):
+        _ = timeout
+        body = json.dumps(
+            {
+                "error": {
+                    "code": 403,
+                    "status": "PERMISSION_DENIED",
+                    "message": "The colaboratory.googleapis.com API requires a quota project.",
+                }
+            }
+        ).encode("utf-8")
+        raise urllib.error.HTTPError(
+            req.full_url, 403, "Forbidden", {}, io.BytesIO(body)
+        )
+
+    monkeypatch.setattr("annolid.colab.backends.urllib.request.urlopen", _quota_403)
+    with pytest.raises(ColabAuthRequiredError, match="set-quota-project"):
+        api.list_runtime_specs()
+
+
+def test_colab_drive_pull_deduplication_missing_folder_failed_status_and_cli_drive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    auth = ColabAuthManager(
+        credentials_file=str(tmp_path / "c.json"),
+        token_file=str(tmp_path / "t.json"),
+    )
+    ensure_called = {"count": 0}
+    downloaded_ids: list[str] = []
+
+    class _FakeDriveTool:
+        def find_folder_path_sync(self, folder_path: str) -> str:
+            if folder_path == "Annolid/colab/missing":
+                return ""
+            if folder_path == "Annolid/colab/failed_job":
+                return "fld-failed"
+            return "fld-dedup"
+
+        def ensure_folder_path_sync(self, folder_path: str) -> str:
+            ensure_called["count"] += 1
+            return "created-should-not-happen"
+
+        def list_folder_files_sync(self, folder_id: str, max_results: int = 100):
+            _ = max_results
+            if folder_id == "fld-failed":
+                return [
+                    {
+                        "id": "err-json",
+                        "name": "job_result.json",
+                        "modifiedTime": "2026-01-02T00:00:00Z",
+                    }
+                ]
+            return [
+                {
+                    "id": "subdir-1",
+                    "name": "output_bundle.zip",
+                    "mimeType": "application/vnd.google-apps.folder",
+                    "modifiedTime": "2026-01-05T00:00:00Z",
+                },
+                {
+                    "id": "old-zip",
+                    "name": "output_bundle.zip",
+                    "modifiedTime": "2026-01-01T00:00:00Z",
+                },
+                {
+                    "id": "new-zip",
+                    "name": "output_bundle.zip",
+                    "modifiedTime": "2026-01-03T00:00:00Z",
+                },
+            ]
+
+        def download_remote_file_sync(self, file_id: str, local_path: Path):
+            downloaded_ids.append(file_id)
+            local_path = Path(local_path)
+            local_path.parent.mkdir(parents=True, exist_ok=True)
+            if file_id == "err-json":
+                local_path.write_text(
+                    json.dumps({"status": "failed", "error": "CUDA OOM"}),
+                    encoding="utf-8",
+                )
+            else:
+                _make_fake_output_zip(local_path, {"weights/best.pt": b"newest"})
+            return {"file_id": file_id, "local_path": str(local_path)}
+
+    monkeypatch.setattr(auth, "create_drive_tool", lambda **_k: _FakeDriveTool())
+    svc = ColabWorkflowService(auth_manager=auth, home_dir=tmp_path / "colab_home")
+
+    # Missing Drive folder raises FileNotFoundError and NEVER creates a folder
+    with pytest.raises(FileNotFoundError, match="Google Drive folder not found"):
+        svc.pull_results("Annolid/colab/missing", output_dir=tmp_path / "out_missing")
+    assert ensure_called["count"] == 0
+
+    # Duplicate Drive filenames select the newest non-folder file
+    rec_ok = svc.pull_results("Annolid/colab/dedup_job", output_dir=tmp_path / "out_ok")
+    assert rec_ok.status == "completed"
+    assert downloaded_ids == ["new-zip"]
+    assert (tmp_path / "out_ok" / "weights" / "best.pt").read_bytes() == b"newest"
+
+    # Remote failed job_result.json sets record.status = "failed" and preserves error
+    rec_fail = svc.pull_results(
+        "Annolid/colab/failed_job", output_dir=tmp_path / "out_fail"
+    )
+    assert rec_fail.status == "failed"
+    assert "CUDA OOM" in rec_fail.error
+
+    # Drive folder listing service + CLI + AnnolidRunTool non-mutating check
+    listed = svc.list_drive_folder("Annolid/colab")
+    assert listed["found"] is True
+    assert len(listed["files"]) == 3
+    assert AnnolidRunTool._is_mutating(["colab", "drive", "status"]) is False
+    assert AnnolidRunTool._is_mutating(["colab", "drive", "ls"]) is False
+
+    rc_drive = annolid_run_main(
+        [
+            "colab",
+            "--colab-home",
+            str(tmp_path / "colab_home"),
+            "--credentials",
+            str(tmp_path / "missing_c.json"),
+            "--token",
+            str(tmp_path / "missing_t.json"),
+            "drive",
+            "status",
+            "--offline",
+            "--json",
+        ]
+    )
+    assert rc_drive == 1
+    drive_st = json.loads(capsys.readouterr().out)
+    assert drive_st["drive_ready"] is False
+
+
+def test_colab_cli_mount_drive_and_service_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from annolid.colab.cli import build_parser
+
+    # Default `auth login --method` is personal Gmail
+    parsed = build_parser().parse_args(["auth", "login"])
+    assert parsed.method == "personal"
+
+    # `mount-drive` is marked mutating for agent safety
+    assert AnnolidRunTool._is_mutating(["colab", "mount-drive", "s1"]) is True
+
+    data_yaml = _make_tiny_dataset(tmp_path / "ds")
+    auth = ColabAuthManager(
+        credentials_file=str(tmp_path / "c.json"),
+        token_file=str(tmp_path / "t.json"),
+    )
+    monkeypatch.setattr(auth, "find_colab_cli", lambda: "/usr/local/bin/colab")
+
+    cli_backend = ColabCliBackend(auth)
+    recorded_cmds: list[list[str]] = []
+    captured_runner_scripts: list[str] = []
+
+    def _fake_run(cmd, capture_output=True, text=True, timeout=300, check=False):
+        _ = (capture_output, text, timeout, check)
+        recorded_cmds.append(list(cmd))
+        if "download" in cmd:
+            _make_fake_output_zip(Path(cmd[-1]), {"run/weights/best.pt": b"pt"})
+        return SimpleNamespace(
+            returncode=0, stdout="Mounted at /content/drive\n", stderr=""
+        )
+
+    class _FakePopen:
+        def __init__(self, cmd, **_kwargs):
+            recorded_cmds.append(list(cmd))
+            if "-f" in cmd:
+                script_p = Path(cmd[cmd.index("-f") + 1])
+                captured_runner_scripts.append(script_p.read_text(encoding="utf-8"))
+            self.stdout = iter(
+                [
+                    'ANNOLID_COLAB_RESULT_JSON={"status": "completed", "artifact_count": 1}\n'
+                ]
+            )
+            self._rc = 0
+
+        def wait(self):
+            return self._rc
+
+        def poll(self):
+            return self._rc
+
+        def terminate(self):
+            pass
+
+    monkeypatch.setattr("annolid.colab.backends.subprocess.run", _fake_run)
+    monkeypatch.setattr("annolid.colab.backends.subprocess.Popen", _FakePopen)
+
+    svc = ColabWorkflowService(
+        auth_manager=auth,
+        home_dir=tmp_path / "colab_home",
+        cli_backend=cli_backend,
+    )
+    rec = svc.run_train(
+        ColabTrainRequest(
+            model="yolo",
+            dataset_path=str(data_yaml),
+            backend="cli",
+            mount_drive=True,
+            drive_folder="Annolid/colab",
+            output_dir=str(tmp_path / "out"),
+        )
+    )
+    assert rec.status == "completed"
+    assert any("drivemount" in cmd and "/content/drive" in cmd for cmd in recorded_cmds)
+    assert captured_runner_scripts
+    assert "/content/drive/MyDrive/Annolid/colab/" in captured_runner_scripts[0]
+
+
+def test_colab_cli_transient_proxy_retry_and_stop_log_callback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from annolid.colab.monitor import (
+        ColabLogMonitorParser,
+        load_metrics_from_results_csv,
+    )
+
+    auth = ColabAuthManager(
+        credentials_file=str(tmp_path / "c.json"),
+        token_file=str(tmp_path / "t.json"),
+    )
+    monkeypatch.setattr(auth, "find_colab_cli", lambda: "/usr/local/bin/colab")
+    backend = ColabCliBackend(auth)
+    monkeypatch.setattr(backend, "_PROXY_RETRY_BASE_SECONDS", 0.0)
+    monkeypatch.setattr("annolid.colab.backends.time.sleep", lambda _s: None)
+
+    # 1. upload_file retries transient HTTPS proxy TLS warmup error and succeeds
+    upload_attempts = {"n": 0}
+    logs: list[str] = []
+
+    def _flaky_upload(cmd, **_kw):
+        upload_attempts["n"] += 1
+        if upload_attempts["n"] == 1:
+            return SimpleNamespace(
+                returncode=1,
+                stdout="",
+                stderr="SSLError(1, '[SSL: WRONG_VERSION_NUMBER] wrong version number')",
+            )
+        return SimpleNamespace(returncode=0, stdout="Uploaded\n", stderr="")
+
+    monkeypatch.setattr("annolid.colab.backends.subprocess.run", _flaky_upload)
+    dummy_file = tmp_path / "weights.pt"
+    dummy_file.write_bytes(b"pt")
+    backend.upload_file(
+        session_name="s1",
+        local_path=dummy_file,
+        remote_path="/content/weights.pt",
+        log_callback=logs.append,
+    )
+    assert upload_attempts["n"] == 2
+    assert any("proxy warming up" in line.lower() for line in logs)
+
+    # 2. exec_script retries transient proxy SSL error, but NEVER retries remote Python errors
+    exec_attempts = {"n": 0}
+
+    class _FlakyExecPopen:
+        def __init__(self, _cmd, **_kwargs):
+            exec_attempts["n"] += 1
+            if exec_attempts["n"] == 1:
+                self.stdout = iter(
+                    ["SSLError: [SSL: WRONG_VERSION_NUMBER] wrong version number\n"]
+                )
+                self._rc = 1
+            else:
+                self.stdout = iter(["REMOTE_OK\n"])
+                self._rc = 0
+
+        def wait(self):
+            return self._rc
+
+        def poll(self):
+            return self._rc
+
+        def terminate(self):
+            pass
+
+    monkeypatch.setattr("annolid.colab.backends.subprocess.Popen", _FlakyExecPopen)
+    out = backend.exec_script(
+        session_name="s1",
+        script_path=tmp_path / "job.py",
+        log_callback=logs.append,
+    )
+    assert exec_attempts["n"] == 2
+    assert "REMOTE_OK" in out
+
+    # 3. stop_runtime accepts optional log_callback
+    stop_logs: list[str] = []
+    monkeypatch.setattr(
+        "annolid.colab.backends.subprocess.run",
+        lambda _cmd, **_kw: SimpleNamespace(
+            returncode=0, stdout="Stopped\n", stderr=""
+        ),
+    )
+    backend.stop_runtime("s1", log_callback=stop_logs.append)
+    assert any("stopping colab cli session" in line.lower() for line in stop_logs)
+
+    # 4. Monitor CSV loader & log parser support segmentation Dice metrics and spaced epochs
+    res_csv = tmp_path / "results.csv"
+    res_csv.write_text(
+        "epoch,train_loss,val_fg_dice,lr\n"
+        "2,0.8645,0.5300,0.001494\n"
+        "48,0.5374,0.6853,0.0\n",
+        encoding="utf-8",
+    )
+    pts = load_metrics_from_results_csv(res_csv)
+    assert len(pts) == 2
+    assert pts[-1].step == 48
+    assert pts[-1].total_steps == 48
+    assert pts[-1].train_loss == pytest.approx(0.5374)
+    assert pts[-1].mask_map50 == pytest.approx(0.6853)
+
+    parser = ColabLogMonitorParser()
+    parser.reset(kind="train", model="cutie_bodypart_seg")
+    assert parser.feed_line("Epoch 16/48 | train_loss=0.6910 | val_fg_dice=0.6561")
+    assert parser.state.latest_metrics is not None
+    assert parser.state.latest_metrics.mask_map50 == pytest.approx(0.6561)
+
+
+def test_colab_extracted_backends_reexports_and_sorted_all() -> None:
+    import annolid.colab as colab_pkg
+    from annolid.colab import (
+        api_backend,
+        backends,
+        cli_backend,
+        notebook_backend,
+    )
+
+    for mod in (backends, cli_backend, api_backend, notebook_backend):
+        assert list(mod.__all__) == sorted(mod.__all__)
+        for name in mod.__all__:
+            assert hasattr(mod, name)
+
+    assert backends.ColabCliBackend is cli_backend.ColabCliBackend
+    assert backends._emit_log is cli_backend._emit_log
+    assert backends.ColabApiBackend is api_backend.ColabApiBackend
+    assert backends.COLAB_API_BASE is api_backend.COLAB_API_BASE
+    assert (
+        backends.ColabDriveNotebookBackend is notebook_backend.ColabDriveNotebookBackend
+    )
+    assert colab_pkg.ColabCliBackend is cli_backend.ColabCliBackend
+    assert colab_pkg.ColabApiBackend is api_backend.ColabApiBackend
+    assert (
+        colab_pkg.ColabDriveNotebookBackend
+        is notebook_backend.ColabDriveNotebookBackend
+    )

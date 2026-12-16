@@ -85,6 +85,7 @@ class AnnolidRunTool(FunctionTool):
             "login",
             "logout",
             "migrate",
+            "mount-drive",
             "narrate",
             "new",
             "notebook",

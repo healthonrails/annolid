@@ -110,8 +110,13 @@ class ColabWorkflowService:
     # Auth & runtime discovery
     # ------------------------------------------------------------------ #
 
-    def auth_status(self) -> dict[str, Any]:
-        return self.auth.get_auth_status()
+    def auth_status(self, *, include_cli_version: bool = True) -> dict[str, Any]:
+        if include_cli_version:
+            return self.auth.get_auth_status()
+        try:
+            return self.auth.get_auth_status(include_cli_version=False)
+        except TypeError:
+            return self.auth.get_auth_status()
 
     def run_diagnostics(self, *, live: bool = False) -> dict[str, Any]:
         """Run offline (and optional live read-only) Colab/Drive preflight diagnostics."""
@@ -179,86 +184,108 @@ class ColabWorkflowService:
 
         # 4. OAuth client secrets schema check
         creds_path = Path(status["credentials_file"])
-        if creds_path.is_file():
-            try:
-                raw = json.loads(creds_path.read_text(encoding="utf-8"))
-                client_block = (
-                    raw.get("installed") or raw.get("web")
-                    if isinstance(raw, dict)
-                    else None
-                )
-                if isinstance(client_block, dict) and client_block.get("client_id"):
-                    _add(
-                        "oauth_client_json",
-                        True,
-                        f"valid OAuth client JSON at {creds_path}",
-                    )
-                elif isinstance(raw, dict) and raw.get("type") == "service_account":
-                    _add(
-                        "oauth_client_json",
-                        False,
-                        f"{creds_path} is a service_account key; Desktop OAuth client JSON (`installed`) is required.",
-                        severity="error",
-                    )
-                else:
-                    _add(
-                        "oauth_client_json",
-                        False,
-                        f"{creds_path} is missing expected `installed`/`web` OAuth client keys.",
-                        severity="error",
-                    )
-            except Exception as exc:
-                _add(
-                    "oauth_client_json",
-                    False,
-                    f"failed to parse {creds_path}: {exc}",
-                    severity="error",
-                )
-        else:
+        try:
+            creds_exists = creds_path.is_file()
+        except OSError as exc:
+            creds_exists = False
             _add(
                 "oauth_client_json",
                 False,
-                f"not found at {creds_path} (optional if using google-colab-cli or gcloud ADC)",
-                severity="warn",
-            )
-
-        # 5. Token file permissions & scope readiness
-        token_path = Path(status["token_file"])
-        if token_path.is_file():
-            if os.name != "nt":
-                mode = stat.S_IMODE(token_path.stat().st_mode)
-                perms_ok = (mode & 0o077) == 0
-                _add(
-                    "oauth_token_permissions",
-                    perms_ok,
-                    f"mode {oct(mode)}"
-                    if perms_ok
-                    else f"mode {oct(mode)} is too permissive; expected 0o600",
-                    severity="warn",
-                )
-            _add(
-                "oauth_colab_scopes",
-                bool(status["oauth_colab"]["ready"]),
-                "ready"
-                if status["oauth_colab"]["ready"]
-                else str(status["oauth_colab"]["reason"]),
-                severity="warn",
-            )
-            _add(
-                "oauth_drive_scopes",
-                bool(status["oauth_drive"]["ready"]),
-                "ready"
-                if status["oauth_drive"]["ready"]
-                else str(status["oauth_drive"]["reason"]),
+                f"unable to access {creds_path}: {exc}",
                 severity="warn",
             )
         else:
+            if creds_exists:
+                try:
+                    raw = json.loads(creds_path.read_text(encoding="utf-8"))
+                    client_block = (
+                        raw.get("installed") or raw.get("web")
+                        if isinstance(raw, dict)
+                        else None
+                    )
+                    if isinstance(client_block, dict) and client_block.get("client_id"):
+                        _add(
+                            "oauth_client_json",
+                            True,
+                            f"valid OAuth client JSON at {creds_path}",
+                        )
+                    elif isinstance(raw, dict) and raw.get("type") == "service_account":
+                        _add(
+                            "oauth_client_json",
+                            False,
+                            f"{creds_path} is a service_account key; Desktop OAuth client JSON (`installed`) is required.",
+                            severity="error",
+                        )
+                    else:
+                        _add(
+                            "oauth_client_json",
+                            False,
+                            f"{creds_path} is missing expected `installed`/`web` OAuth client keys.",
+                            severity="error",
+                        )
+                except Exception as exc:
+                    _add(
+                        "oauth_client_json",
+                        False,
+                        f"failed to parse {creds_path}: {exc}",
+                        severity="error",
+                    )
+            else:
+                _add(
+                    "oauth_client_json",
+                    False,
+                    f"not found at {creds_path} (optional if using google-colab-cli or gcloud ADC)",
+                    severity="warn",
+                )
+
+        # 5. Token file permissions & scope readiness
+        token_path = Path(status["token_file"])
+        try:
+            token_exists = token_path.is_file()
+        except OSError as exc:
+            token_exists = False
             _add(
                 "oauth_token_file",
                 False,
-                f"no cached token at {token_path} (run `annolid-run colab auth login`)",
+                f"unable to access {token_path}: {exc}",
                 severity="warn",
             )
+        else:
+            if token_exists:
+                if os.name != "nt":
+                    mode = stat.S_IMODE(token_path.stat().st_mode)
+                    perms_ok = (mode & 0o077) == 0
+                    _add(
+                        "oauth_token_permissions",
+                        perms_ok,
+                        f"mode {oct(mode)}"
+                        if perms_ok
+                        else f"mode {oct(mode)} is too permissive; expected 0o600",
+                        severity="warn",
+                    )
+                _add(
+                    "oauth_colab_scopes",
+                    bool(status["oauth_colab"]["ready"]),
+                    "ready"
+                    if status["oauth_colab"]["ready"]
+                    else str(status["oauth_colab"]["reason"]),
+                    severity="warn",
+                )
+                _add(
+                    "oauth_drive_scopes",
+                    bool(status["oauth_drive"]["ready"]),
+                    "ready"
+                    if status["oauth_drive"]["ready"]
+                    else str(status["oauth_drive"]["reason"]),
+                    severity="warn",
+                )
+            else:
+                _add(
+                    "oauth_token_file",
+                    False,
+                    f"no cached token at {token_path} (run `annolid-run colab auth login --method oauth2` or `--method drive`)",
+                    severity="warn",
+                )
 
         # 6. ADC status
         adc = status["adc"]
@@ -479,6 +506,40 @@ class ColabWorkflowService:
     def list_templates(self) -> list[dict[str, Any]]:
         return list_notebook_templates()
 
+    def mount_drive(
+        self,
+        session_name: str,
+        *,
+        mount_path: str = "/content/drive",
+        log_callback: LogCallback = None,
+    ) -> str:
+        """Mount the user's personal Google Drive inside an active Colab CLI session."""
+        target = str(session_name or "").strip()
+        if not target:
+            raise ValueError("A Colab session name is required to mount Google Drive.")
+        return self.cli_backend.mount_drive(
+            session_name=target,
+            mount_path=mount_path,
+            log_callback=log_callback,
+        )
+
+    def probe_drive_account(self) -> dict[str, Any]:
+        return self.notebook_backend.probe_drive_account()
+
+    def list_drive_folder(
+        self,
+        drive_folder: str = "Annolid/colab",
+        *,
+        drive_folder_id: str = "",
+        max_results: int = 100,
+    ) -> dict[str, Any]:
+        """List files and job folders inside a Google Drive path or folder ID."""
+        return self.notebook_backend.list_drive_folder_files(
+            drive_folder_id=drive_folder_id,
+            drive_folder_path=drive_folder,
+            max_results=max_results,
+        )
+
     # ------------------------------------------------------------------ #
     # Train / Predict / Notebook / Pull
     # ------------------------------------------------------------------ #
@@ -682,6 +743,11 @@ class ColabWorkflowService:
         # Stage input zip directly inside /content (always exists on fresh Colab VMs)
         # so `colab upload` never fails due to a non-existent remote subdirectory.
         remote_input_archive = f"/content/{job_id}_{bundle.archive_path.name}"
+        remote_drive_job_dir = (
+            f"/content/drive/MyDrive/{drive_job_rel}"
+            if (backend == "cli" and getattr(request, "mount_drive", False))
+            else None
+        )
         runner_script = build_remote_runner_script(
             job_id=job_id,
             kind=kind,
@@ -690,6 +756,7 @@ class ColabWorkflowService:
             remote_job_root=remote_job_root,
             input_archive_remote_path=remote_input_archive,
             remote_command=remote_cmd,
+            drive_job_dir=remote_drive_job_dir,
         )
         runner_path = staging_dir / f"run_{job_id}.py"
         runner_path.write_text(runner_script, encoding="utf-8")
@@ -845,6 +912,15 @@ class ColabWorkflowService:
                         exc_info=True,
                     )
             self.job_store.save(record)
+
+            if getattr(request, "mount_drive", False):
+                _emit_progress(
+                    progress_callback, 22, "Mounting personal Google Drive on Colab..."
+                )
+                self.cli_backend.mount_drive(
+                    session_name=session_name,
+                    log_callback=log_callback,
+                )
 
             _emit_progress(progress_callback, 30, "Uploading packaged inputs...")
             self.cli_backend.upload_file(
@@ -1046,6 +1122,17 @@ class ColabWorkflowService:
         record.downloaded_files = extracted_files
         if pulled.get("result_summary"):
             record.result_summary = dict(pulled["result_summary"])
-        record.status = "completed" if extracted_files else "notebook_ready"
+        remote_status = str(record.result_summary.get("status") or "").strip().lower()
+        has_artifacts = any(Path(p).name != "job_result.json" for p in extracted_files)
+        if remote_status == "failed":
+            record.status = "failed"
+            record.error = str(
+                record.result_summary.get("error") or "Remote Colab job failed."
+            )
+        elif remote_status == "completed" or has_artifacts:
+            record.status = "completed"
+            record.error = ""
+        else:
+            record.status = "notebook_ready"
         self.job_store.save(record)
         return record

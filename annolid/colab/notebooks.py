@@ -9,6 +9,7 @@ from typing import Any, Optional, Sequence
 from .models import ColabPredictRequest, ColabTrainRequest, normalize_accelerator
 from .packaging import build_pip_install_spec, format_command_shell
 from .runner_snippets import (
+    SNIPPET_ATOMIC_COPY_TO_DRIVE,
     SNIPPET_ENSURE_YOLO_LABELME_QT,
     SNIPPET_FILTER_SUPPORTED_CLI_FLAGS,
     SNIPPET_NORMALIZE_YOLO_YAML,
@@ -299,10 +300,15 @@ def generate_job_notebook(
     )
     cells.append(
         _code_cell(
-            "import os, re, shutil, subprocess, sys, time\n\n"
+            "import json, os, re, shutil, subprocess, sys, time\n"
+            "from pathlib import Path\n\n"
             "os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')\n"
+            "os.environ.setdefault('ANNOLID_DISABLE_BOT_AUTOSTART', '1')\n"
+            f"JOB_ID = {job_id!r}\n"
+            f"JOB_KIND = {kind!r}\n"
             f"MODEL_NAME = {model!r}\n"
             f"REMOTE_CMD = {cmd_json}\n\n"
+            f"{SNIPPET_ATOMIC_COPY_TO_DRIVE}\n"
             f"{SNIPPET_ENSURE_YOLO_LABELME_QT}\n"
             f"{SNIPPET_FILTER_SUPPORTED_CLI_FLAGS}\n"
             "def _install_pkg(spec: str) -> None:\n"
@@ -321,7 +327,21 @@ def generate_job_notebook(
             "rc = proc.wait()\n"
             "elapsed_s = round(time.time() - started, 2)\n"
             "if rc != 0:\n"
-            "    raise RuntimeError(f'Annolid command failed with exit code {rc}')\n"
+            "    err_msg = f'Annolid command failed with exit code {rc}'\n"
+            "    err_payload = {\n"
+            "        'job_id': JOB_ID,\n"
+            "        'kind': JOB_KIND,\n"
+            "        'model': MODEL_NAME,\n"
+            "        'status': 'failed',\n"
+            "        'exit_code': int(rc),\n"
+            "        'elapsed_seconds': elapsed_s,\n"
+            "        'error': err_msg,\n"
+            "    }\n"
+            "    err_manifest = JOB_ROOT / 'job_result.json'\n"
+            "    err_manifest.write_text(json.dumps(err_payload, indent=2), encoding='utf-8')\n"
+            "    if DRIVE_JOB_DIR is not None:\n"
+            "        atomic_copy_to_drive(err_manifest, DRIVE_JOB_DIR / err_manifest.name)\n"
+            "    raise RuntimeError(err_msg)\n"
             "print(f'Completed in {elapsed_s}s.')\n"
         )
     )
@@ -331,6 +351,7 @@ def generate_job_notebook(
         _code_cell(
             "import json, shutil, zipfile\n"
             "from pathlib import Path\n\n"
+            f"{SNIPPET_ATOMIC_COPY_TO_DRIVE}\n"
             f"{SNIPPET_PACKAGE_OUTPUT_DIR}\n"
             "OUTPUT_ARCHIVE = JOB_ROOT / 'output_bundle.zip'\n"
             "RESULT_MANIFEST = JOB_ROOT / 'job_result.json'\n"
@@ -347,8 +368,8 @@ def generate_job_notebook(
             "RESULT_MANIFEST.write_text(json.dumps(result, indent=2), encoding='utf-8')\n"
             "if DRIVE_JOB_DIR is not None:\n"
             "    DRIVE_JOB_DIR.mkdir(parents=True, exist_ok=True)\n"
-            "    shutil.copy2(OUTPUT_ARCHIVE, DRIVE_JOB_DIR / OUTPUT_ARCHIVE.name)\n"
-            "    shutil.copy2(RESULT_MANIFEST, DRIVE_JOB_DIR / RESULT_MANIFEST.name)\n"
+            "    atomic_copy_to_drive(OUTPUT_ARCHIVE, DRIVE_JOB_DIR / OUTPUT_ARCHIVE.name)\n"
+            "    atomic_copy_to_drive(RESULT_MANIFEST, DRIVE_JOB_DIR / RESULT_MANIFEST.name)\n"
             "    print('Saved outputs to Google Drive:', DRIVE_JOB_DIR)\n"
             "print(f'Packaged {len(artifacts)} artifact(s) into {OUTPUT_ARCHIVE}')\n"
         )

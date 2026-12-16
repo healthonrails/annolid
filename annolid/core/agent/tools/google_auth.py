@@ -273,8 +273,24 @@ class GoogleOAuthHelper:
     ) -> dict[str, Any]:
         credentials_path = cls._optional_path(credentials_file)
         token_path = cls._optional_path(token_file)
-        has_credentials = credentials_path is not None and credentials_path.is_file()
-        has_token = token_path is not None and token_path.is_file()
+        try:
+            has_credentials = (
+                credentials_path is not None and credentials_path.is_file()
+            )
+        except OSError as exc:
+            has_credentials = False
+            credentials_error = (
+                f"Unable to access Google OAuth credentials file ({exc})."
+            )
+        else:
+            credentials_error = ""
+        try:
+            has_token = token_path is not None and token_path.is_file()
+        except OSError as exc:
+            has_token = False
+            token_access_error = f"Unable to access Google OAuth token file ({exc})."
+        else:
+            token_access_error = ""
         oauth_deps = cls.is_oauth_available()
 
         granted_scopes: list[str] = []
@@ -323,8 +339,12 @@ class GoogleOAuthHelper:
                 "Google OAuth dependencies are not installed "
                 '(install `pip install "annolid[annolid_bot]"`).'
             )
+        elif token_access_error:
+            reason = token_access_error
         elif token_parse_error:
             reason = token_parse_error
+        elif not has_token and credentials_error:
+            reason = credentials_error
         elif not has_token and not has_credentials:
             reason = (
                 "Google OAuth client credentials and cached token are both missing."
@@ -489,6 +509,15 @@ class GoogleOAuthHelper:
         token_path.unlink()
         return True
 
+    @staticmethod
+    def _reauth_cli_hint(service_label: str) -> str:
+        label = str(service_label or "").lower()
+        if "drive" in label:
+            return "`annolid-run colab auth login --method drive`"
+        if "colab" in label:
+            return "`annolid-run colab auth login --method oauth2`"
+        return "`annolid-run colab auth login --method oauth2`"
+
     @classmethod
     def get_credentials(
         cls,
@@ -550,7 +579,7 @@ class GoogleOAuthHelper:
                         f"Missing scopes: {', '.join(missing_scopes)}. "
                         "Enable `tools.googleAuth.allowInteractiveAuth=true` and "
                         "run the action from an interactive session (or use "
-                        "`annolid-run colab auth login`) to re-authorize."
+                        f"{cls._reauth_cli_hint(service_label)}) to re-authorize."
                     )
 
         if not creds or not creds.valid:
@@ -603,16 +632,19 @@ class GoogleOAuthHelper:
                         else:
                             raise RuntimeError(
                                 "Google authorization is no longer valid. "
-                                "Sign in again via `annolid-run colab auth login` "
+                                f"Sign in again via {cls._reauth_cli_hint(service_label)} "
                                 "(or Google Colab Studio), or set "
                                 "`tools.googleAuth.allowInteractiveAuth=true` and "
                                 "run a Google action from an interactive Annolid "
                                 "session."
                             ) from exc
                     else:
+                        detail = str(exc or "").strip()
+                        suffix = f" ({detail})" if detail else ""
                         raise RuntimeError(
-                            "Google token refresh failed. Please login again and save "
-                            "a fresh token."
+                            f"Google token refresh failed{suffix}. "
+                            f"Please login again via {cls._reauth_cli_hint(service_label)} "
+                            "and save a fresh token."
                         ) from exc
             else:
                 if not allow_interactive_auth:

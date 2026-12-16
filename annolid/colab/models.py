@@ -182,6 +182,7 @@ class ColabTrainRequest:
     output_dir: Optional[str] = None
     drive_folder: str = "Annolid/colab"
     upload_to_drive: bool = True
+    mount_drive: bool = False
     open_browser: bool = False
     annolid_install_spec: str = "annolid"
     job_name: Optional[str] = None
@@ -210,6 +211,7 @@ class ColabPredictRequest:
     output_dir: Optional[str] = None
     drive_folder: str = "Annolid/colab"
     upload_to_drive: bool = True
+    mount_drive: bool = False
     open_browser: bool = False
     annolid_install_spec: str = "annolid"
     job_name: Optional[str] = None
@@ -308,10 +310,17 @@ class ColabJobStore:
         return ColabJobRecord.from_dict(payload)
 
     def list_jobs(self, *, limit: int = 50) -> list[ColabJobRecord]:
-        if not self._jobs_dir.is_dir():
+        try:
+            if not self._jobs_dir.is_dir():
+                return []
+        except OSError:
             return []
         records: list[ColabJobRecord] = []
-        for path in self._jobs_dir.glob("*.json"):
+        try:
+            paths = list(self._jobs_dir.glob("*.json"))
+        except OSError:
+            return []
+        for path in paths:
             try:
                 payload = json.loads(path.read_text(encoding="utf-8"))
                 if isinstance(payload, dict):

@@ -69,38 +69,40 @@ def _prompt_interactive_login(
     print("\n=== Google Colab Sign-In Required ===", flush=True)
     if reason:
         print(f"Reason: {reason}", flush=True)
-    print("\nChoose how to continue:", flush=True)
-    cli_note = (
-        "installed — opens browser sign-in"
-        if cli_installed
-        else "personal Google account; installs `google-colab-cli` automatically"
-    )
     print(
-        f"  [1] Sign in with Official Google Colab CLI ({cli_note}) [recommended]",
+        "\nSign in with your personal Gmail account (no Google Cloud required):",
         flush=True,
     )
+    cli_note = (
+        "opens browser sign-in — Colab + Drive, no Google Cloud needed"
+        if cli_installed
+        else "installs Colab CLI automatically — Colab + Drive, no Google Cloud needed"
+    )
+    print(
+        f"  [1] Personal Gmail Account ({cli_note}) [recommended]",
+        flush=True,
+    )
+    if allow_notebook_fallback:
+        print(
+            "  [4] Save a Colab Notebook (.ipynb) without signing in",
+            flush=True,
+        )
+    print("\nOptional / advanced options:", flush=True)
     oauth_note = (
         "OAuth client JSON detected"
         if has_oauth_client
         else f"requires OAuth client JSON at {status['credentials_file']}"
     )
     print(
-        f"  [2] Sign in with Google OAuth2 — Colab REST API + Drive ({oauth_note})",
+        f"  [2] Shared Google OAuth2 — Local Drive + Colab API ({oauth_note})",
         flush=True,
     )
     adc_note = "gcloud installed" if has_gcloud else "requires `gcloud` CLI"
     print(
-        f"  [3] Sign in with Google Cloud ADC — gcloud ({adc_note})",
+        f"  [3] Google Cloud ADC — gcloud ({adc_note})",
         flush=True,
     )
-    if allow_notebook_fallback:
-        print(
-            "  [4] Continue in .ipynb Notebook mode (generate notebook without direct runtime auth)",
-            flush=True,
-        )
-        print("  [5] Cancel", flush=True)
-    else:
-        print("  [4] Cancel", flush=True)
+    print("  [5] Cancel" if allow_notebook_fallback else "  [4] Cancel", flush=True)
 
     try:
         raw = input("\nSelect an option [1]: ").strip().lower()
@@ -109,9 +111,10 @@ def _prompt_interactive_login(
         return None
 
     choice = raw or "1"
-    if choice in {"1", "cli", "colab-cli"}:
+    if choice in {"1", "personal", "gmail", "cli", "colab-cli"}:
         res = svc.login(
             method="colab-cli",
+            include_drive=True,
             open_browser=True,
             install_cli_if_missing=True,
             log_callback=_log_stdout,
@@ -233,10 +236,14 @@ def _cmd_auth_status(args: argparse.Namespace) -> int:
         print("Granted scopes:   " + ", ".join(status["oauth_colab"]["granted_scopes"]))
     if not status["cli_ready"]:
         print(
-            f"Tip (personal Google account): {status['colab_cli']['install_command']}"
+            "Tip (personal Gmail account — no Google Cloud required): "
+            "annolid-run colab auth login --method personal"
         )
-    if not status["adc"]["ready"]:
-        print(f"Tip (gcloud ADC): {status['adc']['setup_command']}")
+    if not status["drive_ready"]:
+        print(
+            "Tip (mount personal Google Drive on Colab VMs): "
+            "pass `--mount-drive` on train/predict, or run `annolid-run colab auth login --method drive` for local Drive API sync."
+        )
     return 0
 
 
@@ -424,6 +431,7 @@ def _cmd_train(args: argparse.Namespace) -> int:
             getattr(args, "drive_folder", "Annolid/colab") or "Annolid/colab"
         ),
         upload_to_drive=not bool(getattr(args, "no_drive_upload", False)),
+        mount_drive=bool(getattr(args, "mount_drive", False)),
         open_browser=bool(getattr(args, "open_browser", False)),
         annolid_install_spec=str(getattr(args, "annolid_spec", "annolid") or "annolid"),
         job_name=getattr(args, "name", None),
@@ -484,6 +492,7 @@ def _cmd_predict(args: argparse.Namespace) -> int:
             getattr(args, "drive_folder", "Annolid/colab") or "Annolid/colab"
         ),
         upload_to_drive=not bool(getattr(args, "no_drive_upload", False)),
+        mount_drive=bool(getattr(args, "mount_drive", False)),
         open_browser=bool(getattr(args, "open_browser", False)),
         annolid_install_spec=str(getattr(args, "annolid_spec", "annolid") or "annolid"),
         job_name=getattr(args, "name", None),
@@ -593,8 +602,153 @@ def _cmd_pull(args: argparse.Namespace) -> int:
     if bool(getattr(args, "json", False)):
         _print_json(record.to_dict())
         return 0
-    print(f"Pulled {len(record.downloaded_files)} file(s) to {record.local_output_dir}")
+    print(
+        f"Pulled {len(record.downloaded_files)} file(s) to {record.local_output_dir} "
+        f"(status={record.status})"
+    )
+    if record.status == "failed" and record.error:
+        print(f"Remote job error: {record.error}")
     return 0
+
+
+def _cmd_drive_status(args: argparse.Namespace) -> int:
+    svc = _make_service(args)
+    st = svc.auth_status()
+    drive_oauth = st["oauth_drive"]
+    payload: dict[str, Any] = {
+        "drive_ready": bool(st["drive_ready"]),
+        "oauth_drive": drive_oauth,
+        "account": None,
+        "error": "",
+    }
+    if st["drive_ready"] and not bool(getattr(args, "offline", False)):
+        try:
+            payload["account"] = svc.probe_drive_account()
+        except Exception as exc:
+            payload["error"] = str(exc)
+    if bool(getattr(args, "json", False)):
+        _print_json(payload)
+        return 0 if (payload["drive_ready"] and not payload["error"]) else 1
+    print(f"Google Drive OAuth: {'ready' if payload['drive_ready'] else 'not ready'}")
+    if payload["account"]:
+        acct = payload["account"]
+        used_gb = acct.get("storage_usage_bytes", 0) / (1024**3)
+        limit_gb = acct.get("storage_limit_bytes", 0) / (1024**3)
+        print(
+            f"  Account: {acct.get('email') or acct.get('display_name') or '(Google user)'}"
+        )
+        if limit_gb > 0:
+            print(f"  Storage: {used_gb:.2f} GB / {limit_gb:.2f} GB")
+        elif used_gb > 0:
+            print(f"  Storage: {used_gb:.2f} GB used")
+    elif payload["error"]:
+        print(f"  Live check failed: {payload['error']}")
+        print("  Fix: annolid-run colab auth login --method drive")
+        return 1
+    else:
+        if drive_oauth.get("reason"):
+            print(f"  Reason: {drive_oauth['reason']}")
+        print("  Sign in: annolid-run colab auth login --method drive")
+        return 1
+    return 0
+
+
+def _cmd_drive_ls(args: argparse.Namespace) -> int:
+    svc = _make_service(args)
+    folder = str(getattr(args, "folder", "Annolid/colab") or "Annolid/colab").strip()
+    limit = int(getattr(args, "limit", 50) or 50)
+    result = svc.list_drive_folder(folder, max_results=limit)
+    if bool(getattr(args, "json", False)):
+        _print_json(result)
+        return 0
+    if not result.get("found"):
+        print(f"Google Drive folder not found: {folder}")
+        return 0
+    files = list(result.get("files") or [])
+    if not files:
+        print(f"No files found in Google Drive folder '{folder}'.")
+        return 0
+    print(f"Google Drive folder '{folder}' ({len(files)} item(s)):")
+    for item in files:
+        is_dir = str(item.get("mimeType") or "") == "application/vnd.google-apps.folder"
+        kind = "DIR " if is_dir else "FILE"
+        mod = str(item.get("modifiedTime") or "-")[:19]
+        size_raw = item.get("size")
+        size_str = (
+            f"{int(size_raw) / (1024 * 1024):.2f} MB"
+            if (not is_dir and size_raw is not None and str(size_raw).isdigit())
+            else "-"
+        )
+        print(
+            f"  [{kind}] {str(item.get('name') or ''):<40} {size_str:<11} {mod}  id={item.get('id', '')}"
+        )
+    return 0
+
+
+def _cmd_mount_drive(args: argparse.Namespace) -> int:
+    svc = _make_service(args)
+    mount_path = str(getattr(args, "path", "/content/drive") or "/content/drive")
+    out = svc.mount_drive(
+        str(args.session),
+        mount_path=mount_path,
+        log_callback=None if bool(getattr(args, "json", False)) else _log_stdout,
+    )
+    if bool(getattr(args, "json", False)):
+        _print_json(
+            {
+                "ok": True,
+                "session": str(args.session),
+                "mount_path": mount_path,
+                "output": out,
+            }
+        )
+        return 0
+    print(f"Mounted personal Google Drive at {mount_path} on session '{args.session}'.")
+    return 0
+
+
+def _add_drive_parser(sub: argparse._SubParsersAction[Any]) -> None:
+    p_mount = sub.add_parser(
+        "mount-drive",
+        help="Mount your personal Google Drive inside an active Colab CLI runtime (no Google Cloud required).",
+    )
+    p_mount.add_argument("session", help="Active Colab session name.")
+    p_mount.add_argument(
+        "--path",
+        default="/content/drive",
+        help="Mount path inside the Colab VM (default: /content/drive).",
+    )
+    p_mount.add_argument("--json", action="store_true", help="Output JSON.")
+    p_mount.set_defaults(_handler=_cmd_mount_drive)
+
+    p_drive = sub.add_parser(
+        "drive",
+        help="Inspect Google Drive sync readiness and list Colab job folders in Drive.",
+    )
+    drive_sub = p_drive.add_subparsers(dest="drive_command", required=True)
+
+    p_drive_status = drive_sub.add_parser(
+        "status", help="Check Google Drive OAuth status, account email, and quota."
+    )
+    p_drive_status.add_argument(
+        "--offline",
+        action="store_true",
+        help="Inspect local OAuth token status only without making a Drive API call.",
+    )
+    p_drive_status.add_argument("--json", action="store_true", help="Output JSON.")
+    p_drive_status.set_defaults(_handler=_cmd_drive_status)
+
+    p_drive_ls = drive_sub.add_parser(
+        "ls", help="List folders/files inside a Google Drive Colab directory."
+    )
+    p_drive_ls.add_argument(
+        "--folder",
+        default="Annolid/colab",
+        help="Google Drive folder path to list (default: Annolid/colab).",
+    )
+    p_drive_ls.add_argument("--limit", type=int, default=50)
+    p_drive_ls.add_argument("--json", action="store_true", help="Output JSON.")
+    p_drive_ls.set_defaults(_handler=_cmd_drive_ls)
 
 
 def _cmd_jobs(args: argparse.Namespace) -> int:
@@ -706,8 +860,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_auth_login.add_argument(
         "--method",
         choices=VALID_AUTH_METHODS,
-        default="auto",
-        help="Authentication method: auto, personal, colab-cli, oauth2, drive, or adc.",
+        default="personal",
+        help="Authentication method: personal (default — personal Gmail + Drive, no Google Cloud), auto, colab-cli, drive, oauth2, or adc (optional Google Cloud).",
     )
     p_auth_login.add_argument(
         "--no-drive",
@@ -796,7 +950,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_train.add_argument(
         "model",
-        help="Annolid model plugin (e.g. yolo, dino_kpseg, maskrcnn_detectron2, keypoint_rcnn).",
+        help="Annolid model plugin (e.g. yolo, fast_pose, dino_kpseg, maskrcnn_detectron2, keypoint_rcnn).",
     )
     p_train.add_argument(
         "--data", required=True, help="Local dataset YAML, folder, or .zip archive."
@@ -818,7 +972,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--imgsz", type=int, default=None, help="Image size in pixels."
     )
     p_train.add_argument(
-        "--preset", default=None, help="Optional YOLO training preset."
+        "--preset", default=None, help="Optional YOLO or FastPose training preset."
     )
     p_train.add_argument(
         "--data-format", default=None, help="Optional dataset format (dino_kpseg)."
@@ -864,6 +1018,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Do not upload bundle to Google Drive in notebook mode.",
     )
     p_train.add_argument(
+        "--mount-drive",
+        action="store_true",
+        help="Mount your personal Google Drive on the Colab VM (`colab drivemount`) and sync outputs to Drive.",
+    )
+    p_train.add_argument(
         "--open-browser", action="store_true", help="Open Colab URL in default browser."
     )
     p_train.add_argument(
@@ -887,7 +1046,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_pred.add_argument(
         "model",
-        help="Annolid model plugin (e.g. yolo_labelme, yolo, dino_kpseg, keypoint_rcnn, maskrcnn_detectron2).",
+        help="Annolid model plugin (e.g. yolo_labelme, yolo, fast_pose, dino_kpseg, keypoint_rcnn, maskrcnn_detectron2).",
     )
     p_pred.add_argument(
         "--source",
@@ -953,6 +1112,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-drive-upload",
         action="store_true",
         help="Do not upload bundle to Google Drive in notebook mode.",
+    )
+    p_pred.add_argument(
+        "--mount-drive",
+        action="store_true",
+        help="Mount your personal Google Drive on the Colab VM (`colab drivemount`) and sync outputs to Drive.",
     )
     p_pred.add_argument(
         "--open-browser", action="store_true", help="Open Colab URL in default browser."
@@ -1034,6 +1198,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_tpl.add_argument("--json", action="store_true", help="Output JSON.")
     p_tpl.set_defaults(_handler=_cmd_templates)
 
+    # drive
+    _add_drive_parser(sub)
+
     # doctor
     p_doc = sub.add_parser(
         "doctor",
@@ -1072,10 +1239,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         else:
             print(f"[annolid-run colab] Sign-in required: {exc}", file=sys.stderr)
             print(
-                "Sign in with one of:\n"
-                "  annolid-run colab auth login --method colab-cli --install-cli   (personal Google account)\n"
+                "Sign in with your personal Gmail account (no Google Cloud required):\n"
+                "  annolid-run colab auth login --method personal                  (personal Gmail: Colab + Drive)\n"
+                "  annolid-run colab auth login --method drive                     (local Google Drive OAuth)\n"
+                "Optional / advanced:\n"
                 "  annolid-run colab auth login --method oauth2                    (Google OAuth2 client)\n"
-                "  annolid-run colab auth login --method adc                       (gcloud ADC)",
+                "  annolid-run colab auth login --method adc                       (Google Cloud ADC)",
                 file=sys.stderr,
             )
         return 1

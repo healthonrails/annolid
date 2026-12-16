@@ -364,3 +364,119 @@ def test_generated_notebooks_and_canonical_notebook_are_valid_nbformat_v4(
     for cell in canonical["cells"]:
         if cell["cell_type"] == "code":
             compile("".join(cell["source"]), "canonical_cell.py", "exec")
+
+
+def test_runner_snippets_flag_equals_atomic_zip_and_drive_failure_manifest(
+    tmp_path: Path,
+):
+    from annolid.colab.runner_snippets import (
+        SNIPPET_ATOMIC_COPY_TO_DRIVE,
+        SNIPPET_FILTER_SUPPORTED_CLI_FLAGS,
+        SNIPPET_PACKAGE_OUTPUT_DIR,
+    )
+
+    ns: dict[str, object] = {
+        "Path": Path,
+        "re": __import__("re"),
+        "shutil": __import__("shutil"),
+        "zipfile": zipfile,
+    }
+
+    class _FakeSubprocess:
+        @staticmethod
+        def run(*_a, **_k):
+            class _P:
+                returncode = 0
+                stdout = "usage: --help --data --output --epochs\n"
+                stderr = ""
+
+            return _P()
+
+    ns["subprocess"] = _FakeSubprocess
+    exec(SNIPPET_FILTER_SUPPORTED_CLI_FLAGS, ns)
+    exec(SNIPPET_PACKAGE_OUTPUT_DIR, ns)
+    exec(SNIPPET_ATOMIC_COPY_TO_DRIVE, ns)
+
+    filter_fn = ns["filter_supported_cli_flags"]
+    warnings: list[str] = []
+    filtered = filter_fn(
+        [
+            "annolid-run",
+            "train",
+            "fast_pose",
+            "--data",
+            "/in/ds",
+            "--output",
+            "/out",
+            "--preset=multi_v4_hrnet",
+            "--init-weights",
+            "/in/weights/prev.pt",
+            "--temporal-smooth",
+            "--epochs",
+            "10",
+        ],
+        log_fn=warnings.append,
+    )
+    assert filtered == [
+        "annolid-run",
+        "train",
+        "fast_pose",
+        "--data",
+        "/in/ds",
+        "--output",
+        "/out",
+        "--epochs",
+        "10",
+    ]
+    assert len(warnings) == 3
+
+    # package_output_dir writes atomically and skips .tmp files & broken symlinks
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    (out_dir / "best.pt").write_bytes(b"ok")
+    (out_dir / "partial.zip.tmp").write_bytes(b"ignore")
+    broken_link = out_dir / "broken.pt"
+    broken_link.symlink_to(tmp_path / "does_not_exist.pt")
+
+    out_zip = tmp_path / "bundle.zip"
+    artifacts = ns["package_output_dir"](out_dir, out_zip)
+    assert artifacts == ["best.pt"]
+    assert out_zip.is_file()
+    assert not (tmp_path / ".bundle.zip.tmp").exists()
+
+    # atomic_copy_to_drive leaves no stray .tmp files
+    drive_dst = tmp_path / "drive" / "bundle.zip"
+    ns["atomic_copy_to_drive"](out_zip, drive_dst)
+    assert drive_dst.read_bytes() == out_zip.read_bytes()
+    assert not (tmp_path / "drive" / ".bundle.zip.tmp").exists()
+
+    # Runner script and notebook set ANNOLID_DISABLE_BOT_AUTOSTART and atomic_copy_to_drive
+    script = build_remote_runner_script(
+        job_id="j_fp",
+        kind="train",
+        model="fast_pose",
+        install_spec="annolid",
+        remote_job_root="/content/annolid_jobs/j_fp",
+        input_archive_remote_path="/content/j_fp.zip",
+        remote_command=["annolid-run", "train", "fast_pose", "--data", "/in"],
+        drive_job_dir="/content/drive/MyDrive/Annolid/colab/j_fp",
+    )
+    compile(script, "runner_fp.py", "exec")
+    assert "ANNOLID_DISABLE_BOT_AUTOSTART" in script
+    assert "atomic_copy_to_drive" in script
+
+    nb = generate_train_notebook(
+        ColabTrainRequest(
+            model="fast_pose", dataset_path="/tmp/ds", preset="multi_v4_hrnet"
+        ),
+        job_id="j_fp_nb",
+        remote_job_root="/content/annolid_jobs/j_fp_nb",
+        input_archive_name="input_dataset.zip",
+        remote_command=["annolid-run", "train", "fast_pose", "--data", "/in"],
+    )
+    nb_src = "\n".join(
+        "".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"
+    )
+    assert "ANNOLID_DISABLE_BOT_AUTOSTART" in nb_src
+    assert "'status': 'failed'" in nb_src
+    assert "atomic_copy_to_drive" in nb_src

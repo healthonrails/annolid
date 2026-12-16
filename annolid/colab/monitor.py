@@ -45,7 +45,7 @@ _GENERIC_ITER_RE = re.compile(
 )
 
 _KV_FLOAT_RE = re.compile(
-    r"\b(?P<key>train_loss|val_loss|total_loss|loss|box_loss|seg_loss|cls_loss|dfl_loss|map50|mAP50)\s*[:=]\s*(?P<val>[0-9.eE+-]+)",
+    r"\b(?P<key>train_loss|val_loss|total_loss|loss|box_loss|seg_loss|cls_loss|dfl_loss|map50|mAP50|val_fg_dice|val_dice|val_miou|sem5_miou)\s*[:=]\s*(?P<val>[0-9.eE+-]+)",
     re.IGNORECASE,
 )
 
@@ -357,7 +357,18 @@ class ColabLogMonitorParser:
             )
             val_loss = kvs.get("val_loss")
             map50 = kvs.get("map50")
-            if train_loss is not None or val_loss is not None or map50 is not None:
+            mask_metric = (
+                kvs.get("val_fg_dice")
+                or kvs.get("val_dice")
+                or kvs.get("val_miou")
+                or kvs.get("sem5_miou")
+            )
+            if (
+                train_loss is not None
+                or val_loss is not None
+                or map50 is not None
+                or mask_metric is not None
+            ):
                 self._upsert_point(
                     ColabMetricPoint(
                         step=step,
@@ -365,6 +376,7 @@ class ColabLogMonitorParser:
                         train_loss=train_loss,
                         val_loss=val_loss,
                         map50=map50,
+                        mask_map50=mask_metric,
                         label=f"{self.state.step_unit.title()} {step}/{total}",
                     )
                 )
@@ -428,7 +440,22 @@ def load_metrics_from_results_csv(csv_path: str | Path) -> list[ColabMetricPoint
     except Exception:
         return []
 
-    total = len(rows) or None
+    total_rows = len(rows) or None
+    parsed_steps = [
+        int(v)
+        for row in rows
+        for v in (
+            _safe_float(row.get("epoch"))
+            or _safe_float(row.get("iteration"))
+            or _safe_float(row.get("step")),
+        )
+        if v is not None
+    ]
+    total = (
+        max(total_rows or 0, max(parsed_steps, default=0))
+        if (total_rows or parsed_steps)
+        else None
+    )
     for idx, row in enumerate(rows, start=1):
         step_val = (
             _safe_float(row.get("epoch"))
@@ -459,6 +486,13 @@ def load_metrics_from_results_csv(csv_path: str | Path) -> list[ColabMetricPoint
         val_loss = (
             round(sum(val_parts), 4) if val_parts else _safe_float(row.get("val_loss"))
         )
+        mask_metric = (
+            _safe_float(row.get("metrics/mAP50(M)"))
+            or _safe_float(row.get("val_fg_dice"))
+            or _safe_float(row.get("val_dice"))
+            or _safe_float(row.get("val_miou"))
+            or _safe_float(row.get("sem5_miou"))
+        )
         points.append(
             ColabMetricPoint(
                 step=ep,
@@ -469,9 +503,10 @@ def load_metrics_from_results_csv(csv_path: str | Path) -> list[ColabMetricPoint
                 seg_loss=seg_l,
                 cls_loss=cls_l,
                 dfl_loss=dfl_l,
-                map50=_safe_float(row.get("metrics/mAP50(B)")),
+                map50=_safe_float(row.get("metrics/mAP50(B)"))
+                or _safe_float(row.get("map50")),
                 map50_95=_safe_float(row.get("metrics/mAP50-95(B)")),
-                mask_map50=_safe_float(row.get("metrics/mAP50(M)")),
+                mask_map50=mask_metric,
                 mask_map50_95=_safe_float(row.get("metrics/mAP50-95(M)")),
                 pose_map50=_safe_float(row.get("metrics/mAP50(P)")),
                 pose_map50_95=_safe_float(row.get("metrics/mAP50-95(P)")),
