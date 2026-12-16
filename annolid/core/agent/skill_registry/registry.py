@@ -88,7 +88,8 @@ class SkillRegistry:
                 if not skill_file.exists():
                     continue
                 name = skill_dir.name
-                if name in by_name:
+                existing = by_name.get(name)
+                if existing is not None and existing.manifest_valid:
                     continue
                 path_str = str(skill_file)
                 meta = self._read_frontmatter_from_path(path_str)
@@ -100,6 +101,8 @@ class SkillRegistry:
                     skill_path=skill_file,
                     require_signature=enforce_signature,
                 )
+                if existing is not None and not manifest.valid:
+                    continue
                 parsed_meta = self._parse_meta(meta)
                 parsed_meta["__manifest_valid"] = bool(manifest.valid)
                 parsed_meta["__manifest_errors"] = list(manifest.errors)

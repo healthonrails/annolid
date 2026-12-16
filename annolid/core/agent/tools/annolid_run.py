@@ -112,20 +112,47 @@ class AnnolidRunTool(FunctionTool):
     _MUTATING_FLAGS = frozenset(
         {
             "-o",
+            "--aggregated-csv",
             "--apply",
+            "--binary-table-csv",
+            "--checkpoint-dir",
             "--comparisons-csv",
+            "--cooccurrence-csv",
             "--create",
             "--csv-out",
+            "--csv-report",
             "--disagreements-csv",
+            "--ethogram-svg",
             "--events-csv",
             "--execute",
+            "--export-csv",
+            "--export-onnx",
+            "--export-out",
+            "--external-data-svg",
             "--fix",
+            "--fix-out",
+            "--group-bars-svg",
+            "--html-report",
             "--issues-csv",
             "--json-out",
+            "--json-report",
+            "--key-out",
+            "--latency-csv",
+            "--markdown-report",
+            "--mask-out",
+            "--merged-out",
+            "--ndjson-out",
             "--out",
+            "--out-csv",
             "--out-dir",
+            "--out-html",
             "--out-json",
+            "--out-md",
+            "--out-pdf",
+            "--out-svg",
+            "--out-video",
             "--output",
+            "--output-csv",
             "--output-dir",
             "--output-prefix",
             "--output-root",
@@ -133,39 +160,110 @@ class AnnolidRunTool(FunctionTool):
             "--overwrite",
             "--persist",
             "--persist-json",
+            "--peth-csv",
+            "--peth-svg",
+            "--plot-dir",
+            "--report-dir",
+            "--report-html",
             "--report-out",
             "--review-csv",
+            "--runs-root",
+            "--save-dir",
+            "--sdis-out",
+            "--sequences-out",
+            "--srt-out",
             "--subjects-csv",
             "--summary-csv",
+            "--synthetic-budget-csv",
+            "--synthetic-csv",
+            "--tabular-csv",
+            "--tensorboard-log-dir",
+            "--textgrid-out",
+            "--time-budget-svg",
             "--transitions-csv",
+            "--transitions-dot",
+            "--transitions-sig-csv",
+            "--transitions-svg",
             "--update",
+            "--video-out",
+            "--xlsx-out",
+            "--yaml-out",
         }
     )
     _WRITE_PATH_FLAGS = frozenset(
         {
             "-o",
+            "--aggregated-csv",
+            "--binary-table-csv",
+            "--checkpoint-dir",
             "--colab-home",
             "--comparisons-csv",
+            "--cooccurrence-csv",
             "--csv-out",
+            "--csv-report",
             "--disagreements-csv",
+            "--ethogram-svg",
+            "--export-csv",
+            "--export-onnx",
+            "--export-out",
+            "--external-data-svg",
+            "--fix-out",
+            "--group-bars-svg",
+            "--html-report",
             "--issues-csv",
             "--json-out",
+            "--json-report",
+            "--key-out",
+            "--latency-csv",
+            "--markdown-report",
+            "--mask-out",
+            "--merged-out",
             "--models-dir",
+            "--ndjson-out",
             "--out",
+            "--out-csv",
             "--out-dir",
+            "--out-html",
             "--out-json",
+            "--out-md",
+            "--out-pdf",
+            "--out-svg",
+            "--out-video",
             "--output",
+            "--output-csv",
             "--output-dir",
             "--output-prefix",
             "--output-root",
             "--output-video",
+            "--peth-csv",
+            "--peth-svg",
+            "--plot-dir",
             "--project",
+            "--report-dir",
+            "--report-html",
             "--report-out",
             "--review-csv",
+            "--runs-root",
+            "--save-dir",
+            "--sdis-out",
+            "--sequences-out",
+            "--srt-out",
             "--store-path",
             "--subjects-csv",
             "--summary-csv",
+            "--synthetic-budget-csv",
+            "--synthetic-csv",
+            "--tabular-csv",
+            "--tensorboard-log-dir",
+            "--textgrid-out",
+            "--time-budget-svg",
             "--transitions-csv",
+            "--transitions-dot",
+            "--transitions-sig-csv",
+            "--transitions-svg",
+            "--video-out",
+            "--xlsx-out",
+            "--yaml-out",
         }
     )
     _READ_PATH_FLAGS = frozenset(
@@ -211,8 +309,13 @@ class AnnolidRunTool(FunctionTool):
     _EXACT_SAFE_MUTATING_PREFIXES = frozenset(
         {
             "--comparison",
+            "--csv",
             "--json",
+            "--key",
+            "--plot",
             "--report",
+            "--run",
+            "--save",
             "--subject",
             "--summary",
         }
@@ -220,10 +323,15 @@ class AnnolidRunTool(FunctionTool):
     _EXACT_SAFE_WRITE_PREFIXES = frozenset(
         {
             "--comparison",
+            "--csv",
             "--json",
+            "--key",
             "--mode",
             "--model",
+            "--plot",
             "--report",
+            "--run",
+            "--save",
             "--subject",
             "--summary",
         }
@@ -290,7 +398,8 @@ class AnnolidRunTool(FunctionTool):
     async def execute(self, **kwargs: Any) -> str:
         argv = self._normalize_argv(kwargs.get("command"), kwargs.get("argv"))
         allow_mutation = bool(kwargs.get("allow_mutation", False))
-        if self._is_mutating(argv) and not allow_mutation:
+        is_mutating = self._is_mutating(argv)
+        if is_mutating and not allow_mutation:
             return json.dumps(
                 {
                     "ok": False,
@@ -302,8 +411,11 @@ class AnnolidRunTool(FunctionTool):
                 },
                 ensure_ascii=False,
             )
-        working_dir = self._resolve_working_dir(kwargs.get("working_dir"))
         try:
+            working_dir = self._resolve_working_dir(
+                kwargs.get("working_dir"),
+                require_write=bool(allow_mutation or is_mutating),
+            )
             self._validate_argv_paths(
                 argv, working_dir=working_dir, allow_mutation=allow_mutation
             )
@@ -351,10 +463,14 @@ class AnnolidRunTool(FunctionTool):
             raise ValueError("No annolid-run subcommand was provided.")
         return parsed
 
-    def _resolve_working_dir(self, raw_path: Any) -> Path | None:
+    def _resolve_working_dir(
+        self, raw_path: Any, *, require_write: bool = False
+    ) -> Path | None:
         text = str(raw_path or "").strip()
         if not text:
             return self._allowed_dir
+        if require_write and self._allowed_dir is not None:
+            return _resolve_write_path(text, allowed_dir=self._allowed_dir)
         return _resolve_read_path(
             text,
             allowed_dir=self._allowed_dir,
@@ -558,6 +674,14 @@ class AnnolidRunTool(FunctionTool):
                             continue
                     if val_to_check:
                         _check_candidate(val_to_check, write_target=write_ws)
+                        if self._matches_specific_long_flag(
+                            flag_low, "--run-config", has_eq=has_eq
+                        ):
+                            self._validate_run_config_yaml_paths(
+                                val_to_check,
+                                base_dir=base_dir,
+                                check_candidate=_check_candidate,
+                            )
                 elif has_eq and self._is_path_like_value(inline_val):
                     _check_candidate(inline_val, write_target=False)
                 idx += 1
@@ -679,6 +803,125 @@ class AnnolidRunTool(FunctionTool):
                                 vo_manifest
                             )
 
+    _RUN_CONFIG_WRITE_KEYS = frozenset(
+        {
+            "output",
+            "output_dir",
+            "out",
+            "out_dir",
+            "out_json",
+            "project",
+            "runs_root",
+            "checkpoint_dir",
+            "tensorboard_log_dir",
+            "save_dir",
+            "report_out",
+            "report_dir",
+            "plot_dir",
+            "output_video",
+            "output_root",
+            "output_prefix",
+            "output_csv",
+            "json_out",
+            "csv_out",
+            "store_path",
+            "models_dir",
+        }
+    )
+    _RUN_CONFIG_READ_KEYS = frozenset(
+        {
+            "data",
+            "dataset",
+            "dataset_dir",
+            "video_folder",
+            "video_dir",
+            "video",
+            "source",
+            "source_dir",
+            "input",
+            "weights",
+            "base_weights",
+            "pretrained_model",
+            "checkpoint",
+            "checkpoint_path",
+            "pose_schema",
+            "schema",
+            "config",
+            "manifest",
+            "metadata_csv",
+            "events_csv",
+            "zone_file",
+            "bib_file",
+            "gt_labelme_dir",
+            "real_labeled_dir",
+            "calibration",
+            "ndjson",
+            "script",
+            "spec",
+            "file",
+            "path",
+            "train",
+            "val",
+            "test",
+            "train_csv",
+            "val_csv",
+            "test_csv",
+            "label_dir",
+            "images_dir",
+        }
+    )
+
+    def _validate_run_config_yaml_paths(
+        self,
+        raw_cfg_path: str,
+        *,
+        base_dir: Path,
+        check_candidate: Any,
+    ) -> None:
+        cfg_cand = Path(str(raw_cfg_path or "").strip()).expanduser()
+        cfg_resolved = (
+            cfg_cand if cfg_cand.is_absolute() else (base_dir / cfg_cand)
+        ).resolve()
+        if not cfg_resolved.is_file():
+            return
+        try:
+            import yaml
+
+            payload = yaml.safe_load(cfg_resolved.read_text(encoding="utf-8"))
+        except Exception:
+            return
+
+        def _check_nested(node: Any, key_hint: str = "") -> None:
+            if isinstance(node, dict):
+                for k, v in node.items():
+                    _check_nested(v, str(k or "").strip().lower().replace("-", "_"))
+                return
+            if isinstance(node, list):
+                for item in node:
+                    _check_nested(item, key_hint)
+                return
+            if not isinstance(node, str):
+                return
+            val = node.strip()
+            if not val:
+                return
+            is_write = key_hint in self._RUN_CONFIG_WRITE_KEYS
+            is_read = key_hint in self._RUN_CONFIG_READ_KEYS
+            if not (is_write or is_read or self._is_path_like_value(val)):
+                return
+            # Relative paths in run_config YAML may be resolved against either
+            # the working directory or the YAML file's parent directory.
+            cand = Path(val).expanduser()
+            if cand.is_absolute():
+                check_candidate(val, write_target=is_write)
+                return
+            check_candidate(str((base_dir / cand).resolve()), write_target=is_write)
+            check_candidate(
+                str((cfg_resolved.parent / cand).resolve()), write_target=is_write
+            )
+
+        _check_nested(payload)
+
     @classmethod
     def _is_mutating(cls, argv: Sequence[str]) -> bool:
         cleaned = [str(part or "").strip() for part in argv if str(part or "").strip()]
@@ -695,23 +938,47 @@ class AnnolidRunTool(FunctionTool):
         if subcmd == "gap-report" and "--no-write-reports" not in lowered:
             return True
 
-        # Check multi-word operator verbs (e.g. `update run`, `agent skills refresh`, `memory flush`)
-        # among leading non-flag command tokens that are not file paths.
+        # Check multi-word operator verbs (e.g. `update run`, `agent skills refresh`,
+        # `colab --no-prompt auth logout --all`, `memory flush`) across leading non-flag
+        # command tokens without short-circuiting on pre-verb option flags.
+        value_taking_flags = (
+            cls._WRITE_PATH_FLAGS
+            | cls._READ_PATH_FLAGS
+            | frozenset(
+                {
+                    "--auth",
+                    "--backend",
+                    "--channel",
+                    "--format",
+                    "--method",
+                    "--profile",
+                    "--session",
+                    "-s",
+                }
+            )
+        )
         seen_cmd_tokens = 0
-        for token in lowered:
+        idx = 0
+        while idx < len(lowered):
+            token = lowered[idx]
             if token == "--":
                 break
             if token.startswith("-"):
-                if seen_cmd_tokens > 0:
-                    break
+                flag_name, has_eq, _inline = token.partition("=")
+                if not has_eq and flag_name in value_taking_flags:
+                    idx += 2
+                    continue
+                idx += 1
                 continue
             seen_cmd_tokens += 1
             if seen_cmd_tokens > 4:
                 break
             if "/" in token or "\\" in token or "." in token:
+                idx += 1
                 continue
             if token in cls._MUTATING_OPERATOR_VERBS:
                 return True
+            idx += 1
 
         for token in lowered:
             if token == "--":

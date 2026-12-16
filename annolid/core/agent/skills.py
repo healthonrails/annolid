@@ -246,6 +246,8 @@ class AgentSkillsLoader:
         for skill in self.list_skills(filter_unavailable=False):
             if skill.get("name") != name:
                 continue
+            if not bool(skill.get("manifest_valid", True)):
+                return None
             path = Path(skill["path"])
             if path.exists():
                 return path.read_text(encoding="utf-8")

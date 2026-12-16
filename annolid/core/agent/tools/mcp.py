@@ -352,8 +352,8 @@ async def connect_mcp_servers(
                     )
                     continue
 
-                # Combine custom env with augmented node env
-                server_env = ensure_node_env()
+                # Combine explicit server env with sanitized node env
+                server_env = ensure_node_env(sanitize=True)
                 if c.env:
                     server_env.update(c.env)
 

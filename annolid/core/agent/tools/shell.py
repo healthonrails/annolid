@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import os
 import re
+import signal
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -117,8 +118,15 @@ class ExecTool(FunctionTool):
         if on_abort is not None:
             with contextlib.suppress(Exception):
                 await on_abort()
-        with contextlib.suppress(ProcessLookupError, OSError):
-            proc.kill()
+        if os.name != "nt" and getattr(proc, "pid", None):
+            try:
+                os.killpg(int(proc.pid), signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                with contextlib.suppress(ProcessLookupError, OSError):
+                    proc.kill()
+        else:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                proc.kill()
         with contextlib.suppress(Exception):
             await proc.wait()
 
@@ -243,6 +251,7 @@ class ExecTool(FunctionTool):
                 stderr=asyncio.subprocess.PIPE,
                 cwd=cwd,
                 env=env,
+                start_new_session=(os.name != "nt"),
             )
             collected = await self._collect_process_output(proc, timeout=self.timeout)
             if isinstance(collected, str):

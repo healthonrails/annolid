@@ -131,19 +131,29 @@ class CronService:
         self._exec_task: Optional[asyncio.Task[Any]] = None
         self._logger = logger or logging.getLogger("annolid.agent.cron")
         self._persistence_error: Optional[str] = None
+        self._load_failed: bool = False
         self._last_store_mtime: float = 0.0
 
     def _load_store(self, force: bool = False) -> CronStore:
         if self._store is not None and not force:
             return self._store
         if not self.store_path.exists():
+            self._load_failed = False
             self._store = CronStore()
             return self._store
         try:
             mtime = self.store_path.stat().st_mtime
             payload = json.loads(self.store_path.read_text(encoding="utf-8"))
             self._last_store_mtime = mtime
-        except Exception:
+            self._load_failed = False
+        except Exception as exc:
+            self._load_failed = True
+            self._persistence_error = f"Failed to load cron store: {exc}"
+            self._logger.error(
+                "Cron store load failed (preserving existing file without overwrite) path=%s error=%s",
+                self.store_path,
+                exc,
+            )
             self._store = CronStore()
             return self._store
         jobs: list[CronJob] = []
@@ -195,6 +205,12 @@ class CronService:
 
     def _save_store(self) -> None:
         if self._store is None:
+            return
+        if self._load_failed:
+            self._logger.warning(
+                "Skipping cron store save because initial load failed for %s; refusing to overwrite existing file.",
+                self.store_path,
+            )
             return
         try:
             self.store_path.parent.mkdir(parents=True, exist_ok=True)
@@ -471,6 +487,7 @@ class CronService:
         payload: CronPayload,
         delete_after_run: bool = False,
     ) -> CronJob:
+        self._refresh_from_disk_if_modified()
         store = self._load_store()
         now = _now_ms()
         _validate_schedule_for_add(schedule, now_ms=now)
@@ -491,6 +508,7 @@ class CronService:
         return job
 
     def remove_job(self, job_id: str) -> bool:
+        self._refresh_from_disk_if_modified()
         store = self._load_store()
         before = len(store.jobs)
         store.jobs = [j for j in store.jobs if j.id != str(job_id)]
@@ -501,6 +519,7 @@ class CronService:
         return removed
 
     def enable_job(self, job_id: str, enabled: bool = True) -> Optional[CronJob]:
+        self._refresh_from_disk_if_modified()
         store = self._load_store()
         for job in store.jobs:
             if job.id != str(job_id):
@@ -517,6 +536,7 @@ class CronService:
         return None
 
     async def run_job(self, job_id: str, *, force: bool = False) -> bool:
+        self._refresh_from_disk_if_modified()
         store = self._load_store()
         for job in store.jobs:
             if job.id != str(job_id):

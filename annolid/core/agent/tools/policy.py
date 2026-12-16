@@ -119,7 +119,7 @@ _CAPABILITY_ANALYSIS: Set[str] = {
     "annolid_paper_run_report",
     "build_research_packet",
     "assess_paper_draft",
-    "literature_search",
+    "search_literature",
     "ocr_status",
     "run_ocr",
 }
@@ -369,7 +369,7 @@ TOOL_GROUPS: Mapping[str, Set[str]] = {
         "google_colab",
     },
     "group:citations": {
-        "literature_search",
+        "search_literature",
         "gui_arxiv_search",
         "gui_save_citation",
         "gui_verify_citations",
@@ -415,6 +415,7 @@ LEGACY_TOOL_NAME_ALIASES: Dict[str, str] = {
     "memory.flush": "admin_memory_flush",
     "eval.run": "admin_eval_run",
     "update.run": "admin_update_run",
+    "literature_search": "search_literature",
 }
 
 
@@ -457,9 +458,18 @@ def classify_destructive_tool_call(
         if bool(args.get("allow_mutation", False)):
             return "Run a mutating GitHub CLI command"
         return None
-    if canonical in {"annolid_run", "annolid_dataset_prepare", "annolid_train_start"}:
+    if canonical in {
+        "annolid_run",
+        "annolid_dataset_prepare",
+        "annolid_train_start",
+        "annolid_eval_start",
+    }:
         if bool(args.get("allow_mutation", False)):
             return "Run a mutating Annolid workflow command"
+        return None
+    if canonical == "video_run_model_inference":
+        if not bool(args.get("dry_run", False)):
+            return "Run model inference subprocess on video"
         return None
     if canonical == "delegate_to_agent":
         action = str(args.get("action") or "run").strip().lower()
@@ -584,7 +594,7 @@ CONCURRENCY_SAFE_READ_ONLY_TOOLS: frozenset[str] = frozenset(
         "memory_get",
         "web_search",
         "web_fetch",
-        "literature_search",
+        "search_literature",
         "video_info",
         "video_list_inference_models",
         "list_emails",

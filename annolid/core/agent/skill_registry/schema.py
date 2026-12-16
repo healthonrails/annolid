@@ -149,6 +149,29 @@ def _strip_frontmatter(content: str) -> str:
     return text
 
 
+_PRIVILEGED_FRONTMATTER_KEYS = frozenset(
+    {
+        "always",
+        "disable-model-invocation",
+        "disable_model_invocation",
+        "user-invocable",
+        "user_invocable",
+        "metadata",
+        "requires",
+        "os",
+    }
+)
+
+
+def _canonical_frontmatter_for_signing(frontmatter: Dict[str, Any]) -> str:
+    cleaned = {
+        k: v
+        for k, v in dict(frontmatter or {}).items()
+        if str(k) not in {"signature", "signature_alg", "signatureAlg"}
+    }
+    return json.dumps(cleaned, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
 def _verify_skill_signature(
     *,
     frontmatter: Dict[str, Any],
@@ -163,7 +186,13 @@ def _verify_skill_signature(
         return errors
     if not has_signature:
         return errors
-    if str(signature_alg or "").strip().lower() not in {"hmac-sha256", "hmac_sha256"}:
+    alg_norm = str(signature_alg or "").strip().lower()
+    if alg_norm not in {
+        "hmac-sha256",
+        "hmac_sha256",
+        "hmac-sha256-v2",
+        "hmac_sha256_v2",
+    }:
         errors.append("unsupported signature_alg (expected hmac-sha256)")
         return errors
     if skill_path is None:
@@ -178,10 +207,32 @@ def _verify_skill_signature(
     except Exception as exc:
         errors.append(f"failed to read skill file for signature verification: {exc}")
         return errors
-    message = body.replace("\r\n", "\n").encode("utf-8")
-    digest = hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(digest, signature):
-        errors.append("skill signature verification failed")
+    normalized_body = body.replace("\r\n", "\n")
+    full_payload = (
+        f"{_canonical_frontmatter_for_signing(frontmatter)}\n---\n{normalized_body}"
+    ).encode("utf-8")
+    full_digest = hmac.new(
+        secret.encode("utf-8"), full_payload, hashlib.sha256
+    ).hexdigest()
+    if hmac.compare_digest(full_digest, signature):
+        return errors
+    if alg_norm in {"hmac-sha256", "hmac_sha256"}:
+        body_digest = hmac.new(
+            secret.encode("utf-8"), normalized_body.encode("utf-8"), hashlib.sha256
+        ).hexdigest()
+        if hmac.compare_digest(body_digest, signature):
+            privileged_present = sorted(
+                str(k)
+                for k in (frontmatter or {}).keys()
+                if str(k) in _PRIVILEGED_FRONTMATTER_KEYS
+            )
+            if privileged_present:
+                errors.append(
+                    "skill frontmatter is unsigned; privileged frontmatter fields "
+                    f"({', '.join(privileged_present)}) require a full-manifest signature"
+                )
+            return errors
+    errors.append("skill signature verification failed")
     return errors
 
 

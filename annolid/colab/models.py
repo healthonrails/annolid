@@ -284,15 +284,12 @@ class ColabJobStore:
         return self._jobs_dir
 
     def save(self, record: ColabJobRecord) -> Path:
+        from annolid.utils.atomic_io import atomic_write_json
+
         self._jobs_dir.mkdir(parents=True, exist_ok=True)
         record.updated_at = utc_now_iso()
         target = self._jobs_dir / f"{record.job_id}.json"
-        tmp = target.with_suffix(".json.tmp")
-        tmp.write_text(
-            json.dumps(record.to_dict(), indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
-        tmp.replace(target)
+        atomic_write_json(target, record.to_dict(), indent=2, ensure_ascii=False)
         return target
 
     def load(self, job_id: str) -> Optional[ColabJobRecord]:

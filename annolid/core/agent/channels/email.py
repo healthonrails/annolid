@@ -153,7 +153,7 @@ class EmailChannel(BaseChannel):
                     message_nums = message_nums[-_MAX_POLL_BATCH_SIZE:]
 
                 for num in message_nums:
-                    status, msg_data = mail.fetch(num, "(RFC822)")
+                    status, msg_data = mail.fetch(num, "(BODY.PEEK[])")
                     if (
                         status != "OK"
                         or not msg_data

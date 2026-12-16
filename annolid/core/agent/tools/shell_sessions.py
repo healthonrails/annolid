@@ -4,6 +4,8 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
+import signal
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -134,14 +136,9 @@ class ShellSessionManager:
                 sess.status = "completed" if int(rc or 0) == 0 else "failed"
                 sess.ended_at = time.time()
         except asyncio.TimeoutError:
-            try:
-                process.kill()
-            except (OSError, RuntimeError):
-                logger.debug(
-                    "Failed to kill timed-out shell session %s",
-                    session_id,
-                    exc_info=True,
-                )
+            self._kill_process_group(process, session_id=session_id)
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(process.wait(), timeout=2.0)
             async with self._lock:
                 sess = self._sessions.get(session_id)
                 if sess is None:
@@ -179,6 +176,7 @@ class ShellSessionManager:
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            start_new_session=(os.name != "nt"),
         )
         session_id = f"sh_{uuid.uuid4().hex[:12]}"
         now = time.time()
@@ -349,6 +347,32 @@ class ShellSessionManager:
         except Exception as exc:
             return {"ok": False, "error": str(exc), "session_id": session_id}
 
+    @staticmethod
+    def _kill_process_group(
+        process: asyncio.subprocess.Process,
+        *,
+        session_id: str,
+        sig: int | None = None,
+    ) -> None:
+        if os.name != "nt" and getattr(process, "pid", None):
+            target_sig = signal.SIGKILL if sig is None else sig
+            try:
+                os.killpg(int(process.pid), target_sig)
+                return
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        try:
+            if sig == getattr(signal, "SIGTERM", None):
+                process.terminate()
+            else:
+                process.kill()
+        except (OSError, RuntimeError):
+            logger.debug(
+                "Failed to signal shell session %s",
+                session_id,
+                exc_info=True,
+            )
+
     async def kill(self, session_id: str) -> Dict[str, Any]:
         async with self._lock:
             sess = self._sessions.get(session_id)
@@ -362,11 +386,17 @@ class ShellSessionManager:
                 "already_stopped": True,
             }
         try:
-            sess.process.terminate()
+            self._kill_process_group(
+                sess.process,
+                session_id=session_id,
+                sig=getattr(signal, "SIGTERM", None),
+            )
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(sess.process.wait(), timeout=1.5)
             if sess.process.returncode is None:
-                sess.process.kill()
+                self._kill_process_group(sess.process, session_id=session_id)
+                with contextlib.suppress(asyncio.TimeoutError, Exception):
+                    await asyncio.wait_for(sess.process.wait(), timeout=2.0)
             async with self._lock:
                 live = self._sessions.get(session_id)
                 if live is not None:

@@ -90,16 +90,18 @@ def normalize_for_path_scan(command: str) -> str:
 def extract_absolute_paths(command: str) -> list[str]:
     """Extract absolute and home-relative paths from shell arguments.
 
-    The delimiter set includes ``=`` and ``<`` so paths in options or input
-    redirections such as ``--output=/tmp/result`` or ``cat</etc/passwd``
-    cannot bypass the workspace guard.
+    The delimiter set includes option separators, redirections, brace
+    expansions, and shell parameter-expansion operators (such as
+    ``--output=/tmp/result``, ``cat</etc/passwd``, ``${X:-/etc/passwd}``,
+    ``{a,/etc/passwd}``, and ``${IFS}/etc/passwd``) so they cannot bypass the
+    workspace guard, while avoiding false matches on URL schemes (``://``).
     """
     posix_paths = re.findall(
-        r"(?:^|[\s|><&;=('\"])(/[^\s\"'>;|<&]+)",
+        r"(?:^|[\s|><&;=(\'\",+?{}\-]|:(?!//))(/[^\s\"'>;|<&}),]+)",
         command,
     )
     home_paths = re.findall(
-        r"(?:^|[\s|><&;=('\"])(~[^\s\"'>;|<&]*)",
+        r"(?:^|[\s|><&;=(\'\",+?{}\-]|:(?!//))(~[^\s\"'>;|<&}),]*)",
         command,
     )
     return posix_paths + home_paths

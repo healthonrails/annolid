@@ -375,7 +375,10 @@ class GoogleOAuthHelper:
     @classmethod
     def inspect_adc_status(cls) -> dict[str, Any]:
         adc_path = cls.default_adc_path()
-        exists = adc_path.is_file()
+        try:
+            exists = adc_path.is_file()
+        except OSError:
+            exists = False
         lib_available = cls.is_adc_library_available()
         cred_type = ""
         quota_project = ""

@@ -67,17 +67,23 @@ def resolve_command(command: str) -> Optional[str]:
     return None
 
 
-def ensure_node_env() -> dict[str, str]:
-    """Return a minimal env dict that includes the resolved node/npm bin dir.
+def ensure_node_env(*, sanitize: bool = False) -> dict[str, str]:
+    """Return an env dict that includes the resolved node/npm bin dir.
 
     If ``node`` is found via probing, its parent directory is prepended to
     ``PATH`` so that child processes (e.g. ``npx``) can also find
     sibling binaries like ``npm``.
 
-    Returns the current ``os.environ`` with the augmented PATH, or the
-    current environment unmodified if node is already on PATH.
+    When ``sanitize`` is True, host provider API keys, tokens, and signing
+    secrets are stripped via ``build_sanitized_env()`` before spawning external
+    subprocesses such as stdio MCP servers.
     """
-    env = dict(os.environ)
+    if sanitize:
+        from .shell_guard import build_sanitized_env
+
+        env = build_sanitized_env()
+    else:
+        env = dict(os.environ)
     node_path = resolve_command("node")
     if node_path is None:
         return env

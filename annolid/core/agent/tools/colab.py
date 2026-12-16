@@ -137,6 +137,11 @@ class GoogleColabTool(FunctionTool):
         )
         return ColabWorkflowService(
             auth_manager=auth,
+            home_dir=(
+                (self._allowed_dir / ".annolid_colab")
+                if self._allowed_dir is not None
+                else None
+            ),
             allowed_read_roots=self._allowed_read_roots,
         )
 
@@ -200,6 +205,13 @@ class GoogleColabTool(FunctionTool):
             if not job_id:
                 raise ValueError("pull_results requires `job_id`.")
             out_dir = self._check_write_path(kwargs.get("output_dir"))
+            if out_dir is None and self._allowed_dir is not None:
+                safe_job = Path(job_id).name
+                if not safe_job or safe_job in {".", ".."}:
+                    raise ValueError("Invalid job_id.")
+                out_dir = self._check_write_path(
+                    str(self._allowed_dir / "colab_outputs" / safe_job)
+                )
             rec = svc.pull_results(job_id, output_dir=out_dir)
             return rec.to_dict()
 

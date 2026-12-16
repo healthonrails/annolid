@@ -147,6 +147,21 @@ def _audit_secret_posture(
                 ),
             )
         )
+    if posture.get("shadowed_plaintext_paths"):
+        findings.append(
+            SecurityFinding(
+                check_id="shadowed-plaintext-config-secrets",
+                severity="high",
+                summary=(
+                    "Plaintext secrets remain in config.json alongside secret refs."
+                ),
+                details=", ".join(posture["shadowed_plaintext_paths"]),
+                recommendation=(
+                    "Remove residual plaintext secret values from config.json and "
+                    "rely solely on explicit secret refs."
+                ),
+            )
+        )
     if posture["unresolved_ref_paths"]:
         findings.append(
             SecurityFinding(
@@ -175,6 +190,7 @@ def _audit_private_filesystem_permissions(
     """Check and optionally tighten permissions on config, session, and OAuth files."""
     config_dir = config_path.parent
     if not _is_private_dir_mode(config_dir):
+        observed_mode = _mode_octal(config_dir)
         if fix and _chmod_if_exists(config_dir, 0o700):
             fixes_applied.append(f"chmod 700 {config_dir}")
         findings.append(
@@ -182,12 +198,13 @@ def _audit_private_filesystem_permissions(
                 check_id="config-dir-permissions",
                 severity="medium",
                 summary="Agent config directory is not private.",
-                details=f"{config_dir} mode={_mode_octal(config_dir)}",
+                details=f"{config_dir} mode={observed_mode}",
                 recommendation="Restrict the directory to mode 700.",
                 fixable=True,
             )
         )
     if config_path.exists() and not _is_private_file_mode(config_path):
+        observed_mode = _mode_octal(config_path)
         if fix and _chmod_if_exists(config_path, 0o600):
             fixes_applied.append(f"chmod 600 {config_path}")
         findings.append(
@@ -195,12 +212,13 @@ def _audit_private_filesystem_permissions(
                 check_id="config-file-permissions",
                 severity="medium",
                 summary="Agent config file is not private.",
-                details=f"{config_path} mode={_mode_octal(config_path)}",
+                details=f"{config_path} mode={observed_mode}",
                 recommendation="Restrict the file to mode 600.",
                 fixable=True,
             )
         )
     if secret_store_path.exists() and not _is_private_file_mode(secret_store_path):
+        observed_mode = _mode_octal(secret_store_path)
         if fix and _chmod_if_exists(secret_store_path, 0o600):
             fixes_applied.append(f"chmod 600 {secret_store_path}")
         findings.append(
@@ -208,12 +226,13 @@ def _audit_private_filesystem_permissions(
                 check_id="secret-store-permissions",
                 severity="medium",
                 summary="Local secret store is not private.",
-                details=f"{secret_store_path} mode={_mode_octal(secret_store_path)}",
+                details=f"{secret_store_path} mode={observed_mode}",
                 recommendation="Restrict the file to mode 600.",
                 fixable=True,
             )
         )
     if sessions_dir.exists() and not _is_private_dir_mode(sessions_dir):
+        observed_mode = _mode_octal(sessions_dir)
         if fix and _chmod_if_exists(sessions_dir, 0o700):
             fixes_applied.append(f"chmod 700 {sessions_dir}")
         findings.append(
@@ -221,7 +240,7 @@ def _audit_private_filesystem_permissions(
                 check_id="sessions-dir-permissions",
                 severity="medium",
                 summary="Agent sessions directory is not private.",
-                details=f"{sessions_dir} mode={_mode_octal(sessions_dir)}",
+                details=f"{sessions_dir} mode={observed_mode}",
                 recommendation="Restrict the directory to mode 700.",
                 fixable=True,
             )
@@ -291,6 +310,7 @@ def _audit_private_filesystem_permissions(
             and file_path.is_file()
             and not _is_private_file_mode(file_path)
         ):
+            observed_mode = _mode_octal(file_path)
             if fix and _chmod_if_exists(file_path, 0o600):
                 fixes_applied.append(f"chmod 600 {file_path}")
             findings.append(
@@ -298,7 +318,7 @@ def _audit_private_filesystem_permissions(
                     check_id=check_id,
                     severity="medium",
                     summary=f"{label} is not private.",
-                    details=f"{file_path} mode={_mode_octal(file_path)}",
+                    details=f"{file_path} mode={observed_mode}",
                     recommendation="Restrict the file to mode 600.",
                     fixable=True,
                 )

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import inspect
 import json
 import shlex
 import sys
@@ -217,6 +218,8 @@ def _append_supported_option(
     options = _option_strings(parser)
     for candidate in candidates:
         if candidate in options:
+            if any(tok == candidate or tok.startswith(f"{candidate}=") for tok in argv):
+                return True
             argv.extend([candidate, str(value)])
             return True
     return False
@@ -524,6 +527,14 @@ class AnnolidTrainStartTool(FunctionTool):
                 ensure_ascii=False,
             )
 
+        if self._allowed_dir is not None:
+            from .annolid_run import AnnolidRunTool
+
+            AnnolidRunTool(
+                allowed_dir=self._allowed_dir,
+                allowed_read_roots=self._allowed_read_roots,
+            )._validate_argv_paths(argv, working_dir=cwd, allow_mutation=True)
+
         python_exec = _resolve_training_python(cwd)
         command = " ".join(
             [
@@ -534,13 +545,26 @@ class AnnolidTrainStartTool(FunctionTool):
             ]
         )
 
+        from .shell_guard import build_sanitized_env
+
+        sanitized_env = build_sanitized_env(self._allowed_dir)
         manager = get_shell_session_manager()
+        start_kwargs: dict[str, Any] = {
+            "command": command,
+            "cwd": str(cwd),
+            "timeout_s": max(0.0, float(timeout_s)),
+        }
         try:
-            session = await manager.start(
-                command=command,
-                cwd=str(cwd),
-                timeout_s=max(0.0, float(timeout_s)),
-            )
+            start_sig = inspect.signature(manager.start)
+            if "env" in start_sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in start_sig.parameters.values()
+            ):
+                start_kwargs["env"] = sanitized_env
+        except (TypeError, ValueError):
+            start_kwargs["env"] = sanitized_env
+        try:
+            session = await manager.start(**start_kwargs)
         except Exception as exc:
             return json.dumps(
                 {
@@ -583,6 +607,8 @@ class AnnolidTrainStartTool(FunctionTool):
         text = str(raw_path or "").strip()
         if not text:
             return self._allowed_dir or Path.cwd().resolve()
+        if self._allowed_dir is not None:
+            return _resolve_write_path(text, allowed_dir=self._allowed_dir)
         return _resolve_read_path(
             text,
             allowed_dir=self._allowed_dir,

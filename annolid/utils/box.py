@@ -14,6 +14,8 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib import error, parse, request
 
+from annolid.utils.safe_http import safe_urlopen
+
 BOX_AUTHORIZE_BASE_URL = "https://account.box.com"
 BOX_AUTHORIZE_URL = f"{BOX_AUTHORIZE_BASE_URL}/api/oauth2/authorize"
 BOX_TOKEN_URL = "https://api.box.com/oauth2/token"
@@ -260,7 +262,15 @@ def _oauth_token_request(
 def _send_request(*, req: request.Request, timeout_s: float) -> Any:
     _validate_box_endpoint_url(req.full_url, allow_loopback_http=True)
     try:
-        with request.urlopen(req, timeout=max(1.0, float(timeout_s or 30.0))) as resp:  # noqa: S310
+        with safe_urlopen(
+            req,
+            timeout=max(1.0, float(timeout_s or 30.0)),
+            allowed_schemes=("http", "https"),
+            allow_private=False,
+            allow_loopback=True,
+            allow_http_only_for_loopback=True,
+            urlopen_func=request.urlopen,
+        ) as resp:
             body = _read_bounded_bytes(resp, max_bytes=_MAX_BOX_JSON_BYTES)
     except error.HTTPError as exc:
         body = _read_bounded_bytes(exc, max_bytes=_MAX_BOX_ERROR_BYTES)
@@ -523,7 +533,15 @@ class BoxApiClient:
             headers=req_headers,
         )
         try:
-            with request.urlopen(req, timeout=self.timeout_s) as resp:  # noqa: S310
+            with safe_urlopen(
+                req,
+                timeout=self.timeout_s,
+                allowed_schemes=("http", "https"),
+                allow_private=False,
+                allow_loopback=True,
+                allow_http_only_for_loopback=True,
+                urlopen_func=request.urlopen,
+            ) as resp:
                 return _read_bounded_bytes(resp, max_bytes=_MAX_BOX_DOWNLOAD_BYTES)
         except error.HTTPError as exc:
             body = _read_bounded_bytes(exc, max_bytes=_MAX_BOX_ERROR_BYTES)

@@ -573,7 +573,7 @@ async def _ensure_mcp_browser_session(mcp_servers: Dict[str, Any]) -> Optional[A
                     )
                     await stack.aclose()
                     return None
-                server_env = ensure_node_env()
+                server_env = ensure_node_env(sanitize=True)
                 if c.env:
                     server_env.update(c.env)
                 params = StdioServerParameters(

@@ -120,6 +120,9 @@ def _is_forbidden_identifier(name: str) -> bool:
 
 def _validate_sandbox_ast(tree: ast.AST) -> None:
     match_class_cls = getattr(ast, "MatchClass", None)
+    match_as_cls = getattr(ast, "MatchAs", None)
+    match_star_cls = getattr(ast, "MatchStar", None)
+    match_mapping_cls = getattr(ast, "MatchMapping", None)
     for node in ast.walk(tree):
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             raise SandboxExecutionError(
@@ -173,6 +176,29 @@ def _validate_sandbox_ast(tree: ast.AST) -> None:
                     raise SandboxExecutionError(
                         f"Disallowed match attribute in sandboxed analysis: {attr_name!r}"
                     )
+        if match_as_cls is not None and isinstance(node, match_as_cls) and node.name:
+            if _is_forbidden_identifier(str(node.name)):
+                raise SandboxExecutionError(
+                    f"Disallowed match binding name in sandboxed analysis: {node.name!r}"
+                )
+        if (
+            match_star_cls is not None
+            and isinstance(node, match_star_cls)
+            and node.name
+        ):
+            if _is_forbidden_identifier(str(node.name)):
+                raise SandboxExecutionError(
+                    f"Disallowed match star binding name in sandboxed analysis: {node.name!r}"
+                )
+        if (
+            match_mapping_cls is not None
+            and isinstance(node, match_mapping_cls)
+            and node.rest
+        ):
+            if _is_forbidden_identifier(str(node.rest)):
+                raise SandboxExecutionError(
+                    f"Disallowed match mapping rest name in sandboxed analysis: {node.rest!r}"
+                )
 
 
 def execute_generated_analysis(

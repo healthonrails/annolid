@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import webbrowser
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -384,6 +385,13 @@ class ColabAuthManager:
             url_opened = False
             code_submitted = False
             url_re = re.compile(r"(https://accounts\.google\.com/\S+)")
+            timed_out = threading.Event()
+            timeout_timer = threading.Timer(
+                300.0,
+                lambda: (timed_out.set(), self._terminate_subprocess(proc)),
+            )
+            timeout_timer.daemon = True
+            timeout_timer.start()
             try:
                 for line in proc.stdout:
                     lines.append(line)
@@ -418,7 +426,7 @@ class ColabAuthManager:
                             code_submitted = True
                             pasted = auth_code_callback(auth_url)
                             if not pasted or not str(pasted).strip():
-                                proc.terminate()
+                                self._terminate_subprocess(proc)
                                 raise ColabAuthRequiredError(
                                     "Google Colab sign-in was cancelled before entering the authorization code.",
                                     backend="cli",
@@ -430,10 +438,12 @@ class ColabAuthManager:
                             log_callback(
                                 "Enter the authorization code from your browser and press Enter:"
                             )
+                if timed_out.is_set():
+                    raise subprocess.TimeoutExpired(cmd, 300)
                 rc = int(proc.wait(timeout=300))
             finally:
-                if proc.poll() is None:
-                    proc.terminate()
+                timeout_timer.cancel()
+                self._terminate_subprocess(proc)
             output_text = "".join(lines).strip()
             if rc != 0:
                 if "invalid_grant" in output_text.lower():
@@ -520,15 +530,24 @@ class ColabAuthManager:
             )
             assert proc.stdout is not None
             lines_adc: list[str] = []
+            timed_out_adc = threading.Event()
+            timeout_timer_adc = threading.Timer(
+                300.0,
+                lambda: (timed_out_adc.set(), self._terminate_subprocess(proc)),
+            )
+            timeout_timer_adc.daemon = True
+            timeout_timer_adc.start()
             try:
                 for line in proc.stdout:
                     lines_adc.append(line)
                     if log_callback is not None:
                         log_callback(line.rstrip("\n"))
+                if timed_out_adc.is_set():
+                    raise subprocess.TimeoutExpired(cmd, 300)
                 rc = int(proc.wait(timeout=300))
             finally:
-                if proc.poll() is None:
-                    proc.terminate()
+                timeout_timer_adc.cancel()
+                self._terminate_subprocess(proc)
             detail = "".join(lines_adc).strip()
             if rc != 0:
                 hint = ""
@@ -556,6 +575,28 @@ class ColabAuthManager:
             f"Unsupported auth method {method!r}. "
             "Use one of: auto, personal, colab-cli, oauth2, drive, adc."
         )
+
+    @staticmethod
+    def _terminate_subprocess(proc: subprocess.Popen[str]) -> None:
+        if proc.poll() is not None:
+            return
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=3.0)
+        except TypeError:
+            proc.wait()
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=2.0)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
 
     def _colab_cli_python(self) -> Optional[str]:
         cli = self.find_colab_cli()

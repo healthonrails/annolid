@@ -328,6 +328,15 @@ class CodingHarnessManager:
                 meta.status = "closed"
                 meta.updated_at = _now_iso()
                 self._persist_meta(meta)
+                async with self._lock:
+                    closed_ids = [
+                        sid
+                        for sid, row in self._sessions.items()
+                        if row.status == "closed" and sid != meta.session_id
+                    ]
+                    if len(closed_ids) > 128:
+                        for stale_sid in closed_ids[:-128]:
+                            self._sessions.pop(stale_sid, None)
                 return
 
             meta.pending_messages = max(0, meta.pending_messages - 1)

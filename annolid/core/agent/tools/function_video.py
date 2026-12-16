@@ -1014,6 +1014,18 @@ class VideoRunModelInferenceTool(FunctionTool):
             ):
                 rendered_args.extend([chosen_output_flag, str(resolved_output_dir)])
 
+            if self._allowed_dir is not None:
+                from .annolid_run import AnnolidRunTool
+
+                AnnolidRunTool(
+                    allowed_dir=self._allowed_dir,
+                    allowed_read_roots=self._allowed_read_roots,
+                )._validate_argv_paths(
+                    ["predict", str(model), *rendered_args],
+                    working_dir=self._allowed_dir,
+                    allow_mutation=True,
+                )
+
             cmd = [
                 str(sys.executable),
                 "-m",
@@ -1040,14 +1052,18 @@ class VideoRunModelInferenceTool(FunctionTool):
                     }
                 )
 
+            from .shell_guard import build_sanitized_env
+
             cwd = (
                 str(Path(self._allowed_dir).expanduser().resolve())
                 if self._allowed_dir is not None
                 else None
             )
+            sanitized_env = build_sanitized_env(self._allowed_dir)
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 cwd=cwd,
+                env=sanitized_env,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
@@ -1058,6 +1074,8 @@ class VideoRunModelInferenceTool(FunctionTool):
             except asyncio.TimeoutError:
                 with contextlib.suppress(Exception):
                     proc.kill()
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
                 return json.dumps(
                     {
                         "ok": False,

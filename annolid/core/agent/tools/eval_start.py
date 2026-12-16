@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import json
 import shlex
 from pathlib import Path
@@ -279,13 +280,26 @@ class AnnolidEvalStartTool(FunctionTool):
                 ensure_ascii=False,
             )
 
+        from .shell_guard import build_sanitized_env
+
+        sanitized_env = build_sanitized_env(self._allowed_dir)
         manager = get_shell_session_manager()
+        start_kwargs: dict[str, Any] = {
+            "command": command,
+            "cwd": str(cwd),
+            "timeout_s": max(0.0, float(timeout_s)),
+        }
         try:
-            session = await manager.start(
-                command=command,
-                cwd=str(cwd),
-                timeout_s=max(0.0, float(timeout_s)),
-            )
+            start_sig = inspect.signature(manager.start)
+            if "env" in start_sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in start_sig.parameters.values()
+            ):
+                start_kwargs["env"] = sanitized_env
+        except (TypeError, ValueError):
+            start_kwargs["env"] = sanitized_env
+        try:
+            session = await manager.start(**start_kwargs)
         except Exception as exc:
             return json.dumps(
                 {
@@ -327,11 +341,72 @@ class AnnolidEvalStartTool(FunctionTool):
         text = str(raw_path or "").strip()
         if not text:
             return self._allowed_dir or Path.cwd().resolve()
+        if self._allowed_dir is not None:
+            return _resolve_write_path(text, allowed_dir=self._allowed_dir)
         return _resolve_read_path(
             text,
             allowed_dir=self._allowed_dir,
             allowed_read_roots=self._allowed_read_roots,
         )
+
+    def _validate_extra_tokens(self, tokens: Sequence[str], *, cwd: Path) -> None:
+        if self._allowed_dir is None or not tokens:
+            return
+        from .annolid_run import AnnolidRunTool
+
+        AnnolidRunTool(
+            allowed_dir=self._allowed_dir,
+            allowed_read_roots=self._allowed_read_roots,
+        )._validate_argv_paths(
+            ["eval", *(str(tok) for tok in tokens)],
+            working_dir=cwd,
+            allow_mutation=True,
+        )
+
+    def _validate_yolo_overrides(self, overrides: Sequence[str], *, cwd: Path) -> None:
+        if self._allowed_dir is None or not overrides:
+            return
+        from .annolid_run import AnnolidRunTool
+
+        write_keys = {
+            "project",
+            "save_dir",
+            "out",
+            "output",
+            "output_dir",
+            "report_dir",
+            "plot_dir",
+        }
+        read_keys = {
+            "data",
+            "model",
+            "weights",
+            "source",
+            "cfg",
+            "config",
+            "checkpoint",
+        }
+        for raw_item in overrides:
+            text = str(raw_item or "").strip()
+            if not text or "=" not in text:
+                continue
+            key, val = text.split("=", 1)
+            key_norm = key.strip().lower().replace("-", "_")
+            val_clean = val.strip()
+            if not val_clean:
+                continue
+            if key_norm in write_keys:
+                cand = Path(val_clean).expanduser()
+                resolved = (cand if cand.is_absolute() else (cwd / cand)).resolve()
+                _resolve_write_path(str(resolved), allowed_dir=self._allowed_dir)
+            elif key_norm in read_keys or AnnolidRunTool._is_path_like_value(val_clean):
+                cand = Path(val_clean).expanduser()
+                resolved = (cand if cand.is_absolute() else (cwd / cand)).resolve()
+                _resolve_read_path(
+                    str(resolved),
+                    allowed_dir=self._allowed_dir,
+                    allowed_read_roots=self._allowed_read_roots,
+                )
 
     def _build_dino_command(
         self,
@@ -415,6 +490,7 @@ class AnnolidEvalStartTool(FunctionTool):
                 argv.extend(["--auto-threshold-grid", str(auto_threshold_grid).strip()])
             if auto_threshold_per_keypoint:
                 argv.append("--auto-threshold-per-keypoint")
+        self._validate_extra_tokens(extra_args, cwd=cwd)
         for item in extra_args:
             token = str(item or "").strip()
             if token:
@@ -455,6 +531,7 @@ class AnnolidEvalStartTool(FunctionTool):
             if project
             else None
         )
+        self._validate_yolo_overrides(overrides, cwd=cwd)
         cmd = build_yolo_val_command(
             model=str(model_arg),
             data=_resolve_input_path(
@@ -542,6 +619,7 @@ class AnnolidEvalStartTool(FunctionTool):
                     str(_resolve_write_path(plot_dir, allowed_dir=self._allowed_dir)),
                 ]
             )
+        self._validate_extra_tokens(extra_args, cwd=cwd)
         for item in extra_args:
             token = str(item or "").strip()
             if token:

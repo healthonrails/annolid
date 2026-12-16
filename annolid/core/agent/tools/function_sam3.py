@@ -128,6 +128,16 @@ class Sam3AgentVideoTrackTool(FunctionTool):
             if not resolved_video.is_file():
                 return json.dumps({"ok": False, "error": f"Not a file: {video_path}"})
 
+            resolved_checkpoint: str | None = None
+            if checkpoint_path and str(checkpoint_path).strip():
+                resolved_checkpoint = str(
+                    _resolve_read_path(
+                        str(checkpoint_path),
+                        allowed_dir=self._allowed_dir,
+                        allowed_read_roots=self._allowed_read_roots,
+                    )
+                )
+
             resolved_output_dir: Path | None
             if output_dir:
                 resolved_output_dir = _resolve_write_path(
@@ -164,7 +174,7 @@ class Sam3AgentVideoTrackTool(FunctionTool):
                         "config": {
                             "window_size": int(window_size),
                             "stride": int(stride) if stride is not None else None,
-                            "checkpoint_path": checkpoint_path,
+                            "checkpoint_path": resolved_checkpoint,
                             "propagation_direction": propagation_direction,
                             "device": device,
                             "agent_det_thresh": float(agent_det_thresh),
@@ -207,7 +217,7 @@ class Sam3AgentVideoTrackTool(FunctionTool):
                 window_size=int(window_size),
                 stride=int(stride) if stride is not None else None,
                 output_dir=str(resolved_output_dir) if resolved_output_dir else None,
-                checkpoint_path=checkpoint_path,
+                checkpoint_path=resolved_checkpoint,
                 propagation_direction=str(propagation_direction),
                 device=device,
                 score_threshold_detection=score_threshold_detection,
@@ -240,7 +250,7 @@ class Sam3AgentVideoTrackTool(FunctionTool):
                 "config": {
                     "window_size": int(window_size),
                     "stride": int(stride) if stride is not None else None,
-                    "checkpoint_path": checkpoint_path,
+                    "checkpoint_path": resolved_checkpoint,
                     "propagation_direction": propagation_direction,
                     "device": device,
                     "agent_det_thresh": float(agent_det_thresh),

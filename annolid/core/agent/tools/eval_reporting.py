@@ -11,6 +11,7 @@ import numpy as np
 import yaml
 
 from .common import (
+    _is_within_root,
     _normalize_allowed_read_roots,
     _resolve_read_path,
     _resolve_write_path,
@@ -587,14 +588,27 @@ def _resolve_yolo_eval_type(
     return "bbox"
 
 
+def _is_path_allowed_for_read(path: Path, allowed_read_roots: Sequence[Path]) -> bool:
+    if not allowed_read_roots:
+        return True
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return False
+    return any(_is_within_root(resolved, root) for root in allowed_read_roots)
+
+
 def _resolve_yolo_annotation_json(
     *,
     root: Path,
     split: str,
     eval_type: str,
+    allowed_read_roots: Sequence[Path] = (),
 ) -> Optional[Path]:
     args_path = root / "args.yaml"
-    if not args_path.exists():
+    if not args_path.exists() or not _is_path_allowed_for_read(
+        args_path, allowed_read_roots
+    ):
         return None
     try:
         args_payload = _read_yaml(args_path)
@@ -606,7 +620,11 @@ def _resolve_yolo_annotation_json(
     data_path = Path(str(data_value)).expanduser()
     if not data_path.is_absolute():
         data_path = (args_path.parent / data_path).resolve()
-    if not data_path.exists():
+    else:
+        data_path = data_path.resolve()
+    if not data_path.exists() or not _is_path_allowed_for_read(
+        data_path, allowed_read_roots
+    ):
         return None
 
     dataset_root: Optional[Path] = None
@@ -619,13 +637,17 @@ def _resolve_yolo_annotation_json(
         if base_path:
             base = Path(str(base_path)).expanduser()
             dataset_root = (
-                base if base.is_absolute() else (data_path.parent / base).resolve()
+                base.resolve()
+                if base.is_absolute()
+                else (data_path.parent / base).resolve()
             )
         else:
             dataset_root = data_path.parent
     else:
         dataset_root = data_path
-    if dataset_root is None:
+    if dataset_root is None or not _is_path_allowed_for_read(
+        dataset_root, allowed_read_roots
+    ):
         return None
 
     split_name = str(split or args_payload.get("split") or "val").strip() or "val"
@@ -636,7 +658,9 @@ def _resolve_yolo_annotation_json(
         else [annotations_dir / f"instances_{split_name}.json"]
     )
     for candidate in candidates:
-        if candidate.exists():
+        if candidate.exists() and _is_path_allowed_for_read(
+            candidate, allowed_read_roots
+        ):
             return candidate.resolve()
     return None
 
@@ -767,11 +791,18 @@ def _bootstrap_coco_metric_intervals(
     }
 
 
-def _find_first(root: Path, patterns: Iterable[str]) -> list[str]:
+def _find_first(
+    root: Path,
+    patterns: Iterable[str],
+    *,
+    allowed_read_roots: Sequence[Path] = (),
+) -> list[str]:
     found: list[str] = []
     seen: set[str] = set()
     for pattern in patterns:
         for path in sorted(root.rglob(pattern)):
+            if not _is_path_allowed_for_read(path, allowed_read_roots):
+                continue
             key = str(path.resolve())
             if key in seen or not path.is_file():
                 continue
@@ -819,7 +850,9 @@ def _detect_report_source(path: Path, explicit_family: str) -> tuple[str, Path]:
     return "generic_run", path
 
 
-def _collect_run_artifacts(root: Path) -> list[str]:
+def _collect_run_artifacts(
+    root: Path, *, allowed_read_roots: Sequence[Path] = ()
+) -> list[str]:
     if not root.exists() or not root.is_dir():
         return []
     return _find_first(
@@ -838,6 +871,7 @@ def _collect_run_artifacts(root: Path) -> list[str]:
             "paper_metrics*.csv",
             "paper_metrics*.tex",
         ),
+        allowed_read_roots=allowed_read_roots,
     )
 
 
@@ -1046,6 +1080,7 @@ def _build_yolo_report(
     split: str,
     bootstrap_samples: int = 200,
     bootstrap_seed: int = 0,
+    allowed_read_roots: Sequence[Path] = (),
 ) -> Dict[str, object]:
     csv_path = source_path if source_path.is_file() else source_path / "results.csv"
     rows = _read_csv_rows(csv_path)
@@ -1076,6 +1111,7 @@ def _build_yolo_report(
                     root=root,
                     split=split,
                     eval_type=eval_type,
+                    allowed_read_roots=allowed_read_roots,
                 )
                 if annotation_json is not None:
                     ci_map = _bootstrap_coco_metric_intervals(
@@ -1225,7 +1261,7 @@ def _build_yolo_report(
         csv_row=csv_row,
         metadata=metadata,
         summary=summary,
-        artifacts=_collect_run_artifacts(root),
+        artifacts=_collect_run_artifacts(root, allowed_read_roots=allowed_read_roots),
         quality_checks=quality_checks,
     )
 
@@ -1236,6 +1272,7 @@ def _build_behavior_report(
     dataset_name: str,
     model_name: str,
     split: str,
+    allowed_read_roots: Sequence[Path] = (),
 ) -> Dict[str, object]:
     json_path = source_path if source_path.is_file() else source_path / "metrics.json"
     payload = _read_json(json_path)
@@ -1421,7 +1458,7 @@ def _build_behavior_report(
         csv_row=csv_row,
         metadata=metadata,
         summary={"test_metrics": test_metrics},
-        artifacts=_collect_run_artifacts(root),
+        artifacts=_collect_run_artifacts(root, allowed_read_roots=allowed_read_roots),
         per_class_rows=per_class_rows,
         quality_checks=quality_checks,
     )
@@ -1442,6 +1479,7 @@ def build_model_eval_report(
     citation_hallucinated_max: int = 0,
     citation_suspicious_rate_warn: float = 0.20,
     citation_integrity_min_warn: float = 0.60,
+    allowed_read_roots: Sequence[Path] = (),
 ) -> Dict[str, object]:
     family, resolved_source = _detect_report_source(
         Path(source_path).expanduser().resolve(), model_family
@@ -1465,6 +1503,7 @@ def build_model_eval_report(
             split=split_name,
             bootstrap_samples=bootstrap_samples,
             bootstrap_seed=bootstrap_seed,
+            allowed_read_roots=allowed_read_roots,
         )
     elif family == "behavior_classifier":
         report = _build_behavior_report(
@@ -1472,6 +1511,7 @@ def build_model_eval_report(
             dataset_name=ds_name,
             model_name=mdl_name,
             split=split_name,
+            allowed_read_roots=allowed_read_roots,
         )
     else:
         raise ValueError(
@@ -1643,6 +1683,7 @@ class AnnolidEvalReportTool(FunctionTool):
                 citation_hallucinated_max=int(citation_hallucinated_max),
                 citation_suspicious_rate_warn=float(citation_suspicious_rate_warn),
                 citation_integrity_min_warn=float(citation_integrity_min_warn),
+                allowed_read_roots=self._allowed_read_roots,
             )
             if str(report_dir or "").strip():
                 if not allow_mutation:

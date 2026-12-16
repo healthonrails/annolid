@@ -1456,7 +1456,9 @@ def _dispatch_operator_commands(
             p = argparse.ArgumentParser(prog="annolid-run update rollback")
             p.add_argument("--project", default="annolid")
             p.add_argument(
-                "--install-mode", choices=("package", "source"), default="package"
+                "--install-mode",
+                choices=("package", "source", "frozen"),
+                default="package",
             )
             p.add_argument("--previous-version", required=True)
             p.add_argument("--execute", action="store_true")

@@ -153,19 +153,31 @@ class DetectionResult:
         return result
 
 
+_MAX_METADATA_BYTES = 1 * 1024 * 1024  # 1 MiB cap for YAML headers
+_MAX_BINARY_BYTES = 128 * 1024 * 1024  # 128 MiB cap for raw image planes
+
+
 def _load_tree_config_yaml():
-    try:
-        from tree_config.utils import (
-            get_yaml,
-            yaml_dumps as orig_yaml_dumps,
-            yaml_loads as orig_yaml_loads,
-        )
-    except Exception as exc:
-        raise RuntimeError(
-            "Remote video protocol requires optional dependency 'tree_config'. "
-            "Install Annolid with the `remote_video` extra or use a local camera/stream source."
-        ) from exc
-    return get_yaml, orig_yaml_loads, orig_yaml_dumps
+    import yaml
+
+    def _to_safe_yaml_obj(obj: Any) -> Any:
+        if isinstance(obj, tuple):
+            return [_to_safe_yaml_obj(item) for item in obj]
+        if isinstance(obj, list):
+            return [_to_safe_yaml_obj(item) for item in obj]
+        if isinstance(obj, dict):
+            return {k: _to_safe_yaml_obj(v) for k, v in obj.items()}
+        return obj
+
+    def _safe_yaml_loads(value: str, get_yaml_obj=None):
+        del get_yaml_obj
+        return yaml.safe_load(value)
+
+    def _safe_yaml_dumps(value: Any, get_yaml_obj=None) -> str:
+        del get_yaml_obj
+        return yaml.safe_dump(_to_safe_yaml_obj(value))
+
+    return None, _safe_yaml_loads, _safe_yaml_dumps
 
 
 class NetworkProtocolHandler:
@@ -234,7 +246,17 @@ class NetworkProtocolHandler:
 
     def decode_data(self, msg_buff: bytes, msg_len: Tuple[int, int]):
         """Decodes buffer data with validation."""
-        n, bin_n = msg_len
+        n, bin_n = int(msg_len[0]), int(msg_len[1])
+        if n <= 0 or bin_n < 0:
+            raise ValueError(f"Invalid message lengths (metadata={n}, binary={bin_n}).")
+        if n > _MAX_METADATA_BYTES:
+            raise ValueError(
+                f"Metadata payload ({n} bytes) exceeds safety limit ({_MAX_METADATA_BYTES} bytes)."
+            )
+        if bin_n > _MAX_BINARY_BYTES:
+            raise ValueError(
+                f"Binary payload ({bin_n} bytes) exceeds safety limit ({_MAX_BINARY_BYTES} bytes)."
+            )
         if not (n + bin_n == len(msg_buff)):
             raise ValueError(
                 f"Buffer length mismatch: expected {n + bin_n}, got {len(msg_buff)}"
@@ -242,13 +264,31 @@ class NetworkProtocolHandler:
 
         try:
             data_str = msg_buff[:n].decode("utf8")
-            msg, value = self.yaml_loads(data_str)
+            decoded = self.yaml_loads(data_str)
+            if not isinstance(decoded, (list, tuple)) or len(decoded) != 2:
+                raise ValueError(
+                    "Malformed network message payload: expected 2-element sequence."
+                )
+            msg, value = decoded
 
             if msg == "image":
                 bin_data = msg_buff[n:]
+                if not isinstance(value, (list, tuple)) or len(value) != 5:
+                    raise ValueError(
+                        "Malformed image message payload: expected 5 fields."
+                    )
                 planes_sizes, pix_fmt, size, linesize, metadata = value
-                starts = list(accumulate([0] + list(planes_sizes[:-1])))
-                ends = accumulate(planes_sizes)
+                if not isinstance(planes_sizes, (list, tuple)) or not planes_sizes:
+                    raise ValueError(
+                        "Malformed image message payload: invalid planes_sizes."
+                    )
+                plane_lens = [int(sz) for sz in planes_sizes]
+                if any(sz < 0 for sz in plane_lens) or sum(plane_lens) > len(bin_data):
+                    raise ValueError(
+                        "Malformed image message payload: plane sizes exceed binary payload length."
+                    )
+                starts = list(accumulate([0] + plane_lens[:-1]))
+                ends = accumulate(plane_lens)
                 planes = [bin_data[s:e] for s, e in zip(starts, ends)]
                 value = (planes, pix_fmt, size, linesize, metadata)
 

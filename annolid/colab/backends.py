@@ -398,6 +398,26 @@ class ColabCliBackend:
         )
         assert proc.stdout is not None
         lines: list[str] = []
+        done_event = threading.Event()
+        cancel_watcher: Optional[threading.Thread] = None
+        if cancel_event is not None:
+
+            def _watch_cancel() -> None:
+                while not done_event.is_set():
+                    if cancel_event.wait(0.1):
+                        if proc.poll() is None:
+                            try:
+                                proc.terminate()
+                            except OSError:
+                                pass
+                        return
+
+            cancel_watcher = threading.Thread(
+                target=_watch_cancel,
+                name="colab-cli-cancel-watch",
+                daemon=True,
+            )
+            cancel_watcher.start()
         try:
             for line in proc.stdout:
                 lines.append(line)
@@ -405,8 +425,13 @@ class ColabCliBackend:
                 if cancel_event is not None and cancel_event.is_set():
                     proc.terminate()
                     raise InterruptedError("Colab CLI execution cancelled by user.")
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("Colab CLI execution cancelled by user.")
             rc = int(proc.wait())
         finally:
+            done_event.set()
+            if cancel_watcher is not None:
+                cancel_watcher.join(timeout=0.5)
             if proc.poll() is None:
                 try:
                     proc.terminate()

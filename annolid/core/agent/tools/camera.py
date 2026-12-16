@@ -2,15 +2,18 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ipaddress
 import json
 import re
+import socket
 import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
 
 from annolid.gui.realtime_launch import parse_camera_source
+from annolid.utils.safe_http import is_loopback_host, normalize_ip, parse_ip_literal
 
 from .function_base import FunctionTool
 
@@ -40,6 +43,46 @@ def _normalize_stream_source(value: str) -> object:
     return parse_camera_source(text)
 
 
+_BLOCKED_CAMERA_HOSTS = frozenset(
+    {
+        "localhost",
+        "localhost.localdomain",
+        "metadata",
+        "metadata.google.internal",
+        "metadata.goog",
+        "instance-data",
+    }
+)
+
+
+def _redact_camera_source_display(value: object) -> str:
+    text = str(value if value != "" else 0)
+    if "://" not in text:
+        return text
+    try:
+        from annolid.realtime.sources import redact_stream_url_credentials
+
+        return redact_stream_url_credentials(text)
+    except Exception:
+        with contextlib.suppress(Exception):
+            parsed = urlsplit(text)
+            if parsed.username is not None or parsed.password is not None:
+                host = parsed.hostname or ""
+                if ":" in host and not host.startswith("["):
+                    host = f"[{host}]"
+                port_part = f":{parsed.port}" if parsed.port is not None else ""
+                netloc = f"***@{host}{port_part}"
+                return urlunsplit(
+                    (parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment)
+                )
+        return text
+
+
+def _is_ssrf_sensitive_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    norm = normalize_ip(addr)
+    return bool(norm.is_loopback or norm.is_link_local or norm.is_unspecified)
+
+
 def _validate_stream_source(value: object) -> tuple[bool, str]:
     if isinstance(value, int):
         if value < 0 or value > 9999:
@@ -60,6 +103,39 @@ def _validate_stream_source(value: object) -> tuple[bool, str]:
     scheme = text.split("://", 1)[0].strip().lower()
     if scheme not in {"rtsp", "rtsps", "rtp", "http", "https", "srt", "tcp", "udp"}:
         return False, f"Unsupported stream URL scheme: {scheme}"
+    parsed = urlsplit(text)
+    hostname = str(parsed.hostname or "").strip().lower().rstrip(".")
+    if not hostname:
+        return False, "camera_source URL must include a valid hostname."
+    if hostname in _BLOCKED_CAMERA_HOSTS or is_loopback_host(hostname):
+        return (
+            False,
+            f"Blocked loopback or metadata camera_source hostname: {hostname}",
+        )
+    literal = parse_ip_literal(hostname)
+    if literal is not None:
+        if _is_ssrf_sensitive_ip(literal):
+            return (
+                False,
+                f"Blocked loopback or link-local/metadata camera_source address: {literal}",
+            )
+    else:
+        try:
+            infos = socket.getaddrinfo(
+                hostname, None, socket.AF_UNSPEC, socket.SOCK_STREAM
+            )
+        except OSError:
+            infos = []
+        for info in infos:
+            try:
+                resolved = ipaddress.ip_address(info[4][0])
+            except (IndexError, ValueError):
+                continue
+            if _is_ssrf_sensitive_ip(resolved):
+                return (
+                    False,
+                    f"Blocked loopback or link-local/metadata resolved camera_source address: {resolved}",
+                )
     return True, ""
 
 
@@ -259,7 +335,7 @@ class CameraSnapshotTool(FunctionTool):
         probe_value = max(1, min(60, int(probe_frames)))
 
         source_value = _normalize_stream_source(camera_source)
-        source_display = str(source_value if source_value != "" else 0)
+        source_display = _redact_camera_source_display(source_value)
         is_valid, error = _validate_stream_source(source_value)
         if not is_valid:
             return json.dumps(

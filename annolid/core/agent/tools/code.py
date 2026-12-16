@@ -8,9 +8,16 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from .function_base import FunctionTool
-from .common import _is_probably_text_file, _iter_text_files, _resolve_read_path
+from .common import (
+    _is_probably_text_file,
+    _is_within_root,
+    _iter_text_files,
+    _normalize_allowed_read_roots,
+    _resolve_read_path,
+)
 
 logger = logging.getLogger(__name__)
+_MAX_CODE_FILE_BYTES = 5 * 1024 * 1024
 
 
 class CodeSearchTool(FunctionTool):
@@ -100,9 +107,21 @@ class CodeSearchTool(FunctionTool):
         else:
             return json.dumps({"error": f"Unsupported path: {path}", "path": path})
 
+        allowed_roots = _normalize_allowed_read_roots(
+            self._allowed_dir, self._allowed_read_roots
+        )
         results: list[dict[str, Any]] = []
         scanned_files = 0
         for file_path in candidates:
+            if allowed_roots:
+                try:
+                    resolved_file = file_path.resolve()
+                except OSError:
+                    continue
+                if not any(
+                    _is_within_root(resolved_file, root) for root in allowed_roots
+                ):
+                    continue
             rel_name = str(file_path.name)
             rel_path = str(file_path)
             try:
@@ -119,6 +138,11 @@ class CodeSearchTool(FunctionTool):
             if not Path(rel_name).match(file_glob):
                 continue
             if not file_path.is_file():
+                continue
+            try:
+                if file_path.stat().st_size > _MAX_CODE_FILE_BYTES:
+                    continue
+            except OSError:
                 continue
             if not _is_probably_text_file(file_path):
                 continue
@@ -255,6 +279,15 @@ class CodeExplainTool(FunctionTool):
                 }
             )
         try:
+            if file_path.stat().st_size > _MAX_CODE_FILE_BYTES:
+                return json.dumps(
+                    {
+                        "error": (
+                            f"File exceeds maximum allowed size ({_MAX_CODE_FILE_BYTES} bytes)."
+                        ),
+                        "path": str(file_path),
+                    }
+                )
             source = file_path.read_text(encoding="utf-8")
         except Exception as exc:
             return json.dumps({"error": str(exc), "path": str(file_path)})

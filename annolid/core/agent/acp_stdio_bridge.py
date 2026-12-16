@@ -116,13 +116,16 @@ class ACPStdioBridge:
                     # while long-running requests (like `prompt`) stay backgrounded.
                     await asyncio.sleep(0)
         finally:
-            if self._shutdown_requested:
-                for session in list(self._sessions.values()):
-                    pending = session.pending_prompt
-                    if pending is not None and not pending.done():
-                        pending.set_result({"stopReason": "cancelled"})
+            for session in list(self._sessions.values()):
+                pending = session.pending_prompt
+                if pending is not None and not pending.done():
+                    pending.set_result({"stopReason": "cancelled"})
             pending_tasks = list(self._request_tasks)
             if pending_tasks:
+                if not self._shutdown_requested:
+                    for task in pending_tasks:
+                        if not task.done():
+                            task.cancel()
                 await asyncio.gather(*pending_tasks, return_exceptions=True)
             self._manager.set_announce_callback(previous_callback)
         return 0
@@ -400,6 +403,9 @@ class ACPStdioBridge:
                     data={"session_id": session_id},
                 )
             if client_session is not None:
+                pending = client_session.pending_prompt
+                if pending is not None and not pending.done():
+                    pending.set_result({"stopReason": "cancelled"})
                 self._sessions.pop(client_session.session_id, None)
             return {"ok": True, "session_id": session_id, "closed": True}
         if method_name == "shutdown":

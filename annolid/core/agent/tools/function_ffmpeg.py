@@ -237,21 +237,27 @@ class VideoFFmpegProcessTool(FunctionTool):
             return json.dumps({"error": f"Not a file: {path}", "path": path})
 
         # --- resolve output ---
+        allowed = self._allowed_dir
+        allowed_resolved = (
+            allowed.expanduser().resolve() if allowed is not None else None
+        )
         if output_path:
             out_path = Path(output_path).expanduser().resolve()
         else:
             stem = video_path.stem
             suffix = "_processed.mp4"
-            out_path = video_path.parent / f"{stem}{suffix}"
+            if allowed_resolved is not None and not _is_within_root(
+                video_path.parent, allowed_resolved
+            ):
+                out_path = allowed_resolved / f"{stem}{suffix}"
+            else:
+                out_path = video_path.parent / f"{stem}{suffix}"
 
-        # Validate write permissions. We allow writing to the default workspace
-        # (allowed_dir) or right next to the allowed input video.
+        # Validate write permissions. When sandboxed (`allowed_dir` is set),
+        # only allow writes inside `allowed_dir` — never into read-only input roots.
         is_allowed = False
-        allowed = self._allowed_dir
-        if allowed is not None and _is_within_root(
-            out_path, allowed.expanduser().resolve()
-        ):
-            is_allowed = True
+        if allowed_resolved is not None:
+            is_allowed = _is_within_root(out_path, allowed_resolved)
         elif _is_within_root(out_path, video_path.parent):
             is_allowed = True
 
