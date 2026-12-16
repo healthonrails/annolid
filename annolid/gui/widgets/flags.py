@@ -1,4 +1,4 @@
-from qtpy import QtCore, QtWidgets
+from qtpy import QtCore, QtGui, QtWidgets
 from qtpy.QtCore import Qt
 from qtpy.QtGui import QKeySequence
 from qtpy.QtWidgets import (
@@ -346,14 +346,13 @@ class FlagTableWidget(QtWidgets.QWidget):
         layout.addWidget(self._table, 1)
         layout.addLayout(buttons_layout)
 
-        # add keyboard shortcuts
+        # add keyboard shortcuts (Ctrl+S is handled via ShortcutOverride/KeyPress
+        # so it never triggers Qt Ambiguous shortcut overload with MainWindow Ctrl+S).
         shortcuts = [
             # “S” calls handle_start_button on whatever row is focused.
             ("S", lambda: self._trigger_start_on_current_row()),
             # “E” calls handle_end_button on the focused row.
             ("E", lambda: self._trigger_end_on_current_row()),
-            # “Ctrl+S” saves all flags.
-            ("Ctrl+S", self.save_all_flags),  # save flags
             # “Ctrl+D” deletes the selected row.
             ("Ctrl+D", self.remove_selected_row),  # delete selected
             # “Ctrl+L” clears the entire table after confirmation.
@@ -363,6 +362,23 @@ class FlagTableWidget(QtWidgets.QWidget):
             sc = QShortcut(QKeySequence(seq), self)
             sc.setContext(Qt.WidgetWithChildrenShortcut)
             sc.activated.connect(handler)
+
+    def event(self, event):
+        if (
+            event.type() == QtCore.QEvent.ShortcutOverride
+            and isinstance(event, QtGui.QKeyEvent)
+            and event.matches(QKeySequence.Save)
+        ):
+            event.accept()
+            return True
+        return super().event(event)
+
+    def keyPressEvent(self, event):
+        if event.matches(QKeySequence.Save):
+            self.save_all_flags()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def _trigger_start_on_current_row(self):
         row = self._table.currentRow()

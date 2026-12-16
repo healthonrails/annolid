@@ -180,7 +180,9 @@ class AnalysisStudioTabsMixin:
             "Export track_qc_report.json, track_qc_issues.csv, and track_qc_review_queue.csv"
         )
         self.tqc_export_btn.setEnabled(False)
-        self.tqc_export_btn.clicked.connect(self._export_track_qc_bundle)
+        self.tqc_export_btn.clicked.connect(
+            lambda _checked=False: self._export_track_qc_bundle()
+        )
 
         self.tqc_queue_btn = QtWidgets.QPushButton("Send to Queue", page)
         self.tqc_queue_btn.setToolTip(
@@ -535,7 +537,7 @@ class AnalysisStudioTabsMixin:
         )
         self.export_time_budget_svg_btn.setEnabled(False)
         self.export_time_budget_svg_btn.clicked.connect(
-            self._export_behavior_time_budget_svg
+            lambda _checked=False: self._export_behavior_time_budget_svg()
         )
         self.export_transitions_btn = QtWidgets.QPushButton(
             "Export Transitions SVG / DOT…", page
@@ -580,7 +582,9 @@ class AnalysisStudioTabsMixin:
             "Export Ethogram QC report JSON and issues CSV"
         )
         self.export_beh_qc_btn.setEnabled(False)
-        self.export_beh_qc_btn.clicked.connect(self._export_behavior_qc_report)
+        self.export_beh_qc_btn.clicked.connect(
+            lambda _checked=False: self._export_behavior_qc_report()
+        )
 
         qc_ctrl.addWidget(self.beh_use_project_schema_cb)
         qc_ctrl.addWidget(self.beh_strict_schema_cb)
@@ -612,14 +616,16 @@ class AnalysisStudioTabsMixin:
         )
         self.export_boris_formats_btn.setEnabled(False)
         self.export_boris_formats_btn.clicked.connect(
-            self._export_behavior_ecosystem_formats
+            lambda _checked=False: self._export_behavior_ecosystem_formats()
         )
         self.export_beh_xlsx_btn = QtWidgets.QPushButton("Export Excel (.xlsx)…", page)
         self.export_beh_xlsx_btn.setToolTip(
             "Export multi-sheet Excel workbook (Time Budget, Binned, Latency, Co-occurrence, Transitions, Events)"
         )
         self.export_beh_xlsx_btn.setEnabled(False)
-        self.export_beh_xlsx_btn.clicked.connect(self._export_behavior_xlsx_workbook)
+        self.export_beh_xlsx_btn.clicked.connect(
+            lambda _checked=False: self._export_behavior_xlsx_workbook()
+        )
         boris_ctrl.addWidget(self.beh_include_modifiers_cb)
         boris_ctrl.addSpacing(10)
         boris_ctrl.addWidget(QtWidgets.QLabel("Latency Cue Ref(s):"))
@@ -889,10 +895,14 @@ class AnalysisStudioTabsMixin:
         )
         self.export_cohort_cmp_btn.clicked.connect(self._export_cohort_comparisons_csv)
         self.export_cohort_synthetic_btn.clicked.connect(
-            self._export_cohort_synthetic_budget_csv
+            lambda _checked=False: self._export_cohort_synthetic_budget_csv()
         )
-        self.export_cohort_report_btn.clicked.connect(self._export_cohort_report_bundle)
-        self.export_cohort_xlsx_btn.clicked.connect(self._export_cohort_xlsx_workbook)
+        self.export_cohort_report_btn.clicked.connect(
+            lambda _checked=False: self._export_cohort_report_bundle()
+        )
+        self.export_cohort_xlsx_btn.clicked.connect(
+            lambda _checked=False: self._export_cohort_xlsx_workbook()
+        )
 
         ctrl.addWidget(QtWidgets.QLabel("Analysis Unit:"))
         ctrl.addWidget(self.cohort_unit_combo)

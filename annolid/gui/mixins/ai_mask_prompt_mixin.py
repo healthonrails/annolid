@@ -15,12 +15,29 @@ from annolid.utils.qt2cv import convert_qt_image_to_rgb_cv_image
 class AiMaskPromptMixin:
     """AI mask render export and visual prompt extraction helpers."""
 
-    def _saveImageFile(self, filename):
-        image_filename = filename.replace(".json", ".png")
+    def _saveImageFile(self, filename, *, force_write: bool = False):
+        raw_path = Path(str(filename))
+        if raw_path.suffix.lower() == ".json":
+            image_path = raw_path.with_suffix(".png")
+        else:
+            image_path = raw_path
+        image_filename = str(image_path)
+
+        is_video_mode = bool(getattr(self, "video_file", None))
+        if not is_video_mode and not force_write:
+            existing_src = str(
+                getattr(self, "imagePath", None)
+                or getattr(self, "filename", None)
+                or ""
+            ).strip()
+            if existing_src and Path(existing_src).is_file():
+                return existing_src
+            if image_path.is_file():
+                return image_filename
+
         if self.imageData is None:
             return image_filename
-        image_path = Path(image_filename)
-        if bool(getattr(self, "video_file", None)) and image_path.is_file():
+        if is_video_mode and image_path.is_file():
             try:
                 if image_path.stat().st_size > 0:
                     return image_filename
@@ -28,7 +45,17 @@ class AiMaskPromptMixin:
                 pass
         try:
             saved = False
-            if isinstance(self.imageData, QtGui.QImage):
+            if isinstance(self.imageData, (bytes, bytearray)):
+                if not image_path.is_file() or image_path.stat().st_size == 0:
+                    image_path.parent.mkdir(parents=True, exist_ok=True)
+                    qimg = QtGui.QImage.fromData(bytes(self.imageData))
+                    if not qimg.isNull():
+                        writer = QtGui.QImageWriter(image_filename, b"png")
+                        writer.setCompression(1)
+                        saved = bool(writer.write(qimg))
+                else:
+                    saved = True
+            elif isinstance(self.imageData, QtGui.QImage):
                 writer = QtGui.QImageWriter(image_filename, b"png")
                 writer.setCompression(1)
                 saved = bool(writer.write(self.imageData))
@@ -38,7 +65,7 @@ class AiMaskPromptMixin:
                         image_filename,
                         writer.errorString(),
                     )
-            if not saved:
+            if not saved and hasattr(self.imageData, "save"):
                 saved = bool(self.imageData.save(image_filename))
             if not saved:
                 logger.warning(f"Failed to save seed image: {image_filename}")

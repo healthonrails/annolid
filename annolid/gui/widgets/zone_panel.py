@@ -94,12 +94,26 @@ class ZonePanelWidget(
             self._apply_theme_stylesheet()
 
     def _setup_shortcuts(self) -> None:
-        self._save_shortcut = QtWidgets.QShortcut(
-            QtGui.QKeySequence.Save,
-            self,
-        )
-        self._save_shortcut.setContext(QtCore.Qt.WidgetWithChildrenShortcut)
-        self._save_shortcut.activated.connect(self._save_active_tab_document)
+        # Handle Ctrl+S via ShortcutOverride/KeyPress so focusing Zone Studio
+        # never collides ambiguously with MainWindow's WindowShortcut Ctrl+S.
+        self._save_shortcut = None
+
+    def event(self, event: QtCore.QEvent) -> bool:
+        if (
+            event.type() == QtCore.QEvent.ShortcutOverride
+            and isinstance(event, QtGui.QKeyEvent)
+            and event.matches(QtGui.QKeySequence.Save)
+        ):
+            event.accept()
+            return True
+        return super().event(event)
+
+    def keyPressEvent(self, event: QtGui.QKeyEvent) -> None:
+        if event.matches(QtGui.QKeySequence.Save):
+            self._save_active_tab_document()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def _save_active_tab_document(self) -> None:
         if self.tabs.currentIndex() == 2:

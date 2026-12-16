@@ -419,7 +419,7 @@ a = Analysis(
         *_collect_tree_datas(ROOT, "annolid/core/agent/workspace", {".md", ".sh"}),
         ("annolid/icons/*", "annolid/icons"),
         ("annolid/gui/icons/*", "annolid/gui/icons"),
-        ("annolid/gui/assets/*", "annolid/gui/assets"),
+        ("annolid/gui/assets", "annolid/gui/assets"),
         *_collect_tree_datas(
             ROOT, "annolid/simulation/assets", {".json", ".npz", ".obj", ".png"}
         ),

@@ -676,6 +676,22 @@ def build_labelme_stub_payload(
     return stub
 
 
+_LABELME_STANDARD_RECORD_KEYS = frozenset(
+    {
+        "version",
+        "flags",
+        "shapes",
+        "imagePath",
+        "imageData",
+        "imageHeight",
+        "imageWidth",
+        "caption",
+        "otherData",
+        "frame",
+    }
+)
+
+
 def _record_to_labelme_payload(record: Dict[str, Any]) -> Dict[str, Any]:
     payload: Dict[str, Any] = {
         "version": record.get("version") or "annolid",
@@ -687,6 +703,10 @@ def _record_to_labelme_payload(record: Dict[str, Any]) -> Dict[str, Any]:
         "imageWidth": record.get("imageWidth"),
         "caption": record.get("caption"),
     }
+
+    for key, value in record.items():
+        if key not in _LABELME_STANDARD_RECORD_KEYS:
+            payload[key] = value
 
     for key, value in (record.get("otherData") or {}).items():
         payload[key] = value

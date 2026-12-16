@@ -267,13 +267,20 @@ class PersistenceLifecycleMixin:
             return data
 
         shapes = [format_shape(item.shape()) for item in self.labelList]
-        flags = {}
+        flags: dict[str, bool] = {}
+        existing_lf = getattr(self, "labelFile", None)
+        existing_lf_flags = getattr(existing_lf, "flags", None)
+        if isinstance(existing_lf_flags, dict):
+            for k, v in existing_lf_flags.items():
+                if k != NEGATIVE_FRAME_FLAG:
+                    flags[str(k)] = bool(v)
         if self.flag_widget:
-            flags = {
-                _flag: True
-                for _flag in self.flag_widget._get_existing_flag_names()
-                if self.is_behavior_active(self.frame_number, _flag)
-            }
+            for _flag in self.flag_widget._get_existing_flag_names():
+                active = bool(self.is_behavior_active(self.frame_number, _flag))
+                if active:
+                    flags[_flag] = True
+                elif _flag in flags:
+                    flags[_flag] = False
 
         skipped_overlay_labels: set[str] = set()
         skipped_resolver = getattr(
@@ -485,16 +492,23 @@ class PersistenceLifecycleMixin:
                 self.changed_json_stats[filename] >= 1
                 and self._pred_res_folder_suffix in filename
             ):
-                changed_folder = str(Path(filename).parent)
-                if "_edited" not in changed_folder:
-                    changed_folder = Path(changed_folder + "_edited")
+                parent_path = Path(filename).parent
+                if not parent_path.name.endswith("_edited"):
+                    changed_folder = parent_path.with_name(parent_path.name + "_edited")
                 else:
-                    changed_folder = Path(changed_folder)
-                if not changed_folder.exists():
-                    changed_folder.mkdir(exist_ok=True, parents=True)
-                changed_filename = changed_folder / Path(filename).name
-                _ = self.saveLabels(str(changed_filename), _is_backup_copy=True)
-                _ = self._saveImageFile(str(changed_filename.with_suffix(".png")))
+                    changed_folder = parent_path
+                if changed_folder != parent_path:
+                    if not changed_folder.exists():
+                        changed_folder.mkdir(exist_ok=True, parents=True)
+                    changed_filename = changed_folder / Path(filename).name
+                    backup_image_path = changed_filename.with_suffix(".png")
+                    prev_image_path = getattr(self, "imagePath", None)
+                    try:
+                        self.imagePath = str(backup_image_path)
+                        _ = self.saveLabels(str(changed_filename), _is_backup_copy=True)
+                    finally:
+                        self.imagePath = prev_image_path
+                    _ = self._saveImageFile(str(backup_image_path), force_write=True)
             stage_times["edited_copy"] = time.perf_counter() - stage_started
 
             stage_started = time.perf_counter()
@@ -910,7 +924,7 @@ class PersistenceLifecycleMixin:
                     if reply != QtWidgets.QMessageBox.Yes:
                         return False
                 if hasattr(self, "loadShapes"):
-                    self.loadShapes(zone_shapes, replace=True)
+                    self.loadShapes(zone_shapes, replace=True, preserve_caption=True)
                 else:
                     canvas.loadShapes(zone_shapes, replace=True)
 
@@ -1057,27 +1071,45 @@ class PersistenceLifecycleMixin:
                         )
                 logger.info("Label file is removed: {}".format(label_file))
 
-            frame_num = None
-            if getattr(self, "video_file", None) and getattr(
-                self, "video_results_folder", None
-            ):
-                frame_num = getattr(self, "frame_number", None)
-                if frame_num is not None and label_file:
-                    try:
-                        store = AnnotationStore.for_frame_path(Path(label_file))
-                        if store is not None and hasattr(
-                            store, "remove_frames_in_range"
-                        ):
+            frame_num = getattr(self, "frame_number", None)
+            if frame_num is None and label_file:
+                frame_num = AnnotationStore.frame_number_from_path(label_file)
+            if frame_num is not None and label_file:
+                try:
+                    store = AnnotationStore.for_frame_path(Path(label_file))
+                    if store is not None and store.store_path.exists():
+                        existing_rec = (
+                            store.get_frame_fast(int(frame_num))
+                            if hasattr(store, "get_frame_fast")
+                            else store.get_frame(int(frame_num))
+                        )
+                        existing_other = (
+                            existing_rec.get("otherData")
+                            if isinstance(existing_rec, dict)
+                            and isinstance(existing_rec.get("otherData"), dict)
+                            else {}
+                        )
+                        beh_payload = existing_other.get("annolid_behavior")
+                        has_behavior_events = isinstance(beh_payload, dict) and bool(
+                            beh_payload.get("events")
+                        )
+                        if has_behavior_events and hasattr(store, "update_frame"):
+                            scrubbed = dict(existing_rec)
+                            scrubbed["shapes"] = []
+                            scrubbed["flags"] = {}
+                            store.update_frame(int(frame_num), scrubbed)
+                            removed_any = True
+                        elif hasattr(store, "remove_frames_in_range"):
                             pruned = store.remove_frames_in_range(
                                 int(frame_num), int(frame_num)
                             )
                             removed_any = removed_any or bool(pruned)
-                    except Exception:
-                        logger.debug(
-                            "Failed pruning AnnotationStore frame %s during deleteFile",
-                            frame_num,
-                            exc_info=True,
-                        )
+                except Exception:
+                    logger.debug(
+                        "Failed pruning AnnotationStore frame %s during deleteFile",
+                        frame_num,
+                        exc_info=True,
+                    )
 
             if removed_any:
                 clear_caches = getattr(self, "_clear_frame_annotation_caches", None)
@@ -1131,16 +1163,28 @@ class PersistenceLifecycleMixin:
                                 frame_num,
                                 exc,
                             )
-                item = (
-                    self.fileListWidget.currentItem()
-                    if getattr(self, "fileListWidget", None) is not None
-                    else None
-                )
+                file_list_widget = getattr(self, "fileListWidget", None)
+                item = None
+                if file_list_widget is not None:
+                    target_norm = str(
+                        getattr(self, "imagePath", None)
+                        or getattr(self, "filename", None)
+                        or ""
+                    )
+                    if target_norm and hasattr(file_list_widget, "count"):
+                        for row_idx in range(file_list_widget.count()):
+                            cand = file_list_widget.item(row_idx)
+                            if cand is not None and cand.text() == target_norm:
+                                item = cand
+                                break
+                    if item is None:
+                        item = file_list_widget.currentItem()
                 if item:
-                    file_list_widget = getattr(self, "fileListWidget", None)
                     if isinstance(file_list_widget, QtCore.QObject):
                         with QtCore.QSignalBlocker(file_list_widget):
                             item.setData(Qt.UserRole, False)
+                            if item.flags() & Qt.ItemIsUserCheckable:
+                                item.setCheckState(Qt.Unchecked)
                             item.setForeground(
                                 QtGui.QBrush(QtGui.QColor(160, 160, 160))
                             )
@@ -1148,7 +1192,20 @@ class PersistenceLifecycleMixin:
                         item.setData(Qt.UserRole, False)
                         item.setForeground(QtGui.QBrush(QtGui.QColor(160, 160, 160)))
 
+                saved_filename = getattr(self, "filename", None)
+                saved_video_file = getattr(self, "video_file", None)
+                saved_frame_num = getattr(self, "frame_number", None)
                 self.resetState()
+                if saved_video_file and saved_frame_num is not None:
+                    setter = getattr(self, "set_frame_number", None)
+                    if callable(setter):
+                        setter(int(saved_frame_num))
+                elif (
+                    saved_filename
+                    and Path(str(saved_filename)).is_file()
+                    and callable(getattr(self, "loadFile", None))
+                ):
+                    self.loadFile(str(saved_filename))
 
     def setClean(self):
         self._cancel_auto_save()

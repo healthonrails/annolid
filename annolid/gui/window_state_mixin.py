@@ -146,7 +146,7 @@ class WindowStateMixin:
         try:
             canvas.restoreShape()
             if hasattr(self, "loadShapes"):
-                self.loadShapes(canvas.shapes, replace=True)
+                self.loadShapes(canvas.shapes, replace=True, preserve_caption=True)
             self._sync_negative_frame_after_history_restore()
         finally:
             canvas._restoring_history = False
@@ -162,7 +162,7 @@ class WindowStateMixin:
         try:
             canvas.redoShape()
             if hasattr(self, "loadShapes"):
-                self.loadShapes(canvas.shapes, replace=True)
+                self.loadShapes(canvas.shapes, replace=True, preserve_caption=True)
             self._sync_negative_frame_after_history_restore()
         finally:
             canvas._restoring_history = False

@@ -205,10 +205,6 @@ class BehaviorEventLogWidget(QtWidgets.QWidget):
         layout.addLayout(button_layout)
 
         self._shortcuts = [
-            QtWidgets.QShortcut(QKeySequence("Ctrl+Z"), self, self.undoRequested.emit),
-            QtWidgets.QShortcut(
-                QKeySequence("Ctrl+Shift+Z"), self, self.undoRequested.emit
-            ),
             QtWidgets.QShortcut(
                 QKeySequence("Ctrl+Backspace"), self, self._confirm_clear
             ),
@@ -216,6 +212,37 @@ class BehaviorEventLogWidget(QtWidgets.QWidget):
         for shortcut in self._shortcuts:
             shortcut.setContext(QtCore.Qt.WidgetWithChildrenShortcut)
         self._refresh()
+
+    @staticmethod
+    def _focus_is_text_input() -> bool:
+        focus = QtWidgets.QApplication.focusWidget()
+        return isinstance(
+            focus,
+            (
+                QtWidgets.QLineEdit,
+                QtWidgets.QTextEdit,
+                QtWidgets.QPlainTextEdit,
+                QtWidgets.QAbstractSpinBox,
+            ),
+        )
+
+    def event(self, event: QtCore.QEvent) -> bool:
+        if (
+            event.type() == QtCore.QEvent.ShortcutOverride
+            and isinstance(event, QtGui.QKeyEvent)
+            and event.matches(QKeySequence.Undo)
+            and not self._focus_is_text_input()
+        ):
+            event.accept()
+            return True
+        return super().event(event)
+
+    def keyPressEvent(self, event: QtGui.QKeyEvent) -> None:
+        if event.matches(QKeySequence.Undo) and not self._focus_is_text_input():
+            self.undoRequested.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def set_fps(self, fps: Optional[float]) -> None:
         if fps is not None and fps > 0:

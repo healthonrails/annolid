@@ -4,6 +4,7 @@ from qtpy import QtCore, QtWidgets
 from qtpy.QtCore import Qt
 
 from annolid.annotation.timestamps import convert_frame_number_to_time
+from annolid.utils.annotation_store import AnnotationStore
 from annolid.utils.logger import logger
 
 
@@ -60,7 +61,10 @@ class NavigationWorkflowMixin:
                     else getattr(self, "num_frames", 0) or 0
                 )
                 if 0 <= input_frame_number < page_count:
-                    self.setLargeImagePageNumber(input_frame_number)
+                    if hasattr(self, "requestLargeImagePageNumber"):
+                        self.requestLargeImagePageNumber(input_frame_number)
+                    else:
+                        self.setLargeImagePageNumber(input_frame_number)
                 else:
                     QtWidgets.QMessageBox.warning(
                         self,
@@ -91,7 +95,12 @@ class NavigationWorkflowMixin:
             self.behavior_controller.highlighted_mark is not None
             and self.frame_number == val
         ):
-            return f"Frame:{val},Time:{convert_frame_number_to_time(val)}"
+            video_fps = getattr(self, "fps", None)
+            if video_fps is not None and float(video_fps) > 0:
+                time_str = convert_frame_number_to_time(val, fps=float(video_fps))
+            else:
+                time_str = convert_frame_number_to_time(val)
+            return f"Frame:{val},Time:{time_str}"
         queue_widget = getattr(self, "frame_selection_queue_widget", None)
         if queue_widget is not None:
             try:
@@ -416,10 +425,29 @@ class NavigationWorkflowMixin:
         idx = curr_idx + step
         while 0 <= idx < len(visible_files):
             img_path = Path(visible_files[idx])
-            json_path = img_path.with_suffix(".json")
-            if json_path.is_file() and is_labeled_labelme_json(
-                json_path, include_negative=True
-            ):
+            get_label = getattr(self, "_getLabelFile", None)
+            if callable(get_label):
+                json_path = Path(get_label(str(img_path)))
+            else:
+                json_path = img_path.with_suffix(".json")
+            is_labeled = False
+            if json_path.is_file():
+                is_labeled = is_labeled_labelme_json(json_path, include_negative=True)
+            else:
+                frame_num = AnnotationStore.frame_number_from_path(json_path)
+                if frame_num is not None:
+                    store = AnnotationStore.for_frame_path(json_path)
+                    if store.store_path.exists() and store.has_frame_fast(frame_num):
+                        rec = store.get_frame_fast(frame_num)
+                        if isinstance(rec, dict) and (
+                            rec.get("shapes")
+                            or (
+                                isinstance(rec.get("flags"), dict)
+                                and rec["flags"].get("_negative_frame")
+                            )
+                        ):
+                            is_labeled = True
+            if is_labeled:
                 self.filename = visible_files[idx]
                 self.loadFile(self.filename)
                 if hasattr(self, "_set_current_file_item"):

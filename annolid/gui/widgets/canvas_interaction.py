@@ -937,15 +937,19 @@ class CanvasInteractionMixin:
                     )
 
         if self.movingShape:
-            moved_target = self.hShape or (
-                self.selectedShapes[0] if self.selectedShapes else None
-            )
-            if moved_target is not None and self._has_shape_moved_since_backup(
-                moved_target
-            ):
-                self._mark_vlm_draft_shapes_manually_verified(
-                    [moved_target, *list(self.selectedShapes or ())]
-                )
+            candidates = []
+            if self.hShape is not None:
+                candidates.append(self.hShape)
+            for shape in list(self.selectedShapes or ()):
+                if not any(existing is shape for existing in candidates):
+                    candidates.append(shape)
+            moved_shapes = [
+                shape
+                for shape in candidates
+                if self._has_shape_moved_since_backup(shape)
+            ]
+            if moved_shapes:
+                self._mark_vlm_draft_shapes_manually_verified(moved_shapes)
                 self._shared_finalize_topology_edit()
                 self.storeShapes()
                 self.shapeMoved.emit()
@@ -1364,8 +1368,13 @@ class CanvasInteractionMixin:
                 self.snapping = True
         elif self.editing():
             if self.movingShape and self.selectedShapes:
-                if self._has_shape_moved_since_backup(self.selectedShapes[0]):
-                    self._mark_vlm_draft_shapes_manually_verified(self.selectedShapes)
+                moved_shapes = [
+                    shape
+                    for shape in self.selectedShapes
+                    if self._has_shape_moved_since_backup(shape)
+                ]
+                if moved_shapes:
+                    self._mark_vlm_draft_shapes_manually_verified(moved_shapes)
                     self._shared_finalize_topology_edit()
                     self.storeShapes()
                     self.shapeMoved.emit()

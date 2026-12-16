@@ -614,6 +614,8 @@ class FileDockMixin:
                     path_text,
                     exc_info=True,
                 )
+        if callable(getattr(self, "mayContinue", None)) and not self.mayContinue():
+            return
         self.loadFile(path_text)
 
     def _rename_selected_file_from_dock(self, item=None) -> None:

@@ -475,6 +475,8 @@ class ShapeEditingMixin:
         for shape in duplicated:
             if shape is not None and id(shape) not in existing_ids:
                 self.addLabel(shape, rebuild_unique=False)
+        if getattr(self, "large_image_view", None) is not None:
+            self.large_image_view.set_shapes(self.canvas.shapes)
         self._rebuild_unique_label_list()
         self.shapeSelectionChanged(duplicated)
         self.setDirty()

@@ -516,6 +516,8 @@ class FrameAnnotationCacheController:
             )
             if not store.store_path.exists():
                 return 0
+            if hasattr(store, "iter_frame_numbers_fast"):
+                return sum(1 for _ in store.iter_frame_numbers_fast())
             return len(list(store.iter_frames()))
         except Exception:
             return 0

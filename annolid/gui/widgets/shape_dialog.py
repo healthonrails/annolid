@@ -523,12 +523,26 @@ class ShapePropagationDialog(QtWidgets.QDialog):
         return result
 
     def _build_labelme_record(self, lf):
+        import base64
+        from annolid.annotation.shape_io import serialize_shape
+
+        serialized_shapes = [
+            serialize_shape(shape, include_point_labels=True)
+            for shape in (getattr(lf, "shapes", None) or [])
+        ]
+        raw_image_data = getattr(lf, "imageData", None)
+        if isinstance(raw_image_data, (bytes, bytearray)):
+            encoded_image_data: str | None = base64.b64encode(
+                bytes(raw_image_data)
+            ).decode("utf-8")
+        else:
+            encoded_image_data = raw_image_data
         return {
             "version": getattr(lf, "version", None) or "annolid",
             "flags": lf.flags or {},
-            "shapes": lf.shapes,
+            "shapes": serialized_shapes,
             "imagePath": lf.imagePath,
-            "imageData": lf.imageData,
+            "imageData": encoded_image_data,
             "imageHeight": getattr(lf, "imageHeight", None),
             "imageWidth": getattr(lf, "imageWidth", None),
             "caption": lf.caption,
@@ -536,6 +550,8 @@ class ShapePropagationDialog(QtWidgets.QDialog):
         }
 
     def _save_annotation_target(self, label_file, lf):
+        from annolid.annotation.shape_io import serialize_shape
+
         target_kind, store, frame = self._resolve_annotation_target(label_file)
         if target_kind == "store" and store is not None:
             if frame is None:
@@ -561,10 +577,14 @@ class ShapePropagationDialog(QtWidgets.QDialog):
                 store.update_frame(int(frame), record)
             return
 
+        serialized_shapes = [
+            serialize_shape(shape, include_point_labels=True)
+            for shape in (getattr(lf, "shapes", None) or [])
+        ]
         if isinstance(self._annotation_json_batch, dict):
             logger.debug("Saving frame via JSON file %s", label_file)
             self._annotation_json_batch[str(label_file)] = {
-                "shapes": lf.shapes,
+                "shapes": serialized_shapes,
                 "imagePath": lf.imagePath,
                 "imageHeight": getattr(lf, "imageHeight", None),
                 "imageWidth": getattr(lf, "imageWidth", None),
@@ -578,7 +598,7 @@ class ShapePropagationDialog(QtWidgets.QDialog):
         logger.info("Saving frame via JSON file %s", label_file)
         lf.save(
             label_file,
-            lf.shapes,
+            serialized_shapes,
             lf.imagePath,
             getattr(lf, "imageHeight", None),
             getattr(lf, "imageWidth", None),
@@ -864,7 +884,12 @@ class ShapePropagationDialog(QtWidgets.QDialog):
                 store = AnnotationStore(Path(store_path))
                 if not store.store_path.exists():
                     continue
-                frames = [int(frame) for frame in store.iter_frames()]
+                frame_iter = (
+                    store.iter_frame_numbers_fast()
+                    if hasattr(store, "iter_frame_numbers_fast")
+                    else store.iter_frames()
+                )
+                frames = [int(frame) for frame in frame_iter]
                 if frames:
                     return max(frames)
             except Exception:
@@ -887,7 +912,12 @@ class ShapePropagationDialog(QtWidgets.QDialog):
         try:
             store = AnnotationStore.for_frame_path(label_file)
             if store.store_path.exists():
-                frames = [int(frame) for frame in store.iter_frames()]
+                frame_iter = (
+                    store.iter_frame_numbers_fast()
+                    if hasattr(store, "iter_frame_numbers_fast")
+                    else store.iter_frames()
+                )
+                frames = [int(frame) for frame in frame_iter]
                 if frames:
                     return max(frames)
         except Exception:

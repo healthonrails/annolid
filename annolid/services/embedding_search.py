@@ -2148,7 +2148,18 @@ def index_folder_frames(
                 ann_file = p.with_suffix(".json")
                 frame_flags: Tuple[str, ...] = ()
                 caption = ""
-                if ann_file.is_file():
+                has_ann = ann_file.is_file()
+                if not has_ann:
+                    from annolid.utils.annotation_store import AnnotationStore
+
+                    frame_num = AnnotationStore.frame_number_from_path(ann_file)
+                    if frame_num is not None:
+                        store = AnnotationStore.for_frame_path(ann_file)
+                        has_ann = bool(
+                            store.store_path.exists()
+                            and store.has_frame_fast(frame_num)
+                        )
+                if has_ann:
                     try:
                         ann = load_labelme_json(ann_file)
                         raw_flags = ann.get("flags") or {}

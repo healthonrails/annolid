@@ -345,6 +345,7 @@ class Canvas(
         self.sam_mask = MaskShape()
         self.current = None
         self._ai_polygon_preview_cache = None
+        self._ai_mask_preview_cache = None
 
     # ------------------------------------------------------------------
     # Undo / Redo backup stacks
@@ -727,6 +728,10 @@ class Canvas(
             self.selectedShapesCopy = [s.copy() for s in self.selectedShapes]
             for copied in self.selectedShapesCopy:
                 copied.locked = False
+                if isinstance(getattr(copied, "other_data", None), dict):
+                    copied.other_data.pop("overlay_locked", None)
+                copied.shared_vertex_ids = []
+                copied.shared_edge_ids = []
             self.boundedShiftShapes(self.selectedShapesCopy)
             self.endMove(copy=True)
         return self.selectedShapes
@@ -762,6 +767,7 @@ class Canvas(
     def cancelCurrentDrawing(self, *, clear_sam_mask: bool = False) -> None:
         self.current = None
         self._ai_polygon_preview_cache = None
+        self._ai_mask_preview_cache = None
         if clear_sam_mask:
             self.sam_mask = MaskShape()
         self._clear_preview_line()
@@ -927,6 +933,7 @@ class Canvas(
         self.sam_mask = MaskShape()
         self.current = None
         self._ai_polygon_preview_cache = None
+        self._ai_mask_preview_cache = None
         self._clear_adjoining_source()
         self._clear_preview_line()
         self.setHiding(False)
@@ -957,19 +964,27 @@ class Canvas(
     def undoLastLine(self):
         if not self.shapes:
             return
+        if self.shapes[-1].is_locked():
+            return
         self._clearSharedBoundaryReshape()
         self.current = self.shapes.pop()
         if self.createMode != "polygonSAM":
             self.current.setOpen()
         if self.createMode in ["polygon", "linestrip"]:
-            self.line.points = [self.current[-1], self.current[0]]
+            if len(self.current) > 0:
+                self.line.points = [self.current[-1], self.current[0]]
+            else:
+                self._clear_preview_line()
         elif self.createMode in ["rectangle", "line", "circle"]:
             self.current.points = self.current.points[0:1]
         elif self.createMode in ["oriented_rectangle", "circle_3p"]:
             self.current.points = self.current.points[:2]
         elif self.createMode in ["point", "polygonSAM", "ai_polygon", "ai_mask"]:
             self.current = None
+        self._ai_polygon_preview_cache = None
+        self._ai_mask_preview_cache = None
         self.drawingPolygon.emit(self.current is not None)
+        self.update()
 
     def undoLastPoint(self):
         if not self.current or self.current.isClosed():
@@ -977,6 +992,7 @@ class Canvas(
         self._clearSharedBoundaryReshape()
         self.current.popPoint()
         self._ai_polygon_preview_cache = None
+        self._ai_mask_preview_cache = None
         if len(self.current) > 0:
             if len(self.line.points) >= 1:
                 self.line[0] = self.current[-1]
@@ -1098,6 +1114,7 @@ class Canvas(
         self.storeShapes()
         self.current = None
         self._ai_polygon_preview_cache = None
+        self._ai_mask_preview_cache = None
         self._clear_preview_line()
         self.sam_mask = MaskShape()
         self.hShape = None
@@ -1173,6 +1190,7 @@ class Canvas(
         self.visible = {}
         self.current = None
         self._ai_polygon_preview_cache = None
+        self._ai_mask_preview_cache = None
         self._clear_preview_line()
         self.hShape = None
         self.prevhShape = None

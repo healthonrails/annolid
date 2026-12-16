@@ -1363,9 +1363,17 @@ class TimelinePanel(QtWidgets.QWidget):
                 )
                 for subject in subjects
             ]
-            ranges = _build_ranges(events, group_by=("behavior", "subject"))
+            state_events = [
+                event
+                for event in events
+                if getattr(event, "event", None) != "point"
+                and event.behavior not in self._hidden_behaviors
+            ]
+            ranges = _build_ranges(state_events, group_by=("behavior", "subject"))
             timeline_events = []
             for behavior, subject, start, end in ranges:
+                if behavior in self._hidden_behaviors:
+                    continue
                 color = _color_from_getter(self._color_getter, behavior)
                 track_id = subject or "Subject 1"
                 timeline_events.append(
@@ -1395,7 +1403,7 @@ class TimelinePanel(QtWidgets.QWidget):
                         color=color,
                         kind="point",
                         behavior=event.behavior,
-                        subject=subj,
+                        subject=event.subject,
                     )
                 )
             return tracks, timeline_events
@@ -1414,9 +1422,17 @@ class TimelinePanel(QtWidgets.QWidget):
                             behaviors=(behavior,),
                         )
                     )
-            ranges = _build_ranges(events, group_by=("behavior", "subject"))
+            state_events = [
+                event
+                for event in events
+                if getattr(event, "event", None) != "point"
+                and event.behavior not in self._hidden_behaviors
+            ]
+            ranges = _build_ranges(state_events, group_by=("behavior", "subject"))
             timeline_events = []
             for behavior, subject, start, end in ranges:
+                if behavior in self._hidden_behaviors:
+                    continue
                 color = _color_from_getter(self._color_getter, behavior)
                 track_id = f"{behavior}::{subject or 'Subject 1'}"
                 timeline_events.append(
@@ -1446,7 +1462,7 @@ class TimelinePanel(QtWidgets.QWidget):
                         color=color,
                         kind="point",
                         behavior=event.behavior,
-                        subject=subj,
+                        subject=event.subject,
                     )
                 )
             return tracks, timeline_events
@@ -1711,9 +1727,10 @@ class TimelinePanel(QtWidgets.QWidget):
             sc.activated.connect(lambda idx=i: self._select_behavior_by_index(idx))
 
     def _select_behavior_by_index(self, one_based_index: int) -> None:
-        if self._behavior_combo.count() <= 1:
+        count = self._behavior_combo.count()
+        if count <= 0:
             return
-        idx = max(1, min(one_based_index, self._behavior_combo.count() - 1))
+        idx = max(0, min(int(one_based_index) - 1, count - 1))
         self._behavior_combo.setCurrentIndex(idx)
 
     def set_active_behavior(self, behavior: str) -> None:
@@ -1943,7 +1960,7 @@ class TimelineRowConfigDialog(QtWidgets.QDialog):
 
         add_btn = QtWidgets.QPushButton("Add")
         remove_btn = QtWidgets.QPushButton("Remove")
-        add_btn.clicked.connect(self._add_row)
+        add_btn.clicked.connect(lambda _checked=False: self._add_row())
         remove_btn.clicked.connect(self._remove_selected)
 
         button_box = QtWidgets.QDialogButtonBox(

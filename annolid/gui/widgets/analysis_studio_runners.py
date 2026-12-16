@@ -701,7 +701,7 @@ class AnalysisStudioRunnersMixin:
         if not res:
             return None
         tqc = res["track_qc"]
-        if output_dir is None:
+        if output_dir is None or isinstance(output_dir, bool):
             chosen = QtWidgets.QFileDialog.getExistingDirectory(
                 self,
                 "Select Output Folder for Track QC Report",
@@ -750,7 +750,7 @@ class AnalysisStudioRunnersMixin:
         qc = self._last_behavior_result.get("qc")
         if qc is None:
             return None
-        if output_dir is None:
+        if output_dir is None or isinstance(output_dir, bool):
             chosen = QtWidgets.QFileDialog.getExistingDirectory(
                 self,
                 "Select Output Folder for Ethogram QC Report",
@@ -862,7 +862,7 @@ class AnalysisStudioRunnersMixin:
         report = self._last_cohort_report
         if report is None or not getattr(report, "subject_rows", None):
             return None
-        if output_path is None:
+        if output_path is None or isinstance(output_path, bool):
             chosen, _ = QtWidgets.QFileDialog.getSaveFileName(
                 self,
                 "Export BORIS Synthetic Time Budget CSV",
@@ -939,7 +939,7 @@ class AnalysisStudioRunnersMixin:
             return None
 
         sel_filter = selected_filter
-        if output_path is None:
+        if output_path is None or isinstance(output_path, bool):
             chosen, sel_filter = QtWidgets.QFileDialog.getSaveFileName(
                 self,
                 "Export Behavior Events (BORIS Ecosystem Format)",
@@ -1043,7 +1043,7 @@ class AnalysisStudioRunnersMixin:
         summary = self._last_behavior_result.get("summary") or []
         if not summary:
             return None
-        if output_path is None:
+        if output_path is None or isinstance(output_path, bool):
             chosen, _ = QtWidgets.QFileDialog.getSaveFileName(
                 self,
                 "Export Time Budget Plot SVG",
@@ -1069,7 +1069,7 @@ class AnalysisStudioRunnersMixin:
     ) -> Optional[Path]:
         if not self._last_behavior_result:
             return None
-        if output_path is None:
+        if output_path is None or isinstance(output_path, bool):
             chosen, _ = QtWidgets.QFileDialog.getSaveFileName(
                 self,
                 "Export Behavior Analysis Excel Workbook",
@@ -1103,7 +1103,7 @@ class AnalysisStudioRunnersMixin:
         report = self._last_cohort_report
         if report is None:
             return None
-        if output_dir is None:
+        if output_dir is None or isinstance(output_dir, bool):
             chosen = QtWidgets.QFileDialog.getExistingDirectory(
                 self,
                 "Select Output Folder for Cohort HTML / Markdown Report",
@@ -1130,7 +1130,7 @@ class AnalysisStudioRunnersMixin:
         report = self._last_cohort_report
         if report is None:
             return None
-        if output_path is None:
+        if output_path is None or isinstance(output_path, bool):
             chosen, _ = QtWidgets.QFileDialog.getSaveFileName(
                 self,
                 "Export Cohort Excel Workbook",

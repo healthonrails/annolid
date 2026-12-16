@@ -351,7 +351,7 @@ class AnnotationLoadingMixin(AnnotationZoneOverlayMixin, AnnotationBrain3DMixin)
             )
         return bool(fallback_shapes)
 
-    def loadShapes(self, shapes, replace=True):
+    def loadShapes(self, shapes, replace=True, *, preserve_caption: bool = False):
         self._noSelectionSlot = True
         if replace:
             self.labelList.clear()
@@ -376,6 +376,8 @@ class AnnotationLoadingMixin(AnnotationZoneOverlayMixin, AnnotationBrain3DMixin)
                     exc,
                 )
         self._rebuild_unique_label_list()
+        if preserve_caption:
+            return
         try:
             caption = self.labelFile.get_caption() if self.labelFile else None
         except AttributeError:
@@ -573,7 +575,11 @@ class AnnotationLoadingMixin(AnnotationZoneOverlayMixin, AnnotationBrain3DMixin)
 
         if is_json and file_stat is not None:
             try:
-                if candidate.with_suffix(".png").exists():
+                has_sibling_image = any(
+                    candidate.with_suffix(ext).exists()
+                    for ext in (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp")
+                )
+                if has_sibling_image:
                     return (
                         "file_manual",
                         str(candidate),
@@ -934,6 +940,7 @@ class AnnotationLoadingMixin(AnnotationZoneOverlayMixin, AnnotationBrain3DMixin)
 
             try:
                 self.labelFile = label_file
+                self.otherData = dict(getattr(label_file, "otherData", {}) or {})
                 self.canvas.setBehaviorText(None)
                 frame_shapes = self._materialize_label_shapes(label_file.shapes)
                 if (
@@ -1028,6 +1035,8 @@ class AnnotationLoadingMixin(AnnotationZoneOverlayMixin, AnnotationBrain3DMixin)
             return True
 
         # Do not fall back to tracking CSV for shape overlays in the frame loader.
+        self.labelFile = None
+        self.otherData = {}
         fallback_shapes: list[Shape] = []
         if persistent_zone_shapes:
             fallback_shapes = self._merge_persistent_zones_into_shapes(

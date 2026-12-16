@@ -82,27 +82,63 @@ class CanvasPaintingMixin:
         drawing_shape = self.current.copy()
         if len(self.line.points) < 2:
             return
+        preview_label = (
+            self.line.point_labels[1]
+            if len(getattr(self.line, "point_labels", ()) or ()) >= 2
+            else 1
+        )
         drawing_shape.addPoint(
             point=self.line.points[1],
-            label=self.line.point_labels[1],
+            label=preview_label,
         )
         try:
             if not self._ensure_ai_model_initialized():
                 logger.error("AI mask model is not initialized; skipping prediction.")
                 return
-            mask = self._ai_model.predict_mask_from_points(
-                points=[[point.x(), point.y()] for point in drawing_shape.points],
-                point_labels=drawing_shape.point_labels,
+            prompt_points = [[point.x(), point.y()] for point in drawing_shape.points]
+            point_labels = list(drawing_shape.point_labels or [])
+            try:
+                pixmap_key = (
+                    int(self.pixmap.cacheKey())
+                    if self.pixmap is not None and not self.pixmap.isNull()
+                    else None
+                )
+            except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                logger.debug(
+                    "Failed to read pixmap cacheKey for AI mask preview: %s", exc
+                )
+                pixmap_key = None
+            cache_key = (
+                tuple(
+                    (round(float(x), 3), round(float(y), 3)) for x, y in prompt_points
+                ),
+                tuple(int(v) for v in point_labels),
+                id(getattr(self, "_ai_model", None)),
+                pixmap_key,
             )
-            bbox = self._mask_bbox(mask)
-            if bbox is None:
+            cache = getattr(self, "_ai_mask_preview_cache", None)
+            if cache is not None and cache[0] == cache_key:
+                cached_bbox, cached_crop = cache[1]
+            else:
+                mask = self._ai_model.predict_mask_from_points(
+                    points=prompt_points,
+                    point_labels=point_labels,
+                )
+                cached_bbox = self._mask_bbox(mask)
+                if cached_bbox is None:
+                    self._ai_mask_preview_cache = (cache_key, (None, None))
+                    return
+                y1, x1, y2, x2 = cached_bbox
+                cached_crop = mask[y1:y2, x1:x2]
+                self._ai_mask_preview_cache = (cache_key, (cached_bbox, cached_crop))
+            if cached_bbox is None or cached_crop is None:
                 return
-            y1, x1, y2, x2 = bbox
+            y1, x1, y2, x2 = cached_bbox
             drawing_shape.setShapeRefined(
                 shape_type="mask",
                 points=[QtCore.QPointF(x1, y1), QtCore.QPointF(x2, y2)],
                 point_labels=[1, 1],
-                mask=mask[y1:y2, x1:x2],
+                mask=cached_crop,
             )
             drawing_shape.selected = True
             drawing_shape.paint(painter)

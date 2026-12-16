@@ -79,10 +79,33 @@ def _iter_indexed_pairs_with_payload(
             inferred = image_path.with_suffix(".json")
             if inferred.exists():
                 json_path = inferred
+            else:
+                from annolid.utils.annotation_store import AnnotationStore
 
-        if json_path is None or not json_path.exists():
+                inferred_frame = AnnotationStore.frame_number_from_path(inferred)
+                if inferred_frame is not None:
+                    store = AnnotationStore.for_frame_path(inferred)
+                    if store.store_path.exists() and store.has_frame_fast(
+                        inferred_frame
+                    ):
+                        json_path = inferred
+
+        if json_path is None:
             yield None, None, "missing_json"
             continue
+
+        if not json_path.exists():
+            from annolid.utils.annotation_store import AnnotationStore
+
+            frame_num = AnnotationStore.frame_number_from_path(json_path)
+            store = AnnotationStore.for_frame_path(json_path)
+            if not (
+                frame_num is not None
+                and store.store_path.exists()
+                and store.has_frame_fast(frame_num)
+            ):
+                yield None, None, "missing_json"
+                continue
 
         payload: Optional[Dict[str, object]] = None
         try:

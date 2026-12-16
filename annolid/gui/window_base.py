@@ -328,6 +328,8 @@ class AnnolidWindowBase(
                     self.status(self.tr("Loaded %d TIFF layer(s)") % int(added))
                 return
 
+        if not self.mayContinue():
+            return
         self.loadFile(first_path)
 
         # Multi-select large TIFF workflow: first file is base image, rest become layers.

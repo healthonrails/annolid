@@ -11,7 +11,7 @@
 #   --install-dir DIR   Directory to install annolid (default: ./annolid)
 #   --venv-dir DIR      Directory for virtual environment (default: .venv inside install-dir)
 #   --profile PROFILE   Install profile: minimal,gui,tracking,workstation,full (default: gui)
-#   --extras EXTRAS     Comma-separated optional extras: webengine,onnx,scientific,pdf,model_downloads,sleap,audio,ai_chat,training,ml,tracking,yolo,cutie,realtime,large_image,remote_video,sam3,image_editing,text_to_speech,qwen3_embedding,mediapipe,cowtracker,annolid_bot,bot,memory,all (GUI extras are always included)
+#   --extras EXTRAS     Comma-separated optional extras: webengine,simulation,onnx,onnx_gpu,scientific,pdf,model_downloads,sleap,audio,ai_chat,training,ml,tracking,yolo,cutie,realtime,large_image,remote_video,sam3,image_editing,text_to_speech,qwen3_embedding,mediapipe,cowtracker,annolid_bot,bot,memory,all (GUI extras are always included)
 #   --wheelhouse DIR    Local wheelhouse directory containing .whl packages for offline/cached installs
 #   --offline           Disable network access (--no-index, skip git pull/uv download); requires --wheelhouse
 #   --no-gpu            Skip GPU/CUDA detection
@@ -120,7 +120,7 @@ Options:
   --install-dir DIR   Directory to install annolid (default: ./annolid)
   --venv-dir DIR      Directory for virtual environment (default: .venv inside install-dir)
   --profile PROFILE   Install profile: minimal,gui,tracking,workstation,full (default: gui)
-  --extras EXTRAS     Comma-separated optional extras: webengine,onnx,scientific,pdf,model_downloads,sleap,audio,ai_chat,training,ml,tracking,yolo,cutie,realtime,large_image,remote_video,sam3,image_editing,text_to_speech,qwen3_embedding,mediapipe,cowtracker,annolid_bot,bot,memory,all
+  --extras EXTRAS     Comma-separated optional extras: webengine,simulation,onnx,onnx_gpu,scientific,pdf,model_downloads,sleap,audio,ai_chat,training,ml,tracking,yolo,cutie,realtime,large_image,remote_video,sam3,image_editing,text_to_speech,qwen3_embedding,mediapipe,cowtracker,annolid_bot,bot,memory,all
   --wheelhouse DIR    Local wheelhouse directory containing .whl packages for offline/cached installs
   --offline           Disable network access (--no-index, skip git pull/uv download); requires --wheelhouse
   --no-gpu            Skip GPU/CUDA detection and install CPU ONNX Runtime

@@ -32,6 +32,63 @@ class PredictionPruningController:
         return self._window if isinstance(self._window, QtWidgets.QWidget) else None
 
     @staticmethod
+    def _scrub_behavior_records_before_prune(
+        store: Any,
+        *,
+        frame_predicate: Any,
+        protected_frames: Set[int],
+    ) -> int:
+        """Preserve ethogram behavior events stored in NDJSON rows during prediction pruning.
+
+        Frames with ``otherData["annolid_behavior"]["events"]`` have their predicted
+        shapes cleared instead of being deleted, and are added to ``protected_frames``
+        so subsequent ``remove_frames_*`` calls leave their behavior timeline intact.
+        """
+        store_path = getattr(store, "store_path", None)
+        if not (
+            store_path is not None
+            and Path(store_path).exists()
+            and hasattr(store, "iter_records")
+            and hasattr(store, "update_frames")
+        ):
+            return 0
+        try:
+            records = store.iter_records()
+        except Exception:
+            return 0
+        updates: dict[int, dict[str, Any]] = {}
+        scrubbed_with_shapes = 0
+        for raw_frame, rec in records.items():
+            try:
+                frame_idx = int(raw_frame)
+            except (TypeError, ValueError):
+                continue
+            if frame_idx in protected_frames or not frame_predicate(frame_idx):
+                continue
+            if not isinstance(rec, dict):
+                continue
+            other_data = rec.get("otherData")
+            beh_payload = (
+                other_data.get("annolid_behavior")
+                if isinstance(other_data, dict)
+                else None
+            )
+            has_behavior = isinstance(beh_payload, dict) and bool(
+                beh_payload.get("events")
+            )
+            if not has_behavior:
+                continue
+            protected_frames.add(frame_idx)
+            if rec.get("shapes"):
+                cleaned = dict(rec)
+                cleaned["shapes"] = []
+                updates[frame_idx] = cleaned
+                scrubbed_with_shapes += 1
+        if updates:
+            store.update_frames(updates)
+        return scrubbed_with_shapes
+
+    @staticmethod
     def scan_prediction_json_artifacts(
         prediction_folder: Path,
     ) -> tuple[list[tuple[Path, int]], Set[int]]:
@@ -171,16 +228,27 @@ class PredictionPruningController:
             store = AnnotationStore.for_frame_path(
                 prediction_folder / f"{prediction_folder.name}_000000000.json"
             )
+            store_protected = set(protected_frames)
+            preserved_count = self._scrub_behavior_records_before_prune(
+                store,
+                frame_predicate=(
+                    (lambda f: f > int(win.frame_number))
+                    if delete_end is None
+                    else (lambda f: int(delete_start) <= f <= int(delete_end))
+                ),
+                protected_frames=store_protected,
+            )
             if delete_end is None:
                 store_removed = store.remove_frames_after(
-                    int(win.frame_number), protected_frames=protected_frames
+                    int(win.frame_number), protected_frames=store_protected
                 )
             else:
                 store_removed = store.remove_frames_in_range(
                     int(delete_start),
                     int(delete_end),
-                    protected_frames=protected_frames,
+                    protected_frames=store_protected,
                 )
+            store_removed += preserved_count
         except Exception as exc:
             logger.error(
                 "Failed to prune annotation store in %s: %s",
@@ -335,10 +403,24 @@ class PredictionPruningController:
             store = AnnotationStore.for_frame_path(
                 prediction_folder / f"{prediction_folder.name}_000000000.json"
             )
-            store_removed = store.remove_frames_in_range(
-                current_seed,
-                next_seed - 1 if next_seed is not None else None,
-                protected_frames=protected_frames,
+            range_end = next_seed - 1 if next_seed is not None else None
+            store_protected = set(protected_frames)
+            preserved_count = self._scrub_behavior_records_before_prune(
+                store,
+                frame_predicate=(
+                    (lambda f: f >= int(current_seed))
+                    if range_end is None
+                    else (lambda f: int(current_seed) <= f <= int(range_end))
+                ),
+                protected_frames=store_protected,
+            )
+            store_removed = (
+                store.remove_frames_in_range(
+                    current_seed,
+                    range_end,
+                    protected_frames=store_protected,
+                )
+                + preserved_count
             )
         except Exception as exc:
             logger.error(
@@ -456,10 +538,19 @@ class PredictionPruningController:
             store = AnnotationStore.for_frame_path(
                 prediction_folder / f"{prediction_folder.name}_000000000.json"
             )
-            store_removed = store.remove_frames_outside_range(
-                lo,
-                hi,
-                protected_frames=protected_frames,
+            store_protected = set(protected_frames)
+            preserved_count = self._scrub_behavior_records_before_prune(
+                store,
+                frame_predicate=lambda f: f < lo or f > hi,
+                protected_frames=store_protected,
+            )
+            store_removed = (
+                store.remove_frames_outside_range(
+                    lo,
+                    hi,
+                    protected_frames=store_protected,
+                )
+                + preserved_count
             )
         except Exception as exc:
             logger.error(

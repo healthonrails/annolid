@@ -1371,7 +1371,8 @@ class AnnotationStore:
             frame_key = int(frame)
         except (TypeError, ValueError):
             frame_key = frame
-        return records.get(frame_key)
+        with AnnotationStore._CACHE_LOCK:
+            return records.get(frame_key)
 
     def has_frame_fast(self, frame: int) -> bool:
         """Return whether a frame exists in the store without JSON-decoding records."""
@@ -1587,8 +1588,10 @@ class AnnotationStore:
             return list(records.keys())
 
     def iter_records(self) -> Dict[int, Dict[str, Any]]:
-        """Return the deduplicated mapping of frame -> latest record."""
-        return self._load_records()
+        """Return a thread-safe snapshot mapping frame -> latest record."""
+        records = self._load_records()
+        with AnnotationStore._CACHE_LOCK:
+            return dict(records)
 
     def iter_frame_numbers_fast(self) -> Iterable[int]:
         """Yield frame numbers without fully parsing large annotation records."""

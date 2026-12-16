@@ -481,7 +481,8 @@ def _load_run_frames(
 
     def _collect(recursive: bool) -> Dict[int, Dict[str, Any]]:
         collected: Dict[int, Dict[str, Any]] = {}
-        next_synthetic = 0
+        overflow_records: List[Dict[str, Any]] = []
+        non_numeric_records: List[Dict[str, Any]] = []
         for _vpath, frame_num, payload, _stat_path in iter_dual_source_frame_records(
             path,
             recursive=recursive,
@@ -493,12 +494,19 @@ def _load_run_frames(
             if "shapes" not in payload and "imagePath" not in payload:
                 continue
             if frame_num is None:
-                key = next_synthetic
-                next_synthetic += 1
+                non_numeric_records.append(payload)
             else:
                 key = int(frame_num)
-            if key not in collected:
-                collected[key] = payload
+                if key not in collected:
+                    collected[key] = payload
+                elif recursive:
+                    overflow_records.append(payload)
+        next_synthetic = (max(collected.keys()) + 1) if collected else 0
+        for payload in (*overflow_records, *non_numeric_records):
+            while next_synthetic in collected:
+                next_synthetic += 1
+            collected[next_synthetic] = payload
+            next_synthetic += 1
         return collected
 
     frames = _collect(recursive=False)

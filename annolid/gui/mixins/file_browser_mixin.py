@@ -289,7 +289,12 @@ class FileBrowserMixin:
         if not self.mayContinue() or not dirpath:
             return
 
+        preserved_pending_select = (
+            str(getattr(self, "_dir_scan_pending_select", "") or "") if not load else ""
+        )
         self._cancel_import_dir_scan()
+        if preserved_pending_select:
+            self._dir_scan_pending_select = preserved_pending_select
         self.lastOpenDir = dirpath
         self.annotation_dir = dirpath
         if hasattr(self, "_auto_load_pose_schema_from_dir"):
@@ -299,7 +304,8 @@ class FileBrowserMixin:
                 logger.debug(
                     "Failed auto-loading pose schema from %s: %s", dirpath, exc
                 )
-        self.filename = None
+        if load:
+            self.filename = None
         self.imageList = []
         self._known_file_paths = set()
         blocker = QtCore.QSignalBlocker(self.fileListWidget)
