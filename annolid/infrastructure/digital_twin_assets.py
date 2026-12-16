@@ -572,7 +572,22 @@ def verify_cached_pack(
             rel_path = _validate_zip_member_relpath(
                 str(rel_posix), allowed_extensions=pack.allowed_extensions
             )
-            file_path = (resolved_root / rel_path).resolve()
+            raw_file_path = resolved_root / rel_path
+            if raw_file_path.is_symlink():
+                corrupted.append(str(rel_posix))
+                continue
+            # Also reject any symlinked parent component inside the pack directory.
+            probe = raw_file_path.parent
+            symlink_ancestor = False
+            while probe != resolved_root and probe != probe.parent:
+                if probe.is_symlink():
+                    symlink_ancestor = True
+                    break
+                probe = probe.parent
+            if symlink_ancestor:
+                corrupted.append(str(rel_posix))
+                continue
+            file_path = raw_file_path.resolve()
             file_path.relative_to(resolved_root)
         except (DigitalTwinIntegrityError, ValueError):
             corrupted.append(str(rel_posix))
@@ -586,9 +601,15 @@ def verify_cached_pack(
         except OSError:
             missing.append(str(rel_posix))
             continue
-        if expected_size is not None and int(expected_size) != actual_size:
-            corrupted.append(str(rel_posix))
-            continue
+        if expected_size is not None:
+            try:
+                expected_size_int = int(expected_size)
+            except (TypeError, ValueError):
+                corrupted.append(str(rel_posix))
+                continue
+            if expected_size_int != actual_size:
+                corrupted.append(str(rel_posix))
+                continue
         if verify_file_hashes:
             expected_fsha = str(meta.get("sha256") or "").strip().lower()
             if not _SHA256_RE.fullmatch(expected_fsha) or not hmac.compare_digest(
@@ -884,29 +905,26 @@ def clear_cached_pack(
         return removed
 
     if pack_id is None:
-        targets = [
-            pack_install_dir(p, cache_dir=root)
-            for p in DIGITAL_TWIN_ASSET_CATALOG.values()
-        ]
+        pack_specs = list(DIGITAL_TWIN_ASSET_CATALOG.values())
     else:
-        targets = [
-            pack_install_dir(get_digital_twin_pack_spec(pack_id), cache_dir=root)
-        ]
+        pack_specs = [get_digital_twin_pack_spec(pack_id)]
 
-    for target in targets:
+    for spec in pack_specs:
+        target = pack_install_dir(spec, cache_dir=root)
         try:
             target.relative_to(root)
         except ValueError:
             continue
-        if target.exists():
-            shutil.rmtree(target)
-            removed.append(target)
-            # Clean up empty parent pack_id directory if empty
-            try:
-                if target.parent != root and not any(target.parent.iterdir()):
-                    target.parent.rmdir()
-            except OSError:
-                pass
+        with _get_pack_lock(spec.pack_id, spec.version):
+            if target.exists():
+                shutil.rmtree(target)
+                removed.append(target)
+                # Clean up empty parent pack_id directory if empty
+                try:
+                    if target.parent != root and not any(target.parent.iterdir()):
+                        target.parent.rmdir()
+                except OSError:
+                    pass
     return removed
 
 

@@ -132,7 +132,15 @@ def _prepare_eval_clip(
         if 0 < total <= max_frames:
             return source_path
 
-        out_clip = clip_output_dir / f"{source_path.stem}_eval_clip.mp4"
+        import hashlib
+
+        src_key = hashlib.sha256(
+            str(source_path.resolve()).encode("utf-8")
+        ).hexdigest()[:10]
+        out_clip = (
+            clip_output_dir
+            / f"{source_path.stem}_{src_key}_n{int(max_frames)}_eval_clip.mp4"
+        )
         if out_clip.is_file() and out_clip.stat().st_size > 0:
             return out_clip
 

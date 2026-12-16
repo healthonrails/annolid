@@ -648,6 +648,14 @@ class ThreeJsViewerWidget(QtWidgets.QWidget):
             .replace("\u2028", "\\u2028")
             .replace("\u2029", "\\u2029")
         )
+        local_importmap = json.dumps(
+            {
+                "imports": {
+                    "three": "./three.module.min.js",
+                    "three/examples/jsm/controls/OrbitControls.js": "./three_orbit_controls.min.js",
+                }
+            }
+        )
         return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -658,7 +666,7 @@ class ThreeJsViewerWidget(QtWidgets.QWidget):
   #hud {{ position: fixed; top: 10px; left: 12px; z-index: 10; background: rgba(15,23,42,0.82); padding: 8px 12px; border-radius: 8px; border: 1px solid #334155; display: flex; gap: 10px; align-items: center; }}
   #hud button {{ background: #2563eb; color: #fff; border: none; border-radius: 4px; padding: 4px 10px; cursor: pointer; }}
 </style>
-<script type="importmap">{_THREEJS_IMPORTMAP}</script>
+<script type="importmap">{local_importmap}</script>
 </head>
 <body>
 <div id="hud">
@@ -683,9 +691,10 @@ scene.add(new THREE.GridHelper(60, 20, 0x334155, 0x1e293b));
 scene.add(new THREE.AxesHelper(10));
 scene.add(new THREE.AmbientLight(0xffffff, 0.9));
 
+// Right-handed Z-up (x, y, z) -> Three.js Y-up (x, z, -y) with det = +1
 const center = (DATA.bounds && DATA.bounds.center) ? DATA.bounds.center : [0, 0, 0];
-camera.position.set(center[0] + 30, center[2] + 25, center[1] + 30);
-controls.target.set(center[0], center[2], center[1]);
+camera.position.set(center[0] + 30, center[2] + 25, -center[1] + 30);
+controls.target.set(center[0], center[2], -center[1]);
 controls.update();
 
 const kpCount = (DATA.keypoints || []).length;
@@ -723,7 +732,7 @@ function renderPoseFrame(idx) {{
     const p = pts[i];
     if (p && p.length >= 3) {{
       spheres[i].visible = true;
-      spheres[i].position.set(p[0], p[2], p[1]);
+      spheres[i].position.set(p[0], p[2], -p[1]);
     }} else {{
       spheres[i].visible = false;
     }}
@@ -732,8 +741,8 @@ function renderPoseFrame(idx) {{
   for (const [a, b] of edgePairs) {{
     const pa = pts[a], pb = pts[b];
     if (pa && pb) {{
-      linePositions[ptr++] = pa[0]; linePositions[ptr++] = pa[2]; linePositions[ptr++] = pa[1];
-      linePositions[ptr++] = pb[0]; linePositions[ptr++] = pb[2]; linePositions[ptr++] = pb[1];
+      linePositions[ptr++] = pa[0]; linePositions[ptr++] = pa[2]; linePositions[ptr++] = -pa[1];
+      linePositions[ptr++] = pb[0]; linePositions[ptr++] = pb[2]; linePositions[ptr++] = -pb[1];
     }} else {{
       for (let k = 0; k < 6; k++) linePositions[ptr++] = 0;
     }}
@@ -776,7 +785,8 @@ requestAnimationFrame(animate);
             payload = dict(skeleton_payload)
         viewer_html = self.build_3d_pose_skeleton_html(payload, title=title)
         if self._web_view is not None:
-            self._web_view.setHtml(viewer_html)
+            base = _ensure_threejs_http_server()
+            self._web_view.setHtml(viewer_html, QtCore.QUrl(base + "/"))
             self.status_changed.emit(f"Loaded 3D pose skeleton: {title}")
         return viewer_html
 

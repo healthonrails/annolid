@@ -567,7 +567,17 @@ def evaluate_iteration_outputs(
 
     expected_kp_list = [str(k) for k in (expected_keypoints or ())]
     if not expected_kp_list and task_norm == "yolo_pose":
-        expected_kp_list = list(get_mouse_pose_schema_spec("mouse13")["keypoints"])
+        default_preset = (
+            "rat16"
+            if species_name == "rat"
+            else ("fly11" if species_name == "fly" else "mouse13")
+        )
+        try:
+            expected_kp_list = list(
+                get_mouse_pose_schema_spec(default_preset)["keypoints"]
+            )
+        except Exception:
+            expected_kp_list = list(get_mouse_pose_schema_spec("mouse13")["keypoints"])
     expected_part_list = [str(p) for p in (expected_parts or ())]
     if not expected_part_list and level_norm in {
         "parts",

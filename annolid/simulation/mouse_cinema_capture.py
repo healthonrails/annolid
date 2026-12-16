@@ -662,6 +662,29 @@ def record_webgl_cinema_clip(
     if qa_dir is not None and qa_set:
         qa_dir.mkdir(parents=True, exist_ok=True)
 
+    import threading
+
+    stderr_chunks: list[bytes] = []
+
+    def _drain_stderr(stream: Any) -> None:
+        try:
+            while True:
+                chunk = stream.read(8192)
+                if not chunk:
+                    break
+                if sum(len(c) for c in stderr_chunks) < 256 * 1024:
+                    stderr_chunks.append(chunk)
+        except (OSError, ValueError):
+            pass
+
+    stderr_thread: threading.Thread | None = None
+    if proc.stderr is not None:
+        stderr_thread = threading.Thread(
+            target=_drain_stderr, args=(proc.stderr,), daemon=True
+        )
+        stderr_thread.start()
+
+    succeeded = False
     try:
         for i, spec in enumerate(frame_specs):
             if pre_frame_hooks and i in pre_frame_hooks:
@@ -674,34 +697,34 @@ def record_webgl_cinema_clip(
             if qa_dir is not None and i in qa_set:
                 (qa_dir / f"{out_mp4.stem}_f{i:03d}.jpg").write_bytes(jpg_bytes)
         proc.stdin.close()
-        stderr_tail = (
-            proc.stderr.read().decode("utf-8", errors="replace").strip()
-            if proc.stderr is not None
-            else ""
-        )
         rc = proc.wait(timeout=120)
+        if stderr_thread is not None:
+            stderr_thread.join(timeout=5.0)
+        stderr_tail = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
         if rc != 0:
             raise RuntimeError(
                 f"ffmpeg exited with status {rc} while recording {out_mp4.name}: {stderr_tail}"
             )
         tmp_mp4.replace(out_mp4)
-    except BaseException:
-        tmp_mp4.unlink(missing_ok=True)
-        raise
+        succeeded = True
     finally:
         if proc.stdin is not None and not proc.stdin.closed:
             try:
                 proc.stdin.close()
             except OSError:
                 pass
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+        if stderr_thread is not None:
+            stderr_thread.join(timeout=2.0)
         if proc.stderr is not None and not proc.stderr.closed:
             try:
                 proc.stderr.close()
             except OSError:
                 pass
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=10)
+        if not succeeded:
+            tmp_mp4.unlink(missing_ok=True)
     return out_mp4
 
 

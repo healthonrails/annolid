@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
+import re
 from typing import Any, Iterable, Optional, Sequence
 
 import cv2
@@ -853,25 +854,25 @@ def _infer_species_profile(
 
     # Tiny dark subjects on bright/circular arena strongly suggest Drosophila / fly assays.
     joined_names = " ".join(p.name.lower() for p in resolved_paths)
-    if any(tok in joined_names for tok in ("fly", "drosoph", "wing", "flybody")):
+    name_tokens = set(re.findall(r"[a-z0-9]+", joined_names))
+
+    def _has_cue(
+        exact_tokens: tuple[str, ...], substrings: tuple[str, ...] = ()
+    ) -> bool:
+        return bool(name_tokens.intersection(exact_tokens)) or any(
+            sub in joined_names for sub in substrings
+        )
+
+    if _has_cue(("fly", "flies", "wing", "wings", "flybody"), ("drosoph",)):
         rationale["species"] = "Matched fly/Drosophila cue in example filename."
         return "fly", 0.92
-    if any(
-        tok in joined_names
-        for tok in (
-            "rat",
-            "long_evans",
-            "longevans",
-            "wistar",
-            "sprague",
-            "rat_ncap",
-        )
+    if _has_cue(
+        ("rat", "rats", "longevans", "wistar", "sprague"),
+        ("long_evans", "rat_ncap"),
     ):
         rationale["species"] = "Matched rat/Long-Evans cue in example filename."
         return "rat", 0.92
-    if any(
-        tok in joined_names for tok in ("mouse", "mice", "rodent", "calms", "ventral")
-    ):
+    if _has_cue(("mouse", "mice", "rodent", "calms", "ventral"), ("calms",)):
         rationale["species"] = "Matched mouse/rodent cue in example filename."
         return "mouse", 0.92
     if med_area < 0.0045 and mean_luma > 135.0:
@@ -1079,10 +1080,17 @@ def _infer_mouse_scene_profile(
         arena = "open_field"
         rationale["arena"] = "Rectangular arena profile -> `open_field`."
 
-    if "ventral" in joined_names or "bottom" in joined_names or "gait" in joined_names:
+    scene_tokens = set(re.findall(r"[a-z0-9]+", joined_names))
+    if (
+        scene_tokens.intersection({"ventral", "bottom", "gait"})
+        or "bottom_up" in joined_names
+    ):
         camera_view = "bottom-up"
         rationale["camera_view"] = "Ventral/bottom-up gait cue -> `bottom-up`."
-    elif "oblique" in joined_names or "rear" in joined_names or "side" in joined_names:
+    elif (
+        scene_tokens.intersection({"oblique", "rear", "rearing", "side", "sideview"})
+        or "side_view" in joined_names
+    ):
         camera_view = "oblique-close" if med_area > 0.03 else "oblique"
         rationale["camera_view"] = f"Oblique/rearing cue -> `{camera_view}`."
     elif arena == "home_cage":

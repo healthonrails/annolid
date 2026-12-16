@@ -1076,10 +1076,21 @@ def _decode_depth_map(record: Mapping[str, Any]) -> np.ndarray:
     d_max = float(scale.get("max", 1.0))
     payload = base64.b64decode(encoded)
     with Image.open(io.BytesIO(payload)) as image:
-        quantized = np.array(image, dtype=np.float32)
-    if quantized.size == 0:
+        raw_arr = np.array(image)
+    if raw_arr.size == 0:
         raise ValueError("Decoded depth map is empty")
-    depth = (quantized / 65535.0) * (d_max - d_min) + d_min
+    if raw_arr.ndim == 3:
+        raw_arr = raw_arr[..., 0]
+    if raw_arr.dtype == np.uint8:
+        max_val = 255.0
+    elif raw_arr.dtype == np.uint16:
+        max_val = 65535.0
+    elif np.issubdtype(raw_arr.dtype, np.floating):
+        max_val = 1.0
+    else:
+        max_val = 65535.0 if float(np.max(raw_arr)) > 255.0 else 255.0
+    quantized = raw_arr.astype(np.float32, copy=False)
+    depth = (quantized / max_val) * (d_max - d_min) + d_min
     return depth
 
 

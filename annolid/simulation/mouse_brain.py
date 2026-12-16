@@ -454,20 +454,31 @@ def _symmetric_degree_normalize(mat: np.ndarray) -> np.ndarray:
 
 
 def _maslov_sneppen_directed_rewire(
-    mat: np.ndarray, *, rng: np.random.Generator, swaps_per_edge: int = 8
-) -> np.ndarray:
+    mat: np.ndarray,
+    *,
+    rng: np.random.Generator,
+    swaps_per_edge: int = 8,
+    companion: Optional[np.ndarray] = None,
+) -> np.ndarray | Tuple[np.ndarray, np.ndarray]:
     """Directed degree-preserving Maslov-Sneppen edge swapping on weighted matrix.
 
     Preserves exact binary in-degree and out-degree of every node, zero diagonal,
-    and exact multiset of nonzero edge weights.
+    and exact multiset of nonzero edge weights. When ``companion`` is provided
+    (same shape & support as ``mat``), applies the exact same edge swaps to both
+    matrices so edge-level correspondence is strictly preserved.
     """
     n = mat.shape[0]
     rows, cols = np.nonzero(mat)
     m = int(rows.size)
     if m < 4:
+        if companion is not None:
+            return mat.copy(), companion.copy()
         return mat.copy()
     edges: List[Tuple[int, int]] = [(int(r), int(c)) for r, c in zip(rows, cols)]
     weights = [float(mat[r, c]) for r, c in edges]
+    comp_weights = (
+        [float(companion[r, c]) for r, c in edges] if companion is not None else None
+    )
     edge_set = set(edges)
 
     n_attempts = max(100, m * swaps_per_edge)
@@ -493,6 +504,12 @@ def _maslov_sneppen_directed_rewire(
     for (r, c), w in zip(edges, weights):
         out[r, c] = w
     np.fill_diagonal(out, 0.0)
+    if comp_weights is not None:
+        comp_out = np.zeros((n, n), dtype=np.float64)
+        for (r, c), cw in zip(edges, comp_weights):
+            comp_out[r, c] = cw
+        np.fill_diagonal(comp_out, 0.0)
+        return out, comp_out
     return out
 
 
@@ -599,11 +616,17 @@ class MouseConnectome:
                 signs_new = np.ones(n, dtype=np.float64)
         elif mode in ("rewired", "rewired_unsigned"):
             # Maslov-Sneppen preserves exact in-degree & out-degree of every region
-            W_raw_new = _maslov_sneppen_directed_rewire(W_raw_new, rng=rng)
-            Wc_raw_new = _maslov_sneppen_directed_rewire(Wc_raw_new, rng=rng)
-            A_new = _maslov_sneppen_directed_rewire(A_new, rng=rng)
+            # and rewires W_raw [source, target] in lockstep with A.T [source, target]
+            # so edge correspondence (W_raw[j, i] > 0 <-> A[i, j] > 0) stays exact.
+            W_raw_new, A_T_new = _maslov_sneppen_directed_rewire(
+                W_raw_new, rng=rng, companion=A_new.T
+            )
+            A_new = A_T_new.T
             A_new = A_new / np.maximum(A_new.sum(axis=1, keepdims=True), 1e-8)
-            Ac_new = _maslov_sneppen_directed_rewire(Ac_new, rng=rng)
+            Wc_raw_new, Ac_T_new = _maslov_sneppen_directed_rewire(
+                Wc_raw_new, rng=rng, companion=Ac_new.T
+            )
+            Ac_new = Ac_T_new.T
             Ac_new = Ac_new / np.maximum(Ac_new.sum(axis=1, keepdims=True), 1e-8)
             if mode == "rewired_unsigned":
                 signs_new = np.ones(n, dtype=np.float64)

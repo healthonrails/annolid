@@ -218,9 +218,9 @@ def _camera_basis_world(
     cam_dir /= max(1e-9, float(np.linalg.norm(cam_dir)))
 
     if abs(abs(float(elevation_deg)) - 90.0) < 2.0:
-        # Pure top-down or bottom-up: orient image axes cleanly with azimuth
+        # Pure top-down or bottom-up: right-handed basis matching general branch
         right = np.array([-math.sin(az), math.cos(az), 0.0], dtype=np.float64)
-        down = np.cross(cam_dir, right)
+        down = -np.cross(cam_dir, right)
     else:
         world_up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
         right = np.cross(world_up, cam_dir)
@@ -447,13 +447,13 @@ class MuJoCoSkinnedMouseRenderer:
             )
         self.asset_dir = resolved
 
-        npz = np.load(str(resolved / "mouse_body_skin.npz"))
-        self.skin_verts = np.asarray(npz["verts"], dtype=np.float32)
-        self.skin_uv = np.asarray(npz["texcoords"], dtype=np.float32)
-        self.skin_faces = np.asarray(npz["faces"], dtype=np.int32)
-        self.skin_body_names = [str(b) for b in npz["body_names"]]
-        self.skin_bind_pos = np.asarray(npz["bind_pos"], dtype=np.float32)
-        self.skin_weights = np.asarray(npz["weights"], dtype=np.float32)
+        with np.load(str(resolved / "mouse_body_skin.npz")) as npz:
+            self.skin_verts = np.asarray(npz["verts"], dtype=np.float32)
+            self.skin_uv = np.asarray(npz["texcoords"], dtype=np.float32)
+            self.skin_faces = np.asarray(npz["faces"], dtype=np.int32)
+            self.skin_body_names = [str(b) for b in npz["body_names"]]
+            self.skin_bind_pos = np.asarray(npz["bind_pos"], dtype=np.float32)
+            self.skin_weights = np.asarray(npz["weights"], dtype=np.float32)
 
         # Assign per-face canonical 11-part fine IDs from dominant bone + head/snout split
         top_bone = np.argmax(self.skin_weights, axis=1)

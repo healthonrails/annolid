@@ -694,8 +694,14 @@ class BasicUnit:
 
     def step(self, current: float, dt: float) -> float:
         tau = max(self.voltage_time, 1e-4)
-        dv = (dt / tau) * (-self.v + self.bias + float(current))
-        self.v = float(np.clip(self.v + dv, self.v_min, self.v_max))
+        dt_val = max(0.0, float(dt))
+        target = self.bias + float(current)
+        # Exact exponential integration for tau * dv/dt = -v + target is unconditionally
+        # stable for all dt / tau (avoids explicit-Euler period-2 oscillation at dt/tau >= 2).
+        alpha = 1.0 - math.exp(-dt_val / tau)
+        self.v = float(
+            np.clip(self.v + alpha * (target - self.v), self.v_min, self.v_max)
+        )
         self.value = _unit_relu(self.v) * self.activity_scale
         return self.value
 

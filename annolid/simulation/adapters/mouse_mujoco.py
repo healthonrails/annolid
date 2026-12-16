@@ -265,6 +265,8 @@ class MouseMuJoCoAdapter(SimulationAdapter):
             }
             if "agents" in f:
                 state["agents"] = f["agents"]
+            if "brain" in f:
+                state["brain"] = f["brain"]
             sim_frames.append(
                 SimulationFrameResult(
                     frame_index=int(f["frame_index"]),
@@ -287,6 +289,8 @@ class MouseMuJoCoAdapter(SimulationAdapter):
                 "task": result.task,
                 "strain": result.strain,
                 "partner_strain": result.partner_strain,
+                "arena": getattr(result, "arena", None),
+                "control_dt": float(control_dt),
                 "metrics": result.metrics,
                 "ethogram_bouts": result.ethogram_bouts,
                 "viewer_edges": [list(edge) for edge in MOUSE_SKELETON_EDGES],

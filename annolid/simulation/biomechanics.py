@@ -676,7 +676,7 @@ def solve_rat_v2_ik_frame(
             )
             q_seg = iface.poseq[sl] + dq_vec
             if mode == "analytical_2link":
-                q_seg[4] = iface.poseq[sl][4] + (q1_2l - q1_nom)
+                q_seg[4] = iface.poseq[sl][4] - (q1_2l - q1_nom)
                 q_seg[5] = iface.poseq[sl][5] + (q2_2l - q2_nom)
                 q_seg[1] = iface.poseq[sl][1] + (abd_2l - abd_nom)
         else:
@@ -694,7 +694,7 @@ def solve_rat_v2_ik_frame(
             )
             q_seg = iface.poseq[sl] + dq_vec
             if mode == "analytical_2link":
-                q_seg[2] = iface.poseq[sl][2] + (q1_2l - q1_nom)
+                q_seg[2] = iface.poseq[sl][2] - (q1_2l - q1_nom)
                 q_seg[3] = iface.poseq[sl][3] + (q2_2l - q2_nom)
                 q_seg[1] = iface.poseq[sl][1] + (abd_2l - abd_nom)
         q[sl] = np.clip(q_seg, iface.low[sl], iface.high[sl])
@@ -872,7 +872,17 @@ def invert_spring_muscle_activations(
         stiff_seq[t] = iface.effective_stiffness(flx=f_clamped, ext=e_clamped)
         powers.append(compute_mechanical_power(tau_rec_t, dqt))
 
-    residual_rmse = float(np.sqrt(np.mean(np.square(tau_recon - tau_req))))
+    residual_rmse = (
+        float(np.sqrt(np.mean(np.square(tau_recon - tau_req))))
+        if tau_req.size > 0
+        else 0.0
+    )
+    mean_pos_power = (
+        float(np.mean([p["positive_power_w"] for p in powers])) if powers else 0.0
+    )
+    mean_neg_power = (
+        float(np.mean([p["negative_power_w"] for p in powers])) if powers else 0.0
+    )
     return {
         "qvel": dq,
         "qacc": ddq,
@@ -883,14 +893,12 @@ def invert_spring_muscle_activations(
         "effective_stiffness": stiff_seq,
         "mechanical_power": powers,
         "torque_residual_rmse_nm": round(residual_rmse, 6),
-        "infeasible_fraction": round(infeasible_count / float(total_entries), 6),
-        "saturated_fraction": round(saturated_count / float(total_entries), 6),
-        "mean_positive_power_w": round(
-            float(np.mean([p["positive_power_w"] for p in powers])), 5
+        "infeasible_fraction": round(
+            infeasible_count / float(max(1, total_entries)), 6
         ),
-        "mean_negative_power_w": round(
-            float(np.mean([p["negative_power_w"] for p in powers])), 5
-        ),
+        "saturated_fraction": round(saturated_count / float(max(1, total_entries)), 6),
+        "mean_positive_power_w": round(mean_pos_power, 5),
+        "mean_negative_power_w": round(mean_neg_power, 5),
     }
 
 

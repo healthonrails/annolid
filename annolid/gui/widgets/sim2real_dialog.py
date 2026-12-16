@@ -730,8 +730,31 @@ class Sim2RealStudioDialog(QtWidgets.QDialog):
         worker.progressChanged.connect(self._on_worker_progress)
         worker.succeeded.connect(lambda res: self._on_worker_finished(res, on_success))
         worker.failed.connect(self._on_worker_failed)
+
+        def _cleanup_worker(w: _Sim2RealWorker = worker) -> None:
+            if self._worker is w:
+                self._worker = None
+            w.deleteLater()
+
+        worker.finished.connect(_cleanup_worker)
         self._worker = worker
         worker.start()
+
+    def closeEvent(self, event: QtGui.QCloseEvent) -> None:  # noqa: N802
+        worker = self._worker
+        if worker is not None:
+            try:
+                if worker.isRunning():
+                    worker.request_cancel()
+                    if not worker.wait(1500):
+                        worker.setParent(None)
+                        from annolid.gui.qt_threads import retire_thread
+
+                        retire_thread(worker, wait_ms=0, delete_later=True)
+            except RuntimeError:
+                pass
+            self._worker = None
+        super().closeEvent(event)
 
     def _on_worker_log(self, line: str) -> None:
         self.live_log.appendPlainText(line)

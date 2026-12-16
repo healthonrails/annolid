@@ -182,6 +182,9 @@ class SimulationStudioDialog(QtWidgets.QDialog):
         self._current_run: Optional[MouseSimulationRunSummary] = None
         self._history_runs: List[MouseSimulationRunSummary] = []
         self._runtime_status: SimulationRuntimeStatus = SimulationRuntimeStatus()
+        self._external_probe_pending: bool = (
+            self._auto_probe_external and self._flybody_status_fn is None
+        )
 
         self._build_ui()
 
@@ -206,7 +209,11 @@ class SimulationStudioDialog(QtWidgets.QDialog):
             self.replay_input_edit.setText(str(initial_pose_input))
 
         self._on_task_selection_changed()
-        self.refresh_runtime_status(include_external=self._auto_probe_external)
+        if self._external_probe_pending:
+            # Avoid blocking the UI thread with external subprocess probes during __init__.
+            self.refresh_runtime_status(include_external=False)
+        else:
+            self.refresh_runtime_status(include_external=self._auto_probe_external)
         self.refresh_history(select_latest_if_empty=True)
         self.select_tab(initial_tab)
 
@@ -1132,12 +1139,58 @@ class SimulationStudioDialog(QtWidgets.QDialog):
         if not busy and self.progress_bar.maximum() == 0:
             self.progress_bar.setRange(0, 100)
 
+    def showEvent(self, event: QtGui.QShowEvent) -> None:  # noqa: N802
+        super().showEvent(event)
+        if self._external_probe_pending:
+            self._external_probe_pending = False
+            QtCore.QTimer.singleShot(0, self._probe_external_runtime_async)
+
+    def _probe_external_runtime_async(self) -> None:
+        if not self.isVisible():
+            return
+        mesh_dir = self.mouse_mesh_dir_edit.text().strip() or None
+        flybody_fn = self._flybody_status_fn
+
+        def _probe_task(
+            *,
+            log_callback: Callable[[str], None],
+            progress_callback: Callable[[int, str], None],
+            cancel_event: threading.Event,
+        ) -> SimulationRuntimeStatus:
+            del log_callback, progress_callback, cancel_event
+            return probe_simulation_runtimes(
+                mesh_dir=mesh_dir,
+                include_external_probes=True,
+                flybody_status_fn=flybody_fn,
+            )
+
+        worker = _SimulationTaskWorker(_probe_task, parent=self)
+        self._active_workers.append(worker)
+
+        def _done(result: Any) -> None:
+            if worker in self._active_workers:
+                self._active_workers.remove(worker)
+            if isinstance(result, SimulationRuntimeStatus):
+                self._apply_runtime_status(result)
+
+        def _cleanup() -> None:
+            if worker in self._active_workers:
+                self._active_workers.remove(worker)
+            worker.deleteLater()
+
+        worker.succeeded.connect(_done)
+        worker.finished.connect(_cleanup)
+        worker.start()
+
     def refresh_runtime_status(self, *, include_external: bool = True) -> None:
         status = probe_simulation_runtimes(
             mesh_dir=self.mouse_mesh_dir_edit.text().strip() or None,
             include_external_probes=include_external,
             flybody_status_fn=self._flybody_status_fn,
         )
+        self._apply_runtime_status(status)
+
+    def _apply_runtime_status(self, status: SimulationRuntimeStatus) -> None:
         self._runtime_status = status
 
         if status.mujoco_ready:
@@ -1816,7 +1869,11 @@ class SimulationStudioDialog(QtWidgets.QDialog):
             try:
                 if worker.isRunning():
                     worker.request_cancel()
-                    worker.wait(1500)
+                    if not worker.wait(1500):
+                        worker.setParent(None)
+                        from annolid.gui.qt_threads import retire_thread
+
+                        retire_thread(worker, wait_ms=0, delete_later=True)
             except RuntimeError:
                 pass
         self._active_workers.clear()

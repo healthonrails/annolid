@@ -2221,7 +2221,8 @@ def render_mouse_task_video(
 
     if not math.isfinite(float(config.control_dt)) or float(config.control_dt) <= 0.0:
         raise ValueError(f"control_dt must be positive, got {config.control_dt!r}")
-    stride = max(1, int(round(1.0 / (max(1, fps) * float(config.control_dt)))))
+    eff_dt = max(0.004, float(config.control_dt))
+    stride = max(1, int(round(1.0 / (max(1, fps) * eff_dt))))
     panel_w = width // 2 if split_overhead else width
     panel_h = height
 

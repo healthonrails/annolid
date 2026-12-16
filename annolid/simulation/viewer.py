@@ -219,6 +219,8 @@ def build_simulation_view_payload(path: str | Path) -> Dict[str, Any]:
             frame_entry["behavior"] = str(behavior)
         if isinstance(simulation.get("agents"), dict):
             frame_entry["agents"] = dict(simulation["agents"])
+        elif isinstance(state.get("agents"), dict):
+            frame_entry["agents"] = dict(state["agents"])
         frames.append(frame_entry)
 
     metadata = dict(mapping_metadata.get("metadata") or {})

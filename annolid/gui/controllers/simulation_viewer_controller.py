@@ -594,12 +594,15 @@ class SimulationViewerController:
         progress.setWindowModality(QtCore.Qt.WindowModal)
 
         def _task() -> str:
+            install_timeout_s = max(
+                600.0, float(_LIVE_FLYBODY_SUBPROCESS_TIMEOUT_SECONDS)
+            )
             if not dest.exists():
                 clone_cmd = build_clone_flybody_command(repo_url, dest)
                 run_logged(
                     clone_cmd,
                     cwd=str(Path.cwd()),
-                    timeout_seconds=_LIVE_FLYBODY_SUBPROCESS_TIMEOUT_SECONDS,
+                    timeout_seconds=install_timeout_s,
                 )
             setup_cmd = build_setup_flybody_command(
                 repo_root=Path.cwd(),
@@ -610,7 +613,7 @@ class SimulationViewerController:
             run_logged(
                 setup_cmd,
                 cwd=str(Path.cwd()),
-                timeout_seconds=_LIVE_FLYBODY_SUBPROCESS_TIMEOUT_SECONDS,
+                timeout_seconds=install_timeout_s,
             )
             return str(dest)
 

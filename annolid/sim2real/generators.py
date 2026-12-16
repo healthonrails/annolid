@@ -501,10 +501,12 @@ def _render_procedural_mouse_frames(
                 )
 
                 # Ears (fine=3 left_ear, 4 right_ear, coarse=1)
-                lear_x = head_x - ca * body_len * 0.12 - sa * body_rad * 0.62
-                lear_y = head_y - sa * body_len * 0.12 + ca * body_rad * 0.62
-                rear_x = head_x - ca * body_len * 0.12 + sa * body_rad * 0.62
-                rear_y = head_y - sa * body_len * 0.12 - ca * body_rad * 0.62
+                # Image coords have +Y down, so animal's left (side=-1) is (+sa, -ca),
+                # matching left_forepaw/left_hindpaw above.
+                lear_x = head_x - ca * body_len * 0.12 + sa * body_rad * 0.62
+                lear_y = head_y - sa * body_len * 0.12 - ca * body_rad * 0.62
+                rear_x = head_x - ca * body_len * 0.12 - sa * body_rad * 0.62
+                rear_y = head_y - sa * body_len * 0.12 + ca * body_rad * 0.62
                 ear_r = max(3, int(body_rad * 0.34))
                 for ex, ey, fid in ((lear_x, lear_y, 3), (rear_x, rear_y, 4)):
                     _paint_ellipse(
@@ -520,10 +522,10 @@ def _render_procedural_mouse_frames(
                 spine1_y = cy + sa * body_len * 0.22
                 spine2_x = cx - ca * body_len * 0.28
                 spine2_y = cy - sa * body_len * 0.28
-                lhip_x = cx - ca * body_len * 0.35 - sa * body_rad * 0.70
-                lhip_y = cy - sa * body_len * 0.35 + ca * body_rad * 0.70
-                rhip_x = cx - ca * body_len * 0.35 + sa * body_rad * 0.70
-                rhip_y = cy - sa * body_len * 0.35 - ca * body_rad * 0.70
+                lhip_x = cx - ca * body_len * 0.35 + sa * body_rad * 0.70
+                lhip_y = cy - sa * body_len * 0.35 - ca * body_rad * 0.70
+                rhip_x = cx - ca * body_len * 0.35 - sa * body_rad * 0.70
+                rhip_y = cy - sa * body_len * 0.35 + ca * body_rad * 0.70
 
                 all_kps = {
                     "nose": (nose_x, nose_y),
@@ -1127,7 +1129,9 @@ def _render_procedural_fly_frames(
                 )
                 wing_centers: list[tuple[float, float]] = []
                 for side in (-1.0, 1.0):
-                    w_ang = angle + math.pi + side * wing_spread
+                    # Subtract side * wing_spread from angle+pi so side=-1 (wing_left)
+                    # lands on the same anatomical left side (+sa, -ca) as leg_*_left.
+                    w_ang = angle + math.pi - side * wing_spread
                     wx = cx + math.cos(w_ang) * body_len * 0.55
                     wy = cy + math.sin(w_ang) * body_len * 0.55
                     wing_centers.append((wx, wy))

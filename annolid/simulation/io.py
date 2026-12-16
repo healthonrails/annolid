@@ -134,8 +134,13 @@ def _pose_frame_from_record(
         if score is not None:
             scores[label] = score
 
+    raw_frame_idx = record.get("frame_index")
+    if raw_frame_idx is None:
+        raw_frame_idx = record.get("frame")
+    if raw_frame_idx is None:
+        raw_frame_idx = 0
     return Pose2DFrame(
-        frame_index=int(record.get("frame_index") or record.get("frame") or 0),
+        frame_index=int(raw_frame_idx),
         timestamp_sec=_as_optional_float(record.get("timestamp_sec")),
         image_height=int(record.get("imageHeight") or 1),
         image_width=int(record.get("imageWidth") or 1),
