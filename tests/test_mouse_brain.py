@@ -16,15 +16,19 @@ from annolid.simulation import (
     SUPPORTED_MOUSE_BRAIN_DYNAMICS,
     SUPPORTED_MOUSE_BRAIN_SCALES,
     SUPPORTED_NULL_MODELS,
+    SYLLABLE_BEHAVIOR_NAMES,
+    DaleStriatalPlasticityConfig,
     MouseBrainMuJoCoController,
     MouseBrainState,
     MouseWholeBrainSimulator,
     OptogeneticPerturbation,
     audit_ei_jacobian_dale_violations,
     build_canonical_mouse_connectome,
+    classify_mujoco_3d_syllable,
     compute_connectome_spectral_diagnostics,
     default_mouse_connectome_asset_path,
     run_embodied_mouse_brain_assay,
+    run_embodied_syllable_dopamine_session,
     run_embodied_visual_decision_trial,
 )
 from annolid.simulation.mouse_brain import (
@@ -698,3 +702,364 @@ def test_mouse_brain_state_from_name() -> None:
         MouseBrainState.from_name("active_engaged") == MouseBrainState.active_engaged()
     )
     assert MouseBrainState.from_name(None) == MouseBrainState.active_engaged()
+
+
+def test_dale_striatal_plasticity_compliance_and_passive_gating() -> None:
+    conn = build_canonical_mouse_connectome("core_38")
+    cfg_dale = DaleStriatalPlasticityConfig(
+        enabled=True,
+        n_channels=1,
+        enforce_dale=True,
+        enable_d2_indirect=True,
+        eta_d1=0.65,
+        eta_d2=0.55,
+        eta_ctx_mos=0.90,
+        d1_snr_gain=1.35,
+        d2_gpe_gain=1.45,
+        gpe_snr_gain=1.35,
+        snr_motor_gate_gain=0.85,
+        passive_d2_brake=1.25,
+    )
+    sim = MouseWholeBrainSimulator(conn, plasticity=cfg_dale, seed=7, noise_std=0.0)
+    assert sim.count_dale_violations() == 0
+
+    # Passive disengagement activates D2 indirect brake (CP_D2 -| GPe -| SNr -| SCm/MRN)
+    sim.step(
+        {"left": {"LGd": 1.35, "SCs": 0.45}},
+        state=MouseBrainState.passive(),
+        n_substeps=100,
+    )
+    a2i = sim.a2i
+    assert sim.r_d2 is not None and float(sim.r_d2[0, 0]) > 0.5
+    assert float(sim.r_e[0, a2i["SNr"]]) > float(sim._tonic_base[a2i["SNr"]]) + 0.05
+    assert float(sim.r_e[0, a2i["SCm"]]) <= float(sim._tonic_base[a2i["SCm"]])
+
+    # Positive & negative dopamine RPE updates keep Dale violations strictly == 0
+    sim.reset(seed=7)
+    sim.step(
+        {"left": {"LGd": 1.35, "SCs": 0.45}},
+        state=MouseBrainState.active_engaged(),
+        n_substeps=100,
+    )
+    sim.apply_dopamine_rpe(1.0)
+    assert sim.count_dale_violations() == 0
+    assert sim.W_ctx_d1 is not None and sim.W_ctx_d2 is not None
+    assert float(sim.W_ctx_d1[0, 0, a2i["VISp"]]) > float(
+        sim.W_ctx_d2[0, 0, a2i["VISp"]]
+    )
+    sim.apply_dopamine_rpe(-5.0)
+    assert sim.count_dale_violations() == 0
+
+    # Free-Sign ablation (enforce_dale=False) allows negative weights and is audited accurately
+    cfg_free = DaleStriatalPlasticityConfig(
+        enabled=True, n_channels=1, enforce_dale=False, eta_d1=1.5, eta_d2=1.5
+    )
+    sim_free = MouseWholeBrainSimulator(
+        conn, plasticity=cfg_free, seed=7, noise_std=0.0
+    )
+    sim_free.step(
+        {"left": {"LGd": 1.35, "SCs": 0.45}},
+        state=MouseBrainState.active_engaged(),
+        n_substeps=100,
+    )
+    sim_free.apply_dopamine_rpe(-5.0)
+    assert sim_free.count_dale_violations() > 0
+
+
+def test_classify_mujoco_3d_syllable_and_closed_loop_dopamine() -> None:
+    assert (
+        classify_mujoco_3d_syllable(
+            {
+                "pos": [0, 0, 0.02],
+                "nose_pos": [0, 0, 0.068],
+                "pitch": -0.42,
+                "fwd_speed": 0.0,
+                "angvel": [0, 0, 0.0],
+            }
+        )
+        == "rear"
+    )
+    assert (
+        classify_mujoco_3d_syllable(
+            {
+                "pos": [0, 0, 0.024],
+                "nose_pos": [0, 0, 0.033],
+                "pitch": 0.01,
+                "fwd_speed": 0.0,
+                "angvel": [0, 0, 0.0],
+            }
+        )
+        == "groom"
+    )
+    assert (
+        classify_mujoco_3d_syllable(
+            {
+                "pos": [0, 0, 0.025],
+                "nose_pos": [0, 0, 0.016],
+                "pitch": 0.05,
+                "fwd_speed": 0.0,
+                "angvel": [0, 0, 0.0],
+            }
+        )
+        == "pause"
+    )
+    assert (
+        classify_mujoco_3d_syllable(
+            {
+                "pos": [0, 0, 0.026],
+                "nose_pos": [0, 0, 0.018],
+                "pitch": 0.11,
+                "fwd_speed": 0.06,
+                "angvel": [0, 0, 1.4],
+            }
+        )
+        == "turn_left"
+    )
+    assert (
+        classify_mujoco_3d_syllable(
+            {
+                "pos": [0, 0, 0.026],
+                "nose_pos": [0, 0, 0.018],
+                "pitch": 0.11,
+                "fwd_speed": 0.06,
+                "angvel": [0, 0, -1.4],
+            }
+        )
+        == "turn_right"
+    )
+    assert (
+        classify_mujoco_3d_syllable(
+            {
+                "pos": [0, 0, 0.026],
+                "nose_pos": [0, 0, 0.018],
+                "pitch": 0.11,
+                "fwd_speed": 0.09,
+                "angvel": [0, 0, 0.1],
+            }
+        )
+        == "walk"
+    )
+
+    conn = build_canonical_mouse_connectome("core_38")
+    cfg = DaleStriatalPlasticityConfig(
+        enabled=True,
+        n_channels=len(SYLLABLE_BEHAVIOR_NAMES),
+        eta_d1=0.50,
+        eta_d2=0.45,
+        w_decay=0.01,
+    )
+    brain_opto = MouseWholeBrainSimulator(conn, plasticity=cfg, dt_sec=0.004, seed=11)
+    res_opto = run_embodied_syllable_dopamine_session(
+        brain=brain_opto,
+        protocol="closed_loop_opto",
+        target_syllable="rear",
+        stim_active=True,
+        n_bouts=50,
+        bout_sec=0.30,
+        seed=11,
+        use_mujoco=False,
+    )
+    brain_ctrl = MouseWholeBrainSimulator(conn, plasticity=cfg, dt_sec=0.004, seed=11)
+    res_ctrl = run_embodied_syllable_dopamine_session(
+        brain=brain_ctrl,
+        protocol="ctrl",
+        target_syllable="rear",
+        stim_active=False,
+        n_bouts=50,
+        bout_sec=0.30,
+        seed=11,
+        use_mujoco=False,
+    )
+    assert res_opto["dale_violations"] == 0
+    assert res_opto["n_opto_pulses"] > 0
+    assert res_opto["target_usage"] > res_ctrl["target_usage"]
+
+
+def test_dale_plasticity_structural_edge_cases_and_spiking_parity() -> None:
+    """Verify validation, reset hygiene, severing, missing CP, bilateral=False & spiking parity."""
+    from annolid.simulation.mouse_brain import (
+        MouseConnectome,
+        OptogeneticPerturbation,
+    )
+
+    with pytest.raises(ValueError, match="w_decay"):
+        DaleStriatalPlasticityConfig(enabled=True, w_decay=1.5)
+    with pytest.raises(ValueError, match="n_channels"):
+        DaleStriatalPlasticityConfig(enabled=True, n_channels=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="n_channels"):
+        DaleStriatalPlasticityConfig(enabled=True, n_channels=1.5)  # type: ignore[arg-type]
+
+    conn = build_canonical_mouse_connectome("core_38")
+    # Initial weights must never exceed max_plastic_weight
+    cfg_small_cap = DaleStriatalPlasticityConfig(
+        enabled=True, n_channels=2, max_plastic_weight=0.05
+    )
+    sim_cap = MouseWholeBrainSimulator(
+        conn, plasticity=cfg_small_cap, seed=7, noise_std=0.0
+    )
+    assert sim_cap.W_ctx_d1 is not None and float(np.max(sim_cap.W_ctx_d1)) <= 0.05
+    assert sim_cap.W_ctx_d2 is not None and float(np.max(sim_cap.W_ctx_d2)) <= 0.05
+
+    # reset(reset_plasticity=False) must clear stale _active_channel_mask
+    sim_cap.set_active_striatal_channel(1)
+    assert sim_cap._active_channel_mask is not None
+    assert float(sim_cap._active_channel_mask[0, 0]) == 0.0
+    sim_cap.reset(seed=7, reset_plasticity=False)
+    assert np.all(sim_cap._active_channel_mask == 1.0)
+
+    # Consistent apply_dopamine_rpe schema (int dale_violations) & np.integer acceptance
+    sim_off = MouseWholeBrainSimulator(conn, plasticity=None, seed=7, noise_std=0.0)
+    r_off = sim_off.apply_dopamine_rpe(1.0)
+    assert "dale_violations" in r_off and isinstance(r_off["dale_violations"], int)
+    r_on = sim_cap.apply_dopamine_rpe(np.int64(1))
+    assert isinstance(r_on["dale_violations"], int)
+
+    # Missing CP in custom connectome must NOT inject phantom CP_D2 drive into GPe/SNr
+    from dataclasses import replace as _dc_replace
+
+    keep = [i for i, a in enumerate(conn.acronyms) if a != "CP"]
+    no_cp = MouseConnectome(
+        scale="no_cp",
+        regions=tuple(
+            _dc_replace(conn.regions[i], index=new_i) for new_i, i in enumerate(keep)
+        ),
+        W_ipsi_raw=conn.W_ipsi_raw[np.ix_(keep, keep)].copy(),
+        W_contra_raw=conn.W_contra_raw[np.ix_(keep, keep)].copy(),
+        A_ipsi=conn.A_ipsi[np.ix_(keep, keep)].copy(),
+        A_contra=conn.A_contra[np.ix_(keep, keep)].copy(),
+        A_glu=conn.A_glu[np.ix_(keep, keep)].copy(),
+        A_gaba=conn.A_gaba[np.ix_(keep, keep)].copy(),
+        dale_signs=conn.dale_signs[keep].copy(),
+        is_cortical=conn.is_cortical[keep].copy(),
+        distance_mm=conn.distance_mm[np.ix_(keep, keep)].copy(),
+        hierarchy=conn.hierarchy[keep].copy(),
+        metadata={"provenance": "test_no_cp"},
+    )
+    sim_nocp = MouseWholeBrainSimulator(
+        no_cp,
+        plasticity=DaleStriatalPlasticityConfig(enabled=True, passive_d2_brake=1.25),
+        seed=7,
+        noise_std=0.0,
+    )
+    sim_nocp.step({}, state=MouseBrainState.passive(), n_substeps=60)
+    assert sim_nocp.r_d2 is not None and float(np.max(np.abs(sim_nocp.r_d2))) == 0.0
+
+    # sever_outgoing("CP") must actually cut CP_D2 -> GPe in rate_ei
+    cfg_p = DaleStriatalPlasticityConfig(enabled=True, passive_d2_brake=1.25)
+    s_intact = MouseWholeBrainSimulator(conn, plasticity=cfg_p, seed=7, noise_std=0.0)
+    s_sev = MouseWholeBrainSimulator(conn, plasticity=cfg_p, seed=7, noise_std=0.0)
+    s_intact.step({}, state=MouseBrainState.passive(), n_substeps=60)
+    s_sev.step(
+        {},
+        state=MouseBrainState.passive(),
+        perturbations=[OptogeneticPerturbation("CP", mode="sever_outgoing")],
+        n_substeps=60,
+    )
+    gpe_i = conn.acronyms.index("GPe")
+    assert float(s_sev.r_e[0, gpe_i]) > float(s_intact.r_e[0, gpe_i]) + 0.05
+
+    # spiking_lif must honor sever_edge("SNr", "MRN") and bilateral=False
+    s_lif_intact = MouseWholeBrainSimulator(
+        conn, dynamics="spiking_lif", plasticity=cfg_p, bilateral=False, seed=7
+    )
+    s_lif_sev = MouseWholeBrainSimulator(
+        conn, dynamics="spiking_lif", plasticity=cfg_p, bilateral=False, seed=7
+    )
+    s_lif_intact.step({"SNr": 1.2}, state=MouseBrainState.passive(), n_substeps=120)
+    s_lif_sev.step(
+        {"SNr": 1.2},
+        state=MouseBrainState.passive(),
+        perturbations=[
+            OptogeneticPerturbation("SNr", mode="sever_edge", target_post_region="MRN")
+        ],
+        n_substeps=120,
+    )
+    mrn_i = conn.acronyms.index("MRN")
+    assert float(s_lif_sev.r_e[0, mrn_i]) > float(s_lif_intact.r_e[0, mrn_i]) + 0.05
+
+
+def test_classify_mujoco_3d_syllable_guards_and_live_mujoco_session() -> None:
+    """Verify syllable classifier guards and upright live 3D MuJoCo dopamine session."""
+    pytest.importorskip("mujoco")
+    # Missing 'pos' when 'nose_pos' is present must not raise KeyError
+    assert (
+        classify_mujoco_3d_syllable(
+            {
+                "nose_pos": [0.0, 0.0, 0.068],
+                "pitch": -0.40,
+                "fwd_speed": 0.0,
+                "angvel": [0.0, 0.0, 0.0],
+            }
+        )
+        == "rear"
+    )
+    # Inverted mouse (roll ~ pi) must NEVER be classified as upright 'rear'
+    assert (
+        classify_mujoco_3d_syllable(
+            {
+                "pos": [0.0, 0.0, 0.02],
+                "nose_pos": [0.0, 0.0, 0.06],
+                "roll": 3.10,
+                "pitch": -0.45,
+                "fwd_speed": 0.0,
+                "angvel": [0.0, 0.0, 0.0],
+            }
+        )
+        != "rear"
+    )
+    # Zero-speed moderate yaw (0.55 rad/s) must not misclassify as forward 'walk'
+    assert (
+        classify_mujoco_3d_syllable(
+            {
+                "pos": [0.0, 0.0, 0.025],
+                "nose_pos": [0.0, 0.0, 0.018],
+                "pitch": 0.02,
+                "fwd_speed": 0.0,
+                "angvel": [0.0, 0.0, 0.55],
+            }
+        )
+        != "walk"
+    )
+    # Non-finite input must raise ValueError
+    with pytest.raises(ValueError, match="finite"):
+        classify_mujoco_3d_syllable(
+            {
+                "pos": [0.0, 0.0, float("nan")],
+                "pitch": 0.0,
+                "fwd_speed": 0.0,
+                "angvel": [0.0, 0.0, 0.0],
+            }
+        )
+
+    conn = build_canonical_mouse_connectome("core_38")
+    cfg = DaleStriatalPlasticityConfig(
+        enabled=True,
+        n_channels=len(SYLLABLE_BEHAVIOR_NAMES),
+        eta_d1=0.50,
+        eta_d2=0.45,
+        w_decay=0.01,
+    )
+    brain = MouseWholeBrainSimulator(conn, plasticity=cfg, dt_sec=0.004, seed=9)
+    with pytest.raises(ValueError):
+        run_embodied_syllable_dopamine_session(brain=brain, n_bouts=0, use_mujoco=False)
+    with pytest.raises(ValueError):
+        run_embodied_syllable_dopamine_session(
+            brain=brain, control_dt=0.0, use_mujoco=False
+        )
+
+    # Live 3D MuJoCo session on seed=9 (previously hit max_abs_roll_rad = 1.83 rad)
+    res_live = run_embodied_syllable_dopamine_session(
+        brain=brain,
+        protocol="closed_loop_opto",
+        target_syllable="rear",
+        stim_active=True,
+        n_bouts=40,
+        bout_sec=0.35,
+        seed=9,
+        use_mujoco=True,
+    )
+    assert res_live["physics_all_finite"] is True
+    assert res_live["dale_violations"] == 0
+    assert res_live["max_abs_roll_rad"] < 0.50, (
+        f"Live MuJoCo syllable session flipped: max_abs_roll_rad={res_live['max_abs_roll_rad']}"
+    )

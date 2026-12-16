@@ -148,7 +148,7 @@ def default_mouse_connectome_asset_path() -> Path:
         res_path = Path(str(res))
         if res_path not in candidates:
             candidates.append(res_path)
-    except Exception:
+    except (ModuleNotFoundError, FileNotFoundError, TypeError, OSError):
         pass
     src_path = (
         Path(__file__).resolve().parent
@@ -313,6 +313,82 @@ class MouseBrainBiophysicsConfig:
 
 
 DEFAULT_BIOPHYSICS = MouseBrainBiophysicsConfig()
+
+SYLLABLE_BEHAVIOR_NAMES: Tuple[str, ...] = (
+    "walk",
+    "turn_left",
+    "turn_right",
+    "rear",
+    "groom",
+    "pause",
+)
+
+
+@dataclass(frozen=True)
+class DaleStriatalPlasticityConfig:
+    """Opt-in Dale-compliant D1/D2 corticostriatal dopamine plasticity & motor gating.
+
+    Implements three-factor dopamine RPE plasticity on existing Allen glutamatergic
+    corticostriatal (``Ctx -> CP_D1 / CP_D2``) and visual-to-premotor (``Ctx -> MOs``)
+    pathways together with the canonical basal ganglia direct (``CP_D1 -| SNr``) and
+    indirect (``CP_D2 -| GPe -| SNr``) motor-gating loops.
+    """
+
+    enabled: bool = True
+    n_channels: int = 1
+    enforce_dale: bool = True
+    enable_d2_indirect: bool = True
+    eta_d1: float = 0.28
+    eta_d2: float = 0.24
+    eta_ctx_mos: float = 0.16
+    w_decay: float = 0.006
+    tau_elig_sec: float = 0.30
+    tau_msn_sec: float = 0.025
+    d1_snr_gain: float = 0.48
+    d2_gpe_gain: float = 0.52
+    gpe_snr_gain: float = 0.45
+    snr_motor_gate_gain: float = 0.42
+    passive_d2_brake: float = 0.95
+    baseline_w_scale: float = 1.0
+    max_plastic_weight: float = 1.25
+
+    def __post_init__(self) -> None:
+        if isinstance(self.n_channels, bool) or not isinstance(
+            self.n_channels, (int, np.integer)
+        ):
+            raise ValueError(
+                f"n_channels must be an integer >= 1, got {self.n_channels!r}"
+            )
+        if int(self.n_channels) < 1:
+            raise ValueError(f"n_channels must be >= 1, got {self.n_channels}")
+        for fname in (
+            "eta_d1",
+            "eta_d2",
+            "eta_ctx_mos",
+            "w_decay",
+            "tau_elig_sec",
+            "tau_msn_sec",
+            "d1_snr_gain",
+            "d2_gpe_gain",
+            "gpe_snr_gain",
+            "snr_motor_gate_gain",
+            "passive_d2_brake",
+            "baseline_w_scale",
+            "max_plastic_weight",
+        ):
+            val = float(getattr(self, fname))
+            if not math.isfinite(val) or val < 0.0:
+                raise ValueError(
+                    f"DaleStriatalPlasticityConfig.{fname} must be finite and >= 0, got {val!r}"
+                )
+        if float(self.w_decay) > 1.0:
+            raise ValueError(
+                f"DaleStriatalPlasticityConfig.w_decay must be in [0, 1], got {self.w_decay!r}"
+            )
+        if float(self.tau_elig_sec) <= 0.0 or float(self.tau_msn_sec) <= 0.0:
+            raise ValueError("tau_elig_sec and tau_msn_sec must be > 0")
+        if float(self.max_plastic_weight) <= 0.0:
+            raise ValueError("max_plastic_weight must be > 0")
 
 
 @dataclass(frozen=True)
@@ -1257,6 +1333,7 @@ class MouseWholeBrainSimulator:
         seed: int = 7,
         biophysics: MouseBrainBiophysicsConfig = DEFAULT_BIOPHYSICS,
         strict_regions: bool = False,
+        plasticity: Optional[DaleStriatalPlasticityConfig] = None,
     ) -> None:
         if dynamics not in ("rate_ei", "spiking_lif"):
             raise ValueError(
@@ -1289,6 +1366,8 @@ class MouseWholeBrainSimulator:
         self.seed = int(seed)
         self.biophysics = biophysics
         self.strict_regions = bool(strict_regions)
+        self.plasticity_config = plasticity
+        self.plasticity_enabled = bool(plasticity is not None and plasticity.enabled)
         self.rng = np.random.default_rng(self.seed)
 
         self.n_reg = self.connectome.n_regions
@@ -1316,6 +1395,24 @@ class MouseWholeBrainSimulator:
         self._unique_delays = tuple(
             int(d) for d in np.unique(self._delay_steps) if int(d) > 0
         )
+        # Precompute immutable per-delay connectivity slices (bit-exact fast path)
+        self._delay_slices: Dict[int, Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        for d_bin in self._unique_delays:
+            dm = (self._delay_steps == d_bin).astype(np.float64)
+            glu_d = (self.connectome.A_glu * dm).copy()
+            gaba_d = (self.connectome.A_gaba * dm).copy()
+            dm.flags.writeable = False
+            glu_d.flags.writeable = False
+            gaba_d.flags.writeable = False
+            self._delay_slices[d_bin] = (dm, glu_d, gaba_d)
+        self._ones_mask = np.ones(
+            (self.n_hemi, self.n_reg, self.n_reg), dtype=np.float64
+        )
+        self._ones_mask.flags.writeable = False
+        self._zero_opto = np.zeros((self.n_hemi, self.n_reg), dtype=np.float64)
+        self._zero_opto.flags.writeable = False
+        self._ones_silence = np.ones((self.n_hemi, self.n_reg), dtype=np.float64)
+        self._ones_silence.flags.writeable = False
 
         # Precompute contralateral GLU / GABA matrices
         signs = self.connectome.dale_signs
@@ -1366,6 +1463,256 @@ class MouseWholeBrainSimulator:
         self._proj_mask_flat: Optional[np.ndarray] = None
         if self.dynamics == "spiking_lif":
             self._build_spiking_network()
+
+        # Opt-in Dale-compliant D1/D2 striatal plasticity & motor-gating state
+        self._cp_idx: Optional[int] = self.a2i.get("CP")
+        self._gpe_idx: Optional[int] = self.a2i.get("GPe")
+        self._snr_idx: Optional[int] = self.a2i.get("SNr")
+        self._scm_idx: Optional[int] = self.a2i.get("SCm")
+        self._mrn_idx: Optional[int] = self.a2i.get("MRN")
+        self._th_idx: Optional[int] = self.a2i.get("TH")
+        self._md_idx: Optional[int] = self.a2i.get("MD")
+        self._mos_idx: Optional[int] = self.a2i.get("MOs")
+        self._n_channels: int = (
+            int(self.plasticity_config.n_channels)
+            if self.plasticity_enabled and self.plasticity_config is not None
+            else 1
+        )
+        self._ctx_cp_mask: np.ndarray = np.zeros(self.n_reg, dtype=np.float64)
+        self._ctx_mos_mask: np.ndarray = np.zeros(self.n_reg, dtype=np.float64)
+        self._W_ctx_d1_init: Optional[np.ndarray] = None
+        self._W_ctx_d2_init: Optional[np.ndarray] = None
+        self.W_ctx_d1: Optional[np.ndarray] = None
+        self.W_ctx_d2: Optional[np.ndarray] = None
+        self.W_ctx_mos: Optional[np.ndarray] = None
+        self.r_d1: Optional[np.ndarray] = None
+        self.r_d2: Optional[np.ndarray] = None
+        self._elig_d1: Optional[np.ndarray] = None
+        self._elig_d2: Optional[np.ndarray] = None
+        self._elig_ctx_mos: Optional[np.ndarray] = None
+        self._active_channel_mask: Optional[np.ndarray] = None
+        self._last_dopamine_rpe: float = 0.0
+        self._rpe_update_count: int = 0
+        if self.plasticity_enabled:
+            self._init_striatal_plasticity()
+
+    def _init_striatal_plasticity(self) -> None:
+        """Initialize Dale-compliant corticostriatal D1/D2 and Ctx->MOs plastic weights."""
+        assert self.plasticity_config is not None
+        cfg = self.plasticity_config
+        n_ch = int(cfg.n_channels)
+        self._n_channels = n_ch
+
+        if self._cp_idx is not None:
+            cp_glu = self.connectome.A_glu[self._cp_idx, :]
+            self._ctx_cp_mask = ((cp_glu > 1e-6) & self.connectome.is_cortical).astype(
+                np.float64
+            )
+            w_base = np.where(
+                self._ctx_cp_mask > 0.0, cp_glu * float(cfg.baseline_w_scale), 0.0
+            )
+        else:
+            self._ctx_cp_mask = np.zeros(self.n_reg, dtype=np.float64)
+            w_base = np.zeros(self.n_reg, dtype=np.float64)
+
+        if self._mos_idx is not None:
+            mos_glu = self.connectome.A_glu[self._mos_idx, :]
+            self._ctx_mos_mask = (
+                (mos_glu > 1e-6) & self.connectome.is_cortical
+            ).astype(np.float64)
+        else:
+            self._ctx_mos_mask = np.zeros(self.n_reg, dtype=np.float64)
+
+        w_d1 = np.tile(w_base[None, None, :], (self.n_hemi, n_ch, 1))
+        w_d2 = np.tile(w_base[None, None, :], (self.n_hemi, n_ch, 1))
+        if n_ch > 1:
+            p_rng = np.random.default_rng(self.seed + 7919)
+            het1 = p_rng.uniform(0.88, 1.12, size=(self.n_hemi, n_ch, self.n_reg))
+            het2 = p_rng.uniform(0.88, 1.12, size=(self.n_hemi, n_ch, self.n_reg))
+            w_d1 = w_d1 * het1
+            w_d2 = w_d2 * het2
+
+        wmax = float(cfg.max_plastic_weight)
+        np.clip(w_d1, 0.0, wmax, out=w_d1)
+        np.clip(w_d2, 0.0, wmax, out=w_d2)
+
+        self._W_ctx_d1_init = w_d1.copy()
+        self._W_ctx_d2_init = w_d2.copy()
+        self.W_ctx_d1 = w_d1.copy()
+        self.W_ctx_d2 = w_d2.copy()
+        self.W_ctx_mos = np.zeros((self.n_hemi, self.n_reg), dtype=np.float64)
+        self.r_d1 = np.zeros((self.n_hemi, n_ch), dtype=np.float64)
+        self.r_d2 = np.zeros((self.n_hemi, n_ch), dtype=np.float64)
+        self._elig_d1 = np.zeros((self.n_hemi, n_ch, self.n_reg), dtype=np.float64)
+        self._elig_d2 = np.zeros((self.n_hemi, n_ch, self.n_reg), dtype=np.float64)
+        self._elig_ctx_mos = np.zeros((self.n_hemi, self.n_reg), dtype=np.float64)
+        self._active_channel_mask = np.ones((self.n_hemi, n_ch), dtype=np.float64)
+        self._last_dopamine_rpe = 0.0
+        self._rpe_update_count = 0
+
+    @property
+    def tonic_base(self) -> np.ndarray:
+        """Read-only view of resting equilibrium rates per region."""
+        view = self._tonic_base.view()
+        view.flags.writeable = False
+        return view
+
+    def set_active_striatal_channel(
+        self, channel: Optional[int] = None, *, hemisphere: str = "bilateral"
+    ) -> None:
+        """Select which striatal action channel receives postsynaptic eligibility gating."""
+        if not self.plasticity_enabled or self._active_channel_mask is None:
+            return
+        if channel is None:
+            self._active_channel_mask.fill(1.0)
+            return
+        ch = int(channel)
+        if not (0 <= ch < self._n_channels):
+            raise ValueError(f"channel must be in [0, {self._n_channels}), got {ch}")
+        self._active_channel_mask.fill(0.0)
+        for h in self._hemis_for(hemisphere):
+            self._active_channel_mask[h, ch] = 1.0
+
+    def get_striatal_channel_drives(self) -> np.ndarray:
+        """Return net D1 - D2 striatal action-selection drives per channel (n_hemi, n_ch)."""
+        if not self.plasticity_enabled or self.r_d1 is None or self.r_d2 is None:
+            return np.zeros((self.n_hemi, 1), dtype=np.float64)
+        assert self.plasticity_config is not None
+        if self.plasticity_config.enable_d2_indirect:
+            return (self.r_d1 - self.r_d2).copy()
+        return self.r_d1.copy()
+
+    def apply_dopamine_rpe(
+        self,
+        delta_da: Union[float, Sequence[float], np.ndarray],
+        *,
+        channel: Optional[int] = None,
+        update_ctx_mos: bool = True,
+        apply_decay: bool = True,
+    ) -> Dict[str, Any]:
+        """Apply three-factor Dale-compliant dopamine RPE plasticity update.
+
+        Follows canonical D1/D2 opponent plasticity (Shen et al. 2008):
+        ``ΔW_D1 = +η_D1 · δ_DA · e_D1``, ``ΔW_D2 = -η_D2 · δ_DA · e_D2``,
+        ``ΔW_Ctx->MOs = +η_ctx · δ_DA · e_Ctx->MOs``.
+        When ``enforce_dale=True``, all glutamatergic weights remain strictly ``>= 0``.
+        """
+        if not self.plasticity_enabled or self.plasticity_config is None:
+            return {
+                "delta_da": 0.0,
+                "d1_norm_delta": 0.0,
+                "d2_norm_delta": 0.0,
+                "dale_violations": int(self.count_dale_violations()),
+            }
+        assert (
+            self.W_ctx_d1 is not None
+            and self.W_ctx_d2 is not None
+            and self.W_ctx_mos is not None
+            and self._W_ctx_d1_init is not None
+            and self._W_ctx_d2_init is not None
+            and self._elig_d1 is not None
+            and self._elig_d2 is not None
+            and self._elig_ctx_mos is not None
+        )
+        cfg = self.plasticity_config
+        if isinstance(delta_da, bool):
+            raise TypeError("delta_da must be numeric, not bool")
+        if isinstance(delta_da, (int, float, np.number)):
+            da_vec = np.full(self.n_hemi, float(delta_da), dtype=np.float64)
+        else:
+            da_vec = np.asarray(delta_da, dtype=np.float64).ravel()
+            if da_vec.size == 1:
+                da_vec = np.full(self.n_hemi, float(da_vec[0]), dtype=np.float64)
+            elif da_vec.size != self.n_hemi:
+                raise ValueError(
+                    f"delta_da must be scalar or length {self.n_hemi}, got {da_vec.size}"
+                )
+        if not np.all(np.isfinite(da_vec)):
+            raise ValueError(f"Non-finite delta_da: {da_vec!r}")
+
+        ch_mask = np.ones((self.n_hemi, self._n_channels, 1), dtype=np.float64)
+        if channel is not None:
+            ch = int(channel)
+            if not (0 <= ch < self._n_channels):
+                raise ValueError(
+                    f"channel must be in [0, {self._n_channels}), got {ch}"
+                )
+            ch_mask.fill(0.0)
+            ch_mask[:, ch, :] = 1.0
+
+        prev_d1 = self.W_ctx_d1.copy()
+        prev_d2 = self.W_ctx_d2.copy()
+
+        da_3d = da_vec[:, None, None]
+        self.W_ctx_d1 += float(cfg.eta_d1) * da_3d * self._elig_d1 * ch_mask
+        if cfg.enable_d2_indirect:
+            self.W_ctx_d2 -= float(cfg.eta_d2) * da_3d * self._elig_d2 * ch_mask
+        if update_ctx_mos and float(cfg.eta_ctx_mos) > 0.0:
+            self.W_ctx_mos += (
+                float(cfg.eta_ctx_mos) * da_vec[:, None] * self._elig_ctx_mos
+            )
+
+        if apply_decay and float(cfg.w_decay) > 0.0:
+            wd = float(cfg.w_decay)
+            self.W_ctx_d1 += wd * (self._W_ctx_d1_init - self.W_ctx_d1)
+            if cfg.enable_d2_indirect:
+                self.W_ctx_d2 += wd * (self._W_ctx_d2_init - self.W_ctx_d2)
+            self.W_ctx_mos *= max(0.0, 1.0 - wd)
+
+        # Restrict strictly to existing Allen glutamatergic anatomical connections
+        self.W_ctx_d1 *= self._ctx_cp_mask[None, None, :]
+        self.W_ctx_d2 *= self._ctx_cp_mask[None, None, :]
+        self.W_ctx_mos *= self._ctx_mos_mask[None, :]
+
+        wmax = float(cfg.max_plastic_weight)
+        if cfg.enforce_dale:
+            np.clip(self.W_ctx_d1, 0.0, wmax, out=self.W_ctx_d1)
+            np.clip(self.W_ctx_d2, 0.0, wmax, out=self.W_ctx_d2)
+            np.clip(self.W_ctx_mos, 0.0, wmax, out=self.W_ctx_mos)
+        else:
+            np.clip(self.W_ctx_d1, -wmax, wmax, out=self.W_ctx_d1)
+            np.clip(self.W_ctx_d2, -wmax, wmax, out=self.W_ctx_d2)
+            np.clip(self.W_ctx_mos, -wmax, wmax, out=self.W_ctx_mos)
+
+        self._last_dopamine_rpe = float(np.mean(da_vec))
+        self._rpe_update_count += 1
+        return {
+            "delta_da": self._last_dopamine_rpe,
+            "d1_norm_delta": float(np.linalg.norm(self.W_ctx_d1 - prev_d1)),
+            "d2_norm_delta": float(np.linalg.norm(self.W_ctx_d2 - prev_d2)),
+            "dale_violations": int(self.count_dale_violations()),
+        }
+
+    def plasticity_summary(self) -> Dict[str, Any]:
+        """Return interpretable summary of learned D1/D2 corticostriatal & Ctx->MOs weights."""
+        if (
+            not self.plasticity_enabled
+            or self.W_ctx_d1 is None
+            or self.W_ctx_d2 is None
+        ):
+            return {"enabled": False}
+        assert self.W_ctx_mos is not None
+        d1_mean = np.mean(self.W_ctx_d1, axis=(0, 1))
+        d2_mean = np.mean(self.W_ctx_d2, axis=(0, 1))
+        mos_mean = np.mean(self.W_ctx_mos, axis=0)
+        per_region: Dict[str, Dict[str, float]] = {}
+        for r in self.connectome.regions:
+            if self._ctx_cp_mask[r.index] > 0.0 or self._ctx_mos_mask[r.index] > 0.0:
+                per_region[r.acronym] = {
+                    "w_d1": round(float(d1_mean[r.index]), 5),
+                    "w_d2": round(float(d2_mean[r.index]), 5),
+                    "w_d1_minus_d2": round(
+                        float(d1_mean[r.index] - d2_mean[r.index]), 5
+                    ),
+                    "w_ctx_mos_delta": round(float(mos_mean[r.index]), 5),
+                }
+        return {
+            "enabled": True,
+            "n_channels": int(self._n_channels),
+            "rpe_updates": int(self._rpe_update_count),
+            "dale_violations": int(self.count_dale_violations()),
+            "per_region": per_region,
+        }
 
     @property
     def n_spiking_neurons(self) -> int:
@@ -1578,6 +1925,7 @@ class MouseWholeBrainSimulator:
                 viol += int(
                     np.sum(np.sign(self.connectome.dale_signs) != np.sign(ref_signs))
                 )
+            viol += self._count_plasticity_dale_violations(ref_signs=ref_signs)
             return viol
         # Audit the exact 2n x 2n E/I Jacobian for rate_ei!
         J = self.connectome.build_ei_jacobian(
@@ -1593,9 +1941,34 @@ class MouseWholeBrainSimulator:
                     viol += 1
                 if ref_signs[j] < 0.0 and np.any(self._A_contra_glu[:, j] > 1e-12):
                     viol += 1
+        viol += self._count_plasticity_dale_violations(ref_signs=ref_signs)
         return viol
 
-    def reset(self, *, seed: Optional[int] = None) -> None:
+    def _count_plasticity_dale_violations(
+        self, *, ref_signs: Optional[np.ndarray] = None
+    ) -> int:
+        """Audit sign compliance of all plastic glutamatergic corticostriatal & Ctx->MOs weights."""
+        if not self.plasticity_enabled:
+            return 0
+        expected_signs = (
+            np.asarray(ref_signs, dtype=np.float64)
+            if ref_signs is not None
+            else self.connectome.dale_signs
+        )
+        viol = 0
+        if self.W_ctx_d1 is not None:
+            viol += int(np.sum(self.W_ctx_d1 * expected_signs[None, None, :] < -1e-9))
+        if self.W_ctx_d2 is not None:
+            viol += int(np.sum(self.W_ctx_d2 * expected_signs[None, None, :] < -1e-9))
+        if self.W_ctx_mos is not None and self._mos_idx is not None:
+            base_mos = self.connectome.A_glu[self._mos_idx, :]
+            eff_mos = base_mos[None, :] + self.W_ctx_mos
+            viol += int(np.sum(eff_mos * expected_signs[None, :] < -1e-9))
+        return viol
+
+    def reset(
+        self, *, seed: Optional[int] = None, reset_plasticity: bool = False
+    ) -> None:
         if seed is not None:
             self.seed = int(seed)
         self.rng = np.random.default_rng(self.seed)
@@ -1613,6 +1986,22 @@ class MouseWholeBrainSimulator:
             self._refrac.fill(0)
             self._rate_ema[:] = self.r_e
             self._rate_ema_i[:] = self.r_i
+        if self.plasticity_enabled:
+            if reset_plasticity:
+                self._init_striatal_plasticity()
+            else:
+                if self.r_d1 is not None:
+                    self.r_d1.fill(0.0)
+                if self.r_d2 is not None:
+                    self.r_d2.fill(0.0)
+                if self._elig_d1 is not None:
+                    self._elig_d1.fill(0.0)
+                if self._elig_d2 is not None:
+                    self._elig_d2.fill(0.0)
+                if self._elig_ctx_mos is not None:
+                    self._elig_ctx_mos.fill(0.0)
+                if self._active_channel_mask is not None:
+                    self._active_channel_mask.fill(1.0)
 
     def _hemis_for(self, hemisphere: str) -> List[int]:
         if not self.bilateral:
@@ -1633,6 +2022,12 @@ class MouseWholeBrainSimulator:
         t_sec: float,
     ) -> Tuple[np.ndarray, np.ndarray]:
         """Compute per-hemisphere ipsilateral & contralateral edge masks ``(n_hemi, n, n)``."""
+        if not efference_copy_cut and not any(
+            p.mode in ("sever_outgoing", "sever_incoming", "sever_edge")
+            and p.is_active_at(t_sec)
+            for p in perturbations
+        ):
+            return self._ones_mask, self._ones_mask
         ipsi_mask = np.ones((self.n_hemi, self.n_reg, self.n_reg), dtype=np.float64)
         contra_mask = np.ones((self.n_hemi, self.n_reg, self.n_reg), dtype=np.float64)
 
@@ -1686,6 +2081,8 @@ class MouseWholeBrainSimulator:
         ipsi_mask: np.ndarray,
         contra_mask: np.ndarray,
     ) -> Optional[np.ndarray]:
+        if ipsi_mask is self._ones_mask and contra_mask is self._ones_mask:
+            return None
         if np.all(ipsi_mask == 1.0) and np.all(contra_mask == 1.0):
             return None
         W = self._W_spiking
@@ -1770,6 +2167,8 @@ class MouseWholeBrainSimulator:
         perturbations: Sequence[OptogeneticPerturbation],
         t_sec: float,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        if not perturbations:
+            return self._zero_opto, self._zero_opto, self._ones_silence
         opto_e = np.zeros((self.n_hemi, self.n_reg), dtype=np.float64)
         opto_i = np.zeros((self.n_hemi, self.n_reg), dtype=np.float64)
         silence_mask = np.ones((self.n_hemi, self.n_reg), dtype=np.float64)
@@ -1877,7 +2276,7 @@ class MouseWholeBrainSimulator:
             self.time_sec += self.dt_sec
 
         self.total_spikes += steps_spikes
-        return {
+        out: Dict[str, Any] = {
             "time_sec": round(self.time_sec, 6),
             "left_e": {
                 r.acronym: float(self.r_e[0, r.index]) for r in self.connectome.regions
@@ -1894,6 +2293,89 @@ class MouseWholeBrainSimulator:
             "spikes_this_step": int(steps_spikes),
             "total_spikes": int(self.total_spikes),
         }
+        if self.plasticity_enabled and self.r_d1 is not None and self.r_d2 is not None:
+            out["striatal_d1"] = self.r_d1.copy()
+            out["striatal_d2"] = self.r_d2.copy()
+        return out
+
+    def _update_striatal_plasticity_step(
+        self,
+        dt: float,
+        silence_mask: np.ndarray,
+        ipsi_mask: np.ndarray,
+        state: MouseBrainState,
+    ) -> None:
+        """Advance D1/D2 striatal MSN populations and three-factor eligibility traces."""
+        if not self.plasticity_enabled or self.plasticity_config is None:
+            return
+        assert (
+            self.W_ctx_d1 is not None
+            and self.W_ctx_d2 is not None
+            and self.r_d1 is not None
+            and self.r_d2 is not None
+            and self._elig_d1 is not None
+            and self._elig_d2 is not None
+            and self._elig_ctx_mos is not None
+            and self._active_channel_mask is not None
+        )
+        cfg = self.plasticity_config
+        eng = float(state.engagement)
+        # Evoked cortical activity above resting baseline (MSN down-state threshold)
+        u_ctx = np.maximum(0.0, self.r_e - self._tonic_base[None, :])
+        if self._cp_idx is not None:
+            cp_sil = silence_mask[:, self._cp_idx]
+            cp_in_ok = ipsi_mask[:, self._cp_idx, :]
+            u_in = u_ctx * cp_in_ok
+
+            alpha_msn = min(1.0, dt / float(cfg.tau_msn_sec))
+            drive_d1 = np.einsum("hcr,hr->hc", self.W_ctx_d1, u_in) * (
+                0.25 + 0.75 * eng
+            )
+            target_d1 = (2.5 * np.tanh(np.maximum(0.0, drive_d1) / 2.5)) * cp_sil[
+                :, None
+            ]
+            self.r_d1 += alpha_msn * (target_d1 - self.r_d1)
+
+            if cfg.enable_d2_indirect:
+                drive_d2 = np.einsum("hcr,hr->hc", self.W_ctx_d2, u_in) + float(
+                    cfg.passive_d2_brake
+                ) * (1.0 - eng)
+                target_d2 = (2.5 * np.tanh(np.maximum(0.0, drive_d2) / 2.5)) * cp_sil[
+                    :, None
+                ]
+                self.r_d2 += alpha_msn * (target_d2 - self.r_d2)
+            else:
+                self.r_d2.fill(0.0)
+        else:
+            u_in = np.zeros_like(u_ctx)
+            self.r_d1.fill(0.0)
+            self.r_d2.fill(0.0)
+
+        # Biochemical CaMKII/PKA three-factor eligibility traces (tau ~ 0.30 s)
+        decay_e = math.exp(-dt / float(cfg.tau_elig_sec))
+        ch_gate = self._active_channel_mask
+        pre_cp = u_in * self._ctx_cp_mask[None, :]
+        post_d1 = (self.r_d1 + 0.15) * ch_gate
+        post_d2 = (self.r_d2 + 0.15) * ch_gate
+        self._elig_d1 = decay_e * self._elig_d1 + (1.0 - decay_e) * (
+            post_d1[:, :, None] * pre_cp[:, None, :]
+        )
+        self._elig_d2 = decay_e * self._elig_d2 + (1.0 - decay_e) * (
+            post_d2[:, :, None] * pre_cp[:, None, :]
+        )
+        if self._mos_idx is not None:
+            mos_in_ok = ipsi_mask[:, self._mos_idx, :]
+            pre_mos = u_ctx * mos_in_ok * self._ctx_mos_mask[None, :]
+            post_mos = (
+                np.maximum(
+                    0.0,
+                    self.r_e[:, self._mos_idx] - self._tonic_base[self._mos_idx],
+                )
+                + 0.10
+            )
+            self._elig_ctx_mos = decay_e * self._elig_ctx_mos + (1.0 - decay_e) * (
+                post_mos[:, None] * pre_mos
+            )
 
     def _eval_rate_rhs(
         self,
@@ -1908,6 +2390,7 @@ class MouseWholeBrainSimulator:
         p: Dict[str, float],
         k_vec: np.ndarray,
         da_gain: float,
+        silence_mask: Optional[np.ndarray] = None,
     ) -> Tuple[np.ndarray, np.ndarray]:
         """Exact nonlinear vector field whose linearization at (_tonic_base, _tonic_i_base) == build_ei_jacobian."""
         rmax = float(self.biophysics.rate_scale_r_max)
@@ -1928,14 +2411,37 @@ class MouseWholeBrainSimulator:
         # Delayed long-range inputs using real per-edge CCFv3 _delay_steps bins!
         exc_long = np.zeros_like(r_e)
         inh_long = np.zeros_like(r_e)
+        unmasked_ipsi = ipsi_mask is self._ones_mask
         for d_bin, r_del in delayed_e_by_bin.items():
             de_del = rmax * np.tanh((r_del - self._tonic_base[None, :]) / rmax)
-            d_mask = (self._delay_steps == d_bin).astype(np.float64)
-            A_glu_d = self.connectome.A_glu * d_mask
-            A_gaba_d = self.connectome.A_gaba * d_mask
-            for h in range(self.n_hemi):
-                exc_long[h] += (A_glu_d * ipsi_mask[h]) @ de_del[h]
-                inh_long[h] += (A_gaba_d * ipsi_mask[h]) @ de_del[h]
+            d_mask, A_glu_d, A_gaba_d = self._delay_slices[d_bin]
+            if unmasked_ipsi:
+                exc_long += de_del @ A_glu_d.T
+                inh_long += de_del @ A_gaba_d.T
+                if (
+                    self.plasticity_enabled
+                    and self.W_ctx_mos is not None
+                    and self._mos_idx is not None
+                ):
+                    dm_mos = d_mask[self._mos_idx, :]
+                    exc_long[:, self._mos_idx] += np.sum(
+                        (self.W_ctx_mos * dm_mos[None, :]) * de_del, axis=1
+                    )
+            else:
+                for h in range(self.n_hemi):
+                    exc_long[h] += (A_glu_d * ipsi_mask[h]) @ de_del[h]
+                    inh_long[h] += (A_gaba_d * ipsi_mask[h]) @ de_del[h]
+                    if (
+                        self.plasticity_enabled
+                        and self.W_ctx_mos is not None
+                        and self._mos_idx is not None
+                    ):
+                        w_mos_d = (
+                            self.W_ctx_mos[h]
+                            * d_mask[self._mos_idx, :]
+                            * ipsi_mask[h, self._mos_idx, :]
+                        )
+                        exc_long[h, self._mos_idx] += float(w_mos_d @ de_del[h])
 
         # Contralateral callosal coupling (using delay bin 1 / max delay)
         if self.n_hemi == 2:
@@ -1945,14 +2451,97 @@ class MouseWholeBrainSimulator:
                 else r_e
             )
             de_c = rmax * np.tanh((r_c_del - self._tonic_base[None, :]) / rmax)
-            for h in range(2):
-                oh = 1 - h
-                exc_long[h] += g_contra * (
-                    (self._A_contra_glu * contra_mask[oh]) @ de_c[oh]
+            if contra_mask is self._ones_mask:
+                de_c_swap = de_c[::-1]
+                exc_long += g_contra * (de_c_swap @ self._A_contra_glu.T)
+                inh_long += g_contra * (de_c_swap @ self._A_contra_gaba.T)
+            else:
+                for h in range(2):
+                    oh = 1 - h
+                    exc_long[h] += g_contra * (
+                        (self._A_contra_glu * contra_mask[oh]) @ de_c[oh]
+                    )
+                    inh_long[h] += g_contra * (
+                        (self._A_contra_gaba * contra_mask[oh]) @ de_c[oh]
+                    )
+
+        # Opt-in Dale-compliant D1/D2 striatal direct/indirect & nigral motor-gating loop
+        if (
+            self.plasticity_enabled
+            and self.plasticity_config is not None
+            and self.r_d1 is not None
+            and self.r_d2 is not None
+        ):
+            cfg = self.plasticity_config
+            a_gaba = self.connectome.A_gaba
+            if self._cp_idx is not None:
+                cp_sil = (
+                    silence_mask[:, self._cp_idx]
+                    if silence_mask is not None
+                    else np.ones(self.n_hemi, dtype=np.float64)
                 )
-                inh_long[h] += g_contra * (
-                    (self._A_contra_gaba * contra_mask[oh]) @ de_c[oh]
+                d1_pop = np.mean(self.r_d1, axis=1) * cp_sil
+                d2_pop = (
+                    np.mean(self.r_d2, axis=1) * cp_sil
+                    if cfg.enable_d2_indirect
+                    else np.zeros(self.n_hemi, dtype=np.float64)
                 )
+                if (
+                    self._snr_idx is not None
+                    and float(a_gaba[self._snr_idx, self._cp_idx]) > 1e-6
+                ):
+                    # Direct pathway: GABAergic CP_D1 -| SNr (honoring ipsi_mask severing)
+                    inh_long[:, self._snr_idx] += (
+                        float(cfg.d1_snr_gain)
+                        * ipsi_mask[:, self._snr_idx, self._cp_idx]
+                        * d1_pop
+                    )
+                if (
+                    self._gpe_idx is not None
+                    and cfg.enable_d2_indirect
+                    and float(a_gaba[self._gpe_idx, self._cp_idx]) > 1e-6
+                ):
+                    # Indirect pathway: GABAergic CP_D2 -| GPe -| SNr (honoring ipsi_mask severing)
+                    inh_long[:, self._gpe_idx] += (
+                        float(cfg.d2_gpe_gain)
+                        * ipsi_mask[:, self._gpe_idx, self._cp_idx]
+                        * d2_pop
+                    )
+            if (
+                self._gpe_idx is not None
+                and self._snr_idx is not None
+                and cfg.enable_d2_indirect
+                and float(cfg.gpe_snr_gain) > 0.0
+                and float(a_gaba[self._snr_idx, self._gpe_idx]) > 1e-6
+            ):
+                gpe_to_snr_mask = ipsi_mask[:, self._snr_idx, self._gpe_idx]
+                inh_long[:, self._snr_idx] += (
+                    float(cfg.gpe_snr_gain) * gpe_to_snr_mask * de_loc[:, self._gpe_idx]
+                )
+            if self._snr_idx is not None and float(cfg.snr_motor_gate_gain) > 0.0:
+                # Nigrotectal / nigrothalamic GABAergic motor gate: SNr -| SCm, MRN, TH, MD
+                # (MD weighted by 0.55 matching Allen A_ipsi[MD, SNr]/A_ipsi[MRN, SNr] so CBGTC stays subcritical)
+                de_snr = de_loc[:, self._snr_idx]
+                gate_g = float(cfg.snr_motor_gate_gain)
+                has_snr_midbrain = (
+                    self._mrn_idx is not None
+                    and float(a_gaba[self._mrn_idx, self._snr_idx]) > 1e-6
+                )
+                for m_idx, rel_w in (
+                    (self._scm_idx, 1.0),
+                    (self._mrn_idx, 1.0),
+                    (self._th_idx, 0.85),
+                    (self._md_idx, 0.55),
+                ):
+                    if m_idx is None:
+                        continue
+                    has_edge = float(a_gaba[m_idx, self._snr_idx]) > 1e-6 or (
+                        m_idx == self._scm_idx and has_snr_midbrain
+                    )
+                    if has_edge:
+                        inh_long[:, m_idx] += (
+                            gate_g * rel_w * ipsi_mask[:, m_idx, self._snr_idx] * de_snr
+                        )
 
         dr_e = (
             -lam * de_loc
@@ -2014,6 +2603,7 @@ class MouseWholeBrainSimulator:
             p,
             k_vec,
             da_gain,
+            silence_mask=silence_mask,
         )
         re_mid = self.r_e + 0.5 * dt * dr_e1
         ri_mid = self.r_i + 0.5 * dt * dr_i1
@@ -2029,6 +2619,7 @@ class MouseWholeBrainSimulator:
             p,
             k_vec,
             da_gain,
+            silence_mask=silence_mask,
         )
 
         # Two-component white + shared common-mode Wiener noise matching Stage 2 Q(eng, aro)
@@ -2071,6 +2662,8 @@ class MouseWholeBrainSimulator:
 
         self._hist_ptr = (self._hist_ptr + 1) % buf_len
         self._history_e[self._hist_ptr] = self.r_e
+        if self.plasticity_enabled:
+            self._update_striatal_plasticity_step(dt, silence_mask, ipsi_mask, state)
 
     def _substep_spiking(
         self,
@@ -2115,6 +2708,116 @@ class MouseWholeBrainSimulator:
                 sil_flat[base : base + n_e] = float(silence_mask[h, r])
                 tonic_flat[base : base + n_e] = 0.78 + 0.14 * float(self._tonic_base[r])
                 tonic_flat[base + n_e : base + npr] = 0.72
+
+        if (
+            self.plasticity_enabled
+            and self.plasticity_config is not None
+            and self.r_d1 is not None
+            and self.r_d2 is not None
+            and self.W_ctx_mos is not None
+        ):
+            cfg = self.plasticity_config
+            a_gaba = self.connectome.A_gaba
+            rmax = float(self.biophysics.rate_scale_r_max)
+            u_ctx = np.maximum(0.0, self.r_e - self._tonic_base[None, :])
+            has_snr_midbrain = (
+                self._snr_idx is not None
+                and self._mrn_idx is not None
+                and float(a_gaba[self._mrn_idx, self._snr_idx]) > 1e-6
+            )
+            for h in range(self.n_hemi):
+                if self._cp_idx is not None:
+                    cp_sil_h = float(silence_mask[h, self._cp_idx])
+                    d1_pop = float(np.mean(self.r_d1[h])) * cp_sil_h
+                    d2_pop = (
+                        float(np.mean(self.r_d2[h])) * cp_sil_h
+                        if cfg.enable_d2_indirect
+                        else 0.0
+                    )
+                    if (
+                        self._snr_idx is not None
+                        and float(a_gaba[self._snr_idx, self._cp_idx]) > 1e-6
+                    ):
+                        b_snr = (h * self.n_reg + self._snr_idx) * npr
+                        ext_flat[b_snr : b_snr + n_e] -= (
+                            float(cfg.d1_snr_gain)
+                            * float(ipsi_mask[h, self._snr_idx, self._cp_idx])
+                            * d1_pop
+                            * 0.65
+                        )
+                    if (
+                        self._gpe_idx is not None
+                        and cfg.enable_d2_indirect
+                        and float(a_gaba[self._gpe_idx, self._cp_idx]) > 1e-6
+                    ):
+                        b_gpe = (h * self.n_reg + self._gpe_idx) * npr
+                        ext_flat[b_gpe : b_gpe + n_e] -= (
+                            float(cfg.d2_gpe_gain)
+                            * float(ipsi_mask[h, self._gpe_idx, self._cp_idx])
+                            * d2_pop
+                            * 0.65
+                        )
+                if (
+                    self._snr_idx is not None
+                    and self._gpe_idx is not None
+                    and cfg.enable_d2_indirect
+                    and float(cfg.gpe_snr_gain) > 0.0
+                    and float(a_gaba[self._snr_idx, self._gpe_idx]) > 1e-6
+                ):
+                    b_snr = (h * self.n_reg + self._snr_idx) * npr
+                    de_gpe = float(
+                        rmax
+                        * math.tanh(
+                            (
+                                float(self.r_e[h, self._gpe_idx])
+                                - float(self._tonic_base[self._gpe_idx])
+                            )
+                            / rmax
+                        )
+                    )
+                    ext_flat[b_snr : b_snr + n_e] -= (
+                        float(cfg.gpe_snr_gain)
+                        * float(ipsi_mask[h, self._snr_idx, self._gpe_idx])
+                        * de_gpe
+                        * 0.65
+                    )
+                if self._mos_idx is not None:
+                    b_mos = (h * self.n_reg + self._mos_idx) * npr
+                    mos_add = float(
+                        (self.W_ctx_mos[h] * ipsi_mask[h, self._mos_idx, :]) @ u_ctx[h]
+                    )
+                    ext_flat[b_mos : b_mos + n_e] += mos_add * 0.90
+                if self._snr_idx is not None and float(cfg.snr_motor_gate_gain) > 0.0:
+                    de_snr = float(
+                        rmax
+                        * math.tanh(
+                            (
+                                float(self.r_e[h, self._snr_idx])
+                                - float(self._tonic_base[self._snr_idx])
+                            )
+                            / rmax
+                        )
+                    )
+                    for m_idx, rel_w in (
+                        (self._scm_idx, 1.0),
+                        (self._mrn_idx, 1.0),
+                        (self._th_idx, 0.85),
+                        (self._md_idx, 0.55),
+                    ):
+                        if m_idx is None:
+                            continue
+                        has_edge = float(a_gaba[m_idx, self._snr_idx]) > 1e-6 or (
+                            m_idx == self._scm_idx and has_snr_midbrain
+                        )
+                        if has_edge:
+                            b_m = (h * self.n_reg + m_idx) * npr
+                            ext_flat[b_m : b_m + n_e] -= (
+                                float(cfg.snr_motor_gate_gain)
+                                * rel_w
+                                * float(ipsi_mask[h, m_idx, self._snr_idx])
+                                * de_snr
+                                * 0.65
+                            )
 
         # dt-invariant background + diffusion noise calibrated to physiological 8-15 Hz AI regime
         sigma_bg = (0.48 + 0.06 * aro) / math.sqrt(dt / 0.002)
@@ -2164,6 +2867,8 @@ class MouseWholeBrainSimulator:
         # Copy (NEVER alias!) into self.r_e / self.r_i
         self.r_e[:] = self._rate_ema
         self.r_i[:] = self._rate_ema_i
+        if self.plasticity_enabled:
+            self._update_striatal_plasticity_step(dt, silence_mask, ipsi_mask, state)
         return int(spiked.size)
 
 
@@ -2377,6 +3082,11 @@ class MouseBrainMuJoCoController:
             scm_b = float(self.brain._tonic_base[a2i["SCm"]]) if "SCm" in a2i else 0.24
             mop_b = float(self.brain._tonic_base[a2i["MOp"]]) if "MOp" in a2i else 0.14
             mrn_b = float(self.brain._tonic_base[a2i["MRN"]]) if "MRN" in a2i else 0.42
+            if self.brain.plasticity_enabled:
+                # Brainstem orienting execution nuclei (SCm + MRN) gated directly by SNr
+                return 0.50 * (d.get("SCm", 0.0) - scm_b) + 0.50 * (
+                    d.get("MRN", 0.0) - mrn_b
+                )
             return (
                 0.30 * (d.get("SCm", 0.0) - scm_b)
                 + 0.34 * (d.get("MOp", 0.0) - mop_b)
@@ -2395,7 +3105,11 @@ class MouseBrainMuJoCoController:
         abs_motor = 0.5 * (hemi_motor_abs(le) + hemi_motor_abs(re))
 
         # Contralateral motor control: Left hemisphere > Right -> RIGHT turn (negative yaw rate)
-        lat_diff = drive_right_hemi - drive_left_hemi
+        if self.brain.plasticity_enabled:
+            # Basal-ganglia motor gating requires brainstem/M1 disinhibition above resting threshold
+            lat_diff = max(0.0, drive_right_hemi) - max(0.0, drive_left_hemi)
+        else:
+            lat_diff = drive_right_hemi - drive_left_hemi
         deadzone = 0.011 if self.brain.dynamics == "rate_ei" else 0.065
         if abs(lat_diff) <= deadzone:
             turn_rate = 0.0
@@ -2557,6 +3271,7 @@ def run_embodied_visual_decision_trial(
     state: Optional[MouseBrainState] = None,
     perturbations: Sequence[OptogeneticPerturbation] = (),
     connectome: Optional[MouseConnectome] = None,
+    brain: Optional[MouseWholeBrainSimulator] = None,
     dynamics: str = "rate_ei",
     duration_sec: float = 1.5,
     control_dt: float = 0.02,
@@ -2600,12 +3315,15 @@ def run_embodied_visual_decision_trial(
     handles = resolve_mouse_handles(model, agent)
     cpg = MouseSpinalCPGController(seed=seed)
 
-    brain = MouseWholeBrainSimulator(
-        connectome=connectome,
-        dynamics=dynamics,
-        bilateral=True,
-        seed=seed,
-    )
+    if brain is not None:
+        brain.reset(seed=seed, reset_plasticity=False)
+    else:
+        brain = MouseWholeBrainSimulator(
+            connectome=connectome,
+            dynamics=dynamics,
+            bilateral=True,
+            seed=seed,
+        )
     bctrl = MouseBrainMuJoCoController(
         brain,
         state=state,
@@ -3160,8 +3878,431 @@ def run_embodied_mouse_brain_assay(
     }
 
 
+DORSAL_CORTEX_LASER_REGIONS: Tuple[str, ...] = (
+    "VISp",
+    "VISl",
+    "VISpm",
+    "VISam",
+    "VISa",
+    "RSP",
+    "SSp",
+    "MOp",
+    "MOs",
+    "ACA",
+)
+
+
+def project_dorsal_ccf_ml_ap(
+    connectome: MouseConnectome,
+    regions: Sequence[str] = DORSAL_CORTEX_LASER_REGIONS,
+) -> Dict[str, Tuple[float, float]]:
+    """Project dorsal cortical CCFv3 centroids to Bregma-referenced ``(ML, AP)`` mm."""
+    a2i = connectome.region_index()
+    out: Dict[str, Tuple[float, float]] = {}
+    for acr in regions:
+        if acr not in a2i:
+            continue
+        centroid = connectome.regions[a2i[acr]].ccf_centroid_mm
+        if centroid is None:
+            continue
+        x_mm, _y_mm, z_mm = centroid
+        out[acr] = (abs(5.7 - float(z_mm)), 5.4 - float(x_mm))
+    return out
+
+
+def build_dorsal_laser_spot_perturbations(
+    ml_mm: float,
+    ap_mm: float,
+    region_ml_ap: Mapping[str, Tuple[float, float]],
+    *,
+    sigma_mm: float = 0.85,
+    hemisphere: str = "left",
+    start_sec: float = 0.0,
+    end_sec: float = 1e9,
+    min_weight: float = 0.15,
+) -> Tuple[OptogeneticPerturbation, ...]:
+    """Build Gaussian 473 nm cortical silencing perturbations at ``(ml_mm, ap_mm)``."""
+    if not math.isfinite(float(sigma_mm)) or float(sigma_mm) <= 0.0:
+        raise ValueError(f"sigma_mm must be finite and > 0, got {sigma_mm!r}")
+    inv_2sig2 = 1.0 / (2.0 * float(sigma_mm) * float(sigma_mm))
+    perts: List[OptogeneticPerturbation] = []
+    for acr, (rml, rap) in region_ml_ap.items():
+        d2 = (float(ml_mm) - float(rml)) ** 2 + (float(ap_mm) - float(rap)) ** 2
+        w = float(math.exp(-d2 * inv_2sig2))
+        if w >= float(min_weight):
+            perts.append(
+                OptogeneticPerturbation(
+                    region=acr,
+                    mode="silence",
+                    hemisphere=hemisphere,
+                    strength=min(1.0, w),
+                    start_sec=start_sec,
+                    end_sec=end_sec,
+                )
+            )
+    return tuple(perts)
+
+
+def classify_mujoco_3d_syllable(pose: Mapping[str, Any]) -> str:
+    """Classify a physical 3D MuJoCo mouse pose into one of 6 kinematic syllables.
+
+    Uses strictly 3D physical telemetry (nose elevation, body pitch, roll stability,
+    forward speed, and yaw angular velocity) mirroring MoSeq 3D depth-camera syllable
+    clustering (Markowitz & Datta, 2023, *Nature* 614:108-117).
+    """
+    nose_vec = pose.get("nose_pos")
+    if nose_vec is None:
+        nose_vec = pose.get("pos")
+    if nose_vec is None or len(nose_vec) < 3:
+        raise ValueError("pose must provide a 3D 'nose_pos' or 'pos' vector.")
+
+    nose_z = float(nose_vec[2])
+    roll = float(pose.get("roll", 0.0))
+    pitch = float(pose.get("pitch", 0.0))
+    fwd_speed = float(pose.get("fwd_speed", 0.0))
+    angvel = pose.get("angvel", (0.0, 0.0, 0.0))
+    yaw_rate = float(angvel[2]) if angvel is not None and len(angvel) >= 3 else 0.0
+
+    if not all(math.isfinite(v) for v in (nose_z, roll, pitch, fwd_speed, yaw_rate)):
+        raise ValueError(
+            "Non-finite pose telemetry in classify_mujoco_3d_syllable: "
+            f"nose_z={nose_z}, roll={roll}, pitch={pitch}, fwd_speed={fwd_speed}, yaw_rate={yaw_rate}"
+        )
+
+    # Guard against extreme roll inversion so a tumbled body is never mislabeled as upright 'rear'
+    if abs(roll) > 1.2:
+        return "pause"
+    if nose_z >= 0.045 or pitch <= -0.22:
+        return "rear"
+    if abs(fwd_speed) < 0.020 and abs(yaw_rate) < 0.45:
+        if nose_z >= 0.024:
+            return "groom"
+        return "pause"
+    if yaw_rate >= 0.50:
+        return "turn_left"
+    if yaw_rate <= -0.50:
+        return "turn_right"
+    if abs(fwd_speed) < 0.020:
+        return "pause"
+    return "walk"
+
+
+def run_embodied_syllable_dopamine_session(
+    *,
+    brain: MouseWholeBrainSimulator,
+    protocol: str = "closed_loop_opto",
+    target_syllable: str = "rear",
+    stim_active: bool = True,
+    n_bouts: int = 80,
+    bout_sec: float = 0.40,
+    control_dt: float = 0.02,
+    state: Optional[MouseBrainState] = None,
+    opto_da_pulse: float = 0.85,
+    spontaneous_da_std: float = 0.55,
+    selection_beta: float = 3.2,
+    shuffled_pulse_prob: float = 0.16,
+    seed: int = 7,
+    use_mujoco: bool = True,
+) -> Dict[str, Any]:
+    """Run a reward-free freely-moving 3D behavioral syllable & DLS dopamine session.
+
+    Connects ``MouseWholeBrainSimulator``'s Dale-compliant D1/D2 striatal plasticity
+    (6-channel action ensembles matching ``SYLLABLE_BEHAVIOR_NAMES``) to closed-loop
+    3D MuJoCo physics (or fast kinematic-matched mode when ``use_mujoco=False``).
+
+    Protocols:
+    - ``"closed_loop_opto"``: deliver phasic ``+opto_da_pulse`` whenever the physical
+      3D kinematic syllable equals ``target_syllable`` and ``stim_active=True``.
+    - ``"shuffled_opto"``: yoked non-contingent random dopamine pulses at rate
+      ``shuffled_pulse_prob`` (tests contingency specificity).
+    - ``"ctrl"``: zero dopamine stimulation (opsin-free baseline / washout control).
+    - ``"spontaneous_da"``: zero optogenetics and zero external reward; endogenous
+      zero-mean spontaneous DLS dopamine fluctuations continuously reshape D1/D2
+      corticostriatal weights and syllable transition matrices (Markowitz & Datta 2023).
+    """
+    if protocol not in ("closed_loop_opto", "shuffled_opto", "ctrl", "spontaneous_da"):
+        raise ValueError(f"Unknown protocol {protocol!r}")
+    if target_syllable not in SYLLABLE_BEHAVIOR_NAMES:
+        raise ValueError(
+            f"Unknown target_syllable {target_syllable!r}; expected one of {SYLLABLE_BEHAVIOR_NAMES}"
+        )
+    if not brain.plasticity_enabled or brain._n_channels != len(
+        SYLLABLE_BEHAVIOR_NAMES
+    ):
+        raise ValueError(
+            "run_embodied_syllable_dopamine_session requires a MouseWholeBrainSimulator "
+            f"with DaleStriatalPlasticityConfig(enabled=True, n_channels={len(SYLLABLE_BEHAVIOR_NAMES)})"
+        )
+    if int(n_bouts) < 1:
+        raise ValueError(f"n_bouts must be >= 1, got {n_bouts!r}")
+    if not math.isfinite(float(bout_sec)) or float(bout_sec) <= 0.0:
+        raise ValueError(f"bout_sec must be finite and > 0, got {bout_sec!r}")
+    if not math.isfinite(float(control_dt)) or float(control_dt) <= 0.0:
+        raise ValueError(f"control_dt must be finite and > 0, got {control_dt!r}")
+    if not math.isfinite(float(selection_beta)) or float(selection_beta) < 0.0:
+        raise ValueError(
+            f"selection_beta must be finite and >= 0, got {selection_beta!r}"
+        )
+    if not math.isfinite(float(spontaneous_da_std)) or float(spontaneous_da_std) < 0.0:
+        raise ValueError(
+            f"spontaneous_da_std must be finite and >= 0, got {spontaneous_da_std!r}"
+        )
+    if not math.isfinite(float(shuffled_pulse_prob)) or not (
+        0.0 <= float(shuffled_pulse_prob) <= 1.0
+    ):
+        raise ValueError(
+            f"shuffled_pulse_prob must be in [0, 1], got {shuffled_pulse_prob!r}"
+        )
+    if not math.isfinite(float(opto_da_pulse)):
+        raise ValueError(f"opto_da_pulse must be finite, got {opto_da_pulse!r}")
+
+    st = state if state is not None else MouseBrainState.active_engaged()
+    rng = np.random.default_rng(int(seed))
+    n_syl = len(SYLLABLE_BEHAVIOR_NAMES)
+    steps_per_bout = max(2, int(round(float(bout_sec) / float(control_dt))))
+    n_sub = max(1, int(round(float(control_dt) / brain.dt_sec)))
+
+    model = data = handles = cpg = None
+    mujoco_step_fn = None
+    motor_cmd_cls = None
+    if use_mujoco:
+        from annolid.simulation.mouse_mujoco import (
+            MouseAgentSpec,
+            MouseMotorCommand,
+            MouseSpinalCPGController,
+            build_mouse_mjcf,
+            require_mujoco,
+            resolve_mouse_handles,
+            step_mice_physics,
+        )
+
+        mujoco = require_mujoco()
+        agent = MouseAgentSpec(
+            name="mouse", strain="agouti", start_pos=(0.0, 0.0, 0.0242), start_yaw=0.0
+        )
+        xml = build_mouse_mjcf([agent], floor_size=(0.64, 0.64))
+        model = mujoco.MjModel.from_xml_string(xml)
+        data = mujoco.MjData(model)
+        mujoco.mj_resetData(model, data)
+        mujoco.mj_forward(model, data)
+        handles = resolve_mouse_handles(model, agent)
+        cpg = MouseSpinalCPGController(seed=int(seed))
+        mujoco_step_fn = step_mice_physics
+        motor_cmd_cls = MouseMotorCommand
+
+    brain.reset(seed=int(seed), reset_plasticity=False)
+
+    # Mild intrinsic spontaneous cortical exploratory rhythm (MOs/MOp/ACA/ORB/SSp/CA1)
+    explore_regions = [
+        r for r in ("MOs", "MOp", "ACA", "ORB", "SSp", "VISa", "CA1") if r in brain.a2i
+    ]
+    observed_syllables: List[str] = []
+    chosen_syllables: List[str] = []
+    da_trace: List[float] = []
+    drive_history: List[np.ndarray] = []
+    prob_history: List[np.ndarray] = []
+    max_abs_roll = 0.0
+    all_finite = True
+    n_opto_pulses = 0
+
+    # Spontaneous cortical state drifts slowly across bouts (Markov behavioral context)
+    ctx_state = np.ones(len(explore_regions), dtype=np.float64) * 0.45
+    prev_ch = 0
+    spont_da_ar = 0.0
+
+    for _bout_idx in range(int(n_bouts)):
+        # Slowly drifting endogenous cortical/limbic context drive
+        ctx_state = np.clip(
+            0.70 * ctx_state
+            + 0.30 * 0.45
+            + rng.normal(0.0, 0.08, size=ctx_state.shape),
+            0.15,
+            0.85,
+        )
+        # Compute brain-driven striatal D1-D2 syllable selection probabilities
+        raw_drives = brain.get_striatal_channel_drives().mean(axis=0)
+        # Small biomechanical self-transition inertia (authentic bout clustering)
+        logits = float(selection_beta) * raw_drives
+        logits[prev_ch] += 0.15
+        logits = logits - float(np.max(logits))
+        probs = np.exp(logits)
+        probs = probs / float(np.sum(probs))
+        ch = int(rng.choice(n_syl, p=probs))
+        syl_cmd_name = SYLLABLE_BEHAVIOR_NAMES[ch]
+        prev_ch = ch
+
+        drive_history.append(raw_drives.copy())
+        prob_history.append(probs.copy())
+        chosen_syllables.append(syl_cmd_name)
+        brain.set_active_striatal_channel(ch)
+
+        last_pose: Optional[Dict[str, Any]] = None
+        for step_i in range(steps_per_bout):
+            sensory_l: Dict[str, float] = {}
+            sensory_r: Dict[str, float] = {}
+            for r_i, acr in enumerate(explore_regions):
+                val = float(ctx_state[r_i])
+                sensory_l[acr] = val
+                sensory_r[acr] = val
+
+            if (
+                use_mujoco
+                and cpg is not None
+                and data is not None
+                and handles is not None
+            ):
+                pose = cpg.read_pose(data, handles)
+                last_pose = pose
+                max_abs_roll = max(max_abs_roll, abs(float(pose["roll"])))
+                if not (
+                    np.all(np.isfinite(data.qpos)) and np.all(np.isfinite(data.qvel))
+                ):
+                    all_finite = False
+                # Peripheral proprioceptive/whisker reafference into VPM/PO/VPL/MRN
+                spd = abs(float(pose.get("fwd_speed", 0.0)))
+                yr = abs(float(pose.get("angvel", (0.0, 0.0, 0.0))[2]))
+                ranges = pose.get("ranges", {})
+                front_r = float(ranges.get("center", 0.16))
+                wl = max(0.0, (0.16 - float(ranges.get("left", 0.16))) / 0.16)
+                wr = max(0.0, (0.16 - float(ranges.get("right", 0.16))) / 0.16)
+                sensory_l["VPM"] = 0.50 * wl
+                sensory_r["VPM"] = 0.50 * wr
+                sensory_l["MRN"] = 0.25 * min(2.0, spd / 0.15) + 0.12 * yr
+                sensory_r["MRN"] = sensory_l["MRN"]
+
+                # Map brain-selected syllable to wall-safe physical MuJoCo CPG motor command
+                assert motor_cmd_cls is not None and mujoco_step_fn is not None
+                left_r = float(ranges.get("left", 0.16))
+                right_r = float(ranges.get("right", 0.16))
+                wall_brake = float(np.clip((front_r - 0.055) / 0.040, 0.0, 1.0))
+                if syl_cmd_name == "rear":
+                    if front_r < 0.065:
+                        cmd = motor_cmd_cls(
+                            mode="pause", target_speed_mps=0.0, turn_rate_rad_s=0.0
+                        )
+                    else:
+                        cmd = motor_cmd_cls(
+                            mode="rear",
+                            target_speed_mps=0.0,
+                            turn_rate_rad_s=0.0,
+                            rear_height=0.85,
+                        )
+                elif syl_cmd_name == "groom":
+                    cmd = motor_cmd_cls(
+                        mode="groom", target_speed_mps=0.0, turn_rate_rad_s=0.0
+                    )
+                elif syl_cmd_name == "pause":
+                    cmd = motor_cmd_cls(
+                        mode="pause", target_speed_mps=0.0, turn_rate_rad_s=0.0
+                    )
+                elif syl_cmd_name == "turn_left":
+                    cmd = motor_cmd_cls(
+                        mode="walk",
+                        target_speed_mps=0.05 * wall_brake,
+                        turn_rate_rad_s=1.45,
+                    )
+                elif syl_cmd_name == "turn_right":
+                    cmd = motor_cmd_cls(
+                        mode="walk",
+                        target_speed_mps=0.05 * wall_brake,
+                        turn_rate_rad_s=-1.45,
+                    )
+                else:
+                    # Wall-safe forward walk with smooth braking & gentle clearance turn
+                    if front_r < 0.095:
+                        turn_w = 1.5 if left_r >= right_r else -1.5
+                        cmd = motor_cmd_cls(
+                            mode="walk",
+                            target_speed_mps=0.04 * wall_brake,
+                            turn_rate_rad_s=turn_w,
+                        )
+                    else:
+                        lat_steer = 0.0
+                        if left_r < 0.075 and right_r >= left_r:
+                            lat_steer = -0.35
+                        elif right_r < 0.075 and left_r > right_r:
+                            lat_steer = 0.35
+                        cmd = motor_cmd_cls(
+                            mode="walk",
+                            target_speed_mps=0.10,
+                            turn_rate_rad_s=lat_steer,
+                        )
+
+                brain.step(
+                    {"left": sensory_l, "right": sensory_r}, state=st, n_substeps=n_sub
+                )
+                step_poses = mujoco_step_fn(
+                    model, data, [cpg], [handles], [cmd], control_dt=control_dt
+                )
+                p_after = step_poses[0]
+                max_abs_roll = max(max_abs_roll, abs(float(p_after["roll"])))
+                if not (
+                    np.all(np.isfinite(data.qpos)) and np.all(np.isfinite(data.qvel))
+                ):
+                    all_finite = False
+                if step_i == steps_per_bout - 1:
+                    last_pose = p_after
+            else:
+                brain.step(
+                    {"left": sensory_l, "right": sensory_r}, state=st, n_substeps=n_sub
+                )
+
+        if use_mujoco and last_pose is not None:
+            obs_syl = classify_mujoco_3d_syllable(last_pose)
+        else:
+            obs_syl = syl_cmd_name
+        observed_syllables.append(obs_syl)
+
+        # Deliver dopamine according to protocol (ZERO external food/water reward!)
+        delta_da = 0.0
+        if protocol == "closed_loop_opto":
+            if stim_active and obs_syl == target_syllable:
+                delta_da = float(opto_da_pulse)
+                n_opto_pulses += 1
+        elif protocol == "shuffled_opto":
+            if stim_active and float(rng.random()) < float(shuffled_pulse_prob):
+                delta_da = float(opto_da_pulse)
+                n_opto_pulses += 1
+        elif protocol == "spontaneous_da":
+            # Endogenous spontaneous DLS dopamine transients (zero-mean, uncorrelated with reward)
+            spont_da_ar = 0.25 * spont_da_ar + float(
+                rng.normal(0.0, float(spontaneous_da_std))
+            )
+            delta_da = float(np.clip(spont_da_ar, -1.5, 1.5))
+
+        da_trace.append(delta_da)
+        brain.apply_dopamine_rpe(delta_da, update_ctx_mos=False, apply_decay=True)
+
+    counts = {s: 0 for s in SYLLABLE_BEHAVIOR_NAMES}
+    for s in observed_syllables:
+        counts[s] = counts.get(s, 0) + 1
+    total_bouts = max(1, len(observed_syllables))
+    usage = {s: float(counts[s]) / float(total_bouts) for s in SYLLABLE_BEHAVIOR_NAMES}
+
+    return {
+        "protocol": protocol,
+        "target_syllable": target_syllable,
+        "stim_active": bool(stim_active),
+        "n_bouts": int(n_bouts),
+        "n_opto_pulses": int(n_opto_pulses),
+        "observed_syllables": observed_syllables,
+        "chosen_syllables": chosen_syllables,
+        "counts": counts,
+        "usage": usage,
+        "target_count": int(counts[target_syllable]),
+        "target_usage": float(usage[target_syllable]),
+        "da_trace": np.asarray(da_trace, dtype=np.float64),
+        "drive_history": np.asarray(drive_history, dtype=np.float64),
+        "prob_history": np.asarray(prob_history, dtype=np.float64),
+        "max_abs_roll_rad": round(float(max_abs_roll), 4),
+        "physics_all_finite": bool(all_finite),
+        "dale_violations": int(brain.count_dale_violations()),
+    }
+
+
 __all__ = [
     "DEFAULT_BIOPHYSICS",
+    "DORSAL_CORTEX_LASER_REGIONS",
     "MOUSE_CONNECTOME_METADATA",
     "MOUSE_PATHWAY_GROUPS",
     "SUPPORTED_HEMISPHERES",
@@ -3169,6 +4310,8 @@ __all__ = [
     "SUPPORTED_MOUSE_BRAIN_SCALES",
     "SUPPORTED_NULL_MODELS",
     "SUPPORTED_PERTURBATION_MODES",
+    "SYLLABLE_BEHAVIOR_NAMES",
+    "DaleStriatalPlasticityConfig",
     "MouseBrainBiophysicsConfig",
     "MouseBrainMuJoCoController",
     "MouseBrainRegion",
@@ -3179,8 +4322,12 @@ __all__ = [
     "SparseSynapticWeights",
     "audit_ei_jacobian_dale_violations",
     "build_canonical_mouse_connectome",
+    "build_dorsal_laser_spot_perturbations",
+    "classify_mujoco_3d_syllable",
     "compute_connectome_spectral_diagnostics",
     "default_mouse_connectome_asset_path",
+    "project_dorsal_ccf_ml_ap",
     "run_embodied_mouse_brain_assay",
+    "run_embodied_syllable_dopamine_session",
     "run_embodied_visual_decision_trial",
 ]
