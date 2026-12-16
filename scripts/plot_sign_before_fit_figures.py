@@ -14,30 +14,31 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
-import os
 from pathlib import Path
 import sys
-import tempfile
-
-os.environ.setdefault(
-    "MPLCONFIGDIR", str(Path(tempfile.gettempdir()) / f"mpl_annolid_{os.getuid()}")
-)
-
-import matplotlib
-
-matplotlib.use("Agg")
-from matplotlib.colors import TwoSlopeNorm
-from matplotlib.gridspec import GridSpec, GridSpecFromSubplotSpec
-from matplotlib.patches import FancyArrowPatch, FancyBboxPatch
-import matplotlib.pyplot as plt
-import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from scripts._plot_style import (  # noqa: E402
+    apply_pub_style,
+    ensure_mpl_config_dir,
+    fmt_p,
+    p_stars,
+)
 from scripts.paper_kit import round_half_up, round_half_up_signed  # noqa: E402
+
+ensure_mpl_config_dir("mpl_annolid")
+
+import matplotlib  # noqa: E402
+
+matplotlib.use("Agg")
+from matplotlib.colors import TwoSlopeNorm  # noqa: E402
+from matplotlib.gridspec import GridSpec, GridSpecFromSubplotSpec  # noqa: E402
+from matplotlib.patches import FancyArrowPatch, FancyBboxPatch  # noqa: E402
+import matplotlib.pyplot as plt  # noqa: E402
+import numpy as np  # noqa: E402
 
 DEFAULT_RESULTS_JSON = (
     REPO_ROOT / "paper" / "sign_before_fit" / "benchmark_results.json"
@@ -60,27 +61,7 @@ FIG_W = 7.35
 
 
 def setup_style() -> None:
-    plt.rcParams.update(
-        {
-            "font.family": "sans-serif",
-            "font.sans-serif": ["DejaVu Sans"],
-            "font.size": 7.6,
-            "axes.titlesize": 8.3,
-            "axes.titleweight": "bold",
-            "axes.labelsize": 7.6,
-            "xtick.labelsize": 7.0,
-            "ytick.labelsize": 7.0,
-            "legend.fontsize": 6.8,
-            "axes.spines.top": False,
-            "axes.spines.right": False,
-            "axes.linewidth": 0.75,
-            "axes.edgecolor": "#334155",
-            "figure.dpi": 160,
-            "savefig.dpi": 300,
-            "pdf.fonttype": 42,
-            "ps.fonttype": 42,
-        }
-    )
+    apply_pub_style()
 
 
 def _r(val: float, ndigits: int) -> str:
@@ -91,27 +72,10 @@ _sr = round_half_up_signed
 
 
 def _fmt_p(p: float) -> str:
-    if p < 1e-3:
-        exp = int(math.floor(math.log10(abs(p))))
-        mant = p / (10.0**exp)
-        ms = round_half_up(mant, 1)
-        if ms == "10.0":
-            ms = "1.0"
-            exp += 1
-        return f"{ms}e{exp}"
-    if p < 0.01:
-        return round_half_up(p, 4)
-    return round_half_up(p, 3)
+    return fmt_p(p, round_half_up)
 
 
-def _p_stars(p: float) -> str:
-    if p < 0.001:
-        return "***"
-    if p < 0.01:
-        return "**"
-    if p < 0.05:
-        return "*"
-    return "n.s."
+_p_stars = p_stars
 
 
 def save_fig(fig: plt.Figure, out_dir: Path, stem: str) -> None:
@@ -851,23 +815,35 @@ def plot_fig4_causal(data: dict, out_dir: Path) -> None:
             zorder=1,
         )
 
+    def _mlbl(
+        key: str, short: str, *, show_viol: bool = False, multiline: bool = False
+    ) -> str:
+        if key not in models:
+            return short
+        score = int(models[key]["bio_causal_score_of_4"])
+        viol = int(models[key]["audited_dale_violations"])
+        sep = "\n" if multiline else " "
+        if show_viol:
+            return f"{short}{sep}({score}/4, v={viol})"
+        return f"{short}{sep}({score}/4)"
+
     left_models = {
         "allen_free_sign": (
-            "Allen Free\n(1/4, v=920)",
+            _mlbl("allen_free_sign", "Allen Free", show_viol=True, multiline=True),
             "#B45309",
             "^",
             44,
             (0.095, 0.0175),
         ),
         "dense_ei_tuned": (
-            "Dense Tuned\n(1/4, v=1711)",
+            _mlbl("dense_ei_tuned", "Dense Tuned", show_viol=True, multiline=True),
             C_VERM,
             "X",
             48,
             (0.115, 0.0045),
         ),
         "dense_ei_lowreg": (
-            "Dense LowR\n(1/4, v=1648)",
+            _mlbl("dense_ei_lowreg", "Dense LowR", show_viol=True, multiline=True),
             "#991B1B",
             "x",
             42,
@@ -876,39 +852,75 @@ def plot_fig4_causal(data: dict, out_dir: Path) -> None:
     }
     right_models = {
         "symmetric_unsigned_pv": (
-            "Symm Unsig (1/4)",
+            _mlbl("symmetric_unsigned_pv", "Symm Unsig"),
             "#94A3B8",
             "d",
             34,
             (0.785, 0.0358),
         ),
         "symmetric_dale_disyn_pv": (
-            "Symm Dale (3/4)",
+            _mlbl("symmetric_dale_disyn_pv", "Symm Dale"),
             C_GRAY,
             "v",
             36,
             (0.785, 0.0310),
         ),
-        "sign_shuffled_allen": ("Sign-Shuf (1/4)", "#A855F7", "p", 38, (0.785, 0.0262)),
+        "sign_shuffled_allen": (
+            _mlbl("sign_shuffled_allen", "Sign-Shuf"),
+            "#A855F7",
+            "p",
+            38,
+            (0.785, 0.0262),
+        ),
         "dale_uniform_ffpv_allen": (
-            "Dale Unif-PV (4/4)",
+            _mlbl("dale_uniform_ffpv_allen", "Dale Unif-PV"),
             C_TEAL,
             "^",
             38,
             (0.785, 0.0214),
         ),
-        "unsigned_disyn_pv": ("Unsigned (1/4)", C_ORANGE, "D", 36, (0.785, 0.0166)),
-        "dale_disyn_pv_allen": ("Dale-PV (4/4, v=0)", C_BLUE, "o", 56, (0.785, 0.0115)),
-        "dale_no_ffpv_allen": ("Dale No-PV (4/4)", C_SKY, "s", 36, (0.785, 0.0066)),
-        "rewired_dale_maslov": ("Rewired (3/4)", C_PURPLE, "P", 38, (0.785, 0.0018)),
+        "unsigned_disyn_pv": (
+            _mlbl("unsigned_disyn_pv", "Unsigned"),
+            C_ORANGE,
+            "D",
+            36,
+            (0.785, 0.0166),
+        ),
+        "dale_disyn_pv_allen": (
+            _mlbl("dale_disyn_pv_allen", "Dale-PV", show_viol=True),
+            C_BLUE,
+            "o",
+            56,
+            (0.785, 0.0115),
+        ),
+        "dale_no_ffpv_allen": (
+            _mlbl("dale_no_ffpv_allen", "Dale No-PV"),
+            C_SKY,
+            "s",
+            36,
+            (0.785, 0.0066),
+        ),
+        "rewired_dale_maslov": (
+            _mlbl("rewired_dale_maslov", "Rewired"),
+            C_PURPLE,
+            "P",
+            38,
+            (0.785, 0.0018),
+        ),
         "distance_dale_disyn_pv": (
-            "Distance (3/4)",
+            _mlbl("distance_dale_disyn_pv", "Distance"),
             C_SLATE,
             "<",
             36,
             (0.785, -0.0032),
         ),
-        "dense_dale": ("Dense Dale (3/4, v=0)", "#0F766E", "h", 44, (0.855, -0.0112)),
+        "dense_dale": (
+            _mlbl("dense_dale", "Dense Dale", show_viol=True),
+            "#0F766E",
+            "h",
+            44,
+            (0.855, -0.0112),
+        ),
     }
 
     def _plot_subset(ax_p: plt.Axes, spec_dict: dict) -> None:
@@ -1514,7 +1526,12 @@ def main() -> None:
     args = parser.parse_args()
 
     setup_style()
-    data = json.loads(args.results_json.read_text(encoding="utf-8"))
+    results_json = args.results_json.expanduser().resolve()
+    if not results_json.is_file():
+        raise FileNotFoundError(
+            f"Missing Sign Before Fit benchmark JSON: {results_json}"
+        )
+    data = json.loads(results_json.read_text(encoding="utf-8"))
     plot_fig1_architecture(data, args.out_dir)
     plot_fig2_empirical(data, args.out_dir)
     plot_fig3_theory(data, args.out_dir)

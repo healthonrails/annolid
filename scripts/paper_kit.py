@@ -39,8 +39,10 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
+import gzip
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -72,8 +74,8 @@ LOCAL_PATH_PATTERNS = (
 def _strip_latex_comments(text: str) -> str:
     lines: List[str] = []
     for line in text.splitlines():
-        # Strip unescaped % comments
-        cleaned = re.sub(r"(?<!\\)%.*$", "", line)
+        # Strip unescaped % comments while preserving escaped \% and line breaks \\%
+        cleaned = re.sub(r"((?<!\\)(?:\\\\)*)%.*$", r"\1", line)
         lines.append(cleaned)
     return "\n".join(lines)
 
@@ -131,8 +133,7 @@ def _approx_latex_word_count(snippet: str) -> int:
 
 
 def _parse_bib_keys(bib_path: Path) -> Set[str]:
-    text = bib_path.read_text(encoding="utf-8")
-    return set(re.findall(r"@\w+\s*\{\s*([^,\s]+)\s*,", text))
+    return {e["key"] for e in _parse_bib_entries(bib_path)}
 
 
 def _collect_defined_and_cited_keys(
@@ -141,7 +142,7 @@ def _collect_defined_and_cited_keys(
     clean = _strip_latex_comments(tex)
     cited: Set[str] = set()
     for grp in re.findall(
-        r"\\cite(?:t|p|author|year|alp|alt)?\*?(?:\[[^\]]*\])*\{([^}]+)\}",
+        r"\\(?:[Cc]ite(?:t|p|author|year|yearpar|alp|alt)?|nocite)\*?(?:\[[^\]]*\])*\{([^}]+)\}",
         clean,
     ):
         for key in grp.split(","):
@@ -197,15 +198,18 @@ def _parse_pdflatex_log(log_text: str) -> Dict[str, Any]:
     warnings = [
         line.strip()
         for line in log_text.splitlines()
-        if "Warning:" in line or "Undefined" in line
+        if "Warning:" in line or "Undefined" in line or "Missing character:" in line
     ]
     overfull = [
         line.strip()
         for line in log_text.splitlines()
-        if line.lstrip().startswith("Overfull \\hbox")
+        if line.lstrip().startswith(("Overfull \\hbox", "Overfull \\vbox"))
     ]
     pages: Optional[int] = None
     m = re.search(r"Output written on [^\n]+\((\d+)\s+pages?", log_text)
+    if not m:
+        joined = log_text.replace("\n", "")
+        m = re.search(r"Output written on .+?\.pdf\s*\((\d+)\s+pages?", joined)
     if m:
         pages = int(m.group(1))
     return {
@@ -223,6 +227,7 @@ def _run_tex_compile(
     *,
     run_bibtex: bool,
     passes_after_bib: int = 3,
+    timeout_sec: int = 120,
 ) -> Dict[str, Any]:
     stem = Path(tex_filename).stem
     cmd_pdf = [
@@ -232,7 +237,12 @@ def _run_tex_compile(
         tex_filename,
     ]
     proc = subprocess.run(
-        cmd_pdf, cwd=work_dir, capture_output=True, text=True, check=False
+        cmd_pdf,
+        cwd=work_dir,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=timeout_sec,
     )
     if proc.returncode != 0:
         raise RuntimeError(
@@ -242,7 +252,12 @@ def _run_tex_compile(
     bib_output = ""
     if run_bibtex:
         bproc = subprocess.run(
-            ["bibtex", stem], cwd=work_dir, capture_output=True, text=True, check=False
+            ["bibtex", stem],
+            cwd=work_dir,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout_sec,
         )
         bib_output = bproc.stdout + bproc.stderr
         if bproc.returncode != 0:
@@ -254,7 +269,12 @@ def _run_tex_compile(
     total_follow = passes_after_bib if run_bibtex else 2
     for idx in range(total_follow):
         proc = subprocess.run(
-            cmd_pdf, cwd=work_dir, capture_output=True, text=True, check=False
+            cmd_pdf,
+            cwd=work_dir,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout_sec,
         )
         last_stdout = proc.stdout
         if proc.returncode != 0:
@@ -315,8 +335,24 @@ def audit_manuscript(
     if compile_pdf:
         with tempfile.TemporaryDirectory(prefix="paper_kit_audit_") as tmp:
             tmp_dir = Path(tmp)
-            shutil.copytree(tex_path.parent, tmp_dir / "work", dirs_exist_ok=True)
             work = tmp_dir / "work"
+            shutil.copytree(
+                tex_path.parent,
+                work,
+                dirs_exist_ok=True,
+                ignore=shutil.ignore_patterns(
+                    "arxiv",
+                    "*.tar.gz",
+                    "*.aux",
+                    "*.bbl",
+                    "*.blg",
+                    "*.log",
+                    "*.out",
+                    "*.toc",
+                    "*.fls",
+                    "*.fdb_latexmk",
+                ),
+            )
             uses_bib = bool(
                 re.search(r"\\bibliography\{[^}]+\}", _strip_latex_comments(tex))
             )
@@ -395,6 +431,7 @@ def render_contact_sheets(
             capture_output=True,
             text=True,
             check=False,
+            timeout=120,
         )
         if proc.returncode != 0:
             raise RuntimeError(f"pdftoppm failed: {proc.stderr}")
@@ -553,8 +590,9 @@ def package_arxiv_tarball(
     *,
     tex_filename: str = "main.tex",
     cleanroom_verify: bool = True,
+    compile_first: bool = True,
 ) -> Dict[str, Any]:
-    """Compile arXiv bundle, pack clean tarball (no PDF/PNG/aux), and verify clean-room AutoTeX."""
+    """Compile arXiv bundle, pack deterministic sanitized 0644 tarball, and verify clean-room AutoTeX."""
     arxiv_dir = arxiv_dir.resolve()
     output_tarball = output_tarball.resolve()
     tex_file = arxiv_dir / tex_filename
@@ -562,76 +600,122 @@ def package_arxiv_tarball(
         raise FileNotFoundError(f"Main TeX file not found: {tex_file}")
 
     tex_content = tex_file.read_text(encoding="utf-8")
-    uses_bib = bool(
-        re.search(r"\\bibliography\{[^}]+\}", _strip_latex_comments(tex_content))
-    )
+    clean_tex = _strip_latex_comments(tex_content)
+    uses_bib = bool(re.search(r"\\bibliography\{[^}]+\}", clean_tex))
 
-    local_build = _run_tex_compile(arxiv_dir, tex_filename, run_bibtex=uses_bib)
-    stem = tex_file.stem
-    for suffix in (".aux", ".blg", ".log", ".out", ".toc", ".fls", ".fdb_latexmk"):
-        aux = arxiv_dir / f"{stem}{suffix}"
-        if aux.exists():
-            aux.unlink()
+    local_build: Optional[Dict[str, Any]] = None
+    if compile_first:
+        local_build = _run_tex_compile(arxiv_dir, tex_filename, run_bibtex=uses_bib)
+        stem = tex_file.stem
+        for suffix in (".aux", ".blg", ".log", ".out", ".toc", ".fls", ".fdb_latexmk"):
+            aux = arxiv_dir / f"{stem}{suffix}"
+            if aux.exists():
+                aux.unlink()
 
     # Collect strictly arXiv-allowed upload files (no compiled main.pdf, no PNG, no .DS_Store)
-    members: List[Path] = [tex_file]
+    candidate_members: List[Path] = [tex_file]
+    for inc in re.findall(r"\\(?:input|include)\{([^}]+)\}", clean_tex):
+        rel_inc = inc.strip()
+        if not rel_inc:
+            continue
+        inc_path = arxiv_dir / (
+            rel_inc if rel_inc.endswith(".tex") else f"{rel_inc}.tex"
+        )
+        if inc_path.is_file() and inc_path not in candidate_members:
+            candidate_members.append(inc_path)
     for pattern in ("*.sty", "*.cls", "*.bst", "*.bib", "*.bbl"):
         for cand in sorted(arxiv_dir.glob(pattern)):
-            if cand not in members:
-                members.append(cand)
+            if cand not in candidate_members:
+                candidate_members.append(cand)
     fig_dir = arxiv_dir / "figures"
     if fig_dir.is_dir():
         for pdf_fig in sorted(fig_dir.glob("*.pdf")):
-            members.append(pdf_fig)
+            candidate_members.append(pdf_fig)
+
+    # Reject symlinks escaping arxiv_dir and sort deterministically by POSIX archive path
+    resolved_members: List[Tuple[str, Path]] = []
+    seen_rel: Set[str] = set()
+    for item in candidate_members:
+        resolved_item = item.resolve()
+        try:
+            resolved_item.relative_to(arxiv_dir)
+        except ValueError as exc:
+            raise ValueError(
+                f"Refusing to package file outside arxiv_dir: {item} -> {resolved_item}"
+            ) from exc
+        rel = item.relative_to(arxiv_dir).as_posix()
+        if rel not in seen_rel:
+            seen_rel.add(rel)
+            resolved_members.append((rel, item))
+    resolved_members.sort(key=lambda pair: pair[0])
+
+    def _normalize_tarinfo(ti: tarfile.TarInfo) -> tarfile.TarInfo:
+        ti.uid = 0
+        ti.gid = 0
+        ti.uname = ""
+        ti.gname = ""
+        ti.mtime = 0
+        ti.mode = 0o755 if ti.isdir() else 0o644
+        return ti
 
     output_tarball.parent.mkdir(parents=True, exist_ok=True)
-    prev_copyfile = os.environ.get("COPYFILE_DISABLE")
-    os.environ["COPYFILE_DISABLE"] = "1"
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{output_tarball.name}.",
+        suffix=".tmp",
+        dir=str(output_tarball.parent),
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
     try:
-        with tarfile.open(output_tarball, "w:gz") as tf:
-            for item in members:
-                rel = item.relative_to(arxiv_dir).as_posix()
-                tf.add(item, arcname=rel)
-    finally:
-        if prev_copyfile is None:
-            os.environ.pop("COPYFILE_DISABLE", None)
-        else:
-            os.environ["COPYFILE_DISABLE"] = prev_copyfile
+        with tmp_path.open("wb") as raw_fh:
+            with gzip.GzipFile(
+                filename="", mode="wb", fileobj=raw_fh, mtime=0
+            ) as gz_fh:
+                with tarfile.open(fileobj=gz_fh, mode="w") as tf:
+                    for rel, item in resolved_members:
+                        tf.add(item, arcname=rel, filter=_normalize_tarinfo)
+        os.chmod(tmp_path, 0o644)
 
-    cleanroom_info: Optional[Dict[str, Any]] = None
-    if cleanroom_verify:
-        with tempfile.TemporaryDirectory(prefix="arxiv_cleanroom_") as tmp:
-            cr_dir = Path(tmp)
-            with tarfile.open(output_tarball, "r:gz") as tf:
-                # Safe extraction check against traversal
-                for m in tf.getmembers():
-                    if m.name.startswith("/") or ".." in Path(m.name).parts:
-                        raise ValueError(f"Unsafe archive member: {m.name}")
-                try:
-                    tf.extractall(cr_dir, filter="data")
-                except TypeError:
-                    tf.extractall(cr_dir)
-            # Mimic arXiv AutoTeX: pdflatex ONLY (no bibtex; relies on packaged .bbl)
-            cleanroom_info = _run_tex_compile(cr_dir, tex_filename, run_bibtex=False)
+        cleanroom_info: Optional[Dict[str, Any]] = None
+        if cleanroom_verify:
+            with tempfile.TemporaryDirectory(prefix="arxiv_cleanroom_") as tmp:
+                cr_dir = Path(tmp)
+                with tarfile.open(tmp_path, "r:gz") as tf:
+                    for m in tf.getmembers():
+                        if m.name.startswith("/") or ".." in Path(m.name).parts:
+                            raise ValueError(f"Unsafe archive member: {m.name}")
+                    try:
+                        tf.extractall(cr_dir, filter="data")
+                    except TypeError:
+                        tf.extractall(cr_dir)
+                # Mimic arXiv AutoTeX: pdflatex ONLY (no bibtex; relies on packaged .bbl)
+                cleanroom_info = _run_tex_compile(
+                    cr_dir, tex_filename, run_bibtex=False
+                )
 
-    passed = (
+        os.replace(tmp_path, output_tarball)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+    local_ok = local_build is None or (
         local_build["warning_count"] == 0
         and local_build["overfull_count"] == 0
         and not local_build["bibtex_warnings"]
-        and (
-            cleanroom_info is None
-            or (
-                cleanroom_info["warning_count"] == 0
-                and cleanroom_info["overfull_count"] == 0
-                and cleanroom_info["pages"] == local_build["pages"]
-            )
-        )
+        and local_build["pages"] is not None
     )
+    cleanroom_ok = cleanroom_info is None or (
+        cleanroom_info["warning_count"] == 0
+        and cleanroom_info["overfull_count"] == 0
+        and cleanroom_info["pages"] is not None
+        and (local_build is None or cleanroom_info["pages"] == local_build["pages"])
+    )
+    passed = bool(local_ok and cleanroom_ok)
     return {
         "passed": passed,
         "tarball": str(output_tarball),
         "tarball_bytes": output_tarball.stat().st_size,
-        "members": [m.relative_to(arxiv_dir).as_posix() for m in members],
+        "members": [rel for rel, _ in resolved_members],
         "local_build": local_build,
         "cleanroom_autotex": cleanroom_info,
     }
@@ -639,7 +723,11 @@ def package_arxiv_tarball(
 
 def _parse_bib_entries(bib_path: Path) -> List[Dict[str, Any]]:
     """Parse BibTeX entries into structured dicts without third-party dependencies."""
-    text = bib_path.read_text(encoding="utf-8")
+    raw_text = bib_path.read_text(encoding="utf-8")
+    # Strip full-line % comments so commented-out @article entries are ignored
+    text = "\n".join(
+        "" if ln.lstrip().startswith("%") else ln for ln in raw_text.splitlines()
+    )
     entries: List[Dict[str, Any]] = []
     pos = 0
     n = len(text)
@@ -661,6 +749,8 @@ def _parse_bib_entries(bib_path: Path) -> List[Dict[str, Any]]:
             idx += 1
         body = text[start_body : idx - 1]
         pos = idx
+        if entry_type in {"comment", "string", "preamble"}:
+            continue
 
         fields: Dict[str, str] = {}
         fpos = 0
@@ -688,7 +778,15 @@ def _parse_bib_entries(bib_path: Path) -> List[Dict[str, Any]]:
                 fpos = j
             elif body[vstart] == '"':
                 j = vstart + 1
-                while j < bn and body[j] != '"':
+                qd = 0
+                while j < bn:
+                    c = body[j]
+                    if c == "{":
+                        qd += 1
+                    elif c == "}" and qd > 0:
+                        qd -= 1
+                    elif c == '"' and qd == 0:
+                        break
                     j += 1
                 val = body[vstart + 1 : j].strip()
                 fpos = j + 1
@@ -705,6 +803,7 @@ def _parse_bib_entries(bib_path: Path) -> List[Dict[str, Any]]:
                 "key": key,
                 "entry_type": entry_type,
                 "fields": fields,
+                "author": fields.get("author", ""),
             }
         )
     return entries
@@ -801,9 +900,13 @@ def audit_citations(
     hard_errors: List[str] = []
     warnings: List[str] = []
 
+    seen_keys: Set[str] = set()
     for bf in bib_files:
         for entry in _parse_bib_entries(bf):
             key = entry["key"]
+            if key in seen_keys:
+                hard_errors.append(f"{key}: duplicate BibTeX entry key in {bf.name}.")
+            seen_keys.add(key)
             etype = entry["entry_type"]
             fields = entry["fields"]
             author = fields.get("author", "")
@@ -929,23 +1032,24 @@ def _blank_preserving_newlines(match: re.Match[str]) -> str:
 
 
 def _extract_body_with_line_offset(tex: str) -> Tuple[str, int]:
-    """Return document body (excluding preamble and bibliography) and 1-based start line."""
-    begin_m = re.search(r"\\begin\{document\}", tex)
+    """Return document body (excluding preamble and bibliography blocks, preserving \\appendix) and 1-based start line."""
+    clean = _strip_latex_comments(tex)
+    begin_m = re.search(r"\\begin\{document\}", clean)
     start_idx = begin_m.end() if begin_m else 0
-    start_line = tex[:start_idx].count("\n") + 1
+    start_line = clean[:start_idx].count("\n") + 1
 
-    body = tex[start_idx:]
-    end_candidates: List[int] = []
-    for pat in (
-        r"\\begin\{thebibliography\}",
-        r"\\bibliography\{",
-        r"\\end\{document\}",
-    ):
-        m = re.search(pat, body)
-        if m:
-            end_candidates.append(m.start())
-    if end_candidates:
-        body = body[: min(end_candidates)]
+    body = clean[start_idx:]
+    end_m = re.search(r"\\end\{document\}", body)
+    if end_m:
+        body = body[: end_m.start()]
+    # Blank out bibliography blocks in place so post-bibliography \appendix sections stay audited
+    body = re.sub(
+        r"\\begin\{thebibliography\}.*?\\end\{thebibliography\}",
+        _blank_preserving_newlines,
+        body,
+        flags=re.S,
+    )
+    body = re.sub(r"\\bibliography\{[^}]*\}", _blank_preserving_newlines, body)
     return body, start_line
 
 
@@ -1035,12 +1139,14 @@ def _strip_non_prose_for_tone(clean_body: str) -> str:
         s,
         flags=re.S,
     )
-    # 3. Keep visible text of \href{url}{text} but drop raw URL
+    # 3. Strip inline \verb<delim>...<delim> spans before braced-command stripping
+    s = re.sub(r"\\verb\*?([^\s])(?:(?!\1).)*\1", " ", s)
+    # 4. Keep visible text of \href{url}{text} but drop raw URL
     s = re.sub(r"\\href\{[^}]*\}\{([^{}]*)\}", r"\1", s)
-    # 4. Strip non-prose commands (URLs, code spans, labels/refs, cites, graphics, colors)
+    # 5. Strip non-prose commands (URLs, code spans, labels/refs, cites, graphics, colors)
     for cmd_pat in (
-        r"\\(?:url|code|texttt|verb\|[^|]*\||label|(?:eq|page|auto|c|C)?ref\*?|"
-        r"cite(?:t|p|author|year|alp|alt)?\*?(?:\[[^\]]*\])*|includegraphics(?:\[[^\]]*\])*)"
+        r"\\(?:url|code|texttt|label|(?:eq|page|auto|c|C)?ref\*?|"
+        r"[Cc]ite(?:t|p|author|year|yearpar|alp|alt)?\*?(?:\[[^\]]*\])*|nocite|includegraphics(?:\[[^\]]*\])*)"
         r"\{[^}]*\}",
         r"\\(?:resizebox|scalebox)\{[^}]*\}\{[^}]*\}",
         r"\\(?:color|textcolor|rowcolor|cellcolor|columncolor)(?:\[[^\]]*\])?\{[^}]*\}",
@@ -1234,12 +1340,14 @@ def check_editions_sync(tex_a: Path, tex_b: Path) -> Dict[str, Any]:
 
 def _atomic_write_text(dest: Path, text: str) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
+    target_mode = (dest.stat().st_mode & 0o777) if dest.exists() else 0o644
     fd, tmp_name = tempfile.mkstemp(
         prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent)
     )
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
+        os.chmod(tmp_name, target_mode)
         os.replace(tmp_name, dest)
     except Exception:
         try:
@@ -1260,9 +1368,12 @@ def _write_optional_json(payload: Dict[str, Any], output_path: Optional[str]) ->
 
 
 def round_half_up(value: float, ndigits: int = 1) -> str:
-    """Format a float using strict ROUND_HALF_UP (avoids Python banker's rounding drift)."""
+    """Format a finite float using strict ROUND_HALF_UP (avoids Python banker's rounding drift)."""
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise ValueError(f"round_half_up requires a finite number, got {value!r}")
     q = Decimal("1") if ndigits == 0 else Decimal("1." + "0" * ndigits)
-    return str(Decimal(str(value)).quantize(q, rounding=ROUND_HALF_UP))
+    return str(Decimal(str(fval)).quantize(q, rounding=ROUND_HALF_UP))
 
 
 def round_half_up_no_lead_zero(value: float, ndigits: int = 3) -> str:
@@ -1297,7 +1408,12 @@ def strip_tex_cell(cell: str, *, normalize_arrows: bool = False) -> str:
         .replace("~", " ")
         .replace("$", "")
     )
-    s = s.replace("\\pm", "+/-").replace("\\times", "x").replace("\\%", "%")
+    s = (
+        s.replace("\\pm", "+/-")
+        .replace("\\times", "x")
+        .replace("\\%", "%")
+        .replace("\\&", "&")
+    )
     if normalize_arrows:
         s = s.replace("\\to", "->")
     s = s.replace("{=}", "=").replace("\\approx", "~").replace("\\le", "<=")
@@ -1307,10 +1423,32 @@ def strip_tex_cell(cell: str, *, normalize_arrows: bool = False) -> str:
 
 
 def expect_cell_token(cell: str, token: str, label: str, errors: List[str]) -> None:
-    """Assert ``token`` appears inside the LaTeX-stripped table cell ``cell``."""
+    """Assert ``token`` appears with numeric/word boundaries inside LaTeX-stripped ``cell``."""
     cleaned = strip_tex_cell(cell, normalize_arrows=True)
-    if token not in cleaned:
+    if not token:
+        return
+    if token[0].isdigit() or token[0] == ".":
+        prefix = r"(?<![0-9.])"
+    elif token[0].isalpha():
+        prefix = r"(?<![A-Za-z0-9_])"
+    else:
+        prefix = ""
+    if token[-1].isdigit():
+        suffix = r"(?![0-9.])"
+    elif token[-1].isalpha():
+        suffix = r"(?![A-Za-z0-9_])"
+    else:
+        suffix = ""
+    pat = prefix + re.escape(token) + suffix
+    if not re.search(pat, cleaned):
         errors.append(f"{label}: expected '{token}' in '{cleaned}'")
+
+
+def expect_cell_exact(cell: str, expected: str, label: str, errors: List[str]) -> None:
+    """Assert the entire LaTeX-stripped table cell equals ``expected``."""
+    cleaned = strip_tex_cell(cell, normalize_arrows=True)
+    if cleaned != expected:
+        errors.append(f"{label}: expected exact '{expected}', got '{cleaned}'")
 
 
 def check_no_inverted_cis(obj: Any, path: str, errors: List[str]) -> None:
@@ -1326,6 +1464,62 @@ def check_no_inverted_cis(obj: Any, path: str, errors: List[str]) -> None:
             check_no_inverted_cis(item, f"{path}[{i}]", errors)
 
 
+def _iter_tabular_blocks(tex: str) -> List[Tuple[str, str, int]]:
+    """Find all tabular / tabular* / tabularx blocks with balanced column-spec braces."""
+    blocks: List[Tuple[str, str, int]] = []
+    pat = re.compile(r"\\begin\{(tabular\*?|tabularx)\}")
+    pos = 0
+    n = len(tex)
+    while pos < n:
+        m = pat.search(tex, pos)
+        if not m:
+            break
+        env_name = m.group(1)
+        idx = m.end()
+
+        def _skip_ws(i: int) -> int:
+            while i < n and tex[i].isspace():
+                i += 1
+            return i
+
+        def _read_braced(i: int) -> Tuple[Optional[str], int]:
+            i = _skip_ws(i)
+            if i >= n or tex[i] != "{":
+                return None, i
+            depth = 1
+            j = i + 1
+            while j < n and depth > 0:
+                if tex[j] == "{" and (j == 0 or tex[j - 1] != "\\"):
+                    depth += 1
+                elif tex[j] == "}" and (j == 0 or tex[j - 1] != "\\"):
+                    depth -= 1
+                j += 1
+            return tex[i + 1 : j - 1], j
+
+        # Skip width argument for tabular* / tabularx
+        if env_name in ("tabular*", "tabularx"):
+            _, idx = _read_braced(idx)
+        # Skip optional placement [t]/[b]/[c]
+        idx = _skip_ws(idx)
+        if idx < n and tex[idx] == "[":
+            end_b = tex.find("]", idx + 1)
+            if end_b != -1:
+                idx = end_b + 1
+        spec, body_start = _read_braced(idx)
+        if spec is None:
+            pos = m.end()
+            continue
+        end_tag = f"\\end{{{env_name}}}"
+        body_end = tex.find(end_tag, body_start)
+        if body_end == -1:
+            pos = body_start
+            continue
+        base_line = tex[:body_start].count("\n") + 1
+        blocks.append((spec, tex[body_start:body_end], base_line))
+        pos = body_end + len(end_tag)
+    return blocks
+
+
 def extract_table_rows(tex: str, label: str) -> List[List[str]]:
     """Extract cleaned data rows from the tabular inside the table matching ``label``."""
     for m in re.finditer(r"\\begin\{table\*?\}.*?\\end\{table\*?\}", tex, flags=re.S):
@@ -1334,16 +1528,14 @@ def extract_table_rows(tex: str, label: str) -> List[List[str]]:
             break
     else:
         raise ValueError(f"Table label {label!r} not found")
-    tm = re.search(
-        r"\\begin\{tabular\}\{[^}]+\}(.*?)\\end\{tabular\}", block, flags=re.S
-    )
-    if not tm:
+    tab_blocks = _iter_tabular_blocks(block)
+    if not tab_blocks:
         raise ValueError(f"tabular not found in {label!r}")
-    body = tm.group(1)
+    _spec, body, _base_line = tab_blocks[0]
     rows: List[List[str]] = []
     for raw_line in body.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("%"):
+        line = re.sub(r"((?<!\\)(?:\\\\)*)%.*$", r"\1", raw_line).strip()
+        if not line:
             continue
         if any(
             line.startswith(cmd)
@@ -1359,7 +1551,7 @@ def extract_table_rows(tex: str, label: str) -> List[List[str]]:
         if "\\\\" not in line:
             continue
         line = line.split("\\\\")[0].strip()
-        cells = [strip_tex_cell(c) for c in line.split("&")]
+        cells = [strip_tex_cell(c) for c in re.split(r"(?<!\\)&", line)]
         rows.append(cells)
     return rows
 
@@ -1425,15 +1617,8 @@ def _count_tabular_spec_cols(spec: str) -> int:
 def check_tabular_column_specs(tex: str) -> List[Dict[str, Any]]:
     """Verify every non-multicolumn row inside every tabular matches its declared column count."""
     issues: List[Dict[str, Any]] = []
-    for tm in re.finditer(
-        r"\\begin\{tabular\}\{([^{}]+(?:\{[^{}]*\}[^{}]*)*)\}(.*?)\\end\{tabular\}",
-        tex,
-        flags=re.S,
-    ):
-        spec = tm.group(1)
+    for spec, body, base_line in _iter_tabular_blocks(tex):
         declared = _count_tabular_spec_cols(spec)
-        body = tm.group(2)
-        base_line = tex[: tm.start()].count("\n") + 1
         for offset, raw_line in enumerate(body.splitlines()):
             line = raw_line.strip()
             if not line or line.startswith("%"):
@@ -1452,11 +1637,12 @@ def check_tabular_column_specs(tex: str) -> List[Dict[str, Any]]:
                 continue
             if "\\\\" not in line:
                 continue
-            row_text = re.sub(r"(?<!\\)%.*$", "", line.split("\\\\")[0]).strip()
+            row_text = re.sub(
+                r"((?<!\\)(?:\\\\)*)%.*$", r"\1", line.split("\\\\")[0]
+            ).strip()
             if not row_text:
                 continue
             # Count effective cells honoring \multicolumn{k}{...}{...}
-            # Split on unescaped &
             raw_cells = re.split(r"(?<!\\)&", row_text)
             effective = 0
             for cell in raw_cells:
@@ -1485,11 +1671,15 @@ def check_unescaped_percent(tex: str) -> List[Dict[str, Any]]:
         stripped = line.lstrip()
         if stripped.startswith("%"):
             continue
-        m_pct = re.search(r"(?<!\\)%(?!\s*$)", line)
+        # Ignore percent-encoded URLs inside \url{...} or \href{...}{...}
+        scrubbed = re.sub(r"\\url\{[^}]*\}", "", line)
+        scrubbed = re.sub(r"\\href\{[^}]*\}", "", scrubbed)
+        m_pct = re.search(r"(?<!\\)(?:\\\\)*%", scrubbed)
         if not m_pct:
             continue
-        before = line[: m_pct.start()]
-        if before == "" or before.endswith((" ", "\t", "{", "}")):
+        pct_pos = m_pct.end() - 1
+        before = scrubbed[:pct_pos]
+        if before == "" or before.endswith((" ", "\t", "{", "}", "\\")):
             continue
         if re.search(r"[0-9A-Za-z)]$", before):
             issues.append({"line": lineno, "excerpt": line.strip()[:120]})
@@ -1782,7 +1972,7 @@ def set_paper_title(
         j_txt, _ = _replace_balanced_command(j_txt, "title", new_title_arg)
         j_txt, _ = _replace_hyperref_field(j_txt, "pdftitle", clean_title)
         j_txt = re.sub(
-            r"(\\fancyhead\[C\]\{\\small\\color\{[^}]+\})[^{}]*(\})",
+            r"(\\fancyhead\[C\]\{(?:\\[A-Za-z]+(?:\{[^}]*\})?\s*)+)[^{}]*(\})",
             lambda m: f"{m.group(1)}{resolved_short}{m.group(2)}",
             j_txt,
             count=1,
@@ -2255,22 +2445,13 @@ def sync_journal_to_arxiv(
         lambda _m: "\\begin{abstract}\n",
         body,
     )
-    replacements = (
-        ("\\begin{figure*}[t]", "\\begin{figure}[tbp]"),
-        ("\\begin{figure*}[tb]", "\\begin{figure}[tbp]"),
-        ("\\begin{figure*}", "\\begin{figure}[tbp]"),
-        ("\\end{figure*}", "\\end{figure}"),
-        ("\\begin{figure}[t]", "\\begin{figure}[tbp]"),
-        ("\\begin{table*}[t]", "\\begin{table}[tbp]"),
-        ("\\begin{table*}[tb]", "\\begin{table}[tbp]"),
-        ("\\begin{table*}", "\\end{table*}"),  # overwritten below cleanly
+    body = re.sub(
+        r"\\begin\{(figure|table)\*?\}(?:\[[^\]]*\])?",
+        r"\\begin{\1}[tbp]",
+        body,
     )
-    # Apply clean ordered replacements
-    for old, new in replacements[:-1]:
-        body = body.replace(old, new)
-    body = body.replace("\\begin{table*}", "\\begin{table}[tbp]")
+    body = body.replace("\\end{figure*}", "\\end{figure}")
     body = body.replace("\\end{table*}", "\\end{table}")
-    body = body.replace("\\begin{table}[t]", "\\begin{table}[tbp]")
     body = body.replace("\\textwidth", "\\linewidth")
     body = body.replace("\\columnwidth", "\\linewidth")
 
@@ -2279,11 +2460,20 @@ def sync_journal_to_arxiv(
 
     copied_bib: Optional[str] = None
     if copy_bib:
-        src_bib = journal_tex.parent / "references.bib"
-        dst_bib = arxiv_tex.parent / "references.bib"
-        if src_bib.is_file():
-            shutil.copy2(src_bib, dst_bib)
-            copied_bib = dst_bib.name
+        bib_names: List[str] = []
+        for grp in re.findall(r"\\bibliography\{([^}]+)\}", _strip_latex_comments(src)):
+            for stem in grp.split(","):
+                s = stem.strip()
+                if s:
+                    bib_names.append(s if s.endswith(".bib") else f"{s}.bib")
+        if not bib_names:
+            bib_names = ["references.bib"]
+        for bname in bib_names:
+            src_bib = journal_tex.parent / bname
+            dst_bib = arxiv_tex.parent / bname
+            if src_bib.is_file():
+                shutil.copy2(src_bib, dst_bib)
+                copied_bib = dst_bib.name
 
     copied_figs: List[str] = []
     if copy_figures:
@@ -2291,9 +2481,15 @@ def sync_journal_to_arxiv(
         dst_figs = arxiv_tex.parent / "figures"
         if src_figs.is_dir():
             dst_figs.mkdir(parents=True, exist_ok=True)
+            expected_names: Set[str] = set()
             for pdf_fig in sorted(src_figs.glob("*.pdf")):
                 shutil.copy2(pdf_fig, dst_figs / pdf_fig.name)
                 copied_figs.append(pdf_fig.name)
+                expected_names.add(pdf_fig.name)
+            # Prune stale orphan PDFs in arxiv/figures/ removed from journal figures/
+            for stale_pdf in sorted(dst_figs.glob("*.pdf")):
+                if stale_pdf.name not in expected_names:
+                    stale_pdf.unlink()
 
     sync_report = check_editions_sync(journal_tex, arxiv_tex)
     return {
@@ -2375,6 +2571,10 @@ def audit_figures_print_scale(
                 records.append(rec)
                 continue
             try:
+                if len(doc) == 0:
+                    errors.append(f"{pdf.name}: PDF has 0 pages.")
+                    records.append(rec)
+                    continue
                 page = doc[0]
                 width_in = float(page.rect.width) / 72.0
                 height_in = float(page.rect.height) / 72.0
@@ -2403,6 +2603,14 @@ def audit_figures_print_scale(
             finally:
                 doc.close()
         records.append(rec)
+
+    if arxiv_figures_dir is not None and arxiv_figures_dir.resolve().is_dir():
+        src_names = {p.name for p in pdfs}
+        for orphan in sorted(arxiv_figures_dir.resolve().glob("*.pdf")):
+            if orphan.name not in src_names:
+                errors.append(
+                    f"{orphan.name}: orphan figure in {arxiv_figures_dir} not in {figures_dir}"
+                )
 
     if not pdfs:
         errors.append(f"No PDF figures found in {figures_dir}")

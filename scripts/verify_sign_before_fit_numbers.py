@@ -13,12 +13,13 @@ metadata, license/path hygiene, and companion Markdown parity against
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 from pathlib import Path
 import re
 import sys
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -28,6 +29,7 @@ from scripts.paper_kit import (  # noqa: E402
     check_no_inverted_cis,
     check_tabular_column_specs,
     check_unescaped_percent,
+    expect_cell_exact,
     expect_cell_token,
     extract_table_rows,
     find_table_row,
@@ -51,12 +53,16 @@ _sr = round_half_up_signed
 _clean = strip_tex_cell
 _check_no_inverted_cis = check_no_inverted_cis
 _expect_in = expect_cell_token
+_expect_exact = expect_cell_exact
 
 
 def _verify_tex(tex_path: Path, data: Dict[str, Any]) -> List[str]:
     errs: List[str] = []
     text = tex_path.read_text(encoding="utf-8")
-    tag = str(tex_path.relative_to(PAPER_DIR))
+    try:
+        tag = str(tex_path.relative_to(PAPER_DIR))
+    except ValueError:
+        tag = tex_path.name
 
     s1 = data["stage1_empirical_in_vivo"]
     s2 = data["stage2_analytical_213_theory"]
@@ -243,9 +249,27 @@ def _verify_tex(tex_path: Path, data: Dict[str, Any]) -> List[str]:
             r_dec[2], _r(ap["wheel_zero_decay_r21_active"], 3), f"{tag}:T1.dec_a", errs
         )
         _expect_in(
+            r_dec[2],
+            _r(ap["wheel_zero_murray_tau_median_passive_ms"], 1),
+            f"{tag}:T1.dec_mt_p",
+            errs,
+        )
+        _expect_in(
+            r_dec[2],
+            _r(ap["wheel_zero_murray_tau_median_active_ms"], 1),
+            f"{tag}:T1.dec_mt_a",
+            errs,
+        )
+        _expect_in(
             r_dec[4],
             _r(ap["wheel_zero_decay_r21_wilcoxon_p"], 4),
             f"{tag}:T1.dec_wp",
+            errs,
+        )
+        _expect_in(
+            r_dec[4],
+            _r(ap["wheel_zero_murray_tau_wilcoxon_p"], 4),
+            f"{tag}:T1.dec_mwp",
             errs,
         )
 
@@ -410,7 +434,7 @@ def _verify_tex(tex_path: Path, data: Dict[str, Any]) -> List[str]:
             m = models[mkey]
             _expect_in(row[0], needle, f"{tag}:T3.{mkey}.lbl", errs)
             _expect_in(row[1], f"{m['active_params']:,}", f"{tag}:T3.{mkey}.par", errs)
-            _expect_in(
+            _expect_exact(
                 row[2],
                 f"{m['audited_dale_violations']:,}",
                 f"{tag}:T3.{mkey}.viol",
@@ -637,10 +661,13 @@ def _verify_tex(tex_path: Path, data: Dict[str, Any]) -> List[str]:
                 if wp_val >= 1e-4:
                     _expect_in(row[5], _r(wp_val, 4), f"{tag}:T5C.{ckey}.wilc", errs)
                 else:
-                    mant = _r(wp_val / (10 ** math.floor(math.log10(wp_val))), 2)
-                    exp = str(math.floor(math.log10(wp_val)))
+                    exp_i = int(math.floor(math.log10(wp_val)))
+                    mant = _r(wp_val / (10**exp_i), 2)
+                    if mant == "10.00":
+                        mant = "1.00"
+                        exp_i += 1
                     _expect_in(row[5], mant, f"{tag}:T5C.{ckey}.wilc_m", errs)
-                    _expect_in(row[5], exp, f"{tag}:T5C.{ckey}.wilc_e", errs)
+                    _expect_in(row[5], str(exp_i), f"{tag}:T5C.{ckey}.wilc_e", errs)
             if "williams_p_holm_vs_intact_all38" in cv:
                 _expect_in(
                     row[6],
@@ -711,7 +738,7 @@ def _verify_tex(tex_path: Path, data: Dict[str, Any]) -> List[str]:
                 row[4], _r(av["max_abs_roll_rad"], 4), f"{tag}:T6.{akey}.roll", errs
             )
             _expect_in(row[5], _sr(av["min_nose_z_m"], 4), f"{tag}:T6.{akey}.nz", errs)
-            _expect_in(
+            _expect_exact(
                 row[6], str(av["dale_violations"]), f"{tag}:T6.{akey}.viol", errs
             )
 
@@ -779,25 +806,50 @@ def _verify_tex(tex_path: Path, data: Dict[str, Any]) -> List[str]:
         errs.append(f"{tag}: missing abstract environment")
     else:
         abs_txt = m_abs.group(1)
-        intact_r3 = _r(
+        intact_r3 = _sr(
             s4["zeroshot_closedloop_to_steinmetz_motor_map"]["intact"][
                 "all38_spearman_r"
             ],
             3,
         )
+        sym_viol = f"{int(ws['symmetric_local_ei_active']['dale_violations']):,}"
+        unsig_viol = f"{int(ws['unsigned_local_ei_active']['dale_violations']):,}"
+        if sym_viol not in text:
+            errs.append(
+                f"{tag}: missing Stage 2 symmetric Dale violations ({sym_viol})"
+            )
+        if unsig_viol not in text:
+            errs.append(
+                f"{tag}: missing Stage 2 unsigned Dale violations ({unsig_viol})"
+            )
+        snr_rate_0 = next(
+            pt["p_right_pct"]
+            for pt in pc["left_snr_silent_disinhib"]
+            if pt["contrast_diff"] == 0.0
+        )
+        snr_lif_0 = next(
+            pt["p_right_pct"]
+            for pt in pc["spiking_lif_left_snr_silent"]
+            if pt["contrast_diff"] == 0.0
+        )
         for tok in (
-            "33,958",
-            "11,983",
-            "0.0195",
-            "0.223",
-            "0.169",
-            "44.7",
+            f"{int(s1['steinmetz_cohort']['total_neurons']):,}",
+            f"{int(s1['stringer2019_spontaneous']['n_neurons']):,}",
+            _r(max(float(v) for v in s1["stage1_primary_holm_p"].values()), 4),
+            _r(ap["wheel_zero_within_trial_rho1_mouse"]["mean_b"], 3),
+            _r(ap["wheel_zero_within_trial_rho1_mouse"]["mean_a"], 3),
+            _r(ws["local_ei_w0_active"]["peak_transient_amp_ee"], 2),
+            _r(ws["dale_ei_active"]["peak_transient_amp_ee"], 2),
+            _r(ws["dale_ei_high_pupil"]["peak_transient_amp_ee"], 2),
+            _r(ws["dale_ei_active"]["spectral_abscissa_s_inv"], 1),
+            _r(ws["unsigned_local_ei_active"]["spectral_abscissa_s_inv"], 1),
+            _r(po["unobserved_ordered_pairs_pct"], 1),
             intact_r3,
-            "70\\%",
-            "60\\%",
+            f"{_r(snr_rate_0, 0)}\\%",
+            f"{_r(snr_lif_0, 0)}\\%",
         ):
             if tok not in abs_txt:
-                errs.append(f"{tag}: Abstract missing key token '{tok}'")
+                errs.append(f"{tag}: Abstract missing JSON-derived token '{tok}'")
 
     return errs
 
@@ -867,16 +919,29 @@ def _verify_markdown(md_path: Path, data: Dict[str, Any]) -> List[str]:
     return errs
 
 
-def main() -> int:
-    data = json.loads(SUITE_JSON.read_text(encoding="utf-8"))
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Verify Sign Before Fit LaTeX tables, prose, and Markdown against benchmark_results.json."
+    )
+    parser.add_argument("--json", dest="json_path", type=Path, default=SUITE_JSON)
+    parser.add_argument("--paper-dir", type=Path, default=PAPER_DIR)
+    args = parser.parse_args(argv if argv is not None else [])
+
+    suite_json = args.json_path.expanduser().resolve()
+    paper_dir = args.paper_dir.expanduser().resolve()
+    if not suite_json.is_file():
+        print(f"[FAIL] Missing benchmark JSON: {suite_json}", file=sys.stderr)
+        return 1
+
+    data = json.loads(suite_json.read_text(encoding="utf-8"))
     errors: List[str] = []
     _check_no_inverted_cis(data, "benchmark_results", errors)
-    for tex in (MAIN_TEX, ARXIV_TEX):
+    for tex in (paper_dir / "sign_before_fit.tex", paper_dir / "arxiv" / "main.tex"):
         if not tex.exists():
             errors.append(f"Missing manuscript file: {tex}")
             continue
         errors.extend(_verify_tex(tex, data))
-    errors.extend(_verify_markdown(MD_TWIN, data))
+    errors.extend(_verify_markdown(paper_dir / "sign_before_fit.md", data))
 
     if errors:
         print(
@@ -896,4 +961,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))

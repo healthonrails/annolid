@@ -7,6 +7,8 @@ import json
 from pathlib import Path
 import tarfile
 
+import pytest
+
 
 def _load_paper_kit():
     spec = importlib.util.spec_from_file_location(
@@ -1008,3 +1010,193 @@ def test_audit_readability_catches_walls_marathons_and_shorthand(
     ok = pk.audit_readability(clean_tex, strict=True)
     assert ok["passed"]
     assert ok["warning_count"] == 0
+
+
+def test_paper_kit_p0_parser_boundary_and_tarball_regressions(tmp_path: Path) -> None:
+    """Regression suite for boundary matching, LaTeX/BibTeX parsers, permissions & reproducible tarballs."""
+    pk = _load_paper_kit()
+
+    # 1. expect_cell_token must enforce token boundaries ('0%' must not match '100%', '0' not '920')
+    errs: list[str] = []
+    pk.expect_cell_token("100%", "0%", "t4", errs)
+    assert len(errs) == 1
+    errs.clear()
+    pk.expect_cell_token("920", "0", "t3", errs)
+    assert len(errs) == 1
+    errs.clear()
+    pk.expect_cell_token("0% (0/30)", "0%", "t4", errs)
+    pk.expect_cell_token("0", "0", "t3", errs)
+    assert errs == []
+
+    # 2. round_half_up must reject NaN/Inf
+    with pytest.raises(ValueError):
+        pk.round_half_up(float("nan"), 2)
+    with pytest.raises(ValueError):
+        pk.round_half_up(float("inf"), 2)
+
+    # 3. _atomic_write_text must preserve/use 0o644 (never leave 0o600 repo files)
+    out_f = tmp_path / "atomic_mode.txt"
+    pk._atomic_write_text(out_f, "hello\n")
+    assert (out_f.stat().st_mode & 0o777) == 0o644
+
+    # 4. sync_journal_to_arxiv must not double-emit float options like [tbp][htbp] and must prune orphan figures
+    j_dir = tmp_path / "paper_demo"
+    a_dir = j_dir / "arxiv"
+    (j_dir / "figures").mkdir(parents=True)
+    (a_dir / "figures").mkdir(parents=True)
+    (j_dir / "figures" / "fig1.pdf").write_bytes(b"%PDF-1.4\n1\n")
+    (a_dir / "figures" / "orphan.pdf").write_bytes(b"%PDF-1.4\nold\n")
+    j_tex = j_dir / "demo.tex"
+    a_tex = a_dir / "main.tex"
+    j_tex.write_text(
+        "\\documentclass[twocolumn]{article}\n"
+        "\\begin{document}\n"
+        "\\begin{abstract}\nClean.\n\\end{abstract}\n"
+        "\\begin{figure*}[htbp]\n\\includegraphics[width=\\textwidth]{figures/fig1.pdf}\n\\end{figure*}\n"
+        "\\end{document}\n",
+        encoding="utf-8",
+    )
+    a_tex.write_text(
+        "\\pdfoutput=1\n\\documentclass{article}\n\\begin{document}\n\\maketitle\n"
+        "\\begin{abstract}\nOld.\n\\end{abstract}\n\\end{document}\n",
+        encoding="utf-8",
+    )
+    rep_sync = pk.sync_journal_to_arxiv(j_tex, a_tex, copy_bib=False, copy_figures=True)
+    assert rep_sync["passed"] is True
+    synced_txt = a_tex.read_text(encoding="utf-8")
+    assert "[tbp][htbp]" not in synced_txt
+    assert "\\begin{figure}[tbp]" in synced_txt
+    assert not (a_dir / "figures" / "orphan.pdf").exists()
+
+    # 5. extract_table_rows must handle nested braces in tabular spec and escaped \&
+    tbl_tex = (
+        "\\begin{table}\n\\label{tab:demo}\n"
+        "\\begin{tabular}[t]{@{}p{2cm}lr@{}}\n"
+        "\\toprule\n"
+        "A \\& B & 12 & 0\\% \\\\\n"
+        "\\bottomrule\n"
+        "\\end{tabular}\n\\end{table}\n"
+    )
+    rows = pk.extract_table_rows(tbl_tex, "tab:demo")
+    assert len(rows) == 1
+    assert rows[0] == ["A & B", "12", "0%"]
+
+    # 6. _strip_latex_comments handles \\% and check_unescaped_percent handles EOL 85% and \url{%20}
+    assert (
+        pk._strip_latex_comments("Row 1 \\\\% trailing comment\n").strip()
+        == "Row 1 \\\\"
+    )
+    pct_issues = pk.check_unescaped_percent(
+        "Accuracy reached 85%\nSee \\url{https://example.com/a%20b} for data.\n"
+    )
+    assert len(pct_issues) == 1 and pct_issues[0]["line"] == 1
+
+    # 7. audit_prose_and_math strips \verb|a != b| and preserves post-bibliography \appendix
+    pm_tex = tmp_path / "pm.tex"
+    pm_tex.write_text(
+        "\\documentclass{article}\n\\begin{document}\n"
+        "\\section{Main}\nCode uses \\verb|a != b| and Appendix~\\ref{sec:app}.\n"
+        "% \\bibliography{old_refs}\n"
+        "\\bibliography{refs}\n"
+        "\\appendix\n"
+        "\\section{Details}\\label{sec:app}\nClean appendix text.\n"
+        "\\end{document}\n",
+        encoding="utf-8",
+    )
+    pm_rep = pk.audit_prose_and_math(pm_tex, strict_tone=True)
+    assert pm_rep["passed"] is True, f"Unexpected prose/math errors: {pm_rep}"
+
+    # 8. BibTeX parser ignores % comments, handles {\"O} in quotes, and catches duplicate keys
+    bib_f = tmp_path / "refs.bib"
+    bib_f.write_text(
+        '% @article{commented_out, author="Nobody", title="X", year="2020"}\n'
+        '@article{dup2023, author="Aldarondo, Diego and {\\"O}lveczky, Bence", '
+        'title="Virtual rodent", journal="Nature", year="2023"}\n'
+        '@article{dup2023, author="Second, Author", title="Dup", journal="Nature", year="2024"}\n',
+        encoding="utf-8",
+    )
+    entries = pk._parse_bib_entries(bib_f)
+    assert len(entries) == 2
+    assert "lveczky" in entries[0]["author"]
+    bib_audit = pk.audit_citations(bib_f)
+    assert not bib_audit["passed"]
+    assert any("duplicate" in e.lower() for e in bib_audit["errors"])
+
+    # 9. set_paper_title updates \fancyhead[C]{\sffamily\scriptsize\color{annolidmuted}...}
+    sbf_style = tmp_path / "sbf_style"
+    (sbf_style / "arxiv").mkdir(parents=True)
+    jt = sbf_style / "sbf_style.tex"
+    jt.write_text(
+        "\\documentclass[twocolumn]{article}\n"
+        "\\hypersetup{pdftitle={Old Title}, pdfauthor={Chen Yang}}\n"
+        "\\fancyhead[C]{\\sffamily\\scriptsize\\color{annolidmuted}Old Short}\n"
+        "\\title{Old Title}\n\\author{Chen Yang}\n\\date{}\n"
+        "\\begin{document}\n\\maketitle\n\\end{document}\n",
+        encoding="utf-8",
+    )
+    at = sbf_style / "arxiv" / "main.tex"
+    at.write_text(
+        "\\pdfoutput=1\n\\documentclass{article}\n"
+        "\\usepackage[pdftitle={Old Title}, pdfauthor={Chen Yang}]{hyperref}\n"
+        "\\title{Old Title}\n\\shorttitle{Old Short}\n\\author{Chen Yang}\n\\date{}\n"
+        "\\begin{document}\n\\maketitle\n\\end{document}\n",
+        encoding="utf-8",
+    )
+    res_t = pk.set_paper_title(sbf_style, "New Clean Title: Testing Header Sync")
+    assert res_t["passed"]
+    assert "Old Short" not in jt.read_text(encoding="utf-8")
+
+    # 10. package_arxiv_tarball produces deterministic sanitized 0644 tarballs (uid=0, mtime=0)
+    pkg_dir = tmp_path / "pkg_arxiv"
+    (pkg_dir / "figures").mkdir(parents=True)
+    (pkg_dir / "main.tex").write_text(
+        "\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n",
+        encoding="utf-8",
+    )
+    (pkg_dir / "arxiv.sty").write_text("% sty\n", encoding="utf-8")
+    (pkg_dir / "figures" / "fig1.pdf").write_bytes(b"%PDF-1.4\n")
+    tar1 = tmp_path / "out1.tar.gz"
+    tar2 = tmp_path / "out2.tar.gz"
+    pk.package_arxiv_tarball(pkg_dir, tar1, cleanroom_verify=False, compile_first=False)
+    pk.package_arxiv_tarball(pkg_dir, tar2, cleanroom_verify=False, compile_first=False)
+    assert tar1.read_bytes() == tar2.read_bytes()
+    with tarfile.open(tar1, "r:gz") as tf:
+        for m in tf.getmembers():
+            assert m.uid == 0 and m.gid == 0
+            assert m.uname == "" and m.gname == ""
+            assert m.mtime == 0
+            assert (m.mode & 0o777) == 0o644
+
+
+def test_verify_sign_before_fit_catches_injected_corruptions(tmp_path: Path) -> None:
+    """Mutation test: verify_sign_before_fit_numbers must fail on corrupted table cells."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "verify_sign_before_fit_numbers",
+        Path("scripts/verify_sign_before_fit_numbers.py").resolve(),
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    data = json.loads(
+        Path("paper/sign_before_fit/benchmark_results.json").read_text(encoding="utf-8")
+    )
+    clean_path = Path("paper/sign_before_fit/sign_before_fit.tex")
+    tex = clean_path.read_text(encoding="utf-8")
+    assert mod._verify_tex(clean_path, data) == []
+
+    # Mutate Table 4 0% -> 100% (previously bypassed by substring '0%' in '100%')
+    mutated_t4 = tex.replace("0\\% (0/100, NG)", "100\\% (100/100, NG)", 1)
+    assert mutated_t4 != tex
+    p_t4 = tmp_path / "mut_t4.tex"
+    p_t4.write_text(mutated_t4, encoding="utf-8")
+    assert len(mod._verify_tex(p_t4, data)) >= 1
+
+    # Mutate Table 3 0 Dale violations -> 920 (previously bypassed by substring '0' in '920')
+    mutated_t3 = tex.replace("& \\textbf{0} & 0.935", "& \\textbf{920} & 0.935", 1)
+    assert mutated_t3 != tex
+    p_t3 = tmp_path / "mut_t3.tex"
+    p_t3.write_text(mutated_t3, encoding="utf-8")
+    assert len(mod._verify_tex(p_t3, data)) >= 1
