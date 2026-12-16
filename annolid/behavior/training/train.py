@@ -271,16 +271,30 @@ def main():
 
     num_of_classes = dataset.get_num_classes()
 
-    # Split dataset into train and validation sets
+    # Split dataset into train and validation sets (grouped by video to prevent leakage)
     total_samples = len(dataset)
     if total_samples < 2:
         logger.error(
             f"Dataset must contain at least 2 samples for train/validation split, got {total_samples}."
         )
         exit(1)
-    val_size = max(1, min(total_samples - 1, int(VALIDATION_SPLIT * total_samples)))
-    train_size = total_samples - val_size
-    train_dataset, val_dataset = random_split(dataset, [train_size, val_size])
+    if len(getattr(dataset, "all_annotations", {})) >= 2:
+        train_dataset = BehaviorDataset(
+            args.video_folder,
+            transform=transform,
+            split="train",
+            val_ratio=VALIDATION_SPLIT,
+        )
+        val_dataset = BehaviorDataset(
+            args.video_folder,
+            transform=transform,
+            split="val",
+            val_ratio=VALIDATION_SPLIT,
+        )
+    else:
+        val_size = max(1, min(total_samples - 1, int(VALIDATION_SPLIT * total_samples)))
+        train_size = total_samples - val_size
+        train_dataset, val_dataset = random_split(dataset, [train_size, val_size])
 
     train_loader = DataLoader(
         train_dataset, batch_size=args.batch_size, shuffle=True, num_workers=4

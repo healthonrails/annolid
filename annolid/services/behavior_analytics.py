@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 import io
 import json
 from pathlib import Path
+import re
 import sys
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -1260,6 +1261,17 @@ def run_boris_export_cli(
         primary_obs_id = (
             observations[0].observation_id if observations else project_name
         )
+        multi_obs = len(observations) > 1
+
+        def _per_obs_path(base: Path | str, obs_id: str, idx: int) -> Path:
+            p = Path(base)
+            safe_id = (
+                re.sub(r"[^A-Za-z0-9._-]+", "_", str(obs_id or f"obs_{idx + 1}")).strip(
+                    "._"
+                )
+                or f"obs_{idx + 1}"
+            )
+            return p.with_name(f"{p.stem}_{safe_id}{p.suffix}")
 
         written: Dict[str, str] = {}
         if output_boris is not None:
@@ -1281,44 +1293,118 @@ def run_boris_export_cli(
             )
             written["aggregated_csv"] = str(p_agg)
         if binary_table_csv is not None:
-            p_bin = write_boris_binary_table_csv(
-                all_events,
-                binary_table_csv,
-                time_bin_s=float(binary_bin_size),
-                include_modifiers=include_modifiers,
-            )
-            written["binary_table_csv"] = str(p_bin)
+            if multi_obs:
+                paths = [
+                    str(
+                        write_boris_binary_table_csv(
+                            obs.events,
+                            _per_obs_path(binary_table_csv, obs.observation_id, idx),
+                            time_bin_s=float(binary_bin_size),
+                            include_modifiers=include_modifiers,
+                        )
+                    )
+                    for idx, obs in enumerate(observations)
+                ]
+                written["binary_table_csv"] = paths[0]
+                written["binary_table_csv_files"] = paths
+            else:
+                p_bin = write_boris_binary_table_csv(
+                    all_events,
+                    binary_table_csv,
+                    time_bin_s=float(binary_bin_size),
+                    include_modifiers=include_modifiers,
+                )
+                written["binary_table_csv"] = str(p_bin)
         if sequences_out is not None:
-            p_seq = write_behavioral_sequences(
-                all_events,
-                sequences_out,
-                observation_id=primary_obs_id,
-                include_modifiers=include_modifiers,
-            )
-            written["sequences_out"] = str(p_seq)
+            if multi_obs:
+                paths = [
+                    str(
+                        write_behavioral_sequences(
+                            obs.events,
+                            _per_obs_path(sequences_out, obs.observation_id, idx),
+                            observation_id=obs.observation_id,
+                            include_modifiers=include_modifiers,
+                        )
+                    )
+                    for idx, obs in enumerate(observations)
+                ]
+                written["sequences_out"] = paths[0]
+                written["sequences_out_files"] = paths
+            else:
+                p_seq = write_behavioral_sequences(
+                    all_events,
+                    sequences_out,
+                    observation_id=primary_obs_id,
+                    include_modifiers=include_modifiers,
+                )
+                written["sequences_out"] = str(p_seq)
         if textgrid_out is not None:
-            p_tg = write_praat_textgrid(
-                all_events,
-                textgrid_out,
-                include_modifiers=True,
-            )
-            written["textgrid_out"] = str(p_tg)
+            if multi_obs:
+                paths = [
+                    str(
+                        write_praat_textgrid(
+                            obs.events,
+                            _per_obs_path(textgrid_out, obs.observation_id, idx),
+                            include_modifiers=True,
+                        )
+                    )
+                    for idx, obs in enumerate(observations)
+                ]
+                written["textgrid_out"] = paths[0]
+                written["textgrid_out_files"] = paths
+            else:
+                p_tg = write_praat_textgrid(
+                    all_events,
+                    textgrid_out,
+                    include_modifiers=True,
+                )
+                written["textgrid_out"] = str(p_tg)
         if srt_out is not None:
-            p_srt = write_events_srt(
-                all_events,
-                srt_out,
-                point_duration_s=float(srt_point_duration),
-                include_modifiers=True,
-            )
-            written["srt_out"] = str(p_srt)
+            if multi_obs:
+                paths = [
+                    str(
+                        write_events_srt(
+                            obs.events,
+                            _per_obs_path(srt_out, obs.observation_id, idx),
+                            point_duration_s=float(srt_point_duration),
+                            include_modifiers=True,
+                        )
+                    )
+                    for idx, obs in enumerate(observations)
+                ]
+                written["srt_out"] = paths[0]
+                written["srt_out_files"] = paths
+            else:
+                p_srt = write_events_srt(
+                    all_events,
+                    srt_out,
+                    point_duration_s=float(srt_point_duration),
+                    include_modifiers=True,
+                )
+                written["srt_out"] = str(p_srt)
         if sdis_out is not None:
-            p_sdis = write_sdis(
-                all_events,
-                sdis_out,
-                observation_id=primary_obs_id,
-                include_modifiers=include_modifiers,
-            )
-            written["sdis_out"] = str(p_sdis)
+            if multi_obs:
+                paths = [
+                    str(
+                        write_sdis(
+                            obs.events,
+                            _per_obs_path(sdis_out, obs.observation_id, idx),
+                            observation_id=obs.observation_id,
+                            include_modifiers=include_modifiers,
+                        )
+                    )
+                    for idx, obs in enumerate(observations)
+                ]
+                written["sdis_out"] = paths[0]
+                written["sdis_out_files"] = paths
+            else:
+                p_sdis = write_sdis(
+                    all_events,
+                    sdis_out,
+                    observation_id=primary_obs_id,
+                    include_modifiers=include_modifiers,
+                )
+                written["sdis_out"] = str(p_sdis)
         if synthetic_budget_csv is not None:
             p_syn = write_synthetic_time_budget_csv(
                 observations,

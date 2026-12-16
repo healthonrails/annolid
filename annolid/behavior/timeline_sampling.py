@@ -126,11 +126,12 @@ def timestamp_rows_to_timeline_intervals(
     if fps_value <= 0:
         return []
 
-    per_behavior: Dict[str, List[Tuple[float, str]]] = {}
+    per_stream: Dict[Tuple[str, str], List[Tuple[float, str]]] = {}
     for row in rows:
         behavior = str(row.get("Behavior", "")).strip()
         if not behavior:
             continue
+        subject = str(row.get("Subject", row.get("subject", "")) or "").strip()
         raw_time = row.get("Recording time")
         try:
             recording_time = float(raw_time)
@@ -139,10 +140,12 @@ def timestamp_rows_to_timeline_intervals(
         canonical = normalize_event_label(str(row.get("Event", "")).strip())
         if canonical is None:
             continue
-        per_behavior.setdefault(behavior, []).append((recording_time, canonical))
+        per_stream.setdefault((subject, behavior), []).append(
+            (recording_time, canonical)
+        )
 
     intervals: List[Dict[str, Any]] = []
-    for behavior, events in per_behavior.items():
+    for (_subject, behavior), events in per_stream.items():
         events.sort(key=lambda item: (float(item[0]), 0 if item[1] == "start" else 1))
         open_starts: List[float] = []
         for recording_time, event_label in events:
@@ -150,7 +153,7 @@ def timestamp_rows_to_timeline_intervals(
                 open_starts.append(recording_time)
                 continue
             if open_starts:
-                start_time = open_starts.pop()
+                start_time = open_starts.pop(0)
             else:
                 start_time = recording_time
             end_time = max(start_time, recording_time)

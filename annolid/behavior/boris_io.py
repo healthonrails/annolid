@@ -720,6 +720,21 @@ def _boris_raw_event_sort_key(item: Tuple[int, Any]) -> Tuple[int, float, int]:
     return (0 if ts_parsed is not None else 1, float(ts_parsed or 0.0), idx)
 
 
+_EXACT_BORIS_STATUS_TOKENS = frozenset(
+    {
+        "start",
+        "stop",
+        "end",
+        "point",
+        "point event",
+        "state start",
+        "state stop",
+        "onset",
+        "offset",
+    }
+)
+
+
 def _extract_boris_raw_event_fields(
     ev: Any,
 ) -> Optional[Tuple[Any, str, str, Optional[str], str, str]]:
@@ -730,22 +745,14 @@ def _extract_boris_raw_event_fields(
         explicit_status: Optional[str] = None
         raw_mod = ""
         raw_comment = ""
-        if len(ev) >= 6 and classify_event_label(str(ev[3] or "")) in {
-            "start",
-            "end",
-            "point",
-        }:
-            explicit_status = str(ev[3] or "").strip()
+        cand_3 = str(ev[3] or "").strip() if len(ev) >= 4 else ""
+        if len(ev) >= 6 and cand_3.lower() in _EXACT_BORIS_STATUS_TOKENS:
+            explicit_status = cand_3
             raw_mod = str(ev[4] or "").strip()
             raw_comment = str(ev[5] or "").strip()
         else:
             if len(ev) >= 4:
-                cand_3 = str(ev[3] or "").strip()
-                if len(ev) == 4 and classify_event_label(cand_3) in {
-                    "start",
-                    "end",
-                    "point",
-                }:
+                if len(ev) == 4 and cand_3.lower() in _EXACT_BORIS_STATUS_TOKENS:
                     explicit_status = cand_3
                 else:
                     raw_mod = cand_3

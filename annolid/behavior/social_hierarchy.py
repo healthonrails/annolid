@@ -497,6 +497,10 @@ def analyze_social_hierarchy(
                     dominance_wins_v[j] += 0.5
             else:
                 unknown_dyads += 1
+                # Landau (1951) / de Vries (1995): unobserved dyads contribute
+                # 0.5 each so sum(v_i) = n(n-1)/2 and h remains bounded in [0, 1].
+                dominance_wins_v[i] += 0.5
+                dominance_wins_v[j] += 0.5
 
     w_vec = np.sum(p_mat, axis=1)
     l_vec = np.sum(p_mat, axis=0)

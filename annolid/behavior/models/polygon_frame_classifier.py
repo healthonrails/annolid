@@ -394,7 +394,7 @@ class PolygonFrameDataset(Dataset):
         return _finite_values(values)
 
     def _build_video_cache(self) -> None:
-        grouped = self.dataframe.groupby("video")
+        grouped = self.dataframe.groupby("video", sort=False)
         for video, df in grouped:
             if "frame" in df:
                 df_sorted = df.sort_values(

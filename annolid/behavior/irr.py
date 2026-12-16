@@ -1003,12 +1003,22 @@ def compute_irr(
                 grids[(rater_name, subj, beh)] = grid
 
                 clipped_dur = 0.0
+                in_window_ivs = 0
                 for iv in ivs:
-                    clipped_dur += max(
-                        0.0, min(win_end, iv.end) - max(win_start, iv.start)
-                    )
+                    ov = max(0.0, min(win_end, iv.end) - max(win_start, iv.start))
+                    clipped_dur += ov
+                    if ov > 0.0 or (
+                        iv.end <= iv.start
+                        and win_start - 1e-9 <= iv.start <= win_end + 1e-9
+                    ):
+                        in_window_ivs += 1
+                in_window_pts = sum(
+                    1
+                    for pt in pts
+                    if win_start - 1e-9 <= pt.timestamp <= win_end + 1e-9
+                )
                 durations[rater_name] = clipped_dur
-                event_counts[rater_name] = len(ivs) + len(pts)
+                event_counts[rater_name] = in_window_ivs + in_window_pts
                 onsets = [
                     iv.start
                     for iv in ivs

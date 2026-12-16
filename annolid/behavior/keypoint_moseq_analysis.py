@@ -1037,6 +1037,10 @@ def compare_syllable_groups(
 
     for row in per_rec_stats:
         labels[row.syllable] = row.label
+        if metric != "frequency" and (row.bout_count <= 0 or row.frames <= 0):
+            # Do not impute synthetic 0.0 duration/velocity for recordings
+            # where the syllable never occurred.
+            continue
         val = (
             row.frequency
             if metric == "frequency"
@@ -1136,9 +1140,10 @@ def merge_syllables_in_results(
     clean_map = {int(k): int(v) for k, v in merge_map.items()}
     new_recs: Dict[str, MoSeqRecordingResult] = {}
     for name, rec in results.recordings.items():
-        seq = rec.syllable.copy()
+        orig = rec.syllable
+        seq = orig.copy()
         for old_id, target_id in clean_map.items():
-            seq[seq == old_id] = target_id
+            seq[orig == old_id] = target_id
         new_recs[name] = MoSeqRecordingResult(
             name=rec.name,
             group=rec.group,

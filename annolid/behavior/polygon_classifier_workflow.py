@@ -24,6 +24,7 @@ from annolid.behavior.models.polygon_frame_classifier import (
     TrainingConfig,
     _collate_fn,  # type: ignore
     _frame_sort_key,  # type: ignore
+    _parse_array,  # type: ignore
     train_polygon_frame_classifier,
 )
 from annolid.behavior.tcn import safe_load_behavior_checkpoint
@@ -680,7 +681,20 @@ def _feature_config_from_columns(columns: Iterable[str]) -> PolygonFeatureConfig
 
 
 def _feature_config_for_csv(path: Path) -> PolygonFeatureConfig:
-    return _feature_config_from_columns(pd.read_csv(path, nrows=0).columns)
+    df = pd.read_csv(path)
+    cfg = _feature_config_from_columns(df.columns)
+    if cfg.polygon_pad_len is None and cfg.polygon_cols:
+        max_len = 0
+        for col in cfg.polygon_cols:
+            if col not in df.columns:
+                continue
+            for val in df[col].dropna():
+                parsed = _parse_array(val)
+                if len(parsed) > max_len:
+                    max_len = len(parsed)
+        if max_len > 0:
+            cfg.polygon_pad_len = max_len
+    return cfg
 
 
 def _ordered_labels(*paths: Path) -> list[str]:
@@ -724,6 +738,61 @@ def _classification_summary_from_predictions(
                 f"{len(predictions)} predictions"
             ),
         }
+
+    # Align truth rows to prediction order when key columns are available so unsorted
+    # test CSVs are evaluated accurately against per-video sorted predictions.
+    def _sort_for_alignment(df: pd.DataFrame) -> pd.DataFrame:
+        if "video" in df.columns:
+            parts: list[pd.DataFrame] = []
+            for _video, grp in df.groupby("video", sort=False):
+                if "frame" in grp.columns:
+                    parts.append(
+                        grp.sort_values(
+                            by="frame", key=lambda s: s.map(_frame_sort_key)
+                        )
+                    )
+                elif "frame_number" in grp.columns:
+                    parts.append(grp.sort_values("frame_number"))
+                else:
+                    parts.append(grp.sort_index())
+            return pd.concat(parts, ignore_index=True) if parts else df.iloc[0:0].copy()
+        return df.reset_index(drop=True)
+
+    align_cols: list[str] = []
+    if "video" in truth.columns and "video" in predictions.columns:
+        align_cols.append("video")
+    if "frame" in truth.columns and "frame" in predictions.columns:
+        align_cols.append("frame")
+    elif "frame_number" in truth.columns and "frame_number" in predictions.columns:
+        align_cols.append("frame_number")
+
+    if align_cols:
+        t_key = truth[align_cols].copy()
+        p_key = predictions[align_cols].copy()
+        for c in align_cols:
+            t_key[c] = t_key[c].fillna("").astype(str)
+            p_key[c] = p_key[c].fillna("").astype(str)
+        if not t_key.equals(p_key):
+            t_aligned = truth.copy()
+            p_aligned = predictions.copy()
+            t_aligned["_align_key"] = list(
+                zip(*(t_key[c].tolist() for c in align_cols))
+            )
+            p_aligned["_align_key"] = list(
+                zip(*(p_key[c].tolist() for c in align_cols))
+            )
+            if (
+                t_aligned["_align_key"].is_unique
+                and p_aligned["_align_key"].is_unique
+                and set(t_aligned["_align_key"]) == set(p_aligned["_align_key"])
+            ):
+                t_indexed = t_aligned.set_index("_align_key").loc[
+                    p_aligned["_align_key"]
+                ]
+                truth = t_indexed.reset_index(drop=True)
+            else:
+                truth = _sort_for_alignment(truth)
+                predictions = _sort_for_alignment(predictions)
 
     y_true = [str(value) for value in truth["label"].fillna("")]
     y_pred = [str(value) for value in predictions["predicted_label"].fillna("")]
@@ -965,7 +1034,7 @@ def _train_polygon_tcn_classifier(
         train_tcn,
     )
 
-    labels = _ordered_labels(train_path, test_path)
+    labels = _ordered_labels(train_path)
     feature_config = _feature_config_for_csv(train_path)
     train_sessions, _ = _write_tcn_inputs_from_polygon_csv(
         csv_path=train_path,

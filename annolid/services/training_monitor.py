@@ -1521,17 +1521,23 @@ def analyze_run_health(
     if run.primary_metric_name and run.primary_metric_name in run.metrics:
         p_series = run.metrics[run.primary_metric_name]
         if len(p_series.values) >= max(20, min_plateau + 5):
-            best_idx = max(
+            lower_is_better = any(
+                tok in run.primary_metric_name.lower()
+                for tok in ("rmse", "mae", "err", "loss")
+            )
+            selector = min if lower_is_better else max
+            best_idx = selector(
                 range(len(p_series.values)), key=lambda i: p_series.values[i]
             )
             stale_steps = len(p_series.values) - 1 - best_idx
             if stale_steps >= min_plateau:
+                verb = "bottomed" if lower_is_better else "peaked"
                 findings.append(
                     RunHealthFinding(
                         severity="info",
                         code="metric_plateau",
                         message=(
-                            f"{run.primary_metric_name.split('/')[-1]} peaked at "
+                            f"{run.primary_metric_name.split('/')[-1]} {verb} at "
                             f"{p_series.values[best_idx]:.4f} ({run.step_unit} {p_series.steps[best_idx]}); "
                             f"no improvement in last {stale_steps} {run.step_unit}s"
                         ),

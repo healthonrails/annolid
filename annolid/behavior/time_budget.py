@@ -606,7 +606,11 @@ def summarize_intervals(
     win_start = (
         float(start_time)
         if start_time is not None
-        else min(i.start for i in interval_list)
+        else (
+            0.0
+            if session_duration is not None and float(session_duration) > 0.0
+            else min(i.start for i in interval_list)
+        )
     )
     win_end = (
         float(end_time) if end_time is not None else max(i.end for i in interval_list)

@@ -81,10 +81,19 @@ def compute_behavior_time_budget_report(
         if isinstance(item, Mapping):
             rec_t = item.get(
                 "recording time",
-                item.get("Recording time", item.get("timestamp", item.get("time"))),
+                item.get(
+                    "Recording time",
+                    item.get(
+                        "timestamp",
+                        item.get("Timestamp", item.get("time", item.get("Time"))),
+                    ),
+                ),
             )
             beh = item.get("behavior", item.get("Behavior"))
-            ev = item.get("event", item.get("Event", item.get("status")))
+            ev = item.get(
+                "event",
+                item.get("Event", item.get("status", item.get("Status"))),
+            )
             subj = item.get("subject", item.get("Subject"))
             trial_t = item.get("trial time", item.get("Trial time", rec_t))
             mods = item.get("modifiers", item.get("Modifiers", ""))
@@ -93,6 +102,19 @@ def compute_behavior_time_budget_report(
             trial_t, rec_t, subj, beh, ev = item[:5]
             mods = item[5] if len(item) > 5 else ""
             comment = item[6] if len(item) > 6 else ""
+        elif hasattr(item, "recording_time") and hasattr(item, "behavior"):
+            rec_t = getattr(item, "recording_time", None)
+            trial_t = getattr(item, "trial_time", rec_t)
+            subj = getattr(item, "subject", "")
+            beh = getattr(item, "behavior", "")
+            ev = getattr(item, "event", getattr(item, "status", ""))
+            raw_mods = getattr(item, "modifiers", ())
+            mods = (
+                "|".join(str(m) for m in raw_mods)
+                if isinstance(raw_mods, (tuple, list))
+                else str(raw_mods or "")
+            )
+            comment = getattr(item, "comment", "")
         else:
             continue
 

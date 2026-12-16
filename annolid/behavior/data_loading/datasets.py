@@ -94,6 +94,29 @@ class BehaviorDataset(Dataset):
                     self.label_mapping.get(behavior, self.label_mapping["unlabeled"])
                 )
 
+        video_keys = list(self.all_annotations.keys())
+        if len(video_keys) >= 2:
+            rng = np.random.default_rng(int(random_seed))
+            shuffled_videos = list(video_keys)
+            rng.shuffle(shuffled_videos)
+            n_val_videos = max(
+                1,
+                min(
+                    len(shuffled_videos) - 1,
+                    int(round(len(shuffled_videos) * val_ratio)),
+                ),
+            )
+            val_videos = set(shuffled_videos[:n_val_videos])
+            train_indices_list: List[int] = []
+            val_indices_list: List[int] = []
+            offset = 0
+            for vkey, annotations in self.all_annotations.items():
+                n_rows = len(annotations)
+                target = val_indices_list if vkey in val_videos else train_indices_list
+                target.extend(range(offset, offset + n_rows))
+                offset += n_rows
+            return train_indices_list if split_norm == "train" else val_indices_list
+
         try:
             train_indices, val_indices = train_test_split(
                 all_indices,
@@ -149,7 +172,11 @@ class BehaviorDataset(Dataset):
     def fetch_data(self, index: int) -> Optional[Tuple[torch.Tensor, int, str]]:
         try:
             video_file, row_index, annotations = self.get_video_and_row_index(index)
-            video_path = os.path.join(self.video_folder, video_file)
+            video_path = (
+                video_file
+                if os.path.exists(video_file)
+                else os.path.join(self.video_folder, video_file)
+            )
 
             # Default to "unlabeled" if "Behavior" column is missing
             behavior = (

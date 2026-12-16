@@ -989,9 +989,9 @@ def train_active_behavior_classifier(
 
     y_true_cv: List[str] = []
     y_pred_cv: List[str] = []
+    executed_folds = 0
     if len(unique_groups) >= 2:
         split_mode = "source_group_leave_one_out"
-        cv_folds = len(unique_groups)
         for held_out in unique_groups:
             val_mask = np.asarray([g == held_out for g in groups], dtype=bool)
             tr_mask = ~val_mask
@@ -1009,12 +1009,13 @@ def train_active_behavior_classifier(
             preds = fold_clf.predict(X_arr[val_mask])
             y_true_cv.extend(y_list[i] for i in range(len(y_list)) if val_mask[i])
             y_pred_cv.extend(preds)
+            executed_folds += 1
+        cv_folds = executed_folds
     else:
         # Single-session fallback: contiguous temporal block 3-fold split (never random frame shuffle)
         split_mode = "contiguous_temporal_blocks"
         n = len(y_list)
         n_blocks = min(3, max(2, n // 10))
-        cv_folds = n_blocks
         block_size = max(1, n // n_blocks)
         for b in range(n_blocks):
             lo = b * block_size
@@ -1033,6 +1034,8 @@ def train_active_behavior_classifier(
             ).fit(X_arr[tr_mask], tr_y)
             y_true_cv.extend(y_list[i] for i in range(n) if val_mask[i])
             y_pred_cv.extend(fold_clf.predict(X_arr[val_mask]))
+            executed_folds += 1
+        cv_folds = executed_folds
 
     final_clf = ExplainableBehaviorClassifier(
         feature_names=feature_names,
@@ -1047,6 +1050,8 @@ def train_active_behavior_classifier(
         )
         cv_f1 = _macro_f1(y_true_cv, y_pred_cv, classes)
     else:
+        split_mode = "in_sample_fallback"
+        cv_folds = 0
         preds_all = final_clf.predict(X_arr)
         cv_acc = sum(1 for a, b in zip(y_list, preds_all) if a == b) / float(
             len(y_list)
@@ -1424,18 +1429,29 @@ def promote_motifs_to_events_csv(
     dst = Path(output_csv).expanduser().resolve()
     dst.parent.mkdir(parents=True, exist_ok=True)
     rename = dict(name_map or {})
-    lines = ["time,subject,behavior,status,comment"]
+    import csv
+    import io
+
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(["time", "subject", "behavior", "status", "comment"])
     for b in report.bouts:
         beh = str(rename.get(b.motif_id, b.motif_id)).strip()
         if not beh:
             continue
-        lines.append(
-            f"{b.start_time_s:.4f},{report.subject},{beh},START,motif={b.motif_id}"
+        writer.writerow(
+            [
+                f"{b.start_time_s:.4f}",
+                report.subject,
+                beh,
+                "START",
+                f"motif={b.motif_id}",
+            ]
         )
-        lines.append(
-            f"{b.end_time_s:.4f},{report.subject},{beh},STOP,motif={b.motif_id}"
+        writer.writerow(
+            [f"{b.end_time_s:.4f}", report.subject, beh, "STOP", f"motif={b.motif_id}"]
         )
-    atomic_write_text(dst, "\n".join(lines) + "\n")
+    atomic_write_text(dst, buf.getvalue())
     return dst
 
 

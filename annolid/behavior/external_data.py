@@ -1479,10 +1479,26 @@ def estimate_audio_pulse_sync_offset(
     env_hz = max(10.0, min(float(envelope_hz), sra, srb))
 
     def _to_envelope(x: np.ndarray, sr: float) -> np.ndarray:
-        win = max(1, int(round(sr / env_hz)))
-        n_bins = max(2, x.size // win)
-        trimmed = np.abs(x[: n_bins * win]).reshape(n_bins, win)
-        env = np.sqrt(np.mean(trimmed * trimmed, axis=1))
+        # Compute local RMS over exact fractional bin boundaries (k * sr / env_hz)
+        # so mismatched sample rates (e.g. 44.1 kHz vs 48 kHz) share identical env_hz
+        # with zero clock drift and never fail on short clips.
+        duration_s = float(x.size) / sr
+        n_bins = max(2, int(math.floor(duration_s * env_hz)))
+        if n_bins > x.size:
+            # Very short signal: interpolate magnitude envelope onto exact env_hz grid
+            t_src = np.arange(x.size, dtype=np.float64) / sr
+            t_dst = np.linspace(0.0, max(t_src[-1], 1.0 / env_hz), n_bins)
+            env = np.interp(t_dst, t_src, np.abs(x))
+        else:
+            edges = np.linspace(0.0, float(n_bins) * (sr / env_hz), n_bins + 1)
+            starts = np.clip(np.floor(edges[:-1]).astype(np.int64), 0, x.size - 1)
+            ends = np.clip(np.floor(edges[1:]).astype(np.int64), starts + 1, x.size)
+            sq = x * x
+            csum = np.empty(x.size + 1, dtype=np.float64)
+            csum[0] = 0.0
+            np.cumsum(sq, out=csum[1:])
+            counts = np.maximum(1, ends - starts)
+            env = np.sqrt(np.maximum(0.0, (csum[ends] - csum[starts]) / counts))
         env = env - float(np.mean(env))
         sd = float(np.std(env))
         return env / sd if sd > 1e-12 else env

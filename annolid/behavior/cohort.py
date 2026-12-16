@@ -136,6 +136,7 @@ class CohortRecordingSpec:
     session_start_s: Optional[float] = None
     session_duration_s: Optional[float] = None
     metadata: Dict[str, str] = field(default_factory=dict)
+    subject_metadata: Dict[str, Dict[str, str]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -522,6 +523,7 @@ def load_cohort_manifest(manifest_path: Path | str) -> List[CohortRecordingSpec]
             existing = by_recording.get(key)
             if existing is None:
                 subj_map = {subj: grp} if subj else {}
+                subj_meta_map = {subj: dict(meta)} if (subj and meta) else {}
                 by_recording[key] = CohortRecordingSpec(
                     recording_id=rec_id,
                     events_csv=csv_path,
@@ -529,12 +531,24 @@ def load_cohort_manifest(manifest_path: Path | str) -> List[CohortRecordingSpec]
                     subject_groups=subj_map,
                     session_start_s=start_s,
                     session_duration_s=dur_s,
-                    metadata=meta,
+                    metadata={} if subj else meta,
+                    subject_metadata=subj_meta_map,
                 )
             else:
                 merged_subj = dict(existing.subject_groups)
+                merged_subj_meta = {
+                    k: dict(v) for k, v in existing.subject_metadata.items()
+                }
+                merged_rec_meta = dict(existing.metadata)
                 if subj:
                     merged_subj[subj] = grp
+                    if meta:
+                        merged_subj_meta[subj] = {
+                            **merged_subj_meta.get(subj, {}),
+                            **meta,
+                        }
+                else:
+                    merged_rec_meta.update(meta)
                 by_recording[key] = CohortRecordingSpec(
                     recording_id=existing.recording_id,
                     events_csv=existing.events_csv,
@@ -550,7 +564,8 @@ def load_cohort_manifest(manifest_path: Path | str) -> List[CohortRecordingSpec]
                         if existing.session_duration_s is not None
                         else dur_s
                     ),
-                    metadata={**existing.metadata, **meta},
+                    metadata=merged_rec_meta,
+                    subject_metadata=merged_subj_meta,
                 )
 
     if not by_recording:
@@ -596,6 +611,9 @@ def apply_cohort_metadata_csv(
         rec_subj_groups: Dict[str, Dict[str, str]] = defaultdict(dict)
         rec_dur: Dict[str, float] = {}
         rec_extra: Dict[str, Dict[str, str]] = defaultdict(dict)
+        rec_subj_extra: Dict[str, Dict[str, Dict[str, str]]] = defaultdict(
+            lambda: defaultdict(dict)
+        )
 
         for row in reader:
             raw_key = str(row.get(id_col) or "").strip()
@@ -617,11 +635,13 @@ def apply_cohort_metadata_csv(
             for k_var in key_variants:
                 if subj:
                     rec_subj_groups[k_var][subj] = grp
+                    if extra:
+                        rec_subj_extra[k_var][subj].update(extra)
                 else:
                     rec_group[k_var] = grp
+                    rec_extra[k_var].update(extra)
                 if dur is not None:
                     rec_dur[k_var] = dur
-                rec_extra[k_var].update(extra)
 
     enriched: List[CohortRecordingSpec] = []
     for spec in specs:
@@ -634,6 +654,7 @@ def apply_cohort_metadata_csv(
         matched_subj = dict(spec.subject_groups)
         matched_dur = spec.session_duration_s
         matched_meta = dict(spec.metadata)
+        matched_subj_meta = {s: dict(m) for s, m in spec.subject_metadata.items()}
         for lk in lookup_keys:
             if lk in rec_group:
                 matched_group = rec_group[lk]
@@ -643,6 +664,12 @@ def apply_cohort_metadata_csv(
                 matched_dur = rec_dur[lk]
             if lk in rec_extra:
                 matched_meta.update(rec_extra[lk])
+            if lk in rec_subj_extra:
+                for s_name, s_meta in rec_subj_extra[lk].items():
+                    matched_subj_meta[s_name] = {
+                        **matched_subj_meta.get(s_name, {}),
+                        **s_meta,
+                    }
         enriched.append(
             CohortRecordingSpec(
                 recording_id=spec.recording_id,
@@ -652,6 +679,7 @@ def apply_cohort_metadata_csv(
                 session_start_s=spec.session_start_s,
                 session_duration_s=matched_dur,
                 metadata=matched_meta,
+                subject_metadata=matched_subj_meta,
             )
         )
     return enriched
@@ -1440,7 +1468,10 @@ def analyze_behavior_cohort(
                         latency_to_first_s=lat_first,
                         censored_latency_s=censored_lat,
                         censored=censored,
-                        metadata=dict(spec.metadata),
+                        metadata={
+                            **dict(spec.metadata),
+                            **dict(spec.subject_metadata.get(subj, {})),
+                        },
                     )
                 )
 

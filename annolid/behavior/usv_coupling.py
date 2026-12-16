@@ -153,12 +153,11 @@ def load_deepsqueak_calls(
     if not src.is_file():
         raise FileNotFoundError(f"DeepSqueak table not found: {src}")
     raw_text = src.read_text(encoding="utf-8-sig")
+    raw_lines = raw_text.splitlines()
+    if not raw_lines:
+        return []
     delim = "\t" if src.suffix.lower() == ".tsv" else ","
-    if (
-        delim == ","
-        and "\t" in raw_text.splitlines()[0]
-        and "," not in raw_text.splitlines()[0]
-    ):
+    if delim == "," and "\t" in raw_lines[0] and "," not in raw_lines[0]:
         delim = "\t"
 
     calls: List[USVCall] = []
@@ -361,16 +360,18 @@ def export_calls_to_timeline_csv(
     """Export USV calls as standard Annolid/BORIS START/STOP timeline events."""
     dst = Path(output_csv).expanduser().resolve()
     dst.parent.mkdir(parents=True, exist_ok=True)
-    lines = ["time,subject,behavior,status,comment"]
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(["time", "subject", "behavior", "status", "comment"])
     for c in calls:
         meta = (
             f"peak_khz={c.peak_freq_khz:.2f}"
             if c.peak_freq_khz is not None
             else c.source_format
         )
-        lines.append(f"{c.start_s:.6f},{subject},{c.label},START,{meta}")
-        lines.append(f"{c.end_s:.6f},{subject},{c.label},STOP,{meta}")
-    atomic_write_text(dst, "\n".join(lines) + "\n")
+        writer.writerow([f"{c.start_s:.6f}", subject, c.label, "START", meta])
+        writer.writerow([f"{c.end_s:.6f}", subject, c.label, "STOP", meta])
+    atomic_write_text(dst, buf.getvalue())
     return dst
 
 
