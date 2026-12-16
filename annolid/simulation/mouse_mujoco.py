@@ -14,7 +14,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import math
 from pathlib import Path
-from typing import Any, Dict, Sequence, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple
 import xml.etree.ElementTree as ET
 
 import numpy as np
@@ -555,7 +555,7 @@ def build_mouse_mjcf(
             _build_mouse_agent_assets_xml(idx, spec, strain, pal, meshes)
         )
 
-        qx, qy, qz, qw = _quat_from_yaw(spec.start_yaw)
+        qw, qx, qy, qz = _quat_from_yaw(spec.start_yaw)
         sx, sy, sz = spec.start_pos
         cg = int(spec.collision_group)
 
@@ -706,7 +706,7 @@ def build_mouse_mjcf(
         )
 
         body_xml = f"""
-        <body name="{prefix}pelvis" pos="{sx:.5f} {sy:.5f} {sz:.5f}" quat="{qx:.6f} {qy:.6f} {qz:.6f} {qw:.6f}">
+        <body name="{prefix}pelvis" pos="{sx:.5f} {sy:.5f} {sz:.5f}" quat="{qw:.6f} {qx:.6f} {qy:.6f} {qz:.6f}">
           <freejoint name="{prefix}root"/>
           <inertial pos="-0.001 0 -0.001" mass="0.0082" diaginertia="1.45e-6 1.85e-6 2.05e-6"/>
           {pelvis_vis}
@@ -906,13 +906,13 @@ def compile_mouse_mj_model(xml: str, agents: Sequence[MouseAgentSpec]) -> Any:
             if (not prefix or gname.startswith(prefix)) and short in hidden_parts:
                 geom.group = 4
 
-        npz = np.load(str(skin_npz))
-        verts = np.asarray(npz["verts"], dtype=np.float32)
-        texcoords = np.asarray(npz["texcoords"], dtype=np.float32)
-        faces = np.asarray(npz["faces"], dtype=np.int32)
-        body_names = [f"{prefix}{str(b)}" for b in npz["body_names"]]
-        bind_pos = np.asarray(npz["bind_pos"], dtype=np.float32)
-        weights = np.asarray(npz["weights"], dtype=np.float32)
+        with np.load(str(skin_npz)) as npz:
+            verts = np.asarray(npz["verts"], dtype=np.float32)
+            texcoords = np.asarray(npz["texcoords"], dtype=np.float32)
+            faces = np.asarray(npz["faces"], dtype=np.int32)
+            body_names = [f"{prefix}{str(b)}" for b in npz["body_names"]]
+            bind_pos = np.asarray(npz["bind_pos"], dtype=np.float32)
+            weights = np.asarray(npz["weights"], dtype=np.float32)
 
         # Build per-bone sparse vertex index & weight lists required by MuJoCo MjSpec.add_skin
         vertid_list: list[list[int]] = []
@@ -1069,6 +1069,11 @@ class MouseSpinalCPGController:
     sniff_phase: float = 0.0
     groom_phase: float = 0.0
     _rng: np.random.Generator = field(init=False, repr=False)
+    _smooth_ctrl: Dict[str, float] = field(default_factory=dict, init=False, repr=False)
+    _smooth_pitch: Optional[float] = field(default=None, init=False, repr=False)
+    _support_z: Optional[float] = field(default=None, init=False, repr=False)
+    _prev_mode: str = field(default="", init=False, repr=False)
+    _transition_timer: float = field(default=0.0, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self._rng = np.random.default_rng(int(self.seed))
@@ -1309,17 +1314,17 @@ class MouseSpinalCPGController:
             q["ear_R_pitch"] = 0.22 - 0.10 * sweep
 
         else:
-            # Alert breathing pause
+            # Alert breathing pause / freeze
             breath = math.sin(self.sniff_phase * 0.45)
             q["thorax_pitch"] = 0.05 + 0.02 * breath
             q["head_pitch"] = _clamp(
                 0.06 + 0.04 * breath + cmd.head_pitch_bias, -0.5, 0.5
             )
             q["head_yaw"] = _clamp(cmd.head_yaw_bias, -0.65, 0.65)
-            q["ear_L_pitch"] = 0.10 + cmd.ear_perk
-            q["ear_R_pitch"] = 0.10 + cmd.ear_perk
+            q["ear_L_pitch"] = 0.10
+            q["ear_R_pitch"] = 0.10
 
-        if cmd.ear_perk != 0.0 and mode not in ("pause",):
+        if cmd.ear_perk != 0.0:
             q["ear_L_pitch"] = _clamp(q["ear_L_pitch"] + cmd.ear_perk, -0.42, 0.42)
             q["ear_R_pitch"] = _clamp(q["ear_R_pitch"] + cmd.ear_perk, -0.42, 0.42)
         return q
@@ -1332,13 +1337,30 @@ class MouseSpinalCPGController:
         cmd: MouseMotorCommand,
         *,
         dt: float,
+        sub_dt: Optional[float] = None,
         advance_phase: bool = True,
     ) -> Dict[str, Any]:
-        """Write joint CPG targets + inertia-calibrated vestibular reflexes to ``MjData``."""
+        """Write smooth joint CPG targets + body-frame vestibular reflexes to ``MjData``."""
+        step_dt = float(sub_dt) if sub_dt is not None else float(dt)
+        mode = str(cmd.mode or "trot").strip().lower()
         if advance_phase:
+            if self._prev_mode and self._prev_mode != mode:
+                if self._prev_mode in ("rear", "groom") or mode in ("rear", "groom"):
+                    self._transition_timer = 0.22
+            self._prev_mode = mode
+            self._transition_timer = max(0.0, self._transition_timer - float(dt))
+
             targets = self.compute_joint_targets(cmd, dt)
+            # Smooth rear/groom posture transitions (~55 ms) without adding lag to steady locomotion
+            if not self._smooth_ctrl or self._transition_timer <= 0.0:
+                alpha_q = 1.0
+            else:
+                alpha_q = 1.0 - math.exp(-max(0.0, float(dt)) / 0.055)
             for aname, q_des in targets.items():
-                data.ctrl[handles.actuator_ids[aname]] = float(q_des)
+                prev_q = self._smooth_ctrl.get(aname, float(q_des))
+                q_filt = prev_q + alpha_q * (float(q_des) - prev_q)
+                self._smooth_ctrl[aname] = q_filt
+                data.ctrl[handles.actuator_ids[aname]] = float(q_filt)
 
         pose = self.read_pose(data, handles)
         roll = pose["roll"]
@@ -1348,42 +1370,82 @@ class MouseSpinalCPGController:
         linvel = pose["linvel"]
         contacts = pose["contacts"]
 
-        # Grounded whenever at least one paw touches surface or body is supported without free-fall
+        # Track ground/deck baseline z cleanly (supports elevated decks such as EPM at z=0.14 m)
         n_fore = int(contacts["fl"] > 1e-4) + int(contacts["fr"] > 1e-4)
         n_hind = int(contacts["hl"] > 1e-4) + int(contacts["hr"] > 1e-4)
+        if (n_fore + n_hind) > 0:
+            hind_zs = [
+                float(data.site_xpos[handles.keypoint_site_ids[kp]][2])
+                for kp in ("left_hindpaw", "right_hindpaw")
+                if kp in handles.keypoint_site_ids
+            ]
+            if hind_zs:
+                est_floor_z = min(hind_zs) - 0.0028
+            else:
+                est_floor_z = float(pose["pos"][2]) - 0.0242
+            if self._support_z is None:
+                self._support_z = est_floor_z
+            elif mode not in ("rear", "groom") and abs(float(linvel[2])) < 0.08:
+                self._support_z = 0.85 * self._support_z + 0.15 * est_floor_z
+        elif self._support_z is None:
+            self._support_z = max(0.0, float(pose["pos"][2]) - 0.0242)
+
+        floor_z = float(self._support_z)
+        rel_z = float(pose["pos"][2]) - floor_z
+        # Grounded whenever at least one paw touches surface or body is near support plane
         grounded = (n_fore + n_hind) > 0 or (
-            abs(float(linvel[2])) < 0.12 and pose["pos"][2] > -0.01
+            -0.012 <= rel_z <= 0.048 and abs(float(linvel[2])) < 0.25
         )
 
         # Inertia-calibrated vestibular-spinal reflexes (30.54g mouse: Ixx~4e-6, Iyy~1.8e-5, mg~0.30N)
         fx, fy, fz = 0.0, 0.0, 0.0
         tx, ty, tz = 0.0, 0.0, 0.0
 
-        mode = str(cmd.mode or "trot").strip().lower()
-        target_pitch = (
+        raw_target_pitch = (
             -0.72
             * _clamp(cmd.rear_height if cmd.rear_height > 0.0 else 0.88, 0.35, 1.0)
             if mode == "rear"
             else (-0.34 if mode == "groom" else -0.14)
         )
-        cy, sy = math.cos(yaw), math.sin(yaw)
-        w_roll_local = cy * angvel[0] + sy * angvel[1]
-        w_pitch_local = -sy * angvel[0] + cy * angvel[1]
+        if self._smooth_pitch is None:
+            self._smooth_pitch = raw_target_pitch
+        else:
+            alpha_p = 1.0 - math.exp(-max(0.0, step_dt) / 0.080)
+            self._smooth_pitch += alpha_p * (raw_target_pitch - self._smooth_pitch)
+        target_pitch = float(self._smooth_pitch)
 
-        tau_roll = _clamp(-0.0024 * roll - 0.00038 * w_roll_local, -0.0040, 0.0040)
+        # MuJoCo freejoint qvel[3:6] is ALREADY in pelvis body-local frame (NOT world frame);
+        # rotating it by yaw inverted derivative damping for |yaw| > pi/2!
+        R_pelvis = np.asarray(
+            data.xmat[handles.pelvis_body_id], dtype=np.float64
+        ).reshape(3, 3)
+        w_roll_local = float(angvel[0])
+        w_pitch_local = float(angvel[1])
+        w_world = R_pelvis @ angvel
+
+        tau_roll = _clamp(
+            -0.0024 * roll - 0.0060 * roll * abs(roll) - 0.00040 * w_roll_local,
+            -0.0080,
+            0.0080,
+        )
         tau_pitch = _clamp(
             -0.014 * (pitch - target_pitch) - 0.0012 * w_pitch_local, -0.010, 0.010
         )
-        tx = cy * tau_roll - sy * tau_pitch
-        ty = sy * tau_roll + cy * tau_pitch
+        tau_body_world = R_pelvis @ np.array(
+            [tau_roll, tau_pitch, 0.0], dtype=np.float64
+        )
+        tx = float(tau_body_world[0])
+        ty = float(tau_body_world[1])
 
+        cy, sy = math.cos(yaw), math.sin(yaw)
         if grounded:
-            # Attenuate forward drive during roll tilt or nose-down stumble to prevent vault flips
+            # Attenuate drive during roll tilt, nose-down stumble, or while landing from a rear
             roll_scale = _clamp(
                 1.0 - 1.6 * abs(roll) - 1.5 * max(0.0, pitch - 0.12), 0.0, 1.0
             )
+            rear_pitch_gate = _clamp(1.0 - max(0.0, (-pitch - 0.30) / 0.45), 0.25, 1.0)
             desired_yaw_rate = (
-                _clamp(float(cmd.turn_rate_rad_s), -3.5, 3.5)
+                _clamp(float(cmd.turn_rate_rad_s), -3.5, 3.5) * rear_pitch_gate
                 if mode in ("walk", "trot", "sniff", "vte_scan")
                 else 0.0
             )
@@ -1391,7 +1453,10 @@ class MouseSpinalCPGController:
             # to suppress sideways skidding while preserving crisp forward glides.
             turn_brake = 1.0 / (1.0 + 0.22 * abs(desired_yaw_rate))
             desired_spd = (
-                max(0.0, float(cmd.target_speed_mps)) * roll_scale * turn_brake
+                max(0.0, float(cmd.target_speed_mps))
+                * roll_scale
+                * rear_pitch_gate
+                * turn_brake
                 if mode in ("walk", "trot")
                 else 0.0
             )
@@ -1408,18 +1473,20 @@ class MouseSpinalCPGController:
             fx = cy * f_fwd - sy * f_lat
             fy = sy * f_fwd + cy * f_lat
 
-            tz = _clamp(0.0056 * (desired_yaw_rate - angvel[2]), -0.0085, 0.0085)
+            tz = _clamp(
+                0.0056 * (desired_yaw_rate - float(w_world[2])), -0.0085, 0.0085
+            )
 
             if mode == "rear":
                 elev = _clamp(
                     cmd.rear_height if cmd.rear_height > 0.0 else 0.88, 0.35, 1.0
                 )
-                z_target = 0.0245 + 0.014 * elev
+                z_target = floor_z + 0.0245 + 0.014 * elev
                 fz = _clamp(
                     3.2 * (z_target - pose["pos"][2]) - 0.25 * linvel[2], -0.05, 0.18
                 )
             elif mode == "groom":
-                z_target = 0.0235
+                z_target = floor_z + 0.0235
                 fz = _clamp(
                     2.0 * (z_target - pose["pos"][2]) - 0.18 * linvel[2], -0.04, 0.10
                 )
@@ -1445,19 +1512,17 @@ def step_mice_physics(
     mujoco = require_mujoco()
     substeps = max(1, int(round(float(control_dt) / float(model.opt.timestep))))
     sub_dt = float(control_dt) / float(substeps)
-    last_poses: list[Dict[str, Any]] = []
     for sub in range(substeps):
-        last_poses = []
         for ctrl, h, cmd in zip(controllers, handles_list, commands):
-            pose = ctrl.apply_control(
+            ctrl.apply_control(
                 model,
                 data,
                 h,
                 cmd,
-                dt=control_dt if sub == 0 else sub_dt,
+                dt=control_dt,
+                sub_dt=sub_dt,
                 advance_phase=(sub == 0),
             )
-            last_poses.append(pose)
         mujoco.mj_step(model, data)
     return [ctrl.read_pose(data, h) for ctrl, h in zip(controllers, handles_list)]
 
@@ -1543,6 +1608,7 @@ __all__ = [
     "MouseSpinalCPGController",
     "build_mouse_mjcf",
     "compile_mouse_mj_model",
+    "default_bundled_mouse_mujoco_asset_dir",
     "discover_blender_mujoco_meshes",
     "extract_mouse_body_poses",
     "extract_mouse_keypoints_3d",

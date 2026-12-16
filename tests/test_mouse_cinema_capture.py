@@ -103,3 +103,43 @@ def test_macro_sweep_ventral_and_arena_specs() -> None:
     assert len(dyad) == 120
     assert dyad[0]["mode"] == "dyad_follow"
     assert dyad[-1]["frameIdx"] == 124
+
+
+def test_camera_specs_stay_on_clear_acrylic_side_and_bridge_reads_pos() -> None:
+    """Square-arena camera orbits must stay on the clear (-X, +Z) side, never behind opaque (+X/-Z) walls."""
+    import math
+    from pathlib import Path
+
+    for builder in (
+        lambda: mcc.build_follow_orbit_specs(10, num_frames=120),
+        lambda: mcc.build_arena_orbit_specs(0, num_frames=120),
+        lambda: mcc.build_dyad_follow_specs(10, num_frames=120),
+    ):
+        specs = builder()
+        for s in specs:
+            az = float(s["azimuthRad"])
+            # Clear acrylic walls are West (-X: sin(az) <= 0) and South (+Z: cos(az) >= 0)
+            assert math.sin(az) <= 0.05, (
+                f"Camera orbits toward opaque +X East wall: az={az:.3f} in {s['mode']}"
+            )
+            assert math.cos(az) >= 0.05, (
+                f"Camera orbits toward opaque -Z North wall: az={az:.3f} in {s['mode']}"
+            )
+
+    # Bridge JS must support MuJoCo extract_mouse_body_poses's `bp.pos` key (not only `bp.position`)
+    bridge_js = Path(
+        "annolid/gui/assets/threejs/mouse_mujoco_viewer_bridge.js"
+    ).read_text(encoding="utf-8")
+    assert "bp.pos" in bridge_js
+    assert "this.tailBristles.dispose()" in bridge_js
+
+
+def test_record_webgl_cinema_clip_rejects_empty_specs(tmp_path) -> None:
+    with pytest.raises(ValueError, match="frame_specs"):
+        mcc.record_webgl_cinema_clip(
+            page=object(),
+            out_mp4=tmp_path / "empty.mp4",
+            width=320,
+            height=240,
+            frame_specs=[],
+        )

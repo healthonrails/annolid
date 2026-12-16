@@ -360,3 +360,112 @@ def test_whole_brain_controller_modes_in_behavior_tasks(tmp_path: Path) -> None:
     assert ndjson_p.is_file()
     first_row = ndjson_p.read_text(encoding="utf-8").splitlines()[0]
     assert "whole_brain_rate_ei" in first_row
+
+
+@pytest.mark.parametrize("start_yaw", [0.0, 1.5707963, 3.1415926, -1.5707963])
+def test_rear_to_turn_and_walk_transitions_stay_upright_all_headings(
+    start_yaw: float,
+) -> None:
+    """Rapid rear -> turn/walk/groom transitions must stay upright at EVERY heading (including yaw=pi)."""
+    spec = MouseAgentSpec(
+        name="mouse",
+        strain="agouti",
+        start_pos=(0.0, 0.0, 0.0242),
+        start_yaw=start_yaw,
+    )
+    xml = build_mouse_mjcf([spec], floor_size=(0.64, 0.64))
+    model = compile_mouse_mj_model(xml, [spec])
+    data = mujoco.MjData(model)
+    mujoco.mj_resetData(model, data)
+    mujoco.mj_forward(model, data)
+    handles = resolve_mouse_handles(model, spec, multi_agent=False)
+    ctrl = MouseSpinalCPGController(seed=134)
+
+    sequence = [
+        (MouseMotorCommand(mode="rear", rear_height=0.88), 20),
+        (
+            MouseMotorCommand(mode="walk", target_speed_mps=0.06, turn_rate_rad_s=1.5),
+            20,
+        ),
+        (MouseMotorCommand(mode="rear", rear_height=0.88), 20),
+        (
+            MouseMotorCommand(mode="trot", target_speed_mps=0.16, turn_rate_rad_s=-1.8),
+            20,
+        ),
+        (MouseMotorCommand(mode="groom"), 15),
+        (
+            MouseMotorCommand(mode="walk", target_speed_mps=0.08, turn_rate_rad_s=1.4),
+            15,
+        ),
+    ]
+    max_abs_roll = 0.0
+    for cmd, steps in sequence:
+        for _ in range(steps):
+            pose = step_mice_physics(
+                model, data, [ctrl], [handles], [cmd], control_dt=0.02
+            )[0]
+            assert np.all(np.isfinite(data.qpos))
+            assert np.all(np.isfinite(data.qvel))
+            max_abs_roll = max(max_abs_roll, abs(float(pose["roll"])))
+    assert max_abs_roll < 0.45, (
+        f"Roll instability at start_yaw={start_yaw:.2f}: max_abs_roll={max_abs_roll:.3f} rad"
+    )
+
+
+def test_epm_rear_lifts_above_elevated_deck_and_tmaze_groom_label() -> None:
+    """Rearing on an elevated deck must reference deck z, and T-Maze groom emits 'groom'."""
+    from annolid.simulation.mouse_mujoco_tasks import _TMazePolicy
+
+    policy = _TMazePolicy({"baited_arm": "left", "reward_xy": (-0.15, 0.14)})
+    policy.phase = "reward"
+    policy.choice_time = 2.0
+    pose_dummy = {
+        "pos": np.array([-0.15, 0.14, 0.024], dtype=np.float64),
+        "nose_pos": np.array([-0.15, 0.19, 0.024], dtype=np.float64),
+        "yaw": 1.57,
+        "ranges": {"center": 0.16, "left": 0.16, "right": 0.16},
+    }
+    cmd, label = policy.step(pose_dummy, 5.0, 0.02, None, None)
+    assert cmd.mode == "groom"
+    assert label == "groom"
+
+    # Elevated deck rearing test (deck_z = 0.14m, matching Elevated Plus Maze)
+    deck_z = 0.14
+    spec = MouseAgentSpec(
+        name="mouse", strain="agouti", start_pos=(0.0, 0.0, deck_z + 0.0242)
+    )
+    arena_xml = (
+        f'<geom name="elev_deck" type="box" pos="0 0 {deck_z - 0.008:.4f}" '
+        'size="0.25 0.25 0.008" friction="1.0 0.005 0.0001"/>'
+    )
+    xml = build_mouse_mjcf([spec], floor_size=(0.60, 0.60), world_body_xml=arena_xml)
+    model = compile_mouse_mj_model(xml, [spec])
+    data = mujoco.MjData(model)
+    mujoco.mj_resetData(model, data)
+    mujoco.mj_forward(model, data)
+    handles = resolve_mouse_handles(model, spec, multi_agent=False)
+    ctrl = MouseSpinalCPGController(seed=7)
+    for _ in range(10):
+        step_mice_physics(
+            model,
+            data,
+            [ctrl],
+            [handles],
+            [MouseMotorCommand(mode="pause")],
+            control_dt=0.02,
+        )
+    max_nose_above_deck = 0.0
+    for _ in range(30):
+        pose = step_mice_physics(
+            model,
+            data,
+            [ctrl],
+            [handles],
+            [MouseMotorCommand(mode="rear", rear_height=0.88)],
+            control_dt=0.02,
+        )[0]
+        max_nose_above_deck = max(
+            max_nose_above_deck, float(pose["nose_pos"][2]) - deck_z
+        )
+        assert abs(float(pose["roll"])) < 0.45
+    assert max_nose_above_deck > 0.048

@@ -197,24 +197,9 @@ def _wall_box_xml(
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: Optional[Path] = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=str(path.parent),
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as fh:
-            tmp_path = Path(fh.name)
-            fh.write(text)
-        os.replace(tmp_path, path)
-    except BaseException:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
-        raise
+    from annolid.utils.atomic_io import atomic_write_text
+
+    atomic_write_text(path, text)
 
 
 @dataclass
@@ -970,9 +955,8 @@ class _TMazePolicy:
                 )
             return cmd, ("trot" if cmd.target_speed_mps >= 0.12 else "walk")
 
-        return MouseMotorCommand(
-            mode="groom" if t_sec > (self.choice_time or 0.0) + 2.5 else "sniff"
-        ), "sniff"
+        post_mode = "groom" if t_sec > (self.choice_time or 0.0) + 2.5 else "sniff"
+        return MouseMotorCommand(mode=post_mode), post_mode
 
 
 class _SocialDyadPolicy:
@@ -2235,7 +2219,9 @@ def render_mouse_task_video(
     mujoco = require_mujoco()
     import imageio.v2 as imageio  # type: ignore
 
-    stride = max(1, int(round(1.0 / (max(1, fps) * config.control_dt))))
+    if not math.isfinite(float(config.control_dt)) or float(config.control_dt) <= 0.0:
+        raise ValueError(f"control_dt must be positive, got {config.control_dt!r}")
+    stride = max(1, int(round(1.0 / (max(1, fps) * float(config.control_dt)))))
     panel_w = width // 2 if split_overhead else width
     panel_h = height
 

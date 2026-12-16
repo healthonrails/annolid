@@ -164,7 +164,7 @@ def build_simulation_view_payload(path: str | Path) -> Dict[str, Any]:
     adapter_name = ""
     run_metadata: Dict[str, Any] = {}
     mapping_metadata: Dict[str, Any] = {}
-    title = source.stem
+    title = ""
 
     for record in _iter_records(source):
         simulation = (record.get("otherData") or {}).get("simulation") or {}
@@ -175,8 +175,8 @@ def build_simulation_view_payload(path: str | Path) -> Dict[str, Any]:
         )
         if not title:
             title = str(
-                record.get("video_name") or record.get("videoName") or source.stem
-            )
+                record.get("video_name") or record.get("videoName") or ""
+            ).strip()
 
         point_map = _extract_frame_points(record)
         frame_points: List[Dict[str, Any]] = []
@@ -195,8 +195,11 @@ def build_simulation_view_payload(path: str | Path) -> Dict[str, Any]:
 
         state = dict(simulation.get("state") or {})
         diagnostics = dict(simulation.get("diagnostics") or {})
+        raw_fidx = record.get("frame_index")
+        if raw_fidx is None:
+            raw_fidx = record.get("frame")
         frame_entry: Dict[str, Any] = {
-            "frame_index": int(record.get("frame_index") or record.get("frame") or 0),
+            "frame_index": int(raw_fidx) if raw_fidx is not None else 0,
             "timestamp_sec": record.get("timestamp_sec"),
             "points": frame_points,
             "qpos": list(state.get("qpos") or []),
@@ -293,6 +296,41 @@ def _attach_flybody_viewer_assets(
     return enriched
 
 
+def _normalize_mujoco_frames_to_yup(
+    enriched: Dict[str, Any],
+    frames: List[Dict[str, Any]],
+    meta: Dict[str, Any],
+    world_scale: float = 10.0,
+) -> None:
+    """Convert MuJoCo Z-up meter frame points to Three.js Y-up decimeters in place."""
+    coord = dict(meta.get("coordinate_system") or {})
+    if str(coord.get("up_axis") or "").upper() == "Y":
+        return
+    converted_frames: List[Dict[str, Any]] = []
+    for frame in frames:
+        if not isinstance(frame, dict):
+            continue
+        item = dict(frame)
+        raw_pts = item.get("points")
+        if isinstance(raw_pts, list):
+            item["points"] = [
+                {
+                    "label": str(pt.get("label") or ""),
+                    "x": round(float(pt["x"]) * world_scale, 5),
+                    "y": round(float(pt["z"]) * world_scale, 5),
+                    "z": round(-float(pt["y"]) * world_scale, 5),
+                }
+                for pt in raw_pts
+                if isinstance(pt, dict) and all(k in pt for k in ("x", "y", "z"))
+            ]
+        converted_frames.append(item)
+    enriched["frames"] = converted_frames
+    coord["units"] = "decimeters"
+    coord["up_axis"] = "Y"
+    meta["coordinate_system"] = coord
+    enriched["metadata"] = meta
+
+
 def _attach_rat_ncap_viewer_assets(payload: Dict[str, Any]) -> Dict[str, Any]:
     adapter = str(payload.get("adapter") or "").strip().lower()
     if adapter != "rat_ncap":
@@ -312,31 +350,7 @@ def _attach_rat_ncap_viewer_assets(payload: Dict[str, Any]) -> Dict[str, Any]:
 
     # Normalize MuJoCo Z-up meter points to Three.js Y-up decimeters if needed so
     # points/trails align cleanly with the 41-bone skinned Rat v2 mesh.
-    coord = dict(meta.get("coordinate_system") or {})
-    if str(coord.get("up_axis") or "").upper() != "Y":
-        converted_frames: List[Dict[str, Any]] = []
-        for frame in frames:
-            if not isinstance(frame, dict):
-                continue
-            item = dict(frame)
-            raw_pts = item.get("points")
-            if isinstance(raw_pts, list):
-                item["points"] = [
-                    {
-                        "label": str(pt.get("label") or ""),
-                        "x": round(float(pt["x"]) * world_scale, 5),
-                        "y": round(float(pt["z"]) * world_scale, 5),
-                        "z": round(-float(pt["y"]) * world_scale, 5),
-                    }
-                    for pt in raw_pts
-                    if isinstance(pt, dict) and all(k in pt for k in ("x", "y", "z"))
-                ]
-            converted_frames.append(item)
-        enriched["frames"] = converted_frames
-        coord["units"] = "decimeters"
-        coord["up_axis"] = "Y"
-        meta["coordinate_system"] = coord
-        enriched["metadata"] = meta
+    _normalize_mujoco_frames_to_yup(enriched, frames, meta, world_scale=world_scale)
 
     enriched.setdefault(
         "mesh",
@@ -387,32 +401,8 @@ def _attach_mouse_mujoco_viewer_assets(payload: Dict[str, Any]) -> Dict[str, Any
     enriched = dict(payload)
     meta = dict(enriched.get("metadata") or {})
     run_meta = dict(meta.get("run_metadata") or {})
-    coord = dict(meta.get("coordinate_system") or {})
     world_scale = 10.0  # 1 m -> 10 Three.js decimeters (mouse ~0.94 units nose-to-rump)
-    if str(coord.get("up_axis") or "").upper() != "Y":
-        converted_frames: List[Dict[str, Any]] = []
-        for frame in frames:
-            if not isinstance(frame, dict):
-                continue
-            item = dict(frame)
-            raw_pts = item.get("points")
-            if isinstance(raw_pts, list):
-                item["points"] = [
-                    {
-                        "label": str(pt.get("label") or ""),
-                        "x": round(float(pt["x"]) * world_scale, 5),
-                        "y": round(float(pt["z"]) * world_scale, 5),
-                        "z": round(-float(pt["y"]) * world_scale, 5),
-                    }
-                    for pt in raw_pts
-                    if isinstance(pt, dict) and all(k in pt for k in ("x", "y", "z"))
-                ]
-            converted_frames.append(item)
-        enriched["frames"] = converted_frames
-        coord["units"] = "decimeters"
-        coord["up_axis"] = "Y"
-        meta["coordinate_system"] = coord
-        enriched["metadata"] = meta
+    _normalize_mujoco_frames_to_yup(enriched, frames, meta, world_scale=world_scale)
 
     task = str(run_meta.get("task") or "open_field").strip().lower() or "open_field"
     strain = str(run_meta.get("strain") or "agouti").strip().lower() or "agouti"
@@ -462,12 +452,21 @@ def _attach_mouse_mujoco_viewer_assets(payload: Dict[str, Any]) -> Dict[str, Any
     display.setdefault("show_edges", False)
     display.setdefault("show_trails", True)
     enriched["display"] = display
+    control_dt_val = run_meta.get("control_dt")
+    interval_ms = 20
+    if control_dt_val is not None:
+        try:
+            dt_f = float(control_dt_val)
+            if dt_f > 0.0:
+                interval_ms = max(8, int(round(dt_f * 1000.0)))
+        except (TypeError, ValueError):
+            pass
     enriched.setdefault(
         "playback",
         {
             "autoplay": True,
             "loop": True,
-            "interval_ms": 20,
+            "interval_ms": interval_ms,
         },
     )
     return enriched
@@ -476,14 +475,23 @@ def _attach_mouse_mujoco_viewer_assets(payload: Dict[str, Any]) -> Dict[str, Any
 def export_simulation_view_payload(
     source_path: str | Path, *, out_dir: str | Path | None = None
 ) -> Path:
+    import hashlib
+
+    from annolid.utils.atomic_io import atomic_write_text
+
     source = Path(source_path).expanduser()
+    resolved_src = source.resolve()
     target_dir = (
         Path(out_dir).expanduser()
         if out_dir is not None
         else Path(tempfile.gettempdir()) / "annolid_simulation_viewer"
     )
     target_dir.mkdir(parents=True, exist_ok=True)
-    out_path = target_dir / f"{source.stem}.simulation-view.json"
+    if out_dir is None:
+        path_tag = hashlib.sha256(str(resolved_src).encode("utf-8")).hexdigest()[:10]
+        out_path = target_dir / f"{source.stem}.{path_tag}.simulation-view.json"
+    else:
+        out_path = target_dir / f"{source.stem}.simulation-view.json"
     if out_path.exists():
         try:
             if out_path.stat().st_mtime_ns >= source.stat().st_mtime_ns:
@@ -496,7 +504,7 @@ def export_simulation_view_payload(
     payload = _attach_flybody_viewer_assets(payload, target_dir)
     payload = _attach_rat_ncap_viewer_assets(payload)
     payload = _attach_mouse_mujoco_viewer_assets(payload)
-    out_path.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+    atomic_write_text(out_path, json.dumps(payload, separators=(",", ":")))
     logger.info(
         "Exported simulation viewer payload to %s in %.1fms",
         out_path,

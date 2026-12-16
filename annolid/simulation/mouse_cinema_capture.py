@@ -120,6 +120,9 @@ window.__cinemaLoad = async (payloadUrl, opts = {}) => {
     currentTwin = null;
   }
   const resp = await fetch(payloadUrl);
+  if (!resp.ok) {
+    throw new Error(`Failed to fetch simulation payload (${resp.status}): ${payloadUrl}`);
+  }
   currentPayload = await resp.json();
   const meshCfg = (currentPayload.mesh && typeof currentPayload.mesh === "object") ? currentPayload.mesh : {};
   const runMeta = (currentPayload.metadata && currentPayload.metadata.run_metadata) || {};
@@ -264,7 +267,7 @@ window.__cinemaRenderFrame = (spec) => {
   } else if (spec.mode === "follow_orbit") {
     const pos = actor.root.position;
     target.set(pos.x + fx * 0.14 * s, pos.y + 0.20 * s, pos.z + fz * 0.14 * s);
-    const az = Number(spec.azimuthRad || 0.72);
+    const az = Number(spec.azimuthRad ?? -0.82);
     const dist = Number(spec.dist || 1.85) * s;
     const h = Number(spec.height || 0.96) * s;
     camPos.set(
@@ -272,13 +275,22 @@ window.__cinemaRenderFrame = (spec) => {
       target.y + h,
       target.z + Math.cos(az) * dist
     );
+    // Prevent camera from crossing behind opaque +X East or -Z North arena walls
+    const arenaHalf = Number(currentTwin.arena?.half || 0);
+    if (arenaHalf > 0) {
+      const wallLimit = arenaHalf * s - 0.12 * s;
+      const wallTop = deckY + 1.15 * s;
+      if ((camPos.x > wallLimit || camPos.z < -wallLimit) && camPos.y < wallTop) {
+        camPos.y = wallTop + 0.22 * s;
+      }
+    }
     fov = Number(spec.fov || 44);
   } else if (spec.mode === "arena_orbit") {
     const cx = Number(spec.cx || 0) * s;
     const cy = deckY + Number(spec.cy || 0.22) * s;
     const cz = Number(spec.cz || 0) * s;
     target.set(cx, cy, cz);
-    const az = Number(spec.azimuthRad || 0.75);
+    const az = Number(spec.azimuthRad ?? -0.88);
     const dist = Number(spec.dist || 4.35) * s;
     const h = Number(spec.height || 2.85) * s;
     camPos.set(
@@ -299,7 +311,7 @@ window.__cinemaRenderFrame = (spec) => {
     }
     if (count > 0) mid.multiplyScalar(1 / count);
     target.set(mid.x, deckY + 0.22 * s, mid.z);
-    const az = Number(spec.azimuthRad || 0.65);
+    const az = Number(spec.azimuthRad ?? -0.82);
     const dist = Number(spec.dist || 2.35) * s;
     const h = Number(spec.height || 1.25) * s;
     camPos.set(
@@ -307,6 +319,14 @@ window.__cinemaRenderFrame = (spec) => {
       deckY + h,
       target.z + Math.cos(az) * dist
     );
+    const arenaHalf = Number(currentTwin.arena?.half || 0);
+    if (arenaHalf > 0) {
+      const wallLimit = arenaHalf * s - 0.12 * s;
+      const wallTop = deckY + 1.15 * s;
+      if ((camPos.x > wallLimit || camPos.z < -wallLimit) && camPos.y < wallTop) {
+        camPos.y = wallTop + 0.22 * s;
+      }
+    }
     fov = Number(spec.fov || 42);
   }
 
@@ -473,13 +493,13 @@ def build_follow_orbit_specs(
     start_frame: int,
     *,
     num_frames: int = 180,
-    start_az: float = 0.52,
-    sweep_az: float = 0.85,
+    start_az: float = -1.08,
+    sweep_az: float = 0.72,
     dist: float = 1.80,
-    height: float = 0.94,
+    height: float = 1.05,
     fov: float = 44.0,
 ) -> list[dict[str, Any]]:
-    """Build an intimate tracking orbit following the primary acting mouse."""
+    """Build an unobstructed tracking orbit on the clear-acrylic (-X, +Z) side."""
     denom = max(1, num_frames - 1)
     return [
         {
@@ -501,13 +521,13 @@ def build_arena_orbit_specs(
     cx: float = 0.0,
     cy: float = 0.16,
     cz: float = 0.0,
-    start_az: float = 0.62,
-    sweep_az: float = 0.65,
+    start_az: float = -1.12,
+    sweep_az: float = 0.70,
     dist: float = 3.85,
     height: float = 2.45,
     fov: float = 44.0,
 ) -> list[dict[str, Any]]:
-    """Build an elevated unobstructed arena orbit for mazes, foraging, and open-field tasks."""
+    """Build an elevated unobstructed arena orbit on the clear-acrylic (-X, +Z) side."""
     denom = max(1, num_frames - 1)
     return [
         {
@@ -529,13 +549,13 @@ def build_dyad_follow_specs(
     start_frame: int,
     *,
     num_frames: int = 195,
-    start_az: float = 0.45,
-    sweep_az: float = 1.05,
+    start_az: float = -1.10,
+    sweep_az: float = 0.78,
     dist: float = 2.38,
-    height: float = 1.28,
+    height: float = 1.35,
     fov: float = 41.0,
 ) -> list[dict[str, Any]]:
-    """Build a midpoint-tracking orbit framing both mice in a social dyad."""
+    """Build a midpoint-tracking orbit on the clear-acrylic (-X, +Z) side."""
     denom = max(1, num_frames - 1)
     return [
         {
@@ -591,10 +611,14 @@ def _open_mjpeg_ffmpeg_writer(
         "+faststart",
         str(out_mp4),
     ]
-    return subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    return subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
 
 
 def _decode_data_url(data_url: str) -> bytes:
+    if not data_url or "," not in data_url:
+        raise RuntimeError(
+            "WebGL cinema harness returned an empty or malformed image data URL."
+        )
     _, b64 = data_url.split(",", 1)
     return base64.b64decode(b64)
 
@@ -611,12 +635,27 @@ def record_webgl_cinema_clip(
     qa_dir: Path | None = None,
     qa_frame_indices: Sequence[int] = (),
 ) -> Path:
-    """Drive ``window.__cinemaRenderFrame`` over ``frame_specs`` and encode directly to H.264."""
+    """Drive ``window.__cinemaRenderFrame`` over ``frame_specs`` and encode atomically to H.264."""
+    if not frame_specs:
+        raise ValueError("frame_specs must contain at least one frame specification.")
+    if int(width) <= 0 or int(height) <= 0 or int(fps) <= 0:
+        raise ValueError(
+            f"width ({width}), height ({height}), and fps ({fps}) must be positive."
+        )
+
+    out_mp4 = Path(out_mp4)
+    out_mp4.parent.mkdir(parents=True, exist_ok=True)
+    tmp_mp4 = out_mp4.with_name(f".{out_mp4.stem}.{time.time_ns()}.tmp{out_mp4.suffix}")
+
     page.set_viewport_size({"width": int(width), "height": int(height)})
     page.evaluate("([w, h]) => window.__cinemaResize(w, h)", [int(width), int(height)])
 
-    proc = _open_mjpeg_ffmpeg_writer(out_mp4, width, height, fps=fps)
-    assert proc.stdin is not None
+    proc = _open_mjpeg_ffmpeg_writer(tmp_mp4, width, height, fps=fps)
+    if proc.stdin is None:
+        proc.kill()
+        proc.wait(timeout=10)
+        raise RuntimeError("Failed to open ffmpeg stdin pipe.")
+
     qa_set = set(int(i) for i in qa_frame_indices) or (
         {len(frame_specs) // 2} if qa_dir else set()
     )
@@ -635,14 +674,34 @@ def record_webgl_cinema_clip(
             if qa_dir is not None and i in qa_set:
                 (qa_dir / f"{out_mp4.stem}_f{i:03d}.jpg").write_bytes(jpg_bytes)
         proc.stdin.close()
+        stderr_tail = (
+            proc.stderr.read().decode("utf-8", errors="replace").strip()
+            if proc.stderr is not None
+            else ""
+        )
         rc = proc.wait(timeout=120)
         if rc != 0:
             raise RuntimeError(
-                f"ffmpeg exited with status {rc} while recording {out_mp4.name}"
+                f"ffmpeg exited with status {rc} while recording {out_mp4.name}: {stderr_tail}"
             )
+        tmp_mp4.replace(out_mp4)
+    except BaseException:
+        tmp_mp4.unlink(missing_ok=True)
+        raise
     finally:
+        if proc.stdin is not None and not proc.stdin.closed:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+        if proc.stderr is not None and not proc.stderr.closed:
+            try:
+                proc.stderr.close()
+            except OSError:
+                pass
         if proc.poll() is None:
             proc.kill()
+            proc.wait(timeout=10)
     return out_mp4
 
 
@@ -655,11 +714,14 @@ def capture_mouse_cinema_clips(
     progress_callback: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Run real 30 FPS MuJoCo Mouse rollouts and record all 10 studio & assay WebGL clips."""
+    import sys
+
     from playwright.sync_api import sync_playwright
 
     from annolid.gui.widgets.threejs_viewer_server import (
         _ensure_threejs_http_server,
         _register_threejs_http_model,
+        _unregister_threejs_http_model,
     )
     from annolid.simulation.mouse_mujoco_tasks import (
         MouseBehaviorTaskConfig,
@@ -732,311 +794,341 @@ def capture_mouse_cinema_clips(
             )
 
         harness_url = f"{base_url}/cinema_harness.html"
+        launch_args = ["--ignore-gpu-blocklist"]
+        if sys.platform == "darwin":
+            launch_args.extend(["--use-gl=angle", "--use-angle=metal"])
+        elif sys.platform.startswith("linux"):
+            launch_args.extend(["--use-gl=angle", "--use-angle=swiftshader"])
+
         with sync_playwright() as p:
             browser = p.chromium.launch(
                 headless=headless,
-                args=[
-                    "--use-gl=angle",
-                    "--use-angle=metal",
-                    "--ignore-gpu-blocklist",
-                ],
+                args=launch_args,
             )
-            context = browser.new_context(viewport={"width": 1920, "height": 1080})
-            page = context.new_page()
-            page.route(
-                harness_url,
-                lambda route: route.fulfill(
-                    status=200,
-                    content_type="text/html",
-                    body=MOUSE_CINEMA_HARNESS_HTML,
-                ),
-            )
-            page.goto(harness_url, wait_until="domcontentloaded")
-            page.wait_for_selector('body[data-cinema-ready="1"]', timeout=25000)
-
-            nor_frames = payload_data["novel_object"]["frames"]
-            poised_idx = next(
-                (
-                    i
-                    for i, f in enumerate(nor_frames)
-                    if f.get("behavior") in {"sniff", "approach"} and i > 35
-                ),
-                min(80, max(0, len(nor_frames) - 1)),
-            )
-
-            # Pure studio portraits (Clips 01–04) on clean studio floor
-            page.evaluate(
-                "([url, opts]) => window.__cinemaLoad(url, opts)",
-                [
-                    payload_urls["novel_object"],
-                    {
-                        "strain": "agouti",
-                        "sex": "female",
-                        "task": "open_field",
-                        "arena": {"task": "open_field", "half": 0.35},
-                    },
-                ],
-            )
-            page.evaluate("(f) => window.__cinemaWarmupTo(f)", poised_idx)
-            page.evaluate("() => window.__cinemaSetPropsVisible(false)")
-
-            recorded["clip_01_hero_orbit"] = str(
-                record_webgl_cinema_clip(
-                    page,
-                    out_mp4=out_root / "clip_01_hero_orbit.mp4",
-                    width=1920,
-                    height=1080,
-                    fps=fps,
-                    frame_specs=build_hero_orbit_specs(
-                        poised_idx, num_frames=240, fps=fps
+            try:
+                context = browser.new_context(viewport={"width": 1920, "height": 1080})
+                page = context.new_page()
+                page.route(
+                    harness_url,
+                    lambda route: route.fulfill(
+                        status=200,
+                        content_type="text/html",
+                        body=MOUSE_CINEMA_HARNESS_HTML,
                     ),
-                    pre_frame_hooks={
-                        0: lambda: page.evaluate(
-                            "() => window.__cinemaSetStrain('agouti')"
-                        ),
-                        108: lambda: page.evaluate(
-                            "() => window.__cinemaSetStrain('c57bl6')"
-                        ),
-                        174: lambda: page.evaluate(
-                            "() => window.__cinemaSetStrain('balbc')"
-                        ),
-                    },
-                    qa_dir=qa_dir,
-                    qa_frame_indices=(10, 125, 195),
                 )
-            )
+                page.goto(harness_url, wait_until="domcontentloaded")
+                page.wait_for_selector('body[data-cinema-ready="1"]', timeout=25000)
 
-            page.evaluate("() => window.__cinemaSetStrain('agouti')")
-            recorded["clip_02_macro_head_ear"] = str(
-                record_webgl_cinema_clip(
-                    page,
-                    out_mp4=out_root / "clip_02_macro_head_ear.mp4",
-                    width=1920,
-                    height=1080,
-                    fps=fps,
-                    frame_specs=build_macro_sweep_specs(
-                        poised_idx,
-                        "snout",
-                        "ear",
-                        num_frames=180,
-                        fps=fps,
-                        start_time_sec=5.0,
-                    ),
-                    qa_dir=qa_dir,
-                    qa_frame_indices=(30, 145),
-                )
-            )
-            recorded["clip_03_macro_paws_tail"] = str(
-                record_webgl_cinema_clip(
-                    page,
-                    out_mp4=out_root / "clip_03_macro_paws_tail.mp4",
-                    width=1920,
-                    height=1080,
-                    fps=fps,
-                    frame_specs=build_macro_sweep_specs(
-                        poised_idx,
-                        "paws",
-                        "tail",
-                        num_frames=180,
-                        fps=fps,
-                        start_time_sec=8.0,
-                        hold_a_frac=0.44,
-                    ),
-                    qa_dir=qa_dir,
-                    qa_frame_indices=(30, 145),
-                )
-            )
-            recorded["clip_04_ventral_sexing"] = str(
-                record_webgl_cinema_clip(
-                    page,
-                    out_mp4=out_root / "clip_04_ventral_sexing.mp4",
-                    width=1920,
-                    height=1080,
-                    fps=fps,
-                    frame_specs=build_ventral_sexing_specs(
-                        poised_idx, num_frames=165, fps=fps
-                    ),
-                    pre_frame_hooks={
-                        0: lambda: page.evaluate(
-                            "() => { window.__cinemaSetVentral(true, 0x161d29); window.__cinemaSetSex('female'); }"
+                if "novel_object" in payload_urls:
+                    nor_frames = payload_data["novel_object"]["frames"]
+                    poised_idx = next(
+                        (
+                            i
+                            for i, f in enumerate(nor_frames)
+                            if f.get("behavior") in {"sniff", "approach"} and i > 35
                         ),
-                        84: lambda: page.evaluate(
-                            "() => window.__cinemaSetSex('male')"
-                        ),
-                    },
-                    qa_dir=qa_dir,
-                    qa_frame_indices=(35, 125),
-                )
-            )
+                        min(80, max(0, len(nor_frames) - 1)),
+                    )
 
-            # Behavioral assay live clips (Clips 05–10)
-            page.evaluate(
-                "([url, opts]) => window.__cinemaLoad(url, opts)",
-                [payload_urls["novel_object"], {"strain": "agouti", "sex": "female"}],
-            )
-            page.evaluate("(f) => window.__cinemaWarmupTo(f)", 10)
-            recorded["clip_05_mujoco_novel_object"] = str(
-                record_webgl_cinema_clip(
-                    page,
-                    out_mp4=out_root / "clip_05_mujoco_novel_object.mp4",
-                    width=1280,
-                    height=720,
-                    fps=fps,
-                    frame_specs=build_follow_orbit_specs(
-                        10, num_frames=min(180, len(nor_frames) - 10)
-                    ),
-                    pre_frame_hooks={
-                        0: lambda: page.evaluate(
-                            "() => window.__cinemaSetStrain('agouti')"
-                        ),
-                        105: lambda: page.evaluate(
-                            "() => window.__cinemaSetStrain('c57bl6')"
-                        ),
-                    },
-                    qa_dir=qa_dir,
-                    qa_frame_indices=(45, 140),
-                )
-            )
+                    # Pure studio portraits (Clips 01–04) on clean studio floor
+                    page.evaluate(
+                        "([url, opts]) => window.__cinemaLoad(url, opts)",
+                        [
+                            payload_urls["novel_object"],
+                            {
+                                "strain": "agouti",
+                                "sex": "female",
+                                "task": "open_field",
+                                "arena": {"task": "open_field", "half": 0.35},
+                            },
+                        ],
+                    )
+                    page.evaluate("(f) => window.__cinemaWarmupTo(f)", poised_idx)
+                    page.evaluate("() => window.__cinemaSetPropsVisible(false)")
 
-            page.evaluate(
-                "([url, opts]) => window.__cinemaLoad(url, opts)",
-                [payload_urls["foraging"], {"strain": "agouti", "sex": "female"}],
-            )
-            recorded["clip_06_mujoco_foraging"] = str(
-                record_webgl_cinema_clip(
-                    page,
-                    out_mp4=out_root / "clip_06_mujoco_foraging.mp4",
-                    width=1280,
-                    height=720,
-                    fps=fps,
-                    frame_specs=build_arena_orbit_specs(
-                        0, num_frames=min(180, len(payload_data["foraging"]["frames"]))
-                    ),
-                    qa_dir=qa_dir,
-                    qa_frame_indices=(50, 140),
-                )
-            )
+                    recorded["clip_01_hero_orbit"] = str(
+                        record_webgl_cinema_clip(
+                            page,
+                            out_mp4=out_root / "clip_01_hero_orbit.mp4",
+                            width=1920,
+                            height=1080,
+                            fps=fps,
+                            frame_specs=build_hero_orbit_specs(
+                                poised_idx, num_frames=240, fps=fps
+                            ),
+                            pre_frame_hooks={
+                                0: lambda: page.evaluate(
+                                    "() => window.__cinemaSetStrain('agouti')"
+                                ),
+                                108: lambda: page.evaluate(
+                                    "() => window.__cinemaSetStrain('c57bl6')"
+                                ),
+                                174: lambda: page.evaluate(
+                                    "() => window.__cinemaSetStrain('balbc')"
+                                ),
+                            },
+                            qa_dir=qa_dir,
+                            qa_frame_indices=(10, 125, 195),
+                        )
+                    )
 
-            page.evaluate(
-                "([url, opts]) => window.__cinemaLoad(url, opts)",
-                [
-                    payload_urls["elevated_plus_maze"],
-                    {"strain": "agouti", "sex": "female"},
-                ],
-            )
-            page.evaluate("(f) => window.__cinemaWarmupTo(f)", 15)
-            recorded["clip_07_mujoco_epm"] = str(
-                record_webgl_cinema_clip(
-                    page,
-                    out_mp4=out_root / "clip_07_mujoco_epm.mp4",
-                    width=1280,
-                    height=720,
-                    fps=fps,
-                    frame_specs=build_arena_orbit_specs(
-                        15,
-                        num_frames=min(
-                            180, len(payload_data["elevated_plus_maze"]["frames"]) - 15
-                        ),
-                        cy=0.18,
-                        cz=-0.20,
-                        start_az=-2.42,
-                        sweep_az=0.72,
-                        dist=4.25,
-                        height=2.95,
-                    ),
-                    qa_dir=qa_dir,
-                    qa_frame_indices=(90,),
-                )
-            )
+                    page.evaluate("() => window.__cinemaSetStrain('agouti')")
+                    recorded["clip_02_macro_head_ear"] = str(
+                        record_webgl_cinema_clip(
+                            page,
+                            out_mp4=out_root / "clip_02_macro_head_ear.mp4",
+                            width=1920,
+                            height=1080,
+                            fps=fps,
+                            frame_specs=build_macro_sweep_specs(
+                                poised_idx,
+                                "snout",
+                                "ear",
+                                num_frames=180,
+                                fps=fps,
+                                start_time_sec=5.0,
+                            ),
+                            qa_dir=qa_dir,
+                            qa_frame_indices=(30, 145),
+                        )
+                    )
+                    recorded["clip_03_macro_paws_tail"] = str(
+                        record_webgl_cinema_clip(
+                            page,
+                            out_mp4=out_root / "clip_03_macro_paws_tail.mp4",
+                            width=1920,
+                            height=1080,
+                            fps=fps,
+                            frame_specs=build_macro_sweep_specs(
+                                poised_idx,
+                                "paws",
+                                "tail",
+                                num_frames=180,
+                                fps=fps,
+                                start_time_sec=8.0,
+                                hold_a_frac=0.44,
+                            ),
+                            qa_dir=qa_dir,
+                            qa_frame_indices=(30, 145),
+                        )
+                    )
+                    recorded["clip_04_ventral_sexing"] = str(
+                        record_webgl_cinema_clip(
+                            page,
+                            out_mp4=out_root / "clip_04_ventral_sexing.mp4",
+                            width=1920,
+                            height=1080,
+                            fps=fps,
+                            frame_specs=build_ventral_sexing_specs(
+                                poised_idx, num_frames=165, fps=fps
+                            ),
+                            pre_frame_hooks={
+                                0: lambda: page.evaluate(
+                                    "() => { window.__cinemaSetVentral(true, 0x161d29); window.__cinemaSetSex('female'); }"
+                                ),
+                                84: lambda: page.evaluate(
+                                    "() => window.__cinemaSetSex('male')"
+                                ),
+                            },
+                            qa_dir=qa_dir,
+                            qa_frame_indices=(35, 125),
+                        )
+                    )
 
-            page.evaluate(
-                "([url, opts]) => window.__cinemaLoad(url, opts)",
-                [payload_urls["t_maze"], {"strain": "c57bl6", "sex": "female"}],
-            )
-            page.evaluate("(f) => window.__cinemaWarmupTo(f)", 15)
-            recorded["clip_08_mujoco_tmaze"] = str(
-                record_webgl_cinema_clip(
-                    page,
-                    out_mp4=out_root / "clip_08_mujoco_tmaze.mp4",
-                    width=1280,
-                    height=720,
-                    fps=fps,
-                    frame_specs=build_arena_orbit_specs(
-                        15,
-                        num_frames=min(180, len(payload_data["t_maze"]["frames"]) - 15),
-                        cx=-0.10,
-                        cy=0.18,
-                        cz=0.55,
-                        start_az=-0.78,
-                        sweep_az=0.68,
-                        dist=4.05,
-                        height=2.95,
-                    ),
-                    qa_dir=qa_dir,
-                    qa_frame_indices=(90,),
-                )
-            )
+                    # Behavioral assay live clips (Clips 05–10)
+                    page.evaluate(
+                        "([url, opts]) => window.__cinemaLoad(url, opts)",
+                        [
+                            payload_urls["novel_object"],
+                            {"strain": "agouti", "sex": "female"},
+                        ],
+                    )
+                    nor_start = min(10, max(0, len(nor_frames) - 1))
+                    page.evaluate("(f) => window.__cinemaWarmupTo(f)", nor_start)
+                    recorded["clip_05_mujoco_novel_object"] = str(
+                        record_webgl_cinema_clip(
+                            page,
+                            out_mp4=out_root / "clip_05_mujoco_novel_object.mp4",
+                            width=1280,
+                            height=720,
+                            fps=fps,
+                            frame_specs=build_follow_orbit_specs(
+                                nor_start,
+                                num_frames=max(
+                                    1, min(180, len(nor_frames) - nor_start)
+                                ),
+                            ),
+                            pre_frame_hooks={
+                                0: lambda: page.evaluate(
+                                    "() => window.__cinemaSetStrain('agouti')"
+                                ),
+                                105: lambda: page.evaluate(
+                                    "() => window.__cinemaSetStrain('c57bl6')"
+                                ),
+                            },
+                            qa_dir=qa_dir,
+                            qa_frame_indices=(45, 140),
+                        )
+                    )
 
-            page.evaluate(
-                "([url, opts]) => window.__cinemaLoad(url, opts)",
-                [
-                    payload_urls["social_dyad"],
-                    {
-                        "strain": "agouti",
-                        "partnerStrain": "balbc",
-                        "sex": "female",
-                        "isDyad": True,
-                    },
-                ],
-            )
-            page.evaluate("(f) => window.__cinemaWarmupTo(f)", 10)
-            recorded["clip_09_mujoco_social_dyad"] = str(
-                record_webgl_cinema_clip(
-                    page,
-                    out_mp4=out_root / "clip_09_mujoco_social_dyad.mp4",
-                    width=1920,
-                    height=1080,
-                    fps=fps,
-                    frame_specs=build_dyad_follow_specs(
-                        10,
-                        num_frames=min(
-                            195, len(payload_data["social_dyad"]["frames"]) - 10
-                        ),
-                    ),
-                    qa_dir=qa_dir,
-                    qa_frame_indices=(50, 140),
-                )
-            )
+                if "foraging" in payload_urls:
+                    for_frames = payload_data["foraging"]["frames"]
+                    page.evaluate(
+                        "([url, opts]) => window.__cinemaLoad(url, opts)",
+                        [
+                            payload_urls["foraging"],
+                            {"strain": "agouti", "sex": "female"},
+                        ],
+                    )
+                    recorded["clip_06_mujoco_foraging"] = str(
+                        record_webgl_cinema_clip(
+                            page,
+                            out_mp4=out_root / "clip_06_mujoco_foraging.mp4",
+                            width=1280,
+                            height=720,
+                            fps=fps,
+                            frame_specs=build_arena_orbit_specs(
+                                0, num_frames=max(1, min(180, len(for_frames)))
+                            ),
+                            qa_dir=qa_dir,
+                            qa_frame_indices=(50, 140),
+                        )
+                    )
 
-            page.evaluate(
-                "([url, opts]) => window.__cinemaLoad(url, opts)",
-                [payload_urls["open_field"], {"strain": "balbc", "sex": "female"}],
-            )
-            page.evaluate("(f) => window.__cinemaWarmupTo(f)", 10)
-            recorded["clip_10_mujoco_open_field"] = str(
-                record_webgl_cinema_clip(
-                    page,
-                    out_mp4=out_root / "clip_10_mujoco_open_field.mp4",
-                    width=1280,
-                    height=720,
-                    fps=fps,
-                    frame_specs=build_arena_orbit_specs(
-                        10,
-                        num_frames=min(
-                            150, len(payload_data["open_field"]["frames"]) - 10
-                        ),
-                        cy=0.14,
-                        start_az=0.55,
-                        sweep_az=0.72,
-                        dist=3.55,
-                        height=2.75,
-                    ),
-                    qa_dir=qa_dir,
-                    qa_frame_indices=(75,),
-                )
-            )
+                if "elevated_plus_maze" in payload_urls:
+                    epm_frames = payload_data["elevated_plus_maze"]["frames"]
+                    epm_start = min(15, max(0, len(epm_frames) - 1))
+                    page.evaluate(
+                        "([url, opts]) => window.__cinemaLoad(url, opts)",
+                        [
+                            payload_urls["elevated_plus_maze"],
+                            {"strain": "agouti", "sex": "female"},
+                        ],
+                    )
+                    page.evaluate("(f) => window.__cinemaWarmupTo(f)", epm_start)
+                    recorded["clip_07_mujoco_epm"] = str(
+                        record_webgl_cinema_clip(
+                            page,
+                            out_mp4=out_root / "clip_07_mujoco_epm.mp4",
+                            width=1280,
+                            height=720,
+                            fps=fps,
+                            frame_specs=build_arena_orbit_specs(
+                                epm_start,
+                                num_frames=max(
+                                    1, min(180, len(epm_frames) - epm_start)
+                                ),
+                                cy=0.18,
+                                cz=0.15,
+                                start_az=-0.82,
+                                sweep_az=0.68,
+                                dist=4.25,
+                                height=2.95,
+                            ),
+                            qa_dir=qa_dir,
+                            qa_frame_indices=(90,),
+                        )
+                    )
 
-            browser.close()
+                if "t_maze" in payload_urls:
+                    tm_frames = payload_data["t_maze"]["frames"]
+                    tm_start = min(15, max(0, len(tm_frames) - 1))
+                    page.evaluate(
+                        "([url, opts]) => window.__cinemaLoad(url, opts)",
+                        [
+                            payload_urls["t_maze"],
+                            {"strain": "c57bl6", "sex": "female"},
+                        ],
+                    )
+                    page.evaluate("(f) => window.__cinemaWarmupTo(f)", tm_start)
+                    recorded["clip_08_mujoco_tmaze"] = str(
+                        record_webgl_cinema_clip(
+                            page,
+                            out_mp4=out_root / "clip_08_mujoco_tmaze.mp4",
+                            width=1280,
+                            height=720,
+                            fps=fps,
+                            frame_specs=build_arena_orbit_specs(
+                                tm_start,
+                                num_frames=max(1, min(180, len(tm_frames) - tm_start)),
+                                cx=-0.10,
+                                cy=0.18,
+                                cz=0.55,
+                                start_az=-0.78,
+                                sweep_az=0.68,
+                                dist=4.05,
+                                height=2.95,
+                            ),
+                            qa_dir=qa_dir,
+                            qa_frame_indices=(90,),
+                        )
+                    )
+
+                if "social_dyad" in payload_urls:
+                    sd_frames = payload_data["social_dyad"]["frames"]
+                    sd_start = min(10, max(0, len(sd_frames) - 1))
+                    page.evaluate(
+                        "([url, opts]) => window.__cinemaLoad(url, opts)",
+                        [
+                            payload_urls["social_dyad"],
+                            {
+                                "strain": "agouti",
+                                "partnerStrain": "balbc",
+                                "sex": "female",
+                                "isDyad": True,
+                            },
+                        ],
+                    )
+                    page.evaluate("(f) => window.__cinemaWarmupTo(f)", sd_start)
+                    recorded["clip_09_mujoco_social_dyad"] = str(
+                        record_webgl_cinema_clip(
+                            page,
+                            out_mp4=out_root / "clip_09_mujoco_social_dyad.mp4",
+                            width=1920,
+                            height=1080,
+                            fps=fps,
+                            frame_specs=build_dyad_follow_specs(
+                                sd_start,
+                                num_frames=max(1, min(195, len(sd_frames) - sd_start)),
+                            ),
+                            qa_dir=qa_dir,
+                            qa_frame_indices=(50, 140),
+                        )
+                    )
+
+                if "open_field" in payload_urls:
+                    of_frames = payload_data["open_field"]["frames"]
+                    of_start = min(10, max(0, len(of_frames) - 1))
+                    page.evaluate(
+                        "([url, opts]) => window.__cinemaLoad(url, opts)",
+                        [
+                            payload_urls["open_field"],
+                            {"strain": "balbc", "sex": "female"},
+                        ],
+                    )
+                    page.evaluate("(f) => window.__cinemaWarmupTo(f)", of_start)
+                    recorded["clip_10_mujoco_open_field"] = str(
+                        record_webgl_cinema_clip(
+                            page,
+                            out_mp4=out_root / "clip_10_mujoco_open_field.mp4",
+                            width=1280,
+                            height=720,
+                            fps=fps,
+                            frame_specs=build_arena_orbit_specs(
+                                of_start,
+                                num_frames=max(1, min(150, len(of_frames) - of_start)),
+                                cy=0.14,
+                                start_az=-1.05,
+                                sweep_az=0.68,
+                                dist=3.55,
+                                height=2.75,
+                            ),
+                            qa_dir=qa_dir,
+                            qa_frame_indices=(75,),
+                        )
+                    )
+            finally:
+                browser.close()
 
         telemetry_path = out_root / "telemetry.json"
         atomic_write_json(telemetry_path, telemetry)
@@ -1046,6 +1138,8 @@ def capture_mouse_cinema_clips(
             "clips": recorded,
         }
     finally:
+        for url in payload_urls.values():
+            _unregister_threejs_http_model(url)
         shutil.rmtree(work_dir, ignore_errors=True)
 
 

@@ -486,6 +486,7 @@ class LiveMouseActor {
     if (this.tailBristles) {
       this.tailBristles.geometry?.dispose?.();
       this.tailBristles.material?.dispose?.();
+      this.tailBristles.dispose?.();
       this.tailGroup.remove(this.tailBristles);
     }
     if (this.contactShadow) {
@@ -877,12 +878,15 @@ class LiveMouseActor {
     const blend = dt > 0 ? (1 - Math.exp(-9.0 * dt)) : 1.0;
     this.rearSmooth += ((isRear ? 1.0 : 0.0) - this.rearSmooth) * blend;
     this.groomSmooth += ((isGroom ? 1.0 : 0.0) - this.groomSmooth) * blend;
-    if (isGroom) this.groomElapsed += Math.max(dt, 0.02);
-    else this.groomElapsed = 0;
+    if (isGroom) {
+      if (!isSeek) this.groomElapsed += dt;
+    } else {
+      this.groomElapsed = 0;
+    }
 
-    // Gait phase advances monotonically with real MuJoCo horizontal speed
+    // Gait phase advances monotonically with real MuJoCo horizontal speed (frozen during seek)
     const strideHz = speed > 0.015 ? clamp(1.9 + speed * 14.0, 1.8, 5.8) : 0.0;
-    this.gaitPhase += Math.max(dt, 0.02) * strideHz * Math.PI * 2.0;
+    if (!isSeek) this.gaitPhase += dt * strideHz * Math.PI * 2.0;
     const gaitAmp = clamp(speed / 0.16, 0.0, 1.0) * (1.0 - Math.max(this.rearSmooth, this.groomSmooth));
 
     // Breathing + locomotion vertical bounce + rearing/grooming torso pitch
@@ -1107,8 +1111,9 @@ class LiveMouseActor {
     for (let ti = 1; ti <= 8; ti++) {
       const key = `tail_${ti}`;
       const bp = bPoses[key];
-      if (bp && Array.isArray(bp.position)) {
-        const [tx, ty, tz] = mjToThree(bp.position, s);
+      const rawTailPos = bp && (Array.isArray(bp.pos) ? bp.pos : bp.position);
+      if (Array.isArray(rawTailPos)) {
+        const [tx, ty, tz] = mjToThree(rawTailPos, s);
         const pt = new THREE.Vector3(tx, Math.max(deckY + 0.024, ty), tz);
         const relProj = (pt.x - worldTailBase.x) * backDir.x + (pt.z - worldTailBase.z) * backDir.z;
         if (relProj > lastRearProj + 0.025) {
@@ -1212,6 +1217,7 @@ class LiveMouseActor {
     if (this.tailBristles) {
       this.tailBristles.geometry?.dispose?.();
       this.tailBristles.material?.dispose?.();
+      this.tailBristles.dispose();
     }
     if (this.contactShadow) {
       this.contactShadow.geometry?.dispose?.();
@@ -1645,8 +1651,14 @@ export class MouseMujocoDigitalTwinScene {
       }
       if (idx > 0 && strainKey) {
         const prev = existing.strainKey;
-        existing.setStrain(strainKey);
-        if (existing.strainKey !== prev) this.syncSplats();
+        const normalized = normalizeStrainKey(strainKey);
+        if (normalized !== prev) {
+          if (this.splatManager) {
+            this.splatManager.unregisterTree(existing.sceneGroup);
+          }
+          existing.setStrain(normalized);
+          this.syncSplats();
+        }
       }
       return existing;
     }
@@ -1681,7 +1693,9 @@ export class MouseMujocoDigitalTwinScene {
   }
 
   setVentralGlassMode(enabled) {
-    this.ventralMode = Boolean(enabled);
+    const next = Boolean(enabled);
+    if (next === this.ventralMode) return;
+    this.ventralMode = next;
     this.arena.setVentralGlassMode(this.ventralMode);
     this.ventralLight.visible = this.ventralMode;
     for (const actor of this.actors.values()) {
@@ -1811,21 +1825,22 @@ export class MouseMujocoDigitalTwinScene {
       camera.position.set(0, deckY + h, 0.02);
     } else if (this.cameraPreset === 'arena') {
       if (this.task === 'elevated_plus_maze') {
-        // High 3/4 view over open arm & central pedestal with clear sightlines across all 4 arms
-        controls.target.set(0, deckY + 0.15, -0.25);
-        camera.position.set(-2.75, deckY + 3.35, -3.15);
+        // High 3/4 view from the clear (+Z) side over open arm & central pedestal
+        controls.target.set(0, deckY + 0.15, 0.15);
+        camera.position.set(-2.75, deckY + 3.35, 3.15);
       } else if (this.task === 't_maze') {
         // View from the clear-acrylic (-X, +Z) side so stem, VTE junction & baited arm are unobstructed
         controls.target.set(-0.15, 0.22, 0.65);
         camera.position.set(-2.85, 3.25, 3.35);
       } else {
+        // View from the clear-acrylic (-X, +Z) corner so opaque North (-Z) & East (+X) walls stay behind
         controls.target.set(0, deckY + 0.25, 0);
-        camera.position.set(3.2, deckY + 2.8, 3.6);
+        camera.position.set(-3.2, deckY + 2.8, 3.6);
       }
     } else {
-      // 'follow' — intimate 3/4 tracking shot of the acting mouse digital twin
+      // 'follow' — intimate 3/4 tracking shot from the clear-acrylic (-X, +Z) quadrant
       controls.target.set(pos.x, pos.y + 0.22, pos.z);
-      camera.position.set(pos.x + 1.35, pos.y + 0.92, pos.z + 1.45);
+      camera.position.set(pos.x - 1.35, pos.y + 1.02, pos.z + 1.45);
     }
     camera.near = 0.01;
     camera.far = 180;

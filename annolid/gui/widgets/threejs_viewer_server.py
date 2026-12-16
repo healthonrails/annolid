@@ -527,4 +527,23 @@ def _register_threejs_http_model(
     return f"{base}/model/{token}/{path.name}"
 
 
-__all__ = ["_ensure_threejs_http_server", "_register_threejs_http_model"]
+def _unregister_threejs_http_model(url_or_token: str) -> None:
+    """Remove a previously registered temporary model token from the local HTTP server."""
+    raw = str(url_or_token or "").strip()
+    if not raw:
+        return
+    token = raw
+    if "/model/" in raw:
+        tail = raw.split("/model/", 1)[1]
+        token = tail.split("/", 1)[0]
+    with _THREEJS_HTTP_LOCK:
+        _THREEJS_HTTP_TOKENS.pop(token, None)
+        _THREEJS_HTTP_TOKEN_ASSET_ROOTS.pop(token, None)
+        _THREEJS_HTTP_TOKEN_CREATED_AT.pop(token, None)
+
+
+__all__ = [
+    "_ensure_threejs_http_server",
+    "_register_threejs_http_model",
+    "_unregister_threejs_http_model",
+]
