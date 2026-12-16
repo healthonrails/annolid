@@ -27,7 +27,7 @@ Every metric, screenshot, and animated overlay below is measured directly on the
 *Real CalMS21 `mouse083` close-contact social bout (`frames 2655–2775`): raw FastPose detections flicker between `mouse_1` and `mouse_2` (left), while Cutie tracked COCO RLE masks plus `filter-pose` lock semantic `resident` (cyan) and `intruder` (coral) trajectories continuously across the entire `162.7 s` recording (right).*
 
 !!! tip "New to Cutie Pose ID Audit or want a 2-second offline sandbox first?"
-    Start with the [Step-by-Step Offline Tutorial (60-frame synthetic demo)](cutie_pose_id_audit_tutorial.md) or read the [Cutie Mask-Guided Pose ID Audit Reference](../cutie_pose_id_audit.md). For the underlying FastPose architecture and benchmarks, see the [FastPose Studio Tutorial](fastpose_studio_tutorial.md) and [`paper/annolid_fastpose/annolid_fastpose.md`](https://github.com/healthonrails/annolid/blob/main/paper/annolid_fastpose/annolid_fastpose.md).
+    Start with the [Step-by-Step Offline Tutorial (60-frame synthetic demo)](cutie_pose_id_audit_tutorial.md) or read the [Cutie Mask-Guided Pose ID Audit Reference](../cutie_pose_id_audit.md). For the underlying FastPose v3+v4 architecture and benchmarks, see the [FastPose Studio Tutorial](fastpose_studio_tutorial.md) and [`paper/annolid_fastpose/annolid_fastpose.pdf`](https://github.com/healthonrails/annolid/blob/main/paper/annolid_fastpose/annolid_fastpose.pdf).
 
 ---
 

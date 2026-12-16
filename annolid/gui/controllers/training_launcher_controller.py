@@ -401,6 +401,7 @@ class TrainingLauncherController:
         export_onnx: bool = True,
         seed: int = 42,
         pose_schema: Optional[str] = None,
+        preset: Optional[str] = None,
     ) -> bool:
         """Validate pose dataset and launch monitored Annolid FastPose CLI training."""
         from annolid.gui.training_launch import (
@@ -430,6 +431,7 @@ class TrainingLauncherController:
         cmd = build_fastpose_train_command(
             data_path=data_path,
             output_dir=run_dir,
+            preset=preset,
             backbone=backbone,
             variant=variant,
             mode=mode,

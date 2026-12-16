@@ -1215,6 +1215,8 @@ def _cmd_quantize_pose(args: argparse.Namespace) -> int:
     calib_pct = float(getattr(args, "calibration_percentile", 99.9) or 99.9)
     excl_sens = bool(getattr(args, "exclude_sensitive_ops", False))
     excl_heads = bool(getattr(args, "exclude_heads_only", False))
+    quantize_heads = bool(getattr(args, "quantize_heads", False))
+    preprocess_graph = not bool(getattr(args, "no_preprocess_graph", False))
     act_bits = int(getattr(args, "activation_bits", 8) or 8)
     per_channel = not bool(getattr(args, "per_tensor", False))
 
@@ -1267,7 +1269,7 @@ def _cmd_quantize_pose(args: argparse.Namespace) -> int:
                 device=str(getattr(args, "device", "auto") or "auto"),
                 seed=int(getattr(args, "seed", 42) or 42),
                 apply_cle=not bool(getattr(args, "no_cle", False)),
-                exclude_heads_only_onnx=excl_heads,
+                exclude_heads_only_onnx=(True if excl_heads else (not quantize_heads)),
                 calibration_method=calib_method,
                 calibration_percentile=calib_pct,
                 max_calibration_samples=max_calib,
@@ -1361,6 +1363,7 @@ def _cmd_quantize_pose(args: argparse.Namespace) -> int:
         activation_bits=act_bits,
         calibration_method=calib_method,
         calibration_percentile=calib_pct,
+        preprocess_graph=preprocess_graph,
     )
     summary = {
         "mode": "cle_ptq" if cle_stats is not None else "ptq",

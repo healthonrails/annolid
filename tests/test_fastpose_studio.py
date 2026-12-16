@@ -561,7 +561,7 @@ def test_fastpose_studio_dialog_milestone_controls_and_wiring(
         assert cle_ptq_kw["calibration_method"] == "percentile"
 
         _, cle_qat_kw = calls[1]
-        assert cle_qat_kw["qat_epochs"] == 10
+        assert cle_qat_kw["qat_epochs"] == 12
         assert cle_qat_kw["qat_data_source"] == str(ds_dir)
         assert cle_qat_kw["exclude_heads_only"] is True
         assert cle_qat_kw["activation_bits"] == 8
@@ -706,3 +706,710 @@ def test_fastpose_studio_milestones_service_end_to_end(
         assert Path(qat_exp.onnx_path).is_file()
         assert qat_exp.int8_onnx_path and Path(qat_exp.int8_onnx_path).is_file()
         assert qat_exp.int8_size_mb and qat_exp.int8_size_mb > 0
+
+
+def test_fastpose_studio_v4_presets_regime_advisor_and_gui_wiring(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify v4 presets, wide-field <7% Nyquist advisor, transfer/KD GUI wiring, and QAT head protection."""
+    import numpy as np
+    from qtpy import QtWidgets
+
+    import annolid.gui.widgets.fastpose_studio_dialog as dlg_mod
+    from annolid.gui.training_launch import (
+        FASTPOSE_BACKBONE_CHOICES,
+        FASTPOSE_PRESET_SPECS,
+        build_fastpose_train_command,
+    )
+    from annolid.gui.widgets.fastpose_studio_dialog import FastPoseStudioDialog
+    from annolid.services.fastpose_studio import (
+        FASTPOSE_PRESETS,
+        inspect_fastpose_source,
+    )
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    # 1. Verify paper Regime Guide presets & HRNet backbones are registered across Studio and Train Dialog
+    for key in (
+        "single_cpu_fast",
+        "single_v4_accuracy",
+        "multi_v4_hrnet",
+        "multi_peak_accuracy",
+        "insect_compact",
+        "offline_scratch",
+    ):
+        assert key in FASTPOSE_PRESETS
+        assert key in FASTPOSE_PRESET_SPECS
+    bb_keys = [val for _lbl, val in FASTPOSE_BACKBONE_CHOICES]
+    assert "hrnet_w18_small_v2" in bb_keys
+    assert "hrnet_w32" in bb_keys
+
+    # 2. Wide-field tiny-animal dataset (<7% frame span) triggers Nyquist aliasing Regime Guide warning
+    wf_dir = tmp_path / "widefield_tiny"
+    wf_dir.mkdir()
+    img = np.full((512, 512, 3), 220, dtype=np.uint8)
+    for idx in range(4):
+        img_name = f"f{idx:03d}.png"
+        cv2.imwrite(str(wf_dir / img_name), img)
+        cx, cy = 250.0 + idx * 4.0, 250.0
+        (wf_dir / f"f{idx:03d}.json").write_text(
+            json.dumps(
+                {
+                    "version": "5.0.1",
+                    "flags": {},
+                    "shapes": [
+                        {
+                            "label": "nose",
+                            "points": [[cx - 10.0, cy]],
+                            "group_id": None,
+                            "shape_type": "point",
+                            "flags": {},
+                        },
+                        {
+                            "label": "tail_base",
+                            "points": [[cx + 10.0, cy]],
+                            "group_id": None,
+                            "shape_type": "point",
+                            "flags": {},
+                        },
+                    ],
+                    "imagePath": img_name,
+                    "imageData": None,
+                    "imageHeight": 512,
+                    "imageWidth": 512,
+                }
+            ),
+            encoding="utf-8",
+        )
+    wf_summary = inspect_fastpose_source(wf_dir)
+    assert wf_summary.median_animal_span_frac is not None
+    assert wf_summary.median_animal_span_frac < 0.07
+    assert "Nyquist" in wf_summary.regime_recommendation
+    assert max(wf_summary.recommended_input_hw) >= 320
+
+    # 3. Headless GUI v4 controls, presets, transfer/KD panel, infer controls, and default QAT leaf protection
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    assert app is not None
+    fake_pt = tmp_path / "teacher.pt"
+    fake_pt.write_bytes(b"pt")
+    fake_vid = tmp_path / "clip.mp4"
+    fake_vid.write_bytes(b"mp4")
+
+    dlg = FastPoseStudioDialog(owner_window=None, initial_tab="train")
+    try:
+        st = dlg.studio
+        captured: dict[str, object] = {}
+
+        monkeypatch.setattr(
+            dlg_mod,
+            "run_fastpose_studio_training",
+            lambda req, **_kw: captured.setdefault("trains", []).append(req)
+            or SimpleNamespace(),
+        )
+        monkeypatch.setattr(
+            dlg_mod,
+            "run_fastpose_studio_inference",
+            lambda req, **_kw: captured.__setitem__("infer", req) or SimpleNamespace(),
+        )
+        monkeypatch.setattr(
+            dlg_mod,
+            "export_and_quantize_fastpose_model",
+            lambda ckpt, **kw: captured.__setitem__("export", (ckpt, kw))
+            or SimpleNamespace(),
+        )
+        monkeypatch.setattr(
+            st,
+            "_start_job",
+            lambda _name, fn, cancellable=False: fn(lambda *_a: None, None),
+        )
+
+        # Multi-animal HRNet-W18s v4 preset + collapsible transfer/KD wiring
+        st.train_src_edit.setText(str(wf_dir))
+        idx_h18 = st.train_preset_combo.findData("multi_v4_hrnet")
+        assert idx_h18 > 0
+        st.train_preset_combo.setCurrentIndex(idx_h18)
+        assert st.train_backbone_combo.currentData() == "hrnet_w18_small_v2"
+        assert st.train_v3_scale_oks_cb.isChecked() is True
+        assert st.train_v4_repvgg_cb.isChecked() is True
+        assert st.train_polinv_cb.isChecked() is True
+        assert st.train_sppf_cb.isChecked() is False
+
+        st.train_transfer_box.setChecked(True)
+        st.train_init_weights_edit.setText(str(fake_pt))
+        st.train_memory_replay_cb.setChecked(True)
+        st.train_teacher_weights_edit.setText(str(fake_pt))
+        st.train_distill_weight_spin.setValue(0.5)
+        st.train_distill_cwd_spin.setValue(0.25)
+        st._run_training()
+
+        # Single-animal ResNet-18 Compact v4 preset
+        idx_s18 = st.train_preset_combo.findData("single_v4_accuracy")
+        assert idx_s18 > 0
+        st.train_preset_combo.setCurrentIndex(idx_s18)
+        assert st.train_backbone_combo.currentData() == "resnet18"
+        assert st.train_compact_relu_cb.isChecked() is True
+        st.train_transfer_box.setChecked(False)
+        st._run_training()
+
+        trains = captured["trains"]
+        assert len(trains) == 2
+        req_multi, req_single = trains[0], trains[1]
+        assert req_multi.backbone == "hrnet_w18_small_v2"
+        assert req_multi.fuse_hrnet_s32 is True
+        assert req_multi.kp_stride == 4
+        assert req_multi.predict_scale is True
+        assert req_multi.oks_weight == pytest.approx(1.0)
+        assert req_multi.polarity_invert_prob == pytest.approx(0.15)
+        assert req_multi.bg_washout_prob == pytest.approx(0.08)
+        assert req_multi.use_repvgg_heads is True
+        assert req_multi.init_weights == str(fake_pt)
+        assert req_multi.memory_replay is True
+        assert req_multi.teacher_weights == str(fake_pt)
+        assert req_multi.distill_cwd_weight == pytest.approx(0.25)
+
+        assert req_single.backbone == "resnet18"
+        assert req_single.head_act == "relu"
+        assert req_single.compact_heads is True
+        assert req_single.single_v4_loss is True
+        assert req_single.init_weights is None
+        assert req_single.teacher_weights is None
+
+        # Tab 2: v4 Pose Rescore alpha & ORT CPU thread cap
+        st.infer_weights_edit.setText(str(fake_pt))
+        st.infer_input_edit.setText(str(fake_vid))
+        st.infer_out_edit.setText(str(tmp_path / "preds"))
+        st.infer_rescore_alpha_spin.setValue(0.40)
+        st.infer_ort_threads_spin.setValue(4)
+        st._run_inference()
+        infer_req = captured["infer"]
+        assert infer_req.pose_rescore_alpha == pytest.approx(0.40)
+        assert infer_req.ort_num_threads == 4
+
+        # Tab 3: CLE+QAT enforces leaf-head protection by default even when exp_excl_cb is unchecked
+        st.exp_ckpt_edit.setText(str(fake_pt))
+        st.exp_calib_edit.setText(str(wf_dir))
+        st.exp_int8_cb.setChecked(True)
+        st.exp_quant_mode_combo.setCurrentIndex(
+            st.exp_quant_mode_combo.findData("cle_qat")
+        )
+        st.exp_excl_cb.setChecked(False)
+        st._run_export_quantize()
+        _ckpt, qat_kw = captured["export"]
+        assert qat_kw["qat_epochs"] == 12
+        assert qat_kw["exclude_heads_only"] is True
+
+        # Ensure all QGroupBox titles still escape '&'
+        for gb in dlg.findChildren(QtWidgets.QGroupBox):
+            assert " & " not in gb.title()
+    finally:
+        dlg.close()
+
+    # 4. build_fastpose_train_command forwards --preset cleanly when selected
+    cmd = build_fastpose_train_command(
+        data_path=wf_dir,
+        output_dir=tmp_path / "run_preset",
+        preset="multi_v4_hrnet",
+        backbone="hrnet_w18_small_v2",
+        pretrained=True,
+        cli_prefix=["annolid-run"],
+    )
+    assert "--preset=multi_v4_hrnet" in cmd
+    assert "--backbone=hrnet_w18_small_v2" in cmd
+
+
+def test_fastpose_cli_v4_presets_predict_and_quantize_defaults(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify CLI --preset, v3/v4 flags, predict v4 flags, Colab --preset, and quantize-pose QAT defaults."""
+    import argparse
+    import types
+
+    from annolid.colab.models import ColabTrainRequest
+    from annolid.colab.packaging import build_remote_train_command
+    from annolid.engine.cli_commands.behavior_ops import _cmd_quantize_pose
+    from annolid.engine.cli_commands.parsers_tracking_pose import (
+        register_tracking_pose_subparsers,
+    )
+    from annolid.engine.models.fast_pose import FastPosePlugin
+
+    ds_dir = tmp_path / "ds"
+    ds_dir.mkdir()
+    fake_pt = tmp_path / "best.pt"
+    fake_pt.write_bytes(b"pt")
+    fake_vid = tmp_path / "clip.mp4"
+    fake_vid.write_bytes(b"mp4")
+
+    plugin = FastPosePlugin()
+    train_parser = argparse.ArgumentParser()
+    plugin.add_train_args(train_parser)
+
+    # Parse --preset multi_v4_hrnet with explicit --epochs override + --teacher-weights
+    t_args = train_parser.parse_args(
+        [
+            "--data",
+            str(ds_dir),
+            "--output",
+            str(tmp_path / "out_h18s"),
+            "--preset",
+            "multi_v4_hrnet",
+            "--epochs",
+            "12",
+            "--teacher-weights",
+            str(fake_pt),
+            "--distill-cwd-weight",
+            "0.25",
+            "--no-val-best",
+        ]
+    )
+    captured_cfg: dict[str, object] = {}
+
+    class _FakeRes:
+        config = SimpleNamespace(variant="small", mode="multi")
+        train_seconds = 0.5
+        num_parameters = 4_280_000
+        best_epoch = 12
+        best_val_loss = 0.1
+        best_checkpoint = fake_pt
+        onnx_path = None
+
+    fake_trainer_mod = types.ModuleType("annolid.pose.trainer")
+
+    class _CaptureCfg:
+        def __init__(self, **kw):
+            self.__dict__.update(kw)
+
+    fake_trainer_mod.FastPoseTrainConfig = _CaptureCfg
+    fake_trainer_mod.train_fastpose = (
+        lambda _src, _out, **kw: captured_cfg.update(kw) or _FakeRes()
+    )
+    monkeypatch.setitem(sys.modules, "annolid.pose.trainer", fake_trainer_mod)
+
+    assert plugin.train(t_args) == 0
+    cfg = captured_cfg["config"]
+    assert cfg.backbone == "hrnet_w18_small_v2"
+    assert cfg.epochs == 12
+    assert cfg.pretrained is True
+    assert cfg.use_sppf is False
+    assert cfg.kp_stride == 4
+    assert cfg.fuse_hrnet_s32 is True
+    assert cfg.predict_scale is True
+    assert cfg.use_repvgg_heads is True
+    assert cfg.adaptive_ema is True
+    assert cfg.select_best_on_val is False
+    assert cfg.teacher_weights == str(fake_pt)
+    assert cfg.distill_cwd_weight == pytest.approx(0.25)
+    assert cfg.augment.polarity_invert_prob == pytest.approx(0.15)
+    assert cfg.augment.bg_washout_prob == pytest.approx(0.08)
+
+    # Verify predict parser + v4 forwarding
+    pred_parser = argparse.ArgumentParser()
+    plugin.add_predict_args(pred_parser)
+    p_args = pred_parser.parse_args(
+        [
+            "--weights",
+            str(fake_pt),
+            "--input",
+            str(fake_vid),
+            "--out",
+            str(tmp_path / "preds"),
+            "--ort-provider",
+            "cpu",
+            "--ort-threads",
+            "4",
+            "--pose-rescore-alpha",
+            "0.35",
+            "--temporal-smooth",
+            "--confidence-weighted",
+            "--viterbi-heading",
+            "--no-ndjson",
+        ]
+    )
+    pred_captured: dict[str, object] = {}
+
+    class _FakePredictor:
+        backend = "onnx"
+
+        def __init__(self, weights, **kw):
+            pred_captured["init"] = kw
+
+        def predict_video(self, inp, out, **kw):
+            pred_captured["video"] = kw
+            return {"backend": "onnx", "fps": 120.0}
+
+    fake_pred_mod = types.ModuleType("annolid.pose.predictor")
+    fake_pred_mod.FastPosePredictor = _FakePredictor
+    monkeypatch.setitem(sys.modules, "annolid.pose.predictor", fake_pred_mod)
+
+    assert plugin.predict(p_args) == 0
+    assert pred_captured["init"]["ort_provider"] == "cpu"
+    assert pred_captured["init"]["ort_num_threads"] == 4
+    assert pred_captured["init"]["pose_rescore_alpha"] == pytest.approx(0.35)
+    assert pred_captured["video"]["confidence_weighted"] is True
+    assert pred_captured["video"]["viterbi_heading"] is True
+    assert pred_captured["video"]["save_ndjson"] is False
+
+    # Verify quantize-pose defaults exclude_heads_only_onnx=True for QAT unless --quantize-heads is passed
+    root_parser = argparse.ArgumentParser()
+    sub = root_parser.add_subparsers(dest="cmd")
+    register_tracking_pose_subparsers(sub, lambda name: name)
+    q_args = root_parser.parse_args(
+        ["quantize-pose", str(fake_pt), "--data", str(ds_dir), "--qat-epochs", "12"]
+    )
+    qat_captured: dict[str, object] = {}
+
+    fake_ds_mod = types.ModuleType("annolid.pose.dataset")
+    fake_ds_mod.load_pose_samples = lambda *_a, **_kw: ([object(), object()], None)
+    fake_ds_mod.split_pose_samples = lambda s, **_kw: (s[:1], s[1:])
+    monkeypatch.setitem(sys.modules, "annolid.pose.dataset", fake_ds_mod)
+
+    fake_qat_mod = types.ModuleType("annolid.pose.qat")
+
+    class _FakeQatCfg:
+        def __init__(self, **kw):
+            self.__dict__.update(kw)
+
+    class _FakeQatRes:
+        max_hidden_act_before = 98.7
+        max_hidden_act_after = 27.0
+        int8_a8w8_onnx_path = tmp_path / "best_int8.onnx"
+
+        def to_dict(self):
+            return {"int8_a8w8_onnx_path": str(self.int8_a8w8_onnx_path)}
+
+    fake_qat_mod.FastPoseQATConfig = _FakeQatCfg
+    fake_qat_mod.finetune_fastpose_qat = (
+        lambda *_a, **kw: qat_captured.update(kw) or _FakeQatRes()
+    )
+    monkeypatch.setitem(sys.modules, "annolid.pose.qat", fake_qat_mod)
+
+    assert _cmd_quantize_pose(q_args) == 0
+    assert qat_captured["config"].epochs == 12
+    assert qat_captured["config"].exclude_heads_only_onnx is True
+
+    # Verify Colab packaging forwards --preset for fast_pose
+    colab_cmd = build_remote_train_command(
+        ColabTrainRequest(
+            model="fast_pose",
+            dataset_path=str(ds_dir),
+            preset="single_v4_accuracy",
+            epochs=30,
+        ),
+        remote_input_root="/content/in",
+        remote_output_root="/content/out",
+        dataset_entry="ds",
+    )
+    assert "--preset" in colab_cmd
+    assert "single_v4_accuracy" in colab_cmd
+
+
+def test_fastpose_residual_risk_fixes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression coverage for CLI auto-size/guards, Colab ONNX sidecars, Wizard sync, and Studio cues."""
+    import argparse
+    import types
+    import zipfile
+
+    import numpy as np
+    from qtpy import QtWidgets
+
+    from annolid.colab.models import ColabTrainRequest
+    from annolid.colab.packaging import (
+        build_remote_train_command,
+        package_inference_inputs,
+    )
+    from annolid.engine.models.fast_pose import FastPosePlugin
+    from annolid.gui.training_launch import FASTPOSE_PRESET_SPECS
+    from annolid.gui.widgets.fastpose_studio_dialog import FastPoseStudioDialog
+    from annolid.gui.widgets.training_wizard import TrainingWizard
+    from annolid.services.fastpose_studio import (
+        FastPoseSourceSummary,
+        FastPoseStudioTrainRequest,
+        _build_train_config_from_request,
+    )
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    # 1. CLI --input-size auto probes native aspect ratio + guards mode/backbone cross-talk + 0.5 CWD default
+    wide_dir = tmp_path / "wide_ds"
+    wide_dir.mkdir()
+    cv2.imwrite(str(wide_dir / "f0.png"), np.zeros((320, 640, 3), dtype=np.uint8))
+
+    plugin = FastPosePlugin()
+    parser = argparse.ArgumentParser()
+    plugin.add_train_args(parser)
+    args = parser.parse_args(
+        [
+            "--data",
+            str(wide_dir),
+            "--output",
+            str(tmp_path / "out_guard"),
+            "--preset",
+            "multi_v4_hrnet",
+            "--backbone",
+            "resnet18",
+            "--mode",
+            "single",
+        ]
+    )
+    seen: dict[str, object] = {}
+
+    class _FakeRes:
+        config = SimpleNamespace(variant="small", mode="single")
+        train_seconds = 0.2
+        num_parameters = 3_000_000
+        best_epoch = 1
+        best_val_loss = 0.2
+        best_checkpoint = tmp_path / "best.pt"
+        onnx_path = None
+
+    fake_trainer_mod = types.ModuleType("annolid.pose.trainer")
+
+    class _CapCfg:
+        def __init__(self, **kw):
+            self.__dict__.update(kw)
+
+    fake_trainer_mod.FastPoseTrainConfig = _CapCfg
+    fake_trainer_mod.train_fastpose = lambda _s, _o, **kw: seen.update(kw) or _FakeRes()
+    monkeypatch.setitem(sys.modules, "annolid.pose.trainer", fake_trainer_mod)
+
+    assert plugin.train(args) == 0
+    cli_cfg = seen["config"]
+    assert cli_cfg.input_size == (
+        128,
+        256,
+    )  # 320x640 aspect preserved, not hardcoded 192x320
+    assert cli_cfg.fuse_hrnet_s32 is False  # guarded for resnet18 override
+    assert cli_cfg.kp_stride == 2  # guarded for explicit single mode
+    assert cli_cfg.predict_scale is False
+    assert cli_cfg.oks_weight == pytest.approx(0.0)
+    assert cli_cfg.distill_cwd_weight == pytest.approx(0.5)
+
+    # 2. Service _build_train_config_from_request guards mode/backbone mismatches
+    svc_cfg = _build_train_config_from_request(
+        FastPoseStudioTrainRequest(
+            data_source=str(wide_dir),
+            backbone="resnet18",
+            fuse_hrnet_s32=True,
+            kp_stride=4,
+            predict_scale=True,
+            scale_normalized_loss=True,
+            oks_weight=1.0,
+            scale_weight=0.25,
+        ),
+        in_hw=(256, 256),
+        inferred_mode="single",
+    )
+    assert svc_cfg.fuse_hrnet_s32 is False
+    assert svc_cfg.kp_stride == 2
+    assert svc_cfg.predict_scale is False
+    assert svc_cfg.oks_weight == pytest.approx(0.0)
+
+    # 3. Colab packaging bundles .fastpose.json sidecar alongside .onnx weights & forwards --init-weights
+    w_dir = tmp_path / "weights_src"
+    w_dir.mkdir()
+    onnx_w = w_dir / "best_int8.onnx"
+    onnx_w.write_bytes(b"onnx-bytes")
+    sidecar_w = w_dir / "best_int8.fastpose.json"
+    sidecar_w.write_text('{"format": "annolid_fastpose_onnx_v1"}', encoding="utf-8")
+    vid = tmp_path / "clip.mp4"
+    vid.write_bytes(b"mp4")
+
+    staged = package_inference_inputs(
+        vid,
+        staging_dir=tmp_path / "staging",
+        weights=str(onnx_w),
+        allowed_read_roots=[tmp_path],
+    )
+    with zipfile.ZipFile(staged.archive_path, "r") as zf:
+        names = set(zf.namelist())
+    assert "weights/best_int8.onnx" in names
+    assert "weights/best_int8.fastpose.json" in names
+
+    colab_train_cmd = build_remote_train_command(
+        ColabTrainRequest(
+            model="fast_pose",
+            dataset_path=str(wide_dir),
+            weights="panoptic.pt",
+        ),
+        remote_input_root="/content/in",
+        remote_output_root="/content/out",
+        dataset_entry="dataset",
+        weights_entry="weights/panoptic.pt",
+    )
+    assert "--init-weights" in colab_train_cmd
+    assert "/content/in/weights/panoptic.pt" in colab_train_cmd
+
+    # 4. TrainingWizard syncs initial FastPose preset and widgets cleanly on creation
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    assert app is not None
+    wiz = TrainingWizard(dataset_path=str(wide_dir), initial_backend="fast_pose")
+    try:
+        page = wiz.configure_params_page
+        init_key = str(page.fastpose_preset_combo.currentData())
+        assert init_key == "multi_peak_accuracy"
+        spec = FASTPOSE_PRESET_SPECS[init_key]
+        assert page.fastpose_backbone_combo.currentData() == spec["backbone"]
+        assert page.fastpose_epochs_spin.value() == int(spec["epochs"])
+        assert page.fastpose_input_size_combo.currentText() == str(spec["input_size"])
+    finally:
+        wiz.close()
+
+    # 5. FastPose Studio dynamic QAT spinbox state & wide-field amber alert styling
+    dlg = FastPoseStudioDialog(owner_window=None, initial_tab="process")
+    try:
+        st = dlg.studio
+        # FastPose Studio dynamic QAT spinbox state, collapsible transfer box & wide-field amber alert styling
+        assert st.train_transfer_box.isChecked() is False
+        assert st.train_transfer_content.isHidden() is True
+        st.train_transfer_box.setChecked(True)
+        assert st.train_transfer_content.isHidden() is False
+        st.train_transfer_box.setChecked(False)
+        assert st.train_transfer_content.isHidden() is True
+
+        assert st.exp_qat_epochs_spin.isEnabled() is False
+        st.exp_quant_mode_combo.setCurrentIndex(
+            st.exp_quant_mode_combo.findData("cle_qat")
+        )
+        assert st.exp_qat_epochs_spin.isEnabled() is True
+        st.exp_int8_cb.setChecked(False)
+        assert st.exp_qat_epochs_spin.isEnabled() is False
+
+        st._populate_source_summary(
+            FastPoseSourceSummary(
+                source_path=str(wide_dir),
+                source_kind="dataset",
+                num_samples=20,
+                num_negative_frames=0,
+                detected_mode="single",
+                keypoints=("nose", "tail_base"),
+                native_hw=(576, 928),
+                recommended_input_hw=(208, 320),
+                orientation_summary="Free-roaming",
+                recommended_preset="single_cpu_fast",
+                median_animal_span_frac=0.063,
+                regime_recommendation="Wide-field tiny-animal geometry: Nyquist warning",
+            )
+        )
+        assert "#fffbeb" in st.train_source_info_label.styleSheet()
+        st._populate_source_summary(
+            FastPoseSourceSummary(
+                source_path=str(wide_dir),
+                source_kind="dataset",
+                num_samples=20,
+                num_negative_frames=0,
+                detected_mode="single",
+                keypoints=("nose", "tail_base"),
+                native_hw=(256, 256),
+                recommended_input_hw=(256, 256),
+                orientation_summary="Free-roaming",
+                recommended_preset="single_cpu_fast",
+                median_animal_span_frac=0.25,
+                regime_recommendation="",
+            )
+        )
+        assert st.train_source_info_label.styleSheet() == ""
+    finally:
+        dlg.close()
+
+
+def test_fastpose_studio_extracted_components_reexports_and_lean_imports() -> None:
+    """Guard modular FastPose Studio service & GUI tab extractions."""
+    import ast
+
+    from annolid.gui.widgets import fastpose_studio_dialog, fastpose_studio_tabs
+    from annolid.services import (
+        fastpose_studio,
+        fastpose_studio_export,
+        fastpose_studio_inspect,
+        fastpose_studio_models,
+    )
+
+    repo_root = Path(__file__).resolve().parents[1]
+    module_pairs = (
+        (
+            repo_root / "annolid" / "services" / "fastpose_studio.py",
+            fastpose_studio,
+        ),
+        (
+            repo_root / "annolid" / "services" / "fastpose_studio_models.py",
+            fastpose_studio_models,
+        ),
+        (
+            repo_root / "annolid" / "services" / "fastpose_studio_inspect.py",
+            fastpose_studio_inspect,
+        ),
+        (
+            repo_root / "annolid" / "services" / "fastpose_studio_export.py",
+            fastpose_studio_export,
+        ),
+        (
+            repo_root / "annolid" / "gui" / "widgets" / "fastpose_studio_dialog.py",
+            fastpose_studio_dialog,
+        ),
+        (
+            repo_root / "annolid" / "gui" / "widgets" / "fastpose_studio_tabs.py",
+            fastpose_studio_tabs,
+        ),
+    )
+    forbidden = (
+        "pandas",
+        "matplotlib",
+        "torch",
+        "torchvision",
+        "ultralytics",
+        "onnx",
+        "onnxruntime",
+        "scipy",
+        "annolid.core.agent",
+    )
+
+    for path, mod in module_pairs:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        all_literals = list(mod.__all__)
+        assert all_literals == sorted(all_literals), (
+            f"{path.name} __all__ must be sorted"
+        )
+        for name in all_literals:
+            assert hasattr(mod, name), f"{path.name} missing {name!r}"
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not alias.name.startswith(forbidden), (
+                        f"Forbidden eager import {alias.name!r} in {path.name}"
+                    )
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                assert not node.module.startswith(forbidden), (
+                    f"Forbidden eager import {node.module!r} in {path.name}"
+                )
+
+    for sym in (
+        "FASTPOSE_PRESETS",
+        "FastPoseHardwareSummary",
+        "FastPoseStudioTrainRequest",
+        "FastPoseStudioInferRequest",
+    ):
+        assert getattr(fastpose_studio, sym) is getattr(fastpose_studio_models, sym)
+    for sym in (
+        "detect_fastpose_hardware_summary",
+        "discover_fastpose_models",
+        "inspect_fastpose_checkpoint",
+        "inspect_fastpose_source",
+    ):
+        assert getattr(fastpose_studio, sym) is getattr(fastpose_studio_inspect, sym)
+    for sym in (
+        "export_and_quantize_fastpose_model",
+        "postprocess_fastpose_predictions",
+        "run_fastpose_studio_benchmark",
+    ):
+        assert getattr(fastpose_studio, sym) is getattr(fastpose_studio_export, sym)
+
+    assert issubclass(
+        fastpose_studio_dialog.FastPoseStudioWidget,
+        fastpose_studio_tabs.FastPoseStudioTabsMixin,
+    )
+    assert (
+        fastpose_studio_dialog.FastPoseStudioTabsMixin
+        is fastpose_studio_tabs.FastPoseStudioTabsMixin
+    )
+    assert fastpose_studio_dialog._scroll_wrap is fastpose_studio_tabs._scroll_wrap

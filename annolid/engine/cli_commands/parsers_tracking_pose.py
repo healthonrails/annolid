@@ -1784,7 +1784,7 @@ def _register_pose_render_bench_3d_subparsers(
         "--qat-epochs",
         type=int,
         default=0,
-        help="Run Analytical CLE + STE QAT fine-tuning epochs before A8W8 export (e.g. 10 for MobileNetV3-Small; 0 = PTQ only).",
+        help="Run Analytical CLE + STE QAT fine-tuning epochs before A8W8 export (12 recommended for MobileNetV3-Small -> 0.57 MB @ 271–306 FPS; 0 = PTQ only).",
     )
     quant_pose_p.add_argument(
         "--cle",
@@ -1828,7 +1828,17 @@ def _register_pose_render_bench_3d_subparsers(
     quant_pose_p.add_argument(
         "--exclude-heads-only",
         action="store_true",
-        help="Keep only final output-head nodes in FP32 without mid-graph FP32/INT8 transitions.",
+        help="Keep only final output-head nodes in FP32 without mid-graph FP32/INT8 transitions (enabled by default for --qat-epochs > 0).",
+    )
+    quant_pose_p.add_argument(
+        "--quantize-heads",
+        action="store_true",
+        help="Force quantizing final output-head projections during --qat-epochs > 0 (disables default leaf-head protection).",
+    )
+    quant_pose_p.add_argument(
+        "--no-preprocess-graph",
+        action="store_true",
+        help="Skip ONNX Runtime quant_pre_process graph optimization before static PTQ.",
     )
     quant_pose_p.add_argument(
         "--max-calibration-samples",

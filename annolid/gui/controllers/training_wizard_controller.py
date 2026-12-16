@@ -334,6 +334,10 @@ class TrainingWizardController:
                 self._tr("Please select a pose dataset before starting training."),
             )
             return False
+        preset_key = str(config.get("preset_key") or "").strip()
+        extra_kw: dict = {}
+        if preset_key and preset_key != "custom":
+            extra_kw["preset"] = preset_key
         return bool(
             launcher(
                 data_path=dataset_path,
@@ -350,6 +354,7 @@ class TrainingWizardController:
                 export_onnx=bool(config.get("export_onnx", True)),
                 seed=int(config.get("seed", 42)),
                 pose_schema=config.get("pose_schema"),
+                **extra_kw,
             )
         )
 

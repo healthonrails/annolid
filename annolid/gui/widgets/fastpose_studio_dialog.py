@@ -28,9 +28,12 @@ from qtpy import QtCore, QtGui, QtWidgets
 
 from annolid.annotation.pose_schema import find_pose_schema_in_dir
 from annolid.gui.qt_threads import configure_worker_thread_stack
+from annolid.gui.widgets.fastpose_studio_tabs import (
+    FastPoseStudioTabsMixin,
+    _scroll_wrap,
+)
 from annolid.gui.widgets.training_charts import (
     ChartSeries,
-    TrainingCurvePlotWidget,
     series_color,
 )
 from annolid.services.fastpose_studio import (
@@ -41,7 +44,6 @@ from annolid.services.fastpose_studio import (
     FastPoseStudioProcessRequest,
     FastPoseStudioReportRequest,
     FastPoseStudioTrainRequest,
-    detect_fastpose_hardware_summary,
     discover_fastpose_models,
     export_and_quantize_fastpose_model,
     generate_fastpose_demo_dataset,
@@ -95,15 +97,7 @@ class _FastPoseStudioWorker(QtCore.QThread):
         self.finishedResult.emit(self._task_name, result)
 
 
-def _scroll_wrap(widget: QtWidgets.QWidget) -> QtWidgets.QScrollArea:
-    area = QtWidgets.QScrollArea()
-    area.setWidgetResizable(True)
-    area.setFrameShape(QtWidgets.QFrame.NoFrame)
-    area.setWidget(widget)
-    return area
-
-
-class FastPoseStudioWidget(QtWidgets.QWidget):
+class FastPoseStudioWidget(FastPoseStudioTabsMixin, QtWidgets.QWidget):
     """Four-tab FastPose Studio widget embeddable in a dialog or dock."""
 
     openDirectoryRequested = QtCore.Signal(str)
@@ -133,915 +127,6 @@ class FastPoseStudioWidget(QtWidgets.QWidget):
         self.apply_owner_context()
         self.refresh_discovered_models()
         self.select_tab(initial_tab)
-
-    # ------------------------------------------------------------------
-    # UI Construction
-    # ------------------------------------------------------------------
-    def _build_ui(self) -> None:
-        root = QtWidgets.QVBoxLayout(self)
-        root.setContentsMargins(10, 10, 10, 10)
-        root.setSpacing(8)
-
-        # Top Hardware & Schema Header
-        header_box = QtWidgets.QGroupBox("Annolid FastPose v2.1 Studio")
-        header_layout = QtWidgets.QVBoxLayout(header_box)
-        header_layout.setSpacing(6)
-
-        hw_row = QtWidgets.QHBoxLayout()
-        hw = detect_fastpose_hardware_summary()
-        self.hardware_label = QtWidgets.QLabel(hw.badge_text())
-        self.hardware_label.setStyleSheet("font-weight: 600; color: #0f766e;")
-        hw_row.addWidget(self.hardware_label, 1)
-
-        self.open_workbench_btn = QtWidgets.QPushButton("Open Pose Workbench…")
-        self.open_workbench_btn.setToolTip(
-            "Open the Pose Estimation Workbench (Eval, Filter, Outliers, Kinematics, Label QC)"
-        )
-        self.open_workbench_btn.clicked.connect(
-            lambda: self.openPoseWorkbenchRequested.emit("eval")
-        )
-        hw_row.addWidget(self.open_workbench_btn)
-        header_layout.addLayout(hw_row)
-
-        schema_row = QtWidgets.QHBoxLayout()
-        schema_row.addWidget(QtWidgets.QLabel("Pose Schema (optional):"))
-        self.pose_schema_edit = QtWidgets.QLineEdit()
-        self.pose_schema_edit.setPlaceholderText(
-            "Auto-discovered pose_schema.json / .yaml"
-        )
-        schema_btn = QtWidgets.QPushButton("Browse…")
-        schema_btn.clicked.connect(
-            lambda: self._browse_file(
-                self.pose_schema_edit,
-                "Select Pose Schema",
-                "Pose Schema (*.json *.yaml *.yml);;All Files (*)",
-            )
-        )
-        schema_row.addWidget(self.pose_schema_edit, 1)
-        schema_row.addWidget(schema_btn)
-        header_layout.addLayout(schema_row)
-        root.addWidget(header_box)
-
-        # Tabs
-        self.tabs = QtWidgets.QTabWidget()
-        self.tabs.addTab(_scroll_wrap(self._build_train_tab()), "1. Train Model")
-        self.tabs.addTab(
-            _scroll_wrap(self._build_infer_tab()), "2. Inference && Tracking"
-        )
-        self.tabs.addTab(
-            _scroll_wrap(self._build_process_tab()),
-            "3. Export, Process && Benchmark",
-        )
-        self.tabs.addTab(
-            _scroll_wrap(self._build_report_tab()), "4. Results && Reports"
-        )
-        root.addWidget(self.tabs, 1)
-
-        # Shared Bottom Status + Progress + Cancel Bar
-        status_row = QtWidgets.QHBoxLayout()
-        self.status_label = QtWidgets.QLabel("Ready.")
-        self.status_label.setWordWrap(True)
-        self.progress_bar = QtWidgets.QProgressBar()
-        self.progress_bar.setRange(0, 100)
-        self.progress_bar.setValue(0)
-        self.progress_bar.setFixedWidth(180)
-        self.progress_bar.setVisible(False)
-        self.cancel_btn = QtWidgets.QPushButton("Cancel")
-        self.cancel_btn.setEnabled(False)
-        self.cancel_btn.setVisible(False)
-        self.cancel_btn.clicked.connect(self._cancel_active_job)
-        status_row.addWidget(self.status_label, 1)
-        status_row.addWidget(self.progress_bar)
-        status_row.addWidget(self.cancel_btn)
-        root.addLayout(status_row)
-
-    def _build_path_row(
-        self,
-        label: str,
-        placeholder: str,
-        *,
-        allow_file: bool = True,
-        allow_dir: bool = True,
-        file_filter: str = "All Files (*)",
-    ) -> tuple[QtWidgets.QHBoxLayout, QtWidgets.QLineEdit]:
-        row = QtWidgets.QHBoxLayout()
-        row.addWidget(QtWidgets.QLabel(label))
-        edit = QtWidgets.QLineEdit()
-        edit.setPlaceholderText(placeholder)
-        edit.setClearButtonEnabled(True)
-        row.addWidget(edit, 1)
-        if allow_file:
-            btn_f = QtWidgets.QPushButton("File…")
-            btn_f.clicked.connect(
-                lambda: self._browse_file(edit, f"Select {label}", file_filter)
-            )
-            row.addWidget(btn_f)
-        if allow_dir:
-            btn_d = QtWidgets.QPushButton("Folder…")
-            btn_d.clicked.connect(lambda: self._browse_dir(edit, f"Select {label}"))
-            row.addWidget(btn_d)
-        return row, edit
-
-    # ------------------------------------------------------------------
-    # Tab 1: Train Model
-    # ------------------------------------------------------------------
-    def _build_train_tab(self) -> QtWidgets.QWidget:
-        page = QtWidgets.QWidget()
-        layout = QtWidgets.QVBoxLayout(page)
-        layout.setSpacing(8)
-
-        # Data source + inspect
-        src_box = QtWidgets.QGroupBox("Training Data Source (Video-Direct or Dataset)")
-        src_v = QtWidgets.QVBoxLayout(src_box)
-        r_src, self.train_src_edit = self._build_path_row(
-            "Data / Video:",
-            "LabelMe folder, SLEAP .slp/.h5, DLC CSV/H5, COCO JSON, or .mp4 with NDJSON/LabelMe",
-            file_filter="Video or Pose Data (*.mp4 *.avi *.mov *.mkv *.json *.slp *.h5 *.csv);;All Files (*)",
-        )
-        self.inspect_src_btn = QtWidgets.QPushButton("Inspect Source")
-        self.inspect_src_btn.clicked.connect(self._run_inspect_source)
-        r_src.addWidget(self.inspect_src_btn)
-        self.gen_demo_btn = QtWidgets.QPushButton("Generate Demo Dataset…")
-        self.gen_demo_btn.setToolTip(
-            "Create a ready-to-train synthetic mouse pose dataset + demo video clip in one click"
-        )
-        self.gen_demo_btn.clicked.connect(self._run_generate_demo_dataset)
-        r_src.addWidget(self.gen_demo_btn)
-        src_v.addLayout(r_src)
-
-        r_out, self.train_out_edit = self._build_path_row(
-            "Output Run Dir:",
-            "Optional (default: auto-allocated run directory under shared runs root)",
-            allow_file=False,
-            allow_dir=True,
-        )
-        src_v.addLayout(r_out)
-
-        self.train_source_info_label = QtWidgets.QLabel(
-            "Select a pose dataset folder or annotated video (or click 'Generate Demo Dataset…') and click 'Inspect Source' to auto-detect mode, resolution, and orientation."
-        )
-        self.train_source_info_label.setWordWrap(True)
-        self.train_source_info_label.setProperty("muted", True)
-        src_v.addWidget(self.train_source_info_label)
-        layout.addWidget(src_box)
-
-        # Hardware preset + Model hyperparameters
-        cfg_box = QtWidgets.QGroupBox("Model && Training Configuration")
-        cfg_v = QtWidgets.QVBoxLayout(cfg_box)
-
-        preset_row = QtWidgets.QHBoxLayout()
-        preset_row.addWidget(QtWidgets.QLabel("Quick Preset:"))
-        self.train_preset_combo = QtWidgets.QComboBox()
-        self.train_preset_combo.addItem("Custom / Manual", "")
-        for key, pdata in FASTPOSE_PRESETS.items():
-            self.train_preset_combo.addItem(str(pdata["label"]), key)
-        self.train_preset_combo.currentIndexChanged.connect(self._apply_train_preset)
-        preset_row.addWidget(self.train_preset_combo, 1)
-        cfg_v.addLayout(preset_row)
-
-        self.train_preset_note_label = QtWidgets.QLabel("")
-        self.train_preset_note_label.setWordWrap(True)
-        self.train_preset_note_label.setStyleSheet("color: #0f766e; font-size: 11px;")
-        cfg_v.addWidget(self.train_preset_note_label)
-
-        grid = QtWidgets.QGridLayout()
-        grid.addWidget(QtWidgets.QLabel("Backbone:"), 0, 0)
-        self.train_backbone_combo = QtWidgets.QComboBox()
-        for label, key in (
-            ("ResNet-18 (Peak Accuracy, 3.3M)", "resnet18"),
-            ("ShuffleNetV2-x1.0 (Fastest CPU, 0.5M)", "shufflenet_v2"),
-            ("MobileNetV3-Small (Compact CPU FP32, 0.3M)", "mobilenet_v3_small"),
-            ("RepRes (Offline Scratch Dense 3x3, 1.8M)", "repres"),
-        ):
-            self.train_backbone_combo.addItem(label, key)
-        grid.addWidget(self.train_backbone_combo, 0, 1)
-
-        grid.addWidget(QtWidgets.QLabel("Variant:"), 0, 2)
-        self.train_variant_combo = QtWidgets.QComboBox()
-        for v in ("nano", "small", "base"):
-            self.train_variant_combo.addItem(v, v)
-        self.train_variant_combo.setCurrentText("small")
-        grid.addWidget(self.train_variant_combo, 0, 3)
-
-        grid.addWidget(QtWidgets.QLabel("Mode:"), 1, 0)
-        self.train_mode_combo = QtWidgets.QComboBox()
-        for label, key in (
-            ("Auto-detect", "auto"),
-            ("Single-Animal (Local DSNT+SimCC)", "single"),
-            ("Multi-Animal (CenterPose O(1))", "multi"),
-        ):
-            self.train_mode_combo.addItem(label, key)
-        grid.addWidget(self.train_mode_combo, 1, 1)
-
-        grid.addWidget(QtWidgets.QLabel("Input Size:"), 1, 2)
-        self.train_input_size_edit = QtWidgets.QLineEdit("auto")
-        self.train_input_size_edit.setToolTip(
-            "'auto' (aspect-preserving) or integer (e.g. 256) or HxW (e.g. 224x384)"
-        )
-        grid.addWidget(self.train_input_size_edit, 1, 3)
-
-        grid.addWidget(QtWidgets.QLabel("Epochs:"), 2, 0)
-        self.train_epochs_spin = QtWidgets.QSpinBox()
-        self.train_epochs_spin.setRange(1, 500)
-        self.train_epochs_spin.setValue(35)
-        grid.addWidget(self.train_epochs_spin, 2, 1)
-
-        grid.addWidget(QtWidgets.QLabel("Batch Size:"), 2, 2)
-        self.train_batch_spin = QtWidgets.QSpinBox()
-        self.train_batch_spin.setRange(1, 128)
-        self.train_batch_spin.setValue(16)
-        grid.addWidget(self.train_batch_spin, 2, 3)
-
-        grid.addWidget(QtWidgets.QLabel("Learning Rate:"), 3, 0)
-        self.train_lr_spin = QtWidgets.QDoubleSpinBox()
-        self.train_lr_spin.setDecimals(5)
-        self.train_lr_spin.setRange(0.00001, 0.1)
-        self.train_lr_spin.setSingleStep(0.0005)
-        self.train_lr_spin.setValue(0.002)
-        grid.addWidget(self.train_lr_spin, 3, 1)
-
-        grid.addWidget(QtWidgets.QLabel("Device:"), 3, 2)
-        self.train_device_combo = QtWidgets.QComboBox()
-        for d in ("auto", "mps", "cuda", "cpu"):
-            self.train_device_combo.addItem(d, d)
-        grid.addWidget(self.train_device_combo, 3, 3)
-
-        grid.addWidget(QtWidgets.QLabel("Val Split / Gap:"), 4, 0)
-        split_row = QtWidgets.QHBoxLayout()
-        self.train_val_frac_spin = QtWidgets.QDoubleSpinBox()
-        self.train_val_frac_spin.setRange(0.05, 0.50)
-        self.train_val_frac_spin.setSingleStep(0.05)
-        self.train_val_frac_spin.setValue(0.20)
-        self.train_gap_frac_spin = QtWidgets.QDoubleSpinBox()
-        self.train_gap_frac_spin.setRange(0.0, 0.25)
-        self.train_gap_frac_spin.setSingleStep(0.01)
-        self.train_gap_frac_spin.setValue(0.05)
-        self.train_gap_frac_spin.setToolTip(
-            "Chronological gap fraction dropped between train and val splits to prevent leakage"
-        )
-        split_row.addWidget(self.train_val_frac_spin)
-        split_row.addWidget(QtWidgets.QLabel("gap:"))
-        split_row.addWidget(self.train_gap_frac_spin)
-        grid.addLayout(split_row, 4, 1)
-
-        grid.addWidget(QtWidgets.QLabel("Seed / Max Video Frames:"), 4, 2)
-        seed_row = QtWidgets.QHBoxLayout()
-        self.train_seed_spin = QtWidgets.QSpinBox()
-        self.train_seed_spin.setRange(0, 99999)
-        self.train_seed_spin.setValue(42)
-        self.train_max_video_spin = QtWidgets.QSpinBox()
-        self.train_max_video_spin.setRange(16, 5000)
-        self.train_max_video_spin.setValue(400)
-        seed_row.addWidget(self.train_seed_spin)
-        seed_row.addWidget(self.train_max_video_spin)
-        grid.addLayout(seed_row, 4, 3)
-        cfg_v.addLayout(grid)
-
-        checks_row1 = QtWidgets.QHBoxLayout()
-        self.train_pretrained_cb = QtWidgets.QCheckBox("ImageNet Pretrained")
-        self.train_pretrained_cb.setChecked(True)
-        self.train_temporal_split_cb = QtWidgets.QCheckBox(
-            "Strict Temporal Split (Leak-Free)"
-        )
-        self.train_temporal_split_cb.setChecked(True)
-        self.train_auto_orient_cb = QtWidgets.QCheckBox("Auto-Orient Augmentation")
-        self.train_auto_orient_cb.setChecked(True)
-        self.train_sppf_cb = QtWidgets.QCheckBox("SPPF Global Context")
-        self.train_sppf_cb.setChecked(True)
-        for cb in (
-            self.train_pretrained_cb,
-            self.train_temporal_split_cb,
-            self.train_auto_orient_cb,
-            self.train_sppf_cb,
-        ):
-            checks_row1.addWidget(cb)
-        checks_row1.addStretch(1)
-        cfg_v.addLayout(checks_row1)
-
-        checks_row2 = QtWidgets.QHBoxLayout()
-        self.train_export_onnx_cb = QtWidgets.QCheckBox("Export Fused ONNX FP32")
-        self.train_export_onnx_cb.setChecked(True)
-        self.train_quantize_int8_cb = QtWidgets.QCheckBox("Auto Static QDQ INT8 (CPU)")
-        self.train_quantize_int8_cb.setChecked(False)
-        self.train_val_eval_cb = QtWidgets.QCheckBox("Run Post-Train Holdout Eval")
-        self.train_val_eval_cb.setChecked(True)
-        self.train_preprocess_combo = QtWidgets.QComboBox()
-        self.train_preprocess_combo.addItem("Preprocess: Standard", "standard")
-        self.train_preprocess_combo.addItem("Preprocess: CLAHE-Blend", "clahe_blend")
-        self.train_preprocess_combo.addItem("Preprocess: CLAHE", "clahe")
-        self.train_preprocess_combo.setToolTip(
-            "Config-persisted local contrast preprocessing (guaranteed train/ONNX/INT8 parity)."
-        )
-        self.train_curled_aug_cb = QtWidgets.QCheckBox("Curled-Posture Aug")
-        self.train_curled_aug_cb.setChecked(False)
-        self.train_curled_aug_cb.setToolTip(
-            "Opt-in chirality-preserving anisotropic scale jitter (0.18) + coat-contrast augmentation (0.35) "
-            "to reduce curled-compact L/R swaps."
-        )
-        for cb in (
-            self.train_export_onnx_cb,
-            self.train_quantize_int8_cb,
-            self.train_val_eval_cb,
-            self.train_preprocess_combo,
-            self.train_curled_aug_cb,
-        ):
-            checks_row2.addWidget(cb)
-        checks_row2.addStretch(1)
-        cfg_v.addLayout(checks_row2)
-        layout.addWidget(cfg_box)
-
-        # Action Buttons
-        btn_row = QtWidgets.QHBoxLayout()
-        self.train_start_btn = QtWidgets.QPushButton("Start FastPose Training")
-        self.train_start_btn.setStyleSheet(
-            "background-color: #0d9488; color: white; font-weight: 700; padding: 6px 14px;"
-        )
-        self.train_start_btn.clicked.connect(self._run_training)
-        self.train_use_in_infer_btn = QtWidgets.QPushButton("Use Model in Inference →")
-        self.train_use_in_infer_btn.setEnabled(False)
-        self.train_use_in_infer_btn.clicked.connect(lambda: self.select_tab("infer"))
-        self.train_goto_report_btn = QtWidgets.QPushButton("Generate Report →")
-        self.train_goto_report_btn.setEnabled(False)
-        self.train_goto_report_btn.clicked.connect(lambda: self.select_tab("report"))
-        self.train_open_dir_btn = QtWidgets.QPushButton("Open Run Folder")
-        self.train_open_dir_btn.setEnabled(False)
-        self.train_open_dir_btn.clicked.connect(
-            lambda: self._open_local_path(
-                self._last_train_outcome.output_dir
-                if self._last_train_outcome is not None
-                else ""
-            )
-        )
-        btn_row.addWidget(self.train_start_btn)
-        btn_row.addWidget(self.train_use_in_infer_btn)
-        btn_row.addWidget(self.train_goto_report_btn)
-        btn_row.addWidget(self.train_open_dir_btn)
-        btn_row.addStretch(1)
-        layout.addLayout(btn_row)
-
-        # Live Charts + Log
-        charts_row = QtWidgets.QHBoxLayout()
-        self.loss_chart = TrainingCurvePlotWidget(
-            title="Live Loss Curves (Train / Val)",
-            empty_text="Start training to watch live loss curves.",
-        )
-        self.loss_chart.setMinimumHeight(165)
-        self.rmse_chart = TrainingCurvePlotWidget(
-            title="Validation RMSE (px)",
-            empty_text="Validation RMSE updates at each eval epoch.",
-        )
-        self.rmse_chart.setMinimumHeight(165)
-        charts_row.addWidget(self.loss_chart, 1)
-        charts_row.addWidget(self.rmse_chart, 1)
-        layout.addLayout(charts_row)
-
-        self.train_log = QtWidgets.QPlainTextEdit()
-        self.train_log.setReadOnly(True)
-        self.train_log.setMaximumHeight(130)
-        self.train_log.setPlaceholderText(
-            "Training metrics & artifact paths appear here…"
-        )
-        layout.addWidget(self.train_log)
-        return page
-
-    # ------------------------------------------------------------------
-    # Tab 2: Inference & Tracking
-    # ------------------------------------------------------------------
-    def _build_infer_tab(self) -> QtWidgets.QWidget:
-        page = QtWidgets.QWidget()
-        layout = QtWidgets.QVBoxLayout(page)
-        layout.setSpacing(8)
-
-        model_box = QtWidgets.QGroupBox("FastPose Model Selection")
-        mv = QtWidgets.QVBoxLayout(model_box)
-
-        disc_row = QtWidgets.QHBoxLayout()
-        disc_row.addWidget(QtWidgets.QLabel("Discovered Runs:"))
-        self.infer_discovered_combo = QtWidgets.QComboBox()
-        self.infer_discovered_combo.currentIndexChanged.connect(
-            self._on_discovered_model_selected
-        )
-        self.infer_refresh_btn = QtWidgets.QPushButton("Refresh")
-        self.infer_refresh_btn.clicked.connect(self.refresh_discovered_models)
-        disc_row.addWidget(self.infer_discovered_combo, 1)
-        disc_row.addWidget(self.infer_refresh_btn)
-        mv.addLayout(disc_row)
-
-        r_w, self.infer_weights_edit = self._build_path_row(
-            "Weights (.pt/.onnx):",
-            "Path to best.pt, best.onnx, or best_int8.onnx",
-            allow_dir=False,
-            file_filter="FastPose Models (*.pt *.onnx);;All Files (*)",
-        )
-        self.infer_weights_edit.textChanged.connect(self._update_infer_model_info)
-        mv.addLayout(r_w)
-
-        self.infer_model_info_label = QtWidgets.QLabel(
-            "Select a trained .pt or .onnx FastPose checkpoint."
-        )
-        self.infer_model_info_label.setWordWrap(True)
-        self.infer_model_info_label.setProperty("muted", True)
-        mv.addWidget(self.infer_model_info_label)
-        layout.addWidget(model_box)
-
-        io_box = QtWidgets.QGroupBox("Input && Output Targets")
-        iov = QtWidgets.QVBoxLayout(io_box)
-        r_in, self.infer_input_edit = self._build_path_row(
-            "Input Video / Folder:",
-            "Video (.mp4/.avi/.mov), folder of images, or single image",
-            file_filter="Videos & Images (*.mp4 *.avi *.mov *.mkv *.png *.jpg *.jpeg);;All Files (*)",
-        )
-        r_out, self.infer_out_edit = self._build_path_row(
-            "Output Directory:",
-            "Output directory for LabelMe JSONs, NDJSON, tracking CSV, and videos",
-            allow_file=False,
-            allow_dir=True,
-        )
-        r_gt, self.infer_gt_edit = self._build_path_row(
-            "Optional GT for Eval:",
-            "Optional Ground Truth pose path to auto-score predictions",
-        )
-        iov.addLayout(r_in)
-        iov.addLayout(r_out)
-        iov.addLayout(r_gt)
-        layout.addWidget(io_box)
-
-        rt_box = QtWidgets.QGroupBox("Runtime, Tracking && Downstream Outputs")
-        rtv = QtWidgets.QVBoxLayout(rt_box)
-        grid = QtWidgets.QGridLayout()
-
-        grid.addWidget(QtWidgets.QLabel("Backend:"), 0, 0)
-        self.infer_backend_combo = QtWidgets.QComboBox()
-        for label, key in (
-            ("Auto (recommended)", "auto"),
-            ("ONNX Runtime", "onnx"),
-            ("PyTorch Fused", "torch"),
-        ):
-            self.infer_backend_combo.addItem(label, key)
-        grid.addWidget(self.infer_backend_combo, 0, 1)
-
-        grid.addWidget(QtWidgets.QLabel("Device:"), 0, 2)
-        self.infer_device_combo = QtWidgets.QComboBox()
-        for d in ("auto", "cpu", "mps", "cuda"):
-            self.infer_device_combo.addItem(d, d)
-        grid.addWidget(self.infer_device_combo, 0, 3)
-
-        grid.addWidget(QtWidgets.QLabel("ONNX Provider:"), 1, 0)
-        self.infer_provider_combo = QtWidgets.QComboBox()
-        for label, key in (
-            ("Auto", "auto"),
-            ("CPU (P-core pinned)", "cpu"),
-            ("Apple CoreML", "coreml"),
-            ("CUDA", "cuda"),
-        ):
-            self.infer_provider_combo.addItem(label, key)
-        grid.addWidget(self.infer_provider_combo, 1, 1)
-
-        grid.addWidget(QtWidgets.QLabel("Batch Size / Max Frames:"), 1, 2)
-        bm_row = QtWidgets.QHBoxLayout()
-        self.infer_batch_spin = QtWidgets.QSpinBox()
-        self.infer_batch_spin.setRange(1, 128)
-        self.infer_batch_spin.setValue(8)
-        self.infer_max_frames_spin = QtWidgets.QSpinBox()
-        self.infer_max_frames_spin.setRange(0, 1000000)
-        self.infer_max_frames_spin.setValue(0)
-        self.infer_max_frames_spin.setSpecialValueText("All frames")
-        bm_row.addWidget(self.infer_batch_spin)
-        bm_row.addWidget(self.infer_max_frames_spin)
-        grid.addLayout(bm_row, 1, 3)
-
-        grid.addWidget(QtWidgets.QLabel("Score Threshold:"), 2, 0)
-        self.infer_score_spin = QtWidgets.QDoubleSpinBox()
-        self.infer_score_spin.setRange(0.0, 1.0)
-        self.infer_score_spin.setSingleStep(0.05)
-        self.infer_score_spin.setValue(0.25)
-        grid.addWidget(self.infer_score_spin, 2, 1)
-
-        grid.addWidget(QtWidgets.QLabel("Center Threshold (Multi):"), 2, 2)
-        self.infer_center_spin = QtWidgets.QDoubleSpinBox()
-        self.infer_center_spin.setRange(0.0, 1.0)
-        self.infer_center_spin.setSingleStep(0.05)
-        self.infer_center_spin.setValue(0.35)
-        grid.addWidget(self.infer_center_spin, 2, 3)
-        rtv.addLayout(grid)
-
-        c1 = QtWidgets.QHBoxLayout()
-        self.infer_flip_tta_cb = QtWidgets.QCheckBox("Flip-TTA")
-        self.infer_temporal_cb = QtWidgets.QCheckBox(
-            "Hungarian Linking + One-Euro Smooth"
-        )
-        self.infer_temporal_cb.setChecked(True)
-        self.infer_conf_weighted_cb = QtWidgets.QCheckBox("Confidence-Weighted OE")
-        self.infer_conf_weighted_cb.setChecked(True)
-        self.infer_viterbi_cb = QtWidgets.QCheckBox("Viterbi Heading (Solitary Only)")
-        self.infer_viterbi_cb.setChecked(False)
-        self.infer_viterbi_cb.setToolTip(
-            "Global 2-state Viterbi heading smoothing helps solitary exploratory locomotion (OFT), "
-            "but leave OFF for social interactions with backward retreats."
-        )
-        self.infer_reid_cb = QtWidgets.QCheckBox("Mask-Free Appearance Re-ID")
-        self.infer_reid_cb.setChecked(False)
-        self.infer_reid_cb.setToolTip(
-            "Voronoi skeleton-corridor appearance Re-ID (<0.9 ms/frame CPU) with automatic Fisher "
-            "between-vs-within SNR gating (safe fallback on visually identical animals)."
-        )
-        self.infer_max_animals_spin = QtWidgets.QSpinBox()
-        self.infer_max_animals_spin.setRange(0, 64)
-        self.infer_max_animals_spin.setValue(0)
-        self.infer_max_animals_spin.setSpecialValueText("Auto animals")
-        self.infer_max_animals_spin.setToolTip(
-            "Optional expected animal count for Re-ID slot reuse (0 = automatic)."
-        )
-        for cb in (
-            self.infer_flip_tta_cb,
-            self.infer_temporal_cb,
-            self.infer_conf_weighted_cb,
-            self.infer_viterbi_cb,
-            self.infer_reid_cb,
-            self.infer_max_animals_spin,
-        ):
-            c1.addWidget(cb)
-        c1.addStretch(1)
-        rtv.addLayout(c1)
-
-        c2 = QtWidgets.QHBoxLayout()
-        self.infer_ndjson_cb = QtWidgets.QCheckBox("Write Streaming NDJSON")
-        self.infer_ndjson_cb.setChecked(True)
-        self.infer_csv_cb = QtWidgets.QCheckBox("Write Tracking CSV")
-        self.infer_csv_cb.setChecked(True)
-        self.infer_render_vid_cb = QtWidgets.QCheckBox("Render Labeled Video (.mp4)")
-        self.infer_render_vid_cb.setChecked(False)
-        self.infer_kinematics_cb = QtWidgets.QCheckBox("Compute Kinematics Bundle")
-        self.infer_kinematics_cb.setChecked(False)
-        for cb in (
-            self.infer_ndjson_cb,
-            self.infer_csv_cb,
-            self.infer_render_vid_cb,
-            self.infer_kinematics_cb,
-        ):
-            c2.addWidget(cb)
-        c2.addStretch(1)
-        rtv.addLayout(c2)
-        layout.addWidget(rt_box)
-
-        act_row = QtWidgets.QHBoxLayout()
-        self.infer_run_btn = QtWidgets.QPushButton("Run FastPose Inference")
-        self.infer_run_btn.setStyleSheet(
-            "background-color: #0d9488; color: white; font-weight: 700; padding: 6px 14px;"
-        )
-        self.infer_run_btn.clicked.connect(self._run_inference)
-        self.infer_load_canvas_btn = QtWidgets.QPushButton("Load Predictions in Canvas")
-        self.infer_load_canvas_btn.setEnabled(False)
-        self.infer_load_canvas_btn.clicked.connect(self._open_last_infer_in_canvas)
-        self.infer_open_report_btn = QtWidgets.QPushButton("Build Results Report →")
-        self.infer_open_report_btn.setEnabled(False)
-        self.infer_open_report_btn.clicked.connect(lambda: self.select_tab("report"))
-        self.infer_open_dir_btn = QtWidgets.QPushButton("Open Output Folder")
-        self.infer_open_dir_btn.setEnabled(False)
-        self.infer_open_dir_btn.clicked.connect(
-            lambda: self._open_local_path(
-                self._last_infer_outcome.output_dir
-                if self._last_infer_outcome is not None
-                else ""
-            )
-        )
-        act_row.addWidget(self.infer_run_btn)
-        act_row.addWidget(self.infer_load_canvas_btn)
-        act_row.addWidget(self.infer_open_report_btn)
-        act_row.addWidget(self.infer_open_dir_btn)
-        act_row.addStretch(1)
-        layout.addLayout(act_row)
-
-        self.infer_log = QtWidgets.QPlainTextEdit()
-        self.infer_log.setReadOnly(True)
-        self.infer_log.setMinimumHeight(140)
-        self.infer_log.setPlaceholderText(
-            "Inference throughput & output artifacts appear here…"
-        )
-        layout.addWidget(self.infer_log)
-        return page
-
-    # ------------------------------------------------------------------
-    # Tab 3: Export, Process & Benchmark
-    # ------------------------------------------------------------------
-    def _build_process_tab(self) -> QtWidgets.QWidget:
-        page = QtWidgets.QWidget()
-        layout = QtWidgets.QVBoxLayout(page)
-        layout.setSpacing(8)
-
-        # A. Export & Quantize
-        exp_box = QtWidgets.QGroupBox("A. Export Fused ONNX FP32 && Static QDQ INT8")
-        ev = QtWidgets.QVBoxLayout(exp_box)
-        r_ec, self.exp_ckpt_edit = self._build_path_row(
-            "Checkpoint (.pt/.onnx):",
-            "Trained FastPose .pt or .onnx model",
-            allow_dir=False,
-            file_filter="FastPose Models (*.pt *.onnx);;All Files (*)",
-        )
-        r_cal, self.exp_calib_edit = self._build_path_row(
-            "Calibration / QAT Data:",
-            "Optional video/images for PTQ calibration, or labeled pose dataset dir for CLE + STE QAT",
-        )
-        ev.addLayout(r_ec)
-        ev.addLayout(r_cal)
-
-        exp_opts = QtWidgets.QHBoxLayout()
-        self.exp_int8_cb = QtWidgets.QCheckBox("Quantize Static QDQ INT8")
-        self.exp_int8_cb.setChecked(True)
-        self.exp_quant_mode_combo = QtWidgets.QComboBox()
-        self.exp_quant_mode_combo.addItem("Mode: A8W8 Static PTQ", "ptq_a8w8")
-        self.exp_quant_mode_combo.addItem("Mode: A16W8 (Sensitive Ops)", "ptq_a16w8")
-        self.exp_quant_mode_combo.addItem("Mode: Analytical CLE + PTQ A8W8", "cle_ptq")
-        self.exp_quant_mode_combo.addItem(
-            "Mode: CLE + STE QAT A8W8 (10 ep, MV3 Rescue)", "cle_qat"
-        )
-        self.exp_quant_mode_combo.setToolTip(
-            "CLE + STE QAT rescues MobileNetV3-Small A8W8 to 0.79 MB @ ~90 FPS CPU "
-            "(requires .pt checkpoint and a labeled dataset directory in Calibration/Dataset Source)."
-        )
-        self.exp_calib_method_combo = QtWidgets.QComboBox()
-        self.exp_calib_method_combo.addItem("Calib: MinMax", "minmax")
-        self.exp_calib_method_combo.addItem("Calib: Percentile 99.9", "percentile")
-        self.exp_calib_method_combo.addItem("Calib: Entropy", "entropy")
-        self.exp_excl_cb = QtWidgets.QCheckBox("Exclude HardSwish / Head Ops")
-        self.exp_excl_cb.setChecked(False)
-        self.exp_speed_cb = QtWidgets.QCheckBox("Run CPU Speed Probe")
-        self.exp_speed_cb.setChecked(True)
-        self.exp_run_btn = QtWidgets.QPushButton("Export && Quantize")
-        self.exp_run_btn.clicked.connect(self._run_export_quantize)
-        for w in (
-            self.exp_int8_cb,
-            self.exp_quant_mode_combo,
-            self.exp_calib_method_combo,
-            self.exp_excl_cb,
-            self.exp_speed_cb,
-        ):
-            exp_opts.addWidget(w)
-        exp_opts.addStretch(1)
-        exp_opts.addWidget(self.exp_run_btn)
-        ev.addLayout(exp_opts)
-        layout.addWidget(exp_box)
-
-        # B. Post-Process Existing Pose Outputs
-        proc_box = QtWidgets.QGroupBox(
-            "B. Post-Process Pose Predictions (Track, Smooth, Clean && Render)"
-        )
-        pv = QtWidgets.QVBoxLayout(proc_box)
-        r_ps, self.proc_src_edit = self._build_path_row(
-            "Pose Source:", "LabelMe folder, SLEAP .slp/.h5, or DLC CSV/H5"
-        )
-        r_po, self.proc_out_edit = self._build_path_row(
-            "Output Folder:",
-            "Directory for cleaned/smoothed pose outputs",
-            allow_file=False,
-            allow_dir=True,
-        )
-        r_pv, self.proc_vid_edit = self._build_path_row(
-            "Optional Video (Render):",
-            "Source video for optional skeleton overlay rendering",
-            allow_dir=False,
-            file_filter="Video (*.mp4 *.avi *.mov *.mkv);;All Files (*)",
-        )
-        pv.addLayout(r_ps)
-        pv.addLayout(r_po)
-        pv.addLayout(r_pv)
-
-        pgrid = QtWidgets.QGridLayout()
-        pgrid.addWidget(QtWidgets.QLabel("Pipeline Mode:"), 0, 0)
-        self.proc_mode_combo = QtWidgets.QComboBox()
-        self.proc_mode_combo.addItem(
-            "Temporal Tracker + Confidence-Weighted One-Euro", "temporal"
-        )
-        self.proc_mode_combo.addItem(
-            "Offline Filter (Savitzky-Golay / Median + Gap Interp)", "filter"
-        )
-        pgrid.addWidget(self.proc_mode_combo, 0, 1)
-
-        pgrid.addWidget(QtWidgets.QLabel("Video FPS:"), 0, 2)
-        self.proc_fps_spin = QtWidgets.QDoubleSpinBox()
-        self.proc_fps_spin.setRange(1.0, 500.0)
-        self.proc_fps_spin.setValue(30.0)
-        pgrid.addWidget(self.proc_fps_spin, 0, 3)
-
-        self.proc_conf_oe_cb = QtWidgets.QCheckBox("Confidence-Weighted OE")
-        self.proc_conf_oe_cb.setChecked(True)
-        self.proc_viterbi_cb = QtWidgets.QCheckBox("Viterbi Heading (Solitary Only)")
-        self.proc_render_cb = QtWidgets.QCheckBox("Render Labeled Video")
-        self.proc_kin_cb = QtWidgets.QCheckBox("Compute Kinematics")
-        pgrid.addWidget(self.proc_conf_oe_cb, 1, 0)
-        pgrid.addWidget(self.proc_viterbi_cb, 1, 1)
-        pgrid.addWidget(self.proc_render_cb, 1, 2)
-        pgrid.addWidget(self.proc_kin_cb, 1, 3)
-        pv.addLayout(pgrid)
-
-        pbtn_row = QtWidgets.QHBoxLayout()
-        self.proc_run_btn = QtWidgets.QPushButton("Run Post-Processing")
-        self.proc_run_btn.clicked.connect(self._run_postprocess)
-        pbtn_row.addStretch(1)
-        pbtn_row.addWidget(self.proc_run_btn)
-        pv.addLayout(pbtn_row)
-        layout.addWidget(proc_box)
-
-        # C. Head-to-Head Model Benchmark
-        bench_box = QtWidgets.QGroupBox(
-            "C. Head-to-Head Model Benchmark (FastPose vs. SLEAP)"
-        )
-        bv = QtWidgets.QVBoxLayout(bench_box)
-        bgrid = QtWidgets.QGridLayout()
-        bgrid.addWidget(QtWidgets.QLabel("Benchmark Mode:"), 0, 0)
-        self.bench_mode_combo = QtWidgets.QComboBox()
-        self.bench_mode_combo.addItem(
-            "Synthetic Benchmark (Fast Smoke/Suite)", "synthetic"
-        )
-        self.bench_mode_combo.addItem("Real Video Temporal Split Benchmark", "video")
-        bgrid.addWidget(self.bench_mode_combo, 0, 1)
-
-        bgrid.addWidget(QtWidgets.QLabel("Synthetic Preset:"), 0, 2)
-        self.bench_preset_combo = QtWidgets.QComboBox()
-        for p in ("single_mouse", "multi_mouse", "all"):
-            self.bench_preset_combo.addItem(p, p)
-        bgrid.addWidget(self.bench_preset_combo, 0, 3)
-
-        bgrid.addWidget(QtWidgets.QLabel("Frames / Epochs:"), 1, 0)
-        fe_row = QtWidgets.QHBoxLayout()
-        self.bench_frames_spin = QtWidgets.QSpinBox()
-        self.bench_frames_spin.setRange(12, 1000)
-        self.bench_frames_spin.setValue(32)
-        self.bench_epochs_spin = QtWidgets.QSpinBox()
-        self.bench_epochs_spin.setRange(1, 200)
-        self.bench_epochs_spin.setValue(5)
-        fe_row.addWidget(self.bench_frames_spin)
-        fe_row.addWidget(self.bench_epochs_spin)
-        bgrid.addLayout(fe_row, 1, 1)
-
-        bgrid.addWidget(QtWidgets.QLabel("Input Size / Device:"), 1, 2)
-        sd_row = QtWidgets.QHBoxLayout()
-        self.bench_size_edit = QtWidgets.QLineEdit("160x160")
-        self.bench_device_combo = QtWidgets.QComboBox()
-        for d in ("auto", "cpu", "mps", "cuda"):
-            self.bench_device_combo.addItem(d, d)
-        sd_row.addWidget(self.bench_size_edit)
-        sd_row.addWidget(self.bench_device_combo)
-        bgrid.addLayout(sd_row, 1, 3)
-        bv.addLayout(bgrid)
-
-        r_bv, self.bench_vid_edit = self._build_path_row(
-            "Video (Real Mode):",
-            "Annotated .mp4 video (used when mode = Real Video)",
-            allow_dir=False,
-            file_filter="Video (*.mp4 *.avi *.mov *.mkv);;All Files (*)",
-        )
-        r_bo, self.bench_out_edit = self._build_path_row(
-            "Benchmark Output Dir:",
-            "Directory for benchmark_report.{json,csv,md}",
-            allow_file=False,
-            allow_dir=True,
-        )
-        bv.addLayout(r_bv)
-        bv.addLayout(r_bo)
-
-        bbtn_row = QtWidgets.QHBoxLayout()
-        self.bench_run_btn = QtWidgets.QPushButton("Run Benchmark")
-        self.bench_run_btn.clicked.connect(self._run_benchmark)
-        bbtn_row.addStretch(1)
-        bbtn_row.addWidget(self.bench_run_btn)
-        bv.addLayout(bbtn_row)
-
-        self.bench_table = QtWidgets.QTableWidget(0, 9)
-        self.bench_table.setHorizontalHeaderLabels(
-            [
-                "Model",
-                "Backend",
-                "Params",
-                "Size (MB)",
-                "Train (s)",
-                "FPS (b1/b8)",
-                "RMSE",
-                "OKS mAP",
-                "AP50",
-            ]
-        )
-        self.bench_table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
-        self.bench_table.horizontalHeader().setStretchLastSection(True)
-        self.bench_table.setMinimumHeight(130)
-        bv.addWidget(self.bench_table)
-        layout.addWidget(bench_box)
-
-        self.process_log = QtWidgets.QPlainTextEdit()
-        self.process_log.setReadOnly(True)
-        self.process_log.setMaximumHeight(110)
-        self.process_log.setPlaceholderText(
-            "Export, quantization, processing, and benchmark logs…"
-        )
-        layout.addWidget(self.process_log)
-        return page
-
-    # ------------------------------------------------------------------
-    # Tab 4: Results & Reports
-    # ------------------------------------------------------------------
-    def _build_report_tab(self) -> QtWidgets.QWidget:
-        page = QtWidgets.QWidget()
-        layout = QtWidgets.QVBoxLayout(page)
-        layout.setSpacing(8)
-
-        in_box = QtWidgets.QGroupBox("Unified Results Report Inputs")
-        iv = QtWidgets.QVBoxLayout(in_box)
-
-        title_row = QtWidgets.QHBoxLayout()
-        title_row.addWidget(QtWidgets.QLabel("Report Title:"))
-        self.rep_title_edit = QtWidgets.QLineEdit("Annolid FastPose Results Report")
-        title_row.addWidget(self.rep_title_edit, 1)
-        iv.addLayout(title_row)
-
-        r_run, self.rep_run_dir_edit = self._build_path_row(
-            "Trained Run Dir:",
-            "Optional run directory containing train_summary.json / val_evaluation.json",
-            allow_file=False,
-            allow_dir=True,
-        )
-        r_pred, self.rep_pred_edit = self._build_path_row(
-            "Predictions Source:",
-            "Optional predicted LabelMe folder, SLEAP, or DLC predictions",
-        )
-        r_gt, self.rep_gt_edit = self._build_path_row(
-            "Ground Truth (Optional):",
-            "Optional Ground Truth pose annotations for full accuracy + calibration metrics",
-        )
-        r_csv, self.rep_track_csv_edit = self._build_path_row(
-            "Tracking CSV (Optional):",
-            "Optional ground-truth tracking CSV for ID switch & centroid metrics",
-            allow_dir=False,
-            file_filter="CSV (*.csv);;All Files (*)",
-        )
-        r_bj, self.rep_bench_json_edit = self._build_path_row(
-            "Benchmark JSON (Optional):",
-            "Optional benchmark_report.json to include model comparisons",
-            allow_dir=False,
-            file_filter="JSON (*.json);;All Files (*)",
-        )
-        r_out, self.rep_out_dir_edit = self._build_path_row(
-            "Report Output Dir:",
-            "Directory for fastpose_report.html, .md, .json, and CSVs",
-            allow_file=False,
-            allow_dir=True,
-        )
-        for row in (r_run, r_pred, r_gt, r_csv, r_bj, r_out):
-            iv.addLayout(row)
-
-        opts = QtWidgets.QHBoxLayout()
-        self.rep_kin_cb = QtWidgets.QCheckBox("Include Kinematics Bundle")
-        self.rep_kin_cb.setChecked(True)
-        opts.addWidget(self.rep_kin_cb)
-        opts.addWidget(QtWidgets.QLabel("OKS sigma:"))
-        self.rep_sigma_spin = QtWidgets.QDoubleSpinBox()
-        self.rep_sigma_spin.setDecimals(3)
-        self.rep_sigma_spin.setRange(0.01, 0.50)
-        self.rep_sigma_spin.setSingleStep(0.01)
-        self.rep_sigma_spin.setValue(0.05)
-        opts.addWidget(self.rep_sigma_spin)
-        opts.addStretch(1)
-
-        self.rep_generate_btn = QtWidgets.QPushButton(
-            "Generate HTML / MD / JSON / CSV Report"
-        )
-        self.rep_generate_btn.setStyleSheet(
-            "background-color: #0d9488; color: white; font-weight: 700; padding: 6px 14px;"
-        )
-        self.rep_generate_btn.clicked.connect(self._run_generate_report)
-        self.rep_open_html_btn = QtWidgets.QPushButton("Open HTML Report")
-        self.rep_open_html_btn.setEnabled(False)
-        self.rep_open_html_btn.clicked.connect(self._open_report_html)
-        self.rep_open_dir_btn = QtWidgets.QPushButton("Open Folder")
-        self.rep_open_dir_btn.setEnabled(False)
-        self.rep_open_dir_btn.clicked.connect(
-            lambda: self._open_local_path(
-                self._last_report_outcome.output_dir
-                if self._last_report_outcome is not None
-                else ""
-            )
-        )
-        opts.addWidget(self.rep_generate_btn)
-        opts.addWidget(self.rep_open_html_btn)
-        opts.addWidget(self.rep_open_dir_btn)
-        iv.addLayout(opts)
-        layout.addWidget(in_box)
-
-        self.rep_kpi_label = QtWidgets.QLabel(
-            "Generate a report to inspect KPIs, per-keypoint accuracy, convergence curves, and kinematics."
-        )
-        self.rep_kpi_label.setWordWrap(True)
-        self.rep_kpi_label.setStyleSheet(
-            "background: #f0fdfa; color: #0f172a; border: 1px solid #0d9488; "
-            "border-radius: 6px; padding: 8px 10px; font-weight: 600;"
-        )
-        layout.addWidget(self.rep_kpi_label)
-
-        self.rep_preview = QtWidgets.QTextBrowser()
-        self.rep_preview.setMinimumHeight(240)
-        self.rep_preview.setOpenExternalLinks(True)
-        self.rep_preview.setPlaceholderText("Generated report summary preview…")
-        layout.addWidget(self.rep_preview, 1)
-        return page
 
     # ------------------------------------------------------------------
     # Context & Discovery Helpers
@@ -1137,10 +222,18 @@ class FastPoseStudioWidget(QtWidgets.QWidget):
             if info.best_val_rmse_px is not None
             else ""
         )
+        tags: List[str] = []
+        if str(getattr(info, "subpixel_mode", "")).lower() == "dark":
+            tags.append("DARK")
+        if bool(getattr(info, "use_repvgg_heads", False)):
+            tags.append("RepVGG")
+        if bool(getattr(info, "compact_heads", False)):
+            tags.append("Compact")
+        tag_txt = f" · [{'+'.join(tags)}]" if tags else ""
         self.infer_model_info_label.setText(
             f"Backbone: {info.backbone} · Mode: {info.mode} · "
             f"Input: {info.input_size[0]}x{info.input_size[1]} · "
-            f"Size: {info.size_mb:.2f} MB · Keypoints: {len(info.keypoints)}{rmse_txt}"
+            f"Size: {info.size_mb:.2f} MB · Keypoints: {len(info.keypoints)}{tag_txt}{rmse_txt}"
         )
         if info.run_dir and not self.rep_run_dir_edit.text().strip():
             self.rep_run_dir_edit.setText(info.run_dir)
@@ -1165,6 +258,28 @@ class FastPoseStudioWidget(QtWidgets.QWidget):
         self.train_epochs_spin.setValue(int(preset["epochs"]))
         self.train_batch_spin.setValue(int(preset["batch_size"]))
         self.train_lr_spin.setValue(float(preset["lr"]))
+        self.train_sppf_cb.setChecked(bool(preset.get("use_sppf", True)))
+        self.train_v4_repvgg_cb.setChecked(
+            bool(
+                preset.get("use_repvgg_heads", True) or preset.get("adaptive_ema", True)
+            )
+        )
+        self.train_compact_relu_cb.setChecked(
+            bool(
+                preset.get("compact_heads", False)
+                or preset.get("single_v4_loss", False)
+            )
+        )
+        self.train_v3_scale_oks_cb.setChecked(
+            bool(
+                preset.get("predict_scale", False)
+                or preset.get("scale_normalized_loss", False)
+                or preset.get("fuse_hrnet_s32", False)
+            )
+        )
+        self.train_polinv_cb.setChecked(
+            float(preset.get("polarity_invert_prob", 0.0) or 0.0) > 0.0
+        )
         self.train_export_onnx_cb.setChecked(bool(preset["export_onnx"]))
         self.train_quantize_int8_cb.setChecked(bool(preset["quantize_int8"]))
         self.train_preset_note_label.setText(str(preset.get("note") or ""))
@@ -1422,19 +537,37 @@ class FastPoseStudioWidget(QtWidgets.QWidget):
             else "unknown"
         )
         rec_hw = f"{summary.recommended_input_hw[0]}x{summary.recommended_input_hw[1]}"
+        span_frac = getattr(summary, "median_animal_span_frac", None)
+        span_txt = f" · Span: {span_frac * 100.0:.1f}% frame" if span_frac else ""
+        regime_txt = str(getattr(summary, "regime_recommendation", "") or "").strip()
+        regime_suffix = f"\nRegime Guide: {regime_txt}" if regime_txt else ""
         self.train_source_info_label.setText(
             f"[{summary.source_kind.upper()}] {summary.num_samples} samples "
             f"({summary.num_negative_frames} negative) · Mode: {summary.detected_mode} · "
             f"{len(summary.keypoints)} keypoints ({', '.join(summary.keypoints[:6])}"
-            f"{'…' if len(summary.keypoints) > 6 else ''}) · Native: {hw_txt} -> Rec: {rec_hw} · "
-            f"{summary.orientation_summary}"
+            f"{'…' if len(summary.keypoints) > 6 else ''}) · Native: {hw_txt} -> Rec: {rec_hw}"
+            f"{span_txt} · {summary.orientation_summary}{regime_suffix}"
         )
+        if span_frac is not None and span_frac < 0.07:
+            self.train_source_info_label.setStyleSheet(
+                "background: #fffbeb; color: #92400e; border: 1px solid #f59e0b; "
+                "border-radius: 6px; padding: 6px 8px; font-weight: 600;"
+            )
+        else:
+            self.train_source_info_label.setStyleSheet("")
         if summary.pose_schema_path and not self.pose_schema_edit.text().strip():
             self.pose_schema_edit.setText(summary.pose_schema_path)
-        self.train_input_size_edit.setText(rec_hw)
         idx_p = self.train_preset_combo.findData(summary.recommended_preset)
         if idx_p >= 0 and self.train_preset_combo.currentIndex() == 0:
             self.train_preset_combo.setCurrentIndex(idx_p)
+            preset_sz = str(
+                FASTPOSE_PRESETS.get(summary.recommended_preset, {}).get(
+                    "input_size", "auto"
+                )
+            ).lower()
+            if preset_sz == "auto":
+                self.train_input_size_edit.setText(rec_hw)
+        elif self.train_preset_combo.currentIndex() == 0:
             self.train_input_size_edit.setText(rec_hw)
         self.status_label.setText(
             f"Inspected {summary.num_samples} pose samples ({summary.detected_mode})."
@@ -1452,14 +585,30 @@ class FastPoseStudioWidget(QtWidgets.QWidget):
         self.loss_chart.set_chart_data(series=[], step_unit="epoch")
         self.rmse_chart.set_chart_data(series=[], step_unit="epoch")
 
+        backbone = str(self.train_backbone_combo.currentData() or "resnet18")
+        mode = str(self.train_mode_combo.currentData() or "auto")
+        use_v4_repvgg = bool(self.train_v4_repvgg_cb.isChecked())
+        use_compact_relu = bool(self.train_compact_relu_cb.isChecked())
+        use_v3_scale_oks = bool(self.train_v3_scale_oks_cb.isChecked())
+        use_polinv = bool(self.train_polinv_cb.isChecked())
+        transfer_on = bool(self.train_transfer_box.isChecked())
+        init_w = (
+            self.train_init_weights_edit.text().strip() or None if transfer_on else None
+        )
+        teacher_w = (
+            self.train_teacher_weights_edit.text().strip() or None
+            if transfer_on
+            else None
+        )
+
         req = FastPoseStudioTrainRequest(
             data_source=src,
             output_dir=self.train_out_edit.text().strip() or None,
             pose_schema=self._pose_schema_arg(),
-            backbone=str(self.train_backbone_combo.currentData() or "resnet18"),
+            backbone=backbone,
             variant=str(self.train_variant_combo.currentData() or "small"),
             pretrained=bool(self.train_pretrained_cb.isChecked()),
-            mode=str(self.train_mode_combo.currentData() or "auto"),
+            mode=mode,
             input_size=self.train_input_size_edit.text().strip() or "auto",
             epochs=int(self.train_epochs_spin.value()),
             batch_size=int(self.train_batch_spin.value()),
@@ -1482,6 +631,40 @@ class FastPoseStudioWidget(QtWidgets.QWidget):
                 0.18 if self.train_curled_aug_cb.isChecked() else 0.0
             ),
             local_contrast_prob=(0.35 if self.train_curled_aug_cb.isChecked() else 0.0),
+            kp_stride=4 if (use_v3_scale_oks and mode != "single") else 2,
+            kp_offset_max=1.55 if use_v3_scale_oks else 0.75,
+            predict_scale=use_v3_scale_oks and mode != "single",
+            fuse_hrnet_s32=(use_v3_scale_oks and backbone == "hrnet_w18_small_v2"),
+            subpixel_mode="dark",
+            unbiased_gaussian=True,
+            center_mode=(
+                "anatomical_centroid"
+                if (use_v3_scale_oks and mode != "single")
+                else "bbox"
+            ),
+            scale_normalized_loss=use_v3_scale_oks and mode != "single",
+            oks_weight=1.0 if (use_v3_scale_oks and mode != "single") else 0.0,
+            scale_weight=0.25 if (use_v3_scale_oks and mode != "single") else 0.0,
+            polarity_invert_prob=(
+                (0.25 if mode == "single" else 0.15) if use_polinv else 0.0
+            ),
+            bg_washout_prob=(0.0 if mode == "single" else 0.08) if use_polinv else 0.0,
+            head_act="relu" if (use_compact_relu and mode != "multi") else "silu",
+            use_repvgg_heads=use_v4_repvgg,
+            compact_heads=use_compact_relu and mode != "multi",
+            single_v4_loss=use_compact_relu and mode != "multi",
+            adaptive_ema=use_v4_repvgg,
+            init_weights=init_w,
+            init_mode=str(self.train_init_mode_combo.currentData() or "finetune"),
+            memory_replay=bool(transfer_on and self.train_memory_replay_cb.isChecked()),
+            replay_threshold=float(self.train_replay_thr_spin.value()),
+            balanced_group_sampling=bool(
+                transfer_on and self.train_balanced_groups_cb.isChecked()
+            ),
+            teacher_weights=teacher_w,
+            distill_weight=float(self.train_distill_weight_spin.value()),
+            distill_cwd_weight=float(self.train_distill_cwd_spin.value()),
+            distill_flip_tta=bool(self.train_distill_tta_cb.isChecked()),
         )
 
         def _job(progress_cb, cancel_ev):
@@ -1553,6 +736,7 @@ class FastPoseStudioWidget(QtWidgets.QWidget):
 
         max_f_raw = int(self.infer_max_frames_spin.value())
         max_a_raw = int(self.infer_max_animals_spin.value())
+        ort_t_raw = int(self.infer_ort_threads_spin.value())
         req = FastPoseStudioInferRequest(
             weights_path=weights,
             input_path=inp,
@@ -1560,9 +744,11 @@ class FastPoseStudioWidget(QtWidgets.QWidget):
             backend=str(self.infer_backend_combo.currentData() or "auto"),
             device=str(self.infer_device_combo.currentData() or "auto"),
             ort_provider=str(self.infer_provider_combo.currentData() or "auto"),
+            ort_num_threads=ort_t_raw if ort_t_raw > 0 else None,
             batch_size=int(self.infer_batch_spin.value()),
             score_threshold=float(self.infer_score_spin.value()),
             center_threshold=float(self.infer_center_spin.value()),
+            pose_rescore_alpha=float(self.infer_rescore_alpha_spin.value()),
             flip_tta=bool(self.infer_flip_tta_cb.isChecked()),
             max_frames=max_f_raw if max_f_raw > 0 else None,
             temporal_smooth=bool(self.infer_temporal_cb.isChecked()),
@@ -1626,6 +812,22 @@ class FastPoseStudioWidget(QtWidgets.QWidget):
         if self._last_infer_outcome is not None:
             self.openDirectoryRequested.emit(str(self._last_infer_outcome.output_dir))
 
+    def _sync_export_quant_controls(self) -> None:
+        do_i8 = bool(self.exp_int8_cb.isChecked())
+        qmode = str(self.exp_quant_mode_combo.currentData() or "ptq_a8w8")
+        is_qat = do_i8 and qmode == "cle_qat"
+        self.exp_quant_mode_combo.setEnabled(do_i8)
+        self.exp_calib_method_combo.setEnabled(do_i8)
+        self.exp_qat_epochs_spin.setEnabled(is_qat)
+        if is_qat:
+            self.exp_excl_cb.setToolTip(
+                "CLE + STE QAT always keeps leaf output heads in FP32 to preserve sub-pixel precision."
+            )
+        else:
+            self.exp_excl_cb.setToolTip(
+                "Keep HardSwish/HardSigmoid and output-head nodes in FP32 during static PTQ."
+            )
+
     def _run_export_quantize(self) -> None:
         ckpt = self.exp_ckpt_edit.text().strip()
         if not ckpt:
@@ -1643,8 +845,12 @@ class FastPoseStudioWidget(QtWidgets.QWidget):
         excl = excl_checked or (qmode == "ptq_a16w8")
         act_bits = 16 if qmode == "ptq_a16w8" else 8
         apply_cle = qmode == "cle_ptq"
-        qat_ep = 10 if (do_i8 and qmode == "cle_qat") else 0
-        excl_heads_only = excl_checked if qat_ep > 0 else False
+        qat_ep = (
+            int(self.exp_qat_epochs_spin.value())
+            if (do_i8 and qmode == "cle_qat")
+            else 0
+        )
+        excl_heads_only = True if qat_ep > 0 else False
         bench = bool(self.exp_speed_cb.isChecked())
 
         def _job(_progress, _cancel):
@@ -1899,7 +1105,9 @@ class FastPoseStudioDialog(QtWidgets.QDialog):
         parent: Optional[QtWidgets.QWidget] = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Annolid FastPose Studio (Train, Infer, Process & Reports)")
+        self.setWindowTitle(
+            "Annolid FastPose v4 Studio (Train, Infer, Process & Reports)"
+        )
         self.resize(1040, 780)
         self.setModal(False)
 
@@ -1919,3 +1127,12 @@ class FastPoseStudioDialog(QtWidgets.QDialog):
     def closeEvent(self, event) -> None:  # noqa: N802
         self.studio.shutdown_workers()
         super().closeEvent(event)
+
+
+__all__ = [
+    "FastPoseStudioDialog",
+    "FastPoseStudioTabsMixin",
+    "FastPoseStudioWidget",
+    "_FastPoseStudioWorker",
+    "_scroll_wrap",
+]

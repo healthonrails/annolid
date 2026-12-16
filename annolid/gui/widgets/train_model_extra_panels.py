@@ -586,7 +586,9 @@ class TrainModelExtraPanelsMixin:
     # -------------------- Config getters
     def get_fastpose_train_options(self) -> Dict[str, Any]:
         """Return Annolid FastPose training options."""
+        preset_key = str(getattr(self, "fastpose_preset", "") or "").strip()
         return {
+            "preset": preset_key if preset_key and preset_key != "custom" else None,
             "backbone": str(self.fastpose_backbone or "resnet18"),
             "variant": str(self.fastpose_variant or "small"),
             "mode": str(self.fastpose_mode or "auto"),

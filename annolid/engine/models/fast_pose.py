@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+from typing import Optional, Tuple
 
 from annolid.engine.registry import ModelPluginBase, register_model
 from annolid.utils.runs import allocate_run_dir, shared_runs_root
@@ -14,8 +15,8 @@ from annolid.utils.runs import allocate_run_dir, shared_runs_root
 class FastPosePlugin(ModelPluginBase):
     name = "fast_pose"
     description = (
-        "Annolid FastPose: single-pass sub-pixel pose estimation (SimCC/DSNT + "
-        "single-stage CenterPose) with fused PyTorch & ONNX Runtime inference."
+        "Annolid FastPose v4: single-pass sub-pixel pose estimation (DARK + SimCC/CenterPose, "
+        "TrueRepConv3x3, adaptive EMA, Flip-TTA KD) with fused PyTorch & P-core CPU INT8 ONNX."
     )
     required_capabilities = ("ml",)
     train_required_capabilities = ("training",)
@@ -35,20 +36,53 @@ class FastPosePlugin(ModelPluginBase):
         (
             "Model and features",
             (
+                "--preset",
                 "--pose-schema",
                 "--variant",
                 "--backbone",
                 "--pretrained",
+                "--no-pretrained",
+                "--mode",
+                "--input-size",
+                "--kp-stride",
+                "--no-sppf",
+                "--fuse-hrnet-s32",
+                "--head-act",
+                "--repvgg-heads",
+                "--compact-heads",
+                "--subpixel-mode",
+                "--predict-scale",
+                "--kp-offset-max",
+            ),
+        ),
+        (
+            "Transfer, replay and distillation",
+            (
                 "--init-weights",
                 "--init-mode",
                 "--memory-replay",
                 "--replay-threshold",
                 "--balanced-groups",
-                "--mode",
-                "--input-size",
+                "--teacher-weights",
+                "--distill-weight",
+                "--distill-cwd-weight",
+                "--no-distill-flip-tta",
+            ),
+        ),
+        (
+            "Preprocessing, augmentation and loss",
+            (
                 "--preprocess-mode",
                 "--anisotropic-scale-jitter",
                 "--local-contrast-prob",
+                "--polarity-invert-prob",
+                "--bg-washout-prob",
+                "--unbiased-gaussian",
+                "--center-mode",
+                "--scale-normalized-loss",
+                "--oks-weight",
+                "--scale-weight",
+                "--single-v4-loss",
             ),
         ),
         (
@@ -57,6 +91,8 @@ class FastPosePlugin(ModelPluginBase):
                 "--epochs",
                 "--batch",
                 "--lr",
+                "--no-adaptive-ema",
+                "--no-val-best",
                 "--device",
                 "--seed",
             ),
@@ -86,6 +122,8 @@ class FastPosePlugin(ModelPluginBase):
             (
                 "--backend",
                 "--device",
+                "--ort-provider",
+                "--ort-threads",
                 "--batch",
             ),
         ),
@@ -94,9 +132,12 @@ class FastPosePlugin(ModelPluginBase):
             (
                 "--score-threshold",
                 "--center-threshold",
+                "--pose-rescore-alpha",
                 "--flip-tta",
                 "--spatial-pyramid",
                 "--temporal-smooth",
+                "--confidence-weighted",
+                "--viterbi-heading",
                 "--appearance-reid",
                 "--max-animals",
                 "--max-frames",
@@ -104,14 +145,19 @@ class FastPosePlugin(ModelPluginBase):
         ),
         (
             "Saving and reporting",
-            ("--json",),
+            (
+                "--no-ndjson",
+                "--no-tracking-csv",
+                "--json",
+            ),
         ),
     )
     train_examples = (
-        "annolid-run train fast_pose --data ./dataset --output ./run_fastpose --backbone resnet18 --pretrained --epochs 35",
+        "annolid-run train fast_pose --data ./dataset --output ./run_fastpose --preset multi_v4_hrnet --device auto",
+        "annolid-run train fast_pose --data ./oft_dataset --output ./run_oft_v4 --preset single_v4_accuracy --device auto",
     )
     predict_examples = (
-        "annolid-run predict fast_pose --weights ./run_fastpose/best.pt --input ./video.mp4 --out ./preds --temporal-smooth",
+        "annolid-run predict fast_pose --weights ./run_fastpose/best_int8.onnx --input ./video.mp4 --out ./preds --backend onnx --temporal-smooth --appearance-reid --max-animals 2",
     )
 
     def add_train_args(self, parser: argparse.ArgumentParser) -> None:
@@ -119,6 +165,21 @@ class FastPosePlugin(ModelPluginBase):
             "--data",
             required=True,
             help="Pose dataset path (LabelMe dir, SLEAP .slp/.h5, DLC CSV/H5, or COCO JSON).",
+        )
+        parser.add_argument(
+            "--preset",
+            choices=(
+                "single_cpu_fast",
+                "single_v4_accuracy",
+                "multi_v4_hrnet",
+                "multi_peak_accuracy",
+                "insect_compact",
+                "offline_scratch",
+            ),
+            default=None,
+            help=(
+                "Optional FastPose v4 Deployment Regime preset (explicit CLI flags override preset values)."
+            ),
         )
         parser.add_argument(
             "--pose-schema",
@@ -140,8 +201,8 @@ class FastPosePlugin(ModelPluginBase):
         parser.add_argument(
             "--variant",
             choices=("nano", "small", "base"),
-            default="small",
-            help="Backbone size preset (default: small).",
+            default=None,
+            help="Backbone size preset (default: small, or preset value).",
         )
         parser.add_argument(
             "--backbone",
@@ -153,16 +214,21 @@ class FastPosePlugin(ModelPluginBase):
                 "hrnet_w18_small_v2",
                 "hrnet_w32",
             ),
-            default="repres",
+            default=None,
             help=(
                 "Encoder backbone: 'repres', 'resnet18', 'shufflenet_v2' (CPU-fast), "
-                "'mobilenet_v3_small', 'hrnet_w18_small_v2', or 'hrnet_w32' (default: repres)."
+                "'mobilenet_v3_small', 'hrnet_w18_small_v2', or 'hrnet_w32' (default: repres, or preset value)."
             ),
         )
         parser.add_argument(
             "--pretrained",
             action="store_true",
-            help="Initialize supported backbones (e.g. resnet18) from ImageNet weights.",
+            help="Initialize supported backbones (e.g. resnet18, hrnet_w18_small_v2) from ImageNet weights.",
+        )
+        parser.add_argument(
+            "--no-pretrained",
+            action="store_true",
+            help="Explicitly disable ImageNet pretraining even when --preset enables it.",
         )
         parser.add_argument(
             "--init-weights",
@@ -194,14 +260,97 @@ class FastPosePlugin(ModelPluginBase):
         parser.add_argument(
             "--mode",
             choices=("auto", "single", "multi"),
-            default="auto",
+            default=None,
             help="Single-animal or multi-animal mode (default: auto-detected from data).",
         )
         parser.add_argument(
             "--input-size",
             type=str,
-            default="256",
-            help="Input resolution divisible by 16: integer (e.g. '256') or 'HxW' (e.g. '192x320').",
+            default=None,
+            help="Input resolution divisible by 16: 'auto', integer (e.g. '256'), or 'HxW' (e.g. '192x320').",
+        )
+        parser.add_argument(
+            "--kp-stride",
+            type=int,
+            choices=(2, 4),
+            default=None,
+            help="Keypoint heatmap stride: 2 (single-animal default) or 4 (v3/v4 multi-animal).",
+        )
+        parser.add_argument(
+            "--no-sppf",
+            action="store_true",
+            help="Disable stride-16 SPPF block (recommended for v3/v4 HRNet and compact edge heads).",
+        )
+        parser.add_argument(
+            "--fuse-hrnet-s32",
+            action="store_true",
+            help="Fuse HRNet-W18s stage-4 stride-32 branch into s16 (+3.4 pp OKS@0.10 on MARS).",
+        )
+        parser.add_argument(
+            "--head-act",
+            choices=("silu", "relu"),
+            default=None,
+            help="Head activation function: 'silu' (default) or 'relu' (v4 compact single-animal INT8).",
+        )
+        parser.add_argument(
+            "--repvgg-heads",
+            action="store_true",
+            help="Enable v4 TrueRepConv3x3 (3x3+1x1+IdBN) head blocks fused into single 3x3 Conv at export.",
+        )
+        parser.add_argument(
+            "--compact-heads",
+            action="store_true",
+            help="Enable leaner v4 compact edge heads (eliminates global DSNT overhead in single-animal mode).",
+        )
+        parser.add_argument(
+            "--single-v4-loss",
+            action="store_true",
+            help="Enable conflict-free v4 single-animal supervision (heatmap + SimCC + chirality).",
+        )
+        parser.add_argument(
+            "--subpixel-mode",
+            choices=("centroid", "dark"),
+            default=None,
+            help="Sub-pixel decoding convention persisted in checkpoint: 'centroid' (v2) or 'dark' (v3/v4).",
+        )
+        parser.add_argument(
+            "--unbiased-gaussian",
+            action="store_true",
+            help="Use unbiased continuous-coordinate DARK Gaussian heatmap targets.",
+        )
+        parser.add_argument(
+            "--predict-scale",
+            action="store_true",
+            help="Enable v3 2-channel instance scale prediction head for scale-adaptive snapping.",
+        )
+        parser.add_argument(
+            "--kp-offset-max",
+            type=float,
+            default=None,
+            help="Maximum local keypoint offset radius in stride units (0.75 legacy, 1.55 v3/v4).",
+        )
+        parser.add_argument(
+            "--center-mode",
+            choices=("bbox", "anatomical_centroid"),
+            default=None,
+            help="Multi-animal center target definition: 'bbox' or 'anatomical_centroid' (v3/v4).",
+        )
+        parser.add_argument(
+            "--scale-normalized-loss",
+            action="store_true",
+            help="Enable v3 scale-normalized multi-animal center/offset regression loss.",
+        )
+        parser.add_argument(
+            "--oks-weight",
+            type=float,
+            default=None,
+            help="Weight for v3 soft-OKS pose regression loss (e.g. 1.0).",
+        )
+        parser.add_argument(
+            "--scale-weight",
+            type=float,
+            default=None,
+            help="Weight for v3 instance scale regression loss (e.g. 0.25).",
         )
         parser.add_argument(
             "--preprocess-mode",
@@ -230,13 +379,69 @@ class FastPosePlugin(ModelPluginBase):
             ),
         )
         parser.add_argument(
-            "--epochs", type=int, default=40, help="Training epochs (default: 40)."
+            "--polarity-invert-prob",
+            type=float,
+            default=None,
+            help=(
+                "Training-time figure-ground polarity inversion probability for white-coat rescue "
+                "(0 inference cost; e.g. 0.15 multi, 0.25 single)."
+            ),
         )
         parser.add_argument(
-            "--batch", type=int, default=16, help="Batch size (default: 16)."
+            "--bg-washout-prob",
+            type=float,
+            default=None,
+            help="Training-time bright-coat IR background washout probability (e.g. 0.08).",
         )
         parser.add_argument(
-            "--lr", type=float, default=2.5e-3, help="Peak learning rate."
+            "--teacher-weights",
+            default=None,
+            help="Optional frozen FastPose (.pt) teacher checkpoint for v4 Flip-TTA / CWD distillation.",
+        )
+        parser.add_argument(
+            "--distill-weight",
+            type=float,
+            default=None,
+            help="Distillation KL/MSE loss weight when --teacher-weights is set (default: 0.5).",
+        )
+        parser.add_argument(
+            "--distill-cwd-weight",
+            type=float,
+            default=None,
+            help="Channel-wise spatial distillation (CWD) weight when --teacher-weights is set (default: 0.5).",
+        )
+        parser.add_argument(
+            "--no-distill-flip-tta",
+            action="store_true",
+            help="Disable horizontal-flip UDP TTA on the frozen teacher during distillation.",
+        )
+        parser.add_argument(
+            "--epochs",
+            type=int,
+            default=None,
+            help="Training epochs (default: 40, or preset value).",
+        )
+        parser.add_argument(
+            "--batch",
+            type=int,
+            default=None,
+            help="Batch size (default: 16, or preset value).",
+        )
+        parser.add_argument(
+            "--lr",
+            type=float,
+            default=None,
+            help="Peak learning rate (default: 2.5e-3, or preset value).",
+        )
+        parser.add_argument(
+            "--no-adaptive-ema",
+            action="store_true",
+            help="Disable v4 adaptive small-dataset EMA decay scaling (reverts to fixed gamma=0.99).",
+        )
+        parser.add_argument(
+            "--no-val-best",
+            action="store_true",
+            help="Save deterministic last.pt as best.pt (zero validation-leakage protocol).",
         )
         parser.add_argument(
             "--device", default="auto", help="Device: auto, cpu, cuda, mps."
@@ -278,6 +483,18 @@ class FastPosePlugin(ModelPluginBase):
             "--device", default="auto", help="Device: auto, cpu, cuda, mps."
         )
         parser.add_argument(
+            "--ort-provider",
+            choices=("auto", "cpu", "coreml", "cuda"),
+            default="auto",
+            help="ONNX Runtime execution provider: auto, cpu (P-core pinned), coreml, or cuda (default: auto).",
+        )
+        parser.add_argument(
+            "--ort-threads",
+            type=int,
+            default=None,
+            help="Optional ONNX Runtime intra-op CPU thread cap (default: auto P-core count).",
+        )
+        parser.add_argument(
             "--batch", type=int, default=8, help="Batch size (default: 8)."
         )
         parser.add_argument(
@@ -291,6 +508,12 @@ class FastPosePlugin(ModelPluginBase):
             type=float,
             default=0.35,
             help="Multi-animal center detection threshold (default: 0.35).",
+        )
+        parser.add_argument(
+            "--pose-rescore-alpha",
+            type=float,
+            default=0.25,
+            help="v4 pose-quality confidence rescoring exponent alpha in [0, 1] (default: 0.25; 0 disables).",
         )
         parser.add_argument(
             "--flip-tta",
@@ -307,6 +530,16 @@ class FastPosePlugin(ModelPluginBase):
             "--temporal-smooth",
             action="store_true",
             help="Enable Hungarian track linking + One-Euro temporal smoothing on video inference.",
+        )
+        parser.add_argument(
+            "--confidence-weighted",
+            action="store_true",
+            help="Weight One-Euro temporal smoothing by per-keypoint confidence score.",
+        )
+        parser.add_argument(
+            "--viterbi-heading",
+            action="store_true",
+            help="Enable 2-state Viterbi heading smoothing (recommended for solitary open-field assays only).",
         )
         parser.add_argument(
             "--appearance-reid",
@@ -328,11 +561,83 @@ class FastPosePlugin(ModelPluginBase):
             default=None,
             help="Optional max video frames to process.",
         )
+        parser.add_argument(
+            "--no-ndjson",
+            action="store_true",
+            help="Disable streaming *_annotations.ndjson output during video inference.",
+        )
+        parser.add_argument(
+            "--no-tracking-csv",
+            action="store_true",
+            help="Disable *_tracking.csv output during video inference.",
+        )
         parser.add_argument("--json", action="store_true", help="Emit JSON summary.")
+
+    def _probe_auto_input_hw(self, data_path: Path, *, mode: str) -> Tuple[int, int]:
+        """Probe native frame dimensions for ``--input-size auto`` (parity with Studio)."""
+        import cv2
+        from annolid.pose.dataset import recommend_input_size
+
+        native_hw: Optional[Tuple[int, int]] = None
+        video_exts = {".mp4", ".avi", ".mov", ".mkv", ".webm", ".m4v", ".mpg", ".mpeg"}
+        img_exts = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
+        try:
+            if data_path.is_file() and data_path.suffix.lower() in video_exts:
+                cap = cv2.VideoCapture(str(data_path))
+                try:
+                    ok, frame = cap.read()
+                    if ok and frame is not None:
+                        native_hw = (int(frame.shape[0]), int(frame.shape[1]))
+                finally:
+                    cap.release()
+            elif data_path.is_dir():
+                for candidate in sorted(data_path.rglob("*")):
+                    if candidate.is_file() and candidate.suffix.lower() in img_exts:
+                        img = cv2.imread(str(candidate), cv2.IMREAD_COLOR)
+                        if img is not None:
+                            native_hw = (int(img.shape[0]), int(img.shape[1]))
+                            break
+        except Exception:
+            native_hw = None
+        if native_hw is not None:
+            target_long = 384 if (mode == "multi" and max(native_hw) >= 640) else 256
+            return recommend_input_size(native_hw, target_long_side=target_long)
+        return (192, 320) if mode == "multi" else (256, 256)
 
     def train(self, args: argparse.Namespace) -> int:
         from annolid.pose.dataset import PoseAugmentConfig
         from annolid.pose.trainer import FastPoseTrainConfig, train_fastpose
+        from annolid.services.fastpose_studio import FASTPOSE_PRESETS
+
+        preset_key = getattr(args, "preset", None)
+        preset: dict = dict(FASTPOSE_PRESETS[preset_key]) if preset_key else {}
+
+        def _val(attr: str, fallback, preset_name: str | None = None):
+            v = getattr(args, attr, None)
+            if v is not None:
+                return v
+            pkey = preset_name or attr
+            if pkey in preset:
+                return preset[pkey]
+            return fallback
+
+        def _flag(
+            attr: str, fallback: bool = False, preset_name: str | None = None
+        ) -> bool:
+            if bool(getattr(args, attr, False)):
+                return True
+            pkey = preset_name or attr
+            if pkey in preset:
+                return bool(preset[pkey])
+            return bool(fallback)
+
+        backbone = str(_val("backbone", "repres"))
+        variant = str(_val("variant", "small"))
+        mode = str(_val("mode", "auto"))
+        if bool(getattr(args, "no_pretrained", False)):
+            pretrained = False
+        else:
+            pretrained = _flag("pretrained", False)
 
         if args.output:
             out_dir = Path(args.output).expanduser().resolve()
@@ -343,16 +648,18 @@ class FastPosePlugin(ModelPluginBase):
                 if args.runs_root
                 else shared_runs_root()
             )
-            backbone = str(getattr(args, "backbone", "repres") or "repres")
             out_dir = allocate_run_dir(
                 task="fast_pose",
-                model=f"{backbone}_{args.variant}",
+                model=f"{backbone}_{variant}",
                 runs_root=runs_root,
                 run_name=args.run_name,
             )
 
-        raw_sz = str(args.input_size or "256").strip().lower()
-        if "x" in raw_sz:
+        data_path = Path(str(args.data)).expanduser().resolve()
+        raw_sz = str(_val("input_size", "256") or "256").strip().lower()
+        if raw_sz == "auto":
+            in_hw = self._probe_auto_input_hw(data_path, mode=mode)
+        elif "x" in raw_sz:
             sh, sw = raw_sz.split("x", 1)
             in_hw = (
                 max(64, (int(sh) // 16) * 16),
@@ -363,19 +670,62 @@ class FastPosePlugin(ModelPluginBase):
             in_hw = (sz, sz)
         aniso = float(getattr(args, "anisotropic_scale_jitter", 0.0) or 0.0)
         lc_prob = float(getattr(args, "local_contrast_prob", 0.0) or 0.0)
+        pol_prob = float(_val("polarity_invert_prob", 0.0) or 0.0)
+        wash_prob = float(_val("bg_washout_prob", 0.0) or 0.0)
         aug_cfg = PoseAugmentConfig(
             anisotropic_scale_jitter=aniso,
             local_contrast_prob=lc_prob,
+            polarity_invert_prob=pol_prob,
+            bg_washout_prob=wash_prob,
+        )
+        use_sppf = (
+            False
+            if bool(getattr(args, "no_sppf", False))
+            else bool(preset.get("use_sppf", True))
+        )
+        adaptive_ema = (
+            False
+            if bool(getattr(args, "no_adaptive_ema", False))
+            else bool(preset.get("adaptive_ema", True))
+        )
+        is_explicit_single = mode == "single"
+        is_explicit_multi = mode == "multi"
+        raw_kp_stride = getattr(args, "kp_stride", None)
+        eff_kp_stride = (
+            int(raw_kp_stride)
+            if raw_kp_stride is not None
+            else (2 if is_explicit_single else int(preset.get("kp_stride", 2)))
+        )
+        eff_fuse_s32 = (
+            _flag("fuse_hrnet_s32", False) and backbone == "hrnet_w18_small_v2"
+        )
+        eff_predict_scale = (
+            False if is_explicit_single else _flag("predict_scale", False)
+        )
+        eff_scale_norm = (
+            False if is_explicit_single else _flag("scale_normalized_loss", False)
+        )
+        eff_oks_weight = 0.0 if is_explicit_single else float(_val("oks_weight", 0.0))
+        eff_scale_weight = (
+            0.0 if is_explicit_single else float(_val("scale_weight", 0.0))
+        )
+        eff_single_v4 = False if is_explicit_multi else _flag("single_v4_loss", False)
+        eff_compact = (
+            bool(getattr(args, "compact_heads", False))
+            if is_explicit_multi
+            else _flag("compact_heads", False)
         )
         cfg = FastPoseTrainConfig(
-            variant=str(args.variant),
-            backbone=str(getattr(args, "backbone", "repres")),
-            pretrained=bool(getattr(args, "pretrained", False)),
-            mode=str(args.mode),
+            variant=variant,
+            backbone=backbone,
+            pretrained=pretrained,
+            mode=mode,
             input_size=in_hw,
-            epochs=int(args.epochs),
-            batch_size=int(args.batch),
-            lr=float(args.lr),
+            kp_stride=eff_kp_stride,
+            use_sppf=use_sppf,
+            epochs=int(_val("epochs", 40)),
+            batch_size=int(_val("batch", 16, preset_name="batch_size")),
+            lr=float(_val("lr", 2.5e-3)),
             device=str(args.device or "auto"),
             seed=int(args.seed),
             augment=aug_cfg,
@@ -388,9 +738,30 @@ class FastPosePlugin(ModelPluginBase):
             preprocess_mode=str(
                 getattr(args, "preprocess_mode", "standard") or "standard"
             ),
+            kp_offset_max=float(_val("kp_offset_max", 0.75)),
+            predict_scale=eff_predict_scale,
+            fuse_hrnet_s32=eff_fuse_s32,
+            subpixel_mode=str(_val("subpixel_mode", "centroid")),
+            unbiased_gaussian=_flag("unbiased_gaussian", False),
+            center_mode=(
+                "bbox" if is_explicit_single else str(_val("center_mode", "bbox"))
+            ),
+            scale_normalized_loss=eff_scale_norm,
+            oks_weight=eff_oks_weight,
+            scale_weight=eff_scale_weight,
+            select_best_on_val=not bool(getattr(args, "no_val_best", False)),
+            head_act=str(_val("head_act", "silu")),
+            use_repvgg_heads=_flag(
+                "repvgg_heads", False, preset_name="use_repvgg_heads"
+            ),
+            compact_heads=eff_compact,
+            single_v4_loss=eff_single_v4,
+            adaptive_ema=adaptive_ema,
+            teacher_weights=getattr(args, "teacher_weights", None),
+            distill_weight=float(_val("distill_weight", 0.5)),
+            distill_cwd_weight=float(_val("distill_cwd_weight", 0.5)),
+            distill_flip_tta=not bool(getattr(args, "no_distill_flip_tta", False)),
         )
-
-        data_path = Path(str(args.data)).expanduser().resolve()
         video_exts = {".mp4", ".avi", ".mov", ".mkv", ".webm", ".m4v", ".mpg", ".mpeg"}
         if data_path.is_file() and data_path.suffix.lower() in video_exts:
             from annolid.pose.dataset import (
@@ -469,13 +840,25 @@ class FastPosePlugin(ModelPluginBase):
             if raw_pyr
             else None
         )
+        ort_threads_raw = getattr(args, "ort_threads", None)
         predictor = FastPosePredictor(
             args.weights,
             backend=str(args.backend or "auto"),
             device=str(args.device or "auto"),
+            ort_provider=str(getattr(args, "ort_provider", "auto") or "auto"),
+            ort_num_threads=(
+                int(ort_threads_raw)
+                if ort_threads_raw is not None and int(ort_threads_raw) > 0
+                else None
+            ),
             flip_tta=bool(getattr(args, "flip_tta", False)),
             score_threshold=float(args.score_threshold),
             center_threshold=float(args.center_threshold),
+            pose_rescore_alpha=float(
+                getattr(args, "pose_rescore_alpha", 0.25)
+                if getattr(args, "pose_rescore_alpha", None) is not None
+                else 0.25
+            ),
             spatial_pyramid_scales=pyr_scales,
         )
         in_path = Path(args.input).expanduser().resolve()
@@ -492,8 +875,12 @@ class FastPosePlugin(ModelPluginBase):
                 batch_size=int(args.batch),
                 max_frames=args.max_frames,
                 temporal_smooth=bool(getattr(args, "temporal_smooth", False)),
+                confidence_weighted=bool(getattr(args, "confidence_weighted", False)),
+                viterbi_heading=bool(getattr(args, "viterbi_heading", False)),
                 appearance_reid=bool(getattr(args, "appearance_reid", False)),
                 max_animals=getattr(args, "max_animals", None),
+                save_ndjson=not bool(getattr(args, "no_ndjson", False)),
+                save_tracking_csv=not bool(getattr(args, "no_tracking_csv", False)),
             )
         elif in_path.is_file():
             out_dir.mkdir(parents=True, exist_ok=True)

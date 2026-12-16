@@ -389,10 +389,12 @@ class TrainingWorkflowMixin:
         export_onnx: bool = True,
         seed: int = 42,
         pose_schema: Optional[str] = None,
+        preset: Optional[str] = None,
     ) -> bool:
         return _training_launcher_controller_for(self).launch_fastpose_training(
             data_path=data_path,
             out_dir=out_dir,
+            preset=preset,
             backbone=backbone,
             variant=variant,
             mode=mode,

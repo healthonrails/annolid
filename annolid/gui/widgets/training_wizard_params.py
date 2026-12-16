@@ -889,6 +889,11 @@ class ConfigureParametersPage(QtWidgets.QWizardPage):
 
         layout.addWidget(group)
         layout.addStretch()
+
+        idx_default = self.fastpose_preset_combo.findData("multi_peak_accuracy")
+        if idx_default >= 0:
+            self.fastpose_preset_combo.setCurrentIndex(idx_default)
+        self._on_fastpose_preset_changed()
         return widget
 
     def _mark_fastpose_preset_custom(self, *_args: Any) -> None:
@@ -1295,9 +1300,11 @@ class ConfigureParametersPage(QtWidgets.QWizardPage):
             )
 
         elif backend == "fast_pose":
+            preset_key = str(self.fastpose_preset_combo.currentData() or "custom")
             config.update(
                 {
                     "preset": self.fastpose_preset_combo.currentText(),
+                    "preset_key": preset_key,
                     "backbone": str(
                         self.fastpose_backbone_combo.currentData() or "resnet18"
                     ),

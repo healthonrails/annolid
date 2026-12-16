@@ -61,8 +61,9 @@ BACKEND_DESCRIPTIONS: Dict[str, str] = {
         "Accepts a YOLO data.yaml, a YOLO folder, or a COCO folder."
     ),
     "fast_pose": (
-        "High-speed sub-pixel single- & multi-animal pose estimation (SimCC/DSNT + CenterPose) "
-        "with fused ONNX export. Accepts LabelMe dirs, COCO keypoints, SLEAP (.slp/.h5), DLC, or annotated videos."
+        "High-speed sub-pixel single- & multi-animal pose estimation (FastPose v4 DARK + "
+        "SimCC/CenterPose, RepVGG heads, HRNet-W18s/ResNet-18/ShuffleNetV2) with fused CPU INT8 ONNX export. "
+        "Accepts LabelMe dirs, COCO keypoints, SLEAP (.slp/.h5), DLC, or annotated videos."
     ),
     "dino_kpseg": (
         "Self-supervised DINO backbone with lightweight pose/keypoint heads. "
@@ -96,10 +97,12 @@ MASKRCNN_ARCH_CHOICES: Tuple[Tuple[str, str], ...] = (
 )
 
 FASTPOSE_BACKBONE_CHOICES: Tuple[Tuple[str, str], ...] = (
-    ("ResNet-18 (Peak accuracy, ImageNet)", "resnet18"),
-    ("ShuffleNetV2 (Fastest CPU / INT8)", "shufflenet_v2"),
-    ("MobileNetV3-Small (Ultra-compact)", "mobilenet_v3_small"),
-    ("RepRes (Zero-download scratch)", "repres"),
+    ("HRNet-W18-Small-v2 (Multi/Panoptic Peak, 4.3M)", "hrnet_w18_small_v2"),
+    ("ResNet-18 (Balanced Multi / Single Peak, 3.0–3.2M)", "resnet18"),
+    ("ShuffleNetV2 (Fastest CPU / Sub-MB INT8, 0.4M)", "shufflenet_v2"),
+    ("MobileNetV3-Small (Ultra-Compact CLE+QAT, 0.3M)", "mobilenet_v3_small"),
+    ("HRNet-W32 (High-Capacity / Teacher, 29.3M)", "hrnet_w32"),
+    ("RepRes (Offline Zero-Download Scratch, 1.8M)", "repres"),
 )
 
 FASTPOSE_VARIANT_CHOICES: Tuple[Tuple[str, str], ...] = (
@@ -117,15 +120,28 @@ FASTPOSE_MODE_CHOICES: Tuple[Tuple[str, str], ...] = (
 FASTPOSE_INPUT_SIZE_CHOICES: Tuple[str, ...] = (
     "256",
     "192",
-    "320",
-    "384",
+    "192x256",
     "192x320",
     "224x384",
+    "320",
+    "384",
 )
 
 FASTPOSE_PRESET_SPECS: Dict[str, Dict[str, Any]] = {
+    "multi_v4_hrnet": {
+        "label": "Multi-Animal — Peak Accuracy v4 (HRNet-W18s s32 + RepVGG)",
+        "backbone": "hrnet_w18_small_v2",
+        "variant": "small",
+        "pretrained": True,
+        "mode": "multi",
+        "input_size": "192x320",
+        "epochs": 25,
+        "batch_size": 16,
+        "lr": 2.0e-3,
+        "export_onnx": True,
+    },
     "multi_peak_accuracy": {
-        "label": "Multi-Animal — Peak Accuracy (ResNet-18)",
+        "label": "Multi-Animal — Fast Balanced v4 (ResNet-18 RepVGG)",
         "backbone": "resnet18",
         "variant": "small",
         "pretrained": True,
@@ -136,10 +152,22 @@ FASTPOSE_PRESET_SPECS: Dict[str, Dict[str, Any]] = {
         "lr": 2.0e-3,
         "export_onnx": True,
     },
-    "single_cpu_fast": {
-        "label": "Single Animal — Fastest CPU (ShuffleNetV2)",
-        "backbone": "shufflenet_v2",
+    "single_v4_accuracy": {
+        "label": "Single Animal — Peak Accuracy v4 (ResNet-18 Compact)",
+        "backbone": "resnet18",
         "variant": "small",
+        "pretrained": True,
+        "mode": "single",
+        "input_size": "192x256",
+        "epochs": 30,
+        "batch_size": 16,
+        "lr": 2.0e-3,
+        "export_onnx": True,
+    },
+    "single_cpu_fast": {
+        "label": "Single Animal — Fastest CPU v4 (ShuffleNetV2 Compact)",
+        "backbone": "shufflenet_v2",
+        "variant": "nano",
         "pretrained": True,
         "mode": "single",
         "input_size": "192",
@@ -149,7 +177,7 @@ FASTPOSE_PRESET_SPECS: Dict[str, Dict[str, Any]] = {
         "export_onnx": True,
     },
     "insect_compact": {
-        "label": "Insect / Tiny ROI — Compact (MobileNetV3-Small)",
+        "label": "Ultra-Compact Edge — MobileNetV3-Small (CLE+QAT Ready)",
         "backbone": "mobilenet_v3_small",
         "variant": "small",
         "pretrained": True,
@@ -161,13 +189,13 @@ FASTPOSE_PRESET_SPECS: Dict[str, Dict[str, Any]] = {
         "export_onnx": True,
     },
     "offline_scratch": {
-        "label": "Offline Scratch — No Pretrained Weights (RepRes-nano)",
+        "label": "Offline Scratch — Zero Downloads (RepRes-nano v4)",
         "backbone": "repres",
         "variant": "nano",
         "pretrained": False,
         "mode": "auto",
         "input_size": "256",
-        "epochs": 40,
+        "epochs": 35,
         "batch_size": 16,
         "lr": 2.5e-3,
         "export_onnx": True,
@@ -1221,6 +1249,7 @@ def build_fastpose_train_command(
     *,
     data_path: str | Path,
     output_dir: str | Path,
+    preset: Optional[str] = None,
     backbone: str = "resnet18",
     variant: str = "small",
     mode: str = "auto",
@@ -1245,18 +1274,27 @@ def build_fastpose_train_command(
         "fast_pose",
         f"--data={resolved_data}",
         f"--output={resolved_out}",
-        f"--backbone={str(backbone or 'resnet18').strip().lower()}",
-        f"--variant={str(variant or 'small').strip().lower()}",
-        f"--mode={str(mode or 'auto').strip().lower()}",
-        f"--input-size={str(input_size or '256').strip()}",
-        f"--epochs={max(1, int(epochs))}",
-        f"--batch={max(1, int(batch_size))}",
-        f"--lr={float(lr)}",
-        f"--device={normalize_cli_device(device)}",
-        f"--seed={int(seed)}",
     ]
+    preset_key = str(preset or "").strip()
+    if preset_key and preset_key != "custom" and preset_key in FASTPOSE_PRESET_SPECS:
+        cmd.append(f"--preset={preset_key}")
+    cmd.extend(
+        [
+            f"--backbone={str(backbone or 'resnet18').strip().lower()}",
+            f"--variant={str(variant or 'small').strip().lower()}",
+            f"--mode={str(mode or 'auto').strip().lower()}",
+            f"--input-size={str(input_size or '256').strip()}",
+            f"--epochs={max(1, int(epochs))}",
+            f"--batch={max(1, int(batch_size))}",
+            f"--lr={float(lr)}",
+            f"--device={normalize_cli_device(device)}",
+            f"--seed={int(seed)}",
+        ]
+    )
     if pretrained:
         cmd.append("--pretrained")
+    elif preset_key and preset_key in FASTPOSE_PRESET_SPECS:
+        cmd.append("--no-pretrained")
     if not export_onnx:
         cmd.append("--no-onnx")
     if pose_schema and str(pose_schema).strip():
