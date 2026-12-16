@@ -241,6 +241,8 @@ def _run_tex_compile(
         cwd=work_dir,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
         timeout=timeout_sec,
     )
@@ -256,6 +258,8 @@ def _run_tex_compile(
             cwd=work_dir,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=timeout_sec,
         )
@@ -273,6 +277,8 @@ def _run_tex_compile(
             cwd=work_dir,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=timeout_sec,
         )

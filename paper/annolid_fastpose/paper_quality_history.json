@@ -89,6 +89,26 @@
       "p2_open": 0,
       "decision": "Strong Recommend to Publish",
       "notes": "Unanimous 8/8 Strong Recommend to Publish (mean 9.49/10, +4.05 vs R1 5.44/10, 0 P0 / 0 P1 / 0 P2). Clean-room arXiv tarball verified (24p local = 24p cleanroom, 10 files, 222 KB)."
+    },
+    {
+      "round_id": "round-5-v4-edge-final",
+      "date": "2026-12-16",
+      "git_rev": "77f11e2d",
+      "expert_count": 6,
+      "scores": {
+        "R1_Edge_ML_Code": 9.6,
+        "R2_Math_Stats": 9.4,
+        "R3_Baselines_Controls": 9.3,
+        "R4_CPU_Systems": 9.5,
+        "R5_Figures_Presentation": 9.6,
+        "R6_Citations_Governance": 9.7
+      },
+      "panel_mean": 9.52,
+      "p0_open": 0,
+      "p1_open": 0,
+      "p2_open": 0,
+      "decision": "Strong Recommend to Publish",
+      "notes": "Post-v4 2-round adversarial peer review (Round 5 audit panel mean 7.42/10 -> root-cause code/benchmark/equation/stats/figure revisions -> Round 6 sign-off panel unanimous 6/6 Strong Recommend to Publish, mean 9.52/10, 0 P0 / 0 P1 / 0 P2 after closing final micro-polishes). Fixed _shift_x_left_torch UDP flip sign bug, restored exact v3 0.38/30.0 base snap parity, added 1.5s thermal cooldowns + in-session YOLO11n profiling + per_seed archives + p_holm_sf + unconfounded train-only Holm rows, aligned all v4 equations 1-to-1 with source code, upgraded Figure 1 & added Figure 7, and verified clean-room arXiv tarball (31p local = 31p cleanroom, 11 files, 267.9 KB)."
     }
   ],
   "snapshots": [
@@ -217,6 +237,38 @@
         "leak_hits": 0,
         "non_ascii_files": 0,
         "figure_pdfs": 6,
+        "figure_errors": 0
+      }
+    },
+    {
+      "label": "camera-ready-v2-fastpose-v4",
+      "timestamp_utc": "2026-12-16T08:55:25Z",
+      "git_rev": "77f11e2d",
+      "title": "FastPose: Scale- and Polarity-Invariant Single-Stage Animal Pose Estimation and Identity Auditing",
+      "gates": {
+        "audit_primary": true,
+        "audit_citations": true,
+        "audit_prose_math": true,
+        "audit_title_style": true,
+        "audit_arxiv": true,
+        "style_arxiv": true,
+        "edition_sync": true,
+        "audit_figures": true
+      },
+      "metrics": {
+        "abstract_words": 198,
+        "bib_cited": 45,
+        "bib_defined": 45,
+        "citation_errors": 0,
+        "citation_warnings": 0,
+        "prose_errors": 0,
+        "prose_warnings": 0,
+        "style_errors": 0,
+        "unescaped_percents": 0,
+        "tabular_mismatches": 0,
+        "leak_hits": 0,
+        "non_ascii_files": 0,
+        "figure_pdfs": 7,
         "figure_errors": 0
       }
     }

@@ -1,4 +1,4 @@
-\begin{thebibliography}{41}
+\begin{thebibliography}{45}
 \providecommand{\natexlab}[1]{#1}
 \providecommand{\url}[1]{\texttt{#1}}
 \expandafter\ifx\csname urlstyle\endcsname\relax
@@ -194,6 +194,46 @@ Glenn Jocher and Jing Qiu.
 \newblock Ultralytics {YOLO11}.
 \newblock \url{https://github.com/ultralytics/ultralytics}, 2024.
 
+\bibitem[Burt and Adelson(1983)]{burt1983laplacian}
+Peter~J. Burt and Edward~H. Adelson.
+\newblock The {Laplacian} pyramid as a compact image code.
+\newblock \emph{IEEE Transactions on Communications}, 31\penalty0 (4):\penalty0
+  532--540, 1983.
+\newblock \doi{10.1109/TCOM.1983.1095851}.
+
+\bibitem[Ding et~al.(2021)Ding, Zhang, Ma, Han, Ding, and Sun]{ding2021repvgg}
+Xiaohan Ding, Xiangyu Zhang, Ningning Ma, Jungong Han, Guiguang Ding, and Jian
+  Sun.
+\newblock {RepVGG}: Making {VGG}-style {ConvNets} great again.
+\newblock In \emph{Proceedings of the IEEE/CVF Conference on Computer Vision
+  and Pattern Recognition (CVPR)}, pages 13733--13742, 2021.
+\newblock \doi{10.1109/CVPR46437.2021.01352}.
+
+\bibitem[Yang et~al.(2023)Yang, Zeng, Yuan, and Li]{yang2023dwpose}
+Zhendong Yang, Ailing Zeng, Chun Yuan, and Yu~Li.
+\newblock Effective whole-body pose estimation with two-stages distillation.
+\newblock In \emph{Proceedings of the IEEE/CVF International Conference on
+  Computer Vision (ICCV) Workshops}, pages 4210--4220, 2023.
+\newblock \doi{10.1109/ICCVW60793.2023.00455}.
+
+\bibitem[Shu et~al.(2021)Shu, Liu, Gao, Yan, and Shen]{shu2021cwd}
+Changyong Shu, Yifan Liu, Jianfei Gao, Zheng Yan, and Chunhua Shen.
+\newblock Channel-wise knowledge distillation for dense prediction.
+\newblock In \emph{Proceedings of the IEEE/CVF International Conference on
+  Computer Vision (ICCV)}, pages 5311--5320, 2021.
+\newblock \doi{10.1109/ICCV48922.2021.00526}.
+
+\bibitem[Furlanello et~al.(2018)Furlanello, Lipton, Tschannen, Itti, and
+  Anandkumar]{furlanello2018bornagain}
+Tommaso Furlanello, Zachary~C. Lipton, Michael Tschannen, Laurent Itti, and
+  Anima Anandkumar.
+\newblock Born again neural networks.
+\newblock In \emph{Proceedings of the 35th International Conference on Machine
+  Learning (ICML)}, volume~80 of \emph{Proceedings of Machine Learning
+  Research}, pages 1607--1616, 2018.
+\newblock \doi{10.48550/arXiv.1805.04770}.
+\newblock URL \url{https://proceedings.mlr.press/v80/furlanello18a.html}.
+
 \bibitem[Biderman et~al.(2024)Biderman, Whiteway, Hurwitz, Greenspan, Lee,
   Vishnubhotla, Warren, Pedraja, Noone, Schartner, Huntenburg, Khanal, Meijer,
   Noel, Pan-Vazquez, Socha, Urai, {The International Brain Laboratory},
@@ -258,14 +298,6 @@ Jingdong Wang, Ke~Sun, Tianheng Cheng, Borui Jiang, Chaorui Deng, Yang Zhao,
 \newblock \emph{IEEE Transactions on Pattern Analysis and Machine
   Intelligence}, 43\penalty0 (10):\penalty0 3349--3364, 2021.
 \newblock \doi{10.1109/TPAMI.2020.2983686}.
-
-\bibitem[Ding et~al.(2021)Ding, Zhang, Ma, Han, Ding, and Sun]{ding2021repvgg}
-Xiaohan Ding, Xiangyu Zhang, Ningning Ma, Jungong Han, Guiguang Ding, and Jian
-  Sun.
-\newblock {RepVGG}: Making {VGG}-style {ConvNets} great again.
-\newblock In \emph{Proceedings of the IEEE/CVF Conference on Computer Vision
-  and Pattern Recognition (CVPR)}, pages 13733--13742, 2021.
-\newblock \doi{10.1109/CVPR46437.2021.01352}.
 
 \bibitem[Romero-Ferrero et~al.(2019)Romero-Ferrero, Bergomi, Hinz, Heras, and
   de~Polavieja]{romero2019idtrackerai}

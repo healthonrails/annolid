@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Strict deterministic JSON -> LaTeX number verifier for the Annolid FastPose v3 manuscript.
+"""Strict deterministic JSON -> LaTeX number verifier for the Annolid FastPose manuscript.
 
-Audits EVERY table cell across ALL 7 tables (Tables 1-6 + Appendix Table 7) and key
+Audits EVERY table cell across ALL 8 tables (Tables 1-7 + Appendix Table 8) and key
 headline numbers in prose across BOTH the 2-column journal manuscript
 (``paper/annolid_fastpose/annolid_fastpose.tex``) and the 1-column arXiv edition
 (``paper/annolid_fastpose/arxiv/main.tex``) against the single canonical source of truth
@@ -13,6 +13,7 @@ Returns exit code 0 iff zero discrepancies are found across both editions.
 
 from __future__ import annotations
 
+from decimal import Decimal, ROUND_HALF_UP
 import json
 from pathlib import Path
 import re
@@ -38,7 +39,20 @@ def _r(val: float, digits: int = 1) -> str:
     return round_half_up(float(val), digits)
 
 
+def _pct(val: float, digits: int = 1) -> str:
+    q = Decimal("1") if digits == 0 else Decimal("1." + "0" * digits)
+    return str((Decimal(str(float(val))) * 100).quantize(q, rounding=ROUND_HALF_UP))
+
+
+def _pct_diff(a: float, b: float, digits: int = 1) -> str:
+    q = Decimal("1") if digits == 0 else Decimal("1." + "0" * digits)
+    diff = (Decimal(str(float(a))) - Decimal(str(float(b)))) * 100
+    return str(diff.quantize(q, rounding=ROUND_HALF_UP))
+
+
 def _pm(m: Dict[str, Any], key: str, *, scale: float = 100.0, digits: int = 1) -> str:
+    if scale == 100.0:
+        return f"{_pct(m[key]['mean'], digits)}±{_pct(m[key]['sd'], digits)}"
     return f"{_r(m[key]['mean'] * scale, digits)}±{_r(m[key]['sd'] * scale, digits)}"
 
 
@@ -614,7 +628,190 @@ def verify_edition(suite: Dict[str, Any], tex_path: Path, edition: str) -> List[
             },
         )
 
-    # 7. Appendix Table 7 (tab:holm_appendix): Complete 31-row statistical summary audit
+    # 7. Table 7 (tab:v4_edge): FastPose v4 Zero-Retraining, 3-Seed MARS KD, & Matched 3-Seed OFT-13KP
+    s6 = suite.get("stage6_v4_edge")
+    if s6 is not None:
+        t_v4_rows = extract_table_rows(text, "tab:v4_edge")
+        zr_m = s6["zero_retraining_mars"]
+        zr_c = s6["zero_retraining_cross_corpus"]
+        hw6 = s6["hardware_v3_vs_v4_5repeat"]
+        tr6 = s6["trained_v4_3seed"]
+
+        # Block A: Zero-Retraining v4 Inference on Frozen v3 Checkpoints
+        zr_specs = [
+            ("MARS v3 R18 INT8", zr_m["v3_r18_int8"], "v4_zr_r18_int8_192x320", False),
+            (
+                "MARS v3 H18s INT8",
+                zr_m["v3_h18s_int8"],
+                "v4_zr_h18s_int8_192x320",
+                False,
+            ),
+            (
+                "MARS v3 Shuf INT8",
+                zr_m["v3_shuf_int8"],
+                "v4_zr_shuf_int8_192x320",
+                False,
+            ),
+            (
+                "MARS v3 MV3 QAT",
+                zr_m["v3_mv3_cle_qat"],
+                "v4_zr_mv3_cle_qat_192x320",
+                False,
+            ),
+            ("MARS N=400 H18s FP32", zr_m["v3_n400_h18s_fp32"], None, True),
+            (
+                "Panoptic 10-Lab IID H18s INT8",
+                zr_c["panoptic_10lab_iid_h18s_int8"],
+                None,
+                False,
+            ),
+            (
+                "maDLC Tri-Mouse LVO H18s FP32",
+                zr_c["trimouse_lvo_n53_h18s_fp32"],
+                None,
+                False,
+            ),
+        ]
+        for lbl, rec, hw_k, is_tta in zr_specs:
+            b, n = rec["v3_baseline"], rec["v4_zero_retrain"]
+            v3_o = _pct(b["bbox_oks_map_010"], 1)
+            v4_o = _pct(n["bbox_oks_map_010"], 1)
+            if is_tta:
+                tta_o = _pct(rec["v4_zero_retrain_flip_tta"]["bbox_oks_map_010"], 1)
+                col2 = f"{v4_o} ({tta_o})"
+            else:
+                d_o = _pct_diff(n["bbox_oks_map_010"], b["bbox_oks_map_010"], 1)
+                col2 = f"{v4_o} (+{d_o})"
+            col3 = (
+                f"{_pct(b['pck_020L_uncond'], 1)} \\to {_pct(n['pck_020L_uncond'], 1)}"
+            )
+            col4 = f"{_r(b['rmse_px'], 1)} \\to {_r(n['rmse_px'], 1)}"
+            if hw_k is not None:
+                b1, b8 = hw6[hw_k]["b1"], hw6[hw_k]["b8"]
+                row = find_table_row(t_v4_rows, lbl)
+                exp_sz = f"{_r(b1['size_mb'], 2)}MB"
+                if row is not None and exp_sz not in _norm_cell(row[0]):
+                    errors.append(
+                        f"[{edition}] tab:v4_edge(A) ({lbl}) col 0: expected {exp_sz} in {row[0]!r}"
+                    )
+                col5 = f"{_r(b1['pre_ms_mean'], 1)}/{_r(b1['fwd_ms_mean'], 1)}/{_r(b1['dec_ms_mean'], 1)} ({_r(b1['total_ms_mean'], 1)})"
+                col6 = f"{_r(b1['fps_mean'], 1)} / {_r(b8['fps_mean'], 1)}"
+            else:
+                col5, col6 = "--", "--"
+            _check_row_exact(
+                errors,
+                edition,
+                "tab:v4_edge(A)",
+                t_v4_rows,
+                lbl,
+                {1: v3_o, 2: col2, 3: col3, 4: col4, 5: col5, 6: col6},
+            )
+
+        # Block B: Zero-Val-Leakage 3-Seed MARS N=200 v4 Training
+        tr_det6 = s6["trained_v4_seed42_detail"]
+        mars_v4_specs = [
+            ("R18 Fixed EMA 0.99", "mars_r18_fixed_ema099", None),
+            ("R18 Adaptive EMA", "mars_r18_adaptive_ema", None),
+            (
+                "v4 Shuf Rep+KD 192",
+                "mars_v4_shuf_rep_kd40_192x320",
+                "v4_shuf_rep_kd_int8_192x320",
+            ),
+            (
+                "v4 Shuf Rep+KD 256",
+                "mars_v4_shuf_rep_kd40_256x448",
+                "v4_shuf_rep_kd_int8_256x448",
+            ),
+            (
+                "v4 H18s Rep+Self-KD",
+                "mars_v4_h18s_rep_selfkd_192x320",
+                "v4_h18s_rep_selfkd_int8_192x320",
+            ),
+        ]
+        for lbl, tr_k, hw_k in mars_v4_specs:
+            m = tr6[tr_k]
+            row = find_table_row(t_v4_rows, lbl)
+            exp_p = f"{_r(tr_det6[tr_k]['fused_parameters'] / 1e6, 2)}M"
+            if row is not None and exp_p not in _norm_cell(row[0]):
+                errors.append(
+                    f"[{edition}] tab:v4_edge(B) ({lbl}) col 0: expected {exp_p} in {row[0]!r}"
+                )
+            col2 = (
+                _pm(m["int8_pc_3seed"], "bbox_oks_map_010")
+                if hw_k is not None
+                else "--"
+            )
+            if hw_k is not None:
+                b1, b8 = hw6[hw_k]["b1"], hw6[hw_k]["b8"]
+                exp_sz = f"{_r(b1['size_mb'], 2)}MB"
+                if row is not None and exp_sz not in _norm_cell(row[0]):
+                    errors.append(
+                        f"[{edition}] tab:v4_edge(B) ({lbl}) col 0: expected {exp_sz} in {row[0]!r}"
+                    )
+                col5 = f"{_r(b1['pre_ms_mean'], 1)}/{_r(b1['fwd_ms_mean'], 1)}/{_r(b1['dec_ms_mean'], 1)} ({_r(b1['total_ms_mean'], 1)})"
+                col6 = f"{_r(b1['fps_mean'], 1)} / {_r(b8['fps_mean'], 1)}"
+            else:
+                col5, col6 = "--", "--"
+            _check_row_exact(
+                errors,
+                edition,
+                "tab:v4_edge(B)",
+                t_v4_rows,
+                lbl,
+                {
+                    1: _pm(m, "bbox_oks_map_010"),
+                    2: col2,
+                    3: _pm(m, "pck_020L_uncond"),
+                    4: _r(m["rmse_px"]["mean"], 1),
+                    5: col5,
+                    6: col6,
+                },
+            )
+
+        # Block C: Matched 3-Seed Single-Animal TVM5K OFT 13-KP
+        oft_v4_specs = [
+            ("v3 ShuffleV2 (0.36M", "oft13_v3_shuf", "v3_oft13_shuf_int8_192x256"),
+            (
+                "v4 ShuffleV2 Compact",
+                "oft13_v4_shuf_compact",
+                "v4_oft13_shuf_compact_int8_192x256",
+            ),
+            ("v3 ResNet-18 (3.02M", "oft13_v3_r18", "v3_oft13_r18_int8_192x256"),
+            (
+                "v4 ResNet-18 Compact",
+                "oft13_v4_r18_compact",
+                "v4_oft13_r18_compact_int8_192x256",
+            ),
+        ]
+        for lbl, tr_k, hw_k in oft_v4_specs:
+            m = tr6[tr_k]
+            b1, b8 = hw6[hw_k]["b1"], hw6[hw_k]["b8"]
+            row = find_table_row(t_v4_rows, lbl)
+            exp_p = f"{_r(tr_det6[tr_k]['fused_parameters'] / 1e6, 2)}M"
+            exp_sz = f"{_r(b1['size_mb'], 2)}MB"
+            if row is not None:
+                c0 = _norm_cell(row[0])
+                if exp_p not in c0 or exp_sz not in c0:
+                    errors.append(
+                        f"[{edition}] tab:v4_edge(C) ({lbl}) col 0: expected {exp_p} & {exp_sz} in {row[0]!r}"
+                    )
+            _check_row_exact(
+                errors,
+                edition,
+                "tab:v4_edge(C)",
+                t_v4_rows,
+                lbl,
+                {
+                    1: _pm(m, "bbox_oks_map_010"),
+                    2: _pm(m["int8_pc_3seed"], "bbox_oks_map_010"),
+                    3: _pm(m, "pck_020L_uncond"),
+                    4: f"{_r(m['rmse_px']['mean'], 1)} ({_r(m['p50_px']['mean'], 1)})",
+                    5: f"{_r(b1['pre_ms_mean'], 1)}/{_r(b1['fwd_ms_mean'], 1)}/{_r(b1['dec_ms_mean'], 1)} ({_r(b1['total_ms_mean'], 1)})",
+                    6: f"{_r(b1['fps_mean'], 1)} / {_r(b8['fps_mean'], 1)}",
+                },
+            )
+
+    # 8. Appendix Table 8 (tab:holm_appendix): Complete 47-row statistical summary audit
     t7_rows = extract_table_rows(text, "tab:holm_appendix")
     t7_checks = [
         (
@@ -711,6 +908,64 @@ def verify_edition(suite: Dict[str, Any], tex_path: Path, edition: str) -> List[
             ],
         ),
     ]
+    if s6 is not None:
+        s6_h = s6["paired_holm_family"]
+        t7_checks.extend(
+            [
+                ("Zero-Retrain MARS R18 INT8", s6_h["zr_mars_r18_int8_v4_vs_v3_oks"]),
+                ("Zero-Retrain MARS H18s INT8", s6_h["zr_mars_h18s_int8_v4_vs_v3_oks"]),
+                ("Zero-Retrain MARS Shuf INT8", s6_h["zr_mars_shuf_int8_v4_vs_v3_oks"]),
+                ("Zero-Retrain MARS MV3 QAT", s6_h["zr_mars_mv3_qat_v4_vs_v3_oks"]),
+                (
+                    "Zero-Retrain Panoptic IID",
+                    s6_h["zr_panoptic_iid_h18s_int8_v4_vs_v3_oks"],
+                ),
+                (
+                    "Zero-Retrain Tri-Mouse LVO",
+                    s6_h["zr_trimouse_lvo_h18s_v4_vs_v3_oks"],
+                ),
+                (
+                    "Mipmap vs. Naive Linear",
+                    s6_h["pre_mipmap_vs_naive_linear_r18_int8_oks"],
+                ),
+                (
+                    "MARS v4 Shuf Rep+KD 192",
+                    s6_h["train_mars_shuf_v4_kd_int8_vs_v3_int8_oks"],
+                ),
+                (
+                    "MARS v4 Shuf Rep+KD 256",
+                    s6_h["train_mars_shuf256_v4_kd_int8_vs_v3_int8_oks"],
+                ),
+                (
+                    "MARS v4 H18s Rep+Self-KD",
+                    s6_h["train_mars_h18s_v4_selfkd_int8_vs_v3_int8_oks"],
+                ),
+                (
+                    "MARS R18 Adaptive EMA",
+                    s6_h["train_mars_r18_adaptive_ema_vs_fixed099_oks"],
+                ),
+                ("OFT-13KP v4 Shuf Compact", s6_h["train_oft13_shuf_v4_vs_v3_pck"]),
+                ("OFT-13KP v4 R18 Compact", s6_h["train_oft13_r18_v4_vs_v3_pck"]),
+            ]
+        )
+        s6_to = s6.get("paired_train_only_vs_v4zr")
+        if s6_to:
+            t7_checks.extend(
+                [
+                    (
+                        "Train-Only MARS Shuf KD 192",
+                        s6_to["train_only_mars_shuf_kd40_192_vs_v4zr_oks"],
+                    ),
+                    (
+                        "Train-Only MARS Shuf KD 256",
+                        s6_to["train_only_mars_shuf_kd40_256_vs_v4zr_oks"],
+                    ),
+                    (
+                        "Train-Only MARS H18s Self-KD",
+                        s6_to["train_only_mars_h18s_selfkd_vs_v4zr_oks"],
+                    ),
+                ]
+            )
     for match_sub, v in t7_checks:
         row = find_table_row(t7_rows, match_sub, col=1)
         if row is None:
@@ -828,6 +1083,15 @@ def verify_edition(suite: Dict[str, Any], tex_path: Path, edition: str) -> List[
             "10.22002/D1.1991",
             "10.5281/zenodo.3608658",
             "10.5281/zenodo.5851157",
+            "8.42$\\times$",
+            "4.32$\\times$",
+            "69.5\\%",
+            "86.9\\%",
+            "50.8\\%",
+            "73.4\\%",
+            "73.5\\%",
+            "8/50",
+            "6/50",
         ],
     )
     # Guard against forbidden stale/overstated strings
@@ -848,6 +1112,10 @@ def verify_edition(suite: Dict[str, Any], tex_path: Path, edition: str) -> List[
         "12.6K",
         "from 85.4\\% to \\textbf{86.1\\%}",
         "[-0.000,",
+        "8.19$\\times$",
+        "4.33$\\times$",
+        "73--292",
+        "+5.0--8.6",
     ):
         if forbidden.lower() in text.lower():
             errors.append(
@@ -896,7 +1164,7 @@ def main() -> int:
         return 1
 
     print(
-        f"PASSED: 0 discrepancies across ALL 7 tables and headline prose in BOTH journal ({JOURNAL_TEX.name}) "
+        f"PASSED: 0 discrepancies across ALL 8 tables and headline prose in BOTH journal ({JOURNAL_TEX.name}) "
         f"and arXiv ({ARXIV_TEX.name}) editions against {SUITE_JSON.name}."
     )
     return 0

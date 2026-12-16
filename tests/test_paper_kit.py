@@ -722,7 +722,7 @@ def test_live_repo_papers_longitudinal_and_number_verification() -> None:
         assert {"main.tex", "arxiv.sty", "references.bib", "main.bbl"} <= names
         assert (
             sum(1 for n in names if n.startswith("figures/") and n.endswith(".pdf"))
-            == 6
+            == 7
         )
         assert not any(
             n.endswith((".aux", ".log", ".out", ".blg", ".png")) for n in names
