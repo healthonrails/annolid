@@ -1443,30 +1443,42 @@ class FastPosePredictor:
                         if pt.is_valid:
                             kp_scores.append(float(pt.score or 0.0))
                 if consensus[fi]:
-                    ref = consensus[fi][0]
-                    cand = insts[0]
-                    shared = [
-                        kn
-                        for kn in self.keypoint_names
-                        if kn in ref.keypoints
-                        and kn in cand.keypoints
-                        and ref.keypoints[kn].is_valid
-                        and cand.keypoints[kn].is_valid
-                    ]
-                    if shared:
-                        d_mean = float(
-                            np.mean(
-                                [
-                                    math.hypot(
-                                        float(ref.keypoints[kn].x)
-                                        - float(cand.keypoints[kn].x),
-                                        float(ref.keypoints[kn].y)
-                                        - float(cand.keypoints[kn].y),
-                                    )
-                                    for kn in shared
-                                ]
+                    refs = consensus[fi]
+                    pair_dists: List[Tuple[float, int, int]] = []
+                    for r_idx, ref in enumerate(refs):
+                        for c_idx, cand in enumerate(insts):
+                            shared = [
+                                kn
+                                for kn in self.keypoint_names
+                                if kn in ref.keypoints
+                                and kn in cand.keypoints
+                                and ref.keypoints[kn].is_valid
+                                and cand.keypoints[kn].is_valid
+                            ]
+                            if not shared:
+                                continue
+                            d_mean = float(
+                                np.mean(
+                                    [
+                                        math.hypot(
+                                            float(ref.keypoints[kn].x)
+                                            - float(cand.keypoints[kn].x),
+                                            float(ref.keypoints[kn].y)
+                                            - float(cand.keypoints[kn].y),
+                                        )
+                                        for kn in shared
+                                    ]
+                                )
                             )
-                        )
+                            pair_dists.append((d_mean, r_idx, c_idx))
+                    pair_dists.sort(key=lambda item: item[0])
+                    used_refs: set[int] = set()
+                    used_cands: set[int] = set()
+                    for d_mean, r_idx, c_idx in pair_dists:
+                        if r_idx in used_refs or c_idx in used_cands:
+                            continue
+                        used_refs.add(r_idx)
+                        used_cands.add(c_idx)
                         agree_sims.append(math.exp(-d_mean / 40.0))
 
             mean_conf = float(np.mean(kp_scores)) if kp_scores else 0.0
@@ -1765,7 +1777,12 @@ class FastPosePredictor:
         frame_embeddings: Dict[int, List[Optional[np.ndarray]]] = {}
         ndjson_lines: List[str] = []
         tracking_rows: List[Tuple[int, float, float, str, int, float]] = []
-        need_buffer_all = bool(temporal_smooth or appearance_reid)
+        need_buffer_all = bool(
+            temporal_smooth
+            or appearance_reid
+            or viterbi_heading
+            or (max_animals is not None)
+        )
         schema_edges = list(self.schema.base_edges())
         extract_app_fn = None
         if appearance_reid:
@@ -1879,6 +1896,7 @@ class FastPosePredictor:
 
         if need_buffer_all and collected_frames:
             from annolid.pose.temporal import (
+                correct_pose_heading_flips_viterbi,
                 link_pose_tracks_hungarian,
                 smooth_pose_dataset_temporal,
             )
@@ -1906,6 +1924,8 @@ class FastPosePredictor:
                     frame_embeddings=frame_embeddings if appearance_reid else None,
                     max_animals=max_animals,
                 )
+                if viterbi_heading:
+                    sm_ds = correct_pose_heading_flips_viterbi(sm_ds)
             for fr in sm_ds.frames:
                 payload = self._write_labelme_frame(
                     out_dir / f"{stem}_{int(fr.frame_index):09d}.json",

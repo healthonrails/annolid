@@ -1224,6 +1224,16 @@ def adapt_fastpose_to_video(
         blur_prob=0.05,
         cutout_prob=0.0,
     )
+    tr_cfg = (
+        payload.get("train_config")
+        if isinstance(payload.get("train_config"), dict)
+        else {}
+    )
+    unbiased_gaussian = bool(
+        tr_cfg.get("unbiased_gaussian", model_cfg.subpixel_mode == "dark")
+    )
+    center_mode = str(tr_cfg.get("center_mode") or "bbox")
+    kp_offset_max = float(tr_cfg.get("kp_offset_max", model_cfg.kp_offset_max))
     ds = FastPoseTorchDataset(
         adapt_samples,
         mode=model_cfg.mode,
@@ -1236,6 +1246,10 @@ def adapt_fastpose_to_video(
         cache_images=True,
         seed=int(seed),
         center_keypoint_indices=resolved_center_idx,
+        preprocess_mode=model_cfg.preprocess_mode,
+        unbiased_gaussian=unbiased_gaussian,
+        center_mode=center_mode,
+        kp_offset_max=kp_offset_max,
     )
     loader = DataLoader(
         ds,
@@ -1249,6 +1263,13 @@ def adapt_fastpose_to_video(
         skeleton_edges=model_cfg.skeleton_edges,
         input_hw=model_cfg.input_size,
         stride=model_cfg.stride,
+        scale_normalized_loss=bool(
+            tr_cfg.get("scale_normalized_loss", model_cfg.predict_scale)
+        ),
+        scale_weight=float(
+            tr_cfg.get("scale_weight", 0.25 if model_cfg.predict_scale else 0.0)
+        ),
+        oks_weight=float(tr_cfg.get("oks_weight", 0.0)),
     )
     optimizer = torch.optim.AdamW(model.parameters(), lr=float(lr), weight_decay=1e-4)
 

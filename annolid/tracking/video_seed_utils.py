@@ -113,6 +113,7 @@ def find_latest_tracked_frame_before(
             exc_info=True,
         )
 
+    best_disk_path: Optional[Path] = None
     try:
         for entry in os.scandir(video_result_folder):
             if not entry.is_file() or not entry.name.lower().endswith(".json"):
@@ -121,13 +122,16 @@ def find_latest_tracked_frame_before(
                 idx = int(get_frame_number_from_json(entry.name))
             except (ValueError, IndexError):
                 continue
-            if lower < idx < upper and (best_frame is None or idx > best_frame):
+            if lower < idx < upper and (best_frame is None or idx >= best_frame):
                 best_frame = idx
+                best_disk_path = Path(entry.path)
     except FileNotFoundError:
         return None
 
     if best_frame is None:
         return None
+    if best_disk_path is not None:
+        return best_frame, best_disk_path
     candidate_path = (
         video_result_folder / f"{video_result_folder.name}_{best_frame:09d}.json"
     )

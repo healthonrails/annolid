@@ -168,12 +168,22 @@ class BasePointTrackingProcessor(BasePointTracker):
             mode="cool",
             tracks_leave_trace=-1,
         )
-        if isinstance(video_source, list):
+        if isinstance(video_source, (list, np.ndarray)):
             import torch
 
-            video = torch.tensor(np.stack(video_source), device=self.device).permute(
-                0, 3, 1, 2
-            )[None]
+            arr = (
+                np.stack(video_source)
+                if isinstance(video_source, list)
+                else video_source
+            )
+            if arr.ndim == 4 and arr.shape[-1] in (1, 3, 4):
+                video = torch.as_tensor(arr, device=self.device).permute(0, 3, 1, 2)[
+                    None
+                ]
+            elif arr.ndim == 4:
+                video = torch.as_tensor(arr, device=self.device)[None]
+            else:
+                video = torch.as_tensor(arr, device=self.device)
             vis.visualize(
                 video,
                 tracks,

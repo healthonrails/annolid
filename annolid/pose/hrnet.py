@@ -858,6 +858,7 @@ class _TopDownCropDataset(Dataset):
                 if 0 <= a < self.num_keypoints and 0 <= b < self.num_keypoints:
                     kps[[a, b]] = kps[[b, a]]
                     dm[[a, b]] = dm[[b, a]]
+            vis_mask = kps[:, 2] > 0.0
         if do_vflip:
             crop_img = np.ascontiguousarray(crop_img[::-1, :, :])
             if np.any(vis_mask):

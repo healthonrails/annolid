@@ -66,6 +66,8 @@ class CoWTrackerProcessor(BasePointTrackingProcessor):
         )
         self.window_len = window_len
         self.stride = stride
+        self._incremental_saved = False
+        self._last_save_message = ""
 
     def load_model(self) -> "CoWTrackerWindowed":
         """Load CoWTracker model with lazy dependency import.
@@ -226,7 +228,8 @@ class CoWTrackerProcessor(BasePointTrackingProcessor):
         win_inf = model.windowed
         model_inner = model.model
         windows = win_inf.compute_windows(T_total)
-        first_frame = images[:, 0:1]
+        self._incremental_saved = False
+        self._last_save_message = ""
 
         # Prepare queries for sampling
         if self.queries is None:
@@ -239,6 +242,19 @@ class CoWTrackerProcessor(BasePointTrackingProcessor):
         if queries.ndim < 2 or queries.shape[0] == 0:
             raise RuntimeError("No query points loaded for CoWTracker.")
         N = queries.shape[0]
+        q_times = queries[:, 0]
+        finite_q = q_times[np.isfinite(q_times)]
+        if finite_q.size > 0:
+            q_local = int(
+                np.clip(
+                    round(float(np.median(finite_q))) - int(start_frame),
+                    0,
+                    max(0, T_total - 1),
+                )
+            )
+        else:
+            q_local = 0
+        first_frame = images[:, q_local : q_local + 1]
 
         # Process each window
         for window_idx, (start, end) in enumerate(windows):
@@ -384,10 +400,46 @@ class CoWTrackerProcessor(BasePointTrackingProcessor):
                 incremental_vis.dtype
             )
 
-        self.extract_frame_points(
+        self._last_save_message = self.extract_frame_points(
             incremental_tracks,
             incremental_vis,
             chunk_start_frame=global_start_frame + save_start,
+        )
+        self._incremental_saved = True
+
+    def _finalize_tracking(
+        self,
+        pred_tracks: torch.Tensor,
+        pred_visibility: torch.Tensor,
+        video_source: torch.Tensor | np.ndarray | list[np.ndarray],
+        *,
+        grid_query_frame: int,
+        need_visualize: bool,
+    ) -> str:
+        """Avoid redundant full-video re-saving after incremental window saves."""
+        if getattr(self, "_incremental_saved", False):
+            total_t = int(pred_tracks.shape[1]) if pred_tracks is not None else 0
+            if total_t > 0:
+                message = (
+                    f"Completed. Saved frames {int(self.start_frame)}-"
+                    f"{int(self.start_frame) + total_t - 1}"
+                )
+            else:
+                message = getattr(self, "_last_save_message", "") or "No frames saved"
+            if need_visualize:
+                self._visualize(
+                    tracks=pred_tracks,
+                    visibility=pred_visibility,
+                    video_source=video_source,
+                    query_frame=grid_query_frame,
+                )
+            return message
+        return super()._finalize_tracking(
+            pred_tracks,
+            pred_visibility,
+            video_source,
+            grid_query_frame=grid_query_frame,
+            need_visualize=need_visualize,
         )
 
     def _sample_final_outputs(

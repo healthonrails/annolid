@@ -723,7 +723,15 @@ class _HRNetEncoder(nn.Module):
             self.s32_proj = None
 
     def _run_stages(self, x: torch.Tensor) -> Tuple[torch.Tensor, List[torch.Tensor]]:
-        s2 = self.act1(self.bn1(self.conv1(x)))
+        in_h, in_w = int(x.shape[2]), int(x.shape[3])
+        pad_h = (32 - (in_h % 32)) % 32
+        pad_w = (32 - (in_w % 32)) % 32
+        if pad_h > 0 or pad_w > 0:
+            x_in = F.pad(x, (0, pad_w, 0, pad_h), mode="replicate")
+        else:
+            x_in = x
+
+        s2 = self.act1(self.bn1(self.conv1(x_in)))
         y = self.act2(self.bn2(self.conv2(s2)))
         y = self.layer1(y)
         xl = [t(y) for t in self.transition1]
@@ -738,7 +746,16 @@ class _HRNetEncoder(nn.Module):
             for i, t in enumerate(self.transition3)
         ]
         yl = self.stage4(xl)
-        return s2, list(yl)
+        out_streams = list(yl)
+        if pad_h > 0 or pad_w > 0:
+            s2 = s2[:, :, : max(1, (in_h + 1) // 2), : max(1, (in_w + 1) // 2)]
+            strides = (4, 8, 16, 32)
+            for idx, st in enumerate(strides):
+                if idx < len(out_streams):
+                    th = max(1, (in_h + st - 1) // st)
+                    tw = max(1, (in_w + st - 1) // st)
+                    out_streams[idx] = out_streams[idx][:, :, :th, :tw]
+        return s2, out_streams
 
     def forward_stage4(self, x: torch.Tensor) -> List[torch.Tensor]:
         """Return all four stage-4 parallel multi-resolution streams ``[s4, s8, s16, s32]``."""

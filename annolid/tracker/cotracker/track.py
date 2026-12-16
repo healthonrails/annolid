@@ -332,7 +332,12 @@ class CoTrackerProcessor(BasePointTrackingProcessor):
         del need_visualize
         model = self._ensure_model()
         total_vid_frames = self.video_loader.total_frames()
-        actual_end = self.end_frame if self.end_frame >= 0 else total_vid_frames - 1
+        if self.end_frame is None or int(self.end_frame) < 0:
+            actual_end = total_vid_frames - 1
+        else:
+            actual_end = min(int(self.end_frame), total_vid_frames - 1)
+        if actual_end < int(self.start_frame):
+            return f"Completed. Saved frames {self.start_frame}-{self.start_frame}"
         step_size = model.step
         min_window_size = step_size * 2
 
@@ -406,7 +411,10 @@ class CoTrackerProcessor(BasePointTrackingProcessor):
                 logger.info("CoTracker stop requested at frame %s", i)
                 break
 
-            frame = self.video_loader.load_frame(i)
+            try:
+                frame = self.video_loader.load_frame(i)
+            except KeyError:
+                frame = None
             if frame is None:
                 logger.warning("Failed to load frame %s, stopping", i)
                 break

@@ -27,6 +27,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field, replace
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -846,6 +847,7 @@ def compute_morph_net_loss(
     target_mask: Any,
     *,
     has_part_label: Optional[Any] = None,
+    sample_weights: Optional[Any] = None,
     silhouette_weight: float = 0.55,
     smoothness_weight: float = 0.08,
     jacobian_weight: float = 1.5,
@@ -894,6 +896,11 @@ def compute_morph_net_loss(
         sup_logits = logits[sup_mask]
         sup_targets = target_part_ids[sup_mask].long()
         sup_fg = tgt_m[sup_mask]
+        sup_weights = (
+            sample_weights[sup_mask].float().clamp(min=0.0)
+            if sample_weights is not None
+            else None
+        )
         ce_map = F.cross_entropy(sup_logits, sup_targets, weight=w, reduction="none")
         # Emphasize 3x3 anatomical part-transition boundaries inside foreground
         if float(boundary_weight) > 0.0:
@@ -901,9 +908,19 @@ def compute_morph_net_loss(
             y_max = F.max_pool2d(y_f, kernel_size=3, stride=1, padding=1)
             y_min = -F.max_pool2d(-y_f, kernel_size=3, stride=1, padding=1)
             bnd = ((y_max != y_min).float() * sup_fg).squeeze(1)
-            loss_ce = (ce_map * (1.0 + float(boundary_weight) * bnd)).mean()
+            ce_weighted_map = ce_map * (1.0 + float(boundary_weight) * bnd)
         else:
-            loss_ce = ce_map.mean()
+            ce_weighted_map = ce_map
+
+        if sup_weights is not None:
+            w_mean = sup_weights.mean()
+            if float(w_mean.detach().item()) > 0.0:
+                ce_per_sample = ce_weighted_map.mean(dim=(1, 2))
+                loss_ce = (ce_per_sample * sup_weights).mean()
+            else:
+                loss_ce = torch.zeros((), device=logits.device)
+        else:
+            loss_ce = ce_weighted_map.mean()
 
         probs = F.softmax(sup_logits, dim=1)
         tgt_oh = (
@@ -914,14 +931,31 @@ def compute_morph_net_loss(
         # Foreground-masked Soft Dice + Recall-weighted Tversky for tiny parts (snout/ear/tail)
         fg_probs = probs[:, 1:] * sup_fg
         fg_tgt = tgt_oh[:, 1:] * sup_fg
-        tp = (fg_probs * fg_tgt).sum(dim=(0, 2, 3))
-        fp = (fg_probs * (1.0 - fg_tgt)).sum(dim=(0, 2, 3))
-        fn = ((1.0 - fg_probs) * fg_tgt).sum(dim=(0, 2, 3))
-        dice_per_c = (2.0 * tp + 1.0) / (2.0 * tp + fp + fn + 1.0)
-        loss_dice = (1.0 - dice_per_c).mean()
-        tversky_per_c = (tp + 1.0) / (tp + 0.35 * fp + 0.65 * fn + 1.0)
-        loss_tversky = (1.0 - tversky_per_c).mean()
-        fg_dice_val = float(dice_per_c.mean().detach().item())
+        if sup_weights is not None:
+            w_mean = sup_weights.mean()
+            if float(w_mean.detach().item()) > 0.0:
+                sw_4d = sup_weights.view(-1, 1, 1, 1)
+                tp = (fg_probs * fg_tgt * sw_4d).sum(dim=(0, 2, 3))
+                fp = (fg_probs * (1.0 - fg_tgt) * sw_4d).sum(dim=(0, 2, 3))
+                fn = ((1.0 - fg_probs) * fg_tgt * sw_4d).sum(dim=(0, 2, 3))
+                dice_per_c = (2.0 * tp + 1.0) / (2.0 * tp + fp + fn + 1.0)
+                loss_dice = (1.0 - dice_per_c).mean() * w_mean
+                tversky_per_c = (tp + 1.0) / (tp + 0.35 * fp + 0.65 * fn + 1.0)
+                loss_tversky = (1.0 - tversky_per_c).mean() * w_mean
+                fg_dice_val = float(dice_per_c.mean().detach().item())
+            else:
+                loss_dice = torch.zeros((), device=logits.device)
+                loss_tversky = torch.zeros((), device=logits.device)
+                fg_dice_val = 0.0
+        else:
+            tp = (fg_probs * fg_tgt).sum(dim=(0, 2, 3))
+            fp = (fg_probs * (1.0 - fg_tgt)).sum(dim=(0, 2, 3))
+            fn = ((1.0 - fg_probs) * fg_tgt).sum(dim=(0, 2, 3))
+            dice_per_c = (2.0 * tp + 1.0) / (2.0 * tp + fp + fn + 1.0)
+            loss_dice = (1.0 - dice_per_c).mean()
+            tversky_per_c = (tp + 1.0) / (tp + 0.35 * fp + 0.65 * fn + 1.0)
+            loss_tversky = (1.0 - tversky_per_c).mean()
+            fg_dice_val = float(dice_per_c.mean().detach().item())
     else:
         loss_ce = torch.zeros((), device=logits.device)
         loss_dice = torch.zeros((), device=logits.device)
@@ -1201,8 +1235,10 @@ def export_morph_net_onnx(
                 del node.metadata_props[:]
             del om.metadata_props[:]
             onnx.save(om, tmp_name)
-        except Exception:
-            pass
+        except Exception as exc:
+            logging.getLogger(__name__).debug(
+                "Skipping optional ONNX metadata stripping for %s: %s", out_path, exc
+            )
         os.replace(tmp_name, str(out_path))
     except Exception:
         if os.path.exists(tmp_name):

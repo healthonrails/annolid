@@ -313,10 +313,14 @@ class TapNextOnnxProcessor(BasePointTrackingProcessor):
         if self._video_input.rank != 5:
             return 1
         if self._is_channels_last(shape):
-            return _clean_dim(shape[1]) or 1
-        if _clean_dim(shape[2]) == 3:
-            return _clean_dim(shape[1]) or 1
-        return _clean_dim(shape[2]) or 1
+            t_dim = _clean_dim(shape[1])
+        elif _clean_dim(shape[2]) == 3:
+            t_dim = _clean_dim(shape[1])
+        elif _clean_dim(shape[1]) == 3:
+            t_dim = _clean_dim(shape[2])
+        else:
+            t_dim = _clean_dim(shape[1]) or _clean_dim(shape[2])
+        return t_dim if t_dim is not None else 16
 
     def _resolve_query_capacity(self) -> int | None:
         assert self._query_input is not None
@@ -357,6 +361,8 @@ class TapNextOnnxProcessor(BasePointTrackingProcessor):
         if rank == 5:
             if self._is_channels_last(shape):
                 return clip[None, ...]
+            if _clean_dim(shape[1]) == 3 and _clean_dim(shape[2]) != 3:
+                return clip.transpose(3, 0, 1, 2)[None, ...]
             return clip.transpose(0, 3, 1, 2)[None, ...]
         if rank == 4:
             frame0 = clip[0]
@@ -772,11 +778,16 @@ class TapNextOnnxProcessor(BasePointTrackingProcessor):
                 description="TAPNext ONNX",
             )
             saved_until = chunk_start + len(frames) - 1
+            prev_queries_np = _as_numpy(current_queries, dtype=np.float32)
+            boundary_xy = tracks[-1].astype(np.float32)
+            finite_xy = np.all(np.isfinite(boundary_xy), axis=-1)
+            next_x = np.where(finite_xy, boundary_xy[:, 0], prev_queries_np[:, 1])
+            next_y = np.where(finite_xy, boundary_xy[:, 1], prev_queries_np[:, 2])
             next_queries_np = np.column_stack(
                 [
                     np.full((tracks.shape[1],), float(saved_until), dtype=np.float32),
-                    tracks[-1, :, 0].astype(np.float32),
-                    tracks[-1, :, 1].astype(np.float32),
+                    next_x.astype(np.float32),
+                    next_y.astype(np.float32),
                 ]
             )
             future_mask = original_seed_queries[:, 0] > float(saved_until)

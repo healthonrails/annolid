@@ -197,6 +197,32 @@ def _has_dynamic_temporal_axis(input_shape: list[Any], mode: str) -> bool:
     return not (isinstance(t_dim, int) and t_dim > 0)
 
 
+def _probe_onnx_input_shape(model_path: Path) -> list[Any] | None:
+    """Inspect the first ONNX graph input shape without constructing an ORT session."""
+    try:
+        import onnx  # type: ignore
+    except Exception:
+        return None
+    try:
+        model = onnx.load(str(model_path), load_external_data=False)
+        if not model.graph.input:
+            return None
+        tensor_type = model.graph.input[0].type.tensor_type
+        if not tensor_type.HasField("shape"):
+            return None
+        dims: list[Any] = []
+        for dim in tensor_type.shape.dim:
+            if dim.HasField("dim_value") and int(dim.dim_value) > 0:
+                dims.append(int(dim.dim_value))
+            elif dim.HasField("dim_param") and dim.dim_param:
+                dims.append(str(dim.dim_param))
+            else:
+                dims.append(None)
+        return dims if dims else None
+    except Exception:
+        return None
+
+
 def _select_onnx_providers(
     available_providers: list[str], *, input_shape: list[Any], input_mode: str
 ) -> list[str]:
@@ -263,6 +289,7 @@ class VideoMTOnnxVideoProcessor:
         self.input_width = 0
         self.temporal_window = 1
 
+        self._providers = self._preselect_initial_providers(self.model_path)
         self._session = self._build_session(self.model_path)
         self._initialize_input_layout(kwargs)
 
@@ -330,6 +357,35 @@ class VideoMTOnnxVideoProcessor:
                 f"Tried candidates: {candidates}. Download URL: {VIDEOMT_ONNX_URL}. "
                 f"Error: {exc}"
             ) from exc
+
+    def _preselect_initial_providers(self, model_path: Path) -> list[str]:
+        ort = _require_onnxruntime()
+        self._ort_available_providers = list(ort.get_available_providers() or [])
+        probed_shape = _probe_onnx_input_shape(model_path)
+        if probed_shape is not None:
+            try:
+                input_mode = _infer_videomt_input_mode(probed_shape)
+                return _select_onnx_providers(
+                    self._ort_available_providers,
+                    input_shape=probed_shape,
+                    input_mode=input_mode,
+                )
+            except Exception as exc:
+                logger.debug(
+                    "Falling back from probed VideoMT ONNX providers for shape %s: %s",
+                    probed_shape,
+                    exc,
+                )
+        # When `onnx` is unavailable to inspect input rank/shape ahead of time,
+        # avoid speculative CoreML initialization before `_initialize_input_layout`
+        # verifies whether the model is temporal.
+        available = set(self._ort_available_providers)
+        providers: list[str] = []
+        if "CUDAExecutionProvider" in available:
+            providers.append("CUDAExecutionProvider")
+        if "CPUExecutionProvider" in available or not providers:
+            providers.append("CPUExecutionProvider")
+        return providers
 
     def _build_session(self, model_path: Path):
         ort = _require_onnxruntime()

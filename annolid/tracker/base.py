@@ -97,6 +97,7 @@ class BasePointTracker(ABC):
 
         first_frame = self.video_loader.get_first_frame()
         if first_frame is None:
+            self.cleanup()
             raise RuntimeError(f"Video contains no frames: {video_path}")
         self.video_height, self.video_width, _ = first_frame.shape
 
@@ -111,6 +112,26 @@ class BasePointTracker(ABC):
             kwargs.get("track_polygon_grid_points", True)
         )
         self.polygon_grid_size = kwargs.get("polygon_grid_size")
+
+    def cleanup(self) -> None:
+        """Release the underlying video loader handle."""
+        loader = getattr(self, "video_loader", None)
+        if loader is not None and hasattr(loader, "release"):
+            try:
+                loader.release()
+            except Exception:
+                logger.debug(
+                    "Failed to release point tracker video_loader.", exc_info=True
+                )
+
+    def close(self) -> None:
+        self.cleanup()
+
+    def __enter__(self) -> "BasePointTracker":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.cleanup()
 
     @staticmethod
     def _select_device() -> "torch.device | str":

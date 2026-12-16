@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import shutil
-from typing import Dict, Optional, Sequence, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -230,6 +230,69 @@ def _collect_output_head_nodes(onnx_path: Path) -> list[str]:
         "head.vis_fc",
     )
     exclude: set[str] = set()
+    producer_of: Dict[str, Any] = {}
+    for node in graph.node:
+        for o in node.output:
+            if o:
+                producer_of[o] = node
+
+    # Reverse walk from every graph output through elementwise/activation/DSNT
+    # post-head ops up to (and including) the leaf Conv/Gemm/MatMul projections,
+    # guaranteeing zero FP32->INT8->FP32 ping-pong on Tanh/Softplus/DSNT subgraphs.
+    leaf_proj_ops = frozenset({"Conv", "Gemm", "MatMul", "ConvTranspose"})
+    head_passthrough_ops = frozenset(
+        {
+            "Tanh",
+            "Softplus",
+            "Sigmoid",
+            "Softmax",
+            "ReduceSum",
+            "ReduceMean",
+            "Mul",
+            "Add",
+            "Sub",
+            "Div",
+            "Concat",
+            "Reshape",
+            "Transpose",
+            "Unsqueeze",
+            "Squeeze",
+            "Flatten",
+            "Cast",
+            "Clip",
+            "Exp",
+            "Log",
+            "Slice",
+            "Gather",
+            "Shape",
+            "ConstantOfShape",
+            "Constant",
+            "Range",
+            "Identity",
+        }
+    )
+    visited_tensors: set[str] = set()
+    queue: list[str] = list(out_names)
+    while queue:
+        tensor_name = queue.pop()
+        if tensor_name in visited_tensors:
+            continue
+        visited_tensors.add(tensor_name)
+        prod = producer_of.get(tensor_name)
+        if prod is None:
+            continue
+        nname = str(prod.name or "")
+        if nname:
+            exclude.add(nname)
+        op_type = str(prod.op_type or "")
+        if op_type in leaf_proj_ops:
+            # Stop right after excluding the leaf projection Conv/Gemm itself.
+            continue
+        if op_type in head_passthrough_ops or any(o in out_names for o in prod.output):
+            for inp in prod.input:
+                if inp and inp not in visited_tensors:
+                    queue.append(inp)
+
     for node in graph.node:
         nname = str(node.name or "")
         if not nname:

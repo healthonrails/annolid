@@ -274,8 +274,8 @@ def finalize_strack_state(
     updated_tracked = joint_stracks(updated_tracked, refind_stracks)
     updated_lost = sub_stracks(lost_stracks, updated_tracked)
     updated_lost.extend(new_lost_stracks)
-    updated_lost = sub_stracks(updated_lost, removed_stracks)
     removed_stracks.extend(new_removed_stracks)
+    updated_lost = sub_stracks(updated_lost, removed_stracks)
     updated_tracked, updated_lost = remove_duplicate_stracks(
         updated_tracked, updated_lost
     )

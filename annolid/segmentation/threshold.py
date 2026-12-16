@@ -80,7 +80,7 @@ class InRange:
         previous_location: float array, instance's center in the previous frame
         current_location: float array, instance's center in the current frame
         """
-        if int(cv2.__version__[0] == 3):
+        if int(cv2.__version__.split(".")[0]) == 3:
             img, contours, hierarchy = cv2.findContours(
                 threshold.copy(), cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE
             )
@@ -134,92 +134,100 @@ class InRange:
 
     def run(self, video_file, min_area=70, max_area=150, draw_history=False):
         cap = cv2.VideoCapture(video_file)
-        cv2.namedWindow(self.window_name)
+        try:
+            cv2.namedWindow(self.window_name)
 
-        cv2.createTrackbar(
-            self.low_h_name,
-            self.window_name,
-            self.low_h,
-            self.max_value_h,
-            self.trackbar_on_low_h_event,
-        )
-        cv2.createTrackbar(
-            self.high_h_name,
-            self.window_name,
-            self.high_h,
-            self.max_value_h,
-            self.trackbar_on_high_h_event,
-        )
-        cv2.createTrackbar(
-            self.low_s_name,
-            self.window_name,
-            self.low_s,
-            self.max_value,
-            self.trackbar_on_low_s_event,
-        )
-        cv2.createTrackbar(
-            self.high_s_name,
-            self.window_name,
-            self.high_s,
-            self.max_value,
-            self.trackbar_on_high_s_event,
-        )
-        cv2.createTrackbar(
-            self.low_v_name,
-            self.window_name,
-            self.low_v,
-            self.max_value,
-            self.trackbar_on_low_v_event,
-        )
-        cv2.createTrackbar(
-            self.high_v_name,
-            self.window_name,
-            self.high_v,
-            self.max_value,
-            self.trackbar_on_high_v_event,
-        )
-
-        while True:
-            ret, frame = cap.read()
-            if frame is None:
-                break
-            blur = cv2.GaussianBlur(frame, (5, 5), 0)
-            gray_img = cv2.cvtColor(blur, cv2.COLOR_BGR2GRAY)
-            ret3, th3 = cv2.threshold(
-                gray_img, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
+            cv2.createTrackbar(
+                self.low_h_name,
+                self.window_name,
+                self.low_h,
+                self.max_value_h,
+                self.trackbar_on_low_h_event,
             )
-            frame_combined = cv2.bitwise_and(frame, frame, mask=th3)
-            frame_HSV = cv2.cvtColor(frame_combined, cv2.COLOR_BGR2HSV)
-            frame_threshold = cv2.inRange(
-                frame_HSV,
-                (self.low_h, self.low_s, self.low_v),
-                (self.high_h, self.high_s, self.high_v),
+            cv2.createTrackbar(
+                self.high_h_name,
+                self.window_name,
+                self.high_h,
+                self.max_value_h,
+                self.trackbar_on_high_h_event,
             )
-            kernel = np.ones((5, 5), np.uint8)
-            frame_threshold = cv2.morphologyEx(frame_threshold, cv2.MORPH_OPEN, kernel)
-
-            frame_threshold, contours, current_location, areas = self.detect_contours(
-                frame_threshold, frame_threshold, min_area, max_area, draw=True
+            cv2.createTrackbar(
+                self.low_s_name,
+                self.window_name,
+                self.low_s,
+                self.max_value,
+                self.trackbar_on_low_s_event,
             )
-            if current_location and areas:
-                self.location_history.append(current_location)
-                self.area_history.append(areas)
-            frame_combined = cv2.bitwise_and(
-                frame_combined, frame_combined, mask=frame_threshold
+            cv2.createTrackbar(
+                self.high_s_name,
+                self.window_name,
+                self.high_s,
+                self.max_value,
+                self.trackbar_on_high_s_event,
+            )
+            cv2.createTrackbar(
+                self.low_v_name,
+                self.window_name,
+                self.low_v,
+                self.max_value,
+                self.trackbar_on_low_v_event,
+            )
+            cv2.createTrackbar(
+                self.high_v_name,
+                self.window_name,
+                self.high_v,
+                self.max_value,
+                self.trackbar_on_high_v_event,
             )
 
-            if draw_history:
-                frame_combined = self.draw_contour_history(frame_combined)
+            while True:
+                ret, frame = cap.read()
+                if frame is None:
+                    break
+                blur = cv2.GaussianBlur(frame, (5, 5), 0)
+                gray_img = cv2.cvtColor(blur, cv2.COLOR_BGR2GRAY)
+                ret3, th3 = cv2.threshold(
+                    gray_img, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
+                )
+                frame_combined = cv2.bitwise_and(frame, frame, mask=th3)
+                frame_HSV = cv2.cvtColor(frame_combined, cv2.COLOR_BGR2HSV)
+                frame_threshold = cv2.inRange(
+                    frame_HSV,
+                    (self.low_h, self.low_s, self.low_v),
+                    (self.high_h, self.high_s, self.high_v),
+                )
+                kernel = np.ones((5, 5), np.uint8)
+                frame_threshold = cv2.morphologyEx(
+                    frame_threshold, cv2.MORPH_OPEN, kernel
+                )
 
-            cv2.imshow(self.window_name, frame_combined)
+                frame_threshold, contours, current_location, areas = (
+                    self.detect_contours(
+                        frame_threshold, frame_threshold, min_area, max_area, draw=True
+                    )
+                )
+                if current_location and areas:
+                    self.location_history.append(current_location)
+                    self.area_history.append(areas)
+                frame_combined = cv2.bitwise_and(
+                    frame_combined, frame_combined, mask=frame_threshold
+                )
 
-            key = cv2.waitKey(30)
-            if key == ord("q") or key == 27:
-                break
+                if draw_history:
+                    frame_combined = self.draw_contour_history(frame_combined)
 
-            if key == ord("r"):
-                self.location_history = []
-                self.area_history = []
+                cv2.imshow(self.window_name, frame_combined)
+
+                key = cv2.waitKey(30)
+                if key == ord("q") or key == 27:
+                    break
+
+                if key == ord("r"):
+                    self.location_history = []
+                    self.area_history = []
+        finally:
+            cap.release()
+            cv2.destroyAllWindows()
 
 
 if __name__ == "__main__":

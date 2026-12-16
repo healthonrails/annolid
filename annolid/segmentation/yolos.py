@@ -1155,6 +1155,7 @@ class InferenceProcessor:
                 return
             batch_frames = [item[1] for item in pending]
             batch_results: List[object] = []
+            batch_failed = False
             try:
                 raw_results = self.model.predict(batch_frames, **infer_kwargs)
                 if isinstance(raw_results, (list, tuple)):
@@ -1162,6 +1163,7 @@ class InferenceProcessor:
                 else:
                     batch_results = list(raw_results or [])
             except Exception as exc:
+                batch_failed = True
                 logger.error(
                     "Batched YOLO inference failed for frames %s..%s: %s",
                     pending[0][0],
@@ -1178,8 +1180,9 @@ class InferenceProcessor:
                     if idx_in_batch < len(batch_results)
                     else None
                 )
+                frame_failed = batch_failed or (res_obj is None)
                 annotations = []
-                if res_obj is not None:
+                if not frame_failed and res_obj is not None:
                     try:
                         annotations = self.extract_yolo_results(
                             res_obj,
@@ -1188,6 +1191,7 @@ class InferenceProcessor:
                             ),
                         )
                     except Exception as exc:
+                        frame_failed = True
                         logger.error(
                             "Failed extracting YOLO results at frame %s: %s",
                             f_idx,
@@ -1195,12 +1199,13 @@ class InferenceProcessor:
                             exc_info=True,
                         )
                 _write_annotated_frame(f_bgr, res_obj)
-                self.save_yolo_to_labelme(
-                    annotations,
-                    frame_shape,
-                    output_directory,
-                    frame_index=f_idx,
-                )
+                if not frame_failed:
+                    self.save_yolo_to_labelme(
+                        annotations,
+                        frame_shape,
+                        output_directory,
+                        frame_index=f_idx,
+                    )
                 self.frame_count += 1
                 processed_steps += 1
                 self._invoke_progress_callback(
@@ -1272,6 +1277,7 @@ class InferenceProcessor:
                     frame_shape = (frame.shape[0], frame.shape[1], 3)
                     annotations = []
                     res_obj = None
+                    frame_failed = False
                     try:
                         results = self._run_ultralytics_call(
                             frame,
@@ -1290,6 +1296,7 @@ class InferenceProcessor:
                                 ),
                             )
                     except Exception as exc:
+                        frame_failed = True
                         logger.error(
                             "YOLO inference failed at frame %s: %s",
                             frame_index,
@@ -1299,13 +1306,15 @@ class InferenceProcessor:
                         annotations = []
 
                     _write_annotated_frame(frame, res_obj)
-                    # Always write a store record (and optional JSON) to mark the frame as processed.
-                    self.save_yolo_to_labelme(
-                        annotations,
-                        frame_shape,
-                        output_directory,
-                        frame_index=frame_index,
-                    )
+                    # Only mark the frame as processed when inference succeeded so
+                    # skip_existing=True resumes retry failed frames instead of skipping them.
+                    if not frame_failed:
+                        self.save_yolo_to_labelme(
+                            annotations,
+                            frame_shape,
+                            output_directory,
+                            frame_index=frame_index,
+                        )
                     self.frame_count += 1
                     processed_steps += 1
                     self._invoke_progress_callback(

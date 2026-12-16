@@ -411,12 +411,18 @@ class _FastPoseQATHooks:
                     ):
                         bn_paired_convs.add(id(kids[i]))
             else:
-                conv_attr = getattr(mod, "conv", None)
-                bn_attr = getattr(mod, "bn", None)
-                if isinstance(conv_attr, nn.Conv2d) and isinstance(
-                    bn_attr, nn.BatchNorm2d
+                for cname, bname in (
+                    ("conv", "bn"),
+                    ("conv1", "bn1"),
+                    ("conv2", "bn2"),
+                    ("conv3", "bn3"),
                 ):
-                    bn_paired_convs.add(id(conv_attr))
+                    conv_attr = getattr(mod, cname, None)
+                    bn_attr = getattr(mod, bname, None)
+                    if isinstance(conv_attr, nn.Conv2d) and isinstance(
+                        bn_attr, nn.BatchNorm2d
+                    ):
+                        bn_paired_convs.add(id(conv_attr))
 
         act_types = (
             nn.BatchNorm2d,
@@ -548,10 +554,18 @@ def measure_max_hidden_activation(
                 ):
                     bn_paired_convs.add(id(kids[i]))
         else:
-            conv_attr = getattr(mod, "conv", None)
-            bn_attr = getattr(mod, "bn", None)
-            if isinstance(conv_attr, nn.Conv2d) and isinstance(bn_attr, nn.BatchNorm2d):
-                bn_paired_convs.add(id(conv_attr))
+            for cname, bname in (
+                ("conv", "bn"),
+                ("conv1", "bn1"),
+                ("conv2", "bn2"),
+                ("conv3", "bn3"),
+            ):
+                conv_attr = getattr(mod, cname, None)
+                bn_attr = getattr(mod, bname, None)
+                if isinstance(conv_attr, nn.Conv2d) and isinstance(
+                    bn_attr, nn.BatchNorm2d
+                ):
+                    bn_paired_convs.add(id(conv_attr))
 
     def _hook(_mod: nn.Module, _inp: Any, out: Any) -> None:
         nonlocal peak
@@ -705,11 +719,20 @@ def finetune_fastpose_qat(
     kp_offset_radius = int(tr_cfg.get("kp_offset_radius", 1))
     center_keypoint_indices = tr_cfg.get("center_keypoint_indices", None)
 
+    tr_aug_cfg = (
+        tr_cfg.get("augment") if isinstance(tr_cfg.get("augment"), dict) else {}
+    )
     eff_aug = augment or PoseAugmentConfig(
         rotation_deg=180.0 if model_cfg.mode == "multi" else 45.0,
         gamma_jitter=0.25,
-        polarity_invert_prob=float(tr_cfg.get("polarity_invert_prob", 0.0)),
-        bg_washout_prob=float(tr_cfg.get("bg_washout_prob", 0.0)),
+        polarity_invert_prob=float(
+            tr_aug_cfg.get(
+                "polarity_invert_prob", tr_cfg.get("polarity_invert_prob", 0.0)
+            )
+        ),
+        bg_washout_prob=float(
+            tr_aug_cfg.get("bg_washout_prob", tr_cfg.get("bg_washout_prob", 0.0))
+        ),
     )
     train_ds = FastPoseTorchDataset(
         list(train_samples),
@@ -753,17 +776,43 @@ def finetune_fastpose_qat(
     )
     bs = max(1, min(int(qcfg.batch_size), len(train_ds)))
     train_loader = DataLoader(train_ds, batch_size=bs, shuffle=True, drop_last=False)
+    calib_ds = FastPoseTorchDataset(
+        list(train_samples),
+        mode=model_cfg.mode,
+        num_keypoints=model_cfg.num_keypoints,
+        input_hw=model_cfg.input_size,
+        stride=model_cfg.stride,
+        kp_stride=model_cfg.kp_stride,
+        symmetry_pairs=model_cfg.symmetry_pairs,
+        augment=None,
+        seed=int(qcfg.seed),
+        sigma_center=sigma_center,
+        sigma_kp=sigma_kp,
+        adaptive_sigma=adaptive_sigma,
+        kp_offset_radius=kp_offset_radius,
+        center_keypoint_indices=center_keypoint_indices,
+        preprocess_mode=model_cfg.preprocess_mode,
+        unbiased_gaussian=unbiased_gaussian,
+        center_mode=center_mode,
+        kp_offset_max=kp_offset_max,
+    )
+    calib_loader = DataLoader(
+        calib_ds,
+        batch_size=max(1, min(bs, len(calib_ds))),
+        shuffle=False,
+        drop_last=False,
+    )
     val_loader = DataLoader(
         val_ds, batch_size=max(1, min(bs, len(val_ds))), shuffle=False, drop_last=False
     )
 
-    max_act_before = measure_max_hidden_activation(model, val_loader, device)
+    max_act_before = measure_max_hidden_activation(model, calib_loader, device)
 
-    # Cross-Layer Equalization (CLE) initialization before QAT: collapses MobileNetV3-Small
-    # outlier channels (e.g. 98.7 -> ~27.0) before STE fine-tuning begins.
+    # Cross-Layer Equalization (CLE) initialization before QAT using train calibration data
+    # (never validation data) to prevent calibration leakage.
     if bool(qcfg.apply_cle):
         calib_batches: List[torch.Tensor] = []
-        for bi, batch in enumerate(val_loader):
+        for bi, batch in enumerate(calib_loader):
             if bi >= 2:
                 break
             calib_batches.append(batch["image"].to(device))
@@ -813,10 +862,10 @@ def finetune_fastpose_qat(
     best_state: Optional[Dict[str, torch.Tensor]] = None
 
     try:
-        # 1-batch observer warmup so initial ranges reflect real inputs before weight updates.
+        # 1-batch observer warmup on train calibration data (never val data).
         model.eval()
         with torch.inference_mode():
-            for bi, batch in enumerate(val_loader):
+            for bi, batch in enumerate(calib_loader):
                 if bi >= 2:
                     break
                 model(batch["image"].to(device))
@@ -856,11 +905,17 @@ def finetune_fastpose_qat(
 
             scheduler.step()
 
-            # Validate WITH fake-quant hooks active so best epoch optimizes quantized accuracy.
+            # Validate WITH fake-quant hooks active (but observers frozen so val never updates EMA).
             if bool(qcfg.select_best_on_val):
-                val_loss, val_rmse = _quick_val_rmse(
-                    model, val_loader, criterion, device
-                )
+                prev_frozen = all(obs.frozen for obs in qat_hooks.observers.values())
+                qat_hooks.freeze_observers(True)
+                try:
+                    val_loss, val_rmse = _quick_val_rmse(
+                        model, val_loader, criterion, device
+                    )
+                finally:
+                    if not prev_frozen:
+                        qat_hooks.freeze_observers(False)
                 if math.isfinite(val_loss) and (
                     val_loss < best_val_loss or best_state is None
                 ):
@@ -881,7 +936,7 @@ def finetune_fastpose_qat(
         best_epoch = total_epochs
 
     model.load_state_dict(best_state)
-    max_act_after = measure_max_hidden_activation(model, val_loader, device)
+    max_act_after = measure_max_hidden_activation(model, calib_loader, device)
 
     best_ckpt = out_dir / "best_qat.pt"
     out_payload = {
@@ -905,7 +960,7 @@ def finetune_fastpose_qat(
             else:
                 import cv2
 
-                for s in list(val_samples) + list(train_samples):
+                for s in list(train_samples):
                     if len(calib_rgbs) >= int(qcfg.max_calibration_samples):
                         break
                     if s.image_rgb is not None:

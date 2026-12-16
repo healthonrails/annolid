@@ -260,20 +260,210 @@ def generate_synthetic_morph_dataset(
     }
 
 
+def _resolve_svf_loss_weights(
+    head_mode: str,
+    *,
+    silhouette_loss_weight: float,
+    smoothness_loss_weight: float,
+    jacobian_loss_weight: float,
+) -> Tuple[float, float, float]:
+    """Return ``(silhouette_w, smoothness_w, jacobian_w)`` honoring ``head_mode``."""
+    no_svf = head_mode == "direct_no_svf"
+    sil_w = 0.0 if no_svf else float(silhouette_loss_weight)
+    sm_w = 0.0 if no_svf else float(smoothness_loss_weight)
+    jac_w = (
+        0.0
+        if head_mode in {"direct_only", "direct_no_svf"}
+        else float(jacobian_loss_weight)
+    )
+    return sil_w, sm_w, jac_w
+
+
 def _effective_svf_loss_weights(
     cfg: MousePartMorphNetConfig,
     train_config: MorphNetTrainConfig,
 ) -> Tuple[float, float, float]:
     """Return ``(silhouette_w, smoothness_w, jacobian_w)`` honoring ``cfg.head_mode``."""
-    no_svf = cfg.head_mode == "direct_no_svf"
-    sil_w = 0.0 if no_svf else float(train_config.silhouette_loss_weight)
-    sm_w = 0.0 if no_svf else float(train_config.smoothness_loss_weight)
-    jac_w = (
-        0.0
-        if cfg.head_mode in {"direct_only", "direct_no_svf"}
-        else float(train_config.jacobian_loss_weight)
+    return _resolve_svf_loss_weights(
+        cfg.head_mode,
+        silhouette_loss_weight=train_config.silhouette_loss_weight,
+        smoothness_loss_weight=train_config.smoothness_loss_weight,
+        jacobian_loss_weight=train_config.jacobian_loss_weight,
     )
-    return sil_w, sm_w, jac_w
+
+
+def _build_morph_net_base_dataset(
+    train_config: MorphNetTrainConfig,
+    atlas: Mouse3DAtlas,
+    rng_train: np.random.Generator,
+    rng_val: np.random.Generator,
+    *,
+    log_fn: Callable[[str], None],
+    prog_fn: Callable[[int, str], None],
+    cancel_event: Optional[threading.Event] = None,
+) -> Tuple[
+    List[np.ndarray],
+    List[np.ndarray],
+    List[np.ndarray],
+    List[bool],
+    List[float],
+    List[np.ndarray],
+    List[np.ndarray],
+    List[np.ndarray],
+]:
+    """Assemble synthetic + optional extra labeled train/val crops for MorphNet."""
+    cfg = train_config.model_config
+    S = int(cfg.input_size)
+    pre = train_config.precomputed_synthetic_data
+    if pre is not None:
+        train_x = list(pre["train_x"])
+        train_y = list(pre["train_y"])
+        train_m = list(pre["train_m"])
+        train_has_lbl = [True] * len(train_x)
+        train_sample_w = [1.0] * len(train_x)
+        val_x = list(pre["val_x"])
+        val_y = list(pre["val_y"])
+        val_m = list(pre["val_m"])
+        log_fn(
+            f"Using precomputed synthetic 3D atlas dataset ({len(train_x)} train / {len(val_x)} val)..."
+        )
+        return (
+            train_x,
+            train_y,
+            train_m,
+            train_has_lbl,
+            train_sample_w,
+            val_x,
+            val_y,
+            val_m,
+        )
+
+    log_fn(
+        f"Synthesizing {train_config.num_train_samples} train + "
+        f"{train_config.num_val_samples} val 3D mouse atlas crops "
+        f"({S}x{S}, granularity={cfg.granularity}, view={cfg.camera_view})..."
+    )
+    prog_fn(4, "Generating synthetic 3D mouse training samples...")
+
+    train_x: List[np.ndarray] = []
+    train_y: List[np.ndarray] = []
+    train_m: List[np.ndarray] = []
+    train_has_lbl: List[bool] = []
+    train_sample_w: List[float] = []
+
+    pol_p = float(getattr(train_config, "polarity_invert_prob", 0.0) or 0.0)
+    wash_p = float(getattr(train_config, "bg_washout_prob", 0.0) or 0.0)
+    tailless_p = float(getattr(train_config, "dual_scale_tailless_prob", 0.0) or 0.0)
+
+    for _idx in range(int(train_config.num_train_samples)):
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("Training cancelled by user.")
+        rendered, syn_rgb = atlas.sample_random_training_example(
+            rng_train,
+            image_size=(S, S),
+            granularity=cfg.granularity,
+            camera_view=cfg.camera_view,
+            include_tail_prob=train_config.include_tail_prob,
+        )
+        m_tr, p_tr = _maybe_strip_tail_for_trunk_zoom(
+            rendered.binary_mask,
+            rendered.part_map,
+            cfg.part_names,
+            rng_train,
+            prob=tailless_p,
+        )
+        rgb_tr = (
+            _augment_photometric_domain(
+                syn_rgb,
+                rng_train,
+                polarity_invert_prob=pol_p,
+                bg_washout_prob=wash_p,
+            )
+            if (pol_p > 0.0 or wash_p > 0.0)
+            else syn_rgb
+        )
+        xf, yf, mf = _prepare_training_sample(
+            m_tr,
+            p_tr,
+            rgb_tr,
+            cfg,
+            rng_train,
+            is_train=True,
+            rgb_dropout_prob=train_config.rgb_dropout_prob,
+            true_yaw_deg=rendered.pose.yaw_deg,
+        )
+        train_x.append(xf)
+        train_y.append(yf)
+        train_m.append(mf)
+        train_has_lbl.append(True)
+        train_sample_w.append(1.0)
+
+    # Optional extra labeled digital-twin crops (e.g., MuJoCo+Blender / DT-v4 pure-synthetic)
+    extra_samples = list(getattr(train_config, "extra_labeled_samples", None) or ())
+    for e_rgb, e_mask, e_pmap in extra_samples:
+        m_bool = np.asarray(e_mask, dtype=bool)
+        p_u8 = np.where(m_bool, np.asarray(e_pmap, dtype=np.uint8), 0)
+        m_tr, p_tr = _maybe_strip_tail_for_trunk_zoom(
+            m_bool, p_u8, cfg.part_names, rng_train, prob=tailless_p
+        )
+        yaw_gt = _estimate_gt_anterior_yaw_deg(p_tr, cfg.part_names)
+        rgb_tr = _augment_photometric_domain(
+            e_rgb,
+            rng_train,
+            polarity_invert_prob=pol_p,
+            bg_washout_prob=wash_p,
+        )
+        xf, yf, mf = _prepare_training_sample(
+            m_tr,
+            p_tr,
+            rgb_tr,
+            cfg,
+            rng_train,
+            is_train=True,
+            rgb_dropout_prob=train_config.rgb_dropout_prob,
+            true_yaw_deg=yaw_gt,
+        )
+        train_x.append(xf)
+        train_y.append(yf)
+        train_m.append(mf)
+        train_has_lbl.append(True)
+        train_sample_w.append(1.0)
+
+    val_x: List[np.ndarray] = []
+    val_y: List[np.ndarray] = []
+    val_m: List[np.ndarray] = []
+    for _ in range(int(train_config.num_val_samples)):
+        rendered, syn_rgb = atlas.sample_random_training_example(
+            rng_val,
+            image_size=(S, S),
+            granularity=cfg.granularity,
+            camera_view=cfg.camera_view,
+            include_tail_prob=train_config.include_tail_prob,
+        )
+        xf, yf, mf = _prepare_training_sample(
+            rendered.binary_mask,
+            rendered.part_map,
+            syn_rgb,
+            cfg,
+            rng_val,
+            is_train=False,
+            rgb_dropout_prob=0.0,
+            true_yaw_deg=rendered.pose.yaw_deg,
+        )
+        val_x.append(xf)
+        val_y.append(yf)
+        val_m.append(mf)
+
+    return (
+        train_x,
+        train_y,
+        train_m,
+        train_has_lbl,
+        train_sample_w,
+        val_x,
+        val_y,
+        val_m,
+    )
 
 
 def train_mouse_part_morph_net(
@@ -318,133 +508,24 @@ def train_mouse_part_morph_net(
     atlas = Mouse3DAtlas()
     S = int(cfg.input_size)
 
-    pre = train_config.precomputed_synthetic_data
-    if pre is not None:
-        train_x = list(pre["train_x"])
-        train_y = list(pre["train_y"])
-        train_m = list(pre["train_m"])
-        train_has_lbl = [True] * len(train_x)
-        val_x = list(pre["val_x"])
-        val_y = list(pre["val_y"])
-        val_m = list(pre["val_m"])
-        _log(
-            f"Using precomputed synthetic 3D atlas dataset ({len(train_x)} train / {len(val_x)} val)..."
-        )
-    else:
-        _log(
-            f"Synthesizing {train_config.num_train_samples} train + "
-            f"{train_config.num_val_samples} val 3D mouse atlas crops "
-            f"({S}x{S}, granularity={cfg.granularity}, view={cfg.camera_view})..."
-        )
-        _prog(4, "Generating synthetic 3D mouse training samples...")
-
-        train_x = []
-        train_y = []
-        train_m = []
-        train_has_lbl = []
-
-        pol_p = float(getattr(train_config, "polarity_invert_prob", 0.0) or 0.0)
-        wash_p = float(getattr(train_config, "bg_washout_prob", 0.0) or 0.0)
-        tailless_p = float(
-            getattr(train_config, "dual_scale_tailless_prob", 0.0) or 0.0
-        )
-
-        for idx in range(int(train_config.num_train_samples)):
-            if cancel_event is not None and cancel_event.is_set():
-                raise InterruptedError("Training cancelled by user.")
-            rendered, syn_rgb = atlas.sample_random_training_example(
-                rng_train,
-                image_size=(S, S),
-                granularity=cfg.granularity,
-                camera_view=cfg.camera_view,
-                include_tail_prob=train_config.include_tail_prob,
-            )
-            m_tr, p_tr = _maybe_strip_tail_for_trunk_zoom(
-                rendered.binary_mask,
-                rendered.part_map,
-                cfg.part_names,
-                rng_train,
-                prob=tailless_p,
-            )
-            rgb_tr = (
-                _augment_photometric_domain(
-                    syn_rgb,
-                    rng_train,
-                    polarity_invert_prob=pol_p,
-                    bg_washout_prob=wash_p,
-                )
-                if (pol_p > 0.0 or wash_p > 0.0)
-                else syn_rgb
-            )
-            xf, yf, mf = _prepare_training_sample(
-                m_tr,
-                p_tr,
-                rgb_tr,
-                cfg,
-                rng_train,
-                is_train=True,
-                rgb_dropout_prob=train_config.rgb_dropout_prob,
-                true_yaw_deg=rendered.pose.yaw_deg,
-            )
-            train_x.append(xf)
-            train_y.append(yf)
-            train_m.append(mf)
-            train_has_lbl.append(True)
-
-        # Optional extra labeled digital-twin crops (e.g., MuJoCo+Blender / DT-v4 pure-synthetic)
-        extra_samples = list(getattr(train_config, "extra_labeled_samples", None) or ())
-        for e_rgb, e_mask, e_pmap in extra_samples:
-            m_bool = np.asarray(e_mask, dtype=bool)
-            p_u8 = np.where(m_bool, np.asarray(e_pmap, dtype=np.uint8), 0)
-            m_tr, p_tr = _maybe_strip_tail_for_trunk_zoom(
-                m_bool, p_u8, cfg.part_names, rng_train, prob=tailless_p
-            )
-            yaw_gt = _estimate_gt_anterior_yaw_deg(p_tr, cfg.part_names)
-            rgb_tr = _augment_photometric_domain(
-                e_rgb,
-                rng_train,
-                polarity_invert_prob=pol_p,
-                bg_washout_prob=wash_p,
-            )
-            xf, yf, mf = _prepare_training_sample(
-                m_tr,
-                p_tr,
-                rgb_tr,
-                cfg,
-                rng_train,
-                is_train=True,
-                rgb_dropout_prob=train_config.rgb_dropout_prob,
-                true_yaw_deg=yaw_gt,
-            )
-            train_x.append(xf)
-            train_y.append(yf)
-            train_m.append(mf)
-            train_has_lbl.append(True)
-
-        val_x = []
-        val_y = []
-        val_m = []
-        for _ in range(int(train_config.num_val_samples)):
-            rendered, syn_rgb = atlas.sample_random_training_example(
-                rng_val,
-                image_size=(S, S),
-                granularity=cfg.granularity,
-                camera_view=cfg.camera_view,
-                include_tail_prob=train_config.include_tail_prob,
-            )
-            xf, yf, mf = _prepare_training_sample(
-                rendered.binary_mask,
-                rendered.part_map,
-                syn_rgb,
-                cfg,
-                rng_val,
-                is_train=False,
-                rgb_dropout_prob=0.0,
-                true_yaw_deg=rendered.pose.yaw_deg,
-            )
-            val_x.append(xf)
-            val_y.append(yf)
-            val_m.append(mf)
+    (
+        train_x,
+        train_y,
+        train_m,
+        train_has_lbl,
+        train_sample_w,
+        val_x,
+        val_y,
+        val_m,
+    ) = _build_morph_net_base_dataset(
+        train_config,
+        atlas,
+        rng_train,
+        rng_val,
+        log_fn=_log,
+        prog_fn=_prog,
+        cancel_event=cancel_event,
+    )
 
     # Optional adaptation/distillation from real Cutie instance masks via ANTs 3D SyN
     num_cutie_adapted = 0
@@ -514,12 +595,16 @@ def train_mouse_part_morph_net(
             train_y.append(yf)
             train_m.append(mf)
             train_has_lbl.append(high_conf)
+            train_sample_w.append(
+                max(0.0, float(train_config.cutie_pseudo_weight)) if high_conf else 0.0
+            )
             num_cutie_adapted += 1
 
     tx_t = torch.from_numpy(np.stack(train_x, axis=0))
     ty_t = torch.from_numpy(np.stack(train_y, axis=0))
     tm_t = torch.from_numpy(np.stack(train_m, axis=0))
     th_t = torch.tensor(train_has_lbl, dtype=torch.bool)
+    tw_t = torch.tensor(train_sample_w, dtype=torch.float32)
 
     vx_t = torch.from_numpy(np.stack(val_x, axis=0))
     vy_t = torch.from_numpy(np.stack(val_y, axis=0))
@@ -565,6 +650,7 @@ def train_mouse_part_morph_net(
             yb = ty_t[idx_b].to(device)
             mb = tm_t[idx_b].to(device)
             hb = th_t[idx_b].to(device)
+            wb = tw_t[idx_b].to(device)
 
             optimizer.zero_grad(set_to_none=True)
             out = model(xb)
@@ -584,6 +670,7 @@ def train_mouse_part_morph_net(
                 yb,
                 mb,
                 has_part_label=hb,
+                sample_weights=wb,
                 silhouette_weight=eff_sil_w,
                 smoothness_weight=eff_sm_w,
                 jacobian_weight=eff_jac_w,
@@ -1015,9 +1102,12 @@ def fine_tune_mouse_part_morph_net(
 
     n_train = tx_t.shape[0]
     bs = max(2, min(int(batch_size), n_train))
-    eff_sil_w = 0.0 if cfg.head_mode == "direct_only" else float(silhouette_loss_weight)
-    eff_sm_w = 0.0 if cfg.head_mode == "direct_only" else float(smoothness_loss_weight)
-    eff_jac_w = 0.0 if cfg.head_mode == "direct_only" else float(jacobian_loss_weight)
+    eff_sil_w, eff_sm_w, eff_jac_w = _resolve_svf_loss_weights(
+        cfg.head_mode,
+        silhouette_loss_weight=silhouette_loss_weight,
+        smoothness_loss_weight=smoothness_loss_weight,
+        jacobian_loss_weight=jacobian_loss_weight,
+    )
     eff_pol_w = float(polarity_loss_weight) if cfg.use_polarity_head else 0.0
 
     best_val_dice = -1.0

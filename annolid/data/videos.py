@@ -889,7 +889,7 @@ def extract_frames(
             logger.error("Unable to read initial frame from %s.", video_file)
             return
 
-        if keep_first_frame:
+        if keep_first_frame or num_frames == -1:
             # save the first frame
             out_frame_file = (
                 f"{out_dir}{os.sep}{video_name}_{current_frame_number:08}.png"
@@ -904,10 +904,10 @@ def extract_frames(
                 n_frames,
             )
             return
-        elif num_frames == 1:
+        elif num_frames == 1 and keep_first_frame:
             logger.info("Please check your first frame here %s", out_dir)
             return
-        elif num_frames > 2:
+        elif num_frames >= 2:
             # if save the first frame and the last frame
             # so to make the number of extract frames
             # as the user provided exactly
@@ -924,6 +924,9 @@ def extract_frames(
 
         # keeped frame index
         ki = 0
+        if algo == "random" and num_frames > 0 and not keep_first_frame:
+            keeped_frames.append((ki, current_frame_number, old_frame))
+            ki = 1
 
         while ret:
             frame_number = int(cap.get(1))
@@ -1001,6 +1004,9 @@ def extract_frames(
                 key = cv2.waitKey(1)
                 if key == 27:
                     break
+
+        if not keeped_frames and num_frames > 0 and not keep_first_frame:
+            keeped_frames.append((0, current_frame_number, old_frame))
 
         for kf in keeped_frames:
             s, f, p = kf
