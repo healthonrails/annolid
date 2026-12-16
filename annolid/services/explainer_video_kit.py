@@ -20,7 +20,8 @@ whiteboard lecture videos so every new explainer video automatically reuses:
 5. **Deadlock-free two-pass FFmpeg encoding** (Pass 1 raw RGB24 + master WAV;
    Pass 2 lossless video copy + EBU R128 ``loudnorm`` + embedded soft English
    ``mov_text`` captions + ``+faststart``) plus QA stills, YouTube chapters,
-   README generation, and ``ffprobe``/``volumedetect`` verification.
+   X/Twitter post drafts (``x_post.txt``), README generation, and
+   ``ffprobe``/``volumedetect`` verification.
 
 Heavy optional dependencies (``qtpy``, ``numpy``, TTS engines) are imported
 lazily inside functions so lean ``annolid[gui]`` installs import this module
@@ -187,6 +188,39 @@ class BeatNarrationResult:
     timeline: dict[str, Any]
 
 
+class ExplainerPublishBundle(tuple):
+    """Generated publishing drafts from ``write_explainer_publish_bundle``.
+
+    Subclasses ``tuple`` as ``(youtube_description_path, readme_path)`` so legacy
+    2-tuple unpacking stays backwards-compatible while exposing explicit
+    ``.youtube_description_path``, ``.x_post_path``, and ``.readme_path``
+    attributes.
+    """
+
+    youtube_description_path: Path
+    x_post_path: Path
+    readme_path: Path
+
+    def __new__(
+        cls,
+        youtube_description_path: Path,
+        x_post_path: Path,
+        readme_path: Path,
+    ) -> ExplainerPublishBundle:
+        obj = super().__new__(cls, (youtube_description_path, readme_path))
+        obj.youtube_description_path = youtube_description_path
+        obj.x_post_path = x_post_path
+        obj.readme_path = readme_path
+        return obj
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "youtube_description_path": str(self.youtube_description_path),
+            "x_post_path": str(self.x_post_path),
+            "readme_path": str(self.readme_path),
+        }
+
+
 @dataclass
 class ExplainerVideoResult:
     """Complete verified output bundle from ``render_explainer_video``."""
@@ -202,6 +236,7 @@ class ExplainerVideoResult:
     duration_s: float
     youtube_description_path: Path
     readme_path: Path
+    x_post_path: Path | None = None
     verification: VideoVerificationReport | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -217,6 +252,7 @@ class ExplainerVideoResult:
             "voice_description": self.voice_description,
             "duration_s": round(float(self.duration_s), 2),
             "youtube_description_path": str(self.youtube_description_path),
+            "x_post_path": str(self.x_post_path) if self.x_post_path else None,
             "readme_path": str(self.readme_path),
             "verification": self.verification.to_dict() if self.verification else None,
         }
@@ -1554,6 +1590,76 @@ def _qimage_to_rgb_bytes(img, width: int, height: int) -> bytes:
     return arr[:, : width * 3].tobytes()
 
 
+def format_explainer_x_post(
+    *,
+    title: str,
+    duration_s: float = 0.0,
+    chapter_lines: Sequence[str] = (),
+    description_summary: str = "",
+    key_takeaways: Sequence[str] = (),
+    x_hashtags: Sequence[str] = (),
+) -> str:
+    """Format ready-to-share X / Twitter post options for an explainer or cinema video."""
+    dur_val = max(0.0, float(duration_s))
+    if dur_val >= 90.0:
+        dur_label = f"{dur_val / 60.0:.1f}-min"
+    elif dur_val > 0.0:
+        dur_label = f"{int(round(dur_val))}-sec"
+    else:
+        dur_label = "step-by-step"
+
+    normalized_tags: list[str] = []
+    for raw in x_hashtags:
+        cleaned = str(raw or "").strip()
+        if not cleaned:
+            continue
+        if not cleaned.startswith("#"):
+            cleaned = f"#{cleaned.lstrip('#')}"
+        if cleaned not in normalized_tags:
+            normalized_tags.append(cleaned)
+    if not normalized_tags:
+        normalized_tags = ["#Annolid", "#MachineLearning", "#OpenSource"]
+
+    bullets = [str(item).strip() for item in key_takeaways if str(item or "").strip()][
+        :4
+    ]
+    if not bullets:
+        bullets = [
+            re.sub(r"^\d{1,2}:\d{2}(?::\d{2})?\s+", "", str(ln)).strip()
+            for ln in chapter_lines[:4]
+            if str(ln or "").strip()
+        ]
+
+    summary_clean = description_summary.strip() or (
+        f"Visual step-by-step walkthrough of {title}."
+    )
+
+    lines = [
+        "X / Twitter Post Options",
+        "========================",
+        "",
+        "Option 1 (Launch Post):",
+        f"{title} — {dur_label} visual walkthrough:",
+        "",
+    ]
+    if bullets:
+        lines.extend(f"{idx}. {item}" for idx, item in enumerate(bullets, start=1))
+        lines.append("")
+    lines.append(" ".join(normalized_tags))
+    lines.extend(
+        [
+            "",
+            "Option 2 (Short Thread Opener):",
+            summary_clean,
+        ]
+    )
+    if chapter_lines:
+        lines.extend(["", "Chapters:"])
+        lines.extend(f"• {ln}" for ln in chapter_lines[:6])
+    lines.extend(["", " ".join(normalized_tags)])
+    return "\n".join(lines) + "\n"
+
+
 def write_explainer_publish_bundle(
     *,
     out_dir: Path,
@@ -1563,8 +1669,12 @@ def write_explainer_publish_bundle(
     description_summary: str = "",
     key_takeaways: Sequence[str] = (),
     reproduce_commands: Sequence[str] = (),
-) -> tuple[Path, Path]:
-    """Write ``youtube_description.txt`` (with exact ``MM:SS`` chapters) and ``README.txt``."""
+    x_hashtags: Sequence[str] = (),
+    x_post_text: str = "",
+) -> ExplainerPublishBundle:
+    """Write ``youtube_description.txt`` (with ``MM:SS`` chapters), ``x_post.txt``, and ``README.txt``."""
+    out_root = Path(out_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
     scenes = list(timeline.get("scenes") or [])
     chapter_lines = [
         f"{format_chapter_timestamp(float(sc.get('start_s', 0.0)))} {sc.get('chapter_title', sc.get('id', ''))}"
@@ -1579,11 +1689,26 @@ def write_explainer_publish_bundle(
     if key_takeaways:
         yt_parts.extend(["", "Key Takeaways:"])
         yt_parts.extend(f"- {item}" for item in key_takeaways)
-    yt_path = out_dir / "youtube_description.txt"
+    yt_path = out_root / "youtube_description.txt"
     atomic_write_text(yt_path, "\n".join(yt_parts) + "\n")
 
-    voice_desc = str(timeline.get("voice_description") or "Annolid default voice")
     dur_s = float(timeline.get("total_duration_s") or 0.0)
+    x_body = (
+        x_post_text.rstrip() + "\n"
+        if str(x_post_text or "").strip()
+        else format_explainer_x_post(
+            title=title,
+            duration_s=dur_s,
+            chapter_lines=chapter_lines,
+            description_summary=description_summary,
+            key_takeaways=key_takeaways,
+            x_hashtags=x_hashtags,
+        )
+    )
+    x_post_path = out_root / "x_post.txt"
+    atomic_write_text(x_post_path, x_body)
+
+    voice_desc = str(timeline.get("voice_description") or "Annolid default voice")
     readme_lines = [
         f"{title} ({CANVAS_W}x{CANVAS_H} @ {DEFAULT_FPS} FPS)",
         "",
@@ -1602,12 +1727,12 @@ def write_explainer_publish_bundle(
             "  - captions.srt",
             "  - qa_stills/scene_*.jpg",
             "  - voiceover/timeline.json + voiceover/master_audio.wav",
-            "  - youtube_description.txt",
+            "  - youtube_description.txt & x_post.txt",
         ]
     )
-    readme_path = out_dir / "README.txt"
+    readme_path = out_root / "README.txt"
     atomic_write_text(readme_path, "\n".join(readme_lines) + "\n")
-    return yt_path, readme_path
+    return ExplainerPublishBundle(yt_path, x_post_path, readme_path)
 
 
 def render_explainer_video(
@@ -1623,6 +1748,8 @@ def render_explainer_video(
     description_summary: str = "",
     key_takeaways: Sequence[str] = (),
     reproduce_commands: Sequence[str] = (),
+    x_hashtags: Sequence[str] = (),
+    x_post_text: str = "",
     qa_only: bool = False,
     qa_frac: float = 0.94,
     reuse_voiceover: bool = False,
@@ -1746,8 +1873,8 @@ def render_explainer_video(
             QtCore.Qt.SmoothTransformation,
         ).save(str(thumb_path), "JPG", 93)
 
-    # 3. Publish metadata bundle
-    yt_path, readme_path = write_explainer_publish_bundle(
+    # 3. Publish metadata bundle (youtube_description.txt, x_post.txt, README.txt)
+    pub = write_explainer_publish_bundle(
         out_dir=out_root,
         title=title,
         timeline=timeline,
@@ -1755,6 +1882,8 @@ def render_explainer_video(
         description_summary=description_summary,
         key_takeaways=key_takeaways,
         reproduce_commands=reproduce_commands,
+        x_hashtags=x_hashtags,
+        x_post_text=x_post_text,
     )
 
     if qa_only:
@@ -1768,8 +1897,9 @@ def render_explainer_video(
             qa_stills=qa_paths,
             voice_description=narration.voice_description,
             duration_s=total_s,
-            youtube_description_path=yt_path,
-            readme_path=readme_path,
+            youtube_description_path=pub.youtube_description_path,
+            x_post_path=pub.x_post_path,
+            readme_path=pub.readme_path,
             verification=None,
         )
 
@@ -1983,8 +2113,9 @@ def render_explainer_video(
         qa_stills=qa_paths,
         voice_description=narration.voice_description,
         duration_s=total_s,
-        youtube_description_path=yt_path,
-        readme_path=readme_path,
+        youtube_description_path=pub.youtube_description_path,
+        x_post_path=pub.x_post_path,
+        readme_path=pub.readme_path,
         verification=verification,
     )
 
@@ -1999,6 +2130,7 @@ __all__ = [
     "DEFAULT_FPS",
     "DEFAULT_XFADE_S",
     "ExplainerPalette",
+    "ExplainerPublishBundle",
     "ExplainerSceneSpec",
     "ExplainerVideoResult",
     "PALETTES",
@@ -2024,6 +2156,7 @@ __all__ = [
     "ease_in_out",
     "ease_out",
     "ensure_offscreen_qt_app",
+    "format_explainer_x_post",
     "get_explainer_palette",
     "make_font",
     "normalize_tts_acronyms",

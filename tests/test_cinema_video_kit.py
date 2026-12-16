@@ -314,3 +314,32 @@ def test_synthesize_narrated_ducked_audio_silent_preview(tmp_path: Path) -> None
     assert Path(res["master_audio_path"]).is_file()
     assert Path(res["music_wav_path"]).is_file()
     assert Path(res["reactive_json_path"]).is_file()
+
+
+def test_write_cinema_publish_bundle_creates_youtube_and_x_post(tmp_path: Path) -> None:
+    bundle = ckit.write_cinema_publish_bundle(
+        out_dir=tmp_path,
+        title="Digital Mouse Twin Showcase",
+        output_filename="digital_mouse_twin.mp4",
+        duration_s=95.0,
+        chapters=[
+            (0.0, "Hero Orbit"),
+            (32.0, "Macro Whisker & Fur Sweep"),
+            (68.0, "Live MuJoCo Locomotion"),
+        ],
+        description_summary="Full-bleed 3D mouse digital twin rendered in Annolid.",
+        key_takeaways=[
+            "Real-time WebGL + MuJoCo capture at 30 FPS.",
+            "EBU R128 broadcast loudnorm stereo soundtrack.",
+        ],
+        x_hashtags=["#Annolid", "#DigitalTwin", "#Neuroscience"],
+    )
+    assert bundle.youtube_description_path.is_file()
+    assert bundle.x_post_path.is_file()
+    assert bundle.readme_path.is_file()
+    yt_text = bundle.youtube_description_path.read_text(encoding="utf-8")
+    x_text = bundle.x_post_path.read_text(encoding="utf-8")
+    assert "00:32 Macro Whisker & Fur Sweep" in yt_text
+    assert "Digital Mouse Twin Showcase" in x_text
+    assert "#Annolid #DigitalTwin #Neuroscience" in x_text
+    assert "x_post.txt" in bundle.readme_path.read_text(encoding="utf-8")

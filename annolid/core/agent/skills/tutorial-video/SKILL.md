@@ -42,7 +42,7 @@ Use `annolid_tutorial_video` (or `annolid-run tutorial-video`) to turn Annolid w
    - Check that no spotlight border cuts through UI labels, no pill clips text, and all contrast is readable.
    - If any spotlight or text needs adjustment, edit `storyboard.json` and re-render with `reuse_voiceover=true` (`--reuse-voiceover`) so TTS is skipped and the visual pass completes in seconds.
 7. **Report verified outputs**:
-   - Confirm `verification.ok == true`, report exact resolution/FPS/duration/size and loudness (`mean_volume_db`, `max_volume_db`), and link the final MP4, thumbnail, captions, QA stills, and YouTube/X drafts.
+   - Confirm `verification.ok == true`, report exact resolution/FPS/duration/size and loudness (`mean_volume_db`, `max_volume_db`), and link the final MP4, thumbnail, captions, QA stills, `youtube_description.txt`, and `x_post.txt`.
 
 ## Headless CLI Equivalent
 
@@ -55,4 +55,4 @@ annolid-run tutorial-video render --spec output/videos/my_demo/storyboard.json -
 
 ## Custom Animated Whiteboard / Concept Explainer Videos
 
-For bespoke beat-synchronized concept explainers (math formulas, live plots, Andrew Ng / 3Blue1Brown-style animated lectures), reuse `annolid.services.explainer_video_kit` (`synthesize_beat_narration`, `render_explainer_video`, `normalize_tts_acronyms`, and cached 1080p `QPainter` lecture primitives). It automatically inherits Annolid's active PDF Speech / Voice Studio settings (`~/.annolid/tts_settings.json` and named profiles) and handles deadlock-free two-pass FFmpeg + EBU R128 loudness normalization + soft `mov_text` captions + `verify_tutorial_video`. See `.agents/skills/explainer-video/SKILL.md` for the starter template and QA-first workflow.
+For bespoke beat-synchronized concept explainers (math formulas, live plots, Andrew Ng / 3Blue1Brown-style animated lectures), reuse `annolid.services.explainer_video_kit` (`synthesize_beat_narration`, `render_explainer_video`, `normalize_tts_acronyms`, and cached 1080p `QPainter` lecture primitives). It automatically inherits Annolid's active PDF Speech / Voice Studio settings (`~/.annolid/tts_settings.json` and named profiles), handles deadlock-free two-pass FFmpeg + EBU R128 loudness normalization + soft `mov_text` captions + `verify_tutorial_video`, and writes `youtube_description.txt`, `x_post.txt`, and `README.txt` (pass optional `x_hashtags` / `x_post_text`, or use `annolid.services.cinema_video_kit.write_cinema_publish_bundle` for standalone cinema reels). See `.agents/skills/explainer-video/SKILL.md` for the starter template and QA-first workflow.

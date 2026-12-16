@@ -487,6 +487,27 @@ def test_cli_tutorial_video_workflow(
     ren_data = json.loads(capsys.readouterr().out)
     assert ren_data["ok"] is True
     assert Path(ren_data["video_path"]).is_file()
+    assert Path(ren_data["youtube_description_path"]).is_file()
+    assert Path(ren_data["x_post_path"]).is_file()
+
+    # Non-JSON human CLI summary also prints both YouTube and X Post paths
+    assert (
+        annolid_run_main(
+            [
+                "tutorial-video",
+                "render",
+                "--spec",
+                str(spec_path),
+                "--out-dir",
+                str(out_dir),
+                "--reuse-voiceover",
+            ]
+        )
+        == 0
+    )
+    human_out = capsys.readouterr().out
+    assert "YouTube   :" in human_out
+    assert "X Post    :" in human_out
 
     assert (
         annolid_run_main(

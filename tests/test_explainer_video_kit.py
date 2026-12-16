@@ -225,6 +225,12 @@ def test_render_explainer_video_qa_and_mp4_pipeline(
     assert "00:00 Demo Scene" in qa_res.youtube_description_path.read_text(
         encoding="utf-8"
     )
+    assert qa_res.x_post_path is not None and qa_res.x_post_path.is_file()
+    x_text = qa_res.x_post_path.read_text(encoding="utf-8")
+    assert "Demo Explainer" in x_text
+    assert "00:00 Demo Scene" in x_text
+    assert qa_res.to_dict()["x_post_path"] == str(qa_res.x_post_path)
+    assert "x_post.txt" in qa_res.readme_path.read_text(encoding="utf-8")
 
     if shutil.which("ffmpeg") and shutil.which("ffprobe"):
         full_res = kit.render_explainer_video(
@@ -244,6 +250,64 @@ def test_render_explainer_video_qa_and_mp4_pipeline(
         assert full_res.verification is not None and full_res.verification.ok
         assert full_res.verification.width == 1920
         assert full_res.verification.height == 1080
+        assert full_res.x_post_path is not None and full_res.x_post_path.is_file()
+
+
+def test_write_explainer_publish_bundle_writes_x_post_and_keeps_tuple_compat(
+    tmp_path: Path,
+) -> None:
+    timeline = {
+        "total_duration_s": 185.0,
+        "voice_description": "Test Voice",
+        "scenes": [
+            {"id": "01_intro", "start_s": 0.0, "chapter_title": "Why It Matters"},
+            {"id": "02_math", "start_s": 72.0, "chapter_title": "Core Formula"},
+        ],
+    }
+    bundle = kit.write_explainer_publish_bundle(
+        out_dir=tmp_path,
+        title="Precision and Recall Explained",
+        timeline=timeline,
+        output_filename="pr_explained.mp4",
+        description_summary="Visual derivation of Precision, Recall, and F1.",
+        key_takeaways=[
+            "Precision slices predicted positives.",
+            "Recall slices actual positives.",
+        ],
+        x_hashtags=["#MachineLearning", "#Annolid"],
+    )
+    # Backwards-compatible 2-tuple unpacking still yields (youtube_description, README).
+    yt_path, readme_path = bundle
+    assert yt_path == tmp_path / "youtube_description.txt"
+    assert readme_path == tmp_path / "README.txt"
+    assert bundle.youtube_description_path == yt_path
+    assert bundle.readme_path == readme_path
+    assert bundle.x_post_path == tmp_path / "x_post.txt"
+    assert yt_path.is_file()
+    assert bundle.x_post_path.is_file()
+    assert readme_path.is_file()
+
+    x_body = bundle.x_post_path.read_text(encoding="utf-8")
+    assert "Precision and Recall Explained" in x_body
+    assert "Precision slices predicted positives." in x_body
+    assert "#MachineLearning #Annolid" in x_body
+    assert "00:00 Why It Matters" in x_body
+    assert "01:12 Core Formula" in x_body
+
+    # Explicit x_post_text override writes custom X copy cleanly.
+    custom_dir = tmp_path / "custom"
+    custom_dir.mkdir()
+    custom_bundle = kit.write_explainer_publish_bundle(
+        out_dir=custom_dir,
+        title="Custom Post Demo",
+        timeline=timeline,
+        output_filename="custom.mp4",
+        x_post_text="Custom launch post for X #Annolid",
+    )
+    assert (
+        custom_bundle.x_post_path.read_text(encoding="utf-8").strip()
+        == "Custom launch post for X #Annolid"
+    )
 
 
 def test_draw_latex_and_matrix_render_cached_qimages() -> None:

@@ -130,3 +130,9 @@ print(result.video_path, result.verification.to_dict())
 | `annolid-run tutorial-video render` | Full workflow: voiceover + MP4 + thumbnail + QA stills + verification + YouTube/X drafts. |
 | `annolid-run tutorial-video verify` | Run `ffprobe` and `volumedetect` loudness check on any MP4 (`--video`). |
 | `annolid-run tutorial-video publish` | Regenerate `youtube_description.txt`, `x_post.txt`, and `README.txt` from timings. |
+
+---
+
+## Animated Explainers & Cinema Showcases (`explainer_video_kit` & `cinema_video_kit`)
+
+For custom beat-synchronized whiteboard lectures (`annolid.services.explainer_video_kit.render_explainer_video`) or standalone 1080p cinema reels (`annolid.services.cinema_video_kit.encode_cinema_video_two_pass` + `write_cinema_publish_bundle`), Annolid generates the same publishing bundle—`youtube_description.txt` (with exact `MM:SS` chapters), `x_post.txt` (ready-to-post X/Twitter options with optional `x_hashtags` or custom `x_post_text`), and `README.txt`—alongside the verified MP4, thumbnail, captions, and QA stills.

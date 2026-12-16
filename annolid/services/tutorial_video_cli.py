@@ -240,6 +240,8 @@ def _cmd_render(args: argparse.Namespace) -> int:
         )
         if result.youtube_description_path:
             print(f"  YouTube   : {result.youtube_description_path}")
+        if result.x_post_path:
+            print(f"  X Post    : {result.x_post_path}")
         if result.verification:
             v = result.verification
             status = "PASS" if v.ok else f"FAIL ({'; '.join(v.errors)})"

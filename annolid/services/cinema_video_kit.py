@@ -42,10 +42,12 @@ from annolid.services.explainer_video_kit import (
     DARK_LECTURE_PALETTE,
     DEFAULT_FPS,
     ExplainerPalette,
+    ExplainerPublishBundle,
     clamp01,
     ease_out,
     ensure_offscreen_qt_app,
     make_font,
+    write_explainer_publish_bundle,
 )
 from annolid.services.tutorial_video_service import verify_tutorial_video
 from annolid.utils.atomic_io import atomic_write_json
@@ -1495,6 +1497,47 @@ def encode_cinema_video_two_pass(
     }
 
 
+def write_cinema_publish_bundle(
+    *,
+    out_dir: str | Path,
+    title: str,
+    output_filename: str,
+    duration_s: float,
+    chapters: Sequence[tuple[float, str]] = (),
+    description_summary: str = "",
+    key_takeaways: Sequence[str] = (),
+    reproduce_commands: Sequence[str] = (),
+    x_hashtags: Sequence[str] = (),
+    x_post_text: str = "",
+    voice_description: str = "Studio soundtrack / Annolid voiceover",
+) -> ExplainerPublishBundle:
+    """Write ``youtube_description.txt``, ``x_post.txt``, and ``README.txt`` for a cinema video."""
+    scenes = [
+        {
+            "id": f"chapter_{idx + 1:02d}",
+            "start_s": float(start_s),
+            "chapter_title": str(ch_title),
+        }
+        for idx, (start_s, ch_title) in enumerate(chapters)
+    ] or [{"id": "01_showcase", "start_s": 0.0, "chapter_title": title}]
+    timeline = {
+        "total_duration_s": max(0.0, float(duration_s)),
+        "voice_description": voice_description,
+        "scenes": scenes,
+    }
+    return write_explainer_publish_bundle(
+        out_dir=Path(out_dir).expanduser().resolve(),
+        title=title,
+        timeline=timeline,
+        output_filename=output_filename,
+        description_summary=description_summary,
+        key_takeaways=key_takeaways,
+        reproduce_commands=reproduce_commands,
+        x_hashtags=x_hashtags,
+        x_post_text=x_post_text,
+    )
+
+
 __all__ = [
     "STUDIO_SAMPLE_RATE",
     "CinemaAssetStore",
@@ -1516,4 +1559,5 @@ __all__ = [
     "mix_voiceover_with_ducked_music",
     "synthesize_narrated_ducked_audio",
     "synthesize_studio_soundtrack",
+    "write_cinema_publish_bundle",
 ]
