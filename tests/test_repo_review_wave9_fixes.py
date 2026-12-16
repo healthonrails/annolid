@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import io
 import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -410,6 +411,7 @@ def test_boris_io_6tuple_modifier_not_misclassified_as_status(tmp_path: Path) ->
 
 def test_fastpose_hrnet_non_div32_input_size() -> None:
     pytest.importorskip("torch")
+    pytest.importorskip("timm")
     import torch
 
     from annolid.pose.model import FastPoseConfig, FastPoseNet
@@ -427,6 +429,83 @@ def test_fastpose_hrnet_non_div32_input_size() -> None:
     with torch.inference_mode():
         out = model(torch.zeros((1, 3, 144, 256), dtype=torch.float32))
     assert out["hm_logits"].shape == (1, 4, 72, 128)
+
+
+def test_fastpose_hrnet_non_div32_padding_without_timm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("torch")
+    import torch
+    import torch.nn as nn
+
+    from annolid.pose.model import FastPoseConfig, FastPoseNet
+
+    seen_input_hw: list[tuple[int, int]] = []
+
+    class _StubHRNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv1 = nn.Conv2d(
+                3, 64, kernel_size=3, stride=2, padding=1, bias=False
+            )
+            self.conv1.register_forward_pre_hook(
+                lambda _m, inp: seen_input_hw.append(
+                    (int(inp[0].shape[2]), int(inp[0].shape[3]))
+                )
+            )
+            self.bn1 = nn.BatchNorm2d(64)
+            self.act1 = nn.ReLU()
+            self.conv2 = nn.Conv2d(
+                64, 64, kernel_size=3, stride=2, padding=1, bias=False
+            )
+            self.bn2 = nn.BatchNorm2d(64)
+            self.act2 = nn.ReLU()
+            self.layer1 = nn.Identity()
+            self.transition1 = nn.ModuleList(
+                [
+                    nn.Conv2d(64, 18, kernel_size=1),
+                    nn.Conv2d(64, 36, kernel_size=3, stride=2, padding=1),
+                ]
+            )
+            self.stage2 = nn.Identity()
+            self.transition2 = nn.ModuleList(
+                [
+                    nn.Identity(),
+                    nn.Identity(),
+                    nn.Conv2d(36, 72, kernel_size=3, stride=2, padding=1),
+                ]
+            )
+            self.stage3 = nn.Identity()
+            self.transition3 = nn.ModuleList(
+                [
+                    nn.Identity(),
+                    nn.Identity(),
+                    nn.Identity(),
+                    nn.Conv2d(72, 144, kernel_size=3, stride=2, padding=1),
+                ]
+            )
+            self.stage4 = nn.Identity()
+
+    fake_timm = SimpleNamespace(create_model=lambda _arch, **_kw: _StubHRNet())
+    monkeypatch.setitem(sys.modules, "timm", fake_timm)
+
+    for fuse_hrnet_s32 in (False, True):
+        seen_input_hw.clear()
+        cfg = FastPoseConfig(
+            num_keypoints=4,
+            mode="single",
+            variant="nano",
+            backbone="hrnet_w18_small_v2",
+            input_size=(144, 256),
+            pretrained=False,
+            fuse_hrnet_s32=fuse_hrnet_s32,
+        )
+        model = FastPoseNet(cfg)
+        model.eval()
+        with torch.inference_mode():
+            out = model(torch.zeros((1, 3, 144, 256), dtype=torch.float32))
+        assert seen_input_hw == [(160, 256)]
+        assert out["hm_logits"].shape == (1, 4, 72, 128)
 
 
 def test_tapnext_5d_dynamic_window_and_bcthw_format() -> None:
