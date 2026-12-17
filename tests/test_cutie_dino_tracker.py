@@ -528,6 +528,29 @@ def test_tracker_rejects_mask_violation_when_radius_too_small(monkeypatch):
     assert tracker.tracks["animalnose"].misses == 1
 
 
+def test_coordinate_debias_basis_rejects_dependent_noise_vectors():
+    from annolid.features.dinov3_feature_grid import coordinate_debias_basis
+
+    # On a 3x3 grid, xx^2 - yy^2 is linearly dependent on xx^2 and yy^2; float32
+    # rounding residuals must never be normalized into a 6th noise vector.
+    basis_3x3 = coordinate_debias_basis(
+        3, 3, components=6, device=torch.device("cpu"), dtype=torch.float32
+    )
+    assert basis_3x3 is not None
+    assert tuple(basis_3x3.shape) == (9, 5)
+    gram_3x3 = basis_3x3.transpose(0, 1) @ basis_3x3
+    assert torch.allclose(gram_3x3, torch.eye(5), atol=1e-5)
+
+    # Larger grids with higher component budgets cleanly retain symmetric trig terms.
+    basis_6x6 = coordinate_debias_basis(
+        6, 6, components=10, device=torch.device("cpu"), dtype=torch.float32
+    )
+    assert basis_6x6 is not None
+    assert tuple(basis_6x6.shape) == (36, 9)
+    gram_6x6 = basis_6x6.transpose(0, 1) @ basis_6x6
+    assert torch.allclose(gram_6x6, torch.eye(9), atol=1e-5)
+
+
 def test_tracker_roi_uses_polygon_bbox(monkeypatch):
     monkeypatch.setattr(
         "annolid.tracking.dino_keypoint_tracker.Dinov3FeatureExtractor",

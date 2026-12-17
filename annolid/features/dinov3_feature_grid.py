@@ -115,8 +115,11 @@ def coordinate_debias_basis(
     """Build a spatial coordinate basis used as a fallback when SVD is unavailable."""
     if grid_h <= 0 or grid_w <= 0 or components <= 0:
         return None
-    y_coords = torch.linspace(-1.0, 1.0, grid_h, device=device, dtype=dtype)
-    x_coords = torch.linspace(-1.0, 1.0, grid_w, device=device, dtype=dtype)
+    # Construct and orthonormalize in float64 on CPU so linearly dependent or
+    # grid-degenerate terms (e.g. xx^2 - yy^2 or sin(pi * x) on a 3x3 grid)
+    # never amplify float32 rounding residuals into platform-dependent vectors.
+    y_coords = torch.linspace(-1.0, 1.0, grid_h, dtype=torch.float64)
+    x_coords = torch.linspace(-1.0, 1.0, grid_w, dtype=torch.float64)
     yy, xx = torch.meshgrid(y_coords, x_coords, indexing="ij")
     raw_terms = (
         xx,
@@ -130,12 +133,13 @@ def coordinate_debias_basis(
         torch.cos(math.pi * xx),
         torch.cos(math.pi * yy),
     )
+    rank_tol = 1e-6
     columns: List[torch.Tensor] = []
     for term in raw_terms:
         col = term.reshape(-1)
         col = col - col.mean()
-        norm = col.norm()
-        if float(norm.item()) <= 1e-12:
+        norm = float(col.norm().item())
+        if norm <= rank_tol:
             continue
         columns.append(col / norm)
         if len(columns) >= components:
@@ -145,14 +149,15 @@ def coordinate_debias_basis(
     orthonormal: List[torch.Tensor] = []
     for col in columns:
         vec = col
-        for basis_col in orthonormal:
-            vec = vec - torch.dot(vec, basis_col) * basis_col
-        norm = vec.norm()
-        if float(norm.item()) <= 1e-12:
+        for _ in range(2):
+            for basis_col in orthonormal:
+                vec = vec - torch.dot(vec, basis_col) * basis_col
+        norm = float(vec.norm().item())
+        if norm <= rank_tol:
             continue
         orthonormal.append(vec / norm)
         if len(orthonormal) >= components:
             break
     if not orthonormal:
         return None
-    return torch.stack(orthonormal, dim=1)
+    return torch.stack(orthonormal, dim=1).to(device=device, dtype=dtype)
