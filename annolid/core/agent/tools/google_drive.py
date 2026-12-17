@@ -480,6 +480,15 @@ class GoogleDriveTool(FunctionTool):
         if delay > 0:
             time.sleep(delay)
 
+    @classmethod
+    def _is_transient_drive_error(cls, exc: Exception) -> bool:
+        status = int(getattr(getattr(exc, "resp", None), "status", 0) or 0)
+        if status in cls._TRANSIENT_HTTP_STATUSES:
+            return True
+        return isinstance(
+            exc, (TimeoutError, ConnectionError, OSError)
+        ) and not isinstance(exc, (FileNotFoundError, PermissionError))
+
     def _execute_with_retry(
         self, request: Any, *, max_retries: int | None = None
     ) -> Any:
@@ -490,12 +499,7 @@ class GoogleDriveTool(FunctionTool):
             try:
                 return request.execute()
             except Exception as exc:
-                status = int(getattr(getattr(exc, "resp", None), "status", 0) or 0)
-                is_transient_http = status in self._TRANSIENT_HTTP_STATUSES
-                is_transient_net = isinstance(
-                    exc, (TimeoutError, ConnectionError, OSError)
-                ) and not isinstance(exc, (FileNotFoundError, PermissionError))
-                if (is_transient_http or is_transient_net) and attempt < limit:
+                if self._is_transient_drive_error(exc) and attempt < limit:
                     self._sleep_retry(attempt, exc)
                     continue
                 raise
@@ -674,39 +678,47 @@ class GoogleDriveTool(FunctionTool):
         mimetype: str | None = None,
         existing_file_id: str = "",
     ) -> dict[str, Any]:
-        from googleapiclient.errors import HttpError
-        from googleapiclient.http import MediaFileUpload
-
         size_bytes = int(local_path.stat().st_size)
         use_resumable = size_bytes > 0
         chunk_size = max(1, min(64, int(chunk_size_mb))) * 1024 * 1024
         resolved_mimetype = str(mimetype or "").strip() or self._guess_upload_mimetype(
             local_path
         )
-        media = MediaFileUpload(
-            str(local_path),
-            mimetype=resolved_mimetype,
-            resumable=use_resumable,
-            chunksize=chunk_size if use_resumable else -1,
-        )
+        media: Any = None
+        try:
+            from googleapiclient.http import MediaFileUpload
+        except ImportError:
+            if use_resumable:
+                raise
+        else:
+            media = MediaFileUpload(
+                str(local_path),
+                mimetype=resolved_mimetype,
+                resumable=use_resumable,
+                chunksize=chunk_size if use_resumable else -1,
+            )
         fields = "id,name,size,md5Checksum,webViewLink,modifiedTime"
         if existing_file_id:
-            request = service.files().update(
-                fileId=existing_file_id,
-                media_body=media,
-                fields=fields,
-                supportsAllDrives=bool(supports_all_drives),
-            )
+            update_kwargs: dict[str, Any] = {
+                "fileId": existing_file_id,
+                "fields": fields,
+                "supportsAllDrives": bool(supports_all_drives),
+            }
+            if media is not None:
+                update_kwargs["media_body"] = media
+            request = service.files().update(**update_kwargs)
         else:
             body: dict[str, Any] = {"name": local_path.name}
             if folder_id:
                 body["parents"] = [folder_id]
-            request = service.files().create(
-                body=body,
-                media_body=media,
-                fields=fields,
-                supportsAllDrives=bool(supports_all_drives),
-            )
+            create_kwargs: dict[str, Any] = {
+                "body": body,
+                "fields": fields,
+                "supportsAllDrives": bool(supports_all_drives),
+            }
+            if media is not None:
+                create_kwargs["media_body"] = media
+            request = service.files().create(**create_kwargs)
         if not use_resumable:
             return dict(self._execute_with_retry(request) or {})
         retries = 0
@@ -714,15 +726,8 @@ class GoogleDriveTool(FunctionTool):
         while result is None:
             try:
                 _status, result = request.next_chunk()
-            except HttpError as exc:
-                status = int(getattr(getattr(exc, "resp", None), "status", 0) or 0)
-                if status in self._TRANSIENT_HTTP_STATUSES and retries < 5:
-                    self._sleep_retry(retries, exc)
-                    retries += 1
-                    continue
-                raise
-            except (TimeoutError, ConnectionError, OSError) as exc:
-                if retries < 5:
+            except Exception as exc:
+                if self._is_transient_drive_error(exc) and retries < 5:
                     self._sleep_retry(retries, exc)
                     retries += 1
                     continue
@@ -738,7 +743,6 @@ class GoogleDriveTool(FunctionTool):
         supports_all_drives: bool,
         chunk_size_mb: int,
     ) -> dict[str, Any]:
-        from googleapiclient.errors import HttpError
         from googleapiclient.http import MediaIoBaseDownload
 
         import tempfile
@@ -764,17 +768,8 @@ class GoogleDriveTool(FunctionTool):
                 while not done:
                     try:
                         _status, done = downloader.next_chunk()
-                    except HttpError as exc:
-                        status = int(
-                            getattr(getattr(exc, "resp", None), "status", 0) or 0
-                        )
-                        if status in self._TRANSIENT_HTTP_STATUSES and retries < 5:
-                            self._sleep_retry(retries, exc)
-                            retries += 1
-                            continue
-                        raise
-                    except (TimeoutError, ConnectionError, OSError) as exc:
-                        if retries < 5:
+                    except Exception as exc:
+                        if self._is_transient_drive_error(exc) and retries < 5:
                             self._sleep_retry(retries, exc)
                             retries += 1
                             continue

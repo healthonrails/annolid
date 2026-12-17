@@ -734,3 +734,77 @@ def test_sanitize_oauth_authorization_code_variants():
         == "4/0A_url_code"
     )
     assert sanitize_oauth_authorization_code("   ") == ""
+
+
+def test_google_drive_zero_byte_upload_works_without_googleapiclient(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import sys
+
+    for mod_name in (
+        "googleapiclient",
+        "googleapiclient.errors",
+        "googleapiclient.http",
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, None)
+
+    update_calls: list[dict] = []
+    create_calls: list[dict] = []
+
+    class _FakeReq:
+        def __init__(self, fn):
+            self._fn = fn
+
+        def execute(self):
+            return self._fn()
+
+    class _FakeFilesResource:
+        def list(self, **kwargs):
+            q = str(kwargs.get("q") or "")
+            if "name='existing.txt'" in q:
+                return _FakeReq(
+                    lambda: {"files": [{"id": "existing-id-1", "name": "existing.txt"}]}
+                )
+            return _FakeReq(lambda: {"files": []})
+
+        def create(self, **kwargs):
+            create_calls.append(dict(kwargs))
+            return _FakeReq(lambda: {"id": "created-1", "name": kwargs["body"]["name"]})
+
+        def update(self, **kwargs):
+            update_calls.append(dict(kwargs))
+            return _FakeReq(lambda: {"id": kwargs["fileId"], "name": "existing.txt"})
+
+    class _FakeDriveService:
+        def files(self):
+            return _FakeFilesResource()
+
+    tool = GoogleDriveTool(allowed_local_roots=[tmp_path])
+    tool._service = _FakeDriveService()
+
+    empty_existing = tmp_path / "existing.txt"
+    empty_existing.write_bytes(b"")
+    updated = tool.upload_local_file_sync(
+        empty_existing, remote_folder_id="fld-root", overwrite_existing=True
+    )
+    assert updated["status"] == "updated"
+    assert updated["file"]["id"] == "existing-id-1"
+    assert len(update_calls) == 1
+    assert "media_body" not in update_calls[0]
+
+    empty_new = tmp_path / "fresh.txt"
+    empty_new.write_bytes(b"")
+    created = tool.upload_local_file_sync(
+        empty_new, remote_folder_id="fld-root", overwrite_existing=True
+    )
+    assert created["status"] == "uploaded"
+    assert created["file"]["id"] == "created-1"
+    assert len(create_calls) == 1
+    assert "media_body" not in create_calls[0]
+
+    non_empty = tmp_path / "payload.bin"
+    non_empty.write_bytes(b"abc")
+    with pytest.raises(ImportError):
+        tool.upload_local_file_sync(
+            non_empty, remote_folder_id="fld-root", overwrite_existing=False
+        )
