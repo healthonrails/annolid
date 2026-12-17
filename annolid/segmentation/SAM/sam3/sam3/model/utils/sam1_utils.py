@@ -30,12 +30,12 @@ class SAM2Transforms(nn.Module):
         self.mean = [0.5, 0.5, 0.5]
         self.std = [0.5, 0.5, 0.5]
         self.to_tensor = ToTensor()
-        self.transforms = torch.jit.script(
-            nn.Sequential(
-                Resize((self.resolution, self.resolution)),
-                Normalize(self.mean, self.std),
-            )
+        transforms = nn.Sequential(
+            Resize((self.resolution, self.resolution)),
+            Normalize(self.mean, self.std),
         )
+        jit_script = getattr(getattr(torch, "jit", None), "script", None)
+        self.transforms = jit_script(transforms) if callable(jit_script) else transforms
 
     def __call__(self, x):
         x = self.to_tensor(x)

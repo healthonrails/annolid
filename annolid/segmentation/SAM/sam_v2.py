@@ -466,12 +466,46 @@ class SAM2VideoProcessor(BaseSAMVideoProcessor):
         )
 
     @staticmethod
+    def _ensure_sam2_jit_compat() -> None:
+        """Allow upstream SAM2Transforms to run on PyTorch builds lacking torch.jit.script."""
+        if callable(getattr(getattr(torch, "jit", None), "script", None)):
+            return
+        try:
+            from sam2.utils import transforms as sam2_transforms
+        except ImportError:
+            return
+        cls = getattr(sam2_transforms, "SAM2Transforms", None)
+        if cls is None or getattr(cls, "_annolid_no_jit_patched", False):
+            return
+
+        orig_init = cls.__init__
+
+        def _init_without_jit_script(self, *args, **kwargs):
+            if callable(getattr(getattr(torch, "jit", None), "script", None)):
+                return orig_init(self, *args, **kwargs)
+            try:
+                return orig_init(self, *args, **kwargs)
+            except AttributeError as exc:
+                if "script" not in str(exc):
+                    raise
+                from torchvision.transforms import Normalize, Resize
+
+                self.transforms = torch.nn.Sequential(
+                    Resize((self.resolution, self.resolution)),
+                    Normalize(self.mean, self.std),
+                )
+
+        cls.__init__ = _init_without_jit_script
+        cls._annolid_no_jit_patched = True
+
+    @staticmethod
     def _load_sam2_builder():
         """Load SAM2 builder from installed package or vendored source."""
         try:
             from sam2.build_sam import build_sam2_video_predictor
 
             SAM2VideoProcessor._ensure_sam2_runtime_deps()
+            SAM2VideoProcessor._ensure_sam2_jit_compat()
             return build_sam2_video_predictor
         except ImportError:
             pass
@@ -485,6 +519,7 @@ class SAM2VideoProcessor(BaseSAMVideoProcessor):
                 from sam2.build_sam import build_sam2_video_predictor
 
                 SAM2VideoProcessor._ensure_sam2_runtime_deps()
+                SAM2VideoProcessor._ensure_sam2_jit_compat()
                 logger.info("Loaded SAM2 from vendored source at %s", sam2_repo_dir)
                 return build_sam2_video_predictor
             except ImportError as exc:

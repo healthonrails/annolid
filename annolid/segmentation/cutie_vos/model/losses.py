@@ -4,11 +4,13 @@ from collections import defaultdict
 import torch
 import torch.nn.functional as F
 
+_jit_script = getattr(getattr(torch, "jit", None), "script", None) or (lambda fn: fn)
+
 from cutie.utils.point_features import calculate_uncertainty, point_sample, get_uncertain_point_coords_with_randomness
 from cutie.utils.tensor_utils import cls_to_one_hot
 
 
-@torch.jit.script
+@_jit_script
 def ce_loss(logits: torch.Tensor, soft_gt: torch.Tensor) -> torch.Tensor:
     # logits: T*C*num_points
     loss = F.cross_entropy(logits, soft_gt, reduction='none')
@@ -16,7 +18,7 @@ def ce_loss(logits: torch.Tensor, soft_gt: torch.Tensor) -> torch.Tensor:
     return loss.sum(0).mean()
 
 
-@torch.jit.script
+@_jit_script
 def dice_loss(mask: torch.Tensor, soft_gt: torch.Tensor) -> torch.Tensor:
     # mask: T*C*num_points
     # soft_gt: T*C*num_points

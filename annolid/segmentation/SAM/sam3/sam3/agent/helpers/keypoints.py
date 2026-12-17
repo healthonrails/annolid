@@ -168,7 +168,12 @@ def _keypoints_to_heatmap(
     return heatmaps, valid
 
 
-@torch.jit.script_if_tracing
+_jit_script_if_tracing = getattr(
+    getattr(torch, "jit", None), "script_if_tracing", None
+) or (lambda fn: fn)
+
+
+@_jit_script_if_tracing
 def heatmaps_to_keypoints(maps: torch.Tensor, rois: torch.Tensor) -> torch.Tensor:
     """
     Extract predicted keypoint locations from heatmaps.

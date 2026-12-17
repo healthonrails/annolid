@@ -973,6 +973,79 @@ def test_optional_sam3_agent_modules_import_without_iopath() -> None:
     assert hasattr(inference, "run_single_image_inference")
 
 
+def test_sam3_box_ops_and_transforms_work_without_torch_jit_script(monkeypatch) -> None:
+    import importlib.util
+
+    monkeypatch.delattr(torch.jit, "script", raising=False)
+    monkeypatch.delattr(torch.jit, "script_if_tracing", raising=False)
+
+    repo_root = Path(__file__).resolve().parents[1]
+    box_ops_path = repo_root / "annolid/segmentation/SAM/sam3/sam3/model/box_ops.py"
+    spec = importlib.util.spec_from_file_location(
+        "_test_sam3_box_ops_nojit", box_ops_path
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    b1 = torch.tensor([[0.0, 0.0, 2.0, 2.0]], dtype=torch.float32)
+    b2 = torch.tensor([[1.0, 1.0, 3.0, 3.0]], dtype=torch.float32)
+    iou = mod.fast_diag_box_iou(b1, b2)
+    giou = mod.fast_diag_generalized_box_iou(b1, b2)
+    assert torch.allclose(iou, torch.tensor([1.0 / 7.0]))
+    assert torch.allclose(giou, torch.tensor([1.0 / 7.0 - 2.0 / 9.0]))
+
+    keypoints_path = (
+        repo_root / "annolid/segmentation/SAM/sam3/sam3/agent/helpers/keypoints.py"
+    )
+    kp_spec = importlib.util.spec_from_file_location(
+        "_test_sam3_keypoints_nojit", keypoints_path
+    )
+    assert kp_spec is not None and kp_spec.loader is not None
+    kp_mod = importlib.util.module_from_spec(kp_spec)
+    kp_spec.loader.exec_module(kp_mod)
+    assert callable(kp_mod.heatmaps_to_keypoints)
+
+    sam1_utils_path = (
+        repo_root / "annolid/segmentation/SAM/sam3/sam3/model/utils/sam1_utils.py"
+    )
+    s1_spec = importlib.util.spec_from_file_location(
+        "_test_sam3_sam1_utils_nojit", sam1_utils_path
+    )
+    assert s1_spec is not None and s1_spec.loader is not None
+    s1_mod = importlib.util.module_from_spec(s1_spec)
+    s1_spec.loader.exec_module(s1_mod)
+    tf = s1_mod.SAM2Transforms(resolution=16, mask_threshold=0.0)
+    assert isinstance(tf.transforms, torch.nn.Sequential)
+
+    # Also verify SAM2VideoProcessor._ensure_sam2_jit_compat shields upstream SAM2Transforms
+    # without touching the segment-anything-2 git submodule.
+    from annolid.segmentation.SAM.sam_v2 import SAM2VideoProcessor
+
+    class _UpstreamSAM2Transforms(torch.nn.Module):
+        def __init__(self, resolution, mask_threshold=0.0):
+            super().__init__()
+            self.resolution = resolution
+            self.mask_threshold = mask_threshold
+            self.mean = [0.485, 0.456, 0.406]
+            self.std = [0.229, 0.224, 0.225]
+            self.transforms = torch.jit.script(torch.nn.Identity())
+
+    fake_sam2_pkg = types.ModuleType("sam2")
+    fake_sam2_utils = types.ModuleType("sam2.utils")
+    fake_sam2_transforms = types.ModuleType("sam2.utils.transforms")
+    fake_sam2_transforms.SAM2Transforms = _UpstreamSAM2Transforms
+    fake_sam2_utils.transforms = fake_sam2_transforms
+    fake_sam2_pkg.utils = fake_sam2_utils
+    monkeypatch.setitem(sys.modules, "sam2", fake_sam2_pkg)
+    monkeypatch.setitem(sys.modules, "sam2.utils", fake_sam2_utils)
+    monkeypatch.setitem(sys.modules, "sam2.utils.transforms", fake_sam2_transforms)
+
+    SAM2VideoProcessor._ensure_sam2_jit_compat()
+    sam2_tf = _UpstreamSAM2Transforms(resolution=16, mask_threshold=0.0)
+    assert isinstance(sam2_tf.transforms, torch.nn.Sequential)
+
+
 def test_agent_core_default_sam_caller_binds_processor(monkeypatch) -> None:
     agent_core = importlib.import_module(
         "annolid.segmentation.SAM.sam3.sam3.agent.agent_core"
