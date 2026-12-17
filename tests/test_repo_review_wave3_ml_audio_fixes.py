@@ -860,6 +860,96 @@ def test_safe_torch_load_rejects_obj_opcode_and_streams_legacy_checkpoint(
     assert torch.equal(loaded["weights"], torch.arange(16, dtype=torch.float32))
 
 
+def test_safe_torch_load_legacy_nonzip_fallback_under_strict_torch_load(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from annolid.utils.safe_torch_load import safe_torch_load
+
+    legacy_path = tmp_path / "legacy_nonzip_211.pt"
+    expected_payload = {
+        "weights": torch.arange(16, dtype=torch.float32).reshape(4, 4),
+        "ids": torch.tensor([1, -2, 3], dtype=torch.int64),
+        "view": torch.arange(10, dtype=torch.float32)[2:7],
+        "empty": torch.empty(0, dtype=torch.float32),
+        "cfg": _Wave3InertConfig(),
+    }
+    torch.save(
+        expected_payload,
+        legacy_path,
+        _use_new_zipfile_serialization=False,
+    )
+
+    tensors_only_path = tmp_path / "legacy_tensors_only.pt"
+    torch.save(
+        {"t": torch.tensor([1.25, -3.5], dtype=torch.float32)},
+        tensors_only_path,
+        _use_new_zipfile_serialization=False,
+    )
+
+    def _reject_nonzip_like_pytorch_211(*_args, **_kwargs):
+        raise pickle.UnpicklingError(
+            "Cannot use ``weights_only=True`` with a checkpoint that is not in "
+            "the zipfile format, such as one saved before PyTorch 1.6 or with "
+            "``_use_new_zipfile_serialization=False``."
+        )
+
+    def _forbid_read_bytes(self: Path) -> bytes:
+        raise AssertionError("read_bytes() must not be called on non-zip checkpoints")
+
+    monkeypatch.setattr(torch, "load", _reject_nonzip_like_pytorch_211)
+    monkeypatch.setattr(Path, "read_bytes", _forbid_read_bytes)
+
+    # 1. trust_checkpoint=True loads inert metadata + tensors strictly via weights-only unpickler
+    loaded = safe_torch_load(legacy_path, trust_checkpoint=True)
+    assert isinstance(loaded["cfg"], _Wave3InertConfig)
+    assert loaded["cfg"].tag == "wave3"
+    assert torch.equal(loaded["weights"], expected_payload["weights"])
+    assert torch.equal(loaded["ids"], expected_payload["ids"])
+    assert torch.equal(loaded["view"], expected_payload["view"])
+    assert torch.equal(loaded["empty"], expected_payload["empty"])
+
+    # 2. trust_checkpoint=False still enforces allowlist (rejects unapproved class, allows pure tensors)
+    with pytest.raises(pickle.UnpicklingError):
+        safe_torch_load(legacy_path, trust_checkpoint=False)
+    loaded_tensors = safe_torch_load(tensors_only_path, trust_checkpoint=False)
+    assert torch.equal(
+        loaded_tensors["t"], torch.tensor([1.25, -3.5], dtype=torch.float32)
+    )
+    for map_loc in (
+        torch.device("cpu"),
+        {"cpu": "cpu", "cuda:0": "cpu"},
+        lambda storage, _loc: storage,
+    ):
+        mapped = safe_torch_load(
+            tensors_only_path, map_location=map_loc, trust_checkpoint=False
+        )
+        assert torch.equal(mapped["t"], torch.tensor([1.25, -3.5], dtype=torch.float32))
+
+    # 3. Malicious legacy payload with os.system REDUCE is blocked even under fallback
+    evil_path = tmp_path / "evil_legacy.pt"
+    magic_bytes = pickle.dumps(torch.serialization.MAGIC_NUMBER, protocol=2)
+    proto_bytes = pickle.dumps(torch.serialization.PROTOCOL_VERSION, protocol=2)
+    sys_bytes = pickle.dumps(
+        {"protocol_version": 1001, "little_endian": True}, protocol=2
+    )
+
+    class _EvilReduce:
+        def __reduce__(self):
+            return (os.system, ("echo SHOULD_NOT_RUN",))
+
+    evil_path.write_bytes(
+        magic_bytes
+        + proto_bytes
+        + sys_bytes
+        + pickle.dumps(_EvilReduce(), protocol=2)
+        + pickle.dumps([], protocol=2)
+    )
+    with pytest.raises(pickle.UnpicklingError):
+        safe_torch_load(evil_path, trust_checkpoint=True)
+    with pytest.raises(pickle.UnpicklingError):
+        safe_torch_load(evil_path, trust_checkpoint=False)
+
+
 # ---------------------------------------------------------------------------
 # 6. audio.py & audio_analysis.py
 # ---------------------------------------------------------------------------

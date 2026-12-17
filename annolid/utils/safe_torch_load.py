@@ -19,6 +19,7 @@ from pathlib import (
 )
 import pickle
 import pickletools
+import struct
 import sys
 from typing import Any, Iterable
 import zipfile
@@ -745,6 +746,231 @@ def _verify_checkpoint_file_and_sha256(
             )
 
 
+def _is_legacy_nonzip_weights_only_error(
+    checkpoint_path: Path, exc: BaseException
+) -> bool:
+    return "not in the zipfile format" in str(exc).lower() and not zipfile.is_zipfile(
+        checkpoint_path
+    )
+
+
+def _resolve_legacy_restore_location(map_location: Any):
+    default_restore = torch.serialization.default_restore_location
+    if map_location is None:
+        return default_restore
+    if isinstance(map_location, dict):
+
+        def _restore_dict(storage: Any, location: str) -> Any:
+            return default_restore(storage, map_location.get(location, location))
+
+        return _restore_dict
+    if isinstance(map_location, (str, bytes)):
+        target = (
+            map_location.decode("ascii")
+            if isinstance(map_location, bytes)
+            else map_location
+        )
+
+        def _restore_str(storage: Any, _location: str) -> Any:
+            return default_restore(storage, target)
+
+        return _restore_str
+    if isinstance(map_location, torch.device):
+        target = str(map_location)
+
+        def _restore_device(storage: Any, _location: str) -> Any:
+            return default_restore(storage, target)
+
+        return _restore_device
+
+    def _restore_callable(storage: Any, location: str) -> Any:
+        result = map_location(storage, location)
+        return default_restore(storage, location) if result is None else result
+
+    return _restore_callable
+
+
+def _audit_legacy_nonzip_streams(checkpoint_path: Path) -> None:
+    """Audit legacy non-zip pickle headers without executing code."""
+    allowed_reduce = _allowed_reduce_global_names()
+    legacy_magic = getattr(
+        torch.serialization, "MAGIC_NUMBER", 119547037146038801333356
+    )
+    file_size = checkpoint_path.stat().st_size
+    with checkpoint_path.open("rb") as fh:
+        _, top_tok = _inspect_pickle_stream_for_inert_classes(fh, allowed_reduce)
+        if top_tok != ("int", legacy_magic):
+            raise pickle.UnpicklingError(
+                f"Checkpoint '{checkpoint_path}' is not a valid legacy PyTorch file."
+            )
+        for _ in range(4):
+            if fh.tell() >= file_size:
+                break
+            _inspect_pickle_stream_for_inert_classes(fh, allowed_reduce)
+
+
+def _read_exact_into(fh: Any, buf: bytearray) -> None:
+    view = memoryview(buf)
+    offset = 0
+    total = len(buf)
+    while offset < total:
+        chunk = fh.readinto(view[offset:])
+        if not chunk:
+            raise pickle.UnpicklingError("Truncated legacy checkpoint storage payload.")
+        offset += chunk
+
+
+def _load_legacy_nonzip_weights_only(
+    checkpoint_path: Path,
+    *,
+    map_location: Any,
+    already_audited: bool,
+) -> Any:
+    """Load a legacy non-zip PyTorch checkpoint strictly via torch._weights_only_unpickler.
+
+    Must be invoked inside an active ``torch.serialization.safe_globals(...)`` context.
+    Never calls ``weights_only=False``, never calls ``pickle.load()``, and streams
+    directly from disk without calling ``Path.read_bytes()``.
+    """
+    wou = getattr(torch, "_weights_only_unpickler", None)
+    if wou is None or not hasattr(wou, "Unpickler") or not hasattr(wou, "load"):
+        raise pickle.UnpicklingError(
+            "PyTorch installation lacks _weights_only_unpickler for safe legacy loading."
+        )
+
+    if not already_audited:
+        _audit_legacy_nonzip_streams(checkpoint_path)
+
+    magic_expected = getattr(
+        torch.serialization, "MAGIC_NUMBER", 119547037146038801333356
+    )
+    proto_expected = getattr(torch.serialization, "PROTOCOL_VERSION", 1001)
+    restore_location = _resolve_legacy_restore_location(map_location)
+    deserialized_objects: dict[Any, Any] = {}
+
+    def _persistent_load(saved_id: Any) -> Any:
+        if not isinstance(saved_id, tuple) or len(saved_id) != 6:
+            raise pickle.UnpicklingError(
+                f"Disallowed legacy persistent_load payload: {type(saved_id).__name__}"
+            )
+        raw_type = saved_id[0]
+        typename = raw_type.decode("ascii") if isinstance(raw_type, bytes) else raw_type
+        if typename != "storage":
+            raise pickle.UnpicklingError(
+                f"Only 'storage' persistent_load entries are allowed, got {typename!r}."
+            )
+        storage_type, root_key, location, numel, view_metadata = saved_id[1:]
+        location_str = (
+            location.decode("ascii") if isinstance(location, bytes) else str(location)
+        )
+        dtype = getattr(storage_type, "dtype", None) or getattr(
+            storage_type, "_dtype", None
+        )
+        if dtype is None or not isinstance(numel, int) or numel < 0:
+            raise pickle.UnpicklingError(
+                "Malformed legacy checkpoint storage descriptor."
+            )
+        elem_size = torch.empty(0, dtype=dtype).element_size()
+        nbytes = numel * elem_size
+
+        if root_key not in deserialized_objects:
+            untyped = restore_location(torch.UntypedStorage(nbytes), location_str)
+            typed_storage = torch.storage.TypedStorage(
+                wrap_storage=untyped, dtype=dtype, _internal=True
+            )
+            deserialized_objects[root_key] = typed_storage
+        else:
+            typed_storage = deserialized_objects[root_key]
+            if typed_storage._data_ptr() == 0:
+                typed_storage = torch.storage.TypedStorage(
+                    device=typed_storage._untyped_storage.device,
+                    dtype=dtype,
+                    _internal=True,
+                )
+
+        if view_metadata is not None:
+            view_key, offset, view_size = view_metadata
+            offset_bytes = int(offset) * elem_size
+            view_size_bytes = int(view_size) * elem_size
+            if view_key not in deserialized_objects:
+                deserialized_objects[view_key] = torch.storage.TypedStorage(
+                    wrap_storage=typed_storage._untyped_storage[
+                        offset_bytes : offset_bytes + view_size_bytes
+                    ],
+                    dtype=dtype,
+                    _internal=True,
+                )
+            return deserialized_objects[view_key]
+        return typed_storage
+
+    with checkpoint_path.open("rb") as fh:
+        magic = wou.load(fh)
+        if magic != magic_expected:
+            raise pickle.UnpicklingError(
+                f"Invalid legacy checkpoint magic number in '{checkpoint_path}'."
+            )
+        protocol_version = wou.load(fh)
+        if protocol_version != proto_expected:
+            raise pickle.UnpicklingError(
+                f"Unsupported legacy checkpoint protocol version: {protocol_version}"
+            )
+        sys_info = wou.load(fh)
+        if not isinstance(sys_info, dict):
+            raise pickle.UnpicklingError("Malformed legacy checkpoint sys_info header.")
+        little_endian = bool(sys_info.get("little_endian", True))
+
+        unpickler = wou.Unpickler(fh)
+        unpickler.persistent_load = _persistent_load
+        result = unpickler.load()
+
+        storage_keys = wou.load(fh)
+        if not isinstance(storage_keys, list):
+            raise pickle.UnpicklingError(
+                "Malformed legacy checkpoint storage keys list."
+            )
+
+        hdr_fmt = "<q" if little_endian else ">q"
+        host_little = sys.byteorder == "little"
+        for key in storage_keys:
+            if key not in deserialized_objects:
+                raise pickle.UnpicklingError(
+                    f"Unknown legacy checkpoint storage key: {key!r}"
+                )
+            typed_storage = deserialized_objects[key]
+            hdr = fh.read(8)
+            if len(hdr) != 8:
+                raise pickle.UnpicklingError(
+                    "Truncated legacy checkpoint storage header."
+                )
+            (count,) = struct.unpack(hdr_fmt, hdr)
+            elem_size = torch.empty(0, dtype=typed_storage.dtype).element_size()
+            nbytes = int(count) * elem_size
+            target_untyped = typed_storage._untyped_storage
+            if count < 0 or nbytes != target_untyped.nbytes():
+                raise pickle.UnpicklingError(
+                    "Corrupt legacy checkpoint storage byte count."
+                )
+            if nbytes > 0:
+                raw_buf = bytearray(nbytes)
+                _read_exact_into(fh, raw_buf)
+                if little_endian != host_little and elem_size > 1:
+                    byte_view = np.frombuffer(raw_buf, dtype=np.uint8).reshape(
+                        -1, elem_size
+                    )
+                    byte_view[:] = byte_view[:, ::-1]
+                src_storage = torch.frombuffer(
+                    raw_buf, dtype=torch.uint8
+                ).untyped_storage()
+                target_untyped.copy_(src_storage)
+
+    validate_sparse = getattr(
+        getattr(torch, "_utils", None), "_validate_loaded_sparse_tensors", None
+    )
+    if callable(validate_sparse):
+        validate_sparse()
+    return result
+
+
 def safe_torch_load(
     path: str | Path,
     *,
@@ -786,9 +1012,18 @@ def safe_torch_load(
     try:
         combined_globals = (*extra_globals, *dynamic_trusted)
         with safe_ctx(_build_safe_globals(combined_globals)):
-            return torch.load(
-                checkpoint_path, map_location=map_location, weights_only=True
-            )
+            try:
+                return torch.load(
+                    checkpoint_path, map_location=map_location, weights_only=True
+                )
+            except pickle.UnpicklingError as exc:
+                if not _is_legacy_nonzip_weights_only_error(checkpoint_path, exc):
+                    raise
+                return _load_legacy_nonzip_weights_only(
+                    checkpoint_path,
+                    map_location=map_location,
+                    already_audited=trust_checkpoint,
+                )
     except pickle.UnpicklingError as exc:
         unsafe_names: list[str] = []
         inspector = getattr(
