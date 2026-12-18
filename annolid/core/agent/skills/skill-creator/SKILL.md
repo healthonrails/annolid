@@ -53,6 +53,7 @@ Use this skill when ...
 2. Keep instructions concise (aim for `<4 KB` per `SKILL.md`), command-oriented, and explicit about safe defaults (`dry_run=true`, `allow_mutation=true`, `sandbox="read-only"`, allowed roots).
 3. Add `scripts/` or `assets/` only when deterministic code materially improves reliability.
 4. Never embed secrets, credentials, or machine-local absolute paths.
+5. Keep skills reusable and topic-agnostic: never write video-specific, single-project, or one-off run content (per-video helper catalogs, domain acronym dumps, one-off anecdotes, or generated assets) into `SKILL.md`, and never commit video-specific artifacts.
 
 ## Validation & Refresh
 

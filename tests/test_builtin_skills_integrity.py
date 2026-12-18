@@ -428,3 +428,79 @@ def test_context_builder_water_fills_unused_section_budget(
     prompt = ctx.build_system_prompt()
     assert "truncated to fit system prompt budget" not in prompt
     assert ("X" * 2400) in prompt
+
+
+def test_video_skills_forbid_video_specific_content_and_stay_generic() -> None:
+    video_specific_tokens = (
+        "make_shepp_logan_phantom",
+        "make_point_phantom",
+        "compute_radon_sinogram",
+        "filter_sinogram_1d",
+        "get_fbp_filter_curve",
+        "compute_backprojection",
+        "compute_iterative_ct_reconstruction",
+        "draw_ct_gantry_and_sinogram",
+        "draw_polar_jacobian_diagram",
+        "draw_kaczmarz_projection_diagram",
+        "draw_hounsfield_scale_bar",
+        "compute_poisson_pmf",
+        "compute_binomial_pmf",
+        "simulate_poisson_ct_sinogram",
+        "draw_poisson_pmf_card",
+        "draw_photon_detector_grid",
+        "PacketFieldSpec",
+        "NetworkNode",
+        "NetworkLink",
+        "PacketInFlight",
+        "compute_packet_overhead_metrics",
+        "compute_internet_checksum",
+        "draw_packet_anatomy_bar",
+        "draw_encapsulation_stack",
+        "draw_packet_routing_network",
+        "draw_tcp_arq_timeline",
+        "draw_light_beam_cuvette",
+        "draw_em_wave_3d",
+        "draw_curl_loop",
+        "draw_gaussian_surface",
+        "draw_spectrum_bar",
+        "wavelength_to_hex",
+    )
+
+    skill_roots = (BUILTIN_SKILLS_DIR, REPO_ROOT / ".agents" / "skills")
+    offenders: list[tuple[str, str]] = []
+    for root in skill_roots:
+        if not root.is_dir():
+            continue
+        for skill_file in sorted(root.glob("*/SKILL.md")):
+            text = skill_file.read_text(encoding="utf-8")
+            for token in video_specific_tokens:
+                if token in text:
+                    offenders.append((str(skill_file.relative_to(REPO_ROOT)), token))
+    assert offenders == [], (
+        f"Video-specific helper tokens must not be written into SKILL.md: {offenders}"
+    )
+
+    guarded_video_skills = (
+        BUILTIN_SKILLS_DIR / "explainer-video" / "SKILL.md",
+        BUILTIN_SKILLS_DIR / "tutorial-video" / "SKILL.md",
+        REPO_ROOT / ".agents" / "skills" / "explainer-video" / "SKILL.md",
+    )
+    for skill_path in guarded_video_skills:
+        assert skill_path.is_file(), f"Missing video skill: {skill_path}"
+        text = skill_path.read_text(encoding="utf-8")
+        lowered = text.lower()
+        assert "output/videos/<slug>/" in text, (
+            f"{skill_path}: must direct video-specific files into output/videos/<slug>/"
+        )
+        assert "never write video-specific" in lowered, (
+            f"{skill_path}: must forbid writing video-specific content into skills"
+        )
+        assert "never commit" in lowered, (
+            f"{skill_path}: must forbid committing video-specific artifacts/edits"
+        )
+
+    for explainer_skill in (
+        BUILTIN_SKILLS_DIR / "explainer-video" / "SKILL.md",
+        REPO_ROOT / ".agents" / "skills" / "explainer-video" / "SKILL.md",
+    ):
+        assert "extra_pronunciations" in explainer_skill.read_text(encoding="utf-8")

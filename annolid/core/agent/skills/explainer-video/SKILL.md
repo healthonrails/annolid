@@ -40,6 +40,13 @@ Use `annolid_explainer_video` (or `annolid-run explainer-video`) to build animat
    - `annolid_explainer_video(action="render", spec_path=..., out_dir="output/videos/<slug>", reuse_voiceover=true, per_beat=true)`
    - When tweaking 1 beat later, `reuse_voiceover=true` keeps unchanged beat WAVs cached via content hash and only re-synthesizes the modified beat!
 
+## Repo Hygiene (No Video-Specific Writes or Commits)
+
+- Keep all video-specific files strictly inside gitignored `output/videos/<slug>/` (storyboards, `build_*.py`, local topic-specific helper modules, generated assets, QA stills, voiceover, and MP4s).
+- Never write video-specific helpers, domain acronym lists, anecdotes, or topic catalogs into `SKILL.md` (`.agents/skills/` or `annolid/core/agent/skills/`), `docs/`, `annolid/`, or `tests/`.
+- Pass topic-specific acronyms and proper nouns locally via `extra_pronunciations` (in `storyboard.json` or `run_explainer_cli_script`) or per-beat `BeatSpec.tts` rather than editing shared narration modules.
+- Never commit video-specific scripts, helpers, assets, or skill edits to git.
+
 ## Headless CLI Equivalent
 
 ```bash
@@ -50,6 +57,6 @@ annolid-run explainer-video preview --spec output/videos/softmax_3b1b/storyboard
 annolid-run explainer-video render --spec output/videos/softmax_3b1b/storyboard.json --out-dir output/videos/softmax_3b1b --reuse-voiceover --per-beat
 ```
 
-For bespoke custom animations in Python, use `annolid.services.explainer_video_kit` (`run_explainer_cli_script` with `--check-tts` / `--qa-only --qa-per-beat --silent`, `draw_portrait_medallion`, `draw_archival_plate`, `draw_story_cameo`, `draw_scene_header_with_cameo`, `draw_quote_ribbon`, `draw_beat_stepper`, `draw_history_timeline`, `draw_equation_anatomy`, `draw_equation_derivation`, `make_shepp_logan_phantom`, `compute_radon_sinogram`, `filter_sinogram_1d`, `get_fbp_filter_curve`, `compute_backprojection`, `draw_ct_gantry_and_sinogram`, `draw_polar_jacobian_diagram`, `draw_heatmap_panel`, `draw_1d_signal_card`, `draw_dual_signal_compare_card`, `draw_vector_field_2d`, `draw_em_wave_3d`, `draw_light_beam_cuvette`, `draw_spectrum_bar`, `draw_scatter_with_fit`).
+For bespoke custom animations in Python, import reusable primitives from `annolid.services.explainer_video_kit` (`run_explainer_cli_script` with `--check-tts` / `--qa-only --qa-per-beat --silent` and `extra_pronunciations={...}`, `ValueTracker`, `Camera2D`, `NumberPlane`, `draw_function_graph`, `draw_scatter_with_fit`, `draw_heatmap_panel`, `draw_1d_signal_card`, `draw_dual_signal_compare_card`, `draw_vector_field_2d`, `draw_portrait_medallion`, `draw_archival_plate`, `draw_story_cameo`, `draw_scene_header_with_cameo`, `draw_quote_ribbon`, `draw_beat_stepper`, `draw_history_timeline`, `draw_equation_anatomy`, `draw_equation_derivation`), and keep any topic-specific custom drawing or simulation helpers local to `output/videos/<slug>/`.
 
 For GUI desktop authoring with a live interactive timeline scrubber and `ValueTracker` test slider, open **AI & Models → Explainer Video Studio (3B1B / Lecture)…** in Annolid.

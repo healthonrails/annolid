@@ -18,6 +18,7 @@ Priority order (never trade higher items for lower ones):
 6. **Use `.venv` for local validation** unless the task explicitly requires another environment.
 7. **Do not swallow critical failures.** No bare `except:`, no silent fallbacks that mask data loss or corruption, no hidden retries.
 8. **Keep changes and commits scoped.** One logical change per commit; do not mix unrelated refactors, repo-wide formatting churn, and feature work.
+9. **Never write video-specific content into skills or shared repo modules, and never commit it.** Keep per-video scripts, topic-specific visualizers/simulations, `extra_pronunciations` maps, storyboards, and assets strictly inside gitignored `output/videos/<slug>/` — never add them to `.agents/skills/`, `annolid/core/agent/skills/`, `docs/`, `annolid/`, or `tests/` as a side effect of producing a video.
 
 ---
 

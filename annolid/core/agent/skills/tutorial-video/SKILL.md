@@ -44,6 +44,11 @@ Use `annolid_tutorial_video` (or `annolid-run tutorial-video`) to turn Annolid w
 7. **Report verified outputs**:
    - Confirm `verification.ok == true`, report exact resolution/FPS/duration/size and loudness (`mean_volume_db`, `max_volume_db`), and link the final MP4, thumbnail, captions, QA stills, `youtube_description.txt`, and `x_post.txt`.
 
+## Repo Hygiene (No Video-Specific Writes or Commits)
+
+- Keep every video's storyboard, scripts, custom helpers, captures, assets, and rendered outputs strictly inside gitignored `output/videos/<slug>/`.
+- Never write video-specific content, custom helpers, or one-off assets into skills (`SKILL.md`), `docs/`, or shared `annolid/` modules, and never commit video-specific artifacts or skill edits.
+
 ## Headless CLI Equivalent
 
 ```bash
