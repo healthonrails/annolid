@@ -30,7 +30,8 @@ cleanly.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import hashlib
 import json
 import math
 import os
@@ -41,10 +42,82 @@ import subprocess
 import tempfile
 import time
 from typing import Any, Callable, Mapping, Sequence
+import wave
 
 from annolid.domain.tutorial_video import (
     estimate_narration_duration_s,
     sanitize_output_filename,
+)
+from annolid.services.explainer_motion import (
+    Camera2D,
+    CameraState,
+    DerivationStep,
+    EquationTerm,
+    HistoryMilestone,
+    NumberPlane,
+    RATE_FUNCTIONS,
+    RateFn,
+    ValueKeyframe,
+    ValueTracker,
+    array_to_colormap_qimage,
+    beat_pulse,
+    beat_window,
+    camera_focus_rect,
+    compute_backprojection,
+    compute_radon_sinogram,
+    double_smooth,
+    draw_1d_signal_card,
+    draw_archival_plate,
+    draw_beat_stepper,
+    draw_callout_banner,
+    draw_ct_gantry_and_sinogram,
+    draw_curl_loop,
+    draw_curly_brace,
+    draw_dual_signal_compare_card,
+    draw_em_wave_3d,
+    draw_equation_anatomy,
+    draw_equation_derivation,
+    draw_flow_node,
+    draw_focus_dimmer,
+    draw_function_graph,
+    draw_gaussian_surface,
+    draw_heatmap_panel,
+    draw_history_timeline,
+    draw_light_beam_cuvette,
+    draw_morphing_bars,
+    draw_number_line,
+    draw_parameter_slider,
+    draw_polar_jacobian_diagram,
+    draw_portrait_medallion,
+    draw_quote_ribbon,
+    draw_scatter_with_fit,
+    draw_scene_header_with_cameo,
+    draw_signal_flow,
+    draw_spectrum_bar,
+    draw_story_cameo,
+    draw_surrounding_rect,
+    draw_text_box,
+    draw_vector_2d,
+    draw_vector_field_2d,
+    draw_write_latex,
+    filter_sinogram_1d,
+    get_fbp_filter_curve,
+    get_rate_function,
+    lagged_progress,
+    lerp,
+    linear,
+    make_point_phantom,
+    make_shepp_logan_phantom,
+    overshoot,
+    rush_from,
+    rush_into,
+    smooth,
+    smootherstep,
+    spring,
+    there_and_back,
+    there_and_back_with_pause,
+    wavelength_to_hex,
+    wiggle,
 )
 from annolid.services.tutorial_video_service import (
     VideoVerificationReport,
@@ -134,9 +207,49 @@ ANNOLID_TEAL_BOARD_PALETTE = ExplainerPalette(
     teal="#5EEAD4",
 )
 
+THREE_BLUE_ONE_BROWN_PALETTE = ExplainerPalette(
+    name="3b1b_classic",
+    bg_top="#070B12",
+    bg_mid="#0D121D",
+    bg_bot="#080C14",
+    panel="#121A2B",
+    panel_alt="#18233A",
+    border="#293A57",
+    text="#F8FAFC",
+    subtext="#CBD5E1",
+    muted="#8A9BB5",
+    green="#83C167",
+    cyan="#58C4DD",
+    amber="#F7D060",
+    red="#FC6255",
+    violet="#9A72AC",
+    teal="#5CD0B3",
+)
+
+CHALKBOARD_WARM_PALETTE = ExplainerPalette(
+    name="chalkboard_warm",
+    bg_top="#0E1714",
+    bg_mid="#13211C",
+    bg_bot="#0C1411",
+    panel="#182A24",
+    panel_alt="#1F362E",
+    border="#2E4F43",
+    text="#F7F5EE",
+    subtext="#D6D3C7",
+    muted="#94A89F",
+    green="#7ED987",
+    cyan="#6AD4E5",
+    amber="#F6C95E",
+    red="#F47A70",
+    violet="#C39BF5",
+    teal="#5EEAD4",
+)
+
 PALETTES: dict[str, ExplainerPalette] = {
     DARK_LECTURE_PALETTE.name: DARK_LECTURE_PALETTE,
     ANNOLID_TEAL_BOARD_PALETTE.name: ANNOLID_TEAL_BOARD_PALETTE,
+    THREE_BLUE_ONE_BROWN_PALETTE.name: THREE_BLUE_ONE_BROWN_PALETTE,
+    CHALKBOARD_WARM_PALETTE.name: CHALKBOARD_WARM_PALETTE,
 }
 
 
@@ -158,6 +271,7 @@ class BeatSpec:
     caption: str
     tts: str | None = None
     pause_after_s: float = 0.30
+    focus: str | None = None
 
 
 @dataclass(frozen=True)
@@ -171,6 +285,8 @@ class ExplainerSceneSpec:
     lead_in_s: float = 0.45
     tail_pad_s: float = 0.75
     chime_freq: float | None = None
+    step_kind: str = ""
+    concept_goal: str = ""
 
 
 @dataclass
@@ -238,6 +354,8 @@ class ExplainerVideoResult:
     readme_path: Path
     x_post_path: Path | None = None
     verification: VideoVerificationReport | None = None
+    beat_qa_stills: list[Path] = field(default_factory=list)
+    contact_sheets: list[Path] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -249,6 +367,8 @@ class ExplainerVideoResult:
             "timeline_path": str(self.timeline_path),
             "master_audio_path": str(self.master_audio_path),
             "qa_stills": [str(p) for p in self.qa_stills],
+            "beat_qa_stills": [str(p) for p in self.beat_qa_stills],
+            "contact_sheets": [str(p) for p in self.contact_sheets],
             "voice_description": self.voice_description,
             "duration_s": round(float(self.duration_s), 2),
             "youtube_description_path": str(self.youtube_description_path),
@@ -303,15 +423,118 @@ _DEFAULT_TTS_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bCPU\b"), "C P U"),
     (re.compile(r"\bCNN\b"), "C N N"),
     (re.compile(r"\bRNN\b"), "R N N"),
+    (re.compile(r"\bMLP\b"), "M L P"),
     (re.compile(r"\bLLM\b"), "L L M"),
+    (re.compile(r"\bLLMs\b"), "L L Ms"),
     (re.compile(r"\bVLM\b"), "V L M"),
+    (re.compile(r"\bVLMs\b"), "V L Ms"),
     (re.compile(r"\bSGD\b"), "S G D"),
     (re.compile(r"\bRGB\b"), "R G B"),
+    (re.compile(r"\bPDE\b"), "P D E"),
+    (re.compile(r"\bODE\b"), "O D E"),
+    (re.compile(r"\bPCA\b"), "P C A"),
+    (re.compile(r"\bSVD\b"), "S V D"),
+    (re.compile(r"\bFFT\b"), "F F T"),
+    (re.compile(r"\bDFT\b"), "D F T"),
+    (re.compile(r"\bKL\b"), "K L"),
+    (re.compile(r"\bGQA\b"), "G Q A"),
+    (re.compile(r"\bMHA\b"), "M H A"),
+    (re.compile(r"\bKV\b"), "K V"),
+    (re.compile(r"\bRoPE\b"), "rope"),
+    (re.compile(r"\bReLU\b"), "ray-loo"),
+    (re.compile(r"\bGELU\b"), "jay-loo"),
+    (re.compile(r"\bLoRA\b"), "low-rah"),
+    (re.compile(r"\bRLHF\b"), "R L H F"),
+    (re.compile(r"\bDPO\b"), "D P O"),
+    (re.compile(r"\bPPO\b"), "P P O"),
+    (re.compile(r"\bSFT\b"), "S F T"),
+    (re.compile(r"\bMCMC\b"), "M C M C"),
+    (re.compile(r"\bHMAC\b"), "H-mac"),
+    (re.compile(r"\bECDSA\b"), "E C D S A"),
+    (re.compile(r"\bAES\b"), "A E S"),
+    (re.compile(r"\bRSA\b"), "R S A"),
+    (re.compile(r"\bSHA\b"), "shah"),
+    (re.compile(r"\bPKI\b"), "P K I"),
+    (re.compile(r"\bCBC\b"), "C B C"),
+    (re.compile(r"\bGCM\b"), "G C M"),
+    (re.compile(r"\bECB\b"), "E C B"),
+    (re.compile(r"\bFP32\b"), "F P thirty two"),
+    (re.compile(r"\bFP16\b"), "F P sixteen"),
+    (re.compile(r"\bBF16\b"), "B F sixteen"),
+    (re.compile(r"\bINT8\b"), "int eight"),
+    (re.compile(r"\bNaN\b"), "not a number"),
+    (re.compile(r"\bNaNs\b"), "not a numbers"),
+    (re.compile(r"\bSRAM\b"), "S ram"),
+    (re.compile(r"\bHBM\b"), "H B M"),
+    (re.compile(r"\bLogSumExp\b"), "log sum exp"),
+    (re.compile(r"\bargmax\b"), "arg max"),
+    (re.compile(r"\bargmin\b"), "arg min"),
+    (re.compile(r"\bPyTorch\b"), "Pie Torch"),
+    (re.compile(r"\bAPI\b"), "A P I"),
+    (re.compile(r"\bCLI\b"), "C L I"),
+    (re.compile(r"\bJSON\b"), "jay-son"),
+    (re.compile(r"\bYAML\b"), "yammel"),
+    (re.compile(r"\bTCP\b"), "T C P"),
+    (re.compile(r"\bUDP\b"), "U D P"),
+    (re.compile(r"\bHTTP\b"), "H T T P"),
+    (re.compile(r"\bWi-Fi\b"), "Why Fie"),
+    (re.compile(r"\bMRI\b"), "M R I"),
+    (re.compile(r"\bEM\b"), "E M"),
+    (re.compile(r"\bRF\b"), "R F"),
+    (re.compile(r"\bAC\b"), "A C"),
+    (re.compile(r"\bDC\b"), "D C"),
+    (re.compile(r"\bGHz\b"), "gigahertz"),
+    (re.compile(r"\bMHz\b"), "megahertz"),
+    (re.compile(r"\bkHz\b"), "kilohertz"),
+    (re.compile(r"\bHz\b"), "hertz"),
+    (re.compile(r"\bm/s\b"), "meters per second"),
+    (re.compile(r"\b3D\b"), "three D"),
+    (re.compile(r"\b2D\b"), "two D"),
+    (re.compile(r"\b1D\b"), "one D"),
+    (re.compile(r"\bCT\b"), "C T"),
+    (re.compile(r"\bFBP\b"), "F B P"),
+    (re.compile(r"\bPSF\b"), "P S F"),
+    (re.compile(r"\bSNR\b"), "S N R"),
+    (re.compile(r"\bCNR\b"), "C N R"),
+    (re.compile(r"\bHU\b"), "Hounsfield units"),
+    (re.compile(r"\bCSIRO\b"), "C S I R O"),
+    (re.compile(r"\bPNAS\b"), "P N A S"),
+    (re.compile(r"\bX-rays\b"), "X rays"),
+    (re.compile(r"\bX-ray\b"), "X ray"),
+    (re.compile(r"\bEMI\b"), "E M I"),
+    (re.compile(r"\bRAF\b"), "R A F"),
+    (re.compile(r"\bDHSS\b"), "D H S S"),
+    (re.compile(r"(?<![\d.])1\s*°"), "1 degree"),
+    (re.compile(r"(?<=\d)\s*°"), " degrees"),
+    (re.compile(r"\bUV-Vis\b"), "U V Vis"),
+    (re.compile(r"\bNIR\b"), "near infrared"),
+    (re.compile(r"\bUV\b"), "U V"),
+    (re.compile(r"\bIR\b"), "infrared"),
+    (re.compile(r"\bLEDs\b"), "L E Dees"),
+    (re.compile(r"\bLED\b"), "L E D"),
+    (re.compile(r"\bSpO2\b"), "S P O two"),
+    (re.compile(r"\bHbO2\b"), "H B O two"),
+    (re.compile(r"\bCO2\b"), "C O two"),
+    (re.compile(r"\bDNA\b"), "D N A"),
+    (re.compile(r"\bRNA\b"), "R N A"),
+    (re.compile(r"\bpH\b"), "P H"),
+    (re.compile(r"\bOD600\b"), "O D six hundred"),
+    (re.compile(r"\bmol/L\b"), "moles per liter"),
+    (re.compile(r"(?<![\d.])1\s*nm\b"), "1 nanometer"),
+    (re.compile(r"(?<![\d.])1\s*cm\b"), "1 centimeter"),
+    (re.compile(r"(?<![\d.])1\s*mm\b"), "1 millimeter"),
+    (re.compile(r"(?<=\d)\s*nm\b"), " nanometers"),
+    (re.compile(r"(?<=\d)\s*cm\b"), " centimeters"),
+    (re.compile(r"(?<=\d)\s*mm\b"), " millimeters"),
+    (re.compile(r"(?<=\d)\s*mM\b"), " millimolar"),
+    (re.compile(r"(?<=\d)\s*μM\b"), " micromolar"),
+    (re.compile(r"(?<=\d)\s*%"), " percent"),
+    (re.compile(r"\blog10\b"), "log base ten"),
     (re.compile(r"\bGT\b"), "ground truth"),
     (re.compile(r"\s*[—–]\s*"), ", "),
 )
 
-_DECIMAL_RE = re.compile(r"(?<![A-Za-z0-9.])(\d+)\.(\d+)(?![A-Za-z0-9.])")
+_DECIMAL_RE = re.compile(r"(?<![A-Za-z0-9.])(\d+)\.(\d+)(?![A-Za-z0-9]|\.\d)")
 
 
 def _speak_decimal(match: re.Match[str]) -> str:
@@ -451,6 +674,7 @@ def _coerce_scene_specs(
                         caption=str(b["caption"]),
                         tts=str(b["tts"]) if b.get("tts") is not None else None,
                         pause_after_s=float(b.get("pause_after_s", 0.30)),
+                        focus=str(b["focus"]) if b.get("focus") is not None else None,
                     )
                 )
         out.append(
@@ -466,14 +690,101 @@ def _coerce_scene_specs(
                     if raw.get("chime_freq") is not None
                     else None
                 ),
+                step_kind=str(raw.get("step_kind") or ""),
+                concept_goal=str(raw.get("concept_goal") or ""),
             )
         )
+    return out
+
+
+def _safe_filename_component(raw: str, fallback: str) -> str:
+    """Sanitize a scene or beat ID for safe single-segment filenames inside ``out_dir``."""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", str(raw or "").strip())
+    cleaned = re.sub(r"\.{2,}", "_", cleaned).strip("._")
+    return cleaned or fallback
+
+
+def _beat_audio_hash(
+    spoken: str,
+    resolved_settings: Mapping[str, Any],
+    *,
+    silent: bool,
+) -> str:
+    """Stable content hash for per-beat TTS audio caching."""
+    payload = {
+        "spoken": str(spoken),
+        "silent": bool(silent),
+        "engine": str(resolved_settings.get("engine", "")),
+        "voice": str(resolved_settings.get("voice", "")),
+        "pocket_voice": str(resolved_settings.get("pocket_voice", "")),
+        "pocket_prompt_path": str(resolved_settings.get("pocket_prompt_path", "")),
+        "chatterbox_prompt_path": str(
+            resolved_settings.get("chatterbox_prompt_path", "")
+        ),
+        "speed": resolved_settings.get("speed"),
+        "pocket_speed": resolved_settings.get("pocket_speed"),
+        "lang": str(resolved_settings.get("lang", "")),
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:20]
+
+
+def _read_mono_wav_float32(path: Path) -> tuple[Any, int] | None:
+    """Read a 16-bit PCM WAV clip as float32 mono samples + sample rate."""
+    import numpy as np
+
+    if not path.is_file():
+        return None
+    try:
+        with wave.open(str(path), "rb") as wf:
+            sr = int(wf.getframerate())
+            n_ch = int(wf.getnchannels())
+            sw = int(wf.getsampwidth())
+            frames = wf.readframes(wf.getnframes())
+        if sw != 2 or sr <= 0 or not frames:
+            return None
+        arr = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+        if n_ch > 1:
+            arr = arr.reshape(-1, n_ch).mean(axis=1)
+        return arr, sr
+    except (OSError, wave.Error, ValueError):
+        return None
+
+
+def _load_cached_beat_map(out_root: Path) -> dict[str, Path]:
+    """Index existing ``voiceover/timeline.json`` beat WAV files by ``beat_hash``."""
+    timeline_path = out_root / "voiceover" / "timeline.json"
+    if not timeline_path.is_file():
+        return {}
+    try:
+        timeline = json.loads(timeline_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    out: dict[str, Path] = {}
+    out_resolved = out_root.resolve()
+    for sc in timeline.get("scenes") or []:
+        for beat in sc.get("beats") or []:
+            bhash = str(beat.get("beat_hash") or "").strip()
+            rel = str(beat.get("file") or "").strip()
+            if not bhash or not rel:
+                continue
+            cand = (out_root / rel).resolve()
+            try:
+                cand.relative_to(out_resolved)
+            except ValueError:
+                continue
+            if cand.is_file():
+                out[bhash] = cand
     return out
 
 
 def _load_existing_timeline(
     scenes: list[ExplainerSceneSpec],
     out_root: Path,
+    *,
+    expected_spoken: Mapping[tuple[str, str], str] | None = None,
+    expected_beat_hashes: Mapping[tuple[str, str], str] | None = None,
+    expected_silent: bool | None = None,
 ) -> BeatNarrationResult | None:
     vo_dir = out_root / "voiceover"
     timeline_path = vo_dir / "timeline.json"
@@ -484,15 +795,36 @@ def _load_existing_timeline(
     except (OSError, json.JSONDecodeError):
         return None
 
+    if expected_silent is not None:
+        is_stored_silent = str(timeline.get("engine") or "").strip().lower() == "silent"
+        if is_stored_silent != bool(expected_silent):
+            return None
+
     t_scenes = list(timeline.get("scenes") or [])
     if len(t_scenes) != len(scenes):
         return None
     for sc_spec, sc_data in zip(scenes, t_scenes):
         if sc_data.get("id") != sc_spec.id:
             return None
-        b_ids = [b.get("id") for b in (sc_data.get("beats") or [])]
+        t_beats = list(sc_data.get("beats") or [])
+        b_ids = [b.get("id") for b in t_beats]
         if b_ids != [b.id for b in sc_spec.beats]:
             return None
+        for b_spec, b_data in zip(sc_spec.beats, t_beats):
+            if expected_spoken is not None:
+                exp_tts = expected_spoken.get((sc_spec.id, b_spec.id))
+                stored_tts = b_data.get("tts")
+                if (
+                    exp_tts is not None
+                    and stored_tts is not None
+                    and str(stored_tts) != exp_tts
+                ):
+                    return None
+            if expected_beat_hashes is not None:
+                stored_hash = str(b_data.get("beat_hash") or "").strip()
+                exp_hash = expected_beat_hashes.get((sc_spec.id, b_spec.id))
+                if stored_hash and exp_hash and stored_hash != exp_hash:
+                    return None
 
     master_rel = str(timeline.get("master_audio") or "voiceover/master_audio.wav")
     master_path = (out_root / master_rel).resolve()
@@ -523,6 +855,7 @@ def synthesize_beat_narration(
     out_dir: str | Path,
     *,
     reuse_existing: bool = False,
+    incremental_cache: bool = False,
     silent: bool = False,
     settings: Mapping[str, Any] | None = None,
     profile: str | None = None,
@@ -542,6 +875,10 @@ def synthesize_beat_narration(
     (``~/.annolid/tts_settings.json`` and profiles) whenever overrides are omitted.
     Writes ``voiceover/beats/*.wav``, ``voiceover/master_audio.wav``,
     ``voiceover/timeline.json``, and ``captions.srt``.
+
+    When ``reuse_existing=True`` (or ``incremental_cache=True``), unchanged beats
+    are reused via per-beat content hashes so editing one beat only synthesizes
+    that single beat instead of rebuilding the entire narration track.
     """
     scene_specs = _coerce_scene_specs(scenes)
     if not scene_specs:
@@ -552,17 +889,37 @@ def synthesize_beat_narration(
     beats_dir = vo_dir / "beats"
     beats_dir.mkdir(parents=True, exist_ok=True)
 
-    if reuse_existing:
-        existing = _load_existing_timeline(scene_specs, out_root)
+    # Precompute spoken strings first so reuse_existing=True can hit an existing
+    # timeline cleanly even in sandboxed environments where ~/.annolid is unreachable.
+    spoken_only_map: dict[tuple[str, str], str] = {}
+    for sc in scene_specs:
+        for beat in sc.beats:
+            spoken = (
+                beat.tts
+                if beat.tts is not None
+                else (
+                    normalize_tts_acronyms(
+                        beat.caption, extra_pronunciations=extra_pronunciations
+                    )
+                    if normalize_acronyms
+                    else beat.caption
+                )
+            )
+            spoken_only_map[(sc.id, beat.id)] = spoken
+
+    has_explicit_voice_override = any(
+        val is not None
+        for val in (settings, profile, engine, voice, prompt_path, speed, lang)
+    )
+    if reuse_existing and not has_explicit_voice_override:
+        existing = _load_existing_timeline(
+            scene_specs,
+            out_root,
+            expected_spoken=spoken_only_map,
+            expected_silent=silent,
+        )
         if existing is not None:
             return existing
-
-    import numpy as np
-    from annolid.services.voice_service import (
-        _resample_audio,
-        synthesize_text,
-        write_wav_file,
-    )
 
     if silent:
         resolved_settings: dict[str, Any] = {"engine": "silent"}
@@ -579,51 +936,83 @@ def synthesize_beat_narration(
         )
         voice_desc = describe_explainer_voice(resolved_settings)
 
+    beat_spoken_map: dict[tuple[str, str], tuple[str, str]] = {}
+    expected_hashes: dict[tuple[str, str], str] = {}
+    for sc in scene_specs:
+        for beat in sc.beats:
+            spoken = spoken_only_map[(sc.id, beat.id)]
+            bhash = _beat_audio_hash(spoken, resolved_settings, silent=silent)
+            beat_spoken_map[(sc.id, beat.id)] = (spoken, bhash)
+            expected_hashes[(sc.id, beat.id)] = bhash
+
+    if reuse_existing:
+        existing = _load_existing_timeline(
+            scene_specs,
+            out_root,
+            expected_spoken=spoken_only_map,
+            expected_beat_hashes=expected_hashes,
+            expected_silent=silent,
+        )
+        if existing is not None:
+            return existing
+
+    import numpy as np
+    from annolid.services.voice_service import (
+        _resample_audio,
+        synthesize_text,
+        write_wav_file,
+    )
+
+    cached_beats = (
+        _load_cached_beat_map(out_root) if (reuse_existing or incremental_cache) else {}
+    )
     total_beats = sum(len(sc.beats) for sc in scene_specs)
     beat_counter = 0
 
-    # Pass A: Synthesize or generate raw waveforms for every beat so we know sample rate.
-    scene_waveforms: list[list[tuple[BeatSpec, str, np.ndarray, int]]] = []
+    # Pass A: Reuse cached beat WAVs where hash matches, or synthesize changed beats.
+    scene_waveforms: list[list[tuple[BeatSpec, str, str, np.ndarray, int]]] = []
     master_sr: int | None = None
 
     for sc in scene_specs:
-        sc_beats_audio: list[tuple[BeatSpec, str, np.ndarray, int]] = []
+        sc_beats_audio: list[tuple[BeatSpec, str, str, np.ndarray, int]] = []
         for beat in sc.beats:
             beat_counter += 1
-            spoken = (
-                beat.tts
-                if beat.tts is not None
-                else (
-                    normalize_tts_acronyms(
-                        beat.caption, extra_pronunciations=extra_pronunciations
-                    )
-                    if normalize_acronyms
-                    else beat.caption
-                )
+            spoken, bhash = beat_spoken_map[(sc.id, beat.id)]
+            loaded = (
+                _read_mono_wav_float32(cached_beats[bhash])
+                if bhash in cached_beats
+                else None
             )
-            if progress_callback is not None:
-                progress_callback(
-                    beat_counter, total_beats, f"Synthesizing {sc.id}/{beat.id}"
-                )
-            if silent:
-                sr = 24000
-                dur_s = max(1.2, estimate_narration_duration_s(beat.caption))
-                wav = np.zeros(int(round(dur_s * sr)), dtype=np.float32)
+            if loaded is not None:
+                wav, sr = loaded
+                if progress_callback is not None:
+                    progress_callback(
+                        beat_counter, total_beats, f"Cached {sc.id}/{beat.id}"
+                    )
             else:
-                res = synthesize_text(
-                    spoken,
-                    settings=resolved_settings,
-                    normalize_peak=None,
-                    sentence_pause_s=0.14,
-                )
-                sr = int(res.sample_rate)
-                wav = _trim_and_fade_clip(res.samples, sr)
+                if progress_callback is not None:
+                    progress_callback(
+                        beat_counter, total_beats, f"Synthesizing {sc.id}/{beat.id}"
+                    )
+                if silent:
+                    sr = 24000
+                    dur_s = max(1.2, estimate_narration_duration_s(beat.caption))
+                    wav = np.zeros(int(round(dur_s * sr)), dtype=np.float32)
+                else:
+                    res = synthesize_text(
+                        spoken,
+                        settings=resolved_settings,
+                        normalize_peak=None,
+                        sentence_pause_s=0.14,
+                    )
+                    sr = int(res.sample_rate)
+                    wav = _trim_and_fade_clip(res.samples, sr)
             if master_sr is None:
                 master_sr = sr
             elif sr != master_sr:
                 wav = _resample_audio(wav, sr, master_sr)
                 sr = master_sr
-            sc_beats_audio.append((beat, spoken, wav, sr))
+            sc_beats_audio.append((beat, spoken, bhash, wav, sr))
         scene_waveforms.append(sc_beats_audio)
 
     sr = master_sr or 24000
@@ -651,8 +1040,10 @@ def synthesize_beat_narration(
             cursor_samples += lead_n
 
         beat_records: list[dict[str, Any]] = []
-        for b_idx, (beat, spoken, wav, _bsr) in enumerate(sc_beats_audio):
-            beat_path = beats_dir / f"{sc.id}_{beat.id}.wav"
+        safe_sc_id = _safe_filename_component(sc.id, f"scene_{sc_idx + 1:02d}")
+        for b_idx, (beat, spoken, bhash, wav, _bsr) in enumerate(sc_beats_audio):
+            safe_beat_id = _safe_filename_component(beat.id, f"b{b_idx + 1}")
+            beat_path = beats_dir / f"{safe_sc_id}_{safe_beat_id}.wav"
             write_wav_file(
                 beat_path,
                 wav,
@@ -666,19 +1057,21 @@ def synthesize_beat_narration(
             cursor_samples += int(wav.size)
             b_end_s = cursor_samples / float(sr)
 
-            beat_records.append(
-                {
-                    "id": beat.id,
-                    "file": str(beat_path.relative_to(out_root)),
-                    "start_s": round(b_start_s, 4),
-                    "end_s": round(b_end_s, 4),
-                    "local_start_s": round(b_start_s - sc_start_s, 4),
-                    "local_end_s": round(b_end_s - sc_start_s, 4),
-                    "duration_s": round(b_end_s - b_start_s, 4),
-                    "caption": beat.caption,
-                    "tts": spoken,
-                }
-            )
+            beat_rec: dict[str, Any] = {
+                "id": beat.id,
+                "file": str(beat_path.relative_to(out_root)),
+                "beat_hash": bhash,
+                "start_s": round(b_start_s, 4),
+                "end_s": round(b_end_s, 4),
+                "local_start_s": round(b_start_s - sc_start_s, 4),
+                "local_end_s": round(b_end_s - sc_start_s, 4),
+                "duration_s": round(b_end_s - b_start_s, 4),
+                "caption": beat.caption,
+                "tts": spoken,
+            }
+            if beat.focus:
+                beat_rec["focus"] = beat.focus
+            beat_records.append(beat_rec)
             srt_entries.append(
                 f"{srt_idx}\n{_format_srt_ts(b_start_s)} --> {_format_srt_ts(b_end_s)}\n{beat.caption}\n"
             )
@@ -695,17 +1088,20 @@ def synthesize_beat_narration(
             cursor_samples += tail_n
 
         sc_end_s = cursor_samples / float(sr)
-        timeline_scenes.append(
-            {
-                "id": sc.id,
-                "chapter_title": sc.chapter_title,
-                "short_tab": sc.short_tab,
-                "start_s": round(sc_start_s, 4),
-                "end_s": round(sc_end_s, 4),
-                "duration_s": round(sc_end_s - sc_start_s, 4),
-                "beats": beat_records,
-            }
-        )
+        sc_rec: dict[str, Any] = {
+            "id": sc.id,
+            "chapter_title": sc.chapter_title,
+            "short_tab": sc.short_tab,
+            "start_s": round(sc_start_s, 4),
+            "end_s": round(sc_end_s, 4),
+            "duration_s": round(sc_end_s - sc_start_s, 4),
+            "beats": beat_records,
+        }
+        if sc.step_kind:
+            sc_rec["step_kind"] = sc.step_kind
+        if sc.concept_goal:
+            sc_rec["concept_goal"] = sc.concept_goal
+        timeline_scenes.append(sc_rec)
 
     master = (
         np.concatenate(master_chunks, axis=0)
@@ -837,6 +1233,147 @@ _BG_CACHE: dict[tuple[int, int, str], Any] = {}
 _LATEX_CACHE: dict[tuple[str, int, str, int], Any] = {}
 
 
+_TEX_UNICODE_FALLBACK: tuple[tuple[str, str], ...] = (
+    (r"\Rightarrow", "⇒"),
+    (r"\rightarrow", "→"),
+    (r"\leftarrow", "←"),
+    (r"\to", "→"),
+    (r"\approx", "≈"),
+    (r"\neq", "≠"),
+    (r"\leq", "≤"),
+    (r"\geq", "≥"),
+    (r"\le", "≤"),
+    (r"\ge", "≥"),
+    (r"\pm", "±"),
+    (r"\times", "×"),
+    (r"\cdot", "·"),
+    (r"\partial", "∂"),
+    (r"\nabla", "∇"),
+    (r"\infty", "∞"),
+    (r"\sum", "∑"),
+    (r"\int", "∫"),
+    (r"\sqrt", "√"),
+    (r"\Theta", "Θ"),
+    (r"\theta", "θ"),
+    (r"\Gamma", "Γ"),
+    (r"\Delta", "Δ"),
+    (r"\Sigma", "Σ"),
+    (r"\sigma", "σ"),
+    (r"\lambda", "λ"),
+    (r"\alpha", "α"),
+    (r"\beta", "β"),
+    (r"\mu", "μ"),
+    (r"\pi", "π"),
+    (r"\tau", "τ"),
+    (r"\epsilon", "ε"),
+    (r"\qquad", "   "),
+    (r"\quad", "  "),
+    (r"\;", " "),
+    (r"\,", " "),
+    (r"\!", ""),
+)
+
+
+def _replace_arrow_cmd(tex: str, cmd: str, replacement: str) -> str:
+    """Replace LaTeX extensible arrow commands (e.g. ``\\xrightarrow{...}``) safely."""
+    out: list[str] = []
+    i = 0
+    n = len(tex)
+    token = "\\" + cmd
+    while i < n:
+        if tex.startswith(token, i) and (
+            i + len(token) == n or not tex[i + len(token)].isalpha()
+        ):
+            j = i + len(token)
+            while j < n and tex[j].isspace():
+                j += 1
+            if j < n and tex[j] == "[":
+                depth = 0
+                while j < n:
+                    if tex[j] == "[":
+                        depth += 1
+                    elif tex[j] == "]":
+                        depth -= 1
+                        if depth == 0:
+                            j += 1
+                            break
+                    j += 1
+            while j < n and tex[j].isspace():
+                j += 1
+            if j < n and tex[j] == "{":
+                depth = 0
+                while j < n:
+                    if tex[j] == "{":
+                        depth += 1
+                    elif tex[j] == "}":
+                        depth -= 1
+                        if depth == 0:
+                            j += 1
+                            break
+                    j += 1
+            out.append(replacement)
+            i = j
+        else:
+            out.append(tex[i])
+            i += 1
+    return "".join(out)
+
+
+def _normalize_mathtext_for_mpl(tex: str) -> str:
+    """Normalize common LaTeX shorthands so Matplotlib mathtext parses cleanly."""
+    clean = str(tex or "").strip()
+    clean = re.sub(r"\\(?:Bigg|Big|bigg|big)[lr]?(?![A-Za-z])", "", clean)
+    clean = re.sub(r"\\le(?![A-Za-z])", r"\\leq", clean)
+    clean = re.sub(r"\\ge(?![A-Za-z])", r"\\geq", clean)
+    clean = _replace_arrow_cmd(clean, "xrightarrow", r"\longrightarrow")
+    clean = _replace_arrow_cmd(clean, "xleftarrow", r"\longleftarrow")
+    clean = _replace_arrow_cmd(clean, "xleftrightarrow", r"\longleftrightarrow")
+    clean = re.sub(
+        r"\\text\{([^}]*)\}",
+        lambda m: r"\mathrm{" + re.sub(r"\s+", r"\\ ", m.group(1)) + "}",
+        clean,
+    )
+    if not (clean.startswith("$") and clean.endswith("$")):
+        clean = f"${clean}$"
+    return clean
+
+
+def _tex_to_unicode_fallback(tex: str) -> str:
+    txt = str(tex or "").strip().strip("$")
+    txt = re.sub(r"\\(?:Bigg|Big|bigg|big)[lr]?(?![A-Za-z])", "", txt)
+    txt = re.sub(r"\\(?:mathrm|mathbf|mathit|text)\{([^}]*)\}", r"\1", txt)
+    txt = re.sub(r"\\frac\{([^}]*)\}\{([^}]*)\}", r"(\1) / (\2)", txt)
+    for src, dst in _TEX_UNICODE_FALLBACK:
+        txt = re.sub(re.escape(src) + r"(?![A-Za-z])", dst, txt)
+    txt = (
+        txt.replace("{", "")
+        .replace("}", "")
+        .replace(r"\left", "")
+        .replace(r"\right", "")
+    )
+    return re.sub(r"\s{2,}", " ", txt).strip() or " "
+
+
+def _render_latex_qt_fallback(tex: str, *, font_size: int, color: str, dpi: int):
+    from qtpy import QtCore, QtGui
+
+    pretty = _tex_to_unicode_fallback(tex)
+    px_size = max(14, int(round(font_size * (dpi / 72.0) * 0.72)))
+    font = make_font(DARK_LECTURE_PALETTE.font_note, px_size, bold=False, italic=True)
+    fm = QtGui.QFontMetricsF(font)
+    w = max(24, int(math.ceil(fm.horizontalAdvance(pretty) + 28)))
+    h = max(24, int(math.ceil(fm.height() + 20)))
+    img = QtGui.QImage(w, h, QtGui.QImage.Format_ARGB32_Premultiplied)
+    img.fill(QtCore.Qt.transparent)
+    painter = QtGui.QPainter(img)
+    painter.setRenderHint(QtGui.QPainter.TextAntialiasing)
+    painter.setFont(font)
+    painter.setPen(QtGui.QColor(color))
+    painter.drawText(QtCore.QRectF(0, 0, w, h), QtCore.Qt.AlignCenter, pretty)
+    painter.end()
+    return img
+
+
 def render_latex_qimage(
     tex: str,
     *,
@@ -847,7 +1384,8 @@ def render_latex_qimage(
     """Render a LaTeX mathtext string into a cached transparent ARGB ``QImage``.
 
     Imports ``matplotlib`` lazily and points ``MPLCONFIGDIR`` to a writable temp
-    cache so lean installs and sandboxed runs remain clean and fast.
+    cache so lean installs and sandboxed runs remain clean and fast. Falls back
+    gracefully to pure-Qt Unicode math typography if ``matplotlib`` is absent.
     """
     key = (str(tex), int(font_size), str(color), int(dpi))
     cached = _LATEX_CACHE.get(key)
@@ -857,19 +1395,22 @@ def render_latex_qimage(
     import io
     from qtpy import QtGui
 
-    mpl_dir = Path(tempfile.gettempdir()) / "annolid_mpl_cache"
-    mpl_dir.mkdir(parents=True, exist_ok=True)
-    os.environ.setdefault("MPLCONFIGDIR", str(mpl_dir))
+    try:
+        mpl_dir = Path(tempfile.gettempdir()) / "annolid_mpl_cache"
+        mpl_dir.mkdir(parents=True, exist_ok=True)
+        os.environ.setdefault("MPLCONFIGDIR", str(mpl_dir))
 
-    import matplotlib
+        import matplotlib
 
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        img = _render_latex_qt_fallback(tex, font_size=font_size, color=color, dpi=dpi)
+        _LATEX_CACHE[key] = img
+        return img
 
     plt.rcParams["mathtext.fontset"] = "stix"
-    clean_tex = str(tex).strip()
-    if not (clean_tex.startswith("$") and clean_tex.endswith("$")):
-        clean_tex = f"${clean_tex}$"
+    clean_tex = _normalize_mathtext_for_mpl(tex)
 
     fig = plt.figure(figsize=(0.1, 0.1), dpi=dpi)
     fig.patch.set_alpha(0.0)
@@ -886,13 +1427,19 @@ def render_latex_qimage(
             bbox_inches="tight",
             pad_inches=0.05,
         )
-    finally:
+    except Exception:
+        plt.close(fig)
+        img = _render_latex_qt_fallback(tex, font_size=font_size, color=color, dpi=dpi)
+        _LATEX_CACHE[key] = img
+        return img
+    else:
         plt.close(fig)
 
     img = QtGui.QImage.fromData(buf.getvalue(), "PNG")
     if img.isNull():
-        raise RuntimeError(f"Failed to rasterize LaTeX mathtext: {tex!r}")
-    img = img.convertToFormat(QtGui.QImage.Format_ARGB32_Premultiplied)
+        img = _render_latex_qt_fallback(tex, font_size=font_size, color=color, dpi=dpi)
+    else:
+        img = img.convertToFormat(QtGui.QImage.Format_ARGB32_Premultiplied)
     _LATEX_CACHE[key] = img
     return img
 
@@ -933,7 +1480,7 @@ def draw_latex(
     ry = float(y) - dh * 0.5
     target = QtCore.QRectF(rx, ry, dw, dh)
     p.save()
-    p.setOpacity(clamp01(alpha))
+    p.setOpacity(p.opacity() * clamp01(alpha))
     p.drawImage(target, img)
     p.restore()
     return target
@@ -1190,24 +1737,35 @@ def draw_scene_header(
     accent: str | None = None,
     *,
     alpha: float = 1.0,
+    max_width: float = 1768.0,
+    title_size: int = 38,
     palette: ExplainerPalette = DARK_LECTURE_PALETTE,
 ) -> None:
     from qtpy import QtCore, QtGui
 
     acc = accent or palette.cyan
+    mw = max(320.0, float(max_width))
     p.save()
-    p.setOpacity(clamp01(alpha))
+    p.setOpacity(p.opacity() * clamp01(alpha))
     p.setFont(make_font(palette.font_ui, 16, bold=True))
     p.setPen(QtGui.QColor(acc))
     p.drawText(
-        QtCore.QRectF(76, 94, 1768, 26),
+        QtCore.QRectF(76, 94, mw, 26),
         QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter,
         eyebrow.upper(),
     )
-    p.setFont(make_font(palette.font_ui, 38, bold=True))
+    # Auto-fit title font cleanly if constrained by a top-right story cameo!
+    tsize = int(title_size)
+    tfont = make_font(palette.font_ui, tsize, bold=True)
+    fm = QtGui.QFontMetricsF(tfont)
+    while tsize > 24 and fm.horizontalAdvance(title) > mw:
+        tsize -= 2
+        tfont = make_font(palette.font_ui, tsize, bold=True)
+        fm = QtGui.QFontMetricsF(tfont)
+    p.setFont(tfont)
     p.setPen(QtGui.QColor(palette.text))
     p.drawText(
-        QtCore.QRectF(76, 122, 1768, 54),
+        QtCore.QRectF(76, 122, mw, 54),
         QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter,
         title,
     )
@@ -1735,6 +2293,143 @@ def write_explainer_publish_bundle(
     return ExplainerPublishBundle(yt_path, x_post_path, readme_path)
 
 
+def _write_explainer_qa_and_thumbnail(
+    out_root: Path,
+    t_scenes: Sequence[Mapping[str, Any]],
+    total_s: float,
+    render_scene_frame: Callable[[int, float, float], Any],
+    *,
+    palette: ExplainerPalette,
+    qa_frac: float,
+    qa_per_beat: bool,
+    qa_beat_frac: float,
+    thumbnail_renderer: ThumbnailRenderFn | None,
+) -> tuple[list[Path], list[Path], list[Path], Path | None]:
+    """Render per-scene QA stills, optional per-beat contact sheets, and 1280x720 thumbnail."""
+    from qtpy import QtCore, QtGui
+
+    qa_dir = out_root / "qa_stills"
+    qa_dir.mkdir(parents=True, exist_ok=True)
+    qa_paths: list[Path] = []
+    beat_qa_paths: list[Path] = []
+    contact_sheets: list[Path] = []
+    beats_qa_dir = qa_dir / "beats"
+    if qa_per_beat:
+        beats_qa_dir.mkdir(parents=True, exist_ok=True)
+
+    for idx, sc in enumerate(t_scenes):
+        safe_sc_id = _safe_filename_component(str(sc["id"]), f"scene_{idx + 1:02d}")
+        t_qa = float(sc["duration_s"]) * clamp01(qa_frac)
+        gprog = (float(sc["start_s"]) + t_qa) / max(total_s, 1e-3)
+        img = render_scene_frame(idx, t_qa, gprog)
+        qa_path = qa_dir / f"scene_{idx + 1:02d}_{safe_sc_id}.jpg"
+        img.save(str(qa_path), "JPG", 92)
+        qa_paths.append(qa_path)
+
+        if qa_per_beat and sc.get("beats"):
+            beat_imgs: list[tuple[str, Any]] = []
+            for b_idx, beat in enumerate(sc["beats"]):
+                safe_beat_id = _safe_filename_component(
+                    str(beat["id"]), f"b{b_idx + 1}"
+                )
+                t_beat = float(beat["local_start_s"]) + float(
+                    beat["duration_s"]
+                ) * clamp01(qa_beat_frac)
+                bgprog = (float(sc["start_s"]) + t_beat) / max(total_s, 1e-3)
+                b_img = render_scene_frame(idx, t_beat, bgprog)
+                b_path = (
+                    beats_qa_dir
+                    / f"scene_{idx + 1:02d}_{safe_sc_id}_{safe_beat_id}.jpg"
+                )
+                b_img.save(str(b_path), "JPG", 90)
+                beat_qa_paths.append(b_path)
+                beat_imgs.append((str(beat["id"]), b_img))
+
+            cols = 2 if len(beat_imgs) > 1 else 1
+            rows = int(math.ceil(len(beat_imgs) / float(cols)))
+            tile_w, tile_h = 920, 518
+            pad = 24
+            sheet_w = cols * tile_w + (cols + 1) * pad
+            sheet_h = rows * tile_h + (rows + 1) * pad + 44
+            sheet = QtGui.QImage(sheet_w, sheet_h, QtGui.QImage.Format_RGB888)
+            sheet.fill(QtGui.QColor(palette.bg_top))
+            sp = QtGui.QPainter(sheet)
+            try:
+                sp.setRenderHints(
+                    QtGui.QPainter.Antialiasing | QtGui.QPainter.SmoothPixmapTransform
+                )
+                sp.setFont(make_font(palette.font_ui, 20, bold=True))
+                sp.setPen(QtGui.QColor(palette.text))
+                sp.drawText(
+                    QtCore.QRectF(pad, 10, sheet_w - 2 * pad, 30),
+                    QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter,
+                    f"Scene {idx + 1:02d} · {sc.get('chapter_title', sc['id'])} ({len(beat_imgs)} beats)",
+                )
+                for b_pos, (bid, b_img) in enumerate(beat_imgs):
+                    r_i, c_i = divmod(b_pos, cols)
+                    tx = pad + c_i * (tile_w + pad)
+                    ty = 48 + pad + r_i * (tile_h + pad)
+                    sp.drawImage(
+                        QtCore.QRectF(tx, ty, tile_w, tile_h),
+                        b_img,
+                    )
+                    sp.setPen(QtGui.QPen(qcol(palette.cyan, 0.85), 2.0))
+                    sp.setBrush(QtCore.Qt.NoBrush)
+                    sp.drawRect(QtCore.QRectF(tx, ty, tile_w, tile_h))
+                    draw_pill(
+                        sp,
+                        tx + tile_w - 14.0,
+                        ty + 22.0,
+                        f"BEAT {bid}",
+                        bg=palette.cyan,
+                        bg_alpha=0.92,
+                        border=palette.cyan,
+                        fg="#07101D",
+                        font_size=13,
+                        pad_x=10.0,
+                        pad_y=3.0,
+                        align_right=True,
+                        palette=palette,
+                    )
+            finally:
+                sp.end()
+            sheet_path = qa_dir / f"contact_sheet_{idx + 1:02d}_{safe_sc_id}.jpg"
+            sheet.save(str(sheet_path), "JPG", 90)
+            contact_sheets.append(sheet_path)
+
+    thumb_path: Path | None = None
+    if thumbnail_renderer is not None:
+        t_img = QtGui.QImage(CANVAS_W, CANVAS_H, QtGui.QImage.Format_RGB888)
+        tp = QtGui.QPainter(t_img)
+        try:
+            tp.setRenderHints(
+                QtGui.QPainter.Antialiasing
+                | QtGui.QPainter.TextAntialiasing
+                | QtGui.QPainter.SmoothPixmapTransform
+            )
+            draw_board_background(tp, palette=palette)
+            thumbnail_renderer(tp, t_scenes)
+        finally:
+            tp.end()
+        thumb_path = out_root / "thumbnail.jpg"
+        t_img.scaled(
+            1280,
+            720,
+            QtCore.Qt.IgnoreAspectRatio,
+            QtCore.Qt.SmoothTransformation,
+        ).save(str(thumb_path), "JPG", 93)
+    elif qa_paths:
+        thumb_path = out_root / "thumbnail.jpg"
+        QtGui.QImage(str(qa_paths[0])).scaled(
+            1280,
+            720,
+            QtCore.Qt.IgnoreAspectRatio,
+            QtCore.Qt.SmoothTransformation,
+        ).save(str(thumb_path), "JPG", 93)
+
+    return qa_paths, beat_qa_paths, contact_sheets, thumb_path
+
+
 def render_explainer_video(
     scenes: Sequence[ExplainerSceneSpec | Mapping[str, Any]],
     scene_renderers: Mapping[str, SceneRenderFn],
@@ -1752,7 +2447,10 @@ def render_explainer_video(
     x_post_text: str = "",
     qa_only: bool = False,
     qa_frac: float = 0.94,
+    qa_per_beat: bool = False,
+    qa_beat_frac: float = 0.85,
     reuse_voiceover: bool = False,
+    incremental_cache: bool = False,
     silent: bool = False,
     voice_settings: Mapping[str, Any] | None = None,
     profile: str | None = None,
@@ -1789,6 +2487,7 @@ def render_explainer_video(
         scene_specs,
         out_root,
         reuse_existing=reuse_voiceover,
+        incremental_cache=incremental_cache,
         silent=silent,
         settings=voice_settings,
         profile=profile,
@@ -1803,7 +2502,7 @@ def render_explainer_video(
     )
 
     ensure_offscreen_qt_app()
-    from qtpy import QtCore, QtGui
+    from qtpy import QtGui
 
     timeline = narration.timeline
     t_scenes: list[dict[str, Any]] = list(timeline["scenes"])
@@ -1812,66 +2511,42 @@ def render_explainer_video(
     def _render_scene_frame(scene_idx: int, t_local: float, global_progress: float):
         img = QtGui.QImage(CANVAS_W, CANVAS_H, QtGui.QImage.Format_RGB888)
         painter = QtGui.QPainter(img)
-        painter.setRenderHints(
-            QtGui.QPainter.Antialiasing
-            | QtGui.QPainter.TextAntialiasing
-            | QtGui.QPainter.SmoothPixmapTransform
-        )
-        draw_board_background(painter, palette=palette)
-        draw_top_ribbon(
-            painter,
-            t_scenes,
-            scene_idx,
-            global_progress,
-            brand_label=brand_label,
-            palette=palette,
-        )
-        sc = t_scenes[scene_idx]
-        beats_map = {b["id"]: b for b in sc["beats"]}
-        scene_renderers[sc["id"]](painter, t_local, beats_map)
-        painter.end()
+        try:
+            painter.setRenderHints(
+                QtGui.QPainter.Antialiasing
+                | QtGui.QPainter.TextAntialiasing
+                | QtGui.QPainter.SmoothPixmapTransform
+            )
+            draw_board_background(painter, palette=palette)
+            draw_top_ribbon(
+                painter,
+                t_scenes,
+                scene_idx,
+                global_progress,
+                brand_label=brand_label,
+                palette=palette,
+            )
+            sc = t_scenes[scene_idx]
+            beats_map = {b["id"]: b for b in sc["beats"]}
+            scene_renderers[sc["id"]](painter, t_local, beats_map)
+        finally:
+            painter.end()
         return img
 
-    # 1. Per-scene QA stills
-    qa_dir = out_root / "qa_stills"
-    qa_dir.mkdir(parents=True, exist_ok=True)
-    qa_paths: list[Path] = []
-    for idx, sc in enumerate(t_scenes):
-        t_qa = float(sc["duration_s"]) * clamp01(qa_frac)
-        gprog = (float(sc["start_s"]) + t_qa) / max(total_s, 1e-3)
-        img = _render_scene_frame(idx, t_qa, gprog)
-        qa_path = qa_dir / f"scene_{idx + 1:02d}_{sc['id']}.jpg"
-        img.save(str(qa_path), "JPG", 92)
-        qa_paths.append(qa_path)
-
-    # 2. Thumbnail (1280x720)
-    thumb_path: Path | None = None
-    if thumbnail_renderer is not None:
-        t_img = QtGui.QImage(CANVAS_W, CANVAS_H, QtGui.QImage.Format_RGB888)
-        tp = QtGui.QPainter(t_img)
-        tp.setRenderHints(
-            QtGui.QPainter.Antialiasing
-            | QtGui.QPainter.TextAntialiasing
-            | QtGui.QPainter.SmoothPixmapTransform
+    # 1 & 2. Per-scene QA stills, optional per-beat contact sheets, and 1280x720 thumbnail
+    qa_paths, beat_qa_paths, contact_sheets, thumb_path = (
+        _write_explainer_qa_and_thumbnail(
+            out_root,
+            t_scenes,
+            total_s,
+            _render_scene_frame,
+            palette=palette,
+            qa_frac=qa_frac,
+            qa_per_beat=qa_per_beat,
+            qa_beat_frac=qa_beat_frac,
+            thumbnail_renderer=thumbnail_renderer,
         )
-        draw_board_background(tp, palette=palette)
-        thumbnail_renderer(tp, t_scenes)
-        tp.end()
-        thumb_path = out_root / "thumbnail.jpg"
-        t_img.scaled(
-            1280,
-            720,
-            QtCore.Qt.IgnoreAspectRatio,
-            QtCore.Qt.SmoothTransformation,
-        ).save(str(thumb_path), "JPG", 93)
-    elif qa_paths:
-        thumb_path = out_root / "thumbnail.jpg"
-        QtGui.QImage(str(qa_paths[0])).scaled(
-            1280,
-            720,
-            QtCore.Qt.IgnoreAspectRatio,
-            QtCore.Qt.SmoothTransformation,
-        ).save(str(thumb_path), "JPG", 93)
+    )
 
     # 3. Publish metadata bundle (youtube_description.txt, x_post.txt, README.txt)
     pub = write_explainer_publish_bundle(
@@ -1901,6 +2576,8 @@ def render_explainer_video(
             x_post_path=pub.x_post_path,
             readme_path=pub.readme_path,
             verification=None,
+            beat_qa_stills=beat_qa_paths,
+            contact_sheets=contact_sheets,
         )
 
     ffmpeg_bin = shutil.which("ffmpeg")
@@ -1964,6 +2641,8 @@ def render_explainer_video(
         )
         assert proc.stdin is not None
         sc_idx = 0
+        cached_prev_idx = -1
+        cached_prev_img = None
         try:
             for f_idx in range(total_frames):
                 t_glob = f_idx / float(fps)
@@ -1978,12 +2657,15 @@ def render_explainer_video(
                 img = _render_scene_frame(sc_idx, t_loc, gprog)
 
                 if sc_idx > 0 and xfade_s > 0.0 and t_loc < xfade_s:
-                    prev_sc = t_scenes[sc_idx - 1]
-                    prev_img = _render_scene_frame(
-                        sc_idx - 1, float(prev_sc["duration_s"]), gprog
-                    )
+                    if cached_prev_idx != sc_idx - 1 or cached_prev_img is None:
+                        prev_sc = t_scenes[sc_idx - 1]
+                        prev_gprog = float(prev_sc["end_s"]) / max(total_s, 1e-3)
+                        cached_prev_img = _render_scene_frame(
+                            sc_idx - 1, float(prev_sc["duration_s"]), prev_gprog
+                        )
+                        cached_prev_idx = sc_idx - 1
                     alpha = ease_in_out(t_loc / xfade_s)
-                    blended = QtGui.QImage(prev_img)
+                    blended = QtGui.QImage(cached_prev_img)
                     bp = QtGui.QPainter(blended)
                     bp.setOpacity(alpha)
                     bp.drawImage(0, 0, img)
@@ -2117,7 +2799,239 @@ def render_explainer_video(
         x_post_path=pub.x_post_path,
         readme_path=pub.readme_path,
         verification=verification,
+        beat_qa_stills=beat_qa_paths,
+        contact_sheets=contact_sheets,
     )
+
+
+_DRY_OPENER_RE = re.compile(
+    r"^\s*(?:hello\s+everyone|hi\s+everyone|welcome\s+back|in\s+this\s+video\s+we\s+(?:will|are\s+going\s+to)|today\s+we\s+(?:will|are\s+going\s+to))",
+    re.IGNORECASE,
+)
+
+
+def audit_scene_beats(
+    scenes: Sequence[ExplainerSceneSpec | Mapping[str, Any]],
+    *,
+    max_words_per_beat: int = 55,
+    max_beats_per_scene: int = 6,
+) -> dict[str, Any]:
+    """Run a 1-concept-per-step pacing & storytelling craft audit on bespoke scenes."""
+    specs = _coerce_scene_specs(scenes)
+    warnings: list[str] = []
+    story_notes: list[str] = []
+    total_beats = 0
+    total_words = 0
+    question_beats = 0
+    for s_idx, sc in enumerate(specs):
+        if len(sc.beats) > max_beats_per_scene:
+            warnings.append(
+                f"Scene '{sc.id}' has {len(sc.beats)} beats (>{max_beats_per_scene}); consider splitting."
+            )
+        for b_idx, b in enumerate(sc.beats):
+            total_beats += 1
+            cap = str(b.caption or "").strip()
+            words = len(cap.split())
+            total_words += words
+            if "?" in cap:
+                question_beats += 1
+            if s_idx == 0 and b_idx == 0 and _DRY_OPENER_RE.search(cap):
+                story_notes.append(
+                    "Opening beat starts with a generic lecture opener — hook viewers immediately with a concrete human puzzle, paradox, or historical scene."
+                )
+            if words > max_words_per_beat:
+                warnings.append(
+                    f"Scene '{sc.id}' beat '{b.id}' has {words} words (>{max_words_per_beat}); consider splitting for calmer pacing."
+                )
+    if len(specs) >= 3 and question_beats == 0:
+        story_notes.append(
+            "No curiosity questions detected in narration — posing 1–3 crisp questions pulls viewers actively through the discovery arc."
+        )
+    return {
+        "scenes": len(specs),
+        "beats": total_beats,
+        "words": total_words,
+        "estimated_duration_s": round(total_words / 2.6 + len(specs) * 1.4, 1),
+        "question_beats": question_beats,
+        "warnings": warnings,
+        "story_notes": story_notes,
+    }
+
+
+def run_explainer_cli_script(
+    scenes: Sequence[ExplainerSceneSpec | Mapping[str, Any]],
+    scene_renderers: Mapping[str, SceneRenderFn],
+    out_dir: str | Path,
+    *,
+    title: str,
+    output_filename: str,
+    brand_label: str = "EXPLAINER · STEP BY STEP",
+    palette: ExplainerPalette = THREE_BLUE_ONE_BROWN_PALETTE,
+    thumbnail_renderer: ThumbnailRenderFn | None = None,
+    description_summary: str = "",
+    key_takeaways: Sequence[str] = (),
+    reproduce_commands: Sequence[str] = (),
+    x_hashtags: Sequence[str] = (),
+    x_post_text: str = "",
+    extra_pronunciations: Mapping[str, str] | None = None,
+    argv: Sequence[str] | None = None,
+) -> int:
+    """Drop-in standard CLI runner for bespoke explainer ``build_video.py`` scripts.
+
+    Eliminates repetitive ``argparse`` boilerplate while supporting:
+    ``--audit-only``, ``--qa-only``, ``--qa-per-beat``, ``--synthesize-only``,
+    ``--reuse-voiceover``, ``--no-cache``, ``--silent``, ``--profile``,
+    ``--engine``, ``--voice``, ``--speed``, ``--fps``, ``--preset``.
+    """
+    import argparse
+
+    parser = argparse.ArgumentParser(description=f"Build explainer video: {title}")
+    parser.add_argument(
+        "--audit-only",
+        action="store_true",
+        help="Print scene/beat pacing audit and exit.",
+    )
+    parser.add_argument(
+        "--check-tts",
+        action="store_true",
+        help="Print caption vs normalized TTS spoken string for every beat and exit.",
+    )
+    parser.add_argument(
+        "--qa-only",
+        action="store_true",
+        help="Render QA stills and thumbnail only (skip MP4 encoding).",
+    )
+    parser.add_argument(
+        "--qa-per-beat",
+        action="store_true",
+        help="Also save per-beat QA stills and scene contact sheets.",
+    )
+    parser.add_argument(
+        "--synthesize-only",
+        action="store_true",
+        help="Synthesize beat narration & timeline.json only.",
+    )
+    parser.add_argument(
+        "--reuse-voiceover",
+        action="store_true",
+        help="Reuse cached timeline / unchanged beat WAVs via content hash.",
+    )
+    parser.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="Disable incremental per-beat cache and force fresh TTS.",
+    )
+    parser.add_argument(
+        "--silent",
+        action="store_true",
+        help="Use deterministic silent audio timing.",
+    )
+    parser.add_argument(
+        "--profile", default=None, help="Optional Annolid voice profile."
+    )
+    parser.add_argument("--engine", default=None, help="Optional TTS engine override.")
+    parser.add_argument("--voice", default=None, help="Optional voice ID override.")
+    parser.add_argument(
+        "--speed", type=float, default=None, help="Optional speech speed."
+    )
+    parser.add_argument("--fps", type=int, default=DEFAULT_FPS, help="Video FPS.")
+    parser.add_argument("--crf", type=int, default=18, help="H.264 CRF quality.")
+    parser.add_argument("--preset", default="medium", help="FFmpeg x264 preset.")
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    audit = audit_scene_beats(scenes)
+    if args.audit_only:
+        print(json.dumps(audit, indent=2, ensure_ascii=False))
+        return 0
+    if args.check_tts:
+        specs = _coerce_scene_specs(scenes)
+        rows = []
+        for sc in specs:
+            for b in sc.beats:
+                spoken = (
+                    b.tts
+                    if b.tts is not None
+                    else normalize_tts_acronyms(
+                        b.caption, extra_pronunciations=extra_pronunciations
+                    )
+                )
+                rows.append(
+                    {
+                        "scene": sc.id,
+                        "beat": b.id,
+                        "words": len(b.caption.split()),
+                        "caption": b.caption,
+                        "spoken": spoken,
+                    }
+                )
+        print(json.dumps({"beats": rows, "audit": audit}, indent=2, ensure_ascii=False))
+        return 0
+    for warn in audit["warnings"]:
+        print(f"[pacing tip] {warn}", flush=True)
+
+    if args.synthesize_only:
+        nar = synthesize_beat_narration(
+            scenes,
+            out_dir,
+            reuse_existing=bool(args.reuse_voiceover) and not bool(args.no_cache),
+            incremental_cache=not bool(args.no_cache),
+            silent=bool(args.silent),
+            profile=args.profile,
+            engine=args.engine,
+            voice=args.voice,
+            speed=args.speed,
+            extra_pronunciations=extra_pronunciations,
+            progress_callback=lambda i, n, msg: print(f"[{i}/{n}] {msg}", flush=True),
+        )
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "voice_description": nar.voice_description,
+                    "total_duration_s": round(nar.total_duration_s, 2),
+                    "timeline_path": str(nar.timeline_path),
+                    "master_audio_path": str(nar.master_audio_path),
+                    "captions_path": str(nar.captions_path),
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 0
+
+    result = render_explainer_video(
+        scenes,
+        scene_renderers,
+        out_dir,
+        title=title,
+        output_filename=output_filename,
+        brand_label=brand_label,
+        palette=palette,
+        thumbnail_renderer=thumbnail_renderer,
+        description_summary=description_summary,
+        key_takeaways=key_takeaways,
+        reproduce_commands=reproduce_commands,
+        x_hashtags=x_hashtags,
+        x_post_text=x_post_text,
+        qa_only=bool(args.qa_only),
+        qa_per_beat=bool(args.qa_per_beat),
+        reuse_voiceover=bool(args.reuse_voiceover) and not bool(args.no_cache),
+        incremental_cache=not bool(args.no_cache),
+        silent=bool(args.silent),
+        profile=args.profile,
+        engine=args.engine,
+        voice=args.voice,
+        speed=args.speed,
+        extra_pronunciations=extra_pronunciations,
+        fps=int(args.fps),
+        crf=int(args.crf),
+        preset=str(args.preset),
+        progress_callback=lambda msg: print(msg, flush=True),
+    )
+    print(json.dumps(result.to_dict(), indent=2, ensure_ascii=False))
+    if result.verification is not None and not result.verification.ok:
+        return 1
+    return 0
 
 
 __all__ = [
@@ -2126,44 +3040,117 @@ __all__ = [
     "BeatSpec",
     "CANVAS_H",
     "CANVAS_W",
+    "CHALKBOARD_WARM_PALETTE",
+    "Camera2D",
+    "CameraState",
     "DARK_LECTURE_PALETTE",
     "DEFAULT_FPS",
     "DEFAULT_XFADE_S",
+    "DerivationStep",
+    "EquationTerm",
     "ExplainerPalette",
     "ExplainerPublishBundle",
     "ExplainerSceneSpec",
     "ExplainerVideoResult",
+    "HistoryMilestone",
+    "NumberPlane",
     "PALETTES",
+    "RATE_FUNCTIONS",
+    "RateFn",
+    "THREE_BLUE_ONE_BROWN_PALETTE",
+    "ValueKeyframe",
+    "ValueTracker",
+    "array_to_colormap_qimage",
+    "audit_scene_beats",
     "beat_prog",
+    "beat_pulse",
     "beat_span",
+    "beat_window",
+    "camera_focus_rect",
     "clamp01",
+    "compute_backprojection",
     "compute_box_iou_xywh",
     "compute_iou",
+    "compute_radon_sinogram",
     "describe_explainer_voice",
+    "double_smooth",
+    "draw_1d_signal_card",
+    "draw_archival_plate",
     "draw_arrow",
     "draw_bbox",
+    "draw_beat_stepper",
     "draw_board_background",
+    "draw_callout_banner",
     "draw_card",
+    "draw_ct_gantry_and_sinogram",
+    "draw_curl_loop",
+    "draw_curly_brace",
+    "draw_dual_signal_compare_card",
+    "draw_em_wave_3d",
+    "draw_equation_anatomy",
+    "draw_equation_derivation",
+    "draw_flow_node",
+    "draw_focus_dimmer",
     "draw_fraction",
+    "draw_function_graph",
+    "draw_gaussian_surface",
     "draw_hand_oval",
     "draw_hand_underline",
+    "draw_heatmap_panel",
+    "draw_history_timeline",
     "draw_latex",
     "draw_latex_matrix",
+    "draw_light_beam_cuvette",
+    "draw_morphing_bars",
+    "draw_number_line",
+    "draw_parameter_slider",
     "draw_pill",
+    "draw_polar_jacobian_diagram",
+    "draw_portrait_medallion",
     "draw_pr_axes",
+    "draw_quote_ribbon",
+    "draw_scatter_with_fit",
     "draw_scene_header",
+    "draw_scene_header_with_cameo",
+    "draw_signal_flow",
+    "draw_spectrum_bar",
+    "draw_story_cameo",
+    "draw_surrounding_rect",
+    "draw_text_box",
     "draw_top_ribbon",
+    "draw_vector_2d",
+    "draw_vector_field_2d",
+    "draw_write_latex",
     "ease_in_out",
     "ease_out",
     "ensure_offscreen_qt_app",
+    "filter_sinogram_1d",
     "format_explainer_x_post",
     "get_explainer_palette",
+    "get_fbp_filter_curve",
+    "get_rate_function",
+    "lagged_progress",
+    "lerp",
+    "linear",
     "make_font",
+    "make_point_phantom",
+    "make_shepp_logan_phantom",
     "normalize_tts_acronyms",
+    "overshoot",
     "qcol",
     "render_explainer_video",
     "render_latex_qimage",
     "resolve_explainer_voice_settings",
+    "run_explainer_cli_script",
+    "rush_from",
+    "rush_into",
+    "smooth",
+    "smootherstep",
+    "spring",
     "synthesize_beat_narration",
+    "there_and_back",
+    "there_and_back_with_pause",
+    "wavelength_to_hex",
+    "wiggle",
     "write_explainer_publish_bundle",
 ]
