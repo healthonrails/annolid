@@ -42,9 +42,15 @@ _TOOL_PREFIXES = (
     "spawn_behavior_subagent",
     "run_swarm",
 )
-# Parameter names in tool signatures that happen to start with a tool prefix.
+# Parameter names or enum literals in tool docs that happen to start with a tool prefix.
 _NON_TOOL_PARAM_NAMES = frozenset(
-    {"video_dir", "video_folder", "video_path", "video_description"}
+    {
+        "video_dir",
+        "video_folder",
+        "video_path",
+        "video_description",
+        "annolid_teal_board",
+    }
 )
 
 

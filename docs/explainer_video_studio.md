@@ -1,0 +1,89 @@
+# Explainer Video Studio (3Blue1Brown / Andrew Ng Style)
+
+Annolid includes an end-to-end **Explainer Video Studio** (Desktop GUI, Headless CLI, Python motion kit, and Annolid Bot tool) designed specifically for clear, animated **1920×1080** concept lectures inspired by **3Blue1Brown (Manim)** and **Andrew Ng's** step-by-step teaching style.
+
+Instead of cramming walls of static bullet cards onto one slide, the studio centers around four pedagogical principles:
+
+1. **One Concept Per Step**: Every scene states a single `concept_goal` and reveals ideas progressively with generous dark blackboard whitespace (`3b1b_classic`, `dark_lecture`, `annolid_teal_board`, or `chalkboard_warm`).
+2. **Woven Human Discovery Storytelling Across Every Chapter**: Instead of siloing history into one disconnected slide, weave authentic scientist biographies, struggles, archival portraits/illustrations (`discovery_story`, `draw_archival_plate` with Ken Burns pan/zoom, `draw_portrait_medallion`), and compact per-scene `story_aside` cameos right alongside the equations and live simulations they unlocked.
+3. **Color-Coded Equation Anatomy & Derivations**: Split intimidating equations into individually colored LaTeX components (`equation_anatomy`), spotlighting **one component per beat** with a glowing Manim-style `SurroundingRectangle`, cubic-Bézier `Brace`, Andrew Ng intuition, and concrete worked numerical check—then walk through algebraic transformations one beat at a time (`equation_derivation`).
+4. **Live Continuous Dynamics (`ValueTracker`, `NumberPlane`, `Camera2D`)**: Smoothly sweep parameters across beats while curves, tangent slopes, 2×2 linear transformation grids, probability bars, and architecture signal pulses update continuously at 30 FPS.
+
+---
+
+## Desktop GUI Studio (Live Timeline Preview)
+
+Open **AI & Models → Explainer Video Studio (3B1B / Lecture)…** inside Annolid:
+
+- **Tab 1 — Storyboard & Pedagogy**: Pick a built-in preset (`softmax_3b1b`, `linear_transform`, `gradient_descent`, `concept_starter`) or open an existing JSON/YAML storyboard, reorder scenes, attach optional **Story Cameos** (scientist name, life/discovery anecdote, and portrait or discovery illustration picker) to any scene, assign beat `focus` IDs and `ValueTracker` parameter targets, and view live pedagogical + storytelling audit feedback.
+- **Tab 2 — Live Animated Preview**: Play or scrub any scene in real time on a 16:9 canvas, jump directly to individual beats, and toggle **Interactive ValueTracker Override** to sweep Temperature, tangent position, or matrix warp interactively with your mouse.
+- **Tab 3 — Voice, Script & Export**: Reuse your active [Voice & Narration Studio](voice_and_narration.md) voice, export a clean runnable `build_video.py`, generate 1-second per-beat QA contact sheets, or render a verified 1080p H.264 + EBU R128 `loudnorm` MP4 in a background thread.
+
+---
+
+## Headless CLI (`annolid-run explainer-video`)
+
+```bash
+# 1. Inspect built-in 3B1B/Andrew Ng templates, palettes, and presets
+annolid-run explainer-video templates
+
+# 2. Scaffold a storyboard and runnable Python driver
+annolid-run explainer-video scaffold \
+  --preset softmax_3b1b \
+  --palette 3b1b_classic \
+  --write-script \
+  --out output/videos/softmax_3b1b/storyboard.json
+
+# 3. Validate schema, safe AST math expressions, and 1-concept-per-step pedagogy
+annolid-run explainer-video validate \
+  --spec output/videos/softmax_3b1b/storyboard.json
+
+# 4. Fast 1-second visual QA stills + per-beat contact sheets
+QT_QPA_PLATFORM=offscreen annolid-run explainer-video preview \
+  --spec output/videos/softmax_3b1b/storyboard.json \
+  --out-dir output/videos/softmax_3b1b \
+  --per-beat
+
+# 5. Render final 1080p MP4 (reuses unchanged beat WAVs automatically via content hash)
+QT_QPA_PLATFORM=offscreen annolid-run explainer-video render \
+  --spec output/videos/softmax_3b1b/storyboard.json \
+  --out-dir output/videos/softmax_3b1b \
+  --reuse-voiceover --per-beat
+```
+
+---
+
+## Built-In Animated Scene Templates
+
+| Template | Best For | Visual Dynamics |
+| --- | --- | --- |
+| `title_hook` | Opening curiosity hook | Hero question + progressive `Write`-style LaTeX teaser + historical spark |
+| `history_timeline` | Origin story & context | Glowing timeline rail, era year pills, active pioneer spotlight with portrait & formula |
+| `discovery_story` | Scientist life & picture vignette | Ken Burns archival discovery plate, portrait medallion, human backstory/quote, and formula link |
+| `equation_anatomy` | Breaking hard equations apart | Color-coded LaTeX terms, single-term spotlighting, `SurroundingRectangle`, `Brace`, worked check |
+| `equation_derivation` | Algebraic proofs & tricks | Stacked progressive steps with transformation reason pills & dimmed prior context |
+| `intuition_visual` | Live parameter intuition | `ValueTracker` dial sweeping morphing Softmax/bar distributions or 1D `NumberLine` |
+| `function_dynamics` | Calculus & curves | `NumberPlane`, safe AST-evaluated `f(x, p)`, area shading, Riemann bars, live tangent slope |
+| `linear_transform` | Linear algebra intuition | Real-time 2×2 grid warp `I → A`, glowing `î` / `ĵ` basis vectors, determinant parallelogram |
+| `pipeline_flow` | Algorithms & architectures | Glowing flow nodes with animated light packets travelling along edges |
+| `comparison_split` | Naive vs. principled contrast | Beat-synced two-column contrast + bottom design rule banner |
+| `summary_takeaways` | Master reference & rules | Hero master equation + 3 staggered golden rule cards |
+
+---
+
+## Manim-Inspired Python Primitives (`explainer_video_kit` & `explainer_motion`)
+
+For bespoke animations in Python, import directly from `annolid.services.explainer_video_kit` (lazy Qt/Matplotlib imports keep lean `annolid[gui]` clean):
+
+- **Rate functions**: `smooth`, `smootherstep`, `rush_into`, `rush_from`, `there_and_back`, `overshoot`, `spring`, `wiggle`, `lagged_progress`, `beat_window`, `beat_pulse`.
+- **Continuous state & camera**: `ValueTracker`, `Camera2D`, `CameraState`, `camera_focus_rect`.
+- **Pedagogical & documentary storytelling builders**: `EquationTerm` + `draw_equation_anatomy`, `DerivationStep` + `draw_equation_derivation`, `HistoryMilestone` (`formula_tex`, `key_insight`, `portrait_path`, `years`, `location`, `life_note`, `portrait_focus`) + `draw_history_timeline`, `draw_portrait_medallion`, `draw_archival_plate` (with Ken Burns motion), `draw_story_cameo`, `draw_scene_header_with_cameo`, `draw_quote_ribbon`, `draw_beat_stepper`, `draw_write_latex`, `draw_callout_banner`.
+- **Math, physics, optics & tomography visuals**: `NumberPlane` (`.draw`, `.draw_transformed_grid`), `draw_function_graph`, `draw_scatter_with_fit`, `make_shepp_logan_phantom`, `make_point_phantom`, `compute_radon_sinogram`, `filter_sinogram_1d`, `get_fbp_filter_curve`, `compute_backprojection` (`ram-lak`, `shepp-logan`, `cosine`, `hann`), `draw_ct_gantry_and_sinogram`, `draw_polar_jacobian_diagram`, `draw_heatmap_panel`, `draw_1d_signal_card`, `draw_dual_signal_compare_card`, `wavelength_to_hex`, `draw_spectrum_bar`, `draw_light_beam_cuvette`, `draw_vector_field_2d`, `draw_curl_loop`, `draw_gaussian_surface`, `draw_em_wave_3d`, `draw_number_line`, `draw_vector_2d`, `draw_curly_brace`, `draw_surrounding_rect`, `draw_focus_dimmer`, `draw_parameter_slider`, `draw_morphing_bars`, `draw_flow_node`, `draw_signal_flow`.
+- **Zero-boilerplate script runner**: `run_explainer_cli_script(...)` + `audit_scene_beats(...)` for custom Python explainer scripts (`--audit-only`, `--check-tts`, `--qa-only`, `--qa-per-beat`, `--synthesize-only`, `--reuse-voiceover`).
+- **Incremental per-beat TTS caching**: `synthesize_beat_narration(..., reuse_existing=True)` hashes each beat's spoken text and active voice settings so editing a single beat only re-synthesizes that beat, while normalizing ML, physics, chemistry, percentage, and unit acronyms cleanly for narration.
+
+---
+
+## Using With Annolid Bot
+
+Annolid exposes the sandboxed `annolid_explainer_video` tool (`list_templates`, `scaffold`, `validate`, `preview`, `render`) and the built-in `explainer-video` skill. For screenshot-based GUI walkthroughs, see [Tutorial Video Studio](tutorial_video_studio.md).

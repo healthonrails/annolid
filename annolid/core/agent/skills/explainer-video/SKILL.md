@@ -1,0 +1,55 @@
+---
+name: explainer-video
+description: Create 3Blue1Brown / Andrew Ng style 1080p animated concept explainer videos with 1-concept-per-step storyboards, historical timelines, color-coded equation anatomy, step-by-step derivations, and live ValueTracker math dynamics using Annolid's Explainer Video Studio.
+metadata: '{"annolid":{"always":false,"tags":["explainer","video","3blue1brown","manim","andrew-ng","math","equation","lecture","whiteboard","animation","history","dynamics","voiceover","youtube"]}}'
+requires:
+  any_bins:
+    - ffmpeg
+---
+
+# Concept Explainer Video Production (3Blue1Brown + Andrew Ng Style)
+
+Use `annolid_explainer_video` (or `annolid-run explainer-video`) to build animated 1920x1080 concept explainer videos where every step teaches **one focused concept**, opens with motivation and human history, breaks hard equations into color-coded named components, and moves live parameters continuously via `ValueTracker`.
+
+## Tool: `annolid_explainer_video`
+
+| Action | Purpose |
+| --- | --- |
+| `list_templates` | Inspect all 11 animated templates (`title_hook`, `history_timeline`, `discovery_story`, `intuition_visual`, `equation_anatomy`, `equation_derivation`, `function_dynamics`, `linear_transform`, `pipeline_flow`, `comparison_split`, `summary_takeaways`), 4 board palettes (`3b1b_classic`, `dark_lecture`, `annolid_teal_board`, `chalkboard_warm`), and 4 built-in presets. |
+| `scaffold` | Generate a complete storyboard JSON/YAML (from preset `softmax_3b1b`, `linear_transform`, `gradient_descent`, or `concept_starter`) plus optional clean `build_video.py` driver (`write_script=true`). |
+| `validate` | Validate schema, safe AST math expressions, 1-concept-per-step rules, and woven storytelling engagement (dry-opener detection, multi-scene human story continuity, portrait/anecdote presence). |
+| `preview` | 1-second silent visual QA render writing per-scene stills, per-beat stills, scene contact sheets (`qa_stills/contact_sheet_*.jpg`), and `thumbnail.jpg`. |
+| `render` | Full beat-synced narration (inheriting Annolid's active PDF Speech voice with incremental per-beat hash caching), 1080p H.264 + EBU R128 loudnorm MP4, SRT captions, `youtube_description.txt`, `x_post.txt`, `README.txt`, and `ffprobe` audit. |
+
+## Standard Production Workflow
+
+1. **Scaffold a 1-concept-per-step storyboard**:
+   - `annolid_explainer_video(action="scaffold", preset="concept_starter", topic="...", palette="3b1b_classic", write_script=true, out_path="output/videos/<slug>/storyboard.json")`
+2. **Craft a Story-Woven Pedagogical Arc** (edit `storyboard.json` — weave real human discovery stories across the whole video instead of trapping history in one isolated slide!):
+   - **Cold-Open Hook (`title_hook`)**: Skip robotic "In this video we will..." openers; start with a concrete human mystery, paradox, or vivid discovery moment + glowing hero formula.
+   - **Archival Discovery Vignettes (`discovery_story` / `history_timeline`)**: Pair real scientist life details, struggles, and homemade experiments with portrait medallions and Ken Burns archival plates (or generate cohesive zero-text dark-obsidian illustrations into `assets/`). Never fabricate direct quotes; verify dates & credits.
+   - **Woven `characters` & `story_aside` Cameos**: Attach `story_aside` (scientist name, years, life anecdote, portrait path) directly onto `equation_anatomy`, `equation_derivation`, `intuition_visual`, and `function_dynamics` scenes so each pioneer re-appears right beside the equation their insight unlocked!
+   - **Color-Coded Equation Anatomy & Live `ValueTracker` Dynamics**: Spotlight ONE colored symbol per beat with concrete numbers, and move continuous curves, slopes, warped grids, or optics benches smoothly across beats.
+   - **Summary & Lineage Callbacks (`summary_takeaways`)**: Tie the pioneers' thread together under the master equation + 3 golden rules.
+3. **Audit before rendering**:
+   - `annolid_explainer_video(action="validate", spec_path="output/videos/<slug>/storyboard.json")`
+4. **Fast 1-second Visual QA + Contact Sheets**:
+   - `annolid_explainer_video(action="preview", spec_path=..., out_dir="output/videos/<slug>", per_beat=true)`
+   - Inspect `qa_stills/contact_sheet_*.jpg` and `thumbnail.jpg` to verify zero text/brace overlaps and clean progressive reveals.
+5. **Render final 1080p MP4**:
+   - `annolid_explainer_video(action="render", spec_path=..., out_dir="output/videos/<slug>", reuse_voiceover=true, per_beat=true)`
+   - When tweaking 1 beat later, `reuse_voiceover=true` keeps unchanged beat WAVs cached via content hash and only re-synthesizes the modified beat!
+
+## Headless CLI Equivalent
+
+```bash
+annolid-run explainer-video templates
+annolid-run explainer-video scaffold --preset softmax_3b1b --write-script --out output/videos/softmax_3b1b/storyboard.json
+annolid-run explainer-video validate --spec output/videos/softmax_3b1b/storyboard.json
+annolid-run explainer-video preview --spec output/videos/softmax_3b1b/storyboard.json --out-dir output/videos/softmax_3b1b --per-beat
+annolid-run explainer-video render --spec output/videos/softmax_3b1b/storyboard.json --out-dir output/videos/softmax_3b1b --reuse-voiceover --per-beat
+```
+
+For bespoke custom animations in Python, use `annolid.services.explainer_video_kit` (`run_explainer_cli_script` with `--check-tts` / `--qa-only --qa-per-beat --silent`, `draw_portrait_medallion`, `draw_archival_plate`, `draw_story_cameo`, `draw_scene_header_with_cameo`, `draw_quote_ribbon`, `draw_beat_stepper`, `draw_history_timeline`, `draw_equation_anatomy`, `draw_equation_derivation`, `make_shepp_logan_phantom`, `compute_radon_sinogram`, `filter_sinogram_1d`, `get_fbp_filter_curve`, `compute_backprojection`, `draw_ct_gantry_and_sinogram`, `draw_polar_jacobian_diagram`, `draw_heatmap_panel`, `draw_1d_signal_card`, `draw_dual_signal_compare_card`, `draw_vector_field_2d`, `draw_em_wave_3d`, `draw_light_beam_cuvette`, `draw_spectrum_bar`, `draw_scatter_with_fit`).
+
+For GUI desktop authoring with a live interactive timeline scrubber and `ValueTracker` test slider, open **AI & Models → Explainer Video Studio (3B1B / Lecture)…** in Annolid.

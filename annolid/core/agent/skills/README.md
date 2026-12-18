@@ -57,10 +57,10 @@ Enable mtime-based refresh checks between turns:
 - Env: `ANNOLID_SKILLS_LOAD_WATCH=1` (or `ANNOLID_SKILLS_WATCH=1`), optional `ANNOLID_SKILLS_WATCH_POLL_SECONDS=0.5`
 - Config (`~/.annolid/config.json`): `skills.load.watch: true`, `skills.load.pollSeconds: 1.0`
 
-## Built-in Skill Catalog (43 Skills)
+## Built-in Skill Catalog (44 Skills)
 
 - **Behavior Analysis & Scientific Rigor**: `behavior-assay-taxonomy`, `behavior-feature-selection`, `behavior-segmentation`, `behavior-vlm-labeling`, `behavior-evaluation`, `timeline-reasoning`, `vision-language-analysis`, `perception-routing`, `model-policy`, `metrics-derivation`, `experimental-design`, `sandboxed-analysis`, `scientific-reporting`, `provenance`
-- **Tracking, Video, Shapes & 3D**: `sam3-agent-video`, `video-ffmpeg`, `tutorial-video`, `camera-realtime`, `shape-workflows`, `shape-annotation-store`, `threejs`, `gui`
+- **Tracking, Video, Shapes & 3D**: `sam3-agent-video`, `video-ffmpeg`, `tutorial-video`, `explainer-video`, `camera-realtime`, `shape-workflows`, `shape-annotation-store`, `threejs`, `gui`
 - **Datasets, Training, Colab & Sim2Real**: `dataset-create`, `dataset-convert`, `model-training`, `polygon-classifier-training`, `google-colab`, `sim2real`
 - **Research, Citations & Web**: `research-writing`, `citations`, `summarize`, `web-scraping`, `mcp-search`, `weather`
 - **Cloud, Automation, DevOps & Meta-Skills**: `cloud-workspace`, `coding-playbook`, `cron`, `github`, `logs`, `tmux`, `multi-agent-orchestration`, `clawhub`, `skill-creator`
