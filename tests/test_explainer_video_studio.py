@@ -643,9 +643,57 @@ def test_radon_tomography_fbp_heatmap_and_ct_tts_rules() -> None:
             x_ticks=("-s", "0", "+s"),
             palette=pal,
         )
+        motion.draw_kaczmarz_projection_diagram(
+            p,
+            QtCore.QRectF(76, 224, 520, 420),
+            step_progress=0.85,
+            n_steps=6,
+            palette=pal,
+        )
+        motion.draw_hounsfield_scale_bar(
+            p,
+            QtCore.QRectF(620, 224, 620, 240),
+            active_idx=3,
+            palette=pal,
+        )
     finally:
         p.end()
     assert not canvas.isNull()
+
+    # Pure-NumPy iterative SIRT/MBIR-TV reconstruction converges & reduces sinogram residual
+    iter_res = motion.compute_iterative_ct_reconstruction(
+        sino,
+        angles,
+        n_iters=6,
+        step_size=1.25,
+        tv_weight=0.012,
+        snapshot_iters=(1, 6),
+    )
+    assert iter_res["image"].shape == phantom.shape
+    assert iter_res["residuals"][-1] < iter_res["residuals"][0]
+    assert set(iter_res["snapshots"].keys()) == {1, 6}
+
+    # Mathtext normalization converts \tfrac and \dfrac cleanly for Matplotlib
+    assert r"\frac{1}{2}" in kit._normalize_mathtext_for_mpl(
+        r"\tfrac{1}{2} + \dfrac{3}{4}"
+    )
+    assert r"\tfrac" not in kit._normalize_mathtext_for_mpl(r"\tfrac{1}{2}")
+
+    # Expanded CT reconstruction TTS rules
+    ct_spoken = kit.normalize_tts_acronyms(
+        "MBIR and FDK and PCCT with SART, SIRT at 120 kVp, 200 mAs, and 2 mSv."
+    )
+    for expected in (
+        "M B I R",
+        "F D K",
+        "P C C T",
+        "S A R T",
+        "S I R T",
+        "kilovolts peak",
+        "milliampere seconds",
+        "millisieverts",
+    ):
+        assert expected in ct_spoken
 
 
 def test_reuse_existing_timeline_works_even_when_tts_settings_differ_in_sandbox(
@@ -1137,11 +1185,105 @@ def test_explainer_video_studio_dialog_headless_live_preview(
     assert not dlg.studio._play_timer.isActive()
 
 
+def test_explainer_split_modules_sorted_all_loc_and_facade_parity() -> None:
+    import importlib
+
+    from annolid.services import (
+        explainer_motion_core,
+        explainer_motion_physics,
+        explainer_motion_story,
+        explainer_motion_tomography,
+        explainer_motion_worlds,
+        explainer_video_board,
+        explainer_video_narration,
+    )
+
+    motion_submodules = (
+        explainer_motion_core,
+        explainer_motion_worlds,
+        explainer_motion_physics,
+        explainer_motion_story,
+        explainer_motion_tomography,
+    )
+    kit_submodules = (
+        explainer_video_board,
+        explainer_video_narration,
+    )
+    all_modules = (
+        *motion_submodules,
+        *kit_submodules,
+        motion,
+        kit,
+    )
+
+    for mod in all_modules:
+        mod_path = Path(mod.__file__)
+        source = mod_path.read_text(encoding="utf-8")
+        assert len(source.splitlines()) <= 2500, f"{mod.__name__} exceeds 2,500 LOC"
+        tree = ast.parse(source, filename=str(mod_path))
+        all_names = None
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id == "__all__":
+                        all_names = [elt.value for elt in node.value.elts]
+        assert all_names is not None and all_names == sorted(all_names), mod.__name__
+        assert list(mod.__all__) == all_names
+        for sym in all_names:
+            assert hasattr(mod, sym), f"{mod.__name__} missing {sym}"
+
+    # Every motion submodule export is re-exported identically by both facades.
+    for submod in motion_submodules:
+        for sym in submod.__all__:
+            assert getattr(motion, sym) is getattr(submod, sym), (
+                f"motion.{sym} identity mismatch"
+            )
+            assert getattr(kit, sym) is getattr(submod, sym), (
+                f"kit.{sym} identity mismatch"
+            )
+
+    # Every board/narration submodule export is re-exported identically by kit.
+    for submod in kit_submodules:
+        for sym in submod.__all__:
+            assert getattr(kit, sym) is getattr(submod, sym), (
+                f"kit.{sym} identity mismatch"
+            )
+
+    # Shared mutable caches stay identical across facades and owning submodules.
+    assert kit._LATEX_CACHE is explainer_video_board._LATEX_CACHE
+    assert kit._BG_CACHE is explainer_video_board._BG_CACHE
+    assert motion._STORY_IMAGE_CACHE is explainer_motion_story._STORY_IMAGE_CACHE
+    assert (
+        motion._HEATMAP_QIMAGE_CACHE
+        is explainer_motion_tomography._HEATMAP_QIMAGE_CACHE
+    )
+
+    # Verify fresh module lookup succeeds for every split submodule by dotted name.
+    for name in (
+        "annolid.services.explainer_video_board",
+        "annolid.services.explainer_video_narration",
+        "annolid.services.explainer_motion_core",
+        "annolid.services.explainer_motion_worlds",
+        "annolid.services.explainer_motion_physics",
+        "annolid.services.explainer_motion_story",
+        "annolid.services.explainer_motion_tomography",
+    ):
+        assert importlib.import_module(name) is not None
+
+
 def test_explainer_modules_import_lean() -> None:
     code = (
         "import sys; "
         "import annolid.domain.explainer_video; "
+        "import annolid.services.explainer_video_board; "
+        "import annolid.services.explainer_video_narration; "
+        "import annolid.services.explainer_motion_core; "
+        "import annolid.services.explainer_motion_worlds; "
+        "import annolid.services.explainer_motion_physics; "
+        "import annolid.services.explainer_motion_story; "
+        "import annolid.services.explainer_motion_tomography; "
         "import annolid.services.explainer_motion; "
+        "import annolid.services.explainer_video_kit; "
         "import annolid.services.explainer_storyboard; "
         "import annolid.services.explainer_video_cli; "
         "bad = [m for m in ('qtpy', 'PySide6', 'cv2', 'torch', 'matplotlib', 'pandas', 'kokoro_onnx') if m in sys.modules]; "
