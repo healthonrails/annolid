@@ -330,6 +330,45 @@ class StudioDialogsController:
         except Exception as exc:
             logger.debug("Could not open Voice & Narration Studio: %s", exc)
 
+    def open_explainer_video_studio(
+        self,
+        *,
+        initial_tab: str = "storyboard",
+        initial_preset: str = "softmax_3b1b",
+    ) -> None:
+        """Open the non-modal 3Blue1Brown / Andrew Ng Explainer Video Studio."""
+        win = self._window
+        try:
+            from annolid.gui.widgets.explainer_video_studio_dialog import (
+                ExplainerVideoStudioDialog,
+            )
+
+            dialog = getattr(win, "_explainer_video_studio_dialog", None)
+            if dialog is None:
+                dialog = ExplainerVideoStudioDialog(
+                    initial_tab=initial_tab,
+                    initial_preset=initial_preset,
+                    parent=self._parent_widget(),
+                )
+                open_voice = getattr(win, "open_voice_studio", None)
+                if callable(open_voice):
+                    dialog.openVoiceStudioRequested.connect(
+                        lambda: open_voice(initial_tab="voice")
+                    )
+                dialog.finished.connect(
+                    lambda *_: setattr(win, "_explainer_video_studio_dialog", None)
+                )
+                dialog.destroyed.connect(
+                    lambda *_: setattr(win, "_explainer_video_studio_dialog", None)
+                )
+                win._explainer_video_studio_dialog = dialog
+            else:
+                dialog.studio.select_tab(initial_tab)
+
+            self._present_dialog(dialog)
+        except Exception as exc:
+            logger.debug("Could not open Explainer Video Studio: %s", exc)
+
     def open_ocr_studio(self, *, initial_tab: str = "frame") -> None:
         """Open the non-modal OCR Studio powered by ``llamaindex/OCRia-nano-1``."""
         win = self._window

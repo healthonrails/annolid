@@ -185,6 +185,7 @@ _ROOT_COMMAND_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "ocr",
             "voice",
             "tutorial-video",
+            "explainer-video",
             "update",
         ),
     ),
@@ -460,6 +461,10 @@ def _collect_root_command_help(
     command_help.setdefault(
         "tutorial-video",
         "Scaffold, narrate, compose, verify, and publish 1080p step-by-step tutorial videos.",
+    )
+    command_help.setdefault(
+        "explainer-video",
+        "Create 3Blue1Brown / Andrew Ng style animated concept explainer videos with equation anatomy and live dynamics.",
     )
     command_help.setdefault(
         "update",

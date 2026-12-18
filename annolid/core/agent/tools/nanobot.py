@@ -30,6 +30,7 @@ from .research import (
     ResearchPacketTool,
 )
 from .function_ffmpeg import VideoFFmpegProcessTool
+from .explainer_video import AnnolidExplainerVideoTool
 from .tutorial_video import AnnolidTutorialVideoTool
 from .function_video import (
     VideoInfoTool,
@@ -286,6 +287,7 @@ def _register_media_and_coding_tools(
         Sam3AgentVideoTrackTool,
         VideoFFmpegProcessTool,
         AnnolidTutorialVideoTool,
+        AnnolidExplainerVideoTool,
     ):
         register_tool(
             video_cls(

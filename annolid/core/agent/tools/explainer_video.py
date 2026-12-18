@@ -1,0 +1,303 @@
+"""Annolid Bot function tool for 3Blue1Brown / Andrew Ng concept explainer videos.
+
+Enforces ``allowed_dir`` / ``allowed_read_roots`` on all storyboard, output, and
+optional voice prompt paths before executing any read, preview, or render.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from typing import Any, Sequence
+
+from annolid.domain.explainer_video import (
+    ExplainerStoryboardSpec,
+    SUPPORTED_EXPLAINER_PALETTES,
+    TEMPLATE_DESCRIPTIONS,
+    build_explainer_preset,
+    collect_explainer_referenced_paths,
+    generate_explainer_script,
+    list_explainer_presets,
+    load_explainer_storyboard,
+    save_explainer_storyboard,
+    validate_explainer_storyboard,
+)
+from annolid.services.explainer_storyboard import render_explainer_storyboard
+from annolid.utils.atomic_io import atomic_write_text
+
+from .common import _resolve_read_path, _resolve_write_path
+from .function_base import FunctionTool
+
+
+class AnnolidExplainerVideoTool(FunctionTool):
+    """Scaffold, audit, preview, and render 3Blue1Brown / Andrew Ng explainer videos."""
+
+    def __init__(
+        self,
+        allowed_dir: Path | None = None,
+        allowed_read_roots: Sequence[str | Path] | None = None,
+    ) -> None:
+        self._allowed_dir = allowed_dir
+        self._allowed_read_roots = tuple(allowed_read_roots or ())
+
+    @property
+    def name(self) -> str:
+        return "annolid_explainer_video"
+
+    @property
+    def description(self) -> str:
+        return (
+            "Scaffold, audit (1-concept-per-step pedagogy + safe math syntax), "
+            "preview (1s per-beat QA stills & contact sheets), and render 1080p "
+            "3Blue1Brown / Andrew Ng concept explainer videos with equation anatomy, "
+            "historical timelines, and live ValueTracker dynamics. "
+            "Actions: 'list_templates', 'scaffold', 'validate', 'preview', 'render'."
+        )
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "list_templates",
+                        "scaffold",
+                        "validate",
+                        "preview",
+                        "render",
+                    ],
+                    "description": "Operation to perform.",
+                },
+                "spec_path": {
+                    "type": "string",
+                    "description": "Path to explainer storyboard JSON/YAML.",
+                },
+                "out_path": {
+                    "type": "string",
+                    "description": "Destination storyboard path (for scaffold).",
+                },
+                "out_dir": {
+                    "type": "string",
+                    "description": "Output directory (for preview, render).",
+                },
+                "preset": {
+                    "type": "string",
+                    "enum": [
+                        "softmax_3b1b",
+                        "linear_transform",
+                        "gradient_descent",
+                        "concept_starter",
+                    ],
+                    "description": "Built-in pedagogical preset (for scaffold).",
+                },
+                "topic": {
+                    "type": "string",
+                    "description": "Optional topic title override (for scaffold).",
+                },
+                "palette": {
+                    "type": "string",
+                    "enum": list(SUPPORTED_EXPLAINER_PALETTES),
+                    "description": "Board color palette (for scaffold).",
+                },
+                "write_script": {
+                    "type": "boolean",
+                    "description": "Also write a clean build_video.py driver next to storyboard (for scaffold).",
+                },
+                "per_beat": {
+                    "type": "boolean",
+                    "description": "Generate per-beat QA stills and scene contact sheets.",
+                },
+                "qa_only": {
+                    "type": "boolean",
+                    "description": "Generate QA stills & thumbnail only without encoding MP4.",
+                },
+                "reuse_voiceover": {
+                    "type": "boolean",
+                    "description": "Reuse cached per-beat WAVs and timeline when re-rendering.",
+                },
+                "silent": {
+                    "type": "boolean",
+                    "description": "Use deterministic silent audio timing.",
+                },
+                "profile": {
+                    "type": "string",
+                    "description": "Optional saved Annolid voice profile override.",
+                },
+                "engine": {
+                    "type": "string",
+                    "enum": ["auto", "pocket", "kokoro", "chatterbox", "gtts"],
+                    "description": "Optional TTS engine override.",
+                },
+                "voice": {
+                    "type": "string",
+                    "description": "Optional voice ID override.",
+                },
+                "prompt_path": {
+                    "type": "string",
+                    "description": "Optional reference voice prompt WAV path override.",
+                },
+                "speed": {
+                    "type": "number",
+                    "minimum": 0.5,
+                    "maximum": 2.0,
+                    "description": "Optional narration speed multiplier.",
+                },
+                "fps": {
+                    "type": "integer",
+                    "minimum": 10,
+                    "maximum": 60,
+                    "description": "Optional FPS override.",
+                },
+            },
+            "required": ["action"],
+        }
+
+    def _check_read(self, raw_path: str) -> Path:
+        return _resolve_read_path(
+            raw_path,
+            allowed_dir=self._allowed_dir,
+            allowed_read_roots=self._allowed_read_roots,
+        )
+
+    def _check_write(self, raw_path: str) -> Path:
+        return _resolve_write_path(raw_path, allowed_dir=self._allowed_dir)
+
+    def _validate_spec_read_boundaries(
+        self, spec: ExplainerStoryboardSpec, *, base_dir: Path | None
+    ) -> None:
+        for field_name, resolved_path in collect_explainer_referenced_paths(
+            spec, base_dir=base_dir
+        ):
+            try:
+                self._check_read(str(resolved_path))
+            except PermissionError as exc:
+                raise PermissionError(
+                    f"Storyboard field '{field_name}' references blocked path: {exc}"
+                ) from exc
+
+    async def execute(self, **kwargs: Any) -> str:
+        action = str(kwargs.get("action") or "").strip().lower()
+        try:
+            if action == "list_templates":
+                return json.dumps(
+                    {
+                        "ok": True,
+                        "templates": [
+                            {"name": k, "description": v}
+                            for k, v in TEMPLATE_DESCRIPTIONS.items()
+                        ],
+                        "palettes": list(SUPPORTED_EXPLAINER_PALETTES),
+                        "presets": list_explainer_presets(),
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+
+            if action == "scaffold":
+                raw_out = str(kwargs.get("out_path") or "").strip()
+                if not raw_out:
+                    return json.dumps(
+                        {"ok": False, "error": "out_path is required for scaffold."}
+                    )
+                out_path = self._check_write(raw_out)
+                spec = build_explainer_preset(
+                    preset=str(kwargs.get("preset") or "softmax_3b1b"),
+                    topic=kwargs.get("topic"),
+                    palette=str(kwargs.get("palette") or "3b1b_classic"),
+                )
+                written = save_explainer_storyboard(spec, out_path)
+                script_path: Path | None = None
+                if bool(kwargs.get("write_script", False)):
+                    script_path = self._check_write(
+                        str(out_path.parent / "build_video.py")
+                    )
+                    atomic_write_text(
+                        script_path,
+                        generate_explainer_script(written.name, title=spec.title),
+                    )
+                return json.dumps(
+                    {
+                        "ok": True,
+                        "spec_path": str(written),
+                        "script_path": str(script_path) if script_path else None,
+                        "title": spec.title,
+                        "palette": spec.palette,
+                        "scenes_count": len(spec.scenes),
+                        "scene_ids": [s.id for s in spec.scenes],
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+
+            if action == "validate":
+                raw_spec = str(kwargs.get("spec_path") or "").strip()
+                if not raw_spec:
+                    return json.dumps(
+                        {"ok": False, "error": "spec_path is required for validate."}
+                    )
+                spec_path = self._check_read(raw_spec)
+                spec = load_explainer_storyboard(spec_path)
+                self._validate_spec_read_boundaries(spec, base_dir=spec_path.parent)
+                audit = validate_explainer_storyboard(spec)
+                return json.dumps(
+                    {
+                        "spec_path": str(spec_path),
+                        "title": spec.title,
+                        **audit.to_dict(),
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+
+            if action in ("preview", "render"):
+                raw_spec = str(kwargs.get("spec_path") or "").strip()
+                raw_out = str(kwargs.get("out_dir") or "").strip()
+                if not raw_spec or not raw_out:
+                    return json.dumps(
+                        {
+                            "ok": False,
+                            "error": f"spec_path and out_dir are required for {action}.",
+                        }
+                    )
+                spec_path = self._check_read(raw_spec)
+                out_dir = self._check_write(raw_out)
+                spec = load_explainer_storyboard(spec_path)
+                self._validate_spec_read_boundaries(spec, base_dir=spec_path.parent)
+                prompt_raw = kwargs.get("prompt_path")
+                prompt_checked = (
+                    str(self._check_read(str(prompt_raw))) if prompt_raw else None
+                )
+                qa_only = action == "preview" or bool(kwargs.get("qa_only", False))
+                silent = action == "preview" or bool(kwargs.get("silent", False))
+                per_beat = bool(kwargs.get("per_beat", action == "preview"))
+
+                res = await asyncio.to_thread(
+                    render_explainer_storyboard,
+                    spec_path,
+                    out_dir,
+                    qa_only=qa_only,
+                    qa_per_beat=per_beat,
+                    reuse_voiceover=bool(kwargs.get("reuse_voiceover", False)),
+                    silent=silent,
+                    profile=kwargs.get("profile"),
+                    engine=kwargs.get("engine"),
+                    voice=kwargs.get("voice"),
+                    prompt_path=prompt_checked,
+                    speed=(
+                        float(kwargs["speed"])
+                        if kwargs.get("speed") is not None
+                        else None
+                    ),
+                    fps=int(kwargs["fps"]) if kwargs.get("fps") is not None else None,
+                )
+                return json.dumps(res.to_dict(), indent=2, ensure_ascii=False)
+
+            return json.dumps({"ok": False, "error": f"Unsupported action: {action!r}"})
+        except Exception as exc:
+            return json.dumps({"ok": False, "error": str(exc)})
+
+
+__all__ = ["AnnolidExplainerVideoTool"]

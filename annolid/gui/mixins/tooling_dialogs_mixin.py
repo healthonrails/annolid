@@ -1317,6 +1317,18 @@ class ToolingDialogsMixin:
         """Open the non-modal Voice & Narration Studio (TTS, Profiles, Audio Export, Batch SRT)."""
         _studio_dialogs_controller_for(self).open_voice_studio(initial_tab=initial_tab)
 
+    def open_explainer_video_studio(
+        self,
+        *,
+        initial_tab: str = "storyboard",
+        initial_preset: str = "softmax_3b1b",
+    ) -> None:
+        """Open the non-modal 3Blue1Brown / Andrew Ng Explainer Video Studio."""
+        _studio_dialogs_controller_for(self).open_explainer_video_studio(
+            initial_tab=initial_tab,
+            initial_preset=initial_preset,
+        )
+
     def open_ocr_studio(self, *, initial_tab: str = "frame") -> None:
         """Open the non-modal OCR Studio powered by ``llamaindex/OCRia-nano-1``."""
         _studio_dialogs_controller_for(self).open_ocr_studio(initial_tab=initial_tab)

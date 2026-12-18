@@ -804,6 +804,68 @@ class AnnolidRunTool(FunctionTool):
                                 vo_manifest
                             )
 
+        if subcommand == "explainer-video":
+            spec_raw = ""
+            out_raw = ""
+            write_script = any(
+                self._matches_specific_long_flag(flag, "--write-script", has_eq=has_eq)
+                for flag, has_eq in flag_pairs
+            )
+            for i, tok in enumerate(tokens):
+                if tok == "--":
+                    break
+                if not tok.startswith("-"):
+                    continue
+                flag_part, has_eq, inline_val = tok.partition("=")
+                flag_low = flag_part.lower()
+                val = (
+                    inline_val
+                    if has_eq
+                    else (tokens[i + 1] if i + 1 < len(tokens) else "")
+                )
+                if not val:
+                    continue
+                if self._matches_specific_long_flag(flag_low, "--spec", has_eq=has_eq):
+                    spec_raw = val
+                    _check_candidate(val, write_target=False)
+                elif self._matches_specific_long_flag(
+                    flag_low, "--prompt", has_eq=has_eq
+                ):
+                    _check_candidate(val, write_target=False)
+                elif self._matches_specific_long_flag(flag_low, "--out", has_eq=has_eq):
+                    out_raw = val
+                    _check_candidate(val, write_target=True)
+                elif self._matches_specific_long_flag(
+                    flag_low, "--out-dir", has_eq=has_eq
+                ):
+                    _check_candidate(val, write_target=True)
+            if write_script and out_raw:
+                out_cand = Path(out_raw).expanduser()
+                out_resolved = (
+                    out_cand if out_cand.is_absolute() else (base_dir / out_cand)
+                ).resolve()
+                _check_candidate(
+                    str(out_resolved.parent / "build_video.py"), write_target=True
+                )
+            if spec_raw:
+                from annolid.domain.explainer_video import load_explainer_storyboard
+                from .explainer_video import AnnolidExplainerVideoTool
+
+                spec_cand = Path(spec_raw).expanduser()
+                spec_resolved = (
+                    spec_cand if spec_cand.is_absolute() else (base_dir / spec_cand)
+                ).resolve()
+                _check_candidate(str(spec_resolved), write_target=False)
+                if spec_resolved.is_file():
+                    validator = AnnolidExplainerVideoTool(
+                        allowed_dir=self._allowed_dir,
+                        allowed_read_roots=self._allowed_read_roots,
+                    )
+                    spec_obj = load_explainer_storyboard(spec_resolved)
+                    validator._validate_spec_read_boundaries(
+                        spec_obj, base_dir=spec_resolved.parent
+                    )
+
     _RUN_CONFIG_WRITE_KEYS = frozenset(
         {
             "output",

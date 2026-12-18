@@ -265,6 +265,14 @@ class MenuAiToolsMixin:
                 ),
             },
             {
+                "name": "explainer_video_studio",
+                "text": w.tr("&Explainer Video Studio (3B1B / Lecture)…"),
+                "slot": w.open_explainer_video_studio,
+                "tip": w.tr(
+                    "Build 3Blue1Brown / Andrew Ng style animated concept explainer videos with 1-concept-per-step storyboards, color-coded equation anatomy, historical timelines, live ValueTracker preview scrubber, and 1080p MP4 rendering"
+                ),
+            },
+            {
                 "name": "ocr_studio",
                 "text": w.tr("&OCR Studio (OCRia-nano-1)…"),
                 "slot": w.open_ocr_studio,
@@ -927,6 +935,7 @@ class MenuAiToolsMixin:
                 actions["fastpose_studio"],
                 actions["vlm_keypoint_draft_studio"],
                 actions["voice_studio"],
+                actions["explainer_video_studio"],
                 actions["ocr_studio"],
                 actions["polygon_classifier_workbench"],
             ),

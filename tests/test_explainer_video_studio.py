@@ -1,0 +1,1156 @@
+"""Comprehensive tests for Annolid's 3Blue1Brown / Andrew Ng Explainer Video Studio.
+
+Covers:
+1. Manim-inspired motion primitives, rate functions, ValueTracker, Camera2D, NumberPlane
+2. Upgraded explainer_video_kit (incremental per-beat TTS hash cache, per-beat QA contact sheets,
+   LaTeX mathtext normalization & lean Qt fallback, expanded TTS acronyms)
+3. Declarative storyboard domain, safe AST math evaluator, pedagogical audit linter, presets & script gen
+4. Headless CLI (`annolid-run explainer-video ...`)
+5. Sandboxed Annolid Bot tool (`annolid_explainer_video`) & policy/nanobot registration
+6. Headless Desktop GUI (`ExplainerVideoStudioDialog`) live preview & interactive ValueTracker scrubber
+"""
+
+from __future__ import annotations
+
+import ast
+import asyncio
+import builtins
+import json
+import math
+from pathlib import Path
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+
+from annolid.domain.explainer_video import (
+    ExplainerStoryboardSpec,
+    HistoricalFigure,
+    StoryAside,
+    StoryboardBeatSpec,
+    StoryboardSceneSpec,
+    build_explainer_preset,
+    compile_safe_math_expr,
+    generate_explainer_script,
+    list_explainer_presets,
+    load_explainer_storyboard,
+    save_explainer_storyboard,
+    validate_explainer_storyboard,
+)
+from annolid.services import explainer_motion as motion
+from annolid.services import explainer_video_kit as kit
+from annolid.services.explainer_storyboard import (
+    render_explainer_storyboard,
+    render_storyboard_frame_qimage,
+)
+from annolid.services.voice_service import SpeechSynthesisResult
+from annolid.utils import tts_settings
+
+
+@pytest.fixture
+def isolated_tts_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    cfg_dir = tmp_path / ".annolid"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(tts_settings, "_SETTINGS_DIR", cfg_dir)
+    monkeypatch.setattr(tts_settings, "_SETTINGS_FILE", cfg_dir / "tts_settings.json")
+    return cfg_dir
+
+
+# ---------------------------------------------------------------------------
+# 1. Motion engine, ValueTracker, Camera2D & QPainter primitives
+# ---------------------------------------------------------------------------
+
+
+def test_manim_rate_functions_and_value_tracker() -> None:
+    for fn in (
+        motion.linear,
+        motion.smooth,
+        motion.smootherstep,
+        motion.rush_into,
+        motion.rush_from,
+        motion.double_smooth,
+        motion.overshoot,
+        motion.spring,
+    ):
+        assert fn(0.0) == pytest.approx(0.0, abs=1e-5)
+        assert fn(1.0) == pytest.approx(1.0, abs=1e-5)
+
+    assert motion.there_and_back(0.0) == pytest.approx(0.0, abs=1e-5)
+    assert motion.there_and_back(0.5) == pytest.approx(1.0, abs=1e-5)
+    assert motion.there_and_back(1.0) == pytest.approx(0.0, abs=1e-5)
+    assert motion.wiggle(0.0) == pytest.approx(0.0, abs=1e-5)
+    assert motion.wiggle(1.0) == pytest.approx(0.0, abs=1e-5)
+
+    # LaggedStart progresses item 0 ahead of item 2
+    p0 = motion.lagged_progress(0.45, 0, 3)
+    p2 = motion.lagged_progress(0.45, 2, 3)
+    assert p0 > p2
+
+    # ValueTracker smoothly interpolates across beats and supports interactive override
+    beats = {
+        "b1": {"local_start_s": 0.0, "local_end_s": 2.0, "duration_s": 2.0},
+        "b2": {"local_start_s": 2.0, "local_end_s": 6.0, "duration_s": 4.0},
+        "b3": {"local_start_s": 6.0, "local_end_s": 10.0, "duration_s": 4.0},
+    }
+    vt = (
+        motion.ValueTracker(1.0)
+        .animate_to("b2", 0.25, frac_start=0.0, frac_end=1.0)
+        .animate_to("b3", 5.0, frac_start=0.0, frac_end=1.0)
+    )
+    assert vt.value_at(0.5, beats) == pytest.approx(1.0)
+    mid_b2 = vt.value_at(4.0, beats)
+    assert 0.25 < mid_b2 < 1.0
+    assert vt.value_at(6.0, beats) == pytest.approx(0.25)
+    assert vt.value_at(10.0, beats) == pytest.approx(5.0)
+
+    vt.override = 3.14
+    assert vt.value_at(0.5, beats) == pytest.approx(3.14)
+
+
+def test_motion_qpainter_primitives_render_headless() -> None:
+    kit.ensure_offscreen_qt_app()
+    from qtpy import QtCore, QtGui
+
+    img = QtGui.QImage(1920, 1080, QtGui.QImage.Format_RGB888)
+    p = QtGui.QPainter(img)
+    pal = kit.THREE_BLUE_ONE_BROWN_PALETTE
+    try:
+        kit.draw_board_background(p, palette=pal)
+        cam = motion.CameraState().blend(
+            motion.CameraState(cx=960, cy=540, zoom=1.05), 0.5
+        )
+        with motion.Camera2D(p, cam):
+            terms = [
+                motion.EquationTerm("a", r"A", "Matrix", "Linear warp", pal.cyan),
+                motion.EquationTerm("v", r"\vec{v}", "Vector", "Axis", pal.green),
+                motion.EquationTerm(
+                    "lam",
+                    r"\lambda",
+                    "Scalar",
+                    "Stretch",
+                    pal.amber,
+                    operator_before="=",
+                ),
+            ]
+            rects = motion.draw_equation_anatomy(
+                p,
+                960,
+                300,
+                terms,
+                active_term_id="lam",
+                callout_rect=QtCore.QRectF(100, 420, 1720, 180),
+                palette=pal,
+            )
+            assert set(rects.keys()) == {"a", "v", "lam"}
+
+            plane = motion.NumberPlane(QtCore.QRectF(100, 620, 520, 360))
+            px, py = plane.c2p(1.5, -0.5)
+            rx, ry = plane.p2c(px, py)
+            assert rx == pytest.approx(1.5, abs=1e-4)
+            assert ry == pytest.approx(-0.5, abs=1e-4)
+            det = plane.draw_transformed_grid(
+                p, ((2.0, 1.0), (0.0, 1.5)), progress=1.0, palette=pal
+            )
+            assert det == pytest.approx(3.0)
+
+            plane2 = motion.NumberPlane(QtCore.QRectF(660, 620, 520, 360))
+            plane2.draw(p, progress=1.0, palette=pal)
+            tip = motion.draw_function_graph(
+                p,
+                plane2,
+                lambda x: 0.3 * x * x,
+                fill_under=True,
+                riemann_n=8,
+                tangent_x=1.5,
+                palette=pal,
+            )
+            assert tip is not None
+
+            motion.draw_number_line(
+                p,
+                1220,
+                1820,
+                720,
+                -2.0,
+                2.0,
+                markers=[(0.5, "x", pal.amber)],
+                palette=pal,
+            )
+            motion.draw_vector_field_2d(
+                p, plane2, lambda x, y: (x, y), cols=6, rows=5, progress=1.0
+            )
+            motion.draw_curl_loop(
+                p, 350, 780, 64, strength=-0.8, label="Curl(E) = -dB/dt", palette=pal
+            )
+            motion.draw_gaussian_surface(
+                p, 350, 780, 90, flux_label="Φ = +q / ε₀", palette=pal
+            )
+            motion.draw_em_wave_3d(
+                p, QtCore.QRectF(1220, 420, 600, 260), phase=0.8, palette=pal
+            )
+            motion.draw_parameter_slider(
+                p, QtCore.QRectF(1220, 780, 600, 110), "T", 1.5, 0.2, 5.0, palette=pal
+            )
+            motion.draw_flow_node(
+                p, QtCore.QRectF(1220, 910, 200, 80), "Tile 1", active=1.0, palette=pal
+            )
+            motion.draw_signal_flow(
+                p, [(1425, 950), (1600, 950)], pulse_t=0.4, palette=pal
+            )
+            motion.draw_focus_dimmer(p, QtCore.QRectF(100, 200, 400, 200), alpha=0.25)
+    finally:
+        p.end()
+    assert not img.isNull()
+
+
+def test_audit_scene_beats_and_run_explainer_cli_script(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    scenes = [
+        kit.ExplainerSceneSpec(
+            id="01_s",
+            chapter_title="Demo",
+            short_tab="Demo",
+            beats=[kit.BeatSpec("b1", "Short crisp beat about EM waves at 300 MHz.")],
+        )
+    ]
+    audit = kit.audit_scene_beats(scenes)
+    assert audit["scenes"] == 1 and audit["beats"] == 1 and audit["warnings"] == []
+    spoken = kit.normalize_tts_acronyms(
+        "EM waves travel at 300 m/s in 3D Wi-Fi and MRI."
+    )
+    assert "E M" in spoken and "meters per second" in spoken and "M R I" in spoken
+
+    rc = kit.run_explainer_cli_script(
+        scenes,
+        {"01_s": lambda _p, _t, _b: None},
+        tmp_path,
+        title="CLI Runner Test",
+        output_filename="cli_test.mp4",
+        argv=["--audit-only"],
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["beats"] == 1
+
+    # Pre-flight --check-tts inspects caption vs normalized spoken text without synthesizing audio
+    chem_scenes = [
+        kit.ExplainerSceneSpec(
+            id="01_chem",
+            chapter_title="Optics",
+            short_tab="Optics",
+            beats=[
+                kit.BeatSpec(
+                    "b1",
+                    "UV-Vis through a 1 cm cuvette at 620 nm leaves 12.5% light; SpO2 uses HbO2 and log10 at 2 mol/L.",
+                )
+            ],
+        )
+    ]
+    rc_tts = kit.run_explainer_cli_script(
+        chem_scenes,
+        {"01_chem": lambda _p, _t, _b: None},
+        tmp_path,
+        title="TTS Check Test",
+        output_filename="tts_check.mp4",
+        argv=["--check-tts"],
+    )
+    assert rc_tts == 0
+    tts_payload = json.loads(capsys.readouterr().out)
+    spoken_chem = tts_payload["beats"][0]["spoken"]
+    assert "U V Vis" in spoken_chem
+    assert "1 centimeter" in spoken_chem
+    assert "620 nanometers" in spoken_chem
+    assert "12 point five percent" in spoken_chem
+    assert "S P O two" in spoken_chem
+    assert "H B O two" in spoken_chem
+    assert "log base ten" in spoken_chem
+    assert "moles per liter" in spoken_chem
+
+
+def test_optics_spectroscopy_primitives_and_history_formula_render() -> None:
+    kit.ensure_offscreen_qt_app()
+    from qtpy import QtCore, QtGui
+
+    # Visible spectrum + UV/NIR hex mapping
+    assert motion.wavelength_to_hex(320.0) == "#8B5CF6"
+    assert motion.wavelength_to_hex(460.0).startswith("#")
+    assert motion.wavelength_to_hex(620.0).startswith("#")
+    assert motion.wavelength_to_hex(940.0) == "#DC2626"
+
+    # Mathtext normalization preserves word spaces inside \text{...} & normalizes extensible arrows
+    norm_tex = kit._normalize_mathtext_for_mpl(r"A \le \text{beer lambert law}")
+    assert r"\leq" in norm_tex
+    assert r"\mathrm{beer\ lambert\ law}" in norm_tex
+    arrow_tex = kit._normalize_mathtext_for_mpl(
+        r"f \xrightarrow{\mathcal{F}_{2\mathrm{D}}} F \xleftrightarrow{\times |\omega|} \delta"
+    )
+    assert r"\xrightarrow" not in arrow_tex
+    assert r"\xleftrightarrow" not in arrow_tex
+    assert r"\longrightarrow" in arrow_tex
+    assert r"\longleftrightarrow" in arrow_tex
+
+    pal = kit.THREE_BLUE_ONE_BROWN_PALETTE
+    img = QtGui.QImage(1920, 1080, QtGui.QImage.Format_RGB888)
+    p = QtGui.QPainter(img)
+    try:
+        kit.draw_board_background(p, palette=pal)
+        motion.draw_beat_stepper(p, 180.0, 180.0, 1, 4, accent=pal.cyan, palette=pal)
+        bench = motion.draw_light_beam_cuvette(
+            p,
+            QtCore.QRectF(80, 220, 1100, 320),
+            absorbance=0.72,
+            concentration_frac=0.65,
+            path_frac=0.70,
+            wavelength_nm=620.0,
+            phase=0.5,
+            palette=pal,
+        )
+        assert bench["absorbance"] == pytest.approx(0.72)
+        assert bench["transmittance"] == pytest.approx(10.0 ** (-0.72))
+
+        motion.draw_spectrum_bar(
+            p,
+            QtCore.QRectF(80, 560, 1100, 220),
+            wavelength_nm=620.0,
+            absorption_fn=lambda wl: math.exp(-0.5 * ((wl - 620.0) / 40.0) ** 2),
+            marker_label="λ = 620 nm",
+            palette=pal,
+        )
+
+        plane = motion.NumberPlane(
+            QtCore.QRectF(1220, 220, 620, 340),
+            x_range=(0.0, 5.0, 1.0),
+            y_range=(0.0, 3.0, 0.5),
+            x_label="Conc c (mM)",
+            y_label="Absorbance A",
+        )
+        plane.draw(p, progress=1.0, palette=pal)
+        motion.draw_scatter_with_fit(
+            p,
+            plane,
+            [(0.5, 0.32), (1.5, 0.94), (3.5, 1.65)],
+            ideal_fn=lambda c: 0.65 * c,
+            fit_fn=lambda c: -math.log10((10.0 ** (-0.65 * c)) + 0.016),
+            ideal_label="Ideal A = εℓc",
+            fit_label="Real Roll-Off (Stray Light)",
+            palette=pal,
+        )
+
+        motion.draw_history_timeline(
+            p,
+            QtCore.QRectF(80, 800, 1760, 250),
+            [
+                motion.HistoryMilestone(
+                    "1852",
+                    "August Beer",
+                    "Concentration Law",
+                    "Doubling concentration matches doubling path length.",
+                    color=pal.violet,
+                    formula_tex=r"A = \varepsilon c \ell",
+                    key_insight="Linear in both c and l",
+                )
+            ],
+            active_idx=0,
+            progress=1.0,
+            palette=pal,
+        )
+    finally:
+        p.end()
+    assert not img.isNull()
+
+
+def test_woven_storytelling_primitives_discovery_template_and_linter(
+    tmp_path: Path,
+) -> None:
+    kit.ensure_offscreen_qt_app()
+    from qtpy import QtCore, QtGui
+
+    # Create a tiny deterministic synthetic PNG portrait/plate on disk
+    art_path = tmp_path / "bouguer_plate.png"
+    art = QtGui.QImage(320, 240, QtGui.QImage.Format_RGB888)
+    art.fill(QtGui.QColor("#1A2742"))
+    assert art.save(str(art_path))
+
+    # Sentence-ending decimals must speak cleanly while version numbers stay intact
+    spoken = kit.normalize_tts_acronyms(
+        "Stay between 0.1 and 1.0. Version 1.2.3 stays."
+    )
+    assert "zero point one and one point zero." in spoken
+    assert "1.2.3" in spoken
+
+    # Direct rendering of portrait medallion (image + fallback crest), archival plate, cameo & quote
+    pal = kit.THREE_BLUE_ONE_BROWN_PALETTE
+    canvas = QtGui.QImage(1920, 1080, QtGui.QImage.Format_RGB888)
+    p = QtGui.QPainter(canvas)
+    try:
+        kit.draw_board_background(p, palette=pal)
+        motion.draw_portrait_medallion(
+            p,
+            200,
+            200,
+            56,
+            "Pierre Bouguer",
+            years="1698–1758",
+            location="Brittany",
+            image_path=art_path,
+            x_bias=0.65,
+            y_bias=0.30,
+            portrait_zoom=1.8,
+            palette=pal,
+        )
+        motion.draw_portrait_medallion(
+            p, 380, 200, 56, "Johann Lambert", years="1760", palette=pal
+        )
+        motion.draw_archival_plate(
+            p,
+            QtCore.QRectF(80, 320, 820, 520),
+            image_path=art_path,
+            title="1729 Glass Plates",
+            caption="Stacked panes dimmed candlelight geometrically.",
+            year="1729",
+            location="Le Croisic",
+            credit="Test plate",
+            ken_burns_t=4.5,
+            palette=pal,
+        )
+        motion.draw_archival_plate(
+            p,
+            QtCore.QRectF(940, 320, 420, 260),
+            title="Fallback Copperplate",
+            year="1760",
+            palette=pal,
+        )
+        motion.draw_story_cameo(
+            p,
+            QtCore.QRectF(940, 600, 880, 140),
+            "August Beer",
+            "Proved concentration and path length scale absorbance identically.",
+            years="1852",
+            image_path=art_path,
+            palette=pal,
+        )
+        motion.draw_quote_ribbon(
+            p,
+            QtCore.QRectF(940, 760, 880, 140),
+            "Equal layers always absorb equal fractions of remaining light.",
+            attribution="Pierre Bouguer (1729, principle)",
+            palette=pal,
+        )
+    finally:
+        p.end()
+    assert not canvas.isNull()
+
+    # Storyboard roundtrip + discovery_story template + woven story_aside cameo rendering
+    spec = ExplainerStoryboardSpec(
+        title="Story-Woven Optics Demo",
+        characters=[
+            HistoricalFigure(
+                id="bouguer",
+                name="Pierre Bouguer",
+                years="1698–1758",
+                location="Brittany, France",
+                portrait_path=str(art_path),
+                life_hook="Royal professor of hydrography at age 15.",
+            )
+        ],
+        scenes=[
+            StoryboardSceneSpec(
+                id="01_story",
+                template="discovery_story",
+                chapter_title="Bouguer's 1729 Glass Plates",
+                short_tab="1729",
+                concept_goal="Connect stacked glass plates to geometric decay.",
+                beats=[
+                    StoryboardBeatSpec(
+                        "b1",
+                        "Why did a 15-year-old French professor stack window glass in front of candles?",
+                    ),
+                    StoryboardBeatSpec(
+                        "b2",
+                        "He discovered equal panes always absorb the exact same fraction of light.",
+                    ),
+                ],
+                payload={
+                    "person": "Pierre Bouguer",
+                    "years": "1698–1758",
+                    "year": "1729",
+                    "location": "Le Croisic",
+                    "picture_path": str(art_path),
+                    "anecdote": "Stacked identical window panes in a dark coastal study.",
+                    "quote": "Equal layers absorb equal proportions of arriving light.",
+                    "formula_tex": r"I_n / I_0 = f^n",
+                },
+            ),
+            StoryboardSceneSpec(
+                id="02_math",
+                template="function_dynamics",
+                chapter_title="Watch Exponential Decay Live",
+                short_tab="Decay",
+                concept_goal="Watch 0.5**x decay smoothly.",
+                story_aside=StoryAside(
+                    figure_id="bouguer",
+                    anecdote="Each pane only sees light surviving the pane before it!",
+                ),
+                beats=[
+                    StoryboardBeatSpec("b1", "Watch light halve across each slice.")
+                ],
+                payload={"expr": "0.5**x", "x_range": [0.0, 4.0, 1.0]},
+            ),
+        ],
+    )
+    audit = validate_explainer_storyboard(spec)
+    assert audit.ok, audit.errors
+    assert audit.stats["story_scenes_count"] == 2
+    assert audit.stats["has_woven_story"] is True
+
+    saved = save_explainer_storyboard(spec, tmp_path / "woven.json")
+    reloaded = load_explainer_storyboard(saved)
+    assert len(reloaded.characters) == 1
+    assert reloaded.scenes[1].story_aside is not None
+    assert reloaded.scenes[1].story_aside.figure_id == "bouguer"
+
+    f1 = render_storyboard_frame_qimage(reloaded, 0, 1.5)
+    f2 = render_storyboard_frame_qimage(reloaded, 1, 1.0)
+    assert not f1.isNull() and not f2.isNull()
+
+    # Story audit flags dry lecture openers in both storyboard linter & bespoke script audit
+    dry_audit = kit.audit_scene_beats(
+        [
+            kit.ExplainerSceneSpec(
+                id="01_dry",
+                chapter_title="Intro",
+                short_tab="Intro",
+                beats=[
+                    kit.BeatSpec(
+                        "b1", "Hello everyone, in this video we will learn optics."
+                    )
+                ],
+            )
+        ]
+    )
+    assert any("generic lecture opener" in n for n in dry_audit["story_notes"])
+
+
+def test_radon_tomography_fbp_heatmap_and_ct_tts_rules() -> None:
+    kit.ensure_offscreen_qt_app()
+    from qtpy import QtCore, QtGui
+
+    # CT / imaging & degree TTS normalizations
+    spoken = kit.normalize_tts_acronyms(
+        "CT uses 1D X-ray projections from 1° to 180° via FBP at EMI."
+    )
+    assert "C T" in spoken
+    assert "one D" in spoken
+    assert "X ray" in spoken
+    assert "1 degree" in spoken
+    assert "180 degrees" in spoken
+    assert "F B P" in spoken
+    assert "E M I" in spoken
+
+    # Real pure-NumPy Shepp-Logan phantom, Radon sinogram, Naive BP vs 4 FBP filter kernels
+    phantom = motion.make_shepp_logan_phantom(64)
+    dots = motion.make_point_phantom(64)
+    assert phantom.shape == (64, 64) and dots.shape == (64, 64)
+    angles = np.linspace(0.0, 180.0, 36, endpoint=False).tolist()
+    sino = motion.compute_radon_sinogram(phantom, angles)
+    assert sino.shape == (64, 36) and float(np.max(sino)) > 0.1
+
+    # Filtered 1D projection carves real negative side-lobes (< 0) to cancel 1/r blur
+    filt_1d = motion.filter_sinogram_1d(sino[:, 18], filter_name="ram-lak")
+    assert filt_1d.shape == (64,) and float(np.min(filt_1d)) < -0.01
+    for fname in ("ram-lak", "shepp-logan", "cosine", "hann"):
+        curve = motion.get_fbp_filter_curve(65, filter_name=fname)
+        assert len(curve) == 65 and curve[32] == pytest.approx(0.0, abs=1e-6)
+
+    naive = motion.compute_backprojection(sino, angles, filtered=False)
+    fbp = motion.compute_backprojection(
+        sino, angles, filtered=True, filter_name="shepp-logan"
+    )
+    fbp_hann = motion.compute_backprojection(
+        sino, angles, filtered=True, filter_name="hann"
+    )
+    assert (
+        naive.shape == (64, 64) and fbp.shape == (64, 64) and fbp_hann.shape == (64, 64)
+    )
+    # Filtered backprojection must correlate much more strongly with ground-truth phantom than naive 1/r blur
+    corr_naive = float(np.corrcoef(phantom.ravel(), naive.ravel())[0, 1])
+    corr_fbp = float(np.corrcoef(phantom.ravel(), fbp.ravel())[0, 1])
+    assert corr_fbp > corr_naive + 0.15
+
+    # Render live CT gantry + sinogram, heatmap, 1D card, dual signal compare, polar Jacobian & cameo header
+    pal = kit.THREE_BLUE_ONE_BROWN_PALETTE
+    canvas = QtGui.QImage(1920, 1080, QtGui.QImage.Format_RGB888)
+    p = QtGui.QPainter(canvas)
+    try:
+        kit.draw_board_background(p, palette=pal)
+        motion.draw_scene_header_with_cameo(
+            p,
+            "TEST · TOMOGRAPHY",
+            "Radon Transform & Filtered Backprojection",
+            pal.cyan,
+            1,
+            4,
+            cameo_name="Johann Radon",
+            cameo_years="1917",
+            cameo_anecdote="Proved exact line-integral inversion in wartime Vienna.",
+            palette=pal,
+        )
+        ang = motion.draw_ct_gantry_and_sinogram(
+            p,
+            QtCore.QRectF(76, 224, 580, 420),
+            QtCore.QRectF(680, 224, 1160, 420),
+            phantom,
+            sino,
+            angles,
+            18,
+            palette=pal,
+        )
+        assert ang == pytest.approx(angles[18])
+        motion.draw_heatmap_panel(
+            p,
+            QtCore.QRectF(76, 668, 420, 280),
+            fbp,
+            badge="FBP",
+            caption="Filtered Backprojection",
+            palette=pal,
+        )
+        motion.draw_polar_jacobian_diagram(
+            p,
+            QtCore.QRectF(520, 668, 420, 280),
+            outer_r_frac=0.78,
+            palette=pal,
+        )
+        motion.draw_1d_signal_card(
+            p,
+            QtCore.QRectF(964, 668, 420, 280),
+            sino[:, 18].tolist(),
+            badge="1D PROJECTION",
+            caption="Profile along detector axis s",
+            x_ticks=("-s", "0", "+s"),
+            palette=pal,
+        )
+        motion.draw_dual_signal_compare_card(
+            p,
+            QtCore.QRectF(1408, 668, 436, 280),
+            [
+                (sino[:, 18].tolist(), "Raw p(s)", pal.cyan),
+                (filt_1d.tolist(), "Ram-Lak q(s)", pal.amber),
+            ],
+            badge="NEGATIVE SIDE-LOBES",
+            highlight_negative_idx=1,
+            x_ticks=("-s", "0", "+s"),
+            palette=pal,
+        )
+    finally:
+        p.end()
+    assert not canvas.isNull()
+
+
+def test_reuse_existing_timeline_works_even_when_tts_settings_differ_in_sandbox(
+    isolated_tts_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tts_settings.save_tts_settings({"engine": "pocket", "pocket_voice": "marius"})
+
+    def fake_synth(text: str, *, settings=None, **_kwargs):
+        sr = 24000
+        t = np.linspace(0.0, 0.30, int(sr * 0.30), dtype=np.float32)
+        return SpeechSynthesisResult(
+            samples=0.2 * np.sin(2.0 * np.pi * 220.0 * t),
+            sample_rate=sr,
+            duration_s=0.30,
+            settings_used=dict(settings or {}),
+        )
+
+    monkeypatch.setattr("annolid.services.voice_service.synthesize_text", fake_synth)
+    scenes = [
+        kit.ExplainerSceneSpec(
+            id="01_intro",
+            chapter_title="Intro",
+            short_tab="Intro",
+            beats=[kit.BeatSpec("b1", "Maxwell unified electricity and magnetism.")],
+        )
+    ]
+    out_dir = tmp_path / "sandbox_reuse"
+    res1 = kit.synthesize_beat_narration(scenes, out_dir)
+    assert res1.timeline["engine"] == "pocket"
+
+    # Simulate sandboxed render where ~/.annolid defaults fall back to kokoro and TTS must NOT run
+    tts_settings.save_tts_settings({"engine": "kokoro", "voice": "af_heart"})
+
+    def fail_synth(*_args, **_kwargs):
+        raise AssertionError(
+            "TTS should not be called when reusing unchanged timeline!"
+        )
+
+    monkeypatch.setattr("annolid.services.voice_service.synthesize_text", fail_synth)
+    res2 = kit.synthesize_beat_narration(scenes, out_dir, reuse_existing=True)
+    assert res2.total_duration_s == pytest.approx(res1.total_duration_s)
+    assert res2.timeline["engine"] == "pocket"
+
+
+# ---------------------------------------------------------------------------
+# 2. Incremental beat-hash TTS caching, expanded acronyms & Qt LaTeX fallback
+# ---------------------------------------------------------------------------
+
+
+def test_incremental_beat_hash_caching_only_resynthesizes_edited_beat(
+    isolated_tts_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tts_settings.save_tts_settings(
+        {"engine": "kokoro", "voice": "af_heart", "speed": 1.0, "lang": "en-us"}
+    )
+    calls: list[str] = []
+
+    def fake_synth(text: str, *, settings=None, **_kwargs):
+        calls.append(text)
+        sr = 24000
+        t = np.linspace(0.0, 0.35, int(sr * 0.35), dtype=np.float32)
+        wav = 0.20 * np.sin(2.0 * np.pi * 240.0 * t)
+        return SpeechSynthesisResult(
+            samples=wav,
+            sample_rate=sr,
+            duration_s=0.35,
+            settings_used=dict(settings or {}),
+        )
+
+    monkeypatch.setattr("annolid.services.voice_service.synthesize_text", fake_synth)
+
+    scenes_v1 = [
+        kit.ExplainerSceneSpec(
+            id="01_intro",
+            chapter_title="Intro",
+            short_tab="Intro",
+            beats=[
+                kit.BeatSpec("b1", "First stable beat about PCA and LoRA."),
+                kit.BeatSpec("b2", "Original second beat text."),
+            ],
+        )
+    ]
+    out_dir = tmp_path / "inc_cache"
+    res1 = kit.synthesize_beat_narration(scenes_v1, out_dir)
+    assert len(calls) == 2
+    assert "P C A" in calls[0] and "low-rah" in calls[0]
+    assert res1.timeline["scenes"][0]["beats"][0]["beat_hash"]
+
+    # Edit ONLY beat b2 -> reuse_existing=True reuses b1 from disk and synthesizes ONLY b2!
+    calls.clear()
+    scenes_v2 = [
+        kit.ExplainerSceneSpec(
+            id="01_intro",
+            chapter_title="Intro",
+            short_tab="Intro",
+            beats=[
+                kit.BeatSpec("b1", "First stable beat about PCA and LoRA."),
+                kit.BeatSpec("b2", "Updated second beat about FP16 and LogSumExp."),
+            ],
+        )
+    ]
+    res2 = kit.synthesize_beat_narration(scenes_v2, out_dir, reuse_existing=True)
+    assert len(calls) == 1
+    assert "F P sixteen" in calls[0] and "log sum exp" in calls[0]
+    assert res2.master_audio_path.is_file()
+
+
+def test_render_latex_qimage_normalizes_shorthands_and_falls_back_without_matplotlib(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    kit.ensure_offscreen_qt_app()
+    # Normalization handles \le, \Big/, \text{} cleanly in matplotlib
+    img_mpl = kit.render_latex_qimage(r"p_i \le \Big/ \text{sum}", font_size=20)
+    assert not img_mpl.isNull() and img_mpl.width() > 15
+
+    # Simulate lean install without matplotlib -> pure-Qt Unicode fallback still returns valid QImage
+    kit._LATEX_CACHE.clear()
+    real_import = builtins.__import__
+
+    def blocked_mpl(name, *args, **kwargs):
+        if name == "matplotlib" or name.startswith("matplotlib."):
+            raise ImportError("matplotlib unavailable in lean test")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", blocked_mpl)
+    img_fb = kit.render_latex_qimage(
+        r"\alpha + \beta \leq \sum_j e^{z_j}", font_size=22
+    )
+    assert not img_fb.isNull() and img_fb.width() > 20
+
+
+# ---------------------------------------------------------------------------
+# 3. Declarative storyboard domain, safe math AST & pedagogical linter
+# ---------------------------------------------------------------------------
+
+
+def test_safe_math_expr_evaluates_math_and_blocks_injection() -> None:
+    fn = compile_safe_math_expr("sigmoid(p * x) + 0.1 * sin(x)")
+    assert fn(0.0, 2.0) == pytest.approx(0.5, abs=1e-5)
+    assert fn(3.0, 2.0) > 0.9
+
+    for bad in (
+        "__import__('os').system('echo hi')",
+        "(1).__class__.__mro__",
+        "open('/etc/passwd')",
+        "lambda x: x + 1",
+        "x + unknown_var",
+    ):
+        with pytest.raises(ValueError):
+            compile_safe_math_expr(bad)
+
+
+def test_all_presets_validate_roundtrip_and_script_is_valid_python(
+    tmp_path: Path,
+) -> None:
+    for row in list_explainer_presets():
+        spec = build_explainer_preset(row["id"])
+        audit = validate_explainer_storyboard(spec)
+        assert audit.ok, f"Preset {row['id']} failed audit: {audit.errors}"
+
+        json_path = save_explainer_storyboard(spec, tmp_path / f"{row['id']}.json")
+        reloaded = load_explainer_storyboard(json_path)
+        assert reloaded.title == spec.title
+        assert len(reloaded.scenes) == len(spec.scenes)
+
+        script_src = generate_explainer_script(json_path.name, title=spec.title)
+        ast.parse(script_src)
+
+
+def test_pedagogical_linter_flags_dense_beats_and_uncovered_terms() -> None:
+    dense_text = " ".join(["word"] * 65)
+    spec = ExplainerStoryboardSpec(
+        title="Dense Test",
+        scenes=[
+            StoryboardSceneSpec(
+                id="01_eq",
+                template="equation_anatomy",
+                chapter_title="Eq",
+                short_tab="Eq",
+                beats=[StoryboardBeatSpec("b1", dense_text, focus="t1")],
+                payload={
+                    "terms": [
+                        {"id": "t1", "tex": "x", "label": "X", "intuition": "x"},
+                        {"id": "t2", "tex": "y", "label": "Y", "intuition": "y"},
+                    ]
+                },
+            ),
+            StoryboardSceneSpec(
+                id="02_s",
+                template="summary_takeaways",
+                chapter_title="Sum",
+                short_tab="Sum",
+                beats=[StoryboardBeatSpec("b1", "Short summary.")],
+                payload={},
+            ),
+            StoryboardSceneSpec(
+                id="03_s",
+                template="summary_takeaways",
+                chapter_title="Sum 2",
+                short_tab="Sum 2",
+                beats=[StoryboardBeatSpec("b1", "Short summary two.")],
+                payload={},
+            ),
+        ],
+    )
+    audit = validate_explainer_storyboard(spec)
+    assert audit.ok
+    joined = "\n".join(audit.warnings)
+    assert "words (>55)" in joined
+    assert "term 't2' is never spotlighted" in joined
+    assert "history_timeline" in joined
+
+
+def test_storyboard_preview_per_beat_contact_sheets_and_mp4(
+    isolated_tts_env: Path, tmp_path: Path
+) -> None:
+    spec = build_explainer_preset("softmax_3b1b")
+    spec.scenes = spec.scenes[:2]
+    out_dir = tmp_path / "sb_preview"
+    res = render_explainer_storyboard(
+        spec,
+        out_dir,
+        qa_only=True,
+        qa_per_beat=True,
+        silent=True,
+    )
+    assert len(res.qa_stills) == 2
+    assert len(res.beat_qa_stills) == sum(len(s.beats) for s in spec.scenes)
+    assert len(res.contact_sheets) == 2
+    assert all(p.is_file() for p in res.contact_sheets)
+    assert res.thumbnail_path is not None and res.thumbnail_path.is_file()
+
+
+# ---------------------------------------------------------------------------
+# 4. Headless CLI (`annolid-run explainer-video`) & Agent Tool Sandboxing
+# ---------------------------------------------------------------------------
+
+
+def test_explainer_video_cli_end_to_end(
+    isolated_tts_env: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from annolid.engine.cli import main as annolid_run_main
+
+    assert annolid_run_main(["explainer-video", "templates", "--json"]) == 0
+    tmpl_data = json.loads(capsys.readouterr().out)
+    assert "equation_anatomy" in {t["name"] for t in tmpl_data["templates"]}
+    assert "3b1b_classic" in tmpl_data["palettes"]
+
+    spec_path = tmp_path / "proj" / "storyboard.json"
+    assert (
+        annolid_run_main(
+            [
+                "explainer-video",
+                "scaffold",
+                "--preset",
+                "linear_transform",
+                "--write-script",
+                "--out",
+                str(spec_path),
+                "--json",
+            ]
+        )
+        == 0
+    )
+    scaf = json.loads(capsys.readouterr().out)
+    assert scaf["ok"] is True
+    assert Path(scaf["script_path"]).is_file()
+
+    assert (
+        annolid_run_main(
+            ["explainer-video", "validate", "--spec", str(spec_path), "--json"]
+        )
+        == 0
+    )
+    val = json.loads(capsys.readouterr().out)
+    assert val["ok"] is True
+
+    assert (
+        annolid_run_main(
+            [
+                "explainer-video",
+                "preview",
+                "--spec",
+                str(spec_path),
+                "--out-dir",
+                str(tmp_path / "proj"),
+                "--per-beat",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    prev = json.loads(capsys.readouterr().out)
+    assert len(prev["contact_sheets"]) == 5
+
+
+def test_annolid_explainer_video_tool_and_sandboxing(tmp_path: Path) -> None:
+    from annolid.core.agent.tools import AnnolidExplainerVideoTool
+    from annolid.core.agent.tools.policy import TOOL_GROUPS, TOOL_PROFILE_BASE
+
+    assert "annolid_explainer_video" in TOOL_GROUPS["group:video"]
+    assert "annolid_explainer_video" in (TOOL_PROFILE_BASE["coding"] or set())
+
+    workspace = tmp_path / "ws"
+    outside = tmp_path / "outside"
+    workspace.mkdir()
+    outside.mkdir()
+
+    tool = AnnolidExplainerVideoTool(allowed_dir=workspace)
+    listed = json.loads(asyncio.run(tool.execute(action="list_templates")))
+    assert listed["ok"] is True
+
+    spec_path = workspace / "demo" / "storyboard.json"
+    scaf = json.loads(
+        asyncio.run(
+            tool.execute(
+                action="scaffold",
+                preset="gradient_descent",
+                out_path=str(spec_path),
+                write_script=True,
+            )
+        )
+    )
+    assert scaf["ok"] is True
+    assert spec_path.is_file()
+
+    # Outside workspace write must be rejected
+    blocked = json.loads(
+        asyncio.run(
+            tool.execute(
+                action="scaffold",
+                out_path=str(outside / "escape.json"),
+            )
+        )
+    )
+    assert blocked["ok"] is False
+
+    prev = json.loads(
+        asyncio.run(
+            tool.execute(
+                action="preview",
+                spec_path=str(spec_path),
+                out_dir=str(workspace / "demo"),
+                per_beat=True,
+            )
+        )
+    )
+    assert prev["ok"] is True
+    assert len(prev["qa_stills"]) == 5
+
+    # Indirect outside image path inside storyboard must be blocked by BOTH tool & annolid_run
+    secret_img = outside / "secret.png"
+    secret_img.write_bytes(b"\x89PNG\r\n\x1a\n")
+    evil_spec = build_explainer_preset("concept_starter")
+    evil_spec.scenes[0].story_aside = StoryAside(
+        name="Blocked",
+        anecdote="Should not escape sandbox.",
+        portrait_path=str(secret_img),
+    )
+    evil_path = workspace / "evil_storyboard.json"
+    save_explainer_storyboard(evil_spec, evil_path)
+
+    blocked_val = json.loads(
+        asyncio.run(tool.execute(action="validate", spec_path=str(evil_path)))
+    )
+    assert blocked_val["ok"] is False
+    assert "blocked path" in blocked_val["error"].lower()
+
+    blocked_prev = json.loads(
+        asyncio.run(
+            tool.execute(
+                action="preview",
+                spec_path=str(evil_path),
+                out_dir=str(workspace / "evil_out"),
+            )
+        )
+    )
+    assert blocked_prev["ok"] is False
+    assert "blocked path" in blocked_prev["error"].lower()
+
+    from annolid.core.agent.tools.annolid_run import AnnolidRunTool
+
+    run_tool = AnnolidRunTool(allowed_dir=workspace)
+    with pytest.raises(PermissionError, match="blocked path"):
+        run_tool._validate_argv_paths(
+            [
+                "explainer-video",
+                "preview",
+                "--spec",
+                str(evil_path),
+                "--out-dir",
+                str(workspace / "evil_out"),
+            ],
+            working_dir=workspace,
+            allow_mutation=True,
+        )
+
+
+def test_explainer_safety_complex_pow_traversal_ids_and_script_escaping() -> None:
+    # Complex fractional power of negative x returns NaN cleanly (never raises TypeError)
+    sqrt_fn = compile_safe_math_expr("x ** 0.5")
+    assert math.isnan(sqrt_fn(-2.0, 1.0))
+    assert sqrt_fn(4.0, 1.0) == pytest.approx(2.0)
+
+    # Path traversal scene/beat IDs are rejected by schema validation and sanitized in kit
+    bad_spec = build_explainer_preset("concept_starter")
+    bad_spec.scenes[0].id = "../../escape"
+    bad_spec.scenes[0].beats[0].id = "../bad_beat"
+    audit = validate_explainer_storyboard(bad_spec)
+    assert not audit.ok
+    assert any("path-safe" in e for e in audit.errors)
+    assert kit._safe_filename_component("../../escape", "fallback") == "escape"
+    assert kit._safe_filename_component("..", "fallback") == "fallback"
+
+    # Triple quotes & backslashes in title never break generated build_video.py syntax
+    script = generate_explainer_script(
+        "storyboard.json",
+        title='Why """Quotes""" & C:\\Path Stay Safe',
+    )
+    ast.parse(script)
+
+
+# ---------------------------------------------------------------------------
+# 5. Desktop GUI Studio Headless Smoke & Lean Import Check
+# ---------------------------------------------------------------------------
+
+
+def test_explainer_video_studio_dialog_headless_live_preview(
+    isolated_tts_env: Path, tmp_path: Path
+) -> None:
+    kit.ensure_offscreen_qt_app()
+    from annolid.gui.widgets.explainer_video_studio_dialog import (
+        ExplainerVideoStudioDialog,
+    )
+
+    dlg = ExplainerVideoStudioDialog(initial_preset="softmax_3b1b")
+    try:
+        studio = dlg.studio
+        assert studio.scene_list.count() == 6
+
+        # Switch to Live Animated Preview tab and scrub + test interactive ValueTracker override
+        studio.select_tab("preview")
+        studio.preview_scene_combo.setCurrentIndex(3)  # live temperature scene
+        img1 = studio.render_live_preview_frame()
+        assert img1 is not None and not img1.isNull()
+
+        studio.param_override_check.setChecked(True)
+        studio.param_slider.setValue(850)
+        img2 = studio.render_live_preview_frame()
+        assert img2 is not None and not img2.isNull()
+
+        # Edit woven Story Cameo fields in Tab 1 and verify persistence + live preview
+        studio.select_tab("builder")
+        studio.story_name_edit.setText("Ludwig Boltzmann (1868)")
+        studio.story_anecdote_edit.setText(
+            "Boltzmann linked gas energy states directly to Temperature T."
+        )
+        studio._apply_scene_edits()
+        assert studio.current_spec().scenes[0].story_aside is not None
+        assert (
+            studio.current_spec().scenes[0].story_aside.name
+            == "Ludwig Boltzmann (1868)"
+        )
+
+        # Repeated scene duplication produces unique IDs
+        studio.scene_list.setCurrentRow(0)
+        studio._on_duplicate_scene()
+        studio.scene_list.setCurrentRow(0)
+        studio._on_duplicate_scene()
+        scene_ids = [s.id for s in studio.current_spec().scenes]
+        assert len(scene_ids) == len(set(scene_ids))
+
+        # Closing dialog must stop active Live Preview playback timer
+        studio.select_tab("preview")
+        studio._toggle_play_preview()
+        assert studio._play_timer.isActive()
+
+        # Export storyboard + clean build_video.py driver
+        studio.out_dir_edit.setText(str(tmp_path / "gui_export"))
+        studio._on_export_script()
+        assert (tmp_path / "gui_export" / "storyboard.json").is_file()
+        assert (tmp_path / "gui_export" / "build_video.py").is_file()
+    finally:
+        dlg.close()
+    assert not dlg.studio._play_timer.isActive()
+
+
+def test_explainer_modules_import_lean() -> None:
+    code = (
+        "import sys; "
+        "import annolid.domain.explainer_video; "
+        "import annolid.services.explainer_motion; "
+        "import annolid.services.explainer_storyboard; "
+        "import annolid.services.explainer_video_cli; "
+        "bad = [m for m in ('qtpy', 'PySide6', 'cv2', 'torch', 'matplotlib', 'pandas', 'kokoro_onnx') if m in sys.modules]; "
+        "assert not bad, f'Eagerly imported optional modules: {bad}'"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr

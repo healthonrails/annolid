@@ -947,6 +947,13 @@ def dispatch_runtime_operator_command(
 
         return int(tutorial_video_cli_main(rest))
 
+    if head == "explainer-video":
+        from annolid.services.explainer_video_cli import (
+            main as explainer_video_cli_main,
+        )
+
+        return int(explainer_video_cli_main(rest))
+
     return None
 
 
