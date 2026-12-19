@@ -285,6 +285,8 @@ def _collect_output_head_nodes(onnx_path: Path) -> list[str]:
             "Constant",
             "Range",
             "Identity",
+            "Resize",
+            "ReduceMax",
         }
     )
     visited_tensors: set[str] = set()

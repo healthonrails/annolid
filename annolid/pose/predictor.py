@@ -1167,9 +1167,26 @@ class FastPosePredictor:
         else:
             if "CUDAExecutionProvider" in avail and dev_norm != "mps":
                 providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
-        self._ort_session = ort.InferenceSession(
-            str(self.weights_path), sess_options=sess_opts, providers=providers
-        )
+        try:
+            self._ort_session = ort.InferenceSession(
+                str(self.weights_path), sess_options=sess_opts, providers=providers
+            )
+        except Exception as exc:
+            if providers == ["CPUExecutionProvider"]:
+                raise
+            import warnings
+
+            warnings.warn(
+                f"ONNX Runtime provider(s) {providers} failed on {self.weights_path.name} "
+                f"({exc}); falling back to CPUExecutionProvider.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            self._ort_session = ort.InferenceSession(
+                str(self.weights_path),
+                sess_options=sess_opts,
+                providers=["CPUExecutionProvider"],
+            )
         self.active_providers = tuple(self._ort_session.get_providers())
 
     def _init_torch(self, *, device: str) -> None:

@@ -1066,9 +1066,26 @@ def _create_topdown_ort_session(
         providers.append("CPUExecutionProvider")
     else:
         providers = ["CPUExecutionProvider"]
-    sess = ort.InferenceSession(
-        str(onnx_path), sess_options=sess_opts, providers=providers
-    )
+    try:
+        sess = ort.InferenceSession(
+            str(onnx_path), sess_options=sess_opts, providers=providers
+        )
+    except Exception as exc:
+        if providers == ["CPUExecutionProvider"]:
+            raise
+        import warnings
+
+        warnings.warn(
+            f"ONNX Runtime provider(s) {providers} failed on {Path(onnx_path).name} "
+            f"({exc}); falling back to CPUExecutionProvider.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        sess = ort.InferenceSession(
+            str(onnx_path),
+            sess_options=sess_opts,
+            providers=["CPUExecutionProvider"],
+        )
     active = sess.get_providers()[0] if sess.get_providers() else "CPUExecutionProvider"
     return sess, str(active)
 

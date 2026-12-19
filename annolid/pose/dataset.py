@@ -67,7 +67,9 @@ _NORM_LUT = np.stack(
     ],
     axis=0,
 )  # (3, 256) float32 lookup table for fused uint8 -> normalized float32 CHW
+_NORM_LUT.flags.writeable = False
 _PAD_NORM = _NORM_LUT[:, 114].reshape(3, 1, 1)
+_PAD_NORM.flags.writeable = False
 
 
 @dataclass
@@ -267,7 +269,6 @@ def letterbox_and_normalize_batch_rgb(
     th, tw = int(target_hw[0]), int(target_hw[1])
     n = len(images_rgb)
     out = np.empty((n, 3, th, tw), dtype=np.float32)
-    out[:] = _PAD_NORM
     metas: List[Tuple[float, float, float]] = []
     norm_mode = str(preprocess_mode or "standard").strip().lower()
 
@@ -280,12 +281,22 @@ def letterbox_and_normalize_batch_rgb(
         scale = min(float(tw) / max(1.0, float(ow)), float(th) / max(1.0, float(oh)))
         nw = max(1, int(round(ow * scale)))
         nh = max(1, int(round(oh * scale)))
-        x0 = int(round(0.5 * float(tw - nw)))
-        y0 = int(round(0.5 * float(th - nh)))
+        x0 = max(0, int(round(0.5 * float(tw - nw))))
+        y0 = max(0, int(round(0.5 * float(th - nh))))
         x1 = min(tw, x0 + nw)
         y1 = min(th, y0 + nh)
         eff_h = y1 - y0
         eff_w = x1 - x0
+
+        if norm_mode == "standard":
+            if y0 > 0:
+                out[idx, :, :y0, :] = _PAD_NORM
+            if y1 < th:
+                out[idx, :, y1:, :] = _PAD_NORM
+            if x0 > 0:
+                out[idx, :, y0:y1, :x0] = _PAD_NORM
+            if x1 < tw:
+                out[idx, :, y0:y1, x1:] = _PAD_NORM
 
         if nw != ow or nh != oh:
             if fast_mipmap and scale < 1.0:

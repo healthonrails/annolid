@@ -43,7 +43,7 @@ from annolid.pose.dataset import (
 )
 from annolid.pose.export import export_fastpose_onnx, quantize_fastpose_onnx_int8
 from annolid.pose.losses import FastPoseLoss
-from annolid.pose.model import FastPoseConfig, FastPoseNet
+from annolid.pose.model import FastPoseConfig, FastPoseNet, TrueRepConv3x3
 from annolid.pose.trainer import (
     _atomic_torch_save,
     _quick_val_rmse,
@@ -433,9 +433,30 @@ class _FastPoseQATHooks:
             nn.Hardsigmoid,
         )
 
+        # Collect internal TrueRepConv3x3 branch modules so QAT never attaches separate
+        # pre-sum activation observers to parallel conv3/bn3/conv1/bn1/bn_id branches
+        # (which collapse algebraically into a single 3x3 conv at deployment).
+        rep_branch_mods: set[int] = set()
+        for mod in model.modules():
+            if isinstance(mod, TrueRepConv3x3):
+                for child_attr in ("conv3", "bn3", "conv1", "bn1", "bn_id", "act"):
+                    child = getattr(mod, child_attr, None)
+                    if child is not None:
+                        rep_branch_mods.add(id(child))
+
         for name, mod in model.named_modules():
             is_head = _is_output_head_module(name)
             if is_head and not self.quantize_output_heads:
+                continue
+
+            if isinstance(mod, TrueRepConv3x3):
+                obs = _ActObserverState(momentum=observer_momentum)
+                self.observers[name] = obs
+                self.handles.append(
+                    mod.register_forward_hook(
+                        self._make_act_hook(obs, apply_range_penalty=(not is_head))
+                    )
+                )
                 continue
 
             if isinstance(mod, nn.Conv2d):
@@ -447,7 +468,7 @@ class _FastPoseQATHooks:
                     mod.register_forward_hook(self._make_weight_post_hook(mod))
                 )
                 # Standalone Conv2d (not immediately followed by BN): fake-quant its output too.
-                if id(mod) not in bn_paired_convs:
+                if id(mod) not in bn_paired_convs and id(mod) not in rep_branch_mods:
                     obs = _ActObserverState(momentum=observer_momentum)
                     self.observers[f"{name}.out"] = obs
                     self.handles.append(
@@ -455,7 +476,7 @@ class _FastPoseQATHooks:
                             self._make_act_hook(obs, apply_range_penalty=(not is_head))
                         )
                     )
-            elif isinstance(mod, act_types):
+            elif isinstance(mod, act_types) and id(mod) not in rep_branch_mods:
                 obs = _ActObserverState(momentum=observer_momentum)
                 self.observers[name] = obs
                 self.handles.append(
