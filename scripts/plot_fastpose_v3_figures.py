@@ -97,6 +97,24 @@ def _fmt_pct_diff(a: float, b: float, digits: int = 1) -> str:
     return str(diff.quantize(q, rounding=ROUND_HALF_UP))
 
 
+def _fmt_sci_short(p: float, digits: int = 1) -> str:
+    val = Decimal(str(float(p)))
+    if val == 0:
+        return "0"
+    exp = val.adjusted()
+    mant = val.scaleb(-exp).quantize(
+        Decimal("1") if digits == 0 else Decimal("1." + "0" * digits),
+        rounding=ROUND_HALF_UP,
+    )
+    if mant >= Decimal("10"):
+        mant = (mant / Decimal("10")).quantize(
+            Decimal("1") if digits == 0 else Decimal("1." + "0" * digits),
+            rounding=ROUND_HALF_UP,
+        )
+        exp += 1
+    return f"{mant}e{exp}"
+
+
 def _save(fig: plt.Figure, stem: str) -> None:
     FIG_DIR.mkdir(parents=True, exist_ok=True)
     fig.savefig(FIG_DIR / f"{stem}.pdf", dpi=300)
@@ -152,11 +170,35 @@ def _add_box(
 def plot_fig1_architecture(suite: Dict[str, Any]) -> None:
     """Figure 1: Unified FastPose v3/v4 architecture with exact JSON parameter counts."""
     s1 = suite["stage1_mars"]["n200_seed42_detail"]
+    s1_r1 = suite["stage1_mars"]["r1_revisions"]
+    s2_sp = suite["stage2_panoptic"]["split_counts"]
+    s3_wm = suite["stage3_fewshot"]["r1_revisions"]["whitemice_temporal_block_60"]
+    s5 = suite["stage5_downstream"]
     s6 = suite.get("stage6_v4_edge", {})
     p_shuf = _fmt(s1["v3_shufflenet_full"]["num_parameters"] / 1e6, 2)
     p_mv3 = _fmt(s1["v3_mv3small_full"]["num_parameters"] / 1e6, 2)
     p_r18 = _fmt(s1["v3_r18_scale_oks"]["num_parameters"] / 1e6, 2)
     p_h18 = _fmt(s1["v3_h18s_scale_oks"]["num_parameters"] / 1e6, 2)
+    s32_pp = _fmt_pct_diff(
+        s1["v3_h18s_scale_oks"]["bbox_oks_map_010"],
+        s1_r1["n200_v3_h18s_nos32_s42"]["bbox_oks_map_010"],
+        1,
+    )
+    n_tr_pan = f"{int(s2_sp['panoptic_train']):,}"
+    n_iid_pan = f"{int(s2_sp['panoptic_iid_test']):,}"
+    wm_rec_pct = _fmt_pct(s3_wm["n10_replay"]["recall"]["mean"], 1)
+    c7 = s5["cohort_c_sturman_oft_disjoint7"]
+    casc_mb = _fmt(
+        c7["model_sizes_mb"].get(
+            "v4_cascade_h18s_int8", c7["model_sizes_mb"]["v3_cascade_h18s_int8"]
+        ),
+        2,
+    )
+    calms_k = _fmt(
+        s5["cohort_a_calms21_5videos"]["five_videos_summary"]["total_frames"] / 1000.0,
+        0,
+    )
+    oft_k = _fmt(c7["total_video_frames"] / 1000.0, 0)
     pre_sp = (
         _fmt(
             s6["microbenchmarks"]["preprocess_570x1024_to_192x320"]["v4_vs_v3_speedup"],
@@ -173,11 +215,11 @@ def plot_fig1_architecture(suite: Dict[str, Any]) -> None:
         max_rep_drift = max(
             float(v["max_fusion_abs_diff"])
             for k, v in s6["trained_v4_seed42_detail"].items()
-            if "_v4_" in k and "max_fusion_abs_diff" in v
+            if ("_rep_" in k or "_compact" in k) and "max_fusion_abs_diff" in v
         )
         drift_str = f"{_fmt(max_rep_drift * 1e5, 1)}e-5"
     else:
-        v4_fps_lo, v4_fps_hi, drift_str = "85", "306", "2.1e-5"
+        v4_fps_lo, v4_fps_hi, drift_str = "85", "306", "1.4e-5"
 
     fig, ax = plt.subplots(figsize=(7.2, 2.75))
     ax.set_xlim(0, 1)
@@ -221,7 +263,7 @@ def plot_fig1_architecture(suite: Dict[str, Any]) -> None:
         f"ShuffleV2 ({p_shuf}M), MV3 ({p_mv3}M)\n"
         f"R18 ({p_r18}M), HRNet-W18s ({p_h18}M)\n"
         f"TrueRepConv3x3 (3→1, ≤{drift_str})\n"
-        "2D+1D Conv-BN & s32 (+3.4 pp)\n"
+        f"2D+1D Conv-BN & s32 (+{s32_pp} pp)\n"
         "Compact ReLU edge heads",
         edge=C_BLUE,
         face="#EFF6FF",
@@ -253,7 +295,7 @@ def plot_fig1_architecture(suite: Dict[str, Any]) -> None:
         "Logit-DARK + Lever-Arm snap\n"
         "Pose-Quality Rescore (α=.25)\n"
         "CLE+QAT + 4 P-core ORT\n"
-        "Voronoi Re-ID (mask-free)\n"
+        "Voronoi Re-ID (BT.601+RGB)\n"
         "Cutie RLE Pose ID audit",
         edge=C_PURPLE,
         face="#FDF2F8",
@@ -275,7 +317,7 @@ def plot_fig1_architecture(suite: Dict[str, Any]) -> None:
         0.308,
         0.380,
         "Panoptic 10-Lab Pretraining (27 KP)",
-        "• Exact MD5 dedup (3,487 tr / 182 IID)\n"
+        f"• Exact MD5 dedup ({n_tr_pan} tr / {n_iid_pan} IID)\n"
         "• 3-state gradient mask (zero drop23)\n"
         "• HRNet-W32-PolInv pseudo-distill\n"
         "• Zero-shot transfer to 4 unseen labs",
@@ -291,7 +333,7 @@ def plot_fig1_architecture(suite: Dict[str, Any]) -> None:
         "Zero-Val-Leak Few-Shot & LVO",
         "• 5–53 frames, 0 target val frames\n"
         "• Teacher memory replay keeps 27 KP\n"
-        "• Guard-banded WhiteMice (98.6% rec.)\n"
+        f"• Guard-banded WhiteMice ({wm_rec_pct}% rec.)\n"
         "• Strict 8-vid maDLC Tri-Mouse LVO",
         edge=C_BLUE,
         face="#F8FAFC",
@@ -304,9 +346,9 @@ def plot_fig1_architecture(suite: Dict[str, Any]) -> None:
         0.380,
         "Regime Selection & Ethology",
         f"• v4 1-stage CPU: {v4_fps_lo}–{v4_fps_hi} FPS INT8\n"
-        "• Wide-field tiny mice: 7.37MB cascade\n"
-        "• CalMS21 5-vid (52k f, 30 Hz LOVO)\n"
-        "• Disjoint 7-vid Sturman OFT (107k f)",
+        f"• Wide-field tiny mice: {casc_mb}MB cascade\n"
+        f"• CalMS21 5-vid ({calms_k}k f, 30 Hz LOVO)\n"
+        f"• Disjoint 7-vid Sturman OFT ({oft_k}k f)",
         edge=C_PURPLE,
         face="#F8FAFC",
     )
@@ -426,7 +468,7 @@ def plot_fig2_mars(suite: Dict[str, Any]) -> None:
         w,
         yerr=pck4_sd,
         capsize=2,
-        color=["#FDBA74", C_SKY, C_SKY, C_SKY],
+        color=[C_ORANGE, C_SKY, C_SKY, C_SKY],
         error_kw={"lw": 0.7},
     )
     r2_b = ax.bar(
@@ -450,16 +492,16 @@ def plot_fig2_mars(suite: Dict[str, Any]) -> None:
     tta_v = r1["flip_tta_udp_fixed_s42"]["n400_v3_h18s_s42"]["bbox_oks_map_010"] * 100.0
     for idx_r, (rect, v, sd) in enumerate(zip(r2_b, oks4, oks4_sd)):
         if idx_r == 3:
-            # Place OKS bar value cleanly inside top of bar, star well above
+            # Place OKS bar value cleanly on pure-white right margin of bar (zero white-on-white spill!)
             ax.text(
-                rect.get_x() + rect.get_width() / 2,
-                v - 7.5,
+                rect.get_x() + rect.get_width() + 0.05,
+                v - 9.0,
                 _fmt(v, 1),
-                ha="center",
-                va="top",
+                ha="left",
+                va="center",
                 fontsize=6.4,
                 fontweight="bold",
-                color="white",
+                color="#1E3A8A",
             )
         else:
             ax.text(
@@ -473,8 +515,8 @@ def plot_fig2_mars(suite: Dict[str, Any]) -> None:
             )
     ax.scatter([3 + w / 2], [tta_v], marker="*", s=46, color=C_TEAL, zorder=6)
     ax.text(
-        3 + w / 2,
-        tta_v + 4.4,
+        3 + w / 2 + 0.04,
+        tta_v + 4.2,
         _fmt(tta_v, 1),
         ha="center",
         va="bottom",
@@ -484,8 +526,10 @@ def plot_fig2_mars(suite: Dict[str, Any]) -> None:
     )
 
     handles_b = [
-        patches.Patch(facecolor=C_SKY, label="PCK"),
-        patches.Patch(facecolor=C_BLUE, label="OKS10"),
+        patches.Patch(facecolor=C_SKY, label="FP PCK"),
+        patches.Patch(facecolor=C_BLUE, label="FP OKS10"),
+        patches.Patch(facecolor=C_ORANGE, label="YOLO PCK"),
+        patches.Patch(facecolor=C_VERM, label="YOLO OKS"),
         mlines.Line2D(
             [],
             [],
@@ -501,6 +545,7 @@ def plot_fig2_mars(suite: Dict[str, Any]) -> None:
         [lbl for _, lbl in models_b], rotation=14, ha="right", fontsize=6.4
     )
     ax.set_ylabel("Accuracy (%)")
+    ax.set_xlim(-0.56, 3.82)
     ax.set_ylim(0, 106)
     ax.set_yticks([0, 25, 50, 75, 100])
     ax.grid(axis="y")
@@ -510,17 +555,24 @@ def plot_fig2_mars(suite: Dict[str, Any]) -> None:
         loc="lower center",
         bbox_to_anchor=(0.5, 1.01),
         ncol=2,
-        columnspacing=0.65,
-        handlelength=0.95,
+        columnspacing=0.55,
+        handlelength=0.90,
         fontsize=6.4,
     )
-    ax.set_title("(B) MARS N=400 (3 seeds)", pad=26)
+    ax.set_title("(B) MARS N=400 (3 seeds)", pad=34)
 
     # Panel C: MobileNetV3-Small A8W8 PTQ Collapse -> Fixed v3 CLE+QAT Rescue
     ax = axes[2]
     mv = s42_200["v3_mv3small_full"]
     mv_q = r1["mv3_cle_qat_a8w8_v3fix"]
-    cats_c = ["FP32\n1.34MB", "PTQ\nINT8", "CLE+QAT\n0.57MB"]
+    mv_fp32_mb = _fmt(
+        suite["stage4_decode_hw"]["r1_revisions"]["hardware_end_to_end"][
+            "steady_state_5repeat"
+        ]["v3_mv3_fp32_192x320"]["b1"]["size_mb"],
+        2,
+    )
+    mv_qat_mb = _fmt(mv_q["size_mb"], 2)
+    cats_c = [f"FP32\n{mv_fp32_mb}MB", "PTQ\nINT8", f"CLE+QAT\n{mv_qat_mb}MB"]
     pck_c = [
         mv["pck_020L_uncond"] * 100.0,
         mv["int8_pc"]["pck_020L_uncond"] * 100.0,
@@ -662,8 +714,20 @@ def plot_fig3_panoptic(suite: Dict[str, Any]) -> None:
                 fontsize=6.4,
                 fontweight="bold" if bold else "normal",
             )
+    wm_diff = _fmt(
+        s2["paired_holm_family"]["td_w32_polinv_vs_std_whitemice"]["delta"] * 100.0,
+        1,
+    )
+    wm_ph = _fmt_sci_short(
+        s2["paired_holm_family"]["td_w32_polinv_vs_std_whitemice"]["p_holm"], 1
+    )
+    mw_diff = _fmt_pct_diff(
+        td["hrnet_w32_polinv"]["ood_mars"]["by_coat"]["white_pck020_uncond"],
+        td["hrnet_w32_std"]["ood_mars"]["by_coat"]["white_pck020_uncond"],
+        1,
+    )
     ax.annotate(
-        "+41.5 pp\n(Holm p = 9.9e-34)",
+        f"+{wm_diff} pp\n(Holm p = {wm_ph})",
         xy=(0, td_pol[0] + 7.2),
         xytext=(0.18, 91),
         ha="center",
@@ -673,7 +737,7 @@ def plot_fig3_panoptic(suite: Dict[str, Any]) -> None:
         arrowprops=dict(arrowstyle="->", color="#1E3A8A", lw=0.8),
     )
     ax.annotate(
-        "+27.1 pp",
+        f"+{mw_diff} pp",
         xy=(2, td_pol[2] + 6.5),
         xytext=(2.0, 84),
         ha="center",
@@ -768,13 +832,15 @@ def plot_fig3_panoptic(suite: Dict[str, Any]) -> None:
         for j, rect in enumerate(bars):
             v = rect.get_height()
             if (
-                (idx == 3 and j in (0, 1, 4))
+                idx == 3
                 or (idx == 2 and j == 3)
                 or (idx == 1 and j == 2)
                 or (idx == 0 and j == 3)
             ):
                 ax.text(
-                    rect.get_x() + rect.get_width() / 2,
+                    rect.get_x()
+                    + rect.get_width() / 2
+                    + (0.04 if (idx == 3 and j in (2, 3)) else 0.0),
                     v + 1.8,
                     _fmt(v, 0) if v > 0 else "0",
                     ha="center",
@@ -1010,19 +1076,29 @@ def plot_fig4_fewshot_lvo(suite: Dict[str, Any]) -> None:
     )
     ax.set_title("(B) TriM LVO (N=53)", pad=32)
 
-    # Panel C: Continual Forgetting Audit on Openfield N=10 (drop23 in x-ticks, zero bar overlap!)
+    # Panel C: Continual Forgetting Audit on Openfield N=10 (drop23 in x-ticks, 3-seed error bars!)
     ax = axes[2]
     modes_c = [("imagenet", "ImgNet"), ("naive_ft", "Naive"), ("replay", "Replay")]
     xc = np.arange(len(modes_c))
     tgt = [of[k]["pck_020L_uncond"]["mean"] * 100.0 for k, _ in modes_c]
+    tgt_sd = [of[k]["pck_020L_uncond"]["sd"] * 100.0 for k, _ in modes_c]
     src = [of[k]["iid_10lab_map010_mean"] * 100.0 for k, _ in modes_c]
     d23 = [of[k]["drop23_mean"] for k, _ in modes_c]
-    b_t = ax.bar(xc - 0.19, tgt, 0.35, color=C_BLUE, label="Target PCK")
+    b_t = ax.bar(
+        xc - 0.19,
+        tgt,
+        0.35,
+        yerr=tgt_sd,
+        capsize=2,
+        color=C_BLUE,
+        label="Target PCK",
+        error_kw={"lw": 0.7},
+    )
     b_s = ax.bar(xc + 0.19, src, 0.35, color=C_ORANGE, label="10-Lab OKS")
-    for rect, v in zip(b_t, tgt):
+    for rect, v, sd in zip(b_t, tgt, tgt_sd):
         ax.text(
             rect.get_x() + rect.get_width() / 2,
-            v + 1.8,
+            min(106.0, v + sd + 1.8),
             _fmt(v, 1),
             ha="center",
             va="bottom",
@@ -1346,24 +1422,22 @@ def plot_fig6_multivideo_ethology(suite: Dict[str, Any]) -> None:
             linewidth=0.6,
             zorder=5,
         )
-    for idx_s, (rect, v) in enumerate(zip(b_h, hgb)):
-        top_pt = max(
-            v,
-            max(etho5[srcs[idx_s][0]]["HGB"]["per_group_f1"].values()) * 100.0,
-        )
+    for rect, v in zip(b_h, hgb):
         ax.text(
             rect.get_x() + rect.get_width() / 2,
-            top_pt + 2.4,
+            v + 1.6,
             _fmt(v, 1),
             ha="center",
             va="bottom",
             fontsize=6.4,
             fontweight="bold",
+            bbox=dict(boxstyle="round,pad=0.06", fc="white", ec="none", alpha=0.88),
+            zorder=6,
         )
     ax.set_xticks(xb)
     ax.set_xticklabels([lbl for _, lbl in srcs], fontsize=6.4)
     ax.set_ylabel("5-Vid LOVO Macro-F1 (%)")
-    ax.set_ylim(0, 86)
+    ax.set_ylim(0, 90)
     ax.set_yticks([0, 20, 40, 60, 80])
     ax.grid(axis="y")
     ax.legend(
@@ -1379,14 +1453,36 @@ def plot_fig6_multivideo_ethology(suite: Dict[str, Any]) -> None:
 
     # Panel C: Strictly Video-Disjoint 7-Video Sturman OFT (106,661f, 3 cameras, 3-rater GT)
     ax = axes[2]
-    oft_models = [
-        ("v3_shufflenet_int8", "Shuffle\n0.79MB"),
-        ("v3_r18_int8", "v3 R18\n3.06MB"),
-        ("v3_cascade_h18s_int8", "Cascade\n7.37MB"),
-        ("dlc_resnet50_25m", "DLC R50\n25M p"),
-    ]
+    msz = cc["model_sizes_mb"]
+    if (
+        "v4_r18_int8" in cc["lovo_7video_cv"]
+        and "v4_cascade_h18s_int8" in cc["lovo_7video_cv"]
+    ):
+        oft_models = [
+            ("v3_r18_int8", f"v3 R18\n{_fmt(msz['v3_r18_int8'], 2)}MB"),
+            ("v4_r18_int8", f"v4 R18\n{_fmt(msz['v4_r18_int8'], 2)}MB"),
+            (
+                "v3_cascade_h18s_int8",
+                f"v3 Casc\n{_fmt(msz['v3_cascade_h18s_int8'], 2)}MB",
+            ),
+            (
+                "v4_cascade_h18s_int8",
+                f"v4 Casc\n{_fmt(msz['v4_cascade_h18s_int8'], 2)}MB",
+            ),
+            ("dlc_resnet50_25m", "DLC R50\n25M p"),
+        ]
+    else:
+        oft_models = [
+            ("v3_shufflenet_int8", f"Shuffle\n{_fmt(msz['v3_shufflenet_int8'], 2)}MB"),
+            ("v3_r18_int8", f"v3 R18\n{_fmt(msz['v3_r18_int8'], 2)}MB"),
+            (
+                "v3_cascade_h18s_int8",
+                f"Cascade\n{_fmt(msz['v3_cascade_h18s_int8'], 2)}MB",
+            ),
+            ("dlc_resnet50_25m", "DLC R50\n25M p"),
+        ]
     xc = np.arange(len(oft_models))
-    wc = 0.40
+    wc = 0.36
     lovo = [cc["lovo_7video_cv"][k]["HGB"]["macro_f1"] * 100.0 for k, _ in oft_models]
     loco = [cc["loco_3camera_cv"][k]["HGB"]["macro_f1"] * 100.0 for k, _ in oft_models]
     r_lv = ax.bar(xc - wc / 2, lovo, wc, color=C_BLUE, label="7-Vid LOVO")
@@ -1396,17 +1492,17 @@ def plot_fig6_multivideo_ethology(suite: Dict[str, Any]) -> None:
     # Overlay individual 7-video LOVO HGB fold points transparently
     for idx_m, (k, _) in enumerate(oft_models):
         pts = sorted(cc["lovo_7video_cv"][k]["HGB"]["per_group_f1"].values())
-        jx = np.linspace(-0.11, 0.11, len(pts))
+        jx = np.linspace(-0.08, 0.08, len(pts))
         ax.scatter(
             np.full(len(pts), xc[idx_m] - wc / 2) + jx,
             [p * 100.0 for p in pts],
-            s=10,
+            s=9,
             color="white",
             edgecolor=C_DARK,
             linewidth=0.55,
             zorder=5,
         )
-    # Non-overlapping labels: LOVO above max fold dot, LOCO centered inside top of bar with high contrast
+    # Place BOTH LOVO and LOCO labels cleanly on pure-white background above bars (zero bar-edge spill!)
     for idx_m, (rect, v) in enumerate(zip(r_lv, lovo)):
         top_pt = max(
             v,
@@ -1418,24 +1514,24 @@ def plot_fig6_multivideo_ethology(suite: Dict[str, Any]) -> None:
             * 100.0,
         )
         ax.text(
-            rect.get_x() + rect.get_width() / 2,
-            top_pt + 2.2,
+            rect.get_x() + rect.get_width() / 2 - 0.02,
+            top_pt + 2.5,
             _fmt(v, 1),
             ha="center",
             va="bottom",
             fontsize=6.4,
             fontweight="bold",
+            color=C_DARK,
         )
-    for idx_c, (rect, v) in enumerate(zip(r_lc, loco)):
+    for rect, v in zip(r_lc, loco):
         ax.text(
-            rect.get_x() + rect.get_width() / 2,
-            v - 4.0,
+            rect.get_x() + rect.get_width() / 2 + 0.03,
+            v + 1.5,
             _fmt(v, 1),
             ha="center",
-            va="top",
+            va="bottom",
             fontsize=6.4,
-            color="white" if idx_c < 3 else C_DARK,
-            fontweight="bold",
+            color="#065F46",
         )
     handles_c = [
         patches.Patch(facecolor=C_BLUE, label="LOVO"),
@@ -1445,7 +1541,7 @@ def plot_fig6_multivideo_ethology(suite: Dict[str, Any]) -> None:
     ax.set_xticks(xc)
     ax.set_xticklabels([lbl for _, lbl in oft_models], fontsize=6.4)
     ax.set_ylabel("3-Rater Macro-F1 (%) [HGB]")
-    ax.set_ylim(0, 82)
+    ax.set_ylim(0, 90)
     ax.set_yticks([0, 20, 40, 60, 80])
     ax.grid(axis="y")
     ax.legend(
@@ -1600,32 +1696,43 @@ def plot_fig7_v4_edge_pareto(suite: Dict[str, Any]) -> None:
             zr_m["v3_mv3_cle_qat"]["v4_zero_retrain"]["bbox_oks_map_010"] * 100.0,
         ),
     ]
-    v4_kd_pts = [
-        (
-            "v4 H18s",
-            hw["v4_h18s_rep_selfkd_int8_192x320"]["b1"]["fps_mean"],
-            tr["mars_v4_h18s_rep_selfkd_192x320"]["int8_pc_3seed"]["bbox_oks_map_010"][
-                "mean"
-            ]
-            * 100.0,
-        ),
-        (
-            "v4 Shuf 256",
-            hw["v4_shuf_rep_kd_int8_256x448"]["b1"]["fps_mean"],
-            tr["mars_v4_shuf_rep_kd40_256x448"]["int8_pc_3seed"]["bbox_oks_map_010"][
-                "mean"
-            ]
-            * 100.0,
-        ),
-        (
-            "v4 Shuf 192",
-            hw["v4_shuf_rep_kd_int8_192x320"]["b1"]["fps_mean"],
-            tr["mars_v4_shuf_rep_kd40_192x320"]["int8_pc_3seed"]["bbox_oks_map_010"][
-                "mean"
-            ]
-            * 100.0,
-        ),
+    # True non-dominated 2D Pareto frontier vs <1 MB sub-megabyte KD sub-frontier (with FPS & OKS SD bars!)
+    v4_h18_pt = (
+        "v4 H18s",
+        hw["v4_h18s_rep_selfkd_int8_192x320"]["b1"]["fps_mean"],
+        tr["mars_v4_h18s_rep_selfkd_192x320"]["int8_pc_3seed"]["bbox_oks_map_010"][
+            "mean"
+        ]
+        * 100.0,
+        hw["v4_h18s_rep_selfkd_int8_192x320"]["b1"]["fps_sd"],
+        tr["mars_v4_h18s_rep_selfkd_192x320"]["int8_pc_3seed"]["bbox_oks_map_010"]["sd"]
+        * 100.0,
+    )
+    v4_shuf256_pt = (
+        "v4 Shuf 256",
+        hw["v4_shuf_rep_kd_int8_256x448"]["b1"]["fps_mean"],
+        tr["mars_v4_shuf_rep_kd40_256x448"]["int8_pc_3seed"]["bbox_oks_map_010"]["mean"]
+        * 100.0,
+        hw["v4_shuf_rep_kd_int8_256x448"]["b1"]["fps_sd"],
+        tr["mars_v4_shuf_rep_kd40_256x448"]["int8_pc_3seed"]["bbox_oks_map_010"]["sd"]
+        * 100.0,
+    )
+    v4_shuf192_pt = (
+        "v4 Shuf 192",
+        hw["v4_shuf_rep_kd_int8_192x320"]["b1"]["fps_mean"],
+        tr["mars_v4_shuf_rep_kd40_192x320"]["int8_pc_3seed"]["bbox_oks_map_010"]["mean"]
+        * 100.0,
+        hw["v4_shuf_rep_kd_int8_192x320"]["b1"]["fps_sd"],
+        tr["mars_v4_shuf_rep_kd40_192x320"]["int8_pc_3seed"]["bbox_oks_map_010"]["sd"]
+        * 100.0,
+    )
+    v4_pareto_2d = [
+        (v4_zr_pts[0][1], v4_zr_pts[0][2]),
+        (v4_zr_pts[1][1], v4_zr_pts[1][2]),
+        (v4_shuf192_pt[1], v4_shuf192_pt[2]),
+        (v4_zr_pts[3][1], v4_zr_pts[3][2]),
     ]
+    v4_pareto_sorted = sorted(v4_pareto_2d, key=lambda t: t[0])
     ax.plot(
         [p[1] for p in v3_pts],
         [p[2] for p in v3_pts],
@@ -1641,8 +1748,8 @@ def plot_fig7_v4_edge_pareto(suite: Dict[str, Any]) -> None:
         [p[1] for p in v4_zr_pts],
         [p[2] for p in v4_zr_pts],
         marker="s",
-        ms=4.6,
-        lw=1.2,
+        ms=4.4,
+        lw=1.1,
         color=C_SKY,
         markeredgecolor=C_BLUE,
         markeredgewidth=0.6,
@@ -1650,34 +1757,86 @@ def plot_fig7_v4_edge_pareto(suite: Dict[str, Any]) -> None:
         zorder=4,
     )
     ax.plot(
-        [p[1] for p in v4_kd_pts],
-        [p[2] for p in v4_kd_pts],
-        marker="D",
-        ms=4.6,
-        lw=1.5,
-        color=C_TEAL,
-        markeredgecolor="white",
-        markeredgewidth=0.5,
-        label="v4 Rep+KD",
-        zorder=5,
+        [p[0] for p in v4_pareto_sorted],
+        [p[1] for p in v4_pareto_sorted],
+        lw=1.2,
+        ls="-",
+        color=C_BLUE,
+        alpha=0.55,
+        zorder=3,
     )
-    y_fps = s6_yolo_hw["fps_mean"]
+    for pt_kd in (v4_h18_pt, v4_shuf256_pt, v4_shuf192_pt):
+        ax.errorbar(
+            [pt_kd[1]],
+            [pt_kd[2]],
+            xerr=[pt_kd[3]],
+            yerr=[pt_kd[4]],
+            fmt="D",
+            ms=4.6,
+            color=C_TEAL,
+            ecolor=C_TEAL,
+            elinewidth=0.8,
+            capsize=2.0,
+            markeredgecolor="white",
+            markeredgewidth=0.5,
+            zorder=5,
+        )
+    ax.plot(
+        [v4_shuf256_pt[1], v4_shuf192_pt[1]],
+        [v4_shuf256_pt[2], v4_shuf192_pt[2]],
+        lw=1.2,
+        ls=":",
+        color=C_TEAL,
+        label="v4 <1MB KD",
+        zorder=4,
+    )
+    y_fps_std = s6_yolo_hw["fps_mean"]
+    y_fps_lut = (
+        hw["yolo11n_pose_fp32_320_v4lut"]["b1"]["fps_mean"]
+        if "yolo11n_pose_fp32_320_v4lut" in hw
+        else y_fps_std
+    )
     y_oks = s1_yolo["bbox_oks_map_010"]["mean"] * 100.0
+    if abs(y_fps_lut - y_fps_std) > 1.0:
+        ax.plot(
+            [y_fps_std, y_fps_lut],
+            [y_oks, y_oks],
+            lw=0.9,
+            ls=":",
+            color=C_VERM,
+            zorder=5,
+        )
+        ax.scatter(
+            [y_fps_std],
+            [y_oks],
+            marker="X",
+            s=28,
+            facecolors="white",
+            edgecolors=C_VERM,
+            linewidths=0.9,
+            zorder=6,
+        )
     ax.scatter(
-        [y_fps], [y_oks], marker="X", s=36, color=C_VERM, zorder=6, label="YOLO11n"
+        [y_fps_lut],
+        [y_oks],
+        marker="X",
+        s=36,
+        color=C_VERM,
+        zorder=6,
+        label="YOLO11n (+LUT)",
     )
     ax.text(
-        y_fps + 5,
-        y_oks - 1.5,
-        "YOLO11n",
+        0.5 * (y_fps_std + y_fps_lut),
+        y_oks - 1.7,
+        f"YOLO11n ({_fmt(y_fps_std, 0)}→{_fmt(y_fps_lut, 0)} FPS)",
         fontsize=6.4,
         color=C_VERM,
-        ha="left",
+        ha="center",
         va="top",
     )
     ax.annotate(
         "",
-        xy=(v4_kd_pts[2][1] - 4, v4_kd_pts[2][2] - 1.4),
+        xy=(v4_shuf192_pt[1] - 4, v4_shuf192_pt[2] - 1.4),
         xytext=(v3_pts[2][1] + 5, v3_pts[2][2] + 0.2),
         arrowprops=dict(
             arrowstyle="->",
@@ -1688,7 +1847,7 @@ def plot_fig7_v4_edge_pareto(suite: Dict[str, Any]) -> None:
         ),
     )
     ax.text(
-        0.5 * (v3_pts[2][1] + v4_kd_pts[2][1]) + 4,
+        0.5 * (v3_pts[2][1] + v4_shuf192_pt[1]) + 4,
         v3_pts[2][2] - 1.5,
         "+v4+KD",
         fontsize=6.4,
@@ -1711,8 +1870,8 @@ def plot_fig7_v4_edge_pareto(suite: Dict[str, Any]) -> None:
         else f"v4 H18s ({h18_kd_str}% KD / {h18_zr_str}% ZR)"
     )
     ax.text(
-        v4_kd_pts[0][1] + 5,
-        v4_kd_pts[0][2] + 2.4,
+        v4_h18_pt[1] + 5,
+        v4_h18_pt[2] + 2.4,
         h18_lbl,
         fontsize=6.4,
         fontweight="bold",
@@ -1720,17 +1879,19 @@ def plot_fig7_v4_edge_pareto(suite: Dict[str, Any]) -> None:
         ha="left",
     )
     ax.text(
-        v4_zr_pts[1][1] + 6,
-        v4_zr_pts[1][2] + 0.5,
+        v4_zr_pts[1][1] + 9,
+        v4_zr_pts[1][2] + 1.0,
         f"R18 v4 ({_fmt_pct(zr_m['v3_r18_int8']['v4_zero_retrain']['bbox_oks_map_010'], 1)}%)",
         fontsize=6.4,
         color="#1E3A8A",
         ha="left",
     )
+    shuf256_mb = _fmt(hw["v4_shuf_rep_kd_int8_256x448"]["b1"]["size_mb"], 2)
+    mv3_mb = _fmt(hw["v4_zr_mv3_cle_qat_192x320"]["b1"]["size_mb"], 2)
     ax.text(
-        v4_kd_pts[1][1] + 8,
-        v4_kd_pts[1][2] - 2.3,
-        "Shuf 256\n(0.82 MB)",
+        v4_shuf256_pt[1] + 8,
+        v4_shuf256_pt[2] - 2.3,
+        f"Shuf 256\n({shuf256_mb} MB)",
         fontsize=6.4,
         fontweight="bold",
         color="#065F46",
@@ -1738,8 +1899,8 @@ def plot_fig7_v4_edge_pareto(suite: Dict[str, Any]) -> None:
         va="top",
     )
     ax.text(
-        v4_kd_pts[2][1] + 2,
-        v4_kd_pts[2][2] + 2.2,
+        v4_shuf192_pt[1] + 2,
+        v4_shuf192_pt[2] + 2.2,
         f"Shuf KD\n({_fmt_pct(tr['mars_v4_shuf_rep_kd40_192x320']['int8_pc_3seed']['bbox_oks_map_010']['mean'], 1)}%)",
         fontsize=6.4,
         fontweight="bold",
@@ -1750,7 +1911,7 @@ def plot_fig7_v4_edge_pareto(suite: Dict[str, Any]) -> None:
     ax.text(
         v4_zr_pts[3][1] + 2,
         v4_zr_pts[3][2] - 2.8,
-        "MV3 QAT\n(0.57 MB)",
+        f"MV3 QAT\n({mv3_mb} MB)",
         fontsize=6.4,
         color="#1E3A8A",
         ha="center",
@@ -1801,10 +1962,18 @@ def plot_fig7_v4_edge_pareto(suite: Dict[str, Any]) -> None:
     ]
     xc = np.arange(len(oft_groups))
     wc = 0.36
-    pck_c = [g[1]["pck_020L_uncond"]["mean"] * 100.0 for g in oft_groups]
-    pck_sd = [g[1]["pck_020L_uncond"]["sd"] * 100.0 for g in oft_groups]
-    oks_c = [g[1]["bbox_oks_map_010"]["mean"] * 100.0 for g in oft_groups]
-    oks_sd = [g[1]["bbox_oks_map_010"]["sd"] * 100.0 for g in oft_groups]
+    pck_c = [
+        g[1]["int8_pc_3seed"]["pck_020L_uncond"]["mean"] * 100.0 for g in oft_groups
+    ]
+    pck_sd = [
+        g[1]["int8_pc_3seed"]["pck_020L_uncond"]["sd"] * 100.0 for g in oft_groups
+    ]
+    oks_c = [
+        g[1]["int8_pc_3seed"]["bbox_oks_map_010"]["mean"] * 100.0 for g in oft_groups
+    ]
+    oks_sd = [
+        g[1]["int8_pc_3seed"]["bbox_oks_map_010"]["sd"] * 100.0 for g in oft_groups
+    ]
 
     b_p = ax.bar(
         xc - wc / 2,
@@ -1868,14 +2037,14 @@ def plot_fig7_v4_edge_pareto(suite: Dict[str, Any]) -> None:
         color="#1E3A8A",
     )
     handles_c = [
-        patches.Patch(facecolor=C_SKY, label="PCK (v4)"),
-        patches.Patch(facecolor=C_BLUE, label="OKS10 (v4)"),
-        patches.Patch(facecolor=C_GRAY, label="PCK (v3)"),
-        patches.Patch(facecolor=C_LGRAY, label="OKS10 (v3)"),
+        patches.Patch(facecolor=C_SKY, label="INT8 PCK (v4)"),
+        patches.Patch(facecolor=C_BLUE, label="INT8 OKS10 (v4)"),
+        patches.Patch(facecolor=C_GRAY, label="INT8 PCK (v3)"),
+        patches.Patch(facecolor=C_LGRAY, label="INT8 OKS10 (v3)"),
     ]
     ax.set_xticks(xc)
     ax.set_xticklabels([g[0] for g in oft_groups], fontsize=6.4)
-    ax.set_ylabel("OFT-13KP Score (%) [3 seeds]")
+    ax.set_ylabel("INT8 OFT-13KP (%) [3 seeds]")
     ax.set_xlim(-0.56, 3.62)
     ax.set_ylim(0, 104)
     ax.set_yticks([0, 25, 50, 75, 100])

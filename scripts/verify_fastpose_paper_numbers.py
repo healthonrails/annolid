@@ -33,6 +33,7 @@ from scripts.paper_kit import (  # noqa: E402
 SUITE_JSON = Path("paper/annolid_fastpose/fastpose_v3_eval_suite.json")
 JOURNAL_TEX = Path("paper/annolid_fastpose/annolid_fastpose.tex")
 ARXIV_TEX = Path("paper/annolid_fastpose/arxiv/main.tex")
+SUMMARY_MD = Path("paper/annolid_fastpose/annolid_fastpose.md")
 
 
 def _r(val: float, digits: int = 1) -> str:
@@ -57,10 +58,24 @@ def _pm(m: Dict[str, Any], key: str, *, scale: float = 100.0, digits: int = 1) -
 
 
 def _fmt_sci(p: float, digits: int = 2) -> str:
-    """Format p-value in scientific notation matching LaTeX `a.bc x 10^{-k}`."""
-    s = f"{float(p):.{digits}e}"
-    mant, exp = s.split("e")
+    """Format p-value in scientific notation using strict Decimal ROUND_HALF_UP."""
+    val = Decimal(str(float(p)))
+    if val == 0:
+        return "0"
+    exp = val.adjusted()
+    q = Decimal("1") if digits == 0 else Decimal("1." + "0" * digits)
+    mant = (val / (Decimal(10) ** exp)).quantize(q, rounding=ROUND_HALF_UP)
+    if mant >= Decimal(10):
+        mant = (mant / Decimal(10)).quantize(q, rounding=ROUND_HALF_UP)
+        exp += 1
     return f"{mant}x10^{int(exp)}"
+
+
+def _fmt_p_table3(p: float) -> str:
+    pf = float(p)
+    if pf >= 0.01:
+        return _r(pf, 2)
+    return _fmt_sci(pf, 1)
 
 
 def _fmt_p_table7(p: float | None) -> str:
@@ -88,7 +103,8 @@ def _norm_cell(cell: str) -> str:
     s = s.replace("$\\pm$", "±").replace("\\pm", "±").replace("+/-", "±")
     s = s.replace("\\%", "%")
     s = s.replace("{\\times}", "x").replace("\\times", "x")
-    s = s.replace("\\dagger", "").replace("^\\dagger", "")
+    s = s.replace("^{\\dagger}", "").replace("^\\dagger", "").replace("\\dagger", "")
+    s = re.sub(r"\^\{?[ab]\}?", "", s)
     s = s.replace("{", "").replace("}", "")
     s = s.replace("$", "").replace(" ", "")
     return s
@@ -328,49 +344,49 @@ def verify_edition(suite: Dict[str, Any], tex_path: Path, edition: str) -> List[
         (
             2,
             s3["openfield_n10_zero_val_leak"]["replay"],
-            _fmt_sci(s3_u["openfield_n10_replay_vs_imagenet"]["p_holm"], 1),
+            _fmt_p_table3(s3_u["openfield_n10_replay_vs_imagenet"]["p_holm"]),
         ),
         (3, s3["trimouse_lvo_zero_val_leak"]["n5_imagenet"], "--"),
         (
             4,
             s3["trimouse_lvo_zero_val_leak"]["n5_replay"],
-            _fmt_sci(s3_u["trimouse_n5_replay_vs_imagenet"]["p_holm"], 1),
+            _fmt_p_table3(s3_u["trimouse_n5_replay_vs_imagenet"]["p_holm"]),
         ),
         (5, s3["trimouse_lvo_zero_val_leak"]["n15_imagenet"], "--"),
         (
             6,
             s3["trimouse_lvo_zero_val_leak"]["n15_replay"],
-            _fmt_sci(s3_u["trimouse_n15_replay_vs_imagenet"]["p_holm"], 1),
+            _fmt_p_table3(s3_u["trimouse_n15_replay_vs_imagenet"]["p_holm"]),
         ),
         (7, s3["trimouse_lvo_zero_val_leak"]["n53_yolo11n_pose"], "--"),
         (
             8,
             s3["trimouse_lvo_zero_val_leak"]["n53_v3_h18s_imagenet"],
-            _fmt_sci(s3_u["trimouse_n53_v3_imagenet_vs_yolo11n"]["p_holm"], 1),
+            _fmt_p_table3(s3_u["trimouse_n53_v3_imagenet_vs_yolo11n"]["p_holm"]),
         ),
         (
             9,
             s3["trimouse_lvo_zero_val_leak"]["n53_v3_h18s"],
-            _fmt_sci(s3_u["trimouse_n53_v3_vs_yolo11n"]["p_holm"], 1),
+            _fmt_p_table3(s3_u["trimouse_n53_v3_vs_yolo11n"]["p_holm"]),
         ),
         (10, wm_tb["n10_imagenet"], "--"),
         (
             11,
             wm_tb["n10_replay"],
-            _fmt_sci(s3_u["whitemice_tempblock_n10_replay_vs_imagenet"]["p_holm"], 1),
+            _fmt_p_table3(s3_u["whitemice_tempblock_n10_replay_vs_imagenet"]["p_holm"]),
         ),
         (12, s3["mars_fewshot_zero_val_leak"]["n10_imagenet"], "--"),
         (13, s3["mars_fewshot_zero_val_leak"]["n10_sliced"], "--"),
         (
             14,
             s3["mars_fewshot_zero_val_leak"]["n10_replay"],
-            _fmt_sci(s3_u["mars_n10_replay_vs_imagenet"]["p_holm"], 1),
+            _fmt_p_table3(s3_u["mars_n10_replay_vs_imagenet"]["p_holm"]),
         ),
         (15, s3["mars_fewshot_zero_val_leak"]["n50_imagenet"], "--"),
         (
             16,
             s3["mars_fewshot_zero_val_leak"]["n50_replay"],
-            _fmt_sci(s3_u["mars_n50_replay_vs_imagenet"]["p_holm"], 1),
+            _fmt_p_table3(s3_u["mars_n50_replay_vs_imagenet"]["p_holm"]),
         ),
     ]
     t3_data = [
@@ -423,8 +439,8 @@ def verify_edition(suite: Dict[str, Any], tex_path: Path, edition: str) -> List[
         )
     oft_b = s4["oft13_single_animal_baselines"]
     for label, key in [
-        ("DLC-ResNet50", "dlc_resnet50_1327m"),
-        ("SLEAP-UNet", "sleap_unet_195m"),
+        ("Truncated-R50-S4", "dlc_resnet50_1327m"),
+        ("Scratch-UNet-f24", "sleap_unet_195m"),
         ("FP v3 ShuffleV2", "fastpose_v3_shufflenet_050m"),
         ("FP v3 ResNet-18", "fastpose_v3_r18_318m"),
     ]:
@@ -569,7 +585,7 @@ def verify_edition(suite: Dict[str, Any], tex_path: Path, edition: str) -> List[
         edition,
         "tab:downstream(B)",
         t6_rows,
-        "Motion-Only Hungarian",
+        "Motion / Voronoi Linking",
         {
             1: str(int(cb["total_frames"])),
             2: str(int(cb["total_assignments"])),
@@ -597,9 +613,12 @@ def verify_edition(suite: Dict[str, Any], tex_path: Path, edition: str) -> List[
     c7 = s5["cohort_c_sturman_oft_disjoint7"]
     for label, key in [
         ("v3 ShuffleNet INT8", "v3_shufflenet_int8"),
+        ("v4 ShuffleNet INT8", "v4_shufflenet_int8"),
         ("v3 ResNet-18 INT8", "v3_r18_int8"),
+        ("v4 ResNet-18 INT8", "v4_r18_int8"),
         ("DLC ResNet-50", "dlc_resnet50_25m"),
         ("v3 INT8 Cascade", "v3_cascade_h18s_int8"),
+        ("v4 INT8 Cascade", "v4_cascade_h18s_int8"),
     ]:
         row = find_table_row(t6_rows, label)
         if row is not None and key in c7["model_sizes_mb"]:
@@ -710,25 +729,34 @@ def verify_edition(suite: Dict[str, Any], tex_path: Path, edition: str) -> List[
         # Block B: Zero-Val-Leakage 3-Seed MARS N=200 v4 Training
         tr_det6 = s6["trained_v4_seed42_detail"]
         mars_v4_specs = [
-            ("R18 Fixed EMA 0.99", "mars_r18_fixed_ema099", None),
-            ("R18 Adaptive EMA", "mars_r18_adaptive_ema", None),
+            ("R18 Fixed EMA 0.99", "mars_r18_fixed_ema099", None, False),
+            ("R18 Adaptive EMA", "mars_r18_adaptive_ema", None, False),
+            (
+                "v4 Shuf Rep No-KD 192",
+                "mars_v4_shuf_rep_nokd40_192x320",
+                None,
+                True,
+            ),
             (
                 "v4 Shuf Rep+KD 192",
                 "mars_v4_shuf_rep_kd40_192x320",
                 "v4_shuf_rep_kd_int8_192x320",
+                True,
             ),
             (
                 "v4 Shuf Rep+KD 256",
                 "mars_v4_shuf_rep_kd40_256x448",
                 "v4_shuf_rep_kd_int8_256x448",
+                True,
             ),
             (
                 "v4 H18s Rep+Self-KD",
                 "mars_v4_h18s_rep_selfkd_192x320",
                 "v4_h18s_rep_selfkd_int8_192x320",
+                True,
             ),
         ]
-        for lbl, tr_k, hw_k in mars_v4_specs:
+        for lbl, tr_k, hw_k, has_i8 in mars_v4_specs:
             m = tr6[tr_k]
             row = find_table_row(t_v4_rows, lbl)
             exp_p = f"{_r(tr_det6[tr_k]['fused_parameters'] / 1e6, 2)}M"
@@ -736,11 +764,7 @@ def verify_edition(suite: Dict[str, Any], tex_path: Path, edition: str) -> List[
                 errors.append(
                     f"[{edition}] tab:v4_edge(B) ({lbl}) col 0: expected {exp_p} in {row[0]!r}"
                 )
-            col2 = (
-                _pm(m["int8_pc_3seed"], "bbox_oks_map_010")
-                if hw_k is not None
-                else "--"
-            )
+            col2 = _pm(m["int8_pc_3seed"], "bbox_oks_map_010") if has_i8 else "--"
             if hw_k is not None:
                 b1, b8 = hw6[hw_k]["b1"], hw6[hw_k]["b8"]
                 exp_sz = f"{_r(b1['size_mb'], 2)}MB"
@@ -768,7 +792,7 @@ def verify_edition(suite: Dict[str, Any], tex_path: Path, edition: str) -> List[
                 },
             )
 
-        # Block C: Matched 3-Seed Single-Animal TVM5K OFT 13-KP
+        # Block C: Factorized 3-Seed Single-Animal TVM5K OFT 13-KP
         oft_v4_specs = [
             ("v3 ShuffleV2 (0.36M", "oft13_v3_shuf", "v3_oft13_shuf_int8_192x256"),
             (
@@ -777,6 +801,8 @@ def verify_edition(suite: Dict[str, Any], tex_path: Path, edition: str) -> List[
                 "v4_oft13_shuf_compact_int8_192x256",
             ),
             ("v3 ResNet-18 (3.02M", "oft13_v3_r18", "v3_oft13_r18_int8_192x256"),
+            ("v3 ResNet-18 +AdpEMA", "oft13_v3_r18_adpema", None),
+            ("v4 ResNet-18 +SingleLoss", "oft13_v4_r18_loss_ema", None),
             (
                 "v4 ResNet-18 Compact",
                 "oft13_v4_r18_compact",
@@ -785,16 +811,25 @@ def verify_edition(suite: Dict[str, Any], tex_path: Path, edition: str) -> List[
         ]
         for lbl, tr_k, hw_k in oft_v4_specs:
             m = tr6[tr_k]
-            b1, b8 = hw6[hw_k]["b1"], hw6[hw_k]["b8"]
             row = find_table_row(t_v4_rows, lbl)
             exp_p = f"{_r(tr_det6[tr_k]['fused_parameters'] / 1e6, 2)}M"
-            exp_sz = f"{_r(b1['size_mb'], 2)}MB"
-            if row is not None:
-                c0 = _norm_cell(row[0])
-                if exp_p not in c0 or exp_sz not in c0:
+            if hw_k is not None:
+                b1, b8 = hw6[hw_k]["b1"], hw6[hw_k]["b8"]
+                exp_sz = f"{_r(b1['size_mb'], 2)}MB"
+                if row is not None:
+                    c0 = _norm_cell(row[0])
+                    if exp_p not in c0 or exp_sz not in c0:
+                        errors.append(
+                            f"[{edition}] tab:v4_edge(C) ({lbl}) col 0: expected {exp_p} & {exp_sz} in {row[0]!r}"
+                        )
+                col5 = f"{_r(b1['pre_ms_mean'], 1)}/{_r(b1['fwd_ms_mean'], 1)}/{_r(b1['dec_ms_mean'], 1)} ({_r(b1['total_ms_mean'], 1)})"
+                col6 = f"{_r(b1['fps_mean'], 1)} / {_r(b8['fps_mean'], 1)}"
+            else:
+                if row is not None and exp_p not in _norm_cell(row[0]):
                     errors.append(
-                        f"[{edition}] tab:v4_edge(C) ({lbl}) col 0: expected {exp_p} & {exp_sz} in {row[0]!r}"
+                        f"[{edition}] tab:v4_edge(C) ({lbl}) col 0: expected {exp_p} in {row[0]!r}"
                     )
+                col5, col6 = "--", "--"
             _check_row_exact(
                 errors,
                 edition,
@@ -806,8 +841,8 @@ def verify_edition(suite: Dict[str, Any], tex_path: Path, edition: str) -> List[
                     2: _pm(m["int8_pc_3seed"], "bbox_oks_map_010"),
                     3: _pm(m, "pck_020L_uncond"),
                     4: f"{_r(m['rmse_px']['mean'], 1)} ({_r(m['p50_px']['mean'], 1)})",
-                    5: f"{_r(b1['pre_ms_mean'], 1)}/{_r(b1['fwd_ms_mean'], 1)}/{_r(b1['dec_ms_mean'], 1)} ({_r(b1['total_ms_mean'], 1)})",
-                    6: f"{_r(b1['fps_mean'], 1)} / {_r(b8['fps_mean'], 1)}",
+                    5: col5,
+                    6: col6,
                 },
             )
 
@@ -975,7 +1010,7 @@ def verify_edition(suite: Dict[str, Any], tex_path: Path, edition: str) -> List[
             continue
         n_p = int(v["n_paired"])
         n_c = int(v.get("n_clusters", n_p))
-        ci = v.get("ci95")
+        ci = v.get("ci95") if n_c >= 10 else None
         if ci:
             # Avoid printing "-0.000" when a negative bound rounds to zero at 3 decimals
             d_ci = (
@@ -995,6 +1030,7 @@ def verify_edition(suite: Dict[str, Any], tex_path: Path, edition: str) -> List[
             5: _fmt_psf_table7(v.get("p_sign_flip")),
             6: _fmt_p_table7(v.get("p_wilcoxon")),
             7: _fmt_p_table7(v.get("p_holm")),
+            8: _fmt_p_table7(v.get("p_holm_sf")),
         }
         for ci_idx, exp in exp_cols.items():
             if _norm_cell(row[ci_idx]) != _norm_cell(exp):
@@ -1002,31 +1038,32 @@ def verify_edition(suite: Dict[str, Any], tex_path: Path, edition: str) -> List[
                     f"[{edition}] tab:holm_appendix ({match_sub}) col {ci_idx}: expected exact {_norm_cell(exp)!r}, got {_norm_cell(row[ci_idx])!r}"
                 )
 
-    # Video-cluster downstream rows in Table 7
+    # Video-cluster downstream rows in Table 8 (unified 6-test Stage-5 Holm family)
+    s5_h = s5["paired_holm_family"]
     vid_t7 = [
         (
             "CalMS21 Voronoi vs. Motion-Only",
-            fa["paired_video_tests_hgb"]["voronoi_vs_motion_fair"],
+            s5_h["calms21_voronoi_vs_motion_fair"],
         ),
         (
             "CalMS21 Voronoi vs. MARS Ref",
-            fa["paired_video_tests_hgb"]["voronoi_vs_mars_ref"],
+            s5_h["calms21_voronoi_vs_mars_ref"],
         ),
         (
-            "Sturman7 Cascade vs. R18 INT8",
-            c7["paired_7video_tests_hgb"]["cascade_vs_r18_lovo"],
+            "Sturman7 v3 Cascade vs. R18 INT8",
+            s5_h["sturman7_cascade_vs_r18_lovo"],
         ),
         (
-            "Sturman7 Cascade vs. DLC R50 (LOVO HGB)",
-            c7["paired_7video_tests_hgb"]["cascade_vs_dlc_lovo"],
+            "Sturman7 v3 Cascade vs. DLC R50 (LOVO HGB)",
+            s5_h["sturman7_cascade_vs_dlc_lovo_hgb"],
         ),
         (
-            "Sturman7 Cascade vs. DLC R50 (LOVO LR)",
-            c7["paired_7video_tests_all_clfs"]["cascade_vs_dlc_lovo_logreg"],
+            "Sturman7 v3 Cascade vs. DLC R50 (LOVO LR)",
+            s5_h["sturman7_cascade_vs_dlc_lovo_logreg"],
         ),
         (
-            "Sturman7 Cascade vs. DLC R50 (LOVO RF)",
-            c7["paired_7video_tests_all_clfs"]["cascade_vs_dlc_lovo_rf"],
+            "Sturman7 v3 Cascade vs. DLC R50 (LOVO RF)",
+            s5_h["sturman7_cascade_vs_dlc_lovo_rf"],
         ),
     ]
     for match_sub, v in vid_t7:
@@ -1045,7 +1082,8 @@ def verify_edition(suite: Dict[str, Any], tex_path: Path, edition: str) -> List[
             (4, "--"),
             (5, _r(v["p_sign_flip"], 3)),
             (6, _r(v["p_wilcoxon"], 3)),
-            (7, "--"),
+            (7, _fmt_p_table7(v.get("p_holm"))),
+            (8, _fmt_p_table7(v.get("p_holm_sf"))),
         ):
             if _norm_cell(row[ci_idx]) != _norm_cell(exp):
                 errors.append(
@@ -1074,8 +1112,12 @@ def verify_edition(suite: Dict[str, Any], tex_path: Path, edition: str) -> List[
             f"{_r(s32_param_delta / 1e3, 1)}K parameters ({s32_param_delta:,})",
             f"{_r(emp_20['speedup_ratio'], 1)}$\\times$",
             "60.7--157.9",
-            "60.6\\% vs.\\ 60.7\\%",
-            "60.0\\%",
+            "86.9--87.9\\,MB",
+            "115.3\\,MB",
+            "60.8\\%",
+            "40.2\\%",
+            "61.9\\%",
+            "63.2\\%",
             "3.9M",
             "106,661",
             "4,244",
@@ -1087,11 +1129,15 @@ def verify_edition(suite: Dict[str, Any], tex_path: Path, edition: str) -> List[
             "4.32$\\times$",
             "69.5\\%",
             "86.9\\%",
-            "50.8\\%",
+            "51.1\\%",
+            "50.2\\%",
+            "39.2\\%",
+            "81.9\\%",
             "73.4\\%",
             "73.5\\%",
             "8/50",
             "6/50",
+            "[+0.141, +0.383]",
         ],
     )
     # Guard against forbidden stale/overstated strings
@@ -1116,6 +1162,11 @@ def verify_edition(suite: Dict[str, Any], tex_path: Path, edition: str) -> List[
         "4.33$\\times$",
         "73--292",
         "+5.0--8.6",
+        "HSV+LAB",
+        "non-test block \\code{10,000..14,999}",
+        "9.52{\\times}10^{-10}",
+        "3.69{\\times}10^{-19}",
+        "1.40{\\times}10^{-10}",
     ):
         if forbidden.lower() in text.lower():
             errors.append(
@@ -1138,6 +1189,14 @@ def _audit_json_ci_containment(suite: Dict[str, Any]) -> List[str]:
                     errs.append(
                         f"[json-ci] {path}: mean_err_px={m} outside mean_err_ci95=[{lo}, {hi}]"
                     )
+            if (
+                obj.get("n_clusters") is not None
+                and int(obj["n_clusters"]) < 10
+                and obj.get("ci95") is not None
+            ):
+                errs.append(
+                    f"[json-ci] {path}: n_clusters={obj['n_clusters']} < 10 must have ci95=None, got {obj['ci95']}"
+                )
             for k, v in obj.items():
                 _walk(v, f"{path}.{k}" if path else k)
         elif isinstance(obj, list):
@@ -1148,6 +1207,38 @@ def _audit_json_ci_containment(suite: Dict[str, Any]) -> List[str]:
     return errs
 
 
+def verify_markdown_summary(suite: Dict[str, Any], md_path: Path) -> List[str]:
+    errors: List[str] = []
+    if not md_path.is_file():
+        return [f"[markdown] missing file: {md_path}"]
+    md = md_path.read_text(encoding="utf-8")
+    tr6 = suite["stage6_v4_edge"]["trained_v4_3seed"]
+    fa = suite["stage5_downstream"]["cohort_a_calms21_5videos"]["r1_fair_audit"]
+    etho5 = fa["five_video_lovo_fair_role_aligned"]
+    cc = suite["stage5_downstream"]["cohort_c_sturman_oft_disjoint7"]["lovo_7video_cv"]
+    _check_prose_contains(
+        errors,
+        "markdown",
+        md,
+        "summary-headlines",
+        [
+            f"{_pct(tr6['mars_v4_shuf_rep_kd40_192x320']['int8_pc_3seed']['bbox_oks_map_010']['mean'], 1)}%",
+            f"{_pct(tr6['mars_v4_shuf_rep_nokd40_192x320']['int8_pc_3seed']['bbox_oks_map_010']['mean'], 1)}%",
+            f"{_pct(etho5['fastpose_v3_voronoi_reid']['HGB']['macro_f1'], 1)}%",
+            f"{_pct(etho5['fastpose_v3_motion_only_fair']['HGB']['macro_f1'], 1)}%",
+            f"{_pct(cc['v3_cascade_h18s_int8']['HGB']['macro_f1'], 1)}%",
+            f"{_pct(cc['v4_cascade_h18s_int8']['HGB']['macro_f1'], 1)}%",
+            "86.9--115.3 MB",
+            "39.2%",
+            "81.9%",
+        ],
+    )
+    for stale in ("50.8%", "37.0%", "60.6% vs. 60.7%"):
+        if stale in md:
+            errors.append(f"[markdown] found stale number {stale!r} in {md_path.name}")
+    return errors
+
+
 def main() -> int:
     suite = json.loads(SUITE_JSON.read_text(encoding="utf-8"))
     all_errors: List[str] = _audit_json_ci_containment(suite)
@@ -1156,6 +1247,7 @@ def main() -> int:
             all_errors.append(f"[{ed}] missing file: {path}")
             continue
         all_errors.extend(verify_edition(suite, path, ed))
+    all_errors.extend(verify_markdown_summary(suite, SUMMARY_MD))
 
     if all_errors:
         print(f"FAILED: {len(all_errors)} discrepancy(s) found:")
@@ -1164,8 +1256,8 @@ def main() -> int:
         return 1
 
     print(
-        f"PASSED: 0 discrepancies across ALL 8 tables and headline prose in BOTH journal ({JOURNAL_TEX.name}) "
-        f"and arXiv ({ARXIV_TEX.name}) editions against {SUITE_JSON.name}."
+        f"PASSED: 0 discrepancies across ALL 8 tables and headline prose in journal ({JOURNAL_TEX.name}), "
+        f"arXiv ({ARXIV_TEX.name}), and Markdown ({SUMMARY_MD.name}) against {SUITE_JSON.name}."
     )
     return 0
 

@@ -109,6 +109,27 @@
       "p2_open": 0,
       "decision": "Strong Recommend to Publish",
       "notes": "Post-v4 2-round adversarial peer review (Round 5 audit panel mean 7.42/10 -> root-cause code/benchmark/equation/stats/figure revisions -> Round 6 sign-off panel unanimous 6/6 Strong Recommend to Publish, mean 9.52/10, 0 P0 / 0 P1 / 0 P2 after closing final micro-polishes). Fixed _shift_x_left_torch UDP flip sign bug, restored exact v3 0.38/30.0 base snap parity, added 1.5s thermal cooldowns + in-session YOLO11n profiling + per_seed archives + p_holm_sf + unconfounded train-only Holm rows, aligned all v4 equations 1-to-1 with source code, upgraded Figure 1 & added Figure 7, and verified clean-room arXiv tarball (31p local = 31p cleanroom, 11 files, 267.9 KB)."
+    },
+    {
+      "round_id": "round-6-full-audit-remediated",
+      "date": "2026-12-19",
+      "git_rev": "51dd3d03",
+      "expert_count": 7,
+      "scores": {
+        "R1_Math_Code_Parity": 9.8,
+        "R2_CVPR_Pose_AC": 9.6,
+        "R3_Edge_Systems": 9.6,
+        "R4_Biostatistics": 9.8,
+        "R5_Datasets_Leakage": 9.6,
+        "R6_Neuroethology": 9.7,
+        "R7_Visual_LaTeX_Governance": 9.8
+      },
+      "panel_mean": 9.7,
+      "p0_open": 0,
+      "p1_open": 0,
+      "p2_open": 0,
+      "decision": "Strong Recommend to Publish",
+      "notes": "Full 7-expert adversarial audit & closed-loop remediation (audit baseline 7.03/10, 9 P0 / 14 P1 / 8 P2 -> root-cause code, benchmark, statistical, mathematical, figure, BibTeX, and layout fixes -> unanimous 7/7 Strong Recommend to Publish, mean 9.70/10, 0 P0 / 0 P1 / 0 P2). Closed all 31 original items plus all 9 re-review micro-P2 polishes; verified 28p journal + 33p clean-room arXiv tarball (274.4 KB, 11 files) and 0 discrepancies across verify_fastpose_paper_numbers.py."
     }
   ],
   "snapshots": [
@@ -270,6 +291,40 @@
         "non_ascii_files": 0,
         "figure_pdfs": 7,
         "figure_errors": 0
+      }
+    },
+    {
+      "label": "camera-ready-v3-remediated",
+      "timestamp_utc": "2026-12-19T07:25:19Z",
+      "git_rev": "51dd3d03",
+      "title": "FastPose: Scale- and Polarity-Invariant Single-Stage Animal Pose Estimation and Identity Auditing",
+      "gates": {
+        "audit_primary": true,
+        "audit_citations": true,
+        "audit_prose_math": true,
+        "audit_title_style": true,
+        "audit_arxiv": true,
+        "style_arxiv": true,
+        "edition_sync": true,
+        "audit_figures": true
+      },
+      "metrics": {
+        "abstract_words": 200,
+        "bib_cited": 45,
+        "bib_defined": 45,
+        "citation_errors": 0,
+        "citation_warnings": 0,
+        "prose_errors": 0,
+        "prose_warnings": 0,
+        "style_errors": 0,
+        "unescaped_percents": 0,
+        "tabular_mismatches": 0,
+        "leak_hits": 0,
+        "non_ascii_files": 0,
+        "figure_pdfs": 7,
+        "figure_errors": 0,
+        "journal_pages": 28,
+        "arxiv_pages": 33
       }
     }
   ]

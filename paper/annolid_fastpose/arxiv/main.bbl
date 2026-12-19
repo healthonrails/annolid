@@ -57,7 +57,8 @@ Jennifer~J. Sun, Tomomi Karigo, Dipam Chakraborty, Sharada~P. Mohanty, Benjamin
 \newblock The {Multi-Agent Behavior Dataset}: Mouse dyadic social interactions.
 \newblock In \emph{Advances in Neural Information Processing Systems (NeurIPS)
   Datasets and Benchmarks Track}, 2021.
-\newblock \doi{10.48550/arXiv.2104.02710}.
+\newblock URL
+  \url{https://datasets-benchmarks-proceedings.neurips.cc/paper/2021/hash/ca46c1b9512a7a8315fa3c5a946e8265-Abstract-round1.html}.
 
 \bibitem[Sturman et~al.(2020)Sturman, von Ziegler, Schl{\"a}ppi, Akyol,
   Privitera, Slominski, Grimm, Thieren, Zerbi, Grewe, and
@@ -105,7 +106,7 @@ Feng Zhang, Xiatian Zhu, Hanbin Dai, Mao Ye, and Ce~Zhu.
 \newblock Distribution-aware coordinate representation for human pose
   estimation.
 \newblock In \emph{Proceedings of the IEEE/CVF Conference on Computer Vision
-  and Pattern Recognition (CVPR)}, pages 7093--7102, 2020.
+  and Pattern Recognition (CVPR)}, pages 7091--7100, 2020.
 \newblock \doi{10.1109/CVPR42600.2020.00712}.
 
 \bibitem[Huang et~al.(2020)Huang, Zhu, Guo, and Huang]{huang2020udp}
@@ -113,7 +114,7 @@ Junjie Huang, Zheng Zhu, Feng Guo, and Guan Huang.
 \newblock The devil is in the details: Delving into unbiased data processing
   for human pose estimation.
 \newblock In \emph{Proceedings of the IEEE/CVF Conference on Computer Vision
-  and Pattern Recognition (CVPR)}, pages 5700--5709, 2020.
+  and Pattern Recognition (CVPR)}, pages 5699--5708, 2020.
 \newblock \doi{10.1109/CVPR42600.2020.00574}.
 
 \bibitem[Ye et~al.(2024)Ye, Filippova, Lauer, Schneider, Vidal, Qiu, Mathis,
@@ -171,7 +172,7 @@ Debapriya Maji, Soyeb Nagori, Manu Mathew, and Deepak Poddar.
 \newblock {YOLO-Pose}: Enhancing {YOLO} for multi person pose estimation using
   object keypoint similarity loss.
 \newblock In \emph{Proceedings of the IEEE/CVF Conference on Computer Vision
-  and Pattern Recognition (CVPR) Workshops}, pages 2637--2646, 2022.
+  and Pattern Recognition (CVPR) Workshops}, pages 2636--2645, 2022.
 \newblock \doi{10.1109/CVPRW56347.2022.00297}.
 
 \bibitem[Kuhn(1955)]{kuhn1955hungarian}
@@ -182,7 +183,7 @@ Harold~W. Kuhn.
 \newblock \doi{10.1002/nav.3800020109}.
 
 \bibitem[Cheng et~al.(2024)Cheng, Oh, Price, Lee, and Schwing]{cheng2024cutie}
-Ho~Kei Cheng, Seoung~Wug Oh, Brian Price, Joon-Young Lee, and Alexander~G.
+Ho~Kei Cheng, Seoung~Wug Oh, Brian~L. Price, Joon-Young Lee, and Alexander~G.
   Schwing.
 \newblock Putting the object back into video object segmentation.
 \newblock In \emph{Proceedings of the IEEE/CVF Conference on Computer Vision
@@ -206,21 +207,21 @@ Xiaohan Ding, Xiangyu Zhang, Ningning Ma, Jungong Han, Guiguang Ding, and Jian
   Sun.
 \newblock {RepVGG}: Making {VGG}-style {ConvNets} great again.
 \newblock In \emph{Proceedings of the IEEE/CVF Conference on Computer Vision
-  and Pattern Recognition (CVPR)}, pages 13733--13742, 2021.
+  and Pattern Recognition (CVPR)}, pages 13728--13737, 2021.
 \newblock \doi{10.1109/CVPR46437.2021.01352}.
 
 \bibitem[Yang et~al.(2023)Yang, Zeng, Yuan, and Li]{yang2023dwpose}
 Zhendong Yang, Ailing Zeng, Chun Yuan, and Yu~Li.
 \newblock Effective whole-body pose estimation with two-stages distillation.
 \newblock In \emph{Proceedings of the IEEE/CVF International Conference on
-  Computer Vision (ICCV) Workshops}, pages 4210--4220, 2023.
+  Computer Vision (ICCV) Workshops}, pages 4212--4222, 2023.
 \newblock \doi{10.1109/ICCVW60793.2023.00455}.
 
 \bibitem[Shu et~al.(2021)Shu, Liu, Gao, Yan, and Shen]{shu2021cwd}
 Changyong Shu, Yifan Liu, Jianfei Gao, Zheng Yan, and Chunhua Shen.
 \newblock Channel-wise knowledge distillation for dense prediction.
 \newblock In \emph{Proceedings of the IEEE/CVF International Conference on
-  Computer Vision (ICCV)}, pages 5311--5320, 2021.
+  Computer Vision (ICCV)}, pages 5291--5300, 2021.
 \newblock \doi{10.1109/ICCV48922.2021.00526}.
 
 \bibitem[Furlanello et~al.(2018)Furlanello, Lipton, Tschannen, Itti, and
@@ -231,7 +232,6 @@ Tommaso Furlanello, Zachary~C. Lipton, Michael Tschannen, Laurent Itti, and
 \newblock In \emph{Proceedings of the 35th International Conference on Machine
   Learning (ICML)}, volume~80 of \emph{Proceedings of Machine Learning
   Research}, pages 1607--1616, 2018.
-\newblock \doi{10.48550/arXiv.1805.04770}.
 \newblock URL \url{https://proceedings.mlr.press/v80/furlanello18a.html}.
 
 \bibitem[Biderman et~al.(2024)Biderman, Whiteway, Hurwitz, Greenspan, Lee,
@@ -335,7 +335,7 @@ Abraham Savitzky and Marcel J.~E. Golay.
 
 \bibitem[Casiez et~al.(2012)Casiez, Roussel, and Vogel]{casiez2012oneeuro}
 G{\'e}ry Casiez, Nicolas Roussel, and Daniel Vogel.
-\newblock 1{\euroglyph} filter: A simple speed-based low-pass filter for noisy
+\newblock 1{\texteuro} filter: A simple speed-based low-pass filter for noisy
   input in interactive systems.
 \newblock In \emph{Proceedings of the SIGCHI Conference on Human Factors in
   Computing Systems (CHI)}, pages 2527--2530, 2012.
@@ -351,7 +351,7 @@ Nikhila Ravi, Valentin Gabeur, Yuan-Ting Hu, Ronghang Hu, Chaitanya Ryali,
 \newblock {SAM 2}: Segment anything in images and videos.
 \newblock In \emph{International Conference on Learning Representations
   (ICLR)}, 2025.
-\newblock \doi{10.48550/arXiv.2408.00714}.
+\newblock URL \url{https://openreview.net/forum?id=Ha6RTeWMd0}.
 
 \bibitem[Ristani et~al.(2016)Ristani, Solera, Zou, Cucchiara, and
   Tomasi]{ristani2016idf1}
@@ -389,7 +389,7 @@ Nastacia~L. Goodwin, Jia~J. Choong, Sophia Hwang, Kayla Pitts, Liana Bloom,
 Caleb Weinreb, Jonah~E. Pearl, Sherry Lin, Mohammed Abdal~Monium Osman, Libby
   Zhang, Sidharth Annapragada, Eli Conlin, Red Hoffmann, Sofia Makowska,
   Winthrop~F. Gillis, Maya Jay, Shaokai Ye, Alexander Mathis,
-  Mackenzie~Weygandt Mathis, Talmo Pereira, Scott~W. Linderman, and
+  Mackenzie~Weygandt Mathis, Talmo~D. Pereira, Scott~W. Linderman, and
   Sandeep~Robert Datta.
 \newblock {Keypoint-MoSeq}: parsing behavior by linking point tracking to pose
   dynamics.
