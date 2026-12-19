@@ -31,6 +31,10 @@ Stage 5 (``stage5``):
        directly against Sturman's 25M ResNet-50 DLC on 8-video LOVO & 4-camera LOCO 3-rater
        human behavior classification (Other, Supported, Unsupported, Grooming) with matched
        egocentric 13-KP features and matched classifiers!
+
+Note: For canonical camera-ready reproduction of disjoint-7 Sturman OFT (``OFT_38`` excluded),
+fair native 30-Hz CalMS21 Cohort A2, and Stage-6 FastPose v4 results, run
+``scripts/run_fastpose_v3_r1_revisions.py`` and ``scripts/run_fastpose_v4_edge_suite.py``.
 """
 
 from __future__ import annotations
@@ -685,47 +689,157 @@ def _pose_dataset_to_calms_array(
     """
     arr = np.full((n_frames, 2, 2, len(mars_kps)), np.nan, dtype=np.float32)
     by_f = {int(f.frame_index): f for f in ds.frames}
-    # Determine dominant two track/instance names globally
+    # Classify dataset track-naming regime:
+    # - explicit_roles ("resident" / "intruder"): fixed semantic role slots.
+    # - unlinked_rank ("mouse_1", "mouse_2", ...): raw per-frame confidence rank slots.
+    # - linked tracklets ("track_1", "track_2", ...): stateful persistent track-ID slots
+    #   that wait across temporary internal gaps (t <= track_last_frame[nm]) and chain
+    #   kinematically to a newly spawned tracklet only after a track permanently ends.
     name_counts: Dict[str, int] = {}
+    track_last_frame: Dict[str, int] = {}
     for f in ds.frames:
+        fi = int(f.frame_index)
         for inst in f.instances:
             nm = str(inst.instance_name or f"track_{inst.track_id}")
             name_counts[nm] = name_counts.get(nm, 0) + 1
-    top2 = [
-        k
-        for k, _ in sorted(name_counts.items(), key=lambda kv: kv[1], reverse=True)[:2]
-    ]
-    if "resident" in name_counts and "intruder" in name_counts:
-        top2 = ["resident", "intruder"]
+            if fi > track_last_frame.get(nm, -1):
+                track_last_frame[nm] = fi
+
+    explicit_roles = "resident" in name_counts and "intruder" in name_counts
+    unlinked_rank = (
+        not explicit_roles
+        and bool(name_counts)
+        and all(nm.startswith("mouse_") for nm in name_counts)
+    )
+    fixed_slots: Optional[List[str]] = None
+    if explicit_roles:
+        fixed_slots = ["resident", "intruder"]
+    elif unlinked_rank:
+        fixed_slots = ["mouse_1", "mouse_2"]
+
+    min_track_len = 5 if n_frames >= 30 else 1
+
+    def _inst_cent(inst: PoseInstance) -> Optional[np.ndarray]:
+        pts = [
+            (float(pt.x), float(pt.y))
+            for kname in mars_kps
+            if (pt := inst.keypoints.get(kname)) is not None and pt.is_valid
+        ]
+        if not pts:
+            return None
+        return np.mean(np.asarray(pts, dtype=np.float32), axis=0)
+
+    slot_track: List[Optional[str]] = [None, None]
+    slot_last_cent: List[Optional[np.ndarray]] = [None, None]
 
     for t in range(n_frames):
+        # Release any linked tracklet whose final frame has strictly passed.
+        if fixed_slots is None:
+            for s_idx in (0, 1):
+                cur_nm = slot_track[s_idx]
+                if cur_nm is not None and t > track_last_frame.get(cur_nm, -1):
+                    slot_track[s_idx] = None
+
         fr = by_f.get(t)
         if fr is None or not fr.instances:
             continue
         assigned: Dict[int, PoseInstance] = {}
+        unassigned: List[Tuple[str, PoseInstance]] = []
+
+        # 1. Match instances continuing the active track/role in each slot.
         for inst in fr.instances:
             nm = str(inst.instance_name or f"track_{inst.track_id}")
-            if nm in top2:
-                slot = top2.index(nm)
-                if slot not in assigned:
-                    assigned[slot] = inst
-        # Fallback if names weren't in top2 (e.g. raw unlinked frames)
-        if not assigned:
-            for slot, inst in enumerate(fr.instances[:2]):
-                assigned[slot] = inst
+            matched_slot: Optional[int] = None
+            if fixed_slots is not None:
+                if nm in fixed_slots:
+                    s_idx = fixed_slots.index(nm)
+                    if s_idx not in assigned:
+                        matched_slot = s_idx
+            else:
+                for s_idx in (0, 1):
+                    if s_idx not in assigned and slot_track[s_idx] == nm:
+                        matched_slot = s_idx
+                        break
+            if matched_slot is not None:
+                assigned[matched_slot] = inst
+            else:
+                unassigned.append((nm, inst))
+
+        # 2. Chain genuine tracklets into genuinely vacated slots (slot_track[s_idx] is None)
+        #    by kinematic proximity, ignoring ephemeral <min_track_len ghost blips.
+        if fixed_slots is None and unassigned:
+            vacated_slots = [
+                s_idx
+                for s_idx in (0, 1)
+                if s_idx not in assigned and slot_track[s_idx] is None
+            ]
+            valid_unassigned = [
+                (nm, inst)
+                for nm, inst in unassigned
+                if name_counts.get(nm, 0) >= min_track_len and nm not in slot_track
+            ]
+            # Sort candidates by descending track duration so dominant tracks claim first on frame 0
+            valid_unassigned.sort(
+                key=lambda pair: name_counts.get(pair[0], 0), reverse=True
+            )
+            if len(vacated_slots) == 1 and valid_unassigned:
+                s_idx = vacated_slots[0]
+                ref_c = slot_last_cent[s_idx]
+                if ref_c is not None:
+                    best_i = min(
+                        range(len(valid_unassigned)),
+                        key=lambda idx_u: float(
+                            np.linalg.norm(c - ref_c)
+                            if (c := _inst_cent(valid_unassigned[idx_u][1])) is not None
+                            else 1e9
+                        ),
+                    )
+                else:
+                    best_i = 0
+                nm_u, inst_u = valid_unassigned[best_i]
+                assigned[s_idx] = inst_u
+                slot_track[s_idx] = nm_u
+            elif len(vacated_slots) == 2 and valid_unassigned:
+                cand = valid_unassigned[:2]
+                if (
+                    len(cand) == 2
+                    and slot_last_cent[0] is not None
+                    and slot_last_cent[1] is not None
+                ):
+                    c0 = _inst_cent(cand[0][1])
+                    c1 = _inst_cent(cand[1][1])
+                    if c0 is not None and c1 is not None:
+                        d_keep = float(
+                            np.linalg.norm(c0 - slot_last_cent[0])
+                            + np.linalg.norm(c1 - slot_last_cent[1])
+                        )
+                        d_swap = float(
+                            np.linalg.norm(c1 - slot_last_cent[0])
+                            + np.linalg.norm(c0 - slot_last_cent[1])
+                        )
+                        if d_swap < d_keep:
+                            cand = [cand[1], cand[0]]
+                for s_idx, (nm_u, inst_u) in zip(vacated_slots, cand):
+                    assigned[s_idx] = inst_u
+                    slot_track[s_idx] = nm_u
+
         for slot, inst in assigned.items():
+            c_now = _inst_cent(inst)
+            if c_now is not None:
+                slot_last_cent[slot] = c_now
             for ki, kname in enumerate(mars_kps):
                 pt = inst.keypoints.get(kname)
                 if pt is not None and pt.is_valid:
                     arr[t, slot, 0, ki] = float(pt.x)
                     arr[t, slot, 1, ki] = float(pt.y)
 
-    # Forward-fill then backward-fill missing frames per slot/keypoint
+    # Bounded interpolation/fill across brief missed frames per slot/keypoint
     for slot in range(2):
         for ax in range(2):
             for ki in range(len(mars_kps)):
                 s = (
                     pd.Series(arr[:, slot, ax, ki])
+                    .interpolate(method="linear", limit=15, limit_direction="forward")
                     .ffill()
                     .bfill()
                     .fillna(0.0)
@@ -1306,6 +1420,15 @@ def _run_cohort_b_trimouse_identical_cutie(stage_dir: Path) -> Dict[str, Any]:
                     )
                 )
 
+            raw_fnums = [_parse_frame_num(str(r)) for r in clip_rows]
+            dts = [
+                int(raw_fnums[i + 1] - raw_fnums[i]) for i in range(len(raw_fnums) - 1)
+            ]
+            clip_rgbs: List[np.ndarray] = []
+            for r_idx in clip_rows:
+                bgr_c = cv2.imread(str(vdir / Path(r_idx).name), cv2.IMREAD_COLOR)
+                clip_rgbs.append(cv2.cvtColor(bgr_c, cv2.COLOR_BGR2RGB))
+
             raw_ds = PoseDataset(
                 frames=pred_frames,
                 keypoints=list(MADLC_TRIMOUSE_KPS),
@@ -1314,6 +1437,53 @@ def _run_cohort_b_trimouse_identical_cutie(stage_dir: Path) -> Dict[str, Any]:
                 multi_animal=True,
             )
             mot_ds = link_pose_tracks_hungarian(raw_ds, max_animals=3)
+            from annolid.pose.temporal import (
+                _compute_cooccur_separability,
+                extract_pose_appearance_features,
+                pose_appearance_distance,
+            )
+
+            vor_embs: Dict[int, List[Optional[np.ndarray]]] = {
+                int(fr_f.frame_index): extract_pose_appearance_features(
+                    rgb_f, fr_f.instances, edges=tri_schema.base_edges()
+                )
+                for rgb_f, fr_f in zip(clip_rgbs, raw_ds.frames)
+            }
+            cooccur_dists_b: List[float] = []
+            for fr_f in raw_ds.frames:
+                embs_f = vor_embs.get(int(fr_f.frame_index), [])
+                cents_v: List[Optional[Tuple[float, float]]] = []
+                for inst_v in fr_f.instances:
+                    pts_v = [
+                        (float(p.x), float(p.y))
+                        for p in inst_v.keypoints.values()
+                        if p is not None and p.is_valid
+                    ]
+                    cents_v.append(
+                        (
+                            float(np.mean([p[0] for p in pts_v])),
+                            float(np.mean([p[1] for p in pts_v])),
+                        )
+                        if pts_v
+                        else None
+                    )
+                for i_v in range(len(embs_f)):
+                    for j_v in range(i_v + 1, len(embs_f)):
+                        ci_v, cj_v = cents_v[i_v], cents_v[j_v]
+                        ei_v, ej_v = embs_f[i_v], embs_f[j_v]
+                        if (
+                            ci_v is not None
+                            and cj_v is not None
+                            and ei_v is not None
+                            and ej_v is not None
+                            and float(np.hypot(ci_v[0] - cj_v[0], ci_v[1] - cj_v[1]))
+                            >= 90.0
+                        ):
+                            cooccur_dists_b.append(pose_appearance_distance(ei_v, ej_v))
+            vor_med_dist, vor_sep_scale = _compute_cooccur_separability(cooccur_dists_b)
+            vor_ds = link_pose_tracks_hungarian(
+                raw_ds, max_animals=3, frame_embeddings=vor_embs
+            )
             # Persist clip poses + Cutie polygon masks to exercise exact production CutiePoseID code!
             clip_work = stage_dir / f"tri_clip_{vname}_{ci}"
             raw_dir = clip_work / "poses_raw"
@@ -1440,43 +1610,122 @@ def _run_cohort_b_trimouse_identical_cutie(stage_dir: Path) -> Dict[str, Any]:
 
             r_ok, n_a = _clip_id_acc(raw_ds, use_semantic_names=False)
             m_ok, _ = _clip_id_acc(mot_ds, use_semantic_names=False)
+            v_ok, _ = _clip_id_acc(vor_ds, use_semantic_names=False)
             c_ok, _ = _clip_id_acc(cutie_corr_ds, use_semantic_names=True)
             tot_assign += n_a
             raw_id_ok += r_ok
             motion_id_ok += m_ok
             cutie_id_ok += c_ok
 
-            # Controlled swap injection at mid-clip (swap mus1 <-> mus2 in Cutie masks from mid onward)
-            mid_f = len(clip_rows) // 2
-            swapped_masks: Dict[int, Dict[str, np.ndarray]] = {}
-            for f_i, mdict in cutie_masks_by_f.items():
-                if f_i >= mid_f:
-                    swapped_masks[f_i] = {
-                        (
-                            "mus2" if nm == "mus1" else ("mus1" if nm == "mus2" else nm)
-                        ): bm
-                        for nm, bm in mdict.items()
-                    }
+            # Ecologically valid pose-track swap injection against intact Cutie masks:
+            # Find the closest-contact frame in interior [2, len-2] and swap the two closest
+            # linked pose tracks from swap_f onward, then test tight onset localization
+            # (|frame_start - swap_f| <= 2) and post-audit pose auto-repair to 100%!
+            cand_frames = list(range(2, max(3, len(clip_rows) - 2)))
+            best_pair_by_f: Dict[int, Tuple[float, str, str]] = {}
+            for f_idx in cand_frames:
+                insts_f = mot_ds.frames[f_idx].instances
+                cents_f: List[Tuple[str, np.ndarray]] = []
+                for inst_f in insts_f:
+                    pts_f = [
+                        (p.x, p.y)
+                        for p in inst_f.keypoints.values()
+                        if p is not None and p.is_valid
+                    ]
+                    if pts_f:
+                        cents_f.append(
+                            (
+                                str(inst_f.instance_name or f"track_{inst_f.track_id}"),
+                                np.mean(pts_f, axis=0),
+                            )
+                        )
+                if len(cents_f) >= 2:
+                    min_d = 1e9
+                    pair_nm = (cents_f[0][0], cents_f[1][0])
+                    for a_i in range(len(cents_f)):
+                        for b_i in range(a_i + 1, len(cents_f)):
+                            d_ab = float(
+                                np.linalg.norm(cents_f[a_i][1] - cents_f[b_i][1])
+                            )
+                            if d_ab < min_d:
+                                min_d = d_ab
+                                pair_nm = (cents_f[a_i][0], cents_f[b_i][0])
+                    best_pair_by_f[f_idx] = (min_d, pair_nm[0], pair_nm[1])
+
+            if best_pair_by_f:
+                swap_f = min(best_pair_by_f.keys(), key=lambda k: best_pair_by_f[k][0])
+                swap_min_dist_px, sw_a, sw_b = best_pair_by_f[swap_f]
+            else:
+                swap_f = len(clip_rows) // 2
+                swap_min_dist_px, sw_a, sw_b = 0.0, "track_1", "track_2"
+
+            swapped_pose_frames: List[PoseFrame] = []
+            for fr_m in mot_ds.frames:
+                f_i = int(fr_m.frame_index)
+                if f_i < swap_f:
+                    swapped_pose_frames.append(fr_m)
                 else:
-                    swapped_masks[f_i] = mdict
-            sw_dir = clip_work / "masks_swapped"
-            _write_cutie_mask_dir(swapped_masks, sw_dir)
-            sw_audit = correct_pose_ids_with_cutie_masks(
-                sw_dir, raw_dir, pose_schema=tri_schema, config=CutiePoseIDConfig()
-            )
-            sw_hit = any(
-                any(
-                    "swap" in str(fl).lower()
-                    for fl in (
-                        *(sp.issue_codes or ()),
-                        str(sp.primary_issue or ""),
-                        str(sp.kind or ""),
+                    new_insts: List[PoseInstance] = []
+                    for inst_m in fr_m.instances:
+                        nm_m = str(inst_m.instance_name or f"track_{inst_m.track_id}")
+                        if nm_m == sw_a:
+                            new_nm = sw_b
+                        elif nm_m == sw_b:
+                            new_nm = sw_a
+                        else:
+                            new_nm = nm_m
+                        new_insts.append(
+                            PoseInstance(
+                                instance_name=new_nm,
+                                keypoints=dict(inst_m.keypoints),
+                                track_id=inst_m.track_id,
+                                score=inst_m.score,
+                                is_predicted=True,
+                            )
+                        )
+                    swapped_pose_frames.append(
+                        PoseFrame(
+                            frame_index=f_i,
+                            instances=new_insts,
+                            image_width=fr_m.image_width,
+                            image_height=fr_m.image_height,
+                        )
                     )
-                )
-                and sp.frame_start <= mid_f + 2
-                and sp.frame_end >= mid_f - 2
+            swapped_mot_ds = PoseDataset(
+                frames=swapped_pose_frames,
+                keypoints=list(MADLC_TRIMOUSE_KPS),
+                edges=list(tri_schema.base_edges()),
+                symmetry_pairs=list(MADLC_TRIMOUSE_SYMS),
+                multi_animal=True,
+            )
+            pre_repair_ok, _ = _clip_id_acc(swapped_mot_ds, use_semantic_names=False)
+            sw_pose_dir = clip_work / "poses_swapped_linked"
+            sw_repaired_dir = clip_work / "poses_swapped_repaired"
+            write_pose_to_labelme_dir(
+                swapped_mot_ds,
+                sw_pose_dir,
+                overwrite=True,
+                pose_schema_override=tri_schema,
+                prefix_labels_with_instance=True,
+            )
+            sw_audit = correct_pose_ids_with_cutie_masks(
+                mask_dir,
+                sw_pose_dir,
+                pose_schema=tri_schema,
+                config=CutiePoseIDConfig(auto_rescue_chimeras=False),
+                apply_changes=True,
+                output_path=sw_repaired_dir,
+            )
+            repaired_ds = read_pose_dataset(
+                sw_repaired_dir, source_format="labelme", pose_schema=tri_schema
+            )
+            repaired_ok, _ = _clip_id_acc(repaired_ds, use_semantic_names=True)
+            sw_onset_hit = any(
+                abs(int(sp.frame_start) - int(swap_f)) <= 2
                 for sp in sw_audit.audit_spans
             )
+            sw_repaired_100 = bool(repaired_ok == n_a and pre_repair_ok < n_a)
+            sw_hit = bool(sw_onset_hit and sw_repaired_100)
             if sw_hit:
                 swap_detected_count += 1
 
@@ -1485,10 +1734,27 @@ def _run_cohort_b_trimouse_identical_cutie(stage_dir: Path) -> Dict[str, Any]:
                     "clip": f"{vname}_clip{ci}",
                     "n_frames": len(clip_rows),
                     "n_assignments": n_a,
+                    "raw_frame_span": [int(raw_fnums[0]), int(raw_fnums[-1])],
+                    "inter_frame_dts": dts,
+                    "max_dt_frames": max(dts) if dts else 1,
+                    "is_strictly_contiguous_dt1": bool(all(d == 1 for d in dts)),
                     "raw_id_acc": round(r_ok / max(1, n_a), 4),
                     "motion_id_acc": round(m_ok / max(1, n_a), 4),
+                    "voronoi_reid_id_acc": round(v_ok / max(1, n_a), 4),
+                    "voronoi_cooccur_median_dist": round(float(vor_med_dist), 4),
+                    "voronoi_sep_scale": round(float(vor_sep_scale), 4),
                     "cutie_pose_id_acc": round(c_ok / max(1, n_a), 4),
                     "n_audit_spans": len(audit_rep.audit_spans),
+                    "swap_injected_frame": int(swap_f),
+                    "swap_min_pair_dist_px": round(float(swap_min_dist_px), 1),
+                    "swapped_linked_pre_repair_acc": round(
+                        pre_repair_ok / max(1, n_a), 4
+                    ),
+                    "swapped_linked_post_cutie_repair_acc": round(
+                        repaired_ok / max(1, n_a), 4
+                    ),
+                    "swap_onset_within_2f": bool(sw_onset_hit),
+                    "swap_auto_repaired_to_100pct": bool(sw_repaired_100),
                     "injected_swap_detected_at_mid": bool(sw_hit),
                 }
             )

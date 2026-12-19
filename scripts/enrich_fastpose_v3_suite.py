@@ -62,7 +62,11 @@ from scripts.run_fastpose_v3_publication_suite import (  # noqa: E402
 
 
 def _per_frame_oks_and_pck10(
-    gt_ds: PoseDataset, pred_ds: PoseDataset, eval_kps: Sequence[str]
+    gt_ds: PoseDataset,
+    pred_ds: PoseDataset,
+    eval_kps: Sequence[str],
+    *,
+    bbox_areas_by_frame: Mapping[int, Sequence[float]] | None = None,
 ) -> Tuple[Dict[int, float], Dict[int, float]]:
     pred_by_f = {int(f.frame_index): f for f in pred_ds.frames}
     pf_oks: Dict[int, float] = {}
@@ -74,6 +78,11 @@ def _per_frame_oks_and_pck10(
             continue
         pfr = pred_by_f.get(fi)
         pr_list = list(pfr.instances) if pfr is not None else []
+        f_areas = (
+            list(bbox_areas_by_frame.get(fi, []))
+            if bbox_areas_by_frame is not None
+            else []
+        )
         matched: Dict[int, int] = {}
         if pr_list:
             cost: List[List[float | None]] = [
@@ -101,11 +110,17 @@ def _per_frame_oks_and_pck10(
         for gi, g in enumerate(gt_list):
             xs = [float(g.keypoints[k].x) for k in eval_kps if k in g.keypoints]
             ys = [float(g.keypoints[k].y) for k in eval_kps if k in g.keypoints]
-            area = max(
-                64.0,
-                max(4.0, (max(xs) - min(xs)) if xs else 20.0)
-                * max(4.0, (max(ys) - min(ys)) if ys else 20.0),
+            area = (
+                float(f_areas[gi])
+                if gi < len(f_areas) and float(f_areas[gi]) > 1.0
+                else 0.0
             )
+            if area <= 1.0:
+                area = max(
+                    64.0,
+                    max(4.0, (max(xs) - min(xs)) if xs else 20.0)
+                    * max(4.0, (max(ys) - min(ys)) if ys else 20.0),
+                )
             if "nose" in g.keypoints and "tail_base" in g.keypoints:
                 bl = max(
                     20.0,
@@ -153,10 +168,13 @@ def _paired_frame_test(
     p_w = 1.0 if np.allclose(diff, 0.0) else float(wilcoxon(diff).pvalue)
     return {
         "n_paired": len(keys),
+        "n_clusters": len(grp_a),
         "mean_a": round(float(np.mean([ma[k] for k in keys])), 4),
         "mean_b": round(float(np.mean([mb[k] for k in keys])), 4),
         "delta": round(float(boot["delta"]), 4),
         "ci95": [round(float(boot["ci95_lo"]), 4), round(float(boot["ci95_hi"]), 4)],
+        "p_boot": float(boot["p_boot"]),
+        "p_sign_flip": float(boot["p_sign_flip"]),
         "p_wilcoxon": float(p_w),
     }
 

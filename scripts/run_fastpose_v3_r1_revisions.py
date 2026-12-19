@@ -177,14 +177,23 @@ STURMAN_DISJOINT_7_MICE = tuple(m for m in STURMAN_VIDEO_MICE if m != "OFT_38")
 
 
 def _find_oft38_overlapping_names(tvm: Mapping[str, Any]) -> List[str]:
-    """Identify exact pixel-matched TVM5K OFT frames from Sturman OFT_38.mp4."""
+    """Scan ALL 8 Sturman OFT .mp4 videos for exact pixel-matched TVM5K Bohacek OFT frames.
+
+    Verifies programmatically that OFT_38.mp4 is the sole overlapping video (13 frames)
+    and that all 7 STURMAN_DISJOINT_7_MICE videos have zero overlapping mouse frames.
+    """
     cache = REV_DIR / "oft38_overlap_audit.json"
     if cache.is_file():
-        return list(json.loads(cache.read_text(encoding="utf-8"))["oft38_exact_names"])
+        cached = json.loads(cache.read_text(encoding="utf-8"))
+        if "per_video_overlap_counts" in cached:
+            return list(cached["oft38_exact_names"])
 
-    cap = cv2.VideoCapture(str(STURMAN_OFT_DIR / "videos" / "OFT_38.mp4"))
+    per_vid_counts: Dict[str, int] = {}
+    per_vid_min_crop_l1: Dict[str, float] = {}
     exact_names: List[str] = []
     details: List[Dict[str, Any]] = []
+
+    preloaded: List[Tuple[str, int, np.ndarray, Tuple[int, int, int, int]]] = []
     for s in tvm["oft_13kp_all"]:
         assert s.image_path is not None
         m = re.match(r"img(\d+)_", s.image_path.name)
@@ -200,37 +209,60 @@ def _find_oft38_overlapping_names(tvm: Mapping[str, Any]) -> List[str]:
         y0 = max(0, int(valid[:, 1].min()) - 15)
         x1 = min(im.shape[1], int(valid[:, 0].max()) + 15)
         y1 = min(im.shape[0], int(valid[:, 1].max()) + 15)
-        cap.set(cv2.CAP_PROP_POS_FRAMES, fnum)
-        ok, fr = cap.read()
-        if not ok:
-            continue
-        g = cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY)
-        if g.shape != im.shape:
-            continue
-        crop_l1 = float(
-            np.mean(
-                np.abs(
-                    g[y0:y1, x0:x1].astype(np.float32)
-                    - im[y0:y1, x0:x1].astype(np.float32)
+        preloaded.append((s.image_path.name, fnum, im, (x0, y0, x1, y1)))
+
+    for mid in STURMAN_VIDEO_MICE:
+        cap = cv2.VideoCapture(str(STURMAN_OFT_DIR / "videos" / f"{mid}.mp4"))
+        v_hits = 0
+        min_c_l1 = 999.0
+        for s_name, fnum, im, (x0, y0, x1, y1) in preloaded:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, fnum)
+            ok, fr = cap.read()
+            if not ok:
+                continue
+            g = cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY)
+            if g.shape != im.shape:
+                continue
+            crop_l1 = float(
+                np.mean(
+                    np.abs(
+                        g[y0:y1, x0:x1].astype(np.float32)
+                        - im[y0:y1, x0:x1].astype(np.float32)
+                    )
                 )
             )
-        )
-        full_l1 = float(np.mean(np.abs(g.astype(np.float32) - im.astype(np.float32))))
-        if crop_l1 < 5.0 and full_l1 < 2.0:
-            exact_names.append(s.image_path.name)
-            details.append(
-                {
-                    "name": s.image_path.name,
-                    "frame_num": fnum,
-                    "crop_l1": round(crop_l1, 3),
-                    "full_l1": round(full_l1, 3),
-                }
+            full_l1 = float(
+                np.mean(np.abs(g.astype(np.float32) - im.astype(np.float32)))
             )
-    cap.release()
+            min_c_l1 = min(min_c_l1, crop_l1)
+            if crop_l1 < 5.0 and full_l1 < 2.0:
+                v_hits += 1
+                if mid == "OFT_38":
+                    exact_names.append(s_name)
+                details.append(
+                    {
+                        "video": mid,
+                        "name": s_name,
+                        "frame_num": fnum,
+                        "crop_l1": round(crop_l1, 3),
+                        "full_l1": round(full_l1, 3),
+                    }
+                )
+        cap.release()
+        per_vid_counts[mid] = v_hits
+        per_vid_min_crop_l1[mid] = round(min_c_l1, 3)
+        if mid in STURMAN_DISJOINT_7_MICE:
+            assert v_hits == 0, (
+                f"Unexpected TVM5K overlap in disjoint video {mid}: {v_hits}"
+            )
+
     save_json_clean(
         cache,
         {
             "total_tvm5k_oft_frames": len(tvm["oft_13kp_all"]),
+            "scanned_videos": list(STURMAN_VIDEO_MICE),
+            "per_video_overlap_counts": per_vid_counts,
+            "per_video_min_crop_l1": per_vid_min_crop_l1,
             "oft38_exact_count": len(exact_names),
             "oft38_exact_names": sorted(exact_names),
             "details": details,
@@ -1385,13 +1417,27 @@ def _eval_lovo_with_per_group(
             yt, yp, labels=list(range(len(class_names))), average=None, zero_division=0
         )
         per_group_f1: Dict[str, float] = {}
+        per_group_f1_all_labels: Dict[str, float] = {}
         for g in groups:
             m = np.array([c == g for c in all_cl])
+            present_lbls = sorted(set(yt[m].tolist()))
             per_group_f1[g] = round(
+                float(
+                    f1_score(
+                        yt[m],
+                        yp[m],
+                        labels=present_lbls,
+                        average="macro",
+                        zero_division=0,
+                    )
+                ),
+                4,
+            )
+            per_group_f1_all_labels[g] = round(
                 float(f1_score(yt[m], yp[m], average="macro", zero_division=0)), 4
             )
         g_vals = list(per_group_f1.values())
-        # Per-group behavioral time-budget correlation (non-background fraction, class > 0)
+        # Per-group behavioral time-budget correlation & per-class time-budget MAE
         bg_idx = 0
         for ci_bg, cn_bg in enumerate(class_names):
             if cn_bg.lower() == "other":
@@ -1399,6 +1445,16 @@ def _eval_lovo_with_per_group(
                 break
         tb_true = []
         tb_pred = []
+        per_cls_tb_mae: Dict[str, float] = {}
+        for ci_c, cn_c in enumerate(class_names):
+            errs_c = [
+                abs(
+                    float(np.mean(yt[np.array([c == g for c in all_cl])] == ci_c))
+                    - float(np.mean(yp[np.array([c == g for c in all_cl])] == ci_c))
+                )
+                for g in groups
+            ]
+            per_cls_tb_mae[cn_c] = round(float(np.mean(errs_c)), 4)
         for g in groups:
             m = np.array([c == g for c in all_cl])
             tb_true.append(float(np.mean(yt[m] != bg_idx)))
@@ -1418,6 +1474,8 @@ def _eval_lovo_with_per_group(
                 float(np.std(g_vals, ddof=1)) if len(g_vals) > 1 else 0.0, 4
             ),
             "per_group_f1": per_group_f1,
+            "per_group_f1_unfiltered_labels": per_group_f1_all_labels,
+            "per_class_time_budget_mae": per_cls_tb_mae,
             "time_budget_corr_r": round(tb_r, 4),
         }
     return res

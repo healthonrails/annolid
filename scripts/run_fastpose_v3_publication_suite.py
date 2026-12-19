@@ -23,6 +23,10 @@ Stage 3 (``stage3``): Zero-Val-Leakage Few-Shot Continual Adaptation (3 seeds, d
     ``last.pt``, ZERO extra target validation frames) on DLC-Openfield (N=10), official
     maDLC Tri-Mouse Leave-Videos-Out (N=5, 15 on 5 train videos -> 3 unseen test videos),
     Golden Lab WhiteMice (N=10), and external Caltech MARS (N=10, 50).
+
+Note: For canonical camera-ready reproduction of guard-banded WhiteMice*, 12-epoch CLE+QAT,
+disjoint-7 Sturman OFT, and Stage-6 FastPose v4 results, run ``scripts/run_fastpose_v3_r1_revisions.py``
+and ``scripts/run_fastpose_v4_edge_suite.py`` afterward.
 """
 
 from __future__ import annotations
@@ -196,6 +200,7 @@ def _train_and_eval_yolo11n_pose(
     seed: int = 42,
     device: str = "cpu",
     eval_kwargs: Mapping[str, Any],
+    extra_train_kwargs: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Train COCO-pretrained YOLO11n-Pose (2.91M) with ZERO validation leakage (eval last.pt)."""
     cache_json = run_dir / "eval_cache.json"
@@ -297,6 +302,7 @@ def _train_and_eval_yolo11n_pose(
         degrees=180.0,
         flipud=0.5,
         fliplr=0.5,
+        **(dict(extra_train_kwargs) if extra_train_kwargs else {}),
     )
     train_s = time.perf_counter() - t0
 
@@ -400,7 +406,11 @@ def _run_fastpose_train_eval(
     if cache_json.is_file():
         return json.loads(cache_json.read_text(encoding="utf-8"))
 
-    ckpt = run_dir / "best.pt"
+    ckpt = (
+        run_dir / "last.pt"
+        if (not train_cfg.select_best_on_val and (run_dir / "last.pt").is_file())
+        else run_dir / "best.pt"
+    )
     onnx_fp32 = run_dir / "best.onnx"
     if not ckpt.is_file():
         res = train_fastpose(
@@ -481,17 +491,18 @@ def _run_fastpose_train_eval(
                 ckpt,
                 qat_dir,
                 train_samples=train_samples,
-                val_samples=train_samples[:24],
+                val_samples=[],
                 config=FastPoseQATConfig(
-                    epochs=10,
-                    batch_size=16,
-                    lr=3e-4,
+                    epochs=12,
+                    batch_size=8,
+                    lr=4e-4,
                     device=train_cfg.device,
                     seed=train_cfg.seed,
                     apply_cle=True,
                     quantize_output_heads=False,
                     kd_weight=0.5,
                     exclude_heads_only_onnx=True,
+                    select_best_on_val=False,
                 ),
             )
             if qat_res.int8_a8w8_onnx_path is not None:

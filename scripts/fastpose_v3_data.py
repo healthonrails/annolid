@@ -785,6 +785,22 @@ def evaluate_comprehensive_pose(
     contact_rec: Dict[str, List[int]] = {"close_lt100": [], "sep_ge100": []}
     implant_errs: Dict[str, List[float]] = {"implant_yes": [], "implant_no": []}
     implant_pck: Dict[str, List[int]] = {"implant_yes": [], "implant_no": []}
+    implant_pck_matched: Dict[str, List[int]] = {"implant_yes": [], "implant_no": []}
+    implant_res_ant_errs: Dict[str, List[float]] = {"implant_yes": [], "implant_no": []}
+    implant_res_ant_pck: Dict[str, List[int]] = {"implant_yes": [], "implant_no": []}
+    _ant_kps = frozenset({"nose", "left_ear", "right_ear", "neck"})
+    _mars_sigmas = {
+        "nose": 0.039,
+        "left_ear": 0.045,
+        "right_ear": 0.045,
+        "neck": 0.042,
+        "left_hip": 0.085,
+        "right_hip": 0.085,
+        "tail_base": 0.056,
+    }
+    _is_mars_7kp = set(eval_keypoints) == set(_mars_sigmas.keys())
+    greedy_frame_mats: List[Tuple[List[float], np.ndarray]] = []
+    mars_sigma_frame_mats: List[Tuple[List[float], np.ndarray]] = []
 
     for fgt in sub_gt.frames:
         fi = int(fgt.frame_index)
@@ -894,6 +910,15 @@ def evaluate_comprehensive_pose(
                 if c_key is not None:
                     contact_pck[c_key].extend([0] * n_k)
                     contact_rec[c_key].append(0)
+                if imp_key is not None:
+                    implant_pck[imp_key].extend([0] * n_k)
+                    if coat == "black":
+                        n_ant = sum(
+                            1
+                            for k in eval_keypoints
+                            if k in g_inst.keypoints and k in _ant_kps
+                        )
+                        implant_res_ant_pck[imp_key].extend([0] * n_ant)
                 continue
 
             matched_gt_inst += 1
@@ -938,6 +963,9 @@ def evaluate_comprehensive_pose(
                         contact_pck[c_key].append(0)
                     if imp_key is not None:
                         implant_pck[imp_key].append(0)
+                        implant_pck_matched[imp_key].append(0)
+                        if coat == "black" and k in _ant_kps:
+                            implant_res_ant_pck[imp_key].append(0)
                     continue
                 dx = float(p_inst.keypoints[k].x - g_inst.keypoints[k].x)
                 dy = float(p_inst.keypoints[k].y - g_inst.keypoints[k].y)
@@ -963,9 +991,91 @@ def evaluate_comprehensive_pose(
                 if imp_key is not None:
                     implant_errs[imp_key].append(d)
                     implant_pck[imp_key].append(hit)
+                    implant_pck_matched[imp_key].append(hit)
+                    if coat == "black" and k in _ant_kps:
+                        implant_res_ant_errs[imp_key].append(d)
+                        implant_res_ant_pck[imp_key].append(hit)
 
             oks_val = float(np.mean(inst_oks_terms)) if inst_oks_terms else 0.0
             oks_pairs_bbox.append((float(p_inst.score or 1.0), oks_val))
+
+        # Also accumulate pycocotools-style score-sorted greedy OKS matrices per frame
+        if pr_list:
+            pr_order = sorted(
+                range(len(pr_list)),
+                key=lambda idx_p: float(pr_list[idx_p].score or 0.5),
+                reverse=True,
+            )
+            p_scores = [float(pr_list[idx_p].score or 0.5) for idx_p in pr_order]
+            g_areas_f: List[float] = []
+            for gi, g_inst in enumerate(gt_list):
+                a_g = (
+                    float(areas[gi])
+                    if gi < len(areas) and float(areas[gi]) > 1.0
+                    else 0.0
+                )
+                if a_g <= 1.0:
+                    xs_g = [
+                        float(g_inst.keypoints[k].x)
+                        for k in eval_keypoints
+                        if k in g_inst.keypoints
+                    ]
+                    ys_g = [
+                        float(g_inst.keypoints[k].y)
+                        for k in eval_keypoints
+                        if k in g_inst.keypoints
+                    ]
+                    a_g = max(
+                        64.0,
+                        max(4.0, (max(xs_g) - min(xs_g)) if xs_g else 20.0)
+                        * max(4.0, (max(ys_g) - min(ys_g)) if ys_g else 20.0),
+                    )
+                g_areas_f.append(a_g)
+            mat_010 = np.zeros((len(pr_order), len(gt_list)), dtype=np.float64)
+            mat_msig = (
+                np.zeros((len(pr_order), len(gt_list)), dtype=np.float64)
+                if _is_mars_7kp
+                else None
+            )
+            for row_i, pi in enumerate(pr_order):
+                p_inst = pr_list[pi]
+                for gi, g_inst in enumerate(gt_list):
+                    t_010: List[float] = []
+                    t_ms: List[float] = []
+                    for k in eval_keypoints:
+                        if k not in g_inst.keypoints:
+                            continue
+                        if k not in p_inst.keypoints:
+                            t_010.append(0.0)
+                            if mat_msig is not None:
+                                t_ms.append(0.0)
+                            continue
+                        dx_k = float(p_inst.keypoints[k].x - g_inst.keypoints[k].x)
+                        dy_k = float(p_inst.keypoints[k].y - g_inst.keypoints[k].y)
+                        d2_k = dx_k * dx_k + dy_k * dy_k
+                        t_010.append(
+                            float(
+                                oks_from_squared_error(
+                                    d2_k, area=g_areas_f[gi], sigma=0.10
+                                )
+                            )
+                        )
+                        if mat_msig is not None:
+                            t_ms.append(
+                                float(
+                                    oks_from_squared_error(
+                                        d2_k,
+                                        area=g_areas_f[gi],
+                                        sigma=_mars_sigmas[k],
+                                    )
+                                )
+                            )
+                    mat_010[row_i, gi] = float(np.mean(t_010)) if t_010 else 0.0
+                    if mat_msig is not None:
+                        mat_msig[row_i, gi] = float(np.mean(t_ms)) if t_ms else 0.0
+            greedy_frame_mats.append((p_scores, mat_010))
+            if mat_msig is not None:
+                mars_sigma_frame_mats.append((p_scores, mat_msig))
 
         # Extra false positive predictions count as unmatched in COCO OKS
         matched_pr = set(matched_map.values())
@@ -1000,6 +1110,52 @@ def evaluate_comprehensive_pose(
         aps.append(ap_t / 101.0)
     bbox_map_010 = float(np.mean(aps)) if aps else 0.0
     bbox_ap50_010 = float(aps[0]) if aps else 0.0
+
+    def _compute_coco_greedy_map(
+        frame_mats: Sequence[Tuple[List[float], np.ndarray]],
+    ) -> float:
+        if total_gt_inst <= 0 or not frame_mats:
+            return 0.0
+        g_aps: List[float] = []
+        for thr in np.linspace(0.50, 0.95, 10):
+            det_records: List[Tuple[float, float]] = []
+            for p_scores_f, omat in frame_mats:
+                claimed_gt: set[int] = set()
+                for row_i, sc_val in enumerate(p_scores_f):
+                    best_g = -1
+                    best_o = float(thr)
+                    for gi in range(omat.shape[1]):
+                        if gi in claimed_gt:
+                            continue
+                        ov = float(omat[row_i, gi])
+                        if ov >= best_o:
+                            best_o = ov
+                            best_g = gi
+                    if best_g >= 0:
+                        claimed_gt.add(best_g)
+                        det_records.append((sc_val, 1.0))
+                    else:
+                        det_records.append((sc_val, 0.0))
+            det_records.sort(key=lambda x: x[0], reverse=True)
+            tp = np.array([v for _s, v in det_records], dtype=np.float64)
+            fp = 1.0 - tp
+            tp_c = np.cumsum(tp)
+            fp_c = np.cumsum(fp)
+            rec = tp_c / float(total_gt_inst)
+            prec = tp_c / np.maximum(tp_c + fp_c, 1e-12)
+            for idx_p in range(len(prec) - 2, -1, -1):
+                prec[idx_p] = max(prec[idx_p], prec[idx_p + 1])
+            ap_t = 0.0
+            for r_t in recall_pts:
+                m = prec[rec >= r_t]
+                ap_t += float(m.max()) if m.size > 0 else 0.0
+            g_aps.append(ap_t / 101.0)
+        return float(np.mean(g_aps)) if g_aps else 0.0
+
+    coco_greedy_map_010 = _compute_coco_greedy_map(greedy_frame_mats)
+    mars_sigma_map = (
+        _compute_coco_greedy_map(mars_sigma_frame_mats) if _is_mars_7kp else None
+    )
 
     # Active-QC AUROC (detecting errors > 16 px via negative confidence score)
     auroc_16 = None
@@ -1047,12 +1203,21 @@ def evaluate_comprehensive_pose(
         "n_gt_instances": int(total_gt_inst),
         "n_matched_instances": int(matched_gt_inst),
         "recall": round(float(matched_gt_inst) / float(max(1, total_gt_inst)), 4),
+        "kp_recall": round(
+            float(len(all_kp_errs)) / float(max(1, pck020_uncond_tot)), 4
+        ),
         "oks_map_005": round(float(rep_005.oks_map or 0.0), 4),
         "oks_ap50_005": round(float(rep_005.oks_ap50 or 0.0), 4),
         "oks_map_010_kp": round(float(rep_010.oks_map or 0.0), 4),
         "oks_ap50_010_kp": round(float(rep_010.oks_ap50 or 0.0), 4),
         "bbox_oks_map_010": round(bbox_map_010, 4),
         "bbox_oks_ap50_010": round(bbox_ap50_010, 4),
+        "coco_greedy_oks_map_010": round(coco_greedy_map_010, 4),
+        **(
+            {"mars_official_sigma_oks_map": round(mars_sigma_map, 4)}
+            if mars_sigma_map is not None
+            else {}
+        ),
         "pck_020L_uncond": round(
             float(pck020_uncond_hits) / float(max(1, pck020_uncond_tot)), 4
         ),
@@ -1153,6 +1318,11 @@ def evaluate_comprehensive_pose(
             "implant_yes_pck020": round(float(np.mean(implant_pck["implant_yes"])), 4)
             if implant_pck["implant_yes"]
             else None,
+            "implant_yes_pck020_matched": round(
+                float(np.mean(implant_pck_matched["implant_yes"])), 4
+            )
+            if implant_pck_matched["implant_yes"]
+            else None,
             "implant_no_rmse": round(
                 float(np.sqrt(np.mean(np.square(implant_errs["implant_no"])))), 3
             )
@@ -1160,6 +1330,33 @@ def evaluate_comprehensive_pose(
             else None,
             "implant_no_pck020": round(float(np.mean(implant_pck["implant_no"])), 4)
             if implant_pck["implant_no"]
+            else None,
+            "implant_no_pck020_matched": round(
+                float(np.mean(implant_pck_matched["implant_no"])), 4
+            )
+            if implant_pck_matched["implant_no"]
+            else None,
+            "resident_anterior_yes_pck020": round(
+                float(np.mean(implant_res_ant_pck["implant_yes"])), 4
+            )
+            if implant_res_ant_pck["implant_yes"]
+            else None,
+            "resident_anterior_yes_rmse": round(
+                float(np.sqrt(np.mean(np.square(implant_res_ant_errs["implant_yes"])))),
+                3,
+            )
+            if implant_res_ant_errs["implant_yes"]
+            else None,
+            "resident_anterior_no_pck020": round(
+                float(np.mean(implant_res_ant_pck["implant_no"])), 4
+            )
+            if implant_res_ant_pck["implant_no"]
+            else None,
+            "resident_anterior_no_rmse": round(
+                float(np.sqrt(np.mean(np.square(implant_res_ant_errs["implant_no"])))),
+                3,
+            )
+            if implant_res_ant_errs["implant_no"]
             else None,
         }
 
@@ -1188,8 +1385,6 @@ def paired_cluster_comparison(
             "p_wilcoxon": 1.0,
             "p_sign_flip": 1.0,
         }
-    va = np.array([float(ma[k]) for k in keys], dtype=np.float64)
-    vb = np.array([float(mb[k]) for k in keys], dtype=np.float64)
     grp_a: Dict[str, List[float]] = {}
     grp_b: Dict[str, List[float]] = {}
     for k in keys:
@@ -1198,34 +1393,54 @@ def paired_cluster_comparison(
         grp_b.setdefault(c, []).append(float(mb[k]))
     boot = paired_cluster_bootstrap_delta(grp_a, grp_b, n_resamples=n_boot, seed=seed)
     p_sf = float(boot["p_sign_flip"])
-    diff = va - vb
-    if np.allclose(diff, 0.0):
+    cl_keys = sorted(grp_a.keys())
+    cl_diff = np.array(
+        [float(np.mean(grp_a[c])) - float(np.mean(grp_b[c])) for c in cl_keys],
+        dtype=np.float64,
+    )
+    if np.allclose(cl_diff, 0.0):
         p_w = 1.0
     else:
         try:
-            p_w = float(wilcoxon(diff).pvalue)
+            p_w = float(wilcoxon(cl_diff).pvalue)
         except Exception:
             p_w = 1.0
-    return {
+    n_cl = len(grp_a)
+    ci95_val: Optional[List[float]] = (
+        [round(float(boot["ci95_lo"]), 4), round(float(boot["ci95_hi"]), 4)]
+        if n_cl >= 10
+        else None
+    )
+    out_cmp: Dict[str, Any] = {
         "n_paired": len(keys),
-        "n_clusters": len(grp_a),
+        "n_clusters": n_cl,
         "delta": round(float(boot["delta"]), 4),
-        "ci95": [round(float(boot["ci95_lo"]), 4), round(float(boot["ci95_hi"]), 4)],
+        "ci95": ci95_val,
         "p_boot": float(boot["p_boot"]),
         "p_sign_flip": float(p_sf),
         "p_wilcoxon": float(p_w),
     }
+    if n_cl < 10 and cl_diff.size > 0:
+        out_cmp["cluster_min_max"] = [
+            round(float(np.min(cl_diff)), 4),
+            round(float(np.max(cl_diff)), 4),
+        ]
+    return out_cmp
 
 
 def apply_holm_family(
     comparisons: Dict[str, Dict[str, Any]], p_key: str = "p_wilcoxon"
 ) -> None:
-    """In-place add ``p_holm`` across a named family of pairwise comparisons."""
+    """In-place add ``p_holm`` (and ``p_holm_sf`` when ``p_sign_flip`` exists) across a family."""
     names = list(comparisons.keys())
     raw_p = [float(comparisons[n].get(p_key, 1.0)) for n in names]
     adj = holm_bonferroni_adjust(raw_p)
     for n, p_h in zip(names, adj):
         comparisons[n]["p_holm"] = float(p_h)
+    if all(comparisons[n].get("p_sign_flip") is not None for n in names):
+        raw_sf = [float(comparisons[n]["p_sign_flip"]) for n in names]
+        for n, p_hsf in zip(names, holm_bonferroni_adjust(raw_sf)):
+            comparisons[n]["p_holm_sf"] = float(p_hsf)
 
 
 def summarize_multiseed(seed_evals: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
@@ -1236,12 +1451,15 @@ def summarize_multiseed(seed_evals: Sequence[Mapping[str, Any]]) -> Dict[str, An
         "oks_map_010_kp",
         "bbox_oks_map_010",
         "bbox_oks_ap50_010",
+        "coco_greedy_oks_map_010",
+        "mars_official_sigma_oks_map",
         "pck_020L_uncond",
         "pck_020L_matched",
         "rmse_px",
         "p50_px",
         "p95_px",
         "recall",
+        "kp_recall",
         "swap_rate",
         "auroc_err16",
     )

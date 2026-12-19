@@ -2927,6 +2927,20 @@ def snapshot_manuscript_quality(
         + (len(audit_arxiv["non_ascii_files"]) if audit_arxiv else 0),
         "figure_pdfs": fig_report["pdf_count"] if fig_report else 0,
         "figure_errors": fig_report["error_count"] if fig_report else 0,
+        **(
+            {"journal_pages": int(audit_primary["compile"]["pages"])}
+            if isinstance(audit_primary.get("compile"), dict)
+            and audit_primary["compile"].get("pages") is not None
+            and layout["journal_tex"] is not None
+            else {}
+        ),
+        **(
+            {"arxiv_pages": int(audit_arxiv["compile"]["pages"])}
+            if audit_arxiv is not None
+            and isinstance(audit_arxiv.get("compile"), dict)
+            and audit_arxiv["compile"].get("pages") is not None
+            else {}
+        ),
     }
 
     hist_file = (

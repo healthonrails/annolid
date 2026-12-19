@@ -510,3 +510,295 @@ def test_letterbox_and_normalize_batch_rgb_handles_grayscale_and_rgba() -> None:
     assert len(metas) == 3
     assert np.allclose(batch[0], batch[2], atol=1e-5)
     assert np.allclose(batch[1], batch[2], atol=1e-5)
+
+
+@pytest.mark.skipif(not _HAS_ONNX_STACK, reason="onnx + onnxruntime required")
+def test_single_animal_exclude_heads_only_no_midhead_pingpong(tmp_path: Path) -> None:
+    """exclude_heads_only excludes single-animal ReduceMax/Resize between hm_head and simcc Add."""
+    import onnx
+    from annolid.pose.export import _collect_output_head_nodes, export_fastpose_onnx
+
+    cfg = FastPoseConfig(
+        num_keypoints=4,
+        mode="single",
+        backbone="shufflenet_v2",
+        pretrained=False,
+        input_size=(128, 128),
+        kp_stride=2,
+        head_act="relu",
+        use_repvgg_heads=True,
+        compact_heads=True,
+    )
+    net = FastPoseNet(cfg).eval()
+    ckpt = tmp_path / "single_compact.pt"
+    torch.save({"config": cfg.to_dict(), "model_state": net.state_dict()}, ckpt)
+    onnx_p = export_fastpose_onnx(ckpt, tmp_path / "single_compact.onnx")
+
+    excluded = set(_collect_output_head_nodes(onnx_p))
+    graph = onnx.load(str(onnx_p)).graph
+    # Every ReduceMax consuming hm_logits and every Resize consuming that ReduceMax
+    # must be excluded in FP32 so hm_logits -> hm_x_up/hm_y_up -> simcc_x/y never ping-pongs.
+    rmax_nodes = [
+        n for n in graph.node if n.op_type == "ReduceMax" and "hm_logits" in n.input
+    ]
+    assert len(rmax_nodes) == 2
+    rmax_outs = {o for n in rmax_nodes for o in n.output}
+    resize_nodes = [
+        n
+        for n in graph.node
+        if n.op_type == "Resize" and any(inp in rmax_outs for inp in n.input)
+    ]
+    assert len(resize_nodes) == 2
+    for node in [*rmax_nodes, *resize_nodes]:
+        assert node.name in excluded, (
+            f"Mid-head op {node.name} left unexcluded (causes FP32->INT8->FP32 ping-pong)"
+        )
+
+
+def test_qat_hooks_do_not_fake_quant_unfused_repvgg_branches_separately() -> None:
+    """_FastPoseQATHooks must not attach separate activation observers to TrueRepConv3x3 bn1/bn3/bn_id."""
+    from annolid.pose.qat import _FastPoseQATHooks
+
+    cfg = FastPoseConfig(
+        num_keypoints=5,
+        mode="multi",
+        backbone="shufflenet_v2",
+        pretrained=False,
+        input_size=(128, 128),
+        kp_stride=4,
+        predict_scale=True,
+        use_repvgg_heads=True,
+    )
+    net = FastPoseNet(cfg)
+    hooks = _FastPoseQATHooks(net)
+    try:
+        leaked = [
+            k
+            for k in hooks.observers
+            if k.endswith((".bn1", ".bn3", ".bn_id", ".conv1.out", ".conv3.out"))
+            and ("fpn_smooth" in k or "tower" in k or "refine" in k)
+        ]
+        assert not leaked, (
+            f"Separate branch observers attached inside TrueRepConv3x3: {leaked}"
+        )
+    finally:
+        hooks.remove()
+
+
+def test_norm_lut_immutable_and_border_padding_exact() -> None:
+    """_NORM_LUT must be read-only and border-only padding must match reference fill."""
+    from annolid.pose.dataset import _NORM_LUT, _PAD_NORM
+
+    assert not _NORM_LUT.flags.writeable
+    rng = np.random.default_rng(7)
+    img = rng.integers(0, 256, size=(570, 1024, 3), dtype=np.uint8)
+    batch, metas = letterbox_and_normalize_batch_rgb([img], (192, 320))
+    scale, x0, y0 = metas[0]
+    assert int(y0) > 0 and int(x0) == 0
+    # Top and bottom letterbox bars must equal _PAD_NORM exactly
+    assert np.all(batch[0, :, : int(y0), :] == _PAD_NORM)
+    assert np.all(batch[0, :, 192 - int(y0) :, :] == _PAD_NORM)
+
+
+@pytest.mark.skipif(not _HAS_ONNX_STACK, reason="onnx + onnxruntime required")
+def test_ort_coreml_provider_failure_falls_back_to_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Explicit ort_provider='coreml' falls back gracefully to CPUExecutionProvider on QDQ error."""
+    import onnxruntime as ort
+    from annolid.pose.export import export_fastpose_onnx
+
+    cfg = FastPoseConfig(
+        num_keypoints=3,
+        mode="single",
+        backbone="shufflenet_v2",
+        pretrained=False,
+        input_size=(96, 96),
+        compact_heads=True,
+    )
+    net = FastPoseNet(cfg).eval()
+    ckpt = tmp_path / "m.pt"
+    torch.save({"config": cfg.to_dict(), "model_state": net.state_dict()}, ckpt)
+    onnx_p = export_fastpose_onnx(ckpt, tmp_path / "m.onnx")
+
+    real_sess = ort.InferenceSession
+    monkeypatch.setattr(
+        ort,
+        "get_available_providers",
+        lambda: ["CoreMLExecutionProvider", "CPUExecutionProvider"],
+    )
+
+    def _mock_sess(path_or_bytes, sess_options=None, providers=None, **kw):
+        if providers and "CoreMLExecutionProvider" in providers:
+            raise RuntimeError("SaveModel Saving the CoreML model failed")
+        return real_sess(
+            path_or_bytes, sess_options=sess_options, providers=providers, **kw
+        )
+
+    monkeypatch.setattr(ort, "InferenceSession", _mock_sess)
+    with pytest.warns(RuntimeWarning, match="falling back to CPUExecutionProvider"):
+        pred = FastPosePredictor(
+            onnx_p, backend="onnx", device="auto", ort_provider="coreml"
+        )
+    assert "CPUExecutionProvider" in pred.active_providers
+
+
+def test_pose_dataset_to_calms_array_chains_splintered_tracklets() -> None:
+    """_pose_dataset_to_calms_array must chain splintered track_3+ detections instead of freezing."""
+    from annolid.annotation.keypoint_visibility import KeypointVisibility
+    from annolid.annotation.pose_interop.model import (
+        PoseDataset,
+        PoseFrame,
+        PoseInstance,
+        PosePoint,
+    )
+    from scripts.run_fastpose_v3_downstream_suite import _pose_dataset_to_calms_array
+
+    kps = ["nose", "neck"]
+    frames = []
+    for t in range(10):
+        # Mouse A stays on track_1 near x=50; Mouse B is on track_2 for t=0..3 then splinters to track_3 for t=4..9 moving x=200+10*t
+        inst_a = PoseInstance(
+            instance_name="track_1",
+            track_id=1,
+            keypoints={
+                "nose": PosePoint(
+                    x=50.0, y=50.0, visibility=int(KeypointVisibility.VISIBLE)
+                ),
+                "neck": PosePoint(
+                    x=55.0, y=50.0, visibility=int(KeypointVisibility.VISIBLE)
+                ),
+            },
+        )
+        b_tid = 2 if t < 4 else 3
+        bx = 200.0 + 10.0 * t
+        inst_b = PoseInstance(
+            instance_name=f"track_{b_tid}",
+            track_id=b_tid,
+            keypoints={
+                "nose": PosePoint(
+                    x=bx, y=150.0, visibility=int(KeypointVisibility.VISIBLE)
+                ),
+                "neck": PosePoint(
+                    x=bx + 5.0, y=150.0, visibility=int(KeypointVisibility.VISIBLE)
+                ),
+            },
+        )
+        frames.append(PoseFrame(frame_index=t, instances=[inst_a, inst_b]))
+    # Add a third splinter track_4 on frames 10..11 so top2 globally are track_1 (12f) and track_3 (6f) while track_2 (4f) & track_4 (2f) are non-top2!
+    for t in (10, 11):
+        frames.append(
+            PoseFrame(
+                frame_index=t,
+                instances=[
+                    PoseInstance(
+                        instance_name="track_1",
+                        track_id=1,
+                        keypoints={
+                            "nose": PosePoint(
+                                x=50.0,
+                                y=50.0,
+                                visibility=int(KeypointVisibility.VISIBLE),
+                            ),
+                            "neck": PosePoint(
+                                x=55.0,
+                                y=50.0,
+                                visibility=int(KeypointVisibility.VISIBLE),
+                            ),
+                        },
+                    ),
+                    PoseInstance(
+                        instance_name="track_4",
+                        track_id=4,
+                        keypoints={
+                            "nose": PosePoint(
+                                x=200.0 + 10.0 * t,
+                                y=150.0,
+                                visibility=int(KeypointVisibility.VISIBLE),
+                            ),
+                            "neck": PosePoint(
+                                x=205.0 + 10.0 * t,
+                                y=150.0,
+                                visibility=int(KeypointVisibility.VISIBLE),
+                            ),
+                        },
+                    ),
+                ],
+            )
+        )
+    ds = PoseDataset(
+        frames=frames, keypoints=kps, edges=[], symmetry_pairs=[], multi_animal=True
+    )
+    arr = _pose_dataset_to_calms_array(ds, 12, kps)
+    # Identify which slot holds Mouse B (~200..310) vs Mouse A (50)
+    b_slot = 0 if arr[5, 0, 0, 0] > 100.0 else 1
+    for t in range(12):
+        assert abs(float(arr[t, b_slot, 0, 0]) - (200.0 + 10.0 * t)) < 1e-3, (
+            f"Frame {t} dropped/froze splintered Mouse B tracklet: got {arr[t, b_slot, 0, 0]}"
+        )
+
+    # Second stress case (T=30):
+    # - Mouse A splinters once (track_1 for t=0..14, track_2 for t=15..29 -> top2 globally!),
+    # - Mouse B splinters twice (track_3 for t=0..9 with a 1-frame miss at t=5 + 1-frame ghost track_99,
+    #   track_4 for t=10..19, track_5 for t=20..29).
+    frames30 = []
+    for t in range(30):
+        a_tid = 1 if t < 15 else 2
+        insts_t = [
+            PoseInstance(
+                instance_name=f"track_{a_tid}",
+                track_id=a_tid,
+                keypoints={
+                    "nose": PosePoint(
+                        x=40.0, y=40.0, visibility=int(KeypointVisibility.VISIBLE)
+                    ),
+                    "neck": PosePoint(
+                        x=45.0, y=40.0, visibility=int(KeypointVisibility.VISIBLE)
+                    ),
+                },
+            )
+        ]
+        if t == 5:
+            # 1-frame missed detection on track_3 accompanied by a spurious ghost blip near Mouse A
+            insts_t.append(
+                PoseInstance(
+                    instance_name="track_99",
+                    track_id=99,
+                    keypoints={
+                        "nose": PosePoint(
+                            x=42.0, y=42.0, visibility=int(KeypointVisibility.VISIBLE)
+                        ),
+                        "neck": PosePoint(
+                            x=47.0, y=42.0, visibility=int(KeypointVisibility.VISIBLE)
+                        ),
+                    },
+                )
+            )
+        else:
+            b_tid30 = 3 if t < 10 else (4 if t < 20 else 5)
+            bx30 = 300.0 + 2.0 * t
+            insts_t.append(
+                PoseInstance(
+                    instance_name=f"track_{b_tid30}",
+                    track_id=b_tid30,
+                    keypoints={
+                        "nose": PosePoint(
+                            x=bx30, y=240.0, visibility=int(KeypointVisibility.VISIBLE)
+                        ),
+                        "neck": PosePoint(
+                            x=bx30 + 5.0,
+                            y=240.0,
+                            visibility=int(KeypointVisibility.VISIBLE),
+                        ),
+                    },
+                )
+            )
+        frames30.append(PoseFrame(frame_index=t, instances=insts_t))
+    ds30 = PoseDataset(
+        frames=frames30, keypoints=kps, edges=[], symmetry_pairs=[], multi_animal=True
+    )
+    arr30 = _pose_dataset_to_calms_array(ds30, 30, kps)
+    a_slot30 = 0 if arr30[0, 0, 0, 0] < 100.0 else 1
+    b_slot30 = 1 - a_slot30
+    assert np.allclose(arr30[:, a_slot30, 0, 0], 40.0, atol=1e-3)
+    assert np.allclose(arr30[:, b_slot30, 0, 0], 300.0 + 2.0 * np.arange(30), atol=1e-3)
