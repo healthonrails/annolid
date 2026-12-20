@@ -293,6 +293,59 @@ def _execute_zone_export_job(
         saved_events = export_zone_visits_to_behavior_events_csv(analyzer, events_dst)
         events_output = str(saved_events)
 
+    entry_rule = str(job.get("entry_rule") or "default").strip().lower()
+    if entry_rule in {"all_paws_inside", "all_visible"}:
+        from annolid.postprocessing.zone_analysis_engine import (
+            compute_multi_keypoint_entry_events,
+        )
+        from annolid.utils.atomic_io import atomic_write_text
+
+        video_p = Path(str(job["video_path"])).expanduser()
+        pose_dir = video_p.parent / video_p.stem
+        if not pose_dir.is_dir():
+            pose_dir = video_p.parent
+        zone_file_p = job.get("zone_path")
+        if zone_file_p and Path(str(zone_file_p)).is_file():
+            zone_specs = load_zone_shapes(
+                json.loads(Path(str(zone_file_p)).read_text(encoding="utf-8"))
+            )
+            pose_entries = compute_multi_keypoint_entry_events(
+                pose_dir,
+                zone_specs,
+                entry_rule=entry_rule,
+                fps=float(job.get("fps") or 30.0),
+            )
+            if pose_entries:
+                import io as _io
+
+                primary_path = Path(str(output_path))
+                pose_csv = primary_path.parent / f"{video_p.stem}_pose_zone_entries.csv"
+                buf = _io.StringIO()
+                writer = csv.DictWriter(
+                    buf,
+                    fieldnames=[
+                        "instance_name",
+                        "zone_label",
+                        "entry_rule",
+                        "first_entry_frame",
+                        "first_entry_seconds",
+                        "occupancy_frames",
+                        "occupancy_seconds",
+                        "entry_count",
+                    ],
+                )
+                writer.writeheader()
+                for inst_name, z_map in pose_entries.items():
+                    for z_lbl, metrics in z_map.items():
+                        writer.writerow(
+                            {
+                                "instance_name": inst_name,
+                                "zone_label": z_lbl,
+                                **metrics,
+                            }
+                        )
+                atomic_write_text(pose_csv, buf.getvalue(), encoding="utf-8")
+
     return str(output_path), events_output, False
 
 
@@ -493,6 +546,14 @@ class TrackingAnalyzerDialog(QDialog):
         title.setProperty("analysisHeroTitle", True)
         header_row.addWidget(title)
         header_row.addStretch(1)
+        self.calibrate_scale_button = QtWidgets.QPushButton("Calibrate Scale…", hero)
+        self.calibrate_scale_button.setToolTip(
+            "Open Spatial Calibration (2-point ruler, circular arena 3+ rim points, or 4-corner homography)"
+        )
+        self.calibrate_scale_button.clicked.connect(
+            self._open_spatial_calibrator_from_zone_studio
+        )
+        header_row.addWidget(self.calibrate_scale_button)
         self.open_zone_studio_button = QtWidgets.QPushButton("Edit Zones…", hero)
         self.open_zone_studio_button.setToolTip(
             "Open the Zone Studio dock in the main window to edit zone geometry or policies"
@@ -644,6 +705,24 @@ class TrackingAnalyzerDialog(QDialog):
             "Require at least this fraction of the subject bounding box inside a zone (e.g. 0.50 to prevent EPM head-poke false entries)"
         )
 
+        self.entry_rule_combo = QtWidgets.QComboBox()
+        self.entry_rule_combo.setMinimumWidth(0)
+        self.entry_rule_combo.setSizePolicy(
+            QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed
+        )
+        self.entry_rule_combo.addItem(
+            "Centroid / BBox Overlap (default)", userData="default"
+        )
+        self.entry_rule_combo.addItem(
+            "All 4 Paws Inside (Pose / FPCT / EPM)", userData="all_paws_inside"
+        )
+        self.entry_rule_combo.addItem(
+            "All Visible Keypoints Inside (Pose)", userData="all_visible"
+        )
+        self.entry_rule_combo.setToolTip(
+            "When pose keypoints are available, require all 4 paws (or all visible keypoints) inside the zone before counting an entry"
+        )
+
         self.export_events_csv_checkbox = QtWidgets.QCheckBox(
             "Export Behavior Events CSV (Time Budget / BORIS / PETH)"
         )
@@ -654,6 +733,7 @@ class TrackingAnalyzerDialog(QDialog):
 
         form.addRow("Anchor body part", self.anchor_part_combo)
         form.addRow("Min body overlap", self.min_body_overlap_spin)
+        form.addRow("Pose entry rule", self.entry_rule_combo)
         form.addRow(self.export_events_csv_checkbox)
         return options_box
 
@@ -726,8 +806,20 @@ class TrackingAnalyzerDialog(QDialog):
         self.open_folder_button = QtWidgets.QPushButton("Open Folder")
         self.open_folder_button.setEnabled(False)
         self.open_folder_button.clicked.connect(self._open_last_output_folder)
+        self.contested_hierarchy_button = QtWidgets.QPushButton(
+            "Contested Zones → Social Hierarchy…"
+        )
+        self.contested_hierarchy_button.setToolTip(
+            "Extract solo vs. contested zone occupancy and directed displacements (e.g. Warm Spot / FPCT) and send to Analysis Studio Tab 7"
+        )
+        self.contested_hierarchy_button.clicked.connect(
+            lambda _checked=False: self.export_contested_zones_to_social_hierarchy(
+                open_studio=True
+            )
+        )
         preview_btn_row.addWidget(self.open_report_button)
         preview_btn_row.addWidget(self.open_folder_button)
+        preview_btn_row.addWidget(self.contested_hierarchy_button)
         preview_btn_row.addStretch(1)
         preview_layout.addLayout(preview_btn_row)
 
@@ -778,6 +870,135 @@ class TrackingAnalyzerDialog(QDialog):
         )
         if callable(opener):
             opener()
+
+    def _open_spatial_calibrator_from_zone_studio(self) -> None:
+        from annolid.gui.widgets.spatial_calibration_dialog import (
+            SpatialCalibrationDialog,
+        )
+
+        src = self.video_path_edit.text().strip() or None
+        dlg = SpatialCalibrationDialog(source_path=src, parent=self)
+        if dlg.exec() == QtWidgets.QDialog.Accepted and dlg.calibration is not None:
+            cal = dlg.calibration
+            saved = dlg.saved_path
+            note = f" (saved to {saved.name})" if saved is not None else ""
+            self._set_status(
+                f"Calibrated ({cal.mode}): {cal.px_per_cm_nominal:.3f} px/cm{note}."
+            )
+
+    def _selected_entry_rule(self) -> str:
+        combo = getattr(self, "entry_rule_combo", None)
+        if combo is None:
+            return "default"
+        return str(combo.currentData() or "default").strip().lower()
+
+    def export_contested_zones_to_social_hierarchy(
+        self,
+        *,
+        tracking_csv: Path | str | None = None,
+        output_csv: Path | str | None = None,
+        open_studio: bool = False,
+    ) -> dict[str, object] | None:
+        """Analyze contested multi-animal zone occupancy and export displacements for Tab 7."""
+        import io as _io
+
+        from annolid.postprocessing.zone_analysis_engine import analyze_contested_zones
+        from annolid.utils.atomic_io import atomic_write_text
+
+        zone_path_str = self.zone_path_edit.text().strip()
+        if not zone_path_str or not Path(zone_path_str).is_file():
+            self._set_status(
+                "Select a valid Zone JSON file before contested-zone analysis."
+            )
+            return None
+
+        src_path_str = str(tracking_csv or self.video_path_edit.text().strip())
+        if not src_path_str:
+            self._set_status(
+                "Select a video or tracking CSV before contested-zone analysis."
+            )
+            return None
+        src_p = Path(src_path_str).expanduser()
+        if src_p.suffix.lower() == ".csv" and src_p.is_file():
+            csv_p = src_p
+        else:
+            cand_dir = src_p.parent / src_p.stem
+            cands = (
+                sorted(cand_dir.glob("*tracking*.csv")) if cand_dir.is_dir() else []
+            ) + sorted(src_p.parent.glob(f"{src_p.stem}*tracking*.csv"))
+            csv_p = cands[0] if cands else None
+        if csv_p is None or not csv_p.is_file():
+            self._set_status(
+                f"No tracking CSV found for {src_p.name}. Run tracking or select a tracking CSV."
+            )
+            return None
+
+        import pandas as pd
+
+        fps = self._parse_optional_fps(self.fps_edit.text()) or 30.0
+        zone_specs = load_zone_shapes(
+            json.loads(Path(zone_path_str).read_text(encoding="utf-8"))
+        )
+        df = pd.read_csv(csv_p)
+        result = analyze_contested_zones(df, zone_specs, fps=fps)
+        displacements = list(result.get("displacements") or [])
+        summary_rows = list(result.get("summaries") or [])
+
+        dst_csv = (
+            Path(output_csv).expanduser()
+            if output_csv is not None
+            else csv_p.parent / f"{csv_p.stem}_contested_displacements.csv"
+        )
+        buf = _io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(["winner", "loser", "timestamp_s", "behavior", "zone"])
+        for disp in displacements:
+            writer.writerow(
+                [
+                    disp.winner,
+                    disp.loser,
+                    f"{disp.timestamp_s:.3f}",
+                    disp.behavior,
+                    disp.zone_label,
+                ]
+            )
+        atomic_write_text(dst_csv, buf.getvalue(), encoding="utf-8")
+
+        md_lines = [
+            "### Contested Zone Occupancy & Displacements",
+            "",
+            f"- Source CSV: `{csv_p.name}`",
+            f"- Exported Displacements: `{dst_csv.name}` ({len(displacements)} events)",
+            "",
+        ]
+        for row in summary_rows:
+            md_lines.append(
+                f"- **{row.zone_label} / {row.instance_name}**: "
+                f"solo {row.solo_seconds:.2f}s, contested {row.contested_seconds:.2f}s "
+                f"(wins={row.displacements_won}, losses={row.displacements_lost})"
+            )
+        self.report_preview_text.setPlainText("\n".join(md_lines))
+        self.preview_tabs.setCurrentIndex(1)
+        self._set_status(
+            f"Exported {len(displacements)} contested-zone displacement(s) to {dst_csv.name}."
+        )
+
+        if open_studio and self._owner_window is not None:
+            opener = getattr(self._owner_window, "open_analysis_studio", None)
+            if callable(opener):
+                opener(initial_tab="social_hierarchy")
+                studio_dlg = getattr(
+                    self._owner_window, "_analysis_studio_dialog", None
+                )
+                if studio_dlg is not None and hasattr(studio_dlg, "studio"):
+                    studio_dlg.studio.hier_interactions_edit.setText(str(dst_csv))
+                    studio_dlg.studio.hier_from_tracking_cb.setChecked(False)
+
+        return {
+            "csv_path": str(dst_csv),
+            "displacements": displacements,
+            "summary": summary_rows,
+        }
 
     # ------------------------------------------------------------------ #
     # File browsing & auto-detection
@@ -1215,6 +1436,7 @@ class TrackingAnalyzerDialog(QDialog):
             "zone_policy_path": zone_policy_path,
             "anchor_part": self._selected_anchor_part(),
             "min_body_overlap_fraction": self._selected_min_body_overlap(),
+            "entry_rule": self._selected_entry_rule(),
             "export_events_csv": bool(
                 getattr(self, "export_events_csv_checkbox", None) is not None
                 and self.export_events_csv_checkbox.isChecked()

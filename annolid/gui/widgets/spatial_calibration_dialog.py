@@ -1,4 +1,4 @@
-"""Interactive on-canvas Spatial Calibration dialog (2-point ruler & 4-corner homography).
+"""Interactive on-canvas Spatial Calibration dialog (ruler, circle rim & 4-corner homography).
 
 Pure Qt (QPainter) + NumPy implementation with zero eager ``pandas`` or ``matplotlib``
 imports so it runs cleanly in lean ``annolid[gui]`` installs and frozen bundles.
@@ -68,10 +68,14 @@ class CalibrationCanvas(QtWidgets.QWidget):
         super().__init__(parent)
         self._image: Optional[QtGui.QImage] = None
         self._points: List[Tuple[float, float]] = []
-        self._mode: str = "ruler"  # "ruler" (max 2 pts) or "homography" (max 4 pts)
+        self._mode: str = (
+            "ruler"  # "ruler" (2 pts), "circle" (3..8 rim pts), or "homography" (4 pts)
+        )
         self._calibration: Optional[PlanarCalibration] = None
         self._arena_dims_cm: Tuple[float, float] = (50.0, 50.0)
         self._ruler_length_cm: float = 20.0
+        self._circle_diameter_cm: float = 90.0
+        self._fitted_circle_px: Optional[Tuple[float, float, float]] = None
         self._drag_index: Optional[int] = None
         self._img_rect = QtCore.QRectF()
         self.setMinimumSize(460, 320)
@@ -83,14 +87,20 @@ class CalibrationCanvas(QtWidgets.QWidget):
         return list(self._points)
 
     def max_points(self) -> int:
-        return 2 if self._mode == "ruler" else 4
+        if self._mode == "ruler":
+            return 2
+        if self._mode == "circle":
+            return 8
+        return 4
 
     def set_mode(self, mode: str) -> None:
-        norm = "homography" if str(mode).lower() == "homography" else "ruler"
+        raw = str(mode or "ruler").strip().lower()
+        norm = raw if raw in {"ruler", "circle", "homography"} else "ruler"
         if norm != self._mode:
             self._mode = norm
             self._points = self._points[: self.max_points()]
             self._calibration = None
+            self._fitted_circle_px = None
             self.pointsChanged.emit()
             self.update()
 
@@ -122,10 +132,14 @@ class CalibrationCanvas(QtWidgets.QWidget):
         *,
         arena_dims_cm: Tuple[float, float] = (50.0, 50.0),
         ruler_length_cm: float = 20.0,
+        circle_diameter_cm: float = 90.0,
+        fitted_circle_px: Optional[Tuple[float, float, float]] = None,
     ) -> None:
         self._calibration = calibration
         self._arena_dims_cm = (float(arena_dims_cm[0]), float(arena_dims_cm[1]))
         self._ruler_length_cm = float(ruler_length_cm)
+        self._circle_diameter_cm = float(circle_diameter_cm)
+        self._fitted_circle_px = fitted_circle_px
         self.update()
 
     def _compute_image_rect(self) -> QtCore.QRectF:
@@ -265,6 +279,32 @@ class CalibrationCanvas(QtWidgets.QWidget):
             )
             painter.setPen(QtGui.QColor("#e0f2fe"))
             painter.drawText(mid, scale_txt)
+        elif self._mode == "circle" and self._fitted_circle_px is not None:
+            cx, cy, rad = self._fitted_circle_px
+            c_w = self._img_to_widget(cx, cy)
+            e_w = self._img_to_widget(cx + rad, cy)
+            n_w = self._img_to_widget(cx, cy - rad)
+            rx_w = abs(e_w.x() - c_w.x())
+            ry_w = abs(c_w.y() - n_w.y())
+            painter.setBrush(QtCore.Qt.NoBrush)
+            painter.setPen(QtGui.QPen(QtGui.QColor("#38bdf8"), 2.0, Qt.DashLine))
+            painter.drawEllipse(c_w, rx_w, ry_w)
+            painter.drawLine(
+                QtCore.QPointF(c_w.x() - 6.0, c_w.y()),
+                QtCore.QPointF(c_w.x() + 6.0, c_w.y()),
+            )
+            painter.drawLine(
+                QtCore.QPointF(c_w.x(), c_w.y() - 6.0),
+                QtCore.QPointF(c_w.x(), c_w.y() + 6.0),
+            )
+            scale_txt = (
+                f"Ø {self._circle_diameter_cm:.1f} cm (r={rad:.1f} px · "
+                f"{self._calibration.px_per_cm_nominal:.2f} px/cm)"
+                if self._calibration is not None
+                else f"r={rad:.1f} px"
+            )
+            painter.setPen(QtGui.QColor("#e0f2fe"))
+            painter.drawText(QtCore.QPointF(c_w.x() + 8.0, c_w.y() - 8.0), scale_txt)
         elif self._mode == "homography" and len(widget_pts) >= 2:
             pen = QtGui.QPen(QtGui.QColor("#22c55e"), 2.0)
             painter.setPen(pen)
@@ -278,7 +318,11 @@ class CalibrationCanvas(QtWidgets.QWidget):
             painter.setBrush(QtGui.QColor("#f59e0b"))
             painter.setPen(QtGui.QPen(QtGui.QColor("#0f172a"), 2.0))
             painter.drawEllipse(wp, 6.0, 6.0)
-            tag = f"P{idx + 1}" if self._mode == "ruler" else _CORNER_LABELS[idx]
+            tag = (
+                f"P{idx + 1}"
+                if self._mode == "ruler"
+                else (f"R{idx + 1}" if self._mode == "circle" else _CORNER_LABELS[idx])
+            )
             painter.setPen(QtGui.QColor("#fef08a"))
             painter.drawText(QtCore.QPointF(wp.x() + 9.0, wp.y() - 6.0), tag)
 
@@ -328,7 +372,9 @@ class SpatialCalibrationDialog(QtWidgets.QDialog):
         parent: Optional[QtWidgets.QWidget] = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Spatial Calibration (Ruler & Planar Homography)")
+        self.setWindowTitle(
+            "Spatial Calibration (Ruler, Circular Arena & Planar Homography)"
+        )
         self.resize(820, 640)
         self._source_path: Optional[Path] = (
             Path(source_path).expanduser().resolve()
@@ -364,6 +410,7 @@ class SpatialCalibrationDialog(QtWidgets.QDialog):
         top_row.addWidget(QtWidgets.QLabel("Mode:"))
         self.mode_combo = QtWidgets.QComboBox(self)
         self.mode_combo.addItem("2-Point Ruler (Uniform px/cm)", "ruler")
+        self.mode_combo.addItem("Circular Arena (3+ Rim Points)", "circle")
         self.mode_combo.addItem("4-Corner Perspective Homography", "homography")
         self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
         top_row.addWidget(self.mode_combo)
@@ -376,6 +423,15 @@ class SpatialCalibrationDialog(QtWidgets.QDialog):
         self.ruler_length_spin.valueChanged.connect(self._recompute_calibration)
         top_row.addWidget(self.ruler_label)
         top_row.addWidget(self.ruler_length_spin)
+
+        self.diameter_label = QtWidgets.QLabel("Arena Ø (cm):")
+        self.diameter_cm_spin = QtWidgets.QDoubleSpinBox(self)
+        self.diameter_cm_spin.setRange(0.01, 10000.0)
+        self.diameter_cm_spin.setDecimals(2)
+        self.diameter_cm_spin.setValue(90.0)
+        self.diameter_cm_spin.valueChanged.connect(self._recompute_calibration)
+        top_row.addWidget(self.diameter_label)
+        top_row.addWidget(self.diameter_cm_spin)
 
         self.width_label = QtWidgets.QLabel("Arena W (cm):")
         self.width_cm_spin = QtWidgets.QDoubleSpinBox(self)
@@ -456,16 +512,25 @@ class SpatialCalibrationDialog(QtWidgets.QDialog):
     def _on_mode_changed(self) -> None:
         mode = self._current_mode()
         is_ruler = mode == "ruler"
+        is_circle = mode == "circle"
+        is_homography = mode == "homography"
         self.ruler_label.setVisible(is_ruler)
         self.ruler_length_spin.setVisible(is_ruler)
-        self.width_label.setVisible(not is_ruler)
-        self.width_cm_spin.setVisible(not is_ruler)
-        self.height_label.setVisible(not is_ruler)
-        self.height_cm_spin.setVisible(not is_ruler)
+        self.diameter_label.setVisible(is_circle)
+        self.diameter_cm_spin.setVisible(is_circle)
+        self.width_label.setVisible(is_homography)
+        self.width_cm_spin.setVisible(is_homography)
+        self.height_label.setVisible(is_homography)
+        self.height_cm_spin.setVisible(is_homography)
         if is_ruler:
             self.hint_label.setText(
                 "Click 2 endpoints along a known physical edge (e.g., arena wall or ruler) "
                 "and enter its length in cm. Drag points to refine."
+            )
+        elif is_circle:
+            self.hint_label.setText(
+                "Click 3 to 8 non-collinear points around a circular arena rim (e.g., Barnes Maze, "
+                "Water Maze, or circular Open Field) and enter the physical diameter in cm."
             )
         else:
             self.hint_label.setText(
@@ -535,10 +600,31 @@ class SpatialCalibrationDialog(QtWidgets.QDialog):
         self._source_path = p
         self.canvas.set_image(img)
 
+    @staticmethod
+    def _fit_circle_px(
+        pts: List[Tuple[float, float]],
+    ) -> Optional[Tuple[float, float, float]]:
+        if len(pts) < 3:
+            return None
+        arr = np.asarray(pts, dtype=np.float64)
+        xs, ys = arr[:, 0], arr[:, 1]
+        a_mat = np.column_stack([2.0 * xs, 2.0 * ys, np.ones(len(pts))])
+        rhs = xs * xs + ys * ys
+        try:
+            sol, *_ = np.linalg.lstsq(a_mat, rhs, rcond=None)
+        except np.linalg.LinAlgError:
+            return None
+        cx, cy, c_val = float(sol[0]), float(sol[1]), float(sol[2])
+        r2 = cx * cx + cy * cy + c_val
+        if not math.isfinite(r2) or r2 <= 1e-9:
+            return None
+        return (cx, cy, math.sqrt(r2))
+
     def _recompute_calibration(self) -> None:
         pts = self.canvas.points
         mode = self._current_mode()
         self._calibration = None
+        fitted_circle: Optional[Tuple[float, float, float]] = None
 
         if mode == "ruler":
             if len(pts) < 2:
@@ -560,6 +646,33 @@ class SpatialCalibrationDialog(QtWidgets.QDialog):
                     self.result_label.setText(
                         f"Calibrated (Uniform): {cal.px_per_cm_nominal:.3f} px/cm "
                         f"({dist_px:.1f} px = {self.ruler_length_spin.value():.2f} cm)."
+                    )
+                except CalibrationError as exc:
+                    self.result_label.setText(f"Calibration error: {exc}")
+        elif mode == "circle":
+            if len(pts) < 3:
+                self.result_label.setText(
+                    f"Placed {len(pts)}/3+ rim points. Click at least {3 - len(pts)} more non-collinear point(s) on the circular arena rim."
+                )
+            else:
+                try:
+                    cal = PlanarCalibration.from_circle_rim_points(
+                        pts,
+                        self.diameter_cm_spin.value(),
+                        source=str(self._source_path) if self._source_path else None,
+                        camera_matrix=self._lens_camera_matrix,
+                        dist_coeffs=self._lens_dist_coeffs,
+                    )
+                    self._calibration = cal
+                    fitted_circle = self._fit_circle_px(pts)
+                    rad_txt = (
+                        f"center=({fitted_circle[0]:.1f}, {fitted_circle[1]:.1f}), r={fitted_circle[2]:.1f} px · "
+                        if fitted_circle is not None
+                        else ""
+                    )
+                    self.result_label.setText(
+                        f"Calibrated (Circular Arena): {cal.px_per_cm_nominal:.3f} px/cm "
+                        f"({rad_txt}Ø = {self.diameter_cm_spin.value():.2f} cm)."
                     )
                 except CalibrationError as exc:
                     self.result_label.setText(f"Calibration error: {exc}")
@@ -595,6 +708,8 @@ class SpatialCalibrationDialog(QtWidgets.QDialog):
             self._calibration,
             arena_dims_cm=(self.width_cm_spin.value(), self.height_cm_spin.value()),
             ruler_length_cm=self.ruler_length_spin.value(),
+            circle_diameter_cm=self.diameter_cm_spin.value(),
+            fitted_circle_px=fitted_circle,
         )
         valid = self._calibration is not None
         self.save_json_btn.setEnabled(valid)
@@ -606,10 +721,24 @@ class SpatialCalibrationDialog(QtWidgets.QDialog):
             raise CalibrationError("Calibration is not yet complete.")
         payload = self._calibration.to_dict()
         pts = [[round(float(x), 3), round(float(y), 3)] for x, y in self.canvas.points]
-        if self._current_mode() == "ruler":
+        mode = self._current_mode()
+        if mode == "ruler":
             payload["px_per_cm"] = round(float(self._calibration.px_per_cm_nominal), 6)
             payload["ruler_points_px"] = pts
             payload["ruler_length_cm"] = round(float(self.ruler_length_spin.value()), 4)
+        elif mode == "circle":
+            payload["px_per_cm"] = round(float(self._calibration.px_per_cm_nominal), 6)
+            payload["circle_rim_points_px"] = pts
+            payload["circle_diameter_cm"] = round(
+                float(self.diameter_cm_spin.value()), 4
+            )
+            fitted = self._fit_circle_px(self.canvas.points)
+            if fitted is not None:
+                payload["circle_center_px"] = [
+                    round(fitted[0], 3),
+                    round(fitted[1], 3),
+                ]
+                payload["circle_radius_px"] = round(fitted[2], 3)
         else:
             payload["src_points_px"] = pts
             payload["width_cm"] = round(float(self.width_cm_spin.value()), 4)
@@ -651,9 +780,9 @@ class SpatialCalibrationDialog(QtWidgets.QDialog):
     def _apply_and_accept(self) -> None:
         if self._calibration is None:
             return
-        # Auto-save a sibling calibration JSON when homography mode was not explicitly saved yet
+        # Auto-save a sibling calibration JSON when homography or circle mode was not explicitly saved yet
         if (
-            self._current_mode() == "homography"
+            self._current_mode() in {"homography", "circle"}
             and self._saved_path is None
             and self._source_path is not None
             and self._source_path.parent.is_dir()
