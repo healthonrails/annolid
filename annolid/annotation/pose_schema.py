@@ -60,6 +60,28 @@ POSE_SCHEMA_PRESETS: Dict[str, Dict[str, Any]] = {
             ("left_ear", "right_ear"),
         ],
     },
+    "Mouse (6 keypoints)": {
+        "keypoints": [
+            "nose",
+            "left_ear",
+            "right_ear",
+            "neck",
+            "body_center",
+            "tail_base",
+        ],
+        "edges": [
+            ("nose", "left_ear"),
+            ("nose", "right_ear"),
+            ("nose", "neck"),
+            ("left_ear", "neck"),
+            ("right_ear", "neck"),
+            ("neck", "body_center"),
+            ("body_center", "tail_base"),
+        ],
+        "symmetry_pairs": [
+            ("left_ear", "right_ear"),
+        ],
+    },
     "Mouse CalMS21 / MARS (7 keypoints)": {
         "keypoints": [
             "nose",
@@ -180,6 +202,38 @@ POSE_SCHEMA_PRESETS: Dict[str, Dict[str, Any]] = {
             ("left_ear", "right_ear"),
             ("left_forepaw", "right_forepaw"),
             ("left_hindpaw", "right_hindpaw"),
+        ],
+    },
+    "Mouse Side-View / Corridor (11 keypoints)": {
+        "keypoints": [
+            "nose",
+            "eye",
+            "ear",
+            "neck",
+            "dorsal_mid",
+            "rump",
+            "tail_base",
+            "near_forepaw",
+            "far_forepaw",
+            "near_hindpaw",
+            "far_hindpaw",
+        ],
+        "edges": [
+            ("nose", "eye"),
+            ("eye", "ear"),
+            ("nose", "neck"),
+            ("ear", "neck"),
+            ("neck", "dorsal_mid"),
+            ("dorsal_mid", "rump"),
+            ("rump", "tail_base"),
+            ("neck", "near_forepaw"),
+            ("neck", "far_forepaw"),
+            ("rump", "near_hindpaw"),
+            ("rump", "far_hindpaw"),
+        ],
+        "symmetry_pairs": [
+            ("near_forepaw", "far_forepaw"),
+            ("near_hindpaw", "far_hindpaw"),
         ],
     },
     "Rat (8 keypoints)": {

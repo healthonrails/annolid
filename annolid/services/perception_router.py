@@ -56,6 +56,9 @@ class PerceptionTaskSpec:
     manual_label_budget: int = 0
     target_fps: float = 30.0
     window_seconds: float = 1.0
+    requires_object_interaction: bool = False
+    has_transparent_barrier: bool = False
+    camera_view: str = "top"  # "top" | "side" | "front" | "bottom"
 
     @property
     def estimated_total_frames(self) -> int:
@@ -96,6 +99,9 @@ class PerceptionTaskSpec:
             "manual_label_budget": int(self.manual_label_budget),
             "target_fps": float(self.target_fps),
             "window_seconds": float(self.window_seconds),
+            "requires_object_interaction": bool(self.requires_object_interaction),
+            "has_transparent_barrier": bool(self.has_transparent_barrier),
+            "camera_view": str(self.camera_view),
             "estimated_total_frames": self.estimated_total_frames,
             "estimated_total_windows": self.estimated_total_windows,
         }
@@ -173,10 +179,12 @@ def recommend_perception_representation(
     high_throughput = n_win > int(max_dense_vlm_windows) or n_frames > 36000
     needs_distill = n_win >= int(distillation_window_threshold)
     needs_kin = bool(spec.requires_metric_kinematics) or goal == "kinematics"
-    needs_ctx = bool(spec.requires_environmental_context) or goal in {
-        "ethogram",
-        "hybrid",
-    }
+    needs_ctx = (
+        bool(spec.requires_environmental_context)
+        or bool(spec.requires_object_interaction)
+        or bool(spec.has_transparent_barrier)
+        or goal in {"ethogram", "hybrid"}
+    )
     needs_vos_identity = (
         multi and (occ in {"medium", "high"} or bool(spec.coat_identical))
     ) or bool(spec.has_cranial_implant_or_tether)

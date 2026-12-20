@@ -33,9 +33,11 @@ __all__ = [
     "JointAngleRow",
     "BodyHeadingRow",
     "DyadicKeypointRow",
+    "AnimalObjectInteractionRow",
     "PoseKinematicsReport",
     "infer_skeleton_joint_triplets",
     "analyze_pose_kinematics",
+    "analyze_animal_object_interactions",
     "format_pose_kinematics_table",
     "write_pose_kinematics_bundle",
 ]
@@ -1168,3 +1170,259 @@ def write_pose_kinematics_bundle(
             ego_cols,
         )
     return written
+
+
+@dataclass(frozen=True)
+class AnimalObjectInteractionRow:
+    """Kinematics of an animal interacting with a movable apparatus object (e.g. FPCT sliding block)."""
+
+    instance: str
+    object_name: str
+    shared_frames: int
+    contact_frames: int
+    contact_seconds: float
+    active_push_frames: int
+    active_push_seconds: float
+    active_push_bouts: int
+    passive_recoil_frames: int
+    passive_recoil_seconds: float
+    barrier_sniff_frames: int
+    barrier_sniff_seconds: float
+    barrier_sniff_bouts: int
+    mean_distance_px: float
+    min_distance_px: float
+    mean_distance_cm: Optional[float]
+    max_object_speed_px_s: float
+    max_object_speed_cm_s: Optional[float]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "instance": self.instance,
+            "object_name": self.object_name,
+            "shared_frames": int(self.shared_frames),
+            "contact_frames": int(self.contact_frames),
+            "contact_seconds": round(float(self.contact_seconds), 4),
+            "active_push_frames": int(self.active_push_frames),
+            "active_push_seconds": round(float(self.active_push_seconds), 4),
+            "active_push_bouts": int(self.active_push_bouts),
+            "passive_recoil_frames": int(self.passive_recoil_frames),
+            "passive_recoil_seconds": round(float(self.passive_recoil_seconds), 4),
+            "barrier_sniff_frames": int(self.barrier_sniff_frames),
+            "barrier_sniff_seconds": round(float(self.barrier_sniff_seconds), 4),
+            "barrier_sniff_bouts": int(self.barrier_sniff_bouts),
+            "mean_distance_px": round(float(self.mean_distance_px), 4),
+            "min_distance_px": round(float(self.min_distance_px), 4),
+            "mean_distance_cm": _round_opt(self.mean_distance_cm),
+            "max_object_speed_px_s": round(float(self.max_object_speed_px_s), 4),
+            "max_object_speed_cm_s": _round_opt(self.max_object_speed_cm_s),
+        }
+
+
+def _count_contiguous_bouts(frames: Sequence[int], *, min_bout_frames: int = 2) -> int:
+    if not frames:
+        return 0
+    ordered = sorted(set(int(f) for f in frames))
+    min_f = max(1, int(min_bout_frames))
+    bouts = 0
+    run = 1
+    for prev_f, cur_f in zip(ordered[:-1], ordered[1:]):
+        if cur_f - prev_f <= 2:
+            run += 1
+        else:
+            if run >= min_f:
+                bouts += 1
+            run = 1
+    if run >= min_f:
+        bouts += 1
+    return bouts
+
+
+def analyze_animal_object_interactions(
+    pose_source: str | Path | PoseDataset,
+    object_positions: Mapping[int, Tuple[float, float]],
+    *,
+    object_name: str = "movable_block",
+    source_format: str = "auto",
+    fps: float = 30.0,
+    px_per_cm: Optional[float] = None,
+    calibration: Optional[str | Path | PlanarCalibration] = None,
+    contact_threshold_px: float = 45.0,
+    contact_threshold_cm: Optional[float] = None,
+    push_speed_threshold_px_s: float = 15.0,
+    max_sniff_bearing_deg: float = 40.0,
+    min_bout_frames: int = 2,
+    min_confidence: Optional[float] = None,
+) -> List[AnimalObjectInteractionRow]:
+    """Quantify animal pushing, recoil, and barrier-sniffing against a movable apparatus object.
+
+    Designed for paradigms such as the Food Pellet Competition Test (FPCT, eLife 103748)
+    where competing mice push a transparent sliding block from opposite sides. Distinguishes
+    **active pushing** (animal in contact and driving object away along the animal-to-object
+    axis), **passive recoil** (object moving back toward the animal), and **barrier sniffing**
+    (nose close & oriented toward the object while the object is stationary).
+    """
+    dataset = (
+        pose_source
+        if isinstance(pose_source, PoseDataset)
+        else read_pose_dataset(pose_source, source_format=source_format)
+    )
+    eff_fps = max(1e-3, float(fps))
+    planar_cal = resolve_planar_calibration(
+        px_per_cm=px_per_cm, calibration=calibration
+    )
+    eff_ppc = planar_cal.px_per_cm_nominal if planar_cal is not None else px_per_cm
+    has_cal = planar_cal is not None or (eff_ppc is not None and float(eff_ppc) > 0.0)
+
+    obj_frames = sorted(int(f) for f in object_positions.keys())
+    obj_vel: Dict[int, Tuple[float, float, float]] = {}
+    for f0, f1 in zip(obj_frames[:-1], obj_frames[1:]):
+        df = f1 - f0
+        if df <= 0 or df > 2:
+            continue
+        dt = float(df) / eff_fps
+        x0, y0 = float(object_positions[f0][0]), float(object_positions[f0][1])
+        x1, y1 = float(object_positions[f1][0]), float(object_positions[f1][1])
+        vx, vy = (x1 - x0) / dt, (y1 - y0) / dt
+        obj_vel[f1] = (vx, vy, math.hypot(vx, vy))
+
+    ant_kps = ("nose", "snout", "muzzle", "head")
+    paw_kps = ("left_forepaw", "right_forepaw", "near_forepaw", "far_forepaw")
+    post_kps = ("tail_base", "tailbase", "rump", "centroid", "body_center", "neck")
+
+    # Gather per-instance observations on frames shared with object_positions
+    inst_obs: Dict[
+        str,
+        List[Tuple[int, Tuple[float, float], Tuple[float, float], Tuple[float, float]]],
+    ] = defaultdict(list)
+    for frame in sorted(dataset.frames, key=lambda f: int(f.frame_index)):
+        fidx = int(frame.frame_index)
+        if fidx not in object_positions:
+            continue
+        for inst in frame.instances:
+            name = str(inst.instance_name or "").strip()
+            if not name:
+                continue
+            pts: Dict[str, Tuple[float, float]] = {}
+            for kp_n, pt in inst.keypoints.items():
+                if not pt.is_valid or int(pt.visibility) <= 0:
+                    continue
+                if min_confidence is not None and pt.score is not None:
+                    if float(pt.score) < float(min_confidence):
+                        continue
+                pts[kp_n.lower()] = (float(pt.x), float(pt.y))
+            if not pts:
+                continue
+            cx = float(np.mean([p[0] for p in pts.values()]))
+            cy = float(np.mean([p[1] for p in pts.values()]))
+            ox, oy = float(object_positions[fidx][0]), float(object_positions[fidx][1])
+            nose_pt = next((pts[k] for k in ant_kps if k in pts), (cx, cy))
+            # Closest effector among nose and forepaws
+            effectors = [nose_pt] + [pts[k] for k in paw_kps if k in pts]
+            eff_pt = min(effectors, key=lambda p: math.hypot(ox - p[0], oy - p[1]))
+            post_pt = next((pts[k] for k in post_kps if k in pts), (cx, cy))
+            hx_raw, hy_raw = nose_pt[0] - post_pt[0], nose_pt[1] - post_pt[1]
+            h_norm = math.hypot(hx_raw, hy_raw)
+            heading = (
+                (hx_raw / h_norm, hy_raw / h_norm) if h_norm > 1e-6 else (0.0, 0.0)
+            )
+            inst_obs[name].append((fidx, eff_pt, nose_pt, heading))
+
+    cos_sniff = math.cos(
+        math.radians(max(0.0, min(180.0, float(max_sniff_bearing_deg))))
+    )
+    rows: List[AnimalObjectInteractionRow] = []
+    for inst_name in sorted(inst_obs.keys()):
+        obs = inst_obs[inst_name]
+        dists_px: List[float] = []
+        dists_cm: List[float] = []
+        obj_speeds_px: List[float] = []
+        obj_speeds_cm: List[float] = []
+        contact_frames: List[int] = []
+        push_frames: List[int] = []
+        recoil_frames: List[int] = []
+        sniff_frames: List[int] = []
+
+        for fidx, eff_pt, nose_pt, (hx, hy) in obs:
+            ox, oy = float(object_positions[fidx][0]), float(object_positions[fidx][1])
+            d_px = math.hypot(ox - eff_pt[0], oy - eff_pt[1])
+            dists_px.append(d_px)
+            d_cm: Optional[float] = None
+            if has_cal:
+                p_eff = _to_cm_point(
+                    eff_pt[0], eff_pt[1], px_per_cm=eff_ppc, planar_cal=planar_cal
+                )
+                p_obj = _to_cm_point(ox, oy, px_per_cm=eff_ppc, planar_cal=planar_cal)
+                if p_eff is not None and p_obj is not None:
+                    d_cm = math.hypot(p_obj[0] - p_eff[0], p_obj[1] - p_eff[1])
+                    dists_cm.append(d_cm)
+
+            in_contact = (
+                (d_cm <= float(contact_threshold_cm))
+                if (contact_threshold_cm is not None and d_cm is not None)
+                else (d_px <= float(contact_threshold_px))
+            )
+            ovx, ovy, ospd = obj_vel.get(fidx, (0.0, 0.0, 0.0))
+            if in_contact:
+                contact_frames.append(fidx)
+                obj_speeds_px.append(ospd)
+                if has_cal and eff_ppc and eff_ppc > 0.0:
+                    obj_speeds_cm.append(ospd / float(eff_ppc))
+
+                # Unit vector from animal effector toward object
+                dx_ao, dy_ao = ox - eff_pt[0], oy - eff_pt[1]
+                dn = math.hypot(dx_ao, dy_ao)
+                if dn > 1e-6:
+                    ux, uy = dx_ao / dn, dy_ao / dn
+                elif math.hypot(hx, hy) > 1e-6:
+                    ux, uy = hx, hy
+                else:
+                    ux, uy = 1.0, 0.0
+
+                # Projection of object velocity along animal->object push axis
+                push_proj = ovx * ux + ovy * uy
+                if push_proj >= float(push_speed_threshold_px_s):
+                    push_frames.append(fidx)
+                elif push_proj <= -float(push_speed_threshold_px_s):
+                    recoil_frames.append(fidx)
+                else:
+                    # Stationary/slow object while nose is close and head oriented toward it
+                    ndx, ndy = ox - nose_pt[0], oy - nose_pt[1]
+                    ndn = math.hypot(ndx, ndy)
+                    if ndn <= 1e-6 or (
+                        math.hypot(hx, hy) > 1e-6
+                        and ((hx * ndx + hy * ndy) / ndn) >= cos_sniff
+                    ):
+                        sniff_frames.append(fidx)
+
+        d_arr = np.asarray(dists_px, dtype=np.float64)
+        rows.append(
+            AnimalObjectInteractionRow(
+                instance=inst_name,
+                object_name=str(object_name),
+                shared_frames=len(obs),
+                contact_frames=len(contact_frames),
+                contact_seconds=float(len(contact_frames)) / eff_fps,
+                active_push_frames=len(push_frames),
+                active_push_seconds=float(len(push_frames)) / eff_fps,
+                active_push_bouts=_count_contiguous_bouts(
+                    push_frames, min_bout_frames=min_bout_frames
+                ),
+                passive_recoil_frames=len(recoil_frames),
+                passive_recoil_seconds=float(len(recoil_frames)) / eff_fps,
+                barrier_sniff_frames=len(sniff_frames),
+                barrier_sniff_seconds=float(len(sniff_frames)) / eff_fps,
+                barrier_sniff_bouts=_count_contiguous_bouts(
+                    sniff_frames, min_bout_frames=min_bout_frames
+                ),
+                mean_distance_px=float(np.mean(d_arr)) if d_arr.size else 0.0,
+                min_distance_px=float(np.min(d_arr)) if d_arr.size else 0.0,
+                mean_distance_cm=float(np.mean(dists_cm)) if dists_cm else None,
+                max_object_speed_px_s=float(max(obj_speeds_px))
+                if obj_speeds_px
+                else 0.0,
+                max_object_speed_cm_s=float(max(obj_speeds_cm))
+                if obj_speeds_cm
+                else None,
+            )
+        )
+    return rows

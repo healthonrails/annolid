@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import re
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 from annolid.postprocessing.zone_schema import ZoneShapeSpec
 
@@ -185,6 +185,66 @@ PROFILE_LIGHT_DARK = ZoneAssayProfile(
     respect_zone_phase=False,
 )
 
+PROFILE_BARNES_MAZE = ZoneAssayProfile(
+    name="barnes_maze",
+    title="Barnes Maze",
+    description=(
+        "Barnes Maze spatial memory profile computing target escape-hole primary latency, "
+        "primary errors before first target visit, total decoy errors, and target quadrant %."
+    ),
+    allowed_access_states=None,
+    included_zone_kinds=None,
+    respect_zone_phase=False,
+)
+
+PROFILE_CPP = ZoneAssayProfile(
+    name="conditioned_place_preference",
+    title="Conditioned Place Preference (CPP / RTPP)",
+    description=(
+        "Conditioned / Real-Time Place Preference profile computing paired vs. unpaired "
+        "chamber dwell, neutral transit time, CPP preference score (s), and preference index."
+    ),
+    allowed_access_states=None,
+    included_zone_kinds=None,
+    respect_zone_phase=False,
+)
+
+PROFILE_WARM_SPOT = ZoneAssayProfile(
+    name="warm_spot_test",
+    title="Warm Spot Test (WST)",
+    description=(
+        "Warm Spot social space-competition profile computing heated corner occupancy, "
+        "warm-spot %, entry count, and latency to first warm-spot occupation."
+    ),
+    allowed_access_states=None,
+    included_zone_kinds=None,
+    respect_zone_phase=False,
+)
+
+PROFILE_TUBE_TEST = ZoneAssayProfile(
+    name="tube_test",
+    title="Tube Test (Social Dominance)",
+    description=(
+        "Social dominance Tube Test corridor profile computing left vs. right half dwell, "
+        "centerline crossings, latency to center meeting, and exit/retreat entries."
+    ),
+    allowed_access_states=None,
+    included_zone_kinds=None,
+    respect_zone_phase=False,
+)
+
+PROFILE_FPCT = ZoneAssayProfile(
+    name="food_pellet_competition",
+    title="Food Pellet Competition Test (FPCT)",
+    description=(
+        "Side-view Food Pellet Competition Test profile (eLife 103748) computing food-trough "
+        "harvest latency, movable-block interaction dwell, and left/right chamber occupancy."
+    ),
+    allowed_access_states=None,
+    included_zone_kinds=None,
+    respect_zone_phase=False,
+)
+
 _ORDERED_PROFILES: tuple[ZoneAssayProfile, ...] = (
     PROFILE_GENERIC,
     PROFILE_PHASE_1,
@@ -195,7 +255,12 @@ _ORDERED_PROFILES: tuple[ZoneAssayProfile, ...] = (
     PROFILE_NOVEL_OBJECT,
     PROFILE_Y_MAZE,
     PROFILE_MORRIS_WATER_MAZE,
+    PROFILE_BARNES_MAZE,
     PROFILE_LIGHT_DARK,
+    PROFILE_CPP,
+    PROFILE_WARM_SPOT,
+    PROFILE_TUBE_TEST,
+    PROFILE_FPCT,
 )
 
 PROFILE_REGISTRY: dict[str, ZoneAssayProfile] = {
@@ -216,9 +281,19 @@ _PROFILE_ALIASES: dict[str, str] = {
     "t_maze": "y_maze",
     "mwm": "morris_water_maze",
     "water_maze": "morris_water_maze",
-    "barnes_maze": "morris_water_maze",
+    "barnes": "barnes_maze",
+    "barnes_maze": "barnes_maze",
     "light_dark": "light_dark_box",
     "ld_box": "light_dark_box",
+    "cpp": "conditioned_place_preference",
+    "rtpp": "conditioned_place_preference",
+    "place_preference": "conditioned_place_preference",
+    "wst": "warm_spot_test",
+    "warm_spot": "warm_spot_test",
+    "tube": "tube_test",
+    "dominance_tube": "tube_test",
+    "fpct": "food_pellet_competition",
+    "food_competition": "food_pellet_competition",
 }
 
 
@@ -552,6 +627,296 @@ def compute_assay_indices(
             "ld_light_entries": int(l_entries),
             "ld_first_light_latency_s": (
                 _to_sec(min(l_first), fps) if l_first else None
+            ),
+        }
+
+    return _compute_extended_assay_indices(
+        name,
+        all_labels=all_labels,
+        occ=occ,
+        entries=entries,
+        first_entries=first_entries,
+        segments=segments,
+        fps=fps,
+    )
+
+
+def _compute_extended_assay_indices(
+    name: str,
+    *,
+    all_labels: Sequence[str],
+    occ: Mapping[str, int],
+    entries: Mapping[str, int],
+    first_entries: Mapping[str, int],
+    segments: Sequence[Any],
+    fps: float,
+) -> dict[str, Any]:
+    """Compute indices for Barnes Maze, CPP, Warm Spot Test, Tube Test, and FPCT."""
+    if name == "barnes_maze":
+        target_holes = [
+            lbl
+            for lbl in all_labels
+            if ({"target", "escape", "goal"} & _label_tokens(lbl))
+            and ({"hole", "escape", "box", "goal"} & _label_tokens(lbl))
+            and not ({"quadrant", "quad"} & _label_tokens(lbl))
+        ]
+        decoy_holes = [
+            lbl
+            for lbl in all_labels
+            if lbl not in target_holes
+            and ({"hole", "decoy", "error", "false"} & _label_tokens(lbl))
+            and not ({"quadrant", "quad"} & _label_tokens(lbl))
+        ]
+        target_quad = [
+            lbl
+            for lbl in all_labels
+            if lbl not in target_holes
+            and lbl not in decoy_holes
+            and ({"target", "ne"} & _label_tokens(lbl))
+            and ({"quadrant", "quad", "ne"} & _label_tokens(lbl))
+        ]
+        all_quads = [
+            lbl
+            for lbl in all_labels
+            if lbl not in target_holes
+            and lbl not in decoy_holes
+            and (
+                {"quadrant", "quad", "ne", "nw", "se", "sw", "target", "opposite"}
+                & _label_tokens(lbl)
+            )
+        ]
+        t_first = [
+            first_entries[lbl]
+            for lbl in target_holes
+            if lbl in first_entries and first_entries[lbl] >= 0
+        ]
+        first_target_frame = min(t_first) if t_first else None
+        decoy_set = set(decoy_holes)
+        total_errors = sum(entries.get(lbl, 0) for lbl in decoy_holes)
+        if first_target_frame is not None:
+            primary_errors = sum(
+                1
+                for seg in segments
+                if str(getattr(seg, "zone_label", "")) in decoy_set
+                and int(getattr(seg, "start_frame", 0)) < first_target_frame
+            )
+        else:
+            primary_errors = int(total_errors)
+        t_hole_frames = sum(occ.get(lbl, 0) for lbl in target_holes)
+        t_quad_frames = sum(occ.get(lbl, 0) for lbl in target_quad)
+        all_quad_frames = sum(occ.get(lbl, 0) for lbl in all_quads)
+        return {
+            "barnes_target_hole_seconds": _to_sec(t_hole_frames, fps),
+            "barnes_target_hole_entries": int(
+                sum(entries.get(lbl, 0) for lbl in target_holes)
+            ),
+            "barnes_primary_latency_s": (
+                _to_sec(first_target_frame, fps)
+                if first_target_frame is not None
+                else None
+            ),
+            "barnes_primary_errors": int(primary_errors),
+            "barnes_total_errors": int(total_errors),
+            "barnes_target_quadrant_pct": _safe_pct(t_quad_frames, all_quad_frames),
+        }
+
+    if name == "conditioned_place_preference":
+        unpaired_labels = [
+            lbl
+            for lbl in all_labels
+            if ({"unpaired", "saline", "vehicle", "unconditioned"} & _label_tokens(lbl))
+            and not ({"door", "doorway"} & _label_tokens(lbl))
+        ]
+        paired_labels = [
+            lbl
+            for lbl in all_labels
+            if lbl not in unpaired_labels
+            and (
+                {"paired", "drug", "conditioned", "reward", "stim"} & _label_tokens(lbl)
+            )
+            and not ({"door", "doorway"} & _label_tokens(lbl))
+        ]
+        neutral_labels = [
+            lbl
+            for lbl in all_labels
+            if lbl not in paired_labels
+            and lbl not in unpaired_labels
+            and (
+                {"neutral", "center", "centre", "middle", "corridor"}
+                & _label_tokens(lbl)
+            )
+        ]
+        if not paired_labels and not unpaired_labels:
+            paired_labels = [
+                lbl
+                for lbl in all_labels
+                if "left" in _label_tokens(lbl)
+                and not ({"door", "doorway"} & _label_tokens(lbl))
+            ]
+            unpaired_labels = [
+                lbl
+                for lbl in all_labels
+                if "right" in _label_tokens(lbl)
+                and not ({"door", "doorway"} & _label_tokens(lbl))
+            ]
+        p_frames = sum(occ.get(lbl, 0) for lbl in paired_labels)
+        u_frames = sum(occ.get(lbl, 0) for lbl in unpaired_labels)
+        n_frames = sum(occ.get(lbl, 0) for lbl in neutral_labels)
+        p_sec = _to_sec(p_frames, fps)
+        u_sec = _to_sec(u_frames, fps)
+        return {
+            "cpp_paired_seconds": p_sec,
+            "cpp_unpaired_seconds": u_sec,
+            "cpp_neutral_seconds": _to_sec(n_frames, fps),
+            "cpp_preference_score_s": round(p_sec - u_sec, 6),
+            "cpp_preference_index": _safe_ratio(
+                p_frames - u_frames, p_frames + u_frames
+            ),
+            "cpp_paired_pct": _safe_pct(p_frames, p_frames + u_frames),
+            "cpp_paired_entries": int(
+                sum(entries.get(lbl, 0) for lbl in paired_labels)
+            ),
+            "cpp_unpaired_entries": int(
+                sum(entries.get(lbl, 0) for lbl in unpaired_labels)
+            ),
+        }
+
+    if name == "warm_spot_test":
+        warm_labels = [
+            lbl
+            for lbl in all_labels
+            if ({"warm", "heated", "heat", "spot", "pad"} & _label_tokens(lbl))
+            and not ({"approach", "ring"} & _label_tokens(lbl))
+        ]
+        cold_labels = [
+            lbl
+            for lbl in all_labels
+            if lbl not in warm_labels
+            and ({"cold", "floor", "arena", "box", "ice"} & _label_tokens(lbl))
+        ]
+        if not cold_labels:
+            cold_labels = [lbl for lbl in all_labels if lbl not in warm_labels]
+        w_frames = sum(occ.get(lbl, 0) for lbl in warm_labels)
+        c_frames = sum(occ.get(lbl, 0) for lbl in cold_labels)
+        w_first = [
+            first_entries[lbl]
+            for lbl in warm_labels
+            if lbl in first_entries and first_entries[lbl] >= 0
+        ]
+        return {
+            "wst_warm_spot_seconds": _to_sec(w_frames, fps),
+            "wst_cold_floor_seconds": _to_sec(c_frames, fps),
+            "wst_warm_spot_pct": _safe_pct(w_frames, w_frames + c_frames),
+            "wst_warm_spot_entries": int(
+                sum(entries.get(lbl, 0) for lbl in warm_labels)
+            ),
+            "wst_first_warm_spot_latency_s": (
+                _to_sec(min(w_first), fps) if w_first else None
+            ),
+        }
+
+    if name == "tube_test":
+        center_labels = [
+            lbl
+            for lbl in all_labels
+            if {"center", "centre", "mid", "middle", "line", "contact"}
+            & _label_tokens(lbl)
+        ]
+        exit_labels = [
+            lbl for lbl in all_labels if {"exit", "out", "retreat"} & _label_tokens(lbl)
+        ]
+        left_labels = [
+            lbl
+            for lbl in all_labels
+            if lbl not in center_labels
+            and lbl not in exit_labels
+            and "left" in _label_tokens(lbl)
+        ]
+        right_labels = [
+            lbl
+            for lbl in all_labels
+            if lbl not in center_labels
+            and lbl not in exit_labels
+            and "right" in _label_tokens(lbl)
+        ]
+        c_first = [
+            first_entries[lbl]
+            for lbl in center_labels
+            if lbl in first_entries and first_entries[lbl] >= 0
+        ]
+        return {
+            "tube_left_half_seconds": _to_sec(
+                sum(occ.get(lbl, 0) for lbl in left_labels), fps
+            ),
+            "tube_right_half_seconds": _to_sec(
+                sum(occ.get(lbl, 0) for lbl in right_labels), fps
+            ),
+            "tube_center_seconds": _to_sec(
+                sum(occ.get(lbl, 0) for lbl in center_labels), fps
+            ),
+            "tube_center_crossings": int(
+                sum(entries.get(lbl, 0) for lbl in center_labels)
+            ),
+            "tube_first_center_latency_s": (
+                _to_sec(min(c_first), fps) if c_first else None
+            ),
+            "tube_exit_entries": int(sum(entries.get(lbl, 0) for lbl in exit_labels)),
+        }
+
+    if name == "food_pellet_competition":
+        trough_labels = [
+            lbl
+            for lbl in all_labels
+            if {"trough", "pellet", "food", "reward"} & _label_tokens(lbl)
+        ]
+        block_labels = [
+            lbl
+            for lbl in all_labels
+            if lbl not in trough_labels
+            and (
+                {"block", "obstacle", "track", "divider", "barrier"}
+                & _label_tokens(lbl)
+            )
+        ]
+        left_labels = [
+            lbl
+            for lbl in all_labels
+            if lbl not in trough_labels
+            and lbl not in block_labels
+            and "left" in _label_tokens(lbl)
+            and not ({"entry", "gate", "door"} & _label_tokens(lbl))
+        ]
+        right_labels = [
+            lbl
+            for lbl in all_labels
+            if lbl not in trough_labels
+            and lbl not in block_labels
+            and "right" in _label_tokens(lbl)
+            and not ({"entry", "gate", "door"} & _label_tokens(lbl))
+        ]
+        t_first = [
+            first_entries[lbl]
+            for lbl in trough_labels
+            if lbl in first_entries and first_entries[lbl] >= 0
+        ]
+        return {
+            "fpct_trough_seconds": _to_sec(
+                sum(occ.get(lbl, 0) for lbl in trough_labels), fps
+            ),
+            "fpct_trough_entries": int(
+                sum(entries.get(lbl, 0) for lbl in trough_labels)
+            ),
+            "fpct_first_trough_latency_s": (
+                _to_sec(min(t_first), fps) if t_first else None
+            ),
+            "fpct_block_zone_seconds": _to_sec(
+                sum(occ.get(lbl, 0) for lbl in block_labels), fps
+            ),
+            "fpct_left_chamber_seconds": _to_sec(
+                sum(occ.get(lbl, 0) for lbl in left_labels), fps
+            ),
+            "fpct_right_chamber_seconds": _to_sec(
+                sum(occ.get(lbl, 0) for lbl in right_labels), fps
             ),
         }
 

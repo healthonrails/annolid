@@ -816,6 +816,396 @@ def generate_light_dark_box_layout(
     ]
 
 
+def generate_barnes_maze_layout(
+    image_width: int,
+    image_height: int,
+    *,
+    num_holes: int = 12,
+    layout_tag: str = "barnes_maze",
+) -> list[Shape]:
+    """Barnes Maze layout: circular platform split into 4 quadrants + peripheral escape/decoy holes."""
+    w = max(1.0, float(image_width))
+    h = max(1.0, float(image_height))
+    cx, cy = w * 0.5, h * 0.5
+    radius = min(w, h) * 0.42
+    n_holes = max(4, min(24, int(num_holes)))
+    hole_ring_r = radius * 0.84
+    hole_r = max(4.0, radius * 0.065)
+
+    def _wedge(start_deg: float, end_deg: float, steps: int = 16) -> list[list[float]]:
+        pts = [[cx, cy]]
+        for i in range(steps + 1):
+            deg = start_deg + (end_deg - start_deg) * (float(i) / float(steps))
+            rad = math.radians(deg)
+            pts.append([cx + radius * math.cos(rad), cy + radius * math.sin(rad)])
+        return pts
+
+    shapes: list[Shape] = [
+        _preset_poly_shape(
+            "target_ne_quadrant",
+            _wedge(-90.0, 0.0),
+            zone_kind="chamber",
+            phase="barnes_maze",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "quadrant", "target", "ne"],
+        ),
+        _preset_poly_shape(
+            "se_quadrant",
+            _wedge(0.0, 90.0),
+            zone_kind="chamber",
+            phase="barnes_maze",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "quadrant", "se"],
+        ),
+        _preset_poly_shape(
+            "sw_quadrant",
+            _wedge(90.0, 180.0),
+            zone_kind="chamber",
+            phase="barnes_maze",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "quadrant", "sw"],
+        ),
+        _preset_poly_shape(
+            "nw_quadrant",
+            _wedge(180.0, 270.0),
+            zone_kind="chamber",
+            phase="barnes_maze",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "quadrant", "nw"],
+        ),
+    ]
+    for idx in range(n_holes):
+        deg = -45.0 + (360.0 * float(idx) / float(n_holes))
+        rad = math.radians(deg)
+        hx = cx + hole_ring_r * math.cos(rad)
+        hy = cy + hole_ring_r * math.sin(rad)
+        is_target = idx == 0
+        lbl = "target_escape_hole" if is_target else f"decoy_hole_{idx:02d}"
+        tags = (
+            [layout_tag, "target", "escape", "hole"]
+            if is_target
+            else [layout_tag, "decoy", "hole"]
+        )
+        shapes.append(
+            _preset_poly_shape(
+                lbl,
+                [[hx, hy], [hx + hole_r, hy]],
+                shape_type="circle",
+                zone_kind="interaction_zone",
+                phase="barnes_maze",
+                layout_tag=layout_tag,
+                tags=tags,
+            )
+        )
+    return shapes
+
+
+def generate_conditioned_place_preference_layout(
+    image_width: int,
+    image_height: int,
+    *,
+    layout_tag: str = "conditioned_place_preference",
+) -> list[Shape]:
+    """Conditioned / Real-Time Place Preference layout: paired, neutral center, and unpaired chambers."""
+    w = max(1.0, float(image_width))
+    h = max(1.0, float(image_height))
+    mx, my = w * 0.06, h * 0.14
+    ax1, ay1, ax2, ay2 = mx, my, w - mx, h - my
+    aw, ah = max(1.0, ax2 - ax1), max(1.0, ay2 - ay1)
+    side_w = aw * 0.40
+    mid_w = aw * 0.20
+    door_w = aw * 0.04
+    door_h = ah * 0.24
+    mid_y = ay1 + ah * 0.5
+
+    return [
+        _preset_rect_shape(
+            "paired_chamber",
+            ax1,
+            ay1,
+            ax1 + side_w,
+            ay2,
+            zone_kind="chamber",
+            phase="conditioned_place_preference",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "paired", "conditioned"],
+        ),
+        _preset_rect_shape(
+            "neutral_center",
+            ax1 + side_w,
+            ay1,
+            ax1 + side_w + mid_w,
+            ay2,
+            zone_kind="passage",
+            phase="conditioned_place_preference",
+            occupant_role="neutral",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "neutral", "center"],
+        ),
+        _preset_rect_shape(
+            "unpaired_chamber",
+            ax1 + side_w + mid_w,
+            ay1,
+            ax2,
+            ay2,
+            zone_kind="chamber",
+            phase="conditioned_place_preference",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "unpaired", "vehicle"],
+        ),
+        _preset_rect_shape(
+            "paired_doorway",
+            ax1 + side_w - door_w * 0.5,
+            mid_y - door_h * 0.5,
+            ax1 + side_w + door_w * 0.5,
+            mid_y + door_h * 0.5,
+            zone_kind="doorway",
+            phase="conditioned_place_preference",
+            occupant_role="neutral",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "doorway", "neutral"],
+        ),
+        _preset_rect_shape(
+            "unpaired_doorway",
+            ax1 + side_w + mid_w - door_w * 0.5,
+            mid_y - door_h * 0.5,
+            ax1 + side_w + mid_w + door_w * 0.5,
+            mid_y + door_h * 0.5,
+            zone_kind="doorway",
+            phase="conditioned_place_preference",
+            occupant_role="neutral",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "doorway", "neutral"],
+        ),
+    ]
+
+
+def generate_warm_spot_test_layout(
+    image_width: int,
+    image_height: int,
+    *,
+    layout_tag: str = "warm_spot_test",
+) -> list[Shape]:
+    """Warm Spot Test layout (eLife 103748): 28x20 cm cold arena floor, 2x2 cm warm corner pad, and approach ring."""
+    w = max(1.0, float(image_width))
+    h = max(1.0, float(image_height))
+    mx, my = w * 0.08, h * 0.10
+    ax1, ay1, ax2, ay2 = mx, my, w - mx, h - my
+    aw, ah = max(1.0, ax2 - ax1), max(1.0, ay2 - ay1)
+    # 2x2 cm pad inside 28x20 cm arena -> ~7.1% width x 10% height (min readable 10%x12%)
+    pad_w = max(aw * 0.10, min(aw, ah) * 0.11)
+    pad_h = max(ah * 0.12, min(aw, ah) * 0.11)
+    ring_w = pad_w * 1.9
+    ring_h = pad_h * 1.9
+
+    return [
+        _preset_rect_shape(
+            "cold_arena_floor",
+            ax1,
+            ay1,
+            ax2,
+            ay2,
+            zone_kind="chamber",
+            phase="warm_spot_test",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "cold", "floor", "arena"],
+        ),
+        _preset_rect_shape(
+            "warm_spot_approach_ring",
+            ax2 - ring_w,
+            ay1,
+            ax2,
+            ay1 + ring_h,
+            zone_kind="interaction_zone",
+            phase="warm_spot_test",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "approach", "ring"],
+        ),
+        _preset_rect_shape(
+            "warm_spot",
+            ax2 - pad_w,
+            ay1,
+            ax2,
+            ay1 + pad_h,
+            zone_kind="interaction_zone",
+            phase="warm_spot_test",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "warm", "spot", "heated", "contested"],
+        ),
+    ]
+
+
+def generate_tube_test_layout(
+    image_width: int,
+    image_height: int,
+    *,
+    layout_tag: str = "tube_test",
+) -> list[Shape]:
+    """Tube Test dominance corridor layout: left/right exits, left/right tube halves, and centerline."""
+    w = max(1.0, float(image_width))
+    h = max(1.0, float(image_height))
+    mx = w * 0.05
+    tube_h = h * 0.22
+    ty1 = h * 0.5 - tube_h * 0.5
+    ty2 = h * 0.5 + tube_h * 0.5
+    span = max(1.0, w - 2.0 * mx)
+    exit_w = span * 0.12
+    center_w = span * 0.08
+    half_w = (span - 2.0 * exit_w - center_w) * 0.5
+    x0 = mx
+    x1 = x0 + exit_w
+    x2 = x1 + half_w
+    x3 = x2 + center_w
+    x4 = x3 + half_w
+    x5 = x4 + exit_w
+
+    return [
+        _preset_rect_shape(
+            "left_exit",
+            x0,
+            ty1,
+            x1,
+            ty2,
+            zone_kind="doorway",
+            phase="tube_test",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "left", "exit", "retreat"],
+        ),
+        _preset_rect_shape(
+            "left_tube_half",
+            x1,
+            ty1,
+            x2,
+            ty2,
+            zone_kind="chamber",
+            phase="tube_test",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "left", "tube"],
+        ),
+        _preset_rect_shape(
+            "center_contact_zone",
+            x2,
+            ty1,
+            x3,
+            ty2,
+            zone_kind="interaction_zone",
+            phase="tube_test",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "center", "line", "contact"],
+        ),
+        _preset_rect_shape(
+            "right_tube_half",
+            x3,
+            ty1,
+            x4,
+            ty2,
+            zone_kind="chamber",
+            phase="tube_test",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "right", "tube"],
+        ),
+        _preset_rect_shape(
+            "right_exit",
+            x4,
+            ty1,
+            x5,
+            ty2,
+            zone_kind="doorway",
+            phase="tube_test",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "right", "exit", "retreat"],
+        ),
+    ]
+
+
+def generate_food_pellet_competition_layout(
+    image_width: int,
+    image_height: int,
+    *,
+    layout_tag: str = "food_pellet_competition",
+) -> list[Shape]:
+    """Side-view Food Pellet Competition Test (FPCT, eLife 103748) arena layout."""
+    w = max(1.0, float(image_width))
+    h = max(1.0, float(image_height))
+    mx, my = w * 0.06, h * 0.22
+    ax1, ay1, ax2, ay2 = mx, my, w - mx, h - my
+    aw, ah = max(1.0, ax2 - ax1), max(1.0, ay2 - ay1)
+    gate_w = aw * 0.08
+    mid_x = ax1 + aw * 0.5
+    block_w = aw * 0.14
+    trough_w = aw * 0.08
+    trough_h = ah * 0.24
+
+    return [
+        _preset_rect_shape(
+            "left_entry_gate",
+            ax1,
+            ay1,
+            ax1 + gate_w,
+            ay2,
+            zone_kind="doorway",
+            phase="food_pellet_competition",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "left", "entry", "gate"],
+        ),
+        _preset_rect_shape(
+            "left_chamber",
+            ax1 + gate_w,
+            ay1,
+            mid_x - block_w * 0.5,
+            ay2,
+            zone_kind="chamber",
+            phase="food_pellet_competition",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "left", "chamber"],
+        ),
+        _preset_rect_shape(
+            "movable_block_track",
+            mid_x - block_w * 0.5,
+            ay1,
+            mid_x + block_w * 0.5,
+            ay2,
+            zone_kind="barrier_edge",
+            phase="food_pellet_competition",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "block", "obstacle", "track", "barrier"],
+        ),
+        _preset_rect_shape(
+            "center_food_trough",
+            mid_x - trough_w * 0.5,
+            ay2 - trough_h,
+            mid_x + trough_w * 0.5,
+            ay2,
+            zone_kind="interaction_zone",
+            phase="food_pellet_competition",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "trough", "pellet", "food", "contested"],
+        ),
+        _preset_rect_shape(
+            "right_chamber",
+            mid_x + block_w * 0.5,
+            ay1,
+            ax2 - gate_w,
+            ay2,
+            zone_kind="chamber",
+            phase="food_pellet_competition",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "right", "chamber"],
+        ),
+        _preset_rect_shape(
+            "right_entry_gate",
+            ax2 - gate_w,
+            ay1,
+            ax2,
+            ay2,
+            zone_kind="doorway",
+            phase="food_pellet_competition",
+            layout_tag=layout_tag,
+            tags=[layout_tag, "right", "entry", "gate"],
+        ),
+    ]
+
+
 ARENA_LAYOUT_PRESETS: tuple[dict[str, str], ...] = (
     {
         "key": "3x3_chamber",
@@ -889,6 +1279,46 @@ ARENA_LAYOUT_PRESETS: tuple[dict[str, str], ...] = (
             "Illuminated light chamber, dark chamber, and connecting transition doorway."
         ),
     },
+    {
+        "key": "barnes_maze",
+        "title": "Barnes Maze (12 Holes)",
+        "recommended_profile": "barnes_maze",
+        "description": (
+            "Circular platform divided into four quadrants with 1 target escape hole and 11 decoy holes."
+        ),
+    },
+    {
+        "key": "conditioned_place_preference",
+        "title": "Conditioned Place Preference (CPP)",
+        "recommended_profile": "conditioned_place_preference",
+        "description": (
+            "Paired chamber, neutral center transit compartment, unpaired chamber, and two doorways."
+        ),
+    },
+    {
+        "key": "warm_spot_test",
+        "title": "Warm Spot Test (WST)",
+        "recommended_profile": "warm_spot_test",
+        "description": (
+            "Cold arena floor with a single corner heated pad and concentric approach zone."
+        ),
+    },
+    {
+        "key": "tube_test",
+        "title": "Tube Test (Dominance)",
+        "recommended_profile": "tube_test",
+        "description": (
+            "Narrow horizontal dominance corridor with left/right halves, center contact line, and exits."
+        ),
+    },
+    {
+        "key": "food_pellet_competition",
+        "title": "Food Pellet Competition (FPCT)",
+        "recommended_profile": "food_pellet_competition",
+        "description": (
+            "Side-view narrow competition chamber with left/right gates, movable-block track, and central food trough."
+        ),
+    },
 )
 
 _PRESET_GENERATORS = {
@@ -905,6 +1335,11 @@ _PRESET_GENERATORS = {
     "y_maze": generate_y_maze_layout,
     "morris_water_maze": generate_morris_water_maze_layout,
     "light_dark_box": generate_light_dark_box_layout,
+    "barnes_maze": generate_barnes_maze_layout,
+    "conditioned_place_preference": generate_conditioned_place_preference_layout,
+    "warm_spot_test": generate_warm_spot_test_layout,
+    "tube_test": generate_tube_test_layout,
+    "food_pellet_competition": generate_food_pellet_competition_layout,
 }
 
 
@@ -946,4 +1381,9 @@ __all__ = [
     "generate_y_maze_layout",
     "generate_morris_water_maze_layout",
     "generate_light_dark_box_layout",
+    "generate_barnes_maze_layout",
+    "generate_conditioned_place_preference_layout",
+    "generate_warm_spot_test_layout",
+    "generate_tube_test_layout",
+    "generate_food_pellet_competition_layout",
 ]

@@ -508,6 +508,119 @@ class PlanarCalibration:
         )
 
     @classmethod
+    def from_circle_diameter(
+        cls,
+        center_px: Sequence[float],
+        radius_px: float,
+        diameter_cm: float,
+        *,
+        origin_at_center: bool = True,
+        unit: str = "cm",
+        source: Optional[str] = None,
+        camera_matrix: Optional[Sequence[Sequence[float]]] = None,
+        dist_coeffs: Optional[Sequence[float]] = None,
+    ) -> "PlanarCalibration":
+        """Calibrate a circular arena (e.g., Morris Water Maze, Barnes Maze) from center, radius, and diameter."""
+        if len(center_px) < 2:
+            raise CalibrationError("center_px must have 2 coordinates (cx, cy).")
+        cx, cy = float(center_px[0]), float(center_px[1])
+        r_px = float(radius_px)
+        d_cm = float(diameter_cm)
+        if not (
+            math.isfinite(cx)
+            and math.isfinite(cy)
+            and math.isfinite(r_px)
+            and r_px > 1e-6
+            and math.isfinite(d_cm)
+            and d_cm > 1e-6
+        ):
+            raise CalibrationError(
+                f"Invalid circle calibration parameters: center={center_px!r}, radius_px={radius_px!r}, diameter_cm={diameter_cm!r}."
+            )
+        r_cm = 0.5 * d_cm
+        # 4 cardinal rim correspondences (E, N, W, S) -> exact orthographic/centered homography
+        src = np.array(
+            [
+                [cx + r_px, cy],
+                [cx, cy - r_px],
+                [cx - r_px, cy],
+                [cx, cy + r_px],
+            ],
+            dtype=np.float64,
+        )
+        ox, oy = (0.0, 0.0) if origin_at_center else (r_cm, r_cm)
+        dst = np.array(
+            [
+                [ox + r_cm, oy],
+                [ox, oy - r_cm],
+                [ox - r_cm, oy],
+                [ox, oy + r_cm],
+            ],
+            dtype=np.float64,
+        )
+        return cls.from_correspondences(
+            src,
+            dst,
+            unit=unit,
+            source=source,
+            camera_matrix=camera_matrix,
+            dist_coeffs=dist_coeffs,
+        )
+
+    @classmethod
+    def from_circle_rim_points(
+        cls,
+        rim_points_px: Sequence[Sequence[float]],
+        diameter_cm: float,
+        *,
+        origin_at_center: bool = True,
+        unit: str = "cm",
+        source: Optional[str] = None,
+        camera_matrix: Optional[Sequence[Sequence[float]]] = None,
+        dist_coeffs: Optional[Sequence[float]] = None,
+    ) -> "PlanarCalibration":
+        """Fit a circle (algebraic Kasa least squares) to ``>= 3`` rim points and calibrate by physical diameter."""
+        pts = np.asarray(rim_points_px, dtype=np.float64)
+        if (
+            pts.ndim != 2
+            or pts.shape[1] != 2
+            or len(pts) < 3
+            or not np.all(np.isfinite(pts))
+        ):
+            raise CalibrationError(
+                "Circle rim calibration requires an (N, 2) finite array with at least 3 rim points."
+            )
+        xs = pts[:, 0]
+        ys = pts[:, 1]
+        # Solve 2*cx*x + 2*cy*y + c = x^2 + y^2
+        a_mat = np.column_stack(
+            [2.0 * xs, 2.0 * ys, np.ones(len(pts), dtype=np.float64)]
+        )
+        rhs = xs * xs + ys * ys
+        svals = np.linalg.svd(a_mat - np.mean(a_mat, axis=0), compute_uv=False)
+        if len(svals) < 2 or float(svals[1]) <= 1e-9 * max(1.0, float(svals[0])):
+            raise CalibrationError(
+                "Circle rim points are collinear or degenerate; choose >=3 non-collinear points around the arena rim."
+            )
+        sol, *_ = np.linalg.lstsq(a_mat, rhs, rcond=None)
+        cx, cy, c_val = float(sol[0]), float(sol[1]), float(sol[2])
+        r2 = cx * cx + cy * cy + c_val
+        if not math.isfinite(r2) or r2 <= 1e-9:
+            raise CalibrationError(
+                "Fitted circle radius is non-positive or degenerate."
+            )
+        return cls.from_circle_diameter(
+            (cx, cy),
+            math.sqrt(r2),
+            diameter_cm,
+            origin_at_center=origin_at_center,
+            unit=unit,
+            source=source,
+            camera_matrix=camera_matrix,
+            dist_coeffs=dist_coeffs,
+        )
+
+    @classmethod
     def load(
         cls,
         spec: Path | str | Mapping[str, Any],
@@ -634,6 +747,33 @@ class PlanarCalibration:
                 cal = cal.with_lens_distortion(cam_mat, dist_c)
             return cal
 
+        diameter_cm = data.get("diameter_cm") or data.get("arena_diameter_cm")
+        if diameter_cm is not None:
+            rim_pts = data.get("circle_rim_points_px") or data.get("rim_points_px")
+            if rim_pts is not None:
+                return cls.from_circle_rim_points(
+                    rim_pts,
+                    float(diameter_cm),
+                    origin_at_center=bool(data.get("origin_at_center", True)),
+                    unit=unit,
+                    source=source_label,
+                    camera_matrix=cam_mat,
+                    dist_coeffs=dist_c,
+                )
+            c_center = data.get("circle_center_px")
+            c_radius = data.get("circle_radius_px")
+            if c_center is not None and c_radius is not None:
+                return cls.from_circle_diameter(
+                    c_center,
+                    float(c_radius),
+                    float(diameter_cm),
+                    origin_at_center=bool(data.get("origin_at_center", True)),
+                    unit=unit,
+                    source=source_label,
+                    camera_matrix=cam_mat,
+                    dist_coeffs=dist_c,
+                )
+
         # Support LabelMe / Annolid Zone JSON files containing calibrated shapes
         shapes = data.get("shapes")
         if isinstance(shapes, Sequence):
@@ -677,6 +817,37 @@ class PlanarCalibration:
                     return cls.from_px_per_cm(
                         float(ppc_flag), unit=unit, source=source_label
                     )
+                d_flag = (
+                    flags.get("diameter_cm")
+                    or flags.get("arena_diameter_cm")
+                    or shp.get("diameter_cm")
+                )
+                r_flag = flags.get("radius_cm") or shp.get("radius_cm")
+                eff_d = (
+                    float(d_flag)
+                    if d_flag is not None
+                    else (2.0 * float(r_flag) if r_flag is not None else None)
+                )
+                if eff_d is not None:
+                    raw_pts = shp.get("points") or []
+                    if (
+                        str(shp.get("shape_type") or "").strip().lower() == "circle"
+                        and isinstance(raw_pts, Sequence)
+                        and len(raw_pts) >= 2
+                    ):
+                        c0 = (float(raw_pts[0][0]), float(raw_pts[0][1]))
+                        c1 = (float(raw_pts[1][0]), float(raw_pts[1][1]))
+                        return cls.from_circle_diameter(
+                            c0,
+                            math.hypot(c1[0] - c0[0], c1[1] - c0[1]),
+                            eff_d,
+                            unit=unit,
+                            source=source_label,
+                        )
+                    if isinstance(raw_pts, Sequence) and len(raw_pts) >= 3:
+                        return cls.from_circle_rim_points(
+                            raw_pts, eff_d, unit=unit, source=source_label
+                        )
 
         raise CalibrationError(
             "Calibration JSON must define 'homography', ('src_points_px' + 'dst_points_cm'), "
@@ -710,6 +881,11 @@ class PlanarCalibration:
             )
         safe_w = np.where(np.abs(w) > 1e-9, w, np.nan)
         return u / safe_w, v / safe_w
+
+    def pixel_to_world(self, x_px: float, y_px: float) -> Tuple[float, float]:
+        """Project a single pixel coordinate ``(x_px, y_px)`` into ``(X_cm, Y_cm)``."""
+        wx, wy = self.project_points([float(x_px)], [float(y_px)])
+        return float(wx[0]), float(wy[0])
 
     def unproject_points(
         self, x_cm: Sequence[float] | np.ndarray, y_cm: Sequence[float] | np.ndarray

@@ -869,3 +869,354 @@ class GenericZoneEngine:
         if not rows:
             return pd.DataFrame()
         return pd.DataFrame(rows).set_index("instance_name")
+
+
+@dataclass(frozen=True)
+class ContestedZoneDisplacement:
+    """Directed resource-zone displacement event (challenger enters and incumbent exits)."""
+
+    zone_label: str
+    winner: str
+    loser: str
+    frame_number: int
+    timestamp_s: float
+    behavior: str = "zone_displacement"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "zone_label": self.zone_label,
+            "winner": self.winner,
+            "loser": self.loser,
+            "frame_number": int(self.frame_number),
+            "timestamp_s": round(float(self.timestamp_s), 6),
+            "behavior": self.behavior,
+        }
+
+
+@dataclass(frozen=True)
+class ContestedZoneSummaryRow:
+    """Per-(zone, instance) solo vs. contested resource occupancy and displacement stats."""
+
+    zone_label: str
+    instance_name: str
+    solo_frames: int
+    solo_seconds: float
+    contested_frames: int
+    contested_seconds: float
+    total_frames: int
+    total_seconds: float
+    displacements_won: int
+    displacements_lost: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "zone_label": self.zone_label,
+            "instance_name": self.instance_name,
+            "solo_frames": int(self.solo_frames),
+            "solo_seconds": round(float(self.solo_seconds), 6),
+            "contested_frames": int(self.contested_frames),
+            "contested_seconds": round(float(self.contested_seconds), 6),
+            "total_frames": int(self.total_frames),
+            "total_seconds": round(float(self.total_seconds), 6),
+            "displacements_won": int(self.displacements_won),
+            "displacements_lost": int(self.displacements_lost),
+        }
+
+
+def analyze_contested_zones(
+    dataframe: pd.DataFrame,
+    zone_specs: Sequence[ZoneShapeSpec],
+    *,
+    target_zones: Sequence[str] | None = None,
+    fps: float = 30.0,
+    point_columns: tuple[str, str] | None = None,
+    anchor_part: str | None = None,
+    displacement_window_frames: int = 15,
+    min_retain_frames: int = 2,
+) -> dict[str, Any]:
+    """Analyze multi-animal exclusive vs. contested zone occupancy and directed displacements.
+
+    Ideal for resource-competition paradigms such as the Warm Spot Test (WST) and
+    Food Pellet Competition Test (FPCT) where multiple animals compete for a small
+    target zone.
+    """
+    fps_val = float(fps) if float(fps) > 0.0 else 30.0
+    engine = GenericZoneEngine(
+        zone_specs,
+        fps=fps_val,
+        point_columns=point_columns,
+        anchor_part=anchor_part,
+        allow_overlapping_point_zones=True,
+    )
+    if dataframe.empty or "instance_name" not in dataframe.columns:
+        return {"summaries": [], "displacements": []}
+
+    target_filter = (
+        {str(z).strip() for z in target_zones if str(z).strip()}
+        if target_zones is not None
+        else {spec.display_label for spec in engine.zone_specs}
+    )
+
+    unique_names = [
+        str(x) for x in dataframe["instance_name"].dropna().astype(str).unique()
+    ]
+    base_parents = {n for n in unique_names if ":" not in n}
+    known_parents = base_parents if base_parents else None
+    subjects: list[str] = []
+    for inst in unique_names:
+        parent, part = split_body_part_csv_instance_name(
+            inst, known_parents=known_parents
+        )
+        subj = parent if part else inst
+        if subj and subj not in subjects:
+            subjects.append(subj)
+    subjects.sort()
+
+    # occupants_by_zone[zone][frame] = set of subject names inside zone
+    occupants_by_zone: dict[str, dict[int, set[str]]] = defaultdict(
+        lambda: defaultdict(set)
+    )
+    all_frames_by_zone: dict[str, set[int]] = defaultdict(set)
+    for subj in subjects:
+        for frame, zset in engine._iter_observations(dataframe, subj):
+            for z in zset:
+                if z in target_filter:
+                    occupants_by_zone[z][int(frame)].add(subj)
+                    all_frames_by_zone[z].add(int(frame))
+
+    solo_counts: dict[tuple[str, str], int] = Counter()
+    contested_counts: dict[tuple[str, str], int] = Counter()
+    won_counts: dict[tuple[str, str], int] = Counter()
+    lost_counts: dict[tuple[str, str], int] = Counter()
+    displacements: list[ContestedZoneDisplacement] = []
+
+    win_f = max(1, int(displacement_window_frames))
+    retain_f = max(1, int(min_retain_frames))
+
+    for z_label in sorted(target_filter):
+        f_map = occupants_by_zone.get(z_label)
+        if not f_map:
+            continue
+        sorted_frames = sorted(f_map.keys())
+        for f in sorted_frames:
+            occ_set = f_map[f]
+            if len(occ_set) == 1:
+                only = next(iter(occ_set))
+                solo_counts[(z_label, only)] += 1
+            elif len(occ_set) >= 2:
+                for subj in occ_set:
+                    contested_counts[(z_label, subj)] += 1
+
+        # Detect displacement: incumbent B is in zone at frame f-1, challenger A enters
+        # (not in zone at f-1, present at f), and within displacement_window_frames B exits
+        # while A remains inside for at least min_retain_frames consecutive frames.
+        f_min, f_max = sorted_frames[0], sorted_frames[-1]
+        recent_events: set[tuple[str, str, int]] = set()
+        for f in sorted_frames:
+            cur_set = f_map.get(f, set())
+            prev_set = f_map.get(f - 1, set()) if f > f_min else set()
+            entrants = cur_set - prev_set
+            incumbents = prev_set & cur_set
+            if not entrants or not incumbents:
+                continue
+            for challenger in sorted(entrants):
+                for incumbent in sorted(incumbents):
+                    if challenger == incumbent:
+                        continue
+                    # Look ahead up to win_f frames for incumbent exit while challenger stays
+                    displaced_frame: int | None = None
+                    for fwd in range(f + 1, min(f_max + 1, f + win_f + 1)):
+                        fwd_set = f_map.get(fwd, set())
+                        if incumbent not in fwd_set and challenger in fwd_set:
+                            # Verify challenger retains zone for min_retain_frames
+                            retained = all(
+                                challenger in f_map.get(fwd + r, set())
+                                for r in range(retain_f)
+                            )
+                            if retained:
+                                displaced_frame = fwd
+                                break
+                    if displaced_frame is not None:
+                        dedup_key = (
+                            challenger,
+                            incumbent,
+                            displaced_frame // max(1, win_f),
+                        )
+                        if dedup_key in recent_events:
+                            continue
+                        recent_events.add(dedup_key)
+                        won_counts[(z_label, challenger)] += 1
+                        lost_counts[(z_label, incumbent)] += 1
+                        displacements.append(
+                            ContestedZoneDisplacement(
+                                zone_label=z_label,
+                                winner=challenger,
+                                loser=incumbent,
+                                frame_number=displaced_frame,
+                                timestamp_s=float(displaced_frame) / fps_val,
+                            )
+                        )
+
+    summaries: list[ContestedZoneSummaryRow] = []
+    for z_label in sorted(target_filter):
+        for subj in subjects:
+            s_f = int(solo_counts.get((z_label, subj), 0))
+            c_f = int(contested_counts.get((z_label, subj), 0))
+            tot_f = s_f + c_f
+            if (
+                tot_f == 0
+                and won_counts.get((z_label, subj), 0) == 0
+                and lost_counts.get((z_label, subj), 0) == 0
+            ):
+                continue
+            summaries.append(
+                ContestedZoneSummaryRow(
+                    zone_label=z_label,
+                    instance_name=subj,
+                    solo_frames=s_f,
+                    solo_seconds=float(s_f) / fps_val,
+                    contested_frames=c_f,
+                    contested_seconds=float(c_f) / fps_val,
+                    total_frames=tot_f,
+                    total_seconds=float(tot_f) / fps_val,
+                    displacements_won=int(won_counts.get((z_label, subj), 0)),
+                    displacements_lost=int(lost_counts.get((z_label, subj), 0)),
+                )
+            )
+    displacements.sort(key=lambda d: (d.frame_number, d.zone_label, d.winner, d.loser))
+    return {
+        "summaries": summaries,
+        "displacements": displacements,
+    }
+
+
+def compute_multi_keypoint_entry_events(
+    pose_source: Any,
+    zone_specs: Sequence[ZoneShapeSpec],
+    *,
+    entry_rule: str = "all_paws_inside",
+    required_keypoints: Sequence[str] | None = None,
+    fps: float = 30.0,
+    min_confidence: float | None = None,
+    source_format: str = "auto",
+) -> dict[str, dict[str, dict[str, Any]]]:
+    """Compute anatomical multi-keypoint zone entry triggers (e.g. ``all_paws_inside``).
+
+    Operationalizes ethological entry standards such as FPCT (eLife 103748 Fig. 1—fig.
+    supp. 4, where latency starts when all four legs have entered the chamber), EPM, and
+    Y-Maze. Returns ``results[instance_name][zone_label]`` with ``first_entry_frame``,
+    ``first_entry_seconds``, ``occupancy_frames``, ``occupancy_seconds``, and ``entry_count``.
+    """
+    from annolid.annotation.pose_interop.converters import read_pose_dataset
+    from annolid.annotation.pose_interop.model import PoseDataset
+
+    dataset = (
+        pose_source
+        if isinstance(pose_source, PoseDataset)
+        else read_pose_dataset(pose_source, source_format=source_format)
+    )
+    fps_val = float(fps) if float(fps) > 0.0 else 30.0
+    zones = [spec for spec in zone_specs if spec.is_zone]
+    rule = str(entry_rule or "all_paws_inside").strip().lower()
+
+    paw_sets = (
+        ("left_forepaw", "right_forepaw", "left_hindpaw", "right_hindpaw"),
+        ("near_forepaw", "far_forepaw", "near_hindpaw", "far_hindpaw"),
+        ("left_front_paw", "right_front_paw", "left_hind_paw", "right_hind_paw"),
+    )
+    req_norm = (
+        [str(k).strip().lower() for k in required_keypoints if str(k).strip()]
+        if required_keypoints
+        else None
+    )
+
+    # Track per-(instance, zone) active state across ordered frames
+    active: dict[tuple[str, str], bool] = {}
+    prev_frame: dict[str, int] = {}
+    occ: dict[tuple[str, str], int] = Counter()
+    entries: dict[tuple[str, str], int] = Counter()
+    first_entry: dict[tuple[str, str], int] = {}
+    seen_instances: set[str] = set()
+
+    for frame in sorted(dataset.frames, key=lambda f: int(f.frame_index)):
+        fidx = int(frame.frame_index)
+        for inst in frame.instances:
+            inst_name = str(inst.instance_name or "").strip()
+            if not inst_name:
+                continue
+            seen_instances.add(inst_name)
+            pts: dict[str, tuple[float, float]] = {}
+            for kp_name, pt in inst.keypoints.items():
+                if not pt.is_valid or int(pt.visibility) <= 0:
+                    continue
+                if min_confidence is not None and pt.score is not None:
+                    if float(pt.score) < float(min_confidence):
+                        continue
+                pts[kp_name.lower()] = (float(pt.x), float(pt.y))
+
+            # Determine required keypoint coordinates for this frame
+            if req_norm is not None:
+                if not all(k in pts for k in req_norm):
+                    selected_pts: list[tuple[float, float]] = []
+                else:
+                    selected_pts = [pts[k] for k in req_norm]
+            elif rule == "all_visible":
+                selected_pts = list(pts.values())
+            elif rule == "all_paws_inside":
+                matched_set = next(
+                    (pset for pset in paw_sets if all(k in pts for k in pset)),
+                    None,
+                )
+                if matched_set is not None:
+                    selected_pts = [pts[k] for k in matched_set]
+                else:
+                    # Fallback to any paw/limb keypoints if >= 2 are present, else empty
+                    paw_like = [
+                        v
+                        for k, v in pts.items()
+                        if any(tok in k for tok in ("paw", "foot", "claw", "limb"))
+                    ]
+                    selected_pts = paw_like if len(paw_like) >= 2 else []
+            else:
+                raise ValueError(
+                    f"Unsupported entry_rule {entry_rule!r}; expected 'all_paws_inside' or 'all_visible'."
+                )
+
+            gap = inst_name in prev_frame and (fidx - prev_frame[inst_name] > 1)
+            prev_frame[inst_name] = fidx
+
+            for spec in zones:
+                z_lbl = spec.display_label
+                key = (inst_name, z_lbl)
+                is_inside = bool(selected_pts) and all(
+                    zone_shape_covers_point(spec, pt) for pt in selected_pts
+                )
+                was_inside = False if gap else active.get(key, False)
+                if is_inside:
+                    occ[key] += 1
+                    if not was_inside:
+                        entries[key] += 1
+                        if key not in first_entry:
+                            first_entry[key] = fidx
+                active[key] = is_inside
+
+    output: dict[str, dict[str, dict[str, Any]]] = {}
+    for inst_name in sorted(seen_instances):
+        inst_dict: dict[str, dict[str, Any]] = {}
+        for spec in zones:
+            z_lbl = spec.display_label
+            key = (inst_name, z_lbl)
+            fe = first_entry.get(key)
+            o_f = int(occ.get(key, 0))
+            inst_dict[z_lbl] = {
+                "entry_rule": rule,
+                "first_entry_frame": int(fe) if fe is not None else None,
+                "first_entry_seconds": (
+                    round(float(fe) / fps_val, 6) if fe is not None else None
+                ),
+                "occupancy_frames": o_f,
+                "occupancy_seconds": round(float(o_f) / fps_val, 6),
+                "entry_count": int(entries.get(key, 0)),
+            }
+        output[inst_name] = inst_dict
+    return output
