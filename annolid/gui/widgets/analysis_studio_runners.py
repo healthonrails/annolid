@@ -559,12 +559,18 @@ class AnalysisStudioRunnersMixin:
         if not inter_raw and from_tracking:
             inter_raw = self.source_edit.text().strip()
         stab_raw = self.hier_stability_edit.text().strip()
-        if not inter_raw and not stab_raw:
+        conf_raw = (
+            self.hier_confounds_edit.text().strip()
+            if getattr(self, "hier_confounds_edit", None) is not None
+            else ""
+        )
+        if not inter_raw and not stab_raw and not conf_raw:
             raise ValueError(
-                "Specify an Interactions CSV (or enable From Tracking CSV) and/or a Multi-Assay Stability CSV."
+                "Specify an Interactions CSV (or enable From Tracking CSV), a Multi-Assay Stability CSV, and/or a Confounds JSON."
             )
         inter_path = Path(inter_raw).expanduser().resolve() if inter_raw else None
         stab_path = Path(stab_raw).expanduser().resolve() if stab_raw else None
+        conf_path = Path(conf_raw).expanduser().resolve() if conf_raw else None
         beh_raw = self.hier_behaviors_edit.text().strip()
         behaviors = [b.strip() for b in beh_raw.split(",") if b.strip()] or None
         fps_val = self._effective_fps() or 30.0
@@ -572,15 +578,22 @@ class AnalysisStudioRunnersMixin:
         higher_dom = bool(self.hier_higher_dom_cb.isChecked())
 
         def _job() -> Dict[str, Any]:
+            import json as _json
+
             from annolid.behavior.social_hierarchy import (
                 analyze_multi_assay_hierarchy_stability,
                 analyze_social_hierarchy,
+                audit_competition_confounds,
                 extract_directed_social_interactions_from_tracking,
                 load_assay_rankings_csv,
                 load_interactions_csv,
             )
 
-            out: Dict[str, Any] = {"hierarchy": None, "stability": None}
+            out: Dict[str, Any] = {
+                "hierarchy": None,
+                "stability": None,
+                "confounds": None,
+            }
             if inter_path is not None:
                 if from_tracking:
                     events = extract_directed_social_interactions_from_tracking(
@@ -596,6 +609,40 @@ class AnalysisStudioRunnersMixin:
                 rankings = load_assay_rankings_csv(stab_path)
                 out["stability"] = analyze_multi_assay_hierarchy_stability(
                     rankings, higher_is_more_dominant=higher_dom
+                )
+            if conf_path is not None:
+                raw_conf = _json.loads(conf_path.read_text(encoding="utf-8"))
+                stranger_raw = raw_conf.get("stranger_win_loss_counts")
+                stranger_counts = (
+                    {
+                        str(k): (int(v[0]), int(v[1]))
+                        for k, v in stranger_raw.items()
+                        if isinstance(v, (list, tuple)) and len(v) >= 2
+                    }
+                    if isinstance(stranger_raw, dict)
+                    else None
+                )
+                subj_ranks = raw_conf.get("subject_ranks")
+                if subj_ranks is None and out["hierarchy"] is not None:
+                    subj_ranks = {
+                        row.subject: float(row.rank)
+                        for row in out["hierarchy"].individuals
+                    }
+                out["confounds"] = audit_competition_confounds(
+                    left_entry_wins=raw_conf.get("left_entry_wins"),
+                    total_side_trials=raw_conf.get("total_side_trials"),
+                    winner_training_latencies_s=raw_conf.get(
+                        "winner_training_latencies_s"
+                    ),
+                    loser_training_latencies_s=raw_conf.get(
+                        "loser_training_latencies_s"
+                    ),
+                    solo_training_latencies_s=raw_conf.get("solo_training_latencies_s"),
+                    competition_latencies_s=raw_conf.get("competition_latencies_s"),
+                    subject_weights_g=raw_conf.get("subject_weights_g"),
+                    subject_ranks=subj_ranks,
+                    stranger_win_loss_counts=stranger_counts,
+                    alpha=float(raw_conf.get("alpha", 0.05)),
                 )
             return out
 
@@ -1238,7 +1285,8 @@ class AnalysisStudioRunnersMixin:
             return None
         hier = res.get("hierarchy")
         stab = res.get("stability")
-        if hier is None and stab is None:
+        conf = res.get("confounds")
+        if hier is None and stab is None and conf is None:
             return None
         if output_dir is None or isinstance(output_dir, bool):
             default_parent = (
@@ -1277,6 +1325,10 @@ class AnalysisStudioRunnersMixin:
                 )
                 written["stability_json"] = str(stab_json)
                 written["stability_heatmap_svg"] = str(stab_svg)
+            if conf is not None:
+                conf_json = out_dir / "social_hierarchy_confounds.json"
+                atomic_write_json(conf_json, conf.to_dict())
+                written["confounds_json"] = str(conf_json)
         except OSError as exc:
             QtWidgets.QMessageBox.warning(
                 self,

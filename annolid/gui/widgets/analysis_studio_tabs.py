@@ -860,6 +860,14 @@ class AnalysisStudioTabsMixin:
             "Recording (prevents dyadic pseudoreplication)", userData="recording"
         )
         self.cohort_unit_combo.addItem("Subject", userData="subject")
+        self.cohort_posthoc_combo = QtWidgets.QComboBox(page)
+        self.cohort_posthoc_combo.addItem("Auto (Tukey + Dunn)", userData="auto")
+        self.cohort_posthoc_combo.addItem("Tukey-Kramer", userData="tukey")
+        self.cohort_posthoc_combo.addItem("Dunn-Holm", userData="dunn")
+        self.cohort_posthoc_combo.addItem("Off", userData="none")
+        self.cohort_posthoc_combo.setToolTip(
+            "Pairwise post-hoc comparisons for multi-group cohorts (SciPy-free Tukey-Kramer & Dunn + Holm-Bonferroni)"
+        )
         self.run_cohort_btn = QtWidgets.QPushButton(
             "Run Cohort Inferential Stats & Transitions", page
         )
@@ -906,6 +914,8 @@ class AnalysisStudioTabsMixin:
 
         ctrl.addWidget(QtWidgets.QLabel("Analysis Unit:"))
         ctrl.addWidget(self.cohort_unit_combo)
+        ctrl.addWidget(QtWidgets.QLabel("Post-Hoc:"))
+        ctrl.addWidget(self.cohort_posthoc_combo)
         ctrl.addWidget(self.run_cohort_btn)
         ctrl.addWidget(self.export_cohort_cmp_btn)
         ctrl.addWidget(self.export_cohort_synthetic_btn)
@@ -962,7 +972,23 @@ class AnalysisStudioTabsMixin:
         )
         self.cohort_transitions_table.setSortingEnabled(True)
 
+        self.cohort_posthoc_table = _configure_table(
+            QtWidgets.QTableWidget(splitter),
+            [
+                "Behavior",
+                "Method",
+                "Group A",
+                "Group B",
+                "Statistic",
+                "p-raw",
+                "p-adj",
+                "Significant",
+            ],
+        )
+        self.cohort_posthoc_table.setSortingEnabled(True)
+
         splitter.addWidget(self.cohort_cmp_table)
+        splitter.addWidget(self.cohort_posthoc_table)
         splitter.addWidget(self.cohort_summary_table)
         splitter.addWidget(self.cohort_transitions_table)
         lay.addWidget(splitter, 1)
@@ -1029,6 +1055,18 @@ class AnalysisStudioTabsMixin:
         row2.addWidget(self.hier_export_btn)
         lay.addLayout(row2)
 
+        row3 = QtWidgets.QHBoxLayout()
+        self.hier_confounds_edit = QtWidgets.QLineEdit(page)
+        self.hier_confounds_edit.setPlaceholderText(
+            "Optional competition confound audit JSON (side bias, training baseline, opponent ΔL, body weights, stranger trials)"
+        )
+        self.hier_confounds_browse_btn = QtWidgets.QPushButton("Confounds JSON…", page)
+        self.hier_confounds_browse_btn.clicked.connect(self._browse_hierarchy_confounds)
+        row3.addWidget(QtWidgets.QLabel("Confound Audit:"))
+        row3.addWidget(self.hier_confounds_edit, 1)
+        row3.addWidget(self.hier_confounds_browse_btn)
+        lay.addLayout(row3)
+
         kpi_row = QtWidgets.QHBoxLayout()
         self.hier_landau_val = self._make_kpi_card("Landau h'")
         self.hier_steepness_val = self._make_kpi_card("Steepness")
@@ -1079,8 +1117,21 @@ class AnalysisStudioTabsMixin:
         )
         self.hier_stability_table.setSortingEnabled(True)
 
+        self.hier_confounds_table = _configure_table(
+            QtWidgets.QTableWidget(splitter),
+            [
+                "Confound Check",
+                "Statistic",
+                "p-value",
+                "Status",
+                "Detail",
+            ],
+        )
+        self.hier_confounds_table.setSortingEnabled(True)
+
         splitter.addWidget(self.hier_individuals_table)
         splitter.addWidget(self.hier_stability_table)
+        splitter.addWidget(self.hier_confounds_table)
         lay.addWidget(splitter, 1)
         return page
 
@@ -1281,6 +1332,16 @@ class AnalysisStudioTabsMixin:
         )
         if chosen:
             self.hier_stability_edit.setText(chosen)
+
+    def _browse_hierarchy_confounds(self) -> None:
+        chosen, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self,
+            "Select Competition Confound Audit JSON",
+            self.hier_confounds_edit.text().strip() or str(Path.cwd()),
+            "JSON Files (*.json);;All Files (*)",
+        )
+        if chosen:
+            self.hier_confounds_edit.setText(chosen)
 
     def _export_movement_from_studio(self) -> None:
         src = self.source_edit.text().strip()

@@ -775,12 +775,94 @@ class AnalysisStudioWidget(
             f"Cohort analysis complete ({d.get('analysis_unit', 'recording')} unit): "
             f"{len(d.get('comparisons') or [])} comparison row(s)."
         )
+        self._populate_cohort_posthoc_table(result)
+
+    def _populate_cohort_posthoc_table(self, result: Any) -> None:
+        table = getattr(self, "cohort_posthoc_table", None)
+        if table is None:
+            return
+        mode = str(
+            self.cohort_posthoc_combo.currentData()
+            if getattr(self, "cohort_posthoc_combo", None) is not None
+            else "auto"
+        )
+        if mode == "none":
+            self._last_cohort_posthoc = []
+            _fill_table_rows(table, [])
+            return
+
+        from annolid.behavior.stats import dunn_posthoc, tukey_kramer_posthoc
+
+        unit = str(getattr(result, "analysis_unit", "recording"))
+        by_beh_grp: Dict[str, Dict[str, Dict[str, List[float]]]] = {}
+        for row in getattr(result, "subject_rows", ()) or ():
+            beh = str(row.behavior)
+            grp = str(row.group)
+            unit_key = (
+                str(row.recording_id)
+                if unit == "recording"
+                else f"{row.recording_id}::{row.subject}"
+            )
+            by_beh_grp.setdefault(beh, {}).setdefault(grp, {}).setdefault(
+                unit_key, []
+            ).append(float(row.total_duration_s))
+
+        table_rows: List[List[Any]] = []
+        posthoc_records: List[Dict[str, Any]] = []
+        for beh in sorted(by_beh_grp):
+            grp_samples: Dict[str, List[float]] = {}
+            for grp, units_map in sorted(by_beh_grp[beh].items()):
+                vals = [sum(vs) / float(len(vs)) for vs in units_map.values() if vs]
+                if vals:
+                    grp_samples[grp] = vals
+            if len(grp_samples) < 2:
+                continue
+            if mode == "auto" and len(grp_samples) < 3:
+                continue
+            methods = (
+                ["tukey", "dunn"]
+                if mode == "auto"
+                else ([mode] if mode in {"tukey", "dunn"} else [])
+            )
+            grp_names = list(grp_samples.keys())
+            grp_vals = [grp_samples[g] for g in grp_names]
+            for meth in methods:
+                try:
+                    rows = (
+                        tukey_kramer_posthoc(grp_vals, grp_names)
+                        if meth == "tukey"
+                        else dunn_posthoc(grp_vals, grp_names)
+                    )
+                except ValueError:
+                    continue
+                for pr in rows:
+                    label = "Tukey-Kramer" if meth == "tukey" else "Dunn-Holm"
+                    table_rows.append(
+                        [
+                            beh,
+                            label,
+                            pr.group_a,
+                            pr.group_b,
+                            _fmt_num(pr.stat, 3),
+                            _fmt_num(pr.p_raw, 4),
+                            _fmt_num(pr.p_adj, 4),
+                            "Yes" if pr.p_adj < 0.05 else "No",
+                        ]
+                    )
+                    posthoc_records.append(
+                        {"behavior": beh, "method": label, **pr.to_dict()}
+                    )
+        self._last_cohort_posthoc = posthoc_records
+        _fill_table_rows(table, table_rows)
 
     def _apply_social_hierarchy_result(self, result: Dict[str, Any]) -> None:
         self._last_hierarchy_result = result
         hier = result.get("hierarchy")
         stab = result.get("stability")
-        self.hier_export_btn.setEnabled(hier is not None or stab is not None)
+        conf = result.get("confounds")
+        self.hier_export_btn.setEnabled(
+            hier is not None or stab is not None or conf is not None
+        )
 
         if hier is not None:
             self.hier_landau_val.setText(_fmt_num(hier.landau_h_prime, 3))
@@ -844,6 +926,81 @@ class AnalysisStudioWidget(
             self.hier_flips_val.setText("—")
             _fill_table_rows(self.hier_stability_table, [])
 
+        conf_table = getattr(self, "hier_confounds_table", None)
+        if conf_table is not None:
+            if conf is not None:
+                c_rows: List[List[Any]] = []
+                if conf.side_bias_p_value is not None:
+                    c_rows.append(
+                        [
+                            "Side-Entry Bias",
+                            f"{conf.side_bias_left_wins}/{conf.side_bias_total_trials} left",
+                            _fmt_num(conf.side_bias_p_value, 4),
+                            "WARN" if conf.side_bias_p_value < 0.05 else "OK",
+                            "Exact two-sided binomial test",
+                        ]
+                    )
+                if conf.training_baseline_mean_diff_s is not None:
+                    p_tr = (
+                        conf.training_baseline_wilcoxon_p
+                        if conf.training_baseline_wilcoxon_p is not None
+                        else conf.training_baseline_paired_p
+                    )
+                    c_rows.append(
+                        [
+                            "Training Baseline Equivalence",
+                            f"Δ={conf.training_baseline_mean_diff_s:+.2f}s",
+                            _fmt_num(p_tr, 4),
+                            "WARN" if (p_tr is not None and p_tr < 0.05) else "OK",
+                            f"paired t p={_fmt_num(conf.training_baseline_paired_p, 4)}",
+                        ]
+                    )
+                if conf.opponent_presence_latency_delta_s is not None:
+                    p_op = (
+                        conf.opponent_presence_wilcoxon_p
+                        if conf.opponent_presence_wilcoxon_p is not None
+                        else conf.opponent_presence_paired_p
+                    )
+                    c_rows.append(
+                        [
+                            "Opponent Presence ΔL",
+                            f"ΔL={conf.opponent_presence_latency_delta_s:+.2f}s",
+                            _fmt_num(p_op, 4),
+                            "NOTE" if (p_op is not None and p_op < 0.05) else "OK",
+                            "Competition minus solo training latency",
+                        ]
+                    )
+                if conf.weight_rank_spearman_rho is not None:
+                    c_rows.append(
+                        [
+                            "Body Weight vs Rank",
+                            f"ρ={conf.weight_rank_spearman_rho:+.3f}",
+                            _fmt_num(conf.weight_rank_p_value, 4),
+                            (
+                                "WARN"
+                                if (
+                                    conf.weight_rank_p_value is not None
+                                    and conf.weight_rank_p_value < 0.05
+                                )
+                                else "OK"
+                            ),
+                            "Spearman rank correlation",
+                        ]
+                    )
+                if conf.stranger_chance_subjects:
+                    c_rows.append(
+                        [
+                            "Unfamiliar Stranger Control",
+                            f"{conf.stranger_extreme_streak_count} streak(s)",
+                            "—",
+                            "WARN" if conf.stranger_extreme_streak_count > 0 else "OK",
+                            f"Checked {len(conf.stranger_chance_subjects)} subject(s) against 0.50 chance",
+                        ]
+                    )
+                _fill_table_rows(conf_table, c_rows, severity_col=3)
+            else:
+                _fill_table_rows(conf_table, [])
+
         parts: List[str] = []
         if hier is not None:
             parts.append(
@@ -855,6 +1012,8 @@ class AnalysisStudioWidget(
                 f"{len(stab.assays)} assays (Kendall W={stab.kendall_w:.3f}, "
                 f"consistency={stab.mean_pairwise_consistency_pct:.1f}%)"
             )
+        if conf is not None:
+            parts.append(f"confound warnings={len(conf.warnings)}")
         self.status_label.setText(
             "Social hierarchy analysis complete: " + " | ".join(parts)
             if parts
