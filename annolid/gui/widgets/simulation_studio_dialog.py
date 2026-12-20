@@ -1367,14 +1367,19 @@ class SimulationStudioDialog(QtWidgets.QDialog):
         task_id = str(
             item.data(QtCore.Qt.UserRole) if item is not None else "open_field"
         )
-        needs_partner = task_id in {"social_dyad", "all"}
+        needs_partner = task_id in {
+            "social_dyad",
+            "fpct_competition",
+            "tube_test",
+            "all",
+        }
         self.partner_strain_combo.setEnabled(needs_partner)
 
         if task_id == "all":
             self.task_desc_label.setText(
                 self.tr(
-                    "Runs all 6 assays (Open Field, Novel Object, Foraging, Elevated Plus Maze, "
-                    "T-Maze, and Social Dyad) and generates a consolidated suite summary."
+                    "Runs all 8 assays (Open Field, Novel Object, Foraging, Elevated Plus Maze, "
+                    "T-Maze, Social Dyad, FPCT Competition, and Dominance Tube Test) and generates a consolidated suite summary."
                 )
             )
         else:

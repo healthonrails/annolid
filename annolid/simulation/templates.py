@@ -132,7 +132,7 @@ def generate_mouse_mujoco_mapping_template(
         "notes": [
             "Sites align 1:1 with Annolid's Blender Mus musculus digital twin keypoints.",
             "Keep units in meters when combining with Annolid depth.ndjson lifting.",
-            "Supported tasks: open_field, novel_object, foraging, elevated_plus_maze, t_maze, social_dyad.",
+            "Supported tasks: open_field, novel_object, foraging, elevated_plus_maze, t_maze, social_dyad, fpct_competition, tube_test.",
         ],
     }
     return simulation_mapping_from_dict(

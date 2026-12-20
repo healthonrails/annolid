@@ -866,7 +866,10 @@ def run_embodied_mouse_brain_assay(
                 )
                 novelty = 0.35 if abs(py) < 0.05 else 0.15
                 olf_l = olf_r = 0.30 if py >= -0.02 else 0.10
-            elif task_norm == "social_dyad" and n_mice >= 2:
+            elif (
+                task_norm in ("social_dyad", "fpct_competition", "tube_test")
+                and n_mice >= 2
+            ):
                 other = poses[1 - i]
                 dx = float(other["pos"][0]) - px
                 dy = float(other["pos"][1]) - py

@@ -79,6 +79,8 @@ MOUSE_TASK_DISPLAY_NAMES: Dict[str, str] = {
     "elevated_plus_maze": "Elevated Plus Maze (EPM)",
     "t_maze": "T-Maze Spatial Choice (VTE)",
     "social_dyad": "Two-Mouse Social Dyad",
+    "fpct_competition": "Food Pellet Competition Test (FPCT)",
+    "tube_test": "Dominance Tube Test",
 }
 
 MOUSE_TASK_READOUT_HINTS: Dict[str, str] = {
@@ -88,6 +90,8 @@ MOUSE_TASK_READOUT_HINTS: Dict[str, str] = {
     "elevated_plus_maze": "Open vs. closed arm time %, entries, edge head-dips, fall safety",
     "t_maze": "Choice-point VTE scan duration, baited arm accuracy, reward latency",
     "social_dyad": "Nose-to-nose, anogenital sniff, social proximity %, following",
+    "fpct_competition": "1-DOF sliding block displacement, push durations, pellet harvest latency & winner",
+    "tube_test": "Head-to-head contact latency, centerline shift, push/retreat bouts & winner",
 }
 
 FLYBODY_BEHAVIORS: Tuple[Tuple[str, str], ...] = (
@@ -107,13 +111,13 @@ POSE_REPLAY_BACKENDS: Tuple[Tuple[str, str], ...] = (
 SIMULATOR_CATALOG: Tuple[Dict[str, str], ...] = (
     {
         "id": "mouse_mujoco",
-        "title": "MuJoCo Mouse Digital Twin (6 Behavior Assays)",
+        "title": "MuJoCo Mouse Digital Twin (8 Behavior Assays)",
         "species": "Mus musculus",
         "engine": "MuJoCo 3.5 Rigid-Body + Deformable Skin",
         "summary": (
             "26-DOF physically simulated mouse (~30 g) with spinal CPG gait, "
             "paw touch & whisker sensors, 3 coat strains, optional Blender skin, "
-            "and 6 closed-loop neuroscience assays."
+            "and 8 closed-loop neuroscience assays."
         ),
         "action_kind": "mouse_mujoco",
     },
@@ -943,6 +947,18 @@ def summarize_key_assay_readout(metrics: Mapping[str, Any]) -> str:
             f"Nose-Nose {metrics.get('nose_to_nose_sec', 0):.2f}s | "
             f"Anogenital {metrics.get('anogenital_sniff_sec', 0):.2f}s | "
             f"Prox {metrics.get('social_proximity_pct', 0):.1f}%"
+        )
+    if task == "fpct_competition":
+        return (
+            f"Winner: {metrics.get('winner', 'draw')} | "
+            f"Block {float(metrics.get('block_displacement_x_m', 0.0)) * 100.0:+.1f} cm | "
+            f"Harvest: {'Yes' if metrics.get('pellet_harvested') else 'No'}"
+        )
+    if task == "tube_test":
+        return (
+            f"Winner: {metrics.get('winner', 'draw')} | "
+            f"Push bouts {metrics.get('push_bouts', 0)} | "
+            f"Retreat {metrics.get('retreat_bouts', 0)}"
         )
     return f"Dist {metrics.get('total_distance_m', 0):.2f} m"
 

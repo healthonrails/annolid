@@ -1,6 +1,6 @@
 """Rodent neuroscience behavior tasks, closed-loop policies, scoring & video renderer.
 
-Provides 6 physically simulated *Mus musculus* behavioral assays built on
+Provides 8 physically simulated *Mus musculus* behavioral assays built on
 ``annolid.simulation.mouse_mujoco``:
   1. ``open_field``          — Open-Field Test (thigmotaxis, center exploration, rearing, grooming)
   2. ``novel_object``        — Novel Object Recognition (familiar vs. novel object sniffing & DI)
@@ -8,6 +8,8 @@ Provides 6 physically simulated *Mus musculus* behavioral assays built on
   4. ``elevated_plus_maze``  — Elevated Plus Maze (closed vs. open arms, edge head-dipping)
   5. ``t_maze``              — T-Maze spatial choice with Vicarious Trial-and-Error (VTE) scanning
   6. ``social_dyad``         — Two-mouse resident-intruder social interaction (nose-nose, anogenital, follow)
+  7. ``fpct_competition``    — Food Pellet Competition Test (1-DOF sliding transparent block & central trough)
+  8. ``tube_test``           — Dominance Tube Test (narrow head-to-head corridor push, resist & retreat)
 
 All imports of ``mujoco``, ``cv2``, and ``imageio`` are strictly lazy so lean Annolid
 installs import this module cleanly.
@@ -42,6 +44,16 @@ from annolid.simulation.mouse_mujoco import (
     step_mice_physics,
 )
 
+from annolid.simulation.mouse_mujoco_dominance import (
+    FPCTCompetitionPolicy,
+    TubeTestPolicy,
+    build_dominance_task_scene_spec,
+    build_standard_arena_meta,
+    build_task_frame_record,
+    compute_dominance_whole_brain_cues,
+    finalize_dominance_task_metrics_and_arena,
+)
+
 SUPPORTED_MOUSE_TASKS: Tuple[str, ...] = (
     "open_field",
     "novel_object",
@@ -49,6 +61,14 @@ SUPPORTED_MOUSE_TASKS: Tuple[str, ...] = (
     "elevated_plus_maze",
     "t_maze",
     "social_dyad",
+    "fpct_competition",
+    "tube_test",
+)
+
+MULTI_AGENT_MOUSE_TASKS: Tuple[str, ...] = (
+    "social_dyad",
+    "fpct_competition",
+    "tube_test",
 )
 
 SUPPORTED_MOUSE_CONTROLLERS: Tuple[str, ...] = (
@@ -110,6 +130,8 @@ MOUSE_TASK_DESCRIPTIONS: Dict[str, str] = {
     "elevated_plus_maze": "Elevated Plus Maze (EPM): elevated open vs. closed arms anxiety assay & edge head-dipping.",
     "t_maze": "T-Maze Spatial Choice: corridor traversal, choice-point VTE head scanning & baited-arm reward.",
     "social_dyad": "Resident-Intruder Social Dyad: two physically simulated mice (nose-to-nose, anogenital & follow).",
+    "fpct_competition": "Food Pellet Competition Test (FPCT): two mice contest a 1-DOF sliding transparent barrier over a central food pellet.",
+    "tube_test": "Dominance Tube Test: two mice meet head-to-head in a narrow corridor (push, resist & retreat bouts).",
 }
 
 
@@ -136,6 +158,14 @@ def normalize_mouse_task(task: str | None) -> str:
         "social": "social_dyad",
         "dyad": "social_dyad",
         "two_mice": "social_dyad",
+        "fpct_competition": "fpct_competition",
+        "fpct": "fpct_competition",
+        "food_competition": "fpct_competition",
+        "food_pellet_competition": "fpct_competition",
+        "tube_test": "tube_test",
+        "tube": "tube_test",
+        "dominance_tube": "tube_test",
+        "corridor_dominance": "tube_test",
     }
     if raw not in aliases:
         raise ValueError(
@@ -506,6 +536,15 @@ def build_task_scene_spec(
             "seed": int(cfg.seed),
         }
         return agents, xml, ctx
+
+    if task in ("fpct_competition", "tube_test"):
+        return build_dominance_task_scene_spec(
+            task,
+            strain=strain,
+            partner_strain=partner_strain,
+            cfg=cfg,
+            rng=rng,
+        )
 
     # social_dyad: two distinct physically simulated mice!
     half = 0.21
@@ -1266,6 +1305,11 @@ class _WholeBrainTaskController:
             (0.06, -0.07),
         ]
         self._partner_wp_idx = 0
+        self.dominant_side = str(self.ctx.get("dominant_side", "left"))
+        self.pellet_harvested = False
+        self.pellet_harvest_latency_sec: Optional[float] = None
+        self.pellet_harvester: Optional[str] = None
+        self.first_contact_time: Optional[float] = None
 
     def step(
         self,
@@ -1512,6 +1556,22 @@ class _WholeBrainTaskController:
                             self._partner_wp_idx += 1
                         goal_b = _wrap_angle(math.atan2(ty - py, tx - px) - yaw)
                         olf_l = olf_r = 0.12
+            elif self.task in ("fpct_competition", "tube_test") and self.n_mice >= 2:
+                (
+                    olf_l,
+                    olf_r,
+                    threat,
+                    novelty,
+                    goal_b,
+                    near_target,
+                ) = compute_dominance_whole_brain_cues(
+                    self,
+                    agent_idx=i,
+                    poses=poses,
+                    t_sec=t_sec,
+                    model=model,
+                    data=data,
+                )
 
             cmd, bout = self.bctrls[i].step_and_decode(
                 p,
@@ -1534,6 +1594,25 @@ class _WholeBrainTaskController:
                 lbl = "freeze"
             elif cmd.mode == "vte_scan":
                 lbl = "vte_scan"
+            elif self.task in ("fpct_competition", "tube_test"):
+                if (
+                    self.task == "fpct_competition"
+                    and self.pellet_harvested
+                    and near_target
+                ):
+                    lbl = "eat_pellet"
+                elif threat >= 0.65:
+                    lbl = "retreat"
+                elif cmd.mode == "sniff" or (near_target and spd < 0.04):
+                    lbl = (
+                        "barrier_sniff"
+                        if self.task == "fpct_competition"
+                        else "retreat"
+                    )
+                elif spd >= 0.03:
+                    lbl = "push" if abs(px) < 0.115 else "approach"
+                else:
+                    lbl = "rest"
             elif cmd.mode == "sniff" or (near_target and spd < 0.05):
                 lbl = (
                     "head_dip"
@@ -1590,7 +1669,9 @@ def run_mouse_behavior_task(
     controller_mode = normalize_mouse_controller(cfg.controller_mode)
     strain = normalize_mouse_strain(cfg.strain)
     partner_strain = (
-        normalize_mouse_strain(cfg.partner_strain) if task == "social_dyad" else None
+        normalize_mouse_strain(cfg.partner_strain)
+        if task in MULTI_AGENT_MOUSE_TASKS
+        else None
     )
 
     agents, xml, ctx = build_task_scene_spec(cfg)
@@ -1649,6 +1730,21 @@ def run_mouse_behavior_task(
         if (brain_controller is None and task == "social_dyad")
         else None
     )
+    fpct_policy = (
+        FPCTCompetitionPolicy(ctx, _steer_toward)
+        if (brain_controller is None and task == "fpct_competition")
+        else None
+    )
+    tube_policy = (
+        TubeTestPolicy(ctx, _steer_toward)
+        if (brain_controller is None and task == "tube_test")
+        else None
+    )
+    block_body_id = (
+        mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "movable_block")
+        if task == "fpct_competition"
+        else -1
+    )
 
     frames: List[Dict[str, Any]] = []
     primary_labels: List[str] = []
@@ -1677,6 +1773,13 @@ def run_mouse_behavior_task(
     social_ano_frames = 0
     social_prox_frames = 0
     social_follow_frames = 0
+    fpct_block_xs: List[float] = []
+    fpct_left_push_frames = 0
+    fpct_right_push_frames = 0
+    tube_mid_xs: List[float] = []
+    tube_first_contact: Optional[float] = None
+    tube_left_start_x = float(ctx.get("left_start_x", -0.125))
+    tube_right_start_x = float(ctx.get("right_start_x", 0.125))
 
     for step_idx in range(n_steps):
         t_sec = step_idx * dt
@@ -1703,6 +1806,15 @@ def run_mouse_behavior_task(
         elif task == "t_maze" and tmaze_policy is not None:
             cmd0, lbl0 = tmaze_policy.step(cur_poses[0], t_sec, dt, model, data)
             cmds, lbls = [cmd0], [lbl0]
+        elif task == "fpct_competition" and fpct_policy is not None:
+            cur_block_x = (
+                float(data.xpos[block_body_id, 0]) if block_body_id >= 0 else 0.0
+            )
+            cmds, lbls = fpct_policy.step(
+                cur_poses, t_sec, dt, cur_block_x, model, data
+            )
+        elif task == "tube_test" and tube_policy is not None:
+            cmds, lbls = tube_policy.step(cur_poses, t_sec, dt)
         else:
             assert social_policy is not None
             cmds, lbls = social_policy.step(cur_poses, cur_kps, t_sec, dt)
@@ -1786,49 +1898,40 @@ def run_mouse_behavior_task(
                 social_ano_frames += 1
             if lbls[0] == "social_follow":
                 social_follow_frames += 1
+        elif task == "fpct_competition":
+            post_block_x = (
+                float(data.xpos[block_body_id, 0]) if block_body_id >= 0 else 0.0
+            )
+            fpct_block_xs.append(post_block_x)
+            if lbls[0] == "push":
+                fpct_left_push_frames += 1
+            if multi and lbls[1] == "push":
+                fpct_right_push_frames += 1
+        elif task == "tube_test":
+            p1 = post_poses[1]
+            tube_mid_xs.append(0.5 * (float(p0["pos"][0]) + float(p1["pos"][0])))
+            d_nn = float(
+                np.linalg.norm(
+                    np.asarray(post_kps[0]["nose"][:2])
+                    - np.asarray(post_kps[1]["nose"][:2])
+                )
+            )
+            if tube_first_contact is None and d_nn < 0.075:
+                tube_first_contact = round(float(t_sec), 3)
 
-        frame_rec: Dict[str, Any] = {
-            "frame_index": step_idx,
-            "time_sec": round(t_sec, 4),
-            "behavior": lbls[0],
-            "root_pos": [round(float(v), 6) for v in p0["pos"]],
-            "root_euler": [
-                round(float(p0["roll"]), 5),
-                round(float(p0["pitch"]), 5),
-                round(float(p0["yaw"]), 5),
-            ],
-            "speed_mps": round(float(p0["horiz_speed"]), 5),
-            "contacts": {k: round(float(v), 4) for k, v in p0["contacts"].items()},
-            "whisker_ranges_m": {
-                k: round(float(v), 4) for k, v in p0["ranges"].items()
-            },
-            "keypoints_3d": post_kps[0],
-            "body_poses": body_poses[0],
-            "qpos": [round(float(v), 5) for v in data.qpos[: min(40, len(data.qpos))]],
-        }
-        if multi:
-            frame_rec["agents"] = {
-                agents[i].name: {
-                    "strain": agents[i].strain,
-                    "behavior": lbls[i],
-                    "root_pos": [round(float(v), 6) for v in post_poses[i]["pos"]],
-                    "root_euler": [
-                        round(float(post_poses[i]["roll"]), 5),
-                        round(float(post_poses[i]["pitch"]), 5),
-                        round(float(post_poses[i]["yaw"]), 5),
-                    ],
-                    "speed_mps": round(float(post_poses[i]["horiz_speed"]), 5),
-                    "contacts": {
-                        k: round(float(v), 4)
-                        for k, v in post_poses[i]["contacts"].items()
-                    },
-                    "keypoints_3d": post_kps[i],
-                    "body_poses": body_poses[i],
-                }
-                for i in range(len(agents))
-            }
-        if brain_diag is not None:
-            frame_rec["brain"] = brain_diag
+        frame_rec = build_task_frame_record(
+            step_idx=step_idx,
+            t_sec=t_sec,
+            task=task,
+            agents=agents,
+            lbls=lbls,
+            post_poses=post_poses,
+            post_kps=post_kps,
+            body_poses=body_poses,
+            qpos=data.qpos,
+            brain_diag=brain_diag,
+            movable_block_x=fpct_block_xs[-1] if fpct_block_xs else None,
+        )
         frames.append(frame_rec)
 
         if frame_callback is not None:
@@ -1944,62 +2047,34 @@ def run_mouse_behavior_task(
                 ),
             }
         )
-
-    arena_meta: Dict[str, Any] = {"task": task}
-    if task == "open_field":
-        arena_meta.update(
-            {
-                "half": float(ctx["half"]),
-                "center_half": float(ctx["center_half"]),
-            }
+    elif task in ("fpct_competition", "tube_test"):
+        dom_metrics, arena_meta = finalize_dominance_task_metrics_and_arena(
+            task,
+            ctx=ctx,
+            dt=dt,
+            frames=frames,
+            ethogram_bouts=ethogram_bouts,
+            partner_fractions=_compute_behavior_fractions(partner_labels),
+            fpct_src=fpct_policy if fpct_policy is not None else brain_controller,
+            fpct_block_xs=fpct_block_xs,
+            fpct_left_push_frames=fpct_left_push_frames,
+            fpct_right_push_frames=fpct_right_push_frames,
+            tube_mid_xs=tube_mid_xs,
+            tube_first_contact=tube_first_contact,
+            tube_left_start_x=tube_left_start_x,
+            tube_right_start_x=tube_right_start_x,
         )
-    elif task == "novel_object":
-        arena_meta.update(
-            {
-                "half": float(ctx["half"]),
-                "familiar_xy": [float(v) for v in ctx["familiar_xy"]],
-                "novel_xy": [float(v) for v in ctx["novel_xy"]],
-                "investigate_radius": float(ctx["investigate_radius"]),
-            }
-        )
-    elif task == "foraging":
-        f_src = forage_policy if forage_policy is not None else brain_controller
-        arena_meta.update(
-            {
-                "half": float(ctx["half"]),
-                "pellets": [[float(x), float(y)] for x, y in ctx["pellets"]],
-                "pellet_collected_times_sec": list(
-                    getattr(
-                        f_src, "pellet_collected_times", [None] * len(ctx["pellets"])
-                    )
-                ),
-                "collection_times_sec": list(getattr(f_src, "collection_times", [])),
-            }
-        )
-    elif task == "elevated_plus_maze":
-        arena_meta.update(
-            {
-                "elev": float(ctx["elev"]),
-                "arm_len": float(ctx["arm_len"]),
-                "arm_w": float(ctx["arm_w"]),
-            }
-        )
-    elif task == "t_maze":
-        t_src = tmaze_policy if tmaze_policy is not None else brain_controller
-        arena_meta.update(
-            {
-                "baited_arm": str(ctx["baited_arm"]),
-                "reward_xy": [float(v) for v in ctx["reward_xy"]],
-                "arm_w": float(ctx["arm_w"]),
-                "stem_len": 0.28,
-                "goal_len": float(ctx["goal_len"]),
-                "reward_collected_time_sec": getattr(
-                    t_src, "reward_collected_time", None
-                ),
-            }
-        )
+        metrics.update(dom_metrics)
     else:
-        arena_meta["half"] = float(ctx.get("half", 0.21))
+        arena_meta = {"task": task}
+
+    if task not in ("fpct_competition", "tube_test"):
+        arena_meta = build_standard_arena_meta(
+            task,
+            ctx=ctx,
+            forage_src=forage_policy if forage_policy is not None else brain_controller,
+            tmaze_src=tmaze_policy if tmaze_policy is not None else brain_controller,
+        )
 
     return MouseTaskResult(
         task=task,
@@ -2264,8 +2339,14 @@ def render_mouse_task_video(
         if annotate_hud:
             extra = ""
             if "agents" in rec:
-                b2 = rec["agents"].get("intruder", {}).get("behavior", "")
-                extra = f"intruder={b2.upper()}"
+                agent_items = list(rec["agents"].items())
+                if len(agent_items) >= 2:
+                    partner_name, partner_info = agent_items[1]
+                    b2 = str(partner_info.get("behavior", ""))
+                    extra = f"{partner_name}={b2.upper()}"
+            if "movable_block_x_m" in rec:
+                bx_cm = float(rec["movable_block_x_m"]) * 100.0
+                extra = f"{extra}  blk={bx_cm:+.1f}cm".strip()
             comp = _draw_hud(
                 comp,
                 task=normalize_mouse_task(config.task),
@@ -2320,6 +2401,7 @@ def render_mouse_task_video(
 __all__ = [
     "MOUSE_CONTROLLER_DISPLAY_NAMES",
     "MOUSE_TASK_DESCRIPTIONS",
+    "MULTI_AGENT_MOUSE_TASKS",
     "SUPPORTED_MOUSE_CONTROLLERS",
     "SUPPORTED_MOUSE_TASKS",
     "MouseBehaviorTaskConfig",

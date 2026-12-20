@@ -414,7 +414,7 @@ def _attach_mouse_mujoco_viewer_assets(payload: Dict[str, Any]) -> Dict[str, Any
     sex = str(run_meta.get("sex") or "female").strip().lower() or "female"
     arena_meta = dict(run_meta.get("arena") or {"task": task})
     arena_meta.setdefault("task", task)
-    is_dyad = task == "social_dyad" or any(
+    is_dyad = task in {"social_dyad", "fpct_competition", "tube_test"} or any(
         isinstance(frame, dict)
         and isinstance(frame.get("agents"), dict)
         and len(frame["agents"]) > 1
