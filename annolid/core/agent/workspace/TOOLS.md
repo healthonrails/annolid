@@ -22,7 +22,7 @@ Concise routing guide for the Annolid agent tool stack (exact JSON parameter sch
 
 ## Tracking, Behavior Analytics & Scientific Reporting
 
-- Analytics & QC: `annolid_tracking_stats`, `annolid_track_qc`, `annolid_kinematics_stats`, `annolid_zone_analysis`, `annolid_behavior_time_budget`, `annolid_behavior_qc`, `annolid_behavior_irr`, `annolid_behavior_cohort`, `annolid_generate_report`
+- Analytics & QC: `annolid_tracking_stats`, `annolid_track_qc`, `annolid_kinematics_stats`, `annolid_zone_analysis`, `annolid_behavior_time_budget`, `annolid_behavior_qc`, `annolid_behavior_irr`, `annolid_behavior_cohort`, `annolid_social_hierarchy`, `annolid_generate_report`
 - Literature, Citations & Papers: `bibtex_list_entries`, `bibtex_upsert_entry`, `bibtex_remove_entry`, `search_literature`, `build_research_packet`, `annolid_novelty_check`, `draft_paper_swarm`, `assess_paper_draft`, `annolid_paper_run_report`
 
 ## Cloud Storage, Calendar & Email

@@ -1532,43 +1532,114 @@ def _cmd_verify_bidirectional(args: argparse.Namespace) -> int:
 def _cmd_social_hierarchy(args: argparse.Namespace) -> int:
     from annolid.behavior.social_hierarchy import (
         SocialHierarchyError,
+        analyze_multi_assay_hierarchy_stability,
         analyze_social_hierarchy,
+        extract_directed_social_interactions_from_tracking,
+        load_assay_rankings_csv,
         load_interactions_csv,
+        render_rank_stability_heatmap_svg,
         write_social_hierarchy_report,
     )
+    from annolid.utils.atomic_io import atomic_write_json, atomic_write_text
+
+    inter_csv = getattr(args, "interactions_csv", None)
+    stab_csv = getattr(args, "stability_csv", None)
+    if not inter_csv and not stab_csv:
+        print(
+            "[annolid-run] Provide interactions_csv and/or --stability-csv.",
+            file=sys.stderr,
+        )
+        return 2
 
     raw_beh = getattr(args, "behaviors", None)
     beh_list = (
         [b.strip() for b in str(raw_beh).split(",") if b.strip()] if raw_beh else None
     )
+    payload: dict[str, object] = {}
+    artifacts: dict[str, str] = {}
+    report = None
+    stab_report = None
+    out_dir = getattr(args, "output_dir", None)
     try:
-        interactions = load_interactions_csv(args.interactions_csv, behaviors=beh_list)
-        report = analyze_social_hierarchy(
-            interactions,
-            initial_elo=float(getattr(args, "initial_elo", 1000.0)),
-            k_factor=float(getattr(args, "k_factor", 100.0)),
-        )
-        artifacts: dict[str, str] = {}
-        if getattr(args, "output_dir", None):
-            artifacts = write_social_hierarchy_report(report, args.output_dir)
+        if inter_csv:
+            if bool(getattr(args, "from_tracking", False)):
+                interactions = extract_directed_social_interactions_from_tracking(
+                    inter_csv,
+                    fps=float(getattr(args, "fps", 30.0)),
+                    px_per_cm=getattr(args, "px_per_cm", None),
+                )
+                if beh_list:
+                    bset = {b.lower() for b in beh_list}
+                    interactions = [
+                        ev for ev in interactions if ev.behavior.lower() in bset
+                    ]
+            else:
+                interactions = load_interactions_csv(inter_csv, behaviors=beh_list)
+            report = analyze_social_hierarchy(
+                interactions,
+                initial_elo=float(getattr(args, "initial_elo", 1000.0)),
+                k_factor=float(getattr(args, "k_factor", 100.0)),
+            )
+            payload.update(report.to_dict())
+            if out_dir:
+                artifacts.update(write_social_hierarchy_report(report, out_dir))
+
+        if stab_csv:
+            rankings = load_assay_rankings_csv(stab_csv)
+            stab_report = analyze_multi_assay_hierarchy_stability(
+                rankings,
+                higher_is_more_dominant=bool(
+                    getattr(args, "higher_is_more_dominant", False)
+                ),
+            )
+            if report is not None:
+                payload["multi_assay_stability"] = stab_report.to_dict()
+            else:
+                payload.update(stab_report.to_dict())
+            if out_dir:
+                out_path = Path(out_dir).expanduser().resolve()
+                out_path.mkdir(parents=True, exist_ok=True)
+                stab_json = out_path / "social_hierarchy_stability.json"
+                stab_svg = out_path / "social_hierarchy_stability_heatmap.svg"
+                atomic_write_json(stab_json, stab_report.to_dict())
+                atomic_write_text(
+                    stab_svg,
+                    render_rank_stability_heatmap_svg(stab_report),
+                    encoding="utf-8",
+                )
+                artifacts["stability_json"] = str(stab_json)
+                artifacts["stability_heatmap_svg"] = str(stab_svg)
     except (SocialHierarchyError, FileNotFoundError, ValueError, OSError) as exc:
         print(f"[annolid-run] {exc}", file=sys.stderr)
         return 2
 
-    payload = report.to_dict()
     if artifacts:
         payload["artifacts"] = artifacts
     if bool(getattr(args, "json", False)):
         print(json.dumps(payload, indent=2, ensure_ascii=False))
     else:
-        print(
-            f"Social Hierarchy ({report.interaction_count} interactions, {len(report.subjects)} subjects): "
-            f"Landau h'={report.landau_h_prime:.3f}, reciprocity={report.reciprocity:.3f}"
-        )
-        for row in report.individuals:
+        if report is not None:
+            t_tri_str = (
+                f", t_tri={report.triangle_transitivity:.3f}"
+                if report.triangle_transitivity is not None
+                else ""
+            )
             print(
-                f"  #{row.rank} {row.subject}: NormDS={row.norm_davids_score:.3f}, "
-                f"Elo={row.elo_rating:.1f}, W/L={row.wins}/{row.losses}"
+                f"Social Hierarchy ({report.interaction_count} interactions, {len(report.subjects)} subjects): "
+                f"Landau h'={report.landau_h_prime:.3f}, steepness={report.steepness:.3f}"
+                f"{t_tri_str}, Elo stability={report.elo_stability:.3f}, reciprocity={report.reciprocity:.3f}"
+            )
+            for row in report.individuals:
+                print(
+                    f"  #{row.rank} {row.subject}: NormDS={row.norm_davids_score:.3f}, "
+                    f"Elo={row.elo_rating:.1f}, W/L={row.wins}/{row.losses}"
+                )
+        if stab_report is not None:
+            print(
+                f"Multi-Assay Rank Stability ({len(stab_report.assays)} assays, {len(stab_report.subjects)} subjects): "
+                f"Kendall W={stab_report.kendall_w:.3f} (p={stab_report.kendall_w_p:.4g}), "
+                f"mean pairwise consistency={stab_report.mean_pairwise_consistency_pct:.1f}%, "
+                f"rank flips={stab_report.total_rank_flips}"
             )
     return 0
 

@@ -261,6 +261,7 @@ ANALYTICS_TOOL_NAMES: frozenset[str] = frozenset(
         "annolid_behavior_qc",
         "annolid_behavior_irr",
         "annolid_behavior_cohort",
+        "annolid_social_hierarchy",
         "annolid_tracking_stats",
         "gui_analyze_tracking_stats",
         "annolid_eval_report",

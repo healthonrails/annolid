@@ -27,6 +27,7 @@ __all__ = [
     "AnnolidBehaviorQCTool",
     "AnnolidBehaviorIRRTool",
     "AnnolidBehaviorCohortTool",
+    "AnnolidSocialHierarchyTool",
     "AnnolidUnifiedReportTool",
 ]
 
@@ -982,3 +983,168 @@ class AnnolidUnifiedReportTool(_SandboxedAnalyticsTool):
             },
             ensure_ascii=False,
         )
+
+
+class AnnolidSocialHierarchyTool(_SandboxedAnalyticsTool):
+    """Compute social hierarchy ratings (Elo, David's Score, steepness, transitivity) and multi-assay rank stability."""
+
+    @property
+    def name(self) -> str:
+        return "annolid_social_hierarchy"
+
+    @property
+    def description(self) -> str:
+        return (
+            "Compute social dominance hierarchy metrics (Elo rating, Normalized David's "
+            "Score, Landau's h', David's Score steepness, triangle transitivity, Elo "
+            "stability) from a directed-interactions CSV or multi-animal tracking CSV, "
+            "and optionally evaluate cross-assay/multi-day rank stability (Kendall's W, "
+            "Spearman rho, Kendall tau-b, rank heatmap SVG) from a rankings CSV."
+        )
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "interactions_csv": {
+                    "type": "string",
+                    "description": "CSV with directed interactions (winner/loser or actor/recipient).",
+                },
+                "tracking_csv": {
+                    "type": "string",
+                    "description": "Optional multi-animal tracking CSV to derive chase/displacement/approach interactions.",
+                },
+                "stability_csv": {
+                    "type": "string",
+                    "description": "Optional wide or long multi-assay/multi-day rankings CSV (e.g. FPCT, Tube Test, WST).",
+                },
+                "behaviors": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional behavior filter list (e.g. ['chase', 'push', 'displacement']).",
+                },
+                "fps": {"type": "number", "default": 30.0},
+                "px_per_cm": {"type": "number"},
+                "initial_elo": {"type": "number", "default": 1000.0},
+                "k_factor": {"type": "number", "default": 100.0},
+                "higher_is_more_dominant": {"type": "boolean", "default": False},
+                "output_dir": {
+                    "type": "string",
+                    "description": "Optional directory inside workspace for JSON, CSV, and SVG outputs.",
+                },
+            },
+        }
+
+    async def execute(self, **kwargs: Any) -> str:
+        inter_p = self._opt_read_path(kwargs.get("interactions_csv"))
+        track_p = self._opt_read_path(kwargs.get("tracking_csv"))
+        stab_p = self._opt_read_path(kwargs.get("stability_csv"))
+        if inter_p is None and track_p is None and stab_p is None:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "error": "Provide at least one of interactions_csv, tracking_csv, or stability_csv.",
+                },
+                ensure_ascii=False,
+            )
+        anchor = inter_p or track_p or stab_p
+        assert anchor is not None
+        out_dir = self._opt_write_path(
+            kwargs.get("output_dir")
+        ) or self._default_output_dir(anchor, f"{anchor.stem}_social_hierarchy")
+        raw_beh = kwargs.get("behaviors")
+        beh_list = (
+            [str(b).strip() for b in raw_beh if str(b).strip()]
+            if isinstance(raw_beh, (list, tuple))
+            else None
+        )
+        fps = float(kwargs.get("fps", 30.0))
+        px_per_cm = (
+            float(kwargs["px_per_cm"]) if kwargs.get("px_per_cm") is not None else None
+        )
+        initial_elo = float(kwargs.get("initial_elo", 1000.0))
+        k_factor = float(kwargs.get("k_factor", 100.0))
+        higher_dom = bool(kwargs.get("higher_is_more_dominant", False))
+        return await asyncio.to_thread(
+            self._run,
+            inter_p,
+            track_p,
+            stab_p,
+            beh_list,
+            fps,
+            px_per_cm,
+            initial_elo,
+            k_factor,
+            higher_dom,
+            out_dir,
+        )
+
+    @staticmethod
+    def _run(
+        inter_p: Optional[Path],
+        track_p: Optional[Path],
+        stab_p: Optional[Path],
+        behaviors: Optional[List[str]],
+        fps: float,
+        px_per_cm: Optional[float],
+        initial_elo: float,
+        k_factor: float,
+        higher_dom: bool,
+        out_dir: Path,
+    ) -> str:
+        from annolid.behavior.social_hierarchy import (
+            SocialHierarchyError,
+            analyze_multi_assay_hierarchy_stability,
+            analyze_social_hierarchy,
+            extract_directed_social_interactions_from_tracking,
+            load_assay_rankings_csv,
+            load_interactions_csv,
+            render_rank_stability_heatmap_svg,
+            write_social_hierarchy_report,
+        )
+        from annolid.utils.atomic_io import atomic_write_text
+
+        result: Dict[str, Any] = {"ok": True, "artifacts": {}}
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            if inter_p is not None or track_p is not None:
+                if inter_p is not None:
+                    interactions = load_interactions_csv(inter_p, behaviors=behaviors)
+                else:
+                    assert track_p is not None
+                    interactions = extract_directed_social_interactions_from_tracking(
+                        track_p, fps=fps, px_per_cm=px_per_cm
+                    )
+                    if behaviors:
+                        bset = {b.lower() for b in behaviors}
+                        interactions = [
+                            ev for ev in interactions if ev.behavior.lower() in bset
+                        ]
+                rep = analyze_social_hierarchy(
+                    interactions,
+                    initial_elo=initial_elo,
+                    k_factor=k_factor,
+                )
+                result["hierarchy"] = rep.to_dict()
+                result["artifacts"].update(write_social_hierarchy_report(rep, out_dir))
+
+            if stab_p is not None:
+                rankings = load_assay_rankings_csv(stab_p)
+                stab_rep = analyze_multi_assay_hierarchy_stability(
+                    rankings, higher_is_more_dominant=higher_dom
+                )
+                stab_json = out_dir / "social_hierarchy_stability.json"
+                stab_svg = out_dir / "social_hierarchy_stability_heatmap.svg"
+                atomic_write_json(stab_json, stab_rep.to_dict())
+                atomic_write_text(
+                    stab_svg,
+                    render_rank_stability_heatmap_svg(stab_rep),
+                    encoding="utf-8",
+                )
+                result["stability"] = stab_rep.to_dict()
+                result["artifacts"]["stability_json"] = str(stab_json)
+                result["artifacts"]["stability_heatmap_svg"] = str(stab_svg)
+        except (SocialHierarchyError, FileNotFoundError, ValueError, OSError) as exc:
+            return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+        return json.dumps(result, ensure_ascii=False)

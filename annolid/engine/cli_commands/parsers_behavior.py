@@ -1148,16 +1148,45 @@ def _register_study_blinding_social_subparsers(
 
     hier_p = sub.add_parser(
         "social-hierarchy",
-        help="Compute Elo ratings, Normalized David's Score, Landau's linearity h', sociomatrix, and dominance network SVGs.",
+        help="Compute Elo ratings, Normalized David's Score, Landau's h', steepness, triangle transitivity, multi-assay rank stability, and SVGs.",
     )
     hier_p.add_argument(
         "interactions_csv",
-        help="CSV with directed interactions (winner/loser or actor/recipient columns).",
+        nargs="?",
+        default=None,
+        help="CSV with directed interactions (winner/loser or actor/recipient) or tracking CSV when --from-tracking is set.",
+    )
+    hier_p.add_argument(
+        "--from-tracking",
+        action="store_true",
+        help="Derive directed chase/displacement/approach interactions directly from a multi-animal tracking CSV.",
+    )
+    hier_p.add_argument(
+        "--fps",
+        type=float,
+        default=30.0,
+        help="Frame rate used with --from-tracking (default: 30.0).",
+    )
+    hier_p.add_argument(
+        "--px-per-cm",
+        type=float,
+        default=None,
+        help="Optional spatial scale (pixels per cm) used with --from-tracking.",
+    )
+    hier_p.add_argument(
+        "--stability-csv",
+        default=None,
+        help="Optional wide or long multi-assay/multi-day rankings CSV (e.g. FPCT, Tube Test, WST) for rank concordance and heatmap SVG.",
+    )
+    hier_p.add_argument(
+        "--higher-is-more-dominant",
+        action="store_true",
+        help="Interpret values in --stability-csv as dominance scores (higher = rank #1) rather than ranks (1 = rank #1).",
     )
     hier_p.add_argument(
         "--behaviors",
         default=None,
-        help="Optional comma-separated behavior filter (e.g. chase,attack,displacement).",
+        help="Optional comma-separated behavior filter (e.g. chase,attack,push,retreat,displacement).",
     )
     hier_p.add_argument(
         "--initial-elo",
@@ -1173,7 +1202,7 @@ def _register_study_blinding_social_subparsers(
     )
     add_output_dir_argument(
         hier_p,
-        help="Optional directory to write JSON, CSV, Elo SVG, and Dominance Network SVG.",
+        help="Optional directory to write JSON, CSV, Elo SVG, Dominance Network SVG, and Stability Heatmap SVG.",
     )
     add_json_argument(hier_p, help="Print JSON report.")
     hier_p.set_defaults(_handler=resolve("_cmd_social_hierarchy"))
