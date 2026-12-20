@@ -41,7 +41,7 @@ __all__ = [
 class AnalysisStudioWidget(
     AnalysisStudioTabsMixin, AnalysisStudioRunnersMixin, QtWidgets.QWidget
 ):
-    """Non-blocking 6-tab workbench for QC, Kinematics, Ethograms, IRR, Cohorts, and Reports."""
+    """Non-blocking 7-tab workbench for QC, Kinematics, Ethograms, IRR, Cohorts, Hierarchy, and Reports."""
 
     jumpToFrameRequested = QtCore.Signal(int)
     queueFramesRequested = QtCore.Signal(list, str, dict)
@@ -54,6 +54,8 @@ class AnalysisStudioWidget(
         "behavior": 3,
         "irr": 4,
         "cohort": 5,
+        "social_hierarchy": 6,
+        "hierarchy": 6,
     }
 
     def __init__(
@@ -74,6 +76,7 @@ class AnalysisStudioWidget(
         self._last_behavior_result: Optional[Dict[str, Any]] = None
         self._last_irr_report: Any = None
         self._last_cohort_report: Any = None
+        self._last_hierarchy_result: Optional[Dict[str, Any]] = None
 
         self._setup_ui()
         self.apply_owner_context(override_source=initial_source)
@@ -209,7 +212,7 @@ class AnalysisStudioWidget(
         ctx_grid.addLayout(rigor_row, 3, 1, 1, 6)
         root.addWidget(ctx_group)
 
-        # Main 6-Tab Workbench
+        # Main 7-Tab Workbench
         self.tabs = QtWidgets.QTabWidget(self)
         self.tabs.addTab(self._build_report_tab(), "1. Unified Report")
         self.tabs.addTab(self._build_track_qc_tab(), "2. Track QC & Gaps")
@@ -217,6 +220,7 @@ class AnalysisStudioWidget(
         self.tabs.addTab(self._build_behavior_tab(), "4. Behavior & Ethogram QC")
         self.tabs.addTab(self._build_irr_tab(), "5. Inter-Rater Reliability")
         self.tabs.addTab(self._build_cohort_tab(), "6. Cohort & Transitions")
+        self.tabs.addTab(self._build_social_hierarchy_tab(), "7. Social Hierarchy")
         root.addWidget(self.tabs, 1)
 
         # Status & Busy Footer
@@ -319,6 +323,8 @@ class AnalysisStudioWidget(
             self._apply_irr_result(result, eff_fps=eff_fps)
         elif task_name == "cohort":
             self._apply_cohort_result(result)
+        elif task_name == "social_hierarchy" and isinstance(result, dict):
+            self._apply_social_hierarchy_result(result)
 
     def _apply_report_result(self, result: Any) -> None:
         self._last_report_artifacts = result
@@ -768,6 +774,91 @@ class AnalysisStudioWidget(
         self.status_label.setText(
             f"Cohort analysis complete ({d.get('analysis_unit', 'recording')} unit): "
             f"{len(d.get('comparisons') or [])} comparison row(s)."
+        )
+
+    def _apply_social_hierarchy_result(self, result: Dict[str, Any]) -> None:
+        self._last_hierarchy_result = result
+        hier = result.get("hierarchy")
+        stab = result.get("stability")
+        self.hier_export_btn.setEnabled(hier is not None or stab is not None)
+
+        if hier is not None:
+            self.hier_landau_val.setText(_fmt_num(hier.landau_h_prime, 3))
+            self.hier_steepness_val.setText(_fmt_num(hier.steepness, 3))
+            self.hier_trans_val.setText(
+                _fmt_num(hier.triangle_transitivity, 3)
+                if hier.triangle_transitivity is not None
+                else "—"
+            )
+            self.hier_elo_stab_val.setText(_fmt_num(hier.elo_stability, 3))
+            _fill_table_rows(
+                self.hier_individuals_table,
+                [
+                    [
+                        r.rank,
+                        r.subject,
+                        r.wins,
+                        r.losses,
+                        _fmt_num(r.win_rate * 100.0, 1, "%"),
+                        _fmt_num(r.norm_davids_score, 3),
+                        _fmt_num(r.elo_rating, 1),
+                        r.out_degree,
+                        r.in_degree,
+                    ]
+                    for r in hier.individuals
+                ],
+            )
+        else:
+            for lbl in (
+                self.hier_landau_val,
+                self.hier_steepness_val,
+                self.hier_trans_val,
+                self.hier_elo_stab_val,
+            ):
+                lbl.setText("—")
+            _fill_table_rows(self.hier_individuals_table, [])
+
+        if stab is not None:
+            self.hier_kendall_w_val.setText(
+                f"{stab.kendall_w:.3f} (p={stab.kendall_w_p:.3g})"
+            )
+            self.hier_flips_val.setText(str(stab.total_rank_flips))
+            _fill_table_rows(
+                self.hier_stability_table,
+                [
+                    [
+                        p.assay_a,
+                        p.assay_b,
+                        p.n_subjects,
+                        _fmt_num(p.exact_consistency_pct, 1, "%"),
+                        _fmt_num(p.spearman_rho, 3),
+                        _fmt_num(p.spearman_p, 4),
+                        _fmt_num(p.kendall_tau_b, 3),
+                        _fmt_num(p.kendall_p, 4),
+                    ]
+                    for p in stab.pairwise
+                ],
+            )
+        else:
+            self.hier_kendall_w_val.setText("—")
+            self.hier_flips_val.setText("—")
+            _fill_table_rows(self.hier_stability_table, [])
+
+        parts: List[str] = []
+        if hier is not None:
+            parts.append(
+                f"{len(hier.subjects)} subjects, {hier.interaction_count} interactions "
+                f"(h'={hier.landau_h_prime:.3f}, steepness={hier.steepness:.3f})"
+            )
+        if stab is not None:
+            parts.append(
+                f"{len(stab.assays)} assays (Kendall W={stab.kendall_w:.3f}, "
+                f"consistency={stab.mean_pairwise_consistency_pct:.1f}%)"
+            )
+        self.status_label.setText(
+            "Social hierarchy analysis complete: " + " | ".join(parts)
+            if parts
+            else "Social hierarchy analysis complete."
         )
 
     # ------------------------------------------------------------------

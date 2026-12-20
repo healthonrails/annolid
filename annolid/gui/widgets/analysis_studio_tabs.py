@@ -968,6 +968,122 @@ class AnalysisStudioTabsMixin:
         lay.addWidget(splitter, 1)
         return page
 
+    def _build_social_hierarchy_tab(self) -> QtWidgets.QWidget:
+        page = QtWidgets.QWidget(self)
+        lay = QtWidgets.QVBoxLayout(page)
+        lay.setSpacing(6)
+
+        row1 = QtWidgets.QHBoxLayout()
+        self.hier_interactions_edit = QtWidgets.QLineEdit(page)
+        self.hier_interactions_edit.setPlaceholderText(
+            "Directed interactions CSV (winner/loser) or leave empty with 'From Tracking' to use Source CSV"
+        )
+        self.hier_inter_browse_btn = QtWidgets.QPushButton("Interactions CSV…", page)
+        self.hier_inter_browse_btn.clicked.connect(self._browse_hierarchy_interactions)
+        self.hier_from_tracking_cb = QtWidgets.QCheckBox("From Tracking CSV", page)
+        self.hier_from_tracking_cb.setToolTip(
+            "Derive chase/displacement/approach interactions directly from multi-animal tracking CSV"
+        )
+        self.hier_behaviors_edit = QtWidgets.QLineEdit(page)
+        self.hier_behaviors_edit.setPlaceholderText(
+            "Optional behaviors filter (e.g. push,retreat,chase)"
+        )
+        self.hier_behaviors_edit.setMaximumWidth(230)
+        row1.addWidget(QtWidgets.QLabel("Interactions:"))
+        row1.addWidget(self.hier_interactions_edit, 1)
+        row1.addWidget(self.hier_inter_browse_btn)
+        row1.addWidget(self.hier_from_tracking_cb)
+        row1.addWidget(self.hier_behaviors_edit)
+        lay.addLayout(row1)
+
+        row2 = QtWidgets.QHBoxLayout()
+        self.hier_stability_edit = QtWidgets.QLineEdit(page)
+        self.hier_stability_edit.setPlaceholderText(
+            "Optional multi-assay / multi-day rankings CSV (e.g. FPCT, Tube Test, Warm Spot Test)"
+        )
+        self.hier_stab_browse_btn = QtWidgets.QPushButton("Stability CSV…", page)
+        self.hier_stab_browse_btn.clicked.connect(self._browse_hierarchy_stability)
+        self.hier_higher_dom_cb = QtWidgets.QCheckBox("Higher = #1", page)
+        self.hier_higher_dom_cb.setToolTip(
+            "Interpret stability CSV values as dominance scores (higher = more dominant) rather than 1..N ranks"
+        )
+        self.run_hierarchy_btn = QtWidgets.QPushButton("Run Social Hierarchy", page)
+        self.run_hierarchy_btn.clicked.connect(
+            lambda: self._dispatch_task(
+                "social_hierarchy", self._prepare_social_hierarchy_job, is_preparer=True
+            )
+        )
+        self.hier_export_btn = QtWidgets.QPushButton("Export Bundle…", page)
+        self.hier_export_btn.setToolTip(
+            "Export social_hierarchy_report.json, CSV, Elo SVG, Dominance Network SVG, and Stability Heatmap SVG"
+        )
+        self.hier_export_btn.setEnabled(False)
+        self.hier_export_btn.clicked.connect(
+            lambda _checked=False: self._export_social_hierarchy_bundle()
+        )
+        row2.addWidget(QtWidgets.QLabel("Multi-Assay Ranks:"))
+        row2.addWidget(self.hier_stability_edit, 1)
+        row2.addWidget(self.hier_stab_browse_btn)
+        row2.addWidget(self.hier_higher_dom_cb)
+        row2.addWidget(self.run_hierarchy_btn)
+        row2.addWidget(self.hier_export_btn)
+        lay.addLayout(row2)
+
+        kpi_row = QtWidgets.QHBoxLayout()
+        self.hier_landau_val = self._make_kpi_card("Landau h'")
+        self.hier_steepness_val = self._make_kpi_card("Steepness")
+        self.hier_trans_val = self._make_kpi_card("Transitivity (t_tri)")
+        self.hier_elo_stab_val = self._make_kpi_card("Elo Stability")
+        self.hier_kendall_w_val = self._make_kpi_card("Kendall's W")
+        self.hier_flips_val = self._make_kpi_card("Rank Flips")
+        for v in (
+            self.hier_landau_val,
+            self.hier_steepness_val,
+            self.hier_trans_val,
+            self.hier_elo_stab_val,
+            self.hier_kendall_w_val,
+            self.hier_flips_val,
+        ):
+            kpi_row.addWidget(v._card_frame)  # type: ignore[attr-defined]
+        lay.addLayout(kpi_row)
+
+        splitter = QtWidgets.QSplitter(QtCore.Qt.Vertical, page)
+        self.hier_individuals_table = _configure_table(
+            QtWidgets.QTableWidget(splitter),
+            [
+                "Rank",
+                "Subject",
+                "Wins",
+                "Losses",
+                "Win Rate",
+                "NormDS",
+                "Elo Rating",
+                "Out-Degree",
+                "In-Degree",
+            ],
+        )
+        self.hier_individuals_table.setSortingEnabled(True)
+
+        self.hier_stability_table = _configure_table(
+            QtWidgets.QTableWidget(splitter),
+            [
+                "Assay A",
+                "Assay B",
+                "N",
+                "Consistency %",
+                "Spearman rho",
+                "Spearman p",
+                "Kendall tau-b",
+                "Kendall p",
+            ],
+        )
+        self.hier_stability_table.setSortingEnabled(True)
+
+        splitter.addWidget(self.hier_individuals_table)
+        splitter.addWidget(self.hier_stability_table)
+        lay.addWidget(splitter, 1)
+        return page
+
     # ------------------------------------------------------------------
     # File Browsers
     # ------------------------------------------------------------------
@@ -1145,6 +1261,26 @@ class AnalysisStudioTabsMixin:
         )
         if chosen:
             self.cohort_meta_edit.setText(chosen)
+
+    def _browse_hierarchy_interactions(self) -> None:
+        chosen, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self,
+            "Select Directed Interactions or Tracking CSV",
+            self.hier_interactions_edit.text().strip() or str(Path.cwd()),
+            "CSV Files (*.csv);;All Files (*)",
+        )
+        if chosen:
+            self.hier_interactions_edit.setText(chosen)
+
+    def _browse_hierarchy_stability(self) -> None:
+        chosen, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self,
+            "Select Multi-Assay / Multi-Day Rankings CSV",
+            self.hier_stability_edit.text().strip() or str(Path.cwd()),
+            "CSV Files (*.csv);;All Files (*)",
+        )
+        if chosen:
+            self.hier_stability_edit.setText(chosen)
 
     def _export_movement_from_studio(self) -> None:
         src = self.source_edit.text().strip()

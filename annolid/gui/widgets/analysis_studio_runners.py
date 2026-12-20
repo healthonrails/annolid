@@ -553,6 +553,54 @@ class AnalysisStudioRunnersMixin:
 
         return _job
 
+    def _prepare_social_hierarchy_job(self) -> Callable[[], Dict[str, Any]]:
+        inter_raw = self.hier_interactions_edit.text().strip()
+        from_tracking = bool(self.hier_from_tracking_cb.isChecked())
+        if not inter_raw and from_tracking:
+            inter_raw = self.source_edit.text().strip()
+        stab_raw = self.hier_stability_edit.text().strip()
+        if not inter_raw and not stab_raw:
+            raise ValueError(
+                "Specify an Interactions CSV (or enable From Tracking CSV) and/or a Multi-Assay Stability CSV."
+            )
+        inter_path = Path(inter_raw).expanduser().resolve() if inter_raw else None
+        stab_path = Path(stab_raw).expanduser().resolve() if stab_raw else None
+        beh_raw = self.hier_behaviors_edit.text().strip()
+        behaviors = [b.strip() for b in beh_raw.split(",") if b.strip()] or None
+        fps_val = self._effective_fps() or 30.0
+        ppc_val = self._effective_px_per_cm()
+        higher_dom = bool(self.hier_higher_dom_cb.isChecked())
+
+        def _job() -> Dict[str, Any]:
+            from annolid.behavior.social_hierarchy import (
+                analyze_multi_assay_hierarchy_stability,
+                analyze_social_hierarchy,
+                extract_directed_social_interactions_from_tracking,
+                load_assay_rankings_csv,
+                load_interactions_csv,
+            )
+
+            out: Dict[str, Any] = {"hierarchy": None, "stability": None}
+            if inter_path is not None:
+                if from_tracking:
+                    events = extract_directed_social_interactions_from_tracking(
+                        inter_path, fps=fps_val, px_per_cm=ppc_val
+                    )
+                    if behaviors:
+                        bset = {b.lower() for b in behaviors}
+                        events = [ev for ev in events if ev.behavior.lower() in bset]
+                else:
+                    events = load_interactions_csv(inter_path, behaviors=behaviors)
+                out["hierarchy"] = analyze_social_hierarchy(events)
+            if stab_path is not None:
+                rankings = load_assay_rankings_csv(stab_path)
+                out["stability"] = analyze_multi_assay_hierarchy_stability(
+                    rankings, higher_is_more_dominant=higher_dom
+                )
+            return out
+
+        return _job
+
     def _compute_report_job(self) -> UnifiedReportArtifacts:
         return self._prepare_report_job()()
 
@@ -570,6 +618,9 @@ class AnalysisStudioRunnersMixin:
 
     def _compute_cohort_job(self) -> Any:
         return self._prepare_cohort_job()()
+
+    def _compute_social_hierarchy_job(self) -> Dict[str, Any]:
+        return self._prepare_social_hierarchy_job()()
 
     # Direct synchronous entrypoints for deterministic tests & callers
     def run_unified_report_sync(self) -> UnifiedReportArtifacts:
@@ -600,6 +651,11 @@ class AnalysisStudioRunnersMixin:
     def run_cohort_sync(self) -> Any:
         res = self._compute_cohort_job()
         self._apply_task_result("cohort", res)
+        return res
+
+    def run_social_hierarchy_sync(self) -> Dict[str, Any]:
+        res = self._compute_social_hierarchy_job()
+        self._apply_task_result("social_hierarchy", res)
         return res
 
     # ------------------------------------------------------------------
@@ -1173,3 +1229,60 @@ class AnalysisStudioRunnersMixin:
                 out = out.with_suffix(".svg")
             write_transitions_svg(edges, out, significance_rows=sig_rows)
         self.status_label.setText(f"Exported behavioral transitions to {out}")
+
+    def _export_social_hierarchy_bundle(
+        self, output_dir: Optional[Path | str] = None
+    ) -> Optional[Dict[str, str]]:
+        res = self._last_hierarchy_result
+        if not res:
+            return None
+        hier = res.get("hierarchy")
+        stab = res.get("stability")
+        if hier is None and stab is None:
+            return None
+        if output_dir is None or isinstance(output_dir, bool):
+            default_parent = (
+                self.hier_interactions_edit.text().strip()
+                or self.hier_stability_edit.text().strip()
+                or str(Path.cwd())
+            )
+            chosen = QtWidgets.QFileDialog.getExistingDirectory(
+                self,
+                "Select Output Folder for Social Hierarchy & Stability Bundle",
+                str(Path(default_parent).parent),
+            )
+            if not chosen:
+                return None
+            out_dir = Path(chosen)
+        else:
+            out_dir = Path(output_dir)
+
+        from annolid.behavior.social_hierarchy import (
+            render_rank_stability_heatmap_svg,
+            write_social_hierarchy_report,
+        )
+        from annolid.utils.atomic_io import atomic_write_json
+
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            written: Dict[str, str] = {}
+            if hier is not None:
+                written.update(write_social_hierarchy_report(hier, out_dir))
+            if stab is not None:
+                stab_json = out_dir / "social_hierarchy_stability.json"
+                stab_svg = out_dir / "social_hierarchy_stability_heatmap.svg"
+                atomic_write_json(stab_json, stab.to_dict())
+                atomic_write_text(
+                    stab_svg, render_rank_stability_heatmap_svg(stab), encoding="utf-8"
+                )
+                written["stability_json"] = str(stab_json)
+                written["stability_heatmap_svg"] = str(stab_svg)
+        except OSError as exc:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Export Failed",
+                f"Could not export social hierarchy bundle:\n{exc}",
+            )
+            return None
+        self.status_label.setText(f"Exported social hierarchy bundle to {out_dir}")
+        return written
