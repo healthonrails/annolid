@@ -410,13 +410,32 @@ def test_analysis_studio_social_hierarchy_tab_and_bundle_export(
 
         studio.hier_interactions_edit.setText(str(interactions_csv))
         studio.hier_stability_edit.setText(str(stability_csv))
+        confounds_json = tmp_path / "confounds.json"
+        confounds_json.write_text(
+            json.dumps(
+                {
+                    "left_entry_wins": 10,
+                    "total_side_trials": 20,
+                    "winner_training_latencies_s": [5.1, 4.9, 5.3, 5.0],
+                    "loser_training_latencies_s": [5.2, 5.0, 5.1, 5.2],
+                    "solo_training_latencies_s": [5.0, 4.9, 5.1, 5.2],
+                    "competition_latencies_s": [7.5, 7.2, 7.8, 7.4],
+                    "subject_weights_g": {"M1": 28.0, "M2": 29.0, "M3": 27.5},
+                    "stranger_win_loss_counts": {"S1": [4, 0], "S2": [2, 2]},
+                }
+            ),
+            encoding="utf-8",
+        )
+        studio.hier_confounds_edit.setText(str(confounds_json))
         res = studio.run_social_hierarchy_sync()
         assert res["hierarchy"] is not None
         assert res["stability"] is not None
+        assert res["confounds"] is not None
         assert res["hierarchy"].individuals[0].subject == "M1"
         assert studio.hier_individuals_table.rowCount() == 3
         assert studio.hier_individuals_table.item(0, 1).text() == "M1"
         assert studio.hier_stability_table.rowCount() == 3  # 3 assay pairs
+        assert studio.hier_confounds_table.rowCount() == 5
         assert studio.hier_export_btn.isEnabled()
 
         # Verify bundle export writes all expected JSON/CSV/SVG artifacts
@@ -430,6 +449,7 @@ def test_analysis_studio_social_hierarchy_tab_and_bundle_export(
             "network_svg",
             "stability_json",
             "stability_heatmap_svg",
+            "confounds_json",
         ):
             assert key in written
             assert Path(written[key]).is_file()
@@ -440,10 +460,54 @@ def test_analysis_studio_social_hierarchy_tab_and_bundle_export(
         # Verify tracking-derivation mode works end-to-end
         studio.hier_interactions_edit.setText("")
         studio.hier_stability_edit.setText("")
+        studio.hier_confounds_edit.setText("")
         studio.hier_from_tracking_cb.setChecked(True)
         studio.fps_spin.setValue(30.0)
         res_trk = studio.run_social_hierarchy_sync()
         assert res_trk["hierarchy"] is not None
         assert res_trk["stability"] is None
+        assert res_trk["confounds"] is None
+    finally:
+        dlg.deleteLater()
+
+
+def test_analysis_studio_cohort_posthoc_three_groups(tmp_path: Path) -> None:
+    """Headless Qt test verifying Tab 6 Tukey-Kramer & Dunn-Holm post-hoc table on 3-group cohort."""
+    _ensure_qapp()
+    recs = []
+    for grp, durs in (
+        ("ctrl", [2.0, 2.5, 2.2]),
+        ("low", [5.0, 5.4, 5.2]),
+        ("high", [10.0, 10.5, 10.2]),
+    ):
+        for idx, dur in enumerate(durs):
+            ev_p = _write_events(
+                tmp_path / f"{grp}_{idx}.csv",
+                [(1.0, "m1", "push", "start"), (1.0 + dur, "m1", "push", "stop")],
+            )
+            recs.append(
+                {
+                    "recording_id": f"{grp}_{idx}",
+                    "events_csv": str(ev_p),
+                    "group": grp,
+                }
+            )
+    manifest = tmp_path / "three_group_manifest.json"
+    manifest.write_text(json.dumps({"recordings": recs}), encoding="utf-8")
+
+    dlg = AnalysisStudioDialog(initial_tab="cohort")
+    try:
+        studio = dlg.studio
+        studio.cohort_manifest_edit.setText(str(manifest))
+        studio.cohort_posthoc_combo.setCurrentIndex(0)  # Auto (Tukey + Dunn)
+        rep = studio.run_cohort_sync()
+        assert rep is not None
+        # 3 group pairs x 2 methods (Tukey-Kramer + Dunn-Holm) = 6 rows
+        assert studio.cohort_posthoc_table.rowCount() == 6
+        methods = {
+            studio.cohort_posthoc_table.item(r, 1).text()
+            for r in range(studio.cohort_posthoc_table.rowCount())
+        }
+        assert methods == {"Tukey-Kramer", "Dunn-Holm"}
     finally:
         dlg.deleteLater()

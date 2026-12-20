@@ -122,3 +122,5 @@ For Sim-to-Real validation, synthetic training data, and whole-brain circuit tes
 - **`tube_test`**: Two mice meeting head-to-head in a narrow dominance corridor (`first_contact_latency_sec`, `mean_centerline_x_m`, `push` / `resist` / `retreat` bouts, and `winner`).
 
 To link competition events (push onsets, block takeovers, retreats, or warm-spot displacements) to fiber photometry or electrophysiology traces, export events to CSV and run Annolid's peri-event time histogram pipeline (`annolid-run time-budget --external-data ... --peth-behavior push --peth-svg push_peth.svg`; see [Reporting and Statistics](reporting_and_statistics.md)).
+
+For an end-to-end hands-on recipe combining Circle Calibration, Zone Analysis Studio handoff, MuJoCo FPCT/Tube Test 3D playback, Confound Audits, and Cohort Post-Hoc analysis, see the [Social Dominance Walkthrough Tutorial](tutorials/social_dominance_walkthrough.md).

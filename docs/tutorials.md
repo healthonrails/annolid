@@ -21,6 +21,7 @@ This page points to practical tutorial material that exists in the repository to
 | Score behavior events | [Behavior labeling with Timeline, Flags, and Annolid Bot](tutorials/behavior_timeline_flags_bot.md) |
 | Run BORIS/Behatrix coding, transition permutations, modifier IRR, Praat/SRT/SDIS exports & HTML/Excel reports | [BORIS Ethogram Coding, Sequence Analysis & Reporting Tutorial](tutorials/boris_ethogram_analysis_reporting.md) |
 | Define zones and export zone metrics | [Draw zones quickstart](tutorials/draw_zones_quickstart.md) and [Zone analysis workflow](tutorials/zone_analysis_workflow.md) |
+| Run multi-paradigm social dominance (FPCT, Tube Test, Warm Spot), confound audits & whole-brain MuJoCo competition | [Social Dominance Walkthrough (GUI, MuJoCo & CLI)](tutorials/social_dominance_walkthrough.md) and [Reference Guide](social_dominance_and_hierarchy.md) |
 | Correct CUTIE ID switches, drift, or missing frames | [Bidirectional Cutie Tutorial](tutorials/bidirectional_cutie_tutorial.md), [Segment-based batch tracking](tutorials/segment-based-batch-tracking.md#10-repair-id-switches-with-manual-seed-frames), and [Tracking correction with SAM3 Agent and Annolid Bot](tutorials/tracking_correction_with_sam3_bot.md) |
 | Auto-correct multi-animal pose IDs (FastPose, LabelMe, SLEAP, DeepLabCut, COCO) from Cutie tracked masks, rescue chimeras & clean poses | [Real CalMS21 FastPose + Cutie Cleaning Walkthrough (`mouse083`)](tutorials/calms21_fastpose_cutie_pose_cleaning.md), [Offline Step-by-Step Audit Tutorial](tutorials/cutie_pose_id_audit_tutorial.md), and [Reference Guide](cutie_pose_id_audit.md) |
 | Train or evaluate models | [Google Colab Training and Inference](google_colab.md), notebook tutorials in `docs/tutorials/`, and model-specific `annolid-run help` output |
@@ -56,6 +57,7 @@ This page points to practical tutorial material that exists in the repository to
 - [Tracking correction with SAM3 Agent and Annolid Bot](tutorials/tracking_correction_with_sam3_bot.md)
 - [Draw zones quickstart (GUI)](tutorials/draw_zones_quickstart.md)
 - [Zone analysis workflow](tutorials/zone_analysis_workflow.md)
+- [Multi-Paradigm Social Dominance, Confound Audits & Whole-Brain MuJoCo Competition](tutorials/social_dominance_walkthrough.md)
 - [TCN behavior classification from pose features](tutorials/tcn_behavior_pipeline.md)
 - [Multi-camera realtime detection](tutorials/multi_camera_realtime.md)
 - [LabelMe to YOLO class mapping](tutorials/Labelme_to_YOLO_class_map.md)

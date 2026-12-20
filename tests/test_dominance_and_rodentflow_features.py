@@ -623,3 +623,152 @@ def test_circle_calibration_pose_schemas_and_router_context(tmp_path: Path) -> N
         )
     )
     assert plan_fpct_kin.quadrant == QUADRANT_Q4
+
+
+def test_spatial_calibration_dialog_circle_mode_and_zone_studio_handoff(
+    tmp_path: Path,
+) -> None:
+    """Headless Qt test for Circle Calibration GUI mode and Zone Studio contested-zone handoff."""
+    import os
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from qtpy import QtWidgets
+
+    from annolid.gui.widgets.place_preference_dialog import TrackingAnalyzerDialog
+    from annolid.gui.widgets.spatial_calibration_dialog import SpatialCalibrationDialog
+
+    app = QtWidgets.QApplication.instance()
+    if app is None:
+        app = QtWidgets.QApplication([])
+
+    # 1. SpatialCalibrationDialog Circular Arena (3+ Rim Points) mode
+    cal_dlg = SpatialCalibrationDialog()
+    try:
+        circle_idx = cal_dlg.mode_combo.findData("circle")
+        assert circle_idx >= 0
+        cal_dlg.mode_combo.setCurrentIndex(circle_idx)
+        cal_dlg.diameter_cm_spin.setValue(120.0)
+        angles = [0.0, 1.5, 3.1, 4.7]
+        rim_pts = [
+            (300.0 + 120.0 * math.cos(a), 240.0 + 120.0 * math.sin(a)) for a in angles
+        ]
+        cal_dlg.canvas.set_points(rim_pts)
+        assert cal_dlg.calibration is not None
+        assert cal_dlg.calibration.px_per_cm_nominal == pytest.approx(2.0, abs=1e-2)
+        saved = cal_dlg.save_to_path(tmp_path / "circle_cal_gui.json")
+        assert saved.is_file()
+        loaded = PlanarCalibration.load(saved)
+        assert loaded.px_per_cm_nominal == pytest.approx(2.0, abs=1e-2)
+    finally:
+        cal_dlg.deleteLater()
+
+    # 2. Zone Analysis Studio entry rule & Contested Zones -> Social Hierarchy CSV handoff
+    zone_json = tmp_path / "wst_zones.json"
+    zone_json.write_text(
+        json.dumps(
+            {
+                "version": "5.0",
+                "shapes": [
+                    build_zone_shape(
+                        "warm_spot",
+                        [[0.0, 0.0], [100.0, 100.0]],
+                        shape_type="rectangle",
+                        zone_kind="target_zone",
+                    )
+                ],
+                "imagePath": "wst.mp4",
+                "imageHeight": 200,
+                "imageWidth": 200,
+            }
+        ),
+        encoding="utf-8",
+    )
+    track_csv = tmp_path / "wst_tracking.csv"
+    t_rows = ["frame_number,instance_name,x1,y1,x2,y2,cx,cy,class_score"]
+    for f in range(30):
+        # M2 occupies warm_spot on frames 0..14, then M1 enters at frame 10 and M2 leaves at frame 15
+        m1_x = 150.0 if f < 10 else 50.0
+        m2_x = 50.0 if f < 15 else 150.0
+        t_rows.append(f"{f},M1,{m1_x - 5},45,{m1_x + 5},55,{m1_x},50,0.95")
+        t_rows.append(f"{f},M2,{m2_x - 5},45,{m2_x + 5},55,{m2_x},50,0.95")
+    track_csv.write_text("\n".join(t_rows) + "\n", encoding="utf-8")
+
+    z_dlg = TrackingAnalyzerDialog(
+        video_path=str(track_csv),
+        zone_path=str(zone_json),
+        fps=30.0,
+    )
+    try:
+        paw_idx = z_dlg.entry_rule_combo.findData("all_paws_inside")
+        assert paw_idx >= 0
+        z_dlg.entry_rule_combo.setCurrentIndex(paw_idx)
+        assert z_dlg._selected_entry_rule() == "all_paws_inside"
+
+        out_disp = tmp_path / "wst_displacements.csv"
+        res = z_dlg.export_contested_zones_to_social_hierarchy(
+            tracking_csv=track_csv,
+            output_csv=out_disp,
+            open_studio=False,
+        )
+        assert res is not None
+        assert out_disp.is_file()
+        assert len(res["displacements"]) >= 1
+        assert res["displacements"][0].winner == "M1"
+        assert res["displacements"][0].loser == "M2"
+        assert "Contested Zone Occupancy" in z_dlg.report_preview_text.toPlainText()
+    finally:
+        z_dlg.deleteLater()
+
+
+def test_fpct_and_tube_threejs_viewer_payload_and_bridge(tmp_path: Path) -> None:
+    """Verify FPCT movable_block_x_m flows from MuJoCo -> NDJSON -> viewer.py -> Three.js bridge."""
+    mujoco = pytest.importorskip("mujoco")
+    _ = mujoco
+    from annolid.simulation.mouse_mujoco_tasks import (
+        MouseBehaviorTaskConfig,
+        export_task_annolid_ndjson,
+        run_mouse_behavior_task,
+    )
+    from annolid.simulation.viewer import (
+        build_simulation_view_payload,
+        export_simulation_view_payload,
+    )
+
+    res = run_mouse_behavior_task(
+        MouseBehaviorTaskConfig(
+            task="fpct_competition",
+            strain="agouti",
+            partner_strain="c57bl6",
+            duration_sec=1.0,
+            control_dt=0.05,
+            seed=7,
+        )
+    )
+    ndjson_p = export_task_annolid_ndjson(res, tmp_path / "fpct_viewer.ndjson")
+    raw_payload = build_simulation_view_payload(ndjson_p)
+    assert raw_payload["frames"]
+    assert "movable_block_x_m" in raw_payload["frames"][-1]
+    assert raw_payload["frames"][-1]["movable_block_x_m"] > 0.0
+
+    exported_json = export_simulation_view_payload(
+        ndjson_p, out_dir=tmp_path / "viewer"
+    )
+    viewer_payload = json.loads(exported_json.read_text(encoding="utf-8"))
+    assert viewer_payload["mesh"]["is_dyad"] is True
+    assert viewer_payload["mesh"]["task"] == "fpct_competition"
+
+    bridge_js = Path(
+        "annolid/gui/assets/threejs/mouse_mujoco_viewer_bridge.js"
+    ).read_text(encoding="utf-8")
+    viewer_js = Path("annolid/gui/assets/threejs/annolid_threejs_viewer.js").read_text(
+        encoding="utf-8"
+    )
+    for token in (
+        "task === 'fpct_competition'",
+        "task === 'tube_test'",
+        "fpct_movable_block",
+        "updateForFrame",
+        "movable_block_x_m",
+    ):
+        assert token in bridge_js
+    assert "fpct_competition" in viewer_js and "tube_test" in viewer_js
