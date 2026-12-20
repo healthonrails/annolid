@@ -5925,7 +5925,7 @@ async function boot() {
         simulationMouseStrain = String(meshCfg.strain || runMeta.strain || "agouti").toLowerCase();
         simulationMouseSex = String(meshCfg.sex || runMeta.sex || "female").toLowerCase();
         const taskName = String(meshCfg.task || runMeta.task || "open_field").toLowerCase();
-        const isDyadTask = Boolean(meshCfg.is_dyad) || taskName === "social_dyad";
+        const isDyadTask = Boolean(meshCfg.is_dyad) || ["social_dyad", "fpct_competition", "tube_test"].includes(taskName);
         simulationMouseCamPreset = (isDyadTask || taskName === "elevated_plus_maze" || taskName === "t_maze")
           ? "arena"
           : "follow";
@@ -5950,7 +5950,7 @@ async function boot() {
         const taskName = String(meshCfg.task || runMeta.task || "open_field");
         const arenaSpec = meshCfg.arena || runMeta.arena || { task: taskName };
         const worldScale = Number(meshCfg.world_scale || 10.0);
-        const isDyad = Boolean(meshCfg.is_dyad) || taskName === "social_dyad";
+        const isDyad = Boolean(meshCfg.is_dyad) || ["social_dyad", "fpct_competition", "tube_test"].includes(taskName.toLowerCase());
         document.body.removeAttribute("data-threejs-mouse-ready");
         if (renderer && renderer.shadowMap) {
           renderer.shadowMap.enabled = true;

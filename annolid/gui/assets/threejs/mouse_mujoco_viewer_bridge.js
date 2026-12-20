@@ -1,12 +1,13 @@
 /**
- * Live articulated hyper-realistic Mus musculus digital twin & 6-assay arena
+ * Live articulated hyper-realistic Mus musculus digital twin & 8-assay arena
  * bridge for Annolid's Three.js simulation viewer (`annolid_threejs_viewer.js`).
  *
  * Reuses Annolid's procedural macro anatomy (`two_mice_model.js`) and linear-HDR
  * shaders (`annolid_shaders.js`) to animate 1 or 2 mice directly from MuJoCo
  * physics rollouts (open_field, novel_object, foraging, elevated_plus_maze,
- * t_maze, social_dyad) with live strain/sex switching, macro inspection cameras,
- * ventral glass-rig mode, and dynamic task props (disappearing pellets, maze walls).
+ * t_maze, social_dyad, fpct_competition, tube_test) with live strain/sex
+ * switching, macro inspection cameras, ventral glass-rig mode, and dynamic task
+ * props (disappearing pellets, maze walls, 1-DOF sliding FPCT transparent block).
  */
 
 import { AnnolidShaders } from './annolid_shaders.js';
@@ -1228,8 +1229,9 @@ class LiveMouseActor {
 }
 
 /**
- * Build the physically matched 3D behavioral arena apparatus for any of the 6
- * MuJoCo rodent tasks (dimensions synced 1:1 with `mouse_mujoco_tasks.py`).
+ * Build the physically matched 3D behavioral arena apparatus for any of the 8
+ * MuJoCo rodent tasks (dimensions synced 1:1 with `mouse_mujoco_tasks.py` &
+ * `mouse_mujoco_dominance.py`).
  */
 export function buildMouseTaskArena(THREE, modelLib, arenaSpec = {}, worldScale = 10.0) {
   const s = worldScale;
@@ -1298,6 +1300,8 @@ export function buildMouseTaskArena(THREE, modelLib, arenaSpec = {}, worldScale 
   };
 
   const dynamicPellets = [];
+  let movableBlockGroup = null;
+  let movableBlockRangeM = Number(arenaSpec.block_range || 0.095);
   let deckY = 0.0;
 
   if (task === 'open_field') {
@@ -1486,6 +1490,115 @@ export function buildMouseTaskArena(THREE, modelLib, arenaSpec = {}, worldScale 
         ? Number(arenaSpec.reward_collected_time_sec)
         : Infinity,
     });
+  } else if (task === 'fpct_competition') {
+    const corrHalf = Number(arenaSpec.corridor_half || 0.24) * s;
+    const corrW = Number(arenaSpec.corridor_w || 0.044) * s;
+    const wallH = 0.088 * s;
+    const wt = 0.005 * s;
+    movableBlockRangeM = Number(arenaSpec.block_range || 0.095);
+
+    // Translucent front (+Z) and opaque rear/end acrylic corridor walls
+    addWallBox(propsGroup, 0, wallH * 0.5, -(corrW + wt * 0.5), (corrHalf + wt) * 2, wallH, wt, wallOpaqueMat);
+    addWallBox(propsGroup, 0, wallH * 0.5, (corrW + wt * 0.5), (corrHalf + wt) * 2, wallH, wt, wallClearMat);
+    addWallBox(propsGroup, -(corrHalf + wt * 0.5), wallH * 0.5, 0, wt, wallH, (corrW + wt) * 2, wallOpaqueMat);
+    addWallBox(propsGroup, (corrHalf + wt * 0.5), wallH * 0.5, 0, wt, wallH, (corrW + wt) * 2, wallOpaqueMat);
+
+    // Subtle overhead slide track rail spanning the movable block travel zone
+    const railMat = new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.42, metalness: 0.35 });
+    addWallBox(propsGroup, 0, 0.052 * s, -(corrW - 0.002 * s), (movableBlockRangeM * 2 + 0.036) * s, 0.003 * s, 0.004 * s, railMat);
+    addWallBox(propsGroup, 0, 0.052 * s, (corrW - 0.002 * s), (movableBlockRangeM * 2 + 0.036) * s, 0.003 * s, 0.004 * s, railMat);
+
+    // Recessed central food trough marker & contested sucrose pellet
+    const troughPad = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.044 * s, 0.044 * s),
+      new THREE.MeshBasicMaterial({ color: 0xeab308, transparent: true, opacity: 0.30, depthWrite: false })
+    );
+    troughPad.rotation.x = -Math.PI / 2;
+    troughPad.position.set(0, 0.004, 0);
+    floorGroup.add(troughPad);
+
+    const pXY = arenaSpec.pellet_xy || [0.0, 0.0];
+    const [px, , pz] = mjToThree([pXY[0], pXY[1], 0], s);
+    const pelletGroup = new THREE.Group();
+    const pelletSphere = new THREE.Mesh(
+      new THREE.SphereGeometry(0.0062 * s, 18, 14),
+      new THREE.MeshStandardMaterial({ color: 0xeab308, roughness: 0.40, emissive: 0x713f12, emissiveIntensity: 0.30 })
+    );
+    pelletSphere.position.set(px, 0.0062 * s, pz);
+    pelletSphere.castShadow = true;
+    pelletGroup.add(pelletSphere);
+    const pelletRing = new THREE.Mesh(
+      new THREE.RingGeometry(0.011 * s, 0.016 * s, 28),
+      new THREE.MeshBasicMaterial({ color: 0xfacc15, transparent: true, opacity: 0.50, side: THREE.DoubleSide })
+    );
+    pelletRing.rotation.x = -Math.PI / 2;
+    pelletRing.position.set(px, 0.005, pz);
+    pelletGroup.add(pelletRing);
+    propsGroup.add(pelletGroup);
+    dynamicPellets.push({
+      group: pelletGroup,
+      sphere: pelletSphere,
+      ring: pelletRing,
+      collectedAtSec: arenaSpec.pellet_harvest_latency_sec != null
+        ? Number(arenaSpec.pellet_harvest_latency_sec)
+        : Infinity,
+    });
+
+    // 1-DOF prismatic sliding transparent acrylic barrier block
+    movableBlockGroup = new THREE.Group();
+    movableBlockGroup.name = 'fpct_movable_block';
+    const blockGlassMat = new THREE.MeshPhysicalMaterial({
+      color: 0x93c5fd,
+      roughness: 0.14,
+      metalness: 0.05,
+      transparent: true,
+      opacity: 0.42,
+      clearcoat: 0.60,
+      depthWrite: false,
+    });
+    const blockBody = new THREE.Mesh(
+      new THREE.BoxGeometry(0.028 * s, 0.044 * s, 0.072 * s),
+      blockGlassMat
+    );
+    blockBody.position.set(0, 0.028 * s, 0);
+    movableBlockGroup.add(blockBody);
+    const blockCap = new THREE.Mesh(
+      new THREE.BoxGeometry(0.029 * s, 0.004 * s, 0.073 * s),
+      new THREE.MeshStandardMaterial({ color: 0x2563eb, roughness: 0.35, metalness: 0.25 })
+    );
+    blockCap.position.set(0, 0.049 * s, 0);
+    blockCap.castShadow = true;
+    movableBlockGroup.add(blockCap);
+    propsGroup.add(movableBlockGroup);
+  } else if (task === 'tube_test') {
+    const corrHalf = Number(arenaSpec.corridor_half || 0.24) * s;
+    const corrW = Number(arenaSpec.corridor_w || 0.034) * s;
+    const wallH = 0.072 * s;
+    const wt = 0.005 * s;
+
+    // Narrow dominance tube corridor walls
+    addWallBox(propsGroup, 0, wallH * 0.5, -(corrW + wt * 0.5), (corrHalf + wt) * 2, wallH, wt, wallOpaqueMat);
+    addWallBox(propsGroup, 0, wallH * 0.5, (corrW + wt * 0.5), (corrHalf + wt) * 2, wallH, wt, wallClearMat);
+    addWallBox(propsGroup, -(corrHalf + wt * 0.5), wallH * 0.5, 0, wt, wallH, (corrW + wt) * 2, wallOpaqueMat);
+    addWallBox(propsGroup, (corrHalf + wt * 0.5), wallH * 0.5, 0, wt, wallH, (corrW + wt) * 2, wallOpaqueMat);
+
+    // Subtle left/right territory floor tint & crimson midline threshold
+    for (const [cx, hex] of [[-corrHalf * 0.5, 0x3b82f6], [corrHalf * 0.5, 0xf97316]]) {
+      const halfPad = new THREE.Mesh(
+        new THREE.PlaneGeometry(corrHalf * 0.96, corrW * 1.92),
+        new THREE.MeshBasicMaterial({ color: hex, transparent: true, opacity: 0.08, depthWrite: false })
+      );
+      halfPad.rotation.x = -Math.PI / 2;
+      halfPad.position.set(cx, 0.003, 0);
+      floorGroup.add(halfPad);
+    }
+    const midStripe = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.006 * s, corrW * 2.0),
+      new THREE.MeshBasicMaterial({ color: 0xdc2626, transparent: true, opacity: 0.65, depthWrite: false })
+    );
+    midStripe.rotation.x = -Math.PI / 2;
+    midStripe.position.set(0, 0.005, 0);
+    floorGroup.add(midStripe);
   } else {
     // social_dyad or generic arena
     const half = Number(arenaSpec.half || 0.21);
@@ -1498,6 +1611,7 @@ export function buildMouseTaskArena(THREE, modelLib, arenaSpec = {}, worldScale 
     propsGroup,
     deckY,
     dynamicPellets,
+    movableBlockGroup,
     updateForTime(timeSec) {
       for (const p of dynamicPellets) {
         const eaten = Number.isFinite(p.collectedAtSec) && timeSec >= p.collectedAtSec;
@@ -1505,6 +1619,14 @@ export function buildMouseTaskArena(THREE, modelLib, arenaSpec = {}, worldScale 
         if (p.ring?.material) {
           p.ring.material.opacity = eaten ? 0.14 : 0.48;
         }
+      }
+    },
+    updateForFrame(frame) {
+      if (!movableBlockGroup || !frame || typeof frame !== 'object') return;
+      const diag = frame.diagnostics && typeof frame.diagnostics === 'object' ? frame.diagnostics : {};
+      const rawX = frame.movable_block_x_m ?? diag.movable_block_x_m;
+      if (rawX != null && Number.isFinite(Number(rawX))) {
+        movableBlockGroup.position.x = clamp(Number(rawX), -movableBlockRangeM, movableBlockRangeM) * s;
       }
     },
     setVentralGlassMode(enabled) {
@@ -1592,14 +1714,18 @@ export class MouseMujocoDigitalTwinScene {
     this.arena = buildMouseTaskArena(THREE, this.modelLib, arenaSpec, this.worldScale);
     this.sceneGroup.add(this.arena.group);
 
+    const isCorridorDominance = this.task === 'fpct_competition' || this.task === 'tube_test';
+    const isMultiAgent = Boolean(isDyad || this.task === 'social_dyad' || isCorridorDominance);
+    const primaryName = isCorridorDominance ? 'contender_left' : (isMultiAgent ? 'resident' : 'mouse');
+    const partnerName = isCorridorDominance ? 'contender_right' : 'intruder';
     this.actors = new Map();
     this.actorList = [];
     const primary = new LiveMouseActor(THREE, this.modelLib, this.annolidShaders, {
-      agentName: isDyad ? 'resident' : 'mouse',
+      agentName: primaryName,
       strainKey: this.strain,
       sex: this.sex,
       worldScale: this.worldScale,
-      furDensity: isDyad ? 0.72 : 1.0,
+      furDensity: isMultiAgent ? 0.72 : 1.0,
     });
     this.actors.set(primary.agentName, primary);
     this.actorList.push(primary);
@@ -1607,15 +1733,15 @@ export class MouseMujocoDigitalTwinScene {
     this.root = primary.root;
     this.sceneGroup.add(primary.sceneGroup);
 
-    if (isDyad || this.task === 'social_dyad') {
+    if (isMultiAgent) {
       const partner = new LiveMouseActor(THREE, this.modelLib, this.annolidShaders, {
-        agentName: 'intruder',
+        agentName: partnerName,
         strainKey: this.partnerStrain,
         sex: this.sex,
         worldScale: this.worldScale,
         furDensity: 0.72,
       });
-      this.actors.set('intruder', partner);
+      this.actors.set(partnerName, partner);
       this.actorList.push(partner);
       this.sceneGroup.add(partner.sceneGroup);
     }
@@ -1709,6 +1835,9 @@ export class MouseMujocoDigitalTwinScene {
     const timeSec = Number(frame.timestamp_sec ?? frame.time_sec ?? 0);
     const deckY = this.arena.deckY || 0;
     this.arena.updateForTime(timeSec);
+    if (typeof this.arena.updateForFrame === 'function') {
+      this.arena.updateForFrame(frame);
+    }
 
     const recentlyAte = this.arena.dynamicPellets.some(
       (p) => Number.isFinite(p.collectedAtSec) && timeSec >= p.collectedAtSec && timeSec <= p.collectedAtSec + 0.95
@@ -1820,7 +1949,7 @@ export class MouseMujocoDigitalTwinScene {
     camera.fov = 50;
 
     if (this.cameraPreset === 'top') {
-      const h = this.task === 'elevated_plus_maze' ? 6.6 : 5.8;
+      const h = this.task === 'elevated_plus_maze' ? 6.6 : ((this.task === 'fpct_competition' || this.task === 'tube_test') ? 5.2 : 5.8);
       controls.target.set(0, deckY, 0);
       camera.position.set(0, deckY + h, 0.02);
     } else if (this.cameraPreset === 'arena') {
@@ -1832,6 +1961,10 @@ export class MouseMujocoDigitalTwinScene {
         // View from the clear-acrylic (-X, +Z) side so stem, VTE junction & baited arm are unobstructed
         controls.target.set(-0.15, 0.22, 0.65);
         camera.position.set(-2.85, 3.25, 3.35);
+      } else if (this.task === 'fpct_competition' || this.task === 'tube_test') {
+        // Unobstructed side-3/4 view through translucent south (+Z) acrylic corridor wall
+        controls.target.set(0, 0.26, 0);
+        camera.position.set(0.0, 1.85, 3.85);
       } else {
         // View from the clear-acrylic (-X, +Z) corner so opaque North (-Z) & East (+X) walls stay behind
         controls.target.set(0, deckY + 0.25, 0);

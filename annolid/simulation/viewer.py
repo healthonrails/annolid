@@ -221,6 +221,14 @@ def build_simulation_view_payload(path: str | Path) -> Dict[str, Any]:
             frame_entry["agents"] = dict(simulation["agents"])
         elif isinstance(state.get("agents"), dict):
             frame_entry["agents"] = dict(state["agents"])
+        block_x = simulation.get("movable_block_x_m")
+        if block_x is None:
+            block_x = diagnostics.get("movable_block_x_m")
+        if block_x is not None:
+            try:
+                frame_entry["movable_block_x_m"] = float(block_x)
+            except (TypeError, ValueError):
+                pass
         frames.append(frame_entry)
 
     metadata = dict(mapping_metadata.get("metadata") or {})

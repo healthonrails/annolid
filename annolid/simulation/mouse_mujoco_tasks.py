@@ -2220,6 +2220,10 @@ def export_task_annolid_ndjson(result: MouseTaskResult, out_path: str | Path) ->
             rec["otherData"]["simulation"]["agents"] = f["agents"]
         if "brain" in f:
             rec["otherData"]["simulation"]["diagnostics"]["brain"] = f["brain"]
+        if "movable_block_x_m" in f:
+            bx = float(f["movable_block_x_m"])
+            rec["otherData"]["simulation"]["movable_block_x_m"] = bx
+            rec["otherData"]["simulation"]["diagnostics"]["movable_block_x_m"] = bx
         lines.append(json.dumps(rec))
     _atomic_write_text(target, "\n".join(lines) + "\n")
     return target
