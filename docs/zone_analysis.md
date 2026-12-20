@@ -103,7 +103,12 @@ Latency is measured from the first analyzed frame unless you supply an explicit 
 - **Novel Object Recognition (NOR)** (`novel_object_recognition` / `nor`) — Computes novel vs. familiar exploration time, Discrimination Index `(T_novel - T_familiar) / (T_novel + T_familiar)`, and Preference %.
 - **Y-Maze** (`y_maze` / `ymaze`) — Computes total arm entries, valid triplets, and Spontaneous Alternation % (`ABC` triplets / `(entries - 2)`).
 - **Morris Water Maze** (`morris_water_maze` / `mwm`) — Computes target quadrant %, platform annulus crossings, and escape latency.
+- **Barnes Maze** (`barnes_maze` / `barnes`) — Computes target escape-hole primary latency, primary errors before first target visit, total decoy errors, and target quadrant %.
 - **Light-Dark Box** (`light_dark_box` / `light_dark`) — Computes light vs. dark occupancy %, light entries, and latency to first light entry.
+- **Conditioned Place Preference (CPP / RTPP)** (`conditioned_place_preference` / `cpp` / `rtpp`) — Computes paired vs. unpaired chamber dwell, neutral transit time, preference score (`T_paired - T_unpaired`), and Preference Index.
+- **Warm Spot Test (WST)** (`warm_spot_test` / `wst`) — Computes heated corner occupancy, warm-spot %, entries, and first warm-spot latency (plus multi-animal solo vs. contested occupancy and directed displacements via `analyze_contested_zones`).
+- **Tube Test** (`tube_test` / `tube`) — Computes left/right tube half dwell, centerline crossings, first center contact latency, and exit/retreat entries.
+- **Food Pellet Competition Test (FPCT)** (`food_pellet_competition` / `fpct`) — Computes side-view food-trough latency, movable-block track dwell, and left/right chamber occupancy (supports `all_paws_inside` multi-keypoint entry triggers via `compute_multi_keypoint_entry_events`).
 
 The same saved zone file can produce different summaries by changing the selected profile.
 
@@ -118,7 +123,12 @@ The Zone Dock includes one-click editable presets for standard behavioral paradi
 - **Novel Object Recognition (NOR)** (arena floor, novel/familiar objects, concentric interaction rings)
 - **Y-Maze (3 Arms)** (3 radiating arms + center hub)
 - **Morris Water Maze** (4 quadrants + target platform circle)
+- **Barnes Maze (12 Holes)** (4 quadrants + 1 target escape hole + 11 peripheral decoy holes)
 - **Light-Dark Box** (illuminated chamber, dark chamber, transition doorway)
+- **Conditioned Place Preference (CPP)** (paired chamber, neutral center, unpaired chamber, 2 doorways)
+- **Warm Spot Test (WST)** (cold arena floor, heated corner pad, concentric approach zone)
+- **Tube Test (Dominance)** (narrow corridor with left/right halves, center contact zone, and exits)
+- **Food Pellet Competition (FPCT)** (side-view narrow chamber with left/right gates, movable-block track, and central food trough)
 
 You can still:
 

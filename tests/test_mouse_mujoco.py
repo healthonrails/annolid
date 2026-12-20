@@ -310,7 +310,7 @@ def test_deformable_skin_compiles_with_synthetic_npz(tmp_path: Path) -> None:
     model = compile_mouse_mj_model(xml, [spec])
     assert model.nskin == 1
     assert model.nskinvert == 3
-    assert len(SUPPORTED_MOUSE_TASKS) == 6
+    assert len(SUPPORTED_MOUSE_TASKS) == 8
 
 
 def test_whole_brain_controller_modes_in_behavior_tasks(tmp_path: Path) -> None:
@@ -469,3 +469,102 @@ def test_epm_rear_lifts_above_elevated_deck_and_tmaze_groom_label() -> None:
         )
         assert abs(float(pose["roll"])) < 0.45
     assert max_nose_above_deck > 0.048
+
+
+def test_fpct_competition_and_tube_test_dominance_assays(tmp_path: Path) -> None:
+    """Verify FPCT (1-DOF sliding block) & Tube Test MuJoCo dominance tasks (heuristic + whole-brain)."""
+    from annolid.services.simulation_studio import summarize_key_assay_readout
+
+    assert normalize_mouse_task("fpct") == "fpct_competition"
+    assert normalize_mouse_task("food_competition") == "fpct_competition"
+    assert normalize_mouse_task("tube") == "tube_test"
+    assert normalize_mouse_task("dominance_tube") == "tube_test"
+
+    # 1. FPCT Competition (heuristic, symmetric seeds 7 -> left, 8 -> right)
+    fpct_left = run_mouse_behavior_task(
+        MouseBehaviorTaskConfig(
+            task="fpct_competition",
+            strain="agouti",
+            partner_strain="c57bl6",
+            duration_sec=2.4,
+            control_dt=0.02,
+            seed=7,
+            controller_mode="heuristic",
+        )
+    )
+    assert fpct_left.agents == ["contender_left", "contender_right"]
+    assert fpct_left.partner_strain == "c57bl6"
+    assert fpct_left.metrics["winner"] == "contender_left"
+    assert fpct_left.metrics["block_displacement_x_m"] > 0.015
+    assert fpct_left.metrics["pellet_harvested"] is True
+    assert fpct_left.metrics["pellet_harvest_latency_sec"] is not None
+    assert "movable_block_x_m" in fpct_left.frames[-1]
+    assert max(abs(f["root_euler"][0]) for f in fpct_left.frames) < 0.45
+    assert "Block" in summarize_key_assay_readout(fpct_left.metrics)
+
+    fpct_right = run_mouse_behavior_task(
+        MouseBehaviorTaskConfig(
+            task="fpct_competition",
+            strain="agouti",
+            partner_strain="balbc",
+            duration_sec=2.4,
+            control_dt=0.02,
+            seed=8,
+            controller_mode="heuristic",
+        )
+    )
+    assert fpct_right.metrics["winner"] == "contender_right"
+    assert fpct_right.metrics["block_displacement_x_m"] < -0.015
+    assert fpct_right.metrics["pellet_harvested"] is True
+
+    # 2. Tube Test (heuristic, symmetric seeds 7 -> left, 8 -> right)
+    tube_left = run_mouse_behavior_task(
+        MouseBehaviorTaskConfig(
+            task="tube_test",
+            strain="agouti",
+            partner_strain="c57bl6",
+            duration_sec=2.2,
+            control_dt=0.02,
+            seed=7,
+            controller_mode="heuristic",
+        )
+    )
+    assert tube_left.agents == ["contender_left", "contender_right"]
+    assert tube_left.metrics["winner"] == "contender_left"
+    assert tube_left.metrics["first_contact_latency_sec"] is not None
+    assert tube_left.metrics["push_bouts"] >= 1
+    assert tube_left.metrics["retreat_bouts"] >= 1
+    assert max(abs(f["root_euler"][0]) for f in tube_left.frames) < 0.45
+    assert "Push bouts" in summarize_key_assay_readout(tube_left.metrics)
+
+    tube_right = run_mouse_behavior_task(
+        MouseBehaviorTaskConfig(
+            task="tube_test",
+            strain="agouti",
+            partner_strain="c57bl6",
+            duration_sec=2.2,
+            control_dt=0.02,
+            seed=8,
+            controller_mode="heuristic",
+        )
+    )
+    assert tube_right.metrics["winner"] == "contender_right"
+
+    # 3. Allen whole-brain rate_ei controller on both new tasks + NDJSON export
+    for task_name in ("fpct_competition", "tube_test"):
+        wb = run_mouse_behavior_task(
+            MouseBehaviorTaskConfig(
+                task=task_name,
+                strain="agouti",
+                partner_strain="c57bl6",
+                duration_sec=1.0,
+                control_dt=0.04,
+                seed=7,
+                controller_mode="whole_brain_rate_ei",
+            )
+        )
+        assert wb.metrics["dale_violations"] == 0
+        assert "brain" in wb.frames[0]
+        ndjson_p = export_task_annolid_ndjson(wb, tmp_path / f"{task_name}_wb.ndjson")
+        assert ndjson_p.is_file()
+        assert task_name in ndjson_p.read_text(encoding="utf-8").splitlines()[0]

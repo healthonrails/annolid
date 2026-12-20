@@ -361,3 +361,89 @@ def test_analysis_studio_pairwise_contact_temp_cleanup_and_thread_shutdown(
     finally:
         dlg.deleteLater()
         owner.deleteLater()
+
+
+def test_analysis_studio_social_hierarchy_tab_and_bundle_export(
+    tmp_path: Path,
+) -> None:
+    """Headless Qt test for Tab 7 (Social Hierarchy & Stability) + tracking derivation + bundle export."""
+    _ensure_qapp()
+
+    # 1. Directed interactions CSV + Multi-assay stability CSV
+    interactions_csv = tmp_path / "directed_interactions.csv"
+    interactions_csv.write_text(
+        "winner,loser,timestamp_s,behavior\n"
+        "M1,M2,1.0,push\n"
+        "M1,M3,2.0,push\n"
+        "M2,M3,3.0,push\n"
+        "M1,M2,4.0,chase\n"
+        "M1,M3,5.0,displacement\n"
+        "M2,M3,6.0,push\n",
+        encoding="utf-8",
+    )
+    stability_csv = tmp_path / "multi_assay_ranks.csv"
+    stability_csv.write_text(
+        "assay,subject,rank\n"
+        "FPCT,M1,1\nFPCT,M2,2\nFPCT,M3,3\n"
+        "TubeTest,M1,1\nTubeTest,M2,2\nTubeTest,M3,3\n"
+        "WST,M1,1\nWST,M2,3\nWST,M3,2\n",
+        encoding="utf-8",
+    )
+
+    # 2. Multi-animal tracking CSV where M1 chases M2 along +x
+    tracking_csv = tmp_path / "chase_tracking.csv"
+    rows = ["frame_number,instance_name,x1,y1,x2,y2,cx,cy,class_score"]
+    for f in range(40):
+        x1 = 10.0 + f * 4.0
+        x2 = 28.0 + f * 4.0
+        rows.append(f"{f},M1,{x1 - 5},45,{x1 + 5},55,{x1},50,0.95")
+        rows.append(f"{f},M2,{x2 - 5},45,{x2 + 5},55,{x2},50,0.95")
+    tracking_csv.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+    dlg = AnalysisStudioDialog(
+        initial_source=tracking_csv, initial_tab="social_hierarchy"
+    )
+    try:
+        studio = dlg.studio
+        assert studio.tabs.count() == 7
+        assert studio.tabs.currentIndex() == 6
+
+        studio.hier_interactions_edit.setText(str(interactions_csv))
+        studio.hier_stability_edit.setText(str(stability_csv))
+        res = studio.run_social_hierarchy_sync()
+        assert res["hierarchy"] is not None
+        assert res["stability"] is not None
+        assert res["hierarchy"].individuals[0].subject == "M1"
+        assert studio.hier_individuals_table.rowCount() == 3
+        assert studio.hier_individuals_table.item(0, 1).text() == "M1"
+        assert studio.hier_stability_table.rowCount() == 3  # 3 assay pairs
+        assert studio.hier_export_btn.isEnabled()
+
+        # Verify bundle export writes all expected JSON/CSV/SVG artifacts
+        bundle_dir = tmp_path / "hierarchy_bundle"
+        written = studio._export_social_hierarchy_bundle(bundle_dir)
+        assert written is not None
+        for key in (
+            "json",
+            "csv",
+            "elo_svg",
+            "network_svg",
+            "stability_json",
+            "stability_heatmap_svg",
+        ):
+            assert key in written
+            assert Path(written[key]).is_file()
+        assert "<svg" in Path(written["stability_heatmap_svg"]).read_text(
+            encoding="utf-8"
+        )
+
+        # Verify tracking-derivation mode works end-to-end
+        studio.hier_interactions_edit.setText("")
+        studio.hier_stability_edit.setText("")
+        studio.hier_from_tracking_cb.setChecked(True)
+        studio.fps_spin.setValue(30.0)
+        res_trk = studio.run_social_hierarchy_sync()
+        assert res_trk["hierarchy"] is not None
+        assert res_trk["stability"] is None
+    finally:
+        dlg.deleteLater()

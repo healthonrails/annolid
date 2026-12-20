@@ -456,7 +456,11 @@ def test_analysis_studio_extracted_helpers_dialog_and_monkeypatch_seams(
     dlg = AnalysisStudioDialog(owner_window=owner, initial_tab="behavior")
     try:
         assert isinstance(dlg.studio, AnalysisStudioWidget)
-        assert dlg.studio.tabs.count() == 6
+        assert dlg.studio.tabs.count() == 7
+        assert dlg.studio.tabs.currentIndex() == 3
+        dlg.studio.select_tab("social_hierarchy")
+        assert dlg.studio.tabs.currentIndex() == 6
+        dlg.studio.select_tab("behavior")
         assert dlg.studio.tabs.currentIndex() == 3
         assert dlg.studio.fps_spin.value() == pytest.approx(25.0)
         assert dlg.studio.zone_file_edit.text().endswith("arena_zones.json")

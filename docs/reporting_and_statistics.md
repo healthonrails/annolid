@@ -8,7 +8,7 @@ Annolid provides a unified stack for multi-animal track quality control, calibra
 
 Open **`Analysis -> Analysis & Reporting Studio…`** (`Ctrl+Shift+R`) in the main Annolid window (or click **`Studio…`** from the Behavior Log dock).
 
-The non-modal studio runs computations on background worker threads so the main video canvas stays responsive, and provides six integrated tabs:
+The non-modal studio runs computations on background worker threads so the main video canvas stays responsive, and provides seven integrated tabs:
 
 1. **Unified Report**: Generates `analysis_report.html` (with deterministic inline SVG arena trajectories, freezing/active budgets, zone occupancy bars, and BORIS-style ethogram rasters), `analysis_report.md`, and `analysis_report.json` (`unified_analysis_report/v1`).
 2. **Track QC & Gaps**: Audits tracking CSVs or frame JSON folders for velocity spikes, identity swaps, area jumps, pose bone stretch, and missing-frame gaps.
@@ -16,6 +16,7 @@ The non-modal studio runs computations on background worker threads so the main 
 4. **Behavior & Ethogram QC**: Summarizes interval-union time budgets, binned trajectories, and unpaired/exclusive ethogram alerts.
 5. **Inter-Rater Reliability (IRR)**: Evaluates 2+ rater event CSVs with Cohen's $\kappa$ (plus bootstrap 95% CI), Fleiss' $\kappa$, Krippendorff's $\alpha$, PABAK, bout onset/offset F1, and contiguous disagreement bouts.
 6. **Cohort & Transitions**: Computes between-group hypothesis tests, standardized effect sizes, Kaplan-Meier censored latency survival, Benjamini-Hochberg FDR $q$-values, and first-order Markov transition matrices.
+7. **Social Hierarchy**: Computes Elo ratings, Normalized David's Score, Landau's $h'$, David's Score steepness, triangle transitivity ($t_{\text{tri}}$), Neumann Elo stability ($S$), and multi-assay/longitudinal rank stability (Kendall's $W$, pairwise Spearman $\rho$ & Kendall $\tau_b$) from directed interactions or multi-animal tracking CSVs, with one-click JSON/CSV/SVG bundle export.
 
 **Interactive Frame Navigation**: Double-clicking any row in the Track QC review queue, Tracking Gaps, Kinematics Bouts, Behavior QC Alerts, or IRR Disagreements tables jumps the main Annolid canvas directly to that frame.
 
@@ -75,9 +76,10 @@ annolid-run verify-bidirectional ./forward_pass ./backward_pass \
     --merged-out ./verified_merged \
     --out ./bidirectional_report.json
 
-# 2e. Social hierarchy & dominance analytics (Elo, Normalized David's Score, Landau h', SVGs)
+# 2e. Social hierarchy, steepness, triangle transitivity, & multi-assay rank stability SVGs
 annolid-run social-hierarchy directed_interactions.csv \
-    --behaviors chase,attack,displacement \
+    --behaviors chase,attack,push,retreat,displacement \
+    --stability-csv multi_assay_ranks.csv \
     --output-dir ./social_hierarchy_out
 
 # 2f. Multi-arena virtual ROI splitter (split 4-arena camera CSV or annotation folder)
@@ -188,10 +190,11 @@ annolid-run behavior-cohort \
 - **Experimental Unit (`--unit recording` vs `--unit subject`)**: In dyadic or group-housed recordings (`resident` + `intruder`), co-housed animals share variance. Setting `--unit recording` aggregates within-recording totals/rates first so recordings act as the independent experimental unit.
 - **Hypothesis Tests & Effect Sizes (`CohortComparisonRow`)**:
   - *2 groups*: Welch's unequal-variance $t$-test, Mann-Whitney $U$, Hedges' $g$, Cliff's $\delta$, bootstrap 95% CI on mean difference, Fisher exact / $\chi^2$ responder incidence test, and Mantel-Cox log-rank test on right-censored first-bout latencies.
-  - *3+ groups*: One-way ANOVA $F$-test, Kruskal-Wallis $H$-test, Pearson $\chi^2$ responder contingency test, and $k$-sample Mantel-Cox log-rank test. All parametric, nonparametric, contingency, and survival tail probabilities include exact pure-Python/NumPy incomplete-beta and incomplete-gamma engines (`_betainc_reg`, `_gammaincc_reg`) so 2-group and $\ge 3$-group p-values remain exact even when `scipy` is not installed.
-  - *Multiple Comparisons*: Benjamini-Hochberg FDR-adjusted $q$-values (`q_parametric_bh`, `q_nonparametric_bh`) across all behavior endpoints.
-- **Spatial Calibration (`px_per_cm` & Planar Perspective Homography)**:
-  - Uniform orthographic scale via `--px-per-cm <float>`, **or** full $3 \times 3$ planar perspective homography via `--calibration <file.json>` (`PlanarCalibration` in `annolid.postprocessing.spatial_calibration`).
+  - *3+ groups*: One-way ANOVA $F$-test (with **Tukey–Kramer HSD** pairwise post-hoc via `tukey_kramer_posthoc`), Kruskal-Wallis $H$-test (with tie-corrected **Dunn's post-hoc** via `dunn_posthoc`), Pearson $\chi^2$ responder contingency test, and $k$-sample Mantel-Cox log-rank test. All parametric, nonparametric, studentized-range, contingency, and survival tail probabilities include exact pure-Python/NumPy engines so results remain accurate even when `scipy` is not installed.
+  - *One-sample, mixed-design, & rank concordance (`annolid.behavior.stats`)*: `one_sample_t_test`, `one_sample_wilcoxon_exact`, `binomial_test_exact` (exact chance/side-bias tests), `mixed_anova_gg` (split-plot Between × Within ANOVA with Greenhouse–Geisser $\hat{\epsilon}$ sphericity correction), `spearman_rho`, `kendall_tau_b`, `kendall_w`, and `holm_bonferroni`.
+  - *Multiple Comparisons*: Benjamini-Hochberg FDR-adjusted $q$-values (`q_parametric_bh`, `q_nonparametric_bh`) and Holm–Bonferroni FWER adjustment across behavior endpoints.
+- **Spatial Calibration (`px_per_cm`, Planar Perspective Homography, & Circle Calibration)**:
+  - Uniform orthographic scale via `--px-per-cm <float>`, full $3 \times 3$ planar perspective homography via `--calibration <file.json>` (`PlanarCalibration` in `annolid.postprocessing.spatial_calibration`), **or circular arena calibration** (`PlanarCalibration.from_circle_diameter` / `from_circle_rim_points` for Morris Water Maze and Barnes Maze pools using `circle_center_px` + `circle_radius_px` + `diameter_cm` or `circle_rim_points_px` + `diameter_cm`).
   - Calibration JSON files may specify `{"src_points_px": [[x1,y1], ...], "width_cm": 50.0, "height_cm": 50.0}`, arbitrary $\ge 4$-point correspondences `{"src_points_px": [...], "dst_points_cm": [...]}`, an explicit $3 \times 3$ `"homography"` matrix, or a LabelMe/Annolid `_zones.json` shape with `flags: {"width_cm": 50.0, "height_cm": 50.0}`. Areas in `cm^2` are scaled by the exact local projective Jacobian determinant $|\det J_H(x, y)|$.
 - **Inter-Rater Reliability (`IRRReport`)**:
   - Pairwise Cohen's $\kappa$ with block-bootstrap 95% confidence intervals, multi-rater Fleiss' $\kappa$, prevalence-adjusted PABAK, binary Krippendorff's $\alpha$, onset/offset matching F1, optional modifier-aware agreement (`--include-modifiers`), Needleman-Wunsch behavioral sequence alignment similarity (`macro_sequence_similarity`), and exported `IRRDisagreementBout` windows for targeted adjudication.
@@ -210,6 +213,7 @@ Inside Annolid Bot (GUI chat, CLI agent, and subagents), `group:analysis` expose
 - `annolid_behavior_qc`
 - `annolid_behavior_irr`
 - `annolid_behavior_cohort`
+- `annolid_social_hierarchy`
 - `annolid_tracking_stats`
 
 Quick chat slash shortcuts:
@@ -244,4 +248,4 @@ Quick chat slash shortcuts:
     ```
 - **Repeated-Measures, Two-Way Factorial Cohort Statistics & Automated Social Primitives**:
   - `annolid.behavior.cohort` provides `compute_repeated_measures_comparisons` (paired *t* / Wilcoxon signed-rank / Friedman with BH-FDR) and `compute_two_way_cohort_anova` (Type-III `Factor A × Factor B`, e.g. `Genotype × Sex`, with pseudoreplication checks).
-  - `annolid.behavior.social_hierarchy.extract_directed_social_interactions_from_tracking` derives `chase`, `displacement`, and `approach` interactions directly from multi-animal tracking CSVs.
+  - `annolid.behavior.social_hierarchy` provides `extract_directed_social_interactions_from_tracking`, pose-heading `extract_directed_social_interactions_from_pose` (`push`, `retreat`, `barrier_sniff`), `analyze_multi_assay_hierarchy_stability` (Kendall's $W$, Spearman $\rho$, Kendall $\tau_b$, SVG heatmap), and `audit_competition_confounds` (see [Social Dominance & Multi-Paradigm Hierarchy Analytics](social_dominance_and_hierarchy.md)).

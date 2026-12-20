@@ -12,7 +12,7 @@ For the **Annolid FastPose v4** (v3+v4) architecture, controlled multi-lab ablat
 
 Choose a built-in species preset in **Project Wizard → Pose Schema** or **Settings → Pose & Keypoint Manager**:
 
-- **Rodents**: `Mouse (5 keypoints)`, `Mouse CalMS21 / MARS (7 keypoints)`, `Mouse (9 keypoints)`, `Mouse (11 keypoints)`, `Mouse MaBE2022 (12 keypoints)`, `Rat (8 keypoints)`
+- **Rodents**: `Mouse (5 keypoints)`, `Mouse (6 keypoints)` (compact 6-KP `nose/ears/neck/body_center/tail_base` parity), `Mouse CalMS21 / MARS (7 keypoints)`, `Mouse (9 keypoints)`, `Mouse (11 keypoints)`, `Mouse Side-View / Corridor (11 keypoints)` (lateral spine + near/far paws for FPCT, Tube Test, and corridor assays), `Mouse MaBE2022 (12 keypoints)`, `Rat (8 keypoints)`
 - **Insects & Fish**: `Fly (5 keypoints)`, `Fly Full-Body (12 keypoints)`, `Fish (5 keypoints)`, `Zebrafish Spine (5 keypoints)`
 - **Human**: `Human COCO (17 keypoints)`
 
@@ -150,6 +150,7 @@ Compute skeleton-level kinematics with optional orthographic (`--px-per-cm`) or 
 - Auto-derived 3-point joint angles and angular velocities (`joint_angles.csv`, `joint_angles_timeseries.csv`)
 - Body heading and **egocentric body-aligned coordinates** (`egocentric_pose.csv`)
 - Inter-animal keypoint-pair distances, close contact, and directed bearings (`dyadic_keypoints.csv`)
+- Animal–movable-object interaction kinematics (`analyze_animal_object_interactions`: active pushing bouts, passive recoil, and barrier-hole sniffing against a sliding block or manipulandum)
 
 ```bash
 annolid-run pose-kinematics ./pred_filtered \

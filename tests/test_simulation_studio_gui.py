@@ -330,12 +330,16 @@ def test_simulation_studio_dialog_tabs_signals_and_worker_error_cleanup(
     try:
         assert dlg.tabs.count() == 4
         assert dlg.partner_strain_combo.isEnabled() is False
-        for row in range(dlg.task_list.count()):
-            item = dlg.task_list.item(row)
-            if item.data(QtCore.Qt.UserRole) == "social_dyad":
-                dlg.task_list.setCurrentRow(row)
-                break
-        assert dlg.partner_strain_combo.isEnabled() is True
+        for multi_task in ("social_dyad", "fpct_competition", "tube_test"):
+            matched = False
+            for row in range(dlg.task_list.count()):
+                item = dlg.task_list.item(row)
+                if item.data(QtCore.Qt.UserRole) == multi_task:
+                    dlg.task_list.setCurrentRow(row)
+                    matched = True
+                    break
+            assert matched is True
+            assert dlg.partner_strain_combo.isEnabled() is True
 
         seen_examples: list[str] = []
         seen_flybody: list[str] = []
@@ -402,12 +406,16 @@ def test_simulation_studio_dialog_tabs_signals_and_live_mujoco_run(
         assert dlg.tabs.count() == 4
         # Partner strain disabled on single-mouse Open Field, enabled on Social Dyad & All
         assert dlg.partner_strain_combo.isEnabled() is False
-        for row in range(dlg.task_list.count()):
-            item = dlg.task_list.item(row)
-            if item.data(QtCore.Qt.UserRole) == "social_dyad":
-                dlg.task_list.setCurrentRow(row)
-                break
-        assert dlg.partner_strain_combo.isEnabled() is True
+        for multi_task in ("social_dyad", "fpct_competition", "tube_test"):
+            matched = False
+            for row in range(dlg.task_list.count()):
+                item = dlg.task_list.item(row)
+                if item.data(QtCore.Qt.UserRole) == multi_task:
+                    dlg.task_list.setCurrentRow(row)
+                    matched = True
+                    break
+            assert matched is True
+            assert dlg.partner_strain_combo.isEnabled() is True
 
         # Switch back to Open Field for a fast live 500 Hz MuJoCo background run
         # (use procedural geometry here so local GUI tests stay fast; Blender skin
