@@ -410,8 +410,8 @@ class SpatialCalibrationDialog(QtWidgets.QDialog):
         top_row.addWidget(QtWidgets.QLabel("Mode:"))
         self.mode_combo = QtWidgets.QComboBox(self)
         self.mode_combo.addItem("2-Point Ruler (Uniform px/cm)", "ruler")
-        self.mode_combo.addItem("Circular Arena (3+ Rim Points)", "circle")
         self.mode_combo.addItem("4-Corner Perspective Homography", "homography")
+        self.mode_combo.addItem("Circular Arena (3+ Rim Points)", "circle")
         self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
         top_row.addWidget(self.mode_combo)
 
