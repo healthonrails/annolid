@@ -68,6 +68,8 @@ export_task_annolid_ndjson(tube_res, out_dir / "tube_rollout.ndjson")
 
 Open **Simulation Studio** (**View → 3D & Reconstruction → Simulation → Simulation Studio…**), select **`Food Pellet Competition Test (FPCT)`** or **`Dominance Tube Test`**, pick focal and partner strains, and click **Open Live 3D Twin in Viewer**. Annolid's Three.js viewer renders the translucent acrylic corridor, receding food pellet, and animated 1-DOF sliding transparent barrier block synchronized frame-by-frame to `movable_block_x_m`.
 
+![MuJoCo FPCT and 5.0 cm Tube Test side and overhead renders with synchronized block and midpoint displacement telemetry](../imgs/showcase/dominance_mujoco_fpct_tube.jpg)
+
 ---
 
 ## Step 3: Extract Directed Interactions (Pose, Object Kinematics, or Contested Zones)
@@ -80,7 +82,7 @@ Depending on your paradigm, extract directed `winner → loser` events via any o
 2. **Heading-Aware Pose Dominance (Tube Test / Corridor — Python)**:
    - Use `extract_directed_social_interactions_from_pose` with the `Mouse Side-View / Corridor (11 keypoints)` schema to separate active forward `push`, backward `retreat`, and `barrier_sniff`.
 3. **Movable-Object Push / Recoil Kinematics (FPCT Block — Python)**:
-   - Use `analyze_animal_object_interactions` in `annolid.postprocessing.pose_kinematics` to quantify each animal's active pushing bouts vs. passive recoil against the sliding acrylic divider.
+   - Use `analyze_animal_object_interactions(..., contact_threshold_cm=5.0, smooth_object_window=5)` in `annolid.postprocessing.pose_kinematics` to track the opaque top-rail carriage of the transparent block, suppress single-frame reflection glints, and quantify each animal's active pushing bouts vs. passive recoil and barrier-hole sniffing.
 
 ---
 
@@ -115,6 +117,8 @@ annolid-run social-hierarchy directed_interactions.csv \
     --output-dir ./dominance_bundle \
     --json
 ```
+
+![Empirical validation of Annolid social hierarchy stability, male vs female confound audit, and real FPCT video top-rail block tracking on eLife 103748 data](../imgs/showcase/dominance_hierarchy_elife_validation.png)
 
 ---
 

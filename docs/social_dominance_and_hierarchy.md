@@ -71,7 +71,7 @@ entry_events = compute_multi_keypoint_entry_events(
 ### Heading-Aware Pose Dominance & Movable-Object Kinematics
 
 - `extract_directed_social_interactions_from_pose` uses body heading vectors (`tail_base → nose`) to distinguish **forward pushing (`push`)**, **backward withdrawal (`retreat`, moving opposite to own heading in a tube or chamber)**, and **barrier-mediated nose inspection (`barrier_sniff`)**.
-- `analyze_animal_object_interactions` in `annolid.postprocessing.pose_kinematics` tracks each animal's nose and forepaws relative to a movable apparatus object (such as the FPCT sliding block), separating **active pushing bouts** (driving the block away), **passive recoil**, and **barrier-hole sniffing** (quantifying competitor inspection across a perforated divider).
+- `analyze_animal_object_interactions` in `annolid.postprocessing.pose_kinematics` tracks each animal's nose and forepaws relative to a movable apparatus object (such as the FPCT sliding block), separating **active pushing bouts** (driving the block away), **passive recoil**, and **barrier-hole sniffing** (quantifying competitor inspection across a perforated divider). Pass `smooth_object_window=5` when tracking noisy real-video rail carriages to suppress single-frame reflection spikes.
 
 ---
 
@@ -119,7 +119,22 @@ Before attributing competition outcomes to established social hierarchy, run `au
 For Sim-to-Real validation, synthetic training data, and whole-brain circuit testing, **Simulation Studio** (`annolid/simulation/mouse_mujoco_tasks.py`) includes two physically simulated dominance competition paradigms compatible with both closed-loop heuristic policies and the Allen whole-brain controller (`whole_brain_rate_ei`, `whole_brain_spiking_lif`):
 
 - **`fpct_competition`**: Two mice (`contender_left`, `contender_right`) in a translucent acrylic corridor contesting a 1-DOF prismatic sliding transparent barrier block over a central food trough pellet (`block_displacement_x_m`, `pellet_harvest_latency_sec`, `barrier_sniff` / `push` / `eat_pellet` / `retreat` ethogram bouts).
-- **`tube_test`**: Two mice meeting head-to-head in a narrow dominance corridor (`first_contact_latency_sec`, `mean_centerline_x_m`, `push` / `resist` / `retreat` bouts, and `winner`).
+- **`tube_test`**: Two mice meeting head-to-head in a narrow 5.0 cm dominance corridor (`first_contact_latency_sec`, `mean_centerline_x_m`, `push` / `resist` / `retreat` bouts, and `winner`).
+
+![MuJoCo Food Pellet Competition Test and 5.0 cm Tube Test with deformable-skin Agouti and C57BL/6J mouse twins, side and overhead cameras, and synchronized displacement telemetry](imgs/showcase/dominance_mujoco_fpct_tube.jpg)
+*Physically simulated `fpct_competition` (top row, 1-DOF sliding transparent block & central pellet harvest) and `tube_test` (bottom left/center, 5.0 cm narrow corridor) with synchronized displacement telemetry (Panel F).*
+
+### Empirical Validation & Real-Video Calibration Notes (*eLife* 103748)
+
+Running Annolid's SciPy-free `analyze_multi_assay_hierarchy_stability`, `audit_competition_confounds`, and `analyze_animal_object_interactions` directly on the open-access Liu, Chen & Chen (2025, *eLife* 14:RP103748, CC-BY 4.0) source data and side-view FPCT competition videos reproduces the published benchmarks and yields four practical calibration recommendations:
+
+![Empirical validation of Annolid social hierarchy and confound analytics on published eLife 103748 triad stability, male vs female opponent-presence latency shift, and real FPCT video block tracking](imgs/showcase/dominance_hierarchy_elife_validation.png)
+*Direct Annolid outputs on published eLife 103748 datasets: (A) 9-day triad rank stability (`Kendall W = 0.901`, `p = 3.0e-4`, 85.2% consistency); (B) confound audit reproducing pre-test equivalence (`p = 0.72` male, `p = 0.65` female) alongside sex-specific female opponent-presence hesitation (`ΔL = +1.32 s`, paired `t` `p = 0.0044`, exact Wilcoxon `p = 0.0078`); (C) real 123 s FPCT Test 2 video sliding-block trajectory and active push vs. passive recoil quantification.*
+
+1. **Track the opaque top-rail carriage (not transparent walls)**: Clear acrylic block walls have near-zero contrast against matte backdrops; tracking the dark top-rail slider bracket locks onto the block cleanly across full `±14 cm` travel.
+2. **Enable median object smoothing (`smooth_object_window=5`)**: Removes single-frame metallic-rail reflections and glint spikes (dropping spurious peak velocity from `149 cm/s` to physical `13.3 cm/s` on real 30 fps FPCT footage).
+3. **Set `contact_threshold_cm` to block half-width + ~2.5 cm**: Because a mouse's nose touching the outer face of a ~4 cm wide acrylic block is ~2 cm from the block center, `4.5–5.0 cm` prevents missed contact frames.
+4. **Exclude floor mirror reflections while preserving rearing headroom**: Glossy acrylic floors reflect dark paws downward, while competing mice frequently rear vertically against the block; clip the chamber ROI right above the floor reflection band and extend the upper boundary to ~55% of chamber height.
 
 To link competition events (push onsets, block takeovers, retreats, or warm-spot displacements) to fiber photometry or electrophysiology traces, export events to CSV and run Annolid's peri-event time histogram pipeline (`annolid-run time-budget --external-data ... --peth-behavior push --peth-svg push_peth.svg`; see [Reporting and Statistics](reporting_and_statistics.md)).
 
