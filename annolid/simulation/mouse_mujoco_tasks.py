@@ -1584,6 +1584,7 @@ class _WholeBrainTaskController:
                 goal_bearing_rad=goal_b,
                 perturbations=self.perturbations if i == 0 else (),
                 control_dt=dt,
+                enable_wall_reflex=(self.task not in ("fpct_competition", "tube_test")),
             )
             cmds.append(cmd)
             if i == 0:

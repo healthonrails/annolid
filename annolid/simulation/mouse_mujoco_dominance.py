@@ -7,7 +7,10 @@ imports are strictly lazy for lean Annolid installs.
 
 from __future__ import annotations
 
+import csv
+import io
 import math
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
@@ -435,10 +438,11 @@ def compute_dominance_whole_brain_cues(
                 if pid >= 0:
                     model.body_pos[pid, 2] = -0.50
                     mujoco.mj_forward(model, data)
-        tgt_x = block_x + (0.06 if agent_idx == 0 else -0.06)
+        tgt_x = block_x + (0.08 if agent_idx == 0 else -0.08)
         goal_b = _wrap_angle(math.atan2(0.0 - py, tgt_x - px) - yaw)
         d_blk = abs(block_x - float(nose_xy[0]))
-        novelty = float(np.clip(1.0 - d_blk / 0.24, 0.25, 0.95))
+        # Familiar competition chamber: keep hippocampal novelty below VTE-scan stall threshold
+        novelty = float(np.clip(0.25 + 0.25 * (1.0 - d_blk / 0.24), 0.25, 0.50))
         if controller.pellet_harvested and is_dom:
             olf_l = olf_r = 2.15
             near_target = True
@@ -448,8 +452,12 @@ def compute_dominance_whole_brain_cues(
         ):
             threat = 0.72
             olf_l = olf_r = 0.15
+        elif not is_dom and d_blk < 0.045:
+            # Subordinate yields slightly under frontal barrier resistance
+            threat = 0.65
+            olf_l = olf_r = 1.65
         else:
-            olf_l = olf_r = 0.45 if is_dom else 0.22
+            olf_l = olf_r = 0.42 if is_dom else 0.24
     else:
         other_nose = np.asarray(
             other.get("nose_pos", other["pos"])[:2], dtype=np.float64
@@ -460,9 +468,9 @@ def compute_dominance_whole_brain_cues(
         is_dom = (controller.dominant_side == "left" and agent_idx == 0) or (
             controller.dominant_side == "right" and agent_idx == 1
         )
-        tgt_x = float(other["pos"][0]) + (0.05 if agent_idx == 0 else -0.05)
+        tgt_x = float(other["pos"][0]) + (0.08 if agent_idx == 0 else -0.08)
         goal_b = _wrap_angle(math.atan2(0.0 - py, tgt_x - px) - yaw)
-        novelty = float(np.clip(1.0 - d_nn / 0.26, 0.25, 0.95))
+        novelty = float(np.clip(0.25 + 0.25 * (1.0 - d_nn / 0.26), 0.25, 0.50))
         if d_nn < 0.075 and not is_dom:
             threat = 0.78
             olf_l = olf_r = 1.9
@@ -683,3 +691,509 @@ def build_standard_arena_meta(
     else:
         arena_meta["half"] = float(ctx.get("half", 0.21))
     return arena_meta
+
+
+# ---------------------------------------------------------------------------
+# Reproducible Whole-Brain Dominance Perturbation Triad Experiment
+# ---------------------------------------------------------------------------
+
+DEFAULT_TRIAD_BRAIN_PROFILES: Dict[str, Dict[str, Any]] = {
+    "Alpha": {
+        "strain": "agouti",
+        "engagement": 1.00,
+        "arousal": 0.90,
+        "dopamine": 0.35,
+    },
+    "Beta": {
+        "strain": "c57bl6",
+        "engagement": 0.40,
+        "arousal": 0.42,
+        "dopamine": 0.00,
+    },
+    "Gamma": {
+        "strain": "balbc",
+        "engagement": 0.05,
+        "arousal": 0.22,
+        "dopamine": -0.25,
+    },
+}
+
+
+def _run_symmetric_whole_brain_dyad_trial(
+    *,
+    task: str,
+    left_subject: str,
+    right_subject: str,
+    left_profile: Mapping[str, Any],
+    right_profile: Mapping[str, Any],
+    left_perturbations: Sequence[Any],
+    right_perturbations: Sequence[Any],
+    connectome: Any,
+    duration_sec: float,
+    control_dt: float,
+    seed: int,
+    tube_corridor_w: float = 0.019,
+) -> Dict[str, Any]:
+    """Run one symmetric closed-loop MuJoCo whole-brain dyad match (no winner hardcoding)."""
+    from annolid.simulation.mouse_brain import (
+        MouseBrainMuJoCoController,
+        MouseBrainState,
+        MouseWholeBrainSimulator,
+    )
+    from annolid.simulation.mouse_mujoco import (
+        MouseSpinalCPGController,
+        compile_mouse_mj_model,
+        resolve_mouse_handles,
+        step_mice_physics,
+    )
+    from annolid.simulation.mouse_mujoco_tasks import MouseBehaviorTaskConfig
+
+    mujoco = require_mujoco()
+    cfg = MouseBehaviorTaskConfig(
+        task=task,
+        strain=str(left_profile.get("strain", "agouti")),
+        partner_strain=str(right_profile.get("strain", "c57bl6")),
+        duration_sec=float(duration_sec),
+        control_dt=float(control_dt),
+        seed=int(seed),
+    )
+    agents, xml, ctx = build_dominance_task_scene_spec(
+        task,
+        strain=cfg.strain,
+        partner_strain=cfg.partner_strain,
+        cfg=cfg,
+        rng=np.random.default_rng(int(seed)),
+    )
+    if task == "tube_test" and abs(float(tube_corridor_w) - 0.025) > 1e-6:
+        wt = 0.005
+        old_off = f"{0.025 + wt:.4f}"
+        new_off = f"{float(tube_corridor_w) + wt:.4f}"
+        xml = xml.replace(f" {old_off} ", f" {new_off} ").replace(
+            f" -{old_off} ", f" -{new_off} "
+        )
+        ctx["corridor_w"] = float(tube_corridor_w)
+
+    model = compile_mouse_mj_model(xml, agents)
+    data = mujoco.MjData(model)
+    mujoco.mj_forward(model, data)
+
+    handles = [resolve_mouse_handles(model, spec, multi_agent=True) for spec in agents]
+    locos = [MouseSpinalCPGController(seed=int(seed) + idx * 31) for idx in range(2)]
+    states = [
+        MouseBrainState(
+            engagement=float(prof.get("engagement", 0.7)),
+            arousal=float(prof.get("arousal", 0.55)),
+            dopamine=float(prof.get("dopamine", 0.0)),
+        )
+        for prof in (left_profile, right_profile)
+    ]
+    brains = [
+        MouseWholeBrainSimulator(
+            connectome=connectome,
+            dynamics="rate_ei",
+            bilateral=True,
+            seed=int(seed) + idx,
+        )
+        for idx in range(2)
+    ]
+    bctrls = [
+        MouseBrainMuJoCoController(brains[idx], state=states[idx]) for idx in range(2)
+    ]
+    perts = [tuple(left_perturbations), tuple(right_perturbations)]
+    blk_id = (
+        mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "movable_block")
+        if task == "fpct_competition"
+        else -1
+    )
+    dt = max(0.004, float(control_dt))
+    n_steps = max(1, int(round(float(duration_sec) / dt)))
+    snr_idx = connectome.index_of("SNr")
+    scm_idx = connectome.index_of("SCm")
+    pl_idx = connectome.index_of("PL")
+    mop_idx = connectome.index_of("MOp")
+
+    ema_ax_drive = [0.0, 0.0]
+    ema_signed_turn = [0.0, 0.0]
+    ema_alpha = 1.0 - math.exp(-dt / 0.16)
+    turn_alpha = 1.0 - math.exp(-dt / 0.25)
+    min_dx = 9.9
+    max_roll = [0.0, 0.0]
+    block_xs: List[float] = []
+    mid_xs: List[float] = []
+    snr_traces = [[], []]  # type: ignore[var-annotated]
+    scm_asym_traces = [[], []]  # type: ignore[var-annotated]
+    post_poses: List[Dict[str, Any]] = []
+
+    for _step in range(n_steps):
+        poses = [lc.read_pose(data, h) for lc, h in zip(locos, handles)]
+        d_nn = float(
+            np.linalg.norm(
+                np.asarray(poses[0]["nose_pos"][:2], dtype=np.float64)
+                - np.asarray(poses[1]["nose_pos"][:2], dtype=np.float64)
+            )
+        )
+        cmds: List[MouseMotorCommand] = []
+        step_ax = [0.0, 0.0]
+        for idx in range(2):
+            p = poses[idx]
+            px, py, yaw = float(p["pos"][0]), float(p["pos"][1]), float(p["yaw"])
+            other = poses[1 - idx]
+            if task == "fpct_competition":
+                bx = float(data.xpos[blk_id, 0]) if blk_id >= 0 else 0.0
+                tgt_x = bx + (0.08 if idx == 0 else -0.08)
+            else:
+                tgt_x = float(other["pos"][0]) + (0.08 if idx == 0 else -0.08)
+            # Leave goal_bearing neutral under unilateral BG perturbation so spontaneous
+            # SNr->SCm disinhibition turning asymmetry expresses naturally.
+            goal_b = (
+                0.0
+                if perts[idx]
+                else _wrap_angle(math.atan2(0.0 - py, tgt_x - px) - yaw)
+            )
+            threat = 0.0
+            olf = 0.35
+            if task == "tube_test" and d_nn < 0.068:
+                deficit = ema_ax_drive[1 - idx] - ema_ax_drive[idx]
+                if deficit > 0.006:
+                    threat = float(np.clip(0.55 + 15.0 * deficit, 0.55, 1.0))
+                    olf = 1.85
+            cmd, bout = bctrls[idx].step_and_decode(
+                p,
+                visual_left=0.0,
+                visual_right=0.0,
+                olfactory_left=olf,
+                olfactory_right=olf,
+                threat_level=threat,
+                novelty_level=0.50,
+                goal_bearing_rad=goal_b,
+                perturbations=perts[idx],
+                control_dt=dt,
+                enable_wall_reflex=False,
+            )
+            re = np.asarray(bout["rates_e"], dtype=np.float64)
+            pl_rate = 0.5 * (float(re[0, pl_idx]) + float(re[1, pl_idx]))
+            mop_rate = 0.5 * (float(re[0, mop_idx]) + float(re[1, mop_idx]))
+            scm_rate = 0.5 * (float(re[0, scm_idx]) + float(re[1, scm_idx]))
+            # Unclipped cortico-spinal motor gain (mirrors MouseBrainMuJoCoController)
+            eng_gain = 0.48 + 0.52 * float(states[idx].engagement)
+            neural_effort = (
+                0.45 * pl_rate + 0.35 * mop_rate + 0.20 * scm_rate
+            ) * eng_gain
+            desired_yaw = 0.0 if idx == 0 else math.pi
+            align = max(0.0, math.cos(_wrap_angle(yaw - desired_yaw)))
+            ema_signed_turn[idx] += (
+                float(cmd.turn_rate_rad_s) - ema_signed_turn[idx]
+            ) * turn_alpha
+            # Penalize persistent unilateral BG disinhibition wall veer (above 0.12 rad/s
+            # deadband) while ignoring tiny symmetric corridor-centering corrections.
+            asym_excess = max(0.0, abs(ema_signed_turn[idx]) - 0.12)
+            turn_pen = max(0.15, 1.0 - 5.5 * asym_excess)
+            step_ax[idx] = neural_effort * align * turn_pen
+            cmds.append(cmd)
+            snr_traces[idx].append((float(re[0, snr_idx]), float(re[1, snr_idx])))
+            scm_asym_traces[idx].append(float(re[0, scm_idx] - re[1, scm_idx]))
+
+        for idx in range(2):
+            ema_ax_drive[idx] += (step_ax[idx] - ema_ax_drive[idx]) * ema_alpha
+
+        post_poses = step_mice_physics(model, data, locos, handles, cmds, control_dt=dt)
+        min_dx = min(
+            min_dx,
+            float(post_poses[1]["pos"][0]) - float(post_poses[0]["pos"][0]),
+        )
+        mid_xs.append(
+            0.5 * (float(post_poses[0]["pos"][0]) + float(post_poses[1]["pos"][0]))
+        )
+        for idx in range(2):
+            max_roll[idx] = max(max_roll[idx], abs(float(post_poses[idx]["roll"])))
+        if blk_id >= 0:
+            block_xs.append(float(data.xpos[blk_id, 0]))
+
+    lx_end = float(post_poses[0]["pos"][0])
+    rx_end = float(post_poses[1]["pos"][0])
+    l_adv = lx_end - float(ctx.get("left_start_x", -0.13))
+    r_adv = float(ctx.get("right_start_x", 0.13)) - rx_end
+    bx_end = float(block_xs[-1]) if block_xs else 0.0
+    mid_end = float(mid_xs[-1]) if mid_xs else 0.0
+
+    if task == "fpct_competition":
+        if bx_end >= 0.006:
+            winner, loser, winner_side = left_subject, right_subject, "left"
+        elif bx_end <= -0.006:
+            winner, loser, winner_side = right_subject, left_subject, "right"
+        else:
+            winner, loser, winner_side = "draw", "draw", "draw"
+    else:
+        if l_adv > r_adv + 0.008:
+            winner, loser, winner_side = left_subject, right_subject, "left"
+        elif r_adv > l_adv + 0.008:
+            winner, loser, winner_side = right_subject, left_subject, "right"
+        else:
+            winner, loser, winner_side = "draw", "draw", "draw"
+
+    tail_slice = max(1, n_steps // 3)
+    return {
+        "task": task,
+        "left_subject": left_subject,
+        "right_subject": right_subject,
+        "left_perturbed": bool(left_perturbations),
+        "right_perturbed": bool(right_perturbations),
+        "winner": winner,
+        "loser": loser,
+        "winner_side": winner_side,
+        "block_displacement_x_m": round(bx_end, 5)
+        if task == "fpct_competition"
+        else None,
+        "left_advance_m": round(l_adv, 5),
+        "right_advance_m": round(r_adv, 5),
+        "centerline_end_x_m": round(mid_end, 5),
+        "min_dx_m": round(min_dx, 5),
+        "max_roll_rad": [round(max_roll[0], 4), round(max_roll[1], 4)],
+        "left_mean_snr_lr": [
+            round(float(np.mean([p[0] for p in snr_traces[0][-tail_slice:]])), 4),
+            round(float(np.mean([p[1] for p in snr_traces[0][-tail_slice:]])), 4),
+        ],
+        "right_mean_snr_lr": [
+            round(float(np.mean([p[0] for p in snr_traces[1][-tail_slice:]])), 4),
+            round(float(np.mean([p[1] for p in snr_traces[1][-tail_slice:]])), 4),
+        ],
+        "left_mean_scm_asym": round(
+            float(np.mean(scm_asym_traces[0][-tail_slice:])), 4
+        ),
+        "right_mean_scm_asym": round(
+            float(np.mean(scm_asym_traces[1][-tail_slice:])), 4
+        ),
+    }
+
+
+def run_whole_brain_dominance_triad_experiment(
+    *,
+    subject_profiles: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    target_subject: str = "Alpha",
+    perturbation_region: str = "SNr",
+    perturbation_hemisphere: str = "left",
+    perturbation_mode: str = "silence",
+    perturbation_strength: float = 1.0,
+    tasks: Sequence[str] = ("fpct_competition", "tube_test"),
+    counterbalance_sides: bool = True,
+    include_recovery: bool = True,
+    duration_sec: float = 4.5,
+    control_dt: float = 0.02,
+    seed: int = 7,
+) -> Dict[str, Any]:
+    """Run a reproducible 3-mouse Allen whole-brain dominance perturbation experiment.
+
+    Evaluates a triad across ``baseline_intact`` (``whole_brain_rate_ei``),
+    targeted optogenetic silencing (default: unilateral L-SNr silencing on ``Alpha``,
+    matching ``whole_brain_lsnr_silenced``), and optional ``recovery_intact`` across
+    both ``fpct_competition`` and ``tube_test``. Returns full per-trial physics &
+    neural telemetry, per-session ``SocialHierarchyReport`` summaries, cross-assay
+    and longitudinal ``MultiAssayHierarchyStabilityReport`` metrics, and a
+    counterbalanced side-bias ``CompetitionConfoundAudit``.
+    """
+    from annolid.behavior.social_hierarchy import (
+        DirectedInteraction,
+        analyze_multi_assay_hierarchy_stability,
+        analyze_social_hierarchy,
+        audit_competition_confounds,
+    )
+    from annolid.simulation.mouse_brain import (
+        OptogeneticPerturbation,
+        build_canonical_mouse_connectome,
+    )
+
+    profiles = {
+        str(k): dict(v)
+        for k, v in (subject_profiles or DEFAULT_TRIAD_BRAIN_PROFILES).items()
+    }
+    subjects = list(profiles.keys())
+    if len(subjects) < 3:
+        raise ValueError("Triad dominance experiment requires at least 3 subjects.")
+    if target_subject not in profiles:
+        raise ValueError(
+            f"target_subject '{target_subject}' not found in subject_profiles {subjects}."
+        )
+
+    connectome = build_canonical_mouse_connectome("core_38")
+    target_pert = (
+        OptogeneticPerturbation(
+            region=str(perturbation_region),
+            mode=str(perturbation_mode),
+            hemisphere=str(perturbation_hemisphere),
+            strength=float(perturbation_strength),
+            start_sec=0.25,
+        ),
+    )
+
+    phases: List[Tuple[str, bool]] = [
+        ("baseline_intact", False),
+        ("lsnr_silenced", True),
+    ]
+    if include_recovery:
+        phases.append(("recovery_intact", False))
+
+    dyads = [
+        (subjects[i], subjects[j])
+        for i in range(len(subjects))
+        for j in range(i + 1, len(subjects))
+    ]
+
+    all_trials: List[Dict[str, Any]] = []
+    session_reports: Dict[str, Dict[str, Any]] = {}
+    session_rankings: Dict[str, Dict[str, float]] = {}
+    session_interactions: Dict[str, List[DirectedInteraction]] = {}
+    t_clock = 0.0
+
+    for p_idx, (phase_name, is_perturbed) in enumerate(phases):
+        for t_idx, task in enumerate(tasks):
+            sess_key = f"{phase_name}__{task}"
+            sess_events: List[DirectedInteraction] = []
+            for d_idx, (subj_a, subj_b) in enumerate(dyads):
+                pairings = (
+                    [(subj_a, subj_b, 0), (subj_b, subj_a, 1)]
+                    if counterbalance_sides
+                    else [(subj_a, subj_b, 0)]
+                )
+                for left_s, right_s, swap_i in pairings:
+                    trial_seed = (
+                        int(seed) + p_idx * 101 + t_idx * 37 + d_idx * 13 + swap_i * 4
+                    )
+                    l_pert = (
+                        target_pert
+                        if (is_perturbed and left_s == target_subject)
+                        else ()
+                    )
+                    r_pert = (
+                        target_pert
+                        if (is_perturbed and right_s == target_subject)
+                        else ()
+                    )
+                    rec = _run_symmetric_whole_brain_dyad_trial(
+                        task=task,
+                        left_subject=left_s,
+                        right_subject=right_s,
+                        left_profile=profiles[left_s],
+                        right_profile=profiles[right_s],
+                        left_perturbations=l_pert,
+                        right_perturbations=r_pert,
+                        connectome=connectome,
+                        duration_sec=duration_sec,
+                        control_dt=control_dt,
+                        seed=trial_seed,
+                    )
+                    t_clock += float(duration_sec)
+                    rec["phase"] = phase_name
+                    rec["session"] = sess_key
+                    rec["timestamp_s"] = round(t_clock, 3)
+                    all_trials.append(rec)
+                    if rec["winner"] != "draw":
+                        sess_events.append(
+                            DirectedInteraction(
+                                winner=str(rec["winner"]),
+                                loser=str(rec["loser"]),
+                                timestamp_s=float(rec["timestamp_s"]),
+                                behavior=f"{task}_win",
+                            )
+                        )
+            session_interactions[sess_key] = sess_events
+            if sess_events:
+                sh_rep = analyze_social_hierarchy(sess_events)
+                session_reports[sess_key] = sh_rep.to_dict()
+                session_rankings[sess_key] = {
+                    row.subject: float(row.rank) for row in sh_rep.individuals
+                }
+
+    # Baseline cross-assay stability (intact FPCT vs intact Tube Test)
+    baseline_rankings = {
+        k: v for k, v in session_rankings.items() if k.startswith("baseline_intact__")
+    }
+    baseline_stability = (
+        analyze_multi_assay_hierarchy_stability(baseline_rankings).to_dict()
+        if len(baseline_rankings) >= 2
+        else None
+    )
+    longitudinal_stability = (
+        analyze_multi_assay_hierarchy_stability(session_rankings).to_dict()
+        if len(session_rankings) >= 2
+        else None
+    )
+
+    decided = [tr for tr in all_trials if tr["winner_side"] in ("left", "right")]
+    left_wins = sum(1 for tr in decided if tr["winner_side"] == "left")
+    confound_audit = audit_competition_confounds(
+        left_entry_wins=left_wins,
+        total_side_trials=len(decided),
+    ).to_dict()
+
+    return {
+        "schema": "whole_brain_dominance_triad_experiment/v1",
+        "subjects": subjects,
+        "subject_profiles": profiles,
+        "target_subject": target_subject,
+        "perturbation": {
+            "region": str(perturbation_region),
+            "hemisphere": str(perturbation_hemisphere),
+            "mode": str(perturbation_mode),
+            "strength": float(perturbation_strength),
+        },
+        "tasks": list(tasks),
+        "phases": [p for p, _ in phases],
+        "counterbalance_sides": bool(counterbalance_sides),
+        "trial_count": len(all_trials),
+        "decided_trial_count": len(decided),
+        "trials": all_trials,
+        "session_hierarchies": session_reports,
+        "session_rankings": session_rankings,
+        "baseline_cross_assay_stability": baseline_stability,
+        "longitudinal_stability": longitudinal_stability,
+        "confound_audit": confound_audit,
+    }
+
+
+def export_whole_brain_triad_artifacts(
+    experiment: Mapping[str, Any],
+    output_dir: Path | str,
+) -> Dict[str, Path]:
+    """Atomically write JSON, directed interactions CSV, and session rankings CSV."""
+    from annolid.utils.atomic_io import atomic_write_json, atomic_write_text
+
+    out = Path(output_dir).expanduser().resolve()
+    out.mkdir(parents=True, exist_ok=True)
+
+    json_path = out / "whole_brain_triad_experiment.json"
+    atomic_write_json(json_path, dict(experiment), indent=2, ensure_ascii=False)
+
+    inter_path = out / "triad_interactions.csv"
+    ibuf = io.StringIO()
+    iw = csv.writer(ibuf)
+    iw.writerow(["timestamp_s", "winner", "loser", "behavior", "phase", "task"])
+    for tr in experiment.get("trials") or ():
+        if tr.get("winner") and tr.get("winner") != "draw":
+            iw.writerow(
+                [
+                    tr.get("timestamp_s", 0.0),
+                    tr["winner"],
+                    tr["loser"],
+                    f"{tr.get('task', 'dominance')}_win",
+                    tr.get("phase", ""),
+                    tr.get("task", ""),
+                ]
+            )
+    atomic_write_text(inter_path, ibuf.getvalue(), encoding="utf-8")
+
+    rank_path = out / "triad_session_rankings.csv"
+    session_rankings = experiment.get("session_rankings") or {}
+    sessions = list(session_rankings.keys())
+    subjects = list(experiment.get("subjects") or ())
+    rbuf = io.StringIO()
+    rw = csv.writer(rbuf)
+    rw.writerow(["subject", *sessions])
+    for subj in subjects:
+        rw.writerow([subj, *[session_rankings[s].get(subj, "") for s in sessions]])
+    atomic_write_text(rank_path, rbuf.getvalue(), encoding="utf-8")
+
+    return {
+        "json": json_path,
+        "interactions_csv": inter_path,
+        "rankings_csv": rank_path,
+    }

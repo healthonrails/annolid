@@ -122,9 +122,22 @@ annolid-run social-hierarchy directed_interactions.csv \
 
 ---
 
-## Step 5: Multi-Group Post-Hoc Comparisons & Neural PETH Alignment
+## Step 5: Unified HTML5/Excel Reports, Post-Hoc Comparisons & Whole-Brain Perturbations
 
-- For 3+ experimental cohorts (e.g. `Control`, `SocialDefeat`, `mPFC_Silenced`), open **Analysis & Reporting Studio → Tab 6 (`6. Cohort & Transitions`)**, set **Post-Hoc** to **`Auto (Tukey + Dunn)`**, and run cohort stats to inspect SciPy-free Tukey-Kramer and Dunn + Holm-Bonferroni pairwise comparisons alongside Hedges' $g$, Cliff's $\delta$, and BH-FDR $q$-values.
-- To align photometry or electrophysiology signals to push/retreat/displacement onsets, use **Tab 4 → Export PETH SVG…** or `annolid-run time-budget --external-data photometry.csv --peth-behavior push --peth-svg push_peth.svg`.
+- **Multi-Group Post-Hoc & Excel Workbooks**: For 3+ experimental cohorts (e.g. `Control`, `SocialDefeat`, `mPFC_Silenced`), open **Analysis & Reporting Studio → Tab 6 (`6. Cohort & Transitions`)**, set **Post-Hoc** to **`Auto (Tukey + Dunn)`**, and export Excel (`.xlsx`) to write **`Group Summary`**, **`Comparisons`**, and **`Post-Hoc Comparisons`** sheets (SciPy-free Tukey-Kramer + Dunn-Holm pairwise contrasts alongside Hedges' $g$, Cliff's $\delta$, and BH-FDR $q$-values).
+- **Single-Command Unified HTML5 + Excel Report**: Combine tracking QC, zones, Social Hierarchy SVGs (Elo trajectories, dominance network, Rank Stability Heatmap), Confound Audits, and Cohort Post-Hoc tables in one self-contained `analysis_report.html` + `analysis_workbook.xlsx`:
+  ```bash
+  annolid-run report ./project_dir \
+      --interactions-csv directed_interactions.csv \
+      --rankings-csv multi_assay_ranks.csv \
+      --cohort-manifest cohort_manifest.csv \
+      --xlsx \
+      --output-dir ./unified_report
+  ```
+- **Closed-Loop Whole-Brain Circuit Perturbation**: Use `run_whole_brain_dominance_triad_experiment` (`annolid.simulation.mouse_mujoco_dominance`) to benchmark intact `whole_brain_rate_ei` vs. optogenetically silenced `whole_brain_lsnr_silenced` across counterbalanced FPCT and Tube Test triads and export `triad_interactions.csv` + `triad_session_rankings.csv` directly into `annolid-run report`:
+
+![Closed-loop 38-region Allen whole-brain dominance perturbation across baseline intact, unilateral L-SNr silencing on Alpha, and recovery intact in MuJoCo FPCT and Tube Test](../imgs/showcase/dominance_whole_brain_perturbation.png)
+
+- **Neural PETH Alignment**: To align photometry or electrophysiology signals to push/retreat/displacement onsets, use **Tab 4 → Export PETH SVG…** or `annolid-run time-budget --external-data photometry.csv --peth-behavior push --peth-svg push_peth.svg`.
 
 See also: [Social Dominance & Hierarchy Reference](../social_dominance_and_hierarchy.md) and [Reporting, Statistics & Analysis Studio](../reporting_and_statistics.md).

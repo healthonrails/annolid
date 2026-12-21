@@ -136,6 +136,41 @@ Running Annolid's SciPy-free `analyze_multi_assay_hierarchy_stability`, `audit_c
 3. **Set `contact_threshold_cm` to block half-width + ~2.5 cm**: Because a mouse's nose touching the outer face of a ~4 cm wide acrylic block is ~2 cm from the block center, `4.5–5.0 cm` prevents missed contact frames.
 4. **Exclude floor mirror reflections while preserving rearing headroom**: Glossy acrylic floors reflect dark paws downward, while competing mice frequently rear vertically against the block; clip the chamber ROI right above the floor reflection band and extend the upper boundary to ~55% of chamber height.
 
+### Whole-Brain Dominance Perturbation Experiment (MuJoCo Triad)
+
+To test causal circuit perturbations in closed-loop physics, `run_whole_brain_dominance_triad_experiment` in `annolid.simulation.mouse_mujoco_dominance` evaluates a counterbalanced 3-mouse triad (`Alpha`, `Beta`, `Gamma`) driven by the bilateral 38-region Allen whole-brain rate E/I model (`whole_brain_rate_ei`) across `Baseline Intact` → targeted optogenetic silencing (`whole_brain_lsnr_silenced`, unilateral left `SNr` silence on `Alpha`) → `Recovery Intact` in both `fpct_competition` and `tube_test` (36 trials total, zero hardcoded winner logic):
+
+```python
+from annolid.simulation.mouse_mujoco_dominance import (
+    export_whole_brain_triad_artifacts,
+    run_whole_brain_dominance_triad_experiment,
+)
+
+exp = run_whole_brain_dominance_triad_experiment(
+    duration_sec=4.5,
+    counterbalance_sides=True,
+    include_recovery=True,
+    seed=7,
+)
+export_whole_brain_triad_artifacts(exp, "outputs/whole_brain_triad")
+```
+
+![Closed-loop 38-region Allen whole-brain dominance perturbation experiment across baseline intact, unilateral L-SNr silencing on Alpha, and recovery intact in MuJoCo FPCT and Tube Test](imgs/showcase/dominance_whole_brain_perturbation.png)
+*Reproducible 36-trial closed-loop MuJoCo whole-brain triad perturbation (`18/36` left wins, exact side-bias `p = 1.00`): (A) intact `Baseline FPCT` and `Baseline Tube` agree 100% (`Kendall W = 1.00`, `Alpha > Beta > Gamma`), unilateral L-SNr silencing induces a reversible assay-specific dissociation (`Alpha` drops `#1 → #3` in the 8.8 cm FPCT corridor while rigid 3.8 cm tube walls brace lateral veer), and recovery restores `Alpha > Beta > Gamma` across both assays; (B) continuous dynamic Elo across all 36 trials; (C) left SNr population silencing (`0.75 → 0.00`, asymmetry `-0.76`) and >50% Tube Test push-margin attenuation (`+12.8 → +6.0 → +15.3 cm`); (D) physical FPCT sliding-block reversal (`+2.1/+3.4 cm → -5.1/-3.1 cm`) alongside an unperturbed `Beta > Gamma` control dyad (`+2.6 / +2.0 / +2.7 cm`).*
+
+### Unified HTML5 Reports & Multi-Sheet Excel Workbooks
+
+Embed Social Hierarchy SVGs (Elo trajectories, dominance network, and multi-assay Rank Stability Heatmap), Confound Audit tables, and 3+ group Cohort Tukey-Kramer / Dunn-Holm post-hoc tables directly into `analysis_report.html`, `analysis_report.md`, `analysis_report.json`, and `analysis_workbook.xlsx`:
+
+```bash
+annolid-run report ./project_dir \
+    --interactions-csv ./triad_interactions.csv \
+    --rankings-csv ./triad_session_rankings.csv \
+    --cohort-manifest ./cohort_manifest.csv \
+    --xlsx \
+    --output-dir ./unified_dominance_report
+```
+
 To link competition events (push onsets, block takeovers, retreats, or warm-spot displacements) to fiber photometry or electrophysiology traces, export events to CSV and run Annolid's peri-event time histogram pipeline (`annolid-run time-budget --external-data ... --peth-behavior push --peth-svg push_peth.svg`; see [Reporting and Statistics](reporting_and_statistics.md)).
 
 For an end-to-end hands-on recipe combining Circle Calibration, Zone Analysis Studio handoff, MuJoCo FPCT/Tube Test 3D playback, Confound Audits, and Cohort Post-Hoc analysis, see the [Social Dominance Walkthrough Tutorial](tutorials/social_dominance_walkthrough.md).

@@ -810,3 +810,214 @@ def test_fpct_and_tube_threejs_viewer_payload_and_bridge(tmp_path: Path) -> None
     ):
         assert token in bridge_js
     assert "fpct_competition" in viewer_js and "tube_test" in viewer_js
+
+
+def test_unified_report_and_excel_embed_hierarchy_svgs_and_cohort_posthoc(
+    tmp_path: Path,
+) -> None:
+    """Verify 3-group Tukey/Dunn post-hoc + Social Hierarchy/Stability SVGs in HTML, MD, and Excel."""
+    import xml.etree.ElementTree as ET
+    import zipfile
+
+    from annolid.behavior.cohort import (
+        CohortRecordingSpec,
+        analyze_behavior_cohort,
+    )
+    from annolid.behavior.cohort_reporting import (
+        compose_cohort_html_report,
+        compose_cohort_markdown_report,
+        write_behavior_excel_workbook,
+    )
+    from annolid.behavior.social_hierarchy import audit_competition_confounds
+    from annolid.services.unified_reporting import (
+        build_unified_analysis_report,
+        run_unified_report_cli,
+    )
+
+    # 1. Build 3-group BORIS event CSVs with strong group separation on 'push'
+    manifest_rows = ["recording_id,group,events_csv,session_duration_s"]
+    specs: list[CohortRecordingSpec] = []
+    group_durs = {
+        "Control": [12.0, 14.0, 13.0],
+        "Defeat": [2.0, 3.0, 2.5],
+        "Rescue": [10.0, 11.5, 10.5],
+    }
+    for grp, durs in group_durs.items():
+        for idx, dur in enumerate(durs, start=1):
+            rec_id = f"{grp}_{idx}"
+            ev_csv = tmp_path / f"{rec_id}_events.csv"
+            ev_csv.write_text(
+                "Recording time,Subject,Behavior,Event\n"
+                f"1.0,M_{rec_id},push,START\n"
+                f"{1.0 + dur:.2f},M_{rec_id},push,STOP\n",
+                encoding="utf-8",
+            )
+            manifest_rows.append(f"{rec_id},{grp},{ev_csv},30.0")
+            specs.append(
+                CohortRecordingSpec(
+                    recording_id=rec_id,
+                    group=grp,
+                    events_csv=ev_csv,
+                    session_duration_s=30.0,
+                )
+            )
+    manifest_csv = tmp_path / "cohort_manifest.csv"
+    manifest_csv.write_text("\n".join(manifest_rows) + "\n", encoding="utf-8")
+
+    cohort_rep = analyze_behavior_cohort(specs, transition_permutations=0)
+    assert cohort_rep.comparisons
+    push_cmp = cohort_rep.comparisons[0]
+    assert len(push_cmp.tukey_posthoc) == 3
+    assert len(push_cmp.dunn_posthoc) == 3
+    assert any(r["p_adj"] < 0.05 for r in push_cmp.tukey_posthoc)
+
+    cohort_html = compose_cohort_html_report(cohort_rep)
+    cohort_md = compose_cohort_markdown_report(cohort_rep)
+    assert "Pairwise Post-Hoc Comparisons (Tukey-Kramer &amp; Dunn-Holm)" in cohort_html
+    assert "Pairwise Post-Hoc Comparisons (Tukey-Kramer & Dunn-Holm)" in cohort_md
+
+    cohort_xlsx = write_behavior_excel_workbook(
+        tmp_path / "cohort_only.xlsx", cohort_report=cohort_rep
+    )
+    with zipfile.ZipFile(cohort_xlsx) as zf:
+        wb = ET.fromstring(zf.read("xl/workbook.xml"))
+        c_sheets = [
+            el.attrib.get("name") for el in wb.iter() if el.tag.endswith("sheet")
+        ]
+    assert "Post-Hoc Comparisons" in c_sheets
+
+    # 2. Build directed interactions + multi-assay rankings + confound audit
+    inter_csv = tmp_path / "directed_interactions.csv"
+    inter_csv.write_text(
+        "timestamp_s,winner,loser,behavior\n"
+        "1.0,Alpha,Beta,push\n"
+        "2.0,Alpha,Gamma,push\n"
+        "3.0,Beta,Gamma,push\n"
+        "4.0,Alpha,Beta,push\n",
+        encoding="utf-8",
+    )
+    rank_csv = tmp_path / "multi_assay_ranks.csv"
+    rank_csv.write_text(
+        "subject,FPCT,Tube,WST\nAlpha,1,1,1\nBeta,2,2,2\nGamma,3,3,3\n",
+        encoding="utf-8",
+    )
+    audit = audit_competition_confounds(left_entry_wins=6, total_side_trials=12)
+
+    out_dir = tmp_path / "unified_report"
+    arts = build_unified_analysis_report(
+        tmp_path,
+        output_dir=out_dir,
+        interactions_csv=inter_csv,
+        rankings_csv=rank_csv,
+        cohort_manifest=manifest_csv,
+        confound_audit=audit,
+        export_xlsx=True,
+        include_plots=False,
+    )
+    html_text = arts.html_path.read_text(encoding="utf-8")
+    md_text = arts.markdown_path.read_text(encoding="utf-8")
+    assert html_text.count("<svg") >= 4
+    assert "Social Hierarchy, Stability &amp; Dominance" in html_text
+    assert "Rank Stability Heatmap" in html_text
+    assert "Competition Confound Audit" in html_text
+    assert "Cohort Group Comparisons &amp; Post-Hoc Tests" in html_text
+    assert "Pairwise Post-Hoc Comparisons (Tukey-Kramer &amp; Dunn-Holm)" in html_text
+    assert "Multi-Assay / Multi-Day Rank Stability" in md_text
+    assert "Competition Confound Audit" in md_text
+    assert "Pairwise Post-Hoc Comparisons (Tukey-Kramer & Dunn-Holm)" in md_text
+
+    assert arts.xlsx_path is not None and arts.xlsx_path.is_file()
+    with zipfile.ZipFile(arts.xlsx_path) as zf:
+        wb = ET.fromstring(zf.read("xl/workbook.xml"))
+        sheets = [el.attrib.get("name") for el in wb.iter() if el.tag.endswith("sheet")]
+    for expected_sheet in (
+        "Group Summary",
+        "Comparisons",
+        "Post-Hoc Comparisons",
+        "Social Hierarchy",
+        "Sociomatrix",
+        "Rank Stability",
+        "Confound Audit",
+    ):
+        assert expected_sheet in sheets
+
+    # 3. Smoke-check CLI runner with the new flags
+    cli_out = tmp_path / "unified_cli_out"
+    rc = run_unified_report_cli(
+        source_path=tmp_path,
+        output_dir=cli_out,
+        interactions_csv=inter_csv,
+        rankings_csv=rank_csv,
+        cohort_manifest=manifest_csv,
+        export_xlsx=True,
+        include_plots=False,
+        json_stdout=True,
+    )
+    assert rc == 0
+    assert (cli_out / "analysis_report.html").is_file()
+    assert (cli_out / "analysis_workbook.xlsx").is_file()
+
+
+def test_whole_brain_fpct_block_push_and_triad_perturbation(tmp_path: Path) -> None:
+    """Verify whole-brain FPCT pushes block and L-SNr silencing flips Alpha in triad experiment."""
+    mujoco = pytest.importorskip("mujoco")
+    _ = mujoco
+    from annolid.behavior.social_hierarchy import (
+        load_assay_rankings_csv,
+        load_interactions_csv,
+    )
+    from annolid.simulation.mouse_mujoco_dominance import (
+        export_whole_brain_triad_artifacts,
+        run_whole_brain_dominance_triad_experiment,
+    )
+    from annolid.simulation.mouse_mujoco_tasks import (
+        MouseBehaviorTaskConfig,
+        run_mouse_behavior_task,
+    )
+
+    # Regression: whole_brain_rate_ei must physically move the FPCT block (wall reflex disabled)
+    wb_res = run_mouse_behavior_task(
+        MouseBehaviorTaskConfig(
+            task="fpct_competition",
+            duration_sec=3.0,
+            control_dt=0.02,
+            seed=7,
+            controller_mode="whole_brain_rate_ei",
+        )
+    )
+    assert float(wb_res.metrics["max_abs_block_disp_m"]) > 0.005
+
+    # Compact triad experiment (FPCT, Baseline Intact vs Alpha L-SNr Silenced)
+    exp = run_whole_brain_dominance_triad_experiment(
+        tasks=("fpct_competition",),
+        counterbalance_sides=False,
+        include_recovery=False,
+        duration_sec=3.5,
+        seed=7,
+    )
+    base_ranks = exp["session_rankings"]["baseline_intact__fpct_competition"]
+    sil_ranks = exp["session_rankings"]["lsnr_silenced__fpct_competition"]
+    assert base_ranks == {"Alpha": 1.0, "Beta": 2.0, "Gamma": 3.0}
+    assert sil_ranks["Alpha"] > base_ranks["Alpha"]
+    assert sil_ranks["Beta"] < sil_ranks["Gamma"]
+
+    # Verify unilateral L-SNr silencing suppressed left SNr rate in Alpha's brain
+    sil_alpha_left_snr = [
+        tr["left_mean_snr_lr"][0]
+        for tr in exp["trials"]
+        if tr["phase"] == "lsnr_silenced"
+        and tr["left_subject"] == "Alpha"
+        and tr["left_perturbed"]
+    ]
+    assert sil_alpha_left_snr and max(sil_alpha_left_snr) < 0.05
+
+    # Artifact export round-trips cleanly into social hierarchy loaders
+    exported = export_whole_brain_triad_artifacts(exp, tmp_path / "triad_export")
+    assert exported["json"].is_file()
+    loaded_events = load_interactions_csv(exported["interactions_csv"])
+    assert len(loaded_events) >= 4
+    loaded_ranks = load_assay_rankings_csv(exported["rankings_csv"])
+    assert set(loaded_ranks.keys()) == {
+        "baseline_intact__fpct_competition",
+        "lsnr_silenced__fpct_competition",
+    }
