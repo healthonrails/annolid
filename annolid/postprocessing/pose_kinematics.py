@@ -1252,6 +1252,7 @@ def analyze_animal_object_interactions(
     max_sniff_bearing_deg: float = 40.0,
     min_bout_frames: int = 2,
     min_confidence: Optional[float] = None,
+    smooth_object_window: int = 1,
 ) -> List[AnimalObjectInteractionRow]:
     """Quantify animal pushing, recoil, and barrier-sniffing against a movable apparatus object.
 
@@ -1274,14 +1275,45 @@ def analyze_animal_object_interactions(
     has_cal = planar_cal is not None or (eff_ppc is not None and float(eff_ppc) > 0.0)
 
     obj_frames = sorted(int(f) for f in object_positions.keys())
+    smooth_w = max(1, int(smooth_object_window))
+    eff_obj_pos: Dict[int, Tuple[float, float]] = {
+        int(f): (float(object_positions[f][0]), float(object_positions[f][1]))
+        for f in obj_frames
+    }
+    if smooth_w > 1 and len(obj_frames) >= 3:
+        half_w = smooth_w // 2
+        # Split temporal smoothing across non-contiguous frame gaps (df > 2).
+        runs: List[List[int]] = []
+        for f in obj_frames:
+            if not runs or (f - runs[-1][-1]) > 2:
+                runs.append([f])
+            else:
+                runs[-1].append(f)
+        for run in runs:
+            if len(run) < 3:
+                continue
+            raw_xs = np.asarray(
+                [float(object_positions[f][0]) for f in run], dtype=np.float64
+            )
+            raw_ys = np.asarray(
+                [float(object_positions[f][1]) for f in run], dtype=np.float64
+            )
+            for idx, f in enumerate(run):
+                lo = max(0, idx - half_w)
+                hi = min(len(run), idx + half_w + 1)
+                eff_obj_pos[f] = (
+                    float(np.median(raw_xs[lo:hi])),
+                    float(np.median(raw_ys[lo:hi])),
+                )
+
     obj_vel: Dict[int, Tuple[float, float, float]] = {}
     for f0, f1 in zip(obj_frames[:-1], obj_frames[1:]):
         df = f1 - f0
         if df <= 0 or df > 2:
             continue
         dt = float(df) / eff_fps
-        x0, y0 = float(object_positions[f0][0]), float(object_positions[f0][1])
-        x1, y1 = float(object_positions[f1][0]), float(object_positions[f1][1])
+        x0, y0 = eff_obj_pos[f0]
+        x1, y1 = eff_obj_pos[f1]
         vx, vy = (x1 - x0) / dt, (y1 - y0) / dt
         obj_vel[f1] = (vx, vy, math.hypot(vx, vy))
 
@@ -1296,7 +1328,7 @@ def analyze_animal_object_interactions(
     ] = defaultdict(list)
     for frame in sorted(dataset.frames, key=lambda f: int(f.frame_index)):
         fidx = int(frame.frame_index)
-        if fidx not in object_positions:
+        if fidx not in eff_obj_pos:
             continue
         for inst in frame.instances:
             name = str(inst.instance_name or "").strip()
@@ -1314,7 +1346,7 @@ def analyze_animal_object_interactions(
                 continue
             cx = float(np.mean([p[0] for p in pts.values()]))
             cy = float(np.mean([p[1] for p in pts.values()]))
-            ox, oy = float(object_positions[fidx][0]), float(object_positions[fidx][1])
+            ox, oy = eff_obj_pos[fidx]
             nose_pt = next((pts[k] for k in ant_kps if k in pts), (cx, cy))
             # Closest effector among nose and forepaws
             effectors = [nose_pt] + [pts[k] for k in paw_kps if k in pts]
@@ -1343,7 +1375,7 @@ def analyze_animal_object_interactions(
         sniff_frames: List[int] = []
 
         for fidx, eff_pt, nose_pt, (hx, hy) in obs:
-            ox, oy = float(object_positions[fidx][0]), float(object_positions[fidx][1])
+            ox, oy = eff_obj_pos[fidx]
             d_px = math.hypot(ox - eff_pt[0], oy - eff_pt[1])
             dists_px.append(d_px)
             d_cm: Optional[float] = None

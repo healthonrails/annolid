@@ -1572,7 +1572,7 @@ export function buildMouseTaskArena(THREE, modelLib, arenaSpec = {}, worldScale 
     propsGroup.add(movableBlockGroup);
   } else if (task === 'tube_test') {
     const corrHalf = Number(arenaSpec.corridor_half || 0.24) * s;
-    const corrW = Number(arenaSpec.corridor_w || 0.034) * s;
+    const corrW = Number(arenaSpec.corridor_w || 0.025) * s;
     const wallH = 0.072 * s;
     const wt = 0.005 * s;
 

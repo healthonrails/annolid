@@ -383,6 +383,44 @@ def test_pose_dominance_and_animal_object_interactions() -> None:
     assert obj_rows["mouse_A"].barrier_sniff_frames >= 4
     assert obj_rows["mouse_B"].passive_recoil_frames >= 3
 
+    # Single-frame reflection glint during stationary barrier sniffing (f=8)
+    # should create a large raw velocity spike that smooth_object_window=5 suppresses,
+    # while a disconnected later run (f=20..22) must not bleed across the frame gap.
+    noisy_obj = dict(obj_positions)
+    noisy_obj[8] = (232.0, 50.0)
+    for gap_f in (20, 21, 22):
+        noisy_obj[gap_f] = (450.0, 50.0)
+    raw_noisy = {
+        r.instance: r
+        for r in analyze_animal_object_interactions(
+            ds,
+            noisy_obj,
+            object_name="movable_block",
+            fps=10.0,
+            contact_threshold_px=35.0,
+            push_speed_threshold_px_s=50.0,
+            min_bout_frames=2,
+            smooth_object_window=1,
+        )
+    }
+    smooth_noisy = {
+        r.instance: r
+        for r in analyze_animal_object_interactions(
+            ds,
+            noisy_obj,
+            object_name="movable_block",
+            fps=10.0,
+            contact_threshold_px=35.0,
+            push_speed_threshold_px_s=50.0,
+            min_bout_frames=2,
+            smooth_object_window=5,
+        )
+    }
+    assert raw_noisy["mouse_A"].max_object_speed_px_s >= 300.0
+    assert smooth_noisy["mouse_A"].max_object_speed_px_s <= 160.0
+    assert smooth_noisy["mouse_A"].barrier_sniff_frames >= 4
+    assert smooth_noisy["mouse_A"].mean_distance_px < 25.0
+
 
 def test_new_zone_presets_profiles_contested_zones_and_all_paws_entry() -> None:
     """Validate Barnes, CPP, WST, Tube, FPCT presets/profiles, contested displacements, and 4-paw gating."""

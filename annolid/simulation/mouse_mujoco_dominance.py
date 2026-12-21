@@ -114,7 +114,7 @@ def build_dominance_task_scene_spec(
 
     # tube_test
     corridor_half = 0.24
-    corridor_w = 0.034  # 6.8 cm narrow dominance tube corridor
+    corridor_w = 0.025  # 5.0 cm narrow dominance tube corridor (strict head-to-head)
     wall_h = 0.072
     wt = 0.005
     if cfg.randomize_episode:
