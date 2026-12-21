@@ -560,6 +560,9 @@ def _cmd_unified_report(args: argparse.Namespace) -> int:
             latency_references=lat_refs,
             latency_targets=lat_tgts,
             transition_permutations=int(getattr(args, "transition_permutations", 200)),
+            interactions_csv=getattr(args, "interactions_csv", None),
+            rankings_csv=getattr(args, "rankings_csv", None),
+            cohort_manifest=getattr(args, "cohort_manifest", None),
             export_xlsx=bool(getattr(args, "xlsx", False)),
             json_stdout=bool(getattr(args, "json", False)),
         )

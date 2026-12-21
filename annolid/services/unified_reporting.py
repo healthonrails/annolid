@@ -1058,6 +1058,13 @@ def _collect_report_provenance_extras(
     model_checkpoint_paths: Optional[Sequence[Path | str]],
     irr_summary: Optional[Mapping[str, Any]],
     section_notes: List[str],
+    interactions_csv: Optional[Path | str] = None,
+    rankings_csv: Optional[Path | str] = None,
+    cohort_manifest: Optional[Path | str] = None,
+    hierarchy_stability_report: Optional[Any] = None,
+    confound_audit: Optional[Any] = None,
+    cohort_report: Optional[Any] = None,
+    project_schema: Optional[ProjectSchema] = None,
 ) -> Dict[str, Any]:
     blinding_summary: Optional[Dict[str, Any]] = None
     if blinding_manifest is not None and str(blinding_manifest).strip() != "":
@@ -1068,21 +1075,99 @@ def _collect_report_provenance_extras(
         except Exception as exc:
             section_notes.append(f"Blinding manifest audit skipped: {exc}")
 
+    sh_obj = social_hierarchy_report
+    if (
+        sh_obj is None
+        and interactions_csv is not None
+        and str(interactions_csv).strip()
+    ):
+        try:
+            from annolid.behavior.social_hierarchy import (
+                analyze_social_hierarchy,
+                load_interactions_csv,
+            )
+
+            inter_events = load_interactions_csv(interactions_csv)
+            sh_obj = analyze_social_hierarchy(inter_events)
+        except Exception as exc:
+            section_notes.append(f"Social hierarchy analysis skipped: {exc}")
+
     social_hierarchy_dict: Optional[Dict[str, Any]] = None
     svg_elo = ""
     svg_dom_net = ""
-    if social_hierarchy_report is not None:
-        if hasattr(social_hierarchy_report, "to_dict"):
-            social_hierarchy_dict = social_hierarchy_report.to_dict()
+    if sh_obj is not None:
+        if hasattr(sh_obj, "to_dict"):
+            social_hierarchy_dict = sh_obj.to_dict()
             from annolid.behavior.social_hierarchy import (
                 render_dominance_network_svg,
                 render_elo_trajectories_svg,
             )
 
-            svg_elo = render_elo_trajectories_svg(social_hierarchy_report)
-            svg_dom_net = render_dominance_network_svg(social_hierarchy_report)
-        elif isinstance(social_hierarchy_report, Mapping):
-            social_hierarchy_dict = dict(social_hierarchy_report)
+            svg_elo = render_elo_trajectories_svg(sh_obj)
+            svg_dom_net = render_dominance_network_svg(sh_obj)
+        elif isinstance(sh_obj, Mapping):
+            social_hierarchy_dict = dict(sh_obj)
+
+    stab_obj = hierarchy_stability_report
+    if stab_obj is None and rankings_csv is not None and str(rankings_csv).strip():
+        try:
+            from annolid.behavior.social_hierarchy import (
+                analyze_multi_assay_hierarchy_stability,
+                load_assay_rankings_csv,
+            )
+
+            rankings = load_assay_rankings_csv(rankings_csv)
+            stab_obj = analyze_multi_assay_hierarchy_stability(rankings)
+        except Exception as exc:
+            section_notes.append(f"Multi-assay rank stability skipped: {exc}")
+
+    stability_dict: Optional[Dict[str, Any]] = None
+    svg_rank_stability = ""
+    if stab_obj is not None:
+        if hasattr(stab_obj, "to_dict"):
+            stability_dict = stab_obj.to_dict()
+            from annolid.behavior.social_hierarchy import (
+                render_rank_stability_heatmap_svg,
+            )
+
+            svg_rank_stability = render_rank_stability_heatmap_svg(stab_obj)
+        elif isinstance(stab_obj, Mapping):
+            stability_dict = dict(stab_obj)
+
+    confound_dict: Optional[Dict[str, Any]] = None
+    if confound_audit is not None:
+        if hasattr(confound_audit, "to_dict"):
+            confound_dict = confound_audit.to_dict()
+        elif isinstance(confound_audit, Mapping):
+            confound_dict = dict(confound_audit)
+
+    cohort_obj = cohort_report
+    if (
+        cohort_obj is None
+        and cohort_manifest is not None
+        and str(cohort_manifest).strip()
+    ):
+        try:
+            from annolid.behavior.cohort import (
+                analyze_behavior_cohort,
+                load_cohort_manifest,
+            )
+
+            recs = load_cohort_manifest(cohort_manifest)
+            cohort_obj = analyze_behavior_cohort(recs, schema=project_schema)
+        except Exception as exc:
+            section_notes.append(f"Cohort analysis skipped: {exc}")
+
+    cohort_dict: Optional[Dict[str, Any]] = None
+    svg_cohort_bars = ""
+    if cohort_obj is not None:
+        if hasattr(cohort_obj, "to_dict"):
+            cohort_dict = cohort_obj.to_dict()
+            from annolid.behavior.cohort_reporting import render_cohort_group_bars_svg
+
+            svg_cohort_bars = render_cohort_group_bars_svg(cohort_obj)
+        elif isinstance(cohort_obj, Mapping):
+            cohort_dict = dict(cohort_obj)
 
     usv_coupling_dict: Optional[Dict[str, Any]] = None
     svg_usv = ""
@@ -1110,9 +1195,18 @@ def _collect_report_provenance_extras(
 
     return {
         "blinding_summary": blinding_summary,
+        "social_hierarchy_obj": sh_obj,
         "social_hierarchy_dict": social_hierarchy_dict,
         "svg_elo": svg_elo,
         "svg_dom_net": svg_dom_net,
+        "stability_obj": stab_obj,
+        "stability_dict": stability_dict,
+        "svg_rank_stability": svg_rank_stability,
+        "confound_audit_obj": confound_audit,
+        "confound_audit_dict": confound_dict,
+        "cohort_obj": cohort_obj,
+        "cohort_dict": cohort_dict,
+        "svg_cohort_bars": svg_cohort_bars,
         "usv_coupling_dict": usv_coupling_dict,
         "svg_usv": svg_usv,
         "bidir_dict": (
@@ -1198,7 +1292,15 @@ def _render_and_write_unified_report_outputs(
         else ""
     )
     xlsx_path: Optional[Path] = None
-    if export_xlsx and (tb_summary_objs or ev_rows_parsed):
+    has_xlsx_payload = bool(
+        tb_summary_objs
+        or ev_rows_parsed
+        or provenance_extras.get("cohort_obj") is not None
+        or provenance_extras.get("social_hierarchy_obj") is not None
+        or provenance_extras.get("stability_obj") is not None
+        or provenance_extras.get("confound_audit_obj") is not None
+    )
+    if export_xlsx and has_xlsx_payload:
         xlsx_path = out_dir / "analysis_workbook.xlsx"
         write_behavior_excel_workbook(
             xlsx_path,
@@ -1208,11 +1310,18 @@ def _render_and_write_unified_report_outputs(
             cooccurrence_rows=coocc_objs or None,
             transition_edges=obs_transitions or None,
             transition_significance=obs_trans_sig or None,
+            cohort_report=provenance_extras.get("cohort_obj"),
             events_rows=ev_rows_parsed or None,
+            social_hierarchy_report=provenance_extras.get("social_hierarchy_obj"),
+            hierarchy_stability_report=provenance_extras.get("stability_obj"),
+            confound_audit=provenance_extras.get("confound_audit_obj"),
         )
         if behavior_dict is not None:
             behavior_dict.setdefault("artifacts", {})["xlsx_workbook"] = str(xlsx_path)
-            atomic_write_json(json_path, payload, indent=2, ensure_ascii=False)
+        payload.setdefault("provenance", {}).setdefault("artifacts", {})[
+            "xlsx_workbook"
+        ] = str(xlsx_path)
+        atomic_write_json(json_path, payload, indent=2, ensure_ascii=False)
 
     html_text = _compose_html_report(
         payload,
@@ -1224,6 +1333,8 @@ def _render_and_write_unified_report_outputs(
         svg_transitions=svg_transitions,
         svg_elo=provenance_extras["svg_elo"],
         svg_dominance_network=provenance_extras["svg_dom_net"],
+        svg_rank_stability=provenance_extras.get("svg_rank_stability", ""),
+        svg_cohort_bars=provenance_extras.get("svg_cohort_bars", ""),
         svg_usv=provenance_extras["svg_usv"],
         kinematics_plots=kinematics_plots,
     )
@@ -1256,6 +1367,12 @@ def build_unified_analysis_report(
     include_plots: bool = True,
     bidirectional_summary: Optional[Mapping[str, Any]] = None,
     social_hierarchy_report: Optional[Any] = None,
+    hierarchy_stability_report: Optional[Any] = None,
+    confound_audit: Optional[Any] = None,
+    cohort_report: Optional[Any] = None,
+    interactions_csv: Optional[Path | str] = None,
+    rankings_csv: Optional[Path | str] = None,
+    cohort_manifest: Optional[Path | str] = None,
     usv_coupling_report: Optional[Any] = None,
     model_checkpoint_paths: Optional[Sequence[Path | str]] = None,
     irr_summary: Optional[Mapping[str, Any]] = None,
@@ -1415,6 +1532,13 @@ def build_unified_analysis_report(
     provenance_extras = _collect_report_provenance_extras(
         blinding_manifest=blinding_manifest,
         social_hierarchy_report=social_hierarchy_report,
+        hierarchy_stability_report=hierarchy_stability_report,
+        confound_audit=confound_audit,
+        cohort_report=cohort_report,
+        interactions_csv=interactions_csv,
+        rankings_csv=rankings_csv,
+        cohort_manifest=cohort_manifest,
+        project_schema=project_schema,
         usv_coupling_report=usv_coupling_report,
         bidirectional_summary=bidirectional_summary,
         model_checkpoint_paths=model_checkpoint_paths,
@@ -1451,6 +1575,9 @@ def build_unified_analysis_report(
             "behavior_qc": behavior_qc_dict,
             "tracking_stats": tracking_stats_dict,
             "social_hierarchy": provenance_extras["social_hierarchy_dict"],
+            "hierarchy_stability": provenance_extras["stability_dict"],
+            "confound_audit": provenance_extras["confound_audit_dict"],
+            "cohort_analysis": provenance_extras["cohort_dict"],
             "usv_coupling": provenance_extras["usv_coupling_dict"],
         },
         "notes": section_notes,
@@ -1518,6 +1645,9 @@ def run_unified_report_cli(
     latency_edge: str = "start",
     latency_max_s: Optional[float] = None,
     transition_permutations: int = 200,
+    interactions_csv: Optional[Path | str] = None,
+    rankings_csv: Optional[Path | str] = None,
+    cohort_manifest: Optional[Path | str] = None,
     export_xlsx: bool = False,
     json_stdout: bool = False,
 ) -> int:
@@ -1545,6 +1675,9 @@ def run_unified_report_cli(
             latency_edge=latency_edge,
             latency_max_s=latency_max_s,
             transition_permutations=transition_permutations,
+            interactions_csv=interactions_csv,
+            rankings_csv=rankings_csv,
+            cohort_manifest=cohort_manifest,
             export_xlsx=export_xlsx,
         )
     except (FileNotFoundError, ValueError, OSError) as exc:

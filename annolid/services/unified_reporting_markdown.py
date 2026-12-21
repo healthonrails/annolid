@@ -635,11 +635,22 @@ def _append_social_usv_arrive_md_lines(
         lines.append(
             f"- Interactions: {sh.get('interaction_count', 0)} | "
             f"Landau's h': {sh.get('landau_h_prime', 'n/a')} | "
+            f"Steepness: {sh.get('steepness', 'n/a')} | "
+            f"Triangle Transitivity: {sh.get('triangle_transitivity', 'n/a')} | "
+            f"Elo Stability: {sh.get('elo_stability', 'n/a')} | "
             f"Reciprocity: {sh.get('reciprocity', 'n/a')}"
         )
         lines.append(
             _md_table(
-                ["Rank", "Subject", "Elo", "Norm David's Score", "Wins", "Losses"],
+                [
+                    "Rank",
+                    "Subject",
+                    "Elo",
+                    "Norm David's Score",
+                    "Wins",
+                    "Losses",
+                    "Win Rate",
+                ],
                 [
                     [
                         r.get("rank", ""),
@@ -648,11 +659,130 @@ def _append_social_usv_arrive_md_lines(
                         r.get("norm_davids_score", ""),
                         r.get("wins", 0),
                         r.get("losses", 0),
+                        _fmt_opt_float(r.get("win_rate"), 3),
                     ]
                     for r in (sh.get("individuals") or [])
                 ],
             )
         )
+
+    stab = sections.get("hierarchy_stability")
+    stab_rows = (
+        (stab.get("subjects_detail") or stab.get("subject_rows") or [])
+        if isinstance(stab, Mapping)
+        else []
+    )
+    if isinstance(stab, Mapping) and stab_rows:
+        lines.append("### Multi-Assay / Multi-Day Rank Stability")
+        lines.append(
+            f"- Kendall's W: {stab.get('kendall_w', 'n/a')} "
+            f"(p = {stab.get('kendall_w_p', 'n/a')}) | "
+            f"Mean Pairwise Consistency: {stab.get('mean_pairwise_consistency_pct', 'n/a')}% | "
+            f"Total Rank Flips: {stab.get('total_rank_flips', 0)}"
+        )
+        assays = list(stab.get("assays") or [])
+        lines.append(
+            _md_table(
+                ["Subject", *assays, "Mean Rank", "Flips", "Congruent"],
+                [
+                    [
+                        sr.get("subject", ""),
+                        *[(sr.get("ranks_by_assay") or {}).get(a, "—") for a in assays],
+                        _fmt_opt_float(sr.get("mean_rank"), 2),
+                        sr.get("rank_flips", 0),
+                        "Yes" if sr.get("fully_congruent") else "No",
+                    ]
+                    for sr in stab_rows
+                ],
+            )
+        )
+
+    audit = sections.get("confound_audit")
+    if isinstance(audit, Mapping) and audit:
+        sb = audit.get("side_bias") or {}
+        tb = audit.get("training_baseline_equivalence") or {}
+        op = audit.get("opponent_presence_latency_effect") or {}
+        wr = audit.get("weight_rank_correlation") or {}
+        lines.append("### Competition Confound Audit")
+        lines.append(
+            _md_table(
+                ["Check", "Estimate", "p-value", "Notes"],
+                [
+                    [
+                        "Side Bias (Left / Total)",
+                        f"{sb.get('left_wins', '—')}/{sb.get('total_trials', '—')}"
+                        if sb.get("total_trials") is not None
+                        else "—",
+                        _fmt_opt_float(sb.get("p_value"), 4),
+                        "Exact two-sided binomial",
+                    ],
+                    [
+                        "Training Baseline Equivalence (s)",
+                        _fmt_opt_float(tb.get("winner_minus_loser_mean_s"), 3),
+                        _fmt_opt_float(tb.get("paired_t_p"), 4),
+                        f"Wilcoxon p={_fmt_opt_float(tb.get('wilcoxon_p'), 4)}",
+                    ],
+                    [
+                        "Opponent-Presence Latency Shift (s)",
+                        _fmt_opt_float(op.get("competition_minus_training_s"), 3),
+                        _fmt_opt_float(op.get("paired_t_p"), 4),
+                        f"Wilcoxon p={_fmt_opt_float(op.get('wilcoxon_p'), 4)}",
+                    ],
+                    [
+                        "Body Weight vs. Rank (Spearman rho)",
+                        _fmt_opt_float(wr.get("spearman_rho"), 3),
+                        _fmt_opt_float(wr.get("p_value"), 4),
+                        "; ".join(str(w) for w in (audit.get("warnings") or ()))
+                        or "No confound warnings",
+                    ],
+                ],
+            )
+        )
+
+    cohort = sections.get("cohort_analysis")
+    if isinstance(cohort, Mapping) and (
+        cohort.get("comparisons") or cohort.get("group_summaries")
+    ):
+        lines.append("## Cohort Group Comparisons & Post-Hoc Tests")
+        comparisons = list(cohort.get("comparisons") or [])
+        if comparisons:
+            lines.append(
+                _md_table(
+                    [
+                        "Behavior",
+                        "Groups",
+                        "Test",
+                        "p (param)",
+                        "BH-FDR q",
+                        "p (nonparam)",
+                        "Hedges' g",
+                        "Cliff's δ",
+                        "Log-Rank p",
+                    ],
+                    [
+                        [
+                            c.get("behavior", ""),
+                            " vs ".join(c.get("groups") or ()),
+                            c.get("parametric_test", ""),
+                            _fmt_opt_float(c.get("p_parametric"), 4),
+                            _fmt_opt_float(c.get("q_parametric_bh"), 4),
+                            _fmt_opt_float(c.get("p_nonparametric"), 4),
+                            _fmt_opt_float(c.get("hedges_g"), 3),
+                            _fmt_opt_float(c.get("cliffs_delta"), 3),
+                            _fmt_opt_float(c.get("logrank_p_value"), 4),
+                        ]
+                        for c in comparisons
+                    ],
+                )
+            )
+            from annolid.behavior.cohort_reporting import _collect_cohort_posthoc_table
+
+            ph_headers, ph_rows = _collect_cohort_posthoc_table(comparisons)
+            if ph_rows:
+                lines.append(
+                    "### Pairwise Post-Hoc Comparisons (Tukey-Kramer & Dunn-Holm)"
+                )
+                lines.append(_md_table(ph_headers, ph_rows))
 
     usv = sections.get("usv_coupling")
     if isinstance(usv, Mapping) and usv.get("rows"):

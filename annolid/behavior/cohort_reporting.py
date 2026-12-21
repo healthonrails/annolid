@@ -295,6 +295,210 @@ def _build_cohort_synthetic_table(
     return headers, rows
 
 
+def _as_report_dict(obj: Any) -> Optional[Mapping[str, Any]]:
+    if obj is None:
+        return None
+    if hasattr(obj, "to_dict"):
+        return obj.to_dict()
+    if isinstance(obj, Mapping):
+        return obj
+    return None
+
+
+def _collect_cohort_posthoc_table(
+    comparisons: Sequence[Any],
+) -> Tuple[List[str], List[List[Any]]]:
+    """Flatten Tukey-Kramer & Dunn-Holm post-hoc rows across cohort behaviors."""
+    headers = [
+        "Behavior",
+        "Test",
+        "Group A",
+        "Group B",
+        "Diff",
+        "SE",
+        "Stat",
+        "p (raw)",
+        "p (adj)",
+        "Effect Size",
+        "Significant",
+    ]
+    rows: List[List[Any]] = []
+    for comp in comparisons:
+        beh = (
+            comp.get("behavior", "")
+            if isinstance(comp, Mapping)
+            else getattr(comp, "behavior", "")
+        )
+        for field_name in ("tukey_posthoc", "dunn_posthoc"):
+            items = (
+                comp.get(field_name) or ()
+                if isinstance(comp, Mapping)
+                else getattr(comp, field_name, ()) or ()
+            )
+            for item in items:
+                p_adj = float(item.get("p_adj", 1.0))
+                eff = item.get("effect_size")
+                rows.append(
+                    [
+                        beh,
+                        str(item.get("test", field_name)),
+                        str(item.get("group_a", "")),
+                        str(item.get("group_b", "")),
+                        round(float(item.get("diff", 0.0)), 6),
+                        round(float(item.get("se", 0.0)), 6),
+                        round(float(item.get("stat", 0.0)), 6),
+                        round(float(item.get("p_raw", 1.0)), 6),
+                        round(p_adj, 6),
+                        round(float(eff), 4) if eff is not None else "",
+                        "true" if p_adj < 0.05 else "false",
+                    ]
+                )
+    return headers, rows
+
+
+def _append_social_hierarchy_excel_sheets(
+    sheets: List[Tuple[str, Sequence[str], Sequence[Sequence[Any]]]],
+    *,
+    social_hierarchy_report: Optional[Any] = None,
+    hierarchy_stability_report: Optional[Any] = None,
+    confound_audit: Optional[Any] = None,
+) -> None:
+    """Append Social Hierarchy, Sociomatrix, Rank Stability, and Confound Audit sheets."""
+    sh = _as_report_dict(social_hierarchy_report)
+    if sh and sh.get("individuals"):
+        sh_headers = [
+            "Rank",
+            "Subject",
+            "Elo",
+            "Norm David's Score",
+            "David's Score",
+            "Wins",
+            "Losses",
+            "Win Rate",
+            "Steepness",
+            "Landau h'",
+            "Triangle Transitivity",
+            "Elo Stability",
+        ]
+        sh_rows = [
+            [
+                r.get("rank", ""),
+                r.get("subject", ""),
+                r.get("elo_rating", ""),
+                r.get("norm_davids_score", ""),
+                r.get("davids_score", ""),
+                int(r.get("wins", 0)),
+                int(r.get("losses", 0)),
+                r.get("win_rate", ""),
+                sh.get("steepness", ""),
+                sh.get("landau_h_prime", ""),
+                sh.get("triangle_transitivity", "")
+                if sh.get("triangle_transitivity") is not None
+                else "",
+                sh.get("elo_stability", ""),
+            ]
+            for r in (sh.get("individuals") or [])
+        ]
+        sheets.append(("Social Hierarchy", sh_headers, sh_rows))
+
+        soc = sh.get("sociomatrix")
+        subjects = list(sh.get("subjects") or [])
+        if isinstance(soc, Mapping) and subjects:
+            soc_rows = [
+                [
+                    subj,
+                    *[float((soc.get(subj) or {}).get(col, 0.0)) for col in subjects],
+                ]
+                for subj in subjects
+            ]
+            sheets.append(("Sociomatrix", ["Winner \\ Loser", *subjects], soc_rows))
+
+    stab = _as_report_dict(hierarchy_stability_report)
+    stab_rows = (
+        (stab.get("subjects_detail") or stab.get("subject_rows") or []) if stab else []
+    )
+    if stab and stab_rows:
+        assays = list(stab.get("assays") or [])
+        st_headers = [
+            "Subject",
+            *assays,
+            "Mean Rank",
+            "Min Rank",
+            "Max Rank",
+            "Rank Flips",
+            "Fully Congruent",
+            "Kendall W",
+            "Kendall p",
+            "Mean Consistency %",
+        ]
+        st_rows = []
+        for sr in stab_rows:
+            rba = sr.get("ranks_by_assay") or {}
+            st_rows.append(
+                [
+                    sr.get("subject", ""),
+                    *[rba.get(a, "") for a in assays],
+                    sr.get("mean_rank", ""),
+                    sr.get("min_rank", ""),
+                    sr.get("max_rank", ""),
+                    int(sr.get("rank_flips", 0)),
+                    "true" if sr.get("fully_congruent") else "false",
+                    stab.get("kendall_w", ""),
+                    stab.get("kendall_w_p", ""),
+                    stab.get("mean_pairwise_consistency_pct", ""),
+                ]
+            )
+        sheets.append(("Rank Stability", st_headers, st_rows))
+
+    audit = _as_report_dict(confound_audit)
+    if audit:
+        sb = audit.get("side_bias") or {}
+        tb = audit.get("training_baseline_equivalence") or {}
+        op = audit.get("opponent_presence_latency_effect") or {}
+        wr = audit.get("weight_rank_correlation") or {}
+        au_rows: List[List[Any]] = [
+            [
+                "Side Bias (Left Wins / Total)",
+                f"{sb.get('left_wins', '')}/{sb.get('total_trials', '')}"
+                if sb.get("total_trials") is not None
+                else "",
+                sb.get("p_value", "") if sb.get("p_value") is not None else "",
+                "Exact two-sided binomial test",
+            ],
+            [
+                "Training Baseline Diff (Winner - Loser, s)",
+                tb.get("winner_minus_loser_mean_s", "")
+                if tb.get("winner_minus_loser_mean_s") is not None
+                else "",
+                tb.get("paired_t_p", "") if tb.get("paired_t_p") is not None else "",
+                f"Wilcoxon p={tb.get('wilcoxon_p')}"
+                if tb.get("wilcoxon_p") is not None
+                else "",
+            ],
+            [
+                "Opponent-Presence Shift (Comp - Solo, s)",
+                op.get("competition_minus_training_s", "")
+                if op.get("competition_minus_training_s") is not None
+                else "",
+                op.get("paired_t_p", "") if op.get("paired_t_p") is not None else "",
+                f"Wilcoxon p={op.get('wilcoxon_p')}"
+                if op.get("wilcoxon_p") is not None
+                else "",
+            ],
+            [
+                "Body Weight vs Rank (Spearman rho)",
+                wr.get("spearman_rho", "")
+                if wr.get("spearman_rho") is not None
+                else "",
+                wr.get("p_value", "") if wr.get("p_value") is not None else "",
+                "; ".join(str(w) for w in (audit.get("warnings") or ())),
+            ],
+        ]
+        sheets.append(
+            ("Confound Audit", ["Check", "Estimate", "p-value", "Notes"], au_rows)
+        )
+
+
 def write_behavior_excel_workbook(
     output_path: Path | str,
     *,
@@ -308,6 +512,9 @@ def write_behavior_excel_workbook(
     synthetic_rows: Optional[Sequence[Sequence[Any]]] = None,
     cohort_report: Optional[CohortBehaviorReport] = None,
     events_rows: Optional[Sequence[Any]] = None,
+    social_hierarchy_report: Optional[Any] = None,
+    hierarchy_stability_report: Optional[Any] = None,
+    confound_audit: Optional[Any] = None,
 ) -> Path:
     """Write a BORIS-compatible multi-sheet Excel (``.xlsx``) analysis workbook."""
     sheets: List[Tuple[str, Sequence[str], Sequence[Sequence[Any]]]] = []
@@ -538,6 +745,11 @@ def write_behavior_excel_workbook(
                 for c in cohort_report.comparisons
             ]
             sheets.append(("Comparisons", cmp_headers, cmp_data))
+            ph_headers, ph_rows = _collect_cohort_posthoc_table(
+                cohort_report.comparisons
+            )
+            if ph_rows:
+                sheets.append(("Post-Hoc Comparisons", ph_headers, ph_rows))
 
         if cohort_report.subject_rows:
             s_hdr, s_rows = _build_cohort_synthetic_table(cohort_report)
@@ -655,6 +867,13 @@ def write_behavior_excel_workbook(
                 )
         if ev_data:
             sheets.append(("Events", ev_headers, ev_data))
+
+    _append_social_hierarchy_excel_sheets(
+        sheets,
+        social_hierarchy_report=social_hierarchy_report,
+        hierarchy_stability_report=hierarchy_stability_report,
+        confound_audit=confound_audit,
+    )
 
     return write_xlsx_sheets(output_path, sheets)
 
@@ -917,6 +1136,10 @@ def compose_cohort_markdown_report(
                 cmp_rows,
             )
         )
+        ph_headers, ph_rows = _collect_cohort_posthoc_table(report.comparisons)
+        if ph_rows:
+            lines.append("### Pairwise Post-Hoc Comparisons (Tukey-Kramer & Dunn-Holm)")
+            lines.append(_md_table(ph_headers, ph_rows))
 
     if report.group_summaries:
         lines.append("## 2. Group Summary Statistics")
@@ -1117,6 +1340,12 @@ def compose_cohort_html_report(
                 ],
             )
         )
+        ph_headers, ph_rows = _collect_cohort_posthoc_table(report.comparisons)
+        if ph_rows:
+            sec.append(
+                "<h3>Pairwise Post-Hoc Comparisons (Tukey-Kramer &amp; Dunn-Holm)</h3>"
+            )
+            sec.append(_html_table(ph_headers, ph_rows))
         sec.append("</section>")
         sections.append("".join(sec))
 

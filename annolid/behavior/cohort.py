@@ -50,8 +50,10 @@ from annolid.behavior.stats import (
     _snedecor_f_sf as _snedecor_f_sf,
     _student_t_two_sided_p as _student_t_two_sided_p,
     TwoWayAnovaResult,
+    dunn_posthoc,
     friedman_test,
     paired_t_test,
+    tukey_kramer_posthoc,
     two_way_anova,
     welch_t_test,
     wilcoxon_signed_rank_exact,
@@ -270,6 +272,8 @@ class CohortComparisonRow:
     km_median_latency_s: Dict[str, Optional[float]]
     logrank_chi2: float
     logrank_p_value: float
+    tukey_posthoc: Tuple[Dict[str, Any], ...] = ()
+    dunn_posthoc: Tuple[Dict[str, Any], ...] = ()
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -315,6 +319,8 @@ class CohortComparisonRow:
             },
             "logrank_chi2": round(float(self.logrank_chi2), 6),
             "logrank_p_value": round(float(self.logrank_p_value), 6),
+            "tukey_posthoc": [dict(r) for r in self.tukey_posthoc],
+            "dunn_posthoc": [dict(r) for r in self.dunn_posthoc],
         }
 
 
@@ -857,6 +863,18 @@ def compute_cohort_comparisons(
             surv_by_group[g] = list(zip(t_list, e_list))
         lr_chi2, lr_p = _logrank_test(surv_by_group, active_groups)
 
+        # Pairwise post-hoc comparisons when k >= 3 (Tukey-Kramer & Dunn-Holm)
+        tukey_rows: Tuple[Dict[str, Any], ...] = ()
+        dunn_rows: Tuple[Dict[str, Any], ...] = ()
+        if k >= 3:
+            tukey_rows = tuple(
+                row.to_dict() for row in tukey_kramer_posthoc(group_vals, active_groups)
+            )
+            dunn_rows = tuple(
+                row.to_dict()
+                for row in dunn_posthoc(group_vals, active_groups, p_adjust="holm")
+            )
+
         raw_rows.append(
             {
                 "behavior": beh,
@@ -878,6 +896,8 @@ def compute_cohort_comparisons(
                 "km_median_latency_s": km_medians,
                 "logrank_chi2": lr_chi2,
                 "logrank_p_value": max(0.0, min(1.0, lr_p)),
+                "tukey_posthoc": tukey_rows,
+                "dunn_posthoc": dunn_rows,
             }
         )
 
@@ -912,6 +932,8 @@ def compute_cohort_comparisons(
                 km_median_latency_s=r["km_median_latency_s"],
                 logrank_chi2=r["logrank_chi2"],
                 logrank_p_value=r["logrank_p_value"],
+                tukey_posthoc=r["tukey_posthoc"],
+                dunn_posthoc=r["dunn_posthoc"],
             )
         )
     return tuple(out)

@@ -523,30 +523,188 @@ def _render_social_hierarchy_section(
     *,
     svg_elo: str,
     svg_dominance_network: str,
+    stability: Any = None,
+    confound_audit: Any = None,
+    svg_rank_stability: str = "",
 ) -> str:
-    if not (isinstance(sh, Mapping) and sh.get("individuals")):
-        return ""
-    sec_parts = ["<section><h2>Social Hierarchy &amp; Dominance</h2>"]
-    if svg_elo or svg_dominance_network:
-        sec_parts.append(
-            f'<div class="chart-grid">{svg_elo}{svg_dominance_network}</div>'
-        )
-    sec_parts.append(
-        _html_table(
-            ["Rank", "Subject", "Elo", "Norm David's Score", "Wins", "Losses"],
-            [
-                [
-                    r.get("rank", ""),
-                    r.get("subject", ""),
-                    r.get("elo_rating", ""),
-                    r.get("norm_davids_score", ""),
-                    r.get("wins", 0),
-                    r.get("losses", 0),
-                ]
-                for r in (sh.get("individuals") or [])
-            ],
-        )
+    has_sh = isinstance(sh, Mapping) and bool(sh.get("individuals"))
+    stab_rows = (
+        (stability.get("subjects_detail") or stability.get("subject_rows") or [])
+        if isinstance(stability, Mapping)
+        else []
     )
+    has_stab = isinstance(stability, Mapping) and bool(stab_rows)
+    has_audit = isinstance(confound_audit, Mapping) and bool(confound_audit)
+    if not (has_sh or has_stab or has_audit):
+        return ""
+
+    sec_parts = ["<section><h2>Social Hierarchy, Stability &amp; Dominance</h2>"]
+    if has_sh:
+        tri_val = sh.get("triangle_transitivity")
+        tri_str = f"{float(tri_val):.3f}" if tri_val is not None else "n/a"
+        sec_parts.append(
+            f'<p class="meta">Interactions: <strong>{int(sh.get("interaction_count", 0))}</strong>'
+            f" · Landau's h': <strong>{_fmt_opt_float(sh.get('landau_h_prime'), 3)}</strong>"
+            f" · Steepness: <strong>{_fmt_opt_float(sh.get('steepness'), 3)}</strong>"
+            f" · Triangle Transitivity: <strong>{html.escape(tri_str)}</strong>"
+            f" · Elo Stability: <strong>{_fmt_opt_float(sh.get('elo_stability'), 3)}</strong>"
+            f" · Reciprocity: <strong>{_fmt_opt_float(sh.get('reciprocity'), 3)}</strong></p>"
+        )
+        if svg_elo or svg_dominance_network:
+            sec_parts.append(
+                f'<div class="chart-grid">{svg_elo}{svg_dominance_network}</div>'
+            )
+        sec_parts.append(
+            _html_table(
+                [
+                    "Rank",
+                    "Subject",
+                    "Elo",
+                    "Norm David's Score",
+                    "Wins",
+                    "Losses",
+                    "Win Rate",
+                ],
+                [
+                    [
+                        r.get("rank", ""),
+                        r.get("subject", ""),
+                        r.get("elo_rating", ""),
+                        r.get("norm_davids_score", ""),
+                        r.get("wins", 0),
+                        r.get("losses", 0),
+                        _fmt_opt_float(r.get("win_rate"), 3),
+                    ]
+                    for r in (sh.get("individuals") or [])
+                ],
+            )
+        )
+
+    if has_stab:
+        sec_parts.append("<h3>Multi-Assay / Multi-Day Rank Stability</h3>")
+        sec_parts.append(
+            f'<p class="meta">Kendall\'s W: <strong>{_fmt_opt_float(stability.get("kendall_w"), 3)}</strong>'
+            f" (p = {_fmt_opt_float(stability.get('kendall_w_p'), 4)})"
+            f" · Mean Pairwise Consistency: <strong>{_fmt_opt_float(stability.get('mean_pairwise_consistency_pct'), 1, '%')}</strong>"
+            f" · Total Rank Flips: <strong>{int(stability.get('total_rank_flips', 0))}</strong></p>"
+        )
+        if svg_rank_stability:
+            sec_parts.append(f'<div class="chart-single">{svg_rank_stability}</div>')
+        assays = list(stability.get("assays") or [])
+        sec_parts.append(
+            _html_table(
+                ["Subject", *assays, "Mean Rank", "Flips", "Congruent"],
+                [
+                    [
+                        sr.get("subject", ""),
+                        *[(sr.get("ranks_by_assay") or {}).get(a, "—") for a in assays],
+                        _fmt_opt_float(sr.get("mean_rank"), 2),
+                        sr.get("rank_flips", 0),
+                        "Yes" if sr.get("fully_congruent") else "No",
+                    ]
+                    for sr in stab_rows
+                ],
+            )
+        )
+
+    if has_audit:
+        sec_parts.append("<h3>Competition Confound Audit</h3>")
+        sb = confound_audit.get("side_bias") or {}
+        tb = confound_audit.get("training_baseline_equivalence") or {}
+        op = confound_audit.get("opponent_presence_latency_effect") or {}
+        wr = confound_audit.get("weight_rank_correlation") or {}
+        audit_rows = [
+            [
+                "Side Bias (Left / Total)",
+                f"{sb.get('left_wins', '—')}/{sb.get('total_trials', '—')}"
+                if sb.get("total_trials") is not None
+                else "—",
+                _fmt_opt_float(sb.get("p_value"), 4),
+                "Exact two-sided binomial",
+            ],
+            [
+                "Pre-Test Baseline Equivalence (s)",
+                _fmt_opt_float(tb.get("winner_minus_loser_mean_s"), 3),
+                _fmt_opt_float(tb.get("paired_t_p"), 4),
+                f"Wilcoxon p = {_fmt_opt_float(tb.get('wilcoxon_p'), 4)}",
+            ],
+            [
+                "Opponent-Presence Latency Shift (s)",
+                _fmt_opt_float(op.get("competition_minus_training_s"), 3),
+                _fmt_opt_float(op.get("paired_t_p"), 4),
+                f"Wilcoxon p = {_fmt_opt_float(op.get('wilcoxon_p'), 4)}",
+            ],
+            [
+                "Body Weight vs. Rank (Spearman ρ)",
+                _fmt_opt_float(wr.get("spearman_rho"), 3),
+                _fmt_opt_float(wr.get("p_value"), 4),
+                "; ".join(str(w) for w in (confound_audit.get("warnings") or ()))
+                or "No confound warnings",
+            ],
+        ]
+        sec_parts.append(
+            _html_table(["Confound Check", "Estimate", "p-value", "Notes"], audit_rows)
+        )
+
+    sec_parts.append("</section>")
+    return "".join(sec_parts)
+
+
+def _render_cohort_section(cohort: Any, *, svg_cohort_bars: str = "") -> str:
+    if not isinstance(cohort, Mapping):
+        return ""
+    comparisons = list(cohort.get("comparisons") or [])
+    group_summaries = list(cohort.get("group_summaries") or [])
+    if not (comparisons or group_summaries):
+        return ""
+    sec_parts = ["<section><h2>Cohort Group Comparisons &amp; Post-Hoc Tests</h2>"]
+    sec_parts.append(
+        f'<p class="meta">Recordings: <strong>{int(cohort.get("recording_count", 0))}</strong>'
+        f" · Units: <strong>{int(cohort.get('subject_unit_count', 0))}</strong>"
+        f" ({html.escape(str(cohort.get('analysis_unit', 'subject')))})"
+        f" · Groups: {html.escape(', '.join(cohort.get('groups') or ()) or 'none')}</p>"
+    )
+    if svg_cohort_bars:
+        sec_parts.append(f'<div class="chart-single">{svg_cohort_bars}</div>')
+    if comparisons:
+        sec_parts.append("<h3>Omnibus &amp; Pairwise Group Comparisons</h3>")
+        sec_parts.append(
+            _html_table(
+                [
+                    "Behavior",
+                    "Groups",
+                    "Test",
+                    "p (param)",
+                    "BH-FDR q",
+                    "p (nonparam)",
+                    "Hedges' g",
+                    "Cliff's δ",
+                    "Log-Rank p",
+                ],
+                [
+                    [
+                        c.get("behavior", ""),
+                        " vs ".join(c.get("groups") or ()),
+                        c.get("parametric_test", ""),
+                        _fmt_opt_float(c.get("p_parametric"), 4),
+                        _fmt_opt_float(c.get("q_parametric_bh"), 4),
+                        _fmt_opt_float(c.get("p_nonparametric"), 4),
+                        _fmt_opt_float(c.get("hedges_g"), 3),
+                        _fmt_opt_float(c.get("cliffs_delta"), 3),
+                        _fmt_opt_float(c.get("logrank_p_value"), 4),
+                    ]
+                    for c in comparisons
+                ],
+            )
+        )
+        from annolid.behavior.cohort_reporting import _collect_cohort_posthoc_table
+
+        ph_headers, ph_rows = _collect_cohort_posthoc_table(comparisons)
+        if ph_rows:
+            sec_parts.append(
+                "<h3>Pairwise Post-Hoc Comparisons (Tukey-Kramer &amp; Dunn-Holm)</h3>"
+            )
+            sec_parts.append(_html_table(ph_headers, ph_rows))
     sec_parts.append("</section>")
     return "".join(sec_parts)
 
@@ -697,6 +855,8 @@ def _compose_html_report(
     svg_transitions: str = "",
     svg_elo: str = "",
     svg_dominance_network: str = "",
+    svg_rank_stability: str = "",
+    svg_cohort_bars: str = "",
     svg_usv: str = "",
     kinematics_plots: Optional[Mapping[str, Optional[str]]] = None,
 ) -> str:
@@ -769,6 +929,13 @@ def _compose_html_report(
                 sections.get("social_hierarchy"),
                 svg_elo=svg_elo,
                 svg_dominance_network=svg_dominance_network,
+                stability=sections.get("hierarchy_stability"),
+                confound_audit=sections.get("confound_audit"),
+                svg_rank_stability=svg_rank_stability,
+            ),
+            _render_cohort_section(
+                sections.get("cohort_analysis"),
+                svg_cohort_bars=svg_cohort_bars,
             ),
             _render_usv_section(sections.get("usv_coupling"), svg_usv=svg_usv),
             _render_arrive_section(payload.get("arrive_provenance")),

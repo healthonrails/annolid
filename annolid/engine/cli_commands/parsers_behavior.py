@@ -1032,6 +1032,21 @@ def _register_boris_glitter_report_subparsers(
         help="Monte Carlo permutations for Section 5 transition significance (default: 200; 0 disables).",
     )
     report_p.add_argument(
+        "--interactions-csv",
+        default=None,
+        help="Optional directed interactions CSV (winner/loser) to embed Social Hierarchy SVGs and tables.",
+    )
+    report_p.add_argument(
+        "--rankings-csv",
+        default=None,
+        help="Optional wide/long multi-assay or multi-day rankings CSV to embed the Rank Stability Heatmap SVG.",
+    )
+    report_p.add_argument(
+        "--cohort-manifest",
+        default=None,
+        help="Optional cohort manifest CSV/JSON to embed group comparisons and Tukey-Kramer/Dunn-Holm post-hoc tables.",
+    )
+    report_p.add_argument(
         "--xlsx",
         action="store_true",
         help="Also write a multi-sheet analysis_workbook.xlsx in the report output directory.",

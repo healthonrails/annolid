@@ -894,6 +894,23 @@ class AnnolidUnifiedReportTool(_SandboxedAnalyticsTool):
                 },
                 "schema_path": {"type": "string"},
                 "pose_schema_path": {"type": "string"},
+                "interactions_csv": {
+                    "type": "string",
+                    "description": "Optional directed interactions CSV (winner/loser) for Social Hierarchy SVGs and tables.",
+                },
+                "rankings_csv": {
+                    "type": "string",
+                    "description": "Optional wide/long multi-assay or multi-day rankings CSV for Rank Stability Heatmap SVG.",
+                },
+                "cohort_manifest": {
+                    "type": "string",
+                    "description": "Optional cohort manifest CSV/JSON for Cohort Comparisons and Tukey-Kramer/Dunn-Holm post-hoc tables.",
+                },
+                "export_xlsx": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Also export a multi-sheet analysis_workbook.xlsx.",
+                },
                 "fps": {"type": "number", "exclusiveMinimum": 0},
                 "px_per_cm": {"type": "number", "exclusiveMinimum": 0},
                 "title": {"type": "string"},
@@ -912,6 +929,15 @@ class AnnolidUnifiedReportTool(_SandboxedAnalyticsTool):
         cal_p = self._opt_read_path(kwargs.get("calibration_json"))
         schema_p = self._opt_read_path(kwargs.get("schema_path"))
         pose_p = self._opt_read_path(kwargs.get("pose_schema_path"))
+        inter_p = self._opt_read_path(kwargs.get("interactions_csv"))
+        rank_p = self._opt_read_path(kwargs.get("rankings_csv"))
+        cohort_m = self._opt_read_path(kwargs.get("cohort_manifest"))
+        if cohort_m is not None:
+            from annolid.behavior.cohort import load_cohort_manifest
+
+            for spec in load_cohort_manifest(cohort_m):
+                self._read_path(str(spec.events_csv))
+        export_xlsx = bool(kwargs.get("export_xlsx", False))
         fps = float(kwargs["fps"]) if kwargs.get("fps") is not None else None
         px_cm = (
             float(kwargs["px_per_cm"]) if kwargs.get("px_per_cm") is not None else None
@@ -927,6 +953,10 @@ class AnnolidUnifiedReportTool(_SandboxedAnalyticsTool):
             cal_p,
             schema_p,
             pose_p,
+            inter_p,
+            rank_p,
+            cohort_m,
+            export_xlsx,
             fps,
             px_cm,
             title,
@@ -942,6 +972,10 @@ class AnnolidUnifiedReportTool(_SandboxedAnalyticsTool):
         cal_p: Optional[Path],
         schema_p: Optional[Path],
         pose_p: Optional[Path],
+        inter_p: Optional[Path],
+        rank_p: Optional[Path],
+        cohort_m: Optional[Path],
+        export_xlsx: bool,
         fps: Optional[float],
         px_cm: Optional[float],
         title: Optional[str],
@@ -958,6 +992,10 @@ class AnnolidUnifiedReportTool(_SandboxedAnalyticsTool):
                 calibration_path=cal_p,
                 schema_path=schema_p,
                 pose_schema_path=pose_p,
+                interactions_csv=inter_p,
+                rankings_csv=rank_p,
+                cohort_manifest=cohort_m,
+                export_xlsx=export_xlsx,
                 fps=fps,
                 px_per_cm=px_cm,
                 title=title,
@@ -975,6 +1013,9 @@ class AnnolidUnifiedReportTool(_SandboxedAnalyticsTool):
                 "html_report": str(artifacts.html_path),
                 "markdown_report": str(artifacts.markdown_path),
                 "json_report": str(artifacts.json_path),
+                "xlsx_workbook": str(artifacts.xlsx_path)
+                if artifacts.xlsx_path
+                else None,
                 "sections_present": [
                     k
                     for k, v in (artifacts.payload.get("sections") or {}).items()
