@@ -71,6 +71,7 @@ class AnnolidRunTool(FunctionTool):
             "analyze",
             "build-regression",
             "bundle",
+            "burn-captions",
             "delete",
             "download",
             "eval",
@@ -84,6 +85,7 @@ class AnnolidRunTool(FunctionTool):
             "iterate",
             "login",
             "logout",
+            "merge",
             "migrate",
             "mount-drive",
             "narrate",
@@ -92,9 +94,12 @@ class AnnolidRunTool(FunctionTool):
             "predict",
             "publish",
             "pull",
+            "receipt-approve",
             "refresh",
             "remove",
             "render",
+            "repurpose",
+            "repurpose-chapters",
             "rollback",
             "run",
             "sample",
@@ -105,6 +110,7 @@ class AnnolidRunTool(FunctionTool):
             "speak",
             "stop",
             "train",
+            "trim-silence",
             "upsert",
             "use",
             "write",
@@ -271,7 +277,9 @@ class AnnolidRunTool(FunctionTool):
         {
             "--base-weights",
             "--bib-file",
+            "--bundle-dir",
             "--calibration",
+            "--captions",
             "--checkpoint",
             "--config",
             "--connectome",
@@ -284,6 +292,7 @@ class AnnolidRunTool(FunctionTool):
             "--from-doc",
             "--gt-labelme-dir",
             "--input",
+            "--inputs",
             "--manifest",
             "--metadata-csv",
             "--ndjson",
@@ -292,6 +301,7 @@ class AnnolidRunTool(FunctionTool):
             "--preview",
             "--prompt",
             "--real-labeled-dir",
+            "--receipt",
             "--run-config",
             "--schema",
             "--script",
@@ -865,6 +875,114 @@ class AnnolidRunTool(FunctionTool):
                     validator._validate_spec_read_boundaries(
                         spec_obj, base_dir=spec_resolved.parent
                     )
+
+        if subcommand == "video-studio":
+            verb = str(tokens[1] if len(tokens) > 1 else "").strip().lower()
+            bundle_raw = ""
+            out_dir_raw = ""
+            receipt_raw = ""
+            check_inputs_flag = any(
+                self._matches_specific_long_flag(flag, "--check-inputs", has_eq=has_eq)
+                for flag, has_eq in flag_pairs
+            )
+            i = 1
+            while i < len(tokens):
+                tok = tokens[i]
+                if tok == "--":
+                    break
+                if not tok.startswith("-"):
+                    i += 1
+                    continue
+                flag_part, has_eq, inline_val = tok.partition("=")
+                flag_low = flag_part.lower()
+                if self._matches_specific_long_flag(
+                    flag_low, "--inputs", has_eq=has_eq
+                ):
+                    if has_eq:
+                        _check_candidate(inline_val, write_target=False)
+                        i += 1
+                    else:
+                        j = i + 1
+                        while j < len(tokens) and not tokens[j].startswith("-"):
+                            _check_candidate(tokens[j], write_target=False)
+                            j += 1
+                        i = j
+                    continue
+                val = (
+                    inline_val
+                    if has_eq
+                    else (tokens[i + 1] if i + 1 < len(tokens) else "")
+                )
+                if self._matches_specific_long_flag(
+                    flag_low, "--bundle-dir", has_eq=has_eq
+                ):
+                    bundle_raw = val
+                    if val:
+                        _check_candidate(val, write_target=False)
+                elif self._matches_specific_long_flag(
+                    flag_low, "--out-dir", has_eq=has_eq
+                ):
+                    out_dir_raw = val
+                    if val:
+                        _check_candidate(val, write_target=True)
+                elif self._matches_specific_long_flag(
+                    flag_low, "--receipt", has_eq=has_eq
+                ):
+                    receipt_raw = val
+                    if val:
+                        _check_candidate(val, write_target=(verb == "receipt-approve"))
+                i += 1 if has_eq else (2 if val else 1)
+
+            if verb == "repurpose-chapters" and bundle_raw:
+                bundle_cand = Path(bundle_raw).expanduser()
+                bundle_resolved = (
+                    bundle_cand
+                    if bundle_cand.is_absolute()
+                    else (base_dir / bundle_cand)
+                ).resolve()
+                if bundle_resolved.is_dir():
+                    for cand in (
+                        bundle_resolved / "voiceover" / "timeline.json",
+                        bundle_resolved / "voiceover" / "voiceover_manifest.json",
+                        bundle_resolved / "captions.srt",
+                        bundle_resolved / "voiceover" / "captions.srt",
+                        *(
+                            p
+                            for p in sorted(bundle_resolved.glob("*.mp4"))
+                            if not p.name.startswith(".")
+                        ),
+                    ):
+                        if cand.exists() or cand.is_symlink():
+                            _check_candidate(str(cand), write_target=False)
+                if not out_dir_raw:
+                    _check_candidate(
+                        str(bundle_resolved / "repurposed"), write_target=True
+                    )
+            if verb == "receipt-verify" and receipt_raw:
+                rec_cand = Path(receipt_raw).expanduser()
+                rec_resolved = (
+                    rec_cand if rec_cand.is_absolute() else (base_dir / rec_cand)
+                ).resolve()
+                if rec_resolved.is_file():
+                    try:
+                        rec_data = json.loads(rec_resolved.read_text(encoding="utf-8"))
+                    except (OSError, json.JSONDecodeError):
+                        rec_data = {}
+                    groups = (
+                        ("outputs", "inputs") if check_inputs_flag else ("outputs",)
+                    )
+                    for group in groups:
+                        for entry in rec_data.get(group) or ():
+                            ep = str((entry or {}).get("path") or "").strip()
+                            if not ep:
+                                continue
+                            cand = Path(ep).expanduser()
+                            full = (
+                                cand.resolve()
+                                if cand.is_absolute()
+                                else (rec_resolved.parent / cand).resolve()
+                            )
+                            _check_candidate(str(full), write_target=False)
 
     _RUN_CONFIG_WRITE_KEYS = frozenset(
         {

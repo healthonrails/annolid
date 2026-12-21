@@ -151,6 +151,14 @@ class AnnolidExplainerVideoTool(FunctionTool):
                     "maximum": 60,
                     "description": "Optional FPS override.",
                 },
+                "deep_verify": {
+                    "type": "boolean",
+                    "description": "Run deep FFmpeg quality gates (EBU R128, black/freeze/silence, A/V drift).",
+                },
+                "overwrite": {
+                    "type": "boolean",
+                    "description": "Allow replacing an existing output MP4 (default: true for render).",
+                },
             },
             "required": ["action"],
         }
@@ -292,6 +300,8 @@ class AnnolidExplainerVideoTool(FunctionTool):
                         else None
                     ),
                     fps=int(kwargs["fps"]) if kwargs.get("fps") is not None else None,
+                    deep_verify=bool(kwargs.get("deep_verify", False)),
+                    overwrite=bool(kwargs.get("overwrite", True)),
                 )
                 return json.dumps(res.to_dict(), indent=2, ensure_ascii=False)
 

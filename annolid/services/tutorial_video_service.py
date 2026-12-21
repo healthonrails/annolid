@@ -67,10 +67,22 @@ class VideoVerificationReport:
     mean_volume_db: float | None = None
     max_volume_db: float | None = None
     clipping_warning: bool = False
+    quality_profile: str | None = None
+    quality_score: int | None = None
+    integrated_lufs: float | None = None
+    loudness_range_lu: float | None = None
+    true_peak_dbtp: float | None = None
+    av_drift_s: float | None = None
+    black_segments: list[dict[str, float]] = field(default_factory=list)
+    freeze_segments: list[dict[str, float]] = field(default_factory=list)
+    silence_segments: list[dict[str, float]] = field(default_factory=list)
+    gates: list[dict[str, Any]] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    recommendations: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "ok": bool(self.ok),
             "video_path": str(self.video_path),
             "video_codec": self.video_codec,
@@ -91,6 +103,24 @@ class VideoVerificationReport:
             "clipping_warning": bool(self.clipping_warning),
             "errors": list(self.errors),
         }
+        if self.quality_profile is not None or self.gates:
+            payload.update(
+                {
+                    "quality_profile": self.quality_profile,
+                    "quality_score": self.quality_score,
+                    "integrated_lufs": self.integrated_lufs,
+                    "loudness_range_lu": self.loudness_range_lu,
+                    "true_peak_dbtp": self.true_peak_dbtp,
+                    "av_drift_s": self.av_drift_s,
+                    "black_segments": list(self.black_segments),
+                    "freeze_segments": list(self.freeze_segments),
+                    "silence_segments": list(self.silence_segments),
+                    "gates": list(self.gates),
+                    "warnings": list(self.warnings),
+                    "recommendations": list(self.recommendations),
+                }
+            )
+        return payload
 
 
 @dataclass
@@ -137,6 +167,7 @@ class TutorialVideoBuildResult:
     x_post_path: Path | None = None
     readme_path: Path | None = None
     verification: VideoVerificationReport | None = None
+    receipt_path: Path | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -158,6 +189,7 @@ class TutorialVideoBuildResult:
             else None,
             "x_post_path": str(self.x_post_path) if self.x_post_path else None,
             "readme_path": str(self.readme_path) if self.readme_path else None,
+            "receipt_path": str(self.receipt_path) if self.receipt_path else None,
             "verification": self.verification.to_dict() if self.verification else None,
         }
 
@@ -434,8 +466,55 @@ def verify_tutorial_video(
     video_path: str | Path,
     *,
     timeout_s: int = 45,
+    quality_profile: str | None = None,
+    deep_checks: bool = False,
 ) -> VideoVerificationReport:
-    """Verify rendered MP4 streams with ``ffprobe`` and loudness with ``ffmpeg volumedetect``."""
+    """Verify rendered MP4 streams with ``ffprobe`` and loudness (plus optional deep quality gates)."""
+    if deep_checks or quality_profile is not None:
+        from annolid.services.video_quality import run_video_quality_gates
+
+        deep = run_video_quality_gates(
+            video_path,
+            profile=quality_profile or "youtube_standard",
+            timeout_s=max(45, int(timeout_s)),
+        )
+        return VideoVerificationReport(
+            ok=deep.ok,
+            video_path=deep.video_path,
+            video_codec=deep.video_codec,
+            width=deep.width,
+            height=deep.height,
+            pix_fmt=deep.pix_fmt,
+            fps=deep.fps,
+            video_bitrate=deep.video_bitrate,
+            audio_codec=deep.audio_codec,
+            sample_rate=deep.sample_rate,
+            channels=deep.channels,
+            audio_bitrate=deep.audio_bitrate,
+            duration_s=deep.duration_s,
+            size_bytes=deep.size_bytes,
+            mean_volume_db=deep.mean_volume_db,
+            max_volume_db=deep.max_volume_db,
+            clipping_warning=deep.clipping_warning,
+            quality_profile=deep.profile,
+            quality_score=deep.quality_score,
+            integrated_lufs=deep.integrated_lufs,
+            loudness_range_lu=deep.loudness_range_lu,
+            true_peak_dbtp=deep.true_peak_dbtp,
+            av_drift_s=(
+                round(float(deep.av_drift_s), 3)
+                if deep.av_drift_s is not None
+                else None
+            ),
+            black_segments=[s.to_dict() for s in deep.black_segments],
+            freeze_segments=[s.to_dict() for s in deep.freeze_segments],
+            silence_segments=[s.to_dict() for s in deep.silence_segments],
+            gates=[g.to_dict() for g in deep.gates],
+            warnings=list(deep.warnings),
+            recommendations=list(deep.recommendations),
+            errors=list(deep.errors),
+        )
+
     target = Path(video_path).expanduser().resolve()
     report = VideoVerificationReport(ok=False, video_path=target)
     if not target.is_file():
@@ -703,6 +782,9 @@ def render_tutorial_video(
     lang: str | None = None,
     add_chimes: bool | None = None,
     verify: bool = True,
+    deep_verify: bool = False,
+    overwrite: bool = True,
+    write_receipt: bool = True,
     write_publish_copy: bool = True,
     save_resolved_spec: bool = True,
     scene_hook: SceneHook | None = None,
@@ -723,6 +805,12 @@ def render_tutorial_video(
         raise ValueError("Invalid tutorial video storyboard:\n- " + "\n- ".join(errors))
 
     out_root = Path(out_dir).expanduser().resolve()
+    target_mp4 = out_root / sanitize_output_filename(spec.output_filename)
+    if not overwrite and target_mp4.exists():
+        raise FileExistsError(
+            f"Output video already exists: {target_mp4}. "
+            "Pass overwrite=True / --overwrite to replace."
+        )
     out_root.mkdir(parents=True, exist_ok=True)
 
     saved_spec_path = spec_path
@@ -789,7 +877,13 @@ def render_tutorial_video(
 
     verification: VideoVerificationReport | None = None
     if verify:
-        verification = verify_tutorial_video(composed.video_path)
+        verification = verify_tutorial_video(
+            composed.video_path,
+            quality_profile=("silent_preview" if silent else "youtube_standard")
+            if deep_verify
+            else None,
+            deep_checks=deep_verify,
+        )
 
     publish_res: PublishBundleResult | None = None
     if write_publish_copy:
@@ -803,6 +897,59 @@ def render_tutorial_video(
             ),
             video_size_bytes=composed.size_bytes,
         )
+
+    receipt_path: Path | None = None
+    if write_receipt:
+        from annolid.services.video_quality import (
+            build_video_receipt,
+            write_video_receipt,
+        )
+
+        receipt_inputs: list[tuple[str, str | Path]] = []
+        if saved_spec_path is not None and saved_spec_path.is_file():
+            receipt_inputs.append(("storyboard", saved_spec_path))
+        receipt_inputs.append(("master_audio", vo.master_audio_path))
+        receipt_outputs: list[tuple[str, str | Path]] = [
+            ("rendered_video", composed.video_path),
+            ("thumbnail", composed.thumbnail_path),
+        ]
+        if captions_dest is not None and captions_dest.is_file():
+            receipt_outputs.append(("captions_srt", captions_dest))
+        receipt = build_video_receipt(
+            workflow="tutorial_video",
+            intent=f"Render tutorial video '{spec.title}' ({len(spec.scenes)} scenes)",
+            base_dir=out_root,
+            inputs=receipt_inputs,
+            outputs=receipt_outputs,
+            operations=[
+                {
+                    "op": "voiceover",
+                    "silent": bool(silent),
+                    "reuse_voiceover": bool(reuse_voiceover),
+                    "voice_description": vo.voice_description,
+                },
+                {
+                    "op": "compose_tutorial_video",
+                    "width": spec.width,
+                    "height": spec.height,
+                    "fps": spec.fps,
+                    "theme": spec.theme,
+                    "scenes_count": len(spec.scenes),
+                },
+            ],
+            guardrails={
+                "overwrite": bool(overwrite),
+                "deep_verify": bool(deep_verify),
+                "storyboard_validated": True,
+            },
+            quality=verification.to_dict() if verification is not None else None,
+            review_artifacts={
+                "thumbnail": str(composed.thumbnail_path),
+                "qa_stills": [str(p) for p in composed.qa_stills],
+                "captions_srt": str(captions_dest) if captions_dest else None,
+            },
+        )
+        receipt_path = write_video_receipt(receipt, out_root / "video_receipt.json")
 
     return TutorialVideoBuildResult(
         output_dir=out_root,
@@ -823,6 +970,7 @@ def render_tutorial_video(
         x_post_path=publish_res.x_post_path if publish_res else None,
         readme_path=publish_res.readme_path if publish_res else None,
         verification=verification,
+        receipt_path=receipt_path,
     )
 
 

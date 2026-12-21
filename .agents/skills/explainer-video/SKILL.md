@@ -186,3 +186,10 @@ Pair `explainer_video_kit` with `annolid.services.cinema_video_kit` for 3D digit
 - `VideoClipReader` & `CinemaAssetStore`, `draw_cover_image`, `draw_contain_image`, `draw_vignette`, `draw_glass_box`, `draw_cinema_badge`, `draw_cinema_lower_third`, `draw_callout_chip`, `draw_chapter_bar`, `draw_wipe_comparison`, `draw_audio_spectrum`.
 - `synthesize_studio_soundtrack(..., energy="documentary" | "sizzle")`, `mix_voiceover_with_ducked_music(...)`, `encode_cinema_video_two_pass(...)`, `write_cinema_publish_bundle(...)`.
 - `annolid.simulation.mouse_cinema_capture` for deterministic 30 FPS WebGL + MuJoCo clips.
+
+## 6. Post-Render Quality Gates, Video Receipts & Multi-Format Repurposing (`annolid-run video-studio`)
+
+Every render automatically writes a verifiable `video_receipt.json` (SHA-256 input/output digests, operation trail, quality report, and `human_review.status: "pending"` checkpoint). Use `annolid-run video-studio` (or Bot tool `annolid_video_studio`) for guardrailed post-production:
+- **Deep Quality Gates (`qc`)**: `annolid-run video-studio qc --video <mp4> --quality-profile dark_lecture` (EBU R128 integrated LUFS/LRA/True Peak, `blackdetect`, `freezedetect`, `silencedetect`, A/V sync drift, 0–100 scorecard). Pass `--deep-verify` / `--no-overwrite` during render for fail-closed checks.
+- **Shorts / Reels / TikTok / Square Repurposing (`repurpose`, `repurpose-chapters`)**: Slice rendered chapters from `voiceover/timeline.json` into 9:16 or 1:1 clips (`letterbox_blur` for math/slides, `center_crop`, or `motion_track` damped subject tracking) with safe-area burned-in captions (`pill` | `minimal` | `karaoke`, zero-`libass` Qt fallback) and a `*_safe_area_preview.jpg` UI overlay still.
+- **Dead-Air Cleanup, Safe Merge & Receipt Audit**: `trim-silence` (`--dry-run` first), `merge` (preflight resolution/FPS/audio normalization + optional crossfade), `receipt-verify`, and `receipt-approve --reviewer <name>`.

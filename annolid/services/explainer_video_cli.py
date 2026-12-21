@@ -221,6 +221,8 @@ def _cmd_render(args: argparse.Namespace) -> int:
         crf=args.crf,
         preset=args.preset,
         verify=not bool(args.no_verify),
+        deep_verify=bool(args.deep_verify),
+        overwrite=not bool(args.no_overwrite),
         progress_callback=_cb,
     )
     if args.json:
@@ -236,6 +238,8 @@ def _cmd_render(args: argparse.Namespace) -> int:
         print(f"  Captions  : {result.captions_path}")
         print(f"  YouTube   : {result.youtube_description_path}")
         print(f"  X Post    : {result.x_post_path}")
+        if result.receipt_path:
+            print(f"  Receipt   : {result.receipt_path}")
     if result.verification is not None and not result.verification.ok:
         return 1
     return 0
@@ -370,6 +374,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_ren.add_argument("--preset", default="medium", help="FFmpeg x264 preset.")
     p_ren.add_argument(
         "--no-verify", action="store_true", help="Skip ffprobe/loudness verification."
+    )
+    p_ren.add_argument(
+        "--deep-verify",
+        action="store_true",
+        help="Run deep FFmpeg quality gates (EBU R128, black/freeze/silence, A/V drift).",
+    )
+    p_ren.add_argument(
+        "--no-overwrite",
+        action="store_true",
+        help="Fail closed if the destination MP4 already exists.",
     )
     _add_voice_args(p_ren)
     p_ren.add_argument("--json", action="store_true", help="Output JSON.")

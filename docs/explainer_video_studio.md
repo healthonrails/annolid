@@ -85,6 +85,33 @@ For bespoke animations in Python, import directly from `annolid.services.explain
 
 ---
 
+## Post-Render Quality Gates, Video Receipts & Multi-Format Repurposing
+
+Every completed render writes a verifiable `video_receipt.json` containing SHA-256 digests of inputs and outputs, pipeline operations, quality results, and a `human_review.status: "pending"` checkpoint.
+
+Use `annolid-run video-studio` (or the sandboxed `annolid_video_studio` Bot tool) for local-first post-production:
+
+```bash
+# Inspect platform presets (YouTube 1080p, Shorts, TikTok, Reels, X Square) & QC profiles
+annolid-run video-studio presets
+
+# Run deep FFmpeg quality gates (EBU R128 loudness, true peak, black/freeze/silence, A/V drift)
+annolid-run video-studio qc --video output/videos/softmax_3b1b/softmax_3b1b.mp4 --quality-profile dark_lecture
+
+# Repurpose chapters into 9:16 Shorts with safe-area burned captions & safe-area QA preview still
+annolid-run video-studio repurpose-chapters \
+  --bundle-dir output/videos/softmax_3b1b \
+  --platform youtube_shorts \
+  --framing letterbox_blur \
+  --caption-style karaoke
+
+# Verify SHA-256 provenance and record human review approval before publishing
+annolid-run video-studio receipt-verify --receipt output/videos/softmax_3b1b/video_receipt.json
+annolid-run video-studio receipt-approve --receipt output/videos/softmax_3b1b/video_receipt.json --reviewer "editor"
+```
+
+---
+
 ## Using With Annolid Bot
 
-Annolid exposes the sandboxed `annolid_explainer_video` tool (`list_templates`, `scaffold`, `validate`, `preview`, `render`) and the built-in `explainer-video` skill. For screenshot-based GUI walkthroughs, see [Tutorial Video Studio](tutorial_video_studio.md).
+Annolid exposes the sandboxed `annolid_explainer_video` tool (`list_templates`, `scaffold`, `validate`, `preview`, `render`) alongside `annolid_video_studio` (`list_presets`, `qc`, `repurpose`, `repurpose_chapters`, `burn_captions`, `trim_silence`, `merge`, `verify_receipt`, `approve_receipt`) and the built-in `explainer-video` skill. For screenshot-based GUI walkthroughs, see [Tutorial Video Studio](tutorial_video_studio.md).

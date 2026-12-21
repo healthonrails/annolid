@@ -54,8 +54,13 @@ annolid-run explainer-video templates
 annolid-run explainer-video scaffold --preset softmax_3b1b --write-script --out output/videos/softmax_3b1b/storyboard.json
 annolid-run explainer-video validate --spec output/videos/softmax_3b1b/storyboard.json
 annolid-run explainer-video preview --spec output/videos/softmax_3b1b/storyboard.json --out-dir output/videos/softmax_3b1b --per-beat
-annolid-run explainer-video render --spec output/videos/softmax_3b1b/storyboard.json --out-dir output/videos/softmax_3b1b --reuse-voiceover --per-beat
+annolid-run explainer-video render --spec output/videos/softmax_3b1b/storyboard.json --out-dir output/videos/softmax_3b1b --reuse-voiceover --per-beat --deep-verify
+annolid-run video-studio qc --video output/videos/softmax_3b1b/softmax_3b1b.mp4 --quality-profile dark_lecture
+annolid-run video-studio repurpose-chapters --bundle-dir output/videos/softmax_3b1b --platform youtube_shorts --caption-style karaoke
+annolid-run video-studio receipt-verify --receipt output/videos/softmax_3b1b/video_receipt.json
 ```
+
+Every completed render writes a SHA-256 `video_receipt.json` with `human_review.status: "pending"`. Use `annolid_video_studio` (or `annolid-run video-studio`) for deep FFmpeg quality gates (`qc`), Shorts/Reels/TikTok/Square chapter repurposing with platform safe-area previews & burned captions (`repurpose`, `repurpose_chapters`, `burn_captions`), dead-air trimming (`trim_silence`), preflight-checked clip merges (`merge`), and receipt verification/approval (`verify_receipt`, `approve_receipt`).
 
 For bespoke custom animations in Python, import reusable primitives from `annolid.services.explainer_video_kit` (`run_explainer_cli_script` with `--check-tts` / `--qa-only --qa-per-beat --silent` and `extra_pronunciations={...}`, `ValueTracker`, `Camera2D`, `NumberPlane`, `draw_function_graph`, `draw_scatter_with_fit`, `draw_heatmap_panel`, `draw_1d_signal_card`, `draw_dual_signal_compare_card`, `draw_vector_field_2d`, `draw_portrait_medallion`, `draw_archival_plate`, `draw_story_cameo`, `draw_scene_header_with_cameo`, `draw_quote_ribbon`, `draw_beat_stepper`, `draw_history_timeline`, `draw_equation_anatomy`, `draw_equation_derivation`), and keep any topic-specific custom drawing or simulation helpers local to `output/videos/<slug>/`.
 

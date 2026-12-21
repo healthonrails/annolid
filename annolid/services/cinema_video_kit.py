@@ -1362,6 +1362,9 @@ def encode_cinema_video_two_pass(
     qa_dir: str | Path | None = None,
     qa_frame_indices: Sequence[int] = (),
     verify: bool = True,
+    deep_verify: bool = False,
+    overwrite: bool = True,
+    write_receipt: bool = True,
 ) -> dict[str, Any]:
     """Render frames via ``frame_renderer(painter, frame_idx, t_sec)`` to 1080p H.264 + 48 kHz AAC."""
     import numpy as np
@@ -1373,6 +1376,10 @@ def encode_cinema_video_two_pass(
         raise RuntimeError("ffmpeg binary not found on PATH; cannot encode MP4.")
 
     out_path = Path(out_mp4).expanduser().resolve()
+    if not overwrite and out_path.exists():
+        raise FileExistsError(
+            f"Output video already exists: {out_path}. Pass overwrite=True to replace."
+        )
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_mp4 = out_path.parent / f".{out_path.stem}.pass1.part.mp4"
     total_frames = max(1, int(round(duration_s * fps)))
@@ -1489,10 +1496,53 @@ def encode_cinema_video_two_pass(
     finally:
         tmp_mp4.unlink(missing_ok=True)
 
-    ver = verify_tutorial_video(out_path) if verify else None
+    ver = (
+        verify_tutorial_video(
+            out_path,
+            quality_profile="cinema" if deep_verify else None,
+            deep_checks=deep_verify,
+        )
+        if verify
+        else None
+    )
+    receipt_path: Path | None = None
+    if write_receipt:
+        from annolid.services.video_quality import (
+            build_video_receipt,
+            write_video_receipt,
+        )
+
+        receipt = build_video_receipt(
+            workflow="cinema_video",
+            intent=f"Render cinema video '{out_path.name}' ({width}x{height} @ {fps} fps)",
+            base_dir=out_path.parent,
+            inputs=[("audio_wav", audio_wav)],
+            outputs=[("rendered_video", out_path)],
+            operations=[
+                {
+                    "op": "encode_cinema_video_two_pass",
+                    "width": int(width),
+                    "height": int(height),
+                    "fps": int(fps),
+                    "crf": int(crf),
+                    "preset": str(preset),
+                    "target_lufs": target_lufs,
+                }
+            ],
+            guardrails={
+                "overwrite": bool(overwrite),
+                "deep_verify": bool(deep_verify),
+                "quality_profile": "cinema",
+            },
+            quality=ver.to_dict() if ver is not None else None,
+        )
+        receipt_path = write_video_receipt(
+            receipt, out_path.parent / f"{out_path.stem}_receipt.json"
+        )
     return {
         "video_path": str(out_path),
         "duration_s": round(duration_s, 3),
+        "receipt_path": str(receipt_path) if receipt_path is not None else None,
         "verification": ver.to_dict() if ver is not None else None,
     }
 

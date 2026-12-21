@@ -32,6 +32,7 @@ from .research import (
 from .function_ffmpeg import VideoFFmpegProcessTool
 from .explainer_video import AnnolidExplainerVideoTool
 from .tutorial_video import AnnolidTutorialVideoTool
+from .video_studio import AnnolidVideoStudioTool
 from .function_video import (
     VideoInfoTool,
     VideoListInferenceModelsTool,
@@ -289,6 +290,7 @@ def _register_media_and_coding_tools(
         VideoFFmpegProcessTool,
         AnnolidTutorialVideoTool,
         AnnolidExplainerVideoTool,
+        AnnolidVideoStudioTool,
     ):
         register_tool(
             video_cls(

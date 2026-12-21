@@ -7,7 +7,8 @@ Every video produced through the studio automatically bundles:
 - **Broadcast MP4** (`H.264 yuv420p` + `AAC stereo 44.1 kHz`, `+faststart`) voiced with your active [Voice & Narration Studio](voice_and_narration.md) settings (Pocket Kyutai custom prompt, Kokoro, Chatterbox, or gTTS).
 - **Thumbnail** (`thumbnail.jpg`, `1280×720`) and synchronized **SRT captions** (`captions.srt`).
 - **Per-scene Visual QA stills** (`qa_stills/qa_01_*.jpg`) for rapid layout and spotlight alignment review.
-- **Automated stream & loudness audit** (`ffprobe` + `ffmpeg volumedetect`).
+- **Automated stream & loudness audit** (`ffprobe` + `ffmpeg volumedetect`, plus optional `--deep-verify` EBU R128 / black / freeze / silence / A/V-drift quality gates).
+- **Verifiable video receipt** (`video_receipt.json`) with SHA-256 input/output digests and a `human_review.status: "pending"` release checkpoint.
 - **Publishing drafts** (`youtube_description.txt` with exact `MM:SS` chapter timestamps, `x_post.txt`, and `README.txt`).
 
 ---
@@ -127,9 +128,10 @@ print(result.video_path, result.verification.to_dict())
 | `annolid-run tutorial-video scaffold` | Generate a starter or Markdown-grounded storyboard (`--from-doc`, `--out`, `--theme`). |
 | `annolid-run tutorial-video validate` | Validate storyboard schema, spotlight bounds, and media paths (`--spec`). |
 | `annolid-run tutorial-video narrate` | Synthesize narration clips, `master_audio.wav`, and `captions.srt` only. |
-| `annolid-run tutorial-video render` | Full workflow: voiceover + MP4 + thumbnail + QA stills + verification + YouTube/X drafts. |
-| `annolid-run tutorial-video verify` | Run `ffprobe` and `volumedetect` loudness check on any MP4 (`--video`). |
+| `annolid-run tutorial-video render` | Full workflow: voiceover + MP4 + thumbnail + QA stills + verification + `video_receipt.json` + YouTube/X drafts (supports `--deep-verify`, `--no-overwrite`). |
+| `annolid-run tutorial-video verify` | Run `ffprobe` and loudness check (plus `--deep` / `--quality-profile` quality gates) on any MP4 (`--video`). |
 | `annolid-run tutorial-video publish` | Regenerate `youtube_description.txt`, `x_post.txt`, and `README.txt` from timings. |
+| `annolid-run video-studio <cmd>` | Guardrailed post-production: `presets`, `qc`, `repurpose`, `repurpose-chapters`, `burn-captions`, `trim-silence`, `merge`, `receipt-verify`, `receipt-approve`. |
 
 ---
 

@@ -243,6 +243,7 @@ class ExplainerVideoResult:
     verification: VideoVerificationReport | None = None
     beat_qa_stills: list[Path] = field(default_factory=list)
     contact_sheets: list[Path] = field(default_factory=list)
+    receipt_path: Path | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -261,6 +262,7 @@ class ExplainerVideoResult:
             "youtube_description_path": str(self.youtube_description_path),
             "x_post_path": str(self.x_post_path) if self.x_post_path else None,
             "readme_path": str(self.readme_path),
+            "receipt_path": str(self.receipt_path) if self.receipt_path else None,
             "verification": self.verification.to_dict() if self.verification else None,
         }
 
@@ -601,13 +603,21 @@ def render_explainer_video(
     xfade_s: float = DEFAULT_XFADE_S,
     target_lufs: float | None = -16.0,
     verify: bool = True,
+    deep_verify: bool = False,
+    overwrite: bool = True,
+    write_receipt: bool = True,
     progress_callback: Callable[[str], None] | None = None,
 ) -> ExplainerVideoResult:
     """End-to-end beat-synced explainer video render inheriting Annolid voice defaults."""
     out_root = Path(out_dir).expanduser().resolve()
-    out_root.mkdir(parents=True, exist_ok=True)
     safe_name = sanitize_output_filename(output_filename)
     out_mp4 = out_root / safe_name
+    if not qa_only and not overwrite and out_mp4.exists():
+        raise FileExistsError(
+            f"Output video already exists: {out_mp4}. "
+            "Pass overwrite=True / --overwrite to replace."
+        )
+    out_root.mkdir(parents=True, exist_ok=True)
 
     scene_specs = _coerce_scene_specs(scenes)
     missing_renderers = [sc.id for sc in scene_specs if sc.id not in scene_renderers]
@@ -917,7 +927,72 @@ def render_explainer_video(
     finally:
         tmp_mp4.unlink(missing_ok=True)
 
-    verification = verify_tutorial_video(out_mp4) if verify else None
+    verification = (
+        verify_tutorial_video(
+            out_mp4,
+            quality_profile=("silent_preview" if silent else "dark_lecture")
+            if deep_verify
+            else None,
+            deep_checks=deep_verify,
+        )
+        if verify
+        else None
+    )
+
+    receipt_path: Path | None = None
+    if write_receipt:
+        from annolid.services.video_quality import (
+            build_video_receipt,
+            write_video_receipt,
+        )
+
+        rec_outputs: list[tuple[str, str | Path]] = [("rendered_video", out_mp4)]
+        if thumb_path is not None and thumb_path.is_file():
+            rec_outputs.append(("thumbnail", thumb_path))
+        if narration.captions_path.is_file():
+            rec_outputs.append(("captions_srt", narration.captions_path))
+        receipt = build_video_receipt(
+            workflow="explainer_video",
+            intent=f"Render explainer video '{title}' ({len(t_scenes)} scenes)",
+            base_dir=out_root,
+            inputs=[
+                ("timeline", narration.timeline_path),
+                ("master_audio", narration.master_audio_path),
+            ],
+            outputs=rec_outputs,
+            operations=[
+                {
+                    "op": "synthesize_beat_narration",
+                    "silent": bool(silent),
+                    "reuse_voiceover": bool(reuse_voiceover),
+                    "voice_description": narration.voice_description,
+                },
+                {
+                    "op": "encode_explainer_two_pass",
+                    "width": CANVAS_W,
+                    "height": CANVAS_H,
+                    "fps": int(fps),
+                    "crf": int(crf),
+                    "preset": str(preset),
+                    "target_lufs": target_lufs if not silent else None,
+                    "scenes_count": len(t_scenes),
+                },
+            ],
+            guardrails={
+                "overwrite": bool(overwrite),
+                "deep_verify": bool(deep_verify),
+                "quality_profile": "silent_preview" if silent else "dark_lecture",
+            },
+            quality=verification.to_dict() if verification is not None else None,
+            review_artifacts={
+                "thumbnail": str(thumb_path) if thumb_path else None,
+                "qa_stills": [str(p) for p in qa_paths],
+                "contact_sheets": [str(p) for p in contact_sheets],
+                "captions_srt": str(narration.captions_path),
+            },
+        )
+        receipt_path = write_video_receipt(receipt, out_root / "video_receipt.json")
+
     return ExplainerVideoResult(
         output_dir=out_root,
         video_path=out_mp4,
@@ -934,6 +1009,7 @@ def render_explainer_video(
         verification=verification,
         beat_qa_stills=beat_qa_paths,
         contact_sheets=contact_sheets,
+        receipt_path=receipt_path,
     )
 
 
@@ -1070,6 +1146,16 @@ def run_explainer_cli_script(
     parser.add_argument("--fps", type=int, default=DEFAULT_FPS, help="Video FPS.")
     parser.add_argument("--crf", type=int, default=18, help="H.264 CRF quality.")
     parser.add_argument("--preset", default="medium", help="FFmpeg x264 preset.")
+    parser.add_argument(
+        "--deep-verify",
+        action="store_true",
+        help="Run deep FFmpeg quality gates (EBU R128, black/freeze/silence, A/V drift).",
+    )
+    parser.add_argument(
+        "--no-overwrite",
+        action="store_true",
+        help="Fail closed instead of overwriting an existing rendered MP4.",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     audit = audit_scene_beats(scenes)
@@ -1159,6 +1245,8 @@ def run_explainer_cli_script(
         fps=int(args.fps),
         crf=int(args.crf),
         preset=str(args.preset),
+        deep_verify=bool(args.deep_verify),
+        overwrite=not bool(args.no_overwrite),
         progress_callback=lambda msg: print(msg, flush=True),
     )
     print(json.dumps(result.to_dict(), indent=2, ensure_ascii=False))

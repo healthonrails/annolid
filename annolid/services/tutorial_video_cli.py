@@ -222,6 +222,8 @@ def _cmd_render(args: argparse.Namespace) -> int:
         lang=args.lang,
         add_chimes=False if args.no_chimes else None,
         verify=not bool(args.skip_verify),
+        deep_verify=bool(args.deep_verify),
+        overwrite=not bool(args.no_overwrite),
         write_publish_copy=not bool(args.no_publish),
         progress_callback=_cb,
     )
@@ -242,6 +244,8 @@ def _cmd_render(args: argparse.Namespace) -> int:
             print(f"  YouTube   : {result.youtube_description_path}")
         if result.x_post_path:
             print(f"  X Post    : {result.x_post_path}")
+        if result.receipt_path:
+            print(f"  Receipt   : {result.receipt_path}")
         if result.verification:
             v = result.verification
             status = "PASS" if v.ok else f"FAIL ({'; '.join(v.errors)})"
@@ -260,12 +264,21 @@ def _cmd_render(args: argparse.Namespace) -> int:
 
 
 def _cmd_verify(args: argparse.Namespace) -> int:
-    report = verify_tutorial_video(args.video)
+    report = verify_tutorial_video(
+        args.video,
+        quality_profile=args.quality_profile,
+        deep_checks=bool(args.deep) or bool(args.quality_profile),
+    )
     if args.json:
         print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
     else:
         status = "PASS" if report.ok else "FAIL"
-        print(f"Verification {status}: {report.video_path}")
+        score_str = (
+            f" [score {report.quality_score}/100, profile={report.quality_profile}]"
+            if report.quality_score is not None
+            else ""
+        )
+        print(f"Verification {status}{score_str}: {report.video_path}")
         print(
             f"  Video   : {report.video_codec} {report.width}x{report.height} "
             f"({report.pix_fmt}) @ {report.fps:.2f} FPS"
@@ -278,11 +291,22 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             f"  File    : {report.duration_s:.2f}s, "
             f"{report.size_bytes / (1024.0 * 1024.0):.2f} MB"
         )
+        if report.integrated_lufs is not None:
+            print(
+                f"  EBU R128: I={report.integrated_lufs:.1f} LUFS, "
+                f"LRA={report.loudness_range_lu} LU, TP={report.true_peak_dbtp} dBTP"
+            )
         if report.mean_volume_db is not None or report.max_volume_db is not None:
             print(
                 f"  Loudness: mean={report.mean_volume_db} dB, max={report.max_volume_db} dB "
                 f"(clipping_warning={report.clipping_warning})"
             )
+        for gate in report.gates:
+            print(
+                f"  Gate [{gate['status'].upper():4s}] {gate['name']}: {gate['detail']}"
+            )
+        for warn in report.warnings:
+            print(f"  Warning : {warn}")
         for err in report.errors:
             print(f"  Error   : {err}")
     return 0 if report.ok else 1
@@ -456,8 +480,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_ren.add_argument(
         "--skip-verify",
+        "--no-verify",
+        dest="skip_verify",
         action="store_true",
         help="Skip ffprobe and audio loudness verification after rendering.",
+    )
+    p_ren.add_argument(
+        "--deep-verify",
+        action="store_true",
+        help="Run deep FFmpeg quality gates (EBU R128, black/freeze/silence, A/V drift).",
+    )
+    p_ren.add_argument(
+        "--no-overwrite",
+        action="store_true",
+        help="Fail closed if the destination MP4 already exists.",
     )
     p_ren.add_argument(
         "--no-publish",
@@ -470,9 +506,19 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_ver = sub.add_parser(
         "verify",
-        help="Inspect rendered MP4 streams with ffprobe and measure audio loudness.",
+        help="Inspect rendered MP4 streams with ffprobe and measure audio loudness / quality gates.",
     )
     p_ver.add_argument("--video", required=True, help="Path to rendered .mp4 video.")
+    p_ver.add_argument(
+        "--deep",
+        action="store_true",
+        help="Run deep quality gates (EBU R128, blackdetect, freezedetect, silencedetect, A/V drift).",
+    )
+    p_ver.add_argument(
+        "--quality-profile",
+        default=None,
+        help="Optional quality profile (youtube_standard, dark_lecture, shorts_social, cinema, silent_preview).",
+    )
     p_ver.add_argument("--json", action="store_true", help="Output JSON.")
     p_ver.set_defaults(_fn=_cmd_verify)
 

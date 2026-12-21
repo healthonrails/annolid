@@ -177,6 +177,25 @@ class AnnolidTutorialVideoTool(FunctionTool):
                     "type": "boolean",
                     "description": "Run ffprobe + volumedetect verification after render (default: true).",
                 },
+                "deep_verify": {
+                    "type": "boolean",
+                    "description": "Run deep FFmpeg quality gates (EBU R128, black/freeze/silence, A/V drift).",
+                },
+                "quality_profile": {
+                    "type": "string",
+                    "enum": [
+                        "youtube_standard",
+                        "dark_lecture",
+                        "shorts_social",
+                        "cinema",
+                        "silent_preview",
+                    ],
+                    "description": "Optional quality gate profile (for verify).",
+                },
+                "overwrite": {
+                    "type": "boolean",
+                    "description": "Allow replacing an existing output MP4 (default: true for render).",
+                },
                 "write_publish_copy": {
                     "type": "boolean",
                     "description": "Write youtube_description.txt, x_post.txt, and README.txt (default: true).",
@@ -270,6 +289,8 @@ class AnnolidTutorialVideoTool(FunctionTool):
         lang: str | None,
         add_chimes: bool | None,
         verify: bool,
+        deep_verify: bool,
+        overwrite: bool,
         write_publish_copy: bool,
     ) -> str:
         cmd = [
@@ -306,6 +327,10 @@ class AnnolidTutorialVideoTool(FunctionTool):
             cmd.append("--no-chimes")
         if not verify:
             cmd.append("--no-verify")
+        if deep_verify:
+            cmd.append("--deep-verify")
+        if not overwrite:
+            cmd.append("--no-overwrite")
         if not write_publish_copy:
             cmd.append("--no-publish")
 
@@ -456,6 +481,8 @@ class AnnolidTutorialVideoTool(FunctionTool):
                         lang=kwargs.get("lang"),
                         add_chimes=kwargs.get("add_chimes"),
                         verify=bool(kwargs.get("verify", True)),
+                        deep_verify=bool(kwargs.get("deep_verify", False)),
+                        overwrite=bool(kwargs.get("overwrite", True)),
                         write_publish_copy=bool(kwargs.get("write_publish_copy", True)),
                     )
 
@@ -474,6 +501,8 @@ class AnnolidTutorialVideoTool(FunctionTool):
                     lang=kwargs.get("lang"),
                     add_chimes=kwargs.get("add_chimes"),
                     verify=bool(kwargs.get("verify", True)),
+                    deep_verify=bool(kwargs.get("deep_verify", False)),
+                    overwrite=bool(kwargs.get("overwrite", True)),
                     write_publish_copy=bool(kwargs.get("write_publish_copy", True)),
                 )
                 return json.dumps(res.to_dict(), indent=2, ensure_ascii=False)
@@ -485,7 +514,14 @@ class AnnolidTutorialVideoTool(FunctionTool):
                         {"ok": False, "error": "video_path is required for verify."}
                     )
                 video_path = self._check_read(raw_video)
-                report = await asyncio.to_thread(verify_tutorial_video, video_path)
+                q_profile = kwargs.get("quality_profile")
+                deep = bool(kwargs.get("deep_verify", False)) or bool(q_profile)
+                report = await asyncio.to_thread(
+                    verify_tutorial_video,
+                    video_path,
+                    quality_profile=q_profile,
+                    deep_checks=deep,
+                )
                 return json.dumps(report.to_dict(), indent=2, ensure_ascii=False)
 
             if action == "publish":

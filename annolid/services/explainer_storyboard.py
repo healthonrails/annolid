@@ -1940,6 +1940,9 @@ def render_explainer_storyboard(
     crf: int | None = None,
     preset: str = "medium",
     verify: bool = True,
+    deep_verify: bool = False,
+    overwrite: bool = True,
+    write_receipt: bool = True,
     asset_root: Path | None = None,
     progress_callback: Callable[[str], None] | None = None,
 ) -> ExplainerVideoResult:
@@ -1993,6 +1996,9 @@ def render_explainer_storyboard(
         preset=preset,
         xfade_s=float(spec.xfade_s),
         verify=verify,
+        deep_verify=deep_verify,
+        overwrite=overwrite,
+        write_receipt=write_receipt,
         progress_callback=progress_callback,
     )
 

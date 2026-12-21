@@ -954,6 +954,13 @@ def dispatch_runtime_operator_command(
 
         return int(explainer_video_cli_main(rest))
 
+    if head == "video-studio":
+        from annolid.services.video_studio_cli import (
+            main as video_studio_cli_main,
+        )
+
+        return int(video_studio_cli_main(rest))
+
     return None
 
 

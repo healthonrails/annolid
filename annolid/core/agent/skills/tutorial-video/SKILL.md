@@ -41,8 +41,9 @@ Use `annolid_tutorial_video` (or `annolid-run tutorial-video`) to turn Annolid w
    - Inspect every saved still under `<out_dir>/qa_stills/qa_*.jpg` and `<out_dir>/thumbnail.jpg` using `read_file`.
    - Check that no spotlight border cuts through UI labels, no pill clips text, and all contrast is readable.
    - If any spotlight or text needs adjustment, edit `storyboard.json` and re-render with `reuse_voiceover=true` (`--reuse-voiceover`) so TTS is skipped and the visual pass completes in seconds.
-7. **Report verified outputs**:
-   - Confirm `verification.ok == true`, report exact resolution/FPS/duration/size and loudness (`mean_volume_db`, `max_volume_db`), and link the final MP4, thumbnail, captions, QA stills, `youtube_description.txt`, and `x_post.txt`.
+7. **Report verified outputs & optional post-production**:
+   - Confirm `verification.ok == true`, report exact resolution/FPS/duration/size, loudness (`mean_volume_db`, `max_volume_db`, or EBU R128 `integrated_lufs` with `deep_verify=true`), and link the final MP4, thumbnail, captions, QA stills, `video_receipt.json` (with `human_review.status: "pending"`), `youtube_description.txt`, and `x_post.txt`.
+   - Use `annolid_video_studio` (or `annolid-run video-studio`) for deep FFmpeg quality gates (`qc`), repurposing tutorial chapters into vertical 9:16 Shorts/Reels/TikTok or 1:1 Square clips with burned safe-area captions (`repurpose`, `repurpose_chapters`, `burn_captions`), silence trimming (`trim_silence`), clip merging (`merge`), and receipt verification/approval (`verify_receipt`, `approve_receipt`).
 
 ## Repo Hygiene (No Video-Specific Writes or Commits)
 
