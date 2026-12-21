@@ -103,6 +103,7 @@ Prepare a multi-assay rank CSV (e.g. `multi_assay_ranks.csv` across `FPCT`, `Tub
 ```
 
 ### In the GUI
+
 1. Open **`Analysis → Analysis & Reporting Studio…`** (`Ctrl+Shift+R`) and select **`7. Social Hierarchy`**.
 2. Choose your directed interactions CSV (or check **`From Tracking CSV`**), add **`Multi-Assay Ranks`** (`multi_assay_ranks.csv`), and add **`Confound Audit`** (`confounds.json`).
 3. Click **`Run Social Hierarchy`** to inspect:
@@ -111,6 +112,7 @@ Prepare a multi-assay rank CSV (e.g. `multi_assay_ranks.csv` across `FPCT`, `Tub
 4. Click **`Export Bundle…`** to atomically write JSON, CSV, Elo SVG, Dominance Network SVG, Rank Stability Heatmap SVG, and `social_hierarchy_confounds.json`.
 
 ### Via CLI
+
 ```bash
 annolid-run social-hierarchy directed_interactions.csv \
     --stability-csv multi_assay_ranks.csv \
@@ -126,6 +128,7 @@ annolid-run social-hierarchy directed_interactions.csv \
 
 - **Multi-Group Post-Hoc & Excel Workbooks**: For 3+ experimental cohorts (e.g. `Control`, `SocialDefeat`, `mPFC_Silenced`), open **Analysis & Reporting Studio → Tab 6 (`6. Cohort & Transitions`)**, set **Post-Hoc** to **`Auto (Tukey + Dunn)`**, and export Excel (`.xlsx`) to write **`Group Summary`**, **`Comparisons`**, and **`Post-Hoc Comparisons`** sheets (SciPy-free Tukey-Kramer + Dunn-Holm pairwise contrasts alongside Hedges' $g$, Cliff's $\delta$, and BH-FDR $q$-values).
 - **Single-Command Unified HTML5 + Excel Report**: Combine tracking QC, zones, Social Hierarchy SVGs (Elo trajectories, dominance network, Rank Stability Heatmap), Confound Audits, and Cohort Post-Hoc tables in one self-contained `analysis_report.html` + `analysis_workbook.xlsx`:
+
   ```bash
   annolid-run report ./project_dir \
       --interactions-csv directed_interactions.csv \
@@ -134,6 +137,7 @@ annolid-run social-hierarchy directed_interactions.csv \
       --xlsx \
       --output-dir ./unified_report
   ```
+
 - **Closed-Loop Whole-Brain Circuit Perturbation**: Use `run_whole_brain_dominance_triad_experiment` (`annolid.simulation.mouse_mujoco_dominance`) to benchmark intact `whole_brain_rate_ei` vs. optogenetically silenced `whole_brain_lsnr_silenced` across counterbalanced FPCT and Tube Test triads and export `triad_interactions.csv` + `triad_session_rankings.csv` directly into `annolid-run report`:
 
 ![Closed-loop 38-region Allen whole-brain dominance perturbation across baseline intact, unilateral L-SNr silencing on Alpha, and recovery intact in MuJoCo FPCT and Tube Test](../imgs/showcase/dominance_whole_brain_perturbation.png)
