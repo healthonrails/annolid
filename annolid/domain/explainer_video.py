@@ -936,11 +936,11 @@ def _build_linear_transform_preset(
     return ExplainerStoryboardSpec(
         title=title,
         subtitle="Seeing matrix multiplication as warping space, not a grid of numbers",
-        brand_label="LINEAR ALGEBRA · 3B1B STYLE",
+        brand_label="LINEAR ALGEBRA",
         output_filename=f"{_slugify(title)}.mp4",
         palette=pal,
         description_summary=(
-            "A geometric 3Blue1Brown-inspired walkthrough of matrices as linear "
+            "A geometric visual walkthrough of matrices as linear "
             "transformations of space, determinant area scaling, and eigenvectors."
         ),
         key_takeaways=[
@@ -950,7 +950,7 @@ def _build_linear_transform_preset(
         ],
         x_hashtags=[
             "#LinearAlgebra",
-            "#3Blue1Brown",
+            "#MathExplainer",
             "#MachineLearning",
             "#Annolid",
         ],
@@ -1190,7 +1190,7 @@ def _build_gradient_descent_preset(
         output_filename=f"{_slugify(title)}.mp4",
         palette=pal,
         description_summary=(
-            "Step-by-step Andrew Ng & 3Blue1Brown visual explanation of Gradient "
+            "Step-by-step visual explanation of Gradient "
             "Descent: historical roots from Cauchy to Adam, equation anatomy, and "
             "live tangent-line dynamics."
         ),
@@ -1462,7 +1462,7 @@ def _build_concept_starter_preset(
         brand_label=f"{(topic or 'CONCEPT').upper()[:18]} · STEP BY STEP",
         output_filename=f"{_slugify(title)}.mp4",
         palette=pal,
-        description_summary=f"A 3Blue1Brown and Andrew Ng inspired step-by-step visual explainer on {title}.",
+        description_summary=f"A step-by-step visual explainer on {title}.",
         key_takeaways=[
             "Start from the real problem and historical motivation.",
             "Break the core equation into named, color-coded pieces.",
@@ -1665,11 +1665,11 @@ def _build_softmax_3b1b_preset(
     return ExplainerStoryboardSpec(
         title=title,
         subtitle="One concept per step: history, color-coded equation anatomy, live temperature dynamics & safe numerics",
-        brand_label="SOFTMAX · 3B1B + NG",
+        brand_label="SOFTMAX",
         output_filename=f"{_slugify(title)}.mp4",
         palette=pal,
         description_summary=(
-            "A 3Blue1Brown and Andrew Ng inspired concept explainer on Softmax: "
+            "A step-by-step visual concept explainer on Softmax: "
             "its 1868 Boltzmann physics origin, color-coded equation anatomy, live "
             "animated temperature dial, and step-by-step Safe Softmax derivation."
         ),
@@ -1679,7 +1679,7 @@ def _build_softmax_3b1b_preset(
             "Temperature T is a smooth dial from hard argmax (T -> 0) to uniform randomness (T -> inf).",
             "Subtracting max(z) cancels identically and prevents FP16/FP32 overflow.",
         ],
-        x_hashtags=["#Softmax", "#DeepLearning", "#3Blue1Brown", "#Annolid"],
+        x_hashtags=["#Softmax", "#DeepLearning", "#MathExplainer", "#Annolid"],
         extra_pronunciations={"Boltzmann": "Bolts-man", "Bridle": "Bry-dul"},
         characters=[
             HistoricalFigure(

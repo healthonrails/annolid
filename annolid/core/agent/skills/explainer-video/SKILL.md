@@ -31,6 +31,7 @@ Use `annolid_explainer_video` (or `annolid-run explainer-video`) to build animat
    - **Woven `characters` & `story_aside` Cameos**: Attach `story_aside` (scientist name, years, life anecdote, portrait path) directly onto `equation_anatomy`, `equation_derivation`, `intuition_visual`, and `function_dynamics` scenes so each pioneer re-appears right beside the equation their insight unlocked!
    - **Color-Coded Equation Anatomy & Live `ValueTracker` Dynamics**: Spotlight ONE colored symbol per beat with concrete numbers, and move continuous curves, slopes, warped grids, or optics benches smoothly across beats.
    - **Summary & Lineage Callbacks (`summary_takeaways`)**: Tie the pioneers' thread together under the master equation + 3 golden rules.
+   - **No External Creator Names in Viewer Output**: Never write `3B1B`, `3Blue1Brown`, `Andrew Ng`, or other style-reference names on slides, top-left `brand_label` tabs, badges, eyebrows, thumbnails, narration, captions, or publishing descriptions/hashtags — use clean topic-only labels (e.g., `brand_label="SOFTMAX"`).
 3. **Audit before rendering**:
    - `annolid_explainer_video(action="validate", spec_path="output/videos/<slug>/storyboard.json")`
 4. **Fast 1-second Visual QA + Contact Sheets**:

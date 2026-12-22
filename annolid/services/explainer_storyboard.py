@@ -770,7 +770,7 @@ def _render_intuition_visual(
         draw_callout_banner(
             p,
             QtCore.QRectF(80.0, 822.0, 1760.0, 134.0),
-            badge="ANDREW NG INTUITION",
+            badge="INTUITION & EXAMPLE",
             body=insight,
             accent=palette.green,
             progress=enter,
@@ -794,7 +794,7 @@ def _render_function_dynamics(
     acc = _resolve_accent(sc.accent, palette)
     draw_scene_header(
         p,
-        sc.eyebrow or "3B1B LIVE FUNCTION DYNAMICS",
+        sc.eyebrow or "LIVE FUNCTION DYNAMICS",
         sc.chapter_title,
         acc,
         palette=palette,
@@ -934,7 +934,7 @@ def _render_linear_transform(
     acc = _resolve_accent(sc.accent, palette)
     draw_scene_header(
         p,
-        sc.eyebrow or "3B1B LINEAR TRANSFORMATION",
+        sc.eyebrow or "LINEAR TRANSFORMATION",
         sc.chapter_title,
         acc,
         palette=palette,

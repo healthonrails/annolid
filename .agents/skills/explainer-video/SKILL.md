@@ -42,6 +42,7 @@ Never generate static walls of 6 dense bullet cards fading in at once, and **nev
    - Scientific plots, fields, and signal cards (`draw_scatter_with_fit`, `draw_heatmap_panel`, `draw_1d_signal_card`, `draw_dual_signal_compare_card`, `draw_vector_field_2d`, `draw_flow_node`, `draw_signal_flow`)
    - Smooth pan/zoom focus (`Camera2D` + `CameraState` + `camera_focus_rect`)
 7. **Pre-Flight TTS Audit + Beat-by-Beat Visual QA + Incremental TTS Caching**: Always run `--check-tts` (checks pronunciation & story pacing in 0.1s) and `qa_only=True, qa_per_beat=True, silent=True` first, inspecting EVERY `qa_stills/contact_sheet_*.jpg` + `thumbnail.jpg` with `read_file` BEFORE synthesizing or encoding! When iterating after voiceover synthesis, pass `reuse_voiceover=True` so per-beat SHA-256 content hashes (`beat_hash`) reuse unchanged WAVs and only re-synthesize edited beats.
+8. **Never Put Style-Inspiration or External Creator Names in Viewer-Facing Output**: Adopt clear visual geometry and step-by-step intuition without ever writing `3B1B`, `3Blue1Brown`, `Andrew Ng`, or similar creator/channel references onto slides, top-left `brand_label` tabs, badges, eyebrows, thumbnails, narration, captions, or YouTube/X descriptions and hashtags (it confuses viewers into thinking those creators authored the video). Use clean topic-focused labels like `brand_label="SOFTMAX"` or `brand_label="SIGMOID"`.
 
 ---
 
@@ -170,7 +171,7 @@ result = render_explainer_video(
     OUT_DIR,
     title="Sigmoid Explained Step by Step",
     output_filename="sigmoid_explained.mp4",
-    brand_label="SIGMOID · 3B1B",
+    brand_label="SIGMOID",
     palette=PAL,
     qa_only=True,          # 1s visual QA first!
     qa_per_beat=True,      # inspect qa_stills/contact_sheet_*.jpg!

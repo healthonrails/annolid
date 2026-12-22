@@ -1296,3 +1296,38 @@ def test_explainer_modules_import_lean() -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_explainer_presets_omit_external_creator_labels() -> None:
+    import re
+
+    forbidden = re.compile(r"\b(3b1b|3blue1brown|andrew\s*ng)\b", re.IGNORECASE)
+    for preset_id in (
+        "softmax_3b1b",
+        "linear_transform",
+        "gradient_descent",
+        "concept_starter",
+    ):
+        spec = build_explainer_preset(preset_id)
+        viewer_fields = [
+            spec.title,
+            spec.subtitle,
+            spec.brand_label,
+            spec.description_summary,
+            *spec.key_takeaways,
+            *spec.x_hashtags,
+        ]
+        for sc in spec.scenes:
+            viewer_fields.extend(
+                [
+                    sc.chapter_title,
+                    sc.short_tab,
+                    sc.eyebrow,
+                    *(b.caption for b in sc.beats),
+                    *(b.tts for b in sc.beats if b.tts),
+                ]
+            )
+        for text in viewer_fields:
+            assert not forbidden.search(text or ""), (
+                f"Preset {preset_id!r} leaked external creator label in: {text!r}"
+            )
