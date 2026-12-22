@@ -451,6 +451,209 @@ def _resolve_palette(palette: Any = None):
     return DARK_LECTURE_PALETTE
 
 
+def _split_inline_math_tokens(line: str) -> list[tuple[str, str]]:
+    """Split a single line into ``('text', ...)`` and ``('math', tex)`` tokens.
+
+    Unescaped ``$...$`` spans become inline LaTeX math tokens; ``\\$`` renders as
+    a literal dollar sign. Unclosed trailing ``$`` stays plain text safely.
+    """
+    tokens: list[tuple[str, str]] = []
+    buf: list[str] = []
+    i = 0
+    n = len(line)
+    while i < n:
+        if line[i] == "\\" and i + 1 < n and line[i + 1] == "$":
+            buf.append("$")
+            i += 2
+            continue
+        if line[i] == "$":
+            # Look ahead for matching unescaped closing "$"
+            j = i + 1
+            found = -1
+            while j < n:
+                if line[j] == "\\" and j + 1 < n and line[j + 1] == "$":
+                    j += 2
+                    continue
+                if line[j] == "$":
+                    found = j
+                    break
+                j += 1
+            if found != -1 and found > i + 1:
+                if buf:
+                    tokens.append(("text", "".join(buf)))
+                    buf.clear()
+                tokens.append(("math", line[i + 1 : found].strip()))
+                i = found + 1
+                continue
+        buf.append(line[i])
+        i += 1
+    if buf:
+        tokens.append(("text", "".join(buf)))
+    return tokens
+
+
+def _draw_math_rich_text_box(
+    p: Any,
+    target: Any,
+    text: str,
+    *,
+    font: Any,
+    size: int,
+    color: str,
+    align: str,
+    valign: str,
+    wrap: bool,
+    alpha: float,
+) -> None:
+    """Word-wrap mixed prose and inline ``$...$`` LaTeX/matrix tokens inside ``target``."""
+    from qtpy import QtCore, QtGui
+
+    from annolid.services.explainer_video_board import qcol, render_latex_qimage
+
+    fm = QtGui.QFontMetricsF(font)
+    line_base_h = float(fm.height()) * 1.18
+    space_w = float(fm.horizontalAdvance(" "))
+    max_w = max(24.0, float(target.width()))
+    # Match inline math cap-height harmoniously with UI pixel font size
+    math_fs = max(14, int(round(size * 1.08)))
+    math_scale = 0.46
+
+    # Build wrapped visual lines: each item is ("text", str, w, h) or ("math", QImage, w, h)
+    visual_lines: list[tuple[list[tuple[str, Any, float, float]], float, float]] = []
+    for raw_para in str(text).split("\n"):
+        if not raw_para.strip():
+            visual_lines.append(([], 0.0, line_base_h * 0.72))
+            continue
+
+        # Convert paragraph into wrappable groups (glue adjacent non-space atoms, e.g. math + trailing ',')
+        groups: list[list[tuple[str, Any, float, float]]] = []
+        cur_grp: list[tuple[str, Any, float, float]] = []
+
+        for kind, content in _split_inline_math_tokens(raw_para):
+            if kind == "math" and content:
+                im = render_latex_qimage(content, font_size=math_fs, color=color)
+                mw = float(im.width()) * math_scale
+                mh = float(im.height()) * math_scale
+                if mw > max_w and mw > 1e-3:
+                    r = max_w / mw
+                    mw *= r
+                    mh *= r
+                cur_grp.append(("math", im, mw, mh))
+            else:
+                parts = content.split(" ")
+                for pi, word in enumerate(parts):
+                    if word:
+                        cur_grp.append(
+                            (
+                                "text",
+                                word,
+                                float(fm.horizontalAdvance(word)),
+                                line_base_h,
+                            )
+                        )
+                    if pi < len(parts) - 1:
+                        if cur_grp:
+                            groups.append(list(cur_grp))
+                            cur_grp.clear()
+                        groups.append([("space", " ", space_w, line_base_h)])
+        if cur_grp:
+            groups.append(list(cur_grp))
+            cur_grp.clear()
+
+        # Greedy word wrap across atomic groups (so trailing ',' / '.' never orphans!)
+        cur_items: list[tuple[str, Any, float, float]] = []
+        cur_w = 0.0
+        cur_h = line_base_h
+        for grp in groups:
+            is_space = len(grp) == 1 and grp[0][0] == "space"
+            if is_space and not cur_items:
+                continue
+            grp_w = sum(a[2] for a in grp)
+            grp_h = max(a[3] for a in grp)
+            if wrap and cur_items and (cur_w + grp_w) > max_w + 1.0:
+                while cur_items and cur_items[-1][0] == "space":
+                    cur_w -= cur_items.pop()[2]
+                visual_lines.append((cur_items, cur_w, cur_h))
+                cur_items = []
+                cur_w = 0.0
+                cur_h = line_base_h
+                if is_space:
+                    continue
+            cur_items.extend(grp)
+            cur_w += grp_w
+            cur_h = max(cur_h, grp_h + 4.0)
+        while cur_items and cur_items[-1][0] == "space":
+            cur_w -= cur_items.pop()[2]
+        if cur_items:
+            visual_lines.append((cur_items, cur_w, cur_h))
+
+    if not visual_lines:
+        return
+
+    line_gap = max(2.0, float(size) * 0.18)
+    total_h = sum(lh for _, _, lh in visual_lines) + line_gap * max(
+        0, len(visual_lines) - 1
+    )
+    avail_h = max(12.0, float(target.height()))
+    if total_h > avail_h and len(visual_lines) > 1:
+        line_gap = max(0.0, line_gap * 0.35)
+        total_h = sum(lh for _, _, lh in visual_lines) + line_gap * max(
+            0, len(visual_lines) - 1
+        )
+    v_fit = min(1.0, avail_h / max(total_h, 1.0)) if total_h > avail_h else 1.0
+    drawn_h = total_h * v_fit
+
+    if valign == "center":
+        cur_y = float(target.top()) + (avail_h - drawn_h) * 0.5
+    elif valign == "bottom":
+        cur_y = float(target.bottom()) - drawn_h
+    else:
+        cur_y = float(target.top())
+
+    p.save()
+    p.setRenderHint(QtGui.QPainter.SmoothPixmapTransform, True)
+    p.setFont(font)
+    p.setPen(qcol(color, 1.0))
+    p.setOpacity(p.opacity() * _clamp01(alpha))
+    for items, lw, lh in visual_lines:
+        lh_s = lh * v_fit
+        lw_s = lw * v_fit
+        if align == "center":
+            cx = float(target.left()) + (float(target.width()) - lw_s) * 0.5
+        elif align == "right":
+            cx = float(target.right()) - lw_s
+        else:
+            cx = float(target.left())
+        mid_y = cur_y + lh_s * 0.5
+        for ak, aval, aw, ah in items:
+            aw_s = aw * v_fit
+            ah_s = ah * v_fit
+            if ak == "text":
+                if v_fit < 0.99:
+                    p.save()
+                    p.translate(cx, mid_y)
+                    p.scale(v_fit, v_fit)
+                    p.drawText(
+                        QtCore.QRectF(0.0, -line_base_h * 0.5, aw + 2.0, line_base_h),
+                        QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter,
+                        str(aval),
+                    )
+                    p.restore()
+                else:
+                    p.drawText(
+                        QtCore.QRectF(
+                            cx, mid_y - line_base_h * 0.5, aw + 2.0, line_base_h
+                        ),
+                        QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter,
+                        str(aval),
+                    )
+            elif ak == "math":
+                p.drawImage(QtCore.QRectF(cx, mid_y - ah_s * 0.5, aw_s, ah_s), aval)
+            cx += aw_s
+        cur_y += lh_s + line_gap * v_fit
+    p.restore()
+
+
 def draw_text_box(
     p: Any,
     rect: Any,
@@ -466,9 +669,10 @@ def draw_text_box(
     wrap: bool = True,
     alpha: float = 1.0,
     dy: float = 0.0,
+    parse_math: bool = False,
     palette: Any = None,
 ) -> None:
-    """Draw word-wrapped typography cleanly inside ``rect`` (with optional slide-in ``dy``)."""
+    """Draw word-wrapped typography cleanly inside ``rect`` (with optional inline ``$...$`` math)."""
     from qtpy import QtCore
 
     from annolid.services.explainer_video_board import make_font, qcol
@@ -476,6 +680,25 @@ def draw_text_box(
     if alpha <= 0.01 or not text:
         return
     pal = _resolve_palette(palette)
+    target = rect.translated(0.0, float(dy)) if abs(dy) > 0.01 else rect
+    font = make_font(
+        family or pal.font_ui, int(size), bold=bool(bold), italic=bool(italic)
+    )
+    if parse_math and "$" in str(text):
+        _draw_math_rich_text_box(
+            p,
+            target,
+            str(text),
+            font=font,
+            size=int(size),
+            color=color or pal.text,
+            align=align,
+            valign=valign,
+            wrap=wrap,
+            alpha=alpha,
+        )
+        return
+
     h_map = {
         "left": QtCore.Qt.AlignLeft,
         "center": QtCore.Qt.AlignHCenter,
@@ -492,13 +715,8 @@ def draw_text_box(
     if wrap:
         flags |= int(QtCore.Qt.TextWordWrap)
 
-    target = rect.translated(0.0, float(dy)) if abs(dy) > 0.01 else rect
     p.save()
-    p.setFont(
-        make_font(
-            family or pal.font_ui, int(size), bold=bool(bold), italic=bool(italic)
-        )
-    )
+    p.setFont(font)
     p.setPen(qcol(color or pal.text, alpha))
     p.drawText(target, flags, str(text))
     p.restore()
@@ -515,6 +733,7 @@ def draw_callout_banner(
     progress: float = 1.0,
     palette: Any = None,
     body_size: int = 18,
+    parse_math: bool = False,
 ) -> None:
     """Andrew Ng / 3B1B left-accented insight or historical note banner."""
     from qtpy import QtCore
@@ -632,6 +851,7 @@ def draw_callout_banner(
         size=body_size,
         bold=False,
         color=pal.text,
+        parse_math=parse_math,
         palette=pal,
     )
     p.restore()
@@ -944,10 +1164,11 @@ def draw_write_latex(
     dpi: int = 200,
     align: str = "center",
     max_width: float | None = None,
+    max_height: float | None = None,
     scale: float = 0.60,
     spark_color: str | None = None,
 ) -> Any:
-    """Manim ``Write``-inspired progressive left-to-right reveal of a LaTeX equation."""
+    """Manim ``Write``-inspired progressive left-to-right reveal of a LaTeX equation or matrix."""
     from qtpy import QtCore, QtGui
 
     from annolid.services.explainer_video_board import qcol, render_latex_qimage
@@ -959,10 +1180,13 @@ def draw_write_latex(
     img = render_latex_qimage(tex, font_size=font_size, color=color, dpi=dpi)
     dw = float(img.width()) * float(scale)
     dh = float(img.height()) * float(scale)
+    fit = 1.0
     if max_width is not None and dw > float(max_width) and dw > 1e-3:
-        ratio = float(max_width) / dw
-        dw *= ratio
-        dh *= ratio
+        fit = min(fit, float(max_width) / dw)
+    if max_height is not None and dh > float(max_height) and dh > 1e-3:
+        fit = min(fit, float(max_height) / dh)
+    dw *= fit
+    dh *= fit
 
     if align == "left":
         rx = float(x)
@@ -974,6 +1198,7 @@ def draw_write_latex(
     target = QtCore.QRectF(rx, ry, dw, dh)
 
     p.save()
+    p.setRenderHint(QtGui.QPainter.SmoothPixmapTransform, True)
     clip_w = dw * u
     p.setClipRect(
         QtCore.QRectF(rx - 4.0, ry - 8.0, clip_w + 6.0, dh + 16.0),
@@ -1022,9 +1247,11 @@ def draw_equation_anatomy(
     scale: float = 0.62,
     term_gap: float = 22.0,
     max_width: float = 1660.0,
+    max_height: float | None = None,
     inactive_alpha: float = 0.28,
     show_all_braces: bool = False,
     callout_rect: Any = None,
+    parse_math: bool = False,
     palette: Any = None,
 ) -> dict[str, Any]:
     """Break a hard equation into individually color-coded, spotlighted components.
@@ -1037,7 +1264,7 @@ def draw_equation_anatomy(
       worked example card below!
     - Returns ``dict[term_id, QRectF]`` for exact downstream arrow/camera linking.
     """
-    from qtpy import QtCore
+    from qtpy import QtCore, QtGui
 
     from annolid.services.explainer_video_board import render_latex_qimage
 
@@ -1075,7 +1302,10 @@ def draw_equation_anatomy(
         )
 
     total_w = sum(item[3] for item in pieces) + term_gap * max(0, len(pieces) - 1)
+    max_raw_h = max((item[4] for item in pieces), default=1.0)
     fit = min(1.0, float(max_width) / max(total_w, 1.0))
+    if max_height is not None and max_raw_h > 1e-3:
+        fit = min(fit, float(max_height) / max_raw_h)
     scaled_total_w = total_w * fit
     scaled_gap = term_gap * fit
     x_cursor = float(cx) - scaled_total_w * 0.5
@@ -1105,7 +1335,8 @@ def draw_equation_anatomy(
                 1.0 if active_term_id is None else max(0.42, inactive_alpha + 0.15)
             )
             p.save()
-            p.setOpacity(_clamp01(op_alpha))
+            p.setRenderHint(QtGui.QPainter.SmoothPixmapTransform, True)
+            p.setOpacity(p.opacity() * _clamp01(op_alpha))
             p.drawImage(rect, img)
             p.restore()
             continue
@@ -1133,7 +1364,8 @@ def draw_equation_anatomy(
         dy = (1.0 - item_reveal) * 14.0
         draw_rect = rect.translated(0.0, dy)
         p.save()
-        p.setOpacity(_clamp01(opacity))
+        p.setRenderHint(QtGui.QPainter.SmoothPixmapTransform, True)
+        p.setOpacity(p.opacity() * _clamp01(opacity))
         p.drawImage(draw_rect, img)
         p.restore()
 
@@ -1219,6 +1451,7 @@ def draw_equation_anatomy(
                 progress=hp,
                 palette=pal,
                 body_size=19,
+                parse_math=parse_math,
             )
 
     return rects
@@ -1302,7 +1535,7 @@ def draw_equation_derivation(
                 )
 
         p.save()
-        p.setOpacity(_clamp01(card_alpha))
+        p.setOpacity(p.opacity() * _clamp01(card_alpha))
         draw_card(
             p,
             card_rect,
@@ -1334,6 +1567,7 @@ def draw_equation_derivation(
             palette=pal,
         )
         eq_cy = card_rect.top() + slot_h * (0.54 if step.highlight_note else 0.58)
+        eq_max_h = max(44.0, slot_h - (88.0 if step.highlight_note else 62.0))
         draw_write_latex(
             p,
             card_rect.center().x(),
@@ -1343,6 +1577,7 @@ def draw_equation_derivation(
             font_size=26 if is_current else 22,
             color=step.color,
             max_width=w - 96.0,
+            max_height=eq_max_h,
             spark_color=step.accent,
         )
         if step.highlight_note:

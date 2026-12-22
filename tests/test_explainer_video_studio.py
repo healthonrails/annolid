@@ -1331,3 +1331,113 @@ def test_explainer_presets_omit_external_creator_labels() -> None:
             assert not forbidden.search(text or ""), (
                 f"Preset {preset_id!r} leaked external creator label in: {text!r}"
             )
+
+
+def test_render_latex_matrices_cases_underbrace_and_inline_math() -> None:
+    kit.ensure_offscreen_qt_app()
+    from qtpy import QtCore, QtGui
+
+    from annolid.services import explainer_video_board as board
+
+    # Verify macro normalization eliminates Matplotlib-hostile commands cleanly
+    norm = board._normalize_mathtext_for_mpl(
+        r"\textstyle \bm{\Sigma} \coloneqq \mathbf{A} \iff \mathbf{B} \implies \text{eigen-line}"
+    )
+    assert r"\textstyle" not in norm
+    assert r"\bm{" not in norm
+    assert r"\boldsymbol{\Sigma}" in norm
+    assert r"\Longleftrightarrow" in norm
+    assert r"\Longrightarrow" in norm
+    assert ":=" in norm
+    assert "\u2010" in norm  # text hyphen stays tight rather than math minus
+
+    # Single-line height baseline vs multi-row matrices & piecewise cases
+    scalar_img = board.render_latex_qimage(r"\mathbf{A}", font_size=24)
+    assert (
+        not scalar_img.isNull() and scalar_img.width() > 8 and scalar_img.height() > 8
+    )
+    hyphen_img = board.render_latex_qimage(r"\text{eigen-line}", font_size=20)
+    assert not hyphen_img.isNull() and hyphen_img.width() > 20
+
+    composite_samples = [
+        r"\begin{bmatrix} x' \\ y' \\ 1 \end{bmatrix} = \begin{bmatrix} a & b & t_x \\ c & d & t_y \\ 0 & 0 & 1 \end{bmatrix} \begin{bmatrix} x \\ y \\ 1 \end{bmatrix}",
+        r"\det(\mathbf{A}) = \begin{vmatrix} a & b \\ c & d \end{vmatrix} = ad - bc",
+        r"\begin{pmatrix} 1 & 0 \\ 0 & -1 \end{pmatrix}^\top \cdot \begin{Vmatrix} x \\ y \end{Vmatrix}_2",
+        r"\left[\begin{array}{cc|c} 2 & 1 & 5 \\ 1 & 3 & 4 \end{array}\right]",
+        r"\mathrm{ReLU}(x) = \begin{cases} x & x > 0 \\ 0 & x \leq 0 \end{cases}",
+        r"\begin{aligned} y_1 &= 2x_1 + 3x_2 \\ y_2 &= x_1 - x_2 \end{aligned}",
+        r"\mathbf{y} = \underbrace{\begin{bmatrix} a & b \\ c & d \end{bmatrix}}_{\text{linear}} \mathbf{x} + \mathbf{t}",
+    ]
+    for sample in composite_samples:
+        im = board.render_latex_qimage(sample, font_size=22)
+        assert not im.isNull(), f"Failed to render composite LaTeX: {sample}"
+        assert im.height() > scalar_img.height() * 1.4, (
+            f"Expected multi-row layout taller than scalar for: {sample}"
+        )
+
+    # Verify draw_latex, draw_write_latex, draw_latex_matrix clamping + inline parse_math
+    canvas = QtGui.QImage(960, 540, QtGui.QImage.Format_RGB888)
+    canvas.fill(QtGui.QColor("#0A101E"))
+    painter = QtGui.QPainter(canvas)
+    try:
+        r_eq = board.draw_latex(
+            painter,
+            240.0,
+            120.0,
+            composite_samples[0],
+            font_size=26,
+            max_width=400.0,
+            max_height=90.0,
+        )
+        assert r_eq.width() <= 400.5 and r_eq.height() <= 90.5
+
+        r_w = motion.draw_write_latex(
+            painter,
+            720.0,
+            120.0,
+            composite_samples[4],
+            progress=0.85,
+            font_size=24,
+            max_width=360.0,
+            max_height=88.0,
+        )
+        assert r_w.width() <= 360.5 and r_w.height() <= 88.5
+
+        for idx, bkind in enumerate(
+            ("square", "round", "det", "norm", "curly", "cases")
+        ):
+            rm = board.draw_latex_matrix(
+                painter,
+                120.0 + idx * 140.0,
+                260.0,
+                [
+                    [("1", "#58C4DD"), ("2", "#F7D060")],
+                    [("3", "#83C167"), ("4", "#FFFFFF")],
+                ],
+                brackets=bkind,
+                vdividers=(1,),
+                max_width=110.0,
+                max_height=76.0,
+            )
+            assert rm.width() <= 110.5 and rm.height() <= 76.5
+
+        # Mixed prose + inline $...$ matrices + escaped literal \$ currency
+        motion.draw_callout_banner(
+            painter,
+            QtCore.QRectF(40.0, 340.0, 880.0, 170.0),
+            badge="INLINE MATH",
+            headline="Prose + Matrices",
+            body=(
+                r"Matrix $\mathbf{A} = \begin{bmatrix} 3 & 2 \\ 2 & 3 \end{bmatrix}$ "
+                r"satisfies $\|\mathbf{A}-\mathbf{A}_k\|_F^2 = \sum_{i>k}\sigma_i^2$, "
+                r"with cost \$0!"
+            ),
+            parse_math=True,
+            palette=board.THREE_BLUE_ONE_BROWN_PALETTE,
+        )
+    finally:
+        painter.end()
+
+    # Verify non-blank pixels painted across the callout region
+    assert canvas.pixelColor(240, 120) != QtGui.QColor("#000000")
+    assert canvas.pixelColor(480, 420) != QtGui.QColor("#0A101E")
