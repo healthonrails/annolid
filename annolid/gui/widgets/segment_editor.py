@@ -55,6 +55,20 @@ class SegmentEditorDialog(QDialog):
         # Store for worker
         self.annolid_config = annolid_config if annolid_config is not None else {}
 
+        # Initialize safe defaults before early-return validation so callers and
+        # lifecycle hooks never hit AttributeError on invalid video context.
+        self._active_video_path: Optional[Path] = active_video_path
+        self._active_video_fps: float = float(active_video_fps or 0.0)
+        self._active_video_total_frames: int = int(active_video_total_frames or 0)
+        self._current_annolid_frame_dynamic: Optional[int] = current_annolid_frame
+        self._editing_segment_obj: Optional[TrackingSegment] = None
+        self._editing_segment_row: Optional[int] = None
+        self._active_worker: Optional[TrackingWorker] = None
+        self.internal_status_label = QLabel("")
+        self.internal_status_label.setWordWrap(True)
+        self.live_annolid_frame_label: Optional[QLabel] = None
+        self._segment_model = SegmentTableModel(self)
+
         if (
             not active_video_path
             or active_video_fps <= 0
@@ -67,20 +81,6 @@ class SegmentEditorDialog(QDialog):
         self.setWindowTitle(f"Segment Tracker - {active_video_path.name}")
         self.setMinimumWidth(700)  # Set a reasonable minimum width
 
-        self._active_video_path = active_video_path
-        self._active_video_fps = active_video_fps
-        self._active_video_total_frames = active_video_total_frames
-        # For "Use Current" and display
-        self._current_annolid_frame_dynamic = current_annolid_frame
-
-        # Store the segment being edited
-        self._editing_segment_obj: Optional[TrackingSegment] = None
-        # Store its row for model update
-        self._editing_segment_row: Optional[int] = None
-
-        self.internal_status_label = QLabel("")
-
-        self._segment_model = SegmentTableModel(self)
         self._segment_model.set_active_video_context(
             self._active_video_path, self._active_video_fps
         )
@@ -228,6 +228,8 @@ class SegmentEditorDialog(QDialog):
         main_actions_layout.addWidget(self.track_all_segments_button)
         dialog_layout.addLayout(main_actions_layout)
 
+        dialog_layout.addWidget(self.internal_status_label)
+
         # --- Standard Dialog Buttons (OK, Cancel) ---
         self.dialog_buttons = QDialogButtonBox(
             QDialogButtonBox.Ok | QDialogButtonBox.Cancel
@@ -338,6 +340,8 @@ class SegmentEditorDialog(QDialog):
             self.tracking_initiated.emit(worker, self._active_video_path)
 
             # Dialog can listen to its own worker's basic signals for internal status
+            self._disconnect_active_worker()
+            self._active_worker = worker
             worker.finished.connect(self._on_dialog_worker_finished)
             worker.error.connect(self._on_dialog_worker_error)
 
@@ -363,40 +367,66 @@ class SegmentEditorDialog(QDialog):
                 f"<font color='red'>Error starting worker: {e}</font>"
             )
 
+    def _disconnect_active_worker(
+        self, worker: Optional[TrackingWorker] = None
+    ) -> None:
+        target = worker if worker is not None else self._active_worker
+        if target is None:
+            return
+        try:
+            target.finished.disconnect(self._on_dialog_worker_finished)
+        except (TypeError, RuntimeError):
+            logger.debug("SegmentEditorDialog worker finished already disconnected.")
+        try:
+            target.error.disconnect(self._on_dialog_worker_error)
+        except (TypeError, RuntimeError):
+            logger.debug("SegmentEditorDialog worker error already disconnected.")
+        if target is self._active_worker:
+            self._active_worker = None
+
+    def done(self, r: int) -> None:
+        self._disconnect_active_worker()
+        super().done(r)
+
+    def closeEvent(self, event) -> None:
+        self._disconnect_active_worker()
+        super().closeEvent(event)
+
     @Slot(str)
     def _on_dialog_worker_finished(self, message: str):
-        self.internal_status_label.setText(
-            f"Tracking for {self._active_video_path.name} finished: {message.split('.')[0]}."
+        video_name = (
+            self._active_video_path.name
+            if self._active_video_path is not None
+            else "video"
         )
-        self.track_all_segments_button.setEnabled(True)
-        # Make sure to disconnect if the worker is managed by AnnolidWindow and might be deleted
-        sender_worker = self.sender()
-        if sender_worker:
-            try:
-                sender_worker.finished.disconnect(self._on_dialog_worker_finished)
-                sender_worker.error.disconnect(self._on_dialog_worker_error)
-            except (TypeError, RuntimeError):
-                pass
+        self.internal_status_label.setText(
+            f"Tracking for {video_name} finished: {message.split('.')[0]}."
+        )
+        if hasattr(self, "track_all_segments_button"):
+            self.track_all_segments_button.setEnabled(True)
+        self._disconnect_active_worker(self.sender() or self._active_worker)
 
     @Slot(str)
     def _on_dialog_worker_error(self, error_message: str):
-        self.internal_status_label.setText(
-            f"<font color='red'>Tracking error for {self._active_video_path.name}: {error_message}</font>"
+        video_name = (
+            self._active_video_path.name
+            if self._active_video_path is not None
+            else "video"
         )
-        self.track_all_segments_button.setEnabled(True)
-        sender_worker = self.sender()
-        if sender_worker:
-            try:
-                sender_worker.finished.disconnect(self._on_dialog_worker_finished)
-                sender_worker.error.disconnect(self._on_dialog_worker_error)
-            except (TypeError, RuntimeError):
-                pass
+        self.internal_status_label.setText(
+            f"<font color='red'>Tracking error for {video_name}: {error_message}</font>"
+        )
+        if hasattr(self, "track_all_segments_button"):
+            self.track_all_segments_button.setEnabled(True)
+        self._disconnect_active_worker(self.sender() or self._active_worker)
 
     # Remains the same
     def get_defined_segments(self) -> List[TrackingSegment]:
         return self._segment_model.get_all_segments()
 
     def _update_video_info_display(self):
+        if self._active_video_path is None:
+            return
         self.video_name_label.setText(self._active_video_path.name)
         self.fps_label.setText(f"{self._active_video_fps:.2f}")
         self.total_frames_label.setText(str(self._active_video_total_frames))
@@ -404,6 +434,8 @@ class SegmentEditorDialog(QDialog):
     @Slot(int)  # Updated by AnnolidWindow's live_annolid_frame_updated signal
     def update_live_annolid_frame_info(self, frame_number: int):
         self._current_annolid_frame_dynamic = frame_number
+        if self.live_annolid_frame_label is None:
+            return
         time_str = (
             TrackingSegment._format_seconds(frame_number / self._active_video_fps)
             if self._active_video_fps > 0

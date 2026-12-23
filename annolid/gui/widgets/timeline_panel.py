@@ -1617,7 +1617,8 @@ class TimelinePanel(QtWidgets.QWidget):
             old_end=context.original_end,
             new_start=start,
             new_end=end,
-            subject=None,
+            subject=event.subject,
+            old_subject=event.subject,
             timestamp_provider=self._timestamp_provider,
         )
 
@@ -1720,11 +1721,38 @@ class TimelinePanel(QtWidgets.QWidget):
         self.refresh_behavior_catalog()
         self._behavior_combo.setCurrentText(name)
 
+    @staticmethod
+    def _is_text_input_focused() -> bool:
+        focus = QtWidgets.QApplication.focusWidget()
+        if focus is None:
+            return False
+        if isinstance(
+            focus,
+            (
+                QtWidgets.QLineEdit,
+                QtWidgets.QTextEdit,
+                QtWidgets.QPlainTextEdit,
+                QtWidgets.QAbstractSpinBox,
+            ),
+        ):
+            return True
+        return isinstance(focus, QtWidgets.QComboBox) and focus.isEditable()
+
+    def _on_behavior_shortcut_activated(self, one_based_index: int) -> None:
+        if self._is_text_input_focused():
+            return
+        self._select_behavior_by_index(one_based_index)
+
     def _install_behavior_shortcuts(self) -> None:
-        for i in range(1, 10):
-            sc = QtWidgets.QShortcut(QtGui.QKeySequence(str(i)), self)
-            sc.setContext(QtCore.Qt.WidgetWithChildrenShortcut)
-            sc.activated.connect(lambda idx=i: self._select_behavior_by_index(idx))
+        self._behavior_shortcuts: List[QtWidgets.QShortcut] = []
+        for target in (self._view, self._track_list):
+            for i in range(1, 10):
+                sc = QtWidgets.QShortcut(QtGui.QKeySequence(str(i)), target)
+                sc.setContext(QtCore.Qt.WidgetWithChildrenShortcut)
+                sc.activated.connect(
+                    lambda idx=i: self._on_behavior_shortcut_activated(idx)
+                )
+                self._behavior_shortcuts.append(sc)
 
     def _select_behavior_by_index(self, one_based_index: int) -> None:
         count = self._behavior_combo.count()

@@ -669,9 +669,42 @@ class MediaWorkflowMixin:
 
     def open_research_paper_dock(self) -> None:
         """Open or raise the PDF/Research Paper dock when available."""
-        if hasattr(self, "open_pdf_dock"):
-            self.open_pdf_dock()
-            return
+        manager = getattr(self, "pdf_manager", None)
+        if manager is None and hasattr(self, "ensure_pdf_manager"):
+            try:
+                manager = self.ensure_pdf_manager()
+            except Exception as exc:
+                logger.debug(
+                    "Failed initializing PDF manager for research paper dock: %s",
+                    exc,
+                )
+                manager = None
+        if manager is not None:
+            opened = False
+            ensure_reader = getattr(manager, "ensure_pdf_reader_dock", None)
+            if callable(ensure_reader):
+                ensure_reader()
+                opened = True
+            pdf_widget_fn = getattr(manager, "pdf_widget", None)
+            pdf_widget = pdf_widget_fn() if callable(pdf_widget_fn) else None
+            if pdf_widget is not None:
+                ensure_controls = getattr(manager, "ensure_pdf_controls_dock", None)
+                if callable(ensure_controls):
+                    ensure_controls()
+                    opened = True
+                set_active_view = getattr(self, "_set_active_view", None)
+                if callable(set_active_view):
+                    set_active_view("pdf")
+            if not opened:
+                for dock_attr in ("pdf_reader_dock", "pdf_controls_dock"):
+                    dock = getattr(manager, dock_attr, None)
+                    if dock is not None:
+                        dock.show()
+                        dock.raise_()
+                        opened = True
+                        break
+            if opened:
+                return
         self.open_ai_chat_dock()
 
     def open_research_paper_swarm(self) -> None:

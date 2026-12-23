@@ -575,6 +575,14 @@ class AnnolidWindow(AnnolidWindowMixinBundle, AnnolidWindowBase):
         if labels:
             widget.load_keypoints_from_labels(labels)
 
+    @property
+    def pose_schema_path(self) -> Optional[str]:
+        return getattr(self, "_pose_schema_path", None)
+
+    @pose_schema_path.setter
+    def pose_schema_path(self, value: Optional[str | Path]) -> None:
+        self._pose_schema_path = str(value) if value is not None else None
+
     def _on_keypoint_sequence_schema_changed(self, schema, schema_path: str) -> None:
         if schema is None:
             return

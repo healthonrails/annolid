@@ -254,8 +254,10 @@ class TrackingController(QtCore.QObject):
             video_path=video_path,
             programmatic_call=True,
         )
-        if window.video_file == video_path and window.video_results_folder == Path(
-            output_folder_path
+        if self._paths_match(
+            getattr(window, "video_file", None), video_path
+        ) and self._paths_match(
+            getattr(window, "video_results_folder", None), output_folder_path
         ):
             logger.info("TrackAll: Setting up watcher for %s", output_folder_path)
             window._setup_prediction_folder_watcher(output_folder_path)

@@ -76,6 +76,7 @@ class AnalysisStudioWidget(
         self._last_behavior_result: Optional[Dict[str, Any]] = None
         self._last_irr_report: Any = None
         self._last_cohort_report: Any = None
+        self._last_cohort_posthoc: List[Dict[str, Any]] = []
         self._last_hierarchy_result: Optional[Dict[str, Any]] = None
 
         self._setup_ui()
@@ -777,9 +778,17 @@ class AnalysisStudioWidget(
         )
         self._populate_cohort_posthoc_table(result)
 
+    def _on_cohort_posthoc_mode_changed(self, *_args: Any) -> None:
+        if self._last_cohort_report is not None:
+            self._populate_cohort_posthoc_table(self._last_cohort_report)
+
     def _populate_cohort_posthoc_table(self, result: Any) -> None:
         table = getattr(self, "cohort_posthoc_table", None)
         if table is None:
+            return
+        if result is None:
+            self._last_cohort_posthoc = []
+            _fill_table_rows(table, [])
             return
         mode = str(
             self.cohort_posthoc_combo.currentData()

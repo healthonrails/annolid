@@ -300,7 +300,7 @@ class CanvasInteractionMixin:
         ):
             return False
         return bool(
-            self._shared_reshape_edge(
+            self._shared_reshape_boundary(
                 self._shared_boundary_shape,
                 int(self._shared_boundary_edge_index),
                 delta,

@@ -345,8 +345,8 @@ class ProjectWorkflowMixin:
         if step == "collect":
             if has_project:
                 self.add_videos_to_active_project()
-            elif hasattr(self, "openDirDialog"):
-                self.openDirDialog()
+            elif hasattr(self, "openDir"):
+                self.openDir()
             return
         if step == "annotate":
             videos = controller.get_project_videos() if has_project else []

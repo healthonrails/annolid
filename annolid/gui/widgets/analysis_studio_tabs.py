@@ -868,6 +868,9 @@ class AnalysisStudioTabsMixin:
         self.cohort_posthoc_combo.setToolTip(
             "Pairwise post-hoc comparisons for multi-group cohorts (SciPy-free Tukey-Kramer & Dunn + Holm-Bonferroni)"
         )
+        self.cohort_posthoc_combo.currentIndexChanged.connect(
+            self._on_cohort_posthoc_mode_changed
+        )
         self.run_cohort_btn = QtWidgets.QPushButton(
             "Run Cohort Inferential Stats & Transitions", page
         )
@@ -1212,6 +1215,26 @@ class AnalysisStudioTabsMixin:
             self.px_per_cm_spin.setValue(float(cal.px_per_cm_nominal))
             if dlg.saved_path is not None:
                 self.calibration_edit.setText(str(dlg.saved_path))
+            if owner is not None:
+                owner._last_spatial_calibration = cal
+                if dlg.saved_path is not None:
+                    owner._last_spatial_calibration_path = str(dlg.saved_path)
+                zone_panel = getattr(owner, "zone_panel", None)
+                if zone_panel is None:
+                    zone_dock = getattr(owner, "zone_dock", None) or getattr(
+                        owner, "zone_dock_widget", None
+                    )
+                    zone_panel = (
+                        getattr(zone_dock, "zone_panel", None)
+                        if zone_dock is not None
+                        else getattr(owner, "_zone_authoring_panel", None)
+                    )
+                if zone_panel is not None:
+                    refresh_fn = getattr(
+                        zone_panel, "refresh_from_current_canvas", None
+                    )
+                    if callable(refresh_fn):
+                        refresh_fn()
             self.status_label.setText(f"Applied calibration: {cal.summary_label()}")
 
     def _browse_timestamps_csv(self) -> None:

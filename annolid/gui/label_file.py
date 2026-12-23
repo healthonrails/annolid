@@ -114,7 +114,16 @@ class LabelFile(object):
                 and data["imagePath"] != ""
             ):
                 # relative path from label file to relative path from cwd
-                resolved_image_path = osp.join(osp.dirname(filename), data["imagePath"])
+                raw_image_path = str(data["imagePath"])
+                resolved_image_path = osp.join(osp.dirname(filename), raw_image_path)
+                if (
+                    osp.sep == "/"
+                    and "\\" in raw_image_path
+                    and not osp.exists(resolved_image_path)
+                ):
+                    resolved_image_path = osp.join(
+                        osp.dirname(filename), raw_image_path.replace("\\", "/")
+                    )
                 if osp.exists(resolved_image_path) and not _is_large_tiff_path(
                     resolved_image_path
                 ):
@@ -205,11 +214,15 @@ class LabelFile(object):
         flags=None,
         caption=None,
     ):
-        if imageData is not None:
+        raw_image_data = (
+            bytes(imageData) if isinstance(imageData, (bytes, bytearray)) else imageData
+        )
+        encoded_image_data = None
+        if raw_image_data is not None:
             imageHeight, imageWidth = self._check_image_height_and_width(
-                imageData, imageHeight, imageWidth
+                raw_image_data, imageHeight, imageWidth
             )
-            imageData = base64.b64encode(imageData).decode("utf-8")
+            encoded_image_data = base64.b64encode(raw_image_data).decode("utf-8")
         if otherData is None:
             otherData = {}
         if flags is None:
@@ -219,7 +232,7 @@ class LabelFile(object):
             flags=flags,
             shapes=shapes,
             imagePath=imagePath,
-            imageData=imageData,
+            imageData=encoded_image_data,
             imageHeight=imageHeight,
             imageWidth=imageWidth,
             caption=caption,
@@ -235,6 +248,15 @@ class LabelFile(object):
                 ensure_ascii=False,
             )
             self.filename = filename
+            self.shapes = list(shapes) if shapes is not None else []
+            self.flags = dict(flags)
+            self.otherData = dict(otherData)
+            self.imagePath = imagePath
+            self.imageHeight = imageHeight
+            self.imageWidth = imageWidth
+            self.caption = caption
+            if raw_image_data is not None:
+                self.imageData = raw_image_data
         except Exception as e:
             raise LabelFileError(e) from e
 

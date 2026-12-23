@@ -236,18 +236,37 @@ QDialog#zoneAnalysisDialog QTabBar::tab:selected {{
 """
 
 
+class _ZoneExportResult(tuple):
+    """3-tuple ``(primary_path, events_path, was_canceled)`` carrying optional ``pose_csv_path``."""
+
+    pose_csv_path: str | None
+
+    def __new__(
+        cls,
+        primary_path: str | None,
+        events_path: str | None,
+        was_canceled: bool,
+        *,
+        pose_csv_path: str | None = None,
+    ) -> "_ZoneExportResult":
+        obj = super().__new__(cls, (primary_path, events_path, was_canceled))
+        obj.pose_csv_path = pose_csv_path
+        return obj
+
+
 def _execute_zone_export_job(
     job: dict[str, object],
     *,
     cancel_check: Callable[[], bool] | None = None,
-) -> tuple[str | None, str | None, bool]:
+) -> _ZoneExportResult:
     """Run a configured zone analysis export job.
 
-    Returns ``(primary_output_path, events_csv_path, was_canceled)``.
+    Returns ``(primary_output_path, events_csv_path, was_canceled)`` (with
+    ``.pose_csv_path`` set when a multi-keypoint pose entry CSV is exported).
     Raises ``ValueError`` if export produces no output file.
     """
     if cancel_check and cancel_check():
-        return None, None, True
+        return _ZoneExportResult(None, None, True)
 
     from annolid.postprocessing.tracking_results_analyzer import (
         TrackingResultsAnalyzer,
@@ -263,7 +282,7 @@ def _execute_zone_export_job(
         min_body_overlap_fraction=job.get("min_body_overlap_fraction"),
     )
     if cancel_check and cancel_check():
-        return None, None, True
+        return _ZoneExportResult(None, None, True)
 
     export_method = getattr(analyzer, str(job["export_method_name"]))
     latency_ref = job.get("latency_reference_frame")
@@ -273,7 +292,7 @@ def _execute_zone_export_job(
         output_path = export_method(latency_reference_frame=int(latency_ref))
 
     if cancel_check and cancel_check():
-        return None, None, True
+        return _ZoneExportResult(None, None, True)
 
     if not output_path or not Path(str(output_path)).is_file():
         raise ValueError(
@@ -293,6 +312,7 @@ def _execute_zone_export_job(
         saved_events = export_zone_visits_to_behavior_events_csv(analyzer, events_dst)
         events_output = str(saved_events)
 
+    pose_csv_output: str | None = None
     entry_rule = str(job.get("entry_rule") or "default").strip().lower()
     if entry_rule in {"all_paws_inside", "all_visible"}:
         from annolid.postprocessing.zone_analysis_engine import (
@@ -304,16 +324,19 @@ def _execute_zone_export_job(
         pose_dir = video_p.parent / video_p.stem
         if not pose_dir.is_dir():
             pose_dir = video_p.parent
-        zone_file_p = job.get("zone_path")
+        zone_file_p = job.get("zone_path") or getattr(analyzer, "zone_file", None)
         if zone_file_p and Path(str(zone_file_p)).is_file():
             zone_specs = load_zone_shapes(
                 json.loads(Path(str(zone_file_p)).read_text(encoding="utf-8"))
+            )
+            effective_fps = float(
+                job.get("fps") or getattr(analyzer, "fps", None) or 30.0
             )
             pose_entries = compute_multi_keypoint_entry_events(
                 pose_dir,
                 zone_specs,
                 entry_rule=entry_rule,
-                fps=float(job.get("fps") or 30.0),
+                fps=effective_fps,
             )
             if pose_entries:
                 import io as _io
@@ -345,12 +368,98 @@ def _execute_zone_export_job(
                             }
                         )
                 atomic_write_text(pose_csv, buf.getvalue(), encoding="utf-8")
+                pose_csv_output = str(pose_csv)
 
-    return str(output_path), events_output, False
+    return _ZoneExportResult(
+        str(output_path),
+        events_output,
+        False,
+        pose_csv_path=pose_csv_output,
+    )
+
+
+def _execute_contested_zones_job(
+    *,
+    zone_path: Path,
+    csv_path: Path,
+    output_csv: Path,
+    fps: float,
+    cancel_check: Callable[[], bool] | None = None,
+) -> dict[str, object] | None:
+    """Run contested-zone occupancy and displacement extraction off the UI thread."""
+    import io as _io
+
+    if cancel_check and cancel_check():
+        return None
+
+    try:
+        import pandas as pd
+    except ModuleNotFoundError as exc:
+        raise RuntimeError(
+            "Contested-zone analysis requires the 'pandas' runtime. "
+            "Install it with: pip install pandas"
+        ) from exc
+
+    from annolid.postprocessing.zone_analysis_engine import analyze_contested_zones
+    from annolid.utils.atomic_io import atomic_write_text
+
+    payload = json.loads(zone_path.read_text(encoding="utf-8"))
+    zone_specs = load_zone_shapes(payload)
+    if not zone_specs:
+        raise ValueError(f"No recognizable zone shapes found in {zone_path.name}.")
+    if cancel_check and cancel_check():
+        return None
+
+    df = pd.read_csv(csv_path)
+    if cancel_check and cancel_check():
+        return None
+
+    result = analyze_contested_zones(df, zone_specs, fps=fps)
+    displacements = list(result.get("displacements") or [])
+    summary_rows = list(result.get("summaries") or [])
+
+    if cancel_check and cancel_check():
+        return None
+
+    buf = _io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["winner", "loser", "timestamp_s", "behavior", "zone"])
+    for disp in displacements:
+        writer.writerow(
+            [
+                disp.winner,
+                disp.loser,
+                f"{disp.timestamp_s:.3f}",
+                disp.behavior,
+                disp.zone_label,
+            ]
+        )
+    atomic_write_text(output_csv, buf.getvalue(), encoding="utf-8")
+
+    md_lines = [
+        "### Contested Zone Occupancy & Displacements",
+        "",
+        f"- Source CSV: `{csv_path.name}`",
+        f"- Exported Displacements: `{output_csv.name}` ({len(displacements)} events)",
+        "",
+    ]
+    for row in summary_rows:
+        md_lines.append(
+            f"- **{row.zone_label} / {row.instance_name}**: "
+            f"solo {row.solo_seconds:.2f}s, contested {row.contested_seconds:.2f}s "
+            f"(wins={row.displacements_won}, losses={row.displacements_lost})"
+        )
+
+    return {
+        "csv_path": str(output_csv),
+        "displacements": displacements,
+        "summary": summary_rows,
+        "markdown": "\n".join(md_lines),
+    }
 
 
 class _ZoneExportWorker(QtCore.QObject):
-    finished = QtCore.Signal(str, str)
+    finished = QtCore.Signal(str, str, str)
     failed = QtCore.Signal(str)
     canceled = QtCore.Signal()
 
@@ -366,14 +475,61 @@ class _ZoneExportWorker(QtCore.QObject):
     @QtCore.Slot()
     def run(self) -> None:
         try:
-            primary_path, events_path, was_canceled = _execute_zone_export_job(
+            result = _execute_zone_export_job(
                 self._job,
                 cancel_check=lambda: self._cancel_requested,
             )
+            primary_path, events_path, was_canceled = result
             if was_canceled:
                 self.canceled.emit()
                 return
-            self.finished.emit(str(primary_path or ""), str(events_path or ""))
+            self.finished.emit(
+                str(primary_path or ""),
+                str(events_path or ""),
+                str(getattr(result, "pose_csv_path", None) or ""),
+            )
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class _ContestedZonesWorker(QtCore.QObject):
+    finished = QtCore.Signal(object)
+    failed = QtCore.Signal(str)
+    canceled = QtCore.Signal()
+
+    def __init__(
+        self,
+        *,
+        zone_path: Path,
+        csv_path: Path,
+        output_csv: Path,
+        fps: float,
+    ) -> None:
+        super().__init__()
+        self._zone_path = zone_path
+        self._csv_path = csv_path
+        self._output_csv = output_csv
+        self._fps = float(fps)
+        self._cancel_requested = False
+
+    @QtCore.Slot()
+    def request_cancel(self) -> None:
+        self._cancel_requested = True
+
+    @QtCore.Slot()
+    def run(self) -> None:
+        try:
+            result = _execute_contested_zones_job(
+                zone_path=self._zone_path,
+                csv_path=self._csv_path,
+                output_csv=self._output_csv,
+                fps=self._fps,
+                cancel_check=lambda: self._cancel_requested,
+            )
+            if result is None:
+                self.canceled.emit()
+                return
+            self.finished.emit(result)
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -813,7 +969,7 @@ class TrackingAnalyzerDialog(QDialog):
             "Extract solo vs. contested zone occupancy and directed displacements (e.g. Warm Spot / FPCT) and send to Analysis Studio Tab 7"
         )
         self.contested_hierarchy_button.clicked.connect(
-            lambda _checked=False: self.export_contested_zones_to_social_hierarchy(
+            lambda _checked=False: self._start_contested_zones_export_async(
                 open_studio=True
             )
         )
@@ -881,6 +1037,33 @@ class TrackingAnalyzerDialog(QDialog):
         if dlg.exec() == QtWidgets.QDialog.Accepted and dlg.calibration is not None:
             cal = dlg.calibration
             saved = dlg.saved_path
+            owner = getattr(self, "_owner_window", None)
+            if owner is not None:
+                owner._last_spatial_calibration = cal
+                if saved is not None:
+                    owner._last_spatial_calibration_path = str(saved)
+                zone_panel = getattr(owner, "zone_panel", None)
+                if zone_panel is None:
+                    zone_dock = getattr(owner, "zone_dock", None) or getattr(
+                        owner, "zone_dock_widget", None
+                    )
+                    zone_panel = (
+                        getattr(zone_dock, "zone_panel", None)
+                        if zone_dock is not None
+                        else getattr(owner, "_zone_authoring_panel", None)
+                    )
+                if zone_panel is not None:
+                    refresh_fn = getattr(
+                        zone_panel, "refresh_from_current_canvas", None
+                    )
+                    if callable(refresh_fn):
+                        refresh_fn()
+                    else:
+                        update_preview = getattr(
+                            zone_panel, "_update_metrics_preview", None
+                        )
+                        if callable(update_preview):
+                            update_preview()
             note = f" (saved to {saved.name})" if saved is not None else ""
             self._set_status(
                 f"Calibrated ({cal.mode}): {cal.px_per_cm_nominal:.3f} px/cm{note}."
@@ -892,95 +1075,70 @@ class TrackingAnalyzerDialog(QDialog):
             return "default"
         return str(combo.currentData() or "default").strip().lower()
 
-    def export_contested_zones_to_social_hierarchy(
+    def _resolve_contested_zones_inputs(
         self,
         *,
         tracking_csv: Path | str | None = None,
         output_csv: Path | str | None = None,
-        open_studio: bool = False,
-    ) -> dict[str, object] | None:
-        """Analyze contested multi-animal zone occupancy and export displacements for Tab 7."""
-        import io as _io
-
-        from annolid.postprocessing.zone_analysis_engine import analyze_contested_zones
-        from annolid.utils.atomic_io import atomic_write_text
-
+    ) -> tuple[Path, Path, Path, float]:
         zone_path_str = self.zone_path_edit.text().strip()
-        if not zone_path_str or not Path(zone_path_str).is_file():
-            self._set_status(
+        if not zone_path_str or not Path(zone_path_str).expanduser().is_file():
+            raise ValueError(
                 "Select a valid Zone JSON file before contested-zone analysis."
             )
-            return None
+        zone_p = Path(zone_path_str).expanduser()
 
-        src_path_str = str(tracking_csv or self.video_path_edit.text().strip())
+        src_path_str = str(tracking_csv or self.video_path_edit.text().strip()).strip()
         if not src_path_str:
-            self._set_status(
+            raise ValueError(
                 "Select a video or tracking CSV before contested-zone analysis."
             )
-            return None
         src_p = Path(src_path_str).expanduser()
         if src_p.suffix.lower() == ".csv" and src_p.is_file():
-            csv_p = src_p
+            csv_p: Path | None = src_p
         else:
             cand_dir = src_p.parent / src_p.stem
-            cands = (
-                sorted(cand_dir.glob("*tracking*.csv")) if cand_dir.is_dir() else []
-            ) + sorted(src_p.parent.glob(f"{src_p.stem}*tracking*.csv"))
-            csv_p = cands[0] if cands else None
+            cands: list[Path] = []
+            for pattern in ("*tracking*.csv", "*tracked*.csv"):
+                if cand_dir.is_dir():
+                    cands.extend(sorted(cand_dir.glob(pattern)))
+                cands.extend(sorted(src_p.parent.glob(f"{src_p.stem}{pattern}")))
+            seen: set[Path] = set()
+            unique_cands: list[Path] = []
+            for cand in cands:
+                if cand not in seen:
+                    seen.add(cand)
+                    unique_cands.append(cand)
+            csv_p = unique_cands[0] if unique_cands else None
         if csv_p is None or not csv_p.is_file():
-            self._set_status(
+            raise ValueError(
                 f"No tracking CSV found for {src_p.name}. Run tracking or select a tracking CSV."
             )
-            return None
-
-        import pandas as pd
 
         fps = self._parse_optional_fps(self.fps_edit.text()) or 30.0
-        zone_specs = load_zone_shapes(
-            json.loads(Path(zone_path_str).read_text(encoding="utf-8"))
-        )
-        df = pd.read_csv(csv_p)
-        result = analyze_contested_zones(df, zone_specs, fps=fps)
-        displacements = list(result.get("displacements") or [])
-        summary_rows = list(result.get("summaries") or [])
-
         dst_csv = (
             Path(output_csv).expanduser()
             if output_csv is not None
             else csv_p.parent / f"{csv_p.stem}_contested_displacements.csv"
         )
-        buf = _io.StringIO()
-        writer = csv.writer(buf)
-        writer.writerow(["winner", "loser", "timestamp_s", "behavior", "zone"])
-        for disp in displacements:
-            writer.writerow(
-                [
-                    disp.winner,
-                    disp.loser,
-                    f"{disp.timestamp_s:.3f}",
-                    disp.behavior,
-                    disp.zone_label,
-                ]
-            )
-        atomic_write_text(dst_csv, buf.getvalue(), encoding="utf-8")
+        return zone_p, csv_p, dst_csv, float(fps)
 
-        md_lines = [
-            "### Contested Zone Occupancy & Displacements",
-            "",
-            f"- Source CSV: `{csv_p.name}`",
-            f"- Exported Displacements: `{dst_csv.name}` ({len(displacements)} events)",
-            "",
-        ]
-        for row in summary_rows:
-            md_lines.append(
-                f"- **{row.zone_label} / {row.instance_name}**: "
-                f"solo {row.solo_seconds:.2f}s, contested {row.contested_seconds:.2f}s "
-                f"(wins={row.displacements_won}, losses={row.displacements_lost})"
-            )
-        self.report_preview_text.setPlainText("\n".join(md_lines))
+    def _apply_contested_zones_result(
+        self,
+        payload: dict[str, object],
+        *,
+        open_studio: bool = False,
+    ) -> dict[str, object]:
+        dst_csv = Path(str(payload["csv_path"]))
+        displacements = list(payload.get("displacements") or [])
+        summary_rows = list(payload.get("summary") or [])
+        markdown = str(payload.get("markdown") or "")
+
+        self.report_preview_text.setPlainText(markdown)
         self.preview_tabs.setCurrentIndex(1)
         self._set_status(
-            f"Exported {len(displacements)} contested-zone displacement(s) to {dst_csv.name}."
+            f"Exported {len(displacements)} contested-zone displacement(s) to {dst_csv.name}.",
+            busy=False,
         )
 
         if open_studio and self._owner_window is not None:
@@ -999,6 +1157,99 @@ class TrackingAnalyzerDialog(QDialog):
             "displacements": displacements,
             "summary": summary_rows,
         }
+
+    def _on_contested_zones_finished(
+        self, payload: object, *, open_studio: bool = True
+    ) -> None:
+        if isinstance(payload, dict):
+            self._apply_contested_zones_result(payload, open_studio=open_studio)
+        self._maybe_cleanup_stopped_thread()
+
+    def _start_contested_zones_export_async(
+        self,
+        *,
+        tracking_csv: Path | str | None = None,
+        output_csv: Path | str | None = None,
+        open_studio: bool = True,
+    ) -> None:
+        if self._export_thread is not None:
+            self._set_status("An export is already running. Please wait.", busy=True)
+            return
+        try:
+            zone_p, csv_p, dst_csv, fps = self._resolve_contested_zones_inputs(
+                tracking_csv=tracking_csv,
+                output_csv=output_csv,
+            )
+        except Exception as exc:
+            logger.warning("Contested-zone analysis input validation failed: %s", exc)
+            self._set_status(f"Contested-zone analysis failed: {exc}", busy=False)
+            return
+
+        from annolid.gui.qt_threads import attach_worker_to_thread
+
+        worker = _ContestedZonesWorker(
+            zone_path=zone_p,
+            csv_path=csv_p,
+            output_csv=dst_csv,
+            fps=fps,
+        )
+        thread, bridge = attach_worker_to_thread(worker, owner=self)
+        thread.started.connect(worker.run)
+        bridge.connect(
+            worker.finished,
+            lambda payload, _open=open_studio: self._on_contested_zones_finished(
+                payload, open_studio=_open
+            ),
+            arity=1,
+        )
+        bridge.connect(worker.failed, self._on_export_failed, arity=1)
+        bridge.connect(worker.canceled, self._on_export_canceled, arity=0)
+        worker.finished.connect(thread.quit, QtCore.Qt.DirectConnection)
+        worker.failed.connect(thread.quit, QtCore.Qt.DirectConnection)
+        worker.canceled.connect(thread.quit, QtCore.Qt.DirectConnection)
+        bridge.set_finished_callback(
+            lambda t=thread: self._on_export_thread_finished(t)
+        )
+
+        self._export_thread = thread
+        self._export_worker = worker
+        self._export_bridge = bridge
+        self._active_status_prefix = "Contested-zone analysis"
+        self._active_export_started = time.monotonic()
+        self._cancel_requested = False
+        self._update_mode_button_state()
+        self._set_status(
+            "Contested-zone analysis: analyzing occupancy and displacements…",
+            busy=True,
+        )
+        thread.start()
+
+    def export_contested_zones_to_social_hierarchy(
+        self,
+        *,
+        tracking_csv: Path | str | None = None,
+        output_csv: Path | str | None = None,
+        open_studio: bool = False,
+    ) -> dict[str, object] | None:
+        """Analyze contested multi-animal zone occupancy and export displacements for Tab 7."""
+        try:
+            zone_p, csv_p, dst_csv, fps = self._resolve_contested_zones_inputs(
+                tracking_csv=tracking_csv,
+                output_csv=output_csv,
+            )
+            payload = _execute_contested_zones_job(
+                zone_path=zone_p,
+                csv_path=csv_p,
+                output_csv=dst_csv,
+                fps=fps,
+            )
+        except Exception as exc:
+            logger.warning("Contested-zone analysis failed: %s", exc)
+            self._set_status(f"Contested-zone analysis failed: {exc}", busy=False)
+            return None
+        if payload is None:
+            return None
+        return self._apply_contested_zones_result(payload, open_studio=open_studio)
 
     # ------------------------------------------------------------------ #
     # File browsing & auto-detection
@@ -1222,6 +1473,9 @@ class TrackingAnalyzerDialog(QDialog):
         self.fps_edit.setEnabled(not running)
         self.anchor_part_combo.setEnabled(not running)
         self.min_body_overlap_spin.setEnabled(not running)
+        self.entry_rule_combo.setEnabled(not running)
+        self.contested_hierarchy_button.setEnabled(not running)
+        self.calibrate_scale_button.setEnabled(not running)
         self.export_events_csv_checkbox.setEnabled(not running)
         self.profile_combo.setEnabled(not running)
         self.output_mode_combo.setEnabled(not running)
@@ -1606,7 +1860,9 @@ class TrackingAnalyzerDialog(QDialog):
                 latency_reference_frame=latency_reference_frame,
             )
             self._set_status(f"{status_prefix}: running export…", busy=True)
-            output_path, events_path, _ = _execute_zone_export_job(job)
+            result = _execute_zone_export_job(job)
+            output_path, events_path, _ = result
+            pose_csv_path = getattr(result, "pose_csv_path", None)
         except Exception as exc:
             self._set_status(f"{status_prefix} failed: {exc}", busy=False)
             if show_error_dialog:
@@ -1617,8 +1873,11 @@ class TrackingAnalyzerDialog(QDialog):
         elapsed = time.monotonic() - start
         self._record_last_output(str(output_path))
         events_note = f" + events CSV ({Path(events_path).name})" if events_path else ""
+        pose_note = (
+            f" + pose entries CSV ({Path(pose_csv_path).name})" if pose_csv_path else ""
+        )
         self._set_status(
-            f"{status_prefix} saved to {output_path}{events_note} ({elapsed:.1f}s).",
+            f"{status_prefix} saved to {output_path}{events_note}{pose_note} ({elapsed:.1f}s).",
             busy=False,
         )
         return output_path
@@ -1734,21 +1993,29 @@ class TrackingAnalyzerDialog(QDialog):
         ):
             self._cleanup_export_worker()
 
-    def _on_export_finished(self, output_path: str, events_path: str = "") -> None:
+    def _on_export_finished(
+        self,
+        output_path: str,
+        events_path: str = "",
+        pose_csv_path: str = "",
+    ) -> None:
         status_prefix = self._active_status_prefix or "Zone analysis export"
         started = self._active_export_started
         elapsed = (time.monotonic() - started) if started is not None else None
         elapsed_suffix = f" ({elapsed:.1f}s)" if elapsed is not None else ""
         events_note = f" + events CSV ({Path(events_path).name})" if events_path else ""
+        pose_note = (
+            f" + pose entries CSV ({Path(pose_csv_path).name})" if pose_csv_path else ""
+        )
         self._record_last_output(output_path)
         if self._cancel_requested:
             self._set_status(
-                f"{status_prefix}: cancellation requested, but current step completed and saved {output_path}{events_note}{elapsed_suffix}.",
+                f"{status_prefix}: cancellation requested, but current step completed and saved {output_path}{events_note}{pose_note}{elapsed_suffix}.",
                 busy=False,
             )
         else:
             self._set_status(
-                f"{status_prefix} saved to {output_path}{events_note}{elapsed_suffix}.",
+                f"{status_prefix} saved to {output_path}{events_note}{pose_note}{elapsed_suffix}.",
                 busy=False,
             )
         self._maybe_cleanup_stopped_thread()
@@ -1813,7 +2080,7 @@ class TrackingAnalyzerDialog(QDialog):
         worker = _ZoneExportWorker(job=job)
         thread, bridge = attach_worker_to_thread(worker, owner=self)
         thread.started.connect(worker.run)
-        bridge.connect(worker.finished, self._on_export_finished, arity=2)
+        bridge.connect(worker.finished, self._on_export_finished, arity=3)
         bridge.connect(worker.failed, self._on_export_failed, arity=1)
         bridge.connect(worker.canceled, self._on_export_canceled, arity=0)
         worker.finished.connect(thread.quit, QtCore.Qt.DirectConnection)

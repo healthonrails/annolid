@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
+import math
 from pathlib import Path
+import threading
 from typing import Iterable
+import weakref
 
 import numpy as np
 from qtpy import QtCore, QtGui, QtWidgets
@@ -24,6 +28,55 @@ from annolid.gui.widgets.tiled_overlay_geometry import (
 from annolid.io.large_image import LargeImageBackend
 from annolid.io.large_image.common import array_to_qimage
 from annolid.utils.logger import logger
+
+_DISPLAY_RANGE_INIT_LOCK = threading.Lock()
+_MAX_DISPLAY_RANGE_CACHE_ENTRIES = 32
+
+
+def _compute_percentile_display_range(
+    sample: np.ndarray,
+) -> tuple[float, float] | None:
+    sample_f32 = np.asarray(sample, dtype=np.float32)
+    finite = sample_f32[np.isfinite(sample_f32)]
+    if finite.size == 0:
+        return None
+    vmin = float(np.percentile(finite, 1.0))
+    vmax = float(np.percentile(finite, 99.0))
+    if not math.isfinite(vmin) or not math.isfinite(vmax) or vmax <= vmin:
+        vmin = float(finite.min())
+        vmax = float(finite.max())
+    if not math.isfinite(vmin) or not math.isfinite(vmax):
+        return None
+    if vmax <= vmin:
+        return (vmin, vmin + 1.0)
+    return (vmin, vmax)
+
+
+def _array_to_qimage_with_range(
+    region: np.ndarray,
+    *,
+    vmin: float | None = None,
+    vmax: float | None = None,
+) -> QtGui.QImage:
+    if vmin is None or vmax is None:
+        return array_to_qimage(region)
+    try:
+        return array_to_qimage(region, vmin=vmin, vmax=vmax)
+    except TypeError:
+        arr = np.asarray(region)
+        if arr.dtype == np.uint8 or arr.dtype == np.bool_:
+            return array_to_qimage(arr)
+        arr_f32 = arr.astype(np.float32)
+        finite_mask = np.isfinite(arr_f32)
+        if not np.any(finite_mask) or float(vmax) <= float(vmin):
+            return array_to_qimage(np.zeros(arr.shape, dtype=np.uint8))
+        clean = np.where(finite_mask, arr_f32, float(vmin))
+        scaled = np.clip(
+            (clean - float(vmin)) * 255.0 / (float(vmax) - float(vmin)),
+            0.0,
+            255.0,
+        ).astype(np.uint8)
+        return array_to_qimage(scaled)
 
 
 class TiledViewportTilesMixin:
@@ -70,6 +123,175 @@ class TiledViewportTilesMixin:
         for item in self._tile_items.values():
             self._scene.removeItem(item)
         self._tile_items.clear()
+        self._clear_raster_display_range_cache()
+
+    def _display_range_cache_state(
+        self,
+    ) -> tuple[
+        threading.RLock,
+        OrderedDict[tuple[int, int], tuple[object, tuple[float, float] | None]],
+    ]:
+        lock = getattr(self, "_raster_display_range_lock", None)
+        cache = getattr(self, "_raster_display_range_cache", None)
+        if lock is None or cache is None:
+            with _DISPLAY_RANGE_INIT_LOCK:
+                lock = getattr(self, "_raster_display_range_lock", None)
+                if lock is None:
+                    lock = threading.RLock()
+                    self._raster_display_range_lock = lock
+                cache = getattr(self, "_raster_display_range_cache", None)
+                if cache is None:
+                    cache = OrderedDict()
+                    self._raster_display_range_cache = cache
+        return lock, cache
+
+    def _clear_raster_display_range_cache(self) -> None:
+        lock, cache = self._display_range_cache_state()
+        with lock:
+            cache.clear()
+
+    @staticmethod
+    def _sample_backend_for_display_range(
+        backend: LargeImageBackend,
+    ) -> np.ndarray | None:
+        # 1. Prefer raw non-uint8 thumbnail when the backend returns unnormalized pixels.
+        thumb_fn = getattr(backend, "get_thumbnail", None)
+        if callable(thumb_fn):
+            try:
+                thumb = thumb_fn(max_size=512)
+            except Exception as exc:
+                logger.debug(
+                    "Failed reading backend thumbnail for display range: %s", exc
+                )
+                thumb = None
+            if thumb is not None and not isinstance(thumb, QtGui.QImage):
+                thumb_arr = np.asarray(thumb)
+                if (
+                    thumb_arr.size > 0
+                    and thumb_arr.dtype != np.uint8
+                    and thumb_arr.dtype != np.bool_
+                ):
+                    return thumb_arr
+
+        # 2. Fall back to reading raw non-uint8 pixels from the coarsest pyramid level
+        # (needed for backends like TiffFileBackend whose get_thumbnail normalizes to uint8).
+        try:
+            levels = max(1, int(backend.get_level_count()))
+            coarse_level = levels - 1
+            coarse_w, coarse_h = backend.get_level_shape(coarse_level)
+        except Exception as exc:
+            logger.debug("Failed reading coarse level shape for display range: %s", exc)
+            return None
+        if coarse_w <= 0 or coarse_h <= 0:
+            return None
+        if coarse_w * coarse_h <= 1024 * 1024:
+            try:
+                sample = backend.read_region(
+                    0, 0, int(coarse_w), int(coarse_h), level=coarse_level
+                )
+            except Exception as exc:
+                logger.debug(
+                    "Failed reading coarse level region for display range: %s", exc
+                )
+                return None
+            if isinstance(sample, QtGui.QImage):
+                return None
+            arr = np.asarray(sample)
+            if arr.size > 0 and arr.dtype != np.uint8 and arr.dtype != np.bool_:
+                return arr
+            return None
+
+        # Large single-level image: sample a 3x3 grid of small tiles evenly across the image.
+        patch_w = min(128, int(coarse_w))
+        patch_h = min(128, int(coarse_h))
+        xs = (
+            [0, max(0, (int(coarse_w) - patch_w) // 2), max(0, int(coarse_w) - patch_w)]
+            if coarse_w > patch_w
+            else [0]
+        )
+        ys = (
+            [0, max(0, (int(coarse_h) - patch_h) // 2), max(0, int(coarse_h) - patch_h)]
+            if coarse_h > patch_h
+            else [0]
+        )
+        samples: list[np.ndarray] = []
+        for sy in ys:
+            for sx in xs:
+                try:
+                    patch = backend.read_region(
+                        sx, sy, patch_w, patch_h, level=coarse_level
+                    )
+                except Exception as exc:
+                    logger.debug(
+                        "Failed sampling tile (%s, %s) for display range: %s",
+                        sx,
+                        sy,
+                        exc,
+                    )
+                    continue
+                if isinstance(patch, QtGui.QImage):
+                    continue
+                patch_arr = np.asarray(patch)
+                if (
+                    patch_arr.size > 0
+                    and patch_arr.dtype != np.uint8
+                    and patch_arr.dtype != np.bool_
+                ):
+                    samples.append(patch_arr.ravel())
+        if not samples:
+            return None
+        return np.concatenate(samples)
+
+    def _get_or_compute_display_range(
+        self, backend: LargeImageBackend
+    ) -> tuple[float, float] | None:
+        page_getter = getattr(backend, "get_current_page", None)
+        try:
+            page_idx = int(page_getter() or 0) if callable(page_getter) else 0
+        except Exception as exc:
+            logger.debug(
+                "Failed reading backend current page for display range: %s", exc
+            )
+            page_idx = 0
+        cache_key = (id(backend), page_idx)
+        lock, cache = self._display_range_cache_state()
+        with lock:
+            cached = cache.get(cache_key)
+            if cached is not None:
+                ref, value = cached
+                if ref is None or ref() is backend:
+                    cache.move_to_end(cache_key)
+                    return value
+                cache.pop(cache_key, None)
+
+        sample = self._sample_backend_for_display_range(backend)
+        computed = (
+            _compute_percentile_display_range(sample) if sample is not None else None
+        )
+        try:
+            ref_obj: object = weakref.ref(backend)
+        except TypeError:
+            ref_obj = None
+        with lock:
+            cache[cache_key] = (ref_obj, computed)
+            cache.move_to_end(cache_key)
+            while len(cache) > _MAX_DISPLAY_RANGE_CACHE_ENTRIES:
+                cache.popitem(last=False)
+        return computed
+
+    def _region_to_qimage(
+        self, backend: LargeImageBackend, region: object
+    ) -> QtGui.QImage:
+        if isinstance(region, QtGui.QImage):
+            return region
+        arr = np.asarray(region)
+        if arr.dtype == np.uint8 or arr.dtype == np.bool_:
+            return array_to_qimage(arr)
+        display_range = self._get_or_compute_display_range(backend)
+        if display_range is None:
+            return array_to_qimage(arr)
+        vmin, vmax = display_range
+        return _array_to_qimage_with_range(arr, vmin=vmin, vmax=vmax)
 
     def visible_tile_keys(self, level: int = 0) -> list[TileKey]:
         return self._visible_tile_keys_for_backend(self.backend, level=level)
@@ -300,6 +522,49 @@ class TiledViewportTilesMixin:
                 return base_scale * max(1e-6, res_ratio)
         return base_scale * max(1e-6, max(scale_x, scale_y))
 
+    @staticmethod
+    def _level_downsamples_for_backend(
+        backend: LargeImageBackend, levels: int
+    ) -> list[float] | None:
+        try:
+            level0_w, level0_h = backend.get_level_shape(0)
+        except Exception as exc:
+            logger.debug(
+                "Failed reading level 0 shape for pyramid downsamples: %s", exc
+            )
+            return None
+        base_w = max(1.0, float(level0_w))
+        base_h = max(1.0, float(level0_h))
+        downsample_getter = getattr(backend, "get_level_downsample", None)
+        downsamples: list[float] = []
+        for lvl in range(levels):
+            ds: float | None = None
+            try:
+                lvl_w, lvl_h = backend.get_level_shape(lvl)
+                if lvl_w > 0 and lvl_h > 0:
+                    ds = max(base_w / float(lvl_w), base_h / float(lvl_h))
+            except Exception as exc:
+                logger.debug(
+                    "Failed reading level %s shape for pyramid downsample: %s",
+                    lvl,
+                    exc,
+                )
+            if ds is None and callable(downsample_getter):
+                try:
+                    raw_ds = float(downsample_getter(lvl))
+                    if math.isfinite(raw_ds) and raw_ds > 0.0:
+                        ds = raw_ds
+                except Exception as exc:
+                    logger.debug(
+                        "Failed reading level %s downsample from backend: %s",
+                        lvl,
+                        exc,
+                    )
+            if ds is None or not math.isfinite(ds) or ds <= 0.0:
+                ds = float(2**lvl)
+            downsamples.append(ds)
+        return downsamples
+
     def _select_level(self) -> int:
         return self._select_level_for_backend(self.backend)
 
@@ -316,7 +581,12 @@ class TiledViewportTilesMixin:
         if levels <= 1:
             return 0
         scale = self._effective_scale_for_backend(backend, sx=sx, sy=sy)
-        return select_pyramid_level(level_count=levels, effective_scale=scale)
+        downsamples = self._level_downsamples_for_backend(backend, levels)
+        return select_pyramid_level(
+            level_count=levels,
+            effective_scale=scale,
+            level_downsamples=downsamples,
+        )
 
     def _prioritize_visible_keys(
         self,
@@ -648,7 +918,7 @@ class TiledViewportTilesMixin:
         region = self.backend.read_region(
             x, y, self.tile_size, self.tile_size, level=key.level
         )
-        return region if isinstance(region, QtGui.QImage) else array_to_qimage(region)
+        return self._region_to_qimage(self.backend, region)
 
     def _load_raster_overlay_tile(self, layer_id: str, key: TileKey) -> QtGui.QImage:
         runtime = self._raster_overlay_layers.get(str(layer_id or ""))
@@ -660,7 +930,7 @@ class TiledViewportTilesMixin:
         region = backend.read_region(
             x, y, self.tile_size, self.tile_size, level=key.level
         )
-        return region if isinstance(region, QtGui.QImage) else array_to_qimage(region)
+        return self._region_to_qimage(backend, region)
 
     def _load_label_tile(self, key: TileKey) -> QtGui.QImage:
         backend = self._label_backend

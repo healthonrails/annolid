@@ -311,10 +311,57 @@ class ZonePanelShapesMixin:
         if not zones:
             self._set_status("No zones on canvas to show or hide.")
             return True
-        any_visible = any(bool(getattr(shape, "visible", True)) for shape in zones)
+        is_visible_fn = getattr(self.canvas, "isVisible", None)
+
+        def _shape_is_visible(shape) -> bool:
+            if callable(is_visible_fn):
+                try:
+                    return bool(is_visible_fn(shape))
+                except TypeError:
+                    pass
+            return bool(getattr(shape, "visible", True))
+
+        any_visible = any(_shape_is_visible(shape) for shape in zones)
         target_visible = not any_visible
+        owner = getattr(self, "_owner_window", None) or self.parent()
+        sync_vis = (
+            getattr(owner, "_sync_shape_visibility_without_signal", None)
+            if owner is not None
+            else None
+        )
+        set_shape_visible = getattr(self.canvas, "setShapeVisible", None)
         for shape in zones:
-            shape.visible = target_visible
+            synced = False
+            if callable(sync_vis):
+                synced = bool(sync_vis(shape, target_visible))
+            if not synced:
+                if callable(set_shape_visible):
+                    set_shape_visible(shape, target_visible)
+                else:
+                    shape.visible = target_visible
+            elif bool(getattr(shape, "visible", True)) != target_visible:
+                shape.visible = target_visible
+        if not target_visible:
+            hidden_ids = {id(shape) for shape in zones}
+            current_selected = list(getattr(self.canvas, "selectedShapes", None) or [])
+            remaining_selected = [
+                shape for shape in current_selected if id(shape) not in hidden_ids
+            ]
+            if len(remaining_selected) != len(current_selected):
+                self._syncing_selection = True
+                try:
+                    select_shapes = getattr(self.canvas, "selectShapes", None)
+                    if callable(select_shapes):
+                        select_shapes(remaining_selected)
+                    else:
+                        self.canvas.selectedShapes = remaining_selected
+                finally:
+                    self._syncing_selection = False
+            if (
+                self._selected_shape is not None
+                and id(self._selected_shape) in hidden_ids
+            ):
+                self._selected_shape = None
         self.canvas.update()
         self._refresh_shape_list(select_shape=self._selected_shape)
         self._set_status(

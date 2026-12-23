@@ -551,16 +551,41 @@ def prioritize_tile_keys(
     return tuple(sorted(keys, key=_distance))
 
 
-def select_pyramid_level(*, level_count: int, effective_scale: float) -> int:
+def select_pyramid_level(
+    *,
+    level_count: int,
+    effective_scale: float,
+    level_downsamples: Sequence[float] | None = None,
+) -> int:
     levels = max(1, int(level_count))
     if levels <= 1:
         return 0
     scale = float(effective_scale)
-    level = 0
-    while level + 1 < levels and scale < 0.5:
-        level += 1
-        scale *= 2.0
-    return level
+    if level_downsamples is None:
+        level = 0
+        while level + 1 < levels and scale < 0.5:
+            level += 1
+            scale *= 2.0
+        return level
+
+    if not math.isfinite(scale) or scale <= 0.0:
+        target_downsample = math.inf
+    else:
+        target_downsample = 1.0 / scale
+
+    best_level = 0
+    best_downsample = -1.0
+    for idx in range(min(levels, len(level_downsamples))):
+        try:
+            ds = float(level_downsamples[idx])
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(ds) or ds <= 0.0:
+            continue
+        if ds <= target_downsample + 1e-9 and ds > best_downsample:
+            best_level = idx
+            best_downsample = ds
+    return best_level
 
 
 def label_scene_to_level0(

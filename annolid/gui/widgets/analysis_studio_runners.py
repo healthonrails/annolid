@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+from dataclasses import is_dataclass, replace as dataclass_replace
 import io
 from pathlib import Path
 import tempfile
@@ -553,22 +554,76 @@ class AnalysisStudioRunnersMixin:
 
         return _job
 
+    @staticmethod
+    def _resolve_tracking_csv_from_candidate(candidate: Path) -> Path:
+        """Resolve a tracking CSV path from a CSV file, video file, or directory."""
+        if candidate.is_file() and candidate.suffix.lower() == ".csv":
+            return candidate
+        if candidate.is_dir():
+            cands: list[Path] = []
+            for pattern in ("*tracking*.csv", "*tracked*.csv"):
+                cands.extend(sorted(candidate.glob(pattern)))
+            seen: set[Path] = set()
+            for cand in cands:
+                if cand not in seen and cand.is_file():
+                    seen.add(cand)
+                    return cand
+            raise ValueError(
+                f"No tracking CSV (*tracking*.csv or *tracked*.csv) found in directory: {candidate}"
+            )
+        if candidate.is_file():
+            for suf in ("_tracking.csv", "_tracked.csv"):
+                direct = candidate.parent / f"{candidate.stem}{suf}"
+                if direct.is_file():
+                    return direct
+            cand_dir = candidate.with_suffix("")
+            cands = []
+            for pattern in ("*tracking*.csv", "*tracked*.csv"):
+                if cand_dir.is_dir():
+                    cands.extend(sorted(cand_dir.glob(pattern)))
+                cands.extend(
+                    sorted(candidate.parent.glob(f"{candidate.stem}{pattern}"))
+                )
+            for cand in cands:
+                if cand.is_file():
+                    return cand
+            raise ValueError(
+                f"No tracking CSV (*tracking*.csv or *tracked*.csv) found for {candidate.name}. "
+                "Select a tracking CSV or run tracking first."
+            )
+        raise ValueError(f"Tracking CSV not found: {candidate}")
+
     def _prepare_social_hierarchy_job(self) -> Callable[[], Dict[str, Any]]:
         inter_raw = self.hier_interactions_edit.text().strip()
         from_tracking = bool(self.hier_from_tracking_cb.isChecked())
-        if not inter_raw and from_tracking:
-            inter_raw = self.source_edit.text().strip()
         stab_raw = self.hier_stability_edit.text().strip()
         conf_raw = (
             self.hier_confounds_edit.text().strip()
             if getattr(self, "hier_confounds_edit", None) is not None
             else ""
         )
-        if not inter_raw and not stab_raw and not conf_raw:
+        source_raw = self.source_edit.text().strip()
+        if (
+            not inter_raw
+            and not (from_tracking and source_raw)
+            and not stab_raw
+            and not conf_raw
+        ):
             raise ValueError(
                 "Specify an Interactions CSV (or enable From Tracking CSV), a Multi-Assay Stability CSV, and/or a Confounds JSON."
             )
-        inter_path = Path(inter_raw).expanduser().resolve() if inter_raw else None
+        inter_path: Optional[Path] = None
+        if from_tracking:
+            if inter_raw:
+                inter_path = self._resolve_tracking_csv_from_candidate(
+                    Path(inter_raw).expanduser().resolve()
+                )
+            elif source_raw:
+                inter_path = self._resolve_tracking_csv_from_candidate(
+                    self._resolve_tracking_input()
+                )
+        elif inter_raw:
+            inter_path = Path(inter_raw).expanduser().resolve()
         stab_path = Path(stab_raw).expanduser().resolve() if stab_raw else None
         conf_path = Path(conf_raw).expanduser().resolve() if conf_raw else None
         beh_raw = self.hier_behaviors_edit.text().strip()
@@ -943,20 +998,117 @@ class AnalysisStudioRunnersMixin:
             )
             self.status_label.setText(f"Exported IRR disagreements to {chosen}")
 
-    def _export_cohort_comparisons_csv(self) -> None:
-        if self._last_cohort_report is None:
-            return
-        chosen, _ = QtWidgets.QFileDialog.getSaveFileName(
-            self,
-            "Export Cohort Inferential Comparisons CSV",
-            "cohort_comparisons.csv",
-            "CSV Files (*.csv)",
+    def _cohort_report_with_selected_posthoc(self, report: Any) -> Any:
+        """Return a cohort report copy whose per-comparison post-hoc tuples match ``_last_cohort_posthoc``."""
+        if not is_dataclass(report) or not hasattr(report, "comparisons"):
+            return report
+        posthoc_rows = list(getattr(self, "_last_cohort_posthoc", None) or [])
+        by_beh_tukey: Dict[str, List[Dict[str, Any]]] = {}
+        by_beh_dunn: Dict[str, List[Dict[str, Any]]] = {}
+        for rec in posthoc_rows:
+            if not isinstance(rec, dict):
+                continue
+            beh = str(rec.get("behavior") or "")
+            if not beh:
+                continue
+            item = {k: v for k, v in rec.items() if k not in {"behavior", "method"}}
+            method_hint = str(rec.get("method") or rec.get("test") or "").lower()
+            if "tukey" in method_hint:
+                by_beh_tukey.setdefault(beh, []).append(item)
+            else:
+                by_beh_dunn.setdefault(beh, []).append(item)
+        updated_comparisons = []
+        for comp in report.comparisons:
+            if is_dataclass(comp):
+                beh = str(getattr(comp, "behavior", ""))
+                updated_comparisons.append(
+                    dataclass_replace(
+                        comp,
+                        tukey_posthoc=tuple(by_beh_tukey.get(beh, ())),
+                        dunn_posthoc=tuple(by_beh_dunn.get(beh, ())),
+                    )
+                )
+            else:
+                updated_comparisons.append(comp)
+        return dataclass_replace(report, comparisons=tuple(updated_comparisons))
+
+    def _write_cohort_posthoc_csv(self, output_path: Path) -> Optional[Path]:
+        posthoc_rows = list(getattr(self, "_last_cohort_posthoc", None) or [])
+        if not posthoc_rows:
+            return None
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(
+            [
+                "Behavior",
+                "Method",
+                "Test",
+                "GroupA",
+                "GroupB",
+                "Diff",
+                "SE",
+                "Stat",
+                "PRaw",
+                "PAdj",
+                "EffectSize",
+                "Significant",
+            ]
         )
-        if chosen:
-            write_cohort_comparisons_csv(
-                self._last_cohort_report.comparisons, Path(chosen)
+        for rec in posthoc_rows:
+            p_adj = rec.get("p_adj")
+            sig_str = (
+                "true"
+                if (isinstance(p_adj, (int, float)) and float(p_adj) < 0.05)
+                else "false"
             )
-            self.status_label.setText(f"Exported cohort comparisons to {chosen}")
+            eff = rec.get("effect_size")
+            writer.writerow(
+                [
+                    rec.get("behavior", ""),
+                    rec.get("method", ""),
+                    rec.get("test", ""),
+                    rec.get("group_a", ""),
+                    rec.get("group_b", ""),
+                    rec.get("diff", ""),
+                    rec.get("se", ""),
+                    rec.get("stat", ""),
+                    rec.get("p_raw", ""),
+                    p_adj if p_adj is not None else "",
+                    eff if eff is not None else "",
+                    sig_str,
+                ]
+            )
+        atomic_write_text(output_path, buf.getvalue(), encoding="utf-8")
+        return output_path
+
+    def _export_cohort_comparisons_csv(
+        self, output_path: Optional[Path | str] = None
+    ) -> Optional[Path]:
+        if self._last_cohort_report is None:
+            return None
+        if output_path is None or isinstance(output_path, bool):
+            chosen, _ = QtWidgets.QFileDialog.getSaveFileName(
+                self,
+                "Export Cohort Inferential Comparisons CSV",
+                "cohort_comparisons.csv",
+                "CSV Files (*.csv)",
+            )
+            if not chosen:
+                return None
+            out = Path(chosen)
+        else:
+            out = Path(output_path)
+        write_cohort_comparisons_csv(self._last_cohort_report.comparisons, out)
+        posthoc_out = self._write_cohort_posthoc_csv(
+            out.with_name(f"{out.stem}_posthoc.csv")
+        )
+        if posthoc_out is not None:
+            self.status_label.setText(
+                f"Exported cohort comparisons to {out} (+ post-hoc CSV {posthoc_out.name})"
+            )
+        else:
+            self.status_label.setText(f"Exported cohort comparisons to {out}")
+        return out
 
     def _export_cohort_synthetic_budget_csv(
         self, output_path: Optional[Path | str] = None
@@ -1219,11 +1371,15 @@ class AnalysisStudioRunnersMixin:
             out_dir = Path(chosen)
         else:
             out_dir = Path(output_dir)
+        export_report = self._cohort_report_with_selected_posthoc(report)
         artifacts = write_cohort_report_bundle(
-            report,
+            export_report,
             out_dir,
             write_xlsx=True,
         )
+        posthoc_csv = self._write_cohort_posthoc_csv(out_dir / "cohort_posthoc.csv")
+        if posthoc_csv is not None:
+            artifacts["posthoc_csv"] = posthoc_csv
         self.status_label.setText(f"Exported cohort report bundle to {out_dir}")
         return artifacts
 
@@ -1247,7 +1403,8 @@ class AnalysisStudioRunnersMixin:
             out = Path(output_path)
         if out.suffix.lower() != ".xlsx":
             out = out.with_suffix(".xlsx")
-        write_behavior_excel_workbook(out, cohort_report=report)
+        export_report = self._cohort_report_with_selected_posthoc(report)
+        write_behavior_excel_workbook(out, cohort_report=export_report)
         self.status_label.setText(f"Exported cohort Excel workbook to {out}")
         return out
 

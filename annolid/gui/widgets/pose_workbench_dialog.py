@@ -1055,7 +1055,9 @@ class PoseWorkbenchWidget(QtWidgets.QWidget):
             if hasattr(self, "cutie_pose_audit_widget"):
                 self.cutie_pose_audit_widget.apply_owner_context()
 
-        cur_frame = getattr(owner, "current_frame_number", None)
+        cur_frame = getattr(owner, "frame_number", None)
+        if cur_frame is None:
+            cur_frame = getattr(owner, "current_frame_number", None)
         if isinstance(cur_frame, int) and cur_frame >= 0:
             self.swap_start_spin.setValue(cur_frame)
 
