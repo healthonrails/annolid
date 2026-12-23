@@ -78,6 +78,6 @@ def predict_coco(img, device=None, *, pretrained: bool = True):
     coco_model.to(device)
     coco_model.eval()
 
-    with torch.no_grad():
+    with torch.inference_mode():
         prediction = coco_model([img.to(device)])
         return prediction

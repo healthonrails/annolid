@@ -8,6 +8,8 @@ No detectron2 dependency.  Uses the same torchvision model as
 from __future__ import annotations
 
 import glob
+import itertools
+import logging
 import queue
 from pathlib import Path
 from typing import Optional
@@ -27,6 +29,8 @@ from annolid.data.videos import key_frames
 from annolid.postprocessing.quality_control import TracksResults, pred_dict_to_labelme
 from annolid.segmentation.maskrcnn.coco_dataset import load_class_names
 from annolid.tracker.simple_instances import SimpleInstances
+
+logger = logging.getLogger(__name__)
 
 
 def _get_device() -> str:
@@ -127,6 +131,7 @@ class Segmentor:
         self.right_object_queue: queue.PriorityQueue = queue.PriorityQueue(3)
         self.right_interact_queue: queue.PriorityQueue = queue.PriorityQueue(3)
         self.left_interact_queue: queue.PriorityQueue = queue.PriorityQueue(3)
+        self._queue_counter = itertools.count()
         self.subject_instance_name = "Mouse"
         self.left_object_name = "LeftTeaball"
         self.right_object_name = "RightTeaball"
@@ -150,7 +155,7 @@ class Segmentor:
             img_rgb.astype(np.float32).transpose(2, 0, 1) / 255.0
         ).to(self.device)
 
-        with torch.no_grad():
+        with torch.inference_mode():
             outputs = self.model([img_tensor])
 
         output = outputs[0]
@@ -165,17 +170,17 @@ class Segmentor:
     def to_labelme(self, instances, image_path: str, height: int, width: int) -> str:
         """Convert ``instances`` to a LabelMe JSON file and return its path."""
         results = self._process_instances(instances, width=width)
-        df_res = pd.DataFrame(results)
-        df_res = df_res.groupby(["instance_name"], sort=False).head(
-            self.num_instances_per_class
-        )
-        results = df_res.to_dict(orient="records")
+        if results:
+            df_res = pd.DataFrame(results)
+            df_res = df_res.groupby(["instance_name"], sort=False).head(
+                self.num_instances_per_class
+            )
+            results = df_res.to_dict(orient="records")
         frame_label_list = []
         for res in results:
             label_list = pred_dict_to_labelme(res)
             frame_label_list += label_list
-        img_ext = Path(image_path).suffix
-        json_path = image_path.replace(img_ext, ".json")
+        json_path = str(Path(image_path).with_suffix(".json"))
         save_labels(
             json_path,
             str(Path(image_path).name),
@@ -194,6 +199,9 @@ class Segmentor:
     def on_image(self, image_path: str, display: bool = True) -> None:
         """Run instance segmentation on a single image."""
         image = cv2.imread(image_path)
+        if image is None:
+            logger.warning("Failed to read image: %s", image_path)
+            return
         height, width, _ = image.shape
         instances = self._predict(image)
 
@@ -213,9 +221,9 @@ class Segmentor:
         classes = instances.pred_classes
         has_mask = instances.has("pred_masks")
 
-        # Generate distinct colours for each class
-        np.random.seed(42)
-        colors = np.random.randint(0, 255, size=(self.num_classes + 1, 3)).tolist()
+        # Generate distinct colours for each class without mutating global RNG state
+        rng = np.random.default_rng(42)
+        colors = rng.integers(0, 255, size=(self.num_classes + 1, 3)).tolist()
 
         for i in range(len(instances)):
             if scores[i] < self.score_threshold:
@@ -276,59 +284,77 @@ class Segmentor:
             return
 
         self.cap = cv2.VideoCapture(video_path)
-        num_frames = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        width = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-        height = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        try:
+            num_frames = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            width = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+            height = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
 
-        tracker = None
-        if tracking:
-            from annolid.tracker.bbox_iou_tracker import BBoxIOUTracker
+            tracker = None
+            if tracking:
+                from annolid.tracker.bbox_iou_tracker import BBoxIOUTracker
 
-            tracker = BBoxIOUTracker(
-                video_height=height,
-                video_width=width,
-                max_num_instances=200,
-                max_lost_frame_count=30,
-                min_box_rel_dim=0.02,
-                min_instance_period=1,
-                track_iou_threshold=0.3,
+                tracker = BBoxIOUTracker(
+                    video_height=height,
+                    video_width=width,
+                    max_num_instances=200,
+                    max_lost_frame_count=30,
+                    min_box_rel_dim=0.02,
+                    min_instance_period=1,
+                    track_iou_threshold=0.3,
+                )
+
+            if on_keyframes:
+                out_img_dir = key_frames(video_path)
+                self.on_image_folder(out_img_dir)
+
+            tracking_results = []
+            frame_number = 0
+            for frame in videos.frame_from_video(self.cap, num_frames):
+                if frame_number % skip_frames == 0:
+                    instances = self._predict(frame)
+                    out_dict: dict = {}
+                    if tracker:
+                        instances = tracker.update(instances)
+                    num_instance = len(instances)
+                    if num_instance == 0:
+                        out_dict["frame_number"] = frame_number
+                        out_dict["x1"] = None
+                        out_dict["y1"] = None
+                        out_dict["x2"] = None
+                        out_dict["y2"] = None
+                        out_dict["instance_name"] = None
+                        out_dict["class_score"] = None
+                        out_dict["segmentation"] = None
+                        out_dict["tracking_id"] = None
+                        tracking_results.append(out_dict)
+                    else:
+                        _res = self._process_instances(instances, frame_number, width)
+                        tracking_results += _res
+                frame_number += 1
+                if frame_number % 100 == 0:
+                    print("Processing frame number: ", frame_number)
+        finally:
+            self.cap.release()
+
+        if tracking_results:
+            df = pd.DataFrame(tracking_results)
+            df_top = df.groupby(["frame_number", "instance_name"], sort=False).head(
+                self.num_instances_per_class
             )
-
-        if on_keyframes:
-            out_img_dir = key_frames(video_path)
-            self.on_image_folder(out_img_dir)
-
-        tracking_results = []
-        frame_number = 0
-        for frame in videos.frame_from_video(self.cap, num_frames):
-            if frame_number % skip_frames == 0:
-                instances = self._predict(frame)
-                out_dict: dict = {}
-                if tracker:
-                    instances = tracker.update(instances)
-                num_instance = len(instances)
-                if num_instance == 0:
-                    out_dict["frame_number"] = frame_number
-                    out_dict["x1"] = None
-                    out_dict["y1"] = None
-                    out_dict["x2"] = None
-                    out_dict["y2"] = None
-                    out_dict["instance_name"] = None
-                    out_dict["class_score"] = None
-                    out_dict["segmentation"] = None
-                    out_dict["tracking_id"] = None
-                    tracking_results.append(out_dict)
-                else:
-                    _res = self._process_instances(instances, frame_number, width)
-                    tracking_results += _res
-            frame_number += 1
-            if frame_number % 100 == 0:
-                print("Processing frame number: ", frame_number)
-
-        df = pd.DataFrame(tracking_results)
-        df_top = df.groupby(["frame_number", "instance_name"], sort=False).head(
-            self.num_instances_per_class
-        )
+        else:
+            df_top = pd.DataFrame(
+                columns=[
+                    "frame_number",
+                    "x1",
+                    "y1",
+                    "x2",
+                    "y2",
+                    "instance_name",
+                    "class_score",
+                    "segmentation",
+                    "tracking_id",
+                ]
+            )
         if output_dir:
             output_dir_path = Path(output_dir)
             output_dir_path.mkdir(parents=True, exist_ok=True)
@@ -357,21 +383,19 @@ class Segmentor:
     ) -> None:
         if out_dict["instance_name"] == instance_name:
             if instance_queue.full():
-                try:
-                    instance_queue.get()
-                except TypeError:
-                    print(
-                        "Comparison between instances of 'dict' and 'dict' is not supported."
-                    )
-            else:
-                instance_queue.put((1 - out_dict["class_score"], out_dict))
+                instance_queue.get()
+            counter = getattr(self, "_queue_counter", None)
+            if counter is None:
+                counter = itertools.count()
+                self._queue_counter = counter
+            instance_queue.put((1 - out_dict["class_score"], next(counter), out_dict))
 
     def _overlap_with_subject_instance(self, out_dict: dict) -> bool:
         if self.subject_queue.qsize() == 0:
             return True
         subject_instance_best_score = self.subject_queue.get()
         _iou = mask_iou(
-            subject_instance_best_score[1]["segmentation"], out_dict["segmentation"]
+            subject_instance_best_score[-1]["segmentation"], out_dict["segmentation"]
         )
         self.subject_queue.put(subject_instance_best_score)
         return _iou > 0
@@ -381,7 +405,7 @@ class Segmentor:
             return True
         left_object_best_score = self.left_object_queue.get()
         _iou = mask_iou(
-            left_object_best_score[1]["segmentation"], out_dict["segmentation"]
+            left_object_best_score[-1]["segmentation"], out_dict["segmentation"]
         )
         self.left_object_queue.put(left_object_best_score)
         return _iou > 0
@@ -391,7 +415,7 @@ class Segmentor:
             return True
         right_object_best_score = self.right_object_queue.get()
         _iou = mask_iou(
-            right_object_best_score[1]["segmentation"], out_dict["segmentation"]
+            right_object_best_score[-1]["segmentation"], out_dict["segmentation"]
         )
         self.right_object_queue.put(right_object_best_score)
         return _iou > 0
@@ -402,8 +426,8 @@ class Segmentor:
         right_object_best_score = self.right_object_queue.get()
         subject_best_score = self.subject_queue.get()
         _iou = mask_iou(
-            right_object_best_score[1]["segmentation"],
-            subject_best_score[1]["segmentation"],
+            right_object_best_score[-1]["segmentation"],
+            subject_best_score[-1]["segmentation"],
         )
         self.right_object_queue.put(right_object_best_score)
         self.subject_queue.put(subject_best_score)
@@ -415,8 +439,8 @@ class Segmentor:
         left_object_best_score = self.left_object_queue.get()
         subject_best_score = self.subject_queue.get()
         _iou = mask_iou(
-            left_object_best_score[1]["segmentation"],
-            subject_best_score[1]["segmentation"],
+            left_object_best_score[-1]["segmentation"],
+            subject_best_score[-1]["segmentation"],
         )
         self.left_object_queue.put(left_object_best_score)
         self.subject_queue.put(subject_best_score)
@@ -540,30 +564,29 @@ class Segmentor:
 
     def extract_mask_roi_features(self, frame):
         """Extract Mask R-CNN ROI features from a video frame."""
-        im = frame[:, :, ::-1]
-        height, width = im.shape[:2]
+        im = frame[:, :, ::-1].copy()
         image = torch.as_tensor(im.astype("float32").transpose(2, 0, 1) / 255.0).to(
             self.device
         )
 
         self.model.eval()
-        with torch.no_grad():
-            images = self.model.transform([image])
+        with torch.inference_mode():
+            images, _ = self.model.transform([image])
             features = self.model.backbone(images.tensors)
-            proposals, _ = self.model.rpn(images, features)
+            _proposals, _ = self.model.rpn(images, features)
             # Return backbone features as a proxy
             return features
 
     def extract_backbone_features(self, frame):
         """Extract backbone feature maps from a video frame."""
-        im = frame[:, :, ::-1]
+        im = frame[:, :, ::-1].copy()
         image = torch.as_tensor(im.astype("float32").transpose(2, 0, 1) / 255.0).to(
             self.device
         )
 
         self.model.eval()
-        with torch.no_grad():
-            images = self.model.transform([image])
+        with torch.inference_mode():
+            images, _ = self.model.transform([image])
             return self.model.backbone(images.tensors)
 
     def get_activation_frome_layer(self, layer_name: str):

@@ -271,9 +271,13 @@ def _pair_wise(a, b):
 
 
 def _cosine(a, b, normalized=False):
+    a = np.asarray(a, dtype=np.float64)
+    b = np.asarray(b, dtype=np.float64)
     if not normalized:
-        a = np.asarray(a) / np.linalg.norm(a, axis=1, keepdims=True)
-        b = np.asarray(b) / np.linalg.norm(b, axis=1, keepdims=True)
+        a_norms = np.maximum(np.linalg.norm(a, axis=1, keepdims=True), 1e-12)
+        b_norms = np.maximum(np.linalg.norm(b, axis=1, keepdims=True), 1e-12)
+        a = a / a_norms
+        b = b / b_norms
     return 1.0 - np.dot(a, b.T)
 
 

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 import hashlib
+import logging
 import math
 from pathlib import Path
 import random
@@ -60,6 +61,8 @@ from annolid.pose.panoptic import (
 from annolid.pose.predictor import _optimal_ort_cpu_threads
 from annolid.utils.atomic_io import atomic_write_json
 from annolid.utils.safe_torch_load import safe_torch_load
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "TopDownPoseConfig",
@@ -1745,10 +1748,14 @@ def export_topdown_onnx(
         do_constant_folding=True,
     )
     try:
-        torch.onnx.export(model, (dummy,), str(tmp_out), dynamo=False, **export_kw)
-    except TypeError:
-        torch.onnx.export(model, (dummy,), str(tmp_out), **export_kw)
-    tmp_out.replace(out)
+        try:
+            torch.onnx.export(model, (dummy,), str(tmp_out), dynamo=False, **export_kw)
+        except TypeError:
+            torch.onnx.export(model, (dummy,), str(tmp_out), **export_kw)
+        tmp_out.replace(out)
+    finally:
+        if tmp_out.exists():
+            tmp_out.unlink(missing_ok=True)
 
     meta_path = out.with_suffix(".json")
     atomic_write_json(
@@ -1806,16 +1813,20 @@ def quantize_topdown_onnx_int8(
             return next(self._it, None)
 
     tmp_dst = dst.with_suffix(".onnx.tmp")
-    quantize_static(
-        model_input=str(src),
-        model_output=str(tmp_dst),
-        calibration_data_reader=_Reader(batches),
-        quant_format=QuantFormat.QDQ,
-        activation_type=QuantType.QUInt8,
-        weight_type=QuantType.QInt8,
-        per_channel=bool(per_channel),
-    )
-    tmp_dst.replace(dst)
+    try:
+        quantize_static(
+            model_input=str(src),
+            model_output=str(tmp_dst),
+            calibration_data_reader=_Reader(batches),
+            quant_format=QuantFormat.QDQ,
+            activation_type=QuantType.QUInt8,
+            weight_type=QuantType.QInt8,
+            per_channel=bool(per_channel),
+        )
+        tmp_dst.replace(dst)
+    finally:
+        if tmp_dst.exists():
+            tmp_dst.unlink(missing_ok=True)
     atomic_write_json(dst.with_suffix(".json"), meta, indent=2)
     return dst
 
@@ -2059,7 +2070,18 @@ def train_topdown_pose(
         if req_amp in {"bf16", "bfloat16"}:
             amp_dt = torch.bfloat16
         elif req_amp in {"fp16", "float16"}:
-            amp_dt = torch.float16
+            if device.type == "mps":
+                logger.warning(
+                    "Disabling unsafe float16 autocast on MPS (GradScaler is unsupported); "
+                    "falling back to float32."
+                )
+            else:
+                amp_dt = torch.float16
+    scaler = (
+        torch.amp.GradScaler("cuda")
+        if (device.type == "cuda" and amp_dt == torch.float16)
+        else None
+    )
 
     for ep in range(1, total_epochs + 1):
         tr_ds.set_epoch(ep)
@@ -2081,10 +2103,22 @@ def train_topdown_pose(
             else:
                 pred = model(imgs)
                 loss = criterion(pred, tgt, tw)
-            loss.backward()
-            if float(cfg.grad_clip) > 0.0:
-                torch.nn.utils.clip_grad_norm_(model.parameters(), float(cfg.grad_clip))
-            optimizer.step()
+            if scaler is not None:
+                scaler.scale(loss).backward()
+                if float(cfg.grad_clip) > 0.0:
+                    scaler.unscale_(optimizer)
+                    torch.nn.utils.clip_grad_norm_(
+                        model.parameters(), float(cfg.grad_clip)
+                    )
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                loss.backward()
+                if float(cfg.grad_clip) > 0.0:
+                    torch.nn.utils.clip_grad_norm_(
+                        model.parameters(), float(cfg.grad_clip)
+                    )
+                optimizer.step()
             global_step += 1
             if ema is not None and (global_step % ema_every == 0):
                 ema.update(model)
@@ -2190,7 +2224,13 @@ def train_topdown_pose(
     if bool(cfg.export_onnx):
         try:
             onnx_path = export_topdown_onnx(best_ckpt, out_dir / "best.onnx")
-        except Exception:
+        except Exception as exc:
+            logger.warning(
+                "Top-Down ONNX export failed for %s: %s",
+                best_ckpt,
+                exc,
+                exc_info=True,
+            )
             onnx_path = None
 
     sync_torch_device(device)

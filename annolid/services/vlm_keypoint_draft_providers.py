@@ -556,6 +556,92 @@ def _call_gemini_structured_vision(
     )
 
 
+def _is_unsupported_param_or_bad_request_error(exc: BaseException) -> bool:
+    """Return True only when ``exc`` indicates an HTTP 400 / unsupported parameter error.
+
+    Never returns True for auth (401/403), rate-limit (429), timeout, network,
+    or server (5xx) errors so retries without ``response_format`` / ``thinking``
+    cannot double-spend or mask non-parameter failures.
+    """
+    if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
+        return False
+
+    status_code = getattr(exc, "status_code", None)
+    if status_code is None:
+        resp = getattr(exc, "response", None)
+        status_code = getattr(resp, "status_code", None)
+    if status_code is not None:
+        try:
+            code = int(status_code)
+        except (TypeError, ValueError):
+            code = -1
+        return code in (400, 422)
+
+    cls_name = type(exc).__name__.lower()
+    if any(
+        token in cls_name
+        for token in (
+            "authentication",
+            "permission",
+            "ratelimit",
+            "timeout",
+            "connection",
+            "internalserver",
+            "serviceunavailable",
+            "overloaded",
+        )
+    ):
+        return False
+    if isinstance(exc, TypeError) or any(
+        token in cls_name for token in ("badrequest", "unprocessableentity")
+    ):
+        return True
+
+    msg = str(exc or "").lower()
+    if any(
+        token in msg
+        for token in (
+            "401",
+            "403",
+            "429",
+            "500",
+            "502",
+            "503",
+            "504",
+            "unauthorized",
+            "forbidden",
+            "rate limit",
+            "too many requests",
+            "timed out",
+            "timeout",
+            "connection refused",
+            "connection reset",
+            "network",
+        )
+    ):
+        return False
+
+    return any(
+        token in msg
+        for token in (
+            "invalid_request",
+            "invalid request",
+            "bad request",
+            "400",
+            "unsupported parameter",
+            "unsupported value",
+            "unknown parameter",
+            "unrecognized request argument",
+            "extra inputs are not permitted",
+            "does not support",
+            "not supported",
+            "response_format",
+            "reasoning_effort",
+            "thinking",
+        )
+    )
+
+
 def _call_openai_compat_structured_vision(
     *,
     prompt: str,
@@ -628,7 +714,9 @@ def _call_openai_compat_structured_vision(
     )
     try:
         result = client.chat.completions.create(**rich_kwargs)
-    except Exception:
+    except Exception as exc:
+        if not _is_unsupported_param_or_bad_request_error(exc):
+            raise
         result = client.chat.completions.create(**base_kwargs)
 
     choices = getattr(result, "choices", None) or []
@@ -818,8 +906,11 @@ def _call_anthropic_structured_vision(
         create_kwargs["thinking"] = {"type": "enabled", "budget_tokens": budget}
     try:
         response = client.messages.create(**create_kwargs)
-    except Exception:
-        if "thinking" not in create_kwargs:
+    except Exception as exc:
+        if (
+            "thinking" not in create_kwargs
+            or not _is_unsupported_param_or_bad_request_error(exc)
+        ):
             raise
         create_kwargs.pop("thinking", None)
         create_kwargs["max_tokens"] = 2048

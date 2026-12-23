@@ -356,7 +356,13 @@ class CutieMaskManager:
     def _ensure_core(self) -> None:
         if self._core is not None:
             return
-        use_cpu_only = self.config.cutie_device == "cpu"
+        raw_device = getattr(self.config, "cutie_device", None)
+        requested_device = (
+            str(raw_device).strip().lower() if raw_device is not None else ""
+        )
+        if requested_device == "auto":
+            requested_device = ""
+        use_cpu_only = requested_device == "cpu"
         adapter_folder = getattr(self.adapter, "result_folder", None) or getattr(
             self.adapter, "annotations_dir", None
         )
@@ -369,8 +375,15 @@ class CutieMaskManager:
             use_cpu_only=use_cpu_only,
             debug=False,
         )
+        current_device = str(getattr(processor, "device", "") or "").strip().lower()
+        if requested_device and requested_device != current_device:
+            cutie_model = getattr(processor, "cutie", None)
+            to_fn = getattr(cutie_model, "to", None)
+            if callable(to_fn):
+                processor.cutie = to_fn(requested_device)
+            processor.device = requested_device
         self._processor = processor
-        self._device = processor.device
+        self._device = str(getattr(processor, "device", requested_device or "cpu"))
         self._core = InferenceCore(processor.cutie, cfg=processor.cfg)
 
     def _reinitialize_cpu_core_on_oom(self, exc: Exception) -> bool:

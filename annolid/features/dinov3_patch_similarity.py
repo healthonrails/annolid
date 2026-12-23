@@ -2,6 +2,7 @@ from __future__ import annotations
 import argparse
 import logging
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional, Tuple
 
 import cv2
@@ -121,9 +122,15 @@ class DinoPatchSimilarity:
         i = min(max(int(click_x_resized / px_x), 0), w - 1)
         j = min(max(int(click_y_resized / px_y), 0), h - 1)
 
-        # Cosine similarity (prefer device matmul if available)
+        # Cosine similarity (honor extractor's configured device, e.g. explicit CPU)
+        extractor_device = getattr(self.extractor, "device", None)
+        if extractor_device is None:
+            extractor_cfg = getattr(self.extractor, "cfg", None)
+            extractor_device = getattr(extractor_cfg, "device", None)
         device = (
-            torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+            torch.device(extractor_device)
+            if extractor_device is not None
+            else feats_t.device
         )
         feats_dev = feats_t.to(device)
         flat = F.normalize(feats_dev.permute(1, 2, 0).reshape(-1, D), dim=1)
@@ -221,8 +228,10 @@ def main() -> None:
     )
 
     # Save outputs
-    np.save(args.out.replace(".png", "_heat.npy"), res.heat01)
-    logger.info("Saved heatmap: %s", args.out.replace(".png", "_heat.npy"))
+    out_path = Path(args.out)
+    heat_path = out_path.with_name(f"{out_path.stem}_heat.npy")
+    np.save(str(heat_path), res.heat01)
+    logger.info("Saved heatmap: %s", heat_path)
 
     if not args.no_overlay and res.overlay is not None:
         res.overlay.save(args.out)

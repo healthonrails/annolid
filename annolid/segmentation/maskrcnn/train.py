@@ -114,7 +114,7 @@ def main(args):
     model.to(device)
     model_without_ddp = model
     if args.distributed:
-        model.torch.nn.parallel.DistributedDataParallel(model, device_ids=[args.gpu])
+        model = torch.nn.parallel.DistributedDataParallel(model, device_ids=[args.gpu])
         model_without_ddp = model.module
 
     params = [p for p in model.parameters() if p.requires_grad]
@@ -136,6 +136,7 @@ def main(args):
 
     if args.test_only:
         evaluate(model, data_loader_test, device=device)
+        return
 
     print("Start training")
     start_time = time.time()

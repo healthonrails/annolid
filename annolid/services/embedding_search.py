@@ -67,6 +67,35 @@ def resolve_default_embedding_cache_dir() -> Path:
     return Path.home() / ".cache" / "annolid" / "embedding_search"
 
 
+def _annotation_dir_fingerprint(annotation_dir: Path) -> str:
+    """Compute a lightweight mtime/size digest of JSON and NDJSON annotation files."""
+    if not annotation_dir.is_dir():
+        return ""
+    entries: List[Tuple[str, int, int]] = []
+    try:
+        with os.scandir(annotation_dir) as it:
+            for entry in it:
+                name = entry.name
+                if not (name.endswith(".json") or name.endswith("_annotations.ndjson")):
+                    continue
+                try:
+                    if not entry.is_file():
+                        continue
+                    st = entry.stat()
+                    entries.append((name, int(st.st_mtime_ns), int(st.st_size)))
+                except OSError:
+                    continue
+    except OSError:
+        return ""
+    if not entries:
+        return ""
+    entries.sort(key=lambda item: item[0])
+    digest = hashlib.sha256()
+    for name, mtime_ns, size in entries:
+        digest.update(f"{name}:{mtime_ns}:{size}\n".encode("utf-8"))
+    return digest.hexdigest()[:16]
+
+
 def default_video_index_cache_path(
     *,
     video_path: Union[str, Path],
@@ -87,24 +116,27 @@ def default_video_index_cache_path(
     except OSError:
         mtime_ns = 0
         file_size = 0
-    fingerprint = json.dumps(
-        {
-            "video": str(resolved),
-            "mtime_ns": mtime_ns,
-            "size": file_size,
-            "backend_key": [str(part) for part in backend_key],
-            "stride": max(1, int(stride)),
-            "max_frames": int(max_frames) if max_frames is not None else None,
-            "clip_frames": max(1, int(clip_frames)),
-            "overlay_shapes": bool(overlay_shapes),
-            "annotation_dir": (
-                str(Path(annotation_dir).expanduser().resolve())
-                if overlay_shapes and annotation_dir is not None
-                else ""
-            ),
-        },
-        sort_keys=True,
+    ann_dir_resolved = (
+        Path(annotation_dir).expanduser().resolve()
+        if overlay_shapes and annotation_dir is not None
+        else None
     )
+    fingerprint_payload: Dict[str, Any] = {
+        "video": str(resolved),
+        "mtime_ns": mtime_ns,
+        "size": file_size,
+        "backend_key": [str(part) for part in backend_key],
+        "stride": max(1, int(stride)),
+        "max_frames": int(max_frames) if max_frames is not None else None,
+        "clip_frames": max(1, int(clip_frames)),
+        "overlay_shapes": bool(overlay_shapes),
+        "annotation_dir": str(ann_dir_resolved) if ann_dir_resolved is not None else "",
+    }
+    if ann_dir_resolved is not None:
+        fingerprint_payload["annotation_fingerprint"] = _annotation_dir_fingerprint(
+            ann_dir_resolved
+        )
+    fingerprint = json.dumps(fingerprint_payload, sort_keys=True)
     digest = hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()[:24]
     stem = (
         "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in resolved.stem)[:32]

@@ -44,17 +44,34 @@ def _find_results_csv(run_dir: Path) -> Optional[Path]:
     return None
 
 
-def _read_last_csv_row(path: Path) -> Optional[Dict[str, str]]:
+def _read_csv_rows(path: Path) -> list[Dict[str, str]]:
+    """Read all non-empty rows from a CSV file with stripped keys and values."""
+    rows: list[Dict[str, str]] = []
     try:
         with path.open("r", encoding="utf-8", newline="") as fh:
             reader = csv.DictReader(fh)
-            last: Optional[Dict[str, str]] = None
             for row in reader:
-                if row:
-                    last = row
-            return last
+                if not row:
+                    continue
+                cleaned: Dict[str, str] = {}
+                for k, v in row.items():
+                    if k is None:
+                        continue
+                    key_s = str(k).strip()
+                    if not key_s:
+                        continue
+                    val_s = "" if v is None else str(v).strip()
+                    cleaned[key_s] = val_s
+                if cleaned:
+                    rows.append(cleaned)
     except Exception:
-        return None
+        return []
+    return rows
+
+
+def _read_last_csv_row(path: Path) -> Optional[Dict[str, str]]:
+    rows = _read_csv_rows(path)
+    return rows[-1] if rows else None
 
 
 def _summarize_run_tree(run_dir: Path, *, max_files: int = 2000) -> str:
@@ -143,46 +160,67 @@ class YOLORunTensorBoardLogger:
         w.flush()
 
     def poll_and_log_metrics(self) -> Tuple[bool, Optional[int]]:
-        """Read results.csv and write scalar summaries when a new epoch is observed."""
+        """Read results.csv and write scalar summaries for all unseen epochs."""
         w = self.writer
         if w is None:
             return False, None
         results_csv = _find_results_csv(self.run_dir)
         if results_csv is None:
             return False, None
-        row = _read_last_csv_row(results_csv)
-        if not row:
+        rows = _read_csv_rows(results_csv)
+        if not rows:
             return False, None
 
-        epoch = _safe_int(row.get("epoch") or row.get("Epoch"))
-        if epoch is None:
-            return False, None
-        if self._last_epoch_logged is not None and epoch <= self._last_epoch_logged:
-            return False, epoch
+        any_scalars_logged = False
+        last_seen_epoch: Optional[int] = self._last_epoch_logged
+        logged_any_epoch = False
 
-        scalars_logged = 0
-        for key, value in row.items():
-            if key is None:
+        for row in rows:
+            epoch_raw = row.get("epoch")
+            if epoch_raw is None:
+                epoch_raw = row.get("Epoch")
+            if epoch_raw is None:
+                for k, v in row.items():
+                    if k.lower() == "epoch":
+                        epoch_raw = v
+                        break
+            epoch = _safe_int(epoch_raw)
+            if epoch is None:
                 continue
-            if key.lower() in {"epoch"}:
+            last_seen_epoch = int(epoch)
+            if self._last_epoch_logged is not None and epoch <= self._last_epoch_logged:
                 continue
-            f = _safe_float(value)
-            if f is None:
-                continue
-            tag = sanitize_tensorboard_tag(str(key))
-            w.add_scalar(f"ultralytics/{tag}", float(f), int(epoch))
-            scalars_logged += 1
 
-        w.add_scalar("annolid/progress/epoch", float(epoch), int(epoch))
-        self._last_epoch_logged = int(epoch)
+            scalars_logged = 0
+            for key, value in row.items():
+                if not key or key.lower() == "epoch":
+                    continue
+                f = _safe_float(value)
+                if f is None:
+                    continue
+                tag = sanitize_tensorboard_tag(str(key))
+                w.add_scalar(f"ultralytics/{tag}", float(f), int(epoch))
+                scalars_logged += 1
+
+            w.add_scalar("annolid/progress/epoch", float(epoch), int(epoch))
+            self._last_epoch_logged = int(epoch)
+            logged_any_epoch = True
+            if scalars_logged > 0:
+                any_scalars_logged = True
+
+        if not logged_any_epoch:
+            return False, last_seen_epoch
 
         now = time.time()
-        if now - self._last_text_write_at >= float(self._config.text_refresh_s):
+        if (
+            self._last_epoch_logged is not None
+            and now - self._last_text_write_at >= float(self._config.text_refresh_s)
+        ):
             self._last_text_write_at = now
-            self._write_log_tail(step=int(epoch))
+            self._write_log_tail(step=int(self._last_epoch_logged))
             w.flush()
 
-        return bool(scalars_logged), int(epoch)
+        return bool(any_scalars_logged), self._last_epoch_logged
 
     def poll_and_log_images(self, *, step: Optional[int] = None) -> int:
         """Scan the run directory for plot images and emit them to TensorBoard."""

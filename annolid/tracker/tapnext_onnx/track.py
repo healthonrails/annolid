@@ -522,6 +522,33 @@ class TapNextOnnxProcessor(BasePointTrackingProcessor):
                 )
         return annolid_tracks, visibility
 
+    @staticmethod
+    def _mask_pre_seed_predictions(
+        tracks: np.ndarray,
+        visibility: np.ndarray,
+        seed_queries: np.ndarray,
+        *,
+        chunk_start_frame: int,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Mask frames strictly before each query's seed frame as unseeded."""
+        num_frames = int(tracks.shape[0])
+        num_queries = int(tracks.shape[1]) if tracks.ndim >= 2 else 0
+        if num_frames <= 0 or num_queries <= 0:
+            return tracks, visibility
+        tracks_out = np.asarray(tracks, dtype=np.float32).copy()
+        vis_out = np.asarray(visibility, dtype=bool).copy()
+        seed_times = seed_queries[:, 0]
+        for q_idx in range(min(num_queries, int(seed_times.shape[0]))):
+            st = float(seed_times[q_idx])
+            if not np.isfinite(st):
+                continue
+            first_valid_local = int(np.ceil(st - float(chunk_start_frame)))
+            if first_valid_local > 0:
+                cutoff = min(num_frames, first_valid_local)
+                tracks_out[:cutoff, q_idx, :] = np.nan
+                vis_out[:cutoff, q_idx] = False
+        return tracks_out, vis_out
+
     def _run_query_batches(
         self,
         session: Any,
@@ -530,9 +557,34 @@ class TapNextOnnxProcessor(BasePointTrackingProcessor):
         queries: torch.Tensor,
         chunk_start_frame: int,
     ) -> tuple[np.ndarray, np.ndarray]:
+        queries_np = _as_numpy(queries, dtype=np.float32)
+        num_frames = len(frames)
+        num_queries = int(queries_np.shape[0])
+        chunk_end_frame = int(chunk_start_frame) + num_frames - 1
+
+        tracks = np.full((num_frames, num_queries, 2), np.nan, dtype=np.float32)
+        visibility = np.zeros((num_frames, num_queries), dtype=bool)
+        if num_frames <= 0 or num_queries <= 0:
+            return tracks, visibility
+
+        # Do not clamp future queries (seed_frame > chunk_end) onto chunk_end;
+        # only run ONNX clip inference on queries already active in this chunk.
+        query_times = queries_np[:, 0]
+        future_mask = np.isfinite(query_times) & (query_times > float(chunk_end_frame))
+        active_mask = ~future_mask
+        if not np.any(active_mask):
+            return tracks, visibility
+
+        if np.all(active_mask):
+            active_queries = queries
+            active_indices = None
+        else:
+            active_indices = np.flatnonzero(active_mask)
+            active_queries = queries[active_indices.tolist()]
+
         track_chunks: list[np.ndarray] = []
         visibility_chunks: list[np.ndarray] = []
-        for query_batch in self._query_batches(queries):
+        for query_batch in self._query_batches(active_queries):
             outputs = self._run_clip(
                 session,
                 frames,
@@ -540,16 +592,28 @@ class TapNextOnnxProcessor(BasePointTrackingProcessor):
                 chunk_start_frame=chunk_start_frame,
                 query_capacity=self._query_capacity,
             )
-            tracks, visibility = self._extract_clip_tracks(
+            batch_tracks, batch_visibility = self._extract_clip_tracks(
                 outputs,
                 point_count=int(query_batch.shape[0]),
-                frame_count=len(frames),
+                frame_count=num_frames,
             )
-            track_chunks.append(tracks)
-            visibility_chunks.append(visibility)
-        return (
-            np.concatenate(track_chunks, axis=1),
-            np.concatenate(visibility_chunks, axis=1),
+            track_chunks.append(batch_tracks)
+            visibility_chunks.append(batch_visibility)
+
+        active_tracks = np.concatenate(track_chunks, axis=1)
+        active_vis = np.concatenate(visibility_chunks, axis=1)
+        if active_indices is None:
+            tracks = active_tracks
+            visibility = active_vis
+        else:
+            tracks[:, active_indices, :] = active_tracks
+            visibility[:, active_indices] = active_vis
+
+        return self._mask_pre_seed_predictions(
+            tracks,
+            visibility,
+            queries_np,
+            chunk_start_frame=chunk_start_frame,
         )
 
     def _process_video_bidirectional(
@@ -600,6 +664,7 @@ class TapNextOnnxProcessor(BasePointTrackingProcessor):
                 break
             chunk_start = int(chunk_start_iter)
             chunk_end = min(chunk_start + chunk_size - 1, actual_end)
+            read_failed = False
             frames: list[np.ndarray] = []
             for frame_number in range(chunk_start, chunk_end + 1):
                 frame = self.video_loader.load_frame(frame_number)
@@ -607,6 +672,7 @@ class TapNextOnnxProcessor(BasePointTrackingProcessor):
                     logger.warning(
                         "Failed to load frame %s, stopping TAPNext", frame_number
                     )
+                    read_failed = True
                     break
                 frames.append(frame)
             if not frames:
@@ -623,6 +689,12 @@ class TapNextOnnxProcessor(BasePointTrackingProcessor):
             except InferenceCancelledError:
                 self._stop_triggered = True
                 break
+            tracks, visibility = self._mask_pre_seed_predictions(
+                tracks,
+                visibility,
+                original_seed_queries,
+                chunk_start_frame=chunk_start,
+            )
 
             for local_idx in range(len(frames)):
                 if chunk_start + local_idx < int(start_frame):
@@ -634,14 +706,14 @@ class TapNextOnnxProcessor(BasePointTrackingProcessor):
                 video_source.append(frames[local_idx])
 
             saved_until = chunk_start + len(frames) - 1
-            if int(saved_until) >= actual_end:
+            if read_failed or int(saved_until) >= actual_end:
                 break
 
             next_chunk_start = (
                 int(saved_until) if chunk_size > 1 else int(saved_until) + 1
             )
             if next_chunk_start <= chunk_start:
-                next_chunk_start = chunk_start + chunk_size
+                next_chunk_start = chunk_start + max(1, len(frames))
             prev_queries_np = _as_numpy(current_queries, dtype=np.float32)
             boundary_xy = tracks[-1].astype(np.float32)
             finite_xy = np.all(np.isfinite(boundary_xy), axis=-1)
@@ -737,6 +809,7 @@ class TapNextOnnxProcessor(BasePointTrackingProcessor):
 
             chunk_start = int(chunk_start_iter)
             chunk_end = min(chunk_start + chunk_size - 1, actual_end)
+            read_failed = False
             frames: list[np.ndarray] = []
             for frame_number in range(chunk_start, chunk_end + 1):
                 frame = self.video_loader.load_frame(frame_number)
@@ -744,6 +817,7 @@ class TapNextOnnxProcessor(BasePointTrackingProcessor):
                     logger.warning(
                         "Failed to load frame %s, stopping TAPNext", frame_number
                     )
+                    read_failed = True
                     break
                 frames.append(frame)
             if not frames:
@@ -764,6 +838,12 @@ class TapNextOnnxProcessor(BasePointTrackingProcessor):
                     chunk_start,
                 )
                 break
+            tracks, visibility = self._mask_pre_seed_predictions(
+                tracks,
+                visibility,
+                original_seed_queries,
+                chunk_start_frame=chunk_start,
+            )
             local_frame_indices = [
                 idx
                 for idx in range(len(frames))
@@ -778,6 +858,11 @@ class TapNextOnnxProcessor(BasePointTrackingProcessor):
                 description="TAPNext ONNX",
             )
             saved_until = chunk_start + len(frames) - 1
+            next_chunk_start = (
+                int(saved_until) if chunk_size > 1 else int(saved_until) + 1
+            )
+            if next_chunk_start <= chunk_start:
+                next_chunk_start = chunk_start + max(1, len(frames))
             prev_queries_np = _as_numpy(current_queries, dtype=np.float32)
             boundary_xy = tracks[-1].astype(np.float32)
             finite_xy = np.all(np.isfinite(boundary_xy), axis=-1)
@@ -785,7 +870,9 @@ class TapNextOnnxProcessor(BasePointTrackingProcessor):
             next_y = np.where(finite_xy, boundary_xy[:, 1], prev_queries_np[:, 2])
             next_queries_np = np.column_stack(
                 [
-                    np.full((tracks.shape[1],), float(saved_until), dtype=np.float32),
+                    np.full(
+                        (tracks.shape[1],), float(next_chunk_start), dtype=np.float32
+                    ),
                     next_x.astype(np.float32),
                     next_y.astype(np.float32),
                 ]
@@ -814,13 +901,11 @@ class TapNextOnnxProcessor(BasePointTrackingProcessor):
                     logger.debug("Failed to emit TAPNext progress.", exc_info=True)
 
             logger.info("TAPNext: saved frames %d-%d", chunk_start, saved_until)
-            if int(saved_until) >= actual_end:
+            if read_failed or int(saved_until) >= actual_end:
                 break
             # Advance continuously from saved_until rather than jumping over
             # untracked frames when seed_frame < start_frame.
-            chunk_start_iter = int(saved_until)
-            if chunk_start_iter == chunk_start:
-                chunk_start_iter += chunk_size
+            chunk_start_iter = next_chunk_start
 
         if self._stop_triggered:
             return self._stop_message(

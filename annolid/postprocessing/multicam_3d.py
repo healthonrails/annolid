@@ -162,11 +162,15 @@ class CameraCalibration:
     def project_point(
         self, point_3d: Sequence[float] | np.ndarray
     ) -> Tuple[float, float]:
-        """Project a 3D world point into 2D pinhole pixel coordinates."""
+        """Project a 3D world point into 2D pinhole pixel coordinates.
+
+        Enforces pinhole cheirality: points on or behind the camera plane
+        (``proj[2] <= 1e-9``) return ``(nan, nan)``.
+        """
         X = np.asarray(point_3d, dtype=np.float64).reshape(3)
         Xh = np.array([X[0], X[1], X[2], 1.0], dtype=np.float64)
         proj = self.projection_matrix @ Xh
-        if abs(float(proj[2])) <= 1e-12:
+        if not math.isfinite(float(proj[2])) or float(proj[2]) <= 1e-9:
             return float("nan"), float("nan")
         return float(proj[0] / proj[2]), float(proj[1] / proj[2])
 
@@ -504,11 +508,16 @@ def triangulate_point_ransac(
             X = np.asarray(cand.xyz, dtype=np.float64)
             inliers: List[str] = []
             inlier_err = 0.0
+            Xh = np.array([X[0], X[1], X[2], 1.0], dtype=np.float64)
             for cname in cam_names:
-                px, py = calib.cameras[cname].project_point(X)
+                proj = calib.cameras[cname].projection_matrix @ Xh
+                if not math.isfinite(float(proj[2])) or float(proj[2]) <= 1e-9:
+                    continue
+                px = float(proj[0] / proj[2])
+                py = float(proj[1] / proj[2])
                 ux, uy = undistorted[cname]
                 err = math.hypot(px - ux, py - uy)
-                if err <= thr:
+                if math.isfinite(err) and err <= thr:
                     inliers.append(cname)
                     inlier_err += err
             if len(inliers) > len(best_inliers) or (
@@ -715,6 +724,19 @@ def compute_3d_pose_kinematics(
                 head_pitches_deg.append(math.degrees(math.atan2(float(v[2]), horiz)))
                 head_yaws_deg.append(math.degrees(math.atan2(float(v[1]), float(v[0]))))
 
+    mean_head_yaw_deg: Optional[float] = None
+    if head_yaws_deg:
+        yaws_rad = np.radians(np.asarray(head_yaws_deg, dtype=np.float64))
+        mean_head_yaw_deg = round(
+            math.degrees(
+                math.atan2(
+                    float(np.mean(np.sin(yaws_rad))),
+                    float(np.mean(np.cos(yaws_rad))),
+                )
+            ),
+            3,
+        )
+
     return {
         "schema": "annolid_3d_pose_kinematics/v1",
         "fps": fps_val,
@@ -731,9 +753,7 @@ def compute_3d_pose_kinematics(
         "mean_head_pitch_deg": (
             round(float(np.mean(head_pitches_deg)), 3) if head_pitches_deg else None
         ),
-        "mean_head_yaw_deg": (
-            round(float(np.mean(head_yaws_deg)), 3) if head_yaws_deg else None
-        ),
+        "mean_head_yaw_deg": mean_head_yaw_deg,
     }
 
 
@@ -890,15 +910,60 @@ def calibrate_multicam_stereo_rig(
                 for view in shared_board_views:
                     if anchor_name in view and cname in view:
                         obj_a, img_a = view[anchor_name]
-                        _obj_b, img_b = view[cname]
+                        obj_b, img_b = view[cname]
                         oa = np.asarray(obj_a, dtype=np.float32).reshape(-1, 3)
                         ia = np.asarray(img_a, dtype=np.float32).reshape(-1, 2)
+                        ob = np.asarray(obj_b, dtype=np.float32).reshape(-1, 3)
                         ib = np.asarray(img_b, dtype=np.float32).reshape(-1, 2)
                         if (
-                            oa.shape[0] >= 4
-                            and oa.shape[0] == ia.shape[0] == ib.shape[0]
+                            oa.shape[0] < 4
+                            or ob.shape[0] < 4
+                            or oa.shape[0] != ia.shape[0]
+                            or ob.shape[0] != ib.shape[0]
                         ):
-                            matched.append((oa, ia, ib))
+                            continue
+                        ob_index: Dict[Tuple[float, float, float], int] = {}
+                        for idx_b in range(ob.shape[0]):
+                            pt_b = ob[idx_b]
+                            if not np.all(np.isfinite(pt_b)):
+                                continue
+                            key_b = (
+                                round(float(pt_b[0]), 4),
+                                round(float(pt_b[1]), 4),
+                                round(float(pt_b[2]), 4),
+                            )
+                            if key_b not in ob_index:
+                                ob_index[key_b] = idx_b
+                        common_obj: List[np.ndarray] = []
+                        common_ia: List[np.ndarray] = []
+                        common_ib: List[np.ndarray] = []
+                        used_keys: set[Tuple[float, float, float]] = set()
+                        for idx_a in range(oa.shape[0]):
+                            pt_a = oa[idx_a]
+                            if not np.all(np.isfinite(pt_a)):
+                                continue
+                            key_a = (
+                                round(float(pt_a[0]), 4),
+                                round(float(pt_a[1]), 4),
+                                round(float(pt_a[2]), 4),
+                            )
+                            if key_a in used_keys:
+                                continue
+                            idx_b = ob_index.get(key_a)
+                            if idx_b is None:
+                                continue
+                            used_keys.add(key_a)
+                            common_obj.append(pt_a)
+                            common_ia.append(ia[idx_a])
+                            common_ib.append(ib[idx_b])
+                        if len(common_obj) >= 4:
+                            matched.append(
+                                (
+                                    np.asarray(common_obj, dtype=np.float32),
+                                    np.asarray(common_ia, dtype=np.float32),
+                                    np.asarray(common_ib, dtype=np.float32),
+                                )
+                            )
                 if len(matched) > len(best_pairs):
                     best_pairs = matched
                     best_anchor = anchor_name

@@ -474,17 +474,39 @@ class CoTrackerProcessor(BasePointTrackingProcessor):
             and last_saved_frame < frame_idx
             and len(window_frames) > 0
         ):
+            flush_chunk_start = frame_idx - min(len(window_frames), min_window_size) + 1
             try:
                 pred_tracks, pred_visibility = self.process_step(
                     window_frames,
                     is_first_step,
                     grid_size,
                     grid_query_frame,
-                    chunk_start_frame=frame_idx
-                    - min(len(window_frames), min_window_size)
-                    + 1,
+                    chunk_start_frame=flush_chunk_start,
                     tracked_positions=tracked_positions,
                 )
+                if is_first_step and pred_tracks is None and not self._should_stop():
+                    # Online CoTracker returns (None, None) on is_first_step=True
+                    # (buffer initialization); follow up with is_first_step=False
+                    # and fall back to bidirectional window tracking if needed so
+                    # < step_size trailing frames are never silently dropped.
+                    pred_tracks, pred_visibility = self.process_step(
+                        window_frames,
+                        False,
+                        grid_size,
+                        grid_query_frame,
+                        chunk_start_frame=flush_chunk_start,
+                        tracked_positions=tracked_positions,
+                    )
+                if is_first_step and pred_tracks is None and not self._should_stop():
+                    pred_tracks, pred_visibility = (
+                        self._process_initial_window_bidirectional(
+                            flush_chunk_start,
+                            frame_idx,
+                            grid_size,
+                            grid_query_frame,
+                            tracked_positions=tracked_positions,
+                        )
+                    )
             except InferenceCancelledError:
                 self._stop_triggered = True
                 pred_tracks = None
@@ -513,7 +535,12 @@ class CoTrackerProcessor(BasePointTrackingProcessor):
         return message
 
     def _process_initial_window_bidirectional(
-        self, start_frame: int, end_frame: int, grid_size: int, grid_query_frame: int
+        self,
+        start_frame: int,
+        end_frame: int,
+        grid_size: int,
+        grid_query_frame: int,
+        tracked_positions: Optional[Mapping[int, torch.Tensor]] = None,
     ):
         """Process initial window with bidirectional tracking.
 
@@ -536,27 +563,41 @@ class CoTrackerProcessor(BasePointTrackingProcessor):
         except InferenceCancelledError:
             raise
         except Exception:
-            # Fall back to using online model with is_first_step=True
+            # Fall back to using online model with is_first_step=True (+ False if init-only)
             logger.warning(
                 "Could not load offline model, using online model for initial window"
             )
             model = self._ensure_model()
-            return self._call_cotracker_model(
+            chunk_queries = self._build_chunk_queries(
+                chunk_start_frame=start_frame,
+                chunk_num_frames=video_tensor.shape[1],
+                tracked_positions=tracked_positions,
+            )
+            tracks, vis = self._call_cotracker_model(
                 model,
                 video_tensor,
                 online=True,
                 is_first_step=True,
                 grid_size=grid_size,
                 grid_query_frame=grid_query_frame,
-                queries=self._build_chunk_queries(
-                    chunk_start_frame=start_frame,
-                    chunk_num_frames=video_tensor.shape[1],
-                ),
+                queries=chunk_queries,
             )
+            if tracks is None:
+                tracks, vis = self._call_cotracker_model(
+                    model,
+                    video_tensor,
+                    online=True,
+                    is_first_step=False,
+                    grid_size=grid_size,
+                    grid_query_frame=grid_query_frame,
+                    queries=chunk_queries,
+                )
+            return tracks, vis
 
         queries = self._build_chunk_queries(
             chunk_start_frame=start_frame,
             chunk_num_frames=video_tensor.shape[1],
+            tracked_positions=tracked_positions,
         )
         kwargs = {
             "grid_size": grid_size,

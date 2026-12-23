@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import zlib
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -712,7 +713,7 @@ def sample_support_probes(
     sigma = max(1e-4, float(getattr(runtime_config, "support_probe_sigma", 1.5)))
     radius = max(1, int(getattr(runtime_config, "support_probe_radius", 2)))
     mask_only = bool(getattr(runtime_config, "support_probe_mask_only", False))
-    rng = np.random.default_rng(abs(hash(track_key)) & 0xFFFFFFFF)
+    rng = np.random.default_rng(zlib.crc32(str(track_key).encode("utf-8")) & 0xFFFFFFFF)
     probes: List[SupportProbe] = []
     used: Set[Tuple[int, int]] = set()
     grid_h, grid_w = grid_hw

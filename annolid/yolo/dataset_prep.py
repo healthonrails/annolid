@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import platform
+import re
 import tempfile
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -184,19 +185,28 @@ def infer_flip_idx(data_cfg: Dict[str, Any]) -> Optional[List[int]]:
 
     idx_by_label = {lbl.lower(): i for i, lbl in labels_by_idx.items()}
 
+    _counterpart_patterns = (
+        (re.compile(r"(?:^|(?<=[_\-\s.]))left(?:$|(?=[_\-\s.]))"), "right"),
+        (re.compile(r"(?:^|(?<=[_\-\s.]))right(?:$|(?=[_\-\s.]))"), "left"),
+        (re.compile(r"(?:^|(?<=[_\-\s.]))l_"), "r_"),
+        (re.compile(r"(?:^|(?<=[_\-\s.]))r_"), "l_"),
+        (re.compile(r"(?:^|(?<=[_\-\s.]))l-"), "r-"),
+        (re.compile(r"(?:^|(?<=[_\-\s.]))r-"), "l-"),
+        (re.compile(r"_l(?:$|(?=[_\-\s.]))"), "_r"),
+        (re.compile(r"_r(?:$|(?=[_\-\s.]))"), "_l"),
+        (re.compile(r"-l(?:$|(?=[_\-\s.]))"), "-r"),
+        (re.compile(r"-r(?:$|(?=[_\-\s.]))"), "-l"),
+        (re.compile(r"^left"), "right"),
+        (re.compile(r"^right"), "left"),
+        (re.compile(r"left$"), "right"),
+        (re.compile(r"right$"), "left"),
+    )
+
     def counterpart(label: str) -> Optional[str]:
         s = label.lower()
-        swaps = [
-            ("left", "right"),
-            ("right", "left"),
-            ("l_", "r_"),
-            ("r_", "l_"),
-            ("l-", "r-"),
-            ("r-", "l-"),
-        ]
-        for a, b in swaps:
-            if a in s:
-                return s.replace(a, b)
+        for pattern, replacement in _counterpart_patterns:
+            if pattern.search(s):
+                return pattern.sub(replacement, s)
         return None
 
     flip_idx: List[int] = []

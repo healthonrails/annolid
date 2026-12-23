@@ -40,6 +40,13 @@ class ResolvedPoseDataset:
     test_images: List[Path] = field(default_factory=list)
     test_label_paths: Optional[List[Path]] = None
     raw_test_entry: object = None
+    staging_dir: Optional[Path] = None
+    auto_created_staging_dir: bool = False
+
+    def cleanup_staging(self) -> None:
+        """Remove any temporary COCO staging directory auto-created by resolution."""
+        if self.auto_created_staging_dir and self.staging_dir is not None:
+            shutil.rmtree(self.staging_dir, ignore_errors=True)
 
     def split_images(self, split: str) -> List[Path]:
         if split == "train":
@@ -123,6 +130,8 @@ def resolve_pose_dataset(
 
     source_yaml = Path(data_yaml)
     staged_yolo_yaml: Optional[Path] = None
+    staging_dir: Optional[Path] = None
+    auto_created_staging_dir = False
     label_format = "yolo"
     if data_format_norm == "coco":
         if coco_staging_dir is None:
@@ -131,74 +140,91 @@ def resolve_pose_dataset(
                     prefix=str(coco_temp_prefix), dir=tempfile.gettempdir()
                 )
             )
+            staging_dir = staging_root
+            auto_created_staging_dir = True
         else:
             staging_root = Path(coco_staging_dir).resolve()
+            staging_dir = staging_root
             if staging_root.exists():
                 shutil.rmtree(staging_root)
-        staged_yolo_yaml = materialize_coco_spec_as_yolo(
-            config_path=source_yaml,
-            output_dir=staging_root,
-            expected_task="pose",
-        )
+        try:
+            staged_yolo_yaml = materialize_coco_spec_as_yolo(
+                config_path=source_yaml,
+                output_dir=staging_root,
+                expected_task="pose",
+            )
+        except Exception:
+            if auto_created_staging_dir and staging_dir is not None:
+                shutil.rmtree(staging_dir, ignore_errors=True)
+            raise
         source_yaml = staged_yolo_yaml
         label_format = "yolo"
 
-    source_payload = _read_yaml_dict(source_yaml)
-    raw_train_entry = source_payload.get("train")
-    raw_val_entry = source_payload.get("val")
-    raw_test_entry = source_payload.get("test")
-    test_images = _resolve_test_images(
-        source_yaml=source_yaml,
-        source_payload=source_payload,
-        raw_test_entry=raw_test_entry,
-    )
+    try:
+        source_payload = _read_yaml_dict(source_yaml)
+        raw_train_entry = source_payload.get("train")
+        raw_val_entry = source_payload.get("val")
+        raw_test_entry = source_payload.get("test")
+        test_images = _resolve_test_images(
+            source_yaml=source_yaml,
+            source_payload=source_payload,
+            raw_test_entry=raw_test_entry,
+        )
 
-    if data_format_norm == "labelme":
-        spec_lm = load_labelme_pose_spec(source_yaml)
+        if data_format_norm == "labelme":
+            spec_lm = load_labelme_pose_spec(source_yaml)
+            return ResolvedPoseDataset(
+                data_yaml=Path(data_yaml),
+                source_yaml=source_yaml,
+                staged_yolo_yaml=staged_yolo_yaml,
+                data_format=data_format_norm,
+                label_format="labelme",
+                train_images=list(spec_lm.train_images),
+                val_images=list(spec_lm.val_images),
+                train_label_paths=list(spec_lm.train_json),
+                val_label_paths=list(spec_lm.val_json),
+                test_images=list(test_images),
+                test_label_paths=_guess_labelme_json_paths(test_images)
+                if test_images
+                else [],
+                keypoint_names=list(spec_lm.keypoint_names),
+                flip_idx=spec_lm.flip_idx,
+                kpt_count=int(spec_lm.kpt_count),
+                kpt_dims=int(spec_lm.kpt_dims),
+                raw_train_entry=raw_train_entry,
+                raw_val_entry=raw_val_entry,
+                raw_test_entry=raw_test_entry,
+                staging_dir=staging_dir,
+                auto_created_staging_dir=auto_created_staging_dir,
+            )
+
+        spec = load_yolo_pose_spec(source_yaml)
         return ResolvedPoseDataset(
             data_yaml=Path(data_yaml),
             source_yaml=source_yaml,
             staged_yolo_yaml=staged_yolo_yaml,
             data_format=data_format_norm,
-            label_format="labelme",
-            train_images=list(spec_lm.train_images),
-            val_images=list(spec_lm.val_images),
-            train_label_paths=list(spec_lm.train_json),
-            val_label_paths=list(spec_lm.val_json),
+            label_format=label_format,
+            train_images=list(spec.train_images),
+            val_images=list(spec.val_images),
+            train_label_paths=None,
+            val_label_paths=None,
             test_images=list(test_images),
-            test_label_paths=_guess_labelme_json_paths(test_images)
-            if test_images
-            else [],
-            keypoint_names=list(spec_lm.keypoint_names),
-            flip_idx=spec_lm.flip_idx,
-            kpt_count=int(spec_lm.kpt_count),
-            kpt_dims=int(spec_lm.kpt_dims),
+            test_label_paths=None,
+            keypoint_names=(list(spec.keypoint_names) if spec.keypoint_names else None),
+            flip_idx=spec.flip_idx,
+            kpt_count=int(spec.kpt_count),
+            kpt_dims=int(spec.kpt_dims),
             raw_train_entry=raw_train_entry,
             raw_val_entry=raw_val_entry,
             raw_test_entry=raw_test_entry,
+            staging_dir=staging_dir,
+            auto_created_staging_dir=auto_created_staging_dir,
         )
-
-    spec = load_yolo_pose_spec(source_yaml)
-    return ResolvedPoseDataset(
-        data_yaml=Path(data_yaml),
-        source_yaml=source_yaml,
-        staged_yolo_yaml=staged_yolo_yaml,
-        data_format=data_format_norm,
-        label_format=label_format,
-        train_images=list(spec.train_images),
-        val_images=list(spec.val_images),
-        train_label_paths=None,
-        val_label_paths=None,
-        test_images=list(test_images),
-        test_label_paths=None,
-        keypoint_names=(list(spec.keypoint_names) if spec.keypoint_names else None),
-        flip_idx=spec.flip_idx,
-        kpt_count=int(spec.kpt_count),
-        kpt_dims=int(spec.kpt_dims),
-        raw_train_entry=raw_train_entry,
-        raw_val_entry=raw_val_entry,
-        raw_test_entry=raw_test_entry,
-    )
+    except Exception:
+        if auto_created_staging_dir and staging_dir is not None:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
 
 
 def _read_yaml_dict(path: Path) -> Dict[str, Any]:

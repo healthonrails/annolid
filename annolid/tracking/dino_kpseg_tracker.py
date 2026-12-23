@@ -408,7 +408,6 @@ class DinoKPSEGVideoProcessor:
                         self._keypoint_tracker_started = False
                         if has_seed_keypoints:
                             tracker = self._ensure_keypoint_tracker()
-                            tracker.reset_state()
                             tracker.start(
                                 Image.fromarray(frame_rgb),
                                 registry,
@@ -738,7 +737,10 @@ class DinoKPSEGVideoProcessor:
         self.mask_manager.reset_state()
         self.predictor.reset_state()
         if self._keypoint_tracker is not None:
-            self._keypoint_tracker.reset_state()
+            try:
+                self._keypoint_tracker.reset_state(preserve_manual_anchors=True)
+            except TypeError:
+                self._keypoint_tracker.reset_state()
         self._keypoint_tracker_started = False
         self._kpseg_smoother.reset()
         return manual
@@ -1191,12 +1193,21 @@ class DinoKPSEGVideoProcessor:
                     elif (not ok) and prev is not None:
                         input_coord = prev_xy or input_coord
 
-                    smooth_coord = self._kpseg_smoother.smooth(
-                        key,
-                        input_coord,
-                        score=float(score),
-                        mask_ok=bool(ok),
-                    )
+                    try:
+                        smooth_coord = self._kpseg_smoother.smooth(
+                            key,
+                            input_coord,
+                            score=float(score),
+                            mask_ok=bool(ok),
+                            frame_index=int(frame_number),
+                        )
+                    except TypeError:
+                        smooth_coord = self._kpseg_smoother.smooth(
+                            key,
+                            input_coord,
+                            score=float(score),
+                            mask_ok=bool(ok),
+                        )
                     smooth_coord = self._project_coord_to_instance_mask(
                         smooth_coord, context, fallback_xy=prev_xy
                     )

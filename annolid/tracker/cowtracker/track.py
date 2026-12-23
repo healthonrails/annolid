@@ -214,15 +214,8 @@ class CoWTrackerProcessor(BasePointTrackingProcessor):
         if images.dtype != model_dtype:
             images = images.to(dtype=model_dtype)
 
-        B, T_total, C, H, W = images.shape
-        device, dtype = images.device, images.dtype
-
-        # Initialize output accumulators
-        accumulated = {
-            "track": torch.zeros((B, T_total, H, W, 2), device=device, dtype=dtype),
-            "vis": torch.zeros((B, T_total, H, W), device=device, dtype=dtype),
-            "conf": torch.zeros((B, T_total, H, W), device=device, dtype=dtype),
-        }
+        _B, T_total, _C, H, W = images.shape
+        device = images.device
 
         # Get windowing components
         win_inf = model.windowed
@@ -231,7 +224,7 @@ class CoWTrackerProcessor(BasePointTrackingProcessor):
         self._incremental_saved = False
         self._last_save_message = ""
 
-        # Prepare queries for sampling
+        # Prepare queries for sparse sampling (avoids O(T*H*W) dense VRAM allocation)
         if self.queries is None:
             raise RuntimeError("No query points loaded for CoWTracker.")
         queries = (
@@ -242,6 +235,18 @@ class CoWTrackerProcessor(BasePointTrackingProcessor):
         if queries.ndim < 2 or queries.shape[0] == 0:
             raise RuntimeError("No query points loaded for CoWTracker.")
         N = queries.shape[0]
+        q_xs = np.clip(queries[:, 1], 0, max(0, min(self.video_width, W) - 1)).astype(
+            np.int64
+        )
+        q_ys = np.clip(queries[:, 2], 0, max(0, min(self.video_height, H) - 1)).astype(
+            np.int64
+        )
+        q_x_t = torch.as_tensor(q_xs, dtype=torch.long, device=device)
+        q_y_t = torch.as_tensor(q_ys, dtype=torch.long, device=device)
+
+        output_tracks = torch.zeros((1, T_total, N, 2), device=self.device)
+        output_vis = torch.zeros((1, T_total, N), device=self.device)
+
         q_times = queries[:, 0]
         finite_q = q_times[np.isfinite(q_times)]
         if finite_q.size > 0:
@@ -256,7 +261,7 @@ class CoWTrackerProcessor(BasePointTrackingProcessor):
             q_local = 0
         first_frame = images[:, q_local : q_local + 1]
 
-        # Process each window
+        # Process each window and sample only the N sparse query points
         for window_idx, (start, end) in enumerate(windows):
             if self._should_stop():
                 self._stop_triggered = True
@@ -273,7 +278,7 @@ class CoWTrackerProcessor(BasePointTrackingProcessor):
             )
 
             try:
-                self._process_window(
+                save_start, sampled_tracks, sampled_vis = self._process_window(
                     model_inner,
                     win_inf,
                     images,
@@ -283,24 +288,27 @@ class CoWTrackerProcessor(BasePointTrackingProcessor):
                     end,
                     H,
                     W,
-                    accumulated,
+                    q_x_t,
+                    q_y_t,
                 )
             except InferenceCancelledError:
                 self._stop_triggered = True
                 break
 
-            # Incrementally save results for this window
-            self._save_window_results(
-                accumulated, queries, N, window_idx, start, end, start_frame, win_inf
-            )
+            if sampled_tracks is not None and sampled_vis is not None:
+                output_tracks[0, save_start:end] = sampled_tracks
+                output_vis[0, save_start:end] = sampled_vis
+                self._last_save_message = self.extract_frame_points(
+                    sampled_tracks.unsqueeze(0),
+                    sampled_vis.unsqueeze(0),
+                    chunk_start_frame=start_frame + save_start,
+                )
+                self._incremental_saved = True
 
         if self._stop_triggered:
             return None, None, None
 
-        # Sample final outputs for compatibility with parent class
-        return self._sample_final_outputs(
-            accumulated, queries, N, T_total, original_video
-        )
+        return output_tracks, output_vis, original_video
 
     def _process_window(
         self,
@@ -313,11 +321,21 @@ class CoWTrackerProcessor(BasePointTrackingProcessor):
         end: int,
         H: int,
         W: int,
-        accumulated: dict,
-    ):
-        """Process a single window and merge into accumulated results."""
+        q_x_t: torch.Tensor,
+        q_y_t: torch.Tensor,
+    ) -> tuple[int, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        """Process a single window and sample only sparse query coordinates."""
+        s_actual = end - start
+        if window_idx > 0 and win_inf.stride < win_inf.window_len:
+            start_offset = min(win_inf.window_len - win_inf.stride, s_actual)
+        else:
+            start_offset = 0
+        save_start = start + start_offset
+        if save_start >= end:
+            return save_start, None, None
+
         with (
-            torch.no_grad(),
+            torch.inference_mode(),
             torch_cancellable_forward(model_inner, self._resolve_stop_event()),
         ):
             # Gather frames: first + memory + current window
@@ -338,74 +356,29 @@ class CoWTrackerProcessor(BasePointTrackingProcessor):
                 first_frame_features=features[:, 0:1],
             )
 
-            # Extract window predictions (remove memory frames)
+            # Slice non-overlapping window segment and sample only the N query coords
             num_memory = len(memory_indices)
-            window_pred = {
-                "track": pred["track"][:, num_memory:],
-                "vis": pred["vis"][:, num_memory:],
-                "conf": pred["conf"][:, num_memory:],
-            }
+            seg_start = num_memory + start_offset
+            seg_end = num_memory + s_actual
+            seg_tracks = pred["track"][0, seg_start:seg_end]
+            seg_vis = pred["vis"][0, seg_start:seg_end]
 
-            win_inf.merge_predictions(window_idx, start, end, window_pred, accumulated)
-
-            # Cleanup for memory efficiency
-            del features, tokens, pred
-
-    def _save_window_results(
-        self,
-        accumulated: dict,
-        queries: np.ndarray,
-        N: int,
-        window_idx: int,
-        start: int,
-        end: int,
-        global_start_frame: int,
-        win_inf,
-    ):
-        """Sample and save tracking results for a window.
-
-        Handles both overlapping (stride < window_len) and non-overlapping
-        (stride == window_len) window configurations correctly.
-        """
-        # First window always saves from the start
-        if window_idx == 0:
-            save_start = start
-        else:
-            # For subsequent windows, skip already-saved overlap region
-            if win_inf.stride < win_inf.window_len:
-                overlap_len = win_inf.window_len - win_inf.stride
-                save_start = start + overlap_len
-            else:
-                # Non-overlapping: save entire window
-                save_start = start
-
-        if save_start >= end:
-            return
-
-        num_save = end - save_start
-        incremental_tracks = torch.zeros((1, num_save, N, 2), device=self.device)
-        incremental_vis = torch.zeros((1, num_save, N), device=self.device)
-
-        # Sample dense tracks at query locations
-        seg_tracks = accumulated["track"][0, save_start:end]
-        seg_vis = accumulated["vis"][0, save_start:end]
-
-        for i in range(N):
-            q_x = int(np.clip(queries[i, 1], 0, self.video_width - 1))
-            q_y = int(np.clip(queries[i, 2], 0, self.video_height - 1))
-            incremental_tracks[0, :, i] = seg_tracks[:, q_y, q_x]
+            sampled_tracks = (
+                seg_tracks[:, q_y_t, q_x_t]
+                .to(device=self.device, dtype=torch.float32)
+                .clone()
+            )
             # CoWTracker head outputs sigmoid visibility probabilities in (0, 1);
             # threshold to boolean so occluded keypoints are not forced visible.
-            incremental_vis[0, :, i] = (seg_vis[:, q_y, q_x] > 0.5).to(
-                incremental_vis.dtype
+            sampled_vis = (
+                (seg_vis[:, q_y_t, q_x_t] > 0.5)
+                .to(device=self.device, dtype=torch.float32)
+                .clone()
             )
 
-        self._last_save_message = self.extract_frame_points(
-            incremental_tracks,
-            incremental_vis,
-            chunk_start_frame=global_start_frame + save_start,
-        )
-        self._incremental_saved = True
+            # Cleanup dense window tensors immediately
+            del features, tokens, pred, seg_tracks, seg_vis
+            return save_start, sampled_tracks, sampled_vis
 
     def _finalize_tracking(
         self,
@@ -441,25 +414,3 @@ class CoWTrackerProcessor(BasePointTrackingProcessor):
             grid_query_frame=grid_query_frame,
             need_visualize=need_visualize,
         )
-
-    def _sample_final_outputs(
-        self,
-        accumulated: dict,
-        queries: np.ndarray,
-        N: int,
-        T_total: int,
-        original_video: np.ndarray,
-    ):
-        """Sample final outputs from accumulated dense tracks."""
-        output_tracks = torch.zeros((1, T_total, N, 2), device=self.device)
-        output_vis = torch.zeros((1, T_total, N), device=self.device)
-
-        for i in range(N):
-            q_x = int(np.clip(queries[i, 1], 0, self.video_width - 1))
-            q_y = int(np.clip(queries[i, 2], 0, self.video_height - 1))
-            output_tracks[0, :, i] = accumulated["track"][0, :, q_y, q_x]
-            output_vis[0, :, i] = (accumulated["vis"][0, :, q_y, q_x] > 0.5).to(
-                output_vis.dtype
-            )
-
-        return output_tracks, output_vis, original_video

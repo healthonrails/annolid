@@ -994,273 +994,106 @@ def load_video_pose_samples(
 
     cap = cv2.VideoCapture(str(vpath))
     if not cap.isOpened():
-        raise RuntimeError(f"Unable to open video: {vpath}")
-    vid_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
-    vid_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
-    vid_total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-
-    # Filter records to valid video frame bounds and optional [min_frame_index, max_frame_index].
-    if vid_total > 0:
-        records = [(f, r) for f, r in records if 0 <= f < vid_total]
-    if min_frame_index is not None:
-        records = [(f, r) for f, r in records if f >= int(min_frame_index)]
-    if max_frame_index is not None:
-        records = [(f, r) for f, r in records if f <= int(max_frame_index)]
-    if not records:
         cap.release()
-        raise ValueError(
-            f"No annotation frames overlap video frame count ({vid_total})."
-        )
+        raise RuntimeError(f"Unable to open video: {vpath}")
+    try:
+        vid_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+        vid_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+        vid_total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
 
-    # Inspect annotation modality on a small probe subset.
-    probe = records[:: max(1, len(records) // 25)][:25]
-    has_points = False
-    poly_labels: set[str] = set()
-    for _f, rec in probe:
-        for sh in rec.get("shapes") or []:
-            if not isinstance(sh, Mapping):
-                continue
-            st = str(sh.get("shape_type") or "").strip().lower()
-            lbl = str(sh.get("label") or "").strip().lower()
-            if st == "point":
-                has_points = True
-            elif st == "polygon" and lbl:
-                poly_labels.add(lbl)
-
-    mode_kind = "points"
-    if not has_points:
-        if str(derive_from_polygons).lower() == "never":
-            cap.release()
-            raise ValueError(f"No point keypoints found in {src_path}")
-        if {"head", "thorax", "abdomen"}.issubset(poly_labels):
-            mode_kind = "insect_tagma"
-        else:
-            mode_kind = "silhouette_mouse"
-
-    # Build full centroid timeline for silhouette heading disambiguation before subsampling.
-    tracking_centroids: Dict[int, Tuple[float, float]] = {}
-    if mode_kind == "silhouette_mouse":
-        t_map = _load_tracking_centroids(tracking_csv)
-        if t_map:
-            for f_i, inst_map in t_map.items():
-                first_xy = next(iter(inst_map.values()))
-                tracking_centroids[f_i] = first_xy
-        else:
-            for f_i, rec in records:
-                for sh in rec.get("shapes") or []:
-                    if str(sh.get("shape_type") or "").lower() == "polygon":
-                        pts = np.asarray(sh.get("points") or [], dtype=np.float64)
-                        if pts.ndim == 2 and pts.shape[0] >= 3:
-                            tracking_centroids[f_i] = (
-                                float(pts[:, 0].mean()),
-                                float(pts[:, 1].mean()),
-                            )
-                            break
-
-    # Uniformly subsample across the video timeline up to max_samples.
-    n_avail = len(records)
-    if max_samples > 0 and n_avail > int(max_samples):
-        sel_idx = np.linspace(0, n_avail - 1, int(max_samples), dtype=np.int64)
-        selected = [records[int(i)] for i in sorted(set(sel_idx.tolist()))]
-    else:
-        selected = list(records)
-
-    # Resolve schema & convert selected records to PoseFrames.
-    schema: Optional[PoseSchema] = None
-    if isinstance(pose_schema, PoseSchema):
-        schema = pose_schema
-    elif pose_schema is not None:
-        schema = PoseSchema.load(pose_schema)
-    elif src_path.is_dir():
-        found = find_pose_schema_in_dir(src_path, search_parent=True)
-        if found is not None:
-            schema = PoseSchema.load(found)
-
-    parsed_frames: List[Tuple[int, List[PoseInstance]]] = []
-    if mode_kind == "points":
-        kp_order: List[str] = list(schema.keypoints) if schema is not None else []
-        kp_seen = set(kp_order)
-        for f_i, rec in selected:
-            insts, kps_found = _parse_point_shapes_record(
-                rec, known_kp_names=schema.keypoints if schema is not None else None
+        # Filter records to valid video frame bounds and optional [min_frame_index, max_frame_index].
+        if vid_total > 0:
+            records = [(f, r) for f, r in records if 0 <= f < vid_total]
+        if min_frame_index is not None:
+            records = [(f, r) for f, r in records if f >= int(min_frame_index)]
+        if max_frame_index is not None:
+            records = [(f, r) for f, r in records if f <= int(max_frame_index)]
+        if not records:
+            raise ValueError(
+                f"No annotation frames overlap video frame count ({vid_total})."
             )
-            for kn in kps_found:
-                if kn not in kp_seen:
-                    kp_seen.add(kn)
-                    kp_order.append(kn)
-            if insts or (include_negative_frames and is_negative_frame_payload(rec)):
-                parsed_frames.append((f_i, insts))
-        if schema is None:
-            calms_edges = [
-                ("nose", "left_ear"),
-                ("nose", "right_ear"),
-                ("nose", "neck"),
-                ("left_ear", "neck"),
-                ("right_ear", "neck"),
-                ("neck", "left_hip"),
-                ("neck", "right_hip"),
-                ("neck", "tail_base"),
-                ("left_hip", "tail_base"),
-                ("right_hip", "tail_base"),
-            ]
-            edges = [(a, b) for a, b in calms_edges if a in kp_seen and b in kp_seen]
-            if not edges and len(kp_order) >= 2:
-                edges = [
-                    (kp_order[i], kp_order[i + 1]) for i in range(len(kp_order) - 1)
-                ]
-            schema = PoseSchema(
-                version="1.0",
-                keypoints=kp_order,
-                edges=edges,
-                symmetry_pairs=PoseSchema.infer_symmetry_pairs(kp_order),
-            )
-    elif mode_kind == "insect_tagma":
-        from annolid.postprocessing.body_part_to_pose import (
-            INSECT_3TAGMA_KEYPOINTS,
-            extract_insect_pose_from_part_masks,
-        )
 
-        prev_h: Optional[np.ndarray] = None
-        for f_i, rec in selected:
-            h = int(rec.get("imageHeight") or vid_h)
-            w = int(rec.get("imageWidth") or vid_w)
-            pm: Dict[str, Optional[np.ndarray]] = {}
+        # Inspect annotation modality on a small probe subset.
+        probe = records[:: max(1, len(records) // 25)][:25]
+        has_points = False
+        poly_labels: set[str] = set()
+        for _f, rec in probe:
             for sh in rec.get("shapes") or []:
-                if str(sh.get("shape_type") or "").lower() != "polygon":
+                if not isinstance(sh, Mapping):
                     continue
+                st = str(sh.get("shape_type") or "").strip().lower()
                 lbl = str(sh.get("label") or "").strip().lower()
-                if lbl in ("head", "thorax", "abdomen"):
-                    m = _polygon_to_mask(sh.get("points") or [], (h, w))
-                    if m is not None:
-                        pm[lbl] = m if lbl not in pm else np.maximum(pm[lbl], m)
-            kps, prev_h = extract_insect_pose_from_part_masks(pm, prev_heading_u=prev_h)
-            if len(kps) == len(INSECT_3TAGMA_KEYPOINTS):
-                parsed_frames.append(
-                    (
-                        f_i,
-                        [
-                            PoseInstance(
-                                instance_name="fly_1",
-                                keypoints=kps,
-                                track_id=0,
-                                score=1.0,
-                                is_predicted=False,
-                            )
-                        ],
-                    )
+                if st == "point":
+                    has_points = True
+                elif st == "polygon" and lbl:
+                    poly_labels.add(lbl)
+
+        mode_kind = "points"
+        if not has_points:
+            if str(derive_from_polygons).lower() == "never":
+                raise ValueError(f"No point keypoints found in {src_path}")
+            if {"head", "thorax", "abdomen"}.issubset(poly_labels):
+                mode_kind = "insect_tagma"
+            else:
+                mode_kind = "silhouette_mouse"
+
+        # Build full centroid timeline for silhouette heading disambiguation before subsampling.
+        tracking_centroids: Dict[int, Tuple[float, float]] = {}
+        if mode_kind == "silhouette_mouse":
+            t_map = _load_tracking_centroids(tracking_csv)
+            if t_map:
+                for f_i, inst_map in t_map.items():
+                    first_xy = next(iter(inst_map.values()))
+                    tracking_centroids[f_i] = first_xy
+            else:
+                for f_i, rec in records:
+                    for sh in rec.get("shapes") or []:
+                        if str(sh.get("shape_type") or "").lower() == "polygon":
+                            pts = np.asarray(sh.get("points") or [], dtype=np.float64)
+                            if pts.ndim == 2 and pts.shape[0] >= 3:
+                                tracking_centroids[f_i] = (
+                                    float(pts[:, 0].mean()),
+                                    float(pts[:, 1].mean()),
+                                )
+                                break
+
+        # Uniformly subsample across the video timeline up to max_samples.
+        n_avail = len(records)
+        if max_samples > 0 and n_avail > int(max_samples):
+            sel_idx = np.linspace(0, n_avail - 1, int(max_samples), dtype=np.int64)
+            selected = [records[int(i)] for i in sorted(set(sel_idx.tolist()))]
+        else:
+            selected = list(records)
+
+        # Resolve schema & convert selected records to PoseFrames.
+        schema: Optional[PoseSchema] = None
+        if isinstance(pose_schema, PoseSchema):
+            schema = pose_schema
+        elif pose_schema is not None:
+            schema = PoseSchema.load(pose_schema)
+        elif src_path.is_dir():
+            found = find_pose_schema_in_dir(src_path, search_parent=True)
+            if found is not None:
+                schema = PoseSchema.load(found)
+
+        parsed_frames: List[Tuple[int, List[PoseInstance]]] = []
+        if mode_kind == "points":
+            kp_order: List[str] = list(schema.keypoints) if schema is not None else []
+            kp_seen = set(kp_order)
+            for f_i, rec in selected:
+                insts, kps_found = _parse_point_shapes_record(
+                    rec, known_kp_names=schema.keypoints if schema is not None else None
                 )
-        if schema is None:
-            kp_list = list(INSECT_3TAGMA_KEYPOINTS)
-            schema = PoseSchema(
-                version="1.0",
-                keypoints=kp_list,
-                edges=[(kp_list[i], kp_list[i + 1]) for i in range(len(kp_list) - 1)],
-                symmetry_pairs=[],
-            )
-    else:
-        from annolid.postprocessing.body_part_to_pose import (
-            CALMS7_KEYPOINTS,
-            extract_pose_from_part_masks,
-        )
-
-        # Pass 1: compute analytical polygon moments across ALL annotated frames in the video
-        # so 2-state Viterbi DP runs frame-by-frame (df=1) with zero stationary-bout heading flips!
-        all_f: List[int] = []
-        all_maj: List[np.ndarray] = []
-        all_elong: List[float] = []
-        all_taper: List[float] = []
-        selected_set = {f_i for f_i, _ in selected}
-
-        for f_i, rec in records:
-            poly_pts: Optional[np.ndarray] = None
-            for sh in rec.get("shapes") or []:
-                if str(sh.get("shape_type") or "").lower() != "polygon":
-                    continue
-                pts = np.asarray(sh.get("points") or [], dtype=np.float32)
-                if pts.ndim == 2 and pts.shape[0] >= 3:
-                    poly_pts = pts[:, :2]
-                    break
-            if poly_pts is None:
-                continue
-            m = cv2.moments(poly_pts)
-            area = float(m.get("m00", 0.0))
-            if area < 12.0:
-                continue
-            cx = float(m["m10"]) / area
-            cy = float(m["m01"]) / area
-            if f_i not in tracking_centroids:
-                tracking_centroids[f_i] = (cx, cy)
-            mu20 = float(m["mu20"]) / area
-            mu02 = float(m["mu02"]) / area
-            mu11 = float(m["mu11"]) / area
-            theta = 0.5 * math.atan2(2.0 * mu11, mu20 - mu02)
-            major = np.array([math.cos(theta), math.sin(theta)], dtype=np.float64)
-            tr = mu20 + mu02
-            disc = math.sqrt(max(0.0, (mu20 - mu02) ** 2 + 4.0 * mu11 * mu11))
-            lam1 = max(1e-6, 0.5 * (tr + disc))
-            lam2 = max(0.0, 0.5 * (tr - disc))
-            elong = max(0.0, 1.0 - lam2 / lam1)
-            # Lightweight vertex-based width taper along major axis (snout narrower than rump).
-            rel = poly_pts.astype(np.float64) - np.array([[cx, cy]])
-            minor = np.array([-major[1], major[0]], dtype=np.float64)
-            pa = rel @ major
-            pl = np.abs(rel @ minor)
-            q_hi = float(np.percentile(pa, 65.0))
-            q_lo = float(np.percentile(pa, 35.0))
-            w_pos = float(np.mean(pl[pa >= q_hi])) if np.any(pa >= q_hi) else 0.0
-            w_neg = float(np.mean(pl[pa <= q_lo])) if np.any(pa <= q_lo) else 0.0
-            taper = (w_neg - w_pos) / max(1.0, w_neg + w_pos)
-            all_f.append(int(f_i))
-            all_maj.append(major)
-            all_elong.append(elong)
-            all_taper.append(taper)
-
-        resolved_all = _resolve_silhouette_headings(
-            all_f, all_maj, all_elong, all_taper, tracking_centroids
-        )
-        heading_by_frame = {
-            f_i: hu for f_i, hu in zip(all_f, resolved_all) if f_i in selected_set
-        }
-
-        for f_i, rec in selected:
-            hu = heading_by_frame.get(int(f_i))
-            if hu is None:
-                continue
-            h = int(rec.get("imageHeight") or vid_h)
-            w = int(rec.get("imageWidth") or vid_w)
-            mask: Optional[np.ndarray] = None
-            for sh in rec.get("shapes") or []:
-                if str(sh.get("shape_type") or "").lower() != "polygon":
-                    continue
-                pm = _polygon_to_mask(sh.get("points") or [], (h, w))
-                if pm is not None:
-                    mask = pm if mask is None else np.maximum(mask, pm)
-            if mask is None:
-                continue
-            kps, _ = extract_pose_from_part_masks(
-                {}, instance_mask=mask, prev_heading_u=hu
-            )
-            if kps:
-                parsed_frames.append(
-                    (
-                        f_i,
-                        [
-                            PoseInstance(
-                                instance_name="mouse_1",
-                                keypoints=kps,
-                                track_id=0,
-                                score=1.0,
-                                is_predicted=False,
-                            )
-                        ],
-                    )
-                )
-        if schema is None:
-            kp_list = list(CALMS7_KEYPOINTS)
-            schema = PoseSchema(
-                version="1.0",
-                keypoints=kp_list,
-                edges=[
+                for kn in kps_found:
+                    if kn not in kp_seen:
+                        kp_seen.add(kn)
+                        kp_order.append(kn)
+                if insts or (
+                    include_negative_frames and is_negative_frame_payload(rec)
+                ):
+                    parsed_frames.append((f_i, insts))
+            if schema is None:
+                calms_edges = [
                     ("nose", "left_ear"),
                     ("nose", "right_ear"),
                     ("nose", "neck"),
@@ -1271,20 +1104,197 @@ def load_video_pose_samples(
                     ("neck", "tail_base"),
                     ("left_hip", "tail_base"),
                     ("right_hip", "tail_base"),
-                ],
-                symmetry_pairs=[("left_ear", "right_ear"), ("left_hip", "right_hip")],
+                ]
+                edges = [
+                    (a, b) for a, b in calms_edges if a in kp_seen and b in kp_seen
+                ]
+                if not edges and len(kp_order) >= 2:
+                    edges = [
+                        (kp_order[i], kp_order[i + 1]) for i in range(len(kp_order) - 1)
+                    ]
+                schema = PoseSchema(
+                    version="1.0",
+                    keypoints=kp_order,
+                    edges=edges,
+                    symmetry_pairs=PoseSchema.infer_symmetry_pairs(kp_order),
+                )
+        elif mode_kind == "insect_tagma":
+            from annolid.postprocessing.body_part_to_pose import (
+                INSECT_3TAGMA_KEYPOINTS,
+                extract_insect_pose_from_part_masks,
             )
 
-    assert schema is not None
-    kp_names = list(schema.keypoints)
-    kp_to_idx = {n: i for i, n in enumerate(kp_names)}
-    num_k = len(kp_names)
+            prev_h: Optional[np.ndarray] = None
+            for f_i, rec in selected:
+                h = int(rec.get("imageHeight") or vid_h)
+                w = int(rec.get("imageWidth") or vid_w)
+                pm: Dict[str, Optional[np.ndarray]] = {}
+                for sh in rec.get("shapes") or []:
+                    if str(sh.get("shape_type") or "").lower() != "polygon":
+                        continue
+                    lbl = str(sh.get("label") or "").strip().lower()
+                    if lbl in ("head", "thorax", "abdomen"):
+                        m = _polygon_to_mask(sh.get("points") or [], (h, w))
+                        if m is not None:
+                            pm[lbl] = m if lbl not in pm else np.maximum(pm[lbl], m)
+                kps, prev_h = extract_insect_pose_from_part_masks(
+                    pm, prev_heading_u=prev_h
+                )
+                if len(kps) == len(INSECT_3TAGMA_KEYPOINTS):
+                    parsed_frames.append(
+                        (
+                            f_i,
+                            [
+                                PoseInstance(
+                                    instance_name="fly_1",
+                                    keypoints=kps,
+                                    track_id=0,
+                                    score=1.0,
+                                    is_predicted=False,
+                                )
+                            ],
+                        )
+                    )
+            if schema is None:
+                kp_list = list(INSECT_3TAGMA_KEYPOINTS)
+                schema = PoseSchema(
+                    version="1.0",
+                    keypoints=kp_list,
+                    edges=[
+                        (kp_list[i], kp_list[i + 1]) for i in range(len(kp_list) - 1)
+                    ],
+                    symmetry_pairs=[],
+                )
+        else:
+            from annolid.postprocessing.body_part_to_pose import (
+                CALMS7_KEYPOINTS,
+                extract_pose_from_part_masks,
+            )
 
-    # Decode ONLY the selected video frames directly into RGB numpy arrays!
-    samples: List[PoseSample] = []
-    gt_frames: List[PoseFrame] = []
-    cur_pos = -1
-    try:
+            # Pass 1: compute analytical polygon moments across ALL annotated frames in the video
+            # so 2-state Viterbi DP runs frame-by-frame (df=1) with zero stationary-bout heading flips!
+            all_f: List[int] = []
+            all_maj: List[np.ndarray] = []
+            all_elong: List[float] = []
+            all_taper: List[float] = []
+            selected_set = {f_i for f_i, _ in selected}
+
+            for f_i, rec in records:
+                poly_pts: Optional[np.ndarray] = None
+                for sh in rec.get("shapes") or []:
+                    if str(sh.get("shape_type") or "").lower() != "polygon":
+                        continue
+                    pts = np.asarray(sh.get("points") or [], dtype=np.float32)
+                    if pts.ndim == 2 and pts.shape[0] >= 3:
+                        poly_pts = pts[:, :2]
+                        break
+                if poly_pts is None:
+                    continue
+                m = cv2.moments(poly_pts)
+                area = float(m.get("m00", 0.0))
+                if area < 12.0:
+                    continue
+                cx = float(m["m10"]) / area
+                cy = float(m["m01"]) / area
+                if f_i not in tracking_centroids:
+                    tracking_centroids[f_i] = (cx, cy)
+                mu20 = float(m["mu20"]) / area
+                mu02 = float(m["mu02"]) / area
+                mu11 = float(m["mu11"]) / area
+                theta = 0.5 * math.atan2(2.0 * mu11, mu20 - mu02)
+                major = np.array([math.cos(theta), math.sin(theta)], dtype=np.float64)
+                tr = mu20 + mu02
+                disc = math.sqrt(max(0.0, (mu20 - mu02) ** 2 + 4.0 * mu11 * mu11))
+                lam1 = max(1e-6, 0.5 * (tr + disc))
+                lam2 = max(0.0, 0.5 * (tr - disc))
+                elong = max(0.0, 1.0 - lam2 / lam1)
+                # Lightweight vertex-based width taper along major axis (snout narrower than rump).
+                rel = poly_pts.astype(np.float64) - np.array([[cx, cy]])
+                minor = np.array([-major[1], major[0]], dtype=np.float64)
+                pa = rel @ major
+                pl = np.abs(rel @ minor)
+                q_hi = float(np.percentile(pa, 65.0))
+                q_lo = float(np.percentile(pa, 35.0))
+                w_pos = float(np.mean(pl[pa >= q_hi])) if np.any(pa >= q_hi) else 0.0
+                w_neg = float(np.mean(pl[pa <= q_lo])) if np.any(pa <= q_lo) else 0.0
+                taper = (w_neg - w_pos) / max(1.0, w_neg + w_pos)
+                all_f.append(int(f_i))
+                all_maj.append(major)
+                all_elong.append(elong)
+                all_taper.append(taper)
+
+            resolved_all = _resolve_silhouette_headings(
+                all_f, all_maj, all_elong, all_taper, tracking_centroids
+            )
+            heading_by_frame = {
+                f_i: hu for f_i, hu in zip(all_f, resolved_all) if f_i in selected_set
+            }
+
+            for f_i, rec in selected:
+                hu = heading_by_frame.get(int(f_i))
+                if hu is None:
+                    continue
+                h = int(rec.get("imageHeight") or vid_h)
+                w = int(rec.get("imageWidth") or vid_w)
+                mask: Optional[np.ndarray] = None
+                for sh in rec.get("shapes") or []:
+                    if str(sh.get("shape_type") or "").lower() != "polygon":
+                        continue
+                    pm = _polygon_to_mask(sh.get("points") or [], (h, w))
+                    if pm is not None:
+                        mask = pm if mask is None else np.maximum(mask, pm)
+                if mask is None:
+                    continue
+                kps, _ = extract_pose_from_part_masks(
+                    {}, instance_mask=mask, prev_heading_u=hu
+                )
+                if kps:
+                    parsed_frames.append(
+                        (
+                            f_i,
+                            [
+                                PoseInstance(
+                                    instance_name="mouse_1",
+                                    keypoints=kps,
+                                    track_id=0,
+                                    score=1.0,
+                                    is_predicted=False,
+                                )
+                            ],
+                        )
+                    )
+            if schema is None:
+                kp_list = list(CALMS7_KEYPOINTS)
+                schema = PoseSchema(
+                    version="1.0",
+                    keypoints=kp_list,
+                    edges=[
+                        ("nose", "left_ear"),
+                        ("nose", "right_ear"),
+                        ("nose", "neck"),
+                        ("left_ear", "neck"),
+                        ("right_ear", "neck"),
+                        ("neck", "left_hip"),
+                        ("neck", "right_hip"),
+                        ("neck", "tail_base"),
+                        ("left_hip", "tail_base"),
+                        ("right_hip", "tail_base"),
+                    ],
+                    symmetry_pairs=[
+                        ("left_ear", "right_ear"),
+                        ("left_hip", "right_hip"),
+                    ],
+                )
+
+        assert schema is not None
+        kp_names = list(schema.keypoints)
+        kp_to_idx = {n: i for i, n in enumerate(kp_names)}
+        num_k = len(kp_names)
+
+        # Decode ONLY the selected video frames directly into RGB numpy arrays!
+        samples: List[PoseSample] = []
+        gt_frames: List[PoseFrame] = []
+        cur_pos = -1
         for f_i, insts in parsed_frames:
             if cur_pos < 0 or f_i < cur_pos or (f_i - cur_pos) > 32:
                 cap.set(cv2.CAP_PROP_POS_FRAMES, float(f_i))

@@ -517,10 +517,30 @@ def write_paper_report_files(
     out_dir = Path(report_dir).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     stem = str(base_name or "paper_metrics").strip() or "paper_metrics"
+    if (
+        "\x00" in stem
+        or "/" in stem
+        or "\\" in stem
+        or ".." in stem
+        or stem in {".", ".."}
+        or Path(stem).name != stem
+    ):
+        raise ValueError(
+            f"Invalid paper report base_name {base_name!r}: "
+            "must not contain path separators or traversal segments."
+        )
     json_path = out_dir / f"{stem}.json"
     md_path = out_dir / f"{stem}.md"
     csv_path = out_dir / f"{stem}.csv"
     tex_path = out_dir / f"{stem}.tex"
+    for out_path in (json_path, md_path, csv_path, tex_path):
+        resolved_out = out_path.resolve()
+        try:
+            resolved_out.relative_to(out_dir)
+        except ValueError as exc:
+            raise ValueError(
+                f"Resolved paper report path {resolved_out} escapes report_dir {out_dir}."
+            ) from exc
 
     json_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
     paper_table = report.get("paper_table") if isinstance(report, dict) else None
@@ -845,6 +865,32 @@ def evaluate(
         data_format=str(data_format or "auto"),
         coco_temp_prefix="dino_kpseg_eval_coco_",
     )
+    try:
+        return _evaluate_resolved_dataset(
+            dataset_spec=dataset_spec,
+            weights=weights,
+            split=split,
+            thresholds_px=thresholds_px,
+            device=device,
+            max_images=max_images,
+            include_per_keypoint=include_per_keypoint,
+        )
+    finally:
+        cleanup = getattr(dataset_spec, "cleanup_staging", None)
+        if callable(cleanup):
+            cleanup()
+
+
+def _evaluate_resolved_dataset(
+    *,
+    dataset_spec,
+    weights: Path,
+    split: str = "val",
+    thresholds_px: Sequence[float] = (4.0, 8.0, 16.0),
+    device: Optional[str] = None,
+    max_images: Optional[int] = None,
+    include_per_keypoint: bool = False,
+) -> Dict[str, object]:
     label_format = str(dataset_spec.label_format)
     kpt_count = int(dataset_spec.kpt_count)
     kpt_dims = int(dataset_spec.kpt_dims)
@@ -1061,6 +1107,36 @@ def calibrate_thresholds(
         data_format=str(data_format or "auto"),
         coco_temp_prefix="dino_kpseg_calibrate_coco_",
     )
+    try:
+        return _calibrate_thresholds_resolved_dataset(
+            dataset_spec=dataset_spec,
+            weights=weights,
+            split=split,
+            metric=metric,
+            pck_px=pck_px,
+            threshold_grid=threshold_grid,
+            device=device,
+            max_images=max_images,
+            per_keypoint=per_keypoint,
+        )
+    finally:
+        cleanup = getattr(dataset_spec, "cleanup_staging", None)
+        if callable(cleanup):
+            cleanup()
+
+
+def _calibrate_thresholds_resolved_dataset(
+    *,
+    dataset_spec,
+    weights: Path,
+    split: str = "val",
+    metric: str = "pck",
+    pck_px: float = 8.0,
+    threshold_grid: Sequence[float] = (),
+    device: Optional[str] = None,
+    max_images: Optional[int] = None,
+    per_keypoint: bool = False,
+) -> Dict[str, object]:
     label_format = str(dataset_spec.label_format)
     kpt_count = int(dataset_spec.kpt_count)
     kpt_dims = int(dataset_spec.kpt_dims)

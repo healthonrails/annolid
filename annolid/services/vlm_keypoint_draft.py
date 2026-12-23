@@ -27,6 +27,7 @@ from annolid.annotation.keypoint_visibility import (
     KeypointVisibility,
     normalize_visibility,
     set_visibility_flags,
+    visibility_from_labelme_shape,
 )
 from annolid.annotation.pose_schema import (
     PoseSchema,
@@ -182,9 +183,15 @@ def crop_image_for_bbox(
     padding_ratio: float = DEFAULT_CROP_PADDING_RATIO,
     upscale_factor: int = 1,
     enhance_clahe: bool = False,
-) -> Tuple[Path, Tuple[int, int, int, int]]:
+    return_saved_size: bool = False,
+) -> (
+    Tuple[Path, Tuple[int, int, int, int]]
+    | Tuple[Path, Tuple[int, int, int, int], Tuple[int, int]]
+):
     """Crop ``image_path`` to padded full-bleed ``bbox`` and return ``(crop_path, (x0, y0, x1, y1))``.
 
+    When ``return_saved_size=True``, returns ``(crop_path, (x0, y0, x1, y1), (saved_w, saved_h))``
+    with the actual pixel dimensions of the written crop image (accounting for ``upscale_factor``).
     Keeps the crop strictly full-bleed (zero exterior pixel margins) so native 0-1000
     VLM grounding aligns 1:1 with the cropped image bounds. Optional ``upscale_factor``
     (e.g. ``2``) and ``enhance_clahe=True`` improve fine anatomical contrast on small
@@ -214,6 +221,15 @@ def crop_image_for_bbox(
     dst = Path(out_path)
     dst.parent.mkdir(parents=True, exist_ok=True)
 
+    def _result(saved_w: int, saved_h: int):
+        if return_saved_size:
+            return (
+                dst,
+                (cx0, cy0, cx1, cy1),
+                (max(1, int(saved_w)), max(1, int(saved_h))),
+            )
+        return dst, (cx0, cy0, cx1, cy1)
+
     # When CLAHE enhancement is requested, prefer OpenCV LAB luminance blending.
     if enhance_clahe:
         try:
@@ -242,7 +258,8 @@ def crop_image_for_bbox(
                         eq_bgr, 0.55, cropped_arr[:, :, :3], 0.45, 0
                     )
                 if cv2.imwrite(str(dst), cropped_arr):
-                    return dst, (cx0, cy0, cx1, cy1)
+                    saved_h, saved_w = cropped_arr.shape[:2]
+                    return _result(saved_w, saved_h)
         except (ImportError, OSError, ValueError) as exc:
             logger.debug(
                 "OpenCV CLAHE crop path unavailable for %s: %s", image_path, exc
@@ -261,8 +278,9 @@ def crop_image_for_bbox(
                     (cropped.width * scale, cropped.height * scale),
                     resample=resample,
                 )
+            saved_w, saved_h = cropped.width, cropped.height
             cropped.save(dst)
-            return dst, (cx0, cy0, cx1, cy1)
+            return _result(saved_w, saved_h)
     except ImportError:
         pass
 
@@ -282,7 +300,8 @@ def crop_image_for_bbox(
             )
         if not cv2.imwrite(str(dst), cropped_arr):
             raise RuntimeError(f"Failed writing cropped image: {dst}")
-        return dst, (cx0, cy0, cx1, cy1)
+        saved_h, saved_w = cropped_arr.shape[:2]
+        return _result(saved_w, saved_h)
     except ImportError as exc:
         raise RuntimeError(
             "Pillow or OpenCV is required for bounding-box cropping mode."
@@ -1259,7 +1278,9 @@ def merge_vlm_draft_into_labelme_payload(
             incoming_keys.add((inst_l, str(kp_name).strip().lower()))
 
     kept_shapes: List[Dict[str, Any]] = []
-    protected_keys: set[Tuple[str, str]] = set()
+    manual_protected_keys: set[Tuple[str, str]] = set()
+    kept_unflagged_keys: set[Tuple[str, str]] = set()
+    preserved_shape_by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
     preserved_manual = 0
 
     for sh in existing_shapes:
@@ -1296,27 +1317,68 @@ def merge_vlm_draft_into_labelme_payload(
 
         if preserve_manual_edits and is_manual:
             kept_shapes.append(sh_dict)
-            protected_keys.add(key)
+            manual_protected_keys.add(key)
+            preserved_shape_by_key[key] = sh_dict
             if len(frame_draft.instances) == 1:
                 inst0 = frame_draft.instances[0].instance_label.strip().lower()
-                protected_keys.add((inst0, key[1]))
+                alias_key = (inst0, key[1])
+                manual_protected_keys.add(alias_key)
+                preserved_shape_by_key[alias_key] = sh_dict
             preserved_manual += 1
             continue
 
         if redraft_flagged_only and not is_flagged:
             kept_shapes.append(sh_dict)
-            protected_keys.add(key)
+            kept_unflagged_keys.add(key)
+            preserved_shape_by_key[key] = sh_dict
             if len(frame_draft.instances) == 1:
                 inst0 = frame_draft.instances[0].instance_label.strip().lower()
-                protected_keys.add((inst0, key[1]))
+                alias_key = (inst0, key[1])
+                kept_unflagged_keys.add(alias_key)
+                preserved_shape_by_key[alias_key] = sh_dict
             continue
+
+    def _sync_pred_from_preserved_shape(
+        pred: VLMKeypointPrediction, sh_dict: Mapping[str, Any]
+    ) -> None:
+        pts = sh_dict.get("points")
+        if isinstance(pts, list) and pts:
+            pt0 = pts[0]
+            if isinstance(pt0, (list, tuple)) and len(pt0) >= 2:
+                try:
+                    px, py = float(pt0[0]), float(pt0[1])
+                except (TypeError, ValueError):
+                    px, py = float("nan"), float("nan")
+                if math.isfinite(px) and math.isfinite(py):
+                    pred.x = px
+                    pred.y = py
+        vis = visibility_from_labelme_shape(sh_dict)
+        if vis is not None:
+            pred.visibility = int(vis)
+            if int(vis) == int(KeypointVisibility.VISIBLE):
+                pred.status = "visible"
+            elif int(vis) == int(KeypointVisibility.OCCLUDED):
+                pred.status = "occluded"
+            elif pred.status not in {"unknown", "out_of_frame"}:
+                pred.status = "missing"
 
     for inst in frame_draft.instances:
         inst_l = str(inst.instance_label or "").strip().lower()
         for kp_name, pred in inst.keypoints.items():
             key = (inst_l, str(kp_name).strip().lower())
-            if key in protected_keys:
+            if key in manual_protected_keys:
+                preserved_sh = preserved_shape_by_key.get(key)
+                if preserved_sh is not None:
+                    _sync_pred_from_preserved_shape(pred, preserved_sh)
                 pred.manual_verified = True
+                pred.needs_review = False
+                pred.review_reasons = []
+                continue
+            if key in kept_unflagged_keys:
+                preserved_sh = preserved_shape_by_key.get(key)
+                if preserved_sh is not None:
+                    _sync_pred_from_preserved_shape(pred, preserved_sh)
+                pred.manual_verified = False
                 pred.needs_review = False
                 pred.review_reasons = []
                 continue
@@ -1397,21 +1459,31 @@ def draft_keypoints_for_image(
             call_image_path = img_path
             call_w, call_h = img_w, img_h
             crop_offset = (0.0, 0.0)
+            crop_scale = (1.0, 1.0)
             crop_bbox_used: Optional[Tuple[float, float, float, float]] = None
 
             if target.bbox is not None:
                 crop_dst = Path(tmp_dir) / f"crop_{idx}.png"
-                crop_path, (cx0, cy0, cx1, cy1) = crop_image_for_bbox(
-                    img_path,
-                    target.bbox,
-                    crop_dst,
-                    padding_ratio=config.crop_padding_ratio,
-                    upscale_factor=config.crop_upscale_factor,
-                    enhance_clahe=config.crop_enhance_clahe,
+                crop_path, (cx0, cy0, cx1, cy1), (saved_w, saved_h) = (
+                    crop_image_for_bbox(
+                        img_path,
+                        target.bbox,
+                        crop_dst,
+                        padding_ratio=config.crop_padding_ratio,
+                        upscale_factor=config.crop_upscale_factor,
+                        enhance_clahe=config.crop_enhance_clahe,
+                        return_saved_size=True,
+                    )
                 )
                 call_image_path = crop_path
-                call_w = max(1, cx1 - cx0)
-                call_h = max(1, cy1 - cy0)
+                orig_crop_w = max(1, cx1 - cx0)
+                orig_crop_h = max(1, cy1 - cy0)
+                call_w = max(1, int(saved_w))
+                call_h = max(1, int(saved_h))
+                crop_scale = (
+                    float(call_w) / float(orig_crop_w),
+                    float(call_h) / float(orig_crop_h),
+                )
                 crop_offset = (float(cx0), float(cy0))
                 crop_bbox_used = (float(cx0), float(cy0), float(cx1), float(cy1))
 
@@ -1525,10 +1597,15 @@ def draft_keypoints_for_image(
             # Project crop-space pixel coordinates back to full-frame pixels.
             if crop_bbox_used is not None:
                 ox, oy = crop_offset
+                sx, sy = crop_scale
                 for pred in final_preds.values():
                     if pred.has_coords and pred.x is not None and pred.y is not None:
-                        pred.x = max(0.0, min(float(img_w - 1), float(pred.x) + ox))
-                        pred.y = max(0.0, min(float(img_h - 1), float(pred.y) + oy))
+                        pred.x = max(
+                            0.0, min(float(img_w - 1), float(pred.x) / sx + ox)
+                        )
+                        pred.y = max(
+                            0.0, min(float(img_h - 1), float(pred.y) / sy + oy)
+                        )
 
             # Optional Pass-2 mask-free local self-crop & polarity-guarded multi-scale fusion.
             if config.multiscale_fusion and crop_bbox_used is None:
@@ -1554,15 +1631,21 @@ def draft_keypoints_for_image(
                 if local_bbox is not None:
                     ms_pad = max(0.35, float(config.crop_padding_ratio))
                     ms_crop_dst = Path(tmp_dir) / f"ms_crop_{idx}.png"
-                    ms_crop_path, (mx0, my0, mx1, my1) = crop_image_for_bbox(
-                        img_path,
-                        local_bbox,
-                        ms_crop_dst,
-                        padding_ratio=ms_pad,
-                        upscale_factor=max(2, int(config.crop_upscale_factor)),
-                        enhance_clahe=True,
+                    ms_crop_path, (mx0, my0, mx1, my1), (ms_saved_w, ms_saved_h) = (
+                        crop_image_for_bbox(
+                            img_path,
+                            local_bbox,
+                            ms_crop_dst,
+                            padding_ratio=ms_pad,
+                            upscale_factor=max(2, int(config.crop_upscale_factor)),
+                            enhance_clahe=True,
+                            return_saved_size=True,
+                        )
                     )
-                    mw, mh = max(1, mx1 - mx0), max(1, my1 - my0)
+                    orig_mw, orig_mh = max(1, mx1 - mx0), max(1, my1 - my0)
+                    mw, mh = max(1, int(ms_saved_w)), max(1, int(ms_saved_h))
+                    ms_sx = float(mw) / float(orig_mw)
+                    ms_sy = float(mh) / float(orig_mh)
                     ms_prompt = build_keypoint_draft_prompt(
                         keypoints=config.keypoints,
                         image_width=mw,
@@ -1600,12 +1683,16 @@ def draft_keypoints_for_image(
                     parse_warnings.extend(f"[multiscale] {w}" for w in ms_warns)
                     for lp in ms_local_preds.values():
                         if lp.has_coords and lp.x is not None and lp.y is not None:
-                            lp.x = max(0.0, min(float(img_w - 1), float(lp.x) + mx0))
-                            lp.y = max(0.0, min(float(img_h - 1), float(lp.y) + my0))
+                            lp.x = max(
+                                0.0, min(float(img_w - 1), float(lp.x) / ms_sx + mx0)
+                            )
+                            lp.y = max(
+                                0.0, min(float(img_h - 1), float(lp.y) / ms_sy + my0)
+                            )
                     final_preds = fuse_multiscale_instance_drafts(
                         final_preds,
                         ms_local_preds,
-                        crop_diagonal=math.hypot(float(mw), float(mh)),
+                        crop_diagonal=math.hypot(float(orig_mw), float(orig_mh)),
                         disagreement_cutoff=config.disagreement_cutoff,
                         confidence_threshold=config.confidence_threshold,
                     )

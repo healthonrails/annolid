@@ -8,7 +8,6 @@ import json
 import numpy as np
 import copy
 import torch
-import torch._six
 
 from pycocotools.cocoeval import COCOeval
 from pycocotools.coco import COCO
@@ -16,7 +15,7 @@ import pycocotools.mask as mask_util
 
 from collections import defaultdict
 
-import utils
+from annolid.segmentation.maskrcnn import utils
 
 
 class CocoEvaluator(object):
@@ -254,7 +253,7 @@ def loadRes(self, resFile):
 
     # print('Loading and preparing results...')
     # tic = time.time()
-    if isinstance(resFile, torch._six.string_classes):
+    if isinstance(resFile, str):
         with open(resFile, encoding="utf-8") as f:
             anns = json.load(f)
     elif isinstance(resFile, np.ndarray):
