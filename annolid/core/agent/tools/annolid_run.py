@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import io
 import json
 import os
@@ -8,7 +9,7 @@ import shlex
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from threading import Lock
-from typing import Any, Sequence
+from typing import Any, ClassVar, Sequence
 
 from annolid.engine.cli import main as annolid_run_main
 
@@ -116,13 +117,144 @@ class AnnolidRunTool(FunctionTool):
             "write",
         }
     )
+    _READ_ONLY_STANDALONE_SUBCOMMANDS = frozenset(
+        {
+            "agent-capabilities",
+            "agent-cron-list",
+            "agent-meta-learning-history",
+            "agent-meta-learning-maintenance-next-window",
+            "agent-meta-learning-maintenance-status",
+            "agent-meta-learning-status",
+            "agent-secrets-audit",
+            "agent-security-audit",
+            "agent-security-check",
+            "agent-skill-pool",
+            "agent-status",
+            "agent-tool-pool",
+            "agent-turn-snapshots",
+            "behavior-cohort",
+            "behavior-irr",
+            "behavior-qc",
+            "behavior-search",
+            "check-timing",
+            "citations-list",
+            "dino-kpseg-audit",
+            "doctor",
+            "kinematics",
+            "list-models",
+            "pose-kinematics",
+            "pose-qc",
+            "social-hierarchy",
+            "time-budget",
+            "track-qc",
+            "validate-agent-output",
+            "validate-agent-tools",
+            "verify-bidirectional",
+        }
+    )
+    _READ_ONLY_GROUP_VERBS: ClassVar[dict[str, tuple[tuple[str, ...], ...]]] = {
+        "agent": (
+            ("agent", "skills", "inspect"),
+            ("agent", "memory", "inspect"),
+            ("agent", "meta-learning", "status"),
+            ("agent", "meta-learning", "history"),
+            ("agent", "meta-learning", "maintenance", "status"),
+            ("agent", "meta-learning", "maintenance", "next-window"),
+            ("agent", "secrets", "audit"),
+            ("agent", "security", "audit"),
+        ),
+        "annotations": (("annotations", "diff"),),
+        "colab": (
+            ("colab", "status"),
+            ("colab", "templates"),
+            ("colab", "doctor"),
+            ("colab", "sessions"),
+            ("colab", "list"),
+            ("colab", "auth", "status"),
+            ("colab", "auth", "info"),
+            ("colab", "drive", "status"),
+            ("colab", "drive", "ls"),
+            ("colab", "drive", "list"),
+        ),
+        "digital-twins": (
+            ("digital-twins", "list"),
+            ("digital-twins", "verify"),
+            ("digital-twins", "path"),
+        ),
+        "explainer-video": (
+            ("explainer-video", "list"),
+            ("explainer-video", "presets"),
+            ("explainer-video", "info"),
+            ("explainer-video", "validate"),
+        ),
+        "memory": (
+            ("memory", "status"),
+            ("memory", "search"),
+            ("memory", "list"),
+            ("memory", "inspect"),
+            ("memory", "get"),
+            ("memory", "stats"),
+        ),
+        "model-zoo": (
+            ("model-zoo", "list"),
+            ("model-zoo", "info"),
+            ("model-zoo", "show"),
+            ("model-zoo", "search"),
+            ("model-zoo", "folder"),
+        ),
+        "ocr": (
+            ("ocr", "status"),
+            ("ocr", "engines"),
+            ("ocr", "info"),
+        ),
+        "runs": (
+            ("runs", "list"),
+            ("runs", "show"),
+            ("runs", "logs"),
+            ("runs", "status"),
+            ("runs", "summary"),
+            ("runs", "metrics"),
+            ("runs", "tail"),
+        ),
+        "runtime": (
+            ("runtime", "status"),
+            ("runtime", "profiles"),
+            ("runtime", "check"),
+            ("runtime", "verify-bundle"),
+        ),
+        "tutorial-video": (
+            ("tutorial-video", "list"),
+            ("tutorial-video", "presets"),
+            ("tutorial-video", "info"),
+            ("tutorial-video", "validate"),
+        ),
+        "update": (("update", "check"),),
+        "video-studio": (
+            ("video-studio", "presets"),
+            ("video-studio", "receipt-verify"),
+            ("video-studio", "inspect"),
+            ("video-studio", "status"),
+            ("video-studio", "list"),
+        ),
+        "voice": (
+            ("voice", "list"),
+            ("voice", "status"),
+            ("voice", "engines"),
+            ("voice", "info"),
+            ("voice", "profile", "list"),
+            ("voice", "profile", "show"),
+            ("voice", "profile", "info"),
+        ),
+    }
     _MUTATING_FLAGS = frozenset(
         {
             "-o",
             "--aggregated-csv",
             "--apply",
+            "--auto-download",
             "--binary-table-csv",
             "--checkpoint-dir",
+            "--compact",
             "--comparisons-csv",
             "--cooccurrence-csv",
             "--create",
@@ -193,6 +325,8 @@ class AnnolidRunTool(FunctionTool):
             "--transitions-svg",
             "--update",
             "--video-out",
+            "--write-pose-schema",
+            "--write-spec",
             "--xlsx-out",
             "--yaml-out",
         }
@@ -208,6 +342,7 @@ class AnnolidRunTool(FunctionTool):
             "--cooccurrence-csv",
             "--csv-out",
             "--csv-report",
+            "--dataset-root",
             "--disagreements-csv",
             "--ethogram-svg",
             "--export-csv",
@@ -245,15 +380,18 @@ class AnnolidRunTool(FunctionTool):
             "--peth-csv",
             "--peth-svg",
             "--plot-dir",
+            "--pose-schema-out",
             "--project",
             "--report-dir",
             "--report-html",
             "--report-out",
+            "--results-dir",
             "--review-csv",
             "--runs-root",
             "--save-dir",
             "--sdis-out",
             "--sequences-out",
+            "--spec-path",
             "--srt-out",
             "--store-path",
             "--subjects-csv",
@@ -278,6 +416,7 @@ class AnnolidRunTool(FunctionTool):
             "--base-weights",
             "--bib-file",
             "--bundle-dir",
+            "--cache-dir",
             "--calibration",
             "--captions",
             "--checkpoint",
@@ -555,6 +694,94 @@ class AnnolidRunTool(FunctionTool):
             or val in {".", ".."}
         )
 
+    _NON_PATH_VALUE_FLAGS = frozenset(
+        {
+            "--auth",
+            "--backend",
+            "--channel",
+            "--direction",
+            "--format",
+            "--group-regex",
+            "--iou-threshold",
+            "--keypoint-sigma",
+            "--labels",
+            "--link-mode",
+            "--max-issues",
+            "--method",
+            "--min-class-examples",
+            "--min-redundant-lines",
+            "--model",
+            "--output-format",
+            "--profile",
+            "--seed",
+            "--session",
+            "--strategy",
+            "--test-ratio",
+            "--top-k",
+            "--val-ratio",
+            "-s",
+        }
+    )
+
+    @classmethod
+    def _extract_positional_args(
+        cls,
+        tokens: Sequence[str],
+        *,
+        read_flags: frozenset[str] | None = None,
+    ) -> list[str]:
+        """Extract positional arguments while skipping option flags and their values."""
+        all_value_flags = (
+            cls._WRITE_PATH_FLAGS
+            | (read_flags if read_flags is not None else cls._READ_PATH_FLAGS)
+            | cls._NON_PATH_VALUE_FLAGS
+        )
+        positional: list[str] = []
+        after_double_dash = False
+        idx = 0
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if not after_double_dash and tok == "--":
+                after_double_dash = True
+                idx += 1
+                continue
+            if not after_double_dash and tok.startswith("-"):
+                flag_name, has_eq, _inline = tok.partition("=")
+                flag_low = flag_name.lower()
+                if (
+                    not has_eq
+                    and tok.startswith("-")
+                    and not tok.startswith("--")
+                    and len(tok) > 2
+                ):
+                    idx += 1
+                    continue
+                if not has_eq and (
+                    flag_low in all_value_flags
+                    or cls._match_flag(
+                        flag_low,
+                        cls._WRITE_PATH_FLAGS,
+                        exact_exclusions=cls._EXACT_SAFE_WRITE_PREFIXES,
+                        has_eq=False,
+                    )
+                    is not None
+                    or cls._match_flag(
+                        flag_low,
+                        read_flags if read_flags is not None else cls._READ_PATH_FLAGS,
+                        exact_exclusions=cls._EXACT_SAFE_READ_PREFIXES,
+                        has_eq=False,
+                    )
+                    is not None
+                ):
+                    if idx + 1 < len(tokens) and not tokens[idx + 1].startswith("-"):
+                        idx += 2
+                        continue
+                idx += 1
+                continue
+            positional.append(tok)
+            idx += 1
+        return positional
+
     def _validate_argv_paths(
         self,
         argv: Sequence[str],
@@ -589,11 +816,39 @@ class AnnolidRunTool(FunctionTool):
             (tok.lower() for tok in tokens if not tok.startswith("-")),
             "",
         )
+        flag_pairs = [
+            (tok.partition("=")[0].lower(), "=" in tok)
+            for tok in tokens
+            if tok.startswith("-") and tok != "--"
+        ]
         _sim2real_pose_presets = frozenset({"mouse13", "calms7", "topdown6"})
         read_flags_for_subcommand = (
             self._READ_PATH_FLAGS | {"-v", "--zone-info"}
             if subcommand == "glitter2-export"
             else self._READ_PATH_FLAGS
+        )
+        positional_args = self._extract_positional_args(
+            tokens, read_flags=read_flags_for_subcommand
+        )
+        sub_action = positional_args[1].lower() if len(positional_args) >= 2 else ""
+        has_list_flag = any(
+            self._matches_specific_long_flag(flag, "--list", has_eq=has_eq)
+            for flag, has_eq in flag_pairs
+        )
+        has_auto_download = any(
+            self._matches_specific_long_flag(flag, "--auto-download", has_eq=has_eq)
+            for flag, has_eq in flag_pairs
+        )
+        cache_dir_is_write = (
+            (subcommand == "dinov3-models" and not has_list_flag)
+            or (
+                subcommand == "digital-twins"
+                and (
+                    sub_action in {"download", "clear"}
+                    or (sub_action == "path" and has_auto_download)
+                )
+            )
+            or (allow_mutation and self._is_mutating(tokens))
         )
         after_double_dash = False
         while idx < len(tokens):
@@ -624,22 +879,29 @@ class AnnolidRunTool(FunctionTool):
                     idx += 1
                     continue
 
-                matched_write = self._match_flag(
-                    flag_low,
-                    self._WRITE_PATH_FLAGS,
-                    exact_exclusions=self._EXACT_SAFE_WRITE_PREFIXES,
-                    has_eq=has_eq,
-                )
-                matched_read = (
-                    None
-                    if matched_write is not None
-                    else self._match_flag(
+                if flag_low in self._WRITE_PATH_FLAGS:
+                    matched_write = flag_low
+                    matched_read = None
+                elif flag_low in read_flags_for_subcommand:
+                    matched_write = None
+                    matched_read = flag_low
+                else:
+                    matched_write = self._match_flag(
                         flag_low,
-                        read_flags_for_subcommand,
-                        exact_exclusions=self._EXACT_SAFE_READ_PREFIXES,
+                        self._WRITE_PATH_FLAGS,
+                        exact_exclusions=self._EXACT_SAFE_WRITE_PREFIXES,
                         has_eq=has_eq,
                     )
-                )
+                    matched_read = (
+                        None
+                        if matched_write is not None
+                        else self._match_flag(
+                            flag_low,
+                            read_flags_for_subcommand,
+                            exact_exclusions=self._EXACT_SAFE_READ_PREFIXES,
+                            has_eq=has_eq,
+                        )
+                    )
                 if matched_write is not None:
                     if has_eq:
                         _check_candidate(inline_val, write_target=True)
@@ -652,6 +914,25 @@ class AnnolidRunTool(FunctionTool):
                             flag_low, "--workspace", has_eq=has_eq
                         )
                         and allow_mutation
+                    )
+                    write_cache = (
+                        self._matches_specific_long_flag(
+                            flag_low, "--cache-dir", has_eq=has_eq
+                        )
+                        and cache_dir_is_write
+                    )
+                    write_bib = self._matches_specific_long_flag(
+                        flag_low, "--bib-file", has_eq=has_eq
+                    ) and subcommand in {
+                        "citations-upsert",
+                        "citations-remove",
+                        "citations-format",
+                    }
+                    write_source_dir = (
+                        self._matches_specific_long_flag(
+                            flag_low, "--source-dir", has_eq=has_eq
+                        )
+                        and subcommand == "import-deeplabcut-training-data"
                     )
                     if has_eq:
                         val_to_check = inline_val
@@ -684,10 +965,25 @@ class AnnolidRunTool(FunctionTool):
                             idx += 1
                             continue
                     if val_to_check:
-                        _check_candidate(val_to_check, write_target=write_ws)
-                        if self._matches_specific_long_flag(
+                        _check_candidate(
+                            val_to_check,
+                            write_target=(
+                                write_ws or write_cache or write_bib or write_source_dir
+                            ),
+                        )
+                        is_run_cfg = self._matches_specific_long_flag(
                             flag_low, "--run-config", has_eq=has_eq
-                        ):
+                        )
+                        is_data_yaml = self._matches_specific_long_flag(
+                            flag_low, "--data", has_eq=has_eq
+                        ) and val_to_check.lower().endswith((".yaml", ".yml"))
+                        is_cfg_yaml = self._matches_specific_long_flag(
+                            flag_low,
+                            "--config",
+                            exact_exclusions=self._EXACT_SAFE_READ_PREFIXES,
+                            has_eq=has_eq,
+                        ) and val_to_check.lower().endswith((".yaml", ".yml"))
+                        if is_run_cfg or is_data_yaml or is_cfg_yaml:
                             self._validate_run_config_yaml_paths(
                                 val_to_check,
                                 base_dir=base_dir,
@@ -702,13 +998,91 @@ class AnnolidRunTool(FunctionTool):
                 _check_candidate(tok, write_target=False)
             idx += 1
 
-        # Enforce indirect & host-global boundaries for new subcommands when sandboxed.
-        non_flag = [tok for tok in tokens if not tok.startswith("-")]
-        flag_pairs = [
-            (tok.partition("=")[0].lower(), "=" in tok)
-            for tok in tokens
-            if tok.startswith("-") and tok != "--"
-        ]
+        self._validate_positional_write_targets(
+            subcommand=subcommand,
+            sub_action=sub_action,
+            positional_args=positional_args,
+            flag_pairs=flag_pairs,
+            base_dir=base_dir,
+            check_candidate=_check_candidate,
+        )
+        self._validate_subcommand_specific_boundaries(
+            subcommand=subcommand,
+            tokens=tokens,
+            non_flag=positional_args,
+            flag_pairs=flag_pairs,
+            base_dir=base_dir,
+            check_candidate=_check_candidate,
+        )
+
+    def _validate_positional_write_targets(
+        self,
+        *,
+        subcommand: str,
+        sub_action: str,
+        positional_args: Sequence[str],
+        flag_pairs: Sequence[tuple[str, bool]],
+        base_dir: Path,
+        check_candidate: Any,
+    ) -> None:
+        """Enforce write boundaries on positional targets for mutating commands."""
+        has_explicit_output_flag = any(
+            flag in {"-o", "--out", "--output", "--out-dir", "--output-dir"}
+            or (
+                flag.startswith("--out") and flag not in self._EXACT_SAFE_WRITE_PREFIXES
+            )
+            for flag, _has_eq in flag_pairs
+        )
+        if subcommand == "annotations":
+            if sub_action in {"compact", "relabel"} and len(positional_args) >= 3:
+                check_candidate(positional_args[2], write_target=True)
+            elif (
+                sub_action in {"materialize", "snapshot"}
+                and len(positional_args) >= 3
+                and not has_explicit_output_flag
+            ):
+                check_candidate(positional_args[2], write_target=True)
+            elif sub_action in {"restore", "split"} and len(positional_args) >= 4:
+                check_candidate(positional_args[3], write_target=True)
+            elif sub_action == "merge" and len(positional_args) >= 5:
+                check_candidate(positional_args[4], write_target=True)
+        elif subcommand == "doctor":
+            doctor_mutates = any(
+                self._matches_specific_long_flag(flag, "--fix", has_eq=has_eq)
+                or self._matches_specific_long_flag(flag, "--compact", has_eq=has_eq)
+                for flag, has_eq in flag_pairs
+            )
+            if doctor_mutates and len(positional_args) >= 2:
+                check_candidate(positional_args[1], write_target=True)
+        elif (
+            subcommand == "import-pose"
+            and len(positional_args) >= 2
+            and not has_explicit_output_flag
+        ):
+            src_cand = Path(positional_args[1]).expanduser()
+            src_resolved = (
+                src_cand if src_cand.is_absolute() else (base_dir / src_cand)
+            ).resolve()
+            check_candidate(str(src_resolved.parent), write_target=True)
+        elif (
+            subcommand == "repair-tracks"
+            and len(positional_args) >= 2
+            and not has_explicit_output_flag
+        ):
+            check_candidate(positional_args[1], write_target=True)
+
+    def _validate_subcommand_specific_boundaries(
+        self,
+        *,
+        subcommand: str,
+        tokens: Sequence[str],
+        non_flag: Sequence[str],
+        flag_pairs: Sequence[tuple[str, bool]],
+        base_dir: Path,
+        check_candidate: Any,
+    ) -> None:
+        """Enforce indirect and host-global path boundaries for specialized subcommands."""
+        _check_candidate = check_candidate
 
         if subcommand == "model-zoo":
             zoo_action = non_flag[1].lower() if len(non_flag) >= 2 else ""
@@ -1072,6 +1446,17 @@ class AnnolidRunTool(FunctionTool):
         except Exception:
             return
 
+        yaml_base_root: Path | None = None
+        if isinstance(payload, dict) and isinstance(payload.get("path"), str):
+            raw_base = str(payload.get("path") or "").strip()
+            if raw_base:
+                base_cand = Path(raw_base).expanduser()
+                yaml_base_root = (
+                    base_cand.resolve()
+                    if base_cand.is_absolute()
+                    else (cfg_resolved.parent / base_cand).resolve()
+                )
+
         def _check_nested(node: Any, key_hint: str = "") -> None:
             if isinstance(node, dict):
                 for k, v in node.items():
@@ -1090,16 +1475,22 @@ class AnnolidRunTool(FunctionTool):
             is_read = key_hint in self._RUN_CONFIG_READ_KEYS
             if not (is_write or is_read or self._is_path_like_value(val)):
                 return
-            # Relative paths in run_config YAML may be resolved against either
-            # the working directory or the YAML file's parent directory.
+            # Relative paths in run_config / data YAML may be resolved against
+            # the YAML's `path:` root, the YAML file's parent directory, or cwd.
             cand = Path(val).expanduser()
             if cand.is_absolute():
                 check_candidate(val, write_target=is_write)
                 return
-            check_candidate(str((base_dir / cand).resolve()), write_target=is_write)
-            check_candidate(
-                str((cfg_resolved.parent / cand).resolve()), write_target=is_write
-            )
+            parent_target = (cfg_resolved.parent / cand).resolve()
+            check_candidate(str(parent_target), write_target=is_write)
+            base_target: Path | None = None
+            if yaml_base_root is not None and key_hint != "path":
+                base_target = (yaml_base_root / cand).resolve()
+                check_candidate(str(base_target), write_target=is_write)
+            if not parent_target.exists() and (
+                base_target is None or not base_target.exists()
+            ):
+                check_candidate(str((base_dir / cand).resolve()), write_target=is_write)
 
         _check_nested(payload)
 
@@ -1112,55 +1503,7 @@ class AnnolidRunTool(FunctionTool):
         if cls._has_help_flag(lowered):
             return False
 
-        non_flag_tokens = [tok for tok in lowered if not tok.startswith("-")]
-        subcmd = non_flag_tokens[0] if non_flag_tokens else ""
-        if subcmd in cls._MUTATING_SUBCOMMANDS:
-            return True
-        if subcmd == "gap-report" and "--no-write-reports" not in lowered:
-            return True
-
-        # Check multi-word operator verbs (e.g. `update run`, `agent skills refresh`,
-        # `colab --no-prompt auth logout --all`, `memory flush`) across leading non-flag
-        # command tokens without short-circuiting on pre-verb option flags.
-        value_taking_flags = (
-            cls._WRITE_PATH_FLAGS
-            | cls._READ_PATH_FLAGS
-            | frozenset(
-                {
-                    "--auth",
-                    "--backend",
-                    "--channel",
-                    "--format",
-                    "--method",
-                    "--profile",
-                    "--session",
-                    "-s",
-                }
-            )
-        )
-        seen_cmd_tokens = 0
-        idx = 0
-        while idx < len(lowered):
-            token = lowered[idx]
-            if token == "--":
-                break
-            if token.startswith("-"):
-                flag_name, has_eq, _inline = token.partition("=")
-                if not has_eq and flag_name in value_taking_flags:
-                    idx += 2
-                    continue
-                idx += 1
-                continue
-            seen_cmd_tokens += 1
-            if seen_cmd_tokens > 4:
-                break
-            if "/" in token or "\\" in token or "." in token:
-                idx += 1
-                continue
-            if token in cls._MUTATING_OPERATOR_VERBS:
-                return True
-            idx += 1
-
+        # Any mutating/output flag immediately marks the command as mutating.
         for token in lowered:
             if token == "--":
                 break
@@ -1185,7 +1528,51 @@ class AnnolidRunTool(FunctionTool):
                 is not None
             ):
                 return True
-        return False
+
+        # Extract leading non-flag command tokens (skipping values of value-taking flags).
+        positional = cls._extract_positional_args(lowered)
+        if not positional:
+            return True
+        subcmd = positional[0]
+        if subcmd in cls._MUTATING_SUBCOMMANDS:
+            return True
+
+        # Special-cased conditional read-only subcommands.
+        if subcmd == "dinov3-models":
+            has_list = any(
+                tok == "--list"
+                or cls._matches_specific_long_flag(
+                    tok.partition("=")[0], "--list", has_eq=("=" in tok)
+                )
+                for tok in lowered
+                if tok.startswith("-") and tok != "--"
+            )
+            return not has_list
+        if subcmd == "gap-report":
+            return "--no-write-reports" not in lowered
+
+        # Allowlisted standalone read-only commands (already cleared of mutating flags).
+        if subcmd in cls._READ_ONLY_STANDALONE_SUBCOMMANDS:
+            return False
+
+        # Allowlisted multi-word command groups with explicit read-only sub-verbs.
+        allowed_verb_paths = cls._READ_ONLY_GROUP_VERBS.get(subcmd)
+        if allowed_verb_paths is not None:
+            cmd_words = [
+                tok
+                for tok in positional[:4]
+                if "/" not in tok and "\\" not in tok and "." not in tok
+            ]
+            for prefix in allowed_verb_paths:
+                if (
+                    len(cmd_words) >= len(prefix)
+                    and tuple(cmd_words[: len(prefix)]) == prefix
+                ):
+                    return False
+            return True
+
+        # Fail closed: unknown subcommands/verbs default to mutating.
+        return True
 
     @classmethod
     def _run_cli(
@@ -1198,7 +1585,10 @@ class AnnolidRunTool(FunctionTool):
         stderr_buffer = io.StringIO()
         exit_code: Any = 0
         with cls._CLI_LOCK:
-            prev_cwd = Path.cwd()
+            try:
+                prev_cwd: Path | None = Path.cwd()
+            except OSError:
+                prev_cwd = None
             try:
                 if working_dir is not None:
                     os.chdir(working_dir)
@@ -1213,8 +1603,13 @@ class AnnolidRunTool(FunctionTool):
                         else:
                             stderr_buffer.write(f"{exc.code}\n")
                             exit_code = 1
+            except OSError as exc:
+                stderr_buffer.write(f"{exc}\n")
+                exit_code = 1
             finally:
-                os.chdir(prev_cwd)
+                if prev_cwd is not None:
+                    with contextlib.suppress(OSError):
+                        os.chdir(prev_cwd)
         stdout_text = stdout_buffer.getvalue()
         stderr_text = stderr_buffer.getvalue()
         return json.dumps(

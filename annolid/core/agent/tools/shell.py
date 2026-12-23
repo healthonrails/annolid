@@ -8,8 +8,6 @@ import signal
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from annolid.core.agent.security_network import contains_private_url_target
-
 from .function_base import FunctionTool
 from .shell_guard import (
     BENIGN_DEVICE_PATHS,
@@ -18,6 +16,7 @@ from .shell_guard import (
     SENSITIVE_ENV_EXACT,
     SENSITIVE_ENV_SUBSTRINGS,
     build_sanitized_env,
+    contains_unsafe_network_or_file_target,
     extract_absolute_paths,
     is_within_root,
     matches_deny_pattern,
@@ -271,7 +270,7 @@ class ExecTool(FunctionTool):
         cmd = command.strip()
         lower = cmd.lower()
         normalized_deny_lower = self._normalize_for_deny_scan(cmd).lower()
-        blocked_url, url_error = contains_private_url_target(cmd)
+        blocked_url, url_error = contains_unsafe_network_or_file_target(cmd)
         if blocked_url:
             return (
                 "Error: Command blocked by safety guard "
@@ -301,8 +300,9 @@ class ExecTool(FunctionTool):
                 )
             if any(
                 re.search(
-                    r"(?:^|[;&|]\s*)eval(?:\s|$)|\bbase64\b[^\n;&|]*(?:-d|--decode)[^\n]*\|\s*(?:ba|z|da|a)?sh\b",
+                    r"(?:^|[;&|\r\n(`][ \t]*)eval(?:\s|$)|\bbase64\b[^\n;&|]*(?:-d|--decode)[^\n]*\|\s*(?:ba|z|da|a)?sh\b",
                     candidate,
+                    flags=re.MULTILINE,
                 )
                 for candidate in (lower, normalized_deny_lower)
             ):
@@ -354,8 +354,9 @@ class ExecTool(FunctionTool):
                     return env_path_error
             if any(
                 re.search(
-                    r"(?:^|[;&|]\s*)cd(?:\s*(?:[;&|]|$)|\s+-(?:\s|$|[;&|]))",
+                    r"(?:^|[;&|\r\n][ \t]*)cd(?:[ \t]*(?:[;&|\r\n]|$)|[ \t]+-(?:[ \t]|$|[;&|\r\n]))",
                     candidate,
+                    flags=re.MULTILINE,
                 )
                 for candidate in candidates
             ) and not self._is_within_root(Path.home().resolve(), workspace_root):
@@ -402,7 +403,7 @@ class ExecTool(FunctionTool):
             rest = str(match.group("rest") or "")
             if var_name == "HOME":
                 base = str(Path.home())
-            elif var_name == "OLDPWD":
+            elif var_name in {"OLDPWD", "PWD"}:
                 return (
                     "Error: Command blocked by safety guard "
                     "(environment path expansion outside working dir)"

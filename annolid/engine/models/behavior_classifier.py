@@ -90,6 +90,13 @@ class BehaviorClassifierPlugin(ModelPluginBase):
             "Inference controls",
             ("--batch-size",),
         ),
+        (
+            "Outputs",
+            (
+                "--output-dir",
+                "--output-csv",
+            ),
+        ),
     )
 
     def add_train_args(self, parser: argparse.ArgumentParser) -> None:
@@ -383,13 +390,26 @@ class BehaviorClassifierPlugin(ModelPluginBase):
         parser.add_argument(
             "--device", default=None, help="cuda|mps|cpu (default: auto)"
         )
+        parser.add_argument(
+            "--output-dir",
+            default=None,
+            help="Optional directory to write prediction CSV and JSON artifacts.",
+        )
+        parser.add_argument(
+            "--output-csv",
+            default=None,
+            help="Optional path to write predictions CSV.",
+        )
 
     def predict(self, args: argparse.Namespace) -> int:
+        import csv
+        import io
         from torch.utils.data import DataLoader
 
         from annolid.behavior.data_loading.datasets import BehaviorDataset
         from annolid.behavior.inference import predict as run_predict
         from annolid.behavior.pipeline import build_transform, load_classifier
+        from annolid.utils.atomic_io import atomic_write_json, atomic_write_text
 
         logging.basicConfig(
             level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s"
@@ -416,6 +436,63 @@ class BehaviorClassifierPlugin(ModelPluginBase):
             transformer_dim=int(args.transformer_dim),
         )
         preds = run_predict(model, loader, device)
+        idx_to_label: dict[int, str] = {}
+        raw_mapping = getattr(dataset, "label_mapping", None)
+        if isinstance(raw_mapping, dict):
+            for label_name, label_idx in raw_mapping.items():
+                try:
+                    idx_to_label[int(label_idx)] = str(label_name)
+                except (TypeError, ValueError):
+                    continue
+
+        rows: list[dict[str, object]] = []
         for video_name, pred in preds:
-            print(f"{video_name}\t{int(pred)}")
+            pred_int = int(pred)
+            print(f"{video_name}\t{pred_int}")
+            rows.append(
+                {
+                    "video_name": str(video_name),
+                    "predicted_class": pred_int,
+                    "predicted_label": idx_to_label.get(pred_int, ""),
+                }
+            )
+
+        raw_output_dir = getattr(args, "output_dir", None)
+        raw_output_csv = getattr(args, "output_csv", None)
+        out_dir = (
+            Path(str(raw_output_dir)).expanduser().resolve() if raw_output_dir else None
+        )
+        csv_path = (
+            Path(str(raw_output_csv)).expanduser().resolve()
+            if raw_output_csv
+            else (
+                out_dir / "behavior_classifier_predictions.csv"
+                if out_dir is not None
+                else None
+            )
+        )
+        if csv_path is not None:
+            csv_path.parent.mkdir(parents=True, exist_ok=True)
+            buf = io.StringIO()
+            writer = csv.DictWriter(
+                buf,
+                fieldnames=["video_name", "predicted_class", "predicted_label"],
+            )
+            writer.writeheader()
+            writer.writerows(rows)
+            atomic_write_text(csv_path, buf.getvalue())
+        if out_dir is not None:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            atomic_write_json(
+                out_dir / "behavior_classifier_predictions.json",
+                {
+                    "video_folder": str(Path(args.video_folder).expanduser().resolve()),
+                    "checkpoint_path": str(
+                        Path(args.checkpoint_path).expanduser().resolve()
+                    ),
+                    "num_predictions": len(rows),
+                    "predictions": rows,
+                },
+                indent=2,
+            )
         return 0

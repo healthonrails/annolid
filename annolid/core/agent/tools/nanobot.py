@@ -387,6 +387,13 @@ def _register_annolid_analysis_and_research_tools(
             allowed_read_roots=allowed_read_roots,
         )
     )
+    register_tool(
+        ExecProcessTool(
+            tool_name="annolid_job_process",
+            allow_write=False,
+            allowed_owners=("annolid_train_start", "annolid_eval_start"),
+        )
+    )
     register_tool(AutomationSchedulerTool(scheduler=task_scheduler))
     register_tool(AdminSkillsRefreshTool(allowed_dir=allowed_dir))
     register_tool(AdminMemoryFlushTool(allowed_dir=allowed_dir))

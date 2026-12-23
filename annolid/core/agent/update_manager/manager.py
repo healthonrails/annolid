@@ -1,19 +1,25 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
 import importlib.util
 import logging
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List
+from typing import Any, Callable, Dict, List, Optional, Sequence
+from urllib.parse import unquote, urlparse
+from urllib.request import url2pathname, urlopen
 
 from annolid.core.agent.observability import emit_governance_event
 from annolid.core.agent.security_policy import require_signed_updates
+from annolid.utils.safe_http import safe_urlopen
 from annolid.version import get_version
 
 from .canary import CanaryPolicy, evaluate_canary
@@ -59,8 +65,27 @@ def _has_pip_module() -> bool:
         return False
 
 
+def _format_package_install_target(project: str, version: str | None = None) -> str:
+    raw_project = str(project or "").strip()
+    raw_version = str(version or "").strip()
+    if not raw_version or not raw_project:
+        return raw_project
+    if (
+        "==" in raw_project
+        or "/" in raw_project
+        or "\\" in raw_project
+        or raw_project.endswith((".whl", ".tar.gz", ".zip"))
+    ):
+        return raw_project
+    return f"{raw_project}=={raw_version}"
+
+
 def _build_apply_commands(
-    *, install_mode: str, channel: str, project: str
+    *,
+    install_mode: str,
+    channel: str,
+    project: str,
+    version: str | None = None,
 ) -> List[List[str]]:
     mode = str(install_mode or "package").strip().lower()
     if mode == "frozen":
@@ -77,6 +102,7 @@ def _build_apply_commands(
             ["git", "pull", "--ff-only"],
             reinstall_cmd,
         ]
+    target_spec = _format_package_install_target(project, version=version)
     if not _has_pip_module() and shutil.which("uv"):
         cmd = [
             "uv",
@@ -85,15 +111,209 @@ def _build_apply_commands(
             "--python",
             sys.executable,
             "--upgrade",
-            project,
+            target_spec,
         ]
         if str(channel).lower() in {"beta", "dev"}:
             cmd.append("--prerelease=allow")
         return [cmd]
-    cmd = [sys.executable, "-m", "pip", "install", "--upgrade", project]
+    cmd = [sys.executable, "-m", "pip", "install", "--upgrade", target_spec]
     if str(channel).lower() in {"beta", "dev"}:
         cmd.append("--pre")
     return [cmd]
+
+
+def _safe_staged_artifact_name(artifact_url: str, fallback: str) -> str:
+    raw_url = str(artifact_url or "").strip()
+    parsed_path = unquote(urlparse(raw_url).path or "")
+    candidate = parsed_path.replace("\\", "/").rsplit("/", 1)[-1].strip()
+    if (
+        not candidate
+        or candidate in {".", ".."}
+        or candidate.startswith(".")
+        or "/" in candidate
+        or "\\" in candidate
+        or "\x00" in candidate
+    ):
+        candidate = fallback
+    safe = "".join(
+        ch if (ch.isalnum() or ch in "._-") else "_" for ch in candidate
+    ).lstrip(".")
+    if not safe or safe in {".", ".."}:
+        return "update.artifact"
+    return safe
+
+
+def _is_remote_manifest_source(source: str) -> bool:
+    raw = str(source or "").strip()
+    if not raw:
+        return False
+    parsed = urlparse(raw)
+    if parsed.scheme.lower() not in {"http", "https"}:
+        return False
+    host = str(parsed.hostname or "").strip().lower().rstrip(".")
+    if host == "invalid" or host.endswith(".invalid"):
+        return False
+    return True
+
+
+def _sha256_file(path: Path) -> str:
+    hasher = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def _command_targets_verified_local_artifact(
+    commands: Sequence[Sequence[str]],
+    expected_sha256: str,
+) -> bool:
+    expected = str(expected_sha256 or "").strip().lower()
+    if not expected:
+        return False
+    for cmd in commands:
+        for tok in cmd:
+            text = str(tok or "").strip()
+            if not text or text.startswith("-"):
+                continue
+            if not text.endswith((".whl", ".tar.gz", ".zip", ".artifact")):
+                continue
+            cand = Path(text)
+            if cand.is_file():
+                try:
+                    if hmac.compare_digest(_sha256_file(cand).lower(), expected):
+                        return True
+                except OSError:
+                    continue
+    return False
+
+
+def _stage_and_verify_manifest_artifact(
+    plan: "SignedUpdatePlan",
+    *,
+    stage_dir: Path,
+    timeout_s: float = 20.0,
+    allow_file_urls: Optional[bool] = None,
+) -> tuple[Dict[str, Any], Optional[Path]]:
+    resolved_stage = Path(stage_dir).expanduser().resolve()
+    fallback_name = f"{plan.project}-{plan.manifest.version}.whl"
+    artifact_name = _safe_staged_artifact_name(
+        str(plan.manifest.artifact_url or ""), fallback=fallback_name
+    )
+    out_path = (resolved_stage / artifact_name).resolve()
+    if out_path.parent != resolved_stage:
+        return (
+            {
+                "phase": "stage_artifact",
+                "ok": False,
+                "reason": "unsafe_artifact_filename",
+                "error": f"Refusing update artifact path outside stage_dir: {artifact_name!r}",
+            },
+            None,
+        )
+
+    url = str(plan.manifest.artifact_url or "").strip()
+    expected = str(plan.manifest.artifact_sha256 or "").strip().lower()
+    step: Dict[str, Any] = {
+        "phase": "stage_artifact",
+        "ok": False,
+        "executed": True,
+        "artifact_url": url,
+        "path": str(out_path),
+    }
+    if not url:
+        step["reason"] = "missing_artifact_url"
+        step["error"] = "Update manifest is missing artifact_url."
+        return step, None
+    if not expected:
+        step["reason"] = "artifact_checksum_missing"
+        step["error"] = "Update manifest is missing artifact_sha256."
+        return step, None
+
+    tmp_path: Optional[Path] = None
+    try:
+        parsed_url = urlparse(url)
+        scheme = parsed_url.scheme.lower()
+        if scheme not in {"https", "file"}:
+            raise ValueError(
+                f"Refusing update artifact URL with unsupported scheme: {url!r}"
+            )
+        if scheme == "file":
+            if allow_file_urls is False or (
+                allow_file_urls is None
+                and _is_remote_manifest_source(plan.manifest.source)
+            ):
+                raise ValueError(
+                    "Refusing file:// artifact URL from remote update manifest."
+                )
+            netloc = str(parsed_url.netloc or "").strip().lower()
+            if netloc not in {"", "localhost"}:
+                raise ValueError(
+                    f"Refusing non-local file:// update artifact URL: {url!r}"
+                )
+            local_src = Path(url2pathname(unquote(parsed_url.path or "")))
+            if not local_src.is_file():
+                raise FileNotFoundError(f"Local update artifact not found: {local_src}")
+
+        resolved_stage.mkdir(parents=True, exist_ok=True)
+        max_artifact_bytes = 512 * 1024 * 1024
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{artifact_name}.",
+            suffix=".part",
+            dir=str(resolved_stage),
+        )
+        tmp_path = Path(tmp_name)
+        hasher = hashlib.sha256()
+        total = 0
+        with os.fdopen(fd, "wb") as out_fh:
+            if scheme == "file":
+                stream_cm: Any = local_src.open("rb")
+            else:
+                stream_cm = safe_urlopen(
+                    url,
+                    timeout=max(1.0, float(timeout_s)),
+                    allowed_schemes=("https",),
+                    allow_private=False,
+                    allow_loopback=False,
+                    urlopen_func=urlopen,
+                )
+            with stream_cm as resp:
+                while True:
+                    chunk = resp.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_artifact_bytes:
+                        raise ValueError(
+                            "Update artifact exceeds maximum allowed size."
+                        )
+                    hasher.update(chunk)
+                    out_fh.write(chunk)
+
+        digest = hasher.hexdigest()
+        step["sha256"] = digest
+        step["bytes_downloaded"] = total
+        if not hmac.compare_digest(digest.lower(), expected):
+            tmp_path.unlink(missing_ok=True)
+            tmp_path = None
+            step["reason"] = "artifact_checksum_mismatch"
+            step["error"] = (
+                f"SHA-256 mismatch for {artifact_name}: expected {expected}, got {digest}."
+            )
+            return step, None
+        os.replace(str(tmp_path), str(out_path))
+        tmp_path = None
+        step["ok"] = True
+        return step, out_path
+    except Exception as exc:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        step["reason"] = "artifact_download_failed"
+        step["error"] = str(exc)
+        return step, None
 
 
 def _build_post_check_commands() -> List[List[str]]:
@@ -369,8 +589,18 @@ class SignedUpdatePlan:
 class SignedUpdateManager:
     """Preflight → stage → verify → apply → restart → post-check + rollback."""
 
-    def __init__(self, *, project: str = "annolid") -> None:
+    def __init__(
+        self,
+        *,
+        project: str = "annolid",
+        stage_dir: Optional[Path] = None,
+        allow_file_urls: Optional[bool] = None,
+    ) -> None:
         self.project = str(project or "annolid").strip() or "annolid"
+        self._stage_dir = (
+            Path(stage_dir).expanduser().resolve() if stage_dir is not None else None
+        )
+        self._allow_file_urls = allow_file_urls
 
     def preflight(self) -> Dict[str, Any]:
         source_root = _find_source_root()
@@ -421,7 +651,10 @@ class SignedUpdateManager:
             install_mode=install_mode,
             channel=manifest.channel,
             project=self.project,
+            version=manifest.version,
         )
+        preflight_with_policy = dict(preflight)
+        preflight_with_policy["require_signature"] = bool(effective_require_signature)
         plan = SignedUpdatePlan(
             channel=manifest.channel,
             project=self.project,
@@ -431,7 +664,7 @@ class SignedUpdateManager:
             source_root=str(source_root),
             commands=commands,
             verification=verification,
-            preflight=preflight,
+            preflight=preflight_with_policy,
         )
         emit_governance_event(
             event_type="update",
@@ -556,8 +789,60 @@ class SignedUpdateManager:
         )
         payload["rollback_plan"] = rollback_plan.to_dict()
 
+        apply_commands: List[List[str]] = [list(cmd) for cmd in plan.commands]
+        if execute and plan.install_mode == "package":
+            manifest_url = str(plan.manifest.artifact_url or "").strip()
+            manifest_sha = str(plan.manifest.artifact_sha256 or "").strip()
+            sig_required = bool(preflight.get("require_signature")) or bool(
+                (plan.verification.details or {}).get("signature_present")
+            )
+            already_verified_local = _command_targets_verified_local_artifact(
+                apply_commands, manifest_sha
+            )
+            if not already_verified_local and (
+                (manifest_url and manifest_sha) or sig_required
+            ):
+                stage_root = (
+                    self._stage_dir
+                    if self._stage_dir is not None
+                    else (Path.home() / ".annolid" / "updates" / "stage")
+                )
+                stage_step, verified_artifact = _stage_and_verify_manifest_artifact(
+                    plan,
+                    stage_dir=stage_root,
+                    allow_file_urls=self._allow_file_urls,
+                )
+                payload["pipeline"].append(stage_step)
+                if not stage_step.get("ok", False) or verified_artifact is None:
+                    payload["status"] = "failed"
+                    payload["reason"] = str(
+                        stage_step.get("reason") or "artifact_verification_failed"
+                    )
+                    payload["failed_step"] = dict(stage_step)
+                    payload["message"] = str(
+                        stage_step.get("error")
+                        or f"Artifact staging/verification failed ({payload['reason']})."
+                    )
+                    emit_governance_event(
+                        event_type="update",
+                        action="stage_artifact",
+                        outcome="failed",
+                        actor="operator",
+                        details={
+                            "project": plan.project,
+                            "channel": plan.channel,
+                            "reason": payload["reason"],
+                        },
+                    )
+                    return payload
+                apply_commands = _build_apply_commands(
+                    install_mode="package",
+                    channel=plan.channel,
+                    project=str(verified_artifact),
+                )
+
         # apply
-        for cmd in plan.commands:
+        for cmd in apply_commands:
             step = _run_step(
                 name="apply",
                 command=list(cmd),

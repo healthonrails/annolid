@@ -36,6 +36,39 @@ def _resolve_weights_arg(
     )
 
 
+def _validate_safe_segment_name(
+    value: str,
+    *,
+    field_name: str,
+    default: str = "",
+) -> str:
+    raw = str(value or "")
+    if "\x00" in raw or "\r" in raw or "\n" in raw:
+        raise ValueError(
+            f"{field_name} must be a safe single-segment name without control characters."
+        )
+    cleaned = raw.strip()
+    if not cleaned:
+        return default
+    if (
+        "/" in cleaned
+        or "\\" in cleaned
+        or ".." in cleaned
+        or ":" in cleaned
+        or cleaned in {".", ".."}
+        or cleaned.startswith("-")
+        or Path(cleaned).is_absolute()
+        or bool(Path(cleaned).drive)
+        or len(Path(cleaned).parts) != 1
+        or Path(cleaned).name != cleaned
+    ):
+        raise ValueError(
+            f"{field_name} must be a safe single-segment name without path separators, "
+            "'..', NUL bytes, or drive prefixes."
+        )
+    return cleaned
+
+
 def _parse_overrides(items: Sequence[str]) -> dict[str, str]:
     overrides: dict[str, str] = {}
     for item in items:
@@ -291,11 +324,20 @@ class AnnolidEvalStartTool(FunctionTool):
         }
         try:
             start_sig = inspect.signature(manager.start)
-            if "env" in start_sig.parameters or any(
+            has_var_kw = any(
                 p.kind == inspect.Parameter.VAR_KEYWORD
                 for p in start_sig.parameters.values()
-            ):
+            )
+            if "env" in start_sig.parameters or has_var_kw:
                 start_kwargs["env"] = sanitized_env
+            if "owner" in start_sig.parameters or has_var_kw:
+                start_kwargs["owner"] = self.name
+            if "restrict_to_workspace" in start_sig.parameters or has_var_kw:
+                start_kwargs["restrict_to_workspace"] = self._allowed_dir is not None
+            if (
+                "workspace_root" in start_sig.parameters or has_var_kw
+            ) and self._allowed_dir is not None:
+                start_kwargs["workspace_root"] = str(self._allowed_dir)
         except (TypeError, ValueError):
             start_kwargs["env"] = sanitized_env
         try:
@@ -319,7 +361,7 @@ class AnnolidEvalStartTool(FunctionTool):
             "session_id": session.session_id,
             "background": bool(background),
             "expected_output_path": output_path,
-            "follow_up_tools": ["exec_process", "annolid_eval_report"],
+            "follow_up_tools": ["annolid_job_process", "annolid_eval_report"],
         }
         if not background:
             while True:
@@ -469,6 +511,11 @@ class AnnolidEvalStartTool(FunctionTool):
         if model_name:
             argv.extend(["--model-name", str(model_name).strip()])
 
+        safe_report_basename = _validate_safe_segment_name(
+            report_basename,
+            field_name="report_basename",
+            default="eval_report",
+        )
         output_path = ""
         if out:
             output_path = str(_resolve_write_path(out, allowed_dir=self._allowed_dir))
@@ -479,7 +526,7 @@ class AnnolidEvalStartTool(FunctionTool):
                     "--report-dir",
                     str(_resolve_write_path(report_dir, allowed_dir=self._allowed_dir)),
                     "--report-basename",
-                    str(report_basename or "eval_report").strip() or "eval_report",
+                    safe_report_basename,
                 ]
             )
         if auto_threshold:
@@ -531,6 +578,11 @@ class AnnolidEvalStartTool(FunctionTool):
             if project
             else None
         )
+        safe_run_name = (
+            _validate_safe_segment_name(run_name, field_name="run_name")
+            if str(run_name or "")
+            else ""
+        )
         self._validate_yolo_overrides(overrides, cwd=cwd)
         cmd = build_yolo_val_command(
             model=str(model_arg),
@@ -543,7 +595,7 @@ class AnnolidEvalStartTool(FunctionTool):
             batch=(int(batch) if batch is not None else None),
             device=(str(device).strip() if device else None),
             project=project_dir,
-            name=(str(run_name).strip() if run_name else None),
+            name=(safe_run_name or None),
             split=(str(split or "test").strip() or None),
             plots=(True if plots else None),
             save_json=(True if save_json else None),

@@ -91,7 +91,7 @@ _DEFAULT_MODEL_FALLBACKS: Dict[str, str] = {
     "codex_cli": CODEX_CLI_DEFAULT_MODEL,
     "antigravity_cli": ANTIGRAVITY_CLI_DEFAULT_MODEL,
     "openrouter": "openai/gpt-4o-mini",
-    "gemini": "gemini-1.5-flash",
+    "gemini": "gemini-2.5-flash",
 }
 
 _VALID_PROVIDER_KINDS = frozenset(
@@ -248,9 +248,8 @@ def _build_default_settings() -> Dict[str, Any]:
         "gemini": {
             "api_key": os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY", ""),
             "preferred_models": [
-                "gemini-2.0-flash-thinking-exp-01-21",
-                "gemini-1.5-flash",
-                "gemini-1.5-pro",
+                "gemini-2.5-flash",
+                "gemini-2.5-pro",
             ],
         },
         "last_models": {},
@@ -275,11 +274,11 @@ def _build_default_settings() -> Dict[str, Any]:
             "caption": {"provider": "ollama"},
             "behavior_agent": {
                 "provider": "gemini",
-                "model": "gemini-2.0-flash-thinking-exp-01-21",
+                "model": "gemini-2.5-flash",
             },
             "polygon_agent": {
                 "provider": "gemini",
-                "model": "gemini-2.0-flash-thinking-exp-01-21",
+                "model": "gemini-2.5-flash",
             },
             "frame_agent": {"provider": "ollama", "model": "llama3.2"},
             "research_agent": {"provider": "ollama", "model": "llama3.2"},

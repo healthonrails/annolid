@@ -182,6 +182,34 @@ def _resolve_training_python(working_dir: Path) -> str:
     return executable or "python3"
 
 
+def _validate_safe_run_name(value: str) -> str:
+    raw = str(value or "")
+    if "\x00" in raw or "\r" in raw or "\n" in raw:
+        raise ValueError(
+            "run_name must be a safe single-segment name without control characters."
+        )
+    cleaned = raw.strip()
+    if not cleaned:
+        return ""
+    if (
+        "/" in cleaned
+        or "\\" in cleaned
+        or ".." in cleaned
+        or ":" in cleaned
+        or cleaned in {".", ".."}
+        or cleaned.startswith("-")
+        or Path(cleaned).is_absolute()
+        or bool(Path(cleaned).drive)
+        or len(Path(cleaned).parts) != 1
+        or Path(cleaned).name != cleaned
+    ):
+        raise ValueError(
+            "run_name must be a safe single-segment name without path separators, "
+            "'..', NUL bytes, or drive prefixes."
+        )
+    return cleaned
+
+
 def _model_metadata(name: str) -> dict[str, object]:
     hints = dict(_MODEL_HINTS.get(name, {}))
     return {
@@ -556,11 +584,20 @@ class AnnolidTrainStartTool(FunctionTool):
         }
         try:
             start_sig = inspect.signature(manager.start)
-            if "env" in start_sig.parameters or any(
+            has_var_kw = any(
                 p.kind == inspect.Parameter.VAR_KEYWORD
                 for p in start_sig.parameters.values()
-            ):
+            )
+            if "env" in start_sig.parameters or has_var_kw:
                 start_kwargs["env"] = sanitized_env
+            if "owner" in start_sig.parameters or has_var_kw:
+                start_kwargs["owner"] = self.name
+            if "restrict_to_workspace" in start_sig.parameters or has_var_kw:
+                start_kwargs["restrict_to_workspace"] = self._allowed_dir is not None
+            if (
+                "workspace_root" in start_sig.parameters or has_var_kw
+            ) and self._allowed_dir is not None:
+                start_kwargs["workspace_root"] = str(self._allowed_dir)
         except (TypeError, ValueError):
             start_kwargs["env"] = sanitized_env
         try:
@@ -585,7 +622,7 @@ class AnnolidTrainStartTool(FunctionTool):
             "cwd": str(cwd),
             "session_id": session.session_id,
             "background": bool(background),
-            "follow_up_tool": "exec_process",
+            "follow_up_tool": "annolid_job_process",
         }
         if not background:
             while True:
@@ -798,7 +835,7 @@ class AnnolidTrainStartTool(FunctionTool):
                     ]
                 )
             if run_name:
-                argv.extend(["--run-name", str(run_name).strip()])
+                argv.extend(["--run-name", _validate_safe_run_name(run_name)])
         resolved_output_dir = (
             str(_resolve_write_path(output_dir, allowed_dir=self._allowed_dir))
             if output_dir
@@ -841,7 +878,7 @@ class AnnolidTrainStartTool(FunctionTool):
             )
         if run_name:
             _append_supported_option(
-                parser, argv, ("--run-name",), str(run_name).strip()
+                parser, argv, ("--run-name",), _validate_safe_run_name(run_name)
             )
         if device:
             _append_supported_option(parser, argv, ("--device",), str(device).strip())

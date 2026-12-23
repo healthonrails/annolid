@@ -164,6 +164,15 @@ class ACPStdioBridge:
                 message=exc.message,
                 data=exc.data,
             )
+        except asyncio.CancelledError:
+            if request_id is None:
+                return None
+            return self._error_response(
+                request_id=request_id,
+                code=-32008,
+                message="Request cancelled",
+                data={"method": method},
+            )
         except Exception as exc:  # pragma: no cover - defensive
             return self._error_response(
                 request_id=request_id,
@@ -253,7 +262,14 @@ class ACPStdioBridge:
                 )
             prompt_text = self._prompt_text(normalized_params.get("prompt"))
             if session.pending_prompt is not None and not session.pending_prompt.done():
-                session.pending_prompt.cancel()
+                raise ACPBridgeError(
+                    -32009,
+                    "Session is busy with an active prompt",
+                    data={
+                        "session_id": session_id,
+                        "active_request_id": session.active_request_id,
+                    },
+                )
             request_id = uuid.uuid4().hex
             future: asyncio.Future[Dict[str, Any]] = (
                 asyncio.get_running_loop().create_future()

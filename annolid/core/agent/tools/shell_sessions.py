@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import contextlib
 import json
 import logging
@@ -8,17 +9,18 @@ import os
 import signal
 import time
 import uuid
+import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from annolid.core.agent.observability import emit_governance_event
-from annolid.core.agent.security_network import contains_private_url_target
 
 from .function_base import FunctionTool
 from .shell_guard import (
     DEFAULT_DENY_PATTERNS,
     build_sanitized_env,
+    contains_unsafe_network_or_file_target,
     matches_deny_pattern,
     normalize_for_deny_scan,
 )
@@ -40,10 +42,18 @@ class _ShellSession:
     reader_tasks: List[asyncio.Task[Any]] = field(default_factory=list)
     waiter_task: Optional[asyncio.Task[Any]] = None
     timed_out: bool = False
+    restrict_to_workspace: bool = False
+    workspace_root: Optional[str] = None
+    stdin_buffer: str = ""
+    owner: str = "exec_start"
 
 
 class ShellSessionManager:
     """In-memory shell session registry for background process control."""
+
+    _READ_CHUNK_BYTES = 8192
+    _MAX_LINE_CHARS = 16384
+    _MAX_STDIN_BUFFER_CHARS = 65536
 
     def __init__(
         self, *, ttl_seconds: int = 3600, max_output_lines: int = 4000
@@ -63,7 +73,7 @@ class ShellSessionManager:
         return build_sanitized_env(workspace_root)
 
     def _guard_private_url_target(self, text: str) -> str | None:
-        blocked, error = contains_private_url_target(text)
+        blocked, error = contains_unsafe_network_or_file_target(text)
         if not blocked:
             return None
         suffix = f": {error}" if error else ""
@@ -96,6 +106,23 @@ class ShellSessionManager:
                 overflow = len(sess.output_lines) - self.max_output_lines
                 del sess.output_lines[:overflow]
 
+    async def _emit_bounded_line(
+        self,
+        session_id: str,
+        text: str,
+        *,
+        prefix: str = "",
+    ) -> None:
+        line_text = text.rstrip("\r")
+        limit = self._MAX_LINE_CHARS
+        while len(line_text) > limit:
+            part = line_text[:limit]
+            line_text = line_text[limit:]
+            await self._append_output(session_id, f"{prefix}{part}" if prefix else part)
+        await self._append_output(
+            session_id, f"{prefix}{line_text}" if prefix else line_text
+        )
+
     async def _read_stream(
         self,
         session_id: str,
@@ -105,14 +132,27 @@ class ShellSessionManager:
     ) -> None:
         if stream is None:
             return
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        pending = ""
+        limit = self._MAX_LINE_CHARS
         try:
             while True:
-                raw = await stream.readline()
-                if not raw:
+                chunk = await stream.read(self._READ_CHUNK_BYTES)
+                if not chunk:
                     break
-                text = raw.decode("utf-8", errors="replace").rstrip("\n")
-                line = f"{prefix}{text}" if prefix else text
-                await self._append_output(session_id, line)
+                pending += decoder.decode(chunk, final=False)
+                while "\n" in pending:
+                    line_text, pending = pending.split("\n", 1)
+                    await self._emit_bounded_line(session_id, line_text, prefix=prefix)
+                while len(pending) >= limit:
+                    part = pending[:limit]
+                    pending = pending[limit:]
+                    await self._append_output(
+                        session_id, f"{prefix}{part}" if prefix else part
+                    )
+            pending += decoder.decode(b"", final=True)
+            if pending:
+                await self._emit_bounded_line(session_id, pending, prefix=prefix)
         except Exception as exc:
             await self._append_output(session_id, f"[stream-error] {exc}")
 
@@ -165,6 +205,9 @@ class ShellSessionManager:
         cwd: str,
         timeout_s: float = 0.0,
         env: Optional[Dict[str, str]] = None,
+        restrict_to_workspace: bool = False,
+        workspace_root: Optional[str] = None,
+        owner: str = "exec_start",
     ) -> _ShellSession:
         blocked = self._guard_command(command)
         if blocked:
@@ -186,6 +229,13 @@ class ShellSessionManager:
             cwd=cwd,
             created_at=now,
             process=proc,
+            restrict_to_workspace=bool(restrict_to_workspace),
+            workspace_root=(
+                str(Path(workspace_root).expanduser().resolve())
+                if workspace_root
+                else None
+            ),
+            owner=str(owner or "exec_start").strip().lower() or "exec_start",
         )
         stdout_task = asyncio.create_task(self._read_stream(session_id, proc.stdout))
         stderr_task = asyncio.create_task(
@@ -226,11 +276,20 @@ class ShellSessionManager:
                 removed += 1
         return removed
 
-    async def list_sessions(self) -> List[Dict[str, Any]]:
+    async def list_sessions(
+        self, *, allowed_owners: Optional[Sequence[str]] = None
+    ) -> List[Dict[str, Any]]:
         await self.cleanup_expired()
+        owner_filter = (
+            frozenset(str(o).strip().lower() for o in allowed_owners if str(o).strip())
+            if allowed_owners is not None
+            else None
+        )
         async with self._lock:
             rows = []
             for sid, sess in self._sessions.items():
+                if owner_filter is not None and sess.owner not in owner_filter:
+                    continue
                 rows.append(
                     {
                         "session_id": sid,
@@ -241,9 +300,15 @@ class ShellSessionManager:
                         "command": sess.command,
                         "cwd": sess.cwd,
                         "output_lines": len(sess.output_lines),
+                        "owner": sess.owner,
                     }
                 )
             return sorted(rows, key=lambda r: float(r["created_at"]), reverse=True)
+
+    async def get_session_owner(self, session_id: str) -> Optional[str]:
+        async with self._lock:
+            sess = self._sessions.get(session_id)
+            return sess.owner if sess is not None else None
 
     async def poll(self, session_id: str, *, wait_ms: int = 0) -> Dict[str, Any]:
         await self.cleanup_expired()
@@ -295,6 +360,34 @@ class ShellSessionManager:
                 "text": "\n".join(lines),
             }
 
+    def _guard_stdin_text(
+        self,
+        text: str,
+        *,
+        sess: _ShellSession,
+    ) -> str | None:
+        private_url_error = self._guard_private_url_target(text)
+        if private_url_error:
+            return private_url_error
+        normalized_payload = self._normalize_for_deny_scan(text).lower()
+        if matches_deny_pattern(
+            text,
+            self._deny_patterns,
+            normalized_command=normalized_payload,
+        ):
+            return "Command input blocked by safety guard (dangerous pattern detected)"
+        if sess.restrict_to_workspace:
+            from .shell import ExecTool
+
+            ws_root = sess.workspace_root or sess.cwd
+            workspace_guard = ExecTool(
+                working_dir=ws_root,
+                restrict_to_workspace=True,
+            )._guard_command(text, sess.cwd)
+            if workspace_guard:
+                return workspace_guard
+        return None
+
     async def write(
         self,
         session_id: str,
@@ -302,50 +395,98 @@ class ShellSessionManager:
         text: str,
         submit: bool = False,
     ) -> Dict[str, Any]:
+        incoming = str(text or "")
+        if submit:
+            incoming += "\n"
+        to_send = ""
         async with self._lock:
             sess = self._sessions.get(session_id)
-        if sess is None:
-            return {"ok": False, "error": "session_not_found", "session_id": session_id}
-        if sess.status != "running":
-            return {
-                "ok": False,
-                "error": "session_not_running",
-                "session_id": session_id,
-                "status": sess.status,
-            }
-        if sess.process.stdin is None:
-            return {"ok": False, "error": "stdin_unavailable", "session_id": session_id}
-        payload = str(text or "")
-        private_url_error = self._guard_private_url_target(payload)
-        if private_url_error:
-            return {
-                "ok": False,
-                "error": private_url_error,
-                "session_id": session_id,
-            }
-        normalized_payload = self._normalize_for_deny_scan(payload).lower()
-        if matches_deny_pattern(
-            payload,
-            self._deny_patterns,
-            normalized_command=normalized_payload,
-        ):
-            return {
-                "ok": False,
-                "error": "Command input blocked by safety guard (dangerous pattern detected)",
-                "session_id": session_id,
-            }
-        if submit:
-            payload += "\n"
+            if sess is None:
+                return {
+                    "ok": False,
+                    "error": "session_not_found",
+                    "session_id": session_id,
+                }
+            if sess.status != "running":
+                return {
+                    "ok": False,
+                    "error": "session_not_running",
+                    "session_id": session_id,
+                    "status": sess.status,
+                }
+            if sess.process.stdin is None:
+                return {
+                    "ok": False,
+                    "error": "stdin_unavailable",
+                    "session_id": session_id,
+                }
+            combined = sess.stdin_buffer + incoming
+            if len(combined) > self._MAX_STDIN_BUFFER_CHARS:
+                sess.stdin_buffer = ""
+                return {
+                    "ok": False,
+                    "error": "Command input blocked by safety guard (stdin buffer limit exceeded)",
+                    "session_id": session_id,
+                }
+            guard_err = self._guard_stdin_text(combined, sess=sess)
+            if guard_err:
+                sess.stdin_buffer = ""
+                return {
+                    "ok": False,
+                    "error": guard_err,
+                    "session_id": session_id,
+                }
+            # Buffer partial input until a newline/carriage-return arrives so
+            # split payloads (e.g. "rm " + "-rf /\n") are validated in full
+            # before any bytes reach the child process stdin.
+            last_nl = max(combined.rfind("\n"), combined.rfind("\r"))
+            if last_nl == -1:
+                sess.stdin_buffer = combined
+                return {
+                    "ok": True,
+                    "session_id": session_id,
+                    "bytes": 0,
+                    "buffered": True,
+                }
+            to_send = combined[: last_nl + 1]
+            sess.stdin_buffer = combined[last_nl + 1 :]
         try:
-            sess.process.stdin.write(payload.encode("utf-8"))
+            encoded = to_send.encode("utf-8")
+            sess.process.stdin.write(encoded)
             await sess.process.stdin.drain()
             return {
                 "ok": True,
                 "session_id": session_id,
-                "bytes": len(payload.encode("utf-8")),
+                "bytes": len(encoded),
             }
         except Exception as exc:
             return {"ok": False, "error": str(exc), "session_id": session_id}
+
+    def terminate_all_sync(self) -> int:
+        """Synchronously kill any still-running subprocesses owned by this manager."""
+        killed = 0
+        now = time.time()
+        for sid, sess in list(self._sessions.items()):
+            if sess.status == "running" or sess.process.returncode is None:
+                self._kill_process_group(sess.process, session_id=sid)
+                sess.status = "killed"
+                sess.return_code = (
+                    int(sess.process.returncode)
+                    if sess.process.returncode is not None
+                    else -9
+                )
+                sess.ended_at = now
+                killed += 1
+            for task in list(sess.reader_tasks):
+                with contextlib.suppress(Exception):
+                    if not task.done():
+                        task.cancel()
+            if sess.waiter_task is not None:
+                with contextlib.suppress(Exception):
+                    if not sess.waiter_task.done():
+                        sess.waiter_task.cancel()
+        self._sessions.clear()
+        return killed
 
     @staticmethod
     def _kill_process_group(
@@ -421,23 +562,63 @@ class ShellSessionManager:
 
 _SESSION_MANAGER: Optional[ShellSessionManager] = None
 _SESSION_MANAGER_LOOP_ID: Optional[int] = None
+_MANAGERS_BY_LOOP: Dict[
+    int, tuple[weakref.ref[asyncio.AbstractEventLoop], ShellSessionManager]
+] = {}
+
+
+def _reap_dead_loop_managers() -> None:
+    for loop_key, (loop_ref, mgr) in list(_MANAGERS_BY_LOOP.items()):
+        loop_obj = loop_ref()
+        if loop_obj is None or loop_obj.is_closed():
+            _MANAGERS_BY_LOOP.pop(loop_key, None)
+            with contextlib.suppress(Exception):
+                mgr.terminate_all_sync()
 
 
 def get_shell_session_manager() -> ShellSessionManager:
     global _SESSION_MANAGER, _SESSION_MANAGER_LOOP_ID
-    loop_id: Optional[int]
+    _reap_dead_loop_managers()
+    running_loop: Optional[asyncio.AbstractEventLoop]
     try:
-        loop_id = id(asyncio.get_running_loop())
+        running_loop = asyncio.get_running_loop()
     except RuntimeError:
-        loop_id = None
-    if _SESSION_MANAGER is None or (
-        _SESSION_MANAGER_LOOP_ID is not None
-        and loop_id is not None
+        running_loop = None
+
+    if running_loop is None:
+        if _SESSION_MANAGER is None:
+            _SESSION_MANAGER = ShellSessionManager()
+            _SESSION_MANAGER_LOOP_ID = None
+        return _SESSION_MANAGER
+
+    loop_id = id(running_loop)
+    existing = _MANAGERS_BY_LOOP.get(loop_id)
+    if existing is not None:
+        loop_ref, mgr = existing
+        if loop_ref() is running_loop and not running_loop.is_closed():
+            _SESSION_MANAGER = mgr
+            _SESSION_MANAGER_LOOP_ID = loop_id
+            return mgr
+        _MANAGERS_BY_LOOP.pop(loop_id, None)
+        with contextlib.suppress(Exception):
+            mgr.terminate_all_sync()
+
+    # If a previous standalone/non-tracked manager was active for another loop,
+    # terminate any orphaned processes when swapping the global reference.
+    if (
+        _SESSION_MANAGER is not None
+        and _SESSION_MANAGER_LOOP_ID is not None
         and _SESSION_MANAGER_LOOP_ID != loop_id
+        and _SESSION_MANAGER_LOOP_ID not in _MANAGERS_BY_LOOP
     ):
-        _SESSION_MANAGER = ShellSessionManager()
-        _SESSION_MANAGER_LOOP_ID = loop_id
-    return _SESSION_MANAGER
+        with contextlib.suppress(Exception):
+            _SESSION_MANAGER.terminate_all_sync()
+
+    mgr = ShellSessionManager()
+    _MANAGERS_BY_LOOP[loop_id] = (weakref.ref(running_loop), mgr)
+    _SESSION_MANAGER = mgr
+    _SESSION_MANAGER_LOOP_ID = loop_id
+    return mgr
 
 
 class ExecStartTool(FunctionTool):
@@ -546,6 +727,11 @@ class ExecStartTool(FunctionTool):
                 cwd=str(cwd_path),
                 timeout_s=max(0.0, float(timeout_s)),
                 env=env,
+                restrict_to_workspace=self._restrict_to_workspace,
+                workspace_root=(
+                    str(self._allowed_dir) if self._allowed_dir is not None else None
+                ),
+                owner="exec_start",
             )
         except ValueError as exc:
             return json.dumps(
@@ -581,29 +767,64 @@ class ExecStartTool(FunctionTool):
 
 
 class ExecProcessTool(FunctionTool):
+    def __init__(
+        self,
+        *,
+        tool_name: str = "exec_process",
+        allow_write: bool = True,
+        allowed_owners: Sequence[str] | None = None,
+    ) -> None:
+        self._tool_name = str(tool_name or "exec_process").strip() or "exec_process"
+        self._allow_write = bool(allow_write)
+        self._allowed_owners = (
+            frozenset(
+                str(owner).strip().lower()
+                for owner in allowed_owners
+                if str(owner).strip()
+            )
+            if allowed_owners is not None
+            else None
+        )
+
     @property
     def name(self) -> str:
-        return "exec_process"
+        if self._tool_name == "exec_process":
+            return "exec_process"
+        if self._tool_name == "annolid_job_process":
+            return "annolid_job_process"
+        return self._tool_name
 
     @property
     def description(self) -> str:
+        if not self._allow_write:
+            return (
+                "Inspect and stop managed background training/evaluation sessions: "
+                "list, poll, log, and kill (interactive stdin writes disabled)."
+            )
         return "Manage shell execution sessions: list, poll, log, write, and kill."
 
     @property
     def parameters(self) -> Dict[str, Any]:
+        actions = (
+            ["list", "poll", "log", "write", "submit", "kill"]
+            if self._allow_write
+            else ["list", "poll", "log", "kill"]
+        )
+        props: Dict[str, Any] = {
+            "action": {
+                "type": "string",
+                "enum": actions,
+            },
+            "session_id": {"type": "string"},
+            "wait_ms": {"type": "integer", "minimum": 0, "maximum": 60000},
+            "tail_lines": {"type": "integer", "minimum": 1, "maximum": 2000},
+        }
+        if self._allow_write:
+            props["text"] = {"type": "string"}
+            props["submit"] = {"type": "boolean"}
         return {
             "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["list", "poll", "log", "write", "submit", "kill"],
-                },
-                "session_id": {"type": "string"},
-                "wait_ms": {"type": "integer", "minimum": 0, "maximum": 60000},
-                "tail_lines": {"type": "integer", "minimum": 1, "maximum": 2000},
-                "text": {"type": "string"},
-                "submit": {"type": "boolean"},
-            },
+            "properties": props,
             "required": ["action"],
         }
 
@@ -618,37 +839,69 @@ class ExecProcessTool(FunctionTool):
     ) -> str:
         manager = get_shell_session_manager()
         act = str(action or "").strip().lower()
+        if not self._allow_write and act in {"write", "submit"}:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "error": "write_disabled_in_workspace_mode",
+                    "action": act,
+                },
+                ensure_ascii=False,
+            )
         if act == "list":
-            rows = await manager.list_sessions()
+            rows = await manager.list_sessions(allowed_owners=self._allowed_owners)
             return json.dumps({"ok": True, "sessions": rows}, ensure_ascii=False)
+        sid = str(session_id or "").strip()
+        if self._allowed_owners is not None and act in {
+            "poll",
+            "log",
+            "write",
+            "submit",
+            "kill",
+        }:
+            owner = await manager.get_session_owner(sid)
+            if owner is None:
+                return json.dumps(
+                    {"ok": False, "error": "session_not_found", "session_id": sid},
+                    ensure_ascii=False,
+                )
+            if owner not in self._allowed_owners:
+                return json.dumps(
+                    {
+                        "ok": False,
+                        "error": "session_not_accessible",
+                        "session_id": sid,
+                    },
+                    ensure_ascii=False,
+                )
         if act == "poll":
             payload = await manager.poll(
-                str(session_id or "").strip(),
+                sid,
                 wait_ms=max(0, int(wait_ms)),
             )
             return json.dumps(payload, ensure_ascii=False)
         if act == "log":
             payload = await manager.log(
-                str(session_id or "").strip(),
+                sid,
                 tail_lines=max(1, int(tail_lines)),
             )
             return json.dumps(payload, ensure_ascii=False)
         if act == "write":
             payload = await manager.write(
-                str(session_id or "").strip(),
+                sid,
                 text=str(text or ""),
                 submit=bool(submit),
             )
             return json.dumps(payload, ensure_ascii=False)
         if act == "submit":
             payload = await manager.write(
-                str(session_id or "").strip(),
+                sid,
                 text=str(text or ""),
                 submit=True,
             )
             return json.dumps(payload, ensure_ascii=False)
         if act == "kill":
-            payload = await manager.kill(str(session_id or "").strip())
+            payload = await manager.kill(sid)
             return json.dumps(payload, ensure_ascii=False)
         return json.dumps({"ok": False, "error": "unsupported_action"})
 

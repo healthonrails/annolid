@@ -1218,7 +1218,16 @@ def build_remote_predict_command(
         if remote_weights:
             cmd.extend(["--checkpoint-path", remote_weights])
     elif model == "behavior_classifier":
-        cmd.extend(["--video-folder", remote_source])
+        cmd.extend(
+            [
+                "--video-folder",
+                remote_source,
+                "--output-dir",
+                remote_output_root,
+                "--output-csv",
+                f"{remote_output_root}/behavior_classifier_predictions.csv",
+            ]
+        )
         if remote_weights:
             cmd.extend(["--checkpoint-path", remote_weights])
         if request.batch is not None:
@@ -1242,7 +1251,15 @@ def build_remote_predict_command(
         if request.save_video:
             cmd.extend(["--save-video", f"{remote_output_root}/preview.mp4"])
     elif model == "maskrcnn_detectron2":
-        cmd.extend(["--image", remote_source, "--no-display"])
+        cmd.extend(
+            [
+                "--image",
+                remote_source,
+                "--output-dir",
+                f"{remote_output_root}/predictions",
+                "--no-display",
+            ]
+        )
         if extra_dataset_entry:
             cmd.extend(
                 [
@@ -1399,6 +1416,19 @@ def ensure_annolid_installed() -> None:
     ensure_yolo_labelme_qt_bindings(MODEL_NAME, _pip_install, log_fn=log)
 
 
+def _is_drive_mount_available(drive_job_dir: Path | None) -> bool:
+    if drive_job_dir is None:
+        return False
+    for mount_root in (
+        Path("/content/drive/MyDrive"),
+        Path("/content/drive/Shareddrives"),
+        Path("/content/drive"),
+    ):
+        if drive_job_dir == mount_root or mount_root in drive_job_dir.parents:
+            return mount_root.exists()
+    return drive_job_dir.parent.exists()
+
+
 def main() -> None:
     started = time.time()
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -1451,7 +1481,8 @@ def main() -> None:
     }}
     RESULT_MANIFEST.write_text(json.dumps(result, indent=2), encoding="utf-8")
 
-    if DRIVE_JOB_DIR is not None and DRIVE_JOB_DIR.parent.exists():
+    if _is_drive_mount_available(DRIVE_JOB_DIR):
+        assert DRIVE_JOB_DIR is not None
         DRIVE_JOB_DIR.mkdir(parents=True, exist_ok=True)
         atomic_copy_to_drive(OUTPUT_ARCHIVE, DRIVE_JOB_DIR / OUTPUT_ARCHIVE.name)
         atomic_copy_to_drive(RESULT_MANIFEST, DRIVE_JOB_DIR / RESULT_MANIFEST.name)
@@ -1475,7 +1506,9 @@ if __name__ == "__main__":
         try:
             JOB_ROOT.mkdir(parents=True, exist_ok=True)
             RESULT_MANIFEST.write_text(json.dumps(_err_payload, indent=2), encoding="utf-8")
-            if DRIVE_JOB_DIR is not None and DRIVE_JOB_DIR.parent.exists():
+            if _is_drive_mount_available(DRIVE_JOB_DIR):
+                assert DRIVE_JOB_DIR is not None
+                DRIVE_JOB_DIR.mkdir(parents=True, exist_ok=True)
                 atomic_copy_to_drive(RESULT_MANIFEST, DRIVE_JOB_DIR / RESULT_MANIFEST.name)
         except Exception:
             pass

@@ -113,9 +113,45 @@ class GitCliTool(_RepoCliTool):
         ("diff",),
         ("log",),
         ("show",),
-        ("branch", "--show-current"),
         ("rev-parse",),
-        ("remote", "-v"),
+    )
+    _READ_ONLY_EXACT: frozenset[tuple[str, ...]] = frozenset(
+        {
+            ("branch", "--show-current"),
+            ("remote", "-v"),
+            ("remote", "--verbose"),
+        }
+    )
+    _SAFE_ZERO_ARG_GLOBAL_FLAGS: frozenset[str] = frozenset(
+        {
+            "--no-pager",
+            "-p",
+            "--no-replace-objects",
+            "--bare",
+            "--literal-pathspecs",
+            "--glob-pathspecs",
+            "--noglob-pathspecs",
+            "--icase-pathspecs",
+            "--no-optional-locks",
+            "--no-advice",
+            "--version",
+            "-v",
+            "--help",
+            "-h",
+        }
+    )
+    _VALUE_TAKING_GLOBAL_FLAGS: frozenset[str] = frozenset(
+        {
+            "-c",
+            "--config",
+            "--config-env",
+            "--exec-path",
+            "--git-dir",
+            "--work-tree",
+            "--namespace",
+            "--super-prefix",
+            "--attr-source",
+        }
     )
     _MUTATING_SUBCOMMANDS: ClassVar[set[str]] = {
         "add",
@@ -214,6 +250,9 @@ class GitCliTool(_RepoCliTool):
         "--exec-path",
         "--git-dir",
         "--work-tree",
+        "--namespace",
+        "--super-prefix",
+        "--attr-source",
         "--upload-pack",
         "--receive-pack",
         "--ext-diff",
@@ -242,8 +281,6 @@ class GitCliTool(_RepoCliTool):
                 continue
             if token == "--":
                 break
-            if not subcommand and not token.startswith("-"):
-                subcommand = token.lower()
             lowered = token.lower()
             for prefix in cls._BLOCKED_OPTION_PREFIXES:
                 if lowered == prefix or lowered.startswith(prefix + "="):
@@ -251,6 +288,15 @@ class GitCliTool(_RepoCliTool):
             # Also catch attached short -c / -C forms like -ccore.pager=... or -C/outside/repo
             if lowered.startswith("-c") and len(token) > 2:
                 return True
+            if not subcommand:
+                if token.startswith("-"):
+                    # Fail closed on unknown global flags before the subcommand so
+                    # value-taking flags (e.g. `--namespace foo grep -O ...`) cannot
+                    # spoof the parsed subcommand.
+                    if lowered not in cls._SAFE_ZERO_ARG_GLOBAL_FLAGS:
+                        return True
+                    continue
+                subcommand = lowered
             # Block `git grep -O<pager>` (short --open-files-in-pager) and `-f<file>` (short --file).
             if (
                 subcommand == "grep"
@@ -296,10 +342,13 @@ class GitCliTool(_RepoCliTool):
             return False
         if cls._has_dangerous_option(norm):
             return False
+        lowered_norm = tuple(tok.lower() for tok in norm)
+        if lowered_norm in cls._READ_ONLY_EXACT:
+            return True
         for prefix in cls._READ_ONLY_PREFIXES:
-            if len(norm) >= len(prefix) and norm[: len(prefix)] == prefix:
+            if len(norm) >= len(prefix) and lowered_norm[: len(prefix)] == prefix:
                 return True
-        sub = norm[0].lower()
+        sub = lowered_norm[0]
         if sub in cls._MUTATING_SUBCOMMANDS:
             return False
         if sub == "symbolic-ref":
@@ -447,6 +496,62 @@ class GitHubCliTool(_RepoCliTool):
     )
 
     @classmethod
+    def _validate_gh_hostname(
+        cls,
+        host_val: str,
+        *,
+        flag_label: str = "--hostname",
+    ) -> str | None:
+        raw_host = str(host_val or "").strip()
+        if not raw_host:
+            return f"Blocked unsafe gh option: {flag_label} requires a public hostname."
+        host_low = raw_host.lower().rstrip(".")
+        if host_low in {
+            "localhost",
+            "metadata",
+            "metadata.google.internal",
+        } or any(host_low.endswith(suffix) for suffix in cls._BLOCKED_HOST_SUFFIXES):
+            return f"Blocked unsafe gh {flag_label} target: {raw_host!r}"
+        target_url = raw_host if "://" in raw_host else f"https://{raw_host}"
+        try:
+            validate_http_url(
+                target_url,
+                allowed_schemes=("https",),
+                allow_private=False,
+                allow_loopback=False,
+                resolve_dns=True,
+            )
+        except ValueError as exc:
+            # Allow offline/unresolvable public hostnames if static host/IP/scheme
+            # checks pass, while still blocking any DNS resolution to private IPs.
+            if "Cannot resolve hostname:" in str(exc):
+                try:
+                    validate_http_url(
+                        target_url,
+                        allowed_schemes=("https",),
+                        allow_private=False,
+                        allow_loopback=False,
+                        resolve_dns=False,
+                    )
+                except ValueError as shape_exc:
+                    return f"Blocked unsafe gh {flag_label} target: {shape_exc}"
+                return None
+            return f"Blocked unsafe gh {flag_label} target: {exc}"
+        return None
+
+    @classmethod
+    def _validate_gh_repo_arg(cls, repo_val: str) -> str | None:
+        raw = str(repo_val or "").strip()
+        if not raw:
+            return None
+        if "://" in raw:
+            return cls._validate_gh_hostname(raw, flag_label="-R/--repo")
+        parts = [part for part in raw.split("/") if part != ""]
+        if len(parts) >= 3:
+            return cls._validate_gh_hostname(parts[0], flag_label="-R/--repo")
+        return None
+
+    @classmethod
     def _dangerous_option_error(
         cls,
         args: Sequence[str],
@@ -489,28 +594,28 @@ class GitHubCliTool(_RepoCliTool):
                     if "=" in token
                     else (tokens[idx + 1].strip() if idx + 1 < len(tokens) else "")
                 )
-                if not host_val:
-                    return "Blocked unsafe gh option: --hostname requires a public hostname."
-                host_low = host_val.lower().rstrip(".")
-                if host_low in {
-                    "localhost",
-                    "metadata",
-                    "metadata.google.internal",
-                } or any(
-                    host_low.endswith(suffix) for suffix in cls._BLOCKED_HOST_SUFFIXES
-                ):
-                    return f"Blocked unsafe gh --hostname target: {host_val!r}"
-                try:
-                    validate_http_url(
-                        f"https://{host_val}",
-                        allowed_schemes=("https",),
-                        allow_private=False,
-                        allow_loopback=False,
-                        resolve_dns=False,
-                    )
-                except ValueError as exc:
-                    return f"Blocked unsafe gh --hostname target: {exc}"
+                host_err = cls._validate_gh_hostname(host_val, flag_label="--hostname")
+                if host_err:
+                    return host_err
                 if "=" not in token:
+                    idx += 1
+            elif (
+                lowered == "--repo"
+                or lowered.startswith("--repo=")
+                or token == "-R"
+                or token.startswith("-R=")
+                or (token.startswith("-R") and len(token) > 2)
+            ):
+                if "=" in token:
+                    repo_val = token.split("=", 1)[1].strip()
+                elif token.startswith("-R") and len(token) > 2:
+                    repo_val = token[2:].strip()
+                else:
+                    repo_val = tokens[idx + 1].strip() if idx + 1 < len(tokens) else ""
+                repo_err = cls._validate_gh_repo_arg(repo_val)
+                if repo_err:
+                    return repo_err
+                if token in {"-R", "--repo"}:
                     idx += 1
             idx += 1
         return None

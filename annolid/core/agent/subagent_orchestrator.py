@@ -168,6 +168,8 @@ class SubagentSwarmOrchestrator:
             Callable[[str, Dict[str, Any], str], Any]
         ] = None,
         max_selected_tools: Optional[int] = None,
+        tools_cfg: Optional[Any] = None,
+        exec_cfg: Optional[Any] = None,
         subagent_manager: Optional["SubagentManager"] = None,
         loop_cls: Optional[Any] = None,
         get_tools: Optional[Callable[[], Any]] = None,
@@ -185,6 +187,8 @@ class SubagentSwarmOrchestrator:
             Callable[[], Optional[Callable[[str, Dict[str, Any], str], Any]]]
         ] = None,
         get_max_selected_tools: Optional[Callable[[], Optional[int]]] = None,
+        get_tools_cfg: Optional[Callable[[], Optional[Any]]] = None,
+        get_exec_cfg: Optional[Callable[[], Optional[Any]]] = None,
         get_subagent_manager: Optional[
             Callable[[], Optional["SubagentManager"]]
         ] = None,
@@ -209,6 +213,8 @@ class SubagentSwarmOrchestrator:
         self._tool_permission_context_val = tool_permission_context
         self._tool_approval_callback_val = tool_approval_callback
         self._max_selected_tools_val = max_selected_tools
+        self._tools_cfg_val = tools_cfg
+        self._exec_cfg_val = exec_cfg
         self._subagent_manager_val = subagent_manager
         self._loop_cls_val = loop_cls
 
@@ -225,6 +231,8 @@ class SubagentSwarmOrchestrator:
         self._get_tool_permission_context = get_tool_permission_context
         self._get_tool_approval_callback = get_tool_approval_callback
         self._get_max_selected_tools = get_max_selected_tools
+        self._get_tools_cfg = get_tools_cfg
+        self._get_exec_cfg = get_exec_cfg
         self._get_subagent_manager = get_subagent_manager
         self._set_subagent_manager = set_subagent_manager
         self._get_loop_cls = get_loop_cls
@@ -294,6 +302,99 @@ class SubagentSwarmOrchestrator:
         if callable(self._get_max_selected_tools):
             return self._get_max_selected_tools()
         return self._max_selected_tools_val
+
+    def _tools_cfg(self) -> Optional[Any]:
+        if callable(self._get_tools_cfg):
+            return self._get_tools_cfg()
+        return self._tools_cfg_val
+
+    def _exec_cfg(self) -> Optional[Any]:
+        if callable(self._get_exec_cfg):
+            return self._get_exec_cfg()
+        return self._exec_cfg_val
+
+    def _resolve_subagent_tools_cfg(self) -> Optional[Any]:
+        explicit_tools_cfg = self._tools_cfg()
+        explicit_exec_cfg = self._exec_cfg()
+        if explicit_tools_cfg is not None:
+            return explicit_tools_cfg
+        if explicit_exec_cfg is not None:
+            from .config.schema import ToolsConfig
+            from .tools.policy import HIGH_RISK_TOOL_RUNTIME_AUTOMATION
+
+            return ToolsConfig(
+                restrict_to_workspace=bool(self._workspace() is not None),
+                exec=explicit_exec_cfg,
+                deny=sorted(HIGH_RISK_TOOL_RUNTIME_AUTOMATION),
+            )
+
+        parent_tools = self._tools()
+        if parent_tools is None:
+            return None
+        attached_cfg = getattr(parent_tools, "tools_cfg", None) or getattr(
+            parent_tools, "_tools_cfg", None
+        )
+        if attached_cfg is not None:
+            return attached_cfg
+        get_tool = getattr(parent_tools, "get", None)
+        if not callable(get_tool):
+            return None
+        parent_exec = get_tool("exec")
+        if parent_exec is None:
+            return None
+        if not any(
+            hasattr(parent_exec, attr)
+            for attr in (
+                "container_image",
+                "docker_memory_limit",
+                "allow_host_fallback",
+                "docker_network_none",
+            )
+        ):
+            return None
+        from .config.schema import ExecToolConfig, ToolsConfig
+
+        inferred_exec_cfg = ExecToolConfig(
+            timeout=max(1, int(getattr(parent_exec, "timeout", 60) or 60)),
+            container_image=str(
+                getattr(parent_exec, "container_image", "") or ""
+            ).strip()
+            or ExecToolConfig().container_image,
+            network_none=bool(getattr(parent_exec, "docker_network_none", True)),
+            drop_all_caps=bool(getattr(parent_exec, "docker_drop_all_caps", True)),
+            no_new_privileges=bool(
+                getattr(parent_exec, "docker_no_new_privileges", True)
+            ),
+            run_as_host_user=bool(
+                getattr(parent_exec, "docker_run_as_host_user", True)
+            ),
+            pids_limit=getattr(parent_exec, "docker_pids_limit", 256),
+            tmpfs_tmp=bool(getattr(parent_exec, "docker_tmpfs_tmp", True)),
+            tmpfs_size=str(getattr(parent_exec, "docker_tmpfs_size", "128m") or "128m"),
+            host_mount_read_only=bool(
+                getattr(parent_exec, "docker_host_mount_read_only", True)
+            ),
+            read_only_rootfs=bool(
+                getattr(parent_exec, "docker_read_only_rootfs", True)
+            ),
+            memory_limit=str(
+                getattr(parent_exec, "docker_memory_limit", "512m") or "512m"
+            ),
+            cpus_limit=str(getattr(parent_exec, "docker_cpus_limit", "1.0") or "1.0"),
+            ipc_none=bool(getattr(parent_exec, "docker_ipc_none", True)),
+            allow_host_fallback=bool(
+                getattr(parent_exec, "allow_host_fallback", False)
+            ),
+        )
+        from .tools.policy import HIGH_RISK_TOOL_RUNTIME_AUTOMATION
+
+        return ToolsConfig(
+            restrict_to_workspace=bool(
+                getattr(parent_exec, "restrict_to_workspace", True)
+            ),
+            exec=inferred_exec_cfg,
+            deny=sorted(HIGH_RISK_TOOL_RUNTIME_AUTOMATION),
+        )
 
     def _subagent_manager(self) -> Optional["SubagentManager"]:
         if callable(self._get_subagent_manager):
@@ -513,10 +614,13 @@ class SubagentSwarmOrchestrator:
                 allowed_roots = self._allowed_read_roots()
                 mcp_servers = self._mcp_servers()
                 perm_ctx = self._tool_permission_context()
+                resolved_tools_cfg = self._resolve_subagent_tools_cfg()
                 tools = await build_subagent_tools_registry(
                     Path(workspace) if workspace else None,
                     allowed_read_roots=allowed_roots,
                     mcp_servers=mcp_servers,
+                    tools_cfg=resolved_tools_cfg,
+                    model=self._model(),
                 )
                 if perm_ctx is not None:
                     for tool_name in list(tools.tool_names):

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import importlib.util
 import json
 import logging
+import threading
 import time
 import uuid
 from datetime import datetime
@@ -127,12 +129,23 @@ class CronService:
         self.on_job = on_job
         self._store: Optional[CronStore] = None
         self._running = False
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._async_lock: Optional[asyncio.Lock] = None
+        self._async_lock_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._store_lock = threading.RLock()
         self._timer_task: Optional[asyncio.Task[Any]] = None
         self._exec_task: Optional[asyncio.Task[Any]] = None
         self._logger = logger or logging.getLogger("annolid.agent.cron")
         self._persistence_error: Optional[str] = None
         self._load_failed: bool = False
         self._last_store_mtime: float = 0.0
+
+    def _get_async_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._async_lock is None or self._async_lock_loop is not loop:
+            self._async_lock = asyncio.Lock()
+            self._async_lock_loop = loop
+        return self._async_lock
 
     def _load_store(self, force: bool = False) -> CronStore:
         if self._store is not None and not force:
@@ -323,6 +336,17 @@ class CronService:
         )
 
     def _arm_timer(self) -> None:
+        try:
+            running_loop: Optional[asyncio.AbstractEventLoop] = (
+                asyncio.get_running_loop()
+            )
+        except RuntimeError:
+            running_loop = None
+        if self._loop is not None and running_loop is not self._loop:
+            if not self._loop.is_closed():
+                with contextlib.suppress(RuntimeError):
+                    self._loop.call_soon_threadsafe(self._arm_timer)
+            return
         current_task: Optional[asyncio.Task[Any]] = None
         try:
             current_task = asyncio.current_task()
@@ -332,9 +356,10 @@ class CronService:
             if self._timer_task is not current_task:
                 self._timer_task.cancel()
             self._timer_task = None
-        if not self._running:
+        if not self._running or running_loop is None:
             return
-        delay = self._compute_timer_delay_seconds()
+        with self._store_lock:
+            delay = self._compute_timer_delay_seconds()
 
         async def _tick() -> None:
             await asyncio.sleep(delay)
@@ -360,9 +385,12 @@ class CronService:
     async def start(self) -> None:
         if self._running:
             return
+        self._loop = asyncio.get_running_loop()
         self._running = True
-        self._recompute_next_runs()
-        self._save_store()
+        async with self._get_async_lock():
+            with self._store_lock:
+                self._recompute_next_runs()
+                self._save_store()
         self._arm_timer()
 
     async def stop(self) -> None:
@@ -373,74 +401,118 @@ class CronService:
         if self._exec_task is not None:
             self._exec_task.cancel()
             self._exec_task = None
+        self._loop = None
 
     async def on_timer(self) -> None:
-        self._refresh_from_disk_if_modified()
-        await self.run_due_jobs()
-        self._save_store()
-        self._arm_timer()
+        try:
+            async with self._get_async_lock():
+                with self._store_lock:
+                    self._refresh_from_disk_if_modified()
+            await self.run_due_jobs()
+            async with self._get_async_lock():
+                with self._store_lock:
+                    self._save_store()
+        finally:
+            if self._running:
+                self._arm_timer()
 
     async def run_due_jobs(self) -> int:
-        store = self._load_store()
-        now = _now_ms()
-        due = [
-            job
-            for job in store.jobs
-            if job.enabled
-            and job.state.next_run_at_ms
-            and now >= job.state.next_run_at_ms
-        ]
+        async with self._get_async_lock():
+            with self._store_lock:
+                store = self._load_store()
+                now = _now_ms()
+                due_ids = [
+                    job.id
+                    for job in store.jobs
+                    if job.enabled
+                    and job.state.next_run_at_ms
+                    and now >= job.state.next_run_at_ms
+                ]
         ran = 0
-        for job in due:
+        for job_id in due_ids:
+            async with self._get_async_lock():
+                with self._store_lock:
+                    store = self._load_store()
+                    job = next((row for row in store.jobs if row.id == job_id), None)
+                    if (
+                        job is None
+                        or not job.enabled
+                        or not job.state.next_run_at_ms
+                        or _now_ms() < job.state.next_run_at_ms
+                    ):
+                        continue
             await self.execute_job(job)
             ran += 1
         if ran:
-            self._save_store()
+            async with self._get_async_lock():
+                with self._store_lock:
+                    self._save_store()
         return ran
 
     async def execute_job(self, job: CronJob) -> None:
         scheduled_for_ms = job.state.next_run_at_ms
         started = _now_ms()
         terminal_run = False
+        last_status: str
+        last_error: Optional[str]
         try:
             if self.on_job is not None:
                 outcome = await self.on_job(job)
                 if str(outcome or "").strip().lower().startswith("error:"):
                     raise RuntimeError(str(outcome))
-                job.state.last_status = "ok"
-                job.state.last_error = None
+                last_status = "ok"
+                last_error = None
                 terminal_run = True
             else:
-                job.state.last_status = "skipped"
-                job.state.last_error = "No on_job handler configured."
+                last_status = "skipped"
+                last_error = "No on_job handler configured."
                 terminal_run = True
         except Exception as exc:
-            job.state.last_status = "error"
-            job.state.last_error = str(exc)
+            last_status = "error"
+            last_error = str(exc)
             self._logger.error("Cron job failed id=%s err=%s", job.id, exc)
-        job.state.last_run_at_ms = started
-        job.updated_at_ms = _now_ms()
-        if job.schedule.kind == "at":
-            if terminal_run:
-                if job.delete_after_run:
-                    store = self._load_store()
+
+        async with self._get_async_lock():
+            with self._store_lock:
+                store = self._load_store()
+                live_job = next(
+                    (row for row in store.jobs if row.id == job.id),
+                    None,
+                )
+                targets = (
+                    [job] if (live_job is None or live_job is job) else [live_job, job]
+                )
+                finished_ms = _now_ms()
+                for target in targets:
+                    target.state.last_status = last_status
+                    target.state.last_error = last_error
+                    target.state.last_run_at_ms = started
+                    target.updated_at_ms = finished_ms
+                    if target.schedule.kind == "at":
+                        if terminal_run:
+                            if not target.delete_after_run:
+                                target.enabled = False
+                                target.state.next_run_at_ms = None
+                        else:
+                            # Preserve one-time jobs on failure and retry shortly.
+                            target.enabled = True
+                            target.state.next_run_at_ms = (
+                                finished_ms + _AT_ERROR_RETRY_MS
+                            )
+                    else:
+                        target.state.next_run_at_ms = compute_next_run(
+                            target.schedule, finished_ms
+                        )
+                if (
+                    live_job is not None
+                    and live_job.schedule.kind == "at"
+                    and terminal_run
+                    and live_job.delete_after_run
+                ):
                     store.jobs = [row for row in store.jobs if row.id != job.id]
-                else:
-                    job.enabled = False
-                    job.state.next_run_at_ms = None
-            else:
-                # Preserve one-time jobs on failure and retry shortly.
-                job.enabled = True
-                job.state.next_run_at_ms = _now_ms() + _AT_ERROR_RETRY_MS
-            self._log_job_audit(
-                job,
-                scheduled_for_ms=scheduled_for_ms,
-                started_ms=started,
-            )
-            return
-        job.state.next_run_at_ms = compute_next_run(job.schedule, _now_ms())
+                audit_job = live_job if live_job is not None else job
         self._log_job_audit(
-            job,
+            audit_job,
             scheduled_for_ms=scheduled_for_ms,
             started_ms=started,
         )
@@ -475,8 +547,13 @@ class CronService:
         )
 
     def list_jobs(self, *, include_disabled: bool = False) -> list[CronJob]:
-        store = self._load_store()
-        rows = store.jobs if include_disabled else [j for j in store.jobs if j.enabled]
+        with self._store_lock:
+            store = self._load_store()
+            rows = (
+                list(store.jobs)
+                if include_disabled
+                else [j for j in store.jobs if j.enabled]
+            )
         return sorted(rows, key=lambda j: j.state.next_run_at_ms or 2**63 - 1)
 
     def add_job(
@@ -487,74 +564,92 @@ class CronService:
         payload: CronPayload,
         delete_after_run: bool = False,
     ) -> CronJob:
-        self._refresh_from_disk_if_modified()
-        store = self._load_store()
-        now = _now_ms()
-        _validate_schedule_for_add(schedule, now_ms=now)
-        job = CronJob(
-            id=str(uuid.uuid4())[:12],
-            name=str(name or payload.message[:30] or "job"),
-            enabled=True,
-            schedule=schedule,
-            payload=payload,
-            state=CronJobState(next_run_at_ms=compute_next_run(schedule, now)),
-            created_at_ms=now,
-            updated_at_ms=now,
-            delete_after_run=bool(delete_after_run),
-        )
-        store.jobs.append(job)
-        self._save_store()
+        with self._store_lock:
+            self._refresh_from_disk_if_modified()
+            store = self._load_store()
+            now = _now_ms()
+            _validate_schedule_for_add(schedule, now_ms=now)
+            job = CronJob(
+                id=str(uuid.uuid4())[:12],
+                name=str(name or payload.message[:30] or "job"),
+                enabled=True,
+                schedule=schedule,
+                payload=payload,
+                state=CronJobState(next_run_at_ms=compute_next_run(schedule, now)),
+                created_at_ms=now,
+                updated_at_ms=now,
+                delete_after_run=bool(delete_after_run),
+            )
+            store.jobs.append(job)
+            self._save_store()
         self._arm_timer()
         return job
 
     def remove_job(self, job_id: str) -> bool:
-        self._refresh_from_disk_if_modified()
-        store = self._load_store()
-        before = len(store.jobs)
-        store.jobs = [j for j in store.jobs if j.id != str(job_id)]
-        removed = len(store.jobs) != before
+        with self._store_lock:
+            self._refresh_from_disk_if_modified()
+            store = self._load_store()
+            before = len(store.jobs)
+            store.jobs = [j for j in store.jobs if j.id != str(job_id)]
+            removed = len(store.jobs) != before
+            if removed:
+                self._save_store()
         if removed:
-            self._save_store()
             self._arm_timer()
         return removed
 
     def enable_job(self, job_id: str, enabled: bool = True) -> Optional[CronJob]:
-        self._refresh_from_disk_if_modified()
-        store = self._load_store()
-        for job in store.jobs:
-            if job.id != str(job_id):
-                continue
-            job.enabled = bool(enabled)
-            job.updated_at_ms = _now_ms()
-            if job.enabled:
-                job.state.next_run_at_ms = compute_next_run(job.schedule, _now_ms())
-            else:
-                job.state.next_run_at_ms = None
-            self._save_store()
+        updated: Optional[CronJob] = None
+        with self._store_lock:
+            self._refresh_from_disk_if_modified()
+            store = self._load_store()
+            for job in store.jobs:
+                if job.id != str(job_id):
+                    continue
+                job.enabled = bool(enabled)
+                job.updated_at_ms = _now_ms()
+                if job.enabled:
+                    job.state.next_run_at_ms = compute_next_run(job.schedule, _now_ms())
+                else:
+                    job.state.next_run_at_ms = None
+                self._save_store()
+                updated = job
+                break
+        if updated is not None:
             self._arm_timer()
-            return job
-        return None
+        return updated
 
     async def run_job(self, job_id: str, *, force: bool = False) -> bool:
-        self._refresh_from_disk_if_modified()
-        store = self._load_store()
-        for job in store.jobs:
-            if job.id != str(job_id):
-                continue
-            if not force and not job.enabled:
-                return False
-            await self.execute_job(job)
-            self._save_store()
-            self._arm_timer()
-            return True
-        return False
+        target: Optional[CronJob] = None
+        async with self._get_async_lock():
+            with self._store_lock:
+                self._refresh_from_disk_if_modified()
+                store = self._load_store()
+                for job in store.jobs:
+                    if job.id != str(job_id):
+                        continue
+                    if not force and not job.enabled:
+                        return False
+                    target = job
+                    break
+        if target is None:
+            return False
+        await self.execute_job(target)
+        async with self._get_async_lock():
+            with self._store_lock:
+                self._save_store()
+        self._arm_timer()
+        return True
 
     def status(self) -> dict[str, Any]:
-        store = self._load_store()
+        with self._store_lock:
+            store = self._load_store()
+            job_count = len(store.jobs)
+            next_wake = self._next_wake_ms()
         return {
             "enabled": self._running,
-            "jobs": len(store.jobs),
-            "next_wake_at_ms": self._next_wake_ms(),
+            "jobs": job_count,
+            "next_wake_at_ms": next_wake,
             "persistence_error": self._persistence_error,
             "timer_armed": self._timer_task is not None,
             "store_path": str(self.store_path),

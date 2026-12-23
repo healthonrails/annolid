@@ -222,6 +222,8 @@ class MaskRCNNDetectron2Plugin(ModelPluginBase):
         (
             "Outputs and display",
             (
+                "--output-dir",
+                "--output-csv",
                 "--no-display",
                 "--export-torchscript",
             ),
@@ -314,6 +316,16 @@ class MaskRCNNDetectron2Plugin(ModelPluginBase):
             help="Torchvision backbone architecture.",
         )
         parser.add_argument(
+            "--output-dir",
+            default=None,
+            help="Optional directory to save LabelMe JSON, summary CSV/JSON, and exported artifacts.",
+        )
+        parser.add_argument(
+            "--output-csv",
+            default=None,
+            help="Optional path to write prediction summary CSV.",
+        )
+        parser.add_argument(
             "--no-display", action="store_true", help="Do not open an OpenCV window"
         )
         parser.add_argument(
@@ -323,8 +335,15 @@ class MaskRCNNDetectron2Plugin(ModelPluginBase):
         )
 
     def predict(self, args: argparse.Namespace) -> int:
-        from annolid.inference.predict import Segmentor
+        import csv
+        import io
+        import json
+        import shutil
 
+        from annolid.inference.predict import Segmentor
+        from annolid.utils.atomic_io import atomic_write_json, atomic_write_text
+
+        image_path = Path(args.image).expanduser().resolve()
         seg = Segmentor(
             dataset_dir=str(Path(args.dataset_dir).expanduser().resolve()),
             model_pth_path=str(Path(args.weights).expanduser().resolve()),
@@ -333,22 +352,116 @@ class MaskRCNNDetectron2Plugin(ModelPluginBase):
             model_arch=getattr(args, "model_arch", None),
         )
         seg.on_image(
-            str(Path(args.image).expanduser().resolve()),
+            str(image_path),
             display=not bool(args.no_display),
         )
+
+        raw_output_dir = getattr(args, "output_dir", None)
+        raw_output_csv = getattr(args, "output_csv", None)
+        out_dir = (
+            Path(str(raw_output_dir)).expanduser().resolve() if raw_output_dir else None
+        )
+        csv_path = (
+            Path(str(raw_output_csv)).expanduser().resolve()
+            if raw_output_csv
+            else (
+                out_dir / f"{image_path.stem}_predictions.csv"
+                if out_dir is not None
+                else None
+            )
+        )
+
+        if out_dir is not None or csv_path is not None:
+            sibling_json = image_path.with_suffix(".json")
+            shapes: list[dict[str, Any]] = []
+            if sibling_json.is_file():
+                try:
+                    raw_payload = json.loads(sibling_json.read_text(encoding="utf-8"))
+                    if isinstance(raw_payload, dict) and isinstance(
+                        raw_payload.get("shapes"), list
+                    ):
+                        shapes = [
+                            item
+                            for item in raw_payload["shapes"]
+                            if isinstance(item, dict)
+                        ]
+                except (OSError, json.JSONDecodeError):
+                    shapes = []
+
+            copied_labelme: str = ""
+            if out_dir is not None:
+                out_dir.mkdir(parents=True, exist_ok=True)
+                if sibling_json.is_file():
+                    dst_json = (out_dir / sibling_json.name).resolve()
+                    if dst_json != sibling_json.resolve():
+                        shutil.copy2(sibling_json, dst_json)
+                    copied_labelme = str(dst_json)
+                atomic_write_json(
+                    out_dir / f"{image_path.stem}_predictions.json",
+                    {
+                        "image": str(image_path),
+                        "labelme_json": copied_labelme,
+                        "num_shapes": len(shapes),
+                        "shapes": shapes,
+                    },
+                    indent=2,
+                )
+
+            if csv_path is not None:
+                csv_path.parent.mkdir(parents=True, exist_ok=True)
+                buf = io.StringIO()
+                writer = csv.DictWriter(
+                    buf,
+                    fieldnames=[
+                        "image",
+                        "label",
+                        "shape_type",
+                        "group_id",
+                        "score",
+                        "num_points",
+                    ],
+                )
+                writer.writeheader()
+                for shape in shapes:
+                    pts = shape.get("points")
+                    writer.writerow(
+                        {
+                            "image": image_path.name,
+                            "label": str(shape.get("label") or ""),
+                            "shape_type": str(shape.get("shape_type") or ""),
+                            "group_id": (
+                                ""
+                                if shape.get("group_id") is None
+                                else str(shape.get("group_id"))
+                            ),
+                            "score": (
+                                ""
+                                if shape.get("score") is None
+                                else str(shape.get("score"))
+                            ),
+                            "num_points": len(pts) if isinstance(pts, list) else 0,
+                        }
+                    )
+                atomic_write_text(csv_path, buf.getvalue())
 
         if getattr(args, "export_torchscript", False):
             try:
                 import torch
                 import cv2
 
-                image = cv2.imread(str(Path(args.image).expanduser().resolve()))
+                image = cv2.imread(str(image_path))
                 img_tensor = torch.as_tensor(
                     image[:, :, ::-1].copy().astype("float32").transpose(2, 0, 1)
                     / 255.0
                 )
                 script_model = torch.jit.trace(seg.model, ([img_tensor],))
-                out_path = str(Path(args.weights).with_suffix(".torchscript.pt"))
+                if out_dir is not None:
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    out_path = str(
+                        out_dir / Path(args.weights).with_suffix(".torchscript.pt").name
+                    )
+                else:
+                    out_path = str(Path(args.weights).with_suffix(".torchscript.pt"))
                 script_model.save(out_path)
                 print(f"TorchScript model saved to {out_path}")
             except Exception as exc:
