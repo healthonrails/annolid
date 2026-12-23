@@ -241,6 +241,7 @@ class BpodStateMachine:
         Returns:
              list: A list of dictionaries, each containing information about a module.
         """
+        self._require_hardware_config()
         self.send_command("M")
 
         module_info = []  # List to store info for each module.
@@ -264,7 +265,8 @@ class BpodStateMachine:
 
                 while more_info_follows == 1:
                     # Info type is a single ASCII character.
-                    info_type = self._read_exact(1, "module info type").decode()
+                    info_type_raw = self._read_exact(1, "module info type")
+                    info_type = info_type_raw.decode("ascii", errors="replace")
                     if info_type == "#":
                         # Requested number of events.
                         module_data["nEvents"] = self._read_exact(
@@ -287,6 +289,10 @@ class BpodStateMachine:
                                 else ""
                             )
                             module_data["eventNames"].append(event_name)
+                    else:
+                        raise RuntimeError(
+                            f"Unknown Bpod module info_type byte: {info_type_raw!r}"
+                        )
                     more_info_follows = self._read_exact(1, "module more info flag")[0]
                 module_info.append(module_data)  # append to list
             else:
@@ -452,6 +458,10 @@ class BpodStateMachine:
         if not 0 <= module_index < self.n_modules:
             raise ValueError("Invalid module index.")
         n_bytes = len(message)
+        if n_bytes > 255:
+            raise ValueError(
+                f"Module message length ({n_bytes}) exceeds maximum of 255 bytes."
+            )
         data = (
             b"T" + bytes([module_index, n_bytes]) + message
         )  # 'T' is the command code
@@ -577,6 +587,12 @@ class BpodStateMachine:
 
     def _read_trial_events(self, trial_start_timestamp=None):
         """Read Bpod trial opcodes until exit event (255) and return trial payload."""
+        if self.timestamp_transmission_scheme not in (0, 1):
+            raise RuntimeError(
+                "Timestamp transmission scheme not configured (expected 0 or 1, "
+                f"got {self.timestamp_transmission_scheme!r}). "
+                "Call get_timestamp_transmission_scheme() first."
+            )
         trial_events = []
         while True:  # Main trial running loop
             event_codes = []
@@ -671,11 +687,13 @@ class BpodController:
 
     def connect(self):
         """Open the serial connection."""
+        existing = self.serial_connection
+        if existing is not None and getattr(existing, "is_open", False):
+            self.disconnect()
         try:
-            # Keep the constructor call minimal so it is easy to mock in unit tests.
-            conn = serial.Serial(self.port)
-            conn.baudrate = self.baudrate
-            conn.timeout = self.timeout
+            conn = serial.Serial(
+                self.port, baudrate=self.baudrate, timeout=self.timeout
+            )
             self.serial_connection = conn
             return conn
         except Exception:

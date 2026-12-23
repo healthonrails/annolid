@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Callable, Dict, Iterator, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
 
-import json
 import base64
 import io
+import json
+import os
+import tempfile
 
 import cv2
 import imageio
@@ -434,6 +436,85 @@ def _load_model(
     return model
 
 
+def _write_depth_exr_frame(
+    depth: np.ndarray,
+    output_exr: Path,
+    *,
+    openexr_mod: Any,
+    imath_mod: Any,
+    exr_header: Any = None,
+) -> Any:
+    """Write one float32 Z-channel EXR frame and return the reusable header."""
+    if exr_header is None:
+        exr_header = openexr_mod.Header(depth.shape[1], depth.shape[0])
+        exr_header["channels"] = {
+            "Z": imath_mod.Channel(imath_mod.PixelType(imath_mod.PixelType.FLOAT))
+        }
+    exr_file = openexr_mod.OutputFile(str(output_exr), exr_header)
+    try:
+        exr_file.writePixels({"Z": depth.astype(np.float32).tobytes()})
+    finally:
+        exr_file.close()
+    return exr_header
+
+
+def _write_depth_point_cloud_frame(
+    *,
+    frame_rgb: np.ndarray,
+    depth: np.ndarray,
+    x_grid: np.ndarray,
+    y_grid: np.ndarray,
+    ply_dir: Path,
+    frame_seq_idx: int,
+    frame_pos: int,
+    save_point_clouds: bool,
+    save_point_cloud_ply: bool,
+    include_region_labels: bool,
+    tracking_results_dir_path: Optional[Path],
+    region_cache: Dict[int, Any],
+) -> Tuple[Optional[str], Optional[str]]:
+    """Back-project one depth map and emit optional CSV and/or PLY point clouds."""
+    z = np.asarray(depth, dtype=np.float32)
+    points = np.stack(
+        (np.multiply(x_grid, z), np.multiply(y_grid, z), z),
+        axis=-1,
+    ).reshape(-1, 3)
+    colors = np.asarray(frame_rgb).reshape(-1, 3)
+    csv_out: Optional[str] = None
+    ply_out: Optional[str] = None
+    if save_point_clouds:
+        csv_path = ply_dir / f"point_{frame_seq_idx:04d}.csv"
+        region_labels = None
+        if include_region_labels and tracking_results_dir_path is not None:
+            region_labels = _frame_region_labels(
+                tracking_results_dir_path,
+                int(frame_pos),
+                int(depth.shape[-2]),
+                int(depth.shape[-1]),
+                region_cache,
+            )
+        _write_point_cloud_csv(
+            csv_path,
+            points,
+            z.reshape(-1, 1),
+            colors=colors,
+            region_labels=region_labels,
+        )
+        csv_out = str(csv_path)
+    if save_point_cloud_ply:
+        ply_path = ply_dir / f"point_{frame_seq_idx:04d}.ply"
+        write_ply_point_cloud(
+            ply_path,
+            points,
+            colors=colors,
+            intensity=z.reshape(-1),
+            binary=True,
+            comment=f"Annolid depth point cloud frame {frame_seq_idx}",
+        )
+        ply_out = str(ply_path)
+    return csv_out, ply_out
+
+
 def run_video_depth_anything(
     input_video: str,
     output_dir: str,
@@ -486,6 +567,30 @@ def run_video_depth_anything(
     model_key = f"{'metric_' if metric else ''}video_depth_anything_{encoder}"
     ensure_checkpoints([model_key], dest=checkpoint_base)
 
+    if save_point_clouds or save_point_cloud_ply:
+        fx = float(focal_length_x)
+        fy = float(focal_length_y)
+        if not np.isfinite(fx) or fx <= 0.0 or not np.isfinite(fy) or fy <= 0.0:
+            raise ValueError(
+                f"focal_length_x ({focal_length_x}) and focal_length_y ({focal_length_y}) "
+                "must be finite positive numbers."
+            )
+    else:
+        fx = float(focal_length_x)
+        fy = float(focal_length_y)
+
+    openexr_mod = None
+    imath_mod = None
+    if save_exr:
+        try:
+            import OpenEXR  # noqa: F401
+            import Imath  # noqa: F401
+
+            openexr_mod = OpenEXR
+            imath_mod = Imath
+        except ImportError as exc:
+            raise RuntimeError("Saving EXR requires OpenEXR and Imath.") from exc
+
     device = _select_device()
     if device.type != "cuda" and not fp32:
         logger.info(
@@ -496,77 +601,242 @@ def run_video_depth_anything(
     model = _load_model(encoder, metric, checkpoint_base, device, streaming=streaming)
     infer_device = device.type
 
+    ndjson_path = output_dir_path / "depth.ndjson"
+    result: Dict[str, Optional[List[str]]] = {
+        "output_dir": [str(output_dir_path)],
+    }
+
     if streaming:
         frame_iter, actual_fps, frame_positions = _iterate_frames(
             input_path, max_len=max_len, target_fps=target_fps, max_res=max_res
         )
         total_positions = len(frame_positions)
-        frames_collected: List[np.ndarray] = []
-        depths_collected: List[np.ndarray] = []
-        for idx, frame in enumerate(frame_iter, start=1):
-            depth = model.infer_video_depth_one(
-                frame, input_size=input_size, device=infer_device, fp32=fp32
-            )
-            frames_collected.append(frame)
-            depths_collected.append(depth)
-            if preview_callback:
-                overlay_rgb, display_min, display_max = _create_depth_preview_overlay(
-                    depth, grayscale=grayscale
-                )
-                preview_callback(
-                    {
-                        "frame_index": frame_positions[idx - 1]
+        safe_fps = (
+            float(actual_fps)
+            if actual_fps and np.isfinite(float(actual_fps)) and float(actual_fps) > 0.0
+            else 30.0
+        )
+
+        depths_for_npz: List[np.ndarray] = []
+        depth_frame_paths: List[str] = []
+        point_csv_paths: List[str] = []
+        point_ply_paths: List[str] = []
+        depth_frames_dir = output_dir_path / "depth_frames"
+        if save_depth_frames:
+            depth_frames_dir.mkdir(parents=True, exist_ok=True)
+        depth_exr_dir = output_dir_path / f"{base_name}_depths_exr"
+        if save_exr:
+            depth_exr_dir.mkdir(parents=True, exist_ok=True)
+        ply_dir = output_dir_path / "point_clouds"
+
+        video_writer = None
+        exr_header = None
+        grid_shape: Optional[Tuple[int, int]] = None
+        x_grid: Optional[np.ndarray] = None
+        y_grid: Optional[np.ndarray] = None
+        processed_frames = 0
+        tmp_ndjson_path: Optional[Path] = None
+
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=str(output_dir_path),
+                prefix=".depth.",
+                suffix=".ndjson.tmp",
+                delete=False,
+            ) as ndjson_fh:
+                tmp_ndjson_path = Path(ndjson_fh.name)
+                for idx, frame in enumerate(frame_iter, start=1):
+                    depth = model.infer_video_depth_one(
+                        frame, input_size=input_size, device=infer_device, fp32=fp32
+                    )
+                    frame_pos = (
+                        frame_positions[idx - 1]
                         if idx - 1 < len(frame_positions)
-                        else idx - 1,
-                        "overlay": overlay_rgb,
-                        "depth_stats": {
-                            "min": float(np.nanmin(depth)),
-                            "max": float(np.nanmax(depth)),
-                            "mean": float(np.nanmean(depth)),
-                            "display_min": display_min,
-                            "display_max": display_max,
-                        },
-                    }
-                )
-            if progress_callback and total_positions:
-                progress_callback(min(int(idx / total_positions * 100), 100))
-            record = _build_depth_record(
-                input_path.name,
-                frame_positions[idx - 1] if idx - 1 < len(frame_positions) else idx - 1,
-                depth,
-                frame.shape[0],
-                frame.shape[1],
-            )
-            _append_depth_ndjson(output_dir_path, record)
-        if not frames_collected:
-            raise RuntimeError("No frames were processed for streaming inference.")
+                        else idx - 1
+                    )
+                    processed_frames += 1
+
+                    if save_npz:
+                        depths_for_npz.append(depth)
+
+                    vis_rgb: Optional[np.ndarray] = None
+                    display_min = 0.0
+                    display_max = 1.0
+                    if preview_callback or save_depth_video or save_depth_frames:
+                        vis_rgb, display_min, display_max = (
+                            _create_depth_preview_overlay(depth, grayscale=grayscale)
+                        )
+
+                    if preview_callback and vis_rgb is not None:
+                        preview_callback(
+                            {
+                                "frame_index": frame_pos,
+                                "overlay": vis_rgb,
+                                "depth_stats": {
+                                    "min": float(np.nanmin(depth)),
+                                    "max": float(np.nanmax(depth)),
+                                    "mean": float(np.nanmean(depth)),
+                                    "display_min": display_min,
+                                    "display_max": display_max,
+                                },
+                            }
+                        )
+
+                    if save_depth_video and vis_rgb is not None:
+                        if video_writer is None:
+                            video_writer = imageio.get_writer(
+                                str(depth_vis_path),
+                                fps=safe_fps,
+                                macro_block_size=1,
+                                codec="libx264",
+                                ffmpeg_params=["-crf", "18"],
+                            )
+                        video_writer.append_data(vis_rgb)
+
+                    if save_depth_frames and vis_rgb is not None:
+                        frame_out = depth_frames_dir / f"depth_{idx - 1:05d}.png"
+                        to_write = vis_rgb[..., 0] if grayscale else vis_rgb
+                        imageio.imwrite(str(frame_out), to_write)
+                        depth_frame_paths.append(str(frame_out))
+
+                    if save_exr and openexr_mod is not None and imath_mod is not None:
+                        exr_header = _write_depth_exr_frame(
+                            depth,
+                            depth_exr_dir / f"frame_{idx - 1:05d}.exr",
+                            openexr_mod=openexr_mod,
+                            imath_mod=imath_mod,
+                            exr_header=exr_header,
+                        )
+
+                    if save_point_clouds or save_point_cloud_ply:
+                        height, width = int(depth.shape[-2]), int(depth.shape[-1])
+                        if grid_shape != (height, width):
+                            xg, yg = np.meshgrid(
+                                np.arange(width, dtype=np.float32),
+                                np.arange(height, dtype=np.float32),
+                            )
+                            x_grid = (xg - width / 2.0) / fx
+                            y_grid = (yg - height / 2.0) / fy
+                            grid_shape = (height, width)
+                        assert x_grid is not None and y_grid is not None
+                        csv_out, ply_out = _write_depth_point_cloud_frame(
+                            frame_rgb=frame,
+                            depth=depth,
+                            x_grid=x_grid,
+                            y_grid=y_grid,
+                            ply_dir=ply_dir,
+                            frame_seq_idx=idx - 1,
+                            frame_pos=int(frame_pos),
+                            save_point_clouds=save_point_clouds,
+                            save_point_cloud_ply=save_point_cloud_ply,
+                            include_region_labels=include_region_labels,
+                            tracking_results_dir_path=tracking_results_dir_path,
+                            region_cache=region_cache,
+                        )
+                        if csv_out is not None:
+                            point_csv_paths.append(csv_out)
+                        if ply_out is not None:
+                            point_ply_paths.append(ply_out)
+
+                    if progress_callback and total_positions:
+                        progress_callback(min(int(idx / total_positions * 100), 100))
+
+                    record = _build_depth_record(
+                        input_path.name,
+                        frame_pos,
+                        depth,
+                        frame.shape[0],
+                        frame.shape[1],
+                    )
+                    ndjson_fh.write(json.dumps(record))
+                    ndjson_fh.write("\n")
+
+                if processed_frames == 0:
+                    raise RuntimeError(
+                        "No frames were processed for streaming inference."
+                    )
+                ndjson_fh.flush()
+                try:
+                    os.fsync(ndjson_fh.fileno())
+                except OSError:
+                    pass
+
+            os.replace(tmp_ndjson_path, ndjson_path)
+            tmp_ndjson_path = None
+        finally:
+            if video_writer is not None:
+                video_writer.close()
+            if tmp_ndjson_path is not None:
+                tmp_ndjson_path.unlink(missing_ok=True)
+
         if progress_callback:
             progress_callback(100)
-        frames = np.stack(frames_collected)
-        depths = np.stack(depths_collected)
-        fps = actual_fps
-        frame_indices = frame_positions[: len(depths_collected)]
-    else:
-        frames, actual_fps, frame_indices = _load_frames(
-            input_path, max_len=max_len, target_fps=target_fps, max_res=max_res
-        )
-        depths, fps = model.infer_video_depth(
-            frames=frames,
-            target_fps=actual_fps,
-            input_size=input_size,
-            device=infer_device,
-            fp32=fp32,
-            progress_callback=progress_callback,
-        )
-        for frame_idx, depth_map, frame_img in zip(frame_indices, depths, frames):
-            record = _build_depth_record(
-                input_path.name,
-                frame_idx,
-                depth_map,
-                frame_img.shape[0],
-                frame_img.shape[1],
-            )
-            _append_depth_ndjson(output_dir_path, record)
+
+        if save_depth_video and depth_vis_path.exists():
+            result["depth_visualization"] = [str(depth_vis_path)]
+        if depth_frame_paths:
+            result["depth_frames"] = depth_frame_paths
+        if ndjson_path.exists():
+            result["depth_ndjson"] = [str(ndjson_path)]
+        if save_npz:
+            depth_npz_path = output_dir_path / f"{base_name}_depths.npz"
+            np.savez_compressed(depth_npz_path, depths=np.stack(depths_for_npz))
+            result["npz"] = [str(depth_npz_path)]
+        if save_exr:
+            result["exr"] = [str(depth_exr_dir)]
+        if point_csv_paths:
+            result["point_cloud_csv"] = point_csv_paths
+        if point_ply_paths:
+            result["point_cloud_ply"] = point_ply_paths
+
+        if fp32 and device.type == "cuda":
+            torch.cuda.empty_cache()
+        return result
+
+    frames, actual_fps, frame_indices = _load_frames(
+        input_path, max_len=max_len, target_fps=target_fps, max_res=max_res
+    )
+    depths, fps = model.infer_video_depth(
+        frames=frames,
+        target_fps=actual_fps,
+        input_size=input_size,
+        device=infer_device,
+        fp32=fp32,
+        progress_callback=progress_callback,
+    )
+    tmp_ndjson_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(output_dir_path),
+            prefix=".depth.",
+            suffix=".ndjson.tmp",
+            delete=False,
+        ) as ndjson_fh:
+            tmp_ndjson_path = Path(ndjson_fh.name)
+            for frame_idx, depth_map, frame_img in zip(frame_indices, depths, frames):
+                record = _build_depth_record(
+                    input_path.name,
+                    frame_idx,
+                    depth_map,
+                    frame_img.shape[0],
+                    frame_img.shape[1],
+                )
+                ndjson_fh.write(json.dumps(record))
+                ndjson_fh.write("\n")
+            ndjson_fh.flush()
+            try:
+                os.fsync(ndjson_fh.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_ndjson_path, ndjson_path)
+        tmp_ndjson_path = None
+    finally:
+        if tmp_ndjson_path is not None:
+            tmp_ndjson_path.unlink(missing_ok=True)
 
     depth_vis_output: Optional[str] = None
     if save_depth_video:
@@ -579,18 +849,14 @@ def run_video_depth_anything(
         )
         depth_vis_output = str(depth_vis_path)
 
-    depth_frame_paths: List[str] = []
+    depth_frame_paths = []
     if save_depth_frames:
         depth_frame_paths = _save_depth_frames(depths, output_dir_path, grayscale)
 
-    result: Dict[str, Optional[List[str]]] = {
-        "output_dir": [str(output_dir_path)],
-    }
     if depth_vis_output:
         result["depth_visualization"] = [depth_vis_output]
     if depth_frame_paths:
         result["depth_frames"] = depth_frame_paths
-    ndjson_path = output_dir_path / "depth.ndjson"
     if ndjson_path.exists():
         result["depth_ndjson"] = [str(ndjson_path)]
 
@@ -599,25 +865,18 @@ def run_video_depth_anything(
         np.savez_compressed(depth_npz_path, depths=depths)
         result["npz"] = [str(depth_npz_path)]
 
-    if save_exr:
-        try:
-            import OpenEXR  # noqa: F401
-            import Imath  # noqa: F401
-        except ImportError as exc:
-            raise RuntimeError("Saving EXR requires OpenEXR and Imath.") from exc
+    if save_exr and openexr_mod is not None and imath_mod is not None:
         depth_exr_dir = output_dir_path / f"{base_name}_depths_exr"
         depth_exr_dir.mkdir(exist_ok=True)
         header = None
         for idx, depth in enumerate(depths):
-            if header is None:
-                header = OpenEXR.Header(depth.shape[1], depth.shape[0])
-                header["channels"] = {
-                    "Z": Imath.Channel(Imath.PixelType(Imath.PixelType.FLOAT))
-                }
-            output_exr = depth_exr_dir / f"frame_{idx:05d}.exr"
-            exr_file = OpenEXR.OutputFile(str(output_exr), header)
-            exr_file.writePixels({"Z": depth.astype(np.float32).tobytes()})
-            exr_file.close()
+            header = _write_depth_exr_frame(
+                depth,
+                depth_exr_dir / f"frame_{idx:05d}.exr",
+                openexr_mod=openexr_mod,
+                imath_mod=imath_mod,
+                exr_header=header,
+            )
         result["exr"] = [str(depth_exr_dir)]
 
     if (
@@ -625,13 +884,6 @@ def run_video_depth_anything(
         and depths is not None
         and len(depths)
     ):
-        fx = float(focal_length_x)
-        fy = float(focal_length_y)
-        if not np.isfinite(fx) or fx <= 0.0 or not np.isfinite(fy) or fy <= 0.0:
-            raise ValueError(
-                f"focal_length_x ({focal_length_x}) and focal_length_y ({focal_length_y}) "
-                "must be finite positive numbers."
-            )
         width, height = depths[0].shape[-1], depths[0].shape[-2]
         x, y = np.meshgrid(
             np.arange(width, dtype=np.float32),
@@ -639,53 +891,29 @@ def run_video_depth_anything(
         )
         x = (x - width / 2.0) / fx
         y = (y - height / 2.0) / fy
-        point_csv_paths: List[str] = []
-        point_ply_paths: List[str] = []
+        point_csv_paths = []
+        point_ply_paths = []
         ply_dir = output_dir_path / "point_clouds"
         for idx, (color_image, depth_map) in enumerate(zip(frames, depths)):
-            z = np.asarray(depth_map, dtype=np.float32)
-            points = np.stack(
-                (
-                    np.multiply(x, z),
-                    np.multiply(y, z),
-                    z,
-                ),
-                axis=-1,
-            ).reshape(-1, 3)
-            colors = np.asarray(color_image).reshape(-1, 3)
-            if save_point_clouds:
-                csv_path = ply_dir / f"point_{idx:04d}.csv"
-                frame_index = (
-                    int(frame_indices[idx]) if idx < len(frame_indices) else idx
-                )
-                region_labels = None
-                if include_region_labels and tracking_results_dir_path is not None:
-                    region_labels = _frame_region_labels(
-                        tracking_results_dir_path,
-                        frame_index,
-                        depth_map.shape[0],
-                        depth_map.shape[1],
-                        region_cache,
-                    )
-                _write_point_cloud_csv(
-                    csv_path,
-                    points,
-                    z.reshape(-1, 1),
-                    colors=colors,
-                    region_labels=region_labels,
-                )
-                point_csv_paths.append(str(csv_path))
-            if save_point_cloud_ply:
-                ply_path = ply_dir / f"point_{idx:04d}.ply"
-                write_ply_point_cloud(
-                    ply_path,
-                    points,
-                    colors=colors,
-                    intensity=z.reshape(-1),
-                    binary=True,
-                    comment=f"Annolid depth point cloud frame {idx}",
-                )
-                point_ply_paths.append(str(ply_path))
+            frame_index = int(frame_indices[idx]) if idx < len(frame_indices) else idx
+            csv_out, ply_out = _write_depth_point_cloud_frame(
+                frame_rgb=color_image,
+                depth=depth_map,
+                x_grid=x,
+                y_grid=y,
+                ply_dir=ply_dir,
+                frame_seq_idx=idx,
+                frame_pos=frame_index,
+                save_point_clouds=save_point_clouds,
+                save_point_cloud_ply=save_point_cloud_ply,
+                include_region_labels=include_region_labels,
+                tracking_results_dir_path=tracking_results_dir_path,
+                region_cache=region_cache,
+            )
+            if csv_out is not None:
+                point_csv_paths.append(csv_out)
+            if ply_out is not None:
+                point_ply_paths.append(ply_out)
         if point_csv_paths:
             result["point_cloud_csv"] = point_csv_paths
         if point_ply_paths:

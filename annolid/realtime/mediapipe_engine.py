@@ -245,7 +245,17 @@ class MediaPipeEngine:
             return "mediapipe_face"
         return "mediapipe_pose"
 
-    def __init__(self, model_identifier: str = "mediapipe_pose"):
+    @staticmethod
+    def _normalize_confidence(confidence_threshold: Optional[float]) -> float:
+        if confidence_threshold is None:
+            return 0.5
+        return max(0.0, min(1.0, float(confidence_threshold)))
+
+    def __init__(
+        self,
+        model_identifier: str = "mediapipe_pose",
+        confidence_threshold: float = 0.5,
+    ):
         # Lazy import MediaPipe
         try:
             import mediapipe as mp
@@ -262,8 +272,14 @@ class MediaPipeEngine:
             ) from exc
 
         self.model_identifier = self._normalize_model_identifier(model_identifier)
+        self.confidence_threshold = self._normalize_confidence(confidence_threshold)
         self.model_path = self._ensure_model_exists()
+        self.detector = None
+        self._init_detector(self.confidence_threshold)
 
+    def _init_detector(self, confidence_threshold: float) -> None:
+        conf = self._normalize_confidence(confidence_threshold)
+        self.confidence_threshold = conf
         base_options = self._build_base_options()
 
         if "hands" in self.model_identifier:
@@ -271,8 +287,8 @@ class MediaPipeEngine:
                 base_options=base_options,
                 running_mode=self.vision.RunningMode.IMAGE,
                 num_hands=2,
-                min_hand_detection_confidence=0.5,
-                min_hand_presence_confidence=0.5,
+                min_hand_detection_confidence=conf,
+                min_hand_presence_confidence=conf,
             )
             self.detector = self.vision.HandLandmarker.create_from_options(options)
             self.names = {0: "hand"}
@@ -283,7 +299,7 @@ class MediaPipeEngine:
                 base_options=base_options,
                 running_mode=self.vision.RunningMode.IMAGE,
                 num_faces=1,
-                min_face_detection_confidence=0.5,
+                min_face_detection_confidence=conf,
             )
             self.detector = self.vision.FaceLandmarker.create_from_options(options)
             self.names = {0: "face"}
@@ -294,7 +310,7 @@ class MediaPipeEngine:
                 base_options=base_options,
                 running_mode=self.vision.RunningMode.IMAGE,
                 output_segmentation_masks=True,
-                min_pose_detection_confidence=0.5,
+                min_pose_detection_confidence=conf,
             )
             self.detector = self.vision.PoseLandmarker.create_from_options(options)
             self.names = {0: "person"}
@@ -414,7 +430,26 @@ class MediaPipeEngine:
 
         return local_path
 
+    def _maybe_update_confidence(self, conf: Optional[float]) -> None:
+        if conf is None:
+            return
+        new_conf = self._normalize_confidence(conf)
+        current_conf = getattr(self, "confidence_threshold", 0.5)
+        if abs(new_conf - float(current_conf)) <= 1e-6:
+            return
+        self.confidence_threshold = new_conf
+        if (
+            hasattr(self, "vision")
+            and hasattr(self, "python")
+            and hasattr(self, "model_path")
+        ):
+            self.close()
+            self._init_detector(new_conf)
+
     def __call__(self, frame: np.ndarray, **kwargs) -> List[MediaPipeResult]:
+        req_conf = kwargs.get("conf", kwargs.get("confidence_threshold"))
+        if req_conf is not None:
+            self._maybe_update_confidence(float(req_conf))
         return self.process(frame)
 
     def process(self, frame: np.ndarray) -> List[MediaPipeResult]:
@@ -626,7 +661,7 @@ class MediaPipeEngine:
                     ]
                 )
             if results.segmentation_masks:
-                mask = results.segmentation_masks[0].numpy_view()
+                mask = results.segmentation_masks[0].numpy_view().copy()
 
         res = MediaPipeResult(
             model_type=self.type,

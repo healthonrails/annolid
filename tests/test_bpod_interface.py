@@ -27,8 +27,10 @@ class TestBpodController(unittest.TestCase):
             with self.assertRaises(OSError):
                 self.bpod_controller.connect()
 
-            # Ensure the error was logged
-            mock_serial_class.assert_called_with("/dev/ttyUSB0")
+            # Ensure the error was logged and baudrate/timeout were passed upfront
+            mock_serial_class.assert_called_with(
+                "/dev/ttyUSB0", baudrate=115200, timeout=1
+            )
 
     def test_send_event_when_not_connected(self):
         """Test sending an event when the connection is not open."""

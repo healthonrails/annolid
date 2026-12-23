@@ -193,7 +193,11 @@ class PerceptionProcess:
                     )
 
                 logger.info("Loading MediaPipe engine: %s", model_ref)
-                model = await asyncio.to_thread(MediaPipeEngine, model_ref)
+                model = await asyncio.to_thread(
+                    MediaPipeEngine,
+                    model_ref,
+                    confidence_threshold=self.config.confidence_threshold,
+                )
                 self.class_names = list(model.names.values())
                 self.keypoint_labels = model.landmark_names
                 self.config.enable_pose = True
@@ -270,7 +274,8 @@ class PerceptionProcess:
             self.model = model
 
             while self.running and not self._shutdown_event.is_set():
-                loop_start = time.time()
+                loop_mono = time.monotonic()
+                loop_wall = time.time()
 
                 try:
                     await self._publish_source_status_events()
@@ -302,14 +307,13 @@ class PerceptionProcess:
                         (
                             detection_count,
                             matched_classes,
-                        ) = await self._process_detections(
-                            results, loop_start, metadata
-                        )
+                        ) = await self._process_detections(results, loop_wall, metadata)
                         await asyncio.to_thread(
                             self.segment_recorder.update,
                             frame,
-                            loop_start,
+                            loop_mono,
                             matched_classes,
+                            wall_timestamp=loop_wall,
                         )
                         completed_segments = (
                             self.segment_recorder.pop_completed_segments()
@@ -388,13 +392,13 @@ class PerceptionProcess:
                     logger.error(f"Processing error: {e}", exc_info=True)
                     self.metrics.record_error()
 
-                elapsed = time.time() - loop_start
+                elapsed = time.monotonic() - loop_mono
                 await self._sleep_or_stop(max(0.0, frame_interval - elapsed))
 
     async def _run_viewer_only_loop(self, frame_interval: float) -> None:
         """Publish raw frames without loading or running a perception model."""
         while self.running and not self._shutdown_event.is_set():
-            loop_start = time.time()
+            loop_mono = time.monotonic()
             try:
                 await self._publish_source_status_events()
                 frame_data = await self.video_source.get_frame()
@@ -448,7 +452,7 @@ class PerceptionProcess:
                 logger.error(f"Viewer-only processing error: {e}", exc_info=True)
                 self.metrics.record_error()
 
-            elapsed = time.time() - loop_start
+            elapsed = time.monotonic() - loop_mono
             await self._sleep_or_stop(max(0.0, frame_interval - elapsed))
 
     async def _publish_source_status_events(self) -> None:

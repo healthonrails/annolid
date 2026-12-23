@@ -724,9 +724,14 @@ def read_ply(path: PathLike) -> tuple[PointCloudData, Optional[np.ndarray]]:
         if keyword == "format" and len(parts) >= 2:
             ply_format = parts[1].lower()
         elif keyword == "element" and len(parts) >= 3:
+            elem_count = int(parts[2])
+            if elem_count < 0:
+                raise ValueError(
+                    f"Invalid negative PLY element count ({elem_count}) for '{parts[1]}'."
+                )
             current_element = {
                 "name": parts[1].lower(),
-                "count": int(parts[2]),
+                "count": elem_count,
                 "properties": [],
             }
             elements.append(current_element)
@@ -816,6 +821,10 @@ def read_ply(path: PathLike) -> tuple[PointCloudData, Optional[np.ndarray]]:
                     if not tokens:
                         continue
                     n_vert = int(tokens[0])
+                    if n_vert < 0:
+                        raise ValueError(
+                            f"Invalid negative PLY face vertex count ({n_vert}) in '{name}'."
+                        )
                     if n_vert >= 3 and len(tokens) >= 1 + n_vert:
                         idxs = [int(tokens[1 + k]) for k in range(n_vert)]
                         for k in range(1, n_vert - 1):
@@ -895,12 +904,49 @@ def read_ply(path: PathLike) -> tuple[PointCloudData, Optional[np.ndarray]]:
                         intensity = np.ascontiguousarray(rec[i_key].astype(np.float32))
                 pos += needed
             else:
+                validated_props: list[dict[str, Any]] = []
+                for p in props:
+                    if p["is_list"]:
+                        c_spec = _PLY_TYPE_SPECS.get(p["count_type"])
+                        if c_spec is None:
+                            raise ValueError(
+                                f"Unsupported PLY list count type: {p['count_type']}"
+                            )
+                        i_spec = _PLY_TYPE_SPECS.get(p["item_type"])
+                        if i_spec is None:
+                            raise ValueError(
+                                f"Unsupported PLY list item type: {p['item_type']}"
+                            )
+                        validated_props.append(
+                            {
+                                "is_list": True,
+                                "name": p["name"],
+                                "c_code": c_spec[0],
+                                "c_size": c_spec[1],
+                                "i_code": i_spec[0],
+                                "i_size": i_spec[1],
+                            }
+                        )
+                    else:
+                        s_spec = _PLY_TYPE_SPECS.get(p["type"])
+                        if s_spec is None:
+                            raise ValueError(
+                                f"Unsupported PLY property type: {p['type']}"
+                            )
+                        validated_props.append(
+                            {
+                                "is_list": False,
+                                "s_size": s_spec[1],
+                            }
+                        )
                 tri_list = []
                 for _ in range(count):
-                    for p in props:
+                    for p in validated_props:
                         if p["is_list"]:
-                            c_code, c_size = _PLY_TYPE_SPECS[p["count_type"]]
-                            i_code, i_size = _PLY_TYPE_SPECS[p["item_type"]]
+                            c_code = p["c_code"]
+                            c_size = p["c_size"]
+                            i_code = p["i_code"]
+                            i_size = p["i_size"]
                             if pos + c_size > total_len:
                                 raise ValueError(
                                     f"Truncated binary PLY list length in '{name}'."
@@ -909,6 +955,10 @@ def read_ply(path: PathLike) -> tuple[PointCloudData, Optional[np.ndarray]]:
                                 f"{endian}{c_code}", raw, pos
                             )[0]
                             pos += c_size
+                            if list_len < 0:
+                                raise ValueError(
+                                    f"Invalid negative PLY list length ({list_len}) in '{name}'."
+                                )
                             byte_len = int(list_len) * i_size
                             if pos + byte_len > total_len:
                                 raise ValueError(
@@ -927,7 +977,7 @@ def read_ply(path: PathLike) -> tuple[PointCloudData, Optional[np.ndarray]]:
                                     )
                             pos += byte_len
                         else:
-                            _, s_size = _PLY_TYPE_SPECS[p["type"]]
+                            s_size = p["s_size"]
                             if pos + s_size > total_len:
                                 raise ValueError(
                                     f"Truncated binary PLY scalar in '{name}'."

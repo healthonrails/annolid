@@ -231,14 +231,20 @@ class DetectionSegmentRecorder:
         return frame
 
     def _open_writer(
-        self, frame: np.ndarray, event_ts: float, labels: Optional[set[str]] = None
+        self,
+        frame: np.ndarray,
+        event_ts: float,
+        labels: Optional[set[str]] = None,
+        *,
+        wall_ts: Optional[float] = None,
     ) -> bool:
         writer = None
         try:
             self.output_dir.mkdir(parents=True, exist_ok=True)
             h, w = int(frame.shape[0]), int(frame.shape[1])
             self._segment_labels = set(labels or set())
-            base_path = self._build_segment_path(event_ts)
+            path_ts = float(wall_ts) if wall_ts is not None else time.time()
+            base_path = self._build_segment_path(path_ts)
             segment_path = self._segment_path_with_labels(
                 base_path, self._segment_labels
             )
@@ -262,8 +268,8 @@ class DetectionSegmentRecorder:
             buffered_frames = list(self._prebuffer)
             self._prebuffer.clear()
             for _ts, buffered in buffered_frames:
-                if not self._safe_write_frame(buffered, event_ts):
-                    self._close_writer(event_ts)
+                if not self._safe_write_frame(buffered, event_ts, wall_ts=wall_ts):
+                    self._close_writer(event_ts, wall_ts=wall_ts)
                     logger.error(
                         "Aborting detection segment writer due to prebuffer write failures."
                     )
@@ -282,7 +288,13 @@ class DetectionSegmentRecorder:
                     )
             return False
 
-    def _safe_write_frame(self, frame: np.ndarray, timestamp: float) -> bool:
+    def _safe_write_frame(
+        self,
+        frame: np.ndarray,
+        timestamp: float,
+        *,
+        wall_ts: Optional[float] = None,
+    ) -> bool:
         writer = self._writer
         if writer is None:
             return False
@@ -292,7 +304,7 @@ class DetectionSegmentRecorder:
             return True
         except Exception as exc:
             self._consecutive_write_errors += 1
-            now = time.time()
+            now = time.monotonic()
             if (
                 self._consecutive_write_errors == 1
                 or self._consecutive_write_errors >= self._max_consecutive_write_errors
@@ -310,10 +322,10 @@ class DetectionSegmentRecorder:
                 logger.error(
                     "Closing detection segment writer after repeated write failures."
                 )
-                self._close_writer(timestamp)
+                self._close_writer(timestamp, wall_ts=wall_ts)
             return False
 
-    def _close_writer(self, now_ts: float) -> None:
+    def _close_writer(self, now_ts: float, *, wall_ts: Optional[float] = None) -> None:
         writer = self._writer
         path = self._segment_path
         base_path = self._base_segment_path or path
@@ -372,59 +384,70 @@ class DetectionSegmentRecorder:
             return
 
         logger.info("Saved detection segment (%.2fs): %s", duration, path)
+        completed_ts = float(wall_ts) if wall_ts is not None else time.time()
         self._completed_segments.append(
             {
                 "path": str(path),
                 "duration_sec": float(duration),
                 "labels": sorted(labels),
-                "timestamp": float(now_ts),
+                "timestamp": completed_ts,
             }
         )
 
     def update(
-        self, frame: np.ndarray, timestamp: float, detected_classes: List[str]
+        self,
+        frame: np.ndarray,
+        timestamp: Optional[float],
+        detected_classes: List[str],
+        *,
+        wall_timestamp: Optional[float] = None,
     ) -> None:
         if not self.enabled:
             return
         if frame is None or frame.size == 0:
             return
 
+        mono_ts = time.monotonic() if timestamp is None else float(timestamp)
+        wall_ts = float(wall_timestamp) if wall_timestamp is not None else time.time()
+
         with self._lock:
-            self._last_frame_ts = float(timestamp)
+            self._last_frame_ts = mono_ts
             matched_labels = self._collect_matched_labels(detected_classes or [])
             event_detected = bool(matched_labels)
 
             if not self._recording:
                 if event_detected:
                     # Flush prior prebuffer frames first, then write the trigger frame once.
-                    self._open_writer(frame, timestamp, labels=matched_labels)
+                    self._open_writer(
+                        frame, mono_ts, labels=matched_labels, wall_ts=wall_ts
+                    )
                 else:
-                    self._append_prebuffer(frame, timestamp)
+                    self._append_prebuffer(frame, mono_ts)
                     return
 
             if self._recording and self._writer is not None:
-                if not self._safe_write_frame(frame, timestamp):
+                if not self._safe_write_frame(frame, mono_ts, wall_ts=wall_ts):
                     return
                 if event_detected:
-                    self._last_trigger_ts = float(timestamp)
+                    self._last_trigger_ts = mono_ts
                     self._segment_labels.update(matched_labels)
 
-                silence_sec = float(timestamp) - self._last_trigger_ts
-                duration_sec = float(timestamp) - self._segment_start_ts
+                silence_sec = mono_ts - self._last_trigger_ts
+                duration_sec = mono_ts - self._segment_start_ts
                 if (
                     silence_sec >= self.postbuffer_sec
                     or duration_sec >= self.max_duration_sec
                 ):
-                    self._close_writer(timestamp)
+                    self._close_writer(mono_ts, wall_ts=wall_ts)
 
     def close(self) -> None:
         with self._lock:
             end_ts = (
-                self._last_frame_ts
-                if self._recording and self._last_frame_ts >= self._segment_start_ts
-                else time.time()
+                max(self._segment_start_ts, self._last_frame_ts)
+                if self._recording
+                else time.monotonic()
             )
-            self._close_writer(end_ts)
+            self._close_writer(end_ts, wall_ts=time.time())
 
     def pop_completed_segments(self) -> List[Dict[str, Any]]:
         out: List[Dict[str, Any]] = []

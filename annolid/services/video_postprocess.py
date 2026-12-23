@@ -11,8 +11,8 @@ explainer, cinema, and lab videos:
   safe-area preview stills (``safe_area_preview.jpg``).
 - **Safe-Area Captions & Burn-In** (:func:`export_ass_subtitles`, :func:`burn_captions`):
   Export platform-safe ``.ass`` subtitles (``pill``, ``minimal``, or word-timed
-  ``karaoke``) and burn captions with zero ``libass`` requirement via offscreen
-  Qt ``QPainter`` fallback when FFmpeg lacks ``ass``/``subtitles`` filters.
+  ``karaoke``) and burn captions with zero ``libass`` requirement via thread-safe
+  Pillow rendering when FFmpeg lacks ``ass``/``subtitles`` filters.
 - **Dead-Air Detection & Trimming** (:func:`detect_silence_intervals`, :func:`trim_silence`):
   Detect long silence spans via FFmpeg ``silencedetect`` and tighten dead air
   with natural speech padding (supports ``dry_run=True``).
@@ -30,23 +30,27 @@ inside functions so lean ``annolid[gui]`` installs import cleanly.
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import threading
 from typing import Any, Sequence
 
 from annolid.domain.video_production import (
     MediaInterval,
     PlatformPreset,
+    QualityGateProfile,
     SUPPORTED_CAPTION_STYLES,
     SUPPORTED_FRAMING_MODES,
     SafeAreaRect,
     SrtCue,
     format_ass_timestamp,
     get_platform_preset,
+    get_quality_profile,
     parse_srt_text,
     render_srt_text,
     slice_srt_cues,
@@ -63,14 +67,96 @@ from annolid.services.video_quality import (
 from annolid.utils.atomic_io import atomic_write_json, atomic_write_text
 
 
-def _ensure_offscreen_qt() -> Any:
-    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-    from qtpy import QtWidgets
+_FONT_PATH_LOCK = threading.Lock()
+_FONT_PATH_CACHE: dict[bool, str | None] = {}
 
-    app = QtWidgets.QApplication.instance()
-    if app is None:
-        app = QtWidgets.QApplication(["annolid-video-studio"])
-    return app
+_CANDIDATE_BOLD_FONTS: tuple[str, ...] = (
+    "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+    "/Library/Fonts/Arial Bold.ttf",
+    "/System/Library/Fonts/HelveticaNeue.ttc",
+    "/System/Library/Fonts/Helvetica.ttc",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+    "C:/Windows/Fonts/arialbd.ttf",
+    "DejaVuSans-Bold.ttf",
+    "arialbd.ttf",
+)
+
+_CANDIDATE_REGULAR_FONTS: tuple[str, ...] = (
+    "/System/Library/Fonts/Supplemental/Arial.ttf",
+    "/Library/Fonts/Arial.ttf",
+    "/System/Library/Fonts/Helvetica.ttc",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+    "C:/Windows/Fonts/arial.ttf",
+    "DejaVuSans.ttf",
+    "arial.ttf",
+)
+
+
+def _resolve_pil_font_path(bold: bool = True) -> str | None:
+    """Resolve a system sans-serif TrueType font path once (thread-safe)."""
+    with _FONT_PATH_LOCK:
+        if bold in _FONT_PATH_CACHE:
+            return _FONT_PATH_CACHE[bold]
+    from PIL import ImageFont
+
+    candidates = _CANDIDATE_BOLD_FONTS if bold else _CANDIDATE_REGULAR_FONTS
+    found: str | None = None
+    for cand in candidates:
+        p = Path(cand)
+        if p.is_absolute() and not p.is_file():
+            continue
+        try:
+            ImageFont.truetype(cand, size=24)
+            found = cand
+            break
+        except OSError:
+            continue
+    with _FONT_PATH_LOCK:
+        _FONT_PATH_CACHE[bold] = found
+    return found
+
+
+def _load_pil_font(size_px: int, *, bold: bool = True) -> Any:
+    """Load a fresh thread-local Pillow font at ``size_px``."""
+    from PIL import ImageFont
+
+    px = max(10, int(size_px))
+    font_path = _resolve_pil_font_path(bold=bold)
+    if font_path:
+        try:
+            return ImageFont.truetype(font_path, size=px)
+        except OSError:
+            pass
+    try:
+        return ImageFont.load_default(size=px)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def _pil_text_width(draw: Any, text: str, font: Any) -> float:
+    if not text:
+        return 0.0
+    if hasattr(draw, "textlength"):
+        return float(draw.textlength(text, font=font))
+    bbox = draw.textbbox((0, 0), text, font=font)
+    return float(max(0, bbox[2] - bbox[0]))
+
+
+def _pil_font_height(draw: Any, font: Any) -> float:
+    if hasattr(font, "getmetrics"):
+        try:
+            ascent, descent = font.getmetrics()
+            total = float(ascent) + float(descent)
+            if total > 0:
+                return total
+        except (AttributeError, OSError, TypeError):
+            pass
+    bbox = draw.textbbox((0, 0), "Ag", font=font)
+    return float(max(12, bbox[3] - bbox[1]))
 
 
 def _escape_ass_text(text: str) -> str:
@@ -215,7 +301,7 @@ def export_ass_subtitles(
 
 
 # ---------------------------------------------------------------------------
-# Qt/QPainter Safe-Area Captions & QA Overlay Preview (Zero-libass)
+# Thread-Safe Pillow Safe-Area Captions & QA Overlay Preview (Zero-libass)
 # ---------------------------------------------------------------------------
 
 
@@ -226,16 +312,16 @@ def _find_active_cue(cues: Sequence[SrtCue], t_sec: float) -> SrtCue | None:
     return None
 
 
-def _wrap_words(
-    metrics: Any, words: Sequence[str], max_width: float
+def _wrap_words_pil(
+    draw: Any, font: Any, words: Sequence[str], max_width: float
 ) -> list[list[int]]:
-    """Group word indices into lines fitting ``max_width`` pixels."""
+    """Group word indices into up to 3 lines fitting ``max_width`` pixels."""
     lines: list[list[int]] = []
     current: list[int] = []
     current_text = ""
     for idx, word in enumerate(words):
         cand = f"{current_text} {word}".strip() if current_text else word
-        if current and metrics.horizontalAdvance(cand) > max_width:
+        if current and _pil_text_width(draw, cand, font) > max_width:
             lines.append(current)
             current = [idx]
             current_text = word
@@ -247,47 +333,85 @@ def _wrap_words(
     return lines[:3]
 
 
-def _draw_title_banner_qt(
-    painter: Any,
+def _elide_text_pil(draw: Any, font: Any, text: str, max_width: float) -> str:
+    """Truncate ``text`` with an ellipsis so it fits inside ``max_width`` pixels."""
+    if max_width <= 8.0 or _pil_text_width(draw, text, font) <= max_width:
+        return text
+    ellipsis = "…"
+    lo, hi = 0, len(text)
+    best = ellipsis
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        cand = text[:mid].rstrip() + ellipsis
+        if _pil_text_width(draw, cand, font) <= max_width:
+            best = cand
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best
+
+
+def _draw_dashed_rect_pil(
+    draw: Any,
+    x0: int,
+    y0: int,
+    x1: int,
+    y1: int,
+    *,
+    color: tuple[int, int, int, int],
+    width: int = 3,
+    dash: int = 16,
+    gap: int = 10,
+) -> None:
+    step = max(2, dash + gap)
+    for x in range(x0, x1, step):
+        seg_end = min(x1, x + dash)
+        draw.line([(x, y0), (seg_end, y0)], fill=color, width=width)
+        draw.line([(x, y1), (seg_end, y1)], fill=color, width=width)
+    for y in range(y0, y1, step):
+        seg_end = min(y1, y + dash)
+        draw.line([(x0, y), (x0, seg_end)], fill=color, width=width)
+        draw.line([(x1, y), (x1, seg_end)], fill=color, width=width)
+
+
+def _draw_title_banner_pil(
+    overlay_draw: Any,
     title: str,
     width: int,
     height: int,
     safe_area: SafeAreaRect,
+    *,
+    font: Any | None = None,
 ) -> None:
-    from qtpy import QtCore, QtGui
-
     text = str(title or "").strip()
     if not text:
         return
     sx, sy, sw, _sh = safe_area.to_pixel_box(width, height)
     font_px = 30 if height > width else 24
-    font = QtGui.QFont()
-    font.setStyleHint(QtGui.QFont.SansSerif)
-    font.setPixelSize(font_px)
-    font.setBold(True)
-    painter.save()
-    painter.setFont(font)
-    fm = painter.fontMetrics()
-    text_w = min(sw - 44, fm.horizontalAdvance(text))
-    pill_w = min(sw, text_w + 44)
-    pill_h = fm.height() + 22
+    fnt = font if font is not None else _load_pil_font(font_px, bold=True)
+    font_h = _pil_font_height(overlay_draw, fnt)
+    text_w = min(float(sw - 44), _pil_text_width(overlay_draw, text, fnt))
+    pill_w = min(float(sw), text_w + 44.0)
+    pill_h = font_h + 22.0
     px = sx + (sw - pill_w) * 0.5
     py = sy + 12.0
-    rect = QtCore.QRectF(px, py, pill_w, pill_h)
-    painter.setBrush(QtGui.QColor(11, 17, 30, 220))
-    painter.setPen(QtGui.QPen(QtGui.QColor("#38BDF8"), 2.0))
-    painter.drawRoundedRect(rect, 14.0, 14.0)
-    painter.setPen(QtGui.QColor("#F8FAFC"))
-    painter.drawText(
-        rect.adjusted(16, 0, -16, 0),
-        QtCore.Qt.AlignCenter | QtCore.Qt.TextSingleLine,
-        fm.elidedText(text, QtCore.Qt.ElideRight, int(pill_w - 32)),
+
+    overlay_draw.rounded_rectangle(
+        [px, py, px + pill_w, py + pill_h],
+        radius=14.0,
+        fill=(11, 17, 30, 220),
+        outline=(56, 189, 248, 255),
+        width=2,
     )
-    painter.restore()
+    shown = _elide_text_pil(overlay_draw, fnt, text, max(16.0, pill_w - 32.0))
+    shown_w = _pil_text_width(overlay_draw, shown, fnt)
+    tx = px + max(16.0, (pill_w - shown_w) * 0.5)
+    ty = py + (pill_h - font_h) * 0.5
+    overlay_draw.text((tx, ty), shown, font=fnt, fill=(248, 250, 252, 255))
 
 
-def _draw_caption_overlay_qt(
-    painter: Any,
+def _draw_caption_overlay_pil(
+    overlay_draw: Any,
     cues: Sequence[SrtCue],
     t_sec: float,
     width: int,
@@ -295,9 +419,8 @@ def _draw_caption_overlay_qt(
     safe_area: SafeAreaRect,
     *,
     style: str = "pill",
+    font: Any | None = None,
 ) -> None:
-    from qtpy import QtCore, QtGui
-
     cue = _find_active_cue(cues, t_sec)
     if cue is None:
         return
@@ -307,36 +430,35 @@ def _draw_caption_overlay_qt(
 
     sx, sy, sw, sh = safe_area.to_pixel_box(width, height)
     font_px = 42 if height > width else 34
-    font = QtGui.QFont()
-    font.setStyleHint(QtGui.QFont.SansSerif)
-    font.setPixelSize(font_px)
-    font.setBold(True)
+    fnt = font if font is not None else _load_pil_font(font_px, bold=True)
+    font_h = _pil_font_height(overlay_draw, fnt)
 
-    painter.save()
-    painter.setFont(font)
-    fm = painter.fontMetrics()
-    max_text_w = max(120.0, sw - 48.0)
-    line_groups = _wrap_words(fm, words, max_text_w)
+    max_text_w = max(120.0, float(sw) - 48.0)
+    line_groups = _wrap_words_pil(overlay_draw, fnt, words, max_text_w)
     if not line_groups:
-        painter.restore()
         return
 
-    line_h = fm.height() + 8
+    line_h = font_h + 8.0
     block_h = len(line_groups) * line_h
     line_texts = [" ".join(words[i] for i in grp) for grp in line_groups]
-    block_w = min(sw, max(fm.horizontalAdvance(lt) for lt in line_texts) + 44)
-    box_h = block_h + 24
+    block_w = min(
+        float(sw),
+        max(_pil_text_width(overlay_draw, lt, fnt) for lt in line_texts) + 44.0,
+    )
+    box_h = block_h + 24.0
     box_x = sx + (sw - block_w) * 0.5
     box_y = sy + sh - box_h - 14.0
-    box_rect = QtCore.QRectF(box_x, box_y, block_w, box_h)
 
     norm_style = str(style or "pill").strip().lower()
     if norm_style in {"pill", "karaoke"}:
-        painter.setBrush(QtGui.QColor(9, 15, 28, 218))
-        painter.setPen(QtGui.QPen(QtGui.QColor(56, 189, 248, 175), 2.0))
-        painter.drawRoundedRect(box_rect, 16.0, 16.0)
+        overlay_draw.rounded_rectangle(
+            [box_x, box_y, box_x + block_w, box_y + box_h],
+            radius=16.0,
+            fill=(9, 15, 28, 218),
+            outline=(56, 189, 248, 175),
+            width=2,
+        )
 
-    # Active word index for karaoke highlight
     active_word_idx = -1
     if norm_style == "karaoke":
         frac = max(
@@ -353,36 +475,37 @@ def _draw_caption_overlay_qt(
         if active_word_idx < 0:
             active_word_idx = len(words) - 1
 
-    space_w = fm.horizontalAdvance(" ")
-    y_cursor = box_y + 12.0 + fm.ascent()
-    painter.setClipRect(box_rect.adjusted(4.0, 2.0, -4.0, -2.0))
+    space_w = _pil_text_width(overlay_draw, " ", fnt)
+    y_cursor = box_y + 12.0
     for grp, line_txt in zip(line_groups, line_texts):
-        lw = fm.horizontalAdvance(line_txt)
+        lw = _pil_text_width(overlay_draw, line_txt, fnt)
         x_cursor = max(box_x + 12.0, sx + (sw - lw) * 0.5)
         if norm_style == "minimal":
-            # High-contrast dark outline shadow + white text
-            painter.setPen(QtGui.QColor(5, 8, 15, 235))
+            shadow_col = (5, 8, 15, 235)
             for ox, oy in ((-2, 0), (2, 0), (0, -2), (0, 2), (2, 2)):
-                painter.drawText(QtCore.QPointF(x_cursor + ox, y_cursor + oy), line_txt)
-            painter.setPen(QtGui.QColor("#FFFFFF"))
-            painter.drawText(QtCore.QPointF(x_cursor, y_cursor), line_txt)
+                overlay_draw.text(
+                    (x_cursor + ox, y_cursor + oy), line_txt, font=fnt, fill=shadow_col
+                )
+            overlay_draw.text(
+                (x_cursor, y_cursor), line_txt, font=fnt, fill=(255, 255, 255, 255)
+            )
         elif norm_style == "karaoke":
             for w_idx in grp:
                 token = words[w_idx]
-                tw = fm.horizontalAdvance(token)
+                tw = _pil_text_width(overlay_draw, token, fnt)
                 if w_idx == active_word_idx:
-                    painter.setPen(QtGui.QColor("#FBBF24"))
+                    col = (251, 191, 36, 255)  # #FBBF24
                 elif w_idx < active_word_idx:
-                    painter.setPen(QtGui.QColor("#F8FAFC"))
+                    col = (248, 250, 252, 255)  # #F8FAFC
                 else:
-                    painter.setPen(QtGui.QColor("#CBD5E1"))
-                painter.drawText(QtCore.QPointF(x_cursor, y_cursor), token)
+                    col = (203, 213, 225, 255)  # #CBD5E1
+                overlay_draw.text((x_cursor, y_cursor), token, font=fnt, fill=col)
                 x_cursor += tw + space_w
         else:
-            painter.setPen(QtGui.QColor("#F8FAFC"))
-            painter.drawText(QtCore.QPointF(x_cursor, y_cursor), line_txt)
+            overlay_draw.text(
+                (x_cursor, y_cursor), line_txt, font=fnt, fill=(248, 250, 252, 255)
+            )
         y_cursor += line_h
-    painter.restore()
 
 
 def render_safe_area_preview_jpg(
@@ -396,66 +519,66 @@ def render_safe_area_preview_jpg(
     title_banner: str = "",
 ) -> Path:
     """Save a QA still showing platform UI exclusion overlays over a rendered frame."""
-    _ensure_offscreen_qt()
     import numpy as np
-    from qtpy import QtCore, QtGui
+    from PIL import Image, ImageDraw
 
     arr = np.ascontiguousarray(frame_rgb, dtype=np.uint8)
     h, w = int(arr.shape[0]), int(arr.shape[1])
-    img = QtGui.QImage(arr.data, w, h, w * 3, QtGui.QImage.Format_RGB888).copy()
+    base = Image.fromarray(arr, mode="RGB").convert("RGBA")
+    overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
 
-    painter = QtGui.QPainter(img)
-    try:
-        painter.setRenderHints(
-            QtGui.QPainter.Antialiasing | QtGui.QPainter.TextAntialiasing
+    if title_banner:
+        _draw_title_banner_pil(draw, title_banner, w, h, preset.safe_area)
+    if cues:
+        _draw_caption_overlay_pil(
+            draw,
+            cues,
+            sample_t_s,
+            w,
+            h,
+            preset.safe_area,
+            style=caption_style,
         )
-        if title_banner:
-            _draw_title_banner_qt(painter, title_banner, w, h, preset.safe_area)
-        if cues:
-            _draw_caption_overlay_qt(
-                painter,
-                cues,
-                sample_t_s,
-                w,
-                h,
-                preset.safe_area,
-                style=caption_style,
-            )
 
-        sx, sy, sw, sh = preset.safe_area.to_pixel_box(w, h)
-        excl = QtGui.QColor(239, 68, 68, 72)
-        painter.fillRect(QtCore.QRectF(0, 0, w, sy), excl)
-        painter.fillRect(QtCore.QRectF(0, sy + sh, w, max(0, h - (sy + sh))), excl)
-        painter.fillRect(QtCore.QRectF(0, sy, sx, sh), excl)
-        painter.fillRect(QtCore.QRectF(sx + sw, sy, max(0, w - (sx + sw)), sh), excl)
+    sx, sy, sw, sh = preset.safe_area.to_pixel_box(w, h)
+    excl = (239, 68, 68, 72)
+    if sy > 0:
+        draw.rectangle([0, 0, w, sy], fill=excl)
+    if sy + sh < h:
+        draw.rectangle([0, sy + sh, w, h], fill=excl)
+    if sx > 0:
+        draw.rectangle([0, sy, sx, sy + sh], fill=excl)
+    if sx + sw < w:
+        draw.rectangle([sx + sw, sy, w, sy + sh], fill=excl)
 
-        pen = QtGui.QPen(QtGui.QColor("#2DD4BF"), 3.0, QtCore.Qt.DashLine)
-        painter.setPen(pen)
-        painter.setBrush(QtCore.Qt.NoBrush)
-        painter.drawRect(QtCore.QRectF(sx, sy, sw, sh))
+    _draw_dashed_rect_pil(
+        draw,
+        sx,
+        sy,
+        sx + sw,
+        sy + sh,
+        color=(45, 212, 191, 255),
+        width=3,
+    )
 
-        font = QtGui.QFont()
-        font.setStyleHint(QtGui.QFont.SansSerif)
-        font.setPixelSize(22)
-        font.setBold(True)
-        painter.setFont(font)
-        label = f"SAFE AREA · {preset.display_name} ({sw}x{sh} px)"
-        painter.fillRect(
-            QtCore.QRectF(sx + 8, sy + 8, min(sw - 16, 600), 34),
-            QtGui.QColor(9, 15, 28, 210),
-        )
-        painter.setPen(QtGui.QColor("#2DD4BF"))
-        painter.drawText(
-            QtCore.QRectF(sx + 16, sy + 8, min(sw - 32, 584), 34),
-            QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter,
-            label,
-        )
-    finally:
-        painter.end()
+    label_font = _load_pil_font(22, bold=True)
+    label_h = _pil_font_height(draw, label_font)
+    label = f"SAFE AREA · {preset.display_name} ({sw}x{sh} px)"
+    pill_w = min(max(16, sw - 16), 600)
+    draw.rectangle([sx + 8, sy + 8, sx + 8 + pill_w, sy + 42], fill=(9, 15, 28, 210))
+    shown_lbl = _elide_text_pil(draw, label_font, label, float(max(16, pill_w - 16)))
+    draw.text(
+        (sx + 16, sy + 8 + max(0.0, (34.0 - label_h) * 0.5)),
+        shown_lbl,
+        font=label_font,
+        fill=(45, 212, 191, 255),
+    )
 
+    composited = Image.alpha_composite(base, overlay).convert("RGB")
     target = Path(out_jpg).expanduser().resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
-    img.save(str(target), "JPG", 90)
+    composited.save(str(target), format="JPEG", quality=90)
     return target
 
 
@@ -591,17 +714,24 @@ def _render_piped_video(
     soft_srt_path: Path | None,
     safe_area_preview_path: Path | None,
 ) -> dict[str, Any]:
-    """Frame-accurate OpenCV + optional Qt QPainter render piped cleanly into two-pass FFmpeg."""
+    """Frame-accurate OpenCV + optional thread-safe Pillow overlays piped into two-pass FFmpeg."""
     import cv2
     import numpy as np
 
-    needs_qt_overlay = bool(cues or title_banner)
-    QtGui = None
-    if needs_qt_overlay:
-        _ensure_offscreen_qt()
-        from qtpy import QtGui as _QtGui
+    needs_overlay = bool(cues or title_banner)
+    pil_image_mod = None
+    pil_draw_mod = None
+    title_font = None
+    caption_font = None
+    if needs_overlay:
+        from PIL import Image as _PILImage, ImageDraw as _PILImageDraw
 
-        QtGui = _QtGui
+        pil_image_mod = _PILImage
+        pil_draw_mod = _PILImageDraw
+        if title_banner:
+            title_font = _load_pil_font(30 if height > width else 24, bold=True)
+        if cues:
+            caption_font = _load_pil_font(42 if height > width else 34, bold=True)
 
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
@@ -711,9 +841,17 @@ def _render_piped_video(
                     t_src = start_s + t_rel
                     src_idx = max(0, int(round(t_src * src_fps)))
                     if src_idx != last_read_src_idx:
-                        if src_idx != last_read_src_idx + 1:
+                        if last_read_src_idx < src_idx <= last_read_src_idx + 30:
+                            skip = src_idx - last_read_src_idx - 1
+                            grab_ok = True
+                            for _ in range(skip):
+                                if not cap.grab():
+                                    grab_ok = False
+                                    break
+                            ok, bgr = cap.read() if grab_ok else (False, None)
+                        else:
                             cap.set(cv2.CAP_PROP_POS_FRAMES, float(src_idx))
-                        ok, bgr = cap.read()
+                            ok, bgr = cap.read()
                         if ok and bgr is not None:
                             last_rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
                             last_read_src_idx = src_idx
@@ -745,45 +883,39 @@ def _render_piped_video(
                         preview_frame_rgb = out_rgb.copy()
 
                     if cues or title_banner:
+                        assert pil_image_mod is not None and pil_draw_mod is not None
                         arr_c = np.ascontiguousarray(out_rgb, dtype=np.uint8)
-                        qimg = QtGui.QImage(
-                            arr_c.data,
-                            width,
-                            height,
-                            width * 3,
-                            QtGui.QImage.Format_RGB888,
-                        ).copy()
-                        painter = QtGui.QPainter(qimg)
-                        try:
-                            painter.setRenderHints(
-                                QtGui.QPainter.Antialiasing
-                                | QtGui.QPainter.TextAntialiasing
+                        base = pil_image_mod.fromarray(arr_c, mode="RGB").convert(
+                            "RGBA"
+                        )
+                        overlay = pil_image_mod.new(
+                            "RGBA", (width, height), (0, 0, 0, 0)
+                        )
+                        draw = pil_draw_mod.Draw(overlay)
+                        if title_banner:
+                            _draw_title_banner_pil(
+                                draw,
+                                title_banner,
+                                width,
+                                height,
+                                preset.safe_area,
+                                font=title_font,
                             )
-                            if title_banner:
-                                _draw_title_banner_qt(
-                                    painter,
-                                    title_banner,
-                                    width,
-                                    height,
-                                    preset.safe_area,
-                                )
-                            if cues:
-                                _draw_caption_overlay_qt(
-                                    painter,
-                                    cues,
-                                    t_rel,
-                                    width,
-                                    height,
-                                    preset.safe_area,
-                                    style=caption_style,
-                                )
-                        finally:
-                            painter.end()
-                        bpl = qimg.bytesPerLine()
-                        raw_arr = np.frombuffer(
-                            qimg.constBits(), dtype=np.uint8, count=height * bpl
-                        ).reshape((height, bpl))
-                        proc.stdin.write(raw_arr[:, : width * 3].tobytes())
+                        if cues:
+                            _draw_caption_overlay_pil(
+                                draw,
+                                cues,
+                                t_rel,
+                                width,
+                                height,
+                                preset.safe_area,
+                                style=caption_style,
+                                font=caption_font,
+                            )
+                        composited = pil_image_mod.alpha_composite(
+                            base, overlay
+                        ).convert("RGB")
+                        proc.stdin.write(composited.tobytes())
                     else:
                         proc.stdin.write(
                             np.ascontiguousarray(out_rgb, dtype=np.uint8).tobytes()
@@ -1018,7 +1150,7 @@ def repurpose_video(
         safe_area_preview_path=preview_path,
     )
 
-    qc_profile = (
+    qc_profile_name = (
         "silent_preview"
         if not has_audio
         else (
@@ -1028,6 +1160,12 @@ def repurpose_video(
             else "youtube_standard"
         )
     )
+    qc_profile: str | QualityGateProfile = qc_profile_name
+    if qc_profile_name == "shorts_social" and preset.max_duration_s is not None:
+        qc_profile = replace(
+            get_quality_profile("shorts_social"),
+            max_duration_s=float(preset.max_duration_s) + 0.5,
+        )
     quality_report = (
         run_video_quality_gates(dst, profile=qc_profile) if verify else None
     )
@@ -1311,9 +1449,9 @@ def burn_captions(
     )
 
     req_renderer = str(renderer or "auto").strip().lower()
-    if req_renderer not in {"auto", "qt", "ffmpeg"}:
+    if req_renderer not in {"auto", "pillow", "qt", "ffmpeg"}:
         raise ValueError(
-            f"Unsupported caption renderer {renderer!r}. Supported: 'auto', 'qt', 'ffmpeg'."
+            f"Unsupported caption renderer {renderer!r}. Supported: 'auto', 'pillow', 'qt', 'ffmpeg'."
         )
     has_ass_filter = ffmpeg_has_filter("ass")
     use_ffmpeg_ass = req_renderer == "ffmpeg" or (
@@ -1322,10 +1460,14 @@ def burn_captions(
     if req_renderer == "ffmpeg" and not has_ass_filter:
         raise RuntimeError(
             "Requested renderer='ffmpeg' requires FFmpeg compiled with libass ('ass' filter), "
-            "which is unavailable. Use renderer='auto' or renderer='qt'."
+            "which is unavailable. Use renderer='auto', renderer='pillow', or renderer='qt'."
         )
 
-    used_renderer = "ffmpeg_ass" if use_ffmpeg_ass else "qt_painter"
+    used_renderer = (
+        "ffmpeg_ass"
+        if use_ffmpeg_ass
+        else ("qt_painter" if req_renderer == "qt" else "pillow")
+    )
     if use_ffmpeg_ass:
         ffmpeg_bin = shutil.which("ffmpeg")
         assert ffmpeg_bin is not None
@@ -1535,6 +1677,7 @@ def trim_silence(
             crf=crf,
             require_ffmpeg=True,
             require_ffprobe=True,
+            probe_inputs=True,
         )
         if not preflight.ok:
             raise ValueError(f"Preflight failed: {preflight.format_errors()}")

@@ -10,13 +10,32 @@ from annolid.utils.logger import logger
 def _adjust_pocket_speed(samples: np.ndarray, speed: float) -> np.ndarray:
     if speed <= 0 or abs(speed - 1.0) < 1e-3:
         return samples
+    arr = np.asarray(samples, dtype=np.float32)
+    if arr.size == 0:
+        return arr
+    try:
+        import librosa.effects
+
+        if arr.ndim == 1:
+            stretched = librosa.effects.time_stretch(arr, rate=float(speed))
+        else:
+            stretched = librosa.effects.time_stretch(arr.T, rate=float(speed)).T
+        return np.asarray(stretched, dtype=np.float32)
+    except ImportError:
+        pass
+    except Exception as exc:
+        logger.warning(
+            "Pitch-preserving Pocket TTS speed adjustment via librosa failed; "
+            "falling back to scipy resample: %s",
+            exc,
+        )
     try:
         from scipy.signal import resample
     except Exception:
         return samples
-    target_len = max(1, int(round(len(samples) / speed)))
+    target_len = max(1, int(round(len(arr) / speed)))
     try:
-        resampled = resample(samples, target_len)
+        resampled = resample(arr, target_len)
     except Exception as exc:
         logger.warning("Pocket TTS speed adjustment failed: %s", exc)
         return samples

@@ -37,8 +37,13 @@ from annolid.three_d.sam3d_backend import (
 
 
 def _read_image(path: Path) -> np.ndarray:
-    img = Image.open(path)
-    return np.array(img)
+    with Image.open(path) as img:
+        return np.asarray(img.convert("RGB"))
+
+
+def _read_mask(path: Path) -> np.ndarray:
+    with Image.open(path) as img:
+        return np.asarray(img.convert("L")) > 0
 
 
 def _load_spec(path: Path) -> Dict[str, Any]:
@@ -65,8 +70,7 @@ def _run_from_spec(spec_path: Path) -> Dict[str, Any]:
     image_path = Path(spec["image"])
     mask_path = Path(spec["mask"])
     image_arr = _read_image(image_path)
-    mask_arr = _read_image(mask_path)
-    mask_bool = np.asarray(mask_arr).astype(bool)
+    mask_bool = _read_mask(mask_path)
 
     backend = Sam3DBackend(cfg)
     result = backend.run_single(
@@ -93,13 +97,33 @@ def main(argv=None) -> int:
     parser.add_argument(
         "--probe",
         action="store_true",
-        help="Import-time probe; exits 0 if imports succeed.",
+        help="Runtime probe; exits 0 if torch and SAM 3D inference are importable.",
+    )
+    parser.add_argument(
+        "--repo-path",
+        required=False,
+        help="Path to the SAM 3D Objects repository (used with --probe).",
     )
     args = parser.parse_args(argv)
 
     if args.probe:
         try:
+            import importlib
+
             from annolid.three_d.sam3d_backend import Sam3DBackend  # noqa: F401
+
+            importlib.import_module("torch")
+            if args.repo_path:
+                repo_dir = Path(args.repo_path).expanduser().resolve()
+                notebook_dir = repo_dir / "notebook"
+                if not notebook_dir.is_dir():
+                    raise FileNotFoundError(
+                        f"Missing SAM 3D notebook dir: {notebook_dir}"
+                    )
+                for p_str in (str(repo_dir), str(notebook_dir)):
+                    if p_str not in sys.path:
+                        sys.path.insert(0, p_str)
+            importlib.import_module("inference")
         except Exception as exc:  # pragma: no cover - probe path
             print(json.dumps({"ok": False, "error": str(exc)}))
             return 1

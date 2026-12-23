@@ -1431,6 +1431,7 @@ def encode_cinema_video_two_pass(
         str(tmp_mp4),
     ]
 
+    pass1_ok = False
     proc = subprocess.Popen(cmd1, stdin=subprocess.PIPE)
     assert proc.stdin is not None
     try:
@@ -1438,13 +1439,15 @@ def encode_cinema_video_two_pass(
             t_sec = fi / float(fps)
             img = QtGui.QImage(width, height, QtGui.QImage.Format_RGB888)
             painter = QtGui.QPainter(img)
-            painter.setRenderHints(
-                QtGui.QPainter.Antialiasing
-                | QtGui.QPainter.TextAntialiasing
-                | QtGui.QPainter.SmoothPixmapTransform
-            )
-            frame_renderer(painter, fi, t_sec)
-            painter.end()
+            try:
+                painter.setRenderHints(
+                    QtGui.QPainter.Antialiasing
+                    | QtGui.QPainter.TextAntialiasing
+                    | QtGui.QPainter.SmoothPixmapTransform
+                )
+                frame_renderer(painter, fi, t_sec)
+            finally:
+                painter.end()
 
             if qa_root is not None and fi in qa_set:
                 img.save(str(qa_root / f"{out_path.stem}_f{fi:03d}.jpg"), "JPG", 92)
@@ -1454,13 +1457,28 @@ def encode_cinema_video_two_pass(
                 img.constBits(), dtype=np.uint8, count=height * bpl
             ).reshape((height, bpl))
             proc.stdin.write(arr[:, : width * 3].tobytes())
-        proc.stdin.close()
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
         rc = proc.wait(timeout=300)
         if rc != 0:
             raise RuntimeError(f"FFmpeg Pass 1 failed with exit code {rc}")
+        pass1_ok = True
     finally:
+        try:
+            if proc.stdin is not None and not proc.stdin.closed:
+                proc.stdin.close()
+        except OSError:
+            pass
         if proc.poll() is None:
             proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        if not pass1_ok:
+            tmp_mp4.unlink(missing_ok=True)
 
     cmd2 = [
         ffmpeg_bin,

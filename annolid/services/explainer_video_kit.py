@@ -786,6 +786,7 @@ def render_explainer_video(
         sc_idx = 0
         cached_prev_idx = -1
         cached_prev_img = None
+        write_exc: Exception | None = None
         try:
             for f_idx in range(total_frames):
                 t_glob = f_idx / float(fps)
@@ -810,43 +811,49 @@ def render_explainer_video(
                     alpha = ease_in_out(t_loc / xfade_s)
                     blended = QtGui.QImage(cached_prev_img)
                     bp = QtGui.QPainter(blended)
-                    bp.setOpacity(alpha)
-                    bp.drawImage(0, 0, img)
-                    bp.end()
+                    try:
+                        bp.setOpacity(alpha)
+                        bp.drawImage(0, 0, img)
+                    finally:
+                        bp.end()
                     img = blended
 
                 if t_glob < 0.45:
                     a = 1.0 - ease_out(t_glob / 0.45)
                     fp = QtGui.QPainter(img)
-                    fp.fillRect(
-                        0,
-                        0,
-                        CANVAS_W,
-                        CANVAS_H,
-                        QtGui.QColor(
-                            bg_rgb.red(),
-                            bg_rgb.green(),
-                            bg_rgb.blue(),
-                            int(round(255 * a)),
-                        ),
-                    )
-                    fp.end()
+                    try:
+                        fp.fillRect(
+                            0,
+                            0,
+                            CANVAS_W,
+                            CANVAS_H,
+                            QtGui.QColor(
+                                bg_rgb.red(),
+                                bg_rgb.green(),
+                                bg_rgb.blue(),
+                                int(round(255 * a)),
+                            ),
+                        )
+                    finally:
+                        fp.end()
                 elif total_s - t_glob < 0.70:
                     a = ease_in_out(1.0 - max(0.0, total_s - t_glob) / 0.70)
                     fp = QtGui.QPainter(img)
-                    fp.fillRect(
-                        0,
-                        0,
-                        CANVAS_W,
-                        CANVAS_H,
-                        QtGui.QColor(
-                            bg_rgb.red(),
-                            bg_rgb.green(),
-                            bg_rgb.blue(),
-                            int(round(255 * a)),
-                        ),
-                    )
-                    fp.end()
+                    try:
+                        fp.fillRect(
+                            0,
+                            0,
+                            CANVAS_W,
+                            CANVAS_H,
+                            QtGui.QColor(
+                                bg_rgb.red(),
+                                bg_rgb.green(),
+                                bg_rgb.blue(),
+                                int(round(255 * a)),
+                            ),
+                        )
+                    finally:
+                        fp.end()
 
                 proc.stdin.write(_qimage_to_rgb_bytes(img, CANVAS_W, CANVAS_H))
                 if progress_callback and (
@@ -856,14 +863,23 @@ def render_explainer_video(
                         f"Encoded {f_idx + 1}/{total_frames} frames "
                         f"({100.0 * (f_idx + 1) / total_frames:.1f}%) in {time.time() - t0:.1f}s"
                     )
+        except Exception as exc:
+            write_exc = exc
         finally:
-            proc.stdin.close()
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
             rc = proc.wait()
-        if rc != 0:
+        if rc != 0 or write_exc is not None:
             stderr_file.seek(0)
             err = stderr_file.read().decode("utf-8", errors="replace")
             tmp_mp4.unlink(missing_ok=True)
-            raise RuntimeError(f"FFmpeg Pass 1 encode failed (rc={rc}):\n{err[-1500:]}")
+            if rc != 0:
+                raise RuntimeError(
+                    f"FFmpeg Pass 1 encode failed (rc={rc}):\n{err[-1500:]}"
+                ) from write_exc
+            raise write_exc
 
     # Pass 2: Lossless video copy + optional EBU R128 loudness norm + embedded soft mov_text captions
     pass2_cmd = [

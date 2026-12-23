@@ -66,12 +66,8 @@ _BLACK_RE = re.compile(
     r"black_start:(-?\d+(?:\.\d+)?)\s+black_end:(-?\d+(?:\.\d+)?)\s+black_duration:(-?\d+(?:\.\d+)?)"
 )
 _FREEZE_START_RE = re.compile(r"freeze_start:\s*(-?\d+(?:\.\d+)?)")
-_FREEZE_END_RE = re.compile(
-    r"freeze_duration:\s*(-?\d+(?:\.\d+)?).*?freeze_end:\s*(-?\d+(?:\.\d+)?)"
-)
-_FREEZE_END_ALT_RE = re.compile(
-    r"freeze_end:\s*(-?\d+(?:\.\d+)?).*?freeze_duration:\s*(-?\d+(?:\.\d+)?)"
-)
+_FREEZE_DURATION_RE = re.compile(r"freeze_duration:\s*(-?\d+(?:\.\d+)?)")
+_FREEZE_END_ONLY_RE = re.compile(r"freeze_end:\s*(-?\d+(?:\.\d+)?)")
 _SILENCE_START_RE = re.compile(r"silence_start:\s*(-?\d+(?:\.\d+)?)")
 _SILENCE_END_RE = re.compile(
     r"silence_end:\s*(-?\d+(?:\.\d+)?)\s*\|\s*silence_duration:\s*(-?\d+(?:\.\d+)?)"
@@ -659,37 +655,48 @@ def _parse_freeze_segments(
 ) -> list[MediaInterval]:
     out: list[MediaInterval] = []
     pending_start: float | None = None
+    pending_duration: float | None = None
     for line in stderr_text.splitlines():
         if "lavfi.freezedetect" not in line and "freeze_" not in line:
             continue
         ms = _FREEZE_START_RE.search(line)
+        md = _FREEZE_DURATION_RE.search(line)
+        me = _FREEZE_END_ONLY_RE.search(line)
         if ms:
             pending_start = float(ms.group(1))
-            continue
-        me = _FREEZE_END_RE.search(line)
+            if not md and not me:
+                pending_duration = None
+                continue
+        if md:
+            pending_duration = float(md.group(1))
+            if not me:
+                continue
         if me:
-            dur = float(me.group(1))
-            end_s = float(me.group(2))
+            end_s = float(me.group(1))
+            if pending_duration is not None:
+                dur = pending_duration
+            elif pending_start is not None:
+                dur = max(0.0, end_s - pending_start)
+            else:
+                dur = 0.0
             start_s = (
                 pending_start if pending_start is not None else max(0.0, end_s - dur)
             )
             out.append(MediaInterval(start_s=start_s, end_s=end_s, duration_s=dur))
             pending_start = None
-            continue
-        me2 = _FREEZE_END_ALT_RE.search(line)
-        if me2:
-            end_s = float(me2.group(1))
-            dur = float(me2.group(2))
-            start_s = (
-                pending_start if pending_start is not None else max(0.0, end_s - dur)
-            )
-            out.append(MediaInterval(start_s=start_s, end_s=end_s, duration_s=dur))
-            pending_start = None
+            pending_duration = None
     if pending_start is not None and duration_s > pending_start:
-        dur = duration_s - pending_start
-        out.append(
-            MediaInterval(start_s=pending_start, end_s=duration_s, duration_s=dur)
+        dur = (
+            pending_duration
+            if pending_duration is not None
+            else (duration_s - pending_start)
         )
+        end_s = (
+            min(duration_s, pending_start + dur)
+            if pending_duration is not None
+            else duration_s
+        )
+        out.append(MediaInterval(start_s=pending_start, end_s=end_s, duration_s=dur))
     return out
 
 

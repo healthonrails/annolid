@@ -75,8 +75,9 @@ def sam3d_available(cfg: Sam3DClientConfig, mode: str = "auto") -> Sam3DAvailabi
         probe = _probe_subprocess(cfg)
         return Sam3DAvailability(ok=probe[0], reason=probe[1], mode="subprocess")
 
-    # In-process probe: import mildly
+    # In-process probe: verify torch and SAM 3D inference module availability
     try:
+        importlib.import_module("torch")
         repo_dir = cfg.repo_path
         notebook_dir = cfg.repo_path / "notebook"
         if str(repo_dir) not in sys.path:
@@ -95,7 +96,14 @@ def _probe_subprocess(cfg: Sam3DClientConfig) -> tuple[bool, Optional[str]]:
         return False, "python_executable not set"
     if not Path(exe).exists():
         return False, f"python executable not found: {exe}"
-    cmd = [exe, "-m", "annolid.three_d.sam3d_runner_cli", "--probe"]
+    cmd = [
+        exe,
+        "-m",
+        "annolid.three_d.sam3d_runner_cli",
+        "--probe",
+        "--repo-path",
+        str(cfg.repo_path),
+    ]
     env = _runner_env()
     try:
         proc = subprocess.run(
@@ -111,7 +119,7 @@ def _probe_subprocess(cfg: Sam3DClientConfig) -> tuple[bool, Optional[str]]:
     if proc.returncode != 0:
         return False, proc.stdout.strip() or proc.stderr.strip() or "probe failed"
     try:
-        payload = json.loads(proc.stdout.strip() or "{}")
+        payload = _parse_runner_output(proc.stdout.strip(), proc.stderr.strip())
         if payload.get("ok"):
             return True, None
         return False, payload.get("error")

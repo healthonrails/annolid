@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import replace
 import logging
 from pathlib import Path
+import threading
 
 from .base import (
     LargeImageBackend,
@@ -10,7 +11,7 @@ from .base import (
     LargeImageLoadResult,
     LargeImageMetadata,
 )
-from .common import is_large_tiff_path, load_with_pillow
+from .common import is_large_tiff_path, is_openslide_path, load_with_pillow
 from .openslide_backend import OpenSlideBackend
 from .tifffile_backend import TiffFileBackend
 from .vips_backend import VipsBackend
@@ -92,6 +93,18 @@ class QtImageBackend(LargeImageBackend):
 
     def __init__(self, path: str | Path | None = None):
         self.path = Path(path) if path is not None else None
+        self._cached_qimage = None
+        self._lock = threading.RLock()
+
+    def _decoded_qimage(self):
+        from qtpy import QtGui
+
+        if self.path is None:
+            raise ValueError("Backend is not opened")
+        with self._lock:
+            if self._cached_qimage is None:
+                self._cached_qimage = QtGui.QImage(str(self.path))
+            return self._cached_qimage
 
     def can_handle(self, path: Path) -> bool:
         from qtpy import QtGui
@@ -144,17 +157,24 @@ class QtImageBackend(LargeImageBackend):
 
         if level != 0:
             raise IndexError("QtImageBackend only exposes level 0")
-        if self.path is None:
-            raise ValueError("Backend is not opened")
-        qimage = QtGui.QImage(str(self.path))
-        return qimage.copy(int(x), int(y), int(w), int(h))
+        qimage = self._decoded_qimage()
+        if qimage.isNull():
+            return QtGui.QImage()
+        x_int, y_int, w_int, h_int = int(x), int(y), int(w), int(h)
+        x0 = max(0, x_int)
+        y0 = max(0, y_int)
+        x1 = min(int(qimage.width()), x_int + w_int)
+        y1 = min(int(qimage.height()), y_int + h_int)
+        cw = max(0, x1 - x0)
+        ch = max(0, y1 - y0)
+        if cw <= 0 or ch <= 0:
+            return QtGui.QImage()
+        return qimage.copy(x0, y0, cw, ch)
 
     def get_thumbnail(self, max_size: int = 2048):
-        from qtpy import QtCore, QtGui
+        from qtpy import QtCore
 
-        if self.path is None:
-            raise ValueError("Backend is not opened")
-        qimage = QtGui.QImage(str(self.path))
+        qimage = self._decoded_qimage()
         return qimage.scaled(
             max_size,
             max_size,
@@ -168,10 +188,17 @@ class QtImageBackend(LargeImageBackend):
         resolved = Path(path) if path is not None else self.path
         if resolved is None:
             raise ValueError("Backend is not opened")
-        qimage = QtGui.QImage(str(resolved))
+        if path is None:
+            qimage = self._decoded_qimage().copy()
+        else:
+            qimage = QtGui.QImage(str(resolved))
         if qimage.isNull():
             raise ValueError(f"Qt could not load image: {resolved}")
         return LargeImageLoadResult(qimage=qimage, metadata=self.probe(resolved))
+
+    def close(self) -> None:
+        with self._lock:
+            self._cached_qimage = None
 
     def capabilities(self) -> LargeImageBackendCapabilities:
         return self.DEFAULT_CAPABILITIES
@@ -190,6 +217,36 @@ class PillowImageBackend(LargeImageBackend):
 
     def __init__(self, path: str | Path | None = None):
         self.path = Path(path) if path is not None else None
+        self._cached_image = None
+        self._lock = threading.RLock()
+
+    @staticmethod
+    def _normalize_pil_mode(image):
+        mode = str(getattr(image, "mode", "") or "")
+        if mode in {"L", "RGB", "RGBA", "I", "I;16", "I;16L", "I;16B", "F"}:
+            return image
+        if mode == "P":
+            if "transparency" in getattr(image, "info", {}):
+                return image.convert("RGBA")
+            return image.convert("RGB")
+        if mode in {"CMYK", "YCbCr", "LAB", "HSV"}:
+            return image.convert("RGB")
+        if mode == "1":
+            return image.convert("L")
+        return image.convert("RGBA")
+
+    def _decoded_image(self):
+        from PIL import Image
+
+        if self.path is None:
+            raise ValueError("Backend is not opened")
+        with self._lock:
+            if self._cached_image is None:
+                with Image.open(self.path) as image:
+                    image.load()
+                    normalized = self._normalize_pil_mode(image)
+                    self._cached_image = normalized.copy()
+            return self._cached_image
 
     def can_handle(self, path: Path) -> bool:
         try:
@@ -233,27 +290,44 @@ class PillowImageBackend(LargeImageBackend):
     def read_region(self, x: int, y: int, w: int, h: int, level: int = 0):
         if level != 0:
             raise IndexError("PillowImageBackend only exposes level 0")
-        from PIL import Image
-
-        if self.path is None:
-            raise ValueError("Backend is not opened")
-        with Image.open(self.path) as image:
-            return image.crop((int(x), int(y), int(x + w), int(y + h)))
+        image = self._decoded_image()
+        x_int, y_int, w_int, h_int = int(x), int(y), int(w), int(h)
+        x0 = max(0, x_int)
+        y0 = max(0, y_int)
+        x1 = min(int(image.width), x_int + w_int)
+        y1 = min(int(image.height), y_int + h_int)
+        if x1 <= x0 or y1 <= y0:
+            return image.crop((0, 0, 0, 0))
+        return image.crop((x0, y0, x1, y1))
 
     def get_thumbnail(self, max_size: int = 2048):
         from PIL import Image
 
-        if self.path is None:
-            raise ValueError("Backend is not opened")
-        with Image.open(self.path) as image:
-            image.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
-            return image.copy()
+        thumb = self._decoded_image().copy()
+        thumb.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
+        return thumb
 
     def load(self, path: str | Path | None = None) -> LargeImageLoadResult:
         resolved = Path(path) if path is not None else self.path
         if resolved is None:
             raise ValueError("Backend is not opened")
         return load_with_pillow(resolved)
+
+    def close(self) -> None:
+        with self._lock:
+            cached = self._cached_image
+            self._cached_image = None
+        if cached is not None:
+            close_fn = getattr(cached, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except (OSError, AttributeError, RuntimeError):
+                    logger.debug(
+                        "Failed closing cached Pillow image for %s",
+                        self.path,
+                        exc_info=True,
+                    )
 
     def capabilities(self) -> LargeImageBackendCapabilities:
         return LargeImageBackendCapabilities(
@@ -278,15 +352,17 @@ def available_large_image_backends() -> list[LargeImageBackend]:
 
 def sniff_large_image(path: str | Path) -> dict[str, object]:
     resolved = Path(path)
+    is_tiff = is_large_tiff_path(resolved)
+    is_slide = is_openslide_path(resolved)
     info: dict[str, object] = {
         "path": str(resolved),
-        "is_tiff_family": is_large_tiff_path(resolved),
+        "is_tiff_family": is_tiff,
         "is_pyramidal": False,
         "is_ome": False,
         "huge_2d": False,
         "openslide_compatible": False,
     }
-    if not is_large_tiff_path(resolved):
+    if not (is_tiff or is_slide):
         return info
     support = _backend_usability_report(resolved)
     probe = None
@@ -294,17 +370,26 @@ def sniff_large_image(path: str | Path) -> dict[str, object]:
         if bool(support.get("tifffile", {}).get("usable")):
             with TiffFileBackend(resolved) as tif_backend:
                 probe = tif_backend.probe()
+        elif bool(support.get("openslide", {}).get("usable")):
+            with OpenSlideBackend(resolved) as slide_backend:
+                probe = slide_backend.probe()
     except Exception:
         probe = None
     if probe is not None:
+        levels = int(probe.levels or 1)
+        page_count = int(probe.page_count or 1)
+        axes_upper = str(probe.axes or "").upper()
+        has_stack_axis = any(ax in axes_upper for ax in ("Q", "I", "T", "Z"))
+        if levels > 1 and page_count == levels and not has_stack_axis:
+            page_count = 1
         info["width"] = probe.width
         info["height"] = probe.height
         info["channels"] = probe.channels
         info["dtype"] = probe.dtype
-        info["levels"] = probe.levels
-        info["page_count"] = probe.page_count
+        info["levels"] = levels
+        info["page_count"] = page_count
         info["is_ome"] = probe.is_ome
-        info["is_pyramidal"] = (probe.levels or 1) > 1
+        info["is_pyramidal"] = levels > 1
         info["huge_2d"] = max(probe.width, probe.height) >= 8192
         info["physical_pixel_size_x"] = probe.physical_pixel_size_x
         info["physical_pixel_size_y"] = probe.physical_pixel_size_y
@@ -408,7 +493,7 @@ def open_large_image(path: str | Path) -> LargeImageBackend:
 
 def _ordered_backends_for_path(path: Path) -> list[LargeImageBackend]:
     backends = available_large_image_backends()
-    if not is_large_tiff_path(path):
+    if not (is_large_tiff_path(path) or is_openslide_path(path)):
         return backends
     preferred = ("openslide", "pyvips", "tifffile", "qt", "pillow")
     ordered: list[LargeImageBackend] = []
@@ -419,7 +504,7 @@ def _ordered_backends_for_path(path: Path) -> list[LargeImageBackend]:
 
 def load_image_with_backends(path: str | Path) -> LargeImageLoadResult:
     resolved = Path(path)
-    if is_large_tiff_path(resolved):
+    if is_large_tiff_path(resolved) or is_openslide_path(resolved):
         info = sniff_large_image(resolved)
         backend = _open_large_image_with_info(resolved, info)
         try:
@@ -460,7 +545,7 @@ def load_image_with_backends(path: str | Path) -> LargeImageLoadResult:
 
 def probe_large_image(path: str | Path):
     resolved = Path(path)
-    if is_large_tiff_path(resolved):
+    if is_large_tiff_path(resolved) or is_openslide_path(resolved):
         info = sniff_large_image(resolved)
         metadata = _probe_large_tiff_with_available_backend(resolved, info=info)
         if metadata is not None:

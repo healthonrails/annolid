@@ -7,6 +7,7 @@ stays modular and below the repository module LOC cap while preserving lazy
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass
 import math
 import os
@@ -202,7 +203,8 @@ def compute_box_iou_xywh(
 # Offscreen Qt/QPainter studio board primitives (lazy qtpy / matplotlib imports)
 # ---------------------------------------------------------------------------
 _BG_CACHE: dict[tuple[int, int, str], Any] = {}
-_LATEX_CACHE: dict[tuple[str, int, str, int], Any] = {}
+_LATEX_CACHE_MAX_SIZE = 512
+_LATEX_CACHE: OrderedDict[tuple[str, int, str, int], Any] = OrderedDict()
 
 
 _TEX_UNICODE_FALLBACK: tuple[tuple[str, str], ...] = (
@@ -268,6 +270,14 @@ _MATRIX_ENV_BRACKETS: dict[str, str] = {
     "aligned": "none",
     "array": "none",
 }
+
+_DELIMITERLESS_MATRIX_ENVS: frozenset[str] = frozenset(
+    {"array", "matrix", "smallmatrix", "aligned"}
+)
+
+_TEX_DIMEN_RE = re.compile(
+    r"^\s*-?\d+(?:\.\d+)?\s*(?:pt|em|ex|mm|cm|in|px|bp|dd|cc|sp|mu)\s*$"
+)
 
 _LEFT_DELIM_TO_BRACKETS: dict[str, str] = {
     "[": "square",
@@ -362,6 +372,9 @@ def _replace_arrow_cmd(tex: str, cmd: str, replacement: str) -> str:
             if j < n and tex[j] == "[":
                 depth = 0
                 while j < n:
+                    if tex[j] == "\\" and j + 1 < n:
+                        j += 2
+                        continue
                     if tex[j] == "[":
                         depth += 1
                     elif tex[j] == "]":
@@ -370,24 +383,36 @@ def _replace_arrow_cmd(tex: str, cmd: str, replacement: str) -> str:
                             j += 1
                             break
                     j += 1
-            while j < n and tex[j].isspace():
-                j += 1
-            if j < n and tex[j] == "{":
-                depth = 0
-                while j < n:
-                    if tex[j] == "{":
-                        depth += 1
-                    elif tex[j] == "}":
-                        depth -= 1
-                        if depth == 0:
-                            j += 1
-                            break
-                    j += 1
+            grp = _read_braced_group(tex, j)
+            if grp is not None:
+                _inner, j = grp
             out.append(replacement)
             i = j
         else:
             out.append(tex[i])
             i += 1
+    return "".join(out)
+
+
+def _replace_text_cmd(tex: str) -> str:
+    """Replace ``\\text{...}`` with ``\\mathrm{...}`` safely across nested/escaped braces."""
+    token = r"\text"
+    out: list[str] = []
+    i = 0
+    n = len(tex)
+    while i < n:
+        if tex.startswith(token, i) and (
+            i + len(token) == n or not tex[i + len(token)].isalpha()
+        ):
+            grp = _read_braced_group(tex, i + len(token))
+            if grp is not None:
+                inner, end_idx = grp
+                formatted = re.sub(r"\s+", r"\\ ", inner.replace("-", "\u2010"))
+                out.append(f"\\mathrm{{{formatted}}}")
+                i = end_idx
+                continue
+        out.append(tex[i])
+        i += 1
     return "".join(out)
 
 
@@ -412,13 +437,7 @@ def _normalize_mathtext_for_mpl(tex: str) -> str:
     clean = _replace_arrow_cmd(clean, "xrightarrow", r"\longrightarrow")
     clean = _replace_arrow_cmd(clean, "xleftarrow", r"\longleftarrow")
     clean = _replace_arrow_cmd(clean, "xleftrightarrow", r"\longleftrightarrow")
-    clean = re.sub(
-        r"\\text\{([^}]*)\}",
-        lambda m: r"\mathrm{"
-        + re.sub(r"\s+", r"\\ ", m.group(1).replace("-", "\u2010"))
-        + "}",
-        clean,
-    )
+    clean = _replace_text_cmd(clean)
     if not (clean.startswith("$") and clean.endswith("$")):
         clean = f"${clean}$"
     return clean
@@ -638,13 +657,14 @@ def _split_top_level_matrix_rows(body: str) -> list[list[str]]:
                 cur_row = []
                 buf = []
                 i += 2
-                # Skip optional row-spacing argument like \\[4pt]
+                # Skip optional row-spacing argument like \\[4pt], but preserve
+                # literal brackets starting the next row (e.g. \\ [0,1]).
                 j = i
                 while j < n and body[j].isspace():
                     j += 1
                 if j < n and body[j] == "[":
                     end_opt = body.find("]", j + 1)
-                    if end_opt != -1:
+                    if end_opt != -1 and _TEX_DIMEN_RE.match(body[j + 1 : end_opt]):
                         i = end_opt + 1
                 continue
             if body[i] == "&":
@@ -697,6 +717,7 @@ def _parse_composite_latex_tokens(tex: str) -> list[dict[str, Any]]:
     buf: list[str] = []
     i = 0
     n = len(tex)
+    brace_depth = 0
 
     def _flush_buf() -> None:
         raw = "".join(buf).strip()
@@ -705,148 +726,185 @@ def _parse_composite_latex_tokens(tex: str) -> list[dict[str, Any]]:
             tokens.append({"kind": "tex", "tex": raw})
 
     while i < n:
-        # Check for optional \left<delim> immediately preceding \begin{array|matrix|...}
-        left_override: str | None = None
-        env_start = i
-        if tex.startswith(r"\left", i) and (i + 5 == n or not tex[i + 5].isalpha()):
-            j = i + 5
-            while j < n and tex[j].isspace():
-                j += 1
-            delim_tok = ""
-            for cand in (r"\Vert", r"\|", r"\{", "[", "(", "|", "."):
-                if tex.startswith(cand, j):
-                    delim_tok = cand
-                    j += len(cand)
-                    break
-            if delim_tok:
-                k = j
-                while k < n and tex[k].isspace():
-                    k += 1
-                if tex.startswith(r"\begin{", k):
-                    left_override = _LEFT_DELIM_TO_BRACKETS.get(delim_tok)
-                    env_start = k
-
-        if tex.startswith(r"\begin{", env_start):
-            name_grp = _read_braced_group(tex, env_start + 6)
-            if name_grp is not None and name_grp[0].strip() in _MATRIX_ENV_BRACKETS:
-                env_name = name_grp[0].strip()
-                scan = name_grp[1]
-                depth = 1
-                body_start = scan
-                body_end = -1
-                end_after = -1
-                while scan < n:
-                    if tex.startswith(r"\begin{", scan):
-                        g2 = _read_braced_group(tex, scan + 6)
-                        if g2 is not None:
-                            depth += 1
-                            scan = g2[1]
-                            continue
-                    elif tex.startswith(r"\end{", scan):
-                        g2 = _read_braced_group(tex, scan + 4)
-                        if g2 is not None:
-                            depth -= 1
-                            if depth == 0:
-                                body_end = scan
-                                end_after = g2[1]
-                                break
-                            scan = g2[1]
-                            continue
-                    scan += 1
-
-                if body_end != -1:
-                    _flush_buf()
-                    body = tex[body_start:body_end]
-                    after = end_after
-
-                    # If we absorbed a leading \left<delim>, consume matching \right<delim>
-                    if left_override is not None:
-                        rj = after
-                        while rj < n and tex[rj].isspace():
-                            rj += 1
-                        if tex.startswith(r"\right", rj) and (
-                            rj + 6 == n or not tex[rj + 6].isalpha()
-                        ):
-                            rk = rj + 6
-                            while rk < n and tex[rk].isspace():
-                                rk += 1
-                            for cand in (r"\Vert", r"\|", r"\}", "]", ")", "|", "."):
-                                if tex.startswith(cand, rk):
-                                    after = rk + len(cand)
-                                    break
-
-                    # Consume optional post-matrix ^sup / _sub scripts
-                    sup_tex = ""
-                    sub_tex = ""
-                    for _ in range(2):
-                        sj = after
-                        while sj < n and tex[sj].isspace():
-                            sj += 1
-                        if sj < n and tex[sj] in ("^", "_"):
-                            op = tex[sj]
-                            atom = _read_script_atom(tex, sj + 1)
-                            if atom is not None:
-                                if op == "^" and not sup_tex:
-                                    sup_tex, after = atom
-                                    continue
-                                if op == "_" and not sub_tex:
-                                    sub_tex, after = atom
-                                    continue
+        if brace_depth == 0:
+            # Check for optional \left<delim> immediately preceding a delimiterless
+            # matrix environment (array, matrix, smallmatrix, aligned) with a matching
+            # \right<delim> immediately after \end{...}.
+            left_override: str | None = None
+            left_delim_tok = ""
+            env_start = i
+            if tex.startswith(r"\left", i) and (i + 5 == n or not tex[i + 5].isalpha()):
+                j = i + 5
+                while j < n and tex[j].isspace():
+                    j += 1
+                delim_tok = ""
+                for cand in (r"\Vert", r"\|", r"\{", "[", "(", "|", "."):
+                    if tex.startswith(cand, j):
+                        delim_tok = cand
+                        j += len(cand)
                         break
+                if delim_tok:
+                    k = j
+                    while k < n and tex[k].isspace():
+                        k += 1
+                    if tex.startswith(r"\begin{", k):
+                        cand_name_grp = _read_braced_group(tex, k + 6)
+                        if (
+                            cand_name_grp is not None
+                            and cand_name_grp[0].strip() in _DELIMITERLESS_MATRIX_ENVS
+                        ):
+                            left_override = _LEFT_DELIM_TO_BRACKETS.get(delim_tok)
+                            left_delim_tok = delim_tok
+                            env_start = k
 
-                    col_aligns: list[str] = []
-                    vdividers: list[int] = []
-                    if env_name == "array":
-                        spec_grp = _read_braced_group(body, 0)
-                        if spec_grp is not None:
-                            col_aligns, vdividers = _parse_array_col_spec(spec_grp[0])
-                            body = body[spec_grp[1] :]
+            if tex.startswith(r"\begin{", env_start):
+                name_grp = _read_braced_group(tex, env_start + 6)
+                if name_grp is not None and name_grp[0].strip() in _MATRIX_ENV_BRACKETS:
+                    env_name = name_grp[0].strip()
+                    scan = name_grp[1]
+                    depth = 1
+                    body_start = scan
+                    body_end = -1
+                    end_after = -1
+                    while scan < n:
+                        if tex.startswith(r"\begin{", scan):
+                            g2 = _read_braced_group(tex, scan + 6)
+                            if g2 is not None:
+                                depth += 1
+                                scan = g2[1]
+                                continue
+                        elif tex.startswith(r"\end{", scan):
+                            g2 = _read_braced_group(tex, scan + 4)
+                            if g2 is not None:
+                                depth -= 1
+                                if depth == 0:
+                                    body_end = scan
+                                    end_after = g2[1]
+                                    break
+                                scan = g2[1]
+                                continue
+                        scan += 1
 
-                    brackets = (
-                        left_override
-                        if left_override is not None
-                        else _MATRIX_ENV_BRACKETS[env_name]
-                    )
+                    if body_end != -1:
+                        after = end_after
+                        matched_right_delim = ""
+                        if left_override is not None:
+                            rj = after
+                            while rj < n and tex[rj].isspace():
+                                rj += 1
+                            if tex.startswith(r"\right", rj) and (
+                                rj + 6 == n or not tex[rj + 6].isalpha()
+                            ):
+                                rk = rj + 6
+                                while rk < n and tex[rk].isspace():
+                                    rk += 1
+                                for cand in (
+                                    r"\Vert",
+                                    r"\|",
+                                    r"\}",
+                                    "]",
+                                    ")",
+                                    "|",
+                                    ".",
+                                ):
+                                    if tex.startswith(cand, rk):
+                                        matched_right_delim = cand
+                                        after = rk + len(cand)
+                                        break
+                        # If a leading \left was tentatively matched but no closing
+                        # \right immediately follows \end{...}, do not absorb \left.
+                        if left_override is not None and not matched_right_delim:
+                            buf.append(tex[i])
+                            i += 1
+                            continue
+
+                        _flush_buf()
+                        body = tex[body_start:body_end]
+
+                        # Consume optional post-matrix ^sup / _sub scripts
+                        sup_tex = ""
+                        sub_tex = ""
+                        for _ in range(2):
+                            sj = after
+                            while sj < n and tex[sj].isspace():
+                                sj += 1
+                            if sj < n and tex[sj] in ("^", "_"):
+                                op = tex[sj]
+                                atom = _read_script_atom(tex, sj + 1)
+                                if atom is not None:
+                                    if op == "^" and not sup_tex:
+                                        sup_tex, after = atom
+                                        continue
+                                    if op == "_" and not sub_tex:
+                                        sub_tex, after = atom
+                                        continue
+                            break
+
+                        col_aligns: list[str] = []
+                        vdividers: list[int] = []
+                        if env_name == "array":
+                            spec_grp = _read_braced_group(body, 0)
+                            if spec_grp is not None:
+                                col_aligns, vdividers = _parse_array_col_spec(
+                                    spec_grp[0]
+                                )
+                                body = body[spec_grp[1] :]
+
+                        if left_override is not None:
+                            if left_delim_tok == r"\{" and matched_right_delim == ".":
+                                brackets = "cases"
+                            else:
+                                brackets = left_override
+                        else:
+                            brackets = _MATRIX_ENV_BRACKETS[env_name]
+                        tokens.append(
+                            {
+                                "kind": "env",
+                                "env": env_name,
+                                "brackets": brackets,
+                                "rows": _split_top_level_matrix_rows(body),
+                                "col_aligns": col_aligns,
+                                "vdividers": vdividers,
+                                "sup": sup_tex,
+                                "sub": sub_tex,
+                            }
+                        )
+                        i = after
+                        continue
+
+            if tex.startswith(r"\underbrace", i) and (
+                i + 11 == n or not tex[i + 11].isalpha()
+            ):
+                expr_grp = _read_braced_group(tex, i + 11)
+                if expr_grp is not None:
+                    expr_tex, after = expr_grp
+                    lbl_tex = ""
+                    sj = after
+                    while sj < n and tex[sj].isspace():
+                        sj += 1
+                    if sj < n and tex[sj] == "_":
+                        atom = _read_script_atom(tex, sj + 1)
+                        if atom is not None:
+                            lbl_tex, after = atom
+                    _flush_buf()
                     tokens.append(
                         {
-                            "kind": "env",
-                            "env": env_name,
-                            "brackets": brackets,
-                            "rows": _split_top_level_matrix_rows(body),
-                            "col_aligns": col_aligns,
-                            "vdividers": vdividers,
-                            "sup": sup_tex,
-                            "sub": sub_tex,
+                            "kind": "underbrace",
+                            "expr": expr_tex.strip(),
+                            "label": lbl_tex.strip(),
                         }
                     )
                     i = after
                     continue
 
-        if tex.startswith(r"\underbrace", i) and (
-            i + 11 == n or not tex[i + 11].isalpha()
-        ):
-            expr_grp = _read_braced_group(tex, i + 11)
-            if expr_grp is not None:
-                expr_tex, after = expr_grp
-                lbl_tex = ""
-                sj = after
-                while sj < n and tex[sj].isspace():
-                    sj += 1
-                if sj < n and tex[sj] == "_":
-                    atom = _read_script_atom(tex, sj + 1)
-                    if atom is not None:
-                        lbl_tex, after = atom
-                _flush_buf()
-                tokens.append(
-                    {
-                        "kind": "underbrace",
-                        "expr": expr_tex.strip(),
-                        "label": lbl_tex.strip(),
-                    }
-                )
-                i = after
-                continue
-
+        if tex[i] == "\\" and i + 1 < n and tex[i + 1] in ("{", "}", "\\"):
+            buf.append(tex[i : i + 2])
+            i += 2
+            continue
+        if tex[i] == "{":
+            brace_depth += 1
+        elif tex[i] == "}":
+            brace_depth = max(0, brace_depth - 1)
         buf.append(tex[i])
         i += 1
 
@@ -1300,12 +1358,16 @@ def render_latex_qimage(
     key = (str(tex), int(font_size), str(color), int(dpi))
     cached = _LATEX_CACHE.get(key)
     if cached is not None:
+        _LATEX_CACHE.move_to_end(key)
         return cached
 
     img, _axis = _render_latex_with_axis(
         str(tex), font_size=int(font_size), color=str(color), dpi=int(dpi)
     )
     _LATEX_CACHE[key] = img
+    _LATEX_CACHE.move_to_end(key)
+    while len(_LATEX_CACHE) > _LATEX_CACHE_MAX_SIZE:
+        _LATEX_CACHE.popitem(last=False)
     return img
 
 

@@ -454,8 +454,9 @@ def _resolve_palette(palette: Any = None):
 def _split_inline_math_tokens(line: str) -> list[tuple[str, str]]:
     """Split a single line into ``('text', ...)`` and ``('math', tex)`` tokens.
 
-    Unescaped ``$...$`` spans become inline LaTeX math tokens; ``\\$`` renders as
-    a literal dollar sign. Unclosed trailing ``$`` stays plain text safely.
+    Unescaped ``$...$`` and ``$$...$$`` spans become inline LaTeX math tokens;
+    ``\\$`` renders as a literal dollar sign. Unclosed trailing delimiters stay
+    plain text safely.
     """
     tokens: list[tuple[str, str]] = []
     buf: list[str] = []
@@ -467,23 +468,35 @@ def _split_inline_math_tokens(line: str) -> list[tuple[str, str]]:
             i += 2
             continue
         if line[i] == "$":
-            # Look ahead for matching unescaped closing "$"
-            j = i + 1
+            is_display = i + 1 < n and line[i + 1] == "$"
+            delim_len = 2 if is_display else 1
+            j = i + delim_len
             found = -1
             while j < n:
                 if line[j] == "\\" and j + 1 < n and line[j + 1] == "$":
                     j += 2
                     continue
-                if line[j] == "$":
-                    found = j
-                    break
+                if is_display:
+                    if line[j] == "$" and j + 1 < n and line[j + 1] == "$":
+                        found = j
+                        break
+                else:
+                    if line[j] == "$":
+                        found = j
+                        break
                 j += 1
-            if found != -1 and found > i + 1:
-                if buf:
-                    tokens.append(("text", "".join(buf)))
-                    buf.clear()
-                tokens.append(("math", line[i + 1 : found].strip()))
-                i = found + 1
+            if found != -1 and found > i + delim_len:
+                inner = line[i + delim_len : found].strip()
+                if inner:
+                    if buf:
+                        tokens.append(("text", "".join(buf)))
+                        buf.clear()
+                    tokens.append(("math", inner))
+                    i = found + delim_len
+                    continue
+            if is_display:
+                buf.append("$$")
+                i += 2
                 continue
         buf.append(line[i])
         i += 1

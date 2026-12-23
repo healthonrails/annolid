@@ -13,6 +13,18 @@ if TYPE_CHECKING:
 
 
 TIFF_SUFFIXES = {".tif", ".tiff", ".ome.tif", ".ome.tiff", ".btf", ".tf8"}
+OPENSLIDE_NATIVE_SUFFIXES = {
+    ".svs",
+    ".ndpi",
+    ".vms",
+    ".vmu",
+    ".scn",
+    ".mrxs",
+    ".svslide",
+    ".bif",
+    ".qptiff",
+}
+OPENSLIDE_SUFFIXES = TIFF_SUFFIXES | OPENSLIDE_NATIVE_SUFFIXES
 
 
 def normalize_suffixes(path: Path) -> set[str]:
@@ -27,26 +39,48 @@ def is_large_tiff_path(path: str | Path) -> bool:
     return bool(normalize_suffixes(Path(path)) & TIFF_SUFFIXES)
 
 
-def normalize_array_to_uint8(array: np.ndarray) -> np.ndarray:
+def is_openslide_path(path: str | Path) -> bool:
+    return bool(normalize_suffixes(Path(path)) & OPENSLIDE_SUFFIXES)
+
+
+def normalize_array_to_uint8(
+    array: np.ndarray,
+    *,
+    vmin: float | None = None,
+    vmax: float | None = None,
+) -> np.ndarray:
     arr = np.asarray(array)
-    if arr.dtype == np.uint8:
+    if arr.dtype == np.uint8 and vmin is None and vmax is None:
         return arr
-    if arr.dtype == np.bool_:
+    if arr.dtype == np.bool_ and vmin is None and vmax is None:
         return arr.astype(np.uint8) * 255
     arr_f32 = arr.astype(np.float32)
     finite_mask = np.isfinite(arr_f32)
     if not np.any(finite_mask):
         return np.zeros(arr.shape, dtype=np.uint8)
     finite = arr_f32[finite_mask]
-    low = float(finite.min())
-    high = float(finite.max())
+    low = (
+        float(vmin)
+        if vmin is not None and np.isfinite(float(vmin))
+        else float(finite.min())
+    )
+    high = (
+        float(vmax)
+        if vmax is not None and np.isfinite(float(vmax))
+        else float(finite.max())
+    )
     if high <= low:
         return np.zeros(arr.shape, dtype=np.uint8)
     clean = np.where(finite_mask, arr_f32, low)
     return np.clip((clean - low) * 255.0 / (high - low), 0, 255).astype(np.uint8)
 
 
-def array_to_qimage(array: np.ndarray) -> QtGui.QImage:
+def array_to_qimage(
+    array: np.ndarray,
+    *,
+    vmin: float | None = None,
+    vmax: float | None = None,
+) -> QtGui.QImage:
     from qtpy import QtGui
 
     arr = np.asarray(array)
@@ -63,7 +97,7 @@ def array_to_qimage(array: np.ndarray) -> QtGui.QImage:
     if width <= 0 or height <= 0:
         return QtGui.QImage()
 
-    arr = np.ascontiguousarray(normalize_array_to_uint8(arr))
+    arr = np.ascontiguousarray(normalize_array_to_uint8(arr, vmin=vmin, vmax=vmax))
     buffer = arr.tobytes()
     if mode == "L":
         qimage = QtGui.QImage(

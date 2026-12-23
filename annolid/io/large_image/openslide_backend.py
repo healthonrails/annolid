@@ -12,7 +12,7 @@ from .base import (
     LargeImageLoadResult,
     LargeImageMetadata,
 )
-from .common import array_to_qimage, is_large_tiff_path
+from .common import array_to_qimage, is_openslide_path
 
 logger = logging.getLogger(__name__)
 
@@ -39,7 +39,7 @@ class OpenSlideBackend(LargeImageBackend):
         return openslide
 
     def can_handle(self, path: Path) -> bool:
-        if not is_large_tiff_path(path):
+        if not is_openslide_path(path):
             return False
         try:
             openslide = self._import_openslide()

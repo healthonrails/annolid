@@ -153,8 +153,8 @@ class AnnolidVideoStudioTool(FunctionTool):
                 },
                 "renderer": {
                     "type": "string",
-                    "enum": ["auto", "qt", "ffmpeg"],
-                    "description": "Caption renderer (for burn_captions).",
+                    "enum": ["auto", "pillow", "qt", "ffmpeg"],
+                    "description": "Caption renderer (for burn_captions; thread-safe Pillow fallback when libass is unavailable).",
                 },
                 "title_banner": {
                     "type": "string",

@@ -410,6 +410,44 @@ def _safe_filename_component(raw: str, fallback: str) -> str:
     return cleaned or fallback
 
 
+def _normalize_beat_peak(samples, target_peak: float = 0.90):
+    import numpy as np
+
+    wav = np.asarray(samples, dtype=np.float32).reshape(-1)
+    if wav.size == 0:
+        return wav
+    peak = float(np.max(np.abs(wav)))
+    if peak > 1e-6:
+        return (wav * (float(target_peak) / peak)).astype(np.float32)
+    return wav
+
+
+def _effective_voice_signature(
+    resolved_settings: Mapping[str, Any],
+    *,
+    silent: bool,
+) -> dict[str, Any]:
+    """Canonical effective TTS voice settings fingerprint for cache validation."""
+    if silent:
+        return {"silent": True, "engine": "silent"}
+    return {
+        "silent": False,
+        "engine": str(resolved_settings.get("engine", "")),
+        "voice": str(resolved_settings.get("voice", "")),
+        "pocket_voice": str(resolved_settings.get("pocket_voice", "")),
+        "pocket_prompt_path": str(resolved_settings.get("pocket_prompt_path", "")),
+        "chatterbox_voice_path": str(
+            resolved_settings.get("chatterbox_voice_path", "")
+        ),
+        "chatterbox_prompt_path": str(
+            resolved_settings.get("chatterbox_prompt_path", "")
+        ),
+        "speed": resolved_settings.get("speed"),
+        "pocket_speed": resolved_settings.get("pocket_speed"),
+        "lang": str(resolved_settings.get("lang", "")),
+    }
+
+
 def _beat_audio_hash(
     spoken: str,
     resolved_settings: Mapping[str, Any],
@@ -419,17 +457,7 @@ def _beat_audio_hash(
     """Stable content hash for per-beat TTS audio caching."""
     payload = {
         "spoken": str(spoken),
-        "silent": bool(silent),
-        "engine": str(resolved_settings.get("engine", "")),
-        "voice": str(resolved_settings.get("voice", "")),
-        "pocket_voice": str(resolved_settings.get("pocket_voice", "")),
-        "pocket_prompt_path": str(resolved_settings.get("pocket_prompt_path", "")),
-        "chatterbox_prompt_path": str(
-            resolved_settings.get("chatterbox_prompt_path", "")
-        ),
-        "speed": resolved_settings.get("speed"),
-        "pocket_speed": resolved_settings.get("pocket_speed"),
-        "lang": str(resolved_settings.get("lang", "")),
+        **_effective_voice_signature(resolved_settings, silent=silent),
     }
     raw = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:20]
@@ -491,6 +519,8 @@ def _load_existing_timeline(
     expected_spoken: Mapping[tuple[str, str], str] | None = None,
     expected_beat_hashes: Mapping[tuple[str, str], str] | None = None,
     expected_silent: bool | None = None,
+    expected_add_chimes: bool | None = None,
+    expected_voice_settings: Mapping[str, Any] | None = None,
 ) -> BeatNarrationResult | None:
     vo_dir = out_root / "voiceover"
     timeline_path = vo_dir / "timeline.json"
@@ -501,9 +531,23 @@ def _load_existing_timeline(
     except (OSError, json.JSONDecodeError):
         return None
 
-    if expected_silent is not None:
-        is_stored_silent = str(timeline.get("engine") or "").strip().lower() == "silent"
-        if is_stored_silent != bool(expected_silent):
+    is_stored_silent = str(timeline.get("engine") or "").strip().lower() == "silent"
+    if expected_silent is not None and is_stored_silent != bool(expected_silent):
+        return None
+
+    if expected_add_chimes is not None:
+        stored_chimes = timeline.get("add_chimes")
+        if stored_chimes is None or bool(stored_chimes) != bool(expected_add_chimes):
+            return None
+
+    if expected_voice_settings is not None:
+        exp_sig = _effective_voice_signature(
+            expected_voice_settings, silent=bool(expected_silent)
+        )
+        stored_sig = _effective_voice_signature(
+            dict(timeline.get("settings_used") or {}), silent=is_stored_silent
+        )
+        if exp_sig != stored_sig:
             return None
 
     t_scenes = list(timeline.get("scenes") or [])
@@ -512,24 +556,55 @@ def _load_existing_timeline(
     for sc_spec, sc_data in zip(scenes, t_scenes):
         if sc_data.get("id") != sc_spec.id:
             return None
+        if str(sc_data.get("chapter_title") or "") != str(sc_spec.chapter_title):
+            return None
+        if str(sc_data.get("short_tab") or "") != str(sc_spec.short_tab):
+            return None
+        stored_lead = sc_data.get("lead_in_s")
+        if (
+            stored_lead is None
+            or abs(float(stored_lead) - float(sc_spec.lead_in_s)) > 1e-3
+        ):
+            return None
+        stored_tail = sc_data.get("tail_pad_s")
+        if (
+            stored_tail is None
+            or abs(float(stored_tail) - float(sc_spec.tail_pad_s)) > 1e-3
+        ):
+            return None
+        stored_chime_freq = sc_data.get("chime_freq")
+        if (stored_chime_freq is None) != (sc_spec.chime_freq is None):
+            return None
+        if (
+            stored_chime_freq is not None
+            and sc_spec.chime_freq is not None
+            and abs(float(stored_chime_freq) - float(sc_spec.chime_freq)) > 1e-3
+        ):
+            return None
         t_beats = list(sc_data.get("beats") or [])
         b_ids = [b.get("id") for b in t_beats]
         if b_ids != [b.id for b in sc_spec.beats]:
             return None
         for b_spec, b_data in zip(sc_spec.beats, t_beats):
+            if str(b_data.get("caption") or "") != str(b_spec.caption):
+                return None
+            stored_pause = b_data.get("pause_after_s")
+            if (
+                stored_pause is None
+                or abs(float(stored_pause) - float(b_spec.pause_after_s)) > 1e-3
+            ):
+                return None
             if expected_spoken is not None:
                 exp_tts = expected_spoken.get((sc_spec.id, b_spec.id))
                 stored_tts = b_data.get("tts")
-                if (
-                    exp_tts is not None
-                    and stored_tts is not None
-                    and str(stored_tts) != exp_tts
+                if exp_tts is not None and (
+                    stored_tts is None or str(stored_tts) != exp_tts
                 ):
                     return None
             if expected_beat_hashes is not None:
                 stored_hash = str(b_data.get("beat_hash") or "").strip()
                 exp_hash = expected_beat_hashes.get((sc_spec.id, b_spec.id))
-                if stored_hash and exp_hash and stored_hash != exp_hash:
+                if exp_hash and stored_hash != exp_hash:
                     return None
 
     master_rel = str(timeline.get("master_audio") or "voiceover/master_audio.wav")
@@ -623,6 +698,7 @@ def synthesize_beat_narration(
             out_root,
             expected_spoken=spoken_only_map,
             expected_silent=silent,
+            expected_add_chimes=add_chimes,
         )
         if existing is not None:
             return existing
@@ -658,6 +734,8 @@ def synthesize_beat_narration(
             expected_spoken=spoken_only_map,
             expected_beat_hashes=expected_hashes,
             expected_silent=silent,
+            expected_add_chimes=add_chimes,
+            expected_voice_settings=resolved_settings,
         )
         if existing is not None:
             return existing
@@ -750,12 +828,14 @@ def synthesize_beat_narration(
         for b_idx, (beat, spoken, bhash, wav, _bsr) in enumerate(sc_beats_audio):
             safe_beat_id = _safe_filename_component(beat.id, f"b{b_idx + 1}")
             beat_path = beats_dir / f"{safe_sc_id}_{safe_beat_id}.wav"
+            if not silent:
+                wav = _normalize_beat_peak(wav, target_peak=0.90)
             write_wav_file(
                 beat_path,
                 wav,
                 sr,
                 channels=1,
-                normalize_peak=None if silent else 0.90,
+                normalize_peak=None,
             )
 
             b_start_s = cursor_samples / float(sr)
@@ -772,6 +852,7 @@ def synthesize_beat_narration(
                 "local_start_s": round(b_start_s - sc_start_s, 4),
                 "local_end_s": round(b_end_s - sc_start_s, 4),
                 "duration_s": round(b_end_s - b_start_s, 4),
+                "pause_after_s": round(float(beat.pause_after_s), 4),
                 "caption": beat.caption,
                 "tts": spoken,
             }
@@ -798,6 +879,9 @@ def synthesize_beat_narration(
             "id": sc.id,
             "chapter_title": sc.chapter_title,
             "short_tab": sc.short_tab,
+            "lead_in_s": round(float(sc.lead_in_s), 4),
+            "tail_pad_s": round(float(sc.tail_pad_s), 4),
+            "chime_freq": (float(sc.chime_freq) if sc.chime_freq is not None else None),
             "start_s": round(sc_start_s, 4),
             "end_s": round(sc_end_s, 4),
             "duration_s": round(sc_end_s - sc_start_s, 4),
@@ -847,6 +931,7 @@ def synthesize_beat_narration(
         "voice": active_voice,
         "speed": active_speed,
         "lang": resolved_settings.get("lang", "en-us"),
+        "add_chimes": bool(add_chimes),
         "voice_description": voice_desc,
         "settings_used": resolved_settings,
         "sample_rate": sr,

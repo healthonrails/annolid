@@ -138,6 +138,7 @@ class AsyncRemoteVideoPlayer(NetworkProtocolHandler):
 
     async def _listen_for_messages(self) -> None:
         """Listen for incoming messages with robust error handling."""
+        cancelled = False
         try:
             while self._is_active and self.reader and not self.reader.at_eof():
                 try:
@@ -173,11 +174,13 @@ class AsyncRemoteVideoPlayer(NetworkProtocolHandler):
                     logger.info("Remote connection closed")
                     break
         except asyncio.CancelledError:
+            cancelled = True
             raise
         except Exception as e:
             logger.error(f"Listener error: {e}", exc_info=True)
         finally:
-            await self.disconnect()
+            if not cancelled and self._is_active:
+                await self.disconnect()
 
     async def _handle_message(self, msg: str, value: Any) -> None:
         """Handle incoming remote server messages."""
@@ -304,6 +307,7 @@ class AsyncRemoteVideoPlayer(NetworkProtocolHandler):
 
     async def disconnect(self) -> None:
         """Disconnect with proper cleanup, safely handling calls from the listener task."""
+        current_task = asyncio.current_task()
         async with self._connection_lock:
             if (
                 not self._is_active
@@ -313,20 +317,21 @@ class AsyncRemoteVideoPlayer(NetworkProtocolHandler):
                 return
 
             self._is_active = False
-
             listener_task = self._listener_task
             self._listener_task = None
-            current_task = asyncio.current_task()
-            if listener_task is not None and listener_task is not current_task:
-                listener_task.cancel()
-                try:
-                    await listener_task
-                except asyncio.CancelledError:
-                    pass
 
-            await self._cleanup_connection()
-            await self._clear_frame_queue()
-            logger.info("Remote video player disconnected")
+        if listener_task is not None and listener_task is not current_task:
+            listener_task.cancel()
+            try:
+                await listener_task
+            except asyncio.CancelledError:
+                pass
+
+        async with self._connection_lock:
+            if not self._is_active:
+                await self._cleanup_connection()
+                await self._clear_frame_queue()
+                logger.info("Remote video player disconnected")
 
 
 class CameraSource:
