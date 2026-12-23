@@ -106,6 +106,7 @@ class TiffFileBackend(LargeImageBackend):
         self._cache_lock = threading.RLock()
         self._memmap_failure_logged_levels: set[int] = set()
         self._zarr_failed_levels: set[int] = set()
+        self._tile_read_failed_levels: set[int] = set()
 
     def can_handle(self, path: Path) -> bool:
         if not is_large_tiff_path(path):
@@ -458,6 +459,186 @@ class TiffFileBackend(LargeImageBackend):
             return None
         return _normalize_tiff_array_axes(chunk, tail_axes)
 
+    def _read_region_via_tiles(
+        self, x: int, y: int, w: int, h: int, level: int = 0
+    ) -> np.ndarray | None:
+        with self._cache_lock:
+            if level in self._tile_read_failed_levels:
+                return None
+        path = self._require_path()
+        try:
+            import tifffile
+
+            with tifffile.TiffFile(path) as tif:
+                series = tif.series[0] if tif.series else None
+                if series is None:
+                    with self._cache_lock:
+                        self._tile_read_failed_levels.add(level)
+                    return None
+                target = self._series_level(series, level=level)
+                pages = list(getattr(target, "pages", []) or [])
+                if len(pages) != 1 or pages[0] is None:
+                    with self._cache_lock:
+                        self._tile_read_failed_levels.add(level)
+                    return None
+                page = pages[0]
+                keyframe = getattr(page, "keyframe", page)
+                if not bool(getattr(keyframe, "is_tiled", False)):
+                    with self._cache_lock:
+                        self._tile_read_failed_levels.add(level)
+                    return None
+                if getattr(keyframe, "jpegheader", None) is not None and 273 in getattr(
+                    page, "tags", {}
+                ):
+                    with self._cache_lock:
+                        self._tile_read_failed_levels.add(level)
+                    return None
+                shaped = getattr(keyframe, "shaped", None)
+                dtype = getattr(keyframe, "dtype", None)
+                if (
+                    not isinstance(shaped, tuple)
+                    or len(shaped) != 5
+                    or 0 in shaped
+                    or dtype is None
+                ):
+                    with self._cache_lock:
+                        self._tile_read_failed_levels.add(level)
+                    return None
+                implanes, imdepth, imlength, imwidth, contig_samples = (
+                    int(v) for v in shaped
+                )
+                tile_w = int(getattr(keyframe, "tilewidth", 0) or 0)
+                tile_h = int(getattr(keyframe, "tilelength", 0) or 0)
+                tile_d = int(getattr(keyframe, "tiledepth", 1) or 1)
+                planarconfig = int(getattr(keyframe, "planarconfig", 1) or 1)
+                if (
+                    imdepth != 1
+                    or tile_d != 1
+                    or tile_w <= 0
+                    or tile_h <= 0
+                    or self._normalized_level_shape(series, level=level)
+                    != (imwidth, imlength)
+                ):
+                    with self._cache_lock:
+                        self._tile_read_failed_levels.add(level)
+                    return None
+                if planarconfig == 1 and implanes == 1:
+                    channels = contig_samples
+                elif (
+                    planarconfig == 2 and contig_samples == 1 and implanes in (1, 3, 4)
+                ):
+                    channels = implanes
+                else:
+                    with self._cache_lock:
+                        self._tile_read_failed_levels.add(level)
+                    return None
+                offsets = getattr(page, "dataoffsets", None)
+                bytecounts = getattr(page, "databytecounts", None)
+                n_x = (imwidth + tile_w - 1) // tile_w
+                n_y = (imlength + tile_h - 1) // tile_h
+                expected_tiles = implanes * n_y * n_x
+                if (
+                    not offsets
+                    or not bytecounts
+                    or len(offsets) != expected_tiles
+                    or len(bytecounts) != expected_tiles
+                ):
+                    with self._cache_lock:
+                        self._tile_read_failed_levels.add(level)
+                    return None
+
+                x0 = max(0, int(x))
+                y0 = max(0, int(y))
+                x1 = min(int(x + w), imwidth)
+                y1 = min(int(y + h), imlength)
+                if x1 <= x0 or y1 <= y0:
+                    if channels > 1:
+                        return np.zeros((0, 0, channels), dtype=dtype)
+                    return np.zeros((0, 0), dtype=dtype)
+
+                nodata = getattr(keyframe, "nodata", 0)
+                fill_value = 0 if nodata is None else nodata
+                out_shape = (
+                    (y1 - y0, x1 - x0, channels) if channels > 1 else (y1 - y0, x1 - x0)
+                )
+                out = np.full(out_shape, fill_value, dtype=dtype)
+
+                tx0 = x0 // tile_w
+                tx1 = (x1 - 1) // tile_w + 1
+                ty0 = y0 // tile_h
+                ty1 = (y1 - 1) // tile_h + 1
+
+                decodeargs: dict[str, Any] = {}
+                if getattr(keyframe, "compression", 1) in {6, 7, 34892, 33007}:
+                    decodeargs["jpegtables"] = getattr(page, "jpegtables", None)
+                    decodeargs["jpegheader"] = getattr(keyframe, "jpegheader", None)
+
+                decode_fn = keyframe.decode
+                fh = page.parent.filehandle
+                for plane_idx in range(implanes):
+                    plane_base = plane_idx * n_y * n_x
+                    for ty in range(ty0, ty1):
+                        row_base = plane_base + ty * n_x
+                        for tx in range(tx0, tx1):
+                            seg_idx = row_base + tx
+                            offset = int(offsets[seg_idx])
+                            bytecount = int(bytecounts[seg_idx])
+                            if offset <= 0 or bytecount <= 0:
+                                continue
+                            with fh.lock:
+                                fh.seek(offset)
+                                raw = fh.read(bytecount)
+                            seg_arr, seg_indices, _seg_shape = decode_fn(
+                                raw, seg_idx, **decodeargs
+                            )
+                            if seg_arr is None:
+                                continue
+                            if seg_arr.ndim != 4 or seg_arr.shape[0] < 1:
+                                raise ValueError(
+                                    f"Unexpected decoded TIFF tile shape: {seg_arr.shape}"
+                                )
+                            seg_y = int(seg_indices[2])
+                            seg_x = int(seg_indices[3])
+                            seg_h = min(int(seg_arr.shape[1]), imlength - seg_y)
+                            seg_w = min(int(seg_arr.shape[2]), imwidth - seg_x)
+                            iy0 = max(y0, seg_y)
+                            iy1 = min(y1, seg_y + seg_h)
+                            ix0 = max(x0, seg_x)
+                            ix1 = min(x1, seg_x + seg_w)
+                            if iy1 <= iy0 or ix1 <= ix0:
+                                continue
+                            patch = seg_arr[
+                                0,
+                                iy0 - seg_y : iy1 - seg_y,
+                                ix0 - seg_x : ix1 - seg_x,
+                                :,
+                            ]
+                            if channels == 1:
+                                out[iy0 - y0 : iy1 - y0, ix0 - x0 : ix1 - x0] = patch[
+                                    :, :, 0
+                                ]
+                            elif planarconfig == 1:
+                                out[iy0 - y0 : iy1 - y0, ix0 - x0 : ix1 - x0, :] = patch
+                            else:
+                                out[
+                                    iy0 - y0 : iy1 - y0,
+                                    ix0 - x0 : ix1 - x0,
+                                    plane_idx,
+                                ] = patch[:, :, 0]
+                return out
+        except IndexError:
+            raise
+        except Exception as exc:
+            with self._cache_lock:
+                self._tile_read_failed_levels.add(level)
+            logger.debug(
+                "Large TIFF direct tile read unavailable path=%s level=%d reason=%s",
+                str(path),
+                int(level),
+                str(exc),
+            )
+            return None
+
     def _thumbnail_array_via_zarr(self, level: int, max_size: int) -> np.ndarray | None:
         entry = self._zarr_level_entry(level=level)
         if entry is None:
@@ -706,6 +887,9 @@ class TiffFileBackend(LargeImageBackend):
                 zarr_region = self._read_region_via_zarr(x, y, w, h, level=level)
                 if zarr_region is not None:
                     return zarr_region
+                tiled_region = self._read_region_via_tiles(x, y, w, h, level=level)
+                if tiled_region is not None:
+                    return tiled_region
                 image = self._decoded_level_array(level=level)
         x0 = max(0, int(x))
         y0 = max(0, int(y))
@@ -809,6 +993,7 @@ class TiffFileBackend(LargeImageBackend):
             self._raw_level_memmap_cache.clear()
             self._level_zarr_cache.clear()
             self._zarr_failed_levels.clear()
+            self._tile_read_failed_levels.clear()
             self._level_shapes_cache.clear()
             self._page_shapes_cache.clear()
             del cached_arrays

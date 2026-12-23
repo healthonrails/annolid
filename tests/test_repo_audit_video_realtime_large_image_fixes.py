@@ -1112,7 +1112,50 @@ def test_multi_ifd_pyramidal_tiff_and_zarr_chunk_reader_and_bounded_cache(
     assert sniffed["page_count"] == 1
     assert sniffed["is_pyramidal"] is True
 
-    # 2. Bounded fallback level cache does not cache oversized arrays
+    # 2. Pure-tifffile tiled reader works even when optional zarr is unavailable
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, "zarr", None)
+        with TiffFileBackend(pyr_path) as no_zarr_backend:
+            # Cross-tile region on level 0 and clamped edge region on level 1
+            cross = no_zarr_backend.read_region(48, 50, 40, 36, level=0)
+            assert np.array_equal(cross, lvl0[50:86, 48:88])
+            assert 0 not in no_zarr_backend._level_array_cache
+
+            edge_l1 = no_zarr_backend.read_region(110, 100, 40, 50, level=1)
+            assert np.array_equal(edge_l1, lvl1[100:128, 110:128])
+            assert 1 not in no_zarr_backend._level_array_cache
+
+        # Planar RGB (planarconfig='separate') and non-tile-aligned 16-bit grayscale
+        planar_path = tmp_path / "planar_tiled.tif"
+        planar_arr = np.arange(3 * 130 * 150, dtype=np.uint8).reshape(3, 130, 150)
+        with tifffile.TiffWriter(planar_path) as tw:
+            tw.write(
+                planar_arr,
+                tile=(64, 64),
+                compression="zlib",
+                planarconfig="separate",
+            )
+        with TiffFileBackend(planar_path) as planar_backend:
+            reg_planar = planar_backend.read_region(50, 60, 110, 80, level=0)
+            expected_planar = np.moveaxis(planar_arr[:, 60:130, 50:150], 0, -1)
+            assert np.array_equal(reg_planar, expected_planar)
+            assert 0 not in planar_backend._level_array_cache
+
+        gray16_path = tmp_path / "gray16_tiled.tif"
+        gray16_arr = np.arange(130 * 150, dtype=np.uint16).reshape(130, 150)
+        with tifffile.TiffWriter(gray16_path) as tw:
+            tw.write(gray16_arr, tile=(64, 64), compression="zlib")
+        with TiffFileBackend(gray16_path) as gray16_backend:
+            reg_gray = gray16_backend.read_region(55, 62, 100, 75, level=0)
+            assert reg_gray.dtype == np.uint16
+            assert np.array_equal(reg_gray, gray16_arr[62:130, 55:150])
+            assert 0 not in gray16_backend._level_array_cache
+            # Out-of-bounds read returns empty 2D array with matching dtype
+            empty_gray = gray16_backend.read_region(200, 200, 16, 16, level=0)
+            assert empty_gray.shape == (0, 0)
+            assert empty_gray.dtype == np.uint16
+
+    # 3. Bounded fallback level cache does not cache oversized arrays
     with TiffFileBackend(pyr_path, max_level_cache_bytes=1024) as small_cache_backend:
         monkeypatch.setattr(
             small_cache_backend, "_memmap_level_array", lambda level=0: None
@@ -1120,6 +1163,11 @@ def test_multi_ifd_pyramidal_tiff_and_zarr_chunk_reader_and_bounded_cache(
         monkeypatch.setattr(
             small_cache_backend,
             "_read_region_via_zarr",
+            lambda *a, **k: None,
+        )
+        monkeypatch.setattr(
+            small_cache_backend,
+            "_read_region_via_tiles",
             lambda *a, **k: None,
         )
         reg2 = small_cache_backend.read_region(0, 0, 16, 16, level=0)
