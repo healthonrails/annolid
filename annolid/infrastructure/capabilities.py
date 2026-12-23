@@ -527,7 +527,7 @@ CAPABILITIES: dict[str, RuntimeCapability] = {
             RuntimeDependency("pynwb", "pynwb>=2.8.0"),
             RuntimeDependency("ndx_pose", "ndx-pose>=0.2.0"),
         ),
-        package_specs=("pynwb>=2.8.0", "ndx-pose>=0.2.0"),
+        package_specs=("annolid[nwb]",),
         docs_url=INSTALL_DOCS_URL,
         description="Neurodata Without Borders (NWB) + ndx-pose export and DANDI import runtime.",
     ),

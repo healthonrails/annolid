@@ -168,3 +168,23 @@ def test_bundle_guard_scans_directory(tmp_path: Path) -> None:
 
     assert len(matches) == 2
     assert all("torch" in match for match in matches)
+
+
+def test_git_index_tracks_no_binary_model_weights() -> None:
+    import shutil
+    import subprocess
+
+    git_bin = shutil.which("git")
+    if git_bin is None or not Path(".git").exists():
+        return
+    tracked = subprocess.check_output(
+        [git_bin, "ls-files"], text=True, timeout=10
+    ).splitlines()
+    forbidden_suffixes = (".pt", ".pth", ".onnx", ".t7", ".ckpt", ".safetensors")
+    offenders = [
+        path
+        for path in tracked
+        if path.lower().endswith(forbidden_suffixes)
+        or path == "annolid/detector/countgd/models/GroundingDINO/ops.zip"
+    ]
+    assert offenders == [], f"Binary model weights tracked in git: {offenders}"

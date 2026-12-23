@@ -102,6 +102,8 @@ test = [
     "scikit-learn>=1.7.2",
     'scikit-image>=0.20.0; python_version < "3.15"',
     'h5py>=3.15.1; python_version < "3.15"',
+    "pynwb>=2.8.0",
+    "ndx-pose>=0.2.0",
     "gdown",
     "matplotlib>=3.7.0",
     "pyzmq>=25.1.2",
@@ -259,6 +261,12 @@ sleap = [
     "h5py>=3.15.1",
 ]
 
+nwb = [
+    # Optional Neurodata Without Borders (NWB) + ndx-pose interoperability.
+    "pynwb>=2.8.0",
+    "ndx-pose>=0.2.0",
+]
+
 annolid_bot = [
     # Primary Annolid Bot bundle: channels + integrations.
     "openai>=1.40.0",
@@ -308,6 +316,8 @@ all = [
     "scikit-learn>=1.7.2",
     'scikit-image>=0.20.0; python_version < "3.15"',
     'h5py>=3.15.1; python_version < "3.15"',
+    "pynwb>=2.8.0",
+    "ndx-pose>=0.2.0",
     "gdown",
     "matplotlib>=3.7.0",
     "opencv-contrib-python>=4.1.2.30",

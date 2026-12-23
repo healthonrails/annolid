@@ -107,6 +107,7 @@ all = [
     { name = "mediapipe" },
     { name = "mujoco", version = "3.17.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "mujoco", version = "4.1.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11' and python_full_version < '3.15'" },
+    { name = "ndx-pose" },
     { name = "numba", version = "0.63.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "numba", version = "0.68.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "omegaconf" },
@@ -122,6 +123,7 @@ all = [
     { name = "pyarrow" },
     { name = "pycocotools" },
     { name = "pymupdf" },
+    { name = "pynwb" },
     { name = "pyserial" },
     { name = "pyside6-addons" },
     { name = "pyvips" },
@@ -244,6 +246,10 @@ ml = [
 model-downloads = [
     { name = "gdown" },
 ]
+nwb = [
+    { name = "ndx-pose" },
+    { name = "pynwb" },
+]
 onnx = [
     { name = "onnxruntime" },
 ]
@@ -308,11 +314,13 @@ test = [
     { name = "huggingface-hub" },
     { name = "hydra-core" },
     { name = "matplotlib" },
+    { name = "ndx-pose" },
     { name = "omegaconf" },
     { name = "onnx" },
     { name = "onnxruntime" },
     { name = "openai" },
     { name = "pycocotools" },
+    { name = "pynwb" },
     { name = "pyside6-addons" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
@@ -447,6 +455,9 @@ requires-dist = [
     { name = "mediapipe", marker = "extra == 'mediapipe'", specifier = ">=0.10.0" },
     { name = "mujoco", marker = "python_full_version < '3.15' and extra == 'all'", specifier = ">=3.0.0" },
     { name = "mujoco", marker = "python_full_version < '3.15' and extra == 'simulation'", specifier = ">=3.0.0" },
+    { name = "ndx-pose", marker = "extra == 'all'", specifier = ">=0.2.0" },
+    { name = "ndx-pose", marker = "extra == 'nwb'", specifier = ">=0.2.0" },
+    { name = "ndx-pose", marker = "extra == 'test'", specifier = ">=0.2.0" },
     { name = "numba", marker = "extra == 'all'", specifier = ">=0.60.0" },
     { name = "numba", marker = "extra == 'audio'", specifier = ">=0.60.0" },
     { name = "numba", marker = "extra == 'text-to-speech'", specifier = ">=0.60.0" },
@@ -500,6 +511,9 @@ requires-dist = [
     { name = "pymupdf", marker = "extra == 'all'" },
     { name = "pymupdf", marker = "extra == 'pdf'" },
     { name = "pymupdf", marker = "extra == 'text-to-speech'" },
+    { name = "pynwb", marker = "extra == 'all'", specifier = ">=2.8.0" },
+    { name = "pynwb", marker = "extra == 'nwb'", specifier = ">=2.8.0" },
+    { name = "pynwb", marker = "extra == 'test'", specifier = ">=2.8.0" },
     { name = "pyserial", marker = "extra == 'all'", specifier = ">=3.5" },
     { name = "pyserial", marker = "extra == 'realtime'", specifier = ">=3.5" },
     { name = "pyside6-addons", marker = "extra == 'all'", specifier = ">=6.7.0" },
@@ -585,7 +599,7 @@ requires-dist = [
     { name = "websockets", marker = "extra == 'annolid-bot'", specifier = ">=12.0" },
     { name = "websockets", marker = "extra == 'bot'", specifier = ">=12.0" },
 ]
-provides-extras = ["gui", "webengine", "simulation", "onnx", "scientific", "model-downloads", "pdf", "test", "audio", "ai-chat", "training", "yolo", "ml", "cutie", "tracking", "realtime", "onnx-gpu", "large-image", "sam3", "image-editing", "text-to-speech", "qwen3-embedding", "mediapipe", "cowtracker", "remote-video", "sleap", "annolid-bot", "bot", "memory", "all"]
+provides-extras = ["gui", "webengine", "simulation", "onnx", "scientific", "model-downloads", "pdf", "test", "audio", "ai-chat", "training", "yolo", "ml", "cutie", "tracking", "realtime", "onnx-gpu", "large-image", "sam3", "image-editing", "text-to-speech", "qwen3-embedding", "mediapipe", "cowtracker", "remote-video", "sleap", "nwb", "annolid-bot", "bot", "memory", "all"]
 
 [[package]]
 name = "annotated-doc"
@@ -2010,6 +2024,25 @@ wheels = [
 ]
 
 [[package]]
+name = "hdmf"
+version = "6.3.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "h5py" },
+    { name = "jsonschema" },
+    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.11.*'" },
+    { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "pandas", version = "2.3.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
+    { name = "pandas", version = "3.1.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
+    { name = "ruamel-yaml" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/17/b5/a1c95fa1cbcd001568d9625effeb1ef5b6d6c9c73d578fd98654254487ed/hdmf-6.3.0.tar.gz", hash = "sha256:8fcd42481823e1378f047473767e524acd8474e67579ea85d26fc22401a7592e", size = 16719360, upload_time = "2026-12-16T23:46:03.766Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ed/e0/97a5f92b3d15e8ae35ebea27e0beaef058adacbdf7cca5a86ecbfe20cd69/hdmf-6.3.0-py3-none-any.whl", hash = "sha256:cddb9f72c6ef46cf0b5622033092229dd69c8931f8471ea58f3314ecccd788be", size = 371016, upload_time = "2026-12-16T23:46:01.94Z" },
+]
+
+[[package]]
 name = "hf-xet"
 version = "1.2.0"
 source = { registry = "https://pypi.org/simple" }
@@ -3405,6 +3438,19 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/67/43/e11d75a7fb635c6f63dd6e176cb3e050ec2fee35f2f2267b332a6ad351ec/narwhals-2.28.0.tar.gz", hash = "sha256:2d9860c80d6610820826e94c6e42ce4b1d92d89cdd479586e652a8d211dab345", size = 754977, upload_time = "2026-10-27T12:19:33.777Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/cf/82/8ef9c7e0f50493307a49c09cfa7f00c5a778b6d1921f7b2dabe1d3a5809e/narwhals-2.28.0-py3-none-any.whl", hash = "sha256:1f69d6385ec30e2fa6e1fdeb37c562ecabd0f713f6f3e3b58a668c5c9df9567f", size = 490591, upload_time = "2026-10-27T12:19:31.649Z" },
+]
+
+[[package]]
+name = "ndx-pose"
+version = "0.4.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "hdmf" },
+    { name = "pynwb" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/56/46/238918c4bb031c6f78bb2c09dd39e61c51829d87299e3178332729e8acfc/ndx_pose-0.4.1.tar.gz", hash = "sha256:dc24688d5f28aca6c281628d401dcdd6cc481b0a9c15a4f6fc25b0fecad71875", size = 182889, upload_time = "2026-12-14T21:22:20.073Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ba/a5/af73426ab46852a03994ab9712941125660b9c00af28401c4f4c4269975e/ndx_pose-0.4.1-py3-none-any.whl", hash = "sha256:42b23cc735b08b21e14275acc1073a0fc05efa8baa5f52617ab6a669fdbc884a", size = 20571, upload_time = "2026-12-14T21:22:19.163Z" },
 ]
 
 [[package]]
@@ -5168,6 +5214,26 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/62/9b/f86224847949577a523be2207315ae0fd3155b5d909cd66c274d095349a3/pymupdf-1.26.7-cp310-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:1d5106f46e1ca0d64d46bd51892372a4f82076bdc14a9678d33d630702abca36", size = 24324386, upload_time = "2025-12-12T14:58:45.483Z" },
     { url = "https://files.pythonhosted.org/packages/85/8e/a117d39092ca645fde8b903f4a941d9aa75b370a67b4f1f435f56393dc5a/pymupdf-1.26.7-cp310-abi3-win32.whl", hash = "sha256:7c9645b6f5452629c747690190350213d3e5bbdb6b2eca227d82702b327f6eee", size = 17203888, upload_time = "2025-12-12T13:59:57.613Z" },
     { url = "https://files.pythonhosted.org/packages/dd/c3/d0047678146c294469c33bae167c8ace337deafb736b0bf97b9bc481aa65/pymupdf-1.26.7-cp310-abi3-win_amd64.whl", hash = "sha256:425b1befe40d41b72eb0fe211711c7ae334db5eb60307e9dd09066ed060cceba", size = 18405952, upload_time = "2025-12-11T21:48:02.947Z" },
+]
+
+[[package]]
+name = "pynwb"
+version = "4.3.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "h5py" },
+    { name = "hdmf" },
+    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.11.*'" },
+    { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "pandas", version = "2.3.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
+    { name = "pandas", version = "3.1.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
+    { name = "platformdirs" },
+    { name = "python-dateutil" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/cd/6e/108cab2da57c023a03532376868d6815ae13f6d8401c36cf63d82cff8d7b/pynwb-4.3.0.tar.gz", hash = "sha256:53a8ec0fe3780aa5f58f7f8bef51eb8ac0f7d5009cd1f85036baa04b761c2b35", size = 36419735, upload_time = "2026-12-21T23:26:08.663Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b2/92/e00d723ddc648fbaac38466ed78405f1511819ebbc3a1bf9ebbf5300b0cb/pynwb-4.3.0-py3-none-any.whl", hash = "sha256:c1f17eb277cb92b6696c287681f5c82f8053fb732b3fffcc2a10499afe8b35e7", size = 1416253, upload_time = "2026-12-21T23:26:06.145Z" },
 ]
 
 [[package]]

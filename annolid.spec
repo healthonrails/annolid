@@ -412,6 +412,7 @@ a = Analysis(
         ("annolid/configs/*.json", "annolid/configs"),
         ("annolid/detector/configs/*", "annolid/detector/configs"),
         ("annolid/tracker/configs/*.yaml", "annolid/tracker/configs"),
+        ("annolid/realtime/configs/*.yaml", "annolid/realtime/configs"),
         ("annolid/annotation/labels.txt", "annolid/annotation"),
         ("annolid/annotation/labels_interaction", "annolid/annotation"),
         ("annolid/core/output/schema/*.json", "annolid/core/output/schema"),

@@ -17,10 +17,18 @@ class Extractor(object):
     def __init__(self, model_path, use_cuda=True):
         self.net = Net(reid=True)
         self.device = "cuda" if torch.cuda.is_available() and use_cuda else "cpu"
+        from pathlib import Path
         from annolid.utils.safe_torch_load import safe_torch_load
 
+        ckpt_path = Path(str(model_path)).expanduser()
+        if not ckpt_path.is_file():
+            raise FileNotFoundError(
+                f"DeepSORT ReID checkpoint not found at {ckpt_path}. "
+                "Provide a valid checkpoint via DEEPSORT.REID_CKPT or download ckpt.t7."
+            )
+
         state_dict = safe_torch_load(
-            model_path, map_location=lambda storage, loc: storage
+            str(ckpt_path), map_location=lambda storage, loc: storage
         )["net_dict"]
         self.net.load_state_dict(state_dict)
         logger = logging.getLogger("root.tracker")

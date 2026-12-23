@@ -100,6 +100,14 @@ def main():
 
     DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
+    import os
+
+    if not os.path.isfile(args.model):
+        raise FileNotFoundError(
+            f"RAFT checkpoint not found at '{args.model}'. "
+            "Pass --model /path/to/raft-things.pth with a downloaded RAFT checkpoint."
+        )
+
     model = torch.nn.DataParallel(RAFT(args))
     model.load_state_dict(safe_torch_load(args.model, map_location=torch.device("cpu")))
 

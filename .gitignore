@@ -142,6 +142,8 @@ dmypy.json
 *.safetensors
 *.onnx
 *.pt
+*.t7
+annolid/detector/countgd/models/GroundingDINO/ops.zip
 *.github.io
 book/healthonrails.github.io/
 *_secret_key

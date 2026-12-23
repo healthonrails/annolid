@@ -42,23 +42,44 @@ jobs:
           python-version: '3.11'
           cache-suffix: publish
 
-      - name: Validate tag matches package version
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Validate release tag and package version
         run: |
           set -euo pipefail
           source .venv/bin/activate
           pkg_version=$(python - <<'PY'
           import tomllib
           from pathlib import Path
+          import annolid.version as version_mod
           data = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
-          print(data["project"]["version"])
+          pyproject_version = str(data["project"]["version"]).strip()
+          module_version = str(version_mod.__version__).strip()
+          if pyproject_version != module_version:
+              raise SystemExit(
+                  f"Version mismatch: pyproject.toml={pyproject_version} != annolid/version.py={module_version}"
+              )
+          print(pyproject_version)
           PY
           )
           expected_tag="v${pkg_version}"
-          if [ "${GITHUB_REF_NAME}" != "${expected_tag}" ]; then
-            echo "Tag mismatch: got ${GITHUB_REF_NAME}, expected ${expected_tag}"
+          actual_tag=""
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            actual_tag="${GITHUB_REF_NAME}"
+          elif [ "${GITHUB_EVENT_NAME}" = "release" ]; then
+            actual_tag="${RELEASE_TAG_NAME}"
+          elif [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ "${WORKFLOW_PUBLISH}" = "true" ]; then
+            if [[ "${GITHUB_REF}" != refs/tags/v* ]]; then
+              echo "Manual PyPI publish must run on a version tag (${expected_tag}), got ${GITHUB_REF}"
+              exit 1
+            fi
+            actual_tag="${GITHUB_REF_NAME}"
+          fi
+          if [ -n "${actual_tag}" ] && [ "${actual_tag}" != "${expected_tag}" ]; then
+            echo "Tag mismatch: got ${actual_tag}, expected ${expected_tag}"
             exit 1
           fi
+        env:
+          RELEASE_TAG_NAME: ${{ github.event.release.tag_name }}
+          WORKFLOW_PUBLISH: ${{ inputs.publish }}
 
       - name: Install build tooling
         run: |
