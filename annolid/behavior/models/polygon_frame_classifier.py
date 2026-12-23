@@ -229,8 +229,12 @@ class PolygonFrameDataset(Dataset):
         for video, df in self.dataframe.groupby("video"):
             if "frame" in df:
                 df_sorted = df.sort_values(
-                    by="frame", key=lambda s: s.map(_frame_sort_key)
+                    by="frame",
+                    key=lambda s: s.map(_frame_sort_key),
+                    kind="mergesort",
                 )
+            elif "frame_number" in df:
+                df_sorted = df.sort_values("frame_number", kind="mergesort")
             else:
                 df_sorted = df.sort_index()
 
@@ -252,6 +256,13 @@ class PolygonFrameDataset(Dataset):
                 if "frame" in row:
                     try:
                         frame_number = int(_frame_sort_key(row["frame"]))
+                    except Exception:
+                        frame_number = None
+                elif "frame_number" in row:
+                    try:
+                        val = row["frame_number"]
+                        if pd.notna(val):
+                            frame_number = int(val)
                     except Exception:
                         frame_number = None
 
@@ -324,9 +335,15 @@ class PolygonFrameDataset(Dataset):
             if isinstance(pad_len, int):
                 lengths[col] = pad_len
                 continue
-            lengths[col] = int(
-                self.dataframe[col].dropna().apply(lambda x: len(_parse_array(x))).max()
-            )
+            if col not in self.dataframe.columns:
+                lengths[col] = 0
+                continue
+            non_null = self.dataframe[col].dropna()
+            if non_null.empty:
+                lengths[col] = 0
+                continue
+            max_len = non_null.apply(lambda x: len(_parse_array(x))).max()
+            lengths[col] = int(max_len) if pd.notna(max_len) else 0
         return lengths
 
     def _relative_features(self, row: pd.Series) -> List[float]:
@@ -367,7 +384,7 @@ class PolygonFrameDataset(Dataset):
     def _row_to_feature(self, row: pd.Series) -> List[float]:
         values: List[float] = []
         for col in self.feature_config.polygon_cols:
-            parsed = _finite_values(_parse_array(row[col]))
+            parsed = _finite_values(_parse_array(row.get(col, [])))
             padded = _pad_or_truncate(parsed, self._polygon_lengths[col])
             if self.feature_config.rescale_coordinates and len(padded) >= 2:
                 # treat pairs as x,y; clip to [0,1] after scaling
@@ -398,8 +415,12 @@ class PolygonFrameDataset(Dataset):
         for video, df in grouped:
             if "frame" in df:
                 df_sorted = df.sort_values(
-                    by="frame", key=lambda s: s.map(_frame_sort_key)
+                    by="frame",
+                    key=lambda s: s.map(_frame_sort_key),
+                    kind="mergesort",
                 )
+            elif "frame_number" in df:
+                df_sorted = df.sort_values("frame_number", kind="mergesort")
             else:
                 df_sorted = df.sort_index()
             features = []
@@ -413,11 +434,17 @@ class PolygonFrameDataset(Dataset):
                 logger.info(f"Determined feature dimension: {self.feature_dim}")
             self.video_features[video] = feature_array
             self.video_labels[video] = np.asarray(labels, dtype=np.int64)
-            frame_numbers = (
-                [_frame_sort_key(f) for f in df_sorted["frame"]]
-                if "frame" in df_sorted
-                else list(range(len(labels)))
-            )
+            if "frame" in df_sorted:
+                frame_numbers = [_frame_sort_key(f) for f in df_sorted["frame"]]
+            elif "frame_number" in df_sorted:
+                fn_num = pd.to_numeric(df_sorted["frame_number"], errors="coerce")
+                frame_numbers = (
+                    [int(v) for v in fn_num]
+                    if fn_num.notna().all()
+                    else list(range(len(labels)))
+                )
+            else:
+                frame_numbers = list(range(len(labels)))
             breaks = (
                 np.flatnonzero(np.diff(frame_numbers) != 1) + 1
                 if all(isinstance(f, int) for f in frame_numbers)

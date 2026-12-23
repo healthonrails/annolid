@@ -75,6 +75,7 @@ class BehaviorSegmentationAgent:
                         meta={"artifact_id": artifact.artifact_id},
                     )
                 )
+                break
 
         if not events:
             return []

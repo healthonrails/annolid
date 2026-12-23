@@ -65,11 +65,14 @@ _GROUP_PALETTE = (
 )
 
 _ILLEGAL_XML_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
-_INVALID_SHEET_CHARS_RE = re.compile(r"[\[\]:*?/\\]")
+_INVALID_SHEET_CHARS_RE = re.compile(r'[\[\]:*?/\\"]')
 
 
 def _clean_xml_text(value: object) -> str:
-    return _xml_attr_escape(_ILLEGAL_XML_RE.sub("", str(value)))
+    return _xml_attr_escape(
+        _ILLEGAL_XML_RE.sub("", str(value)),
+        {'"': "&quot;", "'": "&apos;"},
+    )
 
 
 def _col_letter(col_idx_1based: int) -> str:
@@ -82,14 +85,15 @@ def _col_letter(col_idx_1based: int) -> str:
 
 
 def _sanitize_sheet_name(name: str, existing: set[str]) -> str:
-    base = _INVALID_SHEET_CHARS_RE.sub("_", str(name or "Sheet").strip()).strip("'")
+    cleaned = _ILLEGAL_XML_RE.sub("", str(name or "Sheet")).strip()
+    base = _INVALID_SHEET_CHARS_RE.sub("_", cleaned).strip("'")
     if not base:
         base = "Sheet"
-    cand = base[:31]
+    cand = base[:31].strip("'") or "Sheet"
     suffix = 2
     while cand.lower() in existing:
         tail = f"_{suffix}"
-        cand = base[: 31 - len(tail)] + tail
+        cand = (base[: 31 - len(tail)].strip("'") or "Sheet") + tail
         suffix += 1
     existing.add(cand.lower())
     return cand

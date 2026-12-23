@@ -210,10 +210,19 @@ def _render_kinematics_section(
                 pw_rows,
             )
         )
-    if kinematics_plots and kinematics_plots.get("speed_plot"):
-        sec_parts.append(
-            f'<div class="plot-embed"><img src="{kinematics_plots["speed_plot"]}" alt="Speed Time Series" /></div>'
+    if kinematics_plots:
+        plot_specs = (
+            ("trajectory_plot", "Trajectory Plot"),
+            ("activity_budget_plot", "Activity Budget Plot"),
+            ("speed_plot", "Speed Time Series"),
         )
+        embedded_plots = [
+            f'<div class="plot-embed"><img src="{html.escape(str(src), quote=True)}" alt="{alt}" /></div>'
+            for key, alt in plot_specs
+            if (src := kinematics_plots.get(key))
+        ]
+        if embedded_plots:
+            sec_parts.append("".join(embedded_plots))
     sec_parts.append("</section>")
     return "".join(sec_parts)
 

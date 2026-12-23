@@ -307,24 +307,115 @@ def compute_transition_permutation_test(
         ge_counts: Dict[int, int] = {key: 0 for key in tracked_keys}
         le_counts: Dict[int, int] = {key: 0 for key in tracked_keys}
 
-        work_chains = [list(ch) for ch in chains_int]
-        for _ in range(n_perm):
-            perm_tally: Counter[int] = Counter()
-            for ch in work_chains:
-                rng.shuffle(ch)
+        if include_self_transitions:
+            work_chains = [list(ch) for ch in chains_int]
+            for _ in range(n_perm):
+                perm_tally: Counter[int] = Counter()
+                for ch in work_chains:
+                    rng.shuffle(ch)
+                    for a, b in zip(ch, ch[1:]):
+                        perm_tally[a * k + b] += 1
+                for key in tracked_keys:
+                    c_sim = perm_tally.get(key, 0)
+                    c_obs = obs_counts[key]
+                    sim_sum[key] += float(c_sim)
+                    sim_sq_sum[key] += float(c_sim * c_sim)
+                    if c_sim >= c_obs:
+                        ge_counts[key] += 1
+                    if c_sim <= c_obs:
+                        le_counts[key] += 1
+        else:
+            # Structural-zero-diagonal null: preserve exact observed non-self
+            # transition count, row out-degrees, and column in-degrees by sampling
+            # uniformly over valid zero-diagonal edge pairings (src[m] != dst[m])
+            # using a symmetric 2-swap + 3-cycle Markov chain.
+            src_edges: List[int] = []
+            dst_edges: List[int] = []
+            for ch in chains_int:
                 for a, b in zip(ch, ch[1:]):
-                    if not include_self_transitions and a == b:
-                        continue
-                    perm_tally[a * k + b] += 1
-            for key in tracked_keys:
-                c_sim = perm_tally.get(key, 0)
-                c_obs = obs_counts[key]
-                sim_sum[key] += float(c_sim)
-                sim_sq_sum[key] += float(c_sim * c_sim)
-                if c_sim >= c_obs:
-                    ge_counts[key] += 1
-                if c_sim <= c_obs:
-                    le_counts[key] += 1
+                    if a != b:
+                        src_edges.append(a)
+                        dst_edges.append(b)
+            n_edges = len(src_edges)
+            if k <= 2 or n_edges < 2:
+                # For <= 2 states (or < 2 edges), structural zero diagonal + fixed
+                # marginals uniquely determines the transition table.
+                for key in tracked_keys:
+                    c_obs = obs_counts[key]
+                    sim_sum[key] = float(n_perm * c_obs)
+                    sim_sq_sum[key] = float(n_perm * c_obs * c_obs)
+                    ge_counts[key] = n_perm
+                    le_counts[key] = n_perm
+            else:
+                cur_counts = [0] * (k * k)
+                for a, b in zip(src_edges, dst_edges):
+                    cur_counts[a * k + b] += 1
+
+                def _step_zero_diag(n_steps: int) -> None:
+                    randrange = rng.randrange
+                    rand_f = rng.random
+                    for _ in range(n_steps):
+                        if n_edges >= 3 and rand_f() < 0.2:
+                            i = randrange(n_edges)
+                            j = randrange(n_edges - 1)
+                            if j >= i:
+                                j += 1
+                            l_idx = randrange(n_edges - 2)
+                            lo, hi = (i, j) if i < j else (j, i)
+                            if l_idx >= lo:
+                                l_idx += 1
+                            if l_idx >= hi:
+                                l_idx += 1
+                            si, sj, sl = (
+                                src_edges[i],
+                                src_edges[j],
+                                src_edges[l_idx],
+                            )
+                            di, dj, dl = (
+                                dst_edges[i],
+                                dst_edges[j],
+                                dst_edges[l_idx],
+                            )
+                            if si != dl and sj != di and sl != dj:
+                                cur_counts[si * k + di] -= 1
+                                cur_counts[sj * k + dj] -= 1
+                                cur_counts[sl * k + dl] -= 1
+                                dst_edges[i] = dl
+                                dst_edges[j] = di
+                                dst_edges[l_idx] = dj
+                                cur_counts[si * k + dl] += 1
+                                cur_counts[sj * k + di] += 1
+                                cur_counts[sl * k + dj] += 1
+                        else:
+                            i = randrange(n_edges)
+                            j = randrange(n_edges - 1)
+                            if j >= i:
+                                j += 1
+                            si, sj = src_edges[i], src_edges[j]
+                            di, dj = dst_edges[i], dst_edges[j]
+                            if si != dj and sj != di:
+                                if si != sj and di != dj:
+                                    cur_counts[si * k + di] -= 1
+                                    cur_counts[sj * k + dj] -= 1
+                                    cur_counts[si * k + dj] += 1
+                                    cur_counts[sj * k + di] += 1
+                                dst_edges[i] = dj
+                                dst_edges[j] = di
+
+                burn_in = max(64, min(20000, int(2 * n_edges * math.log(n_edges + 2))))
+                steps_per_sample = max(32, min(4000, 2 * n_edges))
+                _step_zero_diag(burn_in)
+                for _ in range(n_perm):
+                    _step_zero_diag(steps_per_sample)
+                    for key in tracked_keys:
+                        c_sim = cur_counts[key]
+                        c_obs = obs_counts[key]
+                        sim_sum[key] += float(c_sim)
+                        sim_sq_sum[key] += float(c_sim * c_sim)
+                        if c_sim >= c_obs:
+                            ge_counts[key] += 1
+                        if c_sim <= c_obs:
+                            le_counts[key] += 1
 
         raw_stats: List[
             Tuple[int, int, int, float, float, float, float, float, float, float]
@@ -354,7 +445,7 @@ def compute_transition_permutation_test(
         for stat, q_val in zip(raw_stats, q_vals):
             a, b, c_obs, obs_prob, exp_mean, exp_sd, z_val, p_gt, p_lt, p_two = stat
             q_num = float(q_val) if q_val is not None else p_two
-            is_sig = bool(p_two < alpha_f)
+            is_sig = bool(q_num < alpha_f)
             if is_sig and float(c_obs) > exp_mean:
                 direction = "enriched"
             elif is_sig and float(c_obs) < exp_mean:
@@ -631,7 +722,9 @@ def export_transitions_graphviz_dot(
     for e in filtered:
         pen = 1.0 + 4.0 * max(0.0, min(1.0, float(e.probability)))
         sig = sig_lookup.get((e.from_behavior, e.to_behavior))
-        stars = _sig_stars(sig.p_value_two_sided) if sig is not None else ""
+        stars = (
+            _sig_stars(sig.q_value_bh) if (sig is not None and sig.significant) else ""
+        )
         lbl = f"{e.probability:.2f}{stars} (n={e.count})"
         extra = ""
         if sig is not None:
@@ -769,7 +862,9 @@ def render_transitions_svg(
         x2, y2 = coords[e.to_behavior]
         stroke_w = 1.2 + 4.2 * max(0.0, min(1.0, float(e.probability)))
         sig = sig_lookup.get((e.from_behavior, e.to_behavior))
-        stars = _sig_stars(sig.p_value_two_sided) if sig is not None else ""
+        stars = (
+            _sig_stars(sig.q_value_bh) if (sig is not None and sig.significant) else ""
+        )
         stroke_col = "#334155"
         text_col = "#0f172a"
         marker_ref = "url(#arrow)"

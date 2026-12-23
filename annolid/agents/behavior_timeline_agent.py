@@ -72,11 +72,12 @@ def smooth_timeline(
     for t in range(total_steps):
         start = max(0, t - half)
         end = min(total_steps, t + half + 1)
-        accum: Dict[str, List[float]] = {}
+        win_len = float(end - start)
+        accum: Dict[str, float] = {}
         for u in range(start, end):
             for b, c in raw[u]:
-                accum.setdefault(b, []).append(c)
-        avg = [(b, float(np.mean(cs))) for b, cs in accum.items()]
+                accum[b] = accum.get(b, 0.0) + float(c)
+        avg = [(b, total / win_len) for b, total in accum.items()]
         avg = [(b, c) for (b, c) in avg if c >= min_conf]
         avg.sort(key=lambda x: x[1], reverse=True)
         smoothed.append(avg)

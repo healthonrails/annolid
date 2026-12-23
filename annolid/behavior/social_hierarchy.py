@@ -457,10 +457,12 @@ def analyze_social_hierarchy(
         if str(ev.winner).strip()
         and str(ev.loser).strip()
         and str(ev.winner).strip() != str(ev.loser).strip()
+        and math.isfinite(float(ev.weight))
+        and float(ev.weight) > 0.0
     ]
     if not events:
         raise SocialHierarchyError(
-            "At least one directed interaction between two distinct subjects is required."
+            "At least one positive-weight directed interaction between two distinct subjects is required."
         )
     events.sort(key=lambda ev: float(ev.timestamp_s))
 
@@ -487,7 +489,7 @@ def analyze_social_hierarchy(
         winner_name = str(ev.winner).strip()
         loser_name = str(ev.loser).strip()
         wi, li = idx_of[winner_name], idx_of[loser_name]
-        wt = max(0.0, float(ev.weight))
+        wt = float(ev.weight)
         mat[wi, li] += wt
         wins_cnt[wi] += 1
         losses_cnt[li] += 1
@@ -496,7 +498,7 @@ def analyze_social_hierarchy(
         p_win = 1.0 / (
             1.0 + math.pow(10.0, (elo[loser_name] - elo[winner_name]) / 400.0)
         )
-        delta = k_val * (1.0 - p_win) * (wt if wt > 0 else 1.0)
+        delta = k_val * (1.0 - p_win) * wt
         elo[winner_name] += delta
         elo[loser_name] -= delta
         history[winner_name].append((float(ev.timestamp_s), elo[winner_name]))
@@ -512,11 +514,11 @@ def analyze_social_hierarchy(
         for ev in events:
             w_name = str(ev.winner).strip()
             l_name = str(ev.loser).strip()
-            wt = max(0.0, float(ev.weight))
+            wt = float(ev.weight)
             p_win = 1.0 / (
                 1.0 + math.pow(10.0, (elo_track[l_name] - elo_track[w_name]) / 400.0)
             )
-            delta = k_val * (1.0 - p_win) * (wt if wt > 0 else 1.0)
+            delta = k_val * (1.0 - p_win) * wt
             elo_track[w_name] += delta
             elo_track[l_name] -= delta
             ranked_now = sorted(ordered_subjs, key=lambda s: (-elo_track[s], s))

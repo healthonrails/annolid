@@ -307,8 +307,10 @@ def chi2_sf(chi2_val: float, df: int) -> float:
 
 def welch_t_test(x1: np.ndarray, x2: np.ndarray) -> Tuple[float, float]:
     """Compute two-sided Welch's unequal-variance t-test ``(t_stat, p_value)``."""
-    arr1 = np.asarray(x1, dtype=np.float64)
-    arr2 = np.asarray(x2, dtype=np.float64)
+    arr1 = np.asarray(x1, dtype=np.float64).ravel()
+    arr1 = arr1[np.isfinite(arr1)]
+    arr2 = np.asarray(x2, dtype=np.float64).ravel()
+    arr2 = arr2[np.isfinite(arr2)]
     n1, n2 = len(arr1), len(arr2)
     if n1 < 2 or n2 < 2:
         return 0.0, 1.0
@@ -357,7 +359,12 @@ def midranks_and_ties(values: np.ndarray) -> Tuple[np.ndarray, float]:
 
 def one_way_anova_exact(groups: Sequence[np.ndarray]) -> Tuple[float, float]:
     """Compute one-way ANOVA ``(F_stat, p_value)`` with or without SciPy."""
-    valid_g = [np.asarray(g, dtype=np.float64) for g in groups if len(g) >= 1]
+    valid_g: List[np.ndarray] = []
+    for g in groups:
+        arr = np.asarray(g, dtype=np.float64).ravel()
+        arr = arr[np.isfinite(arr)]
+        if arr.size >= 1:
+            valid_g.append(arr)
     k = len(valid_g)
     n_tot = sum(len(g) for g in valid_g)
     if k < 2 or n_tot <= k:
@@ -380,19 +387,23 @@ def one_way_anova_exact(groups: Sequence[np.ndarray]) -> Tuple[float, float]:
 
 def mann_whitney_u_exact(x1: np.ndarray, x2: np.ndarray) -> Tuple[float, float]:
     """Compute two-sided Mann-Whitney U ``(U_stat, p_value)`` with exact small-N DP & tie correction."""
-    n1, n2 = len(x1), len(x2)
+    arr1 = np.asarray(x1, dtype=np.float64).ravel()
+    arr1 = arr1[np.isfinite(arr1)]
+    arr2 = np.asarray(x2, dtype=np.float64).ravel()
+    arr2 = arr2[np.isfinite(arr2)]
+    n1, n2 = len(arr1), len(arr2)
     if n1 < 1 or n2 < 1:
         return 0.0, 1.0
     scipy_stats = _get_scipy_stats()
     if scipy_stats is not None:
         try:
-            res_u = scipy_stats.mannwhitneyu(x1, x2, alternative="two-sided")
+            res_u = scipy_stats.mannwhitneyu(arr1, arr2, alternative="two-sided")
             if math.isfinite(float(res_u.statistic)):
                 return float(res_u.statistic), float(res_u.pvalue)
         except ValueError:
             return 0.5 * float(n1 * n2), 1.0
 
-    pooled = np.concatenate([x1, x2])
+    pooled = np.concatenate([arr1, arr2])
     ranks, tie_sum = midranks_and_ties(pooled)
     r1 = float(np.sum(ranks[:n1]))
     u1 = r1 - 0.5 * float(n1 * (n1 + 1))
@@ -435,7 +446,12 @@ def mann_whitney_u_exact(x1: np.ndarray, x2: np.ndarray) -> Tuple[float, float]:
 
 def kruskal_wallis_exact(groups: Sequence[np.ndarray]) -> Tuple[float, float]:
     """Compute tie-corrected Kruskal-Wallis ``(H_stat, p_value)`` with or without SciPy."""
-    valid_g = [np.asarray(g, dtype=np.float64) for g in groups if len(g) >= 1]
+    valid_g: List[np.ndarray] = []
+    for g in groups:
+        arr = np.asarray(g, dtype=np.float64).ravel()
+        arr = arr[np.isfinite(arr)]
+        if arr.size >= 1:
+            valid_g.append(arr)
     if len(valid_g) < 2:
         return 0.0, 1.0
     pooled = np.concatenate(valid_g)
@@ -517,7 +533,7 @@ def chi2_contingency_exact(table: np.ndarray) -> float:
     scipy_stats = _get_scipy_stats()
     if scipy_stats is not None:
         try:
-            _, p_val, _, _ = scipy_stats.chi2_contingency(table)
+            _, p_val, _, _ = scipy_stats.chi2_contingency(table, correction=False)
             return float(max(0.0, min(1.0, p_val)))
         except (ValueError, TypeError):
             return 1.0

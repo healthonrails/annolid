@@ -1534,6 +1534,51 @@ def train_polygon_classifier(
     )
 
 
+def _smooth_convnet_probabilities_gap_aware(
+    probs_mat: np.ndarray,
+    dataset: PolygonFrameDataset,
+    smoothing_window: int,
+) -> np.ndarray:
+    """Apply centered edge-padded temporal probability smoothing per contiguous frame run."""
+    window = int(smoothing_window or 1)
+    if window <= 1 or len(probs_mat) == 0:
+        return probs_mat
+    if window % 2 == 0:
+        window += 1
+    pad = window // 2
+    kernel = np.ones(window, dtype=np.float64) / float(window)
+    smoothed = probs_mat.astype(np.float64, copy=True)
+    offset = 0
+    for video, labels_arr in dataset.video_labels.items():
+        n_vid = len(labels_arr)
+        if n_vid == 0:
+            continue
+        bounds = dataset.video_segment_bounds.get(video)
+        if bounds is None or len(bounds) != n_vid:
+            seg_ranges = [(0, n_vid)]
+        else:
+            seg_ranges = []
+            pos = 0
+            while pos < n_vid:
+                seg_start = int(bounds[pos, 0])
+                seg_stop = int(bounds[pos, 1])
+                seg_ranges.append((seg_start, seg_stop))
+                pos = max(pos + 1, seg_stop)
+        for seg_start, seg_stop in seg_ranges:
+            seg = smoothed[offset + seg_start : offset + seg_stop]
+            if len(seg) <= 1:
+                continue
+            padded = np.pad(seg, ((pad, pad), (0, 0)), mode="edge")
+            out_seg = np.empty_like(seg)
+            for cls_idx in range(seg.shape[1]):
+                out_seg[:, cls_idx] = np.convolve(
+                    padded[:, cls_idx], kernel, mode="valid"
+                )
+            smoothed[offset + seg_start : offset + seg_stop] = out_seg
+        offset += n_vid
+    return smoothed
+
+
 def predict_polygon_classifier_csv(
     *,
     feature_csv: str | Path,
@@ -1633,7 +1678,7 @@ def predict_polygon_classifier_csv(
             collate_fn=_collate_fn,
         )
         prob_batches: list[np.ndarray] = []
-        with torch.no_grad():
+        with torch.inference_mode():
             for inputs, _targets in loader:
                 logits = model(inputs.to(torch_device))
                 prob_batches.append(torch.softmax(logits, dim=1).cpu().numpy())
@@ -1643,15 +1688,20 @@ def predict_polygon_classifier_csv(
             if prob_batches
             else np.empty((0, len(labels)), dtype=np.float64)
         )
+        probs_mat = _smooth_convnet_probabilities_gap_aware(
+            probs_mat, dataset, smoothing_window
+        )
 
         sorted_dfs: list[pd.DataFrame] = []
         for _video, df in source_df.groupby("video", sort=False):
             if "frame" in df.columns:
                 df_sorted = df.sort_values(
-                    by="frame", key=lambda series: series.map(_frame_sort_key)
+                    by="frame",
+                    key=lambda series: series.map(_frame_sort_key),
+                    kind="mergesort",
                 )
             elif "frame_number" in df.columns:
-                df_sorted = df.sort_values("frame_number")
+                df_sorted = df.sort_values("frame_number", kind="mergesort")
             else:
                 df_sorted = df.sort_index()
             sorted_dfs.append(df_sorted)

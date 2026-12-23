@@ -38,15 +38,18 @@ def build_dominance_task_scene_spec(
     partner_strain: str,
     cfg: Any,
     rng: np.random.Generator,
+    corridor_w: Optional[float] = None,
 ) -> Tuple[List[MouseAgentSpec], str, Dict[str, Any]]:
     """Return ``(agent_specs, mjcf_xml, task_context)`` for ``fpct_competition`` or ``tube_test``."""
     if task == "fpct_competition":
         corridor_half = 0.24
-        corridor_w = 0.044  # 8.8 cm wide corridor (Liu, Chen & Chen 2025 FPCT)
+        resolved_corridor_w = (
+            float(corridor_w) if corridor_w is not None else 0.044
+        )  # 8.8 cm wide corridor (Liu, Chen & Chen 2025 FPCT)
         wall_h = 0.088
         wt = 0.005
         block_half_x = 0.014
-        block_half_y = 0.036
+        block_half_y = min(0.036, max(0.008, resolved_corridor_w - 0.008))
         block_range = 0.095
         if cfg.randomize_episode:
             dominant_side = "left" if rng.random() < 0.5 else "right"
@@ -63,10 +66,10 @@ def build_dominance_task_scene_spec(
 
         world_xml = f"""
     <!-- FPCT linear acrylic corridor (translucent front wall for side-view inspection) -->
-    <geom name="fpct_wall_north" type="box" pos="0 {corridor_w + wt:.4f} {wall_h * 0.5:.4f}" size="{corridor_half + wt * 2:.4f} {wt:.4f} {wall_h * 0.5:.4f}" material="mat_wall" friction="0.35 0.01 0.005"/>
-    <geom name="fpct_wall_south" type="box" pos="0 {-(corridor_w + wt):.4f} {wall_h * 0.5:.4f}" size="{corridor_half + wt * 2:.4f} {wt:.4f} {wall_h * 0.5:.4f}" material="mat_wall_clear" friction="0.35 0.01 0.005"/>
-    <geom name="fpct_wall_west" type="box" pos="{-(corridor_half + wt):.4f} 0 {wall_h * 0.5:.4f}" size="{wt:.4f} {corridor_w + wt * 2:.4f} {wall_h * 0.5:.4f}" material="mat_wall" friction="0.35 0.01 0.005"/>
-    <geom name="fpct_wall_east" type="box" pos="{corridor_half + wt:.4f} 0 {wall_h * 0.5:.4f}" size="{wt:.4f} {corridor_w + wt * 2:.4f} {wall_h * 0.5:.4f}" material="mat_wall" friction="0.35 0.01 0.005"/>
+    <geom name="fpct_wall_north" type="box" pos="0 {resolved_corridor_w + wt:.4f} {wall_h * 0.5:.4f}" size="{corridor_half + wt * 2:.4f} {wt:.4f} {wall_h * 0.5:.4f}" material="mat_wall" friction="0.35 0.01 0.005"/>
+    <geom name="fpct_wall_south" type="box" pos="0 {-(resolved_corridor_w + wt):.4f} {wall_h * 0.5:.4f}" size="{corridor_half + wt * 2:.4f} {wt:.4f} {wall_h * 0.5:.4f}" material="mat_wall_clear" friction="0.35 0.01 0.005"/>
+    <geom name="fpct_wall_west" type="box" pos="{-(corridor_half + wt):.4f} 0 {wall_h * 0.5:.4f}" size="{wt:.4f} {resolved_corridor_w + wt * 2:.4f} {wall_h * 0.5:.4f}" material="mat_wall" friction="0.35 0.01 0.005"/>
+    <geom name="fpct_wall_east" type="box" pos="{corridor_half + wt:.4f} 0 {wall_h * 0.5:.4f}" size="{wt:.4f} {resolved_corridor_w + wt * 2:.4f} {wall_h * 0.5:.4f}" material="mat_wall" friction="0.35 0.01 0.005"/>
     <!-- Central food trough floor marker & contested pellet -->
     <geom name="fpct_trough_mark" type="box" pos="0 0 0.0004" size="0.022 0.022 0.0004" rgba="0.88 0.72 0.34 0.35" contype="0" conaffinity="0"/>
     <body name="fpct_pellet" pos="0 0 0.0050">
@@ -105,7 +108,7 @@ def build_dominance_task_scene_spec(
         )
         ctx = {
             "corridor_half": corridor_half,
-            "corridor_w": corridor_w,
+            "corridor_w": resolved_corridor_w,
             "block_half_x": block_half_x,
             "block_range": block_range,
             "pellet_xy": (0.0, 0.0),
@@ -117,7 +120,9 @@ def build_dominance_task_scene_spec(
 
     # tube_test
     corridor_half = 0.24
-    corridor_w = 0.025  # 5.0 cm narrow dominance tube corridor (strict head-to-head)
+    resolved_corridor_w = (
+        float(corridor_w) if corridor_w is not None else 0.025
+    )  # 5.0 cm narrow dominance tube corridor (strict head-to-head)
     wall_h = 0.072
     wt = 0.005
     if cfg.randomize_episode:
@@ -135,12 +140,12 @@ def build_dominance_task_scene_spec(
 
     world_xml = f"""
     <!-- Dominance Tube Test narrow transparent corridor -->
-    <geom name="tube_wall_north" type="box" pos="0 {corridor_w + wt:.4f} {wall_h * 0.5:.4f}" size="{corridor_half + wt * 2:.4f} {wt:.4f} {wall_h * 0.5:.4f}" material="mat_wall" friction="0.30 0.01 0.005"/>
-    <geom name="tube_wall_south" type="box" pos="0 {-(corridor_w + wt):.4f} {wall_h * 0.5:.4f}" size="{corridor_half + wt * 2:.4f} {wt:.4f} {wall_h * 0.5:.4f}" material="mat_wall_clear" friction="0.30 0.01 0.005"/>
-    <geom name="tube_wall_west" type="box" pos="{-(corridor_half + wt):.4f} 0 {wall_h * 0.5:.4f}" size="{wt:.4f} {corridor_w + wt * 2:.4f} {wall_h * 0.5:.4f}" material="mat_wall" friction="0.30 0.01 0.005"/>
-    <geom name="tube_wall_east" type="box" pos="{corridor_half + wt:.4f} 0 {wall_h * 0.5:.4f}" size="{wt:.4f} {corridor_w + wt * 2:.4f} {wall_h * 0.5:.4f}" material="mat_wall" friction="0.30 0.01 0.005"/>
+    <geom name="tube_wall_north" type="box" pos="0 {resolved_corridor_w + wt:.4f} {wall_h * 0.5:.4f}" size="{corridor_half + wt * 2:.4f} {wt:.4f} {wall_h * 0.5:.4f}" material="mat_wall" friction="0.30 0.01 0.005"/>
+    <geom name="tube_wall_south" type="box" pos="0 {-(resolved_corridor_w + wt):.4f} {wall_h * 0.5:.4f}" size="{corridor_half + wt * 2:.4f} {wt:.4f} {wall_h * 0.5:.4f}" material="mat_wall_clear" friction="0.30 0.01 0.005"/>
+    <geom name="tube_wall_west" type="box" pos="{-(corridor_half + wt):.4f} 0 {wall_h * 0.5:.4f}" size="{wt:.4f} {resolved_corridor_w + wt * 2:.4f} {wall_h * 0.5:.4f}" material="mat_wall" friction="0.30 0.01 0.005"/>
+    <geom name="tube_wall_east" type="box" pos="{corridor_half + wt:.4f} 0 {wall_h * 0.5:.4f}" size="{wt:.4f} {resolved_corridor_w + wt * 2:.4f} {wall_h * 0.5:.4f}" material="mat_wall" friction="0.30 0.01 0.005"/>
     <!-- Midline threshold stripe -->
-    <geom name="tube_midline_mark" type="box" pos="0 0 0.0004" size="0.003 {corridor_w:.4f} 0.0004" rgba="0.86 0.36 0.28 0.55" contype="0" conaffinity="0"/>"""
+    <geom name="tube_midline_mark" type="box" pos="0 0 0.0004" size="0.003 {resolved_corridor_w:.4f} 0.0004" rgba="0.86 0.36 0.28 0.55" contype="0" conaffinity="0"/>"""
     extra_cams = """    <camera name="cam_corridor_side" pos="0.0 -0.42 0.13" xyaxes="1 0 0 0 0.25 0.97" fovy="42"/>"""
     agents = [
         MouseAgentSpec(
@@ -166,7 +171,7 @@ def build_dominance_task_scene_spec(
     )
     ctx = {
         "corridor_half": corridor_half,
-        "corridor_w": corridor_w,
+        "corridor_w": resolved_corridor_w,
         "left_start_x": lx,
         "right_start_x": rx,
         "dominant_side": dominant_side,
@@ -443,9 +448,16 @@ def compute_dominance_whole_brain_cues(
         d_blk = abs(block_x - float(nose_xy[0]))
         # Familiar competition chamber: keep hippocampal novelty below VTE-scan stall threshold
         novelty = float(np.clip(0.25 + 0.25 * (1.0 - d_blk / 0.24), 0.25, 0.50))
-        if controller.pellet_harvested and is_dom:
-            olf_l = olf_r = 2.15
-            near_target = True
+        is_harvester = controller.pellet_harvester == (
+            "contender_left" if agent_idx == 0 else "contender_right"
+        )
+        if controller.pellet_harvested:
+            if is_harvester:
+                olf_l = olf_r = 2.15
+                near_target = True
+            else:
+                threat = 0.72
+                olf_l = olf_r = 0.15
         elif not is_dom and (
             (controller.dominant_side == "left" and block_x > 0.025)
             or (controller.dominant_side == "right" and block_x < -0.025)
@@ -763,15 +775,8 @@ def _run_symmetric_whole_brain_dyad_trial(
         partner_strain=cfg.partner_strain,
         cfg=cfg,
         rng=np.random.default_rng(int(seed)),
+        corridor_w=(float(tube_corridor_w) if task == "tube_test" else None),
     )
-    if task == "tube_test" and abs(float(tube_corridor_w) - 0.025) > 1e-6:
-        wt = 0.005
-        old_off = f"{0.025 + wt:.4f}"
-        new_off = f"{float(tube_corridor_w) + wt:.4f}"
-        xml = xml.replace(f" {old_off} ", f" {new_off} ").replace(
-            f" -{old_off} ", f" -{new_off} "
-        )
-        ctx["corridor_w"] = float(tube_corridor_w)
 
     model = compile_mouse_mj_model(xml, agents)
     data = mujoco.MjData(model)
@@ -1097,7 +1102,7 @@ def run_whole_brain_dominance_triad_experiment(
                         )
             session_interactions[sess_key] = sess_events
             if sess_events:
-                sh_rep = analyze_social_hierarchy(sess_events)
+                sh_rep = analyze_social_hierarchy(sess_events, subjects=subjects)
                 session_reports[sess_key] = sh_rep.to_dict()
                 session_rankings[sess_key] = {
                     row.subject: float(row.rank) for row in sh_rep.individuals

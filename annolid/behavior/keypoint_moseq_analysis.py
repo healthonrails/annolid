@@ -32,9 +32,11 @@ from annolid.behavior.keypoint_moseq import (
 from annolid.behavior.stats import (
     benjamini_hochberg,
     dispersion,
+    dunn_posthoc,
     kruskal_wallis_exact,
     mann_whitney_u_exact,
     one_way_anova_exact,
+    tukey_kramer_posthoc,
     welch_t_test,
 )
 from annolid.utils.atomic_io import atomic_write_json, atomic_write_text
@@ -392,20 +394,40 @@ class SyllableGroupComparisonRow:
     p_value: float
     q_value_bh: float
     significant: bool
+    comparison_type: str = "pairwise"  # "pairwise" (2 groups) or "omnibus" (3+ groups)
+    groups: Tuple[str, ...] = ()
+    group_means: Dict[str, float] = field(default_factory=dict)
+    group_sds: Dict[str, float] = field(default_factory=dict)
+    posthoc: Tuple[Dict[str, Any], ...] = ()
+
+    def comparison_label(self) -> str:
+        if self.groups:
+            return " vs ".join(self.groups)
+        return f"{self.group_a} vs {self.group_b}"
 
     def to_dict(self) -> Dict[str, Any]:
+        is_omnibus = self.comparison_type == "omnibus" or len(self.groups) >= 3
+        resolved_groups = (
+            list(self.groups) if self.groups else [self.group_a, self.group_b]
+        )
         return {
             "syllable": int(self.syllable),
             "label": self.label,
             "metric": self.metric,
+            "comparison_type": "omnibus" if is_omnibus else "pairwise",
+            "comparison": " vs ".join(resolved_groups),
+            "groups": resolved_groups,
             "group_a": self.group_a,
             "group_b": self.group_b,
-            "mean_a": round(float(self.mean_a), 6),
-            "mean_b": round(float(self.mean_b), 6),
-            "sd_a": round(float(self.sd_a), 6),
-            "sd_b": round(float(self.sd_b), 6),
-            "log2_fc": round(float(self.log2_fc), 4),
-            "cohens_d": round(float(self.cohens_d), 4),
+            "mean_a": None if is_omnibus else round(float(self.mean_a), 6),
+            "mean_b": None if is_omnibus else round(float(self.mean_b), 6),
+            "sd_a": None if is_omnibus else round(float(self.sd_a), 6),
+            "sd_b": None if is_omnibus else round(float(self.sd_b), 6),
+            "log2_fc": None if is_omnibus else round(float(self.log2_fc), 4),
+            "cohens_d": None if is_omnibus else round(float(self.cohens_d), 4),
+            "group_means": {g: round(float(v), 6) for g, v in self.group_means.items()},
+            "group_sds": {g: round(float(v), 6) for g, v in self.group_sds.items()},
+            "posthoc": [dict(row) for row in self.posthoc],
             "test_name": self.test_name,
             "statistic": round(float(self.statistic), 4),
             "p_value": round(float(self.p_value), 6),
@@ -1051,36 +1073,55 @@ def compare_syllable_groups(
         by_syl_grp[row.syllable][row.group].append(float(val))
 
     raw_rows: List[Dict[str, Any]] = []
+    groups_tuple = tuple(groups)
     for syl in sorted(by_syl_grp.keys()):
         g_map = by_syl_grp[syl]
-        ga, gb = groups[0], groups[1]
-        arr_a = np.asarray(g_map.get(ga, ()), dtype=np.float64)
-        arr_b = np.asarray(g_map.get(gb, ()), dtype=np.float64)
-        mean_a = float(np.mean(arr_a)) if arr_a.size else 0.0
-        mean_b = float(np.mean(arr_b)) if arr_b.size else 0.0
-        sd_a = float(np.std(arr_a, ddof=1)) if arr_a.size >= 2 else 0.0
-        sd_b = float(np.std(arr_b, ddof=1)) if arr_b.size >= 2 else 0.0
-
-        pooled_sd = math.sqrt(0.5 * (sd_a * sd_a + sd_b * sd_b))
-        cohens_d = (mean_b - mean_a) / pooled_sd if pooled_sd > 1e-12 else 0.0
-        eps = 1e-5
-        log2_fc = math.log2((max(0.0, mean_b) + eps) / (max(0.0, mean_a) + eps))
+        all_arrs = [np.asarray(g_map.get(g, ()), dtype=np.float64) for g in groups]
+        group_means = {
+            g: (float(np.mean(arr)) if arr.size else 0.0)
+            for g, arr in zip(groups, all_arrs)
+        }
+        group_sds = {
+            g: (float(np.std(arr, ddof=1)) if arr.size >= 2 else 0.0)
+            for g, arr in zip(groups, all_arrs)
+        }
 
         if len(groups) == 2:
+            ga, gb = groups[0], groups[1]
+            arr_a, arr_b = all_arrs[0], all_arrs[1]
+            mean_a, mean_b = group_means[ga], group_means[gb]
+            sd_a, sd_b = group_sds[ga], group_sds[gb]
+            pooled_sd = math.sqrt(0.5 * (sd_a * sd_a + sd_b * sd_b))
+            cohens_d = (mean_b - mean_a) / pooled_sd if pooled_sd > 1e-12 else 0.0
+            eps = 1e-5
+            log2_fc = math.log2((max(0.0, mean_b) + eps) / (max(0.0, mean_a) + eps))
             if nonparametric:
                 stat, p_val = mann_whitney_u_exact(arr_a, arr_b)
                 test_name = "Mann-Whitney U"
             else:
                 stat, p_val = welch_t_test(arr_a, arr_b)
                 test_name = "Welch t-test"
+            comparison_type = "pairwise"
+            posthoc_rows: Tuple[Dict[str, Any], ...] = ()
         else:
-            all_arrs = [np.asarray(g_map.get(g, ()), dtype=np.float64) for g in groups]
+            ga = groups[0]
+            gb = " vs ".join(groups[1:])
+            mean_a = 0.0
+            mean_b = 0.0
+            sd_a = 0.0
+            sd_b = 0.0
+            log2_fc = 0.0
+            cohens_d = 0.0
             if nonparametric:
                 stat, p_val = kruskal_wallis_exact(all_arrs)
                 test_name = "Kruskal-Wallis H"
+                ph = dunn_posthoc(all_arrs, groups, p_adjust="holm")
             else:
                 stat, p_val = one_way_anova_exact(all_arrs)
                 test_name = "One-way ANOVA"
+                ph = tukey_kramer_posthoc(all_arrs, groups)
+            comparison_type = "omnibus"
+            posthoc_rows = tuple(item.to_dict() for item in ph)
 
         raw_rows.append(
             {
@@ -1097,6 +1138,11 @@ def compare_syllable_groups(
                 "test_name": test_name,
                 "statistic": stat,
                 "p_value": p_val,
+                "comparison_type": comparison_type,
+                "groups": groups_tuple,
+                "group_means": group_means,
+                "group_sds": group_sds,
+                "posthoc": posthoc_rows,
             }
         )
 
@@ -1121,6 +1167,11 @@ def compare_syllable_groups(
                 p_value=r["p_value"],
                 q_value_bh=q,
                 significant=bool(q <= float(alpha)),
+                comparison_type=r["comparison_type"],
+                groups=r["groups"],
+                group_means=r["group_means"],
+                group_sds=r["group_sds"],
+                posthoc=r["posthoc"],
             )
         )
     out.sort(key=lambda r: (r.q_value_bh, r.p_value, r.syllable))
@@ -1651,17 +1702,78 @@ def render_keypoint_moseq_html_report(
 
     comp_section = ""
     if comparisons:
-        comp_trs = "\n".join(
-            f"<tr><td>{c.syllable}</td><td>{html_mod.escape(c.label)}</td>"
-            f"<td>{html_mod.escape(c.group_a)} vs {html_mod.escape(c.group_b)}</td>"
-            f"<td>{c.mean_a:.4f}</td><td>{c.mean_b:.4f}</td>"
-            f"<td>{c.log2_fc:+.2f}</td><td>{c.cohens_d:+.2f}</td>"
-            f"<td>{html_mod.escape(c.test_name)}</td>"
-            f"<td>{c.p_value:.4g}</td><td>{c.q_value_bh:.4g}</td>"
-            f"<td>{'<strong>*</strong>' if c.significant else 'ns'}</td></tr>"
-            for c in comparisons
+        has_omnibus = any(
+            c.comparison_type == "omnibus" or len(c.groups) >= 3 for c in comparisons
         )
-        comp_section = f"""
+        if has_omnibus:
+            omni_trs: List[str] = []
+            posthoc_trs: List[str] = []
+            for c in comparisons:
+                comp_lbl = html_mod.escape(c.comparison_label())
+                if c.group_means:
+                    means_summary = ", ".join(
+                        f"{html_mod.escape(g)}: {c.group_means[g]:.4f}"
+                        f" ± {c.group_sds.get(g, 0.0):.4f}"
+                        for g in (c.groups or tuple(c.group_means.keys()))
+                        if g in c.group_means
+                    )
+                else:
+                    means_summary = "—"
+                omni_trs.append(
+                    f"<tr><td>{c.syllable}</td><td>{html_mod.escape(c.label)}</td>"
+                    f"<td>{comp_lbl}</td><td>{means_summary}</td>"
+                    f"<td>{html_mod.escape(c.test_name)}</td>"
+                    f"<td>{c.statistic:.4f}</td>"
+                    f"<td>{c.p_value:.4g}</td><td>{c.q_value_bh:.4g}</td>"
+                    f"<td>{'<strong>*</strong>' if c.significant else 'ns'}</td></tr>"
+                )
+                for ph in c.posthoc:
+                    p_adj = float(ph.get("p_adj", 1.0))
+                    eff = ph.get("effect_size")
+                    eff_txt = f"{float(eff):+.2f}" if eff is not None else "—"
+                    posthoc_trs.append(
+                        f"<tr><td>{c.syllable}</td><td>{html_mod.escape(c.label)}</td>"
+                        f"<td>{html_mod.escape(str(ph.get('group_a', '')))} vs "
+                        f"{html_mod.escape(str(ph.get('group_b', '')))}</td>"
+                        f"<td>{html_mod.escape(str(ph.get('test', '')))}</td>"
+                        f"<td>{float(ph.get('diff', 0.0)):+.4f}</td>"
+                        f"<td>{float(ph.get('stat', 0.0)):.4f}</td>"
+                        f"<td>{float(ph.get('p_raw', 1.0)):.4g}</td>"
+                        f"<td>{p_adj:.4g}</td>"
+                        f"<td>{eff_txt}</td>"
+                        f"<td>{'<strong>*</strong>' if p_adj < 0.05 else 'ns'}</td></tr>"
+                    )
+            posthoc_html = ""
+            if posthoc_trs:
+                posthoc_html = f"""
+        <h3>Post-Hoc Pairwise Contrasts</h3>
+        <table>
+          <thead><tr><th>ID</th><th>Label</th><th>Contrast</th><th>Test</th><th>Diff</th>
+          <th>Stat</th><th>p (raw)</th><th>p (adj)</th><th>Effect</th><th>Sig</th></tr></thead>
+          <tbody>{"".join(posthoc_trs)}</tbody>
+        </table>
+        """
+            comp_section = f"""
+        <h2>Cohort Group Comparisons (Omnibus)</h2>
+        <table>
+          <thead><tr><th>ID</th><th>Label</th><th>Groups</th><th>Group Means (± SD)</th>
+          <th>Test</th><th>Stat</th><th>p</th><th>BH q</th><th>Sig</th></tr></thead>
+          <tbody>{"".join(omni_trs)}</tbody>
+        </table>
+        {posthoc_html}
+        """
+        else:
+            comp_trs = "\n".join(
+                f"<tr><td>{c.syllable}</td><td>{html_mod.escape(c.label)}</td>"
+                f"<td>{html_mod.escape(c.group_a)} vs {html_mod.escape(c.group_b)}</td>"
+                f"<td>{c.mean_a:.4f}</td><td>{c.mean_b:.4f}</td>"
+                f"<td>{c.log2_fc:+.2f}</td><td>{c.cohens_d:+.2f}</td>"
+                f"<td>{html_mod.escape(c.test_name)}</td>"
+                f"<td>{c.p_value:.4g}</td><td>{c.q_value_bh:.4g}</td>"
+                f"<td>{'<strong>*</strong>' if c.significant else 'ns'}</td></tr>"
+                for c in comparisons
+            )
+            comp_section = f"""
         <h2>Cohort Group Comparisons</h2>
         <table>
           <thead><tr><th>ID</th><th>Label</th><th>Comparison</th><th>Mean A</th><th>Mean B</th>
