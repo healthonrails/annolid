@@ -14,6 +14,7 @@ from annolid.annotation.pose_interop.deeplabcut import (
     write_dlc_training_project,
 )
 from annolid.annotation.pose_interop.labelme import (
+    _sanitize_output_stem,
     read_pose_from_coco_json,
     read_pose_from_labelme_dir,
     read_pose_from_tracking_csv,
@@ -282,6 +283,17 @@ def import_pose_to_labelme(
     frame_to_wh: Dict[Tuple[int, int], Tuple[int, int]] = {}
     extracted_frames = 0
 
+    def _resolved_frame_prefix(
+        vid: int, *, multi_video_flag: bool, vid_names_map: Dict[int, Any]
+    ) -> str:
+        vprefix = _sanitize_output_stem(
+            str(vid_names_map.get(vid, f"video{vid}")), fallback=f"video{vid}"
+        )
+        if filename_prefix:
+            safe_user = _sanitize_output_stem(filename_prefix, fallback=f"video{vid}")
+            return f"{safe_user}_{vprefix}" if multi_video_flag else safe_user
+        return vprefix if multi_video_flag else ""
+
     if save_frames and fmt == "sleap_slp":
         from PIL import Image
 
@@ -290,21 +302,24 @@ def import_pose_to_labelme(
         vid_names = dataset.metadata.get("video_names") or {}
 
         if detect_sleap_container(src_path) == "zip":
+            safe_zip_prefix = (
+                _sanitize_output_stem(filename_prefix, fallback="video0")
+                if filename_prefix
+                else ""
+            )
             zip_img_map, zip_wh_map = extract_sleap_zip_frames(
                 src_path,
                 dataset,
                 out_root,
-                filename_prefix=filename_prefix or "",
+                filename_prefix=safe_zip_prefix,
             )
             frame_to_image.update(zip_img_map)
             frame_to_wh.update(zip_wh_map)
             extracted_frames += len(zip_img_map)
             if not zip_img_map:
                 for vid in used_vids:
-                    prefix = (
-                        str(vid_names.get(vid, f"video{vid}"))
-                        if multi_video
-                        else (filename_prefix or "")
+                    prefix = _resolved_frame_prefix(
+                        vid, multi_video_flag=multi_video, vid_names_map=vid_names
                     )
                     ext_raw = (
                         video_path
@@ -334,10 +349,8 @@ def import_pose_to_labelme(
         else:
             with SleapH5Reader(src_path) as reader:
                 for vid in used_vids:
-                    prefix = (
-                        str(vid_names.get(vid, f"video{vid}"))
-                        if multi_video
-                        else (filename_prefix or "")
+                    prefix = _resolved_frame_prefix(
+                        vid, multi_video_flag=multi_video, vid_names_map=vid_names
                     )
                     if reader.has_embedded_frames(vid):
                         mapping = reader.save_embedded_frames(
@@ -384,11 +397,16 @@ def import_pose_to_labelme(
                             )
     elif save_frames and video_path and Path(video_path).expanduser().is_file():
         f_indices = [int(f.frame_index) for f in dataset.frames]
+        safe_ext_prefix = (
+            _sanitize_output_stem(filename_prefix, fallback="video0")
+            if filename_prefix
+            else ""
+        )
         mapping, sizes = _extract_video_frames(
             Path(video_path).expanduser(),
             f_indices,
             out_root,
-            name_prefix=filename_prefix or "",
+            name_prefix=safe_ext_prefix,
         )
         for fidx, rel in mapping.items():
             frame_to_image[(0, fidx)] = rel

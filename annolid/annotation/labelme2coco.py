@@ -869,6 +869,26 @@ def _append_keypoint_annotations(
         segmentations: List[List[float]] = []
         mask_union = np.zeros((int(h), int(w)), dtype=np.uint8)
         for shape in non_point_shapes:
+            st = str(shape.get("shape_type") or "polygon").lower().strip()
+            if st == "mask" and shape.get("mask") is not None:
+                try:
+                    shape_mask = labelme.utils.shape_to_mask(
+                        (int(h), int(w)),
+                        shape.get("points") or [],
+                        "mask",
+                        mask=shape.get("mask"),
+                    )
+                    mask_union = np.maximum(mask_union, shape_mask.astype(np.uint8))
+                    from annolid.annotation.masks import mask_to_polygons
+
+                    polys, _ = mask_to_polygons(shape_mask.astype(np.uint8))
+                    for poly_flat in polys:
+                        coords = [float(v) for v in poly_flat]
+                        if len(coords) >= 6:
+                            segmentations.append(coords)
+                except Exception:
+                    continue
+                continue
             poly = _shape_to_polygon_points(
                 shape,
                 image_hw=(int(h), int(w)),
@@ -899,6 +919,9 @@ def _append_keypoint_annotations(
                     float(bbox[2]),
                     float(bbox[3]),
                 ]
+            if not segmentations and bbox and len(bbox) == 4:
+                x, y, bw, bh = bbox
+                segmentations = [[x, y, x + bw, y, x + bw, y + bh, x, y + bh]]
         elif xy_visible:
             xs = [xy[0] for xy in xy_visible]
             ys = [xy[1] for xy in xy_visible]
@@ -933,6 +956,28 @@ def _append_keypoint_annotations(
     return next_ann_id
 
 
+def _with_prefixed_image_paths(
+    data: Dict[str, object], prefix: str
+) -> Dict[str, object]:
+    """Return a shallow copy of COCO payload with image ``file_name`` prefixed."""
+    clean_prefix = prefix.strip("/")
+    out = dict(data)
+    images = data.get("images")
+    if isinstance(images, list):
+        prefixed_images = []
+        for img in images:
+            if isinstance(img, dict):
+                img_copy = dict(img)
+                fname = str(img_copy.get("file_name") or "").replace("\\", "/")
+                if fname and not fname.startswith(f"{clean_prefix}/"):
+                    img_copy["file_name"] = f"{clean_prefix}/{fname}"
+                prefixed_images.append(img_copy)
+            else:
+                prefixed_images.append(img)
+        out["images"] = prefixed_images
+    return out
+
+
 def _write_coco_export_files(
     out_dir: Path,
     input_dir: Path,
@@ -950,8 +995,16 @@ def _write_coco_export_files(
     atomic_write_json(train_ann, train_data, indent=2)
     atomic_write_json(valid_ann, valid_data, indent=2)
 
-    atomic_write_json(out_dir / "annotations_train.json", train_data, indent=2)
-    atomic_write_json(out_dir / "annotations_valid.json", valid_data, indent=2)
+    atomic_write_json(
+        out_dir / "annotations_train.json",
+        _with_prefixed_image_paths(train_data, "train"),
+        indent=2,
+    )
+    atomic_write_json(
+        out_dir / "annotations_valid.json",
+        _with_prefixed_image_paths(valid_data, "valid"),
+        indent=2,
+    )
 
     meta = {
         "DATASET": {

@@ -61,23 +61,8 @@ def _resolve_canonical_axes(
         raise MovementNWBExportError("PoseDataset contains no frames to export.")
 
     frame_indices = sorted({int(f.frame_index) for f in dataset.frames})
-    keypoints = list(dataset.keypoints)
-    if not keypoints:
-        seen_k: set[str] = set()
-        for f in dataset.frames:
-            for inst in f.instances:
-                for kp in inst.keypoints:
-                    if kp not in seen_k:
-                        seen_k.add(kp)
-                        keypoints.append(kp)
-    individuals = list(dataset.instances)
-    if not individuals:
-        seen_i: set[str] = set()
-        for f in dataset.frames:
-            for inst in f.instances:
-                if inst.instance_name not in seen_i:
-                    seen_i.add(inst.instance_name)
-                    individuals.append(inst.instance_name)
+    keypoints = dataset.resolved_keypoints()
+    individuals = dataset.resolved_instances()
     if not keypoints or not individuals:
         raise MovementNWBExportError(
             "PoseDataset must contain at least one keypoint and one individual."
@@ -130,13 +115,15 @@ def build_movement_arrays(
 
     pos = np.full((n_t, 2, n_k, n_i), np.nan, dtype=np.float64)
     conf = np.full((n_t, n_k, n_i), np.nan, dtype=np.float64)
+    _, slot_map = dataset.resolve_instance_slots()
 
     for pf in dataset.frames:
         t_idx = f_to_pos.get(int(pf.frame_index))
         if t_idx is None:
             continue
         for inst in pf.instances:
-            i_idx = i_to_pos.get(inst.instance_name)
+            slot_name = slot_map.get(id(inst), inst.instance_name)
+            i_idx = i_to_pos.get(slot_name)
             if i_idx is None:
                 continue
             for kp_name, pt in inst.keypoints.items():
@@ -361,6 +348,7 @@ def build_nwb_pose_spec(
             "edges": edge_indices,
         },
         "individuals": individuals,
+        "frames": [int(f) for f in bundle["coords"]["frame_index"].tolist()],
         "time_s": bundle["coords"]["time"],
         "position": bundle["position"],
         "confidence": bundle["confidence"],

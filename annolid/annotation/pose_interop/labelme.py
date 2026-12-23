@@ -367,12 +367,11 @@ def _build_shape_pose_frames(
         tid_prefix="instance",
     )
 
-    by_frame: Dict[int, Dict[Tuple[str, Optional[int]], PoseInstance]] = {}
-    order_by_frame: Dict[int, List[Tuple[str, Optional[int]]]] = {}
-    kp_meta_by_slot: Dict[Tuple[int, str, Optional[int], str], Tuple[bool, float]] = {}
-
+    resolved_obs: List[Tuple[Dict[str, Any], str, str]] = []
+    gids_by_inst: Dict[str, set[int]] = {}
+    gids_by_inst_kp: Dict[Tuple[str, str], set[int]] = {}
+    kps_by_inst_gid: Dict[Tuple[str, int], set[str]] = {}
     for o in raw_obs:
-        fidx = o["frame_index"]
         gid = o["gid"]
         raw_label = o["raw_label"]
 
@@ -395,21 +394,57 @@ def _build_shape_pose_frames(
             if inst_name == default_instance and o["payload_instance"]:
                 inst_name = o["payload_instance"]
 
-        # When multiple observations resolve to the same named instance (e.g. parent + parts),
-        # merge them under a single per-frame PoseInstance key.
-        key = (inst_name, gid if inst_name.startswith("instance_") else None)
+        if gid is not None:
+            gid_int = int(gid)
+            gids_by_inst.setdefault(inst_name, set()).add(gid_int)
+            gids_by_inst_kp.setdefault((inst_name, kp_name), set()).add(gid_int)
+            kps_by_inst_gid.setdefault((inst_name, gid_int), set()).add(kp_name)
+        resolved_obs.append((o, inst_name, kp_name))
+
+    # An instance name represents multiple same-class tracks when the same
+    # (instance_name, kp_name) repeats across distinct group_ids, or when at
+    # least two distinct group_ids each carry multiple keypoints for it.
+    # Single-animal disjoint body-part masks (e.g. nose=1, left_ear=2, tail=3)
+    # do NOT collide on any keypoint and stay merged into one animal.
+    colliding_inst_names: set[str] = {
+        inst for (inst, _kp), gids in gids_by_inst_kp.items() if len(gids) > 1
+    }
+    multi_kp_gids_by_inst: Dict[str, int] = {}
+    for (inst, _gid), kps in kps_by_inst_gid.items():
+        if len(kps) > 1:
+            multi_kp_gids_by_inst[inst] = multi_kp_gids_by_inst.get(inst, 0) + 1
+    for inst, cnt in multi_kp_gids_by_inst.items():
+        if cnt > 1:
+            colliding_inst_names.add(inst)
+
+    by_frame: Dict[int, Dict[Tuple[str, Optional[int]], PoseInstance]] = {}
+    order_by_frame: Dict[int, List[Tuple[str, Optional[int]]]] = {}
+    kp_meta_by_slot: Dict[Tuple[int, str, Optional[int], str], Tuple[bool, float]] = {}
+
+    for o, inst_name, kp_name in resolved_obs:
+        fidx = o["frame_index"]
+        gid = o["gid"]
+
+        # When multiple observations resolve to the same uniquely-named instance
+        # (e.g. parent + parts or single-animal VOS body-part IDs), merge them
+        # under one per-frame PoseInstance key. Keep distinct group_ids separate
+        # when the same class name has colliding multi-animal tracks.
+        keep_gid = inst_name in colliding_inst_names
+        merged_part_gids = not keep_gid and len(gids_by_inst.get(inst_name, set())) > 1
+        effective_tid = None if merged_part_gids else gid
+        key = (inst_name, gid if keep_gid else None)
         fmap = by_frame.setdefault(fidx, {})
         if key not in fmap:
             fmap[key] = PoseInstance(
                 instance_name=inst_name,
                 keypoints={},
-                track_id=gid,
+                track_id=effective_tid,
                 is_predicted=bool(o["is_predicted"]),
             )
             order_by_frame.setdefault(fidx, []).append(key)
         inst_obj = fmap[key]
-        if inst_obj.track_id is None and gid is not None:
-            inst_obj.track_id = gid
+        if inst_obj.track_id is None and effective_tid is not None:
+            inst_obj.track_id = effective_tid
 
         slot = (fidx, key[0], key[1], kp_name)
         new_score = float(o["score"]) if o["score"] is not None else -1.0
@@ -553,7 +588,12 @@ def read_pose_from_labelme_dir(
             },
         )
         dataset.keypoints = dataset.resolved_keypoints()
-        dataset.instances = dataset.resolved_instances()
+        slots, slot_map = dataset.resolve_instance_slots()
+        for frame in dataset.frames:
+            for inst in frame.instances:
+                if id(inst) in slot_map:
+                    inst.instance_name = slot_map[id(inst)]
+        dataset.instances = slots
         dataset.multi_animal = dataset.is_multi_animal()
         return dataset
 
@@ -676,7 +716,12 @@ def read_pose_from_labelme_dir(
         },
     )
     dataset.keypoints = dataset.resolved_keypoints()
-    dataset.instances = dataset.resolved_instances()
+    slots, slot_map = dataset.resolve_instance_slots()
+    for frame in dataset.frames:
+        for inst in frame.instances:
+            if id(inst) in slot_map:
+                inst.instance_name = slot_map[id(inst)]
+    dataset.instances = slots
     dataset.multi_animal = dataset.is_multi_animal()
     return dataset
 
@@ -786,7 +831,7 @@ def write_pose_to_labelme_dir(
         user_schema = None
 
     label_map = build_label_mapper(dataset.resolved_keypoints(), user_schema)
-    instances_order = dataset.resolved_instances()
+    instances_order, slot_map = dataset.resolve_instance_slots()
     inst_to_gid = {name: idx for idx, name in enumerate(instances_order)}
     is_multi = dataset.is_multi_animal()
 
@@ -803,7 +848,7 @@ def write_pose_to_labelme_dir(
         shapes: List[Dict[str, Any]] = []
 
         for local_idx, inst in enumerate(frame.instances):
-            inst_name = str(inst.instance_name or "").strip()
+            inst_name = slot_map.get(id(inst), str(inst.instance_name or "").strip())
             if inst.track_id is not None and int(inst.track_id) >= 0:
                 gid: Optional[int] = int(inst.track_id)
             elif is_multi:
@@ -839,7 +884,13 @@ def write_pose_to_labelme_dir(
             safe_prefix = _sanitize_output_stem(
                 filename_prefix, fallback=f"video{int(frame.video_index)}"
             )
-            json_name = f"{safe_prefix}_{int(frame.frame_index):09d}.json"
+            if multi_video:
+                vprefix = _sanitize_output_stem(
+                    frame.video_name, fallback=f"video{int(frame.video_index)}"
+                )
+                json_name = f"{safe_prefix}_{vprefix}_{int(frame.frame_index):09d}.json"
+            else:
+                json_name = f"{safe_prefix}_{int(frame.frame_index):09d}.json"
         elif multi_video:
             vprefix = _sanitize_output_stem(
                 frame.video_name, fallback=f"video{int(frame.video_index)}"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import shutil
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -122,7 +123,6 @@ def _keypoint_shapes(
                 "shape_type": "point",
                 "kp_visibility": vis_code,
                 "flags": {
-                    "kp_visibility": vis_code,
                     "kp_visible": bool(vis_code == 2),
                 },
             }
@@ -136,37 +136,95 @@ def _resolve_image_path(
     coco_json_path: Path,
     images_dir: Optional[Path],
 ) -> Path:
-    rel = Path(str(image_file_name))
-    if rel.is_absolute():
-        return rel
-    candidates: List[Path] = []
+    raw = str(image_file_name or "").strip().replace("\\", "/")
+    if not raw:
+        raise ValueError("COCO image file_name must be non-empty.")
+
+    ann_dir = coco_json_path.resolve().parent
+    root_dir = ann_dir.parent
+    allowed_roots: List[Path] = []
     if images_dir is not None:
-        candidates.append((images_dir / rel).resolve())
-        candidates.append((images_dir / rel.name).resolve())
+        allowed_roots.append(images_dir.resolve())
+    for root in (ann_dir, root_dir):
+        if root not in allowed_roots:
+            allowed_roots.append(root)
+
+    def _is_within_allowed(path: Path) -> bool:
+        resolved = path.resolve()
+        return any(resolved.is_relative_to(root) for root in allowed_roots)
+
+    rel = Path(raw)
+    is_abs = (
+        rel.is_absolute() or raw.startswith("/") or (len(raw) >= 2 and raw[1] == ":")
+    )
+    if is_abs:
+        if not rel.is_absolute():
+            raise ValueError(
+                f"Unsafe COCO image file_name (absolute path outside allowed roots): {image_file_name!r}"
+            )
+        resolved_abs = rel.resolve()
+        if not _is_within_allowed(resolved_abs):
+            raise ValueError(
+                f"Unsafe COCO image file_name (absolute path outside allowed roots): {image_file_name!r}"
+            )
+        return resolved_abs
+
+    if ".." in rel.parts:
+        raise ValueError(
+            f"Unsafe COCO image file_name (path traversal not allowed): {image_file_name!r}"
+        )
+
+    candidates: List[Tuple[Path, Path]] = []
+    if images_dir is not None:
+        img_root = images_dir.resolve()
+        candidates.append((img_root, img_root / rel))
+        candidates.append((img_root, img_root / rel.name))
 
     # Common COCO layouts:
     # - <root>/annotations/train.json + file_name=images/xxx.png
     # - <root>/train/annotations.json + file_name=xxx.png
-    ann_dir = coco_json_path.parent
-    root_dir = ann_dir.parent
     candidates.extend(
         [
-            (ann_dir / rel).resolve(),
-            (root_dir / rel).resolve(),
-            (root_dir / "images" / rel).resolve(),
-            (root_dir / "images" / rel.name).resolve(),
-            (ann_dir / "images" / rel).resolve(),
-            (ann_dir / "images" / rel.name).resolve(),
+            (ann_dir, ann_dir / rel),
+            (root_dir, root_dir / rel),
+            (root_dir, root_dir / "images" / rel),
+            (root_dir, root_dir / "images" / rel.name),
+            (ann_dir, ann_dir / "images" / rel),
+            (ann_dir, ann_dir / "images" / rel.name),
         ]
     )
-    for candidate in candidates:
-        if candidate.exists():
-            return candidate
-    # Preserve previous behavior for warning messages.
-    return (ann_dir / rel).resolve()
+    for base, candidate in candidates:
+        if not (candidate.exists() or candidate.is_symlink()):
+            continue
+        resolved = candidate.resolve()
+        if not resolved.is_relative_to(base):
+            raise ValueError(
+                f"Unsafe COCO image file_name escapes allowed roots: {image_file_name!r}"
+            )
+        if resolved.exists():
+            return resolved
+    # Preserve previous behavior for warning messages while staying confined.
+    fallback = (ann_dir / rel).resolve()
+    if not _is_within_allowed(fallback):
+        raise ValueError(
+            f"Unsafe COCO image file_name escapes allowed roots: {image_file_name!r}"
+        )
+    return fallback
 
 
-def _image_target_relative(file_name: str, *, image_id: int) -> Path:
+def _sanitize_source_prefix(raw: Optional[str]) -> str:
+    text = str(raw or "").strip().replace("\\", "/")
+    if not text:
+        return ""
+    parts = [p for p in text.split("/") if p and p not in {".", ".."}]
+    joined = "_".join(parts)
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", joined).strip("._-")
+    return cleaned
+
+
+def _image_target_relative(
+    file_name: str, *, image_id: int, source_prefix: Optional[str] = None
+) -> Path:
     raw = str(file_name or "").replace("\\", "/")
     rel = Path(raw)
     # Keep relative structure when provided by COCO, but strip absolute roots
@@ -177,7 +235,10 @@ def _image_target_relative(file_name: str, *, image_id: int) -> Path:
     rel = Path(*safe_parts) if safe_parts else Path("images") / f"image_{int(image_id)}"
     if not rel.suffix:
         rel = rel.with_suffix(".png")
-    # Avoid collisions in flat or duplicated names.
+    # Avoid collisions in flat, duplicated, or multi-source COCO datasets.
+    prefix_token = _sanitize_source_prefix(source_prefix)
+    if prefix_token:
+        return rel.with_name(f"{prefix_token}__{rel.stem}__{int(image_id)}{rel.suffix}")
     return rel.with_name(f"{rel.stem}__{int(image_id)}{rel.suffix}")
 
 
@@ -360,6 +421,7 @@ def _convert_coco_json(
     save_json_with_image: bool,
     link_mode: str = "hardlink",
     write_pose_schema: bool = False,
+    source_prefix: Optional[str] = None,
 ) -> Dict[str, int]:
     """Shared COCO->LabelMe converter for both dataset and legacy layouts."""
 
@@ -405,8 +467,14 @@ def _convert_coco_json(
             continue
 
         if save_json_with_image:
-            rel_target = _image_target_relative(file_name, image_id=image_id)
+            rel_target = _image_target_relative(
+                file_name, image_id=image_id, source_prefix=source_prefix
+            )
             target_image = (output_dir / rel_target).resolve()
+            if not target_image.is_relative_to(output_dir):
+                raise ValueError(
+                    f"Refusing to write image outside output_dir: {target_image}"
+                )
             _install_file(resolved_image, target_image, mode=link_mode)
             copied_images += 1
         else:
@@ -504,6 +572,7 @@ def convert_coco_json_to_labelme(
     save_json_with_image: bool = True,
     link_mode: str = "hardlink",
     write_pose_schema: bool = False,
+    source_prefix: Optional[str] = None,
 ) -> Dict[str, int]:
     """Convert one COCO JSON into LabelMe JSON files.
 
@@ -520,6 +589,7 @@ def convert_coco_json_to_labelme(
         save_json_with_image=save_json_with_image,
         link_mode=link_mode,
         write_pose_schema=write_pose_schema,
+        source_prefix=source_prefix,
     )
 
 
@@ -533,6 +603,7 @@ def convert_coco_json_to_labelme_dataset(
     include_bbox_when_missing: bool = True,
     link_mode: str = "hardlink",
     write_pose_schema: bool = False,
+    source_prefix: Optional[str] = None,
 ) -> Dict[str, int]:
     """Convert one COCO JSON into a LabelMe dataset with sidecar JSON next to images."""
     return convert_coco_json_to_labelme(
@@ -545,6 +616,7 @@ def convert_coco_json_to_labelme_dataset(
         save_json_with_image=True,
         link_mode=link_mode,
         write_pose_schema=write_pose_schema,
+        source_prefix=source_prefix,
     )
 
 
@@ -627,13 +699,29 @@ def convert_coco_annotations_dir_to_labelme_dataset(
     }
     merged_keypoints: List[str] = []
     merged_edges: List[Tuple[str, str]] = []
+    used_prefixes: set[str] = set()
     for coco_json in coco_jsons:
+        try:
+            rel_coco = coco_json.resolve().relative_to(annotations_dir)
+            base_prefix = _sanitize_source_prefix(str(rel_coco.with_suffix("")))
+        except ValueError:
+            base_prefix = _sanitize_source_prefix(coco_json.stem)
+        if not base_prefix:
+            base_prefix = "coco"
+        prefix = base_prefix
+        suffix_idx = 2
+        while prefix in used_prefixes:
+            prefix = f"{base_prefix}_{suffix_idx}"
+            suffix_idx += 1
+        used_prefixes.add(prefix)
+
         summary = convert_coco_json_to_labelme_dataset(
             coco_json,
             output_dir=output_dir,
             images_dir=images_dir,
             link_mode=link_mode,
             write_pose_schema=False,
+            source_prefix=prefix,
         )
         totals["images_total"] += int(summary.get("images_total", 0))
         totals["converted_images"] += int(summary.get("converted_images", 0))

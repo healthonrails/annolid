@@ -232,16 +232,134 @@ class PoseDataset:
                         ordered.append(kp_name)
         return ordered
 
-    def resolved_instances(self) -> List[str]:
-        """Return ordered instance/individual names."""
-        ordered = list(self.instances)
-        seen = set(ordered)
+    def resolve_instance_slots(self) -> Tuple[List[str], Dict[int, str]]:
+        """Resolve canonical slot names for all instances without same-class collisions.
+
+        Returns ``(ordered_slots, instance_id_to_slot)`` where ``instance_id_to_slot``
+        maps ``id(inst)`` for every ``PoseInstance`` in ``self.frames`` to its
+        disambiguated slot name.
+
+        When an ``instance_name`` only ever maps to a single ``track_id`` (and never
+        appears more than once on the same frame), its slot name remains unchanged.
+        When multiple distinct ``track_id``s (or multiple instances on the same frame)
+        share the same ``instance_name``, each distinct track is deterministically
+        disambiguated as ``f"{name}_{track_id}"`` (or ``f"{name}_{occ_idx}"`` when
+        ``track_id`` is ``None``).
+        """
+        non_none_tids_by_name: Dict[str, set[int]] = {}
+        max_per_frame_by_name: Dict[str, int] = {}
         for frame in self.frames:
+            frame_counts: Dict[str, int] = {}
             for inst in frame.instances:
                 name = str(inst.instance_name or "").strip()
-                if name and name not in seen:
-                    seen.add(name)
-                    ordered.append(name)
+                if not name:
+                    continue
+                frame_counts[name] = frame_counts.get(name, 0) + 1
+                if inst.track_id is not None:
+                    non_none_tids_by_name.setdefault(name, set()).add(
+                        int(inst.track_id)
+                    )
+            for name, cnt in frame_counts.items():
+                if cnt > max_per_frame_by_name.get(name, 0):
+                    max_per_frame_by_name[name] = cnt
+
+        colliding_names: set[str] = {
+            name
+            for name in set(non_none_tids_by_name) | set(max_per_frame_by_name)
+            if len(non_none_tids_by_name.get(name, set())) > 1
+            or max_per_frame_by_name.get(name, 0) > 1
+        }
+
+        reserved_names: set[str] = {
+            str(n or "").strip()
+            for n in self.instances
+            if str(n or "").strip() and str(n or "").strip() not in colliding_names
+        }
+        for name in set(non_none_tids_by_name) | set(max_per_frame_by_name):
+            if name not in colliding_names:
+                reserved_names.add(name)
+
+        key_to_slot: Dict[Tuple[str, Optional[int], Optional[int]], str] = {}
+        observed_slots_by_base: Dict[str, List[str]] = {}
+        inst_to_slot: Dict[int, str] = {}
+        used_slots: set[str] = set(reserved_names)
+
+        def _allocate_slot(base_name: str, suffix_token: object) -> str:
+            cand = f"{base_name}_{suffix_token}"
+            if cand not in used_slots:
+                used_slots.add(cand)
+                return cand
+            alt = f"{base_name}_track{suffix_token}"
+            if alt not in used_slots:
+                used_slots.add(alt)
+                return alt
+            idx = 2
+            while f"{cand}_{idx}" in used_slots:
+                idx += 1
+            chosen = f"{cand}_{idx}"
+            used_slots.add(chosen)
+            return chosen
+
+        for frame in self.frames:
+            untracked_occ: Dict[str, int] = {}
+            tracked_occ: Dict[Tuple[str, int], int] = {}
+            for inst in frame.instances:
+                name = str(inst.instance_name or "").strip()
+                if not name:
+                    continue
+                if name not in colliding_names:
+                    slot = name
+                elif inst.track_id is not None:
+                    tid = int(inst.track_id)
+                    occ = tracked_occ.get((name, tid), 0)
+                    tracked_occ[(name, tid)] = occ + 1
+                    slot_key = (name, tid, None if occ == 0 else occ)
+                    slot = key_to_slot.get(slot_key)
+                    if slot is None:
+                        token: object = tid if occ == 0 else f"{tid}_{occ}"
+                        slot = _allocate_slot(name, token)
+                        key_to_slot[slot_key] = slot
+                else:
+                    occ = untracked_occ.get(name, 0)
+                    untracked_occ[name] = occ + 1
+                    slot_key = (name, None, occ)
+                    slot = key_to_slot.get(slot_key)
+                    if slot is None:
+                        slot = _allocate_slot(name, occ)
+                        key_to_slot[slot_key] = slot
+
+                inst_to_slot[id(inst)] = slot
+                bucket = observed_slots_by_base.setdefault(name, [])
+                if slot not in bucket:
+                    bucket.append(slot)
+
+        ordered: List[str] = []
+        seen: set[str] = set()
+        for raw_name in self.instances:
+            name = str(raw_name or "").strip()
+            if not name:
+                continue
+            if name in colliding_names:
+                for slot in observed_slots_by_base.get(name, []):
+                    if slot not in seen:
+                        seen.add(slot)
+                        ordered.append(slot)
+            elif name not in seen:
+                seen.add(name)
+                ordered.append(name)
+
+        for frame in self.frames:
+            for inst in frame.instances:
+                slot = inst_to_slot.get(id(inst))
+                if slot and slot not in seen:
+                    seen.add(slot)
+                    ordered.append(slot)
+
+        return ordered, inst_to_slot
+
+    def resolved_instances(self) -> List[str]:
+        """Return ordered instance/individual names (disambiguating same-class collisions)."""
+        ordered, _slot_map = self.resolve_instance_slots()
         return ordered
 
     def is_multi_animal(self) -> bool:

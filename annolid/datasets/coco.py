@@ -919,7 +919,8 @@ def _convert_coco_split(
         if width <= 0 or height <= 0:
             continue
 
-        stem = f"{Path(file_name).stem}__{int(image_id)}"
+        normalized_file_name = file_name.replace("\\", "/")
+        stem = f"{Path(normalized_file_name).stem}__{int(image_id)}"
         dst_image = (
             output_dir / "images" / split_name / f"{stem}{src_image.suffix or '.jpg'}"
         )

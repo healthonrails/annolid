@@ -103,6 +103,8 @@ def export_overlay_document_labelme(
             other_data["overlay_element"] = shape.source_tag
         if shape.source_path is not None:
             other_data["overlay_source"] = shape.source_path
+        if bool(getattr(shape, "locked", False)):
+            other_data["locked"] = True
         shapes.append(
             {
                 "label": shape.label or shape.id,
@@ -116,6 +118,13 @@ def export_overlay_document_labelme(
                 **other_data,
             }
         )
+    overlay_meta = {
+        "source_path": document.source_path,
+        "source_kind": document.source_kind,
+        "layer_name": document.layer_name,
+        "transform": _overlay_transform_to_dict(document.transform),
+        "landmark_pairs": list(document.landmark_pairs or []),
+    }
     payload = {
         "version": "annolid-overlay-export",
         "flags": {},
@@ -124,14 +133,9 @@ def export_overlay_document_labelme(
         "imageData": None,
         "imageHeight": 0,
         "imageWidth": 0,
+        "overlay": overlay_meta,
         "otherData": {
-            "overlay": {
-                "source_path": document.source_path,
-                "source_kind": document.source_kind,
-                "layer_name": document.layer_name,
-                "transform": _overlay_transform_to_dict(document.transform),
-                "landmark_pairs": list(document.landmark_pairs or []),
-            }
+            "overlay": overlay_meta,
         },
     }
     atomic_write_text(resolved, json.dumps(payload, indent=2))

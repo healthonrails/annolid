@@ -3,6 +3,12 @@ import json
 from pathlib import Path
 import shutil
 
+import yaml
+
+from annolid.utils.atomic_io import atomic_write_text
+
+_BACKGROUND_CATEGORY_NAMES = frozenset({"background", "_background_"})
+
 
 def xywh2cxcywh(box, img_size):
     """convert COCO bounding box format to YOLO format.
@@ -85,7 +91,6 @@ def create_dataset(
     if is_segmentation is None:
         is_segmentation = False
 
-    categories = []
     images_path = Path(f"{results_dir}/{dataset_type}/images")
     images_path.mkdir(parents=True, exist_ok=True)
 
@@ -99,20 +104,35 @@ def create_dataset(
 
     img_file_path = Path(json_file).parent.resolve()
 
-    for img in data["images"]:
+    cat_id_to_idx: dict[int, int] = {}
+    categories: list[str] = []
+    excluded_category_ids: set[int] = set()
+    for c in data.get("categories") or []:
+        cid = int(c["id"])
+        cname = str(c.get("name") or "")
+        if cid == 0 and cname.strip().lower() in _BACKGROUND_CATEGORY_NAMES:
+            excluded_category_ids.add(cid)
+            continue
+        if cid not in cat_id_to_idx:
+            cat_id_to_idx[cid] = len(cat_id_to_idx)
+            categories.append(cname)
+
+    images_list = data.get("images") or []
+    stem_counts: dict[str, int] = {}
+    for img in images_list:
+        raw_fn = str(img.get("file_name") or "").strip().replace("\\", "/")
+        if raw_fn:
+            st = Path(raw_fn).stem
+            stem_counts[st] = stem_counts.get(st, 0) + 1
+    used_stems: set[str] = set()
+    images_root_resolved = images_path.resolve()
+
+    for img in images_list:
         file_name = img["file_name"]
         img_width = img["width"]
         img_height = img["height"]
 
         img_id = img["id"]
-
-        cat_id_to_idx: dict[int, int] = {}
-        for c in data.get("categories") or []:
-            cid = int(c["id"])
-            if cid == 0:
-                continue
-            if cid not in cat_id_to_idx:
-                cat_id_to_idx[cid] = len(cat_id_to_idx)
 
         rel_path = _validate_coco_image_relpath(file_name)
         src_img_path = (img_file_path / rel_path).resolve()
@@ -122,18 +142,46 @@ def create_dataset(
             raise ValueError(
                 f"COCO image file_name escapes dataset directory: {file_name!r}"
             ) from exc
-        shutil.copy(src_img_path, images_path)
-        anno_txt_name = Path(rel_path.name).stem + ".txt"
-        anno_txt_file = labels_path / anno_txt_name
+
+        base_stem = rel_path.stem or f"image_{img_id}"
+        if stem_counts.get(base_stem, 0) == 1 and base_stem not in used_stems:
+            out_stem = base_stem
+        else:
+            parent_parts = [
+                p for p in rel_path.parent.parts if p not in ("", ".", "..", "/", "\\")
+            ]
+            parent_prefix = "_".join(parent_parts)
+            candidate_stem = (
+                f"{parent_prefix}_{base_stem}"
+                if parent_prefix
+                else f"{base_stem}__{img_id}"
+            )
+            if candidate_stem in used_stems:
+                candidate_stem = f"{candidate_stem}__{img_id}"
+            suffix_idx = 2
+            while candidate_stem in used_stems:
+                candidate_stem = f"{base_stem}__{img_id}_{suffix_idx}"
+                suffix_idx += 1
+            out_stem = candidate_stem
+        used_stems.add(out_stem)
+
+        dst_img_path = (images_path / f"{out_stem}{rel_path.suffix}").resolve()
+        if not dst_img_path.is_relative_to(images_root_resolved):
+            raise ValueError(
+                f"Refusing to write image outside output directory: {dst_img_path}"
+            )
+        shutil.copy2(src_img_path, dst_img_path)
+        anno_txt_file = labels_path / f"{out_stem}.txt"
         with open(anno_txt_file, "w", encoding="utf-8") as atf:
             for ann in data["annotations"]:
                 if ann["image_id"] == img_id:
+                    ann_cat_id = int(ann["category_id"])
+                    if class_id is None and ann_cat_id in excluded_category_ids:
+                        continue
                     target_cls = (
                         class_id
                         if class_id is not None
-                        else cat_id_to_idx.get(
-                            int(ann["category_id"]), max(0, int(ann["category_id"]) - 1)
-                        )
+                        else cat_id_to_idx.get(ann_cat_id, max(0, ann_cat_id - 1))
                     )
                     box = (
                         xywh2cxcywh(ann["bbox"], (img_width, img_height))
@@ -154,7 +202,23 @@ def create_dataset(
                                 from pycocotools import mask as mask_util
                                 from annolid.annotation.masks import mask_to_polygons
 
-                                decoded = mask_util.decode(seg)
+                                counts = seg.get("counts")
+                                size = seg.get("size")
+                                if (
+                                    isinstance(counts, list)
+                                    and isinstance(size, (list, tuple))
+                                    and len(size) >= 2
+                                ):
+                                    rle = mask_util.frPyObjects(
+                                        [seg], int(size[0]), int(size[1])
+                                    )[0]
+                                else:
+                                    rle = dict(seg)
+                                    if isinstance(counts, str):
+                                        rle["counts"] = counts.encode("utf-8")
+                                decoded = mask_util.decode(rle)
+                                if decoded.ndim == 3:
+                                    decoded = decoded[:, :, 0]
                                 polys, _ = mask_to_polygons(decoded)
                                 polygons = [p.tolist() for p in polys if len(p) >= 6]
                             except Exception:
@@ -180,19 +244,19 @@ def create_dataset(
                             )
                         )
 
-    for c in data["categories"]:
-        # exclude background with id 0
-        if not c["id"] == 0:
-            categories.append(c["name"])
-
-    data_yaml = Path(f"{results_dir}/data.yaml")
+    data_yaml = Path(results_dir) / "data.yaml"
     names = list(categories)
-    # dataset folder is in same dir as the yolo folder
-    with open(data_yaml, "w", encoding="utf-8") as dy:
-        dy.write("train: ../train/images\n")
-        dy.write("val: ../val/images\n")
-        dy.write("test: ../test/images\n")
-        dy.write(f"nc: {len(names)}\n")
-        dy.write(f"names: {names}")
+    yaml_payload = {
+        "train": "../train/images",
+        "val": "../val/images",
+        "test": "../test/images",
+        "nc": len(names),
+        "names": names,
+    }
+    atomic_write_text(
+        data_yaml,
+        yaml.safe_dump(yaml_payload, sort_keys=False, allow_unicode=True),
+        encoding="utf-8",
+    )
 
     return names

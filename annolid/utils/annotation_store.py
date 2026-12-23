@@ -1614,25 +1614,24 @@ class AnnotationStore:
         return merge_frame_numbers(base_frames, buffered_frames)
 
     def _cached_records_or_empty(self) -> Dict[int, Dict[str, Any]]:
-        cached = AnnotationStore._cache_get(self.store_path)
-        if not (
-            cached
-            and isinstance(cached.get("records"), dict)
-            and (
-                bool(cached.get("migration_in_memory", False))
-                or bool(cached.get("records_complete", False))
-            )
-        ):
+        if not AnnotationStore._cache_get(self.store_path):
             return {}
         try:
             stat = self.store_path.stat()
         except OSError:
             AnnotationStore.invalidate_cache(self.store_path)
             return {}
-        if not self._cache_matches_stat(cached, stat, signature_key="signature"):
-            AnnotationStore.invalidate_cache(self.store_path)
-            return {}
-        return cached["records"]
+        with AnnotationStore._CACHE_LOCK:
+            cached = AnnotationStore._cache_get_locked(self.store_path, promote=True)
+            records = cached.get("records") if isinstance(cached, dict) else None
+            if not isinstance(records, dict) or not (
+                cached.get("migration_in_memory") or cached.get("records_complete")
+            ):
+                return {}
+            if not self._cache_matches_stat(cached, stat, signature_key="signature"):
+                AnnotationStore.invalidate_cache(self.store_path)
+                return {}
+            return dict(records)
 
     def _load_records(self, force_reload: bool = False) -> Dict[int, Dict[str, Any]]:
         self._flush_active_buffers_for_path(self.store_path)

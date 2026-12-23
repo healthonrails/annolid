@@ -56,7 +56,10 @@ def get_frame_number_from_filename(file_name):
     Returns:
     - int: Extracted frame number.
     """
-    return int(file_name.split("_")[-1].replace(".json", ""))
+    frame = _extract_frame_number_from_json_name(str(file_name))
+    if frame is None:
+        raise ValueError(f"Could not extract frame number from filename: {file_name!r}")
+    return frame
 
 
 def _normalize_fps(value):
@@ -108,27 +111,44 @@ def _extract_frame_number_from_json_name(file_name: str) -> int | None:
 def _collect_annotation_files(
     json_folder_path: Path, *, max_valid_frame: int | None = None
 ) -> list[str]:
-    json_files = sorted(f for f in os.listdir(json_folder_path) if f.endswith(".json"))
+    disk_files = sorted(f for f in os.listdir(json_folder_path) if f.endswith(".json"))
+    disk_frame_numbers: set[int] = set()
+    combined: list[str] = []
+    for name in disk_files:
+        frame = _extract_frame_number_from_json_name(name)
+        if frame is not None:
+            disk_frame_numbers.add(int(frame))
+        combined.append(name)
+
     store = AnnotationStore.for_frame_path(
         json_folder_path / f"{json_folder_path.name}_000000000.json"
     )
     if store.store_path.exists():
-        store_files = [
-            f"{json_folder_path.name}_{frame:09d}.json"
-            for frame in sorted(store.iter_frame_numbers_fast())
-        ]
-        json_files = sorted(set(json_files) | set(store_files))
+        for frame in sorted(store.iter_frame_numbers_fast()):
+            frame_int = int(frame)
+            if frame_int in disk_frame_numbers:
+                continue
+            combined.append(f"{json_folder_path.name}_{frame_int:09d}.json")
+
+    combined.sort(
+        key=lambda name: (
+            (0, int(frame))
+            if (frame := _extract_frame_number_from_json_name(name)) is not None
+            else (1, 0),
+            name,
+        )
+    )
     if max_valid_frame is not None:
         filtered: list[str] = []
-        for name in json_files:
+        for name in combined:
             frame = _extract_frame_number_from_json_name(name)
             if frame is None:
                 continue
             if int(frame) > int(max_valid_frame):
                 continue
             filtered.append(name)
-        json_files = filtered
-    return json_files
+        combined = filtered
+    return combined
 
 
 def _video_frame_count(video_path: Path | None) -> int | None:
@@ -723,9 +743,8 @@ def convert_json_to_csv(
                 _report_progress(int((num_processed_files / total_files) * 100))
                 continue
 
-            try:
-                frame_number = get_frame_number_from_filename(json_file)
-            except ValueError:
+            frame_number = _extract_frame_number_from_json_name(json_file)
+            if frame_number is None:
                 # Skip metadata files that do not follow the frame naming scheme
                 num_processed_files += 1
                 _report_progress(int((num_processed_files / total_files) * 100))
@@ -843,7 +862,7 @@ def convert_json_to_csv(
             except OSError:
                 pass
 
-    if tracked_csv_file and tracked_rows_to_append:
+    if tracked_csv_file and (tracked_rows_to_append or force_tracked_rewrite):
         assert tracked_path is not None
         wrote_new_tracked_rows = _write_tracked_csv_rows(
             tracked_path,
@@ -852,7 +871,7 @@ def convert_json_to_csv(
             force_tracked_rewrite=force_tracked_rewrite,
         )
 
-    if tracked_csv_file and wrote_new_tracked_rows:
+    if tracked_csv_file and wrote_new_tracked_rows and tracked_rows_to_append:
         try:
             from annolid.postprocessing.video_timestamp_annotator import (
                 annotate_csv,

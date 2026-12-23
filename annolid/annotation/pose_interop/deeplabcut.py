@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 import csv
 from dataclasses import dataclass
 import io
@@ -24,6 +25,7 @@ if TYPE_CHECKING:
     import pandas as pd
 
 from annolid.annotation.keypoint_visibility import KeypointVisibility
+from annolid.annotation.pose_interop.labelme_coco_csv import _sanitize_output_stem
 from annolid.annotation.pose_interop.model import (
     PoseDataset,
     PoseFrame,
@@ -546,6 +548,24 @@ def _read_pandas_hdf5_via_h5py(h5_path: Path) -> pd.DataFrame:
         if not block_ids:
             raise ValueError(f"No data blocks found in DeepLabCut HDF5 file: {h5_path}")
 
+        col_positions_by_label: Dict[Any, deque[int]] = {}
+        for col_pos, col_lbl in enumerate(columns.tolist()):
+            col_positions_by_label.setdefault(col_lbl, deque()).append(col_pos)
+        assigned_cols: set[int] = set()
+
+        def _map_labels_to_positions(labels: Sequence[Any]) -> List[int]:
+            positions: List[int] = []
+            for lbl in labels:
+                key = tuple(lbl) if isinstance(lbl, list) else lbl
+                queue = col_positions_by_label.get(key)
+                if queue:
+                    pos = queue.popleft()
+                    positions.append(pos)
+                    assigned_cols.add(pos)
+                else:
+                    positions.append(-1)
+            return positions
+
         for b_idx in block_ids:
             vals_key = f"block{b_idx}_values"
             items_key = f"block{b_idx}_items"
@@ -561,21 +581,77 @@ def _read_pandas_hdf5_via_h5py(h5_path: Path) -> pd.DataFrame:
                         "Install 'hdf5plugin' or 'tables', or use the sibling DeepLabCut .csv file."
                     ) from exc
                 raise
-            if vals.ndim == 1:
-                vals = vals.reshape(n_rows, -1)
-            # Pandas fixed HDF5 stores values as (n_rows, n_block_cols) or transposed.
-            if vals.shape[0] != n_rows and vals.shape[1] == n_rows:
-                vals = vals.T
 
-            if items_key in target_group:
+            has_multi_items = (
+                f"{items_key}_nlevels" in target_group.attrs
+                and int(target_group.attrs[f"{items_key}_nlevels"]) > 1
+            ) or f"{items_key}_level0" in target_group
+            axis_fallback_key = f"{items_key}_axis"
+            has_axis_fallback = (
+                axis_fallback_key in target_group
+                or f"{axis_fallback_key}_level0" in target_group
+            )
+
+            col_positions: Optional[List[int]] = None
+            if has_multi_items:
+                block_items_idx = _read_h5_axis_index(target_group, items_key)
+                col_positions = _map_labels_to_positions(block_items_idx.tolist())
+            elif items_key in target_group:
                 raw_items = target_group[items_key][()]
-                if np.issubdtype(np.asarray(raw_items).dtype, np.integer):
-                    col_positions = [int(i) for i in raw_items]
+                raw_arr = np.asarray(raw_items)
+                if np.issubdtype(raw_arr.dtype, np.integer):
+                    int_items = [int(i) for i in raw_arr.tolist()]
+                    if not isinstance(columns, pd.MultiIndex) and all(
+                        bool(col_positions_by_label.get(i)) for i in int_items
+                    ):
+                        col_positions = _map_labels_to_positions(int_items)
+                    else:
+                        col_positions = int_items
+                        assigned_cols.update(
+                            pos for pos in col_positions if 0 <= pos < n_cols
+                        )
                 else:
-                    # Match by column position sequentially when labels are stored directly.
-                    col_positions = list(range(vals.shape[1]))
-            else:
-                col_positions = list(range(vals.shape[1]))
+                    decoded_items = [_decode_h5_value(v) for v in raw_items]
+                    col_positions = _map_labels_to_positions(decoded_items)
+            elif has_axis_fallback:
+                block_items_idx = _read_h5_axis_index(target_group, axis_fallback_key)
+                col_positions = _map_labels_to_positions(block_items_idx.tolist())
+
+            if vals.ndim == 1:
+                if (
+                    col_positions is not None
+                    and len(col_positions) == 1
+                    and vals.shape[0] == n_rows
+                ):
+                    vals = vals.reshape(n_rows, 1)
+                elif (
+                    col_positions is not None
+                    and n_rows == 1
+                    and vals.shape[0] == len(col_positions)
+                ):
+                    vals = vals.reshape(1, len(col_positions))
+                else:
+                    vals = vals.reshape(n_rows, -1)
+            elif vals.ndim == 2:
+                # Pandas fixed HDF5 stores values as (n_rows, n_block_cols) or transposed.
+                if vals.shape[0] != n_rows and vals.shape[1] == n_rows:
+                    vals = vals.T
+                elif (
+                    col_positions is not None
+                    and vals.shape[0] == len(col_positions)
+                    and vals.shape[1] == n_rows
+                    and len(col_positions) != n_rows
+                ):
+                    vals = vals.T
+
+            if col_positions is None:
+                remaining = [p for p in range(n_cols) if p not in assigned_cols]
+                col_positions = (
+                    remaining[: vals.shape[1]]
+                    if len(remaining) >= vals.shape[1]
+                    else list(range(vals.shape[1]))
+                )
+                assigned_cols.update(pos for pos in col_positions if 0 <= pos < n_cols)
 
             for src_j, dst_col in enumerate(col_positions):
                 if 0 <= dst_col < n_cols and src_j < vals.shape[1]:
@@ -1132,7 +1208,7 @@ def write_dlc_analysis_csv(
     use_multi = (
         bool(multi_animal) if multi_animal is not None else dataset.is_multi_animal()
     )
-    instances = dataset.resolved_instances()
+    instances, slot_map = dataset.resolve_instance_slots()
     if not instances:
         instances = ["individual1"]
 
@@ -1179,7 +1255,11 @@ def write_dlc_analysis_csv(
         row: List[Any] = [int(frame.frame_index)]
         by_inst: Dict[str, PoseInstance] = {}
         for inst in frame.instances:
-            name = str(inst.instance_name or "").strip() or instances[0]
+            name = (
+                slot_map.get(id(inst))
+                or str(inst.instance_name or "").strip()
+                or instances[0]
+            )
             if name not in by_inst:
                 by_inst[name] = inst
 
@@ -1369,7 +1449,7 @@ def _build_dlc_analysis_dataframe(
     use_multi = (
         bool(multi_animal) if multi_animal is not None else dataset.is_multi_animal()
     )
-    instances = dataset.resolved_instances()
+    instances, slot_map = dataset.resolve_instance_slots()
     if not instances:
         instances = ["individual1"]
     scorer_name = str(scorer or dataset.scorer or "annolid").strip() or "annolid"
@@ -1405,7 +1485,11 @@ def _build_dlc_analysis_dataframe(
     for row_idx, frame in enumerate(export_frames):
         by_inst: Dict[str, PoseInstance] = {}
         for inst in frame.instances:
-            name = str(inst.instance_name or "").strip() or instances[0]
+            name = (
+                slot_map.get(id(inst))
+                or str(inst.instance_name or "").strip()
+                or instances[0]
+            )
             if name not in by_inst:
                 by_inst[name] = inst
 
@@ -1495,16 +1579,23 @@ def write_dlc_training_project(
             "Cannot export DeepLabCut project: dataset contains no keypoints."
         )
 
-    scorer_name = str(scorer or dataset.scorer or "annolid").strip() or "annolid"
+    scorer_name = _sanitize_output_stem(
+        scorer or dataset.scorer or "annolid", fallback="annolid"
+    )
     use_multi = (
         bool(multi_animal) if multi_animal is not None else dataset.is_multi_animal()
     )
-    instances = dataset.resolved_instances()
+    instances, slot_map = dataset.resolve_instance_slots()
     if not instances:
         instances = ["individual1"]
 
-    video_folder_name = str(video_name or "video").strip() or "video"
-    labeled_dir = out_root / "labeled-data" / video_folder_name
+    video_folder_name = _sanitize_output_stem(video_name or "video", fallback="video")
+    labeled_root = (out_root / "labeled-data").resolve()
+    labeled_dir = (labeled_root / video_folder_name).resolve()
+    if not labeled_dir.is_relative_to(labeled_root):
+        raise ValueError(
+            f"Refusing to write DLC training data outside output directory: {labeled_dir}"
+        )
     labeled_dir.mkdir(parents=True, exist_ok=True)
 
     buf = io.StringIO()
@@ -1544,17 +1635,69 @@ def write_dlc_training_project(
     copied_images = 0
     rows_written = 0
     sorted_frames = sorted(dataset.frames, key=lambda f: (f.video_index, f.frame_index))
-    single_inst_mode = len(instances) == 1
+    used_vids = sorted({int(f.video_index) for f in sorted_frames})
+    multi_video = len(used_vids) > 1
+    video_prefixes: Dict[int, str] = {}
+    if multi_video:
+        raw_vnames: Dict[int, str] = {}
+        for frame in sorted_frames:
+            vid = int(frame.video_index)
+            if vid not in raw_vnames:
+                raw_vnames[vid] = _sanitize_output_stem(
+                    frame.video_name, fallback=f"video{vid}"
+                )
+        vname_counts: Dict[str, int] = {}
+        for vid in used_vids:
+            vn = raw_vnames.get(vid, f"video{vid}")
+            vname_counts[vn] = vname_counts.get(vn, 0) + 1
+        for vid in used_vids:
+            vn = raw_vnames.get(vid, f"video{vid}")
+            video_prefixes[vid] = f"{vn}_{vid}" if vname_counts.get(vn, 0) > 1 else vn
+
+    frame_img_names: List[str] = []
+    used_img_names: set[str] = set()
     for frame in sorted_frames:
-        img_name = (
-            Path(frame.image_path).name
-            if frame.image_path
-            else f"img{int(frame.frame_index):06d}.png"
-        )
+        raw_img = str(frame.image_path or "").strip().replace("\\", "/")
+        if raw_img:
+            raw_path = Path(raw_img)
+            safe_stem = _sanitize_output_stem(
+                raw_path.stem, fallback=f"img{int(frame.frame_index):06d}"
+            )
+            ext = (
+                raw_path.suffix
+                if re.fullmatch(r"\.[A-Za-z0-9]{1,8}", raw_path.suffix or "")
+                else ".png"
+            )
+            base_name = f"{safe_stem}{ext}"
+        else:
+            base_name = f"img{int(frame.frame_index):06d}.png"
+        if multi_video:
+            vprefix = video_prefixes.get(
+                int(frame.video_index), f"video{int(frame.video_index)}"
+            )
+            if not base_name.startswith(f"{vprefix}_"):
+                base_name = f"{vprefix}_{base_name}"
+        candidate_name = base_name
+        if candidate_name in used_img_names:
+            cpath = Path(base_name)
+            candidate_name = f"{cpath.stem}__v{int(frame.video_index)}_f{int(frame.frame_index)}{cpath.suffix}"
+            suffix_n = 2
+            while candidate_name in used_img_names:
+                candidate_name = f"{cpath.stem}__v{int(frame.video_index)}_f{int(frame.frame_index)}_{suffix_n}{cpath.suffix}"
+                suffix_n += 1
+        used_img_names.add(candidate_name)
+        frame_img_names.append(candidate_name)
+
+    single_inst_mode = len(instances) == 1
+    for frame, img_name in zip(sorted_frames, frame_img_names):
         if copy_images and frame.source_image_path:
             src_img = Path(frame.source_image_path)
             if src_img.is_file():
-                dst_img = labeled_dir / img_name
+                dst_img = (labeled_dir / img_name).resolve()
+                if not dst_img.is_relative_to(labeled_dir):
+                    raise ValueError(
+                        f"Refusing to write DLC image outside labeled directory: {dst_img}"
+                    )
                 if not dst_img.exists():
                     shutil.copy2(src_img, dst_img)
                     copied_images += 1
@@ -1562,7 +1705,11 @@ def write_dlc_training_project(
         row: List[Any] = ["labeled-data", video_folder_name, img_name]
         by_inst: Dict[str, PoseInstance] = {}
         for inst in frame.instances:
-            name = str(inst.instance_name or "").strip() or instances[0]
+            name = (
+                slot_map.get(id(inst))
+                or str(inst.instance_name or "").strip()
+                or instances[0]
+            )
             if name not in by_inst:
                 by_inst[name] = inst
 
@@ -1588,7 +1735,11 @@ def write_dlc_training_project(
         writer.writerow(row)
         rows_written += 1
 
-    csv_out = labeled_dir / f"CollectedData_{scorer_name}.csv"
+    csv_out = (labeled_dir / f"CollectedData_{scorer_name}.csv").resolve()
+    if not csv_out.is_relative_to(labeled_dir):
+        raise ValueError(
+            f"Refusing to write DLC CSV outside labeled directory: {csv_out}"
+        )
     atomic_write_text(csv_out, buf.getvalue(), encoding="utf-8")
 
     h5_out: Optional[Path] = None
@@ -1617,16 +1768,17 @@ def write_dlc_training_project(
             train_mat = np.full(
                 (len(sorted_frames), len(train_tuples)), np.nan, dtype=np.float64
             )
-            for r_i, frame in enumerate(sorted_frames):
-                img_name = (
-                    Path(frame.image_path).name
-                    if frame.image_path
-                    else f"img{int(frame.frame_index):06d}.png"
-                )
+            for r_i, (frame, img_name) in enumerate(
+                zip(sorted_frames, frame_img_names)
+            ):
                 row_index_tuples.append(("labeled-data", video_folder_name, img_name))
                 by_inst_h5: Dict[str, PoseInstance] = {}
                 for inst in frame.instances:
-                    nm = str(inst.instance_name or "").strip() or instances[0]
+                    nm = (
+                        slot_map.get(id(inst))
+                        or str(inst.instance_name or "").strip()
+                        or instances[0]
+                    )
                     if nm not in by_inst_h5:
                         by_inst_h5[nm] = inst
                 c_i = 0
@@ -1661,9 +1813,14 @@ def write_dlc_training_project(
                 index=pd.MultiIndex.from_tuples(row_index_tuples),
                 columns=train_cols,
             )
+            h5_target = (labeled_dir / f"CollectedData_{scorer_name}.h5").resolve()
+            if not h5_target.is_relative_to(labeled_dir):
+                raise ValueError(
+                    f"Refusing to write DLC H5 outside labeled directory: {h5_target}"
+                )
             h5_out = _write_pandas_fixed_hdf5(
                 train_df,
-                labeled_dir / f"CollectedData_{scorer_name}.h5",
+                h5_target,
                 key="df_with_missing",
             )
         except ImportError:
@@ -1755,12 +1912,10 @@ def read_dlc_training_project(
     table_files: List[Path] = []
     if root.is_file():
         table_files = [root]
-        search_root = root.parent
     else:
         labeled_dir = (
             root / "labeled-data" if (root / "labeled-data").is_dir() else root
         )
-        search_root = labeled_dir
         iterator = labeled_dir.rglob("*") if recursive else labeled_dir.glob("*")
         by_dir_stem: Dict[Tuple[Path, str], Path] = {}
         for p in sorted(iterator):
@@ -1834,6 +1989,8 @@ def read_dlc_training_project(
             )
 
         video_folder_name = table_path.parent.name
+        table_dir_resolved = table_path.parent.resolve()
+        allowed_img_root = root.resolve() if root.is_dir() else table_dir_resolved
         for row_idx in range(len(df)):
             if table.path_columns:
                 raw_row_key: Any = (
@@ -1844,18 +2001,55 @@ def read_dlc_training_project(
             else:
                 raw_row_key = df.index[row_idx]
             rel_img, parsed_idx = _extract_training_row_image_parts(raw_row_key)
+            rel_img_norm = rel_img.replace("\\", "/")
             frame_idx = parsed_idx if parsed_idx is not None else row_idx
-            img_name = Path(rel_img).name if rel_img else f"img{frame_idx:06d}.png"
-            candidate_img = table_path.parent / img_name
-            if not candidate_img.is_file() and rel_img:
-                alt = search_root.parent / rel_img
-                if alt.is_file():
-                    candidate_img = alt
+            img_name = (
+                Path(rel_img_norm).name if rel_img_norm else f"img{frame_idx:06d}.png"
+            )
+            candidate_img: Optional[Path] = None
+            if img_name and img_name not in {".", ".."}:
+                local_cand = (table_dir_resolved / img_name).resolve()
+                if (
+                    local_cand.is_relative_to(table_dir_resolved)
+                    and local_cand.is_file()
+                ):
+                    candidate_img = local_cand
+            if candidate_img is None and rel_img_norm:
+                rel_path = Path(rel_img_norm)
+                is_unsafe_rel = (
+                    rel_path.is_absolute()
+                    or rel_img_norm.startswith("/")
+                    or (len(rel_img_norm) >= 2 and rel_img_norm[1] == ":")
+                    or ".." in rel_path.parts
+                )
+                if not is_unsafe_rel:
+                    alt_candidates: List[Path] = [allowed_img_root / rel_path]
+                    if (
+                        root.is_dir()
+                        and rel_path.parts
+                        and rel_path.parts[0] == root.name
+                        and len(rel_path.parts) > 1
+                    ):
+                        alt_candidates.append(
+                            allowed_img_root / Path(*rel_path.parts[1:])
+                        )
+                    for alt in alt_candidates:
+                        alt_resolved = alt.resolve()
+                        if (
+                            alt_resolved.is_relative_to(allowed_img_root)
+                            and alt_resolved.is_file()
+                        ):
+                            candidate_img = alt_resolved
+                            break
+                else:
+                    warnings.append(
+                        f"Skipped unsafe DLC training image path outside project root: {rel_img!r}"
+                    )
 
             img_w: Optional[int] = None
             img_h: Optional[int] = None
             src_img_str: Optional[str] = None
-            if candidate_img.is_file():
+            if candidate_img is not None and candidate_img.is_file():
                 src_img_str = str(candidate_img)
                 try:
                     from PIL import Image

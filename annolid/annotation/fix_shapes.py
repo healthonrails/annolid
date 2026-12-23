@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 
-from annolid.utils.annotation_store import load_labelme_json
 from annolid.utils.atomic_io import atomic_write_json
 from annolid.utils.logger import logger
 
@@ -14,13 +14,24 @@ def fix_image_path(anno_dir: str | Path) -> int:
     """Rewrite ``imagePath`` fields to their basenames for JSONs in ``anno_dir``."""
     updated = 0
     for js in sorted(Path(anno_dir).glob("*.json")):
-        data = load_labelme_json(js)
-        if not isinstance(data, dict) or not data.get("imagePath"):
+        try:
+            raw = json.loads(js.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            logger.debug("Skipping unreadable JSON file: %s", js, exc_info=True)
             continue
-        new_image_path = Path(str(data["imagePath"])).name
-        if data["imagePath"] != new_image_path:
-            data["imagePath"] = new_image_path
-            atomic_write_json(js, data, indent=2)
+        if not isinstance(raw, dict):
+            continue
+        # Preserve AnnotationStore stubs cleanly rather than overwriting them.
+        if "annotation_store" in raw and "shapes" not in raw:
+            continue
+        raw_image_path = raw.get("imagePath")
+        if not raw_image_path:
+            continue
+        normalized = str(raw_image_path).replace("\\", "/")
+        new_image_path = Path(normalized).name
+        if raw_image_path != new_image_path:
+            raw["imagePath"] = new_image_path
+            atomic_write_json(js, raw, indent=2)
             updated += 1
             logger.info("Updated %s imagePath -> %s", js, new_image_path)
     return updated

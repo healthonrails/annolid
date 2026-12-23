@@ -169,7 +169,9 @@ class Labelme2YOLO:
         )
         self.recursive = bool(recursive)
         labels, keypoints = self._scan_labels_and_keypoints(
-            self.json_file_dir, export_level=self.export_level
+            self.json_file_dir,
+            export_level=self.export_level,
+            recursive=self.recursive,
         )
         self.label_to_id_dict = OrderedDict(
             (label, label_id) for label_id, label in enumerate(labels)
@@ -543,6 +545,7 @@ class Labelme2YOLO:
         json_dir: str,
         *,
         export_level: str = "instances",
+        recursive: bool = True,
     ) -> Tuple[List[str], List[str]]:
         """Scan annotation directory to collect class and keypoint label order."""
         label_order: List[str] = []
@@ -554,7 +557,7 @@ class Labelme2YOLO:
             return label_order, keypoint_order
 
         root = Path(json_dir).expanduser()
-        candidates = sorted(root.rglob("*.json"))
+        candidates = sorted(root.rglob("*.json") if recursive else root.glob("*.json"))
         # Avoid scanning YOLO outputs (which can contain JSON metadata) and app log
         # folders within the provided root directory (but allow roots that live inside
         # those dirs, e.g. staging folders under logs/ or annolid_logs/).
@@ -597,7 +600,12 @@ class Labelme2YOLO:
                 )
 
         # Also include AnnotationStore records not overridden by disk JSON files.
-        for store_path in sorted(root.rglob("*_annotations.ndjson")):
+        store_candidates = sorted(
+            root.rglob("*_annotations.ndjson")
+            if recursive
+            else root.glob("*_annotations.ndjson")
+        )
+        for store_path in store_candidates:
             if not store_path.is_file() or should_ignore(store_path):
                 continue
             try:
@@ -663,6 +671,8 @@ class Labelme2YOLO:
             if not candidate_labels and label_order:
                 candidate_labels.update(label_order)
             for shape in shapes:
+                if not isinstance(shape, dict) or is_zone_shape_payload(shape):
+                    continue
                 shape_type = (shape.get("shape_type") or "polygon").lower()
                 if shape_type != "point":
                     continue
@@ -951,12 +961,40 @@ class Labelme2YOLO:
             j = i
         return inside
 
+    def _resolve_keypoint_label_for_pose(
+        self, shape: Dict[str, object], instance_label: str
+    ) -> str:
+        """Resolve keypoint label and apply pose_schema instance-prefix stripping."""
+        kp_label = self._resolve_keypoint_label(shape, instance_label)
+        if (
+            self.pose_schema
+            and getattr(self.pose_schema, "instances", None)
+            and kp_label
+        ):
+            try:
+                _inst, base = self.pose_schema.strip_instance_prefix(kp_label)
+                cleaned = self._clean_label(base)
+                if cleaned:
+                    return cleaned
+            except (AttributeError, TypeError, ValueError) as exc:
+                logger.debug(
+                    "Skipping pose_schema prefix strip for %r: %s", kp_label, exc
+                )
+        return kp_label
+
     def _region_from_shape(
-        self, shape: Dict[str, object], *, instance_key: str, instance_label: str
+        self,
+        shape: Dict[str, object],
+        *,
+        instance_key: str,
+        instance_label: str,
+        image_hw: Optional[Tuple[int, int]] = None,
     ) -> Optional["_PoseRegion"]:
         shape_type = (shape.get("shape_type") or "polygon").lower()
         raw_points = shape.get("points") or []
-        if not isinstance(raw_points, list) or not raw_points:
+        if shape_type != "mask" and (
+            not isinstance(raw_points, list) or not raw_points
+        ):
             return None
 
         polygon: List[Tuple[float, float]] = []
@@ -965,7 +1003,62 @@ class Labelme2YOLO:
         centroid: Tuple[float, float] = (0.0, 0.0)
         area = 0.0
 
-        if shape_type == "circle" and len(raw_points) >= 2:
+        if shape_type == "mask":
+            if shape.get("mask") is None:
+                return None
+            try:
+                from annolid.annotation.masks import mask_to_polygons
+                from annolid.utils.annotation_compat import shape_to_mask
+
+                if (
+                    image_hw is not None
+                    and int(image_hw[0]) > 0
+                    and int(image_hw[1]) > 0
+                ):
+                    mask_hw = (int(image_hw[0]), int(image_hw[1]))
+                else:
+                    xs = [
+                        float(p[0])
+                        for p in (raw_points if isinstance(raw_points, list) else [])
+                        if isinstance(p, (list, tuple)) and len(p) >= 2
+                    ]
+                    ys = [
+                        float(p[1])
+                        for p in (raw_points if isinstance(raw_points, list) else [])
+                        if isinstance(p, (list, tuple)) and len(p) >= 2
+                    ]
+                    if not xs or not ys:
+                        return None
+                    mask_hw = (
+                        max(1, int(math.ceil(max(ys))) + 1),
+                        max(1, int(math.ceil(max(xs))) + 1),
+                    )
+                mask_arr = shape_to_mask(
+                    mask_hw,
+                    raw_points if isinstance(raw_points, list) else [],
+                    shape_type="mask",
+                    mask=shape.get("mask"),
+                )
+                polys, _ = mask_to_polygons(mask_arr)
+                best_poly: List[Tuple[float, float]] = []
+                best_area = -1.0
+                for poly_flat in polys:
+                    pts = [
+                        (float(poly_flat[i]), float(poly_flat[i + 1]))
+                        for i in range(0, len(poly_flat) - 1, 2)
+                    ]
+                    if len(pts) < 3:
+                        continue
+                    poly_area, _ = self._polygon_area_and_centroid(pts)
+                    if poly_area > best_area:
+                        best_area = poly_area
+                        best_poly = pts
+                if len(best_poly) < 3:
+                    return None
+                polygon = best_poly
+            except Exception:
+                return None
+        elif shape_type == "circle" and len(raw_points) >= 2:
             cx, cy = raw_points[0][:2]
             px, py = raw_points[1][:2]
             center = (float(cx), float(cy))
@@ -983,7 +1076,7 @@ class Labelme2YOLO:
                 centroid=centroid,
             )
 
-        if shape_type == "rectangle" and len(raw_points) >= 2:
+        elif shape_type == "rectangle" and len(raw_points) >= 2:
             (x0, y0), (x1, y1) = raw_points[0][:2], raw_points[1][:2]
             x_min = min(float(x0), float(x1))
             x_max = max(float(x0), float(x1))
@@ -1039,6 +1132,7 @@ class Labelme2YOLO:
         self,
         shapes: List[Dict[str, object]],
         default_instance_label: Optional[str] = None,
+        image_hw: Optional[Tuple[int, int]] = None,
     ) -> Dict[str, Dict[str, object]]:
         """Group shapes by instance to prepare pose annotations."""
         instances: Dict[str, Dict[str, object]] = {}
@@ -1109,10 +1203,16 @@ class Labelme2YOLO:
                 )
 
             region = self._region_from_shape(
-                shape, instance_key=instance_key, instance_label=instance_label
+                shape,
+                instance_key=instance_key,
+                instance_label=instance_label,
+                image_hw=image_hw,
             )
             if region is not None:
                 regions.append(region)
+                if entry["bounds"] is None and region.polygon:
+                    for rx, ry in region.polygon:
+                        entry["bounds"] = self._extend_bounds(entry["bounds"], rx, ry)
 
         def inside_regions_for_point(
             x: float, y: float, candidate_keys: Optional[Set[str]] = None
@@ -1195,7 +1295,9 @@ class Labelme2YOLO:
             entry["bounds"] = self._extend_bounds(entry["bounds"], x, y)
 
             instance_label = self._clean_label(entry.get("instance_label")) or ""
-            keypoint_label = self._resolve_keypoint_label(shape, instance_label)
+            keypoint_label = self._resolve_keypoint_label_for_pose(
+                shape, instance_label
+            )
             if not keypoint_label:
                 keypoint_label = f"kp_{len(entry['keypoints'])}"
             visibility = self._derive_visibility(shape)
@@ -1217,6 +1319,8 @@ class Labelme2YOLO:
         ] = []
 
         for shape in shapes:
+            if not isinstance(shape, dict) or is_zone_shape_payload(shape):
+                continue
             shape_type = (shape.get("shape_type") or "polygon").lower()
             if shape_type != "point":
                 continue
@@ -1245,7 +1349,7 @@ class Labelme2YOLO:
                     candidate_keys = set(keys) if keys else None
                     inside = inside_regions_for_point(x, y, candidate_keys)
                     if len(inside) >= 2:
-                        provisional_kp = self._resolve_keypoint_label(
+                        provisional_kp = self._resolve_keypoint_label_for_pose(
                             shape, flagged_instance
                         ) or self._clean_label(shape.get("label"))
                         deferred_overlap_points.append(
@@ -1287,7 +1391,8 @@ class Labelme2YOLO:
                             or ""
                         )
                         provisional_kp = (
-                            self._resolve_keypoint_label(shape, sample_inst) or label
+                            self._resolve_keypoint_label_for_pose(shape, sample_inst)
+                            or label
                         )
                         deferred_overlap_points.append(
                             (
@@ -1543,6 +1648,53 @@ class Labelme2YOLO:
                 [], items, val_size, test_size
             )
 
+        # Finalize canonical keypoint order and class mapping across ALL inputs
+        # before writing any .txt label files so every split shares identical kpt_shape.
+        if self.export_level == "instances":
+            for item in train_items + val_items + test_items:
+                payload = (
+                    item.payload
+                    if isinstance(item.payload, dict)
+                    else load_labelme_json(str(item.json_path))
+                )
+                if not isinstance(payload, dict):
+                    continue
+                if is_negative_frame_payload(payload) and not has_non_zone_shapes(
+                    payload
+                ):
+                    continue
+                shapes = payload.get("shapes") or []
+                if not isinstance(shapes, list):
+                    continue
+                if not any(
+                    isinstance(s, dict)
+                    and not is_zone_shape_payload(s)
+                    and (s.get("shape_type") or "polygon").lower() == "point"
+                    for s in shapes
+                ):
+                    continue
+                img_h = payload.get("imageHeight")
+                img_w = payload.get("imageWidth")
+                hw = (
+                    (int(img_h), int(img_w))
+                    if isinstance(img_h, (int, float))
+                    and isinstance(img_w, (int, float))
+                    and int(img_h) > 0
+                    and int(img_w) > 0
+                    else None
+                )
+                default_lbl = self._default_instance_label(item.json_path, payload)
+                pre_pose = self._collect_pose_instances(
+                    shapes, default_instance_label=default_lbl, image_hw=hw
+                )
+                if pre_pose:
+                    self.annotation_type = "pose"
+                    for inst_lbl, inst_data in pre_pose.items():
+                        self._update_keypoint_order(inst_data["keypoints"].keys())
+                        cls_lbl = inst_data.get("class_label") or inst_lbl
+                        if cls_lbl and cls_lbl not in self.label_to_id_dict:
+                            self.label_to_id_dict[cls_lbl] = len(self.label_to_id_dict)
+
         # Create the train and validation directories if they don't exist already
         self.create_yolo_dataset_dirs()
 
@@ -1575,7 +1727,11 @@ class Labelme2YOLO:
             {}
             if self.export_level == "parts"
             else self._collect_pose_instances(
-                shapes, default_instance_label=default_label
+                shapes,
+                default_instance_label=default_label,
+                image_hw=(int(image_height), int(image_width))
+                if image_height and image_width
+                else None,
             )
         )
         if pose_instances and self.export_level == "instances":
@@ -1626,9 +1782,54 @@ class Labelme2YOLO:
             if self.export_level == "parts" and not is_part:
                 continue
             if shape_type == "circle":
-                yolo_obj = self.circle_shape_to_yolo(shape, image_height, image_width)
-                yolo_objects.append(yolo_obj)
-            elif shape_type == "mask" and shape.get("mask") is not None:
+                raw_pts = shape.get("points") or []
+                if (
+                    not isinstance(raw_pts, list)
+                    or len(raw_pts) < 2
+                    or not isinstance(raw_pts[0], (list, tuple))
+                    or not isinstance(raw_pts[1], (list, tuple))
+                    or len(raw_pts[0]) < 2
+                    or len(raw_pts[1]) < 2
+                ):
+                    continue
+                cx = float(raw_pts[0][0])
+                cy = float(raw_pts[0][1])
+                radius = math.hypot(
+                    float(raw_pts[1][0]) - cx, float(raw_pts[1][1]) - cy
+                )
+                if not math.isfinite(radius) or radius <= 0.0:
+                    continue
+                num_vertices = 32
+                poly_pts = [
+                    [
+                        min(
+                            max(
+                                cx
+                                + radius * math.cos(2.0 * math.pi * idx / num_vertices),
+                                0.0,
+                            ),
+                            float(image_width),
+                        ),
+                        min(
+                            max(
+                                cy
+                                + radius * math.sin(2.0 * math.pi * idx / num_vertices),
+                                0.0,
+                            ),
+                            float(image_height),
+                        ),
+                    ]
+                    for idx in range(num_vertices)
+                ]
+                poly_shape = dict(shape)
+                poly_shape["shape_type"] = "polygon"
+                poly_shape["points"] = poly_pts
+                yolo_objects.append(
+                    self.scale_points(poly_shape, image_height, image_width)
+                )
+            elif shape_type == "mask":
+                if shape.get("mask") is None:
+                    continue
                 from annolid.annotation.masks import mask_to_polygons
                 from annolid.utils.annotation_compat import shape_to_mask
 
@@ -1639,22 +1840,19 @@ class Labelme2YOLO:
                     mask=shape.get("mask"),
                 )
                 polys, _ = mask_to_polygons(mask_arr)
-                if polys:
-                    largest = max(polys, key=len)
-                    poly_pts = [
-                        [float(largest[i]), float(largest[i + 1])]
-                        for i in range(0, len(largest) - 1, 2)
-                    ]
-                    poly_shape = dict(shape)
-                    poly_shape["shape_type"] = "polygon"
-                    poly_shape["points"] = poly_pts
-                    yolo_objects.append(
-                        self.scale_points(poly_shape, image_height, image_width)
-                    )
-                else:
-                    yolo_objects.append(
-                        self.scale_points(shape, image_height, image_width)
-                    )
+                if not polys:
+                    continue
+                largest = max(polys, key=len)
+                poly_pts = [
+                    [float(largest[i]), float(largest[i + 1])]
+                    for i in range(0, len(largest) - 1, 2)
+                ]
+                poly_shape = dict(shape)
+                poly_shape["shape_type"] = "polygon"
+                poly_shape["points"] = poly_pts
+                yolo_objects.append(
+                    self.scale_points(poly_shape, image_height, image_width)
+                )
             else:
                 if shape_type in {"polygon", "oriented_rectangle"}:
                     raw_pts = shape.get("points") or []

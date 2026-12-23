@@ -18,6 +18,7 @@ import cv2
 import numpy as np
 
 from annolid.annotation.keypoint_visibility import KeypointVisibility
+from annolid.annotation.pose_interop.labelme_coco_csv import _sanitize_output_stem
 from annolid.annotation.pose_interop.model import (
     HDF5_MAGIC,
     ZIP_MAGIC,
@@ -649,7 +650,8 @@ class SleapH5Reader:
         image_ext: str = ".png",
         name_prefix: str = "",
     ) -> Dict[int, str]:
-        out_dir.mkdir(parents=True, exist_ok=True)
+        out_root = Path(out_dir).expanduser().resolve()
+        out_root.mkdir(parents=True, exist_ok=True)
         video_key = f"video{video_index}/video"
         frame_nums_key = f"video{video_index}/frame_numbers"
 
@@ -667,7 +669,12 @@ class SleapH5Reader:
 
         mapping: Dict[int, str] = {}
         n = int(video_ds.shape[0])
-        prefix = f"{name_prefix}_" if name_prefix else ""
+        safe_prefix = (
+            _sanitize_output_stem(name_prefix, fallback=f"video{int(video_index)}")
+            if name_prefix
+            else ""
+        )
+        prefix = f"{safe_prefix}_" if safe_prefix else ""
 
         for i in range(n):
             frame_idx = int(frame_numbers[i])
@@ -681,7 +688,11 @@ class SleapH5Reader:
                 continue
 
             fname = f"{prefix}{frame_idx:09d}{image_ext}"
-            fpath = out_dir / fname
+            fpath = (out_root / fname).resolve()
+            if fpath.parent != out_root:
+                raise ValueError(
+                    f"Refusing to write embedded SLEAP frame outside out_dir: {fpath}"
+                )
             img.save(fpath)
             mapping[frame_idx] = fname
 
@@ -769,8 +780,12 @@ def _extract_video_frames(
     if not cap.isOpened():
         return mapping, sizes
 
-    out_dir.mkdir(parents=True, exist_ok=True)
-    prefix = f"{name_prefix}_" if name_prefix else ""
+    out_root = Path(out_dir).expanduser().resolve()
+    out_root.mkdir(parents=True, exist_ok=True)
+    safe_prefix = (
+        _sanitize_output_stem(name_prefix, fallback="video0") if name_prefix else ""
+    )
+    prefix = f"{safe_prefix}_" if safe_prefix else ""
     try:
         for fidx in sorted(set(int(f) for f in frame_indices if int(f) >= 0)):
             cap.set(cv2.CAP_PROP_POS_FRAMES, float(fidx))
@@ -778,7 +793,11 @@ def _extract_video_frames(
             if not ok or frame is None:
                 continue
             fname = f"{prefix}{fidx:09d}{image_ext}"
-            fpath = out_dir / fname
+            fpath = (out_root / fname).resolve()
+            if fpath.parent != out_root:
+                raise ValueError(
+                    f"Refusing to write extracted video frame outside out_dir: {fpath}"
+                )
             if cv2.imwrite(str(fpath), frame):
                 h, w = int(frame.shape[0]), int(frame.shape[1])
                 mapping[fidx] = fname
@@ -1702,13 +1721,23 @@ def extract_sleap_zip_frames(
     """Extract embedded frames from a ZIP-based SLEAP ``.slp`` archive."""
     Image = _require_pil_image()
     path = Path(zip_path).expanduser().resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_root = Path(out_dir).expanduser().resolve()
+    out_root.mkdir(parents=True, exist_ok=True)
     frame_to_image: Dict[Tuple[int, int], str] = {}
     frame_to_wh: Dict[Tuple[int, int], Tuple[int, int]] = {}
 
     used_vids = sorted({int(f.video_index) for f in dataset.frames})
     multi_video = len(used_vids) > 1
     vid_names = dataset.metadata.get("video_names") or {}
+
+    def _zip_prefix_for(vid: int) -> str:
+        vprefix = _sanitize_output_stem(
+            str(vid_names.get(vid, f"video{vid}")), fallback=f"video{vid}"
+        )
+        if filename_prefix:
+            safe_user = _sanitize_output_stem(filename_prefix, fallback=f"video{vid}")
+            return f"{safe_user}_{vprefix}" if multi_video else safe_user
+        return vprefix if multi_video else ""
 
     with zipfile.ZipFile(path, "r") as zf:
         h5_member_name = dataset.metadata.get("zip_embedded_h5_member")
@@ -1722,17 +1751,13 @@ def extract_sleap_zip_frames(
                     for vid in used_vids:
                         if not reader.has_embedded_frames(vid):
                             continue
-                        prefix = (
-                            str(vid_names.get(vid, f"video{vid}"))
-                            if multi_video
-                            else filename_prefix
-                        )
+                        prefix = _zip_prefix_for(vid)
                         mapping = reader.save_embedded_frames(
-                            out_dir, video_index=vid, name_prefix=prefix
+                            out_root, video_index=vid, name_prefix=prefix
                         )
                         for fidx, rel in mapping.items():
                             frame_to_image[(vid, fidx)] = rel
-                            with Image.open(out_dir / rel) as im:
+                            with Image.open(out_root / rel) as im:
                                 frame_to_wh[(vid, fidx)] = (im.width, im.height)
             if frame_to_image:
                 return frame_to_image, frame_to_wh
@@ -1757,13 +1782,15 @@ def extract_sleap_zip_frames(
             raw_img = _read_zip_member_bounded(zf, info, max_bytes=_MAX_ZIP_IMAGE_BYTES)
             with Image.open(io.BytesIO(raw_img)) as im_raw:
                 im = im_raw.convert("RGB")
-                prefix = (
-                    f"{vid_names.get(vid, f'video{vid}')}_"
-                    if multi_video
-                    else (f"{filename_prefix}_" if filename_prefix else "")
-                )
+                pfx = _zip_prefix_for(vid)
+                prefix = f"{pfx}_" if pfx else ""
                 fname = f"{prefix}{fidx:09d}.png"
-                im.save(out_dir / fname)
+                target = (out_root / fname).resolve()
+                if target.parent != out_root:
+                    raise ValueError(
+                        f"Refusing to write ZIP SLEAP frame outside out_dir: {target}"
+                    )
+                im.save(target)
                 frame_to_image[(vid, fidx)] = fname
                 frame_to_wh[(vid, fidx)] = (im.width, im.height)
 
@@ -1841,7 +1868,9 @@ def write_sleap_analysis_h5(
             "Cannot export SLEAP analysis H5: dataset contains no keypoints."
         )
 
-    instances = dataset.resolved_instances() or ["track_0"]
+    instances, slot_map = dataset.resolve_instance_slots()
+    if not instances:
+        instances = ["track_0"]
     schema = dataset.to_pose_schema(preset="auto")
 
     frame_indices = [int(f.frame_index) for f in dataset.frames]
@@ -1863,7 +1892,11 @@ def write_sleap_analysis_h5(
         if fidx < 0 or fidx >= n_frames:
             continue
         for inst in frame.instances:
-            tname = str(inst.instance_name or "").strip() or instances[0]
+            tname = (
+                slot_map.get(id(inst))
+                or str(inst.instance_name or "").strip()
+                or instances[0]
+            )
             tidx = inst_idx.get(tname)
             if tidx is None:
                 continue
@@ -1969,7 +2002,7 @@ def write_sleap_slp(
 
     schema = dataset.to_pose_schema(preset="auto")
     kp_idx = {name: i for i, name in enumerate(keypoints)}
-    instances = dataset.resolved_instances()
+    instances, slot_map = dataset.resolve_instance_slots()
     track_to_id = {name: i for i, name in enumerate(instances)}
 
     links: List[Dict[str, Any]] = []
@@ -2012,6 +2045,8 @@ def write_sleap_slp(
     }
 
     sorted_frames = sorted(dataset.frames, key=lambda f: (f.video_index, f.frame_index))
+    used_old_vids = sorted({int(f.video_index) for f in sorted_frames} or {0})
+    vid_remap = {old_vid: new_idx for new_idx, old_vid in enumerate(used_old_vids)}
     frames_dt = np.dtype(
         [
             ("frame_id", "<u8"),
@@ -2054,7 +2089,7 @@ def write_sleap_slp(
     video_dims: Dict[int, Tuple[int, int]] = {}
 
     for frame_id, frame in enumerate(sorted_frames):
-        vid = int(frame.video_index)
+        vid = vid_remap[int(frame.video_index)]
         if frame.image_width and frame.image_height:
             video_dims.setdefault(
                 vid, (int(frame.image_width), int(frame.image_height))
@@ -2070,9 +2105,10 @@ def write_sleap_slp(
         inst_start = len(inst_rows)
         for inst in frame.instances:
             inst_id = len(inst_rows)
+            slot_name = slot_map.get(id(inst)) or str(inst.instance_name or "").strip()
             tid = (
-                track_to_id.get(str(inst.instance_name).strip(), -1)
-                if inst.instance_name
+                track_to_id.get(slot_name, -1)
+                if slot_name
                 else (int(inst.track_id) if inst.track_id is not None else -1)
             )
             is_pred = bool(inst.is_predicted)
@@ -2117,19 +2153,18 @@ def write_sleap_slp(
         inst_end = len(inst_rows)
         frame_rows.append((frame_id, vid, int(frame.frame_index), inst_start, inst_end))
 
-    used_vids = sorted({r[1] for r in frame_rows} or {0})
     videos_json_list: List[str] = []
-    for vid in used_vids:
+    for new_vid, old_vid in enumerate(used_old_vids):
         vpath = str(
             video_path
-            if (video_path and vid == 0)
-            else (dataset.video_paths.get(vid) or ".")
+            if (video_path and new_vid == 0)
+            else (dataset.video_paths.get(old_vid) or ".")
         )
-        dims = video_dims.get(vid)
-        max_fidx = max((r[2] for r in frame_rows if r[1] == vid), default=0)
+        dims = video_dims.get(new_vid)
+        max_fidx = max((r[2] for r in frame_rows if r[1] == new_vid), default=0)
         backend: Dict[str, Any] = {"filename": vpath}
-        if embed_images and vid in embedded_by_video:
-            backend["dataset"] = f"video{vid}/video"
+        if embed_images and new_vid in embedded_by_video:
+            backend["dataset"] = f"video{new_vid}/video"
             backend["filename"] = "." if vpath == "." else Path(vpath).name
         if dims:
             backend["shape"] = [max_fidx + 1, int(dims[1]), int(dims[0]), 3]

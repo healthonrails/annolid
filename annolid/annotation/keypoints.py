@@ -191,6 +191,36 @@ def merge_shapes(new_shapes_list, existing_shapes_list):
     return list(merged_shapes_dict.values())
 
 
+_STANDARD_LABELME_KEYS = frozenset(
+    {
+        "version",
+        "imageData",
+        "imagePath",
+        "shapes",
+        "flags",
+        "imageHeight",
+        "imageWidth",
+        "caption",
+        "frame",
+        "otherData",
+    }
+)
+
+
+def _extract_other_data(payload: dict | None) -> dict:
+    """Extract extra top-level keys (and nested ``otherData``) from a LabelMe dict."""
+    if not isinstance(payload, dict):
+        return {}
+    extra: dict = {}
+    nested = payload.get("otherData")
+    if isinstance(nested, dict):
+        extra.update(nested)
+    for key, value in payload.items():
+        if key not in _STANDARD_LABELME_KEYS:
+            extra[key] = value
+    return extra
+
+
 def _build_frame_store_record(
     *,
     frame_path: Path,
@@ -249,19 +279,15 @@ def _build_frame_store_record(
     resolved_flags = dict(resolved_flags_source)
     safe_flags, flags_meta = sanitize_labelme_flags_with_meta(resolved_flags)
     resolved_flags = safe_flags
-    resolved_caption = (
-        caption
-        if caption is not None
-        else (
-            existing_record.get("caption")
-            if existing_record
-            else (
-                existing_json.get("caption")
-                if isinstance(existing_json, dict)
-                else None
-            )
-        )
-    )
+    resolved_caption = caption
+    if (
+        resolved_caption is None
+        and isinstance(existing_json, dict)
+        and existing_json.get("caption") is not None
+    ):
+        resolved_caption = existing_json.get("caption")
+    if resolved_caption is None and existing_record:
+        resolved_caption = existing_record.get("caption")
 
     merged_shapes = (
         merge_shapes(shapes, existing_shapes) if existing_shapes else list(shapes)
@@ -279,6 +305,8 @@ def _build_frame_store_record(
             encoded_image = imageData
 
     base_other = dict(existing_record.get("otherData", {})) if existing_record else {}
+    if isinstance(existing_json, dict):
+        base_other.update(_extract_other_data(existing_json))
     if otherData:
         base_other.update(otherData)
     if flags_meta:
@@ -294,7 +322,11 @@ def _build_frame_store_record(
         "frame": frame_number,
         "version": existing_record.get("version", LABELME_VERSION)
         if existing_record
-        else LABELME_VERSION,
+        else (
+            existing_json.get("version", LABELME_VERSION)
+            if isinstance(existing_json, dict)
+            else LABELME_VERSION
+        ),
         "imagePath": imagePath,
         "imageHeight": height,
         "imageWidth": width,
@@ -305,6 +337,8 @@ def _build_frame_store_record(
     }
     if encoded_image is not None:
         record["imageData"] = encoded_image
+    elif isinstance(existing_json, dict) and existing_json.get("imageData") is not None:
+        record["imageData"] = existing_json.get("imageData")
     elif existing_record and existing_record.get("imageData") is not None:
         record["imageData"] = existing_record.get("imageData")
     return record
@@ -410,12 +444,20 @@ def save_labels(
         if flags is None:
             flags = existing_json.get("flags", {}) if merge_existing else {}
         safe_flags, flags_meta = sanitize_labelme_flags_with_meta(flags)
+        merged_other = _extract_other_data(existing_json) if merge_existing else {}
+        if otherData:
+            merged_other.update(otherData)
         if flags_meta:
-            if otherData is None:
-                otherData = {}
-            otherData = dict(otherData)
-            otherData.setdefault("annolid_flags_meta", flags_meta)
+            existing_meta = merged_other.get("annolid_flags_meta")
+            if isinstance(existing_meta, dict):
+                updated_meta = dict(existing_meta)
+                updated_meta.update(flags_meta)
+                merged_other["annolid_flags_meta"] = updated_meta
+            else:
+                merged_other["annolid_flags_meta"] = dict(flags_meta)
         flags = safe_flags
+        if caption is None and merge_existing and isinstance(existing_json, dict):
+            caption = existing_json.get("caption")
         if merge_existing and existing_shapes:
             shapes = merge_shapes(shapes, existing_shapes)
         shapes = [sanitize_labelme_shape_dict(s) for s in shapes]
@@ -423,8 +465,50 @@ def save_labels(
         if imageData is None and save_image_to_json:
             imageData = LabelFile.load_image_file(imagePath)
 
-        if otherData is None:
-            otherData = {}
+        preserved_encoded_image: str | None = None
+        if (
+            imageData is None
+            and merge_existing
+            and isinstance(existing_json, dict)
+            and existing_json.get("imageData") is not None
+        ):
+            existing_img_data = existing_json.get("imageData")
+            if isinstance(existing_img_data, bytes):
+                imageData = existing_img_data
+            elif isinstance(existing_img_data, str):
+                preserved_encoded_image = existing_img_data
+                try:
+                    decoded_bytes = base64.b64decode(existing_img_data)
+                    # Only hand decoded bytes to LabelFile.save when PIL can read dimensions;
+                    # otherwise preserve the raw base64 string directly.
+                    import io as _io
+                    import PIL.Image as _PILImage
+
+                    with _PILImage.open(_io.BytesIO(decoded_bytes)):
+                        pass
+                    imageData = decoded_bytes
+                    preserved_encoded_image = None
+                except Exception:
+                    imageData = None
+
+        if preserved_encoded_image is not None:
+            payload = {
+                "version": existing_json.get("version", LABELME_VERSION)
+                if isinstance(existing_json, dict)
+                else LABELME_VERSION,
+                "flags": flags,
+                "shapes": shapes,
+                "imagePath": imagePath,
+                "imageData": preserved_encoded_image,
+                "imageHeight": height,
+                "imageWidth": width,
+                "caption": caption,
+            }
+            for key, value in merged_other.items():
+                if key not in payload:
+                    payload[key] = value
+            atomic_write_json(filename, payload, indent=2, ensure_ascii=False)
+            return
 
         lf.save(
             filename=filename,
@@ -433,7 +517,7 @@ def save_labels(
             imageData=imageData,
             imageHeight=height,
             imageWidth=width,
-            otherData=otherData,
+            otherData=merged_other,
             flags=flags,
             caption=caption,
         )

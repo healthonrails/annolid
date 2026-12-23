@@ -102,16 +102,29 @@ def mask_to_polygons(
     return res, has_holes
 
 
+def _parse_rle_input(mask):
+    """Parse a stringified RLE dict safely, leaving dict/list inputs unchanged."""
+    if isinstance(mask, str):
+        return ast.literal_eval(mask)
+    return mask
+
+
+def _squeeze_decoded_mask_2d(mask_array):
+    """Ensure a decoded COCO mask array is 2D ``(H, W)``."""
+    arr = np.asarray(mask_array)
+    if arr.ndim == 3:
+        if arr.shape[2] == 1:
+            return arr[:, :, 0]
+        return np.any(arr, axis=2).astype(np.uint8)
+    return arr
+
+
 def mask_perimeter(mask):
     """calculate perimeter for a given binary mask"""
-    try:
-        mask = mask_util.decode(mask)
-    except TypeError:
-        mask = ast.literal_eval(mask)
-        rle = [mask]
-        mask = mask_util.decode(rle)
+    parsed = _parse_rle_input(mask)
+    mask_arr = _squeeze_decoded_mask_2d(mask_util.decode(parsed)).astype(np.uint8)
     contours, hierarchy = cv2.findContours(
-        mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE
+        mask_arr, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE
     )
     if not contours:
         return 0.0
@@ -122,24 +135,17 @@ def mask_perimeter(mask):
 
 def mask_area(mask):
     """Calculate the area of a RLE mask."""
-    try:
-        area = mask_util.area(mask)
-    except TypeError:
-        mask = ast.literal_eval(mask)
-        area = mask_util.area(mask)
-    return area
+    parsed = _parse_rle_input(mask)
+    return mask_util.area(parsed)
 
 
 def mask_iou(this_mask, other_mask):
     """
     Calculate intersection over union between two RLE masks.
     """
-    try:
-        _iou = mask_util.iou([this_mask], [other_mask], [False, False])
-    except Exception:
-        this_mask = ast.literal_eval(this_mask)
-        other_mask = ast.literal_eval(other_mask)
-        _iou = mask_util.iou([this_mask], [other_mask], [False, False])
+    this_rle = _parse_rle_input(this_mask)
+    other_rle = _parse_rle_input(other_mask)
+    _iou = mask_util.iou([this_rle], [other_rle], [False])
     return _iou.flatten()[0]
 
 
@@ -148,17 +154,13 @@ def calculate_mask_centroid(mask):
     Calculate the centroid of an instance mask in COCO format.
 
     Arguments:
-    mask -- a binary mask in COCO format (list of RLE-encoded strings)
+    mask -- a binary mask in COCO format (RLE dict, stringified RLE, or list of RLEs)
 
     Returns:
     A tuple containing the x and y coordinates of the centroid in the original image.
     """
-    try:
-        mask_array = mask_util.decode(mask)
-    except TypeError:
-        mask_array = ast.literal_eval(mask)
-        rle = [mask_array]
-        mask_array = mask_util.decode(rle)
+    parsed = _parse_rle_input(mask)
+    mask_array = _squeeze_decoded_mask_2d(mask_util.decode(parsed))
     # Calculate the center of mass of the binary mask
     if not np.any(mask_array):
         return 0, 0

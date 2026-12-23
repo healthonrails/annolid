@@ -7,9 +7,10 @@ import shutil
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Iterator, Optional, Tuple
+from typing import Dict, Iterable, Iterator, Optional, Sequence, Tuple
 
 from annolid.annotation.labelme2yolo import Labelme2YOLO
+from annolid.annotation.pose_schema import find_pose_schema_in_dir
 from annolid.datasets.labelme_collection import (
     iter_label_index_records,
     is_labeled_labelme_json,
@@ -56,14 +57,105 @@ def _install_file(src: Path, dst: Path, *, mode: str) -> None:
     install_file(src, dst, mode=mode, overwrite=True)
 
 
+def _dedupe_index_records_latest(
+    records: Iterable[Dict[str, object]],
+) -> list[Dict[str, object]]:
+    """Keep only the latest record per resolved ``json_path`` from an append-only index."""
+    entries: list[Optional[Dict[str, object]]] = []
+    key_to_pos: Dict[str, int] = {}
+    for rec in records:
+        key: Optional[str] = None
+        json_raw = rec.get("json_path")
+        image_raw = rec.get("image_path")
+        if isinstance(json_raw, str) and json_raw:
+            try:
+                key = str(Path(json_raw).expanduser().resolve())
+            except OSError:
+                key = str(Path(json_raw).expanduser())
+        elif isinstance(image_raw, str) and image_raw:
+            try:
+                key = str(Path(image_raw).expanduser().with_suffix(".json").resolve())
+            except OSError:
+                key = str(Path(image_raw).expanduser().with_suffix(".json"))
+        if key is not None:
+            prev_pos = key_to_pos.get(key)
+            if prev_pos is not None:
+                entries[prev_pos] = None
+            key_to_pos[key] = len(entries)
+        entries.append(rec)
+    return [rec for rec in entries if rec is not None]
+
+
+def _discover_pose_schema_file(
+    *,
+    pose_schema_path: Optional[Path | str],
+    pairs: Sequence[IndexedPair],
+    common_pairs_root: Path,
+    index_file: Path,
+) -> Optional[Path]:
+    """Resolve an explicit or auto-discovered pose schema file for staged YOLO conversion."""
+    if pose_schema_path is not None:
+        resolved = Path(pose_schema_path).expanduser().resolve()
+        if not resolved.is_file():
+            raise FileNotFoundError(f"Pose schema not found: {resolved}")
+        return resolved
+
+    search_dirs: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add_dir(candidate: Path) -> None:
+        try:
+            resolved_dir = candidate.expanduser().resolve()
+        except OSError:
+            resolved_dir = candidate
+        if resolved_dir not in seen and resolved_dir.is_dir():
+            seen.add(resolved_dir)
+            search_dirs.append(resolved_dir)
+
+    _add_dir(common_pairs_root)
+    for parent in sorted({p.json_path.parent for p in pairs}):
+        _add_dir(parent)
+        _add_dir(parent.parent)
+    _add_dir(index_file.parent)
+    _add_dir(index_file.parent.parent)
+    _add_dir(index_file.parent.parent.parent)
+
+    for folder in search_dirs:
+        found = find_pose_schema_in_dir(folder)
+        if found is not None and found.is_file():
+            return found
+    return None
+
+
+def _validate_dataset_dir(output_dir: Path, dataset_name: str) -> Path:
+    raw_name = str(dataset_name or "").strip()
+    if (
+        not raw_name
+        or "/" in raw_name
+        or "\\" in raw_name
+        or raw_name in {".", ".."}
+        or ".." in Path(raw_name).parts
+    ):
+        raise ValueError(
+            f"Invalid dataset_name (must be a single folder name without path separators): {dataset_name!r}"
+        )
+    resolved_output = output_dir.expanduser().resolve()
+    dataset_dir = (resolved_output / raw_name).resolve()
+    if dataset_dir.parent != resolved_output:
+        raise ValueError(
+            f"Refusing to target YOLO dataset directory outside output_dir: {dataset_dir}"
+        )
+    return dataset_dir
+
+
 def _iter_indexed_pairs_with_payload(
     index_file: Path,
     *,
     include_empty: bool = False,
 ) -> Iterator[Tuple[Optional[IndexedPair], Optional[Dict[str, object]], str]]:
-    """Yield (pair, payload, reason) loading each JSON at most once."""
+    """Yield (pair, payload, reason) loading each deduplicated JSON at most once."""
     index_file = Path(index_file).expanduser().resolve()
-    for rec in iter_label_index_records(index_file):
+    for rec in _dedupe_index_records_latest(iter_label_index_records(index_file)):
         image_path_raw = rec.get("image_path")
         json_path_raw = rec.get("json_path")
         if not isinstance(image_path_raw, str) or not image_path_raw:
@@ -160,6 +252,7 @@ def build_yolo_from_label_index(
     include_empty: bool = False,
     overwrite: bool = True,
     keep_staging: bool = False,
+    pose_schema_path: Optional[Path | str] = None,
     pred_worker=None,
     stop_event=None,
 ) -> Dict[str, object]:
@@ -171,6 +264,7 @@ def build_yolo_from_label_index(
     index_file = Path(index_file).expanduser().resolve()
     output_dir = Path(output_dir).expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
+    dataset_dir = _validate_dataset_dir(output_dir, dataset_name)
 
     pairs_with_payload: list[Tuple[IndexedPair, Optional[Dict[str, object]]]] = []
     stats = {
@@ -234,7 +328,6 @@ def build_yolo_from_label_index(
         # Prefer pose when any keypoints exist to avoid producing mixed-format datasets.
         effective_task = "pose" if dataset_has_points else "segmentation"
 
-    dataset_dir = output_dir / dataset_name
     if stop_event is not None and stop_event.is_set():
         return {
             "status": "cancelled",
@@ -345,10 +438,26 @@ def build_yolo_from_label_index(
                 **stats,
             }
 
-        staged_dataset_dir = staging_dir / dataset_name
+        staged_schema_path: Optional[str] = None
+        discovered_schema = _discover_pose_schema_file(
+            pose_schema_path=pose_schema_path,
+            pairs=pairs,
+            common_pairs_root=common_pairs_root,
+            index_file=index_file,
+        )
+        if discovered_schema is not None:
+            schema_ext = discovered_schema.suffix.lower()
+            if schema_ext not in {".json", ".yaml", ".yml"}:
+                schema_ext = ".json"
+            staged_schema = staging_dir / f"pose_schema{schema_ext}"
+            shutil.copy2(discovered_schema, staged_schema)
+            staged_schema_path = str(staged_schema)
+
+        staged_dataset_dir = staging_dir / dataset_dir.name
         converter = Labelme2YOLO(
             str(staging_dir),
-            yolo_dataset_name=dataset_name,
+            yolo_dataset_name=dataset_dir.name,
+            pose_schema_path=staged_schema_path,
             output_dir=staged_dataset_dir,
         )
         converter.convert(val_size=val_size, test_size=test_size)
@@ -368,6 +477,7 @@ def build_yolo_from_label_index(
                 **stats,
             }
 
+        dataset_dir = _validate_dataset_dir(output_dir, dataset_name)
         if dataset_dir.exists():
             if not overwrite:
                 raise FileExistsError(

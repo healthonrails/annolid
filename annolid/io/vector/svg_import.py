@@ -262,13 +262,31 @@ def _simplify_polyline(
     return simplified
 
 
-def flatten_svg_path(path_data: str) -> list[tuple[float, float]]:
+def flatten_svg_subpaths(path_data: str) -> list[list[tuple[float, float]]]:
+    """Flatten an SVG path ``d`` string into one polyline per ``M``/``m`` subpath."""
     tokens = list(_token_iter(path_data))
-    points: list[tuple[float, float]] = []
+    subpaths: list[list[tuple[float, float]]] = []
+    current_subpath: list[tuple[float, float]] = []
     idx = 0
     command = None
     current = (0.0, 0.0)
     start = (0.0, 0.0)
+    closed_subpath = False
+
+    def next_float() -> float:
+        nonlocal idx
+        if idx >= len(tokens):
+            raise ValueError(
+                f"Truncated SVG path data while parsing command {command!r}"
+            )
+        tok = tokens[idx]
+        if re.fullmatch(r"[A-Za-z]", tok):
+            raise ValueError(
+                f"Unexpected command token {tok!r} while parsing {command!r} arguments"
+            )
+        idx += 1
+        return float(tok)
+
     while idx < len(tokens):
         token = tokens[idx]
         if re.fullmatch(r"[A-Za-z]", token):
@@ -279,75 +297,93 @@ def flatten_svg_path(path_data: str) -> list[tuple[float, float]]:
         absolute = command.isupper()
         op = command.upper()
 
-        def next_float() -> float:
-            nonlocal idx
-            value = float(tokens[idx])
-            idx += 1
-            return value
-
         if op == "M":
+            if current_subpath:
+                subpaths.append(_simplify_polyline(current_subpath))
+                current_subpath = []
+            closed_subpath = False
             x = next_float()
             y = next_float()
             current = (x, y) if absolute else (current[0] + x, current[1] + y)
             start = current
-            points.append(current)
+            current_subpath.append(current)
             command = "L" if absolute else "l"
-        elif op == "L":
-            x = next_float()
-            y = next_float()
-            current = (x, y) if absolute else (current[0] + x, current[1] + y)
-            points.append(current)
-        elif op == "H":
-            x = next_float()
-            current = (x, current[1]) if absolute else (current[0] + x, current[1])
-            points.append(current)
-        elif op == "V":
-            y = next_float()
-            current = (current[0], y) if absolute else (current[0], current[1] + y)
-            points.append(current)
-        elif op == "Q":
-            x1, y1, x, y = next_float(), next_float(), next_float(), next_float()
-            control = (x1, y1) if absolute else (current[0] + x1, current[1] + y1)
-            end = (x, y) if absolute else (current[0] + x, current[1] + y)
-            points.extend(_sample_quadratic(current, control, end))
-            current = end
-        elif op == "T":
-            x, y = next_float(), next_float()
-            current = (x, y) if absolute else (current[0] + x, current[1] + y)
-            points.append(current)
-        elif op == "C":
-            x1, y1, x2, y2, x, y = (
-                next_float(),
-                next_float(),
-                next_float(),
-                next_float(),
-                next_float(),
-                next_float(),
-            )
-            control1 = (x1, y1) if absolute else (current[0] + x1, current[1] + y1)
-            control2 = (x2, y2) if absolute else (current[0] + x2, current[1] + y2)
-            end = (x, y) if absolute else (current[0] + x, current[1] + y)
-            points.extend(_sample_cubic(current, control1, control2, end))
-            current = end
-        elif op == "S":
-            x2, y2, x, y = next_float(), next_float(), next_float(), next_float()
-            control2 = (x2, y2) if absolute else (current[0] + x2, current[1] + y2)
-            end = (x, y) if absolute else (current[0] + x, current[1] + y)
-            points.extend(_sample_cubic(current, current, control2, end))
-            current = end
-        elif op == "A":
-            _ = [next_float() for _ in range(5)]
-            x, y = next_float(), next_float()
-            current = (x, y) if absolute else (current[0] + x, current[1] + y)
-            points.append(current)
         elif op == "Z":
             current = start
-            if points and points[-1] != start:
-                points.append(start)
+            if current_subpath and current_subpath[-1] != start:
+                current_subpath.append(start)
+            if current_subpath:
+                subpaths.append(_simplify_polyline(current_subpath))
+                current_subpath = []
+            closed_subpath = True
             command = None
         else:
-            raise ValueError(f"Unsupported SVG path command: {command}")
-    return _simplify_polyline(points)
+            if closed_subpath and not current_subpath:
+                current_subpath.append(current)
+                closed_subpath = False
+            if op == "L":
+                x = next_float()
+                y = next_float()
+                current = (x, y) if absolute else (current[0] + x, current[1] + y)
+                current_subpath.append(current)
+            elif op == "H":
+                x = next_float()
+                current = (x, current[1]) if absolute else (current[0] + x, current[1])
+                current_subpath.append(current)
+            elif op == "V":
+                y = next_float()
+                current = (current[0], y) if absolute else (current[0], current[1] + y)
+                current_subpath.append(current)
+            elif op == "Q":
+                x1, y1, x, y = next_float(), next_float(), next_float(), next_float()
+                control = (x1, y1) if absolute else (current[0] + x1, current[1] + y1)
+                end = (x, y) if absolute else (current[0] + x, current[1] + y)
+                current_subpath.extend(_sample_quadratic(current, control, end))
+                current = end
+            elif op == "T":
+                x, y = next_float(), next_float()
+                current = (x, y) if absolute else (current[0] + x, current[1] + y)
+                current_subpath.append(current)
+            elif op == "C":
+                x1, y1, x2, y2, x, y = (
+                    next_float(),
+                    next_float(),
+                    next_float(),
+                    next_float(),
+                    next_float(),
+                    next_float(),
+                )
+                control1 = (x1, y1) if absolute else (current[0] + x1, current[1] + y1)
+                control2 = (x2, y2) if absolute else (current[0] + x2, current[1] + y2)
+                end = (x, y) if absolute else (current[0] + x, current[1] + y)
+                current_subpath.extend(_sample_cubic(current, control1, control2, end))
+                current = end
+            elif op == "S":
+                x2, y2, x, y = next_float(), next_float(), next_float(), next_float()
+                control2 = (x2, y2) if absolute else (current[0] + x2, current[1] + y2)
+                end = (x, y) if absolute else (current[0] + x, current[1] + y)
+                current_subpath.extend(_sample_cubic(current, current, control2, end))
+                current = end
+            elif op == "A":
+                _ = [next_float() for _ in range(5)]
+                x, y = next_float(), next_float()
+                current = (x, y) if absolute else (current[0] + x, current[1] + y)
+                current_subpath.append(current)
+            else:
+                raise ValueError(f"Unsupported SVG path command: {command}")
+
+    if current_subpath:
+        subpaths.append(_simplify_polyline(current_subpath))
+    return subpaths
+
+
+def flatten_svg_path(path_data: str) -> list[tuple[float, float]]:
+    subpaths = flatten_svg_subpaths(path_data)
+    if not subpaths:
+        return []
+    if len(subpaths) == 1:
+        return subpaths[0]
+    return [pt for subpath in subpaths for pt in subpath]
 
 
 def _apply_transform(points: list[tuple[float, float]], matrix: np.ndarray):
@@ -436,13 +472,43 @@ def _iter_paths(
             or element.get("id")
             or parent_layer
         )
-    if tag in {"path", "polygon", "polyline", "line", "rect", "circle", "ellipse"}:
+    if tag == "path":
+        raw_subpaths = [
+            sp for sp in flatten_svg_subpaths(element.get("d", "")) if len(sp) >= 2
+        ]
+        base_id = element.get("id")
+        multi_subpath = len(raw_subpaths) > 1
+        for sub_idx, raw_pts in enumerate(raw_subpaths):
+            points = _apply_transform(raw_pts, transform)
+            if len(points) < 2:
+                continue
+            kind = (
+                "polygon"
+                if len(points) >= 3 and points[0] == points[-1]
+                else "polyline"
+            )
+            if base_id:
+                shape_id = f"{base_id}_{sub_idx + 1}" if multi_subpath else base_id
+            else:
+                shape_id = f"shape_{len(items)}"
+            items.append(
+                ImportedPath(
+                    id=shape_id,
+                    label=base_id or layer_name,
+                    kind=kind,
+                    points=points,
+                    stroke=_resolve_color(element, "stroke"),
+                    fill=_resolve_color(element, "fill"),
+                    layer_name=layer_name,
+                    transform=[float(v) for v in transform.reshape(-1)],
+                    source_tag=tag,
+                )
+            )
+    elif tag in {"polygon", "polyline", "line", "rect", "circle", "ellipse"}:
         points = _apply_transform(_points_from_element(tag, element), transform)
         if len(points) >= 2:
             kind = "polyline"
             if tag in {"polygon", "rect", "circle", "ellipse"}:
-                kind = "polygon"
-            elif tag == "path" and len(points) >= 3 and points[0] == points[-1]:
                 kind = "polygon"
             items.append(
                 ImportedPath(

@@ -183,14 +183,22 @@ def resolve_image_path(
     if not image_path:
         return None
 
-    candidate = Path(image_path)
+    normalized_image_path = str(image_path).replace("\\", "/")
+    candidate = Path(normalized_image_path)
     if not candidate.is_absolute():
         candidate = json_path.parent / candidate
     if candidate.exists():
         return candidate
 
+    # Fallback to basename next to json_path (e.g. Windows paths copied to POSIX).
+    image_basename = Path(normalized_image_path).name
+    if image_basename:
+        local_candidate = json_path.parent / image_basename
+        if local_candidate.exists():
+            return local_candidate
+
     # As a final fallback, look for common extensions with the same stem.
-    base = json_path.parent / Path(image_path).stem
+    base = json_path.parent / Path(normalized_image_path).stem
     for ext in IMAGE_EXTENSIONS:
         alt = base.with_suffix(ext)
         if alt.exists():
@@ -405,8 +413,22 @@ def collect_labelme_pair(
     """
     json_path = Path(json_path)
     json_on_disk = json_path.exists()
-    payload = None if json_on_disk else _load_labelme_payload(json_path)
-    if not json_on_disk and payload is None:
+    is_stub_json = False
+    if json_on_disk:
+        try:
+            raw_disk = json.loads(json_path.read_text(encoding="utf-8"))
+            if (
+                isinstance(raw_disk, dict)
+                and "annotation_store" in raw_disk
+                and "shapes" not in raw_disk
+            ):
+                is_stub_json = True
+        except (OSError, ValueError, TypeError):
+            is_stub_json = False
+
+    needs_materialize = (not json_on_disk) or is_stub_json
+    payload = _load_labelme_payload(json_path) if needs_materialize else None
+    if needs_materialize and payload is None:
         return None
 
     if not include_empty and not is_labeled_labelme_json(json_path, payload=payload):
@@ -441,16 +463,22 @@ def collect_labelme_pair(
     dest_json = dest_dir / json_path.name
     dest_image = dest_dir / resolved_image.name
 
-    if json_on_disk:
+    if json_on_disk and not is_stub_json:
         _install_file(json_path, dest_json, mode=mode, overwrite=overwrite)
     elif overwrite or not dest_json.exists():
         _ensure_dir(dest_json.parent)
-        atomic_write_json(dest_json, payload, indent=2)
+        materialized = dict(payload or {})
+        materialized["imagePath"] = dest_image.name
+        atomic_write_json(dest_json, materialized, indent=2)
     _install_file(resolved_image, dest_image, mode=mode, overwrite=overwrite)
 
     manifest_path = dataset_root / manifest_name
     try:
-        json_stat_source = json_path if json_on_disk else dest_json
+        json_stat_source = (
+            dest_json
+            if (needs_materialize and dest_json.exists())
+            else (json_path if json_on_disk else dest_json)
+        )
         record: Dict[str, object] = {
             "collected_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "mode": mode,
