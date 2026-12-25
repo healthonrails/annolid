@@ -48,6 +48,7 @@ from annolid.services.explainer_motion import (
     DerivationStep,
     EquationTerm,
     HistoryMilestone,
+    NotationItem,
     NumberPlane,
     RATE_FUNCTIONS,
     RateFn,
@@ -72,6 +73,7 @@ from annolid.services.explainer_motion import (
     draw_em_wave_3d,
     draw_equation_anatomy,
     draw_equation_derivation,
+    draw_equation_showcase,
     draw_flow_node,
     draw_focus_dimmer,
     draw_function_graph,
@@ -82,6 +84,7 @@ from annolid.services.explainer_motion import (
     draw_kaczmarz_projection_diagram,
     draw_light_beam_cuvette,
     draw_morphing_bars,
+    draw_notation_legend,
     draw_number_line,
     draw_parameter_slider,
     draw_polar_jacobian_diagram,
@@ -136,6 +139,7 @@ from annolid.services.explainer_video_board import (
     _tex_to_unicode_fallback as _tex_to_unicode_fallback,
     beat_prog,
     beat_span,
+    check_latex_expression,
     clamp01,
     compute_box_iou_xywh,
     compute_iou,
@@ -1040,24 +1044,29 @@ def audit_scene_beats(
     *,
     max_words_per_beat: int = 55,
     max_beats_per_scene: int = 6,
+    max_words_per_scene: int = 175,
 ) -> dict[str, Any]:
-    """Run a 1-concept-per-step pacing & storytelling craft audit on bespoke scenes."""
+    """Run a 1-concept-per-step pacing, frame-density & storytelling craft audit on bespoke scenes."""
     specs = _coerce_scene_specs(scenes)
     warnings: list[str] = []
     story_notes: list[str] = []
     total_beats = 0
     total_words = 0
     question_beats = 0
+    crowded_scenes = 0
     for s_idx, sc in enumerate(specs):
         if len(sc.beats) > max_beats_per_scene:
+            crowded_scenes += 1
             warnings.append(
-                f"Scene '{sc.id}' has {len(sc.beats)} beats (>{max_beats_per_scene}); consider splitting."
+                f"Scene '{sc.id}' has {len(sc.beats)} beats (>{max_beats_per_scene}); split into two spacious slides instead of crowding one frame."
             )
+        scene_words = 0
         for b_idx, b in enumerate(sc.beats):
             total_beats += 1
             cap = str(b.caption or "").strip()
             words = len(cap.split())
             total_words += words
+            scene_words += words
             if "?" in cap:
                 question_beats += 1
             if s_idx == 0 and b_idx == 0 and _DRY_OPENER_RE.search(cap):
@@ -1068,6 +1077,11 @@ def audit_scene_beats(
                 warnings.append(
                     f"Scene '{sc.id}' beat '{b.id}' has {words} words (>{max_words_per_beat}); consider splitting for calmer pacing."
                 )
+        if scene_words > max_words_per_scene:
+            crowded_scenes += 1
+            warnings.append(
+                f"Scene '{sc.id}' packs {scene_words} spoken words (>{max_words_per_scene}) into one frame — consider adding another slide for visual breathing room."
+            )
     if len(specs) >= 3 and question_beats == 0:
         story_notes.append(
             "No curiosity questions detected in narration — posing 1–3 crisp questions pulls viewers actively through the discovery arc."
@@ -1078,6 +1092,7 @@ def audit_scene_beats(
         "words": total_words,
         "estimated_duration_s": round(total_words / 2.6 + len(specs) * 1.4, 1),
         "question_beats": question_beats,
+        "crowded_scenes": crowded_scenes,
         "warnings": warnings,
         "story_notes": story_notes,
     }
@@ -1290,6 +1305,7 @@ __all__ = [
     "ExplainerSceneSpec",
     "ExplainerVideoResult",
     "HistoryMilestone",
+    "NotationItem",
     "NumberPlane",
     "PALETTES",
     "RATE_FUNCTIONS",
@@ -1304,6 +1320,7 @@ __all__ = [
     "beat_span",
     "beat_window",
     "camera_focus_rect",
+    "check_latex_expression",
     "clamp01",
     "compute_backprojection",
     "compute_box_iou_xywh",
@@ -1327,6 +1344,7 @@ __all__ = [
     "draw_em_wave_3d",
     "draw_equation_anatomy",
     "draw_equation_derivation",
+    "draw_equation_showcase",
     "draw_flow_node",
     "draw_focus_dimmer",
     "draw_fraction",
@@ -1342,6 +1360,7 @@ __all__ = [
     "draw_latex_matrix",
     "draw_light_beam_cuvette",
     "draw_morphing_bars",
+    "draw_notation_legend",
     "draw_number_line",
     "draw_parameter_slider",
     "draw_pill",

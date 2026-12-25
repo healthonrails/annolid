@@ -34,14 +34,32 @@ class NumberPlane:
     y_label: str = "y"
     grid_color: str = "#58C4DD"
     axis_color: str = "#E2E8F0"
+    equal_aspect: bool = False
+
+    def _effective_bounds(self) -> tuple[float, float, float, float]:
+        x0, x1 = float(self.x_range[0]), float(self.x_range[1])
+        y0, y1 = float(self.y_range[0]), float(self.y_range[1])
+        if not self.equal_aspect:
+            return x0, x1, y0, y1
+        rw = max(float(self.rect.width()), 1e-6)
+        rh = max(float(self.rect.height()), 1e-6)
+        x_span = max(x1 - x0, 1e-6)
+        y_span = max(y1 - y0, 1e-6)
+        # Pick isotropic pixel-per-unit scale that preserves the requested spans
+        ppu = min(rw / x_span, rh / y_span)
+        eff_x = rw / max(ppu, 1e-6)
+        eff_y = rh / max(ppu, 1e-6)
+        xm = 0.5 * (x0 + x1)
+        ym = 0.5 * (y0 + y1)
+        return xm - 0.5 * eff_x, xm + 0.5 * eff_x, ym - 0.5 * eff_y, ym + 0.5 * eff_y
 
     @property
     def x_min(self) -> float:
-        return float(self.x_range[0])
+        return self._effective_bounds()[0]
 
     @property
     def x_max(self) -> float:
-        return float(self.x_range[1])
+        return self._effective_bounds()[1]
 
     @property
     def x_step(self) -> float:
@@ -49,11 +67,11 @@ class NumberPlane:
 
     @property
     def y_min(self) -> float:
-        return float(self.y_range[0])
+        return self._effective_bounds()[2]
 
     @property
     def y_max(self) -> float:
-        return float(self.y_range[1])
+        return self._effective_bounds()[3]
 
     @property
     def y_step(self) -> float:
@@ -334,13 +352,17 @@ class NumberPlane:
             p.drawLine(p0, p1)
 
         if show_basis_vectors:
+            a_lbl = 0.0 if abs(a) < 0.05 else a
+            b_lbl = 0.0 if abs(b) < 0.05 else b
+            c_lbl = 0.0 if abs(c) < 0.05 else c
+            d_lbl = 0.0 if abs(d) < 0.05 else d
             draw_vector_2d(
                 p,
                 self,
                 a,
                 c,
                 color=i_hat_color,
-                label=f"î ({a:.1f}, {c:.1f})",
+                label=f"î ({a_lbl:.1f}, {c_lbl:.1f})",
                 width=4.0,
                 palette=palette,
             )
@@ -350,7 +372,7 @@ class NumberPlane:
                 b,
                 d,
                 color=j_hat_color,
-                label=f"ĵ ({b:.1f}, {d:.1f})",
+                label=f"ĵ ({b_lbl:.1f}, {d_lbl:.1f})",
                 width=4.0,
                 palette=palette,
             )

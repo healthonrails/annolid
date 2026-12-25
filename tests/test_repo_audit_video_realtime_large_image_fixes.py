@@ -427,13 +427,16 @@ def test_explainer_latex_parser_delimiters_braces_dimen_arrows_and_lru(
     assert r"\mathrm{set\ \{a,\ b\}\ with\ {nested}}" in norm_text
 
     # E. Bounded LRU _LATEX_CACHE
+    from annolid.services import explainer_latex as elatex
+
     assert isinstance(board._LATEX_CACHE, OrderedDict)
+    assert board._LATEX_CACHE is elatex._LATEX_CACHE
     saved_cache = OrderedDict(board._LATEX_CACHE)
     board._LATEX_CACHE.clear()
     try:
-        monkeypatch.setattr(board, "_LATEX_CACHE_MAX_SIZE", 3)
+        monkeypatch.setattr(elatex, "_LATEX_CACHE_MAX_SIZE", 3)
         monkeypatch.setattr(
-            board,
+            elatex,
             "_render_latex_with_axis",
             lambda tex, **_kw: (f"img:{tex}", 10.0),
         )

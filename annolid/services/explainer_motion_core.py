@@ -420,6 +420,18 @@ class DerivationStep:
 
 
 @dataclass(frozen=True)
+class NotationItem:
+    """Single mathematical symbol or notation entry for a LaTeX symbol glossary."""
+
+    symbol_tex: str
+    name: str
+    meaning: str
+    color: str = "#58C4DD"
+    domain: str = ""
+    example: str = ""
+
+
+@dataclass(frozen=True)
 class HistoryMilestone:
     """Single historical milestone on a 3Blue1Brown/Andrew Ng origin timeline."""
 
@@ -735,6 +747,32 @@ def draw_text_box(
     p.restore()
 
 
+def _safe_uppercase_badge(text: str) -> str:
+    """Uppercase ASCII letters while preserving Greek symbols and inline ``$...$`` math."""
+    raw = str(text or "")
+    out: list[str] = []
+    in_math = False
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch == "\\" and i + 1 < n and raw[i + 1] == "$":
+            out.append(raw[i : i + 2])
+            i += 2
+            continue
+        if ch == "$":
+            in_math = not in_math
+            out.append(ch)
+            i += 1
+            continue
+        if not in_math and "a" <= ch <= "z":
+            out.append(ch.upper())
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def draw_callout_banner(
     p: Any,
     rect: Any,
@@ -792,7 +830,7 @@ def draw_callout_banner(
             p,
             inner_x,
             cur_y + 16.0,
-            badge.upper(),
+            _safe_uppercase_badge(badge),
             bg=acc,
             bg_alpha=0.22,
             border=acc,
@@ -801,6 +839,7 @@ def draw_callout_banner(
             pad_x=14.0,
             pad_y=5.0,
             align_left=True,
+            max_width=inner_w,
             palette=pal,
         )
         if headline:
@@ -811,7 +850,7 @@ def draw_callout_banner(
             h_font = make_font(pal.font_ui, 19, bold=True)
             h_need = QtGui.QFontMetricsF(h_font).horizontalAdvance(headline) + 12.0
             avail_beside = float(r.right()) - float(pill_rect.right()) - 32.0
-            if avail_beside >= h_need:
+            if avail_beside >= h_need and "$" not in headline:
                 draw_text_box(
                     p,
                     QtCore.QRectF(
@@ -826,6 +865,7 @@ def draw_callout_banner(
                     color=pal.text,
                     valign="center",
                     wrap=False,
+                    parse_math=parse_math,
                     palette=pal,
                 )
                 cur_y = pill_rect.bottom() + 10.0
@@ -833,29 +873,31 @@ def draw_callout_banner(
                 cur_y = pill_rect.bottom() + 8.0
                 draw_text_box(
                     p,
-                    QtCore.QRectF(inner_x, cur_y, inner_w, 30.0),
+                    QtCore.QRectF(inner_x, cur_y, inner_w, 34.0),
                     headline,
                     size=19,
                     bold=True,
                     color=pal.text,
                     valign="center",
                     wrap=False,
+                    parse_math=parse_math,
                     palette=pal,
                 )
-                cur_y += 34.0
+                cur_y += 38.0
         else:
             cur_y = pill_rect.bottom() + 10.0
     elif headline:
         draw_text_box(
             p,
-            QtCore.QRectF(inner_x, cur_y, inner_w, 30.0),
+            QtCore.QRectF(inner_x, cur_y, inner_w, 34.0),
             headline,
             size=20,
             bold=True,
             color=acc,
+            parse_math=parse_math,
             palette=pal,
         )
-        cur_y += 34.0
+        cur_y += 38.0
 
     draw_text_box(
         p,
@@ -1264,7 +1306,7 @@ def draw_equation_anatomy(
     inactive_alpha: float = 0.28,
     show_all_braces: bool = False,
     callout_rect: Any = None,
-    parse_math: bool = False,
+    parse_math: bool = True,
     palette: Any = None,
 ) -> dict[str, Any]:
     """Break a hard equation into individually color-coded, spotlighted components.
@@ -1531,9 +1573,11 @@ def draw_equation_derivation(
                 progress=u if is_current else 1.0,
             )
             if step.reason:
+                reason_x = x0 + w * 0.5 + 24.0
+                reason_max_w = max(120.0, (x0 + w) - reason_x - 14.0)
                 draw_pill(
                     p,
-                    x0 + w * 0.5 + 24.0,
+                    reason_x,
                     (arrow_y0 + arrow_y1) * 0.5,
                     step.reason,
                     bg=step.accent,
@@ -1544,6 +1588,7 @@ def draw_equation_derivation(
                     pad_x=14.0,
                     pad_y=4.0,
                     align_left=True,
+                    max_width=reason_max_w,
                     palette=pal,
                 )
 
@@ -1607,12 +1652,401 @@ def draw_equation_derivation(
                 bold=True,
                 color=step.accent if is_current else pal.subtext,
                 align="center",
+                parse_math=True,
                 palette=pal,
             )
         p.restore()
         cur_y += slot_h + gap
 
     return out_rects
+
+
+def draw_notation_legend(
+    p: Any,
+    rect: Any,
+    items: Sequence[NotationItem],
+    *,
+    title: str = "NOTATION & SYMBOL GUIDE",
+    active_idx: int | None = None,
+    progress: float = 1.0,
+    columns: int | None = None,
+    accent: str | None = None,
+    palette: Any = None,
+) -> list[Any]:
+    """Render a clean, color-coded LaTeX symbol & notation glossary inside ``rect``.
+
+    Every symbol is rendered in publication-grade STIX LaTeX inside a glowing well
+    alongside its plain-English name, optional domain/units pill, and intuition
+    (with inline ``$...$`` math support). Automatically chooses a calm 1-row strip,
+    1-column list, or 2-column grid to prevent visual crowding.
+    """
+    from qtpy import QtCore
+
+    from annolid.services.explainer_video_board import draw_card, draw_latex, draw_pill
+
+    if not items:
+        return []
+    pal = _resolve_palette(palette)
+    acc = accent or pal.cyan
+    u = smooth(progress)
+    if u <= 0.01:
+        return []
+
+    n = len(items)
+    rx = float(rect.left())
+    ry = float(rect.top())
+    rw = float(rect.width())
+    rh = float(rect.height())
+    compact_strip = rh < 168.0 and n <= 4
+
+    p.save()
+    p.setOpacity(p.opacity() * u)
+    draw_card(
+        p,
+        rect,
+        fill=pal.panel,
+        fill_alpha=0.92,
+        border=acc,
+        border_alpha=0.72,
+        border_w=1.8,
+        radius=18.0,
+        palette=pal,
+    )
+
+    body_top = ry + 14.0
+    if title and not compact_strip:
+        draw_pill(
+            p,
+            rx + 22.0,
+            ry + 28.0,
+            _safe_uppercase_badge(title),
+            bg=acc,
+            bg_alpha=0.20,
+            border=acc,
+            fg=acc,
+            font_size=13,
+            pad_x=14.0,
+            pad_y=4.0,
+            align_left=True,
+            max_width=rw - 44.0,
+            palette=pal,
+        )
+        body_top = ry + 56.0
+    elif title and compact_strip:
+        draw_pill(
+            p,
+            rx + 18.0,
+            ry + 22.0,
+            _safe_uppercase_badge(title),
+            bg=acc,
+            bg_alpha=0.18,
+            border=acc,
+            fg=acc,
+            font_size=11,
+            pad_x=10.0,
+            pad_y=2.5,
+            align_left=True,
+            max_width=rw - 36.0,
+            palette=pal,
+        )
+        body_top = ry + 42.0
+
+    if columns is not None and int(columns) >= 1:
+        cols = min(n, int(columns))
+    elif compact_strip:
+        cols = n
+    elif rw >= 940.0 and n >= 3:
+        cols = 2
+    else:
+        cols = 1
+
+    rows = int(math.ceil(n / float(cols)))
+    pad_x = 18.0
+    pad_bot = 14.0
+    gap_x = 16.0
+    gap_y = 12.0 if not compact_strip else 8.0
+    avail_w = max(80.0, rw - pad_x * 2.0)
+    avail_h = max(48.0, (ry + rh - pad_bot) - body_top)
+    cell_w = (avail_w - gap_x * max(0, cols - 1)) / float(cols)
+    cell_h = (avail_h - gap_y * max(0, rows - 1)) / float(rows)
+
+    out_rects: list[Any] = []
+    for idx, item in enumerate(items):
+        r_i, c_i = divmod(idx, cols)
+        cx0 = rx + pad_x + c_i * (cell_w + gap_x)
+        cy0 = body_top + r_i * (cell_h + gap_y)
+        cr = QtCore.QRectF(cx0, cy0, cell_w, cell_h)
+        out_rects.append(cr)
+
+        item_u = lagged_progress(u, idx, n, lag_ratio=0.14)
+        if active_idx is None:
+            is_cur = False
+            card_alpha = item_u
+        elif idx == active_idx:
+            is_cur = True
+            card_alpha = item_u
+        elif idx < active_idx:
+            is_cur = False
+            card_alpha = 0.78 * item_u
+        else:
+            is_cur = False
+            card_alpha = 0.42 * item_u
+
+        if card_alpha <= 0.01:
+            continue
+
+        col = item.color or acc
+        p.save()
+        p.setOpacity(p.opacity() * _clamp01(card_alpha))
+        draw_card(
+            p,
+            cr,
+            fill=pal.bg_top if not is_cur else pal.panel_alt,
+            fill_alpha=0.95,
+            border=col if is_cur else pal.border,
+            border_alpha=0.95 if is_cur else 0.72,
+            border_w=2.2 if is_cur else 1.4,
+            radius=13.0,
+            glow=col if is_cur else None,
+            palette=pal,
+        )
+
+        # Left glowing STIX LaTeX symbol box
+        sym_w = min(max(76.0, cell_w * 0.22), 148.0 if not compact_strip else 86.0)
+        sym_rect = QtCore.QRectF(
+            cr.left() + 10.0,
+            cr.top() + 8.0,
+            sym_w,
+            max(28.0, cr.height() - 16.0),
+        )
+        draw_card(
+            p,
+            sym_rect,
+            fill=pal.panel,
+            fill_alpha=0.96,
+            border=col,
+            border_alpha=0.85,
+            border_w=1.6,
+            radius=10.0,
+            palette=pal,
+        )
+        draw_latex(
+            p,
+            sym_rect.center().x(),
+            sym_rect.center().y(),
+            item.symbol_tex,
+            font_size=26 if not compact_strip else 20,
+            color=col,
+            max_width=sym_rect.width() - 14.0,
+            max_height=sym_rect.height() - 12.0,
+        )
+
+        tx = sym_rect.right() + 14.0
+        tw = max(48.0, cr.right() - tx - 14.0)
+        if compact_strip:
+            title_h = min(24.0, cr.height() * 0.42)
+            draw_text_box(
+                p,
+                QtCore.QRectF(tx, cr.top() + 6.0, tw, title_h),
+                item.name,
+                size=14,
+                bold=True,
+                color=col if is_cur else pal.text,
+                valign="center",
+                wrap=False,
+                parse_math=True,
+                palette=pal,
+            )
+            draw_text_box(
+                p,
+                QtCore.QRectF(
+                    tx,
+                    cr.top() + 6.0 + title_h,
+                    tw,
+                    max(20.0, cr.height() - title_h - 12.0),
+                ),
+                item.meaning,
+                size=13,
+                color=pal.subtext,
+                valign="center",
+                parse_math=True,
+                palette=pal,
+            )
+        else:
+            hdr_h = 28.0
+            name_w = tw
+            if item.domain:
+                dom_rect = draw_pill(
+                    p,
+                    cr.right() - 14.0,
+                    cr.top() + 24.0,
+                    item.domain,
+                    bg=col,
+                    bg_alpha=0.18,
+                    border=col,
+                    fg=col,
+                    font_size=12,
+                    pad_x=10.0,
+                    pad_y=3.0,
+                    align_right=True,
+                    max_width=min(180.0, tw * 0.42),
+                    palette=pal,
+                )
+                name_w = max(60.0, float(dom_rect.left()) - tx - 10.0)
+            draw_text_box(
+                p,
+                QtCore.QRectF(tx, cr.top() + 10.0, name_w, hdr_h),
+                item.name,
+                size=18 if cell_h >= 104.0 else 16,
+                bold=True,
+                color="#FFFFFF" if is_cur else pal.text,
+                valign="center",
+                wrap=False,
+                parse_math=True,
+                palette=pal,
+            )
+            body_text = item.meaning
+            if item.example and cell_h >= 112.0:
+                body_text = f"{body_text}\nExample: {item.example}"
+            draw_text_box(
+                p,
+                QtCore.QRectF(
+                    tx,
+                    cr.top() + 40.0,
+                    tw,
+                    max(24.0, cr.bottom() - (cr.top() + 48.0)),
+                ),
+                body_text,
+                size=16 if cell_h >= 110.0 else 14,
+                color=pal.text if is_cur else pal.subtext,
+                valign="center",
+                parse_math=True,
+                palette=pal,
+            )
+        p.restore()
+
+    p.restore()
+    return out_rects
+
+
+def draw_equation_showcase(
+    p: Any,
+    rect: Any,
+    tex: str,
+    *,
+    badge: str = "CORE EQUATION",
+    subtitle: str = "",
+    notation: Sequence[NotationItem] = (),
+    active_notation_idx: int | None = None,
+    progress: float = 1.0,
+    accent: str | None = None,
+    eq_color: str | None = None,
+    font_size: int = 34,
+    palette: Any = None,
+) -> tuple[Any, list[Any]]:
+    """Render a calm, uncrowded hero LaTeX equation paired with an optional notation glossary."""
+    from qtpy import QtCore
+
+    from annolid.services.explainer_video_board import draw_card, draw_pill
+
+    pal = _resolve_palette(palette)
+    acc = accent or pal.cyan
+    u = smooth(progress)
+    if u <= 0.01:
+        return rect, []
+
+    rx = float(rect.left())
+    ry = float(rect.top())
+    rw = float(rect.width())
+    rh = float(rect.height())
+
+    if notation:
+        eq_h = max(210.0, min(300.0, rh * 0.37))
+        eq_rect = QtCore.QRectF(rx, ry, rw, eq_h)
+        not_rect = QtCore.QRectF(
+            rx, eq_rect.bottom() + 20.0, rw, max(160.0, rh - eq_h - 20.0)
+        )
+    else:
+        eq_rect = rect
+        not_rect = None
+
+    p.save()
+    p.setOpacity(p.opacity() * u)
+    draw_card(
+        p,
+        eq_rect,
+        fill=pal.panel,
+        fill_alpha=0.94,
+        border=acc,
+        border_alpha=0.86,
+        border_w=2.2,
+        radius=20.0,
+        glow=acc,
+        palette=pal,
+    )
+    if badge:
+        draw_pill(
+            p,
+            eq_rect.left() + 24.0,
+            eq_rect.top() + 30.0,
+            _safe_uppercase_badge(badge),
+            bg=acc,
+            bg_alpha=0.22,
+            border=acc,
+            fg=acc,
+            font_size=14,
+            pad_x=14.0,
+            pad_y=5.0,
+            align_left=True,
+            max_width=eq_rect.width() - 48.0,
+            palette=pal,
+        )
+    eq_top = eq_rect.top() + (58.0 if badge else 18.0)
+    eq_bot = eq_rect.bottom() - (48.0 if subtitle else 18.0)
+    eq_cy = (eq_top + eq_bot) * 0.5
+    draw_write_latex(
+        p,
+        eq_rect.center().x(),
+        eq_cy,
+        tex,
+        progress=u,
+        font_size=font_size,
+        color=eq_color or pal.text,
+        max_width=eq_rect.width() - 84.0,
+        max_height=max(54.0, eq_bot - eq_top),
+        spark_color=acc,
+    )
+    if subtitle:
+        draw_text_box(
+            p,
+            QtCore.QRectF(
+                eq_rect.left() + 28.0,
+                eq_rect.bottom() - 44.0,
+                eq_rect.width() - 56.0,
+                34.0,
+            ),
+            subtitle,
+            size=17,
+            color=pal.subtext,
+            align="center",
+            valign="center",
+            parse_math=True,
+            palette=pal,
+        )
+    p.restore()
+
+    not_rects: list[Any] = []
+    if not_rect is not None and notation:
+        not_rects = draw_notation_legend(
+            p,
+            not_rect,
+            notation,
+            active_idx=active_notation_idx,
+            progress=u,
+            accent=acc,
+            palette=pal,
+        )
+    return eq_rect, not_rects
 
 
 def draw_beat_stepper(
@@ -1658,6 +2092,7 @@ __all__ = [
     "DerivationStep",
     "EquationTerm",
     "HistoryMilestone",
+    "NotationItem",
     "RATE_FUNCTIONS",
     "RateFn",
     "ValueKeyframe",
@@ -1671,7 +2106,9 @@ __all__ = [
     "draw_curly_brace",
     "draw_equation_anatomy",
     "draw_equation_derivation",
+    "draw_equation_showcase",
     "draw_focus_dimmer",
+    "draw_notation_legend",
     "draw_surrounding_rect",
     "draw_text_box",
     "draw_write_latex",

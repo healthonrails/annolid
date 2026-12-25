@@ -15,6 +15,7 @@ from annolid.domain.explainer_video import (
     SUPPORTED_EXPLAINER_PALETTES,
     TEMPLATE_DESCRIPTIONS,
     build_explainer_preset,
+    collect_explainer_latex_expressions,
     generate_explainer_script,
     list_explainer_presets,
     load_explainer_storyboard,
@@ -113,15 +114,29 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     spec_path = Path(args.spec).expanduser().resolve()
     spec = load_explainer_storyboard(spec_path)
     audit = validate_explainer_storyboard(spec)
+    latex_issues: list[dict[str, str]] = []
+    if bool(getattr(args, "check_latex", False)):
+        from annolid.services.explainer_latex import check_latex_expression
+
+        for loc, tex in collect_explainer_latex_expressions(spec):
+            chk = check_latex_expression(tex)
+            if not chk["ok"]:
+                latex_issues.append(
+                    {"location": loc, "tex": tex, "error": str(chk["error"])}
+                )
+    all_ok = audit.ok and not latex_issues
     payload = {
         "spec_path": str(spec_path),
         "title": spec.title,
         **audit.to_dict(),
+        "ok": all_ok,
     }
+    if bool(getattr(args, "check_latex", False)):
+        payload["latex_issues"] = latex_issues
     if args.json:
         print(json.dumps(payload, indent=2, ensure_ascii=False))
     else:
-        status = "OK" if audit.ok else "FAILED"
+        status = "OK" if all_ok else "FAILED"
         print(
             f"Explainer Storyboard {status}: {spec.title} "
             f"({audit.stats['scenes']} scenes, {audit.stats['beats']} beats, "
@@ -129,9 +144,11 @@ def _cmd_validate(args: argparse.Namespace) -> int:
         )
         for err in audit.errors:
             print(f"  [ERROR] {err}")
+        for issue in latex_issues:
+            print(f"  [LATEX ERROR] {issue['location']}: {issue['error']}")
         for warn in audit.warnings:
             print(f"  [PEDAGOGY TIP] {warn}")
-    return 0 if audit.ok else 1
+    return 0 if all_ok else 1
 
 
 def _cmd_preview(args: argparse.Namespace) -> int:
@@ -300,6 +317,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_val.add_argument(
         "--spec", required=True, help="Path to explainer storyboard JSON/YAML."
+    )
+    p_val.add_argument(
+        "--check-latex",
+        action="store_true",
+        help="Verify every LaTeX expression parses cleanly in STIX mathtext without fallback.",
     )
     p_val.add_argument("--json", action="store_true", help="Output JSON.")
     p_val.set_defaults(_fn=_cmd_validate)

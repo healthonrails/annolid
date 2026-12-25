@@ -28,9 +28,10 @@ Use `annolid_tutorial_video` (or `annolid-run tutorial-video`) to turn Annolid w
 2. **Scaffold a storyboard** inside the workspace (e.g., `output/videos/<slug>/storyboard.json`):
    - From an existing written guide: `annolid_tutorial_video(action="scaffold", from_doc="docs/tutorials/<guide>.md", out_path="output/videos/<slug>/storyboard.json")`.
    - From scratch: `annolid_tutorial_video(action="scaffold", title="...", out_path="output/videos/<slug>/storyboard.json")`.
-3. **Curate real visuals & narration**:
+3. **Curate real visuals, calm frame density & crisp narration**:
    - Attach real GUI screenshots (PNG/JPG), animated frame folders (`.jpg`/`.png` sequences), or MP4 clips in each scene's `media[]` array.
    - Add timed `spotlights[]` (`nx, ny, nw, nh`, `start_frac..end_frac`, `tag_pos`) to draw viewer attention to specific buttons, tabs, or inputs.
+   - **Never overcrowd a single slide**: limit each slide to 1 focused workflow action (at most 2–3 spotlight boxes or 3–4 short bullets). Split multi-step dialogs or dense parameter panels across consecutive slides so every UI label stays large and uncluttered.
    - Keep each scene's spoken `narration` concise (25–55 words; ~12–28s per scene) and factual.
 4. **Validate before rendering**:
    - Call `annolid_tutorial_video(action="validate", spec_path=...)` to verify zero schema or missing-asset errors.

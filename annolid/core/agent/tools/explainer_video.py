@@ -16,6 +16,7 @@ from annolid.domain.explainer_video import (
     SUPPORTED_EXPLAINER_PALETTES,
     TEMPLATE_DESCRIPTIONS,
     build_explainer_preset,
+    collect_explainer_latex_expressions,
     collect_explainer_referenced_paths,
     generate_explainer_script,
     list_explainer_presets,
@@ -155,6 +156,10 @@ class AnnolidExplainerVideoTool(FunctionTool):
                     "type": "boolean",
                     "description": "Run deep FFmpeg quality gates (EBU R128, black/freeze/silence, A/V drift).",
                 },
+                "check_latex": {
+                    "type": "boolean",
+                    "description": "Verify every LaTeX expression parses cleanly in STIX mathtext (for validate).",
+                },
                 "overwrite": {
                     "type": "boolean",
                     "description": "Allow replacing an existing output MP4 (default: true for render).",
@@ -250,15 +255,30 @@ class AnnolidExplainerVideoTool(FunctionTool):
                 spec = load_explainer_storyboard(spec_path)
                 self._validate_spec_read_boundaries(spec, base_dir=spec_path.parent)
                 audit = validate_explainer_storyboard(spec)
-                return json.dumps(
-                    {
-                        "spec_path": str(spec_path),
-                        "title": spec.title,
-                        **audit.to_dict(),
-                    },
-                    indent=2,
-                    ensure_ascii=False,
-                )
+                payload = {
+                    "spec_path": str(spec_path),
+                    "title": spec.title,
+                    **audit.to_dict(),
+                }
+                if bool(kwargs.get("check_latex", False)):
+                    from annolid.services.explainer_latex import (
+                        check_latex_expression,
+                    )
+
+                    latex_issues: list[dict[str, str]] = []
+                    for loc, tex in collect_explainer_latex_expressions(spec):
+                        chk = check_latex_expression(tex)
+                        if not chk["ok"]:
+                            latex_issues.append(
+                                {
+                                    "location": loc,
+                                    "tex": tex,
+                                    "error": str(chk["error"]),
+                                }
+                            )
+                    payload["latex_issues"] = latex_issues
+                    payload["ok"] = bool(audit.ok) and not latex_issues
+                return json.dumps(payload, indent=2, ensure_ascii=False)
 
             if action in ("preview", "render"):
                 raw_spec = str(kwargs.get("spec_path") or "").strip()

@@ -4,10 +4,10 @@ Annolid includes an end-to-end **Explainer Video Studio** (Desktop GUI, Headless
 
 Instead of cramming walls of static bullet cards onto one slide, the studio centers around four pedagogical principles:
 
-1. **One Concept Per Step**: Every scene states a single `concept_goal` and reveals ideas progressively with generous dark blackboard whitespace (`3b1b_classic`, `dark_lecture`, `annolid_teal_board`, or `chalkboard_warm`).
-2. **Woven Human Discovery Storytelling Across Every Chapter**: Instead of siloing history into one disconnected slide, weave authentic scientist biographies, struggles, archival portraits/illustrations (`discovery_story`, `draw_archival_plate` with Ken Burns pan/zoom, `draw_portrait_medallion`), and compact per-scene `story_aside` cameos right alongside the equations and live simulations they unlocked.
-3. **Color-Coded Equation Anatomy & Derivations**: Split intimidating equations into individually colored LaTeX components (`equation_anatomy`), spotlighting **one component per beat** with a glowing Manim-style `SurroundingRectangle`, cubic-Bézier `Brace`, Andrew Ng intuition, and concrete worked numerical check—then walk through algebraic transformations one beat at a time (`equation_derivation`).
-4. **Live Continuous Dynamics (`ValueTracker`, `NumberPlane`, `Camera2D`)**: Smoothly sweep parameters across beats while curves, tangent slopes, 2×2 linear transformation grids, probability bars, and architecture signal pulses update continuously at 30 FPS.
+1. **One Concept Per Slide — Add More Slides Instead of Cramming**: Every scene states a single `concept_goal` and reveals ideas progressively with generous dark blackboard whitespace (`3b1b_classic`, `dark_lecture`, `annolid_teal_board`, or `chalkboard_warm`). The top chapter ribbon scales cleanly to 10–16+ slides (compact `i / N` badge + sliding tab window), and storyboard validation flags overcrowded slides.
+2. **Woven Human Discovery Storytelling Across Every Chapter**: Instead of siloing history into one disconnected slide, weave authentic scientist biographies, struggles, archival portraits/illustrations (`discovery_story`, `draw_archival_plate` with continuous Ken Burns pan/zoom, `draw_portrait_medallion`), and compact per-scene `story_aside` cameos right alongside the equations and live simulations they unlocked.
+3. **Publication-Grade LaTeX, Explicit Notation Guides & Color-Coded Derivations**: Explain unfamiliar mathematical symbols up front with a dedicated `equation_notation` slide (`NotationItem` + `draw_notation_legend` / `draw_equation_showcase`) or optional `payload.notation` symbol keys, render all display and inline `$...$` equations via STIX LaTeX (including matrices, block-matrix `\hline` dividers, labeled arrows `\xrightarrow`, `\underbrace`/`\overbrace`, `\overset`/`\underset`, and `\boxed`), then dissect terms (`equation_anatomy`) and animate derivations step by step (`equation_derivation`).
+4. **Live Continuous Dynamics (`ValueTracker`, `NumberPlane`, `Camera2D`)**: Smoothly sweep parameters across beats while curves, tangent slopes, isotropic 2×2 linear transformation grids (`NumberPlane(..., equal_aspect=True)`), probability bars, and architecture signal pulses update continuously at 30 FPS.
 
 ---
 
@@ -34,9 +34,10 @@ annolid-run explainer-video scaffold \
   --write-script \
   --out output/videos/softmax_3b1b/storyboard.json
 
-# 3. Validate schema, safe AST math expressions, and 1-concept-per-step pedagogy
+# 3. Validate schema, safe AST math, frame density, notation coverage, and STIX LaTeX
 annolid-run explainer-video validate \
-  --spec output/videos/softmax_3b1b/storyboard.json
+  --spec output/videos/softmax_3b1b/storyboard.json \
+  --check-latex
 
 # 4. Fast 1-second visual QA stills + per-beat contact sheets
 QT_QPA_PLATFORM=offscreen annolid-run explainer-video preview \
@@ -60,6 +61,7 @@ QT_QPA_PLATFORM=offscreen annolid-run explainer-video render \
 | `title_hook` | Opening curiosity hook | Hero question + progressive `Write`-style LaTeX teaser + historical spark |
 | `history_timeline` | Origin story & context | Glowing timeline rail, era year pills, active pioneer spotlight with portrait & formula |
 | `discovery_story` | Scientist life & picture vignette | Ken Burns archival discovery plate, portrait medallion, human backstory/quote, and formula link |
+| `equation_notation` | Explaining symbols before proofs | Dedicated STIX LaTeX hero equation paired with a beat-spotlighted color-coded notation & domain glossary |
 | `equation_anatomy` | Breaking hard equations apart | Color-coded LaTeX terms, single-term spotlighting, `SurroundingRectangle`, `Brace`, worked check |
 | `equation_derivation` | Algebraic proofs & tricks | Stacked progressive steps with transformation reason pills & dimmed prior context |
 | `intuition_visual` | Live parameter intuition | `ValueTracker` dial sweeping morphing Softmax/bar distributions or 1D `NumberLine` |
@@ -77,8 +79,8 @@ For bespoke animations in Python, import directly from `annolid.services.explain
 
 - **Rate functions**: `smooth`, `smootherstep`, `rush_into`, `rush_from`, `there_and_back`, `overshoot`, `spring`, `wiggle`, `lagged_progress`, `beat_window`, `beat_pulse`.
 - **Continuous state & camera**: `ValueTracker`, `Camera2D`, `CameraState`, `camera_focus_rect`.
-- **Pedagogical & documentary storytelling builders**: `EquationTerm` + `draw_equation_anatomy`, `DerivationStep` + `draw_equation_derivation`, `HistoryMilestone` (`formula_tex`, `key_insight`, `portrait_path`, `years`, `location`, `life_note`, `portrait_focus`) + `draw_history_timeline`, `draw_portrait_medallion`, `draw_archival_plate` (with Ken Burns motion), `draw_story_cameo`, `draw_scene_header_with_cameo`, `draw_quote_ribbon`, `draw_beat_stepper`, `draw_write_latex`, `draw_callout_banner`.
-- **Math, plotting, signal & flow visuals**: `NumberPlane` (`.draw`, `.draw_transformed_grid`), `draw_function_graph`, `draw_scatter_with_fit`, `draw_heatmap_panel`, `draw_1d_signal_card`, `draw_dual_signal_compare_card`, `draw_vector_field_2d`, `draw_number_line`, `draw_vector_2d`, `draw_curly_brace`, `draw_surrounding_rect`, `draw_focus_dimmer`, `draw_parameter_slider`, `draw_morphing_bars`, `draw_flow_node`, `draw_signal_flow`.
+- **Pedagogical, notation & documentary storytelling builders**: `NotationItem` + `draw_notation_legend` + `draw_equation_showcase`, `EquationTerm` + `draw_equation_anatomy`, `DerivationStep` + `draw_equation_derivation`, `HistoryMilestone` (`formula_tex`, `key_insight`, `portrait_path`, `years`, `location`, `life_note`, `portrait_focus`) + `draw_history_timeline`, `draw_portrait_medallion`, `draw_archival_plate` (with continuous Ken Burns motion), `draw_story_cameo`, `draw_scene_header_with_cameo`, `draw_quote_ribbon`, `draw_beat_stepper`, `draw_write_latex`, `draw_callout_banner`, `check_latex_expression`.
+- **Math, plotting, signal & flow visuals**: `NumberPlane` (`.draw`, `.draw_transformed_grid`, `equal_aspect=True`), `draw_function_graph`, `draw_scatter_with_fit`, `draw_heatmap_panel`, `draw_1d_signal_card`, `draw_dual_signal_compare_card`, `draw_vector_field_2d`, `draw_number_line`, `draw_vector_2d`, `draw_curly_brace`, `draw_surrounding_rect`, `draw_focus_dimmer`, `draw_parameter_slider`, `draw_morphing_bars`, `draw_flow_node`, `draw_signal_flow`.
 - **Zero-boilerplate script runner**: `run_explainer_cli_script(...)` + `audit_scene_beats(...)` for custom Python explainer scripts (`--audit-only`, `--check-tts`, `--qa-only`, `--qa-per-beat`, `--synthesize-only`, `--reuse-voiceover`).
 - **Incremental per-beat TTS caching**: `synthesize_beat_narration(..., reuse_existing=True)` hashes each beat's spoken text and active voice settings so editing a single beat only re-synthesizes that beat, normalizing common ML/scientific acronyms and units while accepting per-video overrides via `extra_pronunciations={...}` or `BeatSpec.tts`.
 - **Project hygiene**: Keep all video-specific build scripts, custom topic visualizers/simulations, `extra_pronunciations` maps, storyboards, and assets inside gitignored `output/videos/<slug>/` — never add single-video content into agent skills, docs, or shared `annolid/` modules.

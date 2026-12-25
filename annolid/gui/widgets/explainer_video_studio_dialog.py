@@ -105,6 +105,42 @@ def _default_payload_for_template(template: str) -> dict[str, Any]:
                 },
             ]
         }
+    if template == "equation_notation":
+        return {
+            "equation_name": "CORE EQUATION & NOTATION",
+            "formula_tex": r"p_i = \frac{e^{z_i / T}}{\sum_{j=1}^{K} e^{z_j / T}}",
+            "subtitle": "Every symbol below is explained before we animate the math.",
+            "notation": [
+                {
+                    "symbol_tex": r"p_i",
+                    "name": "Output Probability",
+                    "meaning": r"Normalized chance assigned to class $i$, strictly inside $(0, 1)$.",
+                    "domain": "0 < p < 1",
+                    "color": "#5CD0B3",
+                },
+                {
+                    "symbol_tex": r"z_i",
+                    "name": "Raw Logit Score",
+                    "meaning": "Unbounded pre-activation score produced by the final linear layer.",
+                    "domain": "z ∈ ℝ",
+                    "color": "#83C167",
+                },
+                {
+                    "symbol_tex": r"T",
+                    "name": "Temperature Scale",
+                    "meaning": "Controls confidence sharpness: small $T$ peaks hard, large $T$ flattens.",
+                    "domain": "T > 0",
+                    "color": "#F7D060",
+                },
+                {
+                    "symbol_tex": r"K",
+                    "name": "Number of Classes",
+                    "meaning": "Total competing categories summed in the denominator partition.",
+                    "domain": "K ≥ 2",
+                    "color": "#58C4DD",
+                },
+            ],
+        }
     if template == "equation_anatomy":
         return {
             "equation_name": "EQUATION ANATOMY",

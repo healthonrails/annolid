@@ -30,6 +30,7 @@ SUPPORTED_EXPLAINER_TEMPLATES: tuple[str, ...] = (
     "history_timeline",
     "discovery_story",
     "intuition_visual",
+    "equation_notation",
     "equation_anatomy",
     "equation_derivation",
     "function_dynamics",
@@ -44,6 +45,7 @@ TEMPLATE_DESCRIPTIONS: dict[str, str] = {
     "history_timeline": "Animated historical lineage timeline grounding who invented the concept and what problem drove it.",
     "discovery_story": "Archival discovery vignette pairing a scientist portrait medallion, Ken Burns picture plate, life story/quote, and its mathematical link.",
     "intuition_visual": "Concrete 1-concept intuition visual with live ValueTracker parameter dial, morphing bars, or number line.",
+    "equation_notation": "Dedicated uncrowded equation stage paired with a color-coded LaTeX notation & symbol glossary spotlighted beat by beat.",
     "equation_anatomy": "Dissect one hard equation into color-coded LaTeX components, spotlighting ONE term per beat with brace & example.",
     "equation_derivation": "Step-by-step algebraic derivation with progressive Write reveal and transformation reason pills.",
     "function_dynamics": "3Blue1Brown NumberPlane with live ValueTracker-driven curve, shaded area, Riemann bars, or sliding tangent slope.",
@@ -682,10 +684,73 @@ def _has_unsafe_id_chars(identifier: str) -> bool:
     return "/" in txt or "\\" in txt or ".." in txt
 
 
+_INLINE_MATH_SPAN_RE = re.compile(r"(?<!\\)\${1,2}.*?(?<!\\)\${1,2}")
+_RAW_MATRIX_LITERAL_RE = re.compile(r"\[\s*\[[^\[\]]+,[^\[\]]+\]")
+_RAW_ASCII_POWER_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:[A-Za-z]|lambda|theta|sigma|alpha|beta|gamma|omega)\^(?:\{[^}]+\}|-?[A-Za-z0-9]+)"
+)
+_RAW_MATH_SUB_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:p|z|x|y|w|v|u|A|B|W|X|Y|theta|sigma|mu|lambda|alpha|beta|epsilon)_[ijkmn0-9]\b"
+)
+
+
+def _has_raw_unrendered_math(text: str) -> str | None:
+    """Return a short match if plain prose contains raw matrices/powers/subscripts outside ``$...$``."""
+    stripped = _INLINE_MATH_SPAN_RE.sub(" ", str(text or ""))
+    for pat in (_RAW_MATRIX_LITERAL_RE, _RAW_ASCII_POWER_RE, _RAW_MATH_SUB_RE):
+        m = pat.search(stripped)
+        if m:
+            return m.group(0)
+    return None
+
+
+def collect_explainer_latex_expressions(
+    spec: ExplainerStoryboardSpec,
+) -> list[tuple[str, str]]:
+    """Collect all display LaTeX expressions referenced across a storyboard for STIX auditing."""
+    exprs: list[tuple[str, str]] = []
+    for sc in spec.scenes:
+        pl = sc.payload or {}
+        if not isinstance(pl, Mapping):
+            continue
+        for key in (
+            "hero_tex",
+            "formula_tex",
+            "tex",
+            "master_tex",
+            "left_tex",
+            "right_tex",
+            "matrix_label",
+        ):
+            val = str(pl.get(key) or "").strip()
+            if val:
+                exprs.append((f"{sc.id}.{key}", val))
+        for idx, tm in enumerate(pl.get("terms") or ()):
+            if isinstance(tm, Mapping) and str(tm.get("tex") or "").strip():
+                exprs.append((f"{sc.id}.terms[{idx}].tex", str(tm["tex"]).strip()))
+        for idx, st in enumerate(pl.get("steps") or ()):
+            if isinstance(st, Mapping) and str(st.get("tex") or "").strip():
+                exprs.append((f"{sc.id}.steps[{idx}].tex", str(st["tex"]).strip()))
+        for idx, nt in enumerate(pl.get("notation") or ()):
+            if isinstance(nt, Mapping):
+                sym = str(nt.get("symbol_tex") or nt.get("symbol") or "").strip()
+                if sym:
+                    exprs.append((f"{sc.id}.notation[{idx}].symbol_tex", sym))
+        for idx, ms in enumerate(pl.get("milestones") or ()):
+            if isinstance(ms, Mapping) and str(ms.get("formula_tex") or "").strip():
+                exprs.append(
+                    (
+                        f"{sc.id}.milestones[{idx}].formula_tex",
+                        str(ms["formula_tex"]).strip(),
+                    )
+                )
+    return exprs
+
+
 def validate_explainer_storyboard(
     spec: ExplainerStoryboardSpec,
 ) -> ExplainerAuditReport:
-    """Validate storyboard structure, safe math syntax, and 1-concept-per-step pedagogy."""
+    """Validate storyboard structure, safe math syntax, frame density, and notation clarity."""
     errors: list[str] = []
     warnings: list[str] = []
 
@@ -706,7 +771,11 @@ def validate_explainer_storyboard(
     total_words = 0
     has_history = False
     has_equation_breakdown = False
+    has_notation_guide = False
+    has_display_equations = False
     has_dynamics = False
+    crowded_scenes_count = 0
+    raw_math_hits = 0
     story_scenes_count = 0
 
     dry_opener_re = re.compile(
@@ -753,8 +822,14 @@ def validate_explainer_storyboard(
                 warnings.append(
                     f"Scene '{sc.id}' story_aside references unknown character figure_id {sc.story_aside.figure_id!r}."
                 )
-        if sc.template in ("equation_anatomy", "equation_derivation"):
+        if sc.template in (
+            "equation_anatomy",
+            "equation_derivation",
+            "equation_notation",
+        ):
             has_equation_breakdown = True
+        if sc.template in ("equation_anatomy", "equation_notation"):
+            has_notation_guide = True
         if sc.template in (
             "function_dynamics",
             "linear_transform",
@@ -765,6 +840,7 @@ def validate_explainer_storyboard(
 
         seen_beats: set[str] = set()
         focused_ids: set[str] = set()
+        scene_words = 0
         for b_idx, b in enumerate(sc.beats):
             total_beats += 1
             if not b.id or b.id in seen_beats:
@@ -779,6 +855,7 @@ def validate_explainer_storyboard(
             cap = str(b.caption or "").strip()
             words = len(cap.split())
             total_words += words
+            scene_words += words
             if words == 0:
                 errors.append(f"Scene '{sc.id}' beat '{b.id}' has an empty caption.")
             elif words > 55:
@@ -792,13 +869,68 @@ def validate_explainer_storyboard(
             if b.focus:
                 focused_ids.add(b.focus)
 
-        # Template-specific payload validation
+        if scene_words > 175:
+            crowded_scenes_count += 1
+            warnings.append(
+                f"Scene '{sc.id}' has {scene_words} spoken words (>175) — split into two spacious slides instead of cramming too much onto one frame."
+            )
+
+        # Template-specific payload validation & anti-clutter frame density audit
         pl = sc.payload or {}
-        if sc.template == "equation_anatomy":
+        if any(
+            str(pl.get(k) or "").strip()
+            for k in (
+                "hero_tex",
+                "formula_tex",
+                "tex",
+                "master_tex",
+                "left_tex",
+                "right_tex",
+            )
+        ) or bool(pl.get("steps") or pl.get("terms")):
+            has_display_equations = True
+        raw_notation = list(pl.get("notation") or ())
+        if raw_notation:
+            has_notation_guide = True
+            if len(raw_notation) > 6:
+                crowded_scenes_count += 1
+                warnings.append(
+                    f"Scene '{sc.id}' lists {len(raw_notation)} notation symbols (>6) — split into two calm slides so every symbol stays large and readable."
+                )
+
+        if sc.template == "equation_notation":
+            eq_tex = str(pl.get("formula_tex") or pl.get("tex") or "").strip()
+            if not eq_tex:
+                errors.append(
+                    f"Scene '{sc.id}' (equation_notation) requires payload.formula_tex."
+                )
+            if not raw_notation:
+                errors.append(
+                    f"Scene '{sc.id}' (equation_notation) requires non-empty payload.notation."
+                )
+            for n_idx, item in enumerate(raw_notation):
+                if not isinstance(item, Mapping):
+                    errors.append(
+                        f"Scene '{sc.id}' notation[{n_idx}] must be an object."
+                    )
+                    continue
+                sym = str(item.get("symbol_tex") or item.get("symbol") or "").strip()
+                nm = str(item.get("name") or "").strip()
+                meaning = str(item.get("meaning") or "").strip()
+                if not sym or not (nm or meaning):
+                    errors.append(
+                        f"Scene '{sc.id}' notation[{n_idx}] must define 'symbol_tex' and 'name'/'meaning'."
+                    )
+        elif sc.template == "equation_anatomy":
             terms = list(pl.get("terms") or ())
             if not terms:
                 errors.append(
                     f"Scene '{sc.id}' (equation_anatomy) requires non-empty payload.terms."
+                )
+            elif len(terms) > 5:
+                crowded_scenes_count += 1
+                warnings.append(
+                    f"Scene '{sc.id}' (equation_anatomy) packs {len(terms)} terms (>5) onto one frame — split into a notation slide plus focused anatomy slide."
                 )
             for term in terms:
                 tid = str(term.get("id") or "")
@@ -811,14 +943,26 @@ def validate_explainer_storyboard(
                         f"Scene '{sc.id}' equation term '{tid}' is never spotlighted by any beat focus."
                     )
         elif sc.template == "equation_derivation":
-            if not list(pl.get("steps") or ()):
+            steps = list(pl.get("steps") or ())
+            if not steps:
                 errors.append(
                     f"Scene '{sc.id}' (equation_derivation) requires non-empty payload.steps."
                 )
+            elif len(steps) > 4:
+                crowded_scenes_count += 1
+                warnings.append(
+                    f"Scene '{sc.id}' (equation_derivation) has {len(steps)} steps (>4) — split long derivations across two slides for generous breathing room."
+                )
         elif sc.template == "history_timeline":
-            if not list(pl.get("milestones") or ()):
+            ms = list(pl.get("milestones") or ())
+            if not ms:
                 errors.append(
                     f"Scene '{sc.id}' (history_timeline) requires non-empty payload.milestones."
+                )
+            elif len(ms) > 5:
+                crowded_scenes_count += 1
+                warnings.append(
+                    f"Scene '{sc.id}' (history_timeline) packs {len(ms)} milestones (>5) on one rail — split across two chapters."
                 )
         elif sc.template == "discovery_story":
             has_story_body = bool(
@@ -860,11 +1004,70 @@ def validate_explainer_storyboard(
                     f"Scene '{sc.id}' (linear_transform) requires a 2x2 payload.matrix."
                 )
         elif sc.template == "pipeline_flow":
-            if not list(pl.get("nodes") or ()):
+            nodes = list(pl.get("nodes") or ())
+            if not nodes:
                 errors.append(
                     f"Scene '{sc.id}' (pipeline_flow) requires non-empty payload.nodes."
                 )
+            elif len(nodes) > 5:
+                crowded_scenes_count += 1
+                warnings.append(
+                    f"Scene '{sc.id}' (pipeline_flow) has {len(nodes)} nodes (>5) — split into two slides so labels never crowd."
+                )
+        elif sc.template == "comparison_split":
+            lpts = list(pl.get("left_points") or ())
+            rpts = list(pl.get("right_points") or ())
+            if len(lpts) > 4 or len(rpts) > 4:
+                crowded_scenes_count += 1
+                warnings.append(
+                    f"Scene '{sc.id}' (comparison_split) has >4 bullets in a column — keep <=3–4 concise points per side or add a follow-up slide."
+                )
+        elif sc.template == "summary_takeaways":
+            rules = list(pl.get("golden_rules") or ())
+            if len(rules) > 4:
+                crowded_scenes_count += 1
+                warnings.append(
+                    f"Scene '{sc.id}' (summary_takeaways) has {len(rules)} rules (>4) — keep 3–4 crisp rules per slide."
+                )
 
+        # Detect raw non-LaTeX matrices, subscripts, or powers in viewer-facing card copy
+        copy_fields: list[tuple[str, str]] = []
+        for k in (
+            "question",
+            "subtitle",
+            "insight_note",
+            "takeaway",
+            "math_note",
+            "synthesis_note",
+        ):
+            if str(pl.get(k) or "").strip():
+                copy_fields.append((k, str(pl[k])))
+        for idx, tm in enumerate(pl.get("terms") or ()):
+            if isinstance(tm, Mapping):
+                for tk in ("intuition", "example"):
+                    if str(tm.get(tk) or "").strip():
+                        copy_fields.append((f"terms[{idx}].{tk}", str(tm[tk])))
+        for idx, st in enumerate(pl.get("steps") or ()):
+            if isinstance(st, Mapping) and str(st.get("highlight_note") or "").strip():
+                copy_fields.append(
+                    (f"steps[{idx}].highlight_note", str(st["highlight_note"]))
+                )
+        for idx, rl in enumerate(pl.get("golden_rules") or ()):
+            if isinstance(rl, Mapping) and str(rl.get("detail") or "").strip():
+                copy_fields.append((f"golden_rules[{idx}].detail", str(rl["detail"])))
+        for fname, fval in copy_fields:
+            raw_hit = _has_raw_unrendered_math(fval)
+            if raw_hit:
+                raw_math_hits += 1
+                warnings.append(
+                    f"Scene '{sc.id}' field '{fname}' contains unrendered math {raw_hit!r} — wrap equations, matrices, and symbols in $...$ LaTeX."
+                )
+                break
+
+    if has_display_equations and not has_notation_guide:
+        warnings.append(
+            "Storyboard shows display math equations without explaining their notations — add an 'equation_notation' slide, 'equation_anatomy' breakdown, or 'payload.notation' symbol glossary."
+        )
     if len(spec.scenes) >= 3 and not has_history:
         warnings.append(
             "Consider adding a 'history_timeline' or 'discovery_story' step to ground who invented this idea and why."
@@ -886,7 +1089,10 @@ def validate_explainer_storyboard(
         "estimated_duration_s": est_duration_s,
         "has_history": has_history,
         "has_equation_breakdown": has_equation_breakdown,
+        "has_notation_guide": has_notation_guide,
         "has_dynamics": has_dynamics,
+        "crowded_scenes_count": crowded_scenes_count,
+        "raw_math_warnings": raw_math_hits,
         "story_scenes_count": story_scenes_count,
         "has_woven_story": story_scenes_count >= 2,
     }
@@ -1110,7 +1316,7 @@ def _build_linear_transform_preset(
                             "label": "Linear Warp",
                             "intuition": "The transformation matrix moving every point in space simultaneously.",
                             "color": "#58C4DD",
-                            "example": "Our 2x2 shear-stretch matrix [[2, 1], [0, 1.5]].",
+                            "example": r"Our $2\times 2$ shear-stretch matrix $\mathbf{A} = \begin{bmatrix} 2 & 1 \\ 0 & 1.5 \end{bmatrix}$.",
                         },
                         {
                             "id": "vec_v",
@@ -1118,7 +1324,7 @@ def _build_linear_transform_preset(
                             "label": "Invariant Direction",
                             "intuition": "A special axis that never gets knocked off its own span during the warp.",
                             "color": "#83C167",
-                            "example": "v = [1, 0] stays purely horizontal along the x-axis!",
+                            "example": r"$\vec{v} = \begin{bmatrix} 1 \\ 0 \end{bmatrix}$ stays purely horizontal along the $x$-axis!",
                         },
                         {
                             "id": "lam",
@@ -1126,16 +1332,16 @@ def _build_linear_transform_preset(
                             "label": "Stretch Factor",
                             "intuition": "A plain scalar number — replacing a full matrix multiply with simple scaling.",
                             "color": "#F7D060",
-                            "example": "lambda = 2.0 doubles the length of [1, 0] cleanly.",
+                            "example": r"$\lambda = 2.0$ doubles the length of $\begin{bmatrix} 1 \\ 0 \end{bmatrix}$ cleanly.",
                             "operator_before": "=",
                         },
                         {
                             "id": "vec_v_rhs",
                             "tex": r"\vec{v}",
                             "label": "Same Direction",
-                            "intuition": "The output lands right back on the exact line spanned by v.",
+                            "intuition": r"The output lands right back on the exact line spanned by $\vec{v}$.",
                             "color": "#9A72AC",
-                            "example": "A[1, 0] = [2, 0] = 2 * [1, 0].",
+                            "example": r"$A\begin{bmatrix} 1 \\ 0 \end{bmatrix} = \begin{bmatrix} 2 \\ 0 \end{bmatrix} = 2\begin{bmatrix} 1 \\ 0 \end{bmatrix}$.",
                         },
                     ],
                 },
@@ -1169,7 +1375,7 @@ def _build_linear_transform_preset(
                         },
                         {
                             "title": "Eigenvectors Simplify Dynamics",
-                            "detail": "Along an eigenvector, applying A^n reduces to simple scalar multiplication lambda^n.",
+                            "detail": r"Along an eigenvector, applying $A^n$ reduces to simple scalar multiplication $\lambda^n$.",
                             "color": "#58C4DD",
                         },
                     ],
@@ -1826,18 +2032,18 @@ def _build_softmax_3b1b_preset(
                             "id": "exp_num",
                             "tex": r"e^{z_i}",
                             "label": "Positive Amplifier",
-                            "intuition": "Maps any real logit (−∞, +∞) into strictly positive territory (> 0) and boosts larger scores faster.",
+                            "intuition": r"Maps any real logit $(-\infty, +\infty)$ into strictly positive territory ($> 0$) and boosts larger scores faster.",
                             "color": "#83C167",
-                            "example": "e^2 = 7.39, e^1 = 2.72, e^0 = 1.00 — zero negatives!",
+                            "example": r"$e^2 = 7.39$, $e^1 = 2.72$, $e^0 = 1.00$ — zero negatives!",
                             "operator_before": "=",
                         },
                         {
                             "id": "denom",
                             "tex": r"/\;\sum_{j=1}^{K} e^{z_j}",
                             "label": "Partition Sum",
-                            "intuition": "Total weight budget across all K competing classes — dividing enforces ∑ p_i = 1.",
+                            "intuition": r"Total weight budget across all $K$ competing classes — dividing enforces $\sum_i p_i = 1$.",
                             "color": "#58C4DD",
-                            "example": "7.39 + 2.72 + 1.00 = 11.11 -> 7.39 / 11.11 = 66.5%!",
+                            "example": r"$7.39 + 2.72 + 1.00 = 11.11 \Rightarrow 7.39 / 11.11 = 66.5\%$!",
                         },
                         {
                             "id": "temp_t",
@@ -1979,7 +2185,7 @@ def _build_softmax_3b1b_preset(
                         },
                         {
                             "title": "Mask Invalid Tokens With -inf",
-                            "detail": "e^{-inf} = 0.0 drops padded positions cleanly; masking with 0 leaves e^0 = 1.0!",
+                            "detail": r"$e^{-\infty} = 0.0$ drops padded positions cleanly; masking with $0$ leaves $e^0 = 1.0$!",
                             "color": "#F7D060",
                         },
                     ],
@@ -2113,6 +2319,7 @@ __all__ = [
     "StoryboardSceneSpec",
     "TEMPLATE_DESCRIPTIONS",
     "build_explainer_preset",
+    "collect_explainer_latex_expressions",
     "collect_explainer_referenced_paths",
     "compile_safe_math_expr",
     "generate_explainer_script",

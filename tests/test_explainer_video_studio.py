@@ -149,6 +149,20 @@ def test_motion_qpainter_primitives_render_headless() -> None:
             rx, ry = plane.p2c(px, py)
             assert rx == pytest.approx(1.5, abs=1e-4)
             assert ry == pytest.approx(-0.5, abs=1e-4)
+
+            iso_plane = motion.NumberPlane(
+                QtCore.QRectF(100, 620, 520, 300),
+                x_range=(-2.0, 2.0, 1.0),
+                y_range=(-2.0, 2.0, 1.0),
+                equal_aspect=True,
+            )
+            ox, oy = iso_plane.c2p(0.0, 0.0)
+            ux, _ = iso_plane.c2p(1.0, 0.0)
+            _, uy = iso_plane.c2p(0.0, 1.0)
+            assert abs(ux - ox) == pytest.approx(abs(oy - uy), abs=1e-4)
+            ix, iy = iso_plane.p2c(*iso_plane.c2p(1.25, -0.75))
+            assert ix == pytest.approx(1.25, abs=1e-4)
+            assert iy == pytest.approx(-0.75, abs=1e-4)
             det = plane.draw_transformed_grid(
                 p, ((2.0, 1.0), (0.0, 1.5)), progress=1.0, palette=pal
             )
@@ -1189,6 +1203,7 @@ def test_explainer_split_modules_sorted_all_loc_and_facade_parity() -> None:
     import importlib
 
     from annolid.services import (
+        explainer_latex,
         explainer_motion_core,
         explainer_motion_physics,
         explainer_motion_story,
@@ -1206,6 +1221,7 @@ def test_explainer_split_modules_sorted_all_loc_and_facade_parity() -> None:
         explainer_motion_tomography,
     )
     kit_submodules = (
+        explainer_latex,
         explainer_video_board,
         explainer_video_narration,
     )
@@ -1251,6 +1267,7 @@ def test_explainer_split_modules_sorted_all_loc_and_facade_parity() -> None:
 
     # Shared mutable caches stay identical across facades and owning submodules.
     assert kit._LATEX_CACHE is explainer_video_board._LATEX_CACHE
+    assert explainer_video_board._LATEX_CACHE is explainer_latex._LATEX_CACHE
     assert kit._BG_CACHE is explainer_video_board._BG_CACHE
     assert motion._STORY_IMAGE_CACHE is explainer_motion_story._STORY_IMAGE_CACHE
     assert (
@@ -1260,6 +1277,7 @@ def test_explainer_split_modules_sorted_all_loc_and_facade_parity() -> None:
 
     # Verify fresh module lookup succeeds for every split submodule by dotted name.
     for name in (
+        "annolid.services.explainer_latex",
         "annolid.services.explainer_video_board",
         "annolid.services.explainer_video_narration",
         "annolid.services.explainer_motion_core",
@@ -1275,6 +1293,7 @@ def test_explainer_modules_import_lean() -> None:
     code = (
         "import sys; "
         "import annolid.domain.explainer_video; "
+        "import annolid.services.explainer_latex; "
         "import annolid.services.explainer_video_board; "
         "import annolid.services.explainer_video_narration; "
         "import annolid.services.explainer_motion_core; "
@@ -1441,3 +1460,276 @@ def test_render_latex_matrices_cases_underbrace_and_inline_math() -> None:
     # Verify non-blank pixels painted across the callout region
     assert canvas.pixelColor(240, 120) != QtGui.QColor("#000000")
     assert canvas.pixelColor(480, 420) != QtGui.QColor("#0A101E")
+
+
+def test_latex_labeled_arrows_overbrace_stacked_boxed_and_stix_checker() -> None:
+    kit.ensure_offscreen_qt_app()
+
+    samples = [
+        r"\frac{\bar{X}_n - \mu}{\sigma/\sqrt{n}} \xrightarrow{d} \mathcal{N}(0, 1)",
+        r"\mathfrak{g} \xrightarrow[\text{log}]{\exp} G \xleftarrow{\text{inv}} H",
+        r"f \xleftrightarrow{\mathcal{F}} \hat{f}",
+        r"\overbrace{a + b}^{\text{signal}} + \underbrace{c + d}_{\text{noise}}",
+        r"\underset{x \in \mathbb{R}}{\operatorname{argmin}} \; \boxed{\|Ax - b\|_2^2}",
+        r"\text{Physics \& AI} \triangleq \overset{d}{\longrightarrow} \mathcal{N}(\mu, \sigma^2)",
+        r"\mathbf{T} = \left[\begin{array}{c|c} \mathbf{R} & \mathbf{t} \\ \hline \mathbf{0}^\top & 1 \end{array}\right]",
+    ]
+    for sample in samples:
+        chk = kit.check_latex_expression(sample)
+        assert chk["ok"] is True, f"STIX check failed for {sample}: {chk}"
+        assert chk["used_fallback"] is False, f"Unexpected fallback for {sample}"
+        im = kit.render_latex_qimage(sample, font_size=24)
+        assert not im.isNull() and im.width() > 30 and im.height() > 16
+
+    bad_chk = kit.check_latex_expression(r"\frac{1")
+    assert bad_chk["ok"] is False
+    assert bad_chk["used_fallback"] is True
+
+    # All built-in presets must pass STIX LaTeX checking with zero fallbacks
+    from annolid.domain.explainer_video import collect_explainer_latex_expressions
+
+    for preset_id in (
+        "softmax_3b1b",
+        "linear_transform",
+        "gradient_descent",
+        "concept_starter",
+    ):
+        spec = build_explainer_preset(preset_id)
+        for loc, tex in collect_explainer_latex_expressions(spec):
+            chk = kit.check_latex_expression(tex)
+            assert chk["ok"] and not chk["used_fallback"], (
+                f"Preset {preset_id} LaTeX failure at {loc}: {tex!r} -> {chk}"
+            )
+
+
+def test_notation_legend_showcase_ribbon_scaling_and_equation_notation_template(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    kit.ensure_offscreen_qt_app()
+    from qtpy import QtCore, QtGui
+
+    from annolid.services.explainer_motion_core import _safe_uppercase_badge
+
+    # Lowercase Greek symbols and inline math stay intact in callout badges!
+    badge_out = _safe_uppercase_badge("Inflection at μ ± σ ($z_i$)")
+    assert "INFLECTION AT μ ± σ ($z_i$)" == badge_out
+
+    pal = kit.THREE_BLUE_ONE_BROWN_PALETTE
+    items = [
+        motion.NotationItem(
+            r"\mu",
+            "Mean Center",
+            r"Balances the center peak of $\mathcal{N}(\mu, \sigma^2)$.",
+            pal.amber,
+            domain="μ ∈ ℝ",
+        ),
+        motion.NotationItem(
+            r"\sigma",
+            "Standard Deviation",
+            r"Controls width and exact inflection points $\mu \pm \sigma$.",
+            pal.cyan,
+            domain="σ > 0",
+        ),
+        motion.NotationItem(
+            r"z",
+            "Standard Score",
+            r"Dimensionless distance $z = (x - \mu)/\sigma$.",
+            pal.green,
+            domain="z ∈ ℝ",
+        ),
+    ]
+
+    canvas = QtGui.QImage(1920, 1080, QtGui.QImage.Format_RGB888)
+    p = QtGui.QPainter(canvas)
+    try:
+        kit.draw_board_background(p, palette=pal)
+        # 14-slide top ribbon renders cleanly with counter pill + sliding window
+        many_scenes = [
+            {"id": f"s{i:02d}", "short_tab": f"Slide {i + 1}"} for i in range(14)
+        ]
+        kit.draw_top_ribbon(
+            p, many_scenes, active_idx=8, global_progress=0.6, palette=pal
+        )
+
+        # draw_pill clamps cleanly within max_width
+        pr = kit.draw_pill(
+            p,
+            100.0,
+            120.0,
+            "An Extraordinarily Long Transformation Reason Pill That Must Clamp",
+            max_width=200.0,
+            align_left=True,
+            palette=pal,
+        )
+        assert pr.width() <= 200.5
+
+        eq_rect, not_rects = motion.draw_equation_showcase(
+            p,
+            QtCore.QRectF(80.0, 210.0, 1760.0, 620.0),
+            r"f(x) = \frac{1}{\sigma\sqrt{2\pi}} \exp\!\left(-\frac{(x-\mu)^2}{2\sigma^2}\right)",
+            badge="GAUSSIAN DENSITY · μ & σ",
+            subtitle=r"Every symbol in $\mathcal{N}(\mu, \sigma^2)$ explained below.",
+            notation=items,
+            active_notation_idx=1,
+            palette=pal,
+        )
+        assert eq_rect.height() > 180.0
+        assert len(not_rects) == 3
+
+        # Compact single-row notation strip
+        strip_rects = motion.draw_notation_legend(
+            p,
+            QtCore.QRectF(80.0, 860.0, 1760.0, 140.0),
+            items,
+            title="SYMBOL KEY",
+            palette=pal,
+        )
+        assert len(strip_rects) == 3
+    finally:
+        p.end()
+    assert not canvas.isNull()
+
+    # End-to-end equation_notation declarative template + CLI --check-latex + Bot tool
+    spec = ExplainerStoryboardSpec(
+        title="Notation Template Smoke",
+        scenes=[
+            StoryboardSceneSpec(
+                id="01_notation",
+                template="equation_notation",
+                chapter_title="Understanding Every Symbol",
+                short_tab="Notation",
+                concept_goal="Define every symbol cleanly before proving the theorem.",
+                beats=[
+                    StoryboardBeatSpec(
+                        "b1", "Meet the full equation first.", focus=None
+                    ),
+                    StoryboardBeatSpec("b2", "First, mu sets the center.", focus="0"),
+                    StoryboardBeatSpec(
+                        "b3", "Second, sigma sets the spread.", focus="1"
+                    ),
+                ],
+                payload={
+                    "equation_name": "CORE DENSITY & NOTATION",
+                    "formula_tex": r"f(x) = \frac{1}{\sigma\sqrt{2\pi}} e^{-(x-\mu)^2/(2\sigma^2)}",
+                    "notation": [
+                        {
+                            "symbol_tex": r"\mu",
+                            "name": "Mean",
+                            "meaning": "Center peak of the curve.",
+                            "domain": "μ ∈ ℝ",
+                            "color": "amber",
+                        },
+                        {
+                            "symbol_tex": r"\sigma",
+                            "name": "Spread",
+                            "meaning": "Distance from center to inflection point.",
+                            "domain": "σ > 0",
+                            "color": "cyan",
+                        },
+                    ],
+                },
+            )
+        ],
+    )
+    audit = validate_explainer_storyboard(spec)
+    assert audit.ok
+    assert audit.stats["has_notation_guide"] is True
+    assert audit.stats["raw_math_warnings"] == 0
+
+    frame = render_storyboard_frame_qimage(spec, 0, 1.8)
+    assert not frame.isNull() and frame.width() == 1920 and frame.height() == 1080
+
+    spec_path = tmp_path / "notation_sb.json"
+    save_explainer_storyboard(spec, spec_path)
+    from annolid.engine.cli import main as annolid_run_main
+
+    assert (
+        annolid_run_main(
+            [
+                "explainer-video",
+                "validate",
+                "--spec",
+                str(spec_path),
+                "--check-latex",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    cli_out = json.loads(capsys.readouterr().out)
+    assert cli_out["ok"] is True and cli_out["latex_issues"] == []
+
+    from annolid.core.agent.tools import AnnolidExplainerVideoTool
+
+    tool = AnnolidExplainerVideoTool(allowed_dir=tmp_path)
+    tool_res = json.loads(
+        asyncio.run(
+            tool.execute(action="validate", spec_path=str(spec_path), check_latex=True)
+        )
+    )
+    assert tool_res["ok"] is True and tool_res["latex_issues"] == []
+
+
+def test_frame_density_raw_math_and_notation_linters() -> None:
+    # Overcrowded derivation (>4 steps + >175 words) + raw unrendered math + missing notation guide
+    long_beat = " ".join(["word"] * 48)
+    crowded_spec = ExplainerStoryboardSpec(
+        title="Overcrowded Test",
+        scenes=[
+            StoryboardSceneSpec(
+                id="01_dense",
+                template="equation_derivation",
+                chapter_title="Too Much On One Slide",
+                short_tab="Dense",
+                concept_goal="Trigger density, raw-math, and notation warnings.",
+                beats=[
+                    StoryboardBeatSpec("b1", long_beat),
+                    StoryboardBeatSpec("b2", long_beat),
+                    StoryboardBeatSpec("b3", long_beat),
+                    StoryboardBeatSpec("b4", long_beat),
+                ],
+                payload={
+                    "steps": [
+                        {
+                            "title": f"Step {i + 1}",
+                            "tex": rf"x_{i + 1} = x_{i} + 1",
+                            "highlight_note": "Raw matrix [[1, 2], [3, 4]] and power A^n here.",
+                        }
+                        for i in range(5)
+                    ]
+                },
+            )
+        ],
+    )
+    audit = validate_explainer_storyboard(crowded_spec)
+    assert audit.ok
+    joined = "\n".join(audit.warnings)
+    assert ">175" in joined
+    assert "steps (>4)" in joined
+    assert "unrendered math" in joined
+    assert "without explaining their notations" in joined
+    assert audit.stats["crowded_scenes_count"] >= 2
+    assert audit.stats["raw_math_warnings"] >= 1
+
+    # Built-in presets must have zero raw-math warnings
+    for preset_id in ("softmax_3b1b", "linear_transform", "gradient_descent"):
+        p_audit = validate_explainer_storyboard(build_explainer_preset(preset_id))
+        assert p_audit.ok
+        assert p_audit.stats["raw_math_warnings"] == 0, (
+            f"Preset {preset_id} raw-math warnings: {p_audit.warnings}"
+        )
+
+    # Bespoke audit_scene_beats flags high per-scene spoken density
+    bespoke_audit = kit.audit_scene_beats(
+        [
+            kit.ExplainerSceneSpec(
+                id="01_packed",
+                chapter_title="Packed",
+                short_tab="Packed",
+                beats=[kit.BeatSpec(f"b{i}", long_beat) for i in range(4)],
+            )
+        ]
+    )
+    assert bespoke_audit["crowded_scenes"] == 1
+    assert any(">175" in w for w in bespoke_audit["warnings"])

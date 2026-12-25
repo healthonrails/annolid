@@ -6,12 +6,12 @@ remain lazy so lean ``annolid[gui]`` installs import cleanly.
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any, Sequence
 
 from annolid.services.explainer_motion_core import (
     HistoryMilestone,
-    _clamp01,
     _resolve_palette,
     draw_beat_stepper,
     draw_callout_banner,
@@ -267,7 +267,8 @@ def draw_archival_plate(
     p.setClipPath(clip, QtCore.Qt.IntersectClip)
     img = _load_story_qimage(image_path)
     if img is not None:
-        kb = _clamp01(float(ken_burns_t) / 18.0)
+        # Smooth continuous wave so long documentary scenes never freeze flat after 18s
+        kb = 0.5 - 0.5 * math.cos(math.pi * max(0.0, float(ken_burns_t)) / 24.0)
         zoom = 1.01 + 0.065 * kb
         pan_x = lerp(-0.22, 0.22, kb)
         pan_y = lerp(-0.12, 0.12, kb)

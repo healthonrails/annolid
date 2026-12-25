@@ -35,6 +35,7 @@ from annolid.services.explainer_motion import (
     DerivationStep,
     EquationTerm,
     HistoryMilestone,
+    NotationItem,
     NumberPlane,
     ValueTracker,
     draw_archival_plate,
@@ -42,10 +43,12 @@ from annolid.services.explainer_motion import (
     draw_callout_banner,
     draw_equation_anatomy,
     draw_equation_derivation,
+    draw_equation_showcase,
     draw_flow_node,
     draw_function_graph,
     draw_history_timeline,
     draw_morphing_bars,
+    draw_notation_legend,
     draw_number_line,
     draw_parameter_slider,
     draw_quote_ribbon,
@@ -233,6 +236,99 @@ def _build_scene_tracker(
 # ---------------------------------------------------------------------------
 
 
+def _parse_notation_items(
+    raw_items: Any,
+    default_accent: str,
+    palette: ExplainerPalette,
+) -> list[NotationItem]:
+    items: list[NotationItem] = []
+    for raw in raw_items or ():
+        if not isinstance(raw, Mapping):
+            continue
+        sym = str(raw.get("symbol_tex") or raw.get("symbol") or "").strip()
+        if not sym:
+            continue
+        items.append(
+            NotationItem(
+                symbol_tex=sym,
+                name=str(raw.get("name") or raw.get("label") or sym),
+                meaning=str(raw.get("meaning") or raw.get("intuition") or ""),
+                color=_resolve_accent(raw.get("color") or default_accent, palette),
+                domain=str(raw.get("domain") or raw.get("units") or ""),
+                example=str(raw.get("example") or ""),
+            )
+        )
+    return items
+
+
+def _render_equation_notation(
+    p: Any,
+    sc: StoryboardSceneSpec,
+    t_local: float,
+    beats: Mapping[str, Mapping[str, Any]],
+    palette: ExplainerPalette,
+    *,
+    param_override: float | None = None,
+) -> None:
+    """Dedicated uncrowded slide pairing a hero LaTeX equation with a symbol glossary."""
+    from qtpy import QtCore
+
+    _ = param_override
+    pl = sc.payload or {}
+    acc = _resolve_accent(sc.accent, palette)
+    draw_scene_header(
+        p,
+        sc.eyebrow or "EQUATION & NOTATION GUIDE",
+        sc.chapter_title,
+        acc,
+        palette=palette,
+    )
+    b_idx, active_b, b_enter = _active_beat_info(sc, t_local, beats)
+    draw_beat_stepper(
+        p,
+        182.0,
+        184.0,
+        max(0, b_idx),
+        max(1, len(sc.beats)),
+        accent=acc,
+        palette=palette,
+    )
+
+    eq_tex = str(pl.get("formula_tex") or pl.get("tex") or "").strip()
+    notation = _parse_notation_items(pl.get("notation"), acc, palette)
+    b0_id = sc.beats[0].id if sc.beats else None
+    enter = (
+        smooth(beat_prog(t_local, beats, b0_id, ramp_s=0.70)) if b0_id in beats else 1.0
+    )
+
+    active_not_idx: int | None = None
+    if notation and active_b is not None and active_b.focus is not None:
+        raw_focus = str(active_b.focus).strip()
+        try:
+            active_not_idx = max(0, min(len(notation) - 1, int(raw_focus)))
+        except ValueError:
+            for idx, item in enumerate(notation):
+                if raw_focus in (item.symbol_tex, item.name):
+                    active_not_idx = idx
+                    break
+    elif notation and len(sc.beats) > 1 and b_idx > 0:
+        active_not_idx = min(len(notation) - 1, b_idx - 1)
+
+    draw_equation_showcase(
+        p,
+        QtCore.QRectF(76.0, 224.0, 1768.0, 736.0),
+        eq_tex or r"f(x)",
+        badge=str(pl.get("equation_name") or "EQUATION & NOTATION"),
+        subtitle=str(pl.get("subtitle") or sc.concept_goal),
+        notation=notation,
+        active_notation_idx=active_not_idx,
+        progress=max(enter, b_enter),
+        accent=acc,
+        font_size=34,
+        palette=palette,
+    )
+
+
 def _render_title_hook(
     p: Any,
     sc: StoryboardSceneSpec,
@@ -286,6 +382,7 @@ def _render_title_hook(
         valign="center",
         alpha=p0,
         dy=(1.0 - p0) * 18.0,
+        parse_math=True,
         palette=palette,
     )
 
@@ -327,6 +424,7 @@ def _render_title_hook(
             align="center",
             valign="center",
             alpha=p1,
+            parse_math=True,
             palette=palette,
         )
 
@@ -341,6 +439,7 @@ def _render_title_hook(
             progress=p1,
             palette=palette,
             body_size=21,
+            parse_math=True,
         )
 
 
@@ -487,6 +586,9 @@ def _render_equation_anatomy(
     )
 
     callout_rect = QtCore.QRectF(76.0, 656.0, 1768.0, 290.0)
+    notation = _parse_notation_items(pl.get("notation"), acc, palette)
+    if notation:
+        callout_rect = QtCore.QRectF(76.0, 640.0, 1768.0, 166.0)
     draw_equation_anatomy(
         p,
         960.0,
@@ -500,6 +602,7 @@ def _render_equation_anatomy(
         max_width=1620.0,
         show_all_braces=(active_term_id is None),
         callout_rect=callout_rect,
+        parse_math=True,
         palette=palette,
     )
 
@@ -519,7 +622,18 @@ def _render_equation_anatomy(
             accent=acc,
             progress=reveal,
             palette=palette,
-            body_size=21,
+            body_size=20 if notation else 21,
+            parse_math=True,
+        )
+    if notation:
+        draw_notation_legend(
+            p,
+            QtCore.QRectF(76.0, 822.0, 1768.0, 142.0),
+            notation[:4],
+            title="SYMBOL KEY",
+            progress=reveal,
+            accent=acc,
+            palette=palette,
         )
 
 
@@ -567,15 +681,27 @@ def _render_equation_derivation(
         except ValueError:
             pass
 
+    notation = _parse_notation_items(pl.get("notation"), acc, palette)
+    deriv_h = 564.0 if notation else 728.0
     draw_equation_derivation(
         p,
-        QtCore.QRectF(110.0, 224.0, 1700.0, 728.0),
+        QtCore.QRectF(110.0, 224.0, 1700.0, deriv_h),
         steps,
         active_idx=active_step_idx,
         step_progress=b_enter,
         max_visible=3,
         palette=palette,
     )
+    if notation:
+        draw_notation_legend(
+            p,
+            QtCore.QRectF(110.0, 806.0, 1700.0, 148.0),
+            notation[:4],
+            title="NOTATION KEY",
+            progress=b_enter if b_idx == 0 else 1.0,
+            accent=acc,
+            palette=palette,
+        )
 
 
 def _render_intuition_visual(
@@ -697,7 +823,7 @@ def _render_intuition_visual(
             max_val=1.0,
             progress=enter,
             value_fmt="{:.1%}",
-            title="Live Probability Distribution  p_i(T) = softmax(z / T)",
+            title="Live Probability Distribution  p(T) = softmax(z / T)",
             palette=palette,
         )
     elif mode == "number_line":
@@ -776,6 +902,7 @@ def _render_intuition_visual(
             progress=enter,
             palette=palette,
             body_size=20,
+            parse_math=True,
         )
 
 
@@ -916,6 +1043,7 @@ def _render_function_dynamics(
             progress=enter,
             palette=palette,
             body_size=19,
+            parse_math=True,
         )
 
 
@@ -961,6 +1089,7 @@ def _render_linear_transform(
         y_range=(yr[0], yr[1], yr[2] if len(yr) > 2 else 1.0),
         grid_color=palette.cyan,
         axis_color=palette.text,
+        equal_aspect=True,
     )
     det = plane.draw_transformed_grid(
         p,
@@ -1033,6 +1162,7 @@ def _render_linear_transform(
         progress=enter,
         palette=palette,
         body_size=19,
+        parse_math=True,
     )
 
 
@@ -1155,6 +1285,7 @@ def _render_pipeline_flow(
             progress=enter,
             palette=palette,
             body_size=21,
+            parse_math=True,
         )
 
 
@@ -1266,6 +1397,7 @@ def _render_comparison_split(
                 f"•  {pt}",
                 size=19,
                 color=palette.subtext,
+                parse_math=True,
                 palette=palette,
             )
             cur_y += 74.0
@@ -1282,6 +1414,7 @@ def _render_comparison_split(
             progress=p_take,
             palette=palette,
             body_size=21,
+            parse_math=True,
         )
 
 
@@ -1410,6 +1543,7 @@ def _render_summary_takeaways(
                 str(rule.get("detail") or ""),
                 size=19,
                 color=palette.subtext,
+                parse_math=True,
                 palette=palette,
             )
             p.restore()
@@ -1672,6 +1806,7 @@ _TEMPLATE_RENDERERS: dict[str, Callable[..., None]] = {
     "history_timeline": _render_history_timeline,
     "discovery_story": _render_discovery_story,
     "intuition_visual": _render_intuition_visual,
+    "equation_notation": _render_equation_notation,
     "equation_anatomy": _render_equation_anatomy,
     "equation_derivation": _render_equation_derivation,
     "function_dynamics": _render_function_dynamics,
