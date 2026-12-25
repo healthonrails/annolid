@@ -37,10 +37,12 @@ from annolid.services.explainer_motion import (
     HistoryMilestone,
     NotationItem,
     NumberPlane,
+    STORY_KIND_STYLES,
     ValueTracker,
     draw_archival_plate,
     draw_beat_stepper,
     draw_callout_banner,
+    draw_case_study_card,
     draw_equation_anatomy,
     draw_equation_derivation,
     draw_equation_showcase,
@@ -232,8 +234,33 @@ def _build_scene_tracker(
 
 
 # ---------------------------------------------------------------------------
-# 11 Animated 3Blue1Brown + Andrew Ng Scene Template Renderers
+# 13 Animated 3Blue1Brown + Andrew Ng + Documentary Scene Template Renderers
 # ---------------------------------------------------------------------------
+
+
+def _draw_storyboard_header(
+    p: Any,
+    sc: StoryboardSceneSpec,
+    default_eyebrow: str,
+    accent: str,
+    palette: ExplainerPalette,
+) -> None:
+    """Draw a scene header that automatically leaves room for a top-right woven cameo."""
+    has_aside = sc.story_aside is not None and bool(
+        sc.story_aside.anecdote
+        or sc.story_aside.quote
+        or sc.story_aside.figure_id
+        or sc.story_aside.name
+    )
+    draw_scene_header(
+        p,
+        sc.eyebrow or default_eyebrow,
+        sc.chapter_title,
+        accent,
+        max_width=1196.0 if has_aside else 1768.0,
+        title_size=34 if has_aside else 38,
+        palette=palette,
+    )
 
 
 def _parse_notation_items(
@@ -276,13 +303,7 @@ def _render_equation_notation(
     _ = param_override
     pl = sc.payload or {}
     acc = _resolve_accent(sc.accent, palette)
-    draw_scene_header(
-        p,
-        sc.eyebrow or "EQUATION & NOTATION GUIDE",
-        sc.chapter_title,
-        acc,
-        palette=palette,
-    )
+    _draw_storyboard_header(p, sc, "EQUATION & NOTATION GUIDE", acc, palette)
     b_idx, active_b, b_enter = _active_beat_info(sc, t_local, beats)
     draw_beat_stepper(
         p,
@@ -343,8 +364,7 @@ def _render_title_hook(
     _ = param_override
     pl = sc.payload or {}
     acc = _resolve_accent(sc.accent, palette)
-    eyebrow = sc.eyebrow or "STEP 1 · CURIOSITY HOOK"
-    draw_scene_header(p, eyebrow, sc.chapter_title, acc, palette=palette)
+    _draw_storyboard_header(p, sc, "STEP 1 · CURIOSITY HOOK", acc, palette)
 
     b0_id = sc.beats[0].id if sc.beats else None
     b1_id = sc.beats[1].id if len(sc.beats) > 1 else b0_id
@@ -458,12 +478,8 @@ def _render_history_timeline(
     _ = param_override
     pl = sc.payload or {}
     acc = _resolve_accent(sc.accent, palette)
-    draw_scene_header(
-        p,
-        sc.eyebrow or "HISTORICAL LINEAGE · WHY IT WAS INVENTED",
-        sc.chapter_title,
-        acc,
-        palette=palette,
+    _draw_storyboard_header(
+        p, sc, "HISTORICAL LINEAGE · WHY IT WAS INVENTED", acc, palette
     )
     raw_ms = list(pl.get("milestones") or ())
     milestones = [
@@ -523,12 +539,8 @@ def _render_equation_anatomy(
     _ = param_override
     pl = sc.payload or {}
     acc = _resolve_accent(sc.accent, palette)
-    draw_scene_header(
-        p,
-        sc.eyebrow or "EQUATION ANATOMY · ONE COMPONENT AT A TIME",
-        sc.chapter_title,
-        acc,
-        palette=palette,
+    _draw_storyboard_header(
+        p, sc, "EQUATION ANATOMY · ONE COMPONENT AT A TIME", acc, palette
     )
     raw_terms = list(pl.get("terms") or ())
     terms = [
@@ -651,13 +663,7 @@ def _render_equation_derivation(
     _ = param_override
     pl = sc.payload or {}
     acc = _resolve_accent(sc.accent, palette)
-    draw_scene_header(
-        p,
-        sc.eyebrow or "STEP-BY-STEP DERIVATION",
-        sc.chapter_title,
-        acc,
-        palette=palette,
-    )
+    _draw_storyboard_header(p, sc, "STEP-BY-STEP DERIVATION", acc, palette)
     raw_steps = list(pl.get("steps") or ())
     steps = [
         DerivationStep(
@@ -717,12 +723,8 @@ def _render_intuition_visual(
 
     pl = sc.payload or {}
     acc = _resolve_accent(sc.accent, palette)
-    draw_scene_header(
-        p,
-        sc.eyebrow or "LIVE INTUITION · VALUETRACKER DYNAMICS",
-        sc.chapter_title,
-        acc,
-        palette=palette,
+    _draw_storyboard_header(
+        p, sc, "LIVE INTUITION · VALUETRACKER DYNAMICS", acc, palette
     )
 
     b0_id = sc.beats[0].id if sc.beats else None
@@ -919,13 +921,7 @@ def _render_function_dynamics(
 
     pl = sc.payload or {}
     acc = _resolve_accent(sc.accent, palette)
-    draw_scene_header(
-        p,
-        sc.eyebrow or "LIVE FUNCTION DYNAMICS",
-        sc.chapter_title,
-        acc,
-        palette=palette,
-    )
+    _draw_storyboard_header(p, sc, "LIVE FUNCTION DYNAMICS", acc, palette)
     b0_id = sc.beats[0].id if sc.beats else None
     enter = (
         smooth(beat_prog(t_local, beats, b0_id, ramp_s=0.75)) if b0_id in beats else 1.0
@@ -1060,13 +1056,7 @@ def _render_linear_transform(
 
     pl = sc.payload or {}
     acc = _resolve_accent(sc.accent, palette)
-    draw_scene_header(
-        p,
-        sc.eyebrow or "LINEAR TRANSFORMATION",
-        sc.chapter_title,
-        acc,
-        palette=palette,
-    )
+    _draw_storyboard_header(p, sc, "LINEAR TRANSFORMATION", acc, palette)
     b0_id = sc.beats[0].id if sc.beats else None
     enter = (
         smooth(beat_prog(t_local, beats, b0_id, ramp_s=0.65)) if b0_id in beats else 1.0
@@ -1180,13 +1170,7 @@ def _render_pipeline_flow(
     _ = param_override
     pl = sc.payload or {}
     acc = _resolve_accent(sc.accent, palette)
-    draw_scene_header(
-        p,
-        sc.eyebrow or "ANIMATED SYSTEM FLOW",
-        sc.chapter_title,
-        acc,
-        palette=palette,
-    )
+    _draw_storyboard_header(p, sc, "ANIMATED SYSTEM FLOW", acc, palette)
     nodes = list(pl.get("nodes") or ())
     if not nodes:
         return
@@ -1303,13 +1287,7 @@ def _render_comparison_split(
     _ = param_override
     pl = sc.payload or {}
     acc = _resolve_accent(sc.accent, palette)
-    draw_scene_header(
-        p,
-        sc.eyebrow or "SIDE-BY-SIDE CONTRAST",
-        sc.chapter_title,
-        acc,
-        palette=palette,
-    )
+    _draw_storyboard_header(p, sc, "SIDE-BY-SIDE CONTRAST", acc, palette)
     b0 = sc.beats[0].id if sc.beats else None
     b1 = sc.beats[1].id if len(sc.beats) > 1 else b0
     b2 = sc.beats[2].id if len(sc.beats) > 2 else b1
@@ -1432,13 +1410,7 @@ def _render_summary_takeaways(
     _ = param_override
     pl = sc.payload or {}
     acc = _resolve_accent(sc.accent, palette)
-    draw_scene_header(
-        p,
-        sc.eyebrow or "MASTER SUMMARY · GOLDEN RULES",
-        sc.chapter_title,
-        acc,
-        palette=palette,
-    )
+    _draw_storyboard_header(p, sc, "MASTER SUMMARY · GOLDEN RULES", acc, palette)
     b0 = sc.beats[0].id if sc.beats else None
     enter = smooth(beat_prog(t_local, beats, b0, ramp_s=0.75)) if b0 in beats else 1.0
 
@@ -1575,12 +1547,8 @@ def _render_discovery_story(
     _ = param_override
     pl = sc.payload or {}
     acc = _resolve_accent(sc.accent, palette)
-    draw_scene_header(
-        p,
-        sc.eyebrow or "DISCOVERY STORY · THE HUMAN BEHIND THE EQUATION",
-        sc.chapter_title,
-        acc,
-        palette=palette,
+    _draw_storyboard_header(
+        p, sc, "DISCOVERY STORY · THE HUMAN BEHIND THE EQUATION", acc, palette
     )
 
     b_idx, _active_b, _b_enter = _active_beat_info(sc, t_local, beats)
@@ -1639,6 +1607,7 @@ def _render_discovery_story(
         anecdote = "\n".join(f"• {pt}" for pt in story_points)
 
     bio_h = 224.0
+    story_kind = str(pl.get("story_kind") or "eureka")
     draw_story_cameo(
         p,
         QtCore.QRectF(rx, 224.0, rw, bio_h),
@@ -1649,6 +1618,7 @@ def _render_discovery_story(
         image_path=portrait_path or None,
         accent=acc,
         badge=" · ".join(x for x in (person, years, role) if x),
+        story_kind=story_kind,
         progress=p0,
         palette=palette,
     )
@@ -1681,6 +1651,7 @@ def _render_discovery_story(
             progress=p1,
             palette=palette,
             body_size=18,
+            parse_math=True,
         )
         cur_y += 220.0
 
@@ -1737,6 +1708,7 @@ def _render_discovery_story(
                 color=palette.subtext,
                 align="center",
                 valign="center",
+                parse_math=True,
                 palette=palette,
             )
         p.restore()
@@ -1750,7 +1722,140 @@ def _render_discovery_story(
             progress=p2,
             palette=palette,
             body_size=19,
+            parse_math=True,
         )
+
+
+def _render_case_study(
+    p: Any,
+    sc: StoryboardSceneSpec,
+    t_local: float,
+    beats: Mapping[str, Mapping[str, Any]],
+    palette: ExplainerPalette,
+    *,
+    param_override: float | None = None,
+    asset_root: Path | None = None,
+) -> None:
+    """Render a real-world failure, near-miss, rivalry, or triumph case study."""
+    from qtpy import QtCore
+
+    _ = param_override
+    pl = sc.payload or {}
+    story_kind = str(pl.get("story_kind") or "failure").strip().lower()
+    _prefix, default_pal_attr = STORY_KIND_STYLES.get(story_kind, ("CASE STUDY", "red"))
+    acc = (
+        _resolve_accent(sc.accent, palette)
+        if sc.accent
+        else str(getattr(palette, default_pal_attr, palette.red))
+    )
+    _draw_storyboard_header(
+        p, sc, "REAL-WORLD CASE STUDY · WHEN THE MATH MATTERS", acc, palette
+    )
+
+    b_idx, active_b, _b_enter = _active_beat_info(sc, t_local, beats)
+    draw_beat_stepper(
+        p,
+        182.0,
+        184.0,
+        max(0, b_idx),
+        max(1, len(sc.beats)),
+        accent=acc,
+        palette=palette,
+    )
+
+    b0_id = sc.beats[0].id if sc.beats else None
+    b1_id = sc.beats[1].id if len(sc.beats) > 1 else b0_id
+    b2_id = sc.beats[2].id if len(sc.beats) > 2 else b1_id
+    p0 = (
+        smooth(beat_prog(t_local, beats, b0_id, ramp_s=0.68)) if b0_id in beats else 1.0
+    )
+    p1 = (
+        smooth(beat_prog(t_local, beats, b1_id, ramp_s=0.68)) if b1_id in beats else 1.0
+    )
+    p2 = (
+        smooth(beat_prog(t_local, beats, b2_id, ramp_s=0.68)) if b2_id in beats else 1.0
+    )
+
+    active_stage = max(0, min(2, b_idx))
+    if active_b is not None and active_b.focus is not None:
+        try:
+            active_stage = max(0, min(2, int(str(active_b.focus).strip())))
+        except ValueError:
+            pass
+
+    incident = str(pl.get("incident") or pl.get("title") or sc.chapter_title)
+    what_happened = str(
+        pl.get("what_happened") or pl.get("stakes") or pl.get("anecdote") or ""
+    )
+    formula_tex = str(pl.get("formula_tex") or pl.get("cause_tex") or "").strip()
+    math_cause = str(pl.get("math_cause") or pl.get("math_note") or "").strip()
+    resolution = str(pl.get("resolution") or pl.get("takeaway") or "").strip()
+    year = str(pl.get("year") or "")
+    location = str(pl.get("location") or "")
+    quote = str(pl.get("quote") or "").strip()
+    quote_attr = str(pl.get("quote_attribution") or "").strip()
+    pic_path = _resolve_asset_path(str(pl.get("picture_path") or ""), asset_root)
+    has_pic = bool(pic_path and Path(pic_path).is_file())
+
+    if has_pic:
+        plate_h = 548.0 if quote else 736.0
+        draw_archival_plate(
+            p,
+            QtCore.QRectF(76.0, 224.0, 720.0, plate_h),
+            image_path=pic_path,
+            title=str(pl.get("picture_title") or incident),
+            caption=str(pl.get("picture_caption") or ""),
+            year=year,
+            location=location,
+            credit=str(pl.get("picture_credit") or ""),
+            accent=acc,
+            ken_burns_t=t_local,
+            progress=p0,
+            palette=palette,
+        )
+        if quote:
+            draw_quote_ribbon(
+                p,
+                QtCore.QRectF(76.0, 790.0, 720.0, 170.0),
+                quote,
+                attribution=quote_attr,
+                accent=palette.amber,
+                progress=p2,
+                palette=palette,
+            )
+        card_rect = QtCore.QRectF(824.0, 224.0, 1020.0, 736.0)
+    else:
+        card_h = 582.0 if quote else 736.0
+        card_rect = QtCore.QRectF(96.0, 224.0, 1728.0, card_h)
+        if quote:
+            draw_quote_ribbon(
+                p,
+                QtCore.QRectF(96.0, 224.0 + card_h + 18.0, 1728.0, 136.0),
+                quote,
+                attribution=quote_attr,
+                accent=palette.amber,
+                progress=p2,
+                palette=palette,
+            )
+
+    draw_case_study_card(
+        p,
+        card_rect,
+        incident,
+        what_happened,
+        story_kind=story_kind,
+        year=year,
+        location=location,
+        formula_tex=formula_tex,
+        math_cause=math_cause,
+        resolution=resolution,
+        active_stage=active_stage,
+        p_stakes=p0,
+        p_math=p1,
+        p_resolution=p2,
+        accent=acc,
+        palette=palette,
+    )
 
 
 def _render_woven_story_aside(
@@ -1778,7 +1883,15 @@ def _render_woven_story_aside(
     portrait = _resolve_asset_path(
         aside.portrait_path or (fig.portrait_path if fig else ""), asset_root
     )
-    accent = _resolve_accent(aside.accent or (fig.color if fig else "amber"), palette)
+    akind = str(aside.story_kind or "").strip().lower()
+    if aside.accent:
+        accent: str | None = _resolve_accent(aside.accent, palette)
+    elif akind in STORY_KIND_STYLES:
+        accent = None
+    elif fig and fig.color:
+        accent = _resolve_accent(fig.color, palette)
+    else:
+        accent = palette.amber
     if aside.beat_id and aside.beat_id in beats:
         prog = smooth(beat_prog(t_local, beats, aside.beat_id, ramp_s=0.60))
     else:
@@ -1789,13 +1902,15 @@ def _render_woven_story_aside(
 
     draw_story_cameo(
         p,
-        QtCore.QRectF(1316.0, 88.0, 528.0, 102.0),
+        QtCore.QRectF(1296.0, 84.0, 548.0, 112.0),
         name or "Story Note",
         anecdote,
         years=years,
         location=location,
         image_path=portrait or None,
         accent=accent,
+        badge=aside.badge,
+        story_kind=akind,
         progress=prog,
         palette=palette,
     )
@@ -1805,6 +1920,7 @@ _TEMPLATE_RENDERERS: dict[str, Callable[..., None]] = {
     "title_hook": _render_title_hook,
     "history_timeline": _render_history_timeline,
     "discovery_story": _render_discovery_story,
+    "case_study": _render_case_study,
     "intuition_visual": _render_intuition_visual,
     "equation_notation": _render_equation_notation,
     "equation_anatomy": _render_equation_anatomy,
@@ -1843,7 +1959,11 @@ def build_storyboard_scene_renderers(
                 _bi, active_b, b_enter = _active_beat_info(scene_obj, t_local, beats)
                 zoom = float(active_b.camera_zoom) if active_b is not None else 1.0
                 extra_kw: dict[str, Any] = {"param_override": param_override}
-                if scene_obj.template in ("discovery_story", "history_timeline"):
+                if scene_obj.template in (
+                    "discovery_story",
+                    "case_study",
+                    "history_timeline",
+                ):
                     extra_kw["asset_root"] = asset_root
                 if abs(zoom - 1.0) > 1e-3:
                     cam = CameraState().blend(

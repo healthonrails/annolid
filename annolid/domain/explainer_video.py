@@ -29,6 +29,7 @@ SUPPORTED_EXPLAINER_TEMPLATES: tuple[str, ...] = (
     "title_hook",
     "history_timeline",
     "discovery_story",
+    "case_study",
     "intuition_visual",
     "equation_notation",
     "equation_anatomy",
@@ -40,10 +41,21 @@ SUPPORTED_EXPLAINER_TEMPLATES: tuple[str, ...] = (
     "summary_takeaways",
 )
 
+SUPPORTED_STORY_KINDS: tuple[str, ...] = (
+    "origin",
+    "eureka",
+    "failure",
+    "triumph",
+    "near_miss",
+    "rivalry",
+    "paradox",
+)
+
 TEMPLATE_DESCRIPTIONS: dict[str, str] = {
     "title_hook": "Curiosity-first opening hook with hero question, glowing formula teaser, and era context.",
-    "history_timeline": "Animated historical lineage timeline grounding who invented the concept and what problem drove it.",
+    "history_timeline": "Optional multi-era visual recap rail (prefer weaving history naturally across concept scenes via story_aside, discovery_story, or case_study).",
     "discovery_story": "Archival discovery vignette pairing a scientist portrait medallion, Ken Burns picture plate, life story/quote, and its mathematical link.",
+    "case_study": "Real-world scientific or engineering triumph, failure, near-miss, or rivalry story revealing the stakes, hidden math cause, and lesson beat by beat.",
     "intuition_visual": "Concrete 1-concept intuition visual with live ValueTracker parameter dial, morphing bars, or number line.",
     "equation_notation": "Dedicated uncrowded equation stage paired with a color-coded LaTeX notation & symbol glossary spotlighted beat by beat.",
     "equation_anatomy": "Dissect one hard equation into color-coded LaTeX components, spotlighting ONE term per beat with brace & example.",
@@ -363,7 +375,7 @@ class HistoricalFigure:
 
 @dataclass
 class StoryAside:
-    """Woven human/discovery story cameo embedded directly inside any scene."""
+    """Woven human/discovery or real-world outcome cameo embedded inside any scene."""
 
     figure_id: str = ""
     name: str = ""
@@ -376,6 +388,8 @@ class StoryAside:
     picture_caption: str = ""
     picture_credit: str = ""
     accent: str = ""
+    story_kind: str = ""
+    badge: str = ""
     beat_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -392,6 +406,8 @@ class StoryAside:
             "picture_caption",
             "picture_credit",
             "accent",
+            "story_kind",
+            "badge",
         ):
             val = str(getattr(self, k) or "").strip()
             if val:
@@ -414,6 +430,8 @@ class StoryAside:
             picture_caption=str(data.get("picture_caption") or ""),
             picture_credit=str(data.get("picture_credit") or ""),
             accent=str(data.get("accent") or ""),
+            story_kind=str(data.get("story_kind") or ""),
+            badge=str(data.get("badge") or ""),
             beat_id=(str(data["beat_id"]) if data.get("beat_id") is not None else None),
         )
 
@@ -716,6 +734,7 @@ def collect_explainer_latex_expressions(
         for key in (
             "hero_tex",
             "formula_tex",
+            "cause_tex",
             "tex",
             "master_tex",
             "left_tex",
@@ -774,9 +793,14 @@ def validate_explainer_storyboard(
     has_notation_guide = False
     has_display_equations = False
     has_dynamics = False
+    has_case_study_or_stakes = False
     crowded_scenes_count = 0
     raw_math_hits = 0
     story_scenes_count = 0
+    woven_story_scenes_count = 0
+    history_timeline_ids: list[str] = []
+    story_kinds_used: set[str] = set()
+    stakes_kinds = frozenset({"failure", "triumph", "near_miss", "rivalry", "paradox"})
 
     dry_opener_re = re.compile(
         r"^\s*(?:hello\s+everyone|hi\s+everyone|welcome\s+back|in\s+this\s+video\s+we\s+(?:will|are\s+going\s+to)|today\s+we\s+(?:will|are\s+going\s+to))",
@@ -804,16 +828,51 @@ def validate_explainer_storyboard(
                 f"Scene '{sc.id}' has {len(sc.beats)} beats — consider splitting into two 1-concept scenes."
             )
 
-        if sc.template in ("history_timeline", "discovery_story"):
+        if sc.template == "history_timeline":
             has_history = True
             story_scenes_count += 1
-        elif sc.story_aside is not None and (
+            history_timeline_ids.append(sc.id)
+        elif sc.template == "discovery_story":
+            has_history = True
+            story_scenes_count += 1
+            woven_story_scenes_count += 1
+            dkind = (
+                str((sc.payload or {}).get("story_kind") or "eureka").strip().lower()
+            )
+            if dkind:
+                story_kinds_used.add(dkind)
+                if dkind in stakes_kinds:
+                    has_case_study_or_stakes = True
+        elif sc.template == "case_study":
+            has_history = True
+            has_case_study_or_stakes = True
+            story_scenes_count += 1
+            woven_story_scenes_count += 1
+            ckind = (
+                str((sc.payload or {}).get("story_kind") or "failure").strip().lower()
+            )
+            if ckind:
+                story_kinds_used.add(ckind)
+        if sc.story_aside is not None and (
             sc.story_aside.anecdote
             or sc.story_aside.quote
             or sc.story_aside.figure_id
             or sc.story_aside.name
         ):
-            story_scenes_count += 1
+            has_history = True
+            if sc.template not in ("history_timeline", "discovery_story", "case_study"):
+                story_scenes_count += 1
+                woven_story_scenes_count += 1
+            akind = str(sc.story_aside.story_kind or "").strip().lower()
+            if akind:
+                if akind not in SUPPORTED_STORY_KINDS:
+                    warnings.append(
+                        f"Scene '{sc.id}' story_aside uses unknown story_kind {akind!r}; choose from {', '.join(SUPPORTED_STORY_KINDS)}."
+                    )
+                else:
+                    story_kinds_used.add(akind)
+                    if akind in stakes_kinds:
+                        has_case_study_or_stakes = True
             if (
                 sc.story_aside.figure_id
                 and character_ids
@@ -882,6 +941,7 @@ def validate_explainer_storyboard(
             for k in (
                 "hero_tex",
                 "formula_tex",
+                "cause_tex",
                 "tex",
                 "master_tex",
                 "left_tex",
@@ -974,6 +1034,21 @@ def validate_explainer_storyboard(
                 errors.append(
                     f"Scene '{sc.id}' (discovery_story) requires payload.anecdote, payload.quote, or payload.story_points."
                 )
+        elif sc.template == "case_study":
+            has_incident = bool(
+                str(pl.get("what_happened") or "").strip()
+                or str(pl.get("stakes") or "").strip()
+                or str(pl.get("anecdote") or "").strip()
+            )
+            if not has_incident:
+                errors.append(
+                    f"Scene '{sc.id}' (case_study) requires payload.what_happened or payload.stakes."
+                )
+            ckind = str(pl.get("story_kind") or "").strip().lower()
+            if ckind and ckind not in SUPPORTED_STORY_KINDS:
+                warnings.append(
+                    f"Scene '{sc.id}' (case_study) uses unknown story_kind {ckind!r}; choose from {', '.join(SUPPORTED_STORY_KINDS)}."
+                )
         elif sc.template == "function_dynamics":
             expr = str(pl.get("expr") or "").strip()
             if not expr:
@@ -1039,9 +1114,18 @@ def validate_explainer_storyboard(
             "takeaway",
             "math_note",
             "synthesis_note",
+            "what_happened",
+            "stakes",
+            "math_cause",
+            "resolution",
         ):
             if str(pl.get(k) or "").strip():
                 copy_fields.append((k, str(pl[k])))
+        if sc.story_aside is not None:
+            for ak in ("anecdote", "quote"):
+                aval = str(getattr(sc.story_aside, ak, "") or "").strip()
+                if aval:
+                    copy_fields.append((f"story_aside.{ak}", aval))
         for idx, tm in enumerate(pl.get("terms") or ()):
             if isinstance(tm, Mapping):
                 for tk in ("intuition", "example"):
@@ -1068,13 +1152,26 @@ def validate_explainer_storyboard(
         warnings.append(
             "Storyboard shows display math equations without explaining their notations — add an 'equation_notation' slide, 'equation_anatomy' breakdown, or 'payload.notation' symbol glossary."
         )
+    isolated_history_dump = bool(history_timeline_ids) and woven_story_scenes_count < 2
+    if isolated_history_dump:
+        warnings.append(
+            f"Scene '{history_timeline_ids[0]}' puts history into one isolated 'history_timeline' slide — weave historical moments naturally into the concept scenes they unlocked via 'story_aside', 'discovery_story', or 'case_study'."
+        )
     if len(spec.scenes) >= 3 and not has_history:
         warnings.append(
-            "Consider adding a 'history_timeline' or 'discovery_story' step to ground who invented this idea and why."
+            "Weave human discovery context naturally across scenes via 'story_aside' cameos, 'discovery_story', or 'case_study' (avoid dumping history into one isolated 'history_timeline' slide)."
         )
-    if len(spec.scenes) >= 4 and story_scenes_count < 2:
+    if (
+        len(spec.scenes) >= 4
+        and woven_story_scenes_count < 2
+        and not isolated_history_dump
+    ):
         warnings.append(
-            "Storytelling tip: weave human discovery context ('story_aside' cameos or 'discovery_story' beats) across multiple scenes instead of isolating history in one box."
+            "Storytelling tip: weave human discovery moments naturally across multiple scenes ('story_aside' cameos, 'discovery_story', or 'case_study') instead of isolating history in one box."
+        )
+    if len(spec.scenes) >= 4 and not has_case_study_or_stakes:
+        warnings.append(
+            "Storytelling tip: add at least one real-world failure, near-miss, rivalry, or engineering triumph ('case_study' or story_aside with story_kind='failure'|'triumph'|'near_miss') to make the stakes vivid and memorable."
         )
     if len(spec.scenes) >= 3 and not has_dynamics:
         warnings.append(
@@ -1094,7 +1191,11 @@ def validate_explainer_storyboard(
         "crowded_scenes_count": crowded_scenes_count,
         "raw_math_warnings": raw_math_hits,
         "story_scenes_count": story_scenes_count,
-        "has_woven_story": story_scenes_count >= 2,
+        "woven_story_scenes_count": woven_story_scenes_count,
+        "isolated_history_dump": isolated_history_dump,
+        "has_case_study_or_stakes": has_case_study_or_stakes,
+        "story_kinds_used": sorted(story_kinds_used),
+        "has_woven_story": woven_story_scenes_count >= 2,
     }
     return ExplainerAuditReport(
         ok=len(errors) == 0,
@@ -1114,23 +1215,23 @@ def list_explainer_presets() -> list[dict[str, str]]:
     return [
         {
             "id": "softmax_3b1b",
-            "title": "Softmax & Temperature (3B1B + Andrew Ng)",
-            "description": "6-scene masterclass: curiosity hook, Boltzmann-to-FlashAttention history, color-coded equation anatomy, live ValueTracker temperature dial, safe max-shift derivation, and rules.",
+            "title": "Softmax & Temperature (Woven Story + Live Dial)",
+            "description": "6-scene masterclass weaving Bridle (1989), Boltzmann (1868), real FP16 NaN overflow failures, and FlashAttention naturally across notation, equation anatomy, live ValueTracker temperature dial, and Safe Softmax derivation.",
         },
         {
             "id": "linear_transform",
-            "title": "Matrices as Moving Space (Linear Algebra)",
-            "description": "5-scene 3Blue1Brown Essence-of-Linear-Algebra lesson with live 2x2 warped coordinate grid, basis vectors, determinant area, and eigenvector anatomy.",
+            "title": "Matrices as Moving Space (With Apollo 11 Gimbal Lock)",
+            "description": "5-scene geometric linear algebra arc weaving Grassmann (1844) and Cayley (1858) into live 2x2 grid warps, an Apollo 11 (1969) gimbal-lock near-miss case study, and eigenvector anatomy.",
         },
         {
             "id": "gradient_descent",
-            "title": "Gradient Descent & Slopes (Live Tangent Dynamics)",
-            "description": "5-scene Andrew Ng + 3B1B lesson with Cauchy-to-Adam history, update-rule term anatomy, and a live ValueTracker ball + tangent line rolling down a loss curve.",
+            "title": "Gradient Descent & Slopes (Cauchy to Exploding Gradients)",
+            "description": "5-scene optimization lesson weaving Cauchy (1847) and Robbins & Monro (1951) across equation anatomy, a live rolling tangent curve, and a real-world exploding learning-rate failure & fix case study.",
         },
         {
             "id": "concept_starter",
-            "title": "Blank Concept Template (1 Concept Per Step)",
-            "description": "Clean 5-scene pedagogical arc (Hook -> History -> Equation Anatomy -> Live Dynamics -> Summary) ready for any topic.",
+            "title": "Blank Concept Template (Woven Story + Case Study)",
+            "description": "Clean 5-scene arc (Hook -> Equation Anatomy -> Live Dynamics -> Real-World Failure/Triumph Case Study -> Summary) with woven origin cameos and zero isolated history dumps.",
         },
     ]
 
@@ -1160,6 +1261,26 @@ def _build_linear_transform_preset(
             "#MachineLearning",
             "#Annolid",
         ],
+        characters=[
+            HistoricalFigure(
+                id="grassmann",
+                name="Hermann Grassmann",
+                years="1844",
+                location="Stettin, Prussia",
+                role="Schoolteacher & Mathematician",
+                life_hook="A high-school teacher whose 1844 vector-space masterpiece went almost unread for decades — until physicists rediscovered he had invented linear geometry.",
+                color="#58C4DD",
+            ),
+            HistoricalFigure(
+                id="cayley",
+                name="Arthur Cayley",
+                years="1858",
+                location="London, UK",
+                role="Lawyer & Mathematician",
+                life_hook="Practiced law for 14 years while writing 250 math papers on the side — turning chained space warps into matrix multiplication.",
+                color="#F7D060",
+            ),
+        ],
         scenes=[
             StoryboardSceneSpec(
                 id="01_hook",
@@ -1169,10 +1290,15 @@ def _build_linear_transform_preset(
                 eyebrow="STEP 1 · THE GEOMETRIC QUESTION",
                 accent="cyan",
                 concept_goal="Reframe a matrix from a static table of numbers into a smooth motion of space.",
+                story_aside=StoryAside(
+                    figure_id="grassmann",
+                    story_kind="origin",
+                    anecdote="In 1844, high-school teacher Hermann Grassmann pictured vectors and warps geometrically long before matrix notation caught on.",
+                ),
                 beats=[
                     StoryboardBeatSpec(
                         "b1",
-                        "Most of us first meet matrix multiplication as a tedious recipe of rows times columns.",
+                        "Most of us first meet matrix multiplication as a tedious recipe of rows times columns — completely hiding the geometric insight Hermann Grassmann saw in 1844.",
                     ),
                     StoryboardBeatSpec(
                         "b2",
@@ -1183,71 +1309,22 @@ def _build_linear_transform_preset(
                     "question": "What happens to EVERY point in space when you multiply by a matrix A?",
                     "hero_tex": r"A\,\vec{v} \;=\; x\,\hat{\imath}' \;+\; y\,\hat{\jmath}'",
                     "subtitle": "Track just TWO basis vectors, and the entire plane follows automatically.",
-                    "era_note": "From Arthur Cayley's 1858 algebraic memo to every Transformer weight layer today.",
+                    "era_note": "From Grassmann's 1844 geometric dream to every 3D engine and neural layer today.",
                 },
             ),
             StoryboardSceneSpec(
-                id="02_history",
-                template="history_timeline",
-                chapter_title="A Brief History of Linear Transformations",
-                short_tab="History",
-                eyebrow="STEP 2 · HISTORICAL ORIGIN",
-                accent="amber",
-                concept_goal="Connect modern matrix layers back to geometric space thinkers.",
-                beats=[
-                    StoryboardBeatSpec(
-                        "b1",
-                        "In 1844, Hermann Grassmann envisioned linear algebra purely geometrically, as transformations acting directly on space.",
-                        focus="0",
-                    ),
-                    StoryboardBeatSpec(
-                        "b2",
-                        "In 1858, Arthur Cayley formalized matrices as single algebraic objects that compose transformations by multiplication.",
-                        focus="1",
-                    ),
-                    StoryboardBeatSpec(
-                        "b3",
-                        "Today, every neural network layer stacks linear grid warps with nonlinear bends to separate complex data.",
-                        focus="2",
-                    ),
-                ],
-                payload={
-                    "milestones": [
-                        {
-                            "year": "1844",
-                            "person": "Hermann Grassmann",
-                            "title": "Geometry First",
-                            "detail": "Introduced vector spaces and linear maps as geometric actions on n-dimensional space — long before matrix notation existed.",
-                            "color": "#58C4DD",
-                            "era_tag": "EXTENSION THEORY",
-                        },
-                        {
-                            "year": "1858",
-                            "person": "Arthur Cayley",
-                            "title": "Matrix Algebra",
-                            "detail": "Packaged linear transformations into compact rectangular arrays so composing two warps became a single matrix product AB.",
-                            "color": "#F7D060",
-                            "era_tag": "MEMOIR ON MATRICES",
-                        },
-                        {
-                            "year": "2012–Now",
-                            "person": "Deep Learning",
-                            "title": "Learned Warps",
-                            "detail": "Every dense layer, attention projection, and LoRA adapter learns a linear warp that makes data linearly separable.",
-                            "color": "#83C167",
-                            "era_tag": "NEURAL REPRESENTATIONS",
-                        },
-                    ]
-                },
-            ),
-            StoryboardSceneSpec(
-                id="03_grid_warp",
+                id="02_grid_warp",
                 template="linear_transform",
                 chapter_title="Watch Space Warp: Columns Are Where Basis Vectors Land",
                 short_tab="Grid Warp",
-                eyebrow="STEP 3 · LIVE GEOMETRIC DYNAMICS",
+                eyebrow="STEP 2 · LIVE GEOMETRIC DYNAMICS",
                 accent="green",
                 concept_goal="See grid lines stay parallel & evenly spaced while i-hat and j-hat dictate the warp.",
+                story_aside=StoryAside(
+                    figure_id="cayley",
+                    story_kind="eureka",
+                    anecdote="Practicing London lawyer Arthur Cayley packaged space warps into rectangular arrays in 1858 so chaining two motions became one product.",
+                ),
                 beats=[
                     StoryboardBeatSpec(
                         "b1",
@@ -1256,7 +1333,7 @@ def _build_linear_transform_preset(
                     ),
                     StoryboardBeatSpec(
                         "b2",
-                        "Now smoothly apply the matrix two one, zero one point five. Notice how every grid line stays straight, parallel, and evenly spaced!",
+                        "Apply Arthur Cayley's compact matrix two one, zero one point five — every grid line stays straight, parallel, and evenly spaced!",
                         param_target=1.0,
                         param_frac_start=0.05,
                         param_frac_end=0.82,
@@ -1274,7 +1351,45 @@ def _build_linear_transform_preset(
                     "test_vector": [1.0, 1.0],
                     "x_range": [-4.0, 5.0, 1.0],
                     "y_range": [-3.0, 4.0, 1.0],
-                    "insight_note": "Column 1 = landing spot of i-hat (2, 0). Column 2 = landing spot of j-hat (1, 1.5). Area scales by det(A) = 3.0!",
+                    "insight_note": r"Column 1 = landing spot of $\hat{\imath}'$ $(2, 0)$. Column 2 = landing spot of $\hat{\jmath}'$ $(1, 1.5)$. Area scales by $\det(\mathbf{A}) = 3.0$!",
+                },
+            ),
+            StoryboardSceneSpec(
+                id="03_apollo_gimbal_case_study",
+                template="case_study",
+                chapter_title="Apollo 11's Near-Miss: When a Rotation Matrix Loses a Dimension",
+                short_tab="Apollo 11",
+                eyebrow="STEP 3 · REAL-WORLD NEAR MISS (JULY 1969)",
+                accent="red",
+                concept_goal="Feel why a singular determinant det = 0 is a real aerospace danger, not textbook trivia.",
+                beats=[
+                    StoryboardBeatSpec(
+                        "b1",
+                        "In July 1969, while Neil Armstrong and Buzz Aldrin walked on the Moon, Houston suddenly warned Michael Collins in lunar orbit that Columbia was nearing gimbal lock!",
+                        focus="0",
+                    ),
+                    StoryboardBeatSpec(
+                        "b2",
+                        "When two rings on Apollo's three-axis inertial platform align parallel, the rotation Jacobian becomes singular — determinant hits zero and an entire axis of motion vanishes!",
+                        focus="1",
+                    ),
+                    StoryboardBeatSpec(
+                        "b3",
+                        "Collins steered away and famously joked: send me a fourth gimbal for Christmas! Modern spacecraft and robots dodge this trap with full rotation matrices and unit quaternions.",
+                        focus="2",
+                    ),
+                ],
+                payload={
+                    "story_kind": "near_miss",
+                    "incident": "Apollo 11 Command Module Columbia — Gimbal Lock Warning",
+                    "year": "July 1969",
+                    "location": "Lunar Orbit · NASA / MIT Draper Lab",
+                    "what_happened": "While orbiting alone above the Moon, Michael Collins received an urgent CapCom alert: Columbia's 3-gimbal inertial platform was drifting close to gimbal lock, which could tumble the spacecraft's navigation reference.",
+                    "formula_tex": r"\det(\mathbf{J}_{\text{Euler}}) = \cos\theta \;\xrightarrow{\theta \to 90^\circ}\; 0 \quad (\text{Rank Drops } 3 \to 2!)",
+                    "math_cause": r"At middle-gimbal pitch $\theta \to 90^\circ$, two rotation axes collapse onto the exact same line — making the mapping singular ($\det = 0$) and erasing one full degree of freedom.",
+                    "resolution": "Collins maneuvered back safely and radioed his famous quip: 'How about sending me a fourth gimbal for Christmas?' Today, spacecraft and 3D engines use full $SO(3)$ matrices and quaternions to eliminate singularities.",
+                    "quote": "How about sending me a fourth gimbal for Christmas?",
+                    "quote_attribution": "Michael Collins, Apollo 11 Command Module Pilot (July 1969)",
                 },
             ),
             StoryboardSceneSpec(
@@ -1285,26 +1400,33 @@ def _build_linear_transform_preset(
                 eyebrow="STEP 4 · EQUATION BREAKDOWN",
                 accent="violet",
                 concept_goal="Break A v = lambda v into four intuitive physical roles, one symbol per beat.",
+                story_aside=StoryAside(
+                    name="PageRank Triumph",
+                    years="1998",
+                    location="Stanford",
+                    story_kind="triumph",
+                    anecdote="Modeling the entire web as a giant transition matrix turned ranking billions of pages into finding one dominant eigenvector!",
+                ),
                 beats=[
                     StoryboardBeatSpec(
                         "b1",
                         "During a grid warp, almost every vector gets knocked off its original line — except special invariant axes captured by A v equals lambda v.",
-                        focus=None,
+                        focus="vec_v",
                     ),
                     StoryboardBeatSpec(
                         "b2",
-                        "A is the full geometric transformation warping all of space at once.",
+                        "A is the full geometric transformation warping all of space at once, while v is an invariant direction that refuses to rotate off its own line.",
                         focus="mat_a",
                     ),
                     StoryboardBeatSpec(
                         "b3",
-                        "v is a special non-zero eigenvector whose direction refuses to rotate off its own line.",
-                        focus="vec_v",
+                        "And lambda is a single scalar stretch factor telling us how much eigenvector v grows, shrinks, or flips — landing right back on its own span!",
+                        focus="lam",
                     ),
                     StoryboardBeatSpec(
                         "b4",
-                        "And lambda is a single scalar stretch factor telling us how much that axis grows, shrinks, or flips!",
-                        focus="lam",
+                        "Both the input vector v and its output on the right share the exact same line — the same trick Google used in 1998 to rank the web via PageRank!",
+                        focus="vec_v_rhs",
                     ),
                 ],
                 payload={
@@ -1357,7 +1479,7 @@ def _build_linear_transform_preset(
                 beats=[
                     StoryboardBeatSpec(
                         "b1",
-                        "Whenever you see a matrix equation, picture moving space first and arithmetic second: columns track basis vectors, determinant tracks area, and eigenvectors reveal the hidden axes.",
+                        "Whenever you see a matrix equation, picture moving space first and arithmetic second: columns track basis vectors, determinant guards against collapse, and eigenvectors reveal the hidden axes.",
                     )
                 ],
                 payload={
@@ -1410,11 +1532,20 @@ def _build_gradient_descent_preset(
             HistoricalFigure(
                 id="cauchy",
                 name="Augustin-Louis Cauchy",
-                years="1789–1857",
+                years="1847",
                 location="Paris, France",
                 role="Mathematician & Astronomer",
-                life_hook="Invented steepest descent in 1847 while calculating stubborn asteroid orbits by hand.",
+                life_hook="Invented steepest descent in 1847 to solve stubborn nonlinear celestial orbit equations without painful algebraic elimination.",
                 color="#58C4DD",
+            ),
+            HistoricalFigure(
+                id="robbins_monro",
+                name="Robbins & Monro",
+                years="1951",
+                location="Chapel Hill, NC",
+                role="Mathematical Statisticians",
+                life_hook="Proved that noisy mini-batch estimates still converge to the optimum — making large-scale SGD possible.",
+                color="#F7D060",
             ),
         ],
         scenes=[
@@ -1426,10 +1557,15 @@ def _build_gradient_descent_preset(
                 eyebrow="STEP 1 · INTUITION FIRST",
                 accent="cyan",
                 concept_goal="Frame training as feeling the local slope downhill in the fog.",
+                story_aside=StoryAside(
+                    figure_id="cauchy",
+                    story_kind="origin",
+                    anecdote="In 1847, Cauchy couldn't solve 6-variable celestial orbit equations analytically — so he slid downhill step by step using partial derivatives!",
+                ),
                 beats=[
                     StoryboardBeatSpec(
                         "b1",
-                        "Imagine standing on a foggy mountain valley with millions of hills, trying to reach the lowest point without a map.",
+                        "Imagine standing on a foggy mountain valley with millions of hills, trying to reach the lowest point without a map — the exact puzzle Augustin-Louis Cauchy faced computing asteroid orbits in 1847!",
                     ),
                     StoryboardBeatSpec(
                         "b2",
@@ -1440,90 +1576,41 @@ def _build_gradient_descent_preset(
                     "question": "With millions of weights and no global map, which step lowers the loss?",
                     "hero_tex": r"\theta_{t+1} \;=\; \theta_t \;-\; \eta\,\nabla_{\theta}\mathcal{L}(\theta_t)",
                     "subtitle": "Feel the local slope, take a measured step opposite to it, and repeat.",
-                    "era_note": "Invented by Augustin-Louis Cauchy in 1847 to compute planetary orbits!",
+                    "era_note": "Born in 1847 celestial mechanics, now training trillion-parameter neural networks.",
                 },
             ),
             StoryboardSceneSpec(
-                id="02_history",
-                template="history_timeline",
-                chapter_title="From Planetary Orbits (1847) to Adam",
-                short_tab="History",
-                eyebrow="STEP 2 · HISTORICAL LINEAGE",
-                accent="amber",
-                concept_goal="See how astronomers, statisticians, and neural net pioneers refined one simple rule.",
-                beats=[
-                    StoryboardBeatSpec(
-                        "b1",
-                        "In 1847, Augustin-Louis Cauchy invented steepest descent while calculating astronomical orbits by hand.",
-                        focus="0",
-                    ),
-                    StoryboardBeatSpec(
-                        "b2",
-                        "In 1951, Herbert Robbins and Sutton Monro proved you only need a noisy mini-batch estimate — birthing Stochastic Gradient Descent.",
-                        focus="1",
-                    ),
-                    StoryboardBeatSpec(
-                        "b3",
-                        "In 1986, Backpropagation made computing exact gradients fast across deep layers, and in 2014 Adam added adaptive momentum.",
-                        focus="2",
-                    ),
-                ],
-                payload={
-                    "milestones": [
-                        {
-                            "year": "1847",
-                            "person": "Augustin-Louis Cauchy",
-                            "title": "Steepest Descent",
-                            "detail": "Proposed stepping opposite the gradient to solve tough nonlinear astronomy equations iteratively.",
-                            "color": "#58C4DD",
-                            "era_tag": "ASTRONOMY",
-                        },
-                        {
-                            "year": "1951",
-                            "person": "Robbins & Monro",
-                            "title": "Stochastic Approximation",
-                            "detail": "Proved noisy samples still converge to the optimum — letting models train on massive datasets via mini-batches.",
-                            "color": "#F7D060",
-                            "era_tag": "SGD",
-                        },
-                        {
-                            "year": "1986 → 2014",
-                            "person": "Backprop & Adam",
-                            "title": "Deep Learning Scale",
-                            "detail": "Reverse-mode autodiff computes millions of partial derivatives in one pass; Adam adapts each weight's learning rate.",
-                            "color": "#83C167",
-                            "era_tag": "MODERN AI",
-                        },
-                    ]
-                },
-            ),
-            StoryboardSceneSpec(
-                id="03_anatomy",
+                id="02_anatomy",
                 template="equation_anatomy",
                 chapter_title="Dissecting the Gradient Descent Update Rule",
                 short_tab="Equation",
-                eyebrow="STEP 3 · EQUATION ANATOMY",
+                eyebrow="STEP 2 · EQUATION ANATOMY",
                 accent="green",
                 concept_goal="Understand each of the 4 symbols in the update rule independently.",
+                story_aside=StoryAside(
+                    figure_id="robbins_monro",
+                    story_kind="eureka",
+                    anecdote="In 1951, Robbins & Monro proved you don't need the exact whole-dataset slope — noisy mini-batches still converge!",
+                ),
                 beats=[
                     StoryboardBeatSpec(
                         "b1",
-                        "Let's break the famous gradient descent equation into four crystal-clear pieces.",
-                        focus=None,
+                        "Let's pull Cauchy's famous update rule apart into four crystal-clear pieces — producing our next weights theta sub t plus one.",
+                        focus="theta_next",
                     ),
                     StoryboardBeatSpec(
                         "b2",
-                        "First, theta sub t is our current guess for the model weights.",
+                        "Start from theta sub t, your model's current guess on the loss landscape.",
                         focus="theta_now",
                     ),
                     StoryboardBeatSpec(
                         "b3",
-                        "Next, the gradient nabla L measures the local slope: positive means uphill to the right, negative means downhill to the right.",
+                        "Measure the gradient nabla L — positive means uphill to the right, and as Robbins and Monro proved in 1951, even a noisy mini-batch slope works!",
                         focus="grad",
                     ),
                     StoryboardBeatSpec(
                         "b4",
-                        "Finally, we multiply by the learning rate eta and SUBTRACT, guaranteeing we always step downhill!",
+                        "Multiply by the learning rate eta and SUBTRACT, guaranteeing every step moves downhill!",
                         focus="lr",
                     ),
                 ],
@@ -1568,26 +1655,27 @@ def _build_gradient_descent_preset(
                 },
             ),
             StoryboardSceneSpec(
-                id="04_live_tangent",
+                id="03_live_tangent",
                 template="function_dynamics",
                 chapter_title="Watch the Tangent Slope Guide the Ball Downhill",
                 short_tab="Live Slope",
-                eyebrow="STEP 4 · LIVE CALCULUS DYNAMICS",
+                eyebrow="STEP 3 · LIVE CALCULUS DYNAMICS",
                 accent="amber",
-                concept_goal="Watch the tangent line flatten smoothly to zero as x reaches the minimum.",
+                concept_goal="Watch the tangent line flatten smoothly to zero as theta reaches the minimum.",
                 story_aside=StoryAside(
                     figure_id="cauchy",
-                    anecdote="Cauchy needed to solve 6-variable celestial equations with pen & paper — stepping opposite the slope worked without inverting huge matrices!",
+                    story_kind="origin",
+                    anecdote="Cauchy bypassed huge matrix inversions by letting the local tangent slope steer each step automatically!",
                 ),
                 beats=[
                     StoryboardBeatSpec(
                         "b1",
-                        "Here is a smooth loss valley L of x. Start high on the right at x equals two point six, where the green tangent slope is steep and positive.",
+                        "Here is a smooth loss valley L of theta. Start high on the right at two point six, where the green tangent slope is steep and positive.",
                         param_target=2.6,
                     ),
                     StoryboardBeatSpec(
                         "b2",
-                        "Because the slope is positive, subtracting eta times slope pushes x smoothly leftward down the wall!",
+                        "Because the slope is positive, subtracting eta times slope pushes theta smoothly leftward down the wall!",
                         param_target=0.8,
                         param_frac_start=0.05,
                         param_frac_end=0.85,
@@ -1617,6 +1705,42 @@ def _build_gradient_descent_preset(
                     "show_tangent": True,
                     "formula_tex": r"\mathcal{L}(\theta) = 0.35\theta^2 + 0.28\sin(1.6\theta) + 0.45",
                     "insight_note": "Steep tangent => large step! Flat tangent at the valley floor => gradient vanishes and updates settle smoothly.",
+                },
+            ),
+            StoryboardSceneSpec(
+                id="04_lr_failure_case_study",
+                template="case_study",
+                chapter_title="Why Deep Networks Exploded — And How Adaptive Steps Saved Training",
+                short_tab="Overshoot",
+                eyebrow="STEP 4 · REAL FAILURE & ENGINEERING FIX",
+                accent="red",
+                concept_goal="Understand why oversized learning rates diverge geometrically and how modern optimizers tame them.",
+                beats=[
+                    StoryboardBeatSpec(
+                        "b1",
+                        "Every ML engineer has watched a promising overnight training run suddenly spike from smooth loss straight to infinity and NaN!",
+                        focus="0",
+                    ),
+                    StoryboardBeatSpec(
+                        "b2",
+                        "In a curved valley of sharpness L, any step size eta larger than two over L flips the error sign and amplifies it every single step — bouncing exponentially up the canyon walls!",
+                        focus="1",
+                    ),
+                    StoryboardBeatSpec(
+                        "b3",
+                        "Pairing 1986 backpropagation with warmup schedules, gradient clipping, and adaptive per-weight step sizes like Adam and AdamW turned fragile divergence into reliable modern AI training!",
+                        focus="2",
+                    ),
+                ],
+                payload={
+                    "story_kind": "failure",
+                    "incident": "Divergent Loss & Exploding Gradients in Deep Training",
+                    "year": "1986 → Modern AI",
+                    "location": "Neural Network Optimization",
+                    "what_happened": "When a learning rate exceeds the local curvature limit or steep unnormalized layers multiply derivatives together, a single aggressive update catapults weights up the opposite canyon wall until floating-point loss hits NaN.",
+                    "formula_tex": r"\eta > \frac{2}{L} \;\Longrightarrow\; |1 - \eta L| > 1 \;\Longrightarrow\; \|\theta_t - \theta^\star\| \to \infty",
+                    "math_cause": r"On a quadratic canyon $\frac{1}{2}L\theta^2$, each step multiplies error by $(1 - \eta L)$ — crossing $\eta = 2/L$ turns stable decay into runaway geometric explosion!",
+                    "resolution": "Linear warmup, gradient clipping, normalization layers, and adaptive momentum optimizers (Adam / AdamW) keep every parameter's effective step safely inside the stability zone.",
                 },
             ),
             StoryboardSceneSpec(
@@ -1684,6 +1808,12 @@ def _build_concept_starter_preset(
                 eyebrow="STEP 1 · CURIOSITY HOOK",
                 accent="cyan",
                 concept_goal="Pose the single crisp question this concept solves.",
+                story_aside=StoryAside(
+                    name="Origin Spark",
+                    years="First Breakthrough",
+                    story_kind="origin",
+                    anecdote="Introduce the human puzzle or discoverer right here — never dump all history onto a separate Slide 2!",
+                ),
                 beats=[
                     StoryboardBeatSpec(
                         "b1",
@@ -1693,59 +1823,23 @@ def _build_concept_starter_preset(
                 payload={
                     "question": f"What real problem does {topic or 'this concept'} solve?",
                     "hero_tex": r"f(x; \theta) = \frac{1}{1 + e^{-\theta x}}",
-                    "subtitle": "One concept per step: intuition first, history second, symbols third.",
-                    "era_note": "Replace with your key historical spark or motivating puzzle.",
+                    "subtitle": "Weave human stories and real-world stakes naturally into every step.",
+                    "era_note": "Replace with your motivating puzzle or turning-point discovery.",
                 },
             ),
             StoryboardSceneSpec(
-                id="02_history",
-                template="history_timeline",
-                chapter_title="Historical Roots & Evolution",
-                short_tab="History",
-                eyebrow="STEP 2 · ORIGIN STORY",
-                accent="amber",
-                concept_goal="Ground the idea in the people and breakthroughs that shaped it.",
-                beats=[
-                    StoryboardBeatSpec(
-                        "b1",
-                        "First came the original breakthrough that framed the problem cleanly.",
-                        focus="0",
-                    ),
-                    StoryboardBeatSpec(
-                        "b2",
-                        "Then modern computing scaled the same core idea to real-world systems.",
-                        focus="1",
-                    ),
-                ],
-                payload={
-                    "milestones": [
-                        {
-                            "year": "Origin",
-                            "person": "Pioneer",
-                            "title": "First Discovery",
-                            "detail": "Describe the concrete historical problem that sparked the original formulation.",
-                            "color": "#58C4DD",
-                            "era_tag": "FOUNDATION",
-                        },
-                        {
-                            "year": "Modern Era",
-                            "person": "Modern Systems",
-                            "title": "Scaled Application",
-                            "detail": "Explain how the same core principle powers today's science and AI pipelines.",
-                            "color": "#83C167",
-                            "era_tag": "TODAY",
-                        },
-                    ]
-                },
-            ),
-            StoryboardSceneSpec(
-                id="03_equation",
+                id="02_equation",
                 template="equation_anatomy",
                 chapter_title="Breaking the Equation into Components",
                 short_tab="Anatomy",
-                eyebrow="STEP 3 · EQUATION ANATOMY",
+                eyebrow="STEP 2 · EQUATION ANATOMY",
                 accent="green",
                 concept_goal="Explain each term of the main equation one at a time.",
+                story_aside=StoryAside(
+                    name="Key Insight",
+                    story_kind="eureka",
+                    anecdote="Attach the exact historical breakthrough right next to the symbol or term it unlocked!",
+                ),
                 beats=[
                     StoryboardBeatSpec(
                         "b1",
@@ -1754,7 +1848,7 @@ def _build_concept_starter_preset(
                     ),
                     StoryboardBeatSpec(
                         "b2",
-                        "First, the input signal x enters the model.",
+                        "First, the output y stays bounded cleanly as input x enters.",
                         focus="term_a",
                     ),
                     StoryboardBeatSpec(
@@ -1787,11 +1881,11 @@ def _build_concept_starter_preset(
                 },
             ),
             StoryboardSceneSpec(
-                id="04_dynamics",
+                id="03_dynamics",
                 template="function_dynamics",
                 chapter_title="Live Parameter Dynamics",
                 short_tab="Dynamics",
-                eyebrow="STEP 4 · WATCH IT MOVE",
+                eyebrow="STEP 3 · WATCH IT MOVE",
                 accent="violet",
                 concept_goal="See how turning the key parameter reshapes the curve continuously.",
                 beats=[
@@ -1822,6 +1916,42 @@ def _build_concept_starter_preset(
                     "fill_under": True,
                     "formula_tex": r"\sigma(\theta x) = \frac{1}{1 + e^{-\theta x}}",
                     "insight_note": "One parameter dial turns a gentle probability transition into a crisp binary decision boundary.",
+                },
+            ),
+            StoryboardSceneSpec(
+                id="04_case_study",
+                template="case_study",
+                chapter_title="When the Math Matters: Real-World Triumph or Failure",
+                short_tab="Case Study",
+                eyebrow="STEP 4 · REAL-WORLD STAKES",
+                accent="amber",
+                concept_goal="Ground the math in a verified real-world failure, near-miss, or engineering triumph.",
+                beats=[
+                    StoryboardBeatSpec(
+                        "b1",
+                        "Replace this beat with a concrete real-world incident, surprise, or engineering challenge where this concept was put to the test.",
+                        focus="0",
+                    ),
+                    StoryboardBeatSpec(
+                        "b2",
+                        "Reveal the hidden mathematical mechanism in crisp LaTeX so viewers immediately see WHY it failed or succeeded.",
+                        focus="1",
+                    ),
+                    StoryboardBeatSpec(
+                        "b3",
+                        "Close with the fix or breakthrough that changed how scientists and engineers build systems today.",
+                        focus="2",
+                    ),
+                ],
+                payload={
+                    "story_kind": "triumph",
+                    "incident": "Verified Real-World Failure, Near-Miss, or Breakthrough",
+                    "year": "Year",
+                    "location": "Lab / Mission / Industry",
+                    "what_happened": "Describe the concrete real-world stakes, people, and surprise moment that make the viewer lean in.",
+                    "formula_tex": r"\sigma'(\theta x) = \theta\,\sigma(\theta x)\bigl(1 - \sigma(\theta x)\bigr)",
+                    "math_cause": r"Show the exact mathematical limit or saturation behavior behind what happened (e.g., $\sigma'(\theta x) \to 0$ when $|\theta x| \gg 1$).",
+                    "resolution": "Explain how engineers resolved the pitfall or turned the principle into a lasting triumph.",
                 },
             ),
             StoryboardSceneSpec(
@@ -1916,75 +2046,92 @@ def _build_softmax_3b1b_preset(
                 eyebrow="STEP 1 · THE PUZZLE",
                 accent="cyan",
                 concept_goal="Feel why raw unconstrained logits cannot be read directly as probabilities.",
+                story_aside=StoryAside(
+                    figure_id="bridle",
+                    story_kind="origin",
+                    anecdote="In 1989 at a NATO workshop in Malvern, John Bridle needed speech classifiers to output smooth probabilities instead of hard winner-take-all — and coined 'Softmax'!",
+                ),
                 beats=[
                     StoryboardBeatSpec(
                         "b1",
-                        "At the very tip of an image classifier or a large language model, the network outputs raw scores like two, one, and minus three.",
+                        "At the very tip of a classifier or language model, raw scores like two, one, and minus three can be negative, huge, or sum to zero — the exact snag John Bridle faced in 1989 building neural speech recognizers!",
                     ),
                     StoryboardBeatSpec(
                         "b2",
-                        "Those numbers can be negative, huge, or sum to zero — so how do we turn them smoothly into clean probabilities that always add up to one hundred percent?",
+                        "How do you turn those wild raw scores smoothly into clean probabilities that always add up to one hundred percent?",
                     ),
                 ],
                 payload={
                     "question": "How do you turn ANY vector of raw scores z = [2.0, 1.0, 0.0] into clean, differentiable probabilities?",
                     "hero_tex": r"p_i \;=\; \frac{e^{z_i / T}}{\sum_{j=1}^{K} e^{z_j / T}}",
-                    "subtitle": "Let's unpack the history, every single piece of this equation, and watch Temperature move it live.",
+                    "subtitle": "Let's define every symbol, trace Boltzmann's physics surprise, and watch Temperature move it live.",
                     "era_note": "A 150-year bridge from 19th-century thermodynamics to Transformer attention.",
                 },
             ),
             StoryboardSceneSpec(
-                id="02_history",
-                template="history_timeline",
-                chapter_title="150 Years of Softmax: Boltzmann to FlashAttention",
-                short_tab="History",
-                eyebrow="STEP 2 · HISTORICAL LINEAGE",
+                id="02_notation",
+                template="equation_notation",
+                chapter_title="Every Symbol in Softmax — And Why T Means Temperature",
+                short_tab="Notation",
+                eyebrow="STEP 2 · NOTATION & PHYSICS ORIGIN",
                 accent="amber",
-                concept_goal="Trace why the exact same formula appeared in physics, neuroscience, and LLMs.",
+                concept_goal="Define every symbol in Softmax and reveal its 1868 statistical-physics origin right where T enters.",
+                story_aside=StoryAside(
+                    figure_id="boltzmann",
+                    story_kind="eureka",
+                    anecdote="In 1868 Vienna, Ludwig Boltzmann wrote this exact exponential ratio for gas molecule energies — giving AI its Temperature symbol $T$!",
+                ),
                 beats=[
                     StoryboardBeatSpec(
                         "b1",
-                        "Long before computers, Ludwig Boltzmann wrote this exact exponential ratio in 1868 to describe the energy probabilities of gas molecules — which is why we still call T Temperature!",
-                        focus="0",
+                        "Before dissecting the algebra, let's define every single symbol — and uncover a surprise straight from 1868 Vienna!",
+                        focus=None,
                     ),
                     StoryboardBeatSpec(
                         "b2",
-                        "Over a century later in 1989, John Bridle brought the formula into neural networks and coined the name Softmax — a smooth, differentiable version of argmax.",
-                        focus="1",
+                        "Raw logit score z sub i enters from the network, and output p sub i is the normalized probability assigned to class i.",
+                        focus="0",
                     ),
                     StoryboardBeatSpec(
                         "b3",
-                        "In 2017, Transformers placed Softmax at the heart of self-attention, and in 2022 FlashAttention computed it in a single streaming SRAM pass!",
+                        "And why is the sharpness dial called T for Temperature? Because Ludwig Boltzmann derived this exact ratio in 1868 for hot and cold gas molecules!",
                         focus="2",
                     ),
                 ],
                 payload={
-                    "milestones": [
+                    "equation_name": "SOFTMAX & BOLTZMANN TEMPERATURE",
+                    "formula_tex": r"p_i \;=\; \frac{e^{z_i / T}}{\sum_{j=1}^{K} e^{z_j / T}}",
+                    "subtitle": r"Every symbol below connects directly to Boltzmann's 1868 distribution $p_i \propto e^{-E_i/(kT)}$.",
+                    "notation": [
                         {
-                            "year": "1868",
-                            "person": "Ludwig Boltzmann",
-                            "title": "Boltzmann Distribution",
-                            "detail": "Derived p_i proportional to exp(-E_i / kT) for gas particles in thermal equilibrium — the literal origin of the Temperature parameter T!",
-                            "color": "#58C4DD",
-                            "era_tag": "STATISTICAL PHYSICS",
+                            "symbol_tex": r"p_i",
+                            "name": "Class Probability",
+                            "meaning": r"Normalized share for class $i$, strictly inside $(0, 1)$ with $\sum_i p_i = 1$.",
+                            "domain": "0 < p < 1",
+                            "color": "#5CD0B3",
                         },
                         {
-                            "year": "1989",
-                            "person": "John S. Bridle",
-                            "title": "Coined 'Softmax'",
-                            "detail": "Introduced probabilistic multi-class neural outputs so classifiers could train end-to-end with cross-entropy loss and smooth gradients.",
-                            "color": "#F7D060",
-                            "era_tag": "NEURAL NETWORKS",
-                        },
-                        {
-                            "year": "2017–2022",
-                            "person": "Attention & FlashAttention",
-                            "title": "AI's Routing Engine",
-                            "detail": "Softmax turns token dot-products into attention weights; Online Safe Softmax fuses it into fast GPU SRAM tiles.",
+                            "symbol_tex": r"z_i",
+                            "name": "Raw Logit Score",
+                            "meaning": "Unbounded pre-activation score emitted by the final linear layer.",
+                            "domain": "z ∈ ℝ",
                             "color": "#83C167",
-                            "era_tag": "MODERN LLMS",
                         },
-                    ]
+                        {
+                            "symbol_tex": r"T",
+                            "name": "Temperature Dial",
+                            "meaning": "Boltzmann's 1868 thermostat: low $T$ freezes on the winner; high $T$ melts toward uniform.",
+                            "domain": "T > 0",
+                            "color": "#F7D060",
+                        },
+                        {
+                            "symbol_tex": r"K",
+                            "name": "Total Classes",
+                            "meaning": "Number of competing choices summed inside the denominator partition.",
+                            "domain": "K ≥ 2",
+                            "color": "#58C4DD",
+                        },
+                    ],
                 },
             ),
             StoryboardSceneSpec(
@@ -1998,22 +2145,22 @@ def _build_softmax_3b1b_preset(
                 beats=[
                     StoryboardBeatSpec(
                         "b1",
-                        "Never memorize an equation as one monolith — let's pull Softmax apart into four color-coded pieces.",
-                        focus=None,
+                        "Pull Softmax apart into four color-coded roles — starting with the bounded output probability p sub i on the left.",
+                        focus="prob_out",
                     ),
                     StoryboardBeatSpec(
                         "b2",
-                        "First, the numerator e to the z_i guarantees every score becomes strictly positive while amplifying the winner exponentially.",
+                        "The numerator e to the z_i guarantees every score becomes strictly positive while amplifying the winner exponentially.",
                         focus="exp_num",
                     ),
                     StoryboardBeatSpec(
                         "b3",
-                        "Second, the denominator sums every class exponential — physicists call it the partition function — normalizing the vector so all probabilities add up to exactly one.",
+                        "The denominator sums every class exponential — physicists call it the partition function — normalizing all probabilities to sum to one.",
                         focus="denom",
                     ),
                     StoryboardBeatSpec(
                         "b4",
-                        "Third, dividing logits by Temperature T lets us smoothly tune confidence from razor-sharp argmax to flat uniform exploration!",
+                        "And dividing logits by Temperature T smoothly tunes confidence from razor-sharp argmax to creative exploration!",
                         focus="temp_t",
                     ),
                 ],
@@ -2067,7 +2214,8 @@ def _build_softmax_3b1b_preset(
                 concept_goal="Experience continuous temperature scaling on fixed logits z = [2.0, 1.0, 0.0].",
                 story_aside=StoryAside(
                     figure_id="boltzmann",
-                    anecdote="Why is it called 'Temperature'? Boltzmann showed hot gas molecules explore high energies freely while cold gas freezes into the lowest state!",
+                    story_kind="eureka",
+                    anecdote="Boltzmann battled skeptical physicists who doubted atoms even existed — yet his temperature law now tunes every modern LLM!",
                 ),
                 beats=[
                     StoryboardBeatSpec(
@@ -2109,20 +2257,26 @@ def _build_softmax_3b1b_preset(
             StoryboardSceneSpec(
                 id="05_safe_derivation",
                 template="equation_derivation",
-                chapter_title="Safe Softmax: Why Subtracting max(z) Never Changes the Answer",
+                chapter_title="Safe Softmax: Why Subtracting max(z) Saves FP16 Training",
                 short_tab="Safe Math",
-                eyebrow="STEP 5 · STEP-BY-STEP DERIVATION",
+                eyebrow="STEP 5 · REAL OVERFLOW FAILURE & ALGEBRAIC FIX",
                 accent="red",
-                concept_goal="Derive the numerical max-shift trick in three clean algebraic steps.",
+                concept_goal="Derive the numerical max-shift trick that prevents catastrophic FP16 NaN crashes.",
+                story_aside=StoryAside(
+                    name="FP16 NaN Crash",
+                    years="Mixed-Precision AI",
+                    story_kind="failure",
+                    anecdote=r"In FP16, max value is $65{,}504$ — so $\exp(12) \approx 162{,}755$ overflows to $\infty/\infty = \mathrm{NaN}$ and wrecks naive LLM training!",
+                ),
                 beats=[
                     StoryboardBeatSpec(
                         "b1",
-                        "In 16-bit float, exp of just twelve already overflows to infinity! Let's fix it using pure algebra.",
+                        "Here is a real failure that crashed countless early 16-bit GPU runs: in FP16, e to the twelve already overflows past sixty-five thousand straight to NaN!",
                         focus="0",
                     ),
                     StoryboardBeatSpec(
                         "b2",
-                        "Multiply top and bottom by e to the minus m, where m is the maximum logit — multiplying by one changes nothing!",
+                        "Multiply top and bottom by e to the minus m, where m is the maximum logit — multiplying by one changes nothing mathematically!",
                         focus="1",
                     ),
                     StoryboardBeatSpec(
@@ -2140,15 +2294,15 @@ def _build_softmax_3b1b_preset(
                             "highlight_note": "Danger: z = [1002, 1001, 1000] -> exp(z) = [inf, inf, inf] -> NaN!",
                         },
                         {
-                            "title": "Multiply Top & Bottom by e^{-m}",
-                            "reason": "Let m = max(z); factor e^{-m} / e^{-m} = 1",
+                            "title": "Multiply Top & Bottom by e⁻ᵐ",
+                            "reason": "Let m = max(z); factor e⁻ᵐ / e⁻ᵐ = 1",
                             "tex": r"p_i \;=\; \frac{e^{-m}\, e^{z_i}}{e^{-m} \sum_{j=1}^{K} e^{z_j}}",
                             "accent": "#F7D060",
                             "highlight_note": "Shift invariance: adding any constant to every logit cancels identically.",
                         },
                         {
                             "title": "Safe Softmax Identity",
-                            "reason": "Combine powers: e^{-m} e^{z_i} = e^{z_i - m}",
+                            "reason": "Combine powers into zᵢ − m ≤ 0",
                             "tex": r"p_i \;=\; \frac{e^{z_i - m}}{\sum_{j=1}^{K} e^{z_j - m}} \qquad (z_i - m \leq 0)",
                             "accent": "#83C167",
                             "highlight_note": "Every exponential lies in (0, 1] and denominator >= 1.0 -> ZERO overflow, ZERO NaN!",
@@ -2161,13 +2315,20 @@ def _build_softmax_3b1b_preset(
                 template="summary_takeaways",
                 chapter_title="Softmax Master Reference & 3 Golden Rules",
                 short_tab="Summary",
-                eyebrow="STEP 6 · TAKEAWAY",
+                eyebrow="STEP 6 · MODERN TRIUMPH & TAKEAWAY",
                 accent="teal",
                 concept_goal="Leave the viewer with one unified mental model and three bug-free coding habits.",
+                story_aside=StoryAside(
+                    name="FlashAttention",
+                    years="2022",
+                    location="Stanford",
+                    story_kind="triumph",
+                    anecdote="Streaming Safe Softmax inside fast GPU SRAM cut Transformer memory from quadratic to linear — unlocking long-context LLMs!",
+                ),
                 beats=[
                     StoryboardBeatSpec(
                         "b1",
-                        "From Boltzmann's 1868 thermodynamics to FlashAttention, Softmax is one simple idea: exponentiate, shift by the max for safety, and normalize by the sum. Thanks for watching!",
+                        "From Boltzmann's 1868 thermodynamics to 2022 FlashAttention running Safe Softmax inside GPU SRAM, it is one unified idea: shift by the max, exponentiate, and normalize!",
                     )
                 ],
                 payload={
@@ -2314,6 +2475,7 @@ __all__ = [
     "HistoricalFigure",
     "SUPPORTED_EXPLAINER_PALETTES",
     "SUPPORTED_EXPLAINER_TEMPLATES",
+    "SUPPORTED_STORY_KINDS",
     "StoryAside",
     "StoryboardBeatSpec",
     "StoryboardSceneSpec",

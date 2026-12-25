@@ -1733,3 +1733,230 @@ def test_frame_density_raw_math_and_notation_linters() -> None:
     )
     assert bespoke_audit["crowded_scenes"] == 1
     assert any(">175" in w for w in bespoke_audit["warnings"])
+
+
+def test_woven_storytelling_case_study_anti_history_dump_and_presets(
+    tmp_path: Path,
+) -> None:
+    kit.ensure_offscreen_qt_app()
+    from qtpy import QtCore, QtGui
+
+    from annolid.domain.explainer_video import (
+        SUPPORTED_STORY_KINDS,
+        StoryAside,
+    )
+    from annolid.gui.widgets.explainer_video_studio_dialog import (
+        _default_payload_for_template,
+    )
+
+    # 1. All 4 built-in presets weave stories naturally with ZERO isolated history dumps
+    #    and ZERO validation warnings!
+    for preset_id in (
+        "softmax_3b1b",
+        "linear_transform",
+        "gradient_descent",
+        "concept_starter",
+    ):
+        spec = build_explainer_preset(preset_id)
+        audit = validate_explainer_storyboard(spec)
+        assert audit.ok, f"Preset {preset_id} errors: {audit.errors}"
+        assert audit.warnings == [], (
+            f"Preset {preset_id} unexpected warnings: {audit.warnings}"
+        )
+        assert audit.stats["isolated_history_dump"] is False
+        assert audit.stats["has_woven_story"] is True
+        assert audit.stats["has_case_study_or_stakes"] is True
+        assert not any(sc.template == "history_timeline" for sc in spec.scenes), (
+            f"Preset {preset_id} should weave history instead of dumping history_timeline"
+        )
+        # Render every scene cleanly (including case_study and overlap-safe story_aside headers)
+        for s_idx in range(len(spec.scenes)):
+            fr = render_storyboard_frame_qimage(spec, s_idx, 1.8)
+            assert not fr.isNull() and fr.width() == 1920 and fr.height() == 1080
+
+    # 2. Isolated history_timeline dump triggers clear anti-history-dump warning
+    dump_spec = ExplainerStoryboardSpec(
+        title="History Dump Anti-Pattern",
+        scenes=[
+            StoryboardSceneSpec(
+                id="01_hook",
+                template="title_hook",
+                chapter_title="Hook",
+                short_tab="Hook",
+                concept_goal="Pose puzzle.",
+                beats=[StoryboardBeatSpec("b1", "Why does this matrix trick matter?")],
+                payload={"question": "Why does this work?"},
+            ),
+            StoryboardSceneSpec(
+                id="02_history",
+                template="history_timeline",
+                chapter_title="All History In One Slide",
+                short_tab="History",
+                concept_goal="Dump timeline.",
+                beats=[StoryboardBeatSpec("b1", "Everyone invented things long ago.")],
+                payload={
+                    "milestones": [
+                        {
+                            "year": "1850",
+                            "person": "Pioneer",
+                            "title": "Start",
+                            "detail": "First work.",
+                        }
+                    ]
+                },
+            ),
+            StoryboardSceneSpec(
+                id="03_dyn",
+                template="linear_transform",
+                chapter_title="Warp",
+                short_tab="Warp",
+                concept_goal="Show warp.",
+                beats=[StoryboardBeatSpec("b1", "Watch the grid move.")],
+                payload={"matrix": [[1.0, 0.5], [0.0, 1.0]]},
+            ),
+            StoryboardSceneSpec(
+                id="04_sum",
+                template="summary_takeaways",
+                chapter_title="Summary",
+                short_tab="Summary",
+                concept_goal="Wrap up.",
+                beats=[StoryboardBeatSpec("b1", "Keep this in mind.")],
+                payload={"golden_rules": [{"title": "Rule", "detail": "Remember."}]},
+            ),
+        ],
+    )
+    dump_audit = validate_explainer_storyboard(dump_spec)
+    assert dump_audit.ok
+    assert dump_audit.stats["isolated_history_dump"] is True
+    assert dump_audit.stats["has_case_study_or_stakes"] is False
+    dump_warns = "\n".join(dump_audit.warnings)
+    assert "isolated 'history_timeline' slide" in dump_warns
+    assert (
+        "real-world failure, near-miss, rivalry, or engineering triumph" in dump_warns
+    )
+
+    # Bespoke audit_scene_beats also flags front-loaded Slide-2 history dumps
+    bespoke_dump = kit.audit_scene_beats(
+        [
+            kit.ExplainerSceneSpec(
+                "01_hook", "Hook", "Hook", [kit.BeatSpec("b1", "Why?")]
+            ),
+            kit.ExplainerSceneSpec(
+                "02_history",
+                "History",
+                "History",
+                [kit.BeatSpec("b1", "Timeline dump.")],
+                step_kind="history_timeline",
+            ),
+            kit.ExplainerSceneSpec(
+                "03_lab", "Lab", "Lab", [kit.BeatSpec("b1", "Move.")]
+            ),
+            kit.ExplainerSceneSpec(
+                "04_end", "End", "End", [kit.BeatSpec("b1", "Done.")]
+            ),
+        ]
+    )
+    assert any("standalone history slide" in n for n in bespoke_dump["story_notes"])
+
+    # 3. StoryAside(story_kind=..., badge=...) round-trip + draw_case_study_card +
+    #    case_study with archival image plate
+    aside = StoryAside(
+        name="Apollo 11",
+        years="July 1969",
+        story_kind="near_miss",
+        badge="NEAR MISS · APOLLO 11",
+        anecdote=r"$\det(\mathbf{J}) \to 0$ nearly locked Columbia's inertial platform!",
+    )
+    rt_aside = StoryAside.from_dict(aside.to_dict())
+    assert rt_aside.story_kind == "near_miss"
+    assert rt_aside.badge == "NEAR MISS · APOLLO 11"
+    assert set(SUPPORTED_STORY_KINDS) == set(kit.STORY_KIND_STYLES.keys())
+
+    # Render case_study with a real local archival image plate
+    img_path = tmp_path / "case_plate.png"
+    sample_img = QtGui.QImage(320, 240, QtGui.QImage.Format_RGB888)
+    sample_img.fill(QtGui.QColor("#1A2B45"))
+    assert sample_img.save(str(img_path))
+
+    cs_payload = _default_payload_for_template("case_study")
+    cs_payload["picture_path"] = str(img_path)
+    cs_payload["quote"] = "How about sending me a fourth gimbal for Christmas?"
+    cs_payload["quote_attribution"] = "Michael Collins (1969)"
+    cs_spec = ExplainerStoryboardSpec(
+        title="Case Study Plate Test",
+        scenes=[
+            StoryboardSceneSpec(
+                id="01_cs",
+                template="case_study",
+                chapter_title="When a Singular Matrix Threatened Lunar Orbit",
+                short_tab="Case Study",
+                concept_goal="Show stakes, math cause, and fix.",
+                story_aside=aside,
+                beats=[
+                    StoryboardBeatSpec("b1", "Stakes beat.", focus="0"),
+                    StoryboardBeatSpec("b2", "Math cause beat.", focus="1"),
+                    StoryboardBeatSpec("b3", "Fix beat.", focus="2"),
+                ],
+                payload=cs_payload,
+            )
+        ],
+    )
+    cs_audit = validate_explainer_storyboard(cs_spec)
+    assert cs_audit.ok
+    assert cs_audit.stats["has_case_study_or_stakes"] is True
+    cs_frame = render_storyboard_frame_qimage(cs_spec, 0, 2.2)
+    assert (
+        not cs_frame.isNull() and cs_frame.width() == 1920 and cs_frame.height() == 1080
+    )
+
+    # Direct draw_case_study_card + draw_story_cameo(story_kind=...) smoke test
+    canvas = QtGui.QImage(1920, 1080, QtGui.QImage.Format_RGB888)
+    p = QtGui.QPainter(canvas)
+    try:
+        pal = kit.THREE_BLUE_ONE_BROWN_PALETTE
+        kit.draw_board_background(p, palette=pal)
+        kit.draw_scene_header_with_cameo(
+            p,
+            "CASE STUDY TEST",
+            "Testing Outcome Cameo Header",
+            pal.red,
+            1,
+            3,
+            cameo_name="FP16 Crash",
+            cameo_anecdote=r"$\exp(12)$ overflows FP16 to $\mathrm{NaN}$!",
+            cameo_story_kind="failure",
+            palette=pal,
+        )
+        rects = kit.draw_case_study_card(
+            p,
+            QtCore.QRectF(96.0, 224.0, 1728.0, 720.0),
+            "Mixed-Precision Softmax Overflow",
+            "Early FP16 training runs hit sudden NaN spikes when raw logits grew past 12.",
+            story_kind="failure",
+            year="Mixed Precision",
+            location="GPU Kernels",
+            formula_tex=r"p_i = \frac{e^{z_i - m}}{\sum_j e^{z_j - m}}",
+            math_cause=r"In FP16, $e^{12} > 65{,}504$ overflows to $\infty / \infty = \mathrm{NaN}$.",
+            resolution=r"Subtracting $m = \max(z)$ keeps every exponent $\le 0$ with zero overflow.",
+            active_stage=1,
+            palette=pal,
+        )
+        assert len(rects) == 3
+
+        # Derivation steps that already begin with 'Step N' must not get duplicated prefixes
+        kit.draw_equation_derivation(
+            p,
+            QtCore.QRectF(96.0, 224.0, 1728.0, 500.0),
+            [
+                kit.DerivationStep(
+                    r"\langle f - \hat{f}, \phi_k \rangle = 0",
+                    "Step 1 · Orthogonal Shadow",
+                    "Error is 90° to every ϕₖ",
+                )
+            ],
+            active_idx=0,
+            palette=pal,
+        )
+    finally:
+        p.end()
+    assert not canvas.isNull()

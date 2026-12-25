@@ -13,6 +13,7 @@ from typing import Any, Sequence
 from annolid.services.explainer_motion_core import (
     HistoryMilestone,
     _resolve_palette,
+    _safe_uppercase_badge,
     draw_beat_stepper,
     draw_callout_banner,
     draw_text_box,
@@ -24,6 +25,35 @@ from annolid.services.explainer_motion_core import (
 # ---------------------------------------------------------------------------
 # 10. Woven Historical Storytelling: Portraits, Archival Plates & Story Cameos
 # ---------------------------------------------------------------------------
+
+STORY_KIND_STYLES: dict[str, tuple[str, str]] = {
+    "origin": ("ORIGIN", "amber"),
+    "eureka": ("EUREKA", "cyan"),
+    "failure": ("REAL FAILURE", "red"),
+    "triumph": ("TRIUMPH", "green"),
+    "near_miss": ("NEAR MISS", "amber"),
+    "rivalry": ("RIVALRY", "violet"),
+    "paradox": ("PARADOX", "cyan"),
+}
+
+
+def _resolve_story_kind_style(
+    story_kind: str,
+    accent: str | None,
+    palette: Any,
+) -> tuple[str, str]:
+    """Return ``(badge_prefix, accent_hex)`` for a story kind + optional accent override."""
+    kind = str(story_kind or "").strip().lower()
+    prefix, pal_attr = STORY_KIND_STYLES.get(kind, ("", "amber"))
+    if accent:
+        raw = str(accent).strip()
+        if raw.startswith("#"):
+            return prefix, raw
+        if hasattr(palette, raw):
+            return prefix, str(getattr(palette, raw))
+        return prefix, raw
+    return prefix, str(getattr(palette, pal_attr, "#F7D060"))
+
 
 _STORY_IMAGE_CACHE: dict[str, Any] = {}
 
@@ -401,20 +431,22 @@ def draw_story_cameo(
     years: str = "",
     location: str = "",
     image_path: str | Path | None = None,
-    accent: str = "#F7D060",
+    accent: str | None = None,
     badge: str = "",
+    story_kind: str = "",
     progress: float = 1.0,
     x_bias: float = 0.50,
     y_bias: float = 0.36,
     portrait_zoom: float = 1.06,
     palette: Any = None,
 ) -> Any:
-    """Draw a compact woven human-story cameo strip that pairs naturally with live math/plots."""
+    """Draw a compact woven human-story or failure/triumph cameo strip inside any scene."""
     from qtpy import QtCore
 
     from annolid.services.explainer_video_board import draw_card, draw_pill
 
     pal = _resolve_palette(palette)
+    kind_prefix, resolved_acc = _resolve_story_kind_style(story_kind, accent, pal)
     u = smooth(progress)
     if u <= 0.01:
         return rect
@@ -428,11 +460,11 @@ def draw_story_cameo(
         box,
         fill=pal.panel,
         fill_alpha=0.94,
-        border=accent,
-        border_alpha=0.80,
+        border=resolved_acc,
+        border_alpha=0.82,
         border_w=1.8,
         radius=16.0,
-        glow=accent,
+        glow=resolved_acc,
         palette=pal,
     )
 
@@ -448,7 +480,7 @@ def draw_story_cameo(
         years=years,
         location=location,
         image_path=image_path,
-        accent=accent,
+        accent=resolved_acc,
         progress=1.0,
         show_label=False,
         x_bias=x_bias,
@@ -459,31 +491,38 @@ def draw_story_cameo(
 
     tx = med_cx + r + 18.0
     tw = max(120.0, box.right() - tx - 18.0)
-    hdr_tag = badge or " · ".join(x for x in (name, years, location) if x)
-    compact = box.height() < 105.0
+    base_tag = badge or " · ".join(x for x in (name, years, location) if x)
+    if kind_prefix and kind_prefix not in base_tag.upper():
+        hdr_tag = f"{kind_prefix} · {base_tag}" if base_tag else kind_prefix
+    else:
+        hdr_tag = base_tag
+    compact = box.height() < 130.0
     pill_y = box.top() + (22.0 if compact else 28.0)
-    draw_pill(
+    pill_rect = draw_pill(
         p,
         tx,
         pill_y,
-        hdr_tag,
-        bg=accent,
+        _safe_uppercase_badge(hdr_tag),
+        bg=resolved_acc,
         bg_alpha=0.20,
-        border=accent,
-        fg=accent,
+        border=resolved_acc,
+        fg=resolved_acc,
         font_size=12 if compact else 13,
         pad_x=12.0,
         pad_y=3.0 if compact else 4.0,
         align_left=True,
+        max_width=tw,
         palette=pal,
     )
-    body_top = pill_y + (16.0 if compact else 22.0)
+    body_top = float(pill_rect.bottom()) + (4.0 if compact else 8.0)
     draw_text_box(
         p,
-        QtCore.QRectF(tx, body_top, tw, max(24.0, box.bottom() - body_top - 8.0)),
+        QtCore.QRectF(tx, body_top, tw, max(28.0, box.bottom() - body_top - 6.0)),
         anecdote,
         size=14 if compact else 17,
         color=pal.text if compact else pal.subtext,
+        valign="center",
+        parse_math=True,
         palette=pal,
     )
     p.restore()
@@ -594,6 +633,7 @@ def draw_scene_header_with_cameo(
     cameo_face: tuple[float, float, float] = (0.50, 0.36, 1.06),
     cameo_accent: str | None = None,
     cameo_badge: str = "",
+    cameo_story_kind: str = "",
     cameo_progress: float = 1.0,
     palette: Any = None,
 ) -> None:
@@ -616,11 +656,11 @@ def draw_scene_header_with_cameo(
         p, 180.0, 184.0, active_beat, total_beats, accent=accent, palette=pal
     )
     fx, fy, fz = cameo_face
-    c_acc = cameo_accent or accent
+    c_acc = cameo_accent or (None if cameo_story_kind else accent)
     tag = cameo_badge or " · ".join(x for x in (cameo_years, cameo_name) if x)
     draw_story_cameo(
         p,
-        QtCore.QRectF(1296.0, 88.0, 548.0, 106.0),
+        QtCore.QRectF(1284.0, 82.0, 560.0, 114.0),
         cameo_name,
         cameo_anecdote,
         years=cameo_years,
@@ -628,12 +668,207 @@ def draw_scene_header_with_cameo(
         image_path=cameo_image,
         accent=c_acc,
         badge=tag,
+        story_kind=cameo_story_kind,
         progress=cameo_progress,
         x_bias=fx,
         y_bias=fy,
         portrait_zoom=fz,
         palette=pal,
     )
+
+
+def draw_case_study_card(
+    p: Any,
+    rect: Any,
+    incident: str,
+    what_happened: str,
+    *,
+    story_kind: str = "failure",
+    year: str = "",
+    location: str = "",
+    formula_tex: str = "",
+    math_cause: str = "",
+    resolution: str = "",
+    active_stage: int = 2,
+    p_stakes: float = 1.0,
+    p_math: float = 1.0,
+    p_resolution: float = 1.0,
+    accent: str | None = None,
+    palette: Any = None,
+) -> list[Any]:
+    """Render a 3-act real-world failure, near-miss, rivalry, or triumph case study card.
+
+    Reveals three clean, spacious bands synced to beats:
+    1. **What Happened / The Stakes** (human setting, year, real-world tension)
+    2. **The Hidden Math Mechanism** (STIX LaTeX equation + causal intuition)
+    3. **The Fix / Lesson** (what engineering solution or breakthrough followed)
+    """
+    from qtpy import QtCore
+
+    from annolid.services.explainer_video_board import draw_card, draw_pill
+
+    pal = _resolve_palette(palette)
+    kind_prefix, kind_acc = _resolve_story_kind_style(story_kind, accent, pal)
+    u0 = smooth(p_stakes)
+    u1 = smooth(p_math)
+    u2 = smooth(p_resolution)
+    if u0 <= 0.01:
+        return []
+
+    rx = float(rect.left())
+    ry = float(rect.top())
+    rw = float(rect.width())
+    rh = float(rect.height())
+
+    acts: list[tuple[str, str, str, float, str]] = [
+        (
+            " · ".join(x for x in (kind_prefix or "CASE STUDY", year, location) if x),
+            incident,
+            what_happened,
+            u0,
+            kind_acc,
+        )
+    ]
+    if formula_tex or math_cause:
+        acts.append(
+            (
+                "THE HIDDEN MATH MECHANISM",
+                "",
+                math_cause,
+                u1,
+                pal.cyan,
+            )
+        )
+    if resolution:
+        res_col = (
+            pal.green
+            if str(story_kind or "").lower() in ("failure", "near_miss", "triumph")
+            else pal.amber
+        )
+        acts.append(
+            (
+                "THE FIX & ENGINEERING LESSON"
+                if str(story_kind or "").lower() in ("failure", "near_miss")
+                else "WHY THIS BREAKTHROUGH LASTED",
+                "",
+                resolution,
+                u2,
+                res_col,
+            )
+        )
+
+    gap = 18.0
+    n_acts = len(acts)
+    weights = [1.05, 1.30 if formula_tex else 1.0, 0.95][:n_acts]
+    w_sum = sum(weights)
+    avail_h = max(180.0, rh - gap * max(0, n_acts - 1))
+
+    out_rects: list[Any] = []
+    cur_y = ry
+    for idx, (badge_txt, headline, body, prog, col) in enumerate(acts):
+        bh = avail_h * (weights[idx] / w_sum)
+        box = QtCore.QRectF(rx, cur_y, rw, bh)
+        out_rects.append(box)
+        cur_y += bh + gap
+        if prog <= 0.01:
+            continue
+
+        is_cur = idx == min(max(0, int(active_stage)), n_acts - 1)
+        alpha = prog * (1.0 if is_cur else 0.78)
+        dy = (1.0 - prog) * 12.0
+        b_draw = box.translated(0.0, dy)
+
+        p.save()
+        p.setOpacity(p.opacity() * alpha)
+        draw_card(
+            p,
+            b_draw,
+            fill=pal.panel_alt if is_cur else pal.panel,
+            fill_alpha=0.95,
+            border=col if is_cur else pal.border,
+            border_alpha=0.95 if is_cur else 0.72,
+            border_w=2.3 if is_cur else 1.5,
+            radius=18.0,
+            glow=col if is_cur else None,
+            palette=pal,
+        )
+        inner_x = b_draw.left() + 22.0
+        inner_w = b_draw.width() - 44.0
+        pill_r = draw_pill(
+            p,
+            inner_x,
+            b_draw.top() + 26.0,
+            _safe_uppercase_badge(badge_txt),
+            bg=col,
+            bg_alpha=0.20,
+            border=col,
+            fg=col,
+            font_size=13,
+            pad_x=13.0,
+            pad_y=4.0,
+            align_left=True,
+            max_width=inner_w,
+            palette=pal,
+        )
+        y_ptr = pill_r.bottom() + 8.0
+
+        if headline:
+            draw_text_box(
+                p,
+                QtCore.QRectF(inner_x, y_ptr, inner_w, 34.0),
+                headline,
+                size=21,
+                bold=True,
+                color="#FFFFFF" if is_cur else pal.text,
+                valign="center",
+                wrap=False,
+                parse_math=True,
+                palette=pal,
+            )
+            y_ptr += 36.0
+
+        if idx == 1 and formula_tex:
+            eq_h = max(72.0, min(116.0, (b_draw.bottom() - y_ptr) * 0.48))
+            eq_r = QtCore.QRectF(inner_x, y_ptr, inner_w, eq_h)
+            draw_card(
+                p,
+                eq_r,
+                fill=pal.bg_top,
+                fill_alpha=0.92,
+                border=col,
+                border_alpha=0.55,
+                border_w=1.4,
+                radius=12.0,
+                palette=pal,
+            )
+            draw_write_latex(
+                p,
+                eq_r.center().x(),
+                eq_r.center().y(),
+                formula_tex,
+                progress=prog,
+                font_size=26,
+                color="#FFFFFF",
+                max_width=eq_r.width() - 36.0,
+                max_height=eq_r.height() - 18.0,
+                spark_color=col,
+            )
+            y_ptr = eq_r.bottom() + 10.0
+
+        rem_h = max(28.0, b_draw.bottom() - y_ptr - 10.0)
+        if body:
+            draw_text_box(
+                p,
+                QtCore.QRectF(inner_x, y_ptr, inner_w, rem_h),
+                body,
+                size=18 if rem_h >= 78.0 else 16,
+                color=pal.text if is_cur else pal.subtext,
+                valign="center",
+                parse_math=True,
+                palette=pal,
+            )
+        p.restore()
+    return out_rects
 
 
 # ---------------------------------------------------------------------------
@@ -928,7 +1163,9 @@ def draw_history_timeline(
 
 
 __all__ = [
+    "STORY_KIND_STYLES",
     "draw_archival_plate",
+    "draw_case_study_card",
     "draw_history_timeline",
     "draw_portrait_medallion",
     "draw_quote_ribbon",

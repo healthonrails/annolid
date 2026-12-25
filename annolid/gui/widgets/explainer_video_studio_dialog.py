@@ -32,6 +32,7 @@ from annolid.domain.explainer_video import (
     ExplainerStoryboardSpec,
     SUPPORTED_EXPLAINER_PALETTES,
     SUPPORTED_EXPLAINER_TEMPLATES,
+    SUPPORTED_STORY_KINDS,
     StoryAside,
     StoryboardBeatSpec,
     StoryboardSceneSpec,
@@ -83,6 +84,19 @@ def _default_payload_for_template(template: str) -> dict[str, Any]:
             "quote_attribution": "Pierre Bouguer, Essai d'optique (1729, paraphrased)",
             "formula_tex": r"\frac{I_n}{I_0} \;=\; f^{\,n}",
             "math_note": "Multiplicative dimming across identical glass layers directly motivates exponential decay!",
+        }
+    if template == "case_study":
+        return {
+            "story_kind": "failure",
+            "incident": "Real-World Engineering Failure or Breakthrough",
+            "year": "1969",
+            "location": "Mission Control / Lab",
+            "what_happened": "Describe the concrete real-world stakes, people, and tense turning point that make viewers care.",
+            "formula_tex": r"\det(\mathbf{J}) = 0 \;\Longrightarrow\; \text{Singular Collapse}",
+            "math_cause": r"Explain the exact mathematical mechanism behind what failed or succeeded (e.g., $\det(\mathbf{J}) \to 0$).",
+            "resolution": "Share how engineers fixed the problem or turned the insight into a lasting triumph.",
+            "quote": "",
+            "quote_attribution": "",
         }
     if template == "history_timeline":
         return {
@@ -558,16 +572,25 @@ class ExplainerVideoStudioWidget(QtWidgets.QWidget):
 
         form.addWidget(QtWidgets.QLabel("Story Cameo:", right), 4, 0)
         self.story_name_edit = QtWidgets.QLineEdit(right)
-        self.story_name_edit.setPlaceholderText("Scientist & year (optional)")
+        self.story_name_edit.setPlaceholderText(
+            "Scientist / Incident & year (optional)"
+        )
         self.story_name_edit.editingFinished.connect(self._apply_scene_edits)
         form.addWidget(self.story_name_edit, 4, 1)
 
         self.story_anecdote_edit = QtWidgets.QLineEdit(right)
         self.story_anecdote_edit.setPlaceholderText(
-            "Woven life / discovery anecdote embedded into this scene"
+            "Woven origin, failure, or triumph anecdote embedded into this scene"
         )
         self.story_anecdote_edit.editingFinished.connect(self._apply_scene_edits)
-        form.addWidget(self.story_anecdote_edit, 4, 2, 1, 2)
+        form.addWidget(self.story_anecdote_edit, 4, 2)
+
+        self.story_kind_combo = QtWidgets.QComboBox(right)
+        self.story_kind_combo.addItem("Kind: auto", "")
+        for skind in SUPPORTED_STORY_KINDS:
+            self.story_kind_combo.addItem(skind.replace("_", " ").title(), skind)
+        self.story_kind_combo.currentIndexChanged.connect(self._apply_scene_edits)
+        form.addWidget(self.story_kind_combo, 4, 3)
 
         form.addWidget(QtWidgets.QLabel("Portrait / Plate:", right), 5, 0)
         self.story_image_edit = QtWidgets.QLineEdit(right)
@@ -889,6 +912,10 @@ class ExplainerVideoStudioWidget(QtWidgets.QWidget):
             self.story_image_edit.setText(
                 (aside.portrait_path or aside.picture_path) if aside is not None else ""
             )
+            sk_idx = self.story_kind_combo.findData(
+                aside.story_kind if aside is not None else ""
+            )
+            self.story_kind_combo.setCurrentIndex(sk_idx if sk_idx >= 0 else 0)
 
             self.beats_table.blockSignals(True)
             self.beats_table.setRowCount(len(sc.beats))
@@ -954,6 +981,7 @@ class ExplainerVideoStudioWidget(QtWidgets.QWidget):
         s_name = self.story_name_edit.text().strip()
         s_anec = self.story_anecdote_edit.text().strip()
         s_img = self.story_image_edit.text().strip()
+        s_kind = str(self.story_kind_combo.currentData() or "").strip()
         if s_name or s_anec or s_img:
             prev = sc.story_aside or StoryAside()
             sc.story_aside = StoryAside(
@@ -968,6 +996,8 @@ class ExplainerVideoStudioWidget(QtWidgets.QWidget):
                 picture_caption=prev.picture_caption,
                 picture_credit=prev.picture_credit,
                 accent=prev.accent,
+                story_kind=s_kind,
+                badge=prev.badge,
                 beat_id=prev.beat_id,
             )
         elif sc.story_aside is not None and not sc.story_aside.figure_id:

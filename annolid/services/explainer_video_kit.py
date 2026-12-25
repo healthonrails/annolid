@@ -52,6 +52,7 @@ from annolid.services.explainer_motion import (
     NumberPlane,
     RATE_FUNCTIONS,
     RateFn,
+    STORY_KIND_STYLES,
     ValueKeyframe,
     ValueTracker,
     array_to_colormap_qimage,
@@ -66,6 +67,7 @@ from annolid.services.explainer_motion import (
     draw_archival_plate,
     draw_beat_stepper,
     draw_callout_banner,
+    draw_case_study_card,
     draw_ct_gantry_and_sinogram,
     draw_curl_loop,
     draw_curly_brace,
@@ -1054,7 +1056,14 @@ def audit_scene_beats(
     total_words = 0
     question_beats = 0
     crowded_scenes = 0
+    isolated_history_scenes: list[str] = []
     for s_idx, sc in enumerate(specs):
+        sc_kind = str(sc.step_kind or "").strip().lower()
+        sc_id_low = str(sc.id or "").strip().lower()
+        if sc_kind == "history_timeline" or (
+            s_idx == 1 and ("history" in sc_id_low or "timeline" in sc_id_low)
+        ):
+            isolated_history_scenes.append(sc.id)
         if len(sc.beats) > max_beats_per_scene:
             crowded_scenes += 1
             warnings.append(
@@ -1082,6 +1091,10 @@ def audit_scene_beats(
             warnings.append(
                 f"Scene '{sc.id}' packs {scene_words} spoken words (>{max_words_per_scene}) into one frame — consider adding another slide for visual breathing room."
             )
+    if isolated_history_scenes and len(specs) >= 4:
+        story_notes.append(
+            f"Scene '{isolated_history_scenes[0]}' looks like a front-loaded standalone history slide — prefer weaving historical moments naturally into the concept slides they unlocked plus real-world failure/triumph stories."
+        )
     if len(specs) >= 3 and question_beats == 0:
         story_notes.append(
             "No curiosity questions detected in narration — posing 1–3 crisp questions pulls viewers actively through the discovery arc."
@@ -1310,6 +1323,7 @@ __all__ = [
     "PALETTES",
     "RATE_FUNCTIONS",
     "RateFn",
+    "STORY_KIND_STYLES",
     "THREE_BLUE_ONE_BROWN_PALETTE",
     "ValueKeyframe",
     "ValueTracker",
@@ -1337,6 +1351,7 @@ __all__ = [
     "draw_board_background",
     "draw_callout_banner",
     "draw_card",
+    "draw_case_study_card",
     "draw_ct_gantry_and_sinogram",
     "draw_curl_loop",
     "draw_curly_brace",

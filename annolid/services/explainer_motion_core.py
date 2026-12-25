@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import re
 from typing import Any, Callable, Mapping, Sequence
 
 # ---------------------------------------------------------------------------
@@ -741,9 +742,24 @@ def draw_text_box(
         flags |= int(QtCore.Qt.TextWordWrap)
 
     p.save()
+    raw_txt = str(text)
+    if wrap and float(target.height()) > 16.0 and float(target.width()) > 24.0:
+        from qtpy import QtGui
+
+        cur_sz = int(size)
+        min_sz = max(10, cur_sz - 4)
+        fm = QtGui.QFontMetricsF(font)
+        need_h = fm.boundingRect(target, flags, raw_txt).height()
+        while cur_sz > min_sz and need_h > float(target.height()) + 2.0:
+            cur_sz -= 1
+            font = make_font(
+                family or pal.font_ui, cur_sz, bold=bool(bold), italic=bool(italic)
+            )
+            fm = QtGui.QFontMetricsF(font)
+            need_h = fm.boundingRect(target, flags, raw_txt).height()
     p.setFont(font)
     p.setPen(qcol(color or pal.text, alpha))
-    p.drawText(target, flags, str(text))
+    p.drawText(target, flags, raw_txt)
     p.restore()
 
 
@@ -1606,9 +1622,13 @@ def draw_equation_derivation(
             glow=step.accent if is_current else None,
             palette=pal,
         )
-        step_badge = f"STEP {s_idx + 1}" + (
-            f" · {step.title.upper()}" if step.title else ""
-        )
+        raw_title = str(step.title or "").strip()
+        if raw_title and re.match(r"^step\s+\d+\b", raw_title, re.IGNORECASE):
+            step_badge = _safe_uppercase_badge(raw_title)
+        else:
+            step_badge = f"STEP {s_idx + 1}" + (
+                f" · {_safe_uppercase_badge(raw_title)}" if raw_title else ""
+            )
         draw_pill(
             p,
             card_rect.left() + 20.0,
@@ -1622,6 +1642,7 @@ def draw_equation_derivation(
             pad_x=14.0,
             pad_y=4.0,
             align_left=True,
+            max_width=max(120.0, w - 40.0),
             palette=pal,
         )
         eq_cy = card_rect.top() + slot_h * (0.54 if step.highlight_note else 0.58)
