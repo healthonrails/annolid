@@ -2456,7 +2456,7 @@ def _render_act_interlude(
     draw_act_interlude(
         p,
         QtCore.QRectF(72.0, 96.0, 1776.0, 932.0),
-        str(pl.get("act_label") or sc.act or sc.eyebrow or "NEXT ACT"),
+        str(pl.get("act_label") or sc.act or sc.eyebrow or "NEXT SECTION"),
         str(pl.get("title") or sc.chapter_title),
         subtitle=str(pl.get("subtitle") or ""),
         hook_question=str(pl.get("hook_question") or pl.get("question") or ""),
@@ -2750,6 +2750,7 @@ def render_storyboard_frame_qimage(
             ribbon_style=spec.ribbon_style,
             elapsed_s=float(sc_meta["start_s"]) + float(t_local),
             total_s=total_s,
+            height=CANVAS_H,
             palette=palette,
         )
         beats_map = {b["id"]: b for b in sc_meta["beats"]}

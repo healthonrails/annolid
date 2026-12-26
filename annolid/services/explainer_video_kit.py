@@ -181,6 +181,7 @@ from annolid.services.explainer_video_board import (
     beat_span,
     check_latex_expression,
     clamp01,
+    clean_section_label,
     compute_box_iou_xywh,
     compute_iou,
     draw_ambient_stage_life,
@@ -207,10 +208,14 @@ from annolid.services.explainer_video_board import (
 )
 from annolid.services.explainer_video_bookends import (
     BookendConfig,
+    DEFAULT_OUTRO_CTA,
+    DEFAULT_OUTRO_SPEECH,
+    DEFAULT_OUTRO_SUBTEXT,
     compose_bookended_audio_track,
     draw_explainer_intro_frame,
     draw_explainer_outro_frame,
     synthesize_bookend_music_bumper,
+    synthesize_bookend_outro_voice,
 )
 from annolid.services.explainer_video_narration import (
     BeatNarrationResult,
@@ -453,20 +458,21 @@ def write_explainer_publish_bundle(
         yt_parts.extend([description_summary.strip(), ""])
     yt_parts.append("Chapters:")
     yt_parts.extend(chapter_lines)
-    act_rows: list[tuple[str, float, int]] = []
+    raw_act_rows: list[tuple[str, float, int]] = []
     for s_i, sc in enumerate(scenes):
-        act_lbl = str(sc.get("act") or "").strip()
-        if not act_lbl:
+        raw_lbl = str(sc.get("act") or "").strip()
+        if not raw_lbl:
             continue
         ts_val = 0.0 if s_i == 0 else float(sc.get("start_s", 0.0)) + intro_off
-        if act_rows and act_rows[-1][0] == act_lbl:
-            prev_lbl, prev_t, prev_cnt = act_rows[-1]
-            act_rows[-1] = (prev_lbl, prev_t, prev_cnt + 1)
+        if raw_act_rows and raw_act_rows[-1][0] == raw_lbl:
+            prev_lbl, prev_t, prev_cnt = raw_act_rows[-1]
+            raw_act_rows[-1] = (prev_lbl, prev_t, prev_cnt + 1)
         else:
-            act_rows.append((act_lbl, ts_val, 1))
-    if act_rows:
-        yt_parts.extend(["", "Story Arc (Acts):"])
-        for act_lbl, start_s, cnt in act_rows:
+            raw_act_rows.append((raw_lbl, ts_val, 1))
+    if raw_act_rows:
+        yt_parts.extend(["", "Story Arc:"])
+        for row_idx, (raw_lbl, start_s, cnt) in enumerate(raw_act_rows):
+            act_lbl = clean_section_label(raw_lbl) or f"Part {row_idx + 1}"
             ch_word = "chapter" if cnt == 1 else "chapters"
             yt_parts.append(
                 f"- {format_chapter_timestamp(start_s)} {act_lbl} ({cnt} {ch_word})"
@@ -870,7 +876,10 @@ def _compose_scene_transition(
 
 
 def _build_srt_from_timeline(
-    timeline: Mapping[str, Any], *, offset_s: float = 0.0
+    timeline: Mapping[str, Any],
+    *,
+    offset_s: float = 0.0,
+    outro_caption: tuple[float, float, str] | None = None,
 ) -> str:
     """Build idempotent SRT caption text from ``timeline.json`` shifted by ``offset_s``."""
     off = max(0.0, float(offset_s))
@@ -885,6 +894,12 @@ def _build_srt_from_timeline(
                 f"{srt_idx}\n{_format_srt_ts(s0)} --> {_format_srt_ts(s1)}\n{cap}\n"
             )
             srt_idx += 1
+    if outro_caption is not None:
+        os0, os1, ocap = outro_caption
+        if str(ocap or "").strip() and os1 > os0:
+            entries.append(
+                f"{srt_idx}\n{_format_srt_ts(os0)} --> {_format_srt_ts(os1)}\n{str(ocap).strip()}\n"
+            )
     return "\n".join(entries)
 
 
@@ -1244,6 +1259,66 @@ def _mux_explainer_pass2(
         tmp_mp4.unlink(missing_ok=True)
 
 
+def _write_explainer_video_receipt(
+    *,
+    out_root: Path,
+    title: str,
+    scenes_count: int,
+    out_mp4: Path,
+    thumb_path: Path | None,
+    captions_path: Path,
+    timeline_path: Path,
+    audio_track: Path,
+    narration: BeatNarrationResult,
+    qa_paths: Sequence[Path],
+    bookend_qa_paths: Sequence[Path],
+    contact_sheets: Sequence[Path],
+    encode_meta: Mapping[str, Any],
+    silent: bool,
+    reuse_voiceover: bool,
+    overwrite: bool,
+    deep_verify: bool,
+    verification: Any,
+) -> Path:
+    from annolid.services.video_quality import build_video_receipt, write_video_receipt
+
+    rec_outputs: list[tuple[str, str | Path]] = [("rendered_video", out_mp4)]
+    if thumb_path is not None and thumb_path.is_file():
+        rec_outputs.append(("thumbnail", thumb_path))
+    if captions_path.is_file():
+        rec_outputs.append(("captions_srt", captions_path))
+    receipt = build_video_receipt(
+        workflow="explainer_video",
+        intent=f"Render explainer video '{title}' ({scenes_count} scenes)",
+        base_dir=out_root,
+        inputs=[("timeline", timeline_path), ("master_audio", audio_track)],
+        outputs=rec_outputs,
+        operations=[
+            {
+                "op": "synthesize_beat_narration",
+                "silent": bool(silent),
+                "reuse_voiceover": bool(reuse_voiceover),
+                "voice_description": narration.voice_description,
+            },
+            dict(encode_meta),
+        ],
+        guardrails={
+            "overwrite": bool(overwrite),
+            "deep_verify": bool(deep_verify),
+            "quality_profile": "silent_preview" if silent else "dark_lecture",
+        },
+        quality=verification.to_dict() if verification is not None else None,
+        review_artifacts={
+            "thumbnail": str(thumb_path) if thumb_path else None,
+            "qa_stills": [str(p) for p in qa_paths],
+            "bookend_qa_stills": [str(p) for p in bookend_qa_paths],
+            "contact_sheets": [str(p) for p in contact_sheets],
+            "captions_srt": str(captions_path),
+        },
+    )
+    return write_video_receipt(receipt, out_root / "video_receipt.json")
+
+
 def render_explainer_video(
     scenes: Sequence[ExplainerSceneSpec | Mapping[str, Any]],
     scene_renderers: Mapping[str, SceneRenderFn],
@@ -1262,7 +1337,9 @@ def render_explainer_video(
     bookend_music: bool = True,
     intro_subtitle: str = "",
     intro_hero_tex: str = "",
-    outro_cta: str = "Explore · Question · Keep Learning",
+    outro_cta: str = DEFAULT_OUTRO_CTA,
+    outro_subtext: str = DEFAULT_OUTRO_SUBTEXT,
+    outro_speech: str | None = None,
     background_music: str | None = None,
     music_idle_gain: float = 0.24,
     music_duck_gain: float = 0.08,
@@ -1345,6 +1422,9 @@ def render_explainer_video(
     timeline = narration.timeline
     t_scenes: list[dict[str, Any]] = list(timeline["scenes"])
     main_s = float(timeline["total_duration_s"])
+    eff_outro_speech = (
+        DEFAULT_OUTRO_SPEECH if outro_speech is None else str(outro_speech)
+    ).strip()
     bookends = BookendConfig(
         include_intro=bool(include_intro),
         include_outro=bool(include_outro),
@@ -1353,17 +1433,48 @@ def render_explainer_video(
         bookend_music=bool(bookend_music),
         intro_subtitle=str(intro_subtitle or ""),
         intro_hero_tex=str(intro_hero_tex or ""),
-        outro_cta=str(outro_cta or "Explore · Question · Keep Learning"),
+        outro_cta=str(outro_cta or DEFAULT_OUTRO_CTA),
+        outro_subtext=str(outro_subtext or DEFAULT_OUTRO_SUBTEXT),
+        outro_speech=eff_outro_speech,
     )
     intro_s = bookends.effective_intro_s
     outro_s = bookends.effective_outro_s
+    outro_voice_wav: Path | None = None
+    outro_voice_dur_s = 0.0
+    outro_voice_delay_s = 0.45
+    if outro_s > 0.0 and bookends.outro_speech and not silent:
+        outro_voice_wav, outro_voice_dur_s = synthesize_bookend_outro_voice(
+            out_root,
+            text=bookends.outro_speech,
+            reuse_existing=reuse_voiceover or incremental_cache,
+            silent=silent,
+            settings=voice_settings,
+            profile=profile,
+            engine=engine,
+            voice=voice,
+            prompt_path=prompt_path,
+            speed=speed,
+            lang=lang,
+        )
+        if outro_voice_dur_s > 0.0:
+            outro_s = max(outro_s, outro_voice_delay_s + outro_voice_dur_s + 0.95)
     total_s = main_s + intro_s + outro_s
     beats_maps = [{b["id"]: b for b in sc["beats"]} for sc in t_scenes]
 
     # Keep captions.srt idempotently aligned to the rendered MP4 (shifted by +intro_s)
     captions_path = narration.captions_path
+    outro_cap = (
+        (
+            intro_s + main_s + outro_voice_delay_s,
+            intro_s + main_s + outro_voice_delay_s + outro_voice_dur_s,
+            bookends.outro_speech,
+        )
+        if outro_voice_wav is not None and outro_voice_dur_s > 0.0
+        else None
+    )
     atomic_write_text(
-        captions_path, _build_srt_from_timeline(timeline, offset_s=intro_s)
+        captions_path,
+        _build_srt_from_timeline(timeline, offset_s=intro_s, outro_caption=outro_cap),
     )
 
     def _render_into(
@@ -1400,6 +1511,7 @@ def render_explainer_video(
                 ribbon_style=ribbon_style,
                 elapsed_s=t_glob + intro_s,
                 total_s=total_s,
+                height=CANVAS_H,
                 palette=palette,
             )
             scene_renderers[sc["id"]](painter, t_local, beats_maps[scene_idx])
@@ -1446,6 +1558,7 @@ def render_explainer_video(
                 key_takeaways=key_takeaways,
                 scenes_meta=t_scenes,
                 cta_text=bookends.outro_cta,
+                cta_subtext=bookends.outro_subtext,
                 palette=palette,
             )
         finally:
@@ -1545,6 +1658,8 @@ def render_explainer_video(
             outro_duration_s=outro_s,
             bookend_music=bool(bookend_music),
             silent=silent,
+            outro_voice_wav=outro_voice_wav,
+            outro_voice_delay_s=outro_voice_delay_s,
         )
     else:
         audio_track, exact_total_s = main_audio_track, main_s
@@ -1596,66 +1711,44 @@ def render_explainer_video(
 
     receipt_path: Path | None = None
     if write_receipt:
-        from annolid.services.video_quality import (
-            build_video_receipt,
-            write_video_receipt,
-        )
-
-        rec_outputs: list[tuple[str, str | Path]] = [("rendered_video", out_mp4)]
-        if thumb_path is not None and thumb_path.is_file():
-            rec_outputs.append(("thumbnail", thumb_path))
-        if narration.captions_path.is_file():
-            rec_outputs.append(("captions_srt", narration.captions_path))
-        receipt = build_video_receipt(
-            workflow="explainer_video",
-            intent=f"Render explainer video '{title}' ({len(t_scenes)} scenes)",
-            base_dir=out_root,
-            inputs=[
-                ("timeline", narration.timeline_path),
-                ("master_audio", audio_track),
-            ],
-            outputs=rec_outputs,
-            operations=[
-                {
-                    "op": "synthesize_beat_narration",
-                    "silent": bool(silent),
-                    "reuse_voiceover": bool(reuse_voiceover),
-                    "voice_description": narration.voice_description,
-                },
-                {
-                    "op": "encode_explainer_two_pass",
-                    "width": CANVAS_W,
-                    "height": CANVAS_H,
-                    "fps": int(fps),
-                    "crf": int(crf),
-                    "preset": str(preset),
-                    "video_encoder": used_encoder,
-                    "ribbon_style": str(ribbon_style),
-                    "ambient_motion": bool(ambient_motion),
-                    "show_beat_rail": bool(show_beat_rail),
-                    "include_intro": bool(include_intro),
-                    "include_outro": bool(include_outro),
-                    "bookend_music": bool(bookend_music),
-                    "background_music": str(background_music or ""),
-                    "target_lufs": target_lufs if not silent else None,
-                    "scenes_count": len(t_scenes),
-                },
-            ],
-            guardrails={
-                "overwrite": bool(overwrite),
-                "deep_verify": bool(deep_verify),
-                "quality_profile": "silent_preview" if silent else "dark_lecture",
+        receipt_path = _write_explainer_video_receipt(
+            out_root=out_root,
+            title=title,
+            scenes_count=len(t_scenes),
+            out_mp4=out_mp4,
+            thumb_path=thumb_path,
+            captions_path=captions_path,
+            timeline_path=narration.timeline_path,
+            audio_track=audio_track,
+            narration=narration,
+            qa_paths=qa_paths,
+            bookend_qa_paths=bookend_qa_paths,
+            contact_sheets=contact_sheets,
+            encode_meta={
+                "op": "encode_explainer_two_pass",
+                "width": CANVAS_W,
+                "height": CANVAS_H,
+                "fps": int(fps),
+                "crf": int(crf),
+                "preset": str(preset),
+                "video_encoder": used_encoder,
+                "ribbon_style": str(ribbon_style),
+                "ambient_motion": bool(ambient_motion),
+                "show_beat_rail": bool(show_beat_rail),
+                "include_intro": bool(include_intro),
+                "include_outro": bool(include_outro),
+                "bookend_music": bool(bookend_music),
+                "outro_speech": bool(outro_voice_wav is not None),
+                "background_music": str(background_music or ""),
+                "target_lufs": target_lufs if not silent else None,
+                "scenes_count": len(t_scenes),
             },
-            quality=verification.to_dict() if verification is not None else None,
-            review_artifacts={
-                "thumbnail": str(thumb_path) if thumb_path else None,
-                "qa_stills": [str(p) for p in qa_paths],
-                "bookend_qa_stills": [str(p) for p in bookend_qa_paths],
-                "contact_sheets": [str(p) for p in contact_sheets],
-                "captions_srt": str(captions_path),
-            },
+            silent=silent,
+            reuse_voiceover=reuse_voiceover,
+            overwrite=overwrite,
+            deep_verify=deep_verify,
+            verification=verification,
         )
-        receipt_path = write_video_receipt(receipt, out_root / "video_receipt.json")
 
     return ExplainerVideoResult(
         output_dir=out_root,
@@ -1768,7 +1861,7 @@ def audit_scene_beats(
         )
     if len(specs) >= 13 and not acts_seen:
         story_notes.append(
-            f"Long-form {len(specs)}-scene video has no Act groupings — add `act='Act I · ...'` labels to scenes so the top ribbon displays clean Act pills & YouTube description outlines the story arc."
+            f"Long-form {len(specs)}-scene video has no section groupings — add concise section labels (e.g. `act='The Puzzle'`, without 'Act I' prefixes) so the top ribbon displays clean section pills & YouTube description outlines the story arc."
         )
     return {
         "scenes": len(specs),
@@ -1803,7 +1896,9 @@ def run_explainer_cli_script(
     bookend_music: bool = True,
     intro_subtitle: str = "",
     intro_hero_tex: str = "",
-    outro_cta: str = "Explore · Question · Keep Learning",
+    outro_cta: str = DEFAULT_OUTRO_CTA,
+    outro_subtext: str = DEFAULT_OUTRO_SUBTEXT,
+    outro_speech: str | None = None,
     background_music: str | None = None,
     video_encoder: str = "libx264",
     palette: ExplainerPalette = THREE_BLUE_ONE_BROWN_PALETTE,
@@ -1910,6 +2005,11 @@ def run_explainer_cli_script(
         help="Disable background bumper music on the shared intro/outro segments.",
     )
     parser.add_argument(
+        "--no-outro-speech",
+        action="store_true",
+        help="Disable spoken thank-you/subscribe sign-off during the shared outro segment.",
+    )
+    parser.add_argument(
         "--encoder",
         choices=("libx264", "videotoolbox", "auto"),
         default=video_encoder,
@@ -1987,6 +2087,27 @@ def run_explainer_cli_script(
             extra_pronunciations=extra_pronunciations,
             progress_callback=lambda i, n, msg: print(f"[{i}/{n}] {msg}", flush=True),
         )
+        eff_outro_on = bool(include_outro) and not bool(args.no_outro)
+        eff_outro_txt = (
+            ""
+            if args.no_outro_speech
+            else (
+                DEFAULT_OUTRO_SPEECH if outro_speech is None else str(outro_speech)
+            ).strip()
+        )
+        outro_wav: Path | None = None
+        if eff_outro_on and eff_outro_txt and not bool(args.silent):
+            print("[outro] Synthesizing shared end-segment sign-off", flush=True)
+            outro_wav, _ = synthesize_bookend_outro_voice(
+                out_dir,
+                text=eff_outro_txt,
+                reuse_existing=bool(args.reuse_voiceover) and not bool(args.no_cache),
+                silent=bool(args.silent),
+                profile=args.profile,
+                engine=args.engine,
+                voice=args.voice,
+                speed=args.speed,
+            )
         print(
             json.dumps(
                 {
@@ -1995,6 +2116,7 @@ def run_explainer_cli_script(
                     "total_duration_s": round(nar.total_duration_s, 2),
                     "timeline_path": str(nar.timeline_path),
                     "master_audio_path": str(nar.master_audio_path),
+                    "outro_voice_path": str(outro_wav) if outro_wav else None,
                     "captions_path": str(nar.captions_path),
                 },
                 indent=2,
@@ -2021,6 +2143,8 @@ def run_explainer_cli_script(
         intro_subtitle=intro_subtitle,
         intro_hero_tex=intro_hero_tex,
         outro_cta=outro_cta,
+        outro_subtext=outro_subtext,
+        outro_speech="" if args.no_outro_speech else outro_speech,
         background_music=args.background_music,
         video_encoder=str(args.encoder),
         palette=palette,
@@ -2070,6 +2194,9 @@ __all__ = [
     "CameraState",
     "DARK_LECTURE_PALETTE",
     "DEFAULT_FPS",
+    "DEFAULT_OUTRO_CTA",
+    "DEFAULT_OUTRO_SPEECH",
+    "DEFAULT_OUTRO_SUBTEXT",
     "DEFAULT_XFADE_S",
     "DerivationStep",
     "EquationTerm",
@@ -2107,6 +2234,7 @@ __all__ = [
     "check_latex_expression",
     "check_threejs_capture_available",
     "clamp01",
+    "clean_section_label",
     "compose_bookended_audio_track",
     "compute_backprojection",
     "compute_box_iou_xywh",
@@ -2216,6 +2344,7 @@ __all__ = [
     "srgb_to_linear_rgb",
     "synthesize_beat_narration",
     "synthesize_bookend_music_bumper",
+    "synthesize_bookend_outro_voice",
     "there_and_back",
     "there_and_back_with_pause",
     "transform_mesh_3d",

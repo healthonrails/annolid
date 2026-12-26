@@ -24,6 +24,8 @@ import this module cleanly.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
+import json
 import math
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -35,6 +37,7 @@ from annolid.services.explainer_video_board import (
     DARK_LECTURE_PALETTE,
     ExplainerPalette,
     clamp01,
+    clean_section_label,
     draw_board_background,
     draw_card,
     draw_pill,
@@ -42,6 +45,16 @@ from annolid.services.explainer_video_board import (
     ease_out,
     make_font,
     qcol,
+)
+from annolid.utils.atomic_io import atomic_write_json
+
+DEFAULT_OUTRO_CTA = "Thank You for Watching!"
+DEFAULT_OUTRO_SUBTEXT = (
+    "Consider liking, subscribing, and sharing for more visual explainers!"
+)
+DEFAULT_OUTRO_SPEECH = (
+    "Thank you for watching! If you enjoyed this video, please consider liking "
+    "and subscribing for more visual explainers."
 )
 
 
@@ -56,7 +69,9 @@ class BookendConfig:
     bookend_music: bool = True
     intro_subtitle: str = ""
     intro_hero_tex: str = ""
-    outro_cta: str = "Explore · Question · Keep Learning"
+    outro_cta: str = DEFAULT_OUTRO_CTA
+    outro_subtext: str = DEFAULT_OUTRO_SUBTEXT
+    outro_speech: str = DEFAULT_OUTRO_SPEECH
 
     @property
     def effective_intro_s(self) -> float:
@@ -254,6 +269,135 @@ def _write_wav_stereo_atomic(path: Path, stereo: Any, sr: int) -> Path:
     return path
 
 
+def _write_wav_mono_atomic(path: Path, samples: Any, sr: int) -> Path:
+    import numpy as np
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    arr = np.asarray(samples, dtype=np.float64).reshape(-1)
+    clipped = np.clip(arr, -0.98, 0.98)
+    pcm = (clipped * 32767.0).astype(np.int16)
+    tmp = path.parent / f".{path.stem}.part.wav"
+    try:
+        with wave.open(str(tmp), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(int(sr))
+            wf.writeframes(pcm.tobytes())
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return path
+
+
+def _resample_stereo_linear(stereo: Any, src_sr: int, dst_sr: int) -> Any:
+    import numpy as np
+
+    if int(src_sr) == int(dst_sr) or stereo.shape[0] <= 1:
+        return stereo
+    n_src = stereo.shape[0]
+    n_dst = max(1, int(round(n_src * float(dst_sr) / float(src_sr))))
+    x_src = np.linspace(0.0, 1.0, n_src, dtype=np.float64)
+    x_dst = np.linspace(0.0, 1.0, n_dst, dtype=np.float64)
+    out = np.empty((n_dst, 2), dtype=np.float64)
+    out[:, 0] = np.interp(x_dst, x_src, stereo[:, 0])
+    out[:, 1] = np.interp(x_dst, x_src, stereo[:, 1])
+    return out
+
+
+def synthesize_bookend_outro_voice(
+    out_dir: str | Path,
+    *,
+    text: str = DEFAULT_OUTRO_SPEECH,
+    reuse_existing: bool = True,
+    silent: bool = False,
+    settings: Mapping[str, Any] | None = None,
+    profile: str | None = None,
+    engine: str | None = None,
+    voice: str | None = None,
+    prompt_path: str | None = None,
+    speed: float | None = None,
+    lang: str | None = None,
+) -> tuple[Path | None, float]:
+    """Synthesize (or reuse cached) spoken sign-off WAV for the shared Outro segment.
+
+    Returns ``(wav_path, duration_s)`` or ``(None, 0.0)`` when ``silent=True`` or
+    ``text`` is empty.
+    """
+    spoken = str(text or "").strip()
+    if silent or not spoken:
+        return None, 0.0
+
+    voice_dir = Path(out_dir).expanduser().resolve() / "voiceover"
+    wav_path = voice_dir / "bookend_outro_voice.wav"
+    meta_path = voice_dir / "bookend_outro_voice.meta.json"
+
+    from annolid.services.explainer_video_narration import (
+        resolve_explainer_voice_settings,
+    )
+
+    resolved = resolve_explainer_voice_settings(
+        settings=settings,
+        profile=profile,
+        engine=engine,
+        voice=voice,
+        prompt_path=prompt_path,
+        speed=speed,
+        lang=lang,
+    )
+    key_payload = json.dumps(
+        {
+            "spoken": spoken,
+            "engine": resolved.get("engine"),
+            "voice": resolved.get("voice"),
+            "prompt_path": resolved.get("prompt_path"),
+            "speed": resolved.get("speed"),
+            "lang": resolved.get("lang"),
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    digest = hashlib.sha256(key_payload.encode("utf-8")).hexdigest()[:16]
+
+    has_explicit_override = any(
+        val is not None
+        for val in (settings, profile, engine, voice, prompt_path, speed, lang)
+    )
+    if reuse_existing and wav_path.is_file():
+        cached_hash = ""
+        cached_text = ""
+        cached_dur = 0.0
+        if meta_path.is_file():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                cached_hash = str(meta.get("hash") or "")
+                cached_text = str(meta.get("text") or "")
+                cached_dur = float(meta.get("duration_s") or 0.0)
+            except (OSError, ValueError):
+                cached_hash = ""
+        if cached_dur > 0.0 and (
+            cached_hash == digest
+            or (not has_explicit_override and cached_text == spoken)
+        ):
+            return wav_path, cached_dur
+        if not meta_path.is_file():
+            try:
+                st, sr = _read_wav_stereo_f64(wav_path)
+                return wav_path, float(st.shape[0]) / float(sr)
+            except (OSError, ValueError):
+                pass
+
+    from annolid.services.voice_service import synthesize_text
+
+    res = synthesize_text(spoken, settings=resolved, sentence_pause_s=0.14)
+    _write_wav_mono_atomic(wav_path, res.samples, int(res.sample_rate))
+    dur_s = float(len(res.samples)) / float(max(1, int(res.sample_rate)))
+    atomic_write_json(
+        meta_path,
+        {"hash": digest, "text": spoken, "duration_s": round(dur_s, 4)},
+    )
+    return wav_path, dur_s
+
+
 def compose_bookended_audio_track(
     main_audio_path: str | Path,
     out_wav_path: str | Path,
@@ -263,12 +407,16 @@ def compose_bookended_audio_track(
     bookend_music: bool = True,
     silent: bool = False,
     music_rel_db: float = -3.5,
+    outro_voice_wav: str | Path | None = None,
+    outro_voice_delay_s: float = 0.45,
 ) -> tuple[Path, float]:
     """Prepend intro and append outro audio around ``main_audio_path`` untouched.
 
     Main content audio stays 100% clean (zero added background music) while the
     shared intro and outro segments carry smooth studio bumper music when
-    ``bookend_music=True`` and ``silent=False``.
+    ``bookend_music=True`` and ``silent=False``. When ``outro_voice_wav`` is
+    provided, the outro sign-off is mixed cleanly over a gently ducked outro
+    music bed.
 
     Returns ``(output_wav_path, exact_total_duration_s)``.
     """
@@ -285,6 +433,19 @@ def compose_bookended_audio_track(
     main_st, sr = _read_wav_stereo_f64(src_path)
     n_intro = int(round(intro_s * sr))
     n_main = int(main_st.shape[0])
+
+    # Load optional spoken outro sign-off and expand outro duration if needed
+    ov_st: Any = None
+    ov_delay_n = max(0, int(round(float(outro_voice_delay_s) * sr)))
+    if outro_s > 0.0 and outro_voice_wav is not None and not silent:
+        ov_path = Path(outro_voice_wav)
+        if ov_path.is_file():
+            raw_ov, ov_sr = _read_wav_stereo_f64(ov_path)
+            ov_st = _resample_stereo_linear(raw_ov, ov_sr, sr)
+            min_outro_s = (ov_delay_n + ov_st.shape[0]) / float(sr) + 0.95
+            if min_outro_s > outro_s:
+                outro_s = min_outro_s
+
     n_outro = int(round(outro_s * sr))
     total_n = n_intro + n_main + n_outro
 
@@ -326,9 +487,32 @@ def compose_bookended_audio_track(
                     "outro", (n_outro + lead_n) / float(sr), sr=sr
                 )
             )
+            if ov_st is not None and ov_st.shape[0] > 0:
+                # Duck outro bumper by ~8.5 dB while narrator speaks sign-off, then bloom back up
+                duck_env = np.ones(outro_bumper.shape[0], dtype=np.float64)
+                duck_gain = 10.0 ** (-8.5 / 20.0)
+                ramp_n = max(1, int(round(0.28 * sr)))
+                v_i0 = lead_n + ov_delay_n
+                v_i1 = min(outro_bumper.shape[0], v_i0 + ov_st.shape[0])
+                r_dn0 = max(0, v_i0 - ramp_n)
+                if v_i0 > r_dn0:
+                    duck_env[r_dn0:v_i0] = np.linspace(1.0, duck_gain, v_i0 - r_dn0)
+                if v_i1 > v_i0:
+                    duck_env[v_i0:v_i1] = duck_gain
+                r_up1 = min(outro_bumper.shape[0], v_i1 + ramp_n)
+                if r_up1 > v_i1:
+                    duck_env[v_i1:r_up1] = np.linspace(duck_gain, 1.0, r_up1 - v_i1)
+                outro_bumper = outro_bumper * duck_env[:, None]
+
             m = min(total_n - outro_start, outro_bumper.shape[0])
             if m > 0:
                 out[outro_start : outro_start + m] += outro_bumper[:m]
+
+    if ov_st is not None and ov_st.shape[0] > 0:
+        v_start = n_intro + n_main + ov_delay_n
+        v_len = min(total_n - v_start, ov_st.shape[0])
+        if v_len > 0:
+            out[v_start : v_start + v_len] += ov_st[:v_len]
 
     _write_wav_stereo_atomic(dst_path, out, sr)
     return dst_path, float(total_n) / float(sr)
@@ -508,14 +692,15 @@ def draw_explainer_intro_frame(
     # Clean metadata pill along the bottom (Acts · Chapters · Runtime)
     meta_enter = ease_out(clamp01((float(t_intro) - 0.55) / 0.55))
     if meta_enter > 0.02 and scenes_meta:
-        acts = []
+        sections = []
         for sm in scenes_meta:
-            a = str(sm.get("act") or "").strip()
-            if a and a not in acts:
-                acts.append(a)
+            raw_sec = str(sm.get("act") or "").strip()
+            sec = clean_section_label(raw_sec) or raw_sec
+            if sec and sec not in sections:
+                sections.append(sec)
         parts = []
-        if acts:
-            parts.append(f"{len(acts)} ACTS")
+        if sections:
+            parts.append(f"{len(sections)} PARTS")
         parts.append(f"{len(scenes_meta)} CHAPTERS")
         if main_duration_s >= 60.0:
             parts.append(f"{int(round(main_duration_s / 60.0))} MIN DEEP DIVE")
@@ -560,7 +745,8 @@ def draw_explainer_outro_frame(
     brand_label: str = "EXPLAINER · STEP BY STEP",
     key_takeaways: Sequence[str] = (),
     scenes_meta: Sequence[Mapping[str, Any]] = (),
-    cta_text: str = "Explore · Question · Keep Learning",
+    cta_text: str = DEFAULT_OUTRO_CTA,
+    cta_subtext: str = DEFAULT_OUTRO_SUBTEXT,
     width: int = CANVAS_W,
     height: int = CANVAS_H,
     palette: ExplainerPalette = DARK_LECTURE_PALETTE,
@@ -595,7 +781,7 @@ def draw_explainer_outro_frame(
         p,
         96.0,
         104.0,
-        f"{brand_label}  ·  THANKS FOR WATCHING",
+        f"{brand_label}  ·  THANK YOU FOR WATCHING",
         bg=palette.amber,
         bg_alpha=0.20,
         border=palette.amber,
@@ -762,8 +948,8 @@ def draw_explainer_outro_frame(
     draw_text_box(
         p,
         cta_box.adjusted(28.0, 18.0, -28.0, -54.0),
-        cta_text,
-        size=26,
+        cta_text or DEFAULT_OUTRO_CTA,
+        size=28,
         bold=True,
         color=palette.text,
         align="center",
@@ -773,7 +959,7 @@ def draw_explainer_outro_frame(
     draw_text_box(
         p,
         cta_box.adjusted(28.0, 82.0, -28.0, -16.0),
-        "Like, share, and drop the next math or physics topic you want visualized!",
+        cta_subtext or DEFAULT_OUTRO_SUBTEXT,
         size=18,
         color=palette.subtext,
         align="center",
@@ -799,8 +985,12 @@ def draw_explainer_outro_frame(
 
 __all__ = [
     "BookendConfig",
+    "DEFAULT_OUTRO_CTA",
+    "DEFAULT_OUTRO_SPEECH",
+    "DEFAULT_OUTRO_SUBTEXT",
     "compose_bookended_audio_track",
     "draw_explainer_intro_frame",
     "draw_explainer_outro_frame",
     "synthesize_bookend_music_bumper",
+    "synthesize_bookend_outro_voice",
 ]

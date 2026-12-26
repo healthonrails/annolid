@@ -89,6 +89,41 @@ def test_long_form_ribbon_styles_scale_beyond_12_scenes_and_ambient_life() -> No
     assert board._resolve_ribbon_style("auto", multi_act_scenes) == "acts"
     assert board._resolve_ribbon_style("acts", long_scenes) == "chapters"
     assert board._resolve_ribbon_style("minimal", multi_act_scenes) == "minimal"
+    assert kit.clean_section_label("Act I · The 1696 Duel") == "The 1696 Duel"
+    assert kit.clean_section_label("ACT II: Light & Gravity") == "Light & Gravity"
+    assert kit.clean_section_label("Act 3 — Proof") == "Proof"
+    assert kit.clean_section_label("Act I") == ""
+    assert kit.clean_section_label("Light & Gravity") == "Light & Gravity"
+    assert [
+        lbl
+        for lbl, _ in board._group_acts(
+            [{"act": "Act I"}, {"act": "Act II"}, {"act": "Act III · Finale"}]
+        )
+    ] == ["Part 1", "Part 2", "Finale"]
+
+    # Default draw_top_ribbon puts the segmented chapter line along the BOTTOM edge,
+    # keeping the top ribbon's lower seam uncluttered (no cyan/teal bar at y=71)
+    rail_canvas = QtGui.QImage(1920, 1080, QtGui.QImage.Format_RGB888)
+    rp = QtGui.QPainter(rail_canvas)
+    try:
+        kit.draw_board_background(rp, palette=pal)
+        kit.draw_top_ribbon(
+            rp,
+            multi_act_scenes,
+            10,
+            global_progress=0.55,
+            brand_label="DOCUMENTARY",
+            ribbon_style="acts",
+            elapsed_s=240.0,
+            total_s=504.0,
+            palette=pal,
+        )
+    finally:
+        rp.end()
+    top_seam_col = rail_canvas.pixelColor(400, 71)
+    bottom_rail_col = rail_canvas.pixelColor(400, 1077)
+    assert bottom_rail_col.blue() > top_seam_col.blue() + 80
+    assert top_seam_col.green() < 60
 
     for style in SUPPORTED_RIBBON_STYLES:
         for deck, active in (
@@ -332,7 +367,7 @@ def test_act_interlude_and_prediction_challenge_templates_and_rhythm_linter(
     b_audit = kit.audit_scene_beats(long_bespoke)
     assert b_audit["max_consecutive_static"] == 4
     assert any("consecutive equation/text scenes" in n for n in b_audit["story_notes"])
-    assert any("no Act groupings" in n for n in b_audit["story_notes"])
+    assert any("no section groupings" in n for n in b_audit["story_notes"])
 
 
 def test_resumable_per_beat_tts_checkpoint_and_transient_retry(
@@ -497,9 +532,11 @@ def test_subset_qa_transitions_soundtrack_and_pipelined_mp4_encode(
     assert len(qa_files) == 1 and "02_break" in qa_files[0].name
     yt_txt = (subset_dir / "youtube_description.txt").read_text(encoding="utf-8")
     assert "00:00 Opening Hook" in yt_txt
-    assert "Story Arc (Acts):" in yt_txt
-    assert "Act I · Setup" in yt_txt
-    assert "Act II · Payoff (2 chapters)" in yt_txt
+    assert "Story Arc:" in yt_txt
+    assert "Story Arc (Acts):" not in yt_txt
+    assert "- 00:00 Setup (1 chapter)" in yt_txt
+    assert "Payoff (2 chapters)" in yt_txt
+    assert "Act I · Setup" not in yt_txt
 
     # 2. Full pipelined MP4 render with transitions + ducked documentary soundtrack + atomic Pass 2
     if shutil.which("ffmpeg") and shutil.which("ffprobe"):
@@ -730,6 +767,9 @@ def test_shared_intro_outro_bookends_music_only_on_ends_and_idempotent_captions(
     srt1 = res1.captions_path.read_text(encoding="utf-8")
     # Beat 1 starts at lead_in (0.35s) + intro (1.5s) = 1.85s -> "00:00:01,850"
     assert "00:00:01,850" in srt1
+    assert "Thank you for watching!" in srt1
+    assert "liking and subscribing" in srt1
+    assert (out_dir / "voiceover" / "bookend_outro_voice.wav").is_file()
 
     # Re-running with reuse_voiceover=True must stay 100% idempotent (never double-shift SRT!)
     res2 = kit.render_explainer_video(
@@ -746,9 +786,11 @@ def test_shared_intro_outro_bookends_music_only_on_ends_and_idempotent_captions(
     )
     assert res2.captions_path.read_text(encoding="utf-8") == srt1
 
-    # Chapter 1 stays at 00:00 for YouTube validity; Chapter 2 shifts by +1.5s
+    # Chapter 1 stays at 00:00 for YouTube validity; section labels strip 'Act I · '
     yt_text = res2.youtube_description_path.read_text(encoding="utf-8")
     assert "00:00 Opening Puzzle" in yt_text
+    assert "Act I · Setup" not in yt_text
+    assert "- 00:00 Setup (1 chapter)" in yt_text
 
     # Full MP4 render with bookends verifies cleanly and keeps main_background_music empty
     if shutil.which("ffmpeg") and shutil.which("ffprobe"):
@@ -770,14 +812,15 @@ def test_shared_intro_outro_bookends_music_only_on_ends_and_idempotent_captions(
         )
         assert full.video_path is not None and full.video_path.is_file()
         assert full.verification is not None and full.verification.ok
-        # Total duration includes 1.5s intro + ~4.1s main + 2.0s outro (~7.6s)
-        assert full.verification.duration_s >= 7.0
+        # Total duration includes 1.5s intro + ~4.1s main + >=2.6s spoken outro (~8.2s)
+        assert full.verification.duration_s >= 7.5
         assert (out_dir / "voiceover" / "master_audio_bookended.wav").is_file()
         assert not (out_dir / "voiceover" / "master_audio_mixed.wav").exists()
         rec = json.loads(full.receipt_path.read_text(encoding="utf-8"))
         assert rec["operations"][1]["include_intro"] is True
         assert rec["operations"][1]["include_outro"] is True
         assert rec["operations"][1]["bookend_music"] is True
+        assert rec["operations"][1]["outro_speech"] is True
         assert rec["operations"][1]["background_music"] == ""
         assert rec["operations"][1]["show_beat_rail"] is False
 

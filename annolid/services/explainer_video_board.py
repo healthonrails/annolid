@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 import os
+import re
 from typing import Any, Callable, Mapping, Sequence
 
 from annolid.services.explainer_latex import (
@@ -470,16 +471,41 @@ def _draw_segmented_chapter_rail(
             p.fillRect(QtCore.QRectF(tx - 1.0, y, 2.0, height), tick_col)
 
 
+_ACT_PREFIX_RE = re.compile(
+    r"^\s*act\s+(?:[ivxlcdm]+|\d+)\s*(?:[·•:\-–—|]\s*|$)",
+    re.IGNORECASE,
+)
+
+
+def clean_section_label(label: str) -> str:
+    """Strip leading 'Act I · ' / 'Act 2:' prefixes so section labels stay natural."""
+    text = str(label or "").strip()
+    if not text:
+        return ""
+    cleaned = _ACT_PREFIX_RE.sub("", text).strip()
+    return cleaned
+
+
 def _group_acts(
     scenes_meta: Sequence[Mapping[str, Any]],
 ) -> list[tuple[str, list[int]]]:
-    groups: list[tuple[str, list[int]]] = []
+    raw_groups: list[tuple[str, list[int]]] = []
     for idx, sm in enumerate(scenes_meta):
-        act_name = str(sm.get("act") or "").strip() or "Overview"
-        if groups and groups[-1][0] == act_name:
-            groups[-1][1].append(idx)
+        raw_name = str(sm.get("act") or "").strip()
+        if raw_groups and raw_groups[-1][0] == raw_name:
+            raw_groups[-1][1].append(idx)
         else:
-            groups.append((act_name, [idx]))
+            raw_groups.append((raw_name, [idx]))
+    groups: list[tuple[str, list[int]]] = []
+    for g_idx, (raw_name, idxs) in enumerate(raw_groups):
+        if not raw_name:
+            label = "Overview"
+        else:
+            label = clean_section_label(raw_name) or f"Part {g_idx + 1}"
+        if groups and groups[-1][0] == label:
+            groups[-1][1].extend(idxs)
+        else:
+            groups.append((label, list(idxs)))
     return groups
 
 
@@ -705,19 +731,25 @@ def draw_top_ribbon(
     elapsed_s: float | None = None,
     total_s: float | None = None,
     width: int = CANVAS_W,
+    height: int = CANVAS_H,
+    rail_position: str = "bottom",
     palette: ExplainerPalette = DARK_LECTURE_PALETTE,
 ) -> None:
-    """Draw persistent top navigation bar supporting short decks AND long multi-act videos.
+    """Draw persistent navigation ribbon supporting short decks AND long multi-section videos.
 
     ``ribbon_style`` controls the layout:
-    - ``"auto"`` (default): uses ``"acts"`` when scenes specify ``act`` labels,
+    - ``"auto"`` (default): uses ``"acts"`` when scenes specify section labels,
       ``"tabs"`` for short decks (<= 10 scenes), and ``"chapters"`` (YouTube-style
       active-chapter breadcrumb + segmented proportional timeline bar) for longer
       11–40+ scene documentaries with zero cramped tab truncation.
     - ``"tabs"``: classic pill stepper tabs (sliding window if > 12 scenes).
     - ``"chapters"``: uncrowded active chapter header + next teaser + segmented bar.
-    - ``"acts"``: grouped Act pills + active chapter pill + segmented bar.
+    - ``"acts"``: grouped section pills (with any 'Act I' prefixes stripped) +
+      active chapter pill + segmented bar.
     - ``"minimal"``: sleek translucent documentary strip maximizing canvas space.
+
+    ``rail_position`` controls where the proportional chapter segment line is drawn:
+    ``"bottom"`` (default, clean YouTube-style bottom edge rail), ``"top"``, or ``"none"``.
     """
     from qtpy import QtCore, QtGui
 
@@ -729,17 +761,22 @@ def draw_top_ribbon(
     p.setPen(QtGui.QPen(QtGui.QColor(148, 163, 184, 34), 1))
     p.drawLine(0, 74, width, 74)
 
-    rail_h = 5.0 if style in ("chapters", "acts") else 3.0
-    _draw_segmented_chapter_rail(
-        p,
-        scenes_meta,
-        active_idx,
-        global_progress,
-        y=74.0 - rail_h,
-        height=rail_h,
-        width=width,
-        palette=palette,
-    )
+    rail_pos = str(rail_position or "bottom").strip().lower()
+    if rail_pos != "none":
+        rail_h = 6.0 if style in ("chapters", "acts") else 4.0
+        rail_y = (
+            float(height) - rail_h if rail_pos == "bottom" else 74.0 - min(rail_h, 5.0)
+        )
+        _draw_segmented_chapter_rail(
+            p,
+            scenes_meta,
+            active_idx,
+            global_progress,
+            y=rail_y,
+            height=rail_h,
+            width=width,
+            palette=palette,
+        )
 
     brand_rect = QtCore.QRectF(48, 17, 250, 38)
     p.setPen(QtGui.QPen(qcol(palette.cyan, 0.55), 1.4))
@@ -755,7 +792,8 @@ def draw_top_ribbon(
 
     if style == "minimal":
         sm = scenes_meta[idx_clamped]
-        act_prefix = f"{sm['act']} · " if str(sm.get("act") or "").strip() else ""
+        sec_clean = clean_section_label(str(sm.get("act") or ""))
+        act_prefix = f"{sec_clean} · " if sec_clean else ""
         ch_title = str(
             sm.get("chapter_title") or sm.get("short_tab") or sm.get("id") or ""
         )
@@ -1296,6 +1334,7 @@ __all__ = [
     "beat_span",
     "check_latex_expression",
     "clamp01",
+    "clean_section_label",
     "compute_box_iou_xywh",
     "compute_iou",
     "draw_ambient_stage_life",

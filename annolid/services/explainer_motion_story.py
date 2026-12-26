@@ -1197,7 +1197,12 @@ def draw_act_interlude(
     """
     from qtpy import QtCore, QtGui
 
-    from annolid.services.explainer_video_board import draw_card, draw_pill, qcol
+    from annolid.services.explainer_video_board import (
+        clean_section_label,
+        draw_card,
+        draw_pill,
+        qcol,
+    )
 
     pal = _resolve_palette(palette)
     acc = accent or pal.amber
@@ -1213,7 +1218,7 @@ def draw_act_interlude(
     p.save()
     p.setOpacity(p.opacity() * u)
 
-    # Atmospheric stage spotlight behind the Act headline
+    # Atmospheric stage spotlight behind the section headline
     glow_r = max(rw, rh) * 0.48
     rad = QtGui.QRadialGradient(
         cx + 42.0 * math.sin(float(t_local) * 0.65),
@@ -1225,7 +1230,7 @@ def draw_act_interlude(
     rad.setColorAt(1.0, QtGui.QColor(0, 0, 0, 0))
     p.fillRect(rect, rad)
 
-    # Expanding horizontal documentary rule above and below the Act title
+    # Expanding horizontal documentary rule above and below the section title
     rule_w = min(rw * 0.62, 920.0) * smooth(min(1.0, u * 1.15))
     rule_y_top = y0 + rh * 0.14
     if rule_w > 8.0:
@@ -1241,8 +1246,9 @@ def draw_act_interlude(
             QtCore.QRectF(cx - rule_w * 0.5, rule_y_top, rule_w, 2.5), 1.2, 1.2
         )
 
-    # Act badge pill (e.g. "ACT II · THE HIDDEN MECHANISM")
-    badge_txt = _safe_uppercase_badge(act_label or "NEXT ACT")
+    # Section badge pill (strips any leading 'Act I · ' prefix so labels stay natural)
+    clean_badge = clean_section_label(act_label) or "NEXT SECTION"
+    badge_txt = _safe_uppercase_badge(clean_badge)
     draw_pill(
         p,
         cx,
