@@ -40,6 +40,7 @@ from annolid.services.explainer_motion import (
     NumberPlane,
     STORY_KIND_STYLES,
     ValueTracker,
+    draw_act_interlude,
     draw_archival_plate,
     draw_beat_stepper,
     draw_callout_banner,
@@ -54,6 +55,7 @@ from annolid.services.explainer_motion import (
     draw_notation_legend,
     draw_number_line,
     draw_parameter_slider,
+    draw_prediction_challenge,
     draw_quote_ribbon,
     draw_signal_flow,
     draw_story_cameo,
@@ -74,6 +76,7 @@ from annolid.services.explainer_video_kit import (
     ExplainerVideoResult,
     beat_prog,
     clamp01,
+    draw_ambient_stage_life,
     draw_board_background,
     draw_card,
     draw_pill,
@@ -137,6 +140,8 @@ def storyboard_to_scene_specs(
                 tail_pad_s=float(sc.tail_pad_s),
                 step_kind=sc.template,
                 concept_goal=sc.concept_goal,
+                act=sc.act,
+                transition=sc.transition,
             )
         )
     return out
@@ -172,17 +177,20 @@ def estimate_storyboard_timeline(
             if idx < len(sc.beats) - 1 and b.pause_after_s > 0.0:
                 cursor += float(b.pause_after_s)
         cursor += max(0.0, float(sc.tail_pad_s))
-        scenes_out.append(
-            {
-                "id": sc.id,
-                "chapter_title": sc.chapter_title,
-                "short_tab": sc.short_tab,
-                "start_s": round(sc_start, 4),
-                "end_s": round(cursor, 4),
-                "duration_s": round(cursor - sc_start, 4),
-                "beats": beat_recs,
-            }
-        )
+        sc_entry: dict[str, Any] = {
+            "id": sc.id,
+            "chapter_title": sc.chapter_title,
+            "short_tab": sc.short_tab,
+            "start_s": round(sc_start, 4),
+            "end_s": round(cursor, 4),
+            "duration_s": round(cursor - sc_start, 4),
+            "beats": beat_recs,
+        }
+        if str(sc.act or "").strip():
+            sc_entry["act"] = str(sc.act).strip()
+        if str(sc.transition or "crossfade").strip().lower() != "crossfade":
+            sc_entry["transition"] = str(sc.transition).strip().lower()
+        scenes_out.append(sc_entry)
     return {
         "schema_version": "2.0",
         "total_duration_s": round(max(cursor, 0.1), 4),
@@ -2423,8 +2431,118 @@ def _render_woven_story_aside(
     )
 
 
+def _render_act_interlude(
+    p: Any,
+    sc: StoryboardSceneSpec,
+    t_local: float,
+    beats: Mapping[str, Mapping[str, Any]],
+    palette: ExplainerPalette,
+    *,
+    param_override: float | None = None,
+) -> None:
+    """Full-stage cinematic documentary Act break card."""
+    from qtpy import QtCore
+
+    _ = param_override
+    pl = sc.payload or {}
+    acc = _resolve_accent(sc.accent, palette)
+    _bi, _active_b, b_enter = _active_beat_info(sc, t_local, beats)
+    b0 = sc.beats[0].id if sc.beats else None
+    intro_p = (
+        smooth(beat_prog(t_local, beats, b0, ramp_s=0.65))
+        if b0 and b0 in beats
+        else b_enter
+    )
+    draw_act_interlude(
+        p,
+        QtCore.QRectF(72.0, 96.0, 1776.0, 932.0),
+        str(pl.get("act_label") or sc.act or sc.eyebrow or "NEXT ACT"),
+        str(pl.get("title") or sc.chapter_title),
+        subtitle=str(pl.get("subtitle") or ""),
+        hook_question=str(pl.get("hook_question") or pl.get("question") or ""),
+        hero_tex=str(pl.get("hero_tex") or pl.get("formula_tex") or ""),
+        upcoming_chapters=list(pl.get("upcoming_chapters") or ()),
+        accent=acc,
+        progress=intro_p,
+        t_local=t_local,
+        palette=palette,
+    )
+
+
+def _render_prediction_challenge(
+    p: Any,
+    sc: StoryboardSceneSpec,
+    t_local: float,
+    beats: Mapping[str, Mapping[str, Any]],
+    palette: ExplainerPalette,
+    *,
+    param_override: float | None = None,
+) -> None:
+    """Interactive viewer intuition challenge with trap cross-out and payoff reveal."""
+    from qtpy import QtCore
+
+    _ = param_override
+    pl = sc.payload or {}
+    acc = _resolve_accent(sc.accent, palette)
+    _draw_storyboard_header(p, sc, "PAUSE & PREDICT · CHALLENGE", acc, palette)
+    b_idx, active_b, b_enter = _active_beat_info(sc, t_local, beats)
+    draw_beat_stepper(
+        p,
+        182.0,
+        184.0,
+        max(0, b_idx),
+        max(1, len(sc.beats)),
+        accent=acc,
+        palette=palette,
+    )
+    b0 = sc.beats[0].id if sc.beats else None
+    intro_p = (
+        smooth(beat_prog(t_local, beats, b0, ramp_s=0.55))
+        if b0 and b0 in beats
+        else 1.0
+    )
+
+    # Determine challenge stage (0=pose, 1=trap cross-out, 2=reveal) from beat focus or index
+    focus_raw = str(active_b.focus if active_b is not None else "").strip().lower()
+    if focus_raw in ("0", "pose", "question"):
+        stage = 0
+    elif focus_raw in ("1", "trap", "misconception"):
+        stage = 1
+    elif focus_raw in ("2", "reveal", "answer", "payoff"):
+        stage = 2
+    else:
+        n_b = len(sc.beats)
+        if n_b <= 1:
+            stage = 2
+        elif n_b == 2:
+            stage = 0 if b_idx == 0 else 2
+        else:
+            stage = min(2, max(0, b_idx))
+
+    trap_raw = pl.get("trap_index")
+    trap_idx = int(trap_raw) if trap_raw is not None else None
+    draw_prediction_challenge(
+        p,
+        QtCore.QRectF(84.0, 214.0, 1752.0, 816.0),
+        str(pl.get("question") or sc.chapter_title),
+        [str(o) for o in (pl.get("options") or ())],
+        stage=stage,
+        correct_index=int(pl.get("correct_index", 0)),
+        trap_index=trap_idx,
+        formula_tex=str(pl.get("formula_tex") or pl.get("hero_tex") or ""),
+        explanation=str(pl.get("explanation") or pl.get("takeaway") or ""),
+        badge=str(pl.get("badge") or "PAUSE & PREDICT"),
+        accent=acc,
+        progress=intro_p,
+        stage_progress=b_enter,
+        palette=palette,
+    )
+
+
 _TEMPLATE_RENDERERS: dict[str, Callable[..., None]] = {
     "title_hook": _render_title_hook,
+    "act_interlude": _render_act_interlude,
+    "prediction_challenge": _render_prediction_challenge,
     "history_timeline": _render_history_timeline,
     "discovery_story": _render_discovery_story,
     "case_study": _render_case_study,
@@ -2617,12 +2735,21 @@ def render_storyboard_frame_qimage(
             | QtGui.QPainter.SmoothPixmapTransform
         )
         draw_board_background(painter, palette=palette)
+        if spec.ambient_motion:
+            draw_ambient_stage_life(
+                painter,
+                float(sc_meta["start_s"]) + float(t_local),
+                palette=palette,
+            )
         draw_top_ribbon(
             painter,
             t_scenes,
             idx,
             gprog,
             brand_label=spec.brand_label,
+            ribbon_style=spec.ribbon_style,
+            elapsed_s=float(sc_meta["start_s"]) + float(t_local),
+            total_s=total_s,
             palette=palette,
         )
         beats_map = {b["id"]: b for b in sc_meta["beats"]}
@@ -2690,6 +2817,7 @@ def render_explainer_storyboard(
     *,
     qa_only: bool = False,
     qa_per_beat: bool = False,
+    qa_scenes: Sequence[str] | None = None,
     reuse_voiceover: bool = False,
     incremental_cache: bool = True,
     silent: bool = False,
@@ -2700,6 +2828,10 @@ def render_explainer_storyboard(
     speed: float | None = None,
     lang: str | None = None,
     add_chimes: bool = True,
+    ribbon_style: str | None = None,
+    ambient_motion: bool | None = None,
+    background_music: str | None = None,
+    video_encoder: str = "libx264",
     fps: int | None = None,
     crf: int | None = None,
     preset: str = "medium",
@@ -2730,6 +2862,21 @@ def render_explainer_storyboard(
         )
     )
 
+    eff_bgm = (
+        background_music
+        if background_music is not None
+        else (spec.background_music or None)
+    )
+    if eff_bgm and str(eff_bgm).strip().lower() not in {
+        "documentary",
+        "sizzle",
+        "none",
+        "off",
+    }:
+        bgm_p = Path(str(eff_bgm)).expanduser()
+        if not bgm_p.is_absolute():
+            eff_bgm = str((resolved_asset_root / bgm_p).resolve())
+
     return render_explainer_video(
         storyboard_to_scene_specs(spec),
         build_storyboard_scene_renderers(spec, asset_root=resolved_asset_root),
@@ -2737,6 +2884,14 @@ def render_explainer_storyboard(
         title=spec.title,
         output_filename=spec.output_filename,
         brand_label=spec.brand_label,
+        ribbon_style=str(ribbon_style or spec.ribbon_style or "auto"),
+        ambient_motion=(
+            bool(spec.ambient_motion)
+            if ambient_motion is None
+            else bool(ambient_motion)
+        ),
+        background_music=eff_bgm,
+        video_encoder=video_encoder,
         palette=get_explainer_palette(spec.palette),
         thumbnail_renderer=_make_thumbnail_renderer(spec),
         description_summary=spec.description_summary,
@@ -2745,6 +2900,7 @@ def render_explainer_storyboard(
         extra_pronunciations=spec.extra_pronunciations or None,
         qa_only=qa_only,
         qa_per_beat=qa_per_beat,
+        qa_scenes=qa_scenes,
         reuse_voiceover=reuse_voiceover,
         incremental_cache=incremental_cache,
         silent=silent,

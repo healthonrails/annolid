@@ -14,6 +14,7 @@ from typing import Any, Sequence
 from annolid.domain.explainer_video import (
     ExplainerStoryboardSpec,
     SUPPORTED_EXPLAINER_PALETTES,
+    SUPPORTED_RIBBON_STYLES,
     TEMPLATE_DESCRIPTIONS,
     build_explainer_preset,
     collect_explainer_latex_expressions,
@@ -110,6 +111,29 @@ class AnnolidExplainerVideoTool(FunctionTool):
                 "per_beat": {
                     "type": "boolean",
                     "description": "Generate per-beat QA stills and scene contact sheets.",
+                },
+                "scenes": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional subset of scene IDs or 1-based indices for fast QA preview.",
+                },
+                "ribbon_style": {
+                    "type": "string",
+                    "enum": list(SUPPORTED_RIBBON_STYLES),
+                    "description": "Top navigation style ('auto', 'tabs', 'chapters', 'acts', 'minimal').",
+                },
+                "ambient_motion": {
+                    "type": "boolean",
+                    "description": "Enable subtle drifting studio glow and bottom beat-cadence bar.",
+                },
+                "background_music": {
+                    "type": "string",
+                    "description": "Optional sidechain-ducked soundtrack ('documentary', 'sizzle', or WAV path).",
+                },
+                "video_encoder": {
+                    "type": "string",
+                    "enum": ["libx264", "videotoolbox", "auto"],
+                    "description": "H.264 video encoder backend (default: libx264).",
                 },
                 "qa_only": {
                     "type": "boolean",
@@ -298,9 +322,24 @@ class AnnolidExplainerVideoTool(FunctionTool):
                 prompt_checked = (
                     str(self._check_read(str(prompt_raw))) if prompt_raw else None
                 )
+                bgm_raw = kwargs.get("background_music")
+                bgm_checked: str | None = None
+                if bgm_raw is not None and str(bgm_raw).strip():
+                    bgm_txt = str(bgm_raw).strip()
+                    if bgm_txt.lower() in {"documentary", "sizzle", "none", "off"}:
+                        bgm_checked = bgm_txt
+                    else:
+                        bgm_checked = str(self._check_read(bgm_txt))
                 qa_only = action == "preview" or bool(kwargs.get("qa_only", False))
                 silent = action == "preview" or bool(kwargs.get("silent", False))
                 per_beat = bool(kwargs.get("per_beat", action == "preview"))
+                raw_scenes = kwargs.get("scenes")
+                qa_scenes = (
+                    [str(s).strip() for s in raw_scenes if str(s).strip()]
+                    if isinstance(raw_scenes, Sequence)
+                    and not isinstance(raw_scenes, (str, bytes))
+                    else None
+                )
 
                 res = await asyncio.to_thread(
                     render_explainer_storyboard,
@@ -308,6 +347,7 @@ class AnnolidExplainerVideoTool(FunctionTool):
                     out_dir,
                     qa_only=qa_only,
                     qa_per_beat=per_beat,
+                    qa_scenes=qa_scenes,
                     reuse_voiceover=bool(kwargs.get("reuse_voiceover", False)),
                     silent=silent,
                     profile=kwargs.get("profile"),
@@ -319,6 +359,14 @@ class AnnolidExplainerVideoTool(FunctionTool):
                         if kwargs.get("speed") is not None
                         else None
                     ),
+                    ribbon_style=kwargs.get("ribbon_style"),
+                    ambient_motion=(
+                        bool(kwargs["ambient_motion"])
+                        if kwargs.get("ambient_motion") is not None
+                        else None
+                    ),
+                    background_music=bgm_checked,
+                    video_encoder=str(kwargs.get("video_encoder") or "libx264"),
                     fps=int(kwargs["fps"]) if kwargs.get("fps") is not None else None,
                     deep_verify=bool(kwargs.get("deep_verify", False)),
                     overwrite=bool(kwargs.get("overwrite", True)),

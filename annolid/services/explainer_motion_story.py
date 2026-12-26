@@ -1169,12 +1169,486 @@ def draw_history_timeline(
     return node_centers
 
 
+# ---------------------------------------------------------------------------
+# 11. Long-Form Documentary Act Interludes & Viewer Prediction Challenges
+# ---------------------------------------------------------------------------
+
+
+def draw_act_interlude(
+    p: Any,
+    rect: Any,
+    act_label: str,
+    title: str,
+    *,
+    subtitle: str = "",
+    hook_question: str = "",
+    hero_tex: str = "",
+    upcoming_chapters: Sequence[str] = (),
+    accent: str | None = None,
+    progress: float = 1.0,
+    t_local: float = 0.0,
+    palette: Any = None,
+) -> Any:
+    """Draw a cinematic full-stage documentary Act break card to reset viewer attention.
+
+    Designed for longer multi-act YouTube science documentaries (10–25+ min),
+    creating crisp dramatic chapter turns with an animated light sweep, large
+    typographic hierarchy, optional formula teaser, and upcoming chapter pills.
+    """
+    from qtpy import QtCore, QtGui
+
+    from annolid.services.explainer_video_board import draw_card, draw_pill, qcol
+
+    pal = _resolve_palette(palette)
+    acc = accent or pal.amber
+    u = smooth(progress)
+    if u <= 0.01:
+        return rect
+
+    cx = float(rect.center().x())
+    y0 = float(rect.top())
+    rw = float(rect.width())
+    rh = float(rect.height())
+
+    p.save()
+    p.setOpacity(p.opacity() * u)
+
+    # Atmospheric stage spotlight behind the Act headline
+    glow_r = max(rw, rh) * 0.48
+    rad = QtGui.QRadialGradient(
+        cx + 42.0 * math.sin(float(t_local) * 0.65),
+        y0 + rh * 0.36,
+        glow_r,
+    )
+    rad.setColorAt(0.0, qcol(acc, 0.16))
+    rad.setColorAt(0.45, qcol(pal.cyan, 0.06))
+    rad.setColorAt(1.0, QtGui.QColor(0, 0, 0, 0))
+    p.fillRect(rect, rad)
+
+    # Expanding horizontal documentary rule above and below the Act title
+    rule_w = min(rw * 0.62, 920.0) * smooth(min(1.0, u * 1.15))
+    rule_y_top = y0 + rh * 0.14
+    if rule_w > 8.0:
+        lg = QtGui.QLinearGradient(cx - rule_w * 0.5, 0, cx + rule_w * 0.5, 0)
+        lg.setColorAt(0.0, QtGui.QColor(0, 0, 0, 0))
+        lg.setColorAt(0.25, qcol(acc, 0.72))
+        lg.setColorAt(0.50, qcol(pal.text, 0.90))
+        lg.setColorAt(0.75, qcol(acc, 0.72))
+        lg.setColorAt(1.0, QtGui.QColor(0, 0, 0, 0))
+        p.setPen(QtCore.Qt.NoPen)
+        p.setBrush(lg)
+        p.drawRoundedRect(
+            QtCore.QRectF(cx - rule_w * 0.5, rule_y_top, rule_w, 2.5), 1.2, 1.2
+        )
+
+    # Act badge pill (e.g. "ACT II · THE HIDDEN MECHANISM")
+    badge_txt = _safe_uppercase_badge(act_label or "NEXT ACT")
+    draw_pill(
+        p,
+        cx,
+        rule_y_top + 46.0,
+        badge_txt,
+        bg=acc,
+        bg_alpha=0.22,
+        border=acc,
+        fg=acc,
+        font_size=18,
+        pad_x=26.0,
+        pad_y=8.0,
+        max_width=rw * 0.78,
+        palette=pal,
+    )
+
+    # Dramatic hero Act title
+    title_y = rule_y_top + 88.0
+    title_h = 124.0
+    draw_text_box(
+        p,
+        QtCore.QRectF(rect.left() + 80.0, title_y, rw - 160.0, title_h),
+        title,
+        size=52,
+        bold=True,
+        color=pal.text,
+        align="center",
+        valign="center",
+        parse_math=True,
+        palette=pal,
+    )
+
+    cur_y = title_y + title_h + 12.0
+    # Hook question or dramatic subtitle
+    lead_copy = hook_question or subtitle
+    if lead_copy:
+        draw_text_box(
+            p,
+            QtCore.QRectF(rect.left() + 140.0, cur_y, rw - 280.0, 96.0),
+            lead_copy,
+            size=26,
+            italic=bool(hook_question),
+            family=pal.font_note if hook_question else pal.font_ui,
+            color=acc if hook_question else pal.subtext,
+            align="center",
+            valign="center",
+            parse_math=True,
+            palette=pal,
+        )
+        cur_y += 108.0
+
+    # Optional glowing formula teaser card
+    if hero_tex:
+        box_w = min(980.0, rw - 280.0)
+        box_h = 148.0
+        eq_box = QtCore.QRectF(cx - box_w * 0.5, cur_y, box_w, box_h)
+        draw_card(
+            p,
+            eq_box,
+            fill=pal.panel,
+            fill_alpha=0.92,
+            border=acc,
+            border_alpha=0.80,
+            border_w=2.0,
+            radius=20.0,
+            glow=acc,
+            palette=pal,
+        )
+        draw_write_latex(
+            p,
+            eq_box.center().x(),
+            eq_box.center().y(),
+            hero_tex,
+            progress=smooth(max(0.0, (u - 0.15) / 0.85)),
+            font_size=34,
+            color=acc,
+            max_width=box_w - 72.0,
+            max_height=box_h - 32.0,
+            spark_color=pal.cyan,
+        )
+        cur_y += box_h + 26.0
+    elif subtitle and hook_question:
+        draw_text_box(
+            p,
+            QtCore.QRectF(rect.left() + 180.0, cur_y, rw - 360.0, 66.0),
+            subtitle,
+            size=21,
+            color=pal.subtext,
+            align="center",
+            valign="center",
+            parse_math=True,
+            palette=pal,
+        )
+        cur_y += 78.0
+
+    # Upcoming chapter roadmap chips along the bottom
+    chapters = [str(c).strip() for c in upcoming_chapters if str(c or "").strip()][:5]
+    if chapters:
+        chip_y = min(float(rect.bottom()) - 58.0, max(cur_y + 24.0, y0 + rh * 0.82))
+        n_c = len(chapters)
+        gap = 16.0
+        max_chip_w = min(290.0, (rw - 160.0 - gap * (n_c - 1)) / n_c)
+        total_w = n_c * max_chip_w + (n_c - 1) * gap
+        sx = cx - total_w * 0.5
+        for c_idx, ch_lbl in enumerate(chapters):
+            cp = smooth(max(0.0, min(1.0, (u - 0.18 - c_idx * 0.08) / 0.45)))
+            if cp <= 0.02:
+                continue
+            p.save()
+            p.setOpacity(p.opacity() * cp)
+            draw_pill(
+                p,
+                sx + c_idx * (max_chip_w + gap) + max_chip_w * 0.5,
+                chip_y,
+                f"{c_idx + 1}. {ch_lbl}",
+                bg=pal.panel_alt,
+                bg_alpha=0.92,
+                border=acc if c_idx == 0 else pal.border,
+                fg=pal.text if c_idx == 0 else pal.subtext,
+                font_size=15,
+                pad_x=16.0,
+                pad_y=7.0,
+                max_width=max_chip_w,
+                palette=pal,
+            )
+            p.restore()
+
+    p.restore()
+    return rect
+
+
+def draw_prediction_challenge(
+    p: Any,
+    rect: Any,
+    question: str,
+    options: Sequence[str],
+    *,
+    stage: int = 0,
+    correct_index: int = 0,
+    trap_index: int | None = None,
+    formula_tex: str = "",
+    explanation: str = "",
+    badge: str = "PAUSE & PREDICT",
+    accent: str | None = None,
+    progress: float = 1.0,
+    stage_progress: float = 1.0,
+    palette: Any = None,
+) -> list[Any]:
+    """Draw an interactive multi-stage viewer intuition challenge.
+
+    - ``stage == 0``: Pose the counterintuitive question + 2–4 option tiles.
+    - ``stage == 1``: Cross out the intuitive trap (if ``trap_index`` is set)
+      while keeping curiosity suspense high.
+    - ``stage >= 2``: Illuminate the true answer in emerald/gold and reveal the
+      mathematical explanation banner underneath.
+    """
+    from qtpy import QtCore, QtGui
+
+    from annolid.services.explainer_video_board import (
+        draw_card,
+        draw_pill,
+        make_font,
+        qcol,
+    )
+
+    pal = _resolve_palette(palette)
+    acc = accent or pal.amber
+    u = smooth(progress)
+    su = smooth(stage_progress)
+    if u <= 0.01:
+        return []
+
+    opts = [str(o).strip() for o in options if str(o or "").strip()][:4]
+    if not opts:
+        opts = ["Option A", "Option B"]
+    n_opts = len(opts)
+    corr_idx = max(0, min(n_opts - 1, int(correct_index)))
+    t_idx = (
+        int(trap_index)
+        if trap_index is not None and 0 <= int(trap_index) < n_opts
+        else None
+    )
+
+    x0 = float(rect.left())
+    y0 = float(rect.top())
+    rw = float(rect.width())
+    rh = float(rect.height())
+
+    p.save()
+    p.setOpacity(p.opacity() * u)
+
+    # 1. Top prompt / puzzle card
+    has_formula = bool(str(formula_tex or "").strip())
+    q_h = 152.0 if has_formula else 132.0
+    q_rect = QtCore.QRectF(x0, y0, rw, q_h)
+    draw_card(
+        p,
+        q_rect,
+        fill=pal.panel,
+        fill_alpha=0.94,
+        border=acc,
+        border_alpha=0.82,
+        border_w=2.0,
+        radius=18.0,
+        glow=acc,
+        palette=pal,
+    )
+    draw_pill(
+        p,
+        x0 + 24.0,
+        y0 + 28.0,
+        _safe_uppercase_badge(badge or "PAUSE & PREDICT"),
+        bg=acc,
+        bg_alpha=0.22,
+        border=acc,
+        fg=acc,
+        font_size=14,
+        pad_x=16.0,
+        pad_y=5.0,
+        align_left=True,
+        palette=pal,
+    )
+    if has_formula:
+        q_text_w = rw * 0.56
+        draw_text_box(
+            p,
+            QtCore.QRectF(x0 + 26.0, y0 + 50.0, q_text_w, q_h - 62.0),
+            question,
+            size=24,
+            bold=True,
+            color=pal.text,
+            valign="center",
+            parse_math=True,
+            palette=pal,
+        )
+        draw_write_latex(
+            p,
+            x0 + q_text_w + (rw - q_text_w - 28.0) * 0.5 + 10.0,
+            y0 + q_h * 0.54,
+            formula_tex,
+            progress=u,
+            font_size=26,
+            color=pal.cyan,
+            max_width=rw - q_text_w - 64.0,
+            max_height=q_h - 36.0,
+        )
+    else:
+        draw_text_box(
+            p,
+            QtCore.QRectF(x0 + 26.0, y0 + 50.0, rw - 52.0, q_h - 60.0),
+            question,
+            size=26,
+            bold=True,
+            color=pal.text,
+            valign="center",
+            parse_math=True,
+            palette=pal,
+        )
+
+    # 2. Option choice tiles (2x2 for 3–4 options, 1x2 for 2 options)
+    show_expl = stage >= 2 and bool(str(explanation or "").strip())
+    expl_h = 162.0 if show_expl else 0.0
+    grid_top = y0 + q_h + 22.0
+    grid_h = max(180.0, rh - q_h - 22.0 - (expl_h + 20.0 if show_expl else 0.0))
+    cols = 2
+    rows = 1 if n_opts <= 2 else 2
+    gap_x = 24.0
+    gap_y = 20.0
+    tile_w = (rw - gap_x * (cols - 1)) / cols
+    tile_h = (grid_h - gap_y * (rows - 1)) / rows
+    letters = ("A", "B", "C", "D")
+    tile_rects: list[Any] = []
+
+    for idx, opt_txt in enumerate(opts):
+        r_i, c_i = divmod(idx, cols)
+        tx = x0 + c_i * (tile_w + gap_x)
+        ty = grid_top + r_i * (tile_h + gap_y)
+        trect = QtCore.QRectF(tx, ty, tile_w, tile_h)
+        tile_rects.append(trect)
+
+        is_trap = t_idx is not None and idx == t_idx and stage >= 1
+        is_correct = idx == corr_idx and stage >= 2
+        is_dimmed = (stage >= 2 and not is_correct) or (is_trap and not is_correct)
+
+        if is_correct:
+            border_col = pal.green
+            fill_col = pal.panel_alt
+            glow_col = pal.green
+            tile_op = 1.0
+            tag_txt = "✓ TRUE ANSWER"
+            tag_col = pal.green
+        elif is_trap:
+            border_col = pal.red
+            fill_col = pal.panel
+            glow_col = None
+            tile_op = lerp(1.0, 0.56, su if stage == 1 else 1.0)
+            tag_txt = "✕ COMMON TRAP"
+            tag_col = pal.red
+        else:
+            border_col = pal.border if is_dimmed else pal.cyan
+            fill_col = pal.panel
+            glow_col = None
+            tile_op = lerp(1.0, 0.38, su) if is_dimmed else 1.0
+            tag_txt = ""
+            tag_col = pal.cyan
+
+        p.save()
+        p.setOpacity(p.opacity() * tile_op)
+        draw_card(
+            p,
+            trect,
+            fill=fill_col,
+            fill_alpha=0.94,
+            border=border_col,
+            border_alpha=0.92 if (is_correct or is_trap) else 0.55,
+            border_w=2.8 if is_correct else (2.0 if is_trap else 1.5),
+            radius=16.0,
+            glow=glow_col,
+            palette=pal,
+        )
+
+        # Letter badge circle (A / B / C / D)
+        badge_r = 22.0
+        bcx = tx + 38.0
+        bcy = ty + tile_h * 0.5
+        p.setBrush(qcol(border_col, 0.22))
+        p.setPen(QtGui.QPen(qcol(border_col, 0.92), 2.0))
+        p.drawEllipse(QtCore.QPointF(bcx, bcy), badge_r, badge_r)
+        p.setFont(make_font(pal.font_ui, 18, bold=True))
+        p.setPen(QtGui.QColor(pal.text if is_correct else border_col))
+        p.drawText(
+            QtCore.QRectF(bcx - badge_r, bcy - badge_r, badge_r * 2, badge_r * 2),
+            QtCore.Qt.AlignCenter,
+            letters[idx],
+        )
+
+        text_x = tx + 76.0
+        text_w = tile_w - 96.0
+        top_pad = 36.0 if tag_txt else 14.0
+        draw_text_box(
+            p,
+            QtCore.QRectF(text_x, ty + top_pad, text_w, tile_h - top_pad - 14.0),
+            opt_txt,
+            size=22 if n_opts <= 2 else 19,
+            bold=is_correct,
+            color=pal.text if not is_dimmed else pal.subtext,
+            valign="center",
+            parse_math=True,
+            palette=pal,
+        )
+
+        # Animated crimson cross-out strike across the option body (kept clear of top-right badge)
+        if is_trap:
+            strike_p = su if stage == 1 else 1.0
+            sx0, sy0 = tx + 22.0, ty + tile_h - 20.0
+            sx1 = lerp(sx0, tx + tile_w - 22.0, strike_p)
+            sy1 = lerp(sy0, ty + 48.0, strike_p)
+            p.setPen(QtGui.QPen(qcol(pal.red, 0.58), 2.8, QtCore.Qt.SolidLine))
+            p.drawLine(QtCore.QPointF(sx0, sy0), QtCore.QPointF(sx1, sy1))
+
+        if tag_txt:
+            draw_pill(
+                p,
+                tx + tile_w - 16.0,
+                ty + 24.0,
+                tag_txt,
+                bg=tag_col,
+                bg_alpha=0.22,
+                border=tag_col,
+                fg=tag_col,
+                font_size=12,
+                pad_x=12.0,
+                pad_y=4.0,
+                align_right=True,
+                palette=pal,
+            )
+        p.restore()
+
+    # 3. Bottom mathematical payoff banner revealed on stage >= 2
+    if show_expl:
+        expl_rect = QtCore.QRectF(x0, grid_top + grid_h + 20.0, rw, expl_h)
+        draw_callout_banner(
+            p,
+            expl_rect,
+            badge="WHY IT WORKS · PAYOFF",
+            headline=f"Answer {letters[corr_idx]}: {opts[corr_idx]}",
+            body=explanation,
+            accent=pal.green,
+            progress=su,
+            body_size=19,
+            parse_math=True,
+            palette=pal,
+        )
+
+    p.restore()
+    return tile_rects
+
+
 __all__ = [
     "STORY_KIND_STYLES",
+    "draw_act_interlude",
     "draw_archival_plate",
     "draw_case_study_card",
     "draw_history_timeline",
     "draw_portrait_medallion",
+    "draw_prediction_challenge",
     "draw_quote_ribbon",
     "draw_scene_header_with_cameo",
     "draw_story_cameo",

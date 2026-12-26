@@ -527,6 +527,7 @@ def draw_heatmap_panel(
             color=pal.subtext,
             align="center",
             valign="center",
+            parse_math=True,
             palette=pal,
         )
     p.restore()
@@ -704,6 +705,7 @@ def draw_1d_signal_card(
             bold=True,
             color=pal.subtext,
             align="center",
+            parse_math=True,
             palette=pal,
         )
     p.restore()
@@ -1344,6 +1346,7 @@ def draw_dual_signal_compare_card(
             bold=True,
             color=pal.subtext,
             align="center",
+            parse_math=True,
             palette=pal,
         )
     p.restore()

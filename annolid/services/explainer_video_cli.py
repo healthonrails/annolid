@@ -13,6 +13,7 @@ from typing import Optional, Sequence
 
 from annolid.domain.explainer_video import (
     SUPPORTED_EXPLAINER_PALETTES,
+    SUPPORTED_RIBBON_STYLES,
     TEMPLATE_DESCRIPTIONS,
     build_explainer_preset,
     collect_explainer_latex_expressions,
@@ -151,6 +152,13 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     return 0 if all_ok else 1
 
 
+def _parse_scenes_arg(raw: str | None) -> list[str] | None:
+    if not raw:
+        return None
+    parts = [s.strip() for s in str(raw).split(",") if s.strip()]
+    return parts or None
+
+
 def _cmd_preview(args: argparse.Namespace) -> int:
     spec_path = Path(args.spec).expanduser().resolve()
     result = render_explainer_storyboard(
@@ -158,6 +166,11 @@ def _cmd_preview(args: argparse.Namespace) -> int:
         args.out_dir,
         qa_only=True,
         qa_per_beat=bool(args.per_beat),
+        qa_scenes=_parse_scenes_arg(getattr(args, "scenes", None)),
+        ribbon_style=getattr(args, "ribbon_style", None),
+        ambient_motion=(
+            False if bool(getattr(args, "no_ambient_motion", False)) else None
+        ),
         reuse_voiceover=bool(args.reuse_voiceover),
         silent=True,
     )
@@ -224,6 +237,7 @@ def _cmd_render(args: argparse.Namespace) -> int:
         args.out_dir,
         qa_only=bool(args.qa_only),
         qa_per_beat=bool(args.per_beat),
+        qa_scenes=_parse_scenes_arg(getattr(args, "scenes", None)),
         reuse_voiceover=bool(args.reuse_voiceover),
         incremental_cache=not bool(args.no_cache),
         silent=bool(args.silent),
@@ -234,6 +248,12 @@ def _cmd_render(args: argparse.Namespace) -> int:
         speed=args.speed,
         lang=args.lang,
         add_chimes=not bool(args.no_chimes),
+        ribbon_style=getattr(args, "ribbon_style", None),
+        ambient_motion=(
+            False if bool(getattr(args, "no_ambient_motion", False)) else None
+        ),
+        background_music=getattr(args, "background_music", None),
+        video_encoder=str(getattr(args, "encoder", "libx264") or "libx264"),
         fps=args.fps,
         crf=args.crf,
         preset=args.preset,
@@ -340,6 +360,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Also capture per-beat QA stills and scene contact sheets.",
     )
     p_prev.add_argument(
+        "--scenes",
+        default=None,
+        help="Comma-separated scene IDs or 1-based indices to preview (fast subset QA).",
+    )
+    p_prev.add_argument(
+        "--ribbon-style",
+        choices=SUPPORTED_RIBBON_STYLES,
+        default=None,
+        help="Override top navigation style ('auto', 'tabs', 'chapters', 'acts', 'minimal').",
+    )
+    p_prev.add_argument(
+        "--no-ambient-motion",
+        action="store_true",
+        help="Disable subtle ambient lighting and bottom beat-cadence micro-rail.",
+    )
+    p_prev.add_argument(
         "--reuse-voiceover", action="store_true", help="Reuse existing timeline."
     )
     p_prev.add_argument("--json", action="store_true", help="Output JSON.")
@@ -379,6 +415,33 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_ren.add_argument(
         "--per-beat", action="store_true", help="Generate per-beat contact sheets."
+    )
+    p_ren.add_argument(
+        "--scenes",
+        default=None,
+        help="Comma-separated scene IDs or 1-based indices to filter QA still rendering.",
+    )
+    p_ren.add_argument(
+        "--ribbon-style",
+        choices=SUPPORTED_RIBBON_STYLES,
+        default=None,
+        help="Override top navigation style ('auto', 'tabs', 'chapters', 'acts', 'minimal').",
+    )
+    p_ren.add_argument(
+        "--background-music",
+        default=None,
+        help="Optional ducked soundtrack ('documentary', 'sizzle', or path to WAV).",
+    )
+    p_ren.add_argument(
+        "--no-ambient-motion",
+        action="store_true",
+        help="Disable subtle ambient studio lighting and bottom beat-cadence micro-rail.",
+    )
+    p_ren.add_argument(
+        "--encoder",
+        choices=("libx264", "videotoolbox", "auto"),
+        default="libx264",
+        help="H.264 encoder backend (default: libx264).",
     )
     p_ren.add_argument(
         "--reuse-voiceover", action="store_true", help="Reuse cached timeline/beats."

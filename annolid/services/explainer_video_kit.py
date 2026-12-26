@@ -34,10 +34,12 @@ from dataclasses import dataclass, field
 import json
 import math
 from pathlib import Path
+import queue
 import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
 
@@ -70,6 +72,7 @@ from annolid.services.explainer_motion import (
     compute_radon_sinogram,
     double_smooth,
     draw_1d_signal_card,
+    draw_act_interlude,
     draw_archival_plate,
     draw_beat_stepper,
     draw_billboard_latex_3d,
@@ -102,6 +105,7 @@ from annolid.services.explainer_motion import (
     draw_point_3d,
     draw_polar_jacobian_diagram,
     draw_portrait_medallion,
+    draw_prediction_challenge,
     draw_quote_ribbon,
     draw_scatter_with_fit,
     draw_scene_header_with_cameo,
@@ -164,6 +168,7 @@ from annolid.services.explainer_video_board import (
     DEFAULT_XFADE_S,
     ExplainerPalette,
     PALETTES,
+    SUPPORTED_RIBBON_STYLES,
     THREE_BLUE_ONE_BROWN_PALETTE,
     _BG_CACHE as _BG_CACHE,
     _LATEX_CACHE as _LATEX_CACHE,
@@ -178,6 +183,7 @@ from annolid.services.explainer_video_board import (
     clamp01,
     compute_box_iou_xywh,
     compute_iou,
+    draw_ambient_stage_life,
     draw_arrow,
     draw_bbox,
     draw_board_background,
@@ -313,13 +319,27 @@ SceneRenderFn = Callable[[Any, float, Mapping[str, Mapping[str, Any]]], None]
 ThumbnailRenderFn = Callable[[Any, Sequence[Mapping[str, Any]]], None]
 
 
-def _qimage_to_rgb_bytes(img, width: int, height: int) -> bytes:
+def _qimage_to_rgb_view(img, width: int, height: int):
+    """Return a zero-copy RGB24 memoryview when tightly packed, else contiguous bytes."""
+    row_bytes = int(width) * 3
+    nbytes = row_bytes * int(height)
+    bpl = int(img.bytesPerLine())
+    if bpl == row_bytes:
+        mv = memoryview(img.constBits())
+        if len(mv) >= nbytes:
+            return mv[:nbytes]
     import numpy as np
 
-    bpl = img.bytesPerLine()
     ptr = img.constBits()
-    arr = np.frombuffer(ptr, dtype=np.uint8, count=height * bpl).reshape((height, bpl))
-    return arr[:, : width * 3].tobytes()
+    arr = np.frombuffer(ptr, dtype=np.uint8, count=int(height) * bpl).reshape(
+        (int(height), bpl)
+    )
+    return arr[:, :row_bytes].tobytes()
+
+
+def _qimage_to_rgb_bytes(img, width: int, height: int) -> bytes:
+    chunk = _qimage_to_rgb_view(img, width, height)
+    return chunk if isinstance(chunk, bytes) else chunk.tobytes()
 
 
 def format_explainer_x_post(
@@ -418,6 +438,23 @@ def write_explainer_publish_bundle(
         yt_parts.extend([description_summary.strip(), ""])
     yt_parts.append("Chapters:")
     yt_parts.extend(chapter_lines)
+    act_rows: list[tuple[str, float, int]] = []
+    for sc in scenes:
+        act_lbl = str(sc.get("act") or "").strip()
+        if not act_lbl:
+            continue
+        if act_rows and act_rows[-1][0] == act_lbl:
+            prev_lbl, prev_t, prev_cnt = act_rows[-1]
+            act_rows[-1] = (prev_lbl, prev_t, prev_cnt + 1)
+        else:
+            act_rows.append((act_lbl, float(sc.get("start_s", 0.0)), 1))
+    if act_rows:
+        yt_parts.extend(["", "Story Arc (Acts):"])
+        for act_lbl, start_s, cnt in act_rows:
+            ch_word = "chapter" if cnt == 1 else "chapters"
+            yt_parts.append(
+                f"- {format_chapter_timestamp(start_s)} {act_lbl} ({cnt} {ch_word})"
+            )
     if key_takeaways:
         yt_parts.extend(["", "Key Takeaways:"])
         yt_parts.extend(f"- {item}" for item in key_takeaways)
@@ -467,6 +504,27 @@ def write_explainer_publish_bundle(
     return ExplainerPublishBundle(yt_path, x_post_path, readme_path)
 
 
+def _scene_matches_qa_filter(
+    idx: int,
+    sc: Mapping[str, Any],
+    qa_scenes: Sequence[str] | None,
+) -> bool:
+    if not qa_scenes:
+        return True
+    wanted = {str(x).strip().lower() for x in qa_scenes if str(x or "").strip()}
+    if not wanted:
+        return True
+    sc_id = str(sc.get("id") or "").strip().lower()
+    safe_id = _safe_filename_component(sc_id, f"scene_{idx + 1:02d}").lower()
+    candidates = {
+        sc_id,
+        safe_id,
+        str(idx + 1),
+        f"{idx + 1:02d}",
+    }
+    return bool(wanted & candidates)
+
+
 def _write_explainer_qa_and_thumbnail(
     out_root: Path,
     t_scenes: Sequence[Mapping[str, Any]],
@@ -478,6 +536,7 @@ def _write_explainer_qa_and_thumbnail(
     qa_per_beat: bool,
     qa_beat_frac: float,
     thumbnail_renderer: ThumbnailRenderFn | None,
+    qa_scenes: Sequence[str] | None = None,
 ) -> tuple[list[Path], list[Path], list[Path], Path | None]:
     """Render per-scene QA stills, optional per-beat contact sheets, and 1280x720 thumbnail."""
     from qtpy import QtCore, QtGui
@@ -492,6 +551,8 @@ def _write_explainer_qa_and_thumbnail(
         beats_qa_dir.mkdir(parents=True, exist_ok=True)
 
     for idx, sc in enumerate(t_scenes):
+        if not _scene_matches_qa_filter(idx, sc, qa_scenes):
+            continue
         safe_sc_id = _safe_filename_component(str(sc["id"]), f"scene_{idx + 1:02d}")
         t_qa = float(sc["duration_s"]) * clamp01(qa_frac)
         gprog = (float(sc["start_s"]) + t_qa) / max(total_s, 1e-3)
@@ -553,7 +614,7 @@ def _write_explainer_qa_and_thumbnail(
                     draw_pill(
                         sp,
                         tx + tile_w - 14.0,
-                        ty + 22.0,
+                        ty + tile_h - 22.0,
                         f"BEAT {bid}",
                         bg=palette.cyan,
                         bg_alpha=0.92,
@@ -604,6 +665,492 @@ def _write_explainer_qa_and_thumbnail(
     return qa_paths, beat_qa_paths, contact_sheets, thumb_path
 
 
+def _active_beat_progress_for_scene(
+    sc: Mapping[str, Any],
+    t_local: float,
+) -> float:
+    """Return 0->1 progress within the currently active beat (or scene fallback)."""
+    beats = list(sc.get("beats") or ())
+    if not beats:
+        return clamp01(float(t_local) / max(float(sc.get("duration_s") or 1.0), 1e-3))
+    tl = float(t_local)
+    for b in beats:
+        s0 = float(b.get("local_start_s", 0.0))
+        s1 = float(b.get("local_end_s", s0 + float(b.get("duration_s", 0.1))))
+        if tl < s0:
+            return 0.0
+        if tl <= s1:
+            return clamp01((tl - s0) / max(s1 - s0, 0.05))
+    return 1.0
+
+
+def _ffmpeg_has_encoder(ffmpeg_bin: str, encoder_name: str) -> bool:
+    try:
+        res = subprocess.run(
+            [ffmpeg_bin, "-hide_banner", "-encoders"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+        return res.returncode == 0 and encoder_name in res.stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _resolve_video_encoder_args(
+    ffmpeg_bin: str,
+    video_encoder: str,
+    *,
+    crf: int,
+    preset: str,
+) -> tuple[str, list[str]]:
+    req = str(video_encoder or "libx264").strip().lower()
+    if req in ("videotoolbox", "h264_videotoolbox", "auto"):
+        if _ffmpeg_has_encoder(ffmpeg_bin, "h264_videotoolbox"):
+            qv = max(45, min(85, int(round(100.0 - float(crf) * 1.8))))
+            return "h264_videotoolbox", [
+                "-c:v",
+                "h264_videotoolbox",
+                "-q:v",
+                str(qv),
+                "-pix_fmt",
+                "yuv420p",
+            ]
+    return "libx264", [
+        "-c:v",
+        "libx264",
+        "-preset",
+        str(preset),
+        "-crf",
+        str(int(crf)),
+        "-pix_fmt",
+        "yuv420p",
+    ]
+
+
+def _prepare_explainer_audio_track(
+    *,
+    master_audio_path: Path,
+    out_root: Path,
+    total_s: float,
+    fps: int,
+    silent: bool,
+    background_music: str | None,
+    music_idle_gain: float,
+    music_duck_gain: float,
+) -> Path:
+    """Optionally sidechain-duck a documentary/sizzle or custom WAV soundtrack under voiceover."""
+    raw_bgm = str(background_music or "").strip()
+    if silent or not raw_bgm or raw_bgm.lower() in {"none", "off"}:
+        return master_audio_path
+
+    from annolid.services.cinema_video_kit import (
+        mix_voiceover_with_ducked_music,
+        synthesize_studio_soundtrack,
+    )
+
+    vo_dir = out_root / "voiceover"
+    low = raw_bgm.lower()
+    if low in {"documentary", "sizzle"}:
+        bgm_wav = vo_dir / f"soundtrack_{low}.wav"
+        bgm_meta = vo_dir / f"soundtrack_{low}.meta.json"
+        target_dur = max(4.0, round(float(total_s) + 1.5, 2))
+        cached_ok = False
+        if bgm_wav.is_file() and bgm_meta.is_file():
+            try:
+                meta = json.loads(bgm_meta.read_text(encoding="utf-8"))
+                cached_ok = (
+                    meta.get("energy") == low
+                    and abs(float(meta.get("duration_s", 0.0)) - target_dur) < 0.25
+                )
+            except (OSError, json.JSONDecodeError, ValueError):
+                cached_ok = False
+        if not cached_ok:
+            synthesize_studio_soundtrack(
+                bgm_wav,
+                duration_s=target_dur,
+                energy=low,
+                fps=int(fps),
+            )
+            from annolid.utils.atomic_io import atomic_write_json
+
+            atomic_write_json(
+                bgm_meta, {"energy": low, "duration_s": target_dur}, indent=2
+            )
+    else:
+        bgm_wav = Path(raw_bgm).expanduser().resolve()
+        if not bgm_wav.is_file():
+            raise FileNotFoundError(f"Background music file not found: {bgm_wav}")
+
+    mixed_wav = vo_dir / "master_audio_mixed.wav"
+    return mix_voiceover_with_ducked_music(
+        master_audio_path,
+        bgm_wav,
+        mixed_wav,
+        music_idle_gain=float(music_idle_gain),
+        music_duck_gain=float(music_duck_gain),
+    )
+
+
+def _compose_scene_transition(
+    dst_img: Any,
+    prev_img: Any,
+    curr_img: Any,
+    *,
+    transition: str,
+    progress: float,
+    bg_rgb: Any,
+) -> None:
+    """Compose ``prev_img -> curr_img`` transition directly into ``dst_img``."""
+    from qtpy import QtCore, QtGui
+
+    u = ease_in_out(clamp01(progress))
+    kind = str(transition or "crossfade").strip().lower()
+    bp = QtGui.QPainter(dst_img)
+    try:
+        if kind == "dip_to_black":
+            if u < 0.5:
+                fade_out = u * 2.0
+                bp.drawImage(0, 0, prev_img)
+                bp.fillRect(
+                    0,
+                    0,
+                    CANVAS_W,
+                    CANVAS_H,
+                    QtGui.QColor(
+                        bg_rgb.red(),
+                        bg_rgb.green(),
+                        bg_rgb.blue(),
+                        int(round(255 * fade_out)),
+                    ),
+                )
+            else:
+                fade_in = (u - 0.5) * 2.0
+                bp.drawImage(0, 0, curr_img)
+                bp.fillRect(
+                    0,
+                    0,
+                    CANVAS_W,
+                    CANVAS_H,
+                    QtGui.QColor(
+                        bg_rgb.red(),
+                        bg_rgb.green(),
+                        bg_rgb.blue(),
+                        int(round(255 * (1.0 - fade_in))),
+                    ),
+                )
+        elif kind == "slide_left":
+            dx = int(round(CANVAS_W * u))
+            bp.fillRect(0, 0, CANVAS_W, CANVAS_H, bg_rgb)
+            bp.drawImage(QtCore.QPoint(-dx, 0), prev_img)
+            bp.drawImage(QtCore.QPoint(CANVAS_W - dx, 0), curr_img)
+        else:
+            bp.drawImage(0, 0, prev_img)
+            bp.setOpacity(u)
+            bp.drawImage(0, 0, curr_img)
+    finally:
+        bp.end()
+
+
+def _encode_explainer_pass1(
+    *,
+    ffmpeg_bin: str,
+    tmp_mp4: Path,
+    audio_path: Path,
+    t_scenes: Sequence[Mapping[str, Any]],
+    total_s: float,
+    fps: int,
+    crf: int,
+    preset: str,
+    xfade_s: float,
+    video_encoder: str,
+    palette: ExplainerPalette,
+    render_into: Callable[[Any, int, float, float], None],
+    progress_callback: Callable[[str], None] | None,
+) -> str:
+    """Pipelined zero-copy Pass 1 FFmpeg encoder using a reusable QImage ring pool."""
+    from qtpy import QtGui
+
+    resolved_enc, enc_args = _resolve_video_encoder_args(
+        ffmpeg_bin, video_encoder, crf=crf, preset=preset
+    )
+    total_frames = max(1, int(math.ceil(total_s * fps)))
+    pass1_cmd = [
+        ffmpeg_bin,
+        "-y",
+        "-loglevel",
+        "warning",
+        "-f",
+        "rawvideo",
+        "-vcodec",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-s",
+        f"{CANVAS_W}x{CANVAS_H}",
+        "-r",
+        str(int(fps)),
+        "-i",
+        "-",
+        "-i",
+        str(audio_path),
+        "-map",
+        "0:v:0",
+        "-map",
+        "1:a:0",
+        *enc_args,
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+        "-ac",
+        "2",
+        "-ar",
+        "48000",
+        "-shortest",
+        str(tmp_mp4),
+    ]
+
+    t0 = time.time()
+    bg_rgb = QtGui.QColor(palette.bg_top)
+    pool_size = 6
+    ring_imgs = [
+        QtGui.QImage(CANVAS_W, CANVAS_H, QtGui.QImage.Format_RGB888)
+        for _ in range(pool_size)
+    ]
+    cached_prev_img = QtGui.QImage(CANVAS_W, CANVAS_H, QtGui.QImage.Format_RGB888)
+    incoming_img = QtGui.QImage(CANVAS_W, CANVAS_H, QtGui.QImage.Format_RGB888)
+
+    with tempfile.TemporaryFile(mode="w+b") as stderr_file:
+        proc = subprocess.Popen(
+            pass1_cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=stderr_file,
+        )
+        assert proc.stdin is not None
+        free_slots: queue.Queue[int] = queue.Queue()
+        for slot_i in range(pool_size):
+            free_slots.put(slot_i)
+        ready_slots: queue.Queue[int | None] = queue.Queue()
+        writer_exc: list[Exception | None] = [None]
+
+        def _writer_loop() -> None:
+            while True:
+                slot = ready_slots.get()
+                if slot is None:
+                    break
+                try:
+                    chunk = _qimage_to_rgb_view(ring_imgs[slot], CANVAS_W, CANVAS_H)
+                    proc.stdin.write(chunk)
+                except Exception as exc:
+                    writer_exc[0] = exc
+                    free_slots.put(slot)
+                    break
+                free_slots.put(slot)
+
+        writer_thread = threading.Thread(
+            target=_writer_loop, name="annolid-explainer-pipe", daemon=True
+        )
+        writer_thread.start()
+
+        sc_idx = 0
+        cached_prev_idx = -1
+        main_exc: Exception | None = None
+        try:
+            for f_idx in range(total_frames):
+                while True:
+                    if writer_exc[0] is not None:
+                        raise writer_exc[0]
+                    try:
+                        slot = free_slots.get(timeout=0.1)
+                        break
+                    except queue.Empty:
+                        if not writer_thread.is_alive():
+                            raise RuntimeError(
+                                "FFmpeg frame writer thread exited unexpectedly."
+                            ) from None
+
+                t_glob = f_idx / float(fps)
+                while sc_idx + 1 < len(t_scenes) and t_glob >= float(
+                    t_scenes[sc_idx]["end_s"]
+                ):
+                    sc_idx += 1
+
+                sc = t_scenes[sc_idx]
+                t_loc = t_glob - float(sc["start_s"])
+                gprog = t_glob / max(total_s, 1e-3)
+                dst_img = ring_imgs[slot]
+
+                if sc_idx > 0 and xfade_s > 0.0 and t_loc < xfade_s:
+                    if cached_prev_idx != sc_idx - 1:
+                        prev_sc = t_scenes[sc_idx - 1]
+                        prev_gprog = float(prev_sc["end_s"]) / max(total_s, 1e-3)
+                        render_into(
+                            cached_prev_img,
+                            sc_idx - 1,
+                            float(prev_sc["duration_s"]),
+                            prev_gprog,
+                        )
+                        cached_prev_idx = sc_idx - 1
+                    render_into(incoming_img, sc_idx, t_loc, gprog)
+                    _compose_scene_transition(
+                        dst_img,
+                        cached_prev_img,
+                        incoming_img,
+                        transition=str(sc.get("transition") or "crossfade"),
+                        progress=t_loc / xfade_s,
+                        bg_rgb=bg_rgb,
+                    )
+                else:
+                    render_into(dst_img, sc_idx, t_loc, gprog)
+
+                if t_glob < 0.45:
+                    a = 1.0 - ease_out(t_glob / 0.45)
+                    fp = QtGui.QPainter(dst_img)
+                    try:
+                        fp.fillRect(
+                            0,
+                            0,
+                            CANVAS_W,
+                            CANVAS_H,
+                            QtGui.QColor(
+                                bg_rgb.red(),
+                                bg_rgb.green(),
+                                bg_rgb.blue(),
+                                int(round(255 * a)),
+                            ),
+                        )
+                    finally:
+                        fp.end()
+                elif total_s - t_glob < 0.70:
+                    a = ease_in_out(1.0 - max(0.0, total_s - t_glob) / 0.70)
+                    fp = QtGui.QPainter(dst_img)
+                    try:
+                        fp.fillRect(
+                            0,
+                            0,
+                            CANVAS_W,
+                            CANVAS_H,
+                            QtGui.QColor(
+                                bg_rgb.red(),
+                                bg_rgb.green(),
+                                bg_rgb.blue(),
+                                int(round(255 * a)),
+                            ),
+                        )
+                    finally:
+                        fp.end()
+
+                ready_slots.put(slot)
+                if progress_callback and (
+                    (f_idx + 1) % (fps * 30) == 0 or f_idx + 1 == total_frames
+                ):
+                    progress_callback(
+                        f"Encoded {f_idx + 1}/{total_frames} frames "
+                        f"({100.0 * (f_idx + 1) / total_frames:.1f}%) in {time.time() - t0:.1f}s"
+                    )
+        except Exception as exc:
+            main_exc = exc
+        finally:
+            ready_slots.put(None)
+            writer_thread.join(timeout=30.0)
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+            rc = proc.wait()
+
+        eff_exc = main_exc or writer_exc[0]
+        if rc != 0 or eff_exc is not None:
+            stderr_file.seek(0)
+            err = stderr_file.read().decode("utf-8", errors="replace")
+            tmp_mp4.unlink(missing_ok=True)
+            if rc != 0:
+                raise RuntimeError(
+                    f"FFmpeg Pass 1 encode failed (rc={rc}):\n{err[-1500:]}"
+                ) from eff_exc
+            assert eff_exc is not None
+            raise eff_exc
+    return resolved_enc
+
+
+def _mux_explainer_pass2(
+    *,
+    ffmpeg_bin: str,
+    tmp_mp4: Path,
+    captions_path: Path,
+    out_mp4: Path,
+    target_lufs: float | None,
+    silent: bool,
+) -> None:
+    """Lossless video copy + EBU R128 loudnorm + soft mov_text captions with atomic replace."""
+    tmp_pass2 = out_mp4.parent / f".{out_mp4.stem}.pass2.part.mp4"
+    pass2_cmd = [
+        ffmpeg_bin,
+        "-y",
+        "-loglevel",
+        "warning",
+        "-i",
+        str(tmp_mp4),
+        "-i",
+        str(captions_path),
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a:0",
+        "-map",
+        "1:s:0",
+        "-c:v",
+        "copy",
+    ]
+    if target_lufs is not None and not silent:
+        pass2_cmd.extend(
+            [
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-af",
+                f"loudnorm=I={float(target_lufs):.1f}:TP=-1.5:LRA=11",
+            ]
+        )
+    else:
+        pass2_cmd.extend(["-c:a", "copy"])
+    pass2_cmd.extend(
+        [
+            "-c:s",
+            "mov_text",
+            "-metadata:s:s:0",
+            "language=eng",
+            "-movflags",
+            "+faststart",
+            str(tmp_pass2),
+        ]
+    )
+    try:
+        res = subprocess.run(
+            pass2_cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=600,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(
+                f"FFmpeg Pass 2 mux failed (rc={res.returncode}):\n{res.stderr[-1500:]}"
+            )
+        tmp_pass2.replace(out_mp4)
+    finally:
+        tmp_pass2.unlink(missing_ok=True)
+        tmp_mp4.unlink(missing_ok=True)
+
+
 def render_explainer_video(
     scenes: Sequence[ExplainerSceneSpec | Mapping[str, Any]],
     scene_renderers: Mapping[str, SceneRenderFn],
@@ -612,6 +1159,12 @@ def render_explainer_video(
     title: str,
     output_filename: str,
     brand_label: str = "EXPLAINER · STEP BY STEP",
+    ribbon_style: str = "auto",
+    ambient_motion: bool = True,
+    background_music: str | None = None,
+    music_idle_gain: float = 0.24,
+    music_duck_gain: float = 0.08,
+    video_encoder: str = "libx264",
     palette: ExplainerPalette = DARK_LECTURE_PALETTE,
     thumbnail_renderer: ThumbnailRenderFn | None = None,
     description_summary: str = "",
@@ -623,6 +1176,7 @@ def render_explainer_video(
     qa_frac: float = 0.94,
     qa_per_beat: bool = False,
     qa_beat_frac: float = 0.85,
+    qa_scenes: Sequence[str] | None = None,
     reuse_voiceover: bool = False,
     incremental_cache: bool = False,
     silent: bool = False,
@@ -689,9 +1243,13 @@ def render_explainer_video(
     timeline = narration.timeline
     t_scenes: list[dict[str, Any]] = list(timeline["scenes"])
     total_s = float(timeline["total_duration_s"])
+    beats_maps = [{b["id"]: b for b in sc["beats"]} for sc in t_scenes]
 
-    def _render_scene_frame(scene_idx: int, t_local: float, global_progress: float):
-        img = QtGui.QImage(CANVAS_W, CANVAS_H, QtGui.QImage.Format_RGB888)
+    def _render_into(
+        img: Any, scene_idx: int, t_local: float, global_progress: float
+    ) -> None:
+        sc = t_scenes[scene_idx]
+        t_glob = float(sc["start_s"]) + float(t_local)
         painter = QtGui.QPainter(img)
         try:
             painter.setRenderHints(
@@ -700,19 +1258,31 @@ def render_explainer_video(
                 | QtGui.QPainter.SmoothPixmapTransform
             )
             draw_board_background(painter, palette=palette)
+            if ambient_motion:
+                draw_ambient_stage_life(
+                    painter,
+                    t_glob,
+                    active_beat_progress=_active_beat_progress_for_scene(sc, t_local),
+                    palette=palette,
+                )
             draw_top_ribbon(
                 painter,
                 t_scenes,
                 scene_idx,
                 global_progress,
                 brand_label=brand_label,
+                ribbon_style=ribbon_style,
+                elapsed_s=t_glob,
+                total_s=total_s,
                 palette=palette,
             )
-            sc = t_scenes[scene_idx]
-            beats_map = {b["id"]: b for b in sc["beats"]}
-            scene_renderers[sc["id"]](painter, t_local, beats_map)
+            scene_renderers[sc["id"]](painter, t_local, beats_maps[scene_idx])
         finally:
             painter.end()
+
+    def _render_scene_frame(scene_idx: int, t_local: float, global_progress: float):
+        img = QtGui.QImage(CANVAS_W, CANVAS_H, QtGui.QImage.Format_RGB888)
+        _render_into(img, scene_idx, t_local, global_progress)
         return img
 
     # 1 & 2. Per-scene QA stills, optional per-beat contact sheets, and 1280x720 thumbnail
@@ -727,6 +1297,7 @@ def render_explainer_video(
             qa_per_beat=qa_per_beat,
             qa_beat_frac=qa_beat_frac,
             thumbnail_renderer=thumbnail_renderer,
+            qa_scenes=qa_scenes,
         )
     )
 
@@ -766,221 +1337,44 @@ def render_explainer_video(
     if not ffmpeg_bin:
         raise RuntimeError("ffmpeg binary not found on PATH; cannot encode MP4.")
 
-    # Pass 1: Raw RGB24 frames + master WAV only (avoids FFmpeg rawvideo+mov_text -shortest EOF hangs)
-    total_frames = max(1, int(math.ceil(total_s * fps)))
-    tmp_mp4 = out_root / f".{out_mp4.stem}.pass1.part.mp4"
-    pass1_cmd = [
-        ffmpeg_bin,
-        "-y",
-        "-loglevel",
-        "warning",
-        "-f",
-        "rawvideo",
-        "-vcodec",
-        "rawvideo",
-        "-pix_fmt",
-        "rgb24",
-        "-s",
-        f"{CANVAS_W}x{CANVAS_H}",
-        "-r",
-        str(int(fps)),
-        "-i",
-        "-",
-        "-i",
-        str(narration.master_audio_path),
-        "-map",
-        "0:v:0",
-        "-map",
-        "1:a:0",
-        "-c:v",
-        "libx264",
-        "-preset",
-        str(preset),
-        "-crf",
-        str(int(crf)),
-        "-pix_fmt",
-        "yuv420p",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "192k",
-        "-ac",
-        "2",
-        "-ar",
-        "48000",
-        "-shortest",
-        str(tmp_mp4),
-    ]
-
-    t0 = time.time()
-    bg_rgb = QtGui.QColor(palette.bg_top)
-    with tempfile.TemporaryFile(mode="w+b") as stderr_file:
-        proc = subprocess.Popen(
-            pass1_cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
-            stderr=stderr_file,
-        )
-        assert proc.stdin is not None
-        sc_idx = 0
-        cached_prev_idx = -1
-        cached_prev_img = None
-        write_exc: Exception | None = None
-        try:
-            for f_idx in range(total_frames):
-                t_glob = f_idx / float(fps)
-                while sc_idx + 1 < len(t_scenes) and t_glob >= float(
-                    t_scenes[sc_idx]["end_s"]
-                ):
-                    sc_idx += 1
-
-                sc = t_scenes[sc_idx]
-                t_loc = t_glob - float(sc["start_s"])
-                gprog = t_glob / max(total_s, 1e-3)
-                img = _render_scene_frame(sc_idx, t_loc, gprog)
-
-                if sc_idx > 0 and xfade_s > 0.0 and t_loc < xfade_s:
-                    if cached_prev_idx != sc_idx - 1 or cached_prev_img is None:
-                        prev_sc = t_scenes[sc_idx - 1]
-                        prev_gprog = float(prev_sc["end_s"]) / max(total_s, 1e-3)
-                        cached_prev_img = _render_scene_frame(
-                            sc_idx - 1, float(prev_sc["duration_s"]), prev_gprog
-                        )
-                        cached_prev_idx = sc_idx - 1
-                    alpha = ease_in_out(t_loc / xfade_s)
-                    blended = QtGui.QImage(cached_prev_img)
-                    bp = QtGui.QPainter(blended)
-                    try:
-                        bp.setOpacity(alpha)
-                        bp.drawImage(0, 0, img)
-                    finally:
-                        bp.end()
-                    img = blended
-
-                if t_glob < 0.45:
-                    a = 1.0 - ease_out(t_glob / 0.45)
-                    fp = QtGui.QPainter(img)
-                    try:
-                        fp.fillRect(
-                            0,
-                            0,
-                            CANVAS_W,
-                            CANVAS_H,
-                            QtGui.QColor(
-                                bg_rgb.red(),
-                                bg_rgb.green(),
-                                bg_rgb.blue(),
-                                int(round(255 * a)),
-                            ),
-                        )
-                    finally:
-                        fp.end()
-                elif total_s - t_glob < 0.70:
-                    a = ease_in_out(1.0 - max(0.0, total_s - t_glob) / 0.70)
-                    fp = QtGui.QPainter(img)
-                    try:
-                        fp.fillRect(
-                            0,
-                            0,
-                            CANVAS_W,
-                            CANVAS_H,
-                            QtGui.QColor(
-                                bg_rgb.red(),
-                                bg_rgb.green(),
-                                bg_rgb.blue(),
-                                int(round(255 * a)),
-                            ),
-                        )
-                    finally:
-                        fp.end()
-
-                proc.stdin.write(_qimage_to_rgb_bytes(img, CANVAS_W, CANVAS_H))
-                if progress_callback and (
-                    (f_idx + 1) % (fps * 30) == 0 or f_idx + 1 == total_frames
-                ):
-                    progress_callback(
-                        f"Encoded {f_idx + 1}/{total_frames} frames "
-                        f"({100.0 * (f_idx + 1) / total_frames:.1f}%) in {time.time() - t0:.1f}s"
-                    )
-        except Exception as exc:
-            write_exc = exc
-        finally:
-            try:
-                proc.stdin.close()
-            except OSError:
-                pass
-            rc = proc.wait()
-        if rc != 0 or write_exc is not None:
-            stderr_file.seek(0)
-            err = stderr_file.read().decode("utf-8", errors="replace")
-            tmp_mp4.unlink(missing_ok=True)
-            if rc != 0:
-                raise RuntimeError(
-                    f"FFmpeg Pass 1 encode failed (rc={rc}):\n{err[-1500:]}"
-                ) from write_exc
-            raise write_exc
-
-    # Pass 2: Lossless video copy + optional EBU R128 loudness norm + embedded soft mov_text captions
-    pass2_cmd = [
-        ffmpeg_bin,
-        "-y",
-        "-loglevel",
-        "warning",
-        "-i",
-        str(tmp_mp4),
-        "-i",
-        str(narration.captions_path),
-        "-map",
-        "0:v:0",
-        "-map",
-        "0:a:0",
-        "-map",
-        "1:s:0",
-        "-c:v",
-        "copy",
-    ]
-    if target_lufs is not None and not silent:
-        pass2_cmd.extend(
-            [
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-                "-ar",
-                "48000",
-                "-ac",
-                "2",
-                "-af",
-                f"loudnorm=I={float(target_lufs):.1f}:TP=-1.5:LRA=11",
-            ]
-        )
-    else:
-        pass2_cmd.extend(["-c:a", "copy"])
-    pass2_cmd.extend(
-        [
-            "-c:s",
-            "mov_text",
-            "-metadata:s:s:0",
-            "language=eng",
-            "-movflags",
-            "+faststart",
-            str(out_mp4),
-        ]
+    audio_track = _prepare_explainer_audio_track(
+        master_audio_path=narration.master_audio_path,
+        out_root=out_root,
+        total_s=total_s,
+        fps=int(fps),
+        silent=silent,
+        background_music=background_music,
+        music_idle_gain=music_idle_gain,
+        music_duck_gain=music_duck_gain,
     )
-    try:
-        res = subprocess.run(
-            pass2_cmd,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=600,
-        )
-        if res.returncode != 0:
-            raise RuntimeError(
-                f"FFmpeg Pass 2 mux failed (rc={res.returncode}):\n{res.stderr[-1500:]}"
-            )
-    finally:
-        tmp_mp4.unlink(missing_ok=True)
+
+    # Pass 1: Pipelined zero-copy RGB24 frames + audio only (avoids mov_text -shortest hangs)
+    tmp_mp4 = out_root / f".{out_mp4.stem}.pass1.part.mp4"
+    used_encoder = _encode_explainer_pass1(
+        ffmpeg_bin=ffmpeg_bin,
+        tmp_mp4=tmp_mp4,
+        audio_path=audio_track,
+        t_scenes=t_scenes,
+        total_s=total_s,
+        fps=int(fps),
+        crf=int(crf),
+        preset=str(preset),
+        xfade_s=float(xfade_s),
+        video_encoder=video_encoder,
+        palette=palette,
+        render_into=_render_into,
+        progress_callback=progress_callback,
+    )
+
+    # Pass 2: Atomic lossless video copy + optional EBU R128 loudness norm + soft mov_text captions
+    _mux_explainer_pass2(
+        ffmpeg_bin=ffmpeg_bin,
+        tmp_mp4=tmp_mp4,
+        captions_path=narration.captions_path,
+        out_mp4=out_mp4,
+        target_lufs=target_lufs,
+        silent=silent,
+    )
 
     verification = (
         verify_tutorial_video(
@@ -1012,7 +1406,7 @@ def render_explainer_video(
             base_dir=out_root,
             inputs=[
                 ("timeline", narration.timeline_path),
-                ("master_audio", narration.master_audio_path),
+                ("master_audio", audio_track),
             ],
             outputs=rec_outputs,
             operations=[
@@ -1029,6 +1423,10 @@ def render_explainer_video(
                     "fps": int(fps),
                     "crf": int(crf),
                     "preset": str(preset),
+                    "video_encoder": used_encoder,
+                    "ribbon_style": str(ribbon_style),
+                    "ambient_motion": bool(ambient_motion),
+                    "background_music": str(background_music or ""),
                     "target_lufs": target_lufs if not silent else None,
                     "scenes_count": len(t_scenes),
                 },
@@ -1090,9 +1488,29 @@ def audit_scene_beats(
     question_beats = 0
     crowded_scenes = 0
     isolated_history_scenes: list[str] = []
+    acts_seen: list[str] = []
+    consecutive_static = 0
+    max_consecutive_static = 0
+    static_kinds = frozenset(
+        {
+            "equation_notation",
+            "equation_anatomy",
+            "equation_derivation",
+            "comparison_split",
+            "summary_takeaways",
+        }
+    )
     for s_idx, sc in enumerate(specs):
         sc_kind = str(sc.step_kind or "").strip().lower()
         sc_id_low = str(sc.id or "").strip().lower()
+        act_clean = str(sc.act or "").strip()
+        if act_clean and act_clean not in acts_seen:
+            acts_seen.append(act_clean)
+        if sc_kind in static_kinds:
+            consecutive_static += 1
+            max_consecutive_static = max(max_consecutive_static, consecutive_static)
+        else:
+            consecutive_static = 0
         if sc_kind == "history_timeline" or (
             s_idx == 1 and ("history" in sc_id_low or "timeline" in sc_id_low)
         ):
@@ -1132,13 +1550,24 @@ def audit_scene_beats(
         story_notes.append(
             "No curiosity questions detected in narration — posing 1–3 crisp questions pulls viewers actively through the discovery arc."
         )
+    if max_consecutive_static >= 4:
+        story_notes.append(
+            f"{max_consecutive_static} consecutive equation/text scenes detected — interleave a live simulation, 3D lab, viewer prediction challenge, or real-world story break to keep pacing lively."
+        )
+    if len(specs) >= 13 and not acts_seen:
+        story_notes.append(
+            f"Long-form {len(specs)}-scene video has no Act groupings — add `act='Act I · ...'` labels to scenes so the top ribbon displays clean Act pills & YouTube description outlines the story arc."
+        )
     return {
         "scenes": len(specs),
         "beats": total_beats,
         "words": total_words,
         "estimated_duration_s": round(total_words / 2.6 + len(specs) * 1.4, 1),
+        "acts_count": len(acts_seen),
+        "acts": acts_seen,
         "question_beats": question_beats,
         "crowded_scenes": crowded_scenes,
+        "max_consecutive_static": max_consecutive_static,
         "warnings": warnings,
         "story_notes": story_notes,
     }
@@ -1152,6 +1581,10 @@ def run_explainer_cli_script(
     title: str,
     output_filename: str,
     brand_label: str = "EXPLAINER · STEP BY STEP",
+    ribbon_style: str = "auto",
+    ambient_motion: bool = True,
+    background_music: str | None = None,
+    video_encoder: str = "libx264",
     palette: ExplainerPalette = THREE_BLUE_ONE_BROWN_PALETTE,
     thumbnail_renderer: ThumbnailRenderFn | None = None,
     description_summary: str = "",
@@ -1165,9 +1598,11 @@ def run_explainer_cli_script(
     """Drop-in standard CLI runner for bespoke explainer ``build_video.py`` scripts.
 
     Eliminates repetitive ``argparse`` boilerplate while supporting:
-    ``--audit-only``, ``--qa-only``, ``--qa-per-beat``, ``--synthesize-only``,
-    ``--reuse-voiceover``, ``--no-cache``, ``--silent``, ``--profile``,
-    ``--engine``, ``--voice``, ``--speed``, ``--fps``, ``--preset``.
+    ``--audit-only``, ``--check-tts``, ``--qa-only``, ``--qa-per-beat``,
+    ``--scenes``, ``--synthesize-only``, ``--reuse-voiceover``, ``--no-cache``,
+    ``--silent``, ``--ribbon-style``, ``--background-music``,
+    ``--no-ambient-motion``, ``--encoder``, ``--profile``, ``--engine``,
+    ``--voice``, ``--speed``, ``--fps``, ``--preset``.
     """
     import argparse
 
@@ -1193,6 +1628,11 @@ def run_explainer_cli_script(
         help="Also save per-beat QA stills and scene contact sheets.",
     )
     parser.add_argument(
+        "--scenes",
+        default=None,
+        help="Comma-separated scene IDs or 1-based numbers to filter QA still rendering (e.g. '03_lab,07_proof').",
+    )
+    parser.add_argument(
         "--synthesize-only",
         action="store_true",
         help="Synthesize beat narration & timeline.json only.",
@@ -1211,6 +1651,28 @@ def run_explainer_cli_script(
         "--silent",
         action="store_true",
         help="Use deterministic silent audio timing.",
+    )
+    parser.add_argument(
+        "--ribbon-style",
+        choices=SUPPORTED_RIBBON_STYLES,
+        default=ribbon_style,
+        help="Top navigation style ('auto', 'tabs', 'chapters', 'acts', 'minimal').",
+    )
+    parser.add_argument(
+        "--background-music",
+        default=background_music,
+        help="Optional ducked soundtrack ('documentary', 'sizzle', or path to WAV).",
+    )
+    parser.add_argument(
+        "--no-ambient-motion",
+        action="store_true",
+        help="Disable subtle ambient studio lighting and bottom beat-cadence rail.",
+    )
+    parser.add_argument(
+        "--encoder",
+        choices=("libx264", "videotoolbox", "auto"),
+        default=video_encoder,
+        help="H.264 encoder backend (default: libx264).",
     )
     parser.add_argument(
         "--profile", default=None, help="Optional Annolid voice profile."
@@ -1234,6 +1696,11 @@ def run_explainer_cli_script(
         help="Fail closed instead of overwriting an existing rendered MP4.",
     )
     args = parser.parse_args(list(argv) if argv is not None else None)
+    qa_scenes_list = (
+        [s.strip() for s in str(args.scenes).split(",") if s.strip()]
+        if args.scenes
+        else None
+    )
 
     audit = audit_scene_beats(scenes)
     if args.audit_only:
@@ -1302,6 +1769,10 @@ def run_explainer_cli_script(
         title=title,
         output_filename=output_filename,
         brand_label=brand_label,
+        ribbon_style=str(args.ribbon_style),
+        ambient_motion=bool(ambient_motion) and not bool(args.no_ambient_motion),
+        background_music=args.background_music,
+        video_encoder=str(args.encoder),
         palette=palette,
         thumbnail_renderer=thumbnail_renderer,
         description_summary=description_summary,
@@ -1311,6 +1782,7 @@ def run_explainer_cli_script(
         x_post_text=x_post_text,
         qa_only=bool(args.qa_only),
         qa_per_beat=bool(args.qa_per_beat),
+        qa_scenes=qa_scenes_list,
         reuse_voiceover=bool(args.reuse_voiceover) and not bool(args.no_cache),
         incremental_cache=not bool(args.no_cache),
         silent=bool(args.silent),
@@ -1362,6 +1834,7 @@ __all__ = [
     "RATE_FUNCTIONS",
     "RateFn",
     "STORY_KIND_STYLES",
+    "SUPPORTED_RIBBON_STYLES",
     "THREE_BLUE_ONE_BROWN_PALETTE",
     "ThreeDAxes",
     "ThreeJSSceneConfig",
@@ -1391,6 +1864,8 @@ __all__ = [
     "describe_explainer_voice",
     "double_smooth",
     "draw_1d_signal_card",
+    "draw_act_interlude",
+    "draw_ambient_stage_life",
     "draw_archival_plate",
     "draw_arrow",
     "draw_bbox",
@@ -1434,6 +1909,7 @@ __all__ = [
     "draw_polar_jacobian_diagram",
     "draw_portrait_medallion",
     "draw_pr_axes",
+    "draw_prediction_challenge",
     "draw_quote_ribbon",
     "draw_scatter_with_fit",
     "draw_scene_header",

@@ -1216,6 +1216,16 @@ class AnnolidRunTool(FunctionTool):
                     flag_low, "--prompt", has_eq=has_eq
                 ):
                     _check_candidate(val, write_target=False)
+                elif self._matches_specific_long_flag(
+                    flag_low, "--background-music", has_eq=has_eq
+                ):
+                    if val.strip().lower() not in {
+                        "documentary",
+                        "sizzle",
+                        "none",
+                        "off",
+                    }:
+                        _check_candidate(val, write_target=False)
                 elif self._matches_specific_long_flag(flag_low, "--out", has_eq=has_eq):
                     out_raw = val
                     _check_candidate(val, write_target=True)

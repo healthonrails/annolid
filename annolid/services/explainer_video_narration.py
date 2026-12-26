@@ -12,6 +12,7 @@ import json
 import math
 from pathlib import Path
 import re
+import time
 from typing import Any, Callable, Mapping, Sequence
 import wave
 
@@ -59,6 +60,8 @@ class ExplainerSceneSpec:
     chime_freq: float | None = None
     step_kind: str = ""
     concept_goal: str = ""
+    act: str = ""
+    transition: str = "crossfade"
 
 
 @dataclass
@@ -398,6 +401,8 @@ def _coerce_scene_specs(
                 ),
                 step_kind=str(raw.get("step_kind") or ""),
                 concept_goal=str(raw.get("concept_goal") or ""),
+                act=str(raw.get("act") or ""),
+                transition=str(raw.get("transition") or "crossfade").strip().lower(),
             )
         )
     return out
@@ -486,30 +491,76 @@ def _read_mono_wav_float32(path: Path) -> tuple[Any, int] | None:
 
 
 def _load_cached_beat_map(out_root: Path) -> dict[str, Path]:
-    """Index existing ``voiceover/timeline.json`` beat WAV files by ``beat_hash``."""
-    timeline_path = out_root / "voiceover" / "timeline.json"
-    if not timeline_path.is_file():
-        return {}
-    try:
-        timeline = json.loads(timeline_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
+    """Index cached beat WAV files by ``beat_hash`` from both incremental index and timeline.
+
+    Scanning ``voiceover/beat_cache_index.json`` in addition to ``timeline.json``
+    ensures that a long 40+ beat synthesis interrupted mid-run resumes immediately
+    without losing already-synthesized beats.
+    """
     out: dict[str, Path] = {}
     out_resolved = out_root.resolve()
-    for sc in timeline.get("scenes") or []:
-        for beat in sc.get("beats") or []:
-            bhash = str(beat.get("beat_hash") or "").strip()
-            rel = str(beat.get("file") or "").strip()
-            if not bhash or not rel:
-                continue
-            cand = (out_root / rel).resolve()
-            try:
-                cand.relative_to(out_resolved)
-            except ValueError:
-                continue
-            if cand.is_file():
-                out[bhash] = cand
+
+    def _register(bhash: str, rel: str) -> None:
+        if not bhash or not rel:
+            return
+        cand = (out_root / rel).resolve()
+        try:
+            cand.relative_to(out_resolved)
+        except ValueError:
+            return
+        if cand.is_file():
+            out[bhash] = cand
+
+    timeline_path = out_root / "voiceover" / "timeline.json"
+    if timeline_path.is_file():
+        try:
+            timeline = json.loads(timeline_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            timeline = {}
+        for sc in timeline.get("scenes") or []:
+            for beat in sc.get("beats") or []:
+                _register(
+                    str(beat.get("beat_hash") or "").strip(),
+                    str(beat.get("file") or "").strip(),
+                )
+
+    index_path = out_root / "voiceover" / "beat_cache_index.json"
+    if index_path.is_file():
+        try:
+            raw_idx = json.loads(index_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            raw_idx = {}
+        if isinstance(raw_idx, Mapping):
+            for bhash, rel in raw_idx.items():
+                _register(str(bhash or "").strip(), str(rel or "").strip())
     return out
+
+
+def _synthesize_with_retry(
+    synthesize_fn: Callable[..., Any],
+    spoken: str,
+    *,
+    settings: Mapping[str, Any],
+    max_retries: int = 2,
+) -> Any:
+    """Call TTS synthesis with bounded retry on transient failures."""
+    attempts = max(1, int(max_retries) + 1)
+    last_exc: Exception | None = None
+    for attempt in range(attempts):
+        try:
+            return synthesize_fn(
+                spoken,
+                settings=settings,
+                normalize_peak=None,
+                sentence_pause_s=0.14,
+            )
+        except Exception as exc:
+            last_exc = exc
+            if attempt + 1 >= attempts:
+                raise
+            time.sleep(0.20 * (attempt + 1))
+    assert last_exc is not None
+    raise last_exc
 
 
 def _load_existing_timeline(
@@ -559,6 +610,13 @@ def _load_existing_timeline(
         if str(sc_data.get("chapter_title") or "") != str(sc_spec.chapter_title):
             return None
         if str(sc_data.get("short_tab") or "") != str(sc_spec.short_tab):
+            return None
+        if str(sc_data.get("act") or "") != str(sc_spec.act or ""):
+            return None
+        if (
+            str(sc_data.get("transition") or "crossfade").strip().lower()
+            != str(sc_spec.transition or "crossfade").strip().lower()
+        ):
             return None
         stored_lead = sc_data.get("lead_in_s")
         if (
@@ -648,6 +706,7 @@ def synthesize_beat_narration(
     normalize_acronyms: bool = True,
     extra_pronunciations: Mapping[str, str] | None = None,
     add_chimes: bool = True,
+    max_retries: int = 2,
     progress_callback: Callable[[int, int, str], None] | None = None,
 ) -> BeatNarrationResult:
     """Synthesize beat-synchronized narration using Annolid's active Voice Service.
@@ -750,16 +809,26 @@ def synthesize_beat_narration(
     cached_beats = (
         _load_cached_beat_map(out_root) if (reuse_existing or incremental_cache) else {}
     )
+    cache_index_path = vo_dir / "beat_cache_index.json"
+    cache_index: dict[str, str] = {}
+    for bh, path_obj in cached_beats.items():
+        try:
+            cache_index[bh] = str(path_obj.relative_to(out_root))
+        except ValueError:
+            pass
     total_beats = sum(len(sc.beats) for sc in scene_specs)
     beat_counter = 0
 
     # Pass A: Reuse cached beat WAVs where hash matches, or synthesize changed beats.
+    # Each newly synthesized beat is persisted atomically right away so long 20-minute
+    # runs are 100% resumable if interrupted mid-synthesis.
     scene_waveforms: list[list[tuple[BeatSpec, str, str, np.ndarray, int]]] = []
     master_sr: int | None = None
 
-    for sc in scene_specs:
+    for sc_idx, sc in enumerate(scene_specs):
         sc_beats_audio: list[tuple[BeatSpec, str, str, np.ndarray, int]] = []
-        for beat in sc.beats:
+        safe_sc_id = _safe_filename_component(sc.id, f"scene_{sc_idx + 1:02d}")
+        for b_idx, beat in enumerate(sc.beats):
             beat_counter += 1
             spoken, bhash = beat_spoken_map[(sc.id, beat.id)]
             loaded = (
@@ -783,14 +852,29 @@ def synthesize_beat_narration(
                     dur_s = max(1.2, estimate_narration_duration_s(beat.caption))
                     wav = np.zeros(int(round(dur_s * sr)), dtype=np.float32)
                 else:
-                    res = synthesize_text(
+                    res = _synthesize_with_retry(
+                        synthesize_text,
                         spoken,
                         settings=resolved_settings,
-                        normalize_peak=None,
-                        sentence_pause_s=0.14,
+                        max_retries=max_retries,
                     )
                     sr = int(res.sample_rate)
-                    wav = _trim_and_fade_clip(res.samples, sr)
+                    wav = _normalize_beat_peak(
+                        _trim_and_fade_clip(res.samples, sr), target_peak=0.90
+                    )
+                    # Persist immediately for crash-resilient resume across long scripts
+                    safe_beat_id = _safe_filename_component(beat.id, f"b{b_idx + 1}")
+                    checkpoint_path = beats_dir / f"{safe_sc_id}_{safe_beat_id}.wav"
+                    write_wav_file(
+                        checkpoint_path,
+                        wav,
+                        sr,
+                        channels=1,
+                        normalize_peak=None,
+                    )
+                    cached_beats[bhash] = checkpoint_path
+                    cache_index[bhash] = str(checkpoint_path.relative_to(out_root))
+                    atomic_write_json(cache_index_path, cache_index, indent=2)
             if master_sr is None:
                 master_sr = sr
             elif sr != master_sr:
@@ -891,6 +975,11 @@ def synthesize_beat_narration(
             sc_rec["step_kind"] = sc.step_kind
         if sc.concept_goal:
             sc_rec["concept_goal"] = sc.concept_goal
+        if str(sc.act or "").strip():
+            sc_rec["act"] = str(sc.act).strip()
+        trans_clean = str(sc.transition or "crossfade").strip().lower()
+        if trans_clean and trans_clean != "crossfade":
+            sc_rec["transition"] = trans_clean
         timeline_scenes.append(sc_rec)
 
     master = (

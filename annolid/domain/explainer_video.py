@@ -27,6 +27,8 @@ SUPPORTED_EXPLAINER_PALETTES: tuple[str, ...] = (
 
 SUPPORTED_EXPLAINER_TEMPLATES: tuple[str, ...] = (
     "title_hook",
+    "act_interlude",
+    "prediction_challenge",
     "history_timeline",
     "discovery_story",
     "case_study",
@@ -42,6 +44,20 @@ SUPPORTED_EXPLAINER_TEMPLATES: tuple[str, ...] = (
     "summary_takeaways",
 )
 
+SUPPORTED_RIBBON_STYLES: tuple[str, ...] = (
+    "auto",
+    "tabs",
+    "chapters",
+    "acts",
+    "minimal",
+)
+
+SUPPORTED_SCENE_TRANSITIONS: tuple[str, ...] = (
+    "crossfade",
+    "dip_to_black",
+    "slide_left",
+)
+
 SUPPORTED_STORY_KINDS: tuple[str, ...] = (
     "origin",
     "eureka",
@@ -54,6 +70,8 @@ SUPPORTED_STORY_KINDS: tuple[str, ...] = (
 
 TEMPLATE_DESCRIPTIONS: dict[str, str] = {
     "title_hook": "Curiosity-first opening hook with hero question, glowing formula teaser, and era context.",
+    "act_interlude": "Full-stage cinematic documentary Act break card with headline, curiosity hook, optional formula teaser, and upcoming chapter roadmap.",
+    "prediction_challenge": "Interactive viewer intuition challenge posing 2–4 choices, crossing out the common trap, and revealing the surprising verified mathematical payoff.",
     "history_timeline": "Optional multi-era visual recap rail (prefer weaving history naturally across concept scenes via story_aside, discovery_story, or case_study).",
     "discovery_story": "Archival discovery vignette pairing a scientist portrait medallion, Ken Burns picture plate, life story/quote, and its mathematical link.",
     "case_study": "Real-world scientific or engineering triumph, failure, near-miss, or rivalry story revealing the stakes, hidden math cause, and lesson beat by beat.",
@@ -527,6 +545,8 @@ class StoryboardSceneSpec:
     eyebrow: str = ""
     accent: str = "cyan"
     concept_goal: str = ""
+    act: str = ""
+    transition: str = "crossfade"
     lead_in_s: float = 0.45
     tail_pad_s: float = 0.75
     beats: list[StoryboardBeatSpec] = field(default_factory=list)
@@ -534,7 +554,7 @@ class StoryboardSceneSpec:
     story_aside: StoryAside | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        out = {
+        out: dict[str, Any] = {
             "id": self.id,
             "template": self.template,
             "chapter_title": self.chapter_title,
@@ -547,6 +567,10 @@ class StoryboardSceneSpec:
             "beats": [b.to_dict() for b in self.beats],
             "payload": dict(self.payload),
         }
+        if str(self.act or "").strip():
+            out["act"] = str(self.act).strip()
+        if str(self.transition or "crossfade").strip().lower() != "crossfade":
+            out["transition"] = str(self.transition).strip().lower()
         if self.story_aside is not None:
             aside_dict = self.story_aside.to_dict()
             if aside_dict:
@@ -569,6 +593,8 @@ class StoryboardSceneSpec:
             eyebrow=str(data.get("eyebrow") or ""),
             accent=str(data.get("accent") or "cyan"),
             concept_goal=str(data.get("concept_goal") or ""),
+            act=str(data.get("act") or ""),
+            transition=str(data.get("transition") or "crossfade").strip().lower(),
             lead_in_s=float(data.get("lead_in_s", 0.45)),
             tail_pad_s=float(data.get("tail_pad_s", 0.75)),
             beats=[StoryboardBeatSpec.from_dict(b) for b in (data.get("beats") or ())],
@@ -586,6 +612,9 @@ class ExplainerStoryboardSpec:
     brand_label: str = "CONCEPT · STEP BY STEP"
     output_filename: str = "concept_explained.mp4"
     palette: str = "3b1b_classic"
+    ribbon_style: str = "auto"
+    ambient_motion: bool = True
+    background_music: str = ""
     fps: int = 30
     crf: int = 18
     xfade_s: float = 0.40
@@ -595,7 +624,7 @@ class ExplainerStoryboardSpec:
     extra_pronunciations: dict[str, str] = field(default_factory=dict)
     characters: list[HistoricalFigure] = field(default_factory=list)
     scenes: list[StoryboardSceneSpec] = field(default_factory=list)
-    schema_version: str = "2.1"
+    schema_version: str = "2.2"
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -614,6 +643,12 @@ class ExplainerStoryboardSpec:
             "extra_pronunciations": dict(self.extra_pronunciations),
             "scenes": [s.to_dict() for s in self.scenes],
         }
+        if str(self.ribbon_style or "auto").strip().lower() != "auto":
+            out["ribbon_style"] = str(self.ribbon_style).strip().lower()
+        if not bool(self.ambient_motion):
+            out["ambient_motion"] = False
+        if str(self.background_music or "").strip():
+            out["background_music"] = str(self.background_music).strip()
         if self.characters:
             out["characters"] = [c.to_dict() for c in self.characters]
         return out
@@ -628,6 +663,9 @@ class ExplainerStoryboardSpec:
                 str(data.get("output_filename") or "concept_explained.mp4")
             ),
             palette=str(data.get("palette") or "3b1b_classic"),
+            ribbon_style=str(data.get("ribbon_style") or "auto").strip().lower(),
+            ambient_motion=bool(data.get("ambient_motion", True)),
+            background_music=str(data.get("background_music") or "").strip(),
             fps=int(data.get("fps", 30)),
             crf=int(data.get("crf", 18)),
             xfade_s=float(data.get("xfade_s", 0.40)),
@@ -646,7 +684,7 @@ class ExplainerStoryboardSpec:
             scenes=[
                 StoryboardSceneSpec.from_dict(s) for s in (data.get("scenes") or ())
             ],
-            schema_version=str(data.get("schema_version") or "2.1"),
+            schema_version=str(data.get("schema_version") or "2.2"),
         )
 
 
@@ -728,6 +766,11 @@ def collect_explainer_referenced_paths(
     ``allowed_read_roots`` before loading or rendering any portrait or archival plate.
     """
     refs: list[tuple[str, Path]] = []
+    raw_bgm = str(spec.background_music or "").strip()
+    if raw_bgm and raw_bgm.lower() not in {"documentary", "sizzle", "none", "off"}:
+        refs.append(
+            ("background_music", _resolve_storyboard_asset_path(raw_bgm, base_dir))
+        )
     for c_idx, char in enumerate(spec.characters):
         raw = str(char.portrait_path or "").strip()
         if raw:
@@ -939,6 +982,237 @@ def _validate_scene_3d_payload(
             )
 
 
+def _check_scene_raw_math_copy(
+    sc: StoryboardSceneSpec,
+    pl: Mapping[str, Any],
+    warnings: list[str],
+) -> int:
+    """Warn if plain prose card fields contain unrendered raw matrices or math scripts."""
+    copy_fields: list[tuple[str, str]] = []
+    for k in (
+        "question",
+        "subtitle",
+        "hook_question",
+        "explanation",
+        "insight_note",
+        "takeaway",
+        "math_note",
+        "synthesis_note",
+        "what_happened",
+        "stakes",
+        "math_cause",
+        "resolution",
+    ):
+        if str(pl.get(k) or "").strip():
+            copy_fields.append((k, str(pl[k])))
+    if sc.story_aside is not None:
+        for ak in ("anecdote", "quote"):
+            aval = str(getattr(sc.story_aside, ak, "") or "").strip()
+            if aval:
+                copy_fields.append((f"story_aside.{ak}", aval))
+    for idx, opt in enumerate(_iter_payload_seq(pl.get("options"))):
+        if str(opt or "").strip():
+            copy_fields.append((f"options[{idx}]", str(opt)))
+    for idx, tm in enumerate(_iter_payload_seq(pl.get("terms"))):
+        if isinstance(tm, Mapping):
+            for tk in ("intuition", "example"):
+                if str(tm.get(tk) or "").strip():
+                    copy_fields.append((f"terms[{idx}].{tk}", str(tm[tk])))
+    for idx, st in enumerate(_iter_payload_seq(pl.get("steps"))):
+        if isinstance(st, Mapping) and str(st.get("highlight_note") or "").strip():
+            copy_fields.append(
+                (f"steps[{idx}].highlight_note", str(st["highlight_note"]))
+            )
+    for idx, rl in enumerate(_iter_payload_seq(pl.get("golden_rules"))):
+        if isinstance(rl, Mapping) and str(rl.get("detail") or "").strip():
+            copy_fields.append((f"golden_rules[{idx}].detail", str(rl["detail"])))
+    for fname, fval in copy_fields:
+        raw_hit = _has_raw_unrendered_math(fval)
+        if raw_hit:
+            warnings.append(
+                f"Scene '{sc.id}' field '{fname}' contains unrendered math {raw_hit!r} — wrap equations, matrices, and symbols in $...$ LaTeX."
+            )
+            return 1
+    return 0
+
+
+def _validate_scene_template_payload(
+    sc: StoryboardSceneSpec,
+    pl: Mapping[str, Any],
+    raw_notation: Sequence[Any],
+    focused_ids: set[str],
+    errors: list[str],
+    warnings: list[str],
+) -> int:
+    """Validate template-specific payloads and return incremented crowded-scene count."""
+    crowded = 0
+    if sc.template == "equation_notation":
+        eq_tex = str(pl.get("formula_tex") or pl.get("tex") or "").strip()
+        if not eq_tex:
+            errors.append(
+                f"Scene '{sc.id}' (equation_notation) requires payload.formula_tex."
+            )
+        if not raw_notation:
+            errors.append(
+                f"Scene '{sc.id}' (equation_notation) requires non-empty payload.notation."
+            )
+        for n_idx, item in enumerate(raw_notation):
+            if not isinstance(item, Mapping):
+                errors.append(f"Scene '{sc.id}' notation[{n_idx}] must be an object.")
+                continue
+            sym = str(item.get("symbol_tex") or item.get("symbol") or "").strip()
+            nm = str(item.get("name") or "").strip()
+            meaning = str(item.get("meaning") or "").strip()
+            if not sym or not (nm or meaning):
+                errors.append(
+                    f"Scene '{sc.id}' notation[{n_idx}] must define 'symbol_tex' and 'name'/'meaning'."
+                )
+    elif sc.template == "equation_anatomy":
+        terms = list(pl.get("terms") or ())
+        if not terms:
+            errors.append(
+                f"Scene '{sc.id}' (equation_anatomy) requires non-empty payload.terms."
+            )
+        elif len(terms) > 5:
+            crowded += 1
+            warnings.append(
+                f"Scene '{sc.id}' (equation_anatomy) packs {len(terms)} terms (>5) onto one frame — split into a notation slide plus focused anatomy slide."
+            )
+        for term in terms:
+            tid = str(term.get("id") or "")
+            if not tid or not str(term.get("tex") or "").strip():
+                errors.append(
+                    f"Scene '{sc.id}' equation term must have both 'id' and 'tex'."
+                )
+            elif tid not in focused_ids:
+                warnings.append(
+                    f"Scene '{sc.id}' equation term '{tid}' is never spotlighted by any beat focus."
+                )
+    elif sc.template == "equation_derivation":
+        steps = list(pl.get("steps") or ())
+        if not steps:
+            errors.append(
+                f"Scene '{sc.id}' (equation_derivation) requires non-empty payload.steps."
+            )
+        elif len(steps) > 4:
+            crowded += 1
+            warnings.append(
+                f"Scene '{sc.id}' (equation_derivation) has {len(steps)} steps (>4) — split long derivations across two slides for generous breathing room."
+            )
+    elif sc.template == "act_interlude":
+        if not str(pl.get("title") or sc.chapter_title or "").strip():
+            errors.append(f"Scene '{sc.id}' (act_interlude) requires a title.")
+    elif sc.template == "prediction_challenge":
+        if not str(pl.get("question") or "").strip():
+            errors.append(
+                f"Scene '{sc.id}' (prediction_challenge) requires payload.question."
+            )
+        opts = [
+            str(o).strip()
+            for o in _iter_payload_seq(pl.get("options"))
+            if str(o or "").strip()
+        ]
+        if len(opts) < 2:
+            errors.append(
+                f"Scene '{sc.id}' (prediction_challenge) requires at least 2 payload.options."
+            )
+        elif len(opts) > 4:
+            crowded += 1
+            warnings.append(
+                f"Scene '{sc.id}' (prediction_challenge) has {len(opts)} options (>4) — keep 2–4 crisp options for fast visual scanning."
+            )
+    elif sc.template == "history_timeline":
+        ms = list(pl.get("milestones") or ())
+        if not ms:
+            errors.append(
+                f"Scene '{sc.id}' (history_timeline) requires non-empty payload.milestones."
+            )
+        elif len(ms) > 5:
+            crowded += 1
+            warnings.append(
+                f"Scene '{sc.id}' (history_timeline) packs {len(ms)} milestones (>5) on one rail — split across two chapters."
+            )
+    elif sc.template == "discovery_story":
+        has_story_body = bool(
+            str(pl.get("anecdote") or "").strip()
+            or str(pl.get("quote") or "").strip()
+            or list(pl.get("story_points") or ())
+        )
+        if not has_story_body:
+            errors.append(
+                f"Scene '{sc.id}' (discovery_story) requires payload.anecdote, payload.quote, or payload.story_points."
+            )
+    elif sc.template == "case_study":
+        has_incident = bool(
+            str(pl.get("what_happened") or "").strip()
+            or str(pl.get("stakes") or "").strip()
+            or str(pl.get("anecdote") or "").strip()
+        )
+        if not has_incident:
+            errors.append(
+                f"Scene '{sc.id}' (case_study) requires payload.what_happened or payload.stakes."
+            )
+        ckind = str(pl.get("story_kind") or "").strip().lower()
+        if ckind and ckind not in SUPPORTED_STORY_KINDS:
+            warnings.append(
+                f"Scene '{sc.id}' (case_study) uses unknown story_kind {ckind!r}; choose from {', '.join(SUPPORTED_STORY_KINDS)}."
+            )
+    elif sc.template == "function_dynamics":
+        expr = str(pl.get("expr") or "").strip()
+        if not expr:
+            errors.append(f"Scene '{sc.id}' (function_dynamics) requires payload.expr.")
+        else:
+            try:
+                compile_safe_math_expr(expr)
+            except ValueError as exc:
+                errors.append(f"Scene '{sc.id}' invalid payload.expr: {exc}")
+        sec = str(pl.get("secondary_expr") or "").strip()
+        if sec:
+            try:
+                compile_safe_math_expr(sec)
+            except ValueError as exc:
+                errors.append(f"Scene '{sc.id}' invalid payload.secondary_expr: {exc}")
+    elif sc.template == "linear_transform":
+        mat = pl.get("matrix")
+        if (
+            not isinstance(mat, Sequence)
+            or len(mat) != 2
+            or any(not isinstance(row, Sequence) or len(row) != 2 for row in mat)
+        ):
+            errors.append(
+                f"Scene '{sc.id}' (linear_transform) requires a 2x2 payload.matrix."
+            )
+    elif sc.template == "scene_3d":
+        _validate_scene_3d_payload(sc.id, pl, errors)
+    elif sc.template == "pipeline_flow":
+        nodes = list(pl.get("nodes") or ())
+        if not nodes:
+            errors.append(
+                f"Scene '{sc.id}' (pipeline_flow) requires non-empty payload.nodes."
+            )
+        elif len(nodes) > 5:
+            crowded += 1
+            warnings.append(
+                f"Scene '{sc.id}' (pipeline_flow) has {len(nodes)} nodes (>5) — split into two slides so labels never crowd."
+            )
+    elif sc.template == "comparison_split":
+        lpts = list(pl.get("left_points") or ())
+        rpts = list(pl.get("right_points") or ())
+        if len(lpts) > 4 or len(rpts) > 4:
+            crowded += 1
+            warnings.append(
+                f"Scene '{sc.id}' (comparison_split) has >4 bullets in a column — keep <=3–4 concise points per side or add a follow-up slide."
+            )
+    elif sc.template == "summary_takeaways":
+        rules = list(pl.get("golden_rules") or ())
+        if len(rules) > 4:
+            crowded += 1
+            warnings.append(
+                f"Scene '{sc.id}' (summary_takeaways) has {len(rules)} rules (>4) — keep 3–4 crisp rules per slide."
+            )
+    return crowded
+
+
 def validate_explainer_storyboard(
     spec: ExplainerStoryboardSpec,
 ) -> ExplainerAuditReport:
@@ -951,6 +1225,10 @@ def validate_explainer_storyboard(
     if spec.palette not in SUPPORTED_EXPLAINER_PALETTES:
         errors.append(
             f"Unsupported palette {spec.palette!r}. Choose from: {', '.join(SUPPORTED_EXPLAINER_PALETTES)}."
+        )
+    if str(spec.ribbon_style or "auto").strip().lower() not in SUPPORTED_RIBBON_STYLES:
+        errors.append(
+            f"Unsupported ribbon_style {spec.ribbon_style!r}. Choose from: {', '.join(SUPPORTED_RIBBON_STYLES)}."
         )
     if spec.fps < 10 or spec.fps > 120:
         errors.append(f"FPS must be between 10 and 120 (got {spec.fps}).")
@@ -967,13 +1245,26 @@ def validate_explainer_storyboard(
     has_display_equations = False
     has_dynamics = False
     has_case_study_or_stakes = False
+    has_prediction_challenge = False
     crowded_scenes_count = 0
     raw_math_hits = 0
     story_scenes_count = 0
     woven_story_scenes_count = 0
     history_timeline_ids: list[str] = []
     story_kinds_used: set[str] = set()
+    acts_seen: list[str] = []
+    consecutive_static = 0
+    max_consecutive_static = 0
     stakes_kinds = frozenset({"failure", "triumph", "near_miss", "rivalry", "paradox"})
+    static_templates = frozenset(
+        {
+            "equation_notation",
+            "equation_anatomy",
+            "equation_derivation",
+            "comparison_split",
+            "summary_takeaways",
+        }
+    )
 
     dry_opener_re = re.compile(
         r"^\s*(?:hello\s+everyone|hi\s+everyone|welcome\s+back|in\s+this\s+video\s+we\s+(?:will|are\s+going\s+to)|today\s+we\s+(?:will|are\s+going\s+to))",
@@ -990,6 +1281,17 @@ def validate_explainer_storyboard(
         seen_scene_ids.add(sc.id)
         if sc.template not in SUPPORTED_EXPLAINER_TEMPLATES:
             errors.append(f"Scene '{sc.id}' uses unsupported template {sc.template!r}.")
+        if (
+            str(sc.transition or "crossfade").strip().lower()
+            not in SUPPORTED_SCENE_TRANSITIONS
+        ):
+            errors.append(
+                f"Scene '{sc.id}' uses unsupported transition {sc.transition!r}; choose from {', '.join(SUPPORTED_SCENE_TRANSITIONS)}."
+            )
+        if str(sc.act or "").strip():
+            act_clean = str(sc.act).strip()
+            if act_clean not in acts_seen:
+                acts_seen.append(act_clean)
         if not sc.beats:
             errors.append(f"Scene '{sc.id}' must contain at least one beat.")
         if not sc.concept_goal.strip():
@@ -1001,7 +1303,16 @@ def validate_explainer_storyboard(
                 f"Scene '{sc.id}' has {len(sc.beats)} beats — consider splitting into two 1-concept scenes."
             )
 
-        if sc.template == "history_timeline":
+        if sc.template in static_templates:
+            consecutive_static += 1
+            max_consecutive_static = max(max_consecutive_static, consecutive_static)
+        else:
+            consecutive_static = 0
+
+        if sc.template == "prediction_challenge":
+            has_prediction_challenge = True
+            has_dynamics = True
+        elif sc.template == "history_timeline":
             has_history = True
             story_scenes_count += 1
             history_timeline_ids.append(sc.id)
@@ -1108,7 +1419,6 @@ def validate_explainer_storyboard(
                 f"Scene '{sc.id}' has {scene_words} spoken words (>175) — split into two spacious slides instead of cramming too much onto one frame."
             )
 
-        # Template-specific payload validation & anti-clutter frame density audit
         pl = sc.payload or {}
         if any(
             str(pl.get(k) or "").strip()
@@ -1132,197 +1442,10 @@ def validate_explainer_storyboard(
                     f"Scene '{sc.id}' lists {len(raw_notation)} notation symbols (>6) — split into two calm slides so every symbol stays large and readable."
                 )
 
-        if sc.template == "equation_notation":
-            eq_tex = str(pl.get("formula_tex") or pl.get("tex") or "").strip()
-            if not eq_tex:
-                errors.append(
-                    f"Scene '{sc.id}' (equation_notation) requires payload.formula_tex."
-                )
-            if not raw_notation:
-                errors.append(
-                    f"Scene '{sc.id}' (equation_notation) requires non-empty payload.notation."
-                )
-            for n_idx, item in enumerate(raw_notation):
-                if not isinstance(item, Mapping):
-                    errors.append(
-                        f"Scene '{sc.id}' notation[{n_idx}] must be an object."
-                    )
-                    continue
-                sym = str(item.get("symbol_tex") or item.get("symbol") or "").strip()
-                nm = str(item.get("name") or "").strip()
-                meaning = str(item.get("meaning") or "").strip()
-                if not sym or not (nm or meaning):
-                    errors.append(
-                        f"Scene '{sc.id}' notation[{n_idx}] must define 'symbol_tex' and 'name'/'meaning'."
-                    )
-        elif sc.template == "equation_anatomy":
-            terms = list(pl.get("terms") or ())
-            if not terms:
-                errors.append(
-                    f"Scene '{sc.id}' (equation_anatomy) requires non-empty payload.terms."
-                )
-            elif len(terms) > 5:
-                crowded_scenes_count += 1
-                warnings.append(
-                    f"Scene '{sc.id}' (equation_anatomy) packs {len(terms)} terms (>5) onto one frame — split into a notation slide plus focused anatomy slide."
-                )
-            for term in terms:
-                tid = str(term.get("id") or "")
-                if not tid or not str(term.get("tex") or "").strip():
-                    errors.append(
-                        f"Scene '{sc.id}' equation term must have both 'id' and 'tex'."
-                    )
-                elif tid not in focused_ids:
-                    warnings.append(
-                        f"Scene '{sc.id}' equation term '{tid}' is never spotlighted by any beat focus."
-                    )
-        elif sc.template == "equation_derivation":
-            steps = list(pl.get("steps") or ())
-            if not steps:
-                errors.append(
-                    f"Scene '{sc.id}' (equation_derivation) requires non-empty payload.steps."
-                )
-            elif len(steps) > 4:
-                crowded_scenes_count += 1
-                warnings.append(
-                    f"Scene '{sc.id}' (equation_derivation) has {len(steps)} steps (>4) — split long derivations across two slides for generous breathing room."
-                )
-        elif sc.template == "history_timeline":
-            ms = list(pl.get("milestones") or ())
-            if not ms:
-                errors.append(
-                    f"Scene '{sc.id}' (history_timeline) requires non-empty payload.milestones."
-                )
-            elif len(ms) > 5:
-                crowded_scenes_count += 1
-                warnings.append(
-                    f"Scene '{sc.id}' (history_timeline) packs {len(ms)} milestones (>5) on one rail — split across two chapters."
-                )
-        elif sc.template == "discovery_story":
-            has_story_body = bool(
-                str(pl.get("anecdote") or "").strip()
-                or str(pl.get("quote") or "").strip()
-                or list(pl.get("story_points") or ())
-            )
-            if not has_story_body:
-                errors.append(
-                    f"Scene '{sc.id}' (discovery_story) requires payload.anecdote, payload.quote, or payload.story_points."
-                )
-        elif sc.template == "case_study":
-            has_incident = bool(
-                str(pl.get("what_happened") or "").strip()
-                or str(pl.get("stakes") or "").strip()
-                or str(pl.get("anecdote") or "").strip()
-            )
-            if not has_incident:
-                errors.append(
-                    f"Scene '{sc.id}' (case_study) requires payload.what_happened or payload.stakes."
-                )
-            ckind = str(pl.get("story_kind") or "").strip().lower()
-            if ckind and ckind not in SUPPORTED_STORY_KINDS:
-                warnings.append(
-                    f"Scene '{sc.id}' (case_study) uses unknown story_kind {ckind!r}; choose from {', '.join(SUPPORTED_STORY_KINDS)}."
-                )
-        elif sc.template == "function_dynamics":
-            expr = str(pl.get("expr") or "").strip()
-            if not expr:
-                errors.append(
-                    f"Scene '{sc.id}' (function_dynamics) requires payload.expr."
-                )
-            else:
-                try:
-                    compile_safe_math_expr(expr)
-                except ValueError as exc:
-                    errors.append(f"Scene '{sc.id}' invalid payload.expr: {exc}")
-            sec = str(pl.get("secondary_expr") or "").strip()
-            if sec:
-                try:
-                    compile_safe_math_expr(sec)
-                except ValueError as exc:
-                    errors.append(
-                        f"Scene '{sc.id}' invalid payload.secondary_expr: {exc}"
-                    )
-        elif sc.template == "linear_transform":
-            mat = pl.get("matrix")
-            if (
-                not isinstance(mat, Sequence)
-                or len(mat) != 2
-                or any(not isinstance(row, Sequence) or len(row) != 2 for row in mat)
-            ):
-                errors.append(
-                    f"Scene '{sc.id}' (linear_transform) requires a 2x2 payload.matrix."
-                )
-        elif sc.template == "scene_3d":
-            _validate_scene_3d_payload(sc.id, pl, errors)
-        elif sc.template == "pipeline_flow":
-            nodes = list(pl.get("nodes") or ())
-            if not nodes:
-                errors.append(
-                    f"Scene '{sc.id}' (pipeline_flow) requires non-empty payload.nodes."
-                )
-            elif len(nodes) > 5:
-                crowded_scenes_count += 1
-                warnings.append(
-                    f"Scene '{sc.id}' (pipeline_flow) has {len(nodes)} nodes (>5) — split into two slides so labels never crowd."
-                )
-        elif sc.template == "comparison_split":
-            lpts = list(pl.get("left_points") or ())
-            rpts = list(pl.get("right_points") or ())
-            if len(lpts) > 4 or len(rpts) > 4:
-                crowded_scenes_count += 1
-                warnings.append(
-                    f"Scene '{sc.id}' (comparison_split) has >4 bullets in a column — keep <=3–4 concise points per side or add a follow-up slide."
-                )
-        elif sc.template == "summary_takeaways":
-            rules = list(pl.get("golden_rules") or ())
-            if len(rules) > 4:
-                crowded_scenes_count += 1
-                warnings.append(
-                    f"Scene '{sc.id}' (summary_takeaways) has {len(rules)} rules (>4) — keep 3–4 crisp rules per slide."
-                )
-
-        # Detect raw non-LaTeX matrices, subscripts, or powers in viewer-facing card copy
-        copy_fields: list[tuple[str, str]] = []
-        for k in (
-            "question",
-            "subtitle",
-            "insight_note",
-            "takeaway",
-            "math_note",
-            "synthesis_note",
-            "what_happened",
-            "stakes",
-            "math_cause",
-            "resolution",
-        ):
-            if str(pl.get(k) or "").strip():
-                copy_fields.append((k, str(pl[k])))
-        if sc.story_aside is not None:
-            for ak in ("anecdote", "quote"):
-                aval = str(getattr(sc.story_aside, ak, "") or "").strip()
-                if aval:
-                    copy_fields.append((f"story_aside.{ak}", aval))
-        for idx, tm in enumerate(_iter_payload_seq(pl.get("terms"))):
-            if isinstance(tm, Mapping):
-                for tk in ("intuition", "example"):
-                    if str(tm.get(tk) or "").strip():
-                        copy_fields.append((f"terms[{idx}].{tk}", str(tm[tk])))
-        for idx, st in enumerate(_iter_payload_seq(pl.get("steps"))):
-            if isinstance(st, Mapping) and str(st.get("highlight_note") or "").strip():
-                copy_fields.append(
-                    (f"steps[{idx}].highlight_note", str(st["highlight_note"]))
-                )
-        for idx, rl in enumerate(_iter_payload_seq(pl.get("golden_rules"))):
-            if isinstance(rl, Mapping) and str(rl.get("detail") or "").strip():
-                copy_fields.append((f"golden_rules[{idx}].detail", str(rl["detail"])))
-        for fname, fval in copy_fields:
-            raw_hit = _has_raw_unrendered_math(fval)
-            if raw_hit:
-                raw_math_hits += 1
-                warnings.append(
-                    f"Scene '{sc.id}' field '{fname}' contains unrendered math {raw_hit!r} — wrap equations, matrices, and symbols in $...$ LaTeX."
-                )
-                break
+        crowded_scenes_count += _validate_scene_template_payload(
+            sc, pl, raw_notation, focused_ids, errors, warnings
+        )
+        raw_math_hits += _check_scene_raw_math_copy(sc, pl, warnings)
 
     if has_display_equations and not has_notation_guide:
         warnings.append(
@@ -1353,6 +1476,10 @@ def validate_explainer_storyboard(
         warnings.append(
             "Consider adding a live visual dynamics step ('function_dynamics', 'linear_transform', or 'intuition_visual') so the concept moves visually."
         )
+    if max_consecutive_static >= 4:
+        warnings.append(
+            f"Visual rhythm tip: {max_consecutive_static} consecutive text/equation scenes detected — interleave a live simulation, 'scene_3d', 'prediction_challenge', 'case_study', or 'act_interlude' to sustain viewer momentum."
+        )
 
     est_duration_s = round(total_words / 2.6 + len(spec.scenes) * 1.4, 1)
     stats = {
@@ -1360,10 +1487,14 @@ def validate_explainer_storyboard(
         "beats": total_beats,
         "words": total_words,
         "estimated_duration_s": est_duration_s,
+        "acts_count": len(acts_seen),
+        "acts": acts_seen,
         "has_history": has_history,
         "has_equation_breakdown": has_equation_breakdown,
         "has_notation_guide": has_notation_guide,
         "has_dynamics": has_dynamics,
+        "has_prediction_challenge": has_prediction_challenge,
+        "max_consecutive_static": max_consecutive_static,
         "crowded_scenes_count": crowded_scenes_count,
         "raw_math_warnings": raw_math_hits,
         "story_scenes_count": story_scenes_count,
@@ -2651,6 +2782,8 @@ __all__ = [
     "HistoricalFigure",
     "SUPPORTED_EXPLAINER_PALETTES",
     "SUPPORTED_EXPLAINER_TEMPLATES",
+    "SUPPORTED_RIBBON_STYLES",
+    "SUPPORTED_SCENE_TRANSITIONS",
     "SUPPORTED_STORY_KINDS",
     "StoryAside",
     "StoryboardBeatSpec",

@@ -4,8 +4,9 @@ Provides an interactive desktop workspace for creating beat-synchronized
 concept explainer videos:
   1. **Storyboard & Pedagogy Builder**: Load presets (Softmax & Temperature,
      Linear Transformations, Gradient Descent, Blank Concept), author scenes
-     using 14 3Blue1Brown / Andrew Ng templates (including live 3D ``scene_3d``
-     surfaces, curves, vector fields, and 3x3 warps), edit beats +
+     using 16 3Blue1Brown / Andrew Ng templates (including live 3D ``scene_3d``
+     surfaces, curves, vector fields, 3x3 warps, ``act_interlude`` chapter
+     breaks, and ``prediction_challenge`` intuition puzzles), edit beats +
      ``ValueTracker`` targets + equation/history/math payloads, and see live
      pedagogical audit feedback.
   2. **Live Animated Preview & Timeline Scrubber**: Scrub or play any scene in
@@ -68,6 +69,33 @@ def _default_payload_for_template(template: str) -> dict[str, Any]:
             "hero_tex": r"y = f(x; \theta)",
             "subtitle": "Intuition first, history second, symbols third.",
             "era_note": "Add a brief historical spark or motivation.",
+        }
+    if template == "act_interlude":
+        return {
+            "act_label": "ACT II · THE HIDDEN MECHANISM",
+            "title": "Why Intuition Breaks Down",
+            "hook_question": "What happens when we scale the system by 2x — does the output double, or explode?",
+            "hero_tex": r"f(2x) = 2^k \, f(x)",
+            "upcoming_chapters": [
+                "The Surprising Law",
+                "Interactive 3D Lab",
+                "Real-World Impact",
+            ],
+        }
+    if template == "prediction_challenge":
+        return {
+            "badge": "PAUSE & PREDICT",
+            "question": "If an asset rises by 50% on Monday and drops by 50% on Tuesday, where do you end up?",
+            "formula_tex": r"x \;\xrightarrow{+50\%}\; 1.5x \;\xrightarrow{-50\%}\; ?",
+            "options": [
+                "Back at 100% (gains and losses cancel)",
+                "Up 5% (compounding boost)",
+                "Down 25% (multiplicative asymmetry)",
+                "Down 50% (double loss)",
+            ],
+            "trap_index": 0,
+            "correct_index": 2,
+            "explanation": r"Percentages multiply: $1.5 \times 0.5 = 0.75$, leaving you $25\%$ below where you started!",
         }
     if template == "discovery_story":
         return {

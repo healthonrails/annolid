@@ -34,6 +34,14 @@ CANVAS_H = 1080
 DEFAULT_FPS = 30
 DEFAULT_XFADE_S = 0.40
 
+SUPPORTED_RIBBON_STYLES: tuple[str, ...] = (
+    "auto",
+    "tabs",
+    "chapters",
+    "acts",
+    "minimal",
+)
+
 
 @dataclass(frozen=True)
 class ExplainerPalette:
@@ -305,6 +313,384 @@ def draw_board_background(
     p.drawImage(0, 0, cached)
 
 
+def draw_ambient_stage_life(
+    p,
+    t_global: float,
+    *,
+    active_beat_progress: float | None = None,
+    accent: str | None = None,
+    width: int = CANVAS_W,
+    height: int = CANVAS_H,
+    intensity: float = 1.0,
+    palette: ExplainerPalette = DARK_LECTURE_PALETTE,
+) -> None:
+    """Paint ultra-subtle drifting studio light and optional beat-cadence micro-rail.
+
+    Designed to keep calm math/story slides gently alive at 30 FPS (avoiding
+    static dead-frame feel and false-positive freeze-frame penalties) with
+    negligible render cost (<0.3 ms/frame) and zero layout interference.
+    """
+    from qtpy import QtCore, QtGui
+
+    strength = clamp01(float(intensity))
+    if strength <= 0.0:
+        return
+    t = float(t_global)
+    acc = accent or palette.cyan
+
+    p.save()
+    # Gentle counter-drifting studio aura blooms across dark obsidian background
+    cx1 = width * (0.50 + 0.18 * math.sin(0.23 * t))
+    cy1 = height * (0.30 + 0.10 * math.cos(0.17 * t))
+    rad1 = QtGui.QRadialGradient(cx1, cy1, width * 0.42)
+    rad1.setColorAt(0.0, qcol(acc, 0.045 * strength))
+    rad1.setColorAt(0.55, qcol(palette.teal, 0.018 * strength))
+    rad1.setColorAt(1.0, QtGui.QColor(0, 0, 0, 0))
+    p.fillRect(0, 74, width, max(0, height - 74), rad1)
+
+    cx2 = width * (0.52 - 0.22 * math.cos(0.19 * t + 0.7))
+    cy2 = height * (0.74 + 0.08 * math.sin(0.15 * t))
+    rad2 = QtGui.QRadialGradient(cx2, cy2, width * 0.36)
+    rad2.setColorAt(0.0, qcol(palette.violet, 0.030 * strength))
+    rad2.setColorAt(0.60, qcol(palette.amber, 0.012 * strength))
+    rad2.setColorAt(1.0, QtGui.QColor(0, 0, 0, 0))
+    p.fillRect(0, 74, width, max(0, height - 74), rad2)
+
+    # Subtle drifting ambient dust/starlight motes along outer margins
+    p.setPen(QtCore.Qt.NoPen)
+    for idx in range(6):
+        phase = idx * 1.13 + t * (0.09 + 0.02 * (idx % 3))
+        mx = 64.0 + ((idx * 317.0 + t * (7.0 + idx * 1.7)) % max(1.0, width - 128.0))
+        my = 104.0 + (height - 140.0) * (0.12 + 0.76 * (0.5 + 0.5 * math.sin(phase)))
+        alpha = (0.07 + 0.05 * math.sin(t * 0.9 + idx * 1.7)) * strength
+        p.setBrush(qcol(acc if idx % 2 == 0 else palette.amber, alpha))
+        r = 1.6 + 0.5 * math.sin(t * 0.7 + idx)
+        p.drawEllipse(QtCore.QPointF(mx, my), r, r)
+
+    # Hairline spoken-beat cadence bar along very bottom edge (never collides with cards)
+    if active_beat_progress is not None:
+        bp = clamp01(float(active_beat_progress))
+        rail_x0 = 48.0
+        rail_w = float(width) - 96.0
+        rail_y = float(height) - 4.0
+        p.setBrush(QtGui.QColor(148, 163, 184, 24))
+        p.drawRoundedRect(QtCore.QRectF(rail_x0, rail_y, rail_w, 2.5), 1.2, 1.2)
+        fill_w = rail_w * bp
+        if fill_w > 1.0:
+            grad = QtGui.QLinearGradient(rail_x0, rail_y, rail_x0 + rail_w, rail_y)
+            grad.setColorAt(0.0, qcol(palette.cyan, 0.50 * strength))
+            grad.setColorAt(0.65, qcol(palette.teal, 0.62 * strength))
+            grad.setColorAt(1.0, qcol(palette.amber, 0.78 * strength))
+            p.setBrush(grad)
+            p.drawRoundedRect(QtCore.QRectF(rail_x0, rail_y, fill_w, 2.5), 1.2, 1.2)
+            p.setBrush(qcol(palette.amber, 0.85 * strength))
+            p.drawEllipse(QtCore.QPointF(rail_x0 + fill_w, rail_y + 1.25), 3.2, 3.2)
+    p.restore()
+
+
+def _format_ribbon_clock(seconds: float) -> str:
+    sec = max(0, int(round(float(seconds))))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    if h > 0:
+        return f"{h}:{m:02d}:{s:02d}"
+    return f"{m:02d}:{s:02d}"
+
+
+def _resolve_ribbon_style(
+    ribbon_style: str,
+    scenes_meta: Sequence[Mapping[str, Any]],
+) -> str:
+    req = str(ribbon_style or "auto").strip().lower()
+    has_acts = any(str(sm.get("act") or "").strip() for sm in scenes_meta)
+    n = len(scenes_meta)
+    if req not in SUPPORTED_RIBBON_STYLES or req == "auto":
+        if has_acts:
+            return "acts"
+        return "tabs" if n <= 10 else "chapters"
+    if req == "acts" and not has_acts:
+        return "chapters" if n > 10 else "tabs"
+    return req
+
+
+def _compute_scene_weights(scenes_meta: Sequence[Mapping[str, Any]]) -> list[float]:
+    raw_weights: list[float] = []
+    for sm in scenes_meta:
+        dur = float(sm.get("duration_s") or 0.0)
+        raw_weights.append(dur if dur > 0.0 else 1.0)
+    total = sum(raw_weights) or float(max(1, len(raw_weights)))
+    return [w / total for w in raw_weights]
+
+
+def _draw_segmented_chapter_rail(
+    p,
+    scenes_meta: Sequence[Mapping[str, Any]],
+    active_idx: int,
+    global_progress: float,
+    *,
+    y: float,
+    height: float,
+    width: int,
+    palette: ExplainerPalette,
+) -> None:
+    from qtpy import QtCore, QtGui
+
+    p.fillRect(
+        QtCore.QRectF(0.0, y, float(width), height), QtGui.QColor(30, 41, 59, 145)
+    )
+    weights = _compute_scene_weights(scenes_meta)
+
+    # Subtle highlight on the active chapter's span
+    if 0 <= active_idx < len(weights):
+        seg_x0 = sum(weights[:active_idx]) * width
+        seg_w = weights[active_idx] * width
+        p.fillRect(
+            QtCore.QRectF(seg_x0, y, seg_w, height),
+            qcol(palette.cyan, 0.28),
+        )
+
+    prog_w = float(width) * clamp01(global_progress)
+    if prog_w > 0.5:
+        pg = QtGui.QLinearGradient(0.0, y, float(width), y)
+        pg.setColorAt(0.0, QtGui.QColor(palette.cyan))
+        pg.setColorAt(0.55, QtGui.QColor(palette.teal))
+        pg.setColorAt(1.0, QtGui.QColor(palette.amber))
+        p.fillRect(QtCore.QRectF(0.0, y, prog_w, height), pg)
+
+    # Crisp YouTube-style chapter boundary divider ticks
+    if len(weights) > 1:
+        acc_w = 0.0
+        tick_col = QtGui.QColor(palette.bg_top)
+        for w in weights[:-1]:
+            acc_w += w
+            tx = acc_w * width
+            p.fillRect(QtCore.QRectF(tx - 1.0, y, 2.0, height), tick_col)
+
+
+def _group_acts(
+    scenes_meta: Sequence[Mapping[str, Any]],
+) -> list[tuple[str, list[int]]]:
+    groups: list[tuple[str, list[int]]] = []
+    for idx, sm in enumerate(scenes_meta):
+        act_name = str(sm.get("act") or "").strip() or "Overview"
+        if groups and groups[-1][0] == act_name:
+            groups[-1][1].append(idx)
+        else:
+            groups.append((act_name, [idx]))
+    return groups
+
+
+def _draw_ribbon_acts_mode(
+    p,
+    scenes_meta: Sequence[Mapping[str, Any]],
+    active_idx: int,
+    *,
+    tab_x0: float,
+    width: int,
+    elapsed_s: float | None,
+    total_s: float | None,
+    palette: ExplainerPalette,
+) -> None:
+    from qtpy import QtCore, QtGui
+
+    n = max(1, len(scenes_meta))
+    right_x = float(width) - 48.0
+
+    # Right-side chapter counter (+ optional clock) pill
+    clk = (
+        f" · {_format_ribbon_clock(elapsed_s)}"
+        if elapsed_s is not None and (total_s is None or total_s > 0.0)
+        else ""
+    )
+    ctr_label = f"Ch {min(n, max(1, active_idx + 1))}/{n}{clk}"
+    ctr_font = make_font(palette.font_ui, 13, bold=True)
+    ctr_fm = QtGui.QFontMetricsF(ctr_font)
+    ctr_w = max(92.0, ctr_fm.horizontalAdvance(ctr_label) + 26.0)
+    ctr_rect = QtCore.QRectF(right_x - ctr_w, 17, ctr_w, 36)
+    p.setBrush(qcol(palette.amber, 0.16))
+    p.setPen(QtGui.QPen(qcol(palette.amber, 0.72), 1.3))
+    p.drawRoundedRect(ctr_rect, 18, 18)
+    p.setFont(ctr_font)
+    p.setPen(QtGui.QColor(palette.amber))
+    p.drawText(ctr_rect, QtCore.Qt.AlignCenter, ctr_label)
+    right_x = float(ctr_rect.left()) - 12.0
+
+    # Active chapter pill immediately left of counter so viewers see the exact slide topic
+    active_sm = scenes_meta[max(0, min(n - 1, active_idx))]
+    chap_label = str(
+        active_sm.get("short_tab")
+        or active_sm.get("chapter_title")
+        or active_sm.get("id")
+        or ""
+    ).strip()
+    groups = _group_acts(scenes_meta)
+    avail_total = right_x - tab_x0
+    chap_w = min(290.0, max(150.0, avail_total * 0.24)) if chap_label else 0.0
+    if chap_w > 0.0 and avail_total - chap_w >= 340.0:
+        chap_rect = QtCore.QRectF(right_x - chap_w, 17, chap_w, 36)
+        p.setBrush(QtGui.QColor(30, 41, 59, 135))
+        p.setPen(QtGui.QPen(qcol(palette.teal, 0.55), 1.2))
+        p.drawRoundedRect(chap_rect, 18, 18)
+        cfont = make_font(palette.font_ui, 13, bold=True)
+        p.setFont(cfont)
+        p.setPen(QtGui.QColor(palette.text))
+        cfm = QtGui.QFontMetricsF(cfont)
+        p.drawText(
+            chap_rect,
+            QtCore.Qt.AlignCenter,
+            cfm.elidedText(chap_label, QtCore.Qt.ElideRight, chap_w - 20.0),
+        )
+        right_x = float(chap_rect.left()) - 14.0
+
+    # Window acts smoothly only if >8 distinct acts exist
+    active_act_pos = 0
+    for g_pos, (_name, idxs) in enumerate(groups):
+        if active_idx in idxs:
+            active_act_pos = g_pos
+            break
+    max_acts = 8
+    if len(groups) > max_acts:
+        half = max_acts // 2
+        w0 = max(0, min(len(groups) - max_acts, active_act_pos - half))
+        vis_groups = list(enumerate(groups))[w0 : w0 + max_acts]
+    else:
+        vis_groups = list(enumerate(groups))
+
+    avail_w = max(120.0, right_x - tab_x0)
+    gap = 10.0 if len(vis_groups) <= 5 else 8.0
+    pill_w = (avail_w - gap * (len(vis_groups) - 1)) / max(1, len(vis_groups))
+    pfs = 14 if len(vis_groups) <= 5 else 12
+
+    for pos, (g_idx, (act_name, idxs)) in enumerate(vis_groups):
+        ax = tab_x0 + pos * (pill_w + gap)
+        rect = QtCore.QRectF(ax, 17, pill_w, 36)
+        is_active = g_idx == active_act_pos
+        is_done = g_idx < active_act_pos
+        if is_active:
+            p.setBrush(qcol(palette.cyan, 0.14))
+            p.setPen(QtCore.Qt.NoPen)
+            p.drawRoundedRect(rect, 18, 18)
+            # Subtle inner fill showing position inside this Act
+            sub_pos = idxs.index(active_idx) if active_idx in idxs else 0
+            sub_frac = float(sub_pos + 1) / float(max(1, len(idxs)))
+            clip = QtGui.QPainterPath()
+            clip.addRoundedRect(rect, 18, 18)
+            p.save()
+            p.setClipPath(clip)
+            p.fillRect(
+                QtCore.QRectF(rect.left(), rect.top(), rect.width() * sub_frac, 36.0),
+                qcol(palette.cyan, 0.22),
+            )
+            p.restore()
+            p.setBrush(QtCore.Qt.NoBrush)
+            p.setPen(QtGui.QPen(qcol(palette.cyan, 0.92), 1.6))
+            p.drawRoundedRect(rect, 18, 18)
+            txt_col = QtGui.QColor(palette.text)
+        elif is_done:
+            p.setBrush(qcol(palette.green, 0.12))
+            p.setPen(QtGui.QPen(qcol(palette.green, 0.45), 1.1))
+            p.drawRoundedRect(rect, 18, 18)
+            txt_col = qcol(palette.green, 0.92)
+        else:
+            p.setBrush(QtGui.QColor(30, 41, 59, 95))
+            p.setPen(QtGui.QPen(QtGui.QColor(100, 116, 139, 55), 1.0))
+            p.drawRoundedRect(rect, 18, 18)
+            txt_col = qcol(palette.muted, 0.85)
+        font = make_font(palette.font_ui, pfs, bold=is_active)
+        p.setFont(font)
+        p.setPen(txt_col)
+        raw_lbl = f"✓ {act_name}" if is_done else act_name
+        fm = QtGui.QFontMetricsF(font)
+        p.drawText(
+            rect,
+            QtCore.Qt.AlignCenter,
+            fm.elidedText(raw_lbl, QtCore.Qt.ElideRight, max(28.0, pill_w - 18.0)),
+        )
+
+
+def _draw_ribbon_chapters_mode(
+    p,
+    scenes_meta: Sequence[Mapping[str, Any]],
+    active_idx: int,
+    *,
+    tab_x0: float,
+    width: int,
+    elapsed_s: float | None,
+    total_s: float | None,
+    palette: ExplainerPalette,
+) -> None:
+    from qtpy import QtCore, QtGui
+
+    n = max(1, len(scenes_meta))
+    idx = max(0, min(n - 1, int(active_idx)))
+    sm = scenes_meta[idx]
+    right_x = float(width) - 48.0
+
+    # Optional clock pill on far right
+    if elapsed_s is not None and total_s is not None and total_s > 0.0:
+        clk_lbl = f"{_format_ribbon_clock(elapsed_s)} / {_format_ribbon_clock(total_s)}"
+        cfont = make_font(palette.font_mono, 13, bold=True)
+        cfm = QtGui.QFontMetricsF(cfont)
+        cw = max(108.0, cfm.horizontalAdvance(clk_lbl) + 22.0)
+        crect = QtCore.QRectF(right_x - cw, 18, cw, 34)
+        p.setBrush(QtGui.QColor(30, 41, 59, 135))
+        p.setPen(QtGui.QPen(qcol(palette.border, 0.90), 1.1))
+        p.drawRoundedRect(crect, 17, 17)
+        p.setFont(cfont)
+        p.setPen(QtGui.QColor(palette.subtext))
+        p.drawText(crect, QtCore.Qt.AlignCenter, clk_lbl)
+        right_x = float(crect.left()) - 12.0
+
+    # Next chapter teaser pill on the right (keeps forward curiosity alive!)
+    if idx + 1 < n:
+        next_sm = scenes_meta[idx + 1]
+        next_lbl = f"Next: {str(next_sm.get('short_tab') or next_sm.get('chapter_title') or next_sm.get('id') or '')}"
+        nfont = make_font(palette.font_ui, 13)
+        nfm = QtGui.QFontMetricsF(nfont)
+        nw = min(290.0, max(120.0, nfm.horizontalAdvance(next_lbl) + 28.0))
+        if right_x - nw - tab_x0 >= 380.0:
+            nrect = QtCore.QRectF(right_x - nw, 18, nw, 34)
+            p.setBrush(QtGui.QColor(30, 41, 59, 95))
+            p.setPen(QtGui.QPen(QtGui.QColor(100, 116, 139, 65), 1.0))
+            p.drawRoundedRect(nrect, 17, 17)
+            p.setFont(nfont)
+            p.setPen(qcol(palette.muted, 0.92))
+            p.drawText(
+                nrect,
+                QtCore.Qt.AlignCenter,
+                nfm.elidedText(next_lbl, QtCore.Qt.ElideRight, nw - 20.0),
+            )
+            right_x = float(nrect.left()) - 14.0
+
+    # Active chapter badge + generous readable title (zero 11px cramped truncation!)
+    badge_lbl = f"CHAPTER {idx + 1} / {n}"
+    bfont = make_font(palette.font_ui, 13, bold=True)
+    bfm = QtGui.QFontMetricsF(bfont)
+    bw = max(124.0, bfm.horizontalAdvance(badge_lbl) + 26.0)
+    brect = QtCore.QRectF(tab_x0, 18, bw, 34)
+    p.setBrush(qcol(palette.cyan, 0.20))
+    p.setPen(QtGui.QPen(qcol(palette.cyan, 0.88), 1.4))
+    p.drawRoundedRect(brect, 17, 17)
+    p.setFont(bfont)
+    p.setPen(QtGui.QColor(palette.cyan))
+    p.drawText(brect, QtCore.Qt.AlignCenter, badge_lbl)
+
+    title_x = float(brect.right()) + 16.0
+    title_w = max(120.0, right_x - title_x)
+    title_txt = str(
+        sm.get("chapter_title") or sm.get("short_tab") or sm.get("id") or ""
+    ).strip()
+    tfont = make_font(palette.font_ui, 17, bold=True)
+    tfm = QtGui.QFontMetricsF(tfont)
+    p.setFont(tfont)
+    p.setPen(QtGui.QColor(palette.text))
+    p.drawText(
+        QtCore.QRectF(title_x, 16, title_w, 38),
+        QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter,
+        tfm.elidedText(title_txt, QtCore.Qt.ElideRight, title_w),
+    )
+
+
 def draw_top_ribbon(
     p,
     scenes_meta: Sequence[Mapping[str, Any]],
@@ -312,57 +698,124 @@ def draw_top_ribbon(
     global_progress: float,
     *,
     brand_label: str = "EXPLAINER · STEP BY STEP",
+    ribbon_style: str = "auto",
+    elapsed_s: float | None = None,
+    total_s: float | None = None,
     width: int = CANVAS_W,
     palette: ExplainerPalette = DARK_LECTURE_PALETTE,
 ) -> None:
-    """Draw persistent top chapter stepper bar with overall lecture progress line."""
+    """Draw persistent top navigation bar supporting short decks AND long multi-act videos.
+
+    ``ribbon_style`` controls the layout:
+    - ``"auto"`` (default): uses ``"acts"`` when scenes specify ``act`` labels,
+      ``"tabs"`` for short decks (<= 10 scenes), and ``"chapters"`` (YouTube-style
+      active-chapter breadcrumb + segmented proportional timeline bar) for longer
+      11–40+ scene documentaries with zero cramped tab truncation.
+    - ``"tabs"``: classic pill stepper tabs (sliding window if > 12 scenes).
+    - ``"chapters"``: uncrowded active chapter header + next teaser + segmented bar.
+    - ``"acts"``: grouped Act pills + active chapter pill + segmented bar.
+    - ``"minimal"``: sleek translucent documentary strip maximizing canvas space.
+    """
     from qtpy import QtCore, QtGui
 
+    style = _resolve_ribbon_style(ribbon_style, scenes_meta)
+
     p.save()
-    p.fillRect(0, 0, width, 74, QtGui.QColor(11, 18, 33, 224))
+    bg_alpha = 152 if style == "minimal" else 224
+    p.fillRect(0, 0, width, 74, QtGui.QColor(11, 18, 33, bg_alpha))
     p.setPen(QtGui.QPen(QtGui.QColor(148, 163, 184, 34), 1))
     p.drawLine(0, 74, width, 74)
 
-    prog_w = int(round(width * clamp01(global_progress)))
-    if prog_w > 0:
-        pg = QtGui.QLinearGradient(0, 0, width, 0)
-        pg.setColorAt(0.0, QtGui.QColor(palette.cyan))
-        pg.setColorAt(0.5, QtGui.QColor(palette.teal))
-        pg.setColorAt(1.0, QtGui.QColor(palette.amber))
-        p.fillRect(0, 72, prog_w, 3, pg)
+    rail_h = 5.0 if style in ("chapters", "acts") else 3.0
+    _draw_segmented_chapter_rail(
+        p,
+        scenes_meta,
+        active_idx,
+        global_progress,
+        y=74.0 - rail_h,
+        height=rail_h,
+        width=width,
+        palette=palette,
+    )
 
-    brand_rect = QtCore.QRectF(48, 17, 250, 40)
+    brand_rect = QtCore.QRectF(48, 17, 250, 38)
     p.setPen(QtGui.QPen(qcol(palette.cyan, 0.55), 1.4))
     p.setBrush(qcol(palette.cyan, 0.12))
-    p.drawRoundedRect(brand_rect, 20, 20)
+    p.drawRoundedRect(brand_rect, 19, 19)
     p.setFont(make_font(palette.font_ui, 15, bold=True))
     p.setPen(QtGui.QColor(palette.text))
     p.drawText(brand_rect, QtCore.Qt.AlignCenter, brand_label)
 
     n = max(1, len(scenes_meta))
-    tab_x0 = 330.0
+    idx_clamped = max(0, min(n - 1, int(active_idx)))
+    tab_x0 = 322.0
+
+    if style == "minimal":
+        sm = scenes_meta[idx_clamped]
+        act_prefix = f"{sm['act']} · " if str(sm.get("act") or "").strip() else ""
+        ch_title = str(
+            sm.get("chapter_title") or sm.get("short_tab") or sm.get("id") or ""
+        )
+        clk = f" · {_format_ribbon_clock(elapsed_s)}" if elapsed_s is not None else ""
+        summary = f"{act_prefix}{ch_title}  ·  {idx_clamped + 1} / {n}{clk}"
+        mfont = make_font(palette.font_ui, 14, bold=True)
+        mfm = QtGui.QFontMetricsF(mfont)
+        p.setFont(mfont)
+        p.setPen(qcol(palette.subtext, 0.92))
+        avail = max(160.0, float(width) - 48.0 - tab_x0)
+        p.drawText(
+            QtCore.QRectF(tab_x0, 17, avail, 38),
+            QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter,
+            mfm.elidedText(summary, QtCore.Qt.ElideRight, avail),
+        )
+        p.restore()
+        return
+
+    if style == "acts":
+        _draw_ribbon_acts_mode(
+            p,
+            scenes_meta,
+            idx_clamped,
+            tab_x0=tab_x0,
+            width=width,
+            elapsed_s=elapsed_s,
+            total_s=total_s,
+            palette=palette,
+        )
+        p.restore()
+        return
+
+    if style == "chapters":
+        _draw_ribbon_chapters_mode(
+            p,
+            scenes_meta,
+            idx_clamped,
+            tab_x0=tab_x0,
+            width=width,
+            elapsed_s=elapsed_s,
+            total_s=total_s,
+            palette=palette,
+        )
+        p.restore()
+        return
+
+    # Classic "tabs" mode (uncrowded <=10 scenes, or windowed when forced >12)
     right_margin = 48.0
-    # Show a crisp slide counter badge when decks split into >10 spacious slides
     if n > 10:
         ctr_w = 88.0
-        ctr_rect = QtCore.QRectF(width - right_margin - ctr_w, 19, ctr_w, 36)
+        ctr_rect = QtCore.QRectF(width - right_margin - ctr_w, 18, ctr_w, 36)
         p.setBrush(qcol(palette.amber, 0.16))
         p.setPen(QtGui.QPen(qcol(palette.amber, 0.72), 1.3))
         p.drawRoundedRect(ctr_rect, 18, 18)
         p.setFont(make_font(palette.font_ui, 13, bold=True))
         p.setPen(QtGui.QColor(palette.amber))
-        p.drawText(
-            ctr_rect,
-            QtCore.Qt.AlignCenter,
-            f"{min(n, max(1, active_idx + 1))} / {n}",
-        )
+        p.drawText(ctr_rect, QtCore.Qt.AlignCenter, f"{idx_clamped + 1} / {n}")
         right_margin += ctr_w + 10.0
 
-    # Window visible tabs smoothly around active slide when >12 slides exist
     max_visible_tabs = 12
     if n > max_visible_tabs:
         half = max_visible_tabs // 2
-        win_start = max(0, min(n - max_visible_tabs, active_idx - half))
+        win_start = max(0, min(n - max_visible_tabs, idx_clamped - half))
         visible_indices = list(range(win_start, win_start + max_visible_tabs))
     else:
         visible_indices = list(range(n))
@@ -376,9 +829,9 @@ def draw_top_ribbon(
     for pos, idx in enumerate(visible_indices):
         sm = scenes_meta[idx]
         tx = tab_x0 + pos * (tab_w + gap)
-        rect = QtCore.QRectF(tx, 19, tab_w, 36)
-        is_active = idx == active_idx
-        is_done = idx < active_idx
+        rect = QtCore.QRectF(tx, 18, tab_w, 36)
+        is_active = idx == idx_clamped
+        is_done = idx < idx_clamped
         if is_active:
             p.setBrush(qcol(palette.cyan, 0.22))
             p.setPen(QtGui.QPen(qcol(palette.cyan, 0.90), 1.6))
@@ -834,6 +1287,7 @@ __all__ = [
     "DEFAULT_XFADE_S",
     "ExplainerPalette",
     "PALETTES",
+    "SUPPORTED_RIBBON_STYLES",
     "THREE_BLUE_ONE_BROWN_PALETTE",
     "beat_prog",
     "beat_span",
@@ -841,6 +1295,7 @@ __all__ = [
     "clamp01",
     "compute_box_iou_xywh",
     "compute_iou",
+    "draw_ambient_stage_life",
     "draw_arrow",
     "draw_bbox",
     "draw_board_background",
