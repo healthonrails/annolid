@@ -36,6 +36,7 @@ SUPPORTED_EXPLAINER_TEMPLATES: tuple[str, ...] = (
     "equation_derivation",
     "function_dynamics",
     "linear_transform",
+    "scene_3d",
     "pipeline_flow",
     "comparison_split",
     "summary_takeaways",
@@ -62,6 +63,7 @@ TEMPLATE_DESCRIPTIONS: dict[str, str] = {
     "equation_derivation": "Step-by-step algebraic derivation with progressive Write reveal and transformation reason pills.",
     "function_dynamics": "3Blue1Brown NumberPlane with live ValueTracker-driven curve, shaded area, Riemann bars, or sliding tangent slope.",
     "linear_transform": "3Blue1Brown Essence of Linear Algebra 2x2 grid warping with animated basis vectors and determinant area.",
+    "scene_3d": "Interactive 3D Manim-style camera stage for surfaces z=f(x,y), parametric curves/surfaces, 3D vector fields, 3x3 matrix warps, solids, or Three.js WebGL clips.",
     "pipeline_flow": "Animated architecture/algorithm nodes with glowing signal packets travelling along serial or parallel edges.",
     "comparison_split": "Focused two-column visual contrast (e.g. Naive vs. Safe, Argmax vs. Softmax) revealed beat by beat.",
     "summary_takeaways": "Master equation recap with 3–4 crisp golden rules and takeaway checklist.",
@@ -128,7 +130,26 @@ _SAFE_MATH_CONSTS: dict[str, float] = {
     "tau": math.tau,
 }
 
-_ALLOWED_VAR_NAMES = frozenset({"x", "p", "t", "T", "a", "b", "k", "mu", "sigma"})
+_ALLOWED_VAR_NAMES = frozenset(
+    {
+        "x",
+        "y",
+        "z",
+        "u",
+        "v",
+        "r",
+        "theta",
+        "phi",
+        "p",
+        "t",
+        "T",
+        "a",
+        "b",
+        "k",
+        "mu",
+        "sigma",
+    }
+)
 _MAX_AST_NODES = 128
 
 
@@ -260,6 +281,65 @@ def compile_safe_math_expr(expr: str) -> Callable[[float, float], float]:
             "k": float(p),
             "mu": float(p),
             "sigma": max(abs(float(p)), 1e-3),
+        }
+        try:
+            res = _eval_math_node(tree, env)
+            return float(res) if math.isfinite(res) else float("nan")
+        except (ValueError, ZeroDivisionError, OverflowError, TypeError):
+            return float("nan")
+
+    return _fn
+
+
+def compile_safe_math_expr_nd(expr: str) -> Callable[..., float]:
+    """Compile a safe multi-variable math expression for 3D surfaces, curves, and fields.
+
+    Supports ``x, y, z, u, v, t, r, theta, phi`` plus animated ``ValueTracker``
+    parameter ``p`` (aliased as ``T, a, k, mu, sigma``). Automatically computes
+    polar ``r = hypot(x, y)`` and ``theta = atan2(y, x)`` unless explicitly passed.
+    Rejects arbitrary code execution via strict AST node whitelisting.
+    """
+    raw = str(expr or "").strip()
+    if not raw or len(raw) > 280:
+        raise ValueError("Math expression must be 1–280 characters.")
+    try:
+        tree = ast.parse(raw, mode="eval")
+    except SyntaxError as exc:
+        raise ValueError(f"Invalid math syntax in {raw!r}: {exc.msg}") from exc
+    _validate_math_ast(tree)
+
+    def _fn(
+        *,
+        x: float = 0.0,
+        y: float = 0.0,
+        z: float = 0.0,
+        u: float = 0.0,
+        v: float = 0.0,
+        t: float | None = None,
+        p: float = 1.0,
+        r: float | None = None,
+        theta: float | None = None,
+        phi: float = 0.0,
+    ) -> float:
+        xf, yf, zf = float(x), float(y), float(z)
+        pf = float(p)
+        env = {
+            "x": xf,
+            "y": yf,
+            "z": zf,
+            "u": float(u),
+            "v": float(v),
+            "r": float(r) if r is not None else math.hypot(xf, yf),
+            "theta": float(theta) if theta is not None else math.atan2(yf, xf),
+            "phi": float(phi),
+            "p": pf,
+            "T": pf,
+            "t": pf if t is None else float(t),
+            "a": pf,
+            "b": 0.0,
+            "k": pf,
+            "mu": pf,
+            "sigma": max(abs(pf), 1e-3),
         }
         try:
             res = _eval_math_node(tree, env)
@@ -670,7 +750,7 @@ def collect_explainer_referenced_paths(
                     )
         pl = sc.payload or {}
         if isinstance(pl, Mapping):
-            for key in ("portrait_path", "picture_path"):
+            for key in ("portrait_path", "picture_path", "threejs_clip_path"):
                 raw = str(pl.get(key) or "").strip()
                 if raw:
                     refs.append(
@@ -722,6 +802,13 @@ def _has_raw_unrendered_math(text: str) -> str | None:
     return None
 
 
+def _iter_payload_seq(value: Any) -> Sequence[Any]:
+    """Return ``value`` as a sequence when it is a list/tuple, otherwise ``()``."""
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        return value
+    return ()
+
+
 def collect_explainer_latex_expressions(
     spec: ExplainerStoryboardSpec,
 ) -> list[tuple[str, str]]:
@@ -744,18 +831,18 @@ def collect_explainer_latex_expressions(
             val = str(pl.get(key) or "").strip()
             if val:
                 exprs.append((f"{sc.id}.{key}", val))
-        for idx, tm in enumerate(pl.get("terms") or ()):
+        for idx, tm in enumerate(_iter_payload_seq(pl.get("terms"))):
             if isinstance(tm, Mapping) and str(tm.get("tex") or "").strip():
                 exprs.append((f"{sc.id}.terms[{idx}].tex", str(tm["tex"]).strip()))
-        for idx, st in enumerate(pl.get("steps") or ()):
+        for idx, st in enumerate(_iter_payload_seq(pl.get("steps"))):
             if isinstance(st, Mapping) and str(st.get("tex") or "").strip():
                 exprs.append((f"{sc.id}.steps[{idx}].tex", str(st["tex"]).strip()))
-        for idx, nt in enumerate(pl.get("notation") or ()):
+        for idx, nt in enumerate(_iter_payload_seq(pl.get("notation"))):
             if isinstance(nt, Mapping):
                 sym = str(nt.get("symbol_tex") or nt.get("symbol") or "").strip()
                 if sym:
                     exprs.append((f"{sc.id}.notation[{idx}].symbol_tex", sym))
-        for idx, ms in enumerate(pl.get("milestones") or ()):
+        for idx, ms in enumerate(_iter_payload_seq(pl.get("milestones"))):
             if isinstance(ms, Mapping) and str(ms.get("formula_tex") or "").strip():
                 exprs.append(
                     (
@@ -763,7 +850,93 @@ def collect_explainer_latex_expressions(
                         str(ms["formula_tex"]).strip(),
                     )
                 )
+        for idx, lbl in enumerate(_iter_payload_seq(pl.get("labels_3d"))):
+            if isinstance(lbl, Mapping) and str(lbl.get("tex") or "").strip():
+                exprs.append((f"{sc.id}.labels_3d[{idx}].tex", str(lbl["tex"]).strip()))
     return exprs
+
+
+def _validate_scene_3d_payload(
+    sc_id: str,
+    pl: Mapping[str, Any],
+    errors: list[str],
+) -> None:
+    """Validate ``scene_3d`` template payload fields and safe 3D math syntax."""
+    mode = str(pl.get("mode") or "surface").strip().lower()
+    valid_3d_modes = {
+        "surface",
+        "parametric_surface",
+        "parametric_curve",
+        "vector_field_3d",
+        "linear_transform_3d",
+        "solid",
+        "threejs_clip",
+    }
+    if mode not in valid_3d_modes:
+        errors.append(
+            f"Scene '{sc_id}' (scene_3d) has unsupported mode {mode!r}; choose from {', '.join(sorted(valid_3d_modes))}."
+        )
+        return
+    if mode == "surface":
+        expr = str(pl.get("expr") or "").strip()
+        if not expr:
+            errors.append(f"Scene '{sc_id}' (scene_3d surface) requires payload.expr.")
+        else:
+            try:
+                compile_safe_math_expr_nd(expr)
+            except ValueError as exc:
+                errors.append(f"Scene '{sc_id}' invalid payload.expr: {exc}")
+        m_expr = str(pl.get("morph_expr") or "").strip()
+        if m_expr:
+            try:
+                compile_safe_math_expr_nd(m_expr)
+            except ValueError as exc:
+                errors.append(f"Scene '{sc_id}' invalid payload.morph_expr: {exc}")
+    elif mode in ("parametric_surface", "parametric_curve"):
+        for axis_k in ("x_expr", "y_expr", "z_expr"):
+            expr = str(pl.get(axis_k) or "").strip()
+            if not expr:
+                errors.append(
+                    f"Scene '{sc_id}' (scene_3d {mode}) requires payload.{axis_k}."
+                )
+            else:
+                try:
+                    compile_safe_math_expr_nd(expr)
+                except ValueError as exc:
+                    errors.append(f"Scene '{sc_id}' invalid payload.{axis_k}: {exc}")
+    elif mode == "vector_field_3d":
+        for axis_k in ("fx_expr", "fy_expr", "fz_expr"):
+            expr = str(pl.get(axis_k) or "").strip()
+            if not expr:
+                errors.append(
+                    f"Scene '{sc_id}' (scene_3d vector_field_3d) requires payload.{axis_k}."
+                )
+            else:
+                try:
+                    compile_safe_math_expr_nd(expr)
+                except ValueError as exc:
+                    errors.append(f"Scene '{sc_id}' invalid payload.{axis_k}: {exc}")
+    elif mode == "linear_transform_3d":
+        mat = pl.get("matrix")
+        if (
+            not isinstance(mat, Sequence)
+            or len(mat) != 3
+            or any(not isinstance(row, Sequence) or len(row) != 3 for row in mat)
+        ):
+            errors.append(
+                f"Scene '{sc_id}' (scene_3d linear_transform_3d) requires a 3x3 payload.matrix."
+            )
+    elif mode == "solid":
+        solid_kind = str(pl.get("solid") or "torus").strip().lower()
+        if solid_kind not in {"sphere", "torus", "cylinder", "cone", "cube"}:
+            errors.append(
+                f"Scene '{sc_id}' (scene_3d solid) unsupported payload.solid {solid_kind!r}."
+            )
+    elif mode == "threejs_clip":
+        if not str(pl.get("threejs_clip_path") or "").strip():
+            errors.append(
+                f"Scene '{sc_id}' (scene_3d threejs_clip) requires payload.threejs_clip_path."
+            )
 
 
 def validate_explainer_storyboard(
@@ -892,6 +1065,7 @@ def validate_explainer_storyboard(
         if sc.template in (
             "function_dynamics",
             "linear_transform",
+            "scene_3d",
             "intuition_visual",
             "pipeline_flow",
         ):
@@ -1078,6 +1252,8 @@ def validate_explainer_storyboard(
                 errors.append(
                     f"Scene '{sc.id}' (linear_transform) requires a 2x2 payload.matrix."
                 )
+        elif sc.template == "scene_3d":
+            _validate_scene_3d_payload(sc.id, pl, errors)
         elif sc.template == "pipeline_flow":
             nodes = list(pl.get("nodes") or ())
             if not nodes:
@@ -1126,17 +1302,17 @@ def validate_explainer_storyboard(
                 aval = str(getattr(sc.story_aside, ak, "") or "").strip()
                 if aval:
                     copy_fields.append((f"story_aside.{ak}", aval))
-        for idx, tm in enumerate(pl.get("terms") or ()):
+        for idx, tm in enumerate(_iter_payload_seq(pl.get("terms"))):
             if isinstance(tm, Mapping):
                 for tk in ("intuition", "example"):
                     if str(tm.get(tk) or "").strip():
                         copy_fields.append((f"terms[{idx}].{tk}", str(tm[tk])))
-        for idx, st in enumerate(pl.get("steps") or ()):
+        for idx, st in enumerate(_iter_payload_seq(pl.get("steps"))):
             if isinstance(st, Mapping) and str(st.get("highlight_note") or "").strip():
                 copy_fields.append(
                     (f"steps[{idx}].highlight_note", str(st["highlight_note"]))
                 )
-        for idx, rl in enumerate(pl.get("golden_rules") or ()):
+        for idx, rl in enumerate(_iter_payload_seq(pl.get("golden_rules"))):
             if isinstance(rl, Mapping) and str(rl.get("detail") or "").strip():
                 copy_fields.append((f"golden_rules[{idx}].detail", str(rl["detail"])))
         for fname, fval in copy_fields:
@@ -2484,6 +2660,7 @@ __all__ = [
     "collect_explainer_latex_expressions",
     "collect_explainer_referenced_paths",
     "compile_safe_math_expr",
+    "compile_safe_math_expr_nd",
     "generate_explainer_script",
     "list_explainer_presets",
     "load_explainer_storyboard",

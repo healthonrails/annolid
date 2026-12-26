@@ -25,6 +25,7 @@ from annolid.domain.explainer_video import (
     StoryboardBeatSpec,
     StoryboardSceneSpec,
     compile_safe_math_expr,
+    compile_safe_math_expr_nd,
     load_explainer_storyboard,
     validate_explainer_storyboard,
 )
@@ -1156,6 +1157,512 @@ def _render_linear_transform(
     )
 
 
+def _render_scene_3d_sidebar(
+    p: Any,
+    sc: StoryboardSceneSpec,
+    pl: Mapping[str, Any],
+    *,
+    mode: str,
+    pval: float,
+    det_3d: float | None,
+    acc: str,
+    enter: float,
+    palette: ExplainerPalette,
+) -> None:
+    """Draw the right-hand equation/matrix, ValueTracker slider, and insight cards for ``scene_3d``."""
+    from qtpy import QtCore
+
+    rx, rw = 1252.0, 596.0
+    f_card = QtCore.QRectF(rx, 232.0, rw, 176.0)
+    draw_card(p, f_card, fill=palette.panel, border=acc, radius=18.0, palette=palette)
+
+    formula_tex = str(pl.get("formula_tex") or "").strip()
+    if mode == "linear_transform_3d" and not formula_tex:
+        from annolid.services.explainer_video_kit import draw_latex_matrix
+
+        raw_mat = pl.get("matrix") or [
+            [1.4, 0.4, 0.0],
+            [0.0, 1.1, 0.3],
+            [0.2, 0.0, 0.9],
+        ]
+        cols = (palette.green, palette.red, palette.amber)
+        rows_fmt = [
+            [(f"{float(raw_mat[r_i][c_i]):g}", cols[c_i]) for c_i in range(3)]
+            for r_i in range(3)
+        ]
+        draw_latex_matrix(
+            p,
+            rx + rw * 0.5,
+            320.0,
+            rows_fmt,
+            font_size=22,
+            alpha=enter,
+            max_width=rw - 48.0,
+            max_height=140.0,
+        )
+    elif formula_tex:
+        draw_write_latex(
+            p,
+            rx + rw * 0.5,
+            320.0,
+            formula_tex,
+            progress=enter,
+            font_size=24,
+            color=palette.text,
+            max_width=rw - 48.0,
+            max_height=140.0,
+        )
+    else:
+        draw_text_box(
+            p,
+            f_card,
+            mode.replace("_", " ").upper(),
+            size=24,
+            bold=True,
+            color=acc,
+            align="center",
+            valign="center",
+            palette=palette,
+        )
+
+    p_label = str(
+        pl.get("param_label")
+        or (
+            "Transformation Morph  I → M"
+            if mode == "linear_transform_3d"
+            else "Parameter p"
+        )
+    )
+    p_min = float(pl.get("param_min", 0.0 if mode == "linear_transform_3d" else 0.2))
+    p_max = float(pl.get("param_max", 1.0 if mode == "linear_transform_3d" else 4.0))
+    p_fmt = str(
+        pl.get("param_fmt") or ("{:.0%}" if mode == "linear_transform_3d" else "{:.2f}")
+    )
+    sub_txt = (
+        f"Instantaneous 3D Volume Scale  det(M) = {det_3d:+.2f}"
+        if det_3d is not None
+        else str(pl.get("param_subtitle") or "Driven live by ValueTracker")
+    )
+    draw_parameter_slider(
+        p,
+        QtCore.QRectF(rx, 430.0, rw, 130.0),
+        p_label,
+        pval,
+        p_min,
+        p_max,
+        color=palette.amber,
+        fmt=p_fmt,
+        subtitle=sub_txt,
+        alpha=enter,
+        palette=palette,
+    )
+
+    insight = str(pl.get("insight_note") or sc.concept_goal)
+    badge_txt = (
+        "3D VOLUME & BASIS VECTORS"
+        if mode == "linear_transform_3d"
+        else "3D GEOMETRIC INTUITION"
+    )
+    headline_txt = (
+        f"det(M) = {det_3d:+.2f}"
+        if det_3d is not None
+        else str(pl.get("headline") or "")
+    )
+    draw_callout_banner(
+        p,
+        QtCore.QRectF(rx, 586.0, rw, 342.0),
+        badge=badge_txt,
+        headline=headline_txt,
+        body=insight,
+        accent=acc,
+        progress=enter,
+        palette=palette,
+        body_size=19,
+        parse_math=True,
+    )
+
+
+def _render_scene_3d(
+    p: Any,
+    sc: StoryboardSceneSpec,
+    t_local: float,
+    beats: Mapping[str, Mapping[str, Any]],
+    palette: ExplainerPalette,
+    *,
+    param_override: float | None = None,
+    asset_root: Path | None = None,
+) -> None:
+    """Render interactive Manim-style 3D surfaces, curves, fields, warps, solids, or Three.js clips."""
+    import numpy as np
+    from qtpy import QtCore
+
+    from annolid.services.explainer_motion_3d import (
+        Camera3D,
+        ThreeDAxes,
+        draw_billboard_latex_3d,
+        draw_mesh_3d,
+        draw_parametric_curve_3d,
+        draw_point_3d,
+        draw_surface_3d,
+        draw_vector_3d,
+        draw_vector_field_3d,
+        make_cone_mesh,
+        make_cube_mesh,
+        make_cylinder_mesh,
+        make_sphere_mesh,
+        make_torus_mesh,
+        transform_mesh_3d,
+    )
+
+    pl = sc.payload or {}
+    acc = _resolve_accent(sc.accent, palette)
+    _draw_storyboard_header(p, sc, "LIVE 3D GEOMETRY & DYNAMICS", acc, palette)
+
+    b0_id = sc.beats[0].id if sc.beats else None
+    enter = (
+        smooth(beat_prog(t_local, beats, b0_id, ramp_s=0.70)) if b0_id in beats else 1.0
+    )
+    mode = str(pl.get("mode") or "surface").strip().lower()
+    default_init = 0.0 if mode == "linear_transform_3d" else 1.0
+    tracker = _build_scene_tracker(
+        sc, default_initial=default_init, param_override=param_override
+    )
+    pval = tracker.value_at(t_local, beats)
+
+    # 3D stage panel on left + live formula/slider/insight sidebar on right
+    stage_rect = QtCore.QRectF(88.0, 232.0, 1132.0, 696.0)
+    draw_card(
+        p,
+        stage_rect,
+        fill=palette.bg_top,
+        border=palette.border,
+        border_w=1.8,
+        radius=20.0,
+        palette=palette,
+    )
+    vp = QtCore.QRectF(
+        stage_rect.left() + 14.0,
+        stage_rect.top() + 14.0,
+        stage_rect.width() - 28.0,
+        stage_rect.height() - 28.0,
+    )
+
+    phi_deg = float(pl.get("phi_deg", 64.0))
+    theta_start = float(pl.get("theta_deg", -48.0))
+    orbit_dps = float(pl.get("orbit_deg_per_s", 14.0))
+    cam_dist = float(pl.get("camera_distance", 6.2))
+    cam_zoom = float(pl.get("camera_zoom", 1.0))
+    ortho = bool(pl.get("orthographic", False))
+    cam = Camera3D(
+        phi_deg=phi_deg,
+        theta_deg=theta_start + orbit_dps * float(t_local),
+        distance=cam_dist,
+        zoom=cam_zoom,
+        orthographic=ortho,
+    )
+
+    xr = tuple(float(v) for v in (pl.get("x_range") or (-2.5, 2.5, 1.0)))
+    yr = tuple(float(v) for v in (pl.get("y_range") or (-2.5, 2.5, 1.0)))
+    zr = tuple(float(v) for v in (pl.get("z_range") or (-1.5, 1.5, 0.5)))
+    axes = ThreeDAxes(
+        x_range=(xr[0], xr[1], xr[2] if len(xr) > 2 else 1.0),
+        y_range=(yr[0], yr[1], yr[2] if len(yr) > 2 else 1.0),
+        z_range=(zr[0], zr[1], zr[2] if len(zr) > 2 else 0.5),
+        x_label=str(pl.get("x_label") or "x"),
+        y_label=str(pl.get("y_label") or "y"),
+        z_label=str(pl.get("z_label") or "z"),
+    )
+    colormap = str(pl.get("colormap") or "3b1b_cyan_gold")
+    show_axes = bool(pl.get("show_axes", mode != "threejs_clip"))
+    det_3d: float | None = None
+
+    if mode == "threejs_clip":
+        raw_clip = str(pl.get("threejs_clip_path") or "").strip()
+        clip_path = Path(raw_clip).expanduser()
+        if not clip_path.is_absolute() and asset_root is not None:
+            clip_path = (asset_root / clip_path).resolve()
+        if clip_path.exists():
+            from annolid.services.cinema_video_kit import (
+                VideoClipReader,
+                draw_cover_image,
+            )
+
+            reader = VideoClipReader(clip_path)
+            try:
+                qimg = reader.get_at_time(
+                    float(t_local),
+                    fps=float(pl.get("clip_fps", 30.0)),
+                    loop=bool(pl.get("loop", True)),
+                )
+            finally:
+                reader.close()
+            if qimg is not None:
+                draw_cover_image(p, qimg, vp, radius=14.0, opacity=enter)
+            else:
+                draw_text_box(
+                    p,
+                    vp,
+                    f"Unable to decode 3D clip frame: {clip_path.name}",
+                    size=22,
+                    color=palette.subtext,
+                    align="center",
+                    valign="center",
+                    palette=palette,
+                )
+        else:
+            draw_text_box(
+                p,
+                vp,
+                f"3D WebGL clip not rendered yet: {clip_path.name}",
+                size=22,
+                color=palette.subtext,
+                align="center",
+                valign="center",
+                palette=palette,
+            )
+    else:
+        if show_axes:
+            axes.draw(
+                p,
+                vp,
+                cam,
+                progress=enter,
+                show_floor_grid=bool(pl.get("show_floor_grid", True)),
+                palette=palette,
+            )
+
+        if mode == "surface":
+            fn = compile_safe_math_expr_nd(
+                str(pl.get("expr") or "cos(p * r) * exp(-0.18 * r**2)")
+            )
+            m_expr = str(pl.get("morph_expr") or "").strip()
+            m_fn = compile_safe_math_expr_nd(m_expr) if m_expr else None
+            draw_surface_3d(
+                p,
+                vp,
+                cam,
+                axes,
+                height_fn=lambda xv, yv: fn(x=xv, y=yv, p=pval),
+                morph_height_fn=(
+                    (lambda xv, yv: m_fn(x=xv, y=yv, p=pval))
+                    if m_fn is not None
+                    else None
+                ),
+                morph_t=clamp01(pval) if m_fn is not None else 0.0,
+                u_steps=int(pl.get("u_steps", 24)),
+                v_steps=int(pl.get("v_steps", 24)),
+                colormap=colormap,
+                alpha=float(pl.get("alpha", 0.88)),
+                wireframe=bool(pl.get("wireframe", True)),
+                progress=enter,
+                highlight_u=(
+                    float(pl["highlight_u"])
+                    if pl.get("highlight_u") is not None
+                    else None
+                ),
+                highlight_v=(
+                    float(pl["highlight_v"])
+                    if pl.get("highlight_v") is not None
+                    else None
+                ),
+                highlight_color=palette.amber,
+            )
+        elif mode == "parametric_surface":
+            fx = compile_safe_math_expr_nd(str(pl.get("x_expr") or "cos(u) * sin(v)"))
+            fy = compile_safe_math_expr_nd(str(pl.get("y_expr") or "sin(u) * sin(v)"))
+            fz = compile_safe_math_expr_nd(str(pl.get("z_expr") or "cos(v)"))
+            ur = tuple(float(v) for v in (pl.get("u_range") or (0.0, 2.0 * math.pi)))
+            vr = tuple(float(v) for v in (pl.get("v_range") or (0.0, math.pi)))
+            draw_surface_3d(
+                p,
+                vp,
+                cam,
+                axes,
+                parametric_fn=lambda uv, vv: (
+                    fx(u=uv, v=vv, p=pval),
+                    fy(u=uv, v=vv, p=pval),
+                    fz(u=uv, v=vv, p=pval),
+                ),
+                u_range=(ur[0], ur[1]),
+                v_range=(vr[0], vr[1]),
+                u_steps=int(pl.get("u_steps", 26)),
+                v_steps=int(pl.get("v_steps", 20)),
+                colormap=colormap,
+                alpha=float(pl.get("alpha", 0.88)),
+                wireframe=bool(pl.get("wireframe", True)),
+                progress=enter,
+            )
+        elif mode == "parametric_curve":
+            fx = compile_safe_math_expr_nd(str(pl.get("x_expr") or "1.5 * cos(t)"))
+            fy = compile_safe_math_expr_nd(str(pl.get("y_expr") or "1.5 * sin(t)"))
+            fz = compile_safe_math_expr_nd(
+                str(pl.get("z_expr") or "0.22 * p * t - 1.0")
+            )
+            tr = tuple(float(v) for v in (pl.get("t_range") or (0.0, 4.0 * math.pi)))
+            draw_parametric_curve_3d(
+                p,
+                vp,
+                cam,
+                lambda tv: (
+                    fx(t=tv, p=pval),
+                    fy(t=tv, p=pval),
+                    fz(t=tv, p=pval),
+                ),
+                t_range=(tr[0], tr[1]),
+                axes=axes,
+                steps=int(pl.get("steps", 140)),
+                color=acc,
+                color_end=palette.amber,
+                width=float(pl.get("line_width", 3.8)),
+                progress=enter,
+                show_tracer=bool(pl.get("show_tracer", True)),
+                show_tangent=bool(pl.get("show_tangent", True)),
+            )
+        elif mode == "vector_field_3d":
+            fx = compile_safe_math_expr_nd(str(pl.get("fx_expr") or "-y * p"))
+            fy = compile_safe_math_expr_nd(str(pl.get("fy_expr") or "x * p"))
+            fz = compile_safe_math_expr_nd(str(pl.get("fz_expr") or "0.4 * z"))
+            gn = tuple(int(v) for v in (pl.get("grid_n") or (5, 5, 4)))
+            draw_vector_field_3d(
+                p,
+                vp,
+                cam,
+                axes,
+                lambda xv, yv, zv: (
+                    fx(x=xv, y=yv, z=zv, p=pval),
+                    fy(x=xv, y=yv, z=zv, p=pval),
+                    fz(x=xv, y=yv, z=zv, p=pval),
+                ),
+                grid_n=(gn[0], gn[1], gn[2]),
+                colormap=colormap,
+                progress=enter,
+            )
+        elif mode == "linear_transform_3d":
+            raw_mat = pl.get("matrix") or [
+                [1.4, 0.4, 0.0],
+                [0.0, 1.1, 0.3],
+                [0.2, 0.0, 0.9],
+            ]
+            M = np.asarray(raw_mat, dtype=np.float64)
+            warp_u = clamp01(pval)
+            Mt = np.eye(3, dtype=np.float64) * (1.0 - warp_u) + M * warp_u
+            det_3d = float(np.linalg.det(Mt))
+            solid_kind = str(pl.get("solid") or "cube").strip().lower()
+            base_mesh = (
+                make_sphere_mesh(0.95)
+                if solid_kind == "sphere"
+                else make_cube_mesh(1.3)
+            )
+            warped = transform_mesh_3d(base_mesh, M, t=warp_u)
+            draw_mesh_3d(
+                p,
+                vp,
+                cam,
+                warped,
+                colormap=colormap,
+                alpha=0.72,
+                wireframe=True,
+                progress=enter,
+            )
+            basis_cols = (palette.green, palette.red, palette.amber)
+            basis_lbls = (r"\hat{\imath}", r"\hat{\jmath}", r"\hat{k}")
+            for bi in range(3):
+                col_vec = Mt[:, bi] * 1.15
+                draw_vector_3d(
+                    p,
+                    vp,
+                    cam,
+                    (0.0, 0.0, 0.0),
+                    (float(col_vec[0]), float(col_vec[1]), float(col_vec[2])),
+                    color=basis_cols[bi],
+                    width=3.6,
+                    progress=enter,
+                    label_tex=basis_lbls[bi],
+                )
+        elif mode == "solid":
+            solid_kind = str(pl.get("solid") or "torus").strip().lower()
+            scale = max(0.3, min(2.2, float(pval)))
+            if solid_kind == "sphere":
+                mesh = make_sphere_mesh(radius=0.95 * scale)
+            elif solid_kind == "cylinder":
+                mesh = make_cylinder_mesh(radius=0.65 * scale, height=1.7)
+            elif solid_kind == "cone":
+                mesh = make_cone_mesh(radius=0.80 * scale, height=1.8)
+            elif solid_kind == "cube":
+                mesh = make_cube_mesh(size=1.25 * scale)
+            else:
+                mesh = make_torus_mesh(
+                    major_radius=1.05, minor_radius=0.35 * max(0.35, min(1.5, scale))
+                )
+            draw_mesh_3d(
+                p,
+                vp,
+                cam,
+                mesh,
+                colormap=colormap,
+                alpha=float(pl.get("alpha", 0.90)),
+                wireframe=bool(pl.get("wireframe", True)),
+                progress=enter,
+            )
+
+        # Optional 3D pinned STIX LaTeX callouts
+        for lbl in pl.get("labels_3d") or ():
+            if not isinstance(lbl, Mapping):
+                continue
+            pt = lbl.get("point")
+            tex = str(lbl.get("tex") or "").strip()
+            if isinstance(pt, Sequence) and len(pt) == 3 and tex:
+                lcol = _resolve_accent(lbl.get("color") or acc, palette)
+                draw_point_3d(
+                    p,
+                    vp,
+                    cam,
+                    (float(pt[0]), float(pt[1]), float(pt[2])),
+                    axes=axes if show_axes and mode != "linear_transform_3d" else None,
+                    color=lcol,
+                    alpha=enter,
+                )
+                draw_billboard_latex_3d(
+                    p,
+                    vp,
+                    cam,
+                    (float(pt[0]), float(pt[1]), float(pt[2])),
+                    tex,
+                    axes=axes if show_axes and mode != "linear_transform_3d" else None,
+                    color=lcol,
+                    alpha=enter,
+                )
+
+        # Subtle camera angle badge in top-left of 3D viewport
+        draw_pill(
+            p,
+            stage_rect.left() + 20.0,
+            stage_rect.top() + 28.0,
+            f"3D VIEW  ·  φ={cam.phi_deg:.0f}°  θ={cam.theta_deg % 360.0:.0f}°",
+            bg=palette.panel,
+            bg_alpha=0.85,
+            border=palette.border,
+            fg=palette.muted,
+            font_size=12,
+            pad_x=12.0,
+            pad_y=5.0,
+            align_left=True,
+            palette=palette,
+        )
+
+    _render_scene_3d_sidebar(
+        p,
+        sc,
+        pl,
+        mode=mode,
+        pval=pval,
+        det_3d=det_3d,
+        acc=acc,
+        enter=enter,
+        palette=palette,
+    )
+
+
 def _render_pipeline_flow(
     p: Any,
     sc: StoryboardSceneSpec,
@@ -1927,6 +2434,7 @@ _TEMPLATE_RENDERERS: dict[str, Callable[..., None]] = {
     "equation_derivation": _render_equation_derivation,
     "function_dynamics": _render_function_dynamics,
     "linear_transform": _render_linear_transform,
+    "scene_3d": _render_scene_3d,
     "pipeline_flow": _render_pipeline_flow,
     "comparison_split": _render_comparison_split,
     "summary_takeaways": _render_summary_takeaways,
@@ -1963,6 +2471,7 @@ def build_storyboard_scene_renderers(
                     "discovery_story",
                     "case_study",
                     "history_timeline",
+                    "scene_3d",
                 ):
                     extra_kw["asset_root"] = asset_root
                 if abs(zoom - 1.0) > 1e-3:

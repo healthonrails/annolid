@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
+import re
 from typing import Any, Sequence
 
 from annolid.services.explainer_motion_core import (
@@ -88,9 +89,15 @@ def _load_story_qimage(image_path: str | Path | None) -> Any | None:
 
 
 def _initials_for_name(name: str) -> str:
-    parts = [w for w in str(name or "").replace(".", " ").split() if w]
+    cleaned = re.sub(r"\([^)]*\)", " ", str(name or ""))
+    words = [
+        "".join(ch for ch in w if ch.isalpha())
+        for w in cleaned.replace(".", " ").split()
+    ]
+    parts = [w for w in words if w]
     if not parts:
-        return "?"
+        fallback = [w for w in str(name or "").split() if w]
+        return fallback[0][:2].upper() if fallback else "?"
     if len(parts) == 1:
         return parts[0][:2].upper()
     return (parts[0][0] + parts[-1][0]).upper()

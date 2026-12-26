@@ -4,9 +4,10 @@ Provides an interactive desktop workspace for creating beat-synchronized
 concept explainer videos:
   1. **Storyboard & Pedagogy Builder**: Load presets (Softmax & Temperature,
      Linear Transformations, Gradient Descent, Blank Concept), author scenes
-     using 11 3Blue1Brown / Andrew Ng templates (1 concept per step), edit
-     beats + ``ValueTracker`` targets + equation/history/math payloads, and see
-     live pedagogical audit feedback.
+     using 14 3Blue1Brown / Andrew Ng templates (including live 3D ``scene_3d``
+     surfaces, curves, vector fields, and 3x3 warps), edit beats +
+     ``ValueTracker`` targets + equation/history/math payloads, and see live
+     pedagogical audit feedback.
   2. **Live Animated Preview & Timeline Scrubber**: Scrub or play any scene in
      real time on a 16:9 canvas, jump directly between beats, and test live
      ``ValueTracker`` parameter overrides interactively before encoding.
@@ -221,6 +222,28 @@ def _default_payload_for_template(template: str) -> dict[str, Any]:
             "x_range": [-4.0, 5.0, 1.0],
             "y_range": [-3.0, 4.0, 1.0],
             "insight_note": "Columns tell you exactly where basis vectors i-hat and j-hat land.",
+        }
+    if template == "scene_3d":
+        return {
+            "mode": "surface",
+            "expr": "cos(p * r) * exp(-0.18 * r**2)",
+            "x_range": [-3.0, 3.0, 1.0],
+            "y_range": [-3.0, 3.0, 1.0],
+            "z_range": [-1.2, 1.2, 0.4],
+            "x_label": "x",
+            "y_label": "y",
+            "z_label": "z",
+            "phi_deg": 62.0,
+            "theta_deg": -45.0,
+            "orbit_deg_per_s": 16.0,
+            "colormap": "3b1b_cyan_gold",
+            "param_label": "Wave Frequency p",
+            "param_initial": 1.8,
+            "param_min": 0.4,
+            "param_max": 3.5,
+            "param_fmt": "{:.2f}",
+            "formula_tex": r"z(x, y; p) = \cos\!\left(p\sqrt{x^2 + y^2}\right) e^{-0.18(x^2 + y^2)}",
+            "insight_note": r"Orbit the 3D camera while sliding $p$ to watch radial ripples tighten smoothly.",
         }
     if template == "pipeline_flow":
         return {
@@ -1254,7 +1277,10 @@ class ExplainerVideoStudioWidget(QtWidgets.QWidget):
         )
         sc = self._spec.scenes[sc_idx]
         pl = sc.payload or {}
-        if sc.template == "linear_transform":
+        if sc.template == "linear_transform" or (
+            sc.template == "scene_3d"
+            and str(pl.get("mode") or "").strip().lower() == "linear_transform_3d"
+        ):
             p_min, p_max, p_init = 0.0, 1.0, 0.5
         else:
             p_min = float(pl.get("param_min", 0.0))
