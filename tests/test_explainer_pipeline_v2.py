@@ -132,6 +132,28 @@ def test_long_form_ribbon_styles_scale_beyond_12_scenes_and_ambient_life() -> No
     assert len(view_a) == 1920 * 1080 * 3
     assert bytes(view_a) != bytes(view_b)
 
+    # Bottom beat-progress line must be OFF by default and only drawn when opted in
+    img_rail_off = QtGui.QImage(1920, 1080, QtGui.QImage.Format_RGB888)
+    img_rail_on = QtGui.QImage(1920, 1080, QtGui.QImage.Format_RGB888)
+    for target_img, show_rail in ((img_rail_off, False), (img_rail_on, True)):
+        p = QtGui.QPainter(target_img)
+        try:
+            kit.draw_board_background(p, palette=pal)
+            kit.draw_ambient_stage_life(
+                p,
+                2.0,
+                active_beat_progress=0.5,
+                show_beat_rail=show_rail,
+                palette=pal,
+            )
+        finally:
+            p.end()
+    # At y=1077 near x=500, opting in paints the bright cyan/teal rail whereas default stays dark
+    off_col = img_rail_off.pixelColor(500, 1077)
+    on_col = img_rail_on.pixelColor(500, 1077)
+    assert off_col.blue() < 45
+    assert on_col.blue() > off_col.blue() + 40
+
     # Plotting card captions support inline $...$ STIX LaTeX cleanly
     from qtpy import QtCore
 
@@ -595,3 +617,231 @@ def test_background_music_path_sandboxed_in_agent_tools(tmp_path: Path) -> None:
         working_dir=workspace,
         allow_mutation=True,
     )
+
+
+def test_shared_intro_outro_bookends_music_only_on_ends_and_idempotent_captions(
+    isolated_tts_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import wave
+
+    tts_settings.save_tts_settings(
+        {"engine": "kokoro", "voice": "af_heart", "speed": 1.0, "lang": "en-us"}
+    )
+
+    def fake_synth(text: str, *, settings=None, **_kwargs):
+        sr = 24000
+        # 1.2s clean sine speech proxy so main content has measurable signal
+        t = np.linspace(0.0, 1.2, int(sr * 1.2), dtype=np.float32)
+        wav = 0.25 * np.sin(2.0 * np.pi * 240.0 * t)
+        return SpeechSynthesisResult(
+            samples=wav,
+            sample_rate=sr,
+            duration_s=1.2,
+            settings_used=dict(settings or {}),
+        )
+
+    monkeypatch.setattr("annolid.services.voice_service.synthesize_text", fake_synth)
+
+    # 1. Verify compose_bookended_audio_track adds music to intro/outro ONLY, leaving main audio untouched
+    sr = 24000
+    main_wav = tmp_path / "main_dry.wav"
+    # Main audio: 0.4s lead silence + 1.5s dry silence in middle + 0.4s tail
+    dry_samples = np.zeros(int(2.3 * sr), dtype=np.int16)
+    with wave.open(str(main_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(dry_samples.tobytes())
+
+    booked_wav = tmp_path / "booked.wav"
+    out_p, exact_s = kit.compose_bookended_audio_track(
+        main_wav,
+        booked_wav,
+        intro_duration_s=2.0,
+        outro_duration_s=2.5,
+        bookend_music=True,
+        silent=False,
+    )
+    assert out_p == booked_wav and booked_wav.is_file()
+    assert exact_s == pytest.approx(6.8, abs=0.02)
+
+    with wave.open(str(booked_wav), "rb") as wf:
+        raw = wf.readframes(wf.getnframes())
+    st = np.frombuffer(raw, dtype=np.int16).reshape(-1, 2).astype(np.float64) / 32768.0
+    intro_rms = float(np.sqrt(np.mean(st[int(0.4 * sr) : int(1.6 * sr)] ** 2)))
+    mid_main_rms = float(np.sqrt(np.mean(st[int(2.8 * sr) : int(3.6 * sr)] ** 2)))
+    outro_rms = float(np.sqrt(np.mean(st[int(4.8 * sr) : int(6.0 * sr)] ** 2)))
+    assert intro_rms > 0.01, "Intro bumper must contain music"
+    assert mid_main_rms < 1e-6, (
+        "Main content must remain 100% dry with zero music by default"
+    )
+    assert outro_rms > 0.01, "Outro bumper must contain music"
+
+    # 2. End-to-end render with default bookends (intro + outro ON, main background_music=None)
+    scenes = [
+        kit.ExplainerSceneSpec(
+            id="01_start",
+            chapter_title="Opening Puzzle",
+            short_tab="Start",
+            act="Act I · Setup",
+            lead_in_s=0.35,
+            tail_pad_s=0.45,
+            beats=[kit.BeatSpec("b1", "First beat after intro.")],
+        ),
+        kit.ExplainerSceneSpec(
+            id="02_end",
+            chapter_title="Final Insight",
+            short_tab="End",
+            act="Act II · Payoff",
+            lead_in_s=0.35,
+            tail_pad_s=0.55,
+            beats=[kit.BeatSpec("b1", "Second beat before outro.")],
+        ),
+    ]
+
+    def _noop_draw(p, _t, _b):
+        kit.draw_scene_header(
+            p,
+            "BOOKEND TEST",
+            "Clean Dry Main Content",
+            palette=kit.THREE_BLUE_ONE_BROWN_PALETTE,
+        )
+
+    renderers = {"01_start": _noop_draw, "02_end": _noop_draw}
+    out_dir = tmp_path / "bookend_render"
+    res1 = kit.render_explainer_video(
+        scenes,
+        renderers,
+        out_dir,
+        title="Bookend Test Video",
+        output_filename="bookend_test.mp4",
+        intro_duration_s=1.5,
+        outro_duration_s=2.0,
+        intro_hero_tex=r"E = m c^2",
+        key_takeaways=["Takeaway one.", "Takeaway two."],
+        qa_only=True,
+        palette=kit.THREE_BLUE_ONE_BROWN_PALETTE,
+    )
+    assert len(res1.qa_stills) == 2
+    assert len(res1.bookend_qa_stills) == 2
+    assert all(p.is_file() for p in res1.bookend_qa_stills)
+    srt1 = res1.captions_path.read_text(encoding="utf-8")
+    # Beat 1 starts at lead_in (0.35s) + intro (1.5s) = 1.85s -> "00:00:01,850"
+    assert "00:00:01,850" in srt1
+
+    # Re-running with reuse_voiceover=True must stay 100% idempotent (never double-shift SRT!)
+    res2 = kit.render_explainer_video(
+        scenes,
+        renderers,
+        out_dir,
+        title="Bookend Test Video",
+        output_filename="bookend_test.mp4",
+        intro_duration_s=1.5,
+        outro_duration_s=2.0,
+        qa_only=True,
+        reuse_voiceover=True,
+        palette=kit.THREE_BLUE_ONE_BROWN_PALETTE,
+    )
+    assert res2.captions_path.read_text(encoding="utf-8") == srt1
+
+    # Chapter 1 stays at 00:00 for YouTube validity; Chapter 2 shifts by +1.5s
+    yt_text = res2.youtube_description_path.read_text(encoding="utf-8")
+    assert "00:00 Opening Puzzle" in yt_text
+
+    # Full MP4 render with bookends verifies cleanly and keeps main_background_music empty
+    if shutil.which("ffmpeg") and shutil.which("ffprobe"):
+        full = kit.render_explainer_video(
+            scenes,
+            renderers,
+            out_dir,
+            title="Bookend Test Video",
+            output_filename="bookend_test.mp4",
+            intro_duration_s=1.5,
+            outro_duration_s=2.0,
+            intro_hero_tex=r"E = m c^2",
+            key_takeaways=["Takeaway one.", "Takeaway two."],
+            reuse_voiceover=True,
+            fps=10,
+            preset="ultrafast",
+            verify=True,
+            palette=kit.THREE_BLUE_ONE_BROWN_PALETTE,
+        )
+        assert full.video_path is not None and full.video_path.is_file()
+        assert full.verification is not None and full.verification.ok
+        # Total duration includes 1.5s intro + ~4.1s main + 2.0s outro (~7.6s)
+        assert full.verification.duration_s >= 7.0
+        assert (out_dir / "voiceover" / "master_audio_bookended.wav").is_file()
+        assert not (out_dir / "voiceover" / "master_audio_mixed.wav").exists()
+        rec = json.loads(full.receipt_path.read_text(encoding="utf-8"))
+        assert rec["operations"][1]["include_intro"] is True
+        assert rec["operations"][1]["include_outro"] is True
+        assert rec["operations"][1]["bookend_music"] is True
+        assert rec["operations"][1]["background_music"] == ""
+        assert rec["operations"][1]["show_beat_rail"] is False
+
+
+def test_three_d_axes_wide_labels_and_showcase_notation_title() -> None:
+    from qtpy import QtCore, QtGui
+
+    kit.ensure_offscreen_qt_app()
+
+    # 1. ThreeDAxes plain-text labels wider than 56 px must not be truncated
+    img = QtGui.QImage(960, 640, QtGui.QImage.Format_RGB888)
+    img.fill(QtGui.QColor("#090D16"))
+    p = QtGui.QPainter(img)
+    p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+    vp = QtCore.QRectF(40.0, 40.0, 880.0, 560.0)
+    cam = kit.Camera3D(phi_deg=60.0, theta_deg=-45.0, distance=7.5, fov_deg=35.0)
+    axes = kit.ThreeDAxes(
+        x_range=(-2.0, 2.0, 1.0),
+        y_range=(-2.0, 2.0, 1.0),
+        z_range=(0.0, 2.5, 0.5),
+        x_label="Long Horizontal Axis Label",
+        y_label="Wide Secondary Axis",
+        z_label="Vertical Time Axis",
+    )
+    axes.draw(p, vp, cam, progress=1.0, show_floor_grid=False)
+    p.end()
+
+    # Verify x-axis label draws cyan pixels wider than the old 56 px cap
+    w1 = axes.c2w(2.0, 0.0, 0.0)
+    w0 = axes.c2w(-2.0, 0.0, 0.0)
+    x0, y0, _, _ = cam.project_point(w0, vp)
+    x1, y1, _, _ = cam.project_point(w1, vp)
+    ang = float(np.arctan2(y1 - y0, x1 - x0))
+    lx = int(round(x1 + np.cos(ang) * 18.0))
+    ly = int(round(y1 + np.sin(ang) * 18.0))
+    arr = np.frombuffer(
+        img.bits().tobytes() if hasattr(img.bits(), "tobytes") else img.bits(),
+        dtype=np.uint8,
+    ).reshape(img.height(), img.bytesPerLine())[:, : img.width() * 3]
+    rgb = arr.reshape(img.height(), img.width(), 3)
+    band = rgb[
+        max(0, ly - 16) : min(640, ly + 16), max(0, lx - 120) : min(960, lx + 120)
+    ]
+    bright_cols = np.where((band.max(axis=2) > 90).any(axis=0))[0]
+    assert bright_cols.size > 0
+    assert int(bright_cols[-1] - bright_cols[0]) > 70
+
+    # 2. draw_equation_showcase accepts custom notation_title cleanly
+    img2 = QtGui.QImage(1280, 720, QtGui.QImage.Format_RGB888)
+    img2.fill(QtGui.QColor("#090D16"))
+    p2 = QtGui.QPainter(img2)
+    p2.setRenderHint(QtGui.QPainter.Antialiasing, True)
+    eq_rect, not_rects = kit.draw_equation_showcase(
+        p2,
+        QtCore.QRectF(40.0, 40.0, 1200.0, 600.0),
+        r"E = m c^2",
+        badge="CORE LAW",
+        notation=[
+            kit.NotationItem(r"E", "Energy", "Total relativistic energy", "#58C4DD"),
+            kit.NotationItem(r"m", "Mass", "Rest mass", "#F7C844"),
+        ],
+        notation_title="TWO PILLARS OF MASS-ENERGY",
+        progress=1.0,
+    )
+    p2.end()
+    assert eq_rect.width() > 0
+    assert len(not_rects) == 2

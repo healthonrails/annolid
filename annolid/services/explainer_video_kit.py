@@ -205,6 +205,13 @@ from annolid.services.explainer_video_board import (
     qcol,
     render_latex_qimage,
 )
+from annolid.services.explainer_video_bookends import (
+    BookendConfig,
+    compose_bookended_audio_track,
+    draw_explainer_intro_frame,
+    draw_explainer_outro_frame,
+    synthesize_bookend_music_bumper,
+)
 from annolid.services.explainer_video_narration import (
     BeatNarrationResult,
     BeatSpec,
@@ -288,6 +295,7 @@ class ExplainerVideoResult:
     verification: VideoVerificationReport | None = None
     beat_qa_stills: list[Path] = field(default_factory=list)
     contact_sheets: list[Path] = field(default_factory=list)
+    bookend_qa_stills: list[Path] = field(default_factory=list)
     receipt_path: Path | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -302,6 +310,7 @@ class ExplainerVideoResult:
             "qa_stills": [str(p) for p in self.qa_stills],
             "beat_qa_stills": [str(p) for p in self.beat_qa_stills],
             "contact_sheets": [str(p) for p in self.contact_sheets],
+            "bookend_qa_stills": [str(p) for p in self.bookend_qa_stills],
             "voice_description": self.voice_description,
             "duration_s": round(float(self.duration_s), 2),
             "youtube_description_path": str(self.youtube_description_path),
@@ -423,14 +432,20 @@ def write_explainer_publish_bundle(
     reproduce_commands: Sequence[str] = (),
     x_hashtags: Sequence[str] = (),
     x_post_text: str = "",
+    intro_offset_s: float = 0.0,
+    outro_duration_s: float = 0.0,
 ) -> ExplainerPublishBundle:
     """Write ``youtube_description.txt`` (with ``MM:SS`` chapters), ``x_post.txt``, and ``README.txt``."""
     out_root = Path(out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
     scenes = list(timeline.get("scenes") or [])
+    intro_off = max(0.0, float(intro_offset_s))
+    outro_dur = max(0.0, float(outro_duration_s))
+
+    # YouTube requires chapter 1 at 00:00 and >=10s per chapter; shift chapters 2..N by +intro_off
     chapter_lines = [
-        f"{format_chapter_timestamp(float(sc.get('start_s', 0.0)))} {sc.get('chapter_title', sc.get('id', ''))}"
-        for sc in scenes
+        f"{format_chapter_timestamp(0.0 if s_i == 0 else float(sc.get('start_s', 0.0)) + intro_off)} {sc.get('chapter_title', sc.get('id', ''))}"
+        for s_i, sc in enumerate(scenes)
     ]
 
     yt_parts = [title, ""]
@@ -439,15 +454,16 @@ def write_explainer_publish_bundle(
     yt_parts.append("Chapters:")
     yt_parts.extend(chapter_lines)
     act_rows: list[tuple[str, float, int]] = []
-    for sc in scenes:
+    for s_i, sc in enumerate(scenes):
         act_lbl = str(sc.get("act") or "").strip()
         if not act_lbl:
             continue
+        ts_val = 0.0 if s_i == 0 else float(sc.get("start_s", 0.0)) + intro_off
         if act_rows and act_rows[-1][0] == act_lbl:
             prev_lbl, prev_t, prev_cnt = act_rows[-1]
             act_rows[-1] = (prev_lbl, prev_t, prev_cnt + 1)
         else:
-            act_rows.append((act_lbl, float(sc.get("start_s", 0.0)), 1))
+            act_rows.append((act_lbl, ts_val, 1))
     if act_rows:
         yt_parts.extend(["", "Story Arc (Acts):"])
         for act_lbl, start_s, cnt in act_rows:
@@ -461,7 +477,7 @@ def write_explainer_publish_bundle(
     yt_path = out_root / "youtube_description.txt"
     atomic_write_text(yt_path, "\n".join(yt_parts) + "\n")
 
-    dur_s = float(timeline.get("total_duration_s") or 0.0)
+    dur_s = float(timeline.get("total_duration_s") or 0.0) + intro_off + outro_dur
     x_body = (
         x_post_text.rstrip() + "\n"
         if str(x_post_text or "").strip()
@@ -853,13 +869,35 @@ def _compose_scene_transition(
         bp.end()
 
 
+def _build_srt_from_timeline(
+    timeline: Mapping[str, Any], *, offset_s: float = 0.0
+) -> str:
+    """Build idempotent SRT caption text from ``timeline.json`` shifted by ``offset_s``."""
+    off = max(0.0, float(offset_s))
+    entries: list[str] = []
+    srt_idx = 1
+    for sc in timeline.get("scenes") or ():
+        for beat in sc.get("beats") or ():
+            s0 = float(beat.get("start_s", 0.0)) + off
+            s1 = float(beat.get("end_s", s0)) + off
+            cap = str(beat.get("caption") or "").strip()
+            entries.append(
+                f"{srt_idx}\n{_format_srt_ts(s0)} --> {_format_srt_ts(s1)}\n{cap}\n"
+            )
+            srt_idx += 1
+    return "\n".join(entries)
+
+
 def _encode_explainer_pass1(
     *,
     ffmpeg_bin: str,
     tmp_mp4: Path,
     audio_path: Path,
     t_scenes: Sequence[Mapping[str, Any]],
-    total_s: float,
+    main_s: float,
+    total_video_s: float,
+    intro_s: float,
+    outro_s: float,
     fps: int,
     crf: int,
     preset: str,
@@ -867,6 +905,8 @@ def _encode_explainer_pass1(
     video_encoder: str,
     palette: ExplainerPalette,
     render_into: Callable[[Any, int, float, float], None],
+    render_intro_into: Callable[[Any, float, float], None] | None,
+    render_outro_into: Callable[[Any, float, float], None] | None,
     progress_callback: Callable[[str], None] | None,
 ) -> str:
     """Pipelined zero-copy Pass 1 FFmpeg encoder using a reusable QImage ring pool."""
@@ -875,7 +915,7 @@ def _encode_explainer_pass1(
     resolved_enc, enc_args = _resolve_video_encoder_args(
         ffmpeg_bin, video_encoder, crf=crf, preset=preset
     )
-    total_frames = max(1, int(math.ceil(total_s * fps)))
+    total_frames = max(1, int(round(total_video_s * fps)))
     pass1_cmd = [
         ffmpeg_bin,
         "-y",
@@ -958,6 +998,8 @@ def _encode_explainer_pass1(
         sc_idx = 0
         cached_prev_idx = -1
         main_exc: Exception | None = None
+        intro_xfade = min(float(xfade_s), 0.45) if intro_s > 0.0 else 0.0
+        outro_xfade = min(float(xfade_s), 0.50) if outro_s > 0.0 else 0.0
         try:
             for f_idx in range(total_frames):
                 while True:
@@ -973,75 +1015,126 @@ def _encode_explainer_pass1(
                             ) from None
 
                 t_glob = f_idx / float(fps)
-                while sc_idx + 1 < len(t_scenes) and t_glob >= float(
-                    t_scenes[sc_idx]["end_s"]
-                ):
-                    sc_idx += 1
-
-                sc = t_scenes[sc_idx]
-                t_loc = t_glob - float(sc["start_s"])
-                gprog = t_glob / max(total_s, 1e-3)
                 dst_img = ring_imgs[slot]
 
-                if sc_idx > 0 and xfade_s > 0.0 and t_loc < xfade_s:
-                    if cached_prev_idx != sc_idx - 1:
-                        prev_sc = t_scenes[sc_idx - 1]
-                        prev_gprog = float(prev_sc["end_s"]) / max(total_s, 1e-3)
-                        render_into(
+                if intro_s > 0.0 and render_intro_into is not None and t_glob < intro_s:
+                    render_intro_into(dst_img, t_glob, intro_s)
+                elif (
+                    outro_s > 0.0
+                    and render_outro_into is not None
+                    and t_glob >= intro_s + main_s
+                ):
+                    t_outro = t_glob - (intro_s + main_s)
+                    if outro_xfade > 0.0 and t_outro < outro_xfade:
+                        if cached_prev_idx != -3:
+                            last_i = len(t_scenes) - 1
+                            render_into(
+                                cached_prev_img,
+                                last_i,
+                                float(t_scenes[last_i]["duration_s"]),
+                                1.0,
+                            )
+                            cached_prev_idx = -3
+                        render_outro_into(incoming_img, t_outro, outro_s)
+                        _compose_scene_transition(
+                            dst_img,
                             cached_prev_img,
-                            sc_idx - 1,
-                            float(prev_sc["duration_s"]),
-                            prev_gprog,
+                            incoming_img,
+                            transition="crossfade",
+                            progress=t_outro / outro_xfade,
+                            bg_rgb=bg_rgb,
                         )
-                        cached_prev_idx = sc_idx - 1
-                    render_into(incoming_img, sc_idx, t_loc, gprog)
-                    _compose_scene_transition(
-                        dst_img,
-                        cached_prev_img,
-                        incoming_img,
-                        transition=str(sc.get("transition") or "crossfade"),
-                        progress=t_loc / xfade_s,
-                        bg_rgb=bg_rgb,
-                    )
+                    else:
+                        render_outro_into(dst_img, t_outro, outro_s)
                 else:
-                    render_into(dst_img, sc_idx, t_loc, gprog)
+                    t_content = max(0.0, t_glob - intro_s)
+                    while sc_idx + 1 < len(t_scenes) and t_content >= float(
+                        t_scenes[sc_idx]["end_s"]
+                    ):
+                        sc_idx += 1
 
-                if t_glob < 0.45:
-                    a = 1.0 - ease_out(t_glob / 0.45)
-                    fp = QtGui.QPainter(dst_img)
-                    try:
-                        fp.fillRect(
-                            0,
-                            0,
-                            CANVAS_W,
-                            CANVAS_H,
-                            QtGui.QColor(
-                                bg_rgb.red(),
-                                bg_rgb.green(),
-                                bg_rgb.blue(),
-                                int(round(255 * a)),
-                            ),
+                    sc = t_scenes[sc_idx]
+                    t_loc = t_content - float(sc["start_s"])
+                    gprog = t_content / max(main_s, 1e-3)
+
+                    if (
+                        sc_idx == 0
+                        and intro_s > 0.0
+                        and render_intro_into is not None
+                        and intro_xfade > 0.0
+                        and t_content < intro_xfade
+                    ):
+                        if cached_prev_idx != -2:
+                            render_intro_into(cached_prev_img, intro_s, intro_s)
+                            cached_prev_idx = -2
+                        render_into(incoming_img, 0, t_loc, gprog)
+                        _compose_scene_transition(
+                            dst_img,
+                            cached_prev_img,
+                            incoming_img,
+                            transition="crossfade",
+                            progress=t_content / intro_xfade,
+                            bg_rgb=bg_rgb,
                         )
-                    finally:
-                        fp.end()
-                elif total_s - t_glob < 0.70:
-                    a = ease_in_out(1.0 - max(0.0, total_s - t_glob) / 0.70)
-                    fp = QtGui.QPainter(dst_img)
-                    try:
-                        fp.fillRect(
-                            0,
-                            0,
-                            CANVAS_W,
-                            CANVAS_H,
-                            QtGui.QColor(
-                                bg_rgb.red(),
-                                bg_rgb.green(),
-                                bg_rgb.blue(),
-                                int(round(255 * a)),
-                            ),
+                    elif sc_idx > 0 and xfade_s > 0.0 and t_loc < xfade_s:
+                        if cached_prev_idx != sc_idx - 1:
+                            prev_sc = t_scenes[sc_idx - 1]
+                            prev_gprog = float(prev_sc["end_s"]) / max(main_s, 1e-3)
+                            render_into(
+                                cached_prev_img,
+                                sc_idx - 1,
+                                float(prev_sc["duration_s"]),
+                                prev_gprog,
+                            )
+                            cached_prev_idx = sc_idx - 1
+                        render_into(incoming_img, sc_idx, t_loc, gprog)
+                        _compose_scene_transition(
+                            dst_img,
+                            cached_prev_img,
+                            incoming_img,
+                            transition=str(sc.get("transition") or "crossfade"),
+                            progress=t_loc / xfade_s,
+                            bg_rgb=bg_rgb,
                         )
-                    finally:
-                        fp.end()
+                    else:
+                        render_into(dst_img, sc_idx, t_loc, gprog)
+
+                    if intro_s <= 0.0 and t_glob < 0.45:
+                        a = 1.0 - ease_out(t_glob / 0.45)
+                        fp = QtGui.QPainter(dst_img)
+                        try:
+                            fp.fillRect(
+                                0,
+                                0,
+                                CANVAS_W,
+                                CANVAS_H,
+                                QtGui.QColor(
+                                    bg_rgb.red(),
+                                    bg_rgb.green(),
+                                    bg_rgb.blue(),
+                                    int(round(255 * a)),
+                                ),
+                            )
+                        finally:
+                            fp.end()
+                    elif outro_s <= 0.0 and total_video_s - t_glob < 0.70:
+                        a = ease_in_out(1.0 - max(0.0, total_video_s - t_glob) / 0.70)
+                        fp = QtGui.QPainter(dst_img)
+                        try:
+                            fp.fillRect(
+                                0,
+                                0,
+                                CANVAS_W,
+                                CANVAS_H,
+                                QtGui.QColor(
+                                    bg_rgb.red(),
+                                    bg_rgb.green(),
+                                    bg_rgb.blue(),
+                                    int(round(255 * a)),
+                                ),
+                            )
+                        finally:
+                            fp.end()
 
                 ready_slots.put(slot)
                 if progress_callback and (
@@ -1161,6 +1254,15 @@ def render_explainer_video(
     brand_label: str = "EXPLAINER · STEP BY STEP",
     ribbon_style: str = "auto",
     ambient_motion: bool = True,
+    show_beat_rail: bool = False,
+    include_intro: bool = True,
+    include_outro: bool = True,
+    intro_duration_s: float = 3.2,
+    outro_duration_s: float = 5.0,
+    bookend_music: bool = True,
+    intro_subtitle: str = "",
+    intro_hero_tex: str = "",
+    outro_cta: str = "Explore · Question · Keep Learning",
     background_music: str | None = None,
     music_idle_gain: float = 0.24,
     music_duck_gain: float = 0.08,
@@ -1242,8 +1344,27 @@ def render_explainer_video(
 
     timeline = narration.timeline
     t_scenes: list[dict[str, Any]] = list(timeline["scenes"])
-    total_s = float(timeline["total_duration_s"])
+    main_s = float(timeline["total_duration_s"])
+    bookends = BookendConfig(
+        include_intro=bool(include_intro),
+        include_outro=bool(include_outro),
+        intro_duration_s=float(intro_duration_s),
+        outro_duration_s=float(outro_duration_s),
+        bookend_music=bool(bookend_music),
+        intro_subtitle=str(intro_subtitle or ""),
+        intro_hero_tex=str(intro_hero_tex or ""),
+        outro_cta=str(outro_cta or "Explore · Question · Keep Learning"),
+    )
+    intro_s = bookends.effective_intro_s
+    outro_s = bookends.effective_outro_s
+    total_s = main_s + intro_s + outro_s
     beats_maps = [{b["id"]: b for b in sc["beats"]} for sc in t_scenes]
+
+    # Keep captions.srt idempotently aligned to the rendered MP4 (shifted by +intro_s)
+    captions_path = narration.captions_path
+    atomic_write_text(
+        captions_path, _build_srt_from_timeline(timeline, offset_s=intro_s)
+    )
 
     def _render_into(
         img: Any, scene_idx: int, t_local: float, global_progress: float
@@ -1262,7 +1383,12 @@ def render_explainer_video(
                 draw_ambient_stage_life(
                     painter,
                     t_glob,
-                    active_beat_progress=_active_beat_progress_for_scene(sc, t_local),
+                    active_beat_progress=(
+                        _active_beat_progress_for_scene(sc, t_local)
+                        if show_beat_rail
+                        else None
+                    ),
+                    show_beat_rail=bool(show_beat_rail),
                     palette=palette,
                 )
             draw_top_ribbon(
@@ -1272,11 +1398,56 @@ def render_explainer_video(
                 global_progress,
                 brand_label=brand_label,
                 ribbon_style=ribbon_style,
-                elapsed_s=t_glob,
+                elapsed_s=t_glob + intro_s,
                 total_s=total_s,
                 palette=palette,
             )
             scene_renderers[sc["id"]](painter, t_local, beats_maps[scene_idx])
+        finally:
+            painter.end()
+
+    def _render_intro_into(img: Any, t_in: float, dur_in: float) -> None:
+        painter = QtGui.QPainter(img)
+        try:
+            painter.setRenderHints(
+                QtGui.QPainter.Antialiasing
+                | QtGui.QPainter.TextAntialiasing
+                | QtGui.QPainter.SmoothPixmapTransform
+            )
+            draw_explainer_intro_frame(
+                painter,
+                t_in,
+                dur_in,
+                title=title,
+                brand_label=brand_label,
+                subtitle=bookends.intro_subtitle,
+                hero_tex=bookends.intro_hero_tex,
+                scenes_meta=t_scenes,
+                main_duration_s=main_s,
+                palette=palette,
+            )
+        finally:
+            painter.end()
+
+    def _render_outro_into(img: Any, t_out: float, dur_out: float) -> None:
+        painter = QtGui.QPainter(img)
+        try:
+            painter.setRenderHints(
+                QtGui.QPainter.Antialiasing
+                | QtGui.QPainter.TextAntialiasing
+                | QtGui.QPainter.SmoothPixmapTransform
+            )
+            draw_explainer_outro_frame(
+                painter,
+                t_out,
+                dur_out,
+                title=title,
+                brand_label=brand_label,
+                key_takeaways=key_takeaways,
+                scenes_meta=t_scenes,
+                cta_text=bookends.outro_cta,
+                palette=palette,
+            )
         finally:
             painter.end()
 
@@ -1285,12 +1456,12 @@ def render_explainer_video(
         _render_into(img, scene_idx, t_local, global_progress)
         return img
 
-    # 1 & 2. Per-scene QA stills, optional per-beat contact sheets, and 1280x720 thumbnail
+    # 1 & 2. Per-scene QA stills, optional per-beat contact sheets, bookend QA stills, and 1280x720 thumbnail
     qa_paths, beat_qa_paths, contact_sheets, thumb_path = (
         _write_explainer_qa_and_thumbnail(
             out_root,
             t_scenes,
-            total_s,
+            main_s,
             _render_scene_frame,
             palette=palette,
             qa_frac=qa_frac,
@@ -1300,6 +1471,22 @@ def render_explainer_video(
             qa_scenes=qa_scenes,
         )
     )
+    bookend_qa_paths: list[Path] = []
+    if not qa_scenes:
+        qa_dir = out_root / "qa_stills"
+        qa_dir.mkdir(parents=True, exist_ok=True)
+        if intro_s > 0.0:
+            intro_im = QtGui.QImage(CANVAS_W, CANVAS_H, QtGui.QImage.Format_RGB888)
+            _render_intro_into(intro_im, intro_s * 0.72, intro_s)
+            p_in = qa_dir / "bookend_intro.jpg"
+            intro_im.save(str(p_in), "JPG", 92)
+            bookend_qa_paths.append(p_in)
+        if outro_s > 0.0:
+            outro_im = QtGui.QImage(CANVAS_W, CANVAS_H, QtGui.QImage.Format_RGB888)
+            _render_outro_into(outro_im, outro_s * 0.58, outro_s)
+            p_out = qa_dir / "bookend_outro.jpg"
+            outro_im.save(str(p_out), "JPG", 92)
+            bookend_qa_paths.append(p_out)
 
     # 3. Publish metadata bundle (youtube_description.txt, x_post.txt, README.txt)
     pub = write_explainer_publish_bundle(
@@ -1312,6 +1499,8 @@ def render_explainer_video(
         reproduce_commands=reproduce_commands,
         x_hashtags=x_hashtags,
         x_post_text=x_post_text,
+        intro_offset_s=intro_s,
+        outro_duration_s=outro_s,
     )
 
     if qa_only:
@@ -1319,7 +1508,7 @@ def render_explainer_video(
             output_dir=out_root,
             video_path=None,
             thumbnail_path=thumb_path,
-            captions_path=narration.captions_path,
+            captions_path=captions_path,
             timeline_path=narration.timeline_path,
             master_audio_path=narration.master_audio_path,
             qa_stills=qa_paths,
@@ -1331,22 +1520,34 @@ def render_explainer_video(
             verification=None,
             beat_qa_stills=beat_qa_paths,
             contact_sheets=contact_sheets,
+            bookend_qa_stills=bookend_qa_paths,
         )
 
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
         raise RuntimeError("ffmpeg binary not found on PATH; cannot encode MP4.")
 
-    audio_track = _prepare_explainer_audio_track(
+    main_audio_track = _prepare_explainer_audio_track(
         master_audio_path=narration.master_audio_path,
         out_root=out_root,
-        total_s=total_s,
+        total_s=main_s,
         fps=int(fps),
         silent=silent,
         background_music=background_music,
         music_idle_gain=music_idle_gain,
         music_duck_gain=music_duck_gain,
     )
+    if intro_s > 0.0 or outro_s > 0.0:
+        audio_track, exact_total_s = compose_bookended_audio_track(
+            main_audio_track,
+            out_root / "voiceover" / "master_audio_bookended.wav",
+            intro_duration_s=intro_s,
+            outro_duration_s=outro_s,
+            bookend_music=bool(bookend_music),
+            silent=silent,
+        )
+    else:
+        audio_track, exact_total_s = main_audio_track, main_s
 
     # Pass 1: Pipelined zero-copy RGB24 frames + audio only (avoids mov_text -shortest hangs)
     tmp_mp4 = out_root / f".{out_mp4.stem}.pass1.part.mp4"
@@ -1355,7 +1556,10 @@ def render_explainer_video(
         tmp_mp4=tmp_mp4,
         audio_path=audio_track,
         t_scenes=t_scenes,
-        total_s=total_s,
+        main_s=main_s,
+        total_video_s=exact_total_s,
+        intro_s=intro_s,
+        outro_s=outro_s,
         fps=int(fps),
         crf=int(crf),
         preset=str(preset),
@@ -1363,6 +1567,8 @@ def render_explainer_video(
         video_encoder=video_encoder,
         palette=palette,
         render_into=_render_into,
+        render_intro_into=_render_intro_into if intro_s > 0.0 else None,
+        render_outro_into=_render_outro_into if outro_s > 0.0 else None,
         progress_callback=progress_callback,
     )
 
@@ -1370,7 +1576,7 @@ def render_explainer_video(
     _mux_explainer_pass2(
         ffmpeg_bin=ffmpeg_bin,
         tmp_mp4=tmp_mp4,
-        captions_path=narration.captions_path,
+        captions_path=captions_path,
         out_mp4=out_mp4,
         target_lufs=target_lufs,
         silent=silent,
@@ -1426,6 +1632,10 @@ def render_explainer_video(
                     "video_encoder": used_encoder,
                     "ribbon_style": str(ribbon_style),
                     "ambient_motion": bool(ambient_motion),
+                    "show_beat_rail": bool(show_beat_rail),
+                    "include_intro": bool(include_intro),
+                    "include_outro": bool(include_outro),
+                    "bookend_music": bool(bookend_music),
                     "background_music": str(background_music or ""),
                     "target_lufs": target_lufs if not silent else None,
                     "scenes_count": len(t_scenes),
@@ -1440,8 +1650,9 @@ def render_explainer_video(
             review_artifacts={
                 "thumbnail": str(thumb_path) if thumb_path else None,
                 "qa_stills": [str(p) for p in qa_paths],
+                "bookend_qa_stills": [str(p) for p in bookend_qa_paths],
                 "contact_sheets": [str(p) for p in contact_sheets],
-                "captions_srt": str(narration.captions_path),
+                "captions_srt": str(captions_path),
             },
         )
         receipt_path = write_video_receipt(receipt, out_root / "video_receipt.json")
@@ -1450,18 +1661,19 @@ def render_explainer_video(
         output_dir=out_root,
         video_path=out_mp4,
         thumbnail_path=thumb_path,
-        captions_path=narration.captions_path,
+        captions_path=captions_path,
         timeline_path=narration.timeline_path,
         master_audio_path=narration.master_audio_path,
         qa_stills=qa_paths,
         voice_description=narration.voice_description,
-        duration_s=total_s,
+        duration_s=exact_total_s,
         youtube_description_path=pub.youtube_description_path,
         x_post_path=pub.x_post_path,
         readme_path=pub.readme_path,
         verification=verification,
         beat_qa_stills=beat_qa_paths,
         contact_sheets=contact_sheets,
+        bookend_qa_stills=bookend_qa_paths,
         receipt_path=receipt_path,
     )
 
@@ -1583,6 +1795,15 @@ def run_explainer_cli_script(
     brand_label: str = "EXPLAINER · STEP BY STEP",
     ribbon_style: str = "auto",
     ambient_motion: bool = True,
+    show_beat_rail: bool = False,
+    include_intro: bool = True,
+    include_outro: bool = True,
+    intro_duration_s: float = 3.2,
+    outro_duration_s: float = 5.0,
+    bookend_music: bool = True,
+    intro_subtitle: str = "",
+    intro_hero_tex: str = "",
+    outro_cta: str = "Explore · Question · Keep Learning",
     background_music: str | None = None,
     video_encoder: str = "libx264",
     palette: ExplainerPalette = THREE_BLUE_ONE_BROWN_PALETTE,
@@ -1666,7 +1887,27 @@ def run_explainer_cli_script(
     parser.add_argument(
         "--no-ambient-motion",
         action="store_true",
-        help="Disable subtle ambient studio lighting and bottom beat-cadence rail.",
+        help="Disable subtle ambient studio lighting drift.",
+    )
+    parser.add_argument(
+        "--show-beat-rail",
+        action="store_true",
+        help="Draw an optional hairline spoken-beat progress rail along the bottom edge (off by default).",
+    )
+    parser.add_argument(
+        "--no-intro",
+        action="store_true",
+        help="Omit the shared animated opening title segment.",
+    )
+    parser.add_argument(
+        "--no-outro",
+        action="store_true",
+        help="Omit the shared closing takeaways / end-screen segment.",
+    )
+    parser.add_argument(
+        "--no-bookend-music",
+        action="store_true",
+        help="Disable background bumper music on the shared intro/outro segments.",
     )
     parser.add_argument(
         "--encoder",
@@ -1771,6 +2012,15 @@ def run_explainer_cli_script(
         brand_label=brand_label,
         ribbon_style=str(args.ribbon_style),
         ambient_motion=bool(ambient_motion) and not bool(args.no_ambient_motion),
+        show_beat_rail=bool(show_beat_rail) or bool(args.show_beat_rail),
+        include_intro=bool(include_intro) and not bool(args.no_intro),
+        include_outro=bool(include_outro) and not bool(args.no_outro),
+        intro_duration_s=float(intro_duration_s),
+        outro_duration_s=float(outro_duration_s),
+        bookend_music=bool(bookend_music) and not bool(args.no_bookend_music),
+        intro_subtitle=intro_subtitle,
+        intro_hero_tex=intro_hero_tex,
+        outro_cta=outro_cta,
         background_music=args.background_music,
         video_encoder=str(args.encoder),
         palette=palette,
@@ -1808,6 +2058,7 @@ __all__ = [
     "ANNOLID_TEAL_BOARD_PALETTE",
     "BeatNarrationResult",
     "BeatSpec",
+    "BookendConfig",
     "CANVAS_H",
     "CANVAS_W",
     "CHALKBOARD_WARM_PALETTE",
@@ -1856,6 +2107,7 @@ __all__ = [
     "check_latex_expression",
     "check_threejs_capture_available",
     "clamp01",
+    "compose_bookended_audio_track",
     "compute_backprojection",
     "compute_box_iou_xywh",
     "compute_iou",
@@ -1883,6 +2135,8 @@ __all__ = [
     "draw_equation_anatomy",
     "draw_equation_derivation",
     "draw_equation_showcase",
+    "draw_explainer_intro_frame",
+    "draw_explainer_outro_frame",
     "draw_flow_node",
     "draw_focus_dimmer",
     "draw_fraction",
@@ -1961,6 +2215,7 @@ __all__ = [
     "spring",
     "srgb_to_linear_rgb",
     "synthesize_beat_narration",
+    "synthesize_bookend_music_bumper",
     "there_and_back",
     "there_and_back_with_pause",
     "transform_mesh_3d",

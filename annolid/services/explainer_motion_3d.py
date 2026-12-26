@@ -626,10 +626,22 @@ class ThreeDAxes:
                         align="center",
                     )
                 else:
-                    p.setFont(make_font(pal.font_ui, 19, bold=True))
+                    lbl_font = make_font(pal.font_ui, 19, bold=True)
+                    p.setFont(lbl_font)
                     p.setPen(qcol(col, lbl_a))
+                    fm = QtGui.QFontMetricsF(lbl_font)
+                    bw = max(56.0, float(fm.horizontalAdvance(lbl)) + 20.0)
+                    bh = max(30.0, float(fm.height()) + 8.0)
+                    bx = min(
+                        max(float(rect.left()) + 4.0, lx - bw * 0.5),
+                        float(rect.right()) - bw - 4.0,
+                    )
+                    by = min(
+                        max(float(rect.top()) + 4.0, ly - bh * 0.5),
+                        float(rect.bottom()) - bh - 4.0,
+                    )
                     p.drawText(
-                        QtCore.QRectF(lx - 28.0, ly - 15.0, 56.0, 30.0),
+                        QtCore.QRectF(bx, by, bw, bh),
                         int(QtCore.Qt.AlignCenter),
                         lbl,
                     )

@@ -1210,6 +1210,7 @@ def test_explainer_split_modules_sorted_all_loc_and_facade_parity() -> None:
         explainer_motion_tomography,
         explainer_motion_worlds,
         explainer_video_board,
+        explainer_video_bookends,
         explainer_video_narration,
     )
 
@@ -1223,6 +1224,7 @@ def test_explainer_split_modules_sorted_all_loc_and_facade_parity() -> None:
     kit_submodules = (
         explainer_latex,
         explainer_video_board,
+        explainer_video_bookends,
         explainer_video_narration,
     )
     all_modules = (
@@ -1279,6 +1281,7 @@ def test_explainer_split_modules_sorted_all_loc_and_facade_parity() -> None:
     for name in (
         "annolid.services.explainer_latex",
         "annolid.services.explainer_video_board",
+        "annolid.services.explainer_video_bookends",
         "annolid.services.explainer_video_narration",
         "annolid.services.explainer_motion_core",
         "annolid.services.explainer_motion_worlds",
@@ -1295,6 +1298,7 @@ def test_explainer_modules_import_lean() -> None:
         "import annolid.domain.explainer_video; "
         "import annolid.services.explainer_latex; "
         "import annolid.services.explainer_video_board; "
+        "import annolid.services.explainer_video_bookends; "
         "import annolid.services.explainer_video_narration; "
         "import annolid.services.explainer_motion_core; "
         "import annolid.services.explainer_motion_worlds; "

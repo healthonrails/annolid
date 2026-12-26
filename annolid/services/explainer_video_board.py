@@ -318,17 +318,20 @@ def draw_ambient_stage_life(
     t_global: float,
     *,
     active_beat_progress: float | None = None,
+    show_beat_rail: bool = False,
     accent: str | None = None,
     width: int = CANVAS_W,
     height: int = CANVAS_H,
     intensity: float = 1.0,
     palette: ExplainerPalette = DARK_LECTURE_PALETTE,
 ) -> None:
-    """Paint ultra-subtle drifting studio light and optional beat-cadence micro-rail.
+    """Paint ultra-subtle drifting studio light and an optional bottom beat rail.
 
     Designed to keep calm math/story slides gently alive at 30 FPS (avoiding
     static dead-frame feel and false-positive freeze-frame penalties) with
     negligible render cost (<0.3 ms/frame) and zero layout interference.
+    The bottom beat-progress rail is disabled by default (opt-in via
+    ``show_beat_rail=True``).
     """
     from qtpy import QtCore, QtGui
 
@@ -367,8 +370,8 @@ def draw_ambient_stage_life(
         r = 1.6 + 0.5 * math.sin(t * 0.7 + idx)
         p.drawEllipse(QtCore.QPointF(mx, my), r, r)
 
-    # Hairline spoken-beat cadence bar along very bottom edge (never collides with cards)
-    if active_beat_progress is not None:
+    # Optional hairline spoken-beat cadence bar along very bottom edge (off by default)
+    if show_beat_rail and active_beat_progress is not None:
         bp = clamp01(float(active_beat_progress))
         rail_x0 = 48.0
         rail_w = float(width) - 96.0

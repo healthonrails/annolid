@@ -252,6 +252,12 @@ def _cmd_render(args: argparse.Namespace) -> int:
         ambient_motion=(
             False if bool(getattr(args, "no_ambient_motion", False)) else None
         ),
+        show_beat_rail=bool(getattr(args, "show_beat_rail", False)),
+        include_intro=False if bool(getattr(args, "no_intro", False)) else None,
+        include_outro=False if bool(getattr(args, "no_outro", False)) else None,
+        bookend_music=(
+            False if bool(getattr(args, "no_bookend_music", False)) else None
+        ),
         background_music=getattr(args, "background_music", None),
         video_encoder=str(getattr(args, "encoder", "libx264") or "libx264"),
         fps=args.fps,
@@ -373,7 +379,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_prev.add_argument(
         "--no-ambient-motion",
         action="store_true",
-        help="Disable subtle ambient lighting and bottom beat-cadence micro-rail.",
+        help="Disable subtle ambient studio lighting drift.",
     )
     p_prev.add_argument(
         "--reuse-voiceover", action="store_true", help="Reuse existing timeline."
@@ -435,7 +441,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_ren.add_argument(
         "--no-ambient-motion",
         action="store_true",
-        help="Disable subtle ambient studio lighting and bottom beat-cadence micro-rail.",
+        help="Disable subtle ambient studio lighting drift.",
+    )
+    p_ren.add_argument(
+        "--show-beat-rail",
+        action="store_true",
+        help="Draw an optional bottom beat-progress rail (off by default).",
+    )
+    p_ren.add_argument(
+        "--no-intro",
+        action="store_true",
+        help="Omit the shared animated opening title segment.",
+    )
+    p_ren.add_argument(
+        "--no-outro",
+        action="store_true",
+        help="Omit the shared closing takeaways / end-screen segment.",
+    )
+    p_ren.add_argument(
+        "--no-bookend-music",
+        action="store_true",
+        help="Disable background music bumpers on shared intro/outro segments.",
     )
     p_ren.add_argument(
         "--encoder",

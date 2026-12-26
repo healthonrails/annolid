@@ -614,6 +614,9 @@ class ExplainerStoryboardSpec:
     palette: str = "3b1b_classic"
     ribbon_style: str = "auto"
     ambient_motion: bool = True
+    include_intro: bool = True
+    include_outro: bool = True
+    bookend_music: bool = True
     background_music: str = ""
     fps: int = 30
     crf: int = 18
@@ -647,6 +650,12 @@ class ExplainerStoryboardSpec:
             out["ribbon_style"] = str(self.ribbon_style).strip().lower()
         if not bool(self.ambient_motion):
             out["ambient_motion"] = False
+        if not bool(self.include_intro):
+            out["include_intro"] = False
+        if not bool(self.include_outro):
+            out["include_outro"] = False
+        if not bool(self.bookend_music):
+            out["bookend_music"] = False
         if str(self.background_music or "").strip():
             out["background_music"] = str(self.background_music).strip()
         if self.characters:
@@ -665,6 +674,9 @@ class ExplainerStoryboardSpec:
             palette=str(data.get("palette") or "3b1b_classic"),
             ribbon_style=str(data.get("ribbon_style") or "auto").strip().lower(),
             ambient_motion=bool(data.get("ambient_motion", True)),
+            include_intro=bool(data.get("include_intro", True)),
+            include_outro=bool(data.get("include_outro", True)),
+            bookend_music=bool(data.get("bookend_music", True)),
             background_music=str(data.get("background_music") or "").strip(),
             fps=int(data.get("fps", 30)),
             crf=int(data.get("crf", 18)),

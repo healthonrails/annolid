@@ -2830,6 +2830,10 @@ def render_explainer_storyboard(
     add_chimes: bool = True,
     ribbon_style: str | None = None,
     ambient_motion: bool | None = None,
+    show_beat_rail: bool = False,
+    include_intro: bool | None = None,
+    include_outro: bool | None = None,
+    bookend_music: bool | None = None,
     background_music: str | None = None,
     video_encoder: str = "libx264",
     fps: int | None = None,
@@ -2877,6 +2881,15 @@ def render_explainer_storyboard(
         if not bgm_p.is_absolute():
             eff_bgm = str((resolved_asset_root / bgm_p).resolve())
 
+    hero_tex_intro = ""
+    for sc in spec.scenes:
+        pl = sc.payload or {}
+        hero_tex_intro = str(
+            pl.get("hero_tex") or pl.get("master_tex") or pl.get("formula_tex") or ""
+        ).strip()
+        if hero_tex_intro:
+            break
+
     return render_explainer_video(
         storyboard_to_scene_specs(spec),
         build_storyboard_scene_renderers(spec, asset_root=resolved_asset_root),
@@ -2890,6 +2903,18 @@ def render_explainer_storyboard(
             if ambient_motion is None
             else bool(ambient_motion)
         ),
+        show_beat_rail=bool(show_beat_rail),
+        include_intro=(
+            bool(spec.include_intro) if include_intro is None else bool(include_intro)
+        ),
+        include_outro=(
+            bool(spec.include_outro) if include_outro is None else bool(include_outro)
+        ),
+        bookend_music=(
+            bool(spec.bookend_music) if bookend_music is None else bool(bookend_music)
+        ),
+        intro_subtitle=spec.subtitle,
+        intro_hero_tex=hero_tex_intro,
         background_music=eff_bgm,
         video_encoder=video_encoder,
         palette=get_explainer_palette(spec.palette),

@@ -124,7 +124,23 @@ class AnnolidExplainerVideoTool(FunctionTool):
                 },
                 "ambient_motion": {
                     "type": "boolean",
-                    "description": "Enable subtle drifting studio glow and bottom beat-cadence bar.",
+                    "description": "Enable subtle drifting studio ambient lighting.",
+                },
+                "show_beat_rail": {
+                    "type": "boolean",
+                    "description": "Enable optional hairline spoken-beat progress rail along bottom edge (default: false).",
+                },
+                "include_intro": {
+                    "type": "boolean",
+                    "description": "Include shared animated opening title segment (default: true).",
+                },
+                "include_outro": {
+                    "type": "boolean",
+                    "description": "Include shared closing takeaways & YouTube end-screen segment (default: true).",
+                },
+                "bookend_music": {
+                    "type": "boolean",
+                    "description": "Play studio bumper music on shared intro/outro while keeping main content dry by default (default: true).",
                 },
                 "background_music": {
                     "type": "string",
@@ -363,6 +379,22 @@ class AnnolidExplainerVideoTool(FunctionTool):
                     ambient_motion=(
                         bool(kwargs["ambient_motion"])
                         if kwargs.get("ambient_motion") is not None
+                        else None
+                    ),
+                    show_beat_rail=bool(kwargs.get("show_beat_rail", False)),
+                    include_intro=(
+                        bool(kwargs["include_intro"])
+                        if kwargs.get("include_intro") is not None
+                        else None
+                    ),
+                    include_outro=(
+                        bool(kwargs["include_outro"])
+                        if kwargs.get("include_outro") is not None
+                        else None
+                    ),
+                    bookend_music=(
+                        bool(kwargs["bookend_music"])
+                        if kwargs.get("bookend_music") is not None
                         else None
                     ),
                     background_music=bgm_checked,
