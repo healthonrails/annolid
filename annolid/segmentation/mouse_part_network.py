@@ -267,23 +267,13 @@ def _require_torch() -> Any:
 
 def resolve_morph_device(requested: Optional[str] = None) -> str:
     """Resolve PyTorch compute device while strictly honoring explicit ``device='cpu'``."""
+    from annolid.utils.devices import get_device, resolve_device_str
+
     torch = _require_torch()
     req = str(requested or "").strip().lower()
-    if req in {"cpu", "cuda", "mps"}:
-        if req == "cuda" and not torch.cuda.is_available():
-            return "cpu"
-        if req == "mps" and not (
-            hasattr(torch.backends, "mps") and torch.backends.mps.is_available()
-        ):
-            return "cpu"
-        return req
-    if req.startswith("cuda:"):
-        return req if torch.cuda.is_available() else "cpu"
-    if torch.cuda.is_available():
-        return "cuda"
-    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-        return "mps"
-    return "cpu"
+    if req in {"cpu", "cuda", "mps"} or req.startswith("cuda:"):
+        return resolve_device_str(req, fallback_to_cpu=True, torch_module=torch)
+    return get_device(torch_module=torch)
 
 
 def default_morph_net_checkpoint_dir() -> Path:
@@ -1124,9 +1114,11 @@ def _onnx_meta_path(onnx_path: Path) -> Path:
 
 
 def _softmax_chw_numpy(logits_chw: np.ndarray) -> np.ndarray:
-    shifted = logits_chw - np.max(logits_chw, axis=0, keepdims=True)
-    ex = np.exp(np.clip(shifted, -40.0, 40.0))
-    return (ex / np.maximum(np.sum(ex, axis=0, keepdims=True), 1e-8)).astype(np.float32)
+    from annolid.utils.numerics import stable_softmax
+
+    return stable_softmax(
+        logits_chw, axis=0, clip_shifted=(-40.0, 40.0), eps=1e-8, dtype=np.float32
+    )
 
 
 def export_morph_net_onnx(

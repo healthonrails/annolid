@@ -32,6 +32,7 @@ from annolid.utils.tb_utils import (
     _try_create_summary_writer,
     sanitize_tensorboard_tag,
 )
+from annolid.utils.devices import resolve_device_str
 from annolid.utils.runs import allocate_run_dir, shared_runs_root
 
 
@@ -45,9 +46,7 @@ logger = logging.getLogger(__name__)
 
 def _get_device() -> str:
     """Return the best available torch device (CUDA > CPU; MPS skipped)."""
-    if torch.cuda.is_available():
-        return "cuda"
-    return "cpu"
+    return resolve_device_str(allow_mps=False, torch_module=torch)
 
 
 # ---------------------------------------------------------------------------

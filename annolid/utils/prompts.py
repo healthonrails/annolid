@@ -9,6 +9,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from annolid.utils.bbox import bbox_iou_xyxy
+
 
 # Split multi-phrase prompts on commas, semicolons, newlines, or phrase-separating
 # periods while preserving decimal numbers such as ``0.25``.
@@ -289,35 +291,7 @@ def box_iou_xyxy(
     box_b: Sequence[float],
 ) -> float:
     """Compute 2D IoU between two ``[x1, y1, x2, y2]`` boxes."""
-    ax1, ay1, ax2, ay2 = (
-        float(box_a[0]),
-        float(box_a[1]),
-        float(box_a[2]),
-        float(box_a[3]),
-    )
-    bx1, by1, bx2, by2 = (
-        float(box_b[0]),
-        float(box_b[1]),
-        float(box_b[2]),
-        float(box_b[3]),
-    )
-
-    ix1 = max(ax1, bx1)
-    iy1 = max(ay1, by1)
-    ix2 = min(ax2, bx2)
-    iy2 = min(ay2, by2)
-    iw = max(0.0, ix2 - ix1)
-    ih = max(0.0, iy2 - iy1)
-    inter = iw * ih
-    if inter <= 0.0:
-        return 0.0
-
-    area_a = max(0.0, ax2 - ax1) * max(0.0, ay2 - ay1)
-    area_b = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
-    union = area_a + area_b - inter
-    if union <= 0.0:
-        return 0.0
-    return float(inter / union)
+    return bbox_iou_xyxy(box_a, box_b)
 
 
 def sanitize_and_nms_box_candidates(

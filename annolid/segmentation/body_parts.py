@@ -1746,15 +1746,9 @@ class InstanceBodyPartVideoProcessor:
             )
 
     def _resolve_stop_event(self) -> Optional[Any]:
-        if self._stop_event is not None:
-            return self._stop_event
-        worker = self.pred_worker
-        if worker is not None:
-            ev = getattr(worker, "stop_event", None)
-            if ev is not None:
-                return ev
-            return getattr(worker, "_stop_event", None)
-        return None
+        from annolid.utils.cancellation import resolve_stop_event
+
+        return resolve_stop_event(self._stop_event, self.pred_worker)
 
     def _should_stop(self) -> bool:
         ev = self._resolve_stop_event()

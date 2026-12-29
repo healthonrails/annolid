@@ -26,6 +26,7 @@ from annolid.postprocessing.track_qc_report import (
     InstanceTrackSummary,
     TrackQCIssue,
 )
+from annolid.utils.bbox import bbox_iou_xyxy
 from annolid.utils.body_part_shapes import (
     extract_body_part_label,
     extract_body_part_parent_instance,
@@ -142,14 +143,11 @@ def valid_shapely_polygon(coords: Sequence[Tuple[float, float]]) -> Any:
 
 
 def polygon_area(points: Sequence[Tuple[float, float]]) -> float:
-    if len(points) < 3:
-        return 0.0
-    acc = 0.0
-    n_pts = len(points)
-    for idx, (x1, y1) in enumerate(points):
-        x2, y2 = points[(idx + 1) % n_pts]
-        acc += x1 * y2 - x2 * y1
-    return abs(acc) * 0.5
+    from annolid.postprocessing._identity_common import (
+        polygon_area as _shared_polygon_area,
+    )
+
+    return _shared_polygon_area(points)
 
 
 def extract_shape_geometry(
@@ -237,19 +235,7 @@ def bbox_iou(
 ) -> float:
     if b1 is None or b2 is None:
         return 0.0
-    ix1 = max(b1[0], b2[0])
-    iy1 = max(b1[1], b2[1])
-    ix2 = min(b1[2], b2[2])
-    iy2 = min(b1[3], b2[3])
-    iw = max(0.0, ix2 - ix1)
-    ih = max(0.0, iy2 - iy1)
-    inter = iw * ih
-    if inter <= 0.0:
-        return 0.0
-    a1 = max(0.0, (b1[2] - b1[0]) * (b1[3] - b1[1]))
-    a2 = max(0.0, (b2[2] - b2[0]) * (b2[3] - b2[1]))
-    union = a1 + a2 - inter
-    return inter / union if union > 0.0 else 0.0
+    return bbox_iou_xyxy(b1, b2)
 
 
 def observation_iou(a: InstanceObservation, b: InstanceObservation) -> float:

@@ -136,19 +136,9 @@ def _preflight_validate_onnx_file(model_path: Path) -> None:
 
 
 def _require_onnxruntime():
-    try:
-        import onnxruntime as ort  # type: ignore
-    except ModuleNotFoundError as exc:
-        raise ModuleNotFoundError(
-            "Optional dependency 'onnxruntime' is required for VideoMT ONNX tracking. "
-            "Install it with: pip install onnxruntime"
-        ) from exc
-    except ImportError as exc:
-        raise ImportError(
-            "Failed to import 'onnxruntime' for VideoMT ONNX tracking. "
-            f"Original error: {exc}"
-        ) from exc
-    return ort
+    from annolid.utils.onnx_runtime import require_onnxruntime
+
+    return require_onnxruntime("VideoMT ONNX tracking")
 
 
 @dataclass(slots=True)
@@ -489,13 +479,11 @@ class VideoMTOnnxVideoProcessor:
         return max(1, int(kwargs.get("videomt_window") or 8))
 
     def _resolve_stop_event(self) -> Any:
-        stop_event = getattr(self, "_stop_event", None)
-        if stop_event is not None:
-            return stop_event
-        pred_worker = getattr(self, "pred_worker", None)
-        if pred_worker is not None:
-            return getattr(pred_worker, "stop_event", None)
-        return None
+        from annolid.utils.cancellation import resolve_stop_event
+
+        return resolve_stop_event(
+            getattr(self, "_stop_event", None), getattr(self, "pred_worker", None)
+        )
 
     def _should_stop(self) -> bool:
         if is_stop_requested(self._resolve_stop_event()):
@@ -627,8 +615,9 @@ class VideoMTOnnxVideoProcessor:
 
     @staticmethod
     def _sigmoid(x: np.ndarray) -> np.ndarray:
-        x = np.clip(x, -20.0, 20.0)
-        return 1.0 / (1.0 + np.exp(-x))
+        from annolid.utils.numerics import stable_sigmoid
+
+        return stable_sigmoid(x, clip_range=(-20.0, 20.0))
 
     def _prepare_frame(self, frame_rgb: np.ndarray) -> np.ndarray:
         return self._prepare_frame_to(frame_rgb, self.input_height, self.input_width)

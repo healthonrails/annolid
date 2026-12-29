@@ -49,7 +49,10 @@ class Embedding:
             self.net = models.resnet18(weights=weights)
         else:  # pragma: no cover - legacy torchvision fallback
             self.net = models.resnet18(pretrained=pretrained)
-        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        from annolid.utils.devices import resolve_device_str
+        from annolid.utils.numerics import IMAGENET_MEAN, IMAGENET_STD
+
+        self.device = resolve_device_str(allow_mps=False, torch_module=torch)
         self.layer = self.net._modules.get("avgpool")
         self.net.eval()
         self.net.to(self.device)
@@ -59,9 +62,7 @@ class Embedding:
         self.norm = transforms.Compose(
             [
                 transforms.ToTensor(),
-                transforms.Normalize(
-                    mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]
-                ),
+                transforms.Normalize(mean=list(IMAGENET_MEAN), std=list(IMAGENET_STD)),
             ]
         )
 

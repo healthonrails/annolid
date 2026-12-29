@@ -138,14 +138,9 @@ class TCNNormalization:
 
 
 def resolve_device(name: str | None = "auto") -> torch.device:
-    label = str(name or "auto").strip().lower()
-    if label != "auto":
-        return torch.device(label)
-    if torch.cuda.is_available():
-        return torch.device("cuda")
-    if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
-        return torch.device("mps")
-    return torch.device("cpu")
+    from annolid.utils.devices import resolve_torch_device
+
+    return resolve_torch_device(name, torch_module=torch)
 
 
 def read_feature_csv(

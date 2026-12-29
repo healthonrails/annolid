@@ -76,6 +76,22 @@ def is_stop_requested(stop_event: threading.Event | None) -> bool:
     return bool(stop_event is not None and stop_event.is_set())
 
 
+def resolve_stop_event(stop_event: Any = None, *owners: Any) -> Any:
+    """Return the first non-None stop event from ``stop_event`` or owner objects."""
+    if stop_event is not None:
+        return stop_event
+    for owner in owners:
+        if owner is None:
+            continue
+        event = getattr(owner, "stop_event", None)
+        if event is not None:
+            return event
+        event = getattr(owner, "_stop_event", None)
+        if event is not None:
+            return event
+    return None
+
+
 def _session_run_accepts_run_options(run_fn: Any) -> bool:
     try:
         sig = inspect.signature(run_fn)

@@ -91,15 +91,11 @@ class TrackingWorker(QThread):
         return valid_jobs
 
     def _select_device(self) -> "torch.device | str":
-        try:
-            import torch
-        except ImportError:
-            return "cpu"
-        if torch.cuda.is_available():
-            return torch.device("cuda:0")
-        if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-            return torch.device("mps")
-        return torch.device("cpu")
+        from annolid.utils.devices import resolve_torch_device
+
+        return resolve_torch_device(
+            prefer_cuda_index=True, fallback_str_without_torch=True
+        )
 
     def _log_gpu_memory(self, task_name: str, stage: str):  # Helper
         video_name_for_log = (

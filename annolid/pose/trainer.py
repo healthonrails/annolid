@@ -42,7 +42,7 @@ from annolid.pose.model import (
     decode_single_animal,
 )
 from annolid.utils.atomic_io import atomic_write_json
-from annolid.utils.devices import get_device
+from annolid.utils.devices import resolve_torch_device as _resolve_torch_device
 
 logger = logging.getLogger(__name__)
 
@@ -204,12 +204,7 @@ class FastPoseTrainResult:
 
 def resolve_torch_device(requested: Optional[str]) -> torch.device:
     """Honor explicit ``device='cpu'`` or auto-select best available accelerator."""
-    req = str(requested or "auto").strip().lower()
-    if req in ("", "auto"):
-        return torch.device(get_device())
-    if req == "cpu":
-        return torch.device("cpu")
-    return torch.device(req)
+    return _resolve_torch_device(requested, torch_module=torch)
 
 
 def sync_torch_device(device: torch.device) -> None:

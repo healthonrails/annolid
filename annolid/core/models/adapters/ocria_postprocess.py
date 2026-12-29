@@ -487,9 +487,9 @@ def is_dense_large_page(
 
 
 def _softmax_rows(z: np.ndarray) -> np.ndarray:
-    shifted = z - np.max(z, axis=-1, keepdims=True)
-    exp = np.exp(shifted)
-    return exp / np.sum(exp, axis=-1, keepdims=True)
+    from annolid.utils.numerics import stable_softmax
+
+    return stable_softmax(z, axis=-1)
 
 
 def _is_rtl_char(ch: str) -> bool:

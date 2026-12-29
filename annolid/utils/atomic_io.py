@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
 import shutil
 import tempfile
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Optional, Tuple, Union
+from typing import Any, Callable, Iterator, Optional, Tuple, Union
 
 
 def _json_scalar_default(value: Any) -> Any:
@@ -23,6 +24,68 @@ def _json_scalar_default(value: Any) -> Any:
         if isinstance(value, np.floating):
             return float(value)
     raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
+@contextmanager
+def atomic_write_file(
+    path: Union[str, Path],
+    *,
+    mode: str = "w",
+    encoding: Optional[str] = "utf-8",
+    newline: Optional[str] = None,
+    file_mode: Optional[int] = None,
+) -> Iterator[Any]:
+    """Yield a sibling temporary file handle and atomically replace ``path`` on clean exit."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    existing_mode: Optional[int] = None
+    if file_mode is None:
+        try:
+            if target.exists():
+                existing_mode = target.stat().st_mode & 0o777
+        except OSError:
+            existing_mode = None
+
+    tmp_kwargs: dict[str, Any] = {
+        "mode": mode,
+        "dir": str(target.parent),
+        "prefix": f".{target.name}.",
+        "suffix": ".tmp",
+        "delete": False,
+    }
+    if "b" not in mode:
+        tmp_kwargs["encoding"] = encoding
+        if newline is not None:
+            tmp_kwargs["newline"] = newline
+
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(**tmp_kwargs) as fh:
+            tmp_path = Path(fh.name)
+            yield fh
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                # Some virtual or network filesystems do not support fsync.
+                pass
+
+        target_mode = file_mode if file_mode is not None else existing_mode
+        if target_mode is not None:
+            try:
+                os.chmod(tmp_path, target_mode)
+            except OSError:
+                pass
+
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def atomic_write_text(
@@ -386,6 +449,7 @@ __all__ = [
     "atomic_save_pil_image",
     "atomic_write_bytes",
     "atomic_write_dataframe_csv",
+    "atomic_write_file",
     "atomic_write_json",
     "atomic_write_private_json",
     "atomic_write_private_text",

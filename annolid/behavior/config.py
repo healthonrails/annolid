@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
+from annolid.utils.devices import resolve_device_str
+
 
 def detect_default_device() -> str:
     """Return ``'cuda'`` when PyTorch CUDA is available, otherwise ``'cpu'``."""
-    try:
-        import torch  # noqa: PLC0415
-    except ImportError:
-        return "cpu"
-    return "cuda" if torch.cuda.is_available() else "cpu"
+    return resolve_device_str(allow_mps=False)
 
 
 class _ConfigMeta(type):

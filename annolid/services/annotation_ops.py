@@ -46,6 +46,7 @@ from annolid.utils.annotation_store_codec import (
     explicit_frame_for_record,
     frame_number_from_raw_bytes,
 )
+from annolid.utils.bbox import bbox_iou_xyxy
 from annolid.utils.logger import logger
 
 __all__ = [
@@ -642,21 +643,7 @@ def _bbox_iou(
     box_a: Tuple[float, float, float, float],
     box_b: Tuple[float, float, float, float],
 ) -> float:
-    ax1, ay1, ax2, ay2 = box_a
-    bx1, by1, bx2, by2 = box_b
-    ix1 = max(ax1, bx1)
-    iy1 = max(ay1, by1)
-    ix2 = min(ax2, bx2)
-    iy2 = min(ay2, by2)
-    inter_w = max(0.0, ix2 - ix1)
-    inter_h = max(0.0, iy2 - iy1)
-    inter = inter_w * inter_h
-    area_a = max(0.0, ax2 - ax1) * max(0.0, ay2 - ay1)
-    area_b = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
-    union = area_a + area_b - inter
-    if union <= 0.0:
-        return 1.0 if box_a == box_b else 0.0
-    return float(inter / union)
+    return bbox_iou_xyxy(box_a, box_b, zero_union_value=1.0 if box_a == box_b else 0.0)
 
 
 def _polygon_mask_iou(

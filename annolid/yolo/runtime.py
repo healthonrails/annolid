@@ -348,9 +348,10 @@ def ensure_mps_fallback_env() -> bool:
 
 
 def _mps_is_available(torch_module: Any) -> bool:
+    from annolid.utils.devices import is_mps_available
+
     try:
-        mps_backend = getattr(getattr(torch_module, "backends", None), "mps", None)
-        return bool(mps_backend is not None and mps_backend.is_available())
+        return is_mps_available(torch_module)
     except Exception:
         return False
 

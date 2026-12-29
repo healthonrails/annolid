@@ -6,6 +6,7 @@ from typing import Optional
 from PIL import Image
 
 from annolid.annotation.keypoints import save_labels
+from annolid.utils.devices import resolve_device_str
 from annolid.utils.files import construct_filename
 
 # Define constants
@@ -21,9 +22,7 @@ def _resolve_device() -> str:
     global DEVICE
     if DEVICE is not None:
         return DEVICE
-    import torch
-
-    DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+    DEVICE = resolve_device_str(allow_mps=False)
     return DEVICE
 
 

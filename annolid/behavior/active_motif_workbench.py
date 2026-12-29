@@ -720,8 +720,9 @@ class ExplainableBehaviorClassifier:
 
     @staticmethod
     def _sigmoid(z: np.ndarray) -> np.ndarray:
-        zc = np.clip(z, -30.0, 30.0)
-        return 1.0 / (1.0 + np.exp(-zc))
+        from annolid.utils.numerics import stable_sigmoid
+
+        return stable_sigmoid(z, clip_range=(-30.0, 30.0))
 
     def _fit_binary(
         self, X: np.ndarray, y_bin: np.ndarray

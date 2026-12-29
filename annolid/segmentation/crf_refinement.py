@@ -151,20 +151,13 @@ class CrfMaskRefiner:
         return module
 
     def _select_device(self) -> torch.device:
+        from annolid.utils.devices import is_mps_available, resolve_torch_device
+
         req = str(self.device or "").strip().lower()
-        if req == "cpu":
-            return torch.device("cpu")
-        if req.startswith("cuda"):
-            return torch.device(str(self.device))
-        if (
-            req == "mps"
-            and hasattr(torch.backends, "mps")
-            and torch.backends.mps.is_available()
-        ):
+        if req == "mps" and is_mps_available(torch):
             return torch.device("mps")
-        if torch.cuda.is_available():
-            return torch.device("cuda")
-        return torch.device("cpu")
+        target = self.device if (req == "cpu" or req.startswith("cuda")) else None
+        return resolve_torch_device(target, allow_mps=False, torch_module=torch)
 
     def _binary_logits(
         self,

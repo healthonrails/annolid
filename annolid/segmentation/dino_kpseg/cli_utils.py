@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Tuple
 
+from annolid.utils.devices import get_device, resolve_device_str
+
 
 def _torch_module():
     try:
@@ -29,11 +31,7 @@ def default_device() -> str:
     torch = _torch_module()
     if torch is None:
         return "cpu"
-    if torch.cuda.is_available():
-        return "cuda"
-    if torch.backends.mps.is_available():
-        return "mps"
-    return "cpu"
+    return get_device(torch_module=torch)
 
 
 def normalize_device(device: str | None) -> str:
@@ -44,27 +42,15 @@ def normalize_device(device: str | None) -> str:
       - "cuda0" -> "cuda:0"
       - "auto" / "best" / "" / None -> best available device
     """
-    if device is None:
-        return default_device()
-    raw = str(device).strip()
-    if not raw:
-        return default_device()
-
-    lowered = raw.lower()
-    if lowered in ("auto", "best"):
-        return default_device()
-
-    if lowered.isdigit():
-        torch = _torch_module()
-        if torch is not None and torch.cuda.is_available():
-            return f"cuda:{int(lowered)}"
-        if torch is not None and torch.backends.mps.is_available():
-            return "mps"
+    torch = _torch_module()
+    if torch is None and (
+        device is None
+        or str(device).strip().lower() in ("", "auto", "best")
+        or str(device).strip().isdigit()
+    ):
         return "cpu"
-
-    if lowered.startswith("cuda") and ":" not in lowered:
-        suffix = lowered[4:]
-        if suffix.isdigit():
-            return f"cuda:{int(suffix)}"
-
-    return raw
+    return resolve_device_str(
+        device,
+        allow_index_shorthand=True,
+        torch_module=torch,
+    )

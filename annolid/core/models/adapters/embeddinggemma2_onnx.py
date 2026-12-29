@@ -643,19 +643,9 @@ class EmbeddingGemma2OnnxConfig:
 
 
 def _require_onnxruntime():
-    try:
-        import onnxruntime as ort  # type: ignore
-    except ModuleNotFoundError as exc:
-        raise ModuleNotFoundError(
-            "EmbeddingGemma 2 ONNX requires 'onnxruntime'. "
-            "Install it with: pip install onnxruntime"
-        ) from exc
-    except ImportError as exc:
-        raise ImportError(
-            "Failed to import 'onnxruntime' for EmbeddingGemma 2 ONNX. "
-            f"Original error: {exc}"
-        ) from exc
-    return ort
+    from annolid.utils.onnx_runtime import require_onnxruntime
+
+    return require_onnxruntime("EmbeddingGemma 2 ONNX")
 
 
 def _require_tokenizers():

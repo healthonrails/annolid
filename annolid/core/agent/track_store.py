@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from annolid.core.types import BBoxGeometry
+from annolid.utils.bbox import bbox_iou_xyxy
 
 from .tools.base import Instance, Instances
 
@@ -126,18 +127,4 @@ def _bbox_iou(
     a: Tuple[float, float, float, float],
     b: Tuple[float, float, float, float],
 ) -> float:
-    ax1, ay1, ax2, ay2 = a
-    bx1, by1, bx2, by2 = b
-    inter_x1 = max(ax1, bx1)
-    inter_y1 = max(ay1, by1)
-    inter_x2 = min(ax2, bx2)
-    inter_y2 = min(ay2, by2)
-    inter_w = max(0.0, inter_x2 - inter_x1)
-    inter_h = max(0.0, inter_y2 - inter_y1)
-    inter_area = inter_w * inter_h
-    area_a = max(0.0, ax2 - ax1) * max(0.0, ay2 - ay1)
-    area_b = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
-    denom = area_a + area_b - inter_area
-    if denom <= 0:
-        return 0.0
-    return inter_area / denom
+    return bbox_iou_xyxy(a, b)

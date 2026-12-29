@@ -12,6 +12,7 @@ from typing import Any, Mapping, Sequence
 
 from annolid.utils.annotation_store import AnnotationStore, _record_to_labelme_payload
 from annolid.utils.atomic_io import atomic_write_json
+from annolid.utils.bbox import bbox_area_xyxy, bbox_iou_xyxy
 from annolid.utils.body_part_shapes import is_body_part_shape_payload
 from annolid.utils.zone_shapes import is_zone_shape_payload
 
@@ -277,19 +278,9 @@ def bbox_iou(
 ) -> float | None:
     if a is None or b is None:
         return None
-    ax1, ay1, ax2, ay2 = a
-    bx1, by1, bx2, by2 = b
-    a_area = max(0.0, ax2 - ax1) * max(0.0, ay2 - ay1)
-    b_area = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
-    if a_area <= 0.0 or b_area <= 0.0:
+    if bbox_area_xyxy(a) <= 0.0 or bbox_area_xyxy(b) <= 0.0:
         return None
-    inter_w = max(0.0, min(ax2, bx2) - max(ax1, bx1))
-    inter_h = max(0.0, min(ay2, by2) - max(ay1, by1))
-    intersection = inter_w * inter_h
-    union = a_area + b_area - intersection
-    if union <= 0.0:
-        return None
-    return float(intersection / union)
+    return bbox_iou_xyxy(a, b)
 
 
 def shift_bbox(

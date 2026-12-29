@@ -1071,16 +1071,9 @@ class DinoKPSEGTrainingManager(BaseTrainingManager):
 
     @staticmethod
     def _parse_layers(value: str) -> Tuple[int, ...]:
-        raw = str(value or "").strip()
-        if not raw:
-            return (-1,)
-        items = []
-        for token in raw.split(","):
-            token = token.strip()
-            if not token:
-                continue
-            items.append(int(token))
-        return tuple(items) if items else (-1,)
+        from annolid.segmentation.dino_kpseg.cli_utils import parse_layers
+
+        return parse_layers(value)
 
     def _preflight_ok(
         self,

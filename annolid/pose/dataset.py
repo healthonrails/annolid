@@ -32,6 +32,10 @@ from annolid.annotation.pose_interop.model import (
 from annolid.annotation.pose_schema import PoseSchema, find_pose_schema_in_dir
 from annolid.datasets.labelme_collection import resolve_image_path
 from annolid.utils.annotation_store import load_labelme_json
+from annolid.utils.numerics import (
+    IMAGENET_MEAN_F32 as _NORM_MEAN,
+    IMAGENET_STD_F32 as _NORM_STD,
+)
 
 __all__ = [
     "PoseSample",
@@ -56,9 +60,6 @@ __all__ = [
 
 VALID_PREPROCESS_MODES: Tuple[str, ...] = ("standard", "clahe", "clahe_blend")
 
-# ImageNet mean/std normalization (works cleanly for both scratch and pretrained backbones).
-_NORM_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
-_NORM_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 _NORM_LUT = np.stack(
     [
         (np.arange(256, dtype=np.float32) * (1.0 / 255.0) - _NORM_MEAN[c])

@@ -50,6 +50,7 @@ from annolid.annotation.pose_interop.model import (
 )
 from annolid.annotation.pose_schema import PoseSchema, find_pose_schema_in_dir
 from annolid.utils.atomic_io import atomic_write_json, atomic_write_text
+from annolid.utils.bbox import bbox_iou_xyxy
 
 __all__ = [
     "ISSUE_LABELS",
@@ -462,19 +463,7 @@ def _bbox_iou(
     a: Tuple[float, float, float, float],
     b: Tuple[float, float, float, float],
 ) -> float:
-    ix1 = max(a[0], b[0])
-    iy1 = max(a[1], b[1])
-    ix2 = min(a[2], b[2])
-    iy2 = min(a[3], b[3])
-    iw = max(0.0, ix2 - ix1)
-    ih = max(0.0, iy2 - iy1)
-    inter = iw * ih
-    if inter <= 0.0:
-        return 0.0
-    area_a = max(0.0, (a[2] - a[0]) * (a[3] - a[1]))
-    area_b = max(0.0, (b[2] - b[0]) * (b[3] - b[1]))
-    union = area_a + area_b - inter
-    return float(inter / union) if union > 1e-12 else 0.0
+    return bbox_iou_xyxy(a, b)
 
 
 def _segments_intersect(

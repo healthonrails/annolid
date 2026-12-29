@@ -15,6 +15,8 @@ from annolid.features.dino_models import (
     is_google_vision_model,
     resolve_dinov3_model_id,
 )
+from annolid.utils.devices import clear_device_cache, resolve_torch_device
+from annolid.utils.numerics import IMAGENET_MEAN, IMAGENET_STD
 
 try:  # transformers is an optional dependency
     from transformers import AutoImageProcessor, AutoModel
@@ -26,10 +28,6 @@ else:
     _TRANSFORMERS_IMPORT_ERROR = None
 
 logger = logging.getLogger(__name__)
-
-# ImageNet normalization used by DINOv3 ViTs
-IMAGENET_MEAN = (0.485, 0.456, 0.406)
-IMAGENET_STD = (0.229, 0.224, 0.225)
 
 
 @dataclass
@@ -182,49 +180,13 @@ class Dinov3FeatureExtractor:
     # --------------------------
     @staticmethod
     def _select_device(preferred: Optional[str]) -> torch.device:
-        if preferred is not None:
-            raw = str(preferred).strip()
-            if raw:
-                lowered = raw.lower()
-                if lowered.isdigit():
-                    if torch.cuda.is_available():
-                        return torch.device(f"cuda:{int(lowered)}")
-                    if torch.backends.mps.is_available():
-                        return torch.device("mps")
-                    return torch.device("cpu")
-                if lowered.startswith("cuda") and ":" not in lowered:
-                    suffix = lowered[4:]
-                    if suffix.isdigit():
-                        return torch.device(f"cuda:{int(suffix)}")
-                if lowered in ("auto", "best"):
-                    preferred = None
-                else:
-                    return torch.device(raw)
-        if torch.cuda.is_available():
-            return torch.device("cuda")
-        if torch.backends.mps.is_available():
-            return torch.device("mps")
-        return torch.device("cpu")
+        return resolve_torch_device(
+            preferred, allow_index_shorthand=True, torch_module=torch
+        )
 
     @staticmethod
     def _safe_empty_accelerator_cache(device: torch.device) -> None:
-        try:
-            if (
-                device.type == "mps"
-                and hasattr(torch.backends, "mps")
-                and torch.backends.mps.is_available()
-                and hasattr(torch, "mps")
-                and hasattr(torch.mps, "empty_cache")
-            ):
-                torch.mps.empty_cache()
-            elif device.type == "cuda" and torch.cuda.is_available():
-                torch.cuda.empty_cache()
-        except (AttributeError, OSError, RuntimeError):
-            logger.debug(
-                "Failed to empty accelerator cache for device %s",
-                device,
-                exc_info=True,
-            )
+        clear_device_cache(torch_module=torch, device=device)
 
     def _load_model(self):
         try:

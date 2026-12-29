@@ -192,11 +192,9 @@ def pad_collate(samples: list[dict], *, patch_size: int) -> dict:
 
 
 def default_device() -> str:
-    if torch.cuda.is_available():
-        return "cuda"
-    if torch.backends.mps.is_available():
-        return "mps"
-    return "cpu"
+    from annolid.utils.devices import get_device
+
+    return get_device(torch_module=torch)
 
 
 def set_global_seed(seed: int) -> None:

@@ -49,14 +49,15 @@ __all__ = ["FastPosePredictor"]
 
 
 def _sigmoid_np(x: np.ndarray) -> np.ndarray:
-    x_clip = np.clip(x, -40.0, 40.0)
-    return 1.0 / (1.0 + np.exp(-x_clip))
+    from annolid.utils.numerics import stable_sigmoid
+
+    return stable_sigmoid(x, clip_range=(-40.0, 40.0))
 
 
 def _softmax_np(x: np.ndarray, axis: int = -1) -> np.ndarray:
-    m = np.max(x, axis=axis, keepdims=True)
-    e = np.exp(x - m)
-    return e / np.maximum(np.sum(e, axis=axis, keepdims=True), 1e-12)
+    from annolid.utils.numerics import stable_softmax
+
+    return stable_softmax(x, axis=axis, eps=1e-12)
 
 
 def _prob_to_logit(p: float) -> float:

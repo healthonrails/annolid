@@ -1,6 +1,8 @@
 from torchvision import transforms
 import logging
 
+from annolid.utils.numerics import IMAGENET_MEAN, IMAGENET_STD
+
 logger = logging.getLogger(__name__)
 
 IMG_SIZE = 224  # Default image size
@@ -31,7 +33,7 @@ class ResizeCenterCropNormalize(transforms.Compose):
                 transforms.Resize(int(size * 1.14)),
                 transforms.CenterCrop(size),
                 transforms.Normalize(
-                    mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]
+                    mean=list(IMAGENET_MEAN), std=list(IMAGENET_STD)
                 ),  # ImageNet normalization
             ]
         )

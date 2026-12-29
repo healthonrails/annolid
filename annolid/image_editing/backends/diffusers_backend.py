@@ -18,6 +18,7 @@ from annolid.image_editing.mask_utils import (
     prepare_edit_mask,
 )
 from annolid.image_editing.types import ImageEditMode, ImageEditRequest, ImageEditResult
+from annolid.utils.devices import resolve_device_str
 
 logger = logging.getLogger(__name__)
 
@@ -27,18 +28,7 @@ class EditCancelledError(ImageEditingError):
 
 
 def _resolve_device(device: str) -> str:
-    device = (device or "auto").strip().lower()
-    if device != "auto":
-        return device
-    try:
-        import torch
-    except Exception:
-        return "cpu"
-    if torch.cuda.is_available():
-        return "cuda"
-    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-        return "mps"
-    return "cpu"
+    return resolve_device_str(device)
 
 
 def _resolve_dtype(dtype: str, *, device: str) -> str:

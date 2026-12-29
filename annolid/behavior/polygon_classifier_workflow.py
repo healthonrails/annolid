@@ -577,14 +577,9 @@ def build_polygon_feature_dataset(
 
 
 def _select_device(device: str | None = None) -> torch.device:
-    token = str(device or "").strip().lower()
-    if token:
-        return torch.device(token)
-    if torch.cuda.is_available():
-        return torch.device("cuda")
-    if torch.backends.mps.is_available():  # type: ignore[attr-defined]
-        return torch.device("mps")
-    return torch.device("cpu")
+    from annolid.utils.devices import resolve_torch_device
+
+    return resolve_torch_device(device, torch_module=torch)
 
 
 def _safe_load_raw_checkpoint(

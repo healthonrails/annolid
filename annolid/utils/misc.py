@@ -1,14 +1,21 @@
+from __future__ import annotations
+
 import os
-import cv2
-import torch
-from tqdm import tqdm
 from collections import deque
+
+import cv2
+from tqdm import tqdm
+
+from annolid.utils.devices import resolve_torch_device
+from annolid.utils.numerics import IMAGENET_MEAN, IMAGENET_STD
 
 
 def _load_frame_as_tensor(frame, image_size):
     """
     Convert BGR OpenCV frame to RGB, resize, and convert it to a normalized float32 tensor.
     """
+    import torch
+
     frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
     img_np = cv2.resize(frame_rgb, (image_size, image_size))
     img = torch.from_numpy(img_np).permute(2, 0, 1).to(dtype=torch.float32) / 255.0
@@ -72,6 +79,8 @@ class AsyncVideoFrameLoaderFromVideo:
         self.video_width = video_width
 
         # Normalize by mean and std
+        import torch
+
         img = (img - self.img_mean) / self.img_std
         if not self.offload_video_to_cpu:
             if img.dtype == torch.float64:
@@ -118,8 +127,8 @@ def load_video_frames_from_video(
     video_path,
     image_size,
     offload_video_to_cpu,
-    img_mean=(0.485, 0.456, 0.406),
-    img_std=(0.229, 0.224, 0.225),
+    img_mean=IMAGENET_MEAN,
+    img_std=IMAGENET_STD,
     async_loading_frames=False,
     compute_device=None,
     cache_size=10,  # New parameter for cache size
@@ -131,8 +140,10 @@ def load_video_frames_from_video(
 
     If `async_loading_frames` is set to True, the frames are loaded asynchronously.
     """
+    import torch
+
     if compute_device is None:
-        compute_device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        compute_device = resolve_torch_device(allow_mps=False, torch_module=torch)
     img_mean = torch.tensor(img_mean, dtype=torch.float32)[:, None, None]
     img_std = torch.tensor(img_std, dtype=torch.float32)[:, None, None]
 
@@ -184,10 +195,10 @@ def load_video_frames_from_video(
 def test_video_loader(video_path):
     image_size = 224  # Example size (change as needed)
     offload_video_to_cpu = False  # Load frames to GPU if available
-    img_mean = (0.485, 0.456, 0.406)
-    img_std = (0.229, 0.224, 0.225)
+    img_mean = IMAGENET_MEAN
+    img_std = IMAGENET_STD
     async_loading = True  # Set to False for synchronous testing
-    compute_device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    compute_device = resolve_torch_device(allow_mps=False)
     cache_size = 10  # Keep 10 frames in memory at a time
 
     # Load video frames asynchronously

@@ -289,11 +289,13 @@ class MabeVideoDataset(torch.utils.data.Dataset):
         )
         self.num_frames = num_frames_per_clip // (self.frame_skip + 1)
 
+        from annolid.utils.numerics import IMAGENET_MEAN, IMAGENET_STD
+
         self.transform = T.Compose(
             [
                 T.ToTensor(),
                 # T.Resize(image_size), # Add this if using full sized videos
-                T.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+                T.Normalize(mean=list(IMAGENET_MEAN), std=list(IMAGENET_STD)),
             ]
         )
 

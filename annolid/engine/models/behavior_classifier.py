@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 
 from annolid.engine.registry import ModelPluginBase, register_model
+from annolid.utils.devices import resolve_torch_device
 
 logger = logging.getLogger(__name__)
 
@@ -14,16 +15,7 @@ DEFAULT_DINOV3_MODEL = "facebook/dinov3-vits16-pretrain-lvd1689m"
 
 
 def _resolve_device(requested: str | None):
-    import torch
-
-    raw = str(requested or "auto").strip().lower()
-    if raw in {"", "auto"}:
-        if torch.cuda.is_available():
-            return torch.device("cuda")
-        if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
-            return torch.device("mps")
-        return torch.device("cpu")
-    return torch.device(raw)
+    return resolve_torch_device(requested)
 
 
 @register_model

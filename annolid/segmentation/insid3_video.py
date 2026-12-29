@@ -935,13 +935,11 @@ class Insid3VideoProcessor:
             self.pred_worker.progress_signal.emit(progress)
 
     def _resolve_stop_event(self) -> Any:
-        stop_event = getattr(self, "_stop_event", None)
-        if stop_event is not None:
-            return stop_event
-        pred_worker = getattr(self, "pred_worker", None)
-        if pred_worker is not None:
-            return getattr(pred_worker, "stop_event", None)
-        return None
+        from annolid.utils.cancellation import resolve_stop_event
+
+        return resolve_stop_event(
+            getattr(self, "_stop_event", None), getattr(self, "pred_worker", None)
+        )
 
     def _should_stop(self) -> bool:
         if is_stop_requested(self._resolve_stop_event()):

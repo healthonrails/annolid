@@ -27,7 +27,7 @@ import zipfile
 import numpy as np
 import torch
 
-__all__ = ["SafeCheckpointMetadata", "safe_torch_load"]
+__all__ = ["SafeCheckpointMetadata", "safe_torch_load", "unwrap_state_dict"]
 
 _logger = logging.getLogger(__name__)
 
@@ -1042,3 +1042,29 @@ def safe_torch_load(
             f"Pass inert config classes via extra_globals=(...) or set trust_checkpoint=True "
             f"for inert external metadata classes. Original error: {exc}"
         ) from exc
+
+
+def unwrap_state_dict(
+    payload: Any,
+    *,
+    strip_module_prefix: bool = True,
+) -> dict[str, Any]:
+    """Unwrap nested checkpoint dicts and optionally strip ``DataParallel`` ``module.`` prefixes."""
+    state = payload
+    if isinstance(state, dict):
+        for key in ("state_dict", "model_state_dict", "model"):
+            candidate = state.get(key)
+            if isinstance(candidate, dict):
+                state = candidate
+                break
+    if not isinstance(state, dict):
+        raise TypeError(
+            f"Expected checkpoint state_dict mapping, got {type(state).__name__}"
+        )
+    if (
+        strip_module_prefix
+        and state
+        and all(isinstance(k, str) and k.startswith("module.") for k in state)
+    ):
+        return {k[len("module.") :]: v for k, v in state.items()}
+    return dict(state)

@@ -9,6 +9,7 @@ import cv2
 import numpy as np
 
 from annolid.colab.monitor import load_metrics_from_results_csv
+from annolid.utils.bbox import bbox_area_xyxy, bbox_iou_xyxy
 
 from .models import (
     FLY_BEHAVIORS,
@@ -126,23 +127,11 @@ def _shape_bbox(shape: Mapping[str, Any]) -> tuple[float, float, float, float] |
 def _bbox_iou(
     a: tuple[float, float, float, float], b: tuple[float, float, float, float]
 ) -> float:
-    ix0 = max(a[0], b[0])
-    iy0 = max(a[1], b[1])
-    ix1 = min(a[2], b[2])
-    iy1 = min(a[3], b[3])
-    iw = max(0.0, ix1 - ix0)
-    ih = max(0.0, iy1 - iy0)
-    inter = iw * ih
-    if inter <= 0.0:
-        return 0.0
-    area_a = max(0.0, (a[2] - a[0]) * (a[3] - a[1]))
-    area_b = max(0.0, (b[2] - b[0]) * (b[3] - b[1]))
-    union = area_a + area_b - inter
-    return float(inter / union) if union > 0.0 else 0.0
+    return bbox_iou_xyxy(a, b)
 
 
 def _bbox_area(b: tuple[float, float, float, float]) -> float:
-    return max(0.0, (b[2] - b[0]) * (b[3] - b[1]))
+    return bbox_area_xyxy(b)
 
 
 def _extract_frame_index(path: Path, fallback: int) -> int:
