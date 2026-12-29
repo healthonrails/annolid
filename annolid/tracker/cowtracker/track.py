@@ -139,32 +139,16 @@ class CoWTrackerProcessor(BasePointTrackingProcessor):
             return None, None, None
 
         del grid_size, grid_query_frame
-        if hasattr(self.video_loader, "total_frames") and callable(
-            self.video_loader.total_frames
-        ):
-            total_frames = int(self.video_loader.total_frames() or 0)
-        else:
-            total_frames = int(getattr(self.video_loader, "num_frames", 0) or 0)
-        if end_frame is None or int(end_frame) < 0:
-            actual_end = (
-                max(int(start_frame), total_frames - 1)
-                if total_frames > 0
-                else int(start_frame)
-            )
-        else:
-            actual_end = (
-                min(int(end_frame), max(0, total_frames - 1))
-                if total_frames > 0
-                else int(end_frame)
-            )
-        if total_frames > 0 and int(start_frame) > actual_end:
+        bounds = self._resolve_frame_range(start_frame, end_frame)
+        if bounds is None:
             return None, None, None
+        start_i, actual_end = bounds
         logger.info(
-            "Running CoWTracker inference: frames %d to %d", start_frame, actual_end
+            "Running CoWTracker inference: frames %d to %d", start_i, actual_end
         )
 
         # CV2Video.get_frames_between uses half-open [start, end) semantics.
-        video = self.video_loader.get_frames_between(int(start_frame), actual_end + 1)
+        video = self.video_loader.get_frames_between(start_i, actual_end + 1)
         video_tensor = (
             torch.from_numpy(video).permute(0, 3, 1, 2).float().to(self.device)
         )

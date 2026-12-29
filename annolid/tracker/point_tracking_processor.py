@@ -159,33 +159,23 @@ class BasePointTrackingProcessor(BasePointTracker):
         video_source: torch.Tensor | np.ndarray | list[np.ndarray],
         query_frame: int,
     ) -> None:
-        from annolid.tracker.cotracker.visualizer import Visualizer
+        from annolid.tracker.track_visualizer import PointTrackVisualizer
 
         vis_video_name = f"{self.video_result_folder.name}_tracked"
-        vis = Visualizer(
+        vis = PointTrackVisualizer(
             save_dir=str(self.video_result_folder.parent),
             linewidth=6,
             mode="cool",
             tracks_leave_trace=-1,
         )
         if isinstance(video_source, (list, np.ndarray)):
-            import torch
-
             arr = (
                 np.stack(video_source)
                 if isinstance(video_source, list)
                 else video_source
             )
-            if arr.ndim == 4 and arr.shape[-1] in (1, 3, 4):
-                video = torch.as_tensor(arr, device=self.device).permute(0, 3, 1, 2)[
-                    None
-                ]
-            elif arr.ndim == 4:
-                video = torch.as_tensor(arr, device=self.device)[None]
-            else:
-                video = torch.as_tensor(arr, device=self.device)
             vis.visualize(
-                video,
+                arr,
                 tracks,
                 visibility,
                 query_frame=query_frame,

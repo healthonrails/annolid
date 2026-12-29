@@ -50,7 +50,7 @@ class DPTHead(nn.Module):
         out_channels=None,
         use_clstoken=False,
     ):
-        super(DPTHead, self).__init__()
+        super().__init__()
         if out_channels is None:
             out_channels = [256, 512, 1024, 1024]
 

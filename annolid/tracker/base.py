@@ -136,14 +136,12 @@ class BasePointTracker(ABC):
     @staticmethod
     def _select_device() -> "torch.device | str":
         """Pick the best available accelerator in priority order."""
+        from annolid.utils.devices import resolve_torch_device
+
         torch = _try_import_torch()
         if torch is None:
             return "cpu"
-        if torch.cuda.is_available():
-            return torch.device("cuda")
-        if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-            return torch.device("mps")
-        return torch.device("cpu")
+        return resolve_torch_device(torch_module=torch)
 
     @abstractmethod
     def load_model(self) -> Any:
@@ -167,6 +165,45 @@ class BasePointTracker(ABC):
         """Link a GUI worker to this processor for cancellation and progress."""
         self.pred_worker = pred_worker
 
+    def _resolve_frame_range(
+        self,
+        start_frame: int,
+        end_frame: int | None,
+    ) -> tuple[int, int] | None:
+        """Normalize inclusive ``(start_frame, end_frame)`` bounds against video length.
+
+        Returns ``None`` when the requested range is empty (``start_frame > end``).
+        Callers passing bounds to ``CV2Video.get_frames_between`` should use
+        ``(start, end + 1)`` for half-open slicing.
+        """
+        start_i = int(start_frame)
+        loader = getattr(self, "video_loader", None)
+        total_frames: int | None = None
+        if loader is not None:
+            total_fn = getattr(loader, "total_frames", None)
+            if callable(total_fn):
+                raw_total = total_fn()
+                if raw_total is not None:
+                    total_frames = int(raw_total)
+            else:
+                raw_num = getattr(loader, "num_frames", None)
+                if raw_num is not None:
+                    total_frames = int(raw_num)
+
+        if end_frame is None or int(end_frame) < 0:
+            if total_frames is not None and total_frames > 0:
+                actual_end = total_frames - 1
+            else:
+                actual_end = start_i
+        else:
+            actual_end = int(end_frame)
+            if total_frames is not None and total_frames > 0:
+                actual_end = min(actual_end, total_frames - 1)
+
+        if start_i > actual_end:
+            return None
+        return start_i, actual_end
+
     def request_stop(self) -> None:
         """Request a cooperative stop."""
         self._stop_triggered = True
@@ -181,13 +218,11 @@ class BasePointTracker(ABC):
                 )
 
     def _resolve_stop_event(self) -> Any:
-        stop_event = getattr(self, "_stop_event", None)
-        if stop_event is not None:
-            return stop_event
-        pred_worker = getattr(self, "pred_worker", None)
-        if pred_worker is not None:
-            return getattr(pred_worker, "stop_event", None)
-        return None
+        from annolid.utils.cancellation import resolve_stop_event
+
+        return resolve_stop_event(
+            getattr(self, "_stop_event", None), getattr(self, "pred_worker", None)
+        )
 
     def _should_stop(self) -> bool:
         """Check if processing should be terminated."""

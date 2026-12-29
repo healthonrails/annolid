@@ -629,11 +629,10 @@ class TapNextOnnxProcessor(BasePointTrackingProcessor):
             return None, None, None
 
         session = self._ensure_model()
-        total_frames = int(self.video_loader.total_frames())
-        actual_end = int(end_frame) if int(end_frame) >= 0 else total_frames - 1
-        actual_end = min(actual_end, total_frames - 1)
-        if start_frame > actual_end:
+        bounds = self._resolve_frame_range(start_frame, end_frame)
+        if bounds is None:
             return None, None, None
+        _start_i, actual_end = bounds
 
         tracks_by_frame: list[np.ndarray] = []
         visibility_by_frame: list[np.ndarray] = []

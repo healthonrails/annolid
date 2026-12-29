@@ -13,7 +13,7 @@ class resconv(nn.Module):
     """Residual convolution block."""
 
     def __init__(self, inp, oup, k=3, s=1):
-        super(resconv, self).__init__()
+        super().__init__()
         self.conv = nn.Sequential(
             nn.GELU(),
             nn.Conv2d(inp, oup, kernel_size=k, stride=s, padding=k // 2, bias=True),
@@ -35,7 +35,7 @@ class ResNet18Deconv(nn.Module):
     """ResNet18-style encoder-decoder for image features."""
 
     def __init__(self, inp, oup):
-        super(ResNet18Deconv, self).__init__()
+        super().__init__()
         self.ds1 = resconv(inp, 64, k=7, s=2)
         self.conv1 = resconv(64, 64, k=3, s=1)
         self.conv2 = resconv(64, 128, k=3, s=2)

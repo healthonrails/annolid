@@ -1,14 +1,20 @@
-# Importing necessary libraries
-# Modify from BoT-SORT
-# https://github.com/NirAharon/BoT-SORT/blob/main/tracker/basetrack.py
+"""Base track lifecycle model and state enumeration for multi-object trackers."""
+
+from __future__ import annotations
+
 from collections import OrderedDict
-from typing import Any, ClassVar
+from enum import IntEnum
+import threading
+from typing import Any
 
 import numpy as np
 
+__all__ = ["BaseTrack", "TrackIdGenerator", "TrackState"]
 
-# Defining the TrackState class to represent the possible states of a track
-class TrackState:
+
+class TrackState(IntEnum):
+    """Lifecycle states for multi-object tracks."""
+
     New = 0
     Tracked = 1
     Lost = 2
@@ -16,72 +22,84 @@ class TrackState:
     Removed = 4
 
 
-# Defining the BaseTrack class to represent a generic track
+class TrackIdGenerator:
+    """Thread-safe, per-tracker monotonic track ID allocator."""
+
+    def __init__(self, start: int = 0) -> None:
+        self._count = int(start)
+        self._lock = threading.Lock()
+
+    def next_id(self) -> int:
+        with self._lock:
+            self._count += 1
+            return self._count
+
+    def reset(self, value: int = 0) -> None:
+        with self._lock:
+            self._count = int(value)
+
+
 class BaseTrack:
-    # Class variables shared by all instances of the class
-    _count = 0  # counter to assign unique IDs to tracks
+    """Base class defining shared identity counters and lifecycle transitions."""
 
-    # Instance variables (attributes) of the class
-    track_id = 0  # unique ID of the track
-    is_activated = False  # whether the track is currently active or not
-    state = TrackState.New  # current state of the track
+    _count: int = 0
+    _count_lock = threading.Lock()
 
-    # A dictionary to keep track of the track history
-    history: ClassVar[OrderedDict[Any, Any]] = OrderedDict()
+    track_id: int = 0
+    is_activated: bool = False
+    state: TrackState = TrackState.New
+    curr_feature: Any = None
+    score: float = 0.0
+    start_frame: int = 0
+    frame_id: int = 0
+    time_since_update: int = 0
+    location: tuple[float, float] = (float(np.inf), float(np.inf))
 
-    # A list to store the features extracted from the track
-    features: ClassVar[list[Any]] = []
+    def __init__(self) -> None:
+        self.history: OrderedDict[Any, Any] = OrderedDict()
+        self.features: Any = []
+        self.curr_feature: Any = None
+        self.track_id = 0
+        self.is_activated = False
+        self.state = TrackState.New
+        self.score = 0.0
+        self.start_frame = 0
+        self.frame_id = 0
+        self.time_since_update = 0
+        self.location = (float(np.inf), float(np.inf))
 
-    # The current feature being tracked
-    curr_feature = None
-
-    # A score to evaluate the quality of the track
-    score = 0
-
-    # The frame where the track started
-    start_frame = 0
-
-    # The current frame being processed
-    frame_id = 0
-
-    # The number of frames since the last successful update
-    time_since_update = 0
-
-    # Multi-camera support: the location of the track in the current camera view
-    location = (np.inf, np.inf)
-
-    # A property that returns the last frame where the track was seen
     @property
-    def end_frame(self):
+    def end_frame(self) -> int:
+        """Frame index of the most recent observation."""
         return self.frame_id
 
-    # A static method to generate a unique ID for a new track
     @staticmethod
-    def next_id():
-        BaseTrack._count += 1
-        return BaseTrack._count
+    def next_id() -> int:
+        """Return the next monotonically increasing global track identifier."""
+        with BaseTrack._count_lock:
+            BaseTrack._count += 1
+            return BaseTrack._count
 
-    # Abstract methods that must be implemented by subclasses
-    def activate(self, *args):
+    @staticmethod
+    def clear_count() -> None:
+        """Reset the global track ID counter back to zero."""
+        with BaseTrack._count_lock:
+            BaseTrack._count = 0
+
+    def activate(self, *args: Any, **kwargs: Any) -> None:
         raise NotImplementedError
 
-    def predict(self):
+    def predict(self) -> None:
         raise NotImplementedError
 
-    def update(self, *args, **kwargs):
+    def update(self, *args: Any, **kwargs: Any) -> None:
         raise NotImplementedError
 
-    # Methods to change the state of the track
-    def mark_lost(self):
+    def mark_lost(self) -> None:
         self.state = TrackState.Lost
 
-    def mark_long_lost(self):
+    def mark_long_lost(self) -> None:
         self.state = TrackState.LongLost
 
-    def mark_removed(self):
+    def mark_removed(self) -> None:
         self.state = TrackState.Removed
-
-    # A static method to reset the ID counter
-    @staticmethod
-    def clear_count():
-        BaseTrack._count = 0
