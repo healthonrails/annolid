@@ -69,6 +69,8 @@ class FreezingAnalyzer:
         flow_scale: float = 1.0,
         flow_max_dim: Optional[int] = None,
         timestamps: FrameTimestamps | Path | str | None = None,
+        exclusion_mask: Optional[np.ndarray] = None,
+        zone_file: Optional[Path | str] = None,
     ):
         self.video_file = str(video_file) if video_file is not None else ""
         self.iou_threshold = float(iou_threshold)
@@ -94,6 +96,14 @@ class FreezingAnalyzer:
         self.last_motion_csv_path: Optional[Path] = None
         self.last_motion_video_path: Optional[Path] = None
         self.warnings: list[str] = []
+        self._explicit_exclusion_mask: Optional[np.ndarray] = (
+            np.asarray(exclusion_mask, dtype=bool)
+            if exclusion_mask is not None
+            else None
+        )
+        self._zone_file: Optional[Path] = (
+            Path(zone_file).expanduser().resolve() if zone_file is not None else None
+        )
         if tracking_results:
             self.tracking_results = pd.read_csv(tracking_results).drop(
                 columns=["Unnamed: 0"], errors="ignore"
@@ -339,6 +349,23 @@ class FreezingAnalyzer:
             prvs = cv2.blur(prvs, (5, 5))
             prvs_instances = frame_groups.get(frame_number, empty_frame_df)
 
+            active_exclusion_mask: Optional[np.ndarray] = None
+            if self._explicit_exclusion_mask is not None or self._zone_file is not None:
+                from annolid.postprocessing._video_frame_ops import (
+                    resolve_exclusion_mask,
+                )
+
+                active_exclusion_mask = resolve_exclusion_mask(
+                    prvs.shape[:2],
+                    exclusion_mask=self._explicit_exclusion_mask,
+                    zone_file=self._zone_file,
+                )
+
+            if active_exclusion_mask is not None:
+                prvs = np.where(active_exclusion_mask, 0, prvs).astype(
+                    prvs.dtype, copy=False
+                )
+
             render_visuals = bool(write_video or show_window)
             hsv = np.zeros_like(frame1) if render_visuals else None
             if hsv is not None:
@@ -436,6 +463,10 @@ class FreezingAnalyzer:
 
                 next_gray = cv2.cvtColor(frame2, cv2.COLOR_BGR2GRAY)
                 next_gray = cv2.blur(next_gray, (5, 5))
+                if active_exclusion_mask is not None:
+                    next_gray = np.where(active_exclusion_mask, 0, next_gray).astype(
+                        next_gray.dtype, copy=False
+                    )
 
                 if df_prvs_cur.empty and not render_visuals:
                     # Reset streak counters for absent instances so freezing state
@@ -458,6 +489,8 @@ class FreezingAnalyzer:
 
                 flow = self.motion(prvs, next_gray, deep, device=device)
                 mag, ang = cv2.cartToPolar(flow[..., 0], flow[..., 1])
+                if active_exclusion_mask is not None:
+                    mag = np.where(active_exclusion_mask, 0.0, mag)
 
                 bgr = None
                 if render_visuals and hsv is not None:
@@ -486,7 +519,17 @@ class FreezingAnalyzer:
                     if parsed_mask is not None:
                         try:
                             decoded_mask = mask_util.decode(parsed_mask)[:, :]
-                            mask_motion = compute_mask_motion_index(mag, decoded_mask)
+                            if (
+                                active_exclusion_mask is not None
+                                and decoded_mask.shape[:2]
+                                == active_exclusion_mask.shape[:2]
+                            ):
+                                effective_mask = np.where(
+                                    active_exclusion_mask, 0, decoded_mask
+                                )
+                            else:
+                                effective_mask = decoded_mask
+                            mask_motion = compute_mask_motion_index(mag, effective_mask)
                         except Exception:
                             logger.debug(
                                 "Failed decoding segmentation mask during motion estimation",
