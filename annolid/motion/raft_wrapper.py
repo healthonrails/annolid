@@ -47,38 +47,9 @@ def _normalize_raft_model_type(model_type: str) -> str:
 
 
 def _resolve_raft_device(device: Optional[Union[str, torch.device]]) -> torch.device:
-    if isinstance(device, torch.device):
-        requested = device
-    else:
-        requested_value = str(device).strip() if device is not None else ""
-        requested = (
-            None
-            if not requested_value or requested_value.lower() == "auto"
-            else torch.device(requested_value)
-        )
+    from annolid.utils.devices import resolve_torch_device
 
-    if requested is None:
-        if torch.cuda.is_available():
-            return torch.device("cuda")
-        mps_backend = getattr(torch.backends, "mps", None)
-        if mps_backend is not None and mps_backend.is_available():
-            return torch.device("mps")
-        return torch.device("cpu")
-
-    if requested.type == "cuda":
-        if torch.cuda.is_available() and (
-            requested.index is None or requested.index < int(torch.cuda.device_count())
-        ):
-            return requested
-        return _resolve_raft_device(None)
-
-    if requested.type == "mps":
-        mps_backend = getattr(torch.backends, "mps", None)
-        if mps_backend is not None and mps_backend.is_available():
-            return requested
-        return _resolve_raft_device(None)
-
-    return requested
+    return resolve_torch_device(device, fallback_to_auto=True, torch_module=torch)
 
 
 class RAFTOpticalFlow(torch.nn.Module):
@@ -112,22 +83,35 @@ class RAFTOpticalFlow(torch.nn.Module):
         self.model.eval()
 
     @staticmethod
-    def _prepare_pair(
-        img1: torch.Tensor, img2: torch.Tensor, device: torch.device
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        if img1.dim() == 2:
-            img1 = img1.unsqueeze(0).unsqueeze(0)
-        elif img1.dim() == 3:
-            img1 = img1.unsqueeze(0)
-        if img2.dim() == 2:
-            img2 = img2.unsqueeze(0).unsqueeze(0)
-        elif img2.dim() == 3:
-            img2 = img2.unsqueeze(0)
-
-        if img1.dim() != 4 or img2.dim() != 4:
+    def _normalize_input_tensor(img: torch.Tensor, name: str) -> torch.Tensor:
+        if img.dim() == 2:
+            img = img.unsqueeze(0).unsqueeze(0)
+        elif img.dim() == 3:
+            img = img.unsqueeze(0)
+        if img.dim() != 4:
             raise ValueError(
-                f"Expected 2D, 3D, or 4D tensors for RAFT, got {tuple(img1.shape)} and {tuple(img2.shape)}"
+                f"Expected 2D, 3D, or 4D tensor for RAFT {name}, got {tuple(img.shape)}"
             )
+        if img.shape[1] == 1:
+            return img.expand(-1, 3, -1, -1)
+        if img.shape[1] > 3:
+            return img[:, :3]
+        if img.shape[1] != 3:
+            raise ValueError(
+                f"Unsupported channel count for RAFT {name}: {img.shape[1]}"
+            )
+        return img
+
+    @classmethod
+    def _prepare_pair(
+        cls,
+        img1: torch.Tensor,
+        img2: torch.Tensor,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        img1 = cls._normalize_input_tensor(img1, "img1")
+        img2 = cls._normalize_input_tensor(img2, "img2")
+
         if img1.shape[0] != img2.shape[0] or img1.shape[-2:] != img2.shape[-2:]:
             raise ValueError(
                 f"RAFT inputs must match in batch and spatial dimensions, got "
@@ -136,24 +120,6 @@ class RAFTOpticalFlow(torch.nn.Module):
         if img1.shape[-2] <= 0 or img1.shape[-1] <= 0:
             raise ValueError(
                 f"RAFT inputs must have positive spatial dimensions, got {tuple(img1.shape)}"
-            )
-
-        # Ensure 3 channels (expand grayscale, drop alpha on RGBA/BGRA).
-        if img1.shape[1] == 1:
-            img1 = img1.expand(-1, 3, -1, -1)
-        elif img1.shape[1] > 3:
-            img1 = img1[:, :3]
-        elif img1.shape[1] != 3:
-            raise ValueError(
-                f"Unsupported channel count for RAFT img1: {img1.shape[1]}"
-            )
-        if img2.shape[1] == 1:
-            img2 = img2.expand(-1, 3, -1, -1)
-        elif img2.shape[1] > 3:
-            img2 = img2[:, :3]
-        elif img2.shape[1] != 3:
-            raise ValueError(
-                f"Unsupported channel count for RAFT img2: {img2.shape[1]}"
             )
 
         img1 = img1.to(device=device, non_blocking=False)

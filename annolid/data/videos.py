@@ -75,27 +75,25 @@ def frame_from_video(video, num_frames, *, max_consecutive_failures: int = 32):
             logger.warning("Cannot read frame %s; skipping.", i)
 
 
-def test_cmd(cmd):
-    """Test the cmd.
-    Modified from moviepy
-    """
+def test_cmd(cmd, *, timeout: float = 15.0):
+    """Test whether an external command can be executed within ``timeout`` seconds."""
     try:
-        popen_params = {
-            "stdout": subprocess.PIPE,
-            "stderr": subprocess.PIPE,
-            "stdin": subprocess.DEVNULL,
-        }
-        # to remove unwanted window on windows
-        # when created the child process
+        extra_kwargs: dict[str, object] = {}
+        # Suppress console windows on Windows child processes.
         if os.name == "nt":
-            popen_params["creationflags"] = 0x08000000
+            extra_kwargs["creationflags"] = 0x08000000
 
-        proc = subprocess.Popen(cmd, **popen_params)
-        proc.communicate()
+        subprocess.run(
+            cmd,
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            timeout=timeout,
+            check=False,
+            **extra_kwargs,
+        )
     except Exception as err:
         return False, err
-    else:
-        return True, None
+    return True, None
 
 
 def get_ffmpeg_path():
@@ -117,8 +115,8 @@ def get_ffmpeg_path():
     else:
         success, err = test_cmd([ffmpeg_binary])
         if not success:
-            raise IOError(
-                str(err) + " - The path specified for the ffmpeg binary might be wrong"
+            raise OSError(
+                f"{err} - The path specified for the ffmpeg binary might be wrong"
             )
     return ffmpeg_binary
 
@@ -145,7 +143,7 @@ def ffmpeg_extract_subclip(
     """
     name, ext = os.path.splitext(filename)
     if not targetname:
-        T1, T2 = [int(1000 * t) for t in [t1, t2]]
+        T1, T2 = (int(1000 * t) for t in (t1, t2))
         ext_norm = ext if ext.startswith(".") else (f".{ext}" if ext else "")
         targetname = f"{name}SUB{T1}_{T2}{ext_norm}"
 
@@ -154,11 +152,11 @@ def ffmpeg_extract_subclip(
         ffmpeg_binary,
         "-y",
         "-ss",
-        "%0.2f" % t1,
+        f"{t1:0.2f}",
         "-i",
         filename,
         "-t",
-        "%0.2f" % (t2 - t1),
+        f"{(t2 - t1):0.2f}",
         "-vcodec",
         "copy",
         "-acodec",
@@ -168,7 +166,7 @@ def ffmpeg_extract_subclip(
         targetname,
     ]
 
-    popen_params = {
+    popen_params: dict[str, object] = {
         "stdout": subprocess.DEVNULL,
         "stderr": subprocess.PIPE,
         "stdin": subprocess.DEVNULL,
@@ -178,27 +176,26 @@ def ffmpeg_extract_subclip(
         popen_params["creationflags"] = 0x08000000
 
     proc = subprocess.Popen(cmd, **popen_params)
-
     try:
-        out, err = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired as exc:
-        proc.kill()
-        proc.communicate()
-        proc.stderr.close()
-        logger.error(
-            "ffmpeg timed out after %s seconds while extracting subclip from %s",
-            timeout,
-            filename,
-        )
-        raise TimeoutError(
-            f"ffmpeg timed out after {timeout} seconds while processing {filename}"
-        ) from exc
-    else:
-        proc.stderr.close()
+        try:
+            _out, err = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            proc.kill()
+            proc.communicate()
+            logger.error(
+                "ffmpeg timed out after %s seconds while extracting subclip from %s",
+                timeout,
+                filename,
+            )
+            raise TimeoutError(
+                f"ffmpeg timed out after {timeout} seconds while processing {filename}"
+            ) from exc
 
         if proc.returncode:
-            raise IOError(err.decode("utf8"))
-    del proc
+            raise OSError(err.decode("utf-8", errors="replace"))
+    finally:
+        if getattr(proc, "stderr", None) is not None:
+            proc.stderr.close()
 
 
 def extract_subclip(video_file, start_time, end_time):
@@ -914,8 +911,6 @@ def extract_frames(
             if keep_first_frame:
                 num_frames -= 1
 
-        hsv = np.zeros_like(old_frame)
-        hsv[..., 1] = 255
         old_mask = (
             subtractor.apply(old_frame)
             if (algo == "flow" and num_frames != -1)
@@ -967,10 +962,10 @@ def extract_frames(
                     )
 
                     if show_flow:
+                        from annolid.motion.optical_flow import flow_polar_to_hsv_bgr
+
                         mag, ang = cv2.cartToPolar(flow[..., 0], flow[..., 1])
-                        hsv[..., 0] = np.clip(ang * 180.0 / np.pi / 2.0, 0, 179)
-                        hsv[..., 2] = cv2.normalize(mag, None, 0, 255, cv2.NORM_MINMAX)
-                        rgb = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
+                        rgb = flow_polar_to_hsv_bgr(mag, ang, angle_in_degrees=False)
                     else:
                         mag = np.hypot(flow[..., 0], flow[..., 1])
 

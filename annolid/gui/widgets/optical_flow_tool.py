@@ -21,6 +21,7 @@ from annolid.gui.workers import FlexibleWorker
 from annolid.motion.flow_runner import (
     decode_flow_component,
     decode_flow_record,
+    ensure_rgba_overlay,
     process_video_flow,
     render_flow_overlay,
 )
@@ -39,6 +40,16 @@ _FLOW_FRAME_INDEX_BYTES_RE = re.compile(rb'"frame_index"\s*:\s*(-?\d+)')
 _FLOW_SCALE_MAX_LOCAL_BYTES_RE = re.compile(
     rb'"scale"\s*:\s*\{[^{}]{0,128}"max"\s*:\s*([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?)'
 )
+
+
+def persist_optical_flow_preferences(
+    settings: object, prefs: OpticalFlowPreferences
+) -> None:
+    """Persist `OpticalFlowPreferences` into `QSettings` when available."""
+    if not isinstance(settings, QtCore.QSettings):
+        return
+    for key, value in prefs.qsettings_items():
+        settings.setValue(key, value)
 
 
 @dataclass
@@ -149,22 +160,7 @@ class OpticalFlowTool(QtCore.QObject):
     def configure(self) -> None:
         """Open a dialog to set optical-flow defaults without starting a run."""
         prefs = self._current_preferences()
-        dialog = FlowOptionsDialog(
-            self._window,
-            default_backend=prefs.backend,
-            default_raft_model=prefs.raft_model,
-            default_viz=prefs.visualization,
-            default_opacity=prefs.opacity,
-            default_quiver_step=prefs.quiver_step,
-            default_quiver_gain=prefs.quiver_gain,
-            default_stable_hsv=prefs.stable_hsv,
-            default_pyr_scale=prefs.farneback_pyr_scale,
-            default_levels=prefs.farneback_levels,
-            default_winsize=prefs.farneback_winsize,
-            default_iterations=prefs.farneback_iterations,
-            default_poly_n=prefs.farneback_poly_n,
-            default_poly_sigma=prefs.farneback_poly_sigma,
-        )
+        dialog = FlowOptionsDialog.from_preferences(prefs, parent=self._window)
         if dialog.exec_() != QtWidgets.QDialog.Accepted:
             return
         updated = dialog.preferences()
@@ -522,14 +518,7 @@ class OpticalFlowTool(QtCore.QObject):
         if overlay is None:
             w.canvas.setFlowPreviewOverlay(None)
             return
-        if overlay.shape[2] == 3:
-            alpha_val = int(np.clip(float(prefs.opacity), 0.0, 100.0) / 100.0 * 255.0)
-            rgba = np.empty((overlay.shape[0], overlay.shape[1], 4), dtype=np.uint8)
-            rgba[..., :3] = overlay
-            rgba[..., 3] = alpha_val
-            overlay = rgba
-        else:
-            overlay = np.ascontiguousarray(overlay, dtype=np.uint8)
+        overlay = ensure_rgba_overlay(overlay, opacity=int(prefs.opacity))
         self._rendered_overlay_cache[cache_key] = overlay
         self._rendered_overlay_cache.move_to_end(cache_key)
         while len(self._rendered_overlay_cache) > _MAX_RENDERED_OVERLAY_CACHE:
@@ -540,7 +529,7 @@ class OpticalFlowTool(QtCore.QObject):
         try:
             idx = int(frame_number)
             return (idx in self._record_offsets) or (idx in self._records)
-        except Exception:
+        except (TypeError, ValueError):
             return False
 
     # ------------------------------------------------------------------ #
@@ -605,11 +594,7 @@ class OpticalFlowTool(QtCore.QObject):
                 manager._preferences = prefs
 
     def _persist_preferences(self, prefs: OpticalFlowPreferences) -> None:
-        settings = getattr(self._window, "settings", None)
-        if not isinstance(settings, QtCore.QSettings):
-            return
-        for key, value in prefs.qsettings_items():
-            settings.setValue(key, value)
+        persist_optical_flow_preferences(getattr(self._window, "settings", None), prefs)
 
     def _current_preferences(self) -> OpticalFlowPreferences:
         return OpticalFlowPreferences.from_source(self._window)
@@ -671,6 +656,7 @@ class OpticalFlowTool(QtCore.QObject):
             if should_emit:
                 worker.preview_signal.emit(None)
 
+        worker._annolid_run_generation = run_gen
         worker._kwargs["progress_callback"] = (
             lambda percent: worker.progress_signal.emit(percent)
         )
@@ -742,6 +728,9 @@ class OpticalFlowTool(QtCore.QObject):
                 fade_static=True,
             )
         except Exception:
+            logger.debug(
+                "Failed rendering optical-flow overlay from flow field.", exc_info=True
+            )
             return None
 
     def _overlay_from_record(self, record: Dict[str, object]) -> Optional[np.ndarray]:
@@ -752,13 +741,23 @@ class OpticalFlowTool(QtCore.QObject):
 
     @QtCore.Slot(int)
     def _on_progress(self, percent: int) -> None:
+        sender = self.sender()
+        sender_gen = getattr(sender, "_annolid_run_generation", None)
+        if sender_gen is not None and sender_gen != self._run_generation:
+            return
+        if (
+            sender is not None
+            and self._worker is not None
+            and sender is not self._worker
+        ):
+            return
         if not self._live_running:
             return
         w = self._window
         try:
             w.statusBar().showMessage(w.tr("Optical flow %d%%") % int(percent), 1500)
-        except (AttributeError, RuntimeError, TypeError, ValueError):
-            pass
+        except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+            logger.debug("Failed updating optical flow progress message: %s", exc)
 
     @QtCore.Slot(object)
     def _on_preview(self, payload: object) -> None:
@@ -782,37 +781,59 @@ class OpticalFlowTool(QtCore.QObject):
                 frame_index = payload.get("frame_index")
             if overlay is None:
                 return
-            overlay = np.asarray(overlay, dtype=np.uint8)
-            if overlay.ndim != 3 or overlay.shape[2] < 3:
+            overlay_arr = np.asarray(overlay, dtype=np.uint8)
+            if overlay_arr.ndim != 3 or overlay_arr.shape[2] < 3:
                 return
-            if overlay.shape[2] == 3:
-                rgba = np.empty((overlay.shape[0], overlay.shape[1], 4), dtype=np.uint8)
-                rgba[..., :3] = overlay
-                rgba[..., 3] = self._opacity_alpha()
-                overlay = rgba
-            else:
-                overlay = np.ascontiguousarray(overlay, dtype=np.uint8)
+            opacity_pct = int(round(float(getattr(w, "flow_opacity", 70))))
+            overlay = ensure_rgba_overlay(overlay_arr, opacity=opacity_pct)
             if frame_index is not None:
                 try:
                     w.set_frame_number(int(frame_index))
-                except (AttributeError, RuntimeError, TypeError, ValueError):
-                    pass
+                except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                    logger.debug(
+                        "Failed syncing frame number during optical flow preview: %s",
+                        exc,
+                    )
             if getattr(w, "canvas", None):
                 w.canvas.setFlowPreviewOverlay(overlay)
             if frame_index is not None:
                 try:
                     w._set_depth_preview_frame(int(frame_index))
-                except (AttributeError, RuntimeError, TypeError, ValueError):
-                    pass
+                except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                    logger.debug(
+                        "Failed syncing depth preview frame during optical flow preview: %s",
+                        exc,
+                    )
         except Exception as exc:
             logger.debug("Failed rendering optical flow preview frame: %s", exc)
 
     @QtCore.Slot(object)
     def _on_worker_finished(self, result: object) -> None:
+        sender = self.sender()
+        sender_gen = getattr(sender, "_annolid_run_generation", None)
+        if sender_gen is not None and sender_gen != self._run_generation:
+            return
+        if (
+            sender is not None
+            and self._worker is not None
+            and sender is not self._worker
+        ):
+            return
         w = self._window
         worker_gen = self._active_worker_generation
-        self._active_worker_generation = None
         is_stale_run = worker_gen is not None and worker_gen != self._run_generation
+        if is_stale_run:
+            self._active_worker_generation = None
+            worker = self._worker
+            worker_thread = self._worker_thread
+            self._worker = None
+            self._worker_thread = None
+            self._active_ndjson_path = None
+            if worker_thread is not None:
+                retire_thread(worker_thread, worker, wait_ms=3000, delete_later=True)
+            return
+
+        self._active_worker_generation = None
         self._live_running = False
         with self._preview_lock:
             self._pending_live_preview = None
@@ -831,9 +852,6 @@ class OpticalFlowTool(QtCore.QObject):
         self._active_ndjson_path = None
         if worker_thread is not None:
             retire_thread(worker_thread, worker, wait_ms=3000, delete_later=True)
-
-        if is_stale_run:
-            return
 
         if isinstance(result, Exception):
             QtWidgets.QMessageBox.critical(w, w.tr("Optical flow error"), str(result))

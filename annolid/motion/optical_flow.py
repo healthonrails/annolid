@@ -482,34 +482,79 @@ def optical_flow_compute_kwargs(settings: Mapping[str, Any]) -> Dict[str, Any]:
     }
 
 
+def to_grayscale(
+    frame: np.ndarray,
+    *,
+    dtype: Any = None,
+) -> np.ndarray:
+    """Convert BGR, BGRA, or grayscale input to a 2D single-channel array.
+
+    Safely casts unsupported OpenCV `cvtColor` depths (such as `float64`) to
+    `float32` before conversion. When `dtype` is specified, returns a
+    contiguous array of that dtype.
+    """
+    arr = np.asarray(frame)
+    if arr.ndim == 2:
+        gray = arr
+    elif arr.ndim == 3:
+        channels = arr.shape[2]
+        if channels == 1:
+            gray = arr[..., 0]
+        elif channels in (3, 4):
+            code = cv2.COLOR_BGR2GRAY if channels == 3 else cv2.COLOR_BGRA2GRAY
+            src = (
+                arr
+                if arr.dtype in (np.uint8, np.uint16, np.float32)
+                else np.asarray(arr, dtype=np.float32)
+            )
+            gray = cv2.cvtColor(src, code)
+        else:
+            raise ValueError(
+                f"Unsupported frame shape for grayscale conversion: {arr.shape}"
+            )
+    else:
+        raise ValueError(
+            f"Unsupported frame shape for grayscale conversion: {arr.shape}"
+        )
+    if dtype is not None:
+        return np.ascontiguousarray(gray, dtype=dtype)
+    return gray
+
+
 def _to_gray(frame: np.ndarray) -> np.ndarray:
     """Convert BGR, BGRA, or grayscale input to a 2D single-channel grayscale array."""
-    if frame.ndim == 2:
-        return frame
-    if frame.ndim == 3:
-        channels = frame.shape[2]
-        if channels == 1:
-            return frame[..., 0]
-        if channels == 3:
-            return cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        if channels == 4:
-            return cv2.cvtColor(frame, cv2.COLOR_BGRA2GRAY)
-    raise ValueError(f"Unsupported frame shape for grayscale conversion: {frame.shape}")
+    return to_grayscale(frame)
 
 
 def _to_rgb_for_raft(frame: np.ndarray) -> np.ndarray:
     """Convert OpenCV BGR/BGRA/grayscale image to contiguous 3-channel RGB for RAFT."""
-    if frame.ndim == 2:
-        return cv2.cvtColor(frame, cv2.COLOR_GRAY2RGB)
-    if frame.ndim == 3:
-        channels = frame.shape[2]
+    arr = np.asarray(frame)
+    if arr.ndim == 2:
+        src = (
+            arr
+            if arr.dtype in (np.uint8, np.uint16, np.float32)
+            else np.asarray(arr, dtype=np.float32)
+        )
+        return cv2.cvtColor(src, cv2.COLOR_GRAY2RGB)
+    if arr.ndim == 3:
+        channels = arr.shape[2]
         if channels == 1:
-            return cv2.cvtColor(frame[..., 0], cv2.COLOR_GRAY2RGB)
-        if channels == 3:
-            return cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        if channels == 4:
-            return cv2.cvtColor(frame, cv2.COLOR_BGRA2RGB)
-    raise ValueError(f"Unsupported frame shape for RAFT optical flow: {frame.shape}")
+            ch0 = arr[..., 0]
+            src = (
+                ch0
+                if ch0.dtype in (np.uint8, np.uint16, np.float32)
+                else np.asarray(ch0, dtype=np.float32)
+            )
+            return cv2.cvtColor(src, cv2.COLOR_GRAY2RGB)
+        if channels in (3, 4):
+            code = cv2.COLOR_BGR2RGB if channels == 3 else cv2.COLOR_BGRA2RGB
+            src = (
+                arr
+                if arr.dtype in (np.uint8, np.uint16, np.float32)
+                else np.asarray(arr, dtype=np.float32)
+            )
+            return cv2.cvtColor(src, code)
+    raise ValueError(f"Unsupported frame shape for RAFT optical flow: {arr.shape}")
 
 
 def _cuda_flow_available() -> bool:
@@ -722,9 +767,13 @@ def compute_optical_flow_field(
         use_torch_farneback = False
 
     flow: Optional[np.ndarray] = None
-    resolved_torch_device = (
-        (torch_device or get_device()) if use_raft or use_torch_farneback else None
-    )
+    resolved_torch_device: Optional[str] = None
+    if use_raft or use_torch_farneback:
+        requested_dev = str(torch_device).strip() if torch_device is not None else ""
+        if not requested_dev or requested_dev.lower() in {"auto", "best"}:
+            resolved_torch_device = get_device()
+        else:
+            resolved_torch_device = requested_dev
 
     # Try RAFT (torchvision) first if requested and available.
     if use_raft:
@@ -805,6 +854,10 @@ def compute_optical_flow_field(
             flow_gpu = cuda_flow.calc(prev_gpu, curr_gpu, None)
             flow = flow_gpu.download()
         except Exception:
+            logger.debug(
+                "OpenCV CUDA Farneback failed; falling back to OpenCL/CPU.",
+                exc_info=True,
+            )
             flow = None  # Fall back to OpenCL/CPU
 
     # Next: OpenCL via UMat.
@@ -825,6 +878,10 @@ def compute_optical_flow_field(
                     flags=0,
                 )
             except Exception:
+                logger.debug(
+                    "OpenCV OpenCL/UMat Farneback failed; falling back to CPU.",
+                    exc_info=True,
+                )
                 flow = None
         if flow is None:
             # CPU fallback.
@@ -858,6 +915,62 @@ def compute_optical_flow_field(
     return flow
 
 
+def _normalize_flow_polar_u8(
+    magnitude: np.ndarray,
+    angle_deg: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Sanitize polar flow maps and return `(angle_half_u8, mag_norm_u8, mag_f32)`."""
+    mag_f32 = np.asarray(magnitude, dtype=np.float32)
+    ang_f32 = np.asarray(angle_deg, dtype=np.float32)
+    if not np.isfinite(mag_f32).all():
+        mag_f32 = np.nan_to_num(mag_f32, nan=0.0, posinf=0.0, neginf=0.0)
+    if not np.isfinite(ang_f32).all():
+        ang_f32 = np.nan_to_num(ang_f32, nan=0.0, posinf=0.0, neginf=0.0)
+
+    h, w = mag_f32.shape[:2]
+    if h == 0 or w == 0:
+        empty_u8 = np.empty((h, w), dtype=np.uint8)
+        return empty_u8, empty_u8.copy(), mag_f32
+
+    mag_min = float(mag_f32.min())
+    mag_max = float(mag_f32.max())
+    if mag_max <= 1e-6:
+        magnitude_normalized = np.zeros((h, w), dtype=np.uint8)
+    elif (mag_max - mag_min) <= 1e-6:
+        # Uniform non-zero motion across the whole frame: OpenCV NORM_MINMAX
+        # maps constant arrays to 0, which would render uniform motion black.
+        magnitude_normalized = np.full((h, w), 255, dtype=np.uint8)
+    else:
+        magnitude_normalized = np.clip(
+            cv2.normalize(mag_f32, None, 0, 255, cv2.NORM_MINMAX), 0, 255
+        ).astype(np.uint8)
+    angle_half = np.clip(ang_f32 * 0.5, 0, 179).astype(np.uint8)
+    return angle_half, magnitude_normalized, mag_f32
+
+
+def flow_polar_to_hsv_bgr(
+    magnitude: np.ndarray,
+    angle: np.ndarray,
+    *,
+    angle_in_degrees: bool = True,
+) -> np.ndarray:
+    """Convert polar flow `(magnitude, angle)` into a `uint8` BGR HSV visualization."""
+    ang_deg = (
+        np.asarray(angle, dtype=np.float32)
+        if angle_in_degrees
+        else np.asarray(angle, dtype=np.float32) * np.float32(180.0 / np.pi)
+    )
+    angle_half, magnitude_normalized, _ = _normalize_flow_polar_u8(magnitude, ang_deg)
+    h, w = angle_half.shape[:2]
+    hsv_u8 = np.empty((h, w, 3), dtype=np.uint8)
+    hsv_u8[..., 0] = angle_half
+    hsv_u8[..., 1] = 255
+    hsv_u8[..., 2] = magnitude_normalized
+    if h == 0 or w == 0:
+        return hsv_u8
+    return cv2.cvtColor(hsv_u8, cv2.COLOR_HSV2BGR)
+
+
 def flow_to_hsv_map(flow: np.ndarray) -> np.ndarray:
     """
     Build the `(H, W, 3)` float32 flow summary map used by Annolid pipelines:
@@ -875,29 +988,14 @@ def flow_to_hsv_map(flow: np.ndarray) -> np.ndarray:
     magnitude, angle_deg = cv2.cartToPolar(
         flow_f32[..., 0], flow_f32[..., 1], angleInDegrees=True
     )
-    if not np.isfinite(magnitude).all():
-        magnitude = np.nan_to_num(magnitude, nan=0.0, posinf=0.0, neginf=0.0)
-    if not np.isfinite(angle_deg).all():
-        angle_deg = np.nan_to_num(angle_deg, nan=0.0, posinf=0.0, neginf=0.0)
-
-    mag_min = float(magnitude.min())
-    mag_max = float(magnitude.max())
-    if mag_max <= 1e-6:
-        magnitude_normalized = np.zeros((orig_h, orig_w), dtype=np.uint8)
-    elif (mag_max - mag_min) <= 1e-6:
-        # Uniform non-zero motion across the whole frame: OpenCV NORM_MINMAX
-        # maps constant arrays to 0, which would render uniform motion black.
-        magnitude_normalized = np.full((orig_h, orig_w), 255, dtype=np.uint8)
-    else:
-        magnitude_normalized = np.clip(
-            cv2.normalize(magnitude, None, 0, 255, cv2.NORM_MINMAX), 0, 255
-        ).astype(np.uint8)
-    angle_half = np.clip(angle_deg * 0.5, 0, 179).astype(np.uint8)
+    angle_half, magnitude_normalized, clean_mag = _normalize_flow_polar_u8(
+        magnitude, angle_deg
+    )
 
     flow_hsv = np.empty((orig_h, orig_w, 3), dtype=np.float32)
     flow_hsv[..., 0] = angle_half
     flow_hsv[..., 1] = magnitude_normalized
-    flow_hsv[..., 2] = magnitude
+    flow_hsv[..., 2] = clean_mag
     return flow_hsv
 
 

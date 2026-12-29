@@ -5,23 +5,38 @@ import math
 import os
 import tempfile
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import cv2
 import numpy as np
-import pandas as pd
-import pycocotools.mask as mask_util
 
 from annolid.core.media.timing import FrameTimestamps, load_frame_timestamps_csv
 from annolid.motion.optical_flow import (
     compute_mask_motion_index,
     compute_optical_flow_field,
+    flow_polar_to_hsv_bgr,
     normalize_optical_flow_backend,
+    to_grayscale,
 )
 from annolid.utils import draw
-from annolid.utils.devices import clear_device_cache
+from annolid.utils.devices import clear_device_cache, resolve_torch_device
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 logger = logging.getLogger(__name__)
+
+
+def _require_pandas():
+    import pandas as pd
+
+    return pd
+
+
+def _require_mask_util():
+    import pycocotools.mask as mask_util
+
+    return mask_util
 
 
 def _parse_rle_mask(raw_mask: Any) -> Optional[dict[str, Any]]:
@@ -104,6 +119,7 @@ class FreezingAnalyzer:
         self._zone_file: Optional[Path] = (
             Path(zone_file).expanduser().resolve() if zone_file is not None else None
         )
+        pd = _require_pandas()
         if tracking_results:
             self.tracking_results = pd.read_csv(tracking_results).drop(
                 columns=["Unnamed: 0"], errors="ignore"
@@ -114,12 +130,14 @@ class FreezingAnalyzer:
         self.motion_values: list[tuple[Any, Any, float, float, int]] = []
 
     def instances(self, frame_number: int) -> pd.DataFrame:
+        pd = _require_pandas()
         df = self.tracking_results
         if df is None or df.empty or "frame_number" not in df.columns:
             return pd.DataFrame()
         return df[df.frame_number == frame_number]
 
     def _build_frame_groups(self) -> dict[int, pd.DataFrame]:
+        pd = _require_pandas()
         df = self.tracking_results
         if df is None or df.empty or "frame_number" not in df.columns:
             return {}
@@ -174,13 +192,13 @@ class FreezingAnalyzer:
             try:
                 model_device = next(self.motion_model.parameters()).device
             except StopIteration:
-                model_device = torch.device(
-                    "cuda" if torch.cuda.is_available() else "cpu"
+                model_device = resolve_torch_device(
+                    device, fallback_to_auto=True, torch_module=torch
                 )
-            prev_c = np.ascontiguousarray(prev)
-            cur_c = np.ascontiguousarray(cur)
-            moving_image = torch.from_numpy(prev_c).unsqueeze(0).unsqueeze(0).float()
-            fixed_image = torch.from_numpy(cur_c).unsqueeze(0).unsqueeze(0).float()
+            prev_c = to_grayscale(prev, dtype=np.float32)
+            cur_c = to_grayscale(cur, dtype=np.float32)
+            moving_image = torch.from_numpy(prev_c).unsqueeze(0).unsqueeze(0)
+            fixed_image = torch.from_numpy(cur_c).unsqueeze(0).unsqueeze(0)
 
             def _infer_on(target_device: torch.device) -> torch.Tensor:
                 with torch.inference_mode():
@@ -289,6 +307,7 @@ class FreezingAnalyzer:
         if mask_x is None or mask_y is None:
             return 0.0
         try:
+            mask_util = _require_mask_util()
             return float(mask_util.iou([mask_x], [mask_y], [False]).flatten()[0])
         except Exception:
             logger.debug("Failed computing mask IoU for motion row", exc_info=True)
@@ -306,6 +325,7 @@ class FreezingAnalyzer:
         progress_callback: Optional[Callable[[int, int, str], None]] = None,
         cancel_check: Optional[Callable[[], bool]] = None,
     ) -> pd.DataFrame:
+        pd = _require_pandas()
         self.motion_values = []
         self.last_motion_csv_path = None
         self.last_motion_video_path = None
@@ -367,9 +387,6 @@ class FreezingAnalyzer:
                 )
 
             render_visuals = bool(write_video or show_window)
-            hsv = np.zeros_like(frame1) if render_visuals else None
-            if hsv is not None:
-                hsv[..., 1] = 255
 
             should_load_deep = bool(deep) or pretrained_model is not None
             if should_load_deep:
@@ -492,18 +509,11 @@ class FreezingAnalyzer:
                 if active_exclusion_mask is not None:
                     mag = np.where(active_exclusion_mask, 0.0, mag)
 
-                bgr = None
-                if render_visuals and hsv is not None:
-                    hsv[..., 0] = np.clip(ang * 180.0 / np.pi / 2.0, 0, 179)
-                    mag_max = float(mag.max()) if mag.size else 0.0
-                    mag_min = float(mag.min()) if mag.size else 0.0
-                    if mag_max <= 1e-6:
-                        hsv[..., 2] = 0
-                    elif (mag_max - mag_min) <= 1e-6:
-                        hsv[..., 2] = 255
-                    else:
-                        hsv[..., 2] = cv2.normalize(mag, None, 0, 255, cv2.NORM_MINMAX)
-                    bgr = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
+                bgr = (
+                    flow_polar_to_hsv_bgr(mag, ang, angle_in_degrees=False)
+                    if render_visuals
+                    else None
+                )
 
                 seen_instances: set[Any] = set()
                 for _index, _row in df_prvs_cur.iterrows():
@@ -518,6 +528,7 @@ class FreezingAnalyzer:
                     decoded_mask = None
                     if parsed_mask is not None:
                         try:
+                            mask_util = _require_mask_util()
                             decoded_mask = mask_util.decode(parsed_mask)[:, :]
                             if (
                                 active_exclusion_mask is not None
@@ -727,6 +738,7 @@ def summarize_freezing_bouts(
     min_bout_duration_s: float = 0.5,
 ) -> dict[str, Any]:
     """Summarize freezing bouts using exact per-frame hardware timestamps when provided."""
+    pd = _require_pandas()
     if motion_df is None or motion_df.empty or "freezing" not in motion_df.columns:
         return {"instances": {}, "total_bouts": 0}
     ts_obj: Optional[FrameTimestamps] = None

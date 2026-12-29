@@ -3,7 +3,16 @@
 from __future__ import annotations
 
 import math
-from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import (
+    TYPE_CHECKING,
+    Callable,
+    Dict,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 import cv2
 import numpy as np
@@ -16,10 +25,9 @@ from annolid.tracking.dino_keypoint_types import (
     PixelFlowEstimate,
     PixelRefineOptions,
 )
-from annolid.tracking.gaussian_region import (
-    GaussianPixelTemplate,
-    match_gaussian_pixel_template_oriented,
-)
+
+if TYPE_CHECKING:
+    from annolid.tracking.gaussian_region import GaussianPixelTemplate
 
 __all__ = [
     "apply_pixel_flow_refinement",
@@ -60,31 +68,33 @@ def compute_dense_optical_flow(
     )
 
 
-def track_pixel_flow_batch(
+def _run_lk_pixel_flow(
     prev_gray: Optional[np.ndarray],
     frame_gray: Optional[np.ndarray],
-    tracks: Sequence[KeypointTrack],
+    points_xy: Sequence[Tuple[float, float]],
     options: PixelRefineOptions,
-) -> Dict[str, Optional[PixelFlowEstimate]]:
-    """Run batched Lucas-Kanade optical flow across all active keypoint tracks."""
-    out: Dict[str, Optional[PixelFlowEstimate]] = {t.key: None for t in tracks}
+) -> List[Optional[PixelFlowEstimate]]:
+    """Run Lucas-Kanade optical flow over one or more `(x, y)` points with gating."""
+    results: List[Optional[PixelFlowEstimate]] = [None] * len(points_xy)
     if (
         not options.enabled
         or prev_gray is None
         or frame_gray is None
         or prev_gray.shape != frame_gray.shape
+        or not points_xy
     ):
-        return out
-    height, width = frame_gray.shape[:2]
-    valid_tracks: List[Tuple[str, float, float]] = []
-    for trk in tracks:
-        x, y = float(trk.last_position[0]), float(trk.last_position[1])
-        if 0.0 <= x < width and 0.0 <= y < height:
-            valid_tracks.append((trk.key, x, y))
-    if not valid_tracks:
-        return out
+        return results
 
-    prev_pts = np.array([[[x, y]] for _, x, y in valid_tracks], dtype=np.float32)
+    height, width = frame_gray.shape[:2]
+    valid_entries: List[Tuple[int, float, float]] = []
+    for idx, (raw_x, raw_y) in enumerate(points_xy):
+        x, y = float(raw_x), float(raw_y)
+        if 0.0 <= x < width and 0.0 <= y < height:
+            valid_entries.append((idx, x, y))
+    if not valid_entries:
+        return results
+
+    prev_pts = np.array([[[x, y]] for _, x, y in valid_entries], dtype=np.float32)
     next_pts, status, err = cv2.calcOpticalFlowPyrLK(
         prev_gray,
         frame_gray,
@@ -99,16 +109,16 @@ def track_pixel_flow_batch(
         ),
     )
     if next_pts is None or status is None:
-        return out
+        return results
 
     next_xy = next_pts.reshape(-1, 2)
     status_flat = status.reshape(-1)
     err_flat = err.reshape(-1) if err is not None else None
-    for idx, (key, x, y) in enumerate(valid_tracks):
-        if int(status_flat[idx]) != 1:
+    for out_pos, (orig_idx, x, y) in enumerate(valid_entries):
+        if int(status_flat[out_pos]) != 1:
             continue
-        nx = float(next_xy[idx, 0])
-        ny = float(next_xy[idx, 1])
+        nx = float(next_xy[out_pos, 0])
+        ny = float(next_xy[out_pos, 1])
         if not (math.isfinite(nx) and math.isfinite(ny)):
             continue
         if not (0.0 <= nx < width and 0.0 <= ny < height):
@@ -118,13 +128,29 @@ def track_pixel_flow_batch(
             continue
         error = 0.0
         if err_flat is not None:
-            error = float(err_flat[idx])
+            error = float(err_flat[out_pos])
             if not math.isfinite(error):
                 continue
             if options.max_error > 0.0 and error > options.max_error:
                 continue
-        out[key] = PixelFlowEstimate(xy=(nx, ny), error=error)
-    return out
+        results[orig_idx] = PixelFlowEstimate(xy=(nx, ny), error=error)
+    return results
+
+
+def track_pixel_flow_batch(
+    prev_gray: Optional[np.ndarray],
+    frame_gray: Optional[np.ndarray],
+    tracks: Sequence[KeypointTrack],
+    options: PixelRefineOptions,
+) -> Dict[str, Optional[PixelFlowEstimate]]:
+    """Run batched Lucas-Kanade optical flow across all active keypoint tracks."""
+    estimates = _run_lk_pixel_flow(
+        prev_gray,
+        frame_gray,
+        [(float(t.last_position[0]), float(t.last_position[1])) for t in tracks],
+        options,
+    )
+    return {trk.key: est for trk, est in zip(tracks, estimates)}
 
 
 def track_pixel_flow(
@@ -134,53 +160,7 @@ def track_pixel_flow(
     options: PixelRefineOptions,
 ) -> Optional[PixelFlowEstimate]:
     """Run single-point Lucas-Kanade optical flow from ``prev_gray`` to ``frame_gray``."""
-    if not options.enabled:
-        return None
-    if prev_gray is None or frame_gray is None:
-        return None
-    if prev_gray.shape != frame_gray.shape:
-        return None
-    height, width = frame_gray.shape[:2]
-    x, y = float(xy[0]), float(xy[1])
-    if not (0.0 <= x < width and 0.0 <= y < height):
-        return None
-
-    prev_pts = np.array([[[x, y]]], dtype=np.float32)
-    next_pts, status, err = cv2.calcOpticalFlowPyrLK(
-        prev_gray,
-        frame_gray,
-        prev_pts,
-        None,
-        winSize=(options.window, options.window),
-        maxLevel=2,
-        criteria=(
-            cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT,
-            20,
-            0.03,
-        ),
-    )
-    if next_pts is None or status is None or int(status.reshape(-1)[0]) != 1:
-        return None
-
-    nx = float(next_pts.reshape(-1, 2)[0][0])
-    ny = float(next_pts.reshape(-1, 2)[0][1])
-    if not (math.isfinite(nx) and math.isfinite(ny)):
-        return None
-    if not (0.0 <= nx < width and 0.0 <= ny < height):
-        return None
-
-    jump = math.hypot(nx - x, ny - y)
-    if options.max_jump_px > 0.0 and jump > options.max_jump_px:
-        return None
-
-    error = 0.0
-    if err is not None:
-        error = float(err.reshape(-1)[0])
-        if not math.isfinite(error):
-            return None
-        if options.max_error > 0.0 and error > options.max_error:
-            return None
-    return PixelFlowEstimate(xy=(nx, ny), error=error)
+    return _run_lk_pixel_flow(prev_gray, frame_gray, [xy], options)[0]
 
 
 def estimate_frame_motion(
@@ -360,6 +340,10 @@ def apply_pixel_region_template_refinement(
     elif track is not None:
         preferred_angle = float(track.last_template_angle_rad)
         angle_penalty = 0.025
+
+    from annolid.tracking.gaussian_region import (
+        match_gaussian_pixel_template_oriented,
+    )
 
     match = match_gaussian_pixel_template_oriented(
         frame_gray,

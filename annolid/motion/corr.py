@@ -2,7 +2,7 @@
 RAFT: Recurrent All Pairs Field Transforms for Optical Flow
 ECCV 2020
 Zachary Teed and Jia Deng
-https://github.com/princeton-vl/RAFT/blob/master/core/extractor.py
+https://github.com/princeton-vl/RAFT/blob/master/core/corr.py
 """
 
 import math
@@ -14,7 +14,7 @@ try:
     import alt_cuda_corr
 except ImportError:
     # alt_cuda_corr is not compiled
-    pass
+    alt_cuda_corr = None
 
 
 class CorrBlock:
@@ -75,6 +75,10 @@ class CorrBlock:
 
 class AlternateCorrBlock:
     def __init__(self, fmap1, fmap2, num_levels=4, radius=4):
+        if alt_cuda_corr is None:
+            raise ImportError(
+                "AlternateCorrBlock requires the compiled 'alt_cuda_corr' CUDA extension."
+            )
         self.num_levels = num_levels
         self.radius = radius
 

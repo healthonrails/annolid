@@ -97,8 +97,14 @@ def flow_uv_to_colors(u, v, convert_to_bgr=False):
     """
     u = np.nan_to_num(np.asarray(u, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
     v = np.nan_to_num(np.asarray(v, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    if u.ndim != 2 or v.ndim != 2 or u.shape != v.shape:
+        raise ValueError(
+            f"Expected 2D u and v arrays with matching shapes, got {u.shape} and {v.shape}"
+        )
 
     flow_image = np.empty((u.shape[0], u.shape[1], 3), np.uint8)
+    if u.size == 0:
+        return flow_image
     colorwheel = _get_cached_colorwheel()  # shape [55x3]
     ncols = colorwheel.shape[0]
     rad = np.hypot(u, v)
@@ -134,11 +140,16 @@ def flow_to_image(flow_uv, clip_flow=None, convert_to_bgr=False):
     Returns:
         np.ndarray: Flow visualization image of shape [H,W,3]
     """
-    assert flow_uv.ndim == 3, "input flow must have three dimensions"
-    assert flow_uv.shape[2] == 2, "input flow must have shape [H,W,2]"
-    flow_uv = np.nan_to_num(
-        np.asarray(flow_uv, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0
-    )
+    flow_uv = np.asarray(flow_uv, dtype=np.float32)
+    if flow_uv.ndim != 3:
+        raise ValueError(
+            f"Input flow must have three dimensions (H, W, 2), got shape {flow_uv.shape}"
+        )
+    if flow_uv.shape[2] != 2:
+        raise ValueError(
+            f"Input flow must have shape (H, W, 2), got shape {flow_uv.shape}"
+        )
+    flow_uv = np.nan_to_num(flow_uv, nan=0.0, posinf=0.0, neginf=0.0)
     if clip_flow is not None:
         bound = abs(float(clip_flow))
         flow_uv = np.clip(flow_uv, -bound, bound)

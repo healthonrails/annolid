@@ -1,48 +1,77 @@
-from __future__ import print_function, division
+from __future__ import annotations
 
+from collections.abc import Callable, Iterable, Iterator
 import logging
+from pathlib import Path
+from typing import Any
 
 import cv2
+import numpy as np
 import torch
-
 from torch.utils.data import DataLoader, IterableDataset
 
 logger = logging.getLogger(__name__)
 
 
 class VideoFrameDataset(IterableDataset):
-    """Video Frame dataset."""
+    """Iterable dataset yielding consecutive ``(previous_frame, current_frame)`` pairs."""
 
-    def __init__(self, video_file, root_dir=None, transform=None, device=None):
+    convert_bgr_to_rgb: bool = False
+
+    def __init__(
+        self,
+        video_file: str | Path,
+        root_dir: str | Path | None = None,
+        transform: Callable[[np.ndarray], Any] | None = None,
+        device: str | torch.device | None = None,
+        *,
+        convert_bgr_to_rgb: bool = False,
+    ) -> None:
         """
         Args:
-            video_file (string): Path to the video file.
-            root_dir (string): Directory with all the videos.
-            transform (callable, optional): Optional transform to be applied
-                on a sample.
-            device (string | torch.device, optional): Target torch device for
-                ``transform_frame``. Defaults to CPU.
+            video_file: Path to the video file.
+            root_dir: Optional directory containing the videos.
+            transform: Optional callable applied to each yielded frame.
+            device: Target torch device for ``transform_frame``. Defaults to CPU.
+            convert_bgr_to_rgb: When True, convert decoded BGR frames to RGB.
         """
-        self.video_file = video_file
+        self.video_file = str(video_file)
         self.root_dir = root_dir
         self.transform = transform
+        self.convert_bgr_to_rgb = bool(convert_bgr_to_rgb)
         self.device = (
             torch.device(device) if device is not None else torch.device("cpu")
         )
-        self.cap = cv2.VideoCapture(self.video_file)
+        self.cap: cv2.VideoCapture | None = cv2.VideoCapture(self.video_file)
 
-    def fps(self, cap):
+    def fps(self, cap: cv2.VideoCapture | None) -> int:
+        if cap is None:
+            return 0
         return round(cap.get(cv2.CAP_PROP_FPS))
 
-    def frame_width(self, cap):
+    def frame_width(self, cap: cv2.VideoCapture | None) -> int:
+        if cap is None:
+            return 0
         return round(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
 
-    def frame_height(self, cap):
+    def frame_height(self, cap: cv2.VideoCapture | None) -> int:
+        if cap is None:
+            return 0
         return round(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
 
-    def save(self, out_path, fps, frame_width, frame_height, frames=None):
+    def save(
+        self,
+        out_path: str | Path,
+        fps: float,
+        frame_width: int,
+        frame_height: int,
+        frames: Iterable[np.ndarray | None] | None = None,
+    ) -> None:
         writer = cv2.VideoWriter(
-            out_path, cv2.VideoWriter_fourcc(*"mp4v"), fps, (frame_width, frame_height)
+            str(out_path),
+            cv2.VideoWriter_fourcc(*"mp4v"),
+            fps,
+            (frame_width, frame_height),
         )
         try:
             if frames is not None:
@@ -59,50 +88,51 @@ class VideoFrameDataset(IterableDataset):
         finally:
             writer.release()
 
-    def transform_frame(self, frames, transform, device=None):
+    def transform_frame(
+        self,
+        frames: Iterable[np.ndarray],
+        transform: Callable[[torch.Tensor], Any],
+        device: str | torch.device | None = None,
+    ) -> tuple[list[torch.Tensor], Any]:
         target_device = torch.device(device) if device is not None else self.device
         with torch.inference_mode():
-            frames = [
+            frame_tensors = [
                 torch.from_numpy(frame).to(target_device).float() for frame in frames
             ]
-            return frames, transform(torch.stack(frames, 0))
+            return frame_tensors, transform(torch.stack(frame_tensors, 0))
 
-    def __iter__(self):
+    def _prepare_frame(self, frame: np.ndarray) -> np.ndarray:
+        if getattr(self, "convert_bgr_to_rgb", False):
+            return cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        return frame
+
+    def __iter__(self) -> Iterator[tuple[Any, Any]]:
         cap = self.cap
         if cap is None or not cap.isOpened():
             return
         cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-        ret, old_frame = cap.read()
-        if not ret or old_frame is None:
+        ret, raw_old_frame = cap.read()
+        if not ret or raw_old_frame is None:
             return
+        old_frame = self._prepare_frame(raw_old_frame)
 
         num_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        if num_frames > 0:
-            for _ in range(num_frames - 1):
-                ret, frame = cap.read()
-                if not ret or frame is None:
-                    break
-                if self.transform:
-                    x = self.transform(old_frame)
-                    y = self.transform(frame)
-                else:
-                    x = old_frame
-                    y = frame
-                old_frame = frame.copy()
-                yield x, y
-        else:
-            while True:
-                ret, frame = cap.read()
-                if not ret or frame is None:
-                    break
-                if self.transform:
-                    x = self.transform(old_frame)
-                    y = self.transform(frame)
-                else:
-                    x = old_frame
-                    y = frame
-                old_frame = frame.copy()
-                yield x, y
+        max_pairs = num_frames - 1 if num_frames > 0 else None
+        emitted = 0
+        while max_pairs is None or emitted < max_pairs:
+            ret, raw_frame = cap.read()
+            if not ret or raw_frame is None:
+                break
+            frame = self._prepare_frame(raw_frame)
+            if self.transform:
+                x = self.transform(old_frame)
+                y = self.transform(frame)
+            else:
+                x = old_frame
+                y = frame
+            old_frame = frame.copy()
+            emitted += 1
+            yield x, y
 
     def close(self) -> None:
         cap = getattr(self, "cap", None)
@@ -113,23 +143,31 @@ class VideoFrameDataset(IterableDataset):
             except (cv2.error, OSError, RuntimeError, AttributeError):
                 logger.debug("Failed releasing VideoCapture handle", exc_info=True)
 
-    def __enter__(self):
+    def __enter__(self) -> VideoFrameDataset:
         return self
 
-    def __exit__(self, exc_type, exc_value, traceback):
+    def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
         self.close()
 
-    def __del__(self):
+    def __del__(self) -> None:
         self.close()
 
 
-def moving_fixed_frame_generator(video_file):
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    with VideoFrameDataset(video_file, device=device) as video_dataset:
+def moving_fixed_frame_generator(
+    video_file: str | Path,
+    *,
+    device: str | torch.device | None = None,
+) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
+    from annolid.utils.devices import resolve_torch_device
+
+    resolved_device = resolve_torch_device(
+        device, fallback_to_auto=True, torch_module=torch
+    )
+    with VideoFrameDataset(video_file, device=resolved_device) as video_dataset:
         loader = DataLoader(video_dataset, batch_size=1)
         for moving, fixed in loader:
             # Generate the moving images and convert them to tensors.
             moving_image, input_fixed = moving.unsqueeze(0), fixed.unsqueeze(0)
-            input_moving = moving_image.to(device).float()
-            input_fixed = input_fixed.to(device).float()
+            input_moving = moving_image.to(resolved_device).float()
+            input_fixed = input_fixed.to(resolved_device).float()
             yield input_moving, input_fixed

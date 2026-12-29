@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import numpy as np
-import torch
 
 from annolid.tracking.configuration import CutieDinoTrackerConfig
+
+if TYPE_CHECKING:
+    import torch
 
 __all__ = [
     "BodyPrior",

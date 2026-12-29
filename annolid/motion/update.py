@@ -12,7 +12,7 @@ import torch.nn.functional as F
 
 class FlowHead(nn.Module):
     def __init__(self, input_dim=128, hidden_dim=256):
-        super(FlowHead, self).__init__()
+        super().__init__()
         self.conv1 = nn.Conv2d(input_dim, hidden_dim, 3, padding=1)
         self.conv2 = nn.Conv2d(hidden_dim, 2, 3, padding=1)
         self.relu = nn.ReLU(inplace=True)
@@ -21,27 +21,28 @@ class FlowHead(nn.Module):
         return self.conv2(self.relu(self.conv1(x)))
 
 
+def _gru_step(h, x, convz, convr, convq):
+    hx = torch.cat([h, x], dim=1)
+    z = torch.sigmoid(convz(hx))
+    r = torch.sigmoid(convr(hx))
+    q = torch.tanh(convq(torch.cat([r * h, x], dim=1)))
+    return (1 - z) * h + z * q
+
+
 class ConvGRU(nn.Module):
     def __init__(self, hidden_dim=128, input_dim=192 + 128):
-        super(ConvGRU, self).__init__()
+        super().__init__()
         self.convz = nn.Conv2d(hidden_dim + input_dim, hidden_dim, 3, padding=1)
         self.convr = nn.Conv2d(hidden_dim + input_dim, hidden_dim, 3, padding=1)
         self.convq = nn.Conv2d(hidden_dim + input_dim, hidden_dim, 3, padding=1)
 
     def forward(self, h, x):
-        hx = torch.cat([h, x], dim=1)
-
-        z = torch.sigmoid(self.convz(hx))
-        r = torch.sigmoid(self.convr(hx))
-        q = torch.tanh(self.convq(torch.cat([r * h, x], dim=1)))
-
-        h = (1 - z) * h + z * q
-        return h
+        return _gru_step(h, x, self.convz, self.convr, self.convq)
 
 
 class SepConvGRU(nn.Module):
     def __init__(self, hidden_dim=128, input_dim=192 + 128):
-        super(SepConvGRU, self).__init__()
+        super().__init__()
         self.convz1 = nn.Conv2d(
             hidden_dim + input_dim, hidden_dim, (1, 5), padding=(0, 2)
         )
@@ -64,25 +65,14 @@ class SepConvGRU(nn.Module):
 
     def forward(self, h, x):
         # horizontal
-        hx = torch.cat([h, x], dim=1)
-        z = torch.sigmoid(self.convz1(hx))
-        r = torch.sigmoid(self.convr1(hx))
-        q = torch.tanh(self.convq1(torch.cat([r * h, x], dim=1)))
-        h = (1 - z) * h + z * q
-
+        h = _gru_step(h, x, self.convz1, self.convr1, self.convq1)
         # vertical
-        hx = torch.cat([h, x], dim=1)
-        z = torch.sigmoid(self.convz2(hx))
-        r = torch.sigmoid(self.convr2(hx))
-        q = torch.tanh(self.convq2(torch.cat([r * h, x], dim=1)))
-        h = (1 - z) * h + z * q
-
-        return h
+        return _gru_step(h, x, self.convz2, self.convr2, self.convq2)
 
 
 class SmallMotionEncoder(nn.Module):
     def __init__(self, args):
-        super(SmallMotionEncoder, self).__init__()
+        super().__init__()
         cor_planes = args.corr_levels * (2 * args.corr_radius + 1) ** 2
         self.convc1 = nn.Conv2d(cor_planes, 96, 1, padding=0)
         self.convf1 = nn.Conv2d(2, 64, 7, padding=3)
@@ -100,7 +90,7 @@ class SmallMotionEncoder(nn.Module):
 
 class BasicMotionEncoder(nn.Module):
     def __init__(self, args):
-        super(BasicMotionEncoder, self).__init__()
+        super().__init__()
         cor_planes = args.corr_levels * (2 * args.corr_radius + 1) ** 2
         self.convc1 = nn.Conv2d(cor_planes, 256, 1, padding=0)
         self.convc2 = nn.Conv2d(256, 192, 3, padding=1)
@@ -121,7 +111,7 @@ class BasicMotionEncoder(nn.Module):
 
 class SmallUpdateBlock(nn.Module):
     def __init__(self, args, hidden_dim=96):
-        super(SmallUpdateBlock, self).__init__()
+        super().__init__()
         self.encoder = SmallMotionEncoder(args)
         self.gru = ConvGRU(hidden_dim=hidden_dim, input_dim=82 + 64)
         self.flow_head = FlowHead(hidden_dim, hidden_dim=128)
@@ -137,7 +127,7 @@ class SmallUpdateBlock(nn.Module):
 
 class BasicUpdateBlock(nn.Module):
     def __init__(self, args, hidden_dim=128, input_dim=128):
-        super(BasicUpdateBlock, self).__init__()
+        super().__init__()
         self.args = args
         self.encoder = BasicMotionEncoder(args)
         self.gru = SepConvGRU(hidden_dim=hidden_dim, input_dim=128 + hidden_dim)

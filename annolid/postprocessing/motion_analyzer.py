@@ -5,39 +5,22 @@ from contextlib import nullcontext
 import math
 import os
 from pathlib import Path
-import tempfile
 from typing import Any, Dict, Optional
 
 import numpy as np
-import pandas as pd
+
+from annolid.utils.atomic_io import atomic_write_file
+
+
+def _require_pandas():
+    import pandas as pd
+
+    return pd
 
 
 def _save_figure_atomically(fig: Any, output_path: Path, *, dpi: int = 150) -> Path:
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: Optional[Path] = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=str(output_path.parent),
-            prefix=f".{output_path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            tmp_path = Path(handle.name)
-            fig.savefig(handle, format="png", dpi=dpi, bbox_inches="tight")
-            handle.flush()
-            try:
-                os.fsync(handle.fileno())
-            except OSError:
-                pass
-        os.replace(tmp_path, output_path)
-        tmp_path = None
-    finally:
-        if tmp_path is not None:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+    with atomic_write_file(output_path, mode="wb") as handle:
+        fig.savefig(handle, format="png", dpi=dpi, bbox_inches="tight")
     return output_path
 
 
@@ -72,6 +55,7 @@ def analyze_motion_index(
         Summary dictionary with thresholds, state distribution, recommendations,
         and output plot path, or `None` if input data cannot be loaded/analyzed.
     """
+    pd = _require_pandas()
     csv_file = Path(csv_path)
     resting_thresh = max(0.0, float(resting_threshold))
     q_high = float(np.clip(float(high_activity_quantile), 1e-6, 1.0))

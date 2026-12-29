@@ -59,6 +59,9 @@ def forward_interpolate(flow):
     dx = dx[valid]
     dy = dy[valid]
 
+    if x1.size == 0:
+        return torch.zeros((2, ht, wd), dtype=torch.float32)
+
     flow_x = interpolate.griddata(
         (x1, y1), dx, (x0, y0), method="nearest", fill_value=0
     )
@@ -75,11 +78,11 @@ def bilinear_sampler(img, coords, mode="bilinear", mask=False):
     """Wrapper for grid_sample, uses pixel coordinates"""
     H, W = img.shape[-2:]
     xgrid, ygrid = coords.split([1, 1], dim=-1)
-    xgrid = 2 * xgrid / (W - 1) - 1
-    ygrid = 2 * ygrid / (H - 1) - 1
+    xgrid = 2 * xgrid / max(W - 1, 1) - 1
+    ygrid = 2 * ygrid / max(H - 1, 1) - 1
 
     grid = torch.cat([xgrid, ygrid], dim=-1)
-    img = F.grid_sample(img, grid, align_corners=True)
+    img = F.grid_sample(img, grid, mode=mode, align_corners=True)
 
     if mask:
         mask = (xgrid > -1) & (ygrid > -1) & (xgrid < 1) & (ygrid < 1)

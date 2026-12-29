@@ -19,13 +19,12 @@ from __future__ import annotations
 
 import argparse
 import base64
+from contextlib import ExitStack
 import csv
 import gzip
 import io
 import json
-import os
 from pathlib import Path
-import tempfile
 import threading
 from typing import Any, Callable, List, Mapping, Optional, Tuple
 
@@ -44,11 +43,17 @@ from annolid.motion.optical_flow import (
     resolve_optical_flow_backend_flags,
 )
 from annolid.utils import draw
+from annolid.utils.atomic_io import atomic_write_file
+from annolid.utils.logger import logger
 
 DEFAULT_FLOW_GZIP_COMPRESSLEVEL = 3
 _PERCENTILE_MAX_SAMPLES = 65536
 _MIN_STABLE_MAG_SCALE = 1e-3
 _MAX_DECOMPRESSED_COMPONENT_BYTES = 128 * 1024 * 1024  # 128 MiB cap per component
+
+
+class _FlowRunCancelled(Exception):
+    """Internal sentinel used to abort atomic NDJSON promotion on cooperative stop."""
 
 
 def _decompress_gzip_bounded(payload: bytes, max_bytes: int) -> bytes:
@@ -189,6 +194,16 @@ def _rgb_to_rgba_overlay(
     else:
         rgba[..., 3] = alpha_max
     return rgba
+
+
+def ensure_rgba_overlay(overlay: np.ndarray, *, opacity: int = 70) -> np.ndarray:
+    """Ensure an RGB or RGBA uint8 overlay is a contiguous 4-channel RGBA array."""
+    arr = np.asarray(overlay, dtype=np.uint8)
+    if arr.ndim != 3 or arr.shape[2] < 3:
+        raise ValueError(f"Expected 3- or 4-channel overlay image, got {arr.shape}")
+    if arr.shape[2] == 3:
+        return _rgb_to_rgba_overlay(arr, opacity=opacity)
+    return np.ascontiguousarray(arr[..., :4], dtype=np.uint8)
 
 
 def flow_to_quiver_rgba(
@@ -379,6 +394,9 @@ def decode_flow_component(
             if shape:
                 arr = arr.reshape(tuple(int(s) for s in shape))
         except Exception:
+            logger.debug(
+                "Failed decoding compressed optical-flow component.", exc_info=True
+            )
             return None
     else:
         if values is None:
@@ -386,6 +404,9 @@ def decode_flow_component(
         try:
             arr = np.asarray(values, dtype=np_dtype)
         except Exception:
+            logger.debug(
+                "Failed coercing legacy optical-flow component values.", exc_info=True
+            )
             return None
 
     if arr.ndim != 2 or arr.size == 0:
@@ -424,6 +445,7 @@ def decode_flow_component(
             out = cv2.resize(out, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
         return np.ascontiguousarray(out, dtype=np.float32)
     except Exception:
+        logger.debug("Failed reconstructing optical-flow component.", exc_info=True)
         return None
 
 
@@ -445,6 +467,7 @@ def decode_flow_record(record: Mapping[str, Any]) -> Optional[np.ndarray]:
             return None
         return np.stack((dx, dy), axis=-1).astype(np.float32, copy=False)
     except Exception:
+        logger.debug("Failed decoding optical-flow NDJSON record.", exc_info=True)
         return None
 
 
@@ -485,13 +508,6 @@ def _build_flow_record(
         "frame_index": int(frame_index),
         "video_name": video_name,
     }
-
-
-def _append_flow_ndjson(ndjson_path: Path, record: dict) -> None:
-    ndjson_path.parent.mkdir(parents=True, exist_ok=True)
-    with ndjson_path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(record))
-        fh.write("\n")
 
 
 def process_video_flow(
@@ -572,222 +588,180 @@ def process_video_flow(
 
     stats: List[Tuple[int, float, float, float]] = []
     ndjson_path = Path(save_ndjson) if save_ndjson else None
-    ndjson_tmp_path: Optional[Path] = None
-    ndjson_fh = None
     completed_cleanly = False
-    cancelled = False
     processed = 0
 
     try:
-        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-        effective_end_idx: Optional[int] = req_end_idx
-        if total_frames > 0:
-            last_valid = total_frames - 1
-            effective_end_idx = (
-                min(effective_end_idx, last_valid)
-                if effective_end_idx is not None
-                else last_valid
-            )
+        with ExitStack() as stack:
+            stack.callback(cap.release)
 
-        if effective_end_idx is not None and effective_end_idx > start_idx:
-            step_span = effective_end_idx - start_idx
-            total_flows = max(1, step_span // sample_stride)
-        elif total_frames > 1 and effective_end_idx is None:
-            total_flows = max(1, (total_frames - 1 - start_idx) // sample_stride)
-        else:
-            total_flows = 0
+            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            effective_end_idx: Optional[int] = req_end_idx
+            if total_frames > 0:
+                last_valid = total_frames - 1
+                effective_end_idx = (
+                    min(effective_end_idx, last_valid)
+                    if effective_end_idx is not None
+                    else last_valid
+                )
 
-        if ndjson_path is not None:
-            ndjson_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp_fh = tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=str(ndjson_path.parent),
-                prefix=f".{ndjson_path.name}.",
-                suffix=".tmp",
-                delete=False,
-            )
-            ndjson_tmp_path = Path(tmp_fh.name)
-            ndjson_fh = tmp_fh
-
-        if start_idx > 0:
-            if start_idx <= 64:
-                for _ in range(start_idx):
-                    if not cap.grab():
-                        break
+            if effective_end_idx is not None and effective_end_idx > start_idx:
+                step_span = effective_end_idx - start_idx
+                total_flows = max(1, step_span // sample_stride)
+            elif total_frames > 1 and effective_end_idx is None:
+                total_flows = max(1, (total_frames - 1 - start_idx) // sample_stride)
             else:
-                cap.set(cv2.CAP_PROP_POS_FRAMES, start_idx)
+                total_flows = 0
 
-        ret, prev_frame = cap.read()
-        frame_idx = start_idx
-        mag_scale: Optional[float] = None
-        ema_alpha = 0.9  # higher -> slower adaptation
-        video_name = Path(video_path).name
-        viz_mode = str(visualization or "quiver").strip().lower()
-        smooth_k = int(max(1, smooth_kernel))
-        if smooth_k % 2 == 0:
-            smooth_k += 1
+            ndjson_fh = (
+                stack.enter_context(
+                    atomic_write_file(ndjson_path, mode="w", encoding="utf-8")
+                )
+                if ndjson_path is not None
+                else None
+            )
 
-        while ret and prev_frame is not None:
-            if stop_event is not None and stop_event.is_set():
-                cancelled = True
-                break
-            if effective_end_idx is not None and frame_idx >= effective_end_idx:
-                break
+            if start_idx > 0:
+                if start_idx <= 64:
+                    for _ in range(start_idx):
+                        if not cap.grab():
+                            break
+                else:
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, start_idx)
 
-            ret, curr_frame = cap.read()
-            frame_idx += 1
-            if not ret or curr_frame is None:
-                break
-            if effective_end_idx is not None and frame_idx > effective_end_idx:
-                break
-            if (frame_idx - start_idx) % sample_stride != 0:
+            ret, prev_frame = cap.read()
+            frame_idx = start_idx
+            mag_scale: Optional[float] = None
+            ema_alpha = 0.9  # higher -> slower adaptation
+            video_name = Path(video_path).name
+            viz_mode = str(visualization or "quiver").strip().lower()
+            smooth_k = int(max(1, smooth_kernel))
+            if smooth_k % 2 == 0:
+                smooth_k += 1
+
+            while ret and prev_frame is not None:
+                if stop_event is not None and stop_event.is_set():
+                    raise _FlowRunCancelled()
+                if effective_end_idx is not None and frame_idx >= effective_end_idx:
+                    break
+
+                ret, curr_frame = cap.read()
+                frame_idx += 1
+                if not ret or curr_frame is None:
+                    break
+                if effective_end_idx is not None and frame_idx > effective_end_idx:
+                    break
+                if (frame_idx - start_idx) % sample_stride != 0:
+                    prev_frame = curr_frame
+                    continue
+
+                flow = compute_optical_flow_field(
+                    prev_frame,
+                    curr_frame,
+                    scale=scale,
+                    max_dim=max_dim,
+                    use_raft=use_raft_backend,
+                    raft_model=raft_model,
+                    use_torch_farneback=use_torch,
+                    torch_device=torch_device,
+                    farneback_pyr_scale=farneback_pyr_scale,
+                    farneback_levels=farneback_levels,
+                    farneback_winsize=farneback_winsize,
+                    farneback_iterations=farneback_iterations,
+                    farneback_poly_n=farneback_poly_n,
+                    farneback_poly_sigma=farneback_poly_sigma,
+                )
+
+                if smooth and smooth_k > 1:
+                    flow[..., 0] = cv2.GaussianBlur(
+                        flow[..., 0], (smooth_k, smooth_k), 0
+                    )
+                    flow[..., 1] = cv2.GaussianBlur(
+                        flow[..., 1], (smooth_k, smooth_k), 0
+                    )
+
+                # Compute polar magnitude/angle once and reuse across stats, preview, and NDJSON export.
+                ang_deg: Optional[np.ndarray] = None
+                if preview_callback is not None and viz_mode == "hsv":
+                    mag, ang_deg = cv2.cartToPolar(
+                        flow[..., 0], flow[..., 1], angleInDegrees=True
+                    )
+                else:
+                    mag = np.hypot(flow[..., 0], flow[..., 1]).astype(
+                        np.float32, copy=False
+                    )
+                mean_dx, mean_dy, mean_mag = _compute_mean_flow(flow, mag=mag)
+                stats.append((frame_idx, mean_dx, mean_dy, mean_mag))
+                processed += 1
+
+                if preview_callback is not None:
+                    color_max_mag: Optional[float] = None
+                    if viz_mode in {"hsv", "colorwheel"} and stable_hsv and mag.size:
+                        current_p95 = _fast_percentile(mag, 95.0, default=1.0)
+                        clamped_p95 = max(current_p95, _MIN_STABLE_MAG_SCALE)
+                        if mag_scale is None:
+                            mag_scale = clamped_p95
+                        else:
+                            mag_scale = max(
+                                ema_alpha * mag_scale + (1.0 - ema_alpha) * clamped_p95,
+                                _MIN_STABLE_MAG_SCALE,
+                            )
+                        color_max_mag = mag_scale
+
+                    overlay_out = render_flow_overlay(
+                        flow,
+                        visualization=viz_mode,
+                        opacity=opacity,
+                        quiver_step=quiver_step,
+                        quiver_gain=quiver_gain,
+                        max_mag=color_max_mag,
+                        mag=mag,
+                        ang_deg=ang_deg,
+                        as_rgba=bool(preview_as_rgba),
+                        fade_static=bool(fade_static),
+                    )
+                    preview_callback(
+                        {
+                            "overlay": overlay_out,
+                            "frame_index": frame_idx,
+                            "mean_flow": {
+                                "dx": mean_dx,
+                                "dy": mean_dy,
+                                "magnitude": mean_mag,
+                            },
+                        }
+                    )
+                    if stop_event is not None and stop_event.is_set():
+                        raise _FlowRunCancelled()
+
+                if progress_callback and total_flows > 0:
+                    percent = min(int(processed / total_flows * 100), 100)
+                    progress_callback(percent)
+
+                if ndjson_fh is not None:
+                    record = _build_flow_record(
+                        video_name,
+                        frame_idx,
+                        flow,
+                        curr_frame.shape[0],
+                        curr_frame.shape[1],
+                        quantize=quantize,
+                        mag=mag,
+                    )
+                    ndjson_fh.write(json.dumps(record))
+                    ndjson_fh.write("\n")
+
                 prev_frame = curr_frame
-                continue
 
-            flow = compute_optical_flow_field(
-                prev_frame,
-                curr_frame,
-                scale=scale,
-                max_dim=max_dim,
-                use_raft=use_raft_backend,
-                raft_model=raft_model,
-                use_torch_farneback=use_torch,
-                torch_device=torch_device,
-                farneback_pyr_scale=farneback_pyr_scale,
-                farneback_levels=farneback_levels,
-                farneback_winsize=farneback_winsize,
-                farneback_iterations=farneback_iterations,
-                farneback_poly_n=farneback_poly_n,
-                farneback_poly_sigma=farneback_poly_sigma,
-            )
-
-            if smooth and smooth_k > 1:
-                flow[..., 0] = cv2.GaussianBlur(flow[..., 0], (smooth_k, smooth_k), 0)
-                flow[..., 1] = cv2.GaussianBlur(flow[..., 1], (smooth_k, smooth_k), 0)
-
-            # Compute polar magnitude/angle once and reuse across stats, preview, and NDJSON export.
-            ang_deg: Optional[np.ndarray] = None
-            if preview_callback is not None and viz_mode == "hsv":
-                mag, ang_deg = cv2.cartToPolar(
-                    flow[..., 0], flow[..., 1], angleInDegrees=True
-                )
-            else:
-                mag = np.hypot(flow[..., 0], flow[..., 1]).astype(
-                    np.float32, copy=False
-                )
-            mean_dx, mean_dy, mean_mag = _compute_mean_flow(flow, mag=mag)
-            stats.append((frame_idx, mean_dx, mean_dy, mean_mag))
-            processed += 1
-
-            if preview_callback is not None:
-                color_max_mag: Optional[float] = None
-                if viz_mode in {"hsv", "colorwheel"} and stable_hsv and mag.size:
-                    current_p95 = _fast_percentile(mag, 95.0, default=1.0)
-                    clamped_p95 = max(current_p95, _MIN_STABLE_MAG_SCALE)
-                    if mag_scale is None:
-                        mag_scale = clamped_p95
-                    else:
-                        mag_scale = max(
-                            ema_alpha * mag_scale + (1.0 - ema_alpha) * clamped_p95,
-                            _MIN_STABLE_MAG_SCALE,
-                        )
-                    color_max_mag = mag_scale
-
-                overlay_out = render_flow_overlay(
-                    flow,
-                    visualization=viz_mode,
-                    opacity=opacity,
-                    quiver_step=quiver_step,
-                    quiver_gain=quiver_gain,
-                    max_mag=color_max_mag,
-                    mag=mag,
-                    ang_deg=ang_deg,
-                    as_rgba=bool(preview_as_rgba),
-                    fade_static=bool(fade_static),
-                )
-                preview_callback(
-                    {
-                        "overlay": overlay_out,
-                        "frame_index": frame_idx,
-                        "mean_flow": {
-                            "dx": mean_dx,
-                            "dy": mean_dy,
-                            "magnitude": mean_mag,
-                        },
-                    }
-                )
-
-            if progress_callback and total_flows > 0:
-                percent = min(int(processed / total_flows * 100), 100)
-                progress_callback(percent)
-
-            if ndjson_fh is not None:
-                record = _build_flow_record(
-                    video_name,
-                    frame_idx,
-                    flow,
-                    curr_frame.shape[0],
-                    curr_frame.shape[1],
-                    quantize=quantize,
-                    mag=mag,
-                )
-                ndjson_fh.write(json.dumps(record))
-                ndjson_fh.write("\n")
-
-            prev_frame = curr_frame
-
-        completed_cleanly = not cancelled
-    finally:
-        cap.release()
-        if ndjson_fh is not None:
-            if completed_cleanly:
-                ndjson_fh.flush()
-                try:
-                    os.fsync(ndjson_fh.fileno())
-                except OSError:
-                    pass
-            ndjson_fh.close()
-        if ndjson_tmp_path is not None:
-            if completed_cleanly and ndjson_path is not None:
-                os.replace(ndjson_tmp_path, ndjson_path)
-            else:
-                try:
-                    ndjson_tmp_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            completed_cleanly = True
+    except _FlowRunCancelled:
+        completed_cleanly = False
 
     if completed_cleanly and save_csv:
-        csv_path = Path(save_csv)
-        csv_path.parent.mkdir(parents=True, exist_ok=True)
-        csv_tmp_path: Optional[Path] = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                newline="",
-                encoding="utf-8",
-                dir=str(csv_path.parent),
-                prefix=f".{csv_path.name}.",
-                suffix=".tmp",
-                delete=False,
-            ) as f:
-                csv_tmp_path = Path(f.name)
-                writer = csv.writer(f)
-                writer.writerow(["frame", "mean_dx", "mean_dy", "mean_magnitude"])
-                writer.writerows(stats)
-                f.flush()
-                try:
-                    os.fsync(f.fileno())
-                except OSError:
-                    pass
-            os.replace(csv_tmp_path, csv_path)
-            csv_tmp_path = None
-        finally:
-            if csv_tmp_path is not None:
-                try:
-                    csv_tmp_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
+        with atomic_write_file(save_csv, mode="w", encoding="utf-8", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(["frame", "mean_dx", "mean_dy", "mean_magnitude"])
+            writer.writerows(stats)
     if completed_cleanly and progress_callback and processed > 0:
         progress_callback(100)
 

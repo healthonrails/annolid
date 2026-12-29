@@ -19,6 +19,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from annolid.motion.optical_flow import to_grayscale
 from annolid.utils.devices import clear_device_cache
 from annolid.utils.logger import logger
 
@@ -39,23 +40,7 @@ def _to_gray_f32(img: np.ndarray) -> np.ndarray:
     Convert input image to contiguous single-channel float32 (OpenCV-compatible).
     Handles 2D, (H,W,1), (H,W,3) BGR, and (H,W,4) BGRA without float64 temporaries.
     """
-    if img.ndim == 2:
-        gray = img
-    elif img.ndim == 3:
-        c = img.shape[2]
-        if c == 1:
-            gray = img[..., 0]
-        elif c in (3, 4):
-            code = cv2.COLOR_BGR2GRAY if c == 3 else cv2.COLOR_BGRA2GRAY
-            if img.dtype in (np.uint8, np.uint16, np.float32):
-                gray = cv2.cvtColor(img, code)
-            else:
-                gray = cv2.cvtColor(np.asarray(img, dtype=np.float32), code)
-        else:
-            raise ValueError(f"Unexpected channel count for gray conversion: {c}")
-    else:
-        raise ValueError(f"Unexpected image shape for gray conversion: {img.shape}")
-    return np.ascontiguousarray(gray, dtype=np.float32)
+    return to_grayscale(img, dtype=np.float32)
 
 
 def _torch_gray(x: np.ndarray, device: torch.device) -> torch.Tensor:
@@ -72,12 +57,6 @@ def _torch_gray_pair(x: np.ndarray, device: torch.device) -> torch.Tensor:
     if t.ndim != 3 or t.shape[0] != 2:
         raise ValueError("Expected paired gray images with shape (2,H,W).")
     return t.unsqueeze(1)
-
-
-def _replicate_pad2d(x: torch.Tensor, pad: int) -> torch.Tensor:
-    if pad <= 0:
-        return x
-    return F.pad(x, (pad, pad, pad, pad), mode="replicate")
 
 
 def _acc_dtype_for_device(device: torch.device) -> torch.dtype:
@@ -110,51 +89,62 @@ def _device_key(device: torch.device) -> tuple[str, int]:
     return (device.type, device.index if device.index is not None else -1)
 
 
-def _mps_available() -> bool:
-    backend = getattr(torch.backends, "mps", None)
-    return bool(backend is not None and backend.is_available())
+def clear_farneback_torch_caches(
+    device: Optional[str | torch.device] = None,
+) -> None:
+    """Evict cached Torch Farneback tensors globally or for a single device."""
+    target_key: Optional[tuple[str, int]] = None
+    if device is not None:
+        dev = device if isinstance(device, torch.device) else torch.device(str(device))
+        target_key = _device_key(dev)
+
+    caches = (
+        _BORDER_SCALE_CACHE,
+        _BORDER_SCALE_SQ_CACHE,
+        _BASE_COORDS_CACHE,
+        _GAUSS_KERNEL_CACHE,
+        _GAUSS_BLUR_KERNEL_CACHE,
+    )
+    with _CACHE_LOCK:
+        if target_key is None:
+            for cache in caches:
+                cache.clear()
+            _WARMED_MPS_DEVICES.clear()
+        else:
+            for cache in caches:
+                stale_keys = [key for key in cache.keys() if key[:2] == target_key]
+                for key in stale_keys:
+                    cache.pop(key, None)
+            _WARMED_MPS_DEVICES.discard(target_key)
 
 
 def resolve_torch_optical_flow_device(device: Optional[str] = None) -> torch.device:
     """Resolve an available Torch device, preferring CUDA, then MPS, then CPU."""
+    from annolid.utils.devices import resolve_torch_device
+
     requested_value = str(device).strip() if device is not None else ""
     requested = (
         None
         if not requested_value or requested_value.lower() == "auto"
         else torch.device(requested_value)
     )
-    if requested is None:
-        if torch.cuda.is_available():
-            return torch.device("cuda")
-        if _mps_available():
-            return torch.device("mps")
-        return torch.device("cpu")
-
-    available = True
-    if requested.type == "cuda":
-        available = bool(torch.cuda.is_available())
-        if available and requested.index is not None:
-            available = requested.index < int(torch.cuda.device_count())
-    elif requested.type == "mps":
-        available = _mps_available()
-
-    if available:
-        return requested
-
-    fallback = resolve_torch_optical_flow_device()
-    key = (str(requested), str(fallback))
-    should_log = False
-    with _CACHE_LOCK:
-        if key not in _LOGGED_DEVICE_FALLBACKS:
-            _LOGGED_DEVICE_FALLBACKS.add(key)
-            should_log = True
-    if should_log:
-        logger.warning(
-            "Torch optical-flow device %s is unavailable; using %s.",
-            requested,
-            fallback,
-        )
-    return fallback
+    resolved = resolve_torch_device(
+        requested, fallback_to_auto=True, torch_module=torch
+    )
+    if requested is not None and resolved != requested:
+        key = (str(requested), str(resolved))
+        should_log = False
+        with _CACHE_LOCK:
+            if key not in _LOGGED_DEVICE_FALLBACKS:
+                _LOGGED_DEVICE_FALLBACKS.add(key)
+                should_log = True
+        if should_log:
+            logger.warning(
+                "Torch optical-flow device %s is unavailable; using %s.",
+                requested,
+                resolved,
+            )
+    return resolved
 
 
 def _mps_synchronize() -> None:
@@ -944,11 +934,13 @@ def calc_optical_flow_farneback_torch(
         try:
             flow_t = _run_torch(dev)
         except Exception as exc:
+            clear_farneback_torch_caches(dev)
             clear_device_cache(torch_module=torch, device=dev)
             logger.exception("MPS Farneback failed; retrying on CPU.")
             warnings.warn(
                 f"MPS Farneback failed ({exc}); retrying on CPU.",
                 RuntimeWarning,
+                stacklevel=2,
             )
             flow_t = _run_torch(torch.device("cpu"))
     else:
@@ -956,6 +948,7 @@ def calc_optical_flow_farneback_torch(
             flow_t = _run_torch(dev)
         except Exception:
             if dev.type != "cpu":
+                clear_farneback_torch_caches(dev)
                 clear_device_cache(torch_module=torch, device=dev)
             raise
 

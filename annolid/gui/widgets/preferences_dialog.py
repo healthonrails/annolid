@@ -859,7 +859,11 @@ class PreferencesDialog(QtWidgets.QDialog):
         # Optical Flow
         of_mgr = getattr(w, "optical_flow_manager", None)
         of_backend = getattr(of_mgr, "optical_flow_backend", "farneback")
-        of_viz = getattr(of_mgr, "optical_flow_viz", "quiver")
+        of_viz = getattr(
+            of_mgr,
+            "flow_visualization",
+            getattr(of_mgr, "optical_flow_viz", "hsv"),
+        )
         self._set_tool_summary("optical_flow", f"{of_backend} · overlay: {of_viz}")
 
         # Depth

@@ -4,10 +4,18 @@ import argparse
 import math
 import os
 from pathlib import Path
-from typing import Optional, Union
+from typing import TYPE_CHECKING, Optional, Union
 
 import numpy as np
-import pandas as pd
+
+if TYPE_CHECKING:
+    import pandas as pd
+
+
+def _require_pandas():
+    import pandas as pd
+
+    return pd
 
 
 def _atomic_write_csv(df: pd.DataFrame, output_path: Union[str, Path]) -> Path:
@@ -54,6 +62,7 @@ class FreezingEventAnalyzer:
         else:
             self.fps = None
 
+        pd = _require_pandas()
         self.file_path = file_path
         self.instance_name = instance_name
         self.threshold = threshold_f
@@ -64,6 +73,7 @@ class FreezingEventAnalyzer:
 
     def load_data(self) -> pd.DataFrame:
         """Loads the CSV data into a DataFrame (or copies a provided DataFrame)."""
+        pd = _require_pandas()
         if isinstance(self.file_path, pd.DataFrame):
             self.data = self.file_path.copy()
         else:
@@ -72,6 +82,7 @@ class FreezingEventAnalyzer:
 
     def preprocess_data(self) -> None:
         """Filters and sorts data for the specified instance."""
+        pd = _require_pandas()
         required = ("instance_name", "frame_number", "motion_index")
         missing = [col for col in required if col not in self.data.columns]
         if missing:
@@ -98,6 +109,7 @@ class FreezingEventAnalyzer:
 
     def identify_freezing_events(self) -> None:
         """Identifies and marks freezing events based on threshold, continuity, and duration."""
+        pd = _require_pandas()
         if self.instance_data.empty:
             self.instance_data["is_freezing"] = pd.Series(dtype=bool)
             self.instance_data["freezing_group"] = pd.Series(dtype=int)
@@ -137,6 +149,7 @@ class FreezingEventAnalyzer:
 
     def summarize_freezing_events(self) -> pd.DataFrame:
         """Summarizes the freezing events."""
+        pd = _require_pandas()
         summary_columns = [
             "freezing_group",
             "start_frame",

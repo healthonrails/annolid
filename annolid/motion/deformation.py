@@ -6,7 +6,7 @@ import torch.nn.functional as F
 import numpy as np
 from torch.distributions.normal import Normal
 
-from annolid.utils.safe_torch_load import safe_torch_load
+from annolid.utils.safe_torch_load import safe_torch_load, unwrap_state_dict
 
 
 class ConvBlock(nn.Module):
@@ -62,7 +62,14 @@ class Unet(nn.Module):
         )
 
         # build feature list automatically
-        if isinstance(nb_features, int):
+        if nb_features is None:
+            if nb_levels is not None:
+                raise ValueError(
+                    "cannot use nb_levels if nb_features is not an integer"
+                )
+            self.enc_nf = [16, 32, 32, 32]
+            self.dec_nf = [32, 32, 32, 32, 32, 16, 16]
+        elif isinstance(nb_features, int):
             if nb_levels is None:
                 raise ValueError(
                     "must provide unet nb_levels if nb_features is an integer"
@@ -150,7 +157,7 @@ class SpatialTransformer(nn.Module):
             :param size: size of input to the spatial transformer block
             :param mode: method of interpolation for grid_sampler
         """
-        super(SpatialTransformer, self).__init__()
+        super().__init__()
 
         # Create sampling grid
         vectors = [torch.arange(0, s) for s in size]
@@ -205,7 +212,7 @@ class FramePredNet(nn.Module):
         :param dec_nf: the number of features maps for decoding stages
         :param full_size: boolean value full amount of decoding layers
         """
-        super(FramePredNet, self).__init__()
+        super().__init__()
 
         dim = len(vol_size)
         self.unet_model = Unet(vol_size, [enc_nf, dec_nf])
@@ -236,45 +243,13 @@ class FramePredNet(nn.Module):
 
 
 def _extract_state_dict(payload):
-    if isinstance(payload, dict):
-        for key in ("state_dict", "model_state_dict", "model"):
-            candidate = payload.get(key)
-            if isinstance(candidate, dict):
-                return candidate
-    return payload
+    return unwrap_state_dict(payload, strip_module_prefix=True)
 
 
 def _resolve_deformation_device(device=None) -> torch.device:
-    if isinstance(device, torch.device):
-        requested = device
-    else:
-        token = str(device).strip() if device is not None else ""
-        requested = (
-            None if not token or token.lower() == "auto" else torch.device(token)
-        )
+    from annolid.utils.devices import resolve_torch_device
 
-    if requested is None:
-        if torch.cuda.is_available():
-            return torch.device("cuda")
-        mps_backend = getattr(torch.backends, "mps", None)
-        if mps_backend is not None and mps_backend.is_available():
-            return torch.device("mps")
-        return torch.device("cpu")
-
-    if requested.type == "cuda":
-        if torch.cuda.is_available() and (
-            requested.index is None or requested.index < int(torch.cuda.device_count())
-        ):
-            return requested
-        return _resolve_deformation_device(None)
-
-    if requested.type == "mps":
-        mps_backend = getattr(torch.backends, "mps", None)
-        if mps_backend is not None and mps_backend.is_available():
-            return requested
-        return _resolve_deformation_device(None)
-
-    return requested
+    return resolve_torch_device(device, fallback_to_auto=True, torch_module=torch)
 
 
 def build_model(

@@ -5,7 +5,10 @@ from typing import Optional
 import numpy as np
 from qtpy import QtCore
 
-from annolid.gui.widgets.optical_flow_tool import OpticalFlowTool
+from annolid.gui.widgets.optical_flow_tool import (
+    OpticalFlowTool,
+    persist_optical_flow_preferences,
+)
 from annolid.motion.optical_flow import (
     OpticalFlowPreferences,
     coerce_bool,
@@ -110,11 +113,7 @@ class OpticalFlowManager(QtCore.QObject):
         OpticalFlowPreferences.from_source(self).apply_to_target(w)
 
     def _persist_preferences(self, prefs: OpticalFlowPreferences) -> None:
-        settings = getattr(self.window, "settings", None)
-        if not isinstance(settings, QtCore.QSettings):
-            return
-        for key, value in prefs.qsettings_items():
-            settings.setValue(key, value)
+        persist_optical_flow_preferences(getattr(self.window, "settings", None), prefs)
 
     def _load_settings(self) -> None:
         """Load persisted optical-flow preferences and sync to manager + window."""

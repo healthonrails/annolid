@@ -5,20 +5,16 @@ Zachary Teed and Jia Deng
 https://github.com/princeton-vl/RAFT/blob/master/core/raft.py
 """
 
+from contextlib import nullcontext
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-try:
-    from .corr import AlternateCorrBlock, CorrBlock
-    from .extractor import BasicEncoder, SmallEncoder
-    from .update import BasicUpdateBlock, SmallUpdateBlock
-except ImportError:
-    from corr import AlternateCorrBlock, CorrBlock
-    from extractor import BasicEncoder, SmallEncoder
-    from update import BasicUpdateBlock, SmallUpdateBlock
-from contextlib import nullcontext
-from annolid.motion.utils import coords_grid, upflow8
+from .corr import AlternateCorrBlock, CorrBlock
+from .extractor import BasicEncoder, SmallEncoder
+from .update import BasicUpdateBlock, SmallUpdateBlock
+from .utils import coords_grid, upflow8
 
 
 def _autocast_cuda(enabled: bool):
@@ -31,10 +27,11 @@ def _autocast_cuda(enabled: bool):
 
 class RAFT(nn.Module):
     def __init__(self, args):
-        super(RAFT, self).__init__()
+        super().__init__()
         self.args = args
 
-        if args.small:
+        is_small = bool(getattr(args, "small", False))
+        if is_small:
             self.hidden_dim = hdim = 96
             self.context_dim = cdim = 64
             args.corr_levels = 4
@@ -56,7 +53,7 @@ class RAFT(nn.Module):
             self.args.mixed_precision = False
 
         # feature network, context network, and update block
-        if args.small:
+        if is_small:
             self.fnet = SmallEncoder(
                 output_dim=128, norm_fn="instance", dropout=args.dropout
             )
@@ -138,8 +135,10 @@ class RAFT(nn.Module):
         if flow_init is not None:
             coords1 = coords1 + flow_init
 
+        iters = max(1, int(iters))
         flow_predictions = []
-        for itr in range(iters):
+        flow_up = None
+        for _itr in range(iters):
             coords1 = coords1.detach()
             corr = corr_fn(coords1)  # index correlation volume
 

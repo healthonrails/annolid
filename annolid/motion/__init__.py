@@ -33,7 +33,12 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "compute_optical_flow_field",
     ),
     "flow_hsv_to_bgr": ("annolid.motion.optical_flow", "flow_hsv_to_bgr"),
+    "flow_polar_to_hsv_bgr": (
+        "annolid.motion.optical_flow",
+        "flow_polar_to_hsv_bgr",
+    ),
     "flow_to_hsv_map": ("annolid.motion.optical_flow", "flow_to_hsv_map"),
+    "to_grayscale": ("annolid.motion.optical_flow", "to_grayscale"),
     "normalize_optical_flow_backend": (
         "annolid.motion.optical_flow",
         "normalize_optical_flow_backend",
@@ -53,6 +58,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "decode_flow_component": ("annolid.motion.flow_runner", "decode_flow_component"),
     "decode_flow_record": ("annolid.motion.flow_runner", "decode_flow_record"),
     "encode_flow_array": ("annolid.motion.flow_runner", "encode_flow_array"),
+    "ensure_rgba_overlay": ("annolid.motion.flow_runner", "ensure_rgba_overlay"),
     "flow_to_color": ("annolid.motion.flow_runner", "flow_to_color"),
     "flow_to_colorwheel": ("annolid.motion.flow_runner", "flow_to_colorwheel"),
     "flow_to_quiver_rgba": ("annolid.motion.flow_runner", "flow_to_quiver_rgba"),
@@ -71,7 +77,9 @@ __all__ = [
     "decode_flow_component",
     "decode_flow_record",
     "encode_flow_array",
+    "ensure_rgba_overlay",
     "flow_hsv_to_bgr",
+    "flow_polar_to_hsv_bgr",
     "flow_to_color",
     "flow_to_colorwheel",
     "flow_to_hsv_map",
@@ -82,6 +90,7 @@ __all__ = [
     "process_video_flow",
     "render_flow_overlay",
     "resolve_optical_flow_backend_flags",
+    "to_grayscale",
 ]
 
 
