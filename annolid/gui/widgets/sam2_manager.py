@@ -6,6 +6,7 @@ from typing import Optional
 
 from qtpy import QtWidgets
 
+from annolid.segmentation.SAM.common import is_sam2_model
 from annolid.utils.logger import logger
 
 
@@ -15,12 +16,7 @@ class Sam2Manager:
     def __init__(self, window: QtWidgets.QMainWindow) -> None:
         self.window = window
 
-    @staticmethod
-    def is_sam2_model(identifier: str, weight: str) -> bool:
-        key = f"{identifier or ''} {weight or ''}".lower()
-        if "cutie" in key:
-            return False
-        return "sam2_hiera" in key
+    is_sam2_model = staticmethod(is_sam2_model)
 
     @staticmethod
     def resolve_model_config(identifier: str, weight: str) -> str:

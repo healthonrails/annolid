@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import inspect
 import os
 from pathlib import Path
 import threading
@@ -11,6 +10,8 @@ import numpy as np
 from qtpy import QtWidgets
 
 import yaml
+from annolid.detector.base import call_with_optional_stop
+from annolid.segmentation.SAM.common import is_sam3_model
 from annolid.segmentation.SAM.sam3.prompt_builder import normalize_text_prompt
 from annolid.utils.annotation_compat import shape_to_mask
 from annolid.utils.atomic_io import atomic_write_text
@@ -70,12 +71,7 @@ class Sam3Manager:
         self.agent_stride: Optional[int] = None
         self.agent_output_dir: Optional[str] = None
 
-    @staticmethod
-    def is_sam3_model(identifier: str, weight: str) -> bool:
-        key = f"{identifier or ''} {weight or ''}".lower()
-        if "cutie" in key:
-            return False
-        return "sam3" in key
+    is_sam3_model = staticmethod(is_sam3_model)
 
     @staticmethod
     def resolve_checkpoint_path(weight: str) -> Optional[str]:
@@ -1133,19 +1129,10 @@ class Sam3Manager:
                         "allow_private_state_mutation": allow_private_state_mutation,
                         "reject_implausible_masks": reject_implausible_masks,
                     }
-                    try:
-                        params = inspect.signature(
-                            sam3_adapter.process_video_with_agent
-                        ).parameters
-                        if "stop_event" in params or any(
-                            p.kind == inspect.Parameter.VAR_KEYWORD
-                            for p in params.values()
-                        ):
-                            agent_kwargs["stop_event"] = effective_stop
-                    except (TypeError, ValueError):
-                        pass
-                    frames, masks = sam3_adapter.process_video_with_agent(
-                        **agent_kwargs
+                    frames, masks = call_with_optional_stop(
+                        sam3_adapter.process_video_with_agent,
+                        stop_event=effective_stop,
+                        **agent_kwargs,
                     )
                     if effective_stop.is_set():
                         return "Stopped by user."

@@ -1,17 +1,25 @@
+from __future__ import annotations
+
 import argparse
-import cv2
-import os
-import matplotlib.pyplot as plt
-import numpy as np
-import onnxruntime as ort
-import torch
-import torch.nn.functional as F
-import torchvision.transforms as transforms
-from torchvision.transforms.functional import resize
-import gdown
-import yaml
 from copy import deepcopy
-from typing import Any, Tuple, Union
+import os
+from typing import TYPE_CHECKING, Any, Tuple, Union
+
+import cv2
+import numpy as np
+
+if TYPE_CHECKING:
+    import torch
+
+from annolid.segmentation.SAM.vis import (
+    get_preprocess_shape as _sam_get_preprocess_shape,
+    show_box as show_box,
+    show_mask as show_mask,
+    show_points as show_points,
+)
+from annolid.utils.cancellation import cancellable_download_file
+from annolid.utils.devices import resolve_device_str
+from annolid.utils.onnx_runtime import require_onnxruntime
 
 """
 References:
@@ -67,71 +75,36 @@ class SamResize:
         """
         Resize the image tensor.
         """
+        from torchvision.transforms.functional import resize
+
         target_size = self.get_preprocess_shape(
-            image.shape[0], image.shape[1], self.size)
+            image.shape[0], image.shape[1], self.size
+        )
         return resize(image.permute(2, 0, 1), target_size)
 
     @staticmethod
-    def get_preprocess_shape(oldh: int, oldw: int,
-                             long_side_length: int) -> Tuple[int, int]:
-        """
-        Compute the output size given input size and target long side length.
-        """
-        scale = long_side_length * 1.0 / max(oldh, oldw)
-        newh, neww = oldh * scale, oldw * scale
-        neww = int(neww + 0.5)
-        newh = int(newh + 0.5)
-        return (newh, neww)
+    def get_preprocess_shape(
+        oldh: int, oldw: int, long_side_length: int
+    ) -> Tuple[int, int]:
+        """Compute the output size given input size and target long side length."""
+        return _sam_get_preprocess_shape(oldh, oldw, long_side_length)
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}(size={self.size})"
-
-
-def show_mask(mask, ax, random_color=False):
-    """
-    Display the mask.
-    """
-    if random_color:
-        color = np.concatenate([np.random.random(3), np.array([0.6])], axis=0)
-    else:
-        color = np.array([30 / 255, 144 / 255, 255 / 255, 0.6])
-    h, w = mask.shape[-2:]
-    mask_image = mask.reshape(h, w, 1) * color.reshape(1, 1, -1)
-    ax.imshow(mask_image)
-
-
-def show_points(coords, labels, ax, marker_size=375):
-    """
-    Display points.
-    """
-    pos_points = coords[labels == 1]
-    neg_points = coords[labels == 0]
-    ax.scatter(
-        pos_points[:, 0], pos_points[:, 1], color="green",
-        marker="*", s=marker_size, edgecolor="white", linewidth=1.25
-    )
-    ax.scatter(
-        neg_points[:, 0], neg_points[:, 1], color="red",
-        marker="*", s=marker_size, edgecolor="white", linewidth=1.25
-    )
-
-
-def show_box(box, ax):
-    """
-    Display bounding box.
-    """
-    x0, y0 = box[0], box[1]
-    w, h = box[2] - box[0], box[3] - box[1]
-    ax.add_patch(plt.Rectangle((x0, y0), w, h, edgecolor="green",
-                               facecolor=(0, 0, 0, 0), lw=2))
 
 
 def preprocess(x, img_size):
     """
     Preprocess the input image.
     """
-    pixel_mean = [123.675 / 255, 116.28 / 255, 103.53 / 255]
-    pixel_std = [58.395 / 255, 57.12 / 255, 57.375 / 255]
+    import torch
+    import torch.nn.functional as F
+    import torchvision.transforms as transforms
+
+    from annolid.segmentation.SAM.common import SAM_PIXEL_MEAN, SAM_PIXEL_STD
+
+    pixel_mean = [v / 255.0 for v in SAM_PIXEL_MEAN]
+    pixel_std = [v / 255.0 for v in SAM_PIXEL_STD]
 
     x = torch.tensor(x)
     resize_transform = SamResize(img_size)
@@ -146,8 +119,11 @@ def preprocess(x, img_size):
     return x
 
 
-def resize_longest_image_size(input_image_size: torch.Tensor,
-                              longest_side: int) -> torch.Tensor:
+def resize_longest_image_size(
+    input_image_size: torch.Tensor, longest_side: int
+) -> torch.Tensor:
+    import torch
+
     input_image_size = input_image_size.to(torch.float32)
     scale = longest_side / torch.max(input_image_size)
     transformed_size = scale * input_image_size
@@ -155,8 +131,12 @@ def resize_longest_image_size(input_image_size: torch.Tensor,
     return transformed_size
 
 
-def mask_postprocessing(masks: torch.Tensor,
-                        orig_im_size: torch.Tensor) -> torch.Tensor:
+def mask_postprocessing(
+    masks: torch.Tensor, orig_im_size: torch.Tensor
+) -> torch.Tensor:
+    import torch
+    import torch.nn.functional as F
+
     img_size = 1024
     masks = torch.tensor(masks)
     orig_im_size = torch.tensor(orig_im_size)
@@ -171,8 +151,7 @@ def mask_postprocessing(masks: torch.Tensor,
     masks = masks[..., : int(prepadded_size[0]), : int(prepadded_size[1])]
     orig_im_size = orig_im_size.to(torch.int64)
     h, w = orig_im_size[0], orig_im_size[1]
-    masks = F.interpolate(masks, size=(
-        h, w), mode="bilinear", align_corners=False)
+    masks = F.interpolate(masks, size=(h, w), mode="bilinear", align_corners=False)
     return masks
 
 
@@ -182,6 +161,7 @@ class SamEncoder:
     """
 
     def __init__(self, model_path: str, device: str = "cpu", **kwargs):
+        ort = require_onnxruntime("EfficientViT-SAM ONNX encoder")
         opt = ort.SessionOptions()
 
         if device == "cuda":
@@ -189,18 +169,27 @@ class SamEncoder:
         elif device == "cpu":
             provider = ["CPUExecutionProvider"]
         else:
-            raise ValueError(
-                "Invalid device, please use 'cuda' or 'cpu' device.")
+            raise ValueError("Invalid device, please use 'cuda' or 'cpu' device.")
 
         self.session = ort.InferenceSession(
-            model_path, opt, providers=provider, **kwargs)
+            model_path, opt, providers=provider, **kwargs
+        )
         self.input_name = self.session.get_inputs()[0].name
+
+    def close(self) -> None:
+        self.session = None
+
+    def __enter__(self) -> SamEncoder:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
+        self.close()
 
     def _extract_feature(self, tensor: np.ndarray) -> np.ndarray:
         feature = self.session.run(None, {self.input_name: tensor})[0]
         return feature
 
-    def __call__(self, img: np.array, *args: Any, **kwds: Any) -> Any:
+    def __call__(self, img: np.ndarray, *args: Any, **kwds: Any) -> Any:
         return self._extract_feature(img)
 
 
@@ -210,10 +199,14 @@ class SamDecoder:
     """
 
     def __init__(
-        self, model_path: str, device: str = "cpu",
+        self,
+        model_path: str,
+        device: str = "cpu",
         target_size: int = 1024,
-        mask_threshold: float = 0.0, **kwargs
+        mask_threshold: float = 0.0,
+        **kwargs,
     ):
+        ort = require_onnxruntime("EfficientViT-SAM ONNX decoder")
         opt = ort.SessionOptions()
 
         if device == "cuda":
@@ -221,25 +214,29 @@ class SamDecoder:
         elif device == "cpu":
             provider = ["CPUExecutionProvider"]
         else:
-            raise ValueError(
-                "Invalid device, please use 'cuda' or 'cpu' device.")
+            raise ValueError("Invalid device, please use 'cuda' or 'cpu' device.")
 
         self.target_size = target_size
         self.mask_threshold = mask_threshold
         self.session = ort.InferenceSession(
-            model_path, opt, providers=provider, **kwargs)
+            model_path, opt, providers=provider, **kwargs
+        )
+
+    def close(self) -> None:
+        self.session = None
+
+    def __enter__(self) -> SamDecoder:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
+        self.close()
 
     @staticmethod
-    def get_preprocess_shape(oldh: int, oldw: int,
-                             long_side_length: int) -> Tuple[int, int]:
-        """
-        Compute the output size given input size and target long side length.
-        """
-        scale = long_side_length * 1.0 / max(oldh, oldw)
-        newh, neww = oldh * scale, oldw * scale
-        neww = int(neww + 0.5)
-        newh = int(newh + 0.5)
-        return (newh, neww)
+    def get_preprocess_shape(
+        oldh: int, oldw: int, long_side_length: int
+    ) -> Tuple[int, int]:
+        """Compute the output size given input size and target long side length."""
+        return _sam_get_preprocess_shape(oldh, oldw, long_side_length)
 
     def run(
         self,
@@ -305,34 +302,53 @@ class EfficientViTSAM:
                  "xl1_encoder.onnx": "69dafb5fb92edd6324ffa34fc2b2602b"
                  }
 
-    def __init__(self,
-                 model_type='xl1',
-                 encoder_model="xl1_encoder.onnx",
-                 decoder_model="xl1_decoder.onnx",
-                 mode="boxes"):
+    def __init__(
+        self,
+        model_type="xl1",
+        encoder_model="xl1_encoder.onnx",
+        decoder_model="xl1_decoder.onnx",
+        mode="boxes",
+        *,
+        device: str | None = None,
+    ):
         self.model_type = model_type
         current_file_path = os.path.abspath(__file__)
         self.current_folder = os.path.dirname(current_file_path)
         encoder_model = self._get_or_download(encoder_model)
         decoder_model = self._get_or_download(decoder_model)
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-        self.encoder_model = SamEncoder(
-            model_path=encoder_model, device=device)
-        self.decoder_model = SamDecoder(
-            model_path=decoder_model, device=device)
+        resolved_device = resolve_device_str(device, allow_mps=False)
+        self.encoder_model = SamEncoder(model_path=encoder_model, device=resolved_device)
+        self.decoder_model = SamDecoder(model_path=decoder_model, device=resolved_device)
         self.mode = mode
 
-    def _get_or_download(self,
-                         model_path,
-                         ):
+    def close(self) -> None:
+        if getattr(self, "encoder_model", None) is not None:
+            self.encoder_model.close()
+            self.encoder_model = None
+        if getattr(self, "decoder_model", None) is not None:
+            self.decoder_model.close()
+            self.decoder_model = None
+
+    def __enter__(self) -> EfficientViTSAM:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
+        self.close()
+
+    def _get_or_download(
+        self,
+        model_path,
+    ):
         abs_model_path = os.path.join(self.current_folder, model_path)
         if not os.path.exists(abs_model_path):
             url = self._REMOTE_MODEL_URL + model_path
             expected_md5 = self._MD5_DICT[model_path]
-            gdown.cached_download(url,
-                                  abs_model_path,
-                                  md5=expected_md5
-                                  )
+            return cancellable_download_file(
+                url,
+                abs_model_path,
+                md5=expected_md5,
+                cache_subdir="efficientvit_sam",
+            )
         return abs_model_path
 
     def preprocess_image(self, raw_img):
@@ -381,6 +397,9 @@ class EfficientViTSAM:
 
 
 if __name__ == "__main__":
+    import matplotlib.pyplot as plt
+    import yaml
+
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", type=str,
                         required=True, help="model type.")

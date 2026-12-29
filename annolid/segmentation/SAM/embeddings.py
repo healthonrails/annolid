@@ -1,8 +1,9 @@
 import cv2
 import numpy as np
-import torch
 import sys
 import pickle
+
+from annolid.utils.devices import clear_device_cache, resolve_device_str
 
 """
 Image Embeddings Generation for All Slices of a Tiff Stack Data
@@ -85,9 +86,9 @@ def load_image(input_filepath):
     img = np.array(img)
 
     if not check:
-        raise Exception("Image file not found.")
+        raise FileNotFoundError(f"Image file not found: {input_filepath}")
     elif img.ndim > 3 or img.ndim < 2:
-        raise Exception("Unsupported image type.")
+        raise ValueError(f"Unsupported image dimensions: {img.shape}")
     elif img.ndim == 2:
         img = img[:, :, np.newaxis]
 
@@ -95,8 +96,10 @@ def load_image(input_filepath):
     return img
 
 
-def create_embeddings(img, output_filepath, sam_checkpoint_path):
+def create_embeddings(img, output_filepath, sam_checkpoint_path, *, device=None):
     """Create embeddings for an input image and save them to a file."""
+    import torch
+
     try:
         from segment_anything import sam_model_registry, SamPredictor
     except ModuleNotFoundError as exc:
@@ -106,31 +109,35 @@ def create_embeddings(img, output_filepath, sam_checkpoint_path):
         ) from exc
     slice_directions = ["x", "y", "z"]
 
+    resolved_device = resolve_device_str(device, allow_mps=False, torch_module=torch)
     sam = sam_model_registry["vit_h"](checkpoint=sam_checkpoint_path)
-    if torch.cuda.is_available():
-        sam.to(device="cuda")
+    if resolved_device != "cpu":
+        sam.to(device=resolved_device)
+    sam.eval()
     predictor = SamPredictor(sam)
 
     embeddings = [[], [], []]
 
-    for i, direction in enumerate(slice_directions):
-        print(f"\nSlicing along {direction} direction")
-        for k in range(img.shape[i]):
-            img_slice = get_image_slice(img, i, k)
-            sys.stdout.write(f"\rCreating embedding for {k + 1}/{img.shape[i]} image")
+    with torch.inference_mode():
+        for i, direction in enumerate(slice_directions):
+            print(f"\nSlicing along {direction} direction")
+            for k in range(img.shape[i]):
+                img_slice = get_image_slice(img, i, k)
+                sys.stdout.write(
+                    f"\rCreating embedding for {k + 1}/{img.shape[i]} image"
+                )
 
-            predictor.reset_image()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-            predictor.set_image(np.repeat(img_slice[:, :, np.newaxis], 3, axis=2))
+                predictor.reset_image()
+                clear_device_cache(torch_module=torch, device=resolved_device)
+                predictor.set_image(np.repeat(img_slice[:, :, np.newaxis], 3, axis=2))
 
-            embeddings[i].append(
-                {
-                    "original_size": predictor.original_size,
-                    "input_size": predictor.input_size,
-                    "features": predictor.features.to("cpu"),
-                }
-            )
+                embeddings[i].append(
+                    {
+                        "original_size": predictor.original_size,
+                        "input_size": predictor.input_size,
+                        "features": predictor.features.to("cpu"),
+                    }
+                )
 
     save_embeddings(output_filepath, embeddings)
     print(f"\nSaved {output_filepath}.pkl")

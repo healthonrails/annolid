@@ -1,9 +1,16 @@
-import hashlib
+from __future__ import annotations
+
 import os
+from typing import Any
+
 import cv2
-import torch
 import numpy as np
-from huggingface_hub import hf_hub_download
+
+from annolid.segmentation.SAM.vis import (
+    show_box as _sam_show_box,
+    show_mask as _sam_show_mask,
+    show_points as _sam_show_points,
+)
 from annolid.utils.cancellation import (
     InferenceCancelledError,
     cancellable_download_file,
@@ -13,6 +20,7 @@ from annolid.utils.cancellation import (
 )
 from annolid.utils.devices import clear_device_cache, has_gpu
 from annolid.utils.logger import logger
+from annolid.utils.numerics import image_content_signature
 
 
 class SamHQSegmenter:
@@ -37,7 +45,7 @@ class SamHQSegmenter:
         self,
         checkpoint_path=None,
         model_type="vit_l",
-        device="cpu",
+        device: str | None = None,
         *,
         stop_event=None,
     ):
@@ -47,7 +55,9 @@ class SamHQSegmenter:
         Parameters:
         - checkpoint_path (str): Path to the model checkpoint file.
         - model_type (str): Type of the SAM model to be used.
-        - device (str): Device to run the model on (e.g., 'cpu' or 'cuda').
+        - device (str | None): Device to run the model on (e.g., 'cpu' or 'cuda').
+          ``None`` or ``'auto'`` selects CUDA when available, otherwise CPU.
+          Explicit ``'cpu'`` requests are strictly honored.
         - stop_event (threading.Event, optional): Cooperative cancellation event.
         """
         if is_stop_requested(stop_event):
@@ -65,6 +75,8 @@ class SamHQSegmenter:
                 'Install it with: pip install "segment-anything @ git+https://github.com/SysCV/sam-hq.git"'
             ) from exc
 
+        import torch
+
         self._sam_model_registry = sam_model_registry
         self._SamPredictor = SamPredictor
         self._SamAutomaticMaskGenerator = SamAutomaticMaskGenerator
@@ -72,8 +84,15 @@ class SamHQSegmenter:
         self.predictor = None
         self._cached_image_signature = None
 
-        if torch.cuda.is_available() and has_gpu():
-            device = "cuda"
+        raw_device = "" if device is None else str(device).strip()
+        if not raw_device or raw_device.lower() == "auto":
+            resolved_device = (
+                "cuda" if (torch.cuda.is_available() and has_gpu()) else "cpu"
+            )
+        else:
+            resolved_device = raw_device
+        self.device = resolved_device
+
         if checkpoint_path is None or not os.path.exists(checkpoint_path):
             checkpoint_path = self._download_model(model_type, stop_event=stop_event)
 
@@ -84,7 +103,7 @@ class SamHQSegmenter:
         try:
             if is_stop_requested(stop_event):
                 raise InferenceCancelledError("SAM-HQ initialization cancelled.")
-            self.sam.to(device=device)
+            self.sam.to(device=resolved_device)
             self.sam.eval()
             if is_stop_requested(stop_event):
                 raise InferenceCancelledError("SAM-HQ initialization cancelled.")
@@ -102,18 +121,27 @@ class SamHQSegmenter:
             try:
                 self.predictor.reset_image()
             except Exception:
-                pass
+                logger.debug(
+                    "Failed resetting SAM-HQ predictor image state during close.",
+                    exc_info=True,
+                )
         self.predictor = None
         self.sam = None
         clear_device_cache()
 
+    def __enter__(self) -> SamHQSegmenter:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
+        self.close()
+
     @staticmethod
     def _compute_image_signature(image: np.ndarray) -> tuple:
-        arr = np.ascontiguousarray(image)
-        digest = hashlib.blake2b(arr.view(np.uint8), digest_size=16).hexdigest()
-        return (arr.shape, str(arr.dtype), digest)
+        return image_content_signature(image)
 
     def _ensure_image_encoded(self, image: np.ndarray, *, stop_event=None) -> None:
+        import torch
+
         if is_stop_requested(stop_event):
             raise InferenceCancelledError("SAM-HQ image encoding cancelled.")
         signature = self._compute_image_signature(image)
@@ -134,7 +162,10 @@ class SamHQSegmenter:
                 try:
                     reset_fn()
                 except Exception:
-                    pass
+                    logger.debug(
+                        "Failed resetting SAM-HQ predictor state after cancellation.",
+                        exc_info=True,
+                    )
             raise
         self._cached_image_signature = signature
 
@@ -163,6 +194,8 @@ class SamHQSegmenter:
             pass
 
         try:
+            from huggingface_hub import hf_hub_download
+
             return hf_hub_download(
                 repo_id=self._HUB_REPO_ID,
                 filename=model_name,
@@ -196,6 +229,8 @@ class SamHQSegmenter:
                 headers=headers,
             )
 
+        from huggingface_hub import hf_hub_download
+
         return hf_hub_download(
             repo_id=self._HUB_REPO_ID,
             filename=model_name,
@@ -222,6 +257,8 @@ class SamHQSegmenter:
             return [], [], []
         if is_stop_requested(stop_event):
             return [], [], np.empty((0, 4), dtype=np.float32)
+
+        import torch
 
         hq_token_only = False
         try:
@@ -296,6 +333,8 @@ class SamHQSegmenter:
         """
         if is_stop_requested(stop_event):
             return []
+        import torch
+
         mask_generator = self._SamAutomaticMaskGenerator(
             self.sam,
             points_per_side=points_per_side,
@@ -319,69 +358,18 @@ class SamHQSegmenter:
 
     @staticmethod
     def show_mask(mask, ax, random_color=False):
-        """
-        Display the mask on the specified axis.
-
-        Parameters:
-        - mask (numpy.ndarray): Input mask array.
-        - ax: Axis object for plotting.
-        - random_color (bool): Flag to use random color for mask display.
-        """
-        color = (
-            np.random.random(3)
-            if random_color
-            else np.array([30 / 255, 144 / 255, 255 / 255, 0.6])
-        )
-        h, w = mask.shape[-2:]
-        mask_image = mask.reshape(h, w, 1) * color.reshape(1, 1, -1)
-        ax.imshow(mask_image)
+        """Display the mask on the specified axis."""
+        _sam_show_mask(mask, ax, random_color=random_color)
 
     @staticmethod
     def show_points(coords, labels, ax, marker_size=375):
-        """
-        Display points on the specified axis.
-
-        Parameters:
-        - coords (numpy.ndarray): Coordinates of points.
-        - labels (numpy.ndarray): Labels of points.
-        - ax: Axis object for plotting.
-        - marker_size (int): Size of the marker.
-        """
-        pos_points = coords[labels == 1]
-        neg_points = coords[labels == 0]
-        ax.scatter(
-            pos_points[:, 0],
-            pos_points[:, 1],
-            color="green",
-            marker="*",
-            s=marker_size,
-            edgecolor="white",
-            linewidth=1.25,
-        )
-        ax.scatter(
-            neg_points[:, 0],
-            neg_points[:, 1],
-            color="red",
-            marker="*",
-            s=marker_size,
-            edgecolor="white",
-            linewidth=1.25,
-        )
+        """Display points on the specified axis."""
+        _sam_show_points(coords, labels, ax, marker_size=marker_size)
 
     @staticmethod
     def show_box(box, ax):
-        """
-        Display the bounding box on the specified axis.
-        """
-        import matplotlib.pyplot as plt
-
-        x0, y0 = box[0], box[1]
-        w, h = box[2] - box[0], box[3] - box[1]
-        ax.add_patch(
-            plt.Rectangle(
-                (x0, y0), w, h, edgecolor="green", facecolor=(0, 0, 0, 0), lw=2
-            )
-        )
+        """Display the bounding box on the specified axis."""
+        _sam_show_box(box, ax)
 
     @staticmethod
     def show_res(masks, scores, input_point, input_label, input_box, filename, image):

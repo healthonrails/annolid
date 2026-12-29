@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, Iterable, List, Optional, Tuple
 
-import torch
+if TYPE_CHECKING:
+    import torch
 
 
 def normalize_window_schedule(

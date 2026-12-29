@@ -1,9 +1,11 @@
 from __future__ import annotations
 
-from typing import List, Optional
+from typing import TYPE_CHECKING, List, Optional
 
 import numpy as np
-import torch
+
+if TYPE_CHECKING:
+    import torch
 
 from annolid.utils.logger import logger
 
@@ -173,52 +175,58 @@ def should_accept_sam3_mask(
     return True
 
 
+def _reacquire_single_frame_in_session(manager: object, frame_idx: int) -> None:
+    """Re-prompt and merge outputs for one frame inside an already-open session."""
+    missing_track_ids = missing_track_ids_for_frame(manager, int(frame_idx))
+    if not missing_track_ids:
+        return
+    target_track_ids = {int(track_id) for track_id in missing_track_ids}
+    manager._reset_session_state()
+    manager._reset_action_history_if_supported()
+    result = manager.add_prompt(
+        frame_idx=frame_idx,
+        text=manager.text_prompt,
+        record_outputs=False,
+        label_hints=manager._label_hints_from_ids(
+            target_track_ids, manager.id_to_labels
+        )
+        if target_track_ids
+        else None,
+    )
+    outputs = result.get("outputs", {}) if isinstance(result, dict) else {}
+    outputs = manager._map_outputs_to_global_ids_at_frame(
+        outputs or {},
+        frame_idx=int(frame_idx),
+        allowed_gids=target_track_ids,
+        allow_new_ids=False,
+    )
+    if manager._output_candidate_mask_count(outputs) <= 0:
+        return
+    manager._handle_frame_outputs(
+        frame_idx=int(frame_idx),
+        outputs=outputs,
+        total_frames=manager.total_frames_estimate(),
+        yielded_frames=len(manager._frames_processed) + 1,
+        apply_score_threshold=False,
+        merge_existing=True,
+    )
+
+
 def reacquire_frame_with_visual_and_text(
     manager: object,
     frame_idx: int,
     target_device: Optional[torch.device | str] = None,
 ) -> None:
-    """
-    Run a lightweight SAM3 pass on a single frame using only the text
-    prompt to recover tracking when the main tracker path produced none.
-    """
+    """Run a lightweight SAM3 text-prompt pass on one frame to recover missing tracks."""
+    import torch
+
     with torch.inference_mode():
         if not getattr(manager, "text_prompt", None):
             return
-
-        missing_track_ids = missing_track_ids_for_frame(manager, int(frame_idx))
-        if not missing_track_ids:
+        if not missing_track_ids_for_frame(manager, int(frame_idx)):
             return
-        target_track_ids = set(int(track_id) for track_id in missing_track_ids)
-
         with manager._session_scope(target_device, auto_close=True):
-            manager._reset_session_state()
-            manager._reset_action_history_if_supported()
-            result = manager.add_prompt(
-                frame_idx=frame_idx,
-                text=manager.text_prompt,
-                record_outputs=False,
-                label_hints=manager._label_hints_from_ids(target_track_ids, manager.id_to_labels)
-                if target_track_ids
-                else None,
-            )
-            outputs = result.get("outputs", {}) if isinstance(result, dict) else {}
-            outputs = manager._map_outputs_to_global_ids_at_frame(
-                outputs or {},
-                frame_idx=int(frame_idx),
-                allowed_gids=target_track_ids,
-                allow_new_ids=False,
-            )
-            if manager._output_candidate_mask_count(outputs) <= 0:
-                return
-            manager._handle_frame_outputs(
-                frame_idx=int(frame_idx),
-                outputs=outputs,
-                total_frames=manager.total_frames_estimate(),
-                yielded_frames=len(manager._frames_processed) + 1,
-                apply_score_threshold=False,
-                merge_existing=True,
-            )
+            _reacquire_single_frame_in_session(manager, int(frame_idx))
 
 
 def reacquire_frames_with_visual_and_text(
@@ -226,10 +234,7 @@ def reacquire_frames_with_visual_and_text(
     frame_indices: List[int],
     target_device: Optional[torch.device | str] = None,
 ) -> None:
-    """
-    Re-acquire multiple frames using a single temporary session to avoid
-    reloading video data repeatedly, improving speed on CPU fallback.
-    """
+    """Re-acquire multiple frames using a single temporary session."""
     if (
         not frame_indices
         or not getattr(manager, "text_prompt", None)
@@ -237,43 +242,13 @@ def reacquire_frames_with_visual_and_text(
     ):
         return
 
+    import torch
+
     with torch.inference_mode():
         with manager._session_scope(target_device, auto_close=True):
             for frame_idx in frame_indices:
-                missing_track_ids = missing_track_ids_for_frame(manager, int(frame_idx))
-                if not missing_track_ids:
-                    continue
-                target_track_ids = set(int(track_id) for track_id in missing_track_ids)
-                manager._reset_session_state()
-                manager._reset_action_history_if_supported()
                 try:
-                    result = manager.add_prompt(
-                        frame_idx=frame_idx,
-                        text=manager.text_prompt,
-                        record_outputs=False,
-                        label_hints=manager._label_hints_from_ids(
-                            target_track_ids, manager.id_to_labels
-                        )
-                        if target_track_ids
-                        else None,
-                    )
-                    outputs = result.get("outputs", {}) if isinstance(result, dict) else {}
-                    outputs = manager._map_outputs_to_global_ids_at_frame(
-                        outputs or {},
-                        frame_idx=int(frame_idx),
-                        allowed_gids=target_track_ids,
-                        allow_new_ids=False,
-                    )
-                    if manager._output_candidate_mask_count(outputs) <= 0:
-                        continue
-                    manager._handle_frame_outputs(
-                        frame_idx=int(frame_idx),
-                        outputs=outputs,
-                        total_frames=manager.total_frames_estimate(),
-                        yielded_frames=len(manager._frames_processed) + 1,
-                        apply_score_threshold=False,
-                        merge_existing=True,
-                    )
+                    _reacquire_single_frame_in_session(manager, int(frame_idx))
                 except Exception as exc:
                     logger.warning(
                         "SAM3 per-frame reacquisition failed for frame %s: %s",

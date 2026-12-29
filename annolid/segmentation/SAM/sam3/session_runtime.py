@@ -1,11 +1,18 @@
 from __future__ import annotations
 
-from typing import Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
-import torch
+if TYPE_CHECKING:
+    import torch
 
 from annolid.utils.logger import logger
-from .sam3.utils import select_device
+
+
+def select_device(device: Optional[torch.device | str] = None) -> torch.device:
+    """Lazy proxy to SAM3's ``select_device`` keeping module import lean."""
+    from .sam3.utils import select_device as _sam3_select_device
+
+    return _sam3_select_device(device)
 
 
 class Sam3SessionRuntime:
@@ -47,6 +54,8 @@ class Sam3SessionRuntime:
         self,
         target_device: Optional[torch.device | str],
     ) -> torch.device:
+        import torch
+
         resolved = select_device(target_device or self.default_device)
         if resolved.type == "mps":
             logger.warning(
@@ -94,7 +103,7 @@ class Sam3SessionRuntime:
             try:
                 self.predictor.close_session(self.session_id)
             except Exception:
-                pass
+                logger.debug("Failed closing SAM3 predictor session.", exc_info=True)
         self.session_id = None
         self._activate_global_match_session(None)
 

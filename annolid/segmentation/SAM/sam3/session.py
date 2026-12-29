@@ -15,10 +15,11 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tupl
 import cv2
 import numpy as np
 import torch
-from scipy.optimize import linear_sum_assignment
 
 from annolid.segmentation.SAM.sam_v2 import BaseSAMVideoProcessor
+from annolid.tracker.association import solve_linear_assignment
 from annolid.utils.annotation_compat import shape_to_mask
+from annolid.utils.devices import clear_device_cache
 from annolid.utils.logger import logger
 from .prompt_builder import (
     build_prompts_from_annotations,
@@ -364,18 +365,7 @@ def _is_mps_oom(exc: BaseException) -> bool:
 
 
 def _clear_mps_cache() -> None:
-    try:
-        import gc
-
-        gc.collect()
-    except Exception:
-        pass
-    try:
-        empty_cache = getattr(getattr(torch, "mps", None), "empty_cache", None)
-        if callable(empty_cache):
-            empty_cache()
-    except Exception:
-        pass
+    clear_device_cache(torch_module=torch, device="mps", collect_gc=True)
 
 
 def _parse_version_prefix(version: object) -> Tuple[int, int]:
@@ -2182,7 +2172,7 @@ class Sam3SessionManager(BaseSAMVideoProcessor):
                 session_id=session_id,
             )
 
-        row_ind, col_ind = linear_sum_assignment(1.0 - score_matrix)
+        assignment = solve_linear_assignment(1.0 - score_matrix)
         local_to_global = getattr(self, "_session_local_to_global_ids", {})
         self._session_local_to_global_ids = local_to_global
         mapped: List[Optional[int]] = [None] * len(obj_ids)
@@ -2191,7 +2181,7 @@ class Sam3SessionManager(BaseSAMVideoProcessor):
         matched_track_ids: List[int] = []
         minted_track_ids: List[int] = []
 
-        for det_pos, ref_pos in zip(row_ind, col_ind):
+        for det_pos, ref_pos in assignment.matches:
             if det_pos >= len(detection_indices) or ref_pos >= len(reference_items):
                 continue
             score = float(score_matrix[det_pos, ref_pos])
@@ -2368,29 +2358,20 @@ class Sam3SessionManager(BaseSAMVideoProcessor):
 
     @staticmethod
     def _bbox_iou_xywh(box_a: np.ndarray, box_b: np.ndarray) -> float:
+        from annolid.utils.bbox import bbox_iou_xyxy
+
         a = np.asarray(box_a, dtype=float)
         b = np.asarray(box_b, dtype=float)
         if a.shape != (4,) or b.shape != (4,):
             return 0.0
         ax1, ay1, aw, ah = a.tolist()
         bx1, by1, bw, bh = b.tolist()
-        ax2 = ax1 + max(0.0, aw)
-        ay2 = ay1 + max(0.0, ah)
-        bx2 = bx1 + max(0.0, bw)
-        by2 = by1 + max(0.0, bh)
-        inter_x1 = max(ax1, bx1)
-        inter_y1 = max(ay1, by1)
-        inter_x2 = min(ax2, bx2)
-        inter_y2 = min(ay2, by2)
-        inter_w = max(0.0, inter_x2 - inter_x1)
-        inter_h = max(0.0, inter_y2 - inter_y1)
-        inter_area = inter_w * inter_h
-        area_a = max(0.0, aw) * max(0.0, ah)
-        area_b = max(0.0, bw) * max(0.0, bh)
-        denom = area_a + area_b - inter_area
-        if denom <= 0.0:
-            return 0.0
-        return float(inter_area / denom)
+        return float(
+            bbox_iou_xyxy(
+                (ax1, ay1, ax1 + max(0.0, aw), ay1 + max(0.0, ah)),
+                (bx1, by1, bx1 + max(0.0, bw), by1 + max(0.0, bh)),
+            )
+        )
 
     def _should_accept_sam3_mask(
         self,

@@ -15,9 +15,11 @@ import tempfile
 import cv2
 import numpy as np
 from PIL import Image
-from scipy.optimize import linear_sum_assignment
 
+from annolid.tracker.association import solve_linear_assignment
+from annolid.utils.bbox import bbox_iou_xyxy
 from annolid.utils.cancellation import InferenceCancelledError, is_stop_requested
+from annolid.utils.logger import logger
 from annolid.utils.llm_settings import resolve_llm_config
 from annolid.core.agent.providers.openai_compat import resolve_openai_compat
 
@@ -148,23 +150,7 @@ def _boxes_from_agent_output(
 
 
 def _box_iou_xyxy(box_a: List[float], box_b: List[float]) -> float:
-    ax1, ay1, ax2, ay2 = [float(v) for v in box_a]
-    bx1, by1, bx2, by2 = [float(v) for v in box_b]
-    inter_x1 = max(ax1, bx1)
-    inter_y1 = max(ay1, by1)
-    inter_x2 = min(ax2, bx2)
-    inter_y2 = min(ay2, by2)
-    inter_w = max(0.0, inter_x2 - inter_x1)
-    inter_h = max(0.0, inter_y2 - inter_y1)
-    inter = inter_w * inter_h
-    if inter <= 0.0:
-        return 0.0
-    area_a = max(0.0, ax2 - ax1) * max(0.0, ay2 - ay1)
-    area_b = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
-    union = area_a + area_b - inter
-    if union <= 0.0:
-        return 0.0
-    return float(inter / union)
+    return bbox_iou_xyxy(box_a, box_b)
 
 
 def _filter_duplicate_boxes(
@@ -187,7 +173,7 @@ def _safe_unlink(path: Path) -> None:
     try:
         path.unlink(missing_ok=True)
     except Exception:
-        pass
+        logger.debug("Failed unlinking temporary SAM3 agent file %s", path, exc_info=True)
 
 
 def _xyxy_to_xywh(box_xyxy: Sequence[float]) -> List[float]:
@@ -275,8 +261,7 @@ def _resolve_vlm_boundary_box_labels(
 
     assigned: Dict[int, int] = {}
     if iou_cost.size > 0:
-        row_ind, col_ind = linear_sum_assignment(iou_cost)
-        for row, col in zip(row_ind, col_ind):
+        for row, col in solve_linear_assignment(iou_cost).matches:
             if not valid[row, col]:
                 continue
             assigned[int(row)] = int(reference_items[int(col)][0])

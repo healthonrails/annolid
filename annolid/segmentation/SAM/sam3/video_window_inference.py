@@ -6,7 +6,9 @@ from typing import Generator, Iterable, List, Dict, Any, Optional, Tuple, Litera
 import cv2
 import numpy as np
 from PIL import Image
-import torch
+
+from annolid.utils.devices import clear_device_cache
+from annolid.utils.logger import logger
 
 
 def _iter_video_windows(
@@ -113,6 +115,7 @@ def run_sam3_video_sliding_window(
     Yields:
         (global_frame_index, sam3_frame_output_dict)
     """
+    import torch
     from .sam3.model_builder import build_sam3_video_model
 
     sam3_model = model or build_sam3_video_model(device=device)
@@ -126,46 +129,38 @@ def run_sam3_video_sliding_window(
         pil_frames: List[Image.Image] = _frames_to_pil(frames)
         inference_state = None
         try:
-            inference_state = sam3_model.init_state(
-                resource_path=pil_frames,
-                offload_video_to_cpu=True,
-                async_loading_frames=False,
-                video_loader_type="cv2",
-            )
+            with torch.inference_mode():
+                inference_state = sam3_model.init_state(
+                    resource_path=pil_frames,
+                    offload_video_to_cpu=True,
+                    async_loading_frames=False,
+                    video_loader_type="cv2",
+                )
 
-            sam3_model.add_prompt(
-                inference_state,
-                frame_idx=0,
-                text_str=text_prompt,
-            )
+                sam3_model.add_prompt(
+                    inference_state,
+                    frame_idx=0,
+                    text_str=text_prompt,
+                )
 
-            for local_frame_idx, out in sam3_model.propagate_in_video(
-                inference_state,
-                start_frame_idx=0,
-                reverse=False,
-            ):
-                global_idx = start_idx + local_frame_idx
-                yield global_idx, out
+                for local_frame_idx, out in sam3_model.propagate_in_video(
+                    inference_state,
+                    start_frame_idx=0,
+                    reverse=False,
+                ):
+                    global_idx = start_idx + local_frame_idx
+                    yield global_idx, out
         finally:
             # Best-effort cleanup between windows to avoid unbounded MPS memory growth.
             if inference_state is not None:
                 try:
                     sam3_model.reset_state(inference_state)
                 except Exception:
-                    pass
-            try:
-                import gc
-
-                gc.collect()
-            except Exception:
-                pass
-            try:
-                empty_cache = getattr(
-                    getattr(torch, "mps", None), "empty_cache", None)
-                if callable(empty_cache):
-                    empty_cache()
-            except Exception:
-                pass
+                    logger.debug(
+                        "Failed resetting SAM3 sliding-window inference state.",
+                        exc_info=True,
+                    )
+            clear_device_cache(device="mps", collect_gc=True)
 
 
 def run_sam3_agent_sliding_window(

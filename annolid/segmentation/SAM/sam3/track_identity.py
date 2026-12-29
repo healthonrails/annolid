@@ -3,15 +3,18 @@ from __future__ import annotations
 from typing import Dict, List, Optional
 
 import numpy as np
-import torch
-from scipy.optimize import linear_sum_assignment
+
+from annolid.tracker.association import solve_linear_assignment
 
 
 def coerce_numpy_float_array(value: object) -> Optional[np.ndarray]:
     if value is None:
         return None
-    if torch.is_tensor(value):
-        value = value.detach().cpu().numpy()
+    if hasattr(value, "detach") and hasattr(value, "cpu") and hasattr(value, "numpy"):
+        try:
+            value = value.detach().cpu().numpy()
+        except Exception:
+            return None
     try:
         return np.asarray(value, dtype=float)
     except Exception:
@@ -174,8 +177,8 @@ def map_outputs_to_global_ids_at_frame(
                 eligible[det_idx, track_idx] = True
                 cost_matrix[det_idx, track_idx] = max(0.0, valid_cost - float(score))
 
-        row_ind, col_ind = linear_sum_assignment(cost_matrix)
-        for det_idx, track_idx in zip(row_ind, col_ind):
+        assignment = solve_linear_assignment(cost_matrix)
+        for det_idx, track_idx in assignment.matches:
             if not eligible[det_idx, track_idx]:
                 continue
             gid = int(track_items[track_idx][0])

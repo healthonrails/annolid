@@ -1,42 +1,58 @@
-from annolid.utils.logger import logger
+"""Shared SAM2 / EfficientTAM / SAM3 video propagation processors for Annolid.
+
+Dependency invariant:
+    Keeps ``torch``, ``hydra``, ``huggingface_hub``, and ``annolid.gui`` imports
+    lazy so importing ``BaseSAMVideoProcessor`` or utilities stays lean-safe and
+    preserves Annolid's 4-layer boundary.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+import copy
+import glob
+import json
+import os
+from pathlib import Path
+import re
+import sys
+from typing import Any, Optional
+
+import cv2
+import numpy as np
+
+from annolid.annotation.detections_writer import DetectionsWriter
+from annolid.annotation.keypoints import save_labels
+from annolid.annotation.label_processor import LabelProcessor
+from annolid.segmentation.SAM.common import (
+    configure_hydra_config_module,
+    json_safe_strict as _json_safe_strict,
+    parse_frame_index_from_path,
+)
+from annolid.utils.annotation_compat import shape_to_mask
+from annolid.utils.annotation_store import AnnotationStore
+from annolid.utils.atomic_io import atomic_write_text
 from annolid.utils.cancellation import (
     InferenceCancelledError,
     cancellable_download_file,
+    default_model_cache_dir,
     is_stop_requested,
+    resolve_stop_event,
     torch_cancellable_forward,
 )
-from annolid.utils.devices import get_device
-from annolid.utils.annotation_store import AnnotationStore
-from annolid.gui.shape import MaskShape
-from annolid.annotation.label_processor import LabelProcessor
-from annolid.annotation.keypoints import save_labels
-from annolid.annotation.detections_writer import DetectionsWriter
-from typing import Mapping, Optional
-from pathlib import Path
-import torch
-import numpy as np
-import math
-import glob
-import cv2
-import copy
-import os
-import sys
-import re
-import json
-
-from huggingface_hub import hf_hub_download
-from hydra import initialize_config_module
-from hydra.core.global_hydra import GlobalHydra
+from annolid.utils.devices import clear_device_cache, resolve_device_str
 from annolid.utils.files import find_manual_seed_json_files
-from annolid.utils.annotation_compat import shape_to_mask
+from annolid.utils.logger import logger
 from annolid.utils.zone_shapes import is_zone_shape_payload
 
 # Enable CPU fallback for unsupported MPS ops
-os.environ["PYTORCH_ENABLE_MPS_FALLBACK"] = "1"
+os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
 
 class BaseSAMVideoProcessor:
     """Shared utilities for SAM-style video propagation."""
+
+    _annotation_source: str = "sam3"
 
     def __init__(
         self,
@@ -44,6 +60,7 @@ class BaseSAMVideoProcessor:
         id_to_labels,
         epsilon_for_polygon=2.0,
         *,
+        device: str | None = None,
         stop_event=None,
         pred_worker=None,
     ):
@@ -54,19 +71,27 @@ class BaseSAMVideoProcessor:
         self._stop_event = stop_event
         self._pred_worker = pred_worker
         self._stop_requested = False
-        self.device = get_device()
+        self.device = resolve_device_str(device)
         self.frame_names = self._load_frame_names()
         self.frame_shape = None
         self.ndjson_writer: Optional[DetectionsWriter] = None
 
+    def close(self) -> None:
+        """Release predictor state and clear accelerator caches."""
+        if getattr(self, "predictor", None) is not None:
+            self.predictor = None
+        clear_device_cache(device=getattr(self, "device", None))
+
+    def __enter__(self) -> BaseSAMVideoProcessor:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
+        self.close()
+
     def _resolve_stop_event(self):
-        stop_event = getattr(self, "_stop_event", None)
-        if stop_event is not None:
-            return stop_event
-        pred_worker = getattr(self, "_pred_worker", None)
-        if pred_worker is not None:
-            return getattr(pred_worker, "stop_event", None)
-        return None
+        return resolve_stop_event(
+            getattr(self, "_stop_event", None), getattr(self, "_pred_worker", None)
+        )
 
     def request_stop(self) -> None:
         self._stop_requested = True
@@ -75,7 +100,7 @@ class BaseSAMVideoProcessor:
             try:
                 stop_event.set()
             except Exception:
-                pass
+                logger.debug("Failed setting SAM stop_event", exc_info=True)
 
     def _should_stop(self) -> bool:
         if self._stop_requested or is_stop_requested(self._resolve_stop_event()):
@@ -107,10 +132,7 @@ class BaseSAMVideoProcessor:
 
     @staticmethod
     def _normalize_video_path(path):
-        """
-        Normalize the video path to a directory. If a file path is provided,
-        strip the extension to map to the extracted frames folder.
-        """
+        """Normalize a video file or directory path to its extracted frames directory."""
         if os.path.isfile(path):
             return os.path.splitext(path)[0]
         if os.path.isdir(path):
@@ -137,8 +159,10 @@ class BaseSAMVideoProcessor:
         cap = cv2.VideoCapture(self.video_path)
         if not cap.isOpened():
             return None
-        ok, frame = cap.read()
-        cap.release()
+        try:
+            ok, frame = cap.read()
+        finally:
+            cap.release()
         if not ok or frame is None:
             return None
         return frame.shape
@@ -182,8 +206,10 @@ class BaseSAMVideoProcessor:
         if os.path.isfile(self.video_path):
             cap = cv2.VideoCapture(self.video_path)
             if cap.isOpened():
-                count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-                cap.release()
+                try:
+                    count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+                finally:
+                    cap.release()
                 return count if count > 0 else None
         if self.frame_names:
             return len(self.frame_names)
@@ -251,31 +277,38 @@ class BaseSAMVideoProcessor:
         persist_empty_frame: bool = False,
     ):
         """Saves annotations to a JSON file."""
+        from annolid.gui.shape import MaskShape
+
         height, width = frame_shape[:2]
         image_path = os.path.splitext(filename)[0] + ".jpg"
         label_list = []
         ndjson_shapes = []
         meta_lookup = obj_meta or {}
+        source_tag = str(getattr(self, "_annotation_source", "sam3") or "sam3")
 
         for label_id, mask in mask_dict.items():
             label = self.id_to_labels.get(int(label_id), str(label_id))
             current_shape = MaskShape(
                 label=label, flags={}, description="grounding_sam"
             )
-            current_shape.other_data["annotation_source"] = "sam3"
+            current_shape.other_data["annotation_source"] = source_tag
             current_shape.mask = mask
             try:
                 current_shape.other_data.update(meta_lookup.get(str(label_id), {}))
             except Exception:
                 # Keep best-effort metadata attachment; shapes still persist.
-                pass
+                logger.debug(
+                    "Failed attaching object metadata for label_id=%s",
+                    label_id,
+                    exc_info=True,
+                )
             polygons = current_shape.toPolygons(epsilon=self.epsilon_for_polygon)
             if not polygons:
                 continue
             current_shape = polygons[0]
             if not isinstance(current_shape.other_data, dict):
                 current_shape.other_data = {}
-            current_shape.other_data.setdefault("annotation_source", "sam3")
+            current_shape.other_data.setdefault("annotation_source", source_tag)
             points = [[point.x(), point.y()] for point in current_shape.points]
             current_shape.points = points
             label_list.append(current_shape)
@@ -318,19 +351,15 @@ class BaseSAMVideoProcessor:
                     }
                     if frame_meta:
                         for key, value in frame_meta.items():
-                            payload[key] = value
-                    payload = _json_safe_strict(payload)
+                            if key not in payload:
+                                payload[str(key)] = _json_safe_strict(value)
                     text = json.dumps(
                         payload,
                         ensure_ascii=False,
                         separators=(",", ":"),
                         allow_nan=False,
                     )
-                    frame_path.parent.mkdir(parents=True, exist_ok=True)
-                    tmp_path = frame_path.with_suffix(frame_path.suffix + ".tmp")
-                    with tmp_path.open("w", encoding="utf-8") as fh:
-                        fh.write(text)
-                    tmp_path.replace(frame_path)
+                    atomic_write_text(frame_path, text)
             except Exception as exc:
                 logger.debug(
                     "Failed to write empty prediction JSON %s: %s",
@@ -361,27 +390,138 @@ class BaseSAMVideoProcessor:
         return label_list
 
 
-def _json_safe_strict(value):
-    """Recursively convert values into strict-JSON-safe Python primitives."""
-    if isinstance(value, dict):
-        return {str(k): _json_safe_strict(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple, set)):
-        return [_json_safe_strict(v) for v in value]
-    if isinstance(value, np.ndarray):
-        return _json_safe_strict(value.tolist())
-    if isinstance(value, np.generic):
-        return _json_safe_strict(value.item())
-    if torch.is_tensor(value):
-        return _json_safe_strict(value.detach().cpu().tolist())
-    if isinstance(value, float):
-        if math.isnan(value) or math.isinf(value):
-            return None
-        return value
-    return value
+class _VideoMaskPropagationProcessor(BaseSAMVideoProcessor):
+    """Shared interactive-prompt + video-propagation pipeline for SAM2 and EfficientTAM."""
+
+    _backend_label: str = "SAM"
+    predictor: Any = None
+
+    def add_annotations(self, inference_state, frame_idx, obj_id, annotations):
+        """Add point, box, or mask prompts to the video predictor state."""
+        for annotation in annotations:
+            annot_type = annotation["type"]
+            if annot_type == "points":
+                self._add_points(
+                    inference_state,
+                    frame_idx,
+                    obj_id,
+                    annotation["points"],
+                    annotation["labels"],
+                )
+            elif annot_type == "box":
+                self._add_box(inference_state, frame_idx, obj_id, annotation["box"])
+            elif annot_type == "mask":
+                self._add_mask(inference_state, frame_idx, obj_id, annotation["mask"])
+            else:
+                logger.warning(
+                    "Unknown annotation type for %s: %s",
+                    self._backend_label,
+                    annot_type,
+                )
+
+    def _add_points(self, inference_state, frame_idx, obj_id, points, labels):
+        self.predictor.add_new_points_or_box(
+            inference_state=inference_state,
+            frame_idx=frame_idx,
+            obj_id=obj_id,
+            points=np.array(points, dtype=np.float32),
+            labels=np.array(labels, dtype=np.int32),
+        )
+
+    def _add_box(self, inference_state, frame_idx, obj_id, box):
+        self.predictor.add_new_points_or_box(
+            inference_state=inference_state,
+            frame_idx=frame_idx,
+            obj_id=obj_id,
+            box=box,
+        )
+
+    def _add_mask(self, inference_state, frame_idx, obj_id, mask):
+        self.predictor.add_new_mask(
+            inference_state=inference_state,
+            frame_idx=frame_idx,
+            obj_id=obj_id,
+            mask=mask,
+        )
+
+    def _propagate(self, inference_state):
+        """Run mask propagation across video frames and persist per-frame annotations."""
+        for (
+            out_frame_idx,
+            out_obj_ids,
+            out_mask_logits,
+        ) in self.predictor.propagate_in_video(inference_state):
+            if self._should_stop():
+                logger.info(
+                    "%s propagation stopped cooperatively at frame %s.",
+                    self._backend_label,
+                    out_frame_idx,
+                )
+                break
+            mask_dict = {}
+            filename = os.path.join(self.video_dir, f"{out_frame_idx:09}.json")
+            for i, out_obj_id in enumerate(out_obj_ids):
+                raw_mask = out_mask_logits[i] > 0.0
+                if hasattr(raw_mask, "detach"):
+                    raw_mask = raw_mask.detach()
+                if hasattr(raw_mask, "cpu"):
+                    raw_mask = raw_mask.cpu()
+                if hasattr(raw_mask, "numpy"):
+                    raw_mask = raw_mask.numpy()
+                _obj_mask = np.asarray(raw_mask).squeeze()
+                mask_dict[str(out_obj_id)] = _obj_mask
+            if self.frame_shape is None:
+                self.frame_shape = self.get_frame_shape()
+            self._save_annotations(
+                filename, mask_dict, self.frame_shape, frame_idx=out_frame_idx
+            )
+            if self._should_stop():
+                logger.info(
+                    "%s propagation stopped cooperatively after frame %s.",
+                    self._backend_label,
+                    out_frame_idx,
+                )
+                break
+
+    def run(self, annotations, frame_idx):
+        """Initialize predictor state, seed all prompts, and propagate through the video."""
+        if self._should_stop():
+            return "Stopped by user."
+        import torch
+
+        with (
+            torch.inference_mode(),
+            torch_cancellable_forward(self.predictor, self._resolve_stop_event()),
+        ):
+            inference_state = self.predictor.init_state(
+                video_path=self.video_path,
+                async_loading_frames=True,
+            )
+            self.predictor.reset_state(inference_state)
+            self.frame_shape = self.get_frame_shape()
+
+            for annotation in annotations:
+                if self._should_stop():
+                    return "Stopped by user."
+                ann_frame_idx = (
+                    annotation["ann_frame_idx"]
+                    if "ann_frame_idx" in annotation
+                    else frame_idx
+                )
+                self.add_annotations(
+                    inference_state,
+                    ann_frame_idx,
+                    annotation.get("obj_id", 1),
+                    [annotation],
+                )
+
+            self._propagate(inference_state)
+        return None
 
 
-class SAM2VideoProcessor(BaseSAMVideoProcessor):
+class SAM2VideoProcessor(_VideoMaskPropagationProcessor):
     BASE_URL = "https://dl.fbaipublicfiles.com/segment_anything_2/092824/"
+    _backend_label = "SAM2"
 
     def __init__(
         self,
@@ -391,19 +531,11 @@ class SAM2VideoProcessor(BaseSAMVideoProcessor):
         model_config="sam2.1_hiera_s.yaml",
         epsilon_for_polygon=2.0,
         *,
+        device: str | None = None,
         stop_event=None,
         pred_worker=None,
     ):
-        """
-        Initializes the SAM2VideoProcessor with the given parameters.
-
-        Args:
-            video_dir (str): Directory containing video frames.
-            id_to_labels (dict): Mapping of object IDs to labels.
-            checkpoint_path (str, optional): Path to the model checkpoint.
-            model_config (str): Path to the model configuration file.
-            epsilon_for_polygon (float): Epsilon value for polygon approximation.
-        """
+        """Initialize SAM2VideoProcessor with checkpoint and config resolution."""
         self.model_config = model_config
         self.checkpoint_path = self._resolve_checkpoint_path(
             checkpoint_path, model_config
@@ -412,6 +544,7 @@ class SAM2VideoProcessor(BaseSAMVideoProcessor):
             video_dir,
             id_to_labels,
             epsilon_for_polygon,
+            device=device,
             stop_event=stop_event,
             pred_worker=pred_worker,
         )
@@ -439,12 +572,7 @@ class SAM2VideoProcessor(BaseSAMVideoProcessor):
 
         # Ensure Hydra is configured for SAM2 configs, even if another
         # Hydra-based project (e.g. EfficientTAM) was used earlier.
-        try:
-            GlobalHydra.instance().clear()
-        except Exception:
-            # Best-effort reset; continue even if Hydra is not yet initialised.
-            pass
-        initialize_config_module("sam2", version_base="1.2")
+        configure_hydra_config_module("sam2", version_base="1.2")
 
         if self._should_stop():
             raise InferenceCancelledError("SAM2 initialization cancelled.")
@@ -452,15 +580,20 @@ class SAM2VideoProcessor(BaseSAMVideoProcessor):
             sam2_checkpoint_url = (
                 f"{self.BASE_URL}{os.path.basename(self.checkpoint_path)}"
             )
-            cancellable_download_file(
+            self.checkpoint_path = cancellable_download_file(
                 sam2_checkpoint_url,
                 self.checkpoint_path,
                 stop_event=self._resolve_stop_event(),
+                cache_subdir="sam2",
             )
         if self._should_stop():
             raise InferenceCancelledError("SAM2 initialization cancelled.")
 
-        print(self.model_config, self.checkpoint_path)
+        logger.info(
+            "Initializing SAM2 predictor with config '%s' and checkpoint '%s'",
+            self.model_config,
+            self.checkpoint_path,
+        )
         return build_sam2_video_predictor(
             self.model_config, self.checkpoint_path, device=self.device
         )
@@ -468,6 +601,8 @@ class SAM2VideoProcessor(BaseSAMVideoProcessor):
     @staticmethod
     def _ensure_sam2_jit_compat() -> None:
         """Allow upstream SAM2Transforms to run on PyTorch builds lacking torch.jit.script."""
+        import torch
+
         if callable(getattr(getattr(torch, "jit", None), "script", None)):
             return
         try:
@@ -556,148 +691,32 @@ class SAM2VideoProcessor(BaseSAMVideoProcessor):
         """Handles settings specific to the device (MPS or CUDA)."""
         if self.device == "mps":
             self._warn_about_mps_support()
-        elif self.device == "cuda" and torch.cuda.is_available():
-            self._enable_cuda_optimizations()
+        elif str(self.device).startswith("cuda"):
+            import torch
+
+            if torch.cuda.is_available():
+                self._enable_cuda_optimizations()
 
     def _warn_about_mps_support(self):
-        """Prints a warning about preliminary support for MPS devices."""
-        print(
-            "\nSupport for MPS devices is preliminary. SAM 2 is trained with CUDA and might "
-            "give numerically different outputs and sometimes degraded performance on MPS. "
-            "See https://github.com/pytorch/pytorch/issues/84936 for a discussion."
+        """Log a warning about preliminary support for MPS devices."""
+        logger.warning(
+            "Support for MPS devices is preliminary. SAM 2 is trained with CUDA and might "
+            "give numerically different outputs and sometimes degraded performance on MPS."
         )
 
     def _enable_cuda_optimizations(self):
-        """Enables CUDA-specific optimizations for compatible devices."""
-        with torch.autocast("cuda", dtype=torch.bfloat16):
-            if torch.cuda.get_device_properties(0).major >= 8:
-                torch.backends.cuda.matmul.allow_tf32 = True
-                torch.backends.cudnn.allow_tf32 = True
+        """Enable TF32 matmul/cuDNN optimizations on Ampere+ CUDA GPUs."""
+        import torch
 
-    def add_annotations(self, inference_state, frame_idx, obj_id, annotations):
-        """
-        Adds annotations to the predictor and updates the mask.
-
-        Args:
-            inference_state: The current inference state of the predictor.
-            frame_idx (int): Index of the frame to annotate.
-            obj_id (int): Object ID for the annotations.
-            annotations (list): List of annotation dictionaries,
-            each with 'type', 'points', and 'labels'.
-        """
-        for annotation in annotations:
-            annot_type = annotation["type"]
-            if annot_type == "points":
-                self._add_points(
-                    inference_state,
-                    frame_idx,
-                    obj_id,
-                    annotation["points"],
-                    annotation["labels"],
-                )
-            elif annot_type == "box":
-                self._add_box(inference_state, frame_idx, obj_id, annotation["box"])
-            elif annot_type == "mask":
-                self._add_mask(inference_state, frame_idx, obj_id, annotation["mask"])
-            else:
-                print(f"Unknown annotation type: {annot_type}")
-
-    def _add_points(self, inference_state, frame_idx, obj_id, points, labels):
-        """Handles the addition of points annotations."""
-        self.predictor.add_new_points_or_box(
-            inference_state=inference_state,
-            frame_idx=frame_idx,
-            obj_id=obj_id,
-            points=np.array(points, dtype=np.float32),
-            labels=np.array(labels, dtype=np.int32),
-        )
-
-    def _add_box(self, inference_state, frame_idx, obj_id, box):
-        """Handles the addition of box annotations."""
-        self.predictor.add_new_points_or_box(
-            inference_state=inference_state,
-            frame_idx=frame_idx,
-            obj_id=obj_id,
-            box=box,
-        )
-
-    def _add_mask(self, inference_state, frame_idx, obj_id, mask):
-        """Handles the addition of mask annotations."""
-        self.predictor.add_new_mask(
-            inference_state=inference_state,
-            frame_idx=frame_idx,
-            obj_id=obj_id,
-            mask=mask,
-        )
-
-    def _propagate(self, inference_state):
-        """Runs mask propagation and visualizes the results every few frames."""
-        for (
-            out_frame_idx,
-            out_obj_ids,
-            out_mask_logits,
-        ) in self.predictor.propagate_in_video(inference_state):
-            if self._should_stop():
-                logger.info(
-                    "SAM2 propagation stopped cooperatively at frame %s.", out_frame_idx
-                )
-                break
-            mask_dict = {}
-            filename = os.path.join(self.video_dir, f"{out_frame_idx:09}.json")
-            for i, out_obj_id in enumerate(out_obj_ids):
-                _obj_mask = (out_mask_logits[i] > 0.0).cpu().numpy().squeeze()
-                mask_dict[str(out_obj_id)] = _obj_mask
-            self._save_annotations(
-                filename, mask_dict, self.frame_shape, frame_idx=out_frame_idx
-            )
-            if self._should_stop():
-                logger.info(
-                    "SAM2 propagation stopped cooperatively after frame %s.",
-                    out_frame_idx,
-                )
-                break
-
-    def run(self, annotations, frame_idx):
-        """
-        Runs the analysis workflow with specified annotations and frame index.
-
-        Args:
-            annotations (list): List of annotation dictionaries, each with 'type', 'points', and 'labels'.
-            frame_idx (int): Index of the frame to start the analysis.
-        """
-        if self._should_stop():
-            return "Stopped by user."
-        with torch_cancellable_forward(self.predictor, self._resolve_stop_event()):
-            inference_state = self.predictor.init_state(
-                video_path=self.video_path,
-                async_loading_frames=True,
-            )
-            self.predictor.reset_state(inference_state)
-            self.frame_shape = self.get_frame_shape()
-
-            for annotation in annotations:
-                if self._should_stop():
-                    return "Stopped by user."
-                frame_idx = (
-                    annotation["ann_frame_idx"]
-                    if "ann_frame_idx" in annotation
-                    else frame_idx
-                )
-                self.add_annotations(
-                    inference_state,
-                    frame_idx,
-                    annotation.get("obj_id", 1),
-                    [annotation],
-                )
-
-            self._propagate(inference_state)
+        if torch.cuda.get_device_properties(0).major >= 8:
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
 
 
 def load_annotations_from_video(video_path):
-    """
-    Load LabelMe annotations that sit next to extracted frames.
+    """Load LabelMe annotations that sit next to extracted frames.
 
-    Returns a tuple of (annotations, id_to_labels).
+    Returns a tuple of ``(annotations, id_to_labels)``.
     """
     video_dir = BaseSAMVideoProcessor._normalize_video_path(video_path)
     anno_jsons = sorted(glob.glob(os.path.join(video_dir, "*.json")))
@@ -710,13 +729,7 @@ def load_annotations_from_video(video_path):
     all_annotations = []
 
     for anno_json in anno_jsons:
-        ann_frame_idx = os.path.splitext(os.path.basename(anno_json))[0]
-        if "_" in ann_frame_idx:
-            ann_frame_idx = ann_frame_idx.split("_")[-1]
-        try:
-            ann_frame_idx = int(ann_frame_idx)
-        except ValueError:
-            ann_frame_idx = 0
+        ann_frame_idx = parse_frame_index_from_path(anno_json, default=0)
         label_processor = LabelProcessor(anno_json)
         annotations = label_processor.convert_shapes_to_annotations(ann_frame_idx)
         all_annotations.extend(annotations)
@@ -726,8 +739,7 @@ def load_annotations_from_video(video_path):
 
 
 def load_manual_seed_annotations_from_video(video_path):
-    """
-    Load only manual seed LabelMe annotations backed by PNG+JSON pairs.
+    """Load only manual seed LabelMe annotations backed by PNG+JSON pairs.
 
     This mirrors CUTIE-style manual seed handling: explicit seed frames are the
     authoritative inputs, while prediction outputs in the annotation store are
@@ -751,13 +763,7 @@ def load_manual_seed_annotations_from_video(video_path):
         except Exception:
             continue
 
-        frame_idx = os.path.splitext(os.path.basename(anno_json))[0]
-        if "_" in frame_idx:
-            frame_idx = frame_idx.split("_")[-1]
-        try:
-            ann_frame_idx = int(frame_idx)
-        except ValueError:
-            ann_frame_idx = 0
+        ann_frame_idx = parse_frame_index_from_path(anno_json, default=0)
 
         image_height = int(payload.get("imageHeight") or 0)
         image_width = int(payload.get("imageWidth") or 0)
@@ -849,6 +855,40 @@ def load_manual_seed_annotations_from_video(video_path):
     return all_annotations, id_to_labels
 
 
+def _run_sam_video_workflow(
+    video_path,
+    frame_idx: int,
+    build_processor: Callable[[dict[int, str]], _VideoMaskPropagationProcessor],
+    *,
+    pred_worker=None,
+    stop_event=None,
+) -> Optional[str]:
+    """Shared execution harness for SAM2 and EfficientTAM video propagation."""
+    if is_stop_requested(stop_event) or (
+        pred_worker is not None and getattr(pred_worker, "is_stopped", lambda: False)()
+    ):
+        return "Stopped by user."
+    all_annotations, id_to_labels = load_annotations_from_video(video_path)
+
+    analyzer: Optional[_VideoMaskPropagationProcessor] = None
+    try:
+        analyzer = build_processor(id_to_labels)
+        analyzer.run(all_annotations, frame_idx)
+    except InferenceCancelledError:
+        return "Stopped by user."
+    except RuntimeError as exc:
+        if is_stop_requested(stop_event):
+            return "Stopped by user."
+        logger.error("SAM video processing failed: %s", exc)
+        return None
+    finally:
+        if analyzer is not None:
+            analyzer.close()
+    if analyzer._should_stop():
+        return "Stopped by user."
+    return None
+
+
 def process_video(
     video_path,
     frame_idx=0,
@@ -859,24 +899,11 @@ def process_video(
     pred_worker=None,
     stop_event=None,
 ):
-    """
-    Processes a video by extracting frames, loading annotations from multiple JSON files, and running analysis.
-
-    Args:
-        video_path (str): Path to the video file.
-        frame_idx (int): Start from the first frame.
-        checkpoint_path (str, optional): Path to the model checkpoint.
-        model_config (str, optional): Path to the model configuration file.
-        epsilon_for_polygon (float, optional): Epsilon value for polygon approximation.
-    """
-    if is_stop_requested(stop_event) or (
-        pred_worker is not None and getattr(pred_worker, "is_stopped", lambda: False)()
-    ):
-        return "Stopped by user."
-    all_annotations, id_to_labels = load_annotations_from_video(video_path)
-
-    try:
-        analyzer = SAM2VideoProcessor(
+    """Process a video by loading annotations and running SAM2 propagation."""
+    return _run_sam_video_workflow(
+        video_path,
+        frame_idx,
+        lambda id_to_labels: SAM2VideoProcessor(
             video_dir=video_path,
             id_to_labels=id_to_labels,
             checkpoint_path=checkpoint_path,
@@ -884,18 +911,10 @@ def process_video(
             epsilon_for_polygon=epsilon_for_polygon,
             stop_event=stop_event,
             pred_worker=pred_worker,
-        )
-        analyzer.run(all_annotations, frame_idx)
-    except InferenceCancelledError:
-        return "Stopped by user."
-    except RuntimeError as e:
-        if is_stop_requested(stop_event):
-            return "Stopped by user."
-        print(e)
-        return None
-    if analyzer._should_stop():
-        return "Stopped by user."
-    return None
+        ),
+        pred_worker=pred_worker,
+        stop_event=stop_event,
+    )
 
 
 process_video.allow_force_thread_terminate = False
@@ -922,26 +941,15 @@ EFFICIENTTAM_REPO_ID = "yunyangx/efficient-track-anything"
 
 
 def _find_efficienttam_checkpoints_dir() -> Path:
-    """
-    Locate a directory for EfficientTAM checkpoints.
-
-    By default we store them under a per-user cache directory:
-    ``~/.cache/annolid/efficienttam/checkpoints``. This can be overridden
-    via the ``ANNOLID_EFFICIENTTAM_CACHE_DIR`` environment variable.
-    """
+    """Locate a directory for EfficientTAM checkpoints."""
     override = os.getenv("ANNOLID_EFFICIENTTAM_CACHE_DIR")
     if override:
         return Path(override).expanduser()
-    return Path.home() / ".cache" / "annolid" / "efficienttam" / "checkpoints"
+    return default_model_cache_dir("efficienttam") / "checkpoints"
 
 
 def _ensure_efficienttam_checkpoint(model_key: str, *, stop_event=None) -> str:
-    """
-    Ensure the requested EfficientTAM checkpoint is available locally.
-
-    Downloads from Hugging Face (yunyangx/efficient-track-anything) into a
-    persistent directory if missing and returns the resolved path.
-    """
+    """Ensure the requested EfficientTAM checkpoint is available locally."""
     if is_stop_requested(stop_event):
         raise InferenceCancelledError("EfficientTAM checkpoint download cancelled.")
     spec = EFFICIENTTAM_MODEL_SPECS.get(model_key)
@@ -952,13 +960,15 @@ def _ensure_efficienttam_checkpoint(model_key: str, *, stop_event=None) -> str:
         )
 
     dest_dir = _find_efficienttam_checkpoints_dir()
-    dest_dir.mkdir(parents=True, exist_ok=True)
     filename = spec["filename"]
     target = dest_dir / filename
 
-    if target.exists():
-        logger.info("Using cached EfficientTAM checkpoint at %s", target)
-        return str(target)
+    try:
+        if target.is_file() and target.stat().st_size > 0:
+            logger.info("Using cached EfficientTAM checkpoint at %s", target)
+            return str(target)
+    except OSError:
+        pass
 
     logger.info(
         "Downloading EfficientTAM checkpoint '%s' from %s to %s",
@@ -967,6 +977,32 @@ def _ensure_efficienttam_checkpoint(model_key: str, *, stop_event=None) -> str:
         dest_dir,
     )
     try:
+        from huggingface_hub import hf_hub_url
+    except ImportError:
+        hf_hub_url = None
+
+    if callable(hf_hub_url):
+        headers = None
+        try:
+            from huggingface_hub.utils import build_hf_headers
+
+            headers = dict(build_hf_headers())
+        except Exception:
+            headers = None
+        url = hf_hub_url(repo_id=EFFICIENTTAM_REPO_ID, filename=filename)
+        return cancellable_download_file(
+            url,
+            target,
+            stop_event=stop_event,
+            cache_subdir="efficienttam/checkpoints",
+            headers=headers,
+        )
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        from huggingface_hub import hf_hub_download
+
         output_path = hf_hub_download(
             repo_id=EFFICIENTTAM_REPO_ID,
             filename=filename,
@@ -976,7 +1012,6 @@ def _ensure_efficienttam_checkpoint(model_key: str, *, stop_event=None) -> str:
             revision="main",
             cache_dir=None,
         )
-        # Ensure the checkpoint resides exactly at `target`.
         resolved = Path(output_path)
         if resolved != target:
             if target.exists():
@@ -992,13 +1027,7 @@ def _ensure_efficienttam_checkpoint(model_key: str, *, stop_event=None) -> str:
 
 
 def _import_efficienttam_and_configure_hydra():
-    """
-    Import EfficientTAM and configure Hydra for its config module.
-
-    Relies on the vendored ``annolid.segmentation.SAM.efficienttam`` package
-    that ships with Annolid, so users do not need to install EfficientTAM
-    separately.
-    """
+    """Import vendored EfficientTAM and configure Hydra for its config module."""
     try:
         from annolid.segmentation.SAM import efficienttam  # type: ignore
     except Exception as exc:  # pragma: no cover - import guard
@@ -1007,27 +1036,16 @@ def _import_efficienttam_and_configure_hydra():
             "It should be included with the Annolid installation."
         ) from exc
 
-    try:
-        GlobalHydra.instance().clear()
-    except Exception:
-        pass
-    # Point Hydra at the EfficientTAM configs under this package.
-    initialize_config_module(
+    configure_hydra_config_module(
         "annolid.segmentation.SAM.efficienttam", version_base="1.2"
     )
-
     return efficienttam
 
 
-class EfficientTAMVideoProcessor(BaseSAMVideoProcessor):
-    """
-    Video propagation wrapper for EfficientTAM, mirroring SAM2VideoProcessor.
+class EfficientTAMVideoProcessor(_VideoMaskPropagationProcessor):
+    """Video propagation wrapper for EfficientTAM sharing the SAM2 pipeline."""
 
-    This class:
-      - Builds an EfficientTAM video predictor for a given model key.
-      - Ensures checkpoints are downloaded and cached automatically from HF.
-      - Converts propagated masks into LabelMe JSON + NDJSON via BaseSAMVideoProcessor.
-    """
+    _backend_label = "EfficientTAM"
 
     def __init__(
         self,
@@ -1036,6 +1054,7 @@ class EfficientTAMVideoProcessor(BaseSAMVideoProcessor):
         model_key: str = "efficienttam_s",
         epsilon_for_polygon: float = 2.0,
         *,
+        device: str | None = None,
         stop_event=None,
         pred_worker=None,
     ):
@@ -1047,12 +1066,12 @@ class EfficientTAMVideoProcessor(BaseSAMVideoProcessor):
                 f"Available: {', '.join(sorted(EFFICIENTTAM_MODEL_SPECS))}"
             )
         self.model_config = spec["config"]
-        # checkpoint_path will be resolved lazily via HF on first use
         self.checkpoint_path: Optional[str] = None
         super().__init__(
             video_dir,
             id_to_labels,
             epsilon_for_polygon,
+            device=device,
             stop_event=stop_event,
             pred_worker=pred_worker,
         )
@@ -1067,7 +1086,6 @@ class EfficientTAMVideoProcessor(BaseSAMVideoProcessor):
             build_efficienttam_video_predictor,
         )
 
-        # Resolve (and download if needed) the checkpoint.
         self.checkpoint_path = _ensure_efficienttam_checkpoint(
             self.model_key,
             stop_event=self._resolve_stop_event(),
@@ -1080,143 +1098,11 @@ class EfficientTAMVideoProcessor(BaseSAMVideoProcessor):
             self.model_config,
             self.checkpoint_path,
         )
-
-        device = self.device
-        model = build_efficienttam_video_predictor(
+        return build_efficienttam_video_predictor(
             config_file=self.model_config,
             ckpt_path=self.checkpoint_path,
-            device=device,
+            device=self.device,
         )
-        return model
-
-    def add_annotations(self, inference_state, frame_idx, obj_id, annotations):
-        """
-        Adds annotations to the EfficientTAM predictor and updates the mask.
-
-        Args:
-            inference_state: The current inference state of the predictor.
-            frame_idx (int): Index of the frame to annotate.
-            obj_id (int): Object ID for the annotations.
-            annotations (list): List of annotation dictionaries,
-            each with 'type', 'points', and 'labels'.
-        """
-        for annotation in annotations:
-            annot_type = annotation["type"]
-            if annot_type == "points":
-                self._add_points(
-                    inference_state,
-                    frame_idx,
-                    obj_id,
-                    annotation["points"],
-                    annotation["labels"],
-                )
-            elif annot_type == "box":
-                self._add_box(inference_state, frame_idx, obj_id, annotation["box"])
-            elif annot_type == "mask":
-                self._add_mask(inference_state, frame_idx, obj_id, annotation["mask"])
-            else:
-                logger.warning(
-                    "Unknown annotation type for EfficientTAM: %s", annot_type
-                )
-
-    def _add_points(self, inference_state, frame_idx, obj_id, points, labels):
-        """Handles the addition of points annotations."""
-        self.predictor.add_new_points_or_box(
-            inference_state=inference_state,
-            frame_idx=frame_idx,
-            obj_id=obj_id,
-            points=np.array(points, dtype=np.float32),
-            labels=np.array(labels, dtype=np.int32),
-        )
-
-    def _add_box(self, inference_state, frame_idx, obj_id, box):
-        """Handles the addition of box annotations."""
-        self.predictor.add_new_points_or_box(
-            inference_state=inference_state,
-            frame_idx=frame_idx,
-            obj_id=obj_id,
-            box=box,
-        )
-
-    def _add_mask(self, inference_state, frame_idx, obj_id, mask):
-        """Handles the addition of mask annotations."""
-        self.predictor.add_new_mask(
-            inference_state=inference_state,
-            frame_idx=frame_idx,
-            obj_id=obj_id,
-            mask=mask,
-        )
-
-    def _propagate(self, inference_state):
-        """Runs mask propagation and writes per-frame annotations."""
-        for (
-            out_frame_idx,
-            out_obj_ids,
-            out_mask_logits,
-        ) in self.predictor.propagate_in_video(inference_state):
-            if self._should_stop():
-                logger.info(
-                    "EfficientTAM propagation stopped cooperatively at frame %s.",
-                    out_frame_idx,
-                )
-                break
-            mask_dict = {}
-            filename = os.path.join(self.video_dir, f"{out_frame_idx:09}.json")
-            for i, out_obj_id in enumerate(out_obj_ids):
-                _obj_mask = (out_mask_logits[i] > 0.0).cpu().numpy().squeeze()
-                mask_dict[str(out_obj_id)] = _obj_mask
-            if self.frame_shape is None:
-                self.frame_shape = self.get_frame_shape()
-            self._save_annotations(
-                filename,
-                mask_dict,
-                self.frame_shape,
-                frame_idx=out_frame_idx,
-            )
-            if self._should_stop():
-                logger.info(
-                    "EfficientTAM propagation stopped cooperatively after frame %s.",
-                    out_frame_idx,
-                )
-                break
-
-    def run(self, annotations, frame_idx):
-        """
-        Runs the EfficientTAM workflow with specified annotations and frame index.
-
-        Args:
-            annotations (list): List of annotation dictionaries, each with 'type',
-                'points', and 'labels'.
-            frame_idx (int): Index of the frame to start the analysis.
-        """
-        if self._should_stop():
-            return "Stopped by user."
-        with torch_cancellable_forward(self.predictor, self._resolve_stop_event()):
-            inference_state = self.predictor.init_state(
-                # Use the original video file path so EfficientTAM can
-                # decode frames directly (via decord or OpenCV fallback).
-                video_path=self.video_path,
-                async_loading_frames=True,
-            )
-            self.predictor.reset_state(inference_state)
-            self.frame_shape = self.get_frame_shape()
-
-            for annotation in annotations:
-                if self._should_stop():
-                    return "Stopped by user."
-                ann_frame_idx = (
-                    annotation["ann_frame_idx"]
-                    if "ann_frame_idx" in annotation
-                    else frame_idx
-                )
-                self.add_annotations(
-                    inference_state,
-                    ann_frame_idx,
-                    annotation.get("obj_id", 1),
-                    [annotation],
-                )
-
-            self._propagate(inference_state)
 
 
 def process_video_efficienttam(
@@ -1228,41 +1114,21 @@ def process_video_efficienttam(
     pred_worker=None,
     stop_event=None,
 ):
-    """
-    Process a video with EfficientTAM by loading annotations and running tracking.
-
-    Args:
-        video_path (str): Path to the video file whose frames have been annotated.
-        frame_idx (int): Start frame index for propagation.
-        model_key (str): EfficientTAM model key (e.g. 'efficienttam_s', 'efficienttam_ti').
-        epsilon_for_polygon (float): Epsilon value for polygon approximation.
-    """
-    if is_stop_requested(stop_event) or (
-        pred_worker is not None and getattr(pred_worker, "is_stopped", lambda: False)()
-    ):
-        return "Stopped by user."
-    all_annotations, id_to_labels = load_annotations_from_video(video_path)
-
-    try:
-        analyzer = EfficientTAMVideoProcessor(
+    """Process a video with EfficientTAM by loading annotations and running tracking."""
+    return _run_sam_video_workflow(
+        video_path,
+        frame_idx,
+        lambda id_to_labels: EfficientTAMVideoProcessor(
             video_dir=video_path,
             id_to_labels=id_to_labels,
             model_key=model_key,
             epsilon_for_polygon=epsilon_for_polygon,
             stop_event=stop_event,
             pred_worker=pred_worker,
-        )
-        analyzer.run(all_annotations, frame_idx)
-    except InferenceCancelledError:
-        return "Stopped by user."
-    except RuntimeError as e:
-        if is_stop_requested(stop_event):
-            return "Stopped by user."
-        print(e)
-        return None
-    if analyzer._should_stop():
-        return "Stopped by user."
-    return None
+        ),
+        pred_worker=pred_worker,
+        stop_event=stop_event,
+    )
 
 
 process_video_efficienttam.allow_force_thread_terminate = False

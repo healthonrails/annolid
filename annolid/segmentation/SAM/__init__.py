@@ -92,21 +92,29 @@ class SAMModel:
     Reference: https://github.com/jvpassarelli/sam-clip-segmentation/blob/main/SAMCLIPInstanceSegmentation.py
     """
 
-    def __init__(self, sam_checkpoint="sam_vit_b_01ec64.pth"):
+    def __init__(self, sam_checkpoint="sam_vit_b_01ec64.pth", *, device=None):
         """
         Initializes the SAM model by loading the checkpoint file.
 
         sam_checkpoint (str): Path to the SAM checkpoint file.
+        device (str | None): Optional explicit compute device (e.g. 'cpu' or 'cuda').
         """
+        from annolid.utils.devices import resolve_device_str
+
         build_sam, _ = _require_segment_anything()
         if not os.path.exists(sam_checkpoint):
             raise FileNotFoundError(
-                f"SAM checkpoint file not found at path: {sam_checkpoint}")
+                f"SAM checkpoint file not found at path: {sam_checkpoint}"
+            )
         self.sam = build_sam(checkpoint=sam_checkpoint)
         import torch
 
-        if torch.cuda.is_available():
-            self.sam.to(device="cuda")
+        resolved_device = resolve_device_str(
+            device, allow_mps=False, torch_module=torch
+        )
+        if resolved_device != "cpu":
+            self.sam.to(device=resolved_device)
+        self.sam.eval()
 
     def generate_masks(self, image_path,
                        stability_score_threshold=.98,
@@ -154,9 +162,11 @@ class SAMModel:
         Returns:
             List: List of SAM masks.
         """
+        import torch
+
         _, SamAutomaticMaskGenerator = _require_segment_anything()
-        image = Image.open(image_path)
-        image_np = np.asarray(image)
+        with Image.open(image_path) as image:
+            image_np = np.asarray(image)
 
         mask_generator = SamAutomaticMaskGenerator(model=self.sam,
                                                    points_per_side=points_per_side,
@@ -165,7 +175,8 @@ class SAMModel:
                                                    crop_n_layers=crop_n_layers,
                                                    crop_n_points_downscale_factor=crop_n_points_downscale_factor,
                                                    min_mask_region_area=min_mask_region_area)  # Requires open-cv to run post-processing
-        masks = mask_generator.generate(image_np)
+        with torch.inference_mode():
+            masks = mask_generator.generate(image_np)
 
         filtered_masks = []
         for mask in masks:

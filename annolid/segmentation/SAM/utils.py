@@ -1,9 +1,26 @@
+from __future__ import annotations
+
 import os
-import numpy as np
+
 import cv2
-import torch
-import pycocotools.mask as mask_util
+import numpy as np
 from PIL import Image
+
+from annolid.utils.devices import resolve_torch_device
+from annolid.utils.numerics import IMAGENET_MEAN, IMAGENET_STD
+
+
+def _resolve_model_device(model):
+    """Infer target compute device from ``model`` parameters, falling back cleanly."""
+    params_fn = getattr(model, "parameters", None)
+    if callable(params_fn):
+        try:
+            first_param = next(iter(params_fn()), None)
+            if first_param is not None and hasattr(first_param, "device"):
+                return first_param.device
+        except (StopIteration, TypeError, RuntimeError):
+            pass
+    return resolve_torch_device(allow_mps=False)
 
 
 def get_mask_features(image, mask, model, preprocess=None):
@@ -16,8 +33,10 @@ def get_mask_features(image, mask, model, preprocess=None):
         model: The CLIP model used for encoding image features.
 
     Returns:
-        mask_features (Tensor): The features of the mask portion of the image.
+        mask_features (ndarray): The features of the mask portion of the image.
     """
+    import torch
+
     # Apply the mask to the image
     masked_image = image.copy()
     masked_image[~mask] = 0
@@ -25,11 +44,10 @@ def get_mask_features(image, mask, model, preprocess=None):
     # Preprocess the masked image
     masked_image = preprocess(Image.fromarray(masked_image))
 
-    # Convert the image to tensor and move to GPU
-    # image_input = torch.tensor(masked_image).unsqueeze(0).cuda()
-    image_input = masked_image.unsqueeze(0).cuda().float()
+    device = _resolve_model_device(model)
+    image_input = masked_image.unsqueeze(0).to(device=device, dtype=torch.float32)
 
-    with torch.no_grad():
+    with torch.inference_mode():
         # Encode image features
         image_features = model.encode_image(image_input).float()
 
@@ -116,6 +134,8 @@ def convert_to_annolid_format(
                 - "tracking_id": The tracking ID associated with the mask.
 
     """
+    import pycocotools.mask as mask_util
+
     pred_rows = []
     for mask in masks:
         mask_area = mask.get("area", 0)
@@ -238,10 +258,10 @@ def stream_video_frames(
     video_path,
     image_size,
     offload_video_to_cpu,
-    img_mean=(0.485, 0.456, 0.406),
-    img_std=(0.229, 0.224, 0.225),
+    img_mean=IMAGENET_MEAN,
+    img_std=IMAGENET_STD,
     batch_size=16,
-    compute_device=torch.device("cuda"),
+    compute_device=None,
 ):
     """
     Stream video frames directly from a video file using OpenCV with a generator approach.
@@ -251,8 +271,13 @@ def stream_video_frames(
 
     Frames are processed in batches to handle long videos efficiently.
     """
+    import torch
+
     if not os.path.isfile(video_path):
         raise FileNotFoundError(f"Video file {video_path} not found.")
+
+    if compute_device is None:
+        compute_device = resolve_torch_device(allow_mps=False, torch_module=torch)
 
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
@@ -264,29 +289,29 @@ def stream_video_frames(
     img_std = torch.tensor(img_std, dtype=torch.float32)[:, None, None]
 
     def frame_generator():
-        while True:
-            batch = []
-            for _ in range(batch_size):
-                ret, frame = cap.read()
-                if not ret:
+        try:
+            while True:
+                batch = []
+                for _ in range(batch_size):
+                    ret, frame = cap.read()
+                    if not ret:
+                        break
+                    frame = cv2.resize(frame, (image_size, image_size))
+                    frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                    frame = (
+                        torch.tensor(frame, dtype=torch.float32).permute(2, 0, 1)
+                        / 255.0
+                    )
+                    batch.append((frame - img_mean) / img_std)
+
+                if batch:
+                    images = torch.stack(batch)
+                    if not offload_video_to_cpu:
+                        images = images.to(compute_device)
+                    yield images
+                else:
                     break
-                frame = cv2.resize(frame, (image_size, image_size))
-                frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                frame = (
-                    torch.tensor(frame, dtype=torch.float32).permute(2, 0, 1) / 255.0
-                )
-                batch.append((frame - img_mean) / img_std)
-
-            # Yield the batch if it's not empty
-            if batch:
-                # Stack the batch into a single tensor
-                images = torch.stack(batch)
-                if not offload_video_to_cpu:
-                    images = images.to(compute_device)
-                yield images
-            else:
-                break
-
-        cap.release()
+        finally:
+            cap.release()
 
     return frame_generator(), video_height, video_width

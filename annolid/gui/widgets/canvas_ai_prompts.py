@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 import gc
 import hashlib
-import inspect
 import os
 import threading
 import time
@@ -20,6 +19,13 @@ from annolid.annotation.polygon_constraints import (
     make_instance_masks_exclusive as _default_make_instance_masks_exclusive,
     resolve_polygon_shape_conflicts as _default_resolve_polygon_shape_conflicts,
 )
+from annolid.detector.base import call_with_optional_stop
+from annolid.detector.text_prompt import (
+    boxes_to_candidates,
+    collect_detector_candidates,
+    normalize_prompt_output_mode,
+    resolve_prompt_default_label,
+)
 from annolid.gui.cursor_utils import set_widget_busy_cursor
 from annolid.gui.qt_threads import (
     DEFAULT_WORKER_THREAD_STACK_SIZE,
@@ -31,7 +37,11 @@ from annolid.utils.annotation_compat import (
     AI_MODELS as _DEFAULT_AI_MODELS,
     utils as _default_utils,
 )
-from annolid.utils.cancellation import InferenceCancelledError, ObservableStopEvent
+from annolid.utils.cancellation import (
+    InferenceCancelledError,
+    ObservableStopEvent,
+    is_stop_requested,
+)
 from annolid.utils.devices import clear_device_cache
 from annolid.utils.logger import logger
 from annolid.utils.mask_geometry import tight_mask_bbox
@@ -39,7 +49,6 @@ from annolid.utils.prompts import (
     DetectionBoxCandidate,
     assign_instance_labels,
     is_sliver_mask_remnant,
-    match_predicted_phrase_to_label,
     parse_every_prompt,
     parse_text_prompt,
     sanitize_and_nms_box_candidates,
@@ -496,25 +505,8 @@ class CanvasAiPromptMixin:
             )
         return len(removed)
 
-    @staticmethod
-    def _is_stop_requested(stop_event: threading.Event | None) -> bool:
-        return bool(stop_event is not None and stop_event.is_set())
-
-    @staticmethod
-    def _call_with_optional_stop(
-        fn, *args, stop_event: threading.Event | None = None, **kwargs
-    ):
-        if stop_event is not None:
-            try:
-                params = inspect.signature(fn).parameters
-                accepts_stop = "stop_event" in params or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-                )
-            except (TypeError, ValueError):
-                accepts_stop = False
-            if accepts_stop:
-                return fn(*args, stop_event=stop_event, **kwargs)
-        return fn(*args, **kwargs)
+    _is_stop_requested = staticmethod(is_stop_requested)
+    _call_with_optional_stop = staticmethod(call_with_optional_stop)
 
     @staticmethod
     def _extract_exemplar_boxes(rectangle_shapes) -> list[list[int]]:
@@ -1132,11 +1124,9 @@ class CanvasAiPromptMixin:
         if self._is_stop_requested(stop_event):
             return TextPromptComputationResult(shapes=[], priorities=[], cancelled=True)
 
-        resolved_mode = str(output_mode or "").strip().lower()
-        if resolved_mode in {"box", "boxes", "bbox"}:
-            resolved_mode = "rectangle"
-        elif resolved_mode not in {"polygon", "mask", "rectangle"}:
-            resolved_mode = "polygon" if is_polygon_output else "mask"
+        resolved_mode = normalize_prompt_output_mode(
+            output_mode, is_polygon_output=is_polygon_output
+        )
 
         every_spec = parse_every_prompt(prompt)
         if every_spec is not None and exemplar_boxes is None:
@@ -1158,11 +1148,7 @@ class CanvasAiPromptMixin:
             )
 
         parsed_prompt = parse_text_prompt(prompt)
-        default_label = (
-            parsed_prompt.phrases[0].label
-            if not parsed_prompt.is_empty
-            else (str(prompt or "").strip() or "object")
-        )
+        default_label = resolve_prompt_default_label(parsed_prompt, prompt)
 
         raw_candidates: list[DetectionBoxCandidate] = []
         countgd_conf = float(box_threshold) if box_threshold is not None else 0.23
@@ -1183,20 +1169,14 @@ class CanvasAiPromptMixin:
                 image_data=image_data,
                 stop_event=stop_event,
             )
-            for box in cgd_boxes or []:
-                raw_candidates.append(
-                    DetectionBoxCandidate(
-                        bbox=(
-                            float(box[0]),
-                            float(box[1]),
-                            float(box[2]),
-                            float(box[3]),
-                        ),
-                        label=default_label,
-                        score=max(countgd_conf, 0.5),
-                        source="countgd_exemplar",
-                    )
+            raw_candidates.extend(
+                boxes_to_candidates(
+                    cgd_boxes,
+                    label=default_label,
+                    score=max(countgd_conf, 0.5),
+                    source="countgd_exemplar",
                 )
+            )
         else:
             if use_countgd:
                 phrases_for_cgd = (
@@ -1216,20 +1196,14 @@ class CanvasAiPromptMixin:
                         image_data=image_data,
                         stop_event=stop_event,
                     )
-                    for box in cgd_boxes or []:
-                        raw_candidates.append(
-                            DetectionBoxCandidate(
-                                bbox=(
-                                    float(box[0]),
-                                    float(box[1]),
-                                    float(box[2]),
-                                    float(box[3]),
-                                ),
-                                label=phrase.label,
-                                score=max(countgd_conf, 0.45),
-                                source="countgd",
-                            )
+                    raw_candidates.extend(
+                        boxes_to_candidates(
+                            cgd_boxes,
+                            label=phrase.label,
+                            score=max(countgd_conf, 0.45),
+                            source="countgd",
                         )
+                    )
 
             if self._is_stop_requested(stop_event) or self._canvas_closing:
                 return TextPromptComputationResult(
@@ -1271,51 +1245,20 @@ class CanvasAiPromptMixin:
                         shapes=[], priorities=[], cancelled=True
                     )
                 if self._ai_model_rect is not None:
-                    detect_fn = getattr(self._ai_model_rect, "predict_detections", None)
                     try:
-                        if callable(detect_fn):
-                            gd_candidates = self._call_with_optional_stop(
-                                detect_fn,
+                        raw_candidates.extend(
+                            collect_detector_candidates(
+                                self._ai_model_rect,
                                 image_data,
                                 prompt,
+                                parsed_prompt=parsed_prompt,
+                                default_label=default_label,
                                 box_threshold=box_threshold,
-                                nms_iou_threshold=iou_threshold,
+                                iou_threshold=iou_threshold,
+                                source="grounding_dino",
                                 stop_event=stop_event,
                             )
-                            raw_candidates.extend(gd_candidates)
-                        else:
-                            bboxes = self._call_with_optional_stop(
-                                self._ai_model_rect.predict_bboxes,
-                                image_data,
-                                prompt,
-                                stop_event=stop_event,
-                            )
-                            for box, meta in bboxes or []:
-                                if isinstance(
-                                    meta, (int, float, np.floating, np.integer)
-                                ) and not isinstance(meta, bool):
-                                    cand_label = default_label
-                                    cand_score = float(meta)
-                                else:
-                                    cand_label = match_predicted_phrase_to_label(
-                                        str(meta or ""),
-                                        parsed_prompt,
-                                        fallback_label=default_label,
-                                    )
-                                    cand_score = 1.0
-                                raw_candidates.append(
-                                    DetectionBoxCandidate(
-                                        bbox=(
-                                            float(box[0]),
-                                            float(box[1]),
-                                            float(box[2]),
-                                            float(box[3]),
-                                        ),
-                                        label=cand_label,
-                                        score=cand_score,
-                                        source="grounding_dino",
-                                    )
-                                )
+                        )
                     except InferenceCancelledError:
                         return TextPromptComputationResult(
                             shapes=[], priorities=[], cancelled=True

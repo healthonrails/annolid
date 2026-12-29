@@ -6,20 +6,17 @@ later add interactive prompts without changing call sites.
 
 from __future__ import annotations
 
-import gc
-import inspect
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
-import torch
-from qtpy import QtCore
 
+from annolid.detector.base import call_with_optional_stop
 from annolid.segmentation.SAM.sam_v2 import (
     load_manual_seed_annotations_from_video,
 )
+from annolid.utils.devices import clear_device_cache
 from annolid.utils.logger import logger
-from annolid.gui.shape import Shape
 
 from .session import Sam3SessionConfig, Sam3SessionManager, Sam3StopRequested
 from .agent_video_orchestrator import (
@@ -117,15 +114,7 @@ class SAM3VideoProcessor(Sam3SessionManager):
                 logger.warning(
                     "SAM3 hit MPS OOM; retrying on CPU. Original error: %s", msg
                 )
-                try:
-                    gc.collect()
-                    empty_cache = getattr(
-                        getattr(torch, "mps", None), "empty_cache", None
-                    )
-                    if callable(empty_cache):
-                        empty_cache()
-                except Exception:
-                    pass
+                clear_device_cache(device="mps", collect_gc=True)
                 frames, masks = self._run_once("cpu", stop_event=stop_event)
             else:
                 raise
@@ -173,6 +162,7 @@ def process_video(
     sliding_window_size: Optional[int] = None,
     sliding_window_stride: Optional[int] = None,
     use_sliding_window_for_text_prompt: bool = True,
+    stop_event: Optional[Any] = None,
 ) -> str:
     """
     Run SAM3 video propagation seeded by existing LabelMe annotations.
@@ -209,7 +199,10 @@ def process_video(
         sliding_window_stride=sliding_window_stride,
         use_sliding_window_for_text_prompt=use_sliding_window_for_text_prompt,
     )
-    return processor.run()
+    return processor.run(stop_event=stop_event)
+
+
+process_video.allow_force_thread_terminate = False
 
 
 def process_video_with_agent(
@@ -280,21 +273,13 @@ def process_video_with_agent(
         allow_private_state_mutation=allow_private_state_mutation,
         reject_implausible_masks=reject_implausible_masks,
     )
-    run_kwargs: Dict[str, Any] = {
-        "video_path": str(video_path),
-        "agent_cfg": agent_cfg,
-        "tracking_cfg": tracking_cfg,
-    }
-    if stop_event is not None:
-        try:
-            params = inspect.signature(run_agent_seeded_sam3_video).parameters
-            if "stop_event" in params or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-            ):
-                run_kwargs["stop_event"] = stop_event
-        except (TypeError, ValueError):
-            pass
-    frames, masks = run_agent_seeded_sam3_video(**run_kwargs)
+    frames, masks = call_with_optional_stop(
+        run_agent_seeded_sam3_video,
+        video_path=str(video_path),
+        agent_cfg=agent_cfg,
+        tracking_cfg=tracking_cfg,
+        stop_event=stop_event,
+    )
     logger.info(
         "SAM3 agent-seeded propagation finished: frames=%d, masks=%d",
         frames,
@@ -303,10 +288,11 @@ def process_video_with_agent(
     return frames, masks
 
 
-def _shape_from_box(label: str, box: List[float]) -> Shape:
-    """
-    Build a rectangle Shape from a [x1, y1, x2, y2] box.
-    """
+def _shape_from_box(label: str, box: List[float]) -> Any:
+    """Build a rectangle Shape from a [x1, y1, x2, y2] box."""
+    from qtpy import QtCore
+    from annolid.gui.shape import Shape
+
     x1, y1, x2, y2 = box
     shape = Shape(
         label=label,
@@ -401,7 +387,7 @@ def _write_seed_annotations_to_ndjson(
 
     grouped = _group_annotations_by_frame(annotations)
     for frame_idx, anns in grouped.items():
-        shapes: List[Shape] = []
+        shapes: List[Any] = []
         for ann in anns:
             box = _extract_box_from_annotation(ann)
             if box is None:

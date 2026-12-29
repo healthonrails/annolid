@@ -1,7 +1,6 @@
 """modified from https://github.com/wkentaro/labelme/blob/main/labelme/ai/models/segment_anything.py"""
 
 import collections
-import hashlib
 import inspect
 import threading
 
@@ -13,41 +12,31 @@ try:
     import skimage.morphology as _skimage_morphology
 except ImportError:
     _skimage_morphology = None
+from annolid.detector.base import call_with_optional_stop
+from annolid.segmentation.SAM.common import SAM_PIXEL_MEAN_F32, SAM_PIXEL_STD_F32
+from annolid.segmentation.SAM.vis import get_preprocess_shape
 from annolid.utils.cancellation import (
     InferenceCancelledError,
     ObservableStopEvent,
+    is_stop_requested,
     onnx_cancellable_run,
 )
 from annolid.utils.logger import logger
+from annolid.utils.numerics import image_content_signature
+from annolid.utils.onnx_runtime import require_onnxruntime
 
 
 def _require_onnxruntime():
-    try:
-        import onnxruntime  # type: ignore
-    except ModuleNotFoundError as exc:
-        try:
-            from annolid.infrastructure.capabilities import ensure_capability
-
-            ensure_capability("onnx", reason="SAM ONNX interactive segmentation")
-            import onnxruntime  # type: ignore
-        except Exception as install_exc:
-            raise ModuleNotFoundError(
-                "Optional dependency 'onnxruntime' is required for ONNX SAM models. "
-                f"Install it with: pip install 'annolid[onnx]' ({install_exc})"
-            ) from exc
-    except ImportError as exc:
-        raise ImportError(
-            "Failed to import 'onnxruntime'. This usually indicates a broken install "
-            "or missing system DLLs. Reinstall onnxruntime (or onnxruntime-gpu) and "
-            "ensure the Microsoft Visual C++ Redistributable is installed on Windows. "
-            f"Original error: {exc}"
-        ) from exc
-    return onnxruntime
+    return require_onnxruntime(
+        "ONNX SAM models",
+        auto_install_reason="SAM ONNX interactive segmentation",
+        install_hint="pip install 'annolid[onnx]'",
+    )
 
 
 class SegmentAnythingModel:
     def __init__(self, name, encoder_path, decoder_path, *, stop_event=None):
-        if stop_event is not None and stop_event.is_set():
+        if is_stop_requested(stop_event):
             raise InferenceCancelledError("SAM ONNX initialization cancelled.")
         self.name = name
 
@@ -66,10 +55,10 @@ class SegmentAnythingModel:
         ort = _require_onnxruntime()
         try:
             self._encoder_session = ort.InferenceSession(encoder_path)
-            if stop_event is not None and stop_event.is_set():
+            if is_stop_requested(stop_event):
                 raise InferenceCancelledError("SAM ONNX initialization cancelled.")
             self._decoder_session = ort.InferenceSession(decoder_path)
-            if stop_event is not None and stop_event.is_set():
+            if is_stop_requested(stop_event):
                 raise InferenceCancelledError("SAM ONNX initialization cancelled.")
         except BaseException:
             self.close()
@@ -77,9 +66,13 @@ class SegmentAnythingModel:
 
     @staticmethod
     def _compute_image_key(image: np.ndarray) -> tuple:
-        arr = np.ascontiguousarray(image)
-        digest = hashlib.blake2b(arr.view(np.uint8), digest_size=16).hexdigest()
-        return (arr.shape, str(arr.dtype), digest)
+        return image_content_signature(image)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        self.close()
 
     def close(self) -> None:
         """Cancel any active image encoding thread and release ONNX sessions/caches."""
@@ -102,7 +95,7 @@ class SegmentAnythingModel:
             self._decoder_session = None
 
     def set_image(self, image: np.ndarray, *, stop_event=None):
-        if stop_event is not None and stop_event.is_set():
+        if is_stop_requested(stop_event):
             raise InferenceCancelledError("SAM image setup cancelled.")
         image = np.asarray(image).copy()
         image_key = self._compute_image_key(image)
@@ -136,28 +129,14 @@ class SegmentAnythingModel:
         encode_stop=None,
     ):
         logger.debug("Computing image embedding...")
-        accepts_stop = False
         try:
-            accepts_stop = (
-                "stop_event" in inspect.signature(_compute_image_embedding).parameters
+            image_embedding = call_with_optional_stop(
+                _compute_image_embedding,
+                image_size=self._image_size,
+                encoder_session=self._encoder_session,
+                image=image,
+                stop_event=encode_stop,
             )
-        except (TypeError, ValueError):
-            accepts_stop = False
-
-        try:
-            if accepts_stop:
-                image_embedding = _compute_image_embedding(
-                    image_size=self._image_size,
-                    encoder_session=self._encoder_session,
-                    image=image,
-                    stop_event=encode_stop,
-                )
-            else:
-                image_embedding = _compute_image_embedding(
-                    image_size=self._image_size,
-                    encoder_session=self._encoder_session,
-                    image=image,
-                )
         except InferenceCancelledError:
             logger.debug("Cancelled superseded or stopped SAM image embedding.")
             return
@@ -172,7 +151,7 @@ class SegmentAnythingModel:
             logger.debug("Done computing image embedding.")
 
     def _get_image_embedding(self, *, stop_event=None):
-        if stop_event is not None and stop_event.is_set():
+        if is_stop_requested(stop_event):
             raise InferenceCancelledError("SAM image embedding cancelled.")
 
         thread = getattr(self, "_thread", None)
@@ -188,7 +167,7 @@ class SegmentAnythingModel:
             try:
                 while thread.is_alive():
                     thread.join(timeout=0.02)
-                    if stop_event is not None and stop_event.is_set():
+                    if is_stop_requested(stop_event):
                         if encode_stop is not None:
                             encode_stop.set()
                         thread.join(timeout=0.5)
@@ -200,7 +179,7 @@ class SegmentAnythingModel:
 
         with self._lock:
             emb = self._image_embedding
-        if stop_event is not None and stop_event.is_set():
+        if is_stop_requested(stop_event):
             raise InferenceCancelledError("SAM image embedding cancelled.")
         return emb
 
@@ -233,14 +212,8 @@ class SegmentAnythingModel:
 
 def _compute_scale_to_resize_image(image_size, image):
     height, width = image.shape[:2]
-    if width > height:
-        scale = image_size / width
-        new_height = int(round(height * scale))
-        new_width = image_size
-    else:
-        scale = image_size / height
-        new_height = image_size
-        new_width = int(round(width * scale))
+    scale = float(image_size) / float(max(height, width))
+    new_height, new_width = get_preprocess_shape(height, width, image_size)
     return scale, new_height, new_width
 
 
@@ -269,14 +242,12 @@ def postprocess_masks(mask, img_size, input_size, original_size):
 
 
 def _compute_image_embedding(image_size, encoder_session, image, *, stop_event=None):
-    if stop_event is not None and stop_event.is_set():
+    if is_stop_requested(stop_event):
         raise InferenceCancelledError("SAM image embedding cancelled.")
     image = imgviz.asrgb(image)
 
     scale, x = _resize_image(image_size, image)
-    x = (x - np.array([123.675, 116.28, 103.53], dtype=np.float32)) / np.array(
-        [58.395, 57.12, 57.375], dtype=np.float32
-    )
+    x = (x - SAM_PIXEL_MEAN_F32) / SAM_PIXEL_STD_F32
     x = np.pad(
         x,
         (
@@ -299,12 +270,6 @@ def _compute_image_embedding(image_size, encoder_session, image, *, stop_event=N
     return image_embedding
 
 
-def _get_contour_length(contour):
-    contour_start = contour
-    contour_end = np.r_[contour[1:], contour[0:1]]
-    return np.linalg.norm(contour_end - contour_start, axis=1).sum()
-
-
 def _compute_mask_from_points(
     image_size,
     decoder_session,
@@ -315,7 +280,7 @@ def _compute_mask_from_points(
     *,
     stop_event=None,
 ):
-    if stop_event is not None and stop_event.is_set():
+    if is_stop_requested(stop_event):
         raise InferenceCancelledError("SAM mask decoding cancelled.")
     input_point = np.array(points, dtype=np.float32)
     input_label = np.array(point_labels, dtype=np.int32)
@@ -417,8 +382,6 @@ def _compute_mask_from_points(
                 keep[0] = False
                 mask[:] = keep[labels]
 
-    if 0:
-        imgviz.io.imsave("mask.jpg", imgviz.label2rgb(mask, imgviz.rgb2gray(image)))
     return mask
 
 

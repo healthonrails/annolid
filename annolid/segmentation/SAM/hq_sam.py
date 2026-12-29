@@ -1,24 +1,49 @@
+from __future__ import annotations
+
 import cv2
 import numpy as np
-import onnxruntime
-import matplotlib.pyplot as plt
-from annolid.annotation.masks import mask_to_polygons
+
+from annolid.segmentation.SAM.vis import (
+    get_preprocess_shape as _sam_get_preprocess_shape,
+    show_mask as show_mask,
+    show_points as show_points,
+)
+from annolid.utils.logger import logger
+from annolid.utils.onnx_runtime import require_onnxruntime
 
 
 class ONNXInference:
     def __init__(self, encoder_model_path, decoder_model_path):
         self.target_size = 1024
         self.input_size = (684, 1024)
+        self.encoder_session = None
+        self.decoder_session = None
         self.initialize_sessions(encoder_model_path, decoder_model_path)
 
     def initialize_sessions(self, encoder_model_path, decoder_model_path):
-        providers = [p for p in onnxruntime.get_available_providers(
-        ) if p != "TensorrtExecutionProvider"]
+        onnxruntime = require_onnxruntime("HQ-SAM ONNX inference")
+        providers = [
+            p
+            for p in onnxruntime.get_available_providers()
+            if p != "TensorrtExecutionProvider"
+        ]
         self.encoder_session = onnxruntime.InferenceSession(
-            encoder_model_path, providers=providers)
+            encoder_model_path, providers=providers
+        )
         self.encoder_input_name = self.encoder_session.get_inputs()[0].name
         self.decoder_session = onnxruntime.InferenceSession(
-            decoder_model_path, providers=providers)
+            decoder_model_path, providers=providers
+        )
+
+    def close(self) -> None:
+        self.encoder_session = None
+        self.decoder_session = None
+
+    def __enter__(self) -> ONNXInference:
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        self.close()
 
     def get_input_points(self, prompt):
         points, labels = [], []
@@ -34,14 +59,11 @@ class ONNXInference:
 
     def run_encoder(self, encoder_inputs):
         features = self.encoder_session.run(None, encoder_inputs)
-        image_embeddings, interm_embeddings = features[0], np.stack(
-            features[1:])
+        image_embeddings, interm_embeddings = features[0], np.stack(features[1:])
         return image_embeddings, interm_embeddings
 
     def get_preprocess_shape(self, oldh, oldw, long_side_length):
-        scale = long_side_length / max(oldh, oldw)
-        newh, neww = int(oldh * scale + 0.5), int(oldw * scale + 0.5)
-        return newh, neww
+        return _sam_get_preprocess_shape(oldh, oldw, long_side_length)
 
     def apply_coords(self, coords, original_size, target_length):
         old_h, old_w = original_size
@@ -51,17 +73,27 @@ class ONNXInference:
         coords[..., 1] *= new_h / old_h
         return coords
 
-    def run_decoder(self, image_embeddings, interm_embeddings,
-                    original_size, transform_matrix, prompt):
+    def run_decoder(
+        self,
+        image_embeddings,
+        interm_embeddings,
+        original_size,
+        transform_matrix,
+        prompt,
+    ):
         input_points, input_labels = self.get_input_points(prompt)
-        onnx_coord = np.concatenate(
-            [input_points, np.array([[0.0, 0.0]])], axis=0)[None, :, :]
-        onnx_label = np.concatenate(
-            [input_labels, np.array([-1])], axis=0)[None, :].astype(np.float32)
+        onnx_coord = np.concatenate([input_points, np.array([[0.0, 0.0]])], axis=0)[
+            None, :, :
+        ]
+        onnx_label = np.concatenate([input_labels, np.array([-1])], axis=0)[
+            None, :
+        ].astype(np.float32)
         onnx_coord = self.apply_coords(
-            onnx_coord, self.input_size, self.target_size).astype(np.float32)
-        onnx_coord = np.concatenate([onnx_coord, np.ones(
-            (1, onnx_coord.shape[1], 1), dtype=np.float32)], axis=2)
+            onnx_coord, self.input_size, self.target_size
+        ).astype(np.float32)
+        onnx_coord = np.concatenate(
+            [onnx_coord, np.ones((1, onnx_coord.shape[1], 1), dtype=np.float32)], axis=2
+        )
         onnx_coord = np.matmul(onnx_coord, transform_matrix.T)
         onnx_coord = onnx_coord[:, :, :2].astype(np.float32)
         onnx_mask_input = np.zeros((1, 1, 256, 256), dtype=np.float32)
@@ -78,15 +110,22 @@ class ONNXInference:
         masks, _, _ = self.decoder_session.run(None, decoder_inputs)
         inv_transform_matrix = np.linalg.inv(transform_matrix)
         transformed_masks = self.transform_masks(
-            masks, original_size, inv_transform_matrix)
+            masks, original_size, inv_transform_matrix
+        )
         return transformed_masks
 
     def transform_masks(self, masks, original_size, transform_matrix):
         output_masks = []
         for batch in range(masks.shape[0]):
-            batch_masks = [cv2.warpAffine(mask, transform_matrix[:2],
-                                          (original_size[1], original_size[0]),
-                                          flags=cv2.INTER_LINEAR) for mask in masks[batch]]
+            batch_masks = [
+                cv2.warpAffine(
+                    mask,
+                    transform_matrix[:2],
+                    (original_size[1], original_size[0]),
+                    flags=cv2.INTER_LINEAR,
+                )
+                for mask in masks[batch]
+            ]
             output_masks.append(batch_masks)
         return np.array(output_masks)
 
@@ -96,9 +135,12 @@ class ONNXInference:
         scale_y = self.input_size[0] / cv_image.shape[0]
         scale = min(scale_x, scale_y)
         transform_matrix = np.array([[scale, 0, 0], [0, scale, 0], [0, 0, 1]])
-        cv_image = cv2.warpAffine(cv_image, transform_matrix[:2],
-                                  (self.input_size[1], self.input_size[0]),
-                                  flags=cv2.INTER_LINEAR)
+        cv_image = cv2.warpAffine(
+            cv_image,
+            transform_matrix[:2],
+            (self.input_size[1], self.input_size[0]),
+            flags=cv2.INTER_LINEAR,
+        )
         encoder_inputs = {self.encoder_input_name: cv_image.astype(np.float32)}
         image_embeddings, interm_embeddings = self.run_encoder(encoder_inputs)
         return {
@@ -109,13 +151,18 @@ class ONNXInference:
         }
 
     def predict_masks(self, embedding, prompt):
-        masks = self.run_decoder(embedding["image_embeddings"],
-                                 embedding["interm_embeddings"],
-                                 embedding["original_size"],
-                                 embedding["transform_matrix"], prompt)
+        masks = self.run_decoder(
+            embedding["image_embeddings"],
+            embedding["interm_embeddings"],
+            embedding["original_size"],
+            embedding["transform_matrix"],
+            prompt,
+        )
         return masks
 
     def post_process(self, masks):
+        from annolid.annotation.masks import mask_to_polygons
+
         masks[masks > 0.0] = 255
         masks[masks <= 0.0] = 0
         masks = masks.astype(np.uint8)
@@ -127,37 +174,33 @@ class ONNXInferenceWrapper:
     def __init__(self, encoder_model_path, decoder_model_path):
         self.model = ONNXInference(encoder_model_path, decoder_model_path)
 
+    def close(self) -> None:
+        if self.model is not None:
+            self.model.close()
+
+    def __enter__(self) -> ONNXInferenceWrapper:
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        self.close()
+
     def infer(self, image_path, prompt):
         try:
             cv_image = cv2.imread(image_path)
+            if cv_image is None:
+                raise FileNotFoundError(f"Unable to read image: {image_path}")
             embedding = self.model.encode(cv_image)
             masks = self.model.predict_masks(embedding, prompt)
             masks = (masks > 0.0).astype(np.uint8)
             return masks
         except Exception as e:
-            print(f"Error during inference: {e}")
+            logger.warning("Error during HQ-SAM ONNX inference: %s", e)
             return None
-
-
-def show_mask(mask, ax, random_color=False):
-    color = np.random.random(3) if random_color else np.array(
-        [30/255, 144/255, 255/255, 0.6])
-    h, w = mask.shape[-2:]
-    mask_image = mask.reshape(h, w, 1) * color.reshape(1, 1, -1)
-    ax.imshow(mask_image)
-
-
-def show_points(coords, labels, ax, marker_size=375):
-    pos_points = coords[labels == 1]
-    neg_points = coords[labels == 0]
-    ax.scatter(pos_points[:, 0], pos_points[:, 1], color='green',
-               marker='*', s=marker_size, edgecolor='white', linewidth=1.25)
-    ax.scatter(neg_points[:, 0], neg_points[:, 1], color='red',
-               marker='*', s=marker_size, edgecolor='white', linewidth=1.25)
 
 
 if __name__ == "__main__":
     import argparse
+    import matplotlib.pyplot as plt
 
     parser = argparse.ArgumentParser(description="Run HQ-SAM ONNX inference demo.")
     parser.add_argument("--encoder", required=True, help="Path to HQ-SAM ONNX encoder.")
@@ -181,5 +224,5 @@ if __name__ == "__main__":
 
     show_points(input_point, input_label, plt.gca())
     show_mask(result_masks, plt.gca())
-    plt.axis('off')
+    plt.axis("off")
     plt.show()

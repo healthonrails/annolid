@@ -1,101 +1,67 @@
+from __future__ import annotations
+
+from collections import defaultdict, deque
 import os
-import cv2
 from pathlib import Path
-from annolid.segmentation.SAM.segment_anything import SegmentAnythingModel
-from annolid.data.videos import CV2Video
-from annolid.utils.files import find_most_recent_file
-from annolid.gui.shape import Shape
-from annolid.annotation.keypoints import save_labels
+
+import cv2
 import numpy as np
-from annolid.utils import annotation_compat as labelme
-from annolid.annotation.masks import mask_to_polygons
-from collections import deque, defaultdict
-from shapely.geometry import Point, Polygon
-from annolid.segmentation.SAM.sam_hq import SamHQSegmenter
-from annolid.gui.shape import MaskShape
-from annolid.utils.logger import logger
-from annolid.utils.annotation_store import AnnotationStoreError, load_labelme_json
+
+from annolid.annotation.keypoints import save_labels
+from annolid.data.videos import CV2Video
 from annolid.motion.optical_flow import optical_flow_settings_from
+from annolid.utils import annotation_compat as labelme
+from annolid.utils.annotation_store import AnnotationStoreError, load_labelme_json
+from annolid.utils.devices import clear_device_cache
+from annolid.utils.files import find_most_recent_file
+from annolid.utils.logger import logger
 
 
 def uniform_points_inside_polygon(polygon, num_points):
-    # Get the bounding box of the polygon
-    min_x, min_y, max_x, max_y = polygon.bounds
+    from shapely.geometry import Point
 
-    # Generate random points within the bounding box
+    min_x, min_y, max_x, max_y = polygon.bounds
     random_points = np.column_stack(
         (
             np.random.uniform(min_x, max_x, num_points),
             np.random.uniform(min_y, max_y, num_points),
         )
     )
-
-    # Filter points that are inside the polygon
     inside_points = [point for point in random_points if Point(point).within(polygon)]
-
     return np.array(inside_points)
 
 
 def find_polygon_center(polygon_points):
-    # Convert the list of polygon points to a Shapely Polygon
-    polygon = Polygon(polygon_points)
+    from shapely.geometry import Polygon
 
-    # Find the center of the polygon
-    center = polygon.centroid
-
-    return center
+    return Polygon(polygon_points).centroid
 
 
 def random_sample_near_center(center, num_points, max_distance):
-    # Randomly sample points near the center
     sampled_points = []
     for _ in range(num_points):
-        # Generate random angle and radius
         angle = np.random.uniform(0, 2 * np.pi)
         radius = np.random.uniform(0, max_distance)
-
-        # Calculate new point coordinates
         x = center.x + radius * np.cos(angle)
         y = center.y + radius * np.sin(angle)
-
         sampled_points.append((x, y))
-
     return np.array(sampled_points)
 
 
 def random_sample_inside_edges(polygon, num_points):
-    # Randomly sample points inside the edges of the polygon
-    sampled_points = []
-    min_x, min_y, max_x, max_y = polygon.bounds
-
-    for _ in range(num_points):
-        # Generate random point inside the bounding box
-        x = np.random.uniform(min_x, max_x)
-        y = np.random.uniform(min_y, max_y)
-        point = Point(x, y)
-
-        # Check if the point is inside the polygon
-        if point.within(polygon):
-            sampled_points.append((x, y))
-
-    return np.array(sampled_points)
+    return uniform_points_inside_polygon(polygon, num_points)
 
 
 def random_sample_outside_edges(polygon, num_points):
-    # Randomly sample points inside the edges of the polygon
+    from shapely.geometry import Point
+
     sampled_points = []
     min_x, min_y, max_x, max_y = polygon.bounds
-
     for _ in range(num_points):
-        # Generate random point inside the bounding box
         x = np.random.uniform(min_x, max_x)
         y = np.random.uniform(min_y, max_y)
-        point = Point(x, y)
-
-        # Check if the point is inside the polygon
-        if not point.within(polygon):
+        if not Point(x, y).within(polygon):
             sampled_points.append((x, y))
-
     return np.array(sampled_points)
 
 
@@ -105,36 +71,16 @@ def _get_cutie_core_video_processor_class():
     return CutieCoreVideoProcessor
 
 
-def find_bbox_center(polygon_points):
-    # Convert the list of polygon points to a NumPy array
-    points_array = np.array(polygon_points)
-
-    # Calculate the bounding box
-    min_x, min_y = np.min(points_array, axis=0)
-    max_x, max_y = np.max(points_array, axis=0)
-
-    # Calculate the center point of the bounding box
-    center_x = (min_x + max_x) / 2
-    center_y = (min_y + max_y) / 2
-
-    # Return the center point as a NumPy array
-    bbox_center = np.array([(center_x, center_y)])
-
-    return bbox_center
-
-
 def find_bbox(polygon_points):
-    # Convert the list of polygon points to a NumPy array
     points_array = np.array(polygon_points)
-
-    # Calculate the bounding box
     min_x, min_y = np.min(points_array, axis=0)
     max_x, max_y = np.max(points_array, axis=0)
+    return np.array([min_x, min_y, max_x, max_y])
 
-    # Return the top left point and bottom right as a NumPy array
-    bbox_ = np.array([min_x, min_y, max_x, max_y])
 
-    return bbox_
+def find_bbox_center(polygon_points):
+    min_x, min_y, max_x, max_y = find_bbox(polygon_points)
+    return np.array([((min_x + max_x) / 2, (min_y + max_y) / 2)])
 
 
 class MaxSizeQueue(deque):
@@ -184,6 +130,8 @@ class VideoProcessor:
         self.sam_name = kwargs.get("model_name", "Segment-Anything (Edge)")
         if self.sam_name == "sam_hq" and VideoProcessor.sam_hq is None:
             try:
+                from annolid.segmentation.SAM.sam_hq import SamHQSegmenter
+
                 VideoProcessor.sam_hq = SamHQSegmenter()
             except ModuleNotFoundError as exc:
                 raise RuntimeError(str(exc)) from exc
@@ -242,6 +190,8 @@ class VideoProcessor:
         )
         if VideoProcessor.sam_hq is None:
             try:
+                from annolid.segmentation.SAM.sam_hq import SamHQSegmenter
+
                 VideoProcessor.sam_hq = SamHQSegmenter()
             except ModuleNotFoundError as exc:
                 raise RuntimeError(str(exc)) from exc
@@ -298,14 +248,34 @@ class VideoProcessor:
         )
         return message
 
+    def close(self) -> None:
+        """Release capture, sub-processors, and accelerator caches."""
+        cap = getattr(self, "cap", None)
+        if cap is not None:
+            try:
+                cap.release()
+            except Exception:
+                logger.debug("Failed releasing EdgeSAM capture handle", exc_info=True)
+            self.cap = None
+        edge_sam = getattr(self, "edge_sam", None)
+        close_fn = getattr(edge_sam, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                logger.debug("Failed closing edge_sam instance", exc_info=True)
+        self.cutie_processor = None
+        clear_device_cache(device="cuda")
+
+    def __enter__(self) -> VideoProcessor:
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        self.close()
+
     def __del__(self):
         """Clean up resources."""
-        if hasattr(self, "cap") and self.cap is not None:
-            self.cap.release()
-        self.cutie_processor = None  # Clear processor on deletion
-        import torch
-
-        torch.cuda.empty_cache()
+        self.close()
 
     def get_model(
         self,
@@ -323,6 +293,8 @@ class VideoProcessor:
         Returns:
         - SegmentAnythingModel: The loaded model.
         """
+        from annolid.segmentation.SAM.segment_anything import SegmentAnythingModel
+
         name = "Segment-Anything (Edge)"
         current_file_path = os.path.abspath(__file__)
         current_folder = os.path.dirname(current_file_path)
@@ -341,6 +313,8 @@ class VideoProcessor:
         Returns:
         - tuple: A tuple containing two dictionaries (points_dict, point_labels_dict).
         """
+        from annolid.annotation.masks import mask_to_polygons
+
         data = load_labelme_json(json_file_path)
 
         points_dict = {}
@@ -397,6 +371,8 @@ class VideoProcessor:
         label_list = []
 
         if self.sam_name == "sam_hq" or self.sam_name == "efficientvit_sam":
+            from annolid.gui.shape import MaskShape
+
             bboxes = []
             for label, points in points_dict.items():
                 _bbox = find_bbox(points)
@@ -426,6 +402,9 @@ class VideoProcessor:
                 current_shape.points = points
                 label_list.append(current_shape)
         else:
+            from shapely.geometry import Point, Polygon
+            from annolid.gui.shape import Shape
+
             # Example usage of predict_polygon_from_points
             for label, points in points_dict.items():
                 orig_points = points
@@ -531,29 +510,39 @@ class VideoProcessor:
         point_tracking = kwargs.get("point_tracking", False)
         has_occlusion = kwargs.get("has_occlusion", False)
 
-        while not self.pred_worker.is_stopped():
-            if is_cutie:
-                # always predict to the end of the video
-                end_frame = self.num_frames
-                message = self.process_video_with_cutite(
-                    frames_to_propagate=end_frame,
-                    mem_every=mem_every,
-                    has_occlusion=has_occlusion,
-                )
-                return message
-            elif not point_tracking and not is_cutie:
-                if end_frame is None:
-                    end_frame = self.num_frames
-                for i in range(start_frame, end_frame + 1, step):
-                    if (
-                        getattr(self, "pred_worker", None) is not None
-                        and getattr(self.pred_worker, "is_stopped", lambda: False)()
-                    ):
-                        return f"Stopped#{i}"
-                    self.process_frame(i)
+        def _worker_stopped() -> bool:
+            worker = getattr(self, "pred_worker", None)
+            return bool(worker is not None and getattr(worker, "is_stopped", lambda: False)())
+
+        if _worker_stopped():
+            return f"Stopped#{start_frame}"
+
+        if is_cutie:
+            end_frame = self.num_frames
+            return self.process_video_with_cutite(
+                frames_to_propagate=end_frame,
+                mem_every=mem_every,
+                has_occlusion=has_occlusion,
+            )
+
+        if not point_tracking:
+            total = int(self.num_frames)
+            if total <= 0:
+                return None
+            if end_frame is None or int(end_frame) < 0:
+                actual_end = total - 1
             else:
-                self.pred_worker.stop_signal.emit()
-                return "Not implemented#404"
+                actual_end = min(int(end_frame), total - 1)
+            for i in range(int(start_frame), actual_end + 1, max(1, int(step))):
+                if _worker_stopped():
+                    return f"Stopped#{i}"
+                self.process_frame(i)
+            return None
+
+        worker = getattr(self, "pred_worker", None)
+        if worker is not None and hasattr(worker, "stop_signal"):
+            worker.stop_signal.emit()
+        return "Not implemented#404"
 
     process_video_frames.allow_force_thread_terminate = False
 

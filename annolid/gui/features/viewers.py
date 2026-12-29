@@ -111,10 +111,9 @@ class _LazySam2Manager:
 
     @staticmethod
     def is_sam2_model(identifier: str, weight: str) -> bool:
-        key = f"{identifier or ''} {weight or ''}".lower()
-        if "cutie" in key:
-            return False
-        return "sam2_hiera" in key
+        from annolid.segmentation.SAM.common import is_sam2_model
+
+        return is_sam2_model(identifier, weight)
 
     def build_video_processor(self, *args, **kwargs):
         return self._resolve().build_video_processor(*args, **kwargs)
@@ -139,10 +138,9 @@ class _LazySam3Manager:
 
     @staticmethod
     def is_sam3_model(identifier: str, weight: str) -> bool:
-        key = f"{identifier or ''} {weight or ''}".lower()
-        if "cutie" in key:
-            return False
-        return "sam3" in key
+        from annolid.segmentation.SAM.common import is_sam3_model
+
+        return is_sam3_model(identifier, weight)
 
     def close_session(self):
         if self._manager is None:
