@@ -385,11 +385,9 @@ def _build_depth_record(
 
 
 def _select_device() -> torch.device:
-    if torch.cuda.is_available():
-        return torch.device("cuda:0")
-    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-        return torch.device("mps")
-    return torch.device("cpu")
+    from annolid.utils.devices import resolve_torch_device
+
+    return resolve_torch_device(prefer_cuda_index=True, torch_module=torch)
 
 
 def _load_model(

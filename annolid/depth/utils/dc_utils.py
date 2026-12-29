@@ -1,96 +1,139 @@
-# This file is originally from DepthCrafter/depthcrafter/utils.py at main · Tencent/DepthCrafter
-# SPDX-License-Identifier: MIT License license
-#
-# This file may have been modified by ByteDance Ltd. and/or its affiliates on [date of modification]
-# Original file is released under [ MIT License license], with the full license text available at [https://github.com/Tencent/DepthCrafter?tab=License-1-ov-file].
-import numpy as np
-import matplotlib
+"""Video I/O helpers for Annolid depth estimation pipelines.
+
+Avoids eager Matplotlib imports so depth utilities work cleanly in lean and
+frozen desktop bundles, using OpenCV's built-in Inferno colormap for depth
+visualization.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import cv2
 import imageio
+import numpy as np
+
+__all__ = ["DECORD_AVAILABLE", "ensure_even", "read_video_frames", "save_video"]
 
 try:
     from decord import VideoReader, cpu
 
     DECORD_AVAILABLE = True
 except Exception:
-    import cv2
-
     DECORD_AVAILABLE = False
 
 
-def ensure_even(value):
-    return value if value % 2 == 0 else value + 1
+def ensure_even(value: int) -> int:
+    """Round an integer dimension up to the nearest even number."""
+    ival = int(value)
+    return ival if ival % 2 == 0 else ival + 1
 
 
-def read_video_frames(video_path, process_length, target_fps=-1, max_res=-1):
+def _safe_fps_value(raw_fps: Any, fallback: float = 30.0) -> float:
+    try:
+        val = float(raw_fps)
+    except (TypeError, ValueError):
+        return float(fallback)
+    if not np.isfinite(val) or val <= 0.0:
+        return float(fallback)
+    return val
+
+
+def _target_dimensions(
+    original_height: int,
+    original_width: int,
+    max_res: int,
+) -> tuple[int, int, bool]:
+    if max_res > 0 and max(original_height, original_width) > max_res:
+        scale = float(max_res) / float(max(original_height, original_width))
+        return (
+            ensure_even(round(original_height * scale)),
+            ensure_even(round(original_width * scale)),
+            True,
+        )
+    return original_height, original_width, False
+
+
+def read_video_frames(
+    video_path: str | Path,
+    process_length: int,
+    target_fps: float = -1,
+    max_res: int = -1,
+) -> tuple[np.ndarray, float]:
+    """Read sampled RGB video frames and return ``(frames_uint8, effective_fps)``."""
+    path_str = str(video_path)
     if DECORD_AVAILABLE:
-        vid = VideoReader(video_path, ctx=cpu(0))
+        vid = VideoReader(path_str, ctx=cpu(0))
         original_height, original_width = vid.get_batch([0]).shape[1:3]
-        height = original_height
-        width = original_width
-        if max_res > 0 and max(height, width) > max_res:
-            scale = max_res / max(original_height, original_width)
-            height = ensure_even(round(original_height * scale))
-            width = ensure_even(round(original_width * scale))
+        height, width, needs_resize = _target_dimensions(
+            original_height, original_width, max_res
+        )
+        if needs_resize:
+            vid = VideoReader(path_str, ctx=cpu(0), width=width, height=height)
 
-        vid = VideoReader(video_path, ctx=cpu(0), width=width, height=height)
-
-        avg_fps = float(vid.get_avg_fps() or 0.0)
-        if not np.isfinite(avg_fps) or avg_fps <= 0.0:
-            avg_fps = 30.0
+        avg_fps = _safe_fps_value(vid.get_avg_fps(), fallback=30.0)
         fps = avg_fps if target_fps <= 0 else float(target_fps)
         stride = max(round(avg_fps / fps) if fps > 0.0 else 1, 1)
         frames_idx = list(range(0, len(vid), stride))
         if process_length != -1 and process_length < len(frames_idx):
             frames_idx = frames_idx[:process_length]
         frames = vid.get_batch(frames_idx).asnumpy()
-    else:
-        cap = cv2.VideoCapture(video_path)
-        try:
-            original_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
-            if not np.isfinite(original_fps) or original_fps <= 0.0:
-                original_fps = float(target_fps) if target_fps > 0 else 30.0
-            original_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-            original_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        return frames, fps
 
-            if max_res > 0 and max(original_height, original_width) > max_res:
-                scale = max_res / max(original_height, original_width)
-                height = round(original_height * scale)
-                width = round(original_width * scale)
-
-            fps = original_fps if target_fps <= 0 else float(target_fps)
-            stride = max(round(original_fps / fps) if fps > 0.0 else 1, 1)
-
-            frames = []
-            frame_count = 0
-            while cap.isOpened():
-                ret, frame = cap.read()
-                if not ret or (process_length > 0 and frame_count >= process_length):
-                    break
-                if frame_count % stride == 0:
-                    frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)  # Convert BGR to RGB
-                    if max_res > 0 and max(original_height, original_width) > max_res:
-                        frame = cv2.resize(frame, (width, height))  # Resize frame
-                    frames.append(frame)
-                frame_count += 1
-        finally:
-            cap.release()
-        frames = (
-            np.stack(frames, axis=0)
-            if frames
-            else np.zeros((0, 0, 0, 3), dtype=np.uint8)
+    cap = cv2.VideoCapture(path_str)
+    try:
+        fallback_fps = float(target_fps) if target_fps > 0 else 30.0
+        original_fps = _safe_fps_value(cap.get(cv2.CAP_PROP_FPS), fallback=fallback_fps)
+        original_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        original_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        height, width, needs_resize = _target_dimensions(
+            original_height, original_width, max_res
         )
 
+        fps = original_fps if target_fps <= 0 else float(target_fps)
+        stride = max(round(original_fps / fps) if fps > 0.0 else 1, 1)
+
+        collected: list[np.ndarray] = []
+        frame_count = 0
+        while cap.isOpened():
+            ret, frame = cap.read()
+            if not ret or (process_length > 0 and frame_count >= process_length):
+                break
+            if frame_count % stride == 0:
+                frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                if needs_resize:
+                    frame_rgb = cv2.resize(frame_rgb, (width, height))
+                collected.append(frame_rgb)
+            frame_count += 1
+    finally:
+        cap.release()
+
+    frames = (
+        np.stack(collected, axis=0)
+        if collected
+        else np.zeros((0, 0, 0, 3), dtype=np.uint8)
+    )
     return frames, fps
 
 
-def save_video(frames, output_video_path, fps=10, is_depths=False, grayscale=False):
-    safe_fps = (
-        float(fps)
-        if (fps is not None and np.isfinite(float(fps)) and float(fps) > 0.0)
-        else 30.0
-    )
+def _colorize_depth_inferno_rgb(depth_u8: np.ndarray) -> np.ndarray:
+    """Apply Inferno colormap to a 2D uint8 depth slice and return RGB uint8."""
+    colored_bgr = cv2.applyColorMap(depth_u8, cv2.COLORMAP_INFERNO)
+    return cv2.cvtColor(colored_bgr, cv2.COLOR_BGR2RGB)
+
+
+def save_video(
+    frames: np.ndarray,
+    output_video_path: str | Path,
+    fps: float = 10,
+    is_depths: bool = False,
+    grayscale: bool = False,
+) -> None:
+    """Encode RGB or depth frames to an MP4 video with finite-value guards."""
+    safe_fps = _safe_fps_value(fps, fallback=30.0)
     writer = imageio.get_writer(
-        output_video_path,
+        str(output_video_path),
         fps=safe_fps,
         macro_block_size=1,
         codec="libx264",
@@ -98,13 +141,6 @@ def save_video(frames, output_video_path, fps=10, is_depths=False, grayscale=Fal
     )
     try:
         if is_depths:
-            colormaps = getattr(matplotlib, "colormaps", None)
-            cmap = (
-                colormaps.get_cmap("inferno")
-                if colormaps is not None and hasattr(colormaps, "get_cmap")
-                else matplotlib.cm.get_cmap("inferno")
-            )
-            colormap = np.array(cmap.colors)
             frames_arr = np.asarray(frames, dtype=np.float32)
             finite_mask = np.isfinite(frames_arr)
             if np.any(finite_mask):
@@ -124,9 +160,7 @@ def save_video(frames, output_video_path, fps=10, is_depths=False, grayscale=Fal
                     scaled = np.clip((depth - d_min) / denom * 255.0, 0.0, 255.0)
                     depth_norm = scaled.astype(np.uint8)
                 depth_vis = (
-                    (colormap[depth_norm] * 255).astype(np.uint8)
-                    if not grayscale
-                    else depth_norm
+                    depth_norm if grayscale else _colorize_depth_inferno_rgb(depth_norm)
                 )
                 writer.append_data(depth_vis)
         else:
