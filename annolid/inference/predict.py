@@ -12,15 +12,13 @@ import itertools
 import logging
 import queue
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import cv2
 import numpy as np
-import pandas as pd
 import torch
 
 import pycocotools.mask as mask_util
-from torchvision.ops import nms
 
 from annolid.annotation.keypoints import save_labels
 from annolid.annotation.masks import mask_iou
@@ -29,17 +27,27 @@ from annolid.data.videos import key_frames
 from annolid.postprocessing.quality_control import TracksResults, pred_dict_to_labelme
 from annolid.segmentation.maskrcnn.coco_dataset import load_class_names
 from annolid.tracker.simple_instances import SimpleInstances
+from annolid.utils.bbox import nms_xyxy
+from annolid.utils.devices import get_device
+from annolid.utils.draw import blend_mask_overlay
 
 logger = logging.getLogger(__name__)
 
 
 def _get_device() -> str:
     """Return the best available torch device string."""
-    if torch.cuda.is_available():
-        return "cuda"
-    if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
-        return "mps"
-    return "cpu"
+    return get_device()
+
+
+def _nms_boxes(boxes: Any, scores: Any, iou_threshold: float) -> Any:
+    """Run xyxy NMS using torchvision when available, else Annolid's NumPy kernel."""
+    try:
+        from torchvision.ops import nms
+
+        return nms(boxes, scores, iou_threshold)
+    except ImportError:
+        kept = nms_xyxy(boxes, scores, iou_threshold)
+        return torch.as_tensor(kept, dtype=torch.long)
 
 
 def _build_model(
@@ -169,6 +177,8 @@ class Segmentor:
 
     def to_labelme(self, instances, image_path: str, height: int, width: int) -> str:
         """Convert ``instances`` to a LabelMe JSON file and return its path."""
+        import pandas as pd
+
         results = self._process_instances(instances, width=width)
         if results:
             df_res = pd.DataFrame(results)
@@ -257,9 +267,7 @@ class Segmentor:
 
             if has_mask:
                 mask = instances.pred_masks[i].numpy()
-                colored_mask = np.zeros_like(vis)
-                colored_mask[mask > 0] = color
-                vis = cv2.addWeighted(vis, 1.0, colored_mask, 0.4, 0)
+                blend_mask_overlay(vis, mask, color, alpha=0.4, in_place=True)
 
         return vis
 
@@ -332,9 +340,11 @@ class Segmentor:
                         tracking_results += _res
                 frame_number += 1
                 if frame_number % 100 == 0:
-                    print("Processing frame number: ", frame_number)
+                    logger.info("Processing frame number: %d", frame_number)
         finally:
             self.cap.release()
+
+        import pandas as pd
 
         if tracking_results:
             df = pd.DataFrame(tracking_results)
@@ -370,9 +380,9 @@ class Segmentor:
         df_top.to_csv(tracking_results_csv)
 
         if on_keyframes:
-            print(f"Done. Please check your results in folder: {out_img_dir}")
+            logger.info("Done. Please check your results in folder: %s", out_img_dir)
             return out_img_dir
-        print("Done!")
+        logger.info("Done!")
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -390,61 +400,50 @@ class Segmentor:
                 self._queue_counter = counter
             instance_queue.put((1 - out_dict["class_score"], next(counter), out_dict))
 
-    def _overlap_with_subject_instance(self, out_dict: dict) -> bool:
-        if self.subject_queue.qsize() == 0:
+    @staticmethod
+    def _overlap_with_queue(
+        instance_queue: queue.PriorityQueue, out_dict: dict
+    ) -> bool:
+        if instance_queue.qsize() == 0:
             return True
-        subject_instance_best_score = self.subject_queue.get()
-        _iou = mask_iou(
-            subject_instance_best_score[-1]["segmentation"], out_dict["segmentation"]
-        )
-        self.subject_queue.put(subject_instance_best_score)
-        return _iou > 0
+        best_entry = instance_queue.get()
+        try:
+            return (
+                mask_iou(best_entry[-1]["segmentation"], out_dict["segmentation"]) > 0
+            )
+        finally:
+            instance_queue.put(best_entry)
+
+    @staticmethod
+    def _queues_overlap(
+        queue_a: queue.PriorityQueue, queue_b: queue.PriorityQueue
+    ) -> bool:
+        if queue_a.qsize() == 0 or queue_b.qsize() == 0:
+            return True
+        entry_a = queue_a.get()
+        entry_b = queue_b.get()
+        try:
+            return (
+                mask_iou(entry_a[-1]["segmentation"], entry_b[-1]["segmentation"]) > 0
+            )
+        finally:
+            queue_a.put(entry_a)
+            queue_b.put(entry_b)
+
+    def _overlap_with_subject_instance(self, out_dict: dict) -> bool:
+        return self._overlap_with_queue(self.subject_queue, out_dict)
 
     def _overlap_with_left_object(self, out_dict: dict) -> bool:
-        if self.left_object_queue.qsize() == 0:
-            return True
-        left_object_best_score = self.left_object_queue.get()
-        _iou = mask_iou(
-            left_object_best_score[-1]["segmentation"], out_dict["segmentation"]
-        )
-        self.left_object_queue.put(left_object_best_score)
-        return _iou > 0
+        return self._overlap_with_queue(self.left_object_queue, out_dict)
 
     def _overlap_with_right_object(self, out_dict: dict) -> bool:
-        if self.right_object_queue.qsize() == 0:
-            return True
-        right_object_best_score = self.right_object_queue.get()
-        _iou = mask_iou(
-            right_object_best_score[-1]["segmentation"], out_dict["segmentation"]
-        )
-        self.right_object_queue.put(right_object_best_score)
-        return _iou > 0
+        return self._overlap_with_queue(self.right_object_queue, out_dict)
 
     def subject_overlap_with_right_object(self) -> bool:
-        if self.right_object_queue.qsize() == 0:
-            return True
-        right_object_best_score = self.right_object_queue.get()
-        subject_best_score = self.subject_queue.get()
-        _iou = mask_iou(
-            right_object_best_score[-1]["segmentation"],
-            subject_best_score[-1]["segmentation"],
-        )
-        self.right_object_queue.put(right_object_best_score)
-        self.subject_queue.put(subject_best_score)
-        return _iou > 0
+        return self._queues_overlap(self.right_object_queue, self.subject_queue)
 
     def subject_overlap_with_left_object(self) -> bool:
-        if self.left_object_queue.qsize() == 0:
-            return True
-        left_object_best_score = self.left_object_queue.get()
-        subject_best_score = self.subject_queue.get()
-        _iou = mask_iou(
-            left_object_best_score[-1]["segmentation"],
-            subject_best_score[-1]["segmentation"],
-        )
-        self.left_object_queue.put(left_object_best_score)
-        self.subject_queue.put(subject_best_score)
-        return _iou > 0
+        return self._queues_overlap(self.left_object_queue, self.subject_queue)
 
     def _process_instances(self, instances, frame_number: int = 0, width=None) -> list:
         """Convert ``SimpleInstances`` to a list of result dicts."""
@@ -461,7 +460,7 @@ class Segmentor:
             tracking_ids = None
 
         # Apply global NMS across all classes
-        _keep = nms(boxes, scores, self.overlap_threshold)
+        _keep = _nms_boxes(boxes, scores, self.overlap_threshold)
         boxes = boxes[_keep]
         scores = scores[_keep]
         classes = classes[_keep]

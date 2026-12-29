@@ -12,7 +12,6 @@ saved in LabelMe format or injected directly into the canvas.
 from __future__ import annotations
 
 import contextlib
-import inspect
 import os
 import threading
 from dataclasses import dataclass
@@ -27,6 +26,7 @@ from PIL import Image
 
 from annolid.annotation.keypoints import save_labels
 from annolid.annotation.polygon_constraints import resolve_polygon_shape_conflicts
+from annolid.detector.base import accepts_stop_event as _accepts_stop_event
 from annolid.gui.shape import Shape
 from annolid.utils.cancellation import (
     InferenceCancelledError,
@@ -69,11 +69,15 @@ class Florence2Result:
 
 def get_device_and_dtype() -> Tuple[str, "torch.dtype"]:
     """Resolve the preferred torch device and dtype."""
+    from annolid.utils.devices import resolve_device_str
+
     if torch is None:
         raise ImportError(
             "Florence-2 requires PyTorch. Install torch to enable this feature."
         )
-    device = "cuda:0" if torch.cuda.is_available() else "cpu"
+    device = resolve_device_str(
+        allow_mps=False, prefer_cuda_index=True, torch_module=torch
+    )
     torch_dtype = torch.float32
     return device, torch_dtype
 
@@ -141,17 +145,6 @@ def convert_to_mask_dict(
             mask_dict["labels"].append(label or "florence")
 
     return mask_dict
-
-
-def _accepts_stop_event(func: Any) -> bool:
-    try:
-        sig = inspect.signature(func)
-    except (TypeError, ValueError):
-        return False
-    params = sig.parameters
-    if "stop_event" in params:
-        return True
-    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 def load_model_and_processor(

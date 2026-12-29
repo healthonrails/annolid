@@ -1375,6 +1375,7 @@ def test_canvas_mid_inference_cancel_propagates_observable_event_and_deferred_cl
 
 
 def test_countgd_object_counter_ignores_host_cli_argv_and_supports_stop_and_close(
+    tmp_path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import importlib
@@ -1448,10 +1449,12 @@ def test_countgd_object_counter_ignores_host_cli_argv_and_supports_stop_and_clos
         lambda *_a, **_kw: {"model": {}},
     )
 
+    dummy_ckpt = tmp_path / "dummy.pth"
+    dummy_ckpt.write_bytes(b"placeholder")
     counter = cgd_predict.ObjectCounter.__new__(cgd_predict.ObjectCounter)
     counter.here = "/tmp"
     counter.device = "cpu"
-    counter.model = counter._load_model("dummy.pth", "dummy_cfg.py", "cpu")
+    counter.model = counter._load_model(str(dummy_ckpt), "dummy_cfg.py", "cpu")
     counter.transform = lambda _pil, target: (torch.zeros((3, 16, 16)), target)
 
     pil_img = Image.new("RGB", (32, 32))

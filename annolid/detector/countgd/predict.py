@@ -1,30 +1,61 @@
-import random
-import shutil
-import torch
-import os
-from PIL import Image
-import numpy as np
+"""Annolid wrapper around CountGD for open-vocabulary object counting and detection."""
+
+from __future__ import annotations
+
 import argparse
-from .util.slconfig import SLConfig
-from .util.misc import nested_tensor_from_tensor_list
-from .datasets import transforms as T
+import logging
+import os
+from pathlib import Path
+import shutil
 import threading
+from typing import TYPE_CHECKING, Any, Union
+
+import numpy as np
+from PIL import Image
+
+if TYPE_CHECKING:
+    import torch
+
+from annolid.detector.base import BaseBoxDetector
+from annolid.detector.text_prompt import boxes_to_candidates
+from annolid.utils.bbox import normalized_xywh_to_xyxy
 from annolid.utils.cancellation import (
     InferenceCancelledError,
     cancellable_download_file,
     is_stop_requested,
     torch_cancellable_forward,
 )
-from annolid.utils.devices import clear_device_cache, get_device
-from typing import Union
+from annolid.utils.devices import clear_device_cache, resolve_device_str
+from annolid.utils.numerics import IMAGENET_MEAN, IMAGENET_STD
+from annolid.utils.prompts import (
+    DetectionBoxCandidate,
+    format_grounding_dino_caption,
+    sanitize_and_nms_box_candidates,
+)
+
+__all__ = ["DEFAULT_CONF_THRESH", "ObjectCounter"]
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_CONF_THRESH = 0.23
 
 
-class ObjectCounter:
-    """
-    A class for counting objects in images based on text prompts and optional visual exemplars.
-    """
+def _load_pil_rgb(image: Union[str, Path, Image.Image, np.ndarray]) -> Image.Image:
+    """Convert a file path, PIL image, or RGB NumPy array to a detached RGB PIL image."""
+    if isinstance(image, (str, Path)):
+        with Image.open(image) as fh:
+            return fh.convert("RGB")
+    if isinstance(image, Image.Image):
+        return image.convert("RGB")
+    if isinstance(image, np.ndarray):
+        return Image.fromarray(image).convert("RGB")
+    raise ValueError(
+        "image must be a file path (str/Path), PIL.Image.Image, or numpy.ndarray."
+    )
+
+
+class ObjectCounter(BaseBoxDetector):
+    """Count and localize objects using CountGD text prompts and optional visual exemplars."""
 
     device = "cpu"
 
@@ -33,31 +64,24 @@ class ObjectCounter:
         model_path: str = "checkpoint_best_regular.pth",
         config_path: str = "cfg_app.py",
         *,
+        device: str | None = None,
         stop_event: threading.Event | None = None,
-    ):
-        """
-        Initializes the ObjectCounter with the model and configuration.
-
-        Args:
-            model_path: Path to the pretrained model checkpoint.
-            config_path: Path to the configuration file.
-            stop_event: Optional cooperative cancellation event.
-        """
+    ) -> None:
         if is_stop_requested(stop_event):
             raise InferenceCancelledError("CountGD initialization cancelled.")
 
-        self.model = None
-        self.transform = None
-        self.device = get_device()
+        self.model: torch.nn.Module | None = None
+        self.transform: Any = None
+        self.device = resolve_device_str(device)
         self.here = os.path.dirname(os.path.abspath(__file__))
-        config_path = os.path.join(self.here, config_path)
+        resolved_config_path = os.path.join(self.here, config_path)
         preferred_model_path = os.path.join(self.here, model_path)
         self.annolid_git_repo = (
             "https://github.com/healthonrails/annolid/releases/download/v1.2.0"
         )
         self._REMOTE_MODEL_URL = f"{self.annolid_git_repo}/checkpoint_best_regular.pth"
         self._MD5 = "1492bfdd161ac1de471d0aafb32b174d"
-        model_path = cancellable_download_file(
+        resolved_model_path = cancellable_download_file(
             self._REMOTE_MODEL_URL,
             preferred_model_path,
             md5=self._MD5,
@@ -98,8 +122,8 @@ class ObjectCounter:
         )
 
         self.model = self._load_model(
-            model_path,
-            config_path,
+            resolved_model_path,
+            resolved_config_path,
             self.device,
             bert_dir=resolved_bert_dir,
             stop_event=stop_event,
@@ -109,10 +133,12 @@ class ObjectCounter:
             raise InferenceCancelledError("CountGD initialization cancelled.")
         self.transform = self._build_transforms()
 
-    def _build_transforms(self, size: int = 800, max_size: int = 1333) -> T.Compose:
-        """Builds data transformations for image preprocessing."""
+    def _build_transforms(self, size: int = 800, max_size: int = 1333) -> Any:
+        """Build CountGD image resize and ImageNet normalization transforms."""
+        from .datasets import transforms as T
+
         normalize = T.Compose(
-            [T.ToTensor(), T.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])]
+            [T.ToTensor(), T.Normalize(list(IMAGENET_MEAN), list(IMAGENET_STD))]
         )
         return T.Compose([T.RandomResize([size], max_size=max_size), normalize])
 
@@ -125,9 +151,11 @@ class ObjectCounter:
         bert_dir: str | None = None,
         stop_event: threading.Event | None = None,
     ) -> torch.nn.Module:
-        """Loads the counting model from a checkpoint."""
+        """Load the CountGD checkpoint safely under ``safe_torch_load``."""
         if is_stop_requested(stop_event):
             raise InferenceCancelledError("CountGD model loading cancelled.")
+
+        from .util.slconfig import SLConfig
 
         cfg = SLConfig.fromfile(config_path)
         cfg.merge_from_dict(
@@ -146,14 +174,10 @@ class ObjectCounter:
             if k not in args_vars:
                 setattr(args, k, v)
             elif args_vars[k] != v:
-                print(
-                    f"Warning: Overriding config parameter '{k}' with command-line value."
+                logger.warning(
+                    "Overriding CountGD config parameter '%s' with command-line value.",
+                    k,
                 )
-
-        seed = 42
-        torch.manual_seed(seed)
-        np.random.seed(seed)
-        random.seed(seed)
 
         from .models.registry import MODULE_BUILD_FUNCS
 
@@ -170,7 +194,14 @@ class ObjectCounter:
             clear_device_cache()
             raise InferenceCancelledError("CountGD model loading cancelled.")
 
-        checkpoint = torch.load(model_path, map_location="cpu")["model"]
+        from annolid.utils.safe_torch_load import safe_torch_load
+
+        checkpoint_payload = safe_torch_load(model_path, map_location="cpu")
+        checkpoint = (
+            checkpoint_payload["model"]
+            if isinstance(checkpoint_payload, dict) and "model" in checkpoint_payload
+            else checkpoint_payload
+        )
         if is_stop_requested(stop_event):
             del checkpoint
             del model
@@ -193,76 +224,56 @@ class ObjectCounter:
         self.transform = None
         clear_device_cache()
 
-    def _get_box_inputs(self, prompts: list) -> list:
-        """Extracts bounding box coordinates from prompt data."""
+    def _get_box_inputs(self, prompts: list[Any]) -> list[list[float]]:
+        """Extract exemplar bounding-box coordinates from prompt entries."""
         return [
             [prompt[0], prompt[1], prompt[3], prompt[4]]
             for prompt in prompts
             if prompt[2] == 2.0 and prompt[5] == 3.0
         ]
 
-    def _get_ind_to_filter(self, text: str, word_ids: list, keywords: str) -> list:
-        """Determines the indices of word IDs to filter based on keywords."""
+    def _get_ind_to_filter(
+        self, text: str, word_ids: list[Any], keywords: str
+    ) -> list[int]:
+        """Determine token indices matching optional comma-separated ``keywords``."""
         if not keywords:
             return list(range(len(word_ids)))
 
         input_words = text.split()
         keywords_list = [keyword.strip() for keyword in keywords.split(",")]
 
-        word_inds = []
+        word_inds: list[int] = []
         for keyword in keywords_list:
             try:
                 start_index = 0 if not word_inds else word_inds[-1] + 1
                 ind = input_words.index(keyword, start_index)
                 word_inds.append(ind)
-            except ValueError:
+            except ValueError as exc:
                 raise ValueError(
                     f"Keyword '{keyword}' not found in input text: '{text}'"
-                )
+                ) from exc
 
-        inds_to_filter = [
-            ind for ind, word_id in enumerate(word_ids) if word_id in word_inds
-        ]
-        return inds_to_filter
+        return [ind for ind, word_id in enumerate(word_ids) if word_id in word_inds]
 
-    def _convert_boxes_to_xyxy(self, image: Image.Image, boxes: np.ndarray) -> list:
-        """Converts normalized bounding boxes to x1,y1,x2,y2 format."""
-        h, w = image.height, image.width
-        xyxy_boxes = []
-        for box in boxes:
-            center_x, center_y, box_w, box_h = box
-            x1 = int((center_x - box_w / 2) * w)
-            y1 = int((center_y - box_h / 2) * h)
-            x2 = int((center_x + box_w / 2) * w)
-            y2 = int((center_y + box_h / 2) * h)
-            xyxy_boxes.append([x1, y1, x2, y2])
-        return xyxy_boxes
+    def _convert_boxes_to_xyxy(
+        self, image: Image.Image, boxes: np.ndarray
+    ) -> list[list[int]]:
+        """Convert normalized ``cxcywh`` boxes to clamped integer ``[x1, y1, x2, y2]``."""
+        xyxy = normalized_xywh_to_xyxy(boxes, image.height, image.width, clip=True)
+        return [[int(v) for v in row] for row in xyxy.tolist()]
 
     def count_objects(
         self,
-        image: Union[str, Image.Image],
+        image: Union[str, Path, Image.Image, np.ndarray],
         text_prompt: str,
-        exemplar_image: Union[str, Image.Image] = None,
-        exemplar_boxes: list = None,
+        exemplar_image: Union[str, Path, Image.Image, np.ndarray, None] = None,
+        exemplar_boxes: list[Any] | None = None,
         confidence_threshold: float = DEFAULT_CONF_THRESH,
         keywords: str = "",
         *,
         stop_event: threading.Event | None = None,
-    ) -> list:
-        """Counts objects and returns bounding boxes in x1,y1,x2,y2 format.
-
-        Args:
-            image: Path to the input image or a PIL Image object.
-            text_prompt: Textual description of the object to count.
-            exemplar_image: Path to the exemplar image or a PIL Image object (optional).
-            exemplar_boxes: List of exemplar bounding boxes in normalized [xmin, ymin, xmax, ymax] format (optional).
-            confidence_threshold: Confidence threshold for object detection (optional).
-            keywords: Comma-separated keywords to filter detected objects (optional).
-            stop_event: Optional cooperative cancellation event.
-
-        Returns:
-            A list of detected bounding boxes in x1,y1,x2,y2 format.
-        """
+    ) -> list[list[int]]:
+        """Count objects and return clamped pixel bounding boxes ``[x1, y1, x2, y2]``."""
         if (
             is_stop_requested(stop_event)
             or self.model is None
@@ -270,24 +281,10 @@ class ObjectCounter:
         ):
             return []
 
-        if isinstance(image, str):
-            image_pil = Image.open(image).convert("RGB")
-        elif isinstance(image, Image.Image):
-            image_pil = image.convert("RGB")
-        else:
-            raise ValueError("image must be a file path (str) or a PIL Image object.")
-
-        exemplar_prompts = {"image": None, "points": []}
-        if exemplar_image:
-            if isinstance(exemplar_image, str):
-                exemplar_prompts["image"] = Image.open(exemplar_image).convert("RGB")
-            elif isinstance(exemplar_image, Image.Image):
-                exemplar_prompts["image"] = exemplar_image.convert("RGB")
-            else:
-                raise ValueError(
-                    "exemplar_image must be a file path (str) or a PIL Image object."
-                )
-
+        image_pil = _load_pil_rgb(image)
+        exemplar_prompts: dict[str, Any] = {"image": None, "points": []}
+        if exemplar_image is not None:
+            exemplar_prompts["image"] = _load_pil_rgb(exemplar_image)
             if exemplar_boxes:
                 exemplar_prompts["points"] = [
                     [box[0], box[1], 2.0, box[2], box[3], 3.0] for box in exemplar_boxes
@@ -296,6 +293,8 @@ class ObjectCounter:
         if is_stop_requested(stop_event):
             return []
 
+        import torch
+
         input_image, _ = self.transform(image_pil, {"exemplars": torch.tensor([])})
         input_image = input_image.unsqueeze(0).to(self.device)
         exemplars_boxes_tensor = self._get_box_inputs(
@@ -303,7 +302,7 @@ class ObjectCounter:
         )
 
         input_image_exemplars = None
-        exemplars_tensor = []
+        exemplars_tensor: list[torch.Tensor] = []
         if exemplar_prompts.get("image") is not None:
             exemplar_image_pil = exemplar_prompts["image"]
             input_image_exemplars, exemplars_transformed = self.transform(
@@ -315,8 +314,24 @@ class ObjectCounter:
         if is_stop_requested(stop_event):
             return []
 
+        cleaned_prompt = str(text_prompt or "").strip()
+        if not cleaned_prompt:
+            return []
+        if keywords.strip():
+            caption = f"{cleaned_prompt.rstrip(' .')} ."
+        else:
+            caption = (
+                format_grounding_dino_caption(cleaned_prompt)
+                or f"{cleaned_prompt.rstrip(' .')} ."
+            )
+
         try:
-            with torch.no_grad(), torch_cancellable_forward(self.model, stop_event):
+            from .util.misc import nested_tensor_from_tensor_list
+
+            with (
+                torch.inference_mode(),
+                torch_cancellable_forward(self.model, stop_event),
+            ):
                 model_output = self.model(
                     nested_tensor_from_tensor_list(input_image),
                     nested_tensor_from_tensor_list(input_image_exemplars)
@@ -324,7 +339,7 @@ class ObjectCounter:
                     else None,
                     exemplars_tensor,
                     [torch.tensor([0]).to(self.device)] * len(input_image),
-                    captions=[text_prompt + " ."] * len(input_image),
+                    captions=[caption] * len(input_image),
                 )
         except InferenceCancelledError:
             return []
@@ -346,6 +361,43 @@ class ObjectCounter:
         filtered_boxes = boxes[box_mask, :].cpu().numpy()
         return self._convert_boxes_to_xyxy(image_pil, filtered_boxes)
 
+    def predict_detections(
+        self,
+        image: Union[str, Path, Image.Image, np.ndarray],
+        text_prompt: str | None = None,
+        *,
+        box_threshold: float | None = None,
+        nms_iou_threshold: float = 0.50,
+        exemplar_image: Union[str, Path, Image.Image, np.ndarray, None] = None,
+        exemplar_boxes: list[Any] | None = None,
+        keywords: str = "",
+        stop_event: threading.Event | None = None,
+    ) -> list[DetectionBoxCandidate]:
+        """Unified :class:`DetectionBoxCandidate` adapter matching ``GroundingDINO``."""
+        prompt = str(text_prompt or "object").strip() or "object"
+        thresh = DEFAULT_CONF_THRESH if box_threshold is None else float(box_threshold)
+        image_pil = _load_pil_rgb(image)
+        raw_boxes = self.count_objects(
+            image_pil,
+            prompt,
+            exemplar_image=exemplar_image,
+            exemplar_boxes=exemplar_boxes,
+            confidence_threshold=thresh,
+            keywords=keywords,
+            stop_event=stop_event,
+        )
+        candidates = boxes_to_candidates(
+            raw_boxes,
+            label=prompt,
+            score=1.0,
+            source="countgd",
+        )
+        return sanitize_and_nms_box_candidates(
+            candidates,
+            image_shape=(image_pil.height, image_pil.width),
+            same_label_iou_threshold=nms_iou_threshold,
+        )
+
 
 if __name__ == "__main__":
     input_image_path = "strawberry.jpg"
@@ -353,32 +405,13 @@ if __name__ == "__main__":
     exemplar_image_path = "strawberry.jpg"
     exemplar_boxes = [[0.1, 0.1, 0.2, 0.2]]
 
-    pretrain_model_path = "checkpoint_best_regular.pth"
-    config_path = "cfg_app.py"
-
-    # Initialize the object counter
-    object_counter = ObjectCounter(pretrain_model_path, config_path=config_path)
-
-    # Get bounding boxes using image path
-    detected_boxes_path = object_counter.count_objects(
-        input_image_path,
-        text_prompt,
-        exemplar_image=exemplar_image_path,
-        exemplar_boxes=exemplar_boxes,
-        confidence_threshold=0.3,
-        keywords="blueberries",
-    )
-    print("Detected Boxes (path input):", detected_boxes_path)
-
-    # Get bounding boxes using PIL Image object
-    image_pil = Image.open(input_image_path)
-    exemplar_image_pil = Image.open(exemplar_image_path)
-    detected_boxes_pil = object_counter.count_objects(
-        image_pil,
-        text_prompt,
-        exemplar_image=exemplar_image_pil,
-        exemplar_boxes=exemplar_boxes,
-        confidence_threshold=0.3,
-        keywords="blueberries",
-    )
-    print("Detected Boxes (PIL input):", detected_boxes_pil)
+    with ObjectCounter("checkpoint_best_regular.pth", config_path="cfg_app.py") as oc:
+        detected = oc.count_objects(
+            input_image_path,
+            text_prompt,
+            exemplar_image=exemplar_image_path,
+            exemplar_boxes=exemplar_boxes,
+            confidence_threshold=0.3,
+            keywords="blueberries",
+        )
+        logger.info("Detected Boxes: %s", detected)

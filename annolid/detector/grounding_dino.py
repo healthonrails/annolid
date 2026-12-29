@@ -1,18 +1,33 @@
+"""Open-vocabulary GroundingDINO ONNX detector for Annolid.
+
+Implements :class:`~annolid.detector.base.BaseBoxDetector` with lazy ONNX
+Runtime, tokenizer, and GUI Shape imports so importing this module remains
+safe in lean installs and respects Annolid's 4-layer architecture.
+"""
+
+from __future__ import annotations
+
 from collections import OrderedDict
-import inspect
 import logging
-import os
+from pathlib import Path
+from typing import Any
+
 import cv2
 import numpy as np
-from typing import Dict
-from annolid.inference.onnx_model import ONNXBaseModel
-from annolid.gui.shape import Shape
-from annolid.annotation.keypoints import save_labels
+
+from annolid.detector.base import (
+    BaseBoxDetector,
+    call_with_optional_stop,
+    normalize_image_rgb_3ch,
+    stable_sigmoid,
+)
+from annolid.utils.bbox import normalized_xywh_to_xyxy
 from annolid.utils.cancellation import (
     InferenceCancelledError,
     cancellable_download_file,
     is_stop_requested,
 )
+from annolid.utils.numerics import normalize_imagenet_chw
 from annolid.utils.prompts import (
     DetectionBoxCandidate,
     format_grounding_dino_caption,
@@ -21,40 +36,73 @@ from annolid.utils.prompts import (
     sanitize_and_nms_box_candidates,
 )
 
+__all__ = ["GroundingDINO"]
+
 logger = logging.getLogger(__name__)
 
+_SPECIAL_TOKEN_IDS: tuple[int, ...] = (101, 102, 1012, 1029)
 
-class GroundingDINO:
-    """
-        Open-Set object detection model using Grounding_DINO
-        Reference: @article{liu2023grounding,
-      title={Grounding dino: Marrying dino with grounded pre-training for open-set object detection},
-      author={Liu, Shilong and Zeng, Zhaoyang and Ren, Tianhe and Li, Feng and Zhang, Hao and Yang,
-        Jie and Li, Chunyuan and Yang, Jianwei and Su, Hang and Zhu, Jun and others},
-      journal={arXiv preprint arXiv:2303.05499},
-      year={2023}
-    }
-        https://github.com/IDEA-Research/GroundingDINO
-        Modified from:
-        https://github.com/CVHub520/X-AnyLabeling/blob/main/anylabeling/services/auto_labeling/grounding_dino.py
-        Onnx Model:
-        https://github.com/CVHub520/X-AnyLabeling/releases/download/v1.0.0/groundingdino_swinb_cogcoor_quant.onnx
-    """
+_BASE_MODEL_CONFIG: dict[str, Any] = {
+    "batch_size": 1,
+    "modelname": "groundingdino",
+    "position_embedding": "sine",
+    "pe_temperatureH": 20,
+    "pe_temperatureW": 20,
+    "return_interm_indices": [1, 2, 3],
+    "backbone_freeze_keywords": None,
+    "enc_layers": 6,
+    "dec_layers": 6,
+    "pre_norm": False,
+    "dim_feedforward": 2048,
+    "hidden_dim": 256,
+    "dropout": 0.0,
+    "nheads": 8,
+    "num_queries": 900,
+    "query_dim": 4,
+    "num_patterns": 0,
+    "num_feature_levels": 4,
+    "enc_n_points": 4,
+    "dec_n_points": 4,
+    "two_stage_type": "standard",
+    "two_stage_bbox_embed_share": False,
+    "two_stage_class_embed_share": False,
+    "transformer_activation": "relu",
+    "dec_pred_bbox_embed_share": True,
+    "dn_box_noise_scale": 1.0,
+    "dn_label_noise_ratio": 0.5,
+    "dn_label_coef": 1.0,
+    "dn_bbox_coef": 1.0,
+    "embed_init_tgt": True,
+    "dn_labelbook_size": 2000,
+    "max_text_len": 256,
+    "text_encoder_type": "bert-base-uncased",
+    "use_text_enhancer": True,
+    "use_fusion_layer": True,
+    "use_checkpoint": True,
+    "use_transformer_ckpt": True,
+    "use_text_cross_attention": True,
+    "text_dropout": 0.0,
+    "fusion_dropout": 0.0,
+    "fusion_droppath": 0.1,
+    "sub_sentence_present": True,
+}
+
+_MODEL_BACKBONES: dict[str, str] = {
+    "groundingdino_swinb_cogcoor": "swin_B_384_22k",
+    "groundingdino_swint_ogc": "swin_T_224_1k",
+}
+
+
+class GroundingDINO(BaseBoxDetector):
+    """Open-set object detector backed by quantized GroundingDINO ONNX weights."""
 
     def __init__(
         self,
-        model_abs_path=None,
-        model_type="groundingdino_swinb_cogcoor",
+        model_abs_path: str | Path | None = None,
+        model_type: str = "groundingdino_swinb_cogcoor",
         *,
-        stop_event=None,
+        stop_event: Any = None,
     ) -> None:
-        """
-        Initialize GroundingDINO model
-        Args:
-            model_abs_path (str): Absolute path to the model
-            model_type (str): Type of the model
-            stop_event (threading.Event, optional): Cooperative cancellation event
-        """
         if is_stop_requested(stop_event):
             raise InferenceCancelledError("GroundingDINO initialization cancelled.")
 
@@ -63,16 +111,16 @@ class GroundingDINO:
         )
         self.onnx_md5 = "b301409dadcd46c23271af8cf1ff364e"
         self._text_cache_max_entries = 32
-        self._text_inputs_cache: OrderedDict[str, Dict[str, object]] = OrderedDict()
-        self.net = None
+        self._text_inputs_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self.net: Any = None
 
         if model_abs_path is None:
-            current_directory = os.path.dirname(os.path.abspath(__file__))
-            onnx_model_name = model_type + "_quant.onnx"
-            preferred_path = os.path.join(current_directory, onnx_model_name)
+            current_directory = Path(__file__).resolve().parent
+            onnx_model_name = f"{model_type}_quant.onnx"
+            preferred_path = current_directory / onnx_model_name
             model_abs_path = cancellable_download_file(
                 self.remote_onnx_url + onnx_model_name,
-                preferred_path,
+                str(preferred_path),
                 md5=self.onnx_md5,
                 stop_event=stop_event,
                 cache_subdir="grounding_dino",
@@ -81,7 +129,9 @@ class GroundingDINO:
         if is_stop_requested(stop_event):
             raise InferenceCancelledError("GroundingDINO initialization cancelled.")
 
-        self.net = ONNXBaseModel(model_abs_path, stop_event=stop_event)
+        from annolid.inference.onnx_model import ONNXBaseModel
+
+        self.net = ONNXBaseModel(str(model_abs_path), stop_event=stop_event)
         try:
             if is_stop_requested(stop_event):
                 raise InferenceCancelledError("GroundingDINO initialization cancelled.")
@@ -95,6 +145,7 @@ class GroundingDINO:
         except BaseException:
             self.close()
             raise
+
         self.box_threshold = 0.3
         self.text_threshold = 0.2
         self.target_size = (1200, 800)
@@ -114,42 +165,36 @@ class GroundingDINO:
                 )
         self.net = None
 
-    def _encode_caption_cached(self, captions: str) -> Dict[str, object]:
+    def _encode_caption_cached(self, captions: str) -> dict[str, Any]:
         cached = self._text_inputs_cache.get(captions)
         if cached is not None:
             self._text_inputs_cache.move_to_end(captions)
             return cached
 
-        tokenized_raw_results = self.net.tokenizer.encode(captions)
+        tokenized_raw = self.net.tokenizer.encode(captions)
         tokenized_batch = {
-            "input_ids": np.array([tokenized_raw_results.ids], dtype=np.int64),
-            "token_type_ids": np.array(
-                [tokenized_raw_results.type_ids], dtype=np.int64
-            ),
-            "attention_mask": np.array([tokenized_raw_results.attention_mask]),
+            "input_ids": np.array([tokenized_raw.ids], dtype=np.int64),
+            "token_type_ids": np.array([tokenized_raw.type_ids], dtype=np.int64),
+            "attention_mask": np.array([tokenized_raw.attention_mask]),
         }
-        special_tokens = [101, 102, 1012, 1029]
         text_self_attention_masks, position_ids, _ = (
             self._generate_masks_with_special_tokens_and_transfer_map(
-                tokenized_batch, special_tokens
+                tokenized_batch, _SPECIAL_TOKEN_IDS
             )
         )
-        if text_self_attention_masks.shape[1] > self.net.max_text_len:
-            text_self_attention_masks = text_self_attention_masks[
-                :, : self.net.max_text_len, : self.net.max_text_len
-            ]
-            position_ids = position_ids[:, : self.net.max_text_len]
-            tokenized_batch["input_ids"] = tokenized_batch["input_ids"][
-                :, : self.net.max_text_len
-            ]
+        max_len = int(self.net.max_text_len)
+        if text_self_attention_masks.shape[1] > max_len:
+            text_self_attention_masks = text_self_attention_masks[:, :max_len, :max_len]
+            position_ids = position_ids[:, :max_len]
+            tokenized_batch["input_ids"] = tokenized_batch["input_ids"][:, :max_len]
             tokenized_batch["attention_mask"] = tokenized_batch["attention_mask"][
-                :, : self.net.max_text_len
+                :, :max_len
             ]
             tokenized_batch["token_type_ids"] = tokenized_batch["token_type_ids"][
-                :, : self.net.max_text_len
+                :, :max_len
             ]
 
-        entry: Dict[str, object] = {
+        entry: dict[str, Any] = {
             "input_ids": np.array(tokenized_batch["input_ids"], dtype=np.int64),
             "attention_mask": np.array(tokenized_batch["attention_mask"], dtype=bool),
             "token_type_ids": np.array(
@@ -158,11 +203,9 @@ class GroundingDINO:
             "position_ids": np.array(position_ids, dtype=np.int64),
             "text_token_mask": np.array(text_self_attention_masks, dtype=bool),
             "tokenized_1d": {
-                "input_ids": np.array(tokenized_raw_results.ids, dtype=np.int64),
-                "token_type_ids": np.array(
-                    tokenized_raw_results.type_ids, dtype=np.int64
-                ),
-                "attention_mask": np.array(tokenized_raw_results.attention_mask),
+                "input_ids": np.array(tokenized_raw.ids, dtype=np.int64),
+                "token_type_ids": np.array(tokenized_raw.type_ids, dtype=np.int64),
+                "attention_mask": np.array(tokenized_raw.attention_mask),
             },
         }
         if len(self._text_inputs_cache) >= self._text_cache_max_entries:
@@ -170,63 +213,44 @@ class GroundingDINO:
         self._text_inputs_cache[captions] = entry
         return entry
 
-    def preprocess(self, image, text_prompt):
-        """
-        Preprocess image and text for inference
-        Args:
-            image: Input image
-            text_prompt: Text prompt
-        Returns:
-            image: Preprocessed image
-            inputs: Preprocessed inputs
-            captions: Processed captions
-        """
-        image = cv2.resize(image, self.target_size, interpolation=cv2.INTER_LINEAR)
-        image = image.astype(np.float32) / 255.0
-        mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
-        std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
-        image = (image - mean) / std
-        image = np.transpose(image, (2, 0, 1))
-        image = np.expand_dims(image, 0).astype(np.float32)
+    def preprocess(
+        self,
+        image: np.ndarray,
+        text_prompt: str | None,
+    ) -> tuple[np.ndarray, dict[str, Any], str]:
+        """Resize/normalize image and tokenize/cache caption inputs for ONNX inference."""
+        rgb = normalize_image_rgb_3ch(image)
+        resized = cv2.resize(rgb, self.target_size, interpolation=cv2.INTER_LINEAR)
+        blob = np.expand_dims(normalize_imagenet_chw(resized), 0).astype(np.float32)
 
         captions = self._get_caption(str(text_prompt or ""))
         encoded = self._encode_caption_cached(captions)
         inputs = {
-            "img": image,
+            "img": blob,
             "input_ids": encoded["input_ids"],
             "attention_mask": encoded["attention_mask"],
             "token_type_ids": encoded["token_type_ids"],
             "position_ids": encoded["position_ids"],
             "text_token_mask": encoded["text_token_mask"],
         }
-        return image, inputs, captions
+        return blob, inputs, captions
 
     def postprocess(
         self,
-        outputs,
-        caption,
-        with_logits=True,
-        token_spans=None,
+        outputs: tuple[np.ndarray, np.ndarray],
+        caption: str,
+        with_logits: bool = True,
+        token_spans: Any = None,
         *,
-        box_threshold=None,
-        text_threshold=None,
-    ):
-        """
-        Postprocess model outputs.
+        box_threshold: float | None = None,
+        text_threshold: float | None = None,
+    ) -> tuple[np.ndarray, list[list[Any]]]:
+        """Filter model logits/boxes and decode matched phrases."""
+        if token_spans is not None:
+            raise NotImplementedError("Using token_spans is not implemented yet")
 
-        Args:
-            outputs: Tuple containing logits and boxes
-            caption (str): Caption associated with the image
-            with_logits (bool): Flag indicating whether to include logits in the output
-            token_spans: Token spans to consider (currently not implemented)
-
-        Returns:
-            boxes_filt: Filtered bounding boxes
-            pred_phrases: Predicted phrases along with associated confidence scores if with_logits is True
-        """
         logits, boxes = outputs
-        prediction_logits_ = np.squeeze(logits, 0)
-        logits_filt = self.sigmoid(prediction_logits_)
+        logits_filt = self.sigmoid(np.squeeze(logits, 0))
         boxes_filt = np.squeeze(boxes, 0)
         active_box_threshold = (
             float(self.box_threshold) if box_threshold is None else float(box_threshold)
@@ -237,53 +261,44 @@ class GroundingDINO:
             else float(text_threshold)
         )
 
-        if token_spans is None:
-            filt_mask = logits_filt.max(axis=1) > active_box_threshold
-            logits_filt = logits_filt[filt_mask]
-            boxes_filt = boxes_filt[filt_mask]
-            if len(logits_filt) == 0:
-                return boxes_filt, []
+        filt_mask = logits_filt.max(axis=1) > active_box_threshold
+        logits_filt = logits_filt[filt_mask]
+        boxes_filt = boxes_filt[filt_mask]
+        if len(logits_filt) == 0:
+            return boxes_filt, []
 
-            tokenlizer = self.net.tokenizer
-            cached_entry = self._text_inputs_cache.get(caption)
-            if cached_entry is not None and "tokenized_1d" in cached_entry:
-                tokenized = cached_entry["tokenized_1d"]
-            else:
-                tokenized_raw_results = tokenlizer.encode(caption)
-                tokenized = {
-                    "input_ids": np.array(tokenized_raw_results.ids, dtype=np.int64),
-                    "token_type_ids": np.array(
-                        tokenized_raw_results.type_ids, dtype=np.int64
-                    ),
-                    "attention_mask": np.array(tokenized_raw_results.attention_mask),
-                }
-
-            pred_phrases = []
-            for logit in logits_filt:
-                posmap = logit.copy() > active_text_threshold
-                pred_phrase = self._get_phrases_from_posmap(
-                    posmap, tokenized, tokenlizer
-                )
-                if with_logits:
-                    pred_phrases.append([pred_phrase, float(logit.max())])
-                else:
-                    pred_phrases.append([pred_phrase, 1.0])
+        tokenizer = self.net.tokenizer
+        cached_entry = self._text_inputs_cache.get(caption)
+        if cached_entry is not None and "tokenized_1d" in cached_entry:
+            tokenized = cached_entry["tokenized_1d"]
         else:
-            raise NotImplementedError("Using token_spans is not implemented yet")
+            tokenized_raw = tokenizer.encode(caption)
+            tokenized = {
+                "input_ids": np.array(tokenized_raw.ids, dtype=np.int64),
+                "token_type_ids": np.array(tokenized_raw.type_ids, dtype=np.int64),
+                "attention_mask": np.array(tokenized_raw.attention_mask),
+            }
+
+        pred_phrases: list[list[Any]] = []
+        for logit in logits_filt:
+            posmap = logit > active_text_threshold
+            pred_phrase = self._get_phrases_from_posmap(posmap, tokenized, tokenizer)
+            score = float(logit.max()) if with_logits else 1.0
+            pred_phrases.append([pred_phrase, score])
 
         return boxes_filt, pred_phrases
 
     def predict_detections(
         self,
-        image,
-        text_prompt=None,
+        image: Any,
+        text_prompt: str | None = None,
         *,
-        box_threshold=None,
-        text_threshold=None,
+        box_threshold: float | None = None,
+        text_threshold: float | None = None,
         nms_iou_threshold: float = 0.50,
-        stop_event=None,
+        stop_event: Any = None,
     ) -> list[DetectionBoxCandidate]:
-        """Predict NMS-filtered ``DetectionBoxCandidate`` objects with mapped labels."""
+        """Predict NMS-filtered :class:`DetectionBoxCandidate` objects with mapped labels."""
         if image is None or is_stop_requested(stop_event):
             return []
         parsed_prompt = parse_text_prompt(text_prompt)
@@ -294,28 +309,20 @@ class GroundingDINO:
         if not caption or is_stop_requested(stop_event):
             return []
 
-        infer_fn = self.net.get_onnx_inference
-        accepts_stop = False
         try:
-            accepts_stop = "stop_event" in inspect.signature(infer_fn).parameters
-        except (TypeError, ValueError):
-            accepts_stop = False
-
-        try:
-            if accepts_stop:
-                outputs = infer_fn(
-                    blob,
-                    input_data=inputs,
-                    extract=False,
-                    stop_event=stop_event,
-                )
-            else:
-                outputs = infer_fn(blob, input_data=inputs, extract=False)
+            outputs = call_with_optional_stop(
+                self.net.get_onnx_inference,
+                blob,
+                input_data=inputs,
+                extract=False,
+                stop_event=stop_event,
+            )
         except InferenceCancelledError:
             return []
 
         if is_stop_requested(stop_event):
             return []
+
         boxes_filt, pred_phrases = self.postprocess(
             outputs,
             caption,
@@ -325,11 +332,10 @@ class GroundingDINO:
         if len(boxes_filt) == 0:
             return []
 
-        img_h, img_w = image.shape[:2]
+        img_h, img_w = int(image.shape[0]), int(image.shape[1])
         boxes = self._rescale_boxes(boxes_filt, img_h, img_w)
         raw_candidates: list[DetectionBoxCandidate] = []
-        for box, label_info in zip(boxes, pred_phrases):
-            raw_phrase, raw_score = label_info
+        for box, (raw_phrase, raw_score) in zip(boxes, pred_phrases):
             mapped_label = match_predicted_phrase_to_label(
                 raw_phrase,
                 parsed_prompt,
@@ -349,319 +355,138 @@ class GroundingDINO:
             same_label_iou_threshold=nms_iou_threshold,
         )
 
-    def predict_shapes(self, image, text_prompt=None, *, box_threshold=None):
-        """
-        Predict shapes from image.
-
-        Args:
-            image: Input image
-            text_prompt: Text prompt associated with the image
-
-        Returns:
-            shapes: List of predicted shapes
-        """
-        candidates = self.predict_detections(
-            image,
-            text_prompt=text_prompt,
-            box_threshold=box_threshold,
-        )
-        shapes = []
-        for cand in candidates:
-            x1, y1, x2, y2 = cand.bbox
-            shape = Shape(label=str(cand.label), shape_type="rectangle", flags={})
-            shape.addPoint((x1, y1))
-            shape.addPoint((x2, y2))
-            shape.other_data["score"] = str(cand.score)
-            shapes.append(shape)
-
-        return shapes
-
-    def predict_bboxes(self, image, text_prompt=None):
-        """
-        Predict bboxes from image.
-
-        Args:
-            image: Input image
-            text_prompt: Text prompt associated with the image
-
-        Returns:
-            bboxes: List of predicted bboxes
-        """
-        candidates = self.predict_detections(image, text_prompt=text_prompt)
-        return [(np.asarray(cand.bbox, dtype=float), cand.label) for cand in candidates]
+    @staticmethod
+    def sigmoid(x: Any) -> np.ndarray:
+        """Numerically stable elementwise sigmoid."""
+        return stable_sigmoid(x)
 
     @staticmethod
-    def sigmoid(x):
-        """
-        Sigmoid function
-
-        Args:
-            x: Input array
-
-        Returns:
-            Array after applying the sigmoid function
-        """
-        return 1 / (1 + np.exp(-x))
+    def _rescale_boxes(
+        boxes: Any, img_h: int | float, img_w: int | float
+    ) -> np.ndarray:
+        """Rescale normalized ``cxcywh`` boxes to clamped pixel ``xyxy`` coordinates."""
+        return normalized_xywh_to_xyxy(boxes, img_h, img_w, clip=True)
 
     @staticmethod
-    def _rescale_boxes(boxes, img_h, img_w):
-        """
-        Rescale bounding boxes from normalized ``cxcywh`` to clamped pixel ``xyxy``.
-        """
-        arr = np.asarray(boxes, dtype=float)
-        if arr.size == 0:
-            return np.empty((0, 4), dtype=float)
-        arr = arr.reshape(-1, 4).copy()
-        scale = np.array([float(img_w), float(img_h), float(img_w), float(img_h)])
-        arr *= scale
-        arr[:, :2] -= arr[:, 2:] / 2.0
-        arr[:, 2:] += arr[:, :2]
-        arr[:, 0] = np.clip(arr[:, 0], 0.0, float(img_w))
-        arr[:, 2] = np.clip(arr[:, 2], 0.0, float(img_w))
-        arr[:, 1] = np.clip(arr[:, 1], 0.0, float(img_h))
-        arr[:, 3] = np.clip(arr[:, 3], 0.0, float(img_h))
-        return arr
-
-    @staticmethod
-    def _get_configs(model_type):
-        """
-        Get model configurations based on the model type.
-
-        Args:
-            model_type (str): Type of the model
-
-        Returns:
-            configs: Dictionary containing model configurations
-        """
-        if model_type == "groundingdino_swinb_cogcoor":
-            configs = {
-                "batch_size": 1,
-                "modelname": "groundingdino",
-                "backbone": "swin_B_384_22k",
-                "position_embedding": "sine",
-                "pe_temperatureH": 20,
-                "pe_temperatureW": 20,
-                "return_interm_indices": [1, 2, 3],
-                "backbone_freeze_keywords": None,
-                "enc_layers": 6,
-                "dec_layers": 6,
-                "pre_norm": False,
-                "dim_feedforward": 2048,
-                "hidden_dim": 256,
-                "dropout": 0.0,
-                "nheads": 8,
-                "num_queries": 900,
-                "query_dim": 4,
-                "num_patterns": 0,
-                "num_feature_levels": 4,
-                "enc_n_points": 4,
-                "dec_n_points": 4,
-                "two_stage_type": "standard",
-                "two_stage_bbox_embed_share": False,
-                "two_stage_class_embed_share": False,
-                "transformer_activation": "relu",
-                "dec_pred_bbox_embed_share": True,
-                "dn_box_noise_scale": 1.0,
-                "dn_label_noise_ratio": 0.5,
-                "dn_label_coef": 1.0,
-                "dn_bbox_coef": 1.0,
-                "embed_init_tgt": True,
-                "dn_labelbook_size": 2000,
-                "max_text_len": 256,
-                "text_encoder_type": "bert-base-uncased",
-                "use_text_enhancer": True,
-                "use_fusion_layer": True,
-                "use_checkpoint": True,
-                "use_transformer_ckpt": True,
-                "use_text_cross_attention": True,
-                "text_dropout": 0.0,
-                "fusion_dropout": 0.0,
-                "fusion_droppath": 0.1,
-                "sub_sentence_present": True,
-            }
-        elif model_type == "groundingdino_swint_ogc":
-            configs = {
-                "batch_size": 1,
-                "modelname": "groundingdino",
-                "backbone": "swin_T_224_1k",
-                "position_embedding": "sine",
-                "pe_temperatureH": 20,
-                "pe_temperatureW": 20,
-                "return_interm_indices": [1, 2, 3],
-                "backbone_freeze_keywords": None,
-                "enc_layers": 6,
-                "dec_layers": 6,
-                "pre_norm": False,
-                "dim_feedforward": 2048,
-                "hidden_dim": 256,
-                "dropout": 0.0,
-                "nheads": 8,
-                "num_queries": 900,
-                "query_dim": 4,
-                "num_patterns": 0,
-                "num_feature_levels": 4,
-                "enc_n_points": 4,
-                "dec_n_points": 4,
-                "two_stage_type": "standard",
-                "two_stage_bbox_embed_share": False,
-                "two_stage_class_embed_share": False,
-                "transformer_activation": "relu",
-                "dec_pred_bbox_embed_share": True,
-                "dn_box_noise_scale": 1.0,
-                "dn_label_noise_ratio": 0.5,
-                "dn_label_coef": 1.0,
-                "dn_bbox_coef": 1.0,
-                "embed_init_tgt": True,
-                "dn_labelbook_size": 2000,
-                "max_text_len": 256,
-                "text_encoder_type": "bert-base-uncased",
-                "use_text_enhancer": True,
-                "use_fusion_layer": True,
-                "use_checkpoint": True,
-                "use_transformer_ckpt": True,
-                "use_text_cross_attention": True,
-                "text_dropout": 0.0,
-                "fusion_dropout": 0.0,
-                "fusion_droppath": 0.1,
-                "sub_sentence_present": True,
-            }
+    def _get_configs(model_type: str) -> dict[str, Any]:
+        """Return model configuration dict for a supported GroundingDINO variant."""
+        backbone = _MODEL_BACKBONES.get(model_type)
+        if backbone is None:
+            supported = ", ".join(sorted(_MODEL_BACKBONES))
+            raise ValueError(
+                f"Unsupported GroundingDINO model_type={model_type!r}; "
+                f"expected one of: {supported}."
+            )
+        configs = dict(_BASE_MODEL_CONFIG)
+        configs["backbone"] = backbone
         return configs
 
     @staticmethod
-    def _get_caption(text_prompt):
-        """
-        Get processed GroundingDINO caption from the text prompt.
-
-        Multi-phrase prompts (separated by commas, semicolons, periods, or
-        newlines) are formatted as ``"phrase_1 . phrase_2 ."`` so each phrase
-        receives an isolated BERT self-attention mask.
-        """
+    def _get_caption(text_prompt: str) -> str:
+        """Format prompt text as GroundingDINO period-delimited sub-phrases."""
         return format_grounding_dino_caption(text_prompt)
 
     @staticmethod
-    def _get_tokenizer(text_encoder_type):
-        """
-        Get tokenizer based on the text encoder type.
-
-        Args:
-            text_encoder_type (str): Type of text encoder
-
-        Returns:
-            tokenizer: Instance of the tokenizer
-        """
+    def _get_tokenizer(text_encoder_type: str) -> Any:
+        """Load the bundled HuggingFace ``tokenizers.Tokenizer`` JSON."""
         from tokenizers import Tokenizer
 
-        current_dir = os.path.dirname(__file__)
         cfg_name = text_encoder_type.replace("-", "_") + "_tokenizer.json"
-        cfg_file = os.path.join(current_dir, "configs", cfg_name)
-        tokenizer = Tokenizer.from_file(cfg_file)
-        return tokenizer
+        cfg_file = Path(__file__).resolve().parent / "configs" / cfg_name
+        return Tokenizer.from_file(str(cfg_file))
 
     @staticmethod
     def _get_phrases_from_posmap(
         posmap: np.ndarray,
-        tokenized: Dict,
-        tokenizer,
+        tokenized: dict[str, Any],
+        tokenizer: Any,
         left_idx: int = 0,
         right_idx: int = 255,
-    ):
-        """
-        Get phrases from position map.
-
-        Args:
-            posmap: Position map
-            tokenized: Tokenized input
-            tokenizer: Tokenizer
-            left_idx: Left index
-            right_idx: Right index
-
-        Returns:
-            phrases: Phrases extracted from the position map
-        """
-        assert isinstance(posmap, np.ndarray), "posmap must be numpy.ndarray"
-        if posmap.ndim == 1:
-            posmap[0 : left_idx + 1] = False
-            posmap[right_idx:] = False
-            non_zero_idx = np.where(posmap)[0]
-            token_ids = [tokenized["input_ids"][i] for i in non_zero_idx]
-            return tokenizer.decode(token_ids)
-        else:
+    ) -> str:
+        """Decode active token positions into a phrase without mutating ``posmap``."""
+        if not isinstance(posmap, np.ndarray):
+            raise TypeError("posmap must be a numpy.ndarray")
+        if posmap.ndim != 1:
             raise NotImplementedError("posmap must be 1-dim")
+
+        mask = posmap.copy()
+        mask[0 : left_idx + 1] = False
+        mask[right_idx:] = False
+        input_ids = tokenized["input_ids"]
+        non_zero_idx = np.where(mask)[0]
+        token_ids = [int(input_ids[i]) for i in non_zero_idx if i < len(input_ids)]
+        return str(tokenizer.decode(token_ids))
 
     @staticmethod
     def _generate_masks_with_special_tokens_and_transfer_map(
-        tokenized, special_tokens_list
-    ):
-        """
-        Generate masks with special tokens and transfer map.
-
-        Args:
-            tokenized: Tokenized input
-            special_tokens_list: List of special tokens
-
-        Returns:
-            attention_mask: Attention mask
-            position_ids: Position IDs
-            cate_to_token_mask_list: List of category to token masks
-        """
-        input_ids = tokenized["input_ids"]
+        tokenized: dict[str, np.ndarray],
+        special_tokens_list: Any,
+    ) -> tuple[np.ndarray, np.ndarray, list[np.ndarray]]:
+        """Build sub-sentence self-attention masks, position IDs, and category maps."""
+        input_ids = np.asarray(tokenized["input_ids"])
         bs, num_token = input_ids.shape
-        # special_tokens_mask: bs, num_token.
-        # 1 for special tokens. 0 for normal tokens
         special_tokens_mask = np.zeros((bs, num_token), dtype=bool)
         for special_token in special_tokens_list:
             special_tokens_mask |= input_ids == special_token
 
-        # idxs: each row is a list of indices of special tokens
         idxs = np.argwhere(special_tokens_mask)
 
-        # generate attention mask and positional ids
-        attention_mask = np.eye(num_token, dtype=bool).reshape(1, num_token, num_token)
-        attention_mask = np.tile(attention_mask, (bs, 1, 1))
+        attention_mask = np.tile(
+            np.eye(num_token, dtype=bool).reshape(1, num_token, num_token),
+            (bs, 1, 1),
+        )
         position_ids = np.zeros((bs, num_token), dtype=int)
-        cate_to_token_mask_list = [[] for _ in range(bs)]
+        cate_to_token_mask_list: list[list[np.ndarray]] = [[] for _ in range(bs)]
+
+        previous_row = -1
         previous_col = 0
-        for i in range(idxs.shape[0]):
-            row, col = idxs[i]
-            if (col == 0) or (col == num_token - 1):
-                attention_mask[row, col, col] = True
-                position_ids[row, col] = 0
+        for row, col in idxs:
+            row_i, col_i = int(row), int(col)
+            if row_i != previous_row:
+                previous_row = row_i
+                previous_col = 0
+            if col_i == 0 or col_i == num_token - 1:
+                attention_mask[row_i, col_i, col_i] = True
+                position_ids[row_i, col_i] = 0
             else:
                 attention_mask[
-                    row, previous_col + 1 : col + 1, previous_col + 1 : col + 1
+                    row_i,
+                    previous_col + 1 : col_i + 1,
+                    previous_col + 1 : col_i + 1,
                 ] = True
-                position_ids[row, previous_col + 1 : col + 1] = np.arange(
-                    0, col - previous_col
+                position_ids[row_i, previous_col + 1 : col_i + 1] = np.arange(
+                    0, col_i - previous_col
                 )
-                c2t_maski = np.zeros((num_token), dtype=bool)
-                c2t_maski[previous_col + 1 : col] = True
-                cate_to_token_mask_list[row].append(c2t_maski)
-            previous_col = col
+                c2t_mask = np.zeros((num_token,), dtype=bool)
+                c2t_mask[previous_col + 1 : col_i] = True
+                cate_to_token_mask_list[row_i].append(c2t_mask)
+            previous_col = col_i
 
-        cate_to_token_mask_list = [
-            np.stack(cate_to_token_mask_listi, axis=0)
-            if cate_to_token_mask_listi
+        stacked_maps = [
+            np.stack(row_masks, axis=0)
+            if row_masks
             else np.zeros((0, num_token), dtype=bool)
-            for cate_to_token_mask_listi in cate_to_token_mask_list
+            for row_masks in cate_to_token_mask_list
         ]
-
-        return attention_mask, position_ids, cate_to_token_mask_list
+        return attention_mask, position_ids, stacked_maps
 
 
 if __name__ == "__main__":
-    model_abs_path = "groundingdino_swinb_cogcoor_quant.onnx"
-    gd = GroundingDINO(model_abs_path)
-    image_path = "bird1_000000002.png"
-    image = cv2.imread(image_path)
-    image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-    height, width = image.shape[:2]
-    shapes = gd.predict_shapes(image, text_prompt="bird")
-    filename = image_path.replace(".png", ".json")
+    from annolid.annotation.keypoints import save_labels
 
-    save_labels(
-        filename=filename,
-        imagePath=image_path,
-        label_list=shapes,
-        height=height,
-        width=width,
-    )
+    model_abs_path = "groundingdino_swinb_cogcoor_quant.onnx"
+    with GroundingDINO(model_abs_path) as gd:
+        image_path = "bird1_000000002.png"
+        image_bgr = cv2.imread(image_path)
+        if image_bgr is None:
+            raise FileNotFoundError(f"Failed to load image: {image_path}")
+        image_rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
+        height, width = image_rgb.shape[:2]
+        shapes = gd.predict_shapes(image_rgb, text_prompt="bird")
+        save_labels(
+            filename=image_path.replace(".png", ".json"),
+            imagePath=image_path,
+            label_list=shapes,
+            height=height,
+            width=width,
+        )

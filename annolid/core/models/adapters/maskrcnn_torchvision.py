@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from ..base import ModelCapabilities, ModelRequest, ModelResponse, RuntimeModel
+from annolid.detector.base import normalize_image_rgb_3ch
 from annolid.utils.devices import clear_device_cache
 
 logger = logging.getLogger(__name__)
@@ -187,20 +188,12 @@ class TorchvisionMaskRCNNAdapter(RuntimeModel):
             raise ValueError(
                 "Unsupported image type for TorchvisionMaskRCNNAdapter; expected HxWxC numpy array."
             )
-        arr = np.asarray(image_rgb)
-        if arr.ndim == 2:
-            arr = np.repeat(arr[:, :, None], 3, axis=2)
-        if arr.ndim != 3 or arr.shape[2] < 3:
+        try:
+            arr = normalize_image_rgb_3ch(image_rgb)
+        except ValueError as exc:
             raise ValueError(
-                "Unsupported image type for TorchvisionMaskRCNNAdapter; expected HxWxC numpy array."
-            )
-        if arr.shape[2] == 4:
-            arr = arr[:, :, :3]
-        elif arr.shape[2] != 3:
-            raise ValueError(
-                f"Unsupported channel count for TorchvisionMaskRCNNAdapter: {arr.shape}."
-            )
-        arr = np.ascontiguousarray(arr)
+                f"Unsupported image shape for TorchvisionMaskRCNNAdapter: {np.asarray(image_rgb).shape}."
+            ) from exc
         tensor = self._torch.from_numpy(arr).permute(2, 0, 1).float()
         if np.issubdtype(arr.dtype, np.floating):
             finite = arr[np.isfinite(arr)]
