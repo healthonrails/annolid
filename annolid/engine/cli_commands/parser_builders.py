@@ -66,6 +66,7 @@ _ROOT_COMMAND_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "Tracking",
         (
             "track-qc",
+            "track-bgsub",
             "repair-tracks",
             "verify-bidirectional",
             "split-arenas",
@@ -98,6 +99,8 @@ _ROOT_COMMAND_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "Behavior",
         (
             "time-budget",
+            "calibrate-freezing",
+            "pixel-freezing",
             "behavior-qc",
             "behavior-irr",
             "behavior-cohort",

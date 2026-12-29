@@ -95,6 +95,21 @@ def _register_trajectory_export_subparsers(
         help="Optional path to export freezing and high-activity bouts as a Behavior Event CSV.",
     )
     kinematics_p.add_argument(
+        "--epochs",
+        default=None,
+        help="Optional named epochs ('Baseline=0:180,CS1=180:210' or JSON/YAML/CSV path) for epoch summary CSV.",
+    )
+    kinematics_p.add_argument(
+        "--video-path",
+        default=None,
+        help="Optional source video path to render trajectory-on-median-background and occupancy heatmap PNGs.",
+    )
+    kinematics_p.add_argument(
+        "--zone-file",
+        default=None,
+        help="Optional *_zones.json file to overlay zone polygons on background trajectory QC visuals.",
+    )
+    kinematics_p.add_argument(
         "--no-plots",
         action="store_true",
         help="Skip matplotlib PNG plot generation when --output-dir is set.",
@@ -329,6 +344,11 @@ def _register_zone_and_qc_subparsers(
         "--events-csv",
         default=None,
         help="Optional path to export contiguous zone visits as a Behavior Event CSV.",
+    )
+    zone_p.add_argument(
+        "--epochs",
+        default=None,
+        help="Optional named epochs ('Baseline=0:180,CS1=180:210' or JSON/YAML/CSV path) for per-epoch zone CSV.",
     )
     add_json_argument(zone_p, help="Print structured JSON summary to stdout.")
     zone_p.set_defaults(_handler=resolve("_cmd_zone_analysis"))
@@ -2110,6 +2130,180 @@ def _register_vlm_keypoint_draft_subparsers(
     vlm_audit_p.set_defaults(_handler=resolve("_cmd_vlm_keypoint_audit"))
 
 
+def _register_classic_bgsub_subparser(
+    sub: Any, resolve: Callable[[str], Callable[..., Any]]
+) -> None:
+    bg_p = sub.add_parser(
+        "track-bgsub",
+        help="Training-free CPU single-animal background-subtraction tracker with wire removal, exclusion masks, epochs, and batch visual QC.",
+    )
+    bg_p.add_argument(
+        "source_path",
+        help="Path to a video file or directory of videos for batch tracking.",
+    )
+    bg_p.add_argument(
+        "--polarity",
+        choices=("abs", "dark", "light"),
+        default="abs",
+        help="Contrast polarity relative to median background (default: abs).",
+    )
+    bg_p.add_argument(
+        "--percentile",
+        type=float,
+        default=99.5,
+        help="Difference percentile cutoff for center-of-mass localization (default: 99.5).",
+    )
+    bg_p.add_argument(
+        "--peak-fraction",
+        type=float,
+        default=None,
+        help="Optional crop-invariant cutoff as fraction of frame peak difference in (0, 1) (e.g. 0.45); overrides --percentile when set.",
+    )
+    bg_p.add_argument(
+        "--min-pixel-diff",
+        type=float,
+        default=5.0,
+        help="Minimum grayscale difference floor to avoid tracking pure noise (default: 5.0).",
+    )
+    bg_p.add_argument(
+        "--no-largest-component",
+        action="store_true",
+        help="Disable highest-mass connected-component filtering (use global foreground COM).",
+    )
+    bg_p.add_argument(
+        "--remove-wire",
+        action="store_true",
+        help="Apply morphological opening to suppress overhead fiberoptic/miniscope tethers.",
+    )
+    bg_p.add_argument(
+        "--wire-kernel",
+        type=int,
+        default=5,
+        help="Morphological opening kernel size in px (between wire and body width; default: 5).",
+    )
+    bg_p.add_argument(
+        "--no-window",
+        action="store_true",
+        help="Disable soft spatial prior-location weighting window.",
+    )
+    bg_p.add_argument(
+        "--window-size",
+        type=int,
+        default=100,
+        help="Prior-location search window width in full-resolution pixels (default: 100).",
+    )
+    bg_p.add_argument(
+        "--window-weight",
+        type=float,
+        default=0.9,
+        help="Soft weighting factor in [0, 1] suppressing detections outside window (default: 0.9).",
+    )
+    bg_p.add_argument(
+        "--downsample",
+        type=float,
+        default=1.0,
+        help="On-the-fly in-memory spatial downsampling factor in (0, 1] (default: 1.0).",
+    )
+    bg_p.add_argument(
+        "--crop",
+        default=None,
+        help="Optional crop box 'x,y,width,height' in source pixel coordinates.",
+    )
+    bg_p.add_argument(
+        "--reference-frames",
+        type=int,
+        default=50,
+        help="Number of frames sampled to compute median background reference (default: 50).",
+    )
+    bg_p.add_argument(
+        "--reference-video",
+        default=None,
+        help="Optional empty-arena video file used to compute background reference.",
+    )
+    bg_p.add_argument(
+        "--start-frame",
+        type=int,
+        default=0,
+        help="Starting frame index (0-based, default: 0).",
+    )
+    bg_p.add_argument(
+        "--end-frame",
+        type=int,
+        default=None,
+        help="Optional exclusive ending frame index.",
+    )
+    bg_p.add_argument(
+        "--instance-name",
+        default="subject_1",
+        help="Instance name written to tracking CSV (default: subject_1).",
+    )
+    bg_p.add_argument(
+        "--zone-file",
+        default=None,
+        help="Optional *_zones.json containing positive ROIs and/or exclusion_mask polygons.",
+    )
+    bg_p.add_argument(
+        "--px-per-cm",
+        type=float,
+        default=None,
+        help="Optional uniform spatial scale (px/cm) for physical distance.",
+    )
+    bg_p.add_argument(
+        "--calibration",
+        default=None,
+        help="Optional planar calibration JSON file.",
+    )
+    bg_p.add_argument(
+        "--timestamps-csv",
+        default=None,
+        help="Optional hardware frame timestamps CSV.",
+    )
+    add_fps_argument(bg_p, help="Optional FPS override (Hz).")
+    bg_p.add_argument(
+        "--epochs",
+        default=None,
+        help="Optional named epochs ('Baseline=0:180,CS1=180:210' or JSON/YAML/CSV path).",
+    )
+    bg_p.add_argument(
+        "--epoch-unit",
+        choices=("seconds", "frames"),
+        default="seconds",
+        help="Default unit for inline epoch specs (default: seconds).",
+    )
+    bg_p.add_argument(
+        "--events-csv",
+        default=None,
+        help="Optional BORIS/behavior events CSV to derive named cue epochs.",
+    )
+    bg_p.add_argument(
+        "--event-behaviors",
+        default=None,
+        help="Optional comma-separated behavior names to filter when deriving epochs from --events-csv.",
+    )
+    bg_p.add_argument(
+        "--preview-examples",
+        type=int,
+        default=0,
+        help="Optional count of random frames to save in a side-by-side preview PNG grid.",
+    )
+    bg_p.add_argument(
+        "--qa-video",
+        action="store_true",
+        help="Export an annotated verification video clip.",
+    )
+    bg_p.add_argument(
+        "--probe-decode",
+        action="store_true",
+        help="Run fast OpenCV decode/seek readability preflight before tracking.",
+    )
+    add_output_dir_argument(
+        bg_p,
+        help="Directory to write tracking CSV, QC visuals, summary JSON, and batch contact sheets.",
+    )
+    add_json_argument(bg_p, help="Print structured JSON summary to stdout.")
+    bg_p.set_defaults(_handler=resolve("_cmd_track_bgsub"))
+
+
 def register_tracking_pose_subparsers(
     sub: Any,
     resolve_handler: Optional[Callable[[str], Callable[..., Any]]] = None,
@@ -2122,3 +2316,4 @@ def register_tracking_pose_subparsers(
     _register_pose_processing_subparsers(sub, resolve)
     _register_pose_render_bench_3d_subparsers(sub, resolve)
     _register_vlm_keypoint_draft_subparsers(sub, resolve)
+    _register_classic_bgsub_subparser(sub, resolve)

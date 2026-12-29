@@ -445,6 +445,9 @@ def _cmd_kinematics(args: argparse.Namespace) -> int:
             output_dir=getattr(args, "output_dir", None),
             out_json=getattr(args, "out_json", None),
             events_csv=getattr(args, "events_csv", None),
+            epochs=getattr(args, "epochs", None),
+            video_path=getattr(args, "video_path", None),
+            zone_file=getattr(args, "zone_file", None),
             include_plots=not bool(getattr(args, "no_plots", False)),
             json_stdout=bool(getattr(args, "json", False)),
         )
@@ -468,6 +471,7 @@ def _cmd_zone_analysis(args: argparse.Namespace) -> int:
             output_dir=getattr(args, "output_dir", None),
             out_json=getattr(args, "out_json", None),
             events_csv=getattr(args, "events_csv", None),
+            epochs=getattr(args, "epochs", None),
             json_stdout=bool(getattr(args, "json", False)),
         )
     )
@@ -1399,6 +1403,8 @@ def _cmd_check_timing(args: argparse.Namespace) -> int:
         report = inspect_video_timing(
             args.video_path,
             max_packets=int(getattr(args, "max_packets", 3000) or 3000),
+            probe_decode=bool(getattr(args, "probe_decode", False)),
+            decode_max_frames=int(getattr(args, "decode_max_frames", 300) or 300),
         )
         converted_path: Optional[str] = None
         to_cfr = getattr(args, "to_cfr", None)
@@ -1416,21 +1422,34 @@ def _cmd_check_timing(args: argparse.Namespace) -> int:
     payload = report.to_dict()
     if converted_path is not None:
         payload["cfr_output_path"] = converted_path
+    decode_ok = True
+    if report.decode_preflight is not None:
+        decode_ok = bool(report.decode_preflight.get("ok", True))
     if bool(getattr(args, "json", False)):
         print(json.dumps(payload, indent=2, ensure_ascii=False))
     else:
-        status = "VFR / TIMING WARNING" if report.is_vfr else "OK (CFR)"
+        status = (
+            "VFR / TIMING WARNING"
+            if report.is_vfr
+            else ("DECODE WARNING" if not decode_ok else "OK (CFR)")
+        )
         print(f"Timing Check [{status}]: {report.video_path}")
         print(
             f"  Nominal FPS: {report.nominal_fps} | Avg FPS: {report.average_fps} | "
             f"Effective FPS: {report.effective_fps} | Gaps: {len(report.dropped_frame_gaps)}"
         )
+        if report.decode_preflight is not None:
+            dp = report.decode_preflight
+            print(
+                f"  Decode Preflight: probed={dp['frames_probed']} failed={dp['failed_reads']} "
+                f"seek_ok={dp['random_seek_ok']}"
+            )
         for w in report.warnings:
             print(f"  Warning: {w}")
         print(f"  Recommendation: {report.recommendation}")
         if converted_path:
             print(f"  Converted CFR video: {converted_path}")
-    if bool(getattr(args, "strict", False)) and report.is_vfr:
+    if bool(getattr(args, "strict", False)) and (report.is_vfr or not decode_ok):
         return 2
     return 0
 
@@ -2336,3 +2355,206 @@ def _cmd_vlm_keypoint_audit(args: argparse.Namespace) -> int:
     except (FileNotFoundError, ValueError, RuntimeError, OSError) as exc:
         print(f"[annolid-run] {exc}", file=sys.stderr)
         return 2
+
+
+def _parse_crop_arg(raw: Optional[str]) -> Optional[tuple[int, int, int, int]]:
+    if not raw or not str(raw).strip():
+        return None
+    parts = [p.strip() for p in str(raw).split(",") if p.strip()]
+    if len(parts) != 4:
+        raise ValueError(f"--crop must be 'x,y,width,height', got {raw!r}")
+    return (int(parts[0]), int(parts[1]), int(parts[2]), int(parts[3]))
+
+
+def _parse_grid_arg(raw: Optional[str]) -> Optional[tuple[int, int]]:
+    if not raw or not str(raw).strip():
+        return None
+    cleaned = str(raw).strip().lower().replace(",", "x")
+    parts = [p.strip() for p in cleaned.split("x") if p.strip()]
+    if len(parts) != 2:
+        raise ValueError(f"--arena-grid must be 'rowsxcols' (e.g. '2x2'), got {raw!r}")
+    return (max(1, int(parts[0])), max(1, int(parts[1])))
+
+
+def _cmd_calibrate_freezing(args: argparse.Namespace) -> int:
+    from annolid.services.classic_analysis import run_noise_floor_calibration
+
+    try:
+        out = run_noise_floor_calibration(
+            args.video_path,
+            num_frames=int(getattr(args, "num_frames", 100) or 100),
+            sample_pixels=int(getattr(args, "sample_pixels", 10000) or 10000),
+            start_frame=int(getattr(args, "start_frame", 0) or 0),
+            end_frame=getattr(args, "end_frame", None),
+            gaussian_sigma=float(getattr(args, "sigma", 1.0)),
+            crop_box=_parse_crop_arg(getattr(args, "crop", None)),
+            zone_file=getattr(args, "zone_file", None),
+            downsample_scale=float(getattr(args, "downsample", 1.0)),
+            percentile=float(getattr(args, "percentile", 99.99)),
+            cutoff_multiplier=float(getattr(args, "multiplier", 2.0)),
+            output_dir=getattr(args, "output_dir", None),
+        )
+    except (FileNotFoundError, ValueError, RuntimeError, OSError) as exc:
+        print(f"[annolid-run] {exc}", file=sys.stderr)
+        return 2
+
+    payload = out["payload"]
+    if bool(getattr(args, "json", False)):
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        print(
+            f"Noise Floor Calibration ({payload['frames_sampled']} frames): "
+            f"mean={payload['mean_diff']:.3f} | p99.99={payload['p99_99']:.3f} | "
+            f"recommended --motion-cutoff={payload['recommended_motion_cutoff']:.2f}"
+        )
+        for warn in payload.get("warnings") or ():
+            print(f"  [warning] {warn}", file=sys.stderr)
+    return 0
+
+
+def _cmd_pixel_freezing(args: argparse.Namespace) -> int:
+    from annolid.postprocessing.pixel_freezing import PixelFreezingConfig
+    from annolid.services.classic_analysis import run_pixel_freezing_service
+
+    try:
+        cfg = PixelFreezingConfig(
+            motion_cutoff=float(getattr(args, "motion_cutoff", 10.0)),
+            freeze_threshold=float(getattr(args, "freeze_threshold", 200.0)),
+            threshold_mode=str(getattr(args, "threshold_mode", "pixels") or "pixels"),
+            min_duration_s=getattr(args, "min_duration", 1.0),
+            min_duration_frames=getattr(args, "min_duration_frames", None),
+            max_gap_frames=int(getattr(args, "max_gap_frames", 0) or 0),
+            gaussian_sigma=float(getattr(args, "sigma", 1.0)),
+            downsample_scale=float(getattr(args, "downsample", 1.0)),
+            crop_box=_parse_crop_arg(getattr(args, "crop", None)),
+            start_frame=int(getattr(args, "start_frame", 0) or 0),
+            end_frame=getattr(args, "end_frame", None),
+            subject_name=str(getattr(args, "subject", "Subject") or "Subject"),
+            fps_override=getattr(args, "fps", None),
+            check_decode_preflight=bool(getattr(args, "probe_decode", False)),
+        )
+        raw_beh = getattr(args, "event_behaviors", None)
+        beh_filter = (
+            [b.strip() for b in str(raw_beh).split(",") if b.strip()]
+            if raw_beh
+            else None
+        )
+        out = run_pixel_freezing_service(
+            args.source_path,
+            config=cfg,
+            zone_file=getattr(args, "zone_file", None),
+            timestamps_csv=getattr(args, "timestamps_csv", None),
+            epochs=getattr(args, "epochs", None),
+            epoch_unit=str(getattr(args, "epoch_unit", "seconds") or "seconds"),
+            events_csv=getattr(args, "events_csv", None),
+            event_behaviors=beh_filter,
+            arenas_file=getattr(args, "arenas_file", None),
+            arena_grid=_parse_grid_arg(getattr(args, "arena_grid", None)),
+            output_dir=getattr(args, "output_dir", None),
+            write_qa_video=bool(getattr(args, "qa_video", False)),
+            qa_start_frame=getattr(args, "qa_start_frame", None),
+            qa_end_frame=getattr(args, "qa_end_frame", None),
+        )
+    except (FileNotFoundError, ValueError, RuntimeError, OSError) as exc:
+        print(f"[annolid-run] {exc}", file=sys.stderr)
+        return 2
+
+    payload = out["payload"]
+    if bool(getattr(args, "json", False)):
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        mode = out["mode"]
+        if mode == "single":
+            print(
+                f"Pixel Freezing [{payload['subject_name']}]: {payload['freezing_percent']:.2f}% "
+                f"({payload['freezing_seconds']:.2f}s / {payload['total_duration_s']:.2f}s) | "
+                f"bouts={payload['freezing_bout_count']} | mean_motion={payload['mean_changed_pixels']:.1f} px"
+            )
+        elif mode == "multi_arena":
+            print(f"Multi-Arena Pixel Freezing ({payload['arena_count']} arenas):")
+            for name, item in payload["results"].items():
+                print(
+                    f"  {name}: {item['freezing_percent']:.2f}% ({item['freezing_bout_count']} bouts)"
+                )
+        else:
+            print(
+                f"Batch Pixel Freezing: {payload['video_count']} video(s) -> {payload['batch_summary_csv']}"
+            )
+    return 0
+
+
+def _cmd_track_bgsub(args: argparse.Namespace) -> int:
+    from annolid.services.classic_analysis import run_classic_bgsub_service
+    from annolid.tracker.classic_bgsub import ClassicBgSubConfig
+
+    try:
+        cfg = ClassicBgSubConfig(
+            polarity=str(getattr(args, "polarity", "abs") or "abs"),
+            percentile_threshold=float(getattr(args, "percentile", 99.5)),
+            peak_fraction=getattr(args, "peak_fraction", None),
+            min_pixel_diff=float(getattr(args, "min_pixel_diff", 5.0)),
+            keep_largest_component=not bool(
+                getattr(args, "no_largest_component", False)
+            ),
+            use_window=not bool(getattr(args, "no_window", False)),
+            window_size=int(getattr(args, "window_size", 100) or 100),
+            window_weight=float(getattr(args, "window_weight", 0.9)),
+            remove_wire=bool(getattr(args, "remove_wire", False)),
+            wire_kernel_size=int(getattr(args, "wire_kernel", 5) or 5),
+            crop_box=_parse_crop_arg(getattr(args, "crop", None)),
+            downsample_scale=float(getattr(args, "downsample", 1.0)),
+            reference_num_frames=int(getattr(args, "reference_frames", 50) or 50),
+            reference_video=getattr(args, "reference_video", None),
+            start_frame=int(getattr(args, "start_frame", 0) or 0),
+            end_frame=getattr(args, "end_frame", None),
+            instance_name=str(
+                getattr(args, "instance_name", "subject_1") or "subject_1"
+            ),
+            fps_override=getattr(args, "fps", None),
+            check_decode_preflight=bool(getattr(args, "probe_decode", False)),
+        )
+        raw_beh = getattr(args, "event_behaviors", None)
+        beh_filter = (
+            [b.strip() for b in str(raw_beh).split(",") if b.strip()]
+            if raw_beh
+            else None
+        )
+        out = run_classic_bgsub_service(
+            args.source_path,
+            config=cfg,
+            zone_file=getattr(args, "zone_file", None),
+            px_per_cm=getattr(args, "px_per_cm", None),
+            calibration_file=getattr(args, "calibration", None),
+            timestamps_csv=getattr(args, "timestamps_csv", None),
+            epochs=getattr(args, "epochs", None),
+            epoch_unit=str(getattr(args, "epoch_unit", "seconds") or "seconds"),
+            events_csv=getattr(args, "events_csv", None),
+            event_behaviors=beh_filter,
+            output_dir=getattr(args, "output_dir", None),
+            preview_examples=int(getattr(args, "preview_examples", 0) or 0),
+            write_qa_video=bool(getattr(args, "qa_video", False)),
+        )
+    except (FileNotFoundError, ValueError, RuntimeError, OSError) as exc:
+        print(f"[annolid-run] {exc}", file=sys.stderr)
+        return 2
+
+    payload = out["payload"]
+    if bool(getattr(args, "json", False)):
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        if out["mode"] == "single":
+            cm_part = (
+                f" ({payload['total_distance_cm']:.2f} cm)"
+                if payload.get("total_distance_cm") is not None
+                else ""
+            )
+            print(
+                f"Classic BgSub Tracking [{payload['instance_name']}]: {payload['frame_count']} frames | "
+                f"distance={payload['total_distance_px']:.1f} px{cm_part}"
+            )
+        else:
+            print(
+                f"Batch Classic BgSub: {payload['video_count']} video(s) | "
+                f"summary={payload['batch_summary_csv']} | qc={payload['contact_sheet_html']}"
+            )
+    return 0

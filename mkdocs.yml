@@ -138,6 +138,7 @@ nav:
       - Frame & Behavior Search (ONNX EmbeddingGemma 2): behavior_embedding_search.md
       - Draw Zones Quickstart (GUI): tutorials/draw_zones_quickstart.md
       - Zone Analysis Workflow: tutorials/zone_analysis_workflow.md
+      - Pixel Freezing & Classic BgSub (CPU): classic_freezing_and_bgsub.md
       - Social Dominance & Hierarchy: social_dominance_and_hierarchy.md
       - Social Dominance Walkthrough (GUI, MuJoCo & CLI): tutorials/social_dominance_walkthrough.md
       - Reporting and Statistics: reporting_and_statistics.md

@@ -424,12 +424,21 @@ class AnalysisStudioTabsMixin:
             "Export Bouts to Events CSV…", page
         )
         self.export_kin_events_btn.setEnabled(False)
+        self.open_classic_analysis_btn = QtWidgets.QPushButton(
+            "Pixel Freezing / Classic…", page
+        )
+        self.open_classic_analysis_btn.setToolTip(
+            "Open training-free CPU Pixel-Change Freezing, Empty-Chamber Noise Calibration, and Classic BgSub Tracker"
+        )
         self.run_kinematics_btn.clicked.connect(
             lambda: self._dispatch_task(
                 "kinematics", self._prepare_kinematics_job, is_preparer=True
             )
         )
         self.export_kin_events_btn.clicked.connect(self._export_kinematics_events_csv)
+        self.open_classic_analysis_btn.clicked.connect(
+            self._open_classic_analysis_dialog
+        )
 
         ctrl.addWidget(QtWidgets.QLabel("Freeze Speed (px/s):"))
         ctrl.addWidget(self.freeze_thresh_spin)
@@ -437,6 +446,7 @@ class AnalysisStudioTabsMixin:
         ctrl.addWidget(self.min_freeze_dur_spin)
         ctrl.addWidget(self.run_kinematics_btn)
         ctrl.addWidget(self.export_kin_events_btn)
+        ctrl.addWidget(self.open_classic_analysis_btn)
         ctrl.addStretch(1)
         lay.addLayout(ctrl)
 
@@ -1479,3 +1489,18 @@ class AnalysisStudioTabsMixin:
             )
         except Exception as exc:
             self.status_label.setText(f"PETH export failed: {exc}")
+
+    def _open_classic_analysis_dialog(self) -> None:
+        from annolid.gui.widgets.classic_analysis_dialog import ClassicAnalysisDialog
+
+        src = self.source_edit.text().strip() or None
+        zone_file = self.zone_file_edit.text().strip() or None
+        ppc = float(self.px_per_cm_spin.value())
+        dlg = ClassicAnalysisDialog(
+            initial_video=src,
+            initial_zone_file=zone_file,
+            initial_px_per_cm=ppc if ppc > 0.0 else None,
+            parent=self,
+        )
+        dlg.jumpToFrameRequested.connect(self.jumpToFrameRequested.emit)
+        dlg.exec()

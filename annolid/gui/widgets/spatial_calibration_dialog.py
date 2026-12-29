@@ -472,6 +472,11 @@ class SpatialCalibrationDialog(QtWidgets.QDialog):
         btn_row = QtWidgets.QHBoxLayout()
         self.load_media_btn = QtWidgets.QPushButton("Load Frame / Video…", self)
         self.load_media_btn.clicked.connect(self._browse_media)
+        self.median_bg_btn = QtWidgets.QPushButton("Median Background", self)
+        self.median_bg_btn.setToolTip(
+            "Build an animal-free median background image from the loaded video so arena corners are unobstructed"
+        )
+        self.median_bg_btn.clicked.connect(self._load_median_background)
         self.load_lens_btn = QtWidgets.QPushButton("Lens Undistortion…", self)
         self.load_lens_btn.setToolTip(
             "Optionally load radial distortion intrinsics (JSON or Anipose calibration.toml) for wide-angle cameras"
@@ -495,6 +500,7 @@ class SpatialCalibrationDialog(QtWidgets.QDialog):
         cancel_btn.clicked.connect(self.reject)
 
         btn_row.addWidget(self.load_media_btn)
+        btn_row.addWidget(self.median_bg_btn)
         btn_row.addWidget(self.load_lens_btn)
         btn_row.addWidget(self.undo_btn)
         btn_row.addWidget(self.clear_btn)
@@ -599,6 +605,31 @@ class SpatialCalibrationDialog(QtWidgets.QDialog):
             return
         self._source_path = p
         self.canvas.set_image(img)
+
+    def _load_median_background(self) -> None:
+        if self._source_path is None or not self._source_path.is_file():
+            self.result_label.setText(
+                "Load a video file first before extracting a median background frame."
+            )
+            return
+        try:
+            import cv2
+            from annolid.services.classic_analysis import (
+                extract_median_background_image,
+            )
+
+            bg_bgr = extract_median_background_image(self._source_path, num_frames=35)
+            rgb = cv2.cvtColor(bg_bgr, cv2.COLOR_BGR2RGB)
+            h, w, _ = rgb.shape
+            qimg = QtGui.QImage(
+                rgb.data, w, h, int(rgb.strides[0]), QtGui.QImage.Format_RGB888
+            ).copy()
+            self.canvas.set_image(qimg)
+            self.result_label.setText(
+                f"Loaded median background frame from {self._source_path.name}."
+            )
+        except Exception as exc:
+            self.result_label.setText(f"Could not build median background: {exc}")
 
     @staticmethod
     def _fit_circle_px(

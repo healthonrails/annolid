@@ -1083,7 +1083,18 @@ def _register_study_blinding_social_subparsers(
     timing_p.add_argument(
         "--strict",
         action="store_true",
-        help="Exit with code 2 if VFR or dropped-frame timing gaps are detected.",
+        help="Exit with code 2 if VFR, dropped-frame timing gaps, or decode failures are detected.",
+    )
+    timing_p.add_argument(
+        "--probe-decode",
+        action="store_true",
+        help="Also run fast OpenCV sequential-decode and random-seek readability preflight.",
+    )
+    timing_p.add_argument(
+        "--decode-max-frames",
+        type=int,
+        default=300,
+        help="Maximum frames probed by --probe-decode (default: 300).",
     )
     add_json_argument(timing_p, help="Print structured JSON timing report to stdout.")
     timing_p.set_defaults(_handler=resolve("_cmd_check_timing"))
@@ -1494,6 +1505,206 @@ def _register_motif_sync_moseq_subparsers(
     kpms_p.set_defaults(_handler=resolve("_cmd_keypoint_moseq"))
 
 
+def _register_classic_freezing_subparsers(
+    sub: Any, resolve: Callable[[str], Callable[..., Any]]
+) -> None:
+    cal_p = sub.add_parser(
+        "calibrate-freezing",
+        help="Calibrate camera grayscale noise floor (p99.99) from an empty-chamber clip for pixel-change freezing.",
+    )
+    cal_p.add_argument(
+        "video_path",
+        help="Path to empty-chamber calibration clip or video with animal-free baseline frames.",
+    )
+    cal_p.add_argument(
+        "--num-frames",
+        type=int,
+        default=100,
+        help="Number of frames to sample for noise calibration (default: 100).",
+    )
+    cal_p.add_argument(
+        "--sample-pixels",
+        type=int,
+        default=10000,
+        help="Random pixels sampled per frame (default: 10000).",
+    )
+    cal_p.add_argument(
+        "--start-frame", type=int, default=0, help="Start frame (default: 0)."
+    )
+    cal_p.add_argument(
+        "--end-frame", type=int, default=None, help="Optional exclusive end frame."
+    )
+    cal_p.add_argument(
+        "--sigma", type=float, default=1.0, help="Gaussian blur sigma (default: 1.0)."
+    )
+    cal_p.add_argument(
+        "--downsample",
+        type=float,
+        default=1.0,
+        help="Spatial downsampling scale in (0, 1] (default: 1.0).",
+    )
+    cal_p.add_argument(
+        "--crop", default=None, help="Optional crop box 'x,y,width,height'."
+    )
+    cal_p.add_argument(
+        "--zone-file",
+        default=None,
+        help="Optional *_zones.json with exclusion_mask polygons.",
+    )
+    cal_p.add_argument(
+        "--percentile",
+        type=float,
+        default=99.99,
+        help="Noise percentile (default: 99.99).",
+    )
+    cal_p.add_argument(
+        "--multiplier",
+        type=float,
+        default=2.0,
+        help="Multiplier on noise percentile (default: 2.0).",
+    )
+    add_output_dir_argument(
+        cal_p, help="Optional output folder for calibration JSON and SVG histogram."
+    )
+    add_json_argument(cal_p, help="Print calibration JSON to stdout.")
+    cal_p.set_defaults(_handler=resolve("_cmd_calibrate_freezing"))
+
+    fz_p = sub.add_parser(
+        "pixel-freezing",
+        help="Mask-free CPU pixel-change freezing analysis for fear conditioning (single, multi-arena, or batch folder).",
+    )
+    fz_p.add_argument(
+        "source_path",
+        help="Path to a video file or a directory of videos for batch freezing analysis.",
+    )
+    fz_p.add_argument(
+        "--motion-cutoff",
+        type=float,
+        default=10.0,
+        help="Per-pixel grayscale delta cutoff (calibrate via `calibrate-freezing`; default: 10.0).",
+    )
+    fz_p.add_argument(
+        "--freeze-threshold",
+        type=float,
+        default=200.0,
+        help="Motion upper bound for freezing (changed pixel count or fraction; default: 200.0).",
+    )
+    fz_p.add_argument(
+        "--threshold-mode",
+        choices=("pixels", "fraction"),
+        default="pixels",
+        help="Interpret --freeze-threshold as raw pixel count or fraction of active pixels (default: pixels).",
+    )
+    fz_p.add_argument(
+        "--min-duration",
+        type=float,
+        default=1.0,
+        help="Minimum contiguous freezing bout duration in seconds (default: 1.0).",
+    )
+    fz_p.add_argument(
+        "--min-duration-frames",
+        type=int,
+        default=None,
+        help="Explicit minimum freezing duration in frames (overrides --min-duration).",
+    )
+    fz_p.add_argument(
+        "--max-gap-frames",
+        type=int,
+        default=0,
+        help="Optional micro-twitch bridge gap in frames (default: 0).",
+    )
+    fz_p.add_argument(
+        "--sigma", type=float, default=1.0, help="Gaussian blur sigma (default: 1.0)."
+    )
+    fz_p.add_argument(
+        "--downsample",
+        type=float,
+        default=1.0,
+        help="Spatial downsampling scale in (0, 1] (default: 1.0).",
+    )
+    fz_p.add_argument(
+        "--crop",
+        default=None,
+        help="Optional crop box 'x,y,width,height' to remove overhead tethers.",
+    )
+    fz_p.add_argument(
+        "--start-frame", type=int, default=0, help="Start frame (default: 0)."
+    )
+    fz_p.add_argument(
+        "--end-frame", type=int, default=None, help="Optional exclusive end frame."
+    )
+    fz_p.add_argument(
+        "--subject",
+        default="Subject",
+        help="Subject label for exports (default: Subject).",
+    )
+    add_fps_argument(fz_p, help="Optional FPS override (Hz).")
+    fz_p.add_argument(
+        "--zone-file",
+        default=None,
+        help="Optional *_zones.json containing exclusion_mask polygons.",
+    )
+    fz_p.add_argument(
+        "--timestamps-csv", default=None, help="Optional hardware frame timestamps CSV."
+    )
+    fz_p.add_argument(
+        "--epochs",
+        default=None,
+        help="Optional named epochs ('Baseline=0:180,CS1=180:210' or JSON/YAML/CSV path).",
+    )
+    fz_p.add_argument(
+        "--epoch-unit",
+        choices=("seconds", "frames"),
+        default="seconds",
+        help="Default unit for inline epochs (default: seconds).",
+    )
+    fz_p.add_argument(
+        "--events-csv",
+        default=None,
+        help="Optional BORIS/behavior events CSV to derive cue epochs.",
+    )
+    fz_p.add_argument(
+        "--event-behaviors",
+        default=None,
+        help="Optional comma-separated behavior filter for --events-csv epochs.",
+    )
+    fz_p.add_argument(
+        "--arenas-file",
+        default=None,
+        help="Optional multi-arena JSON / *_zones.json for simultaneous multi-chamber freezing.",
+    )
+    fz_p.add_argument(
+        "--arena-grid",
+        default=None,
+        help="Optional uniform grid 'rowsxcols' (e.g. '2x2') for multi-chamber freezing.",
+    )
+    fz_p.add_argument(
+        "--qa-video",
+        action="store_true",
+        help="Export stacked raw + binary-delta-mask verification MP4 clip.",
+    )
+    fz_p.add_argument(
+        "--qa-start-frame", type=int, default=None, help="Optional QA clip start frame."
+    )
+    fz_p.add_argument(
+        "--qa-end-frame",
+        type=int,
+        default=None,
+        help="Optional QA clip exclusive end frame.",
+    )
+    fz_p.add_argument(
+        "--probe-decode",
+        action="store_true",
+        help="Run fast OpenCV decode/seek readability preflight.",
+    )
+    add_output_dir_argument(
+        fz_p,
+        help="Directory to write frame CSV, bouts CSV, BORIS events CSV, SVG trace, and JSON.",
+    )
+    add_json_argument(fz_p, help="Print structured JSON summary to stdout.")
+    fz_p.set_defaults(_handler=resolve("_cmd_pixel_freezing"))
+
+
 def register_behavior_subparsers(
     sub: Any,
     resolve_handler: Optional[Callable[[str], Callable[..., Any]]] = None,
@@ -1504,3 +1715,4 @@ def register_behavior_subparsers(
     _register_boris_glitter_report_subparsers(sub, resolve)
     _register_study_blinding_social_subparsers(sub, resolve)
     _register_motif_sync_moseq_subparsers(sub, resolve)
+    _register_classic_freezing_subparsers(sub, resolve)
