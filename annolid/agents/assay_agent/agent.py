@@ -1,46 +1,15 @@
-"""Assay inference agent for coarse task identification."""
+"""Assay inference agent with motion-stratified visual paradigm discovery."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-import re
+from typing import Any, Sequence
 
-_ASSAY_PATTERNS: tuple[tuple[str, float, re.Pattern[str]], ...] = (
-    (
-        "novel_object_recognition",
-        0.9,
-        re.compile(
-            r"(?<![a-z0-9])(?:novel[\s_-]+object|nor|object[\s_-]+recognition)(?![a-z0-9])"
-        ),
-    ),
-    (
-        "open_field",
-        0.88,
-        re.compile(
-            r"(?<![a-z0-9])(?:open[\s_-]+field|center[\s_-]+periphery)(?![a-z0-9])"
-        ),
-    ),
-    (
-        "social_interaction",
-        0.86,
-        re.compile(
-            r"(?<![a-z0-9])(?:social[\s_-]+interaction|nose[\s_-]+to[\s_-]+nose|"
-            r"resident[\s_-]+intruder|social)(?![a-z0-9])"
-        ),
-    ),
-    (
-        "courtship",
-        0.84,
-        re.compile(r"(?<![a-z0-9])(?:courtship|mounting|mating)(?![a-z0-9])"),
-    ),
-    (
-        "aggression",
-        0.86,
-        re.compile(
-            r"(?<![a-z0-9])(?:aggression|fight|fighting|attack|attacking)(?![a-z0-9])"
-        ),
-    ),
+from annolid.domain.behavior_agent import ParadigmSpec
+from annolid.services.behavior_agent.visual_paradigm import (
+    VLMParadigmCallable,
+    discover_visual_paradigm,
 )
 
 
@@ -50,72 +19,67 @@ class AssayInferenceResult:
     confidence: float
     sampled_frame_indices: list[int] = field(default_factory=list)
     evidence: list[dict[str, object]] = field(default_factory=list)
+    paradigm_spec: ParadigmSpec | None = None
 
 
 class AssayInferenceAgent:
-    """Infer assay type from lightweight context and sampled frame metadata."""
+    """Infer behavioral paradigm from motion-stratified visual evidence and context."""
+
+    def __init__(
+        self,
+        *,
+        vlm_callable: VLMParadigmCallable | None = None,
+        max_samples: int = 8,
+        probe_count: int = 24,
+        confirmation_threshold: float = 0.70,
+    ) -> None:
+        self._vlm_callable = vlm_callable
+        self._max_samples = max(1, int(max_samples))
+        self._probe_count = max(2, int(probe_count))
+        self._confirmation_threshold = float(confirmation_threshold)
 
     def infer(
-        self, video: str | Path, context: dict | None = None
+        self,
+        video: str | Path,
+        context: dict | None = None,
+        *,
+        frames: Sequence[Any] | None = None,
+        vlm_callable: VLMParadigmCallable | None = None,
     ) -> AssayInferenceResult:
         payload = dict(context or {})
-        text = " ".join(
-            [
-                str(video),
-                str(payload.get("prompt") or ""),
-                str(payload.get("assay") or ""),
-                str(payload.get("metadata") or ""),
-            ]
-        ).lower()
-
-        total_frames = _to_int(payload.get("total_frames"), default=0)
-        sampled = _sample_frame_indices(total_frames=total_frames, max_samples=8)
-
-        assay = "unknown"
-        confidence = 0.45
-        for assay_name, assay_confidence, pattern in _ASSAY_PATTERNS:
-            if pattern.search(text):
-                assay = assay_name
-                confidence = assay_confidence
-                break
-
-        evidence = [
+        effective_vlm = vlm_callable if vlm_callable is not None else self._vlm_callable
+        max_samples = int(payload.get("max_samples") or self._max_samples)
+        spec = discover_visual_paradigm(
+            video,
+            context=payload,
+            frames=frames,
+            max_samples=max_samples,
+            probe_count=self._probe_count,
+            vlm_callable=effective_vlm,
+            confirmation_threshold=self._confirmation_threshold,
+        )
+        sampled = list(spec.motion_telemetry.get("sampled_frame_indices") or [])
+        evidence: list[dict[str, object]] = [
             {
                 "stage": "assay_inference",
-                "signal": "keyword_match",
-                "assay_type": assay,
-                "confidence": confidence,
+                "signal": spec.discovery_source,
+                "assay_type": spec.assay_type,
+                "domain_taxa": spec.domain_taxa,
+                "confidence": spec.confidence,
+                "temporal_regime": spec.temporal_regime,
+                "needs_user_confirmation": spec.needs_user_confirmation,
+                "recommended_quadrant": spec.routing_plan.get("quadrant"),
                 "sampled_frame_indices": list(sampled),
+                "rationale": spec.rationale,
             }
         ]
         return AssayInferenceResult(
-            assay_type=assay,
-            confidence=float(confidence),
+            assay_type=spec.assay_type,
+            confidence=float(spec.confidence),
             sampled_frame_indices=sampled,
             evidence=evidence,
+            paradigm_spec=spec,
         )
-
-
-def _to_int(value: object, *, default: int) -> int:
-    try:
-        parsed = int(value)  # type: ignore[arg-type]
-        return parsed if parsed >= 0 else default
-    except Exception:
-        return default
-
-
-def _sample_frame_indices(*, total_frames: int, max_samples: int) -> list[int]:
-    total = max(0, int(total_frames))
-    k = max(1, int(max_samples))
-    if total <= 0:
-        return []
-    if total <= k:
-        return list(range(total))
-    if k == 1:
-        return [0]
-    step = (total - 1) / float(k - 1)
-    values = sorted({int(round(i * step)) for i in range(k)})
-    return values[:k]
 
 
 __all__ = ["AssayInferenceAgent", "AssayInferenceResult"]

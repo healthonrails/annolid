@@ -32,6 +32,8 @@ __all__ = [
     "_cmd_calibrate_freezing",
     "_cmd_check_timing",
     "_cmd_correct_pose_ids",
+    "_cmd_discover_morphology_states",
+    "_cmd_discover_paradigm",
     "_cmd_eval_pose",
     "_cmd_export_movement",
     "_cmd_export_nwb",
@@ -44,6 +46,7 @@ __all__ = [
     "_cmd_pose_kinematics",
     "_cmd_pose_qc",
     "_cmd_quantize_pose",
+    "_cmd_refine_timeline",
     "_cmd_render_pose_video",
     "_cmd_repair_tracks",
     "_cmd_segment_body_parts",
@@ -2119,3 +2122,253 @@ def _cmd_keypoint_moseq(args: argparse.Namespace) -> int:
     except (FileNotFoundError, ValueError, RuntimeError, OSError, ImportError) as exc:
         print(f"[annolid-run] {exc}", file=sys.stderr)
         return 2
+
+
+def _cmd_discover_paradigm(args: argparse.Namespace) -> int:
+    from annolid.services.behavior_agent.model_policy import (
+        DEFAULT_POLICY,
+        PRIVACY_POLICY,
+    )
+    from annolid.services.behavior_agent.visual_paradigm import (
+        discover_visual_paradigm,
+    )
+    from annolid.services.behavior_agent.vlm_adapters import (
+        build_configured_paradigm_vlm_callable,
+    )
+    from annolid.utils.atomic_io import atomic_write_json
+
+    context: dict[str, Any] = {}
+    for key in (
+        "prompt",
+        "assay",
+        "fps",
+        "total_frames",
+        "manual_label_budget",
+        "coat_identical",
+        "has_cranial_implant_or_tether",
+    ):
+        val = getattr(args, key, None)
+        if val is not None:
+            context[key] = val
+
+    vlm_cb = None
+    if bool(getattr(args, "use_vlm", False)):
+        policy = (
+            PRIVACY_POLICY
+            if bool(getattr(args, "privacy_sensitive", False))
+            else DEFAULT_POLICY
+        )
+        try:
+            vlm_cb = build_configured_paradigm_vlm_callable(
+                provider=getattr(args, "llm_provider", None),
+                model=getattr(args, "llm_model", None),
+                profile=getattr(args, "llm_profile", None),
+                policy=policy,
+            )
+        except PermissionError as exc:
+            print(f"[annolid-run] {exc}", file=sys.stderr)
+            return 2
+
+    video_arg = getattr(args, "video", None)
+    spec = discover_visual_paradigm(
+        Path(video_arg).expanduser().resolve() if video_arg else None,
+        context=context,
+        max_samples=max(1, int(getattr(args, "max_samples", 6) or 6)),
+        vlm_callable=vlm_cb,
+    )
+    payload = spec.to_dict()
+    output_path = getattr(args, "output", None)
+    if output_path:
+        resolved_out = Path(output_path).expanduser().resolve()
+        atomic_write_json(resolved_out, payload, indent=2, ensure_ascii=False)
+        payload["written_to"] = str(resolved_out)
+
+    if bool(getattr(args, "json", False)):
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        quadrant = payload.get("routing_plan", {}).get("quadrant", "NA")
+        print(
+            f"Paradigm: {spec.assay_type} (taxa={spec.domain_taxa}, "
+            f"conf={spec.confidence:.2f}, regime={spec.temporal_regime}, "
+            f"router={quadrant}, confirm={spec.needs_user_confirmation})"
+        )
+    return 0
+
+
+def _cmd_discover_morphology_states(args: argparse.Namespace) -> int:
+    from annolid.services.behavior_agent.model_policy import (
+        DEFAULT_POLICY,
+        PRIVACY_POLICY,
+    )
+    from annolid.services.behavior_agent.vlm_adapters import (
+        build_configured_morphology_vlm_consolidator,
+    )
+    from annolid.services.morphology_state_discovery import (
+        discover_morphology_states_multi,
+        load_entity_observations_from_source,
+    )
+    from annolid.utils.atomic_io import atomic_write_json
+
+    try:
+        obs_by_entity = load_entity_observations_from_source(
+            args.source_path,
+            include_zones=bool(getattr(args, "include_zones", False)),
+        )
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        print(f"[annolid-run] {exc}", file=sys.stderr)
+        return 2
+
+    vlm_cons = None
+    if bool(getattr(args, "use_vlm", False)):
+        policy = (
+            PRIVACY_POLICY
+            if bool(getattr(args, "privacy_sensitive", False))
+            else DEFAULT_POLICY
+        )
+        try:
+            vlm_cons = build_configured_morphology_vlm_consolidator(
+                provider=getattr(args, "llm_provider", None),
+                model=getattr(args, "llm_model", None),
+                profile=getattr(args, "llm_profile", None),
+                policy=policy,
+            )
+        except PermissionError as exc:
+            print(f"[annolid-run] {exc}", file=sys.stderr)
+            return 2
+
+    results = discover_morphology_states_multi(
+        obs_by_entity,
+        max_states=max(1, int(getattr(args, "max_states", 6) or 6)),
+        static_null_threshold=float(getattr(args, "static_null_threshold", 0.08)),
+        min_silhouette=float(getattr(args, "min_silhouette", 0.22)),
+        min_dwell_frames=max(1, int(getattr(args, "min_dwell_frames", 3) or 3)),
+        vlm_consolidator=vlm_cons,
+    )
+    payload: dict[str, Any] = {
+        "source_path": str(Path(args.source_path).expanduser().resolve()),
+        "entity_count": len(results),
+        "entities": {k: v.to_dict() for k, v in results.items()},
+    }
+    output_path = getattr(args, "output", None)
+    if output_path:
+        resolved_out = Path(output_path).expanduser().resolve()
+        atomic_write_json(resolved_out, payload, indent=2, ensure_ascii=False)
+        payload["written_to"] = str(resolved_out)
+
+    if bool(getattr(args, "json", False)):
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        for eid, summary in results.items():
+            labels = ", ".join(str(s.get("label")) for s in summary.states)
+            print(
+                f"{eid}: frames={summary.frame_count}, states={summary.state_count} "
+                f"(change={summary.state_change_detected}, via={summary.selection_criterion}): "
+                f"[{labels}]"
+            )
+    return 0
+
+
+def _cmd_refine_timeline(args: argparse.Namespace) -> int:
+    from annolid.domain.behavior_agent import TaskPlan
+    from annolid.services.behavior_agent.boundary_refinement import (
+        build_ethogram_hierarchy,
+        load_behavior_segments_from_file,
+        refine_segment_boundaries,
+    )
+    from annolid.services.behavior_agent.defaults import NDJSONPerceptionAdapter
+    from annolid.services.behavior_agent.model_policy import (
+        DEFAULT_POLICY,
+        PRIVACY_POLICY,
+    )
+    from annolid.services.behavior_agent.vlm_adapters import (
+        build_configured_boundary_vlm_callable,
+        build_video_boundary_frame_loader,
+    )
+    from annolid.utils.atomic_io import atomic_write_json
+
+    try:
+        segments = load_behavior_segments_from_file(args.segments_path)
+    except (FileNotFoundError, ValueError, json.JSONDecodeError, OSError) as exc:
+        print(f"[annolid-run] {exc}", file=sys.stderr)
+        return 2
+
+    artifacts = []
+    artifacts_arg = getattr(args, "artifacts_ndjson", None)
+    if artifacts_arg:
+        art_path = Path(artifacts_arg).expanduser().resolve()
+        if not art_path.is_file():
+            print(
+                f"[annolid-run] Artifacts NDJSON not found: {art_path}",
+                file=sys.stderr,
+            )
+            return 2
+        artifacts = NDJSONPerceptionAdapter(art_path).run(
+            art_path,
+            TaskPlan(
+                assay_type=str(getattr(args, "assay_type", "unknown") or "unknown")
+            ),
+        )
+
+    vlm_cb = None
+    video_arg = getattr(args, "video", None)
+    frame_loader = build_video_boundary_frame_loader(video_arg) if video_arg else None
+    if bool(getattr(args, "use_vlm", False)):
+        policy = (
+            PRIVACY_POLICY
+            if bool(getattr(args, "privacy_sensitive", False))
+            else DEFAULT_POLICY
+        )
+        try:
+            vlm_cb = build_configured_boundary_vlm_callable(
+                provider=getattr(args, "llm_provider", None),
+                model=getattr(args, "llm_model", None),
+                profile=getattr(args, "llm_profile", None),
+                policy=policy,
+            )
+        except PermissionError as exc:
+            print(f"[annolid-run] {exc}", file=sys.stderr)
+            return 2
+
+    ref_res = refine_segment_boundaries(
+        segments,
+        artifacts=artifacts,
+        fps=float(getattr(args, "fps", 30.0) or 30.0),
+        temporal_regime=str(
+            getattr(args, "temporal_regime", "episodic_behavioral")
+            or "episodic_behavioral"
+        ),
+        vlm_boundary_callable=vlm_cb,
+        boundary_frame_loader=frame_loader,
+    )
+    hier_segments, hierarchy = build_ethogram_hierarchy(
+        ref_res.segments,
+        assay_type=str(getattr(args, "assay_type", "unknown") or "unknown"),
+        enforce_protected_contrasts=not bool(
+            getattr(args, "allow_protected_merges", False)
+        ),
+    )
+    payload: dict[str, Any] = {
+        "adaptive_half_window_frames": ref_res.adaptive_half_window_frames,
+        "refined_boundary_count": ref_res.refined_boundary_count,
+        "escalated_count": ref_res.escalated_count,
+        "segments": [s.to_dict() for s in hier_segments],
+        "refinement_records": [r.to_dict() for r in ref_res.records],
+        "hierarchy": hierarchy.to_dict(),
+    }
+    output_path = getattr(args, "output", None)
+    if output_path:
+        resolved_out = Path(output_path).expanduser().resolve()
+        atomic_write_json(resolved_out, payload, indent=2, ensure_ascii=False)
+        payload["written_to"] = str(resolved_out)
+
+    if bool(getattr(args, "json", False)):
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        print(
+            f"Refined {len(hier_segments)} segment(s) "
+            f"(shifted_boundaries={ref_res.refined_boundary_count}, "
+            f"half_win={ref_res.adaptive_half_window_frames}f, "
+            f"coarse_categories={len(hierarchy.coarse_frame_totals)}, "
+            f"conservation={hierarchy.conservation_verified})"
+        )
+    return 0

@@ -112,6 +112,109 @@ class AnalysisRun:
 
 
 @dataclass(frozen=True)
+class VisualMotionTelemetry:
+    """Lightweight motion and structural telemetry sampled from a video."""
+
+    total_frames: int = 0
+    fps: float = 0.0
+    duration_sec: float = 0.0
+    sampled_frame_indices: list[int] = field(default_factory=list)
+    mean_motion_energy: float = 0.0
+    peak_motion_energy: float = 0.0
+    motion_burstiness: float = 0.0
+    active_frame_fraction: float = 0.0
+    temporal_regime: Literal[
+        "fast_kinematic",
+        "episodic_behavioral",
+        "slow_morphological",
+        "unknown",
+    ] = "unknown"
+    frame_width: int = 0
+    frame_height: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class ParadigmSpec:
+    """Structured cross-species behavioral paradigm discovery specification."""
+
+    assay_type: str
+    confidence: float
+    domain_taxa: str = "generic"
+    camera_view: str = "top"
+    subject_count_estimate: int = 1
+    has_arena_objects: bool = False
+    temporal_regime: str = "episodic_behavioral"
+    objectives: list[str] = field(default_factory=list)
+    target_features: list[str] = field(default_factory=list)
+    candidate_behaviors: list[str] = field(default_factory=list)
+    needs_user_confirmation: bool = False
+    discovery_source: str = "metadata_motion"
+    rationale: str = ""
+    routing_plan: dict[str, Any] = field(default_factory=dict)
+    motion_telemetry: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class BoundaryRefinementRecord:
+    """Auditable record of a single behavior boundary onset/offset refinement."""
+
+    segment_id: str
+    boundary_type: Literal["onset", "offset"]
+    original_frame: int
+    refined_frame: int
+    delta_frames: int
+    search_half_window_frames: int
+    sharpness_score: float
+    method: str
+    escalated_to_vlm: bool = False
+    rationale: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class EthogramHierarchySummary:
+    """Lossless two-level ethogram summary preserving fine and coarse categories."""
+
+    fine_to_coarse: dict[str, str] = field(default_factory=dict)
+    fine_frame_totals: dict[str, int] = field(default_factory=dict)
+    coarse_frame_totals: dict[str, int] = field(default_factory=dict)
+    coarse_bout_counts: dict[str, int] = field(default_factory=dict)
+    coarse_fractions: dict[str, float] = field(default_factory=dict)
+    conservation_verified: bool = True
+    rejected_merges: list[dict[str, Any]] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class MorphologyStateSummary:
+    """Summary of discovered morphological/deformation states for a tracked entity."""
+
+    entity_id: str
+    frame_count: int
+    state_count: int
+    state_change_detected: bool
+    null_gate_metric: float
+    selection_criterion: str
+    silhouette_score: float | None = None
+    states: list[dict[str, Any]] = field(default_factory=list)
+    timeline_segments: list[dict[str, Any]] = field(default_factory=list)
+    transition_matrix: dict[str, dict[str, int]] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
 class MemoryRecord:
     key: str
     value: str
@@ -135,5 +238,10 @@ __all__ = [
     "BehaviorSubEvent",
     "BehaviorSegment",
     "AnalysisRun",
+    "VisualMotionTelemetry",
+    "ParadigmSpec",
+    "BoundaryRefinementRecord",
+    "EthogramHierarchySummary",
+    "MorphologyStateSummary",
     "MemoryRecord",
 ]

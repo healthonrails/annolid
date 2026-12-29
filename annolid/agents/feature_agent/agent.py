@@ -1,10 +1,11 @@
-"""Feature planning agent for assay-specific target selection."""
+"""Feature planning agent for cross-species assay-specific target selection."""
 
 from __future__ import annotations
 
-from typing import ClassVar
-
 from dataclasses import dataclass, field
+
+from annolid.domain.behavior_agent import ParadigmSpec
+from annolid.services.behavior_agent.visual_paradigm import PARADIGM_BY_ASSAY
 
 
 @dataclass(frozen=True)
@@ -15,65 +16,54 @@ class FeaturePlanningResult:
 
 
 class FeaturePlanningAgent:
-    """Map assay type to goal-oriented objectives and feature targets."""
-
-    _MAP: ClassVar[dict[str, tuple[list[str], list[str]]]] = {
-        "novel_object_recognition": (
-            ["measure investigation time", "compare novel vs familiar object"],
-            [
-                "nose_tip",
-                "object_center_left",
-                "object_center_right",
-                "investigation_bouts",
-            ],
-        ),
-        "open_field": (
-            [
-                "measure locomotion and occupancy",
-                "quantify center vs periphery behavior",
-            ],
-            ["centroid", "speed", "center_occupancy", "periphery_occupancy"],
-        ),
-        "social_interaction": (
-            [
-                "measure reciprocal interaction",
-                "quantify social proximity and orientation",
-            ],
-            ["nose_to_nose", "body_distance", "orientation", "contact_bouts"],
-        ),
-        "courtship": (
-            ["measure pursuit and contact", "quantify courtship transition sequence"],
-            ["distance", "mount_events", "follow_events", "interaction_bouts"],
-        ),
-        "aggression": (
-            ["count aggression bouts", "identify initiator and retreats"],
-            ["slap_face", "run_away", "fight_initiation", "bout_boundaries"],
-        ),
-    }
+    """Map canonical or visually discovered paradigms to measurable objectives and features."""
 
     def plan(
-        self, assay_type: str, context: dict | None = None
+        self,
+        assay_type: str,
+        context: dict | None = None,
+        *,
+        paradigm_spec: ParadigmSpec | None = None,
     ) -> FeaturePlanningResult:
         normalized = str(assay_type or "unknown").strip().lower()
-        objectives, features = self._MAP.get(
-            normalized,
-            (
-                ["summarize dominant behaviors"],
-                ["track_presence", "motion_energy"],
-            ),
-        )
+        template = PARADIGM_BY_ASSAY.get(normalized)
+
+        if paradigm_spec is not None and (
+            paradigm_spec.objectives or paradigm_spec.target_features
+        ):
+            objectives = list(paradigm_spec.objectives) or (
+                list(template.objectives)
+                if template is not None
+                else ["summarize dominant behaviors"]
+            )
+            features = list(paradigm_spec.target_features) or (
+                list(template.target_features)
+                if template is not None
+                else ["track_presence", "motion_energy"]
+            )
+            source = "paradigm_spec"
+        elif template is not None:
+            objectives = list(template.objectives)
+            features = list(template.target_features)
+            source = "canonical_taxonomy"
+        else:
+            objectives = ["summarize dominant behaviors"]
+            features = ["track_presence", "motion_energy"]
+            source = "default_fallback"
+
         evidence = [
             {
                 "stage": "feature_planning",
                 "assay_type": normalized,
+                "source": source,
                 "objective_count": len(objectives),
                 "feature_count": len(features),
                 "context_keys": sorted(list((context or {}).keys())),
             }
         ]
         return FeaturePlanningResult(
-            objectives=list(objectives),
-            target_features=list(features),
+            objectives=objectives,
+            target_features=features,
             evidence=evidence,
         )
 

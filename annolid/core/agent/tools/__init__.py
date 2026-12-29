@@ -235,6 +235,18 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "VideoSegmentFrameGridTool": (".function_video", "VideoSegmentFrameGridTool"),
     "VideoSegmentTool": (".function_video", "VideoSegmentTool"),
     "PerceptionRouterTool": (".perception_router", "PerceptionRouterTool"),
+    "BehaviorParadigmDiscoverTool": (
+        ".behavior_discovery",
+        "BehaviorParadigmDiscoverTool",
+    ),
+    "MorphologyStateDiscoveryTool": (
+        ".behavior_discovery",
+        "MorphologyStateDiscoveryTool",
+    ),
+    "RefineBehaviorTimelineTool": (
+        ".behavior_discovery",
+        "RefineBehaviorTimelineTool",
+    ),
     "VLMKeypointDraftTool": (".vlm_keypoint_draft", "VLMKeypointDraftTool"),
     "WebFetchTool": (".web", "WebFetchTool"),
     "WebSearchTool": (".web", "WebSearchTool"),
@@ -456,6 +468,9 @@ __all__ = [
     "McpBrowserWaitTool",
     "register_mcp_browser_tools",
     "PerceptionRouterTool",
+    "BehaviorParadigmDiscoverTool",
+    "MorphologyStateDiscoveryTool",
+    "RefineBehaviorTimelineTool",
     "VLMKeypointDraftTool",
 ]
 

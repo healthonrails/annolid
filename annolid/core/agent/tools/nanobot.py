@@ -63,6 +63,11 @@ from .messaging import (
 )
 from .ocr import OcrStatusTool, RunOcrTool
 from .perception_router import PerceptionRouterTool
+from .behavior_discovery import (
+    BehaviorParadigmDiscoverTool,
+    MorphologyStateDiscoveryTool,
+    RefineBehaviorTimelineTool,
+)
 from .vlm_keypoint_draft import VLMKeypointDraftTool
 from .pdf import DownloadPdfTool, ExtractPdfImagesTool, ExtractPdfTextTool, OpenPdfTool
 from .sandboxed_shell import SandboxedExecTool
@@ -194,6 +199,24 @@ def _register_workspace_and_vcs_tools(
         )
     )
     register_tool(PerceptionRouterTool())
+    register_tool(
+        BehaviorParadigmDiscoverTool(
+            allowed_dir=allowed_dir,
+            allowed_read_roots=allowed_read_roots,
+        )
+    )
+    register_tool(
+        MorphologyStateDiscoveryTool(
+            allowed_dir=allowed_dir,
+            allowed_read_roots=allowed_read_roots,
+        )
+    )
+    register_tool(
+        RefineBehaviorTimelineTool(
+            allowed_dir=allowed_dir,
+            allowed_read_roots=allowed_read_roots,
+        )
+    )
     register_tool(
         VLMKeypointDraftTool(
             allowed_dir=allowed_dir,

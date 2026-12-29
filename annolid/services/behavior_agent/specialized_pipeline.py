@@ -83,13 +83,20 @@ class SpecializedBehaviorAgentPipeline:
         policy = resolve_behavior_model_policy(model_policy_name)
 
         assay = self._assay_agent.infer(resolved_video, context=context)
-        feature = self._feature_agent.plan(assay.assay_type, context=context)
+        feature = self._feature_agent.plan(
+            assay.assay_type,
+            context=context,
+            paradigm_spec=assay.paradigm_spec,
+        )
+        enriched_context = dict(context or {})
+        if assay.paradigm_spec is not None:
+            enriched_context.setdefault("paradigm_spec", assay.paradigm_spec.to_dict())
         task_plan = TaskPlan(
             assay_type=assay.assay_type,
             confidence=assay.confidence,
             objectives=list(feature.objectives),
             target_features=list(feature.target_features),
-            context=dict(context or {}),
+            context=enriched_context,
         )
 
         route = self._routing_agent.route(
@@ -101,8 +108,25 @@ class SpecializedBehaviorAgentPipeline:
         )
         artifacts = perception.run(resolved_video, task_plan)
 
+        fps_val = float(
+            (
+                assay.paradigm_spec.motion_telemetry.get("fps")
+                if assay.paradigm_spec
+                else 0.0
+            )
+            or (context or {}).get("fps")
+            or 30.0
+        )
+        regime_val = (
+            assay.paradigm_spec.temporal_regime
+            if assay.paradigm_spec is not None
+            else "episodic_behavioral"
+        )
         segmentation = self._segmentation_agent.segment(
-            plan=task_plan, artifacts=artifacts
+            plan=task_plan,
+            artifacts=artifacts,
+            fps=fps_val,
+            temporal_regime=regime_val,
         )
         segments = list(segmentation.segments)
 
@@ -110,6 +134,45 @@ class SpecializedBehaviorAgentPipeline:
             plan=task_plan, artifacts=artifacts, segments=segments
         )
         metrics = list(coding.derived_metrics)
+
+        # Optional deterministic morphological state discovery when polygon/bbox geometry exists.
+        morphology_evidence: list[dict[str, Any]] = []
+        if artifacts:
+            from annolid.services.morphology_state_discovery import (
+                discover_morphology_states_multi,
+                observations_from_track_artifacts,
+            )
+
+            obs_by_entity = observations_from_track_artifacts(artifacts)
+            if obs_by_entity:
+                morph_results = discover_morphology_states_multi(obs_by_entity)
+                for entity_id, summary in morph_results.items():
+                    metrics.append(
+                        {
+                            "metric": "morphology_state_summary",
+                            "entity_id": entity_id,
+                            "state_count": summary.state_count,
+                            "state_change_detected": summary.state_change_detected,
+                            "selection_criterion": summary.selection_criterion,
+                        }
+                    )
+                    morphology_evidence.append(
+                        {
+                            "stage": "morphology_state_discovery",
+                            **summary.to_dict(),
+                        }
+                    )
+
+        if segmentation.hierarchy is not None:
+            metrics.append(
+                {
+                    "metric": "ethogram_hierarchy_conservation",
+                    "value": bool(segmentation.hierarchy.conservation_verified),
+                    "coarse_category_count": len(
+                        segmentation.hierarchy.coarse_frame_totals
+                    ),
+                }
+            )
 
         # Focus validation on aggression bout rows when present.
         bout_rows = [
@@ -135,12 +198,19 @@ class SpecializedBehaviorAgentPipeline:
             ]
             validation_errors = validate_aggression_bout_counts(counts)
 
-        provenance = {
+        provenance: dict[str, Any] = {
             "annolid_version": getattr(annolid_version, "__version__", None),
             "model_policy": policy.name,
             "task_inference_mode": policy.task_inference_mode,
             "perception_backend": route.backend,
         }
+        if assay.paradigm_spec is not None:
+            provenance["domain_taxa"] = assay.paradigm_spec.domain_taxa
+            provenance["temporal_regime"] = assay.paradigm_spec.temporal_regime
+            if assay.paradigm_spec.routing_plan:
+                provenance["recommended_quadrant"] = (
+                    assay.paradigm_spec.routing_plan.get("quadrant")
+                )
         reporting = self._report_agent.build(
             task_plan=task_plan,
             artifacts=artifacts,
@@ -154,6 +224,11 @@ class SpecializedBehaviorAgentPipeline:
         evidence_rows.extend(feature.evidence)
         evidence_rows.extend(route.evidence)
         evidence_rows.extend(segmentation.evidence)
+        evidence_rows.extend(
+            {"stage": "boundary_refinement", **rec.to_dict()}
+            for rec in segmentation.refinement_records
+        )
+        evidence_rows.extend(morphology_evidence)
         evidence_rows.extend(coding.evidence)
         evidence_rows.extend(reporting.evidence)
         evidence_rows.extend(

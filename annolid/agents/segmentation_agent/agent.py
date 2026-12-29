@@ -1,14 +1,23 @@
-"""Behavior segmentation agent for timeline generation with rationales."""
+"""Behavior segmentation agent with adaptive boundary refinement and lossless hierarchy."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Mapping, Sequence
 
 from annolid.domain.behavior_agent import (
     BehaviorSegment,
     BehaviorSubEvent,
+    BoundaryRefinementRecord,
+    EthogramHierarchySummary,
     TaskPlan,
     TrackArtifact,
+)
+from annolid.services.behavior_agent.boundary_refinement import (
+    SemanticGrouperCallable,
+    VLMBoundaryCallable,
+    build_ethogram_hierarchy,
+    refine_segment_boundaries,
 )
 from annolid.services.behavior_agent.bout_scoring import (
     normalize_aggression_sub_event_type,
@@ -19,28 +28,104 @@ from annolid.services.behavior_agent.bout_scoring import (
 class SegmentationResult:
     segments: list[BehaviorSegment]
     evidence: list[dict[str, object]] = field(default_factory=list)
+    refinement_records: list[BoundaryRefinementRecord] = field(default_factory=list)
+    hierarchy: EthogramHierarchySummary | None = None
 
 
 class BehaviorSegmentationAgent:
-    """Generate timeline segments from artifacts and assay context."""
+    """Generate timeline segments, refine boundaries adaptively, and preserve hierarchy."""
+
+    def __init__(
+        self,
+        *,
+        enable_boundary_refinement: bool = True,
+        enable_hierarchy: bool = True,
+        vlm_boundary_callable: VLMBoundaryCallable | None = None,
+        semantic_grouper: SemanticGrouperCallable | None = None,
+    ) -> None:
+        self._enable_boundary_refinement = bool(enable_boundary_refinement)
+        self._enable_hierarchy = bool(enable_hierarchy)
+        self._vlm_boundary_callable = vlm_boundary_callable
+        self._semantic_grouper = semantic_grouper
 
     def segment(
-        self, *, plan: TaskPlan, artifacts: list[TrackArtifact]
+        self,
+        *,
+        plan: TaskPlan,
+        artifacts: list[TrackArtifact],
+        frame_signal: Mapping[int, float] | Sequence[float] | None = None,
+        fps: float = 30.0,
+        temporal_regime: str = "episodic_behavioral",
+        refine_boundaries: bool | None = None,
+        build_hierarchy: bool | None = None,
     ) -> SegmentationResult:
         assay = str(plan.assay_type or "unknown").strip().lower()
         if assay == "aggression":
             segments = self._segment_aggression(artifacts)
         else:
             segments = self._segment_generic(plan, artifacts)
-        evidence = [
+
+        do_refine = (
+            self._enable_boundary_refinement
+            if refine_boundaries is None
+            else bool(refine_boundaries)
+        )
+        do_hierarchy = (
+            self._enable_hierarchy if build_hierarchy is None else bool(build_hierarchy)
+        )
+
+        refinement_records: list[BoundaryRefinementRecord] = []
+        escalated_count = 0
+        refined_boundary_count = 0
+        adaptive_half_win = 0
+        if do_refine and segments and (frame_signal is not None or len(artifacts) >= 4):
+            ref_result = refine_segment_boundaries(
+                segments,
+                artifacts=artifacts,
+                frame_signal=frame_signal,
+                fps=fps,
+                temporal_regime=temporal_regime,
+                vlm_boundary_callable=self._vlm_boundary_callable,
+            )
+            segments = ref_result.segments
+            refinement_records = ref_result.records
+            escalated_count = ref_result.escalated_count
+            refined_boundary_count = ref_result.refined_boundary_count
+            adaptive_half_win = ref_result.adaptive_half_window_frames
+
+        hierarchy: EthogramHierarchySummary | None = None
+        if do_hierarchy and segments:
+            segments, hierarchy = build_ethogram_hierarchy(
+                segments,
+                assay_type=assay,
+                semantic_grouper=self._semantic_grouper,
+            )
+
+        evidence: list[dict[str, object]] = [
             {
                 "stage": "behavior_segmentation",
                 "assay_type": assay,
                 "segment_count": len(segments),
                 "artifact_count": len(artifacts),
+                "adaptive_half_window_frames": adaptive_half_win,
+                "refined_boundary_count": refined_boundary_count,
+                "vlm_escalated_boundaries": escalated_count,
+                "hierarchy_coarse_categories": (
+                    sorted(hierarchy.coarse_frame_totals.keys())
+                    if hierarchy is not None
+                    else []
+                ),
+                "hierarchy_conservation_verified": (
+                    hierarchy.conservation_verified if hierarchy is not None else True
+                ),
             }
         ]
-        return SegmentationResult(segments=segments, evidence=evidence)
+        return SegmentationResult(
+            segments=segments,
+            evidence=evidence,
+            refinement_records=refinement_records,
+            hierarchy=hierarchy,
+        )
 
     def _segment_aggression(
         self, artifacts: list[TrackArtifact]

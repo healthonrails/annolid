@@ -1705,6 +1705,174 @@ def _register_classic_freezing_subparsers(
     fz_p.set_defaults(_handler=resolve("_cmd_pixel_freezing"))
 
 
+def _add_optional_vlm_cli_arguments(parser: Any) -> None:
+    parser.add_argument(
+        "--use-vlm",
+        action="store_true",
+        help="Opt in to Annolid's configured VLM/LLM provider for visual refinement or consolidation.",
+    )
+    parser.add_argument(
+        "--llm-provider", default=None, help="Optional LLM/VLM provider override."
+    )
+    parser.add_argument(
+        "--llm-model", default=None, help="Optional LLM/VLM model override."
+    )
+    parser.add_argument(
+        "--llm-profile", default=None, help="Optional LLM/VLM settings profile."
+    )
+    parser.add_argument(
+        "--privacy-sensitive",
+        action="store_true",
+        help="Block non-local hosted providers when --use-vlm is enabled.",
+    )
+
+
+def _register_paradigm_morphology_refinement_subparsers(
+    sub: Any,
+    resolve: Callable[[str], Callable[..., Any]],
+) -> None:
+    paradigm_p = sub.add_parser(
+        "discover-paradigm",
+        help="Run motion-stratified visual paradigm discovery and Q1-Q4 perception routing.",
+    )
+    paradigm_p.add_argument(
+        "video",
+        nargs="?",
+        default=None,
+        help="Optional video path for motion-stratified keyframe telemetry.",
+    )
+    paradigm_p.add_argument(
+        "--prompt", default=None, help="Optional experiment description."
+    )
+    paradigm_p.add_argument(
+        "--assay", default=None, help="Optional explicit assay hint."
+    )
+    paradigm_p.add_argument(
+        "--fps", type=float, default=None, help="Optional FPS override."
+    )
+    paradigm_p.add_argument(
+        "--total-frames",
+        type=int,
+        default=None,
+        help="Optional frame count metadata when video is unavailable.",
+    )
+    paradigm_p.add_argument(
+        "--max-samples",
+        type=int,
+        default=6,
+        help="Number of motion-stratified keyframes to sample (default: 6).",
+    )
+    paradigm_p.add_argument(
+        "--manual-label-budget",
+        type=int,
+        default=0,
+        help="Optional manual annotation budget forwarded to the Q1-Q4 router.",
+    )
+    paradigm_p.add_argument("--coat-identical", action="store_true")
+    paradigm_p.add_argument("--has-cranial-implant-or-tether", action="store_true")
+    _add_optional_vlm_cli_arguments(paradigm_p)
+    paradigm_p.add_argument(
+        "-o",
+        "--output",
+        default=None,
+        help="Optional output path to save ParadigmSpec JSON.",
+    )
+    add_json_argument(paradigm_p, help="Print structured JSON output to stdout.")
+    paradigm_p.set_defaults(_handler=resolve("_cmd_discover_paradigm"))
+
+    morph_p = sub.add_parser(
+        "discover-morphology-states",
+        help="Discover temporal morphological/deformation states from tracked polygons or masks.",
+    )
+    morph_p.add_argument(
+        "source_path",
+        help="LabelMe JSON directory, *_annotations.ndjson store, or TrackArtifact NDJSON file.",
+    )
+    morph_p.add_argument(
+        "--include-zones",
+        action="store_true",
+        help="Include static arena zone polygons instead of skipping them.",
+    )
+    morph_p.add_argument(
+        "--max-states",
+        type=int,
+        default=6,
+        help="Maximum candidate morphological states (default: 6).",
+    )
+    morph_p.add_argument(
+        "--static-null-threshold",
+        type=float,
+        default=0.08,
+        help="Dispersion floor below which rigid/static objects stay in 1 uniform state.",
+    )
+    morph_p.add_argument(
+        "--min-silhouette",
+        type=float,
+        default=0.22,
+        help="Minimum Silhouette score required to accept multi-state clustering.",
+    )
+    morph_p.add_argument(
+        "--min-dwell-frames",
+        type=int,
+        default=3,
+        help="Minimum contiguous state duration before hysteresis flicker suppression.",
+    )
+    _add_optional_vlm_cli_arguments(morph_p)
+    morph_p.add_argument(
+        "-o",
+        "--output",
+        default=None,
+        help="Optional output path to save morphology state summary JSON.",
+    )
+    add_json_argument(morph_p, help="Print structured JSON output to stdout.")
+    morph_p.set_defaults(_handler=resolve("_cmd_discover_morphology_states"))
+
+    refine_p = sub.add_parser(
+        "refine-timeline",
+        help="Adaptively refine behavior boundaries and build a lossless ethogram hierarchy.",
+    )
+    refine_p.add_argument(
+        "segments_path",
+        help="JSON or NDJSON file containing behavior segments.",
+    )
+    refine_p.add_argument(
+        "--artifacts-ndjson",
+        default=None,
+        help="Optional TrackArtifact NDJSON file for kinematic step-contrast refinement.",
+    )
+    refine_p.add_argument(
+        "--video",
+        default=None,
+        help="Optional video file for zoomed VLM transition filmstrips when --use-vlm is enabled.",
+    )
+    refine_p.add_argument(
+        "--assay-type", default="unknown", help="Optional assay type."
+    )
+    refine_p.add_argument(
+        "--fps", type=float, default=30.0, help="Video FPS (default: 30.0)."
+    )
+    refine_p.add_argument(
+        "--temporal-regime",
+        choices=("fast_kinematic", "episodic_behavioral", "slow_morphological"),
+        default="episodic_behavioral",
+        help="Temporal regime controlling adaptive boundary search bounds.",
+    )
+    refine_p.add_argument(
+        "--allow-protected-merges",
+        action="store_true",
+        help="Disable protected biological contrast guardrails during hierarchy grouping.",
+    )
+    _add_optional_vlm_cli_arguments(refine_p)
+    refine_p.add_argument(
+        "-o",
+        "--output",
+        default=None,
+        help="Optional output path to save refined segments and hierarchy JSON.",
+    )
+    add_json_argument(refine_p, help="Print structured JSON output to stdout.")
+    refine_p.set_defaults(_handler=resolve("_cmd_refine_timeline"))
+
+
 def register_behavior_subparsers(
     sub: Any,
     resolve_handler: Optional[Callable[[str], Callable[..., Any]]] = None,
@@ -1716,3 +1884,4 @@ def register_behavior_subparsers(
     _register_study_blinding_social_subparsers(sub, resolve)
     _register_motif_sync_moseq_subparsers(sub, resolve)
     _register_classic_freezing_subparsers(sub, resolve)
+    _register_paradigm_morphology_refinement_subparsers(sub, resolve)
