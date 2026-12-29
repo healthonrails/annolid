@@ -13,6 +13,18 @@ from shapely.validation import make_valid
 
 
 ZONE_SCHEMA_VERSION = 1
+EXCLUSION_MASK_ZONE_KIND = "exclusion_mask"
+EXCLUSION_MASK_ALIASES = frozenset(
+    {
+        "exclusion_mask",
+        "exclusion",
+        "exclude",
+        "excluded",
+        "ignore_region",
+        "ignore_mask",
+        "mask_out",
+    }
+)
 LEGACY_ZONE_HINTS = frozenset(
     {
         "zone",
@@ -88,8 +100,12 @@ def _infer_zone_kind(label: str, description: str, flags: Mapping[str, Any]) -> 
         flags.get("zone_kind") or flags.get("zone_type") or flags.get("kind")
     )
     if explicit:
+        if explicit in EXCLUSION_MASK_ALIASES:
+            return EXCLUSION_MASK_ZONE_KIND
         return explicit
     tokens = _tokenize_text(f"{label} {description}")
+    if {"exclusion", "exclude", "ignore", "maskout"} & tokens:
+        return EXCLUSION_MASK_ZONE_KIND
     if "chamber" in tokens:
         return "chamber"
     if {"tube", "tunnel"} & tokens:
@@ -210,6 +226,10 @@ class ZoneShapeSpec:
     @property
     def is_zone(self) -> bool:
         return self.semantic_type == "zone"
+
+    @property
+    def is_exclusion_mask(self) -> bool:
+        return self.zone_kind == EXCLUSION_MASK_ZONE_KIND
 
     @property
     def analysis_points(self) -> list[list[float]]:
@@ -565,3 +585,64 @@ def zone_shape_distances_to_points_xy(
             shapely.distance(compiled.geometry, pts), dtype=np.float64
         )
     return out
+
+
+def load_exclusion_masks(
+    zone_source: Mapping[str, Any] | str | Any,
+) -> list[ZoneShapeSpec]:
+    """Load only ``exclusion_mask`` shapes from a zone JSON dict or file path."""
+    import json
+    from pathlib import Path
+
+    if isinstance(zone_source, (str, Path)):
+        src = Path(zone_source).expanduser().resolve()
+        if not src.is_file():
+            raise FileNotFoundError(f"Zone file not found: {src}")
+        zone_data = json.loads(src.read_text(encoding="utf-8"))
+    elif isinstance(zone_source, Mapping):
+        zone_data = zone_source
+    else:
+        return []
+    return [spec for spec in load_zone_shapes(zone_data) if spec.is_exclusion_mask]
+
+
+def rasterize_exclusion_masks(
+    exclusion_specs: Sequence[ZoneShapeSpec | Sequence[Sequence[float]]],
+    shape_hw: tuple[int, int],
+    *,
+    crop_box: tuple[int, int, int, int] | None = None,
+    downsample_scale: float = 1.0,
+) -> np.ndarray:
+    """Rasterize exclusion polygons into a boolean ``(H, W)`` mask (``True`` = excluded).
+
+    Supports ``ZoneShapeSpec`` instances or raw ``[(x, y), ...]`` polygon vertex
+    sequences in full-resolution video coordinates, automatically shifting by
+    ``crop_box = (x, y, w, h)`` and scaling by ``downsample_scale``.
+    """
+    import cv2
+
+    height = max(0, int(shape_hw[0]))
+    width = max(0, int(shape_hw[1]))
+    mask = np.zeros((height, width), dtype=np.uint8)
+    if height == 0 or width == 0 or not exclusion_specs:
+        return mask.astype(bool)
+
+    crop_x = float(crop_box[0]) if crop_box is not None else 0.0
+    crop_y = float(crop_box[1]) if crop_box is not None else 0.0
+    scale = float(downsample_scale) if float(downsample_scale) > 0.0 else 1.0
+
+    for item in exclusion_specs:
+        pts_raw = (
+            item.analysis_points
+            if isinstance(item, ZoneShapeSpec)
+            else _normalize_points(item)
+        )
+        if len(pts_raw) < 3:
+            continue
+        arr = np.asarray(pts_raw, dtype=np.float64)
+        arr[:, 0] = (arr[:, 0] - crop_x) * scale
+        arr[:, 1] = (arr[:, 1] - crop_y) * scale
+        poly_i32 = np.rint(arr).astype(np.int32)
+        cv2.fillPoly(mask, [poly_i32], 1)
+
+    return mask.astype(bool)

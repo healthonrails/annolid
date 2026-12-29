@@ -212,6 +212,8 @@ def _render_kinematics_section(
         )
     if kinematics_plots:
         plot_specs = (
+            ("trace_on_background_plot", "Trajectory on Median Background"),
+            ("occupancy_heatmap_plot", "Spatial Occupancy Heatmap"),
             ("trajectory_plot", "Trajectory Plot"),
             ("activity_budget_plot", "Activity Budget Plot"),
             ("speed_plot", "Speed Time Series"),

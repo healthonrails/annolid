@@ -115,6 +115,21 @@ class BinnedTimeBudgetRow:
 
 
 @dataclass(frozen=True)
+class EpochTimeBudgetRow:
+    """Duration, % of epoch, and occurrence count within a named experimental epoch."""
+
+    epoch: str
+    subject: str
+    behavior: str
+    start_s: float
+    end_s: float
+    duration: float
+    percent_of_epoch: float
+    occurrences: int = 0
+    modifiers: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class BehaviorLatencyRow:
     """Cue-to-target latency statistics inspired by BORIS's Latency analysis."""
 
@@ -895,6 +910,72 @@ def compute_binned_time_budget(
     ]
     rows.sort(key=lambda r: (r.subject, r.behavior, r.modifiers, r.bin_start))
     return rows
+
+
+def compute_epoch_time_budget(
+    intervals: Iterable[BehaviorInterval],
+    epochs: Sequence[object],
+    *,
+    fps: Optional[float] = None,
+    include_modifiers: bool = False,
+) -> List[EpochTimeBudgetRow]:
+    """Compute per-epoch duration, % of epoch, and occurrence counts over named epochs."""
+    from annolid.domain.epochs import parse_epoch_specs, resolve_epoch_bounds
+
+    specs = parse_epoch_specs(epochs)
+    if not specs:
+        return []
+    raw_list = list(intervals)
+    if not raw_list:
+        return []
+
+    resolved_windows: List[Tuple[str, float, float]] = []
+    for spec in specs:
+        if spec.unit == "seconds":
+            resolved_windows.append((spec.name, float(spec.start), float(spec.end)))
+        else:
+            res_ep = resolve_epoch_bounds([spec], fps=fps)[0]
+            resolved_windows.append((res_ep.name, res_ep.start_s, res_ep.end_s))
+
+    epsilon = 1e-9
+    out: List[EpochTimeBudgetRow] = []
+    for ep_name, ep_start_s, ep_end_s in resolved_windows:
+        ep_dur = max(0.0, ep_end_s - ep_start_s)
+        clipped = _clip_intervals_to_window(
+            raw_list, start_time=ep_start_s, end_time=ep_end_s
+        )
+        grouped: Dict[Tuple[str, str, Tuple[str, ...]], List[BehaviorInterval]] = (
+            defaultdict(list)
+        )
+        for iv in clipped:
+            mod_key: Tuple[str, ...] = iv.modifiers if include_modifiers else ()
+            grouped[(iv.subject, iv.behavior, mod_key)].append(iv)
+        for (subject, behavior, mod_key), items in sorted(grouped.items()):
+            dur = sum(
+                max(0.0, s_end - s_start)
+                for s_start, s_end in _merge_overlapping_intervals(items)
+            )
+            occ = sum(
+                1
+                for item in items
+                if (item.end - item.start <= epsilon)
+                or (min(item.end, ep_end_s) - max(item.start, ep_start_s) > epsilon)
+            )
+            pct = (dur / ep_dur * 100.0) if ep_dur > epsilon else 0.0
+            out.append(
+                EpochTimeBudgetRow(
+                    epoch=ep_name,
+                    subject=subject,
+                    behavior=behavior,
+                    start_s=ep_start_s,
+                    end_s=ep_end_s,
+                    duration=dur,
+                    percent_of_epoch=pct,
+                    occurrences=occ,
+                    modifiers=mod_key,
+                )
+            )
+    return out
 
 
 def _intersect_span_lists(

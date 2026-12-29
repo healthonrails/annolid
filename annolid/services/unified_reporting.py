@@ -649,6 +649,7 @@ def _run_track_qc_and_gap_sections(
 def _run_kinematics_section(
     tracking_input: Optional[Path],
     *,
+    video_path: Optional[Path] = None,
     fps: Optional[float],
     px_per_cm: Optional[float],
     calibration_path: Optional[Path | str],
@@ -698,11 +699,18 @@ def _run_kinematics_section(
             kin_report,
             out_dir / "kinematics",
             include_plots=bool(include_plots),
+            video_path=video_path,
+            zone_file=active_zone,
         )
         kinematics_dict = kin_report.to_dict()
         kinematics_dict["artifacts"] = kin_artifacts
         if include_plots:
-            for plot_key in ("trajectory_plot", "activity_budget_plot"):
+            for plot_key in (
+                "trajectory_plot",
+                "trace_on_background_plot",
+                "occupancy_heatmap_plot",
+                "activity_budget_plot",
+            ):
                 p_str = kin_artifacts.get(plot_key)
                 if p_str:
                     kinematics_plots[plot_key] = _encode_plot_data_uri(Path(p_str))
@@ -1448,6 +1456,7 @@ def build_unified_analysis_report(
     )
     kinematics_dict, kinematics_plots = _run_kinematics_section(
         tracking_input,
+        video_path=video_path,
         fps=fps,
         px_per_cm=px_per_cm,
         calibration_path=calibration_path,

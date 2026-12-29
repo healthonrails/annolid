@@ -23,6 +23,8 @@ class ZoneAssayProfile:
         return str(value or "").strip().lower()
 
     def includes(self, spec: ZoneShapeSpec) -> bool:
+        if getattr(spec, "is_exclusion_mask", False):
+            return False
         zone_kind = self._normalize(spec.zone_kind)
         access_state = self._normalize(spec.access_state)
         phase = self._normalize(spec.phase)

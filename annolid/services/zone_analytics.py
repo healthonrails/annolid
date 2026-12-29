@@ -158,6 +158,7 @@ def run_zone_analysis(
     latency_reference_frame: Optional[int] = None,
     output_dir: Optional[Path | str] = None,
     events_csv: Optional[Path | str] = None,
+    epochs: Any = None,
 ) -> ZoneAnalysisBundle:
     """Execute zone / assay / social proximity analysis and return structured summary + paths."""
     resolved_video = Path(video_path).expanduser().resolve()
@@ -283,6 +284,48 @@ def run_zone_analysis(
         ev_saved = export_zone_visits_to_behavior_events_csv(analyzer, events_csv)
         artifacts["events_csv"] = str(ev_saved)
 
+    epoch_summary_rows: List[Dict[str, Any]] = []
+    if epochs:
+        from annolid.postprocessing.zone_analysis_engine import (
+            summarize_zone_analysis_by_epochs,
+        )
+
+        df_all = analyzer._analysis_dataframe()
+        engine = analyzer._engine_for_profile(analyzer.assay_profile)
+        if (
+            engine is not None
+            and not df_all.empty
+            and "instance_name" in df_all.columns
+        ):
+            inst_names = sorted(
+                {
+                    str(n).strip()
+                    for n in df_all["instance_name"].dropna().astype(str).unique()
+                    if str(n).strip() and ":" not in str(n)
+                }
+            )
+            for inst in inst_names:
+                epoch_summary_rows.extend(
+                    summarize_zone_analysis_by_epochs(
+                        engine,
+                        df_all,
+                        inst,
+                        epochs,
+                        fps=float(analyzer.fps or 30.0),
+                    )
+                )
+        if epoch_summary_rows:
+            from annolid.utils.atomic_io import atomic_write_dataframe_csv
+
+            ep_csv = (
+                out_root
+                / f"{resolved_video.stem}_{analyzer.assay_profile.name}_zone_epochs.csv"
+            )
+            atomic_write_dataframe_csv(
+                ep_csv, pd.DataFrame(epoch_summary_rows), index=False
+            )
+            artifacts["epochs_csv"] = str(ep_csv)
+
     provenance: Dict[str, Any] = {
         "schema": "zone_analysis/v1",
         "annolid_version": str(get_version() or "0.0.0"),
@@ -294,6 +337,7 @@ def run_zone_analysis(
             "min_body_overlap_fraction": min_body_overlap_fraction,
             "latency_reference_frame": latency_reference_frame,
             "zone_policy_file": str(zone_policy_file) if zone_policy_file else None,
+            "epoch_count": len(epoch_summary_rows),
         },
     }
 
@@ -324,6 +368,7 @@ def run_zone_analysis_cli(
     output_dir: Optional[Path | str] = None,
     out_json: Optional[Path | str] = None,
     events_csv: Optional[Path | str] = None,
+    epochs: Any = None,
     json_stdout: bool = False,
 ) -> int:
     """Execute ``annolid-run zone-analysis`` and return a process exit code."""
@@ -340,6 +385,7 @@ def run_zone_analysis_cli(
             latency_reference_frame=latency_reference_frame,
             output_dir=output_dir,
             events_csv=events_csv,
+            epochs=epochs,
         )
     except (FileNotFoundError, ValueError, KeyError, OSError) as exc:
         print(f"[annolid-run] {exc}", file=sys.stderr)

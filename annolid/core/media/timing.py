@@ -23,8 +23,10 @@ import numpy as np
 __all__ = [
     "VideoTimingError",
     "FrameTimestamps",
+    "VideoDecodePreflightReport",
     "VideoTimingReport",
     "load_frame_timestamps_csv",
+    "check_video_decode_readability",
     "inspect_video_timing",
     "convert_video_to_cfr",
 ]
@@ -379,6 +381,151 @@ def load_frame_timestamps_csv(path: Path | str) -> FrameTimestamps:
 
 
 @dataclass(frozen=True)
+class VideoDecodePreflightReport:
+    """Fast OpenCV frame-decode and random-seek readability audit for legacy/corrupt codecs."""
+
+    video_path: str
+    ok: bool
+    reported_frame_count: int
+    frames_probed: int
+    failed_reads: int
+    fail_ratio: float
+    max_fail_ratio: float
+    random_seek_checked: bool
+    random_seek_ok: bool
+    warnings: Tuple[str, ...] = ()
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "schema": "video_decode_preflight/v1",
+            "video_path": self.video_path,
+            "ok": bool(self.ok),
+            "reported_frame_count": int(self.reported_frame_count),
+            "frames_probed": int(self.frames_probed),
+            "failed_reads": int(self.failed_reads),
+            "fail_ratio": round(float(self.fail_ratio), 6),
+            "max_fail_ratio": round(float(self.max_fail_ratio), 6),
+            "random_seek_checked": bool(self.random_seek_checked),
+            "random_seek_ok": bool(self.random_seek_ok),
+            "warnings": list(self.warnings),
+        }
+
+
+def check_video_decode_readability(
+    video_path: Path | str,
+    *,
+    max_frames: int = 300,
+    max_fail_ratio: float = 0.01,
+    check_random_seek: bool = True,
+) -> VideoDecodePreflightReport:
+    """Probe sequential OpenCV decoding and random-seek consistency on a video file.
+
+    Catches unreadable P-frames, blank frames, or broken seek indices (common in
+    legacy behavioral-rig ``.wmv``/``.mpg`` recordings) before long tracking runs.
+    """
+    import cv2
+
+    src = Path(video_path).expanduser().resolve()
+    if not src.is_file():
+        raise FileNotFoundError(f"Video file not found: {src}")
+    limit = max(1, int(max_frames))
+    max_ratio = max(0.0, min(1.0, float(max_fail_ratio)))
+
+    cap = cv2.VideoCapture(str(src))
+    if not cap.isOpened():
+        cap.release()
+        return VideoDecodePreflightReport(
+            video_path=str(src),
+            ok=False,
+            reported_frame_count=0,
+            frames_probed=0,
+            failed_reads=1,
+            fail_ratio=1.0,
+            max_fail_ratio=max_ratio,
+            random_seek_checked=False,
+            random_seek_ok=False,
+            warnings=(f"OpenCV could not open video file: {src.name}",),
+        )
+
+    warnings: List[str] = []
+    try:
+        reported = max(0, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0))
+        to_probe = min(limit, reported) if reported > 0 else limit
+        probed = 0
+        failed = 0
+        cached_samples: Dict[int, np.ndarray] = {}
+        sample_targets = (
+            {0, to_probe // 2, max(0, to_probe - 1)} if check_random_seek else set()
+        )
+        for idx in range(to_probe):
+            ret, frame = cap.read()
+            probed += 1
+            if not ret or frame is None or frame.size == 0:
+                failed += 1
+            elif idx in sample_targets:
+                cached_samples[idx] = frame.copy()
+
+        fail_ratio = (float(failed) / float(probed)) if probed > 0 else 1.0
+        if fail_ratio > max_ratio:
+            warnings.append(
+                f"Decode preflight failed on {failed}/{probed} frame(s) ({fail_ratio * 100.0:.2f}% > "
+                f"{max_ratio * 100.0:.2f}% threshold); video may contain unreadable P-frames or "
+                "blank frames. Consider transcoding to CFR MP4 via `annolid-run check-timing --to-cfr`."
+            )
+
+        seek_checked = False
+        seek_ok = True
+        if check_random_seek and len(cached_samples) >= 2:
+            seek_checked = True
+            for target_idx in sorted(cached_samples.keys(), reverse=True):
+                cap.set(cv2.CAP_PROP_POS_FRAMES, target_idx)
+                ok_s, seek_frame = cap.read()
+                ref_sample = cached_samples[target_idx]
+                if (
+                    not ok_s
+                    or seek_frame is None
+                    or seek_frame.shape != ref_sample.shape
+                ):
+                    seek_ok = False
+                    warnings.append(
+                        f"Random seek to frame {target_idx} failed or returned mismatched dimensions; "
+                        "video index may be unreliable for non-sequential access."
+                    )
+                    break
+                mad = float(
+                    np.mean(
+                        np.abs(
+                            seek_frame.astype(np.float32)
+                            - ref_sample.astype(np.float32)
+                        )
+                    )
+                )
+                if mad > 25.0:
+                    seek_ok = False
+                    warnings.append(
+                        f"Random seek to frame {target_idx} returned mismatched frame content "
+                        f"(MAD={mad:.1f}); seek table may be inaccurate."
+                    )
+                    break
+    finally:
+        cap.release()
+
+    ok = (probed > 0) and (fail_ratio <= max_ratio) and (seek_ok or not seek_checked)
+    return VideoDecodePreflightReport(
+        video_path=str(src),
+        ok=ok,
+        reported_frame_count=reported,
+        frames_probed=probed,
+        failed_reads=failed,
+        fail_ratio=fail_ratio,
+        max_fail_ratio=max_ratio,
+        random_seek_checked=seek_checked,
+        random_seek_ok=seek_ok,
+        warnings=tuple(warnings),
+    )
+
+
+@dataclass(frozen=True)
 class VideoTimingReport:
     """Timing audit result for a video file (CFR vs. VFR and dropped-frame health)."""
 
@@ -394,9 +541,10 @@ class VideoTimingReport:
     dropped_frame_gaps: Tuple[Dict[str, Any], ...]
     warnings: Tuple[str, ...]
     recommendation: str
+    decode_preflight: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        payload: Dict[str, Any] = {
             "schema": "video_timing_report/v1",
             "video_path": self.video_path,
             "probe_backend": self.probe_backend,
@@ -428,6 +576,9 @@ class VideoTimingReport:
             "warnings": list(self.warnings),
             "recommendation": self.recommendation,
         }
+        if self.decode_preflight is not None:
+            payload["decode_preflight"] = dict(self.decode_preflight)
+        return payload
 
 
 def inspect_video_timing(
@@ -435,6 +586,8 @@ def inspect_video_timing(
     *,
     max_packets: int = 3000,
     timeout: float = 30.0,
+    probe_decode: bool = False,
+    decode_max_frames: int = 300,
 ) -> VideoTimingReport:
     """Inspect a video container for Variable Frame Rate (VFR) drift and dropped-frame gaps."""
     src = Path(video_path).expanduser().resolve()
@@ -579,12 +732,27 @@ def inspect_video_timing(
     if is_vfr and not warnings:
         warnings.append(f"Variable frame timing detected (delta-t CV = {cv_dt:.3f}).")
 
+    decode_preflight_dict: Optional[Dict[str, Any]] = None
+    if probe_decode:
+        preflight = check_video_decode_readability(src, max_frames=decode_max_frames)
+        decode_preflight_dict = preflight.to_dict()
+        if not preflight.ok:
+            warnings.extend(preflight.warnings)
+
     recommendation = (
         "Variable frame rate or dropped frames detected. Convert to CFR with "
         "`annolid-run check-timing --to-cfr` or pass a hardware `--timestamps-csv` "
         "so velocity, freezing, and neural/audio alignment stay exact."
         if is_vfr
-        else "Constant frame rate (CFR) timing verified."
+        else (
+            "Decode/seek readability issues detected. Transcode to CFR MP4 via "
+            "`annolid-run check-timing --to-cfr` before tracking."
+            if (
+                decode_preflight_dict is not None
+                and not decode_preflight_dict.get("ok", True)
+            )
+            else "Constant frame rate (CFR) timing verified."
+        )
     )
 
     return VideoTimingReport(
@@ -600,6 +768,7 @@ def inspect_video_timing(
         dropped_frame_gaps=tuple(gaps),
         warnings=tuple(warnings),
         recommendation=recommendation,
+        decode_preflight=decode_preflight_dict,
     )
 
 

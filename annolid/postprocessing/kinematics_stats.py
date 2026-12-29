@@ -57,6 +57,7 @@ __all__ = [
     "PairwiseKinematicsRow",
     "KinematicsReport",
     "analyze_kinematics",
+    "summarize_kinematics_by_epochs",
     "format_kinematics_report_table",
     "write_kinematics_report_bundle",
     "write_kinematics_events_csv",
@@ -254,6 +255,9 @@ class KinematicsReport:
     )
     calibration: Optional[PlanarCalibration] = None
     timing_diagnostics: Optional[Dict[str, Any]] = None
+    _epoch_series: Dict[str, Dict[str, np.ndarray]] = field(
+        default_factory=dict, repr=False
+    )
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -886,6 +890,7 @@ def _analyze_single_instance_kinematics(
         freeze_s = min(dur_s, float(np.sum(step_dt[freeze_mask])))
     else:
         dur_s = float(n_obs) / eff_fps
+        step_dt = np.full(n_obs, 1.0 / eff_fps, dtype=np.float64)
         freeze_s = min(dur_s, float(np.sum(freeze_mask)) / eff_fps)
 
     eval_mask = valid_spd_mask | freeze_mask
@@ -1013,7 +1018,16 @@ def _analyze_single_instance_kinematics(
         index=frames,
         dtype=np.float64,
     ).dropna()
-    return row, [*freeze_bouts, *high_bouts], trajectory, speed_series
+    epoch_data: Dict[str, np.ndarray] = {
+        "frames": frames.astype(np.int64, copy=False),
+        "step_dists_px": step_dists_px.astype(np.float64, copy=False),
+        "speeds_px_s": speeds_px_s.astype(np.float64, copy=False),
+        "step_dt": step_dt.astype(np.float64, copy=False),
+        "freeze_mask": freeze_mask.astype(bool, copy=False),
+    }
+    if step_dists_cm is not None:
+        epoch_data["step_dists_cm"] = step_dists_cm.astype(np.float64, copy=False)
+    return row, [*freeze_bouts, *high_bouts], trajectory, speed_series, epoch_data
 
 
 def _analyze_pairwise_kinematics(
@@ -1197,26 +1211,30 @@ def analyze_kinematics(
     all_bouts: List[KinematicsBout] = []
     trajectories: Dict[str, List[Tuple[int, float, float, float]]] = {}
     speed_series_by_inst: Dict[str, pd.Series] = {}
+    epoch_series_by_inst: Dict[str, Dict[str, np.ndarray]] = {}
 
     for inst_name, grp in obs_df.groupby("instance", sort=True):
         inst_key = str(inst_name)
-        row, inst_bouts, trajectory, speed_series = _analyze_single_instance_kinematics(
-            inst_key,
-            grp,
-            eff_fps=eff_fps,
-            total_span=total_span,
-            smooth_window=smooth_window,
-            plan_cal=plan_cal,
-            frame_ts=frame_ts,
-            eff_freeze_cm_s=eff_freeze_cm_s,
-            eff_freeze_px_s=eff_freeze_px_s,
-            resting_px_s=resting_px_s,
-            min_freeze_frames=min_freeze_frames,
+        row, inst_bouts, trajectory, speed_series, epoch_data = (
+            _analyze_single_instance_kinematics(
+                inst_key,
+                grp,
+                eff_fps=eff_fps,
+                total_span=total_span,
+                smooth_window=smooth_window,
+                plan_cal=plan_cal,
+                frame_ts=frame_ts,
+                eff_freeze_cm_s=eff_freeze_cm_s,
+                eff_freeze_px_s=eff_freeze_px_s,
+                resting_px_s=resting_px_s,
+                min_freeze_frames=min_freeze_frames,
+            )
         )
         instance_rows.append(row)
         all_bouts.extend(inst_bouts)
         trajectories[inst_key] = trajectory
         speed_series_by_inst[inst_key] = speed_series
+        epoch_series_by_inst[inst_key] = epoch_data
 
     pairwise_rows, contact_bouts = _analyze_pairwise_kinematics(
         obs_df,
@@ -1242,6 +1260,7 @@ def analyze_kinematics(
         trajectories=trajectories,
         calibration=plan_cal,
         timing_diagnostics=timing_diag,
+        _epoch_series=epoch_series_by_inst,
     )
 
 
@@ -1478,6 +1497,147 @@ def _render_kinematics_plots(
     return plots
 
 
+def summarize_kinematics_by_epochs(
+    report: KinematicsReport,
+    epochs: Sequence[Any],
+    *,
+    timestamps: Optional[FrameTimestamps] = None,
+) -> List[Dict[str, Any]]:
+    """Summarize full-resolution distance, speed, and freezing metrics per instance across named epochs."""
+    from annolid.domain.epochs import parse_epoch_specs, resolve_epoch_bounds
+
+    specs = parse_epoch_specs(epochs)
+    if not specs or not report.instances:
+        return []
+    eff_fps = float(report.fps) if float(report.fps) > 0.0 else 30.0
+    max_frame = int(report.frame_max or 0)
+    for series in report._epoch_series.values():
+        f_arr = series.get("frames")
+        if f_arr is not None and len(f_arr) > 0:
+            max_frame = max(max_frame, int(f_arr[-1]))
+    for pts in report.trajectories.values():
+        if pts:
+            max_frame = max(max_frame, max(int(p[0]) for p in pts))
+    resolved = resolve_epoch_bounds(
+        specs,
+        fps=eff_fps,
+        timestamps=timestamps,
+        total_frames=max(1, max_frame + 1),
+    )
+
+    px_per_cm: Optional[float] = None
+    if report.px_per_cm is not None and float(report.px_per_cm) > 0.0:
+        px_per_cm = float(report.px_per_cm)
+
+    freeze_frames_by_inst: Dict[str, set[int]] = {}
+    for bout in report.bouts:
+        if bout.bout_type == "freezing":
+            s = freeze_frames_by_inst.setdefault(bout.instance, set())
+            s.update(range(int(bout.start_frame), int(bout.end_frame) + 1))
+
+    rows: List[Dict[str, Any]] = []
+    for inst_row in report.instances:
+        inst = inst_row.instance
+        full_series = report._epoch_series.get(inst)
+        traj = sorted(report.trajectories.get(inst, ()), key=lambda p: int(p[0]))
+        inst_freeze_set = freeze_frames_by_inst.get(inst, set())
+
+        for ep in resolved:
+            if full_series is not None and len(full_series.get("frames", ())) > 0:
+                f_arr = full_series["frames"]
+                mask = (f_arr >= ep.start_frame) & (f_arr < ep.end_frame)
+                n_obs = int(np.count_nonzero(mask))
+                if n_obs > 0:
+                    # Exclude the very first step entering the epoch from prior outside-epoch position
+                    ep_idx = np.flatnonzero(mask)
+                    step_mask = np.zeros(len(f_arr), dtype=bool)
+                    if len(ep_idx) > 1:
+                        step_mask[ep_idx[1:]] = True
+                    dist_px = float(np.sum(full_series["step_dists_px"][step_mask]))
+                    if "step_dists_cm" in full_series:
+                        dist_cm: Optional[float] = float(
+                            np.sum(full_series["step_dists_cm"][step_mask])
+                        )
+                    elif px_per_cm is not None:
+                        dist_cm = dist_px / px_per_cm
+                    else:
+                        dist_cm = None
+                    spds = full_series["speeds_px_s"][mask]
+                    finite_spds = spds[np.isfinite(spds)]
+                    mean_spd = float(np.mean(finite_spds)) if len(finite_spds) else 0.0
+                    max_spd = float(np.max(finite_spds)) if len(finite_spds) else 0.0
+                    f_mask = full_series["freeze_mask"][mask]
+                    ep_dt = full_series["step_dt"][mask]
+                    freeze_s = float(np.sum(ep_dt[f_mask]))
+                    tot_ep_dt = float(np.sum(ep_dt))
+                    freeze_pct = (
+                        (freeze_s / tot_ep_dt * 100.0)
+                        if tot_ep_dt > 0.0
+                        else (float(np.mean(f_mask)) * 100.0)
+                    )
+                else:
+                    dist_px = 0.0
+                    dist_cm = (
+                        0.0
+                        if (px_per_cm is not None or "step_dists_cm" in full_series)
+                        else None
+                    )
+                    mean_spd = 0.0
+                    max_spd = 0.0
+                    freeze_s = 0.0
+                    freeze_pct = 0.0
+            else:
+                ep_pts = [p for p in traj if ep.start_frame <= int(p[0]) < ep.end_frame]
+                n_obs = len(ep_pts)
+                dist_px = 0.0
+                for idx in range(1, n_obs):
+                    dist_px += math.hypot(
+                        float(ep_pts[idx][1]) - float(ep_pts[idx - 1][1]),
+                        float(ep_pts[idx][2]) - float(ep_pts[idx - 1][2]),
+                    )
+                dist_cm = (dist_px / px_per_cm) if px_per_cm is not None else None
+                ep_speeds = [
+                    float(p[3])
+                    for p in ep_pts
+                    if len(p) >= 4 and math.isfinite(float(p[3]))
+                ]
+                mean_spd = float(np.mean(ep_speeds)) if ep_speeds else 0.0
+                max_spd = float(np.max(ep_speeds)) if ep_speeds else 0.0
+                n_freeze = sum(1 for p in ep_pts if int(p[0]) in inst_freeze_set)
+                freeze_pct = (
+                    (float(n_freeze) / float(n_obs) * 100.0) if n_obs > 0 else 0.0
+                )
+                freeze_s = float(n_freeze) / eff_fps
+
+            ep_bouts = sum(
+                1
+                for b in report.bouts
+                if b.instance == inst
+                and b.bout_type == "freezing"
+                and int(b.start_frame) < ep.end_frame
+                and int(b.end_frame) >= ep.start_frame
+            )
+            rows.append(
+                {
+                    "instance": inst,
+                    "epoch": ep.name,
+                    "start_frame": ep.start_frame,
+                    "end_frame": ep.end_frame,
+                    "start_s": round(ep.start_s, 6),
+                    "end_s": round(ep.end_s, 6),
+                    "observed_frames": n_obs,
+                    "distance_px": round(dist_px, 4),
+                    "distance_cm": round(dist_cm, 4) if dist_cm is not None else None,
+                    "mean_speed_px_s": round(mean_spd, 4),
+                    "max_speed_px_s": round(max_spd, 4),
+                    "freezing_seconds": round(freeze_s, 4),
+                    "freezing_percent": round(freeze_pct, 4),
+                    "freezing_bout_count": int(ep_bouts),
+                }
+            )
+    return rows
+
+
 def write_kinematics_report_bundle(
     report: KinematicsReport,
     output_dir: Path | str,
@@ -1485,12 +1645,20 @@ def write_kinematics_report_bundle(
     include_plots: bool = True,
     export_events_csv: bool = True,
     provenance: Optional[Mapping[str, Any]] = None,
+    epochs: Optional[Sequence[Any]] = None,
+    video_path: Optional[Path | str] = None,
+    zone_file: Optional[Path | str] = None,
 ) -> Dict[str, str]:
-    """Write JSON, summary CSV, bouts CSV, pairwise CSV, events CSV, and plots."""
+    """Write JSON, summary CSV, bouts CSV, pairwise CSV, events CSV, optional epoch CSV, and plots."""
     out_dir = Path(output_dir).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    epoch_rows: List[Dict[str, Any]] = (
+        summarize_kinematics_by_epochs(report, epochs) if epochs else []
+    )
     payload = report.to_dict()
+    if epoch_rows:
+        payload["epoch_summaries"] = epoch_rows
     if provenance is not None:
         payload["provenance"] = dict(provenance)
     json_path = out_dir / "kinematics_report.json"
@@ -1516,6 +1684,13 @@ def write_kinematics_report_bundle(
         "bouts_csv": str(bouts_csv),
         "pairwise_csv": str(pairwise_csv),
     }
+    if epoch_rows:
+        from annolid.utils.atomic_io import atomic_write_dataframe_csv
+
+        epochs_csv = out_dir / "kinematics_epochs.csv"
+        atomic_write_dataframe_csv(epochs_csv, pd.DataFrame(epoch_rows), index=False)
+        artifacts["epochs_csv"] = str(epochs_csv)
+
     if export_events_csv:
         events_csv = out_dir / "kinematics_events.csv"
         write_kinematics_events_csv(report, events_csv)
@@ -1523,4 +1698,32 @@ def write_kinematics_report_bundle(
 
     if include_plots:
         artifacts.update(_render_kinematics_plots(report, out_dir))
+        if video_path is not None and report.trajectories:
+            vpath = Path(video_path).expanduser().resolve()
+            if vpath.is_file():
+                from annolid.postprocessing.spatial_qc_visuals import (
+                    compute_median_background,
+                    render_occupancy_heatmap,
+                    render_trajectory_on_background,
+                )
+
+                bg = compute_median_background(vpath, num_frames=40)
+                trace_bg_path = out_dir / "kinematics_trace_on_background.png"
+                heat_path = out_dir / "kinematics_occupancy_heatmap.png"
+                render_trajectory_on_background(
+                    bg,
+                    report.trajectories,
+                    zone_file=zone_file,
+                    title=f"Trajectories — {vpath.stem}",
+                    output_path=trace_bg_path,
+                )
+                render_occupancy_heatmap(
+                    bg.shape[:2],
+                    report.trajectories,
+                    background=bg,
+                    title=f"Occupancy Heatmap — {vpath.stem}",
+                    output_path=heat_path,
+                )
+                artifacts["trace_on_background_plot"] = str(trace_bg_path)
+                artifacts["occupancy_heatmap_plot"] = str(heat_path)
     return artifacts

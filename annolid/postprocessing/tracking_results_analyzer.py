@@ -109,6 +109,7 @@ class TrackingResultsAnalyzer:
                             exc_info=True,
                         )
         self.zone_specs: list[ZoneShapeSpec] = []
+        self.exclusion_specs: list[ZoneShapeSpec] = []
         self.zone_shapes = None
         self.zone_time_dict = None
         self.zone_engine: GenericZoneEngine | None = None
@@ -428,6 +429,7 @@ class TrackingResultsAnalyzer:
             self.zone_data = {}
             self.zone_shapes = []
             self.zone_specs = []
+            self.exclusion_specs = []
             self.zone_time_dict = {}
             return
 
@@ -436,7 +438,13 @@ class TrackingResultsAnalyzer:
             self.zone_data = json.load(f)
         logger.info(f"Loading zones from {zone_path}")
 
-        self.zone_specs = load_zone_shapes(self.zone_data)
+        all_zone_specs = load_zone_shapes(self.zone_data)
+        self.exclusion_specs = [
+            spec for spec in all_zone_specs if spec.is_exclusion_mask
+        ]
+        self.zone_specs = [
+            spec for spec in all_zone_specs if not spec.is_exclusion_mask
+        ]
         self.zone_shapes = [spec.to_shape_dict() for spec in self.zone_specs]
         self.zone_engine = GenericZoneEngine(
             self.zone_specs,

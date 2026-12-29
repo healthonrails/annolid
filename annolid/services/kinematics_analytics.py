@@ -92,6 +92,9 @@ def run_kinematics_cli(
     output_dir: Optional[Path | str] = None,
     out_json: Optional[Path | str] = None,
     events_csv: Optional[Path | str] = None,
+    epochs: Any = None,
+    video_path: Optional[Path | str] = None,
+    zone_file: Optional[Path | str] = None,
     include_plots: bool = True,
     json_stdout: bool = False,
 ) -> int:
@@ -129,6 +132,14 @@ def run_kinematics_cli(
     }
 
     artifacts: Dict[str, str] = {}
+    epoch_rows: List[Dict[str, Any]] = []
+    if epochs:
+        from annolid.postprocessing.kinematics_stats import (
+            summarize_kinematics_by_epochs,
+        )
+
+        epoch_rows = summarize_kinematics_by_epochs(report, epochs)
+
     if output_dir is not None:
         artifacts = write_kinematics_report_bundle(
             report,
@@ -136,9 +147,14 @@ def run_kinematics_cli(
             include_plots=include_plots,
             export_events_csv=True,
             provenance=provenance,
+            epochs=epochs,
+            video_path=video_path,
+            zone_file=zone_file,
         )
     if out_json is not None:
         payload = report.to_dict()
+        if epoch_rows:
+            payload["epoch_summaries"] = epoch_rows
         payload["provenance"] = provenance
         if artifacts:
             payload["artifacts"] = artifacts
@@ -148,6 +164,8 @@ def run_kinematics_cli(
 
     if json_stdout:
         payload = report.to_dict()
+        if epoch_rows:
+            payload["epoch_summaries"] = epoch_rows
         payload["provenance"] = provenance
         if artifacts:
             payload["artifacts"] = artifacts

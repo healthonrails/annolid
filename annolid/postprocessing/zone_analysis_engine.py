@@ -289,7 +289,11 @@ class GenericZoneEngine:
         assay_profile: str = "generic",
         min_body_overlap_fraction: float | None = None,
     ) -> None:
-        self.zone_specs = [spec for spec in zone_specs if spec.is_zone]
+        self.zone_specs = [
+            spec
+            for spec in zone_specs
+            if spec.is_zone and not getattr(spec, "is_exclusion_mask", False)
+        ]
         self.fps = fps
         self.point_columns = point_columns
         self.include_body_parts = bool(include_body_parts)
@@ -1220,3 +1224,76 @@ def compute_multi_keypoint_entry_events(
             }
         output[inst_name] = inst_dict
     return output
+
+
+def summarize_zone_analysis_by_epochs(
+    engine: GenericZoneEngine,
+    dataframe: pd.DataFrame,
+    instance_name: str,
+    epochs: Sequence[Any],
+    *,
+    fps: float | None = None,
+    timestamps: Any = None,
+    include_transition_columns: bool = False,
+) -> list[dict[str, Any]]:
+    """Run ``engine.analyze_instance`` over each named experimental epoch window.
+
+    Returns one tidy summary dict per epoch (with ``epoch``, ``start_frame``,
+    ``end_frame``, ``start_s``, ``end_s``, ``duration_s`` plus all standard
+    ``ZoneAnalysisResult.to_summary_row`` metrics).
+    """
+    from annolid.domain.epochs import parse_epoch_specs, resolve_epoch_bounds
+
+    specs = parse_epoch_specs(epochs)
+    if not specs or dataframe is None or dataframe.empty:
+        return []
+
+    frame_col = _frame_column(dataframe)
+    if frame_col is None:
+        return []
+
+    frame_vals = pd.to_numeric(dataframe[frame_col], errors="coerce")
+    valid_frames = frame_vals.dropna()
+    if valid_frames.empty:
+        return []
+    total_frames = int(valid_frames.max()) + 1
+    eff_fps = fps if (fps is not None and float(fps) > 0.0) else engine.fps
+    resolved_epochs = resolve_epoch_bounds(
+        specs,
+        fps=eff_fps,
+        timestamps=timestamps,
+        total_frames=total_frames,
+    )
+
+    rows: list[dict[str, Any]] = []
+    for ep in resolved_epochs:
+        mask = (
+            frame_vals.notna()
+            & (frame_vals >= ep.start_frame)
+            & (frame_vals < ep.end_frame)
+        )
+        ep_df = dataframe.loc[mask]
+        res = engine.analyze_instance(ep_df, instance_name)
+        row: dict[str, Any] = {
+            "epoch": ep.name,
+            "epoch_start_frame": ep.start_frame,
+            "epoch_end_frame": ep.end_frame,
+            "epoch_start_s": round(ep.start_s, 6),
+            "epoch_end_s": round(ep.end_s, 6),
+            "epoch_duration_s": round(ep.duration_s, 6),
+        }
+        row.update(
+            res.to_summary_row(
+                fps=eff_fps,
+                include_transition_columns=include_transition_columns,
+            )
+        )
+        for z_spec in engine.zone_specs:
+            z_lbl = z_spec.display_label
+            row.setdefault(f"occupancy_frames__{z_lbl}", 0)
+            row.setdefault(f"occupancy_seconds__{z_lbl}", 0.0)
+            row.setdefault(f"dwell_frames__{z_lbl}", 0)
+            row.setdefault(f"dwell_seconds__{z_lbl}", 0.0)
+            row.setdefault(f"entry_count__{z_lbl}", 0)
+        rows.append(row)
+    return rows
