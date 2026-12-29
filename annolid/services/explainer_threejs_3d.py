@@ -28,6 +28,7 @@ import base64
 from dataclasses import dataclass, field
 import hashlib
 import json
+import logging
 import math
 from pathlib import Path
 import shutil
@@ -39,6 +40,8 @@ import uuid
 
 from annolid.services.explainer_motion_3d import _sample_colormap_rgb
 from annolid.utils.atomic_io import atomic_write_json
+
+logger = logging.getLogger(__name__)
 
 _VIRTUAL_ORIGIN = "http://annolid.local"
 
@@ -824,10 +827,14 @@ def render_threejs_explainer_clip(
     if reuse_cache and out_path.is_file() and meta_path.is_file():
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            if meta.get("spec_hash") == spec_hash:
+            if isinstance(meta, dict) and meta.get("spec_hash") == spec_hash:
                 return out_path
-        except Exception:
-            pass
+        except (OSError, ValueError, TypeError) as exc:
+            logger.debug(
+                "Ignoring unreadable Three.js clip cache metadata %s: %s",
+                meta_path,
+                exc,
+            )
 
     cfg = (
         scene_config.to_dict()

@@ -24,6 +24,7 @@ in :mod:`annolid.services.explainer_threejs_3d`.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 import math
 from typing import Any, Callable, Mapping, Sequence
 
@@ -35,6 +36,8 @@ from annolid.services.explainer_motion_core import (
     lerp,
     smooth,
 )
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # 1. Color Maps & Lighting Helpers (pure Python / lazy NumPy)
@@ -1042,8 +1045,11 @@ def _eval_surface_height(fn: Callable[[Any, Any], Any], xx: Any, yy: Any) -> Any
         za = np.asarray(z, dtype=np.float64)
         if za.shape == xx.shape:
             return za
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug(
+            "Vectorized surface height evaluation failed; falling back to scalar loop: %s",
+            exc,
+        )
     out = np.empty_like(xx, dtype=np.float64)
     rows, cols = xx.shape
     for r in range(rows):
@@ -1070,8 +1076,11 @@ def _eval_parametric_surface(
             za = np.asarray(res[2], dtype=np.float64)
             if xa.shape == uu.shape and ya.shape == uu.shape and za.shape == uu.shape:
                 return xa, ya, za
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug(
+            "Vectorized parametric surface evaluation failed; falling back to scalar loop: %s",
+            exc,
+        )
     rows, cols = uu.shape
     xa = np.empty_like(uu, dtype=np.float64)
     ya = np.empty_like(uu, dtype=np.float64)
