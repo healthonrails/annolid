@@ -1,4 +1,5 @@
 import base64
+import builtins
 import contextlib
 import io
 import os.path as osp
@@ -33,8 +34,9 @@ def _allow_large_pil_images():
 
 @contextlib.contextmanager
 def open(name, mode):
-    assert mode in ["r", "w"]
-    with io.open(name, mode, encoding="utf-8") as file_obj:
+    if mode not in ("r", "w"):
+        raise ValueError(f"Unsupported mode {mode!r}; expected 'r' or 'w'.")
+    with builtins.open(name, mode, encoding="utf-8") as file_obj:
         yield file_obj
 
 
@@ -42,7 +44,7 @@ class LabelFileError(Exception):
     pass
 
 
-class LabelFile(object):
+class LabelFile:
     suffix = ".json"
 
     def __init__(self, filename=None, is_video_frame=None):
@@ -63,22 +65,20 @@ class LabelFile(object):
     def load_image_file(filename):
         try:
             with _allow_large_pil_images():
-                image_pil = PIL.Image.open(filename)
-                # apply orientation to image according to exif
-                image_pil = utils.apply_exif_orientation(image_pil)
-        except IOError:
-            logger.error("Failed opening image file: {}".format(filename))
-            return
+                with PIL.Image.open(filename) as raw_image:
+                    # apply orientation to image according to exif
+                    image_pil = utils.apply_exif_orientation(raw_image)
+                    image_pil.load()
+                    image_copy = image_pil.copy()
+        except OSError:
+            logger.error("Failed opening image file: %s", filename)
+            return None
 
-        with io.BytesIO() as f:
+        with io.BytesIO() as buf:
             ext = osp.splitext(filename)[1].lower()
-            if ext in [".jpg", ".jpeg"]:
-                format = "JPEG"
-            else:
-                format = "PNG"
-            image_pil.save(f, format=format)
-            f.seek(0)
-            return f.read()
+            image_format = "JPEG" if ext in (".jpg", ".jpeg") else "PNG"
+            image_copy.save(buf, format=image_format)
+            return buf.getvalue()
 
     def load(self, filename):
         keys = [

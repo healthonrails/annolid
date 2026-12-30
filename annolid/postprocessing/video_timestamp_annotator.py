@@ -42,8 +42,7 @@ def extract_frame_timestamps(
     result = subprocess.run(
         cmd,
         check=False,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        capture_output=True,
         text=True,
         timeout=timeout,
     )
@@ -72,12 +71,14 @@ def extract_frame_timestamps(
             timestamps.append(parsed)
         else:
             warnings.warn(
-                f"No valid timestamp (pts_time or pkt_pts_time) found in frame: {frame}"
+                f"No valid timestamp (pts_time or pkt_pts_time) found in frame: {frame}",
+                stacklevel=2,
             )
             timestamps.append(float("nan"))
     if not has_finite:
         warnings.warn(
-            "No valid timestamps extracted. Check FFmpeg version or video input."
+            "No valid timestamps extracted. Check FFmpeg version or video input.",
+            stacklevel=2,
         )
         return []
     return timestamps

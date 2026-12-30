@@ -49,7 +49,7 @@ def apply_min_size(sample, size, image_interpolation_method=cv2.INTER_AREA):
     return tuple(shape)
 
 
-class Resize(object):
+class Resize:
     """Resize sample to given size (width, height)."""
 
     def __init__(
@@ -209,7 +209,7 @@ class Resize(object):
         return sample
 
 
-class NormalizeImage(object):
+class NormalizeImage:
     """Normalize image by given mean and std."""
 
     def __init__(self, mean, std):
@@ -222,7 +222,7 @@ class NormalizeImage(object):
         return sample
 
 
-class PrepareForNet(object):
+class PrepareForNet:
     """Prepare sample for usage as network input."""
 
     def __init__(self):
@@ -265,7 +265,14 @@ transform = Compose(
 
 
 def load_image(filepath) -> tuple[np.ndarray, tuple[int, int]]:
-    image = cv2.imread(filepath)  # H, W, C
+    from pathlib import Path
+
+    path = Path(filepath)
+    if not path.is_file():
+        raise FileNotFoundError(f"Image file not found: {path}")
+    image = cv2.imread(str(path))  # H, W, C
+    if image is None:
+        raise ValueError(f"Failed to decode image file: {path}")
     orig_shape = image.shape[:2]
     image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB) / 255.0
     image = transform({"image": image})["image"]  # C, H, W

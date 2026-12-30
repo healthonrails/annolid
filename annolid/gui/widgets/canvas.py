@@ -159,7 +159,7 @@ class Canvas(
                 "device": "cuda",
             },
         )
-        super(Canvas, self).__init__(*args, **kwargs)
+        super().__init__(*args, **kwargs)
 
         # Local annotation state.
         self.mode = self.EDIT

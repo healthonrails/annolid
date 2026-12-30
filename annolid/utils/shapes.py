@@ -66,11 +66,9 @@ def shapes_to_label(img_shape, shapes, label_name_to_value):
 
 def masks_to_bboxes(masks):
     if masks.ndim != 3:
-        raise ValueError("masks.ndim must be 3, but it is {}".format(masks.ndim))
+        raise ValueError(f"masks.ndim must be 3, but it is {masks.ndim}")
     if masks.dtype != bool:
-        raise ValueError(
-            "masks.dtype must be bool type, but it is {}".format(masks.dtype)
-        )
+        raise ValueError(f"masks.dtype must be bool type, but it is {masks.dtype}")
     bboxes = []
     for mask in masks:
         where = np.argwhere(mask)
@@ -141,6 +139,7 @@ def extract_flow_points_in_mask(mask, flow, num_points=8, min_magnitude=1.0):
         warnings.warn(
             "scikit-learn is not installed. Falling back to top-N motion-based points.",
             category=ImportWarning,
+            stacklevel=2,
         )
         top_idx = np.argsort(np.linalg.norm(flow_vectors, axis=1))[-num_points:]
         return features[top_idx, :2].astype(np.float32)
@@ -171,18 +170,27 @@ def sample_grid_in_polygon(polygon_points, grid_size=None):
 
     # If grid_size is not specified, adjust it to produce an 8x8 points grid
     if grid_size is None:
+        bbox_area = bbox_width * bbox_height
+        if bbox_area <= 0:
+            return np.empty((0, 2), dtype=np.float64)
         # Calculate the number of points per unit length to achieve approximately 8x8 grid
-        points_per_unit_length = np.sqrt(64 / (bbox_width * bbox_height))
+        points_per_unit_length = np.sqrt(64 / bbox_area)
         # Calculate the grid size based on the number of points per unit length
         grid_size = 1 / points_per_unit_length
+    elif grid_size <= 0:
+        raise ValueError(f"grid_size must be positive, got {grid_size!r}.")
 
     # Generate grid points within the bounding box
     x_points = np.arange(np.ceil(min_x), np.floor(max_x) + 1, grid_size)
     y_points = np.arange(np.ceil(min_y), np.floor(max_y) + 1, grid_size)
+    if x_points.size == 0 or y_points.size == 0:
+        return np.empty((0, 2), dtype=np.float64)
     grid_points = np.array(np.meshgrid(x_points, y_points)).T.reshape(-1, 2)
 
     # Filter points that lie within the polygon
     valid_points = [point for point in grid_points if Point(point).within(polygon)]
+    if not valid_points:
+        return np.empty((0, 2), dtype=np.float64)
 
     return np.array(valid_points)
 

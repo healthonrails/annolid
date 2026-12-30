@@ -8,7 +8,6 @@ import io
 import json
 import logging
 import os
-import socket
 import stat
 import subprocess
 import sys
@@ -759,7 +758,7 @@ def test_whatsapp_webhook_server_sets_connection_timeout_and_handles_slowloris()
 
     class _SlowRfile:
         def read(self, _length: int) -> bytes:
-            raise socket.timeout("timed out")
+            raise TimeoutError("timed out")
 
     handler.path = "/whatsapp/webhook"
     handler.client_address = ("127.0.0.1", 55555)

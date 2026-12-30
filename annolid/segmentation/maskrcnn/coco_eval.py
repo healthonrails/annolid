@@ -18,7 +18,7 @@ from collections import defaultdict
 from annolid.segmentation.maskrcnn import utils
 
 
-class CocoEvaluator(object):
+class CocoEvaluator:
     def __init__(self, coco_gt, iou_types):
         assert isinstance(iou_types, (list, tuple))
         coco_gt = copy.deepcopy(coco_gt)

@@ -110,7 +110,7 @@ def execute_rollback(
     payload["ok"] = True
     payload["steps"] = []
     if plan.manual_required:
-        payload["ok"] = False if execute else True
+        payload["ok"] = not execute
         payload["reason"] = "manual_required"
         if plan.manual_instructions:
             payload["message"] = plan.manual_instructions

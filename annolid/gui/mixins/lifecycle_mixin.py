@@ -11,8 +11,7 @@ from annolid.utils.logger import logger
 def _iter_effective_handlers(log: logging.Logger):
     cur: logging.Logger | None = log
     while cur is not None:
-        for handler in cur.handlers:
-            yield handler
+        yield from cur.handlers
         if not cur.propagate:
             break
         cur = cur.parent  # type: ignore[assignment]

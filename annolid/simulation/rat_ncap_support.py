@@ -168,8 +168,7 @@ def probe_rat_ncap_runtime(python_executable: str | Path) -> dict[str, Any]:
             command,
             cwd=str(Path.cwd()),
             check=False,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            capture_output=True,
             text=True,
             timeout=15.0,
         )

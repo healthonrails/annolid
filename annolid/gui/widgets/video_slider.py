@@ -276,7 +276,7 @@ class VideoSlider(QtWidgets.QGraphicsView):
         *args,
         **kwargs,
     ):
-        super(VideoSlider, self).__init__(*args, **kwargs)
+        super().__init__(*args, **kwargs)
 
         self.scene = QtWidgets.QGraphicsScene()
         # Slider tracks all marks in Python dicts/bisect structures and never relies
@@ -1404,7 +1404,7 @@ class VideoSlider(QtWidgets.QGraphicsView):
         self._update_visual_positions()
         self._draw_header()
 
-        super(VideoSlider, self).resizeEvent(event)
+        super().resizeEvent(event)
 
     def mousePressEvent(self, event):
         """Override method to move handle for mouse press/drag.
@@ -1586,12 +1586,12 @@ class VideoSlider(QtWidgets.QGraphicsView):
             )
         ):
             self.cancelDrag()
-        super(VideoSlider, self).focusOutEvent(event)
+        super().focusOutEvent(event)
 
     def hideEvent(self, event):
         """Cancel any active drag if the slider is hidden mid-scrub."""
         self.cancelDrag()
-        super(VideoSlider, self).hideEvent(event)
+        super().hideEvent(event)
 
     def changeEvent(self, event):
         """Cancel any active drag if the widget is disabled or window deactivated."""
@@ -1600,7 +1600,7 @@ class VideoSlider(QtWidgets.QGraphicsView):
             self.cancelDrag()
         elif etype == QtCore.QEvent.ActivationChange and not self.isActiveWindow():
             self.cancelDrag()
-        super(VideoSlider, self).changeEvent(event)
+        super().changeEvent(event)
 
     def event(self, event):
         """Cancel any active drag if the OS ungrabs the mouse or deactivates the window."""
@@ -1610,7 +1610,7 @@ class VideoSlider(QtWidgets.QGraphicsView):
             deactivate_type = getattr(QtCore.QEvent, "WindowDeactivate", None)
             if etype in (ungrab_type, deactivate_type):
                 self.cancelDrag()
-        return super(VideoSlider, self).event(event)
+        return super().event(event)
 
     def mouseDoubleClickEvent(self, event):
         """Override method to move handle for mouse double-click.
@@ -1651,7 +1651,7 @@ class VideoSlider(QtWidgets.QGraphicsView):
 
     def paint(self, *args, **kwargs):
         """Method required by Qt."""
-        super(VideoSlider, self).paint(*args, **kwargs)
+        super().paint(*args, **kwargs)
 
     def removeMarksByType(self, mark_type_to_remove: str):
         """Removes all marks of a specific type from the slider."""

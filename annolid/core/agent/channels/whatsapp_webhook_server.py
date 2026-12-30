@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Optional
@@ -149,7 +148,7 @@ class WhatsAppWebhookServer:
                         return
                     try:
                         raw = self.rfile.read(length)
-                    except (TimeoutError, socket.timeout):
+                    except TimeoutError:
                         logger.warning(
                             "WhatsApp webhook POST timed out reading request body from=%s",
                             self.client_address,

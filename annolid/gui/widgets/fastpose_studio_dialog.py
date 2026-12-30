@@ -850,7 +850,7 @@ class FastPoseStudioWidget(FastPoseStudioTabsMixin, QtWidgets.QWidget):
             if (do_i8 and qmode == "cle_qat")
             else 0
         )
-        excl_heads_only = True if qat_ep > 0 else False
+        excl_heads_only = qat_ep > 0
         bench = bool(self.exp_speed_cb.isChecked())
 
         def _job(_progress, _cancel):

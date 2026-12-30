@@ -528,6 +528,7 @@ select = [
     "B023",
     "B025",
     "B026",
+    "B028",
     "B029",
     "B030",
     "B031",
@@ -553,6 +554,17 @@ select = [
     "RUF032",
     "RUF033",
     "RUF034",
+    "SIM101",
+    "SIM210",
+    "SIM211",
+    "SIM212",
+    "UP004",
+    "UP008",
+    "UP010",
+    "UP020",
+    "UP024",
+    "UP028",
+    "UP041",
 ]
 
 [tool.ruff.lint.per-file-ignores]

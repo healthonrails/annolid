@@ -422,7 +422,7 @@ def _export_corrected_pose_dataset(
         symmetry_pairs=list(dataset.symmetry_pairs),
         instances=[],
         scorer=dataset.scorer,
-        multi_animal=True if dataset.is_multi_animal() else False,
+        multi_animal=bool(dataset.is_multi_animal()),
         source_format=dataset.source_format,
         video_paths=dict(dataset.video_paths),
         metadata=dict(dataset.metadata),

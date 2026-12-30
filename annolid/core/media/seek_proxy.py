@@ -363,8 +363,7 @@ def _resolve_passthrough_sync_args(ffmpeg_bin: str) -> tuple[str, ...]:
         proc = subprocess.run(
             [ffmpeg_bin, "-hide_banner", "-h", "long"],
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            capture_output=True,
             text=True,
             timeout=5.0,
             check=False,

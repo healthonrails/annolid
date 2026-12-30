@@ -1,23 +1,29 @@
+from __future__ import annotations
+
 from pathlib import Path
+
 from qtpy import QtCore
 from qtpy import QtWidgets
 
 
 class TrackDialog(QtWidgets.QDialog):
-    def __init__(self, *args, **kwargs):
-        super(TrackDialog, self).__init__(*args, **kwargs)
+    """Dialog for selecting tracking model type, weights, config, and output folder."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
         self.setWindowTitle("Track animals and objects")
-        self.raidoButtons()
-        self.slider()
-        self.top_k_slider()
-        self.score_threshold = 0.15
-        self.algo = "Detectron2"
-        self.config_file = None
-        self.out_dir = None
-        self.video_folder = None
-        self.top_k = 100
-        self.trained_model = None
-        self.raidoButtons()
+
+        self.score_threshold: float = 0.15
+        self.algo: str = "Detectron2"
+        self.config_file: str | None = None
+        self.out_dir: str | None = None
+        self.video_folder: str | None = None
+        self.top_k: int = 100
+        self.trained_model: str | None = None
+
+        self._create_model_radio_buttons()
+        self.slider = self._create_score_slider()
+        self.top_k_slider = self._create_top_k_slider()
 
         qbtn = QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel
         self.buttonbox = QtWidgets.QDialogButtonBox(qbtn)
@@ -30,11 +36,10 @@ class TrackDialog(QtWidgets.QDialog):
         self.inputModelFileLineEdit = QtWidgets.QLineEdit(self)
         self.inputModelFileButton = QtWidgets.QPushButton("Open", self)
         self.inputModelFileButton.clicked.connect(self.onInputModelFileButtonClicked)
-        model_hboxLayOut = QtWidgets.QHBoxLayout()
-
-        model_hboxLayOut.addWidget(self.inputModelFileLineEdit)
-        model_hboxLayOut.addWidget(self.inputModelFileButton)
-        self.groupBoxModelFiles.setLayout(model_hboxLayOut)
+        model_hbox_layout = QtWidgets.QHBoxLayout()
+        model_hbox_layout.addWidget(self.inputModelFileLineEdit)
+        model_hbox_layout.addWidget(self.inputModelFileButton)
+        self.groupBoxModelFiles.setLayout(model_hbox_layout)
 
         self.groupBoxVideoFiles = QtWidgets.QGroupBox(
             "Please choose a folder with videos"
@@ -42,23 +47,21 @@ class TrackDialog(QtWidgets.QDialog):
         self.inputVideoFileLineEdit = QtWidgets.QLineEdit(self)
         self.inputVideoFileButton = QtWidgets.QPushButton("Open", self)
         self.inputVideoFileButton.clicked.connect(self.onInputVideoFolderButtonClicked)
-        video_hboxLayOut = QtWidgets.QHBoxLayout()
-
-        video_hboxLayOut.addWidget(self.inputVideoFileLineEdit)
-        video_hboxLayOut.addWidget(self.inputVideoFileButton)
-        self.groupBoxVideoFiles.setLayout(video_hboxLayOut)
+        video_hbox_layout = QtWidgets.QHBoxLayout()
+        video_hbox_layout.addWidget(self.inputVideoFileLineEdit)
+        video_hbox_layout.addWidget(self.inputVideoFileButton)
+        self.groupBoxVideoFiles.setLayout(video_hbox_layout)
 
         self.label1 = QtWidgets.QLabel("Please select class score threshold")
         self.inputFileLineEdit = QtWidgets.QLineEdit(self)
         self.inputFileButton = QtWidgets.QPushButton("Open", self)
         self.inputFileButton.clicked.connect(self.onInputFileButtonClicked)
 
-        hboxLayOut = QtWidgets.QHBoxLayout()
-
+        hbox_layout = QtWidgets.QHBoxLayout()
         self.groupBoxFiles = QtWidgets.QGroupBox("Please choose a config file")
-        hboxLayOut.addWidget(self.inputFileLineEdit)
-        hboxLayOut.addWidget(self.inputFileButton)
-        self.groupBoxFiles.setLayout(hboxLayOut)
+        hbox_layout.addWidget(self.inputFileLineEdit)
+        hbox_layout.addWidget(self.inputFileButton)
+        self.groupBoxFiles.setLayout(hbox_layout)
 
         self.groupBoxOutDir = QtWidgets.QGroupBox(
             "Please choose output directory (Optional)"
@@ -66,10 +69,10 @@ class TrackDialog(QtWidgets.QDialog):
         self.outFileDirEdit = QtWidgets.QLineEdit(self)
         self.outDirButton = QtWidgets.QPushButton("Select", self)
         self.outDirButton.clicked.connect(self.onOutDirButtonClicked)
-        hboxLayOutDir = QtWidgets.QHBoxLayout()
-        hboxLayOutDir.addWidget(self.outFileDirEdit)
-        hboxLayOutDir.addWidget(self.outDirButton)
-        self.groupBoxOutDir.setLayout(hboxLayOutDir)
+        hbox_layout_dir = QtWidgets.QHBoxLayout()
+        hbox_layout_dir.addWidget(self.outFileDirEdit)
+        hbox_layout_dir.addWidget(self.outDirButton)
+        self.groupBoxOutDir.setLayout(hbox_layout_dir)
 
         self.label2 = QtWidgets.QLabel("Please select top k segmentations")
         self.top_k_slider.hide()
@@ -90,53 +93,78 @@ class TrackDialog(QtWidgets.QDialog):
         self.setLayout(vbox)
         self.show()
 
-    def raidoButtons(self):
+    def _create_model_radio_buttons(self) -> None:
         self.groupBox = QtWidgets.QGroupBox("Please choose a model type")
-        hboxLayOut = QtWidgets.QHBoxLayout()
+        hbox_layout = QtWidgets.QHBoxLayout()
         self.radio_btn1 = QtWidgets.QRadioButton("Detectron2")
         self.radio_btn1.setChecked(True)
         self.radio_btn1.toggled.connect(self.onRadioButtonChecked)
-        hboxLayOut.addWidget(self.radio_btn1)
+        hbox_layout.addWidget(self.radio_btn1)
         self.radio_btn3 = QtWidgets.QRadioButton("Predictions")
         self.radio_btn3.toggled.connect(self.onRadioButtonChecked)
         self.radio_btn3.setEnabled(True)
-        hboxLayOut.addWidget(self.radio_btn3)
-        self.groupBox.setLayout(hboxLayOut)
+        hbox_layout.addWidget(self.radio_btn3)
+        self.groupBox.setLayout(hbox_layout)
 
-    def onInputModelFileButtonClicked(self):
-        self.trained_model, filter = QtWidgets.QFileDialog.getOpenFileName(
+    # Backward-compatible alias for legacy callers.
+    raidoButtons = _create_model_radio_buttons
+
+    def _create_score_slider(self) -> QtWidgets.QSlider:
+        slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+        slider.setMinimum(0)
+        slider.setMaximum(100)
+        slider.setValue(15)
+        slider.setTickPosition(QtWidgets.QSlider.TicksBelow)
+        slider.setTickInterval(1)
+        slider.valueChanged.connect(self.onSliderChange)
+        return slider
+
+    def _create_top_k_slider(self) -> QtWidgets.QSlider:
+        slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+        slider.setMinimum(0)
+        slider.setMaximum(200)
+        slider.setValue(20)
+        slider.setTickPosition(QtWidgets.QSlider.TicksBelow)
+        slider.setTickInterval(1)
+        slider.valueChanged.connect(self.onTopKSliderChange)
+        return slider
+
+    def onInputModelFileButtonClicked(self) -> None:
+        selected, _selected_filter = QtWidgets.QFileDialog.getOpenFileName(
             parent=self,
             caption="Open trained model file",
             directory=str(Path()),
             filter="*",
         )
-        if self.trained_model is not None:
-            self.inputModelFileLineEdit.setText(self.trained_model)
+        if selected:
+            self.trained_model = selected
+            self.inputModelFileLineEdit.setText(selected)
 
-    def onInputVideoFolderButtonClicked(self):
-        self.video_folder = QtWidgets.QFileDialog.getExistingDirectory(
+    def onInputVideoFolderButtonClicked(self) -> None:
+        selected = QtWidgets.QFileDialog.getExistingDirectory(
             parent=self, caption="Open video folder", directory=str(Path())
         )
-        if self.video_folder is not None:
-            self.inputVideoFileLineEdit.setText(self.video_folder)
+        if selected:
+            self.video_folder = selected
+            self.inputVideoFileLineEdit.setText(selected)
 
-    def onInputFileButtonClicked(self):
-        self.config_file, filter = QtWidgets.QFileDialog.getOpenFileName(
+    def onInputFileButtonClicked(self) -> None:
+        selected, _selected_filter = QtWidgets.QFileDialog.getOpenFileName(
             parent=self, caption="Open config file", directory=str(Path()), filter="*"
         )
-        if self.config_file is not None:
-            self.inputFileLineEdit.setText(self.config_file)
+        if selected:
+            self.config_file = selected
+            self.inputFileLineEdit.setText(selected)
 
-    def onOutDirButtonClicked(self):
-        self.out_dir = QtWidgets.QFileDialog.getExistingDirectory(
-            self, "Select Directory"
-        )
-        if self.out_dir is not None:
-            self.outFileDirEdit.setText(self.out_dir)
+    def onOutDirButtonClicked(self) -> None:
+        selected = QtWidgets.QFileDialog.getExistingDirectory(self, "Select Directory")
+        if selected:
+            self.out_dir = selected
+            self.outFileDirEdit.setText(selected)
 
-    def onRadioButtonChecked(self):
+    def onRadioButtonChecked(self) -> None:
         radio_btn = self.sender()
-        if radio_btn.isChecked():
+        if radio_btn is not None and radio_btn.isChecked():
             self.algo = radio_btn.text()
             if self.algo == "Detectron2":
                 self.label2.hide()
@@ -153,30 +181,10 @@ class TrackDialog(QtWidgets.QDialog):
                 self.label1.hide()
                 self.groupBoxFiles.hide()
 
-    def slider(self):
-        self.slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
-        self.slider.setMinimum(0)
-        self.slider.setMaximum(100)
-        self.slider.setValue(15)
-        self.slider.setTickPosition(QtWidgets.QSlider.TicksBelow)
-        self.slider.setTickInterval(1)
-        self.slider.valueChanged.connect(self.onSliderChange)
-
-    def top_k_slider(self):
-        self.top_k_slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
-        self.top_k_slider.setMinimum(0)
-        self.top_k_slider.setMaximum(200)
-        self.top_k_slider.setValue(20)
-        self.top_k_slider.setTickPosition(QtWidgets.QSlider.TicksBelow)
-        self.top_k_slider.setTickInterval(1)
-        self.top_k_slider.valueChanged.connect(self.onTopKSliderChange)
-
-    def onTopKSliderChange(self):
+    def onTopKSliderChange(self) -> None:
         self.top_k = self.top_k_slider.value()
-        self.label2.setText(f"You selected top {str(self.top_k)} segmentations")
+        self.label2.setText(f"You selected top {self.top_k} segmentations")
 
-    def onSliderChange(self):
+    def onSliderChange(self) -> None:
         self.score_threshold = self.slider.value() / 100
-        self.label1.setText(
-            f"You selected {str(self.score_threshold)} as score threshold"
-        )
+        self.label1.setText(f"You selected {self.score_threshold} as score threshold")

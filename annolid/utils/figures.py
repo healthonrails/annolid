@@ -1,97 +1,129 @@
-import os
-import re
+from __future__ import annotations
+
 import argparse
-import matplotlib.pyplot as plt
-from PIL import Image
+import logging
+from pathlib import Path
+import re
+
 import numpy as np
+from PIL import Image
+
+logger = logging.getLogger(__name__)
+
+_DIGIT_GROUP_RE = re.compile(r"(\d+)")
 
 
-def create_figure_from_images(folder, rows=2, cols=3, output_file=None, dpi=300):
+def create_figure_from_images(
+    folder: str | Path,
+    rows: int = 2,
+    cols: int = 3,
+    output_file: str | Path | None = None,
+    dpi: int = 300,
+    *,
+    show: bool = False,
+) -> Path:
+    """Create and save a grid figure composed of evenly sampled PNG images.
+
+    Args:
+        folder: Directory containing PNG images.
+        rows: Number of rows in the grid (must be >= 1).
+        cols: Number of columns in the grid (must be >= 1).
+        output_file: Output image path. Defaults to ``<folder_name>_figure.png``.
+        dpi: Output DPI (must be >= 1).
+        show: When True, display the figure interactively via ``plt.show()``.
+
+    Returns:
+        Path to the saved figure file.
     """
-    Create and save a figure composed of evenly sampled PNG images from a folder.
+    rows_int = int(rows)
+    cols_int = int(cols)
+    dpi_int = int(dpi)
+    if rows_int < 1 or cols_int < 1:
+        raise ValueError(
+            f"rows and cols must be >= 1, got rows={rows!r}, cols={cols!r}."
+        )
+    if dpi_int < 1:
+        raise ValueError(f"dpi must be >= 1, got {dpi!r}.")
 
-    Parameters:
-        folder (str): Path to the folder containing PNG images.
-        rows (int): Number of rows in the grid.
-        cols (int): Number of columns in the grid.
-        output_file (str): Output file path for the saved figure. If None, defaults to '<folder>_figure.png'.
-        dpi (int): Dots per inch (DPI) for the saved figure.
-    """
-    # Get and sort all PNG files in the folder (case insensitive)
+    folder_path = Path(folder)
+    if not folder_path.is_dir():
+        raise FileNotFoundError(f"Image folder does not exist: {folder_path}")
+
     image_files = sorted(
-        [
-            os.path.join(folder, f)
-            for f in os.listdir(folder)
-            if f.lower().endswith(".png")
-        ]
+        p for p in folder_path.iterdir() if p.is_file() and p.suffix.lower() == ".png"
     )
-
     total_files = len(image_files)
     if total_files == 0:
         raise ValueError("No PNG files found in the specified folder.")
 
-    grid_size = rows * cols
-
-    # Evenly sample images if more than grid cells are available
+    grid_size = rows_int * cols_int
     if total_files > grid_size:
         indices = np.linspace(0, total_files - 1, grid_size, dtype=int)
-        sampled_files = [image_files[i] for i in indices]
+        sampled_files = [image_files[int(i)] for i in indices]
     else:
         sampled_files = image_files
 
-    # Open images
-    images = [Image.open(img) for img in sampled_files]
+    loaded_images: list[np.ndarray] = []
+    for img_path in sampled_files:
+        with Image.open(img_path) as img:
+            loaded_images.append(np.asarray(img))
 
-    # Create figure and subplots using constrained_layout for a clean, professional look
-    fig, axes = plt.subplots(rows, cols, figsize=(15, 10), constrained_layout=True)
-    axes = axes.flatten()
+    import matplotlib.pyplot as plt
 
-    # Annotate each subplot with a panel label (either frame number or alphabetical)
-    for idx, (ax, img, fname) in enumerate(zip(axes, images, sampled_files)):
-        ax.imshow(img)
-        ax.axis("off")
+    output_path = (
+        Path(output_file)
+        if output_file is not None
+        else Path(f"{folder_path.resolve().name}_figure.png")
+    )
+    if output_path.parent and str(output_path.parent) not in ("", "."):
+        output_path.parent.mkdir(parents=True, exist_ok=True)
 
-        base = os.path.basename(fname)
-        # Extract all digit groups from the filename
-        digit_groups = re.findall(r"(\d+)", base)
-        if digit_groups:
-            # Use the last group and convert to int to remove leading zeros
-            frame_number = str(int(digit_groups[-1]))
-            panel_label = f"Frame: {frame_number}"
-        else:
-            # fallback to alphabetical labeling
-            panel_label = f"({chr(97 + idx)})"
+    fig, raw_axes = plt.subplots(
+        rows_int, cols_int, figsize=(15, 10), constrained_layout=True
+    )
+    try:
+        axes = np.atleast_1d(raw_axes).ravel()
+        for idx, (ax, img_arr, img_path) in enumerate(
+            zip(axes, loaded_images, sampled_files)
+        ):
+            ax.imshow(img_arr)
+            ax.axis("off")
 
-        # Place the panel label in the top-left corner with a background for readability
-        ax.text(
-            0.02,
-            0.98,
-            panel_label,
-            transform=ax.transAxes,
-            fontsize=12,
-            fontweight="bold",
-            color="white",
-            verticalalignment="top",
-            bbox=dict(facecolor="black", edgecolor="none", pad=3),
-        )
+            digit_groups = _DIGIT_GROUP_RE.findall(img_path.name)
+            if digit_groups:
+                frame_number = str(int(digit_groups[-1]))
+                panel_label = f"Frame: {frame_number}"
+            else:
+                panel_label = f"({chr(97 + (idx % 26))})"
 
-    # Hide any remaining unused axes
-    for ax in axes[len(images) :]:
-        ax.axis("off")
+            ax.text(
+                0.02,
+                0.98,
+                panel_label,
+                transform=ax.transAxes,
+                fontsize=12,
+                fontweight="bold",
+                color="white",
+                verticalalignment="top",
+                bbox={"facecolor": "black", "edgecolor": "none", "pad": 3},
+            )
 
-    # Set default output file name if not provided
-    if output_file is None:
-        output_file = f"{os.path.basename(os.path.normpath(folder))}_figure.png"
+        for ax in axes[len(loaded_images) :]:
+            ax.axis("off")
 
-    # Save and display the figure
-    plt.savefig(output_file, dpi=dpi)
-    plt.show()
+        fig.savefig(output_path, dpi=dpi_int)
+        if show:
+            plt.show()
+    finally:
+        plt.close(fig)
 
-    print(f"Figure saved as {output_file}")
-    print(f"Total number of PNG files found: {total_files}")
+    logger.info(
+        "Figure saved as %s (total PNG files found: %d)", output_path, total_files
+    )
+    return output_path
 
 
-if __name__ == "__main__":
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         description="Create a figure from evenly sampled PNG images in a folder."
     )
@@ -111,6 +143,23 @@ if __name__ == "__main__":
     parser.add_argument(
         "--dpi", type=int, default=300, help="DPI for the output figure (default: 300)."
     )
+    parser.add_argument(
+        "--show",
+        action="store_true",
+        help="Display the generated figure in an interactive window.",
+    )
 
-    args = parser.parse_args()
-    create_figure_from_images(args.folder, args.rows, args.cols, args.output, args.dpi)
+    args = parser.parse_args(argv)
+    out = create_figure_from_images(
+        args.folder,
+        args.rows,
+        args.cols,
+        args.output,
+        args.dpi,
+        show=bool(args.show),
+    )
+    print(f"Figure saved as {out}")
+
+
+if __name__ == "__main__":
+    main()

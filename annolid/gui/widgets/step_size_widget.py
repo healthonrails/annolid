@@ -23,7 +23,7 @@ class StepSizeWidget(QtWidgets.QWidget):
     valueChanged = QtCore.Signal(int)
 
     def __init__(self, value=1):
-        super(StepSizeWidget, self).__init__()
+        super().__init__()
 
         # Step Size Spin Box
         self.step_size_spin_box = QtWidgets.QSpinBox()
@@ -103,7 +103,7 @@ class StepSizeWidget(QtWidgets.QWidget):
         self.valueChanged.emit(value)
 
     def minimumSizeHint(self):
-        base = super(StepSizeWidget, self).minimumSizeHint()
+        base = super().minimumSizeHint()
         if self.layout() is None:
             return base
         hint = self.layout().sizeHint()

@@ -41,7 +41,7 @@ class ZoneEditor:
         self.cap = cv2.VideoCapture(self.camera_index)
         if not self.cap.isOpened():
             self.cap.release()
-            raise IOError(f"Cannot open camera {self.camera_index}")
+            raise OSError(f"Cannot open camera {self.camera_index}")
 
         self.frame_width = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
         self.frame_height = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)

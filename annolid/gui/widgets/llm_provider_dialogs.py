@@ -74,9 +74,11 @@ class ProviderProbeDispatcher(QtCore.QObject):
                         "message": (
                             f"Fetched {len(models)} model(s)."
                             if not err and models
-                            else "Connected, but no models were returned."
-                            if not err
-                            else err
+                            else (
+                                err
+                                if err
+                                else "Connected, but no models were returned."
+                            )
                         ),
                     }
                 else:

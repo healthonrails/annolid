@@ -190,7 +190,7 @@ else:
     DEFAULT_NEG_VERTEX_FILL_COLOR = None
 
 
-class Shape(object):
+class Shape:
     # Render handles as squares
     P_SQUARE = 0
 
@@ -1501,7 +1501,7 @@ class MultipoinstShape(Shape):
     def __init__(
         self,
     ):
-        super(MultipoinstShape, self).__init__()
+        super().__init__()
         self.labels = []
         self.shape_type = "multipoints"
 

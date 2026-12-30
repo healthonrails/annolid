@@ -23,7 +23,7 @@ class Runner(qtc.QObject):
     def __init__(self, long_job_gen):
         self.long_job_gen = long_job_gen
         self._cancel_event = threading.Event()
-        super(Runner, self).__init__()
+        super().__init__()
 
     def cancel(self) -> None:
         self._cancel_event.set()
@@ -46,7 +46,7 @@ class ProgressingWindow(qtw.QDialog):
     running_submitted = qtc.Signal(str)
 
     def __init__(self, long_job_gen):
-        super(ProgressingWindow, self).__init__()
+        super().__init__()
         qbtn = qtw.QDialogButtonBox.Ok | qtw.QDialogButtonBox.Cancel
         self.buttonbox = qtw.QDialogButtonBox(qbtn)
         self.buttonbox.accepted.connect(self.accept)

@@ -97,7 +97,7 @@ class YOLOConverterWorker(QThread):
 
 class YOLOConverterWidget(QDialog):
     def __init__(self, parent=None):
-        super(YOLOConverterWidget, self).__init__(parent)
+        super().__init__(parent)
         self.worker: Optional[YOLOConverterWorker] = None
         self._message_tone: str = "muted"
 
