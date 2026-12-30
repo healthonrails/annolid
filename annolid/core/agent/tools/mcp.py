@@ -419,11 +419,13 @@ async def connect_mcp_servers(
                     continue
                 read_only_hint, destructive_hint = _extract_mcp_annotations(tool_def)
                 if server_read_only and (
-                    destructive_hint is True or read_only_hint is False
+                    destructive_hint is True
+                    or read_only_hint is False
+                    or (read_only_hint is not True and not allow_patterns)
                 ):
                     skipped_count += 1
                     logger.debug(
-                        "MCP: skipped non-read-only tool '%s' from read-only server '%s'",
+                        "MCP: skipped non-read-only or unannotated tool '%s' from read-only server '%s'",
                         tool_def.name,
                         name,
                     )

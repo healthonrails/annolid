@@ -702,18 +702,47 @@ def mark_session_env_var_active(key: str) -> None:
         _SESSION_CLEARED_ENV_KEYS.discard(clean)
 
 
+_CWD_DOTENV_ALLOWED_EXACT: frozenset[str] = frozenset(
+    {
+        "HF_TOKEN",
+        "HUGGINGFACE_HUB_TOKEN",
+        "HUGGING_FACE_HUB_TOKEN",
+        "OLLAMA_MODEL",
+        "OPENAI_MODEL",
+        "ANTHROPIC_MODEL",
+        "GEMINI_MODEL",
+    }
+)
+
+
+def _is_safe_cwd_dotenv_key(key: str) -> bool:
+    upper = str(key or "").strip().upper()
+    if not upper or upper.startswith("ANNOLID_"):
+        return False
+    if upper in _CWD_DOTENV_ALLOWED_EXACT:
+        return True
+    # Only allow standard provider API-key variables from untrusted CWD .env files;
+    # block base URLs, proxies, linker/Python vars, and security toggles.
+    return upper.endswith("_API_KEY") and not upper.startswith(
+        ("AWS_", "AZURE_", "GCP_", "GOOGLE_CLOUD_")
+    )
+
+
 def _apply_env_files() -> None:
-    dotenv_sources = [
-        Path.cwd() / ".env",
-        _GLOBAL_DOTENV_FILE,
-    ]
-    for source in dotenv_sources:
-        values = _parse_dotenv_file(source)
-        for key, value in values.items():
-            if key in _SESSION_CLEARED_ENV_KEYS:
-                continue
-            if key not in os.environ:
-                os.environ[key] = value
+    # Global user ~/.annolid/.env always takes precedence over untrusted CWD .env.
+    for key, value in _parse_dotenv_file(_GLOBAL_DOTENV_FILE).items():
+        if key in _SESSION_CLEARED_ENV_KEYS:
+            continue
+        if key not in os.environ:
+            os.environ[key] = value
+
+    for key, value in _parse_dotenv_file(Path.cwd() / ".env").items():
+        if key in _SESSION_CLEARED_ENV_KEYS:
+            continue
+        if not _is_safe_cwd_dotenv_key(key):
+            continue
+        if key not in os.environ:
+            os.environ[key] = value
 
 
 def _iter_inline_env(settings: Dict[str, Any]) -> List[Tuple[str, str]]:

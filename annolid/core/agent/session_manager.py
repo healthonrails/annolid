@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -23,9 +24,16 @@ def _now_iso() -> str:
 
 
 def _encode_key(key: str) -> str:
+    import hashlib
+
     raw = str(key).encode("utf-8")
     encoded = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
-    return encoded or "session"
+    if not encoded:
+        return "session"
+    if len(encoded) > 120:
+        digest = hashlib.sha256(raw).hexdigest()[:24]
+        return f"{encoded[:64]}_{digest}"
+    return encoded
 
 
 class SessionReadError(ValueError):
@@ -63,6 +71,8 @@ def _read_jsonl(path: Path) -> Optional[List[Dict[str, Any]]]:
 
 def _write_jsonl(path: Path, rows: Sequence[Mapping[str, Any]]) -> None:
     """Replace only a complete file, using a private temporary per writer."""
+    import os
+
     tmp_path: Optional[Path] = None
     try:
         with NamedTemporaryFile(
@@ -74,8 +84,15 @@ def _write_jsonl(path: Path, rows: Sequence[Mapping[str, Any]]) -> None:
             delete=False,
         ) as fh:
             tmp_path = Path(fh.name)
+            if os.name != "nt":
+                try:
+                    os.chmod(tmp_path, 0o600)
+                except OSError:
+                    pass
             for row in rows:
                 fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
         tmp_path.replace(path)
     finally:
         if tmp_path is not None:
@@ -119,6 +136,11 @@ class AgentSessionManager:
             base = sessions_dir or get_sessions_path()
         self.sessions_dir = Path(base).expanduser()
         self.sessions_dir.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt":
+            try:
+                os.chmod(self.sessions_dir, 0o700)
+            except OSError:
+                pass
         self._cache: Dict[str, AgentSession] = {}
         self._lock = RLock()
 

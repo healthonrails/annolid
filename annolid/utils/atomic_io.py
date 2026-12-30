@@ -434,7 +434,7 @@ def install_file(
         if mode == "hardlink":
             os.link(src_path, tmp_link)
         else:
-            os.symlink(src_path, tmp_link)
+            os.symlink(src_path.resolve(), tmp_link)
         os.replace(tmp_link, dst_path)
         return
     except OSError:

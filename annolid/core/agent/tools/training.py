@@ -873,12 +873,15 @@ class AnnolidTrainStartTool(FunctionTool):
             _append_supported_option(
                 parser,
                 argv,
-                ("--runs-root",),
+                ("--runs-root", "--project"),
                 str(_resolve_write_path(runs_root, allowed_dir=self._allowed_dir)),
             )
         if run_name:
             _append_supported_option(
-                parser, argv, ("--run-name",), _validate_safe_run_name(run_name)
+                parser,
+                argv,
+                ("--run-name", "--name"),
+                _validate_safe_run_name(run_name),
             )
         if device:
             _append_supported_option(parser, argv, ("--device",), str(device).strip())
@@ -888,14 +891,19 @@ class AnnolidTrainStartTool(FunctionTool):
             _append_supported_option(parser, argv, ("--batch",), int(batch))
             _append_supported_option(parser, argv, ("--batch-size",), int(batch))
         if batch_size is not None:
-            _append_supported_option(parser, argv, ("--batch-size",), int(batch_size))
+            _append_supported_option(
+                parser, argv, ("--batch-size", "--batch"), int(batch_size)
+            )
         if imgsz is not None:
             _append_supported_option(parser, argv, ("--imgsz",), int(imgsz))
         if short_side is not None:
             _append_supported_option(parser, argv, ("--short-side",), int(short_side))
         if learning_rate is not None:
             _append_supported_option(
-                parser, argv, ("--learning-rate", "--lr"), float(learning_rate)
+                parser,
+                argv,
+                ("--learning-rate", "--lr", "--lr0"),
+                float(learning_rate),
             )
         if base_lr is not None:
             _append_supported_option(parser, argv, ("--base-lr",), float(base_lr))
@@ -908,7 +916,12 @@ class AnnolidTrainStartTool(FunctionTool):
                 parser, argv, ("--max-iterations",), int(max_iterations)
             )
         if num_workers is not None:
-            _append_supported_option(parser, argv, ("--num-workers",), int(num_workers))
+            _append_supported_option(
+                parser,
+                argv,
+                ("--num-workers", "--workers"),
+                int(num_workers),
+            )
         if checkpoint_period is not None:
             _append_supported_option(
                 parser, argv, ("--checkpoint-period",), int(checkpoint_period)

@@ -287,6 +287,26 @@ def flatten_svg_subpaths(path_data: str) -> list[list[tuple[float, float]]]:
         idx += 1
         return float(tok)
 
+    def next_flag() -> int:
+        nonlocal idx
+        if idx >= len(tokens):
+            raise ValueError(
+                f"Truncated SVG path data while parsing command {command!r}"
+            )
+        tok = tokens[idx]
+        if tok in {"0", "1"}:
+            idx += 1
+            return int(tok)
+        # Compact SVG arc flags can pack '0'/'1' directly before the next flag
+        # or coordinate (e.g. "01", "10", "0120.5") per W3C SVG 1.1 §8.3.9.
+        if len(tok) > 1 and tok[0] in {"0", "1"}:
+            flag_val = int(tok[0])
+            tokens[idx] = tok[1:]
+            return flag_val
+        raise ValueError(
+            f"Invalid SVG arc flag token {tok!r} while parsing command {command!r}"
+        )
+
     while idx < len(tokens):
         token = tokens[idx]
         if re.fullmatch(r"[A-Za-z]", token):
@@ -365,7 +385,8 @@ def flatten_svg_subpaths(path_data: str) -> list[list[tuple[float, float]]]:
                 current_subpath.extend(_sample_cubic(current, current, control2, end))
                 current = end
             elif op == "A":
-                _ = [next_float() for _ in range(5)]
+                _rx, _ry, _x_rot = next_float(), next_float(), next_float()
+                _large_arc, _sweep = next_flag(), next_flag()
                 x, y = next_float(), next_float()
                 current = (x, y) if absolute else (current[0] + x, current[1] + y)
                 current_subpath.append(current)

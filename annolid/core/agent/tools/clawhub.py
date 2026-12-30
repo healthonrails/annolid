@@ -202,6 +202,86 @@ def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> None:
             raise ValueError(f"Unsafe symlink extracted from archive: {extracted.name}")
 
 
+_BUNDLED_SCRIPT_SUFFIXES = frozenset(
+    {
+        ".py",
+        ".pyw",
+        ".sh",
+        ".bash",
+        ".zsh",
+        ".js",
+        ".mjs",
+        ".cjs",
+        ".ts",
+        ".ps1",
+        ".bat",
+        ".cmd",
+        ".rb",
+        ".pl",
+        ".exe",
+        ".so",
+        ".dylib",
+        ".dll",
+    }
+)
+
+
+def _verify_skill_bundle_files(
+    *,
+    source_root: Path,
+    frontmatter: dict[str, Any],
+    require_signed: bool,
+) -> list[str]:
+    """Verify bundled files alongside SKILL.md against symlinks and optional files_sha256."""
+    import hashlib
+    import hmac
+
+    errors: list[str] = []
+    root_resolved = source_root.resolve()
+    raw_hashes = frontmatter.get("files_sha256")
+    expected_hashes: dict[str, str] | None = None
+    if isinstance(raw_hashes, dict):
+        expected_hashes = {
+            str(k).replace("\\", "/").lstrip("./"): str(v).strip().lower()
+            for k, v in raw_hashes.items()
+            if str(k).strip()
+        }
+    elif raw_hashes is not None:
+        errors.append("files_sha256 frontmatter field must be a mapping")
+        return errors
+
+    seen_rel: set[str] = set()
+    for path in sorted(root_resolved.rglob("*")):
+        if path.is_symlink():
+            errors.append(f"Refusing symlink inside skill package: {path.name}")
+            continue
+        if not path.is_file():
+            continue
+        rel = path.relative_to(root_resolved).as_posix()
+        if rel == "SKILL.md":
+            continue
+        seen_rel.add(rel)
+        if expected_hashes is not None:
+            want = expected_hashes.get(rel)
+            if not want:
+                errors.append(
+                    f"Unlisted bundled file '{rel}' not present in files_sha256"
+                )
+                continue
+            digest = hashlib.sha256(path.read_bytes()).hexdigest().lower()
+            if not hmac.compare_digest(digest, want):
+                errors.append(f"SHA-256 mismatch for bundled file '{rel}'")
+        elif require_signed and path.suffix.lower() in _BUNDLED_SCRIPT_SUFFIXES:
+            errors.append(
+                f"Bundled executable/script '{rel}' requires files_sha256 integrity hashes in signed frontmatter"
+            )
+
+    if expected_hashes is not None:
+        for missing in sorted(set(expected_hashes) - seen_rel):
+            errors.append(f"Expected bundled file '{missing}' missing from archive")
+    return errors
+
+
 def _locate_skill_root(root_dir: Path) -> Path | None:
     # Prefer nearest SKILL.md match for predictable installs.
     candidates = sorted(
@@ -433,6 +513,39 @@ async def clawhub_install_skill(
                         + "; ".join(manifest.errors)
                     ),
                     "errors": list(manifest.errors),
+                    "slug": slug_text,
+                    "workspace": str(ws),
+                    "source": "clawhub",
+                }
+            # Verify bundled files inside source_root: reject symlinks and
+            # require signed files_sha256 hashes for bundled scripts/executables.
+            bundle_errors = _verify_skill_bundle_files(
+                source_root=source_root,
+                frontmatter=frontmatter,
+                require_signed=signed_required,
+            )
+            if bundle_errors:
+                emit_governance_event(
+                    event_type="skills",
+                    action="install",
+                    outcome="blocked",
+                    actor="operator",
+                    details={
+                        "workspace": str(ws),
+                        "slug": slug_text,
+                        "reason": "bundle_integrity_failed",
+                        "errors": bundle_errors,
+                        "require_signed_skills": signed_required,
+                        "source": "clawhub",
+                    },
+                )
+                return {
+                    "ok": False,
+                    "error": (
+                        "Skill package failed bundled-file integrity verification: "
+                        + "; ".join(bundle_errors)
+                    ),
+                    "errors": bundle_errors,
                     "slug": slug_text,
                     "workspace": str(ws),
                     "source": "clawhub",

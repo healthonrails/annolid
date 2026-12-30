@@ -98,8 +98,13 @@ def create_tracking_csv_file(
       output_file (str): Output CSV file name.
       fps (int): Frames per second for generating timestamps.
     """
+    import math
     import pandas as pd
     from annolid.postprocessing.video_timestamp_annotator import annotate_csv
+
+    fps_val = float(fps)
+    if not math.isfinite(fps_val) or fps_val <= 0.0:
+        raise ValueError(f"fps must be a positive finite number, got {fps}")
 
     # Try to load the existing CSV file; if it doesn't exist, start with an empty DataFrame.
     try:
@@ -116,13 +121,27 @@ def create_tracking_csv_file(
         "motion_index": motion_indices,
     }
     new_df = pd.DataFrame(new_data)
+    if not new_df.empty:
+        new_df["frame_number"] = pd.to_numeric(new_df["frame_number"], errors="coerce")
+        new_df = new_df.dropna(subset=["frame_number"]).copy()
+        new_df["frame_number"] = new_df["frame_number"].astype("int64")
+        new_df["instance_name"] = new_df["instance_name"].astype(str)
 
     # --- Core Logic for Keeping New Rows on Exact Match ---
-    if existing_data.empty:
-        # If existing_data is empty, just use the new data as the combined result
+    if existing_data.empty or not {"frame_number", "instance_name"}.issubset(
+        existing_data.columns
+    ):
+        # If existing_data is empty or lacks key columns, use the new data directly.
         combined_df = new_df.copy()
     else:
-        # If existing_data is not empty, proceed with filtering and merging.
+        existing_data = existing_data.copy()
+        existing_data["frame_number"] = pd.to_numeric(
+            existing_data["frame_number"], errors="coerce"
+        )
+        existing_data = existing_data.dropna(subset=["frame_number"]).copy()
+        existing_data["frame_number"] = existing_data["frame_number"].astype("int64")
+        existing_data["instance_name"] = existing_data["instance_name"].astype(str)
+
         # Deduplicate keys before merging so duplicate (frame_number, instance_name)
         # rows never expand the boolean mask and crash indexing.
         common_keys = pd.merge(
@@ -146,9 +165,10 @@ def create_tracking_csv_file(
         combined_df = pd.concat([existing_data_filtered, new_df], ignore_index=True)
     # --- End of Core Logic for Keeping New Rows on Exact Match ---
 
-    # If a timestamps column exists (from a previous run), drop it so that only the core columns are used for duplicate checks.
-    if "timestamps" in combined_df.columns:
-        combined_df = combined_df.drop(columns=["timestamps"])
+    # Drop derived timestamp columns from previous runs before duplicate checks.
+    for ts_col in ("timestamps", "real_timestamp_sec"):
+        if ts_col in combined_df.columns:
+            combined_df = combined_df.drop(columns=[ts_col])
 
     if combined_df.empty:
         cleaned_df = combined_df.copy()
@@ -168,12 +188,15 @@ def create_tracking_csv_file(
         )
 
         # Generate timestamps based on frame_number and fps.
-        timestamps_seconds = pd.to_datetime(cleaned_df["frame_number"] / fps, unit="s")
+        timestamps_seconds = pd.to_datetime(
+            cleaned_df["frame_number"] / fps_val, unit="s"
+        )
         cleaned_df["timestamps"] = timestamps_seconds.dt.time
 
     # Write the cleaned DataFrame atomically back to the CSV file without the index.
     atomic_write_dataframe_csv(output_file, cleaned_df, index=False)
-    annotate_csv(Path(output_file), Path(video_path))
+    if video_path is not None and str(video_path).strip():
+        annotate_csv(Path(output_file), Path(video_path))
 
 
 def merge_annotation_folders(
@@ -222,20 +245,16 @@ def get_freezing_results(results_dir, video_name):
         video_name (str): video name without ext
 
     Returns:
-        list: list of results files
+        list: sorted list of matching results files
     """
+    if not results_dir or not os.path.isdir(results_dir) or not video_name:
+        return []
+    stem = Path(str(video_name)).stem
+    suffixes = ("_results.mp4", "_tracked.mp4", "_motion.csv", "_nix.csv")
     filtered_results = []
-    res_files = os.listdir(results_dir)
-    for rf in res_files:
-        if video_name in rf:
-            if "_results.mp4" in rf:
-                filtered_results.append(rf)
-            if "_tracked.mp4" in rf:
-                filtered_results.append(rf)
-            if "_motion.csv" in rf:
-                filtered_results.append(rf)
-            if "nix.csv" in rf:
-                filtered_results.append(rf)
+    for rf in sorted(os.listdir(results_dir)):
+        if rf.startswith(f"{stem}_") and rf.endswith(suffixes):
+            filtered_results.append(rf)
     return filtered_results
 
 

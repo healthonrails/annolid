@@ -151,15 +151,15 @@ def xywh_to_tlwh(boxes: Any) -> Any:
     Preserves PyTorch tensors without importing ``torch`` eagerly.
     """
     if _is_torch_tensor(boxes):
-        ret = boxes.clone()
+        ret = boxes.clone() if boxes.is_floating_point() else boxes.float()
         if ret.numel() == 0:
             return ret
         if ret.ndim == 1:
-            ret[0] = boxes[0] - boxes[2] / 2.0
-            ret[1] = boxes[1] - boxes[3] / 2.0
+            ret[0] = ret[0] - ret[2] / 2.0
+            ret[1] = ret[1] - ret[3] / 2.0
         else:
-            ret[..., 0] = boxes[..., 0] - boxes[..., 2] / 2.0
-            ret[..., 1] = boxes[..., 1] - boxes[..., 3] / 2.0
+            ret[..., 0] = ret[..., 0] - ret[..., 2] / 2.0
+            ret[..., 1] = ret[..., 1] - ret[..., 3] / 2.0
         return ret
 
     ret = _as_float_boxes(boxes)

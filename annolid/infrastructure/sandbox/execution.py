@@ -39,9 +39,12 @@ _FORBIDDEN_ATTRS = frozenset(
         "format_map",
     }
 )
+_MAX_SANDBOX_INPUT_BYTES = 8 * 1024 * 1024
 _MAX_SANDBOX_STDOUT_BYTES = 4 * 1024 * 1024
 _MAX_SANDBOX_STDERR_BYTES = 256 * 1024
 _MAX_SANDBOX_MEM_BYTES = 512 * 1024 * 1024
+_MAX_SANDBOX_CONST_POW = 10_000
+_MAX_SANDBOX_CONST_REPEAT = 1_000_000
 _STREAM_READ_CHUNK_BYTES = 8192
 
 _CHILD_RUNNER = r"""
@@ -54,7 +57,18 @@ max_mem_bytes = int(sys.argv[3]) if len(sys.argv) > 3 else 512 * 1024 * 1024
 try:
     import resource
     cpu_limit = max(1, int(float(sys.argv[1]))) if len(sys.argv) > 1 else 5
-    resource.setrlimit(resource.RLIMIT_CPU, (cpu_limit, cpu_limit))
+    try:
+        resource.setrlimit(resource.RLIMIT_CPU, (cpu_limit, cpu_limit))
+    except (OSError, ValueError):
+        pass
+    if hasattr(resource, "RLIMIT_NOFILE"):
+        try:
+            soft_f, hard_f = resource.getrlimit(resource.RLIMIT_NOFILE)
+            cap_f = min(64, hard_f) if hard_f != resource.RLIM_INFINITY else 64
+            if soft_f == resource.RLIM_INFINITY or soft_f > cap_f:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (cap_f, hard_f))
+        except (OSError, ValueError):
+            pass
     if sys.platform.startswith("linux") and hasattr(resource, "RLIMIT_AS"):
         soft, hard = resource.getrlimit(resource.RLIMIT_AS)
         if hard == resource.RLIM_INFINITY or hard > max_mem_bytes:
@@ -70,7 +84,7 @@ try:
                 resource.setrlimit(resource.RLIMIT_DATA, (min(hard, max_mem_bytes), hard))
         except (OSError, ValueError):
             pass
-except Exception:
+except (ImportError, OSError, ValueError):
     pass
 
 payload = json.loads(sys.stdin.read())
@@ -124,6 +138,33 @@ def _validate_sandbox_ast(tree: ast.AST) -> None:
     match_star_cls = getattr(ast, "MatchStar", None)
     match_mapping_cls = getattr(ast, "MatchMapping", None)
     for node in ast.walk(tree):
+        if isinstance(node, ast.BinOp):
+            if (
+                isinstance(node.op, ast.Pow)
+                and isinstance(node.right, ast.Constant)
+                and isinstance(node.right.value, (int, float))
+                and abs(float(node.right.value)) > _MAX_SANDBOX_CONST_POW
+            ):
+                raise SandboxExecutionError(
+                    "Excessive constant exponentiation is not allowed in sandboxed analysis."
+                )
+            if isinstance(node.op, ast.Mult):
+                for side in (node.left, node.right):
+                    if (
+                        isinstance(side, ast.Constant)
+                        and isinstance(side.value, int)
+                        and abs(side.value) > _MAX_SANDBOX_CONST_REPEAT
+                    ):
+                        other = node.right if side is node.left else node.left
+                        if isinstance(
+                            other, (ast.Constant, ast.List, ast.Tuple)
+                        ) and not (
+                            isinstance(other, ast.Constant)
+                            and isinstance(other.value, (int, float))
+                        ):
+                            raise SandboxExecutionError(
+                                "Excessive sequence repetition is not allowed in sandboxed analysis."
+                            )
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             raise SandboxExecutionError(
                 "Imports are not allowed in sandboxed analysis."
@@ -232,6 +273,10 @@ def execute_generated_analysis(
 
     effective_timeout = max(0.5, float(timeout_s))
     payload_bytes = encoded_payload.encode("utf-8")
+    if len(payload_bytes) > _MAX_SANDBOX_INPUT_BYTES:
+        raise SandboxExecutionError(
+            f"Sandbox payload exceeds maximum size ({_MAX_SANDBOX_INPUT_BYTES} bytes)."
+        )
     stdout_buf = bytearray()
     stderr_buf = bytearray()
     stdout_overflow = False

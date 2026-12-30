@@ -61,14 +61,21 @@ class BaseChannel(ABC):
             allow_list = self.config.get("allow_from")
         else:
             allow_list = getattr(self.config, "allow_from", None)
-        if not allow_list:
-            return True
         entries = [
             str(item or "").strip().lower()
-            for item in allow_list
+            for item in (allow_list or ())
             if str(item or "").strip()
         ]
         if not entries:
+            from annolid.core.agent.security_policy import is_production_mode
+
+            if is_production_mode():
+                logger.warning(
+                    "Channel '%s' blocked sender '%s': empty allow_from fails closed in production mode.",
+                    self.name,
+                    sender_id,
+                )
+                return False
             return True
         sender = str(sender_id or "").strip().lower()
         if not sender:

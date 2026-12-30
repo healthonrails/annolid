@@ -693,10 +693,12 @@ _LABELME_STANDARD_RECORD_KEYS = frozenset(
 
 
 def _record_to_labelme_payload(record: Dict[str, Any]) -> Dict[str, Any]:
+    import copy
+
     payload: Dict[str, Any] = {
         "version": record.get("version") or "annolid",
-        "flags": record.get("flags", {}),
-        "shapes": record.get("shapes", []),
+        "flags": copy.deepcopy(record.get("flags", {})),
+        "shapes": copy.deepcopy(record.get("shapes", [])),
         "imagePath": record.get("imagePath"),
         "imageData": record.get("imageData"),
         "imageHeight": record.get("imageHeight"),
@@ -706,10 +708,10 @@ def _record_to_labelme_payload(record: Dict[str, Any]) -> Dict[str, Any]:
 
     for key, value in record.items():
         if key not in _LABELME_STANDARD_RECORD_KEYS:
-            payload[key] = value
+            payload[key] = copy.deepcopy(value)
 
     for key, value in (record.get("otherData") or {}).items():
-        payload[key] = value
+        payload[key] = copy.deepcopy(value)
 
     return payload
 

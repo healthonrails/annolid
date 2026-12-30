@@ -402,7 +402,7 @@ function Install-OnnxRuntime {
                 }
             } else {
                 if ($script:UseUv) {
-                    & $script:UvCmd pip install @pipIndexArgs --upgrade --force-reinstall onnxruntime-gpu --extra-index-url $script:OnnxRuntimeCuda12ExtraIndexUrl
+                    & $script:UvCmd pip install @pipIndexArgs --index-strategy unsafe-best-match --upgrade --force-reinstall onnxruntime-gpu --extra-index-url $script:OnnxRuntimeCuda12ExtraIndexUrl
                 } else {
                     & pip install @pipIndexArgs --upgrade --force-reinstall onnxruntime-gpu --extra-index-url $script:OnnxRuntimeCuda12ExtraIndexUrl
                 }
@@ -941,7 +941,7 @@ function Test-Installation {
             } catch {
                 Write-Error-Msg "CUDAExecutionProvider is missing despite CUDA 12.x detection."
                 Write-Host "  Run this in the venv and retry:"
-                Write-Host "    uv pip install onnxruntime-gpu --extra-index-url $script:OnnxRuntimeCuda12ExtraIndexUrl"
+                Write-Host "    uv pip install --index-strategy unsafe-best-match onnxruntime-gpu --extra-index-url $script:OnnxRuntimeCuda12ExtraIndexUrl"
                 exit 1
             }
         }

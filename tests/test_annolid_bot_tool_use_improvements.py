@@ -283,7 +283,7 @@ def test_agent_loop_denied_exec_does_not_poison_subsequent_email() -> None:
         tools=registry,
         llm_callable=fake_llm,
         model="fake",
-        tool_approval_callback=lambda name, args, reason: False,
+        tool_approval_callback=lambda name, args, reason: name != "exec",
     )
     result = asyncio.run(loop.run("run task"))
     assert result.content == "all done"

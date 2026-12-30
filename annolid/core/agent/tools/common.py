@@ -149,6 +149,7 @@ def _resolve_weights_arg(
     *,
     allowed_dir: Path | None,
     allowed_read_roots: Sequence[str | Path] | None,
+    working_dir: Path | None = None,
     required: bool = False,
     required_message: str = "Weights are required.",
 ) -> str:
@@ -161,7 +162,15 @@ def _resolve_weights_arg(
         (".", "~")
     )
     if not looks_like_path:
-        return text
+        base_dir = (working_dir or Path.cwd()).resolve()
+        cwd_cand = base_dir / text
+        if not (cwd_cand.exists() or cwd_cand.is_symlink()):
+            from annolid.yolo.runtime import _looks_like_ultralytics_asset_weight
+
+            if allowed_dir is None or _looks_like_ultralytics_asset_weight(text):
+                return text
+        if working_dir is not None and not Path(text).is_absolute():
+            text = str(cwd_cand)
     resolved = _resolve_read_path(
         text,
         allowed_dir=allowed_dir,

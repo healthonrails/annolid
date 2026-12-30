@@ -273,9 +273,13 @@ def _register_workspace_and_vcs_tools(
             container_image_override=exec_container_image,
         )
     )
-    if not restrict_runtime_to_workspace:
+    exec_sandbox_mode = (
+        str(getattr(exec_cfg, "sandbox_mode", "host") or "host").strip().lower()
+    )
+    if not restrict_runtime_to_workspace and exec_sandbox_mode == "host":
         # Managed shell sessions run directly on the host and cannot provide a
-        # real filesystem sandbox. Do not expose them under workspace-only mode.
+        # real filesystem/container sandbox. Do not expose them under
+        # workspace-only or container-sandboxed execution modes.
         register_tool(ExecStartTool(allowed_dir=allowed_dir))
         register_tool(ExecProcessTool())
     register_tool(WebSearchTool())

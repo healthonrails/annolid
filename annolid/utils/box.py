@@ -605,11 +605,17 @@ def build_multipart_upload_body(
     parts.append(json.dumps(attributes).encode("utf-8"))
     parts.append(b"\r\n")
 
+    safe_filename = (
+        source_path.name.replace("\r", "_")
+        .replace("\n", "_")
+        .replace('"', "_")
+        .replace("\\", "_")
+    )
     parts.append(f"--{boundary}\r\n".encode("utf-8"))
     parts.append(
         (
             f'Content-Disposition: form-data; name="file"; '
-            f'filename="{source_path.name}"\r\n'
+            f'filename="{safe_filename}"\r\n'
         ).encode("utf-8")
     )
     parts.append(f"Content-Type: {mime_type}\r\n\r\n".encode("utf-8"))

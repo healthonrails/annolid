@@ -363,7 +363,7 @@ class _StoreWriteBuffer:
     @property
     def buffered_count(self) -> int:
         with self._lock:
-            return len(self._pending)
+            return len(self._pending) + len(self._flushing)
 
     @property
     def last_write_ns(self) -> int:
@@ -444,7 +444,7 @@ class _StoreWriteBuffer:
                 self._pending_bytes = 0
             try:
                 written = self.store._write_encoded_frames_to_disk(entries)
-            except Exception:
+            except BaseException:
                 # Restore un-flushed entries under any newer writes so nothing is lost.
                 with self._lock:
                     restored: Dict[

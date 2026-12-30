@@ -246,13 +246,23 @@ def verify_wheelhouse_bundle(
                 f"Wheel size mismatch for {fname}: expected {expected_size}, got {target.stat().st_size}"
             )
         expected_sha = str(entry.get("sha256") or "").strip().lower()
-        if expected_sha:
-            actual_sha = sha256_file_fn(target)
-            if actual_sha != expected_sha:
-                raise RuntimeError(
-                    f"SHA256 checksum mismatch for {fname}: expected {expected_sha}, got {actual_sha}"
-                )
+        if not expected_sha:
+            raise RuntimeError(
+                f"Missing SHA256 checksum for {fname} in {manifest_path}"
+            )
+        actual_sha = sha256_file_fn(target)
+        if actual_sha != expected_sha:
+            raise RuntimeError(
+                f"SHA256 checksum mismatch for {fname}: expected {expected_sha}, got {actual_sha}"
+            )
         verified_names.append(fname)
+
+    verified_set = set(verified_names)
+    unlisted = [w.name for w in wheel_files if w.name not in verified_set]
+    if unlisted:
+        raise RuntimeError(
+            f"Unlisted wheel file(s) found in wheelhouse {wh_path}: {', '.join(unlisted)}"
+        )
 
     return {
         "valid": True,
@@ -260,6 +270,7 @@ def verify_wheelhouse_bundle(
         "wheelhouse_dir": str(wh_path),
         "wheel_count": len(verified_names),
         "wheels": verified_names,
+        "unlisted_wheels": [],
         "capabilities": list(manifest.get("capabilities") or ()),
         "profiles": list(manifest.get("profiles") or ()),
         "python_version": manifest.get("python_version"),
@@ -791,10 +802,24 @@ def _extract_verified_wheel(whl_path: Path, target_site_dir: Path) -> None:
             rec_size = int(row[2]) if len(row) > 2 and row[2].isdigit() else None
             record_hashes[rec_path] = (rec_hash, rec_size)
 
+        import stat
+        import uuid
+
+        max_uncompressed_bytes = 2 * 1024 * 1024 * 1024  # 2 GiB zip-bomb guard
+        extracted_total_bytes = 0
+
         for info in zf.infolist():
             member = info.filename
             if info.is_dir():
                 continue
+            if stat.S_ISLNK(info.external_attr >> 16):
+                raise RuntimeError(
+                    f"Refusing symlink archive entry in wheel {whl_path.name}: {member}"
+                )
+            if "\x00" in member or ":" in Path(member).drive:
+                raise RuntimeError(
+                    f"Unsafe archive path in wheel {whl_path.name}: {member}"
+                )
             norm_parts = Path(member).parts
             if not norm_parts or ".." in norm_parts or member.startswith(("/", "\\")):
                 raise RuntimeError(
@@ -825,7 +850,9 @@ def _extract_verified_wheel(whl_path: Path, target_site_dir: Path) -> None:
             hasher = hashlib.sha256()
             total_bytes = 0
             dest.parent.mkdir(parents=True, exist_ok=True)
-            part_dest = dest.with_name(f".{dest.name}.annolid-tmp")
+            part_dest = dest.with_name(
+                f".{dest.name}.{os.getpid()}.{uuid.uuid4().hex}.annolid-tmp"
+            )
             try:
                 with zf.open(info, "r") as src, part_dest.open("wb") as out_f:
                     while True:
@@ -834,6 +861,11 @@ def _extract_verified_wheel(whl_path: Path, target_site_dir: Path) -> None:
                             break
                         hasher.update(chunk)
                         total_bytes += len(chunk)
+                        extracted_total_bytes += len(chunk)
+                        if extracted_total_bytes > max_uncompressed_bytes:
+                            raise RuntimeError(
+                                f"Wheel {whl_path.name} exceeded maximum allowed uncompressed size."
+                            )
                         out_f.write(chunk)
 
                 if member != record_member and member in record_hashes:
@@ -895,11 +927,22 @@ def _install_wheels_from_wheelhouse_pure_python(
         _ORIG_EXTRACT_VERIFIED_WHEEL,
     )
 
-    verify_fn(wheelhouse_dir)
+    verify_report = verify_fn(wheelhouse_dir)
+
+    if (
+        isinstance(verify_report, dict)
+        and verify_report.get("manifest_present")
+        and isinstance(verify_report.get("wheels"), list)
+    ):
+        candidate_wheels = [
+            wheelhouse_dir / str(fname) for fname in verify_report["wheels"]
+        ]
+    else:
+        candidate_wheels = sorted(wheelhouse_dir.glob("*.whl"))
 
     # Index compatible wheels by normalized distribution name -> best (version, rank, Path)
     best_wheels: dict[str, tuple[tuple[tuple[int, object], ...], int, Path]] = {}
-    for whl_path in sorted(wheelhouse_dir.glob("*.whl")):
+    for whl_path in candidate_wheels:
         stem = whl_path.name[:-4]
         parts = stem.split("-")
         if len(parts) not in (5, 6):

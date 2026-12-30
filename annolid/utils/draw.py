@@ -301,6 +301,32 @@ def draw_boxes(
     return img
 
 
+def _normalize_draw_color(color, ndim: int, channels: int, *, default_gray: int = 255):
+    """Normalize a BGR/RGBA/scalar color to match the target image's channel count."""
+    if ndim == 2:
+        if isinstance(color, (tuple, list, np.ndarray)):
+            vals = [int(c) for c in color[:3]]
+            return int(max(vals)) if max(vals) > 0 else int(default_gray)
+        return int(color)
+    if isinstance(color, (int, float, np.integer, np.floating)):
+        v = int(color)
+        return (v, v, v, 255) if channels == 4 else (v, v, v)
+    seq = tuple(int(c) for c in color)
+    if channels == 4:
+        if len(seq) >= 4:
+            return seq[:4]
+        if len(seq) == 3:
+            return (seq[0], seq[1], seq[2], 255)
+        if len(seq) == 1:
+            return (seq[0], seq[0], seq[0], 255)
+        return (0, 100, 0, 255)
+    if len(seq) >= 3:
+        return seq[:3]
+    if len(seq) == 1:
+        return (seq[0], seq[0], seq[0])
+    return (0, 100, 0)
+
+
 def draw_flow(
     img,
     flow,
@@ -320,23 +346,28 @@ def draw_flow(
     """
     step_i = max(1, int(step))
     h, w = img.shape[:2]
-    vis = img if in_place else img.copy()
+    needs_writeback = bool(in_place) and (not img.flags["C_CONTIGUOUS"])
+    vis = np.ascontiguousarray(img) if (not in_place or needs_writeback) else img
+    if not in_place and vis is img:
+        vis = img.copy()
     if h <= 0 or w <= 0 or flow is None:
-        return vis
+        return img if in_place else vis
 
     flow_arr = np.asarray(flow)
     if flow_arr.ndim != 3 or flow_arr.shape[2] < 2:
-        return vis
+        return img if in_place else vis
     h_lim = min(h, int(flow_arr.shape[0]))
     w_lim = min(w, int(flow_arr.shape[1]))
     if h_lim <= 0 or w_lim <= 0:
-        return vis
+        return img if in_place else vis
 
     start = step_i / 2.0
     ys = np.arange(start, h_lim, step_i, dtype=np.float64).astype(np.int32)
     xs = np.arange(start, w_lim, step_i, dtype=np.float64).astype(np.int32)
-    if ys.size == 0 or xs.size == 0:
-        return vis
+    if ys.size == 0:
+        ys = np.array([h_lim // 2], dtype=np.int32)
+    if xs.size == 0:
+        xs = np.array([w_lim // 2], dtype=np.int32)
 
     y_grid, x_grid = np.meshgrid(ys, xs, indexing="ij")
     y = y_grid.ravel()
@@ -347,32 +378,34 @@ def draw_flow(
     # Filter out zero and non-finite flow vectors so cv2.polylines never overflows.
     keep = np.isfinite(fx) & np.isfinite(fy) & ((fx != 0) | (fy != 0))
     if not np.any(keep):
-        return vis
+        return img if in_place else vis
 
     x = x[keep]
     y = y[keep]
     fx = fx[keep].astype(np.float64, copy=False)
     fy = fy[keep].astype(np.float64, copy=False)
 
-    x2_f = np.clip(x + fx + 0.5, -1_000_000.0, 1_000_000.0)
-    y2_f = np.clip(y + fy + 0.5, -1_000_000.0, 1_000_000.0)
-    x2 = x2_f.astype(np.int32)
-    y2 = y2_f.astype(np.int32)
+    x2_exact = np.clip(x + fx, -1_000_000.0, 1_000_000.0)
+    y2_exact = np.clip(y + fy, -1_000_000.0, 1_000_000.0)
+    x2 = np.rint(x2_exact).astype(np.int32)
+    y2 = np.rint(y2_exact).astype(np.int32)
     lines = np.empty((x.size, 2, 2), dtype=np.int32)
     lines[:, 0, 0] = x
     lines[:, 0, 1] = y
     lines[:, 1, 0] = x2
     lines[:, 1, 1] = y2
 
+    channels = int(vis.shape[2]) if vis.ndim == 3 else 1
+    quiver_norm = _normalize_draw_color(quiver, vis.ndim, channels, default_gray=255)
     thickness_i = max(1, int(line_thickness))
-    cv2.polylines(vis, lines, False, quiver, thickness_i)
+    cv2.polylines(vis, lines, False, quiver_norm, thickness_i)
 
     if draw_arrowheads:
         lengths = np.hypot(fx, fy)
         head_mask = lengths >= 3.0
         if np.any(head_mask):
-            hx = x2_f[head_mask]
-            hy = y2_f[head_mask]
+            hx = x2_exact[head_mask]
+            hy = y2_exact[head_mask]
             ux = fx[head_mask] / lengths[head_mask]
             uy = fy[head_mask] / lengths[head_mask]
             tip_len = np.minimum(
@@ -403,8 +436,8 @@ def draw_flow(
                 -1_000_000.0,
                 1_000_000.0,
             ).astype(np.int32)
-            hx_i = np.rint(hx).astype(np.int32)
-            hy_i = np.rint(hy).astype(np.int32)
+            hx_i = x2[head_mask]
+            hy_i = y2[head_mask]
             head_polys = np.empty((hx_i.size, 3, 2), dtype=np.int32)
             head_polys[:, 0, 0] = lx
             head_polys[:, 0, 1] = ly
@@ -412,31 +445,38 @@ def draw_flow(
             head_polys[:, 1, 1] = hy_i
             head_polys[:, 2, 0] = rx
             head_polys[:, 2, 1] = ry
-            cv2.polylines(vis, head_polys, False, quiver, max(1, thickness_i - 1))
+            cv2.polylines(vis, head_polys, False, quiver_norm, max(1, thickness_i - 1))
 
     # Stamp the exact 5-pixel footprint of cv2.circle(vis, (x1, y1), 1, color, -1)
     # in vectorized NumPy instead of thousands of per-point Python OpenCV calls.
     if dot_color is None:
-        if vis.ndim == 3 and vis.shape[2] == 4:
-            dot_color = (0, 255, 0, 255)
+        if vis.ndim == 3 and channels == 4:
+            dot_norm = (0, 255, 0, 255)
         elif vis.ndim == 3:
-            dot_color = (0, 255, 0)
+            dot_norm = (0, 255, 0)
         else:
-            dot_color = 255
-    vis[y, x] = dot_color
+            dot_norm = 255
+    else:
+        dot_norm = _normalize_draw_color(
+            dot_color, vis.ndim, channels, default_gray=255
+        )
+    vis[y, x] = dot_norm
     valid_l = x > 0
     if np.any(valid_l):
-        vis[y[valid_l], x[valid_l] - 1] = dot_color
+        vis[y[valid_l], x[valid_l] - 1] = dot_norm
     valid_r = (x + 1) < w
     if np.any(valid_r):
-        vis[y[valid_r], x[valid_r] + 1] = dot_color
+        vis[y[valid_r], x[valid_r] + 1] = dot_norm
     valid_u = y > 0
     if np.any(valid_u):
-        vis[y[valid_u] - 1, x[valid_u]] = dot_color
+        vis[y[valid_u] - 1, x[valid_u]] = dot_norm
     valid_d = (y + 1) < h
     if np.any(valid_d):
-        vis[y[valid_d] + 1, x[valid_d]] = dot_color
+        vis[y[valid_d] + 1, x[valid_d]] = dot_norm
 
+    if needs_writeback:
+        img[...] = vis
+        return img
     return vis
 
 

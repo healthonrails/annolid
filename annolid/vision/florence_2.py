@@ -170,23 +170,31 @@ def load_model_and_processor(
             "Install `transformers` to enable this feature."
         ) from exc
 
-    from_pretrained_kwargs = {
-        "dtype": torch_dtype,
-        "trust_remote_code": True,
-    }
-    try:
-        from_pretrained_kwargs["attn_implementation"] = "eager"
-        model = AutoModelForCausalLM.from_pretrained(
-            model_name,
-            **from_pretrained_kwargs,
-        )
-    except TypeError:
-        # Older transformer versions may not accept attn_implementation
-        from_pretrained_kwargs.pop("attn_implementation", None)
-        model = AutoModelForCausalLM.from_pretrained(
-            model_name,
-            **from_pretrained_kwargs,
-        )
+    def _load_florence(dtype_key: str, *, include_attn: bool) -> AutoModelForCausalLM:
+        kwargs: Dict[str, Any] = {
+            dtype_key: torch_dtype,
+            "trust_remote_code": True,
+        }
+        if include_attn:
+            kwargs["attn_implementation"] = "eager"
+        return AutoModelForCausalLM.from_pretrained(model_name, **kwargs)
+
+    model = None
+    last_type_error: Optional[TypeError] = None
+    for dtype_key, include_attn in (
+        ("dtype", True),
+        ("torch_dtype", True),
+        ("dtype", False),
+        ("torch_dtype", False),
+    ):
+        try:
+            model = _load_florence(dtype_key, include_attn=include_attn)
+            break
+        except TypeError as exc:
+            last_type_error = exc
+            continue
+    if model is None:
+        raise last_type_error or TypeError("Failed loading Florence-2 model.")
     if is_stop_requested(stop_event):
         raise InferenceCancelledError("Florence-2 model loading cancelled.")
     model = model.to(device).eval()

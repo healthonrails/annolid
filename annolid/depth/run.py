@@ -13,7 +13,6 @@ import tempfile
 
 import cv2
 import imageio
-import matplotlib
 import numpy as np
 import torch
 
@@ -28,6 +27,7 @@ from annolid.utils.safe_torch_load import safe_torch_load
 
 from .download_weights import ensure_checkpoints
 from .utils import save_video
+from .utils.dc_utils import _colorize_depth_inferno_rgb
 from .video_depth_anything import VideoDepthAnything as BatchVideoDepthAnything
 from .video_depth_anything.video_depth_stream import (
     VideoDepthAnything as StreamingVideoDepthAnything,
@@ -35,15 +35,13 @@ from .video_depth_anything.video_depth_stream import (
 
 
 def _get_colormap(name: str):
+    """Return a Matplotlib colormap lazily without relying on deprecated ``cm.get_cmap``."""
+    import matplotlib
+
     colormaps = getattr(matplotlib, "colormaps", None)
     if colormaps is not None and hasattr(colormaps, "get_cmap"):
         return colormaps.get_cmap(name)
     return matplotlib.cm.get_cmap(name)
-
-
-_INFERNO_PALETTE = (
-    _get_colormap("inferno")(np.linspace(0.0, 1.0, 256))[:, :3] * 255.0
-).astype(np.uint8)
 
 
 def _depth_display_range(depth: np.ndarray) -> Tuple[float, float]:
@@ -66,25 +64,27 @@ def _colorize_depth_map(
 ) -> Tuple[np.ndarray, float, float]:
     depth = np.asarray(depth_map, dtype=np.float32)
     d_min, d_max = _depth_display_range(depth)
-    depth_clipped = np.clip(depth, d_min, d_max)
+    safe_depth = np.where(np.isfinite(depth), depth, d_min)
+    depth_clipped = np.clip(safe_depth, d_min, d_max)
     normalized = (depth_clipped - d_min) / (d_max - d_min + 1e-9)
+    indices = np.clip(np.round(normalized * 255.0), 0, 255).astype(np.uint8)
     if grayscale:
-        vis = (normalized * 255.0).astype(np.uint8)
-        return np.repeat(vis[..., None], 3, axis=2), d_min, d_max
-    indices = np.clip((normalized * 255.0).round().astype(np.int16), 0, 255).astype(
-        np.uint8
-    )
-    colored = _INFERNO_PALETTE[indices]
+        return np.repeat(indices[..., None], 3, axis=2), d_min, d_max
+    colored = _colorize_depth_inferno_rgb(indices)
     return colored, d_min, d_max
 
 
 def _quantize_depth(depth: np.ndarray) -> Tuple[np.ndarray, float, float]:
-    depth = depth.astype(np.float32)
-    d_min = float(depth.min())
-    d_max = float(depth.max())
+    depth = np.asarray(depth, dtype=np.float32)
+    finite = depth[np.isfinite(depth)]
+    if finite.size == 0:
+        return np.zeros(depth.shape, dtype=np.uint16), 0.0, 1.0
+    d_min = float(finite.min())
+    d_max = float(finite.max())
     if abs(d_max - d_min) < 1e-6:
         d_max = d_min + 1e-6
-    normalized = (depth - d_min) / (d_max - d_min)
+    safe_depth = np.where(np.isfinite(depth), depth, d_min)
+    normalized = (safe_depth - d_min) / (d_max - d_min)
     quantized = np.clip(np.round(normalized * 65535.0), 0, 65535).astype(np.uint16)
     return quantized, d_min, d_max
 
@@ -160,18 +160,22 @@ def _save_depth_frames(
 ) -> List[str]:
     depth_frames_dir = output_dir / "depth_frames"
     depth_frames_dir.mkdir(parents=True, exist_ok=True)
-    flattened = depths.reshape(-1)
-    d_min = float(flattened.min()) if flattened.size else 0.0
-    d_max = float(flattened.max()) if flattened.size else 1.0
-    palette = None if grayscale else _get_colormap("inferno")
+    flattened = np.asarray(depths, dtype=np.float32).reshape(-1)
+    finite = flattened[np.isfinite(flattened)]
+    d_min = float(finite.min()) if finite.size else 0.0
+    d_max = float(finite.max()) if finite.size else 1.0
+    if abs(d_max - d_min) < 1e-6:
+        d_max = d_min + 1e-6
     result_paths: List[str] = []
     for idx, depth in enumerate(depths):
-        normalized = (depth - d_min) / (d_max - d_min + 1e-9)
+        depth_arr = np.asarray(depth, dtype=np.float32)
+        safe_depth = np.where(np.isfinite(depth_arr), depth_arr, d_min)
+        normalized = np.clip((safe_depth - d_min) / (d_max - d_min + 1e-9), 0.0, 1.0)
+        vis = np.clip(np.round(normalized * 255.0), 0, 255).astype(np.uint8)
         if grayscale:
-            vis = (normalized * 255).astype(np.uint8)
             imageio.imwrite(str(depth_frames_dir / f"depth_{idx:05d}.png"), vis)
         else:
-            colored = (palette(normalized)[:, :, :3] * 255).astype(np.uint8)
+            colored = _colorize_depth_inferno_rgb(vis)
             imageio.imwrite(str(depth_frames_dir / f"depth_{idx:05d}.png"), colored)
         result_paths.append(str(depth_frames_dir / f"depth_{idx:05d}.png"))
     return result_paths

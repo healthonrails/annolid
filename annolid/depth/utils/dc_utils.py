@@ -76,8 +76,10 @@ def read_video_frames(
         fps = avg_fps if target_fps <= 0 else float(target_fps)
         stride = max(round(avg_fps / fps) if fps > 0.0 else 1, 1)
         frames_idx = list(range(0, len(vid), stride))
-        if process_length != -1 and process_length < len(frames_idx):
+        if process_length >= 0 and process_length < len(frames_idx):
             frames_idx = frames_idx[:process_length]
+        if not frames_idx:
+            return np.zeros((0, 0, 0, 3), dtype=np.uint8), fps
         frames = vid.get_batch(frames_idx).asnumpy()
         return frames, fps
 
@@ -97,8 +99,10 @@ def read_video_frames(
         collected: list[np.ndarray] = []
         frame_count = 0
         while cap.isOpened():
+            if process_length >= 0 and len(collected) >= process_length:
+                break
             ret, frame = cap.read()
-            if not ret or (process_length > 0 and frame_count >= process_length):
+            if not ret:
                 break
             if frame_count % stride == 0:
                 frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)

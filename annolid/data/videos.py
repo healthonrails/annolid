@@ -875,11 +875,17 @@ def extract_frames(
         return
 
     cap = cv2.VideoCapture(video_file)
+    if not cap.isOpened():
+        cap.release()
+        logger.error("Unable to open video file %s.", video_file)
+        return
+    flow_window_opened = False
     try:
-        n_frames = int(cap.get(7))
-        current_frame_number = int(cap.get(1))
+        n_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        current_frame_number = int(cap.get(cv2.CAP_PROP_POS_FRAMES))
         subtractor = cv2.createBackgroundSubtractorMOG2()
         keeped_frames = []
+        heap_seq = 0
 
         ret, old_frame = cap.read()
         if not ret or old_frame is None:
@@ -912,7 +918,7 @@ def extract_frames(
                 num_frames -= 1
 
         old_mask = (
-            subtractor.apply(old_frame)
+            (subtractor.apply(old_frame) > 127).astype(np.uint8) * 255
             if (algo == "flow" and num_frames != -1)
             else None
         )
@@ -920,11 +926,12 @@ def extract_frames(
         # keeped frame index
         ki = 0
         if algo == "random" and num_frames > 0 and not keep_first_frame:
-            keeped_frames.append((ki, current_frame_number, old_frame))
+            keeped_frames.append((ki, heap_seq, current_frame_number, old_frame))
+            heap_seq += 1
             ki = 1
 
         while ret:
-            frame_number = int(cap.get(1))
+            frame_number = int(cap.get(cv2.CAP_PROP_POS_FRAMES))
             ret, frame = cap.read()
             if not ret or frame is None:
                 break
@@ -938,32 +945,44 @@ def extract_frames(
                 continue
             if algo == "random" and num_frames != -1:
                 if len(keeped_frames) < num_frames:
-                    keeped_frames.append((ki, frame_number, frame))
+                    keeped_frames.append((ki, heap_seq, frame_number, frame))
                 else:
                     j = random.randrange(ki + 1)
                     if j < num_frames:
-                        keeped_frames[j] = (j, frame_number, frame)
+                        keeped_frames[j] = (j, heap_seq, frame_number, frame)
+                heap_seq += 1
                 ki += 1
                 yield progress_percent, f"Processed {ki} frames."
                 continue
             if algo == "flow" and num_frames != -1:
-                mask = subtractor.apply(frame)
+                raw_mask = subtractor.apply(frame)
+                # Exclude MOG2 shadow pixels (value 127) so shadows don't inject spurious edges.
+                mask = (raw_mask > 127).astype(np.uint8) * 255
                 if old_mask is None:
                     old_mask = mask
 
                 out_frame = cv2.bitwise_and(frame, frame, mask=mask)
                 old_out_frame = cv2.bitwise_and(old_frame, old_frame, mask=old_mask)
                 try:
-                    out_frame = cv2.cvtColor(out_frame, cv2.COLOR_BGR2GRAY)
-                    old_out_frame = cv2.cvtColor(old_out_frame, cv2.COLOR_BGR2GRAY)
+                    from annolid.motion.optical_flow import (
+                        compute_optical_flow_field,
+                        flow_polar_to_hsv_bgr,
+                    )
 
-                    flow = cv2.calcOpticalFlowFarneback(
-                        old_out_frame, out_frame, None, 0.5, 3, 15, 3, 5, 1.2, 0
+                    flow = compute_optical_flow_field(
+                        old_out_frame,
+                        out_frame,
+                        prefer_cuda=False,
+                        use_umat=False,
+                        farneback_pyr_scale=0.5,
+                        farneback_levels=3,
+                        farneback_winsize=15,
+                        farneback_iterations=3,
+                        farneback_poly_n=5,
+                        farneback_poly_sigma=1.2,
                     )
 
                     if show_flow:
-                        from annolid.motion.optical_flow import flow_polar_to_hsv_bgr
-
                         mag, ang = cv2.cartToPolar(flow[..., 0], flow[..., 1])
                         rgb = flow_polar_to_hsv_bgr(mag, ang, angle_in_degrees=False)
                     else:
@@ -977,15 +996,16 @@ def extract_frames(
                     )
                     progress_msg = f"processing frame {frame_number}, the diff to prev frame is {q_score}."
 
+                    heap_entry = (q_score, heap_seq, frame_number, frame)
+                    heap_seq += 1
                     if len(keeped_frames) < num_frames:
-                        heapq.heappush(keeped_frames, ((q_score, frame_number, frame)))
+                        heapq.heappush(keeped_frames, heap_entry)
                     else:
-                        heapq.heappushpop(
-                            keeped_frames, ((q_score, frame_number, frame))
-                        )
+                        heapq.heappushpop(keeped_frames, heap_entry)
 
                     if show_flow:
                         cv2.imshow("Frame", rgb)
+                        flow_window_opened = True
                     yield progress_percent, progress_msg
                 except Exception as exc:
                     logger.warning(
@@ -1001,10 +1021,10 @@ def extract_frames(
                     break
 
         if not keeped_frames and num_frames > 0 and not keep_first_frame:
-            keeped_frames.append((0, current_frame_number, old_frame))
+            keeped_frames.append((0, heap_seq, current_frame_number, old_frame))
 
         for kf in keeped_frames:
-            s, f, p = kf
+            s, _seq, f, p = kf
             out_img = f"{out_dir}{os.sep}{video_name}_{f:08}_{s}.png"
             cv2.imwrite(out_img, p)
             # default mask rcnn prediction if select less than 5 frames
@@ -1017,14 +1037,13 @@ def extract_frames(
                     _maskrcnn_inference.predict_mask_to_labelme(out_img, 0.7)
                 except Exception as exc:
                     logger.error(
-                        "Auto mask prediction requires torch/torchvision. Please install: "
-                        "pip install torch==1.8.0 torchvision==0.9.0 torchaudio==0.8.0 "
-                        "(error: %s)",
+                        "Auto mask prediction requires PyTorch + torchvision "
+                        "(install with `pip install 'annolid[ml]'`; error: %s)",
                         exc,
                     )
     finally:
         cap.release()
-        if show_flow:
+        if flow_window_opened:
             cv2.destroyAllWindows()
     yield 100, f"Done. Frames located at {out_dir}"
 

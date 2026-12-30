@@ -1071,7 +1071,12 @@ def test_sandbox_fail_closed_file_cap_and_allowed_read_roots_scoping(tmp_path: P
         is not None
     )
 
-    mgr = CodingHarnessManager(invoke_turn=lambda **kwargs: ("", "ok"))
+    from annolid.core.agent.session_manager import AgentSessionManager
+
+    mgr = CodingHarnessManager(
+        invoke_turn=lambda **kwargs: ("", "ok"),
+        session_manager=AgentSessionManager(sessions_dir=tmp_path / "sessions"),
+    )
     tool = DelegateToAgentTool(manager=mgr, workspace=ws, allowed_read_roots=[extra_ro])
     poll_tool = CodingSessionPollTool(
         manager=mgr, workspace=ws, allowed_read_roots=[extra_ro]

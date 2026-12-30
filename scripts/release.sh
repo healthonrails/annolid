@@ -61,8 +61,8 @@ done
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 cd "$REPO_ROOT"
 
-if ! git diff --quiet || ! git diff --cached --quiet; then
-  echo "Git worktree is not clean. Commit/stash changes first." >&2
+if [[ -n "$(git status --porcelain)" ]]; then
+  echo "Git worktree is not clean (modified, staged, or untracked files present). Commit/stash/clean changes first." >&2
   exit 1
 fi
 

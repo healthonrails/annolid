@@ -127,9 +127,16 @@ def configure_logging(
 
     if enable_file_logging:
         try:
+            from logging.handlers import RotatingFileHandler
+
             log_path = resolve_path(log_file) if log_file else _default_log_file_path()
             log_path.parent.mkdir(parents=True, exist_ok=True)
-            file_handler = logging.FileHandler(log_path)
+            file_handler = RotatingFileHandler(
+                log_path,
+                maxBytes=10 * 1024 * 1024,
+                backupCount=5,
+                encoding="utf-8",
+            )
             file_handler.setFormatter(
                 logging.Formatter(
                     "%(asctime)s [%(levelname)s] %(module)s:%(funcName)s:%(lineno)d - %(message)s"

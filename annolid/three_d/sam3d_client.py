@@ -76,18 +76,23 @@ def sam3d_available(cfg: Sam3DClientConfig, mode: str = "auto") -> Sam3DAvailabi
         return Sam3DAvailability(ok=probe[0], reason=probe[1], mode="subprocess")
 
     # In-process probe: verify torch and SAM 3D inference module availability
+    added_paths: list[str] = []
     try:
         importlib.import_module("torch")
         repo_dir = cfg.repo_path
         notebook_dir = cfg.repo_path / "notebook"
-        if str(repo_dir) not in sys.path:
-            sys.path.insert(0, str(repo_dir))
-        if str(notebook_dir) not in sys.path:
-            sys.path.insert(0, str(notebook_dir))
+        for p_str in (str(repo_dir), str(notebook_dir)):
+            if p_str not in sys.path:
+                sys.path.insert(0, p_str)
+                added_paths.append(p_str)
         importlib.import_module("inference")  # type: ignore
         return Sam3DAvailability(ok=True, mode="inprocess")
     except Exception as exc:  # pragma: no cover - probe depends on external pkg
         return Sam3DAvailability(ok=False, reason=str(exc), mode="inprocess")
+    finally:
+        for p_str in added_paths:
+            while p_str in sys.path:
+                sys.path.remove(p_str)
 
 
 def _probe_subprocess(cfg: Sam3DClientConfig) -> tuple[bool, Optional[str]]:

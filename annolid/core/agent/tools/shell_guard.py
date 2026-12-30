@@ -45,11 +45,17 @@ SENSITIVE_ENV_EXACT: frozenset[str] = frozenset(
         "ANNOLID_UPDATE_SIGNING_KEY",
         "ANTIGRAVITY_CSRF_TOKEN",
         "ANTIGRAVITY_LS_ADDRESS",
+        "APIKEY",
         "AWS_ACCESS_KEY_ID",
         "AWS_SECRET_ACCESS_KEY",
         "AWS_SESSION_TOKEN",
+        "DATABASE_URL",
+        "DOCKER_HOST",
         "GH_TOKEN",
         "GITHUB_TOKEN",
+        "KUBECONFIG",
+        "PGPASSWORD",
+        "SSH_AUTH_SOCK",
     }
 )
 
@@ -248,7 +254,16 @@ def build_sanitized_env(
             continue
         sanitized[key] = value
     if workspace_root is not None:
+        ws_resolved = Path(workspace_root).expanduser().resolve()
         sanitized["HOME"] = str(workspace_root)
+        raw_runs_root = sanitized.get("ANNOLID_RUNS_ROOT")
+        if raw_runs_root:
+            try:
+                rr = Path(raw_runs_root).expanduser().resolve()
+                if not is_within_root(rr, ws_resolved):
+                    sanitized.pop("ANNOLID_RUNS_ROOT", None)
+            except OSError:
+                sanitized.pop("ANNOLID_RUNS_ROOT", None)
     return sanitized
 
 

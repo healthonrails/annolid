@@ -313,17 +313,70 @@ jobs:
           fi
 
           cat > "${EVAL_TMP}/agent_eval_traces.jsonl" <<'JSONL'
-          {"trace_id":"track_qc","user_message":"run track qc","expected_substring":"track_qc"}
-          {"trace_id":"kinematics","user_message":"compute kinematics","expected_substring":"kinematics"}
+          {"trace_id":"track_qc_route","user_message":"audit tracking csv with track qc","expected_substring":"annolid_track_qc"}
+          {"trace_id":"kinematics_route","user_message":"compute calibrated kinematics speed and distance","expected_substring":"annolid_kinematics"}
+          {"trace_id":"delegate_route","user_message":"delegate a read-only code review to codex","expected_substring":"delegate_to_agent"}
           JSONL
           cat > "${EVAL_TMP}/agent_eval_baseline.jsonl" <<'JSONL'
-          {"trace_id":"track_qc","content":"track_qc report ready"}
-          {"trace_id":"kinematics","content":"kinematics report ready"}
+          {"trace_id":"track_qc_route","content":"annolid_track_qc"}
+          {"trace_id":"kinematics_route","content":"annolid_kinematics"}
+          {"trace_id":"delegate_route","content":"delegate_to_agent"}
           JSONL
-          cat > "${EVAL_TMP}/agent_eval_candidate.jsonl" <<'JSONL'
-          {"trace_id":"track_qc","content":"track_qc report ready"}
-          {"trace_id":"kinematics","content":"kinematics report ready"}
-          JSONL
+          python - "${EVAL_TMP}/agent_eval_traces.jsonl" "${EVAL_TMP}/agent_eval_candidate.jsonl" <<'PY'
+          import json, sys
+          from pathlib import Path
+          from annolid.core.agent.tool_selector import (
+              compile_tool_index,
+              select_default_tool_definitions,
+              select_relevant_tool_definitions,
+          )
+          from annolid.core.agent.tools.policy import (
+              _apply_high_risk_guards,
+              classify_destructive_tool_call,
+          )
+
+          traces = [
+              json.loads(line)
+              for line in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
+              if line.strip()
+          ]
+          catalog = [
+              {"type": "function", "function": {"name": name, "description": desc, "parameters": {"type": "object", "properties": {}}}}
+              for name, desc in [
+                  ("annolid_track_qc", "Audit multi-animal tracking CSV with track QC"),
+                  ("annolid_kinematics", "Compute calibrated trajectory kinematics speed and distance"),
+                  ("delegate_to_agent", "Delegate a code review or task to an external coding agent like codex"),
+                  ("read_file", "Read a file"),
+                  ("web_search", "Search the web"),
+              ]
+          ]
+          reg_names = {s["function"]["name"] for s in catalog}
+          tool_index = compile_tool_index(catalog)
+          default_tools = select_default_tool_definitions(catalog, max_tools=2)
+          # Verify security policy guard invariants fail closed.
+          guarded = _apply_high_risk_guards(
+              allowed={"delegate_to_agent", "email"}, explicit_high_risk_intent=False
+          )
+          assert "delegate_to_agent" not in guarded
+          assert classify_destructive_tool_call("exec", {"command": "rm -rf /"}) is not None
+
+          out_lines = []
+          for tr in traces:
+              selected = select_relevant_tool_definitions(
+                  all_tool_definitions=catalog,
+                  tool_index=tool_index,
+                  default_tool_definitions=default_tools,
+                  user_message_text=tr["user_message"],
+                  messages=[],
+                  registered_tool_names=reg_names,
+                  max_selected_tools=3,
+              )
+              names = [s["function"]["name"] for s in selected]
+              out_lines.append(
+                  json.dumps({"trace_id": tr["trace_id"], "content": ",".join(names)})
+              )
+          Path(sys.argv[2]).write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+          PY
           annolid-run agent eval run \
             --traces "${EVAL_TMP}/agent_eval_traces.jsonl" \
             --baseline-responses "${EVAL_TMP}/agent_eval_baseline.jsonl" \
@@ -363,6 +416,7 @@ jobs:
           WORK_DIR="$(mktemp -d)"
           trap 'rm -rf "${WORK_DIR}"' EXIT
           AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${GITHUB_TOKEN}" | base64 -w0)"
+          echo "::add-mask::${AUTH_HEADER}"
           REPO_URL="https://github.com/${REPO}.git"
 
           if git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" \

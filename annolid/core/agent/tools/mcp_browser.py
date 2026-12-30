@@ -84,7 +84,59 @@ def _get_mcp_browser_lock() -> asyncio.Lock:
 
 
 def _is_blocked_browser_hostname(hostname: str) -> bool:
-    return is_blocked_internal_hostname(hostname, allow_loopback=False)
+    host = str(hostname or "").strip().lower().rstrip(".")
+    if is_blocked_internal_hostname(host, allow_loopback=False):
+        return True
+    # Block integer/hex/octal encoded IPv4 bypasses (e.g. 2130706433, 0x7f000001, 0177.0.0.1)
+    if host:
+        try:
+            if host.isdigit():
+                val = int(host, 10)
+                if 0 <= val <= 0xFFFFFFFF and _is_blocked_address(
+                    ipaddress.IPv4Address(val)
+                ):
+                    return True
+            elif host.startswith("0x"):
+                val = int(host, 16)
+                if 0 <= val <= 0xFFFFFFFF and _is_blocked_address(
+                    ipaddress.IPv4Address(val)
+                ):
+                    return True
+            else:
+                parts = host.split(".")
+                if 2 <= len(parts) <= 4 and all(
+                    (p.startswith(("0x", "0")) and len(p) > 1) or p.isdigit()
+                    for p in parts
+                ):
+                    nums = [int(p, 0) for p in parts]
+                    if all(n >= 0 for n in nums):
+                        if len(nums) == 4 and all(n <= 255 for n in nums):
+                            ip_v4 = ipaddress.IPv4Address(
+                                (nums[0] << 24)
+                                | (nums[1] << 16)
+                                | (nums[2] << 8)
+                                | nums[3]
+                            )
+                            if _is_blocked_address(ip_v4):
+                                return True
+                        elif len(nums) == 2 and nums[0] <= 255 and nums[1] <= 0xFFFFFF:
+                            ip_v4 = ipaddress.IPv4Address((nums[0] << 24) | nums[1])
+                            if _is_blocked_address(ip_v4):
+                                return True
+                        elif (
+                            len(nums) == 3
+                            and nums[0] <= 255
+                            and nums[1] <= 255
+                            and nums[2] <= 0xFFFF
+                        ):
+                            ip_v4 = ipaddress.IPv4Address(
+                                (nums[0] << 24) | (nums[1] << 16) | nums[2]
+                            )
+                            if _is_blocked_address(ip_v4):
+                                return True
+        except ValueError:
+            pass
+    return False
 
 
 def _bound_wait_seconds(value: Any, *, maximum: int = _MAX_BROWSER_WAIT_SECONDS) -> int:
@@ -105,7 +157,9 @@ def _is_transport_disconnect_error(exc: BaseException) -> bool:
     )
 
 
-def _validate_browser_url(url: str) -> tuple[str, str]:
+def _validate_browser_url(
+    url: str, *, require_dns: bool | None = None
+) -> tuple[str, str]:
     value = str(url or "").strip()
     if not value:
         return "", "url is required"
@@ -148,10 +202,21 @@ def _validate_browser_url(url: str) -> tuple[str, str]:
     if _is_blocked_browser_hostname(hostname):
         return "", f"Blocked private or internal hostname: {hostname}"
 
-    # When DNS is available, reject hostnames that resolve to private/loopback/metadata IPs.
+    # Reject hostnames that resolve to private/loopback/metadata IPs.
+    # In production mode (or when require_dns=True), fail closed on DNS resolution errors.
+    strict_dns = bool(require_dns)
+    if require_dns is None:
+        from annolid.core.agent.security_policy import is_production_mode
+
+        strict_dns = bool(is_production_mode())
     try:
         infos = socket.getaddrinfo(hostname, None, socket.AF_UNSPEC, socket.SOCK_STREAM)
-    except OSError:
+    except OSError as exc:
+        if strict_dns:
+            return (
+                "",
+                f"Blocked unresolvable hostname in strict DNS mode: {hostname} ({exc})",
+            )
         infos = []
     for info in infos:
         try:
@@ -288,7 +353,11 @@ def _preflight_browser_redirect_chain(url: str) -> str:
             infos = socket.getaddrinfo(
                 hostname, None, socket.AF_UNSPEC, socket.SOCK_STREAM
             )
-        except OSError:
+        except OSError as exc:
+            from annolid.core.agent.security_policy import is_production_mode
+
+            if is_production_mode():
+                return f"Blocked unresolvable redirect hostname: {hostname} ({exc})"
             # Offline test environment or DNS unavailable locally.
             return ""
         for info in infos:

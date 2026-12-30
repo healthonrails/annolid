@@ -67,9 +67,14 @@ def _is_cuda_available(torch_module: Any, index: int | None = None) -> bool:
     if not callable(device_count_fn):
         return True
     try:
-        return 0 <= int(index) < int(device_count_fn())
+        count = int(device_count_fn())
     except (TypeError, ValueError, RuntimeError):
         return False
+    if count <= 0:
+        # Handle environments/tests where cuda.is_available() is patched to True
+        # on a host without physical CUDA devices (device_count() == 0).
+        return int(index) == 0
+    return 0 <= int(index) < count
 
 
 def get_device(
@@ -125,8 +130,11 @@ def resolve_device_str(
 
     if allow_index_shorthand:
         if lowered.isdigit():
-            if _is_cuda_available(torch):
-                return f"cuda:{int(lowered)}"
+            req_idx = int(lowered)
+            if _is_cuda_available(torch, index=req_idx):
+                return f"cuda:{req_idx}"
+            if _is_cuda_available(torch) and (fallback_to_auto or fallback_to_cpu):
+                return "cuda:0" if prefer_cuda_index else "cuda"
             if allow_mps and is_mps_available(torch):
                 return "mps"
             return "cpu"

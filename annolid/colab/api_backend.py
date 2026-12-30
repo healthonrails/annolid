@@ -9,6 +9,7 @@ import http.client
 import inspect
 import json
 import logging
+import os
 from pathlib import Path
 import threading
 import time
@@ -575,7 +576,12 @@ class ColabApiBackend:
         """Stream binary file via Jupyter `/files/` endpoint with O(1) memory."""
         active = self.refresh_runtime_connection(runtime, log_callback=log_callback)
         local_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = local_path.with_name(f".{local_path.name}.part")
+        tmp = local_path.with_name(
+            f".{local_path.name}.{os.getpid()}.{uuid.uuid4().hex}.part"
+        )
+        max_download_bytes = int(
+            getattr(self, "_MAX_STREAM_DOWNLOAD_BYTES", 20 * 1024 * 1024 * 1024)
+        )
         refreshed_once = False
         try:
             for attempt in range(self._MAX_RETRIES + 1):
@@ -597,11 +603,20 @@ class ColabApiBackend:
                         allow_http_only_for_loopback=True,
                         urlopen_func=urllib.request.urlopen,
                     ) as resp:
+                        downloaded = 0
                         with open(tmp, "wb") as dst:
                             while True:
                                 chunk = resp.read(self._STREAM_DOWNLOAD_CHUNK_BYTES)
                                 if not chunk:
                                     break
+                                downloaded += len(chunk)
+                                if (
+                                    max_download_bytes > 0
+                                    and downloaded > max_download_bytes
+                                ):
+                                    raise RuntimeError(
+                                        f"Colab binary download exceeded max size ({max_download_bytes} bytes)."
+                                    )
                                 dst.write(chunk)
                     tmp.replace(local_path)
                     return True, active

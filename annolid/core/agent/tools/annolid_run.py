@@ -259,6 +259,7 @@ class AnnolidRunTool(FunctionTool):
             "--cooccurrence-csv",
             "--create",
             "--csv-out",
+            "--csv-output-dir",
             "--csv-report",
             "--disagreements-csv",
             "--ethogram-svg",
@@ -276,10 +277,12 @@ class AnnolidRunTool(FunctionTool):
             "--json-out",
             "--json-report",
             "--key-out",
+            "--labeled-data",
             "--latency-csv",
             "--markdown-report",
             "--mask-out",
             "--merged-out",
+            "--metrics-json",
             "--ndjson-out",
             "--out",
             "--out-csv",
@@ -287,12 +290,14 @@ class AnnolidRunTool(FunctionTool):
             "--out-html",
             "--out-json",
             "--out-md",
+            "--out-ndjson",
             "--out-pdf",
             "--out-svg",
             "--out-video",
             "--output",
             "--output-csv",
             "--output-dir",
+            "--output-json",
             "--output-prefix",
             "--output-root",
             "--output-video",
@@ -307,9 +312,12 @@ class AnnolidRunTool(FunctionTool):
             "--report-out",
             "--review-csv",
             "--runs-root",
+            "--save-csv",
             "--save-dir",
+            "--save-video",
             "--sdis-out",
             "--sequences-out",
+            "--split-dir",
             "--srt-out",
             "--subjects-csv",
             "--summary-csv",
@@ -325,6 +333,7 @@ class AnnolidRunTool(FunctionTool):
             "--transitions-svg",
             "--update",
             "--video-out",
+            "--write-mapping-template",
             "--write-pose-schema",
             "--write-spec",
             "--xlsx-out",
@@ -341,6 +350,7 @@ class AnnolidRunTool(FunctionTool):
             "--comparisons-csv",
             "--cooccurrence-csv",
             "--csv-out",
+            "--csv-output-dir",
             "--csv-report",
             "--dataset-root",
             "--disagreements-csv",
@@ -356,10 +366,12 @@ class AnnolidRunTool(FunctionTool):
             "--json-out",
             "--json-report",
             "--key-out",
+            "--labeled-data",
             "--latency-csv",
             "--markdown-report",
             "--mask-out",
             "--merged-out",
+            "--metrics-json",
             "--models-dir",
             "--ndjson-out",
             "--out",
@@ -368,12 +380,14 @@ class AnnolidRunTool(FunctionTool):
             "--out-html",
             "--out-json",
             "--out-md",
+            "--out-ndjson",
             "--out-pdf",
             "--out-svg",
             "--out-video",
             "--output",
             "--output-csv",
             "--output-dir",
+            "--output-json",
             "--output-prefix",
             "--output-root",
             "--output-video",
@@ -388,10 +402,13 @@ class AnnolidRunTool(FunctionTool):
             "--results-dir",
             "--review-csv",
             "--runs-root",
+            "--save-csv",
             "--save-dir",
+            "--save-video",
             "--sdis-out",
             "--sequences-out",
             "--spec-path",
+            "--split-dir",
             "--srt-out",
             "--store-path",
             "--subjects-csv",
@@ -407,6 +424,7 @@ class AnnolidRunTool(FunctionTool):
             "--transitions-sig-csv",
             "--transitions-svg",
             "--video-out",
+            "--write-mapping-template",
             "--xlsx-out",
             "--yaml-out",
         }
@@ -420,6 +438,7 @@ class AnnolidRunTool(FunctionTool):
             "--calibration",
             "--captions",
             "--checkpoint",
+            "--checkpoint-path",
             "--config",
             "--connectome",
             "--credentials",
@@ -430,6 +449,9 @@ class AnnolidRunTool(FunctionTool):
             "--file",
             "--from-doc",
             "--gt-labelme-dir",
+            "--image",
+            "--index-file",
+            "--init-weights",
             "--input",
             "--inputs",
             "--manifest",
@@ -448,9 +470,16 @@ class AnnolidRunTool(FunctionTool):
             "--source",
             "--source-dir",
             "--spec",
+            "--teacher-weights",
             "--token",
+            "--tracker",
+            "--train-csv",
+            "--train-video",
             "--video",
             "--video-dir",
+            "--video-folder",
+            "--visual-prompts",
+            "--visual-prompts-labelme",
             "--weights",
             "--workspace",
             "--zone-file",
@@ -583,6 +612,7 @@ class AnnolidRunTool(FunctionTool):
             argv,
             working_dir,
             allow_mutation,
+            allowed_dir=self._allowed_dir,
         )
 
     def _normalize_argv(self, command: Any, argv: Any) -> list[str]:
@@ -903,11 +933,33 @@ class AnnolidRunTool(FunctionTool):
                         )
                     )
                 if matched_write is not None:
+                    write_val = ""
                     if has_eq:
-                        _check_candidate(inline_val, write_target=True)
+                        write_val = inline_val
                     elif idx + 1 < len(tokens) and not tokens[idx + 1].startswith("-"):
-                        _check_candidate(tokens[idx + 1], write_target=True)
+                        write_val = tokens[idx + 1]
                         idx += 1
+                    if write_val:
+                        _check_candidate(write_val, write_target=True)
+                        # Handle abbreviated flags like --da/--dat/--co that collide with
+                        # write-flag prefixes (--dataset-root, --comparisons-csv) yet still
+                        # resolve to --data/--config in argparse on train/predict subcommands.
+                        if self._matches_specific_long_flag(
+                            flag_low, "--data", has_eq=has_eq
+                        ) or self._matches_specific_long_flag(
+                            flag_low,
+                            "--config",
+                            exact_exclusions=self._EXACT_SAFE_READ_PREFIXES,
+                            has_eq=has_eq,
+                        ):
+                            self._inspect_dataset_or_config_arg(
+                                write_val,
+                                is_data_flag=self._matches_specific_long_flag(
+                                    flag_low, "--data", has_eq=has_eq
+                                ),
+                                base_dir=base_dir,
+                                check_candidate=_check_candidate,
+                            )
                 elif matched_read is not None:
                     write_ws = (
                         self._matches_specific_long_flag(
@@ -934,6 +986,13 @@ class AnnolidRunTool(FunctionTool):
                         )
                         and subcommand == "import-deeplabcut-training-data"
                     )
+                    write_index_file = self._matches_specific_long_flag(
+                        flag_low, "--index-file", has_eq=has_eq
+                    ) and subcommand in {
+                        "collect-labels",
+                        "import-deeplabcut-training-data",
+                        "import-pose",
+                    }
                     if has_eq:
                         val_to_check = inline_val
                     elif idx + 1 < len(tokens) and not tokens[idx + 1].startswith("-"):
@@ -968,27 +1027,115 @@ class AnnolidRunTool(FunctionTool):
                         _check_candidate(
                             val_to_check,
                             write_target=(
-                                write_ws or write_cache or write_bib or write_source_dir
+                                write_ws
+                                or write_cache
+                                or write_bib
+                                or write_source_dir
+                                or write_index_file
                             ),
                         )
                         is_run_cfg = self._matches_specific_long_flag(
                             flag_low, "--run-config", has_eq=has_eq
                         )
-                        is_data_yaml = self._matches_specific_long_flag(
+                        is_data_flag = self._matches_specific_long_flag(
                             flag_low, "--data", has_eq=has_eq
-                        ) and val_to_check.lower().endswith((".yaml", ".yml"))
-                        is_cfg_yaml = self._matches_specific_long_flag(
+                        )
+                        is_cfg_flag = self._matches_specific_long_flag(
                             flag_low,
                             "--config",
                             exact_exclusions=self._EXACT_SAFE_READ_PREFIXES,
                             has_eq=has_eq,
-                        ) and val_to_check.lower().endswith((".yaml", ".yml"))
-                        if is_run_cfg or is_data_yaml or is_cfg_yaml:
-                            self._validate_run_config_yaml_paths(
+                        )
+                        is_index_flag = self._matches_specific_long_flag(
+                            flag_low, "--index-file", has_eq=has_eq
+                        )
+                        if is_run_cfg or is_data_flag or is_cfg_flag:
+                            self._inspect_dataset_or_config_arg(
                                 val_to_check,
+                                is_data_flag=is_data_flag,
                                 base_dir=base_dir,
                                 check_candidate=_check_candidate,
                             )
+                        elif is_index_flag and not write_index_file:
+                            idx_cand = Path(val_to_check).expanduser()
+                            idx_resolved = (
+                                idx_cand
+                                if idx_cand.is_absolute()
+                                else (base_dir / idx_cand)
+                            ).resolve()
+                            if idx_resolved.is_file():
+                                self._validate_split_manifest_file(
+                                    idx_resolved,
+                                    yaml_base_root=idx_resolved.parent,
+                                    check_candidate=_check_candidate,
+                                )
+                elif (
+                    self._matches_specific_long_flag(flag_low, "--name", has_eq=has_eq)
+                    or self._matches_specific_long_flag(
+                        flag_low, "--run-name", has_eq=has_eq
+                    )
+                    or self._matches_specific_long_flag(
+                        flag_low, "--report-basename", has_eq=has_eq
+                    )
+                ):
+                    seg_val = inline_val if has_eq else None
+                    if seg_val is None and idx + 1 < len(tokens):
+                        nxt = tokens[idx + 1]
+                        if not nxt.startswith("-"):
+                            seg_val = nxt
+                            idx += 1
+                    if seg_val:
+                        seg_clean = str(seg_val).strip()
+                        if (
+                            "/" in seg_clean
+                            or "\\" in seg_clean
+                            or ".." in Path(seg_clean).parts
+                            or Path(seg_clean).is_absolute()
+                        ):
+                            raise ValueError(
+                                f"Unsafe {flag_low} value (must be a single name without path separators or '..'): {seg_val!r}"
+                            )
+                elif self._matches_specific_long_flag(
+                    flag_low, "--override", has_eq=has_eq
+                ):
+                    override_val = inline_val if has_eq else None
+                    if override_val is None and idx + 1 < len(tokens):
+                        nxt = tokens[idx + 1]
+                        if not nxt.startswith("-"):
+                            override_val = nxt
+                            idx += 1
+                    if override_val and "=" in override_val:
+                        ov_k, ov_v = override_val.split("=", 1)
+                        ov_key = ov_k.strip().lower().replace("-", "_")
+                        ov_val = ov_v.strip()
+                        if ov_key == "cfg":
+                            raise ValueError(
+                                f"Refusing --override cfg=... inside sandboxed execution: {override_val!r}"
+                            )
+                        if ov_val:
+                            if ov_key in self._RUN_CONFIG_WRITE_KEYS:
+                                _check_candidate(ov_val, write_target=True)
+                            elif ov_key == "name":
+                                if (
+                                    "/" in ov_val
+                                    or "\\" in ov_val
+                                    or ".." in Path(ov_val).parts
+                                    or Path(ov_val).is_absolute()
+                                ):
+                                    raise ValueError(
+                                        f"Unsafe --override name value: {ov_val!r}"
+                                    )
+                            elif (
+                                ov_key in self._RUN_CONFIG_READ_KEYS
+                                or self._is_path_like_value(ov_val)
+                            ):
+                                _check_candidate(ov_val, write_target=False)
+                                if ov_val.lower().endswith((".yaml", ".yml")):
+                                    self._validate_run_config_yaml_paths(
+                                        ov_val,
+                                        base_dir=base_dir,
+                                        check_candidate=_check_candidate,
+                                    )
                 elif has_eq and self._is_path_like_value(inline_val):
                     _check_candidate(inline_val, write_target=False)
                 idx += 1
@@ -1013,6 +1160,7 @@ class AnnolidRunTool(FunctionTool):
             flag_pairs=flag_pairs,
             base_dir=base_dir,
             check_candidate=_check_candidate,
+            allow_mutation=allow_mutation,
         )
 
     def _validate_positional_write_targets(
@@ -1080,9 +1228,29 @@ class AnnolidRunTool(FunctionTool):
         flag_pairs: Sequence[tuple[str, bool]],
         base_dir: Path,
         check_candidate: Any,
+        allow_mutation: bool = False,
     ) -> None:
         """Enforce indirect and host-global path boundaries for specialized subcommands."""
         _check_candidate = check_candidate
+
+        if subcommand == "annotations":
+            ann_action = non_flag[1].lower() if len(non_flag) >= 2 else ""
+            if ann_action == "split" and len(non_flag) >= 3:
+                _check_candidate(non_flag[2], write_target=False)
+                self._inspect_dataset_or_config_arg(
+                    non_flag[2],
+                    is_data_flag=True,
+                    base_dir=base_dir,
+                    check_candidate=_check_candidate,
+                )
+        elif subcommand == "doctor" and len(non_flag) >= 2:
+            _check_candidate(non_flag[1], write_target=False)
+            self._inspect_dataset_or_config_arg(
+                non_flag[1],
+                is_data_flag=True,
+                base_dir=base_dir,
+                check_candidate=_check_candidate,
+            )
 
         if subcommand == "model-zoo":
             zoo_action = non_flag[1].lower() if len(non_flag) >= 2 else ""
@@ -1387,10 +1555,18 @@ class AnnolidRunTool(FunctionTool):
             "output_root",
             "output_prefix",
             "output_csv",
+            "output_json",
             "json_out",
             "csv_out",
+            "csv_output_dir",
+            "labeled_data",
+            "metrics_json",
+            "out_ndjson",
+            "save_csv",
+            "split_dir",
             "store_path",
             "models_dir",
+            "write_mapping_template",
         }
     )
     _RUN_CONFIG_READ_KEYS = frozenset(
@@ -1433,8 +1609,245 @@ class AnnolidRunTool(FunctionTool):
             "test_csv",
             "label_dir",
             "images_dir",
+            "image_root",
+            "images",
+            "cfg",
+            "model",
+            "tracker",
+            "visual_prompts",
+            "visual_prompts_labelme",
         }
     )
+
+    def _inspect_dataset_or_config_arg(
+        self,
+        raw_val: str,
+        *,
+        is_data_flag: bool,
+        base_dir: Path,
+        check_candidate: Any,
+    ) -> None:
+        cand = Path(str(raw_val or "").strip()).expanduser()
+        resolved = (cand if cand.is_absolute() else (base_dir / cand)).resolve()
+        if resolved.is_file():
+            self._validate_run_config_yaml_paths(
+                str(resolved),
+                base_dir=base_dir,
+                check_candidate=check_candidate,
+            )
+            return
+        if is_data_flag and resolved.is_dir():
+            for spec_name in (
+                "data.yaml",
+                "dataset.yaml",
+                "YOLO_dataset/data.yaml",
+                "coco_spec.yaml",
+                "labelme_spec.yaml",
+            ):
+                spec_file = resolved / spec_name
+                if spec_file.is_file() or spec_file.is_symlink():
+                    check_candidate(str(spec_file), write_target=False)
+                    self._validate_run_config_yaml_paths(
+                        str(spec_file),
+                        base_dir=base_dir,
+                        check_candidate=check_candidate,
+                    )
+            try:
+                from annolid.datasets.coco import build_coco_spec_from_dataset_path
+
+                inferred_coco = build_coco_spec_from_dataset_path(resolved)
+            except Exception:
+                inferred_coco = None
+            if isinstance(inferred_coco, dict):
+                coco_base = resolved
+                raw_path = str(inferred_coco.get("path") or "").strip()
+                if raw_path:
+                    p_cand = Path(raw_path).expanduser()
+                    coco_base = (
+                        p_cand.resolve()
+                        if p_cand.is_absolute()
+                        else (resolved / p_cand).resolve()
+                    )
+                    check_candidate(str(coco_base), write_target=False)
+                raw_img_root = str(
+                    inferred_coco.get("image_root") or inferred_coco.get("images") or ""
+                ).strip()
+                if raw_img_root:
+                    ir_cand = Path(raw_img_root).expanduser()
+                    ir_res = (
+                        ir_cand.resolve()
+                        if ir_cand.is_absolute()
+                        else (coco_base / ir_cand).resolve()
+                    )
+                    check_candidate(str(ir_res), write_target=False)
+                for split in ("train", "val", "test"):
+                    sval = inferred_coco.get(split)
+                    if isinstance(sval, str) and sval.strip():
+                        sc = Path(sval.strip()).expanduser()
+                        sr = (
+                            sc.resolve()
+                            if sc.is_absolute()
+                            else (coco_base / sc).resolve()
+                        )
+                        check_candidate(str(sr), write_target=False)
+
+    @staticmethod
+    def _validate_labelme_json_image_path(
+        json_path: Path, *, check_candidate: Any
+    ) -> None:
+        if not json_path.is_file():
+            return
+        try:
+            payload = json.loads(json_path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(payload, dict):
+            return
+        raw_img = payload.get("imagePath")
+        if not isinstance(raw_img, str) or not raw_img.strip():
+            return
+        img_cand = Path(raw_img.strip().replace("\\", "/")).expanduser()
+        img_res = (
+            img_cand.resolve()
+            if img_cand.is_absolute()
+            else (json_path.parent / img_cand).resolve()
+        )
+        check_candidate(str(img_res), write_target=False)
+
+    @classmethod
+    def _validate_split_manifest_file(
+        cls,
+        manifest_path: Path,
+        *,
+        yaml_base_root: Path | None,
+        check_candidate: Any,
+    ) -> None:
+        if not manifest_path.is_file():
+            return
+        sfx = manifest_path.suffix.lower()
+        if sfx == ".jsonl":
+            try:
+                raw_lines = manifest_path.read_text(
+                    encoding="utf-8", errors="ignore"
+                ).splitlines()
+            except OSError:
+                return
+            for raw_line in raw_lines:
+                raw_line = raw_line.strip()
+                if not raw_line:
+                    continue
+                try:
+                    rec = json.loads(raw_line)
+                except Exception:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                for path_key in (
+                    "image_path",
+                    "json_path",
+                    "image",
+                    "json",
+                    "label_path",
+                    "label",
+                    "path",
+                ):
+                    raw_p = rec.get(path_key)
+                    if not isinstance(raw_p, str) or not raw_p.strip():
+                        continue
+                    p_cand = Path(raw_p.strip()).expanduser()
+                    if p_cand.is_absolute():
+                        check_candidate(raw_p.strip(), write_target=False)
+                    else:
+                        check_candidate(
+                            str((manifest_path.parent / p_cand).resolve()),
+                            write_target=False,
+                        )
+            return
+        if sfx == ".json":
+            cls._validate_labelme_json_image_path(
+                manifest_path, check_candidate=check_candidate
+            )
+            return
+        # Skip binary image/archive suffixes; inspect .txt/.list and any custom text manifest suffix.
+        if sfx in {
+            ".jpg",
+            ".jpeg",
+            ".png",
+            ".bmp",
+            ".tif",
+            ".tiff",
+            ".webp",
+            ".mp4",
+            ".avi",
+            ".mov",
+            ".mkv",
+            ".pt",
+            ".pth",
+            ".onnx",
+            ".zip",
+        }:
+            return
+        try:
+            lines = manifest_path.read_text(
+                encoding="utf-8", errors="ignore"
+            ).splitlines()
+        except OSError:
+            return
+        for raw_line in lines:
+            entry = raw_line.strip()
+            if not entry:
+                continue
+            if entry.startswith("#"):
+                p_check = Path(entry).expanduser()
+                cand_m = manifest_path.parent / p_check
+                cand_b = yaml_base_root / p_check if yaml_base_root else None
+                if not (
+                    cand_m.exists()
+                    or cand_m.is_symlink()
+                    or (cand_b is not None and (cand_b.exists() or cand_b.is_symlink()))
+                ):
+                    continue
+            entry_cand = Path(entry).expanduser()
+            resolved_entries: list[Path] = []
+            if entry_cand.is_absolute():
+                check_candidate(entry, write_target=False)
+                resolved_entries.append(entry_cand.resolve())
+            else:
+                cand1 = (manifest_path.parent / entry_cand).resolve()
+                check_candidate(str(cand1), write_target=False)
+                resolved_entries.append(cand1)
+                if yaml_base_root is not None:
+                    cand2 = (yaml_base_root / entry_cand).resolve()
+                    check_candidate(str(cand2), write_target=False)
+                    if cand2 != cand1:
+                        resolved_entries.append(cand2)
+            for res_item in resolved_entries:
+                if res_item.suffix.lower() == ".json" and res_item.is_file():
+                    cls._validate_labelme_json_image_path(
+                        res_item, check_candidate=check_candidate
+                    )
+                else:
+                    parts = list(res_item.parts)
+                    for p_idx in range(len(parts) - 1, -1, -1):
+                        if parts[p_idx].lower() == "images":
+                            sib_lbl = Path(
+                                *parts[:p_idx], "labels", *parts[p_idx + 1 :]
+                            ).with_suffix(".txt")
+                            if sib_lbl.exists() or sib_lbl.is_symlink():
+                                check_candidate(
+                                    str(sib_lbl.resolve()), write_target=False
+                                )
+                            sib_ann = Path(
+                                *parts[:p_idx], "annotations", *parts[p_idx + 1 :]
+                            ).with_suffix(".json")
+                            if sib_ann.exists() or sib_ann.is_symlink():
+                                check_candidate(
+                                    str(sib_ann.resolve()), write_target=False
+                                )
+                                cls._validate_labelme_json_image_path(
+                                    sib_ann.resolve(), check_candidate=check_candidate
+                                )
+                            break
 
     def _validate_run_config_yaml_paths(
         self,
@@ -1442,6 +1855,7 @@ class AnnolidRunTool(FunctionTool):
         *,
         base_dir: Path,
         check_candidate: Any,
+        _seen: set[Path] | None = None,
     ) -> None:
         cfg_cand = Path(str(raw_cfg_path or "").strip()).expanduser()
         cfg_resolved = (
@@ -1449,15 +1863,21 @@ class AnnolidRunTool(FunctionTool):
         ).resolve()
         if not cfg_resolved.is_file():
             return
+        seen_paths = _seen if _seen is not None else set()
+        if cfg_resolved in seen_paths:
+            return
+        seen_paths.add(cfg_resolved)
         try:
             import yaml
 
             payload = yaml.safe_load(cfg_resolved.read_text(encoding="utf-8"))
         except Exception:
             return
+        if not isinstance(payload, dict):
+            return
 
         yaml_base_root: Path | None = None
-        if isinstance(payload, dict) and isinstance(payload.get("path"), str):
+        if isinstance(payload.get("path"), str):
             raw_base = str(payload.get("path") or "").strip()
             if raw_base:
                 base_cand = Path(raw_base).expanduser()
@@ -1467,10 +1887,80 @@ class AnnolidRunTool(FunctionTool):
                     else (cfg_resolved.parent / base_cand).resolve()
                 )
 
+        def _check_split_dir_symlinks(split_dir: Path) -> None:
+            if not split_dir.is_dir():
+                return
+            dirs_to_check = [split_dir]
+            parts = list(split_dir.parts)
+            for p_idx in range(len(parts) - 1, -1, -1):
+                if parts[p_idx].lower() == "images":
+                    lbl_dir = Path(*parts[:p_idx], "labels", *parts[p_idx + 1 :])
+                    if lbl_dir.exists() or lbl_dir.is_symlink():
+                        dirs_to_check.append(lbl_dir)
+                    ann_dir = Path(*parts[:p_idx], "annotations", *parts[p_idx + 1 :])
+                    if ann_dir.exists() or ann_dir.is_symlink():
+                        dirs_to_check.append(ann_dir)
+                    break
+            for root_d in dirs_to_check:
+                check_candidate(str(root_d.resolve()), write_target=False)
+                if not root_d.is_dir():
+                    continue
+                checked = 0
+                try:
+                    for item in root_d.rglob("*"):
+                        checked += 1
+                        if item.is_symlink():
+                            check_candidate(str(item.resolve()), write_target=False)
+                        if item.suffix.lower() == ".json" and item.is_file():
+                            self._validate_labelme_json_image_path(
+                                item.resolve(), check_candidate=check_candidate
+                            )
+                        if checked >= 2000:
+                            break
+                except OSError:
+                    continue
+
+        def _check_yaml_override_item(ov_raw: str) -> None:
+            if "=" not in ov_raw:
+                return
+            ov_k, ov_v = ov_raw.split("=", 1)
+            ov_key = ov_k.strip().lstrip("-").lower().replace("-", "_")
+            ov_val = ov_v.strip()
+            if ov_key == "cfg":
+                raise ValueError(
+                    f"Refusing cfg=... override inside run config {cfg_resolved}: {ov_raw!r}"
+                )
+            if not ov_val:
+                return
+            if ov_key in self._RUN_CONFIG_WRITE_KEYS:
+                check_candidate(ov_val, write_target=True)
+            elif ov_key in {"name", "run_name", "report_basename"}:
+                if (
+                    "/" in ov_val
+                    or "\\" in ov_val
+                    or ".." in Path(ov_val).parts
+                    or Path(ov_val).is_absolute()
+                ):
+                    raise ValueError(f"Unsafe override {ov_key}={ov_val!r}")
+            elif ov_key in self._RUN_CONFIG_READ_KEYS or self._is_path_like_value(
+                ov_val
+            ):
+                check_candidate(ov_val, write_target=False)
+                if ov_val.lower().endswith((".yaml", ".yml")):
+                    self._validate_run_config_yaml_paths(
+                        ov_val,
+                        base_dir=cfg_resolved.parent,
+                        check_candidate=check_candidate,
+                        _seen=seen_paths,
+                    )
+
         def _check_nested(node: Any, key_hint: str = "") -> None:
             if isinstance(node, dict):
                 for k, v in node.items():
-                    _check_nested(v, str(k or "").strip().lower().replace("-", "_"))
+                    _check_nested(
+                        v,
+                        str(k or "").strip().lstrip("-").lower().replace("-", "_"),
+                    )
                 return
             if isinstance(node, list):
                 for item in node:
@@ -1481,6 +1971,20 @@ class AnnolidRunTool(FunctionTool):
             val = node.strip()
             if not val:
                 return
+            if key_hint in {"override", "overrides"}:
+                _check_yaml_override_item(val)
+                return
+            if key_hint in {"name", "run_name", "report_basename"}:
+                if (
+                    "/" in val
+                    or "\\" in val
+                    or ".." in Path(val).parts
+                    or Path(val).is_absolute()
+                ):
+                    raise ValueError(
+                        f"Unsafe {key_hint} value in {cfg_resolved}: {val!r}"
+                    )
+                return
             is_write = key_hint in self._RUN_CONFIG_WRITE_KEYS
             is_read = key_hint in self._RUN_CONFIG_READ_KEYS
             if not (is_write or is_read or self._is_path_like_value(val)):
@@ -1488,19 +1992,53 @@ class AnnolidRunTool(FunctionTool):
             # Relative paths in run_config / data YAML may be resolved against
             # the YAML's `path:` root, the YAML file's parent directory, or cwd.
             cand = Path(val).expanduser()
+            targets_to_inspect: list[Path] = []
             if cand.is_absolute():
                 check_candidate(val, write_target=is_write)
-                return
-            parent_target = (cfg_resolved.parent / cand).resolve()
-            check_candidate(str(parent_target), write_target=is_write)
-            base_target: Path | None = None
-            if yaml_base_root is not None and key_hint != "path":
-                base_target = (yaml_base_root / cand).resolve()
-                check_candidate(str(base_target), write_target=is_write)
-            if not parent_target.exists() and (
-                base_target is None or not base_target.exists()
-            ):
-                check_candidate(str((base_dir / cand).resolve()), write_target=is_write)
+                targets_to_inspect.append(cand.resolve())
+            else:
+                parent_target = (cfg_resolved.parent / cand).resolve()
+                check_candidate(str(parent_target), write_target=is_write)
+                targets_to_inspect.append(parent_target)
+                base_target: Path | None = None
+                if yaml_base_root is not None and key_hint != "path":
+                    base_target = (yaml_base_root / cand).resolve()
+                    check_candidate(str(base_target), write_target=is_write)
+                    targets_to_inspect.append(base_target)
+                if base_dir != cfg_resolved.parent and base_dir != yaml_base_root:
+                    cwd_target = (base_dir / cand).resolve()
+                    check_candidate(str(cwd_target), write_target=is_write)
+                    targets_to_inspect.append(cwd_target)
+
+            if key_hint in {"train", "val", "test"}:
+                fallback_base = yaml_base_root or cfg_resolved.parent
+                fallback_idx = fallback_base / "logs" / "label_index" / Path(val).name
+                if fallback_idx.exists() or fallback_idx.is_symlink():
+                    fb_res = fallback_idx.resolve()
+                    check_candidate(str(fb_res), write_target=False)
+                    if fb_res not in targets_to_inspect:
+                        targets_to_inspect.append(fb_res)
+
+            for target_p in targets_to_inspect:
+                if key_hint in {"train", "val", "test"}:
+                    if target_p.is_file():
+                        self._validate_split_manifest_file(
+                            target_p,
+                            yaml_base_root=yaml_base_root,
+                            check_candidate=check_candidate,
+                        )
+                    elif target_p.is_dir():
+                        _check_split_dir_symlinks(target_p)
+                if (
+                    key_hint in {"data", "config", "cfg", "spec", "run_config"}
+                    and target_p.is_file()
+                ):
+                    self._validate_run_config_yaml_paths(
+                        str(target_p),
+                        base_dir=base_dir,
+                        check_candidate=check_candidate,
+                        _seen=seen_paths,
+                    )
 
         _check_nested(payload)
 
@@ -1590,6 +2128,8 @@ class AnnolidRunTool(FunctionTool):
         argv: Sequence[str],
         working_dir: Path | None,
         allow_mutation: bool,
+        *,
+        allowed_dir: Path | None = None,
     ) -> str:
         stdout_buffer = io.StringIO()
         stderr_buffer = io.StringIO()
@@ -1599,7 +2139,25 @@ class AnnolidRunTool(FunctionTool):
                 prev_cwd: Path | None = Path.cwd()
             except OSError:
                 prev_cwd = None
+            prev_runs_root = os.environ.get("ANNOLID_RUNS_ROOT")
+            overrode_runs_root = False
             try:
+                if allowed_dir is not None:
+                    allowed_resolved = allowed_dir.expanduser().resolve()
+                    keep_existing = False
+                    if prev_runs_root:
+                        try:
+                            existing_runs = Path(prev_runs_root).expanduser().resolve()
+                            keep_existing = existing_runs == allowed_resolved or (
+                                allowed_resolved in existing_runs.parents
+                            )
+                        except OSError:
+                            keep_existing = False
+                    if not keep_existing:
+                        os.environ["ANNOLID_RUNS_ROOT"] = str(
+                            allowed_resolved / ".annolid" / "logs" / "runs"
+                        )
+                        overrode_runs_root = True
                 if working_dir is not None:
                     os.chdir(working_dir)
                 with redirect_stdout(stdout_buffer), redirect_stderr(stderr_buffer):
@@ -1617,6 +2175,11 @@ class AnnolidRunTool(FunctionTool):
                 stderr_buffer.write(f"{exc}\n")
                 exit_code = 1
             finally:
+                if overrode_runs_root:
+                    if prev_runs_root is None:
+                        os.environ.pop("ANNOLID_RUNS_ROOT", None)
+                    else:
+                        os.environ["ANNOLID_RUNS_ROOT"] = prev_runs_root
                 if prev_cwd is not None:
                     with contextlib.suppress(OSError):
                         os.chdir(prev_cwd)

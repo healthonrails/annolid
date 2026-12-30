@@ -478,19 +478,35 @@ def classify_destructive_tool_call(
         return None
     if canonical == "delegate_to_agent":
         action = str(args.get("action") or "run").strip().lower()
+        agent = str(args.get("agent") or "").strip().lower().replace("-", "_")
         sandbox = str(args.get("sandbox") or "read-only").strip().lower()
-        if action in {"", "run"} and sandbox not in {
+        if action in {"", "run"} and (
+            agent == "opencode"
+            or sandbox not in {"", "read-only", "read_only", "readonly"}
+        ):
+            return "Delegate a task to an external coding agent with workspace write access"
+        return None
+    if canonical == "coding_session_start":
+        agent = str(args.get("agent") or "").strip().lower().replace("-", "_")
+        sandbox = str(args.get("sandbox") or "read-only").strip().lower()
+        if agent == "opencode" or sandbox not in {
             "",
             "read-only",
             "read_only",
             "readonly",
         }:
-            return "Delegate a task to an external coding agent with workspace write access"
-        return None
-    if canonical == "coding_session_start":
-        sandbox = str(args.get("sandbox") or "read-only").strip().lower()
-        if sandbox not in {"", "read-only", "read_only", "readonly"}:
             return "Start an external coding agent session with workspace write access"
+        return None
+    if canonical == "coding_session_send":
+        return "Send a follow-up prompt to an active external coding agent session"
+    if canonical == "clawhub_install_skill":
+        return "Download and install an external skill package into the workspace"
+    if canonical in {"email", "message"}:
+        return "Send an external email or chat message"
+    if canonical in {"cron", "automation_schedule"}:
+        action = str(args.get("action") or "").strip().lower()
+        if action in {"", "add", "create", "remove", "delete", "update", "enable"}:
+            return "Create or modify a recurring background schedule"
         return None
     return None
 
@@ -577,6 +593,9 @@ HIGH_RISK_TOOL_MESSAGING: frozenset[str] = frozenset(
 HIGH_RISK_TOOL_RUNTIME_EXEC: frozenset[str] = frozenset(
     {"exec", "exec_start", "exec_process"}
 )
+HIGH_RISK_TOOL_EXTERNAL_DELEGATION: frozenset[str] = frozenset(
+    {"delegate_to_agent", "coding_session_start", "coding_session_send"}
+)
 HIGH_RISK_TOOL_AUTOMATION: frozenset[str] = frozenset(
     {"cron", "automation_schedule", "spawn", "spawn_behavior_subagent"}
 )
@@ -642,6 +661,12 @@ def _apply_high_risk_guards(
         t in resolved for t in HIGH_RISK_TOOL_RUNTIME_AUTOMATION
     ):
         resolved.difference_update(HIGH_RISK_TOOL_RUNTIME_EXEC)
+    # Deny-by-default for external host coding agent delegation mixed with messaging or cron.
+    if any(t in resolved for t in HIGH_RISK_TOOL_EXTERNAL_DELEGATION) and any(
+        t in resolved
+        for t in (HIGH_RISK_TOOL_MESSAGING | {"cron", "automation_schedule"})
+    ):
+        resolved.difference_update(HIGH_RISK_TOOL_EXTERNAL_DELEGATION)
     # Deny-by-default for automated file exfiltration chains.
     if (
         "read_file" in resolved

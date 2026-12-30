@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional, Sequence
 
-import pandas as pd
-
+from annolid.core.agent.tools.common import _resolve_read_path, _resolve_write_path
 from annolid.postprocessing.tracking_stats_dashboard import (
     analyze_and_visualize_tracking_stats,
 )
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 
 def _normalize_root_dir(
@@ -78,8 +80,30 @@ def analyze_tracking_stats_tool(
     top_k: int = 10,
     include_plots: bool = True,
     default_root_dir: Optional[Path] = None,
+    allowed_dir: Optional[Path] = None,
+    allowed_read_roots: Optional[Sequence[str | Path]] = None,
 ) -> Dict[str, Any]:
-    resolved_root = _normalize_root_dir(root_dir, default_root_dir)
+    if allowed_dir is not None:
+        raw_root = str(root_dir or "").strip()
+        if not raw_root:
+            if default_root_dir is not None:
+                raw_root = str(default_root_dir)
+            else:
+                raw_root = str(allowed_dir)
+        try:
+            resolved_root = _resolve_read_path(
+                raw_root,
+                allowed_dir=allowed_dir,
+                allowed_read_roots=allowed_read_roots,
+            )
+        except Exception as exc:
+            return {
+                "ok": False,
+                "error": f"Root directory is outside allowed workspace roots: {exc}",
+                "root_dir": raw_root,
+            }
+    else:
+        resolved_root = _normalize_root_dir(root_dir, default_root_dir)
 
     if not resolved_root.exists():
         return {
@@ -91,7 +115,33 @@ def analyze_tracking_stats_tool(
     output_path: Optional[Path] = None
     output_text = str(output_dir or "").strip()
     if output_text:
-        output_path = Path(output_text).expanduser().resolve()
+        if allowed_dir is not None:
+            try:
+                output_path = _resolve_write_path(
+                    output_text,
+                    allowed_dir=allowed_dir,
+                )
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "error": f"Output directory is outside allowed workspace: {exc}",
+                    "output_dir": output_text,
+                }
+        else:
+            output_path = Path(output_text).expanduser().resolve()
+    elif allowed_dir is not None:
+        try:
+            output_path = _resolve_write_path(
+                str(resolved_root),
+                allowed_dir=allowed_dir,
+            )
+        except Exception:
+            output_path = _resolve_write_path(
+                "tracking_stats_reports",
+                allowed_dir=allowed_dir,
+            )
+
+    import pandas as pd
 
     artifacts = analyze_and_visualize_tracking_stats(
         root_dir=resolved_root,

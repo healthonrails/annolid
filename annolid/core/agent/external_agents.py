@@ -578,7 +578,9 @@ def _run_subprocess_argv(
     stdin_text: str = "",
     env_extra: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    env = dict(os.environ)
+    from annolid.core.agent.tools.shell_guard import build_sanitized_env
+
+    env = build_sanitized_env(base_env=os.environ)
     if env_extra:
         env.update({str(k): str(v) for k, v in env_extra.items()})
     argv = [str(part) for part in cmd]

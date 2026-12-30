@@ -68,6 +68,7 @@ _BLOCKED_PICKLE_ROOT_MODULES: frozenset[str] = frozenset(
         "_imp",
         "inspect",
         "linecache",
+        "logging",
         "marshal",
         "mmap",
         "multiprocessing",
@@ -91,9 +92,11 @@ _BLOCKED_PICKLE_ROOT_MODULES: frozenset[str] = frozenset(
         "signal",
         "smtplib",
         "socket",
+        "sqlite3",
         "ssl",
         "subprocess",
         "sys",
+        "tarfile",
         "telnetlib",
         "tempfile",
         "threading",
@@ -104,6 +107,7 @@ _BLOCKED_PICKLE_ROOT_MODULES: frozenset[str] = frozenset(
         "venv",
         "webbrowser",
         "xmlrpc",
+        "zipfile",
         "zipimport",
     }
 )
@@ -266,6 +270,23 @@ def _assert_inert_data_class(cls: Any, label: str) -> None:
         raise pickle.UnpicklingError(
             f"Checkpoint class '{label}' defines custom attribute-lookup hooks and cannot be safely unpickled."
         )
+    if any("__del__" in base.__dict__ for base in cls.__mro__):
+        raise pickle.UnpicklingError(
+            f"Checkpoint class '{label}' defines a custom __del__ finalizer and cannot be safely unpickled."
+        )
+    for base in cls.__mro__:
+        if base is object:
+            continue
+        for attr_name, attr_val in base.__dict__.items():
+            if attr_name.startswith("__") and attr_name.endswith("__"):
+                continue
+            if (hasattr(attr_val, "__set__") or hasattr(attr_val, "__delete__")) and (
+                type(attr_val).__name__
+                not in {"member_descriptor", "getset_descriptor"}
+            ):
+                raise pickle.UnpicklingError(
+                    f"Checkpoint class '{label}' defines custom data descriptor '{attr_name}' and cannot be safely unpickled."
+                )
 
 
 def _add_allowed_global(
@@ -567,10 +588,13 @@ def _inspect_pickle_stream_for_inert_classes(
             if stack:
                 stack.pop()
             cls_tok = stack.pop() if stack else ("other", None)
-            if cls_tok[0] == "global":
-                mod_s, name_s = cls_tok[1]
-                if (mod_s, name_s) not in newobj_targets:
-                    newobj_targets.append((mod_s, name_s))
+            if cls_tok[0] != "global":
+                raise pickle.UnpicklingError(
+                    "Disallowed non-global NEWOBJ target in checkpoint."
+                )
+            mod_s, name_s = cls_tok[1]
+            if (mod_s, name_s) not in newobj_targets:
+                newobj_targets.append((mod_s, name_s))
             stack.append(("instance", None))
         elif op == "REDUCE":
             args_tok = stack.pop() if stack else ("other", None)
@@ -797,6 +821,7 @@ def _audit_legacy_nonzip_streams(checkpoint_path: Path) -> None:
         torch.serialization, "MAGIC_NUMBER", 119547037146038801333356
     )
     file_size = checkpoint_path.stat().st_size
+
     with checkpoint_path.open("rb") as fh:
         _, top_tok = _inspect_pickle_stream_for_inert_classes(fh, allowed_reduce)
         if top_tok != ("int", legacy_magic):
@@ -872,6 +897,10 @@ def _load_legacy_nonzip_weights_only(
             )
         elem_size = torch.empty(0, dtype=dtype).element_size()
         nbytes = numel * elem_size
+        if nbytes < 0 or nbytes > max_legacy_storage_bytes:
+            raise pickle.UnpicklingError(
+                f"Legacy checkpoint storage allocation ({nbytes} bytes) exceeds file/safety limit."
+            )
 
         if root_key not in deserialized_objects:
             untyped = restore_location(torch.UntypedStorage(nbytes), location_str)
@@ -902,6 +931,9 @@ def _load_legacy_nonzip_weights_only(
                 )
             return deserialized_objects[view_key]
         return typed_storage
+
+    checkpoint_file_size = max(0, int(checkpoint_path.stat().st_size))
+    max_legacy_storage_bytes = min(checkpoint_file_size, 16 * 1024 * 1024 * 1024)
 
     with checkpoint_path.open("rb") as fh:
         magic = wou.load(fh)

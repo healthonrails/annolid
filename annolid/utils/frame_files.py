@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import glob
 import logging
+import math
 import os
 import os.path as osp
 import re
@@ -261,15 +262,11 @@ def should_start_predictions_from_frame0(results_folder) -> bool:
 
 
 def get_frame_number_from_json(json_file):
-    # Assume json file name pattern as
-    # xxxx_000000000.json
-    # Split the file name by '_' and '.'
-    parts = json_file.split("_")
-    # Extract the part between '_' and '.json'
-    frame_number_str = parts[-1].split(".")[0]
-    # Convert the frame number string to an integer
-    frame_number = int(frame_number_str)
-    return frame_number
+    # Assume json file name pattern as xxxx_000000000.json (works for str or Path).
+    stem = Path(json_file).stem
+    parts = stem.split("_")
+    frame_number_str = parts[-1]
+    return int(frame_number_str)
 
 
 def count_json_files(folder_path):
@@ -283,11 +280,17 @@ def count_json_files(folder_path):
     - int: The number of JSON files and unique store-backed frames found in the folder.
     """
     directory = Path(folder_path)
+    if not directory.is_dir():
+        return 0
     json_file_count = 0
     seen_frames: set[int] = set()
 
-    for filename in os.listdir(folder_path):
+    for filename in os.listdir(directory):
         if filename.endswith(".json"):
+            if filename.endswith("_zones.json") or filename.endswith(
+                "_tracking_stats.json"
+            ):
+                continue
             json_file_count += 1
             frame_num = AnnotationStore.frame_number_from_path(directory / filename)
             if frame_num is not None:
@@ -323,7 +326,9 @@ def find_most_recent_file(folder_path, file_ext=".json"):
         most_recent_file = max(file_paths, key=os.path.getmtime)
         return most_recent_file
 
-    # Fallback to annotation store if no individual files exist.
+    # Fallback to annotation store only when looking for JSON frame annotations.
+    if str(file_ext).lower() != ".json":
+        return None
     directory = Path(folder_path)
     store = AnnotationStore.for_frame_path(
         directory / f"{directory.name}_000000000{file_ext}"
@@ -337,14 +342,54 @@ def find_most_recent_file(folder_path, file_ext=".json"):
     return str(directory / f"{directory.name}_{latest_frame:09d}{file_ext}")
 
 
+def _coerce_finite_float_or_none(value):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
 def is_duplicate(row, ref_row, tol_coord=3, tol_motion=0.1):
     """
     Return True if `row` is considered a duplicate of `ref_row`
     based on the given tolerances for coordinates and motion_index.
     """
-    close_cx = abs(row["cx"] - ref_row["cx"]) <= tol_coord
-    close_cy = abs(row["cy"] - ref_row["cy"]) <= tol_coord
-    close_motion = abs(row["motion_index"] - ref_row["motion_index"]) < tol_motion
+    cx1 = _coerce_finite_float_or_none(
+        row.get("cx") if hasattr(row, "get") else row["cx"]
+    )
+    cx2 = _coerce_finite_float_or_none(
+        ref_row.get("cx") if hasattr(ref_row, "get") else ref_row["cx"]
+    )
+    cy1 = _coerce_finite_float_or_none(
+        row.get("cy") if hasattr(row, "get") else row["cy"]
+    )
+    cy2 = _coerce_finite_float_or_none(
+        ref_row.get("cy") if hasattr(ref_row, "get") else ref_row["cy"]
+    )
+    if cx1 is None or cx2 is None:
+        close_cx = cx1 is None and cx2 is None
+    else:
+        close_cx = abs(cx1 - cx2) <= tol_coord
+    if cy1 is None or cy2 is None:
+        close_cy = cy1 is None and cy2 is None
+    else:
+        close_cy = abs(cy1 - cy2) <= tol_coord
+
+    m1 = _coerce_finite_float_or_none(
+        row.get("motion_index") if hasattr(row, "get") else row["motion_index"]
+    )
+    m2 = _coerce_finite_float_or_none(
+        ref_row.get("motion_index")
+        if hasattr(ref_row, "get")
+        else ref_row["motion_index"]
+    )
+    if m1 is None or m2 is None:
+        close_motion = m1 is None and m2 is None
+    else:
+        close_motion = abs(m1 - m2) <= tol_motion
     return close_cx and close_cy and close_motion
 
 
@@ -353,14 +398,15 @@ def remove_custom_duplicates(group, tol_coord=3, tol_motion=0.1):
     For rows within the same group (i.e. same frame_number and instance_name),
     iterate through the rows and only keep one if they are too similar.
     """
-    kept_indices = []
-    for idx, row in group.iterrows():
+    kept_positions: list[int] = []
+    for pos in range(len(group)):
+        row = group.iloc[pos]
         duplicate_found = False
-        for kept_idx in kept_indices:
-            ref_row = group.loc[kept_idx]
+        for kept_pos in kept_positions:
+            ref_row = group.iloc[kept_pos]
             if is_duplicate(row, ref_row, tol_coord, tol_motion):
                 duplicate_found = True
                 break
         if not duplicate_found:
-            kept_indices.append(idx)
-    return group.loc[kept_indices]
+            kept_positions.append(pos)
+    return group.iloc[kept_positions]

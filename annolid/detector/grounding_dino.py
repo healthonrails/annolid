@@ -332,7 +332,13 @@ class GroundingDINO(BaseBoxDetector):
         if len(boxes_filt) == 0:
             return []
 
-        img_h, img_w = int(image.shape[0]), int(image.shape[1])
+        if hasattr(image, "shape"):
+            img_h, img_w = int(image.shape[0]), int(image.shape[1])
+        elif hasattr(image, "size"):
+            img_w, img_h = int(image.size[0]), int(image.size[1])
+        else:
+            arr = np.asarray(image)
+            img_h, img_w = int(arr.shape[0]), int(arr.shape[1])
         boxes = self._rescale_boxes(boxes_filt, img_h, img_w)
         raw_candidates: list[DetectionBoxCandidate] = []
         for box, (raw_phrase, raw_score) in zip(boxes, pred_phrases):

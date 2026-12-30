@@ -26,11 +26,13 @@ def _resolve_weights_arg(
     *,
     allowed_dir: Path | None,
     allowed_read_roots: Sequence[str | Path] | None,
+    working_dir: Path | None = None,
 ) -> str:
     return _common_resolve_weights_arg(
         value,
         allowed_dir=allowed_dir,
         allowed_read_roots=allowed_read_roots,
+        working_dir=working_dir,
         required=True,
         required_message="Weights are required for evaluation.",
     )
@@ -441,6 +443,8 @@ class AnnolidEvalStartTool(FunctionTool):
                 cand = Path(val_clean).expanduser()
                 resolved = (cand if cand.is_absolute() else (cwd / cand)).resolve()
                 _resolve_write_path(str(resolved), allowed_dir=self._allowed_dir)
+            elif key_norm == "name":
+                _validate_safe_segment_name(val_clean, field_name="override name")
             elif key_norm in read_keys or AnnolidRunTool._is_path_like_value(val_clean):
                 cand = Path(val_clean).expanduser()
                 resolved = (cand if cand.is_absolute() else (cwd / cand)).resolve()
@@ -476,20 +480,33 @@ class AnnolidEvalStartTool(FunctionTool):
         extra_args: Sequence[str],
     ) -> tuple[str, str]:
         python_exec = _resolve_training_python(cwd)
+        resolved_dino_data = _resolve_input_path(
+            data,
+            allowed_dir=self._allowed_dir,
+            allowed_read_roots=self._allowed_read_roots,
+        )
+        if self._allowed_dir is not None:
+            from .annolid_run import AnnolidRunTool
+
+            AnnolidRunTool(
+                allowed_dir=self._allowed_dir,
+                allowed_read_roots=self._allowed_read_roots,
+            )._validate_argv_paths(
+                ["train", "dino_kpseg", "--data", resolved_dino_data],
+                working_dir=cwd,
+                allow_mutation=False,
+            )
         argv = [
             "-m",
             "annolid.segmentation.dino_kpseg.eval",
             "--data",
-            _resolve_input_path(
-                data,
-                allowed_dir=self._allowed_dir,
-                allowed_read_roots=self._allowed_read_roots,
-            ),
+            resolved_dino_data,
             "--weights",
             _resolve_weights_arg(
                 weights,
                 allowed_dir=self._allowed_dir,
                 allowed_read_roots=self._allowed_read_roots,
+                working_dir=cwd,
             ),
             "--split",
             str(split or "test").strip() or "test",
@@ -565,14 +582,48 @@ class AnnolidEvalStartTool(FunctionTool):
         workers: int | None,
         overrides: Sequence[str],
     ) -> tuple[str, str]:
-        weight_path = resolve_weight_path(
-            _resolve_weights_arg(
-                weights,
-                allowed_dir=self._allowed_dir,
-                allowed_read_roots=self._allowed_read_roots,
-            )
+        resolved_weight_arg = _resolve_weights_arg(
+            weights,
+            allowed_dir=self._allowed_dir,
+            allowed_read_roots=self._allowed_read_roots,
+            working_dir=cwd,
         )
-        model_arg = ensure_parent_dir(str(weight_path))
+        from annolid.yolo.runtime import (
+            _looks_like_ultralytics_asset_weight,
+            get_ultralytics_weights_cache_dir,
+        )
+
+        is_official_asset = _looks_like_ultralytics_asset_weight(resolved_weight_arg)
+        weight_path = resolve_weight_path(resolved_weight_arg)
+        in_cache = False
+        in_allowed_dir = False
+        if self._allowed_dir is not None:
+            cache_root = get_ultralytics_weights_cache_dir().expanduser().resolve()
+            raw_wp = Path(weight_path)
+            resolved_w = raw_wp.expanduser().resolve()
+            in_cache = resolved_w == cache_root or cache_root in resolved_w.parents
+            in_allowed_dir = (
+                resolved_w == self._allowed_dir
+                or self._allowed_dir in resolved_w.parents
+            )
+            is_bare_unresolved_asset = (
+                is_official_asset
+                and not raw_wp.is_absolute()
+                and raw_wp.parent == Path(".")
+                and not resolved_w.exists()
+            )
+            if not ((is_official_asset and in_cache) or is_bare_unresolved_asset):
+                _resolve_read_path(
+                    str(resolved_w),
+                    allowed_dir=self._allowed_dir,
+                    allowed_read_roots=self._allowed_read_roots,
+                )
+        model_arg = (
+            ensure_parent_dir(str(weight_path))
+            if is_official_asset
+            and (self._allowed_dir is None or in_cache or in_allowed_dir)
+            else str(weight_path)
+        )
         project_dir = (
             str(_resolve_write_path(project, allowed_dir=self._allowed_dir))
             if project
@@ -584,20 +635,32 @@ class AnnolidEvalStartTool(FunctionTool):
             else ""
         )
         self._validate_yolo_overrides(overrides, cwd=cwd)
-        cmd = build_yolo_val_command(
-            model=str(model_arg),
-            data=_resolve_input_path(
-                data,
+        resolved_data = _resolve_input_path(
+            data,
+            allowed_dir=self._allowed_dir,
+            allowed_read_roots=self._allowed_read_roots,
+        )
+        if self._allowed_dir is not None:
+            from .annolid_run import AnnolidRunTool
+
+            AnnolidRunTool(
                 allowed_dir=self._allowed_dir,
                 allowed_read_roots=self._allowed_read_roots,
-            ),
+            )._validate_argv_paths(
+                ["train", "yolo", "--data", resolved_data],
+                working_dir=cwd,
+                allow_mutation=False,
+            )
+        cmd = build_yolo_val_command(
+            model=str(model_arg),
+            data=resolved_data,
             imgsz=(int(imgsz) if imgsz is not None else None),
             batch=(int(batch) if batch is not None else None),
             device=(str(device).strip() if device else None),
             project=project_dir,
             name=(safe_run_name or None),
             split=(str(split or "test").strip() or None),
-            plots=(True if plots else None),
+            plots=bool(plots),
             save_json=(True if save_json else None),
             workers=(int(workers) if workers is not None else None),
             overrides=_parse_overrides(overrides),

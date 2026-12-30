@@ -15,6 +15,22 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("MPLBACKEND", "Agg")
 # Prevent background Annolid Bot auto-start during test runs.
 os.environ.setdefault("ANNOLID_DISABLE_BOT_AUTOSTART", "1")
+# Ensure ~/.annolid writes never fail or pollute host HOME in read-only sandboxes/CI.
+_annolid_home = Path.home() / ".annolid"
+_annolid_home_writable = False
+try:
+    if _annolid_home.exists():
+        _annolid_home_writable = os.access(_annolid_home, os.W_OK)
+    else:
+        _annolid_home_writable = os.access(_annolid_home.parent, os.W_OK)
+except OSError:
+    _annolid_home_writable = False
+if not _annolid_home_writable:
+    _tmp_home_dir = Path(tempfile.gettempdir()) / f"annolid_test_home_{os.getpid()}"
+    _tmp_home_dir.mkdir(parents=True, exist_ok=True)
+    os.environ["HOME"] = str(_tmp_home_dir)
+    if os.name == "nt":
+        os.environ["USERPROFILE"] = str(_tmp_home_dir)
 # Ensure matplotlib has a writable config/cache directory in read-only sandboxes/CI.
 if not os.environ.get("MPLCONFIGDIR"):
     _default_mpl_dir = Path.home() / ".matplotlib"

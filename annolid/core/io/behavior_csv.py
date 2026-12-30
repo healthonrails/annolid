@@ -91,7 +91,7 @@ def behavior_events_to_csv(
 ) -> None:
     """Write behavior events to Annolid's behavior timestamp CSV format."""
 
-    fps_value = float(fps) if fps is not None and fps > 0 else 29.97
+    fps_value = 29.97 if fps is None else float(fps)
     if not math.isfinite(fps_value) or fps_value <= 0:
         raise ValueError(f"Invalid FPS value for behavior CSV export: {fps!r}")
 

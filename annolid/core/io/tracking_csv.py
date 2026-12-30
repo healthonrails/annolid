@@ -259,7 +259,11 @@ def _parse_optional_rle(value: object) -> Optional[RLEGeometry]:
     h, w = size
     if counts is None:
         return None
-    return RLEGeometry("rle", (int(h), int(w)), str(counts))
+    if isinstance(counts, (bytes, bytearray)):
+        counts_str = counts.decode("utf-8", errors="surrogateescape")
+    else:
+        counts_str = str(counts)
+    return RLEGeometry("rle", (int(h), int(w)), counts_str)
 
 
 def _serialize_optional_rle(mask: Optional[RLEGeometry]) -> str:

@@ -155,7 +155,11 @@ def select_uniform_frame_indices(
     if n_total == 0:
         return []
     lo = max(0, min(int(start_frame), n_total - 1))
-    hi = n_total - 1 if end_frame is None else max(lo, min(int(end_frame), n_total - 1))
+    hi = (
+        n_total - 1
+        if (end_frame is None or int(end_frame) < 0)
+        else max(lo, min(int(end_frame), n_total - 1))
+    )
     span = hi - lo + 1
     if num_frames == -1 or num_frames >= span:
         return list(range(lo, hi + 1))
@@ -690,20 +694,25 @@ def select_flow_frame_indices(
     max_candidates: int = 1200,
     min_frame_gap: int = 5,
     resize_width: int = 160,
+    backend: str = "farneback",
     progress_callback: Optional[Callable[[float, str], None]] = None,
     is_stopped: Optional[Callable[[], bool]] = None,
 ) -> Tuple[List[int], Dict[int, float]]:
-    """Select top motion-energy frames via bounded-memory Farneback optical flow.
+    """Select top motion-energy frames via bounded-memory dense optical flow.
 
     Returns ``(selected_frame_indices, motion_score_by_frame)`` without holding
-    full-resolution video frames in RAM.
+    full-resolution video frames in RAM. Supports ``backend="farneback"``
+    (default) and ``backend="dis"`` (fast OpenCV DIS optical flow).
     """
+    from annolid.motion.optical_flow import compute_optical_flow_field, to_grayscale
+
     vpath = Path(video_path).expanduser().resolve()
     if not vpath.is_file():
         raise FileNotFoundError(f"Video file not found: {vpath}")
 
     cap = cv2.VideoCapture(str(vpath))
     if not cap.isOpened():
+        cap.release()
         raise RuntimeError(f"Unable to open video: {vpath}")
 
     try:
@@ -713,7 +722,7 @@ def select_flow_frame_indices(
         lo = max(0, min(int(start_frame), total_frames - 1))
         hi = (
             total_frames - 1
-            if end_frame is None
+            if (end_frame is None or int(end_frame) < 0)
             else max(lo, min(int(end_frame), total_frames - 1))
         )
         span = hi - lo + 1
@@ -731,14 +740,40 @@ def select_flow_frame_indices(
         scored: List[Tuple[float, int]] = []
         motion_by_frame: Dict[int, float] = {}
         prev_gray: Optional[np.ndarray] = None
+        prev_fidx: Optional[int] = None
         next_expected: Optional[int] = 0
         grab_skip_disabled = False
         total_cand = max(1, len(candidate_indices))
         target_w = max(48, int(resize_width))
 
+        def _downscale_gray(raw_frame: np.ndarray) -> np.ndarray:
+            h, w = raw_frame.shape[:2]
+            target_h = max(32, int(round(h * (target_w / float(max(w, 1))))))
+            small = cv2.resize(
+                raw_frame, (target_w, target_h), interpolation=cv2.INTER_AREA
+            )
+            return to_grayscale(small)
+
         for i, fidx in enumerate(candidate_indices):
             if is_stopped is not None and is_stopped():
                 break
+            # When consecutive candidates are more than 1 frame apart, read the
+            # immediate predecessor (fidx - 1) so dense optical flow measures true
+            # single-step motion instead of breaking down across multi-second gaps.
+            if prev_fidx != fidx - 1 and fidx > lo:
+                ret_p, prev_raw, next_expected, grab_skip_disabled = (
+                    read_capture_frame_bgr(
+                        cap,
+                        fidx - 1,
+                        expected_next=next_expected,
+                        max_forward_grab_skip=CV2Video._MAX_FORWARD_GRAB_SKIP,
+                        grab_skip_disabled=grab_skip_disabled,
+                    )
+                )
+                if ret_p and prev_raw is not None:
+                    prev_gray = _downscale_gray(prev_raw)
+                    prev_fidx = fidx - 1
+
             ret, frame, next_expected, grab_skip_disabled = read_capture_frame_bgr(
                 cap,
                 fidx,
@@ -748,15 +783,20 @@ def select_flow_frame_indices(
             )
             if not ret or frame is None:
                 continue
-            h, w = frame.shape[:2]
-            target_h = max(32, int(round(h * (target_w / float(max(w, 1))))))
-            small = cv2.resize(
-                frame, (target_w, target_h), interpolation=cv2.INTER_AREA
-            )
-            gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-            if prev_gray is not None:
-                flow = cv2.calcOpticalFlowFarneback(
-                    prev_gray, gray, None, 0.5, 3, 13, 2, 5, 1.1, 0
+            gray = _downscale_gray(frame)
+            if prev_gray is not None and prev_gray.shape == gray.shape:
+                flow = compute_optical_flow_field(
+                    prev_gray,
+                    gray,
+                    backend=backend,
+                    prefer_cuda=False,
+                    use_umat=False,
+                    farneback_pyr_scale=0.5,
+                    farneback_levels=3,
+                    farneback_winsize=13,
+                    farneback_iterations=2,
+                    farneback_poly_n=5,
+                    farneback_poly_sigma=1.1,
                 )
                 mag = np.hypot(flow[..., 0], flow[..., 1])
                 finite_mag = mag[np.isfinite(mag)]
@@ -764,6 +804,7 @@ def select_flow_frame_indices(
             else:
                 score = 0.0
             prev_gray = gray
+            prev_fidx = int(fidx)
             scored.append((score, int(fidx)))
             motion_by_frame[int(fidx)] = score
             if progress_callback is not None and (i % 20 == 0 or i == total_cand - 1):

@@ -117,6 +117,7 @@ def run_simulation_workflow(request: SimulationRunRequest) -> Path:
         ),
         "site_to_joint": dict(mapping.site_to_joint) if mapping is not None else {},
         "coordinate_system": coordinate_system,
+        "fps": float(request.fps),
         "dry_run": bool(request.dry_run),
         "default_z": float(request.default_z),
         "ik_kwargs": {"max_steps": int(request.ik_max_steps)},

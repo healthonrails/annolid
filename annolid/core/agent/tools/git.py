@@ -313,6 +313,14 @@ class GitCliTool(_RepoCliTool):
             # Block `git ls-files -X<file>` (short --exclude-from).
             if subcommand == "ls-files" and (token == "-X" or token.startswith("-X")):
                 return True
+            # Block `git blame -S<revs-file>` (short --ignore-revs-file / revs file).
+            if subcommand == "blame" and (token == "-S" or token.startswith("-S")):
+                return True
+            # Block local file:// protocol targets in remote transfer subcommands.
+            if subcommand in {"clone", "fetch", "pull", "push", "ls-remote"} and (
+                lowered.startswith("file://")
+            ):
+                return True
         return False
 
     @staticmethod
