@@ -25,6 +25,7 @@ from torchvision.transforms.v2 import functional as F
 
 from annolid.annotation.pose_schema import PoseSchema
 from annolid.datasets.coco import (
+    load_coco_categories,
     load_coco_category_id_map,
     load_coco_class_names,
     load_coco_keypoint_meta,
@@ -68,6 +69,40 @@ def load_category_id_map(annotations_json: str | Path) -> Dict[int, int]:
         Dict mapping original COCO category IDs to 0-based indices.
     """
     return load_coco_category_id_map(annotations_json)
+
+
+def load_reverse_category_id_map(
+    annotations_json: str | Path,
+    class_names: Optional[Sequence[str]] = None,
+) -> Dict[int, int]:
+    """Build a mapping from 1-based contiguous model label → original COCO category_id.
+
+    Torchvision detection/segmentation models reserve label ``0`` for background
+    and emit foreground labels ``1..N``. When ``class_names`` (ordered by
+    training label ``1..N``) is supplied, category names are matched against
+    ``annotations_json`` first so validation splits with subsets or re-ordered
+    IDs still map to the exact validation ``category_id``; unmatched indices
+    fall back to positional order.
+    """
+    fwd = load_category_id_map(annotations_json)
+    positional = {
+        int(contiguous_idx) + 1: int(orig_id) for orig_id, contiguous_idx in fwd.items()
+    }
+    if not class_names:
+        return positional
+
+    name_to_id = {
+        str(cat.get("name") or ""): int(cat["id"])
+        for cat in load_coco_categories(annotations_json)
+        if "id" in cat and str(cat.get("name") or "")
+    }
+    resolved = dict(positional)
+    for idx, name in enumerate(class_names):
+        label_id = idx + 1
+        cat_id = name_to_id.get(str(name))
+        if cat_id is not None:
+            resolved[label_id] = cat_id
+    return resolved
 
 
 # ------------------------------------------------------------------
@@ -335,15 +370,56 @@ class AnnolidCocoDataset(torch.utils.data.Dataset):
         masks = []
         areas = []
 
+        img_w, img_h = int(img.width), int(img.height)
         for ann in anns:
-            x, y, w, h = ann["bbox"]
-            if w < 1 or h < 1:
+            raw_bbox = ann.get("bbox")
+            if not isinstance(raw_bbox, (list, tuple)) or len(raw_bbox) < 4:
                 continue
-            boxes.append([x, y, x + w, y + h])
-            labels.append(self.cat_id_map[ann["category_id"]] + 1)  # +1: bg=0
-            mask = coco.annToMask(ann)
-            masks.append(mask)
-            areas.append(ann.get("area", w * h))
+            x, y, w, h = (
+                float(raw_bbox[0]),
+                float(raw_bbox[1]),
+                float(raw_bbox[2]),
+                float(raw_bbox[3]),
+            )
+            if not (
+                math.isfinite(x)
+                and math.isfinite(y)
+                and math.isfinite(w)
+                and math.isfinite(h)
+            ):
+                continue
+            x1 = max(0.0, min(float(img_w), x))
+            y1 = max(0.0, min(float(img_h), y))
+            x2 = max(0.0, min(float(img_w), x + w))
+            y2 = max(0.0, min(float(img_h), y + h))
+            if (x2 - x1) < 1.0 or (y2 - y1) < 1.0:
+                continue
+            cat_id = ann.get("category_id")
+            if cat_id not in self.cat_id_map:
+                continue
+            seg = ann.get("segmentation")
+            if seg:
+                try:
+                    mask = np.asarray(coco.annToMask(ann), dtype=np.uint8)
+                except Exception:
+                    mask = np.zeros((img_h, img_w), dtype=np.uint8)
+                    mask[
+                        int(round(y1)) : int(round(y2)), int(round(x1)) : int(round(x2))
+                    ] = 1
+            else:
+                # Synthesize a box mask when COCO annotation only provides bbox
+                mask = np.zeros((img_h, img_w), dtype=np.uint8)
+                mask[
+                    int(round(y1)) : int(round(y2)), int(round(x1)) : int(round(x2))
+                ] = 1
+            if mask.shape != (img_h, img_w):
+                import cv2
+
+                mask = cv2.resize(mask, (img_w, img_h), interpolation=cv2.INTER_NEAREST)
+            boxes.append([x1, y1, x2, y2])
+            labels.append(self.cat_id_map[cat_id] + 1)  # +1: bg=0
+            masks.append((mask > 0).astype(np.uint8))
+            areas.append(float(ann.get("area", (x2 - x1) * (y2 - y1))))
 
         if len(boxes) == 0:
             # Empty image — still need valid tensors
@@ -498,25 +574,58 @@ class AnnolidCocoKeypointDataset(torch.utils.data.Dataset):
         areas = []
         K = self.num_keypoints
 
+        img_w, img_h = int(img.width), int(img.height)
         for ann in anns:
-            x, y, w, h = ann["bbox"]
-            if w < 1 or h < 1:
+            raw_bbox = ann.get("bbox")
+            if not isinstance(raw_bbox, (list, tuple)) or len(raw_bbox) < 4:
+                continue
+            x, y, w, h = (
+                float(raw_bbox[0]),
+                float(raw_bbox[1]),
+                float(raw_bbox[2]),
+                float(raw_bbox[3]),
+            )
+            if not (
+                math.isfinite(x)
+                and math.isfinite(y)
+                and math.isfinite(w)
+                and math.isfinite(h)
+            ):
+                continue
+            x1 = max(0.0, min(float(img_w), x))
+            y1 = max(0.0, min(float(img_h), y))
+            x2 = max(0.0, min(float(img_w), x + w))
+            y2 = max(0.0, min(float(img_h), y + h))
+            if (x2 - x1) < 1.0 or (y2 - y1) < 1.0:
+                continue
+            cat_id = ann.get("category_id")
+            if cat_id not in self.cat_id_map:
                 continue
             raw_kps = ann.get("keypoints", [])
             if len(raw_kps) != K * 3:
                 continue
-            kps = [
-                [
-                    float(raw_kps[i * 3]),
-                    float(raw_kps[i * 3 + 1]),
-                    float(raw_kps[i * 3 + 2]),
-                ]
-                for i in range(K)
-            ]
-            boxes.append([x, y, x + w, y + h])
-            labels_list.append(self.cat_id_map.get(ann["category_id"], 0) + 1)
+            kps = []
+            for i in range(K):
+                kx = float(raw_kps[i * 3])
+                ky = float(raw_kps[i * 3 + 1])
+                kv = float(raw_kps[i * 3 + 2])
+                if (
+                    not (math.isfinite(kx) and math.isfinite(ky) and math.isfinite(kv))
+                    or kv <= 0.0
+                ):
+                    kps.append([0.0, 0.0, 0.0])
+                else:
+                    kps.append(
+                        [
+                            max(0.0, min(float(img_w), kx)),
+                            max(0.0, min(float(img_h), ky)),
+                            kv,
+                        ]
+                    )
+            boxes.append([x1, y1, x2, y2])
+            labels_list.append(self.cat_id_map[cat_id] + 1)
             keypoints_list.append(kps)
-            areas.append(ann.get("area", w * h))
+            areas.append(float(ann.get("area", (x2 - x1) * (y2 - y1))))
 
         if len(boxes) == 0:
             boxes_t = torch.zeros((0, 4), dtype=torch.float32)

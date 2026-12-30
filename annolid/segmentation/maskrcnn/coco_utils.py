@@ -101,12 +101,11 @@ class ConvertCocoPolysToMask:
         if keypoints is not None:
             target["keypoints"] = keypoints
 
-        # for conversion to coco api
-
-        area = torch.tensor([obj["area"] for obj in anno])
-        iscrowd = torch.tensor([obj["iscrowd"] for obj in anno])
-        target["area"] = area
-        target["iscrowd"] = iscrowd
+        # for conversion to coco api (keep filtered tensors length-aligned with boxes)
+        area = torch.tensor([obj["area"] for obj in anno], dtype=torch.float32)
+        iscrowd = torch.tensor([obj["iscrowd"] for obj in anno], dtype=torch.int64)
+        target["area"] = area[keep]
+        target["iscrowd"] = iscrowd[keep]
 
         return image, target
 
@@ -162,7 +161,7 @@ def convert_to_coco_api(ds):
         img_dict["width"] = img.shape[-1]
 
         dataset["images"].append(img_dict)
-        bboxes = targets["boxes"]
+        bboxes = targets["boxes"].clone()
         bboxes[:, 2:] -= bboxes[:, :2]
         bboxes = bboxes.tolist()
         labels = targets["labels"].tolist()

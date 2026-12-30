@@ -449,12 +449,21 @@ class MaskRCNNDetectron2Plugin(ModelPluginBase):
                 import torch
                 import cv2
 
-                image = cv2.imread(str(image_path))
-                img_tensor = torch.as_tensor(
-                    image[:, :, ::-1].copy().astype("float32").transpose(2, 0, 1)
-                    / 255.0
-                )
-                script_model = torch.jit.trace(seg.model, ([img_tensor],))
+                seg.model.eval()
+                try:
+                    script_model = torch.jit.script(seg.model)
+                except Exception:
+                    image = cv2.imread(str(image_path))
+                    if image is None:
+                        raise FileNotFoundError(
+                            f"Could not read image: {image_path}"
+                        ) from None
+                    img_tensor = torch.as_tensor(
+                        image[:, :, ::-1].copy().astype("float32").transpose(2, 0, 1)
+                        / 255.0
+                    ).to(seg.device)
+                    with torch.inference_mode():
+                        script_model = torch.jit.trace(seg.model, ([img_tensor],))
                 if out_dir is not None:
                     out_dir.mkdir(parents=True, exist_ok=True)
                     out_path = str(

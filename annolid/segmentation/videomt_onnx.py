@@ -27,7 +27,6 @@ import numpy as np
 from annolid.annotation.keypoints import save_labels
 from annolid.annotation.masks import mask_to_polygons
 from annolid.core.media.video import CV2Video
-from annolid.gui.shape import Shape
 from annolid.utils.annotation_store import AnnotationStore, load_labelme_json
 from annolid.utils.cancellation import (
     InferenceCancelledError,
@@ -845,6 +844,8 @@ class VideoMTOnnxVideoProcessor:
     ) -> bool:
         if not masks_by_label:
             return False
+        from annolid.gui.shape import Shape
+
         label_list: list[Shape] = []
         for raw_key, mask in masks_by_label.items():
             if isinstance(raw_key, tuple):
@@ -1090,44 +1091,109 @@ class VideoMTOnnxVideoProcessor:
         saved = 0
 
         try:
-            if self.input_mode == "video_5d":
-                for chunk_start in range(start, end + 1, self.temporal_window):
-                    if self._should_stop():
-                        return f"VideoMT ONNX stopped by user. Saved {saved} frames."
-                    chunk_end = min(end, chunk_start + self.temporal_window - 1)
-                    frame_indices = list(range(chunk_start, chunk_end + 1))
-                    frames = [
-                        self.video_loader.load_frame(idx) for idx in frame_indices
-                    ]
-                    if len(frames) < self.temporal_window:
-                        pad = frames[-1]
-                        frames.extend([pad] * (self.temporal_window - len(frames)))
-
-                    logits, pred_masks = self._run_5d_clip(frames)
-                    scores = self._foreground_scores(logits)
-                    binary_masks = self._binarize_masks(pred_masks)
-                    if not query_map:
-                        seed_timestep = 0
-                        if seed_frame_idx in frame_indices:
-                            seed_timestep = frame_indices.index(seed_frame_idx)
-                        query_map = self._build_query_seed_map(
-                            binary_masks,
-                            scores,
-                            seed_masks,
-                            seed_timestep=seed_timestep,
-                        )
-                        if not query_map:
+            with AnnotationStore.write_session(self.results_folder):
+                if self.input_mode == "video_5d":
+                    for chunk_start in range(start, end + 1, self.temporal_window):
+                        if self._should_stop():
                             return (
-                                "VideoMT ONNX could not match model queries to seed instances. "
-                                "Try a clearer seed frame or adjust threshold settings."
+                                f"VideoMT ONNX stopped by user. Saved {saved} frames."
                             )
+                        chunk_end = min(end, chunk_start + self.temporal_window - 1)
+                        frame_indices = list(range(chunk_start, chunk_end + 1))
+                        frames = [
+                            self.video_loader.load_frame(idx) for idx in frame_indices
+                        ]
+                        if len(frames) < self.temporal_window:
+                            pad = frames[-1]
+                            frames.extend([pad] * (self.temporal_window - len(frames)))
 
-                    for local_idx, global_idx in enumerate(frame_indices):
+                        logits, pred_masks = self._run_5d_clip(frames)
+                        scores = self._foreground_scores(logits)
+                        binary_masks = self._binarize_masks(pred_masks)
+                        if not query_map:
+                            seed_timestep = 0
+                            if seed_frame_idx in frame_indices:
+                                seed_timestep = frame_indices.index(seed_frame_idx)
+                            query_map = self._build_query_seed_map(
+                                binary_masks,
+                                scores,
+                                seed_masks,
+                                seed_timestep=seed_timestep,
+                            )
+                            if not query_map:
+                                return (
+                                    "VideoMT ONNX could not match model queries to seed instances. "
+                                    "Try a clearer seed frame or adjust threshold settings."
+                                )
+
+                        for local_idx, global_idx in enumerate(frame_indices):
+                            if self._should_skip_saving_frame(
+                                global_idx, start, seed_frame_idx
+                            ):
+                                continue
+                            masks_by_label: dict[
+                                tuple[str, int | None], np.ndarray
+                            ] = {}
+                            for query_idx, inst_key in query_map.items():
+                                if (
+                                    query_idx >= binary_masks.shape[0]
+                                    or local_idx >= binary_masks.shape[1]
+                                ):
+                                    continue
+                                mask = binary_masks[query_idx, local_idx]
+                                if not np.any(mask):
+                                    continue
+                                resized = self._mask_to_video_size(mask)
+                                if inst_key in masks_by_label:
+                                    masks_by_label[inst_key] = np.logical_or(
+                                        masks_by_label[inst_key], resized
+                                    )
+                                else:
+                                    masks_by_label[inst_key] = resized
+                            if self._save_frame_masks(global_idx, masks_by_label):
+                                saved += 1
+                elif self.input_mode in {"clip_4d_nchw", "clip_4d_nhwc"}:
+                    for global_idx in range(start, end + 1):
+                        if self._should_stop():
+                            return (
+                                f"VideoMT ONNX stopped by user. Saved {saved} frames."
+                            )
+                        raw_window, local_idx = _causal_window_indices(
+                            target_frame=global_idx, window_size=self.temporal_window
+                        )
+                        frame_indices = [
+                            int(np.clip(idx, 0, max(self.num_frames - 1, 0)))
+                            for idx in raw_window
+                        ]
+                        frames = [
+                            self.video_loader.load_frame(idx) for idx in frame_indices
+                        ]
+                        if self.input_mode == "clip_4d_nhwc":
+                            logits, pred_masks = self._run_4d_clip_nhwc(frames)
+                        else:
+                            logits, pred_masks = self._run_4d_clip_nchw(frames)
+                        scores = self._foreground_scores(logits)
+                        binary_masks = self._binarize_masks(pred_masks)
+                        if not query_map:
+                            seed_timestep = 0
+                            if seed_frame_idx in frame_indices:
+                                seed_timestep = frame_indices.index(seed_frame_idx)
+                            query_map = self._build_query_seed_map(
+                                binary_masks,
+                                scores,
+                                seed_masks,
+                                seed_timestep=seed_timestep,
+                            )
+                            if not query_map:
+                                return (
+                                    "VideoMT ONNX could not match model queries to seed instances. "
+                                    "Try a clearer seed frame or adjust threshold settings."
+                                )
                         if self._should_skip_saving_frame(
                             global_idx, start, seed_frame_idx
                         ):
                             continue
-                        masks_by_label: dict[tuple[str, int | None], np.ndarray] = {}
+                        masks_by_label = {}
                         for query_idx, inst_key in query_map.items():
                             if (
                                 query_idx >= binary_masks.shape[0]
@@ -1146,101 +1212,47 @@ class VideoMTOnnxVideoProcessor:
                                 masks_by_label[inst_key] = resized
                         if self._save_frame_masks(global_idx, masks_by_label):
                             saved += 1
-            elif self.input_mode in {"clip_4d_nchw", "clip_4d_nhwc"}:
-                for global_idx in range(start, end + 1):
-                    if self._should_stop():
-                        return f"VideoMT ONNX stopped by user. Saved {saved} frames."
-                    raw_window, local_idx = _causal_window_indices(
-                        target_frame=global_idx, window_size=self.temporal_window
-                    )
-                    frame_indices = [
-                        int(np.clip(idx, 0, max(self.num_frames - 1, 0)))
-                        for idx in raw_window
-                    ]
-                    frames = [
-                        self.video_loader.load_frame(idx) for idx in frame_indices
-                    ]
-                    if self.input_mode == "clip_4d_nhwc":
-                        logits, pred_masks = self._run_4d_clip_nhwc(frames)
-                    else:
-                        logits, pred_masks = self._run_4d_clip_nchw(frames)
-                    scores = self._foreground_scores(logits)
-                    binary_masks = self._binarize_masks(pred_masks)
-                    if not query_map:
-                        seed_timestep = 0
-                        if seed_frame_idx in frame_indices:
-                            seed_timestep = frame_indices.index(seed_frame_idx)
-                        query_map = self._build_query_seed_map(
-                            binary_masks,
-                            scores,
-                            seed_masks,
-                            seed_timestep=seed_timestep,
-                        )
-                        if not query_map:
+                else:
+                    for frame_idx in range(start, end + 1):
+                        if self._should_stop():
                             return (
-                                "VideoMT ONNX could not match model queries to seed instances. "
-                                "Try a clearer seed frame or adjust threshold settings."
+                                f"VideoMT ONNX stopped by user. Saved {saved} frames."
                             )
-                    if self._should_skip_saving_frame(
-                        global_idx, start, seed_frame_idx
-                    ):
-                        continue
-                    masks_by_label = {}
-                    for query_idx, inst_key in query_map.items():
-                        if (
-                            query_idx >= binary_masks.shape[0]
-                            or local_idx >= binary_masks.shape[1]
+                        frame = self.video_loader.load_frame(frame_idx)
+                        logits, pred_masks = self._run_4d_frame(frame)
+                        scores = self._foreground_scores(logits)
+                        binary_masks = self._binarize_masks(pred_masks)
+                        if binary_masks.shape[1] < 1:
+                            continue
+                        if not query_map:
+                            query_map = self._build_query_seed_map(
+                                binary_masks, scores, seed_masks
+                            )
+                            if not query_map:
+                                return (
+                                    "VideoMT ONNX could not match model queries to seed instances. "
+                                    "Try a clearer seed frame or adjust threshold settings."
+                                )
+                        if self._should_skip_saving_frame(
+                            frame_idx, start, seed_frame_idx
                         ):
                             continue
-                        mask = binary_masks[query_idx, local_idx]
-                        if not np.any(mask):
-                            continue
-                        resized = self._mask_to_video_size(mask)
-                        if inst_key in masks_by_label:
-                            masks_by_label[inst_key] = np.logical_or(
-                                masks_by_label[inst_key], resized
-                            )
-                        else:
-                            masks_by_label[inst_key] = resized
-                    if self._save_frame_masks(global_idx, masks_by_label):
-                        saved += 1
-            else:
-                for frame_idx in range(start, end + 1):
-                    if self._should_stop():
-                        return f"VideoMT ONNX stopped by user. Saved {saved} frames."
-                    frame = self.video_loader.load_frame(frame_idx)
-                    logits, pred_masks = self._run_4d_frame(frame)
-                    scores = self._foreground_scores(logits)
-                    binary_masks = self._binarize_masks(pred_masks)
-                    if binary_masks.shape[1] < 1:
-                        continue
-                    if not query_map:
-                        query_map = self._build_query_seed_map(
-                            binary_masks, scores, seed_masks
-                        )
-                        if not query_map:
-                            return (
-                                "VideoMT ONNX could not match model queries to seed instances. "
-                                "Try a clearer seed frame or adjust threshold settings."
-                            )
-                    if self._should_skip_saving_frame(frame_idx, start, seed_frame_idx):
-                        continue
-                    masks_by_label = {}
-                    for query_idx, inst_key in query_map.items():
-                        if query_idx >= binary_masks.shape[0]:
-                            continue
-                        mask = binary_masks[query_idx, 0]
-                        if not np.any(mask):
-                            continue
-                        resized = self._mask_to_video_size(mask)
-                        if inst_key in masks_by_label:
-                            masks_by_label[inst_key] = np.logical_or(
-                                masks_by_label[inst_key], resized
-                            )
-                        else:
-                            masks_by_label[inst_key] = resized
-                    if self._save_frame_masks(frame_idx, masks_by_label):
-                        saved += 1
+                        masks_by_label = {}
+                        for query_idx, inst_key in query_map.items():
+                            if query_idx >= binary_masks.shape[0]:
+                                continue
+                            mask = binary_masks[query_idx, 0]
+                            if not np.any(mask):
+                                continue
+                            resized = self._mask_to_video_size(mask)
+                            if inst_key in masks_by_label:
+                                masks_by_label[inst_key] = np.logical_or(
+                                    masks_by_label[inst_key], resized
+                                )
+                            else:
+                                masks_by_label[inst_key] = resized
+                        if self._save_frame_masks(frame_idx, masks_by_label):
+                            saved += 1
         except InferenceCancelledError:
             return f"VideoMT ONNX stopped by user. Saved {saved} frames."
 

@@ -4,7 +4,6 @@ https://github.com/pytorch/vision/blob/master/references/detection/engine.py
 """
 
 import math
-import sys
 import time
 import torch
 
@@ -22,7 +21,7 @@ def train_one_epoch(model, optimizer, data_loader, device, epoch, print_freq):
     header = "Epoch: [{}]".format(epoch)
 
     lr_scheduler = None
-    if epoch == 0:
+    if epoch == 0 and len(data_loader) > 1:
         warmup_factor = 1.0 / 1000
         warmup_iters = min(1000, len(data_loader) - 1)
 
@@ -30,7 +29,10 @@ def train_one_epoch(model, optimizer, data_loader, device, epoch, print_freq):
 
     for images, targets in metric_logger.log_every(data_loader, print_freq, header):
         images = list(image.to(device) for image in images)
-        targets = [{k: v.to(device) for k, v in t.items()} for t in targets]
+        targets = [
+            {k: v.to(device) if hasattr(v, "to") else v for k, v in t.items()}
+            for t in targets
+        ]
 
         loss_dict = model(images, targets)
 
@@ -43,9 +45,9 @@ def train_one_epoch(model, optimizer, data_loader, device, epoch, print_freq):
         loss_value = losses_reduced.item()
 
         if not math.isfinite(loss_value):
-            print("Loss is {}, stopping training".format(loss_value))
-            print(loss_dict_reduced)
-            sys.exit(1)
+            raise RuntimeError(
+                f"Non-finite loss ({loss_value}) in epoch {epoch}; stopping training: {loss_dict_reduced}"
+            )
 
         optimizer.zero_grad()
         losses.backward()

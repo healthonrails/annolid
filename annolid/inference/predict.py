@@ -7,7 +7,6 @@ No detectron2 dependency.  Uses the same torchvision model as
 
 from __future__ import annotations
 
-import glob
 import itertools
 import logging
 import queue
@@ -26,17 +25,20 @@ from annolid.data import videos
 from annolid.data.videos import key_frames
 from annolid.postprocessing.quality_control import TracksResults, pred_dict_to_labelme
 from annolid.segmentation.maskrcnn.coco_dataset import load_class_names
+from annolid.segmentation.maskrcnn.model import build_maskrcnn_model
 from annolid.tracker.simple_instances import SimpleInstances
 from annolid.utils.bbox import nms_xyxy
-from annolid.utils.devices import get_device
+from annolid.utils.devices import resolve_device_str
 from annolid.utils.draw import blend_mask_overlay
 
 logger = logging.getLogger(__name__)
 
 
-def _get_device() -> str:
-    """Return the best available torch device string."""
-    return get_device()
+def _get_device(device: Optional[str] = None) -> str:
+    """Return the best available torch device string (MPS skipped by default for Mask R-CNN)."""
+    if device is not None and str(device).strip():
+        return resolve_device_str(device, allow_mps=False, torch_module=torch)
+    return resolve_device_str(allow_mps=False, torch_module=torch)
 
 
 def _nms_boxes(boxes: Any, scores: Any, iou_threshold: float) -> Any:
@@ -57,41 +59,13 @@ def _build_model(
     model_arch: Optional[str] = None,
 ):
     """Load a trained torchvision Mask R-CNN model for inference."""
-    from torchvision.models.detection import (
-        maskrcnn_resnet50_fpn,
-        maskrcnn_resnet50_fpn_v2,
+    model = build_maskrcnn_model(
+        num_classes=num_classes,
+        weights=weights_path,
+        model_arch=model_arch,
+        finetuning=True,
+        pretrained=False,
     )
-    from torchvision.models.detection.faster_rcnn import FastRCNNPredictor
-    from torchvision.models.detection.mask_rcnn import MaskRCNNPredictor
-
-    from annolid.utils.safe_torch_load import safe_torch_load
-
-    raw_state = safe_torch_load(weights_path, map_location="cpu")
-    ckpt_arch = (
-        raw_state.get("model_arch")
-        if isinstance(raw_state, dict) and raw_state.get("model_arch")
-        else None
-    )
-    resolved_arch = str(model_arch or ckpt_arch or "resnet50_fpn_v2").strip().lower()
-    if resolved_arch in {"resnet50_fpn", "maskrcnn_resnet50_fpn"}:
-        model = maskrcnn_resnet50_fpn(weights=None)
-    else:
-        model = maskrcnn_resnet50_fpn_v2(weights=None)
-
-    in_features = model.roi_heads.box_predictor.cls_score.in_features
-    model.roi_heads.box_predictor = FastRCNNPredictor(in_features, num_classes)
-
-    in_features_mask = model.roi_heads.mask_predictor.conv5_mask.in_channels
-    model.roi_heads.mask_predictor = MaskRCNNPredictor(
-        in_features_mask, 256, num_classes
-    )
-
-    state = (
-        raw_state["model"]
-        if isinstance(raw_state, dict) and "model" in raw_state
-        else raw_state
-    )
-    model.load_state_dict(state, strict=False)
     model.to(device)
     model.eval()
     return model
@@ -124,14 +98,39 @@ class Segmentor:
         model_config=None,
         num_instances_per_class=1,
         model_arch: Optional[str] = None,
+        *,
+        device: Optional[str] = None,
+        class_names: Optional[list[str]] = None,
     ) -> None:
         self.dataset_dir = dataset_dir
         self.score_threshold = score_threshold
         self.overlap_threshold = overlap_threshold
 
-        # Load class names from the COCO annotations
-        train_ann = Path(self.dataset_dir) / "train" / "annotations.json"
-        self.class_names = load_class_names(str(train_ann))
+        # Resolve class names: explicit arg -> COCO dataset_dir -> checkpoint metadata
+        resolved_names: Optional[list[str]] = (
+            [str(n) for n in class_names] if class_names else None
+        )
+        if resolved_names is None and self.dataset_dir:
+            train_ann = Path(self.dataset_dir) / "train" / "annotations.json"
+            if train_ann.is_file():
+                resolved_names = load_class_names(str(train_ann))
+        if resolved_names is None and model_pth_path:
+            from annolid.utils.safe_torch_load import safe_torch_load
+
+            ckpt_meta = safe_torch_load(model_pth_path, map_location="cpu")
+            if isinstance(ckpt_meta, dict) and isinstance(
+                ckpt_meta.get("class_names"), list
+            ):
+                resolved_names = [str(n) for n in ckpt_meta["class_names"]]
+        if resolved_names is None:
+            if not self.dataset_dir:
+                raise ValueError(
+                    "class_names could not be resolved: provide dataset_dir, class_names, or a checkpoint containing class_names metadata."
+                )
+            train_ann = Path(self.dataset_dir) / "train" / "annotations.json"
+            resolved_names = load_class_names(str(train_ann))
+
+        self.class_names = resolved_names
         self.num_classes = len(self.class_names) + 1  # +1 for background
 
         self.subject_queue: queue.PriorityQueue = queue.PriorityQueue(3)
@@ -148,7 +147,7 @@ class Segmentor:
         self.num_instances_per_class = num_instances_per_class
         self.custom_activation: dict = {}
 
-        self.device = _get_device()
+        self.device = _get_device(device)
         self.model = _build_model(
             self.num_classes,
             model_pth_path,
@@ -272,10 +271,14 @@ class Segmentor:
         return vis
 
     def on_image_folder(self, image_folder: str) -> None:
-        """Run inference on all JPG/PNG images in a folder."""
-        imgs = glob.glob(str(Path(image_folder) / "*.jpg"))
-        if not imgs:
-            imgs = glob.glob(str(Path(image_folder) / "*.png"))
+        """Run inference on all JPG/JPEG/PNG images in a folder in sorted order."""
+        folder = Path(image_folder)
+        imgs = sorted(
+            str(p)
+            for pattern in ("*.jpg", "*.jpeg", "*.png", "*.JPG", "*.JPEG", "*.PNG")
+            for p in folder.glob(pattern)
+            if p.is_file()
+        )
         for img_path in imgs:
             self.on_image(img_path, display=False)
 
@@ -291,7 +294,13 @@ class Segmentor:
         if not Path(video_path).exists():
             return
 
+        step = max(1, int(skip_frames))
         self.cap = cv2.VideoCapture(video_path)
+        is_opened = getattr(self.cap, "isOpened", None)
+        if callable(is_opened) and not is_opened():
+            self.cap.release()
+            logger.warning("Failed to open video: %s", video_path)
+            return
         try:
             num_frames = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT))
             width = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
@@ -318,7 +327,7 @@ class Segmentor:
             tracking_results = []
             frame_number = 0
             for frame in videos.frame_from_video(self.cap, num_frames):
-                if frame_number % skip_frames == 0:
+                if frame_number % step == 0:
                     instances = self._predict(frame)
                     out_dict: dict = {}
                     if tracker:
@@ -348,9 +357,9 @@ class Segmentor:
 
         if tracking_results:
             df = pd.DataFrame(tracking_results)
-            df_top = df.groupby(["frame_number", "instance_name"], sort=False).head(
-                self.num_instances_per_class
-            )
+            df_top = df.groupby(
+                ["frame_number", "instance_name"], sort=False, dropna=False
+            ).head(self.num_instances_per_class)
         else:
             df_top = pd.DataFrame(
                 columns=[
@@ -460,29 +469,62 @@ class Segmentor:
             tracking_ids = None
 
         # Apply global NMS across all classes
-        _keep = _nms_boxes(boxes, scores, self.overlap_threshold)
-        boxes = boxes[_keep]
-        scores = scores[_keep]
-        classes = classes[_keep]
+        boxes_t = (
+            boxes
+            if isinstance(boxes, torch.Tensor)
+            else torch.as_tensor(boxes, dtype=torch.float32)
+        )
+        scores_t = (
+            scores
+            if isinstance(scores, torch.Tensor)
+            else torch.as_tensor(scores, dtype=torch.float32)
+        )
+        _keep = _nms_boxes(boxes_t, scores_t, self.overlap_threshold)
+        keep_indices = [
+            int(idx) for idx in (_keep.tolist() if hasattr(_keep, "tolist") else _keep)
+        ]
+        boxes_np = (
+            boxes_t[_keep].detach().cpu().numpy()
+            if len(keep_indices) > 0
+            else np.zeros((0, 4), dtype=np.float32)
+        )
+        scores_list = (
+            scores_t[_keep].detach().cpu().tolist() if len(keep_indices) > 0 else []
+        )
+        if isinstance(classes, torch.Tensor):
+            classes_list = (
+                classes[_keep].detach().cpu().tolist() if len(keep_indices) > 0 else []
+            )
+        else:
+            classes_list = [classes[idx] for idx in keep_indices]
         if tracking_ids is not None:
-            keep_indices = _keep.tolist() if hasattr(_keep, "tolist") else list(_keep)
-            try:
-                tracking_ids = tracking_ids[_keep]
-            except Exception:
+            if isinstance(tracking_ids, torch.Tensor):
+                tracking_ids = (
+                    tracking_ids[_keep].detach().cpu().tolist()
+                    if len(keep_indices) > 0
+                    else []
+                )
+            else:
                 tracking_ids = [tracking_ids[idx] for idx in keep_indices]
 
-        boxes = boxes.numpy().tolist()
-        scores = scores.tolist()
-        classes = classes.tolist()
+        boxes = boxes_np.tolist()
+        scores = scores_list
+        classes = classes_list
 
         has_mask = instances.has("pred_masks")
-        if has_mask:
-            pred_masks = instances.pred_masks[_keep]
+        if has_mask and keep_indices:
+            raw_masks = instances.pred_masks
+            if isinstance(raw_masks, torch.Tensor):
+                kept_masks = [
+                    raw_masks[idx].detach().cpu().numpy() for idx in keep_indices
+                ]
+            else:
+                kept_masks = [np.asarray(raw_masks[idx]) for idx in keep_indices]
             rles = [
                 mask_util.encode(np.array(mask[:, :, None], order="F", dtype="uint8"))[
                     0
                 ]
-                for mask in pred_masks
+                for mask in kept_masks
             ]
             for rle in rles:
                 rle["counts"] = rle["counts"].decode("utf-8")
@@ -508,12 +550,12 @@ class Segmentor:
                 out_dict["instance_name"] = f"cls_{classes[k]}"
             out_dict["class_score"] = scores[k]
             out_dict["segmentation"] = rles[k] if k < len(rles) else None
-            if len(self.class_names) <= 1:
+            if tracking_ids is not None:
+                out_dict["tracking_id"] = tracking_ids[k]
+            elif len(self.class_names) <= 1:
                 out_dict["tracking_id"] = 0
             else:
-                out_dict["tracking_id"] = (
-                    tracking_ids[k] if tracking_ids is not None else None
-                )
+                out_dict["tracking_id"] = None
 
             if scores[k] >= self.score_threshold:
                 out_dict["instance_name"] = TracksResults.switch_left_right(
@@ -588,10 +630,13 @@ class Segmentor:
             images, _ = self.model.transform([image])
             return self.model.backbone(images.tensors)
 
-    def get_activation_frome_layer(self, layer_name: str):
+    def get_activation_from_layer(self, layer_name: str):
         """Return a forward-hook that captures output from a named layer."""
 
         def hook(model, input, output):
             self.custom_activation[layer_name] = output
 
         return hook
+
+    # Preserve legacy spelling for external callers
+    get_activation_frome_layer = get_activation_from_layer

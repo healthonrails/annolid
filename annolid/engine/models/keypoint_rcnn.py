@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import math
 from pathlib import Path
 from typing import Optional
 
@@ -245,9 +246,10 @@ class KeypointRCNNPlugin(ModelPluginBase):
         import json as _json
         import cv2
         import torch
-        from torchvision.models.detection import keypointrcnn_resnet50_fpn
-        from torchvision.models.detection.faster_rcnn import FastRCNNPredictor
-        from torchvision.models.detection.keypoint_rcnn import KeypointRCNNPredictor
+
+        from annolid.segmentation.maskrcnn.model import build_keypoint_rcnn_model
+        from annolid.utils.atomic_io import atomic_write_json
+        from annolid.utils.devices import resolve_device_str
 
         source_raw = getattr(args, "source", None) or getattr(args, "image", None)
         if not source_raw:
@@ -259,7 +261,7 @@ class KeypointRCNNPlugin(ModelPluginBase):
         source_path = Path(source_raw).expanduser().resolve()
         score_thr = float(args.score_threshold)
 
-        # Load checkpoint
+        # Load checkpoint metadata
         from annolid.utils.safe_torch_load import safe_torch_load
 
         state = safe_torch_load(weights_path, map_location="cpu")
@@ -269,23 +271,19 @@ class KeypointRCNNPlugin(ModelPluginBase):
         )
         num_classes: int = int(state.get("num_classes", 2))
 
-        # Rebuild model
-        model = keypointrcnn_resnet50_fpn(weights=None)
-        in_feat = model.roi_heads.box_predictor.cls_score.in_features
-        model.roi_heads.box_predictor = FastRCNNPredictor(in_feat, num_classes)
-        in_feat_kp = model.roi_heads.keypoint_predictor.kps_score_lowres.in_channels
-        model.roi_heads.keypoint_predictor = KeypointRCNNPredictor(
-            in_feat_kp, num_keypoints
+        model = build_keypoint_rcnn_model(
+            num_classes=num_classes,
+            num_keypoints=num_keypoints,
+            weights=state,
+            pretrained=False,
         )
-        model_state = state.get("model", state)
-        model.load_state_dict(model_state, strict=False)
         model.eval()
 
         req_dev = getattr(args, "device", None)
         device = (
-            str(req_dev)
+            resolve_device_str(req_dev, allow_mps=True, torch_module=torch)
             if req_dev
-            else ("cuda" if torch.cuda.is_available() else "cpu")
+            else resolve_device_str(allow_mps=False, torch_module=torch)
         )
         model.to(device)
 
@@ -320,7 +318,7 @@ class KeypointRCNNPlugin(ModelPluginBase):
             rgb.astype("float32").transpose(2, 0, 1) / 255.0
         ).to(device)
 
-        with torch.no_grad():
+        with torch.inference_mode():
             outputs = model([img_tensor])
 
         output = outputs[0]
@@ -344,8 +342,7 @@ class KeypointRCNNPlugin(ModelPluginBase):
         out_json = getattr(args, "output_json", None)
         if not out_json:
             out_json = str(source_path.parent / (source_path.stem + "_keypoints.json"))
-        with open(out_json, "w", encoding="utf-8") as fh:
-            _json.dump(labelme_data, fh, indent=2)
+        atomic_write_json(out_json, labelme_data, indent=2)
         print(f"[keypoint_rcnn] Keypoints saved to: {out_json}")
 
         if not getattr(args, "no_display", False):
@@ -424,8 +421,7 @@ def _keypoint_rcnn_output_to_labelme_shapes(
                         raw_s
                         if 0.0 <= raw_s <= 1.0
                         else float(
-                            1.0
-                            / (1.0 + pow(2.718281828, -max(-20.0, min(20.0, raw_s))))
+                            1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, raw_s))))
                         )
                     )
                 shapes.append(
@@ -517,7 +513,7 @@ def predict_keypoint_rcnn_source(
                     device
                 )
             )
-        with torch.no_grad():
+        with torch.inference_mode():
             outputs = model(tensors)
         for (fidx, img_name, bgr), out in zip(batch_items, outputs):
             h, w = bgr.shape[:2]
@@ -570,6 +566,7 @@ def predict_keypoint_rcnn_source(
     else:
         cap = cv2.VideoCapture(str(src))
         if not cap.isOpened():
+            cap.release()
             raise RuntimeError(f"Unable to open video: {src}")
         try:
             batch = []

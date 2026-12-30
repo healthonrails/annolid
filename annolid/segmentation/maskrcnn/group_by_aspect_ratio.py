@@ -8,13 +8,14 @@ from collections import defaultdict
 import copy
 from itertools import repeat, chain
 import math
+import os
 import numpy as np
 
 import torch
 import torch.utils.data
 from torch.utils.data.sampler import BatchSampler, Sampler
-from torch.utils.model_zoo import tqdm
 import torchvision
+from tqdm import tqdm
 
 from PIL import Image
 
@@ -114,11 +115,12 @@ def _compute_aspect_ratios_slow(dataset, indices=None):
             return len(self.indices)
 
     sampler = SubsetSampler(indices)
+    worker_count = min(4, max(0, (os.cpu_count() or 1) - 1))
     data_loader = torch.utils.data.DataLoader(
         dataset,
         batch_size=1,
         sampler=sampler,
-        num_workers=14,  # you might want to increase it for faster processing
+        num_workers=worker_count,
         collate_fn=lambda x: x[0],
     )
     aspect_ratios = []

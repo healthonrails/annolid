@@ -49,6 +49,8 @@ class CocoEvaluator:
 
     def synchronize_between_processes(self):
         for iou_type in self.iou_types:
+            if not self.eval_imgs[iou_type]:
+                continue
             self.eval_imgs[iou_type] = np.concatenate(self.eval_imgs[iou_type], 2)
             create_common_coco_eval(
                 self.coco_eval[iou_type], self.img_ids, self.eval_imgs[iou_type]
@@ -261,6 +263,10 @@ def loadRes(self, resFile):
     else:
         anns = resFile
     assert isinstance(anns, list), "results in not an array of objects"
+    if not anns:
+        res.dataset["annotations"] = []
+        createIndex(res)
+        return res
     annsImgIds = [ann["image_id"] for ann in anns]
     assert set(annsImgIds) == (set(annsImgIds) & set(self.getImgIds())), (
         "Results do not correspond to current coco set"

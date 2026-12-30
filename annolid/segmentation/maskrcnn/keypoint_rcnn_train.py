@@ -12,8 +12,8 @@ CLI launcher pattern.
 
 from __future__ import annotations
 
-import csv
 import logging
+import math
 import os
 import time
 from pathlib import Path
@@ -24,14 +24,16 @@ import torch
 from annolid.segmentation.maskrcnn.coco_dataset import (
     build_keypoint_train_loader,
     build_keypoint_val_loader,
+    load_class_names,
     load_keypoint_meta,
+    load_reverse_category_id_map,
 )
-from annolid.utils.tb_utils import (
-    _draw_loss_curve_image,
-    _sanitize_tb_image_tensor,
-    _try_create_summary_writer,
-    sanitize_tensorboard_tag,
+from annolid.segmentation.maskrcnn.model import (
+    atomic_torch_save,
+    build_keypoint_rcnn_model,
 )
+from annolid.segmentation.maskrcnn.tb_logger import BaseRCNNTBLogger
+from annolid.utils.atomic_io import atomic_write_json, atomic_write_text
 from annolid.utils.devices import resolve_device_str
 from annolid.utils.runs import allocate_run_dir, shared_runs_root
 
@@ -44,8 +46,10 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 
-def _get_device() -> str:
-    """Return the best available torch device (CUDA > CPU; MPS skipped)."""
+def _get_device(device: Optional[str] = None) -> str:
+    """Return the best available torch device (CUDA > CPU; MPS skipped by default)."""
+    if device is not None and str(device).strip():
+        return resolve_device_str(device, allow_mps=False, torch_module=torch)
     return resolve_device_str(allow_mps=False, torch_module=torch)
 
 
@@ -58,48 +62,16 @@ def _build_keypoint_model(
     num_classes: int,
     num_keypoints: int,
     weights: Optional[str] = None,
+    *,
+    pretrained: bool = True,
 ) -> torch.nn.Module:
-    """Construct a Keypoint R-CNN model.
-
-    Args:
-        num_classes: Number of foreground classes **+ 1** for background.
-        num_keypoints: Number of body keypoints per instance.
-        weights: Path to a ``.pth`` checkpoint to load, or ``None`` to use
-            COCO-pretrained weights from torchvision.
-    """
-    from torchvision.models.detection import (
-        keypointrcnn_resnet50_fpn,
-        KeypointRCNN_ResNet50_FPN_Weights,
+    """Construct a Keypoint R-CNN model with custom box & keypoint heads."""
+    return build_keypoint_rcnn_model(
+        num_classes=num_classes,
+        num_keypoints=num_keypoints,
+        weights=weights,
+        pretrained=pretrained,
     )
-    from torchvision.models.detection.faster_rcnn import FastRCNNPredictor
-    from torchvision.models.detection.keypoint_rcnn import KeypointRCNNPredictor
-
-    if weights is None:
-        model = keypointrcnn_resnet50_fpn(
-            weights=KeypointRCNN_ResNet50_FPN_Weights.COCO_V1
-        )
-    else:
-        model = keypointrcnn_resnet50_fpn(weights=None)
-
-    # Replace box head
-    in_features = model.roi_heads.box_predictor.cls_score.in_features
-    model.roi_heads.box_predictor = FastRCNNPredictor(in_features, num_classes)
-
-    # Replace keypoint head
-    in_features_kp = model.roi_heads.keypoint_predictor.kps_score_lowres.in_channels
-    model.roi_heads.keypoint_predictor = KeypointRCNNPredictor(
-        in_features_kp, num_keypoints
-    )
-
-    if weights is not None:
-        from annolid.utils.safe_torch_load import safe_torch_load
-
-        state = safe_torch_load(weights, map_location="cpu")
-        if "model" in state:
-            state = state["model"]
-        model.load_state_dict(state, strict=False)
-
-    return model
 
 
 # ---------------------------------------------------------------------------
@@ -314,152 +286,21 @@ def draw_keypoint_overlay(
 # ---------------------------------------------------------------------------
 
 
-class KeypointRCNNTBLogger:
+class KeypointRCNNTBLogger(BaseRCNNTBLogger):
     """TensorBoard logger for Keypoint R-CNN training."""
 
-    def __init__(self, run_dir: str | Path, writer=None) -> None:
-        self.run_dir = Path(run_dir).expanduser().resolve()
-        self._writer = writer
-        self._csv_path = self.run_dir / "training_log.csv"
-        self._csv_file = None
-        self._csv_writer = None
-        self._last_step_logged: Optional[int] = None
-
-    @property
-    def writer(self):
-        if self._writer is None:
-            tb_dir = self.run_dir / "tensorboard"
-            tb_dir.mkdir(parents=True, exist_ok=True)
-            self._writer = _try_create_summary_writer(tb_dir)
-        return self._writer
-
-    def _ensure_csv(self) -> None:
-        if self._csv_writer is not None:
-            return
-        self._csv_file = open(self._csv_path, "w", newline="", encoding="utf-8")
-        self._csv_writer = csv.DictWriter(
-            self._csv_file,
-            fieldnames=[
-                "iteration",
-                "train_loss",
-                "loss_classifier",
-                "loss_box_reg",
-                "loss_keypoint",
-                "loss_objectness",
-                "loss_rpn_box_reg",
-                "lr",
-            ],
-        )
-        self._csv_writer.writeheader()
-
-    def close(self) -> None:
-        if self._csv_file is not None:
-            try:
-                self._csv_file.flush()
-                self._csv_file.close()
-            except (OSError, ValueError):
-                logger.debug(
-                    "Failed flushing/closing Keypoint R-CNN metrics CSV",
-                    exc_info=True,
-                )
-        w = self._writer
-        if w is not None:
-            try:
-                w.flush()
-                w.close()
-            except (OSError, RuntimeError, ValueError, AttributeError):
-                logger.debug(
-                    "Failed flushing/closing Keypoint R-CNN TensorBoard writer",
-                    exc_info=True,
-                )
-
-    def log_hparams(self, hparams: Dict[str, Any]) -> None:
-        w = self.writer
-        if w is None:
-            return
-        lines = ["**Keypoint R-CNN Hyperparameters**", ""]
-        for k in sorted(hparams):
-            lines.append(f"- `{k}`: {hparams[k]}")
-        w.add_text("kprcnn/hparams", "\n".join(lines), 0)
-        w.flush()
-
-    def log_iter(self, iteration: int, loss_dict: Dict[str, Any], lr: float) -> None:
-        w = self.writer
-        total = sum(
-            v.item() if hasattr(v, "item") else float(v) for v in loss_dict.values()
-        )
-        if w is not None:
-            for k, v in loss_dict.items():
-                tag = sanitize_tensorboard_tag(f"loss/{k}")
-                w.add_scalar(
-                    tag, float(v.item() if hasattr(v, "item") else v), iteration
-                )
-            w.add_scalar("loss/total", float(total), iteration)
-            w.add_scalar("train/lr", float(lr), iteration)
-        try:
-            self._ensure_csv()
-            row: Dict[str, Any] = {
-                "iteration": iteration,
-                "train_loss": total,
-                "lr": lr,
-            }
-            for k, v in loss_dict.items():
-                row[k] = float(v.item() if hasattr(v, "item") else v)
-            self._csv_writer.writerow(row)  # type: ignore[union-attr]
-        except (OSError, ValueError, TypeError, csv.Error, AttributeError):
-            logger.debug(
-                "Failed writing Keypoint R-CNN iteration metrics to CSV",
-                exc_info=True,
-            )
-        self._last_step_logged = iteration
-
-    def log_eval(self, eval_results: Dict[str, float], iteration: int) -> None:
-        w = self.writer
-        if w is None:
-            return
-        for k, v in eval_results.items():
-            tag = sanitize_tensorboard_tag(f"metrics/{k}")
-            w.add_scalar(tag, float(v), iteration)
-        w.flush()
-
-    def log_loss_curve(self, iteration: int) -> None:
-        w = self.writer
-        if w is None or not self._csv_path.exists():
-            return
-        try:
-            img = _draw_loss_curve_image(
-                self._csv_path,
-                title="Keypoint R-CNN loss curve",
-                step_key="iteration",
-                train_key="train_loss",
-                val_key="val_loss",
-            )
-            if img is not None:
-                safe = _sanitize_tb_image_tensor(img)
-                w.add_image("kprcnn/loss_curve", safe, iteration)
-                w.flush()
-        except (ImportError, OSError, RuntimeError, ValueError, TypeError):
-            logger.debug(
-                "Failed logging Keypoint R-CNN loss curve to TensorBoard",
-                exc_info=True,
-            )
-
-    def finalize(self, *, ok: bool, error: Optional[str] = None) -> None:
-        w = self.writer
-        if w is None:
-            return
-        step = self._last_step_logged or 0
-        self.log_loss_curve(step)
-        w.add_text("annolid/status", "ok" if ok else "failed", step)
-        if error:
-            w.add_text("annolid/error", f"```\n{error}\n```", step)
-        try:
-            w.flush()
-        except (OSError, RuntimeError, ValueError, AttributeError):
-            logger.debug(
-                "Failed flushing Keypoint R-CNN TensorBoard writer on finalize",
-                exc_info=True,
-            )
+    _label_prefix = "kprcnn"
+    _title_prefix = "Keypoint R-CNN"
+    _csv_fieldnames = (
+        "iteration",
+        "train_loss",
+        "loss_classifier",
+        "loss_box_reg",
+        "loss_keypoint",
+        "loss_objectness",
+        "loss_rpn_box_reg",
+        "lr",
+    )
 
     def log_gt_examples(
         self,
@@ -677,14 +518,19 @@ class KeypointSegmentor:
         base_lr: float = 0.0025,
         num_workers: int = 0,
         checkpoint_period: int = 1000,
+        *,
+        device: Optional[str] = None,
+        pretrained: bool = True,
+        max_grad_norm: float = 10.0,
     ) -> None:
         self.dataset_dir = dataset_dir
-        self.batch_size = batch_size
-        self.max_iterations = max_iterations
-        self.checkpoint_period = checkpoint_period
-        self.score_threshold = score_threshold
-        self.base_lr = base_lr
-        self.num_workers = num_workers
+        self.batch_size = max(1, int(batch_size))
+        self.max_iterations = max(0, int(max_iterations))
+        self.checkpoint_period = max(1, int(checkpoint_period))
+        self.score_threshold = float(score_threshold)
+        self.base_lr = float(base_lr)
+        self.num_workers = max(0, int(num_workers))
+        self.max_grad_norm = float(max_grad_norm)
 
         self.logger = logging.getLogger(__name__)
 
@@ -697,11 +543,11 @@ class KeypointSegmentor:
                 )
             )
         else:
-            self.out_put_dir = out_put_dir
+            self.out_put_dir = str(out_put_dir)
 
         os.makedirs(self.out_put_dir, exist_ok=True)
 
-        # Load keypoint metadata from the training annotations.
+        # Load keypoint & category metadata from the training annotations.
         train_ann = Path(self.dataset_dir) / "train" / "annotations.json"
         self.kp_meta = load_keypoint_meta(str(train_ann))
         self.num_keypoints: int = self.kp_meta["num_keypoints"]
@@ -713,16 +559,21 @@ class KeypointSegmentor:
                 "Make sure categories[*].keypoints is populated in annotations.json."
             )
 
-        # +1 for background class (single foreground class for keypoint detection)
-        self.num_classes = 2
+        self.class_names: List[str] = load_class_names(str(train_ann))
+        # +1 for background class (supports multi-class keypoint datasets cleanly)
+        self.num_classes = max(2, len(self.class_names) + 1)
 
         self.logger.info(f"Keypoints ({self.num_keypoints}): {self.keypoint_names}")
-        self.logger.info(f"Max iterations: {max_iterations}")
-        self.logger.info(f"Batch size: {batch_size}")
+        self.logger.info(f"Classes ({len(self.class_names)}): {self.class_names}")
+        self.logger.info(f"Max iterations: {self.max_iterations}")
+        self.logger.info(f"Batch size: {self.batch_size}")
 
-        self.device = _get_device()
+        self.device = _get_device(device)
         self.model = _build_keypoint_model(
-            self.num_classes, self.num_keypoints, weights=model_pth_path
+            self.num_classes,
+            self.num_keypoints,
+            weights=model_pth_path,
+            pretrained=pretrained,
         )
         self.model.to(self.device)
 
@@ -736,6 +587,10 @@ class KeypointSegmentor:
             num_workers=self.num_workers,
             device=self.device,
         )
+        if len(train_loader) == 0:
+            raise ValueError(
+                f"Training DataLoader is empty for dataset: {self.dataset_dir}"
+            )
 
         self.model.train()
 
@@ -752,6 +607,8 @@ class KeypointSegmentor:
         self.tb_logger.log_hparams(
             {
                 "dataset_dir": self.dataset_dir,
+                "num_classes": self.num_classes,
+                "class_names": self.class_names,
                 "num_keypoints": self.num_keypoints,
                 "keypoint_names": self.keypoint_names,
                 "max_iterations": self.max_iterations,
@@ -762,98 +619,115 @@ class KeypointSegmentor:
             }
         )
 
-        # Log a few ground-truth examples from the first training batch so the
-        # user can verify that data loading and augmentation are correct.
         try:
-            first_images, first_targets = next(iter(train_loader))
-            self.tb_logger.log_gt_examples(
-                list(first_images),
-                list(first_targets),
-                keypoint_names=self.keypoint_names,
-                skeleton=self.kp_meta.get("skeleton"),
-                iteration=0,
+            try:
+                first_images, first_targets = next(iter(train_loader))
+                self.tb_logger.log_gt_examples(
+                    list(first_images),
+                    list(first_targets),
+                    keypoint_names=self.keypoint_names,
+                    skeleton=self.kp_meta.get("skeleton"),
+                    iteration=0,
+                )
+            except Exception as exc:
+                self.logger.debug("Could not log GT examples: %s", exc)
+
+            iteration = 0
+            start_time = time.time()
+
+            while iteration < self.max_iterations:
+                for images, targets in train_loader:
+                    if iteration >= self.max_iterations:
+                        break
+
+                    images = [img.to(self.device) for img in images]
+                    targets = [
+                        {
+                            k: v.to(self.device) if hasattr(v, "to") else v
+                            for k, v in t.items()
+                        }
+                        for t in targets
+                    ]
+
+                    loss_dict = self.model(images, targets)
+                    losses = sum(loss_dict.values())
+                    loss_val = float(losses.item())
+                    if not math.isfinite(loss_val):
+                        raise RuntimeError(
+                            f"Non-finite Keypoint R-CNN loss ({loss_val}) at iteration {iteration + 1}: "
+                            f"{ {k: float(v.item()) for k, v in loss_dict.items()} }"
+                        )
+
+                    optimizer.zero_grad()
+                    losses.backward()
+                    if self.max_grad_norm > 0.0:
+                        torch.nn.utils.clip_grad_norm_(params, self.max_grad_norm)
+                    optimizer.step()
+
+                    current_lr = optimizer.param_groups[0]["lr"]
+                    lr_scheduler.step()
+
+                    iteration += 1
+
+                    if iteration % 50 == 0 or iteration == self.max_iterations:
+                        elapsed = time.time() - start_time
+                        loss_str = ", ".join(
+                            f"{k}: {v.item():.4f}" for k, v in loss_dict.items()
+                        )
+                        self.logger.info(
+                            f"iter {iteration}/{self.max_iterations} "
+                            f"({elapsed:.0f}s) — {loss_str} — "
+                            f"total: {loss_val:.4f}"
+                        )
+                        self.tb_logger.log_iter(iteration, loss_dict, current_lr)
+
+                    if iteration % self.checkpoint_period == 0:
+                        self._save_checkpoint(iteration)
+                        self.tb_logger.log_loss_curve(iteration)
+                        try:
+                            self._eval_iteration = iteration
+                            eval_results = self.evaluate_model()
+                            if eval_results:
+                                self.tb_logger.log_eval(eval_results, iteration)
+                        except Exception as exc:
+                            self.logger.info(f"Mid-training evaluation skipped: {exc}")
+
+            self._save_checkpoint(iteration, final=True)
+            self.logger.info(
+                f"Keypoint R-CNN training complete after {iteration} iterations."
             )
+
+            try:
+                self._eval_iteration = iteration
+                eval_results = self.evaluate_model()
+                if eval_results:
+                    self.tb_logger.log_eval(eval_results, iteration)
+            except Exception as exc:
+                self.logger.info(f"Evaluation skipped: {exc}")
+
+            self.tb_logger.finalize(ok=True)
         except Exception as exc:
-            self.logger.debug("Could not log GT examples: %s", exc)
-
-        iteration = 0
-        start_time = time.time()
-
-        while iteration < self.max_iterations:
-            for images, targets in train_loader:
-                if iteration >= self.max_iterations:
-                    break
-
-                images = [img.to(self.device) for img in images]
-                targets = [
-                    {k: v.to(self.device) for k, v in t.items()} for t in targets
-                ]
-
-                loss_dict = self.model(images, targets)
-                losses = sum(loss_dict.values())
-
-                optimizer.zero_grad()
-                losses.backward()
-                optimizer.step()
-
-                current_lr = optimizer.param_groups[0]["lr"]
-                lr_scheduler.step()
-
-                iteration += 1
-
-                if iteration % 50 == 0:
-                    elapsed = time.time() - start_time
-                    loss_str = ", ".join(
-                        f"{k}: {v.item():.4f}" for k, v in loss_dict.items()
-                    )
-                    self.logger.info(
-                        f"iter {iteration}/{self.max_iterations} "
-                        f"({elapsed:.0f}s) — {loss_str} — "
-                        f"total: {losses.item():.4f}"
-                    )
-                    self.tb_logger.log_iter(iteration, loss_dict, current_lr)
-
-                if iteration % self.checkpoint_period == 0:
-                    self._save_checkpoint(iteration)
-                    self.tb_logger.log_loss_curve(iteration)
-                    try:
-                        self._eval_iteration = iteration
-                        eval_results = self.evaluate_model()
-                        if eval_results:
-                            self.tb_logger.log_eval(eval_results, iteration)
-                    except Exception as exc:
-                        self.logger.info(f"Mid-training evaluation skipped: {exc}")
-
-        self._save_checkpoint(iteration, final=True)
-        self.logger.info(
-            f"Keypoint R-CNN training complete after {iteration} iterations."
-        )
-
-        try:
-            self._eval_iteration = iteration
-            eval_results = self.evaluate_model()
-            if eval_results:
-                self.tb_logger.log_eval(eval_results, iteration)
-        except Exception as exc:
-            self.logger.info(f"Evaluation skipped: {exc}")
-
-        self.tb_logger.finalize(ok=True)
+            self.tb_logger.finalize(ok=False, error=str(exc))
+            raise
+        finally:
+            self.tb_logger.close()
 
     def _save_checkpoint(self, iteration: int, final: bool = False) -> str:
         suffix = "final" if final else f"{iteration:07d}"
         path = Path(self.out_put_dir) / f"model_{suffix}.pth"
-        torch.save(
+        saved = atomic_torch_save(
             {
                 "model": self.model.state_dict(),
                 "iteration": iteration,
                 "num_keypoints": self.num_keypoints,
-                "keypoint_names": self.keypoint_names,
+                "keypoint_names": list(self.keypoint_names),
                 "num_classes": self.num_classes,
+                "class_names": list(self.class_names),
             },
-            str(path),
+            path,
         )
-        self.logger.info(f"Checkpoint saved: {path}")
-        return str(path)
+        self.logger.info(f"Checkpoint saved: {saved}")
+        return str(saved)
 
     def evaluate_model(self) -> Optional[Dict[str, float]]:
         """Evaluate the model on the validation split using OKS (COCO keypoint AP)."""
@@ -870,95 +744,94 @@ class KeypointSegmentor:
             batch_size=1,
             num_workers=self.num_workers,
         )
+        rev_cat_map = load_reverse_category_id_map(
+            val_ann_path, class_names=self.class_names
+        )
 
+        was_training = self.model.training
         self.model.eval()
         coco_gt = COCO(str(val_ann_path))
         results: List[Dict[str, Any]] = []
 
-        # Collect images+output for overlay logging (keep first few).
         overlay_images: List[Any] = []
         overlay_targets: List[Dict[str, Any]] = []
         overlay_outputs: List[Dict[str, Any]] = []
         max_overlay = 4
 
-        with torch.no_grad():
-            for images, targets in val_loader:
-                images = [img.to(self.device) for img in images]
-                outputs = self.model(images)
-
-                # Collect images for overlays (stay on CPU).
-                if len(overlay_images) < max_overlay:
-                    for img_gpu, tgt, out in zip(images, targets, outputs):
-                        if len(overlay_images) >= max_overlay:
-                            break
-                        overlay_images.append(img_gpu.cpu())
-                        overlay_targets.append(
-                            {
-                                k: v.cpu() if hasattr(v, "cpu") else v
-                                for k, v in tgt.items()
-                            }
-                        )
-                        overlay_outputs.append(
-                            {
-                                k: v.cpu() if hasattr(v, "cpu") else v
-                                for k, v in out.items()
-                            }
-                        )
-
-                for target, output in zip(targets, outputs):
-                    image_id = target["image_id"]
-                    if isinstance(image_id, torch.Tensor):
-                        image_id = image_id.item()
-
-                    boxes = output["boxes"].cpu()
-                    scores = output["scores"].cpu()
-                    labels = output["labels"].cpu()
-                    keypoints = output.get("keypoints")  # [N, K, 3]
-
-                    for i in range(len(boxes)):
-                        x1, y1, x2, y2 = boxes[i].tolist()
-                        kp_entry: Optional[List[float]] = None
-                        if keypoints is not None:
-                            kp_i = keypoints[i].cpu().tolist()  # [K, 3]
-                            kp_entry = [
-                                coord for kp in kp_i for coord in kp
-                            ]  # flat [x,y,v, x,y,v, …]
-
-                        record: Dict[str, Any] = {
-                            "image_id": image_id,
-                            "category_id": int(labels[i]),
-                            "bbox": [x1, y1, x2 - x1, y2 - y1],
-                            "score": float(scores[i]),
-                        }
-                        if kp_entry is not None:
-                            record["keypoints"] = kp_entry
-                        results.append(record)
-
-        if not results:
-            self.logger.info("No detections on validation set.")
-            return None
-
-        # Log prediction overlays before COCO eval.
-        if overlay_images and hasattr(self, "_eval_iteration"):
-            try:
-                self.tb_logger.log_pred_examples(
-                    overlay_images,
-                    overlay_targets,
-                    overlay_outputs,
-                    keypoint_names=self.keypoint_names,
-                    skeleton=self.kp_meta.get("skeleton"),
-                    score_threshold=self.score_threshold,
-                    iteration=self._eval_iteration,
-                )
-            except Exception as exc:
-                self.logger.debug("log_pred_examples failed: %s", exc)
-
-        from annolid.utils.atomic_io import atomic_write_json
-
-        results_file = Path(self.out_put_dir) / "coco_kp_results.json"
-        atomic_write_json(results_file, results)
-
         try:
+            with torch.inference_mode():
+                for images, targets in val_loader:
+                    images = [img.to(self.device) for img in images]
+                    outputs = self.model(images)
+
+                    if len(overlay_images) < max_overlay:
+                        for img_gpu, tgt, out in zip(images, targets, outputs):
+                            if len(overlay_images) >= max_overlay:
+                                break
+                            overlay_images.append(img_gpu.cpu())
+                            overlay_targets.append(
+                                {
+                                    k: v.cpu() if hasattr(v, "cpu") else v
+                                    for k, v in tgt.items()
+                                }
+                            )
+                            overlay_outputs.append(
+                                {
+                                    k: v.cpu() if hasattr(v, "cpu") else v
+                                    for k, v in out.items()
+                                }
+                            )
+
+                    for target, output in zip(targets, outputs):
+                        image_id = target["image_id"]
+                        if isinstance(image_id, torch.Tensor):
+                            image_id = int(image_id.item())
+
+                        boxes = output["boxes"].detach().cpu()
+                        scores = output["scores"].detach().cpu()
+                        labels = output["labels"].detach().cpu()
+                        keypoints = output.get("keypoints")
+
+                        for i in range(len(boxes)):
+                            raw_label = int(labels[i])
+                            coco_cat_id = rev_cat_map.get(raw_label, raw_label)
+                            x1, y1, x2, y2 = boxes[i].tolist()
+                            kp_entry: Optional[List[float]] = None
+                            if keypoints is not None:
+                                kp_i = keypoints[i].detach().cpu().tolist()
+                                kp_entry = [coord for kp in kp_i for coord in kp]
+
+                            record: Dict[str, Any] = {
+                                "image_id": image_id,
+                                "category_id": coco_cat_id,
+                                "bbox": [x1, y1, x2 - x1, y2 - y1],
+                                "score": float(scores[i]),
+                            }
+                            if kp_entry is not None:
+                                record["keypoints"] = kp_entry
+                            results.append(record)
+
+            if not results:
+                self.logger.info("No detections on validation set.")
+                return None
+
+            if overlay_images and hasattr(self, "_eval_iteration"):
+                try:
+                    self.tb_logger.log_pred_examples(
+                        overlay_images,
+                        overlay_targets,
+                        overlay_outputs,
+                        keypoint_names=self.keypoint_names,
+                        skeleton=self.kp_meta.get("skeleton"),
+                        score_threshold=self.score_threshold,
+                        iteration=self._eval_iteration,
+                    )
+                except Exception as exc:
+                    self.logger.debug("log_pred_examples failed: %s", exc)
+
+            results_file = Path(self.out_put_dir) / "coco_kp_results.json"
+            atomic_write_json(results_file, results)
+
             coco_dt = coco_gt.loadRes(str(results_file))
             coco_eval = COCOeval(coco_gt, coco_dt, "keypoints")
             num_kpts = len(self.keypoint_names) if self.keypoint_names else 0
@@ -976,17 +849,17 @@ class KeypointSegmentor:
             coco_eval.summarize()
 
             eval_results = {
-                "AP_kp": coco_eval.stats[0],
-                "AP_kp_50": coco_eval.stats[1],
-                "AP_kp_75": coco_eval.stats[2],
+                "AP_kp": float(coco_eval.stats[0]),
+                "AP_kp_50": float(coco_eval.stats[1]),
+                "AP_kp_75": float(coco_eval.stats[2]),
             }
             self.logger.info(f"Keypoint evaluation results: {eval_results}")
             out_eval_file = Path(self.out_put_dir) / "evaluation_results.txt"
-            with open(out_eval_file, "w", encoding="utf-8") as f:
-                f.write(str(eval_results))
+            atomic_write_text(out_eval_file, str(eval_results), encoding="utf-8")
             return eval_results
         except Exception as exc:
             self.logger.warning(f"OKS evaluation failed: {exc}")
             return None
         finally:
-            self.model.train()
+            if was_training:
+                self.model.train()

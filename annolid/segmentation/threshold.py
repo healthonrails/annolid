@@ -10,7 +10,7 @@ class InRange:
 
     def __init__(self):
         self.max_value = 255
-        self.max_value_h = 239
+        self.max_value_h = 179
         self.low_h = 0
         self.low_s = 68
         self.low_v = 140
@@ -80,18 +80,10 @@ class InRange:
         previous_location: float array, instance's center in the previous frame
         current_location: float array, instance's center in the current frame
         """
-        if int(cv2.__version__.split(".")[0]) == 3:
-            img, contours, hierarchy = cv2.findContours(
-                threshold.copy(), cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE
-            )
-
-            img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
-        else:
-            contours, hierarchy = cv2.findContours(
-                threshold.copy(), cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE
-            )
-
-        contours = list(contours)
+        found = cv2.findContours(
+            threshold.copy(), cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE
+        )
+        contours = list(found[0] if len(found) == 2 else found[1])
         out = frame.copy()
 
         i = 0
@@ -113,6 +105,9 @@ class InRange:
                 areas.append(area)
                 i += 1
 
+        if draw and contours and out.ndim == 3:
+            cv2.drawContours(out, contours, -1, (0, 255, 0), 2)
+
         return out, contours, current_location, areas
 
     def draw_contour_history(
@@ -120,11 +115,13 @@ class InRange:
         current_frame,
     ):
         for location, area in zip(self.location_history, self.area_history):
+            if not location or not area:
+                continue
             cx, cy = location[-1]
             cv2.putText(
                 current_frame,
                 f"{area[-1]}",
-                tuple([cx + 2, cy + 2]),
+                (int(cx) + 2, int(cy) + 2),
                 cv2.FONT_HERSHEY_SCRIPT_SIMPLEX,
                 1,
                 (0, 255, 0),
@@ -133,7 +130,10 @@ class InRange:
         return current_frame
 
     def run(self, video_file, min_area=70, max_area=150, draw_history=False):
-        cap = cv2.VideoCapture(video_file)
+        cap = cv2.VideoCapture(str(video_file))
+        if not cap.isOpened():
+            cap.release()
+            raise FileNotFoundError(f"Could not open video file: {video_file}")
         try:
             cv2.namedWindow(self.window_name)
 
@@ -182,7 +182,7 @@ class InRange:
 
             while True:
                 ret, frame = cap.read()
-                if frame is None:
+                if not ret or frame is None:
                     break
                 blur = cv2.GaussianBlur(frame, (5, 5), 0)
                 gray_img = cv2.cvtColor(blur, cv2.COLOR_BGR2GRAY)

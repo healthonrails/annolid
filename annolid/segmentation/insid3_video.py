@@ -854,6 +854,12 @@ class Insid3VideoProcessor:
             ):
                 if self._should_stop():
                     return "INSID3 video segmentation stopped by user."
+                # Preserve manual seed frame annotations intact rather than overwriting
+                # ground-truth seed polygons with patch-grid predictions.
+                if frame_number == seed_frame:
+                    written += 1
+                    self._report_progress(offset, total)
+                    continue
                 frame_image = self._frame_image(frame_number)
                 with torch_cancellable_forward(backbone, stop_event):
                     masks_by_label = self.segmenter.segment(

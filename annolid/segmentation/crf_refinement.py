@@ -5,13 +5,15 @@ from __future__ import annotations
 import contextlib
 import io
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import TYPE_CHECKING, Optional, Tuple
 
 import cv2
 import numpy as np
-import torch
 
 from annolid.utils.logger import logger
+
+if TYPE_CHECKING:  # pragma: no cover
+    import torch
 
 
 @dataclass(frozen=True)
@@ -88,6 +90,8 @@ class CrfMaskRefiner:
         if self._dense_crf_unavailable:
             return None
         try:
+            import torch
+
             device = self._select_device()
             crf = self._dense_crf_module(mask.shape, device)
             image_tensor = torch.from_numpy(image.astype(np.float32) / 255.0)
@@ -151,6 +155,8 @@ class CrfMaskRefiner:
         return module
 
     def _select_device(self) -> torch.device:
+        import torch
+
         from annolid.utils.devices import is_mps_available, resolve_torch_device
 
         req = str(self.device or "").strip().lower()
@@ -164,6 +170,8 @@ class CrfMaskRefiner:
         mask: np.ndarray,
         device: torch.device,
     ) -> tuple[torch.Tensor, np.ndarray, np.ndarray, np.ndarray]:
+        import torch
+
         band, inside_core, outside = _boundary_regions(mask, int(self.config.band_px))
         p_core = float(np.clip(self.config.p_core, 0.5, 0.999))
         fg_prob = np.full(mask.shape, 0.5, dtype=np.float32)

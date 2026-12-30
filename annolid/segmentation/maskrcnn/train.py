@@ -56,7 +56,9 @@ def main(args):
     utils.init_distributed_mode(args)
     print(args)
 
-    device = torch.device(args.device)
+    from annolid.utils.devices import resolve_torch_device
+
+    device = resolve_torch_device(args.device, allow_mps=False, torch_module=torch)
 
     # Data loading
     print("Loading dataset")
@@ -165,10 +167,10 @@ def main(args):
     print(f"Training time {total_time_str}")
 
 
-if __name__ == "__main__":
+def get_args_parser(add_help: bool = True):
     import argparse
 
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, add_help=add_help)
 
     parser.add_argument("--data-path", default="/content/datasets/", help="dataset")
     parser.add_argument("--dataset", default="coco", help="dataset")
@@ -178,7 +180,7 @@ if __name__ == "__main__":
         "-b", "--batch_size", default=2, type=int, help="images per gpu"
     )
     parser.add_argument(
-        "--epochs", default=26, type=int, metavar="N", help="number of totoal epochs"
+        "--epochs", default=26, type=int, metavar="N", help="number of total epochs"
     )
     parser.add_argument(
         "-j",
@@ -258,8 +260,8 @@ if __name__ == "__main__":
         "--pretrained",
         dest="pretrained",
         default=True,
-        help="Use pre-trained models",
-        action="store_true",
+        help="Use pre-trained models (pass --no-pretrained to train from scratch)",
+        action=argparse.BooleanOptionalAction,
     )
 
     # distributed training params
@@ -269,8 +271,11 @@ if __name__ == "__main__":
     parser.add_argument(
         "--dist-url", default="env://", help="url to setup distributed training"
     )
+    return parser
 
-    args = parser.parse_args()
+
+if __name__ == "__main__":
+    args = get_args_parser().parse_args()
 
     if args.output_dir:
         utils.mkdir(args.output_dir)

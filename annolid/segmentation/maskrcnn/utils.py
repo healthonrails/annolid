@@ -318,9 +318,10 @@ class MetricLogger:
             end = time.time()
         total_time = time.time() - start_time
         total_time_str = str(datetime.timedelta(seconds=int(total_time)))
+        denom = max(1, len(iterable))
         print(
             "{} Total time: {} ({:.4f} s / it)".format(
-                header, total_time_str, total_time / len(iterable)
+                header, total_time_str, total_time / denom
             )
         )
 
@@ -389,7 +390,12 @@ def is_main_process():
 
 def save_on_master(*args, **kwargs):
     if is_main_process():
-        torch.save(*args, **kwargs)
+        if len(args) >= 2 and isinstance(args[1], (str, os.PathLike)) and not kwargs:
+            from annolid.segmentation.maskrcnn.model import atomic_torch_save
+
+            atomic_torch_save(args[0], args[1])
+        else:
+            torch.save(*args, **kwargs)
 
 
 def init_distributed_mode(args):
