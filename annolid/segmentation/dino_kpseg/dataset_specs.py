@@ -7,7 +7,6 @@ from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
-import random
 import shutil
 from typing import Dict, Iterable, List, Optional, Tuple
 
@@ -69,7 +68,7 @@ __all__ = [
     "summarize_yolo_pose_labels",
 ]
 
-_IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff")
+_IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp")
 _LABELME_SUFFIX = ".json"
 
 
@@ -107,12 +106,12 @@ def _yolo_list_images(images_root: Path) -> List[Path]:
             out: List[Path] = []
             for line in lines:
                 raw = str(line).strip()
-                if not raw:
+                if not raw or raw.startswith("#"):
                     continue
                 p = Path(raw).expanduser()
                 if not p.is_absolute():
                     p = (base / p).resolve()
-                if p.exists():
+                if p.is_file():
                     out.append(p)
             return out
     paths: List[Path] = []
@@ -164,27 +163,24 @@ def _resolve_split_images(
 
 def _image_to_label_path(image_path: Path) -> Path:
     parts = list(image_path.parts)
-    try:
-        idx = parts.index("images")
-        parts[idx] = "labels"
-    except ValueError:
-        pass
-    label_path = Path(*parts).with_suffix(".txt")
-    return label_path
+    for idx in range(len(parts) - 1, -1, -1):
+        if parts[idx].lower() == "images":
+            parts[idx] = "labels"
+            break
+    return Path(*parts).with_suffix(".txt")
 
 
 def _image_to_labelme_path(image_path: Path) -> Path:
     """Best-effort mapping from image path -> LabelMe JSON path.
 
-    When `images/` appears in the path, it is swapped for `annotations/`.
-    Otherwise, the JSON is assumed to be a sidecar next to the image.
+    When `images/` appears in the path, the rightmost segment is swapped for
+    `annotations/`. Otherwise, the JSON is assumed to be a sidecar next to the image.
     """
     parts = list(image_path.parts)
-    try:
-        idx = parts.index("images")
-        parts[idx] = "annotations"
-    except ValueError:
-        pass
+    for idx in range(len(parts) - 1, -1, -1):
+        if parts[idx].lower() == "images":
+            parts[idx] = "annotations"
+            break
     return Path(*parts).with_suffix(_LABELME_SUFFIX)
 
 
@@ -194,7 +190,14 @@ def _parse_yolo_pose_line(
     # YOLO pose format: cls x y w h (kpt_count * dims)
     start = 5
     required = start + kpt_count * dims
-    if len(tokens) < required:
+    if len(tokens) != required:
+        return None
+    try:
+        int(tokens[0])
+        bbox_vals = [float(v) for v in tokens[1:start]]
+    except ValueError:
+        return None
+    if not all(math.isfinite(v) for v in bbox_vals):
         return None
     raw = tokens[start:required]
     try:
@@ -202,13 +205,17 @@ def _parse_yolo_pose_line(
     except ValueError:
         return None
 
-    values = np.asarray(values, dtype=np.float32).reshape(kpt_count, dims)
+    arr = np.asarray(values, dtype=np.float32).reshape(kpt_count, dims)
+    if not bool(np.isfinite(arr).all()):
+        return None
     if dims == 2:
-        xy = values
-        vis = np.ones((kpt_count, 1), dtype=np.float32) * 2.0
+        xy = arr
+        # YOLO 2D pose encodes unlabeled/missing keypoints as (0.0, 0.0).
+        present = (xy[:, 0] != 0.0) | (xy[:, 1] != 0.0)
+        vis = np.where(present, 2.0, 0.0).astype(np.float32).reshape(kpt_count, 1)
         return np.concatenate([xy, vis], axis=1)
     if dims >= 3:
-        return values[:, :3].astype(np.float32, copy=False)
+        return arr[:, :3].astype(np.float32, copy=False)
     return None
 
 
@@ -221,14 +228,17 @@ def _parse_yolo_pose_instance(
     # YOLO pose format: cls x y w h (kpt_count * dims)
     start = 5
     required = start + kpt_count * dims
-    if len(tokens) < required:
+    if len(tokens) != required:
         return None
     try:
+        int(tokens[0])
         bbox = np.asarray(
             [float(tokens[1]), float(tokens[2]), float(tokens[3]), float(tokens[4])],
             dtype=np.float32,
         )
     except ValueError:
+        return None
+    if not bool(np.isfinite(bbox).all()):
         return None
     kpts = _parse_yolo_pose_line(tokens, kpt_count=kpt_count, dims=dims)
     if kpts is None:
@@ -322,9 +332,12 @@ def _safe_float_pair(points: object) -> Optional[Tuple[float, float]]:
     if not isinstance(pt, (list, tuple)) or len(pt) < 2:
         return None
     try:
-        return float(pt[0]), float(pt[1])
+        x, y = float(pt[0]), float(pt[1])
     except Exception:
         return None
+    if not (math.isfinite(x) and math.isfinite(y)):
+        return None
+    return x, y
 
 
 def _extract_labelme_pose_payload(
@@ -880,15 +893,12 @@ def load_yolo_pose_spec(data_yaml: Path) -> YoloPoseDatasetSpec:
                 if all(ordered):
                     keypoint_names = ordered
 
+    from annolid.yolo.dataset_prep import validate_flip_idx
+
     flip_idx = None
     raw_flip = payload.get("flip_idx")
     if isinstance(raw_flip, (list, tuple)) and raw_flip:
-        try:
-            candidate = [int(v) for v in raw_flip]
-        except Exception:
-            candidate = None
-        if candidate and len(candidate) == kpt_count:
-            flip_idx = candidate
+        flip_idx = validate_flip_idx(raw_flip, kpt_count)
     if flip_idx is None and keypoint_names:
         inferred = _infer_flip_idx_from_names(keypoint_names, kpt_count=kpt_count)
         if inferred is not None:
@@ -947,6 +957,7 @@ class CocoPoseDatasetSpec:
     val_split: float
     val_seed: int
     auto_val_split: bool
+    test_ann: Optional[Path] = None
 
 
 def _load_coco_payload(path: Path) -> Dict[str, object]:
@@ -966,22 +977,34 @@ def _resolve_coco_image_path(
     image_root: Path,
     ann_path: Optional[Path] = None,
 ) -> Optional[Path]:
-    p = Path(str(file_name)).expanduser()
-    if p.is_absolute():
-        return p if p.exists() else None
+    from annolid.datasets.coco import _validate_coco_file_name
 
-    candidates = [
-        (ann_path.parent / p).resolve() if ann_path is not None else None,
-        (ann_path.parent / p.name).resolve() if ann_path is not None else None,
-        (image_root / p).resolve(),
-        (root / p).resolve(),
-        (root / "images" / p).resolve(),
-        (image_root / p.name).resolve(),
-        (root / "images" / p.name).resolve(),
-    ]
-    for cand in candidates:
-        if cand is not None and cand.exists():
-            return cand
+    rel = _validate_coco_file_name(file_name)
+    candidates: List[Tuple[Path, Path]] = []
+    if ann_path is not None:
+        ann_parent = ann_path.parent
+        candidates.append((ann_parent, ann_parent / rel))
+        candidates.append((ann_parent, ann_parent / rel.name))
+    candidates.extend(
+        [
+            (image_root, image_root / rel),
+            (root, root / rel),
+            (root / "images", root / "images" / rel),
+            (image_root, image_root / rel.name),
+            (root / "images", root / "images" / rel.name),
+        ]
+    )
+    for base, cand in candidates:
+        if not cand.exists():
+            continue
+        resolved = cand.resolve()
+        try:
+            resolved.relative_to(base.resolve())
+        except ValueError as exc:
+            raise ValueError(
+                f"COCO image file_name escapes dataset root: {file_name!r}"
+            ) from exc
+        return resolved
     return None
 
 
@@ -1028,6 +1051,7 @@ def load_coco_pose_spec(data_yaml: Path) -> CocoPoseDatasetSpec:
 
     train_ann = None
     val_ann = None
+    test_ann = None
     if payload.get("train"):
         train_ann = _resolve_dataset_path(
             str(payload.get("train")),
@@ -1040,11 +1064,17 @@ def load_coco_pose_spec(data_yaml: Path) -> CocoPoseDatasetSpec:
             yaml_path=data_yaml,
             root_path=root_path,
         )
+    if payload.get("test"):
+        test_ann = _resolve_dataset_path(
+            str(payload.get("test")),
+            yaml_path=data_yaml,
+            root_path=root_path,
+        )
     if train_ann is None and val_ann is None:
         raise ValueError("COCO spec requires at least one of 'train' or 'val'")
 
     ann_payload = None
-    for candidate in (train_ann, val_ann):
+    for candidate in (train_ann, val_ann, test_ann):
         if candidate is not None and candidate.exists():
             ann_payload = _load_coco_payload(candidate)
             break
@@ -1052,8 +1082,9 @@ def load_coco_pose_spec(data_yaml: Path) -> CocoPoseDatasetSpec:
         missing = [str(p) for p in (train_ann, val_ann) if p is not None]
         raise ValueError(f"No readable COCO annotation JSON found: {missing}")
 
-    categories = ann_payload.get("categories")
-    cat_list = categories if isinstance(categories, list) else []
+    from annolid.datasets.coco import extract_coco_categories
+
+    cat_list = extract_coco_categories(ann_payload)
     category_names: List[str] = []
     category_id_to_index: Dict[int, int] = {}
     for cat in cat_list:
@@ -1118,15 +1149,12 @@ def load_coco_pose_spec(data_yaml: Path) -> CocoPoseDatasetSpec:
             f"Expected {int(kpt_count)} keypoint names, got {len(keypoint_names)}"
         )
 
+    from annolid.yolo.dataset_prep import validate_flip_idx
+
     flip_idx = None
     raw_flip = payload.get("flip_idx")
     if isinstance(raw_flip, (list, tuple)) and raw_flip:
-        try:
-            candidate = [int(v) for v in raw_flip]
-        except Exception:
-            candidate = None
-        if candidate and len(candidate) == int(kpt_count):
-            flip_idx = candidate
+        flip_idx = validate_flip_idx(raw_flip, int(kpt_count))
     if flip_idx is None and keypoint_names:
         inferred = _infer_flip_idx_from_names(keypoint_names, kpt_count=int(kpt_count))
         if inferred is not None:
@@ -1158,6 +1186,7 @@ def load_coco_pose_spec(data_yaml: Path) -> CocoPoseDatasetSpec:
         val_split=val_split,
         val_seed=int(val_seed),
         auto_val_split=bool(auto_val_split),
+        test_ann=test_ann,
     )
 
 
@@ -1168,12 +1197,27 @@ def materialize_coco_pose_as_yolo(
     link_mode: str = "hardlink",
 ) -> Path:
     output_dir = Path(output_dir).expanduser().resolve()
+    protected_roots: List[Path] = [
+        Path(spec.root).expanduser().resolve(),
+        Path(spec.image_root).expanduser().resolve(),
+    ]
+    for ann_p in (spec.train_ann, spec.val_ann, spec.test_ann):
+        if ann_p is not None:
+            protected_roots.append(Path(ann_p).expanduser().resolve().parent)
+    for prot in protected_roots:
+        if output_dir == prot or output_dir in prot.parents:
+            raise ValueError(
+                f"Refusing to materialize YOLO dataset into COCO source root or ancestor: {output_dir}"
+            )
     if output_dir.exists():
         shutil.rmtree(output_dir)
     (output_dir / "images" / "train").mkdir(parents=True, exist_ok=True)
     (output_dir / "images" / "val").mkdir(parents=True, exist_ok=True)
     (output_dir / "labels" / "train").mkdir(parents=True, exist_ok=True)
     (output_dir / "labels" / "val").mkdir(parents=True, exist_ok=True)
+    if spec.test_ann is not None:
+        (output_dir / "images" / "test").mkdir(parents=True, exist_ok=True)
+        (output_dir / "labels" / "test").mkdir(parents=True, exist_ok=True)
 
     def _convert_split(
         split_name: str,
@@ -1228,8 +1272,11 @@ def materialize_coco_pose_as_yolo(
             height = _safe_int(image_rec.get("height")) or 0
             if width <= 0 or height <= 0:
                 try:
+                    from PIL import ImageOps
+
                     with Image.open(src_image) as pil:
-                        width, height = pil.size
+                        pil_t = ImageOps.exif_transpose(pil)
+                        width, height = pil_t.size
                 except Exception:
                     continue
             width_f = float(width)
@@ -1237,7 +1284,7 @@ def materialize_coco_pose_as_yolo(
             if width_f <= 0.0 or height_f <= 0.0:
                 continue
 
-            stem = f"{Path(file_name).stem}__{int(image_id)}"
+            stem = f"{Path(file_name.replace(chr(92), '/')).stem}__{int(image_id)}"
             suffix = src_image.suffix or ".jpg"
             dst_image = output_dir / "images" / split_name / f"{stem}{suffix}"
             _install_file(src_image, dst_image, mode=link_mode)
@@ -1245,6 +1292,8 @@ def materialize_coco_pose_as_yolo(
 
             lines: List[str] = []
             for ann in ann_by_image.get(image_id, []):
+                if ann.get("iscrowd"):
+                    continue
                 bbox = ann.get("bbox")
                 if not isinstance(bbox, list) or len(bbox) < 4:
                     continue
@@ -1252,22 +1301,35 @@ def materialize_coco_pose_as_yolo(
                     x, y, bw, bh = [float(v) for v in bbox[:4]]
                 except Exception:
                     continue
-                if bw <= 0.0 or bh <= 0.0:
+                if (
+                    not all(math.isfinite(v) for v in (x, y, bw, bh))
+                    or bw <= 0.0
+                    or bh <= 0.0
+                ):
                     continue
 
-                cx = (x + bw / 2.0) / width_f
-                cy = (y + bh / 2.0) / height_f
-                nw = bw / width_f
-                nh = bh / height_f
-                cx = float(np.clip(cx, 0.0, 1.0))
-                cy = float(np.clip(cy, 0.0, 1.0))
-                nw = float(np.clip(nw, 1e-8, 1.0))
-                nh = float(np.clip(nh, 1e-8, 1.0))
+                x1 = min(width_f, max(0.0, x))
+                y1 = min(height_f, max(0.0, y))
+                x2 = min(width_f, max(0.0, x + bw))
+                y2 = min(height_f, max(0.0, y + bh))
+                if x2 <= x1 or y2 <= y1:
+                    continue
+                cx = ((x1 + x2) / 2.0) / width_f
+                cy = ((y1 + y2) / 2.0) / height_f
+                nw = max(1e-8, (x2 - x1) / width_f)
+                nh = max(1e-8, (y2 - y1) / height_f)
 
                 category_id = _safe_int(ann.get("category_id"))
-                cls_idx = 0
-                if category_id is not None:
-                    cls_idx = int(spec.category_id_to_index.get(category_id, 0))
+                if (
+                    category_id is not None
+                    and category_id not in spec.category_id_to_index
+                ):
+                    continue
+                cls_idx = (
+                    int(spec.category_id_to_index[category_id])
+                    if category_id is not None
+                    else 0
+                )
 
                 raw_kpts = ann.get("keypoints")
                 if not isinstance(raw_kpts, list) or len(raw_kpts) < (
@@ -1284,17 +1346,26 @@ def materialize_coco_pose_as_yolo(
                     except Exception:
                         x_px, y_px, v = 0.0, 0.0, 0.0
 
+                    if (
+                        not (
+                            math.isfinite(x_px)
+                            and math.isfinite(y_px)
+                            and math.isfinite(v)
+                        )
+                        or v <= 0.0
+                    ):
+                        if int(spec.kpt_dims) == 2:
+                            kp_tokens.extend(["0.000000", "0.000000"])
+                        else:
+                            kp_tokens.extend(["0.000000", "0.000000", "0"])
+                        continue
+
                     x_n = float(np.clip(x_px / width_f, 0.0, 1.0))
                     y_n = float(np.clip(y_px / height_f, 0.0, 1.0))
                     if int(spec.kpt_dims) == 2:
                         kp_tokens.extend([f"{x_n:.6f}", f"{y_n:.6f}"])
                     else:
-                        if v < 0.0:
-                            vis = 0
-                        elif v > 2.0:
-                            vis = 2
-                        else:
-                            vis = int(round(v))
+                        vis = 1 if v < 1.5 else 2
                         kp_tokens.extend([f"{x_n:.6f}", f"{y_n:.6f}", f"{vis:d}"])
 
                 line = " ".join(
@@ -1322,27 +1393,14 @@ def materialize_coco_pose_as_yolo(
         val_split: float,
         seed: int,
     ) -> Tuple[set[int], set[int]]:
-        payload = _load_coco_payload(ann_path)
-        images_raw = payload.get("images")
-        images_list = images_raw if isinstance(images_raw, list) else []
-        image_ids = [
-            int(img_id)
-            for img_id in (
-                _safe_int(rec.get("id")) if isinstance(rec, dict) else None
-                for rec in images_list
-            )
-            if img_id is not None
-        ]
-        image_ids = sorted(set(image_ids))
-        if len(image_ids) <= 1 or float(val_split) <= 0.0:
-            return set(image_ids), set()
+        from annolid.datasets.coco import _split_image_ids_for_val
 
-        val_count = int(round(float(len(image_ids)) * float(val_split)))
-        val_count = max(1, min(len(image_ids) - 1, val_count))
-        rng = random.Random(int(seed))
-        val_ids = set(rng.sample(image_ids, val_count))
-        train_ids = {int(i) for i in image_ids if int(i) not in val_ids}
-        return train_ids, val_ids
+        return _split_image_ids_for_val(
+            ann_path,
+            val_split=val_split,
+            seed=seed,
+            payload=_load_coco_payload(ann_path),
+        )
 
     auto_val_split_used = False
     written_train = 0
@@ -1373,11 +1431,25 @@ def materialize_coco_pose_as_yolo(
         written_train = _convert_split("train", spec.train_ann)
         written_val = _convert_split("val", spec.val_ann)
 
+    written_test = (
+        _convert_split("test", spec.test_ann)
+        if spec.test_ann is not None and spec.test_ann.exists()
+        else 0
+    )
+
+    should_fallback_val = (
+        written_val == 0
+        and written_train > 0
+        and spec.val_ann is None
+        and bool(spec.auto_val_split)
+        and float(spec.val_split) > 0.0
+    )
+    val_entry = "images/train" if should_fallback_val else "images/val"
     names = list(spec.category_names or ["animal"])
     yolo_payload: Dict[str, object] = {
         "path": str(output_dir),
         "train": "images/train",
-        "val": "images/val",
+        "val": val_entry,
         "nc": int(max(1, len(names))),
         "names": names,
         "kpt_shape": [int(spec.kpt_count), int(spec.kpt_dims)],
@@ -1385,6 +1457,9 @@ def materialize_coco_pose_as_yolo(
             int(i): list(spec.keypoint_names) for i in range(int(max(1, len(names))))
         },
     }
+    if spec.test_ann is not None or written_test > 0:
+        yolo_payload["test"] = "images/test"
+        yolo_payload["images_test_count"] = int(written_test)
     if spec.flip_idx:
         yolo_payload["flip_idx"] = [int(x) for x in spec.flip_idx]
     if auto_val_split_used:
@@ -1395,9 +1470,12 @@ def materialize_coco_pose_as_yolo(
     yolo_payload["images_train_count"] = int(written_train)
     yolo_payload["images_val_count"] = int(written_val)
 
+    from annolid.utils.atomic_io import atomic_write_text
+
     yolo_yaml = output_dir / "data.yaml"
-    yolo_yaml.write_text(
-        yaml.safe_dump(yolo_payload, sort_keys=False),
+    atomic_write_text(
+        yolo_yaml,
+        yaml.safe_dump(yolo_payload, sort_keys=False, allow_unicode=True),
         encoding="utf-8",
     )
     return yolo_yaml
@@ -1480,22 +1558,50 @@ def _labelme_iter_pairs_from_jsonl(
     index_path: Path,
 ) -> Tuple[List[Path], List[Optional[Path]]]:
     from annolid.datasets.labelme_collection import iter_label_index_records
+    from annolid.utils.annotation_store import AnnotationStore
 
-    images: List[Path] = []
-    jsons: List[Optional[Path]] = []
+    index_parent = Path(index_path).expanduser().resolve().parent
+    latest_by_key: Dict[str, Tuple[Path, Optional[Path]]] = {}
+    key_order: List[str] = []
     for rec in iter_label_index_records(Path(index_path)):
         img = rec.get("image_path")
         js = rec.get("json_path")
-        if not isinstance(img, str) or not img:
+        if not isinstance(img, str) or not img.strip():
             continue
-        img_path = Path(img).expanduser().resolve()
-        js_path = (
-            Path(js).expanduser().resolve() if isinstance(js, str) and js else None
+        raw_img = Path(img.strip()).expanduser()
+        img_path = (
+            raw_img.resolve()
+            if raw_img.is_absolute()
+            else (index_parent / raw_img).resolve()
         )
+        js_path: Optional[Path] = None
+        if isinstance(js, str) and js.strip():
+            raw_js = Path(js.strip()).expanduser()
+            js_path = (
+                raw_js.resolve()
+                if raw_js.is_absolute()
+                else (index_parent / raw_js).resolve()
+            )
         if not img_path.exists():
             continue
-        images.append(img_path)
-        jsons.append(js_path if js_path and js_path.exists() else None)
+        resolved_js: Optional[Path] = None
+        if js_path is not None:
+            if js_path.exists():
+                resolved_js = js_path
+            else:
+                try:
+                    store = AnnotationStore.for_frame_path(js_path)
+                    fnum = AnnotationStore.extract_frame_number(js_path.stem)
+                    if fnum is not None and store.has_frame_fast(int(fnum)):
+                        resolved_js = js_path
+                except Exception:
+                    resolved_js = None
+        dedup_key = str(resolved_js or img_path)
+        if dedup_key not in latest_by_key:
+            key_order.append(dedup_key)
+        latest_by_key[dedup_key] = (img_path, resolved_js)
+    images = [latest_by_key[k][0] for k in key_order]
+    jsons = [latest_by_key[k][1] for k in key_order]
     return images, jsons
 
 
@@ -1561,15 +1667,12 @@ def load_labelme_pose_spec(data_yaml: Path) -> LabelMePoseDatasetSpec:
 
     keypoint_names = _load_kpt_names(payload, kpt_count=kpt_count)
 
+    from annolid.yolo.dataset_prep import validate_flip_idx
+
     flip_idx = None
     raw_flip = payload.get("flip_idx")
     if isinstance(raw_flip, (list, tuple)) and raw_flip:
-        try:
-            candidate = [int(v) for v in raw_flip]
-        except Exception:
-            candidate = None
-        if candidate and len(candidate) == kpt_count:
-            flip_idx = candidate
+        flip_idx = validate_flip_idx(raw_flip, kpt_count)
     if flip_idx is None and keypoint_names:
         inferred = _infer_flip_idx_from_names(keypoint_names, kpt_count=kpt_count)
         if inferred is not None:
@@ -1597,8 +1700,14 @@ def load_labelme_pose_spec(data_yaml: Path) -> LabelMePoseDatasetSpec:
             if split_path.suffix.lower() in {".txt", ".list"}:
                 return _labelme_iter_pairs_from_list(split_path)
             if split_path.suffix.lower() == _LABELME_SUFFIX:
-                # Single JSON: treat like a 1-line list.
-                return _labelme_iter_pairs_from_list(split_path)
+                from annolid.datasets.labelme_collection import resolve_image_path
+
+                img_p = resolve_image_path(split_path)
+                if img_p is not None and Path(img_p).exists():
+                    return [Path(img_p).expanduser().resolve()], [
+                        split_path.expanduser().resolve()
+                    ]
+                return [], []
             return _labelme_iter_pairs_from_list(split_path)
         return [], []
 

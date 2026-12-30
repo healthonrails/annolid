@@ -48,7 +48,7 @@ YOLO_TASK_LABEL_TO_KEY: Dict[str, str] = {
 YOLO_MODEL_SIZES: Tuple[str, ...] = ("n", "s", "m", "l", "x")
 
 _WEIGHT_NAME_RE = re.compile(
-    r"^(yolo(?:11|26|v8|v9|v10|v12|e-11|e-26))([nslmx])(?:(-seg|-pose|-obb|-cls))?(?:-pf)?\.pt$",
+    r"^(yolo(?:11|12|26|v8|v9|v10|v12|e-v8|e-11|e-26))([nslmx])(?:(-seg|-pose|-obb|-cls))?(?:-pf)?\.pt$",
     re.IGNORECASE,
 )
 
@@ -219,7 +219,7 @@ def compute_yolo_weight_name(
 ) -> str:
     """Compute a standard Ultralytics pretrained weight filename (e.g. yolo11n-seg.pt)."""
     fam = str(family or "yolo11").strip().lower()
-    if fam not in {"yolo11", "yolo26", "yolov8"}:
+    if fam not in {"yolo11", "yolo26", "yolov8", "yolo12"}:
         fam = "yolo11"
     label = task_key_to_label(task_text) or task_text
     suffix = YOLO_TASK_SUFFIXES.get(label, "")
@@ -258,24 +258,31 @@ def infer_yolo_task(
         raw = str(candidate or "").strip()
         if not raw:
             continue
-        parsed = parse_yolo_weight_spec(raw)
+        norm_raw = raw.replace("\\", "/")
+        # Exact bare task token (e.g. 'segment', 'pose', 'detect', 'obb', 'classify')
+        bare_label = task_key_to_label(norm_raw)
+        if bare_label is not None:
+            mapped = task_label_to_key(bare_label)
+            if mapped:
+                return mapped
+
+        parsed = parse_yolo_weight_spec(norm_raw)
         if parsed is not None:
             return task_label_to_key(parsed[1])
-        token = raw.lower()
-        if "-pose" in token or token.endswith("pose.pt") or "/pose/" in token:
+
+        name_lower = Path(norm_raw).name.lower()
+        if "-pose" in name_lower or name_lower.endswith("pose.pt"):
             return "pose"
-        if (
-            "-seg" in token
-            or token.endswith("seg.pt")
-            or "/segment/" in token
-            or "/seg/" in token
-        ):
+        if "-seg" in name_lower or name_lower.endswith("seg.pt"):
             return "seg"
-        if "-obb" in token or token.endswith("obb.pt") or "/obb/" in token:
+        if "-obb" in name_lower or name_lower.endswith("obb.pt"):
             return "obb"
-        if "-cls" in token or token.endswith("cls.pt") or "/classify/" in token:
+        if "-cls" in name_lower or name_lower.endswith("cls.pt"):
             return "cls"
-        # Check sibling args.yaml if a trained run checkpoint path was supplied.
+
+        # Check sibling args.yaml BEFORE falling back to parent directory heuristics
+        # so an unrelated ancestor folder name (e.g. '/mouse-pose-study/detect/best.pt')
+        # does not override the run's authoritative task metadata.
         try:
             path = Path(raw).expanduser()
             for parent in (path.parent, path.parent.parent):
@@ -305,15 +312,48 @@ def infer_yolo_task(
                 raw,
                 exc_info=True,
             )
+
+        # Prefer explicit task directory segments (rightmost segment wins) before
+        # weaker substring tokens so e.g. '/mouse-pose-study/detect/best.pt' -> 'detect'.
+        parts_lower = [part.lower() for part in norm_raw.split("/") if part]
+        dir_task_map = {
+            "detect": "detect",
+            "segment": "seg",
+            "seg": "seg",
+            "pose": "pose",
+            "obb": "obb",
+            "classify": "cls",
+            "cls": "cls",
+        }
+        for seg in reversed(parts_lower[:-1]):
+            mapped_dir = dir_task_map.get(seg)
+            if mapped_dir is not None:
+                return mapped_dir
+
+        token = norm_raw.lower()
+        if "-pose" in token:
+            return "pose"
+        if "-seg" in token:
+            return "seg"
+        if "-obb" in token:
+            return "obb"
+        if "-cls" in token:
+            return "cls"
     return None
 
 
 def is_yoloe_model(weight: Optional[str]) -> bool:
-    return "yoloe" in str(weight or "").strip().lower()
+    raw = str(weight or "").strip().replace("\\", "/")
+    if not raw:
+        return False
+    return "yoloe" in Path(raw).name.lower()
 
 
 def is_prompt_free_yoloe(weight: Optional[str]) -> bool:
-    w = str(weight or "").strip().lower()
+    raw = str(weight or "").strip().replace("\\", "/")
+    if not raw:
+        return False
+    w = Path(raw).name.lower()
     return "yoloe" in w and ("-pf." in w or w.endswith("-pf") or "-pf_" in w)
 
 

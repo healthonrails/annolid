@@ -12,15 +12,16 @@ import PIL.Image
 import shutil
 import yaml
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
-from random import Random
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 from collections import OrderedDict, defaultdict
 from annolid.utils.annotation_compat import img_b64_to_arr
-
-try:
-    from sklearn.model_selection import train_test_split
-except ImportError:  # pragma: no cover - optional dependency
-    train_test_split = None
+from annolid.annotation._labelme_yolo_helpers import (
+    clamp_bounds_to_cxcywh,
+    disambiguate_output_stem,
+    polygon_shoelace_area,
+    split_sequence_deterministic,
+    validate_yolo_dataset_name,
+)
 from annolid.utils.annotation_store import AnnotationStore, load_labelme_json
 from annolid.annotation.pose_schema import PoseSchema
 from annolid.annotation.keypoint_visibility import (
@@ -154,6 +155,7 @@ class Labelme2YOLO:
         recursive: bool = True,
         export_level: str = "instances",
         output_dir: Optional[Union[str, Path]] = None,
+        to_seg: bool = True,
         **_ignored_kwargs,
     ):
         level = str(export_level or "instances").strip().lower()
@@ -163,24 +165,27 @@ class Labelme2YOLO:
                 "Expected 'instances', 'parts', or 'both'."
             )
         self.export_level = level
+        self.to_seg = bool(to_seg)
         self.json_file_dir = json_dir
         self.output_dir: Optional[Path] = (
             Path(output_dir).expanduser().resolve() if output_dir else None
         )
         self.recursive = bool(recursive)
+        self.yolo_dataset_name = validate_yolo_dataset_name(yolo_dataset_name)
         labels, keypoints = self._scan_labels_and_keypoints(
             self.json_file_dir,
             export_level=self.export_level,
             recursive=self.recursive,
+            yolo_dataset_name=self.yolo_dataset_name,
         )
         self.label_to_id_dict = OrderedDict(
             (label, label_id) for label_id, label in enumerate(labels)
         )
-        self.yolo_dataset_name = yolo_dataset_name
-        self.annotation_type = "segmentation"
+        self.annotation_type = "segmentation" if self.to_seg else "detection"
         # e.g. [17, 2] or [17, 3] if visibility is included
         self.kpt_shape = None
         self.include_visibility = include_visibility
+        explicit_schema_requested = pose_schema_path is not None
         if pose_schema_path is None:
             base = Path(self.json_file_dir).expanduser()
             for name in ("pose_schema.json", "pose_schema.yaml", "pose_schema.yml"):
@@ -195,7 +200,13 @@ class Labelme2YOLO:
             try:
                 self.pose_schema = PoseSchema.load(pose_schema_path)
                 self.pose_schema.normalize_prefixed_keypoints()
-            except Exception:
+            except Exception as exc:
+                if explicit_schema_requested:
+                    logger.warning(
+                        "Failed loading explicit pose_schema_path=%s: %s",
+                        pose_schema_path,
+                        exc,
+                    )
                 self.pose_schema = None
 
         if self.pose_schema is None:
@@ -264,6 +275,15 @@ class Labelme2YOLO:
         """
 
         dataset_root = self._dataset_output_dir()
+        source_root = Path(self.json_file_dir).expanduser().resolve()
+        resolved_dataset_root = dataset_root.expanduser().resolve()
+        if resolved_dataset_root == source_root or source_root.is_relative_to(
+            resolved_dataset_root
+        ):
+            raise ValueError(
+                f"Refusing to create YOLO dataset at {resolved_dataset_root}: "
+                f"cannot be the same as or a parent of source directory {source_root}."
+            )
         dataset_root.mkdir(parents=True, exist_ok=True)
         # Define label and image directory paths
         self.label_folder = os.path.join(str(dataset_root), "labels/")
@@ -279,134 +299,71 @@ class Labelme2YOLO:
             os.path.join(self.image_folder, "test"),
         ]
 
+        # Remove any stale data.yaml so 0-item or cancelled runs never appear valid.
+        stale_yaml = dataset_root / "data.yaml"
+        if stale_yaml.is_file():
+            try:
+                stale_yaml.unlink()
+            except OSError:
+                logger.debug("Could not unlink stale %s", stale_yaml, exc_info=True)
+
         # Delete existing directories and create new ones
         for yolo_path in yolo_paths:
             if os.path.exists(yolo_path):
                 shutil.rmtree(yolo_path)
             os.makedirs(yolo_path)
 
-    def split_jsons(self, folders, json_names, val_size, test_size):
-        """Splits json files into training, validation, and test sets.
-
-        Args:
-            folders (list): List of subdirectories for train, val, and test data.
-            json_names (list): List of json file names.
-            val_size (float): Fraction of input data to be used for validation.
-            test_size (float): Fraction of input data to be used for testing.
-
-        Returns:
-            Tuple of lists: List of training, validation, and test json file names.
-
-        Raises:
-            ValueError: When the folders are specified, but one or more of train, val,
-              or test data directories are missing.
-        """
+    def split_jsons(
+        self,
+        folders,
+        json_names,
+        val_size,
+        test_size,
+        *,
+        seed: int = 0,
+        group_by_source: bool = False,
+    ):
+        """Splits json files into training, validation, and test sets deterministically."""
         if (
             len(folders) > 0
             and "train" in folders
             and "val" in folders
             and "test" in folders
         ):
-            # If the directories are specified, get the file names from them.
             train_folder = os.path.join(self.json_file_dir, "train/")
             train_jsons = [
                 train_name + ".json"
-                for train_name in os.listdir(train_folder)
+                for train_name in sorted(os.listdir(train_folder))
                 if os.path.isdir(os.path.join(train_folder, train_name))
             ]
 
             val_folder = os.path.join(self.json_file_dir, "val/")
             val_jsons = [
                 val_name + ".json"
-                for val_name in os.listdir(val_folder)
+                for val_name in sorted(os.listdir(val_folder))
                 if os.path.isdir(os.path.join(val_folder, val_name))
             ]
 
             test_folder = os.path.join(self.json_file_dir, "test/")
             test_jsons = [
                 test_name + ".json"
-                for test_name in os.listdir(test_folder)
+                for test_name in sorted(os.listdir(test_folder))
                 if os.path.isdir(os.path.join(test_folder, test_name))
             ]
 
             return train_jsons, val_jsons, test_jsons
 
-        if not json_names:
-            return [], [], []
-        if len(json_names) == 1:
-            return [json_names[0]], [], []
-        if val_size is None:
-            val_size = 0.0
-        if test_size is None:
-            test_size = 0.0
-        if float(val_size) <= 1e-8 and float(test_size) <= 1e-8:
-            return list(json_names), [], []
-
-        # Randomly split the input data into train, validation, and test sets.
-        if train_test_split is not None:
-            try:
-                train_idxs, val_idxs = train_test_split(
-                    range(len(json_names)),
-                    test_size=val_size,
-                    random_state=0,
-                    shuffle=True,
-                )
-                tmp_train_len = len(train_idxs)
-                test_idxs = []
-                if test_size > 1e-8 and tmp_train_len:
-                    train_subset_indices = list(range(tmp_train_len))
-                    train_idxs_sub, test_subset = train_test_split(
-                        train_subset_indices,
-                        test_size=test_size / max(1 - val_size, 1e-8),
-                        random_state=0,
-                        shuffle=True,
-                    )
-                    test_idxs = [train_idxs[idx] for idx in test_subset]
-                    train_idxs = [train_idxs[idx] for idx in train_idxs_sub]
-            except ValueError:
-                # sklearn can fail for small n (e.g. n_samples=1 with non-zero fractions).
-                train_idxs, val_idxs, test_idxs = [], [], []
-        else:
-            total = len(json_names)
-            indices = list(range(total))
-            rng = Random(0)
-            rng.shuffle(indices)
-            val_count = int(round(total * val_size))
-            val_count = min(max(val_count, 0), total)
-            remaining = total - val_count
-            adjusted_test_fraction = 0.0
-            if remaining > 0 and (1 - val_size) > 1e-8:
-                adjusted_test_fraction = max(0.0, min(1.0, test_size / (1 - val_size)))
-            test_count = int(round(remaining * adjusted_test_fraction))
-            test_count = min(max(test_count, 0), remaining)
-            val_idxs = indices[:val_count]
-            test_idxs = indices[val_count : val_count + test_count]
-            train_idxs = indices[val_count + test_count :]
-
-        # Ensure we always have at least one training sample when possible.
-        if not train_idxs:
-            train_idxs = []
-        if not val_idxs:
-            val_idxs = []
-        if not test_idxs:
-            test_idxs = []
-        if not train_idxs:
-            if val_idxs:
-                train_idxs.append(val_idxs.pop())
-            elif test_idxs:
-                train_idxs.append(test_idxs.pop())
-            else:
-                train_idxs = [0]
-
-        train_jsons = (
-            [json_names[train_idx] for train_idx in train_idxs] if train_idxs else []
+        root_path = (
+            Path(self.json_file_dir).expanduser() if self.json_file_dir else None
         )
-        val_jsons = [json_names[val_idx] for val_idx in val_idxs] if val_idxs else []
-        test_jsons = (
-            [json_names[test_idx] for test_idx in test_idxs] if test_idxs else []
+        return split_sequence_deterministic(
+            json_names,
+            val_size=float(val_size or 0.0),
+            test_size=float(test_size or 0.0),
+            seed=int(seed),
+            group_by_source=bool(group_by_source),
+            root=root_path,
         )
-
-        return train_jsons, val_jsons, test_jsons
 
     @dataclass(frozen=True)
     class _LabelmeItem:
@@ -467,7 +424,7 @@ class Labelme2YOLO:
         paths = root.rglob("*.json") if self.recursive else root.glob("*.json")
         return (
             p
-            for p in paths
+            for p in sorted(paths)
             if p.is_file() and not should_ignore(p) and not is_non_labelme_json(p)
         )
 
@@ -503,6 +460,7 @@ class Labelme2YOLO:
     def _discover_items(self, *, require_image: bool = True) -> List["_LabelmeItem"]:
         root = Path(self.json_file_dir).expanduser().resolve()
         items: List[Labelme2YOLO._LabelmeItem] = []
+        used_stems_lower: Set[str] = set()
         for json_path in self._iter_labelme_json_paths():
             try:
                 data = load_labelme_json(json_path)
@@ -517,7 +475,10 @@ class Labelme2YOLO:
                 rel = json_path.resolve().relative_to(root)
             except Exception:
                 rel = Path(json_path.name)
-            output_stem = self._safe_output_stem(rel)
+            base_stem = self._safe_output_stem(rel)
+            output_stem = disambiguate_output_stem(
+                base_stem, rel.as_posix(), used_stems_lower
+            )
             image_path = self._resolve_image_path(data, json_path=json_path)
             if require_image and not image_path and not data.get("imageData"):
                 continue
@@ -546,6 +507,7 @@ class Labelme2YOLO:
         *,
         export_level: str = "instances",
         recursive: bool = True,
+        yolo_dataset_name: str = "YOLO_dataset",
     ) -> Tuple[List[str], List[str]]:
         """Scan annotation directory to collect class and keypoint label order."""
         label_order: List[str] = []
@@ -558,26 +520,28 @@ class Labelme2YOLO:
 
         root = Path(json_dir).expanduser()
         candidates = sorted(root.rglob("*.json") if recursive else root.glob("*.json"))
-        # Avoid scanning YOLO outputs (which can contain JSON metadata) and app log
-        # folders within the provided root directory (but allow roots that live inside
-        # those dirs, e.g. staging folders under logs/ or annolid_logs/).
+        # Match _iter_labelme_json_paths ignore set so source folders named YOLO_* are not skipped.
+        ignore_names = {
+            yolo_dataset_name,
+            "YOLO_dataset",
+            "YOLO_pose_vis",
+            "annolid_logs",
+            "logs",
+        }
 
         def should_ignore(path: Path) -> bool:
             try:
                 parts = set(path.relative_to(root).parts)
             except Exception:
                 parts = set(path.parts)
-            if "annolid_logs" in parts or "logs" in parts:
-                return True
-            for name in ("YOLO_dataset", "YOLO_pose_vis"):
-                if name in parts:
-                    return True
-            if any(p.startswith("YOLO_") for p in parts):
-                return True
-            return False
+            return any(name and name in parts for name in ignore_names)
 
         scanned_payloads: List[Tuple[Path, dict]] = []
-        disk_frames_by_dir: Dict[Path, Set[int]] = {}
+        # Key disk JSON frame overrides by (parent_dir, stem_prefix, frame_num)
+        # so multiple *_annotations.ndjson stores in the same directory do not shadow each other.
+        disk_frames_by_key: Dict[Tuple[Path, str], Set[int]] = {}
+        frame_suffix_re = re.compile(r"^(.*?)(?:[_-]?(?:frame[_-]?)?)(\d+)$", re.I)
+        suffix_len = len(AnnotationStore.STORE_SUFFIX)
 
         for json_path in candidates:
             if (
@@ -593,11 +557,18 @@ class Labelme2YOLO:
             if not isinstance(data, dict) or "shapes" not in data:
                 continue
             scanned_payloads.append((json_path, data))
-            m_f = re.search(r"(\d+)$", json_path.stem)
+            m_f = frame_suffix_re.match(json_path.stem)
             if m_f:
-                disk_frames_by_dir.setdefault(json_path.parent.resolve(), set()).add(
-                    int(m_f.group(1))
-                )
+                raw_prefix = m_f.group(1).rstrip("_- ")
+                frame_num = int(m_f.group(2))
+                parent_res = json_path.parent.resolve()
+                disk_frames_by_key.setdefault(
+                    (parent_res, raw_prefix.lower()), set()
+                ).add(frame_num)
+                if not raw_prefix:
+                    disk_frames_by_key.setdefault(
+                        (parent_res, json_path.parent.name.lower()), set()
+                    ).add(frame_num)
 
         # Also include AnnotationStore records not overridden by disk JSON files.
         store_candidates = sorted(
@@ -611,13 +582,19 @@ class Labelme2YOLO:
             try:
                 store = AnnotationStore(store_path)
                 store_dir = store_path.parent.resolve()
-                disk_frames = disk_frames_by_dir.get(store_dir, set())
+                prefix = store_path.name[:-suffix_len] or store_dir.name
+                norm_prefix = prefix.rstrip("_- ").lower()
+                disk_frames = (
+                    disk_frames_by_key.get((store_dir, norm_prefix), set())
+                    | disk_frames_by_key.get((store_dir, store_dir.name.lower()), set())
+                    | disk_frames_by_key.get((store_dir, ""), set())
+                )
                 for fno, rec in store.iter_records().items():
                     if int(fno) in disk_frames or not isinstance(rec, dict):
                         continue
                     if "shapes" not in rec:
                         continue
-                    synthetic_json = store_dir / f"{store_dir.name}_{int(fno):09d}.json"
+                    synthetic_json = store_dir / f"{prefix}_{int(fno):09d}.json"
                     scanned_payloads.append((synthetic_json, rec))
             except Exception:
                 continue
@@ -799,7 +776,9 @@ class Labelme2YOLO:
             lower_label = label.lower()
             for candidate in sorted(candidates, key=len, reverse=True):
                 if lower_label.startswith(candidate.lower()):
-                    return candidate
+                    suffix = label[len(candidate) :]
+                    if suffix == "" or suffix[0] in "_-:| ":
+                        return candidate
             # Only treat delimiters as instance/keypoint separators when the instance
             # prefix is known. Underscores are common inside keypoint names (e.g.
             # tail_base, left_ear) and should not be split blindly.
@@ -900,6 +879,10 @@ class Labelme2YOLO:
             return None
         if isinstance(value, int):
             return value
+        if isinstance(value, float):
+            if math.isfinite(value) and value.is_integer():
+                return int(value)
+            return None
         if isinstance(value, str):
             text = value.strip()
             if not text:
@@ -1113,20 +1096,122 @@ class Labelme2YOLO:
         bounds: Optional[Tuple[float, float, float, float]],
         image_width: int,
         image_height: int,
+        *,
+        pad_zero_extent: bool = True,
     ) -> List[float]:
-        if bounds is None or image_width == 0 or image_height == 0:
-            return [0.0, 0.0, 0.0, 0.0]
-        min_x, min_y, max_x, max_y = bounds
-        width = max(max_x - min_x, 0.0)
-        height = max(max_y - min_y, 0.0)
-        cx = min_x + width / 2.0
-        cy = min_y + height / 2.0
-        return [
-            cx / image_width,
-            cy / image_height,
-            width / image_width,
-            height / image_height,
+        return clamp_bounds_to_cxcywh(
+            bounds,
+            image_width,
+            image_height,
+            pad_zero_extent=pad_zero_extent,
+        )
+
+    def _extend_bounds_from_shape(
+        self,
+        bounds: Optional[List[float]],
+        shape: Dict[str, object],
+        shape_type: str,
+    ) -> Optional[List[float]]:
+        raw_pts = shape.get("points") or []
+        if shape_type == "circle" and len(raw_pts) >= 2:
+            try:
+                cx = float(raw_pts[0][0])
+                cy = float(raw_pts[0][1])
+                rad = math.hypot(float(raw_pts[1][0]) - cx, float(raw_pts[1][1]) - cy)
+                if math.isfinite(cx) and math.isfinite(cy) and math.isfinite(rad):
+                    bounds = self._extend_bounds(bounds, cx - rad, cy - rad)
+                    bounds = self._extend_bounds(bounds, cx + rad, cy + rad)
+            except (TypeError, ValueError, IndexError):
+                pass
+            return bounds
+        for point in raw_pts:
+            if not isinstance(point, (list, tuple)) or len(point) < 2:
+                continue
+            px, py = float(point[0]), float(point[1])
+            if math.isfinite(px) and math.isfinite(py):
+                bounds = self._extend_bounds(bounds, px, py)
+        return bounds
+
+    def _inside_regions_for_point(
+        self,
+        regions: List["Labelme2YOLO._PoseRegion"],
+        x: float,
+        y: float,
+        candidate_keys: Optional[Set[str]] = None,
+    ) -> List["Labelme2YOLO._PoseRegion"]:
+        if not regions:
+            return []
+        candidates = [
+            r
+            for r in regions
+            if candidate_keys is None or r.instance_key in candidate_keys
         ]
+        inside: List[Labelme2YOLO._PoseRegion] = []
+        for region in candidates:
+            if (
+                region.shape_type == "circle"
+                and region.center
+                and region.radius is not None
+            ):
+                dx = x - region.center[0]
+                dy = y - region.center[1]
+                if (dx * dx + dy * dy) <= (region.radius * region.radius):
+                    inside.append(region)
+                continue
+            if region.polygon and self._point_in_polygon(x, y, region.polygon):
+                inside.append(region)
+        return inside
+
+    def _best_region_for_point(
+        self,
+        regions: List["Labelme2YOLO._PoseRegion"],
+        instances: Dict[str, Dict[str, object]],
+        x: float,
+        y: float,
+        candidate_keys: Optional[Set[str]] = None,
+        *,
+        prefer_missing_keypoint: Optional[str] = None,
+    ) -> Optional[str]:
+        if not regions:
+            return None
+        candidates = [
+            r
+            for r in regions
+            if candidate_keys is None or r.instance_key in candidate_keys
+        ]
+        if not candidates:
+            return None
+
+        inside = self._inside_regions_for_point(regions, x, y, candidate_keys)
+        pool = inside or candidates
+        if prefer_missing_keypoint:
+            unowned = [
+                r
+                for r in pool
+                if prefer_missing_keypoint
+                not in (
+                    instances.get(r.instance_key, {}).get("keypoints") or {}  # type: ignore[union-attr]
+                )
+            ]
+            if unowned:
+                pool = unowned
+        if inside:
+            pool = sorted(
+                pool,
+                key=lambda r: (
+                    float(r.area if r.area is not None else 0.0),
+                    (x - r.centroid[0]) ** 2 + (y - r.centroid[1]) ** 2,
+                ),
+            )
+        else:
+            pool = sorted(
+                pool,
+                key=lambda r: (
+                    (x - r.centroid[0]) ** 2 + (y - r.centroid[1]) ** 2,
+                    float(r.area if r.area is not None else 0.0),
+                ),
+            )
+        return pool[0].instance_key if pool else None
 
     def _collect_pose_instances(
         self,
@@ -1139,7 +1224,8 @@ class Labelme2YOLO:
         polygon_labels: Set[str] = set()
         regions: List[Labelme2YOLO._PoseRegion] = []
         label_instance_keys: Dict[str, List[str]] = defaultdict(list)
-        group_to_instance_key: Dict[object, str] = {}
+        group_to_instance_keys: Dict[object, List[str]] = defaultdict(list)
+        label_group_to_instance_key: Dict[Tuple[str, object], str] = {}
         auto_counter: Dict[str, int] = defaultdict(int)
         explicit_group_id = False
         schema_instances: Set[str] = set()
@@ -1177,8 +1263,12 @@ class Labelme2YOLO:
                 auto_counter[instance_label] += 1
                 instance_key = f"{instance_label}@{idx}"
             register_instance_key(instance_label, instance_key)
-            if group_id is not None and group_id not in group_to_instance_key:
-                group_to_instance_key[group_id] = instance_key
+            if group_id is not None:
+                if instance_key not in group_to_instance_keys[group_id]:
+                    group_to_instance_keys[group_id].append(instance_key)
+                label_group_to_instance_key.setdefault(
+                    (instance_label.lower(), group_id), instance_key
+                )
 
             entry = instances.setdefault(
                 instance_key,
@@ -1195,12 +1285,9 @@ class Labelme2YOLO:
                 entry["class_label"] = class_label
                 entry["instance_label"] = instance_label
 
-            for point in shape.get("points") or []:
-                if not isinstance(point, (list, tuple)) or len(point) < 2:
-                    continue
-                entry["bounds"] = self._extend_bounds(
-                    entry["bounds"], point[0], point[1]
-                )
+            entry["bounds"] = self._extend_bounds_from_shape(
+                entry["bounds"], shape, shape_type
+            )
 
             region = self._region_from_shape(
                 shape,
@@ -1217,28 +1304,7 @@ class Labelme2YOLO:
         def inside_regions_for_point(
             x: float, y: float, candidate_keys: Optional[Set[str]] = None
         ) -> List[Labelme2YOLO._PoseRegion]:
-            if not regions:
-                return []
-            candidates = [
-                r
-                for r in regions
-                if candidate_keys is None or r.instance_key in candidate_keys
-            ]
-            inside: List[Labelme2YOLO._PoseRegion] = []
-            for region in candidates:
-                if (
-                    region.shape_type == "circle"
-                    and region.center
-                    and region.radius is not None
-                ):
-                    dx = x - region.center[0]
-                    dy = y - region.center[1]
-                    if (dx * dx + dy * dy) <= (region.radius * region.radius):
-                        inside.append(region)
-                    continue
-                if region.polygon and self._point_in_polygon(x, y, region.polygon):
-                    inside.append(region)
-            return inside
+            return self._inside_regions_for_point(regions, x, y, candidate_keys)
 
         def best_region_for_point(
             x: float,
@@ -1247,38 +1313,14 @@ class Labelme2YOLO:
             *,
             prefer_missing_keypoint: Optional[str] = None,
         ) -> Optional[str]:
-            if not regions:
-                return None
-            candidates = [
-                r
-                for r in regions
-                if candidate_keys is None or r.instance_key in candidate_keys
-            ]
-            if not candidates:
-                return None
-
-            inside = inside_regions_for_point(x, y, candidate_keys)
-            pool = inside or candidates
-            if prefer_missing_keypoint:
-                unowned = [
-                    r
-                    for r in pool
-                    if prefer_missing_keypoint
-                    not in (
-                        instances.get(r.instance_key, {}).get("keypoints") or {}  # type: ignore[union-attr]
-                    )
-                ]
-                if unowned:
-                    pool = unowned
-            # Prefer smallest containing region; fall back to nearest centroid.
-            pool = sorted(
-                pool,
-                key=lambda r: (
-                    float(r.area if r.area is not None else 0.0),
-                    (x - r.centroid[0]) ** 2 + (y - r.centroid[1]) ** 2,
-                ),
+            return self._best_region_for_point(
+                regions,
+                instances,
+                x,
+                y,
+                candidate_keys,
+                prefer_missing_keypoint=prefer_missing_keypoint,
             )
-            return pool[0].instance_key if pool else None
 
         def commit_point_to_instance(
             shape: Dict[str, object], x: float, y: float, instance_key: str
@@ -1292,7 +1334,6 @@ class Labelme2YOLO:
                     "keypoints": {},
                 },
             )
-            entry["bounds"] = self._extend_bounds(entry["bounds"], x, y)
 
             instance_label = self._clean_label(entry.get("instance_label")) or ""
             keypoint_label = self._resolve_keypoint_label_for_pose(
@@ -1303,9 +1344,15 @@ class Labelme2YOLO:
             visibility = self._derive_visibility(shape)
             if visibility is None:
                 visibility = int(KeypointVisibility.VISIBLE)
+            if int(visibility) != int(KeypointVisibility.MISSING):
+                entry["bounds"] = self._extend_bounds(entry["bounds"], x, y)
             entry["keypoints"][keypoint_label] = {
-                "x": float(x),
-                "y": float(y),
+                "x": 0.0
+                if int(visibility) == int(KeypointVisibility.MISSING)
+                else float(x),
+                "y": 0.0
+                if int(visibility) == int(KeypointVisibility.MISSING)
+                else float(y),
                 "visible": bool(int(visibility) == int(KeypointVisibility.VISIBLE)),
                 "visibility": int(visibility),
             }
@@ -1328,12 +1375,8 @@ class Labelme2YOLO:
             if not points:
                 continue
             x, y = float(points[0][0]), float(points[0][1])
-
-            group_id = self._normalize_group_id(shape.get("group_id"))
-            instance_key: Optional[str] = None
-            if group_id is not None:
-                explicit_group_id = True
-                instance_key = group_to_instance_key.get(group_id)
+            if not (math.isfinite(x) and math.isfinite(y)):
+                continue
 
             flags = shape.get("flags") or {}
             flagged_instance = self._clean_label(
@@ -1341,6 +1384,58 @@ class Labelme2YOLO:
             )
             if not flagged_instance:
                 flagged_instance = self._clean_label(shape.get("instance_label"))
+
+            hinted_instance = ""
+            label_clean = self._clean_label(shape.get("label"))
+            for inst in sorted(candidate_instance_labels, key=len, reverse=True):
+                if label_clean.lower().startswith(inst.lower()):
+                    suffix = label_clean[len(inst) :]
+                    if suffix and suffix[0] in "_-:| ":
+                        hinted_instance = inst
+                        break
+
+            group_id = self._normalize_group_id(shape.get("group_id"))
+            instance_key: Optional[str] = None
+            if group_id is not None:
+                explicit_group_id = True
+                preferred_lbl = flagged_instance or hinted_instance
+                if preferred_lbl:
+                    instance_key = label_group_to_instance_key.get(
+                        (preferred_lbl.lower(), group_id)
+                    )
+                if instance_key is None:
+                    matching_keys = group_to_instance_keys.get(group_id) or []
+                    if len(matching_keys) == 1:
+                        only_key = matching_keys[0]
+                        only_lbl = only_key.split("#", 1)[0]
+                        # Only reuse the single matching group_id instance if it doesn't
+                        # contradict an explicit instance_label flag/prefix.
+                        if (
+                            not preferred_lbl
+                            or only_lbl.lower() == preferred_lbl.lower()
+                        ):
+                            instance_key = only_key
+                    elif len(matching_keys) > 1:
+                        instance_key = (
+                            best_region_for_point(x, y, set(matching_keys))
+                            or matching_keys[0]
+                        )
+                # Explicit group_id that matches NO existing polygon must create its own
+                # grouped instance rather than being hijacked by another animal's polygon!
+                if instance_key is None:
+                    inferred_label = (
+                        preferred_lbl
+                        or self._clean_label(default_instance_label)
+                        or "object"
+                    )
+                    instance_key = f"{inferred_label}#{group_id}"
+                    register_instance_key(inferred_label, instance_key)
+                    if instance_key not in group_to_instance_keys[group_id]:
+                        group_to_instance_keys[group_id].append(instance_key)
+                    label_group_to_instance_key[(inferred_label.lower(), group_id)] = (
+                        instance_key
+                    )
+
             if instance_key is None and flagged_instance:
                 keys = label_instance_keys.get(flagged_instance) or []
                 if len(keys) == 1:
@@ -1349,9 +1444,12 @@ class Labelme2YOLO:
                     candidate_keys = set(keys) if keys else None
                     inside = inside_regions_for_point(x, y, candidate_keys)
                     if len(inside) >= 2:
-                        provisional_kp = self._resolve_keypoint_label_for_pose(
-                            shape, flagged_instance
-                        ) or self._clean_label(shape.get("label"))
+                        provisional_kp = (
+                            self._resolve_keypoint_label_for_pose(
+                                shape, flagged_instance
+                            )
+                            or label_clean
+                        )
                         deferred_overlap_points.append(
                             (
                                 shape,
@@ -1366,15 +1464,7 @@ class Labelme2YOLO:
                     if instance_key is None and keys:
                         instance_key = keys[0]
 
-            hinted_instance = ""
             if instance_key is None:
-                label = self._clean_label(shape.get("label"))
-                for inst in sorted(candidate_instance_labels, key=len, reverse=True):
-                    if label.lower().startswith(inst.lower()):
-                        suffix = label[len(inst) :]
-                        if suffix and suffix[0] in "_-:| ":
-                            hinted_instance = inst
-                            break
                 candidate_keys = None
                 if hinted_instance and hinted_instance in label_instance_keys:
                     if len(label_instance_keys[hinted_instance]) == 1:
@@ -1392,7 +1482,7 @@ class Labelme2YOLO:
                         )
                         provisional_kp = (
                             self._resolve_keypoint_label_for_pose(shape, sample_inst)
-                            or label
+                            or label_clean
                         )
                         deferred_overlap_points.append(
                             (
@@ -1405,17 +1495,6 @@ class Labelme2YOLO:
                         )
                         continue
                     instance_key = best_region_for_point(x, y, candidate_keys)
-
-            if instance_key is None and group_id is not None:
-                inferred_label = (
-                    flagged_instance
-                    or hinted_instance
-                    or self._clean_label(default_instance_label)
-                    or "object"
-                )
-                instance_key = f"{inferred_label}#{group_id}"
-                register_instance_key(inferred_label, instance_key)
-                group_to_instance_key[group_id] = instance_key
 
             if instance_key is None:
                 # No polygons/regions: fall back to heuristics based on labels/defaults.
@@ -1548,32 +1627,63 @@ class Labelme2YOLO:
             # Ensure annotation type is updated for downstream checks
             self.annotation_type = "pose"
 
-    def convert(self, val_size, test_size):
+    def convert(
+        self,
+        val_size,
+        test_size,
+        *,
+        seed: int = 0,
+        group_by_source: bool = False,
+        stop_event: Any = None,
+    ):
         """
         Converts a set of JSON files in Labelme format to YOLO format. Splits the dataset
         into train, validation and test sets, and saves the resulting files in the appropriate
         directories.
-
-        Args:
-            val_size (float): The percentage of data to set aside for the validation set.
-            test_size (float): The percentage of data to set aside for the test set.
         """
+        if stop_event is not None and stop_event.is_set():
+            return
         items = self._discover_items(require_image=True)
         root = Path(self.json_file_dir).expanduser().resolve()
-        existing_stems = {item.output_stem for item in items}
-        disk_frames_by_dir: Dict[Path, Set[int]] = {}
+        existing_stems_lower = {item.output_stem.lower() for item in items}
+        disk_image_paths: Set[Path] = set()
+        disk_frames_by_key: Dict[Tuple[Path, str], Set[int]] = {}
+        frame_suffix_re = re.compile(r"^(.*?)(?:[_-]?(?:frame[_-]?)?)(\d+)$", re.I)
         for item in items:
-            m_f = re.search(r"(\d+)$", item.json_path.stem)
+            if item.image_path is not None:
+                try:
+                    disk_image_paths.add(item.image_path.expanduser().resolve())
+                except OSError:
+                    logger.debug(
+                        "Could not resolve disk image path %s",
+                        item.image_path,
+                        exc_info=True,
+                    )
+            m_f = frame_suffix_re.match(item.json_path.stem)
             if m_f:
-                disk_frames_by_dir.setdefault(
-                    item.json_path.parent.resolve(), set()
-                ).add(int(m_f.group(1)))
+                raw_prefix = m_f.group(1).rstrip("_- ")
+                frame_num = int(m_f.group(2))
+                parent_res = item.json_path.parent.resolve()
+                disk_frames_by_key.setdefault(
+                    (parent_res, raw_prefix.lower()), set()
+                ).add(frame_num)
+                if not raw_prefix:
+                    disk_frames_by_key.setdefault(
+                        (parent_res, item.json_path.parent.name.lower()), set()
+                    ).add(frame_num)
 
         suffix_len = len(AnnotationStore.STORE_SUFFIX)
         for store_path in self._iter_annotation_store_paths():
+            if stop_event is not None and stop_event.is_set():
+                return
             store_dir = store_path.parent.resolve()
-            disk_frames = disk_frames_by_dir.get(store_dir, set())
             prefix = store_path.name[:-suffix_len] or store_dir.name
+            norm_prefix = prefix.rstrip("_- ").lower()
+            disk_frames = (
+                disk_frames_by_key.get((store_dir, norm_prefix), set())
+                | disk_frames_by_key.get((store_dir, store_dir.name.lower()), set())
+                | disk_frames_by_key.get((store_dir, ""), set())
+            )
             try:
                 store_records = AnnotationStore(store_path).iter_records()
             except Exception as exc:
@@ -1597,21 +1707,28 @@ class Labelme2YOLO:
                 image_path = self._resolve_image_path(rec, json_path=synthetic_json)
                 if not image_path and not rec.get("imageData"):
                     continue
+                if image_path is not None:
+                    try:
+                        img_res = image_path.expanduser().resolve()
+                    except OSError:
+                        img_res = image_path
+                    if img_res in disk_image_paths:
+                        continue
+                    disk_image_paths.add(img_res)
                 try:
                     rel = synthetic_json.relative_to(root)
                 except Exception:
                     rel = Path(synthetic_json.name)
-                stem = self._safe_output_stem(rel)
-                if stem in existing_stems:
-                    continue
+                base_stem = self._safe_output_stem(rel)
+                stem = disambiguate_output_stem(
+                    base_stem, rel.as_posix(), existing_stems_lower
+                )
                 preset_split = None
                 for part in reversed(rel.parts[:-1]):
                     split_name = _normalize_split_name(part)
                     if split_name:
                         preset_split = split_name
                         break
-                existing_stems.add(stem)
-                disk_frames_by_dir.setdefault(store_dir, set()).add(frame_num)
                 items.append(
                     Labelme2YOLO._LabelmeItem(
                         json_path=synthetic_json,
@@ -1645,13 +1762,20 @@ class Labelme2YOLO:
                     train_items.append(test_items.pop())
         else:
             train_items, val_items, test_items = self.split_jsons(
-                [], items, val_size, test_size
+                [],
+                items,
+                val_size,
+                test_size,
+                seed=int(seed),
+                group_by_source=bool(group_by_source),
             )
 
         # Finalize canonical keypoint order and class mapping across ALL inputs
         # before writing any .txt label files so every split shares identical kpt_shape.
         if self.export_level == "instances":
             for item in train_items + val_items + test_items:
+                if stop_event is not None and stop_event.is_set():
+                    return
                 payload = (
                     item.payload
                     if isinstance(item.payload, dict)
@@ -1705,6 +1829,8 @@ class Labelme2YOLO:
             (train_items, val_items, test_items),
         ):
             for item in split_items:
+                if stop_event is not None and stop_event.is_set():
+                    return
                 self.json_to_text(target_dir, item)
 
         # Save the dataset configuration file
@@ -1712,8 +1838,24 @@ class Labelme2YOLO:
 
     def get_yolo_objects(self, json_path: Union[str, Path], json_data, img_path):
         """Return a list of YOLO formatted objects from a JSON annotation file and image."""
-        image_height = json_data["imageHeight"]
-        image_width = json_data["imageWidth"]
+        raw_h = json_data.get("imageHeight")
+        raw_w = json_data.get("imageWidth")
+        try:
+            image_height = int(float(raw_h)) if raw_h is not None else 0
+            image_width = int(float(raw_w)) if raw_w is not None else 0
+        except (TypeError, ValueError):
+            image_height, image_width = 0, 0
+        if (image_height <= 0 or image_width <= 0) and img_path:
+            try:
+                from PIL import Image, ImageOps
+
+                with Image.open(img_path) as im:
+                    im_t = ImageOps.exif_transpose(im)
+                    image_width, image_height = im_t.size
+            except (OSError, ValueError) as exc:
+                logger.debug("Could not inspect image size for %s: %s", img_path, exc)
+        if image_height <= 0 or image_width <= 0:
+            return []
         shapes = json_data.get("shapes") or []
         if is_negative_frame_payload(json_data) and not has_non_zone_shapes(json_data):
             return []
@@ -1724,15 +1866,15 @@ class Labelme2YOLO:
         default_label = self._default_instance_label(json_path, json_data)
 
         pose_instances = (
-            {}
-            if self.export_level == "parts"
-            else self._collect_pose_instances(
+            self._collect_pose_instances(
                 shapes,
                 default_instance_label=default_label,
                 image_hw=(int(image_height), int(image_width))
                 if image_height and image_width
                 else None,
             )
+            if self.export_level == "instances"
+            else {}
         )
         if pose_instances and self.export_level == "instances":
             self.annotation_type = "pose"
@@ -1745,19 +1887,37 @@ class Labelme2YOLO:
                 if class_label and class_label not in self.label_to_id_dict:
                     self.label_to_id_dict[class_label] = len(self.label_to_id_dict)
                 label_id = self.label_to_id_dict.get(class_label or default_label, 0)
-                bbox = self._bounds_to_cxcywh(
-                    data.get("bounds"), image_width, image_height
-                )
+                bounds = data.get("bounds")
+                if bounds is None:
+                    # Skip degenerate instances that have neither a region nor any visible keypoint.
+                    continue
+                bbox = self._bounds_to_cxcywh(bounds, image_width, image_height)
+                if bbox[2] <= 0.0 or bbox[3] <= 0.0:
+                    continue
                 keypoint_values: List[float] = []
                 for kp_label in self.keypoint_labels_order:
                     kp = data["keypoints"].get(kp_label)
                     if kp:
-                        x = kp["x"] / image_width if image_width else 0.0
-                        y = kp["y"] / image_height if image_height else 0.0
+                        visibility = kp.get("visibility")
+                        if visibility is None:
+                            visibility = 2 if kp.get("visible", True) else 1
+                        if int(visibility) == int(KeypointVisibility.MISSING):
+                            if self.include_visibility:
+                                keypoint_values.extend([0.0, 0.0, 0])
+                            else:
+                                keypoint_values.extend([0.0, 0.0])
+                            continue
+                        x = (
+                            min(max(float(kp["x"]) / float(image_width), 0.0), 1.0)
+                            if image_width
+                            else 0.0
+                        )
+                        y = (
+                            min(max(float(kp["y"]) / float(image_height), 0.0), 1.0)
+                            if image_height
+                            else 0.0
+                        )
                         if self.include_visibility:
-                            visibility = kp.get("visibility")
-                            if visibility is None:
-                                visibility = 2 if kp.get("visible", True) else 1
                             keypoint_values.extend([x, y, int(visibility)])
                         else:
                             keypoint_values.extend([x, y])
@@ -1769,12 +1929,43 @@ class Labelme2YOLO:
                 yolo_objects.append((label_id, bbox + keypoint_values))
             return yolo_objects
 
+        # In pose datasets (kpt_shape configured), never emit variable-length
+        # segmentation polygon rows into pose .txt files on frames lacking keypoints.
+        if (
+            self.annotation_type == "pose"
+            and self.export_level == "instances"
+            and self.keypoint_labels_order
+        ):
+            return []
+
+        target_fmt = "polygon" if bool(getattr(self, "to_seg", True)) else "bbox"
         yolo_objects = []
+
+        def _append_valid_yolo_obj(obj: Tuple[int, List[float]]) -> None:
+            _cls_id, coords = obj
+            if not coords:
+                return
+            if target_fmt == "bbox":
+                if len(coords) < 4 or coords[2] <= 0.0 or coords[3] <= 0.0:
+                    return
+            else:
+                if len(coords) < 6:
+                    return
+                pts_norm = [
+                    (float(coords[i]), float(coords[i + 1]))
+                    for i in range(0, len(coords) - 1, 2)
+                ]
+                if len({(round(x, 6), round(y, 6)) for x, y in pts_norm}) < 3:
+                    return
+                if polygon_shoelace_area(pts_norm) <= 1e-9:
+                    return
+            yolo_objects.append(obj)
+
         for shape in shapes:
             if not isinstance(shape, dict) or is_zone_shape_payload(shape):
                 continue
             shape_type = (shape.get("shape_type") or "polygon").lower()
-            if shape_type == "point":
+            if shape_type in {"point", "line", "linestrip"}:
                 continue
             is_part = is_body_part_shape_payload(shape)
             if self.export_level == "instances" and is_part:
@@ -1798,6 +1989,11 @@ class Labelme2YOLO:
                     float(raw_pts[1][0]) - cx, float(raw_pts[1][1]) - cy
                 )
                 if not math.isfinite(radius) or radius <= 0.0:
+                    continue
+                if target_fmt == "bbox":
+                    _append_valid_yolo_obj(
+                        self.circle_shape_to_yolo(shape, image_height, image_width)
+                    )
                     continue
                 num_vertices = 32
                 poly_pts = [
@@ -1824,8 +2020,13 @@ class Labelme2YOLO:
                 poly_shape = dict(shape)
                 poly_shape["shape_type"] = "polygon"
                 poly_shape["points"] = poly_pts
-                yolo_objects.append(
-                    self.scale_points(poly_shape, image_height, image_width)
+                _append_valid_yolo_obj(
+                    self.scale_points(
+                        poly_shape,
+                        image_height,
+                        image_width,
+                        output_fromat=target_fmt,
+                    )
                 )
             elif shape_type == "mask":
                 if shape.get("mask") is None:
@@ -1842,46 +2043,78 @@ class Labelme2YOLO:
                 polys, _ = mask_to_polygons(mask_arr)
                 if not polys:
                     continue
-                largest = max(polys, key=len)
+
+                def _flat_poly_area(flat_coords: Sequence[float]) -> float:
+                    if len(flat_coords) < 6:
+                        return 0.0
+                    xs = flat_coords[0::2]
+                    ys = flat_coords[1::2]
+                    n_v = min(len(xs), len(ys))
+                    area2 = 0.0
+                    for idx_v in range(n_v):
+                        nxt = (idx_v + 1) % n_v
+                        area2 += float(xs[idx_v]) * float(ys[nxt]) - float(
+                            xs[nxt]
+                        ) * float(ys[idx_v])
+                    return abs(area2) * 0.5
+
+                largest = max(polys, key=_flat_poly_area)
                 poly_pts = [
                     [float(largest[i]), float(largest[i + 1])]
                     for i in range(0, len(largest) - 1, 2)
                 ]
+                if len(poly_pts) < 3:
+                    continue
                 poly_shape = dict(shape)
                 poly_shape["shape_type"] = "polygon"
                 poly_shape["points"] = poly_pts
-                yolo_objects.append(
-                    self.scale_points(poly_shape, image_height, image_width)
+                _append_valid_yolo_obj(
+                    self.scale_points(
+                        poly_shape,
+                        image_height,
+                        image_width,
+                        output_fromat=target_fmt,
+                    )
                 )
             else:
-                if shape_type in {"polygon", "oriented_rectangle"}:
-                    raw_pts = shape.get("points") or []
-                    finite_pts = []
-                    for pt in raw_pts:
-                        if not isinstance(pt, (list, tuple)) or len(pt) < 2:
-                            continue
-                        try:
-                            px, py = float(pt[0]), float(pt[1])
-                        except (TypeError, ValueError):
-                            continue
-                        if math.isfinite(px) and math.isfinite(py):
-                            finite_pts.append((round(px, 6), round(py, 6)))
-                    if len(finite_pts) < 3 or len(set(finite_pts)) < 3:
+                raw_pts = shape.get("points") or []
+                finite_pts: List[Tuple[float, float]] = []
+                for pt in raw_pts:
+                    if not isinstance(pt, (list, tuple)) or len(pt) < 2:
                         continue
-                yolo_obj = self.scale_points(shape, image_height, image_width)
-                yolo_objects.append(yolo_obj)
+                    try:
+                        px, py = float(pt[0]), float(pt[1])
+                    except (TypeError, ValueError):
+                        continue
+                    if math.isfinite(px) and math.isfinite(py):
+                        finite_pts.append((px, py))
+                if shape_type == "rectangle":
+                    if len(finite_pts) < 2:
+                        continue
+                    xs = [p[0] for p in finite_pts]
+                    ys = [p[1] for p in finite_pts]
+                    if (max(xs) - min(xs)) <= 0.0 or (max(ys) - min(ys)) <= 0.0:
+                        continue
+                else:
+                    uniq = {(round(p[0], 6), round(p[1], 6)) for p in finite_pts}
+                    if len(finite_pts) < 3 or len(uniq) < 3:
+                        continue
+                    if polygon_shoelace_area(finite_pts) <= 1e-6:
+                        continue
+                clean_shape = dict(shape)
+                clean_shape["points"] = [[p[0], p[1]] for p in finite_pts]
+                yolo_obj = self.scale_points(
+                    clean_shape,
+                    image_height,
+                    image_width,
+                    output_fromat=target_fmt,
+                )
+                _append_valid_yolo_obj(yolo_obj)
         return yolo_objects
 
     def json_to_text(self, target_dir, json_name):
         """
         Converts a single JSON file to YOLO label format text file.
-
-        Args:
-            target_dir (str): The directory to save the output files to.
-            json_name (str): The name of the JSON file to convert.
-
-        Returns:
-            None
         """
         if isinstance(json_name, Labelme2YOLO._LabelmeItem):
             item = json_name
@@ -1909,6 +2142,12 @@ class Labelme2YOLO:
             json_path=json_path,
             source_image_path=str(img_src) if img_src else None,
         )
+        if not img_path or not os.path.exists(img_path):
+            logger.debug(
+                "Skipping YOLO label write for %s because image could not be materialized",
+                json_path,
+            )
+            return
 
         yolo_objects = self.get_yolo_objects(Path(json_path), json_data, img_path)
         self.save_yolo_txt_label_file(
@@ -1922,45 +2161,17 @@ class Labelme2YOLO:
         image_width: int,
         output_fromat: str = "polygon",
         include_visibility: bool = None,
+        *,
+        output_format: Optional[str] = None,
     ):
         """
-        Returns the label_id and scaled points of the given shape object in YOLO format.
+        Returns the label_id and clamped scaled points of the given shape object in YOLO format.
         """
-        # Use the class default if not explicitly provided
+        eff_format = output_format if output_format is not None else output_fromat
         if include_visibility is None:
             include_visibility = self.include_visibility
-        cx, cy, w, h = find_bbox_from_shape(labelme_shape)
-        scaled_cxcywh = [
-            cx / image_width,
-            cy / image_height,
-            w / image_width,
-            h / image_height,
-        ]
-        # Extract the points from the shape object
-        point_list = labelme_shape["points"]
-        scaled_points = []
-        for point in point_list:
-            x = float(point[0]) / image_width
-            y = float(point[1]) / image_height
-            if include_visibility:
-                vis = visibility_from_labelme_shape(labelme_shape)
-                visibility = (
-                    int(vis) if vis is not None else int(KeypointVisibility.VISIBLE)
-                )
-                scaled_points.extend([x, y, visibility])
-            else:
-                scaled_points.extend([x, y])
 
-        # Create an array of zeros with length 2 * len(point_list)
-        points = np.zeros(2 * len(point_list))
-        # Fill the array with the x and y coordinates of each point in the shape, scaled between 0 and 1
-        points[::2] = [float(point[0]) / image_width for point in point_list]
-        points[1::2] = [float(point[1]) / image_height for point in point_list]
-        if len(points) == 4:
-            points = point_list_to_numpy_array(points)
-        # # Close the polygon by appending the first point to the end
-        # points = np.append(points, [points[0], points[1]])
-        # Map the label of the shape to a label_id
+        point_list = labelme_shape["points"]
         lookup_label = (
             self._clean_label(
                 extract_body_part_label(labelme_shape) or labelme_shape.get("label")
@@ -1972,53 +2183,70 @@ class Labelme2YOLO:
             label_id = self.label_to_id_dict[lookup_label]
         except KeyError:
             label_id = 0
-        # Return the label_id and points as a list
-        if output_fromat == "bbox":
-            return label_id, scaled_cxcywh
-        elif output_fromat == "pose":
+
+        if eff_format in ("bbox", "pose"):
+            xs = [float(p[0]) for p in point_list]
+            ys = [float(p[1]) for p in point_list]
+            scaled_cxcywh = clamp_bounds_to_cxcywh(
+                (min(xs), min(ys), max(xs), max(ys)),
+                image_width,
+                image_height,
+                pad_zero_extent=False,
+            )
+            if eff_format == "bbox":
+                return label_id, scaled_cxcywh
+            scaled_points: List[float] = []
+            vis = visibility_from_labelme_shape(labelme_shape)
+            visibility = (
+                int(vis) if vis is not None else int(KeypointVisibility.VISIBLE)
+            )
+            for point in point_list:
+                x = min(max(float(point[0]) / float(image_width), 0.0), 1.0)
+                y = min(max(float(point[1]) / float(image_height), 0.0), 1.0)
+                if include_visibility:
+                    scaled_points.extend([x, y, visibility])
+                else:
+                    scaled_points.extend([x, y])
             return label_id, scaled_cxcywh + scaled_points
-        else:
-            return label_id, points.tolist()
+
+        points = np.zeros(2 * len(point_list), dtype=np.float64)
+        points[::2] = [
+            min(max(float(point[0]) / float(image_width), 0.0), 1.0)
+            for point in point_list
+        ]
+        points[1::2] = [
+            min(max(float(point[1]) / float(image_height), 0.0), 1.0)
+            for point in point_list
+        ]
+        if len(points) == 4:
+            points = point_list_to_numpy_array(points)
+        return label_id, points.tolist()
 
     def circle_shape_to_yolo(self, labelme_shape, image_height, image_width):
-        """
-        Returns a YOLO object for a circle shape.
-
-        Args:
-            labelme_shape: A dictionary representing the circle shape.
-            image_height: An integer representing the height of the image.
-            image_width: An integer representing the width of the image.
-
-        Returns:
-            A tuple representing the YOLO object for the circle shape.
-
-        """
-        # Calculate the center of the circle.
-        cx, cy = labelme_shape["points"][0]
-
-        # Calculate the radius of the circle.
-        radius = math.sqrt(
-            (cx - labelme_shape["points"][1][0]) ** 2
-            + (cy - labelme_shape["points"][1][1]) ** 2
+        """Return ``(label_id, [cx, cy, w, h])`` clamped to ``[0, 1]`` for a circle shape."""
+        cx, cy = (
+            float(labelme_shape["points"][0][0]),
+            float(labelme_shape["points"][0][1]),
         )
+        radius = math.hypot(
+            cx - float(labelme_shape["points"][1][0]),
+            cy - float(labelme_shape["points"][1][1]),
+        )
+        cx_n, cy_n, w_n, h_n = clamp_bounds_to_cxcywh(
+            (cx - radius, cy - radius, cx + radius, cy + radius),
+            image_width,
+            image_height,
+            pad_zero_extent=False,
+        )
+        yolo_cx = round(float(cx_n), 6)
+        yolo_cy = round(float(cy_n), 6)
+        yolo_w = round(float(w_n), 6)
+        yolo_h = round(float(h_n), 6)
 
-        # Calculate the width and height of the circle.
-        w = 2 * radius
-        h = 2 * radius
-
-        # Calculate the YOLO coordinates.
-        yolo_cx = round(float(cx / image_width), 6)
-        yolo_cy = round(float(cy / image_height), 6)
-        yolo_w = round(float(w / image_width), 6)
-        yolo_h = round(float(h / image_height), 6)
-
-        # Get the label ID.
         cleaned_label = self._clean_label(labelme_shape.get("label"))
         label_id = self.label_to_id_dict.get(
             cleaned_label, self.label_to_id_dict.get(labelme_shape["label"], 0)
         )
-
-        # Return (label_id, coords) matching save_yolo_txt_label_file contract.
         return label_id, [yolo_cx, yolo_cy, yolo_w, yolo_h]
 
     @staticmethod
@@ -2030,15 +2258,7 @@ class Labelme2YOLO:
         json_path: Optional[str] = None,
         source_image_path: Optional[str] = None,
     ) -> str:
-        """
-        Save an image in YOLO format.
-
-        :param json_data: Dictionary containing the data from the json file.
-        :param json_name: Name of the json file.
-        :param image_dir_path: Path to the directory containing the image data.
-        :param target_dir: Target directory to save the image in.
-        :return: Path of the saved image.
-        """
+        """Save or copy an image into the target YOLO split directory."""
         output_stem = str(output_stem or "").strip() or "image"
         ext = ".png"
         if source_image_path:
@@ -2060,7 +2280,7 @@ class Labelme2YOLO:
                     source_image_path,
                     exc_info=True,
                 )
-        if ext == ".png":
+        if not source_image_path:
             image_path_field = json_data.get("imagePath")
             if isinstance(image_path_field, str) and image_path_field.strip():
                 try:
@@ -2084,47 +2304,49 @@ class Labelme2YOLO:
         img_name = f"{output_stem}{ext}"
         img_path = os.path.join(image_dir_path, target_dir, img_name)
 
-        # if the image is not already saved, then save it
         if not os.path.exists(img_path):
             image_data = json_data.get("imageData")
             if image_data:
                 img = img_b64_to_arr(image_data)
-                PIL.Image.fromarray(img).save(img_path)
+                pil_img = PIL.Image.fromarray(img)
+                if ext in (".jpg", ".jpeg") and pil_img.mode not in ("RGB", "L"):
+                    pil_img = pil_img.convert("RGB")
+                pil_img.save(img_path)
             else:
                 src_img_path = json_data.get("imagePath") or ""
                 candidates = []
                 if source_image_path:
                     candidates.append(source_image_path)
                 if src_img_path:
-                    candidates.append(src_img_path)
                     if json_path:
                         candidates.append(
                             os.path.join(os.path.dirname(json_path), src_img_path)
                         )
+                    candidates.append(src_img_path)
                 chosen = None
                 for candidate in candidates:
                     if candidate and os.path.exists(candidate):
                         chosen = candidate
                         break
                 if chosen:
-                    shutil.copy(chosen, img_path)
+                    shutil.copy2(chosen, img_path)
         return img_path
 
     def save_data_yaml(self):
-        """Save the dataset information as a YAML file in the new format."""
+        """Save the dataset information as a portable YAML file."""
         dataset_root = self._dataset_output_dir()
         dataset_root.mkdir(parents=True, exist_ok=True)
         yaml_path = dataset_root / "data.yaml"
 
-        # Construct the names section
-        names_section = "names:\n"
-        for label, label_id in self.label_to_id_dict.items():
-            names_section += f"  {label_id}: {self._yaml_scalar(label)}\n"
+        if self.label_to_id_dict:
+            names_section = "names:\n"
+            for label, label_id in self.label_to_id_dict.items():
+                names_section += f"  {label_id}: {self._yaml_scalar(label)}\n"
+        else:
+            names_section = "names: {}\n"
 
-        # Write the YAML file content atomically
-        path_value = (
-            "." if self.output_dir is not None else f"../{self.yolo_dataset_name}"
-        )
+        # Portable path "." works even if the dataset folder is moved or renamed.
+        path_value = "."
         lines = [
             f"path: {self._yaml_scalar(path_value)}\n",
             "train: images/train\n",
@@ -2148,8 +2370,21 @@ class Labelme2YOLO:
                         lines.append(f"    - {self._yaml_scalar(name)}\n")
 
             flip_idx = None
+            nkpt = len(self.keypoint_labels_order)
             if self.pose_schema:
-                flip_idx = self.pose_schema.compute_flip_idx(self.keypoint_labels_order)
+                cand_flip = self.pose_schema.compute_flip_idx(
+                    self.keypoint_labels_order
+                )
+                if (
+                    isinstance(cand_flip, list)
+                    and len(cand_flip) == nkpt
+                    and len(set(cand_flip)) == nkpt
+                    and all(
+                        0 <= v < nkpt and cand_flip[cand_flip[i]] == i
+                        for i, v in enumerate(cand_flip)
+                    )
+                ):
+                    flip_idx = cand_flip
             if flip_idx:
                 lines.append("\n")
                 lines.append(f"flip_idx: {flip_idx}\n")
@@ -2171,26 +2406,13 @@ class Labelme2YOLO:
         target_dir: str,
         yolo_objects: List[Tuple[str, List[float]]],
     ) -> None:
-        """Saves a list of YOLO objects as a text file in the specified directory.
-
-        Args:
-            json_name: The name of the JSON file.
-            label_folder_path: The path of the directory where the label file will be saved.
-            target_dir: The name of the target directory (e.g. 'train', 'val', 'test').
-            yolo_objects: A list of YOLO objects, where each object is a tuple containing the label
-                and the normalized coordinates of the bounding box (in the format [x_center, y_center, width, height]).
-
-        Returns:
-            None
-        """
+        """Atomically save YOLO objects as a text label file in the specified directory."""
         base = str(json_name)
         if base.lower().endswith(".json"):
             base = base[:-5]
-        txt_path = os.path.join(label_folder_path, target_dir, f"{base}.txt")
-
-        with open(txt_path, "w+", encoding="utf-8") as f:
-            # Write each YOLO object as a line in the label file
-            for label, points in yolo_objects:
-                points = [str(item) for item in points]
-                yolo_object_line = f"{label} {' '.join(points)}\n"
-                f.write(yolo_object_line)
+        txt_path = Path(label_folder_path) / target_dir / f"{base}.txt"
+        lines = [
+            f"{label} {' '.join(str(item) for item in points)}\n"
+            for label, points in yolo_objects
+        ]
+        atomic_write_text(txt_path, "".join(lines), encoding="utf-8")

@@ -1,41 +1,63 @@
-import os
+from __future__ import annotations
+
 import json
+import logging
+import math
 from pathlib import Path
 import shutil
+from typing import Any, Dict, List, Optional, Tuple
 
 import yaml
 
 from annolid.utils.atomic_io import atomic_write_text
 
+logger = logging.getLogger(__name__)
+
 _BACKGROUND_CATEGORY_NAMES = frozenset({"background", "_background_"})
 
 
-def xywh2cxcywh(box, img_size):
-    """convert COCO bounding box format to YOLO format.
-    The YOLO format bounding box values were normalized with width and height values
-
+def xywh2cxcywh(
+    box: Any, img_size: Tuple[float, float]
+) -> Optional[Tuple[float, float, float, float]]:
+    """Convert a COCO bounding box ``(x, y, w, h)`` to clamped YOLO ``(cx, cy, w, h)``.
 
     Args:
-        box (list): COCO bounding box format (x_top_left, y_top_left, width, height)
-        img_size (tuple): (img_width, img_height)
+        box: COCO bounding box ``(x_top_left, y_top_left, width, height)``.
+        img_size: ``(img_width, img_height)``.
 
     Returns:
-        tuple: normalized YOLO format bounding box (x_center,y_center, width, height)
+        Normalized and clamped ``(cx, cy, w, h)`` tuple, or ``None`` if invalid/degenerate.
     """
-    dw = 1.0 / img_size[0]
-    dh = 1.0 / img_size[1]
+    img_w = float(img_size[0])
+    img_h = float(img_size[1])
+    if (
+        not math.isfinite(img_w)
+        or not math.isfinite(img_h)
+        or img_w <= 0.0
+        or img_h <= 0.0
+    ):
+        return None
+    if not isinstance(box, (list, tuple)) or len(box) < 4:
+        return None
+    try:
+        bx, by, bw, bh = [float(v) for v in box[:4]]
+    except (TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) for v in (bx, by, bw, bh)) or bw <= 0.0 or bh <= 0.0:
+        return None
 
-    x = box[0] + box[2] / 2.0
-    y = box[1] + box[3] / 2.0
+    x1 = min(img_w, max(0.0, bx))
+    y1 = min(img_h, max(0.0, by))
+    x2 = min(img_w, max(0.0, bx + bw))
+    y2 = min(img_h, max(0.0, by + bh))
+    if x2 <= x1 or y2 <= y1:
+        return None
 
-    w = box[2]
-    h = box[3]
-
-    x = x * dw
-    w = w * dw
-    y = y * dh
-    h = h * dh
-    return (x, y, w, h)
+    cx = ((x1 + x2) / 2.0) / img_w
+    cy = ((y1 + y2) / 2.0) / img_h
+    nw = (x2 - x1) / img_w
+    nh = (y2 - y1) / img_h
+    return (cx, cy, nw, nh)
 
 
 def _validate_coco_image_relpath(file_name: str) -> Path:
@@ -48,93 +70,178 @@ def _validate_coco_image_relpath(file_name: str) -> Path:
     return rel
 
 
+def _validate_dataset_type(dataset_type: str) -> str:
+    raw = str(dataset_type or "").strip()
+    if (
+        not raw
+        or "/" in raw
+        or "\\" in raw
+        or raw in {".", ".."}
+        or ".." in Path(raw).parts
+    ):
+        raise ValueError(
+            f"Invalid dataset_type (must be a single folder name): {dataset_type!r}"
+        )
+    return raw
+
+
+def _extract_segmentation_polygon(seg: Any) -> List[Tuple[float, float]]:
+    """Decode COCO polygon list or RLE dict into a single merged contour."""
+    from annolid.datasets.coco import _decode_coco_rle_to_polygons, _merge_multi_segment
+
+    segments: List[List[Tuple[float, float]]] = []
+    if isinstance(seg, list):
+        for poly in seg:
+            if not isinstance(poly, (list, tuple)) or len(poly) < 6:
+                continue
+            pts: List[Tuple[float, float]] = []
+            for i in range(0, len(poly) - 1, 2):
+                try:
+                    px, py = float(poly[i]), float(poly[i + 1])
+                except (TypeError, ValueError):
+                    pts = []
+                    break
+                if not (math.isfinite(px) and math.isfinite(py)):
+                    pts = []
+                    break
+                pts.append((px, py))
+            if len(pts) >= 3:
+                segments.append(pts)
+    elif isinstance(seg, dict):
+        segments = _decode_coco_rle_to_polygons(seg)
+
+    if not segments:
+        return []
+    return _merge_multi_segment(segments)
+
+
 def create_dataset(
     json_file="annotation.json",
     results_dir="yolo_dataset",
     dataset_type="train",
     class_id=None,
-    is_segmentation: bool = False,
+    is_segmentation: bool | str | None = False,
 ):
-    r"""Convert COCO format dataset to YOLOV format
+    r"""Convert a COCO format JSON annotation split to YOLO detection or segmentation format.
 
-    Args:
-        json_file (str, optional): file path for annotation.json. Defaults to 'annotation.json'.
-        results_dir (str, optional):  result directory. Defaults to 'yolo_dataset'.
-        dataset_type (str, optional): train or val or test. Defaults to 'train'.
-        class_id (int, optional): class id. Defaults to None.
-        is_segmentation (bool | str, optional): segmentation or detection. Defaults to False.
+    Output layout::
 
-    For example the YOLOV8 format
-    train
-       images
-          1.jpg
-          2.jpg
-        labels
-            1.txt
-            2.txt
-    Inside the 1.txt, the first value is class id, cx, cy, width, height, rest of them are x, y pairs
-    0 0.6481018062499999 0.2623046875 0.6664123531249999 0.2623046875 0.6526794437500001 0.1952907984375
-      0.62596435625 0.18576388906250002 0.6037536625000001 0.189420571875 0.6072265625 0.21825086875
-      0.6204650875 0.24717881875 0.6481018062499999 0.2623046875
-
-    How to use this with command line?
-    python annolid/main.py --coco2yolo /test_yolov_coco_dataset/train/annotations.json  \
-        --dataset_type train  --to test_yolov/
-
-    How to convert COCO format dataset to YOLOV8 detection bbox format?
-    python annolid/main.py --coco2yolo ~/Downloads/Test\ frames_coco_dataset/train/annotations.json \
-          --dataset_type train  --to ~/Downloads/test_mouse/ --seg_or_detect detect | seg
+        <results_dir>/
+            data.yaml
+            <dataset_type>/
+                images/<stem>.<ext>
+                labels/<stem>.txt
 
     Returns:
-        list: a list of labeled class names
+        list[str]: Ordered list of labeled class names.
     """
     if is_segmentation is None:
         is_segmentation = False
+    if isinstance(is_segmentation, bool):
+        seg_mode = is_segmentation
+        det_mode = not is_segmentation
+    else:
+        mode_tok = str(is_segmentation).strip().lower()
+        if mode_tok in {"seg", "segment", "segmentation", "polygon", "mask"}:
+            seg_mode, det_mode = True, False
+        elif mode_tok in {"detect", "detection", "bbox", "box"}:
+            seg_mode, det_mode = False, True
+        else:
+            raise ValueError(
+                f"Unsupported is_segmentation value {is_segmentation!r}; "
+                "expected bool, 'seg'/'segmentation', or 'detect'/'detection'."
+            )
+    safe_split = _validate_dataset_type(dataset_type)
 
-    images_path = Path(f"{results_dir}/{dataset_type}/images")
+    results_root = Path(results_dir).expanduser().resolve()
+    json_path = Path(json_file).expanduser().resolve()
+    img_file_path = json_path.parent
+    if results_root == img_file_path or results_root in img_file_path.parents:
+        raise ValueError(
+            f"Refusing to write YOLO dataset into COCO source directory or ancestor: {results_root}"
+        )
+
+    images_path = results_root / safe_split / "images"
+    labels_path = results_root / safe_split / "labels"
+    for stale_dir in (images_path, labels_path):
+        if stale_dir.is_symlink():
+            stale_dir.unlink()
+        elif stale_dir.is_dir():
+            shutil.rmtree(stale_dir)
     images_path.mkdir(parents=True, exist_ok=True)
-
-    labels_path = Path(f"{results_dir}/{dataset_type}/labels")
     labels_path.mkdir(parents=True, exist_ok=True)
 
-    with open(json_file, "r", encoding="utf-8") as jf:
+    with json_path.open("r", encoding="utf-8") as jf:
         data = json.load(jf)
-    if not os.path.exists(results_dir):
-        os.makedirs(results_dir)
+    if not isinstance(data, dict):
+        raise ValueError(f"COCO JSON must contain an object: {json_path}")
 
-    img_file_path = Path(json_file).parent.resolve()
+    # Load existing data.yaml names BEFORE assigning category indices so multi-split
+    # conversions keep class IDs aligned even when splits contain different subsets.
+    data_yaml = results_root / "data.yaml"
+    existing_payload: Dict[str, Any] = {}
+    if data_yaml.is_file():
+        try:
+            loaded = yaml.safe_load(data_yaml.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing_payload = loaded
+        except Exception:
+            existing_payload = {}
 
-    cat_id_to_idx: dict[int, int] = {}
-    categories: list[str] = []
+    # Sort categories deterministically by integer ID so train/val splits share class indices.
+    raw_cats = [c for c in (data.get("categories") or []) if isinstance(c, dict)]
+    raw_cats.sort(key=lambda c: int(c.get("id", 0)))
+
+    categories: List[str] = []
+    name_to_idx: Dict[str, int] = {}
+    if isinstance(existing_payload.get("names"), list) and existing_payload["names"]:
+        for existing_name in existing_payload["names"]:
+            ename = str(existing_name)
+            name_to_idx[ename] = len(categories)
+            categories.append(ename)
+
+    cat_id_to_idx: Dict[int, int] = {}
     excluded_category_ids: set[int] = set()
-    for c in data.get("categories") or []:
+    for c in raw_cats:
+        if "id" not in c:
+            continue
         cid = int(c["id"])
         cname = str(c.get("name") or "")
         if cid == 0 and cname.strip().lower() in _BACKGROUND_CATEGORY_NAMES:
             excluded_category_ids.add(cid)
             continue
         if cid not in cat_id_to_idx:
-            cat_id_to_idx[cid] = len(cat_id_to_idx)
-            categories.append(cname)
+            if cname in name_to_idx:
+                cat_id_to_idx[cid] = name_to_idx[cname]
+            else:
+                idx_new = len(categories)
+                name_to_idx[cname] = idx_new
+                cat_id_to_idx[cid] = idx_new
+                categories.append(cname)
 
-    images_list = data.get("images") or []
-    stem_counts: dict[str, int] = {}
+    # Pre-index annotations by image_id in O(M) rather than scanning O(N*M).
+    ann_by_image: Dict[Any, List[Dict[str, Any]]] = {}
+    for ann in data.get("annotations") or []:
+        if isinstance(ann, dict) and "image_id" in ann:
+            ann_by_image.setdefault(ann["image_id"], []).append(ann)
+
+    images_list = [img for img in (data.get("images") or []) if isinstance(img, dict)]
+    stem_counts: Dict[str, int] = {}
     for img in images_list:
         raw_fn = str(img.get("file_name") or "").strip().replace("\\", "/")
         if raw_fn:
-            st = Path(raw_fn).stem
+            st = Path(raw_fn).stem.lower()
             stem_counts[st] = stem_counts.get(st, 0) + 1
-    used_stems: set[str] = set()
+    used_stems_lower: set[str] = set()
     images_root_resolved = images_path.resolve()
 
     for img in images_list:
-        file_name = img["file_name"]
-        img_width = img["width"]
-        img_height = img["height"]
+        file_name = img.get("file_name")
+        if not file_name:
+            continue
+        img_id = img.get("id")
 
-        img_id = img["id"]
-
-        rel_path = _validate_coco_image_relpath(file_name)
+        rel_path = _validate_coco_image_relpath(str(file_name))
         src_img_path = (img_file_path / rel_path).resolve()
         try:
             src_img_path.relative_to(img_file_path)
@@ -142,9 +249,37 @@ def create_dataset(
             raise ValueError(
                 f"COCO image file_name escapes dataset directory: {file_name!r}"
             ) from exc
+        if not src_img_path.is_file():
+            logger.warning("Skipping missing COCO image file: %s", src_img_path)
+            continue
+
+        img_width = img.get("width")
+        img_height = img.get("height")
+        try:
+            w_val = float(img_width) if img_width is not None else 0.0
+            h_val = float(img_height) if img_height is not None else 0.0
+        except (TypeError, ValueError):
+            w_val, h_val = 0.0, 0.0
+        if w_val <= 0.0 or h_val <= 0.0:
+            try:
+                from PIL import Image, ImageOps
+
+                with Image.open(src_img_path) as pil:
+                    pil_t = ImageOps.exif_transpose(pil)
+                    w_val, h_val = float(pil_t.size[0]), float(pil_t.size[1])
+            except Exception:
+                logger.warning(
+                    "Skipping COCO image with invalid dimensions: %s", src_img_path
+                )
+                continue
+        if w_val <= 0.0 or h_val <= 0.0:
+            continue
 
         base_stem = rel_path.stem or f"image_{img_id}"
-        if stem_counts.get(base_stem, 0) == 1 and base_stem not in used_stems:
+        if (
+            stem_counts.get(base_stem.lower(), 0) == 1
+            and base_stem.lower() not in used_stems_lower
+        ):
             out_stem = base_stem
         else:
             parent_parts = [
@@ -156,14 +291,14 @@ def create_dataset(
                 if parent_prefix
                 else f"{base_stem}__{img_id}"
             )
-            if candidate_stem in used_stems:
+            if candidate_stem.lower() in used_stems_lower:
                 candidate_stem = f"{candidate_stem}__{img_id}"
             suffix_idx = 2
-            while candidate_stem in used_stems:
+            while candidate_stem.lower() in used_stems_lower:
                 candidate_stem = f"{base_stem}__{img_id}_{suffix_idx}"
                 suffix_idx += 1
             out_stem = candidate_stem
-        used_stems.add(out_stem)
+        used_stems_lower.add(out_stem.lower())
 
         dst_img_path = (images_path / f"{out_stem}{rel_path.suffix}").resolve()
         if not dst_img_path.is_relative_to(images_root_resolved):
@@ -171,88 +306,84 @@ def create_dataset(
                 f"Refusing to write image outside output directory: {dst_img_path}"
             )
         shutil.copy2(src_img_path, dst_img_path)
+
+        lines: List[str] = []
+        for ann in ann_by_image.get(img_id, []):
+            if ann.get("iscrowd") and det_mode:
+                continue
+            raw_cat = ann.get("category_id")
+            if raw_cat is None:
+                continue
+            try:
+                ann_cat_id = int(raw_cat)
+            except (TypeError, ValueError):
+                continue
+            if class_id is None and ann_cat_id in excluded_category_ids:
+                continue
+            if class_id is not None:
+                target_cls = int(class_id)
+            else:
+                if ann_cat_id not in cat_id_to_idx:
+                    logger.debug(
+                        "Skipping COCO annotation with unmapped category_id=%s",
+                        ann_cat_id,
+                    )
+                    continue
+                target_cls = cat_id_to_idx[ann_cat_id]
+
+            seg = ann.get("segmentation")
+            if seg and seg_mode:
+                poly_pts = _extract_segmentation_polygon(seg)
+                if len(poly_pts) >= 3:
+                    coords: List[str] = []
+                    for px, py in poly_pts:
+                        nx = min(1.0, max(0.0, px / w_val))
+                        ny = min(1.0, max(0.0, py / h_val))
+                        coords.append(f"{nx:.6f} {ny:.6f}")
+                    lines.append(f"{target_cls} {' '.join(coords)}")
+            elif det_mode and ann.get("bbox"):
+                box = xywh2cxcywh(ann["bbox"], (w_val, h_val))
+                if box is not None:
+                    lines.append(
+                        f"{target_cls} {box[0]:.6f} {box[1]:.6f} {box[2]:.6f} {box[3]:.6f}"
+                    )
+
         anno_txt_file = labels_path / f"{out_stem}.txt"
-        with open(anno_txt_file, "w", encoding="utf-8") as atf:
-            for ann in data["annotations"]:
-                if ann["image_id"] == img_id:
-                    ann_cat_id = int(ann["category_id"])
-                    if class_id is None and ann_cat_id in excluded_category_ids:
-                        continue
-                    target_cls = (
-                        class_id
-                        if class_id is not None
-                        else cat_id_to_idx.get(ann_cat_id, max(0, ann_cat_id - 1))
-                    )
-                    box = (
-                        xywh2cxcywh(ann["bbox"], (img_width, img_height))
-                        if ann.get("bbox")
-                        else None
-                    )
-                    seg = ann.get("segmentation")
-                    if seg and is_segmentation in ("seg", True):
-                        polygons = []
-                        if isinstance(seg, list):
-                            polygons = [
-                                poly
-                                for poly in seg
-                                if isinstance(poly, (list, tuple)) and len(poly) >= 6
-                            ]
-                        elif isinstance(seg, dict):
-                            try:
-                                from pycocotools import mask as mask_util
-                                from annolid.annotation.masks import mask_to_polygons
+        atomic_write_text(
+            anno_txt_file,
+            ("\n".join(lines) + ("\n" if lines else "")),
+            encoding="utf-8",
+        )
 
-                                counts = seg.get("counts")
-                                size = seg.get("size")
-                                if (
-                                    isinstance(counts, list)
-                                    and isinstance(size, (list, tuple))
-                                    and len(size) >= 2
-                                ):
-                                    rle = mask_util.frPyObjects(
-                                        [seg], int(size[0]), int(size[1])
-                                    )[0]
-                                else:
-                                    rle = dict(seg)
-                                    if isinstance(counts, str):
-                                        rle["counts"] = counts.encode("utf-8")
-                                decoded = mask_util.decode(rle)
-                                if decoded.ndim == 3:
-                                    decoded = decoded[:, :, 0]
-                                polys, _ = mask_to_polygons(decoded)
-                                polygons = [p.tolist() for p in polys if len(p) >= 6]
-                            except Exception:
-                                polygons = []
-                        for poly in polygons:
-                            points = []
-                            i = 0
-                            while i < len(poly) - 1:
-                                points.append(str(poly[i] / img_width))
-                                points.append(str(poly[i + 1] / img_height))
-                                i += 2
-                            if points:
-                                atf.write(f"{target_cls} {' '.join(points)}\n")
-                    elif is_segmentation in ("detect", False) and box is not None:
-                        atf.write(
-                            "%s %s %s %s %s\n"
-                            % (
-                                target_cls,
-                                box[0],
-                                box[1],
-                                box[2],
-                                box[3],
-                            )
-                        )
-
-    data_yaml = Path(results_dir) / "data.yaml"
     names = list(categories)
-    yaml_payload = {
-        "train": "../train/images",
-        "val": "../val/images",
-        "test": "../test/images",
-        "nc": len(names),
-        "names": names,
-    }
+    if class_id is not None:
+        forced_idx = int(class_id)
+        if forced_idx >= len(names):
+            while len(names) <= forced_idx:
+                names.append(f"class_{len(names)}")
+
+    yaml_payload: Dict[str, Any] = {"path": "."}
+    split_key_for_yaml = "val" if safe_split in {"valid", "validation"} else safe_split
+    for sp in ("train", "val", "test"):
+        if sp == split_key_for_yaml:
+            yaml_payload[sp] = f"{safe_split}/images"
+        else:
+            existing_val = existing_payload.get(sp)
+            if (
+                isinstance(existing_val, str)
+                and existing_val.strip()
+                and (results_root / existing_val.strip()).is_dir()
+            ):
+                yaml_payload[sp] = existing_val.strip()
+            elif sp == "val" and (results_root / "valid" / "images").is_dir():
+                yaml_payload[sp] = "valid/images"
+            elif sp == "val" and (results_root / "validation" / "images").is_dir():
+                yaml_payload[sp] = "validation/images"
+            elif (results_root / sp / "images").is_dir() or sp in ("train", "val"):
+                yaml_payload[sp] = f"{sp}/images"
+    yaml_payload["nc"] = len(names)
+    yaml_payload["names"] = names
+
     atomic_write_text(
         data_yaml,
         yaml.safe_dump(yaml_payload, sort_keys=False, allow_unicode=True),

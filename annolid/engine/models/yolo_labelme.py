@@ -2,11 +2,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
+import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from annolid.engine.registry import ModelPluginBase, register_model
-from annolid.yolo import is_prompt_free_yoloe
+from annolid.yolo import is_prompt_free_yoloe, is_yoloe_model
+
+logger = logging.getLogger(__name__)
 
 
 def _split_classes(value: Optional[str]) -> List[str]:
@@ -57,7 +61,47 @@ def _load_visual_prompts_json(path: Path) -> Tuple[Dict[str, Any], Optional[List
             f"Visual prompts length mismatch: {len(bboxes)} bboxes vs {len(cls)} cls: {path}"
         )
 
-    return {"bboxes": bboxes, "cls": cls}, list(names) if names else None
+    if not bboxes or not cls:
+        raise ValueError(
+            f"Visual prompts must contain at least one bbox and class: {path}"
+        )
+    validated_bboxes: List[List[float]] = []
+    validated_cls: List[int] = []
+    for idx, (box, cls_val) in enumerate(zip(bboxes, cls)):
+        if isinstance(cls_val, bool):
+            raise ValueError(
+                f"Visual prompt cls #{idx} must be a non-negative integer, not bool: {path}"
+            )
+        cls_int = int(cls_val)
+        if cls_int < 0:
+            raise ValueError(
+                f"Visual prompt cls #{idx} must be non-negative, got {cls_int}: {path}"
+            )
+        if not isinstance(box, (list, tuple)) or len(box) != 4:
+            raise ValueError(
+                f"Visual prompt bbox #{idx} must have 4 coordinates [x1, y1, x2, y2]: {path}"
+            )
+        coords = [float(v) for v in box]
+        if not all(math.isfinite(v) for v in coords):
+            raise ValueError(
+                f"Visual prompt bbox #{idx} contains non-finite coordinates: {path}"
+            )
+        x1, y1, x2, y2 = (
+            min(coords[0], coords[2]),
+            min(coords[1], coords[3]),
+            max(coords[0], coords[2]),
+            max(coords[1], coords[3]),
+        )
+        if x2 <= x1 or y2 <= y1:
+            raise ValueError(
+                f"Visual prompt bbox #{idx} is degenerate (zero width/height): {path}"
+            )
+        validated_bboxes.append([x1, y1, x2, y2])
+        validated_cls.append(cls_int)
+
+    return {"bboxes": validated_bboxes, "cls": validated_cls}, (
+        list(names) if names else None
+    )
 
 
 def _load_visual_prompts_from_labelme(path: Path) -> Tuple[Dict[str, Any], List[str]]:
@@ -74,26 +118,32 @@ def _load_visual_prompts_from_labelme(path: Path) -> Tuple[Dict[str, Any], List[
     for shape in shapes:
         if not isinstance(shape, dict):
             continue
-        if str(shape.get("shape_type", "")).lower() != "rectangle":
+        shape_type = str(shape.get("shape_type", "")).lower()
+        if shape_type not in {"rectangle", "polygon"}:
             continue
         label = str(shape.get("label", "") or "").strip()
         points = shape.get("points", None)
-        if not label or not isinstance(points, list) or len(points) < 2:
+        min_pts = 2 if shape_type == "rectangle" else 3
+        if not label or not isinstance(points, list) or len(points) < min_pts:
             continue
-        p0, p1 = points[0], points[1]
-        if (
-            not isinstance(p0, (list, tuple))
-            or not isinstance(p1, (list, tuple))
-            or len(p0) < 2
-            or len(p1) < 2
-        ):
+        xs: List[float] = []
+        ys: List[float] = []
+        for pt in points:
+            if not isinstance(pt, (list, tuple)) or len(pt) < 2:
+                continue
+            px, py = float(pt[0]), float(pt[1])
+            if math.isfinite(px) and math.isfinite(py):
+                xs.append(px)
+                ys.append(py)
+        if len(xs) < min_pts:
             continue
-        x1, y1 = float(min(p0[0], p1[0])), float(min(p0[1], p1[1]))
-        x2, y2 = float(max(p0[0], p1[0])), float(max(p0[1], p1[1]))
+        x1, y1, x2, y2 = min(xs), min(ys), max(xs), max(ys)
+        if x2 <= x1 or y2 <= y1:
+            continue
         rectangles.append((label, [x1, y1, x2, y2]))
 
     if not rectangles:
-        raise ValueError(f"No labeled rectangle shapes found in: {path}")
+        raise ValueError(f"No labeled rectangle or polygon shapes found in: {path}")
 
     class_names = sorted({label for label, _ in rectangles})
     mapping = {name: idx for idx, name in enumerate(class_names)}
@@ -278,8 +328,30 @@ class YOLOLabelMePlugin(ModelPluginBase):
         )
         parser.add_argument(
             "--save-pose-bbox",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            help="For pose models, save bounding boxes alongside keypoints (use --no-save-pose-bbox to disable).",
+        )
+        parser.add_argument(
+            "--no-persist-json",
             action="store_true",
-            help="For pose models, also save bounding boxes alongside keypoints.",
+            help="Write annotations only to the fast AnnotationStore NDJSON instead of per-frame JSON files.",
+        )
+        parser.add_argument(
+            "--retina-masks",
+            action="store_true",
+            help="Use high-resolution segmentation masks at original image resolution.",
+        )
+        parser.add_argument(
+            "--agnostic-nms",
+            action="store_true",
+            help="Enable class-agnostic NMS.",
+        )
+        parser.add_argument(
+            "--kpt-conf",
+            type=float,
+            default=None,
+            help="Minimum keypoint confidence threshold for YOLO pose exports.",
         )
 
     def predict(self, args: argparse.Namespace) -> int:
@@ -287,11 +359,16 @@ class YOLOLabelMePlugin(ModelPluginBase):
 
         weights = str(args.weights)
         source = str(args.source)
-        output_dir = (
-            Path(args.output_dir).expanduser().resolve()
-            if args.output_dir
-            else Path(source).expanduser().resolve().with_suffix("")
-        )
+        source_resolved = Path(source).expanduser().resolve()
+        if args.output_dir:
+            output_dir = Path(args.output_dir).expanduser().resolve()
+        else:
+            default_out = source_resolved.with_suffix("")
+            output_dir = (
+                source_resolved.parent / f"{source_resolved.name}_annotations"
+                if default_out == source_resolved and source_resolved.is_file()
+                else default_out
+            )
 
         visual_prompts = None
         text_classes: List[str] = []
@@ -321,9 +398,27 @@ class YOLOLabelMePlugin(ModelPluginBase):
         text_classes = _split_classes(str(args.classes))
 
         if _looks_like_prompt_free_yoloe(weights):
+            if visual_prompts is not None or text_classes:
+                logger.warning(
+                    "Prompt-free YOLOE weight %r ignores --classes and visual prompts.",
+                    weights,
+                )
             visual_prompts = None
             prompt_class_names = None
+            text_classes = []
             yoloe_text_prompt = False
+        elif visual_prompts is not None and not is_yoloe_model(weights):
+            logger.warning(
+                "Visual prompts were provided for non-YOLOE weight %r and may be ignored.",
+                weights,
+            )
+
+        batch_val = max(1, int(getattr(args, "batch", 1) or 1))
+        if batch_val > 1 and not bool(args.no_tracking):
+            logger.warning(
+                "--batch=%d is ignored while tracking is enabled; pass --no-tracking for batched inference.",
+                batch_val,
+            )
 
         device_arg = (
             str(args.device).strip()
@@ -337,44 +432,60 @@ class YOLOLabelMePlugin(ModelPluginBase):
             else None
         )
 
-        processor = InferenceProcessor(
-            model_name=weights,
-            model_type="yolo",
-            class_names=text_classes or None,
-            persist_json=True,
-            yoloe_text_prompt=bool(yoloe_text_prompt),
-            prompt_class_names=prompt_class_names,
-            device=device_arg,
-            conf=getattr(args, "conf", None),
-            iou=getattr(args, "iou", None),
-            imgsz=getattr(args, "imgsz", None),
-            max_det=getattr(args, "max_det", None),
-            half=half_arg,
-        )
+        init_kwargs: Dict[str, Any] = {
+            "model_name": weights,
+            "model_type": "yolo",
+            "class_names": text_classes or None,
+            "persist_json": not bool(getattr(args, "no_persist_json", False)),
+            "yoloe_text_prompt": bool(yoloe_text_prompt),
+            "prompt_class_names": prompt_class_names,
+            "device": device_arg,
+            "conf": getattr(args, "conf", None),
+            "iou": getattr(args, "iou", None),
+            "imgsz": getattr(args, "imgsz", None),
+            "max_det": getattr(args, "max_det", None),
+            "half": half_arg,
+        }
+        if bool(getattr(args, "retina_masks", False)):
+            init_kwargs["retina_masks"] = True
+        if bool(getattr(args, "agnostic_nms", False)):
+            init_kwargs["agnostic_nms"] = True
+        if getattr(args, "kpt_conf", None) is not None:
+            init_kwargs["kpt_conf"] = float(args.kpt_conf)
 
-        message = processor.run_inference(
-            source=source,
-            visual_prompts=visual_prompts,
-            start_frame=int(args.start_frame),
-            end_frame=(int(args.end_frame) if args.end_frame is not None else None),
-            step=int(args.step),
-            skip_existing=bool(getattr(args, "skip_existing", False)),
-            output_directory=output_dir,
-            enable_tracking=not bool(args.no_tracking),
-            tracker=(str(args.tracker).strip() if args.tracker else None),
-            save_pose_bbox=bool(args.save_pose_bbox)
-            if bool(args.save_pose_bbox)
-            else None,
-            conf=getattr(args, "conf", None),
-            iou=getattr(args, "iou", None),
-            imgsz=getattr(args, "imgsz", None),
-            max_det=getattr(args, "max_det", None),
-            device=device_arg,
-            half=half_arg,
-            batch_size=max(1, int(getattr(args, "batch", 1) or 1)),
-            save_video_path=save_video_path,
-        )
+        processor = InferenceProcessor(**init_kwargs)
+
+        run_kwargs: Dict[str, Any] = {
+            "source": source,
+            "visual_prompts": visual_prompts,
+            "start_frame": int(args.start_frame),
+            "end_frame": (int(args.end_frame) if args.end_frame is not None else None),
+            "step": int(args.step),
+            "skip_existing": bool(getattr(args, "skip_existing", False)),
+            "output_directory": output_dir,
+            "enable_tracking": not bool(args.no_tracking),
+            "tracker": (str(args.tracker).strip() if args.tracker else None),
+            "save_pose_bbox": getattr(args, "save_pose_bbox", None),
+            "conf": getattr(args, "conf", None),
+            "iou": getattr(args, "iou", None),
+            "imgsz": getattr(args, "imgsz", None),
+            "max_det": getattr(args, "max_det", None),
+            "device": device_arg,
+            "half": half_arg,
+            "batch_size": max(1, int(getattr(args, "batch", 1) or 1)),
+            "save_video_path": save_video_path,
+        }
+        if bool(getattr(args, "retina_masks", False)):
+            run_kwargs["retina_masks"] = True
+        if bool(getattr(args, "agnostic_nms", False)):
+            run_kwargs["agnostic_nms"] = True
+        if getattr(args, "kpt_conf", None) is not None:
+            run_kwargs["kpt_conf"] = float(args.kpt_conf)
+
+        message = processor.run_inference(**run_kwargs)
         print(str(message))
+        if isinstance(message, str) and message.startswith("Error:"):
+            raise RuntimeError(message)
 
         if bool(getattr(args, "save_csv", False)):
             from annolid.annotation.labelme2csv import convert_json_to_csv

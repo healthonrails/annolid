@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import math
+import sys
 from typing import Any, Dict, Optional
 
 import cv2
@@ -12,6 +14,23 @@ import zmq.asyncio
 
 from annolid.realtime.protocol import DetectionResult
 from annolid.utils.logger import logger
+
+
+def _sanitize_json_value(obj: Any) -> Any:
+    if isinstance(obj, np.bool_):
+        return bool(obj)
+    if isinstance(obj, np.integer):
+        return int(obj)
+    if isinstance(obj, (float, np.floating)):
+        val = float(obj)
+        return val if math.isfinite(val) else None
+    if isinstance(obj, np.ndarray):
+        return _sanitize_json_value(obj.tolist())
+    if isinstance(obj, dict):
+        return {k: _sanitize_json_value(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json_value(v) for v in obj]
+    return obj
 
 
 class DetectionPublisher:
@@ -28,11 +47,12 @@ class DetectionPublisher:
         self.address = address
         self.camera_id = str(camera_id or "camera0")
         self._owns_context = context is None
+        self._sndhwm = max(4, int(sndhwm))
         self.context = context if context is not None else zmq.asyncio.Context()
         self.socket = self.context.socket(zmq.PUB)
         self.socket.setsockopt(zmq.LINGER, 0)
         with contextlib.suppress(Exception):
-            self.socket.setsockopt(zmq.SNDHWM, max(4, int(sndhwm)))
+            self.socket.setsockopt(zmq.SNDHWM, self._sndhwm)
         self._bound = False
         self._send_lock = asyncio.Lock()
 
@@ -40,6 +60,14 @@ class DetectionPublisher:
         """Bind the publisher to the address with retries."""
         if self._bound:
             return
+        if self.socket is None:
+            if self.context is None:
+                self.context = zmq.asyncio.Context()
+                self._owns_context = True
+            self.socket = self.context.socket(zmq.PUB)
+            self.socket.setsockopt(zmq.LINGER, 0)
+            with contextlib.suppress(Exception):
+                self.socket.setsockopt(zmq.SNDHWM, self._sndhwm)
 
         last_exc = None
         for attempt in range(3):
@@ -58,6 +86,7 @@ class DetectionPublisher:
                     await asyncio.sleep(0.5)
 
         logger.error(f"Failed to bind publisher to {self.address} after 3 attempts.")
+        self.close_sync()
         if last_exc:
             raise last_exc
 
@@ -65,12 +94,13 @@ class DetectionPublisher:
         async with self._send_lock:
             if self.socket is None:
                 return
+            safe_payload = _sanitize_json_value(payload)
             if hasattr(self.socket, "send_multipart"):
-                encoded = json.dumps(payload).encode("utf-8")
+                encoded = json.dumps(safe_payload, allow_nan=False).encode("utf-8")
                 await self.socket.send_multipart([topic.encode("utf-8"), encoded])
             else:
                 await self.socket.send_string(topic, flags=zmq.SNDMORE)
-                await self.socket.send_json(payload)
+                await self.socket.send_json(safe_payload)
 
     async def publish_detection(self, detection: DetectionResult) -> None:
         """Publish a detection result."""
@@ -141,34 +171,51 @@ class DetectionPublisher:
             async with self._send_lock:
                 if self.socket is None:
                     return
+                safe_meta = _sanitize_json_value(payload_metadata)
                 if hasattr(self.socket, "send_multipart"):
-                    meta_bytes = json.dumps(payload_metadata).encode("utf-8")
+                    meta_bytes = json.dumps(safe_meta, allow_nan=False).encode("utf-8")
                     await self.socket.send_multipart(
                         [b"frames", meta_bytes, buffer_bytes]
                     )
                 else:
                     await self.socket.send_string("frames", flags=zmq.SNDMORE)
-                    await self.socket.send_json(payload_metadata, flags=zmq.SNDMORE)
+                    await self.socket.send_json(safe_meta, flags=zmq.SNDMORE)
                     await self.socket.send(buffer_bytes)
         except Exception as e:
             logger.error(f"Failed to publish frame: {e}")
 
+    def close_sync(self) -> None:
+        """Synchronously close socket and owned ZMQ context without blocking."""
+        sock = getattr(self, "socket", None)
+        self.socket = None
+        if sock is not None:
+            if getattr(self, "_bound", False):
+                with contextlib.suppress(Exception):
+                    sock.unbind(self.address)
+            with contextlib.suppress(Exception):
+                sock.setsockopt(zmq.LINGER, 0)
+            with contextlib.suppress(Exception):
+                sock.close(0)
+        ctx = getattr(self, "context", None)
+        self.context = None
+        if ctx is not None and getattr(self, "_owns_context", False):
+            with contextlib.suppress(Exception):
+                ctx.destroy(linger=0)
+        self._bound = False
+
+    def __del__(self) -> None:
+        if sys.is_finalizing():
+            return
+        with contextlib.suppress(Exception):
+            self.close_sync()
+
     async def cleanup(self) -> None:
         """Clean up publisher resources."""
-        if self.socket is None:
-            return
-        try:
-            if self._bound:
-                with contextlib.suppress(Exception):
-                    self.socket.unbind(self.address)
-            with contextlib.suppress(Exception):
-                self.socket.setsockopt(zmq.LINGER, 0)
-            self.socket.close(0)
-            self.socket = None
-            if self.context is not None and self._owns_context:
-                self.context.term()
-            self.context = None
-            self._bound = False
-            logger.info("Detection publisher cleaned up")
-        except Exception as e:
-            logger.error(f"Publisher cleanup error: {e}")
+        async with self._send_lock:
+            if self.socket is None and self.context is None:
+                return
+            try:
+                self.close_sync()
+                logger.info("Detection publisher cleaned up")
+            except Exception as e:
+                logger.error(f"Publisher cleanup error: {e}")

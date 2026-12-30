@@ -21,6 +21,20 @@ class KeypointVisibility(IntEnum):
 FLAG_KP_VISIBLE = "kp_visible"
 FLAG_KP_VISIBILITY = "kp_visibility"
 LEGACY_FLAG_VISIBILITY = "visibility"
+LEGACY_FLAG_VISIBLE = "visible"
+
+_STRING_VISIBILITY_TOKENS = {
+    "missing": int(KeypointVisibility.MISSING),
+    "unlabeled": int(KeypointVisibility.MISSING),
+    "not_labeled": int(KeypointVisibility.MISSING),
+    "occluded": int(KeypointVisibility.OCCLUDED),
+    "false": int(KeypointVisibility.OCCLUDED),
+    "no": int(KeypointVisibility.OCCLUDED),
+    "hidden": int(KeypointVisibility.OCCLUDED),
+    "visible": int(KeypointVisibility.VISIBLE),
+    "true": int(KeypointVisibility.VISIBLE),
+    "yes": int(KeypointVisibility.VISIBLE),
+}
 
 
 def normalize_visibility(value: object) -> Optional[int]:
@@ -49,6 +63,9 @@ def normalize_visibility(value: object) -> Optional[int]:
         text = value.strip()
         if not text:
             return None
+        token = _STRING_VISIBILITY_TOKENS.get(text.lower())
+        if token is not None:
+            return token
         try:
             return _from_number(float(text))
         except ValueError:
@@ -59,18 +76,16 @@ def normalize_visibility(value: object) -> Optional[int]:
 def visibility_from_flags(flags: object) -> Optional[int]:
     if not isinstance(flags, Mapping):
         return None
-    if FLAG_KP_VISIBILITY in flags:
-        v = normalize_visibility(flags.get(FLAG_KP_VISIBILITY))
-        if v is not None:
-            return v
-    if LEGACY_FLAG_VISIBILITY in flags:
-        v = normalize_visibility(flags.get(LEGACY_FLAG_VISIBILITY))
-        if v is not None:
-            return v
-    if FLAG_KP_VISIBLE in flags:
-        v = normalize_visibility(flags.get(FLAG_KP_VISIBLE))
-        if v is not None:
-            return v
+    for key in (
+        FLAG_KP_VISIBILITY,
+        LEGACY_FLAG_VISIBILITY,
+        FLAG_KP_VISIBLE,
+        LEGACY_FLAG_VISIBLE,
+    ):
+        if key in flags:
+            v = normalize_visibility(flags.get(key))
+            if v is not None:
+                return v
     return None
 
 
@@ -114,6 +129,10 @@ def keypoint_visibility_from_shape_object(shape: object) -> int:
         v = visibility_from_flags(other)
         if v is not None:
             return int(v)
+    desc = getattr(shape, "description", None)
+    v = normalize_visibility(desc)
+    if v is not None:
+        return int(v)
     return int(KeypointVisibility.VISIBLE)
 
 

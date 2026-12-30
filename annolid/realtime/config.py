@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import List, Union
+from typing import List, Optional, Union
 
 
 @dataclass
@@ -16,6 +16,13 @@ class Config:
     publisher_address: str = "tcp://127.0.0.1:5555"
     target_behaviors: List[str] = field(default_factory=lambda: ["mouse"])
     confidence_threshold: float = 0.25
+    iou_threshold: Optional[float] = None
+    device: Optional[str] = None
+    imgsz: Optional[int] = None
+    half: bool = False
+    retina_masks: bool = True
+    enable_tracking: bool = False
+    tracker: Optional[str] = None
     frame_width: int = 640
     frame_height: int = 480
     max_fps: float = 30.0

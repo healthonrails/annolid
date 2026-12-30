@@ -34,11 +34,12 @@ def _locate_trained_checkpoint(
     if not project_arg:
         return None
     root = Path(project_arg)
-    run_dir = root / name_arg if name_arg else root
-    for filename in ("best.pt", "last.pt"):
-        candidate = run_dir / "weights" / filename
-        if candidate.is_file():
-            return candidate
+    candidates = [root / name_arg] if name_arg else [root, root / "train"]
+    for run_dir in candidates:
+        for filename in ("best.pt", "last.pt"):
+            candidate = run_dir / "weights" / filename
+            if candidate.is_file():
+                return candidate
     return None
 
 
@@ -261,6 +262,7 @@ class YOLOUltralyticsPlugin(ModelPluginBase):
             infer_yolo_task,
             resolve_weight_path,
             resolve_yolo_device,
+            validate_yolo_weight_source,
         )
         from annolid.yolo.dataset_prep import (
             check_training_preflight,
@@ -274,21 +276,34 @@ class YOLOUltralyticsPlugin(ModelPluginBase):
             run_yolo_cli,
         )
 
+        is_resume = bool(args.resume)
         preset = get_yolo_train_preset(args.preset) if args.preset else None
-        epochs = int(
-            args.epochs
+        epochs: Optional[int] = (
+            int(args.epochs)
             if args.epochs is not None
-            else (preset.epochs if preset is not None else 100)
+            else (
+                None
+                if is_resume and preset is None
+                else (preset.epochs if preset is not None else 100)
+            )
         )
-        imgsz = int(
-            args.imgsz
+        imgsz: Optional[int] = (
+            int(args.imgsz)
             if args.imgsz is not None
-            else (preset.imgsz if preset is not None else 640)
+            else (
+                None
+                if is_resume and preset is None
+                else (preset.imgsz if preset is not None else 640)
+            )
         )
-        batch = int(
-            args.batch
+        batch: Optional[int] = (
+            int(args.batch)
             if args.batch is not None
-            else (preset.batch if preset is not None else 8)
+            else (
+                None
+                if is_resume and preset is None
+                else (preset.batch if preset is not None else 8)
+            )
         )
         patience = (
             int(args.patience)
@@ -307,13 +322,10 @@ class YOLOUltralyticsPlugin(ModelPluginBase):
 
         overrides: Dict[str, Any] = {}
         if preset is not None:
-            overrides["lr0"] = float(preset.lr0)
-            overrides["lrf"] = float(preset.lrf)
-            overrides["weight_decay"] = float(preset.weight_decay)
-            overrides["close_mosaic"] = int(preset.close_mosaic)
-            overrides["optimizer"] = str(preset.optimizer)
-            if preset.cos_lr:
-                overrides["cos_lr"] = True
+            overrides.update(preset.to_overrides())
+            # Explicit freeze/patience arguments are passed via dedicated CLI params below.
+            overrides.pop("freeze", None)
+            overrides.pop("patience", None)
 
         if args.lr0 is not None:
             overrides["lr0"] = float(args.lr0)
@@ -330,7 +342,28 @@ class YOLOUltralyticsPlugin(ModelPluginBase):
             k, v = str(item).split("=", 1)
             overrides[k.strip()] = v.strip()
 
+        cache_arg: Any = (
+            str(args.cache).strip()
+            if args.cache is not None and str(args.cache).strip()
+            else overrides.pop("cache", None)
+        )
+        if cache_arg is False:
+            cache_arg = None
+
+        validate_yolo_weight_source(str(args.weights))
+        for ov_k, ov_v in overrides.items():
+            if str(ov_k).strip().lower() == "pretrained" and isinstance(ov_v, str):
+                if ov_v.strip().lower() not in {"true", "false", "1", "0", ""}:
+                    validate_yolo_weight_source(ov_v.strip())
         weight_path = resolve_weight_path(str(args.weights))
+        validate_yolo_weight_source(weight_path)
+        if is_resume:
+            resume_candidate = Path(str(args.weights)).expanduser()
+            if not weight_path.is_file() and not resume_candidate.is_file():
+                logger.warning(
+                    "--resume requested for %r which does not exist on disk yet.",
+                    args.weights,
+                )
         model_arg = ensure_parent_dir(str(weight_path))
         expected_task = infer_yolo_task(str(args.weights))
 
@@ -340,9 +373,10 @@ class YOLOUltralyticsPlugin(ModelPluginBase):
             if args.name is not None and str(args.name).strip()
             else None
         )
+        allocated_run_dir = False
         if args.project:
             project_arg = str(Path(args.project).expanduser().resolve())
-        else:
+        elif not is_resume:
             try:
                 if name_arg:
                     project_arg = str((shared_runs_root() / "yolo").resolve())
@@ -353,6 +387,7 @@ class YOLOUltralyticsPlugin(ModelPluginBase):
                     )
                     project_arg = str(run_dir.parent)
                     name_arg = run_dir.name
+                    allocated_run_dir = True
             except OSError:
                 project_arg = None
 
@@ -375,7 +410,7 @@ class YOLOUltralyticsPlugin(ModelPluginBase):
                 )
             for warning in check_training_preflight(
                 prepared.data_yaml,
-                batch_size=batch,
+                batch_size=int(batch or 8),
                 device=resolved_device,
                 plots=bool(args.plots),
                 expected_task=expected_task,
@@ -391,15 +426,12 @@ class YOLOUltralyticsPlugin(ModelPluginBase):
                 device=resolved_device,
                 project=project_arg,
                 name=name_arg,
-                plots=bool(args.plots) if bool(args.plots) else None,
-                resume=bool(args.resume),
+                exist_ok=True if allocated_run_dir else None,
+                plots=(True if args.plots else (None if is_resume else False)),
+                resume=is_resume,
                 freeze=freeze,
                 patience=patience,
-                cache=(
-                    str(args.cache).strip()
-                    if args.cache is not None and str(args.cache).strip()
-                    else None
-                ),
+                cache=cache_arg,
                 overrides=overrides,
             )
 
@@ -429,7 +461,11 @@ class YOLOUltralyticsPlugin(ModelPluginBase):
                     )
                 )
 
-        checkpoint = _locate_trained_checkpoint(project_arg, name_arg)
+        checkpoint = (
+            _locate_trained_checkpoint(str(weight_path.parent.parent), None)
+            if is_resume and not project_arg and weight_path.parent.name == "weights"
+            else _locate_trained_checkpoint(project_arg, name_arg)
+        )
         if checkpoint is not None:
             print(f"\n[YOLO] Training finished. Best weights: {checkpoint}")
             print(
@@ -500,29 +536,65 @@ class YOLOUltralyticsPlugin(ModelPluginBase):
         parser.add_argument(
             "--save-txt", action="store_true", help="Save predictions as txt"
         )
+        parser.add_argument(
+            "--retina-masks",
+            action="store_true",
+            help="Use high-resolution segmentation masks at original image resolution",
+        )
+        parser.add_argument(
+            "--agnostic-nms",
+            action="store_true",
+            help="Class-agnostic NMS across overlapping labels",
+        )
 
     def predict(self, args: argparse.Namespace) -> int:
         from annolid.yolo import (
+            build_ultralytics_infer_kwargs,
             configure_ultralytics_cache,
             import_ultralytics_symbol,
+            reset_ultralytics_tracker,
             resolve_weight_path,
             resolve_yolo_device,
+            validate_yolo_weight_source,
         )
+
+        vid_stride_raw = getattr(args, "vid_stride", 1)
+        if vid_stride_raw is not None and int(vid_stride_raw) < 1:
+            raise ValueError(f"--vid-stride must be >= 1, got {vid_stride_raw!r}.")
 
         configure_ultralytics_cache()
         YOLO = import_ultralytics_symbol("YOLO", purpose="YOLO inference")
 
+        validate_yolo_weight_source(str(args.weights))
         weight_path = resolve_weight_path(str(args.weights))
+        validate_yolo_weight_source(weight_path)
         model = YOLO(str(weight_path))
 
         resolved_device = resolve_yolo_device(args.device)
         class_indices = _parse_class_indices(getattr(args, "classes", None))
 
+        base_kwargs = build_ultralytics_infer_kwargs(
+            conf=float(args.conf),
+            iou=float(args.iou),
+            imgsz=(int(args.imgsz) if args.imgsz is not None else None),
+            max_det=(
+                int(args.max_det)
+                if getattr(args, "max_det", None) is not None
+                else None
+            ),
+            device=resolved_device,
+            half=(True if bool(getattr(args, "half", False)) else None),
+            is_coreml=str(weight_path).lower().endswith(".mlpackage"),
+            retina_masks=(True if bool(getattr(args, "retina_masks", False)) else None),
+            agnostic_nms=(True if bool(getattr(args, "agnostic_nms", False)) else None),
+            classes=class_indices,
+            verbose=False,
+        )
+        base_kwargs.pop("verbose", None)
+
         infer_kwargs: Dict[str, Any] = {
             "source": str(args.source),
-            "device": resolved_device,
-            "conf": float(args.conf),
-            "iou": float(args.iou),
+            **base_kwargs,
             "project": (
                 str(Path(args.project).expanduser().resolve()) if args.project else None
             ),
@@ -531,19 +603,23 @@ class YOLOUltralyticsPlugin(ModelPluginBase):
             "save_txt": bool(args.save_txt),
             "stream": True,
         }
-        if args.imgsz is not None:
-            infer_kwargs["imgsz"] = int(args.imgsz)
-        if bool(getattr(args, "half", False)):
-            infer_kwargs["half"] = True
-        if getattr(args, "max_det", None) is not None:
-            infer_kwargs["max_det"] = int(args.max_det)
-        if getattr(args, "vid_stride", None) is not None and int(args.vid_stride) > 1:
-            infer_kwargs["vid_stride"] = int(args.vid_stride)
-        if class_indices is not None:
-            infer_kwargs["classes"] = class_indices
+        if vid_stride_raw is not None and int(vid_stride_raw) > 1:
+            infer_kwargs["vid_stride"] = int(vid_stride_raw)
 
-        if bool(getattr(args, "track", False)):
-            infer_kwargs["persist"] = True
+        want_track = bool(getattr(args, "track", False))
+        model_task = str(getattr(model, "task", "") or "").strip().lower()
+        if want_track and model_task in {"classify", "cls"}:
+            logger.warning(
+                "Classification model does not support --track; falling back to predict()."
+            )
+            want_track = False
+
+        if want_track:
+            source_str = str(args.source)
+            is_multi_source = any(ch in source_str for ch in ("*", "?", "[")) or (
+                Path(source_str).expanduser().is_dir()
+            )
+            infer_kwargs["persist"] = not is_multi_source
             if getattr(args, "tracker", None):
                 infer_kwargs["tracker"] = str(args.tracker).strip()
             results_iter = model.track(**infer_kwargs)
@@ -553,21 +629,45 @@ class YOLOUltralyticsPlugin(ModelPluginBase):
         frames_processed = 0
         total_detections = 0
         save_dir: Optional[str] = None
-        for result in results_iter:
-            frames_processed += 1
-            boxes = getattr(result, "boxes", None)
-            if boxes is not None:
+        try:
+            for result in results_iter:
+                frames_processed += 1
+                boxes = getattr(result, "boxes", None)
+                obb = getattr(result, "obb", None)
+                probs = getattr(result, "probs", None)
+                if boxes is not None:
+                    try:
+                        total_detections += int(len(boxes))
+                    except (AttributeError, RuntimeError, TypeError, ValueError):
+                        logger.debug(
+                            "Unable to count detections from YOLO result boxes",
+                            exc_info=True,
+                        )
+                elif obb is not None:
+                    try:
+                        total_detections += int(len(obb))
+                    except (AttributeError, RuntimeError, TypeError, ValueError):
+                        logger.debug(
+                            "Unable to count detections from YOLO result obb",
+                            exc_info=True,
+                        )
+                elif probs is not None:
+                    total_detections += 1
+                if save_dir is None:
+                    res_dir = getattr(result, "save_dir", None)
+                    if res_dir:
+                        save_dir = str(res_dir)
+        finally:
+            close_fn = getattr(results_iter, "close", None)
+            if callable(close_fn):
                 try:
-                    total_detections += int(len(boxes))
-                except (AttributeError, RuntimeError, TypeError, ValueError):
-                    logger.debug(
-                        "Unable to count detections from YOLO result boxes",
-                        exc_info=True,
-                    )
-            if save_dir is None:
-                res_dir = getattr(result, "save_dir", None)
-                if res_dir:
-                    save_dir = str(res_dir)
+                    close_fn()
+                except Exception:
+                    logger.debug("Failed closing YOLO results iterator", exc_info=True)
+            from annolid.yolo import release_ultralytics_predictor_handles
+
+            release_ultralytics_predictor_handles(model)
+            reset_ultralytics_tracker(model, clear_callbacks=True)
 
         summary_parts = [
             f"frames={frames_processed}",

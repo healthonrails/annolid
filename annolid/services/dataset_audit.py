@@ -70,6 +70,7 @@ _EXPLICIT_FRAME_SUFFIX_RE = re.compile(
 _NUMERIC_FRAME_SUFFIX_RE = re.compile(
     r"(?:[_\-.]\d{3,}|\d{4,})$",
 )
+_HASH_DISAMBIG_SUFFIX_RE = re.compile(r"__[0-9a-f]{8,16}$", re.IGNORECASE)
 _COORD_EPS = 1e-3
 
 
@@ -183,7 +184,7 @@ def infer_source_group(
         if parent_name and parent_name.lower() not in _GENERIC_GROUP_NAMES:
             return parent_name
 
-    stem = path.stem.strip()
+    stem = _HASH_DISAMBIG_SUFFIX_RE.sub("", path.stem.strip()).strip(" _-.")
     stripped = _EXPLICIT_FRAME_SUFFIX_RE.sub("", stem).strip(" _-.")
     if stripped == stem:
         stripped = _NUMERIC_FRAME_SUFFIX_RE.sub("", stem).strip(" _-.")
@@ -344,6 +345,24 @@ def _load_yaml_dict(path: Path) -> Optional[Dict[str, Any]]:
 
 
 def _is_yolo_yaml_dict(data: Mapping[str, Any]) -> bool:
+    fmt = str(data.get("format") or data.get("type") or "").strip().lower()
+    if fmt in {
+        "coco",
+        "coco_pose",
+        "coco_keypoints",
+        "labelme",
+        "labelme_pose",
+        "labelme_dinokpseg",
+    }:
+        return False
+    for split in ("train", "val", "test"):
+        val = data.get(split)
+        entries = val if isinstance(val, (list, tuple)) else [val]
+        for entry in entries:
+            if isinstance(entry, str) and entry.strip().lower().endswith(
+                (".json", ".jsonl")
+            ):
+                return False
     has_split = any(k in data for k in ("train", "val", "test"))
     has_names = "names" in data or "nc" in data
     return bool(has_split and has_names)
@@ -426,6 +445,16 @@ def _find_coco_json_files(root: Path) -> List[Tuple[str, Path]]:
                     or "all"
                 )
                 found.append((split, cand))
+    # Annolid's labelme2coco writes both root annotations_{train,valid}.json and
+    # split-subdirectory {train,valid}/annotations.json. Deduplicate per split
+    # (preferring split-subdirectory files) so datasets are not double-counted.
+    sub_splits = {split for split, p in found if p.parent != root}
+    if sub_splits:
+        found = [
+            (split, p)
+            for split, p in found
+            if not (p.parent == root and split in sub_splits)
+        ]
     return found
 
 
@@ -500,6 +529,50 @@ def _resolve_yolo_split_images(
         raw = str(item or "").strip()
         if not raw:
             continue
+        if any(ch in raw for ch in ("*", "?", "[")):
+            base_for_glob = dataset_root
+            pattern_str = raw
+            raw_p = Path(raw).expanduser()
+            if raw_p.is_absolute():
+                # Walk up to longest non-glob parent prefix.
+                parts = raw_p.parts
+                prefix_parts = []
+                glob_parts = []
+                in_glob = False
+                for pt in parts:
+                    if not in_glob and not any(ch in pt for ch in ("*", "?", "[")):
+                        prefix_parts.append(pt)
+                    else:
+                        in_glob = True
+                        glob_parts.append(pt)
+                base_for_glob = (
+                    Path(*prefix_parts) if prefix_parts else Path(raw_p.anchor)
+                )
+                pattern_str = "/".join(glob_parts)
+            matched = sorted(
+                p
+                for p in base_for_glob.glob(pattern_str)
+                if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
+            )
+            if not matched:
+                severity = "error" if split_name == "train" else "warning"
+                _emit_issue(
+                    issues,
+                    severity=severity,
+                    code="yolo_missing_split",
+                    path=str(base_for_glob / pattern_str),
+                    message=f"YOLO {split_name!r} glob matched no images: {raw!r}.",
+                )
+            else:
+                if split_root is None:
+                    split_root = base_for_glob
+                for img in matched:
+                    images.append(
+                        _enforce_allowed_read_path(
+                            img, allowed_roots, context=f"YOLO {split_name} image"
+                        )
+                    )
+            continue
         cand = Path(raw).expanduser()
         if not cand.is_absolute():
             first_try = (dataset_root / cand).resolve()
@@ -534,7 +607,7 @@ def _resolve_yolo_split_images(
                 continue
             for line in lines:
                 rel_line = line.strip()
-                if not rel_line:
+                if not rel_line or rel_line.startswith("#"):
                     continue
                 img_path = Path(rel_line).expanduser()
                 if not img_path.is_absolute():
@@ -614,16 +687,28 @@ def _validate_yolo_label_file(
             )
             continue
 
-        if cls_id < 0 or (nc is not None and nc > 0 and cls_id >= nc):
+        invalid_cls = False
+        if cls_id < 0:
+            invalid_cls = True
+        elif names:
+            if cls_id not in names:
+                invalid_cls = True
+        elif nc is not None:
+            if nc == 0 or cls_id >= nc:
+                invalid_cls = True
+        if invalid_cls:
             errors += 1
+            expected_desc = (
+                f"declared class ids {sorted(names)}"
+                if names
+                else f"[0, {max(0, (nc or 0) - 1)}]"
+            )
             _emit_issue(
                 issues,
                 severity="error",
                 code="yolo_invalid_class_id",
                 path=str(label_path),
-                message=(
-                    f"Line {lineno}: class id {cls_id} out of range [0, {(nc or 0) - 1}]."
-                ),
+                message=f"Line {lineno}: class id {cls_id} not in {expected_desc}.",
             )
             continue
 
@@ -651,7 +736,71 @@ def _validate_yolo_label_file(
             continue
 
         n_vals = len(coords)
-        if n_vals == 4:
+        if expected_pose_vals is not None:
+            if n_vals != expected_pose_vals:
+                errors += 1
+                _emit_issue(
+                    issues,
+                    severity="error",
+                    code="yolo_malformed_row",
+                    path=str(label_path),
+                    message=(
+                        f"Line {lineno}: pose dataset expects {expected_pose_vals} "
+                        f"coordinate values (4 + {kpt_shape[0]}*{kpt_shape[1]}), got {n_vals}."
+                    ),
+                )
+                continue
+            cx, cy, w, h = coords[:4]
+            if w <= 0.0 or h <= 0.0:
+                errors += 1
+                _emit_issue(
+                    issues,
+                    severity="error",
+                    code="yolo_degenerate_box",
+                    path=str(label_path),
+                    message=f"Line {lineno}: pose bounding box has non-positive width/height.",
+                )
+                continue
+            kpt_dim = int(kpt_shape[1]) if kpt_shape is not None else 3
+            kp_vals = coords[4:]
+            out_of_range = any(
+                v < -_COORD_EPS or v > 1.0 + _COORD_EPS for v in (cx, cy, w, h)
+            )
+            bad_vis = False
+            for i in range(0, len(kp_vals), kpt_dim):
+                kx, ky = kp_vals[i], kp_vals[i + 1]
+                if kpt_dim == 3:
+                    vis = kp_vals[i + 2]
+                    if not any(
+                        abs(vis - allowed) < 1e-3 for allowed in (0.0, 1.0, 2.0)
+                    ):
+                        bad_vis = True
+                if kx == 0.0 and ky == 0.0:
+                    continue
+                if (
+                    kx < -_COORD_EPS
+                    or kx > 1.0 + _COORD_EPS
+                    or ky < -_COORD_EPS
+                    or ky > 1.0 + _COORD_EPS
+                ):
+                    out_of_range = True
+            if bad_vis:
+                _emit_issue(
+                    issues,
+                    severity="warning",
+                    code="yolo_invalid_kpt_visibility",
+                    path=str(label_path),
+                    message=f"Line {lineno}: pose keypoint visibility flag outside {{0, 1, 2}}.",
+                )
+            if out_of_range:
+                _emit_issue(
+                    issues,
+                    severity="warning",
+                    code="yolo_coords_out_of_range",
+                    path=str(label_path),
+                    message=f"Line {lineno}: normalized pose coordinates outside [0, 1].",
+                )
+        elif n_vals == 4:
             cx, cy, w, h = coords
             if w <= 0.0 or h <= 0.0:
                 errors += 1
@@ -670,59 +819,6 @@ def _validate_yolo_label_file(
                     code="yolo_coords_out_of_range",
                     path=str(label_path),
                     message=f"Line {lineno}: normalized box coordinates outside [0, 1].",
-                )
-        elif expected_pose_vals is not None and n_vals == expected_pose_vals:
-            cx, cy, w, h = coords[:4]
-            if w <= 0.0 or h <= 0.0:
-                errors += 1
-                _emit_issue(
-                    issues,
-                    severity="error",
-                    code="yolo_degenerate_box",
-                    path=str(label_path),
-                    message=f"Line {lineno}: pose bounding box has non-positive width/height.",
-                )
-                continue
-            kpt_dim = int(kpt_shape[1]) if kpt_shape is not None else 3
-            kp_vals = coords[4:]
-            out_of_range = any(
-                v < -_COORD_EPS or v > 1.0 + _COORD_EPS for v in (cx, cy, w, h)
-            )
-            if not out_of_range:
-                bad_vis = False
-                for i in range(0, len(kp_vals), kpt_dim):
-                    kx, ky = kp_vals[i], kp_vals[i + 1]
-                    if kpt_dim == 3:
-                        vis = kp_vals[i + 2]
-                        if not any(
-                            abs(vis - allowed) < 1e-3 for allowed in (0.0, 1.0, 2.0)
-                        ):
-                            bad_vis = True
-                    if kx == 0.0 and ky == 0.0:
-                        continue
-                    if (
-                        kx < -_COORD_EPS
-                        or kx > 1.0 + _COORD_EPS
-                        or ky < -_COORD_EPS
-                        or ky > 1.0 + _COORD_EPS
-                    ):
-                        out_of_range = True
-                        break
-                if bad_vis:
-                    _emit_issue(
-                        issues,
-                        severity="warning",
-                        code="yolo_invalid_kpt_visibility",
-                        path=str(label_path),
-                        message=f"Line {lineno}: pose keypoint visibility flag outside {{0, 1, 2}}.",
-                    )
-            if out_of_range:
-                _emit_issue(
-                    issues,
-                    severity="warning",
-                    code="yolo_coords_out_of_range",
-                    path=str(label_path),
-                    message=f"Line {lineno}: normalized pose coordinates outside [0, 1].",
                 )
         elif n_vals >= 6 and n_vals % 2 == 0:
             if any(v < -_COORD_EPS or v > 1.0 + _COORD_EPS for v in coords):
@@ -831,9 +927,15 @@ def _finalize_training_summary(
 
     if (
         labeled_by_split is not None
-        and "val" in split_counts
         and labeled_frames > 0
-        and int(labeled_by_split.get("val", 0)) == 0
+        and (
+            ("val" in split_counts and int(labeled_by_split.get("val", 0)) == 0)
+            or (
+                dataset_format == "yolo"
+                and "train" in split_counts
+                and "val" not in split_counts
+            )
+        )
     ):
         _emit_issue(
             issues,
@@ -937,16 +1039,70 @@ def audit_yolo_dataset(
             path=str(yaml_path or root),
             message=f"data.yaml declares nc={nc} but lists {len(names)} class name(s).",
         )
+    if names and sorted(names.keys()) != list(range(len(names))):
+        _emit_issue(
+            issues,
+            severity="warning",
+            code="yolo_nc_mismatch",
+            path=str(yaml_path or root),
+            message=f"data.yaml class IDs {sorted(names.keys())} are not contiguous 0..{len(names) - 1}.",
+        )
 
     kpt_shape: Optional[Tuple[int, int]] = None
     raw_kpt = data.get("kpt_shape")
-    if isinstance(raw_kpt, (list, tuple)) and len(raw_kpt) == 2:
-        try:
-            k_count, k_dim = int(raw_kpt[0]), int(raw_kpt[1])
-            if k_count > 0 and k_dim in {2, 3}:
-                kpt_shape = (k_count, k_dim)
-        except (TypeError, ValueError):
-            kpt_shape = None
+    if raw_kpt is not None:
+        if isinstance(raw_kpt, (list, tuple)) and len(raw_kpt) == 2:
+            try:
+                k_count, k_dim = int(raw_kpt[0]), int(raw_kpt[1])
+                if k_count > 0 and k_dim in {2, 3}:
+                    kpt_shape = (k_count, k_dim)
+                else:
+                    _emit_issue(
+                        issues,
+                        severity="error",
+                        code="yolo_invalid_kpt_shape",
+                        path=str(yaml_path or root),
+                        message=f"Invalid kpt_shape={raw_kpt!r}; expected [num_kpts > 0, 2 or 3].",
+                    )
+            except (TypeError, ValueError):
+                _emit_issue(
+                    issues,
+                    severity="error",
+                    code="yolo_invalid_kpt_shape",
+                    path=str(yaml_path or root),
+                    message=f"Invalid kpt_shape={raw_kpt!r}; expected two integers.",
+                )
+        else:
+            _emit_issue(
+                issues,
+                severity="error",
+                code="yolo_invalid_kpt_shape",
+                path=str(yaml_path or root),
+                message=f"Invalid kpt_shape={raw_kpt!r}; expected [num_kpts, dims].",
+            )
+
+    raw_flip = data.get("flip_idx")
+    if raw_flip is not None and kpt_shape is not None:
+        nk = int(kpt_shape[0])
+        valid_flip = False
+        if isinstance(raw_flip, (list, tuple)) and len(raw_flip) == nk:
+            try:
+                fvals = [int(v) for v in raw_flip]
+                valid_flip = (
+                    all(0 <= v < nk for v in fvals)
+                    and len(set(fvals)) == nk
+                    and all(fvals[fvals[i]] == i for i in range(nk))
+                )
+            except (TypeError, ValueError):
+                valid_flip = False
+        if not valid_flip:
+            _emit_issue(
+                issues,
+                severity="warning",
+                code="yolo_invalid_flip_idx",
+                path=str(yaml_path or root),
+                message=f"flip_idx={raw_flip!r} is not a valid involution permutation of 0..{nk - 1}.",
+            )
 
     raw_base = data.get("path")
     if raw_base:
@@ -986,9 +1142,11 @@ def audit_yolo_dataset(
     empty_frames = 0
     missing_image_frames = 0
     total_missing_label_files = 0
+    cancelled = False
 
     for split_name, entry in split_entries.items():
         if cancel_check is not None and cancel_check():
+            cancelled = True
             break
         images, split_root = _resolve_yolo_split_images(
             entry,
@@ -1003,6 +1161,7 @@ def audit_yolo_dataset(
 
         for img_path in images:
             if cancel_check is not None and cancel_check():
+                cancelled = True
                 break
             if check_images and not img_path.is_file():
                 missing_image_frames += 1
@@ -1010,7 +1169,15 @@ def audit_yolo_dataset(
             group = infer_source_group(
                 img_path, split_root=split_root, group_regex=compiled_regex
             )
-            split_samples[split_name].append((img_path.name, group))
+            sample_rel_key = img_path.name
+            if split_root is not None:
+                try:
+                    rel_p = img_path.resolve().relative_to(split_root.resolve())
+                    if len(rel_p.parts) > 1:
+                        sample_rel_key = rel_p.as_posix()
+                except (ValueError, OSError):
+                    pass
+            split_samples[split_name].append((sample_rel_key, group))
             label_path = _yolo_label_path_for_image(img_path)
             if not label_path.is_file():
                 missing_labels_in_split += 1
@@ -1062,6 +1229,9 @@ def audit_yolo_dataset(
         labeled_by_split=labeled_by_split,
         missing_label_files=total_missing_label_files,
     )
+    if cancelled:
+        summary["cancelled"] = True
+        summary["ready"] = False
     return summary, issues
 
 
@@ -1072,16 +1242,31 @@ def _resolve_coco_image_path(
     allowed_roots: Optional[Sequence[Path]] = None,
 ) -> Optional[Path]:
     raw = str(file_name or "").replace("\\", "/").strip()
-    if not raw or raw.startswith("/") or ".." in Path(raw).parts:
+    if (
+        not raw
+        or raw.startswith("/")
+        or ".." in Path(raw).parts
+        or (len(raw) >= 2 and raw[1] == ":" and raw[0].isalpha())
+    ):
         return None
-    for base in (
-        json_path.parent,
-        json_path.parent / "images",
-        json_path.parent.parent,
+    for idx, base in enumerate(
+        (
+            json_path.parent,
+            json_path.parent / "images",
+            json_path.parent.parent,
+            json_path.parent.parent / "images",
+        )
     ):
         cand = base / raw
-        if cand.is_file():
+        if not cand.is_file():
+            continue
+        try:
             return _enforce_allowed_read_path(cand, allowed_roots, context="COCO image")
+        except PermissionError:
+            # Probing parent fallback dirs outside allowed_roots must not mask a valid image or error out.
+            if idx >= 2:
+                continue
+            raise
     return None
 
 
@@ -1111,9 +1296,11 @@ def audit_coco_dataset(
     labeled_frames = 0
     empty_frames = 0
     missing_image_frames = 0
+    cancelled = False
 
     for split_name, json_path in coco_files:
         if cancel_check is not None and cancel_check():
+            cancelled = True
             break
         json_path = _enforce_allowed_read_path(
             json_path, allowed_roots, context="COCO annotations JSON"
@@ -1154,7 +1341,19 @@ def audit_coco_dataset(
             group = infer_source_group(
                 file_name or f"image_{iid}", group_regex=compiled_regex
             )
-            split_samples[split_name].append((Path(file_name).name or str(iid), group))
+            norm_fn = file_name.replace("\\", "/").lstrip("/")
+            fn_parts = [p for p in Path(norm_fn).parts if p not in {"", "."}]
+            if fn_parts and fn_parts[0].lower() in {
+                "train",
+                "val",
+                "valid",
+                "validation",
+                "test",
+                "images",
+            }:
+                fn_parts = fn_parts[1:]
+            sample_rel_key = "/".join(fn_parts) if fn_parts else str(iid)
+            split_samples[split_name].append((sample_rel_key, group))
             if check_images:
                 if (
                     _resolve_coco_image_path(
@@ -1248,6 +1447,9 @@ def audit_coco_dataset(
         issues=issues,
         labeled_by_split=labeled_by_split,
     )
+    if cancelled:
+        summary["cancelled"] = True
+        summary["ready"] = False
     return summary, issues
 
 
@@ -1261,10 +1463,14 @@ def audit_dataset_for_training(
     cancel_check: Optional[Callable[[], bool]] = None,
 ) -> Optional[Tuple[Dict[str, Any], List[Dict[str, Any]]]]:
     """Auto-detect and audit YOLO or COCO datasets; returns ``None`` for LabelMe inputs."""
-    fmt, _ = detect_training_dataset_format(target_path)
+    allowed_roots = _normalize_read_roots(allowed_read_roots)
+    checked_target = _enforce_allowed_read_path(
+        Path(target_path), allowed_roots, context="dataset root"
+    )
+    fmt, _ = detect_training_dataset_format(checked_target)
     if fmt == "yolo":
         return audit_yolo_dataset(
-            target_path,
+            checked_target,
             min_class_examples=min_class_examples,
             check_images=check_images,
             group_regex=group_regex,
@@ -1273,7 +1479,7 @@ def audit_dataset_for_training(
         )
     if fmt == "coco":
         return audit_coco_dataset(
-            target_path,
+            checked_target,
             min_class_examples=min_class_examples,
             check_images=check_images,
             group_regex=group_regex,

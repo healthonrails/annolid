@@ -21,6 +21,82 @@ def build_yolo_dataset_from_index(*, index_file: Path, output_dir: Path, **kwarg
     )
 
 
+def export_labelme_to_yolo(
+    json_file_dir: str | Path,
+    *,
+    output_dir: Optional[str | Path] = None,
+    val_size: float = 0.2,
+    test_size: float = 0.0,
+    to_seg: bool = True,
+    export_level: str = "instances",
+    pose_schema_path: Optional[str | Path] = None,
+    include_visibility: bool = True,
+    recursive: bool = True,
+    seed: int = 0,
+    group_by_source: bool = False,
+    yolo_dataset_name: str = "YOLO_dataset",
+    stop_event: Any = None,
+) -> Path:
+    """Service-layer facade for converting a LabelMe directory to a YOLO dataset."""
+    from annolid.annotation.labelme2yolo import Labelme2YOLO
+
+    src = Path(json_file_dir).expanduser().resolve()
+    out_arg: Optional[Path] = None
+    if output_dir is not None and str(output_dir).strip():
+        out_arg = Path(output_dir).expanduser().resolve()
+        if out_arg == src or src.is_relative_to(out_arg):
+            raise ValueError(
+                "Output directory cannot be the same as or a parent of the source directory."
+            )
+
+    converter = Labelme2YOLO(
+        str(src),
+        to_seg=bool(to_seg),
+        pose_schema_path=str(pose_schema_path) if pose_schema_path else None,
+        include_visibility=bool(include_visibility),
+        recursive=bool(recursive),
+        output_dir=str(out_arg) if out_arg is not None else None,
+        export_level=str(export_level or "instances"),
+        yolo_dataset_name=str(yolo_dataset_name or "YOLO_dataset"),
+    )
+    converter.convert(
+        val_size=float(val_size),
+        test_size=float(test_size),
+        seed=int(seed),
+        group_by_source=bool(group_by_source),
+        stop_event=stop_event,
+    )
+    if stop_event is not None and stop_event.is_set():
+        raise RuntimeError("LabelMe-to-YOLO export was cancelled.")
+    dataset_root = converter._dataset_output_dir()
+    data_yaml = dataset_root / "data.yaml"
+    if not data_yaml.is_file():
+        raise RuntimeError(
+            f"LabelMe-to-YOLO export did not produce data.yaml in {dataset_root}"
+        )
+    return data_yaml
+
+
+def export_coco_to_yolo(
+    json_file: str | Path,
+    results_dir: str | Path,
+    *,
+    dataset_type: str = "train",
+    class_id: Optional[int] = None,
+    is_segmentation: bool | str = False,
+) -> list[str]:
+    """Service-layer facade for converting a COCO JSON annotation file to YOLO."""
+    from annolid.annotation.coco2yolo import create_dataset
+
+    return create_dataset(
+        json_file=str(Path(json_file).expanduser()),
+        results_dir=str(Path(results_dir).expanduser()),
+        dataset_type=str(dataset_type or "train"),
+        class_id=class_id,
+        is_segmentation=is_segmentation,
+    )
+
+
 def import_deeplabcut_dataset(*args: Any, **kwargs: Any):
     from annolid.datasets.importers.deeplabcut_training_data import (
         import_deeplabcut_training_data,
@@ -230,8 +306,10 @@ __all__ = [
     "default_glitter2_nix_csv_path",
     "discover_pose_source_video",
     "export_behavior_time_budget",
+    "export_coco_to_yolo",
     "export_glitter2_nix",
     "export_labelme_json_to_csv",
+    "export_labelme_to_yolo",
     "export_pose_dataset",
     "find_deeplabcut_analysis_file",
     "import_deeplabcut_analysis",

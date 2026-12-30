@@ -33,9 +33,16 @@ from annolid.realtime.sources import (
 )
 from annolid.utils.logger import logger
 from annolid.yolo import (
+    build_ultralytics_infer_kwargs,
     configure_ultralytics_cache,
     import_ultralytics_symbol,
+    infer_yolo_task,
+    is_exported_yolo_model,
+    reset_ultralytics_tracker,
+    resolve_keypoint_names_from_mapping,
     resolve_weight_path,
+    unpad_and_resize_mask,
+    validate_yolo_weight_source,
 )
 
 if TYPE_CHECKING:
@@ -58,8 +65,12 @@ class PerceptionProcess:
         self.class_names: Optional[Union[Dict[int, str], List[str]]] = None
         self.keypoint_labels: Optional[List[str]] = None
 
-        model_name_lower = str(self.config.model_base_name).lower()
-        if not self.config.viewer_only and "pose" in model_name_lower:
+        inferred_task = (
+            None
+            if self.config.viewer_only
+            else infer_yolo_task(str(self.config.model_base_name))
+        )
+        if not self.config.viewer_only and inferred_task == "pose":
             self.config.enable_pose = True
 
         if self.config.enable_pose and self.config.enable_segmentation:
@@ -79,6 +90,9 @@ class PerceptionProcess:
         self.running = True
         self._shutdown_event = asyncio.Event()
         self._shutdown_complete = False
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._resolved_model_path: str = ""
+        self._was_paused_or_disconnected: bool = False
         self._frame_index = 0
 
         self.recording_manager.add_state_change_callback(
@@ -86,12 +100,11 @@ class PerceptionProcess:
         )
 
     def _resolve_class_name(self, class_id: int) -> str:
-        names = self.class_names
-        if isinstance(names, dict):
-            return str(names.get(class_id, class_id))
-        if isinstance(names, (list, tuple)) and 0 <= class_id < len(names):
-            return str(names[class_id])
-        return str(class_id)
+        from annolid.yolo import resolve_yolo_class_name
+
+        return resolve_yolo_class_name(
+            self.class_names, class_id, default=str(class_id)
+        )
 
     def _matches_target_behavior(self, class_name: str) -> bool:
         target_behaviors = self.config.target_behaviors or []
@@ -112,44 +125,28 @@ class PerceptionProcess:
 
     def _extract_keypoint_labels(self, model: "YOLO") -> Optional[List[str]]:
         """Attempt to extract keypoint labels from the loaded YOLO model."""
-
-        def _normalize_labels(source) -> Optional[List[str]]:
-            if not source:
-                return None
-            if isinstance(source, dict):
-                return [source[key] for key in sorted(source)]
-            if isinstance(source, str):
-                return [source]
-            if isinstance(source, (list, tuple)):
-                return list(source)
-            try:
-                return list(source)
-            except TypeError:
-                return None
-
         try:
             overrides = getattr(model, "overrides", None)
-            if overrides:
-                labels = _normalize_labels(
-                    overrides.get("kpt_label") or overrides.get("kpt_labels")
-                )
-                if labels:
-                    return labels
+            if isinstance(overrides, dict):
+                for key in ("kpt_names", "kpt_labels", "kpt_label"):
+                    labels = resolve_keypoint_names_from_mapping(overrides.get(key))
+                    if labels:
+                        return labels
 
-            candidate_attrs = ("kpt_label", "kpt_labels", "names_kpt")
-            model_obj = getattr(model, "model", None)
-
-            for attr in candidate_attrs:
-                labels = _normalize_labels(getattr(model_obj, attr, None))
-                if labels:
-                    return labels
-
-            inner_model = getattr(model_obj, "model", None) if model_obj else None
-            for attr in candidate_attrs:
-                labels = _normalize_labels(getattr(inner_model, attr, None))
-                if labels:
-                    return labels
-
+            candidate_attrs = ("kpt_names", "kpt_labels", "kpt_label", "names_kpt")
+            for container in (
+                model,
+                getattr(model, "model", None),
+                getattr(getattr(model, "model", None), "model", None),
+            ):
+                if container is None:
+                    continue
+                for attr in candidate_attrs:
+                    labels = resolve_keypoint_names_from_mapping(
+                        getattr(container, attr, None)
+                    )
+                    if labels:
+                        return labels
         except Exception as exc:
             logger.debug("Unable to extract keypoint labels: %s", exc)
 
@@ -204,10 +201,25 @@ class PerceptionProcess:
                 yield model
             else:
                 YOLO = _load_ultralytics_yolo_class()
+                validate_yolo_weight_source(model_ref)
                 model_ref = str(resolve_weight_path(model_ref))
+                validate_yolo_weight_source(model_ref)
+                self._resolved_model_path = model_ref
                 logger.info("Loading YOLO model: %s", model_ref)
                 model = await asyncio.to_thread(YOLO, model_ref)
-                self.class_names = model.names
+                # Avoid accessing `model.names` eagerly on non-.pt exports (ONNX/OpenVINO/TRT/CoreML),
+                # which otherwise instantiates a throwaway AutoBackend and loads the engine twice.
+                if not is_exported_yolo_model(model_ref):
+                    self.class_names = getattr(model, "names", None)
+                else:
+                    self.class_names = None
+                model_task = str(getattr(model, "task", "") or "").strip().lower()
+                if model_task == "pose":
+                    self.config.enable_pose = True
+                    if self.config.enable_segmentation:
+                        self.config.enable_segmentation = False
+                elif model_task in {"detect", "obb", "classify"}:
+                    self.config.enable_segmentation = False
                 keypoint_labels = self._extract_keypoint_labels(model)
                 if keypoint_labels:
                     if not self.config.enable_pose:
@@ -225,6 +237,9 @@ class PerceptionProcess:
             logger.error(f"Failed to load model: {e}")
             raise
         finally:
+            if model is not None:
+                with contextlib.suppress(Exception):
+                    reset_ultralytics_tracker(model, clear_callbacks=True)
             if model is not None and hasattr(model, "close"):
                 with contextlib.suppress(Exception):
                     model.close()
@@ -233,6 +248,8 @@ class PerceptionProcess:
     async def setup(self) -> None:
         """Setup the perception process without duplicating model loads."""
         logger.info("Setting up perception process...")
+        with contextlib.suppress(RuntimeError):
+            self._loop = asyncio.get_running_loop()
 
         if self._shutdown_event.is_set() or not self.running:
             return
@@ -282,6 +299,15 @@ class PerceptionProcess:
                     frame_data = await self.video_source.get_frame()
                     await self._publish_source_status_events()
                     if not frame_data:
+                        if (
+                            not self._was_paused_or_disconnected
+                            and self.model is not None
+                        ):
+                            with contextlib.suppress(Exception):
+                                reset_ultralytics_tracker(
+                                    self.model, clear_callbacks=False
+                                )
+                        self._was_paused_or_disconnected = True
                         await self._sleep_or_stop(0.1)
                         continue
 
@@ -295,9 +321,19 @@ class PerceptionProcess:
 
                     processing_active = self.recording_manager.should_process_frames()
                     if not processing_active:
+                        if (
+                            not self._was_paused_or_disconnected
+                            and self.model is not None
+                        ):
+                            with contextlib.suppress(Exception):
+                                reset_ultralytics_tracker(
+                                    self.model, clear_callbacks=False
+                                )
+                        self._was_paused_or_disconnected = True
                         self.metrics.record_skipped_frame()
                         await self._sleep_or_stop(0.05)
                         continue
+                    self._was_paused_or_disconnected = False
 
                     try:
                         infer_start = time.monotonic()
@@ -470,14 +506,68 @@ class PerceptionProcess:
     async def _run_inference(self, frame: np.ndarray):
         """Run YOLO or MediaPipe inference on frame."""
         try:
-            results = await asyncio.to_thread(
-                self.model,
-                frame,
-                stream=False,
-                conf=self.config.confidence_threshold,
-                verbose=False,
+            is_mediapipe = (
+                "mediapipe" in str(getattr(self.config, "model_base_name", "")).lower()
             )
-            return results[0]
+            if is_mediapipe:
+                results = await asyncio.to_thread(
+                    self.model,
+                    frame,
+                    stream=False,
+                    conf=self.config.confidence_threshold,
+                    verbose=False,
+                )
+                return results[0]
+
+            infer_kwargs = build_ultralytics_infer_kwargs(
+                conf=self.config.confidence_threshold,
+                iou=getattr(self.config, "iou_threshold", None),
+                imgsz=getattr(self.config, "imgsz", None),
+                device=getattr(self.config, "device", None),
+                half=(True if bool(getattr(self.config, "half", False)) else None),
+                is_coreml=str(getattr(self.config, "model_base_name", ""))
+                .lower()
+                .endswith(".mlpackage"),
+                retina_masks=(
+                    bool(getattr(self.config, "retina_masks", True))
+                    if getattr(self.config, "enable_segmentation", False)
+                    else None
+                ),
+                verbose=False,
+                resolve_auto_device=True,
+            )
+            infer_kwargs["stream"] = False
+            model_task = str(getattr(self.model, "task", "") or "").strip().lower()
+            resolved_ref = str(
+                getattr(self, "_resolved_model_path", "")
+                or getattr(self.config, "model_base_name", "")
+            ).lower()
+            is_coreml_model = resolved_ref.endswith(".mlpackage")
+            if is_coreml_model and infer_kwargs.get("half") is True:
+                infer_kwargs.pop("half", None)
+            can_track = (
+                bool(getattr(self.config, "enable_tracking", False))
+                and hasattr(self.model, "track")
+                and model_task not in {"classify", "cls"}
+                and not is_coreml_model
+            )
+            if can_track:
+                track_kwargs = dict(infer_kwargs)
+                track_kwargs["persist"] = True
+                tracker_cfg = getattr(self.config, "tracker", None)
+                if tracker_cfg:
+                    track_kwargs["tracker"] = str(tracker_cfg).strip()
+                results = await asyncio.to_thread(
+                    self.model.track, frame, **track_kwargs
+                )
+            else:
+                results = await asyncio.to_thread(self.model, frame, **infer_kwargs)
+            res = results[0]
+            if self.class_names is None:
+                res_names = getattr(res, "names", None)
+                if res_names:
+                    self.class_names = res_names
+            return res
         except Exception as e:
             logger.error(f"Inference error: {e}")
             raise
@@ -491,7 +581,12 @@ class PerceptionProcess:
 
         try:
             if encoding_type == "polygon":
-                polygon_pixels = masks_obj.xy[detection_index]
+                xy_list = getattr(masks_obj, "xy", None)
+                if xy_list is None or detection_index >= len(xy_list):
+                    return None
+                polygon_pixels = xy_list[detection_index]
+                if polygon_pixels is None or len(polygon_pixels) < 3:
+                    return None
                 return {
                     "encoding": "polygon",
                     "points": polygon_pixels.tolist(),
@@ -500,16 +595,31 @@ class PerceptionProcess:
             if encoding_type == "rle":
                 from pycocotools import mask as maskUtils
 
-                mask_tensor = masks_obj.data[detection_index]
-                mask_bitmap = (mask_tensor > threshold).cpu().numpy().astype(np.uint8)
-                target_shape = getattr(masks_obj, "orig_shape", None)
-                if target_shape and mask_bitmap.shape[:2] != tuple(target_shape):
-                    target_h, target_w = int(target_shape[0]), int(target_shape[1])
-                    mask_bitmap = cv2.resize(
-                        mask_bitmap,
-                        (target_w, target_h),
-                        interpolation=cv2.INTER_NEAREST,
+                masks_data = getattr(masks_obj, "data", None)
+                if masks_data is None or (
+                    hasattr(masks_data, "__len__")
+                    and detection_index >= len(masks_data)
+                ):
+                    return None
+                mask_tensor = masks_data[detection_index]
+                raw_mask = (
+                    mask_tensor.detach().cpu().numpy()
+                    if hasattr(mask_tensor, "detach")
+                    else (
+                        mask_tensor.cpu().numpy()
+                        if hasattr(mask_tensor, "cpu")
+                        else np.asarray(mask_tensor)
                     )
+                )
+                target_shape = getattr(masks_obj, "orig_shape", None)
+                if target_shape and raw_mask.shape[:2] != tuple(target_shape):
+                    mask_bitmap = unpad_and_resize_mask(
+                        raw_mask,
+                        (int(target_shape[0]), int(target_shape[1])),
+                        threshold=threshold,
+                    )
+                else:
+                    mask_bitmap = (raw_mask > threshold).astype(np.uint8)
                 mask_fortran = np.asfortranarray(mask_bitmap)
                 rle = maskUtils.encode(mask_fortran)
                 if isinstance(rle["counts"], bytes):
@@ -539,13 +649,131 @@ class PerceptionProcess:
     async def _process_detections(
         self, result, timestamp: float, metadata: Dict[str, Any]
     ) -> Tuple[int, List[str]]:
-        """Process detection results and publish with mask and pose support."""
+        """Process detection results and publish with mask, pose, OBB, and classification support."""
         from annolid.realtime.mediapipe_engine import MediaPipeResult
 
         if isinstance(result, MediaPipeResult):
             return await self._process_mediapipe_detections(result, timestamp, metadata)
 
-        if not result.boxes or len(result.boxes) == 0:
+        if self.class_names is None:
+            res_names = getattr(result, "names", None)
+            if res_names:
+                self.class_names = res_names
+
+        boxes = getattr(result, "boxes", None)
+        obb = getattr(result, "obb", None)
+        probs = getattr(result, "probs", None)
+
+        if (boxes is None or len(boxes) == 0) and obb is not None and len(obb) > 0:
+            detection_count = 0
+            matched_classes: List[str] = []
+            orig_shape = getattr(result, "orig_shape", None)
+            orig_h = (
+                float(orig_shape[0]) if orig_shape and len(orig_shape) >= 2 else 1.0
+            )
+            orig_w = (
+                float(orig_shape[1]) if orig_shape and len(orig_shape) >= 2 else 1.0
+            )
+            for i in range(len(obb)):
+                try:
+                    class_id = int(obb.cls[i])
+                    class_name = self._resolve_class_name(class_id)
+                    if not self._matches_target_behavior(class_name):
+                        continue
+                    corners_raw = obb.xyxyxyxy[i]
+                    corners = (
+                        corners_raw.detach().cpu().numpy().tolist()
+                        if hasattr(corners_raw, "detach")
+                        else (
+                            corners_raw.cpu().numpy().tolist()
+                            if hasattr(corners_raw, "cpu")
+                            else np.asarray(corners_raw).tolist()
+                        )
+                    )
+                    xs = [float(p[0]) for p in corners]
+                    ys = [float(p[1]) for p in corners]
+                    bbox_px = [min(xs), min(ys), max(xs), max(ys)]
+                    bbox_norm = [
+                        max(0.0, min(1.0, bbox_px[0] / max(orig_w, 1.0))),
+                        max(0.0, min(1.0, bbox_px[1] / max(orig_h, 1.0))),
+                        max(0.0, min(1.0, bbox_px[2] / max(orig_w, 1.0))),
+                        max(0.0, min(1.0, bbox_px[3] / max(orig_h, 1.0))),
+                    ]
+                    det_meta = dict(metadata or {})
+                    obb_ids = getattr(obb, "id", None)
+                    if obb_ids is not None and i < len(obb_ids):
+                        try:
+                            tid_val = float(obb_ids[i])
+                            if np.isfinite(tid_val):
+                                det_meta["track_id"] = int(tid_val)
+                        except (TypeError, ValueError):
+                            pass
+                    if getattr(obb, "xywhr", None) is not None and i < len(obb.xywhr):
+                        xywhr_item = obb.xywhr[i]
+                        det_meta["obb_xywhr"] = (
+                            xywhr_item.detach().cpu().numpy().tolist()
+                            if hasattr(xywhr_item, "detach")
+                            else (
+                                xywhr_item.cpu().numpy().tolist()
+                                if hasattr(xywhr_item, "cpu")
+                                else np.asarray(xywhr_item).tolist()
+                            )
+                        )
+                    detection = DetectionResult(
+                        behavior=class_name,
+                        confidence=float(obb.conf[i]),
+                        bbox_normalized=bbox_norm,
+                        timestamp=timestamp,
+                        metadata=det_meta,
+                        bbox_pixels=bbox_px,
+                        mask_data={"encoding": "polygon", "points": corners},
+                    )
+                    await self.publisher.publish_detection(detection)
+                    detection_count += 1
+                    matched_classes.append(class_name)
+                except Exception as e:
+                    logger.error(f"OBB detection processing error: {e}", exc_info=True)
+            return detection_count, matched_classes
+
+        if (boxes is None or len(boxes) == 0) and probs is not None:
+            try:
+                top1_idx = int(getattr(probs, "top1"))
+                top1_conf_raw = getattr(probs, "top1conf", 1.0)
+                top1_conf = (
+                    float(top1_conf_raw.item())
+                    if hasattr(top1_conf_raw, "item")
+                    else float(top1_conf_raw)
+                )
+                class_name = self._resolve_class_name(top1_idx)
+                if top1_conf >= float(
+                    getattr(self.config, "confidence_threshold", 0.0)
+                ) and self._matches_target_behavior(class_name):
+                    orig_shape = getattr(result, "orig_shape", None) or (
+                        getattr(self.config, "frame_height", 480),
+                        getattr(self.config, "frame_width", 640),
+                    )
+                    detection = DetectionResult(
+                        behavior=class_name,
+                        confidence=top1_conf,
+                        bbox_normalized=[0.0, 0.0, 1.0, 1.0],
+                        timestamp=timestamp,
+                        metadata=dict(metadata or {}),
+                        bbox_pixels=[
+                            0.0,
+                            0.0,
+                            float(orig_shape[1]),
+                            float(orig_shape[0]),
+                        ],
+                    )
+                    await self.publisher.publish_detection(detection)
+                    return 1, [class_name]
+            except Exception as e:
+                logger.error(
+                    f"Classification detection processing error: {e}", exc_info=True
+                )
+            return 0, []
+
+        if not boxes or len(boxes) == 0:
             return 0, []
 
         def _to_list(data):
@@ -615,13 +843,23 @@ class PerceptionProcess:
                     else None
                 )
 
+                det_meta = dict(metadata or {})
+                box_ids = getattr(boxes, "id", None)
+                if box_ids is not None and i < len(box_ids):
+                    try:
+                        tid_val = float(box_ids[i])
+                        if np.isfinite(tid_val):
+                            det_meta["track_id"] = int(tid_val)
+                    except (TypeError, ValueError):
+                        pass
+
                 detection = DetectionResult(
                     behavior=class_name,
                     confidence=float(boxes.conf[i]),
-                    bbox_normalized=boxes.xyxyn[i].cpu().numpy().tolist(),
+                    bbox_normalized=_to_list(boxes.xyxyn[i]),
                     timestamp=timestamp,
-                    metadata=metadata,
-                    bbox_pixels=boxes.xyxy[i].cpu().numpy().tolist(),
+                    metadata=det_meta,
+                    bbox_pixels=_to_list(boxes.xyxy[i]),
                     mask_data=encoded_mask_data,
                     keypoints_normalized=keypoints_normalized,
                     keypoints_pixels=keypoints_pixels,
@@ -697,6 +935,10 @@ class PerceptionProcess:
         try:
             if hasattr(result, "plot"):
                 annotated_frame = result.plot()
+                if not isinstance(annotated_frame, np.ndarray):
+                    annotated_frame = cv2.cvtColor(
+                        np.asarray(annotated_frame.convert("RGB")), cv2.COLOR_RGB2BGR
+                    )
             else:
                 annotated_frame = frame.copy()
 
@@ -707,12 +949,23 @@ class PerceptionProcess:
                 self.config.enable_segmentation
                 and hasattr(result, "masks")
                 and result.masks is not None
+                and getattr(result.masks, "data", None) is not None
+                and getattr(result, "boxes", None) is not None
             ):
-                masks = result.masks.data.cpu().numpy()
+                masks_raw = result.masks.data
+                if hasattr(masks_raw, "detach"):
+                    masks_raw = masks_raw.detach()
+                if hasattr(masks_raw, "cpu"):
+                    masks_raw = masks_raw.cpu()
+                masks = (
+                    masks_raw.numpy()
+                    if hasattr(masks_raw, "numpy")
+                    else np.asarray(masks_raw)
+                )
                 boxes = result.boxes
 
-                mask_overlay = np.zeros_like(frame)
-                combined_mask = np.zeros(frame.shape[:2], dtype=bool)
+                mask_overlay = np.zeros_like(annotated_frame)
+                combined_mask = np.zeros(annotated_frame.shape[:2], dtype=bool)
                 colors = [
                     (255, 0, 0),
                     (0, 255, 0),
@@ -727,9 +980,9 @@ class PerceptionProcess:
                         class_name = self._resolve_class_name(class_id)
                         if self._matches_target_behavior(class_name):
                             color = colors[i % len(colors)]
-                            mask_resized = cv2.resize(
+                            mask_resized = unpad_and_resize_mask(
                                 mask,
-                                (frame.shape[1], frame.shape[0]),
+                                (annotated_frame.shape[0], annotated_frame.shape[1]),
                                 interpolation=cv2.INTER_NEAREST,
                             )
                             mask_bool = mask_resized > mask_threshold
@@ -902,6 +1155,18 @@ class PerceptionProcess:
     def request_stop(self) -> None:
         """Request a prompt stop from another thread without awaiting shutdown."""
         self.running = False
+        loop = getattr(self, "_loop", None)
+        if loop is not None and not loop.is_closed():
+            try:
+                running_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                running_loop = None
+            if running_loop is loop:
+                self._shutdown_event.set()
+            else:
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(self._shutdown_event.set)
+                return
         self._shutdown_event.set()
 
 
@@ -940,6 +1205,27 @@ def create_config_from_args(argv: Optional[List[str]] = None) -> Config:
     )
     parser.add_argument(
         "--confidence", type=float, default=0.25, help="Confidence threshold"
+    )
+    parser.add_argument("--device", type=str, default=None, help="Inference device")
+    parser.add_argument("--imgsz", type=int, default=None, help="Inference image size")
+    parser.add_argument("--iou", type=float, default=None, help="NMS IoU threshold")
+    parser.add_argument(
+        "--half", action="store_true", help="Enable FP16 inference on CUDA"
+    )
+    parser.add_argument(
+        "--retina-masks",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use high-resolution retina masks for segmentation models.",
+    )
+    parser.add_argument(
+        "--track", action="store_true", help="Enable Ultralytics realtime tracking"
+    )
+    parser.add_argument(
+        "--tracker",
+        type=str,
+        default=None,
+        help="Tracker config for --track (e.g. botsort.yaml, bytetrack.yaml)",
     )
     parser.add_argument("--width", type=int, default=640, help="Frame width")
     parser.add_argument("--height", type=int, default=480, help="Frame height")
@@ -1022,7 +1308,8 @@ def create_config_from_args(argv: Optional[List[str]] = None) -> Config:
         int(args.camera_index) if args.camera_index.isdigit() else args.camera_index
     )
 
-    is_pose_model = False if args.viewer_only else "pose" in args.model.lower()
+    inferred_task = None if args.viewer_only else infer_yolo_task(args.model)
+    is_pose_model = inferred_task == "pose"
 
     return Config(
         camera_index=camera_index,
@@ -1033,6 +1320,13 @@ def create_config_from_args(argv: Optional[List[str]] = None) -> Config:
         publisher_address=args.publisher,
         target_behaviors=args.targets,
         confidence_threshold=args.confidence,
+        iou_threshold=args.iou,
+        device=args.device,
+        imgsz=args.imgsz,
+        half=bool(args.half),
+        retina_masks=bool(getattr(args, "retina_masks", True)),
+        enable_tracking=bool(args.track),
+        tracker=args.tracker,
         frame_width=args.width,
         frame_height=args.height,
         max_fps=max(0.1, float(args.max_fps)),

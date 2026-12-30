@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import math
 import random
+import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -362,39 +364,52 @@ def materialize_coco_spec_as_yolo(
             )
         target_task = norm_expected
 
+    created_temp_dir = output_dir is None
     target_dir = (
         Path(output_dir).expanduser().resolve()
         if output_dir is not None
         else Path(tempfile.mkdtemp(prefix=f"{config_path.stem}_coco_yolo_")).resolve()
     )
-
-    if target_task == "pose":
-        from annolid.segmentation.dino_kpseg.data import (
-            load_coco_pose_spec,
-            materialize_coco_pose_as_yolo,
+    source_root = resolve_coco_root_path(
+        config_path=config_path, payload=payload
+    ).resolve()
+    if target_dir == source_root or target_dir in source_root.parents:
+        raise ValueError(
+            f"Refusing to materialize YOLO dataset into COCO source root or ancestor: {target_dir}"
         )
 
-        spec = load_coco_pose_spec(config_path)
-        return materialize_coco_pose_as_yolo(
-            spec=spec,
-            output_dir=target_dir,
-            link_mode=link_mode,
-        )
-    if target_task == "seg":
+    try:
+        if target_task == "pose":
+            from annolid.segmentation.dino_kpseg.data import (
+                load_coco_pose_spec,
+                materialize_coco_pose_as_yolo,
+            )
+
+            spec = load_coco_pose_spec(config_path)
+            return materialize_coco_pose_as_yolo(
+                spec=spec,
+                output_dir=target_dir,
+                link_mode=link_mode,
+            )
+        if target_task == "seg":
+            return _materialize_coco_boxes_or_segments_as_yolo(
+                config_path=config_path,
+                output_dir=target_dir,
+                link_mode=link_mode,
+                segmentation=True,
+                loaded_anns=loaded_anns,
+            )
         return _materialize_coco_boxes_or_segments_as_yolo(
             config_path=config_path,
             output_dir=target_dir,
             link_mode=link_mode,
-            segmentation=True,
+            segmentation=False,
             loaded_anns=loaded_anns,
         )
-    return _materialize_coco_boxes_or_segments_as_yolo(
-        config_path=config_path,
-        output_dir=target_dir,
-        link_mode=link_mode,
-        segmentation=False,
-        loaded_anns=loaded_anns,
-    )
+    except Exception:
+        if created_temp_dir and target_dir.exists():
+            shutil.rmtree(target_dir, ignore_errors=True)
+        raise
 
 
 def materialize_coco_detection_as_yolo(
@@ -444,6 +459,19 @@ def _materialize_coco_boxes_or_segments_as_yolo(
     ann_paths = resolve_coco_annotation_paths(config_path=config_path, payload=payload)
 
     output_dir = Path(output_dir).expanduser().resolve()
+    protected_roots: List[Path] = [
+        root_path.resolve(),
+        image_root_path.resolve(),
+        config_path.expanduser().resolve().parent,
+    ]
+    for ann_p in ann_paths.values():
+        if ann_p is not None:
+            protected_roots.append(ann_p.expanduser().resolve().parent)
+    for prot in protected_roots:
+        if output_dir == prot or output_dir in prot.parents:
+            raise ValueError(
+                f"Refusing to materialize YOLO dataset into COCO source root or ancestor: {output_dir}"
+            )
     if output_dir.exists():
         shutil.rmtree(output_dir)
 
@@ -796,6 +824,10 @@ def _decode_coco_rle_to_polygons(
             decoded = coco_mask_util.decode(rle_payload)
             mask = np.asarray(decoded, dtype=np.uint8)
         except Exception:
+            logger.warning(
+                "Could not decode compressed COCO RLE mask (pycocotools may be missing); "
+                "mask polygon skipped."
+            )
             return []
     else:
         return []
@@ -828,7 +860,11 @@ def _extract_coco_segmentation_polygon(
             pts: List[Tuple[float, float]] = []
             try:
                 for idx in range(0, len(poly) - 1, 2):
-                    pts.append((float(poly[idx]), float(poly[idx + 1])))
+                    px, py = float(poly[idx]), float(poly[idx + 1])
+                    if not (math.isfinite(px) and math.isfinite(py)):
+                        pts = []
+                        break
+                    pts.append((px, py))
             except Exception:
                 continue
             if len(pts) >= 3:
@@ -846,7 +882,7 @@ def _extract_coco_segmentation_polygon(
             x, y, bw, bh = [float(v) for v in bbox[:4]]
         except Exception:
             return []
-        if bw > 0.0 and bh > 0.0:
+        if all(math.isfinite(v) for v in (x, y, bw, bh)) and bw > 0.0 and bh > 0.0:
             return [(x, y), (x + bw, y), (x + bw, y + bh), (x, y + bh)]
     return []
 
@@ -912,8 +948,11 @@ def _convert_coco_split(
         height = _safe_int(image_rec.get("height")) or 0
         if width <= 0 or height <= 0:
             try:
+                from PIL import ImageOps
+
                 with Image.open(src_image) as pil:
-                    width, height = pil.size
+                    pil_t = ImageOps.exif_transpose(pil)
+                    width, height = pil_t.size
             except Exception:
                 continue
         if width <= 0 or height <= 0:
@@ -947,11 +986,27 @@ def _convert_coco_split(
                 poly_pts = _extract_coco_segmentation_polygon(ann)
                 if len(poly_pts) < 3:
                     continue
-                coords: List[str] = []
+                norm_pts: List[Tuple[float, float]] = []
                 for px, py in poly_pts:
+                    if not (math.isfinite(px) and math.isfinite(py)):
+                        norm_pts = []
+                        break
                     nx = min(1.0, max(0.0, px / float(width)))
                     ny = min(1.0, max(0.0, py / float(height)))
-                    coords.append(f"{nx:.6f} {ny:.6f}")
+                    norm_pts.append((nx, ny))
+                if len(norm_pts) < 3:
+                    continue
+                uniq_norm = {(round(x, 6), round(y, 6)) for x, y in norm_pts}
+                if len(uniq_norm) < 3:
+                    continue
+                area2 = 0.0
+                for idx_v in range(len(norm_pts)):
+                    nx1, ny1 = norm_pts[idx_v]
+                    nx2, ny2 = norm_pts[(idx_v + 1) % len(norm_pts)]
+                    area2 += nx1 * ny2 - nx2 * ny1
+                if abs(area2) * 0.5 <= 1e-9:
+                    continue
+                coords = [f"{nx:.6f} {ny:.6f}" for nx, ny in norm_pts]
                 lines.append(f"{cls_idx} " + " ".join(coords))
             else:
                 bbox = ann.get("bbox")
@@ -961,12 +1016,22 @@ def _convert_coco_split(
                     x, y, bw, bh = [float(v) for v in bbox[:4]]
                 except Exception:
                     continue
-                if bw <= 0.0 or bh <= 0.0:
+                if (
+                    not all(math.isfinite(v) for v in (x, y, bw, bh))
+                    or bw <= 0.0
+                    or bh <= 0.0
+                ):
                     continue
-                cx = min(1.0, max(0.0, (x + bw / 2.0) / float(width)))
-                cy = min(1.0, max(0.0, (y + bh / 2.0) / float(height)))
-                nw = min(1.0, max(0.0, bw / float(width)))
-                nh = min(1.0, max(0.0, bh / float(height)))
+                x1 = min(float(width), max(0.0, x))
+                y1 = min(float(height), max(0.0, y))
+                x2 = min(float(width), max(0.0, x + bw))
+                y2 = min(float(height), max(0.0, y + bh))
+                if x2 <= x1 or y2 <= y1:
+                    continue
+                cx = ((x1 + x2) / 2.0) / float(width)
+                cy = ((y1 + y2) / 2.0) / float(height)
+                nw = (x2 - x1) / float(width)
+                nh = (y2 - y1) / float(height)
                 lines.append(f"{cls_idx} {cx:.6f} {cy:.6f} {nw:.6f} {nh:.6f}")
 
         dst_label.write_text(
@@ -1001,6 +1066,35 @@ def _convert_coco_detection_split(
     )
 
 
+def _infer_coco_image_group(file_name: str, image_id: int) -> str:
+    """Infer a video/session group key from a COCO image ``file_name`` to prevent split leakage."""
+    raw = str(file_name or "").strip().replace("\\", "/")
+    if not raw:
+        return f"img_{image_id}"
+    p = Path(raw)
+    generic = {
+        "images",
+        "train",
+        "val",
+        "valid",
+        "validation",
+        "test",
+        "frames",
+        "data",
+    }
+    for part in p.parts[:-1]:
+        cleaned = part.strip()
+        if cleaned and cleaned.lower() not in generic:
+            return cleaned
+    stem = p.stem.strip()
+    stripped = re.sub(
+        r"(?:^|[_\-.])(?:frame|frm|img|f)[_\-.]?\d+$", "", stem, flags=re.IGNORECASE
+    ).strip(" _-.")
+    if stripped == stem:
+        stripped = re.sub(r"(?:[_\-.]\d{3,}|\d{4,})$", "", stem).strip(" _-.")
+    return stripped or stem or f"img_{image_id}"
+
+
 def _split_image_ids_for_val(
     ann_path: Path,
     *,
@@ -1010,22 +1104,43 @@ def _split_image_ids_for_val(
 ) -> Tuple[set[int], set[int]]:
     payload = payload if isinstance(payload, dict) else _load_json_dict(ann_path)
     images = payload.get("images")
-    image_ids = sorted(
-        {
-            int(image_id)
-            for image_id in (
-                _safe_int(rec.get("id")) if isinstance(rec, dict) else None
-                for rec in (images if isinstance(images, list) else [])
-            )
-            if image_id is not None
-        }
-    )
+    records = [
+        rec
+        for rec in (images if isinstance(images, list) else [])
+        if isinstance(rec, dict)
+    ]
+    id_to_file: Dict[int, str] = {}
+    for rec in records:
+        image_id = _safe_int(rec.get("id"))
+        if image_id is not None and image_id not in id_to_file:
+            id_to_file[int(image_id)] = str(rec.get("file_name") or "")
+    image_ids = sorted(id_to_file.keys())
     if len(image_ids) <= 1 or float(val_split) <= 0.0:
         return set(image_ids), set()
 
     val_count = int(round(float(len(image_ids)) * float(val_split)))
     val_count = max(1, min(len(image_ids) - 1, val_count))
     rng = random.Random(int(seed))
+
+    # Group by video/session source when multiple groups exist to prevent frame leakage.
+    groups: Dict[str, List[int]] = {}
+    for image_id in image_ids:
+        grp = _infer_coco_image_group(id_to_file[image_id], image_id)
+        groups.setdefault(grp, []).append(image_id)
+    if len(groups) >= 2:
+        group_keys = sorted(groups.keys())
+        rng.shuffle(group_keys)
+        val_ids: set[int] = set()
+        for grp in group_keys:
+            if len(val_ids) >= val_count:
+                break
+            # Always keep at least one group in train.
+            if len(val_ids) + len(groups[grp]) < len(image_ids):
+                val_ids.update(groups[grp])
+        if val_ids and len(val_ids) < len(image_ids):
+            train_ids = {int(i) for i in image_ids if int(i) not in val_ids}
+            return train_ids, val_ids
+
     val_ids = set(rng.sample(image_ids, val_count))
     train_ids = {
         int(image_id) for image_id in image_ids if int(image_id) not in val_ids
@@ -1061,9 +1176,11 @@ def _resolve_coco_image_path(
     if ann_path is not None:
         ann_parent = ann_path.parent
         candidates.append((ann_parent, ann_parent / raw))
-        candidates.append((ann_parent, ann_parent / raw.name))
     candidates.append((image_root, image_root / raw))
     candidates.append((root_path, root_path / raw))
+    if ann_path is not None:
+        ann_parent = ann_path.parent
+        candidates.append((ann_parent, ann_parent / raw.name))
     for base, candidate in candidates:
         if not candidate.exists():
             continue

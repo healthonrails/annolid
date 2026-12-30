@@ -5,10 +5,13 @@ import os
 from pathlib import Path
 import platform
 import re
+import shutil
 import tempfile
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import yaml
+
+from annolid.utils.atomic_io import atomic_write_text
 
 from annolid.datasets.coco import (
     build_coco_spec_from_annotations_dir,
@@ -33,6 +36,7 @@ from annolid.datasets.coco import (
 from annolid.utils.logger import logger
 
 _IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
+_MAX_DIR_SCAN_ENTRIES = 50_000
 
 
 class YOLODatasetError(ValueError):
@@ -85,12 +89,8 @@ class PreparedYOLODataset:
         while self.temp_dataset_dirs:
             dataset_dir = self.temp_dataset_dirs.pop()
             try:
-                for child in sorted(dataset_dir.rglob("*"), reverse=True):
-                    if child.is_file() or child.is_symlink():
-                        child.unlink(missing_ok=True)
-                    elif child.is_dir():
-                        child.rmdir()
-                dataset_dir.rmdir()
+                if dataset_dir.exists():
+                    shutil.rmtree(dataset_dir)
             except FileNotFoundError:
                 continue
             except Exception:
@@ -107,6 +107,23 @@ class PreparedYOLODataset:
 
 def is_remote_dataset_entry(path_str: str) -> bool:
     return str(path_str or "").startswith(("http://", "https://", "rtsp://", "rtmp://"))
+
+
+def validate_flip_idx(flip_idx: Any, nkpt: int) -> Optional[List[int]]:
+    """Validate that *flip_idx* is a bijection and involution over ``0..nkpt-1``."""
+    if nkpt <= 0 or not isinstance(flip_idx, (list, tuple)) or len(flip_idx) != nkpt:
+        return None
+    try:
+        vals = [int(v) for v in flip_idx]
+    except (TypeError, ValueError):
+        return None
+    if any(v < 0 or v >= nkpt for v in vals):
+        return None
+    if len(set(vals)) != nkpt:
+        return None
+    if not all(vals[vals[i]] == i for i in range(nkpt)):
+        return None
+    return vals
 
 
 def normalize_class_names(value: Any) -> Optional[List[str]]:
@@ -132,6 +149,33 @@ def normalize_class_names(value: Any) -> Optional[List[str]]:
         entries.sort(key=lambda item: item[0])
         return [label for _, label in entries]
     return None
+
+
+def _normalize_class_names_preserving_ids(
+    value: Any,
+) -> Optional[Union[List[str], Dict[int, str]]]:
+    """Normalize YAML ``names`` while preserving non-contiguous integer dict keys."""
+    if isinstance(value, dict):
+        mapping: Dict[int, str] = {}
+        for key, name in value.items():
+            label = str(name).strip()
+            if not label:
+                continue
+            try:
+                key_i = int(key)
+            except Exception:
+                continue
+            if key_i < 0:
+                continue
+            mapping[key_i] = label
+        if not mapping:
+            return None
+        keys = sorted(mapping.keys())
+        if keys == list(range(len(keys))):
+            return [mapping[k] for k in keys]
+        # Preserve sparse/non-contiguous IDs as an explicit dict so class IDs never shift!
+        return {k: mapping[k] for k in keys}
+    return normalize_class_names(value)
 
 
 def infer_flip_idx(data_cfg: Dict[str, Any]) -> Optional[List[int]]:
@@ -196,10 +240,10 @@ def infer_flip_idx(data_cfg: Dict[str, Any]) -> Optional[List[int]]:
         (re.compile(r"_r(?:$|(?=[_\-\s.]))"), "_l"),
         (re.compile(r"-l(?:$|(?=[_\-\s.]))"), "-r"),
         (re.compile(r"-r(?:$|(?=[_\-\s.]))"), "-l"),
-        (re.compile(r"^left"), "right"),
-        (re.compile(r"^right"), "left"),
-        (re.compile(r"left$"), "right"),
-        (re.compile(r"right$"), "left"),
+        (re.compile(r"^left(?=[_\-\s.])"), "right"),
+        (re.compile(r"^right(?=[_\-\s.])"), "left"),
+        (re.compile(r"(?<=[_\-\s.])left$"), "right"),
+        (re.compile(r"(?<=[_\-\s.])right$"), "left"),
     )
 
     def counterpart(label: str) -> Optional[str]:
@@ -213,51 +257,88 @@ def infer_flip_idx(data_cfg: Dict[str, Any]) -> Optional[List[int]]:
     for i in range(nkpt):
         label = labels_by_idx[i]
         other = counterpart(label)
-        if other and other in idx_by_label:
+        if other is not None:
+            if other not in idx_by_label:
+                # Refuse to emit a flip mapping when a directional keypoint (e.g.
+                # left_ear) lacks its symmetric counterpart (right_ear), since
+                # mapping it to itself would corrupt anatomy on horizontal flips.
+                return None
             flip_idx.append(idx_by_label[other])
         else:
             flip_idx.append(i)
 
-    if len(flip_idx) != nkpt:
-        return None
-    return flip_idx
+    return validate_flip_idx(flip_idx, nkpt)
 
 
 def count_dataset_images(
     entry: Union[str, List[str], Tuple[str, ...], Path, None],
     *,
     root_dir: Optional[Path] = None,
+    max_entries: int = _MAX_DIR_SCAN_ENTRIES,
 ) -> int:
-    """Count images referenced by a YOLO split entry (directory, .txt list, or list of entries)."""
+    """Count images referenced by a YOLO split entry (directory, .txt list, glob, or list)."""
     if not entry:
         return 0
 
     if isinstance(entry, (list, tuple)):
-        return sum(count_dataset_images(item, root_dir=root_dir) for item in entry)
+        return sum(
+            count_dataset_images(item, root_dir=root_dir, max_entries=max_entries)
+            for item in entry
+        )
 
     path_str = str(entry).strip()
     if not path_str or is_remote_dataset_entry(path_str):
         return 0
     if any(ch in path_str for ch in ("*", "?", "[")):
-        return 0
+        try:
+            base = (
+                root_dir
+                if (root_dir is not None and not Path(path_str).is_absolute())
+                else Path(".")
+            )
+            count = 0
+            for f in base.glob(path_str):
+                if f.suffix.lower() in _IMAGE_EXTENSIONS:
+                    count += 1
+                    if max_entries > 0 and count >= max_entries:
+                        break
+            return count
+        except OSError:
+            return 0
 
     p = Path(path_str).expanduser()
     if not p.is_absolute() and root_dir is not None:
         p = root_dir / p
     try:
         if p.is_dir():
-            return sum(1 for f in p.rglob("*") if f.suffix.lower() in _IMAGE_EXTENSIONS)
+            count = 0
+            scanned = 0
+            for f in p.rglob("*"):
+                scanned += 1
+                if f.suffix.lower() in _IMAGE_EXTENSIONS:
+                    count += 1
+                if max_entries > 0 and scanned >= max_entries:
+                    break
+            return count
         if p.is_file() and p.suffix.lower() == ".txt":
             count = 0
             for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
                 line = line.strip()
-                if not line:
+                if not line or line.startswith("#"):
                     continue
                 candidate = Path(line)
                 if not candidate.is_absolute():
-                    candidate = p.parent / candidate
+                    cand_parent = p.parent / candidate
+                    if cand_parent.exists():
+                        candidate = cand_parent
+                    elif root_dir is not None:
+                        candidate = root_dir / candidate
+                    else:
+                        candidate = cand_parent
                 if candidate.exists():
                     count += 1
+                    if max_entries > 0 and count >= max_entries:
+                        break
             return count
     except OSError:
         return 0
@@ -292,7 +373,7 @@ def _infer_yolo_task_from_labels(
     root_dir: Path,
     sample_limit: int = 25,
 ) -> str:
-    """Infer YOLO dataset task ('pose', 'seg', or 'detect') from YAML metadata + label files."""
+    """Infer YOLO dataset task ('pose', 'seg', 'obb', or 'detect') from YAML + label files."""
     if data_cfg.get("kpt_shape"):
         return "pose"
 
@@ -307,9 +388,13 @@ def _infer_yolo_task_from_labels(
             if not p.is_absolute():
                 p = root_dir / p
             parts = list(p.parts)
-            if "images" in parts:
-                idx = len(parts) - 1 - parts[::-1].index("images")
-                parts[idx] = "labels"
+            img_idx = None
+            for idx in range(len(parts) - 1, -1, -1):
+                if parts[idx].lower() == "images":
+                    img_idx = idx
+                    break
+            if img_idx is not None:
+                parts[img_idx] = "labels"
                 candidate_label_dirs.append(Path(*parts))
             candidate_label_dirs.append(p.parent / "labels")
     candidate_label_dirs.extend([root_dir / "labels" / "train", root_dir / "labels"])
@@ -318,6 +403,8 @@ def _infer_yolo_task_from_labels(
     checked_files = 0
     saw_polygon = False
     saw_box = False
+    saw_nine_token = False
+    saw_non_nine_poly = False
 
     for label_dir in candidate_label_dirs:
         try:
@@ -338,29 +425,60 @@ def _infer_yolo_task_from_labels(
                 content = txt_path.read_text(encoding="utf-8", errors="ignore")
             except OSError:
                 continue
+            file_had_valid_row = False
             for line in content.splitlines():
                 tokens = line.strip().split()
                 if len(tokens) < 5:
                     continue
-                checked_files += 1
+                try:
+                    int(tokens[0])
+                    vals = [float(t) for t in tokens[1:]]
+                except ValueError:
+                    continue
+                if not all(v == v and abs(v) != float("inf") for v in vals):
+                    continue
+                file_had_valid_row = True
                 if len(tokens) == 5:
                     saw_box = True
+                elif len(tokens) == 9:
+                    saw_nine_token = True
+                    saw_polygon = True
                 elif len(tokens) >= 7 and (len(tokens) - 1) % 2 == 0:
                     saw_polygon = True
-                if checked_files >= sample_limit:
-                    break
-        if saw_polygon:
-            return "seg"
+                    saw_non_nine_poly = True
+            if file_had_valid_row:
+                checked_files += 1
 
+    _obb_token_re = re.compile(r"(?:^|[_\-/\\])obb(?:$|[_\-/\\])", re.IGNORECASE)
+
+    def _cfg_hints_obb() -> bool:
+        if str(data_cfg.get("task") or "").strip().lower() == "obb":
+            return True
+        return any(
+            bool(_obb_token_re.search(str(data_cfg.get(k) or "")))
+            for k in ("path", "train", "val", "test")
+        )
+
+    if saw_non_nine_poly:
+        return "seg"
+    if saw_nine_token and not saw_box:
+        # 8-coord rows could be OBB (cls x1 y1 x2 y2 x3 y3 x4 y4) or 4-vertex polygons.
+        if _cfg_hints_obb():
+            return "obb"
+        return "seg"
     if saw_polygon:
         return "seg"
+    # Check sampled boxes BEFORE falling back to path heuristics so a detection
+    # dataset located under a folder containing "segment" is not misclassified as seg.
+    if saw_box:
+        return "detect"
+    if _cfg_hints_obb():
+        return "obb"
     if any(
         "segment" in str(v).lower() or "-seg" in str(v).lower()
         for v in data_cfg.values()
     ):
         return "seg"
-    if saw_box:
-        return "detect"
     return "detect"
 
 
@@ -392,16 +510,88 @@ def _infer_class_names_from_coco(
     return None
 
 
+def _infer_max_class_id_from_labels(
+    data_cfg: Dict[str, Any], *, root_dir: Path, sample_limit: int = 50
+) -> Optional[int]:
+    max_cid: Optional[int] = None
+    checked = 0
+    for split in ("train", "val"):
+        val = data_cfg.get(split)
+        entries = val if isinstance(val, (list, tuple)) else [val]
+        for entry in entries:
+            if not isinstance(entry, str) or not entry.strip():
+                continue
+            p = Path(entry).expanduser()
+            if not p.is_absolute():
+                p = root_dir / p
+            parts = list(p.parts)
+            lbl_dir = p.parent / "labels"
+            for idx in range(len(parts) - 1, -1, -1):
+                if parts[idx].lower() == "images":
+                    parts[idx] = "labels"
+                    lbl_dir = Path(*parts)
+                    break
+            if not lbl_dir.is_dir():
+                continue
+            for txt_path in sorted(lbl_dir.rglob("*.txt")):
+                if checked >= sample_limit:
+                    return max_cid
+                try:
+                    lines = txt_path.read_text(
+                        encoding="utf-8", errors="ignore"
+                    ).splitlines()
+                except OSError:
+                    continue
+                checked += 1
+                for line in lines:
+                    toks = line.strip().split()
+                    if not toks:
+                        continue
+                    try:
+                        cid = int(toks[0])
+                    except ValueError:
+                        continue
+                    if cid >= 0:
+                        max_cid = cid if max_cid is None else max(max_cid, cid)
+    return max_cid
+
+
 def _ensure_required_class_metadata(
     data_cfg: Dict[str, Any],
     *,
     root_dir: Path,
     config_path: Path,
 ) -> None:
-    names = normalize_class_names(data_cfg.get("names"))
-    if names:
-        data_cfg["names"] = names
-        data_cfg["nc"] = len(names)
+    preserved = _normalize_class_names_preserving_ids(data_cfg.get("names"))
+    if preserved:
+        declared_nc = None
+        try:
+            if data_cfg.get("nc") is not None:
+                declared_nc = int(data_cfg.get("nc"))
+        except Exception:
+            declared_nc = None
+        if isinstance(preserved, dict):
+            expected_nc = max(preserved.keys()) + 1
+            if declared_nc is not None and declared_nc != len(preserved):
+                logger.warning(
+                    "YOLO data.yaml %s has nc=%s with sparse class IDs %s; preserving explicit ID mapping.",
+                    config_path,
+                    declared_nc,
+                    sorted(preserved.keys()),
+                )
+            data_cfg["names"] = preserved
+            data_cfg["nc"] = max(expected_nc, len(preserved))
+        else:
+            if declared_nc is not None and declared_nc != len(preserved):
+                logger.warning(
+                    "YOLO data.yaml %s declares nc=%s but provides %d class names; syncing nc=%d.",
+                    config_path,
+                    declared_nc,
+                    len(preserved),
+                    len(preserved),
+                )
+            data_cfg["names"] = preserved
+            data_cfg["nc"] = len(preserved)
         return
 
     try:
@@ -428,6 +618,13 @@ def _ensure_required_class_metadata(
     if coco_names:
         data_cfg["names"] = coco_names
         data_cfg["nc"] = len(coco_names)
+        return
+
+    inferred_max_cid = _infer_max_class_id_from_labels(data_cfg, root_dir=root_dir)
+    if inferred_max_cid is not None and inferred_max_cid >= 0:
+        inferred_nc = inferred_max_cid + 1
+        data_cfg["names"] = [f"class_{i}" for i in range(inferred_nc)]
+        data_cfg["nc"] = inferred_nc
         return
 
     # Ultralytics requires at least one class definition for all training YAMLs.
@@ -467,26 +664,57 @@ def _fill_missing_splits(
     return missing
 
 
-def write_temp_yolo_yaml(data_cfg: Dict[str, Any], anchor_path: Path) -> Path:
-    """Persist a temporary resolved YOLO YAML beside anchor_path."""
-    parent_dir = anchor_path.parent
-    parent_dir.mkdir(parents=True, exist_ok=True)
-    fd, temp_path = tempfile.mkstemp(
-        prefix=f"{anchor_path.stem}_resolved_",
-        suffix=".yaml",
-        dir=str(parent_dir),
-    )
+def write_temp_yolo_yaml(
+    data_cfg: Dict[str, Any],
+    anchor_path: Path,
+    *,
+    staging_dir: Optional[Path] = None,
+) -> Path:
+    """Persist a temporary resolved YOLO YAML, falling back to system temp dir if read-only."""
+    preferred_dir = staging_dir if staging_dir is not None else anchor_path.parent
+    target_dir = preferred_dir
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        fd, temp_path = tempfile.mkstemp(
+            prefix=f"{anchor_path.stem}_resolved_",
+            suffix=".yaml",
+            dir=str(target_dir),
+        )
+    except OSError:
+        fallback_dir = Path(tempfile.gettempdir())
+        fallback_dir.mkdir(parents=True, exist_ok=True)
+        fd, temp_path = tempfile.mkstemp(
+            prefix=f"{anchor_path.stem}_resolved_",
+            suffix=".yaml",
+            dir=str(fallback_dir),
+        )
+
+    fd_owned = True
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            yaml.safe_dump(data_cfg, handle, sort_keys=False)
+            fd_owned = False
+            yaml.safe_dump(data_cfg, handle, sort_keys=False, allow_unicode=True)
     except Exception:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         Path(temp_path).unlink(missing_ok=True)
         raise
     return Path(temp_path)
+
+
+def write_durable_yolo_yaml(data_cfg: Dict[str, Any], target_path: Path) -> Path:
+    """Atomically write a resolved YOLO YAML to a durable path (e.g., inside a run_dir)."""
+    target_path = Path(target_path).expanduser()
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(
+        target_path,
+        yaml.safe_dump(data_cfg, sort_keys=False, allow_unicode=True),
+        encoding="utf-8",
+    )
+    return target_path
 
 
 def _resolve_directory_input(
@@ -616,19 +844,46 @@ def inspect_yolo_dataset(path: Union[str, Path]) -> YOLODatasetSummary:
     task = _infer_yolo_task_from_labels(data_cfg, root_dir=root_dir)
 
     kpt_shape_raw = data_cfg.get("kpt_shape")
-    kpt_shape = (
-        tuple(int(x) for x in kpt_shape_raw)
-        if isinstance(kpt_shape_raw, (list, tuple)) and kpt_shape_raw
-        else None
-    )
-    flip_raw = data_cfg.get("flip_idx") or (
-        infer_flip_idx(data_cfg) if kpt_shape else None
-    )
-    flip_idx = (
-        tuple(int(x) for x in flip_raw)
-        if isinstance(flip_raw, (list, tuple)) and flip_raw
-        else None
-    )
+    kpt_shape: Optional[Tuple[int, ...]] = None
+    if kpt_shape_raw is not None:
+        if isinstance(kpt_shape_raw, (list, tuple)) and len(kpt_shape_raw) == 2:
+            try:
+                k_count, k_dim = int(kpt_shape_raw[0]), int(kpt_shape_raw[1])
+                if k_count > 0 and k_dim in {2, 3}:
+                    kpt_shape = (k_count, k_dim)
+                else:
+                    issues.append(
+                        f"Invalid kpt_shape {kpt_shape_raw!r}: expected [num_kpts > 0, 2 or 3]."
+                    )
+            except (TypeError, ValueError):
+                issues.append(
+                    f"Invalid kpt_shape {kpt_shape_raw!r}: expected two integers [num_kpts, dims]."
+                )
+        else:
+            issues.append(
+                f"Invalid kpt_shape {kpt_shape_raw!r}: expected [num_kpts, dims]."
+            )
+
+    flip_raw = data_cfg.get("flip_idx")
+    flip_idx: Optional[Tuple[int, ...]] = None
+    if flip_raw is not None and kpt_shape is not None:
+        validated_flip = validate_flip_idx(flip_raw, int(kpt_shape[0]))
+        if validated_flip is not None:
+            flip_idx = tuple(validated_flip)
+        else:
+            warnings.append(
+                f"Invalid flip_idx {flip_raw!r} for {kpt_shape[0]} keypoints; "
+                "must be a valid involution permutation of 0..K-1."
+            )
+    elif kpt_shape is not None:
+        inferred_flip = infer_flip_idx(data_cfg)
+        if inferred_flip:
+            flip_idx = tuple(inferred_flip)
+
+    if train_count == 0 and data_cfg.get("train"):
+        warnings.append("Training split currently contains 0 image files.")
+    if val_count == 0 and data_cfg.get("val"):
+        warnings.append("Validation split currently contains 0 image files.")
     if train_count and train_count < 50:
         warnings.append(
             f"Small training set ({train_count} images); consider the 'Small Lab Dataset (Fine-tune)' preset."
@@ -939,11 +1194,36 @@ def prepare_yolo_dataset(
             config_path=config_path,
         )
 
-        # Pose datasets: auto-generate flip_idx if missing so fliplr augmentations work.
-        if data_cfg.get("kpt_shape") and not data_cfg.get("flip_idx"):
-            flip_idx = infer_flip_idx(data_cfg)
-            if flip_idx:
-                data_cfg["flip_idx"] = flip_idx
+        # Pose datasets: validate kpt_shape and auto-generate flip_idx if missing.
+        if data_cfg.get("kpt_shape") is not None:
+            kpt_raw = data_cfg.get("kpt_shape")
+            nkpt_check = 0
+            kdims_check = 0
+            valid_kpt_shape = False
+            if isinstance(kpt_raw, (list, tuple)) and len(kpt_raw) == 2:
+                try:
+                    nkpt_check = int(kpt_raw[0])
+                    kdims_check = int(kpt_raw[1])
+                    valid_kpt_shape = nkpt_check > 0 and kdims_check in (2, 3)
+                except (TypeError, ValueError):
+                    valid_kpt_shape = False
+            if not valid_kpt_shape:
+                raise YOLODatasetError(
+                    "Invalid Pose Dataset",
+                    f"Dataset YAML {config_path} has invalid kpt_shape={kpt_raw!r}; "
+                    "expected [num_keypoints (>0), dims (2 or 3)].",
+                )
+            if not data_cfg.get("flip_idx"):
+                flip_idx = infer_flip_idx(data_cfg)
+                if flip_idx:
+                    data_cfg["flip_idx"] = flip_idx
+            elif validate_flip_idx(data_cfg.get("flip_idx"), nkpt_check) is None:
+                logger.warning(
+                    "Removing invalid flip_idx=%r from prepared YOLO YAML %s",
+                    data_cfg.get("flip_idx"),
+                    config_path,
+                )
+                data_cfg.pop("flip_idx", None)
 
         if str(expected_task or "").strip().lower() == "pose" and not data_cfg.get(
             "kpt_shape"
@@ -989,6 +1269,11 @@ def check_training_preflight(
     root_dir = _resolve_root_dir(data_cfg, resolved_yaml.parent)
     train_count = count_dataset_images(data_cfg.get("train"), root_dir=root_dir)
     val_count = count_dataset_images(data_cfg.get("val"), root_dir=root_dir)
+
+    if train_count == 0 and data_cfg.get("train"):
+        warnings.append("Training split contains 0 images; verify dataset paths.")
+    if val_count == 0 and data_cfg.get("val"):
+        warnings.append("Validation split contains 0 images; verify dataset paths.")
 
     if train_count and batch_size > train_count:
         warnings.append(
@@ -1067,5 +1352,7 @@ __all__ = [
     "resolve_coco_annotation_paths",
     "resolve_coco_root_path",
     "resolve_dataset_path",
+    "validate_flip_idx",
+    "write_durable_yolo_yaml",
     "write_temp_yolo_yaml",
 ]

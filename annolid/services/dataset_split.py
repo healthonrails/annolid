@@ -416,7 +416,15 @@ def _collect_yolo_samples(
         "nc": nc if nc is not None else len(names),
         "dataset_root": dataset_root,
     }
-    for extra_key in ("kpt_shape", "flip_idx"):
+    for extra_key in (
+        "task",
+        "kpt_shape",
+        "flip_idx",
+        "kpt_labels",
+        "kpt_names",
+        "skeleton",
+        "kpt_color",
+    ):
         if extra_key in data:
             meta[extra_key] = data[extra_key]
     return samples, duplicates_removed, meta
@@ -475,7 +483,7 @@ def _collect_labelme_samples(
     if not source_path.is_dir():
         raise ValueError(f"LabelMe dataset source must be a directory: {source_path}")
     seen_keys: set[Tuple[str, str]] = set()
-    disk_frame_keys: set[Tuple[Path, int]] = set()
+    disk_frame_keys: set[Tuple[Path, str, int]] = set()
     samples: List[_DatasetSample] = []
     duplicates_removed = 0
 
@@ -501,7 +509,12 @@ def _collect_labelme_samples(
 
         frame_num = AnnotationStore.frame_number_from_path(json_path)
         if frame_num is not None:
-            disk_frame_keys.add((json_path.parent.resolve(), int(frame_num)))
+            stem_prefix = re.sub(
+                r"[_-]?(?:frame[_-]?)?\d+$", "", json_path.stem
+            ).lower()
+            disk_frame_keys.add(
+                (json_path.parent.resolve(), stem_prefix, int(frame_num))
+            )
 
         img_path = _resolve_labelme_image_path(
             json_path.parent,
@@ -554,7 +567,11 @@ def _collect_labelme_samples(
         except (AnnotationStoreError, OSError, ValueError):
             continue
         for frame_num in sorted(frame_records):
-            if (store_dir, int(frame_num)) in disk_frame_keys:
+            if (store_dir, store_stem.lower(), int(frame_num)) in disk_frame_keys or (
+                store_dir,
+                "",
+                int(frame_num),
+            ) in disk_frame_keys:
                 continue
             payload = frame_records[frame_num]
             if not isinstance(payload, dict) or not isinstance(
@@ -997,6 +1014,35 @@ def split_dataset_by_group(
 
     if not dry_run:
         dest_root.mkdir(parents=True, exist_ok=True)
+        # Unlink stale manifests/caches before clearing splits so a cancelled re-split
+        # never leaves stale data.yaml or split_manifest.json beside partial outputs.
+        for stale_file in (
+            dest_root / "data.yaml",
+            dest_root / "split_manifest.json",
+        ):
+            if stale_file.is_file() or stale_file.is_symlink():
+                stale_file.unlink()
+        if dataset_format == "yolo":
+            # Clear stale split subdirectories and Ultralytics .cache files before writing.
+            for sub in ("images", "labels"):
+                for sp in ("train", "val", "test", "valid"):
+                    stale_dir = dest_root / sub / sp
+                    if stale_dir.is_symlink():
+                        stale_dir.unlink()
+                    elif stale_dir.is_dir():
+                        shutil.rmtree(stale_dir)
+            labels_root = dest_root / "labels"
+            if labels_root.is_dir():
+                for cache_f in labels_root.glob("*.cache"):
+                    if cache_f.is_file() or cache_f.is_symlink():
+                        cache_f.unlink()
+        else:
+            for sp in ("train", "val", "test", "valid"):
+                stale_dir = dest_root / sp
+                if stale_dir.is_symlink():
+                    stale_dir.unlink()
+                elif stale_dir.is_dir():
+                    shutil.rmtree(stale_dir)
         if dataset_format == "coco":
             cancelled = _write_coco_split_files(
                 samples_by_split,
@@ -1050,7 +1096,27 @@ def split_dataset_by_group(
         if not cancelled:
             if dataset_format == "yolo":
                 names_map: Dict[int, str] = dict(yolo_meta.get("names") or {})
-                nc_val = int(yolo_meta.get("nc") or len(names_map))
+                if not names_map:
+                    inferred_labels = {
+                        str(lbl).strip()
+                        for s in samples
+                        for lbl in (s.label_counts or {}).keys()
+                        if str(lbl).strip()
+                    }
+                    class_id_pat = re.compile(r"^class_(\d+)$")
+                    if inferred_labels and all(
+                        class_id_pat.match(lbl) for lbl in inferred_labels
+                    ):
+                        for lbl in inferred_labels:
+                            m_cid = class_id_pat.match(lbl)
+                            if m_cid is not None:
+                                names_map[int(m_cid.group(1))] = lbl
+                    else:
+                        names_map = {
+                            idx: lbl for idx, lbl in enumerate(sorted(inferred_labels))
+                        }
+                nc_from_names = (max(names_map) + 1) if names_map else 0
+                nc_val = max(int(yolo_meta.get("nc") or 0), nc_from_names)
                 if names_map and sorted(names_map) == list(range(len(names_map))):
                     names_out: Any = [names_map[i] for i in range(len(names_map))]
                 else:
@@ -1064,13 +1130,21 @@ def split_dataset_by_group(
                     yaml_payload["test"] = "images/test"
                 yaml_payload["nc"] = nc_val
                 yaml_payload["names"] = names_out
-                for extra_key in ("kpt_shape", "flip_idx"):
+                for extra_key in (
+                    "task",
+                    "kpt_shape",
+                    "flip_idx",
+                    "kpt_labels",
+                    "kpt_names",
+                    "skeleton",
+                    "kpt_color",
+                ):
                     if extra_key in yolo_meta:
                         yaml_payload[extra_key] = yolo_meta[extra_key]
                 data_yaml_path = dest_root / "data.yaml"
                 atomic_write_text(
                     data_yaml_path,
-                    yaml.safe_dump(yaml_payload, sort_keys=False),
+                    yaml.safe_dump(yaml_payload, sort_keys=False, allow_unicode=True),
                 )
 
             manifest_path = dest_root / "split_manifest.json"
