@@ -38,6 +38,7 @@ from annolid.engine.cli_commands.agent_ops import (
     _mode_octal,
 )
 from annolid.engine.cli_commands.behavior_ops import (
+    _cmd_assay_cohort,
     _cmd_behavior_search,
     _cmd_benchmark_body_parts,
     _cmd_benchmark_pose,
@@ -61,6 +62,7 @@ from annolid.engine.cli_commands.behavior_ops import (
     _cmd_pixel_freezing,
     _cmd_pose_kinematics,
     _cmd_pose_qc,
+    _cmd_power_analysis,
     _cmd_quantize_pose,
     _cmd_refine_timeline,
     _cmd_register_mouse_parts,
@@ -84,6 +86,7 @@ from annolid.engine.cli_commands.behavior_ops import (
     _parse_float_csv,
     _parse_input_size_arg,
 )
+from annolid.engine.cli_commands.motion_ops import _cmd_optical_flow
 from annolid.engine.cli_commands.parser_builders import (
     _PLUGIN_HELP_GROUPS,
     _ROOT_COMMAND_GROUPS,
@@ -111,6 +114,7 @@ from annolid.engine.cli_commands.runtime_ops import (
     _cmd_citations_list,
     _cmd_citations_remove,
     _cmd_citations_upsert,
+    _cmd_diagnostics,
     _cmd_digital_twins,
     _cmd_dinov3_models,
     _cmd_doctor,
@@ -175,6 +179,7 @@ __all__ = [
     "_cmd_annotations_restore",
     "_cmd_annotations_snapshot",
     "_cmd_annotations_split",
+    "_cmd_assay_cohort",
     "_cmd_behavior_cohort",
     "_cmd_behavior_irr",
     "_cmd_behavior_qc",
@@ -193,6 +198,7 @@ __all__ = [
     "_cmd_citations_upsert",
     "_cmd_collect_labels",
     "_cmd_correct_pose_ids",
+    "_cmd_diagnostics",
     "_cmd_digital_twins",
     "_cmd_dino_kpseg_audit",
     "_cmd_dino_kpseg_embeddings",
@@ -218,9 +224,11 @@ __all__ = [
     "_cmd_keypoint_moseq",
     "_cmd_kinematics",
     "_cmd_list_models",
+    "_cmd_optical_flow",
     "_cmd_pixel_freezing",
     "_cmd_pose_kinematics",
     "_cmd_pose_qc",
+    "_cmd_power_analysis",
     "_cmd_quantize_pose",
     "_cmd_refine_timeline",
     "_cmd_register_mouse_parts",

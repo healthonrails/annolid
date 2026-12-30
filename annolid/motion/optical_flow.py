@@ -28,13 +28,21 @@ DEFAULT_FARNEBACK_POLY_SIGMA = 1.1
 LEGACY_FARNEBACK_WINSIZE = 1
 LEGACY_FARNEBACK_POLY_N = 3
 
-OPTICAL_FLOW_BACKENDS: tuple[str, ...] = ("farneback", "farneback_torch", "raft")
+OPTICAL_FLOW_BACKENDS: tuple[str, ...] = (
+    "farneback",
+    "farneback_torch",
+    "raft",
+    "dis",
+)
 OPTICAL_FLOW_BACKEND_LABELS: tuple[str, ...] = (
     "farneback (default)",
     "farneback (torch)",
     "raft (torchvision)",
+    "dis (opencv fast)",
 )
+DIS_OPTICAL_FLOW_PRESETS: tuple[str, ...] = ("ultrafast", "fast", "medium")
 OPTICAL_FLOW_VISUALIZATIONS: tuple[str, ...] = ("quiver", "hsv", "colorwheel")
+_DIS_THREAD_LOCAL = threading.local()
 
 
 def coerce_bool(value: Any, default: bool = False) -> bool:
@@ -96,14 +104,36 @@ def normalize_optical_flow_backend(backend: Any) -> str:
     token = str(backend or "").strip().lower()
     if "raft" in token:
         return "raft"
+    if (
+        token == "dis"
+        or token.startswith("dis_")
+        or token.startswith("dis ")
+        or token.startswith("dis(")
+    ):
+        return "dis"
     if "torch" in token:
         return "farneback_torch"
     return "farneback"
 
 
+def resolve_dis_preset(backend: Any = None, dis_preset: Any = None) -> str:
+    """Resolve an OpenCV DIS optical-flow preset ('ultrafast', 'fast', or 'medium')."""
+    for raw in (dis_preset, backend):
+        token = str(raw or "").strip().lower()
+        if "ultrafast" in token:
+            return "ultrafast"
+        if "medium" in token:
+            return "medium"
+        if "fast" in token:
+            return "fast"
+    return "fast"
+
+
 def optical_flow_backend_combo_index(backend: Any) -> int:
     """Map a backend name/label to its index in OPTICAL_FLOW_BACKEND_LABELS."""
     normalized = normalize_optical_flow_backend(backend)
+    if normalized == "dis":
+        return 3
     if normalized == "raft":
         return 2
     if normalized == "farneback_torch":
@@ -151,6 +181,9 @@ class OpticalFlowPreferences:
     farneback_iterations: int = DEFAULT_FARNEBACK_ITERATIONS
     farneback_poly_n: int = DEFAULT_FARNEBACK_POLY_N
     farneback_poly_sigma: float = DEFAULT_FARNEBACK_POLY_SIGMA
+    dis_preset: str = "fast"
+    export_csv: bool = False
+    show_legend: bool = False
 
     @classmethod
     def from_source(
@@ -330,6 +363,39 @@ class OpticalFlowPreferences:
         if poly_sigma <= 0.0:
             poly_sigma = DEFAULT_FARNEBACK_POLY_SIGMA
 
+        dis_preset = resolve_dis_preset(
+            _get(
+                "optical_flow_backend",
+                "backend",
+                "optical_flow/backend",
+                default=None,
+            ),
+            _get(
+                "optical_flow_dis_preset",
+                "dis_preset",
+                "optical_flow/dis_preset",
+                default=base.dis_preset,
+            ),
+        )
+        export_csv = coerce_bool(
+            _get(
+                "flow_export_csv",
+                "export_csv",
+                "optical_flow/export_csv",
+                default=base.export_csv,
+            ),
+            base.export_csv,
+        )
+        show_legend = coerce_bool(
+            _get(
+                "flow_show_legend",
+                "show_legend",
+                "optical_flow/show_legend",
+                default=base.show_legend,
+            ),
+            base.show_legend,
+        )
+
         return cls(
             backend=backend,
             raft_model=raft_model,
@@ -344,6 +410,9 @@ class OpticalFlowPreferences:
             farneback_iterations=iterations,
             farneback_poly_n=poly_n,
             farneback_poly_sigma=poly_sigma,
+            dis_preset=dis_preset,
+            export_csv=export_csv,
+            show_legend=show_legend,
         )
 
     def to_profile_dict(self) -> Dict[str, Any]:
@@ -351,11 +420,14 @@ class OpticalFlowPreferences:
         return {
             "backend": self.backend,
             "raft_model": self.raft_model,
+            "dis_preset": self.dis_preset,
             "visualization": self.visualization,
             "opacity": int(self.opacity),
             "quiver_step": int(self.quiver_step),
             "quiver_gain": float(self.quiver_gain),
             "stable_hsv": bool(self.stable_hsv),
+            "export_csv": bool(self.export_csv),
+            "show_legend": bool(self.show_legend),
             "farneback_pyr_scale": float(self.farneback_pyr_scale),
             "farneback_levels": int(self.farneback_levels),
             "farneback_winsize": int(self.farneback_winsize),
@@ -369,11 +441,14 @@ class OpticalFlowPreferences:
         return (
             ("optical_flow/backend", self.backend),
             ("optical_flow/raft_model", self.raft_model),
+            ("optical_flow/dis_preset", self.dis_preset),
             ("optical_flow/visualization", self.visualization),
             ("optical_flow/opacity", int(self.opacity)),
             ("optical_flow/quiver_step", int(self.quiver_step)),
             ("optical_flow/quiver_gain", float(self.quiver_gain)),
             ("optical_flow/stable_hsv", bool(self.stable_hsv)),
+            ("optical_flow/export_csv", bool(self.export_csv)),
+            ("optical_flow/show_legend", bool(self.show_legend)),
             ("optical_flow/farneback_pyr_scale", float(self.farneback_pyr_scale)),
             ("optical_flow/farneback_levels", int(self.farneback_levels)),
             ("optical_flow/farneback_winsize", int(self.farneback_winsize)),
@@ -387,11 +462,14 @@ class OpticalFlowPreferences:
         return (
             ("optical_flow_backend", self.backend),
             ("optical_flow_raft_model", self.raft_model),
+            ("optical_flow_dis_preset", self.dis_preset),
             ("flow_visualization", self.visualization),
             ("flow_opacity", int(self.opacity)),
             ("flow_quiver_step", int(self.quiver_step)),
             ("flow_quiver_gain", float(self.quiver_gain)),
             ("flow_stable_hsv", bool(self.stable_hsv)),
+            ("flow_export_csv", bool(self.export_csv)),
+            ("flow_show_legend", bool(self.show_legend)),
             ("flow_farneback_pyr_scale", float(self.farneback_pyr_scale)),
             ("flow_farneback_levels", int(self.farneback_levels)),
             ("flow_farneback_winsize", int(self.farneback_winsize)),
@@ -406,7 +484,11 @@ class OpticalFlowPreferences:
             setattr(target, attr, value)
 
 
-def optical_flow_settings_from(source: Any) -> Dict[str, Any]:
+def optical_flow_settings_from(
+    source: Any,
+    *,
+    use_cpu_only: Optional[bool] = None,
+) -> Dict[str, Any]:
     """
     Return a normalized optical-flow settings mapping using the same keys
     the Settings menu exposes (mirrored onto the window/manager).
@@ -429,6 +511,13 @@ def optical_flow_settings_from(source: Any) -> Dict[str, Any]:
         scale = 1.0
     scale = min(1.0, scale)
     max_dim = _coerce_pos_int_or_none(_read_setting(source, "optical_flow_max_dim"))
+    raft_iters = _coerce_pos_int_or_none(
+        _read_setting(
+            source,
+            "optical_flow_raft_iters",
+            _read_setting(source, "optical_flow/raft_iters"),
+        )
+    )
     torch_device_value = _read_setting(source, "optical_flow_torch_device")
     torch_device = (
         str(torch_device_value).strip() if torch_device_value is not None else None
@@ -436,10 +525,20 @@ def optical_flow_settings_from(source: Any) -> Dict[str, Any]:
     if not torch_device or torch_device.lower() == "auto":
         torch_device = None
 
+    force_cpu = (
+        bool(use_cpu_only)
+        if use_cpu_only is not None
+        else coerce_bool(_read_setting(source, "use_cpu_only", False), False)
+    )
+    if force_cpu:
+        torch_device = "cpu"
+
     return {
         "compute_optical_flow": compute_enabled,
         "optical_flow_backend": prefs.backend,
         "optical_flow_raft_model": prefs.raft_model,
+        "optical_flow_dis_preset": prefs.dis_preset,
+        "optical_flow_raft_iters": raft_iters,
         "flow_farneback_pyr_scale": prefs.farneback_pyr_scale,
         "flow_farneback_levels": prefs.farneback_levels,
         "flow_farneback_winsize": prefs.farneback_winsize,
@@ -457,7 +556,7 @@ def optical_flow_compute_kwargs(settings: Mapping[str, Any]) -> Dict[str, Any]:
     Extract `compute_optical_flow()` keyword arguments from Annolid settings/config.
 
     Supports GUI settings-menu keys (mirrored onto the window):
-      - `optical_flow_raft_model`
+      - `optical_flow_raft_model`, `optical_flow_raft_iters`
       - `flow_farneback_pyr_scale`, `flow_farneback_levels`, `flow_farneback_winsize`,
         `flow_farneback_iterations`, `flow_farneback_poly_n`, `flow_farneback_poly_sigma`
 
@@ -468,8 +567,9 @@ def optical_flow_compute_kwargs(settings: Mapping[str, Any]) -> Dict[str, Any]:
     """
     normalized = optical_flow_settings_from(settings)
 
-    return {
+    out: Dict[str, Any] = {
         "raft_model": normalized["optical_flow_raft_model"],
+        "dis_preset": normalized["optical_flow_dis_preset"],
         "farneback_pyr_scale": normalized["flow_farneback_pyr_scale"],
         "farneback_levels": normalized["flow_farneback_levels"],
         "farneback_winsize": normalized["flow_farneback_winsize"],
@@ -480,6 +580,9 @@ def optical_flow_compute_kwargs(settings: Mapping[str, Any]) -> Dict[str, Any]:
         "max_dim": normalized["optical_flow_max_dim"],
         "torch_device": normalized["optical_flow_torch_device"],
     }
+    if normalized["optical_flow_raft_iters"] is not None:
+        out["raft_iters"] = normalized["optical_flow_raft_iters"]
+    return out
 
 
 def to_grayscale(
@@ -489,17 +592,26 @@ def to_grayscale(
 ) -> np.ndarray:
     """Convert BGR, BGRA, or grayscale input to a 2D single-channel array.
 
-    Safely casts unsupported OpenCV `cvtColor` depths (such as `float64`) to
-    `float32` before conversion. When `dtype` is specified, returns a
-    contiguous array of that dtype.
+    Safely casts unsupported OpenCV depths (such as ``bool``, ``float16``,
+    ``int64``, ``uint32``, or ``float64``) to ``float32`` before conversion.
+    When ``dtype`` is specified, returns a contiguous array of that dtype.
     """
     arr = np.asarray(frame)
     if arr.ndim == 2:
-        gray = arr
+        gray = (
+            arr
+            if arr.dtype in (np.uint8, np.uint16, np.float32)
+            else np.asarray(arr, dtype=np.float32)
+        )
     elif arr.ndim == 3:
         channels = arr.shape[2]
         if channels == 1:
-            gray = arr[..., 0]
+            ch0 = arr[..., 0]
+            gray = (
+                ch0
+                if ch0.dtype in (np.uint8, np.uint16, np.float32)
+                else np.asarray(ch0, dtype=np.float32)
+            )
         elif channels in (3, 4):
             code = cv2.COLOR_BGR2GRAY if channels == 3 else cv2.COLOR_BGRA2GRAY
             src = (
@@ -516,9 +628,57 @@ def to_grayscale(
         raise ValueError(
             f"Unsupported frame shape for grayscale conversion: {arr.shape}"
         )
+    if np.issubdtype(gray.dtype, np.floating) and not np.isfinite(gray).all():
+        gray = np.nan_to_num(gray, nan=0.0, posinf=0.0, neginf=0.0)
     if dtype is not None:
         return np.ascontiguousarray(gray, dtype=dtype)
     return gray
+
+
+def to_uint8_grayscale(frame: np.ndarray) -> np.ndarray:
+    """Convert any 2D/BGR/BGRA image (including uint16/float/NaN) to contiguous ``uint8`` gray."""
+    gray = to_grayscale(frame)
+    if gray.dtype == np.uint8:
+        return np.ascontiguousarray(gray)
+    if gray.dtype == np.uint16:
+        return np.ascontiguousarray((gray >> 8).astype(np.uint8))
+    arr_f = np.asarray(gray, dtype=np.float32)
+    if not np.isfinite(arr_f).all():
+        arr_f = np.nan_to_num(arr_f, nan=0.0, posinf=0.0, neginf=0.0)
+    if arr_f.size == 0:
+        return np.empty(arr_f.shape, dtype=np.uint8)
+    max_val = float(np.max(arr_f))
+    min_val = float(np.min(arr_f))
+    if 0.0 <= min_val and max_val <= 1.0:
+        scaled = arr_f * 255.0
+    elif max_val > 255.0 and min_val >= 0.0:
+        scaled = arr_f * (255.0 / max_val)
+    else:
+        scaled = arr_f
+    return np.ascontiguousarray(np.clip(np.rint(scaled), 0.0, 255.0), dtype=np.uint8)
+
+
+def _get_dis_optical_flow(preset: str = "fast") -> Any:
+    """Return a thread-local ``cv2.DISOpticalFlow`` instance for ``preset``."""
+    create_fn = getattr(cv2, "DISOpticalFlow_create", None)
+    if create_fn is None:
+        return None
+    preset_key = resolve_dis_preset(dis_preset=preset)
+    cache = getattr(_DIS_THREAD_LOCAL, "instances", None)
+    if cache is None:
+        cache = {}
+        _DIS_THREAD_LOCAL.instances = cache
+    inst = cache.get(preset_key)
+    if inst is not None:
+        return inst
+    preset_map = {
+        "ultrafast": getattr(cv2, "DISOPTICAL_FLOW_PRESET_ULTRAFAST", 0),
+        "fast": getattr(cv2, "DISOPTICAL_FLOW_PRESET_FAST", 1),
+        "medium": getattr(cv2, "DISOPTICAL_FLOW_PRESET_MEDIUM", 2),
+    }
+    inst = create_fn(preset_map[preset_key])
+    cache[preset_key] = inst
+    return inst
 
 
 def _to_gray(frame: np.ndarray) -> np.ndarray:
@@ -610,7 +770,10 @@ def torch_farneback_supports_parameters(*, winsize: int, poly_n: int) -> bool:
 def _compute_effective_scale(
     orig_h: int, orig_w: int, scale: float, max_dim: Optional[int]
 ) -> float:
-    eff_scale = float(max(scale, 1e-3))
+    scale_f = float(scale)
+    if not np.isfinite(scale_f) or scale_f <= 0.0:
+        raise ValueError(f"scale must be a positive finite number, got {scale}")
+    eff_scale = min(1.0, max(scale_f, 1e-3))
     if max_dim is not None and max_dim > 0 and max(orig_h, orig_w) > 0:
         dynamic_scale = min(1.0, float(max_dim) / float(max(orig_h, orig_w)))
         eff_scale = min(eff_scale, dynamic_scale)
@@ -635,6 +798,10 @@ def compute_optical_flow_field(
     farneback_poly_n: int = DEFAULT_FARNEBACK_POLY_N,
     farneback_poly_sigma: float = DEFAULT_FARNEBACK_POLY_SIGMA,
     backend: Optional[str] = None,
+    raft_iters: Optional[int] = None,
+    farneback_flags: int = 0,
+    dis_preset: Optional[str] = None,
+    _fallback_state: Optional[dict[str, bool]] = None,
 ) -> np.ndarray:
     """
     Compute dense `(H, W, 2)` float32 optical flow without building the HSV summary.
@@ -661,11 +828,17 @@ def compute_optical_flow_field(
             f"Frames must have positive spatial dimensions, got {prev_frame.shape}"
         )
 
+    normalized_backend = (
+        normalize_optical_flow_backend(backend) if backend is not None else None
+    )
     use_raft, use_torch_farneback = resolve_optical_flow_backend_flags(
         backend,
         use_raft=use_raft,
         use_torch_farneback=use_torch_farneback,
     )
+    use_dis = normalized_backend == "dis" and not use_raft and not use_torch_farneback
+    resolved_dis_preset = resolve_dis_preset(backend, dis_preset)
+    farneback_flags_i = int(farneback_flags)
 
     eff_scale = _compute_effective_scale(orig_h, orig_w, scale, max_dim)
 
@@ -687,11 +860,21 @@ def compute_optical_flow_field(
     curr_gray_cached: Optional[np.ndarray] = None
 
     if eff_scale != 1.0 and use_raft:
+        prev_rs = (
+            prev_frame
+            if prev_frame.dtype in (np.uint8, np.uint16, np.float32, np.float64)
+            else np.asarray(prev_frame, dtype=np.float32)
+        )
+        curr_rs = (
+            current_frame
+            if current_frame.dtype in (np.uint8, np.uint16, np.float32, np.float64)
+            else np.asarray(current_frame, dtype=np.float32)
+        )
         prev_work = cv2.resize(
-            prev_frame, (scaled_w, scaled_h), interpolation=resize_interp
+            prev_rs, (scaled_w, scaled_h), interpolation=resize_interp
         )
         curr_work = cv2.resize(
-            current_frame, (scaled_w, scaled_h), interpolation=resize_interp
+            curr_rs, (scaled_w, scaled_h), interpolation=resize_interp
         )
 
     def _get_gray_pair() -> Tuple[np.ndarray, np.ndarray]:
@@ -775,16 +958,50 @@ def compute_optical_flow_field(
         else:
             resolved_torch_device = requested_dev
 
-    # Try RAFT (torchvision) first if requested and available.
-    if use_raft:
+    # Try OpenCV DIS optical flow first when requested (fast, lean CPU backend).
+    if (
+        flow is None
+        and use_dis
+        and not (_fallback_state and _fallback_state.get("dis_disabled"))
+    ):
         try:
-            flow = compute_optical_flow_raft(
-                prev_work,
-                curr_work,
-                model=raft_model,
-                device=resolved_torch_device,
-            )
+            dis_flow = _get_dis_optical_flow(resolved_dis_preset)
+            if dis_flow is None:
+                raise RuntimeError("cv2.DISOpticalFlow_create is unavailable")
+            prev_gray, current_gray = _get_gray_pair()
+            prev_u8 = to_uint8_grayscale(prev_gray)
+            curr_u8 = to_uint8_grayscale(current_gray)
+            flow = dis_flow.calc(prev_u8, curr_u8, None)
         except Exception as exc:
+            if _fallback_state is not None:
+                _fallback_state["dis_disabled"] = True
+            failure_key = ("dis", resolved_dis_preset)
+            should_log_dis = False
+            with _LOG_LOCK:
+                if failure_key not in _LOGGED_TORCH_BACKEND_FAILURES:
+                    _LOGGED_TORCH_BACKEND_FAILURES.add(failure_key)
+                    should_log_dis = True
+            if should_log_dis:
+                logger.warning(
+                    "DIS optical flow (%s) failed; falling back to Farneback: %s",
+                    resolved_dis_preset,
+                    exc,
+                )
+            flow = None
+
+    # Try RAFT (torchvision) first if requested and available.
+    if use_raft and not (_fallback_state and _fallback_state.get("raft_disabled")):
+        try:
+            raft_kwargs: Dict[str, Any] = {
+                "model": raft_model,
+                "device": resolved_torch_device,
+            }
+            if raft_iters is not None:
+                raft_kwargs["num_flow_updates"] = int(raft_iters)
+            flow = compute_optical_flow_raft(prev_work, curr_work, **raft_kwargs)
+        except Exception as exc:
+            if _fallback_state is not None:
+                _fallback_state["raft_disabled"] = True
             failure_key = ("raft", str(resolved_torch_device))
             should_log_raft = False
             with _LOG_LOCK:
@@ -801,7 +1018,11 @@ def compute_optical_flow_field(
             flow = None
 
     # Torch Farneback (optional).
-    if flow is None and use_torch_farneback:
+    if (
+        flow is None
+        and use_torch_farneback
+        and not (_fallback_state and _fallback_state.get("farneback_torch_disabled"))
+    ):
         try:
             from annolid.motion.farneback_torch import calc_optical_flow_farneback_torch
 
@@ -815,10 +1036,12 @@ def compute_optical_flow_field(
                 iterations=iterations_i,
                 poly_n=poly_n_i,
                 poly_sigma=poly_sigma_f,
-                flags=0,
+                flags=farneback_flags_i,
                 device=resolved_torch_device,
             )
         except Exception as exc:
+            if _fallback_state is not None:
+                _fallback_state["farneback_torch_disabled"] = True
             failure_key = ("farneback_torch", str(resolved_torch_device))
             should_log_torch = False
             with _LOG_LOCK:
@@ -844,7 +1067,7 @@ def compute_optical_flow_field(
                 iterations=iterations_i,
                 poly_n=poly_n_i,
                 poly_sigma=poly_sigma_f,
-                flags=0,
+                flags=farneback_flags_i,
             )
             prev_gray, current_gray = _get_gray_pair()
             prev_gpu = cv2.cuda_GpuMat()
@@ -875,7 +1098,7 @@ def compute_optical_flow_field(
                     iterations=iterations_i,
                     poly_n=poly_n_i,
                     poly_sigma=poly_sigma_f,
-                    flags=0,
+                    flags=farneback_flags_i,
                 )
             except Exception:
                 logger.debug(
@@ -895,7 +1118,7 @@ def compute_optical_flow_field(
                 iterations=iterations_i,
                 poly_n=poly_n_i,
                 poly_sigma=poly_sigma_f,
-                flags=0,
+                flags=farneback_flags_i,
             )
 
     # Ensure float32 ndarray regardless of UMat path.
@@ -944,7 +1167,8 @@ def _normalize_flow_polar_u8(
         magnitude_normalized = np.clip(
             cv2.normalize(mag_f32, None, 0, 255, cv2.NORM_MINMAX), 0, 255
         ).astype(np.uint8)
-    angle_half = np.clip(ang_f32 * 0.5, 0, 179).astype(np.uint8)
+    angle_wrapped = np.mod(ang_f32, 360.0)
+    angle_half = np.clip(angle_wrapped * 0.5, 0.0, 179.0).astype(np.uint8)
     return angle_half, magnitude_normalized, mag_f32
 
 
@@ -1030,8 +1254,15 @@ def compute_mask_motion_index(
     if mask_arr.ndim != 2 or mask_arr.size == 0:
         return 0.0
 
-    if mask_arr.shape != mag.shape:
-        mask_u8 = (mask_arr > 0).astype(np.uint8)
+    if mask_arr.dtype == np.bool_:
+        mask_pos = mask_arr
+    elif np.issubdtype(mask_arr.dtype, np.floating):
+        mask_pos = np.isfinite(mask_arr) & (mask_arr > 0)
+    else:
+        mask_pos = mask_arr > 0
+
+    if mask_pos.shape != mag.shape:
+        mask_u8 = mask_pos.astype(np.uint8)
         mask_resized = cv2.resize(
             mask_u8,
             (int(mag.shape[1]), int(mag.shape[0])),
@@ -1039,7 +1270,7 @@ def compute_mask_motion_index(
         )
         mask_bool = mask_resized > 0
     else:
-        mask_bool = mask_arr.astype(bool, copy=False)
+        mask_bool = mask_pos
 
     if not np.any(mask_bool):
         return 0.0
@@ -1060,9 +1291,15 @@ def flow_hsv_to_bgr(flow_hsv: np.ndarray) -> np.ndarray:
         raise ValueError(f"Expected flow_hsv with shape (H, W, 3), got {arr.shape}")
     h, w = arr.shape[:2]
     hsv_u8 = np.empty((h, w, 3), dtype=np.uint8)
-    hsv_u8[..., 0] = np.clip(np.nan_to_num(arr[..., 0]), 0, 179).astype(np.uint8)
+    if h == 0 or w == 0:
+        return hsv_u8
+    hsv_u8[..., 0] = np.clip(
+        np.nan_to_num(arr[..., 0], nan=0.0, posinf=0.0, neginf=0.0), 0, 179
+    ).astype(np.uint8)
     hsv_u8[..., 1] = 255
-    hsv_u8[..., 2] = np.clip(np.nan_to_num(arr[..., 1]), 0, 255).astype(np.uint8)
+    hsv_u8[..., 2] = np.clip(
+        np.nan_to_num(arr[..., 1], nan=0.0, posinf=0.0, neginf=0.0), 0, 255
+    ).astype(np.uint8)
     return cv2.cvtColor(hsv_u8, cv2.COLOR_HSV2BGR)
 
 
@@ -1084,13 +1321,15 @@ def compute_optical_flow(
     farneback_poly_n: int = DEFAULT_FARNEBACK_POLY_N,
     farneback_poly_sigma: float = DEFAULT_FARNEBACK_POLY_SIGMA,
     backend: Optional[str] = None,
+    raft_iters: Optional[int] = None,
+    farneback_flags: int = 0,
+    dis_preset: Optional[str] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """
     Compute dense optical flow with automatic device selection.
 
-    When use_raft=True (or backend='raft') and torch/torchvision RAFT are
-    available, uses RAFT first; otherwise falls back to Torch Farneback (when
-    requested), CUDA Farneback, OpenCL/UMat, then CPU.
+    Supports OpenCV Farneback (CPU/OpenCL/CUDA), Torch Farneback, torchvision
+    RAFT, and OpenCV DIS (``backend='dis'`` / ``dis_preset``).
     Frames can be optionally downscaled for speed via `scale` and/or `max_dim`.
     The returned flow is always resized back to the original resolution and
     scaled so downstream consumers do not need to adjust.
@@ -1099,25 +1338,30 @@ def compute_optical_flow(
     OpenCV. Torch Farneback is bypassed for that ill-conditioned combination so
     existing projects keep their saved numerical behavior.
     """
-    flow = compute_optical_flow_field(
-        prev_frame,
-        current_frame,
-        scale=scale,
-        max_dim=max_dim,
-        use_umat=use_umat,
-        prefer_cuda=prefer_cuda,
-        use_raft=use_raft,
-        raft_model=raft_model,
-        use_torch_farneback=use_torch_farneback,
-        torch_device=torch_device,
-        farneback_pyr_scale=farneback_pyr_scale,
-        farneback_levels=farneback_levels,
-        farneback_winsize=farneback_winsize,
-        farneback_iterations=farneback_iterations,
-        farneback_poly_n=farneback_poly_n,
-        farneback_poly_sigma=farneback_poly_sigma,
-        backend=backend,
-    )
+    field_kwargs: Dict[str, Any] = {
+        "scale": scale,
+        "max_dim": max_dim,
+        "use_umat": use_umat,
+        "prefer_cuda": prefer_cuda,
+        "use_raft": use_raft,
+        "raft_model": raft_model,
+        "use_torch_farneback": use_torch_farneback,
+        "torch_device": torch_device,
+        "farneback_pyr_scale": farneback_pyr_scale,
+        "farneback_levels": farneback_levels,
+        "farneback_winsize": farneback_winsize,
+        "farneback_iterations": farneback_iterations,
+        "farneback_poly_n": farneback_poly_n,
+        "farneback_poly_sigma": farneback_poly_sigma,
+        "backend": backend,
+    }
+    if raft_iters is not None:
+        field_kwargs["raft_iters"] = raft_iters
+    if farneback_flags:
+        field_kwargs["farneback_flags"] = int(farneback_flags)
+    if dis_preset is not None:
+        field_kwargs["dis_preset"] = dis_preset
+    flow = compute_optical_flow_field(prev_frame, current_frame, **field_kwargs)
     flow_hsv = flow_to_hsv_map(flow)
     return flow_hsv, flow
 
@@ -1127,14 +1371,17 @@ def compute_optical_flow_raft(
     current_frame: np.ndarray,
     model: str = "small",
     device: Optional[str] = None,
+    *,
+    num_flow_updates: Optional[int] = None,
+    weights_path: Optional[str] = None,
 ) -> np.ndarray:
     """
-    Compute RAFT optical flow via torchvision and return (H, W, 2) float32 numpy array.
+    Compute RAFT optical flow via torchvision and return ``(H, W, 2)`` float32 numpy array.
     This is optional and requires torch + torchvision with optical_flow models.
 
-    OpenCV BGR/BGRA/grayscale frames are converted to RGB and passed as uint8
-    (or float when already floating-point) so torchvision RAFT receives properly
-    normalized [-1, 1] RGB inputs.
+    OpenCV BGR/BGRA/grayscale frames (including 16-bit scientific ``uint16``
+    images) are converted to RGB and normalized so torchvision RAFT receives
+    clean ``[-1, 1]`` RGB inputs across CPU, CUDA, and MPS.
     """
     try:
         import torch
@@ -1144,9 +1391,20 @@ def compute_optical_flow_raft(
 
     prev_rgb = np.ascontiguousarray(_to_rgb_for_raft(prev_frame))
     curr_rgb = np.ascontiguousarray(_to_rgb_for_raft(current_frame))
+    if prev_rgb.dtype == np.uint16:
+        prev_rgb = prev_rgb.astype(np.float32) * np.float32(1.0 / 65535.0)
+    if curr_rgb.dtype == np.uint16:
+        curr_rgb = curr_rgb.astype(np.float32) * np.float32(1.0 / 65535.0)
     prev_t = torch.from_numpy(prev_rgb).permute(2, 0, 1).unsqueeze(0)
     curr_t = torch.from_numpy(curr_rgb).permute(2, 0, 1).unsqueeze(0)
-    flow_t = compute_raft_flow(prev_t, curr_t, model_type=model, device=device)
+    extra_kwargs: Dict[str, Any] = {}
+    if num_flow_updates is not None:
+        extra_kwargs["num_flow_updates"] = int(num_flow_updates)
+    if weights_path is not None:
+        extra_kwargs["weights_path"] = weights_path
+    flow_t = compute_raft_flow(
+        prev_t, curr_t, model_type=model, device=device, **extra_kwargs
+    )
     return (
         flow_t.squeeze(0).permute(1, 2, 0).cpu().numpy().astype(np.float32, copy=False)
     )

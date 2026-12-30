@@ -204,6 +204,12 @@ class MenuAiToolsMixin:
                 ),
             },
             {
+                "name": "stop_optical_flow",
+                "text": w.tr("Stop Optical &Flow"),
+                "slot": getattr(w, "stop_optical_flow_tool", None),
+                "tip": w.tr("Stop an active background optical flow run"),
+            },
+            {
                 "name": "tracking_reports",
                 "text": w.tr("&Tracking Reports"),
                 "slot": w.trigger_gap_analysis,
@@ -914,6 +920,7 @@ class MenuAiToolsMixin:
             ),
             (
                 actions["run_optical_flow"],
+                actions["stop_optical_flow"],
                 actions["identity_governor"],
                 actions["cutie_pose_id_audit"],
                 actions["video_depth_anything"],

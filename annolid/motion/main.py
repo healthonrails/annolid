@@ -90,16 +90,42 @@ def _unwrap_raft_state_dict(payload: Any) -> dict[str, Any]:
     return unwrap_state_dict(payload, strip_module_prefix=True)
 
 
-def main(argv: list[str] | None = None) -> None:
+def _resolve_raft_checkpoint_path(model_arg: str) -> Path:
+    """Resolve a RAFT checkpoint path against CWD and ``annolid/motion/``."""
+    candidate = Path(model_arg).expanduser()
+    if candidate.is_file():
+        return candidate.resolve()
+    if not candidate.is_absolute():
+        bundled = Path(__file__).resolve().parent / candidate
+        if bundled.is_file():
+            return bundled.resolve()
+    return candidate
+
+
+def _infer_is_small_from_state_dict(state_dict: dict[str, Any]) -> bool | None:
+    """Infer whether a legacy Princeton RAFT state_dict is the small variant."""
+    if not state_dict:
+        return None
+    if "update_block.mask.0.weight" in state_dict or any(
+        k.startswith("update_block.gru.convz1.") for k in state_dict
+    ):
+        return False
+    if any(k.startswith("update_block.gru.convz.") for k in state_dict):
+        return True
+    return None
+
+
+def get_args_parser(add_help: bool = True) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Run legacy Princeton RAFT checkpoints on a video."
+        description="Run legacy Princeton RAFT checkpoints on a video.",
+        add_help=add_help,
     )
     parser.add_argument("--video_path", required=True, help="video path")
     parser.add_argument(
         "--model", default="weights/raft-things.pth", help="restore checkpoint"
     )
     parser.add_argument(
-        "--path", default="/content/video", help="dataset for evaluation"
+        "--path", default="/content/video", help="legacy dataset arg (unused)"
     )
     parser.add_argument("--small", action="store_true", help="use small model")
     parser.add_argument(
@@ -139,6 +165,11 @@ def main(argv: list[str] | None = None) -> None:
         default=False,
         help="Disable interactive cv2.imshow window (for headless/batch runs)",
     )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = get_args_parser()
     args = parser.parse_args(argv)
 
     import torch
@@ -149,7 +180,10 @@ def main(argv: list[str] | None = None) -> None:
     from annolid.utils.safe_torch_load import safe_torch_load
 
     device = resolve_device_str(args.device, fallback_to_auto=True, torch_module=torch)
-    model_path = Path(args.model)
+    video_path = Path(args.video_path).expanduser()
+    if not video_path.is_file():
+        raise FileNotFoundError(f"Video file not found: {args.video_path}")
+    model_path = _resolve_raft_checkpoint_path(args.model)
     if not model_path.is_file():
         raise FileNotFoundError(
             f"RAFT checkpoint not found at '{args.model}'. "
@@ -164,13 +198,24 @@ def main(argv: list[str] | None = None) -> None:
     )
     show_display = not bool(args.no_display)
 
-    model = RAFT(args)
     raw_checkpoint = safe_torch_load(str(model_path), map_location=torch.device("cpu"))
-    model.load_state_dict(_unwrap_raft_state_dict(raw_checkpoint))
+    state_dict = _unwrap_raft_state_dict(raw_checkpoint)
+    inferred_small = _infer_is_small_from_state_dict(state_dict)
+    if inferred_small is not None and bool(args.small) != inferred_small:
+        logger.info(
+            "Auto-detected RAFT checkpoint architecture (small=%s) from %s.",
+            inferred_small,
+            model_path.name,
+        )
+        args.small = inferred_small
+
+    model = RAFT(args)
+    model.load_state_dict(state_dict)
     model.to(device)
     model.eval()
 
     counter = 0
+    window_opened = False
     dataset_cls = globals().get("VideoFrameDataset") or _get_video_frame_dataset_cls()
     try:
         with ExitStack() as stack:
@@ -187,7 +232,7 @@ def main(argv: list[str] | None = None) -> None:
                         break
                     image1_raw = image1.permute(0, 3, 1, 2).float().to(device)
                     image2_raw = image2.permute(0, 3, 1, 2).float().to(device)
-                    padder = InputPadder(image1_raw.shape)
+                    padder = InputPadder(image1_raw.shape, min_size=16)
                     image1_pad, image2_pad = padder.pad(image1_raw, image2_raw)
                     _flow_low, flow_up = model(
                         image1_pad, image2_pad, iters=iters, test_mode=True
@@ -228,12 +273,13 @@ def main(argv: list[str] | None = None) -> None:
 
                     if show_display and rendered is not None:
                         cv2.imshow("Flow", rendered)
+                        window_opened = True
                         key = cv2.waitKey(1) & 0xFF
                         if key == 27:
                             break
                     counter += 1
     finally:
-        if show_display:
+        if window_opened:
             cv2.destroyAllWindows()
 
 

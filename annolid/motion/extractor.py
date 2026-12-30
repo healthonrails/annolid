@@ -144,8 +144,9 @@ class _BaseRAFTFeatureEncoder(nn.Module):
     def forward(self, x):
         # if input is list, combine batch dimension
         is_list = isinstance(x, (tuple, list))
+        split_sizes: list[int] = []
         if is_list:
-            batch_dim = x[0].shape[0]
+            split_sizes = [int(t.shape[0]) for t in x]
             x = torch.cat(x, dim=0)
 
         x = self.conv1(x)
@@ -162,7 +163,7 @@ class _BaseRAFTFeatureEncoder(nn.Module):
             x = self.dropout(x)
 
         if is_list:
-            x = torch.split(x, [batch_dim, batch_dim], dim=0)
+            x = torch.split(x, split_sizes, dim=0)
 
         return x
 

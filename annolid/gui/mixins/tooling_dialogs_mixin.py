@@ -787,6 +787,27 @@ class ToolingDialogsMixin:
         if getattr(self, "optical_flow_manager", None) is not None:
             return self.optical_flow_manager.run_tool()
 
+    def stop_optical_flow_tool(self):
+        manager = getattr(self, "optical_flow_manager", None)
+        if manager is None:
+            return
+        if (
+            callable(getattr(manager, "is_live_running", None))
+            and manager.is_live_running()
+        ):
+            manager.stop_tool()
+            try:
+                self.statusBar().showMessage(self.tr("Optical flow stopped."), 2500)
+            except (AttributeError, RuntimeError):
+                pass
+        else:
+            try:
+                self.statusBar().showMessage(
+                    self.tr("No optical flow job is currently running."), 2000
+                )
+            except (AttributeError, RuntimeError):
+                pass
+
     def configure_optical_flow_settings(self):
         if getattr(self, "optical_flow_manager", None) is not None:
             self.optical_flow_manager.configure_tool()
@@ -1351,7 +1372,9 @@ class ToolingDialogsMixin:
     def convert_labelme2yolo_format(self):
         from annolid.gui.widgets import convert_labelme2yolo
 
-        convert_labelme2yolo_widget = convert_labelme2yolo.YOLOConverterWidget()
+        convert_labelme2yolo_widget = convert_labelme2yolo.YOLOConverterWidget(
+            parent=self
+        )
         convert_labelme2yolo_widget.exec_()
 
     def batch_rename_shape_labels(self) -> None:

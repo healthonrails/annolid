@@ -26,6 +26,7 @@ from annolid.utils.logger import logger
 _MAX_CACHE_ENTRIES = 64
 _OPENCV_FARNEBACK_MIN_PYR_SIZE = 32
 _CACHE_LOCK = threading.RLock()
+_CPU_THREADS_LOCK = threading.Lock()
 
 
 def _cache_put(cache: OrderedDict, key, value) -> None:
@@ -94,9 +95,11 @@ def clear_farneback_torch_caches(
 ) -> None:
     """Evict cached Torch Farneback tensors globally or for a single device."""
     target_key: Optional[tuple[str, int]] = None
+    match_any_index = False
     if device is not None:
         dev = device if isinstance(device, torch.device) else torch.device(str(device))
         target_key = _device_key(dev)
+        match_any_index = dev.index is None
 
     caches = (
         _BORDER_SCALE_CACHE,
@@ -112,10 +115,19 @@ def clear_farneback_torch_caches(
             _WARMED_MPS_DEVICES.clear()
         else:
             for cache in caches:
-                stale_keys = [key for key in cache.keys() if key[:2] == target_key]
+                if match_any_index:
+                    stale_keys = [
+                        key for key in cache.keys() if key[0] == target_key[0]
+                    ]
+                else:
+                    stale_keys = [key for key in cache.keys() if key[:2] == target_key]
                 for key in stale_keys:
                     cache.pop(key, None)
-            _WARMED_MPS_DEVICES.discard(target_key)
+            if match_any_index:
+                stale_warm = {k for k in _WARMED_MPS_DEVICES if k[0] == target_key[0]}
+                _WARMED_MPS_DEVICES.difference_update(stale_warm)
+            else:
+                _WARMED_MPS_DEVICES.discard(target_key)
 
 
 def resolve_torch_optical_flow_device(device: Optional[str] = None) -> torch.device:
@@ -312,9 +324,9 @@ def farneback_prepare_gaussian(
     n = int(n)
     if n < 1:
         raise ValueError(f"poly_n must be >= 1, got {n}")
-    if sigma < 1e-7:
-        sigma = float(n) * 0.3
     sigma = float(sigma)
+    if not np.isfinite(sigma) or sigma < 1e-7:
+        sigma = float(n) * 0.3
 
     cache_key = (*_device_key(device), n, sigma)
     with _CACHE_LOCK:
@@ -339,6 +351,12 @@ def farneback_prepare_gaussian(
     C = m0 * m4
     D = m2 * m2
 
+    det2 = A * (C + D) - 2.0 * (B * B)
+    if B <= 1e-18 or D <= 1e-18 or abs(C - D) <= 1e-18 or abs(det2) <= 1e-18:
+        raise ValueError(
+            f"poly_sigma={sigma} is too small for poly_n={n} (degenerate Gaussian moment matrix)"
+        )
+
     # Indices 1 and 2 are independent 1x1 blocks (value B), and index 5 is an
     # independent 1x1 block (value D).
     ig11 = 1.0 / B
@@ -349,7 +367,6 @@ def farneback_prepare_gaussian(
     #    [B, C, D],
     #    [B, D, C]]
     # In a symmetric/antisymmetric basis it becomes (C-D) ⊕ [[A, √2 B],[√2 B, C+D]].
-    det2 = A * (C + D) - 2.0 * (B * B)
     ig03 = -B / det2
     ig33 = 0.5 * (A / det2 + 1.0 / (C - D))
 
@@ -641,40 +658,47 @@ def _box_blur5(matM_hw5: torch.Tensor, winsize: int) -> torch.Tensor:
     """
     5-channel OpenCV-style box blur over matM (H,W,5), matching FarnebackUpdateFlow_Blur.
 
+    OpenCV sums symmetrically over ``[-m, +m]`` where ``m = winsize // 2`` (kernel
+    width ``k = 2*m + 1``) and scales by ``1 / winsize`` per axis (``1 / winsize^2``
+    overall), which matches even and odd ``winsize`` identically to ``optflowgf.cpp``.
+
     Uses O(1)-per-pixel separable prefix sums when accumulating in float64 (CPU)
-    for >10x speedup with exact parity, and O(winsize) separable 1D avg_pool2d
-    when accumulating in float32 (CUDA/MPS) to avoid float32 prefix-sum cancellation.
+    for >10x speedup with exact parity, and O(k) separable 1D avg_pool2d when
+    accumulating in float32 (CUDA/MPS) to avoid float32 prefix-sum cancellation.
     """
     winsize = int(winsize)
-    if winsize <= 1:
+    m = winsize // 2
+    if m <= 0:
         return matM_hw5
     _, _, C = matM_hw5.shape
     if C != 5:
         raise ValueError("Expected matM_hw5 with last dim=5")
 
+    k = 2 * m + 1
     acc_dtype = _acc_dtype_for_device(matM_hw5.device)
-    pad_l = winsize // 2
-    pad_r = winsize - 1 - pad_l
     mat = matM_hw5.permute(2, 0, 1).unsqueeze(0).to(acc_dtype)  # (1,5,H,W)
 
     if acc_dtype == torch.float64:
         inv_w = 1.0 / float(winsize)
-        # Horizontal pass via cumulative sum.
-        x_h = F.pad(mat, (pad_l + 1, pad_r, 0, 0), mode="replicate")
+        # Horizontal pass via cumulative sum over symmetric [-m, +m].
+        x_h = F.pad(mat, (m + 1, m, 0, 0), mode="replicate")
         x_h[..., 0] = 0.0
         cs_h = torch.cumsum(x_h, dim=3)
-        x_h = (cs_h[..., winsize:] - cs_h[..., :-winsize]) * inv_w
-        # Vertical pass via cumulative sum.
-        x_v = F.pad(x_h, (0, 0, pad_l + 1, pad_r), mode="replicate")
+        x_h = (cs_h[..., k:] - cs_h[..., :-k]) * inv_w
+        # Vertical pass via cumulative sum over symmetric [-m, +m].
+        x_v = F.pad(x_h, (0, 0, m + 1, m), mode="replicate")
         x_v[:, :, 0, :] = 0.0
         cs_v = torch.cumsum(x_v, dim=2)
-        out = (cs_v[:, :, winsize:, :] - cs_v[:, :, :-winsize, :]) * inv_w
+        out = (cs_v[:, :, k:, :] - cs_v[:, :, :-k, :]) * inv_w
     else:
-        # Separable 1D avg_pool2d cuts FLOPs from O(W^2) to O(W) without float32 cancellation.
-        x_h = F.pad(mat, (pad_l, pad_r, 0, 0), mode="replicate")
-        x_h = F.avg_pool2d(x_h, kernel_size=(1, winsize), stride=1)
-        x_v = F.pad(x_h, (0, 0, pad_l, pad_r), mode="replicate")
-        out = F.avg_pool2d(x_v, kernel_size=(winsize, 1), stride=1)
+        # Separable 1D avg_pool2d cuts FLOPs from O(k^2) to O(k) without float32 cancellation.
+        x_h = F.pad(mat, (m, m, 0, 0), mode="replicate")
+        x_h = F.avg_pool2d(x_h, kernel_size=(1, k), stride=1)
+        x_v = F.pad(x_h, (0, 0, m, m), mode="replicate")
+        out = F.avg_pool2d(x_v, kernel_size=(k, 1), stride=1)
+        if k != winsize:
+            scale_ratio = float(k) / float(winsize)
+            out = out * (scale_ratio * scale_ratio)
 
     return out.squeeze(0).permute(1, 2, 0).contiguous().to(torch.float32)
 
@@ -793,6 +817,10 @@ def calc_optical_flow_farneback_torch(
 
     prev_f = _to_gray_f32(prev)
     nxt_f = _to_gray_f32(nxt)
+    if not np.isfinite(prev_f).all():
+        prev_f = np.nan_to_num(prev_f, nan=0.0, posinf=0.0, neginf=0.0)
+    if not np.isfinite(nxt_f).all():
+        nxt_f = np.nan_to_num(nxt_f, nan=0.0, posinf=0.0, neginf=0.0)
     image_pair = np.stack((prev_f, nxt_f), axis=-1)
 
     # Match OpenCV's pyramid depth cap (optflowgf.cpp: min_size = 32) so coarse
@@ -852,14 +880,20 @@ def calc_optical_flow_farneback_torch(
                     _WARMED_MPS_DEVICES.add(dev_key)
 
         prev_threads: Optional[int] = None
+        acquired_threads_lock = False
         if dev_run.type == "cpu" and cpu_num_threads is not None:
             try:
                 threads = int(cpu_num_threads)
                 if threads > 0:
+                    _CPU_THREADS_LOCK.acquire()
+                    acquired_threads_lock = True
                     prev_threads = int(torch.get_num_threads())
                     torch.set_num_threads(threads)
             except Exception:
                 prev_threads = None
+                if acquired_threads_lock:
+                    _CPU_THREADS_LOCK.release()
+                    acquired_threads_lock = False
 
         try:
             with torch.inference_mode():
@@ -905,11 +939,19 @@ def calc_optical_flow_farneback_torch(
                         k += 1
                     flow_chw = flow_t.permute(2, 0, 1).unsqueeze(0)  # (1,2,H,W)
                     flow_mean = F.avg_pool2d(
-                        flow_chw, kernel_size=k, stride=1, padding=k // 2
+                        flow_chw,
+                        kernel_size=k,
+                        stride=1,
+                        padding=k // 2,
+                        count_include_pad=False,
                     )
                     mag = _vector_norm_chw(flow_chw)
                     mag_mean = F.avg_pool2d(
-                        mag, kernel_size=k, stride=1, padding=k // 2
+                        mag,
+                        kernel_size=k,
+                        stride=1,
+                        padding=k // 2,
+                        count_include_pad=False,
                     )
                     ratio = mag / (mag_mean + 1e-6)
                     mask = (ratio > float(outlier_ratio)) & (
@@ -929,6 +971,8 @@ def calc_optical_flow_farneback_torch(
                         prev_threads,
                         exc_info=True,
                     )
+            if acquired_threads_lock:
+                _CPU_THREADS_LOCK.release()
 
     if dev.type == "mps":
         try:
@@ -953,18 +997,30 @@ def calc_optical_flow_farneback_torch(
             raise
 
     flow = flow_t.cpu().numpy().astype(np.float32, copy=False)
+    if not np.isfinite(flow).all():
+        flow = np.nan_to_num(flow, nan=0.0, posinf=0.0, neginf=0.0)
 
     # Global clipping (optional) to bound remaining extremes.
-    if clip_percentile is not None and 0 < clip_percentile < 100:
-        mag_np = np.linalg.norm(flow, axis=2)
-        thresh = float(np.percentile(mag_np, clip_percentile))
-        if thresh > 0:
-            scale_np = np.minimum(mag_np, thresh) / (mag_np + 1e-9)
-            flow = flow * scale_np[..., None]
+    if clip_percentile is not None:
+        clip_q = float(clip_percentile)
+        if np.isfinite(clip_q) and 0.0 < clip_q < 100.0:
+            mag_np = np.linalg.norm(flow, axis=2)
+            thresh = float(np.percentile(mag_np, clip_q))
+            if np.isfinite(thresh) and thresh > 0.0:
+                scale_np = np.minimum(mag_np, thresh) / (mag_np + 1e-9)
+                flow = flow * scale_np[..., None]
 
     if max_magnitude is not None:
-        mag_np = np.linalg.norm(flow, axis=2)
-        scale_np = np.minimum(mag_np, float(max_magnitude)) / (mag_np + 1e-9)
-        flow = flow * scale_np[..., None]
+        max_mag_f = float(max_magnitude)
+        if not np.isfinite(max_mag_f) or max_mag_f < 0.0:
+            raise ValueError(
+                f"max_magnitude must be a finite non-negative number, got {max_magnitude}"
+            )
+        if max_mag_f == 0.0:
+            flow = np.zeros_like(flow)
+        else:
+            mag_np = np.linalg.norm(flow, axis=2)
+            scale_np = np.minimum(mag_np, max_mag_f) / (mag_np + 1e-9)
+            flow = flow * scale_np[..., None]
 
     return flow

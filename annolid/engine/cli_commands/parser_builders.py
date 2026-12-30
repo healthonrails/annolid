@@ -101,9 +101,12 @@ _ROOT_COMMAND_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "time-budget",
             "calibrate-freezing",
             "pixel-freezing",
+            "optical-flow",
             "behavior-qc",
             "behavior-irr",
             "behavior-cohort",
+            "assay-cohort",
+            "power-analysis",
             "behavior-search",
             "boris-import",
             "boris-export",
@@ -179,6 +182,7 @@ _ROOT_COMMAND_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "Utilities",
         (
             "doctor",
+            "diagnostics",
             "runtime",
             "digital-twins",
             "validate-agent-output",
@@ -888,6 +892,33 @@ def register_utility_subparsers(
         help="Optional path to write the JSON report atomically.",
     )
     doctor_p.set_defaults(_handler=resolve("_cmd_doctor"))
+
+    diag_p = sub.add_parser(
+        "diagnostics",
+        help="Collect a secret-redacted runtime diagnostics summary or export a ZIP support bundle.",
+    )
+    diag_p.add_argument(
+        "--bundle",
+        default=None,
+        help="Optional path to write a secret-redacted ZIP support bundle.",
+    )
+    diag_p.add_argument(
+        "--no-logs",
+        action="store_true",
+        help="Exclude recent log tails from the report and bundle.",
+    )
+    diag_p.add_argument(
+        "--max-log-lines",
+        type=int,
+        default=200,
+        help="Maximum trailing lines per recent log file (default: 200).",
+    )
+    diag_p.add_argument(
+        "--json",
+        action="store_true",
+        help="Print structured JSON diagnostics report to stdout.",
+    )
+    diag_p.set_defaults(_handler=resolve("_cmd_diagnostics"))
 
 
 def build_root_parser(*, cli_module: Any = None) -> argparse.ArgumentParser:

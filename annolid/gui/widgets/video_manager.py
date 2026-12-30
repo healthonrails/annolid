@@ -391,6 +391,18 @@ class VideoManagerWidget(QWidget):
         ]
 
         worker_config = {}
+        host = self.parent()
+        if host is not None:
+            use_cpu_only = bool(getattr(host, "use_cpu_only", False))
+            if use_cpu_only:
+                worker_config["use_cpu_only"] = True
+            of_source = getattr(host, "optical_flow_manager", None)
+            if of_source is not None:
+                from annolid.motion.optical_flow import optical_flow_settings_from
+
+                worker_config.update(
+                    optical_flow_settings_from(of_source, use_cpu_only=use_cpu_only)
+                )
         resolved_cutie_weights = self._resolve_selected_cutie_weights_path()
         if resolved_cutie_weights:
             worker_config["model_weights_path"] = resolved_cutie_weights
@@ -416,14 +428,13 @@ class VideoManagerWidget(QWidget):
         if hasattr(self, "worker") and self.worker.isRunning():
             self.worker.stop()
             # Also tell AnnolidWindow to finalize progress for the video that was interrupted
+            current_video = getattr(self.worker, "current_processing_video_path", None)
             if (
                 self.parent()
                 and hasattr(self.parent(), "_handle_track_all_video_finished")
-                and self.worker.current_processing_video_path
-            ):  # you'd need to store this in worker
-                self.parent()._handle_track_all_video_finished(
-                    self.worker.current_processing_video_path
-                )
+                and current_video
+            ):
+                self.parent()._handle_track_all_video_finished(current_video)
         self.stop_track_button.setVisible(False)
         self.progress_bar.setVisible(False)
 

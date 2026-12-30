@@ -467,7 +467,7 @@ def calibrate_motion_noise_floor(
             max_steps = min(max_steps, max(0, total_reported - start_idx - 1))
 
         diffs_list: List[np.ndarray] = []
-        for _ in range(max(1, max_steps)):
+        for _ in range(max(0, max_steps)):
             ok, cur_bgr = cap.read()
             if not ok or cur_bgr is None:
                 break
@@ -1469,12 +1469,18 @@ def export_freezing_qa_video(
                     prev_blur = cur_blur
 
                 pos = idx_map.get(fidx, 0)
+                hud_motion_val = (
+                    float(result.changed_fraction[pos])
+                    if str(cfg.threshold_mode).strip().lower() == "fraction"
+                    and pos < len(result.changed_fraction)
+                    else float(result.changed_pixels[pos])
+                )
                 qa_frame = render_freezing_qa_frame(
                     gray,
                     bin_mask,
                     is_freezing=bool(result.is_freezing[pos]),
                     frame_idx=fidx,
-                    motion_value=float(result.changed_pixels[pos]),
+                    motion_value=hud_motion_val,
                     freeze_threshold=cfg.freeze_threshold,
                     motion_cutoff=cfg.motion_cutoff,
                     exclusion_mask=excl,

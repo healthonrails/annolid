@@ -91,6 +91,11 @@ class FreezingEventAnalyzer:
             )
 
         filtered = self.data[self.data["instance_name"] == self.instance_name].copy()
+        if filtered.empty and self.instance_name is not None:
+            inst_str = str(self.instance_name)
+            filtered = self.data[
+                self.data["instance_name"].astype(str) == inst_str
+            ].copy()
         if filtered.empty:
             self.instance_data = filtered
             return
@@ -100,9 +105,10 @@ class FreezingEventAnalyzer:
         filtered["motion_index"] = pd.to_numeric(
             filtered["motion_index"], errors="coerce"
         )
-        filtered = filtered.dropna(subset=["frame_number"])
+        finite_frames = np.isfinite(filtered["frame_number"].to_numpy(dtype=np.float64))
+        filtered = filtered.loc[finite_frames].copy()
         if not filtered.empty:
-            filtered["frame_number"] = filtered["frame_number"].astype(int)
+            filtered["frame_number"] = filtered["frame_number"].astype(np.int64)
             filtered = filtered.sort_values("frame_number", kind="mergesort")
             filtered = filtered.drop_duplicates(subset=["frame_number"], keep="last")
         self.instance_data = filtered.reset_index(drop=True)
@@ -170,21 +176,34 @@ class FreezingEventAnalyzer:
             return pd.DataFrame(columns=summary_columns)
 
         time_col = None
-        for candidate in ("timestamps", "timestamp", "time"):
-            if candidate in active.columns:
+        for candidate in (
+            "real_timestamp_sec",
+            "timestamp_s",
+            "timestamps",
+            "timestamp",
+            "time",
+        ):
+            if candidate in active.columns and active[candidate].notna().any():
                 time_col = candidate
                 break
 
         if time_col is not None:
-            # Use first/last on frame-sorted rows so string timestamps (e.g. "9.5" vs "10.0")
-            # are never ordered lexicographically by min/max.
-            freezing_events_summary = active.groupby(
-                "freezing_group", as_index=False, sort=True
-            ).agg(
-                start_frame=("frame_number", "min"),
-                end_frame=("frame_number", "max"),
-                start_time=(time_col, "first"),
-                end_time=(time_col, "last"),
+            # Read exact boundary rows (iloc[0] / iloc[-1]) on frame-sorted groups so
+            # string timestamps are not lexicographically ordered and NaN boundary cells
+            # are not silently replaced by an interior frame's timestamp.
+            summary_rows = []
+            for grp_id, grp in active.groupby("freezing_group", sort=True):
+                summary_rows.append(
+                    {
+                        "freezing_group": grp_id,
+                        "start_frame": int(grp["frame_number"].iloc[0]),
+                        "end_frame": int(grp["frame_number"].iloc[-1]),
+                        "start_time": grp[time_col].iloc[0],
+                        "end_time": grp[time_col].iloc[-1],
+                    }
+                )
+            freezing_events_summary = pd.DataFrame(
+                summary_rows, columns=summary_columns
             )
         else:
             freezing_events_summary = active.groupby(

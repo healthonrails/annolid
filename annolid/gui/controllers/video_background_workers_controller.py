@@ -599,8 +599,13 @@ class VideoBackgroundWorkersController:
 
         if bool(getattr(win, "_video_open_sidecar_flow_async", False)):
             flow_manager = getattr(win, "optical_flow_manager", None)
-            if flow_manager is not None and hasattr(
-                flow_manager, "apply_indexed_records"
+            if (
+                flow_manager is not None
+                and hasattr(flow_manager, "apply_indexed_records")
+                and not (
+                    callable(getattr(flow_manager, "is_live_running", None))
+                    and flow_manager.is_live_running()
+                )
             ):
                 flow_index = payload.get("flow_index")
                 if isinstance(flow_index, tuple) and len(flow_index) == 4:
@@ -610,6 +615,17 @@ class VideoBackgroundWorkersController:
                     )
                 else:
                     flow_manager.apply_indexed_records(None, {}, None)
+                frame_num = getattr(win, "frame_number", None)
+                if frame_num is not None and callable(
+                    getattr(flow_manager, "update_overlay_for_frame", None)
+                ):
+                    try:
+                        flow_manager.update_overlay_for_frame(int(frame_num))
+                    except Exception:
+                        logger.debug(
+                            "Failed refreshing optical flow overlay after async sidecar index.",
+                            exc_info=True,
+                        )
 
         started_ts = float(
             getattr(win, "_video_open_sidecar_started_ts", time.perf_counter())

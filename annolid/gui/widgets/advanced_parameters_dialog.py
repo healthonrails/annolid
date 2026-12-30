@@ -553,7 +553,10 @@ class AdvancedParametersDialog(QDialog):
         backend_idx = optical_flow_backend_combo_index(self.optical_flow_backend)
         self.optical_flow_backend_combo.setCurrentIndex(backend_idx)
         self.optical_flow_backend_combo.setToolTip(
-            "Choose OpenCV Farneback, Torch Farneback, or RAFT (TorchVision)."
+            "Choose OpenCV Farneback, Torch Farneback, RAFT (TorchVision), or OpenCV DIS."
+        )
+        self.compute_optical_flow_checkbox.toggled.connect(
+            self._update_dependent_controls
         )
 
         runtime_form.addRow(
@@ -1268,6 +1271,12 @@ class AdvancedParametersDialog(QDialog):
                 self.tracker_preset_combo.blockSignals(False)
 
     def _update_dependent_controls(self, *_args) -> None:
+        if hasattr(self, "compute_optical_flow_checkbox") and hasattr(
+            self, "optical_flow_backend_combo"
+        ):
+            self.optical_flow_backend_combo.setEnabled(
+                self.compute_optical_flow_checkbox.isChecked()
+            )
         if hasattr(self, "mask_enforce_checkbox"):
             mask_on = self.mask_enforce_checkbox.isChecked()
             self.mask_enforce_radius_spinbox.setEnabled(mask_on)

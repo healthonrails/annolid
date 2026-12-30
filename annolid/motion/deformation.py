@@ -57,9 +57,8 @@ class Unet(nn.Module):
 
         # ensure correct dimensionality
         ndims = len(inshape)
-        assert ndims in [1, 2, 3], (
-            "ndims should be one of 1, 2, or 3. found: %d" % ndims
-        )
+        if ndims not in (1, 2, 3):
+            raise ValueError(f"ndims should be one of 1, 2, or 3. found: {ndims}")
 
         # build feature list automatically
         if nb_features is None:
@@ -276,7 +275,7 @@ def build_model(
         return None
 
     fpnet = FramePredNet(vol_shape, nb_enc_features, nb_dec_features)
-    raw_checkpoint = safe_torch_load(pretrained_model, map_location=resolved_device)
+    raw_checkpoint = safe_torch_load(pretrained_model, map_location="cpu")
     state_dict = dict(_extract_state_dict(raw_checkpoint))
 
     # The spatial_transform.grid buffer is purely deterministic from vol_shape;

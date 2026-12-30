@@ -317,12 +317,17 @@ class SegmentEditorDialog(QDialog):
         worker_global_config = dict(
             self.annolid_config.get("tracking_parameters", self.annolid_config) or {}
         )
-        # Prefer the Optical Flow Settings menu values when available.
+        # Prefer the Optical Flow Settings menu values and CPU-only flag when available.
+        use_cpu_only = bool(getattr(annolid_main_window, "use_cpu_only", False))
+        if use_cpu_only:
+            worker_global_config["use_cpu_only"] = True
         of_manager = getattr(annolid_main_window, "optical_flow_manager", None)
         if of_manager is not None:
             from annolid.motion.optical_flow import optical_flow_settings_from
 
-            worker_global_config.update(optical_flow_settings_from(of_manager))
+            worker_global_config.update(
+                optical_flow_settings_from(of_manager, use_cpu_only=use_cpu_only)
+            )
 
         try:
             # Dialog creates the worker

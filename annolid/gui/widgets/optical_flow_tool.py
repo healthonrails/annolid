@@ -37,8 +37,12 @@ _MAX_DECODED_FLOW_CACHE = 16
 _MAX_RENDERED_OVERLAY_CACHE = 16
 _ROBUST_GLOBAL_MAG_MIN_FRAMES = 5
 _FLOW_FRAME_INDEX_BYTES_RE = re.compile(rb'"frame_index"\s*:\s*(-?\d+)')
-_FLOW_SCALE_MAX_LOCAL_BYTES_RE = re.compile(
-    rb'"scale"\s*:\s*\{[^{}]{0,128}"max"\s*:\s*([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?)'
+_FLOW_SCALE_LOCAL_BYTES_RE = re.compile(rb'"scale"\s*:\s*\{([^{}]{0,256})\}')
+_FLOW_SCALE_P95_BYTES_RE = re.compile(
+    rb'"p95"\s*:\s*([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?)'
+)
+_FLOW_SCALE_MAX_BYTES_RE = re.compile(
+    rb'"max"\s*:\s*([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?)'
 )
 
 
@@ -56,6 +60,7 @@ def persist_optical_flow_preferences(
 class FlowRunSettings(OpticalFlowPreferences):
     video_path: str = ""
     ndjson_path: str = ""
+    csv_path: str = ""
 
 
 class OpticalFlowTool(QtCore.QObject):
@@ -75,9 +80,9 @@ class OpticalFlowTool(QtCore.QObject):
         self._records: Dict[int, Dict[str, object]] = {}
         self._record_offsets: Dict[int, int] = {}
         self._indexed_ndjson_path: Optional[Path] = None
-        self._decoded_flow_cache: OrderedDict[int, Tuple[Optional[int], np.ndarray]] = (
-            OrderedDict()
-        )
+        self._decoded_flow_cache: OrderedDict[
+            int, Tuple[Optional[object], np.ndarray]
+        ] = OrderedDict()
         self._rendered_overlay_cache: OrderedDict[
             Tuple[int, Tuple[object, ...]], np.ndarray
         ] = OrderedDict()
@@ -86,6 +91,11 @@ class OpticalFlowTool(QtCore.QObject):
         self._pending_live_preview: Optional[dict] = None
         self._pending_live_preview_generation: Optional[int] = None
         self._live_preview_queued: bool = False
+        self._live_preview_frame: Optional[int] = None
+        self._live_preview_overlay: Optional[np.ndarray] = None
+        self._live_run_opacity: int = 70
+        self._live_run_video_path: Optional[Path] = None
+        self._live_run_index_out: Optional[dict[str, object]] = None
         self._run_generation: int = 0
         self._active_worker_generation: Optional[int] = None
 
@@ -106,6 +116,17 @@ class OpticalFlowTool(QtCore.QObject):
         """Cooperatively stop an active background optical-flow worker."""
         worker = self._worker
         worker_thread = self._worker_thread
+        self._run_generation += 1
+        self._live_running = False
+        self._active_worker_generation = None
+        self._live_preview_frame = None
+        self._live_preview_overlay = None
+        self._live_run_video_path = None
+        self._live_run_index_out = None
+        with self._preview_lock:
+            self._pending_live_preview = None
+            self._pending_live_preview_generation = None
+            self._live_preview_queued = False
         if worker is not None:
             self._stop_requested = True
             try:
@@ -209,6 +230,10 @@ class OpticalFlowTool(QtCore.QObject):
         self._global_mag_max = None
         self._live_running = False
         self._stop_requested = False
+        self._live_preview_frame = None
+        self._live_preview_overlay = None
+        self._live_run_video_path = None
+        self._live_run_index_out = None
         with self._preview_lock:
             self._pending_live_preview = None
             self._pending_live_preview_generation = None
@@ -228,10 +253,10 @@ class OpticalFlowTool(QtCore.QObject):
 
     @staticmethod
     def _extract_mag_max_fast(raw_line: bytes) -> Tuple[bool, Optional[float]]:
-        """Extract `scale.max` via bounded C `bytes.find()` without scanning base64 blobs.
+        """Extract ``scale.p95`` (or legacy ``scale.max``) via bounded C ``bytes.find()``.
 
-        Returns `(resolved, mag_max)`. When `resolved` is False, the caller falls back
-        to full `json.loads()` for non-standard record structures.
+        Returns `(resolved, mag_scale)`. When `resolved` is False, the caller falls back
+        to full `json.loads()` for non-standard or truncated record structures.
         """
         line_len = len(raw_line)
         for key in (b'"flow_mag_raw"', b'"flow_magnitude"'):
@@ -253,17 +278,23 @@ class OpticalFlowTool(QtCore.QObject):
                 return False, None
             scale_pos = raw_line.find(b'"scale"', val_pos + 1, first_close)
             if scale_pos >= 0:
-                scale_match = _FLOW_SCALE_MAX_LOCAL_BYTES_RE.match(
-                    raw_line, scale_pos, min(line_len, scale_pos + 256)
+                scale_match = _FLOW_SCALE_LOCAL_BYTES_RE.match(
+                    raw_line, scale_pos, min(line_len, scale_pos + 320)
                 )
                 if scale_match is None:
                     return False, None
+                scale_body = scale_match.group(1)
+                num_match = _FLOW_SCALE_P95_BYTES_RE.search(
+                    scale_body
+                ) or _FLOW_SCALE_MAX_BYTES_RE.search(scale_body)
+                if num_match is None:
+                    return False, None
                 try:
-                    parsed_max = float(scale_match.group(1))
+                    parsed_val = float(num_match.group(1))
                 except (TypeError, ValueError):
                     return True, None
-                if np.isfinite(parsed_max) and parsed_max > 0.0:
-                    return True, parsed_max
+                if np.isfinite(parsed_val) and parsed_val > 0.0:
+                    return True, parsed_val
                 return True, None
             if raw_line.find(b"{", val_pos + 1, first_close) < 0:
                 continue
@@ -274,28 +305,41 @@ class OpticalFlowTool(QtCore.QObject):
     def _extract_flow_index_and_mag_max(
         cls, raw_line: bytes
     ) -> Tuple[Optional[int], Optional[float]]:
-        """Extract `(frame_index, mag_max)` without decoding huge base64 flow payloads."""
+        """Extract `(frame_index, mag_scale)` without decoding huge base64 flow payloads."""
+        # Fast path only for structurally complete JSON objects containing flow payloads;
+        # truncated/corrupt lines fall through to json.loads() so they are rejected cleanly.
+        structurally_plausible = (
+            len(raw_line) >= 2
+            and raw_line[0] == 123  # '{'
+            and raw_line[-1] == 125  # '}'
+            and (
+                b'"flow_dx_raw"' in raw_line
+                or b'"flow_dx"' in raw_line
+                or b'"otherData"' in raw_line
+            )
+        )
         frame_index: Optional[int] = None
-        head = raw_line[:512]
-        match = _FLOW_FRAME_INDEX_BYTES_RE.search(head)
-        if match is not None:
-            try:
-                frame_index = int(match.group(1))
-            except (TypeError, ValueError):
-                frame_index = None
-        if frame_index is None and len(raw_line) > 512:
-            tail = raw_line[-512:]
-            match = _FLOW_FRAME_INDEX_BYTES_RE.search(tail)
+        if structurally_plausible:
+            head = raw_line[:512]
+            match = _FLOW_FRAME_INDEX_BYTES_RE.search(head)
             if match is not None:
                 try:
                     frame_index = int(match.group(1))
                 except (TypeError, ValueError):
                     frame_index = None
+            if frame_index is None and len(raw_line) > 512:
+                tail = raw_line[-512:]
+                match = _FLOW_FRAME_INDEX_BYTES_RE.search(tail)
+                if match is not None:
+                    try:
+                        frame_index = int(match.group(1))
+                    except (TypeError, ValueError):
+                        frame_index = None
 
-        if frame_index is not None:
-            resolved, mag_max = cls._extract_mag_max_fast(raw_line)
-            if resolved:
-                return frame_index, mag_max
+            if frame_index is not None:
+                resolved, mag_max = cls._extract_mag_max_fast(raw_line)
+                if resolved:
+                    return frame_index, mag_max
 
         try:
             data = json.loads(raw_line.decode("utf-8"))
@@ -313,8 +357,11 @@ class OpticalFlowTool(QtCore.QObject):
             mag_info = other.get("flow_mag_raw") or other.get("flow_magnitude") or {}
             scale = mag_info.get("scale") if isinstance(mag_info, dict) else None
             if isinstance(scale, dict):
+                raw_scale = scale.get("p95")
+                if raw_scale is None:
+                    raw_scale = scale.get("max", 0.0)
                 try:
-                    parsed_max = float(scale.get("max", 0.0))
+                    parsed_max = float(raw_scale)
                     if np.isfinite(parsed_max) and parsed_max > 0.0:
                         mag_val = parsed_max
                 except (TypeError, ValueError):
@@ -330,7 +377,7 @@ class OpticalFlowTool(QtCore.QObject):
     ) -> Tuple[Optional[Path], Dict[int, int], Optional[float], int]:
         """Pure-Python byte-offset indexer safe to invoke off the GUI thread."""
         offsets: Dict[int, int] = {}
-        frame_mag_maxes: list[float] = []
+        frame_mag_by_idx: Dict[int, float] = {}
         bad_lines = 0
         if not path or not path.exists():
             return None, offsets, None, 0
@@ -353,7 +400,7 @@ class OpticalFlowTool(QtCore.QObject):
                     if frame_index >= 0:
                         offsets[frame_index] = offset
                         if mag_max is not None:
-                            frame_mag_maxes.append(mag_max)
+                            frame_mag_by_idx[frame_index] = mag_max
         except OSError:
             logger.warning(
                 "Failed to index optical-flow NDJSON at %s.",
@@ -362,6 +409,7 @@ class OpticalFlowTool(QtCore.QObject):
             )
             return None, {}, None, bad_lines
 
+        frame_mag_maxes = list(frame_mag_by_idx.values())
         global_mag_max: Optional[float] = None
         if len(frame_mag_maxes) >= _ROBUST_GLOBAL_MAG_MIN_FRAMES:
             global_mag_max = float(np.percentile(frame_mag_maxes, 95.0, method="lower"))
@@ -443,11 +491,10 @@ class OpticalFlowTool(QtCore.QObject):
 
     def _decoded_flow_for_frame(self, frame_number: int) -> Optional[np.ndarray]:
         record_override = self._records.get(frame_number)
-        record_token = id(record_override) if record_override is not None else None
         cached = self._decoded_flow_cache.get(frame_number)
         if cached is not None:
-            cached_token, cached_flow = cached
-            if cached_token == record_token:
+            cached_record, cached_flow = cached
+            if cached_record is record_override:
                 self._decoded_flow_cache.move_to_end(frame_number)
                 return cached_flow
         record = (
@@ -460,7 +507,7 @@ class OpticalFlowTool(QtCore.QObject):
         flow = decode_flow_record(record)
         if flow is None:
             return None
-        self._decoded_flow_cache[frame_number] = (record_token, flow)
+        self._decoded_flow_cache[frame_number] = (record_override, flow)
         self._decoded_flow_cache.move_to_end(frame_number)
         while len(self._decoded_flow_cache) > _MAX_DECODED_FLOW_CACHE:
             self._decoded_flow_cache.popitem(last=False)
@@ -479,8 +526,10 @@ class OpticalFlowTool(QtCore.QObject):
             int(prefs.quiver_step),
             float(prefs.quiver_gain),
             bool(prefs.stable_hsv),
+            bool(prefs.show_legend),
             global_max,
             id(record_override) if record_override is not None else None,
+            len(record_override) if isinstance(record_override, dict) else None,
         )
 
     def update_overlay_for_frame(
@@ -491,8 +540,15 @@ class OpticalFlowTool(QtCore.QObject):
         if not getattr(w, "canvas", None):
             return
         if self._live_running:
-            # During a live run, streaming previews own the canvas overlay; never
-            # synchronously decode a stale NDJSON from an earlier run on the UI thread.
+            # During a live run, re-apply the latest live preview overlay when async
+            # frame decoding finishes reloading that frame (preventing canvas.resetState()
+            # from wiping the live overlay), without touching stale NDJSON records.
+            if (
+                self._overlay_visible
+                and self._live_preview_overlay is not None
+                and self._live_preview_frame == int(frame_number)
+            ):
+                w.canvas.setFlowPreviewOverlay(self._live_preview_overlay)
             return
         if not self._overlay_visible:
             w.canvas.setFlowPreviewOverlay(None)
@@ -553,16 +609,26 @@ class OpticalFlowTool(QtCore.QObject):
 
         prefs = self._current_preferences()
         self._apply_preferences_to_window(prefs)
+        ndjson_path = self._default_ndjson_path(video_path)
+        csv_path = (
+            str(ndjson_path.with_name(f"{ndjson_path.stem}_stats.csv"))
+            if prefs.export_csv
+            else ""
+        )
         return FlowRunSettings(
             video_path=video_path,
-            ndjson_path=str(self._default_ndjson_path(video_path)),
+            ndjson_path=str(ndjson_path),
+            csv_path=csv_path,
             backend=prefs.backend,
             raft_model=prefs.raft_model,
+            dis_preset=prefs.dis_preset,
             visualization=prefs.visualization,
             opacity=int(prefs.opacity),
             quiver_step=int(prefs.quiver_step),
             quiver_gain=float(prefs.quiver_gain),
             stable_hsv=bool(prefs.stable_hsv),
+            export_csv=bool(prefs.export_csv),
+            show_legend=bool(prefs.show_legend),
             farneback_pyr_scale=float(prefs.farneback_pyr_scale),
             farneback_levels=int(prefs.farneback_levels),
             farneback_winsize=int(prefs.farneback_winsize),
@@ -606,17 +672,27 @@ class OpticalFlowTool(QtCore.QObject):
         self._active_worker_generation = run_gen
         self._live_running = True
         self._stop_requested = False
+        self._live_preview_frame = None
+        self._live_preview_overlay = None
+        self._live_run_opacity = int(settings.opacity)
+        self._live_run_video_path = (
+            Path(settings.video_path).expanduser().resolve()
+            if settings.video_path
+            else None
+        )
+        run_index_out: dict[str, object] = {}
+        self._live_run_index_out = run_index_out
         self._active_ndjson_path = Path(settings.ndjson_path)
         _, use_torch_farneback = resolve_optical_flow_backend_flags(settings.backend)
-        runtime_opts = optical_flow_settings_from(w)
+        use_cpu_only = bool(getattr(w, "use_cpu_only", False))
+        runtime_opts = optical_flow_settings_from(w, use_cpu_only=use_cpu_only)
         torch_device = runtime_opts.get("optical_flow_torch_device")
-        if bool(getattr(w, "use_cpu_only", False)):
-            torch_device = "cpu"
         worker = FlexibleWorker(
             process_video_flow,
             settings.video_path,
             backend=settings.backend,
-            save_csv=None,
+            dis_preset=settings.dis_preset,
+            save_csv=settings.csv_path or None,
             save_ndjson=settings.ndjson_path,
             sample_stride=1,
             visualization=settings.visualization,
@@ -635,10 +711,13 @@ class OpticalFlowTool(QtCore.QObject):
             scale=float(runtime_opts.get("optical_flow_scale", 1.0)),
             max_dim=runtime_opts.get("optical_flow_max_dim"),
             torch_device=torch_device,
+            raft_iters=runtime_opts.get("optical_flow_raft_iters"),
             progress_callback=None,
             preview_callback=None,
             preview_as_rgba=True,
             fade_static=True,
+            draw_legend=bool(settings.show_legend),
+            index_out=run_index_out,
         )
         with self._preview_lock:
             self._pending_live_preview = None
@@ -700,6 +779,17 @@ class OpticalFlowTool(QtCore.QObject):
         if not candidate:
             return None
         video_path = Path(candidate).expanduser()
+        if video_file is None:
+            results_folder = getattr(self._window, "video_results_folder", None)
+            if results_folder:
+                return (
+                    Path(results_folder).expanduser() / f"{video_path.stem}_flow.ndjson"
+                )
+        if video_path.exists():
+            try:
+                video_path = video_path.resolve()
+            except OSError:
+                pass
         flow_dir = video_path.parent / video_path.stem
         return flow_dir / f"{video_path.stem}_flow.ndjson"
 
@@ -726,6 +816,7 @@ class OpticalFlowTool(QtCore.QObject):
                 max_mag=global_max,
                 as_rgba=True,
                 fade_static=True,
+                draw_legend=bool(active_prefs.show_legend),
             )
         except Exception:
             logger.debug(
@@ -770,23 +861,57 @@ class OpticalFlowTool(QtCore.QObject):
                 self._live_preview_queued = False
             if payload_gen is not None and payload_gen != self._run_generation:
                 return
+            if self._stop_requested:
+                return
+        elif self._stop_requested:
+            return
         if not self._overlay_visible:
             return
         w = self._window
         try:
             overlay = None
             frame_index = None
+            mean_flow = None
             if isinstance(payload, dict):
                 overlay = payload.get("overlay")
                 frame_index = payload.get("frame_index")
+                mean_flow = payload.get("mean_flow")
             if overlay is None:
                 return
             overlay_arr = np.asarray(overlay, dtype=np.uint8)
             if overlay_arr.ndim != 3 or overlay_arr.shape[2] < 3:
                 return
             opacity_pct = int(round(float(getattr(w, "flow_opacity", 70))))
-            overlay = ensure_rgba_overlay(overlay_arr, opacity=opacity_pct)
+            overlay = ensure_rgba_overlay(
+                overlay_arr,
+                opacity=opacity_pct,
+                rescale_alpha=(opacity_pct != self._live_run_opacity),
+                reference_opacity=self._live_run_opacity,
+            )
             if frame_index is not None:
+                self._live_preview_frame = int(frame_index)
+                self._live_preview_overlay = overlay
+            else:
+                self._live_preview_overlay = overlay
+
+            # Avoid seeking the window if the user has unsaved edits (which would
+            # pop a modal Save prompt on every preview frame) or if running on a
+            # different external video.
+            open_video = getattr(w, "video_file", None)
+            same_video = True
+            if open_video and self._live_run_video_path is not None:
+                try:
+                    same_video = (
+                        Path(open_video).expanduser().resolve()
+                        == self._live_run_video_path
+                    )
+                except OSError:
+                    same_video = True
+            if (
+                frame_index is not None
+                and same_video
+                and not bool(getattr(w, "dirty", False))
+            ):
                 try:
                     w.set_frame_number(int(frame_index))
                 except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
@@ -794,9 +919,23 @@ class OpticalFlowTool(QtCore.QObject):
                         "Failed syncing frame number during optical flow preview: %s",
                         exc,
                     )
-            if getattr(w, "canvas", None):
+            if same_video and getattr(w, "canvas", None):
                 w.canvas.setFlowPreviewOverlay(overlay)
-            if frame_index is not None:
+            if isinstance(mean_flow, dict) and "magnitude" in mean_flow:
+                try:
+                    mag_val = float(mean_flow["magnitude"])
+                    if np.isfinite(mag_val) and frame_index is not None:
+                        w.statusBar().showMessage(
+                            w.tr("Optical flow frame %d (mean mag %.2f px)")
+                            % (int(frame_index), mag_val),
+                            1500,
+                        )
+                except (AttributeError, RuntimeError, TypeError, ValueError):
+                    pass
+            if (
+                frame_index is not None
+                and getattr(w, "depth_manager", None) is not None
+            ):
                 try:
                     w._set_depth_preview_frame(int(frame_index))
                 except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
@@ -835,6 +974,12 @@ class OpticalFlowTool(QtCore.QObject):
 
         self._active_worker_generation = None
         self._live_running = False
+        self._live_preview_frame = None
+        self._live_preview_overlay = None
+        completed_video_path = self._live_run_video_path
+        self._live_run_video_path = None
+        completed_index_out = self._live_run_index_out
+        self._live_run_index_out = None
         with self._preview_lock:
             self._pending_live_preview = None
             self._pending_live_preview_generation = None
@@ -879,8 +1024,30 @@ class OpticalFlowTool(QtCore.QObject):
 
         if ndjson_path is None:
             return
-        self._load_records_from_path(ndjson_path)
-        self.refresh_current_frame_overlay()
+        open_video = getattr(w, "video_file", None)
+        matches_open_video = True
+        if open_video and completed_video_path is not None:
+            try:
+                matches_open_video = (
+                    Path(open_video).expanduser().resolve() == completed_video_path
+                )
+            except OSError:
+                matches_open_video = True
+        if matches_open_video:
+            if (
+                isinstance(completed_index_out, dict)
+                and "offsets" in completed_index_out
+                and isinstance(completed_index_out["offsets"], dict)
+            ):
+                self.apply_indexed_records(
+                    completed_index_out.get("path"),
+                    completed_index_out["offsets"],
+                    completed_index_out.get("global_mag_max"),
+                    bad_lines=int(completed_index_out.get("bad_lines", 0) or 0),
+                )
+            else:
+                self._load_records_from_path(ndjson_path)
+            self.refresh_current_frame_overlay()
         try:
             w.statusBar().showMessage(w.tr("Optical flow complete."), 3000)
         except (AttributeError, RuntimeError) as exc:

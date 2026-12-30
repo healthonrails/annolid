@@ -15,7 +15,11 @@ from annolid.gui.widgets.settings_ui_shared import (
     make_hint_label,
 )
 from annolid.domain.memory.settings_model import SettingsProfile
-from annolid.motion.optical_flow import OpticalFlowPreferences
+from annolid.motion.optical_flow import (
+    OpticalFlowPreferences,
+    coerce_bool,
+    normalize_optical_flow_backend,
+)
 from annolid.services.memory.workspace import WorkspaceMemoryAdapter
 
 logger = logging.getLogger(__name__)
@@ -123,16 +127,20 @@ def _apply_advanced_parameters(window, profile: SettingsProfile) -> None:
         "videomt_input_width",
     }
 
-    if "optical_flow_enabled" in payload and getattr(
-        window, "optical_flow_manager", None
-    ):
-        window.optical_flow_manager.set_compute_optical_flow(
-            bool(payload["optical_flow_enabled"])
-        )
-    if "optical_flow_backend" in payload and getattr(
-        window, "optical_flow_manager", None
-    ):
-        window.optical_flow_manager.set_backend(str(payload["optical_flow_backend"]))
+    if "optical_flow_enabled" in payload:
+        enabled_val = coerce_bool(payload["optical_flow_enabled"], True)
+        if getattr(window, "optical_flow_manager", None):
+            window.optical_flow_manager.set_compute_optical_flow(enabled_val)
+        else:
+            setattr(window, "compute_optical_flow", enabled_val)
+            _persist_qsettings(window, "optical_flow/compute", enabled_val)
+    if "optical_flow_backend" in payload:
+        backend_val = normalize_optical_flow_backend(payload["optical_flow_backend"])
+        if getattr(window, "optical_flow_manager", None):
+            window.optical_flow_manager.set_backend(backend_val)
+        else:
+            setattr(window, "optical_flow_backend", backend_val)
+            _persist_qsettings(window, "optical_flow/backend", backend_val)
 
     for key in bool_keys:
         if key in payload:
@@ -214,6 +222,11 @@ def _apply_optical_flow(window, profile: SettingsProfile) -> None:
     prefs.apply_to_target(window)
     for key, value in prefs.qsettings_items():
         _persist_qsettings(window, key, value)
+    flow_tool = getattr(manager, "optical_flow_tool", None)
+    if flow_tool is not None and callable(
+        getattr(flow_tool, "refresh_current_frame_overlay", None)
+    ):
+        flow_tool.refresh_current_frame_overlay()
 
 
 def _apply_depth(window, profile: SettingsProfile) -> None:

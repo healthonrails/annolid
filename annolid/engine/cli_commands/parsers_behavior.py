@@ -1873,6 +1873,257 @@ def _register_paradigm_morphology_refinement_subparsers(
     refine_p.set_defaults(_handler=resolve("_cmd_refine_timeline"))
 
 
+def _register_power_and_assay_cohort_subparsers(
+    sub: Any,
+    resolve: Callable[[str], Callable[..., Any]],
+) -> None:
+    power_p = sub.add_parser(
+        "power-analysis",
+        help="A priori, post-hoc, and sensitivity statistical power & sample-size analysis (ARRIVE 2.0).",
+    )
+    power_p.add_argument(
+        "--test",
+        choices=("two_sample_t", "paired_t", "one_way_anova", "logrank"),
+        default="two_sample_t",
+        help="Statistical test family (default: two_sample_t).",
+    )
+    power_p.add_argument(
+        "--mode",
+        choices=("sample_size", "power", "sensitivity"),
+        default="sample_size",
+        help="Solve for sample_size, achieved power, or minimum detectable effect (sensitivity).",
+    )
+    power_p.add_argument(
+        "--effect-size",
+        type=float,
+        default=None,
+        help="Effect size (Cohen's d, Cohen's f for ANOVA, or Hazard Ratio for logrank).",
+    )
+    power_p.add_argument(
+        "--n",
+        type=int,
+        default=None,
+        help="Sample size per group (required for --mode power or --mode sensitivity).",
+    )
+    power_p.add_argument(
+        "--power",
+        type=float,
+        default=0.80,
+        help="Target statistical power in (0, 1) (default: 0.80).",
+    )
+    power_p.add_argument(
+        "--alpha",
+        type=float,
+        default=0.05,
+        help="Significance level alpha in (0, 1) (default: 0.05).",
+    )
+    power_p.add_argument(
+        "--groups",
+        type=int,
+        default=2,
+        help="Number of groups for one_way_anova (default: 2).",
+    )
+    power_p.add_argument(
+        "--allocation-ratio",
+        type=float,
+        default=1.0,
+        help="Group 2 / Group 1 allocation ratio for two-group tests (default: 1.0).",
+    )
+    power_p.add_argument(
+        "--event-fraction",
+        type=float,
+        default=0.80,
+        help="Expected fraction of subjects experiencing the event for logrank (default: 0.80).",
+    )
+    power_p.add_argument(
+        "--one-sided",
+        action="store_true",
+        help="Use a one-sided hypothesis test where applicable.",
+    )
+    power_p.add_argument(
+        "-o",
+        "--output",
+        default=None,
+        help="Optional output path (.json or .md) to save the report atomically.",
+    )
+    add_json_argument(power_p, help="Print structured JSON output to stdout.")
+    power_p.set_defaults(_handler=resolve("_cmd_power_analysis"))
+
+    assay_p = sub.add_parser(
+        "assay-cohort",
+        help="Cohort statistical aggregation and offline interactive HTML5 report for spatial/kinematic/freezing assays.",
+    )
+    assay_p.add_argument(
+        "manifest",
+        help="Path to cohort CSV or JSON manifest listing sessions, groups, and artifact paths or metric columns.",
+    )
+    assay_p.add_argument(
+        "--title",
+        default="Annolid Assay Cohort Analysis",
+        help="Report title.",
+    )
+    assay_p.add_argument(
+        "--metrics",
+        default=None,
+        help="Optional comma-separated list of metric names to include.",
+    )
+    assay_p.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Random seed for bootstrap confidence intervals (default: 42).",
+    )
+    assay_p.add_argument(
+        "-o",
+        "--output-dir",
+        default=None,
+        help="Optional directory to write JSON, Markdown, CSV, and interactive offline HTML5 report bundle.",
+    )
+    assay_p.add_argument(
+        "--prefix",
+        default="assay_cohort",
+        help="Output filename prefix when --output-dir is set (default: assay_cohort).",
+    )
+    add_json_argument(assay_p, help="Print structured JSON output to stdout.")
+    assay_p.set_defaults(_handler=resolve("_cmd_assay_cohort"))
+
+    of_p = sub.add_parser(
+        "optical-flow",
+        help="Compute dense optical flow (Farneback, Torch Farneback, RAFT, or OpenCV DIS) with CSV/NDJSON/video export.",
+    )
+    of_p.add_argument("video", help="Path to input video file.")
+    of_p.add_argument(
+        "--backend",
+        choices=("farneback", "farneback_torch", "raft", "dis"),
+        default="farneback",
+        help="Optical flow backend (default: farneback).",
+    )
+    of_p.add_argument(
+        "--dis-preset",
+        choices=("ultrafast", "fast", "medium"),
+        default=None,
+        help="OpenCV DIS preset when --backend dis (default: fast).",
+    )
+    of_p.add_argument(
+        "--csv", default=None, help="Output CSV path for mean flow stats."
+    )
+    of_p.add_argument(
+        "--ndjson",
+        default=None,
+        help="Output NDJSON path for dense per-frame flow maps.",
+    )
+    of_p.add_argument(
+        "--save-video",
+        default=None,
+        help="Optional output MP4 path for rendered optical-flow visualization video.",
+    )
+    of_p.add_argument(
+        "--video-mode",
+        choices=("blend", "overlay", "side_by_side"),
+        default="blend",
+        help="Composition mode when --save-video is set (default: blend).",
+    )
+    of_p.add_argument(
+        "--viz",
+        choices=("quiver", "hsv", "colorwheel"),
+        default="hsv",
+        help="Visualization style for --save-video (default: hsv).",
+    )
+    of_p.add_argument(
+        "--legend",
+        action="store_true",
+        default=False,
+        help="Stamp a corner colorwheel/HSV legend on exported video frames.",
+    )
+    of_p.add_argument(
+        "--stride", type=int, default=1, help="Process every Nth frame (default: 1)."
+    )
+    of_p.add_argument(
+        "--start-frame", type=int, default=0, help="Inclusive 0-based start frame."
+    )
+    of_p.add_argument(
+        "--end-frame",
+        type=int,
+        default=None,
+        help="Optional inclusive 0-based end frame (-1 for end of video).",
+    )
+    of_p.add_argument(
+        "--scale",
+        type=float,
+        default=1.0,
+        help="Optional frame downscale factor in (0, 1] (default: 1.0).",
+    )
+    of_p.add_argument(
+        "--max-dim",
+        type=int,
+        default=None,
+        help="Optional max frame dimension cap before computing flow.",
+    )
+    of_p.add_argument(
+        "--device",
+        default=None,
+        help="Optional compute device override ('cuda', 'mps', 'cpu').",
+    )
+    of_p.add_argument(
+        "--raft-model",
+        choices=("small", "large"),
+        default="small",
+        help="RAFT model variant when --backend raft (default: small).",
+    )
+    of_p.add_argument(
+        "--raft-iters",
+        type=int,
+        default=None,
+        help="Optional RAFT recurrent refinement updates.",
+    )
+    of_p.add_argument(
+        "--opacity", type=int, default=70, help="Overlay opacity 0-100 (default: 70)."
+    )
+    of_p.add_argument(
+        "--quiver-step", type=int, default=16, help="Quiver grid spacing (default: 16)."
+    )
+    of_p.add_argument(
+        "--quiver-gain",
+        type=float,
+        default=1.0,
+        help="Quiver arrow gain (default: 1.0).",
+    )
+    of_p.add_argument(
+        "--stable-hsv",
+        dest="stable_hsv",
+        action="store_true",
+        default=True,
+        help="Stabilize HSV/colorwheel magnitude across frames (default).",
+    )
+    of_p.add_argument(
+        "--no-stable-hsv",
+        dest="stable_hsv",
+        action="store_false",
+        help="Disable stabilized HSV/colorwheel magnitude.",
+    )
+    of_p.add_argument(
+        "--smooth",
+        action="store_true",
+        default=False,
+        help="Spatially smooth flow field.",
+    )
+    of_p.add_argument(
+        "--smooth-kernel",
+        type=int,
+        default=3,
+        help="Gaussian kernel size when smoothing.",
+    )
+    of_p.add_argument(
+        "--no-quantize",
+        dest="quantize",
+        action="store_false",
+        default=True,
+        help="Store raw float16 instead of uint16 in NDJSON.",
+    )
+    add_json_argument(of_p, help="Print structured JSON summary to stdout.")
+    of_p.set_defaults(_handler=resolve("_cmd_optical_flow"))
+
+
 def register_behavior_subparsers(
     sub: Any,
     resolve_handler: Optional[Callable[[str], Callable[..., Any]]] = None,
@@ -1885,3 +2136,4 @@ def register_behavior_subparsers(
     _register_motif_sync_moseq_subparsers(sub, resolve)
     _register_classic_freezing_subparsers(sub, resolve)
     _register_paradigm_morphology_refinement_subparsers(sub, resolve)
+    _register_power_and_assay_cohort_subparsers(sub, resolve)

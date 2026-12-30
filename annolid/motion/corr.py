@@ -30,9 +30,18 @@ class CorrBlock:
         corr = corr.reshape(batch * h1 * w1, dim, h2, w2)
 
         self.corr_pyramid.append(corr)
+        self._level_scales: list[tuple[float, float]] = [(1.0, 1.0)]
+        scale_x = 1.0
+        scale_y = 1.0
         for _ in range(self.num_levels - 1):
-            corr = F.avg_pool2d(corr, 2, stride=2)
+            kh = 2 if corr.shape[-2] >= 2 else 1
+            kw = 2 if corr.shape[-1] >= 2 else 1
+            if kh > 1 or kw > 1:
+                corr = F.avg_pool2d(corr, (kh, kw), stride=(kh, kw))
+                scale_y *= float(kh)
+                scale_x *= float(kw)
             self.corr_pyramid.append(corr)
+            self._level_scales.append((scale_x, scale_y))
 
         # Precompute lookup offset grid on target device once per pair.
         r = self.radius
@@ -52,7 +61,14 @@ class CorrBlock:
         base_centroid = coords.reshape(batch * h1 * w1, 1, 1, 2)
         for i in range(self.num_levels):
             corr = self.corr_pyramid[i]
-            centroid_lvl = base_centroid if i == 0 else (base_centroid / (2**i))
+            sx, sy = self._level_scales[i]
+            if sx == 1.0 and sy == 1.0:
+                centroid_lvl = base_centroid
+            elif sx == sy:
+                centroid_lvl = base_centroid / sx
+            else:
+                denom = base_centroid.new_tensor([sx, sy]).view(1, 1, 1, 2)
+                centroid_lvl = base_centroid / denom
             coords_lvl = centroid_lvl + delta_lvl
 
             corr = bilinear_sampler(corr, coords_lvl)
@@ -83,10 +99,19 @@ class AlternateCorrBlock:
         self.radius = radius
 
         self.pyramid = [(fmap1, fmap2)]
-        for _ in range(self.num_levels):
-            fmap1 = F.avg_pool2d(fmap1, 2, stride=2)
-            fmap2 = F.avg_pool2d(fmap2, 2, stride=2)
+        self._level_scales: list[tuple[float, float]] = [(1.0, 1.0)]
+        scale_x = 1.0
+        scale_y = 1.0
+        for _ in range(self.num_levels - 1):
+            kh = 2 if fmap1.shape[-2] >= 2 else 1
+            kw = 2 if fmap1.shape[-1] >= 2 else 1
+            if kh > 1 or kw > 1:
+                fmap1 = F.avg_pool2d(fmap1, (kh, kw), stride=(kh, kw))
+                fmap2 = F.avg_pool2d(fmap2, (kh, kw), stride=(kh, kw))
+                scale_y *= float(kh)
+                scale_x *= float(kw)
             self.pyramid.append((fmap1, fmap2))
+            self._level_scales.append((scale_x, scale_y))
 
     def __call__(self, coords):
         coords = coords.permute(0, 2, 3, 1)
@@ -99,7 +124,15 @@ class AlternateCorrBlock:
             fmap1_i = self.pyramid[0][0].permute(0, 2, 3, 1).contiguous()
             fmap2_i = self.pyramid[i][1].permute(0, 2, 3, 1).contiguous()
 
-            coords_i = (coords / (2**i)).reshape(B, 1, H, W, 2).contiguous()
+            sx, sy = self._level_scales[i]
+            if sx == 1.0 and sy == 1.0:
+                scaled_coords = coords
+            elif sx == sy:
+                scaled_coords = coords / sx
+            else:
+                denom = coords.new_tensor([sx, sy]).view(1, 1, 1, 2)
+                scaled_coords = coords / denom
+            coords_i = scaled_coords.reshape(B, 1, H, W, 2).contiguous()
             (corr,) = alt_cuda_corr.forward(fmap1_i, fmap2_i, coords_i, r)
             corr_list.append(corr.squeeze(1))
 

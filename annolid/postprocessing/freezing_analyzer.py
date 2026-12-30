@@ -88,16 +88,28 @@ class FreezingAnalyzer:
         zone_file: Optional[Path | str] = None,
     ):
         self.video_file = str(video_file) if video_file is not None else ""
-        self.iou_threshold = float(iou_threshold)
-        self.motion_threshold = float(motion_threshold)
+        iou_val = float(iou_threshold)
+        self.iou_threshold = (
+            float(np.clip(iou_val, 0.0, 1.0)) if math.isfinite(iou_val) else 0.9
+        )
+        motion_val = float(motion_threshold)
+        self.motion_threshold = (
+            max(0.0, motion_val) if math.isfinite(motion_val) else 0.12
+        )
         self.target_instance = target_instance
         self.flow_backend = normalize_optical_flow_backend(flow_backend)
-        self.flow_scale = float(flow_scale) if float(flow_scale) > 0.0 else 1.0
+        scale_val = float(flow_scale)
+        self.flow_scale = (
+            min(1.0, scale_val)
+            if (math.isfinite(scale_val) and scale_val > 0.0)
+            else 1.0
+        )
         self.flow_max_dim = (
             int(flow_max_dim)
             if (flow_max_dim is not None and int(flow_max_dim) > 0)
             else None
         )
+        self._flow_fallback_state: dict[str, bool] = {}
         if isinstance(timestamps, FrameTimestamps):
             self.timestamps: Optional[FrameTimestamps] = timestamps
         elif timestamps is not None:
@@ -143,13 +155,13 @@ class FreezingAnalyzer:
             return {}
         groups: dict[int, pd.DataFrame] = {}
         frame_nums = pd.to_numeric(df["frame_number"], errors="coerce")
-        valid_mask = frame_nums.notna()
+        valid_mask = np.isfinite(frame_nums.to_numpy(dtype=np.float64))
         if not valid_mask.any():
             return {}
         valid_df = df.loc[valid_mask]
         has_inst = "instance_name" in valid_df.columns
         for frame_idx, group_df in valid_df.groupby(
-            frame_nums.loc[valid_mask].astype(int), sort=False
+            frame_nums.loc[valid_mask].astype(np.int64), sort=False
         ):
             if has_inst:
                 group_df = group_df.dropna(subset=["instance_name"]).drop_duplicates(
@@ -240,7 +252,9 @@ class FreezingAnalyzer:
                     flow_np[..., 1] *= float(dst_w) / float(src_w)
             if not np.isfinite(flow_np).all():
                 flow_np = np.nan_to_num(flow_np, nan=0.0, posinf=0.0, neginf=0.0)
-            return np.rint(flow_np).astype(np.float32, copy=False)
+            # Reorder SpatialTransformer (dy, dx) -> canonical optical-flow (dx, dy)
+            # and preserve sub-pixel precision (default motion_threshold is 0.12 px).
+            return np.ascontiguousarray(flow_np[..., [1, 0]], dtype=np.float32)
 
         return compute_optical_flow_field(
             prev,
@@ -255,6 +269,7 @@ class FreezingAnalyzer:
             farneback_iterations=3,
             farneback_poly_n=5,
             farneback_poly_sigma=1.2,
+            _fallback_state=self._flow_fallback_state,
         )
 
     def _frame_from_video(self, video):
@@ -330,6 +345,7 @@ class FreezingAnalyzer:
         self.last_motion_csv_path = None
         self.last_motion_video_path = None
         self.warnings = []
+        self._flow_fallback_state = {}
 
         if not self.video_file or not Path(self.video_file).is_file():
             raise FileNotFoundError(f"Video file not found: {self.video_file}")
@@ -390,6 +406,11 @@ class FreezingAnalyzer:
 
             should_load_deep = bool(deep) or pretrained_model is not None
             if should_load_deep:
+                fallback_label = {
+                    "farneback": "Farneback",
+                    "dis": "DIS",
+                    "raft": "RAFT",
+                }.get(self.flow_backend, self.flow_backend)
                 try:
                     self.motion_model = self._load_motion_model(
                         vol_shape=prvs.shape,
@@ -399,7 +420,7 @@ class FreezingAnalyzer:
                 except Exception as exc:
                     warning = (
                         f"Failed to load deep motion model ({pretrained_model}): {exc}; "
-                        "falling back to Farneback optical flow."
+                        f"falling back to {fallback_label} optical flow."
                     )
                     logger.warning(warning)
                     self.warnings.append(warning)
@@ -407,7 +428,7 @@ class FreezingAnalyzer:
                 if self.motion_model is None and not self.warnings:
                     warning = (
                         f"Deep motion model checkpoint not found ({pretrained_model}); "
-                        "falling back to Farneback optical flow."
+                        f"falling back to {fallback_label} optical flow."
                     )
                     logger.warning(warning)
                     self.warnings.append(warning)
@@ -504,7 +525,22 @@ class FreezingAnalyzer:
                 if not df_prvs_cur.empty:
                     df_prvs_cur["mask_iou"] = df_prvs_cur.apply(self.mask_iou, axis=1)
 
-                flow = self.motion(prvs, next_gray, deep, device=device)
+                # Feed unblurred color frames to RAFT (applying exclusion mask if set);
+                # keep blurred grayscale for Farneback/DIS/deep deformation models.
+                if not deep and self.flow_backend == "raft":
+                    prev_flow_in = (
+                        np.where(active_exclusion_mask[..., None], 0, frame1)
+                        if active_exclusion_mask is not None
+                        else frame1
+                    )
+                    next_flow_in = (
+                        np.where(active_exclusion_mask[..., None], 0, frame2)
+                        if active_exclusion_mask is not None
+                        else frame2
+                    )
+                    flow = self.motion(prev_flow_in, next_flow_in, False, device=device)
+                else:
+                    flow = self.motion(prvs, next_gray, deep, device=device)
                 mag, ang = cv2.cartToPolar(flow[..., 0], flow[..., 1])
                 if active_exclusion_mask is not None:
                     mag = np.where(active_exclusion_mask, 0.0, mag)
@@ -530,13 +566,26 @@ class FreezingAnalyzer:
                         try:
                             mask_util = _require_mask_util()
                             decoded_mask = mask_util.decode(parsed_mask)[:, :]
-                            if (
-                                active_exclusion_mask is not None
-                                and decoded_mask.shape[:2]
-                                == active_exclusion_mask.shape[:2]
-                            ):
+                            if active_exclusion_mask is not None:
+                                if (
+                                    decoded_mask.shape[:2]
+                                    == active_exclusion_mask.shape[:2]
+                                ):
+                                    excl_for_mask = active_exclusion_mask
+                                else:
+                                    excl_for_mask = (
+                                        cv2.resize(
+                                            active_exclusion_mask.astype(np.uint8),
+                                            (
+                                                int(decoded_mask.shape[1]),
+                                                int(decoded_mask.shape[0]),
+                                            ),
+                                            interpolation=cv2.INTER_NEAREST,
+                                        )
+                                        > 0
+                                    )
                                 effective_mask = np.where(
-                                    active_exclusion_mask, 0, decoded_mask
+                                    excl_for_mask, 0, decoded_mask
                                 )
                             else:
                                 effective_mask = decoded_mask
@@ -554,7 +603,11 @@ class FreezingAnalyzer:
                         row_iou >= self.iou_threshold
                         and mask_motion < self.motion_threshold
                     ):
-                        instance_status[inst_name] += 1
+                        # Cap hysteresis streak so exit latency stays bounded (~1-2 active frames)
+                        # instead of growing proportionally to bout length.
+                        instance_status[inst_name] = min(
+                            6, instance_status[inst_name] + 1
+                        )
                     else:
                         instance_status[inst_name] = max(
                             0, instance_status[inst_name] - 3
@@ -633,6 +686,7 @@ class FreezingAnalyzer:
                         cv2.imshow("frame2", dst)
                         k = cv2.waitKey(30) & 0xFF
                         if k == 27:
+                            cancelled = True
                             break
 
                 if progress_callback is not None:
@@ -718,7 +772,11 @@ class FreezingAnalyzer:
         ):
             f_nums = pd.to_numeric(df_res["frame_number"], errors="coerce")
             df_res["timestamp_s"] = [
-                self.timestamps.time_for_frame(int(f)) if pd.notna(f) else float("nan")
+                (
+                    self.timestamps.time_for_frame(int(f))
+                    if (pd.notna(f) and math.isfinite(float(f)))
+                    else float("nan")
+                )
                 for f in f_nums
             ]
 
@@ -739,7 +797,12 @@ def summarize_freezing_bouts(
 ) -> dict[str, Any]:
     """Summarize freezing bouts using exact per-frame hardware timestamps when provided."""
     pd = _require_pandas()
-    if motion_df is None or motion_df.empty or "freezing" not in motion_df.columns:
+    if (
+        motion_df is None
+        or motion_df.empty
+        or "freezing" not in motion_df.columns
+        or "frame_number" not in motion_df.columns
+    ):
         return {"instances": {}, "total_bouts": 0}
     ts_obj: Optional[FrameTimestamps] = None
     if isinstance(timestamps, FrameTimestamps):
@@ -747,7 +810,10 @@ def summarize_freezing_bouts(
     elif timestamps is not None:
         ts_obj = load_frame_timestamps_csv(timestamps)
 
-    fps_val = float(fps) if float(fps) > 0.0 else 30.0
+    raw_fps = float(fps)
+    fps_val = raw_fps if (math.isfinite(raw_fps) and raw_fps > 0.0) else 30.0
+    min_dur_val = float(min_bout_duration_s)
+    min_dur = max(0.0, min_dur_val) if math.isfinite(min_dur_val) else 0.5
     inst_col = "instance_name" if "instance_name" in motion_df.columns else None
     groups = (
         motion_df.groupby(inst_col, sort=True)
@@ -757,13 +823,19 @@ def summarize_freezing_bouts(
     out_insts: dict[str, Any] = {}
     total_bouts = 0
     for inst_name, sub_df in groups:
-        sub = sub_df.sort_values("frame_number")
-        frames = [
-            int(f)
-            for f in pd.to_numeric(sub["frame_number"], errors="coerce")
-            .dropna()
-            .tolist()
-        ]
+        sub = sub_df.copy()
+        f_num = pd.to_numeric(sub["frame_number"], errors="coerce")
+        finite_f = np.isfinite(f_num.to_numpy(dtype=np.float64))
+        sub = sub.loc[finite_f].copy()
+        if sub.empty:
+            continue
+        sub["_frame_num"] = f_num.loc[finite_f].astype(np.int64)
+        sub = (
+            sub.sort_values("_frame_num", kind="mergesort")
+            .drop_duplicates(subset=["_frame_num"], keep="last")
+            .reset_index(drop=True)
+        )
+        frames = [int(f) for f in sub["_frame_num"].tolist()]
         frz = [
             bool(float(v) >= 0.5)
             for v in pd.to_numeric(sub["freezing"], errors="coerce")
@@ -773,19 +845,37 @@ def summarize_freezing_bouts(
         n = min(len(frames), len(frz))
         if n == 0:
             continue
+
+        times: Optional[list[float]] = None
         if ts_obj is not None:
-            times = [ts_obj.time_for_frame(frames[i]) for i in range(n)]
-            default_dt = float(np.median(np.diff(times))) if n > 1 else (1.0 / fps_val)
-            if not math.isfinite(default_dt) or default_dt <= 0.0:
-                default_dt = 1.0 / fps_val
-        elif "timestamp_s" in sub.columns and sub["timestamp_s"].notna().all():
-            times = [float(t) for t in sub["timestamp_s"].tolist()[:n]]
-            default_dt = float(np.median(np.diff(times))) if n > 1 else (1.0 / fps_val)
-        else:
+            cand_times = [ts_obj.time_for_frame(frames[i]) for i in range(n)]
+            if all(math.isfinite(t) for t in cand_times):
+                times = cand_times
+        elif "timestamp_s" in sub.columns:
+            ts_series = pd.to_numeric(sub["timestamp_s"], errors="coerce").to_numpy(
+                dtype=np.float64
+            )[:n]
+            if (
+                len(ts_series) == n
+                and np.all(np.isfinite(ts_series))
+                and (n <= 1 or bool(np.all(np.diff(ts_series) > 0.0)))
+            ):
+                times = [float(t) for t in ts_series]
+
+        if times is None:
             times = [float(frames[i]) / fps_val for i in range(n)]
             default_dt = 1.0 / fps_val
+        else:
+            diffs = np.diff(times)
+            pos_diffs = diffs[np.isfinite(diffs) & (diffs > 0.0)]
+            default_dt = (
+                float(np.median(pos_diffs)) if pos_diffs.size > 0 else (1.0 / fps_val)
+            )
+            if not math.isfinite(default_dt) or default_dt <= 0.0:
+                default_dt = 1.0 / fps_val
 
         bouts: list[dict[str, Any]] = []
+        raw_total_dur = 0.0
         i = 0
         while i < n:
             if not frz[i]:
@@ -795,13 +885,19 @@ def summarize_freezing_bouts(
             while j + 1 < n and frz[j + 1] and (frames[j + 1] - frames[j]) <= 2:
                 j += 1
             t_start = times[i]
-            t_end = times[j] + (
+            next_step_dt = (
                 (times[j + 1] - times[j])
-                if (j + 1 < n and (frames[j + 1] - frames[j]) == 1)
+                if (
+                    j + 1 < n
+                    and (frames[j + 1] - frames[j]) == 1
+                    and (times[j + 1] - times[j]) > 0.0
+                )
                 else default_dt
             )
+            t_end = times[j] + next_step_dt
             dur = max(0.0, t_end - t_start)
-            if dur >= float(min_bout_duration_s):
+            if dur >= min_dur:
+                raw_total_dur += dur
                 bouts.append(
                     {
                         "start_frame": frames[i],
@@ -813,13 +909,13 @@ def summarize_freezing_bouts(
                 )
             i = j + 1
 
-        total_dur = sum(b["duration_s"] for b in bouts)
         sess_dur = max(default_dt, (times[-1] - times[0]) + default_dt)
+        freezing_pct = float(np.clip(100.0 * raw_total_dur / sess_dur, 0.0, 100.0))
         total_bouts += len(bouts)
         out_insts[str(inst_name)] = {
             "bout_count": len(bouts),
-            "total_freezing_s": round(total_dur, 4),
-            "freezing_pct": round(100.0 * total_dur / sess_dur, 2),
+            "total_freezing_s": round(raw_total_dur, 4),
+            "freezing_pct": round(freezing_pct, 2),
             "bouts": bouts,
         }
     return {"instances": out_insts, "total_bouts": total_bouts}

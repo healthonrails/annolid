@@ -13,11 +13,13 @@ from annolid.motion.optical_flow import (
     DEFAULT_FARNEBACK_POLY_SIGMA,
     DEFAULT_FARNEBACK_PYR_SCALE,
     DEFAULT_FARNEBACK_WINSIZE,
+    DIS_OPTICAL_FLOW_PRESETS,
     OPTICAL_FLOW_BACKEND_LABELS,
     OPTICAL_FLOW_VISUALIZATIONS,
     OpticalFlowPreferences,
     normalize_optical_flow_backend,
     optical_flow_backend_combo_index,
+    resolve_dis_preset,
     torch_farneback_supports_parameters,
 )
 
@@ -42,6 +44,9 @@ class FlowOptionsDialog(QtWidgets.QDialog):
         default_iterations: int = DEFAULT_FARNEBACK_ITERATIONS,
         default_poly_n: int = DEFAULT_FARNEBACK_POLY_N,
         default_poly_sigma: Union[int, float] = DEFAULT_FARNEBACK_POLY_SIGMA,
+        default_dis_preset: str = "fast",
+        default_export_csv: bool = False,
+        default_show_legend: bool = False,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Optical Flow Settings")
@@ -53,6 +58,10 @@ class FlowOptionsDialog(QtWidgets.QDialog):
         raft_label = QtWidgets.QLabel("RAFT model:")
         self.raft_combo = QtWidgets.QComboBox()
         self.raft_combo.addItems(["small", "large"])
+
+        dis_label = QtWidgets.QLabel("DIS preset:")
+        self.dis_preset_combo = QtWidgets.QComboBox()
+        self.dis_preset_combo.addItems(list(DIS_OPTICAL_FLOW_PRESETS))
 
         viz_label = QtWidgets.QLabel("Overlay visualization:")
         self.viz_combo = QtWidgets.QComboBox()
@@ -67,7 +76,13 @@ class FlowOptionsDialog(QtWidgets.QDialog):
         )
 
         self.stable_hsv_checkbox = QtWidgets.QCheckBox(
-            "Stable HSV magnitude across frames"
+            "Stable color scale across frames (HSV / colorwheel)"
+        )
+        self.show_legend_checkbox = QtWidgets.QCheckBox(
+            "Show corner colorwheel legend on overlay"
+        )
+        self.export_csv_checkbox = QtWidgets.QCheckBox(
+            "Export per-frame CSV flow statistics alongside NDJSON"
         )
 
         # Farneback params
@@ -124,12 +139,15 @@ class FlowOptionsDialog(QtWidgets.QDialog):
         form_layout = QtWidgets.QFormLayout()
         form_layout.addRow(backend_label, self.backend_combo)
         form_layout.addRow(raft_label, self.raft_combo)
+        form_layout.addRow(dis_label, self.dis_preset_combo)
         form_layout.addRow(viz_label, self.viz_combo)
         opacity_layout = QtWidgets.QHBoxLayout()
         opacity_layout.addWidget(self.opacity_slider)
         opacity_layout.addWidget(self.opacity_value_label)
         form_layout.addRow(opacity_label, opacity_layout)
         form_layout.addRow(self.stable_hsv_checkbox)
+        form_layout.addRow(self.show_legend_checkbox)
+        form_layout.addRow(self.export_csv_checkbox)
 
         buttons = QtWidgets.QDialogButtonBox(
             QtWidgets.QDialogButtonBox.RestoreDefaults
@@ -169,6 +187,9 @@ class FlowOptionsDialog(QtWidgets.QDialog):
                 "farneback_iterations": default_iterations,
                 "farneback_poly_n": default_poly_n,
                 "farneback_poly_sigma": default_poly_sigma,
+                "dis_preset": default_dis_preset,
+                "export_csv": default_export_csv,
+                "show_legend": default_show_legend,
             },
             defaults=OpticalFlowPreferences(visualization="quiver"),
         )
@@ -202,6 +223,9 @@ class FlowOptionsDialog(QtWidgets.QDialog):
             default_iterations=prefs.farneback_iterations,
             default_poly_n=prefs.farneback_poly_n,
             default_poly_sigma=prefs.farneback_poly_sigma,
+            default_dis_preset=prefs.dis_preset,
+            default_export_csv=prefs.export_csv,
+            default_show_legend=prefs.show_legend,
         )
 
     def _apply_preferences_to_controls(self, prefs: OpticalFlowPreferences) -> None:
@@ -209,6 +233,13 @@ class FlowOptionsDialog(QtWidgets.QDialog):
             optical_flow_backend_combo_index(prefs.backend)
         )
         self.raft_combo.setCurrentIndex(1 if prefs.raft_model == "large" else 0)
+        preset_key = resolve_dis_preset(dis_preset=prefs.dis_preset)
+        preset_idx = (
+            list(DIS_OPTICAL_FLOW_PRESETS).index(preset_key)
+            if preset_key in DIS_OPTICAL_FLOW_PRESETS
+            else 1
+        )
+        self.dis_preset_combo.setCurrentIndex(preset_idx)
         viz_idx = (
             list(OPTICAL_FLOW_VISUALIZATIONS).index(prefs.visualization)
             if prefs.visualization in OPTICAL_FLOW_VISUALIZATIONS
@@ -219,6 +250,8 @@ class FlowOptionsDialog(QtWidgets.QDialog):
         self.opacity_slider.setValue(opacity_val)
         self.opacity_value_label.setText(f"{opacity_val}%")
         self.stable_hsv_checkbox.setChecked(bool(prefs.stable_hsv))
+        self.show_legend_checkbox.setChecked(bool(prefs.show_legend))
+        self.export_csv_checkbox.setChecked(bool(prefs.export_csv))
         self.pyr_scale_spin.setValue(float(prefs.farneback_pyr_scale))
         self.levels_spin.setValue(int(prefs.farneback_levels))
         winsize_val = max(1, int(prefs.farneback_winsize))
@@ -243,14 +276,23 @@ class FlowOptionsDialog(QtWidgets.QDialog):
         is_quiver = self.viz_combo.currentText().strip().lower() == "quiver"
         self.quiver_group.setEnabled(is_quiver)
         self.stable_hsv_checkbox.setEnabled(not is_quiver)
+        self.show_legend_checkbox.setEnabled(not is_quiver)
         backend = self._backend_value()
         is_raft = backend == "raft"
+        is_dis = backend == "dis"
         self.raft_combo.setEnabled(is_raft)
-        self.farneback_group.setEnabled(not is_raft)
+        self.dis_preset_combo.setEnabled(is_dis)
+        self.farneback_group.setEnabled(not is_raft and not is_dis)
+        winsize_eff = max(1, int(self.winsize_spin.value()))
+        if winsize_eff % 2 == 0:
+            winsize_eff = min(127, winsize_eff + 1)
+        poly_n_eff = max(3, int(self.poly_n_spin.value()))
+        if poly_n_eff % 2 == 0:
+            poly_n_eff = min(15, poly_n_eff + 1)
         show_legacy_hint = backend == "farneback_torch" and not (
             torch_farneback_supports_parameters(
-                winsize=int(self.winsize_spin.value()),
-                poly_n=int(self.poly_n_spin.value()),
+                winsize=winsize_eff,
+                poly_n=poly_n_eff,
             )
         )
         if show_legacy_hint:
@@ -289,6 +331,11 @@ class FlowOptionsDialog(QtWidgets.QDialog):
             farneback_iterations=int(self.iterations_spin.value()),
             farneback_poly_n=poly_n,
             farneback_poly_sigma=float(self.poly_sigma_spin.value()),
+            dis_preset=resolve_dis_preset(
+                dis_preset=self.dis_preset_combo.currentText()
+            ),
+            export_csv=bool(self.export_csv_checkbox.isChecked()),
+            show_legend=bool(self.show_legend_checkbox.isChecked()),
         )
 
     def values(

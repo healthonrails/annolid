@@ -115,31 +115,45 @@ class OpticalFlowManager(QtCore.QObject):
     def _persist_preferences(self, prefs: OpticalFlowPreferences) -> None:
         persist_optical_flow_preferences(getattr(self.window, "settings", None), prefs)
 
-    def _load_settings(self) -> None:
-        """Load persisted optical-flow preferences and sync to manager + window."""
+    def reload_settings(
+        self,
+        *,
+        reset_missing: bool = False,
+        refresh_overlay: bool = False,
+    ) -> None:
+        """Reload persisted optical-flow preferences and sync to manager + window."""
+        base_prefs = OpticalFlowPreferences() if reset_missing else self._preferences
+        base_compute = True if reset_missing else self.compute_optical_flow
         settings = getattr(self.window, "settings", None)
         if isinstance(settings, QtCore.QSettings):
             try:
                 raw: dict[str, object] = {}
-                for key, default_val in self._preferences.qsettings_items():
+                for key, default_val in base_prefs.qsettings_items():
                     raw[key] = settings.value(key, default_val)
-                loaded = OpticalFlowPreferences.from_source(
-                    raw, defaults=self._preferences
-                )
+                loaded = OpticalFlowPreferences.from_source(raw, defaults=base_prefs)
                 self._preferences = loaded
                 loaded.apply_to_target(self)
-                raw_compute = settings.value(
-                    "optical_flow/compute", self.compute_optical_flow
-                )
-                self.compute_optical_flow = coerce_bool(
-                    raw_compute, self.compute_optical_flow
-                )
+                raw_compute = settings.value("optical_flow/compute", base_compute)
+                self.compute_optical_flow = coerce_bool(raw_compute, base_compute)
             except Exception:
                 logger.warning(
                     "Failed to load persisted optical-flow settings; using defaults.",
                     exc_info=True,
                 )
+                self._preferences = base_prefs
+                base_prefs.apply_to_target(self)
+                self.compute_optical_flow = base_compute
+        elif reset_missing:
+            self._preferences = base_prefs
+            base_prefs.apply_to_target(self)
+            self.compute_optical_flow = base_compute
         self._apply_to_window()
+        if refresh_overlay:
+            self.optical_flow_tool.refresh_current_frame_overlay()
+
+    def _load_settings(self) -> None:
+        """Load persisted optical-flow preferences and sync to manager + window."""
+        self.reload_settings(reset_missing=True, refresh_overlay=False)
 
     def set_backend(self, backend: str) -> None:
         self.optical_flow_backend = normalize_optical_flow_backend(backend)
