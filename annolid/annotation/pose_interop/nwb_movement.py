@@ -410,23 +410,32 @@ def export_pose_to_nwb(
     )
 
     nodes: List[str] = spec["skeleton"]["nodes"]
+    edge_dtype = np.uint16 if len(nodes) > 255 else np.uint8
     edges_arr = (
-        np.asarray(spec["skeleton"]["edges"], dtype=np.uint8)
+        np.asarray(spec["skeleton"]["edges"], dtype=edge_dtype)
         if spec["skeleton"]["edges"]
-        else np.zeros((0, 2), dtype=np.uint8)
+        else np.zeros((0, 2), dtype=edge_dtype)
     )
     time_s = np.asarray(spec["time_s"], dtype=np.float64)
     pos = np.asarray(spec["position"], dtype=np.float64)
     conf = np.asarray(spec["confidence"], dtype=np.float64)
 
     for ind_idx, ind_name in enumerate(spec["individuals"]):
+        safe_ind_name = (
+            str(ind_name).replace("/", "_").replace("\\", "_").strip()
+            or f"ind_{ind_idx}"
+        )
+        safe_nodes = [
+            str(n).replace("/", "_").replace("\\", "_").strip() or f"kp_{i}"
+            for i, n in enumerate(nodes)
+        ]
         skel = Skeleton(
-            name=f"{ind_name}_skeleton",
-            nodes=nodes,
+            name=f"{safe_ind_name}_skeleton",
+            nodes=safe_nodes,
             edges=edges_arr,
         )
         series_list = []
-        for kp_idx, kp_name in enumerate(nodes):
+        for kp_idx, kp_name in enumerate(safe_nodes):
             xy = np.column_stack(
                 [pos[:, 0, kp_idx, ind_idx], pos[:, 1, kp_idx, ind_idx]]
             )
@@ -434,7 +443,7 @@ def export_pose_to_nwb(
             series_list.append(
                 PoseEstimationSeries(
                     name=kp_name,
-                    description=f"2D coordinates of {kp_name} for {ind_name}",
+                    description=f"2D coordinates of {kp_name} for {safe_ind_name}",
                     data=xy,
                     unit=spec["space_unit"],
                     reference_frame="arena_plane",
@@ -444,10 +453,10 @@ def export_pose_to_nwb(
                 )
             )
         pe = PoseEstimation(
-            name=f"PoseEstimation_{ind_name}",
+            name=f"PoseEstimation_{safe_ind_name}",
             pose_estimation_series=series_list,
             skeleton=skel,
-            description=f"Annolid pose tracks for {ind_name}",
+            description=f"Annolid pose tracks for {safe_ind_name}",
             source_software="Annolid",
             source_software_version=spec["source_software_version"],
         )
@@ -631,11 +640,18 @@ def import_pose_and_intervals_from_nwb(
                         if getattr(series, "confidence", None) is not None
                         else np.full(data.shape[0], np.nan, dtype=np.float64)
                     )
-                    if (
-                        time_s is None
-                        and getattr(series, "timestamps", None) is not None
-                    ):
-                        time_s = np.asarray(series.timestamps[:], dtype=np.float64)
+                    if time_s is None:
+                        if getattr(series, "timestamps", None) is not None:
+                            time_s = np.asarray(series.timestamps[:], dtype=np.float64)
+                        elif (
+                            getattr(series, "rate", None) is not None
+                            and float(series.rate) > 0.0
+                        ):
+                            t0 = float(getattr(series, "starting_time", 0.0) or 0.0)
+                            rate = float(series.rate)
+                            time_s = (
+                                t0 + np.arange(data.shape[0], dtype=np.float64) / rate
+                            )
                     if getattr(series, "unit", None):
                         space_unit = str(series.unit)
                     if s_name not in nodes:

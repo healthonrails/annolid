@@ -160,15 +160,13 @@ class FrameResultStore:
         idx = int(frame_idx)
         if idx < 0:
             raise ValueError(f"frame_idx must be non-negative, got {idx}")
-        record = self._store.get_frame_fast(idx)
-        if isinstance(record, Mapping):
-            return dict(record)
-
         frame_json = self.frame_json_path(idx)
         if frame_json.is_file():
             try:
                 raw = json.loads(frame_json.read_text(encoding="utf-8"))
-                if isinstance(raw, Mapping):
+                if isinstance(raw, Mapping) and not (
+                    isinstance(raw.get("annotation_store"), str) and "frame" in raw
+                ):
                     return dict(raw)
             except Exception as exc:
                 logger.warning(
@@ -176,6 +174,10 @@ class FrameResultStore:
                     frame_json,
                     exc,
                 )
+
+        record = self._store.get_frame_fast(idx)
+        if isinstance(record, Mapping):
+            return dict(record)
         return None
 
     def write_frame(

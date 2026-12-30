@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import shutil
 from pathlib import Path
@@ -45,7 +46,6 @@ def _segmentation_polygons(segmentation: object) -> List[List[List[float]]]:
         try:
             import numpy as np
             import pycocotools.mask as mask_util
-            from annolid.annotation.masks import mask_to_polygons
 
             size = segmentation.get("size")
             counts = segmentation.get("counts")
@@ -60,14 +60,17 @@ def _segmentation_polygons(segmentation: object) -> List[List[List[float]]]:
                 mask_arr = np.asarray(mask_util.decode(rle_obj), dtype=np.uint8)
                 if mask_arr.ndim == 3:
                     mask_arr = mask_arr[:, :, 0]
-                polys, _ = mask_to_polygons(mask_arr)
-                for poly in polys:
-                    if len(poly) < 6:
+                import cv2
+
+                binary = (mask_arr > 0).astype(np.uint8)
+                contours, _hier = cv2.findContours(
+                    binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+                )
+                for cnt in contours:
+                    flat = cnt.reshape(-1, 2)
+                    if len(flat) < 3:
                         continue
-                    pts = [
-                        [_ensure_float(poly[i]), _ensure_float(poly[i + 1])]
-                        for i in range(0, len(poly) - 1, 2)
-                    ]
+                    pts = [[_ensure_float(p[0]), _ensure_float(p[1])] for p in flat]
                     if len(pts) >= 3:
                         out.append(pts)
         except (
@@ -104,10 +107,10 @@ def _keypoint_shapes(
     out: List[Dict[str, object]] = []
     count = len(keypoints) // 3
     for idx in range(count):
-        x = _ensure_float(keypoints[idx * 3 + 0])
-        y = _ensure_float(keypoints[idx * 3 + 1])
-        v = _ensure_float(keypoints[idx * 3 + 2])
-        if v <= 0:
+        x = _ensure_float(keypoints[idx * 3 + 0], default=float("nan"))
+        y = _ensure_float(keypoints[idx * 3 + 1], default=float("nan"))
+        v = _ensure_float(keypoints[idx * 3 + 2], default=0.0)
+        if v <= 0 or not (math.isfinite(x) and math.isfinite(y)):
             continue
         vis_code = 1 if int(round(v)) == 1 else 2
         label = (
@@ -334,7 +337,8 @@ def _build_shapes_for_image(
 
         segmentation = ann.get("segmentation")
         polygons = _segmentation_polygons(segmentation)
-        if include_polygons and polygons:
+        emitted_polygons = bool(include_polygons and polygons)
+        if emitted_polygons:
             for poly in polygons:
                 shapes.append(
                     {
@@ -346,7 +350,7 @@ def _build_shapes_for_image(
                     }
                 )
 
-        if include_bbox_when_missing and not polygons:
+        if include_bbox_when_missing and not emitted_polygons:
             bbox = ann.get("bbox")
             if isinstance(bbox, list):
                 rect = _bbox_to_rect_points(bbox)

@@ -2372,3 +2372,97 @@ def _cmd_refine_timeline(args: argparse.Namespace) -> int:
             f"conservation={hierarchy.conservation_verified})"
         )
     return 0
+
+
+def _cmd_power_analysis(args: argparse.Namespace) -> int:
+    from annolid.behavior.power import (
+        compute_power_analysis,
+        format_power_analysis_markdown,
+    )
+    from annolid.utils.atomic_io import atomic_write_json, atomic_write_text
+
+    try:
+        result = compute_power_analysis(
+            test_type=str(getattr(args, "test", "two_sample_t")),
+            mode=str(getattr(args, "mode", "sample_size")),
+            effect_size=getattr(args, "effect_size", None),
+            n_per_group=getattr(args, "n", None),
+            power=float(getattr(args, "power", 0.80)),
+            alpha=float(getattr(args, "alpha", 0.05)),
+            num_groups=int(getattr(args, "groups", 2)),
+            allocation_ratio=float(getattr(args, "allocation_ratio", 1.0)),
+            two_sided=not bool(getattr(args, "one_sided", False)),
+            event_fraction=float(getattr(args, "event_fraction", 0.80)),
+        )
+    except ValueError as exc:
+        print(f"[annolid-run] {exc}", file=sys.stderr)
+        return 2
+
+    payload = result.to_dict()
+    output_path = getattr(args, "output", None)
+    if output_path:
+        out = Path(output_path).expanduser().resolve()
+        out.parent.mkdir(parents=True, exist_ok=True)
+        if out.suffix.lower() == ".json":
+            atomic_write_json(out, payload, indent=2)
+        else:
+            atomic_write_text(
+                out, format_power_analysis_markdown(result), encoding="utf-8"
+            )
+        payload["written_to"] = str(out)
+
+    if bool(getattr(args, "json", False)):
+        print(json.dumps(payload, indent=2))
+    else:
+        print(format_power_analysis_markdown(result), end="")
+    return 0
+
+
+def _cmd_assay_cohort(args: argparse.Namespace) -> int:
+    from annolid.behavior.assay_cohort import (
+        analyze_assay_cohort,
+        load_assay_cohort_manifest,
+        render_assay_cohort_markdown,
+        write_assay_cohort_bundle,
+    )
+
+    try:
+        sessions = load_assay_cohort_manifest(args.manifest)
+        if not sessions:
+            raise ValueError("Manifest contains zero valid sessions.")
+        raw_metrics = getattr(args, "metrics", None)
+        selected_metrics = (
+            [m.strip() for m in str(raw_metrics).split(",") if m.strip()]
+            if raw_metrics
+            else None
+        )
+        report = analyze_assay_cohort(
+            sessions,
+            title=str(getattr(args, "title", None) or "Annolid Assay Cohort Analysis"),
+            metrics=selected_metrics,
+            seed=int(getattr(args, "seed", 42)),
+        )
+    except (FileNotFoundError, ValueError, OSError, json.JSONDecodeError) as exc:
+        print(f"[annolid-run] {exc}", file=sys.stderr)
+        return 2
+
+    written: dict[str, str] = {}
+    output_dir = getattr(args, "output_dir", None)
+    if output_dir:
+        written = write_assay_cohort_bundle(
+            report,
+            output_dir,
+            prefix=str(getattr(args, "prefix", None) or "assay_cohort"),
+        )
+
+    payload = report.to_dict()
+    if written:
+        payload["written_files"] = written
+
+    if bool(getattr(args, "json", False)):
+        print(json.dumps(payload, indent=2))
+    else:
+        print(render_assay_cohort_markdown(report), end="")
+        if written:
+            print(f"\nBundle written to: {written.get('html', '')}")
+    return 0

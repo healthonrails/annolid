@@ -338,6 +338,35 @@ def _local_signal_window(
     return arr
 
 
+def _infer_segment_signal_polarity(
+    signal_map: Mapping[int, float],
+    *,
+    orig_start: int,
+    orig_end: int,
+    flank_frames: int,
+) -> int:
+    """Return ``-1`` for immobility/freezing dips (interior < exterior), else ``+1``."""
+    flank = max(1, int(flank_frames))
+    interior = [
+        float(signal_map[f])
+        for f in range(int(orig_start), int(orig_end) + 1)
+        if f in signal_map and math.isfinite(float(signal_map[f]))
+    ]
+    exterior = [
+        float(signal_map[f])
+        for f in (
+            *range(int(orig_start) - flank, int(orig_start)),
+            *range(int(orig_end) + 1, int(orig_end) + flank + 1),
+        )
+        if f in signal_map and math.isfinite(float(signal_map[f]))
+    ]
+    if not interior or not exterior:
+        return 1
+    int_mean = float(np.mean(interior))
+    ext_mean = float(np.mean(exterior))
+    return -1 if int_mean < ext_mean else 1
+
+
 def _step_contrast_for_boundary(
     signal_map: Mapping[int, float],
     *,
@@ -346,6 +375,7 @@ def _step_contrast_for_boundary(
     boundary_type: str,
     contrast_radius: int,
     global_scale: float,
+    polarity: int | None = None,
 ) -> tuple[int, float]:
     """Find best local step-contrast frame and normalized sharpness in [0, 1] in O(W)."""
     radius = max(1, int(contrast_radius))
@@ -380,11 +410,30 @@ def _step_contrast_for_boundary(
         return int(candidate_lo), 0.0
 
     mid_frame = (int(candidate_lo) + int(candidate_hi)) // 2
-    best_frame, best_val = max(
-        scores,
-        key=lambda item: (item[1], -abs(item[0] - mid_frame)),
-    )
-    vals = np.asarray([s[1] for s in scores], dtype=np.float64)
+    if polarity is None:
+        pos_frame, pos_val = max(
+            scores,
+            key=lambda item: (item[1], -abs(item[0] - mid_frame)),
+        )
+        neg_frame, neg_raw = min(
+            scores,
+            key=lambda item: (item[1], abs(item[0] - mid_frame)),
+        )
+        neg_val = -neg_raw
+        if neg_val > pos_val and neg_val > 0.0:
+            best_frame, best_val = neg_frame, neg_val
+            vals = np.asarray([-s[1] for s in scores], dtype=np.float64)
+        else:
+            best_frame, best_val = pos_frame, pos_val
+            vals = np.asarray([s[1] for s in scores], dtype=np.float64)
+    else:
+        sign = -1.0 if int(polarity) < 0 else 1.0
+        signed = [(f, sign * c) for f, c in scores]
+        best_frame, best_val = max(
+            signed,
+            key=lambda item: (item[1], -abs(item[0] - mid_frame)),
+        )
+        vals = np.asarray([s[1] for s in signed], dtype=np.float64)
     med = float(np.median(vals))
     std = float(np.std(vals))
     local_scale = max(float(np.std(local_arr)), float(global_scale), 1e-6)
@@ -528,6 +577,17 @@ def refine_segment_boundaries(
         if start_lo > start_hi:
             start_lo = start_hi = max(global_lo, min(global_hi, orig_start))
 
+        seg_polarity = (
+            _infer_segment_signal_polarity(
+                signal_map,
+                orig_start=orig_start,
+                orig_end=orig_end,
+                flank_frames=max(contrast_radius, half_win),
+            )
+            if has_signal
+            else 1
+        )
+
         new_start, start_rec, start_esc = _refine_single_boundary(
             seg=seg,
             boundary_type="onset",
@@ -544,6 +604,7 @@ def refine_segment_boundaries(
             confidence_threshold=confidence_threshold,
             vlm_boundary_callable=vlm_boundary_callable,
             boundary_frame_loader=boundary_frame_loader,
+            polarity=seg_polarity,
         )
 
         end_lo = max(global_lo, new_start, orig_end - half_win)
@@ -572,6 +633,7 @@ def refine_segment_boundaries(
             confidence_threshold=confidence_threshold,
             vlm_boundary_callable=vlm_boundary_callable,
             boundary_frame_loader=boundary_frame_loader,
+            polarity=seg_polarity,
         )
 
         # Final hard safety clamp.
@@ -640,6 +702,7 @@ def _refine_single_boundary(
     confidence_threshold: float,
     vlm_boundary_callable: VLMBoundaryCallable | None,
     boundary_frame_loader: Callable[[list[int]], np.ndarray | None] | None,
+    polarity: int = 1,
 ) -> tuple[int, BoundaryRefinementRecord, bool]:
     if has_signal:
         best_frame, sharpness = _step_contrast_for_boundary(
@@ -649,6 +712,7 @@ def _refine_single_boundary(
             boundary_type=boundary_type,
             contrast_radius=contrast_radius,
             global_scale=global_scale,
+            polarity=polarity,
         )
     else:
         best_frame, sharpness = original_frame, 0.0

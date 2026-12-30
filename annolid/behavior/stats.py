@@ -750,6 +750,13 @@ def friedman_test(
     return float(q_stat), float(max(0.0, min(1.0, p_val)))
 
 
+def _json_safe_round(value: float, digits: int = 6) -> Optional[float]:
+    val = float(value)
+    if not math.isfinite(val):
+        return None
+    return round(val, digits)
+
+
 @dataclass(frozen=True)
 class TwoWayAnovaResult:
     """Two-way factorial ANOVA (Type-III / OLS sum of squares) for e.g. Genotype x Sex designs."""
@@ -779,24 +786,26 @@ class TwoWayAnovaResult:
             "n_total": int(self.n_total),
             "factor_a": {
                 "df": int(self.df_a),
-                "f_stat": round(float(self.f_a), 6),
-                "p_value": round(float(self.p_a), 6),
-                "partial_eta2": round(float(self.partial_eta2_a), 6),
+                "f_stat": _json_safe_round(self.f_a, 6),
+                "p_value": _json_safe_round(self.p_a, 6),
+                "partial_eta2": _json_safe_round(self.partial_eta2_a, 6),
             },
             "factor_b": {
                 "df": int(self.df_b),
-                "f_stat": round(float(self.f_b), 6),
-                "p_value": round(float(self.p_b), 6),
-                "partial_eta2": round(float(self.partial_eta2_b), 6),
+                "f_stat": _json_safe_round(self.f_b, 6),
+                "p_value": _json_safe_round(self.p_b, 6),
+                "partial_eta2": _json_safe_round(self.partial_eta2_b, 6),
             },
             "interaction": {
                 "df": int(self.df_interaction),
-                "f_stat": round(float(self.f_interaction), 6),
-                "p_value": round(float(self.p_interaction), 6),
-                "partial_eta2": round(float(self.partial_eta2_interaction), 6),
+                "f_stat": _json_safe_round(self.f_interaction, 6),
+                "p_value": _json_safe_round(self.p_interaction, 6),
+                "partial_eta2": _json_safe_round(self.partial_eta2_interaction, 6),
             },
             "df_resid": int(self.df_resid),
-            "cell_means": {k: round(float(v), 6) for k, v in self.cell_means.items()},
+            "cell_means": {
+                k: _json_safe_round(v, 6) for k, v in self.cell_means.items()
+            },
         }
 
 
@@ -1452,31 +1461,33 @@ class MixedAnovaResult:
             "between_levels": list(self.between_levels),
             "within_levels": list(self.within_levels),
             "n_subjects": int(self.n_subjects),
-            "gg_epsilon": round(float(self.gg_epsilon), 6),
+            "gg_epsilon": _json_safe_round(self.gg_epsilon, 6),
             "between": {
                 "df_num": int(self.df_between),
                 "df_den": int(self.df_subject_error),
-                "f_stat": round(float(self.f_between), 6),
-                "p_value": round(float(self.p_between), 6),
-                "partial_eta2": round(float(self.partial_eta2_between), 6),
+                "f_stat": _json_safe_round(self.f_between, 6),
+                "p_value": _json_safe_round(self.p_between, 6),
+                "partial_eta2": _json_safe_round(self.partial_eta2_between, 6),
             },
             "within": {
                 "df_num": int(self.df_within),
                 "df_den": int(self.df_within_error),
-                "f_stat": round(float(self.f_within), 6),
-                "p_value": round(float(self.p_within), 6),
-                "p_value_gg": round(float(self.p_within_gg), 6),
-                "partial_eta2": round(float(self.partial_eta2_within), 6),
+                "f_stat": _json_safe_round(self.f_within, 6),
+                "p_value": _json_safe_round(self.p_within, 6),
+                "p_value_gg": _json_safe_round(self.p_within_gg, 6),
+                "partial_eta2": _json_safe_round(self.partial_eta2_within, 6),
             },
             "interaction": {
                 "df_num": int(self.df_interaction),
                 "df_den": int(self.df_within_error),
-                "f_stat": round(float(self.f_interaction), 6),
-                "p_value": round(float(self.p_interaction), 6),
-                "p_value_gg": round(float(self.p_interaction_gg), 6),
-                "partial_eta2": round(float(self.partial_eta2_interaction), 6),
+                "f_stat": _json_safe_round(self.f_interaction, 6),
+                "p_value": _json_safe_round(self.p_interaction, 6),
+                "p_value_gg": _json_safe_round(self.p_interaction_gg, 6),
+                "partial_eta2": _json_safe_round(self.partial_eta2_interaction, 6),
             },
-            "cell_means": {k: round(float(v), 6) for k, v in self.cell_means.items()},
+            "cell_means": {
+                k: _json_safe_round(v, 6) for k, v in self.cell_means.items()
+            },
         }
 
 

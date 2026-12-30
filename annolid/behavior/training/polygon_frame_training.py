@@ -13,10 +13,11 @@ import argparse
 import json
 import logging
 import shlex
+import sys
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Optional, List
+from typing import Any, Dict, List, Optional, Sequence
 
 import numpy as np
 import torch
@@ -49,7 +50,9 @@ class RunConfig:
     log_level: str = "INFO"
 
 
-def _parse_args() -> tuple[argparse.Namespace, argparse.ArgumentParser]:
+def _parse_args(
+    argv: Optional[Sequence[str]] = None,
+) -> tuple[argparse.Namespace, argparse.ArgumentParser]:
     parser = argparse.ArgumentParser(
         description="Train polygon frame classifier from CSV features."
     )
@@ -154,7 +157,7 @@ def _parse_args() -> tuple[argparse.Namespace, argparse.ArgumentParser]:
         help="Disable motion index features even if present.",
     )
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     return args, parser
 
 
@@ -201,15 +204,35 @@ def _load_config_file(path: Optional[str]) -> Dict[str, Any]:
 
 
 def _collect_cli_overrides(
-    args: argparse.Namespace, parser: argparse.ArgumentParser
+    args: argparse.Namespace,
+    parser: argparse.ArgumentParser,
+    raw_argv: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
+    explicit_dests: Optional[set[str]] = None
+    if raw_argv is not None:
+        explicit_dests = set()
+        tokens = [str(tok) for tok in raw_argv]
+        option_to_dest: Dict[str, str] = {}
+        for action in parser._actions:
+            for opt in action.option_strings:
+                option_to_dest[opt] = action.dest
+        for tok in tokens:
+            flag = tok.split("=", 1)[0]
+            dest = option_to_dest.get(flag)
+            if dest is not None:
+                explicit_dests.add(dest)
+
     overrides: Dict[str, Any] = {}
     for key, value in vars(args).items():
-        default = parser.get_default(key)
         if value is None:
             continue
-        if value != default:
-            overrides[key] = value
+        if explicit_dests is not None:
+            if key in explicit_dests:
+                overrides[key] = value
+        else:
+            default = parser.get_default(key)
+            if value != default:
+                overrides[key] = value
     return overrides
 
 
@@ -284,12 +307,14 @@ def _evaluate(
     plot_dir: Optional[Path] = None,
     smooth_predictions: bool = True,
     smooth_window: int = 7,
+    *,
+    num_workers: int = 0,
 ) -> Dict[str, Any]:
     loader = torch.utils.data.DataLoader(
         dataset,
         batch_size=256,
         shuffle=False,
-        num_workers=2,
+        num_workers=max(0, int(num_workers)),
         collate_fn=_collate_fn,
         worker_init_fn=_seed_worker,
     )
@@ -299,7 +324,7 @@ def _evaluate(
     all_preds: List[int] = []
     all_targets: List[int] = []
     all_probs: List[List[float]] = []
-    with torch.no_grad():
+    with torch.inference_mode():
         for inputs, targets in loader:
             inputs = inputs.to(device)
             targets = targets.to(device)
@@ -410,19 +435,27 @@ def _evaluate(
 def _save_checkpoint(
     state: Dict[str, Any], output_dir: Path, label: str = "best"
 ) -> Path:
+    from annolid.utils.atomic_io import atomic_write_file
+
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     ckpt_path = output_dir / f"polygon_frame_classifier_{label}_{ts}.pt"
     output_dir.mkdir(parents=True, exist_ok=True)
-    torch.save(state, ckpt_path)
+    with atomic_write_file(ckpt_path, mode="wb") as fh:
+        torch.save(state, fh)
     return ckpt_path
 
 
 def _dump_run_artifacts(
     output_dir: Path, run_payload: Dict[str, Any], suffix: str
 ) -> Path:
+    from annolid.utils.atomic_io import atomic_write_text
+
     path = output_dir / f"run_{suffix}.yaml"
-    with path.open("w", encoding="utf-8") as fh:
-        yaml.safe_dump(_to_builtin(run_payload), fh, sort_keys=False)
+    atomic_write_text(
+        path,
+        yaml.safe_dump(_to_builtin(run_payload), sort_keys=False),
+        encoding="utf-8",
+    )
     return path
 
 
@@ -432,8 +465,10 @@ def _log_run_artifacts(run_payload: Dict[str, Any], label: str) -> None:
     )
 
 
-def _configure_run_logger(log_dir: Path, command: str) -> Path:
-    """Add a file handler for this run and log the invoked command."""
+def _attach_run_log_handler(
+    log_dir: Path, command: str
+) -> tuple[Path, logging.FileHandler]:
+    """Attach a run-scoped file handler and return ``(log_file, handler)`` for cleanup."""
     _ensure_dir(log_dir)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     log_file = log_dir / f"experiment_{timestamp}.log"
@@ -444,6 +479,12 @@ def _configure_run_logger(log_dir: Path, command: str) -> Path:
     logger.addHandler(file_handler)
     logger.info(f"Logging initiated. Log file: {log_file}")
     logger.info(f"Command: {command}")
+    return log_file, file_handler
+
+
+def _configure_run_logger(log_dir: Path, command: str) -> Path:
+    """Add a file handler for this run and log the invoked command."""
+    log_file, _handler = _attach_run_log_handler(log_dir, command)
     return log_file
 
 
@@ -462,7 +503,7 @@ def _to_builtin(obj: Any) -> Any:
 def main() -> None:
     args, parser = _parse_args()
     cfg_file = _load_config_file(args.config)
-    cli_overrides = _collect_cli_overrides(args, parser)
+    cli_overrides = _collect_cli_overrides(args, parser, raw_argv=sys.argv[1:])
 
     run_defaults = {
         "train_csv": None,
@@ -528,139 +569,148 @@ def main() -> None:
     cli_command = "python -m annolid.behavior.training.polygon_frame_training"
     if args.config:
         cli_command += f" --config {shlex.quote(str(args.config))}"
-    log_file = _configure_run_logger(run_cfg.log_dir, cli_command)
-    logger.info(
-        "Training configuration: %s",
-        json.dumps(
+    log_file, run_log_handler = _attach_run_log_handler(run_cfg.log_dir, cli_command)
+    try:
+        logger.info(
+            "Training configuration: %s",
+            json.dumps(
+                {
+                    "feature": asdict(feature_config),
+                    "model": asdict(model_config),
+                    "training": asdict(training_config),
+                    "run": run_dict,
+                },
+                indent=2,
+            ),
+        )
+
+        if torch.cuda.is_available():
+            device = torch.device("cuda")
+        elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():  # type: ignore[attr-defined]
+            device = torch.device("mps")
+        else:
+            device = torch.device("cpu")
+        logger.info(f"Using device: {device}")
+
+        best_state = train_polygon_frame_classifier(
+            run_cfg.train_csv,
+            feature_config=feature_config,
+            model_config=model_config,
+            training_config=training_config,
+            device=device,
+            checkpoint_dir=run_cfg.output_dir,
+        )
+
+        ckpt_best = _save_checkpoint(best_state, run_cfg.output_dir, label="best")
+        logger.info(f"Saved best checkpoint to {ckpt_best}")
+
+        if "latest_model_state" in best_state:
+            latest_state = dict(best_state)
+            latest_state["model_state"] = latest_state.pop("latest_model_state")
+            ckpt_latest = _save_checkpoint(
+                latest_state, run_cfg.output_dir, label="latest"
+            )
+            logger.info(f"Saved latest checkpoint to {ckpt_latest}")
+        _dump_run_artifacts(
+            run_cfg.output_dir,
             {
                 "feature": asdict(feature_config),
                 "model": asdict(model_config),
                 "training": asdict(training_config),
-                "run": run_dict,
+                "run": {**run_dict, "log_file": str(log_file)},
             },
-            indent=2,
-        ),
-    )
-
-    if torch.cuda.is_available():
-        device = torch.device("cuda")
-    elif torch.backends.mps.is_available():  # type: ignore[attr-defined]
-        device = torch.device("mps")
-    else:
-        device = torch.device("cpu")
-    logger.info(f"Using device: {device}")
-
-    best_state = train_polygon_frame_classifier(
-        run_cfg.train_csv,
-        feature_config=feature_config,
-        model_config=model_config,
-        training_config=training_config,
-        device=device,
-        checkpoint_dir=run_cfg.output_dir,
-    )
-
-    ckpt_best = _save_checkpoint(best_state, run_cfg.output_dir, label="best")
-    logger.info(f"Saved best checkpoint to {ckpt_best}")
-
-    if "latest_model_state" in best_state:
-        latest_state = dict(best_state)
-        latest_state["model_state"] = latest_state.pop("latest_model_state")
-        ckpt_latest = _save_checkpoint(latest_state, run_cfg.output_dir, label="latest")
-        logger.info(f"Saved latest checkpoint to {ckpt_latest}")
-    _dump_run_artifacts(
-        run_cfg.output_dir,
-        {
-            "feature": asdict(feature_config),
-            "model": asdict(model_config),
-            "training": asdict(training_config),
-            "run": {**run_dict, "log_file": str(log_file)},
-        },
-        suffix="config",
-    )
-    _log_run_artifacts(
-        {
-            "feature": asdict(feature_config),
-            "model": asdict(model_config),
-            "training": asdict(training_config),
-            "run": {**run_dict, "log_file": str(log_file)},
-        },
-        label="Run",
-    )
-
-    # Evaluate on test set with the learned label mapping and polygon lengths.
-    test_feature_config = replace(
-        feature_config, polygon_pad_len=best_state["polygon_lengths"]
-    )
-    normalization = best_state.get("normalization")
-    test_dataset = PolygonFrameDataset(
-        run_cfg.test_csv,
-        test_feature_config,
-        window_size=model_config.window_size,
-        label_to_index=best_state["label_to_index"],
-        normalization=normalization,
-    )
-    model = ImprovedFrameLabelConvNet(
-        feature_dim=best_state["feature_dim"],
-        num_classes=len(best_state["label_to_index"]),
-        window_size=model_config.window_size,
-        hidden_dim=model_config.hidden_dim,
-        kernel_size=model_config.kernel_size,
-        num_residual_blocks=model_config.num_residual_blocks,
-        dropout=model_config.dropout,
-        use_attention=model_config.use_attention,
-    ).to(device)
-    logger.info(f"Evaluation model structure:\n{model}")
-    eval_state = best_state
-    try:
-        loaded_state = safe_load_behavior_checkpoint(
-            ckpt_best,
-            map_location=device,
-            extra_globals=(PolygonFeatureConfig, ModelConfig, TrainingConfig),
+            suffix="config",
         )
-        if isinstance(loaded_state, dict) and "model_state" in loaded_state:
-            eval_state = loaded_state
-            logger.info(f"Loaded best checkpoint from {ckpt_best} for evaluation.")
-    except Exception as exc:  # pragma: no cover - defensive
-        logger.warning(
-            f"Failed to load best checkpoint from {ckpt_best}, using in-memory state: {exc}"
+        _log_run_artifacts(
+            {
+                "feature": asdict(feature_config),
+                "model": asdict(model_config),
+                "training": asdict(training_config),
+                "run": {**run_dict, "log_file": str(log_file)},
+            },
+            label="Run",
         )
-    model.load_state_dict(eval_state["model_state"])
-    metrics = _evaluate(
-        model,
-        test_dataset,
-        device,
-        plot_dir=run_cfg.output_dir,
-        smooth_predictions=training_config.apply_rolling_median,
-        smooth_window=training_config.rolling_window,
-    )
-    metrics_path = run_cfg.output_dir / "metrics.json"
-    metrics_payload = _to_builtin(
-        {
-            "test_metrics": metrics,
-            "label_to_index": best_state["label_to_index"],
-        }
-    )
-    metrics_path.write_text(json.dumps(metrics_payload, indent=2), encoding="utf-8")
-    logger.info(
-        f"Test metrics | loss: {metrics.get('loss', 0.0):.4f} | "
-        f"acc: {metrics.get('accuracy', 0.0):.4f} | "
-        f"macro_f1: {metrics.get('macro_f1', 0.0):.4f} | "
-        f"macro_mAP: {metrics.get('macro_map', 0.0):.4f} | "
-        f"labels: {metrics.get('labels', [])}"
-    )
-    per_class = metrics.get("per_class", {})
-    for label, vals in per_class.items():
-        if isinstance(vals, dict):
-            logger.info(
-                f"Class {label} | precision: {vals.get('precision', 0.0):.4f} | "
-                f"recall: {vals.get('recall', 0.0):.4f} | f1: {vals.get('f1-score', 0.0):.4f}"
+
+        # Evaluate on test set with the learned label mapping and polygon lengths.
+        test_feature_config = replace(
+            feature_config, polygon_pad_len=best_state["polygon_lengths"]
+        )
+        normalization = best_state.get("normalization")
+        test_dataset = PolygonFrameDataset(
+            run_cfg.test_csv,
+            test_feature_config,
+            window_size=model_config.window_size,
+            label_to_index=best_state["label_to_index"],
+            normalization=normalization,
+        )
+        model = ImprovedFrameLabelConvNet(
+            feature_dim=best_state["feature_dim"],
+            num_classes=len(best_state["label_to_index"]),
+            window_size=model_config.window_size,
+            hidden_dim=model_config.hidden_dim,
+            kernel_size=model_config.kernel_size,
+            num_residual_blocks=model_config.num_residual_blocks,
+            dropout=model_config.dropout,
+            use_attention=model_config.use_attention,
+        ).to(device)
+        logger.info(f"Evaluation model structure:\n{model}")
+        eval_state = best_state
+        try:
+            loaded_state = safe_load_behavior_checkpoint(
+                ckpt_best,
+                map_location=device,
+                extra_globals=(PolygonFeatureConfig, ModelConfig, TrainingConfig),
             )
-    per_class_ap = metrics.get("per_class_ap", {})
-    for label, ap in per_class_ap.items():
-        logger.info(f"Class {label} | AP: {ap:.4f}")
-    logger.info(f"Metrics saved to {metrics_path}")
-    _dump_run_artifacts(run_cfg.output_dir, metrics_payload, suffix="metrics")
-    _log_run_artifacts(metrics_payload, label="Run metrics")
+            if isinstance(loaded_state, dict) and "model_state" in loaded_state:
+                eval_state = loaded_state
+                logger.info(f"Loaded best checkpoint from {ckpt_best} for evaluation.")
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning(
+                f"Failed to load best checkpoint from {ckpt_best}, using in-memory state: {exc}"
+            )
+        model.load_state_dict(eval_state["model_state"])
+        metrics = _evaluate(
+            model,
+            test_dataset,
+            device,
+            plot_dir=run_cfg.output_dir,
+            smooth_predictions=training_config.apply_rolling_median,
+            smooth_window=training_config.rolling_window,
+            num_workers=training_config.num_workers,
+        )
+        from annolid.utils.atomic_io import atomic_write_json
+
+        metrics_path = run_cfg.output_dir / "metrics.json"
+        metrics_payload = _to_builtin(
+            {
+                "test_metrics": metrics,
+                "label_to_index": best_state["label_to_index"],
+            }
+        )
+        atomic_write_json(metrics_path, metrics_payload, indent=2)
+        logger.info(
+            f"Test metrics | loss: {metrics.get('loss', 0.0):.4f} | "
+            f"acc: {metrics.get('accuracy', 0.0):.4f} | "
+            f"macro_f1: {metrics.get('macro_f1', 0.0):.4f} | "
+            f"macro_mAP: {metrics.get('macro_map', 0.0):.4f} | "
+            f"labels: {metrics.get('labels', [])}"
+        )
+        per_class = metrics.get("per_class", {})
+        for label, vals in per_class.items():
+            if isinstance(vals, dict):
+                logger.info(
+                    f"Class {label} | precision: {vals.get('precision', 0.0):.4f} | "
+                    f"recall: {vals.get('recall', 0.0):.4f} | f1: {vals.get('f1-score', 0.0):.4f}"
+                )
+        per_class_ap = metrics.get("per_class_ap", {})
+        for label, ap in per_class_ap.items():
+            logger.info(f"Class {label} | AP: {ap:.4f}")
+        logger.info(f"Metrics saved to {metrics_path}")
+        _dump_run_artifacts(run_cfg.output_dir, metrics_payload, suffix="metrics")
+        _log_run_artifacts(metrics_payload, label="Run metrics")
+    finally:
+        logger.removeHandler(run_log_handler)
+        run_log_handler.close()
 
 
 if __name__ == "__main__":

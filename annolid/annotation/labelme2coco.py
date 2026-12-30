@@ -473,9 +473,12 @@ def _shape_point(shape: Dict[str, object]) -> Optional[Tuple[float, float]]:
     if not isinstance(p0, (list, tuple)) or len(p0) < 2:
         return None
     try:
-        return float(p0[0]), float(p0[1])
+        x, y = float(p0[0]), float(p0[1])
     except Exception:
         return None
+    if not (math.isfinite(x) and math.isfinite(y)):
+        return None
+    return x, y
 
 
 def _poly_flat(poly: Sequence[Sequence[float]]) -> Optional[List[float]]:

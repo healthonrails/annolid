@@ -479,6 +479,7 @@ def train_tcn(
 ) -> list[dict[str, float]]:
     device = resolve_device(config.device)
     model.to(device)
+    model._trained_ignore_index = int(ignore_index)
     loader = DataLoader(
         dataset,
         batch_size=int(config.batch_size),
@@ -556,6 +557,7 @@ def predict_tcn(
     *,
     device: str | torch.device = "auto",
     smoothing_window: int = 1,
+    ignore_index: int | None = None,
 ) -> dict[str, np.ndarray]:
     """Predict per-frame labels.
 
@@ -582,6 +584,11 @@ def predict_tcn(
         session_id: np.zeros(len(features), dtype=np.float32)
         for session_id, features in dataset.features_by_session.items()
     }
+    effective_ignore = (
+        ignore_index
+        if ignore_index is not None
+        else getattr(model, "_trained_ignore_index", None)
+    )
     loader = DataLoader(dataset, batch_size=1, shuffle=False, num_workers=0)
     with torch.inference_mode():
         for batch in loader:
@@ -589,6 +596,13 @@ def predict_tcn(
             start = int(batch["start"][0])
             valid_len = int(batch["valid_length"][0])
             logits = model(batch["features"].to(device_t))
+            if (
+                effective_ignore is not None
+                and logits.shape[-1] > 1
+                and 0 <= int(effective_ignore) < logits.shape[-1]
+            ):
+                logits = logits.clone()
+                logits[..., int(effective_ignore)] = float("-inf")
             probs = torch.softmax(logits, dim=-1).cpu().numpy()[0, :valid_len]
             stop = start + valid_len
             score_by_session[session_id][start:stop] += probs

@@ -30,10 +30,20 @@ from torch.utils.data import DataLoader, Dataset, RandomSampler, WeightedRandomS
 
 from annolid.utils.logger import logger
 
-try:
-    import matplotlib.pyplot as plt  # type: ignore
-except Exception:  # pragma: no cover - plotting is optional
-    plt = None
+plt = None
+
+
+def _get_pyplot():
+    global plt
+    if plt is None:
+        try:
+            import matplotlib.pyplot as _plt  # type: ignore
+
+            plt = _plt
+        except Exception:  # pragma: no cover - plotting is optional
+            plt = None
+    return plt
+
 
 __all__ = [
     "PolygonFeatureConfig",
@@ -347,12 +357,20 @@ class PolygonFrameDataset(Dataset):
         return lengths
 
     def _relative_features(self, row: pd.Series) -> List[float]:
-        area_i = float(row.get("intruder_area", 0) or 0)
-        area_r = float(row.get("resident_area", 0) or 0)
-        peri_i = float(row.get("intruder_perimeter", 0) or 0)
-        peri_r = float(row.get("resident_perimeter", 0) or 0)
-        mi = float(row.get("intruder_motion_index", 0) or 0)
-        mr = float(row.get("resident_motion_index", 0) or 0)
+        def _safe_nonneg(key: str) -> float:
+            raw = row.get(key, 0.0)
+            if raw is None or isinstance(raw, bool):
+                return 0.0
+            try:
+                val = float(raw)
+            except (TypeError, ValueError):
+                return 0.0
+            return val if (math.isfinite(val) and val >= 0.0) else 0.0
+
+        area_i = _safe_nonneg("intruder_area")
+        area_r = _safe_nonneg("resident_area")
+        peri_i = _safe_nonneg("intruder_perimeter")
+        peri_r = _safe_nonneg("resident_perimeter")
 
         centroid_i = _parse_array(row.get("intruder_centroid", []))
         centroid_r = _parse_array(row.get("resident_centroid", []))
@@ -361,25 +379,29 @@ class PolygonFrameDataset(Dataset):
 
         dx = centroid_i[0] - centroid_r[0]
         dy = centroid_i[1] - centroid_r[1]
-        diag = (
-            math.hypot(
-                self.feature_config.frame_width, self.feature_config.frame_height
-            )
-            or 1.0
-        )
+        fw = max(float(self.feature_config.frame_width or 1), 1.0)
+        fh = max(float(self.feature_config.frame_height or 1), 1.0)
+        diag = math.hypot(fw, fh) or 1.0
         centroid_distance = math.hypot(dx, dy) / diag
 
         eps = 1e-6
-        return [
+        rel = [
             area_i - area_r,
             area_i / (area_r + eps),
             peri_i / (peri_r + eps),
             centroid_distance,
-            dx / self.feature_config.frame_width,
-            dy / self.feature_config.frame_height,
-            mi - mr,
-            mi / (mr + eps),
+            dx / fw,
+            dy / fh,
         ]
+        if self.feature_config.compute_motion_index:
+            mi = _safe_nonneg("intruder_motion_index")
+            mr = _safe_nonneg("resident_motion_index")
+            rel.extend([mi - mr, mi / (mr + eps)])
+        else:
+            # Preserve fixed relative-feature width for checkpoint compatibility
+            # while guaranteeing zero motion_index signal leakage when disabled.
+            rel.extend([0.0, 0.0])
+        return rel
 
     def _row_to_feature(self, row: pd.Series) -> List[float]:
         values: List[float] = []
@@ -466,20 +488,21 @@ class PolygonFrameDataset(Dataset):
         return len(self.indices)
 
     def _window_slice(self, video: str, center: int) -> np.ndarray:
-        half = self.window_size // 2
+        left = self.window_size // 2
+        right = self.window_size - left
         feats = self.video_features[video]
         segment_start, segment_stop = self.video_segment_bounds[video][center]
-        start = max(center - half, segment_start)
-        end = min(center + half + 1, segment_stop)
+        start = max(center - left, segment_start)
+        end = min(center + right, segment_stop)
         window = feats[start:end]
         if len(window) < self.window_size:
-            pad_top = max(0, half - (center - segment_start))
-            pad_bottom = self.window_size - len(window) - pad_top
+            pad_top = max(0, left - (center - segment_start))
+            pad_bottom = max(0, self.window_size - len(window) - pad_top)
             if pad_top:
                 window = np.vstack((np.repeat(window[:1], pad_top, axis=0), window))
             if pad_bottom:
                 window = np.vstack((window, np.repeat(window[-1:], pad_bottom, axis=0)))
-        return window
+        return window[: self.window_size]
 
     def __getitem__(self, idx: int) -> Tuple[torch.Tensor, int]:
         video, center = self.indices[idx]
@@ -652,33 +675,38 @@ def _mean_average_precision(
 def _plot_training_curves(
     history: Dict[str, List[float]], output_dir: Path, prefix: str
 ) -> None:
-    if plt is None:
+    plot_lib = _get_pyplot()
+    if plot_lib is None:
         return
     if not history.get("epoch"):
         return
     output_dir.mkdir(parents=True, exist_ok=True)
     epochs = history["epoch"]
-    fig, axes = plt.subplots(1, 2, figsize=(10, 4))
-    ax1, ax2 = axes
+    fig, axes = plot_lib.subplots(1, 2, figsize=(10, 4))
+    try:
+        ax1, ax2 = axes
 
-    ax1.plot(epochs, history.get("train_loss", []), label="train_loss", marker="o")
-    ax1.plot(epochs, history.get("val_loss", []), label="val_loss", marker="o")
-    ax1.set_xlabel("Epoch")
-    ax1.set_ylabel("Loss")
-    ax1.legend()
-    ax1.grid(True, alpha=0.3)
+        ax1.plot(epochs, history.get("train_loss", []), label="train_loss", marker="o")
+        ax1.plot(epochs, history.get("val_loss", []), label="val_loss", marker="o")
+        ax1.set_xlabel("Epoch")
+        ax1.set_ylabel("Loss")
+        ax1.legend()
+        ax1.grid(True, alpha=0.3)
 
-    ax2.plot(epochs, history.get("val_map", []), label="val mAP", marker="o")
-    ax2.plot(epochs, history.get("val_macro_f1", []), label="val macro F1", marker="o")
-    ax2.set_xlabel("Epoch")
-    ax2.set_ylabel("Score")
-    ax2.legend()
-    ax2.grid(True, alpha=0.3)
+        ax2.plot(epochs, history.get("val_map", []), label="val mAP", marker="o")
+        ax2.plot(
+            epochs, history.get("val_macro_f1", []), label="val macro F1", marker="o"
+        )
+        ax2.set_xlabel("Epoch")
+        ax2.set_ylabel("Score")
+        ax2.legend()
+        ax2.grid(True, alpha=0.3)
 
-    fig.tight_layout()
-    out_path = output_dir / f"{prefix}_training_curves.png"
-    fig.savefig(out_path)
-    plt.close(fig)
+        fig.tight_layout()
+        out_path = output_dir / f"{prefix}_training_curves.png"
+        fig.savefig(out_path)
+    finally:
+        plot_lib.close(fig)
     logger.info(f"Saved training curves plot to {out_path}")
 
 
@@ -737,14 +765,14 @@ def _save_training_history(
 
 def _make_loss(
     loss_type: str,
-    class_weights: torch.Tensor,
+    class_weights: Optional[torch.Tensor],
     focal_gamma: float,
     label_smoothing: float,
 ) -> nn.Module:
     if loss_type == "focal":
 
         class FocalLoss(nn.Module):
-            def __init__(self, weights: torch.Tensor, gamma: float):
+            def __init__(self, weights: Optional[torch.Tensor], gamma: float):
                 super().__init__()
                 self.weights = weights
                 self.gamma = gamma
@@ -758,8 +786,10 @@ def _make_loss(
                 ).float()
                 pt = (probs * targets_one_hot).sum(dim=1).clamp(min=1e-6)
                 log_pt = pt.log()
-                weights = self.weights[targets]
-                loss = -weights * ((1 - pt) ** self.gamma) * log_pt
+                loss = -((1 - pt) ** self.gamma) * log_pt
+                if self.weights is not None:
+                    weights = self.weights.to(logits.device)[targets]
+                    loss = loss * weights
                 return loss.mean()
 
         return FocalLoss(class_weights, focal_gamma)
@@ -769,7 +799,7 @@ def _make_loss(
         return nn.CrossEntropyLoss(weight=class_weights)
 
     class LabelSmoothingCrossEntropy(nn.Module):
-        def __init__(self, weights: torch.Tensor, smoothing: float):
+        def __init__(self, weights: Optional[torch.Tensor], smoothing: float):
             super().__init__()
             self.weights = weights
             self.smoothing = smoothing
@@ -787,7 +817,9 @@ def _make_loss(
                     true_dist.scatter_(1, targets.unsqueeze(1), 1.0 - self.smoothing)
 
             nll_loss = -(true_dist * log_probs).sum(dim=1)
-            weights = self.weights[targets]
+            if self.weights is None:
+                return nll_loss.mean()
+            weights = self.weights.to(logits.device)[targets]
             loss = (nll_loss * weights).sum() / weights.sum().clamp_min(1e-12)
             return loss
 
@@ -810,7 +842,7 @@ def train_polygon_frame_classifier(
     if device is None:
         if torch.cuda.is_available():
             device = torch.device("cuda")
-        elif torch.backends.mps.is_available():  # type: ignore[attr-defined]
+        elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():  # type: ignore[attr-defined]
             device = torch.device("mps")
         else:
             device = torch.device("cpu")
@@ -933,12 +965,19 @@ def train_polygon_frame_classifier(
     logger.info(f"Model structure:\n{model}")
     logger.info(f"Total trainable parameters: {param_count:,}")
 
-    # Weighted CE/Focal using inverse class frequency; normalize weights to mean=1 to avoid tiny losses.
-    class_counts = np.bincount(train_labels, minlength=len(full_dataset.label_to_index))
-    class_counts = np.where(class_counts == 0, 1, class_counts)
-    raw_weights = 1.0 / class_counts
-    normalized_weights = raw_weights / np.mean(raw_weights)
-    class_weights = torch.tensor(normalized_weights, dtype=torch.float, device=device)
+    # Avoid double inverse-frequency reweighting (1/p^2) when balanced_sampler is active.
+    if sampler is not None:
+        class_weights = None
+    else:
+        class_counts = np.bincount(
+            train_labels, minlength=len(full_dataset.label_to_index)
+        )
+        class_counts = np.where(class_counts == 0, 1, class_counts)
+        raw_weights = 1.0 / class_counts
+        normalized_weights = raw_weights / np.mean(raw_weights)
+        class_weights = torch.tensor(
+            normalized_weights, dtype=torch.float, device=device
+        )
     criterion = _make_loss(
         training_config.loss_type,
         class_weights,
@@ -972,7 +1011,11 @@ def train_polygon_frame_classifier(
                 "val_indices": val_indices,
                 "train_videos": sorted(set(groups[train_indices])),
                 "val_videos": sorted(set(groups[val_indices])),
-                "class_weights": class_weights.detach().cpu().clone(),
+                "class_weights": (
+                    class_weights.detach().cpu().clone()
+                    if class_weights is not None
+                    else None
+                ),
                 "optimizer_name": "AdamW",
             }
         )

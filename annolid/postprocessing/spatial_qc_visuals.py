@@ -127,10 +127,21 @@ def compute_median_background(
     try:
         total_frames = max(0, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0))
         s_idx = max(0, int(start_frame))
+        if total_frames > 0:
+            s_idx = min(s_idx, total_frames - 1)
         if frames is not None and len(frames) > 0:
-            target_indices = sorted({max(0, int(f)) for f in frames})
+            target_indices = sorted(
+                {
+                    min(max(0, int(f)), total_frames - 1)
+                    if total_frames > 0
+                    else max(0, int(f))
+                    for f in frames
+                }
+            )
         else:
             e_idx = int(end_frame) if end_frame is not None else total_frames
+            if total_frames > 0:
+                e_idx = min(e_idx, total_frames)
             if e_idx <= s_idx:
                 e_idx = max(s_idx + 1, total_frames)
             count = max(1, min(int(num_frames), max(1, e_idx - s_idx)))

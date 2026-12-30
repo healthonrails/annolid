@@ -45,6 +45,7 @@ _KNOWN_SHAPE_TYPES = frozenset(
     {
         "polygon",
         "rectangle",
+        "oriented_rectangle",
         "circle",
         "line",
         "point",
@@ -141,13 +142,32 @@ class _IssueCollector:
             self.truncated += 1
 
 
+def _has_valid_mask_payload(shape: Mapping[str, Any]) -> bool:
+    raw_mask = shape.get("mask")
+    if raw_mask is None:
+        return False
+    if isinstance(raw_mask, str):
+        return bool(raw_mask.strip())
+    if isinstance(raw_mask, (bytes, bytearray)):
+        return len(raw_mask) > 0
+    if isinstance(raw_mask, Mapping):
+        return bool(raw_mask.get("counts") is not None and raw_mask.get("size"))
+    size_attr = getattr(raw_mask, "size", None)
+    if isinstance(size_attr, int):
+        return size_attr > 0
+    return bool(raw_mask)
+
+
 def _shape_signature(shape: Mapping[str, Any]) -> Optional[Tuple[Any, ...]]:
     """Return a canonical dedup key for a valid LabelMe shape dict."""
     label = str(shape.get("label") or "").strip()
     shape_type = str(shape.get("shape_type") or "polygon").strip().lower()
     group_id = shape.get("group_id")
     points = shape.get("points")
-    if not isinstance(points, list) or not points:
+    if not isinstance(points, list):
+        return None
+    has_mask = shape_type == "mask" and _has_valid_mask_payload(shape)
+    if not points and not has_mask:
         return None
     norm_pts: List[Tuple[float, float]] = []
     for pt in points:
@@ -160,7 +180,29 @@ def _shape_signature(shape: Mapping[str, Any]) -> Optional[Tuple[Any, ...]]:
         if not (math.isfinite(x) and math.isfinite(y)):
             return None
         norm_pts.append((round(x, 3), round(y, 3)))
-    return (label, shape_type, group_id, tuple(norm_pts))
+    mask_sig: Optional[str] = None
+    if has_mask:
+        import hashlib
+
+        raw_mask = shape.get("mask")
+        if isinstance(raw_mask, str):
+            mask_bytes = raw_mask.encode("utf-8")
+        elif isinstance(raw_mask, (bytes, bytearray)):
+            mask_bytes = bytes(raw_mask)
+        else:
+            mask_bytes = json.dumps(raw_mask, sort_keys=True, default=str).encode(
+                "utf-8"
+            )
+        mask_sig = hashlib.sha256(mask_bytes).hexdigest()
+    flags = shape.get("flags")
+    flags_sig = (
+        tuple(sorted((str(k), repr(v)) for k, v in flags.items()))
+        if isinstance(flags, Mapping) and flags
+        else ()
+    )
+    kp_vis = shape.get("kp_visibility")
+    vis_sig = repr(kp_vis) if kp_vis is not None else None
+    return (label, shape_type, group_id, tuple(norm_pts), mask_sig, flags_sig, vis_sig)
 
 
 def _is_degenerate_or_invalid_shape(shape: Any) -> Tuple[bool, str]:
@@ -171,11 +213,14 @@ def _is_degenerate_or_invalid_shape(shape: Any) -> Tuple[bool, str]:
     points = shape.get("points")
     if not isinstance(points, list):
         return True, "invalid_shape_geometry"
-    min_points = (
-        3
-        if shape_type == "polygon"
-        else (2 if shape_type in {"rectangle", "circle", "line", "linestrip"} else 1)
-    )
+    if shape_type == "mask" and _has_valid_mask_payload(shape):
+        min_points = 0
+    elif shape_type == "polygon":
+        min_points = 3
+    elif shape_type in {"rectangle", "circle", "line", "linestrip"}:
+        min_points = 2
+    else:
+        min_points = 1
     if len(points) < min_points:
         return True, "invalid_shape_geometry"
     coords: List[Tuple[float, float]] = []

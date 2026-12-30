@@ -436,25 +436,36 @@ def discover_study_sessions(
         and p.suffix.lower() in _VIDEO_SUFFIXES
         and not p.name.startswith(".")
     )
+    from collections import Counter
+
+    stem_counts = Counter(v.stem for v in videos)
     clean_arenas = [str(a).strip() for a in (arena_ids or ()) if str(a).strip()]
     rows: List[StudySessionRow] = []
     for vid in videos:
+        if stem_counts[vid.stem] > 1:
+            try:
+                rel_parts = vid.relative_to(root).with_suffix("").parts
+                base_id = "__".join(rel_parts)
+            except ValueError:
+                base_id = vid.stem
+        else:
+            base_id = vid.stem
         if clean_arenas:
             for arena in clean_arenas:
                 rows.append(
                     StudySessionRow(
-                        session_id=f"{vid.stem}__{arena}",
+                        session_id=f"{base_id}__{arena}",
                         video_path=str(vid),
                         arena_id=arena,
-                        subject=f"{vid.stem}_{arena}",
+                        subject=f"{base_id}_{arena}",
                     )
                 )
         else:
             rows.append(
                 StudySessionRow(
-                    session_id=vid.stem,
+                    session_id=base_id,
                     video_path=str(vid),
-                    subject=vid.stem,
+                    subject=base_id,
                 )
             )
     manifest = BatchStudyManifest(

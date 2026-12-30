@@ -164,8 +164,14 @@ def build_arrive_provenance_card(payload: Mapping[str, Any]) -> Dict[str, Any]:
     irr_data = prov.get("irr")
     irr_desc = "Not recorded"
     if isinstance(irr_data, Mapping) and irr_data:
-        kappa = irr_data.get("cohens_kappa", irr_data.get("kappa"))
-        alpha = irr_data.get("krippendorffs_alpha", irr_data.get("alpha"))
+        kappa = irr_data.get(
+            "macro_cohens_kappa",
+            irr_data.get("cohens_kappa", irr_data.get("kappa")),
+        )
+        alpha = irr_data.get(
+            "macro_krippendorff_alpha",
+            irr_data.get("krippendorffs_alpha", irr_data.get("alpha")),
+        )
         parts_irr = []
         if kappa is not None:
             parts_irr.append(f"Cohen's kappa={float(kappa):.3f}")

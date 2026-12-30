@@ -607,7 +607,8 @@ class GenericZoneEngine:
         aggregate_entry_counts: Counter[str] = Counter()
 
         active_zone_segments: dict[str, tuple[int, int, int]] = {}
-        current_zone: str | None = None
+        last_valid_zone: str | None = None
+        outside_gap_frames = 0
         prev_frame: int | None = None
 
         def finalize_zone_segment(zone_label: str) -> None:
@@ -669,10 +670,20 @@ class GenericZoneEngine:
                     )
 
             primary_zone = self._primary_zone_label(zone_labels)
-            if current_zone is not None and primary_zone != current_zone:
-                if primary_zone is not None and not gap_break:
-                    transition_counts[current_zone][primary_zone] += 1
-            current_zone = primary_zone
+            if gap_break:
+                last_valid_zone = primary_zone
+                outside_gap_frames = 0
+            elif primary_zone is None:
+                outside_gap_frames += 1
+            else:
+                if (
+                    last_valid_zone is not None
+                    and primary_zone != last_valid_zone
+                    and outside_gap_frames <= 1
+                ):
+                    transition_counts[last_valid_zone][primary_zone] += 1
+                last_valid_zone = primary_zone
+                outside_gap_frames = 0
 
             prev_frame = frame
 

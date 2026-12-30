@@ -11,8 +11,6 @@ from pathlib import Path
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 
-import pandas as pd
-
 from annolid.postprocessing.tracking_results_analyzer import TrackingResultsAnalyzer
 from annolid.postprocessing.zone_assay_profiles import available_assay_profiles
 from annolid.utils.atomic_io import atomic_write_json, atomic_write_text
@@ -111,8 +109,9 @@ def export_zone_visits_to_behavior_events_csv(
     return dst
 
 
-def _clean_nan_records(df: pd.DataFrame) -> List[Dict[str, Any]]:
+def _clean_nan_records(df: Any) -> List[Dict[str, Any]]:
     import math
+    import pandas as pd
 
     if df is None or df.empty:
         return []
@@ -205,6 +204,8 @@ def run_zone_analysis(
         else resolved_video.parent
     )
     out_root.mkdir(parents=True, exist_ok=True)
+
+    import pandas as pd
 
     artifacts: Dict[str, str] = {}
     summary_df = pd.DataFrame()

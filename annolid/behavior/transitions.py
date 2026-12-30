@@ -239,6 +239,7 @@ def compute_transition_permutation_test(
     seed: int = 42,
     max_transition_gap_s: Optional[float] = None,
     include_self_transitions: bool = True,
+    include_zero_count_pairs: bool = False,
     alpha: float = 0.05,
 ) -> Tuple[TransitionSignificanceRow, ...]:
     """Run Behatrix-style Monte Carlo sequence permutation tests per group.
@@ -291,17 +292,30 @@ def compute_transition_permutation_test(
 
         obs_counts: Counter[int] = Counter()
         from_totals: Counter[int] = Counter()
+        to_totals: Counter[int] = Counter()
         for ch in chains_int:
             for a, b in zip(ch, ch[1:]):
                 if not include_self_transitions and a == b:
                     continue
                 obs_counts[a * k + b] += 1
                 from_totals[a] += 1
+                to_totals[b] += 1
 
         if not obs_counts:
             return []
 
-        tracked_keys = sorted(obs_counts.keys())
+        if include_zero_count_pairs:
+            # Include all feasible (from, to) pairs with non-zero marginals so
+            # mutually inhibited (observed_count == 0) pairs are tested and
+            # BH-FDR family size m covers the full feasible transition table.
+            tracked_keys = sorted(
+                a * k + b
+                for a in from_totals
+                for b in to_totals
+                if include_self_transitions or a != b
+            )
+        else:
+            tracked_keys = sorted(obs_counts.keys())
         sim_sum: Dict[int, float] = {key: 0.0 for key in tracked_keys}
         sim_sq_sum: Dict[int, float] = {key: 0.0 for key in tracked_keys}
         ge_counts: Dict[int, int] = {key: 0 for key in tracked_keys}
@@ -500,6 +514,7 @@ def compute_observation_transition_permutations(
     seed: int = 42,
     max_transition_gap_s: Optional[float] = None,
     include_self_transitions: bool = True,
+    include_zero_count_pairs: bool = False,
     alpha: float = 0.05,
 ) -> Tuple[TransitionSignificanceRow, ...]:
     """Run Behatrix-style transition permutation test for a single observation."""
@@ -514,6 +529,7 @@ def compute_observation_transition_permutations(
         seed=seed,
         max_transition_gap_s=max_transition_gap_s,
         include_self_transitions=include_self_transitions,
+        include_zero_count_pairs=include_zero_count_pairs,
         alpha=alpha,
     )
 

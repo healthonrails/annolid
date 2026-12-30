@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from pathlib import Path
+import re
 from typing import TYPE_CHECKING, Dict, Iterable, List, Optional, Tuple
 
 from annolid.behavior.project_schema import ProjectSchema
@@ -39,6 +40,22 @@ _DEFAULT_SVG_COLORS = (
     "#ca8a04",
     "#4f46e5",
 )
+
+
+def _sanitize_svg_color(color: object, default: str = "#2563eb") -> str:
+    """Validate an SVG fill/stroke color string to prevent attribute injection."""
+    text = str(color or "").strip()
+    if not text:
+        return default
+    if re.fullmatch(
+        r"#[0-9a-fA-F]{3}(?:[0-9a-fA-F]{3})?(?:[0-9a-fA-F]{2})?"
+        r"|rgb\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*\)"
+        r"|rgba\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*(?:0|1|0?\.\d+)\s*\)"
+        r"|[a-zA-Z]{3,24}",
+        text,
+    ):
+        return text
+    return default
 
 
 def _xml_escape(text: object) -> str:
@@ -270,7 +287,7 @@ def render_ethogram_svg(
             continue
         ry = top_pad + idx * row_h
         cy = ry + row_h / 2.0
-        col = (
+        col = _sanitize_svg_color(
             "#94a3b8"
             if iv.behavior in excl_set
             else color_map.get(iv.behavior, "#2563eb")
@@ -409,7 +426,7 @@ def render_time_budget_svg(
             f"<title>{_xml_escape(full_lbl)} — {row.occurrences} occ, {row.total_duration:.2f}s ({row.percent_of_session:.1f}%), mean {row.mean_duration:.2f}s</title></text>"
         )
 
-        col = color_map.get(row.behavior, "#2563eb")
+        col = _sanitize_svg_color(color_map.get(row.behavior, "#2563eb"))
         bar_h = row_h * 0.58
         by = cy - bar_h / 2.0
 

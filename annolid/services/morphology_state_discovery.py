@@ -540,9 +540,10 @@ def _smooth_state_sequence(
 
     for lo, hi in chunks:
         sub = out[lo:hi].copy()
-        if sub.size < dwell * 2:
+        if sub.size < dwell + 1:
             continue
-        for _ in range(3):
+        max_passes = max(3, int(sub.size))
+        for _ in range(max_passes):
             runs: list[list[int]] = []
             r_start = 0
             for idx in range(1, sub.size):
@@ -820,6 +821,13 @@ def discover_morphology_states(
             silhouette_score=(
                 round(best_silhouette, 4) if best_silhouette > -1.0 else None
             ),
+            physical_deltas={
+                "area_delta_pct": 0.0,
+                "aspect_delta_pct": 0.0,
+                "solidity_delta": 0.0,
+                "centroid_shift_px": 0.0,
+                "centroid_shift_body_lengths": 0.0,
+            },
             states=[
                 {
                     "state_id": 0,
@@ -1036,9 +1044,14 @@ def observations_from_track_artifacts(
                             continue
                 if len(parsed_pts) >= 3:
                     poly = tuple(parsed_pts)
-            if art.meta.get("optical_flow_magnitude") is not None:
+            raw_flow = art.meta.get("optical_flow_magnitude")
+            if raw_flow is None:
+                raw_flow = art.meta.get("motion_index")
+            if raw_flow is not None and not isinstance(raw_flow, bool):
                 try:
-                    flow_mag = float(art.meta["optical_flow_magnitude"])
+                    cand_flow = float(raw_flow)
+                    if math.isfinite(cand_flow) and cand_flow >= 0.0:
+                        flow_mag = cand_flow
                 except Exception:
                     flow_mag = None
         bbox = (
@@ -1102,6 +1115,14 @@ def load_entity_observations_from_source(
         for ndjson_file in sorted(path.glob("*_annotations.ndjson")):
             _merge_annotation_store_file(ndjson_file, frame_records)
         for json_file in sorted(path.glob("*.json")):
+            fname_low = json_file.name.lower()
+            if (
+                fname_low.endswith("_zones.json")
+                or fname_low.endswith("_tracking_stats.json")
+                or fname_low.endswith("_manifest.json")
+                or fname_low.endswith("_calibration.json")
+            ):
+                continue
             try:
                 payload = json.loads(json_file.read_text(encoding="utf-8"))
             except Exception:
@@ -1110,8 +1131,13 @@ def load_entity_observations_from_source(
                 payload.get("shapes"), list
             ):
                 continue
+            img_path_val = payload.get("imagePath")
+            # Skip non-frame JSONs (e.g., zone definition files) that carry no imagePath
+            # and do not match a trailing frame number pattern.
+            if not img_path_val and not re.search(r"(?:^|[_-])\d+$", json_file.stem):
+                continue
             fidx = _extract_frame_number(
-                str(payload.get("imagePath") or json_file.stem),
+                str(img_path_val or json_file.stem),
                 fallback=_extract_frame_number(json_file.stem, fallback=-1),
             )
             if fidx < 0:
@@ -1174,6 +1200,8 @@ def _load_observations_from_ndjson_file(
                 continue
             if not isinstance(row, dict):
                 continue
+            if str(row.get("version") or "").strip().lower() == "opticalflow":
+                continue
             if (
                 isinstance(row.get("shapes"), list)
                 or row.get("_deleted")
@@ -1202,11 +1230,19 @@ def _load_observations_from_ndjson_file(
                 except Exception:
                     continue
                 bbox = row.get("bbox_xyxy")
-                bbox_list = (
-                    [float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])]
-                    if isinstance(bbox, list) and len(bbox) == 4
-                    else None
-                )
+                bbox_list = None
+                if isinstance(bbox, list) and len(bbox) == 4:
+                    try:
+                        parsed_bbox = [
+                            float(bbox[0]),
+                            float(bbox[1]),
+                            float(bbox[2]),
+                            float(bbox[3]),
+                        ]
+                        if all(math.isfinite(v) for v in parsed_bbox):
+                            bbox_list = parsed_bbox
+                    except (TypeError, ValueError):
+                        bbox_list = None
                 meta = (
                     dict(row.get("meta") or {})
                     if isinstance(row.get("meta"), dict)
@@ -1216,6 +1252,13 @@ def _load_observations_from_ndjson_file(
                     meta["polygon"] = row["polygon"]
                 if isinstance(row.get("points"), list) and "points" not in meta:
                     meta["points"] = row["points"]
+                if (
+                    row.get("optical_flow_magnitude") is not None
+                    and "optical_flow_magnitude" not in meta
+                ):
+                    meta["optical_flow_magnitude"] = row["optical_flow_magnitude"]
+                if row.get("motion_index") is not None and "motion_index" not in meta:
+                    meta["motion_index"] = row["motion_index"]
                 artifacts.append(
                     TrackArtifact(
                         artifact_id=str(row.get("artifact_id") or f"row_{line_no}"),
@@ -1267,6 +1310,17 @@ def _shapes_by_frame_to_observations(
                         continue
             group_id = shape.get("group_id")
             entity_id = f"{label}#{group_id}" if group_id not in (None, "") else label
+            shape_flow_mag: float | None = None
+            raw_flow_val = shape.get("optical_flow_magnitude")
+            if raw_flow_val is None:
+                raw_flow_val = shape.get("motion_index")
+            if raw_flow_val is not None and not isinstance(raw_flow_val, bool):
+                try:
+                    parsed_flow = float(raw_flow_val)
+                    if math.isfinite(parsed_flow) and parsed_flow >= 0.0:
+                        shape_flow_mag = parsed_flow
+                except (TypeError, ValueError):
+                    shape_flow_mag = None
             if shape_type == "rectangle" and len(pts) >= 2:
                 bbox = (
                     min(pts[0][0], pts[1][0]),
@@ -1279,6 +1333,7 @@ def _shapes_by_frame_to_observations(
                         entity_id=entity_id,
                         frame_index=int(fidx),
                         bbox_xyxy=bbox,
+                        optical_flow_magnitude=shape_flow_mag,
                     )
                 )
             elif len(pts) >= 3:
@@ -1287,6 +1342,7 @@ def _shapes_by_frame_to_observations(
                         entity_id=entity_id,
                         frame_index=int(fidx),
                         polygon=tuple(pts),
+                        optical_flow_magnitude=shape_flow_mag,
                     )
                 )
     return {
@@ -1295,7 +1351,14 @@ def _shapes_by_frame_to_observations(
 
 
 def _extract_frame_number(text: str, *, fallback: int = 0) -> int:
-    matches = _FRAME_NUM_RE.findall(str(text or ""))
+    raw = str(text or "").strip()
+    if raw:
+        # Strip file extension (e.g. '.jp2', '.mp4') so extension digits are never
+        # mistaken for the frame number.
+        p = Path(raw)
+        if p.suffix and re.fullmatch(r"\.[A-Za-z0-9]{1,5}", p.suffix):
+            raw = p.stem
+    matches = _FRAME_NUM_RE.findall(raw)
     if not matches:
         return int(fallback)
     return int(matches[-1])

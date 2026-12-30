@@ -592,7 +592,9 @@ class PlanarCalibration:
             )
         xs = pts[:, 0]
         ys = pts[:, 1]
-        # Solve 2*cx*x + 2*cy*y + c = x^2 + y^2
+        if camera_matrix is not None and dist_coeffs is not None:
+            xs, ys = _undistort_xy_with_intrinsics(xs, ys, camera_matrix, dist_coeffs)
+        # Solve 2*cx*x + 2*cy*y + c = x^2 + y^2 in undistorted pinhole coordinates
         a_mat = np.column_stack(
             [2.0 * xs, 2.0 * ys, np.ones(len(pts), dtype=np.float64)]
         )
@@ -609,16 +611,19 @@ class PlanarCalibration:
             raise CalibrationError(
                 "Fitted circle radius is non-positive or degenerate."
             )
-        return cls.from_circle_diameter(
+        # Already undistorted above: construct ideal homography first, then attach lens intrinsics
+        # so cardinal rim points are not double-undistorted by from_correspondences().
+        cal = cls.from_circle_diameter(
             (cx, cy),
             math.sqrt(r2),
             diameter_cm,
             origin_at_center=origin_at_center,
             unit=unit,
             source=source,
-            camera_matrix=camera_matrix,
-            dist_coeffs=dist_coeffs,
         )
+        if camera_matrix is not None and dist_coeffs is not None:
+            cal = cal.with_lens_distortion(camera_matrix, dist_coeffs)
+        return cal
 
     @classmethod
     def load(

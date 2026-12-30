@@ -442,8 +442,31 @@ def read_pose_from_tracking_csv(
         tid_prefix="track",
     )
 
-    by_frame: Dict[int, Dict[str, PoseInstance]] = {}
-    slot_priority: Dict[Tuple[int, str, str], Tuple[bool, float]] = {}
+    by_frame: Dict[int, Dict[Tuple[str, Optional[int]], PoseInstance]] = {}
+    slot_priority: Dict[
+        Tuple[int, Tuple[str, Optional[int]], str], Tuple[bool, float]
+    ] = {}
+
+    # Track whether a given (frame, instance_name) has multiple distinct non-None track IDs
+    # so same-class multi-animal tracks (e.g. "mouse" tid=1 & tid=2) stay separated while
+    # single-animal rows with mixed tid/None still merge cleanly.
+    tids_per_frame_inst: Dict[Tuple[int, str], set[int]] = {}
+    for idx, r in enumerate(filtered_rows):
+        fidx = r["frame_index"]
+        raw_name = r["raw_name"]
+        tid = r["tid"]
+        if tid is None:
+            continue
+        if idx in explicit_pairs:
+            cand_inst = explicit_pairs[idx][0]
+        elif raw_name in known_parents:
+            cand_inst = raw_name
+        else:
+            cand_inst = entity_plan.get(
+                (raw_name, tid),
+                (f"track_{tid}", raw_name),
+            )[0]
+        tids_per_frame_inst.setdefault((fidx, cand_inst), set()).add(int(tid))
 
     for idx, r in enumerate(filtered_rows):
         fidx = r["frame_index"]
@@ -461,8 +484,14 @@ def read_pose_from_tracking_csv(
                 (f"track_{tid}" if tid is not None else default_instance, raw_name),
             )
 
+        multi_tid = len(tids_per_frame_inst.get((fidx, inst_name), ())) > 1
+        inst_key: Tuple[str, Optional[int]] = (
+            (inst_name, int(tid) if tid is not None else None)
+            if multi_tid
+            else (inst_name, None)
+        )
         frame_map = by_frame.setdefault(fidx, {})
-        inst_obj = frame_map.get(inst_name)
+        inst_obj = frame_map.get(inst_key)
         if inst_obj is None:
             inst_obj = PoseInstance(
                 instance_name=inst_name,
@@ -470,11 +499,11 @@ def read_pose_from_tracking_csv(
                 track_id=tid,
                 is_predicted=True,
             )
-            frame_map[inst_name] = inst_obj
+            frame_map[inst_key] = inst_obj
         elif inst_obj.track_id is None and tid is not None:
             inst_obj.track_id = tid
 
-        slot = (fidx, inst_name, kp_name)
+        slot = (fidx, inst_key, kp_name)
         new_is_pt = bool(r["is_point_row"] is True)
         new_score = float(r["score"]) if r["score"] is not None else -1.0
         prev = slot_priority.get(slot)

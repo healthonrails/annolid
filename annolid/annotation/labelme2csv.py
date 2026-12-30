@@ -1,4 +1,5 @@
 import csv
+import math
 import os
 import re
 import shutil
@@ -375,18 +376,30 @@ def _shape_score(shape) -> float:
 
 def _extract_shape_motion_index(shape: dict) -> float:
     motion_index = shape.get("motion_index")
+    if isinstance(motion_index, bool) or (
+        isinstance(motion_index, str) and not motion_index.strip()
+    ):
+        motion_index = None
     if motion_index is None:
-        description = shape.get("description") or ""
-        match = re.search(r"motion_index\s*[:=]\s*([-0-9.eE]+)", description)
+        description = str(shape.get("description") or "")
+        match = re.search(
+            r"motion_index\s*[:=]\s*([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?)",
+            description,
+        )
         if match:
             try:
                 motion_index = float(match.group(1))
             except ValueError:
                 motion_index = None
+    if motion_index is None:
+        return -1
     try:
-        return float(motion_index) if motion_index is not None else -1
+        value = float(motion_index)
     except (TypeError, ValueError):
         return -1
+    if not math.isfinite(value):
+        return -1
+    return value
 
 
 def _inspect_existing_tracked_csv(

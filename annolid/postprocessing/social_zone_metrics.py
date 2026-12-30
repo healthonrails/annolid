@@ -257,7 +257,7 @@ def build_anchor_dataframe(
         kp_df = keypoint_df.copy()
         df = df.merge(kp_df, on=["frame_number", "instance_name"], how="left")
 
-        for keypoint_name in anchor_priority:
+        for keypoint_name in reversed(anchor_priority):
             x_col = f"{keypoint_name}_x"
             y_col = f"{keypoint_name}_y"
             if x_col not in df.columns or y_col not in df.columns:

@@ -50,12 +50,24 @@ def _load_tracking_csv(csv_path: Path, video_name: str) -> Optional[pd.DataFrame
         return None
 
 
+def _sanitize_motion_index(value: object) -> float:
+    if value is None or isinstance(value, bool):
+        return 0.0
+    try:
+        val = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if not np.isfinite(val) or val < 0.0:
+        return 0.0
+    return val
+
+
 def resolve_motion_indices(
     df_track: Optional[pd.DataFrame],
     frame_number: Optional[int],
     video_name: str,
 ) -> Tuple[float, float]:
-    """Look up motion indices for intruder and resident for a given frame."""
+    """Look up finite non-negative motion indices for intruder and resident on a frame."""
     if df_track is None or frame_number is None:
         return 0.0, 0.0
 
@@ -73,14 +85,14 @@ def resolve_motion_indices(
     def _lookup(instance: str) -> float:
         instance_rows = rows[rows["instance_name"] == instance]
         if instance_rows.empty:
-            logger.warning(
+            logger.debug(
                 "Motion index for '%s' not found for frame %s in video '%s'",
                 instance,
                 frame_number,
                 video_name,
             )
             return 0.0
-        return float(instance_rows.iloc[0].get("motion_index", 0) or 0)
+        return _sanitize_motion_index(instance_rows.iloc[0].get("motion_index", 0.0))
 
     return _lookup("intruder"), _lookup("resident")
 

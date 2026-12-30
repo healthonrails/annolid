@@ -807,7 +807,9 @@ def _extract_video_frames(
     return mapping, sizes
 
 
-def _normalize_sleap_tracks_array(tracks: np.ndarray, n_nodes: int) -> np.ndarray:
+def _normalize_sleap_tracks_array(
+    tracks: np.ndarray, n_nodes: int, *, n_tracks: Optional[int] = None
+) -> np.ndarray:
     """Normalize SLEAP Analysis HDF5 ``/tracks`` to shape ``(n_frames, n_tracks, n_nodes, 2)``."""
     arr = np.asarray(tracks, dtype=np.float64)
     if arr.ndim == 3:
@@ -821,6 +823,19 @@ def _normalize_sleap_tracks_array(tracks: np.ndarray, n_nodes: int) -> np.ndarra
         )
     if arr.ndim != 4:
         raise ValueError(f"Expected 4D SLEAP /tracks array, got shape {arr.shape}.")
+
+    # Disambiguate when both axis 1 and axis 3 equal 2 (e.g., 2-animal row-major
+    # layout (n_frames, n_tracks=2, n_nodes, 2) vs standard (n_tracks, 2, n_nodes, n_frames)).
+    if arr.shape[1] == 2 and arr.shape[3] == 2 and arr.shape[2] == n_nodes:
+        if n_tracks is not None:
+            if arr.shape[1] == n_tracks and arr.shape[0] != n_tracks:
+                return arr
+            if arr.shape[0] == n_tracks and arr.shape[1] != n_tracks:
+                return np.transpose(arr, (3, 0, 2, 1))
+        if arr.shape[0] > arr.shape[3]:
+            return arr
+        return np.transpose(arr, (3, 0, 2, 1))
+
     # Standard SLEAP analysis HDF5 layout: (n_tracks, 2, n_nodes, n_frames)
     if arr.shape[1] == 2 and arr.shape[2] == n_nodes:
         return np.transpose(arr, (3, 0, 2, 1))
@@ -893,14 +908,19 @@ def read_sleap_analysis_h5(
             _decode_str(v) or f"node_{i}" for i, v in enumerate(h5["node_names"][:])
         ]
         n_nodes = len(node_names)
-        tracks_ftn2 = _normalize_sleap_tracks_array(h5["tracks"][:], n_nodes)
+        raw_track_names = (
+            [_decode_str(v) or f"track_{i}" for i, v in enumerate(h5["track_names"][:])]
+            if "track_names" in h5
+            else None
+        )
+        hint_n_tracks = len(raw_track_names) if raw_track_names else None
+        tracks_ftn2 = _normalize_sleap_tracks_array(
+            h5["tracks"][:], n_nodes, n_tracks=hint_n_tracks
+        )
         n_frames, n_tracks, _, _ = tracks_ftn2.shape
 
-        if "track_names" in h5:
-            track_names = [
-                _decode_str(v) or f"track_{i}"
-                for i, v in enumerate(h5["track_names"][:])
-            ]
+        if raw_track_names is not None:
+            track_names = list(raw_track_names)
         else:
             track_names = [f"track_{i}" for i in range(n_tracks)]
         while len(track_names) < n_tracks:

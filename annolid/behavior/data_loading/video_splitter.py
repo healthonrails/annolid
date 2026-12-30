@@ -50,29 +50,47 @@ def parse_behavior_events(csv_path):
 
 def find_gaps(start_events, stop_events, video_duration, gap_duration):
     """Finds gaps between behavior events to sample as 'Others'."""
-    gaps = []
-    last_end_time = 0
-    remaining_stops = list(stop_events)
-
-    for start_event in start_events:
-        start_time = start_event["time"]
-        if start_time - last_end_time >= gap_duration:
-            gaps.append((last_end_time, start_time))
-
+    remaining_stops = sorted(list(stop_events), key=lambda s: float(s["time"]))
+    ordered_starts = sorted(list(start_events), key=lambda s: float(s["time"]))
+    intervals: list[tuple[float, float]] = []
+    for start_event in ordered_starts:
+        start_time = float(start_event["time"])
         matching_stop = next(
             (
                 s
                 for s in remaining_stops
-                if s["behavior"] == start_event["behavior"] and s["time"] > start_time
+                if s["behavior"] == start_event["behavior"]
+                and float(s["time"]) > start_time
             ),
             None,
         )
-        if matching_stop:
-            last_end_time = matching_stop["time"]
+        if matching_stop is not None:
+            end_time = float(matching_stop["time"])
             remaining_stops.remove(matching_stop)
+            intervals.append(
+                (max(0.0, start_time), min(float(video_duration), end_time))
+            )
 
-    if video_duration - last_end_time >= gap_duration:
-        gaps.append((last_end_time, video_duration))
+    # Merge overlapping active spans so an earlier-ending nested event never
+    # creates a false 'Others' gap inside a longer ongoing behavior.
+    merged: list[tuple[float, float]] = []
+    for s_t, e_t in sorted(intervals):
+        if e_t <= s_t:
+            continue
+        if merged and s_t <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e_t))
+        else:
+            merged.append((s_t, e_t))
+
+    gaps = []
+    last_end_time = 0.0
+    for s_t, e_t in merged:
+        if s_t - last_end_time >= gap_duration:
+            gaps.append((last_end_time, s_t))
+        last_end_time = max(last_end_time, e_t)
+
+    if float(video_duration) - last_end_time >= gap_duration:
+        gaps.append((last_end_time, float(video_duration)))
 
     return gaps
 

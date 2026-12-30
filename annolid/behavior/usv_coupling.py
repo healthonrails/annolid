@@ -868,8 +868,15 @@ def detect_usv_calls_whisperseg_onnx(
     outputs = session.run(None, {inp.name: tensor})
     raw_out = np.asarray(outputs[0], dtype=np.float64)
     if raw_out.ndim == 3:
-        # (batch, classes, time) -> take foreground/max call probability
-        probs = np.max(raw_out[0], axis=0)
+        sample_out = raw_out[0]
+        # Disambiguate (n_classes, time) vs (time, n_classes) layouts.
+        # Class 0 is background in multiclass vocalization models; aggregate foreground classes only.
+        if sample_out.shape[0] <= sample_out.shape[1]:
+            fg = sample_out[1:] if sample_out.shape[0] > 1 else sample_out
+            probs = np.max(fg, axis=0)
+        else:
+            fg = sample_out[:, 1:] if sample_out.shape[1] > 1 else sample_out
+            probs = np.max(fg, axis=1)
     elif raw_out.ndim == 2:
         probs = raw_out[0]
     else:

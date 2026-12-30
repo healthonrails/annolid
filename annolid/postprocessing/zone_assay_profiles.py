@@ -531,20 +531,31 @@ def compute_assay_indices(
         }
 
     if name == "y_maze":
-        arm_labels = {
+        hub_labels = {
             lbl
             for lbl in all_labels
-            if not ({"center", "centre", "hub", "junction"} & _label_tokens(lbl))
+            if {"center", "centre", "hub", "junction"} & _label_tokens(lbl)
         }
+        arm_labels = {lbl for lbl in all_labels if lbl not in hub_labels}
         ordered_segs = sorted(
-            (s for s in segments if getattr(s, "zone_label", "") in arm_labels),
+            (
+                s
+                for s in segments
+                if getattr(s, "zone_label", "") in arm_labels
+                or getattr(s, "zone_label", "") in hub_labels
+            ),
             key=lambda s: (int(s.start_frame), int(s.end_frame)),
         )
         arm_seq: list[str] = []
+        visited_hub_since_last_arm = False
         for seg in ordered_segs:
             z = str(seg.zone_label)
-            if not arm_seq or arm_seq[-1] != z:
+            if z in hub_labels:
+                visited_hub_since_last_arm = True
+                continue
+            if not arm_seq or arm_seq[-1] != z or visited_hub_since_last_arm:
                 arm_seq.append(z)
+            visited_hub_since_last_arm = False
         n_entries = len(arm_seq)
         valid_triplets = max(0, n_entries - 2)
         alternations = sum(
@@ -1083,6 +1094,7 @@ def compute_epm_head_dip_and_sap(
     body_xy: Sequence[tuple[float, float] | None],
     *,
     open_arm_polygons: Sequence[Any],
+    center_polygons: Sequence[Any] = (),
     body_elongation: Sequence[float] | None = None,
     sap_elongation_threshold: float = 1.65,
     sap_max_speed_px_per_frame: float = 3.0,
@@ -1101,6 +1113,12 @@ def compute_epm_head_dip_and_sap(
     def _in_open_arms(x: float, y: float) -> bool:
         pt = Point(x, y)
         return any(poly.covers(pt) for poly in open_arm_polygons)
+
+    def _in_center(x: float, y: float) -> bool:
+        if not center_polygons:
+            return False
+        pt = Point(x, y)
+        return any(poly.covers(pt) for poly in center_polygons)
 
     prev_body: tuple[float, float] | None = None
     for i in range(n):
@@ -1121,8 +1139,9 @@ def compute_epm_head_dip_and_sap(
             continue
         body_in_open = _in_open_arms(bx, by)
         nose_in_open = _in_open_arms(nx, ny)
-        # Head-dip: body inside open arm while nose leans outside open-arm boundary
-        if body_in_open and not nose_in_open:
+        # Head-dip: body inside open arm while nose leans outside open-arm edge
+        # (excluding normal returns where the nose enters the center hub).
+        if body_in_open and not nose_in_open and not _in_center(nx, ny):
             head_dip_frames.append(i)
 
         # Stretch-attend posture (SAP): elongated posture at low locomotor speed

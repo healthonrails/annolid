@@ -829,7 +829,10 @@ def analyze_pose_kinematics(
     if isinstance(calibration, PlanarCalibration):
         planar_cal = calibration
     elif calibration is not None:
-        planar_cal = resolve_planar_calibration(calibration)
+        planar_cal = resolve_planar_calibration(
+            calibration=calibration,
+            px_per_cm=px_per_cm,
+        )
 
     eff_ppc = (
         float(px_per_cm)
@@ -838,6 +841,18 @@ def analyze_pose_kinematics(
         and float(px_per_cm) > 0.0
         else None
     )
+    if eff_ppc is None and planar_cal is not None:
+        cal_ppc = getattr(
+            planar_cal,
+            "px_per_cm_nominal",
+            getattr(planar_cal, "px_per_cm", None),
+        )
+        if (
+            cal_ppc is not None
+            and math.isfinite(float(cal_ppc))
+            and float(cal_ppc) > 0.0
+        ):
+            eff_ppc = float(cal_ppc)
     has_cal = planar_cal is not None or eff_ppc is not None
 
     keypoints = list(schema.keypoints or dataset.resolved_keypoints())

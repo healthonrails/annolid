@@ -11,20 +11,21 @@ import math
 import os
 from pathlib import Path
 import re
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 import numpy as np
-import pandas as pd
 
-try:
-    from scipy.signal import savgol_filter as _savgol_filter
-except Exception:  # pragma: no cover - optional scientific dependency
-    _savgol_filter = None  # type: ignore[assignment]
-
-try:
-    import matplotlib.pyplot as plt
-except Exception:  # pragma: no cover - optional plotting dependency
-    plt = None  # type: ignore[assignment]
+if TYPE_CHECKING:
+    import pandas as pd
 
 from annolid.core.media.timing import (
     FrameTimestamps,
@@ -40,13 +41,55 @@ from annolid.utils.annotation_store import (
     AnnotationStoreError,
     load_labelme_json,
 )
-from annolid.utils.atomic_io import atomic_write_json, atomic_write_text
+from annolid.utils.atomic_io import (
+    atomic_write_dataframe_csv,
+    atomic_write_file,
+    atomic_write_json,
+    atomic_write_text,
+)
 from annolid.utils.body_part_shapes import (
     is_anatomical_body_part_label,
     is_body_part_shape_payload,
     split_body_part_csv_instance_name,
 )
 from annolid.utils.zone_shapes import is_zone_shape_payload
+
+_SAVGOL_UNSET = object()
+_savgol_filter: Any = _SAVGOL_UNSET
+
+_PLT_UNSET = object()
+plt: Any = _PLT_UNSET
+
+
+def _require_pandas():
+    import pandas as pd_mod
+
+    return pd_mod
+
+
+def _get_savgol_filter():
+    global _savgol_filter
+    if _savgol_filter is _SAVGOL_UNSET:
+        try:
+            from scipy.signal import savgol_filter as _sf
+
+            _savgol_filter = _sf
+        except Exception:  # pragma: no cover - optional scientific dependency
+            _savgol_filter = None
+    return _savgol_filter
+
+
+def _get_pyplot():
+    global plt
+    if plt is _PLT_UNSET:
+        try:
+            import matplotlib.pyplot as _plt
+
+            plt = _plt
+        except Exception:  # pragma: no cover - optional plotting dependency
+            plt = None
+    return plt
+
 
 __all__ = [
     "CalibrationError",
@@ -340,6 +383,7 @@ def _probe_video_fps_and_frames(
 ) -> Tuple[Optional[float], Optional[int]]:
     if not video_path.is_file():
         return None, None
+    cap = None
     try:
         import cv2
 
@@ -348,10 +392,14 @@ def _probe_video_fps_and_frames(
             return None, None
         fps_val = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
         fc_val = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-        cap.release()
-        return (fps_val if fps_val > 0 else None), (fc_val if fc_val > 0 else None)
+        return (fps_val if (math.isfinite(fps_val) and fps_val > 0.0) else None), (
+            fc_val if fc_val > 0 else None
+        )
     except Exception:
         return None, None
+    finally:
+        if cap is not None:
+            cap.release()
 
 
 def _resolve_kinematics_source(
@@ -373,7 +421,7 @@ def _resolve_kinematics_source(
     suffix = source_path.suffix.lower()
     if suffix == ".csv":
         stem = source_path.stem
-        for tag in ("_tracked", "_tracking"):
+        for tag in ("_tracked", "_tracking", "_motion"):
             if stem.endswith(tag):
                 base = stem[: -len(tag)]
                 for ext in (".mp4", ".avi", ".mov", ".mkv"):
@@ -396,6 +444,7 @@ def _resolve_kinematics_source(
 
 
 def _load_observations_from_csv(csv_path: Path) -> pd.DataFrame:
+    pd = _require_pandas()
     df = pd.read_csv(csv_path)
     if "frame_number" not in df.columns and "Unnamed: 0" in df.columns:
         df = df.rename(columns={"Unnamed: 0": "frame_number"})
@@ -457,7 +506,14 @@ def _load_observations_from_csv(csv_path: Path) -> pd.DataFrame:
     else:
         work["motion_index"] = np.nan
 
-    work = work.dropna(subset=["frame", "x", "y"])
+    finite_core = (
+        np.isfinite(work["frame"].to_numpy(dtype=np.float64))
+        & np.isfinite(work["x"].to_numpy(dtype=np.float64))
+        & np.isfinite(work["y"].to_numpy(dtype=np.float64))
+    )
+    work = work.loc[finite_core].copy()
+    area_arr = work["area"].to_numpy(dtype=np.float64)
+    work["area"] = np.where(np.isfinite(area_arr) & (area_arr >= 0.0), area_arr, 0.0)
     work = work[work["instance"] != ""].copy()
     if work.empty:
         return work
@@ -502,6 +558,7 @@ def _load_observations_from_csv(csv_path: Path) -> pd.DataFrame:
 
 
 def _load_observations_from_labelme_dir(folder: Path) -> pd.DataFrame:
+    pd = _require_pandas()
     frame_paths: Dict[int, Path] = {}
     for name in sorted(os.listdir(folder)):
         if not name.lower().endswith(".json"):
@@ -543,6 +600,15 @@ def _load_observations_from_labelme_dir(folder: Path) -> pd.DataFrame:
             if geom is None:
                 continue
             cx, cy, area = geom
+            raw_mi = sh.get("motion_index")
+            mi_val = np.nan
+            if raw_mi is not None and not isinstance(raw_mi, bool):
+                try:
+                    parsed_mi = float(raw_mi)
+                    if math.isfinite(parsed_mi) and parsed_mi >= 0.0:
+                        mi_val = parsed_mi
+                except (TypeError, ValueError):
+                    mi_val = np.nan
             rows.append(
                 {
                     "frame": int(fnum),
@@ -550,7 +616,7 @@ def _load_observations_from_labelme_dir(folder: Path) -> pd.DataFrame:
                     "x": cx,
                     "y": cy,
                     "area": area,
-                    "motion_index": np.nan,
+                    "motion_index": mi_val,
                 }
             )
     if not rows:
@@ -575,6 +641,7 @@ def _extract_contiguous_bouts(
     max_gap_frames: int = 1,
     partner: Optional[str] = None,
     prefer_min_for_anchor: bool = False,
+    frame_ts: Optional[FrameTimestamps] = None,
 ) -> List[KinematicsBout]:
     idx_active = np.flatnonzero(mask)
     if len(idx_active) == 0:
@@ -604,6 +671,17 @@ def _extract_contiguous_bouts(
                 peak_v = float(np.max(finite))
                 rel = int(np.nanargmax(seg_vals))
             anchor_f = int(frames[i0 + rel])
+        if frame_ts is not None:
+            start_s = float(frame_ts.time_for_frame(f0, fallback_fps=fps))
+            t_last = float(frame_ts.time_for_frame(f1, fallback_fps=fps))
+            t_next = float(frame_ts.time_for_frame(f1 + 1, fallback_fps=fps))
+            tail_dt = (t_next - t_last) if (t_next > t_last) else (1.0 / fps)
+            end_s = t_last + tail_dt
+            duration_s = max(1.0 / fps, end_s - start_s)
+        else:
+            start_s = float(f0) / fps
+            end_s = float(f1 + 1) / fps
+            duration_s = float(span_frames) / fps
         bouts.append(
             KinematicsBout(
                 instance=instance,
@@ -612,9 +690,9 @@ def _extract_contiguous_bouts(
                 start_frame=f0,
                 end_frame=f1,
                 anchor_frame=anchor_f,
-                start_s=float(f0) / fps,
-                end_s=float(f1 + 1) / fps,
-                duration_s=float(span_frames) / fps,
+                start_s=start_s,
+                end_s=end_s,
+                duration_s=duration_s,
                 peak_value=peak_v,
                 mean_value=mean_v,
             )
@@ -634,9 +712,10 @@ def _extract_contiguous_bouts(
 
 def _savgol_smooth_1d(arr: np.ndarray, win: int, polyorder: int) -> np.ndarray:
     """Apply Savitzky-Golay 1D smoothing with polynomial boundary fitting (SciPy-optional)."""
-    if _savgol_filter is not None:
+    sf = _get_savgol_filter()
+    if sf is not None:
         return np.asarray(
-            _savgol_filter(arr, window_length=win, polyorder=polyorder),
+            sf(arr, window_length=win, polyorder=polyorder),
             dtype=np.float64,
         )
     half = win // 2
@@ -678,30 +757,22 @@ def _resolve_kinematics_thresholds(
     eff_fps: float,
 ) -> Tuple[Optional[float], float, float, int]:
     """Resolve effective freezing/resting speed thresholds and min freeze frame count."""
+    thresh_val = (
+        float(freeze_speed_threshold)
+        if freeze_speed_threshold is not None
+        else float("nan")
+    )
+    has_valid_thresh = math.isfinite(thresh_val) and thresh_val >= 0.0
     if plan_cal is not None:
-        eff_freeze_cm_s: Optional[float] = (
-            float(freeze_speed_threshold)
-            if (
-                freeze_speed_threshold is not None
-                and float(freeze_speed_threshold) >= 0
-            )
-            else 1.0
-        )
+        eff_freeze_cm_s: Optional[float] = thresh_val if has_valid_thresh else 1.0
         eff_freeze_px_s = eff_freeze_cm_s * plan_cal.px_per_cm_nominal
     else:
         eff_freeze_cm_s = None
-        eff_freeze_px_s = (
-            float(freeze_speed_threshold)
-            if (
-                freeze_speed_threshold is not None
-                and float(freeze_speed_threshold) >= 0
-            )
-            else 15.0
-        )
+        eff_freeze_px_s = thresh_val if has_valid_thresh else 15.0
     resting_px_s = eff_freeze_px_s * 2.0
-    min_freeze_frames = max(
-        1, int(round(max(0.0, float(min_freeze_duration_s)) * eff_fps))
-    )
+    min_dur_raw = float(min_freeze_duration_s)
+    min_dur_safe = max(0.0, min_dur_raw) if math.isfinite(min_dur_raw) else 0.5
+    min_freeze_frames = max(1, int(round(min_dur_safe * eff_fps)))
     return eff_freeze_cm_s, eff_freeze_px_s, resting_px_s, min_freeze_frames
 
 
@@ -723,8 +794,10 @@ def _analyze_single_instance_kinematics(
     List[KinematicsBout],
     List[Tuple[int, float, float, float]],
     pd.Series,
+    Dict[str, np.ndarray],
 ]:
-    """Compute kinematics summary, activity bouts, trajectory, and speed series for one instance."""
+    """Compute kinematics summary, activity bouts, trajectory, speed series, and epoch series for one instance."""
+    pd = _require_pandas()
     frames = grp["frame"].to_numpy(dtype=np.int64)
     xs = grp["x"].to_numpy(dtype=np.float64)
     ys = grp["y"].to_numpy(dtype=np.float64)
@@ -864,7 +937,7 @@ def _analyze_single_instance_kinematics(
 
     freeze_bouts = _extract_contiguous_bouts(
         frames,
-        speeds_px_s,
+        speeds_cm_s if speeds_cm_s is not None else speeds_px_s,
         is_freezing_raw,
         instance=inst_name,
         bout_type="freezing",
@@ -872,6 +945,7 @@ def _analyze_single_instance_kinematics(
         min_frames=min_freeze_frames,
         max_gap_frames=2,
         prefer_min_for_anchor=True,
+        frame_ts=frame_ts,
     )
     freeze_frame_set: set[int] = set()
     for fb in freeze_bouts:
@@ -884,9 +958,12 @@ def _analyze_single_instance_kinematics(
     if frame_ts is not None and n_obs >= 2:
         t_obs = frame_ts.time_for_frames(frames, fallback_fps=eff_fps)
         dur_s = max(float(t_obs[-1] - t_obs[0]) + (1.0 / eff_fps), 1.0 / eff_fps)
-        step_dt = np.empty(n_obs, dtype=np.float64)
-        step_dt[0] = 1.0 / eff_fps
-        step_dt[1:] = np.maximum(np.diff(t_obs), 1.0 / eff_fps)
+        step_dt = np.full(n_obs, 1.0 / eff_fps, dtype=np.float64)
+        raw_dt = np.diff(t_obs)
+        # Gate VFR step durations by valid_step so unobserved tracking gaps are never
+        # credited as freezing time, while preserving high-FPS intervals cleanly.
+        gap_ok = valid_step & np.isfinite(raw_dt) & (raw_dt > 0.0)
+        step_dt[1:] = np.where(gap_ok, raw_dt, 1.0 / eff_fps)
         freeze_s = min(dur_s, float(np.sum(step_dt[freeze_mask])))
     else:
         dur_s = float(n_obs) / eff_fps
@@ -921,13 +998,14 @@ def _analyze_single_instance_kinematics(
 
     high_bouts = _extract_contiguous_bouts(
         frames,
-        speeds_px_s,
+        speeds_cm_s if speeds_cm_s is not None else speeds_px_s,
         high_mask,
         instance=inst_name,
         bout_type="high_activity",
         fps=eff_fps,
         min_frames=max(1, int(round(0.2 * eff_fps))),
         max_gap_frames=2,
+        frame_ts=frame_ts,
     )
 
     mod_mask = eval_mask & (~freeze_mask) & (~rest_mask) & (~high_mask)
@@ -1037,8 +1115,10 @@ def _analyze_pairwise_kinematics(
     eff_fps: float,
     plan_cal: Optional[PlanarCalibration],
     close_contact_distance_px: float,
+    frame_ts: Optional[FrameTimestamps] = None,
 ) -> Tuple[List[PairwiseKinematicsRow], List[KinematicsBout]]:
     """Compute inter-animal distance, close-contact bouts, and speed correlation."""
+    pd = _require_pandas()
     pairwise_rows: List[PairwiseKinematicsRow] = []
     contact_bouts_all: List[KinematicsBout] = []
     by_inst_df = {
@@ -1077,7 +1157,7 @@ def _analyze_pairwise_kinematics(
             mean_d_cm = None
         contact_bouts = _extract_contiguous_bouts(
             p_frames,
-            dists,
+            dists_cm_arr if plan_cal is not None else dists,
             close_mask,
             instance=inst_a,
             partner=inst_b,
@@ -1086,9 +1166,23 @@ def _analyze_pairwise_kinematics(
             min_frames=max(1, int(round(0.1 * eff_fps))),
             max_gap_frames=2,
             prefer_min_for_anchor=True,
+            frame_ts=frame_ts,
         )
         contact_bouts_all.extend(contact_bouts)
         close_frames = int(np.sum(close_mask))
+        if frame_ts is not None and len(p_frames) >= 2:
+            p_ts = frame_ts.time_for_frames(p_frames, fallback_fps=eff_fps)
+            p_dt = np.full(len(p_frames), 1.0 / eff_fps, dtype=np.float64)
+            raw_p_dt = np.diff(p_ts)
+            p_gap_ok = (
+                (np.diff(p_frames) <= max(5.0, eff_fps))
+                & np.isfinite(raw_p_dt)
+                & (raw_p_dt > 0.0)
+            )
+            p_dt[1:] = np.where(p_gap_ok, raw_p_dt, 1.0 / eff_fps)
+            close_seconds = float(np.sum(p_dt[close_mask]))
+        else:
+            close_seconds = float(close_frames) / eff_fps
 
         vel_corr: Optional[float] = None
         sa = speed_series_by_inst.get(inst_a)
@@ -1117,7 +1211,7 @@ def _analyze_pairwise_kinematics(
                 min_distance_cm=min_d_cm,
                 mean_distance_cm=mean_d_cm,
                 close_contact_frames=close_frames,
-                close_contact_seconds=float(close_frames) / eff_fps,
+                close_contact_seconds=close_seconds,
                 close_contact_bouts=len(contact_bouts),
                 velocity_correlation=vel_corr,
                 close_contact_percent=(
@@ -1157,13 +1251,16 @@ def analyze_kinematics(
         if video_path is not None
         else (None, None)
     )
+    fps_override = float(fps) if fps is not None else float("nan")
     eff_fps = (
-        float(fps)
-        if (fps is not None and float(fps) > 0)
+        fps_override
+        if (math.isfinite(fps_override) and fps_override > 0.0)
         else (
             frame_ts.effective_fps() if frame_ts is not None else (probed_fps or 30.0)
         )
     )
+    if not math.isfinite(eff_fps) or eff_fps <= 0.0:
+        eff_fps = 30.0
     timing_diag = frame_ts.timing_diagnostics() if frame_ts is not None else None
     if timing_diag is not None and frame_ts is not None:
         timing_diag["source_format"] = frame_ts.source_format
@@ -1242,6 +1339,7 @@ def analyze_kinematics(
         eff_fps=eff_fps,
         plan_cal=plan_cal,
         close_contact_distance_px=close_contact_distance_px,
+        frame_ts=frame_ts,
     )
     all_bouts.extend(contact_bouts)
     all_bouts.sort(key=lambda b: (b.start_frame, b.end_frame, b.instance, b.bout_type))
@@ -1436,64 +1534,77 @@ def _render_kinematics_svg_plots(
     return plots
 
 
+def _save_figure_atomically(fig: Any, output_path: Path, *, dpi: int = 160) -> Path:
+    with atomic_write_file(output_path, mode="wb") as handle:
+        fig.savefig(handle, format="png", dpi=dpi)
+    return output_path
+
+
 def _render_kinematics_plots(
     report: KinematicsReport, output_dir: Path
 ) -> Dict[str, str]:
     if not report.instances:
         return {}
-    if plt is None:
+    plot_lib = _get_pyplot()
+    if plot_lib is None:
         return _render_kinematics_svg_plots(report, output_dir)
     plots: Dict[str, str] = {}
 
     # 1. Trajectory map
     if report.trajectories:
-        fig, ax = plt.subplots(figsize=(7, 6))
-        for inst_name, pts in sorted(report.trajectories.items()):
-            if not pts:
-                continue
-            xs = [p[1] for p in pts]
-            ys = [p[2] for p in pts]
-            ax.plot(xs, ys, linewidth=1.3, alpha=0.85, label=inst_name)
-            ax.scatter([xs[0]], [ys[0]], s=28, marker="o")
-        ax.invert_yaxis()
-        ax.set_aspect("equal", adjustable="datalim")
-        ax.set_title("Tracked Trajectories")
-        ax.set_xlabel("X (px)")
-        ax.set_ylabel("Y (px)")
-        ax.grid(True, alpha=0.25)
-        ax.legend(loc="best", fontsize=9)
-        fig.tight_layout()
-        traj_path = output_dir / "kinematics_trajectories.png"
-        fig.savefig(traj_path, dpi=160)
-        plt.close(fig)
-        plots["trajectory_plot"] = str(traj_path)
+        fig, ax = plot_lib.subplots(figsize=(7, 6))
+        try:
+            for inst_name, pts in sorted(report.trajectories.items()):
+                if not pts:
+                    continue
+                xs = [p[1] for p in pts]
+                ys = [p[2] for p in pts]
+                ax.plot(xs, ys, linewidth=1.3, alpha=0.85, label=inst_name)
+                ax.scatter([xs[0]], [ys[0]], s=28, marker="o")
+            ax.invert_yaxis()
+            ax.set_aspect("equal", adjustable="datalim")
+            ax.set_title("Tracked Trajectories")
+            ax.set_xlabel("X (px)")
+            ax.set_ylabel("Y (px)")
+            ax.grid(True, alpha=0.25)
+            ax.legend(loc="best", fontsize=9)
+            fig.tight_layout()
+            traj_path = output_dir / "kinematics_trajectories.png"
+            _save_figure_atomically(fig, traj_path, dpi=160)
+            plots["trajectory_plot"] = str(traj_path)
+        finally:
+            plot_lib.close(fig)
 
     # 2. Activity state stacked bar chart
-    fig2, ax2 = plt.subplots(figsize=(8, 4.5))
-    names = [r.instance for r in report.instances]
-    f_vals = np.asarray([r.freezing_percent for r in report.instances])
-    r_vals = np.asarray([r.resting_percent for r in report.instances])
-    m_vals = np.asarray([r.moderate_activity_percent for r in report.instances])
-    h_vals = np.asarray([r.high_activity_percent for r in report.instances])
-    ax2.bar(names, f_vals, label="Freezing", color="#4c6ef5")
-    ax2.bar(names, r_vals, bottom=f_vals, label="Resting", color="#38d9a9")
-    ax2.bar(names, m_vals, bottom=f_vals + r_vals, label="Moderate", color="#ffa94d")
-    ax2.bar(
-        names,
-        h_vals,
-        bottom=f_vals + r_vals + m_vals,
-        label="High Activity",
-        color="#ff6b6b",
-    )
-    ax2.set_ylim(0, 105)
-    ax2.set_ylabel("% of Observed Time")
-    ax2.set_title("Activity & Freezing Budget by Instance")
-    ax2.legend(loc="upper right", fontsize=8)
-    fig2.tight_layout()
-    budget_path = output_dir / "kinematics_activity_budget.png"
-    fig2.savefig(budget_path, dpi=160)
-    plt.close(fig2)
-    plots["activity_budget_plot"] = str(budget_path)
+    fig2, ax2 = plot_lib.subplots(figsize=(8, 4.5))
+    try:
+        names = [r.instance for r in report.instances]
+        f_vals = np.asarray([r.freezing_percent for r in report.instances])
+        r_vals = np.asarray([r.resting_percent for r in report.instances])
+        m_vals = np.asarray([r.moderate_activity_percent for r in report.instances])
+        h_vals = np.asarray([r.high_activity_percent for r in report.instances])
+        ax2.bar(names, f_vals, label="Freezing", color="#4c6ef5")
+        ax2.bar(names, r_vals, bottom=f_vals, label="Resting", color="#38d9a9")
+        ax2.bar(
+            names, m_vals, bottom=f_vals + r_vals, label="Moderate", color="#ffa94d"
+        )
+        ax2.bar(
+            names,
+            h_vals,
+            bottom=f_vals + r_vals + m_vals,
+            label="High Activity",
+            color="#ff6b6b",
+        )
+        ax2.set_ylim(0, 105)
+        ax2.set_ylabel("% of Observed Time")
+        ax2.set_title("Activity & Freezing Budget by Instance")
+        ax2.legend(loc="upper right", fontsize=8)
+        fig2.tight_layout()
+        budget_path = output_dir / "kinematics_activity_budget.png"
+        _save_figure_atomically(fig2, budget_path, dpi=160)
+        plots["activity_budget_plot"] = str(budget_path)
+    finally:
+        plot_lib.close(fig2)
     return plots
 
 
@@ -1638,6 +1749,65 @@ def summarize_kinematics_by_epochs(
     return rows
 
 
+_SUMMARY_CSV_COLUMNS = [
+    "instance",
+    "observed_frames",
+    "duration_s",
+    "coverage_ratio",
+    "total_distance_px",
+    "total_distance_cm",
+    "net_displacement_px",
+    "net_displacement_cm",
+    "straightness_index",
+    "tortuosity",
+    "mean_speed_px_s",
+    "median_speed_px_s",
+    "p95_speed_px_s",
+    "max_speed_px_s",
+    "mean_speed_cm_s",
+    "max_speed_cm_s",
+    "mean_accel_px_s2",
+    "max_accel_px_s2",
+    "mean_angular_velocity_deg_s",
+    "median_area_px",
+    "median_area_cm2",
+    "freezing_seconds",
+    "freezing_percent",
+    "freezing_bout_count",
+    "resting_percent",
+    "moderate_activity_percent",
+    "high_activity_percent",
+]
+_BOUTS_CSV_COLUMNS = [
+    "instance",
+    "partner",
+    "bout_type",
+    "start_frame",
+    "end_frame",
+    "anchor_frame",
+    "start_s",
+    "end_s",
+    "duration_s",
+    "peak_value",
+    "mean_value",
+]
+_PAIRWISE_CSV_COLUMNS = [
+    "instance_a",
+    "instance_b",
+    "shared_frames",
+    "min_distance_px",
+    "mean_distance_px",
+    "median_distance_px",
+    "min_distance_cm",
+    "mean_distance_cm",
+    "close_contact_frames",
+    "close_contact_seconds",
+    "close_contact_percent",
+    "close_contact_bouts",
+    "velocity_correlation",
+]
+
+
 def write_kinematics_report_bundle(
     report: KinematicsReport,
     output_dir: Path | str,
@@ -1646,15 +1816,34 @@ def write_kinematics_report_bundle(
     export_events_csv: bool = True,
     provenance: Optional[Mapping[str, Any]] = None,
     epochs: Optional[Sequence[Any]] = None,
+    timestamps: Optional[FrameTimestamps | Path | str] = None,
     video_path: Optional[Path | str] = None,
     zone_file: Optional[Path | str] = None,
 ) -> Dict[str, str]:
     """Write JSON, summary CSV, bouts CSV, pairwise CSV, events CSV, optional epoch CSV, and plots."""
+    pd = _require_pandas()
     out_dir = Path(output_dir).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    resolved_ts: Optional[FrameTimestamps] = None
+    if isinstance(timestamps, FrameTimestamps):
+        resolved_ts = timestamps
+    elif timestamps is not None and str(timestamps).strip() != "":
+        resolved_ts = load_frame_timestamps_csv(timestamps)
+    elif isinstance(
+        report.timing_diagnostics, Mapping
+    ) and report.timing_diagnostics.get("source_path"):
+        ts_src = Path(str(report.timing_diagnostics["source_path"]))
+        if ts_src.is_file():
+            try:
+                resolved_ts = load_frame_timestamps_csv(ts_src)
+            except Exception:
+                resolved_ts = None
+
     epoch_rows: List[Dict[str, Any]] = (
-        summarize_kinematics_by_epochs(report, epochs) if epochs else []
+        summarize_kinematics_by_epochs(report, epochs, timestamps=resolved_ts)
+        if epochs
+        else []
     )
     payload = report.to_dict()
     if epoch_rows:
@@ -1665,16 +1854,33 @@ def write_kinematics_report_bundle(
     atomic_write_json(json_path, payload, indent=2, ensure_ascii=False)
 
     summary_csv = out_dir / "kinematics_summary.csv"
-    pd.DataFrame([r.to_dict() for r in report.instances]).to_csv(
-        summary_csv, index=False
+    summary_rows = [r.to_dict() for r in report.instances]
+    atomic_write_dataframe_csv(
+        summary_csv,
+        pd.DataFrame(summary_rows)
+        if summary_rows
+        else pd.DataFrame(columns=_SUMMARY_CSV_COLUMNS),
+        index=False,
     )
 
     bouts_csv = out_dir / "kinematics_bouts.csv"
-    pd.DataFrame([b.to_dict() for b in report.bouts]).to_csv(bouts_csv, index=False)
+    bouts_rows = [b.to_dict() for b in report.bouts]
+    atomic_write_dataframe_csv(
+        bouts_csv,
+        pd.DataFrame(bouts_rows)
+        if bouts_rows
+        else pd.DataFrame(columns=_BOUTS_CSV_COLUMNS),
+        index=False,
+    )
 
     pairwise_csv = out_dir / "kinematics_pairwise.csv"
-    pd.DataFrame([p.to_dict() for p in report.pairwise]).to_csv(
-        pairwise_csv, index=False
+    pairwise_rows = [p.to_dict() for p in report.pairwise]
+    atomic_write_dataframe_csv(
+        pairwise_csv,
+        pd.DataFrame(pairwise_rows)
+        if pairwise_rows
+        else pd.DataFrame(columns=_PAIRWISE_CSV_COLUMNS),
+        index=False,
     )
 
     artifacts: Dict[str, str] = {
@@ -1685,8 +1891,6 @@ def write_kinematics_report_bundle(
         "pairwise_csv": str(pairwise_csv),
     }
     if epoch_rows:
-        from annolid.utils.atomic_io import atomic_write_dataframe_csv
-
         epochs_csv = out_dir / "kinematics_epochs.csv"
         atomic_write_dataframe_csv(epochs_csv, pd.DataFrame(epoch_rows), index=False)
         artifacts["epochs_csv"] = str(epochs_csv)

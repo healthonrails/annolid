@@ -274,6 +274,7 @@ class CohortComparisonRow:
     logrank_p_value: float
     tukey_posthoc: Tuple[Dict[str, Any], ...] = ()
     dunn_posthoc: Tuple[Dict[str, Any], ...] = ()
+    metric: str = "total_duration_s"
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -281,6 +282,7 @@ class CohortComparisonRow:
             "category": self.category,
             "groups": list(self.groups),
             "analysis_unit": self.analysis_unit,
+            "metric": self.metric,
             "parametric_test": self.parametric_test,
             "parametric_stat": round(float(self.parametric_stat), 6),
             "p_parametric": round(float(self.p_parametric), 6),
@@ -760,6 +762,7 @@ def compute_cohort_comparisons(
     ordered_behaviors: Sequence[str],
     category_lookup: Mapping[str, str],
     analysis_unit: str = "subject",
+    metric: str = "auto",
 ) -> Tuple[CohortComparisonRow, ...]:
     """Compute parametric, nonparametric, effect-size, and survival comparisons across groups."""
     if len(ordered_groups) < 2 or not ordered_behaviors:
@@ -779,9 +782,27 @@ def compute_cohort_comparisons(
         if len(active_groups) < 2:
             continue
 
+        beh_rows = [r for g in active_groups for r in by_beh_group[(beh, g)]]
+        requested_metric = str(metric or "auto").strip().lower()
+        if requested_metric == "auto":
+            has_nonzero_duration = any(
+                float(r.total_duration_s) > 0.0 for r in beh_rows
+            )
+            has_occurrences = any(int(r.occurrences) > 0 for r in beh_rows)
+            effective_metric = (
+                "rate_per_min"
+                if (not has_nonzero_duration and has_occurrences)
+                else "total_duration_s"
+            )
+        else:
+            effective_metric = requested_metric
+
         group_vals = [
             np.asarray(
-                [float(r.total_duration_s) for r in by_beh_group[(beh, g)]],
+                [
+                    float(_extract_row_metric(r, effective_metric))
+                    for r in by_beh_group[(beh, g)]
+                ],
                 dtype=np.float64,
             )
             for g in active_groups
@@ -898,6 +919,7 @@ def compute_cohort_comparisons(
                 "logrank_p_value": max(0.0, min(1.0, lr_p)),
                 "tukey_posthoc": tukey_rows,
                 "dunn_posthoc": dunn_rows,
+                "metric": effective_metric,
             }
         )
 
@@ -934,6 +956,7 @@ def compute_cohort_comparisons(
                 logrank_p_value=r["logrank_p_value"],
                 tukey_posthoc=r["tukey_posthoc"],
                 dunn_posthoc=r["dunn_posthoc"],
+                metric=r["metric"],
             )
         )
     return tuple(out)
@@ -1185,7 +1208,12 @@ def compute_two_way_cohort_anova(
         val = _extract_row_metric(row, metric)
         if not la or not lb or not math.isfinite(val):
             continue
-        by_beh[row.behavior].append((val, la, lb, row.subject))
+        subj_key = str(
+            row.metadata.get("animal_id")
+            or row.metadata.get("subject_id")
+            or row.subject
+        ).strip()
+        by_beh[row.behavior].append((val, la, lb, subj_key))
 
     computed: List[Tuple[str, TwoWayAnovaResult, str, Tuple[Dict[str, Any], ...]]] = []
     for beh in sorted(by_beh.keys()):

@@ -929,12 +929,17 @@ def render_cohort_group_bars_svg(
 
     sig_by_beh: Dict[str, str] = {}
     for cmp_row in report.comparisons:
-        q_min = min(float(cmp_row.q_parametric_bh), float(cmp_row.q_nonparametric_bh))
-        if q_min < 0.001:
+        cmp_metric = str(
+            getattr(cmp_row, "metric", "total_duration_s") or "total_duration_s"
+        )
+        if cmp_metric != metric_norm:
+            continue
+        q_val = float(cmp_row.q_parametric_bh)
+        if q_val < 0.001:
             sig_by_beh[cmp_row.behavior] = "***"
-        elif q_min < 0.01:
+        elif q_val < 0.01:
             sig_by_beh[cmp_row.behavior] = "**"
-        elif q_min < 0.05:
+        elif q_val < 0.05:
             sig_by_beh[cmp_row.behavior] = "*"
 
     max_val = max(
@@ -1146,6 +1151,10 @@ def compose_cohort_markdown_report(
             lines.append(_md_table(ph_headers, ph_rows))
 
     if report.group_summaries:
+        km_lookup: Dict[Tuple[str, str], Optional[float]] = {}
+        for cmp_row in report.comparisons:
+            for grp_k, km_v in (cmp_row.km_median_latency_s or {}).items():
+                km_lookup[(grp_k, cmp_row.behavior)] = km_v
         lines.append("## 2. Group Summary Statistics")
         gs_rows = [
             [
@@ -1157,7 +1166,15 @@ def compose_cohort_markdown_report(
                 _fmt_num(g.median_total_duration_s, 2, " s"),
                 _fmt_num(g.mean_percent_of_session, 1, "%"),
                 _fmt_num(g.mean_rate_per_min, 2),
-                _fmt_num(g.median_latency_censored_s, 2, " s"),
+                (
+                    _fmt_num(km_lookup[(g.group, g.behavior)], 2, " s")
+                    if km_lookup.get((g.group, g.behavior)) is not None
+                    else (
+                        "Not reached"
+                        if (g.group, g.behavior) in km_lookup
+                        else _fmt_num(g.median_latency_censored_s, 2, " s")
+                    )
+                ),
             ]
             for g in report.group_summaries
         ]
@@ -1272,6 +1289,10 @@ def compose_cohort_html_report(
     sections: List[str] = []
 
     if report.group_summaries:
+        km_lookup_html: Dict[Tuple[str, str], Optional[float]] = {}
+        for cmp_row in report.comparisons:
+            for grp_k, km_v in (cmp_row.km_median_latency_s or {}).items():
+                km_lookup_html[(grp_k, cmp_row.behavior)] = km_v
         sec = ["<section><h2>1. Group Comparison Overview</h2>"]
         sec.append(f'<div class="chart-single">{svg_bars}</div>')
         sec.append(
@@ -1297,7 +1318,15 @@ def compose_cohort_html_report(
                         _fmt_num(g.median_total_duration_s, 2),
                         _fmt_num(g.mean_percent_of_session, 1, "%"),
                         _fmt_num(g.mean_rate_per_min, 2),
-                        _fmt_num(g.median_latency_censored_s, 2),
+                        (
+                            _fmt_num(km_lookup_html[(g.group, g.behavior)], 2)
+                            if km_lookup_html.get((g.group, g.behavior)) is not None
+                            else (
+                                "Not reached"
+                                if (g.group, g.behavior) in km_lookup_html
+                                else _fmt_num(g.median_latency_censored_s, 2)
+                            )
+                        ),
                     ]
                     for g in report.group_summaries
                 ],

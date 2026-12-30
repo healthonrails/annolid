@@ -363,6 +363,24 @@ def salvage_and_compact_store(
     store = AnnotationStore(path)
     if needs_salvage:
         with store._store_write_lock():
+            AnnotationStore.flush_active_buffers(path)
+            (
+                total_lines,
+                unique_valid,
+                corrupt_count,
+                latest_by_frame,
+                frameless_lines,
+            ) = _scan_ndjson_store_lines(path)
+            valid_lines = total_lines - corrupt_count
+            redundant = max(0, valid_lines - unique_valid)
+            ordered_keys = (
+                sorted(latest_by_frame.keys())
+                if sort_by_frame
+                else list(latest_by_frame.keys())
+            )
+            projected_lines = [
+                latest_by_frame[k] for k in ordered_keys
+            ] + frameless_lines
             bytes_after = _rewrite_ndjson_atomically(path, projected_lines)
         store.prewarm_index()
         return CompactionResult(
@@ -1337,7 +1355,12 @@ def materialize_annotation_store(
                 skipped += 1
                 continue
             if not dry_run:
-                atomic_write_json(dest_file, payload)
+                out_payload = dict(payload)
+                other_data = out_payload.pop("otherData", None)
+                if isinstance(other_data, Mapping):
+                    for k, v in other_data.items():
+                        out_payload.setdefault(k, v)
+                atomic_write_json(dest_file, out_payload)
             written += 1
         if progress_cb is not None:
             progress_cb(100, f"Materialized {written} JSON frame(s).")
@@ -1365,16 +1388,23 @@ def materialize_annotation_store(
     else:
         target_store = src / f"{src.name}{STORE_SUFFIX}"
 
+    from annolid.datasets.labelme_collection import is_non_labelme_json
+
     disk_frames: Dict[int, Dict[str, Any]] = {}
     for json_path in sorted(src.glob("*.json")):
         if cancel_check is not None and cancel_check():
             break
-        if json_path.name.endswith(".idx.json") or json_path.name in {
-            "project.annolid.json",
-            "manifest.json",
-            "metadata.json",
-            "config.json",
-        }:
+        if (
+            json_path.name.endswith(".idx.json")
+            or is_non_labelme_json(json_path)
+            or json_path.name
+            in {
+                "project.annolid.json",
+                "manifest.json",
+                "metadata.json",
+                "config.json",
+            }
+        ):
             continue
         fnum = AnnotationStore.frame_number_from_path(json_path)
         if fnum is None:
@@ -1388,6 +1418,8 @@ def materialize_annotation_store(
         if not isinstance(raw, dict):
             continue
         if isinstance(raw.get("annotation_store"), str) and "frame" in raw:
+            continue
+        if not isinstance(raw.get("shapes"), list):
             continue
         disk_frames[int(fnum)] = raw
 
@@ -1654,30 +1686,56 @@ def merge_annotation_runs(
     written = len(merged_frames)
     if not dry_run:
         if fmt == "ndjson":
+            import os
+            import uuid
+
             target_path.parent.mkdir(parents=True, exist_ok=True)
             if backup and target_path.is_file():
                 backup_path = _create_timestamped_backup(target_path)
-            store = AnnotationStore(target_path)
-            total = len(merged_frames)
-            for idx, (fnum, payload) in enumerate(
-                sorted(merged_frames.items()), start=1
-            ):
-                if cancel_check is not None and cancel_check():
-                    break
-                if progress_cb is not None and (
-                    idx == 1 or idx % 50 == 0 or idx == total
-                ):
-                    progress_cb(
-                        40 + int((idx / max(1, total)) * 55),
-                        f"Writing merged frame {fnum} ({idx}/{total})...",
-                    )
-                store.put_frame(fnum, payload)
-            AnnotationStore.flush_active_buffers(target_path)
-            store.compact(
-                min_redundant_lines=0,
-                min_redundant_ratio=0.0,
-                sort_by_frame=True,
+            tmp_store_path = target_path.with_name(
+                f".{target_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
             )
+            cancelled = False
+            try:
+                tmp_store = AnnotationStore(tmp_store_path)
+                total = len(merged_frames)
+                with AnnotationStore.write_session(tmp_store_path):
+                    for idx, (fnum, payload) in enumerate(
+                        sorted(merged_frames.items()), start=1
+                    ):
+                        if cancel_check is not None and cancel_check():
+                            cancelled = True
+                            break
+                        if progress_cb is not None and (
+                            idx == 1 or idx % 50 == 0 or idx == total
+                        ):
+                            progress_cb(
+                                40 + int((idx / max(1, total)) * 55),
+                                f"Writing merged frame {fnum} ({idx}/{total})...",
+                            )
+                        tmp_store.put_frame(fnum, payload)
+                AnnotationStore.flush_active_buffers(tmp_store_path)
+                if not cancelled:
+                    if not tmp_store_path.exists():
+                        tmp_store_path.write_bytes(b"")
+                    target_store = AnnotationStore(target_path)
+                    with target_store._store_write_lock():
+                        AnnotationStore.flush_active_buffers(target_path)
+                        os.replace(tmp_store_path, target_path)
+                        AnnotationStore._CACHE.pop(target_path.resolve(), None)
+                    target_store.prewarm_index()
+            finally:
+                if tmp_store_path.exists():
+                    try:
+                        tmp_store_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                tmp_idx = tmp_store_path.with_name(f"{tmp_store_path.name}.idx.json")
+                if tmp_idx.exists():
+                    try:
+                        tmp_idx.unlink(missing_ok=True)
+                    except OSError:
+                        pass
         else:
             target_path.mkdir(parents=True, exist_ok=True)
             prefix = target_path.name or "frame"

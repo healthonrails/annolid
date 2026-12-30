@@ -849,12 +849,17 @@ def compute_syllable_dendrogram(
     syls = tuple(sorted(profiles.keys()))
     labels = tuple(profiles[s].label for s in syls)
     m = len(syls)
+    link = str(linkage or "average").strip().lower()
+    # Ward linkage minimizes Euclidean within-cluster variance by definition.
+    eff_metric = (
+        "euclidean" if link == "ward" else str(metric or "cosine").strip().lower()
+    )
     if m == 0:
         return SyllableDendrogram(
             syllables=(),
             labels=(),
-            metric=metric,
-            linkage=linkage,
+            metric=eff_metric,
+            linkage=link,
             distance_matrix=np.zeros((0, 0), dtype=np.float64),
             merges=(),
             leaf_order=(),
@@ -864,8 +869,8 @@ def compute_syllable_dendrogram(
         return SyllableDendrogram(
             syllables=syls,
             labels=labels,
-            metric=metric,
-            linkage=linkage,
+            metric=eff_metric,
+            linkage=link,
             distance_matrix=np.zeros((1, 1), dtype=np.float64),
             merges=(),
             leaf_order=(0,),
@@ -873,8 +878,7 @@ def compute_syllable_dendrogram(
         )
 
     vecs = np.stack([profiles[s].feature_vector for s in syls], axis=0)
-    dist_mat = _pairwise_distance_matrix(vecs, metric)
-    link = str(linkage or "average").strip().lower()
+    dist_mat = _pairwise_distance_matrix(vecs, eff_metric)
 
     # Track active clusters: id -> list of leaf indices
     active: Dict[int, List[int]] = {i: [i] for i in range(m)}
@@ -939,8 +943,8 @@ def compute_syllable_dendrogram(
     return SyllableDendrogram(
         syllables=syls,
         labels=labels,
-        metric=metric,
-        linkage=linkage,
+        metric=eff_metric,
+        linkage=link,
         distance_matrix=dist_mat,
         merges=tuple(merges),
         leaf_order=tuple(order),

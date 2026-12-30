@@ -1610,42 +1610,57 @@ class PoseSchema:
 
         original_keypoints = list(self.keypoints)
         original_flip = list(self.flip_idx) if isinstance(self.flip_idx, list) else None
-        inferred_instances: List[str] = []
-        base_keypoints: List[str] = []
-        seen_base: set[str] = set()
-        for name in self.keypoints:
-            text = str(name or "").strip()
-            if sep not in text:
-                continue
-            inst, base = text.split(sep, 1)
-            inst = inst.strip().rstrip(sep).rstrip("_")
-            base = base.strip()
-            if inst and inst not in inferred_instances:
-                inferred_instances.append(inst)
-            if base and base not in seen_base:
-                seen_base.add(base)
-                base_keypoints.append(base)
-
-        if not inferred_instances or not base_keypoints:
-            return
-
-        # Guard against splitting unprefixed bilateral anatomical schemas such as
-        # ["left_ear", "right_ear", "left_hip", "right_hip"] into instances=["left", "right"].
-        if all(inst.lower() in anatomical_prefix_tokens for inst in inferred_instances):
-            return
-
-        # Only normalize when the keypoint list *looks like* a fully-expanded
-        # instance-prefixed schema (e.g. intruder_nose/resident_nose/...).
-        # This avoids breaking base keypoint names that legitimately contain
-        # underscores (e.g. tail_base, left_ear).
         if not all(sep in str(kp or "") for kp in original_keypoints):
             return
+
+        # Try candidate prefix token counts (e.g. 2 for "mouse_1_nose" vs 1 for "intruder_nose")
+        # and accept the first Cartesian-product split with >= 2 distinct instances.
+        max_parts = min(
+            (len(str(kp or "").strip().split(sep)) for kp in original_keypoints),
+            default=0,
+        )
+        chosen_split: Optional[Tuple[int, List[str], List[str]]] = None
+        for prefix_tokens in range(1, max_parts):
+            cand_instances: List[str] = []
+            cand_bases: List[str] = []
+            seen_base: set[str] = set()
+            by_inst: Dict[str, List[str]] = {}
+            valid_split = True
+            for name in original_keypoints:
+                parts = [p.strip() for p in str(name or "").strip().split(sep)]
+                if len(parts) <= prefix_tokens:
+                    valid_split = False
+                    break
+                inst = sep.join(parts[:prefix_tokens]).strip().rstrip(sep).rstrip("_")
+                base = sep.join(parts[prefix_tokens:]).strip()
+                if not inst or not base:
+                    valid_split = False
+                    break
+                if inst not in cand_instances:
+                    cand_instances.append(inst)
+                if base not in seen_base:
+                    seen_base.add(base)
+                    cand_bases.append(base)
+                by_inst.setdefault(inst, []).append(base)
+            if not valid_split:
+                continue
+            if len(cand_instances) < 2 or not cand_bases:
+                continue
+            if len(cand_instances) * len(cand_bases) != len(original_keypoints):
+                continue
+            if not all(set(by_inst.get(i, ())) == seen_base for i in cand_instances):
+                continue
+            if all(inst.lower() in anatomical_prefix_tokens for inst in cand_instances):
+                continue
+            chosen_split = (prefix_tokens, cand_instances, cand_bases)
+            break
+
+        if chosen_split is None:
+            return
+
+        prefix_tokens, inferred_instances, base_keypoints = chosen_split
         inst_count = len(inferred_instances)
         base_count = len(base_keypoints)
-        if inst_count <= 0 or base_count <= 0:
-            return
-        if inst_count * base_count != len(original_keypoints):
-            return
 
         self.instances = inferred_instances
         self.keypoints = base_keypoints
@@ -1690,18 +1705,18 @@ class PoseSchema:
                     self.flip_idx = None
 
         def strip_pair(pair: Tuple[str, str]) -> Optional[Tuple[str, str]]:
-            a_text = str(pair[0] or "").strip()
-            b_text = str(pair[1] or "").strip()
-            if sep in a_text:
-                _, a = a_text.split(sep, 1)
-                a = a.strip()
-            else:
-                a = a_text
-            if sep in b_text:
-                _, b = b_text.split(sep, 1)
-                b = b.strip()
-            else:
-                b = b_text
+            a_parts = [p.strip() for p in str(pair[0] or "").strip().split(sep)]
+            b_parts = [p.strip() for p in str(pair[1] or "").strip().split(sep)]
+            a = (
+                sep.join(a_parts[prefix_tokens:]).strip()
+                if len(a_parts) > prefix_tokens
+                else str(pair[0] or "").strip()
+            )
+            b = (
+                sep.join(b_parts[prefix_tokens:]).strip()
+                if len(b_parts) > prefix_tokens
+                else str(pair[1] or "").strip()
+            )
             if not a or not b or a == b:
                 return None
             return a, b

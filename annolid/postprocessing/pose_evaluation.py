@@ -923,12 +923,10 @@ def _render_per_keypoint_svg(report: PoseEvaluationReport) -> str:
     height = pad_t + pad_b + bar_h * len(rows)
     plot_w = width - pad_l - pad_r
     max_val = max(
-        max((r.p90_px or 0.0, r.rmse_px or 0.0) for r in rows),
-        default=(1.0,),
+        (max(float(r.p90_px or 0.0), float(r.rmse_px or 0.0)) for r in rows),
+        default=1.0,
     )
-    max_scale = max(
-        1.0, float(max(max_val) if isinstance(max_val, tuple) else max_val) * 1.1
-    )
+    max_scale = max(1.0, float(max_val) * 1.1)
 
     elems = [
         f'<svg viewBox="0 0 {width} {height}" width="100%" style="max-width:{width}px;font-family:system-ui,sans-serif;">',

@@ -218,13 +218,17 @@ def load_interactions_csv(
             t_val = float(idx)
             if t_col and str(row.get(t_col) or "").strip():
                 try:
-                    t_val = float(str(row[t_col]).strip())
+                    parsed_t = float(str(row[t_col]).strip())
+                    if math.isfinite(parsed_t):
+                        t_val = parsed_t
                 except ValueError:
                     t_val = float(idx)
             wt = 1.0
             if w_col and str(row.get(w_col) or "").strip():
                 try:
-                    wt = max(0.0, float(str(row[w_col]).strip()))
+                    parsed_w = float(str(row[w_col]).strip())
+                    if math.isfinite(parsed_w) and parsed_w >= 0.0:
+                        wt = parsed_w
                 except ValueError:
                     wt = 1.0
             out.append(

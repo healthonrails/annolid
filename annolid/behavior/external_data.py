@@ -1426,7 +1426,7 @@ def extract_sync_led_pulses_from_video(
     min_gap = max(1, int(min_refractory_frames))
     last_f = -min_gap - 1
     for i in range(arr.size):
-        is_rise = bool(high[i]) and (i == 0 or not bool(high[i - 1]))
+        is_rise = bool(high[i]) and (i > 0 and not bool(high[i - 1]))
         if is_rise and (i - last_f) >= min_gap:
             pulse_frames.append(i)
             last_f = i
@@ -1573,6 +1573,9 @@ class PeriEventHistogramResult:
     peak_value: float
     peak_latency_s: float
     n_permutations: int
+    perm_p_values: Optional[np.ndarray] = None
+    perm_q_values_bh: Optional[np.ndarray] = None
+    significant_bins_fdr: Optional[np.ndarray] = None
 
     def to_dict(self) -> Dict[str, Any]:
         def _clean_arr(arr: Optional[np.ndarray]) -> Optional[List[Optional[float]]]:
@@ -1667,9 +1670,12 @@ def compute_peri_event_histogram(
         if len({iv.behavior for iv in matched}) == 1
         else "all_behaviors"
     )
-    eff_t = stream.times_raw + float(stream.spec.time_offset_s)
     if clock_fit is not None:
-        eff_t = np.asarray(clock_fit.external_to_video(eff_t), dtype=np.float64)
+        eff_t = np.asarray(
+            clock_fit.external_to_video(stream.times_raw), dtype=np.float64
+        )
+    else:
+        eff_t = stream.times_raw + float(stream.spec.time_offset_s)
     vals = np.asarray(stream.values, dtype=np.float64)
     if eff_t.size < 2:
         raise ExternalDataError("External stream requires at least 2 samples for PETH.")
@@ -1765,8 +1771,13 @@ def compute_peri_event_histogram(
     n_perm = max(0, int(n_permutations))
     perm_low: Optional[np.ndarray] = None
     perm_high: Optional[np.ndarray] = None
+    perm_p_values: Optional[np.ndarray] = None
+    perm_q_values_bh: Optional[np.ndarray] = None
     sig_bins = np.zeros(n_bins, dtype=bool)
+    sig_bins_fdr: Optional[np.ndarray] = None
     if n_perm >= 10 and vals.size >= 4:
+        from annolid.behavior.stats import benjamini_hochberg
+
         rng = np.random.default_rng(int(seed))
         null_means = np.full((n_perm, n_bins), np.nan, dtype=np.float64)
         min_shift = max(1, vals.size // 20)
@@ -1781,6 +1792,8 @@ def compute_peri_event_histogram(
             null_means[pi] = np.where(p_cnt > 0, p_sum / np.maximum(p_cnt, 1), np.nan)
         perm_low = np.full(n_bins, np.nan, dtype=np.float64)
         perm_high = np.full(n_bins, np.nan, dtype=np.float64)
+        perm_p_values = np.full(n_bins, np.nan, dtype=np.float64)
+        perm_q_values_bh = np.full(n_bins, np.nan, dtype=np.float64)
         valid_cols = np.any(np.isfinite(null_means), axis=0)
         if np.any(valid_cols):
             perm_low[valid_cols] = np.nanpercentile(
@@ -1789,12 +1802,33 @@ def compute_peri_event_histogram(
             perm_high[valid_cols] = np.nanpercentile(
                 null_means[:, valid_cols], 97.5, axis=0
             )
+            tested_indices: List[int] = []
+            raw_p_list: List[float] = []
+            for bi in range(n_bins):
+                if not valid_cols[bi] or not math.isfinite(float(mean_trace[bi])):
+                    continue
+                col_null = null_means[:, bi]
+                col_null = col_null[np.isfinite(col_null)]
+                if col_null.size == 0:
+                    continue
+                null_center = float(np.mean(col_null))
+                obs_dev = abs(float(mean_trace[bi]) - null_center)
+                exceed = int(np.sum(np.abs(col_null - null_center) >= obs_dev - 1e-12))
+                p_emp = float(exceed + 1) / float(col_null.size + 1)
+                perm_p_values[bi] = p_emp
+                tested_indices.append(bi)
+                raw_p_list.append(p_emp)
+            if tested_indices:
+                q_vals = benjamini_hochberg(raw_p_list)
+                for bi, qv in zip(tested_indices, q_vals):
+                    perm_q_values_bh[bi] = float(qv)
         sig_bins = (
             np.isfinite(mean_trace)
             & np.isfinite(perm_low)
             & np.isfinite(perm_high)
             & ((mean_trace > perm_high) | (mean_trace < perm_low))
         )
+        sig_bins_fdr = np.isfinite(perm_q_values_bh) & (perm_q_values_bh < 0.05)
 
     post_mask = (bin_centers >= 0.0) & np.isfinite(mean_trace)
     if np.any(post_mask):
@@ -1834,6 +1868,9 @@ def compute_peri_event_histogram(
         peak_value=peak_val,
         peak_latency_s=peak_lat,
         n_permutations=n_perm,
+        perm_p_values=perm_p_values,
+        perm_q_values_bh=perm_q_values_bh,
+        significant_bins_fdr=sig_bins_fdr,
     )
 
 

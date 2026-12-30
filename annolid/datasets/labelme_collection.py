@@ -69,7 +69,7 @@ def is_non_labelme_json(path: Path) -> bool:
         or low.endswith("_tracking_stats.json")
         or low.endswith(".segments.json")
         or low.endswith("_zones.json")
-        or low.startswith(("instances_", "person_keypoints_"))
+        or low.startswith(("instances_", "person_keypoints_", "pose_schema"))
     )
 
 

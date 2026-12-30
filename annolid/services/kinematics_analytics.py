@@ -133,12 +133,19 @@ def run_kinematics_cli(
 
     artifacts: Dict[str, str] = {}
     epoch_rows: List[Dict[str, Any]] = []
+    loaded_ts = None
+    if timestamps_csv:
+        from annolid.core.media.timing import load_frame_timestamps_csv
+
+        loaded_ts = load_frame_timestamps_csv(timestamps_csv)
     if epochs:
         from annolid.postprocessing.kinematics_stats import (
             summarize_kinematics_by_epochs,
         )
 
-        epoch_rows = summarize_kinematics_by_epochs(report, epochs)
+        epoch_rows = summarize_kinematics_by_epochs(
+            report, epochs, timestamps=loaded_ts
+        )
 
     if output_dir is not None:
         artifacts = write_kinematics_report_bundle(
@@ -148,6 +155,7 @@ def run_kinematics_cli(
             export_events_csv=True,
             provenance=provenance,
             epochs=epochs,
+            timestamps=loaded_ts,
             video_path=video_path,
             zone_file=zone_file,
         )

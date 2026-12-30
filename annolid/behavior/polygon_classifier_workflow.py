@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import math
 import re
 import tempfile
 from dataclasses import asdict, dataclass
@@ -326,7 +327,12 @@ def _iter_annotation_payloads(
         records_by_frame[int(frame)] = (json_path.name, data)
 
     for ndjson_path in sorted(folder.glob("*.ndjson")):
+        lower_name = ndjson_path.name.lower()
+        if lower_name.endswith("_flow.ndjson") or lower_name == "flow.ndjson":
+            continue
         for frame, record in _iter_ndjson_records(ndjson_path):
+            if str(record.get("version") or "").strip().lower() == "opticalflow":
+                continue
             if frame in records_by_frame or not _record_has_polygon(record):
                 continue
             frame_name = record.get("imagePath") or f"{folder.name}_{frame:09d}.json"
@@ -390,11 +396,15 @@ def generate_polygon_points_csv(
             record[f"{shape_key}_area"] = polygon_area(points)
             record[f"{shape_key}_centroid"] = polygon_centroid(points)
             record[f"{shape_key}_perimeter"] = polygon_perimeter(points)
-            if shape.get("motion_index") is not None:
+            raw_mi = shape.get("motion_index")
+            if raw_mi is not None and not isinstance(raw_mi, bool):
                 try:
-                    record[f"{shape_key}_motion_index"] = float(shape["motion_index"])
+                    mi_val = float(raw_mi)
                 except (TypeError, ValueError):
-                    record[f"{shape_key}_motion_index"] = 0.0
+                    mi_val = 0.0
+                record[f"{shape_key}_motion_index"] = (
+                    mi_val if (math.isfinite(mi_val) and mi_val >= 0.0) else 0.0
+                )
             found_polygon = True
 
         if found_polygon:
