@@ -77,6 +77,114 @@ class PersistenceLifecycleMixin:
         return _prediction_pruning_controller_for(self)
 
     _autosave_timer: QtCore.QTimer | None = None
+    _recovery_draft_timer: QtCore.QTimer | None = None
+
+    def _get_crash_recovery_journal(self):
+        journal = getattr(self, "_crash_recovery_journal", None)
+        if journal is None:
+            from annolid.services.crash_recovery import CrashRecoveryJournal
+
+            journal = CrashRecoveryJournal()
+            self._crash_recovery_journal = journal
+        return journal
+
+    def _schedule_recovery_draft(self) -> None:
+        if not getattr(self, "filename", None):
+            return
+        if not bool(
+            (getattr(self, "_config", None) or {}).get("crash_recovery_journal", True)
+        ):
+            return
+        if not isinstance(self, QtCore.QObject):
+            return
+        timer = getattr(self, "_recovery_draft_timer", None)
+        if timer is None:
+            timer = QtCore.QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._capture_recovery_draft)
+            self._recovery_draft_timer = timer
+        timer.start(2000)
+
+    def _cancel_recovery_draft_timer(self) -> None:
+        timer = getattr(self, "_recovery_draft_timer", None)
+        if timer is not None:
+            timer.stop()
+
+    def _capture_recovery_draft(self) -> Path | None:
+        """Persist a non-destructive atomic shadow draft of unsaved shapes."""
+        if (
+            not bool(getattr(self, "dirty", False))
+            or not getattr(self, "filename", None)
+            or self._has_pending_frame_seek()
+        ):
+            return None
+        try:
+            label_list = getattr(self, "labelList", None)
+            if label_list is None:
+                return None
+            shapes = [
+                serialize_shape(
+                    item.shape(),
+                    include_manual_tag=True,
+                    sanitize_flags=False,
+                    include_null_mask=True,
+                )
+                for item in label_list
+            ]
+            target = (
+                self._getLabelFile(self.filename)
+                if callable(getattr(self, "_getLabelFile", None))
+                else str(self.filename)
+            )
+            payload = {
+                "filename": str(self.filename),
+                "frame_number": getattr(self, "frame_number", None),
+                "shapes": shapes,
+            }
+            return self._get_crash_recovery_journal().save_draft(target, payload)
+        except Exception as exc:
+            logger.debug("Shadow crash-recovery draft skipped: %s", exc)
+            return None
+
+    def _discard_recovery_draft(self, target_path: str | Path | None = None) -> bool:
+        target = target_path
+        if not target and getattr(self, "filename", None):
+            target = (
+                self._getLabelFile(self.filename)
+                if callable(getattr(self, "_getLabelFile", None))
+                else str(self.filename)
+            )
+        if not target:
+            return False
+        try:
+            return bool(self._get_crash_recovery_journal().discard_draft(target))
+        except Exception as exc:
+            logger.debug("Failed discarding crash-recovery draft: %s", exc)
+            return False
+
+    def _notify_recoverable_drafts_nonblocking(self) -> int:
+        """Show a non-blocking status-bar hint if recoverable shadow drafts exist."""
+        try:
+            journal = self._get_crash_recovery_journal()
+            journal.prune_expired_drafts()
+            drafts = journal.list_recoverable_drafts()
+        except Exception as exc:
+            logger.debug("Failed checking crash-recovery drafts: %s", exc)
+            return 0
+        count = len(drafts)
+        if count > 0:
+            status_fn = getattr(self, "statusBar", None)
+            if callable(status_fn):
+                try:
+                    sb = status_fn()
+                    if sb is not None:
+                        sb.showMessage(
+                            f"{count} unsaved recovery draft(s) available — open File → Recover Unsaved Drafts…",
+                            10000,
+                        )
+                except (AttributeError, RuntimeError, TypeError):
+                    pass
+        return count
 
     def _is_auto_save_enabled(self) -> bool:
         action = getattr(getattr(self, "actions", None), "saveAuto", None)
@@ -119,9 +227,12 @@ class PersistenceLifecycleMixin:
             return
         if self._has_pending_frame_seek():
             logger.debug(
-                "Skipping auto-save while async seek to frame %s is pending.",
+                "Deferring auto-save while async seek to frame %s is pending.",
                 getattr(self, "_pending_frame_seek", None),
             )
+            timer = getattr(self, "_autosave_timer", None)
+            if timer is not None:
+                timer.start(250)
             return
         try:
             self.saveFile()
@@ -576,6 +687,7 @@ class PersistenceLifecycleMixin:
                         exc_info=True,
                     )
 
+            self._discard_recovery_draft(filename)
             self.setClean()
             if auto_advance_queue:
                 queue_widget = getattr(self, "frame_selection_queue_widget", None)
@@ -839,6 +951,7 @@ class PersistenceLifecycleMixin:
         self.setWindowTitle(title)
         if self._is_auto_save_enabled():
             self._schedule_auto_save()
+        self._schedule_recovery_draft()
 
     def getTitle(self, clean=True):
         title = "Annolid"
@@ -1209,6 +1322,8 @@ class PersistenceLifecycleMixin:
 
     def setClean(self):
         self._cancel_auto_save()
+        self._cancel_recovery_draft_timer()
+        self._discard_recovery_draft()
         self.dirty = False
         self.actions.save.setEnabled(False)
         canvas = getattr(self, "canvas", None)

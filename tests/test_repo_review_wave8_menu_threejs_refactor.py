@@ -507,8 +507,8 @@ def test_menu_mixins_specs_pose_threejs_and_view_toggles(
         ai_specs = controller._ai_and_workflow_action_specs(profile_specs)
 
         combined_names = [spec["name"] for spec in [*view_specs, *ai_specs]]
-        assert len(combined_names) == 132
-        assert len(set(combined_names)) == 132
+        assert len(combined_names) == 136
+        assert len(set(combined_names)) == 136
         assert {
             "open_video",
             "open_3d",
@@ -520,6 +520,9 @@ def test_menu_mixins_specs_pose_threejs_and_view_toggles(
             "active_motif_explorer",
             "keypoint_moseq_studio",
             "video_timing_guard",
+            "open_command_palette",
+            "recover_unsaved_drafts",
+            "export_diagnostics_bundle",
         } <= set(s["name"] for s in view_specs)
         assert {
             "open_ai_chat",
@@ -531,6 +534,7 @@ def test_menu_mixins_specs_pose_threejs_and_view_toggles(
             "build_brain_3d_model",
             "colab",
             "sim2real_studio",
+            "stop_optical_flow",
         } <= set(s["name"] for s in ai_specs)
 
         # 3D actions and examples submenu

@@ -1686,10 +1686,11 @@ class AIChatWidget(
 
     def shutdown(self, *, wait_ms: int = 3000) -> bool:
         """Stop background workers, audio threads, timers, and clean temp snapshots."""
+        behavior_stopped = True
         try:
             self._stop_behavior_label_worker(wait_ms=max(1000, int(wait_ms)))
         except TimeoutError:
-            return False
+            behavior_stopped = False
 
         task = getattr(self, "_active_chat_task", None)
         if task is not None and hasattr(task, "request_cancel"):
@@ -1722,7 +1723,7 @@ class AIChatWidget(
 
         with contextlib.suppress(Exception):
             self._cleanup_snapshots()
-        return True
+        return behavior_stopped
 
     def closeEvent(self, event) -> None:
         if not self.shutdown(wait_ms=5000):

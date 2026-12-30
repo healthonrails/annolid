@@ -323,7 +323,11 @@ class PredictionProcessorController:
         from annolid.services.tracking import build_tracking_video_processor
 
         win = self._window
-        flow_settings = optical_flow_settings_from(win.optical_flow_manager)
+        flow_source = getattr(win, "optical_flow_manager", None) or win
+        flow_settings = optical_flow_settings_from(
+            flow_source,
+            use_cpu_only=bool(getattr(win, "use_cpu_only", False)),
+        )
         processor_kwargs = dict(
             save_image_to_disk=False,
             epsilon_for_polygon=win.epsilon_for_polygon,

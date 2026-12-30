@@ -42,6 +42,21 @@ class StudioDialogsController:
         dialog.raise_()
         dialog.activateWindow()
 
+    def _report_open_failure(self, studio_name: str, exc: Exception) -> None:
+        logger.warning("Could not open %s: %s", studio_name, exc, exc_info=True)
+        status_fn = getattr(self._window, "statusBar", None)
+        if callable(status_fn):
+            try:
+                sb = status_fn()
+                if sb is not None:
+                    sb.showMessage(f"Could not open {studio_name}: {exc}", 6000)
+            except (RuntimeError, AttributeError, TypeError) as exc:
+                logger.debug(
+                    "Could not display %s open failure in status bar: %s",
+                    studio_name,
+                    exc,
+                )
+
     def open_pose_workbench(self, *, initial_tab: str = "eval") -> None:
         """Open the non-modal Pose Estimation Workbench (Eval, Filter, Outliers, Kinematics, Video/Swap)."""
         win = self._window
@@ -94,7 +109,7 @@ class StudioDialogsController:
 
             self._present_dialog(dialog)
         except Exception as exc:
-            logger.debug("Could not open Pose Estimation Workbench: %s", exc)
+            self._report_open_failure("Pose Estimation Workbench", exc)
 
     def open_fastpose_studio(
         self,
@@ -142,7 +157,7 @@ class StudioDialogsController:
 
             self._present_dialog(dialog)
         except Exception as exc:
-            logger.debug("Could not open FastPose Studio: %s", exc)
+            self._report_open_failure("FastPose Studio", exc)
 
     def open_vlm_keypoint_draft_studio(
         self,
@@ -207,7 +222,7 @@ class StudioDialogsController:
 
             self._present_dialog(dialog)
         except Exception as exc:
-            logger.debug("Could not open VLM Keypoint Draft Studio: %s", exc)
+            self._report_open_failure("VLM Keypoint Draft Studio", exc)
 
     def open_keypoint_moseq_studio(self, *, initial_tab: str = "setup") -> None:
         """Open the non-modal Keypoint-MoSeq Studio (PCA, Kappa Scan, Student-t SLDS, Syllables & Stats)."""
@@ -246,7 +261,7 @@ class StudioDialogsController:
 
             self._present_dialog(dialog)
         except Exception as exc:
-            logger.debug("Could not open Keypoint-MoSeq Studio: %s", exc)
+            self._report_open_failure("Keypoint-MoSeq Studio", exc)
 
     def open_model_zoo(self) -> None:
         """Open the non-modal Pretrained Model Zoo browser (~/.annolid/models)."""
@@ -290,7 +305,7 @@ class StudioDialogsController:
 
             self._present_dialog(dialog)
         except Exception as exc:
-            logger.debug("Could not open Pretrained Model Zoo: %s", exc)
+            self._report_open_failure("Pretrained Model Zoo", exc)
 
     def open_voice_studio(self, *, initial_tab: str = "voice") -> None:
         """Open the non-modal Voice & Narration Studio (TTS, Profiles, Audio Export, Batch SRT)."""
@@ -328,7 +343,7 @@ class StudioDialogsController:
 
             self._present_dialog(dialog)
         except Exception as exc:
-            logger.debug("Could not open Voice & Narration Studio: %s", exc)
+            self._report_open_failure("Voice & Narration Studio", exc)
 
     def open_explainer_video_studio(
         self,
@@ -367,7 +382,7 @@ class StudioDialogsController:
 
             self._present_dialog(dialog)
         except Exception as exc:
-            logger.debug("Could not open Explainer Video Studio: %s", exc)
+            self._report_open_failure("Explainer Video Studio", exc)
 
     def open_ocr_studio(self, *, initial_tab: str = "frame") -> None:
         """Open the non-modal OCR Studio powered by ``llamaindex/OCRia-nano-1``."""
@@ -488,8 +503,12 @@ class StudioDialogsController:
                     getattr(win, "video_file", None),
                     getattr(
                         win,
-                        "current_frame_index",
-                        getattr(win, "frame_index", None),
+                        "frame_number",
+                        getattr(
+                            win,
+                            "current_frame_index",
+                            getattr(win, "frame_index", None),
+                        ),
                     ),
                 )
 
@@ -519,7 +538,7 @@ class StudioDialogsController:
 
             self._present_dialog(dialog)
         except Exception as exc:
-            logger.debug("Could not open OCR Studio: %s", exc)
+            self._report_open_failure("OCR Studio", exc)
 
     def add_real_time_stamps(self) -> None:
         win = self._window
@@ -690,7 +709,7 @@ class StudioDialogsController:
             self._present_dialog(dialog)
             QtWidgets.QApplication.processEvents()
         except Exception as exc:
-            logger.debug("Could not open identity governor dialog: %s", exc)
+            self._report_open_failure("Identity Governor", exc)
 
     def on_identity_governor_jump_to_frame(self, frame_number: int) -> None:
         win = self._window

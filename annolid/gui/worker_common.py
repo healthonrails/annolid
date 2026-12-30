@@ -344,11 +344,23 @@ class ProcessVideosWorker(QThread):
         super().__init__(parent)
         self.videos = videos
         self.agent = agent
+        self._stop_requested = False
+
+    def request_stop(self) -> None:
+        self._stop_requested = True
+
+    def stop(self) -> None:
+        self.request_stop()
 
     def run(self):
+        finished_emitted = False
         try:
             total_videos = len(self.videos)
             for idx, video_path in enumerate(self.videos, start=1):
+                if self._stop_requested or self.isInterruptionRequested():
+                    self.finished.emit("Processing cancelled.")
+                    finished_emitted = True
+                    return
                 try:
                     # Define user prompt
                     user_prompt = "Describe the main activities in this video."
@@ -366,7 +378,7 @@ class ProcessVideosWorker(QThread):
                         f.write(response)
 
                     # Emit progress
-                    progress = int((idx / total_videos) * 100)
+                    progress = int((idx / max(1, total_videos)) * 100)
                     self.progress.emit(progress)
 
                 except Exception as e:
@@ -374,8 +386,12 @@ class ProcessVideosWorker(QThread):
 
             # Notify completion
             self.finished.emit("Processing complete.")
+            finished_emitted = True
         except Exception as e:
             self.error.emit(str(e))
+        finally:
+            if not finished_emitted:
+                self.finished.emit("")
 
 
 class PerceptionProcessWorker(QtCore.QThread):

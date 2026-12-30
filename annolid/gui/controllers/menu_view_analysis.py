@@ -459,6 +459,31 @@ class MenuViewAnalysisMixin:
                 ),
             },
             {
+                "name": "recover_unsaved_drafts",
+                "text": w.tr("Recover &Unsaved Drafts…"),
+                "slot": self._open_crash_recovery_dialog,
+                "tip": w.tr(
+                    "Inspect, restore, or discard non-destructive shadow crash-recovery drafts"
+                ),
+            },
+            {
+                "name": "open_command_palette",
+                "text": w.tr("&Command Palette…"),
+                "slot": self._open_command_palette,
+                "shortcut": "Ctrl+K",
+                "tip": w.tr(
+                    "Search and launch any Annolid menu command, studio, or tool (Ctrl+K)"
+                ),
+            },
+            {
+                "name": "export_diagnostics_bundle",
+                "text": w.tr("Export &Diagnostics Bundle…"),
+                "slot": self._export_diagnostics_bundle,
+                "tip": w.tr(
+                    "Save a secret-redacted ZIP support bundle with environment, capabilities, and recent logs"
+                ),
+            },
+            {
                 "name": "about_annolid",
                 "text": w.tr("&About Annolid"),
                 "slot": w.about_annolid_and_system_info,
@@ -876,6 +901,7 @@ class MenuViewAnalysisMixin:
         # ============================================================
         w.menus.view.aboutToShow.connect(self._update_view_menu_states)
         view_sections = [
+            (actions["open_command_palette"],),
             (self._docks_menu.menuAction(), self._build_3d_menu().menuAction()),
             (
                 w.actions.fitSelection,
@@ -1046,17 +1072,106 @@ class MenuViewAnalysisMixin:
             w.menus.help,
             [
                 (
+                    actions["open_command_palette"],
                     actions["help_docs"],
                     actions["help_tutorials"],
                 ),
                 (
                     actions["open_runtime_manager"],
+                    actions["export_diagnostics_bundle"],
                     actions["help_check_updates"],
                     actions["help_update_now"],
                 ),
                 (actions["about_annolid"],),
             ],
         )
+
+    def _open_crash_recovery_dialog(self) -> None:
+        """Open the non-destructive Crash Recovery draft restoration dialog."""
+        try:
+            from annolid.gui.widgets.crash_recovery_dialog import CrashRecoveryDialog
+
+            journal_fn = getattr(self._window, "_get_crash_recovery_journal", None)
+            journal = journal_fn() if callable(journal_fn) else None
+            dialog = CrashRecoveryDialog(
+                owner_window=self._window,
+                journal=journal,
+                parent=self._parent_widget(),
+            )
+            dialog.exec_()
+            restored = dialog.restored_paths
+            if restored:
+                status_fn = getattr(self._window, "statusBar", None)
+                if callable(status_fn):
+                    sb = status_fn()
+                    if sb is not None:
+                        sb.showMessage(
+                            self._tr("Restored %d recovery draft(s).") % len(restored),
+                            6000,
+                        )
+        except Exception as exc:
+            logger.warning(
+                "Could not open Crash Recovery dialog: %s", exc, exc_info=True
+            )
+            status_fn = getattr(self._window, "statusBar", None)
+            if callable(status_fn):
+                sb = status_fn()
+                if sb is not None:
+                    sb.showMessage(f"Could not open Crash Recovery dialog: {exc}", 5000)
+
+    def _open_command_palette(self) -> None:
+        """Open the keyboard-first Command Palette (Ctrl+K) for main window actions."""
+        try:
+            from annolid.gui.widgets.command_palette_dialog import (
+                CommandPaletteDialog,
+            )
+
+            dialog = CommandPaletteDialog(
+                owner_window=self._window,
+                parent=self._parent_widget(),
+            )
+            dialog.exec_()
+        except Exception as exc:
+            logger.warning("Could not open Command Palette: %s", exc, exc_info=True)
+            status_fn = getattr(self._window, "statusBar", None)
+            if callable(status_fn):
+                sb = status_fn()
+                if sb is not None:
+                    sb.showMessage(f"Could not open Command Palette: {exc}", 5000)
+
+    def _export_diagnostics_bundle(self) -> None:
+        """Export a secret-redacted ZIP support bundle for bug reports."""
+        try:
+            from datetime import datetime, timezone
+            from annolid.services.diagnostics import export_diagnostics_bundle
+
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+            start_dir = getattr(self._window, "lastOpenDir", None) or str(Path.home())
+            default_path = str(Path(start_dir) / f"annolid_diagnostics_{stamp}.zip")
+            out_path, _ = QtWidgets.QFileDialog.getSaveFileName(
+                self._parent_widget(),
+                self._tr("Export Diagnostics Support Bundle"),
+                default_path,
+                self._tr("ZIP Archives (*.zip)"),
+            )
+            if not out_path:
+                return
+            saved = export_diagnostics_bundle(out_path)
+            QtWidgets.QMessageBox.information(
+                self._parent_widget(),
+                self._tr("Diagnostics Bundle Saved"),
+                self._tr("Saved secret-redacted diagnostics support bundle to:\n%s")
+                % str(saved),
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed exporting diagnostics bundle: %s", exc, exc_info=True
+            )
+            QtWidgets.QMessageBox.warning(
+                self._parent_widget(),
+                self._tr("Diagnostics Export Failed"),
+                self._tr("Failed to export diagnostics bundle: %s") % str(exc),
+            )
 
     def _open_help_url(self, url: str) -> None:
         if not url:

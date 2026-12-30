@@ -12,6 +12,12 @@ def build_parser() -> argparse.ArgumentParser:
     """Construct the argument parser used by the Annolid GUI entry point."""
     parser = argparse.ArgumentParser(description="Launch the Annolid GUI.")
     parser.add_argument(
+        "filename",
+        nargs="?",
+        default=None,
+        help="optional video, image, or folder to open on launch",
+    )
+    parser.add_argument(
         "--version",
         "-V",
         action="store_true",
@@ -101,6 +107,7 @@ def parse_cli(
     _normalize_cli_collections(namespace)
 
     overrides = vars(namespace).copy()
+    overrides.pop("filename", None)
     version_requested = bool(overrides.pop("version", False))
     if version_requested:
         return {}, namespace, True

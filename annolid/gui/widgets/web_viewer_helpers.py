@@ -83,6 +83,9 @@ _UNSAFE_HTML_TAGS = frozenset(
         "base",
         "link",
         "style",
+        "svg",
+        "math",
+        "foreignobject",
     }
 )
 _URL_BEARING_HTML_ATTRS = frozenset(

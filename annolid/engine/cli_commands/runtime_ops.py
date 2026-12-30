@@ -1251,3 +1251,35 @@ def _cmd_annotations_split(args: argparse.Namespace) -> int:
     else:
         print(format_split_result(result))
     return 0
+
+
+def _cmd_diagnostics(args: argparse.Namespace) -> int:
+    from annolid.services.diagnostics import (
+        collect_diagnostics_report,
+        export_diagnostics_bundle,
+        format_diagnostics_summary,
+    )
+
+    include_logs = not bool(getattr(args, "no_logs", False))
+    max_log_lines = max(1, int(getattr(args, "max_log_lines", 200)))
+    bundle_arg = getattr(args, "bundle", None)
+
+    report = collect_diagnostics_report(
+        include_logs=include_logs,
+        max_log_lines=max_log_lines,
+    )
+    if bundle_arg:
+        saved = export_diagnostics_bundle(
+            bundle_arg,
+            include_logs=include_logs,
+            max_log_lines=max_log_lines,
+        )
+        report["bundle_path"] = str(saved)
+
+    if bool(getattr(args, "json", False)):
+        print(json.dumps(report, indent=2))
+    else:
+        print(format_diagnostics_summary(report), end="")
+        if bundle_arg:
+            print(f"Support bundle saved to: {report['bundle_path']}")
+    return 0

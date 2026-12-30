@@ -483,6 +483,8 @@ class AnnolidWindow(AnnolidWindowMixinBundle, AnnolidWindowBase):
             update_timer.start(5000)
             self._auto_update_timer = update_timer
         QtCore.QTimer.singleShot(0, _raise_initial_shape_dock)
+        if not os.environ.get("PYTEST_CURRENT_TEST"):
+            safe_single_shot(self, 1200, self._notify_recoverable_drafts_nonblocking)
 
     @QtCore.Slot(str, int)
     def _show_status_message(self, message: str, timeout: int = 4000) -> None:
@@ -870,15 +872,46 @@ class AnnolidWindow(AnnolidWindowMixinBundle, AnnolidWindowBase):
                         continue
 
 
-def main(argv=None, *, config=None):
+def _open_launch_target(win: AnnolidWindow, target: str) -> None:
+    """Open an initial video, image, or annotation directory passed on the CLI."""
+    candidate = Path(str(target)).expanduser()
+    if not candidate.exists():
+        logger.warning("CLI launch target does not exist: %s", candidate)
+        return
+    resolved = str(candidate.resolve())
+    if candidate.is_dir():
+        win.importDirImages(resolved)
+        return
+    video_exts = {
+        ".mp4",
+        ".avi",
+        ".mov",
+        ".mkv",
+        ".flv",
+        ".wmv",
+        ".mpg",
+        ".mpeg",
+        ".m4v",
+        ".webm",
+    }
+    if candidate.suffix.lower() in video_exts:
+        win.openVideo(video_path=resolved)
+    else:
+        win.loadFile(resolved)
+
+
+def main(argv=None, *, config=None, filename=None):
     """
     Launch the Annolid GUI.
 
     When ``config`` is provided (e.g., by a lightweight launcher), CLI parsing
     is skipped to avoid duplicate work.
     """
+    launch_target = filename
     if config is None:
-        config, _, version_requested = parse_cli(argv)
+        config, namespace, version_requested = parse_cli(argv)
+        if launch_target is None:
+            launch_target = getattr(namespace, "filename", None)
     else:
         # Assume caller already decided whether to show version/help
         version_requested = False
@@ -918,6 +951,10 @@ def main(argv=None, *, config=None):
 
     win.show()
     win.raise_()
+    if launch_target:
+        from annolid.gui.qt_threads import safe_single_shot
+
+        safe_single_shot(win, 0, lambda: _open_launch_target(win, str(launch_target)))
     smoke_exit_raw = str(os.environ.get("ANNOLID_SMOKE_TEST_EXIT_MS", "") or "").strip()
     if smoke_exit_raw:
         try:

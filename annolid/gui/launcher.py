@@ -31,10 +31,11 @@ def _print_version() -> None:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> Any:
-    config, _, version_requested = parse_cli(argv)
+    config, namespace, version_requested = parse_cli(argv)
     if version_requested:
         _print_version()
         return 0
+    launch_target = getattr(namespace, "filename", None)
 
     # Windows: avoid OpenMP runtime conflicts between PyTorch and ONNX Runtime
     # (labelme's AI helpers import onnxruntime; annolid imports torch).
@@ -47,6 +48,16 @@ def main(argv: Optional[Sequence[str]] = None) -> Any:
         configure_logging(enable_file_logging=True)
     except TypeError:
         configure_logging()
+
+    if not os.environ.get("ANNOLID_DISABLE_FAULTHANDLER") and not os.environ.get(
+        "PYTEST_CURRENT_TEST"
+    ):
+        try:
+            from annolid.services.diagnostics import enable_crash_faulthandler
+
+            enable_crash_faulthandler()
+        except (ImportError, OSError):
+            pass
 
     # Import heavy dependencies only when actually launching the GUI.
     try:
@@ -64,6 +75,8 @@ def main(argv: Optional[Sequence[str]] = None) -> Any:
             return 1
         raise
 
+    if launch_target:
+        return gui_app.main(argv=argv, config=config, filename=launch_target)
     return gui_app.main(argv=argv, config=config)
 
 

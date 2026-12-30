@@ -1078,6 +1078,8 @@ class WebViewerWidget(QtWidgets.QWidget):
         finally:
             self._active_event_loops.discard(loop)
             timer.stop()
+            timer.deleteLater()
+            loop.deleteLater()
         error = str(state.get("error") or "").strip()
         html_text = str(state.get("html") or "")
         if error:
@@ -1379,6 +1381,8 @@ class WebViewerWidget(QtWidgets.QWidget):
         finally:
             self._active_event_loops.discard(loop)
             timer.stop()
+            timer.deleteLater()
+            loop.deleteLater()
             self._js_running = False
         return result.get("value")
 

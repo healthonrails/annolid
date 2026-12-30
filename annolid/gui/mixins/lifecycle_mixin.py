@@ -110,7 +110,14 @@ class LifecycleMixin:
             if thread is not None:
                 try:
                     thread.quit()
-                    thread.wait()
+                    try:
+                        exited = thread.wait(5000)
+                    except TypeError:
+                        exited = thread.wait()
+                    if exited is False:
+                        logger.warning(
+                            "%s (timed out waiting 5s for thread exit)", message
+                        )
                 except RuntimeError:
                     logger.info(message)
 
@@ -134,14 +141,34 @@ class LifecycleMixin:
                     exc,
                 )
 
-        tracking_controller = getattr(self, "tracking_data_controller", None)
-        if tracking_controller is not None:
+        tracking_data_ctrl = getattr(self, "tracking_data_controller", None)
+        if tracking_data_ctrl is not None:
             try:
-                tracking_controller.shutdown()
+                tracking_data_ctrl.shutdown()
             except (AttributeError, RuntimeError, TypeError) as exc:
                 logger.debug(
                     "Failed stopping tracking sidecar worker during cleanup: %s", exc
                 )
+
+        tracking_job_ctrl = getattr(self, "tracking_controller", None)
+        if tracking_job_ctrl is not None:
+            for worker_attr in ("_active_worker", "_track_all_worker"):
+                worker = getattr(tracking_job_ctrl, worker_attr, None)
+                if worker is None:
+                    continue
+                try:
+                    if callable(getattr(worker, "stop", None)):
+                        worker.stop()
+                    if (
+                        callable(getattr(worker, "isRunning", None))
+                        and worker.isRunning()
+                    ):
+                        if callable(getattr(worker, "wait", None)):
+                            worker.wait(3000)
+                except (AttributeError, RuntimeError, TypeError) as exc:
+                    logger.debug(
+                        "Failed stopping %s during cleanup: %s", worker_attr, exc
+                    )
 
         dino_controller = getattr(self, "dino_controller", None)
         if dino_controller is not None and callable(
@@ -260,16 +287,24 @@ class LifecycleMixin:
                 self.ai_chat_manager.cleanup()
             except (AttributeError, RuntimeError, TypeError) as exc:
                 logger.debug("Failed cleaning up AI chat manager: %s", exc)
+        closed_dialog_ids: set[int] = set()
         for dialog_attr in (
             "_training_dashboard_dialog",
             "_analysis_studio_dialog",
             "_annotation_diff_dialog",
             "_annotation_storage_tools_dialog",
+            *[
+                attr
+                for attr in list(getattr(self, "__dict__", {}).keys())
+                if attr.endswith("_dialog")
+            ],
         ):
             try:
                 dialog = getattr(self, dialog_attr, None)
-                if dialog is not None:
-                    dialog.close()
+                if dialog is not None and id(dialog) not in closed_dialog_ids:
+                    closed_dialog_ids.add(id(dialog))
+                    if callable(getattr(dialog, "close", None)):
+                        dialog.close()
             except (AttributeError, RuntimeError, TypeError) as exc:
                 logger.debug("Failed closing %s during cleanup: %s", dialog_attr, exc)
         self._active_diff_ghost_overlay = None

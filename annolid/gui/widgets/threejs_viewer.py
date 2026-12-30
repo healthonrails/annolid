@@ -44,6 +44,53 @@ _THREEJS_IMPORTMAP = json.dumps(
 )
 
 
+def _classify_threejs_navigation(
+    target_url: str, current_url: str
+) -> tuple[str, tuple[str, ...]]:
+    """Classify a Three.js WebEngine navigation request without requiring QtWebEngine.
+
+    Returns ``(decision, payload)`` where ``decision`` is one of:
+    - ``"allow"``: delegate to normal WebEngine navigation
+    - ``"block"``: reject navigation (e.g., ``file://`` or untrusted ``annolid://``)
+    - ``"flybody"``: emit ``flybody_command_requested(action, behavior)`` and reject nav
+    - ``"brain3d"``: emit ``region_picked(region_id)`` and reject nav
+    """
+    parsed = urlparse(str(target_url or ""))
+    scheme = (parsed.scheme or "").lower()
+    if scheme == "annolid":
+        cur_url = urlparse(str(current_url or ""))
+        cur_host = (cur_url.hostname or "").lower()
+        trusted_origin = (cur_url.scheme or "").lower() in {
+            "",
+            "about",
+            "data",
+        } or cur_host in {"127.0.0.1", "localhost", "::1"}
+        if not trusted_origin:
+            logger.warning(
+                "Blocked annolid:// IPC navigation from untrusted origin: %s",
+                cur_url.netloc,
+            )
+            return ("block", ())
+        if parsed.netloc == "flybody-live":
+            query = parse_qs(parsed.query or "")
+            behavior = str(
+                query.get("behavior", ["walk_imitation"])[0] or "walk_imitation"
+            )
+            action = parsed.path.strip("/") or "start"
+            return ("flybody", (action, behavior))
+        if parsed.netloc == "brain3d-select":
+            query = parse_qs(parsed.query or "")
+            region_id = str(query.get("region_id", [""])[0] or "")
+            if region_id:
+                return ("brain3d", (region_id,))
+            return ("block", ())
+        return ("block", ())
+    if scheme == "file":
+        logger.warning("Blocked direct file:// navigation in Three.js viewer")
+        return ("block", ())
+    return ("allow", ())
+
+
 def _build_threejs_webengine_page_class():
     class _Page(QtWebEngineWidgets.QWebEnginePage):
         flybody_command_requested = QtCore.Signal(str, str)
@@ -134,20 +181,16 @@ def _build_threejs_webengine_page_class():
             is_main_frame: bool,
         ) -> bool:
             try:
-                parsed = urlparse(url.toString())
-                if parsed.scheme == "annolid" and parsed.netloc == "flybody-live":
-                    query = parse_qs(parsed.query or "")
-                    behavior = str(
-                        query.get("behavior", ["walk_imitation"])[0] or "walk_imitation"
-                    )
-                    action = parsed.path.strip("/") or "start"
-                    self.flybody_command_requested.emit(action, behavior)
+                decision, payload = _classify_threejs_navigation(
+                    url.toString(), self.url().toString()
+                )
+                if decision == "flybody":
+                    self.flybody_command_requested.emit(payload[0], payload[1])
                     return False
-                if parsed.scheme == "annolid" and parsed.netloc == "brain3d-select":
-                    query = parse_qs(parsed.query or "")
-                    region_id = str(query.get("region_id", [""])[0] or "")
-                    if region_id:
-                        self.region_picked.emit(region_id)
+                if decision == "brain3d":
+                    self.region_picked.emit(payload[0])
+                    return False
+                if decision == "block":
                     return False
             except (ValueError, TypeError, RuntimeError, AttributeError):
                 logger.debug(
@@ -402,9 +445,9 @@ class ThreeJsViewerWidget(QtWidgets.QWidget):
                 None,
             )
             if local_remote_attr is not None:
-                settings.setAttribute(local_remote_attr, True)
+                settings.setAttribute(local_remote_attr, False)
             if local_file_attr is not None:
-                settings.setAttribute(local_file_attr, True)
+                settings.setAttribute(local_file_attr, False)
         except (RuntimeError, TypeError, AttributeError, ValueError):
             logger.debug(
                 "Failed configuring Three.js WebEngine local content attributes",

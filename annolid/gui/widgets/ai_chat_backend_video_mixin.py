@@ -623,6 +623,8 @@ class StreamingChatVideoMixin:
             top_k=top_k,
             include_plots=include_plots,
             default_root_dir=initial_root,
+            allowed_dir=Path(self.workspace),
+            allowed_read_roots=self._vcs_read_roots(),
         )
 
     def _tool_gui_correct_tracking_ndjson(

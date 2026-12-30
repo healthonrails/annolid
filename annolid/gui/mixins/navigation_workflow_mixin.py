@@ -216,13 +216,14 @@ class NavigationWorkflowMixin:
                         filename = visible_files[currIndex + 1]
                     else:
                         filename = visible_files[-1]
-                self.filename = filename
-
-                if self.filename and load:
-                    self.loadFile(self.filename)
-                    self._set_current_file_item(self.filename)
-                    if self.caption_widget is not None:
-                        self.caption_widget.set_image_path(self.filename)
+                if filename and load:
+                    if self.loadFile(filename):
+                        self.filename = filename
+                        self._set_current_file_item(self.filename)
+                        if self.caption_widget is not None:
+                            self.caption_widget.set_image_path(self.filename)
+                elif filename:
+                    self.filename = filename
 
             self._update_frame_display_and_emit_update()
         finally:
@@ -448,13 +449,15 @@ class NavigationWorkflowMixin:
                         ):
                             is_labeled = True
             if is_labeled:
-                self.filename = visible_files[idx]
-                self.loadFile(self.filename)
-                if hasattr(self, "_set_current_file_item"):
-                    self._set_current_file_item(self.filename)
-                if hasattr(self, "_update_frame_display_and_emit_update"):
-                    self._update_frame_display_and_emit_update()
-                return True
+                target_file = visible_files[idx]
+                if self.loadFile(target_file):
+                    self.filename = target_file
+                    if hasattr(self, "_set_current_file_item"):
+                        self._set_current_file_item(self.filename)
+                    if hasattr(self, "_update_frame_display_and_emit_update"):
+                        self._update_frame_display_and_emit_update()
+                    return True
+                return False
             idx += step
 
         try:

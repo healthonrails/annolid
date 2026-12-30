@@ -1158,7 +1158,12 @@ class VLMKeypointDraftWidget(QtWidgets.QWidget):
         existing_payload: Optional[Dict[str, Any]] = None
         if win is not None:
             img_path = str(getattr(win, "filename", "") or "").strip()
-            frame_idx = int(getattr(win, "current_frame_index", 0) or 0)
+            raw_frame_idx = getattr(
+                win,
+                "frame_number",
+                getattr(win, "current_frame_index", 0),
+            )
+            frame_idx = int(raw_frame_idx or 0)
             canvas = getattr(win, "canvas", None)
             if canvas is not None:
                 shapes_dicts: List[Dict[str, Any]] = []

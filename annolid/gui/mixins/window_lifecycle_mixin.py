@@ -508,6 +508,12 @@ class WindowLifecycleMixin:
         except Exception as exc:
             logger.debug("Failed stopping active recording on close: %s", exc)
         try:
+            flow_mgr = getattr(self, "optical_flow_manager", None)
+            if flow_mgr is not None and callable(getattr(flow_mgr, "stop_tool", None)):
+                flow_mgr.stop_tool()
+        except Exception as exc:
+            logger.debug("Failed stopping optical flow worker on close: %s", exc)
+        try:
             cancel_large_img = getattr(self, "_cancelLargeImageOptimization", None)
             if callable(cancel_large_img):
                 cancel_large_img(wait_ms=200)

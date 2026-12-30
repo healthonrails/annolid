@@ -87,7 +87,7 @@ class MenuController(MenuAiToolsMixin, MenuViewAnalysisMixin):
         w.open_segment_editor_action = action(
             w.tr("Define Video Segments..."),
             w._open_segment_editor_dialog,
-            shortcut="Ctrl+Alt+S",
+            shortcut="Ctrl+Shift+Alt+S",
             tip=w.tr("Define tracking segments for the current video"),
         )
         w.open_segment_editor_action.setEnabled(False)
@@ -365,6 +365,7 @@ class MenuController(MenuAiToolsMixin, MenuViewAnalysisMixin):
                 w.actions.save,
                 w.actions.saveAs,
                 w.actions.saveAuto,
+                actions["recover_unsaved_drafts"],
             ),
             (actions["open_audio"],),
             (

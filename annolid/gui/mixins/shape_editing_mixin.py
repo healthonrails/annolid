@@ -456,8 +456,11 @@ class ShapeEditingMixin:
             self._refresh_shape_views()
         else:
             canvas.update()
-        if changed and hasattr(self, "setDirty"):
-            self.setDirty()
+        if changed:
+            if hasattr(canvas, "storeShapes"):
+                canvas.storeShapes()
+            if hasattr(self, "setDirty"):
+                self.setDirty()
         return changed
 
     def duplicateSelectedShapes(self, _value=False) -> None:

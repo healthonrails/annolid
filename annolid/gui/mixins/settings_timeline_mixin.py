@@ -581,4 +581,13 @@ class SettingsTimelineMixin:
                     with QtCore.QSignalBlocker(act):
                         act.setChecked(bool(value))
 
+        flow_mgr = getattr(self, "optical_flow_manager", None)
+        if flow_mgr is not None and callable(
+            getattr(flow_mgr, "reload_settings", None)
+        ):
+            try:
+                flow_mgr.reload_settings(reset_missing=True, refresh_overlay=True)
+            except Exception as exc:
+                logger.debug("Failed reloading optical flow settings: %s", exc)
+
         self._apply_timeline_dock_visibility(video_open=self._timeline_video_open())
