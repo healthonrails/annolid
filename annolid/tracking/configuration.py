@@ -185,6 +185,7 @@ class CutieDinoTrackerConfig:
     mask_dilation_kernel: int = 2
     mask_similarity_bonus: float = 0.12
     max_mask_fallback_frames: int = 5
+    reject_suspicious_mask_jumps: bool = False
     velocity_smoothing: float = 0.3
     mask_enforce_position: bool = True
     mask_enforce_search_radius: int = 12
@@ -317,6 +318,18 @@ class CutieDinoTrackerConfig:
     @classmethod
     def from_preset(cls, preset: str, **overrides: object) -> "CutieDinoTrackerConfig":
         cfg = cls(tracker_preset=str(preset))
+        if (
+            "mask_enforce_search_radius" in overrides
+            and "mask_enforce_snap_radius" not in overrides
+        ):
+            overrides["mask_enforce_snap_radius"] = overrides[
+                "mask_enforce_search_radius"
+            ]
+        if (
+            "motion_search_gain" in overrides
+            and "motion_search_flow_gain" not in overrides
+        ):
+            overrides["motion_search_flow_gain"] = overrides["motion_search_gain"]
         for key, value in overrides.items():
             if key in cls.__dataclass_fields__:
                 setattr(cfg, key, value)
@@ -333,8 +346,35 @@ class CutieDinoTrackerConfig:
 
         self._normalize_values()
 
+    @staticmethod
+    def _finite_float(value: object, default: float) -> float:
+        import math
+
+        try:
+            fval = float(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return float(default)
+        return fval if math.isfinite(fval) else float(default)
+
     def _normalize_values(self) -> None:
         set_dino_model_on_runtime(self, resolve_dino_model_from_runtime(self))
+
+        self.cutie_mem_every = max(1, int(self.cutie_mem_every))
+        self.cutie_max_mem_frames = max(1, int(self.cutie_max_mem_frames))
+        self.reject_suspicious_mask_jumps = bool(self.reject_suspicious_mask_jumps)
+        self.velocity_smoothing = max(
+            0.0, min(1.0, self._finite_float(self.velocity_smoothing, 0.3))
+        )
+        self.motion_search_min_radius = max(
+            0.5, self._finite_float(self.motion_search_min_radius, 2.5)
+        )
+        self.motion_search_max_radius = max(
+            self.motion_search_min_radius,
+            self._finite_float(self.motion_search_max_radius, 12.0),
+        )
+        self.motion_search_gain = max(
+            0.0, self._finite_float(self.motion_search_gain, 0.9)
+        )
 
         if self.mask_enforce_snap_radius is None:
             self.mask_enforce_snap_radius = int(self.mask_enforce_search_radius)
@@ -344,7 +384,12 @@ class CutieDinoTrackerConfig:
         if self.motion_search_flow_gain is None:
             self.motion_search_flow_gain = float(self.motion_search_gain)
         else:
-            self.motion_search_flow_gain = float(self.motion_search_flow_gain)
+            self.motion_search_flow_gain = max(
+                0.0,
+                self._finite_float(
+                    self.motion_search_flow_gain, self.motion_search_gain
+                ),
+            )
 
         self.mask_enforce_search_radius = max(1, int(self.mask_enforce_search_radius))
         self.mask_enforce_snap_radius = max(1, int(self.mask_enforce_snap_radius))
@@ -456,9 +501,14 @@ class CutieDinoTrackerConfig:
         if self.kpseg_smoothing_fps is not None:
             self.kpseg_smoothing_fps = max(1e-3, float(self.kpseg_smoothing_fps))
         self.kpseg_one_euro_min_cutoff = max(
-            1e-6, float(self.kpseg_one_euro_min_cutoff)
+            1e-6, self._finite_float(self.kpseg_one_euro_min_cutoff, 1.0)
         )
-        self.kpseg_one_euro_d_cutoff = max(1e-6, float(self.kpseg_one_euro_d_cutoff))
+        self.kpseg_one_euro_beta = max(
+            0.0, self._finite_float(self.kpseg_one_euro_beta, 0.0)
+        )
+        self.kpseg_one_euro_d_cutoff = max(
+            1e-6, self._finite_float(self.kpseg_one_euro_d_cutoff, 1.0)
+        )
         self.kpseg_kalman_process_noise = max(
             1e-8, float(self.kpseg_kalman_process_noise)
         )
@@ -552,7 +602,25 @@ class CutieDinoTrackerConfig:
                 f"Available presets: {', '.join(sorted(TRACKER_PRESETS)) or '<none>'}"
             )
 
+        # Respect explicit alias overrides passed directly to __init__(tracker_preset=..., ...).
+        search_radius_default = self.__dataclass_fields__[
+            "mask_enforce_search_radius"
+        ].default
+        explicit_search_radius = (
+            self.mask_enforce_search_radius != search_radius_default
+            and self.mask_enforce_snap_radius is None
+        )
+        motion_gain_default = self.__dataclass_fields__["motion_search_gain"].default
+        explicit_motion_gain = (
+            self.motion_search_gain != motion_gain_default
+            and self.motion_search_flow_gain is None
+        )
+
         for key, value in preset_values.items():
+            if key == "mask_enforce_snap_radius" and explicit_search_radius:
+                continue
+            if key == "motion_search_flow_gain" and explicit_motion_gain:
+                continue
             field = self.__dataclass_fields__.get(key)
             if field is None:
                 continue

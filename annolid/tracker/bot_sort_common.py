@@ -539,6 +539,10 @@ def finalize_strack_state(
     removed_stracks.extend(new_removed_stracks)
     removed_stracks.extend(expired)
     updated_lost = sub_stracks(updated_lost, removed_stracks)
+    # Bound removed track history to prevent unbounded RAM growth on long videos.
+    max_removed_history = 2000
+    if len(removed_stracks) > max_removed_history:
+        del removed_stracks[: len(removed_stracks) - max_removed_history]
     updated_tracked, updated_lost = remove_duplicate_stracks(
         updated_tracked, updated_lost
     )

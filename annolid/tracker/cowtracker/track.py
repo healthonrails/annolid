@@ -157,7 +157,7 @@ class CoWTrackerProcessor(BasePointTrackingProcessor):
         video_tensor = self._pad_to_multiple(video_tensor, _PATCH_LCM)
 
         model = self._ensure_model()
-        return self._run_windowed_inference(model, video_tensor, video, start_frame)
+        return self._run_windowed_inference(model, video_tensor, video, start_i)
 
     def _pad_to_multiple(self, tensor: torch.Tensor, multiple: int) -> torch.Tensor:
         """Pad tensor dimensions to be multiples of the given value."""
@@ -369,9 +369,8 @@ class CoWTrackerProcessor(BasePointTrackingProcessor):
         pred_tracks: torch.Tensor,
         pred_visibility: torch.Tensor,
         video_source: torch.Tensor | np.ndarray | list[np.ndarray],
-        *,
-        grid_query_frame: int,
-        need_visualize: bool,
+        grid_query_frame: int = 0,
+        need_visualize: bool = False,
     ) -> str:
         """Avoid redundant full-video re-saving after incremental window saves."""
         if getattr(self, "_incremental_saved", False):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 import math
 import zlib
@@ -530,12 +531,18 @@ def collect_appearance_codebook(
 
     radius = max(0, int(radius))
     max_samples = max(1, int(max_samples))
-    grid_h, grid_w = feats.shape[1:]
+    grid_h, grid_w = int(feats.shape[1]), int(feats.shape[2])
+    if grid_h <= 0 or grid_w <= 0:
+        return None
     descriptors: List[torch.Tensor] = []
+    seen: Set[Tuple[int, int]] = set()
     for dr in range(-radius, radius + 1):
         for dc in range(-radius, radius + 1):
             rr = min(max(patch_rc[0] + dr, 0), grid_h - 1)
             cc = min(max(patch_rc[1] + dc, 0), grid_w - 1)
+            if (rr, cc) in seen:
+                continue
+            seen.add((rr, cc))
             desc = normalize_fn(feats[:, rr, cc])
             descriptors.append(desc)
             if len(descriptors) >= max_samples:
@@ -870,7 +877,14 @@ def appearance_score(
     weight = float(max(0.0, weight))
     if weight <= 0.0 or track.appearance_codebook is None:
         return 0.0
-    sims = torch.matmul(track.appearance_codebook, candidate_desc)
+    codebook = track.appearance_codebook
+    if (
+        codebook.device != candidate_desc.device
+        or codebook.dtype != candidate_desc.dtype
+    ):
+        codebook = codebook.to(device=candidate_desc.device, dtype=candidate_desc.dtype)
+        track.appearance_codebook = codebook
+    sims = torch.matmul(codebook, candidate_desc)
     return float(sims.max().item()) * weight
 
 
@@ -959,6 +973,8 @@ def support_scores_batch(
         return np.zeros((num_cand,), dtype=np.float64)
 
     grid_h, grid_w = int(normalized_feats.shape[1]), int(normalized_feats.shape[2])
+    if grid_h <= 0 or grid_w <= 0:
+        return np.zeros((num_cand,), dtype=np.float64)
     probe_weights = np.array(
         [max(1e-6, float(p.weight)) for p in probes], dtype=np.float64
     )
@@ -976,11 +992,12 @@ def support_scores_batch(
     sc_clamped = np.clip(sc, 0, max(0, grid_w - 1))
 
     feat_dev = normalized_feats.device
+    feat_dtype = normalized_feats.dtype
     probe_descs_list: List[torch.Tensor] = []
     for p in probes:
         d = p.descriptor
-        if d.device != feat_dev:
-            d = d.to(feat_dev)
+        if d.device != feat_dev or d.dtype != feat_dtype:
+            d = d.to(device=feat_dev, dtype=feat_dtype)
             p.descriptor = d
         probe_descs_list.append(d)
     probe_mat = torch.stack(probe_descs_list, dim=0)  # [P, C]
@@ -993,7 +1010,11 @@ def support_scores_batch(
     ).astype(np.float64)
 
     mask_bonus = float(mask_bonus)
-    if patch_mask is not None and mask_bonus != 0.0:
+    if (
+        patch_mask is not None
+        and mask_bonus != 0.0
+        and tuple(patch_mask.shape) == (grid_h, grid_w)
+    ):
         in_mask = in_bounds & patch_mask[sr_clamped, sc_clamped].astype(bool)
         sims_np = sims_np + in_mask.astype(np.float64) * mask_bonus
 
@@ -1116,12 +1137,25 @@ def preselect_region_candidates(
     region_feats = track_feats[:, r_min : r_max + 1, c_min : c_max + 1]
     region_h, region_w = region_feats.shape[1:]
     region_flat = region_feats.reshape(region_feats.shape[0], -1).transpose(0, 1)
-    sims_current = torch.matmul(region_flat, track.descriptor)
+    feat_dev = region_flat.device
+    feat_dtype = region_flat.dtype
+    track_desc = track.descriptor
+    if track_desc.device != feat_dev or track_desc.dtype != feat_dtype:
+        track_desc = track_desc.to(device=feat_dev, dtype=feat_dtype)
+        track.descriptor = track_desc
+    sims_current = torch.matmul(region_flat, track_desc)
     sims = sims_current
     if shared_weight > 0.0 and shared_descriptor is not None:
+        if (
+            shared_descriptor.device != feat_dev
+            or shared_descriptor.dtype != feat_dtype
+        ):
+            shared_descriptor = shared_descriptor.to(device=feat_dev, dtype=feat_dtype)
         sims_shared = torch.matmul(region_flat, shared_descriptor)
         sims = (1.0 - shared_weight) * sims + shared_weight * sims_shared
     if manual_weight > 0.0 and manual_codebook is not None:
+        if manual_codebook.device != feat_dev or manual_codebook.dtype != feat_dtype:
+            manual_codebook = manual_codebook.to(device=feat_dev, dtype=feat_dtype)
         anchor_sims = torch.matmul(region_flat, manual_codebook.transpose(0, 1))
         sims_manual = anchor_sims.max(dim=1).values
         sims = (1.0 - manual_weight) * sims + manual_weight * sims_manual
@@ -1172,7 +1206,16 @@ def preselect_region_candidates(
             :, r_min : r_max + 1, c_min : c_max + 1
         ].reshape(context_map.shape[0], -1)
         candidate_contexts = context_region_flat[:, candidate_indices]
-        context_scores = torch.matmul(track.context_descriptor, candidate_contexts)
+        ctx_desc = track.context_descriptor
+        if (
+            ctx_desc.device != candidate_contexts.device
+            or ctx_desc.dtype != candidate_contexts.dtype
+        ):
+            ctx_desc = ctx_desc.to(
+                device=candidate_contexts.device, dtype=candidate_contexts.dtype
+            )
+            track.context_descriptor = ctx_desc
+        context_scores = torch.matmul(ctx_desc, candidate_contexts)
 
     appearance_scores = None
     if (
@@ -1180,9 +1223,16 @@ def preselect_region_candidates(
         and track.appearance_codebook is not None
         and candidate_indices.numel() > 0
     ):
-        appearance_scores = (
-            torch.matmul(track.appearance_codebook, candidate_descs).max(dim=0).values
-        )
+        app_cb = track.appearance_codebook
+        if (
+            app_cb.device != candidate_descs.device
+            or app_cb.dtype != candidate_descs.dtype
+        ):
+            app_cb = app_cb.to(
+                device=candidate_descs.device, dtype=candidate_descs.dtype
+            )
+            track.appearance_codebook = app_cb
+        appearance_scores = torch.matmul(app_cb, candidate_descs).max(dim=0).values
         if appearance_weight != 1.0:
             appearance_scores = appearance_scores * appearance_weight
 
@@ -1430,6 +1480,7 @@ def evaluate_track_visibility_gates(
         and mask_enforce_position
         and mask_pixels is not None
         and mask_pixels.size > 0
+        and bool(np.any(mask_pixels))
     ):
         pre_snap_x, pre_snap_y = float(x), float(y)
         x, y, inside_mask = enforce_mask_position_fn(
@@ -1541,6 +1592,7 @@ def update_accepted_track_state(
     update_support_probe_mask_flags_fn: Callable[
         [KeypointTrack, Optional[np.ndarray]], None
     ],
+    instance_angle_rad: Optional[float] = None,
 ) -> None:
     """Update track descriptors, codebooks, probes, body coords, and velocity after acceptance."""
     import torch
@@ -1575,6 +1627,9 @@ def update_accepted_track_state(
                     int(getattr(runtime_config, "pixel_region_num_orientations", 12)),
                 ),
             )
+            if track.pixel_template is not None:
+                track.template_heading_rad = float(instance_angle_rad or 0.0)
+                track.last_template_angle_rad = 0.0
         if not track.support_probes:
             track.support_probes = sample_support_probes_fn(
                 track.key,
@@ -1592,6 +1647,21 @@ def update_accepted_track_state(
         )
     )
     effective_momentum = momentum * combined_conf
+
+    if (
+        track.descriptor.device != new_desc.device
+        or track.descriptor.dtype != new_desc.dtype
+    ):
+        track.descriptor = track.descriptor.to(
+            device=new_desc.device, dtype=new_desc.dtype
+        )
+    if (
+        track.reference_descriptor.device != new_desc.device
+        or track.reference_descriptor.dtype != new_desc.dtype
+    ):
+        track.reference_descriptor = track.reference_descriptor.to(
+            device=new_desc.device, dtype=new_desc.dtype
+        )
 
     blended = (
         1.0 - effective_momentum
@@ -1618,6 +1688,13 @@ def update_accepted_track_state(
         if track.context_descriptor is None:
             track.context_descriptor = new_context
         else:
+            if (
+                track.context_descriptor.device != new_context.device
+                or track.context_descriptor.dtype != new_context.dtype
+            ):
+                track.context_descriptor = track.context_descriptor.to(
+                    device=new_context.device, dtype=new_context.dtype
+                )
             blended_context = (
                 1.0 - effective_momentum
             ) * track.context_descriptor + effective_momentum * new_context
@@ -1644,6 +1721,13 @@ def update_accepted_track_state(
                 (1.0 - alpha) * track.body_coords[2] + alpha * current_body[2],
             )
     if track.appearance_codebook is not None:
+        if (
+            track.appearance_codebook.device != track.descriptor.device
+            or track.appearance_codebook.dtype != track.descriptor.dtype
+        ):
+            track.appearance_codebook = track.appearance_codebook.to(
+                device=track.descriptor.device, dtype=track.descriptor.dtype
+            )
         refreshed = torch.matmul(track.appearance_codebook, track.descriptor)
         track.baseline_similarity = min(
             1.0,
@@ -1692,45 +1776,49 @@ def resolve_assignments_greedy(
     *,
     track_cell_key_fn: Callable[[str, Tuple[int, int]], Tuple[str, int, int]],
 ) -> Dict[str, Optional[Candidate]]:
-    """Resolve one-to-one patch cell assignments greedily with score preemption."""
-    candidate_pool = {
-        key: list(candidates) for key, candidates in track_candidates.items()
+    """Resolve one-to-one patch cell assignments greedily with iterative preemption."""
+    candidate_pool: Dict[str, deque[Candidate]] = {
+        key: deque(c for c in candidates if math.isfinite(float(c.score)))
+        for key, candidates in track_candidates.items()
     }
     assignments: Dict[str, Optional[Candidate]] = {}
     rc_owner: Dict[Tuple[str, int, int], str] = {}
 
-    def assign(track_key: str) -> None:
-        candidates = candidate_pool.get(track_key, [])
-        while candidates:
-            candidate = candidates.pop(0)
-            rc_key = track_cell_key_fn(track_key, candidate.rc)
-            owner = rc_owner.get(rc_key)
-            if owner is None:
-                assignments[track_key] = candidate
-                rc_owner[rc_key] = track_key
-                return
-            existing_candidate = assignments.get(owner)
-            if existing_candidate is None:
-                assignments[track_key] = candidate
-                rc_owner[rc_key] = track_key
-                return
-            if candidate.score > existing_candidate.score:
-                assignments[track_key] = candidate
-                rc_owner[rc_key] = track_key
-                assignments.pop(owner, None)
-                assign(owner)
-                return
-        assignments[track_key] = None
+    def _top_score(key: str) -> float:
+        pool = candidate_pool.get(key)
+        return float(pool[0].score) if pool else float("-inf")
 
-    order = sorted(
-        track_candidates.keys(),
-        key=lambda k: track_candidates[k][0].score
-        if track_candidates.get(k)
-        else float("-inf"),
-        reverse=True,
-    )
-    for track_key in order:
-        assign(track_key)
+    order = sorted(track_candidates.keys(), key=_top_score, reverse=True)
+    for initial_key in order:
+        pending = deque([initial_key])
+        while pending:
+            track_key = pending.popleft()
+            candidates = candidate_pool.get(track_key)
+            assigned = False
+            while candidates:
+                candidate = candidates.popleft()
+                rc_key = track_cell_key_fn(track_key, candidate.rc)
+                owner = rc_owner.get(rc_key)
+                if owner is None:
+                    assignments[track_key] = candidate
+                    rc_owner[rc_key] = track_key
+                    assigned = True
+                    break
+                existing_candidate = assignments.get(owner)
+                if existing_candidate is None:
+                    assignments[track_key] = candidate
+                    rc_owner[rc_key] = track_key
+                    assigned = True
+                    break
+                if candidate.score > existing_candidate.score:
+                    assignments[track_key] = candidate
+                    rc_owner[rc_key] = track_key
+                    assignments.pop(owner, None)
+                    pending.appendleft(owner)
+                    assigned = True
+                    break
+            if not assigned:
+                assignments[track_key] = None
     return assignments
 
 
@@ -2052,7 +2140,10 @@ def initialize_seed_tracks(
             template_heading_rad=0.0,
             last_template_angle_rad=0.0,
             seeded_occluded=True,
-            has_clean_seed_descriptor=bool(has_clean or existing_manual is not None),
+            has_clean_seed_descriptor=bool(
+                has_clean
+                or (existing_manual is not None and existing_manual.numel() > 0)
+            ),
         )
         body_prior = body_priors.get(inst_label)
         if body_prior is not None:
@@ -2101,6 +2192,8 @@ def apply_external_correction_batch(
         if track is None:
             continue
         x, y = float(coord[0]), float(coord[1])
+        if not (math.isfinite(x) and math.isfinite(y)):
+            continue
         dx = x - float(track.last_position[0])
         dy = y - float(track.last_position[1])
         if (dx * dx + dy * dy) < 1e-6:
@@ -2132,6 +2225,13 @@ def apply_external_correction_batch(
                     1,
                     int(getattr(runtime_config, "pixel_region_num_orientations", 12)),
                 ),
+            )
+        if (
+            track.descriptor.device != new_desc.device
+            or track.descriptor.dtype != new_desc.dtype
+        ):
+            track.descriptor = track.descriptor.to(
+                device=new_desc.device, dtype=new_desc.dtype
             )
         blended = (
             new_desc

@@ -636,7 +636,9 @@ class BasePointTracker(ABC):
         for local_t in local_frame_indices:
             global_frame = chunk_start_frame + int(local_t)
             if global_frame < self.start_frame or (
-                self.end_frame >= 0 and global_frame > self.end_frame
+                self.end_frame is not None
+                and self.end_frame >= 0
+                and global_frame > self.end_frame
             ):
                 continue
 

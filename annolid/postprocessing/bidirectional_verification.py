@@ -19,12 +19,14 @@ from shapely.validation import make_valid
 
 from annolid.postprocessing._identity_common import (
     bbox_iou,
+    coerce_id_like,
     compute_shape_geometry,
     is_whole_instance_shape,
     load_annotation_frames,
     normalize_frame_bounds,
     shape_instance_label,
     shape_points,
+    shape_track_id,
     write_json_atomic,
 )
 from annolid.utils.atomic_io import atomic_write_json
@@ -187,20 +189,30 @@ def _extract_whole_instance_map(
     shapes = payload.get("shapes")
     if not isinstance(shapes, list):
         return {}
-    by_label: Dict[str, Dict[str, Any]] = {}
+    whole_shapes: List[Tuple[str, str, Mapping[str, Any]]] = []
+    label_counts: Dict[str, int] = {}
     for shp in shapes:
         if not isinstance(shp, Mapping) or not is_whole_instance_shape(shp):
             continue
         lbl = shape_instance_label(shp)
         if not lbl:
             continue
-        # If duplicate label exists in one frame, retain the largest-area shape
-        if lbl in by_label:
-            prev_a = compute_shape_geometry(by_label[lbl]).area
+        tid = shape_track_id(shp)
+        whole_shapes.append((lbl, tid, shp))
+        label_counts[lbl] = label_counts.get(lbl, 0) + 1
+
+    by_label: Dict[str, Dict[str, Any]] = {}
+    for lbl, tid, shp in whole_shapes:
+        # When multiple instances share a class label (e.g., two "mouse" shapes
+        # distinguished by group_id/track_id), preserve each as "<label>#<id>"
+        # so multi-animal bidirectional verification does not drop duplicates.
+        key = f"{lbl}#{tid}" if (label_counts.get(lbl, 0) > 1 and tid) else lbl
+        if key in by_label:
+            prev_a = compute_shape_geometry(by_label[key]).area
             cur_a = compute_shape_geometry(shp).area
             if cur_a <= prev_a:
                 continue
-        by_label[lbl] = dict(shp)
+        by_label[key] = dict(shp)
     return by_label
 
 
@@ -515,21 +527,87 @@ def swap_span_identities(
     records, _ = load_annotation_frames(
         src_root, start_frame=int(frame_start), end_frame=int(frame_end)
     )
+
+    def _parse_composite_key(token: str) -> Tuple[str, str]:
+        if "#" in token:
+            base, tid = token.rsplit("#", 1)
+            if base.strip() and tid.strip():
+                return base.strip(), tid.strip()
+        return token, ""
+
+    base_a, tid_a = _parse_composite_key(la)
+    base_b, tid_b = _parse_composite_key(lb)
+    same_class_gid_swap = bool(tid_a and tid_b and base_a == base_b)
+
+    def _swap_label_text(value: Any) -> Any:
+        if not isinstance(value, str):
+            return value
+        cur = value.strip()
+        if cur == la:
+            return lb
+        if cur == lb:
+            return la
+        if cur.startswith(f"{la}:"):
+            return f"{lb}:{cur[len(la) + 1 :]}"
+        if cur.startswith(f"{lb}:"):
+            return f"{la}:{cur[len(lb) + 1 :]}"
+        return value
+
     updated = 0
     for rec in records:
         out_payload = copy.deepcopy(rec.payload)
-        for sh in out_payload.get("shapes") or ():
-            if not isinstance(sh, dict):
-                continue
-            cur_lbl = str(sh.get("label") or "").strip()
-            if cur_lbl == la:
-                sh["label"] = lb
-            elif cur_lbl == lb:
-                sh["label"] = la
-            elif cur_lbl.startswith(f"{la}:"):
-                sh["label"] = f"{lb}:{cur_lbl[len(la) + 1 :]}"
-            elif cur_lbl.startswith(f"{lb}:"):
-                sh["label"] = f"{la}:{cur_lbl[len(lb) + 1 :]}"
+        shapes = out_payload.get("shapes") or ()
+        if same_class_gid_swap:
+            for sh in shapes:
+                if not isinstance(sh, dict):
+                    continue
+                cur_tid = shape_track_id(sh)
+                if cur_tid not in {tid_a, tid_b}:
+                    continue
+                target_tid = tid_b if cur_tid == tid_a else tid_a
+                for key in ("group_id", "track_id", "tracking_id", "instance_id"):
+                    if key in sh and sh[key] is not None:
+                        sh[key] = coerce_id_like(sh[key], target_tid)
+                sh_flags = sh.get("flags")
+                if isinstance(sh_flags, dict):
+                    for key in ("group_id", "track_id", "tracking_id", "instance_id"):
+                        if key in sh_flags and sh_flags[key] is not None:
+                            sh_flags[key] = coerce_id_like(sh_flags[key], target_tid)
+        else:
+            # Discover per-identity group_id / track_id values on this frame so
+            # swapping identities also swaps instance metadata consistently.
+            id_meta: Dict[str, Dict[str, Any]] = {}
+            for sh in shapes:
+                if not isinstance(sh, dict):
+                    continue
+                inst = shape_instance_label(sh)
+                if inst in {la, lb} and inst not in id_meta:
+                    id_meta[inst] = {
+                        "group_id": sh.get("group_id"),
+                        "track_id": sh.get("track_id"),
+                    }
+            for sh in shapes:
+                if not isinstance(sh, dict):
+                    continue
+                orig_inst = shape_instance_label(sh)
+                if "label" in sh:
+                    sh["label"] = _swap_label_text(sh.get("label"))
+                for key in ("instance_label", "instance_name"):
+                    if key in sh:
+                        sh[key] = _swap_label_text(sh.get(key))
+                sh_flags = sh.get("flags")
+                if isinstance(sh_flags, dict):
+                    for key in ("instance_label", "instance_name"):
+                        if key in sh_flags:
+                            sh_flags[key] = _swap_label_text(sh_flags.get(key))
+                if orig_inst in {la, lb}:
+                    other_inst = lb if orig_inst == la else la
+                    other_meta = id_meta.get(other_inst)
+                    if other_meta is not None:
+                        if "group_id" in sh:
+                            sh["group_id"] = other_meta["group_id"]
+                        if "track_id" in sh:
+                            sh["track_id"] = other_meta["track_id"]
         flags = dict(out_payload.get("flags") or {})
         flags["bidirectional_verified"] = True
         flags["bidirectional_status"] = f"swapped_{la}_{lb}"

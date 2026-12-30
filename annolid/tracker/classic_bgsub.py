@@ -530,11 +530,12 @@ def preview_classic_bgsub_frames(
             if cfg.reference_video
             else src
         )
+        use_external_ref = bool(cfg.reference_video) and ref_source != src
         ref_gray = compute_median_background(
             ref_source,
             num_frames=cfg.reference_num_frames,
-            start_frame=cfg.start_frame,
-            end_frame=cfg.end_frame,
+            start_frame=0 if use_external_ref else cfg.start_frame,
+            end_frame=None if use_external_ref else cfg.end_frame,
             frames=cfg.reference_frames,
             crop_box=norm_crop,
             downsample_scale=cfg.downsample_scale,
@@ -773,16 +774,22 @@ def track_video_classic_bgsub(
             if cfg.reference_video
             else src
         )
+        use_external_ref = bool(cfg.reference_video) and ref_src != src
         ref_bgr_full = compute_median_background(
             ref_src,
             num_frames=cfg.reference_num_frames,
-            start_frame=cfg.start_frame,
-            end_frame=cfg.end_frame,
+            start_frame=0 if use_external_ref else cfg.start_frame,
+            end_frame=None if use_external_ref else cfg.end_frame,
             frames=cfg.reference_frames,
             crop_box=None,
             downsample_scale=1.0,
             grayscale=False,
         )
+        if ref_bgr_full.shape[:2] != full_hw:
+            raise ClassicBgSubError(
+                f"Reference video resolution {ref_bgr_full.shape[:2]} does not match "
+                f"target video resolution {full_hw}."
+            )
         ref_gray = _preprocess_frame_gray(
             ref_bgr_full,
             crop_box=norm_crop,

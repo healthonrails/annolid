@@ -52,19 +52,28 @@ def compute_dense_optical_flow(
     frame_gray: Optional[np.ndarray],
 ) -> Optional[np.ndarray]:
     """Compute Farneback dense optical flow between two matching grayscale frames."""
-    if prev_gray is None or frame_gray is None or prev_gray.shape != frame_gray.shape:
+    if (
+        prev_gray is None
+        or frame_gray is None
+        or prev_gray.ndim != 2
+        or frame_gray.ndim != 2
+        or prev_gray.size == 0
+        or prev_gray.shape != frame_gray.shape
+    ):
         return None
-    return cv2.calcOpticalFlowFarneback(
+    from annolid.motion.optical_flow import compute_optical_flow_field
+
+    return compute_optical_flow_field(
         prev_gray,
         frame_gray,
-        None,
-        pyr_scale=0.5,
-        levels=3,
-        winsize=15,
-        iterations=3,
-        poly_n=5,
-        poly_sigma=1.2,
-        flags=0,
+        prefer_cuda=False,
+        use_umat=False,
+        farneback_pyr_scale=0.5,
+        farneback_levels=3,
+        farneback_winsize=15,
+        farneback_iterations=3,
+        farneback_poly_n=5,
+        farneback_poly_sigma=1.2,
     )
 
 
@@ -80,6 +89,9 @@ def _run_lk_pixel_flow(
         not options.enabled
         or prev_gray is None
         or frame_gray is None
+        or prev_gray.ndim != 2
+        or frame_gray.ndim != 2
+        or prev_gray.size == 0
         or prev_gray.shape != frame_gray.shape
         or not points_xy
     ):
@@ -89,18 +101,24 @@ def _run_lk_pixel_flow(
     valid_entries: List[Tuple[int, float, float]] = []
     for idx, (raw_x, raw_y) in enumerate(points_xy):
         x, y = float(raw_x), float(raw_y)
-        if 0.0 <= x < width and 0.0 <= y < height:
+        if (
+            math.isfinite(x)
+            and math.isfinite(y)
+            and 0.0 <= x < width
+            and 0.0 <= y < height
+        ):
             valid_entries.append((idx, x, y))
     if not valid_entries:
         return results
 
+    win = max(3, int(options.window))
     prev_pts = np.array([[[x, y]] for _, x, y in valid_entries], dtype=np.float32)
     next_pts, status, err = cv2.calcOpticalFlowPyrLK(
         prev_gray,
         frame_gray,
         prev_pts,
         None,
-        winSize=(options.window, options.window),
+        winSize=(win, win),
         maxLevel=2,
         criteria=(
             cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT,
@@ -178,6 +196,12 @@ def estimate_frame_motion(
 ) -> FrameMotionEstimate:
     """Estimate current point without double-counting LK, dense flow, and velocity."""
     last_x, last_y = (float(value) for value in track.last_position)
+    if not (math.isfinite(last_x) and math.isfinite(last_y)):
+        return FrameMotionEstimate(
+            predicted_xy=(0.0, 0.0),
+            flow_vec=None,
+            pixel_flow=None,
+        )
     if precomputed_pixel_flow is not None and precomputed_pixel_flow[0]:
         pixel_flow = precomputed_pixel_flow[1]
     else:
@@ -187,15 +211,14 @@ def estimate_frame_motion(
             (last_x, last_y),
         )
     if pixel_flow is not None:
-        flow_vec = (
-            float(pixel_flow.xy[0] - last_x),
-            float(pixel_flow.xy[1] - last_y),
-        )
-        return FrameMotionEstimate(
-            predicted_xy=(float(pixel_flow.xy[0]), float(pixel_flow.xy[1])),
-            flow_vec=flow_vec,
-            pixel_flow=pixel_flow,
-        )
+        px, py = float(pixel_flow.xy[0]), float(pixel_flow.xy[1])
+        if math.isfinite(px) and math.isfinite(py):
+            flow_vec = (px - last_x, py - last_y)
+            return FrameMotionEstimate(
+                predicted_xy=(px, py),
+                flow_vec=flow_vec,
+                pixel_flow=pixel_flow,
+            )
 
     if dense_flow is None and dense_flow_provider is not None:
         dense_flow = dense_flow_provider()
@@ -213,7 +236,9 @@ def estimate_frame_motion(
                     pixel_flow=None,
                 )
 
-    velocity_dx, velocity_dy = (float(value) for value in track.velocity)
+    raw_vx, raw_vy = (float(value) for value in track.velocity)
+    velocity_dx = raw_vx if math.isfinite(raw_vx) else 0.0
+    velocity_dy = raw_vy if math.isfinite(raw_vy) else 0.0
     return FrameMotionEstimate(
         predicted_xy=(last_x + velocity_dx, last_y + velocity_dy),
         flow_vec=None,
@@ -230,18 +255,23 @@ def apply_pixel_flow_refinement(
     options: PixelRefineOptions,
 ) -> Tuple[float, float, float]:
     """Blend DINO patch match with LK pixel flow inside a gated neighborhood."""
-    weight = float(options.weight)
-    if weight <= 0.0:
-        return dino_xy[0], dino_xy[1], 0.0
-
-    flow_x, flow_y = flow_estimate.xy
+    weight_raw = float(options.weight)
+    weight = float(np.clip(weight_raw, 0.0, 1.0)) if math.isfinite(weight_raw) else 0.0
     dino_x, dino_y = float(dino_xy[0]), float(dino_xy[1])
+    if weight <= 0.0 or not (math.isfinite(dino_x) and math.isfinite(dino_y)):
+        return dino_x, dino_y, 0.0
+
+    flow_x, flow_y = float(flow_estimate.xy[0]), float(flow_estimate.xy[1])
+    if not (math.isfinite(flow_x) and math.isfinite(flow_y)):
+        return dino_x, dino_y, 0.0
     dist = math.hypot(flow_x - dino_x, flow_y - dino_y)
-    gate = max(3.0, float(patch_px) * 1.5)
+    eff_patch_px = float(patch_px) if math.isfinite(float(patch_px)) else 0.0
+    gate = max(3.0, eff_patch_px * 1.5)
     if dist > gate:
         return dino_x, dino_y, 0.0
 
-    similarity_conf = float(np.clip((float(similarity) + 1.0) * 0.5, 0.0, 1.0))
+    sim_val = float(similarity) if math.isfinite(float(similarity)) else 0.0
+    similarity_conf = float(np.clip((sim_val + 1.0) * 0.5, 0.0, 1.0))
     error_conf = options.error_confidence(flow_estimate.error)
     confidence = max(0.0, min(1.0, 0.5 * (similarity_conf + error_conf)))
     alpha = weight * confidence
@@ -254,16 +284,26 @@ def compute_procrustes_angle(
     pairs: List[Tuple[Tuple[float, float], Tuple[float, float]]],
 ) -> Optional[float]:
     """Compute 2D rigid constellation rotation ``angle_rad`` from seed -> current."""
-    if len(pairs) < 2:
+    finite_pairs = [
+        ((float(s[0]), float(s[1])), (float(c[0]), float(c[1])))
+        for s, c in pairs
+        if math.isfinite(float(s[0]))
+        and math.isfinite(float(s[1]))
+        and math.isfinite(float(c[0]))
+        and math.isfinite(float(c[1]))
+    ]
+    if len(finite_pairs) < 2:
         return None
-    s_pts = np.asarray([p[0] for p in pairs], dtype=np.float64)
-    c_pts = np.asarray([p[1] for p in pairs], dtype=np.float64)
+    s_pts = np.asarray([p[0] for p in finite_pairs], dtype=np.float64)
+    c_pts = np.asarray([p[1] for p in finite_pairs], dtype=np.float64)
     u = s_pts - s_pts.mean(axis=0, keepdims=True)
     v = c_pts - c_pts.mean(axis=0, keepdims=True)
     if float(np.sum(u * u)) < 4.0 or float(np.sum(v * v)) < 4.0:
         return None
     cross = float(np.sum(u[:, 0] * v[:, 1] - u[:, 1] * v[:, 0]))
     dot = float(np.sum(u[:, 0] * v[:, 0] + u[:, 1] * v[:, 1]))
+    if not (math.isfinite(cross) and math.isfinite(dot)):
+        return None
     if abs(cross) < 1e-9 and abs(dot) < 1e-9:
         return None
     return float(math.atan2(cross, dot))
@@ -376,6 +416,8 @@ def predict_constellation_xy(
     if track.seed_position is None:
         return None
     sx, sy = float(track.seed_position[0]), float(track.seed_position[1])
+    if not (math.isfinite(sx) and math.isfinite(sy)):
+        return None
     anchors: List[Tuple[float, Tuple[float, float], Tuple[float, float]]] = []
     for other in tracks.values():
         if (
@@ -389,11 +431,17 @@ def predict_constellation_xy(
         cur_pos = positions.get(other.key)
         if cur_pos is None:
             continue
-        s_dist = math.hypot(
-            float(other.seed_position[0]) - sx,
-            float(other.seed_position[1]) - sy,
-        )
-        anchors.append((s_dist, other.seed_position, cur_pos))
+        osx, osy = float(other.seed_position[0]), float(other.seed_position[1])
+        ocx, ocy = float(cur_pos[0]), float(cur_pos[1])
+        if not (
+            math.isfinite(osx)
+            and math.isfinite(osy)
+            and math.isfinite(ocx)
+            and math.isfinite(ocy)
+        ):
+            continue
+        s_dist = math.hypot(osx - sx, osy - sy)
+        anchors.append((s_dist, (osx, osy), (ocx, ocy)))
 
     if not anchors:
         return None
@@ -425,6 +473,8 @@ def predict_constellation_xy(
     sin_a = math.sin(angle)
     pred_x = float(c_mean[0]) + scale * (cos_a * rel_x - sin_a * rel_y)
     pred_y = float(c_mean[1]) + scale * (sin_a * rel_x + cos_a * rel_y)
+    if not (math.isfinite(pred_x) and math.isfinite(pred_y)):
+        return None
     return (pred_x, pred_y)
 
 
@@ -437,7 +487,13 @@ def should_accept_jump(
     runtime_config: object,
 ) -> bool:
     """Gate large motion jumps unless appearance confidence is strongly decisive."""
+    cx, cy = float(candidate_xy[0]), float(candidate_xy[1])
+    if not (math.isfinite(cx) and math.isfinite(cy)):
+        return False
     if prior is None:
+        return True
+    px, py = float(prior.predicted_xy[0]), float(prior.predicted_xy[1])
+    if not (math.isfinite(px) and math.isfinite(py)):
         return True
 
     soft_radius_px = float(getattr(runtime_config, "motion_prior_soft_radius_px"))
@@ -445,13 +501,14 @@ def should_accept_jump(
     hard_limit = max(soft_radius_px, 1.0) * max(radius_factor, 1.0)
     hard_limit *= 1.0 + 0.5 * max(0, int(track.misses))
 
-    dx = float(candidate_xy[0] - prior.predicted_xy[0])
-    dy = float(candidate_xy[1] - prior.predicted_xy[1])
+    dx = cx - px
+    dy = cy - py
     dist = math.hypot(dx, dy)
 
     if dist <= hard_limit:
         return True
-    if similarity_confidence >= 0.75:
+    sim_conf = float(similarity_confidence)
+    if math.isfinite(sim_conf) and sim_conf >= 0.75:
         return True
     return False
 
@@ -517,14 +574,24 @@ def prepare_motion_prior(
     tighten = float(np.clip(getattr(runtime_config, "motion_search_tighten"), 0.1, 2.0))
     base_radius = max(min_radius, float(search_radius) * tighten)
 
-    patch_px_x = patch_size / max(scale_x, 1e-6)
-    patch_px_y = patch_size / max(scale_y, 1e-6)
+    patch_px_x = max(1, int(patch_size)) / max(
+        float(scale_x) if math.isfinite(float(scale_x)) else 0.0, 1e-6
+    )
+    patch_px_y = max(1, int(patch_size)) / max(
+        float(scale_y) if math.isfinite(float(scale_y)) else 0.0, 1e-6
+    )
     patch_px = max(1.0, 0.5 * (patch_px_x + patch_px_y))
 
-    flow_dx = flow_vec[0] if flow_vec else 0.0
-    flow_dy = flow_vec[1] if flow_vec else 0.0
+    flow_dx = (
+        float(flow_vec[0]) if flow_vec and math.isfinite(float(flow_vec[0])) else 0.0
+    )
+    flow_dy = (
+        float(flow_vec[1]) if flow_vec and math.isfinite(float(flow_vec[1])) else 0.0
+    )
     flow_speed = math.hypot(flow_dx, flow_dy)
-    velocity_speed = math.hypot(track.velocity[0], track.velocity[1])
+    vx = float(track.velocity[0]) if math.isfinite(float(track.velocity[0])) else 0.0
+    vy = float(track.velocity[1]) if math.isfinite(float(track.velocity[1])) else 0.0
+    velocity_speed = math.hypot(vx, vy)
     flow_gain = max(0.0, float(getattr(runtime_config, "motion_search_flow_gain")))
     velocity_gain = max(0.0, float(getattr(runtime_config, "motion_search_gain")))
     motion_px = (flow_speed * flow_gain) + (velocity_speed * velocity_gain)
@@ -532,16 +599,19 @@ def prepare_motion_prior(
     radius_f = base_radius + (motion_px / effective_patch_px)
 
     miss_boost = max(0.0, float(getattr(runtime_config, "motion_search_miss_boost")))
-    radius_f += miss_boost * track.misses
+    radius_f += miss_boost * max(0, int(track.misses))
+    if not math.isfinite(radius_f):
+        radius_f = max_radius
     radius_f = max(min_radius, min(max_radius, radius_f))
 
     radius = max(1, int(math.ceil(radius_f)))
     radius_px = max(patch_px, radius_f * patch_px)
 
-    confidence = 1.0 / (1.0 + track.misses)
+    confidence = 1.0 / (1.0 + max(0, int(track.misses)))
     if flow_vec is None:
         confidence *= 0.5
-    confidence *= 0.5 + 0.5 * track.quality
+    quality_val = float(track.quality) if math.isfinite(float(track.quality)) else 0.0
+    confidence *= 0.5 + 0.5 * quality_val
     confidence = float(np.clip(confidence, 0.1, 1.0))
 
     return MotionPrior(
@@ -578,8 +648,10 @@ def motion_prior_penalty(
     )
     soft_radius_px = max(soft_radius_px, prior.radius_px * radius_factor)
 
-    dx = candidate_xy[0] - prior.predicted_xy[0]
-    dy = candidate_xy[1] - prior.predicted_xy[1]
+    dx = float(candidate_xy[0]) - float(prior.predicted_xy[0])
+    dy = float(candidate_xy[1]) - float(prior.predicted_xy[1])
+    if not (math.isfinite(dx) and math.isfinite(dy)):
+        return weight
     dist = math.hypot(dx, dy)
     if dist <= 1e-6:
         return 0.0
@@ -588,7 +660,7 @@ def motion_prior_penalty(
     distance_factor = 1.0 - math.exp(-scaled * scaled)
 
     feature_factor = 1.0
-    if similarity is not None:
+    if similarity is not None and math.isfinite(float(similarity)):
         similarity_clamped = float(np.clip(similarity, -1.0, 1.0))
         feature_distance = float(np.clip(1.0 - similarity_clamped, 0.0, 2.0))
         feature_factor = 0.5 + 0.25 * feature_distance

@@ -8,17 +8,17 @@ import logging
 import math
 import os
 from pathlib import Path
-from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 from PIL import Image, ImageDraw
 
+from annolid.utils.assignment import solve_linear_assignment
+from annolid.utils.mask_geometry import tight_mask_bbox
+
 logger = logging.getLogger(__name__)
 
-try:
-    from scipy.ndimage import distance_transform_edt as _distance_transform_edt
-except Exception:  # pragma: no cover - optional scipy acceleration
-    _distance_transform_edt = None  # type: ignore[assignment]
+_MAX_ENUMERATED_ASSIGNMENTS = 4096
 
 VALID_AMBIGUOUS_POINT_POLICIES: Tuple[str, ...] = (
     "withhold",
@@ -105,12 +105,16 @@ def containing_instances_for_point(
     polygon_masks: Sequence[Tuple[str, np.ndarray]],
 ) -> List[str]:
     """Return unique instance labels whose mask contains ``(round(x), round(y))``."""
-    pixel_x = int(round(float(x)))
-    pixel_y = int(round(float(y)))
+    fx, fy = float(x), float(y)
+    if not (math.isfinite(fx) and math.isfinite(fy)):
+        return []
+    pixel_x = int(round(fx))
+    pixel_y = int(round(fy))
     containing: List[str] = []
     for instance_label, mask in polygon_masks:
         if (
-            0 <= pixel_y < int(mask.shape[0])
+            mask.ndim == 2
+            and 0 <= pixel_y < int(mask.shape[0])
             and 0 <= pixel_x < int(mask.shape[1])
             and bool(mask[pixel_y, pixel_x])
         ):
@@ -120,12 +124,17 @@ def containing_instances_for_point(
 
 def _enumerate_injective_assignments(
     avail_lists: Sequence[Sequence[str]],
+    *,
+    max_results: int = _MAX_ENUMERATED_ASSIGNMENTS,
 ) -> List[Tuple[str, ...]]:
     results: List[Tuple[str, ...]] = []
     used: set[str] = set()
     current: List[str] = []
+    limit = max(1, int(max_results))
 
     def _backtrack(pos: int) -> None:
+        if len(results) >= limit:
+            return
         if pos == len(avail_lists):
             results.append(tuple(current))
             return
@@ -137,9 +146,385 @@ def _enumerate_injective_assignments(
             _backtrack(pos + 1)
             current.pop()
             used.remove(inst)
+            if len(results) >= limit:
+                return
 
     _backtrack(0)
     return results
+
+
+def _top_two_injective_assignments(
+    avail_lists: Sequence[Sequence[str]],
+    edge_cost: Callable[[int, str], Optional[float]],
+) -> List[Tuple[float, Tuple[str, ...]]]:
+    """Return up to the two globally lowest-cost injective assignments via Murty's partition.
+
+    Runs in polynomial time ``O(M * Hungarian(M, K))`` regardless of the number
+    of overlapping instances ``K`` or landmarks ``M``.
+    """
+    m = len(avail_lists)
+    if m == 0:
+        return []
+    col_labels = sorted({inst for avail in avail_lists for inst in avail})
+    k_cols = len(col_labels)
+    if k_cols < m:
+        return []
+    col_index = {inst: idx for idx, inst in enumerate(col_labels)}
+
+    base_costs: List[List[Optional[float]]] = [[None] * k_cols for _ in range(m)]
+    for row_idx, avail in enumerate(avail_lists):
+        for inst in avail:
+            cost = edge_cost(row_idx, inst)
+            if cost is not None and math.isfinite(float(cost)):
+                base_costs[row_idx][col_index[inst]] = float(cost)
+
+    best_pairs = solve_linear_assignment(base_costs)
+    if len(best_pairs) != m:
+        return []
+
+    best_cols = [c for _r, c in best_pairs]
+    best_cost = sum(
+        float(base_costs[r][c]) for r, c in best_pairs if base_costs[r][c] is not None
+    )
+    best_perm = tuple(col_labels[c] for c in best_cols)
+
+    second_best: Optional[Tuple[float, Tuple[str, ...]]] = None
+    for split in range(m):
+        forced_cols = set(best_cols[:split])
+        remaining_cols = [c for c in range(k_cols) if c not in forced_cols]
+        rem_rows = m - split
+        if len(remaining_cols) < rem_rows:
+            continue
+        sub_matrix: List[List[Optional[float]]] = []
+        for local_r in range(rem_rows):
+            orig_r = split + local_r
+            row_vals: List[Optional[float]] = []
+            for orig_c in remaining_cols:
+                if local_r == 0 and orig_c == best_cols[split]:
+                    row_vals.append(None)
+                else:
+                    row_vals.append(base_costs[orig_r][orig_c])
+            sub_matrix.append(row_vals)
+        sub_pairs = solve_linear_assignment(sub_matrix)
+        if len(sub_pairs) != rem_rows:
+            continue
+        prefix_cost = sum(
+            float(base_costs[r][best_cols[r]])
+            for r in range(split)
+            if base_costs[r][best_cols[r]] is not None
+        )
+        suffix_cost = sum(
+            float(sub_matrix[r][c])
+            for r, c in sub_pairs
+            if sub_matrix[r][c] is not None
+        )
+        cand_cost = prefix_cost + suffix_cost
+        cand_cols = best_cols[:split] + [remaining_cols[c] for _r, c in sub_pairs]
+        cand_perm = tuple(col_labels[c] for c in cand_cols)
+        if second_best is None or cand_cost < second_best[0]:
+            second_best = (cand_cost, cand_perm)
+
+    if second_best is None:
+        return [(best_cost, best_perm)]
+    return [(best_cost, best_perm), second_best]
+
+
+def _compute_euclidean_interior_depth(
+    mask: np.ndarray,
+) -> Tuple[Optional[np.ndarray], float]:
+    """Compute exact Euclidean interior distance transform via OpenCV on the tight bbox."""
+    bbox = tight_mask_bbox(mask)
+    if bbox is None:
+        return None, 0.0
+    x0, y0, x1, y1 = bbox
+    crop = np.asarray(mask[y0:y1, x0:x1], dtype=bool)
+    try:
+        import cv2
+
+        padded = np.pad(crop.astype(np.uint8), 1, mode="constant", constant_values=0)
+        edt_crop = cv2.distanceTransform(padded, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)[
+            1:-1, 1:-1
+        ]
+        edt_full = np.zeros(mask.shape[:2], dtype=np.float32)
+        edt_full[y0:y1, x0:x1] = edt_crop
+        return edt_full, float(edt_crop.max())
+    except ImportError:
+        ys, xs = np.nonzero(mask)
+        bx0, bx1 = float(xs.min()), float(xs.max())
+        by0, by1 = float(ys.min()), float(ys.max())
+        yy, xx = np.indices(mask.shape, dtype=np.float32)
+        d = np.minimum(
+            np.minimum(xx - bx0 + 1.0, bx1 - xx + 1.0),
+            np.minimum(yy - by0 + 1.0, by1 - yy + 1.0),
+        )
+        d = np.where(mask, np.maximum(0.0, d), 0.0)
+        return d, float(d.max())
+
+
+def _active_candidates_by_label(
+    candidates: Sequence[OverlappingPointCandidate],
+    resolved: Mapping[int, str],
+    owned_labels: Mapping[str, set[str]],
+) -> List[Tuple[str, List[OverlappingPointCandidate], List[List[str]]]]:
+    """Group unresolved candidates by normalized keypoint label with available instances."""
+    by_label: Dict[str, List[OverlappingPointCandidate]] = defaultdict(list)
+    for cand in candidates:
+        if cand.index not in resolved:
+            by_label[cand.keypoint_label.strip().lower()].append(cand)
+    groups: List[Tuple[str, List[OverlappingPointCandidate], List[List[str]]]] = []
+    for norm_label, group in by_label.items():
+        active: List[OverlappingPointCandidate] = []
+        avail_lists: List[List[str]] = []
+        for cand in group:
+            avail = [
+                inst
+                for inst in cand.containing_instances
+                if norm_label not in owned_labels[inst]
+            ]
+            if avail:
+                active.append(cand)
+                avail_lists.append(avail)
+        if active:
+            groups.append((norm_label, active, avail_lists))
+    return groups
+
+
+def _run_spatial_bipartite_pass(
+    *,
+    candidates: Sequence[OverlappingPointCandidate],
+    resolved: Mapping[int, str],
+    owned_labels: Mapping[str, set[str]],
+    anchor_fn: Callable[[str], Tuple[Optional[Tuple[float, float]], bool]],
+    commit_fn: Callable[[OverlappingPointCandidate, str], None],
+    single_point_margin_ratio: float,
+    multi_point_margin_ratio: float,
+) -> bool:
+    progress = False
+    for _norm_label, active, avail_lists in _active_candidates_by_label(
+        candidates, resolved, owned_labels
+    ):
+        if len(active) == 1:
+            cand = active[0]
+            avail = avail_lists[0]
+            if len(avail) < 2 or not (math.isfinite(cand.x) and math.isfinite(cand.y)):
+                continue
+            scored_single: List[Tuple[float, str, bool]] = []
+            valid_anchors = True
+            for inst in avail:
+                anchor_xy, is_distinct = anchor_fn(inst)
+                if anchor_xy is None:
+                    valid_anchors = False
+                    break
+                dist = math.hypot(cand.x - anchor_xy[0], cand.y - anchor_xy[1])
+                scored_single.append((dist, inst, is_distinct))
+            if not valid_anchors or len(scored_single) < 2:
+                continue
+            scored_single.sort(key=lambda item: item[0])
+            best_d, best_inst, best_distinct = scored_single[0]
+            second_d, _, _ = scored_single[1]
+            if (
+                best_distinct
+                and second_d > 1e-6
+                and best_d <= float(single_point_margin_ratio) * second_d
+            ):
+                commit_fn(cand, best_inst)
+                progress = True
+            continue
+
+        topo_top2 = _top_two_injective_assignments(avail_lists, lambda _i, _inst: 0.0)
+        if len(topo_top2) == 1:
+            for cand, inst in zip(active, topo_top2[0][1]):
+                commit_fn(cand, inst)
+            progress = True
+            continue
+
+        if len(topo_top2) >= 2:
+            anchor_cache: Dict[str, Tuple[Optional[Tuple[float, float]], bool]] = {}
+
+            def _spatial_cost(
+                row_idx: int,
+                inst: str,
+                *,
+                _active: Sequence[OverlappingPointCandidate] = active,
+                _cache: Dict[
+                    str, Tuple[Optional[Tuple[float, float]], bool]
+                ] = anchor_cache,
+            ) -> Optional[float]:
+                cand = _active[row_idx]
+                if not (math.isfinite(cand.x) and math.isfinite(cand.y)):
+                    return None
+                if inst not in _cache:
+                    _cache[inst] = anchor_fn(inst)
+                anchor_xy, _ = _cache[inst]
+                if anchor_xy is None:
+                    return None
+                return math.hypot(cand.x - anchor_xy[0], cand.y - anchor_xy[1])
+
+            scored_multi = _top_two_injective_assignments(avail_lists, _spatial_cost)
+            if len(scored_multi) >= 2:
+                best_cost, best_perm = scored_multi[0]
+                second_cost, _ = scored_multi[1]
+                best_distinct = any(
+                    anchor_cache.get(inst, (None, False))[1] for inst in best_perm
+                )
+                if (
+                    best_distinct
+                    and second_cost > 1e-6
+                    and best_cost <= float(multi_point_margin_ratio) * second_cost
+                ):
+                    for cand, inst in zip(active, best_perm):
+                        commit_fn(cand, inst)
+                    progress = True
+    return progress
+
+
+def _run_temporal_bipartite_pass(
+    *,
+    candidates: Sequence[OverlappingPointCandidate],
+    resolved: Mapping[int, str],
+    owned_labels: Mapping[str, set[str]],
+    temporal_anchor_fn: Callable[[str, str], Optional[Tuple[float, float]]],
+    commit_fn: Callable[[OverlappingPointCandidate, str], None],
+    single_point_margin_ratio: float,
+    multi_point_margin_ratio: float,
+) -> bool:
+    progress = False
+    for norm_label, active, avail_lists in _active_candidates_by_label(
+        candidates, resolved, owned_labels
+    ):
+        if len(active) == 1:
+            cand = active[0]
+            avail = avail_lists[0]
+            if len(avail) < 2 or not (math.isfinite(cand.x) and math.isfinite(cand.y)):
+                continue
+            scored_temporal_single: List[Tuple[float, str]] = []
+            anchors_seen: List[Tuple[float, float]] = []
+            valid_temporal = True
+            for inst in avail:
+                t_anchor = temporal_anchor_fn(inst, norm_label)
+                if t_anchor is None:
+                    valid_temporal = False
+                    break
+                anchors_seen.append(t_anchor)
+                scored_temporal_single.append(
+                    (math.hypot(cand.x - t_anchor[0], cand.y - t_anchor[1]), inst)
+                )
+            if not valid_temporal or len(scored_temporal_single) < 2:
+                continue
+            anchors_distinct = any(
+                math.hypot(a[0] - anchors_seen[0][0], a[1] - anchors_seen[0][1]) > 1e-6
+                for a in anchors_seen[1:]
+            )
+            if not anchors_distinct:
+                continue
+            scored_temporal_single.sort(key=lambda item: item[0])
+            best_d, best_inst = scored_temporal_single[0]
+            second_d, _ = scored_temporal_single[1]
+            if second_d > 1e-6 and best_d <= (
+                float(single_point_margin_ratio) * second_d
+            ):
+                commit_fn(cand, best_inst)
+                progress = True
+            continue
+
+        t_anchor_cache: Dict[str, Optional[Tuple[float, float]]] = {}
+
+        def _temporal_cost(
+            row_idx: int,
+            inst: str,
+            *,
+            _active: Sequence[OverlappingPointCandidate] = active,
+            _cache: Dict[str, Optional[Tuple[float, float]]] = t_anchor_cache,
+            _label: str = norm_label,
+        ) -> Optional[float]:
+            cand = _active[row_idx]
+            if not (math.isfinite(cand.x) and math.isfinite(cand.y)):
+                return None
+            if inst not in _cache:
+                _cache[inst] = temporal_anchor_fn(inst, _label)
+            t_anchor = _cache[inst]
+            if t_anchor is None:
+                return None
+            return math.hypot(cand.x - t_anchor[0], cand.y - t_anchor[1])
+
+        scored_temporal_multi = _top_two_injective_assignments(
+            avail_lists, _temporal_cost
+        )
+        if len(scored_temporal_multi) >= 2:
+            best_cost, best_perm = scored_temporal_multi[0]
+            second_cost, _ = scored_temporal_multi[1]
+            if second_cost > 1e-6 and best_cost <= (
+                float(multi_point_margin_ratio) * second_cost
+            ):
+                for cand, inst in zip(active, best_perm):
+                    commit_fn(cand, inst)
+                progress = True
+    return progress
+
+
+def _run_nested_depth_pass(
+    *,
+    candidates: Sequence[OverlappingPointCandidate],
+    resolved: Mapping[int, str],
+    owned_labels: Mapping[str, set[str]],
+    mask_area: Mapping[str, float],
+    is_nested_pair_fn: Callable[[str, str], bool],
+    interior_depth_fn: Callable[[str, float, float], float],
+    commit_fn: Callable[[OverlappingPointCandidate, str], None],
+    multi_point_margin_ratio: float,
+) -> bool:
+    progress = False
+    for _norm_label, active, avail_lists in _active_candidates_by_label(
+        candidates, resolved, owned_labels
+    ):
+        if len(active) == 1:
+            cand = active[0]
+            avail = avail_lists[0]
+            if len(avail) < 2:
+                continue
+            by_area = sorted(
+                avail,
+                key=lambda inst: (mask_area.get(inst, float("inf")), inst),
+            )
+            smallest = by_area[0]
+            if all(is_nested_pair_fn(smallest, other) for other in by_area[1:]):
+                commit_fn(cand, smallest)
+                progress = True
+            continue
+
+        involved = sorted({inst for avail in avail_lists for inst in avail})
+        has_nested_scale = any(
+            is_nested_pair_fn(u, v) or is_nested_pair_fn(v, u)
+            for idx_u, u in enumerate(involved)
+            for v in involved[idx_u + 1 :]
+        )
+        if not has_nested_scale:
+            continue
+
+        def _nested_deficit_cost(
+            row_idx: int,
+            inst: str,
+            *,
+            _active: Sequence[OverlappingPointCandidate] = active,
+        ) -> Optional[float]:
+            cand = _active[row_idx]
+            if not (math.isfinite(cand.x) and math.isfinite(cand.y)):
+                return None
+            return 1.0 - interior_depth_fn(inst, cand.x, cand.y)
+
+        scored_nested = _top_two_injective_assignments(
+            avail_lists, _nested_deficit_cost
+        )
+        if len(scored_nested) >= 2:
+            best_def, best_perm = scored_nested[0]
+            second_def, _ = scored_nested[1]
+            if second_def > 1e-6 and best_def <= (
+                float(multi_point_margin_ratio) * second_def
+            ):
+                for cand, inst in zip(active, best_perm):
+                    commit_fn(cand, inst)
+                progress = True
+    return progress
 
 
 def resolve_overlapping_point_instances(
@@ -175,10 +560,15 @@ def resolve_overlapping_point_instances(
     mask_by_inst: Dict[str, np.ndarray] = {}
     mask_area: Dict[str, float] = {}
     for inst, mask in polygon_masks:
-        if inst not in mask_by_inst:
-            arr = np.asarray(mask, dtype=bool)
-            mask_by_inst[inst] = arr
-            mask_area[inst] = float(np.count_nonzero(arr))
+        arr = np.asarray(mask, dtype=bool)
+        if arr.ndim != 2:
+            continue
+        existing = mask_by_inst.get(inst)
+        if existing is None:
+            mask_by_inst[inst] = arr.copy()
+        elif existing.shape == arr.shape:
+            mask_by_inst[inst] = existing | arr
+        mask_area[inst] = float(np.count_nonzero(mask_by_inst[inst]))
 
     overlap_counts: Optional[np.ndarray] = None
     for mask in mask_by_inst.values():
@@ -209,32 +599,20 @@ def resolve_overlapping_point_instances(
     depth_cache: Dict[str, Tuple[Optional[np.ndarray], float]] = {}
 
     def _normalized_interior_depth(inst: str, x: float, y: float) -> float:
+        fx, fy = float(x), float(y)
+        if not (math.isfinite(fx) and math.isfinite(fy)):
+            return 0.0
         if inst not in depth_cache:
             mask = mask_by_inst.get(inst)
             if mask is None or not np.any(mask):
                 depth_cache[inst] = (None, 0.0)
-            elif _distance_transform_edt is not None:
-                padded = np.pad(mask, 1, mode="constant", constant_values=False)
-                edt = np.asarray(_distance_transform_edt(padded), dtype=np.float32)[
-                    1:-1, 1:-1
-                ]
-                depth_cache[inst] = (edt, float(edt.max()))
             else:
-                ys, xs = np.nonzero(mask)
-                x0, x1 = float(xs.min()), float(xs.max())
-                y0, y1 = float(ys.min()), float(ys.max())
-                yy, xx = np.indices(mask.shape, dtype=np.float32)
-                d = np.minimum(
-                    np.minimum(xx - x0 + 1.0, x1 - xx + 1.0),
-                    np.minimum(yy - y0 + 1.0, y1 - yy + 1.0),
-                )
-                d = np.where(mask, np.maximum(0.0, d), 0.0)
-                depth_cache[inst] = (d, float(d.max()))
+                depth_cache[inst] = _compute_euclidean_interior_depth(mask)
         edt_map, max_d = depth_cache[inst]
         if edt_map is None or max_d <= 1e-6:
             return 0.0
-        px = int(round(float(x)))
-        py = int(round(float(y)))
+        px = int(round(fx))
+        py = int(round(fy))
         if 0 <= py < int(edt_map.shape[0]) and 0 <= px < int(edt_map.shape[1]):
             return float(edt_map[py, px]) / max_d
         return 0.0
@@ -307,7 +685,9 @@ def resolve_overlapping_point_instances(
         norm = cand.keypoint_label.strip().lower()
         if norm:
             owned_labels[inst].add(norm)
-        instance_points[inst].append((float(cand.x), float(cand.y)))
+        cx, cy = float(cand.x), float(cand.y)
+        if math.isfinite(cx) and math.isfinite(cy):
+            instance_points[inst].append((cx, cy))
 
     while True:
         # Pass 1: Iterative landmark-uniqueness elimination.
@@ -342,263 +722,42 @@ def resolve_overlapping_point_instances(
                 break
 
         # Pass 2: Combinatorial or anchored 1-to-1 bipartite assignment.
-        by_label = defaultdict(list)
-        for cand in candidates:
-            if cand.index in resolved:
-                continue
-            by_label[cand.keypoint_label.strip().lower()].append(cand)
+        bipartite_progress = _run_spatial_bipartite_pass(
+            candidates=candidates,
+            resolved=resolved,
+            owned_labels=owned_labels,
+            anchor_fn=_anchor,
+            commit_fn=_commit,
+            single_point_margin_ratio=single_point_margin_ratio,
+            multi_point_margin_ratio=multi_point_margin_ratio,
+        )
 
-        bipartite_progress = False
-        for norm_label, group in by_label.items():
-            active: List[OverlappingPointCandidate] = []
-            avail_lists: List[List[str]] = []
-            for cand in group:
-                avail = [
-                    inst
-                    for inst in cand.containing_instances
-                    if norm_label not in owned_labels[inst]
-                ]
-                if avail:
-                    active.append(cand)
-                    avail_lists.append(avail)
-
-            if not active:
-                continue
-
-            if len(active) == 1:
-                cand = active[0]
-                avail = avail_lists[0]
-                if len(avail) < 2:
-                    continue
-                scored_single: List[Tuple[float, str, bool]] = []
-                valid_anchors = True
-                for inst in avail:
-                    anchor_xy, is_distinct = _anchor(inst)
-                    if anchor_xy is None:
-                        valid_anchors = False
-                        break
-                    dist = math.hypot(cand.x - anchor_xy[0], cand.y - anchor_xy[1])
-                    scored_single.append((dist, inst, is_distinct))
-                if not valid_anchors or len(scored_single) < 2:
-                    continue
-                scored_single.sort(key=lambda item: item[0])
-                best_d, best_inst, best_distinct = scored_single[0]
-                second_d, _, _ = scored_single[1]
-                if (
-                    best_distinct
-                    and second_d > 1e-6
-                    and best_d <= float(single_point_margin_ratio) * second_d
-                ):
-                    _commit(cand, best_inst)
-                    bipartite_progress = True
-                continue
-
-            if len(active) <= 6:
-                assignments = _enumerate_injective_assignments(avail_lists)
-            else:
-                assignments = []
-
-            if len(assignments) == 1:
-                for cand, inst in zip(active, assignments[0]):
-                    _commit(cand, inst)
-                bipartite_progress = True
-                continue
-
-            if len(assignments) >= 2:
-                scored_multi: List[Tuple[float, Tuple[str, ...], bool]] = []
-                for perm in assignments:
-                    total_cost = 0.0
-                    any_distinct = False
-                    possible = True
-                    for cand, inst in zip(active, perm):
-                        anchor_xy, is_distinct = _anchor(inst)
-                        if anchor_xy is None:
-                            possible = False
-                            break
-                        any_distinct = any_distinct or is_distinct
-                        total_cost += math.hypot(
-                            cand.x - anchor_xy[0], cand.y - anchor_xy[1]
-                        )
-                    if possible:
-                        scored_multi.append((total_cost, perm, any_distinct))
-
-                if len(scored_multi) >= 2:
-                    scored_multi.sort(key=lambda item: item[0])
-                    best_cost, best_perm, best_distinct = scored_multi[0]
-                    second_cost, _, _ = scored_multi[1]
-                    if (
-                        best_distinct
-                        and second_cost > 1e-6
-                        and best_cost <= float(multi_point_margin_ratio) * second_cost
-                    ):
-                        for cand, inst in zip(active, best_perm):
-                            _commit(cand, inst)
-                        bipartite_progress = True
-
+        # Pass 3: Temporal continuity matching against prior_keypoints.
         temporal_progress = False
         if not bipartite_progress and prior_inst_points:
-            by_label = defaultdict(list)
-            for cand in candidates:
-                if cand.index in resolved:
-                    continue
-                by_label[cand.keypoint_label.strip().lower()].append(cand)
+            temporal_progress = _run_temporal_bipartite_pass(
+                candidates=candidates,
+                resolved=resolved,
+                owned_labels=owned_labels,
+                temporal_anchor_fn=_temporal_anchor,
+                commit_fn=_commit,
+                single_point_margin_ratio=single_point_margin_ratio,
+                multi_point_margin_ratio=multi_point_margin_ratio,
+            )
 
-            for norm_label, group in by_label.items():
-                active = []
-                avail_lists = []
-                for cand in group:
-                    avail = [
-                        inst
-                        for inst in cand.containing_instances
-                        if norm_label not in owned_labels[inst]
-                    ]
-                    if avail:
-                        active.append(cand)
-                        avail_lists.append(avail)
-
-                if not active:
-                    continue
-
-                if len(active) == 1:
-                    cand = active[0]
-                    avail = avail_lists[0]
-                    if len(avail) < 2:
-                        continue
-                    scored_temporal_single: List[Tuple[float, str]] = []
-                    anchors_seen: List[Tuple[float, float]] = []
-                    valid_temporal = True
-                    for inst in avail:
-                        t_anchor = _temporal_anchor(inst, norm_label)
-                        if t_anchor is None:
-                            valid_temporal = False
-                            break
-                        anchors_seen.append(t_anchor)
-                        scored_temporal_single.append(
-                            (
-                                math.hypot(cand.x - t_anchor[0], cand.y - t_anchor[1]),
-                                inst,
-                            )
-                        )
-                    if not valid_temporal or len(scored_temporal_single) < 2:
-                        continue
-                    anchors_distinct = any(
-                        math.hypot(a[0] - anchors_seen[0][0], a[1] - anchors_seen[0][1])
-                        > 1e-6
-                        for a in anchors_seen[1:]
-                    )
-                    if not anchors_distinct:
-                        continue
-                    scored_temporal_single.sort(key=lambda item: item[0])
-                    best_d, best_inst = scored_temporal_single[0]
-                    second_d, _ = scored_temporal_single[1]
-                    if second_d > 1e-6 and best_d <= (
-                        float(single_point_margin_ratio) * second_d
-                    ):
-                        _commit(cand, best_inst)
-                        temporal_progress = True
-                    continue
-
-                if len(active) <= 6:
-                    assignments = _enumerate_injective_assignments(avail_lists)
-                else:
-                    assignments = []
-
-                if len(assignments) >= 2:
-                    scored_temporal_multi: List[Tuple[float, Tuple[str, ...]]] = []
-                    for perm in assignments:
-                        total_cost = 0.0
-                        possible = True
-                        for cand, inst in zip(active, perm):
-                            t_anchor = _temporal_anchor(inst, norm_label)
-                            if t_anchor is None:
-                                possible = False
-                                break
-                            total_cost += math.hypot(
-                                cand.x - t_anchor[0], cand.y - t_anchor[1]
-                            )
-                        if possible:
-                            scored_temporal_multi.append((total_cost, perm))
-                    if len(scored_temporal_multi) >= 2:
-                        scored_temporal_multi.sort(key=lambda item: item[0])
-                        best_cost, best_perm = scored_temporal_multi[0]
-                        second_cost, _ = scored_temporal_multi[1]
-                        if second_cost > 1e-6 and best_cost <= (
-                            float(multi_point_margin_ratio) * second_cost
-                        ):
-                            for cand, inst in zip(active, best_perm):
-                                _commit(cand, inst)
-                            temporal_progress = True
-
+        # Pass 4: Nested concentric polygon scale & interior-depth disambiguation.
         nested_progress = False
         if not bipartite_progress and not temporal_progress:
-            by_label = defaultdict(list)
-            for cand in candidates:
-                if cand.index in resolved:
-                    continue
-                by_label[cand.keypoint_label.strip().lower()].append(cand)
-
-            for norm_label, group in by_label.items():
-                active = []
-                avail_lists = []
-                for cand in group:
-                    avail = [
-                        inst
-                        for inst in cand.containing_instances
-                        if norm_label not in owned_labels[inst]
-                    ]
-                    if avail:
-                        active.append(cand)
-                        avail_lists.append(avail)
-
-                if not active:
-                    continue
-
-                if len(active) == 1:
-                    cand = active[0]
-                    avail = avail_lists[0]
-                    if len(avail) < 2:
-                        continue
-                    by_area = sorted(
-                        avail,
-                        key=lambda inst: (mask_area.get(inst, float("inf")), inst),
-                    )
-                    smallest, second = by_area[0], by_area[1]
-                    if _is_nested_pair(smallest, second):
-                        _commit(cand, smallest)
-                        nested_progress = True
-                    continue
-
-                if len(active) <= 6:
-                    assignments = _enumerate_injective_assignments(avail_lists)
-                else:
-                    assignments = []
-
-                if len(assignments) >= 2:
-                    involved = sorted({inst for avail in avail_lists for inst in avail})
-                    has_nested_scale = any(
-                        _is_nested_pair(u, v) or _is_nested_pair(v, u)
-                        for idx_u, u in enumerate(involved)
-                        for v in involved[idx_u + 1 :]
-                    )
-                    if not has_nested_scale:
-                        continue
-                    scored_nested: List[Tuple[float, Tuple[str, ...]]] = []
-                    for perm in assignments:
-                        deficit = 0.0
-                        for cand, inst in zip(active, perm):
-                            deficit += 1.0 - _normalized_interior_depth(
-                                inst, cand.x, cand.y
-                            )
-                        scored_nested.append((deficit, perm))
-                    scored_nested.sort(key=lambda item: item[0])
-                    best_def, best_perm = scored_nested[0]
-                    second_def, _ = scored_nested[1]
-                    if second_def > 1e-6 and best_def <= (
-                        float(multi_point_margin_ratio) * second_def
-                    ):
-                        for cand, inst in zip(active, best_perm):
-                            _commit(cand, inst)
-                        nested_progress = True
+            nested_progress = _run_nested_depth_pass(
+                candidates=candidates,
+                resolved=resolved,
+                owned_labels=owned_labels,
+                mask_area=mask_area,
+                is_nested_pair_fn=_is_nested_pair,
+                interior_depth_fn=_normalized_interior_depth,
+                commit_fn=_commit,
+                multi_point_margin_ratio=multi_point_margin_ratio,
+            )
 
         if not bipartite_progress and not temporal_progress and not nested_progress:
             break
@@ -753,7 +912,7 @@ def find_neighbor_frame_paths(
     if "_" not in stem:
         return []
     prefix, frame_token = stem.rsplit("_", 1)
-    if not prefix or not frame_token.isdigit():
+    if not prefix or not (frame_token.isascii() and frame_token.isdigit()):
         return []
     current_frame = int(frame_token)
     pad_width = max(1, len(frame_token))
@@ -764,20 +923,21 @@ def find_neighbor_frame_paths(
     by_frame: Dict[int, Path] = {}
     prefix_lower = f"{prefix}_".lower()
     try:
-        for entry in os.scandir(parent):
-            if not entry.is_file() or not entry.name.lower().endswith(".json"):
-                continue
-            entry_stem = entry.name[:-5]
-            if not entry_stem.lower().startswith(prefix_lower):
-                continue
-            suffix = entry_stem[len(prefix) + 1 :]
-            if not suffix.isdigit():
-                continue
-            other_frame = int(suffix)
-            if other_frame != current_frame:
-                by_frame[other_frame] = Path(entry.path)
-    except OSError:
-        pass
+        with os.scandir(parent) as entries:
+            for entry in entries:
+                if not entry.is_file() or not entry.name.lower().endswith(".json"):
+                    continue
+                entry_stem = entry.name[:-5]
+                if not entry_stem.lower().startswith(prefix_lower):
+                    continue
+                suffix = entry_stem[len(prefix) + 1 :]
+                if not (suffix.isascii() and suffix.isdigit()):
+                    continue
+                other_frame = int(suffix)
+                if other_frame != current_frame:
+                    by_frame[other_frame] = Path(entry.path)
+    except OSError as exc:
+        logger.debug("Failed to scan neighbor frame directory %s: %s", parent, exc)
 
     if parent.name.lower() == prefix.lower():
         try:
@@ -794,13 +954,12 @@ def find_neighbor_frame_paths(
         else:
             try:
                 store = AnnotationStore.for_frame_path(json_path)
-                if store.store_path.exists():
-                    for frame_idx in store.iter_frames():
-                        other_frame = int(frame_idx)
-                        if other_frame != current_frame and other_frame not in by_frame:
-                            by_frame[other_frame] = (
-                                parent / f"{prefix}_{other_frame:0{pad_width}d}.json"
-                            )
+                for frame_idx in store.iter_frame_numbers_fast():
+                    other_frame = int(frame_idx)
+                    if other_frame != current_frame and other_frame not in by_frame:
+                        by_frame[other_frame] = (
+                            parent / f"{prefix}_{other_frame:0{pad_width}d}.json"
+                        )
             except (AnnotationStoreError, OSError, ValueError, TypeError):
                 logger.debug(
                     "Failed to scan AnnotationStore neighbor frames for %s",

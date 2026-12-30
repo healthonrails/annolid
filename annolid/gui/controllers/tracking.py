@@ -170,12 +170,21 @@ class TrackingController(QtCore.QObject):
             self._parent_widget(), "Tracking Job Error", error_message
         )
         self._window.statusBar().showMessage(f"Error: {error_message}", 0)
-        self._window.set_tracking_ui_state(is_tracking=False)
 
         worker_that_errored = self.sender()
         if worker_that_errored is None:
             return
 
+        # Workers may emit non-fatal per-segment/per-video errors while still
+        # running remaining jobs. Never disconnect, clear references, or call
+        # deleteLater() on a running QThread; final teardown occurs on finish.
+        if (
+            callable(getattr(worker_that_errored, "isRunning", None))
+            and worker_that_errored.isRunning()
+        ):
+            return
+
+        self._window.set_tracking_ui_state(is_tracking=False)
         self._disconnect_worker_signals(worker_that_errored)
 
         if worker_that_errored == self._active_worker:
@@ -227,11 +236,19 @@ class TrackingController(QtCore.QObject):
         window = self._window
         logger.info("AnnolidWindow UI: Job finished for video %s", video_path_str)
         current_watched_folder = ""
-        watcher = window.prediction_progress_watcher
-        if watcher and watcher.directories():
-            current_watched_folder = watcher.directories()[0]
+        watcher = getattr(window, "prediction_progress_watcher", None)
+        if watcher is not None and hasattr(watcher, "directories"):
+            watched_dirs = watcher.directories()
+            if watched_dirs:
+                current_watched_folder = watched_dirs[0]
+        if not current_watched_folder:
+            current_watched_folder = str(
+                getattr(window, "prediction_progress_folder", "") or ""
+            )
 
-        if Path(video_path_str).with_suffix("") == Path(current_watched_folder):
+        if current_watched_folder and self._paths_match(
+            str(Path(video_path_str).with_suffix("")), current_watched_folder
+        ):
             window._finalize_prediction_progress(
                 f"GUI finalized for {Path(video_path_str).name}."
             )
@@ -327,6 +344,12 @@ class TrackingController(QtCore.QObject):
         )
         self._window.statusBar().showMessage(f"Error: {error_message}", 0)
         worker = self._track_all_worker
+        if (
+            worker is not None
+            and callable(getattr(worker, "isRunning", None))
+            and worker.isRunning()
+        ):
+            return
         if worker:
             self._disconnect_track_all_worker(worker)
             if worker.parent() is None:

@@ -7,6 +7,14 @@ from typing import Dict, Optional, Tuple
 import numpy as np
 
 
+def _finite_float(value: float, default: float) -> float:
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return float(default)
+    return out if math.isfinite(out) else float(default)
+
+
 class _OneEuroFilter:
     def __init__(
         self,
@@ -16,10 +24,10 @@ class _OneEuroFilter:
         beta: float,
         d_cutoff: float,
     ) -> None:
-        self.freq = max(1e-6, float(freq))
-        self.min_cutoff = max(1e-6, float(min_cutoff))
-        self.beta = float(beta)
-        self.d_cutoff = max(1e-6, float(d_cutoff))
+        self.freq = max(1e-6, _finite_float(freq, 30.0))
+        self.min_cutoff = max(1e-6, _finite_float(min_cutoff, 1.0))
+        self.beta = max(0.0, _finite_float(beta, 0.0))
+        self.d_cutoff = max(1e-6, _finite_float(d_cutoff, 1.0))
         self._x_prev: Optional[float] = None
         self._dx_prev: float = 0.0
 
@@ -79,25 +87,28 @@ class KeypointSmoother:
         kalman_miss_velocity_damping: float = 0.85,
     ) -> None:
         self.mode = str(mode or "none").strip().lower()
-        self.fps = max(1e-3, float(fps))
-        self.ema_alpha = float(np.clip(ema_alpha, 0.0, 1.0))
-        self.min_score = float(max(0.0, min_score))
-        self.one_euro_min_cutoff = float(max(1e-6, one_euro_min_cutoff))
-        self.one_euro_beta = float(one_euro_beta)
-        self.one_euro_d_cutoff = float(max(1e-6, one_euro_d_cutoff))
-        self.kalman_process_noise = float(max(1e-8, kalman_process_noise))
-        self.kalman_measurement_noise = float(max(1e-8, kalman_measurement_noise))
-        self.kalman_gate_sigma = float(max(0.0, kalman_gate_sigma))
-        self.max_jump_px = float(max(0.0, max_jump_px))
+        self.fps = max(1e-3, _finite_float(fps, 30.0))
+        self.ema_alpha = float(np.clip(_finite_float(ema_alpha, 0.7), 0.0, 1.0))
+        self.min_score = max(0.0, _finite_float(min_score, 0.25))
+        self.one_euro_min_cutoff = max(1e-6, _finite_float(one_euro_min_cutoff, 1.0))
+        self.one_euro_beta = max(0.0, _finite_float(one_euro_beta, 0.0))
+        self.one_euro_d_cutoff = max(1e-6, _finite_float(one_euro_d_cutoff, 1.0))
+        self.kalman_process_noise = max(1e-8, _finite_float(kalman_process_noise, 1e-2))
+        self.kalman_measurement_noise = max(
+            1e-8, _finite_float(kalman_measurement_noise, 1e-1)
+        )
+        self.kalman_gate_sigma = max(0.0, _finite_float(kalman_gate_sigma, 0.0))
+        self.max_jump_px = max(0.0, _finite_float(max_jump_px, 0.0))
         self.max_gap_frames = max(1, int(max_gap_frames))
         self.kalman_miss_velocity_damping = float(
-            np.clip(kalman_miss_velocity_damping, 0.0, 1.0)
+            np.clip(_finite_float(kalman_miss_velocity_damping, 0.85), 0.0, 1.0)
         )
 
         self._ema_state: Dict[str, Tuple[float, float]] = {}
         self._one_euro_state: Dict[str, Tuple[_OneEuroFilter, _OneEuroFilter]] = {}
         self._kalman_state: Dict[str, _KalmanState] = {}
         self._last_frame_index: Dict[str, int] = {}
+        self._last_valid_frame_index: Dict[str, int] = {}
 
     def reset(self) -> None:
         self._ema_state.clear()
@@ -107,6 +118,7 @@ class KeypointSmoother:
         self._one_euro_state.clear()
         self._kalman_state.clear()
         self._last_frame_index.clear()
+        self._last_valid_frame_index.clear()
 
     def reset_label(self, label: str) -> None:
         """Reset smoothing state for a single keypoint/channel label."""
@@ -117,6 +129,7 @@ class KeypointSmoother:
             pair[1].reset()
         self._kalman_state.pop(label, None)
         self._last_frame_index.pop(label, None)
+        self._last_valid_frame_index.pop(label, None)
 
     def _ensure_one_euro(self, key: str) -> Tuple[_OneEuroFilter, _OneEuroFilter]:
         state = self._one_euro_state.get(key)
@@ -142,8 +155,8 @@ class KeypointSmoother:
         if state is not None:
             return state
         x, y = float(coord[0]), float(coord[1])
-        vec = np.array([x, y, 0.0, 0.0], dtype=np.float32)
-        cov = np.eye(4, dtype=np.float32)
+        vec = np.array([x, y, 0.0, 0.0], dtype=np.float64)
+        cov = np.eye(4, dtype=np.float64)
         state = _KalmanState(state=vec, cov=cov)
         self._kalman_state[key] = state
         return state
@@ -159,7 +172,7 @@ class KeypointSmoother:
         dx = float(target[0]) - float(reference[0])
         dy = float(target[1]) - float(reference[1])
         dist = math.hypot(dx, dy)
-        if dist <= max_jump_px or dist <= 1e-9:
+        if not math.isfinite(dist) or dist <= max_jump_px or dist <= 1e-9:
             return (float(target[0]), float(target[1]))
         scale = float(max_jump_px) / dist
         return (
@@ -178,32 +191,43 @@ class KeypointSmoother:
                 [0.0, 0.0, 1.0, 0.0],
                 [0.0, 0.0, 0.0, 1.0],
             ],
-            dtype=np.float32,
+            dtype=np.float64,
         )
-        q = self.kalman_process_noise * np.eye(4, dtype=np.float32)
+        q = self.kalman_process_noise * np.eye(4, dtype=np.float64)
         state.state = f @ state.state
-        state.cov = f @ state.cov @ f.T + q
+        cov = f @ state.cov @ f.T + q
+        state.cov = 0.5 * (cov + cov.T)
         return float(state.state[0]), float(state.state[1])
 
     def _kalman_update(
         self, state: _KalmanState, coord: Tuple[float, float]
     ) -> Tuple[float, float]:
-        z = np.array([float(coord[0]), float(coord[1])], dtype=np.float32)
-        h = np.array([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]], dtype=np.float32)
-        r = self.kalman_measurement_noise * np.eye(2, dtype=np.float32)
+        z = np.array([float(coord[0]), float(coord[1])], dtype=np.float64)
+        h = np.array([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]], dtype=np.float64)
+        r = self.kalman_measurement_noise * np.eye(2, dtype=np.float64)
         y = z - (h @ state.state)
         s = h @ state.cov @ h.T + r
-        s_inv = np.linalg.inv(s)
+        try:
+            s_inv_y = np.linalg.solve(s, y)
+        except np.linalg.LinAlgError:
+            return float(state.state[0]), float(state.state[1])
         if self.kalman_gate_sigma > 0.0:
-            mahal_sq = float(y.T @ s_inv @ y)
-            if math.isfinite(mahal_sq) and mahal_sq > (
+            mahal_sq = float(y.T @ s_inv_y)
+            if not math.isfinite(mahal_sq) or mahal_sq > (
                 self.kalman_gate_sigma * self.kalman_gate_sigma
             ):
                 return float(state.state[0]), float(state.state[1])
-        k = state.cov @ h.T @ s_inv
+        try:
+            k = np.linalg.solve(s.T, h @ state.cov.T).T
+        except np.linalg.LinAlgError:
+            return float(state.state[0]), float(state.state[1])
+        if not np.all(np.isfinite(k)):
+            return float(state.state[0]), float(state.state[1])
         state.state = state.state + (k @ y)
-        i = np.eye(4, dtype=np.float32)
-        state.cov = (i - k @ h) @ state.cov
+        eye4 = np.eye(4, dtype=np.float64)
+        ikh = eye4 - (k @ h)
+        cov = (ikh @ state.cov @ ikh.T) + (k @ r @ k.T)
+        state.cov = 0.5 * (cov + cov.T)
         return float(state.state[0]), float(state.state[1])
 
     def _resolve_step_dt_and_reset_if_gap(
@@ -260,6 +284,18 @@ class KeypointSmoother:
         finite_score = float(score) if math.isfinite(float(score)) else 0.0
         gated = finite_coord and bool(mask_ok) and finite_score >= float(self.min_score)
 
+        if gated and frame_index is not None:
+            f_idx = int(frame_index)
+            prev_valid_f = self._last_valid_frame_index.get(key)
+            if prev_valid_f is not None:
+                valid_delta = f_idx - prev_valid_f
+                if valid_delta <= 0 or valid_delta > self.max_gap_frames:
+                    self.reset_label(key)
+                    self._last_frame_index[key] = f_idx
+                    eff_dt = None
+                elif mode == "one_euro" and dt is None:
+                    eff_dt = float(valid_delta) * (1.0 / max(1e-3, self.fps))
+
         if mode == "ema":
             prev = self._ema_state.get(key)
             if not gated:
@@ -276,6 +312,8 @@ class KeypointSmoother:
                     alpha * float(clamped[1]) + (1.0 - alpha) * float(prev[1]),
                 )
             self._ema_state[key] = new
+            if frame_index is not None:
+                self._last_valid_frame_index[key] = int(frame_index)
             return new
 
         if mode == "one_euro":
@@ -289,6 +327,8 @@ class KeypointSmoother:
             x = fx.update(float(clamped[0]), dt=eff_dt)
             y = fy.update(float(clamped[1]), dt=eff_dt)
             self._ema_state[key] = (float(x), float(y))
+            if frame_index is not None:
+                self._last_valid_frame_index[key] = int(frame_index)
             return (float(x), float(y))
 
         if mode == "kalman":
@@ -297,6 +337,8 @@ class KeypointSmoother:
                 if not gated:
                     return (raw_x, raw_y) if finite_coord else (0.0, 0.0)
                 self._ensure_kalman(key, (raw_x, raw_y))
+                if frame_index is not None:
+                    self._last_valid_frame_index[key] = int(frame_index)
                 return (raw_x, raw_y)
             prev_xy = (float(state.state[0]), float(state.state[1]))
             pred_x, pred_y = self._kalman_predict(state, dt=eff_dt)
@@ -316,6 +358,8 @@ class KeypointSmoother:
             clamped_upd = self._clamp_jump(updated, prev_xy, self.max_jump_px)
             state.state[0] = float(clamped_upd[0])
             state.state[1] = float(clamped_upd[1])
+            if frame_index is not None:
+                self._last_valid_frame_index[key] = int(frame_index)
             return clamped_upd
 
         return (raw_x, raw_y)

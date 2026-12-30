@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Tuple
 
 import numpy as np
 
-from annolid.tracking.annotation_adapter import AnnotationAdapter
-from annolid.tracking.cutie_mask_manager import MaskResult
-from annolid.tracking.domain import InstanceRegistry
 from annolid.utils.annotation_store import AnnotationStore
 from annolid.utils.cancellation import is_stop_requested
 from annolid.utils.files import (
@@ -19,14 +17,23 @@ from annolid.utils.files import (
 )
 from annolid.utils.logger import logger
 
+if TYPE_CHECKING:
+    from annolid.tracking.annotation_adapter import AnnotationAdapter
+    from annolid.tracking.domain import InstanceRegistry, MaskResult
+
 __all__ = [
+    "apply_fallback_masks_to_registry",
     "apply_mask_results_to_registry",
     "collect_manual_annotation_frames",
     "find_latest_tracked_frame_before",
     "is_processor_stop_requested",
     "mask_lookup_from_registry",
     "normalize_tracking_frame_range",
+    "release_video_loader",
     "report_processor_progress",
+    "resolve_video_fps",
+    "safe_load_frame",
+    "snapshot_cutie_masks",
 ]
 
 
@@ -102,11 +109,10 @@ def find_latest_tracked_frame_before(
     probe_json = video_result_folder / f"{video_result_folder.name}_000000000.json"
     try:
         store = AnnotationStore.for_frame_path(probe_json)
-        if store.store_path.exists():
-            for frame_idx in store.iter_frame_numbers_fast():
-                idx = int(frame_idx)
-                if lower < idx < upper and (best_frame is None or idx > best_frame):
-                    best_frame = idx
+        for frame_idx in store.iter_frame_numbers_fast():
+            idx = int(frame_idx)
+            if lower < idx < upper and (best_frame is None or idx > best_frame):
+                best_frame = idx
     except Exception:
         logger.debug(
             "Unable to inspect AnnotationStore while resolving tracked resume frame.",
@@ -114,19 +120,38 @@ def find_latest_tracked_frame_before(
         )
 
     best_disk_path: Optional[Path] = None
+    canonical_prefix = f"{video_result_folder.name}_".lower()
     try:
-        for entry in os.scandir(video_result_folder):
-            if not entry.is_file() or not entry.name.lower().endswith(".json"):
-                continue
-            try:
-                idx = int(get_frame_number_from_json(entry.name))
-            except (ValueError, IndexError):
-                continue
-            if lower < idx < upper and (best_frame is None or idx >= best_frame):
-                best_frame = idx
-                best_disk_path = Path(entry.path)
+        with os.scandir(video_result_folder) as entries:
+            disk_candidates = sorted(
+                (entry.name, entry.path)
+                for entry in entries
+                if entry.is_file() and entry.name.lower().endswith(".json")
+            )
     except FileNotFoundError:
         return None
+
+    for name, entry_path in disk_candidates:
+        try:
+            idx = int(get_frame_number_from_json(name))
+        except (ValueError, IndexError):
+            continue
+        if not (lower < idx < upper):
+            continue
+        try:
+            if os.path.getsize(entry_path) <= 0:
+                continue
+        except OSError:
+            continue
+        if best_frame is None or idx > best_frame:
+            best_frame = idx
+            best_disk_path = Path(entry_path)
+        elif idx == best_frame:
+            if best_disk_path is None or (
+                name.lower().startswith(canonical_prefix)
+                and not best_disk_path.name.lower().startswith(canonical_prefix)
+            ):
+                best_disk_path = Path(entry_path)
 
     if best_frame is None:
         return None
@@ -138,9 +163,107 @@ def find_latest_tracked_frame_before(
     return best_frame, candidate_path
 
 
+def safe_load_frame(video_loader: Any, frame_number: int) -> Optional[np.ndarray]:
+    """Load one video frame, converting ``KeyError``/EOF decode failures to ``None``."""
+    try:
+        return video_loader.load_frame(int(frame_number))
+    except KeyError:
+        return None
+
+
+def release_video_loader(video_loader: Any) -> None:
+    """Safely release a video loader if it exposes ``release()``."""
+    release_fn = getattr(video_loader, "release", None)
+    if callable(release_fn):
+        try:
+            release_fn()
+        except (OSError, RuntimeError, AttributeError):
+            logger.debug("Failed releasing video loader.", exc_info=True)
+
+
+def resolve_video_fps(
+    video_loader: Any,
+    config: Any = None,
+    *,
+    fps_attr: str = "tracking_smoother_fps",
+    default: float = 30.0,
+) -> float:
+    """Resolve a positive finite FPS from ``config.<fps_attr>`` or ``video_loader``."""
+    if config is not None:
+        cfg_fps = getattr(config, fps_attr, None)
+        if cfg_fps is not None:
+            try:
+                val = float(cfg_fps)
+                if math.isfinite(val) and val > 0.0:
+                    return val
+            except (TypeError, ValueError) as exc:
+                logger.debug(
+                    "Invalid configured FPS on %s (%r): %s",
+                    fps_attr,
+                    cfg_fps,
+                    exc,
+                )
+    get_fps = getattr(video_loader, "get_fps", None)
+    if callable(get_fps):
+        try:
+            val = float(get_fps())
+            if math.isfinite(val) and val > 0.0:
+                return val
+        except (TypeError, ValueError, RuntimeError, OSError) as exc:
+            logger.debug(
+                "Unable to read FPS from video loader; falling back to default: %s",
+                exc,
+            )
+    return float(default)
+
+
+def snapshot_cutie_masks(
+    mask_manager: Any,
+) -> Dict[str, Tuple[Optional[np.ndarray], Optional[list]]]:
+    """Capture a lightweight copy of the last Cutie mask/polygon per instance."""
+    if mask_manager is None:
+        return {}
+    previous: Dict[str, Tuple[Optional[np.ndarray], Optional[list]]] = {}
+    last_results = getattr(mask_manager, "_last_results", None)
+    if not isinstance(last_results, dict) or not last_results:
+        last_results = getattr(mask_manager, "_last_masks", None)
+    if not isinstance(last_results, dict):
+        return previous
+    for label, result in last_results.items():
+        raw_bitmap = getattr(result, "mask_bitmap", None)
+        if raw_bitmap is None:
+            continue
+        bitmap = np.array(raw_bitmap, copy=True)
+        raw_poly = getattr(result, "polygon", None)
+        poly = [(float(x), float(y)) for x, y in raw_poly] if raw_poly else None
+        previous[str(label)] = (bitmap, poly)
+    return previous
+
+
+def apply_fallback_masks_to_registry(
+    registry: "InstanceRegistry",
+    previous_masks: Dict[str, Tuple[Optional[np.ndarray], Optional[list]]],
+) -> None:
+    """Attach prior tracked masks to instances lacking manual polygons on resume."""
+    if not previous_masks:
+        return
+    for instance in registry:
+        has_mask = instance.mask_bitmap is not None and bool(
+            np.any(instance.mask_bitmap)
+        )
+        if has_mask or bool(instance.polygon):
+            continue
+        fallback = previous_masks.get(instance.label)
+        if not fallback:
+            continue
+        bitmap, poly = fallback
+        if bitmap is not None or poly is not None:
+            instance.set_mask(bitmap=bitmap, polygon=poly)
+
+
 def apply_mask_results_to_registry(
-    registry: InstanceRegistry,
-    mask_results: Dict[str, MaskResult],
+    registry: "InstanceRegistry",
+    mask_results: Dict[str, "MaskResult"],
 ) -> None:
     """Update ``InstanceState`` masks and polygons from Cutie ``MaskResult`` outputs."""
     for instance in registry:
@@ -154,17 +277,19 @@ def apply_mask_results_to_registry(
 
 
 def mask_lookup_from_registry(
-    registry: InstanceRegistry,
-    adapter: AnnotationAdapter,
+    registry: "InstanceRegistry",
+    adapter: "AnnotationAdapter",
 ) -> Dict[str, np.ndarray]:
-    """Build boolean ``{instance_label: HxW mask}`` lookup from an ``InstanceRegistry``."""
+    """Build non-empty boolean ``{instance_label: HxW mask}`` lookup from an ``InstanceRegistry``."""
     lookup: Dict[str, np.ndarray] = {}
     for instance in registry:
         mask = instance.mask_bitmap
-        if mask is None and instance.polygon is not None:
+        if mask is None and instance.polygon:
             mask = adapter.mask_bitmap_from_polygon(instance.polygon)
         if mask is not None:
-            lookup[instance.label] = mask.astype(bool)
+            mask_bool = np.asarray(mask, dtype=bool)
+            if mask_bool.size > 0 and bool(np.any(mask_bool)):
+                lookup[instance.label] = mask_bool
     return lookup
 
 

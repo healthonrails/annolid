@@ -644,7 +644,7 @@ class CoTrackerProcessor(BasePointTrackingProcessor):
         )
         model = self._ensure_model()
         queries = self._build_chunk_queries(
-            chunk_start_frame=start_frame,
+            chunk_start_frame=start_i,
             chunk_num_frames=video.shape[1],
         )
         try:
@@ -653,6 +653,7 @@ class CoTrackerProcessor(BasePointTrackingProcessor):
                 video,
                 online=False,
                 grid_size=grid_size,
+                grid_query_frame=grid_query_frame,
                 queries=queries,
                 backward_tracking=self._needs_backward_tracking(
                     queries,

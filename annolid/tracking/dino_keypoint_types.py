@@ -175,16 +175,21 @@ class BodyPrior:
         return (t, p)
 
     def signature(self, rc: Tuple[float, float]) -> Tuple[float, float, float]:
-        t, p = self.coords(rc)
-        rr = int(round(float(rc[0])))
-        cc = int(round(float(rc[1])))
+        r_val, c_val = float(rc[0]), float(rc[1])
+        if not (math.isfinite(r_val) and math.isfinite(c_val)):
+            return (0.0, 0.0, 0.0)
+        t, p = self.coords((r_val, c_val))
+        rr = int(round(r_val))
+        cc = int(round(c_val))
         if (
-            rr < 0
+            self.thickness_map.ndim != 2
+            or rr < 0
             or cc < 0
             or rr >= int(self.thickness_map.shape[0])
             or cc >= int(self.thickness_map.shape[1])
         ):
             thickness = 0.0
         else:
-            thickness = float(self.thickness_map[rr, cc])
+            raw_th = float(self.thickness_map[rr, cc])
+            thickness = raw_th if math.isfinite(raw_th) else 0.0
         return (t, p, thickness)

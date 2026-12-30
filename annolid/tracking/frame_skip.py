@@ -6,7 +6,7 @@ import bisect
 from pathlib import Path
 from typing import Dict, Iterable, List
 
-from annolid.utils.files import has_frame_annotation
+from annolid.utils.frame_files import has_frame_annotation
 
 
 def build_seeded_frame_index(

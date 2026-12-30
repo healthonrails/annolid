@@ -197,15 +197,21 @@ class BBoxIOUTracker:
             return instances
         untracked = SimpleInstances(image_size=instances.image_size)
         untracked.set("pred_boxes", [])
-        untracked.set("pred_classes", [])
-        untracked.set("scores", [])
+        has_classes = self._prev_instances.has("pred_classes") and instances.has(
+            "pred_classes"
+        )
+        has_scores = self._prev_instances.has("scores") and instances.has("scores")
+        if has_classes:
+            untracked.set("pred_classes", [])
+        if has_scores:
+            untracked.set("scores", [])
         untracked.set("ID", [])
         untracked.set("ID_period", [])
         untracked.set("lost_frame_count", [])
 
         prev_boxes = self._prev_instances.pred_boxes
-        prev_classes = self._prev_instances.pred_classes
-        prev_scores = self._prev_instances.scores
+        prev_classes = self._prev_instances.pred_classes if has_classes else None
+        prev_scores = self._prev_instances.scores if has_scores else None
         prev_id_period = self._prev_instances.ID_period
 
         has_masks = instances.has("pred_masks") and self._prev_instances.has(
@@ -232,8 +238,10 @@ class BBoxIOUTracker:
                 continue
 
             untracked.pred_boxes.append([x_left, y_top, x_right, y_bot])
-            untracked.pred_classes.append(int(prev_classes[idx]))
-            untracked.scores.append(float(prev_scores[idx]))
+            if has_classes and prev_classes is not None:
+                untracked.pred_classes.append(int(prev_classes[idx]))
+            if has_scores and prev_scores is not None:
+                untracked.scores.append(float(prev_scores[idx]))
             untracked.ID.append(self._prev_instances.ID[idx])
             untracked.ID_period.append(self._prev_instances.ID_period[idx])
             untracked.lost_frame_count.append(
@@ -267,12 +275,14 @@ class BBoxIOUTracker:
             untracked.pred_boxes = torch.tensor(
                 untracked.pred_boxes, dtype=torch.float32, device=target_device
             )
-            untracked.pred_classes = torch.tensor(
-                untracked.pred_classes, dtype=classes_dtype, device=target_device
-            )
-            untracked.scores = torch.tensor(
-                untracked.scores, dtype=torch.float32, device=target_device
-            )
+            if has_classes:
+                untracked.pred_classes = torch.tensor(
+                    untracked.pred_classes, dtype=classes_dtype, device=target_device
+                )
+            if has_scores:
+                untracked.scores = torch.tensor(
+                    untracked.scores, dtype=torch.float32, device=target_device
+                )
             if has_masks and len(untracked.pred_masks) > 0:
                 mask_dtype = (
                     instances.pred_masks.dtype
@@ -295,8 +305,12 @@ class BBoxIOUTracker:
                     )
         else:
             untracked.pred_boxes = np.asarray(untracked.pred_boxes, dtype=np.float32)
-            untracked.pred_classes = np.asarray(untracked.pred_classes, dtype=np.int32)
-            untracked.scores = np.asarray(untracked.scores, dtype=np.float32)
+            if has_classes:
+                untracked.pred_classes = np.asarray(
+                    untracked.pred_classes, dtype=np.int32
+                )
+            if has_scores:
+                untracked.scores = np.asarray(untracked.scores, dtype=np.float32)
             if has_masks and len(untracked.pred_masks) > 0:
                 untracked.pred_masks = np.stack(untracked.pred_masks)
             elif instances.has("pred_masks"):

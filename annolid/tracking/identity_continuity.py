@@ -7,8 +7,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 import numpy as np
-from scipy.optimize import linear_sum_assignment
 
+from annolid.utils.assignment import solve_linear_assignment
 from annolid.utils.body_part_shapes import split_body_part_csv_instance_name
 from annolid.utils.mask_geometry import (
     BBoxXYXY,
@@ -166,8 +166,18 @@ def detect_centroid_assignment_ambiguity(
     if min_absolute_improvement_px is None:
         absolute_threshold = max(8.0, math.hypot(width, height) * 0.01)
     else:
-        absolute_threshold = max(0.0, float(min_absolute_improvement_px))
-    rel_threshold = max(0.0, float(min_relative_improvement))
+        raw_abs = float(min_absolute_improvement_px)
+        if not math.isfinite(raw_abs):
+            raise ValueError(
+                f"min_absolute_improvement_px must be finite, got {min_absolute_improvement_px!r}."
+            )
+        absolute_threshold = max(0.0, raw_abs)
+    raw_rel = float(min_relative_improvement)
+    if not math.isfinite(raw_rel):
+        raise ValueError(
+            f"min_relative_improvement must be finite, got {min_relative_improvement!r}."
+        )
+    rel_threshold = max(0.0, raw_rel)
 
     changed_list: list[tuple[str, str]] = []
     total_baseline = 0.0
@@ -183,27 +193,43 @@ def detect_centroid_assignment_ambiguity(
             p_sub[:, None, 0] - c_sub[None, :, 0],
             p_sub[:, None, 1] - c_sub[None, :, 1],
         )
-        r_ind, c_ind = linear_sum_assignment(sub_cost)
-        if len(r_ind) != len(group_indices):
+        if not np.all(np.isfinite(sub_cost)):
             continue
-        group_changes = [
-            (labels[group_indices[int(c_i)]], labels[group_indices[int(r_i)]])
-            for r_i, c_i in zip(r_ind, c_ind)
-            if int(r_i) != int(c_i)
-        ]
-        if not group_changes:
+        pairs = solve_linear_assignment(sub_cost)
+        if len(pairs) != len(group_indices):
             continue
-        g_base = float(np.trace(sub_cost))
-        g_alt = float(sub_cost[r_ind, c_ind].sum())
-        g_imp = g_base - g_alt
-        if g_imp <= 0.0:
-            continue
-        g_rel = g_imp / max(g_base, 1e-9)
-        if g_imp < absolute_threshold or g_rel < rel_threshold:
-            continue
-        changed_list.extend(group_changes)
-        total_baseline += g_base
-        total_alternative += g_alt
+        perm = {int(r_i): int(c_i) for r_i, c_i in pairs}
+        visited: set[int] = set()
+        for start in range(len(group_indices)):
+            if start in visited:
+                continue
+            cycle: list[int] = []
+            cur = start
+            while cur not in visited:
+                visited.add(cur)
+                cycle.append(cur)
+                nxt = perm.get(cur)
+                if nxt is None:
+                    cycle = []
+                    break
+                cur = nxt
+            if len(cycle) < 2:
+                continue
+            c_base = float(sum(sub_cost[r_i, r_i] for r_i in cycle))
+            c_alt = float(sum(sub_cost[r_i, perm[r_i]] for r_i in cycle))
+            c_imp = c_base - c_alt
+            if c_imp <= 0.0:
+                continue
+            c_rel = c_imp / max(c_base, 1e-9)
+            if c_imp < absolute_threshold or c_rel < rel_threshold:
+                continue
+            for r_i in cycle:
+                c_i = perm[r_i]
+                changed_list.append(
+                    (labels[group_indices[c_i]], labels[group_indices[r_i]])
+                )
+            total_baseline += c_base
+            total_alternative += c_alt
 
     if not changed_list:
         return None

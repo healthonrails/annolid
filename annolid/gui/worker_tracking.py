@@ -146,6 +146,8 @@ class TrackAllWorker(QThread):
             raise RuntimeError(
                 "PyTorch is required for tracking. Install torch to enable this feature."
             )
+        if bool((self.config or {}).get("use_cpu_only", False)):
+            return torch_mod.device("cpu")
         if torch_mod.cuda.is_available():
             return torch_mod.device("cuda:0")
         elif (
@@ -231,13 +233,17 @@ class TrackAllWorker(QThread):
             self.log_gpu_memory(video_name, f"Segment {seg_idx} - Before")
 
             segment_executor = None
+            attempt_config = dict(self.config)
+            if device.type == "cpu":
+                attempt_config["use_cpu_only"] = True
+                attempt_config["optical_flow_torch_device"] = "cpu"
             try:
                 segment_executor = create_segmented_cutie_executor(
                     video_path_str=str(video_path),
                     segment_annotated_frame=segment.annotated_frame,
                     segment_start_frame=segment.segment_start_frame,
                     segment_end_frame=segment.segment_end_frame,
-                    processing_config=self.config,
+                    processing_config=attempt_config,
                     pred_worker=self,
                     device=device,
                     cutie_engine=shared_cutie_engine,
@@ -487,6 +493,10 @@ class TrackAllWorker(QThread):
                 )
                 return False
 
+            attempt_config = dict(self.config)
+            if device.type == "cpu":
+                attempt_config["use_cpu_only"] = True
+                attempt_config["optical_flow_torch_device"] = "cpu"
             try:
                 processor = build_tracking_video_processor(
                     video_path=str(video_path),
@@ -494,7 +504,7 @@ class TrackAllWorker(QThread):
                     save_image_to_disk=False,
                     device=device,
                     results_folder=str(output_folder),
-                    **self.config,
+                    **attempt_config,
                 )
                 self.logger.info(
                     f"Initialized Cutie tracking processor for {video_name} with video_path: {video_path}"

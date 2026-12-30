@@ -2,27 +2,21 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from collections import OrderedDict
+import math
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
-import torch
 from PIL import Image
 
 from annolid.data.videos import CV2Video as CV2Video
-from annolid.features import Dinov3Config, Dinov3FeatureExtractor
 from annolid.features.dino_models import (
     DEFAULT_DINO_FEATURE_MODEL_ID,
     resolve_dino_model_from_runtime,
     resolve_dino_model_id,
     set_dino_model_on_runtime,
     supports_matryoshka_truncation,
-)
-from annolid.features.dinov3_feature_grid import (
-    apply_channel_debias_basis,
-    extract_feature_grid,
-    normalize_feature_grid,
-    svd_positional_basis,
 )
 from annolid.tracking.annotation_adapter import AnnotationAdapter as AnnotationAdapter
 from annolid.tracking.configuration import CutieDinoTrackerConfig
@@ -157,6 +151,31 @@ from annolid.utils.files import (
 )
 from annolid.utils.logger import logger
 
+if TYPE_CHECKING:
+    import torch
+
+# Lazy/monkeypatchable DINO feature extractor sentinels (resolved on demand
+# when None so lean `annolid[gui]` installs never import torch at module load).
+Dinov3Config: Any = None
+Dinov3FeatureExtractor: Any = None
+
+
+def _resolve_dinov3_classes() -> Tuple[Any, Any]:
+    cfg_cls = Dinov3Config
+    ext_cls = Dinov3FeatureExtractor
+    if cfg_cls is None or ext_cls is None:
+        from annolid.features import (
+            Dinov3Config as _Dinov3Config,
+            Dinov3FeatureExtractor as _Dinov3FeatureExtractor,
+        )
+
+        if cfg_cls is None:
+            cfg_cls = _Dinov3Config
+        if ext_cls is None:
+            ext_cls = _Dinov3FeatureExtractor
+    return cfg_cls, ext_cls
+
+
 _register_tracker_namespace(globals())
 
 __all__ = [
@@ -264,6 +283,17 @@ __all__ = [
 ]
 
 
+_MAX_SVD_BASIS_CACHE_ENTRIES = 32
+
+
+def _pil_to_gray(image: Image.Image) -> np.ndarray:
+    """Convert any PIL image mode (RGB, RGBA, L, P, etc.) safely to 2D uint8 gray."""
+    if image.mode == "L":
+        return np.asarray(image, dtype=np.uint8)
+    rgb = image if image.mode == "RGB" else image.convert("RGB")
+    return cv2.cvtColor(np.asarray(rgb, dtype=np.uint8), cv2.COLOR_RGB2GRAY)
+
+
 class DinoKeypointTracker:
     """Patch descriptor tracker with optional mask-aware constraints."""
 
@@ -301,14 +331,15 @@ class DinoKeypointTracker:
             effective_mdim = None
         else:
             effective_mdim = requested_mdim
-        cfg = Dinov3Config(
+        cfg_cls, extractor_cls = _resolve_dinov3_classes()
+        cfg = cfg_cls(
             model_name=model_name,
             short_side=short_side,
             device=device,
             layers=(-2, -1),
             matryoshka_dim=effective_mdim,
         )
-        self.extractor = Dinov3FeatureExtractor(cfg)
+        self.extractor = extractor_cls(cfg)
         self.search_radius = max(1, int(search_radius))
         self.min_similarity = float(min_similarity)
         self.momentum = float(np.clip(momentum, 0.0, 1.0))
@@ -352,9 +383,9 @@ class DinoKeypointTracker:
         self._last_norm_feats: Optional[torch.Tensor] = None
         self._last_grid_hw: Optional[Tuple[int, int]] = None
         self._prev_matching_feats: Optional[torch.Tensor] = None
-        self._svd_positional_basis_cache: Dict[
+        self._svd_positional_basis_cache: OrderedDict[
             Tuple[str, int, int, int, int], torch.Tensor
-        ] = {}
+        ] = OrderedDict()
         self._stop_requested = False
         self.keypoint_refine_radius = max(
             0, int(getattr(self.runtime_config, "keypoint_refine_radius", 0))
@@ -414,7 +445,8 @@ class DinoKeypointTracker:
     def reset_state(self, *, preserve_manual_anchors: bool = False) -> None:
         """Restore tracker state to a clean slate prior to (re)starting."""
         self.tracks.clear()
-        self._stop_requested = False
+        if not preserve_manual_anchors:
+            self._stop_requested = False
         self.prev_gray = None
         self.prev_scale = (1.0, 1.0)
         self._last_patch_masks = {}
@@ -435,81 +467,92 @@ class DinoKeypointTracker:
         self._last_grid_hw = None
         self._prev_matching_feats = None
 
+    def release_transient_caches(self) -> None:
+        """Release transient per-frame tensors and bounded SVD basis caches."""
+        self._last_norm_feats = None
+        self._last_grid_hw = None
+        self._prev_matching_feats = None
+        self.prev_gray = None
+        self._svd_positional_basis_cache.clear()
+
     def start(
         self,
         image: Image.Image,
         registry: InstanceRegistry,
         mask_lookup: Optional[Dict[str, np.ndarray]] = None,
     ) -> None:
+        if self._stop_requested:
+            return
         self.reset_state(preserve_manual_anchors=True)
         self._is_fresh_start = True  # Signal that the next update is the first
-        if self._stop_requested:
-            return
 
-        polygons: List[List[Tuple[float, float]]] = [
-            [(float(x), float(y)) for x, y in instance.polygon]
-            for instance in registry
-            if instance.polygon
-        ]
+        import torch
 
-        feats, scale_x, scale_y, grid_hw = self._prepare_roi_inputs(
-            image=image,
-            mask_lookup=mask_lookup,
-            polygons=polygons,
-        )
-        if self._stop_requested:
-            return
-        matching_feats = self._prepare_matching_feature_grid(feats)
-        context_map = self._compute_context_map(matching_feats)
-        cropped_masks = self._crop_masks_for_roi(mask_lookup)
-        self._last_patch_masks = {}
-        self._mask_miss_counts = {}
-        mask_cache = self._build_mask_cache(
-            matching_feats,
-            cropped_masks,
-            grid_hw,
-            allow_fallback=False,
-        )
-        default_region_feats, instance_region_feats = (
-            self._resolve_instance_region_feats(matching_feats, mask_cache)
-        )
-        self._prev_matching_feats = default_region_feats.detach()
-        body_priors: Dict[str, BodyPrior] = {}
-        if float(self.runtime_config.structural_consistency_weight) > 0.0:
-            body_priors = self._compute_body_priors(mask_cache)
+        with torch.inference_mode():
+            polygons: List[List[Tuple[float, float]]] = [
+                [(float(x), float(y)) for x, y in instance.polygon]
+                for instance in registry
+                if instance.polygon
+            ]
 
-        frame_gray = cv2.cvtColor(np.array(image), cv2.COLOR_RGB2GRAY)
-        self.prev_scale = (scale_x, scale_y)
-        self.tracks = initialize_seed_tracks(
-            registry=registry,
-            default_region_feats=default_region_feats,
-            instance_region_feats=instance_region_feats,
-            mask_cache=mask_cache,
-            context_map=context_map,
-            body_priors=body_priors,
-            frame_gray=frame_gray,
-            runtime_config=self.runtime_config,
-            manual_anchor_codebooks=self._manual_anchor_codebooks,
-            manual_pixel_templates=self._manual_pixel_templates,
-            scale_x=scale_x,
-            scale_y=scale_y,
-            grid_hw=grid_hw,
-            pixel_to_patch_fn=self._pixel_to_patch,
-            sample_point_descriptor_fn=self._sample_point_descriptor,
-            reference_descriptor_fn=self._reference_descriptor,
-            update_manual_anchor_fn=self._update_manual_anchor_codebook,
-            apply_mask_descriptor_fn=self._apply_mask_descriptor,
-            collect_appearance_codebook_fn=self._collect_appearance_codebook,
-            sample_support_probes_fn=self._sample_support_probes,
-            update_part_shared_fn=self._update_part_shared_descriptor,
-            resolve_homologous_fn=self._resolve_homologous_seed_descriptor,
-            normalize_descriptor_fn=self._normalize_descriptor,
-        )
+            feats, scale_x, scale_y, grid_hw = self._prepare_roi_inputs(
+                image=image,
+                mask_lookup=mask_lookup,
+                polygons=polygons,
+            )
+            if self._stop_requested:
+                return
+            matching_feats = self._prepare_matching_feature_grid(feats)
+            context_map = self._compute_context_map(matching_feats)
+            cropped_masks = self._crop_masks_for_roi(mask_lookup)
+            self._last_patch_masks = {}
+            self._mask_miss_counts = {}
+            mask_cache = self._build_mask_cache(
+                matching_feats,
+                cropped_masks,
+                grid_hw,
+                allow_fallback=False,
+            )
+            default_region_feats, instance_region_feats = (
+                self._resolve_instance_region_feats(matching_feats, mask_cache)
+            )
+            self._prev_matching_feats = default_region_feats.detach()
+            body_priors: Dict[str, BodyPrior] = {}
+            if float(self.runtime_config.structural_consistency_weight) > 0.0:
+                body_priors = self._compute_body_priors(mask_cache)
 
-        self.prev_gray = frame_gray
-        self._initialize_structural_refs(registry)
-        self._initialize_symmetry_refs(registry)
-        self._initialize_instance_spans(registry, mask_lookup)
+            frame_gray = _pil_to_gray(image)
+            self.prev_scale = (scale_x, scale_y)
+            self.tracks = initialize_seed_tracks(
+                registry=registry,
+                default_region_feats=default_region_feats,
+                instance_region_feats=instance_region_feats,
+                mask_cache=mask_cache,
+                context_map=context_map,
+                body_priors=body_priors,
+                frame_gray=frame_gray,
+                runtime_config=self.runtime_config,
+                manual_anchor_codebooks=self._manual_anchor_codebooks,
+                manual_pixel_templates=self._manual_pixel_templates,
+                scale_x=scale_x,
+                scale_y=scale_y,
+                grid_hw=grid_hw,
+                pixel_to_patch_fn=self._pixel_to_patch,
+                sample_point_descriptor_fn=self._sample_point_descriptor,
+                reference_descriptor_fn=self._reference_descriptor,
+                update_manual_anchor_fn=self._update_manual_anchor_codebook,
+                apply_mask_descriptor_fn=self._apply_mask_descriptor,
+                collect_appearance_codebook_fn=self._collect_appearance_codebook,
+                sample_support_probes_fn=self._sample_support_probes,
+                update_part_shared_fn=self._update_part_shared_descriptor,
+                resolve_homologous_fn=self._resolve_homologous_seed_descriptor,
+                normalize_descriptor_fn=self._normalize_descriptor,
+            )
+
+            self.prev_gray = frame_gray
+            self._initialize_structural_refs(registry)
+            self._initialize_symmetry_refs(registry)
+            self._initialize_instance_spans(registry, mask_lookup)
 
     def _prepare_update_frame_context(
         self,
@@ -563,7 +606,7 @@ class DinoKeypointTracker:
             compute_active_mask_relations(mask_lookup, self._instance_ref_span)
         )
 
-        frame_gray = cv2.cvtColor(np.array(image), cv2.COLOR_RGB2GRAY)
+        frame_gray = _pil_to_gray(image)
         prev_gray = self.prev_gray
         dense_flow_cache: Optional[np.ndarray] = None
         dense_flow_computed = False
@@ -898,7 +941,11 @@ class DinoKeypointTracker:
             assignment_prior = cand_state["motion_priors"].get(track.key)
 
             quality = float(assignment.similarity) if assignment else -1.0
-            if assignment is None or quality < scoring.effective_min_similarity:
+            if (
+                assignment is None
+                or not math.isfinite(quality)
+                or quality < scoring.effective_min_similarity
+            ):
                 track.misses += 1
                 visible = False
                 const_xy = self._predict_constellation_xy(
@@ -909,6 +956,13 @@ class DinoKeypointTracker:
                 ):
                     x, y = const_xy
                     track.last_position = (float(x), float(y))
+                    track.patch_rc = self._pixel_to_patch(
+                        float(x),
+                        float(y),
+                        ctx["scale_x"],
+                        ctx["scale_y"],
+                        ctx["grid_hw"],
+                    )
                 else:
                     x, y = base_x, base_y
                 self._handle_track_miss_limits(
@@ -983,6 +1037,10 @@ class DinoKeypointTracker:
                         point_in_mask_fn=self._point_in_mask,
                         snap_point_to_mask_fn=self.snap_point_to_mask,
                         handle_miss_limits_fn=self._handle_track_miss_limits,
+                        pixel_to_patch_fn=self._pixel_to_patch,
+                        scale_x=ctx["scale_x"],
+                        scale_y=ctx["scale_y"],
+                        grid_hw=ctx["grid_hw"],
                     )
                 else:
                     visible = True
@@ -1017,13 +1075,16 @@ class DinoKeypointTracker:
                         update_appearance_codebook_fn=self._update_appearance_codebook,
                         refresh_support_probes_fn=self._refresh_support_probes,
                         update_support_probe_mask_flags_fn=self._update_support_probe_mask_flags,
+                        instance_angle_rad=instance_rotations.get(track.instance_label),
                     )
                     accepted_visible_by_inst.setdefault(
                         track.instance_label, []
                     ).append((track.display_label, float(x), float(y)))
                     current_visible_positions[track.key] = (float(x), float(y))
 
-            quality = max(0.0, quality)
+            quality = (
+                float(np.clip(quality, 0.0, 1.0)) if math.isfinite(quality) else 0.0
+            )
             results_by_key[track.key] = {
                 "id": track.key,
                 "label": track.storage_label,
@@ -1034,13 +1095,13 @@ class DinoKeypointTracker:
                 "velocity": track.velocity,
                 "misses": track.misses,
                 "quality": quality,
-                "confidence": max(0.0, min(1.0, quality)),
+                "confidence": quality,
                 "symmetry_partner": track.symmetry_partner,
                 "symmetry_sign": track.symmetry_sign,
             }
             if visible:
                 track.last_position = (float(x), float(y))
-            track.quality = max(0.0, min(1.0, quality))
+            track.quality = quality
 
         return [results_by_key[k] for k in self.tracks if k in results_by_key]
 
@@ -1052,17 +1113,20 @@ class DinoKeypointTracker:
         if self._stop_requested or not self.tracks:
             return []
 
-        ctx = self._prepare_update_frame_context(image, mask_lookup)
-        if ctx is None:
-            return []
-        cand_state = self._collect_update_candidates(ctx)
-        results = self._finalize_update_assignments(ctx, cand_state)
-        self._update_symmetry_midpoints()
+        import torch
 
-        if self._is_fresh_start:
-            self._is_fresh_start = False  # Clear the fresh start flag
-        self._prev_matching_feats = ctx["default_region_feats"].detach()
-        return results
+        with torch.inference_mode():
+            ctx = self._prepare_update_frame_context(image, mask_lookup)
+            if ctx is None:
+                return []
+            cand_state = self._collect_update_candidates(ctx)
+            results = self._finalize_update_assignments(ctx, cand_state)
+            self._update_symmetry_midpoints()
+
+            if self._is_fresh_start:
+                self._is_fresh_start = False  # Clear the fresh start flag
+            self._prev_matching_feats = ctx["default_region_feats"].detach()
+            return results
 
     def apply_external_corrections(
         self,
@@ -1079,24 +1143,27 @@ class DinoKeypointTracker:
         if feats is None or grid_hw is None:
             return
         scale_x, scale_y = self.prev_scale
-        apply_external_correction_batch(
-            tracks=self.tracks,
-            corrections=corrections,
-            feats=feats,
-            grid_hw=grid_hw,
-            scale_x=scale_x,
-            scale_y=scale_y,
-            blend_alpha=blend_alpha,
-            runtime_config=self.runtime_config,
-            last_patch_masks=self._last_patch_masks,
-            prev_gray=self.prev_gray,
-            manual_pixel_templates=self._manual_pixel_templates,
-            pixel_to_patch_fn=self._pixel_to_patch,
-            sample_point_descriptor_fn=self._sample_point_descriptor,
-            normalize_descriptor_fn=self._normalize_descriptor,
-            update_appearance_codebook_fn=self._update_appearance_codebook,
-            procrustes_rotation_fn=self._procrustes_rotation_for_instance,
-        )
+        import torch
+
+        with torch.inference_mode():
+            apply_external_correction_batch(
+                tracks=self.tracks,
+                corrections=corrections,
+                feats=feats,
+                grid_hw=grid_hw,
+                scale_x=scale_x,
+                scale_y=scale_y,
+                blend_alpha=blend_alpha,
+                runtime_config=self.runtime_config,
+                last_patch_masks=self._last_patch_masks,
+                prev_gray=self.prev_gray,
+                manual_pixel_templates=self._manual_pixel_templates,
+                pixel_to_patch_fn=self._pixel_to_patch,
+                sample_point_descriptor_fn=self._sample_point_descriptor,
+                normalize_descriptor_fn=self._normalize_descriptor,
+                update_appearance_codebook_fn=self._update_appearance_codebook,
+                procrustes_rotation_fn=self._procrustes_rotation_for_instance,
+            )
         if clear_cache:
             self._last_norm_feats = None
             self._last_grid_hw = None
@@ -1449,6 +1516,8 @@ class DinoKeypointTracker:
 
     @staticmethod
     def _normalize_feature_grid(feats: torch.Tensor) -> torch.Tensor:
+        from annolid.features.dinov3_feature_grid import normalize_feature_grid
+
         return normalize_feature_grid(feats)
 
     def _prepare_matching_feature_grid(self, feats: torch.Tensor) -> torch.Tensor:
@@ -1488,6 +1557,8 @@ class DinoKeypointTracker:
         if roi_w <= 0 or roi_h <= 0:
             roi_w = max(1, int(grid_w * self.patch_size))
             roi_h = max(1, int(grid_h * self.patch_size))
+        from annolid.features.dinov3_feature_grid import svd_positional_basis
+
         model_key = str(getattr(getattr(self.extractor, "cfg", None), "model_name", ""))
         basis = svd_positional_basis(
             extractor=self.extractor,
@@ -1498,6 +1569,13 @@ class DinoKeypointTracker:
             model_key=model_key,
             image_size=(int(roi_w), int(roi_h)),
         )
+        while len(self._svd_positional_basis_cache) > _MAX_SVD_BASIS_CACHE_ENTRIES:
+            if isinstance(self._svd_positional_basis_cache, OrderedDict):
+                self._svd_positional_basis_cache.popitem(last=False)
+            else:
+                self._svd_positional_basis_cache.pop(
+                    next(iter(self._svd_positional_basis_cache))
+                )
         if basis is None:
             return None
         return basis.to(device=feats.device, dtype=feats.dtype)
@@ -1509,6 +1587,8 @@ class DinoKeypointTracker:
         *,
         strength: float,
     ) -> torch.Tensor:
+        from annolid.features.dinov3_feature_grid import apply_channel_debias_basis
+
         return apply_channel_debias_basis(feats, basis, strength=strength)
 
     @staticmethod
@@ -1564,6 +1644,8 @@ class DinoKeypointTracker:
         )
 
     def _extract_features(self, image: Image.Image) -> torch.Tensor:
+        from annolid.features.dinov3_feature_grid import extract_feature_grid
+
         return extract_feature_grid(self.extractor, image)
 
     def _prepare_roi_inputs(

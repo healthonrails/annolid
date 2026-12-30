@@ -49,6 +49,7 @@ class TrackingWorker(QThread):
         super().__init__(parent)
         self.logger = logging.getLogger(f"{__name__}.{self.__class__.__name__}")
         self.global_config = dict(global_config or {})
+        self.config = self.global_config
         self._is_running = True
         self.processing_jobs = self._validate_jobs(processing_jobs)
         self.current_video_path_being_processed_for_ui: Optional[str] = None
@@ -93,8 +94,11 @@ class TrackingWorker(QThread):
     def _select_device(self) -> "torch.device | str":
         from annolid.utils.devices import resolve_torch_device
 
+        use_cpu = bool((self.global_config or {}).get("use_cpu_only", False))
         return resolve_torch_device(
-            prefer_cuda_index=True, fallback_str_without_torch=True
+            requested="cpu" if use_cpu else None,
+            prefer_cuda_index=True,
+            fallback_str_without_torch=True,
         )
 
     def _log_gpu_memory(self, task_name: str, stage: str):  # Helper
@@ -384,11 +388,17 @@ class TrackingWorker(QThread):
                             )
                             return False
 
-                        if (
-                            "Error" in status_message
-                            or "not found" in status_message
-                            or "Failed" in status_message
-                        ):
+                        msg_str = str(status_message or "").strip()
+                        msg_low = msg_str.lower()
+                        is_segment_failure = (
+                            msg_low.startswith(
+                                ("error", "failed", "critical", "unsupported")
+                            )
+                            or "not found" in msg_low
+                            or ": error" in msg_low
+                            or " failed:" in msg_low
+                        )
+                        if is_segment_failure:
                             self.error.emit(
                                 f"Segment failed ({video_name}, ann:{segment_obj.annotated_frame}): {status_message}"
                             )

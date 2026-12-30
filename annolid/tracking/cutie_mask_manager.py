@@ -2,22 +2,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
-import torch
 
-from annolid.segmentation.cutie_vos.interactive_utils import (
-    image_to_torch,
-    torch_prob_to_numpy_mask,
-)
-from annolid.segmentation.cutie_vos.inference.inference_core import InferenceCore
-from annolid.segmentation.cutie_vos.predict import CutieCoreVideoProcessor
 from annolid.tracking.annotation_adapter import AnnotationAdapter
 from annolid.tracking.configuration import CutieDinoTrackerConfig
-from annolid.tracking.domain import InstanceRegistry, InstanceState
+from annolid.tracking.domain import InstanceRegistry, InstanceState, MaskResult
 from annolid.utils.logger import logger
 from annolid.utils.mask_geometry import (
     BBoxXYXY,
@@ -25,12 +17,47 @@ from annolid.utils.mask_geometry import (
     tight_mask_bbox,
 )
 
+__all__ = ["CutieMaskManager", "MaskResult"]
 
-@dataclass(slots=True)
-class MaskResult:
-    instance_label: str
-    mask_bitmap: np.ndarray
-    polygon: List[Tuple[float, float]]
+# Lazy/monkeypatchable Cutie class sentinels (resolved on demand when None so
+# lean `annolid[gui]` installs never import torch/cutie_vos at module load).
+InferenceCore: Any = None
+CutieCoreVideoProcessor: Any = None
+
+
+def _lazy_torch() -> Any:
+    import torch
+
+    return torch
+
+
+def _lazy_interactive_utils() -> Tuple[Any, Any]:
+    from annolid.segmentation.cutie_vos.interactive_utils import (
+        image_to_torch,
+        torch_prob_to_numpy_mask,
+    )
+
+    return image_to_torch, torch_prob_to_numpy_mask
+
+
+def _resolve_inference_core_cls() -> Any:
+    if InferenceCore is not None:
+        return InferenceCore
+    from annolid.segmentation.cutie_vos.inference.inference_core import (
+        InferenceCore as _InferenceCore,
+    )
+
+    return _InferenceCore
+
+
+def _resolve_cutie_processor_cls() -> Any:
+    if CutieCoreVideoProcessor is not None:
+        return CutieCoreVideoProcessor
+    from annolid.segmentation.cutie_vos.predict import (
+        CutieCoreVideoProcessor as _CutieCoreVideoProcessor,
+    )
+
+    return _CutieCoreVideoProcessor
 
 
 class CutieMaskManager:
@@ -41,13 +68,17 @@ class CutieMaskManager:
         video_path: Path,
         adapter: AnnotationAdapter,
         config: CutieDinoTrackerConfig,
+        results_folder: Optional[Path] = None,
     ) -> None:
         self.video_path = Path(video_path)
         self.adapter = adapter
         self.config = config
+        self.results_folder = (
+            Path(results_folder) if results_folder is not None else None
+        )
         self.enabled = bool(config.use_cutie_tracking)
-        self._processor: Optional[CutieCoreVideoProcessor] = None
-        self._core: Optional[InferenceCore] = None
+        self._processor: Any = None
+        self._core: Any = None
         self._device: Optional[str] = None
         self._label_to_value: Dict[str, int] = {}
         self._value_to_label: Dict[int, str] = {}
@@ -84,23 +115,44 @@ class CutieMaskManager:
         try:
             self._ensure_core()
         except Exception as exc:  # pragma: no cover - defensive
-            if not self._reinitialize_cpu_core_on_oom(exc):
+            try:
+                migrated = self._reinitialize_cpu_core_on_oom(exc)
+            except Exception as fallback_exc:
+                self._handle_failure(
+                    fallback_exc, "Failed to initialize Cutie CPU fallback core"
+                )
+                return
+            if not migrated:
                 self._handle_failure(exc, "Failed to initialize Cutie core")
                 return
 
         mask_values = self._build_initial_mask(registry)
         if not mask_values:
             logger.warning("Cutie prime skipped: no initial mask available.")
+            self._initialized = False
+            self._label_to_value = {}
+            self._value_to_label = {}
             return
 
         if self._initialized:
             # A manual seed is authoritative. Keep the loaded model, but discard
             # prior propagation memory so stale masks cannot override it.
-            self._core = InferenceCore(self._processor.cutie, cfg=self._processor.cfg)
+            try:
+                if self._processor is None:
+                    self._ensure_core()
+                else:
+                    inference_core_cls = _resolve_inference_core_cls()
+                    self._core = inference_core_cls(
+                        self._processor.cutie, cfg=self._processor.cfg
+                    )
+            except Exception as exc:
+                self._handle_failure(exc, "Failed to reset Cutie core on re-prime")
+                return
 
         composed_mask = mask_values["mask"]
         mapping = mask_values["mapping"]
 
+        torch = _lazy_torch()
         mask_tensor = torch.from_numpy(np.ascontiguousarray(composed_mask))
         try:
             frame_tensor = self._prepare_frame_tensor(frame)
@@ -113,7 +165,14 @@ class CutieMaskManager:
                 resize_output=False,
             )
         except Exception as exc:  # pragma: no cover - device level failure
-            if self._reinitialize_cpu_core_on_oom(exc):
+            try:
+                migrated = self._reinitialize_cpu_core_on_oom(exc)
+            except Exception as fallback_exc:
+                self._handle_failure(
+                    fallback_exc, "Cutie CPU fallback initialization failed"
+                )
+                return
+            if migrated:
                 try:
                     frame_tensor = self._prepare_frame_tensor(frame)
                     self._step_core(
@@ -151,10 +210,15 @@ class CutieMaskManager:
                 output_size=tuple(frame.shape[:2]),
             )
         except Exception as exc:  # pragma: no cover - device level failure
-            if (
-                self._reinitialize_cpu_core_on_oom(exc)
-                and self._reprime_from_last_state()
-            ):
+            try:
+                recovered = (
+                    self._reinitialize_cpu_core_on_oom(exc)
+                    and self._reprime_from_last_state()
+                )
+            except Exception as fallback_exc:
+                self._handle_failure(fallback_exc, "Cutie CPU fallback recovery failed")
+                return {}
+            if recovered:
                 try:
                     frame_tensor = self._prepare_frame_tensor(frame)
                     prediction = self._step_core(
@@ -169,11 +233,23 @@ class CutieMaskManager:
                 self._handle_failure(exc, "Cutie update failed")
                 return {}
 
+        torch = _lazy_torch()
+        _, torch_prob_to_numpy_mask = _lazy_interactive_utils()
         output_prob_to_mask = getattr(self._core, "output_prob_to_mask", None)
         if callable(output_prob_to_mask) and isinstance(prediction, torch.Tensor):
             prediction = output_prob_to_mask(prediction)
 
         mask = torch_prob_to_numpy_mask(prediction)
+        if mask.ndim != 2 or mask.size == 0:
+            return {}
+        target_h, target_w = int(frame.shape[0]), int(frame.shape[1])
+        if mask.shape != (target_h, target_w) and target_h > 0 and target_w > 0:
+            cv2 = self._lazy_cv2()
+            mask = cv2.resize(
+                mask.astype(np.int32, copy=False),
+                (target_w, target_h),
+                interpolation=cv2.INTER_NEAREST,
+            )
         pred_bboxes = extract_index_mask_bboxes(mask)
         results: Dict[str, MaskResult] = {}
         current_bboxes: Dict[str, BBoxXYXY] = {}
@@ -271,7 +347,7 @@ class CutieMaskManager:
             if label in updated:
                 continue
             previous = self._last_results.get(label)
-            if previous is None:
+            if previous is None or previous.mask_bitmap is None:
                 continue
             misses = self._mask_miss_counts.get(label, 0) + 1
             self._mask_miss_counts[label] = misses
@@ -289,6 +365,8 @@ class CutieMaskManager:
                 fallback_bbox = tight_mask_bbox(fallback_bitmap)
             elif fallback_bbox is None:
                 fallback_bbox = tight_mask_bbox(fallback_bitmap)
+            if fallback_bbox is None:
+                continue
             polygon = self._mask_to_polygon(fallback_bitmap, bbox=fallback_bbox)
             updated[label] = MaskResult(
                 instance_label=label,
@@ -329,22 +407,32 @@ class CutieMaskManager:
             )
             self._mask_miss_counts[instance.label] = 0
 
-    def _prepare_frame_tensor(self, frame: np.ndarray) -> torch.Tensor:
+    def _resolve_results_folder(self) -> Optional[str]:
+        folder = (
+            getattr(self, "results_folder", None)
+            or getattr(self.adapter, "result_folder", None)
+            or getattr(self.adapter, "annotations_dir", None)
+        )
+        return str(folder) if folder else None
+
+    def _prepare_frame_tensor(self, frame: np.ndarray) -> Any:
         """Resize before device transfer when the owning processor supports it."""
         prepare = getattr(self._processor, "_prepare_frame_tensor", None)
         if callable(prepare):
             return prepare(frame)
+        image_to_torch, _ = _lazy_interactive_utils()
         return image_to_torch(frame, device=self._device)
 
     def _step_core(
         self,
-        frame: torch.Tensor,
-        mask: Optional[torch.Tensor] = None,
+        frame: Any,
+        mask: Optional[Any] = None,
         **kwargs,
-    ) -> torch.Tensor:
+    ) -> Any:
         """Run one CUTIE step without graph retention and with safe CUDA AMP."""
         if self._core is None:
             raise RuntimeError("CUTIE inference core is not initialized.")
+        torch = _lazy_torch()
         cfg = getattr(self._processor, "cfg", None)
         amp_enabled = bool(getattr(cfg, "amp", False)) and str(
             self._device
@@ -363,15 +451,14 @@ class CutieMaskManager:
         if requested_device == "auto":
             requested_device = ""
         use_cpu_only = requested_device == "cpu"
-        adapter_folder = getattr(self.adapter, "result_folder", None) or getattr(
-            self.adapter, "annotations_dir", None
-        )
-        processor = CutieCoreVideoProcessor(
+        processor_cls = _resolve_cutie_processor_cls()
+        inference_core_cls = _resolve_inference_core_cls()
+        processor = processor_cls(
             str(self.video_path),
             mem_every=self.config.cutie_mem_every,
             t_max_value=self.config.cutie_max_mem_frames,
             model_weights_path=getattr(self.config, "cutie_weights_path", None),
-            results_folder=str(adapter_folder) if adapter_folder else None,
+            results_folder=self._resolve_results_folder(),
             use_cpu_only=use_cpu_only,
             debug=False,
         )
@@ -384,17 +471,21 @@ class CutieMaskManager:
             processor.device = requested_device
         self._processor = processor
         self._device = str(getattr(processor, "device", requested_device or "cpu"))
-        self._core = InferenceCore(processor.cutie, cfg=processor.cfg)
+        self._core = inference_core_cls(processor.cutie, cfg=processor.cfg)
 
     def _reinitialize_cpu_core_on_oom(self, exc: Exception) -> bool:
         """Migrate Cutie inference core to CPU when accelerator memory is exhausted."""
         if "out of memory" not in str(exc).lower():
             return False
-        prev_dev = str(self._device or "")
-        if prev_dev.lower() == "cpu":
+        prev_dev = str(self._device or "").strip().lower()
+        requested_dev = (
+            str(getattr(self.config, "cutie_device", "") or "").strip().lower()
+        )
+        if prev_dev == "cpu" or (not prev_dev and requested_dev == "cpu"):
             return False
         self._core = None
         self._processor = None
+        torch = _lazy_torch()
         mps_backend = getattr(getattr(torch, "backends", None), "mps", None)
         if (
             mps_backend is not None
@@ -411,27 +502,32 @@ class CutieMaskManager:
                     exc_info=True,
                 )
         if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+            try:
+                torch.cuda.empty_cache()
+            except (RuntimeError, AttributeError, OSError):
+                logger.debug(
+                    "Failed to empty PyTorch CUDA cache during Cutie OOM fallback",
+                    exc_info=True,
+                )
         logger.warning(
             "Cutie accelerator out of memory on %s (%s); migrating Cutie mask propagation to CPU.",
             prev_dev or "accelerator",
             exc,
         )
-        adapter_folder = getattr(self.adapter, "result_folder", None) or getattr(
-            self.adapter, "annotations_dir", None
-        )
-        processor = CutieCoreVideoProcessor(
+        processor_cls = _resolve_cutie_processor_cls()
+        inference_core_cls = _resolve_inference_core_cls()
+        processor = processor_cls(
             str(self.video_path),
             mem_every=self.config.cutie_mem_every,
             t_max_value=self.config.cutie_max_mem_frames,
             model_weights_path=getattr(self.config, "cutie_weights_path", None),
-            results_folder=str(adapter_folder) if adapter_folder else None,
+            results_folder=self._resolve_results_folder(),
             use_cpu_only=True,
             debug=False,
         )
         self._processor = processor
         self._device = "cpu"
-        self._core = InferenceCore(processor.cutie, cfg=processor.cfg)
+        self._core = inference_core_cls(processor.cutie, cfg=processor.cfg)
         return True
 
     def _reprime_from_last_state(self) -> bool:
@@ -443,18 +539,33 @@ class CutieMaskManager:
             or not self._last_results
         ):
             return False
-        composed = np.zeros(
-            (self.adapter.image_height, self.adapter.image_width), dtype=np.int32
-        )
+        target_h = int(self.adapter.image_height)
+        target_w = int(self.adapter.image_width)
+        if target_h <= 0 or target_w <= 0:
+            return False
+        composed = np.zeros((target_h, target_w), dtype=np.int32)
         active_objects: List[int] = []
         for label, value in self._label_to_value.items():
             res = self._last_results.get(label)
-            if res is None or res.mask_bitmap is None or not np.any(res.mask_bitmap):
+            if res is None or res.mask_bitmap is None:
                 continue
-            composed[res.mask_bitmap.astype(bool)] = int(value)
+            mask_arr = np.asarray(res.mask_bitmap, dtype=bool)
+            if mask_arr.ndim != 2 or mask_arr.shape != (target_h, target_w):
+                logger.warning(
+                    "Skipping Cutie re-prime mask for '%s': shape %s != (%d, %d).",
+                    label,
+                    mask_arr.shape,
+                    target_h,
+                    target_w,
+                )
+                continue
+            if not np.any(mask_arr):
+                continue
+            composed[mask_arr] = int(value)
             active_objects.append(int(value))
         if not active_objects:
             return False
+        torch = _lazy_torch()
         frame_tensor = self._prepare_frame_tensor(self._last_frame)
         mask_tensor = torch.from_numpy(np.ascontiguousarray(composed))
         self._step_core(
@@ -468,14 +579,25 @@ class CutieMaskManager:
         return True
 
     def _build_initial_mask(self, registry: InstanceRegistry) -> Dict[str, object]:
-        composed_mask = np.zeros(
-            (self.adapter.image_height, self.adapter.image_width), dtype=np.int32
-        )
+        target_h = int(self.adapter.image_height)
+        target_w = int(self.adapter.image_width)
+        if target_h <= 0 or target_w <= 0:
+            return {}
+        composed_mask = np.zeros((target_h, target_w), dtype=np.int32)
         mapping: Dict[str, int] = {}
         value = 1
         for instance in registry:
             mask_bitmap = self._resolve_instance_mask(instance)
             if mask_bitmap is None:
+                continue
+            if mask_bitmap.ndim != 2 or mask_bitmap.shape != (target_h, target_w):
+                logger.warning(
+                    "Skipping Cutie seed mask for '%s': shape %s != (%d, %d).",
+                    instance.label,
+                    mask_bitmap.shape,
+                    target_h,
+                    target_w,
+                )
                 continue
             bbox = tight_mask_bbox(mask_bitmap)
             if bbox is None:
@@ -490,16 +612,10 @@ class CutieMaskManager:
 
     def _resolve_instance_mask(self, instance: InstanceState) -> Optional[np.ndarray]:
         if instance.mask_bitmap is not None:
-            mask = instance.mask_bitmap.astype(bool)
-        elif instance.polygon is not None:
-            mask = self.adapter.mask_bitmap_from_polygon(instance.polygon)
-        else:
-            mask = None
-        if mask is None:
-            return None
-        if self.config.restrict_to_initial_mask and instance.mask_bitmap is not None:
-            return mask & instance.mask_bitmap.astype(bool)
-        return mask
+            return np.asarray(instance.mask_bitmap, dtype=bool)
+        if instance.polygon is not None:
+            return self.adapter.mask_bitmap_from_polygon(instance.polygon)
+        return None
 
     def _dilate_bitmap(
         self,
@@ -558,6 +674,10 @@ class CutieMaskManager:
         epsilon = 0.003 * cv2.arcLength(largest, True)
         approx = cv2.approxPolyDP(largest, epsilon, True)
         points = [(float(pt[0][0] + x0), float(pt[0][1] + y0)) for pt in approx]
+        if len(set(points)) < 3:
+            points = [(float(pt[0][0] + x0), float(pt[0][1] + y0)) for pt in largest]
+            if len(set(points)) < 3:
+                return []
         if points and points[0] != points[-1]:
             points.append(points[0])
         return points
@@ -605,9 +725,9 @@ class CutieMaskManager:
             return mask, False
         x1 = float(prev_bbox[0])
         y1 = float(prev_bbox[1])
-        x2 = float(prev_bbox[2] - 1)
-        y2 = float(prev_bbox[3] - 1)
-        bbox_area = max(0.0, float(x2 - x1) * float(y2 - y1))
+        bw = max(0.0, float(prev_bbox[2] - prev_bbox[0]))
+        bh = max(0.0, float(prev_bbox[3] - prev_bbox[1]))
+        bbox_area = bw * bh
         bbox_ratio = bbox_area / frame_area
         if bbox_ratio <= 0.0 or bbox_ratio >= 0.85:
             return mask, False
@@ -621,14 +741,12 @@ class CutieMaskManager:
             return mask, False
 
         h, w = mask.shape[:2]
-        bw = max(1.0, float(x2 - x1))
-        bh = max(1.0, float(y2 - y1))
-        pad_x = max(8, int(bw))
-        pad_y = max(8, int(bh))
+        pad_x = max(8, int(max(1.0, bw)))
+        pad_y = max(8, int(max(1.0, bh)))
         rx1 = max(0, int(np.floor(x1)) - pad_x)
         ry1 = max(0, int(np.floor(y1)) - pad_y)
-        rx2 = min(w, int(np.ceil(x2)) + pad_x)
-        ry2 = min(h, int(np.ceil(y2)) + pad_y)
+        rx2 = min(w, int(prev_bbox[2]) + pad_x)
+        ry2 = min(h, int(prev_bbox[3]) + pad_y)
         if rx2 <= rx1 or ry2 <= ry1:
             return mask, False
 

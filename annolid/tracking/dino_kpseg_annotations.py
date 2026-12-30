@@ -6,12 +6,16 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 import math
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 import numpy as np
 
-from annolid.tracking.annotation_adapter import AnnotationAdapter
-from annolid.tracking.domain import InstanceRegistry, KeypointState
+from annolid.tracking.domain import (
+    InstanceRegistry,
+    KeypointState,
+    next_group_id,
+    normalize_group_id,
+)
 from annolid.tracking.overlap_assignment import (
     OverlappingPointCandidate,
     apply_ambiguous_point_policy,
@@ -21,10 +25,13 @@ from annolid.tracking.overlap_assignment import (
     normalize_ambiguous_point_policy,
     resolve_overlapping_point_instances,
 )
-from annolid.utils.annotation_store import load_labelme_json
+from annolid.utils.annotation_store import AnnotationStoreError, load_labelme_json
 from annolid.utils.body_part_shapes import is_body_part_shape_payload
 from annolid.utils.logger import logger
 from annolid.utils.zone_shapes import is_zone_shape_payload
+
+if TYPE_CHECKING:
+    from annolid.tracking.annotation_adapter import AnnotationAdapter
 
 
 @dataclass(frozen=True)
@@ -66,18 +73,11 @@ class DinoKPSEGAnnotationParser:
 
     @staticmethod
     def _normalize_group_id(value: object) -> Optional[int]:
-        from annolid.segmentation.dino_kpseg.inference_bridge import (
-            normalize_group_id,
-        )
-
         return normalize_group_id(value)
 
     @staticmethod
     def _next_group_id(used: set[int]) -> int:
-        candidate = max(used) + 1 if used else 0
-        while candidate in used:
-            candidate += 1
-        return candidate
+        return next_group_id(used)
 
     @classmethod
     def _extract_prior_keypoints_for_gids(
@@ -145,8 +145,8 @@ class DinoKPSEGAnnotationParser:
         if not isinstance(shapes, list):
             shapes = []
 
-        polygons: List[Tuple[int, str, List[Tuple[float, float]]]] = []
-        used_gids: set[int] = set()
+        raw_polygon_shapes: List[Tuple[dict, str]] = []
+        raw_label_counts: Counter[str] = Counter()
         for shape in shapes:
             if not isinstance(shape, dict):
                 continue
@@ -156,13 +156,26 @@ class DinoKPSEGAnnotationParser:
             if shape_type != "polygon":
                 continue
             raw_label = str(shape.get("label", "")).strip()
+            raw_polygon_shapes.append((shape, raw_label))
+            if raw_label:
+                raw_label_counts[raw_label.lower()] += 1
+
+        polygons: List[Tuple[int, str, List[Tuple[float, float]]]] = []
+        used_gids: set[int] = set()
+        duplicated_gids: set[int] = set()
+        for shape, raw_label in raw_polygon_shapes:
             gid = self._normalize_group_id(shape.get("group_id"))
             if gid is None:
-                if raw_label and raw_label in self._polygon_label_to_gid:
+                if (
+                    raw_label
+                    and raw_label_counts[raw_label.lower()] == 1
+                    and raw_label in self._polygon_label_to_gid
+                ):
                     gid = int(self._polygon_label_to_gid[raw_label])
                 else:
                     gid = self._next_group_id(used_gids)
             if int(gid) in used_gids:
+                duplicated_gids.add(int(gid))
                 remapped = self._next_group_id(used_gids)
                 logger.warning(
                     "Duplicate polygon group_id=%s in %s; remapped to %s.",
@@ -173,13 +186,20 @@ class DinoKPSEGAnnotationParser:
                 gid = remapped
             used_gids.add(int(gid))
             points = shape.get("points") or []
-            polygon = [
-                (float(pt[0]), float(pt[1]))
-                for pt in points
-                if isinstance(pt, (list, tuple)) and len(pt) >= 2
-            ]
-            if polygon and polygon[0] != polygon[-1]:
+            polygon: List[Tuple[float, float]] = []
+            for pt in points:
+                if not isinstance(pt, (list, tuple)) or len(pt) < 2:
+                    continue
+                try:
+                    px, py = float(pt[0]), float(pt[1])
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(px) and math.isfinite(py):
+                    polygon.append((px, py))
+            if len(polygon) >= 3 and polygon[0] != polygon[-1]:
                 polygon.append(polygon[0])
+            elif len(polygon) < 3:
+                polygon = []
             polygons.append((int(gid), raw_label, polygon))
 
         if not polygons:
@@ -195,14 +215,18 @@ class DinoKPSEGAnnotationParser:
             display_labels[str(gid)] = display
             if raw_label:
                 label_counts[raw_label.lower()] += 1
-                self._polygon_label_to_gid[raw_label] = int(gid)
             if polygon:
                 polygon_masks[gid] = self.adapter.mask_bitmap_from_polygon(polygon)
 
         unique_label_to_gid: Dict[str, int] = {}
         for gid, raw_label, _ in polygons:
-            if raw_label and label_counts[raw_label.lower()] == 1:
+            if not raw_label:
+                continue
+            if label_counts[raw_label.lower()] == 1:
                 unique_label_to_gid[raw_label] = int(gid)
+                self._polygon_label_to_gid[raw_label] = int(gid)
+            else:
+                self._polygon_label_to_gid.pop(raw_label, None)
 
         str_polygon_masks: List[Tuple[str, np.ndarray]] = [
             (str(gid), mask) for gid, mask in polygon_masks.items()
@@ -249,7 +273,7 @@ class DinoKPSEGAnnotationParser:
                     if u_lbl.lower() == flag_inst.lower():
                         resolved_gid = int(u_gid)
                         break
-                if resolved_gid is None and flag_inst.isdigit():
+                if resolved_gid is None and flag_inst.isascii() and flag_inst.isdigit():
                     cand_gid = int(flag_inst)
                     if cand_gid in polygon_masks:
                         resolved_gid = cand_gid
@@ -280,9 +304,16 @@ class DinoKPSEGAnnotationParser:
                     if len(containing) == 1:
                         resolved_gid = int(containing[0])
                     elif not containing:
-                        resolved_gid = self._assign_group_for_point(
-                            x, y, polygon_masks, polygons
-                        )
+                        if (
+                            gid is not None
+                            and int(gid) in used_gids
+                            and int(gid) not in duplicated_gids
+                        ):
+                            resolved_gid = int(gid)
+                        else:
+                            resolved_gid = self._assign_group_for_point(
+                                x, y, polygon_masks, polygons
+                            )
 
             rec_idx = len(pending_points)
             if resolved_gid is not None:
@@ -330,7 +361,18 @@ class DinoKPSEGAnnotationParser:
                             neighbor_path,
                             _allow_neighbor_lookup=False,
                         )
-                    except Exception:
+                    except (
+                        AnnotationStoreError,
+                        OSError,
+                        RuntimeError,
+                        ValueError,
+                        TypeError,
+                    ) as exc:
+                        logger.debug(
+                            "Skipping neighbor frame %s during overlap lookup: %s",
+                            neighbor_path,
+                            exc,
+                        )
                         continue
                     neighbor_prior = self._extract_prior_keypoints_for_gids(
                         neighbor_manual.registry,
@@ -432,8 +474,11 @@ class DinoKPSEGAnnotationParser:
         polygon_masks: Dict[int, np.ndarray],
         polygons: List[Tuple[int, str, List[Tuple[float, float]]]],
     ) -> Optional[int]:
-        xi = int(round(float(x)))
-        yi = int(round(float(y)))
+        fx, fy = float(x), float(y)
+        if not (math.isfinite(fx) and math.isfinite(fy)):
+            return None
+        xi = int(round(fx))
+        yi = int(round(fy))
         if (
             xi < 0
             or yi < 0
@@ -443,11 +488,14 @@ class DinoKPSEGAnnotationParser:
             return None
 
         for gid, mask in polygon_masks.items():
-            try:
-                if bool(mask[yi, xi]):
-                    return int(gid)
-            except Exception:
-                continue
+            if (
+                mask is not None
+                and mask.ndim == 2
+                and 0 <= yi < int(mask.shape[0])
+                and 0 <= xi < int(mask.shape[1])
+                and bool(mask[yi, xi])
+            ):
+                return int(gid)
 
         if len(polygons) == 1:
             return int(polygons[0][0])
@@ -457,11 +505,18 @@ class DinoKPSEGAnnotationParser:
         for gid, _, polygon in polygons:
             if not polygon:
                 continue
-            xs = [pt[0] for pt in polygon]
-            ys = [pt[1] for pt in polygon]
-            cx = float(sum(xs) / max(1, len(xs)))
-            cy = float(sum(ys) / max(1, len(ys)))
-            dist = (cx - float(x)) ** 2 + (cy - float(y)) ** 2
+            ring = (
+                polygon[:-1]
+                if len(polygon) >= 2 and polygon[0] == polygon[-1]
+                else polygon
+            )
+            if not ring:
+                continue
+            xs = [pt[0] for pt in ring]
+            ys = [pt[1] for pt in ring]
+            cx = float(sum(xs) / len(xs))
+            cy = float(sum(ys) / len(ys))
+            dist = (cx - fx) ** 2 + (cy - fy) ** 2
             if best_dist is None or dist < best_dist:
                 best_dist = dist
                 best_gid = int(gid)

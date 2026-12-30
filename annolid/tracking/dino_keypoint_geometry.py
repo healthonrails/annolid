@@ -62,7 +62,11 @@ def refine_keypoint_xy(
         dc = rc[1] - center_rc[1]
         if abs(dr) > radius or abs(dc) > radius:
             continue
-        selected.append((dr, dc, xy, float(similarity)))
+        sim_val = float(similarity)
+        px, py = float(xy[0]), float(xy[1])
+        if not (math.isfinite(sim_val) and math.isfinite(px) and math.isfinite(py)):
+            continue
+        selected.append((dr, dc, (px, py), sim_val))
     if not selected:
         return fallback_xy[0], fallback_xy[1], 0.0
 
@@ -74,13 +78,19 @@ def refine_keypoint_xy(
     for dr, dc, xy, similarity in selected:
         dist_sq = float(dr * dr + dc * dc)
         spatial = math.exp(-0.5 * dist_sq * inv_sigma_sq)
-        weight = math.exp((float(similarity) - float(max_similarity)) / temperature)
+        weight = math.exp(
+            max(-700.0, (float(similarity) - float(max_similarity)) / temperature)
+        )
         w = spatial * weight
         max_weight = max(max_weight, w)
         total += w
         sum_x += w * float(xy[0])
         sum_y += w * float(xy[1])
-    if total <= 1e-12:
+    if (
+        not math.isfinite(total)
+        or total <= 1e-12
+        or not (math.isfinite(sum_x) and math.isfinite(sum_y))
+    ):
         return fallback_xy[0], fallback_xy[1], 0.0
     confidence = float(np.clip(max_weight / total, 0.0, 1.0))
     return (sum_x / total, sum_y / total, confidence)
@@ -104,7 +114,7 @@ def refine_keypoint_xy_from_connected_peak(
         return fallback_xy[0], fallback_xy[1], 0.0
 
     logits = refine_region.logits
-    if logits.size == 0:
+    if logits.ndim != 2 or logits.size == 0:
         return fallback_xy[0], fallback_xy[1], 0.0
 
     local_r = int(center_rc[0] - refine_region.r_min)
@@ -117,7 +127,12 @@ def refine_keypoint_xy_from_connected_peak(
     ):
         return fallback_xy[0], fallback_xy[1], 0.0
 
-    valid_mask = refine_region.valid_mask
+    valid_mask = (
+        refine_region.valid_mask
+        if refine_region.valid_mask is not None
+        and refine_region.valid_mask.shape == logits.shape
+        else None
+    )
     if valid_mask is not None and not bool(valid_mask[local_r, local_c]):
         return fallback_xy[0], fallback_xy[1], 0.0
 
@@ -126,6 +141,8 @@ def refine_keypoint_xy_from_connected_peak(
     c_start = max(0, local_c - radius)
     c_end = min(int(logits.shape[1]) - 1, local_c + radius)
     center_score = float(logits[local_r, local_c])
+    if not math.isfinite(center_score):
+        return fallback_xy[0], fallback_xy[1], 0.0
     threshold = center_score - float(max(0.0, drop))
 
     stack = [(local_r, local_c)]
@@ -142,7 +159,7 @@ def refine_keypoint_xy_from_connected_peak(
         if valid_mask is not None and not bool(valid_mask[r_idx, c_idx]):
             continue
         score = float(logits[r_idx, c_idx])
-        if score < threshold:
+        if not math.isfinite(score) or score < threshold:
             continue
         component.append((r_idx, c_idx, score))
         for dr in (-1, 0, 1):
@@ -175,13 +192,19 @@ def refine_keypoint_xy_from_connected_peak(
         dr = float(r_idx - local_r)
         dc = float(c_idx - local_c)
         spatial = math.exp(-0.5 * (dr * dr + dc * dc) * inv_sigma_sq)
-        sim_w = math.exp((float(similarity) - float(max_similarity)) / temperature)
+        sim_w = math.exp(
+            max(-700.0, (float(similarity) - float(max_similarity)) / temperature)
+        )
         weight = spatial * sim_w
         max_weight = max(max_weight, weight)
         total += weight
         sum_x += weight * float(patch_centers_x[global_c])
         sum_y += weight * float(patch_centers_y[global_r])
-    if total <= 1e-12:
+    if (
+        not math.isfinite(total)
+        or total <= 1e-12
+        or not (math.isfinite(sum_x) and math.isfinite(sum_y))
+    ):
         return fallback_xy[0], fallback_xy[1], 0.0
 
     confidence = float(np.clip(max_weight / total, 0.0, 1.0))
@@ -444,7 +467,9 @@ def skeletal_stretch_ratio(
         if ref_distance <= 1e-6:
             continue
         other_track = tracks.get(other_key)
-        if other_track is not None and other_track.misses > 0:
+        if other_track is not None and (
+            other_track.misses > 0 or other_track.seeded_occluded
+        ):
             continue
         other_pos = previous_positions.get(other_key)
         if other_pos is None:
@@ -666,6 +691,7 @@ def resolve_track_motion_and_prior(
             pflow is not None
             and mask_pixels is not None
             and mask_pixels.size > 0
+            and bool(np.any(mask_pixels))
             and track.instance_label not in collapsed_masks
         ):
             _, _, flow_near_mask = snap_point_to_mask_fn(
@@ -793,25 +819,33 @@ def handle_rejected_track_update(
     point_in_mask_fn: Callable[[float, float, Optional[np.ndarray]], bool],
     snap_point_to_mask_fn: Callable[..., Tuple[float, float, bool]],
     handle_miss_limits_fn: Callable[..., None],
+    pixel_to_patch_fn: Optional[
+        Callable[[float, float, float, float, Tuple[int, int]], Tuple[int, int]]
+    ] = None,
+    scale_x: Optional[float] = None,
+    scale_y: Optional[float] = None,
+    grid_hw: Optional[Tuple[int, int]] = None,
 ) -> Tuple[float, float, bool, float]:
     """Resolve fallback coordinates, visibility, and quality when a candidate is rejected."""
     if body_prior_rejected:
         const_xy = predict_constellation_fn(track, current_visible_positions)
-        if (
-            const_xy is not None
-            and not point_in_mask_fn(const_xy[0], const_xy[1], other_excl)
-            and (
-                mask_pixels is None
-                or not np.any(mask_pixels)
-                or snap_point_to_mask_fn(
+        chosen_xy: Optional[Tuple[float, float]] = None
+        if const_xy is not None and not point_in_mask_fn(
+            const_xy[0], const_xy[1], other_excl
+        ):
+            if mask_pixels is None or not np.any(mask_pixels):
+                chosen_xy = const_xy
+            else:
+                sx, sy, snapped_ok = snap_point_to_mask_fn(
                     const_xy[0],
                     const_xy[1],
                     mask_pixels,
                     search_radius=6,
-                )[2]
-            )
-        ):
-            x, y = const_xy
+                )
+                if snapped_ok and not point_in_mask_fn(sx, sy, other_excl):
+                    chosen_xy = (float(sx), float(sy))
+        if chosen_xy is not None:
+            x, y = chosen_xy
         else:
             x, y = track.last_position
         return float(x), float(y), True, float(track.quality)
@@ -821,6 +855,15 @@ def handle_rejected_track_update(
     if const_xy is not None and (track.seeded_occluded or track.misses >= 1):
         x, y = const_xy
         track.last_position = (float(x), float(y))
+        if (
+            pixel_to_patch_fn is not None
+            and scale_x is not None
+            and scale_y is not None
+            and grid_hw is not None
+        ):
+            track.patch_rc = pixel_to_patch_fn(
+                float(x), float(y), scale_x, scale_y, grid_hw
+            )
     else:
         x, y = track.last_position
     handle_miss_limits_fn(track, tracking_enabled=tracking_enabled)

@@ -160,12 +160,10 @@ def _normalize_video_frames(video: Any) -> np.ndarray:
         arr = np.repeat(arr, 3, axis=-1)
     elif arr.shape[-1] == 4:
         arr = arr[..., :3]
-    if (
-        np.issubdtype(arr.dtype, np.floating)
-        and arr.size > 0
-        and float(np.nanmax(arr)) <= 1.0
-    ):
-        arr = arr * 255.0
+    if np.issubdtype(arr.dtype, np.floating) and arr.size > 0:
+        arr = np.nan_to_num(arr, nan=0.0, posinf=255.0, neginf=0.0)
+        if float(np.max(arr)) <= 1.0:
+            arr = arr * 255.0
     return np.ascontiguousarray(np.clip(arr, 0, 255), dtype=np.uint8)
 
 
@@ -189,10 +187,18 @@ def _normalize_visibility(
     arr = _as_numpy(visibility)
     if arr.ndim == 4:
         arr = arr[0]
-    if arr.ndim == 3 and arr.shape[-1] == 1:
-        arr = arr[..., 0]
     if arr.ndim == 3:
-        arr = arr[0]
+        # Handle batched (B, T, N) cleanly before squeezing trailing singleton channel (T, N, 1).
+        if arr.shape[1] == num_frames and arr.shape[2] == num_points:
+            arr = arr[0]
+        elif (
+            arr.shape[-1] == 1
+            and arr.shape[0] == num_frames
+            and arr.shape[1] == num_points
+        ):
+            arr = arr[..., 0]
+        else:
+            arr = arr[0]
     return np.asarray(arr, dtype=bool).reshape(num_frames, num_points)
 
 
@@ -243,22 +249,34 @@ class PointTrackVisualizer:
         frames_rgb = _normalize_video_frames(video)
         tracks_arr = _normalize_tracks(tracks)
         num_frames, _height, _width, _ = frames_rgb.shape
+        if num_frames == 0:
+            if was_torch:
+                import torch
+
+                return torch.empty((1, 0, 3, _height, _width), dtype=torch.uint8)
+            return frames_rgb
         q_frame = int(np.clip(query_frame, 0, max(0, num_frames - 1)))
 
         point_mask: np.ndarray | None = None
         if segm_mask is not None:
             mask_arr = _as_numpy(segm_mask)
-            if mask_arr.ndim == 4:
-                mask_2d = mask_arr[0, min(q_frame, mask_arr.shape[1] - 1)]
-            elif mask_arr.ndim == 3:
-                mask_2d = mask_arr[min(q_frame, mask_arr.shape[0] - 1)]
-            else:
-                mask_2d = mask_arr
-            coords = np.rint(tracks_arr[q_frame]).astype(np.int64)
-            mh, mw = mask_2d.shape[:2]
-            ys = np.clip(coords[:, 1], 0, max(0, mh - 1))
-            xs = np.clip(coords[:, 0], 0, max(0, mw - 1))
-            point_mask = mask_2d[ys, xs].astype(np.int64)
+            if mask_arr.size > 0:
+                if mask_arr.ndim == 4:
+                    mask_2d = mask_arr[0, min(q_frame, mask_arr.shape[1] - 1)]
+                elif mask_arr.ndim == 3:
+                    mask_2d = mask_arr[min(q_frame, mask_arr.shape[0] - 1)]
+                else:
+                    mask_2d = mask_arr
+                mh, mw = mask_2d.shape[:2]
+                if mh > 0 and mw > 0:
+                    q_pts = tracks_arr[q_frame]
+                    finite_q = np.isfinite(q_pts[:, 0]) & np.isfinite(q_pts[:, 1])
+                    safe_q = np.where(finite_q[:, None], q_pts, 0.0)
+                    coords = np.rint(safe_q).astype(np.int64)
+                    ys = np.clip(coords[:, 1], 0, mh - 1)
+                    xs = np.clip(coords[:, 0], 0, mw - 1)
+                    sampled = mask_2d[ys, xs].astype(np.int64)
+                    point_mask = np.where(finite_q, sampled, 0)
 
         if self.pad_value > 0:
             p = self.pad_value
@@ -268,9 +286,20 @@ class PointTrackVisualizer:
                 mode="constant",
                 constant_values=255,
             )
+            # Preserve unpadded (0, 0) dropout sentinels as NaN before shifting by +pad_value
+            # so padded videos never render phantom tracks in the top-left padding corner.
+            invalid_pred = (tracks_arr[..., 0] == 0.0) & (tracks_arr[..., 1] == 0.0)
             tracks_arr = tracks_arr + float(p)
+            if np.any(invalid_pred):
+                tracks_arr = tracks_arr.copy()
+                tracks_arr[invalid_pred] = np.nan
             if gt_tracks is not None:
-                gt_tracks = _normalize_tracks(gt_tracks) + float(p)
+                gt_norm = _normalize_tracks(gt_tracks)
+                invalid_gt = (gt_norm[..., 0] <= 0.0) | (gt_norm[..., 1] <= 0.0)
+                gt_tracks = gt_norm + float(p)
+                if np.any(invalid_gt):
+                    gt_tracks = gt_tracks.copy()
+                    gt_tracks[invalid_gt] = np.nan
 
         if self.grayscale:
             gray_frames = [
@@ -326,20 +355,36 @@ class PointTrackVisualizer:
             return save_path
 
         height, width = int(frames.shape[1]), int(frames.shape[2])
-        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-        out = cv2.VideoWriter(str(save_path), fourcc, float(self.fps), (width, height))
+        from annolid.postprocessing._video_frame_ops import atomic_video_writer
+
         try:
-            if out.isOpened():
+            with atomic_video_writer(
+                save_path,
+                fps=float(self.fps),
+                frame_size_wh=(width, height),
+            ) as out:
                 for frame_rgb in frames:
                     out.write(cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR))
-            else:
-                import imageio
+        except RuntimeError:
+            import os
+            import tempfile
+            import imageio
 
-                with imageio.get_writer(str(save_path), fps=self.fps) as io_writer:
+            fd, tmp_name = tempfile.mkstemp(
+                dir=str(save_root),
+                prefix=f".{save_path.stem}.",
+                suffix=".mp4",
+            )
+            os.close(fd)
+            tmp_path = Path(tmp_name)
+            try:
+                with imageio.get_writer(str(tmp_path), fps=self.fps) as io_writer:
                     for frame_rgb in frames:
                         io_writer.append_data(frame_rgb)
-        finally:
-            out.release()
+                os.replace(tmp_path, save_path)
+            except BaseException:
+                tmp_path.unlink(missing_ok=True)
+                raise
 
         logger.info("Saved tracked visualization video to %s", save_path)
         return save_path
@@ -360,10 +405,13 @@ class PointTrackVisualizer:
 
             disp = tracks_arr - tracks_arr[query_frame : query_frame + 1]
             mag = np.hypot(disp[..., 0], disp[..., 1])
-            scale = max(float(np.max(mag)) if mag.size else 0.0, 1e-5)
+            finite_mag = mag[np.isfinite(mag)]
+            scale = max(float(np.max(finite_mag)) if finite_mag.size else 0.0, 1e-5)
+            safe_u = np.where(np.isfinite(disp[..., 0]), disp[..., 0], 0.0)
+            safe_v = np.where(np.isfinite(disp[..., 1]), disp[..., 1], 0.0)
             return flow_uv_to_colors(
-                disp[..., 0] / scale,
-                disp[..., 1] / scale,
+                safe_u / scale,
+                safe_v / scale,
                 convert_to_bgr=False,
             )
 
@@ -371,8 +419,13 @@ class PointTrackVisualizer:
         if segm_mask is None:
             if self.mode == "rainbow":
                 ys = tracks_arr[query_frame, :, 1]
-                y_min, y_max = float(np.min(ys)), float(np.max(ys))
-                norm = (ys - y_min) / max(y_max - y_min, 1e-6)
+                finite_ys = ys[np.isfinite(ys)]
+                if finite_ys.size:
+                    y_min, y_max = float(np.min(finite_ys)), float(np.max(finite_ys))
+                else:
+                    y_min, y_max = 0.0, 1.0
+                safe_ys = np.where(np.isfinite(ys), ys, y_min)
+                norm = (safe_ys - y_min) / max(y_max - y_min, 1e-6)
                 rgb = _sample_colormap_rgb(norm, "rainbow")
                 colors[:] = rgb[None, :, :]
             else:
@@ -384,9 +437,17 @@ class PointTrackVisualizer:
             if self.mode == "rainbow":
                 colors[:, ~fg, :] = 255.0
                 if np.any(fg):
-                    ys = tracks_arr[0, fg, 1]
-                    y_min, y_max = float(np.min(ys)), float(np.max(ys))
-                    norm = (ys - y_min) / max(y_max - y_min, 1e-6)
+                    ys = tracks_arr[query_frame, fg, 1]
+                    finite_ys = ys[np.isfinite(ys)]
+                    if finite_ys.size:
+                        y_min, y_max = (
+                            float(np.min(finite_ys)),
+                            float(np.max(finite_ys)),
+                        )
+                    else:
+                        y_min, y_max = 0.0, 1.0
+                    safe_ys = np.where(np.isfinite(ys), ys, y_min)
+                    norm = (safe_ys - y_min) / max(y_max - y_min, 1e-6)
                     colors[:, fg, :] = _sample_colormap_rgb(norm, "rainbow")[None, :, :]
             else:
                 fg_rgb = _sample_colormap_rgb(np.array([1.0]), self.mode)[0]
@@ -413,6 +474,12 @@ class PointTrackVisualizer:
         frames_rgb = _normalize_video_frames(video)
         tracks_arr = _normalize_tracks(tracks)
         num_frames, _h, _w, _c = frames_rgb.shape
+        if num_frames == 0:
+            if want_torch:
+                import torch
+
+                return torch.empty((1, 0, 3, _h, _w), dtype=torch.uint8)
+            return frames_rgb
         num_points = int(tracks_arr.shape[1])
         q_frame = int(np.clip(query_frame, 0, max(0, num_frames - 1)))
 
@@ -436,10 +503,16 @@ class PointTrackVisualizer:
                     bg = mask_arr <= 0
                     fg = mask_arr > 0
                     if np.any(bg):
-                        diff = (
+                        bg_diff = (
                             tracks_arr[first_ind : t + 1, bg]
                             - tracks_arr[t : t + 1, bg]
-                        ).mean(axis=1, keepdims=True)
+                        )
+                        valid_bg = np.isfinite(bg_diff)
+                        counts = np.maximum(valid_bg.sum(axis=1, keepdims=True), 1)
+                        diff = (
+                            np.where(valid_bg, bg_diff, 0.0).sum(axis=1, keepdims=True)
+                            / counts
+                        )
                         curr_tracks = curr_tracks - diff
                     curr_tracks = curr_tracks[:, fg]
                     curr_colors = curr_colors[:, fg]
@@ -506,7 +579,7 @@ class PointTrackVisualizer:
                     and np.isfinite(y1)
                 ):
                     continue
-                if x0 == 0.0 and y0 == 0.0:
+                if (x0 == 0.0 and y0 == 0.0) or (x1 == 0.0 and y1 == 0.0):
                     continue
                 col = tuple(int(c) for c in step_colors[i])
                 cv2.line(

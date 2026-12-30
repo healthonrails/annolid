@@ -23,14 +23,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Optional, Tuple
+from typing import TYPE_CHECKING, Optional, Tuple
 
 import cv2
 import numpy as np
-import torch
-import torch.nn.functional as F
 
-from annolid.features.dinov3_feature_grid import normalize_feature_grid
+if TYPE_CHECKING:
+    import torch
 
 __all__ = [
     "GaussianPixelTemplate",
@@ -63,36 +62,46 @@ def gaussian_kernel_1d(
     radius: int,
     sigma: float,
     *,
-    device: Optional[torch.device] = None,
-    dtype: torch.dtype = torch.float32,
-) -> torch.Tensor:
+    device: Optional["torch.device"] = None,
+    dtype: Optional["torch.dtype"] = None,
+) -> "torch.Tensor":
     """Build a normalized 1D symmetric Gaussian kernel of size ``2 * radius + 1``."""
+    import torch
+
+    eff_dtype = torch.float32 if dtype is None else dtype
     r = max(0, int(radius))
     if r == 0:
-        return torch.ones((1,), device=device, dtype=dtype)
+        return torch.ones((1,), device=device, dtype=eff_dtype)
     s = max(1e-4, float(sigma))
     coords = torch.arange(-r, r + 1, device=device, dtype=torch.float32)
     weights = torch.exp(-0.5 * (coords / s) ** 2)
     weights = weights / weights.sum().clamp_min(1e-12)
-    return weights.to(dtype=dtype)
+    return weights.to(dtype=eff_dtype)
 
 
 def gaussian_kernel_2d(
     radius: int,
     sigma: float,
     *,
-    device: Optional[torch.device] = None,
-    dtype: torch.dtype = torch.float32,
-) -> torch.Tensor:
+    device: Optional["torch.device"] = None,
+    dtype: Optional["torch.dtype"] = None,
+) -> "torch.Tensor":
     """Build a normalized 2D isotropic Gaussian kernel of shape ``[2r+1, 2r+1]``."""
+    import torch
+
+    eff_dtype = torch.float32 if dtype is None else dtype
     k1d = gaussian_kernel_1d(radius, sigma, device=device, dtype=torch.float32)
     k2d = torch.outer(k1d, k1d)
     k2d = k2d / k2d.sum().clamp_min(1e-12)
-    return k2d.to(dtype=dtype)
+    return k2d.to(dtype=eff_dtype)
 
 
-def _separable_conv2d(x: torch.Tensor, k1d: torch.Tensor, radius: int) -> torch.Tensor:
+def _separable_conv2d(
+    x: "torch.Tensor", k1d: "torch.Tensor", radius: int
+) -> "torch.Tensor":
     """Apply separable 2D depthwise convolution to ``[B, C, H, W]``."""
+    import torch.nn.functional as F
+
     channels = int(x.shape[1])
     kv = k1d.view(1, 1, -1, 1).expand(channels, 1, -1, 1)
     kh = k1d.view(1, 1, 1, -1).expand(channels, 1, 1, -1)
@@ -102,15 +111,15 @@ def _separable_conv2d(x: torch.Tensor, k1d: torch.Tensor, radius: int) -> torch.
 
 
 def gaussian_smooth_feature_grid(
-    feats: torch.Tensor,
+    feats: "torch.Tensor",
     *,
     radius: int,
     sigma: float,
-    patch_mask: Optional[np.ndarray | torch.Tensor] = None,
+    patch_mask: Optional[np.ndarray | "torch.Tensor"] = None,
     mask_aware: bool = True,
     blend: float = 1.0,
     normalize: bool = True,
-) -> torch.Tensor:
+) -> "torch.Tensor":
     """Aggregate local Gaussian patch neighborhoods with optional foreground mask gating.
 
     Parameters
@@ -133,6 +142,10 @@ def gaussian_smooth_feature_grid(
     normalize : bool
         If ``True``, L2-normalizes each spatial cell along ``dim=0``.
     """
+    import torch
+
+    from annolid.features.dinov3_feature_grid import normalize_feature_grid
+
     if feats.dim() != 3:
         return feats
     r = max(0, int(radius))
@@ -195,32 +208,44 @@ def pixel_to_continuous_patch(
     ``(r, c)``, i.e. ``((r + 0.5) * patch_size, (c + 0.5) * patch_size)`` in
     resized ROI pixels.
     """
-    grid_h, grid_w = grid_hw
-    local_x = float(x) - float(roi_offset[0])
-    local_y = float(y) - float(roi_offset[1])
+    grid_h, grid_w = int(grid_hw[0]), int(grid_hw[1])
+    if grid_h <= 0 or grid_w <= 0:
+        return (0.0, 0.0)
+    fx, fy = float(x), float(y)
+    if not (math.isfinite(fx) and math.isfinite(fy)):
+        return (0.0, 0.0)
+    sx = float(scale_x)
+    sy = float(scale_y)
+    if not (math.isfinite(sx) and math.isfinite(sy)):
+        return (0.0, 0.0)
+    local_x = fx - float(roi_offset[0])
+    local_y = fy - float(roi_offset[1])
     roi_w, roi_h = roi_size
     if roi_w > 0:
         local_x = min(max(local_x, 0.0), float(roi_w - 1))
     if roi_h > 0:
         local_y = min(max(local_y, 0.0), float(roi_h - 1))
-    ps = max(1e-6, float(patch_size))
-    cont_c = (local_x * float(scale_x) / ps) - 0.5
-    cont_r = (local_y * float(scale_y) / ps) - 0.5
+    ps_raw = float(patch_size)
+    ps = max(1e-6, ps_raw) if math.isfinite(ps_raw) else 1.0
+    cont_c = (local_x * sx / ps) - 0.5
+    cont_r = (local_y * sy / ps) - 0.5
     cont_c = min(max(cont_c, 0.0), float(max(0, grid_w - 1)))
     cont_r = min(max(cont_r, 0.0), float(max(0, grid_h - 1)))
     return (cont_r, cont_c)
 
 
 def sample_subpatch_gaussian_descriptor(
-    feats: torch.Tensor,
+    feats: "torch.Tensor",
     *,
     cont_rc: Tuple[float, float],
     radius: int = 1,
     sigma: float = 0.75,
     patch_mask: Optional[np.ndarray] = None,
     mask_aware: bool = True,
-) -> torch.Tensor:
+) -> "torch.Tensor":
     """Sample a continuous sub-patch Gaussian-weighted descriptor from ``[C, H, W]``."""
+    import torch
+
     channels, grid_h, grid_w = feats.shape
     if grid_h <= 0 or grid_w <= 0 or channels <= 0:
         return torch.zeros((max(1, channels),), device=feats.device, dtype=feats.dtype)
@@ -344,13 +369,16 @@ def extract_gaussian_pixel_template(
     untouched while textured anatomical landmarks get a drift-free, rotation-
     tolerant pixel anchor bank across ``num_orientations`` angles in ``[0, 2*pi)``.
     """
-    if gray is None or gray.ndim != 2:
+    if gray is None or gray.ndim != 2 or gray.size == 0:
         return None
     win = max(5, int(window_px))
     if win % 2 == 0:
         win += 1
     radius = win // 2
-    sigma = max(0.75, float(sigma_px))
+    sigma_raw = float(sigma_px)
+    sigma = max(0.75, sigma_raw) if math.isfinite(sigma_raw) else 3.0
+    min_std_raw = float(min_std)
+    eff_min_std = max(0.0, min_std_raw) if math.isfinite(min_std_raw) else 1.5
     k_orient = max(1, min(36, int(num_orientations)))
 
     padded_size = win + 2
@@ -371,62 +399,84 @@ def extract_gaussian_pixel_template(
     if source_patch is None:
         return None
 
-    weights_2d = gaussian_kernel_2d(radius, sigma, dtype=torch.float32)
-    min_grad_threshold = max(1.0, 0.5 * float(min_std))
+    import torch
 
-    intensity_kernels: list[torch.Tensor] = []
-    grad_kernels: list[torch.Tensor] = []
-    has_any_grad = False
+    with torch.inference_mode():
+        weights_2d = gaussian_kernel_2d(radius, sigma, dtype=torch.float32)
+        min_grad_threshold = max(1.0, 0.5 * eff_min_std)
 
-    for idx, angle_rad in enumerate(angles):
-        rot_padded = _sample_rotated_padded_patch(source_patch, padded_size, angle_rad)
-        intensity = torch.from_numpy(rot_padded[1:-1, 1:-1].copy())
-        mean_i = float((weights_2d * intensity).sum().item())
-        centered_i = intensity - mean_i
-        norm_i = float(torch.sqrt((weights_2d * centered_i * centered_i).sum()).item())
-        if idx == 0 and (not math.isfinite(norm_i) or norm_i < float(min_std)):
-            return None
-        safe_norm_i = max(norm_i, 1e-6)
-        intensity_kernels.append(
-            ((weights_2d * centered_i) / safe_norm_i).view(1, win, win)
+        intensity_kernels: list[torch.Tensor] = []
+        grad_kernels: list[torch.Tensor] = []
+        has_any_grad = False
+
+        for idx, angle_rad in enumerate(angles):
+            rot_padded = _sample_rotated_padded_patch(
+                source_patch, padded_size, angle_rad
+            )
+            intensity = torch.from_numpy(rot_padded[1:-1, 1:-1].copy())
+            mean_i = float((weights_2d * intensity).sum().item())
+            if not math.isfinite(mean_i):
+                return None
+            centered_i = intensity - mean_i
+            norm_i = float(
+                torch.sqrt((weights_2d * centered_i * centered_i).sum()).item()
+            )
+            if not math.isfinite(norm_i):
+                return None
+            if idx == 0 and norm_i < eff_min_std:
+                return None
+            if norm_i >= 1e-6:
+                intensity_kernels.append(
+                    ((weights_2d * centered_i) / norm_i).view(1, win, win)
+                )
+            else:
+                intensity_kernels.append(
+                    torch.zeros((1, win, win), dtype=torch.float32)
+                )
+
+            grad_xy_t = torch.from_numpy(_sobel_gradient_xy_interior(rot_padded))
+            norm_g = float(
+                torch.sqrt(
+                    (weights_2d.unsqueeze(0) * grad_xy_t * grad_xy_t).sum()
+                ).item()
+            )
+            if math.isfinite(norm_g) and norm_g >= min_grad_threshold:
+                has_any_grad = True
+                grad_kernels.append((weights_2d.unsqueeze(0) * grad_xy_t) / norm_g)
+            else:
+                grad_kernels.append(torch.zeros((2, win, win), dtype=torch.float32))
+
+        stacked_intensity = torch.stack(intensity_kernels, dim=0)  # [K, 1, win, win]
+        stacked_grad = (
+            torch.stack(grad_kernels, dim=0) if has_any_grad else None
+        )  # [K, 2, win, win]
+
+        return GaussianPixelTemplate(
+            radius_px=radius,
+            sigma_px=sigma,
+            weights=weights_2d.view(1, 1, win, win),
+            norm_intensity_kernel=stacked_intensity,
+            norm_grad_kernel=stacked_grad,
+            min_std=eff_min_std,
+            angles_rad=angles,
         )
-
-        grad_xy_t = torch.from_numpy(_sobel_gradient_xy_interior(rot_padded))
-        norm_g = float(
-            torch.sqrt((weights_2d.unsqueeze(0) * grad_xy_t * grad_xy_t).sum()).item()
-        )
-        if math.isfinite(norm_g) and norm_g >= min_grad_threshold:
-            has_any_grad = True
-            grad_kernels.append((weights_2d.unsqueeze(0) * grad_xy_t) / norm_g)
-        else:
-            grad_kernels.append(torch.zeros((2, win, win), dtype=torch.float32))
-
-    stacked_intensity = torch.stack(intensity_kernels, dim=0)  # [K, 1, win, win]
-    stacked_grad = (
-        torch.stack(grad_kernels, dim=0) if has_any_grad else None
-    )  # [K, 2, win, win]
-
-    return GaussianPixelTemplate(
-        radius_px=radius,
-        sigma_px=sigma,
-        weights=weights_2d.view(1, 1, win, win),
-        norm_intensity_kernel=stacked_intensity,
-        norm_grad_kernel=stacked_grad,
-        min_std=float(min_std),
-        angles_rad=angles,
-    )
 
 
 def _weighted_zncc_surface(
-    roi_4d: torch.Tensor,
-    norm_template_kernel: torch.Tensor,
-    weights_4d: torch.Tensor,
+    roi_4d: "torch.Tensor",
+    norm_template_kernel: "torch.Tensor",
+    weights_4d: "torch.Tensor",
     min_std: float,
-) -> torch.Tensor:
+) -> "torch.Tensor":
     """Vectorized Gaussian-weighted ZNCC surface ``[K, H_s, W_s]`` over ``roi_4d``."""
-    numerator = F.conv2d(roi_4d, norm_template_kernel)
-    local_mean = F.conv2d(roi_4d, weights_4d)
-    local_mean_sq = F.conv2d(roi_4d * roi_4d, weights_4d)
+    import torch
+    import torch.nn.functional as F
+
+    # Mean-shift ROI to avoid float32 catastrophic cancellation in E[X^2] - E[X]^2.
+    roi_shift = roi_4d - roi_4d.mean(dim=(-2, -1), keepdim=True)
+    numerator = F.conv2d(roi_shift, norm_template_kernel)
+    local_mean = F.conv2d(roi_shift, weights_4d)
+    local_mean_sq = F.conv2d(roi_shift * roi_shift, weights_4d)
     local_var = (local_mean_sq - local_mean * local_mean).clamp_min(0.0)
     min_var = float(min_std * min_std)
     denom = torch.sqrt(local_var.clamp_min(1e-8))
@@ -436,12 +486,15 @@ def _weighted_zncc_surface(
 
 
 def _weighted_directional_grad_surface(
-    grad_xy_roi_4d: torch.Tensor,
-    norm_grad_kernel: torch.Tensor,
-    weights_4d: torch.Tensor,
+    grad_xy_roi_4d: "torch.Tensor",
+    norm_grad_kernel: "torch.Tensor",
+    weights_4d: "torch.Tensor",
     min_grad_norm: float,
-) -> torch.Tensor:
+) -> "torch.Tensor":
     """Vectorized Gaussian-weighted cosine similarity ``[K, H_s, W_s]`` on ``(gx, gy)``."""
+    import torch
+    import torch.nn.functional as F
+
     numerator = F.conv2d(grad_xy_roi_4d, norm_grad_kernel)
     grad_sq = (grad_xy_roi_4d * grad_xy_roi_4d).sum(dim=1, keepdim=True)
     local_energy = F.conv2d(grad_sq, weights_4d).clamp_min(0.0)
@@ -474,48 +527,68 @@ def match_gaussian_pixel_template_oriented(
 
     Returns ``(refined_x, refined_y, peak_zncc, matched_angle_rad)`` or ``None``.
     """
-    if gray is None or template is None:
+    if gray is None or template is None or gray.ndim != 2 or gray.size == 0:
         return None
+    cx_in, cy_in = float(center_xy[0]), float(center_xy[1])
+    if not (math.isfinite(cx_in) and math.isfinite(cy_in)):
+        return None
+    h, w = gray.shape
+    base_cx = float(np.clip(cx_in, 0.0, max(0.0, float(w - 1))))
+    base_cy = float(np.clip(cy_in, 0.0, max(0.0, float(h - 1))))
     search_r = max(1, int(search_radius_px))
     win = 2 * int(template.radius_px) + 1
     roi_inner = win + 2 * search_r
     padded_roi = _extract_subpixel_patch_with_border(
-        gray, center_xy, (roi_inner + 2, roi_inner + 2)
+        gray, (base_cx, base_cy), (roi_inner + 2, roi_inner + 2)
     )
     if padded_roi is None:
         return None
 
-    intensity_roi = torch.from_numpy(padded_roi[1:-1, 1:-1].copy()).view(
-        1, 1, roi_inner, roi_inner
-    )
-    zncc_surface = _weighted_zncc_surface(
-        intensity_roi,
-        template.norm_intensity_kernel,
-        template.weights,
-        template.min_std,
-    )
-    if template.norm_grad_kernel is not None:
-        grad_roi = torch.from_numpy(_sobel_gradient_xy_interior(padded_roi)).unsqueeze(
-            0
-        )
-        zncc_grad = _weighted_directional_grad_surface(
-            grad_roi,
-            template.norm_grad_kernel,
-            template.weights,
-            max(1.0, 0.5 * template.min_std),
-        )
-        zncc_surface = 0.70 * zncc_surface + 0.30 * zncc_grad
+    import torch
 
-    if zncc_surface.ndim == 2:
-        zncc_surface = zncc_surface.unsqueeze(0)
-    surf_all = zncc_surface.numpy()  # [K, side, side]
+    with torch.inference_mode():
+        tmpl_dev = template.norm_intensity_kernel.device
+        tmpl_dtype = template.norm_intensity_kernel.dtype
+        intensity_roi = (
+            torch.from_numpy(padded_roi[1:-1, 1:-1].copy())
+            .view(1, 1, roi_inner, roi_inner)
+            .to(device=tmpl_dev, dtype=tmpl_dtype)
+        )
+        zncc_surface = _weighted_zncc_surface(
+            intensity_roi,
+            template.norm_intensity_kernel,
+            template.weights.to(device=tmpl_dev, dtype=tmpl_dtype),
+            template.min_std,
+        )
+        if template.norm_grad_kernel is not None:
+            grad_roi = (
+                torch.from_numpy(_sobel_gradient_xy_interior(padded_roi))
+                .unsqueeze(0)
+                .to(device=tmpl_dev, dtype=tmpl_dtype)
+            )
+            zncc_grad = _weighted_directional_grad_surface(
+                grad_roi,
+                template.norm_grad_kernel.to(device=tmpl_dev, dtype=tmpl_dtype),
+                template.weights.to(device=tmpl_dev, dtype=tmpl_dtype),
+                max(1.0, 0.5 * template.min_std),
+            )
+            zncc_surface = 0.70 * zncc_surface + 0.30 * zncc_grad
+
+        if zncc_surface.ndim == 2:
+            zncc_surface = zncc_surface.unsqueeze(0)
+        surf_all = zncc_surface.detach().cpu().numpy()  # [K, side, side]
     if surf_all.size == 0 or not np.isfinite(surf_all).any():
         return None
 
     num_k, side, _ = surf_all.shape
-    prior_sigma = (
+    raw_prior_sigma = (
         float(spatial_prior_sigma_px)
         if spatial_prior_sigma_px is not None
+        else max(2.0, float(search_r) * 1.5)
+    )
+    prior_sigma = (
+        max(1e-3, raw_prior_sigma)
+        if math.isfinite(raw_prior_sigma)
         else max(2.0, float(search_r) * 1.5)
     )
     offsets = np.arange(-search_r, search_r + 1, dtype=np.float32)
@@ -530,6 +603,7 @@ def match_gaussian_pixel_template_oriented(
         num_k > 1
         and preferred_angle_rad is not None
         and math.isfinite(float(preferred_angle_rad))
+        and math.isfinite(float(angle_prior_penalty))
         and float(angle_prior_penalty) > 0.0
     ):
         ang_arr = np.asarray(angles[:num_k], dtype=np.float32)
@@ -538,7 +612,8 @@ def match_gaussian_pixel_template_oriented(
         )
         guided_all = guided_all - ang_pen[:, None, None]
 
-    flat_idx = int(np.argmax(guided_all))
+    safe_guided = np.where(np.isfinite(guided_all), guided_all, -np.inf)
+    flat_idx = int(np.argmax(safe_guided))
     spatial_area = side * side
     best_k = flat_idx // spatial_area
     rem = flat_idx % spatial_area
@@ -559,15 +634,18 @@ def match_gaussian_pixel_template_oriented(
         ak_m = float(surf_all[km, best_r, best_c])
         ak_0 = raw_peak_zncc
         ak_p = float(surf_all[kp, best_r, best_c])
-        denom_k = ak_m - 2.0 * ak_0 + ak_p
-        if denom_k < -1e-5:
-            delta_k = float(np.clip(0.5 * (ak_m - ak_p) / denom_k, -0.5, 0.5))
-            step_rad = 2.0 * math.pi / float(num_k)
-            matched_angle = _wrap_angle_rad(matched_angle + delta_k * step_rad)
-            alpha_k = abs(delta_k)
-            adj_k = kp if delta_k >= 0.0 else km
-            surf_np = (1.0 - alpha_k) * surf_all[best_k] + alpha_k * surf_all[adj_k]
-            raw_peak_zncc = max(raw_peak_zncc, float(surf_np[best_r, best_c]))
+        if math.isfinite(ak_m) and math.isfinite(ak_p):
+            denom_k = ak_m - 2.0 * ak_0 + ak_p
+            if denom_k < -1e-5:
+                delta_k = float(np.clip(0.5 * (ak_m - ak_p) / denom_k, -0.5, 0.5))
+                step_rad = 2.0 * math.pi / float(num_k)
+                matched_angle = _wrap_angle_rad(matched_angle + delta_k * step_rad)
+                alpha_k = abs(delta_k)
+                adj_k = kp if delta_k >= 0.0 else km
+                blended = (1.0 - alpha_k) * surf_all[best_k] + alpha_k * surf_all[adj_k]
+                if np.isfinite(blended[best_r, best_c]):
+                    surf_np = blended
+                    raw_peak_zncc = max(raw_peak_zncc, float(surf_np[best_r, best_c]))
 
     sub_dc = 0.0
     sub_dr = 0.0
@@ -582,43 +660,58 @@ def match_gaussian_pixel_template_oriented(
         s_mp = float(surf_np[best_r - 1, best_c + 1])
         s_pm = float(surf_np[best_r + 1, best_c - 1])
         s_pp = float(surf_np[best_r + 1, best_c + 1])
-
-        gx = 0.5 * (s_xp - s_xm)
-        gy = 0.5 * (s_yp - s_ym)
-        hxx = s_xp - 2.0 * s00 + s_xm
-        hyy = s_yp - 2.0 * s00 + s_ym
-        hxy = 0.25 * (s_pp - s_mp - s_pm + s_mm)
-        det = hxx * hyy - hxy * hxy
-        if hxx < -1e-5 and hyy < -1e-5 and det > 1e-8:
-            raw_dc = -(hyy * gx - hxy * gy) / det
-            raw_dr = -(-hxy * gx + hxx * gy) / det
-            if abs(raw_dc) <= 0.75 and abs(raw_dr) <= 0.75:
-                sub_dc = float(np.clip(raw_dc, -0.6, 0.6))
-                sub_dr = float(np.clip(raw_dr, -0.6, 0.6))
-                solved_2d = True
+        if all(
+            math.isfinite(val)
+            for val in (s00, s_xm, s_xp, s_ym, s_yp, s_mm, s_mp, s_pm, s_pp)
+        ):
+            gx = 0.5 * (s_xp - s_xm)
+            gy = 0.5 * (s_yp - s_ym)
+            hxx = s_xp - 2.0 * s00 + s_xm
+            hyy = s_yp - 2.0 * s00 + s_ym
+            hxy = 0.25 * (s_pp - s_mp - s_pm + s_mm)
+            det = hxx * hyy - hxy * hxy
+            if hxx < -1e-5 and hyy < -1e-5 and det > 1e-8:
+                raw_dc = -(hyy * gx - hxy * gy) / det
+                raw_dr = -(-hxy * gx + hxx * gy) / det
+                if (
+                    math.isfinite(raw_dc)
+                    and math.isfinite(raw_dr)
+                    and abs(raw_dc) <= 0.75
+                    and abs(raw_dr) <= 0.75
+                ):
+                    sub_dc = float(np.clip(raw_dc, -0.6, 0.6))
+                    sub_dr = float(np.clip(raw_dr, -0.6, 0.6))
+                    solved_2d = True
 
     if not solved_2d:
         if 0 < best_c < side - 1:
             s_left = float(surf_np[best_r, best_c - 1])
             s_mid = float(surf_np[best_r, best_c])
             s_right = float(surf_np[best_r, best_c + 1])
-            denom_x = s_left - 2.0 * s_mid + s_right
-            if denom_x < -1e-5:
-                sub_dc = float(np.clip(0.5 * (s_left - s_right) / denom_x, -0.5, 0.5))
+            if (
+                math.isfinite(s_left)
+                and math.isfinite(s_mid)
+                and math.isfinite(s_right)
+            ):
+                denom_x = s_left - 2.0 * s_mid + s_right
+                if denom_x < -1e-5:
+                    sub_dc = float(
+                        np.clip(0.5 * (s_left - s_right) / denom_x, -0.5, 0.5)
+                    )
 
         if 0 < best_r < side - 1:
             s_up = float(surf_np[best_r - 1, best_c])
             s_mid = float(surf_np[best_r, best_c])
             s_down = float(surf_np[best_r + 1, best_c])
-            denom_y = s_up - 2.0 * s_mid + s_down
-            if denom_y < -1e-5:
-                sub_dr = float(np.clip(0.5 * (s_up - s_down) / denom_y, -0.5, 0.5))
+            if math.isfinite(s_up) and math.isfinite(s_mid) and math.isfinite(s_down):
+                denom_y = s_up - 2.0 * s_mid + s_down
+                if denom_y < -1e-5:
+                    sub_dr = float(np.clip(0.5 * (s_up - s_down) / denom_y, -0.5, 0.5))
 
     dx = float(best_c - search_r) + sub_dc
     dy = float(best_r - search_r) + sub_dr
-    h, w = gray.shape
-    refined_x = float(np.clip(float(center_xy[0]) + dx, 0.0, max(0.0, float(w - 1))))
-    refined_y = float(np.clip(float(center_xy[1]) + dy, 0.0, max(0.0, float(h - 1))))
+    refined_x = float(np.clip(base_cx + dx, 0.0, max(0.0, float(w - 1))))
+    refined_y = float(np.clip(base_cy + dy, 0.0, max(0.0, float(h - 1))))
     return (refined_x, refined_y, raw_peak_zncc, _wrap_angle_rad(matched_angle))
 
 
@@ -667,7 +760,7 @@ def refine_patch_region_gaussian(
 ) -> Tuple[float, float, float]:
     """Vectorized Gaussian-softmax centroid over a local patch similarity window."""
     r = int(radius)
-    if r <= 0 or logits.size == 0:
+    if r <= 0 or logits.ndim != 2 or logits.size == 0:
         return (float(fallback_xy[0]), float(fallback_xy[1]), 0.0)
 
     local_r = int(center_rc[0] - r_min)
@@ -681,36 +774,49 @@ def refine_patch_region_gaussian(
     c_start = max(0, local_c - r)
     c_end = min(reg_w - 1, local_c + r)
 
+    global_rows = np.arange(r_min + r_start, r_min + r_end + 1, dtype=np.int64)
+    global_cols = np.arange(c_min + c_start, c_min + c_end + 1, dtype=np.int64)
+    if (
+        global_rows.size == 0
+        or global_cols.size == 0
+        or int(global_rows[0]) < 0
+        or int(global_cols[0]) < 0
+        or int(global_rows[-1]) >= len(patch_centers_y)
+        or int(global_cols[-1]) >= len(patch_centers_x)
+    ):
+        return (float(fallback_xy[0]), float(fallback_xy[1]), 0.0)
+
     sub_logits = logits[r_start : r_end + 1, c_start : c_end + 1].astype(
         np.float64, copy=False
     )
-    if valid_mask is not None:
-        sub_valid = valid_mask[r_start : r_end + 1, c_start : c_end + 1].astype(
-            bool, copy=False
+    finite_mask = np.isfinite(sub_logits)
+    if valid_mask is not None and valid_mask.shape == logits.shape:
+        sub_valid = (
+            valid_mask[r_start : r_end + 1, c_start : c_end + 1].astype(
+                bool, copy=False
+            )
+            & finite_mask
         )
-        if not np.any(sub_valid):
-            return (float(fallback_xy[0]), float(fallback_xy[1]), 0.0)
     else:
-        sub_valid = None
+        sub_valid = finite_mask
+    if not np.any(sub_valid):
+        return (float(fallback_xy[0]), float(fallback_xy[1]), 0.0)
 
-    global_rows = np.arange(r_min + r_start, r_min + r_end + 1, dtype=np.int64)
-    global_cols = np.arange(c_min + c_start, c_min + c_end + 1, dtype=np.int64)
     dr = (global_rows - int(center_rc[0])).astype(np.float64)[:, None]
     dc = (global_cols - int(center_rc[1])).astype(np.float64)[None, :]
 
-    inv_sigma_sq = 1.0 / (max(1e-4, float(sigma)) ** 2)
-    temp = max(1e-4, float(temperature))
+    sigma_raw = float(sigma)
+    temp_raw = float(temperature)
+    inv_sigma_sq = 1.0 / (
+        max(1e-4, sigma_raw if math.isfinite(sigma_raw) else 1.0) ** 2
+    )
+    temp = max(1e-4, temp_raw if math.isfinite(temp_raw) else 1.0)
     spatial = np.exp(-0.5 * (dr * dr + dc * dc) * inv_sigma_sq)
 
-    max_sim = (
-        float(np.max(sub_logits[sub_valid]))
-        if sub_valid is not None
-        else float(np.max(sub_logits))
-    )
-    score_w = np.exp((sub_logits - max_sim) / temp)
-    weights = spatial * score_w
-    if sub_valid is not None:
-        weights = np.where(sub_valid, weights, 0.0)
+    max_sim = float(np.max(sub_logits[sub_valid]))
+    safe_diff = np.where(sub_valid, sub_logits - max_sim, -1e9)
+    score_w = np.exp(np.clip(safe_diff / temp, -700.0, 0.0))
+    weights = np.where(sub_valid, spatial * score_w, 0.0)
 
     total = float(np.sum(weights))
     if not math.isfinite(total) or total <= 1e-12:
@@ -720,6 +826,8 @@ def refine_patch_region_gaussian(
     ys = patch_centers_y[global_rows].astype(np.float64)[:, None]
     sum_x = float(np.sum(weights * xs))
     sum_y = float(np.sum(weights * ys))
+    if not (math.isfinite(sum_x) and math.isfinite(sum_y)):
+        return (float(fallback_xy[0]), float(fallback_xy[1]), 0.0)
     max_weight = float(np.max(weights))
     confidence = float(np.clip(max_weight / total, 0.0, 1.0))
     return (sum_x / total, sum_y / total, confidence)

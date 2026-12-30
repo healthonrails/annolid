@@ -632,7 +632,7 @@ class TapNextOnnxProcessor(BasePointTrackingProcessor):
         bounds = self._resolve_frame_range(start_frame, end_frame)
         if bounds is None:
             return None, None, None
-        _start_i, actual_end = bounds
+        start_i, actual_end = bounds
 
         tracks_by_frame: list[np.ndarray] = []
         visibility_by_frame: list[np.ndarray] = []
@@ -650,11 +650,9 @@ class TapNextOnnxProcessor(BasePointTrackingProcessor):
         query_times = original_seed_queries[:, 0]
         finite_query_times = query_times[np.isfinite(query_times)]
         seed_frame = (
-            int(np.min(finite_query_times))
-            if finite_query_times.size
-            else int(start_frame)
+            int(np.min(finite_query_times)) if finite_query_times.size else int(start_i)
         )
-        chunk_start_iter = min(int(start_frame), max(0, seed_frame))
+        chunk_start_iter = min(int(start_i), max(0, seed_frame))
         saved_until: int | None = None
 
         while chunk_start_iter <= actual_end:
@@ -696,7 +694,7 @@ class TapNextOnnxProcessor(BasePointTrackingProcessor):
             )
 
             for local_idx in range(len(frames)):
-                if chunk_start + local_idx < int(start_frame):
+                if chunk_start + local_idx < int(start_i):
                     continue
                 if anchor_overlap and local_idx == 0:
                     continue
@@ -773,7 +771,9 @@ class TapNextOnnxProcessor(BasePointTrackingProcessor):
         session = self._ensure_model()
         total_frames = int(self.video_loader.total_frames())
         actual_end = (
-            int(self.end_frame) if int(self.end_frame) >= 0 else total_frames - 1
+            int(self.end_frame)
+            if self.end_frame is not None and int(self.end_frame) >= 0
+            else total_frames - 1
         )
         actual_end = min(actual_end, total_frames - 1)
         if self.start_frame > actual_end:

@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import math
-from typing import Dict, List, Mapping, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Dict, List, Mapping, Optional, Set, Tuple
 
 import cv2
 import numpy as np
-import torch
 
 from annolid.tracking.dino_keypoint_types import BodyPrior, KeypointTrack, MotionPrior
 from annolid.tracking.domain import InstanceRegistry
+
+if TYPE_CHECKING:
+    import torch
 
 __all__ = [
     "apply_mask_descriptor",
@@ -47,13 +49,18 @@ def determine_roi(
     has_tracks: bool,
 ) -> Tuple[int, int, int, int]:
     """Determine tight padded ``(left, top, right, bottom)`` ROI from masks or polygons."""
+    width = int(width)
+    height = int(height)
+    if width <= 0 or height <= 0:
+        return (0, 0, max(0, width), max(0, height))
+
     min_x, min_y = width, height
-    max_x, max_y = 0, 0
+    max_x, max_y = -1, -1
     found = False
 
     if mask_lookup:
         for mask in mask_lookup.values():
-            if mask is None:
+            if mask is None or mask.ndim != 2 or mask.size == 0:
                 continue
             ys, xs = np.nonzero(mask)
             if xs.size == 0 or ys.size == 0:
@@ -68,14 +75,29 @@ def determine_roi(
         for polygon in polygons:
             if not polygon:
                 continue
-            xs, ys = zip(*polygon)
-            min_x = min(min_x, int(math.floor(min(xs))))
-            min_y = min(min_y, int(math.floor(min(ys))))
-            max_x = max(max_x, int(math.ceil(max(xs))))
-            max_y = max(max_y, int(math.ceil(max(ys))))
+            finite_xs = [
+                float(pt[0])
+                for pt in polygon
+                if len(pt) >= 2
+                and math.isfinite(float(pt[0]))
+                and math.isfinite(float(pt[1]))
+            ]
+            finite_ys = [
+                float(pt[1])
+                for pt in polygon
+                if len(pt) >= 2
+                and math.isfinite(float(pt[0]))
+                and math.isfinite(float(pt[1]))
+            ]
+            if not finite_xs or not finite_ys:
+                continue
+            min_x = min(min_x, int(math.floor(min(finite_xs))))
+            min_y = min(min_y, int(math.floor(min(finite_ys))))
+            max_x = max(max_x, int(math.ceil(max(finite_xs))))
+            max_y = max(max_y, int(math.ceil(max(finite_ys))))
             found = True
 
-    if not found:
+    def _fallback_roi() -> Tuple[int, int, int, int]:
         prev_left, prev_top, prev_right, prev_bottom = prev_roi_box
         if (
             has_tracks
@@ -90,27 +112,40 @@ def determine_roi(
             )
         return (0, 0, width, height)
 
-    margin = max(patch_size * 2, 16)
+    if not found:
+        return _fallback_roi()
+
+    eff_patch_size = max(1, int(patch_size))
+    margin = max(eff_patch_size * 2, 16)
     left = max(0, min_x - margin)
     top = max(0, min_y - margin)
     right = min(width, max_x + margin + 1)
     bottom = min(height, max_y + margin + 1)
 
-    min_width = max(1, patch_size)
-    min_height = max(1, patch_size)
+    if right <= left or bottom <= top:
+        return _fallback_roi()
+
+    min_width = min(width, max(1, eff_patch_size))
+    min_height = min(height, max(1, eff_patch_size))
 
     if right - left < min_width:
         center = (left + right) / 2.0
-        left = int(max(0, math.floor(center - min_width / 2)))
+        left = int(max(0, math.floor(center - min_width / 2.0)))
         right = int(min(width, left + min_width))
+        if right - left < min_width:
+            left = max(0, right - min_width)
     if bottom - top < min_height:
         center = (top + bottom) / 2.0
-        top = int(max(0, math.floor(center - min_height / 2)))
+        top = int(max(0, math.floor(center - min_height / 2.0)))
         bottom = int(min(height, top + min_height))
+        if bottom - top < min_height:
+            top = max(0, bottom - min_height)
 
     if right <= left:
+        left = max(0, min(left, width - 1))
         right = min(width, left + 1)
     if bottom <= top:
+        top = max(0, min(top, height - 1))
         bottom = min(height, top + 1)
 
     return (int(left), int(top), int(right), int(bottom))
@@ -154,19 +189,31 @@ def pixel_to_patch(
     patch_size: int,
 ) -> Tuple[int, int]:
     """Convert image-space ``(x, y)`` into clamped patch-grid ``(row, col)``."""
-    grid_h, grid_w = grid_hw
+    grid_h, grid_w = int(grid_hw[0]), int(grid_hw[1])
+    if grid_h <= 0 or grid_w <= 0:
+        return (0, 0)
+    fx, fy = float(x), float(y)
+    sx, sy = float(scale_x), float(scale_y)
+    if not (
+        math.isfinite(fx)
+        and math.isfinite(fy)
+        and math.isfinite(sx)
+        and math.isfinite(sy)
+    ):
+        return (0, 0)
     offset_x, offset_y = roi_offset
     roi_w, roi_h = roi_size
-    local_x = x - offset_x
-    local_y = y - offset_y
+    local_x = fx - float(offset_x)
+    local_y = fy - float(offset_y)
     if roi_w > 0:
         local_x = min(max(local_x, 0.0), float(roi_w - 1))
     if roi_h > 0:
         local_y = min(max(local_y, 0.0), float(roi_h - 1))
-    resized_x = local_x * scale_x
-    resized_y = local_y * scale_y
-    patch_c = int(resized_x / patch_size)
-    patch_r = int(resized_y / patch_size)
+    eff_patch_size = max(1, int(patch_size))
+    resized_x = local_x * sx
+    resized_y = local_y * sy
+    patch_c = int(resized_x / eff_patch_size)
+    patch_r = int(resized_y / eff_patch_size)
     patch_c = max(0, min(grid_w - 1, patch_c))
     patch_r = max(0, min(grid_h - 1, patch_r))
     return patch_r, patch_c
@@ -182,8 +229,9 @@ def patch_to_pixel(
 ) -> Tuple[float, float]:
     """Convert patch-grid ``(row, col)`` center back into full-image ``(x, y)``."""
     r, c = patch_rc
-    center_resized_x = (c + 0.5) * patch_size
-    center_resized_y = (r + 0.5) * patch_size
+    eff_patch_size = max(1, int(patch_size))
+    center_resized_x = (c + 0.5) * eff_patch_size
+    center_resized_y = (r + 0.5) * eff_patch_size
     local_x = center_resized_x / scale_x if scale_x else 0.0
     local_y = center_resized_y / scale_y if scale_y else 0.0
     return (
@@ -198,10 +246,13 @@ def point_in_mask(
     mask: Optional[np.ndarray],
 ) -> bool:
     """Return True when rounded ``(x, y)`` falls inside a non-empty boolean mask."""
-    if mask is None or mask.size == 0:
+    if mask is None or mask.ndim != 2 or mask.size == 0:
         return False
-    ix = int(round(float(x)))
-    iy = int(round(float(y)))
+    fx, fy = float(x), float(y)
+    if not (math.isfinite(fx) and math.isfinite(fy)):
+        return False
+    ix = int(round(fx))
+    iy = int(round(fy))
     height, width = mask.shape[:2]
     if 0 <= iy < height and 0 <= ix < width:
         return bool(mask[iy, ix])
@@ -216,49 +267,58 @@ def snap_point_to_mask(
     search_radius: int,
 ) -> Tuple[float, float, bool]:
     """Snap ``(x, y)`` onto the nearest foreground pixel within ``search_radius``."""
+    if mask is None or mask.ndim != 2 or mask.size == 0:
+        return x, y, False
+    fx, fy = float(x), float(y)
+    if not (math.isfinite(fx) and math.isfinite(fy)):
+        return x, y, False
     height, width = mask.shape
+    if height <= 0 or width <= 0:
+        return x, y, False
 
     def clamp_index(value: float, upper: int) -> int:
         return int(min(max(math.floor(value), 0), upper - 1))
 
-    floored_x = math.floor(x)
-    floored_y = math.floor(y)
-    cx = clamp_index(x, width)
-    cy = clamp_index(y, height)
-    if floored_x == cx and floored_y == cy and mask[cy, cx]:
+    floored_x = math.floor(fx)
+    floored_y = math.floor(fy)
+    cx = clamp_index(fx, width)
+    cy = clamp_index(fy, height)
+    if floored_x == cx and floored_y == cy and bool(mask[cy, cx]):
         return x, y, True
 
-    best_xy: Optional[Tuple[float, float]] = None
+    radius = max(0, int(search_radius))
+    if radius == 0:
+        return x, y, False
 
-    for radius in range(1, search_radius + 1):
-        y_min = max(0, cy - radius)
-        y_max = min(height - 1, cy + radius)
-        x_min = max(0, cx - radius)
-        x_max = min(width - 1, cx + radius)
-        region = mask[y_min : y_max + 1, x_min : x_max + 1]
-        if not region.any():
-            continue
-        ys, xs = np.nonzero(region)
-        xs = xs + x_min
-        ys = ys + y_min
-        diff_x = xs.astype(np.float32) - float(x)
-        diff_y = ys.astype(np.float32) - float(y)
-        dist_sq = diff_x * diff_x + diff_y * diff_y
-        idx = int(np.argmin(dist_sq))
-        best_xy = (float(xs[idx]), float(ys[idx]))
-        break
+    # Single O(R^2) window slice yields the exact Euclidean nearest pixel within
+    # the search window without Chebyshev-ring bias or O(R^3) re-scanning.
+    y_min = max(0, cy - radius)
+    y_max = min(height - 1, cy + radius)
+    x_min = max(0, cx - radius)
+    x_max = min(width - 1, cx + radius)
+    region = mask[y_min : y_max + 1, x_min : x_max + 1]
+    if not np.any(region):
+        return x, y, False
 
-    if best_xy is not None:
-        snapped_x = min(max(best_xy[0] + 0.001, 0.0), width - 1.0)
-        snapped_y = min(max(best_xy[1] + 0.001, 0.0), height - 1.0)
-        return snapped_x, snapped_y, True
-
-    return x, y, False
+    ys, xs = np.nonzero(region)
+    xs_f = (xs + x_min).astype(np.float64)
+    ys_f = (ys + y_min).astype(np.float64)
+    diff_x = xs_f - fx
+    diff_y = ys_f - fy
+    dist_sq = diff_x * diff_x + diff_y * diff_y
+    idx = int(np.argmin(dist_sq))
+    snapped_x = min(max(float(xs_f[idx]) + 0.001, 0.0), float(width - 1))
+    snapped_y = min(max(float(ys_f[idx]) + 0.001, 0.0), float(height - 1))
+    return snapped_x, snapped_y, True
 
 
 def mask_to_patch(mask: np.ndarray, grid_hw: Tuple[int, int]) -> np.ndarray:
     """Resize a pixel mask to patch-grid resolution while preserving thin structures."""
-    grid_h, grid_w = grid_hw
+    grid_h, grid_w = int(grid_hw[0]), int(grid_hw[1])
+    if grid_h <= 0 or grid_w <= 0:
+        return np.zeros((max(0, grid_h), max(0, grid_w)), dtype=bool)
+    if mask is None or mask.ndim != 2 or mask.size == 0:
+        return np.zeros((grid_h, grid_w), dtype=bool)
     mask_h, mask_w = mask.shape[:2]
     if grid_h < mask_h or grid_w < mask_w:
         resized = cv2.resize(
@@ -298,15 +358,26 @@ def mask_similarity_bonus(misses: int, base_bonus: float) -> float:
 
 
 def compute_mask_descriptor(
-    feats: torch.Tensor,
+    feats: "torch.Tensor",
     patch_mask: np.ndarray,
-) -> Optional[torch.Tensor]:
+) -> Optional["torch.Tensor"]:
     """Pool L2-normalized mean feature descriptor over active patch-mask cells."""
-    mask_tensor = torch.from_numpy(patch_mask.astype(np.bool_)).to(feats.device)
-    flat_mask = mask_tensor.view(-1)
+    import torch
+
+    if (
+        patch_mask is None
+        or patch_mask.ndim != 2
+        or feats.ndim != 3
+        or tuple(patch_mask.shape) != (int(feats.shape[1]), int(feats.shape[2]))
+    ):
+        return None
+    mask_tensor = torch.from_numpy(np.ascontiguousarray(patch_mask, dtype=np.bool_)).to(
+        feats.device
+    )
+    flat_mask = mask_tensor.reshape(-1)
     if not bool(flat_mask.any().item()):
         return None
-    flat_feats = feats.view(feats.shape[0], -1)
+    flat_feats = feats.reshape(feats.shape[0], -1)
     masked_feats = flat_feats[:, flat_mask]
     if masked_feats.numel() == 0:
         return None
@@ -315,19 +386,26 @@ def compute_mask_descriptor(
 
 
 def apply_mask_descriptor(
-    descriptor: torch.Tensor,
-    mask_descriptor: Optional[torch.Tensor],
+    descriptor: "torch.Tensor",
+    mask_descriptor: Optional["torch.Tensor"],
     weight: float,
-) -> torch.Tensor:
+) -> "torch.Tensor":
     """Blend a keypoint descriptor with its instance mask descriptor."""
     if mask_descriptor is None or weight <= 0.0:
         return descriptor
+    if (
+        mask_descriptor.device != descriptor.device
+        or mask_descriptor.dtype != descriptor.dtype
+    ):
+        mask_descriptor = mask_descriptor.to(
+            device=descriptor.device, dtype=descriptor.dtype
+        )
     blended = (1.0 - weight) * descriptor + weight * mask_descriptor
     return blended / (blended.norm() + 1e-12)
 
 
 def build_mask_cache(
-    feats: torch.Tensor,
+    feats: "torch.Tensor",
     mask_lookup: Optional[Dict[str, np.ndarray]],
     grid_hw: Tuple[int, int],
     *,
@@ -369,12 +447,15 @@ def build_mask_cache(
         return cache
 
     allowed_misses = max(0, int(getattr(runtime_config, "max_mask_fallback_frames")))
+    target_hw = (int(grid_hw[0]), int(grid_hw[1]))
     for label, stored_mask in list(last_patch_masks.items()):
         if label in cache:
             continue
         misses = mask_miss_counts.get(label, 0) + 1
         mask_miss_counts[label] = misses
         if misses > allowed_misses:
+            continue
+        if stored_mask is None or tuple(stored_mask.shape) != target_hw:
             continue
         fallback_mask = stored_mask
         if iterations > 0:
@@ -407,21 +488,40 @@ def compute_active_mask_relations(
         valid_masks = {
             lbl: m
             for lbl, m in active_masks.items()
-            if m is not None and m.size > 0 and np.any(m)
+            if m is not None and m.ndim == 2 and m.size > 0 and np.any(m)
         }
+        # Group valid masks by shape and compute union once per shape: O(N * H * W).
+        union_by_shape: Dict[Tuple[int, int], np.ndarray] = {}
+        labels_by_shape: Dict[Tuple[int, int], Set[str]] = {}
+        for lbl, m in valid_masks.items():
+            shape = (int(m.shape[0]), int(m.shape[1]))
+            labels_by_shape.setdefault(shape, set()).add(lbl)
+            existing_union = union_by_shape.get(shape)
+            if existing_union is None:
+                union_by_shape[shape] = m.copy()
+            else:
+                union_by_shape[shape] = existing_union | m
+
+        default_shape = next(iter(union_by_shape), None)
         for inst_lbl, own_m in active_masks.items():
-            if own_m is not None and np.any(own_m):
+            if own_m is not None and own_m.ndim == 2 and np.any(own_m):
                 ref_span = instance_ref_span.get(inst_lbl, 0.0)
                 if ref_span > 8.0:
                     cur_span = math.sqrt(float(np.count_nonzero(own_m)))
                     if 0.0 < cur_span < 0.72 * ref_span:
                         collapsed_masks.add(inst_lbl)
-            others = [m for lbl, m in valid_masks.items() if lbl != inst_lbl]
-            if others:
-                other_union = np.logical_or.reduce(others)
-                exclusive_other_masks[inst_lbl] = (
-                    other_union & (~own_m) if own_m is not None else other_union
-                )
+                shape = (int(own_m.shape[0]), int(own_m.shape[1]))
+                shape_labels = labels_by_shape.get(shape, set())
+                other_count = len(shape_labels) - (1 if inst_lbl in shape_labels else 0)
+                if other_count > 0:
+                    exclusive_other_masks[inst_lbl] = union_by_shape[shape] & (~own_m)
+            elif default_shape is not None:
+                shape_labels = labels_by_shape.get(default_shape, set())
+                other_count = len(shape_labels) - (1 if inst_lbl in shape_labels else 0)
+                if other_count > 0:
+                    exclusive_other_masks[inst_lbl] = union_by_shape[
+                        default_shape
+                    ].copy()
     return active_masks, exclusive_other_masks, collapsed_masks
 
 
@@ -432,7 +532,7 @@ def compute_body_prior(
     instance_body_axes: Dict[str, Tuple[float, float]],
 ) -> Optional[BodyPrior]:
     """Compute PCA body axes and distance-transform thickness signature for a patch mask."""
-    if patch_mask is None or patch_mask.size == 0:
+    if patch_mask is None or patch_mask.ndim != 2 or patch_mask.size == 0:
         return None
     ys, xs = np.nonzero(patch_mask)
     if xs.size < 16:

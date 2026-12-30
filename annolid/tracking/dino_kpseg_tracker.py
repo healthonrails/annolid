@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import math
@@ -13,15 +13,7 @@ from annolid.annotation.keypoint_visibility import (
     KeypointVisibility,
     set_visibility_flags,
 )
-from annolid.annotation.keypoints import save_labels
 from annolid.data.videos import CV2Video
-from annolid.gui.shape import Shape
-from annolid.segmentation.dino_kpseg import DinoKPSEGPredictor, TemporalFusionConfig
-from annolid.segmentation.dino_kpseg.inference_utils import (
-    build_instance_crops,
-    mask_bbox,
-    predict_on_instance_crops,
-)
 from annolid.tracking.annotation_adapter import AnnotationAdapter
 from annolid.tracking.configuration import CutieDinoTrackerConfig
 from annolid.tracking.cutie_mask_manager import CutieMaskManager, MaskResult
@@ -34,17 +26,26 @@ from annolid.tracking.dino_kpseg_annotations import (
     DinoKPSEGAnnotationParser,
     ManualAnnotation,
 )
-from annolid.tracking.domain import InstanceRegistry, KeypointState
+from annolid.tracking.domain import (
+    InstanceRegistry,
+    KeypointState,
+    normalize_group_id,
+)
 from annolid.tracking.dino_keypoint_tracker import DinoKeypointTracker
 from annolid.tracking.kpseg_smoothing import KeypointSmoother
 from annolid.tracking.video_seed_utils import (
+    apply_fallback_masks_to_registry,
     apply_mask_results_to_registry,
     collect_manual_annotation_frames,
     find_latest_tracked_frame_before,
     is_processor_stop_requested,
     mask_lookup_from_registry,
     normalize_tracking_frame_range,
+    release_video_loader,
     report_processor_progress,
+    resolve_video_fps,
+    safe_load_frame,
+    snapshot_cutie_masks,
 )
 from annolid.utils.annotation_store import AnnotationStore, AnnotationStoreError
 from annolid.utils.files import (
@@ -53,6 +54,50 @@ from annolid.utils.files import (
 )
 from annolid.utils.logger import logger
 from PIL import Image
+
+# Lazy/monkeypatchable DinoKPSEG runtime sentinels (resolved on demand when None
+# so lean `annolid[gui]` installs never import torch at module load).
+DinoKPSEGPredictor: Any = None
+TemporalFusionConfig: Any = None
+build_instance_crops: Any = None
+mask_bbox: Any = None
+predict_on_instance_crops: Any = None
+
+
+def _resolve_kpseg_predictor_classes() -> Tuple[Any, Any]:
+    pred_cls = DinoKPSEGPredictor
+    fusion_cls = TemporalFusionConfig
+    if pred_cls is None or fusion_cls is None:
+        from annolid.segmentation.dino_kpseg import (
+            DinoKPSEGPredictor as _DinoKPSEGPredictor,
+            TemporalFusionConfig as _TemporalFusionConfig,
+        )
+
+        if pred_cls is None:
+            pred_cls = _DinoKPSEGPredictor
+        if fusion_cls is None:
+            fusion_cls = _TemporalFusionConfig
+    return pred_cls, fusion_cls
+
+
+def _resolve_kpseg_inference_helpers() -> Tuple[Any, Any, Any]:
+    build_fn = build_instance_crops
+    bbox_fn = mask_bbox
+    predict_fn = predict_on_instance_crops
+    if build_fn is None or bbox_fn is None or predict_fn is None:
+        from annolid.segmentation.dino_kpseg.inference_utils import (
+            build_instance_crops as _build_instance_crops,
+            mask_bbox as _mask_bbox,
+            predict_on_instance_crops as _predict_on_instance_crops,
+        )
+
+        if build_fn is None:
+            build_fn = _build_instance_crops
+        if bbox_fn is None:
+            bbox_fn = _mask_bbox
+        if predict_fn is None:
+            predict_fn = _predict_on_instance_crops
+    return build_fn, bbox_fn, predict_fn
 
 
 @dataclass(slots=True)
@@ -84,122 +129,135 @@ class DinoKPSEGVideoProcessor:
     ) -> None:
         self.video_path = str(video_path)
         self.video_loader = CV2Video(self.video_path)
-        first_frame = self.video_loader.get_first_frame()
-        if first_frame is None:
-            raise RuntimeError("Video contains no frames.")
-        self.video_height, self.video_width = first_frame.shape[:2]
-        self.total_frames = self.video_loader.total_frames()
-
-        self.video_result_folder = (
-            Path(result_folder)
-            if result_folder
-            else Path(self.video_path).with_suffix("")
-        )
-        self.video_result_folder.mkdir(parents=True, exist_ok=True)
-
-        self.config = (
-            replace(runtime_config)
-            if runtime_config is not None
-            else CutieDinoTrackerConfig()
-        )
-        # This processor is the "Cutie + DinoKPSEG" pipeline: ensure Cutie is on and
-        # keypoints are produced for each tracked polygon without mutating caller config.
-        self.config.use_cutie_tracking = True
-        if (
-            str(getattr(self.config, "kpseg_apply_mode", "never") or "never")
-            .strip()
-            .lower()
-            == "never"
-        ):
-            self.config.kpseg_apply_mode = "always"
-        # Cutie + DinoKPSEG contract: keypoints must stay inside instance polygons.
-        # Force inside-mask tracking/search and inside-mask kpseg fusion gates.
-        self.config.restrict_to_initial_mask = True
-        self.config.kpseg_use_mask_gate = True
-        self.config.mask_enforce_position = True
-        self.config.mask_enforce_reject_outside = True
-        self.config.normalize()
-        self.adapter = AnnotationAdapter(
-            image_height=self.video_height,
-            image_width=self.video_width,
-            persist_json=self.config.persist_labelme_json,
-            ambiguous_point_policy=str(
-                getattr(self.config, "ambiguous_point_policy", "withhold") or "withhold"
-            ),
-        )
-        self.mask_manager = CutieMaskManager(
-            Path(self.video_path),
-            adapter=self.adapter,
-            config=self.config,
-        )
-        temporal_cfg = TemporalFusionConfig(
-            enable=bool(self.config.kpseg_temporal_fusion_enable),
-            alpha=float(self.config.kpseg_temporal_fusion_alpha),
-            low_conf_threshold=float(
-                self.config.kpseg_temporal_fusion_low_conf_threshold
-            ),
-            max_instances=int(self.config.kpseg_temporal_fusion_max_instances),
-        )
+        self._video_released = False
         try:
-            self.predictor = DinoKPSEGPredictor(
-                kpseg_weights,
-                device=device,
-                temporal_fusion=temporal_cfg,
+            first_frame = self.video_loader.get_first_frame()
+            if first_frame is None:
+                raise RuntimeError("Video contains no frames.")
+            self.video_height, self.video_width = first_frame.shape[:2]
+            self.total_frames = self.video_loader.total_frames()
+
+            self.video_result_folder = (
+                Path(result_folder)
+                if result_folder
+                else Path(self.video_path).with_suffix("")
             )
-        except TypeError:
-            # Backward compatibility for monkeypatched predictor doubles.
-            self.predictor = DinoKPSEGPredictor(kpseg_weights, device=device)
-            set_fusion = getattr(self.predictor, "set_temporal_fusion_config", None)
-            if callable(set_fusion):
-                set_fusion(temporal_cfg)
-        self.keypoint_names = list(self.predictor.keypoint_names or [])
-        tracker_name = (
-            tracker_model_name
-            if tracker_model_name
-            else getattr(self.predictor.meta, "model_name", None)
-        )
-        tracker_device = str(self.predictor.device) if device is None else device
-        self._tracker_name = str(tracker_name)
-        self._tracker_device = str(tracker_device)
-        self._keypoint_tracker: Optional[DinoKeypointTracker] = None
-        self._keypoint_tracker_started = False
+            self.video_result_folder.mkdir(parents=True, exist_ok=True)
 
-        fps = None
-        try:
-            fps = self.video_loader.get_fps()
+            self.config = (
+                replace(runtime_config)
+                if runtime_config is not None
+                else CutieDinoTrackerConfig()
+            )
+            # This processor is the "Cutie + DinoKPSEG" pipeline: ensure Cutie is on and
+            # keypoints are produced for each tracked polygon without mutating caller config.
+            self.config.use_cutie_tracking = True
+            if (
+                str(getattr(self.config, "kpseg_apply_mode", "never") or "never")
+                .strip()
+                .lower()
+                == "never"
+            ):
+                self.config.kpseg_apply_mode = "always"
+            # Cutie + DinoKPSEG contract: keypoints must stay inside instance polygons.
+            # Force inside-mask tracking/search and inside-mask kpseg fusion gates.
+            self.config.restrict_to_initial_mask = True
+            self.config.kpseg_use_mask_gate = True
+            self.config.mask_enforce_position = True
+            self.config.mask_enforce_reject_outside = True
+            self.config.normalize()
+            self.adapter = AnnotationAdapter(
+                image_height=self.video_height,
+                image_width=self.video_width,
+                persist_json=self.config.persist_labelme_json,
+                ambiguous_point_policy=str(
+                    getattr(self.config, "ambiguous_point_policy", "withhold")
+                    or "withhold"
+                ),
+            )
+            self.mask_manager = CutieMaskManager(
+                Path(self.video_path),
+                adapter=self.adapter,
+                config=self.config,
+            )
+            if hasattr(self.mask_manager, "results_folder"):
+                self.mask_manager.results_folder = self.video_result_folder
+            predictor_cls, temporal_fusion_cls = _resolve_kpseg_predictor_classes()
+            temporal_cfg = temporal_fusion_cls(
+                enable=bool(self.config.kpseg_temporal_fusion_enable),
+                alpha=float(self.config.kpseg_temporal_fusion_alpha),
+                low_conf_threshold=float(
+                    self.config.kpseg_temporal_fusion_low_conf_threshold
+                ),
+                max_instances=int(self.config.kpseg_temporal_fusion_max_instances),
+            )
+            try:
+                self.predictor = predictor_cls(
+                    kpseg_weights,
+                    device=device,
+                    temporal_fusion=temporal_cfg,
+                )
+            except TypeError:
+                # Backward compatibility for monkeypatched predictor doubles.
+                self.predictor = predictor_cls(kpseg_weights, device=device)
+                set_fusion = getattr(self.predictor, "set_temporal_fusion_config", None)
+                if callable(set_fusion):
+                    set_fusion(temporal_cfg)
+            self.keypoint_names = list(self.predictor.keypoint_names or [])
+            tracker_name = (
+                tracker_model_name
+                if tracker_model_name
+                else getattr(self.predictor.meta, "model_name", None)
+            )
+            tracker_device = (
+                getattr(self.predictor, "device", None) if device is None else device
+            )
+            self._tracker_name: str = str(tracker_name) if tracker_name else ""
+            self._tracker_device: Optional[str] = (
+                str(tracker_device) if tracker_device is not None else None
+            )
+            self._keypoint_tracker: Optional[DinoKeypointTracker] = None
+            self._keypoint_tracker_started = False
+
+            fps = resolve_video_fps(
+                self.video_loader,
+                self.config,
+                fps_attr="kpseg_smoothing_fps",
+                default=30.0,
+            )
+            self._kpseg_smoother = KeypointSmoother(
+                mode=str(self.config.kpseg_smoothing or "none"),
+                fps=float(fps),
+                ema_alpha=float(self.config.kpseg_smoothing_alpha),
+                min_score=float(self.config.kpseg_smoothing_min_score),
+                one_euro_min_cutoff=float(self.config.kpseg_one_euro_min_cutoff),
+                one_euro_beta=float(self.config.kpseg_one_euro_beta),
+                one_euro_d_cutoff=float(self.config.kpseg_one_euro_d_cutoff),
+                kalman_process_noise=float(self.config.kpseg_kalman_process_noise),
+                kalman_measurement_noise=float(
+                    self.config.kpseg_kalman_measurement_noise
+                ),
+            )
+
+            self.pred_worker = None
+            self._bbox_padding_px = max(0, int(bbox_padding_px))
+            self._instance_display_labels: Dict[str, str] = {}
+            self._instance_numeric_id_by_label: Dict[str, int] = {}
+            self._instance_label_by_numeric_id: Dict[int, str] = {}
+            self._next_instance_numeric_id: int = 0
+            self.annotation_parser = DinoKPSEGAnnotationParser(
+                image_height=self.video_height,
+                image_width=self.video_width,
+                adapter=self.adapter,
+            )
+            self._kpseg_enabled_by_instance: Dict[str, bool] = {}
+            self._kpseg_good_streak: Dict[str, int] = {}
+            self._kpseg_bad_streak: Dict[str, int] = {}
+            self._stop_requested = False
         except Exception:
-            fps = None
-        if self.config.kpseg_smoothing_fps is not None:
-            fps = float(self.config.kpseg_smoothing_fps)
-        if not fps or float(fps) <= 0:
-            fps = 30.0
-        self._kpseg_smoother = KeypointSmoother(
-            mode=str(self.config.kpseg_smoothing or "none"),
-            fps=float(fps),
-            ema_alpha=float(self.config.kpseg_smoothing_alpha),
-            min_score=float(self.config.kpseg_smoothing_min_score),
-            one_euro_min_cutoff=float(self.config.kpseg_one_euro_min_cutoff),
-            one_euro_beta=float(self.config.kpseg_one_euro_beta),
-            one_euro_d_cutoff=float(self.config.kpseg_one_euro_d_cutoff),
-            kalman_process_noise=float(self.config.kpseg_kalman_process_noise),
-            kalman_measurement_noise=float(self.config.kpseg_kalman_measurement_noise),
-        )
-
-        self.pred_worker = None
-        self._bbox_padding_px = max(0, int(bbox_padding_px))
-        self._instance_display_labels: Dict[str, str] = {}
-        self._instance_numeric_id_by_label: Dict[str, int] = {}
-        self._instance_label_by_numeric_id: Dict[int, str] = {}
-        self._next_instance_numeric_id: int = 0
-        self.annotation_parser = DinoKPSEGAnnotationParser(
-            image_height=self.video_height,
-            image_width=self.video_width,
-            adapter=self.adapter,
-        )
-        self._kpseg_enabled_by_instance: Dict[str, bool] = {}
-        self._kpseg_good_streak: Dict[str, int] = {}
-        self._kpseg_bad_streak: Dict[str, int] = {}
-        self._stop_requested = False
+            release_video_loader(self.video_loader)
+            self._video_released = True
+            raise
 
     def _reset_instance_id_state(self) -> None:
         self._instance_numeric_id_by_label = {}
@@ -246,12 +304,17 @@ class DinoKPSEGVideoProcessor:
     def _ensure_keypoint_tracker(self) -> DinoKeypointTracker:
         if self._keypoint_tracker is None:
             self._keypoint_tracker = DinoKeypointTracker(
-                model_name=str(self._tracker_name),
+                model_name=str(self._tracker_name or ""),
                 short_side=int(self.predictor.meta.short_side),
-                device=str(self._tracker_device),
+                device=self._tracker_device,
                 runtime_config=self.config,
             )
         return self._keypoint_tracker
+
+    def _reset_kpseg_auto_gate(self) -> None:
+        self._kpseg_enabled_by_instance.clear()
+        self._kpseg_good_streak.clear()
+        self._kpseg_bad_streak.clear()
 
     def set_pred_worker(self, pred_worker) -> None:
         self.pred_worker = pred_worker
@@ -278,6 +341,9 @@ class DinoKPSEGVideoProcessor:
     ) -> str:
         if pred_worker is not None:
             self.set_pred_worker(pred_worker)
+        if getattr(self, "_video_released", False):
+            self.video_loader = CV2Video(self.video_path)
+            self._video_released = False
         try:
             with AnnotationStore.write_session(self.video_result_folder):
                 return self._process_video_impl(
@@ -290,6 +356,24 @@ class DinoKPSEGVideoProcessor:
             if self.config.error_hook:
                 self.config.error_hook(exc)
             raise
+        finally:
+            release_video_loader(self.video_loader)
+            self._video_released = True
+            if self._keypoint_tracker is not None:
+                release_caches = getattr(
+                    self._keypoint_tracker, "release_transient_caches", None
+                )
+                if callable(release_caches):
+                    release_caches()
+            try:
+                from annolid.utils.devices import clear_device_cache
+
+                clear_device_cache()
+            except Exception:
+                logger.debug(
+                    "Unable to clear accelerator cache after DinoKPSEG tracking",
+                    exc_info=True,
+                )
 
     def _process_video_impl(
         self,
@@ -319,6 +403,7 @@ class DinoKPSEGVideoProcessor:
         )
         finished_frame_cache: Dict[int, bool] = {}
         self._reset_instance_id_state()
+        self._reset_kpseg_auto_gate()
 
         self.mask_manager.reset_state()
         self.predictor.reset_state()
@@ -327,7 +412,7 @@ class DinoKPSEGVideoProcessor:
         self._keypoint_tracker_started = False
         self._kpseg_smoother.reset()
 
-        seed_frame_rgb = self.video_loader.load_frame(manual_seed.frame_number)
+        seed_frame_rgb = safe_load_frame(self.video_loader, manual_seed.frame_number)
         if seed_frame_rgb is None:
             raise RuntimeError(
                 "Unable to load the initial seed frame for DinoKPSEG tracking."
@@ -356,6 +441,9 @@ class DinoKPSEGVideoProcessor:
                 mask_lookup,
             )
             self._keypoint_tracker_started = True
+        if self._should_stop():
+            logger.info("DinoKPSEG tracking stopped before predictor seeding.")
+            return "Cutie + DinoKPSEG tracking stopped early."
         self._seed_predictor_from_manual(
             seed_frame_rgb,
             manual_seed.registry,
@@ -381,7 +469,7 @@ class DinoKPSEGVideoProcessor:
             manual_path = manual_frames.get(frame_number)
             if manual_path is not None:
                 manual_frames.pop(frame_number, None)
-                frame_rgb = self.video_loader.load_frame(frame_number)
+                frame_rgb = safe_load_frame(self.video_loader, frame_number)
                 if frame_rgb is None:
                     logger.warning(
                         "Manual resume skipped for frame %s: frame unavailable",
@@ -400,6 +488,9 @@ class DinoKPSEGVideoProcessor:
                             break
                         if self.mask_manager.enabled:
                             self.mask_manager.prime(frame_number, frame_rgb, registry)
+                        if self._should_stop():
+                            stopped_early = True
+                            break
                         mask_lookup = self._mask_lookup_from_registry(registry)
                         has_seed_keypoints = any(
                             bool(points)
@@ -414,6 +505,9 @@ class DinoKPSEGVideoProcessor:
                                 mask_lookup,
                             )
                             self._keypoint_tracker_started = True
+                        if self._should_stop():
+                            stopped_early = True
+                            break
                         self._seed_predictor_from_manual(
                             frame_rgb, registry, resume.keypoints_by_instance
                         )
@@ -442,7 +536,7 @@ class DinoKPSEGVideoProcessor:
                 self._report_progress(processed, total_steps)
                 continue
 
-            frame_rgb = self.video_loader.load_frame(frame_number)
+            frame_rgb = safe_load_frame(self.video_loader, frame_number)
             if frame_rgb is None:
                 logger.warning("Skipping missing frame %s", frame_number)
                 continue
@@ -545,7 +639,12 @@ class DinoKPSEGVideoProcessor:
 
         try:
             requested = int(start_frame)
-        except Exception:
+        except (TypeError, ValueError) as exc:
+            logger.debug(
+                "Invalid start_frame %r for DinoKPSEG; using initial seed (%s)",
+                start_frame,
+                exc,
+            )
             return manual_seed
         requested = max(0, min(int(requested), int(self.total_frames) - 1))
         requested_path = (
@@ -590,7 +689,12 @@ class DinoKPSEGVideoProcessor:
         for filename in find_manual_labeled_json_files(str(self.video_result_folder)):
             try:
                 available_frames.append(int(get_frame_number_from_json(filename)))
-            except Exception:
+            except (TypeError, ValueError) as exc:
+                logger.debug(
+                    "Skipping manual label file with non-numeric frame %s: %s",
+                    filename,
+                    exc,
+                )
                 continue
         if available_frames:
             lower_or_equal = [frame for frame in available_frames if frame <= requested]
@@ -659,15 +763,30 @@ class DinoKPSEGVideoProcessor:
             raise RuntimeError(
                 "No labeled JSON files found. Provide an initial polygon annotation for the first frame."
             )
+        store = AnnotationStore.for_frame_path(
+            annotation_dir / f"{annotation_dir.name}_000000000.json"
+        )
+        store_mtime: Optional[float] = None
+        if store.store_path.exists():
+            try:
+                store_mtime = store.store_path.stat().st_mtime
+            except OSError:
+                store_mtime = None
         candidates: List[Tuple[float, int, Path]] = []
         for name in json_files:
             path = annotation_dir / name
             try:
+                frame_idx = int(get_frame_number_from_json(name))
+            except (TypeError, ValueError):
+                continue
+            try:
                 mtime = path.stat().st_mtime
             except FileNotFoundError:
-                continue
-            frame_idx = get_frame_number_from_json(name)
-            candidates.append((mtime, int(frame_idx), path))
+                if store_mtime is not None and store.has_frame_fast(frame_idx):
+                    mtime = store_mtime
+                else:
+                    continue
+            candidates.append((mtime, frame_idx, path))
         if not candidates:
             raise RuntimeError(
                 "No labeled JSON files found. Provide an initial polygon annotation for the first frame."
@@ -684,20 +803,7 @@ class DinoKPSEGVideoProcessor:
         *,
         prior_registry: Optional[InstanceRegistry] = None,
     ) -> Optional[ManualAnnotation]:
-        previous_masks: Dict[str, MaskResult] = {}
-        last_results = getattr(self.mask_manager, "_last_results", None)
-        if isinstance(last_results, dict) and last_results:
-            for label, result in last_results.items():
-                if result.mask_bitmap is None:
-                    continue
-                polygon_copy: Optional[List[Tuple[float, float]]] = None
-                if result.polygon:
-                    polygon_copy = [(float(x), float(y)) for x, y in result.polygon]
-                previous_masks[label] = MaskResult(
-                    instance_label=result.instance_label,
-                    mask_bitmap=np.array(result.mask_bitmap, copy=True),
-                    polygon=polygon_copy or [],
-                )
+        previous_masks = snapshot_cutie_masks(self.mask_manager)
 
         try:
             manual = self.annotation_parser.read_manual_annotation(
@@ -714,25 +820,7 @@ class DinoKPSEGVideoProcessor:
             )
             return None
 
-        if previous_masks:
-            for instance in manual.registry:
-                has_mask = instance.mask_bitmap is not None and bool(
-                    np.any(instance.mask_bitmap)
-                )
-                if has_mask:
-                    continue
-                fallback = previous_masks.get(instance.label)
-                if fallback is None:
-                    continue
-                polygon = (
-                    [tuple(point) for point in fallback.polygon]
-                    if fallback.polygon
-                    else None
-                )
-                instance.set_mask(
-                    bitmap=np.array(fallback.mask_bitmap, copy=True),
-                    polygon=polygon,
-                )
+        apply_fallback_masks_to_registry(manual.registry, previous_masks)
 
         self.mask_manager.reset_state()
         self.predictor.reset_state()
@@ -743,14 +831,11 @@ class DinoKPSEGVideoProcessor:
                 self._keypoint_tracker.reset_state()
         self._keypoint_tracker_started = False
         self._kpseg_smoother.reset()
+        self._reset_kpseg_auto_gate()
         return manual
 
     @staticmethod
     def _normalize_group_id(value: object) -> Optional[int]:
-        from annolid.segmentation.dino_kpseg.inference_bridge import (
-            normalize_group_id,
-        )
-
         return normalize_group_id(value)
 
     def _apply_mask_results(
@@ -776,6 +861,8 @@ class DinoKPSEGVideoProcessor:
             return
         frame_bgr = frame_rgb[:, :, ::-1]
         for instance in registry:
+            if self._should_stop():
+                return
             gid = self._resolve_instance_numeric_id(str(instance.label))
             manual_points = keypoints_by_instance.get(instance.label, {})
             if not manual_points:
@@ -785,6 +872,8 @@ class DinoKPSEGVideoProcessor:
             if bbox is None:
                 continue
             x1, y1, x2, y2 = bbox
+            if x2 <= x1 or y2 <= y1:
+                continue
             crop_bgr = frame_bgr[y1:y2, x1:x2]
             crop_mask = self._crop_mask_for_instance(instance, x1, y1, x2, y2)
             try:
@@ -804,17 +893,25 @@ class DinoKPSEGVideoProcessor:
                 )
             coords = [
                 (float(x) + float(x1), float(y) + float(y1))
-                for x, y in pred.keypoints_xy
+                for x, y in (getattr(pred, "keypoints_xy", None) or ())
             ]
-            scores = [float(s) for s in pred.keypoint_scores]
+            raw_scores = list(getattr(pred, "keypoint_scores", None) or ())
+            scores = [
+                float(raw_scores[i]) if i < len(raw_scores) else 0.0
+                for i in range(len(coords))
+            ]
+            while len(coords) < len(self.keypoint_names):
+                coords.append((float(x1 + x2) * 0.5, float(y1 + y2) * 0.5))
+                scores.append(0.0)
 
             for idx, name in enumerate(self.keypoint_names):
                 manual_xy = manual_points.get(name)
                 if manual_xy is None:
                     continue
-                if idx >= len(coords):
+                mx, my = float(manual_xy[0]), float(manual_xy[1])
+                if not (math.isfinite(mx) and math.isfinite(my)):
                     continue
-                coords[idx] = (float(manual_xy[0]), float(manual_xy[1]))
+                coords[idx] = (mx, my)
                 scores[idx] = 1.0
 
             self.predictor.seed_instance_state(
@@ -832,7 +929,8 @@ class DinoKPSEGVideoProcessor:
             mask = self.adapter.mask_bitmap_from_polygon(instance.polygon)
         if mask is None:
             return None
-        return mask_bbox(
+        _, mask_bbox_fn, _ = _resolve_kpseg_inference_helpers()
+        return mask_bbox_fn(
             mask.astype(bool),
             pad_px=int(self._bbox_padding_px),
             image_hw=(int(self.video_height), int(self.video_width)),
@@ -853,15 +951,6 @@ class DinoKPSEGVideoProcessor:
             return None
         return mask[y1:y2, x1:x2]
 
-    def _predict_keypoints(
-        self,
-        frame_bgr: np.ndarray,
-        registry: InstanceRegistry,
-        *,
-        frame_number: int,
-    ) -> None:
-        raise NotImplementedError  # replaced by _maybe_apply_kpseg
-
     @staticmethod
     def _keypoint_key(instance_label: str, keypoint_label: str) -> str:
         return f"{instance_label}:{keypoint_label}"
@@ -876,6 +965,8 @@ class DinoKPSEGVideoProcessor:
         instance_masks: List[Tuple[int, np.ndarray]] = []
 
         for instance in registry:
+            if self._should_stop():
+                return
             gid = self._resolve_instance_numeric_id(str(instance.label))
             mask = instance.mask_bitmap
             if mask is None and instance.polygon is not None:
@@ -918,29 +1009,45 @@ class DinoKPSEGVideoProcessor:
         *,
         fallback_xy: Optional[Tuple[float, float]] = None,
     ) -> Tuple[float, float]:
+        cx, cy = float(coord[0]), float(coord[1])
+        finite_coord = math.isfinite(cx) and math.isfinite(cy)
         mask = context.mask
         if mask is None:
-            return (float(coord[0]), float(coord[1]))
+            if finite_coord:
+                return (cx, cy)
+            if (
+                fallback_xy is not None
+                and math.isfinite(fallback_xy[0])
+                and math.isfinite(fallback_xy[1])
+            ):
+                return (float(fallback_xy[0]), float(fallback_xy[1]))
+            if context.mask_centroid_xy is not None:
+                return (
+                    float(context.mask_centroid_xy[0]),
+                    float(context.mask_centroid_xy[1]),
+                )
+            return (0.0, 0.0)
 
-        if self._point_in_mask(coord, mask):
-            return (float(coord[0]), float(coord[1]))
+        if finite_coord and self._point_in_mask((cx, cy), mask):
+            return (cx, cy)
         if fallback_xy is not None and self._point_in_mask(fallback_xy, mask):
             return (float(fallback_xy[0]), float(fallback_xy[1]))
 
-        points = context.mask_points_xy
-        if points is not None and points.size > 0:
-            target = np.asarray([float(coord[0]), float(coord[1])], dtype=np.float32)
-            deltas = points - target[None, :]
-            d2 = np.einsum("ij,ij->i", deltas, deltas)
-            best = points[int(np.argmin(d2))]
-            return (float(best[0]), float(best[1]))
+        if finite_coord:
+            points = context.mask_points_xy
+            if points is not None and points.size > 0:
+                target = np.asarray([cx, cy], dtype=np.float32)
+                deltas = points - target[None, :]
+                d2 = np.einsum("ij,ij->i", deltas, deltas)
+                best = points[int(np.argmin(d2))]
+                return (float(best[0]), float(best[1]))
 
         if context.mask_centroid_xy is not None:
             return (
                 float(context.mask_centroid_xy[0]),
                 float(context.mask_centroid_xy[1]),
             )
-        return (float(coord[0]), float(coord[1]))
+        return (cx, cy) if finite_coord else (0.0, 0.0)
 
     def _align_predictions_to_schema(
         self,
@@ -948,6 +1055,7 @@ class DinoKPSEGVideoProcessor:
         context: _KPSEGInstanceContext,
         coords: List[Tuple[float, float]],
         scores: List[float],
+        project: bool = False,
     ) -> Tuple[List[Tuple[float, float]], List[float]]:
         aligned_coords: List[Tuple[float, float]] = []
         aligned_scores: List[float] = []
@@ -973,9 +1081,10 @@ class DinoKPSEGVideoProcessor:
                 coord = (0.0, 0.0)
                 score = 0.0
 
-            coord = self._project_coord_to_instance_mask(
-                coord, context, fallback_xy=fallback_prev
-            )
+            if project:
+                coord = self._project_coord_to_instance_mask(
+                    coord, context, fallback_xy=fallback_prev
+                )
             aligned_coords.append(coord)
             aligned_scores.append(score)
 
@@ -993,13 +1102,17 @@ class DinoKPSEGVideoProcessor:
     ) -> bool:
         if instance_fallback:
             return False
-        if float(score) < float(min_score):
+        cx, cy = float(coord[0]), float(coord[1])
+        fscore = float(score)
+        if not (math.isfinite(cx) and math.isfinite(cy) and math.isfinite(fscore)):
             return False
-        if context.mask is not None and not self._point_in_mask(coord, context.mask):
+        if fscore < float(min_score):
+            return False
+        if context.mask is not None and not self._point_in_mask((cx, cy), context.mask):
             return False
         if prev is not None and float(context.max_jump_px) > 0.0:
-            dx = float(coord[0]) - float(prev.x)
-            dy = float(coord[1]) - float(prev.y)
+            dx = cx - float(prev.x)
+            dy = cy - float(prev.y)
             if (dx * dx + dy * dy) > float(context.max_jump_px) * float(
                 context.max_jump_px
             ):
@@ -1038,7 +1151,8 @@ class DinoKPSEGVideoProcessor:
         if not context_by_gid:
             return
 
-        crops = build_instance_crops(
+        build_crops_fn, _, predict_crops_fn = _resolve_kpseg_inference_helpers()
+        crops = build_crops_fn(
             frame_bgr,
             instance_masks,
             pad_px=int(self._bbox_padding_px),
@@ -1046,7 +1160,7 @@ class DinoKPSEGVideoProcessor:
         )
         preds_by_id = {
             int(idx): pred
-            for idx, pred in predict_on_instance_crops(
+            for idx, pred in predict_crops_fn(
                 self.predictor,
                 crops,
                 stabilize_lr=True,
@@ -1178,7 +1292,9 @@ class DinoKPSEGVideoProcessor:
                         instance_fallback=instance_fallback,
                     )
                     projected = self._project_coord_to_instance_mask(
-                        coord, context, fallback_xy=prev_xy
+                        coord,
+                        context,
+                        fallback_xy=(prev_xy if fallback_to_track else None),
                     )
 
                     input_coord = projected
@@ -1190,7 +1306,7 @@ class DinoKPSEGVideoProcessor:
                             1.0 - blend_alpha
                         ) * float(prev.y)
                         input_coord = (float(x), float(y))
-                    elif (not ok) and prev is not None:
+                    elif (not ok) and fallback_to_track and prev is not None:
                         input_coord = prev_xy or input_coord
 
                     try:
@@ -1209,7 +1325,9 @@ class DinoKPSEGVideoProcessor:
                             mask_ok=bool(ok),
                         )
                     smooth_coord = self._project_coord_to_instance_mask(
-                        smooth_coord, context, fallback_xy=prev_xy
+                        smooth_coord,
+                        context,
+                        fallback_xy=(prev_xy if fallback_to_track else None),
                     )
                     final_coords.append(smooth_coord)
                     if ok:
@@ -1231,11 +1349,15 @@ class DinoKPSEGVideoProcessor:
             for idx, (kpt_label, (x, y), score) in enumerate(
                 zip(self.keypoint_names, final_coords, final_scores)
             ):
+                fx, fy = float(x), float(y)
+                if not (math.isfinite(fx) and math.isfinite(fy)):
+                    continue
+                fscore = float(score) if math.isfinite(float(score)) else 0.0
                 key = self._keypoint_key(context.instance_key, str(kpt_label))
                 prev = instance.keypoints.get(key)
                 if prev is not None:
-                    vx = float(x) - float(prev.x)
-                    vy = float(y) - float(prev.y)
+                    vx = fx - float(prev.x)
+                    vy = fy - float(prev.y)
                     misses = int(prev.misses)
                 else:
                     vx, vy = 0.0, 0.0
@@ -1249,18 +1371,21 @@ class DinoKPSEGVideoProcessor:
                     key=key,
                     instance_label=str(context.instance_key),
                     label=str(kpt_label),
-                    x=float(x),
-                    y=float(y),
+                    x=fx,
+                    y=fy,
                     visible=True
                     if context.mask is None
-                    else bool(self._point_in_mask((float(x), float(y)), context.mask)),
-                    confidence=float(score),
+                    else bool(self._point_in_mask((fx, fy), context.mask)),
+                    confidence=fscore,
                     velocity_x=float(vx),
                     velocity_y=float(vy),
                     misses=misses,
                 )
                 registry.register_keypoint(state)
-                corrections[key] = (float(x), float(y))
+                if measured_ok is None or (
+                    idx < len(measured_ok) and bool(measured_ok[idx])
+                ):
+                    corrections[key] = (fx, fy)
             instance.last_updated_frame = int(frame_number)
 
         if (
@@ -1304,11 +1429,14 @@ class DinoKPSEGVideoProcessor:
         return float(reliable) / float(total)
 
     def _write_annotation(self, frame_number: int, registry: InstanceRegistry) -> None:
+        from annolid.annotation.keypoints import save_labels
+        from annolid.gui.shape import Shape
+
         json_path = (
             self.video_result_folder
             / f"{self.video_result_folder.name}_{frame_number:09d}.json"
         )
-        shapes: List[Shape] = []
+        shapes: List[Any] = []
         for instance in registry:
             group_id = int(self._resolve_instance_numeric_id(str(instance.label)))
             display = self._instance_display_labels.get(
@@ -1400,7 +1528,9 @@ class DinoKPSEGVideoProcessor:
                 instance_fallback=instance_fallback,
             )
             projected = self._project_coord_to_instance_mask(
-                coord, context, fallback_xy=prev_xy
+                coord,
+                context,
+                fallback_xy=(prev_xy if fallback_to_track else None),
             )
 
             if not reliable and fallback_to_track and prev is not None:
@@ -1416,7 +1546,9 @@ class DinoKPSEGVideoProcessor:
                 coord = (float(x), float(y))
             elif not reliable:
                 coord = self._project_coord_to_instance_mask(
-                    projected, context, fallback_xy=prev_xy
+                    projected,
+                    context,
+                    fallback_xy=(prev_xy if fallback_to_track else None),
                 )
                 score = float(max(0.0, min(float(score), min_score)))
             else:
@@ -1435,15 +1567,17 @@ class DinoKPSEGVideoProcessor:
     ) -> bool:
         if mask is None:
             return True
-        x, y = int(round(coord[0])), int(round(coord[1]))
+        if mask.ndim != 2 or mask.size == 0:
+            return False
+        cx, cy = float(coord[0]), float(coord[1])
+        if not (math.isfinite(cx) and math.isfinite(cy)):
+            return False
+        x, y = int(round(cx)), int(round(cy))
         if x < 0 or y < 0:
             return False
         if y >= int(mask.shape[0]) or x >= int(mask.shape[1]):
             return False
-        try:
-            return bool(mask[y, x])
-        except Exception:
-            return False
+        return bool(mask[y, x])
 
     @staticmethod
     def _resolve_max_jump_px(mask: Optional[np.ndarray]) -> float:
