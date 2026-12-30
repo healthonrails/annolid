@@ -622,6 +622,9 @@ class ColabStudioTabsMixin:
         self.predict_model_combo = QtWidgets.QComboBox()
         for model_name in PREDICT_MODEL_CHOICES:
             self.predict_model_combo.addItem(model_name, model_name)
+        self.predict_model_combo.currentIndexChanged.connect(
+            self._on_predict_model_changed
+        )
         form.addRow(self.tr("Model:"), self.predict_model_combo)
 
         src_row = QtWidgets.QHBoxLayout()
@@ -1119,12 +1122,7 @@ class ColabStudioTabsMixin:
             self.train_weights_combo.setCurrentText(str(config["model"]))
         elif config.get("weights"):
             self.train_weights_combo.setCurrentText(str(config["weights"]))
-        elif model_name in {
-            "fast_pose",
-            "tcn_behavior",
-            "behavior_classifier",
-            "polygon_classifier",
-        }:
+        elif model_name != "yolo":
             self.train_weights_combo.setCurrentText("")
         if config.get("epochs"):
             self.train_epochs_spin.setValue(max(1, int(config["epochs"])))
@@ -1136,21 +1134,120 @@ class ColabStudioTabsMixin:
             self.train_imgsz_spin.setValue(max(64, int(config["imgsz"])))
         if config.get("output_dir"):
             self.train_output_edit.setText(str(config["output_dir"]))
+        else:
+            self.train_output_edit.setText("")
 
         extra_tokens: list[str] = []
-        if model_name == "yolo" and config.get("preset"):
-            p_idx = self.train_preset_combo.findData(str(config["preset"]).strip())
-            if p_idx >= 0:
-                self.train_preset_combo.setCurrentIndex(p_idx)
+        if model_name == "yolo":
+            from annolid.gui.widgets.yolo_training_ui_shared import (
+                default_yolo_plots_enabled,
+                get_yolo_train_preset,
+            )
+
+            preset_val = (
+                str(config.get("preset_key") or config.get("preset") or "")
+                .strip()
+                .lower()
+            )
+            p_idx = (
+                self.train_preset_combo.findData(preset_val)
+                if preset_val and preset_val != "custom"
+                else 0
+            )
+            self.train_preset_combo.setCurrentIndex(p_idx if p_idx >= 0 else 0)
+            preset_obj = None
+            if p_idx > 0 and preset_val:
+                try:
+                    preset_obj = get_yolo_train_preset(preset_val)
+                except ValueError:
+                    preset_obj = None
+
+            if "plots" in config and config["plots"] is not None:
+                self.train_plots_check.setChecked(bool(config["plots"]))
+            else:
+                self.train_plots_check.setChecked(default_yolo_plots_enabled())
+
+            def _differs_float(key: str, default_val: Optional[float]) -> bool:
+                if config.get(key) is None:
+                    return False
+                if default_val is None:
+                    return True
+                return abs(float(config[key]) - float(default_val)) > 1e-9
+
+            def _differs_int(key: str, default_val: Optional[int]) -> bool:
+                if config.get(key) is None:
+                    return False
+                if default_val is None:
+                    return True
+                return int(config[key]) != int(default_val)
+
+            if _differs_float(
+                "lr0", preset_obj.lr0 if preset_obj is not None else None
+            ):
+                extra_tokens.extend(["--lr0", str(config["lr0"])])
+            if _differs_int(
+                "patience", preset_obj.patience if preset_obj is not None else None
+            ):
+                extra_tokens.extend(["--patience", str(int(config["patience"]))])
+            freeze_val = config.get("freeze")
+            if (
+                freeze_val is not None
+                and int(freeze_val) > 0
+                and (preset_obj is None or int(freeze_val) != int(preset_obj.freeze))
+            ):
+                extra_tokens.extend(["--freeze", str(int(freeze_val))])
+            optimizer_val = str(config.get("optimizer") or "").strip()
+            if optimizer_val and (
+                preset_obj is None
+                or optimizer_val.lower() != str(preset_obj.optimizer).lower()
+            ):
+                extra_tokens.extend(["--optimizer", optimizer_val])
+            if config.get("cos_lr") is True and (
+                preset_obj is None or not bool(preset_obj.cos_lr)
+            ):
+                extra_tokens.append("--cos-lr")
+            cache_val = config.get("cache")
+            preset_cache = preset_obj.cache if preset_obj is not None else None
+            if cache_val is not None and (
+                preset_obj is None or cache_val != preset_cache
+            ):
+                if cache_val is True:
+                    extra_tokens.extend(["--cache", "ram"])
+                elif isinstance(cache_val, str) and cache_val.strip():
+                    extra_tokens.extend(["--cache", cache_val.strip()])
+            if _differs_float(
+                "lrf", preset_obj.lrf if preset_obj is not None else None
+            ):
+                extra_tokens.extend(["--override", f"lrf={config['lrf']}"])
+            if _differs_float(
+                "weight_decay",
+                preset_obj.weight_decay if preset_obj is not None else None,
+            ):
+                extra_tokens.extend(
+                    ["--override", f"weight_decay={config['weight_decay']}"]
+                )
+            if _differs_int(
+                "close_mosaic",
+                preset_obj.close_mosaic if preset_obj is not None else None,
+            ):
+                extra_tokens.extend(
+                    ["--override", f"close_mosaic={int(config['close_mosaic'])}"]
+                )
+            if config.get("resume") is True:
+                extra_tokens.append("--resume")
         elif model_name == "fast_pose":
-            if config.get("preset"):
-                preset_val = str(config["preset"]).strip()
+            self.train_plots_check.setChecked(False)
+            raw_fp_preset = config.get("preset_key") or config.get("preset")
+            preset_val = str(raw_fp_preset or "").strip()
+            if preset_val and preset_val.lower() != "custom":
                 p_idx = self.train_preset_combo.findData(preset_val)
-                if p_idx < 0 and preset_val:
+                if p_idx < 0:
                     self.train_preset_combo.addItem(preset_val, preset_val)
                     p_idx = self.train_preset_combo.findData(preset_val)
                 if p_idx >= 0:
                     self.train_preset_combo.setCurrentIndex(p_idx)
+            else:
+                self.train_preset_combo.setCurrentIndex(0)
             if config.get("init_weights"):
                 self.train_weights_combo.setCurrentText(str(config["init_weights"]))
             if config.get("backbone"):
@@ -1211,6 +1308,7 @@ class ColabStudioTabsMixin:
         self.train_extra_args_edit.setText(
             shlex.join(extra_tokens) if extra_tokens else ""
         )
+        self._prefilled_train_extra_args = self.train_extra_args_edit.text()
         self.select_tab("train")
 
     def prefill_inference_config(self, config: dict[str, Any]) -> None:
@@ -1238,14 +1336,37 @@ class ColabStudioTabsMixin:
             self.predict_source_edit.setText(str(config["source_path"]))
         if config.get("model_path"):
             self.predict_weights_combo.setCurrentText(str(config["model_path"]))
+        elif model_name not in {"yolo", "yolo_labelme"} and self._is_yolo_weight_token(
+            self.predict_weights_combo.currentText()
+        ):
+            self.predict_weights_combo.setCurrentText("")
         if config.get("score_threshold") is not None:
             self.predict_conf_spin.setValue(float(config["score_threshold"]))
         if config.get("iou_threshold") is not None:
             self.predict_iou_spin.setValue(float(config["iou_threshold"]))
         if config.get("imgsz"):
             self.predict_imgsz_spin.setValue(int(config["imgsz"]))
+        else:
+            self.predict_imgsz_spin.setValue(0)
         if config.get("output_dir"):
             self.predict_output_edit.setText(str(config["output_dir"]))
+        else:
+            self.predict_output_edit.setText("")
+        if config.get("classes"):
+            self.predict_classes_edit.setText(str(config["classes"]))
+        else:
+            self.predict_classes_edit.setText("")
+        raw_extra_args = config.get("extra_args")
+        if isinstance(raw_extra_args, str):
+            self.predict_extra_args_edit.setText(raw_extra_args.strip())
+        elif isinstance(raw_extra_args, (list, tuple)) and raw_extra_args:
+            import shlex
+
+            self.predict_extra_args_edit.setText(
+                shlex.join(str(tok) for tok in raw_extra_args)
+            )
+        else:
+            self.predict_extra_args_edit.setText("")
         self.predict_save_csv_check.setChecked(bool(config.get("save_csv", True)))
         self.predict_save_video_check.setChecked(bool(config.get("save_video", False)))
         self.predict_no_tracking_check.setChecked(

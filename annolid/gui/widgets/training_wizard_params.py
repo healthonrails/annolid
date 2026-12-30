@@ -76,6 +76,8 @@ class ConfigureParametersPage(QtWidgets.QWizardPage):
 
         self._applying_yolo_preset = False
         self._applying_fastpose_preset = False
+        self._yolo_preset_manually_set = False
+        self._yolo_weights_locked = False
 
         self.stack = _AutoHeightStackedWidget()
         self.yolo_widget = self._create_yolo_options()
@@ -152,14 +154,18 @@ class ConfigureParametersPage(QtWidgets.QWizardPage):
 
         task = str(getattr(summary, "task", "") or "").strip().lower()
         task_label = task_key_to_label(task)
-        if task_label and self.yolo_task_combo.currentText() != task_label:
+        if (
+            task_label
+            and self.yolo_task_combo.currentText() != task_label
+            and not getattr(self, "_yolo_weights_locked", False)
+        ):
             # Only auto-sync task when user hasn't picked a local checkpoint path.
             current_weight = str(self.yolo_weights_combo.currentData() or "").strip()
-            if not (current_weight and Path(current_weight).is_file()):
+            if not (current_weight and Path(current_weight).expanduser().is_file()):
                 self.yolo_task_combo.setCurrentText(task_label)
 
         train_images = int(getattr(summary, "train_images", 0) or 0)
-        if train_images > 0:
+        if train_images > 0 and not getattr(self, "_yolo_preset_manually_set", False):
             rec = recommend_preset_for_dataset(train_images)
             self._apply_yolo_train_preset(rec.key)
 
@@ -357,9 +363,15 @@ class ConfigureParametersPage(QtWidgets.QWizardPage):
         self.yolo_cos_lr_check.stateChanged.connect(self._mark_yolo_preset_custom)
         advanced_layout.addRow("", self.yolo_cos_lr_check)
 
-        self.yolo_cache_check = QtWidgets.QCheckBox("Cache images in RAM")
-        self.yolo_cache_check.stateChanged.connect(self._mark_yolo_preset_custom)
-        advanced_layout.addRow("", self.yolo_cache_check)
+        self.yolo_cache_combo = QtWidgets.QComboBox()
+        for label, value in (
+            ("Off", False),
+            ("RAM", True),
+            ("Disk", "disk"),
+        ):
+            self.yolo_cache_combo.addItem(label, userData=value)
+        self.yolo_cache_combo.currentIndexChanged.connect(self._mark_yolo_preset_custom)
+        advanced_layout.addRow("Dataset cache:", self.yolo_cache_combo)
 
         self.yolo_plots_check = QtWidgets.QCheckBox(
             "Save Ultralytics training plots (PNG curves, confusion matrix)"
@@ -1100,6 +1112,7 @@ class ConfigureParametersPage(QtWidgets.QWizardPage):
     def _mark_yolo_preset_custom(self, *_args: Any) -> None:
         if getattr(self, "_applying_yolo_preset", False):
             return
+        self._yolo_preset_manually_set = True
         custom_idx = self.yolo_train_preset_combo.findData("custom")
         if (
             custom_idx >= 0
@@ -1116,6 +1129,7 @@ class ConfigureParametersPage(QtWidgets.QWizardPage):
         key = str(self.yolo_train_preset_combo.currentData() or "").strip().lower()
         if not key or key == "custom":
             return
+        self._yolo_preset_manually_set = True
         self._apply_yolo_train_preset(key)
 
     def _apply_yolo_train_preset(self, preset_key: str) -> None:
@@ -1142,7 +1156,10 @@ class ConfigureParametersPage(QtWidgets.QWizardPage):
             self.yolo_freeze_spin.setValue(int(preset.freeze))
             self.yolo_close_mosaic_spin.setValue(int(preset.close_mosaic))
             self.yolo_cos_lr_check.setChecked(bool(preset.cos_lr))
-            self.yolo_cache_check.setChecked(bool(preset.cache))
+            for i in range(self.yolo_cache_combo.count()):
+                if self.yolo_cache_combo.itemData(i) == preset.cache:
+                    self.yolo_cache_combo.setCurrentIndex(i)
+                    break
 
             for i in range(self.yolo_optimizer_combo.count()):
                 if (
@@ -1293,7 +1310,7 @@ class ConfigureParametersPage(QtWidgets.QWizardPage):
                     "close_mosaic": self.yolo_close_mosaic_spin.value(),
                     "optimizer": str(self.yolo_optimizer_combo.currentData() or "auto"),
                     "cos_lr": self.yolo_cos_lr_check.isChecked(),
-                    "cache": self.yolo_cache_check.isChecked(),
+                    "cache": self.yolo_cache_combo.currentData(),
                     "plots": self.yolo_plots_check.isChecked(),
                     "resume": self.yolo_resume_check.isChecked(),
                 }

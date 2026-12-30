@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shlex
 import shutil
 import tarfile
@@ -151,6 +152,73 @@ def _write_dir_to_zip(
     return count
 
 
+def _write_json_dataset_to_zip(
+    zf: zipfile.ZipFile,
+    src_json: Path,
+    *,
+    prefix: str = "dataset",
+    allowed_read_roots: Optional[Sequence[Path]] = None,
+) -> int:
+    """Package a single JSON annotation file plus ONLY its referenced media assets.
+
+    Avoids sweeping unrelated sibling files or secrets from ``src_json.parent``.
+    """
+    src_resolved = _validate_allowed_read(src_json, allowed_read_roots)
+    parent_dir = src_resolved.parent.resolve()
+    written_arcnames: set[str] = set()
+
+    def _add_file(file_path: Path, arc_rel: str) -> None:
+        resolved = _validate_allowed_read(file_path, allowed_read_roots)
+        if not resolved.is_file():
+            return
+        arcname = f"{prefix}/{arc_rel.lstrip('/')}" if prefix else arc_rel.lstrip("/")
+        if arcname in written_arcnames:
+            return
+        zf.write(resolved, arcname)
+        written_arcnames.add(arcname)
+
+    _add_file(src_resolved, src_resolved.name)
+
+    # Include adjacent pose schema metadata if present.
+    for schema_path in sorted(parent_dir.glob("pose_schema*.json")):
+        if schema_path.is_file() and not schema_path.is_symlink():
+            _add_file(schema_path, schema_path.name)
+
+    try:
+        payload = json.loads(src_resolved.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return len(written_arcnames)
+    if not isinstance(payload, dict):
+        return len(written_arcnames)
+
+    referenced_relpaths: list[str] = []
+    if isinstance(payload.get("images"), list):
+        for img in payload["images"]:
+            if isinstance(img, dict) and str(img.get("file_name") or "").strip():
+                referenced_relpaths.append(str(img["file_name"]).strip())
+    elif (
+        isinstance(payload.get("shapes"), list)
+        and str(payload.get("imagePath") or "").strip()
+    ):
+        referenced_relpaths.append(str(payload["imagePath"]).strip())
+
+    for raw_ref in referenced_relpaths:
+        norm_ref = raw_ref.replace("\\", "/")
+        ref_path = Path(norm_ref)
+        if ref_path.is_absolute() or ref_path.drive or ".." in ref_path.parts:
+            continue
+        for base in (parent_dir, parent_dir / "images"):
+            cand = (base / ref_path).resolve()
+            if not cand.is_relative_to(parent_dir):
+                continue
+            if cand.is_file():
+                rel_arc = cand.relative_to(parent_dir).as_posix()
+                _add_file(cand, rel_arc)
+                break
+
+    return len(written_arcnames)
+
+
 def _resolve_yolo_split_path(
     base_root: Path, yaml_dir: Path, entry: str
 ) -> Optional[Path]:
@@ -169,10 +237,47 @@ def _find_corresponding_yolo_labels_dir(images_dir: Path) -> Optional[Path]:
             cand = Path(*parts[:idx], "labels", *parts[idx + 1 :])
             if cand.is_dir():
                 return cand.resolve()
+    nested_sibling = images_dir.parent / "labels" / images_dir.name
+    if nested_sibling.is_dir():
+        return nested_sibling.resolve()
     sibling = images_dir.parent / "labels"
     if sibling.is_dir():
         return sibling.resolve()
     return None
+
+
+def _write_flat_yolo_split_dir_to_zip(
+    zf: zipfile.ZipFile,
+    src_dir: Path,
+    img_arc_prefix: str,
+    lbl_arc_prefix: str,
+    *,
+    allowed_read_roots: Optional[Sequence[Path]] = None,
+) -> int:
+    """Package a split directory whose label ``.txt`` files may sit beside images."""
+    count = 0
+    src_resolved = _validate_allowed_read(src_dir, allowed_read_roots)
+    for path in sorted(src_resolved.rglob("*")):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(src_resolved)
+        if any(part.startswith(".") or part == "__pycache__" for part in rel.parts):
+            continue
+        resolved_target = path.resolve()
+        if path.is_symlink() and not resolved_target.is_relative_to(src_resolved):
+            raise PermissionError(
+                f"Refusing to package symlink escaping dataset root: {path} -> {resolved_target}"
+            )
+        _validate_allowed_read(resolved_target, allowed_read_roots)
+        is_label_txt = path.suffix.lower() == ".txt" and path.name.lower() not in {
+            "classes.txt",
+            "labels.txt",
+        }
+        prefix = lbl_arc_prefix if is_label_txt else img_arc_prefix
+        arcname = f"{prefix}/{rel.as_posix()}" if prefix else rel.as_posix()
+        zf.write(resolved_target, arcname)
+        count += 1
+    return count
 
 
 def _package_yolo_yaml_dataset(
@@ -223,18 +328,26 @@ def _package_yolo_yaml_dataset(
                 suffix = f"_{idx}" if len(entries) > 1 else ""
                 if resolved.is_dir():
                     img_arc = f"images/{split_key}{suffix}"
-                    file_count += _write_dir_to_zip(
-                        zf,
-                        resolved,
-                        img_arc,
-                        allowed_read_roots=allowed_read_roots,
-                    )
+                    lbl_arc = f"labels/{split_key}{suffix}"
                     labels_dir = _find_corresponding_yolo_labels_dir(resolved)
                     if labels_dir is not None and labels_dir != resolved:
-                        lbl_arc = f"labels/{split_key}{suffix}"
+                        file_count += _write_dir_to_zip(
+                            zf,
+                            resolved,
+                            img_arc,
+                            allowed_read_roots=allowed_read_roots,
+                        )
                         file_count += _write_dir_to_zip(
                             zf,
                             labels_dir,
+                            lbl_arc,
+                            allowed_read_roots=allowed_read_roots,
+                        )
+                    else:
+                        file_count += _write_flat_yolo_split_dir_to_zip(
+                            zf,
+                            resolved,
+                            img_arc,
                             lbl_arc,
                             allowed_read_roots=allowed_read_roots,
                         )
@@ -248,13 +361,21 @@ def _package_yolo_yaml_dataset(
                         used_stems: set[str] = set()
                         for line in resolved.read_text(encoding="utf-8").splitlines():
                             item = line.strip()
-                            if not item:
+                            if not item or item.startswith("#"):
                                 continue
-                            img_path = Path(item).expanduser()
-                            if not img_path.is_absolute():
-                                img_path = (resolved.parent / img_path).resolve()
+                            raw_item = Path(item).expanduser()
+                            if raw_item.is_absolute():
+                                img_path = raw_item.resolve()
                             else:
-                                img_path = img_path.resolve()
+                                img_path = (resolved.parent / raw_item).resolve()
+                                if not img_path.is_file():
+                                    base_cand = (base_root / raw_item).resolve()
+                                    if base_cand.is_file():
+                                        img_path = base_cand
+                                    else:
+                                        yaml_cand = (yaml_dir / raw_item).resolve()
+                                        if yaml_cand.is_file():
+                                            img_path = yaml_cand
                             img_path = _validate_allowed_read(
                                 img_path, allowed_read_roots
                             )
@@ -306,6 +427,8 @@ def _package_yolo_yaml_dataset(
                     if len(portable_entries) == 1
                     else portable_entries
                 )
+            else:
+                portable_cfg.pop(split_key, None)
 
         # Preserve pose_schema.json or labels.txt next to data.yaml if present
         for extra_name in ("pose_schema.json", "labels.txt", "classes.txt"):
@@ -596,6 +719,62 @@ def _strip_flag_from_args(extra_args: Sequence[str], flag_name: str) -> list[str
     return out
 
 
+_REPEATABLE_CLI_FLAGS = frozenset({"--override"})
+_KNOWN_BOOL_CLI_FLAGS = frozenset(
+    {
+        "--plots",
+        "--resume",
+        "--save",
+        "--save-csv",
+        "--no-tracking",
+        "--track",
+        "--temporal-smooth",
+        "--appearance-reid",
+        "--no-onnx",
+        "--pretrained",
+        "--no-display",
+        "--no-run-subdir",
+        "--cos-lr",
+        "--unfreeze-dinov3",
+    }
+)
+
+
+def _is_cli_flag_token(tok: str) -> bool:
+    """Return True for option flags like ``--batch`` or ``-b``, but False for negative numbers like ``-1``."""
+    return tok.startswith("--") or bool(re.match(r"^-[A-Za-z]", tok))
+
+
+def _deduplicate_extra_args(cmd: Sequence[str], extra_args: Sequence[str]) -> list[str]:
+    """Drop extra_args flags already emitted as structured flags in ``cmd``."""
+    emitted_flags: set[str] = set()
+    for tok in cmd:
+        text = str(tok).strip()
+        if text.startswith("--"):
+            emitted_flags.add(text.partition("=")[0])
+    tokens = [str(tok).strip() for tok in extra_args if str(tok).strip()]
+    out: list[str] = []
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        flag_name, has_eq, _val = tok.partition("=")
+        if (
+            flag_name.startswith("--")
+            and flag_name in emitted_flags
+            and flag_name not in _REPEATABLE_CLI_FLAGS
+        ):
+            if has_eq or flag_name in _KNOWN_BOOL_CLI_FLAGS:
+                idx += 1
+            elif idx + 1 < len(tokens) and not _is_cli_flag_token(tokens[idx + 1]):
+                idx += 2
+            else:
+                idx += 1
+            continue
+        out.append(tok)
+        idx += 1
+    return out
+
+
 def package_training_dataset(
     dataset_path: str | Path,
     *,
@@ -711,12 +890,20 @@ def package_training_dataset(
         ".m4v",
     }:
         with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            if src.suffix.lower() == ".json" or (
+            if src.suffix.lower() == ".json":
+                count = _write_json_dataset_to_zip(
+                    zf,
+                    src,
+                    prefix="dataset",
+                    allowed_read_roots=allowed_read_roots,
+                )
+                entry = f"dataset/{src.name}"
+            elif (
                 model_key == "fast_pose"
                 and src.suffix.lower() in {".csv", ".h5"}
                 and src.name.startswith("CollectedData_")
             ):
-                # Bundle sibling images + annotations so COCO JSON / DLC CollectedData references resolve remotely.
+                # Bundle sibling images + annotations so DLC CollectedData references resolve remotely.
                 parent_dir = _validate_allowed_read(src.parent, allowed_read_roots)
                 count = _write_dir_to_zip(
                     zf, parent_dir, "dataset", allowed_read_roots=allowed_read_roots
@@ -1087,10 +1274,8 @@ def build_remote_train_command(
         if (model == "polygon_classifier" and extra_dataset_entry)
         else list(request.extra_args)
     )
-    for extra in extra_tokens:
-        token = str(extra).strip()
-        if token:
-            cmd.append(token)
+    for token in _deduplicate_extra_args(cmd, extra_tokens):
+        cmd.append(token)
     return cmd
 
 
@@ -1276,10 +1461,8 @@ def build_remote_predict_command(
         if remote_weights:
             cmd.extend(["--weights", remote_weights])
 
-    for extra in request.extra_args:
-        token = str(extra).strip()
-        if token:
-            cmd.append(token)
+    for token in _deduplicate_extra_args(cmd, request.extra_args):
+        cmd.append(token)
     return cmd
 
 

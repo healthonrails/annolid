@@ -155,8 +155,15 @@ class TrainModelDialog(
             opts["model_arch"] = str(self.maskrcnn_arch or "resnet50_fpn_v2")
         return opts
 
+    def _flush_pending_dataset_inspection(self) -> None:
+        timer = getattr(self, "_dataset_inspect_timer", None)
+        if timer is not None and timer.isActive():
+            timer.stop()
+            self._run_debounced_dataset_inspection()
+
     def get_training_config(self) -> Dict[str, Any]:
         """Return a standardized training config dict compatible with Colab Studio and TrainingWizard."""
+        self._flush_pending_dataset_inspection()
         backend = normalize_training_backend(self.algo)
         config: Dict[str, Any] = {
             "backend": backend,
@@ -389,6 +396,23 @@ class TrainModelDialog(
                 self.yolo_weights_combo.blockSignals(True)
                 select_or_insert_yolo_weight(self.yolo_weights_combo, weights_path)
                 self.yolo_weights_combo.blockSignals(False)
+                parsed = parse_yolo_weight_spec(weights_path)
+                if parsed is not None:
+                    family, task_label, size = parsed
+                    self.yolo_family_combo.blockSignals(True)
+                    fam_idx = self.yolo_family_combo.findData(family)
+                    if fam_idx >= 0:
+                        self.yolo_family_combo.setCurrentIndex(fam_idx)
+                    self.yolo_family_combo.blockSignals(False)
+
+                    self.yolo_task_combo.blockSignals(True)
+                    self.yolo_task_combo.setCurrentText(task_label)
+                    self.yolo_task_combo.blockSignals(False)
+
+                    self.yolo_size_combo.blockSignals(True)
+                    self.yolo_size_combo.setCurrentText(size)
+                    self.yolo_size_combo.blockSignals(False)
+                self._update_yolo_resume_enabled()
                 self._update_yolo_model_label()
         elif self.algo in {"MaskRCNN", "Keypoint RCNN"}:
             self.trainedModelLineEdit.setText(weights_path)
@@ -444,6 +468,13 @@ class TrainModelDialog(
         self._bind_checkbox(self.yolo_resume_checkbox, "yolo_resume")
 
         # File inputs (shared)
+        self._dataset_inspect_timer = QtCore.QTimer(self)
+        self._dataset_inspect_timer.setSingleShot(True)
+        self._dataset_inspect_timer.setInterval(250)
+        self._dataset_inspect_timer.timeout.connect(
+            self._run_debounced_dataset_inspection
+        )
+
         self.configFileLineEdit = QtWidgets.QLineEdit(self)
         self.configFileLineEdit.setClearButtonEnabled(True)
         self.configFileLineEdit.setAcceptDrops(True)
@@ -621,6 +652,7 @@ class TrainModelDialog(
                     self.yolo_size_combo.blockSignals(True)
                     self.yolo_size_combo.setCurrentText(size)
                     self.yolo_size_combo.blockSignals(False)
+            self._update_yolo_resume_enabled()
             self._update_yolo_model_label()
 
         self.yolo_weights_combo.currentIndexChanged.connect(_on_preset_changed)
@@ -652,6 +684,7 @@ class TrainModelDialog(
         selected = select_or_insert_yolo_weight(self.yolo_weights_combo, computed)
         self.yolo_weights_combo.blockSignals(False)
         self.yolo_model_file = selected or computed
+        self._update_yolo_resume_enabled()
         self._update_yolo_model_label()
 
     def on_yolo_weights_browse_clicked(self) -> None:
@@ -667,6 +700,7 @@ class TrainModelDialog(
         self.yolo_weights_combo.blockSignals(True)
         select_or_insert_yolo_weight(self.yolo_weights_combo, path)
         self.yolo_weights_combo.blockSignals(False)
+        self._update_yolo_resume_enabled()
         self._update_yolo_model_label()
 
     # -------------------- Device selector
@@ -1352,13 +1386,26 @@ class TrainModelDialog(
     def _on_config_text_changed(self, text: str) -> None:
         cleaned = str(text or "").strip()
         self.config_file = cleaned or None
+        if not cleaned:
+            self._dataset_inspect_timer.stop()
+            self._set_dataset_summary_display("", tone="muted")
+        elif self.configFileLineEdit.hasFocus():
+            # Debounce interactive keystrokes to avoid rescanning disk on every char.
+            self._dataset_inspect_timer.start()
+        else:
+            self._dataset_inspect_timer.stop()
+            self._inspect_current_dataset(cleaned)
+        self._update_summary_strip()
+
+    def _run_debounced_dataset_inspection(self) -> None:
+        cleaned = str(self.config_file or "").strip()
         if cleaned:
             self._inspect_current_dataset(cleaned)
         else:
             self._set_dataset_summary_display("", tone="muted")
-        self._update_summary_strip()
 
     def _on_config_line_edited(self) -> None:
+        self._dataset_inspect_timer.stop()
         text = self.configFileLineEdit.text().strip()
         self.config_file = text or None
         if text:
@@ -1467,8 +1514,12 @@ class TrainModelDialog(
         )
         # Auto-sync YOLO task selector when dataset task is unambiguous and no local ckpt selected
         if summary.task in {"detect", "seg", "pose", "obb", "cls"}:
+            has_trained_ckpt = bool(str(self.trained_model or "").strip())
             current_weight = str(self.yolo_model_file or "").strip()
-            if not (current_weight and Path(current_weight).expanduser().is_file()):
+            has_local_base = bool(
+                current_weight and Path(current_weight).expanduser().is_file()
+            )
+            if not has_trained_ckpt and not has_local_base:
                 task_label = task_key_to_label(summary.task)
                 if task_label and self.yolo_task_combo.currentText() != task_label:
                     self.yolo_task_combo.setCurrentText(task_label)
@@ -1508,13 +1559,21 @@ class TrainModelDialog(
         if folder:
             self.configFileLineEdit.setText(folder)
 
-    def _on_trained_model_text_changed(self, text: str) -> None:
-        cleaned = str(text or "").strip()
-        self.trained_model = cleaned or None
-        has_ckpt = bool(cleaned)
+    def _update_yolo_resume_enabled(self) -> None:
+        if not hasattr(self, "yolo_resume_checkbox"):
+            return
+        has_trained_ckpt = bool(str(self.trained_model or "").strip())
+        wf = str(self.yolo_model_file or "").strip()
+        has_local_base_ckpt = bool(wf and Path(wf).expanduser().is_file())
+        has_ckpt = has_trained_ckpt or has_local_base_ckpt
         self.yolo_resume_checkbox.setEnabled(has_ckpt)
         if not has_ckpt and self.yolo_resume_checkbox.isChecked():
             self.yolo_resume_checkbox.setChecked(False)
+
+    def _on_trained_model_text_changed(self, text: str) -> None:
+        cleaned = str(text or "").strip()
+        self.trained_model = cleaned or None
+        self._update_yolo_resume_enabled()
         self._update_summary_strip()
 
     def on_trained_model_button_clicked(self) -> None:
@@ -1717,8 +1776,15 @@ class TrainModelDialog(
         form.addRow("Checkpoint period (iters)", ckpt_period)
         return box
 
-    # -------------------- Accept
+    # -------------------- Accept / Reject
+    def reject(self) -> None:
+        timer = getattr(self, "_dataset_inspect_timer", None)
+        if timer is not None and timer.isActive():
+            timer.stop()
+        super().reject()
+
     def accept(self) -> None:
+        self._flush_pending_dataset_inspection()
         cfg_text = str(self.config_file or "").strip()
         if not cfg_text:
             missing_msgs = {
@@ -1736,7 +1802,15 @@ class TrainModelDialog(
             return
 
         is_remote = cfg_text.startswith(("http://", "https://", "rtsp://", "rtmp://"))
-        if not is_remote and not Path(cfg_text).expanduser().exists():
+        if is_remote:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Unsupported Remote Dataset",
+                "Remote URLs are not supported as local training datasets.\n"
+                "Please select a local dataset file or folder.",
+            )
+            return
+        if not Path(cfg_text).expanduser().exists():
             QtWidgets.QMessageBox.warning(
                 self,
                 "Dataset Not Found",
@@ -1744,19 +1818,66 @@ class TrainModelDialog(
             )
             return
 
-        if self.algo == "YOLO" and not str(self.yolo_model_file or "").strip():
-            QtWidgets.QMessageBox.warning(
-                self, "Missing Weights", "Please select YOLO weights."
+        if self.algo == "YOLO":
+            yolo_wf = str(self.yolo_model_file or "").strip()
+            if not yolo_wf:
+                QtWidgets.QMessageBox.warning(
+                    self, "Missing Weights", "Please select YOLO weights."
+                )
+                return
+            looks_like_path = (
+                "/" in yolo_wf
+                or "\\" in yolo_wf
+                or yolo_wf.startswith((".", "~"))
+                or Path(yolo_wf).is_absolute()
             )
-            return
+            if looks_like_path and not Path(yolo_wf).expanduser().exists():
+                QtWidgets.QMessageBox.warning(
+                    self,
+                    "Weights Not Found",
+                    f"The selected YOLO weights path does not exist:\n{yolo_wf}",
+                )
+                return
 
-        if self.trained_model and not Path(self.trained_model).expanduser().is_file():
+        if (
+            self.algo in {"YOLO", "MaskRCNN", "Keypoint RCNN"}
+            and self.trained_model
+            and not Path(self.trained_model).expanduser().is_file()
+        ):
             QtWidgets.QMessageBox.warning(
                 self,
                 "Checkpoint Not Found",
                 f"The selected checkpoint file does not exist:\n{self.trained_model}",
             )
             return
+
+        if self.algo == "YOLO" and self.yolo_resume:
+            has_local_resume = bool(
+                (self.trained_model and Path(self.trained_model).expanduser().is_file())
+                or (
+                    self.yolo_model_file
+                    and Path(str(self.yolo_model_file)).expanduser().is_file()
+                )
+            )
+            if not has_local_resume:
+                QtWidgets.QMessageBox.warning(
+                    self,
+                    "Resume Checkpoint Required",
+                    "Resuming YOLO training requires an existing local checkpoint file (e.g., last.pt).",
+                )
+                return
+
+        if not is_remote and self.algo == "YOLO":
+            from annolid.yolo.dataset_prep import inspect_yolo_dataset
+
+            res = inspect_yolo_dataset(cfg_text)
+            if not res.is_valid:
+                QtWidgets.QMessageBox.warning(
+                    self,
+                    "Invalid YOLO Dataset",
+                    "\n".join(res.issues),
+                )
+                return
 
         if not is_remote and self.algo in {"MaskRCNN", "Keypoint RCNN"}:
             res = inspect_rcnn_dataset(

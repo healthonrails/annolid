@@ -9,12 +9,22 @@ legacy `yolo_labelme` Qt probing, and output zipping live in one source of truth
 from __future__ import annotations
 
 SNIPPET_SAFE_EXTRACT_ZIP = """\
-def safe_extract_zip(archive_path: Path, target_dir: Path) -> None:
+def safe_extract_zip(
+    archive_path: Path,
+    target_dir: Path,
+    *,
+    max_entries: int = 100000,
+    max_total_bytes: int = 20 * 1024 * 1024 * 1024,
+) -> None:
     import stat
 
     target_root = target_dir.resolve()
+    total_extracted = 0
     with zipfile.ZipFile(archive_path, "r") as zf:
-        for info in zf.infolist():
+        infos = zf.infolist()
+        if len(infos) > max_entries:
+            raise ValueError(f"Archive contains too many entries ({len(infos)} > {max_entries})")
+        for info in infos:
             mode = info.external_attr >> 16
             if stat.S_ISLNK(mode):
                 raise ValueError(f"Refusing to extract symlink from archive: {info.filename}")
@@ -32,7 +42,16 @@ def safe_extract_zip(archive_path: Path, target_dir: Path) -> None:
             if dest.is_symlink():
                 raise ValueError(f"Refusing to overwrite symlink: {info.filename}")
             with zf.open(info, "r") as src_f, open(dest, "wb") as dst_f:
-                shutil.copyfileobj(src_f, dst_f)
+                while True:
+                    chunk = src_f.read(256 * 1024)
+                    if not chunk:
+                        break
+                    total_extracted += len(chunk)
+                    if total_extracted > max_total_bytes:
+                        raise ValueError(
+                            f"Archive exceeded max uncompressed size ({max_total_bytes} bytes)"
+                        )
+                    dst_f.write(chunk)
 """
 
 SNIPPET_NORMALIZE_YOLO_YAML = """\
@@ -40,7 +59,7 @@ def normalize_extracted_yolo_yaml_paths(input_dir: Path, log_fn=None) -> None:
     try:
         import yaml as _yaml
 
-        for _yml in list(input_dir.glob("data.yaml")) + list(input_dir.glob("*/data.yaml")):
+        for _yml in sorted(input_dir.rglob("data.yaml")):
             _cfg = _yaml.safe_load(_yml.read_text(encoding="utf-8"))
             if isinstance(_cfg, dict) and str(_cfg.get("path", "")).strip() in {"", "."}:
                 _cfg["path"] = str(_yml.parent.resolve())
@@ -88,6 +107,12 @@ def filter_supported_cli_flags(cmd: list[str], log_fn=print) -> list[str]:
         "--mode",
         "--distill-cwd-weight",
         "--pose-rescore-alpha",
+        "--lr0",
+        "--patience",
+        "--freeze",
+        "--optimizer",
+        "--cache",
+        "--override",
     }
     optional_bool_flags = {
         "--resume",
@@ -97,6 +122,7 @@ def filter_supported_cli_flags(cmd: list[str], log_fn=print) -> list[str]:
         "--appearance-reid",
         "--no-onnx",
         "--pretrained",
+        "--cos-lr",
     }
     filtered = list(cmd[: sub_idx + 2])
     i = sub_idx + 2
@@ -111,7 +137,14 @@ def filter_supported_cli_flags(cmd: list[str], log_fn=print) -> list[str]:
             if has_eq:
                 i += 1
             else:
-                i += 2 if i + 1 < len(cmd) and not cmd[i + 1].startswith("-") else 1
+                next_is_flag = (
+                    i + 1 < len(cmd)
+                    and (
+                        cmd[i + 1].startswith("--")
+                        or bool(re.match(r"^-[A-Za-z]", cmd[i + 1]))
+                    )
+                )
+                i += 2 if i + 1 < len(cmd) and not next_is_flag else 1
             continue
         if flag_name in optional_bool_flags and flag_name not in supported:
             log_fn(

@@ -354,7 +354,7 @@ class SelectAnnotationsPage(_TonedLabelsWizardPage):
             missing_image_count = 0
             empty_count = 0
             audit_items: List[Dict[str, Any]] = []
-            disk_frames_by_dir: Dict[Path, Set[int]] = {}
+            disk_frames_by_dir: Dict[Tuple[Path, str], Set[int]] = {}
             disk_image_paths: Set[Path] = set()
 
             for jf in json_files:
@@ -391,8 +391,9 @@ class SelectAnnotationsPage(_TonedLabelsWizardPage):
                             disk_image_paths.add(image_path.resolve())
                         m_f = _FRAME_SUFFIX_RE.search(jf.stem)
                         if m_f:
+                            stem_prefix = jf.stem[: m_f.start()].rstrip("_- ").lower()
                             disk_frames_by_dir.setdefault(
-                                jf.parent.resolve(), set()
+                                (jf.parent.resolve(), stem_prefix), set()
                             ).add(int(m_f.group(1)))
 
                     for shape in shapes:
@@ -423,8 +424,9 @@ class SelectAnnotationsPage(_TonedLabelsWizardPage):
                 store_image_ref: Optional[Path] = None
                 try:
                     store_dir = ndjson_path.parent.resolve()
-                    disk_frames = disk_frames_by_dir.get(store_dir, set())
                     prefix = ndjson_path.name[:-suffix_len] or store_dir.name
+                    store_key = (store_dir, prefix.rstrip("_- ").lower())
+                    disk_frames = disk_frames_by_dir.get(store_key, set())
                     store = AnnotationStore(ndjson_path)
                     records = store.iter_records()
                     for fno in sorted(records.keys()):
@@ -453,7 +455,7 @@ class SelectAnnotationsPage(_TonedLabelsWizardPage):
                             disk_image_paths.add(res_abs)
                             if store_image_ref is None:
                                 store_image_ref = res_abs
-                        disk_frames_by_dir.setdefault(store_dir, set()).add(frame_num)
+                        disk_frames_by_dir.setdefault(store_key, set()).add(frame_num)
                         store_frames += 1
                         shapes = rec.get("shapes")
                         if isinstance(shapes, list):
@@ -658,6 +660,7 @@ class ConfigureSplitPage(_TonedLabelsWizardPage):
         self.setSubTitle(
             "Set the train/validation/test split ratios and choose the output directory."
         )
+        self.setCommitPage(True)
 
         layout = QtWidgets.QVBoxLayout(self)
         layout.setSpacing(16)
@@ -912,7 +915,12 @@ class ConfigureSplitPage(_TonedLabelsWizardPage):
         self.test_count.setText(f"≈ {test_count} files")
 
         total_pct = train_pct + val_pct + test_pct
-        if abs(total_pct - 1.0) > 0.01:
+        if train_pct <= 0.0 or (val_pct + test_pct) >= 1.0:
+            self.split_warning.setText(
+                "⚠ Training split must be greater than 0% (val + test < 100%)"
+            )
+            _apply_label_tone(self.split_warning, "error")
+        elif round(abs(total_pct - 1.0), 4) > 0.01:
             self.split_warning.setText(
                 f"⚠ Split ratios sum to {total_pct:.0%} (should be 100%)"
             )
@@ -949,12 +957,30 @@ class ConfigureSplitPage(_TonedLabelsWizardPage):
         )
 
     def _normalize_splits(self) -> None:
-        """Normalize split ratios to sum to 1.0."""
-        total = self.train_spin.value() + self.val_spin.value() + self.test_spin.value()
+        """Normalize split ratios to sum cleanly to 1.00 at 2-decimal precision."""
+        tr_raw = self.train_spin.value()
+        val_raw = self.val_spin.value()
+        test_raw = self.test_spin.value()
+        total = tr_raw + val_raw + test_raw
         if total > 0:
-            self.train_spin.setValue(self.train_spin.value() / total)
-            self.val_spin.setValue(self.val_spin.value() / total)
-            self.test_spin.setValue(self.test_spin.value() / total)
+            val_norm = round(val_raw / total, 2)
+            test_norm = round(test_raw / total, 2)
+            max_eval = 0.99 if tr_raw > 0 else 1.0
+            if val_norm + test_norm > max_eval:
+                if val_norm >= test_norm:
+                    val_norm = round(max(0.0, max_eval - test_norm), 2)
+                else:
+                    test_norm = round(max(0.0, max_eval - val_norm), 2)
+            train_norm = round(max(0.0, 1.0 - val_norm - test_norm), 2)
+            self.train_spin.blockSignals(True)
+            self.val_spin.blockSignals(True)
+            self.test_spin.blockSignals(True)
+            self.train_spin.setValue(train_norm)
+            self.val_spin.setValue(val_norm)
+            self.test_spin.setValue(test_norm)
+            self.train_spin.blockSignals(False)
+            self.val_spin.blockSignals(False)
+            self.test_spin.blockSignals(False)
         self._update_split_preview()
 
     def isComplete(self) -> bool:
@@ -971,10 +997,13 @@ class ConfigureSplitPage(_TonedLabelsWizardPage):
             if is_blocking_error:
                 return False
 
-        total_pct = (
-            self.train_spin.value() + self.val_spin.value() + self.test_spin.value()
-        )
-        return abs(total_pct - 1.0) <= 0.01
+        train_pct = self.train_spin.value()
+        val_pct = self.val_spin.value()
+        test_pct = self.test_spin.value()
+        if train_pct <= 0.0 or (val_pct + test_pct) >= 1.0:
+            return False
+        total_pct = train_pct + val_pct + test_pct
+        return round(abs(total_pct - 1.0), 4) <= 0.01
 
     def get_config(self) -> Dict[str, Any]:
         return {
@@ -996,7 +1025,6 @@ class ExportProgressPage(_TonedLabelsWizardPage):
         super().__init__(parent)
         self.setTitle("Export Dataset")
         self.setSubTitle("The dataset is being exported...")
-        self.setCommitPage(True)
 
         layout = QtWidgets.QVBoxLayout(self)
         layout.setSpacing(16)
@@ -1052,6 +1080,11 @@ class ExportProgressPage(_TonedLabelsWizardPage):
         self._export_complete = False
         self.completeChanged.emit()
         self._start_export()
+
+    def cleanupPage(self) -> None:
+        self.cancel_export(wait_ms=500)
+        self._export_complete = False
+        super().cleanupPage()
 
     def _start_export(self) -> None:
         wizard = self.wizard()
@@ -1154,7 +1187,10 @@ class ExportProgressPage(_TonedLabelsWizardPage):
             self.result_format.setText(fmt.upper())
             self.result_train.setText(f"{config['train_split']:.0%}")
             self.result_val.setText(f"{config['val_split']:.0%}")
-            self.result_test.setText(f"{config['test_split']:.0%}")
+            if fmt == "coco":
+                self.result_test.setText("N/A (COCO uses train/valid)")
+            else:
+                self.result_test.setText(f"{config['test_split']:.0%}")
             self.result_output.setText(str(self._output_path))
 
             if self._output_path and self._output_path.exists():
@@ -1302,6 +1338,7 @@ class ExportWorker(QtCore.QThread):
         converter.convert(
             val_size=float(config["val_split"]),
             test_size=float(config["test_split"]),
+            stop_event=self._stop_event,
         )
 
         if self.is_stop_requested():

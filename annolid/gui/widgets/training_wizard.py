@@ -604,12 +604,24 @@ class SelectDatasetPage(QtWidgets.QWizardPage):
             self.coco_picker.setPath(str(output_path))
 
         elif format_type == "jsonl":
-            self.source_tabs.setCurrentIndex(0)
-            index_file = output_path / "dataset_index.jsonl"
-            if index_file.exists():
-                self.yolo_picker.setPath(str(index_file))
+            data_yaml = output_path / "YOLO_dataset" / "data.yaml"
+            if not data_yaml.exists():
+                data_yaml = output_path / "data.yaml"
+            if data_yaml.exists():
+                self.source_tabs.setCurrentIndex(0)
+                self.yolo_picker.setPath(str(data_yaml))
             else:
-                self.yolo_picker.setPath(str(output_path))
+                index_file = output_path / "dataset_index.jsonl"
+                target_note = str(index_file if index_file.exists() else output_path)
+                if hasattr(self, "info_warnings"):
+                    self.info_warnings.setStyleSheet(
+                        f"color: {semantic_color('warning', widget=self)}; font-size: 11px;"
+                    )
+                    self.info_warnings.setText(
+                        f"JSONL index exported to {target_note}. "
+                        "Use YOLO or COCO export to train YOLO, or reference this index in a LabelMe spec.yaml."
+                    )
+                    self.info_warnings.setVisible(True)
 
     def get_dataset_summary(self) -> Any:
         return getattr(self, "_dataset_summary", None)
@@ -866,6 +878,9 @@ class SelectBackendPage(QtWidgets.QWizardPage):
         hint = ""
         tone = "accent"
         if ds_type == "labelme":
+            if not getattr(self, "_user_selected_backend", False):
+                if self.get_backend() not in {"dino_kpseg", "fast_pose"}:
+                    self.set_backend("dino_kpseg", mark_user=False)
             hint = (
                 "LabelMe spec detected — select DINO KPSEG or Annolid FastPose "
                 "(other backends require YOLO or COCO format)."
@@ -886,26 +901,32 @@ class SelectBackendPage(QtWidgets.QWizardPage):
                 hint = "TCN session YAML detected — select TCN Behavior (Pose/CSV)."
             elif detected == "polygon_classifier":
                 hint = "Polygon classifier config/CSV detected — select Polygon Classifier (Tracking)."
-        elif summary is not None and getattr(summary, "kpt_shape", None):
-            nkpt = summary.kpt_shape[0]
-            hint = (
-                f"Pose dataset detected ({nkpt} keypoints) — YOLO Pose, Annolid FastPose (COCO/LabelMe), "
-                "DINO KPSEG, and Keypoint R-CNN all support keypoint training."
-            )
-        elif ds_type == "coco" and ds_path:
-            rcnn_check = inspect_rcnn_dataset(ds_path, require_keypoints=False)
-            if rcnn_check.is_valid:
+        else:
+            if (
+                not getattr(self, "_user_selected_backend", False)
+                and self.get_backend() != "yolo"
+            ):
+                self.set_backend("yolo", mark_user=False)
+            if summary is not None and getattr(summary, "kpt_shape", None):
+                nkpt = summary.kpt_shape[0]
                 hint = (
-                    "COCO train/annotations.json layout detected — compatible with YOLO, "
-                    "Annolid FastPose (with keypoints), Mask R-CNN, Keypoint R-CNN, and DINO KPSEG."
+                    f"Pose dataset detected ({nkpt} keypoints) — YOLO Pose, Annolid FastPose (COCO/LabelMe), "
+                    "DINO KPSEG, and Keypoint R-CNN all support keypoint training."
                 )
-            else:
-                hint = (
-                    "COCO folder detected — YOLO auto-converts all standard COCO layouts. "
-                    "Torchvision R-CNN expects train/annotations.json."
-                )
-        elif summary is not None and getattr(summary, "task", "") == "seg":
-            hint = "Instance segmentation dataset detected — YOLO Segmentation is recommended."
+            elif ds_type == "coco" and ds_path:
+                rcnn_check = inspect_rcnn_dataset(ds_path, require_keypoints=False)
+                if rcnn_check.is_valid:
+                    hint = (
+                        "COCO train/annotations.json layout detected — compatible with YOLO, "
+                        "Annolid FastPose (with keypoints), Mask R-CNN, Keypoint R-CNN, and DINO KPSEG."
+                    )
+                else:
+                    hint = (
+                        "COCO folder detected — YOLO auto-converts all standard COCO layouts. "
+                        "Torchvision R-CNN expects train/annotations.json."
+                    )
+            elif summary is not None and getattr(summary, "task", "") == "seg":
+                hint = "Instance segmentation dataset detected — YOLO Segmentation is recommended."
 
         if hint:
             self.recommendation_banner.setStyleSheet(
@@ -1443,7 +1464,12 @@ class TrainingSummaryPage(QtWidgets.QWizardPage):
                 row("Freeze layers", str(config.get("freeze", 0))),
                 row("Optimizer", str(config.get("optimizer", "auto"))),
                 row("Cosine LR", "Yes" if config.get("cos_lr", True) else "No"),
-                row("RAM cache", "Yes" if config.get("cache", False) else "No"),
+                row(
+                    "Dataset cache",
+                    "Disk"
+                    if config.get("cache") == "disk"
+                    else ("RAM" if config.get("cache", False) else "Off"),
+                ),
                 row("Plots", "Yes" if config.get("plots", False) else "No"),
             ]
         elif backend == "fast_pose":
@@ -1701,7 +1727,11 @@ class TrainingWizard(QtWidgets.QWizard):
                     self.configure_params_page.yolo_weights_combo,
                     weight_str,
                 )
-                self.configure_params_page._apply_yolo_train_preset("small_dataset")
+                self.configure_params_page._on_yolo_preset_changed()
+                if Path(weight_str).expanduser().is_file():
+                    self.configure_params_page._apply_yolo_train_preset("small_dataset")
+                    self.configure_params_page._yolo_preset_manually_set = True
+                    self.configure_params_page._yolo_weights_locked = True
             elif backend_now in {"maskrcnn", "keypoint_rcnn"}:
                 self.configure_params_page.rcnn_weights_edit.setText(weight_str)
 

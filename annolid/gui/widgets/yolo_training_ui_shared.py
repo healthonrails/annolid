@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import sys
 from pathlib import Path
 from typing import Any, List, Optional
@@ -21,6 +22,8 @@ from annolid.yolo import (
     task_key_to_label,
     task_label_to_key,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def default_yolo_plots_enabled() -> bool:
@@ -123,6 +126,7 @@ def populate_yolo_weight_combo(
         try:
             checkpoints = discover_yolo_checkpoints(limit=max_recent)
         except Exception:
+            logger.debug("Could not discover recent YOLO checkpoints", exc_info=True)
             checkpoints = []
         if checkpoints:
             combo.insertSeparator(combo.count())
@@ -143,6 +147,7 @@ def populate_yolo_weight_combo(
                 and str(st.primary_weight_path).lower() not in seen_values
             ]
         except Exception:
+            logger.debug("Could not discover Model Zoo YOLO weights", exc_info=True)
             zoo_models = []
         if zoo_models:
             combo.insertSeparator(combo.count())
@@ -266,7 +271,9 @@ def format_yolo_dataset_summary(summary: Any) -> str:
             else f"Classes: {num_classes}"
         )
     if kpt_shape:
-        parts.append(f"Keypoints: {kpt_shape[0]}")
+        flip_idx = getattr(summary, "flip_idx", None)
+        flip_note = "flip_idx OK" if flip_idx else "no flip_idx (fliplr off)"
+        parts.append(f"Keypoints: {kpt_shape[0]} ({flip_note})")
     return "  •  ".join(parts)
 
 

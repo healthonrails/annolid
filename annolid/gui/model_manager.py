@@ -12,6 +12,7 @@ from annolid.gui.models_registry import (
     get_model_unavailable_reason,
     get_recommended_ai_model_names,
     get_runtime_model_registry,
+    infer_model_family,
     is_cutie_checkpoint_file,
 )
 from annolid.gui.qt_threads import safe_single_shot
@@ -135,11 +136,16 @@ class AIModelManager(QtCore.QObject):
         display_name: Optional[str] = None,
     ) -> Optional[str]:
         """Register (if needed) and immediately select a local trained model checkpoint."""
+        from annolid.yolo import infer_yolo_task, is_exported_yolo_model
+
         try:
             resolved = Path(weight_path).expanduser().resolve()
         except OSError:
             return None
-        if not resolved.is_file():
+        if not (
+            resolved.is_file()
+            or (resolved.is_dir() and is_exported_yolo_model(resolved))
+        ):
             return None
 
         self._discover_recent_runs()
@@ -158,7 +164,14 @@ class AIModelManager(QtCore.QObject):
                     target_name = cfg.display_name
                     break
 
+        added_new = False
         if not target_name:
+            is_cutie = resolved.is_file() and _is_cutie_checkpoint_file(resolved)
+            inferred_family = (
+                "cutie"
+                if is_cutie
+                else (infer_model_family(str(resolved), str(resolved)) or "yolo")
+            )
             if display_name and str(display_name).strip():
                 candidate_name = str(display_name).strip()
             else:
@@ -167,8 +180,15 @@ class AIModelManager(QtCore.QObject):
                     if resolved.parent.name == "weights"
                     else resolved.parent.name
                 )
+                prefix_map = {
+                    "cutie": "Cutie",
+                    "yolo": "YOLO",
+                    "dino_kpseg": "DINO KPSEG",
+                    "dino_kpseg_tracker": "DINO KPSEG",
+                }
+                prefix = prefix_map.get(inferred_family, inferred_family.upper())
                 candidate_name = (
-                    f"YOLO: {parent_hint}" if parent_hint else resolved.stem
+                    f"{prefix}: {parent_hint}" if parent_hint else resolved.stem
                 )
             existing_names = {cfg.display_name for cfg in self.all_model_configs}
             unique_name = candidate_name
@@ -176,29 +196,61 @@ class AIModelManager(QtCore.QObject):
             while unique_name in existing_names:
                 unique_name = f"{candidate_name} ({suffix})"
                 suffix += 1
+            inferred_task = (
+                str(infer_yolo_task(str(resolved)) or "")
+                if inferred_family == "yolo"
+                else ""
+            )
+            requires_seed = inferred_family in {
+                "cutie",
+                "sam",
+                "sam2",
+                "sam3",
+                "efficienttam",
+                "cotracker",
+                "cowtracker",
+                "tapnext",
+                "videomt",
+                "insid3",
+                "body_part_seg",
+            }
             self._custom_model_configs.append(
                 ModelConfig(
                     display_name=unique_name,
-                    identifier=str(resolved),
+                    identifier=f"cutie_custom:{resolved}"
+                    if is_cutie
+                    else str(resolved),
                     weight_file=str(resolved),
+                    family=inferred_family,
+                    requires_seed_shapes=requires_seed,
+                    task=inferred_task,
                 )
             )
             self._save_custom_models()
+            added_new = True
             target_name = unique_name
 
         self._refresh_combo(target_name)
         self._handle_index_changed()
+        if added_new:
+            self.custom_models_changed.emit()
         return target_name
 
     def eventFilter(self, obj: QtCore.QObject, event: QtCore.QEvent) -> bool:  # noqa: N802
-        """Keep the model list in sync with on-disk weight files."""
+        """Keep the model list in sync with on-disk weight files without disrupting open popups."""
         if obj is self._combo and event.type() == QtCore.QEvent.MouseButtonPress:
-            # Refresh registry/custom availability promptly while reusing recent
-            # disk discovery within TTL so rapid dropdown clicks stay snappy.
-            current = self._combo.currentText()
-            safe_single_shot(
-                self, 0, lambda: self._refresh_combo(current, force_discovery=False)
-            )
+
+            def _deferred_refresh() -> None:
+                try:
+                    view = self._combo.view()
+                    if view is not None and view.isVisible():
+                        return
+                    current_text = self._combo.currentText()
+                except (RuntimeError, AttributeError):
+                    return
+                self._refresh_combo(current_text, force_discovery=False)
+
+            safe_single_shot(self, 0, _deferred_refresh)
             return False
         return super().eventFilter(obj, event)
 
@@ -242,6 +294,14 @@ class AIModelManager(QtCore.QObject):
 
             for name in self._visible_model_names(preserve):
                 self._add_model_combo_item(name)
+                visible_cfg = self._find_model_config(name)
+                if visible_cfg is not None and visible_cfg.weight_file:
+                    try:
+                        existing_weights.add(
+                            str(Path(visible_cfg.weight_file).expanduser().resolve())
+                        )
+                    except OSError:
+                        existing_weights.add(str(visible_cfg.weight_file))
 
             for cfg in self._auto_discovered_configs:
                 try:
@@ -251,12 +311,20 @@ class AIModelManager(QtCore.QObject):
 
                 if resolved_weight in existing_weights:
                     continue
+                existing_weights.add(resolved_weight)
 
                 name = cfg.display_name
                 if combo.findText(name) == -1:
                     self._add_model_combo_item(name)
 
             for cfg in self._available_custom_models:
+                try:
+                    resolved_custom = str(Path(cfg.weight_file).expanduser().resolve())
+                except Exception:
+                    resolved_custom = str(cfg.weight_file)
+                if resolved_custom in existing_weights:
+                    continue
+                existing_weights.add(resolved_custom)
                 name = cfg.display_name
                 if combo.findText(name) == -1:
                     self._add_model_combo_item(name)
@@ -367,9 +435,19 @@ class AIModelManager(QtCore.QObject):
         if not selected_files:
             return
 
-        weight_path = Path(selected_files[0]).expanduser().resolve()
+        from annolid.yolo import is_exported_yolo_model
+
+        try:
+            weight_path = Path(selected_files[0]).expanduser().resolve()
+        except OSError:
+            QtWidgets.QMessageBox.warning(
+                parent_widget,
+                self.tr("Invalid model selection"),
+                self.tr("Selected model path could not be resolved."),
+            )
+            return
         is_model_path = weight_path.is_file() or (
-            weight_path.is_dir() and weight_path.suffix == ".mlpackage"
+            weight_path.is_dir() and is_exported_yolo_model(weight_path)
         )
         if not is_model_path:
             QtWidgets.QMessageBox.warning(
@@ -379,44 +457,11 @@ class AIModelManager(QtCore.QObject):
             )
             return
 
-        existing = next(
-            (
-                cfg
-                for cfg in self._custom_model_configs
-                if Path(cfg.weight_file) == weight_path
-            ),
-            None,
+        is_cutie_ckpt = weight_path.is_file() and _is_cutie_checkpoint_file(weight_path)
+        display_hint = (
+            f"Cutie: {weight_path.stem}" if is_cutie_ckpt else weight_path.stem
         )
-        if existing:
-            target_display = existing.display_name
-        else:
-            is_cutie_ckpt = _is_cutie_checkpoint_file(weight_path)
-            display_base = (
-                f"Cutie: {weight_path.stem}" if is_cutie_ckpt else weight_path.stem
-            )
-            existing_names = {cfg.display_name for cfg in self._runtime_registry} | {
-                cfg.display_name for cfg in self._custom_model_configs
-            }
-            candidate = display_base
-            counter = 2
-            while candidate in existing_names:
-                candidate = f"{display_base} ({counter})"
-                counter += 1
-
-            custom_identifier = (
-                f"cutie_custom:{weight_path}" if is_cutie_ckpt else str(weight_path)
-            )
-            new_config = ModelConfig(
-                display_name=candidate,
-                identifier=custom_identifier,
-                weight_file=str(weight_path),
-            )
-            self._custom_model_configs.append(new_config)
-            self._save_custom_models()
-            target_display = candidate
-            self.custom_models_changed.emit()
-
-        self._refresh_combo(target_display)
+        self.select_or_add_custom_model(weight_path, display_name=display_hint)
 
     def _get_parent_widget(self) -> Optional[QtWidgets.QWidget]:
         parent_obj = self.parent()
@@ -778,6 +823,7 @@ class AIModelManager(QtCore.QObject):
         else:
             raw_list = []
 
+        seen_weights: Set[str] = set()
         for item in raw_list:
             if isinstance(item, str):
                 try:
@@ -789,14 +835,28 @@ class AIModelManager(QtCore.QObject):
             weight = item.get("weight") or item.get("path")
             if not weight:
                 continue
-            resolved = Path(weight).expanduser().resolve()
+            try:
+                resolved = Path(weight).expanduser().resolve()
+            except OSError:
+                resolved = Path(weight).expanduser()
+            weight_str = str(resolved)
+            if weight_str in seen_weights:
+                continue
+            seen_weights.add(weight_str)
             display = item.get("display") or resolved.stem
-            identifier = item.get("identifier") or str(resolved)
+            identifier = str(item.get("identifier") or weight_str)
+            saved_family = str(item.get("family") or "").strip().lower()
+            saved_task = str(item.get("task") or "").strip().lower()
+            is_cutie = identifier.startswith("cutie_custom:") or saved_family == "cutie"
+            family = saved_family or ("cutie" if is_cutie else "yolo")
             entries.append(
                 ModelConfig(
                     display_name=display,
-                    identifier=str(identifier),
-                    weight_file=str(resolved),
+                    identifier=identifier,
+                    weight_file=weight_str,
+                    family=family,
+                    requires_seed_shapes=bool(is_cutie),
+                    task=saved_task,
                 )
             )
         return entries
@@ -807,10 +867,17 @@ class AIModelManager(QtCore.QObject):
                 "display": cfg.display_name,
                 "identifier": cfg.identifier,
                 "weight": cfg.weight_file,
+                "family": str(getattr(cfg, "family", "") or ""),
+                "task": str(getattr(cfg, "task", "") or ""),
             }
             for cfg in self._custom_model_configs
         ]
         self._settings.setValue("ai/custom_models", json.dumps(payload))
+        if hasattr(self._settings, "sync"):
+            try:
+                self._settings.sync()
+            except Exception:
+                logger.debug("Failed syncing custom models settings", exc_info=True)
 
     def _discover_recent_runs(self, *, force: bool = True) -> None:
         """Scan the runs directory for recently trained YOLO and DINO KPSEG models."""
@@ -853,13 +920,16 @@ class AIModelManager(QtCore.QObject):
                             display_name=ckpt.display_name,
                             identifier=weight_key,
                             weight_file=weight_key,
+                            family="yolo",
+                            requires_seed_shapes=False,
+                            task=str(ckpt.task or ""),
                         ),
                     )
                 )
         except OSError:
             pass
 
-        def _scan_dir(parent_dir: Path, prefix: str) -> None:
+        def _scan_dir(parent_dir: Path, prefix: str, *, family: str = "") -> None:
             try:
                 if not parent_dir.exists():
                     return
@@ -884,11 +954,13 @@ class AIModelManager(QtCore.QObject):
                     display_name=f"{prefix}: {run_dir.name}",
                     identifier=weight_key,
                     weight_file=weight_key,
+                    family=family,
+                    requires_seed_shapes=False,
                 )
                 candidates.append((mtime, cfg))
 
         # DINO runs are typically in root / "dino_kpseg" / "train"
-        _scan_dir(root / "dino_kpseg" / "train", "DINO KPSEG")
+        _scan_dir(root / "dino_kpseg" / "train", "DINO KPSEG", family="dino_kpseg")
 
         # Sort by modification time descending and keep top 5
         candidates.sort(key=lambda x: x[0], reverse=True)
@@ -913,6 +985,8 @@ class AIModelManager(QtCore.QObject):
             self._zoo_discovered_configs = []
             return
 
+        from annolid.yolo import infer_yolo_task, is_exported_yolo_model
+
         discovered: List[ModelConfig] = []
         seen_weights: set[str] = set()
         for st in statuses:
@@ -923,7 +997,28 @@ class AIModelManager(QtCore.QObject):
             if weight_key in seen_weights:
                 continue
             seen_weights.add(weight_key)
-            is_cutie = st.entry.backend == "cutie" or _is_cutie_checkpoint_file(primary)
+            backend_key = str(getattr(st.entry, "backend", "") or "").strip().lower()
+            is_cutie = backend_key == "cutie" or _is_cutie_checkpoint_file(primary)
+            if is_cutie:
+                family = "cutie"
+            elif backend_key in {
+                "yolo",
+                "dino_kpseg",
+                "mediapipe",
+                "sam",
+                "sam2",
+                "sam3",
+            }:
+                family = backend_key
+            elif is_exported_yolo_model(primary):
+                family = "yolo"
+            else:
+                family = infer_model_family(weight_key, weight_key) or backend_key
+            inferred_task = str(
+                getattr(st.entry, "task", "") or ""
+            ).strip().lower() or (
+                "" if family != "yolo" else str(infer_yolo_task(weight_key) or "")
+            )
             identifier = f"cutie_custom:{weight_key}" if is_cutie else weight_key
             display = f"Model Zoo: {st.entry.name}"
             discovered.append(
@@ -931,6 +1026,9 @@ class AIModelManager(QtCore.QObject):
                     display_name=display,
                     identifier=identifier,
                     weight_file=weight_key,
+                    family=family,
+                    requires_seed_shapes=bool(is_cutie),
+                    task=inferred_task,
                 )
             )
         self._zoo_discovered_configs = discovered

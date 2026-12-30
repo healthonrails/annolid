@@ -221,6 +221,15 @@ class SelectModelPage(QtWidgets.QWizardPage):
         low = text.lower()
         return low.startswith("yolo") and low.endswith(".pt")
 
+    def _is_supported_model_path(self, candidate: Path) -> bool:
+        if candidate.is_file():
+            return True
+        if self.get_model_type() == "yolo" and candidate.is_dir():
+            from annolid.yolo import is_exported_yolo_model
+
+            return is_exported_yolo_model(candidate)
+        return False
+
     def _validate_model(self) -> None:
         path = self.model_edit.text().strip()
         if not path:
@@ -229,14 +238,29 @@ class SelectModelPage(QtWidgets.QWizardPage):
 
         candidate = Path(path).expanduser()
         if candidate.exists():
-            size = candidate.stat().st_size / (1024 * 1024)
-            extra = ""
-            if self.get_model_type() == "yolo":
-                task = infer_yolo_task(str(candidate))
-                if task:
-                    extra = f" • {task_key_to_label(task) or task}"
-            self.model_info.setText(f"✓ Model found ({size:.1f} MB{extra})")
-            self.model_info.setStyleSheet("color: green;")
+            if not self._is_supported_model_path(candidate):
+                msg = (
+                    "❌ Selected folder is not an exported YOLO model"
+                    if self.get_model_type() == "yolo"
+                    else "❌ Expected a model file, not a folder"
+                )
+                self.model_info.setText(msg)
+                self.model_info.setStyleSheet("color: red;")
+            else:
+                if candidate.is_dir():
+                    total_bytes = sum(
+                        f.stat().st_size for f in candidate.rglob("*") if f.is_file()
+                    )
+                    size = total_bytes / (1024 * 1024)
+                else:
+                    size = candidate.stat().st_size / (1024 * 1024)
+                extra = ""
+                if self.get_model_type() == "yolo":
+                    task = infer_yolo_task(str(candidate))
+                    if task:
+                        extra = f" • {task_key_to_label(task) or task}"
+                self.model_info.setText(f"✓ Model found ({size:.1f} MB{extra})")
+                self.model_info.setStyleSheet("color: green;")
         elif self._is_valid_yolo_preset_name(path):
             task = infer_yolo_task(path)
             task_hint = f" ({task_key_to_label(task) or task})" if task else ""
@@ -258,7 +282,10 @@ class SelectModelPage(QtWidgets.QWizardPage):
         path = self.model_edit.text().strip()
         if not path:
             return False
-        return Path(path).expanduser().exists() or self._is_valid_yolo_preset_name(path)
+        candidate = Path(path).expanduser()
+        return self._is_supported_model_path(
+            candidate
+        ) or self._is_valid_yolo_preset_name(path)
 
     def get_model_type(self) -> str:
         checked = self.type_group.checkedButton()
@@ -409,12 +436,14 @@ class SelectVideosPage(QtWidgets.QWizardPage):
         self.start_frame_spin = QtWidgets.QSpinBox()
         self.start_frame_spin.setRange(0, 999999)
         self.start_frame_spin.setValue(0)
+        self.start_frame_spin.valueChanged.connect(self.completeChanged)
         seg_layout.addRow("Start frame:", self.start_frame_spin)
 
         self.end_frame_spin = QtWidgets.QSpinBox()
-        self.end_frame_spin.setRange(0, 999999)
-        self.end_frame_spin.setValue(0)
+        self.end_frame_spin.setRange(-1, 999999)
+        self.end_frame_spin.setValue(-1)
         self.end_frame_spin.setSpecialValueText("End of video")
+        self.end_frame_spin.valueChanged.connect(self.completeChanged)
         seg_layout.addRow("End frame:", self.end_frame_spin)
 
         self.segment_container.setVisible(False)
@@ -431,6 +460,7 @@ class SelectVideosPage(QtWidgets.QWizardPage):
 
     def _toggle_segment_options(self, _state: int = 0) -> None:
         self.segment_container.setVisible(not self.full_video_check.isChecked())
+        self.completeChanged.emit()
 
     def _browse_single_video(self) -> None:
         path, _ = QtWidgets.QFileDialog.getOpenFileName(
@@ -480,15 +510,19 @@ class SelectVideosPage(QtWidgets.QWizardPage):
         self.completeChanged.emit()
 
     def isComplete(self) -> bool:
+        if not self.full_video_check.isChecked():
+            start = self.start_frame_spin.value()
+            end = self.end_frame_spin.value()
+            if end >= 0 and end < start:
+                return False
         mode = self.mode_group.checkedId()
         if mode == 0:  # Single
             path = self.single_video_edit.text().strip()
-            return bool(path and Path(path).exists())
+            return bool(path and Path(path).is_file())
         elif mode == 1:  # Multiple
             return self.video_list.count() > 0
         else:  # Folder
-            path = self.folder_edit.text().strip()
-            return bool(path and Path(path).is_dir())
+            return len(self.get_videos()) > 0
 
     def get_videos(self) -> List[str]:
         mode = self.mode_group.checkedId()
@@ -531,6 +565,7 @@ class ConfigureInferencePage(QtWidgets.QWizardPage):
         self.setSubTitle(
             "Set the inference parameters for running the model on your videos."
         )
+        self.setCommitPage(True)
 
         self._settings = QtCore.QSettings("Annolid", "Annolid")
 
@@ -606,7 +641,6 @@ class ConfigureInferencePage(QtWidgets.QWizardPage):
             [
                 "ByteTrack",
                 "BoT-SORT",
-                "OC-SORT",
                 "CUTIE (Segmentation)",
             ]
         )
@@ -795,6 +829,22 @@ class ConfigureInferencePage(QtWidgets.QWizardPage):
                 model_type = ""
         self.yolo_group.setVisible(model_type == "yolo")
         self.dino_group.setVisible(model_type == "dino_kpseg")
+        allowed_trackers = (
+            ["ByteTrack", "BoT-SORT"]
+            if model_type == "yolo"
+            else ["ByteTrack", "BoT-SORT", "CUTIE (Segmentation)"]
+        )
+        current_trackers = [
+            self.tracker_combo.itemText(i) for i in range(self.tracker_combo.count())
+        ]
+        if current_trackers != allowed_trackers:
+            prev_tracker = self.tracker_combo.currentText()
+            self.tracker_combo.blockSignals(True)
+            self.tracker_combo.clear()
+            self.tracker_combo.addItems(allowed_trackers)
+            restore_idx = self.tracker_combo.findText(prev_tracker)
+            self.tracker_combo.setCurrentIndex(restore_idx if restore_idx >= 0 else 0)
+            self.tracker_combo.blockSignals(False)
 
     def _persist_dino_settings(self, *_args: Any) -> None:
         try:
@@ -847,7 +897,6 @@ class InferenceWorker(QtCore.QObject):
     _TRACKER_MAP: ClassVar[dict[str, Any]] = {
         "ByteTrack": "bytetrack.yaml",
         "BoT-SORT": "botsort.yaml",
-        "OC-SORT": "ocsort.yaml",
     }
 
     def __init__(
@@ -962,9 +1011,10 @@ class InferenceWorker(QtCore.QObject):
         return output_dir
 
     def _resolve_segment(self, total_frames: int) -> tuple[int, Optional[int]]:
+        del total_frames
         segment = self._config.get("segment")
         if not segment:
-            return 0, total_frames - 1 if total_frames > 0 else None
+            return 0, None
         start_frame, end_frame = segment
         try:
             start_frame = max(0, int(start_frame))
@@ -974,10 +1024,8 @@ class InferenceWorker(QtCore.QObject):
             end_frame = int(end_frame)
         except (TypeError, ValueError):
             end_frame = None
-        if end_frame is not None and end_frame <= 0:
+        if end_frame is not None and end_frame < 0:
             end_frame = None
-        if end_frame is None and total_frames > 0:
-            end_frame = total_frames - 1
         if end_frame is not None and end_frame < start_frame:
             end_frame = start_frame
         return start_frame, end_frame
@@ -1225,7 +1273,6 @@ class InferenceProgressPage(QtWidgets.QWizardPage):
         super().__init__(parent)
         self.setTitle("Running Inference")
         self.setSubTitle("Processing videos with the selected model...")
-        self.setCommitPage(True)
 
         layout = QtWidgets.QVBoxLayout(self)
         layout.setSpacing(16)
@@ -1278,21 +1325,34 @@ class InferenceProgressPage(QtWidgets.QWizardPage):
         self._worker: Optional[InferenceWorker] = None
         self._worker_thread: Optional[QtCore.QThread] = None
         self._running = False
+        self._cancelled_before_start = False
 
     def initializePage(self) -> None:
         self._complete = False
+        self._cancelled_before_start = False
         self.log_text.clear()
         self._log("Initializing inference...")
         self.progress_bar.setValue(0)
         self.results_group.setVisible(False)
         self.open_folder_btn.setVisible(False)
         self.current_video_label.setText("Preparing...")
+        self.current_video_label.setStyleSheet("font-weight: bold;")
         self.frame_label.setText("")
 
         # Start inference after a short delay
         safe_single_shot(self, 200, self._start_inference)
 
+    def cleanupPage(self) -> None:
+        self._cancelled_before_start = True
+        self.request_stop()
+        self._cleanup_worker()
+        self._running = False
+        self._complete = False
+        super().cleanupPage()
+
     def _start_inference(self) -> None:
+        if self._cancelled_before_start:
+            return
         wizard = self.wizard()
         if not isinstance(wizard, InferenceWizard):
             return
@@ -1320,6 +1380,7 @@ class InferenceProgressPage(QtWidgets.QWizardPage):
         self._log("")
 
         self._cleanup_worker()
+        self._cancelled_before_start = False
         self._running = True
 
         from annolid.gui.qt_threads import attach_worker_to_thread
@@ -1330,7 +1391,9 @@ class InferenceProgressPage(QtWidgets.QWizardPage):
         )
 
         self._worker_thread.started.connect(self._worker.run)
-        self._worker.progress.connect(self.progress_bar.setValue)
+        self._worker_bridge.connect(
+            self._worker.progress, self.progress_bar.setValue, arity=1
+        )
         self._worker_bridge.connect(
             self._worker.frame_progress, self._on_frame_progress, arity=2
         )
@@ -1374,9 +1437,16 @@ class InferenceProgressPage(QtWidgets.QWizardPage):
         processed = summary.get("processed_videos", 0)
         total = summary.get("total_videos", 0)
         stopped = summary.get("stopped", False)
+        errors = summary.get("errors") or []
 
         if stopped:
             self.current_video_label.setText("Stopped")
+            self.current_video_label.setStyleSheet("color: #b36b00; font-weight: bold;")
+        elif errors and processed == 0:
+            self.current_video_label.setText("❌ Inference failed")
+            self.current_video_label.setStyleSheet("color: #c62828; font-weight: bold;")
+        elif errors:
+            self.current_video_label.setText("⚠ Inference completed with errors")
             self.current_video_label.setStyleSheet("color: #b36b00; font-weight: bold;")
         else:
             self.current_video_label.setText("✓ Inference complete!")
@@ -1436,6 +1506,7 @@ class InferenceProgressPage(QtWidgets.QWizardPage):
         thread = self._worker_thread
         worker = self._worker
         bridge = getattr(self, "_worker_bridge", None)
+        self._running = False
         self._worker = None
         self._worker_thread = None
         self._worker_bridge = None
@@ -1443,6 +1514,7 @@ class InferenceProgressPage(QtWidgets.QWizardPage):
             retire_thread(thread, worker, bridge=bridge, wait_ms=2000)
 
     def request_stop(self) -> None:
+        self._cancelled_before_start = True
         if self._worker:
             self._log("Stop requested. Finishing current task...")
             self._worker.request_stop()
@@ -1479,6 +1551,11 @@ class InferenceWizard(QtWidgets.QWizard):
         self.setWindowTitle("Run Inference")
         self.setWizardStyle(QtWidgets.QWizard.ModernStyle)
         self.setMinimumSize(720, 600)
+        self._close_confirmed = False
+        # Avoid macOS Qt6 ModernStyle QWizard null-pixmap SIGABRT when painting header/background.
+        transparent_bg = QtGui.QPixmap(1, 1)
+        transparent_bg.fill(Qt.transparent)
+        self.setPixmap(QtWidgets.QWizard.BackgroundPixmap, transparent_bg)
 
         # Set up pages
         self.select_model_page = SelectModelPage()
@@ -1505,8 +1582,16 @@ class InferenceWizard(QtWidgets.QWizard):
         # Pre-fill if provided
         if model_path:
             lowered_model = str(model_path).strip().lower()
-            if lowered_model.endswith(".pth"):
-                target_type = "dino_kpseg" if "kpseg" in lowered_model else "detectron2"
+            target_type: Optional[str] = None
+            if (
+                "dino_kpseg" in lowered_model or "kpseg" in lowered_model
+            ) and lowered_model.endswith((".pt", ".pth", ".ckpt")):
+                target_type = "dino_kpseg"
+            elif lowered_model.endswith(".csv"):
+                target_type = "predictions"
+            elif lowered_model.endswith(".pth"):
+                target_type = "detectron2"
+            if target_type is not None:
                 for btn in self.select_model_page.type_group.buttons():
                     if btn.objectName() == target_type:
                         btn.setChecked(True)
@@ -1539,7 +1624,7 @@ class InferenceWizard(QtWidgets.QWizard):
         self.reject()
 
     def reject(self) -> None:
-        if self.progress_page.is_running():
+        if self.progress_page.is_running() and not self._close_confirmed:
             reply = QtWidgets.QMessageBox.question(
                 self,
                 "Stop Inference",
@@ -1550,4 +1635,27 @@ class InferenceWizard(QtWidgets.QWizard):
                 return
             self.progress_page.request_stop()
             return
+        self.progress_page.request_stop()
+        self.progress_page._cleanup_worker()
         super().reject()
+
+    def done(self, result: int) -> None:
+        self.progress_page.request_stop()
+        self.progress_page._cleanup_worker()
+        super().done(result)
+
+    def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        if self.progress_page.is_running() and not self._close_confirmed:
+            reply = QtWidgets.QMessageBox.question(
+                self,
+                "Stop Inference",
+                "Inference is still running. Stop and close the wizard?",
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+            )
+            if reply != QtWidgets.QMessageBox.Yes:
+                event.ignore()
+                return
+            self._close_confirmed = True
+        self.progress_page.request_stop()
+        self.progress_page._cleanup_worker()
+        super().closeEvent(event)

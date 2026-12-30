@@ -928,8 +928,14 @@ class TrainingDashboardPanelsMixin:
             and (not callable(getattr(m, "is_running", None)) or m.is_running())
         ]
         matcher = getattr(self, "_manager_matches_run", None)
-        if callable(matcher) and any(matcher(m, state) for m in running_managers):
-            has_running_mgr = True
+        if state.process is not None:
+            has_running_mgr = False
+        elif callable(matcher):
+            has_matched = any(matcher(m, state) for m in running_managers)
+            known_task = str(state.task or "").strip().lower()
+            has_running_mgr = has_matched or (
+                bool(running_managers) and (not known_task or known_task == "train")
+            )
         else:
             has_running_mgr = bool(running_managers)
         can_stop = state.status == "running" and (has_running_proc or has_running_mgr)

@@ -26,11 +26,7 @@ def _has_training_wizard_pages(wizard: Any) -> bool:
     )
 
 
-YOLO_TASKS = {
-    "Detection": "",
-    "Instance Segmentation": "-seg",
-    "Pose Estimation": "-pose",
-}
+YOLO_TASKS = dict(YOLO11_TASK_SUFFIXES)
 YOLO_SIZES = YOLO11_MODEL_SIZES
 
 

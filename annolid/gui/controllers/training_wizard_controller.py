@@ -107,15 +107,22 @@ class TrainingWizardController:
                 "_start_polygon_classifier_training_from_wizard",
                 self.start_polygon_classifier_training_from_wizard,
             ),
-        }
-        starter = dispatch.get(
-            backend,
-            getattr(
+            "maskrcnn": getattr(
                 win,
                 "_start_maskrcnn_training_from_wizard",
                 self.start_maskrcnn_training_from_wizard,
             ),
-        )
+        }
+        starter = dispatch.get(backend)
+        if starter is None:
+            msg = self._tr("Unsupported training backend: %s") % str(backend)
+            logger.warning("%s", msg)
+            QtWidgets.QMessageBox.warning(
+                self._parent_widget(),
+                self._tr("Unsupported Backend"),
+                msg,
+            )
+            return
         started = starter(config)
         if started is False:
             return
@@ -178,6 +185,10 @@ class TrainingWizardController:
                 else default_yolo_plots_enabled()
             )
             resume_val = bool(config.get("resume", False))
+            open_dash_val = bool(
+                config.get("open_dashboard", True)
+                or config.get("open_tensorboard", False)
+            )
 
             started = bool(
                 manager.start_training(
@@ -192,6 +203,7 @@ class TrainingWizardController:
                     train_overrides=train_overrides or None,
                     out_dir=config.get("output_dir"),
                     resume=resume_val,
+                    open_dashboard=open_dash_val,
                 )
             )
             if started:

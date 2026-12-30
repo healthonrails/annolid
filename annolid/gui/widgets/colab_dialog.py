@@ -65,9 +65,13 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
         self._service = service or ColabWorkflowService()
         self._worker_thread: Optional[QtCore.QThread] = None
         self._worker: Optional[_ColabTaskWorker] = None
+        self._worker_bridge: Any = None
         self._account_thread: Optional[QtCore.QThread] = None
         self._account_worker: Optional[_ColabTaskWorker] = None
+        self._account_bridge: Any = None
         self._cancel_event: Optional[threading.Event] = None
+        self._closed: bool = False
+        self._close_confirmed: bool = False
         self._sessions_cache: list[ColabRuntimeInfo] = []
         self._jobs_cache: list[ColabJobRecord] = []
         self._action_buttons: list[QtWidgets.QPushButton] = []
@@ -133,7 +137,7 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
             self.status_label.setText(self.tr("Ready"))
 
     def _append_log(self, text: str) -> None:
-        if not text:
+        if self._closed or not text:
             return
         line = str(text)
         self._monitor_raw_lines.append(line)
@@ -183,6 +187,8 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
         status_text: str,
         retry_factory: Optional[Callable[[Optional[str]], None]] = None,
     ) -> None:
+        if self._closed:
+            return
         if self._worker_thread is not None and self._worker_thread.isRunning():
             QtWidgets.QMessageBox.information(
                 self,
@@ -199,34 +205,36 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
         self._set_busy(True, status_text)
         self._append_log(f"--- {status_text} ---")
 
-        from annolid.gui.qt_threads import (
-            anchor_thread,
-            configure_worker_thread_stack,
-        )
+        from annolid.gui.qt_threads import attach_worker_to_thread
 
-        thread = configure_worker_thread_stack(QtCore.QThread())
         worker = _ColabTaskWorker(task_name, fn, cancel_event=self._cancel_event)
-        worker.moveToThread(thread)
-        anchor_thread(thread, worker)
+        thread, bridge = attach_worker_to_thread(worker, owner=self)
 
         thread.started.connect(worker.run)
-        worker.log_emitted.connect(self._append_log)
-        worker.progress_emitted.connect(self._on_worker_progress)
-        worker.auth_code_requested.connect(self._on_worker_auth_code_requested)
-        worker.finished_ok.connect(self._on_worker_ok)
-        worker.finished_auth_required.connect(self._on_worker_auth_required)
-        worker.finished_error.connect(self._on_worker_error)
+        bridge.connect(worker.log_emitted, self._append_log, arity=1)
+        bridge.connect(worker.progress_emitted, self._on_worker_progress, arity=2)
+        bridge.connect(
+            worker.auth_code_requested, self._on_worker_auth_code_requested, arity=3
+        )
+        bridge.connect(worker.finished_ok, self._on_worker_ok, arity=2)
+        bridge.connect(
+            worker.finished_auth_required, self._on_worker_auth_required, arity=2
+        )
+        bridge.connect(worker.finished_error, self._on_worker_error, arity=2)
         worker.finished_ok.connect(thread.quit, QtCore.Qt.DirectConnection)
         worker.finished_auth_required.connect(thread.quit, QtCore.Qt.DirectConnection)
         worker.finished_error.connect(thread.quit, QtCore.Qt.DirectConnection)
-        thread.finished.connect(self._on_thread_cleaned)
+        bridge.set_finished_callback(lambda t=thread: self._on_thread_cleaned(t))
 
         self._worker = worker
         self._worker_thread = thread
+        self._worker_bridge = bridge
         thread.start()
 
     @QtCore.Slot(int, str)
     def _on_worker_progress(self, pct: int, label: str) -> None:
+        if self._closed:
+            return
         self.progress_bar.setValue(max(0, min(100, int(pct))))
         if label:
             self.status_label.setText(label)
@@ -237,11 +245,12 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
     ) -> None:
         code_val: Optional[str] = None
         try:
-            dlg = ColabAuthCodeDialog(auth_url=auth_url, parent=self)
-            if dlg.exec_() == QtWidgets.QDialog.Accepted:
-                cleaned = dlg.authorization_code()
-                if cleaned:
-                    code_val = cleaned
+            if not self._closed:
+                dlg = ColabAuthCodeDialog(auth_url=auth_url, parent=self)
+                if dlg.exec_() == QtWidgets.QDialog.Accepted:
+                    cleaned = dlg.authorization_code()
+                    if cleaned:
+                        code_val = cleaned
         finally:
             if isinstance(holder, dict):
                 holder["code"] = code_val
@@ -250,6 +259,8 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
 
     @QtCore.Slot(str, object)
     def _on_worker_ok(self, task_name: str, result: object) -> None:
+        if self._closed:
+            return
         self._flush_pending_logs()
         self._active_retry_factory = None
         self._set_busy(False, self.tr("Done"))
@@ -362,6 +373,8 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
 
     @QtCore.Slot(str, str)
     def _on_worker_auth_required(self, task_name: str, message: str) -> None:
+        if self._closed:
+            return
         self._flush_pending_logs()
         self._elapsed_timer.stop()
         retry_factory = self._active_retry_factory
@@ -396,6 +409,8 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
 
     @QtCore.Slot(str, str)
     def _on_worker_error(self, task_name: str, message: str) -> None:
+        if self._closed:
+            return
         self._flush_pending_logs()
         self._elapsed_timer.stop()
         self._active_retry_factory = None
@@ -416,10 +431,22 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
         )
 
     @QtCore.Slot()
-    def _on_thread_cleaned(self) -> None:
+    def _on_thread_cleaned(
+        self, finished_thread: Optional[QtCore.QThread] = None
+    ) -> None:
+        source_thread = (
+            finished_thread if finished_thread is not None else self.sender()
+        )
+        if source_thread is not None and source_thread is not self._worker_thread:
+            return
         self._worker = None
         self._worker_thread = None
-        if self._run_pending_after_cleanup and self._pending_after_cleanup is not None:
+        self._worker_bridge = None
+        if (
+            not self._closed
+            and self._run_pending_after_cleanup
+            and self._pending_after_cleanup is not None
+        ):
             pending = self._pending_after_cleanup
             self._pending_after_cleanup = None
             self._run_pending_after_cleanup = False
@@ -534,6 +561,8 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
 
     def _start_passive_account_refresh(self) -> None:
         """Query signed-in Google account in the background without locking UI buttons."""
+        if self._closed:
+            return
         if self._account_thread is not None and self._account_thread.isRunning():
             return
         svc = self._current_service()
@@ -541,32 +570,32 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
         def _task(**_kwargs: Any) -> dict[str, Any]:
             return svc.get_account_info()
 
-        from annolid.gui.qt_threads import (
-            anchor_thread,
-            configure_worker_thread_stack,
-        )
+        from annolid.gui.qt_threads import attach_worker_to_thread
 
-        thread = configure_worker_thread_stack(QtCore.QThread())
         worker = _ColabTaskWorker("account_info_passive", _task)
-        worker.moveToThread(thread)
-        anchor_thread(thread, worker)
+        thread, bridge = attach_worker_to_thread(worker, owner=self)
 
         def _on_ok(_name: str, res: object) -> None:
+            if self._closed:
+                return
             if isinstance(res, dict):
                 self._apply_account_info(res)
 
         def _on_done() -> None:
-            self._account_worker = None
-            self._account_thread = None
+            if self._account_thread is thread:
+                self._account_worker = None
+                self._account_thread = None
+                self._account_bridge = None
 
         thread.started.connect(worker.run)
-        worker.finished_ok.connect(_on_ok)
+        bridge.connect(worker.finished_ok, _on_ok, arity=2)
         worker.finished_ok.connect(thread.quit, QtCore.Qt.DirectConnection)
         worker.finished_error.connect(thread.quit, QtCore.Qt.DirectConnection)
         worker.finished_auth_required.connect(thread.quit, QtCore.Qt.DirectConnection)
-        thread.finished.connect(_on_done)
+        bridge.set_finished_callback(_on_done)
         self._account_worker = worker
         self._account_thread = thread
+        self._account_bridge = bridge
         thread.start()
 
     def _on_refresh_account_clicked(self) -> None:
@@ -892,6 +921,7 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
     )
     _FASTPOSE_TRAIN_PRESETS: tuple[str, ...] = (
         "single_v4_accuracy",
+        "multi_peak_accuracy",
         "multi_v4_hrnet",
         "multi_balanced",
         "single_cpu_fast",
@@ -908,6 +938,22 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
             "yolo26s-pose.pt",
         }
     )
+
+    @classmethod
+    def _is_yolo_weight_token(cls, value: str) -> bool:
+        cleaned = str(value or "").strip()
+        if not cleaned:
+            return False
+        if cleaned in cls._YOLO_WEIGHT_PRESETS:
+            return True
+        from annolid.gui.widgets.yolo_training_ui_shared import parse_yolo_weight_spec
+
+        if parse_yolo_weight_spec(cleaned) is not None:
+            return True
+        low = Path(cleaned).name.lower()
+        return low.startswith("yolo") and low.endswith(
+            (".pt", ".onnx", ".engine", ".mlpackage")
+        )
 
     def _on_train_model_changed(self, _index: int = 0) -> None:
         if not hasattr(self, "train_preset_combo"):
@@ -931,10 +977,16 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
 
         if hasattr(self, "train_weights_combo"):
             cur_w = self.train_weights_combo.currentText().strip()
-            if model_name == "fast_pose" and cur_w in self._YOLO_WEIGHT_PRESETS:
+            if model_name != "yolo" and self._is_yolo_weight_token(cur_w):
                 self.train_weights_combo.setCurrentText("")
             elif model_name == "yolo" and not cur_w:
                 self.train_weights_combo.setCurrentText("yolo11n-seg.pt")
+
+        if hasattr(self, "train_extra_args_edit"):
+            prefilled = getattr(self, "_prefilled_train_extra_args", None)
+            if prefilled and self.train_extra_args_edit.text() == prefilled:
+                self.train_extra_args_edit.setText("")
+                self._prefilled_train_extra_args = None
 
     def _start_train_job(self, *, force_notebook: bool) -> None:
         dataset_path = self.train_dataset_edit.text().strip()
@@ -971,10 +1023,10 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
         raw_weights = self.train_weights_combo.currentText().strip()
         if model_name in no_weights_models:
             effective_weights = None
-        elif model_name == "fast_pose":
+        elif model_name != "yolo":
             effective_weights = (
                 raw_weights
-                if raw_weights and raw_weights not in self._YOLO_WEIGHT_PRESETS
+                if raw_weights and not self._is_yolo_weight_token(raw_weights)
                 else None
             )
         else:
@@ -1079,6 +1131,18 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
             ),
         )
 
+    def _on_predict_model_changed(self, _index: int = 0) -> None:
+        if not hasattr(self, "predict_weights_combo"):
+            return
+        model_name = str(self.predict_model_combo.currentData() or "yolo_labelme")
+        cur_w = self.predict_weights_combo.currentText().strip()
+        if model_name not in {"yolo", "yolo_labelme"} and self._is_yolo_weight_token(
+            cur_w
+        ):
+            self.predict_weights_combo.setCurrentText("")
+        elif model_name in {"yolo", "yolo_labelme"} and not cur_w:
+            self.predict_weights_combo.setCurrentText("yolo11n-seg.pt")
+
     def _start_predict_job(self, *, force_notebook: bool) -> None:
         source_path = self.predict_source_edit.text().strip()
         if not source_path:
@@ -1098,11 +1162,19 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
                 self.tr("Could not parse Extra CLI Args:\n%s") % exc,
             )
             return
+        model_name = str(self.predict_model_combo.currentData() or "yolo_labelme")
+        raw_weights = self.predict_weights_combo.currentText().strip()
+        if model_name not in {"yolo", "yolo_labelme"} and self._is_yolo_weight_token(
+            raw_weights
+        ):
+            effective_weights = None
+        else:
+            effective_weights = raw_weights or None
         imgsz_val = int(self.predict_imgsz_spin.value())
         req = ColabPredictRequest(
-            model=str(self.predict_model_combo.currentData() or "yolo_labelme"),
+            model=model_name,
             source_path=source_path,
-            weights=self.predict_weights_combo.currentText().strip() or None,
+            weights=effective_weights,
             conf=float(self.predict_conf_spin.value()),
             iou=float(self.predict_iou_spin.value()),
             imgsz=imgsz_val if imgsz_val > 0 else None,
@@ -1393,11 +1465,43 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
         dlg.raise_()
         dlg.activateWindow()
 
-    def closeEvent(self, event: Any) -> None:
+    def _retire_background_threads(self) -> None:
+        from annolid.gui.qt_threads import retire_thread
+
         self._elapsed_timer.stop()
         if hasattr(self, "_log_flush_timer"):
             self._log_flush_timer.stop()
-        if self._worker_thread is not None and self._worker_thread.isRunning():
+        self._pending_after_cleanup = None
+        self._run_pending_after_cleanup = False
+
+        if self._worker_thread is not None:
+            wt = self._worker_thread
+            ww = self._worker
+            wb = self._worker_bridge
+            self._worker_thread = None
+            self._worker = None
+            self._worker_bridge = None
+            if wt.isRunning():
+                self._cancel_active_task()
+            retire_thread(wt, ww, bridge=wb, wait_ms=2000)
+
+        if self._account_thread is not None:
+            at = self._account_thread
+            aw = self._account_worker
+            ab = self._account_bridge
+            self._account_thread = None
+            self._account_worker = None
+            self._account_bridge = None
+            retire_thread(at, aw, bridge=ab, wait_ms=500)
+
+    def _confirm_and_stop_before_close(self) -> bool:
+        if self._closed:
+            return True
+        if (
+            not self._close_confirmed
+            and self._worker_thread is not None
+            and self._worker_thread.isRunning()
+        ):
             reply = QtWidgets.QMessageBox.question(
                 self,
                 self.tr("Colab Task Running"),
@@ -1405,14 +1509,27 @@ class ColabStudioDialog(ColabStudioTabsMixin, QtWidgets.QDialog):
                 QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
             )
             if reply != QtWidgets.QMessageBox.Yes:
-                event.ignore()
-                return
-            self._cancel_active_task()
-            self._worker_thread.quit()
-            self._worker_thread.wait(2000)
-        if self._account_thread is not None and self._account_thread.isRunning():
-            self._account_thread.quit()
-            self._account_thread.wait(500)
+                return False
+            self._close_confirmed = True
+        self._closed = True
+        self._retire_background_threads()
+        return True
+
+    def reject(self) -> None:
+        if not self._confirm_and_stop_before_close():
+            return
+        super().reject()
+
+    def done(self, result: int) -> None:
+        if not self._closed:
+            self._closed = True
+            self._retire_background_threads()
+        super().done(result)
+
+    def closeEvent(self, event: Any) -> None:
+        if not self._confirm_and_stop_before_close():
+            event.ignore()
+            return
         super().closeEvent(event)
 
 

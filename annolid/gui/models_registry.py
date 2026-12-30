@@ -42,6 +42,7 @@ class ModelConfig:
     capability_key: str = ""
     description: str = ""
     status_provider: Optional[Callable[["ModelConfig"], str]] = None
+    task: str = ""
 
 
 _MODEL_REGISTRY_LOCK = RLock()
@@ -509,6 +510,23 @@ _YOLO_WEIGHT_EXTENSIONS: Tuple[str, ...] = (
     ".onnx",
     ".engine",
     ".mlpackage",
+    ".torchscript",
+    ".tflite",
+    ".pb",
+    ".mlmodel",
+    ".mnn",
+    ".rknn",
+    ".om",
+)
+
+_YOLO_EXPORT_DIR_SUFFIXES: Tuple[str, ...] = (
+    "_openvino_model",
+    "_ncnn_model",
+    "_saved_model",
+    "_paddle_model",
+    "_imx_model",
+    "_web_model",
+    "_edgetpu_model",
 )
 
 
@@ -731,7 +749,10 @@ def infer_model_family(
         return "sam"
 
     if (
-        wt_leaf.endswith(_YOLO_WEIGHT_EXTENSIONS)
+        (
+            wt_leaf.endswith(_YOLO_WEIGHT_EXTENSIONS)
+            or wt_leaf.endswith(_YOLO_EXPORT_DIR_SUFFIXES)
+        )
         and not any(kw in ident_leaf for kw in _NON_YOLO_FAMILY_KEYWORDS)
         and not any(kw in wt_leaf for kw in _NON_YOLO_FAMILY_KEYWORDS)
     ):
@@ -760,16 +781,12 @@ def get_runtime_model_registry(
 
 def is_realtime_compatible_model(model: ModelConfig) -> bool:
     """Return True for models supported by ``annolid.realtime.perception``."""
-    family = str(getattr(model, "family", "") or "").strip().lower()
-    if family in {"mediapipe", "yolo"}:
-        return True
-    identifier = str(model.identifier or "").strip().lower()
-    weight_file = str(model.weight_file or "").strip().lower()
-    if identifier.startswith("mediapipe_") or "mediapipe" in weight_file:
-        return True
-    if "yolo" in identifier or "yolo" in weight_file:
-        return True
-    return False
+    inferred = infer_model_family(
+        model.identifier,
+        model.weight_file,
+        config=model,
+    )
+    return inferred in {"mediapipe", "yolo"}
 
 
 def get_realtime_model_registry(
@@ -813,10 +830,13 @@ def validate_model_registry_entries(
         lowered = identifier.lower()
         if lowered:
             existing = seen_ids.get(lowered)
-            if existing is not None and existing != identifier:
-                errors.append(
-                    f"Duplicate model identifier (case-insensitive): '{identifier}' conflicts with '{existing}'."
-                )
+            if existing is not None:
+                if existing == identifier:
+                    errors.append(f"Duplicate model identifier: '{identifier}'.")
+                else:
+                    errors.append(
+                        f"Duplicate model identifier (case-insensitive): '{identifier}' conflicts with '{existing}'."
+                    )
             else:
                 seen_ids[lowered] = identifier
 

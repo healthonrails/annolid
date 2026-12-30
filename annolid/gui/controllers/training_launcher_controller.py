@@ -135,20 +135,10 @@ class TrainingLauncherController:
         if algo == "YOLO":
             if yolo_manager is None:
                 return
-            expected_task = yolo_manager._infer_expected_task(
-                yolo_model_file,
-                model_path=model_path,
-            )
-            data_config = yolo_manager.prepare_data_config(
-                config_file,
-                expected_task=expected_task,
-            )
-            if data_config is None:
-                return
             yolo_manager.start_training(
                 yolo_model_file=yolo_model_file,
                 model_path=model_path,
-                data_config_path=data_config,
+                data_config_path=config_file,
                 epochs=epochs,
                 image_size=image_size,
                 batch_size=batch_size,

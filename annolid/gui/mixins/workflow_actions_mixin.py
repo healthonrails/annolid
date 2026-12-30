@@ -469,7 +469,15 @@ class WorkflowActionsMixin:
     @QtCore.Slot(object)
     def _show_training_dashboard_for_training(self, payload: object) -> None:
         """Auto-open the training dashboard window when training starts."""
+        if isinstance(payload, dict) and payload.get("open_dashboard") is False:
+            return
+        was_open = getattr(self, "_training_dashboard_dialog", None) is not None
         dialog = self.open_training_dashboard(initial_tab="monitor")
+        sender_fn = getattr(self, "sender", None)
+        sender_obj = sender_fn() if callable(sender_fn) else None
+        registered_managers = getattr(dialog.dashboard, "_training_managers", ())
+        if was_open and sender_obj is not None and sender_obj in registered_managers:
+            return
         try:
             dialog.dashboard._on_training_started(payload)
         except (RuntimeError, ValueError, TypeError, AttributeError):

@@ -169,6 +169,24 @@ class TrainingDashboardWidget(
             self.tb_embed.cleanup()
         except Exception as exc:
             logger.debug("Failed cleaning up embedded TensorBoard widget: %s", exc)
+        for manager in list(self._training_managers):
+            started = getattr(manager, "training_started", None)
+            finished = getattr(manager, "training_finished", None)
+            if hasattr(started, "disconnect"):
+                try:
+                    started.disconnect(self._on_training_started)
+                except (RuntimeError, TypeError) as exc:
+                    logger.debug(
+                        "Failed disconnecting training_started signal: %s", exc
+                    )
+            if hasattr(finished, "disconnect"):
+                try:
+                    finished.disconnect(self._on_training_finished)
+                except (RuntimeError, TypeError) as exc:
+                    logger.debug(
+                        "Failed disconnecting training_finished signal: %s", exc
+                    )
+        self._training_managers.clear()
         self._tb_process = None
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
@@ -207,6 +225,8 @@ class TrainingDashboardWidget(
         step_unit: str = "iteration",
     ) -> None:
         """Track a CLI subprocess training job (e.g. Mask R-CNN, Keypoint R-CNN, YOLACT)."""
+        if self._cleaned_up:
+            return
         resolved = canonicalize_run_dir(Path(run_dir))
         key = str(resolved)
         state = TrainingRunState(
@@ -641,6 +661,8 @@ class TrainingDashboardWidget(
 
     @QtCore.Slot(object)
     def _on_training_started(self, payload: object) -> None:
+        if self._cleaned_up:
+            return
         if not isinstance(payload, dict):
             return
         run_dir = payload.get("run_dir")
@@ -669,6 +691,8 @@ class TrainingDashboardWidget(
 
     @QtCore.Slot(object)
     def _on_training_finished(self, payload: object) -> None:
+        if self._cleaned_up:
+            return
         if not isinstance(payload, dict):
             return
         run_dir = payload.get("run_dir")
@@ -766,11 +790,20 @@ class TrainingDashboardWidget(
         state = self._runs.get(key) if key else None
         if state is None or state.status != "running":
             return
-        if state.process is not None and state.process.poll() is None:
-            _terminate_process(state.process, grace_s=1.5)
-            state.status = "failed"
-            state.updated_at = time.time()
-            stopped_any = True
+        if state.process is not None:
+            rc = state.process.poll()
+            if rc is None:
+                _terminate_process(state.process, grace_s=1.5)
+                state.status = "failed"
+                state.updated_at = time.time()
+                stopped_any = True
+            else:
+                state.status = "finished" if rc == 0 else "failed"
+                state.updated_at = time.time()
+                self._stopping_keys.discard(key)
+                self.stop_training_btn.setEnabled(False)
+                self._refresh_active_table()
+                return
 
         if not stopped_any:
             running_managers = [
@@ -787,7 +820,12 @@ class TrainingDashboardWidget(
                 for manager in running_managers
                 if self._manager_matches_run(manager, state)
             ]
-            candidates = targeted if targeted else running_managers
+            known_task = str(state.task or "").strip().lower()
+            candidates = (
+                targeted
+                if (targeted or (known_task and known_task != "train"))
+                else running_managers
+            )
             for manager in candidates:
                 try:
                     if manager.stop_training():
@@ -1018,6 +1056,13 @@ class TrainingDashboardDialog(QtWidgets.QDialog):
 
     def select_run_dir(self, run_dir: Path | str) -> None:
         self.dashboard.select_run_dir(run_dir)
+
+    def done(self, result: int) -> None:
+        try:
+            self.dashboard.cleanup()
+        except Exception as exc:
+            logger.debug("Failed cleaning up TrainingDashboardWidget on done: %s", exc)
+        super().done(result)
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
         try:

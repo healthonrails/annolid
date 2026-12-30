@@ -1,4 +1,5 @@
 import shlex
+import shutil
 import threading
 import time
 from dataclasses import dataclass
@@ -18,16 +19,34 @@ from annolid.utils.logger import logger
 from annolid.utils.runs import allocate_run_dir, shared_runs_root
 from annolid.yolo import infer_yolo_task
 from annolid.yolo.dataset_prep import (
+    PreparedYOLODataset,
     YOLODatasetError,
     check_training_preflight,
     count_dataset_images,
     infer_flip_idx,
     prepare_yolo_dataset,
+    write_durable_yolo_yaml,
 )
 
 _RESERVED_OVERRIDE_KEYS = frozenset(
-    {"model", "data", "device", "plots", "project", "name", "resume"}
+    {
+        "model",
+        "data",
+        "device",
+        "plots",
+        "project",
+        "name",
+        "resume",
+        "epochs",
+        "imgsz",
+        "batch",
+        "exist_ok",
+    }
 )
+
+
+class _TrainingCancelled(RuntimeError):
+    """Sentinel raised when YOLO training is cancelled by the user."""
 
 
 @dataclass(frozen=True)
@@ -50,7 +69,10 @@ class YOLOTrainingManager(BaseTrainingManager):
     def __init__(self, window: QtWidgets.QMainWindow) -> None:
         super().__init__(window)
         self._temp_dataset_dirs: List[Path] = []
+        self._prepared_bundles: Dict[Path, PreparedYOLODataset] = {}
         self._active_jobs: List[Tuple[QtCore.QThread, FlexibleWorker, str]] = []
+        self._process_lock = threading.Lock()
+        self._active_process: Any = None
 
     # ------------------------------------------------------------------ #
     # Public API
@@ -84,6 +106,11 @@ class YOLOTrainingManager(BaseTrainingManager):
 
         self._temp_configs.extend(prepared.temp_configs)
         self._temp_dataset_dirs.extend(prepared.temp_dataset_dirs)
+        try:
+            key = prepared.data_yaml.expanduser().resolve()
+        except OSError:
+            key = prepared.data_yaml
+        self._prepared_bundles[key] = prepared
         return str(prepared.data_yaml)
 
     def start_training(
@@ -100,6 +127,7 @@ class YOLOTrainingManager(BaseTrainingManager):
         train_overrides: Optional[Dict[str, Any]],
         out_dir: Optional[str],
         resume: bool = False,
+        open_dashboard: bool = True,
     ) -> bool:
         """Launch YOLO training on a background thread."""
         if not str(data_config_path or "").strip():
@@ -109,6 +137,43 @@ class YOLOTrainingManager(BaseTrainingManager):
                 "Please select a YOLO data.yaml or COCO dataset folder before starting training.",
             )
             return False
+
+        if self._training_running:
+            QtWidgets.QMessageBox.warning(
+                self._window,
+                "Training In Progress",
+                "A YOLO training job is already running in the background.",
+            )
+            self._release_prepared_bundle(data_config_path)
+            return False
+
+        # Validate explicit local checkpoint paths before preparing datasets or allocating a run_dir.
+        if model_path:
+            model_candidate = Path(model_path).expanduser()
+            if not model_candidate.exists():
+                QtWidgets.QMessageBox.warning(
+                    self._window,
+                    "Checkpoint Not Found",
+                    f"Selected model checkpoint does not exist:\n{model_candidate}",
+                )
+                self._release_prepared_bundle(data_config_path)
+                return False
+        elif yolo_model_file:
+            raw_yolo = str(yolo_model_file).strip()
+            looks_like_path = (
+                "/" in raw_yolo
+                or "\\" in raw_yolo
+                or raw_yolo.startswith((".", "~"))
+                or Path(raw_yolo).is_absolute()
+            )
+            if looks_like_path and not Path(raw_yolo).expanduser().exists():
+                QtWidgets.QMessageBox.warning(
+                    self._window,
+                    "Weights Not Found",
+                    f"Selected YOLO weights path does not exist:\n{Path(raw_yolo).expanduser()}",
+                )
+                self._release_prepared_bundle(data_config_path)
+                return False
 
         expected_task = self._infer_expected_task(
             yolo_model_file,
@@ -125,15 +190,6 @@ class YOLOTrainingManager(BaseTrainingManager):
             data_config_path = prepared_cfg
         else:
             data_config_path = str(config_path)
-
-        if self._training_running:
-            QtWidgets.QMessageBox.warning(
-                self._window,
-                "Training In Progress",
-                "A YOLO training job is already running in the background.",
-            )
-            self._release_temp_config(data_config_path)
-            return False
 
         from annolid.yolo import resolve_weight_path, resolve_yolo_device
         from annolid.yolo.ultralytics_cli import (
@@ -152,7 +208,7 @@ class YOLOTrainingManager(BaseTrainingManager):
             plots=plots,
             expected_task=expected_task,
         ):
-            self._release_temp_config(data_config_path)
+            self._release_prepared_bundle(data_config_path)
             return False
 
         if expected_task == "pose":
@@ -161,7 +217,12 @@ class YOLOTrainingManager(BaseTrainingManager):
                     yaml.safe_load(Path(data_config_path).read_text(encoding="utf-8"))
                     or {}
                 )
-            except Exception:
+            except (OSError, yaml.YAMLError, ValueError, TypeError):
+                logger.debug(
+                    "Could not re-parse YOLO pose data config %s",
+                    data_config_path,
+                    exc_info=True,
+                )
                 payload = {}
             if not payload.get("kpt_shape"):
                 QtWidgets.QMessageBox.warning(
@@ -170,218 +231,350 @@ class YOLOTrainingManager(BaseTrainingManager):
                     "The selected YOLO pose model requires a dataset with 'kpt_shape'.\n\n"
                     "Choose a YOLO pose dataset or a COCO keypoints dataset.",
                 )
-                self._release_temp_config(data_config_path)
+                self._release_prepared_bundle(data_config_path)
                 return False
 
         model_label = Path(model_path or yolo_model_file).stem or "yolo"
         runs_root = (
             Path(out_dir).expanduser().resolve() if out_dir else shared_runs_root()
         )
-        run_dir = allocate_run_dir(
-            task="yolo",
-            model=model_label,
-            runs_root=runs_root,
-        )
-        run_rel = run_dir.relative_to(runs_root)
+        run_dir: Optional[Path] = None
+        if resume:
+            resume_raw = model_path or yolo_model_file
+            if resume_raw:
+                try:
+                    resume_ckpt = Path(resume_raw).expanduser().resolve()
+                except OSError:
+                    resume_ckpt = None
+                if (
+                    resume_ckpt is not None
+                    and resume_ckpt.is_file()
+                    and resume_ckpt.parent.name == "weights"
+                ):
+                    run_dir = resume_ckpt.parent.parent
+                    runs_root = run_dir.parent
+                    run_rel = Path(run_dir.name)
+        if run_dir is None:
+            run_dir = allocate_run_dir(
+                task="yolo",
+                model=model_label,
+                runs_root=runs_root,
+            )
+            run_rel = run_dir.relative_to(runs_root)
 
         self._training_running = True
         self._active_run_dir = run_dir
-        self._window.statusBar().showMessage(
-            self._window.tr("YOLO training started in the background...")
-        )
-        self._show_start_notification(run_dir=run_dir)
-        self.training_started.emit(
-            {
-                "task": "yolo",
-                "model": model_label,
-                "run_dir": str(run_dir),
-                "total_steps": int(epochs),
-                "step_unit": "epoch",
-            }
-        )
-
-        def train_task(*, stop_event=None):
-            chosen_model = model_path or yolo_model_file
-            if model_path:
-                model_candidate = Path(model_path).expanduser()
-                if not model_candidate.exists():
-                    raise RuntimeError(
-                        f"Selected model checkpoint does not exist:\n{model_candidate}"
-                    )
-                model_arg = str(model_candidate.resolve())
-            else:
-                weight_path = resolve_weight_path(yolo_model_file)
-                model_arg = ensure_parent_dir(str(weight_path))
-
-            run_dir.mkdir(parents=True, exist_ok=True)
-            log_path = run_dir / "train.log"
-
-            overrides: Dict[str, Any] = {}
-            if train_overrides:
-                for key, value in dict(train_overrides).items():
-                    if value is None:
-                        continue
-                    key_str = str(key).strip()
-                    if not key_str or key_str.lower() in _RESERVED_OVERRIDE_KEYS:
-                        continue
-                    overrides[key_str] = value
-
-            cmd = build_yolo_train_command(
-                model=str(model_arg),
-                data=str(Path(data_config_path).expanduser().resolve()),
-                epochs=int(epochs),
-                imgsz=int(image_size),
-                batch=int(batch_size),
-                device=resolved_device,
-                project=str(runs_root),
-                name=str(run_rel),
-                exist_ok=True,
-                plots=bool(plots),
-                workers=0,  # avoid multiprocessing when invoked from GUI threads
-                resume=bool(resume),
-                overrides=overrides,
+        started_emitted = False
+        thread: Optional[QtCore.QThread] = None
+        try:
+            self._window.statusBar().showMessage(
+                self._window.tr("YOLO training started in the background...")
             )
-
-            cmd_line = shlex.join(str(tok) for tok in cmd)
-            try:
-                (run_dir / "command.txt").write_text(cmd_line + "\n", encoding="utf-8")
-            except OSError:
-                logger.debug(
-                    "Failed writing YOLO training command.txt in %s",
-                    run_dir,
-                    exc_info=True,
-                )
-
-            from annolid.yolo.tensorboard_logging import YOLORunTensorBoardLogger
-
-            tb_logger = YOLORunTensorBoardLogger(run_dir=run_dir)
-            tb_logger.write_static_metadata(
-                command=cmd_line,
-                hparams={
-                    "model": str(model_arg),
-                    "data": str(Path(data_config_path).expanduser().resolve()),
-                    "epochs": int(epochs),
-                    "imgsz": int(image_size),
-                    "batch": int(batch_size),
-                    "device": str(resolved_device or ""),
-                    "plots": bool(plots),
-                    "resume": bool(resume),
-                    "run_dir": str(run_dir),
-                    "started_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
-                },
-            )
-
-            poll_stop = threading.Event()
-
-            def poll_loop() -> None:
-                while not poll_stop.is_set():
-                    try:
-                        tb_logger.poll_and_log_metrics()
-                        tb_logger.poll_and_log_images()
-                    except (OSError, RuntimeError, ValueError, TypeError, KeyError):
-                        logger.debug(
-                            "Failed polling YOLO TensorBoard metrics/images",
-                            exc_info=True,
-                        )
-                    poll_stop.wait(2.0)
-
-            poll_thread = threading.Thread(
-                target=poll_loop, name="annolid-yolo-tb-poll", daemon=True
-            )
-            poll_thread.start()
-
-            log_fh = None
-            try:
-                log_path.parent.mkdir(parents=True, exist_ok=True)
-                log_fh = log_path.open("a", encoding="utf-8")
-            except Exception:
-                log_fh = None
-
-            def sink(line: str) -> None:
-                line = line.rstrip("\n")
-                if line:
-                    logger.info("[yolo] %s", line)
-                tb_logger.record_output_line(line)
-                if log_fh is not None:
-                    try:
-                        log_fh.write(line + "\n")
-                        log_fh.flush()
-                    except (OSError, ValueError):
-                        logger.debug(
-                            "Failed writing YOLO training log line", exc_info=True
-                        )
-
-            try:
-                completed = run_yolo_cli(
-                    cmd,
-                    stop_event=stop_event,
-                    output_sink=sink,
-                )
-                if stop_event is not None and stop_event.is_set():
-                    tb_logger.poll_and_log_metrics()
-                    tb_logger.finalize(ok=False, error="Training cancelled by user.")
-                    raise RuntimeError("YOLO training cancelled by user.")
-                if completed.returncode != 0:
-                    raise RuntimeError(
-                        format_yolo_cli_error(
-                            completed,
-                            model=str(chosen_model),
-                            device=resolved_device,
-                        )
-                    )
-                tb_logger.poll_and_log_metrics()
-                tb_logger.finalize(ok=True)
-                ckpt = _locate_run_checkpoint(run_dir)
-                return _CLITrainingOutcome(
-                    save_dir=str(run_dir),
-                    best_weights=(str(ckpt) if ckpt is not None else None),
-                )
-            except Exception as exc:
-                tb_logger.finalize(ok=False, error=str(exc))
-                raise
-            finally:
-                poll_stop.set()
-                try:
-                    poll_thread.join(timeout=2.0)
-                except RuntimeError:
-                    logger.debug(
-                        "Failed joining YOLO TensorBoard polling thread", exc_info=True
-                    )
-                try:
-                    if log_fh is not None:
-                        log_fh.close()
-                except OSError:
-                    logger.debug(
-                        "Failed closing YOLO training log file handle", exc_info=True
-                    )
-                tb_logger.close()
-
-        worker = FlexibleWorker(train_task)
-        thread, bridge = attach_worker_to_thread(worker, owner=self)
-        self._active_jobs.append((thread, worker, data_config_path))
-        self._job_bridges[id(thread)] = bridge
-
-        def on_finished(outcome):
-            self._handle_finished(outcome, thread, worker, data_config_path)
-            save_dir = getattr(outcome, "save_dir", None)
-            best_weights = getattr(outcome, "best_weights", None)
-            self.training_finished.emit(
+            self._show_start_notification(run_dir=run_dir)
+            self.training_started.emit(
                 {
                     "task": "yolo",
                     "model": model_label,
-                    "run_dir": str(save_dir or run_dir),
-                    "best_weights": best_weights,
-                    "ok": not isinstance(outcome, Exception),
+                    "run_dir": str(run_dir),
+                    "total_steps": int(epochs),
+                    "step_unit": "epoch",
+                    "open_dashboard": bool(open_dashboard),
                 }
             )
+            started_emitted = True
 
-        bridge.connect(worker.finished_signal, on_finished, arity=1)
-        worker.finished_signal.connect(thread.quit, QtCore.Qt.DirectConnection)
-        thread.started.connect(worker.run, QtCore.Qt.QueuedConnection)
-        from annolid.gui.qt_threads import safe_single_shot
+            def _set_active_process(proc: Any) -> None:
+                with self._process_lock:
+                    self._active_process = proc
 
-        safe_single_shot(thread, 0, thread.start)
-        return True
+            def train_task(*, stop_event=None):
+                if stop_event is not None and stop_event.is_set():
+                    raise _TrainingCancelled("YOLO training cancelled by user.")
+
+                chosen_model = model_path or yolo_model_file
+                if model_path:
+                    model_candidate = Path(model_path).expanduser()
+                    if not model_candidate.exists():
+                        raise RuntimeError(
+                            f"Selected model checkpoint does not exist:\n{model_candidate}"
+                        )
+                    model_arg = str(model_candidate.resolve())
+                else:
+                    weight_path = resolve_weight_path(yolo_model_file)
+                    model_arg = ensure_parent_dir(str(weight_path))
+
+                run_dir.mkdir(parents=True, exist_ok=True)
+                log_path = run_dir / "train.log"
+
+                # Persist a durable copy of the resolved data.yaml inside run_dir when not
+                # pointing at an ephemeral COCO staging dir so `--resume` and post-training
+                # keypoint-name inference keep working after temp YAML cleanup.
+                data_arg_path = Path(data_config_path).expanduser().resolve()
+                bundle = self._prepared_bundles.get(data_arg_path)
+                if bundle is not None and not bundle.temp_dataset_dirs:
+                    try:
+                        data_arg_path = write_durable_yolo_yaml(
+                            bundle.data_cfg, run_dir / "resolved_data.yaml"
+                        )
+                    except OSError:
+                        logger.debug(
+                            "Failed writing durable resolved_data.yaml in %s",
+                            run_dir,
+                            exc_info=True,
+                        )
+
+                overrides: Dict[str, Any] = {}
+                workers_arg = 0
+                if train_overrides:
+                    for key, value in dict(train_overrides).items():
+                        if value is None:
+                            continue
+                        key_str = str(key).strip()
+                        if not key_str:
+                            continue
+                        key_low = key_str.lower()
+                        if key_low == "workers":
+                            try:
+                                workers_arg = max(0, int(value))
+                            except (TypeError, ValueError):
+                                workers_arg = 0
+                            continue
+                        if key_low in _RESERVED_OVERRIDE_KEYS:
+                            continue
+                        overrides[key_str] = value
+
+                cmd = build_yolo_train_command(
+                    model=str(model_arg),
+                    data=str(data_arg_path),
+                    epochs=int(epochs),
+                    imgsz=int(image_size),
+                    batch=int(batch_size),
+                    device=resolved_device,
+                    project=str(runs_root),
+                    name=str(run_rel),
+                    exist_ok=True,
+                    plots=bool(plots),
+                    workers=workers_arg,
+                    resume=bool(resume),
+                    overrides=overrides,
+                )
+
+                cmd_line = shlex.join(str(tok) for tok in cmd)
+                try:
+                    (run_dir / "command.txt").write_text(
+                        cmd_line + "\n", encoding="utf-8"
+                    )
+                except OSError:
+                    logger.debug(
+                        "Failed writing YOLO training command.txt in %s",
+                        run_dir,
+                        exc_info=True,
+                    )
+
+                from annolid.yolo.tensorboard_logging import YOLORunTensorBoardLogger
+
+                tb_logger = YOLORunTensorBoardLogger(run_dir=run_dir)
+                tb_logger.write_static_metadata(
+                    command=cmd_line,
+                    hparams={
+                        "model": str(model_arg),
+                        "data": str(data_arg_path),
+                        "epochs": int(epochs),
+                        "imgsz": int(image_size),
+                        "batch": int(batch_size),
+                        "workers": int(workers_arg),
+                        "device": str(resolved_device or ""),
+                        "plots": bool(plots),
+                        "resume": bool(resume),
+                        "run_dir": str(run_dir),
+                        "started_at": time.strftime(
+                            "%Y-%m-%d %H:%M:%S", time.localtime()
+                        ),
+                    },
+                )
+
+                poll_stop = threading.Event()
+
+                def poll_loop() -> None:
+                    while not poll_stop.is_set():
+                        try:
+                            tb_logger.poll_and_log_metrics()
+                            tb_logger.poll_and_log_images()
+                        except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+                            logger.debug(
+                                "Failed polling YOLO TensorBoard metrics/images",
+                                exc_info=True,
+                            )
+                        poll_stop.wait(2.0)
+
+                poll_thread = threading.Thread(
+                    target=poll_loop, name="annolid-yolo-tb-poll", daemon=True
+                )
+                poll_thread.start()
+
+                log_fh = None
+                try:
+                    log_path.parent.mkdir(parents=True, exist_ok=True)
+                    log_fh = log_path.open("a", encoding="utf-8")
+                except OSError:
+                    logger.debug(
+                        "Could not open YOLO training log file %s",
+                        log_path,
+                        exc_info=True,
+                    )
+                    log_fh = None
+
+                def sink(line: str) -> None:
+                    line = line.rstrip("\n")
+                    if line:
+                        logger.info("[yolo] %s", line)
+                    tb_logger.record_output_line(line)
+                    if log_fh is not None:
+                        try:
+                            log_fh.write(line + "\n")
+                            log_fh.flush()
+                        except (OSError, ValueError):
+                            logger.debug(
+                                "Failed writing YOLO training log line", exc_info=True
+                            )
+
+                def _stop_poller() -> None:
+                    poll_stop.set()
+                    if poll_thread.is_alive():
+                        try:
+                            poll_thread.join(timeout=2.0)
+                        except RuntimeError:
+                            logger.debug(
+                                "Failed joining YOLO TensorBoard polling thread",
+                                exc_info=True,
+                            )
+
+                try:
+                    try:
+                        completed = run_yolo_cli(
+                            cmd,
+                            stop_event=stop_event,
+                            output_sink=sink,
+                            process_callback=_set_active_process,
+                        )
+                    except RuntimeError as exc:
+                        if (
+                            stop_event is not None and stop_event.is_set()
+                        ) or "cancelled" in str(exc).lower():
+                            raise _TrainingCancelled(
+                                "YOLO training cancelled by user."
+                            ) from exc
+                        raise
+                    finally:
+                        _stop_poller()
+
+                    if stop_event is not None and stop_event.is_set():
+                        raise _TrainingCancelled("YOLO training cancelled by user.")
+
+                    if completed.returncode != 0:
+                        raise RuntimeError(
+                            format_yolo_cli_error(
+                                completed,
+                                model=str(chosen_model),
+                                device=resolved_device,
+                            )
+                        )
+                    tb_logger.poll_and_log_metrics()
+                    tb_logger.finalize(ok=True)
+                    ckpt = _locate_run_checkpoint(run_dir)
+                    return _CLITrainingOutcome(
+                        save_dir=str(run_dir),
+                        best_weights=(str(ckpt) if ckpt is not None else None),
+                    )
+                except _TrainingCancelled as exc:
+                    _stop_poller()
+                    tb_logger.poll_and_log_metrics()
+                    tb_logger.finalize(ok=False, error=str(exc))
+                    raise
+                except Exception as exc:
+                    _stop_poller()
+                    tb_logger.poll_and_log_metrics()
+                    tb_logger.finalize(ok=False, error=str(exc))
+                    raise
+                finally:
+                    _stop_poller()
+                    _set_active_process(None)
+                    try:
+                        if log_fh is not None:
+                            log_fh.close()
+                    except OSError:
+                        logger.debug(
+                            "Failed closing YOLO training log file handle",
+                            exc_info=True,
+                        )
+                    tb_logger.close()
+
+            worker = FlexibleWorker(train_task)
+            thread, bridge = attach_worker_to_thread(worker, owner=self)
+            self._active_jobs.append((thread, worker, data_config_path))
+            self._job_bridges[id(thread)] = bridge
+
+            def on_finished(outcome):
+                cancelled = (
+                    isinstance(outcome, _TrainingCancelled) or outcome == "Stopped"
+                )
+                failed = isinstance(outcome, Exception) and not cancelled
+                ok = not cancelled and not failed
+                save_dir = getattr(outcome, "save_dir", None)
+                best_weights = getattr(outcome, "best_weights", None)
+
+                # Reset state & notify listeners BEFORE showing any blocking modal dialog.
+                self._finalize_job_state(thread, data_config_path)
+                self.training_finished.emit(
+                    {
+                        "task": "yolo",
+                        "model": model_label,
+                        "run_dir": str(save_dir or run_dir),
+                        "best_weights": best_weights,
+                        "ok": ok,
+                        "cancelled": cancelled,
+                    }
+                )
+                self._handle_finished_ui(outcome, cancelled=cancelled)
+
+            bridge.connect(worker.finished_signal, on_finished, arity=1)
+            worker.finished_signal.connect(thread.quit, QtCore.Qt.DirectConnection)
+            thread.started.connect(worker.run, QtCore.Qt.QueuedConnection)
+            from annolid.gui.qt_threads import safe_single_shot
+
+            def _start_if_active() -> None:
+                if not any(job[0] is thread for job in self._active_jobs):
+                    return
+                if worker.is_stopped():
+                    retire_thread(thread, worker, bridge=bridge)
+                    on_finished(_TrainingCancelled("YOLO training cancelled by user."))
+                    return
+                thread.start()
+
+            safe_single_shot(thread, 0, _start_if_active)
+            return True
+        except Exception:
+            if thread is not None:
+                self._active_jobs = [
+                    job for job in self._active_jobs if job[0] is not thread
+                ]
+                self._job_bridges.pop(id(thread), None)
+            self._training_running = False
+            self._active_run_dir = None
+            self._close_start_notification()
+            self._release_prepared_bundle(data_config_path)
+            if started_emitted:
+                self.training_finished.emit(
+                    {
+                        "task": "yolo",
+                        "model": model_label,
+                        "run_dir": str(run_dir),
+                        "best_weights": None,
+                        "ok": False,
+                        "cancelled": False,
+                    }
+                )
+            raise
 
     def stop_training(self) -> bool:
         """Request graceful cancellation of the active YOLO training job."""
@@ -394,6 +587,19 @@ class YOLOTrainingManager(BaseTrainingManager):
                 stopped_any = True
             except Exception:
                 logger.debug("Could not signal YOLO worker stop.", exc_info=True)
+        with self._process_lock:
+            proc = self._active_process
+            proc_alive = proc is not None and proc.poll() is None
+        if proc_alive and proc is not None:
+            try:
+                from annolid.yolo.ultralytics_cli import _terminate_process_tree
+
+                _terminate_process_tree(proc)
+                stopped_any = True
+            except Exception:
+                logger.debug(
+                    "Could not terminate active YOLO subprocess", exc_info=True
+                )
         if stopped_any and self._window is not None:
             try:
                 self._window.statusBar().showMessage(
@@ -413,7 +619,7 @@ class YOLOTrainingManager(BaseTrainingManager):
         model_path: Optional[str],
     ) -> Optional[str]:
         inferred = infer_yolo_task(model_path, fallback_weight=yolo_model_file)
-        if inferred in {"pose", "seg", "obb", "cls"}:
+        if inferred in {"detect", "pose", "seg", "obb", "cls"}:
             return inferred
         return None
 
@@ -457,7 +663,29 @@ class YOLOTrainingManager(BaseTrainingManager):
         return count_dataset_images(entry)
 
     def cleanup(self) -> None:
-        """Stop running jobs and remove temporary config files."""
+        """Stop running jobs, terminate active subprocesses, and remove temp files."""
+        with self._process_lock:
+            proc = self._active_process
+            proc_alive = proc is not None and proc.poll() is None
+        if proc_alive and proc is not None:
+            try:
+                from annolid.yolo.ultralytics_cli import (
+                    _force_kill_process_tree,
+                    _terminate_process_tree,
+                )
+
+                _terminate_process_tree(proc)
+                if proc.poll() is None:
+                    try:
+                        proc.wait(timeout=2.0)
+                    except Exception:
+                        _force_kill_process_tree(proc)
+            except Exception:
+                logger.debug(
+                    "Failed stopping YOLO subprocess during cleanup", exc_info=True
+                )
+
+        all_retired = True
         while self._active_jobs:
             thread, worker, temp_config = self._active_jobs.pop()
             bridge = self._job_bridges.pop(id(thread), None)
@@ -467,16 +695,58 @@ class YOLOTrainingManager(BaseTrainingManager):
                 logger.debug(
                     "Failed signaling YOLO worker stop during cleanup", exc_info=True
                 )
-            retire_thread(thread, worker, bridge=bridge, wait_ms=2000)
-            if temp_config:
-                self._release_temp_config(temp_config)
+            retired = retire_thread(thread, worker, bridge=bridge, wait_ms=2500)
+            if retired is False:
+                all_retired = False
+            elif temp_config:
+                self._release_prepared_bundle(temp_config)
+
+        self._training_running = False
         self._active_run_dir = None
-        super().cleanup()
-        self._cleanup_temp_dataset_dirs()
+        if all_retired:
+            super().cleanup()
+            self._cleanup_temp_dataset_dirs()
 
     # ------------------------------------------------------------------ #
     # Internal helpers
     # ------------------------------------------------------------------ #
+    def _release_prepared_bundle(self, data_config_path: Optional[str]) -> None:
+        if not data_config_path:
+            return
+        try:
+            key = Path(data_config_path).expanduser().resolve()
+        except OSError:
+            key = Path(data_config_path)
+
+        bundle = self._prepared_bundles.pop(key, None)
+        if bundle is not None:
+            for cfg in list(bundle.temp_configs):
+                self._release_temp_config(str(cfg))
+            for ddir in list(bundle.temp_dataset_dirs):
+                if ddir in self._temp_dataset_dirs:
+                    self._temp_dataset_dirs.remove(ddir)
+                try:
+                    if ddir.exists():
+                        shutil.rmtree(ddir)
+                except OSError:
+                    logger.debug(
+                        "Could not remove temporary YOLO dataset dir: %s",
+                        ddir,
+                        exc_info=True,
+                    )
+            bundle.temp_configs.clear()
+            bundle.temp_dataset_dirs.clear()
+        else:
+            self._release_temp_config(data_config_path)
+
+    def _finalize_job_state(self, thread: QtCore.QThread, temp_config: str) -> None:
+        self._training_running = False
+        self._active_run_dir = None
+        self._active_jobs = [job for job in self._active_jobs if job[0] is not thread]
+        self._job_bridges.pop(id(thread), None)
+        self._release_prepared_bundle(temp_config)
+        self._close_start_notification()
+
     def _refresh_window_models(self) -> None:
         ai_mgr = getattr(self._window, "ai_model_manager", None)
         if ai_mgr is not None and hasattr(ai_mgr, "refresh"):
@@ -521,14 +791,23 @@ class YOLOTrainingManager(BaseTrainingManager):
         worker: FlexibleWorker,
         temp_config: str,
     ) -> None:
+        """Backward-compatible wrapper finalizing job state and displaying outcome UI."""
         del worker
-        self._training_running = False
-        self._active_run_dir = None
-        self._active_jobs = [job for job in self._active_jobs if job[0] is not thread]
-        self._job_bridges.pop(id(thread), None)
+        cancelled = isinstance(outcome, _TrainingCancelled) or outcome == "Stopped"
+        self._finalize_job_state(thread, temp_config)
+        self._handle_finished_ui(outcome, cancelled=cancelled)
 
-        self._release_temp_config(temp_config)
-        self._close_start_notification()
+    def _handle_finished_ui(self, outcome: Any, *, cancelled: bool = False) -> None:
+        if cancelled:
+            logger.info("YOLO training cancelled by user.")
+            if self._window is not None:
+                try:
+                    self._window.statusBar().showMessage(
+                        self._window.tr("YOLO training cancelled.")
+                    )
+                except (RuntimeError, TypeError, AttributeError):
+                    pass
+            return
 
         if isinstance(outcome, Exception):
             logger.error("YOLO training failed: %s", outcome)
@@ -605,12 +884,8 @@ class YOLOTrainingManager(BaseTrainingManager):
         while self._temp_dataset_dirs:
             dataset_dir = self._temp_dataset_dirs.pop()
             try:
-                for child in sorted(dataset_dir.rglob("*"), reverse=True):
-                    if child.is_file() or child.is_symlink():
-                        child.unlink(missing_ok=True)
-                    elif child.is_dir():
-                        child.rmdir()
-                dataset_dir.rmdir()
+                if dataset_dir.exists():
+                    shutil.rmtree(dataset_dir)
             except FileNotFoundError:
                 continue
             except Exception:
