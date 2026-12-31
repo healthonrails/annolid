@@ -916,17 +916,15 @@ def load_yolo_pose_spec(data_yaml: Path) -> YoloPoseDatasetSpec:
 
 
 def _safe_int(value: object) -> Optional[int]:
-    try:
-        return int(value)
-    except Exception:
-        return None
+    from annolid.utils.coerce import safe_int as _coerce_safe_int
+
+    return _coerce_safe_int(value, reject_bool=False)
 
 
 def _safe_float(value: object) -> Optional[float]:
-    try:
-        return float(value)
-    except Exception:
-        return None
+    from annolid.utils.coerce import safe_float as _coerce_safe_float
+
+    return _coerce_safe_float(value, finite_only=False, reject_bool=False)
 
 
 def _safe_bool(value: object, *, default: bool = False) -> bool:

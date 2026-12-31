@@ -7,6 +7,7 @@ from typing import Mapping, Sequence
 import cv2
 
 from annolid.utils.atomic_io import atomic_write_text
+from annolid.utils.video_probe import probe_video_metadata
 from annolid.utils.videos import (
     VIDEO_EXTENSIONS,
     collect_video_metadata,
@@ -32,22 +33,19 @@ def collect_video_metadata_for_paths(
     metadata_list: list[dict] = []
     for video_path in video_paths:
         path = Path(video_path)
-        cap = cv2.VideoCapture(str(path))
-        if not cap.isOpened():
+        meta = probe_video_metadata(path, cv2_module=cv2)
+        if meta is None:
             continue
-        try:
-            metadata_list.append(
-                {
-                    "video_name": path.name,
-                    "width": int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)),
-                    "height": int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)),
-                    "fps": cap.get(cv2.CAP_PROP_FPS),
-                    "frame_count": int(cap.get(cv2.CAP_PROP_FRAME_COUNT)),
-                    "codec": cap.get(cv2.CAP_PROP_FOURCC),
-                }
-            )
-        finally:
-            cap.release()
+        metadata_list.append(
+            {
+                "video_name": path.name,
+                "width": meta.width,
+                "height": meta.height,
+                "fps": meta.fps,
+                "frame_count": meta.frame_count,
+                "codec": meta.codec,
+            }
+        )
     return metadata_list
 
 

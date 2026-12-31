@@ -62,15 +62,9 @@ def strip_ansi(text: str) -> str:
 
 
 def _safe_float(val: Any) -> Optional[float]:
-    try:
-        if val is None:
-            return None
-        s = str(val).strip()
-        if not s:
-            return None
-        return float(s)
-    except Exception:
-        return None
+    from annolid.utils.coerce import safe_float as _coerce_safe_float
+
+    return _coerce_safe_float(val, finite_only=False, reject_bool=False)
 
 
 @dataclass

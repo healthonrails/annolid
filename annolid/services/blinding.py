@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import csv
 from dataclasses import dataclass
-from datetime import datetime, timezone
 import hashlib
 import io
 import json
@@ -21,6 +20,7 @@ import tempfile
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from annolid.utils.atomic_io import atomic_write_json, atomic_write_text
+from annolid.utils.coerce import utc_now_iso as _utc_now_iso
 
 __all__ = [
     "BlindingError",
@@ -37,10 +37,6 @@ __all__ = [
 
 class BlindingError(ValueError):
     """Raised when blinding manifests, keys, or metadata inputs are invalid."""
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
 
 
 def _write_private_json_atomic(path: Path, payload: Mapping[str, Any]) -> Path:

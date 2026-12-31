@@ -28,12 +28,9 @@ DEFAULT_DEPTH_CONFIG: dict[str, Any] = {
 
 
 def _safe_int(value: Any, default: int) -> int:
-    if value is None or isinstance(value, bool):
-        return int(default)
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return int(default)
+    from annolid.utils.coerce import safe_int as _coerce_safe_int
+
+    return _coerce_safe_int(value, int(default))
 
 
 class DepthSettingsDialog(QtWidgets.QDialog):

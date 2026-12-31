@@ -1259,19 +1259,16 @@ def _clean_str_list(raw: Any) -> list[str]:
 
 
 def _safe_int(value: Any, *, default: int) -> int:
-    try:
-        parsed = int(value)
-        return parsed if parsed >= 0 else default
-    except Exception:
-        return default
+    from annolid.utils.coerce import safe_int as _coerce_safe_int
+
+    parsed = _coerce_safe_int(value, None, reject_bool=False)
+    return parsed if parsed is not None and parsed >= 0 else default
 
 
 def _safe_float(value: Any, *, default: float) -> float:
-    try:
-        val = float(value)
-        return val if math.isfinite(val) else default
-    except Exception:
-        return default
+    from annolid.utils.coerce import safe_float as _coerce_safe_float
+
+    return _coerce_safe_float(value, default, reject_bool=False)
 
 
 def _clamp01(value: float) -> float:

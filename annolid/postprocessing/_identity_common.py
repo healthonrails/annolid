@@ -14,6 +14,7 @@ from annolid.utils.annotation_store import AnnotationStore, _record_to_labelme_p
 from annolid.utils.atomic_io import atomic_write_json
 from annolid.utils.bbox import bbox_area_xyxy, bbox_iou_xyxy
 from annolid.utils.body_part_shapes import is_body_part_shape_payload
+from annolid.utils.coerce import safe_float as _coerce_safe_float
 from annolid.utils.zone_shapes import is_zone_shape_payload
 
 
@@ -52,15 +53,7 @@ def is_truthy(value: Any) -> bool:
 
 def safe_float(value: Any) -> float | None:
     """Parse ``value`` as a finite float, rejecting booleans and NaN/Inf."""
-    if isinstance(value, bool) or value is None:
-        return None
-    try:
-        out = float(value)
-    except (TypeError, ValueError):
-        return None
-    if not math.isfinite(out):
-        return None
-    return out
+    return _coerce_safe_float(value)
 
 
 def coerce_id_like(raw_val: Any, canonical: str) -> Any:

@@ -284,13 +284,6 @@ def _draw_loss_curve_image(
 
 
 def _safe_float(value: object) -> Optional[float]:
-    try:
-        if value is None:
-            return None
-        s = str(value).strip()
-        if not s:
-            return None
-        v = float(s)
-        return v if math.isfinite(v) else None
-    except Exception:
-        return None
+    from annolid.utils.coerce import safe_float as _coerce_safe_float
+
+    return _coerce_safe_float(value, reject_bool=False)

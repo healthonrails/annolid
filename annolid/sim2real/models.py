@@ -7,6 +7,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, Optional
 
+from annolid.utils.coerce import utc_now_iso as _utc_now_iso
+
 SimSpecies = Literal["mouse", "rat", "fly"]
 SimTaskKind = Literal["yolo_seg", "yolo_pose", "yolo_detect"]
 SimExportLevel = Literal[
@@ -357,7 +359,7 @@ RAT_KEYPOINT_NAMES: tuple[str, ...] = (
 
 
 def utc_now_iso() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    return _utc_now_iso(timespec="seconds")
 
 
 def new_project_id(prefix: str = "sim2real") -> str:

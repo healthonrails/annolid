@@ -458,9 +458,13 @@ class BaseVideoFrameProcessor(ABC):
         end_i = start_i
 
         try:
-            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-            raw_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
-            fps = raw_fps if raw_fps > 0.0 else 30.0
+            from annolid.utils.video_probe import probe_capture_metadata
+
+            meta = probe_capture_metadata(
+                cap, self.video_path, default_fps=30.0, cv2_module=cv2
+            )
+            total_frames = meta.frame_count
+            fps = meta.fps
 
             unbounded_stream = total_frames <= 0 and int(end_frame) < 0
             if total_frames > 0:

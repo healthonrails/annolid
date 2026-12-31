@@ -77,24 +77,15 @@ _FFMPEG_FILTER_CACHE: dict[str, set[str]] = {}
 
 
 def _safe_float(val: Any, default: float = 0.0) -> float:
-    try:
-        text = str(val or "").strip()
-        if not text or text.upper() == "N/A":
-            return default
-        num = float(text)
-        return num if math.isfinite(num) else default
-    except (TypeError, ValueError):
-        return default
+    from annolid.utils.coerce import safe_float as _coerce_safe_float
+
+    return _coerce_safe_float(val, default, reject_bool=False)
 
 
 def _safe_int(val: Any, default: int = 0) -> int:
-    try:
-        text = str(val or "").strip()
-        if not text or text.upper() == "N/A":
-            return default
-        return int(float(text))
-    except (TypeError, ValueError):
-        return default
+    from annolid.utils.coerce import safe_int as _coerce_safe_int
+
+    return _coerce_safe_int(val, default, allow_float_str=True, reject_bool=False)
 
 
 def ffmpeg_available_filters(ffmpeg_bin: str | None = None) -> set[str]:

@@ -384,20 +384,15 @@ def _read_csv_rows(path: Path) -> list[dict[str, str]]:
 
 
 def _safe_float(value: object) -> Optional[float]:
-    try:
-        if value is None:
-            return None
-        text = str(value).strip()
-        if not text:
-            return None
-        return float(text)
-    except Exception:
-        return None
+    from annolid.utils.coerce import safe_float as _coerce_safe_float
+
+    return _coerce_safe_float(value, finite_only=False, reject_bool=False)
 
 
 def _safe_int(value: object) -> Optional[int]:
-    parsed = _safe_float(value)
-    return None if parsed is None else int(parsed)
+    from annolid.utils.coerce import safe_int as _coerce_safe_int
+
+    return _coerce_safe_int(value, allow_float_str=True, reject_bool=False)
 
 
 def _format_ci(

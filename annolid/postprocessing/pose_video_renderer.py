@@ -571,16 +571,17 @@ def render_pose_video(
     if not cap.isOpened():
         raise RuntimeError(f"Unable to open video: {vpath}")
 
-    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
-    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+    from annolid.utils.video_probe import probe_capture_metadata
+
+    meta = probe_capture_metadata(cap, vpath, default_fps=30.0, cv2_module=cv2)
+    width = meta.width
+    height = meta.height
     if width <= 0 or height <= 0:
         cap.release()
         raise RuntimeError(f"Invalid video dimensions ({width}x{height}) for: {vpath}")
-    src_fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
-    if not math.isfinite(src_fps) or src_fps <= 0.0:
-        src_fps = 30.0
+    src_fps = meta.fps
     out_fps = float(cfg.fps) if cfg.fps is not None and cfg.fps > 0 else src_fps
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    total_frames = meta.frame_count
 
     start_f = max(0, int(cfg.start_frame))
     req_end = (

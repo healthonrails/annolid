@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from annolid.utils.atomic_io import atomic_write_text
+from annolid.utils.coerce import (
+    safe_float as _coerce_safe_float,
+    safe_int as _coerce_safe_int,
+    utc_now_iso as _coerce_utc_now_iso,
+)
 
 from .common import (
     _normalize_allowed_read_roots,
@@ -19,7 +23,7 @@ _STATUS_ORDER = {"pass": 0, "warn": 1, "fail": 2}
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return _coerce_utc_now_iso(timespec="seconds")
 
 
 def _normalize_status(value: object) -> str:
@@ -41,17 +45,13 @@ def _merge_quality_status(*statuses: object) -> str:
 
 
 def _safe_int(value: object, default: int = 0) -> int:
-    try:
-        return int(value)
-    except Exception:
-        return int(default)
+    return _coerce_safe_int(value, int(default), reject_bool=False)
 
 
 def _safe_float(value: object, default: float = 0.0) -> float:
-    try:
-        return float(value)
-    except Exception:
-        return float(default)
+    return _coerce_safe_float(
+        value, float(default), finite_only=False, reject_bool=False
+    )
 
 
 def _validate_unit_interval(name: str, value: float) -> float:

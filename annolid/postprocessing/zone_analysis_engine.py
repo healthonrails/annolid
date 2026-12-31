@@ -61,10 +61,9 @@ def _safe_float(value: Any) -> float:
 
 
 def _safe_int(value: Any) -> int:
-    try:
-        return int(float(value))
-    except Exception:
-        return 0
+    from annolid.utils.coerce import safe_int as _coerce_safe_int
+
+    return _coerce_safe_int(value, 0, allow_float_str=True, reject_bool=False)
 
 
 def _zone_area(spec: ZoneShapeSpec) -> float:

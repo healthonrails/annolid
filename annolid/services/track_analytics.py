@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sys
 from typing import Any, Dict, List, Mapping, Optional
 
 from annolid.core.behavior.spec import ProjectSchema, load_behavior_spec
+from annolid.utils.coerce import utc_now_iso as _utc_now_iso
 from annolid.postprocessing.identity_governor import (
     FolderInspectionSummary,
     GovernorPolicy,
@@ -110,10 +110,6 @@ def _load_governor_policy(policy_path: Path | str) -> GovernorPolicy:
             f"Invalid governor policy '{resolved}': {'; '.join(validation.errors)}"
         )
     return GovernorPolicy.from_dict(payload)
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
 
 
 def run_track_qc(

@@ -26,15 +26,9 @@ logger = logging.getLogger(__name__)
 
 
 def _safe_int(value: object) -> Optional[int]:
-    try:
-        if value is None:
-            return None
-        s = str(value).strip()
-        if not s:
-            return None
-        return int(float(s))
-    except Exception:
-        return None
+    from annolid.utils.coerce import safe_int as _coerce_safe_int
+
+    return _coerce_safe_int(value, allow_float_str=True, reject_bool=False)
 
 
 def _safe_mtime_ns(path: Path) -> int:

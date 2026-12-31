@@ -22,6 +22,7 @@ from annolid.core.media.ffmpeg import (
 from annolid.core.media.video import get_video_fps
 from annolid.utils.atomic_io import atomic_write_text
 from annolid.utils.logger import logger
+from annolid.utils.video_probe import probe_video_metadata
 
 VIDEO_EXTENSIONS = (
     ".mp4",
@@ -331,17 +332,8 @@ def _is_windows_platform() -> bool:
 
 
 def _probe_video_duration_ms(video_path: str) -> int | None:
-    cap = cv2.VideoCapture(video_path)
-    if not cap.isOpened():
-        return None
-    try:
-        frame_count = float(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0.0)
-        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
-        if frame_count <= 0 or fps <= 0:
-            return None
-        return int((frame_count / fps) * 1000)
-    finally:
-        cap.release()
+    meta = probe_video_metadata(video_path, cv2_module=cv2)
+    return meta.duration_ms if meta is not None else None
 
 
 def extract_frames_with_opencv(video_path, output_dir=None, start_number=0, quality=95):
@@ -462,28 +454,18 @@ def collect_video_metadata(input_folder):
         input_path = str(input_path_obj)
         video_file = input_path_obj.name
 
-        cap = cv2.VideoCapture(input_path)
-
-        if not cap.isOpened():
+        meta = probe_video_metadata(input_path, cv2_module=cv2)
+        if meta is None:
             logger.info(f"Error opening video file: {video_file}")
             continue
 
-        try:
-            fps = cap.get(cv2.CAP_PROP_FPS)
-            frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-            width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-            height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-            codec = cap.get(cv2.CAP_PROP_FOURCC)
-        finally:
-            cap.release()
-
         metadata_entry = {
             "video_name": video_file,
-            "width": width,
-            "height": height,
-            "fps": fps,
-            "frame_count": frame_count,
-            "codec": codec,
+            "width": meta.width,
+            "height": meta.height,
+            "fps": meta.fps,
+            "frame_count": meta.frame_count,
+            "codec": meta.codec,
         }
 
         metadata.append(metadata_entry)
@@ -550,14 +532,11 @@ def _compute_even_scaled_dimensions(
         width = int(crop_w)
         height = int(crop_h)
     else:
-        cap = cv2.VideoCapture(video_path)
-        if not cap.isOpened():
+        meta = probe_video_metadata(video_path, cv2_module=cv2)
+        if meta is None:
             return None
-        try:
-            width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
-            height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
-        finally:
-            cap.release()
+        width = meta.width
+        height = meta.height
     if width <= 0 or height <= 0:
         return None
     out_w = max(2, int(round(width * float(scale))))

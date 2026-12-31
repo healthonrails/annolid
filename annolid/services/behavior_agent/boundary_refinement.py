@@ -1087,11 +1087,9 @@ def parse_behavior_segment_dicts(
 
 
 def _safe_float(value: Any, default: float) -> float:
-    try:
-        val = float(value)
-        return val if math.isfinite(val) else default
-    except Exception:
-        return default
+    from annolid.utils.coerce import safe_float as _coerce_safe_float
+
+    return _coerce_safe_float(value, default, reject_bool=False)
 
 
 __all__ = [

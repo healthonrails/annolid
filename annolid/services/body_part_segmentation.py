@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import asdict
-from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sys
@@ -15,16 +14,13 @@ from annolid.segmentation.body_parts import (
     InstanceBodyPartVideoProcessor,
 )
 from annolid.utils.atomic_io import atomic_write_json
+from annolid.utils.coerce import utc_now_iso as _utc_now_iso
 from annolid.version import get_version
 
 __all__ = [
     "run_body_part_segmentation",
     "run_body_part_segmentation_cli",
 ]
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
 
 
 def _load_skeleton_edges(

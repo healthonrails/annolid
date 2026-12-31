@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 import math
 import re
 from typing import Any, Dict, List, Mapping, Optional, Tuple
@@ -12,6 +11,7 @@ import numpy as np
 
 from annolid.annotation.pose_interop.model import PosePoint
 from annolid.postprocessing._identity_common import normalize_frame_bounds
+from annolid.utils.coerce import utc_now_iso as _utc_now_iso
 
 AUDIT_ACTION_CHOICES: Tuple[str, ...] = (
     "approve",
@@ -82,10 +82,6 @@ _RECOMMENDED_ACTION_BY_ISSUE: Dict[str, str] = {
     "mask_missing_pose": "check_missing_pose",
     "auto_id_switch": "spot_check_switch_boundary",
 }
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
 
 
 @dataclass(frozen=True)

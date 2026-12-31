@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import csv
-from datetime import datetime, timezone
 import io
 import json
 from pathlib import Path
@@ -29,6 +28,7 @@ from annolid.postprocessing.kinematics_stats import (
     write_kinematics_report_bundle,
 )
 from annolid.utils.atomic_io import atomic_write_json, atomic_write_text
+from annolid.utils.coerce import utc_now_iso as _utc_now_iso
 from annolid.version import get_version
 
 __all__ = [
@@ -46,10 +46,6 @@ __all__ = [
     "run_standalone_body_part_ethogram",
     "run_body_part_ethogram_cli",
 ]
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
 
 
 def run_kinematics_analysis(

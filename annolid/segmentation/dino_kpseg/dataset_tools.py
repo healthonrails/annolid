@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import random
 import re
 import shutil
@@ -72,13 +71,9 @@ def _issue_add(
 
 
 def _safe_float(token: str) -> Optional[float]:
-    try:
-        val = float(token)
-    except Exception:
-        return None
-    if math.isfinite(val):
-        return float(val)
-    return None
+    from annolid.utils.coerce import safe_float as _coerce_safe_float
+
+    return _coerce_safe_float(token, reject_bool=False)
 
 
 def _parse_yolo_pose_tokens(

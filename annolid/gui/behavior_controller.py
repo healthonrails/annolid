@@ -2154,9 +2154,6 @@ class BehaviorController:
 
 
 def _safe_float(value: Any) -> Optional[float]:
-    try:
-        if value is None:
-            return None
-        return float(value)
-    except (TypeError, ValueError):
-        return None
+    from annolid.utils.coerce import safe_float as _coerce_safe_float
+
+    return _coerce_safe_float(value, finite_only=False, reject_bool=False)

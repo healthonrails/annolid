@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 import json
 import math
 from pathlib import Path
@@ -13,6 +12,7 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 from annolid.annotation.keypoint_visibility import KeypointVisibility
 from annolid.annotation.pose_schema import default_keypoint_descriptions
 from annolid.utils.atomic_io import atomic_write_json
+from annolid.utils.coerce import utc_now_iso as _coerce_utc_now_iso
 from annolid.utils.llm_settings import normalize_reasoning_effort
 
 SESSION_FILENAME = "vlm_keypoint_draft_session.json"
@@ -823,7 +823,7 @@ class DisagreementCalibrationResult:
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return _coerce_utc_now_iso(timespec="seconds")
 
 
 def _check_cancelled(cancel_event: Optional[threading.Event]) -> None:

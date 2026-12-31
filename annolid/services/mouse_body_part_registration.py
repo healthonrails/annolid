@@ -12,7 +12,6 @@ actions, CLI commands, and Python scripting workflows:
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sys
@@ -27,6 +26,7 @@ from annolid.segmentation.ants_registration import (
     render_deformation_grid_rgb,
     render_part_overlay_rgb,
 )
+from annolid.utils.coerce import utc_now_iso as _utc_now_iso
 from annolid.segmentation.body_parts import (
     BodyPartSegmentationConfig,
     InstanceBodyPartSegmenter,
@@ -164,10 +164,6 @@ class FramePartEstimationResult:
     all_part_shapes: List[Dict[str, Any]]
     all_keypoint_shapes: List[Dict[str, Any]]
     summary: Dict[str, Any]
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
 
 
 def _build_full_frame_keypoints_from_result(

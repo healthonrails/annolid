@@ -2,19 +2,22 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
 from typing import Any
 
 from annolid.utils.atomic_io import atomic_write_text
+from annolid.utils.coerce import (
+    safe_float as _coerce_safe_float,
+    utc_now_iso as _coerce_utc_now_iso,
+)
 
 _VERIFY_STATUSES = ("verified", "suspicious", "hallucinated", "skipped")
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return _coerce_utc_now_iso(timespec="seconds")
 
 
 def _safe_name(text: str) -> str:
@@ -23,10 +26,9 @@ def _safe_name(text: str) -> str:
 
 
 def _safe_float(value: Any, default: float = 0.0) -> float:
-    try:
-        return float(value)
-    except Exception:
-        return float(default)
+    return _coerce_safe_float(
+        value, float(default), finite_only=False, reject_bool=False
+    )
 
 
 def classify_citation_status(

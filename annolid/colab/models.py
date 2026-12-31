@@ -9,6 +9,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, Optional
 
+from annolid.utils.coerce import utc_now_iso as _utc_now_iso
+
 logger = logging.getLogger(__name__)
 
 ColabBackendKind = Literal["auto", "cli", "api", "notebook"]
@@ -58,7 +60,7 @@ PREDICT_MODEL_CHOICES: tuple[str, ...] = (
 
 
 def utc_now_iso() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    return _utc_now_iso(timespec="seconds")
 
 
 def new_job_id(prefix: str = "colab") -> str:

@@ -260,11 +260,9 @@ class SpatiotemporalFeatureTable:
 
 
 def _safe_float(raw: Any, default: float = float("nan")) -> float:
-    try:
-        v = float(raw)
-        return v if math.isfinite(v) else default
-    except (TypeError, ValueError):
-        return default
+    from annolid.utils.coerce import safe_float as _coerce_safe_float
+
+    return _coerce_safe_float(raw, default, reject_bool=False)
 
 
 def _rolling_window_stats(

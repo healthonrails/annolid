@@ -300,12 +300,15 @@ def _sample_frames_with_metadata(
     if not cap.isOpened():
         raise ValueError(f"Unable to open video file: {source_path}")
     try:
-        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-        fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
-        if not math.isfinite(fps) or fps <= 0.1:
-            fps = 30.0
-        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
-        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+        from annolid.utils.video_probe import probe_capture_metadata
+
+        meta = probe_capture_metadata(
+            cap, source_path, default_fps=30.0, min_valid_fps=0.1, cv2_module=cv2
+        )
+        total = meta.frame_count
+        fps = meta.fps
+        width = meta.width
+        height = meta.height
 
         pool_target = (
             max(max_samples * 4, 72)

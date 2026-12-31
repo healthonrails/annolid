@@ -432,51 +432,50 @@ def extract_video_probe_summary(
     except Exception as exc:
         return {"ok": False, "error": f"OpenCV is unavailable: {exc}"}
 
-    cap = None
+    from annolid.utils.video_probe import (
+        open_video_capture,
+        probe_capture_metadata,
+        seek_capture_frame,
+    )
+
     try:
-        cap = cv2.VideoCapture(str(video_path))
-        if not cap.isOpened():
+        with open_video_capture(
+            video_path, raise_on_error=False, cv2_module=cv2
+        ) as cap:
+            if cap is None:
+                return {
+                    "ok": False,
+                    "error": f"Failed to open video: {video_path}",
+                    "path": str(video_path),
+                }
+            meta = probe_capture_metadata(cap, video_path, cv2_module=cv2)
+            extracted_path = ""
+            if extract_frame_to is not None:
+                target_idx = max(0, int(frame_index))
+                if target_idx > 0:
+                    seek_capture_frame(cap, target_idx, cv2_module=cv2)
+                ok_read, frame = cap.read()
+                if ok_read and frame is not None:
+                    out_file = Path(extract_frame_to).expanduser()
+                    out_file.parent.mkdir(parents=True, exist_ok=True)
+                    if cv2.imwrite(str(out_file), frame):
+                        extracted_path = str(out_file)
             return {
-                "ok": False,
-                "error": f"Failed to open video: {video_path}",
+                "ok": True,
                 "path": str(video_path),
+                "frame_count": meta.frame_count,
+                "fps": meta.fps,
+                "width": meta.width,
+                "height": meta.height,
+                "duration_sec": meta.duration_sec,
+                "extracted_frame_path": extracted_path,
             }
-        frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
-        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
-        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
-        duration_sec = (frame_count / fps) if (fps > 0 and frame_count > 0) else 0.0
-        extracted_path = ""
-        if extract_frame_to is not None:
-            target_idx = max(0, int(frame_index))
-            if target_idx > 0:
-                cap.set(cv2.CAP_PROP_POS_FRAMES, float(target_idx))
-            ok_read, frame = cap.read()
-            if ok_read and frame is not None:
-                out_file = Path(extract_frame_to).expanduser()
-                out_file.parent.mkdir(parents=True, exist_ok=True)
-                if cv2.imwrite(str(out_file), frame):
-                    extracted_path = str(out_file)
-        return {
-            "ok": True,
-            "path": str(video_path),
-            "frame_count": frame_count,
-            "fps": fps,
-            "width": width,
-            "height": height,
-            "duration_sec": duration_sec,
-            "extracted_frame_path": extracted_path,
-        }
     except Exception as exc:
         return {
             "ok": False,
             "path": str(video_path),
             "error": f"Video probe failed: {exc}",
         }
-    finally:
-        if cap is not None:
-            with contextlib.suppress(Exception):
-                cap.release()
 
 
 def inspect_image_attachment(

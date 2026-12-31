@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import csv
 from dataclasses import dataclass
-from datetime import datetime, timezone
 import html
 import json
 from pathlib import Path
@@ -13,6 +12,7 @@ import sys
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from annolid.behavior.cohort_reporting import write_behavior_excel_workbook
+from annolid.utils.coerce import utc_now_iso as _utc_now_iso
 from annolid.behavior.ethogram import render_ethogram_svg, render_time_budget_svg
 from annolid.behavior.time_budget import (
     _read_event_rows,
@@ -73,10 +73,6 @@ _PALETTE = (
 )
 
 _VIDEO_SUFFIXES = {".mp4", ".avi", ".mov", ".mkv", ".webm", ".m4v", ".mpg", ".mpeg"}
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
 
 
 @dataclass(frozen=True)

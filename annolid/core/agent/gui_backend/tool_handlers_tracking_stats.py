@@ -36,10 +36,9 @@ def _build_artifact_payload(artifacts) -> Dict[str, str]:
 
 
 def _safe_int(value: Any, default: int = 0) -> int:
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return int(default)
+    from annolid.utils.coerce import safe_int as _coerce_safe_int
+
+    return _coerce_safe_int(value, int(default), reject_bool=False)
 
 
 def _summarize_videos(dataframe: pd.DataFrame, top_k: int) -> list[dict[str, Any]]:

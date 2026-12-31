@@ -179,19 +179,16 @@ def parse_rle_mask(raw_mask: Any) -> Optional[dict[str, Any]]:
 
 def safe_float(value: Any) -> Optional[float]:
     """Convert ``value`` to a finite float, or return None."""
-    if value is None:
-        return None
-    try:
-        numeric = float(value)
-    except (TypeError, ValueError):
-        return None
-    return numeric if math.isfinite(numeric) else None
+    from annolid.utils.coerce import safe_float as _coerce_safe_float
+
+    return _coerce_safe_float(value, reject_bool=False)
 
 
 def safe_int(value: Any) -> Optional[int]:
     """Convert ``value`` to an int via ``safe_float``, or return None."""
-    numeric = safe_float(value)
-    return int(numeric) if numeric is not None else None
+    from annolid.utils.coerce import safe_int as _coerce_safe_int
+
+    return _coerce_safe_int(value, allow_float_str=True, reject_bool=False)
 
 
 def safe_label_str(value: Any) -> Optional[str]:

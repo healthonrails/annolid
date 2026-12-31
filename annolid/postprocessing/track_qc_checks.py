@@ -96,22 +96,15 @@ class InstanceObservation:
 
 
 def safe_float(value: Any) -> Optional[float]:
-    if value is None or value == "" or isinstance(value, bool):
-        return None
-    try:
-        out = float(value)
-    except (TypeError, ValueError):
-        return None
-    return out if math.isfinite(out) else None
+    from annolid.utils.coerce import safe_float as _coerce_safe_float
+
+    return _coerce_safe_float(value)
 
 
 def safe_int(value: Any) -> Optional[int]:
-    if value is None or value == "" or isinstance(value, bool):
-        return None
-    try:
-        return int(float(value))
-    except (TypeError, ValueError):
-        return None
+    from annolid.utils.coerce import safe_int as _coerce_safe_int
+
+    return _coerce_safe_int(value, allow_float_str=True)
 
 
 def extract_group_id_key(

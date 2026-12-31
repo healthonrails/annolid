@@ -75,10 +75,9 @@ def discover_tracking_stats_files(root_dir: Path) -> List[Path]:
 
 
 def _safe_int(value: Any, default: int = 0) -> int:
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return int(default)
+    from annolid.utils.coerce import safe_int as _coerce_safe_int
+
+    return _coerce_safe_int(value, int(default), reject_bool=False)
 
 
 def _load_tracking_stats(path: Path) -> Optional[Dict[str, Any]]:

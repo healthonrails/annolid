@@ -122,12 +122,15 @@ def _prepare_eval_clip(
     if not cap.isOpened():
         return source_path
     try:
-        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-        fps = float(cap.get(cv2.CAP_PROP_FPS) or 15.0)
-        if fps <= 0.1:
-            fps = 15.0
-        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
-        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+        from annolid.utils.video_probe import probe_capture_metadata
+
+        meta = probe_capture_metadata(
+            cap, source_path, default_fps=15.0, min_valid_fps=0.1, cv2_module=cv2
+        )
+        total = meta.frame_count
+        fps = meta.fps
+        width = meta.width
+        height = meta.height
 
         if 0 < total <= max_frames:
             return source_path

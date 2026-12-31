@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import csv
 import json
-import math
 import os
 import re
 import shlex
@@ -228,31 +227,15 @@ class DiscoveredRun:
 
 
 def safe_float(value: object) -> Optional[float]:
-    try:
-        if value is None:
-            return None
-        s = str(value).strip()
-        if not s:
-            return None
-        v = float(s)
-        return v if math.isfinite(v) else None
-    except Exception:
-        return None
+    from annolid.utils.coerce import safe_float as _coerce_safe_float
+
+    return _coerce_safe_float(value, reject_bool=False)
 
 
 def safe_int(value: object) -> Optional[int]:
-    try:
-        if value is None:
-            return None
-        s = str(value).strip()
-        if not s:
-            return None
-        v = float(s)
-        if not math.isfinite(v):
-            return None
-        return int(v)
-    except Exception:
-        return None
+    from annolid.utils.coerce import safe_int as _coerce_safe_int
+
+    return _coerce_safe_int(value, allow_float_str=True, reject_bool=False)
 
 
 def smooth_ema(values: Sequence[float], weight: float) -> Tuple[float, ...]:

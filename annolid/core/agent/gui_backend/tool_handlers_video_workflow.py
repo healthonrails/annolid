@@ -6,33 +6,17 @@ from typing import Any, Callable, Dict, Optional
 
 
 def _video_total_frames(path: Path) -> int:
-    try:
-        import cv2  # type: ignore
+    from annolid.utils.video_probe import probe_video_metadata
 
-        cap = cv2.VideoCapture(str(path))
-        if not cap.isOpened():
-            return 0
-        try:
-            return max(0, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0))
-        finally:
-            cap.release()
-    except Exception:
-        return 0
+    meta = probe_video_metadata(path)
+    return meta.frame_count if meta is not None else 0
 
 
 def _video_fps(path: Path) -> float:
-    try:
-        import cv2  # type: ignore
+    from annolid.utils.video_probe import probe_video_metadata
 
-        cap = cv2.VideoCapture(str(path))
-        if not cap.isOpened():
-            return 0.0
-        try:
-            return max(0.0, float(cap.get(cv2.CAP_PROP_FPS) or 0.0))
-        finally:
-            cap.release()
-    except Exception:
-        return 0.0
+    meta = probe_video_metadata(path)
+    return meta.fps if meta is not None else 0.0
 
 
 _ORIG_VIDEO_FPS = _video_fps
@@ -46,20 +30,12 @@ def _video_fps_and_total_frames(path: Path) -> tuple[float, int]:
         or _video_total_frames is not _ORIG_VIDEO_TOTAL_FRAMES
     ):
         return _video_fps(path), _video_total_frames(path)
-    try:
-        import cv2  # type: ignore
+    from annolid.utils.video_probe import probe_video_metadata
 
-        cap = cv2.VideoCapture(str(path))
-        if not cap.isOpened():
-            return 0.0, 0
-        try:
-            fps = max(0.0, float(cap.get(cv2.CAP_PROP_FPS) or 0.0))
-            total = max(0, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0))
-            return fps, total
-        finally:
-            cap.release()
-    except Exception:
+    meta = probe_video_metadata(path)
+    if meta is None:
         return 0.0, 0
+    return meta.fps, meta.frame_count
 
 
 def segment_track_video_tool(

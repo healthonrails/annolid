@@ -361,13 +361,9 @@ class CohortBehaviorReport:
 
 
 def _safe_float(value: Any) -> Optional[float]:
-    if value is None or value == "" or isinstance(value, bool):
-        return None
-    try:
-        out = float(value)
-    except (TypeError, ValueError):
-        return None
-    return out if math.isfinite(out) else None
+    from annolid.utils.coerce import safe_float as _coerce_safe_float
+
+    return _coerce_safe_float(value)
 
 
 def _match_header(

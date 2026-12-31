@@ -1229,17 +1229,15 @@ def _install_file(src: Path, dst: Path, *, mode: str) -> None:
 
 
 def _safe_int(value: Any) -> Optional[int]:
-    try:
-        return int(value)
-    except Exception:
-        return None
+    from annolid.utils.coerce import safe_int as _coerce_safe_int
+
+    return _coerce_safe_int(value, reject_bool=False)
 
 
 def _safe_float(value: Any) -> Optional[float]:
-    try:
-        return float(value)
-    except Exception:
-        return None
+    from annolid.utils.coerce import safe_float as _coerce_safe_float
+
+    return _coerce_safe_float(value, finite_only=False, reject_bool=False)
 
 
 def _safe_bool(value: Any, *, default: bool) -> bool:

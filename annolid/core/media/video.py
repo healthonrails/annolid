@@ -109,27 +109,20 @@ def get_video_fps(
     except Exception as exc:  # noqa: BLE001
         logger.warning("[get_video_fps] ffprobe failed for %s: %s", video_path, exc)
 
-    cap = None
+    from annolid.utils.video_probe import open_video_capture, probe_capture_metadata
+
     try:
-        cap = cv2.VideoCapture(video_path)
-        if cap.isOpened():
-            fps = cap.get(cv2.CAP_PROP_FPS)
-            if fps and fps > 0:
-                return round(float(fps), 2)
+        with open_video_capture(
+            video_path, raise_on_error=False, cv2_module=cv2
+        ) as cap:
+            if cap is not None:
+                meta = probe_capture_metadata(cap, video_path, cv2_module=cv2)
+                if meta.fps > 0.0:
+                    return round(float(meta.fps), 2)
     except Exception as exc:  # noqa: BLE001
         logger.warning(
             "[get_video_fps] OpenCV fallback failed for %s: %s", video_path, exc
         )
-    finally:
-        if cap is not None:
-            try:
-                cap.release()
-            except (cv2.error, OSError, RuntimeError, AttributeError):
-                logger.debug(
-                    "Failed to release OpenCV capture in get_video_fps for %s",
-                    video_path,
-                    exc_info=True,
-                )
 
     return None
 
