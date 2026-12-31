@@ -36,7 +36,7 @@ jobs:
       - name: Set up Python and uv environment
         uses: ./.github/actions/setup-uv-venv
         with:
-          python-version: "3.11"
+          python-version: "3.12"
           cache-dependency-glob: docs/requirements_mkdocs.txt
           cache-suffix: docs
 

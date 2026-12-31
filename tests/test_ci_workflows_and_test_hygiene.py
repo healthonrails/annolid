@@ -127,7 +127,17 @@ def test_ci_workflow_runs_parallel_lint_environment_build_and_docs_jobs() -> Non
     assert "scripts/check_distribution_artifacts.py" in env_runs
     assert "python -m twine check" in env_runs
 
-    build_runs = "\n".join(str(s.get("run") or "") for s in jobs["build"]["steps"])
+    build_steps = jobs["build"]["steps"]
+    build_setup = next(
+        s for s in build_steps if s.get("uses") == "./.github/actions/setup-uv-venv"
+    )
+    assert str((build_setup.get("with") or {}).get("python-version")) == "3.12"
+    base_test_step = next(
+        s for s in build_steps if s.get("name") == "Test with pytest (base)"
+    )
+    assert (base_test_step.get("env") or {}).get("COVERAGE_CORE") == "sysmon"
+
+    build_runs = "\n".join(str(s.get("run") or "") for s in build_steps)
     assert "pytest -o log_cli=false --durations=25" in build_runs
     assert "pytest-xdist" in build_runs
     assert "-n auto --dist loadfile" in build_runs

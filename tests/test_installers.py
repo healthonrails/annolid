@@ -167,7 +167,7 @@ def test_installer_python_future_version_falls_back_through_uv() -> None:
 
     assert "Python 3.16+" in bash_script
     assert "USE_UV_PYTHON=true" in bash_script
-    assert "Will use uv to create venv with Python 3.11" in bash_script
+    assert "Will use uv to create venv with Python 3.12" in bash_script
     assert "Python 3.16+" in powershell_script
     assert "$script:UseUvPython = $true" in powershell_script
     assert '$script:UvPythonVersion = "3.12"' in powershell_script
@@ -178,7 +178,7 @@ def test_installers_support_python_314_and_315_as_preferred_versions() -> None:
     powershell_script = (ROOT / "install.ps1").read_text(encoding="utf-8")
 
     assert (
-        'PREFERRED_VERSIONS=("3.11" "3.12" "3.13" "3.14" "3.15" "3.10")' in bash_script
+        'PREFERRED_VERSIONS=("3.12" "3.13" "3.11" "3.14" "3.15" "3.10")' in bash_script
     )
     assert '"$PYTHON_MINOR" -eq 14 || "$PYTHON_MINOR" -eq 15' in bash_script
 
@@ -296,7 +296,7 @@ def test_bash_check_python_accepts_315_and_falls_back_on_316(tmp_path: Path) -> 
     )
     assert res_316_uv.returncode == 0, res_316_uv.stderr
     assert "Annolid is not yet validated on Python 3.16+." in res_316_uv.stdout
-    assert "RESULT_VERSION=3.11" in res_316_uv.stdout
+    assert "RESULT_VERSION=3.12" in res_316_uv.stdout
     assert "RESULT_UV_PYTHON=true" in res_316_uv.stdout
 
     res_316_no_uv = _run_bash_check_python(
@@ -540,6 +540,6 @@ def test_bash_installer_conda_mode_uses_conda_forge_and_reuses_existing_env() ->
     assert "$CONDA_CMD env list" in create_block
     assert "Reusing existing Conda environment (annolid-env)" in create_block
     assert (
-        "$CONDA_CMD create -y -n annolid-env -c conda-forge --override-channels python=3.11 pip ffmpeg git"
+        "$CONDA_CMD create -y -n annolid-env -c conda-forge --override-channels python=3.12 pip ffmpeg git"
         in create_block
     )

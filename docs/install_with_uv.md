@@ -19,14 +19,14 @@ cd annolid
 ## 2. Create `.venv`
 
 ```bash
-uv venv .venv --python 3.11
+uv venv .venv --python 3.12
 source .venv/bin/activate
 ```
 
 On Windows PowerShell:
 
 ```powershell
-uv venv .venv --python 3.11
+uv venv .venv --python 3.12
 .venv\Scripts\Activate.ps1
 ```
 

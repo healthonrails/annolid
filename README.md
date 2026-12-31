@@ -108,7 +108,7 @@ See the [Getting Started guide](docs/getting_started.md) for a 20-minute walkthr
 
 ## Installation Options
 
-Annolid requires **Python 3.10 or newer** (Python 3.10–3.15 is supported for the core/GUI workflow; **Python 3.11 or 3.12** is recommended for shared lab workstations).
+Annolid requires **Python 3.10 or newer** (Python 3.10–3.15 is supported for the core/GUI workflow; **Python 3.12 or 3.13** is recommended for shared lab workstations).
 
 ### 1. Installer Profiles & On-Demand Runtime Management
 
@@ -172,7 +172,7 @@ ANNOLID_DATA_DIR=/path/to/videos docker compose -f docker/compose.yaml --profile
 ```bash
 git clone --recurse-submodules https://github.com/healthonrails/annolid.git
 cd annolid
-uv venv .venv --python 3.11
+uv venv .venv --python 3.12
 uv pip install --python .venv -e ".[gui]"
 ```
 

@@ -183,15 +183,15 @@ function Test-Python {
     $script:PythonVersion = $null
 
     $preferredCandidates = @(
-        @{ Command = "py"; Args = @("-3.11"); Version = "3.11" },
         @{ Command = "py"; Args = @("-3.12"); Version = "3.12" },
         @{ Command = "py"; Args = @("-3.13"); Version = "3.13" },
+        @{ Command = "py"; Args = @("-3.11"); Version = "3.11" },
         @{ Command = "py"; Args = @("-3.14"); Version = "3.14" },
         @{ Command = "py"; Args = @("-3.15"); Version = "3.15" },
         @{ Command = "py"; Args = @("-3.10"); Version = "3.10" },
-        @{ Command = "python3.11"; Args = @(); Version = "3.11" },
         @{ Command = "python3.12"; Args = @(); Version = "3.12" },
         @{ Command = "python3.13"; Args = @(); Version = "3.13" },
+        @{ Command = "python3.11"; Args = @(); Version = "3.11" },
         @{ Command = "python3.14"; Args = @(); Version = "3.14" },
         @{ Command = "python3.15"; Args = @(); Version = "3.15" },
         @{ Command = "python3.10"; Args = @(); Version = "3.10" }
@@ -251,7 +251,7 @@ function Test-Python {
         Write-Error-Msg "Python $PythonMinVersion or higher not found."
         Write-Host ""
         Write-Host "  Download from: https://www.python.org/downloads/"
-        Write-Host "  Or: winget install Python.Python.3.11"
+        Write-Host "  Or: winget install Python.Python.3.12"
         exit 1
     }
 
