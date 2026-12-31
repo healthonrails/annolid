@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, List, Optional
 
 from annolid.jobs.tracking_jobs import TrackingSegment
+from annolid.utils.devices import resolve_torch_device
 from annolid.utils.logger import logger
 
 
@@ -96,18 +97,14 @@ class TrackingSegmentController:
         return list(self._window._current_video_defined_segments)
 
     def get_tracking_device(self) -> Any:
-        try:
-            import torch
-        except ImportError:
-            torch = None
         config = getattr(self._window, "config", None) or {}
-        if config.get("use_cpu_only", False) or torch is None:
-            return "cpu" if torch is None else torch.device("cpu")
-        if torch.cuda.is_available():
-            return torch.device("cuda:0")
-        if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-            return torch.device("mps")
-        return torch.device("cpu")
+        requested = "cpu" if config.get("use_cpu_only", False) else "auto"
+        return resolve_torch_device(
+            requested,
+            allow_mps=True,
+            prefer_cuda_index=True,
+            fallback_str_without_torch=True,
+        )
 
     def set_tracking_ui_state(self, is_tracking: bool) -> None:
         video_file = getattr(self._window, "video_file", None)

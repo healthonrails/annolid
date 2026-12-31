@@ -182,12 +182,9 @@ def _save_depth_frames(
 
 
 def _safe_int(value: Optional[object]) -> Optional[int]:
-    if value is None:
-        return None
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
+    from annolid.utils.coerce import safe_int as _coerce_safe_int
+
+    return _coerce_safe_int(value, reject_bool=False)
 
 
 def _tracking_frame_json_path(results_dir: Path, frame_index: int) -> Path:
@@ -794,7 +791,9 @@ def run_video_depth_anything(
             result["point_cloud_ply"] = point_ply_paths
 
         if fp32 and device.type == "cuda":
-            torch.cuda.empty_cache()
+            from annolid.utils.devices import clear_device_cache
+
+            clear_device_cache(torch_module=torch, device=device)
         return result
 
     frames, actual_fps, frame_indices = _load_frames(
@@ -922,6 +921,8 @@ def run_video_depth_anything(
             result["point_cloud_ply"] = point_ply_paths
 
     if fp32 and device.type == "cuda":
-        torch.cuda.empty_cache()
+        from annolid.utils.devices import clear_device_cache
+
+        clear_device_cache(torch_module=torch, device=device)
 
     return result

@@ -10,7 +10,6 @@ and ``args.yaml`` / TensorBoard config serialization for
 from __future__ import annotations
 
 import copy
-import gc
 import hashlib
 import os
 from pathlib import Path
@@ -256,28 +255,14 @@ def is_oom_error(exc: BaseException) -> bool:
 
 
 def clear_device_cache(device_str: str) -> None:
-    try:
-        gc.collect()
-    except (OSError, RuntimeError):
-        logger.debug("gc.collect() failed while clearing device cache", exc_info=True)
-    if str(device_str).startswith("cuda"):
-        try:
-            torch.cuda.empty_cache()
-        except (AttributeError, RuntimeError):
-            logger.debug(
-                "Failed to clear CUDA cache for %s",
-                device_str,
-                exc_info=True,
-            )
-    if str(device_str).startswith("mps"):
-        try:
-            torch.mps.empty_cache()
-        except (AttributeError, RuntimeError):
-            logger.debug(
-                "Failed to clear MPS cache for %s",
-                device_str,
-                exc_info=True,
-            )
+    from annolid.utils.devices import clear_device_cache as _clear_device_cache
+
+    _clear_device_cache(
+        torch_module=torch,
+        device=device_str,
+        collect_gc=True,
+        require_available=False,
+    )
 
 
 def validate_pose_dataset_labels(

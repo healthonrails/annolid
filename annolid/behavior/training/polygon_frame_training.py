@@ -584,12 +584,9 @@ def main() -> None:
             ),
         )
 
-        if torch.cuda.is_available():
-            device = torch.device("cuda")
-        elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():  # type: ignore[attr-defined]
-            device = torch.device("mps")
-        else:
-            device = torch.device("cpu")
+        from annolid.utils.devices import resolve_torch_device
+
+        device = resolve_torch_device(allow_mps=True, torch_module=torch)
         logger.info(f"Using device: {device}")
 
         best_state = train_polygon_frame_classifier(

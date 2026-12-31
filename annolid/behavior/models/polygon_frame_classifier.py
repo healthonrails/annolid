@@ -840,12 +840,9 @@ def train_polygon_frame_classifier(
     model_config = model_config or ModelConfig()
     training_config = training_config or TrainingConfig()
     if device is None:
-        if torch.cuda.is_available():
-            device = torch.device("cuda")
-        elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():  # type: ignore[attr-defined]
-            device = torch.device("mps")
-        else:
-            device = torch.device("cpu")
+        from annolid.utils.devices import resolve_torch_device
+
+        device = resolve_torch_device(allow_mps=True, torch_module=torch)
 
     full_dataset = PolygonFrameDataset(
         train_csv,

@@ -462,35 +462,48 @@ class LLMChatAdapter(RuntimeModel):
         }
         if "think" in extra_body:
             payload["think"] = bool(extra_body.get("think"))
-        from urllib.parse import urlparse
+        from annolid.utils.safe_http import (
+            build_http_request,
+            read_bounded,
+            safe_urlopen,
+        )
 
         endpoint_url = f"{host.rstrip('/')}/api/chat"
-        parsed_endpoint = urlparse(endpoint_url)
-        if (
-            parsed_endpoint.scheme.lower() not in {"http", "https"}
-            or not parsed_endpoint.hostname
-        ):
-            raise RuntimeError(f"Unsupported Ollama endpoint URL: {endpoint_url!r}")
-        request = urllib.request.Request(  # noqa: S310 - scheme validated above
-            endpoint_url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
+        try:
+            request = build_http_request(
+                endpoint_url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+                allowed_schemes=("http", "https"),
+                allow_private=True,
+                allow_loopback=True,
+            )
+        except ValueError as exc:
+            raise RuntimeError(
+                f"Unsupported Ollama endpoint URL: {endpoint_url!r}"
+            ) from exc
         max_bytes = 32 * 1024 * 1024
         try:
-            with urllib.request.urlopen(request, timeout=120.0) as response:  # noqa: S310
-                try:
-                    raw = response.read(max_bytes + 1)
-                except TypeError:
-                    raw = response.read()
-                if len(raw) > max_bytes:
-                    raise RuntimeError(
-                        "Ollama native chat response exceeded size limit."
-                    )
-                return json.loads(raw.decode("utf-8"))
-        except (OSError, urllib.error.URLError, json.JSONDecodeError) as exc:
+            with safe_urlopen(
+                request,
+                timeout=120.0,
+                allowed_schemes=("http", "https"),
+                allow_private=True,
+                allow_loopback=True,
+                urlopen_func=urllib.request.urlopen,
+            ) as response:
+                raw = read_bounded(
+                    response, max_bytes, label="Ollama native chat response"
+                )
+        except ValueError as exc:
+            raise RuntimeError(f"Ollama native chat request blocked: {exc}") from exc
+        except (OSError, urllib.error.URLError) as exc:
             raise RuntimeError(f"Ollama native chat request failed: {exc}") from exc
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"Ollama native chat response invalid: {exc}") from exc
 
     def _resolve_annolid_system_prompt(self, *, task_hint: str = "") -> str:
         cached = str(self._annolid_system_prompt_cache or "").strip()

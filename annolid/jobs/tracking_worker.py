@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import gc
 import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Dict, List, Optional
@@ -154,32 +153,9 @@ class TrackingWorker(QThread):
             ):
                 processor.cutie_processor = None  # Let VP manage its Cutie instance
             del processor
-        gc.collect()
-        device_type = getattr(device, "type", str(device or "")).lower()
-        if device_type not in {"cuda", "mps"}:
-            return
-        try:
-            import torch
-        except ImportError:
-            return
-        if device_type == "cuda":
-            try:
-                torch.cuda.empty_cache()
-            except Exception as e:
-                self.logger.info(f"CUDA cache clearing failed: {e}")
-        elif (
-            device_type == "mps"
-            and hasattr(torch.backends, "mps")
-            and torch.backends.mps.is_available()
-            and hasattr(torch, "mps")
-            and hasattr(torch.mps, "empty_cache")
-        ):
-            try:
-                torch.mps.empty_cache()
-            except AttributeError:
-                self.logger.info(
-                    "MPS cache clearing not supported in this PyTorch version"
-                )
+        from annolid.utils.devices import clear_device_cache
+
+        clear_device_cache(device=device, collect_gc=True)
 
     # --- Interface for pred_worker (if used by processors) ---
 

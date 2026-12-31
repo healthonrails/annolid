@@ -19,6 +19,7 @@ from annolid.behavior.pipeline import (
     build_transform,
     load_classifier,
 )
+from annolid.utils.devices import resolve_torch_device
 
 logger = logging.getLogger(__name__)
 
@@ -70,16 +71,7 @@ def evaluate_behavior_classifier(
     num_workers: int = 0,
     plot_dir: str | None = None,
 ) -> dict[str, Any]:
-    if device:
-        device_t = torch.device(str(device))
-    else:
-        device_t = torch.device(
-            "cuda"
-            if torch.cuda.is_available()
-            else "mps"
-            if torch.backends.mps.is_available()
-            else "cpu"  # type: ignore[attr-defined]
-        )
+    device_t = resolve_torch_device(device, allow_mps=True, torch_module=torch)
 
     transform = build_transform(feature_backbone)
     dataset = _build_dataset(

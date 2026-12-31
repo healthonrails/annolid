@@ -223,6 +223,7 @@ def clear_device_cache(
     device: Any = None,
     *,
     collect_gc: bool = False,
+    require_available: bool = True,
 ) -> None:
     """Best-effort cache cleanup for CUDA/MPS backends."""
     if collect_gc:
@@ -243,17 +244,21 @@ def clear_device_cache(
 
     if not device_type or device_type.startswith("cuda"):
         try:
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            cuda = getattr(torch, "cuda", None)
+            if cuda is not None and hasattr(cuda, "empty_cache"):
+                if not require_available or cuda.is_available():
+                    cuda.empty_cache()
         except (RuntimeError, AttributeError, OSError):
-            logger.debug("Failed to empty PyTorch CUDA cache", exc_info=True)
+            logger.debug("Failed to clear CUDA cache", exc_info=True)
 
     if not device_type or device_type.startswith("mps"):
         try:
             mps_backend = getattr(getattr(torch, "backends", None), "mps", None)
             mps = getattr(torch, "mps", None)
-            if mps_backend is not None and mps_backend.is_available():
-                if mps is not None and hasattr(mps, "empty_cache"):
+            if mps is not None and hasattr(mps, "empty_cache"):
+                if not require_available or (
+                    mps_backend is not None and mps_backend.is_available()
+                ):
                     mps.empty_cache()
         except (RuntimeError, AttributeError, OSError):
-            logger.debug("Failed to empty PyTorch MPS cache", exc_info=True)
+            logger.debug("Failed to clear MPS cache", exc_info=True)

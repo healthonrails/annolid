@@ -25,7 +25,9 @@ def _resolve_dist_device():
         if backend == "nccl" and torch.cuda.is_available():
             return torch.device("cuda")
         return torch.device("cpu")
-    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    from annolid.utils.devices import resolve_torch_device
+
+    return resolve_torch_device(allow_mps=False, torch_module=torch)
 
 
 class SmoothedValue:

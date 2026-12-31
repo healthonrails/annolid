@@ -15,6 +15,7 @@ from annolid.behavior.pipeline import (
     build_classifier,
     build_transform,
 )
+from annolid.utils.devices import resolve_torch_device
 from annolid.utils.safe_torch_load import safe_torch_load
 
 # Configuration (Best practice: Move these to a separate configuration file or use command-line arguments)
@@ -256,7 +257,7 @@ def main():
     logger.addHandler(console_handler)
     logger.addHandler(file_handler)
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = resolve_torch_device(allow_mps=False, torch_module=torch)
     logger.info(f"Using device: {device}")
 
     transform = build_transform(args.feature_backbone)

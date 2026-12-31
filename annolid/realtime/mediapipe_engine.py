@@ -391,16 +391,18 @@ class MediaPipeEngine:
         local_path = cache_dir / model_name
 
         if not local_path.is_file():
+            from annolid.utils.safe_http import build_http_request, safe_urlopen
+
             url = self.MODEL_URLS[normalized_id]
-            parsed = urllib.parse.urlparse(str(url or "").strip())
-            if parsed.scheme.lower() != "https" or not parsed.hostname:
-                raise ValueError(f"Unsupported MediaPipe model URL: {url!r}")
-            logger.info("Downloading MediaPipe model from %s to %s", url, local_path)
-            max_download_bytes = 256 * 1024 * 1024
-            req = urllib.request.Request(  # noqa: S310 - scheme validated above
+            req = build_http_request(
                 url,
                 headers={"User-Agent": "Annolid-MediaPipe/1.0"},
+                allowed_schemes=("https",),
+                allow_private=False,
+                allow_loopback=False,
             )
+            logger.info("Downloading MediaPipe model from %s to %s", url, local_path)
+            max_download_bytes = 256 * 1024 * 1024
             tmp_path: Optional[Path] = None
             try:
                 with tempfile.NamedTemporaryFile(
@@ -411,7 +413,14 @@ class MediaPipeEngine:
                 ) as out_fh:
                     tmp_path = Path(out_fh.name)
                     downloaded = 0
-                    with urllib.request.urlopen(req, timeout=120.0) as resp:  # noqa: S310
+                    with safe_urlopen(
+                        req,
+                        timeout=120.0,
+                        allowed_schemes=("https",),
+                        allow_private=False,
+                        allow_loopback=False,
+                        urlopen_func=urllib.request.urlopen,
+                    ) as resp:
                         while True:
                             chunk = resp.read(1024 * 1024)
                             if not chunk:

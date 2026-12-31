@@ -485,30 +485,10 @@ class CutieMaskManager:
             return False
         self._core = None
         self._processor = None
+        from annolid.utils.devices import clear_device_cache
+
         torch = _lazy_torch()
-        mps_backend = getattr(getattr(torch, "backends", None), "mps", None)
-        if (
-            mps_backend is not None
-            and hasattr(mps_backend, "is_available")
-            and mps_backend.is_available()
-            and hasattr(torch, "mps")
-            and hasattr(torch.mps, "empty_cache")
-        ):
-            try:
-                torch.mps.empty_cache()
-            except (RuntimeError, AttributeError, OSError):
-                logger.debug(
-                    "Failed to empty PyTorch MPS cache during Cutie OOM fallback",
-                    exc_info=True,
-                )
-        if torch.cuda.is_available():
-            try:
-                torch.cuda.empty_cache()
-            except (RuntimeError, AttributeError, OSError):
-                logger.debug(
-                    "Failed to empty PyTorch CUDA cache during Cutie OOM fallback",
-                    exc_info=True,
-                )
+        clear_device_cache(torch_module=torch)
         logger.warning(
             "Cutie accelerator out of memory on %s (%s); migrating Cutie mask propagation to CPU.",
             prev_dev or "accelerator",

@@ -8,6 +8,8 @@ import torch
 import torchvision.models as models
 import torchvision.transforms as transforms
 
+from annolid.utils.devices import resolve_device_str
+
 
 class CLIPModel:
     """Wrapper class for OpenAI CLIP image and text feature extraction."""
@@ -22,7 +24,7 @@ class CLIPModel:
             ) from exc
 
         self._clip = clip
-        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.device = resolve_device_str(allow_mps=False, torch_module=torch)
         self.clip_model, self.clip_preprocess = clip.load(
             clip_version, device=self.device
         )

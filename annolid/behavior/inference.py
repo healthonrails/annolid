@@ -10,6 +10,7 @@ from annolid.behavior.pipeline import (
     build_transform,
     load_classifier,
 )
+from annolid.utils.devices import resolve_torch_device
 
 # Configuration
 VIDEO_FOLDER = "inference_videos"  # Folder with videos for inference
@@ -90,7 +91,7 @@ def main():
         level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s"
     )
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = resolve_torch_device(allow_mps=False, torch_module=torch)
     logger.info(f"Using device: {device}")
 
     transform = build_transform(args.feature_backbone)
