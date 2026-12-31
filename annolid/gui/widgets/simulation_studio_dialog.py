@@ -20,6 +20,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from qtpy import QtCore, QtGui, QtWidgets
 
+from annolid.gui.qt_threads import StudioTaskThread, retire_worker_thread
 from annolid.gui.widgets.simulation_studio_widgets import (
     EthogramTimelineWidget,
     SimulationPreviewWidget,
@@ -74,38 +75,7 @@ _TAB_KEY_TO_INDEX: Dict[str, int] = {
 }
 
 
-class _SimulationTaskWorker(QtCore.QThread):
-    """Background worker keeping Qt responsive with guaranteed error/cancel delivery."""
-
-    logLine = QtCore.Signal(str)
-    progressChanged = QtCore.Signal(int, str)
-    succeeded = QtCore.Signal(object)
-    failed = QtCore.Signal(object)
-
-    def __init__(
-        self,
-        fn: Callable[..., Any],
-        *,
-        cancel_event: Optional[threading.Event] = None,
-        parent: Optional[QtCore.QObject] = None,
-    ) -> None:
-        super().__init__(parent)
-        self._fn = fn
-        self._cancel_event = cancel_event or threading.Event()
-
-    def request_cancel(self) -> None:
-        self._cancel_event.set()
-
-    def run(self) -> None:
-        try:
-            result = self._fn(
-                log_callback=self.logLine.emit,
-                progress_callback=self.progressChanged.emit,
-                cancel_event=self._cancel_event,
-            )
-            self.succeeded.emit(result)
-        except Exception as exc:
-            self.failed.emit(exc)
+_SimulationTaskWorker = StudioTaskThread
 
 
 def _badge_style(state: str) -> str:
@@ -1871,16 +1841,16 @@ class SimulationStudioDialog(QtWidgets.QDialog):
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:  # noqa: N802
         for worker in list(self._active_workers):
-            try:
-                if worker.isRunning():
-                    worker.request_cancel()
-                    if not worker.wait(1500):
-                        worker.setParent(None)
-                        from annolid.gui.qt_threads import retire_thread
-
-                        retire_thread(worker, wait_ms=0, delete_later=True)
-            except RuntimeError:
-                pass
+            retire_worker_thread(
+                worker,
+                wait_ms=1500,
+                disconnect_signals=(
+                    "logLine",
+                    "progressChanged",
+                    "succeeded",
+                    "failed",
+                ),
+            )
         self._active_workers.clear()
         self._worker = None
         for proc in list(self._viewer_processes):

@@ -8,6 +8,7 @@ from typing import Any, Callable
 
 from qtpy import QtCore, QtWidgets
 
+from annolid.gui.controllers._binding import WindowControllerBase
 from annolid.gui.qt_threads import (
     anchor_thread,
     configure_worker_thread_stack,
@@ -204,27 +205,8 @@ class _Glitter2ExportBridge(QtCore.QObject):
         self._on_finished(result, error_message)
 
 
-class ExportWorkflowController:
+class ExportWorkflowController(WindowControllerBase):
     """Coordinate Quality Control LabelMe and Glitter2 NIX export workflows."""
-
-    def __init__(self, window: Any) -> None:
-        self._window = window
-
-    def _parent_widget(self) -> QtWidgets.QWidget | None:
-        return self._window if isinstance(self._window, QtWidgets.QWidget) else None
-
-    def _parent_qobject(self) -> QtCore.QObject | None:
-        return self._window if isinstance(self._window, QtCore.QObject) else None
-
-    def _win_method(self, name: str, fallback: Any) -> Any:
-        fn = getattr(self._window, name, None)
-        return fn if callable(fn) else fallback
-
-    def _show_status(self, message: str, timeout_ms: int) -> None:
-        status_bar_fn = getattr(self._window, "statusBar", None)
-        bar = status_bar_fn() if callable(status_bar_fn) else None
-        if bar is not None:
-            bar.showMessage(message, timeout_ms)
 
     def quality_control(self, *, async_export: bool = True) -> bool:
         from annolid.gui.widgets.quality_control_dialog import QualityControlDialog

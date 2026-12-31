@@ -9,28 +9,15 @@ from typing import Any
 from qtpy import QtWidgets
 from qtpy.QtCore import Qt
 
+from annolid.gui.controllers._binding import WindowControllerBase
 from annolid.utils.logger import logger
 from annolid.utils.zone_shapes import is_zone_shape_payload
 
 __all__ = ["ShapeCreationController"]
 
 
-class ShapeCreationController:
+class ShapeCreationController(WindowControllerBase):
     """Coordinate new-shape labeling, keypoint sequences, and overlapping-polygon ownership."""
-
-    def __init__(self, window: Any) -> None:
-        self._window = window
-
-    def _tr(self, text: str) -> str:
-        tr_fn = getattr(self._window, "tr", None)
-        return str(tr_fn(text)) if callable(tr_fn) else text
-
-    def _parent_widget(self) -> QtWidgets.QWidget | None:
-        return self._window if isinstance(self._window, QtWidgets.QWidget) else None
-
-    def _win_method(self, name: str, fallback: Any) -> Any:
-        fn = getattr(self._window, name, None)
-        return fn if callable(fn) else fallback
 
     def _active_editor(self) -> Any:
         fn = getattr(self._window, "_active_shape_editor", None)

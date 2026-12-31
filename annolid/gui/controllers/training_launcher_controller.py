@@ -8,10 +8,11 @@ from pathlib import Path
 import shlex
 import subprocess
 import threading
-from typing import Any, Optional
+from typing import Optional
 
 from qtpy import QtWidgets
 
+from annolid.gui.controllers._binding import WindowControllerBase
 from annolid.utils.runs import allocate_run_dir, shared_runs_root
 
 logger = logging.getLogger(__name__)
@@ -19,28 +20,8 @@ logger = logging.getLogger(__name__)
 __all__ = ["TrainingLauncherController"]
 
 
-class TrainingLauncherController:
+class TrainingLauncherController(WindowControllerBase):
     """Coordinate TrainModelDialog selection and monitored CLI/manager training launches."""
-
-    def __init__(self, window: Any) -> None:
-        self._window = window
-
-    def _tr(self, text: str) -> str:
-        tr_fn = getattr(self._window, "tr", None)
-        return str(tr_fn(text)) if callable(tr_fn) else text
-
-    def _parent_widget(self) -> QtWidgets.QWidget | None:
-        return self._window if isinstance(self._window, QtWidgets.QWidget) else None
-
-    def _win_method(self, name: str, fallback: Any) -> Any:
-        fn = getattr(self._window, name, None)
-        return fn if callable(fn) else fallback
-
-    def _show_status(self, message: str) -> None:
-        status_bar_fn = getattr(self._window, "statusBar", None)
-        bar = status_bar_fn() if callable(status_bar_fn) else None
-        if bar is not None:
-            bar.showMessage(message)
 
     def open_models_dialog(
         self,

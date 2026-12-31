@@ -11,6 +11,7 @@ from typing import Any
 
 from qtpy import QtCore
 
+from annolid.gui.controllers._binding import WindowControllerBase
 from annolid.gui.qt_threads import safe_single_shot
 from annolid.gui.widgets.video_slider import VideoSliderMark
 from annolid.infrastructure import AnnotationStore
@@ -19,29 +20,8 @@ from annolid.utils.logger import logger
 __all__ = ["PredictionFolderMonitorController"]
 
 
-class PredictionFolderMonitorController:
+class PredictionFolderMonitorController(WindowControllerBase):
     """Coordinate prediction stop lifecycle, progress bar updates, and folder/NDJSON polling."""
-
-    def __init__(self, window: Any) -> None:
-        self._window = window
-
-    def _parent_qobject(self) -> QtCore.QObject | None:
-        return self._window if isinstance(self._window, QtCore.QObject) else None
-
-    def _is_window_alive(self) -> bool:
-        win = self._window
-        if win is None:
-            return False
-        if isinstance(win, QtCore.QObject):
-            try:
-                win.objectName()
-            except RuntimeError:
-                return False
-        return True
-
-    def _win_method(self, name: str, fallback: Any) -> Any:
-        fn = getattr(self._window, name, None)
-        return fn if callable(fn) else fallback
 
     def _dispatch_to_gui_thread(self, callback: Any) -> bool:
         dispatch = getattr(self._window, "_dispatch_to_gui_thread", None)

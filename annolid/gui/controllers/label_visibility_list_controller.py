@@ -9,6 +9,7 @@ from typing import Any
 from qtpy import QtCore, QtGui, QtWidgets
 from qtpy.QtCore import Qt
 
+from annolid.gui.controllers._binding import WindowControllerBase
 from annolid.gui.polygon_tools import is_collapsed_polygon, restore_polygon_shape
 from annolid.gui.shape import Shape
 from annolid.gui.window_base import AnnolidLabelListItem
@@ -17,15 +18,8 @@ from annolid.utils.logger import logger
 __all__ = ["LabelVisibilityListController"]
 
 
-class LabelVisibilityListController:
+class LabelVisibilityListController(WindowControllerBase):
     """Coordinate batched shape visibility updates, label-list bindings, and file-list navigation."""
-
-    def __init__(self, window: Any) -> None:
-        self._window = window
-
-    def _win_method(self, name: str, fallback: Any) -> Any:
-        fn = getattr(self._window, name, None)
-        return fn if callable(fn) else fallback
 
     def cancel_pending_shape_visibility_apply(self) -> None:
         """Stop any queued deferred shape visibility timer and drop stale updates."""

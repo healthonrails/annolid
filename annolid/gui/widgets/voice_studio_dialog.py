@@ -13,7 +13,7 @@ from __future__ import annotations
 from pathlib import Path
 import contextlib
 import threading
-from typing import Any, Callable, List, Optional
+from typing import Any, Callable, Optional
 
 from qtpy import QtCore, QtGui, QtWidgets
 
@@ -76,9 +76,6 @@ class _VoiceJobWorker(QtCore.QObject):
             self.failed.emit(str(exc))
         finally:
             self.finished.emit()
-
-
-_RETIRING_VOICE_THREADS: List[QtCore.QThread] = []
 
 
 class VoiceStudioWidget(QtWidgets.QWidget):

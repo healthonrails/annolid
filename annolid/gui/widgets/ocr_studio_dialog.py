@@ -13,10 +13,9 @@ Provides a unified GUI workspace inside Annolid for:
 
 from __future__ import annotations
 
-import contextlib
 from pathlib import Path
 import threading
-from typing import Any, Callable, List, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 from qtpy import QtCore, QtGui, QtWidgets
 
@@ -85,7 +84,6 @@ class _OcrJobWorker(QtCore.QObject):
         self.progress.emit(int(step), int(total or 0), str(message))
 
 
-_RETIRING_OCR_THREADS: List[QtCore.QThread] = []
 _GUI_DISPLAY_ARTIFACTS = tuple(OCRIA_NANO_OCR_ARTIFACTS) + tuple(
     art for art in OCRIA_NANO_LAYOUT_ARTIFACTS if art.name == "tablenet.onnx"
 )
@@ -885,8 +883,6 @@ class OcrStudioWidget(QtWidgets.QWidget):
             self._job_worker = None
             self._job_bridge = None
             self._active_job_kind = ""
-        with contextlib.suppress(ValueError):
-            _RETIRING_OCR_THREADS.remove(thread)
 
     def _cancel_active_job(self) -> None:
         if self._job_worker is not None:

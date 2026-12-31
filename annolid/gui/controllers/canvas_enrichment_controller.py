@@ -10,6 +10,7 @@ from typing import Any
 
 from qtpy import QtCore, QtGui, QtWidgets
 
+from annolid.gui.controllers._binding import WindowControllerBase
 from annolid.gui.qt_threads import safe_single_shot
 from annolid.utils.image_adjustments import (
     apply_brightness_contrast_uint8,
@@ -24,43 +25,13 @@ from annolid.utils.qt2cv import (
 __all__ = ["CanvasEnrichmentController"]
 
 
-class CanvasEnrichmentController:
+class CanvasEnrichmentController(WindowControllerBase):
     """Coordinate canvas frame rendering, deferred annotation/overlay enrichment, and display adjustments."""
 
     DEFAULT_FIRST_FRAME_ENRICHMENT_DELAY_MS = 150
     DEFAULT_SCRUB_ENRICHMENT_DELAY_MS = 60
     DEFAULT_COLD_STORE_DEFER_BYTES = 4 * 1024 * 1024
     DEFAULT_COLD_STORE_FALLBACK_DELAY_MS = 1500
-
-    def __init__(self, window: Any) -> None:
-        self._window = window
-
-    def _parent_widget(self) -> QtWidgets.QWidget | None:
-        return self._window if isinstance(self._window, QtWidgets.QWidget) else None
-
-    def _is_window_alive(self) -> bool:
-        win = self._window
-        if win is None:
-            return False
-        if isinstance(win, QtCore.QObject):
-            try:
-                win.objectName()
-            except RuntimeError:
-                return False
-        return True
-
-    def _tr(self, text: str) -> str:
-        tr_fn = getattr(self._window, "tr", None)
-        if callable(tr_fn):
-            try:
-                return str(tr_fn(text))
-            except Exception:
-                logger.debug("Fallback translation for %r", text, exc_info=True)
-        return text
-
-    def _win_method(self, name: str, fallback: Any) -> Any:
-        fn = getattr(self._window, name, None)
-        return fn if callable(fn) else fallback
 
     def image_to_canvas(self, qimage: Any, filename: Any, frame_number: Any) -> None:
         win = self._window

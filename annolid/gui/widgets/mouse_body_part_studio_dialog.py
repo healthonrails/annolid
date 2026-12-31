@@ -18,13 +18,13 @@ Allows researchers with Cutie (or SAM/YOLO/manual) instance masks to:
 from __future__ import annotations
 
 from pathlib import Path
-import threading
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
 from qtpy import QtCore, QtGui, QtWidgets
 
+from annolid.gui.qt_threads import StudioTaskThread, retire_worker_thread
 from annolid.segmentation.mouse_3d_atlas import MOUSE_PART_COLORS_RGB
 from annolid.services.mouse_body_part_registration import (
     FramePartEstimationResult,
@@ -45,38 +45,7 @@ _PRESET_DESCRIPTIONS: Dict[str, str] = {
 }
 
 
-class _MousePartTaskWorker(QtCore.QThread):
-    """Background worker ensuring UI responsiveness and guaranteed cleanup."""
-
-    logLine = QtCore.Signal(str)
-    progressChanged = QtCore.Signal(int, str)
-    succeeded = QtCore.Signal(object)
-    failed = QtCore.Signal(object)
-
-    def __init__(
-        self,
-        fn: Callable[..., Any],
-        *,
-        cancel_event: Optional[threading.Event] = None,
-        parent: Optional[QtCore.QObject] = None,
-    ) -> None:
-        super().__init__(parent)
-        self._fn = fn
-        self._cancel_event = cancel_event or threading.Event()
-
-    def request_cancel(self) -> None:
-        self._cancel_event.set()
-
-    def run(self) -> None:
-        try:
-            result = self._fn(
-                log_callback=self.logLine.emit,
-                progress_callback=self.progressChanged.emit,
-                cancel_event=self._cancel_event,
-            )
-            self.succeeded.emit(result)
-        except Exception as exc:
-            self.failed.emit(exc)
+_MousePartTaskWorker = StudioTaskThread
 
 
 class _MorphNetCurveWidget(QtWidgets.QWidget):
@@ -1572,9 +1541,19 @@ class MouseBodyPartStudioDialog(QtWidgets.QDialog):
         self.tabs.setCurrentIndex(0)
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:  # noqa: N802
-        if self._worker is not None and self._worker.isRunning():
-            self._worker.request_cancel()
-            self._worker.wait(1500)
+        worker = self._worker
+        self._worker = None
+        if worker is not None:
+            retire_worker_thread(
+                worker,
+                wait_ms=1500,
+                disconnect_signals=(
+                    "logLine",
+                    "progressChanged",
+                    "succeeded",
+                    "failed",
+                ),
+            )
         super().closeEvent(event)
 
 

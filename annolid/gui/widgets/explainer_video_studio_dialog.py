@@ -26,7 +26,7 @@ import json
 from pathlib import Path
 import shlex
 import threading
-from typing import Any, Callable, List, Optional
+from typing import Any, Callable, Optional
 
 from qtpy import QtCore, QtGui, QtWidgets
 
@@ -46,7 +46,11 @@ from annolid.domain.explainer_video import (
     save_explainer_storyboard,
     validate_explainer_storyboard,
 )
-from annolid.gui.qt_threads import configure_worker_thread_stack
+from annolid.gui.qt_threads import (
+    GuiThreadBridge,
+    attach_worker_to_thread,
+    retire_thread,
+)
 from annolid.services.explainer_storyboard import (
     estimate_storyboard_timeline,
     render_explainer_storyboard,
@@ -384,9 +388,6 @@ class _ExplainerRenderWorker(QtCore.QObject):
             self.finished.emit()
 
 
-_RETIRING_EXPLAINER_THREADS: List[QtCore.QThread] = []
-
-
 class ExplainerVideoStudioWidget(QtWidgets.QWidget):
     """Unified 3Blue1Brown / Andrew Ng Explainer Storyboard, Live Preview & Render Studio."""
 
@@ -412,6 +413,7 @@ class ExplainerVideoStudioWidget(QtWidgets.QWidget):
 
         self._job_thread: Optional[QtCore.QThread] = None
         self._job_worker: Optional[_ExplainerRenderWorker] = None
+        self._job_bridge: Optional[GuiThreadBridge] = None
         self._last_output_dir: Optional[Path] = None
 
         self._build_ui()
@@ -1625,21 +1627,21 @@ class ExplainerVideoStudioWidget(QtWidgets.QWidget):
             )
 
         self._set_job_busy(True)
-        thread = QtCore.QThread()
-        configure_worker_thread_stack(thread)
         worker = _ExplainerRenderWorker(_work)
-        worker.moveToThread(thread)
+        thread, bridge = attach_worker_to_thread(
+            worker,
+            owner=self,
+            on_thread_finished=self._on_job_finished,
+        )
         thread.started.connect(worker.run)
-        worker.progress.connect(self._on_job_progress)
-        worker.succeeded.connect(self._on_job_succeeded)
-        worker.failed.connect(self._on_job_failed)
-        worker.finished.connect(thread.quit)
-        worker.finished.connect(self._on_job_finished)
-        thread.finished.connect(worker.deleteLater)
-        thread.finished.connect(thread.deleteLater)
+        bridge.connect(worker.progress, self._on_job_progress, arity=1)
+        bridge.connect(worker.succeeded, self._on_job_succeeded, arity=1)
+        bridge.connect(worker.failed, self._on_job_failed, arity=1)
+        worker.finished.connect(thread.quit, QtCore.Qt.DirectConnection)
 
         self._job_thread = thread
         self._job_worker = worker
+        self._job_bridge = bridge
         thread.start()
 
     def _cancel_active_job(self) -> None:
@@ -1667,15 +1669,9 @@ class ExplainerVideoStudioWidget(QtWidgets.QWidget):
         self.status_label.setText(f"Render failed: {err}")
 
     def _on_job_finished(self) -> None:
-        if self._job_thread is not None:
-            _RETIRING_EXPLAINER_THREADS.append(self._job_thread)
-            self._job_thread.finished.connect(
-                lambda t=self._job_thread: _RETIRING_EXPLAINER_THREADS.remove(t)
-                if t in _RETIRING_EXPLAINER_THREADS
-                else None
-            )
         self._job_thread = None
         self._job_worker = None
+        self._job_bridge = None
         self._set_job_busy(False)
 
     def select_tab(self, tab_name: str) -> None:
@@ -1686,8 +1682,16 @@ class ExplainerVideoStudioWidget(QtWidgets.QWidget):
     def shutdown(self) -> None:
         """Stop live preview playback and cancel any active background render job."""
         self._stop_preview_playback()
-        if self._job_worker is not None:
-            self._job_worker.cancel()
+        worker = self._job_worker
+        thread = self._job_thread
+        bridge = self._job_bridge
+        self._job_worker = None
+        self._job_thread = None
+        self._job_bridge = None
+        if worker is not None:
+            worker.cancel()
+        if thread is not None:
+            retire_thread(thread, worker, bridge=bridge, wait_ms=0)
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
         self.shutdown()

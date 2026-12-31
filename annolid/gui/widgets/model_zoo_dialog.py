@@ -6,7 +6,6 @@ pretrained weights without retraining or fine-tune with fewer annotated frames.
 
 from __future__ import annotations
 
-import contextlib
 import html
 from pathlib import Path
 import threading
@@ -17,7 +16,11 @@ from qtpy import QtCore, QtGui, QtWidgets
 from qtpy.QtCore import Qt, Signal
 
 from annolid.domain.model_zoo import ModelZooStatus
-from annolid.gui.qt_threads import configure_worker_thread_stack
+from annolid.gui.qt_threads import (
+    NamedTaskThread,
+    configure_worker_thread_stack,
+    retire_worker_thread,
+)
 from annolid.services.model_zoo import (
     DEFAULT_SHARED_DRIVE_FOLDER_URL,
     ModelDownloadResult,
@@ -52,9 +55,6 @@ def _open_local_folder(path: Path) -> bool:
     return bool(
         QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(path.resolve())))
     )
-
-
-_RETIRING_ZOO_WORKERS: List[QtCore.QThread] = []
 
 
 class _ModelZooDownloadWorker(QtCore.QThread):
@@ -104,29 +104,7 @@ class _ModelZooDownloadWorker(QtCore.QThread):
         self.progress.emit(int(bytes_done), total, str(message))
 
 
-class _ModelZooTaskWorker(QtCore.QThread):
-    """Background worker for local checkpoint install and shareable bundle export."""
-
-    succeeded = Signal(str, object)  # kind, result
-    failed = Signal(str, str)  # kind, error
-
-    def __init__(
-        self,
-        kind: str,
-        fn: Callable[[], Any],
-        *,
-        parent: Optional[QtCore.QObject] = None,
-    ) -> None:
-        super().__init__(parent)
-        configure_worker_thread_stack(self)
-        self._kind = str(kind)
-        self._fn = fn
-
-    def run(self) -> None:
-        try:
-            self.succeeded.emit(self._kind, self._fn())
-        except Exception as exc:
-            self.failed.emit(self._kind, str(exc))
+_ModelZooTaskWorker = NamedTaskThread
 
 
 class _InstallOrExportModelDialog(QtWidgets.QDialog):
@@ -890,7 +868,7 @@ class ModelZooDialog(QtWidgets.QDialog):
             return
         worker = _ModelZooTaskWorker(kind, fn, parent=self)
         self._task_worker = worker
-        worker.succeeded.connect(self._on_task_succeeded)
+        worker.finishedResult.connect(self._on_task_succeeded)
         worker.failed.connect(self._on_task_failed)
         worker.finished.connect(self._on_task_finished)
         self.install_local_btn.setEnabled(False)
@@ -1026,48 +1004,30 @@ class ModelZooDialog(QtWidgets.QDialog):
         self.progress_status.setText(f"Removed local copy of '{st.entry.id}'.")
         self.refresh_catalog()
 
-    def _retire_running_worker(self, worker: Optional[QtCore.QThread]) -> None:
-        if worker is None or not worker.isRunning():
-            return
-        worker.setParent(None)
-        _RETIRING_ZOO_WORKERS.append(worker)
-
-        def _drop(w: QtCore.QThread = worker) -> None:
-            with contextlib.suppress(ValueError):
-                _RETIRING_ZOO_WORKERS.remove(w)
-            with contextlib.suppress(Exception):
-                w.deleteLater()
-
-        with contextlib.suppress(Exception):
-            worker.finished.connect(_drop)
-
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:  # noqa: N802
         dl = self._download_worker
         self._download_worker = None
         if dl is not None:
-            for sig, slot in (
-                (dl.progress, self._on_download_progress),
-                (dl.succeeded, self._on_download_succeeded),
-                (dl.failed, self._on_download_failed),
-                (dl.finished, self._on_download_finished),
-            ):
-                with contextlib.suppress(Exception):
-                    sig.disconnect(slot)
-            if dl.isRunning():
-                dl.request_cancel()
-                if not dl.wait(1500):
-                    self._retire_running_worker(dl)
+            retire_worker_thread(
+                dl,
+                wait_ms=1500,
+                disconnect_pairs=(
+                    (dl.progress, self._on_download_progress),
+                    (dl.succeeded, self._on_download_succeeded),
+                    (dl.failed, self._on_download_failed),
+                    (dl.finished, self._on_download_finished),
+                ),
+            )
         task = self._task_worker
         self._task_worker = None
         if task is not None:
-            for sig, slot in (
-                (task.succeeded, self._on_task_succeeded),
-                (task.failed, self._on_task_failed),
-                (task.finished, self._on_task_finished),
-            ):
-                with contextlib.suppress(Exception):
-                    sig.disconnect(slot)
-            if task.isRunning():
-                if not task.wait(1500):
-                    self._retire_running_worker(task)
+            retire_worker_thread(
+                task,
+                wait_ms=1500,
+                disconnect_pairs=(
+                    (task.finishedResult, self._on_task_succeeded),
+                    (task.failed, self._on_task_failed),
+                    (task.finished, self._on_task_finished),
+                ),
+            )
         super().closeEvent(event)

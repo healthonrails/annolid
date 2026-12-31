@@ -8,36 +8,13 @@ from typing import Any
 from qtpy import QtCore, QtWidgets
 
 from annolid.annotation import labelme2csv
+from annolid.gui.controllers._binding import WindowControllerBase
 from annolid.gui.workers import FlexibleWorker
 from annolid.utils.logger import logger
 
 
-class CsvConversionController:
+class CsvConversionController(WindowControllerBase):
     """Coordinate queued background CSV export jobs and worker teardown."""
-
-    def __init__(self, window: Any) -> None:
-        self._window = window
-
-    def _parent_widget(self) -> QtWidgets.QWidget | None:
-        return self._window if isinstance(self._window, QtWidgets.QWidget) else None
-
-    def _parent_qobject(self) -> QtCore.QObject | None:
-        return self._window if isinstance(self._window, QtCore.QObject) else None
-
-    def _win_method(self, name: str, fallback: Any) -> Any:
-        fn = getattr(self._window, name, None)
-        return fn if callable(fn) else fallback
-
-    def _show_status_message(self, message: str, timeout_ms: int = 3000) -> None:
-        status_bar_fn = getattr(self._window, "statusBar", None)
-        if not callable(status_bar_fn):
-            return
-        try:
-            bar = status_bar_fn()
-            if bar is not None:
-                bar.showMessage(message, timeout_ms)
-        except (RuntimeError, AttributeError, TypeError):
-            logger.debug("Failed showing CSV status bar message", exc_info=True)
 
     def convert_json_to_tracked_csv(
         self,

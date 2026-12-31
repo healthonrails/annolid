@@ -14,6 +14,7 @@ from annolid.domain import (
     default_behavior_spec,
     load_behavior_spec,
 )
+from annolid.gui.controllers._binding import WindowControllerBase
 from annolid.services.project_workspace import (
     export_project_bundle,
     prune_missing_recent_entries,
@@ -134,27 +135,8 @@ class _ProjectExportBridge(QtCore.QObject):
         self._on_finished(ok, message)
 
 
-class ProjectLifecycleController:
+class ProjectLifecycleController(WindowControllerBase):
     """Coordinate project schema editing, project open/create/close, recent history, and export."""
-
-    def __init__(self, window: Any) -> None:
-        self._window = window
-
-    def _tr(self, text: str) -> str:
-        tr_fn = getattr(self._window, "tr", None)
-        return str(tr_fn(text)) if callable(tr_fn) else text
-
-    def _parent_widget(self) -> QtWidgets.QWidget | None:
-        return self._window if isinstance(self._window, QtWidgets.QWidget) else None
-
-    def _parent_qobject(self) -> QtCore.QObject | None:
-        return self._window if isinstance(self._window, QtCore.QObject) else None
-
-    def _show_status(self, message: str, timeout_ms: int) -> None:
-        status_bar_fn = getattr(self._window, "statusBar", None)
-        status_bar = status_bar_fn() if callable(status_bar_fn) else None
-        if status_bar is not None:
-            status_bar.showMessage(message, timeout_ms)
 
     def open_project_schema_dialog(self) -> None:
         """Open the schema editor dialog and persist changes."""

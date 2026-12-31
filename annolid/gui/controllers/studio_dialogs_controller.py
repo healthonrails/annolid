@@ -13,6 +13,7 @@ from annolid.domain import (
     default_behavior_spec,
     save_behavior_spec,
 )
+from annolid.gui.controllers._binding import WindowControllerBase
 from annolid.gui.keypoint_catalog import (
     extract_labels_from_uniq_label_list,
     merge_keypoint_lists,
@@ -22,18 +23,8 @@ from annolid.utils.logger import logger
 __all__ = ["StudioDialogsController"]
 
 
-class StudioDialogsController:
+class StudioDialogsController(WindowControllerBase):
     """Coordinate studio/workbench dialog lifecycles, timestamp annotation, and pose schemas."""
-
-    def __init__(self, window: Any) -> None:
-        self._window = window
-
-    def _tr(self, text: str) -> str:
-        tr_fn = getattr(self._window, "tr", None)
-        return str(tr_fn(text)) if callable(tr_fn) else text
-
-    def _parent_widget(self) -> QtWidgets.QWidget | None:
-        return self._window if isinstance(self._window, QtWidgets.QWidget) else None
 
     @staticmethod
     def _present_dialog(dialog: Any) -> None:

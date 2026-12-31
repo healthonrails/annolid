@@ -9,21 +9,13 @@ from typing import Any, Dict, Optional
 import numpy as np
 from qtpy import QtCore, QtWidgets
 
+from annolid.gui.controllers._binding import WindowControllerBase
+
 logger = logging.getLogger(__name__)
 
 
-class DepthSamProxyController:
+class DepthSamProxyController(WindowControllerBase):
     """Coordinate SAM3 session controls, SAM3D settings, and depth overlay proxies."""
-
-    def __init__(self, window: Any) -> None:
-        self._window = window
-
-    def _tr(self, text: str) -> str:
-        tr_fn = getattr(self._window, "tr", None)
-        return str(tr_fn(text)) if callable(tr_fn) else text
-
-    def _parent_widget(self) -> QtWidgets.QWidget | None:
-        return self._window if isinstance(self._window, QtWidgets.QWidget) else None
 
     def _ensure_manager(self, attr_name: str, ensure_method: str) -> Any:
         manager = getattr(self._window, attr_name, None)

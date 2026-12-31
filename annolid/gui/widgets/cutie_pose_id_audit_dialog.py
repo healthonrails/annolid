@@ -19,13 +19,12 @@ Provides:
 from __future__ import annotations
 
 from collections import OrderedDict
-import contextlib
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from qtpy import QtCore, QtGui, QtWidgets
 
-from annolid.gui.qt_threads import configure_worker_thread_stack
+from annolid.gui.qt_threads import NamedTaskThread, retire_worker_thread
 from annolid.gui.widgets._qc_ui_helpers import (
     SortableTableWidgetItem,
     apply_severity_style,
@@ -45,7 +44,6 @@ from annolid.postprocessing.cutie_pose_id_correction import (
     save_audit_decisions,
     write_cutie_pose_audit_report,
 )
-from annolid.utils.logger import logger
 
 __all__ = [
     "CutiePoseOverlayPreviewCanvas",
@@ -64,14 +62,9 @@ _PALETTE: Tuple[str, ...] = (
     "#a78bfa",  # violet
 )
 
-_RETIRING_AUDIT_WORKERS: List[QtCore.QThread] = []
 
-
-class _AuditBackgroundWorker(QtCore.QThread):
+class _AuditBackgroundWorker(NamedTaskThread):
     """Background worker so long multi-thousand-frame audits never block Qt."""
-
-    finishedResult = QtCore.Signal(str, object)
-    failed = QtCore.Signal(str, str)
 
     def __init__(
         self,
@@ -79,24 +72,13 @@ class _AuditBackgroundWorker(QtCore.QThread):
         fn: Callable[[], Any],
         parent: Optional[QtCore.QObject] = None,
     ) -> None:
-        super().__init__(parent)
-        configure_worker_thread_stack(self)
-        self._task_name = str(task_name)
-        self._fn = fn
-
-    def run(self) -> None:  # noqa: N802
-        try:
-            res = self._fn()
-        except Exception as exc:
-            logger.error(
-                "Cutie pose ID audit task '%s' failed: %s",
-                self._task_name,
-                exc,
-                exc_info=True,
-            )
-            self.failed.emit(self._task_name, str(exc))
-            return
-        self.finishedResult.emit(self._task_name, res)
+        super().__init__(
+            task_name,
+            fn,
+            parent=parent,
+            log_errors=True,
+            error_log_prefix="Cutie pose ID audit task",
+        )
 
 
 class CutiePoseOverlayPreviewCanvas(QtWidgets.QWidget):
@@ -1790,25 +1772,15 @@ class CutiePoseIDAuditWidget(QtWidgets.QWidget):
         self._active_worker = None
         if worker is None:
             return
-        for sig, slot in (
-            (worker.finishedResult, self._on_worker_finished),
-            (worker.failed, self._on_worker_failed),
-            (worker.finished, self._on_worker_cleanup),
-        ):
-            with contextlib.suppress(Exception):
-                sig.disconnect(slot)
-        if worker.isRunning() and not worker.wait(timeout_ms):
-            worker.setParent(None)
-            _RETIRING_AUDIT_WORKERS.append(worker)
-
-            def _drop(w: QtCore.QThread = worker) -> None:
-                with contextlib.suppress(ValueError):
-                    _RETIRING_AUDIT_WORKERS.remove(w)
-                with contextlib.suppress(Exception):
-                    w.deleteLater()
-
-            with contextlib.suppress(Exception):
-                worker.finished.connect(_drop)
+        retire_worker_thread(
+            worker,
+            wait_ms=timeout_ms,
+            disconnect_pairs=(
+                (worker.finishedResult, self._on_worker_finished),
+                (worker.failed, self._on_worker_failed),
+                (worker.finished, self._on_worker_cleanup),
+            ),
+        )
 
 
 class CutiePoseIDAuditDialog(QtWidgets.QDialog):

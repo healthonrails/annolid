@@ -11,6 +11,7 @@ from typing import Any
 from qtpy import QtWidgets
 
 from annolid.features.dino_models import resolve_dino_model_from_runtime
+from annolid.gui.controllers._binding import WindowControllerBase
 from annolid.gui.models_registry import PATCH_SIMILARITY_DEFAULT_MODEL
 from annolid.infrastructure.filesystem import (
     find_manual_labeled_json_files,
@@ -21,18 +22,8 @@ from annolid.utils.logger import logger
 __all__ = ["PredictionProcessorController"]
 
 
-class PredictionProcessorController:
+class PredictionProcessorController(WindowControllerBase):
     """Build video prediction/tracking processors and validate manual keypoint seeds."""
-
-    def __init__(self, window: Any) -> None:
-        self._window = window
-
-    def _tr(self, text: str) -> str:
-        tr_fn = getattr(self._window, "tr", None)
-        return str(tr_fn(text)) if callable(tr_fn) else text
-
-    def _parent_widget(self) -> QtWidgets.QWidget | None:
-        return self._window if isinstance(self._window, QtWidgets.QWidget) else None
 
     def requires_legacy_seed_shapes(
         self,

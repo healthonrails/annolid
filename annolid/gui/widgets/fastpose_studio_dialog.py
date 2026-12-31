@@ -19,7 +19,6 @@ Tabs:
 
 from __future__ import annotations
 
-import contextlib
 from pathlib import Path
 import threading
 from typing import Any, Callable, Dict, List, Optional
@@ -27,7 +26,10 @@ from typing import Any, Callable, Dict, List, Optional
 from qtpy import QtCore, QtGui, QtWidgets
 
 from annolid.annotation.pose_schema import find_pose_schema_in_dir
-from annolid.gui.qt_threads import configure_worker_thread_stack
+from annolid.gui.qt_threads import (
+    configure_worker_thread_stack,
+    retire_worker_thread,
+)
 from annolid.gui.widgets.fastpose_studio_tabs import (
     FastPoseStudioTabsMixin,
     _scroll_wrap,
@@ -1064,31 +1066,16 @@ class FastPoseStudioWidget(FastPoseStudioTabsMixin, QtWidgets.QWidget):
         self._active_worker = None
         if worker is None:
             return
-        for sig, slot in (
-            (worker.progressUpdated, self._on_worker_progress),
-            (worker.finishedResult, self._on_worker_finished),
-            (worker.failed, self._on_worker_failed),
-            (worker.finished, self._on_worker_cleanup),
-        ):
-            with contextlib.suppress(Exception):
-                sig.disconnect(slot)
-        if worker.isRunning():
-            worker.request_cancel()
-            if not worker.wait(timeout_ms):
-                worker.setParent(None)
-                _RETIRING_FASTPOSE_WORKERS.append(worker)
-
-                def _drop(w: QtCore.QThread = worker) -> None:
-                    with contextlib.suppress(ValueError):
-                        _RETIRING_FASTPOSE_WORKERS.remove(w)
-                    with contextlib.suppress(Exception):
-                        w.deleteLater()
-
-                with contextlib.suppress(Exception):
-                    worker.finished.connect(_drop)
-
-
-_RETIRING_FASTPOSE_WORKERS: List[QtCore.QThread] = []
+        retire_worker_thread(
+            worker,
+            wait_ms=timeout_ms,
+            disconnect_pairs=(
+                (worker.progressUpdated, self._on_worker_progress),
+                (worker.finishedResult, self._on_worker_finished),
+                (worker.failed, self._on_worker_failed),
+                (worker.finished, self._on_worker_cleanup),
+            ),
+        )
 
 
 class FastPoseStudioDialog(QtWidgets.QDialog):

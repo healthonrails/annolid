@@ -3,34 +3,18 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Optional
+from typing import Optional
 
 from qtpy import QtCore, QtWidgets
 
+from annolid.gui.controllers._binding import WindowControllerBase
 from annolid.utils.logger import logger
 
 __all__ = ["TrainingWizardController"]
 
 
-class TrainingWizardController:
+class TrainingWizardController(WindowControllerBase):
     """Coordinate guided training wizard launches and backend-specific training start."""
-
-    def __init__(self, window: Any) -> None:
-        self._window = window
-
-    def _tr(self, text: str) -> str:
-        tr_fn = getattr(self._window, "tr", None)
-        return str(tr_fn(text)) if callable(tr_fn) else text
-
-    def _show_status(self, message: str, timeout_ms: int) -> None:
-        status_bar_fn = getattr(self._window, "statusBar", None)
-        if callable(status_bar_fn):
-            bar = status_bar_fn()
-            if bar is not None and hasattr(bar, "showMessage"):
-                bar.showMessage(message, timeout_ms)
-
-    def _parent_widget(self) -> Optional[QtWidgets.QWidget]:
-        return self._window if isinstance(self._window, QtWidgets.QWidget) else None
 
     def open_training_wizard(
         self,

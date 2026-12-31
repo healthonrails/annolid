@@ -11,6 +11,7 @@ from typing import Any, Set
 from qtpy import QtCore, QtWidgets
 
 from annolid.annotation.negative_frames import discover_negative_frame_indices
+from annolid.gui.controllers._binding import WindowControllerBase
 from annolid.infrastructure import AnnotationStore, atomic_write_json
 from annolid.infrastructure.filesystem import get_frame_number_from_json
 from annolid.utils.logger import logger
@@ -18,18 +19,8 @@ from annolid.utils.logger import logger
 __all__ = ["PredictionPruningController"]
 
 
-class PredictionPruningController:
+class PredictionPruningController(WindowControllerBase):
     """Coordinate safe prediction deletion across JSON artifacts, AnnotationStore, and stats."""
-
-    def __init__(self, window: Any) -> None:
-        self._window = window
-
-    def _tr(self, text: str) -> str:
-        tr_fn = getattr(self._window, "tr", None)
-        return str(tr_fn(text)) if callable(tr_fn) else text
-
-    def _parent_widget(self) -> QtWidgets.QWidget | None:
-        return self._window if isinstance(self._window, QtWidgets.QWidget) else None
 
     @staticmethod
     def _scrub_behavior_records_before_prune(

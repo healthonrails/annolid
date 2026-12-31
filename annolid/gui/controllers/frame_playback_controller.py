@@ -8,38 +8,18 @@ from typing import Any, Optional
 
 from qtpy import QtCore, QtGui
 
+from annolid.gui.controllers._binding import WindowControllerBase
 from annolid.gui.shape import Shape
 from annolid.utils.logger import logger
 
 __all__ = ["FramePlaybackController"]
 
 
-class FramePlaybackController:
+class FramePlaybackController(WindowControllerBase):
     """Coordinate video frame stepping, scrub state, stale frame suppression, and side-panel sync."""
 
     DEFAULT_PLAYBACK_EMBEDDING_SYNC_STRIDE = 5
     DEFAULT_SEEK_STATUS_DELAY_MS = 250
-
-    def __init__(self, window: Any) -> None:
-        self._window = window
-
-    def _parent_qobject(self) -> QtCore.QObject | None:
-        return self._window if isinstance(self._window, QtCore.QObject) else None
-
-    def _is_window_alive(self) -> bool:
-        win = self._window
-        if win is None:
-            return False
-        if isinstance(win, QtCore.QObject):
-            try:
-                win.objectName()
-            except RuntimeError:
-                return False
-        return True
-
-    def _win_method(self, name: str, fallback: Any) -> Any:
-        fn = getattr(self._window, name, None)
-        return fn if callable(fn) else fallback
 
     def toggle_play(self) -> None:
         win = self._window

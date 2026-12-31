@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import threading
 import webbrowser
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -15,6 +14,7 @@ from annolid.colab import (
     ColabWorkflowService,
     SUPPORTED_ACCELERATORS,
 )
+from annolid.gui.qt_threads import StudioTaskThread, retire_worker_thread
 from annolid.gui.widgets.colab_dialog import (
     ColabSignInDialog,
     _ColabMetricsChartWidget,
@@ -40,36 +40,7 @@ from annolid.sim2real import (
 )
 
 
-class _Sim2RealWorker(QtCore.QThread):
-    logLine = QtCore.Signal(str)
-    progressChanged = QtCore.Signal(int, str)
-    succeeded = QtCore.Signal(object)
-    failed = QtCore.Signal(object)
-
-    def __init__(
-        self,
-        fn: Callable[..., Any],
-        *,
-        cancel_event: Optional[threading.Event] = None,
-        parent: Optional[QtCore.QObject] = None,
-    ) -> None:
-        super().__init__(parent)
-        self._fn = fn
-        self._cancel_event = cancel_event or threading.Event()
-
-    def request_cancel(self) -> None:
-        self._cancel_event.set()
-
-    def run(self) -> None:
-        try:
-            result = self._fn(
-                log_callback=self.logLine.emit,
-                progress_callback=self.progressChanged.emit,
-                cancel_event=self._cancel_event,
-            )
-            self.succeeded.emit(result)
-        except Exception as exc:
-            self.failed.emit(exc)
+_Sim2RealWorker = StudioTaskThread
 
 
 class Sim2RealStudioDialog(QtWidgets.QDialog):
@@ -742,18 +713,18 @@ class Sim2RealStudioDialog(QtWidgets.QDialog):
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:  # noqa: N802
         worker = self._worker
+        self._worker = None
         if worker is not None:
-            try:
-                if worker.isRunning():
-                    worker.request_cancel()
-                    if not worker.wait(1500):
-                        worker.setParent(None)
-                        from annolid.gui.qt_threads import retire_thread
-
-                        retire_thread(worker, wait_ms=0, delete_later=True)
-            except RuntimeError:
-                pass
-            self._worker = None
+            retire_worker_thread(
+                worker,
+                wait_ms=1500,
+                disconnect_signals=(
+                    "logLine",
+                    "progressChanged",
+                    "succeeded",
+                    "failed",
+                ),
+            )
         super().closeEvent(event)
 
     def _on_worker_log(self, line: str) -> None:

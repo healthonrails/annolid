@@ -9,6 +9,7 @@ from typing import Any, Callable
 
 from qtpy import QtCore, QtWidgets
 
+from annolid.gui.controllers._binding import WindowControllerBase
 from annolid.gui.flybody_support import (
     FLYBODY_GITHUB_URL,
     build_clone_flybody_command,
@@ -34,38 +35,8 @@ _LIVE_FLYBODY_EXAMPLE_SEED = 7
 _LIVE_FLYBODY_SUBPROCESS_TIMEOUT_SECONDS = 45.0
 
 
-class SimulationViewerController:
+class SimulationViewerController(WindowControllerBase):
     """Coordinate FlyBody/Rat NCAP status dialogs, live rollouts, install, and 3D simulation runs."""
-
-    def __init__(self, window: Any) -> None:
-        self._window = window
-
-    def _tr(self, text: str) -> str:
-        tr_fn = getattr(self._window, "tr", None)
-        return str(tr_fn(text)) if callable(tr_fn) else text
-
-    def _parent_widget(self) -> QtWidgets.QWidget | None:
-        return self._window if isinstance(self._window, QtWidgets.QWidget) else None
-
-    def _parent_qobject(self) -> QtCore.QObject | None:
-        return self._window if isinstance(self._window, QtCore.QObject) else None
-
-    def _win_method(self, name: str, fallback: Any) -> Any:
-        fn = getattr(self._window, name, None)
-        return fn if callable(fn) else fallback
-
-    def _show_status_message(self, message: str, timeout_ms: int = 4000) -> None:
-        status_bar_fn = getattr(self._window, "statusBar", None)
-        if not callable(status_bar_fn):
-            return
-        try:
-            bar = status_bar_fn()
-            if bar is not None:
-                bar.showMessage(message, timeout_ms)
-        except (AttributeError, RuntimeError, TypeError):
-            logger.debug(
-                "Failed showing simulation viewer status message", exc_info=True
-            )
 
     def start_live_flybody_example(self) -> None:
         self._win_method(

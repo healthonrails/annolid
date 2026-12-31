@@ -1,8 +1,10 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+import contextlib
 import inspect
 import logging
+import threading
 from typing import Any, TypeVar
 import weakref
 
@@ -415,6 +417,217 @@ def retire_thread(
     return True
 
 
+class CallableTaskThread(QtCore.QThread):
+    """Background ``QThread`` executing a zero-arg callable with ``succeeded``/``failed`` signals."""
+
+    succeeded = QtCore.Signal(object)
+    failed = QtCore.Signal(str)
+
+    def __init__(
+        self,
+        fn: Callable[[], Any],
+        parent: QtCore.QObject | None = None,
+        *,
+        stack_size: int = DEFAULT_WORKER_THREAD_STACK_SIZE,
+    ) -> None:
+        super().__init__(parent)
+        configure_worker_thread_stack(self, stack_size=stack_size)
+        self._fn = fn
+
+    def run(self) -> None:  # noqa: N802
+        try:
+            self.succeeded.emit(self._fn())
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class NamedTaskThread(QtCore.QThread):
+    """Background ``QThread`` executing a named zero-arg task with ``finishedResult``/``failed`` signals."""
+
+    finishedResult = QtCore.Signal(str, object)
+    failed = QtCore.Signal(str, str)
+
+    def __init__(
+        self,
+        task_name: str,
+        fn: Callable[[], Any],
+        parent: QtCore.QObject | None = None,
+        *,
+        log_errors: bool = False,
+        error_log_prefix: str = "Background task",
+        stack_size: int = DEFAULT_WORKER_THREAD_STACK_SIZE,
+    ) -> None:
+        super().__init__(parent)
+        configure_worker_thread_stack(self, stack_size=stack_size)
+        self._task_name = str(task_name)
+        self._fn = fn
+        self._log_errors = bool(log_errors)
+        self._error_log_prefix = str(error_log_prefix)
+
+    def run(self) -> None:  # noqa: N802
+        try:
+            result = self._fn()
+        except Exception as exc:
+            if self._log_errors:
+                logger.error(
+                    "%s '%s' failed: %s",
+                    self._error_log_prefix,
+                    self._task_name,
+                    exc,
+                    exc_info=True,
+                )
+            self.failed.emit(self._task_name, str(exc))
+            return
+        self.finishedResult.emit(self._task_name, result)
+
+
+class StudioTaskThread(QtCore.QThread):
+    """Background ``QThread`` for studio workflows with log, progress, and cancel support."""
+
+    logLine = QtCore.Signal(str)
+    progressChanged = QtCore.Signal(int, str)
+    succeeded = QtCore.Signal(object)
+    failed = QtCore.Signal(object)
+
+    def __init__(
+        self,
+        fn: Callable[..., Any],
+        *,
+        cancel_event: threading.Event | None = None,
+        parent: QtCore.QObject | None = None,
+        stack_size: int = DEFAULT_WORKER_THREAD_STACK_SIZE,
+    ) -> None:
+        super().__init__(parent)
+        configure_worker_thread_stack(self, stack_size=stack_size)
+        self._fn = fn
+        self._cancel_event = cancel_event or threading.Event()
+
+    @property
+    def cancel_event(self) -> threading.Event:
+        return self._cancel_event
+
+    def request_cancel(self) -> None:
+        self._cancel_event.set()
+
+    def run(self) -> None:  # noqa: N802
+        try:
+            result = self._fn(
+                log_callback=self.logLine.emit,
+                progress_callback=self.progressChanged.emit,
+                cancel_event=self._cancel_event,
+            )
+            self.succeeded.emit(result)
+        except Exception as exc:
+            self.failed.emit(exc)
+
+
+def retire_worker_thread(
+    worker: QtCore.QThread | None,
+    *,
+    wait_ms: int = 1500,
+    disconnect_pairs: Sequence[tuple[Any, Any]] = (),
+    disconnect_signals: Sequence[str] = (),
+    cancel: bool = True,
+    delete_later: bool = True,
+    error_context: str = "Failed stopping background worker thread",
+) -> bool:
+    """Disconnect signals, request cancellation, wait, and safely retire a QThread worker.
+
+    If ``worker`` is still running after ``wait_ms``, it is detached from its
+    Qt parent (``setParent(None)``) and anchored via :func:`anchor_thread`
+    until ``worker.finished`` fires on the GUI thread.
+
+    Returns ``True`` if the worker is no longer running (or ``None``), or
+    ``False`` if it is still draining in the background.
+    """
+    if worker is None:
+        return True
+
+    for sig, slot in disconnect_pairs:
+        if sig is not None:
+            with contextlib.suppress(Exception):
+                sig.disconnect(slot)
+
+    for sig_name in disconnect_signals:
+        sig = getattr(worker, sig_name, None)
+        if sig is not None:
+            with contextlib.suppress(Exception):
+                sig.disconnect()
+
+    is_running_fn = getattr(worker, "isRunning", None)
+    try:
+        is_running = bool(is_running_fn()) if callable(is_running_fn) else False
+    except RuntimeError:
+        logger.debug("%s", error_context, exc_info=True)
+        return True
+
+    if is_running:
+        if cancel:
+            for cancel_attr in ("request_cancel", "request_stop", "cancel"):
+                cancel_fn = getattr(worker, cancel_attr, None)
+                if callable(cancel_fn):
+                    try:
+                        cancel_fn()
+                    except RuntimeError:
+                        logger.debug("%s", error_context, exc_info=True)
+                    break
+        req_int = getattr(worker, "requestInterruption", None)
+        if callable(req_int):
+            try:
+                req_int()
+            except RuntimeError:
+                logger.debug("%s", error_context, exc_info=True)
+
+        if wait_ms > 0 and QtCore.QThread.currentThread() != worker:
+            wait_fn = getattr(worker, "wait", None)
+            if callable(wait_fn):
+                try:
+                    wait_fn(int(wait_ms))
+                except RuntimeError:
+                    logger.debug("%s", error_context, exc_info=True)
+                    return True
+
+        try:
+            still_running = bool(is_running_fn()) if callable(is_running_fn) else False
+        except RuntimeError:
+            logger.debug("%s", error_context, exc_info=True)
+            return True
+
+        if still_running:
+            set_parent = getattr(worker, "setParent", None)
+            if callable(set_parent):
+                with contextlib.suppress(RuntimeError):
+                    set_parent(None)
+            is_qt_thread = isinstance(worker, QtCore.QObject) and isinstance(
+                worker, QtCore.QThread
+            )
+            if is_qt_thread:
+                entry = anchor_thread(worker, delete_later=delete_later)
+                try:
+                    if callable(is_running_fn) and not is_running_fn():
+                        entry.cleanup()
+                        return True
+                except RuntimeError:
+                    entry.cleanup()
+                    return True
+            elif delete_later:
+                _safe_delete_later(worker)
+            return False
+
+    existing = _ANCHORED_BY_ID.get(id(worker))
+    if existing is not None and not existing._cleaned:
+        is_finished = getattr(worker, "isFinished", None)
+        try:
+            finished = bool(is_finished()) if callable(is_finished) else True
+        except RuntimeError:
+            finished = True
+        if not finished:
+            existing.cleanup()
+    elif delete_later:
+        _safe_delete_later(worker)
+    return True
+
+
 def safe_single_shot(
     owner: Any,
     delay_ms: int,
@@ -460,11 +673,15 @@ def safe_single_shot(
 
 
 __all__ = [
+    "CallableTaskThread",
     "DEFAULT_WORKER_THREAD_STACK_SIZE",
     "GuiThreadBridge",
+    "NamedTaskThread",
+    "StudioTaskThread",
     "anchor_thread",
     "attach_worker_to_thread",
     "configure_worker_thread_stack",
     "retire_thread",
+    "retire_worker_thread",
     "safe_single_shot",
 ]

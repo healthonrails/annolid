@@ -9,38 +9,14 @@ from typing import Any, Optional
 from qtpy import QtWidgets
 from qtpy.QtCore import Qt
 
+from annolid.gui.controllers._binding import WindowControllerBase
 from annolid.utils.logger import logger
 
 __all__ = ["BorisSyncController"]
 
 
-class BorisSyncController:
+class BorisSyncController(WindowControllerBase):
     """Coordinate BORIS project I/O, timestamp exports, and synchronized media/audio streams."""
-
-    def __init__(self, window: Any) -> None:
-        self._window = window
-
-    def _tr(self, text: str) -> str:
-        tr_fn = getattr(self._window, "tr", None)
-        return str(tr_fn(text)) if callable(tr_fn) else text
-
-    def _parent_widget(self) -> QtWidgets.QWidget | None:
-        return self._window if isinstance(self._window, QtWidgets.QWidget) else None
-
-    def _win_method(self, name: str, fallback: Any) -> Any:
-        fn = getattr(self._window, name, None)
-        return fn if callable(fn) else fallback
-
-    def _show_status_message(self, message: str, timeout_ms: int = 4000) -> None:
-        status_bar_fn = getattr(self._window, "statusBar", None)
-        if not callable(status_bar_fn):
-            return
-        try:
-            bar = status_bar_fn()
-            if bar is not None:
-                bar.showMessage(message, timeout_ms)
-        except (AttributeError, RuntimeError, TypeError):
-            logger.debug("Failed showing BORIS status bar message", exc_info=True)
 
     def _estimate_time(self, frame_number: int) -> Optional[float]:
         win = self._window

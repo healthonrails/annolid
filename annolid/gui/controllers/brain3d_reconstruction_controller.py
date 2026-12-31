@@ -20,6 +20,7 @@ from annolid.gui.brain_3d_model import (
     reslice_brain_model,
     store_brain_model_in_other_data,
 )
+from annolid.gui.controllers._binding import WindowControllerBase
 from annolid.gui.label_file import LabelFile as _DefaultLabelFile
 from annolid.gui.polygon_tools import polygon_identity_key
 from annolid.gui.status import post_window_status
@@ -29,24 +30,10 @@ from annolid.utils.logger import logger
 __all__ = ["Brain3dReconstructionController"]
 
 
-class Brain3dReconstructionController:
+class Brain3dReconstructionController(WindowControllerBase):
     """Coordinate Brain 3D model building, coronal reslicing, mesh previews, and region edits."""
 
     _DEFAULT_PENDING_REGION_ATTR = "_brain3d_pending_region_id"
-
-    def __init__(self, window: Any) -> None:
-        self._window = window
-
-    def _tr(self, text: str) -> str:
-        tr_fn = getattr(self._window, "tr", None)
-        return str(tr_fn(text)) if callable(tr_fn) else text
-
-    def _parent_widget(self) -> QtWidgets.QWidget | None:
-        return self._window if isinstance(self._window, QtWidgets.QWidget) else None
-
-    def _win_method(self, name: str, fallback: Any) -> Any:
-        fn = getattr(self._window, name, None)
-        return fn if callable(fn) else fallback
 
     def open_mesh_preview(self, _value: Any = False) -> bool:
         win = self._window

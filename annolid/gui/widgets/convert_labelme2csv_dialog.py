@@ -1,9 +1,8 @@
 from __future__ import annotations
 
-import contextlib
 import sys
 from pathlib import Path
-from typing import Any, Callable, List
+from typing import Any
 
 from qtpy import QtCore, QtGui
 from qtpy.QtWidgets import (
@@ -23,32 +22,12 @@ from qtpy.QtWidgets import (
 )
 
 from annolid.annotation.labelme2csv import convert_json_to_csv
-from annolid.gui.qt_threads import configure_worker_thread_stack
+from annolid.gui.qt_threads import CallableTaskThread, retire_worker_thread
 from annolid.postprocessing.zone_schema import load_zone_shapes
 from annolid.services.export import export_pose_dataset
 from annolid.utils.annotation_store import load_labelme_json
 
-_RETIRING_EXPORT_WORKERS: List[QtCore.QThread] = []
-
-
-class _LabelmeExportWorker(QtCore.QThread):
-    """Run LabelMe CSV and pose export off the GUI thread."""
-
-    succeeded = QtCore.Signal(object)
-    failed = QtCore.Signal(str)
-
-    def __init__(
-        self, fn: Callable[[], Any], parent: QtCore.QObject | None = None
-    ) -> None:
-        super().__init__(parent)
-        configure_worker_thread_stack(self)
-        self._fn = fn
-
-    def run(self) -> None:
-        try:
-            self.succeeded.emit(self._fn())
-        except Exception as exc:
-            self.failed.emit(str(exc))
+_LabelmeExportWorker = CallableTaskThread
 
 
 class LabelmeJsonToCsvDialog(QDialog):
@@ -535,25 +514,15 @@ class LabelmeJsonToCsvDialog(QDialog):
         worker = self._worker
         self._worker = None
         if worker is not None:
-            for sig, slot in (
-                (worker.succeeded, self._on_conversion_succeeded),
-                (worker.failed, self._on_conversion_failed),
-                (worker.finished, self._on_conversion_finished),
-            ):
-                with contextlib.suppress(Exception):
-                    sig.disconnect(slot)
-            if worker.isRunning() and not worker.wait(1500):
-                worker.setParent(None)
-                _RETIRING_EXPORT_WORKERS.append(worker)
-
-                def _drop(w: QtCore.QThread = worker) -> None:
-                    with contextlib.suppress(ValueError):
-                        _RETIRING_EXPORT_WORKERS.remove(w)
-                    with contextlib.suppress(Exception):
-                        w.deleteLater()
-
-                with contextlib.suppress(Exception):
-                    worker.finished.connect(_drop)
+            retire_worker_thread(
+                worker,
+                wait_ms=1500,
+                disconnect_pairs=(
+                    (worker.succeeded, self._on_conversion_succeeded),
+                    (worker.failed, self._on_conversion_failed),
+                    (worker.finished, self._on_conversion_finished),
+                ),
+            )
         super().closeEvent(event)
 
 

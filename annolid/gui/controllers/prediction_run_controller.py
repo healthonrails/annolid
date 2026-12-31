@@ -7,6 +7,7 @@ from typing import Any
 
 from qtpy import QtCore, QtWidgets
 
+from annolid.gui.controllers._binding import WindowControllerBase
 from annolid.gui.prediction_adapters import resolve_prediction_adapter
 from annolid.gui.workers import FlexibleWorker
 from annolid.infrastructure.filesystem import should_start_predictions_from_frame0
@@ -16,22 +17,8 @@ from annolid.utils.logger import logger
 __all__ = ["PredictionRunController"]
 
 
-class PredictionRunController:
+class PredictionRunController(WindowControllerBase):
     """Orchestrate video prediction start/end resolution, worker build, preview, and completion."""
-
-    def __init__(self, window: Any) -> None:
-        self._window = window
-
-    def _tr(self, text: str) -> str:
-        tr_fn = getattr(self._window, "tr", None)
-        return str(tr_fn(text)) if callable(tr_fn) else text
-
-    def _parent_widget(self) -> QtWidgets.QWidget | None:
-        return self._window if isinstance(self._window, QtWidgets.QWidget) else None
-
-    def _win_method(self, name: str, fallback: Any) -> Any:
-        fn = getattr(self._window, name, None)
-        return fn if callable(fn) else fallback
 
     def _finalize_progress(self, message: str) -> None:
         finalize_progress = getattr(self._window, "_finalize_prediction_progress", None)

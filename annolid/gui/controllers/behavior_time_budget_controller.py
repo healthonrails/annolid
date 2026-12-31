@@ -11,6 +11,7 @@ from annolid.behavior.time_budget import (
     TimeBudgetComputationError,
     format_category_summary,
 )
+from annolid.gui.controllers._binding import WindowControllerBase
 from annolid.services.time_budget import (
     compute_behavior_time_budget_report,
     write_behavior_time_budget_report_csv,
@@ -71,26 +72,8 @@ def build_time_budget_json_payload(
     }
 
 
-class BehaviorTimeBudgetController:
+class BehaviorTimeBudgetController(WindowControllerBase):
     """Present and export behavior time-budget summaries for the active window."""
-
-    def __init__(self, window: Any) -> None:
-        self._window = window
-
-    def _tr(self, text: str) -> str:
-        tr_fn = getattr(self._window, "tr", None)
-        return str(tr_fn(text)) if callable(tr_fn) else text
-
-    def _parent_widget(self) -> QtWidgets.QWidget | None:
-        return self._window if isinstance(self._window, QtWidgets.QWidget) else None
-
-    def _show_status_message(self, message: str, timeout_ms: int = 4000) -> None:
-        status_bar_fn = getattr(self._window, "statusBar", None)
-        if not callable(status_bar_fn):
-            return
-        bar = status_bar_fn()
-        if bar is not None:
-            bar.showMessage(message, timeout_ms)
 
     def _estimate_time(self, frame_number: Any) -> Optional[float]:
         fn = getattr(self._window, "_estimate_recording_time", None)

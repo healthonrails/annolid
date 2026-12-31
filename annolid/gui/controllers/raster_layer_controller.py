@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
 from uuid import uuid4
 
+from annolid.gui.controllers._binding import WindowControllerBase
 from annolid.gui.large_image import open_large_image
 from annolid.utils.logger import logger
 
@@ -41,15 +41,8 @@ def _normalized_path_key(raw_path: str | Path) -> str:
         return str(path)
 
 
-class RasterLayerController:
+class RasterLayerController(WindowControllerBase):
     """Coordinate tiled raster overlay transforms, z-ordering, paging, renaming, and restore."""
-
-    def __init__(self, window: Any) -> None:
-        self._window = window
-
-    def _win_method(self, name: str, fallback: Any) -> Any:
-        fn = getattr(self._window, name, None)
-        return fn if callable(fn) else fallback
 
     def _get_records(self) -> list[dict]:
         getter = getattr(self._window, "_raster_layer_records", None)

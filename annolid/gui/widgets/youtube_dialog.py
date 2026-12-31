@@ -1,19 +1,19 @@
 from __future__ import annotations
 
-import contextlib
 import importlib
 import subprocess
 import sys
 from pathlib import Path
-from typing import List, Optional
+from typing import Optional
 
 from qtpy import QtCore, QtGui, QtWidgets
 
 from annolid.gui.cursor_utils import set_widget_busy_cursor
-from annolid.gui.qt_threads import configure_worker_thread_stack
+from annolid.gui.qt_threads import (
+    configure_worker_thread_stack,
+    retire_worker_thread,
+)
 from annolid.data.videos import download_youtube_video
-
-_RETIRING_YOUTUBE_WORKERS: List[QtCore.QThread] = []
 
 
 class _YouTubeDownloadWorker(QtCore.QThread):
@@ -246,23 +246,15 @@ class YouTubeVideoDialog(QtWidgets.QDialog):
         worker = self._worker
         self._worker = None
         if worker is not None:
-            for sig_name in ("status_changed", "succeeded", "failed", "finished"):
-                sig = getattr(worker, sig_name, None)
-                if sig is not None:
-                    with contextlib.suppress(Exception):
-                        sig.disconnect()
-            if worker.isRunning():
-                if not worker.wait(1000):
-                    worker.setParent(None)
-                    _RETIRING_YOUTUBE_WORKERS.append(worker)
-
-                    def _drop(w: QtCore.QThread = worker) -> None:
-                        with contextlib.suppress(ValueError):
-                            _RETIRING_YOUTUBE_WORKERS.remove(w)
-                        with contextlib.suppress(Exception):
-                            w.deleteLater()
-
-                    with contextlib.suppress(Exception):
-                        worker.finished.connect(_drop)
+            retire_worker_thread(
+                worker,
+                wait_ms=1000,
+                disconnect_signals=(
+                    "status_changed",
+                    "succeeded",
+                    "failed",
+                    "finished",
+                ),
+            )
         set_widget_busy_cursor(self, False)
         super().closeEvent(event)

@@ -15,6 +15,7 @@ from annolid.gui.affine import (
     apply_affine_to_shape_points,
     solve_affine_from_landmarks,
 )
+from annolid.gui.controllers._binding import WindowControllerBase
 from annolid.gui.overlay import (
     OverlayTransform,
     overlay_delta_matrix,
@@ -35,24 +36,10 @@ logger = logging.getLogger(__name__)
 __all__ = ["VectorOverlayDockController"]
 
 
-class VectorOverlayDockController:
+class VectorOverlayDockController(WindowControllerBase):
     """Coordinate vector overlay dock UI, refit, landmark alignment, visibility, and export."""
 
     _OVERLAY_AUTO_REFIT_KEY = "auto_refit_on_fit_window"
-
-    def __init__(self, window: Any) -> None:
-        self._window = window
-
-    def _tr(self, text: str) -> str:
-        tr_fn = getattr(self._window, "tr", None)
-        return str(tr_fn(text)) if callable(tr_fn) else text
-
-    def _parent_widget(self) -> QtWidgets.QWidget | None:
-        return self._window if isinstance(self._window, QtWidgets.QWidget) else None
-
-    def _win_method(self, name: str, fallback: Any) -> Any:
-        fn = getattr(self._window, name, None)
-        return fn if callable(fn) else fallback
 
     def _list_overlays(self) -> list[dict]:
         list_overlays = getattr(self._window, "listVectorOverlays", None)

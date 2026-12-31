@@ -5,7 +5,7 @@ import datetime
 import os
 from pathlib import Path
 import threading
-from typing import Dict, List, Mapping, Optional
+from typing import Dict, Mapping, Optional
 
 import numpy as np
 from qtpy import QtCore, QtGui, QtWidgets
@@ -77,7 +77,6 @@ from annolid.utils.tts_settings import (
 
 
 _DISABLE_VALUES = {"1", "true", "yes", "on"}
-_RETIRING_TTS_THREADS: List[QtCore.QThread] = []
 
 
 def _audio_disabled_by_env() -> bool:
