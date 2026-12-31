@@ -30,7 +30,8 @@ jobs:
       - name: Set up Python and uv environment
         uses: ./.github/actions/setup-uv-venv
         with:
-          python-version: "3.11"
+          # dm-control / labmaze prebuilt wheels currently target Python <=3.13.
+          python-version: "3.13"
           cache-suffix: simulation
 
       - name: Install headless MuJoCo system libraries

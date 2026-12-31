@@ -114,7 +114,7 @@ def test_ci_workflow_runs_parallel_lint_environment_build_and_docs_jobs() -> Non
     matrix_oses = {entry["os"] for entry in matrix_entries}
     matrix_pythons = {str(entry["python-version"]) for entry in matrix_entries}
     assert {"ubuntu-latest", "macos-latest", "windows-latest"}.issubset(matrix_oses)
-    assert {"3.10", "3.11", "3.12", "3.13"}.issubset(matrix_pythons)
+    assert {"3.10", "3.11", "3.12", "3.13", "3.14"}.issubset(matrix_pythons)
     assert any(bool(entry.get("check-packaging")) for entry in matrix_entries)
 
     env_runs = "\n".join(str(s.get("run") or "") for s in env_job["steps"])
@@ -131,7 +131,7 @@ def test_ci_workflow_runs_parallel_lint_environment_build_and_docs_jobs() -> Non
     build_setup = next(
         s for s in build_steps if s.get("uses") == "./.github/actions/setup-uv-venv"
     )
-    assert str((build_setup.get("with") or {}).get("python-version")) == "3.12"
+    assert str((build_setup.get("with") or {}).get("python-version")) == "3.14"
     base_test_step = next(
         s for s in build_steps if s.get("name") == "Test with pytest (base)"
     )
@@ -197,3 +197,78 @@ def test_optional_dependency_tests_guard_collection_with_importorskip() -> None:
         assert f'importorskip("{module_name}' in text, (
             f"{rel_path} should guard optional dependency '{module_name}' with pytest.importorskip"
         )
+
+
+def test_default_python_314_alignment_across_workflows_docker_and_conda() -> None:
+    action_data = _load_yaml(ACTIONS_DIR / "setup-uv-venv" / "action.yml")
+    assert str(action_data["inputs"]["python-version"]["default"]) == "3.14"
+
+    for wf_name in (
+        "annolid-publish.yml",
+        "book-pages.yml",
+        "docs-pages.yml",
+        "docs-quality.yml",
+        "healthonrails-site-sync.yml",
+    ):
+        wf_text = (WORKFLOWS_DIR / wf_name).read_text(encoding="utf-8")
+        assert "3.14" in wf_text, f"{wf_name} should use Python 3.14"
+
+    release_data = _load_yaml(WORKFLOWS_DIR / "release.yml")
+    release_matrix = release_data["jobs"]["publish-binaries"]["strategy"]["matrix"][
+        "include"
+    ]
+    assert all(str(e["python-version"]) == "3.14" for e in release_matrix)
+
+    # FlyBody optional workflow pins 3.13 for dm-control/labmaze prebuilt wheel support.
+    sim_data = _load_yaml(WORKFLOWS_DIR / "simulation-optional.yml")
+    sim_setup = next(
+        s
+        for s in sim_data["jobs"]["flybody-runtime"]["steps"]
+        if s.get("uses") == "./.github/actions/setup-uv-venv"
+    )
+    assert str((sim_setup.get("with") or {}).get("python-version")) == "3.13"
+
+    dockerfile_text = (REPO_ROOT / "docker" / "Dockerfile").read_text(encoding="utf-8")
+    assert "ARG PYTHON_VERSION=3.14" in dockerfile_text
+
+    for env_name in (
+        "environment.yml",
+        "environment_dev.yml",
+        "environment_gpu.yml",
+        "environment_no_GPU.yml",
+    ):
+        env_text = (REPO_ROOT / env_name).read_text(encoding="utf-8")
+        assert "python>=3.10,<3.15" in env_text, (
+            f"{env_name} should allow Python 3.14 via python>=3.10,<3.15"
+        )
+
+
+def test_conftest_env_isolation_restores_leaked_runtime_vars() -> None:
+    import importlib
+
+    conftest_mod = importlib.import_module("tests.conftest")
+    probe_keys = (
+        "ANNOLID_AUTO_UPDATE_ENABLED",
+        "ANNOLID_RUNS_ROOT",
+        "SAM3_CKPT_PATH",
+        "OPENAI_API_KEY",
+    )
+    prev_snapshot = {k: os.environ.get(k) for k in probe_keys}
+    for k in probe_keys:
+        os.environ.pop(k, None)
+    try:
+        gen = conftest_mod._restore_runtime_settings_env.__wrapped__()
+        next(gen)
+        os.environ["ANNOLID_AUTO_UPDATE_ENABLED"] = "0"
+        os.environ["ANNOLID_RUNS_ROOT"] = "/tmp/leaked_runs"
+        os.environ["SAM3_CKPT_PATH"] = "/tmp/leaked_sam3.pt"
+        os.environ["OPENAI_API_KEY"] = "sk-leaked-test"
+        list(gen)
+        for k in probe_keys:
+            assert k not in os.environ, f"{k} leaked past _restore_runtime_settings_env"
+    finally:
+        for k, v in prev_snapshot.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v

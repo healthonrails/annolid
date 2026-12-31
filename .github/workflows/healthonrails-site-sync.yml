@@ -158,7 +158,7 @@ jobs:
         if: steps.changes.outputs.needs_python == 'true' && steps.token.outputs.has_token == 'true'
         uses: ./.github/actions/setup-uv-venv
         with:
-          python-version: "3.12"
+          python-version: "3.14"
           cache-dependency-glob: |
             book/requirements.txt
             docs/requirements_mkdocs.txt
@@ -235,7 +235,7 @@ jobs:
         if: steps.changes.outputs.any_changed == 'true' && steps.token.outputs.has_token == 'true' && steps.changes.outputs.needs_python != 'true' && steps.book_surface.outputs.missing_book == 'true'
         uses: ./.github/actions/setup-uv-venv
         with:
-          python-version: "3.12"
+          python-version: "3.14"
           cache-dependency-glob: book/requirements.txt
           cache-suffix: site-sync
 

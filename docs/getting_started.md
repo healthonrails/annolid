@@ -21,7 +21,7 @@ If this flow works, your environment is ready for full projects. If it fails, ke
 Recommended development setup in this repository:
 
 ```bash
-uv venv .venv --python 3.12
+uv venv .venv --python 3.14
 source .venv/bin/activate
 uv pip install -e ".[gui]"
 ```

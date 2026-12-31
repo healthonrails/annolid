@@ -183,17 +183,17 @@ function Test-Python {
     $script:PythonVersion = $null
 
     $preferredCandidates = @(
-        @{ Command = "py"; Args = @("-3.12"); Version = "3.12" },
-        @{ Command = "py"; Args = @("-3.13"); Version = "3.13" },
-        @{ Command = "py"; Args = @("-3.11"); Version = "3.11" },
         @{ Command = "py"; Args = @("-3.14"); Version = "3.14" },
+        @{ Command = "py"; Args = @("-3.13"); Version = "3.13" },
+        @{ Command = "py"; Args = @("-3.12"); Version = "3.12" },
         @{ Command = "py"; Args = @("-3.15"); Version = "3.15" },
+        @{ Command = "py"; Args = @("-3.11"); Version = "3.11" },
         @{ Command = "py"; Args = @("-3.10"); Version = "3.10" },
-        @{ Command = "python3.12"; Args = @(); Version = "3.12" },
-        @{ Command = "python3.13"; Args = @(); Version = "3.13" },
-        @{ Command = "python3.11"; Args = @(); Version = "3.11" },
         @{ Command = "python3.14"; Args = @(); Version = "3.14" },
+        @{ Command = "python3.13"; Args = @(); Version = "3.13" },
+        @{ Command = "python3.12"; Args = @(); Version = "3.12" },
         @{ Command = "python3.15"; Args = @(); Version = "3.15" },
+        @{ Command = "python3.11"; Args = @(); Version = "3.11" },
         @{ Command = "python3.10"; Args = @(); Version = "3.10" }
     )
 
@@ -241,7 +241,7 @@ function Test-Python {
     if (-not $script:PythonCmd) {
         if ($script:UseUv) {
             $script:UseUvPython = $true
-            $script:UvPythonVersion = "3.12"
+            $script:UvPythonVersion = "3.14"
             $script:PythonVersion = $script:UvPythonVersion
             Write-Info "System Python $PythonMinVersion+ not found; will create the environment with uv-managed Python $script:UvPythonVersion"
             Write-Success "Python version OK"
@@ -251,7 +251,7 @@ function Test-Python {
         Write-Error-Msg "Python $PythonMinVersion or higher not found."
         Write-Host ""
         Write-Host "  Download from: https://www.python.org/downloads/"
-        Write-Host "  Or: winget install Python.Python.3.12"
+        Write-Host "  Or: winget install Python.Python.3.14"
         exit 1
     }
 
@@ -270,13 +270,13 @@ function Test-Python {
             Write-Info "Remote network video decoding still needs the optional remote_video extra and native FFmpeg development libraries."
         } elseif ($major -gt 3 -or ($major -eq 3 -and $minor -ge 16)) {
             Write-Warning-Msg "Python $script:PythonVersion detected. Annolid is not yet validated on Python 3.16+."
-            if ($script:UseUv -and (Prompt-YesNo "  Use uv to install with Python 3.12?" $true)) {
+            if ($script:UseUv -and (Prompt-YesNo "  Use uv to install with Python 3.14?" $true)) {
                 $script:UseUvPython = $true
-                $script:UvPythonVersion = "3.12"
+                $script:UvPythonVersion = "3.14"
                 Write-Info "Will create the environment with uv-managed Python $script:UvPythonVersion"
             } elseif (-not (Prompt-YesNo "  Continue with Python $script:PythonVersion anyway? (may fail)" $false)) {
                 Write-Error-Msg "uv is required to provision a compatible Python version automatically."
-                Write-Host "  Please install Python 3.12 manually, or install uv and rerun."
+                Write-Host "  Please install Python 3.14 manually, or install uv and rerun."
                 exit 1
             }
         }

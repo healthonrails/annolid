@@ -36,7 +36,7 @@ jobs:
       - name: Set up Python and uv environment
         uses: ./.github/actions/setup-uv-venv
         with:
-          python-version: "3.12"
+          python-version: "3.14"
           cache-suffix: ci-lint
 
       - name: Install lint tooling
@@ -118,15 +118,18 @@ jobs:
             check-packaging: false
           - os: ubuntu-latest
             python-version: "3.12"
-            check-packaging: true
+            check-packaging: false
           - os: ubuntu-latest
             python-version: "3.13"
             check-packaging: false
+          - os: ubuntu-latest
+            python-version: "3.14"
+            check-packaging: true
           - os: macos-latest
-            python-version: "3.12"
+            python-version: "3.14"
             check-packaging: false
           - os: windows-latest
-            python-version: "3.12"
+            python-version: "3.14"
             check-packaging: false
 
     steps:
@@ -214,7 +217,7 @@ jobs:
       - name: Set up Python and uv environment
         uses: ./.github/actions/setup-uv-venv
         with:
-          python-version: "3.12"
+          python-version: "3.14"
           cache-suffix: ci-test
 
       - name: Install Linux GUI runtime dependencies
@@ -499,7 +502,7 @@ jobs:
         if: steps.docs_changes.outputs.docs_changed == 'true'
         uses: ./.github/actions/setup-uv-venv
         with:
-          python-version: "3.12"
+          python-version: "3.14"
           cache-dependency-glob: docs/requirements_mkdocs.txt
           cache-suffix: docs
 

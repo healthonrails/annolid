@@ -39,7 +39,7 @@ jobs:
       - name: Set up Python and uv environment
         uses: ./.github/actions/setup-uv-venv
         with:
-          python-version: '3.12'
+          python-version: '3.14'
           cache-suffix: publish
 
       - name: Validate release tag and package version

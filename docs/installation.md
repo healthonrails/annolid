@@ -7,7 +7,7 @@ Annolid currently exposes two main commands after install:
 - `annolid`: launch the desktop GUI
 - `annolid-run`: run model and workflow plugins from the terminal
 
-Annolid requires Python 3.10 or newer and supports Python 3.10 through 3.15 for the default GUI/core workflow. In practice, Python 3.12 or 3.13 is the recommended default for new shared lab environments.
+Annolid requires Python 3.10 or newer and supports Python 3.10 through 3.15 for the default GUI/core workflow. Python 3.14 is the recommended default for new environments.
 
 ## Recommended Paths
 
@@ -101,7 +101,7 @@ For development or reproducible local work, use `uv` and a repository-local `.ve
 ```bash
 git clone --recurse-submodules https://github.com/healthonrails/annolid.git
 cd annolid
-uv venv .venv --python 3.12
+uv venv .venv --python 3.14
 source .venv/bin/activate
 uv pip install -e ".[gui]"
 ```
@@ -157,7 +157,7 @@ conda activate annolid-env
 Or create an environment manually from `conda-forge`:
 
 ```bash
-conda create -n annolid-env -c conda-forge --override-channels python=3.12 pip ffmpeg git
+conda create -n annolid-env -c conda-forge --override-channels python=3.14 pip ffmpeg git
 conda activate annolid-env
 git clone --recurse-submodules https://github.com/healthonrails/annolid.git
 cd annolid

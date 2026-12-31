@@ -94,7 +94,7 @@ jobs:
         if: steps.changes.outputs.relevant_changed == 'true'
         uses: ./.github/actions/setup-uv-venv
         with:
-          python-version: "3.12"
+          python-version: "3.14"
           cache-dependency-glob: docs/requirements_mkdocs.txt
           cache-suffix: docs
 

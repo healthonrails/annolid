@@ -6,7 +6,7 @@
 #   Headless CLI:        docker build -f docker/Dockerfile --target headless -t annolid:headless .
 #   NVIDIA CUDA GPU:     docker build -f docker/Dockerfile --target gpu -t annolid:gpu .
 
-ARG PYTHON_VERSION=3.12
+ARG PYTHON_VERSION=3.14
 ARG CUDA_BASE_IMAGE=pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime
 ARG USER_NAME=annolid
 ARG USER_ID=1000

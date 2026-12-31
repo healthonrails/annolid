@@ -378,7 +378,7 @@ check_git() {
 check_python() {
     print_step "Checking Python installation..."
 
-    PREFERRED_VERSIONS=("3.12" "3.13" "3.11" "3.14" "3.15" "3.10")
+    PREFERRED_VERSIONS=("3.14" "3.13" "3.12" "3.15" "3.11" "3.10")
     PYTHON_CMD=""
     PYTHON_VERSION=""
 
@@ -414,13 +414,13 @@ check_python() {
 
     if [[ -z "$PYTHON_CMD" ]]; then
         if [[ "$USE_CONDA" == true ]]; then
-            print_info "System Python $PYTHON_MIN_VERSION+ not found; Conda will provision Python 3.12."
+            print_info "System Python $PYTHON_MIN_VERSION+ not found; Conda will provision Python 3.14."
             return
         elif [[ "$USE_UV" == true ]]; then
-            print_info "System Python $PYTHON_MIN_VERSION+ not found; uv will provision Python 3.12."
-            PYTHON_VERSION="3.12"
+            print_info "System Python $PYTHON_MIN_VERSION+ not found; uv will provision Python 3.14."
+            PYTHON_VERSION="3.14"
             USE_UV_PYTHON=true
-            print_success "Will use uv to create venv with Python 3.12"
+            print_success "Will use uv to create venv with Python 3.14"
             return
         fi
 
@@ -428,11 +428,11 @@ check_python() {
         echo ""
         echo "Installation instructions:"
         if [[ "$OS_TYPE" == "macos" ]]; then
-            echo "  brew install python@3.12"
+            echo "  brew install python@3.14"
         elif [[ "$DISTRO" == "ubuntu" || "$DISTRO" == "debian" ]]; then
-            echo "  sudo apt install python3.12 python3.12-venv python3-pip"
+            echo "  sudo apt install python3.14 python3.14-venv python3-pip"
         elif [[ "$DISTRO" == "fedora" ]]; then
-            echo "  sudo dnf install python3.12"
+            echo "  sudo dnf install python3.14"
         fi
         exit 1
     fi
@@ -451,20 +451,20 @@ check_python() {
     elif [[ "$PYTHON_MAJOR" -gt 3 || ( "$PYTHON_MAJOR" -eq 3 && "$PYTHON_MINOR" -ge 16 ) ]]; then
         print_warning "Python $PYTHON_VERSION detected. Annolid is not yet validated on Python 3.16+."
         echo ""
-        echo "  Recommended: Install Python 3.12 or 3.13 for best compatibility."
+        echo "  Recommended: Install Python 3.14 for best compatibility."
         if [[ "$OS_TYPE" == "macos" ]]; then
-            echo "    brew install python@3.12"
+            echo "    brew install python@3.14"
         elif [[ "$DISTRO" == "ubuntu" || "$DISTRO" == "debian" ]]; then
-            echo "    sudo apt install python3.12 python3.12-venv"
+            echo "    sudo apt install python3.14 python3.14-venv"
         fi
         echo ""
 
         if [[ "$USE_UV" == true ]]; then
             echo "  uv can download a compatible Python version automatically."
-            if prompt_yes_no "  Use uv to install with Python 3.12?" "y"; then
-                PYTHON_VERSION="3.12"
+            if prompt_yes_no "  Use uv to install with Python 3.14?" "y"; then
+                PYTHON_VERSION="3.14"
                 USE_UV_PYTHON=true
-                print_success "Will use uv to create venv with Python 3.12"
+                print_success "Will use uv to create venv with Python 3.14"
                 return
             fi
         fi
@@ -917,9 +917,9 @@ create_venv() {
             return
         fi
         if [[ "$OFFLINE" == true ]]; then
-            "$CONDA_CMD" create -y --offline -n annolid-env -c conda-forge --override-channels python=3.12 pip ffmpeg git
+            "$CONDA_CMD" create -y --offline -n annolid-env -c conda-forge --override-channels python=3.14 pip ffmpeg git
         else
-            $CONDA_CMD create -y -n annolid-env -c conda-forge --override-channels python=3.12 pip ffmpeg git
+            $CONDA_CMD create -y -n annolid-env -c conda-forge --override-channels python=3.14 pip ffmpeg git
         fi
 
     elif [[ "$USE_UV" == true ]]; then
@@ -928,7 +928,7 @@ create_venv() {
             uv_venv_args+=(--offline --no-python-downloads)
         fi
         if [[ "$USE_UV_PYTHON" == true ]]; then
-            "$UV_CMD" venv "$VENV_PATH" "${uv_venv_args[@]}" --python 3.12
+            "$UV_CMD" venv "$VENV_PATH" "${uv_venv_args[@]}" --python 3.14
         else
             "$UV_CMD" venv "$VENV_PATH" "${uv_venv_args[@]}" --python "$PYTHON_VERSION"
         fi

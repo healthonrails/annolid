@@ -85,12 +85,12 @@ jobs:
       matrix:
         include:
           - os: macos-latest
-            python-version: "3.12"
+            python-version: "3.14"
             asset-name: Annolid-macOS
             archive-name: Annolid-macOS.zip
             executable: dist/annolid/annolid
           - os: ubuntu-latest
-            python-version: "3.12"
+            python-version: "3.14"
             asset-name: Annolid-Linux
             archive-name: Annolid-Linux.tar.gz
             executable: dist/annolid/annolid
