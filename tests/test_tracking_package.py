@@ -135,7 +135,7 @@ modules = ["annolid.tracking"] + [
     for p in sorted(pkg_dir.glob("*.py"))
     if p.stem != "__init__"
 ]
-assert len(modules) == 21, f"Unexpected tracking module count: {len(modules)}"
+assert len(modules) == 23, f"Unexpected tracking module count: {len(modules)}"
 for mod in modules:
     importlib.import_module(mod)
 
@@ -167,7 +167,7 @@ print("OK", len(modules))
         check=False,
     )
     assert proc.returncode == 0, f"Lean import failed:\n{proc.stderr}\n{proc.stdout}"
-    assert "OK 21" in proc.stdout
+    assert "OK 23" in proc.stdout
     assert MaskResult is DomainMaskResult
 
 

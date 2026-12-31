@@ -108,7 +108,11 @@ The implementation separates the feature backbone from the tracker logic:
   disambiguation, and shared seed/resume frame orchestration across keypoint
   processors.
 - `annolid/tracking/dino_keypoint_tracker.py` turns those patch grids into
-  stateful point tracks.
+  stateful point tracks by composing `annolid/tracking/dino_keypoint_features.py`
+  (descriptor extraction, spatial debiasing, and regional similarity scoring) and
+  `annolid/tracking/dino_keypoint_refinement.py` (optical-flow priors,
+  connected-peak refinement, and ZNCC template verification), while preserving
+  all public imports and re-exports from `annolid.tracking.dino_keypoint_tracker`.
 
 Each manual point initializes a track with its current descriptor, reference
 descriptor, manual-anchor codebook, optional Gaussian-weighted pixel/gradient
