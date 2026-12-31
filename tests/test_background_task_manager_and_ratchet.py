@@ -283,16 +283,24 @@ def test_quality_ratchet_passes_live_repo_and_catches_all_regressions(
 
     (fake / "annolid" / "gui" / "bad_gui.py").write_text(
         "import pandas\n"
+        "import onnxruntime\n"
         "import sys\n"
         "from qtpy import QtCore\n"
         "import annolid.interfaces.cli\n"
-        "def bad(parent):\n"
+        "def bad(parent, worker, state):\n"
         "    t = QtCore.QThread(parent)\n"
+        "    worker.finished.connect(worker.deleteLater)\n"
+        "    checked = state == Qt.Checked\n"
         "    mod = sys.modules.get('annolid.gui.app')\n"
         "    try:\n"
-        "        return t, mod\n"
+        "        return t, mod, checked\n"
         "    except:\n"
-        "        return None\n",
+        "        return None\n"
+        "def silent():\n"
+        "    try:\n"
+        "        return 1\n"
+        "    except Exception:\n"
+        "        pass\n",
         encoding="utf-8",
     )
     (fake / "annolid" / "engine" / "bad_engine.py").write_text(
@@ -318,7 +326,17 @@ def test_quality_ratchet_passes_live_repo_and_catches_all_regressions(
         encoding="utf-8",
     )
 
-    rc_bad = ratchet.main(["--root", str(fake), "--max-function-loc", "10", "--json"])
+    rc_bad = ratchet.main(
+        [
+            "--root",
+            str(fake),
+            "--max-function-loc",
+            "10",
+            "--max-module-loc",
+            "15",
+            "--json",
+        ]
+    )
     assert rc_bad == 1
     bad_payload = json.loads(capsys.readouterr().out)
     rules = {v["rule"] for v in bad_payload["violations"]}
@@ -326,15 +344,24 @@ def test_quality_ratchet_passes_live_repo_and_catches_all_regressions(
         "gui_forbidden_eager_import",
         "gui_imports_interfaces",
         "parented_qthread",
+        "premature_worker_delete_later",
+        "pyside6_checked_comparison",
         "sys_modules_backpatch",
         "bare_except",
+        "broad_silent_except_pass",
         "engine_imports_interfaces",
         "infrastructure_imports_gui",
         "domain_layer_violation",
         "function_too_long",
+        "module_too_long",
         "raw_torch_load",
         "global_grad_disabled",
     }.issubset(rules)
+
+    # Confirm the single allowed premature-worker-deleteLater exception uses a QThread subclass.
+    from annolid.gui.controllers.inference_controller import InferenceWorker
+
+    assert issubclass(InferenceWorker, QtCore.QThread)
 
 
 def test_annotation_diff_dialog_async_tables_and_canvas_jump(tmp_path: Path) -> None:

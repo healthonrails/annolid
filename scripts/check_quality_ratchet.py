@@ -12,6 +12,7 @@ import ast
 from dataclasses import asdict, dataclass
 import json
 from pathlib import Path
+import re
 from typing import Iterable, List, Sequence
 
 VENDORED_PREFIXES: tuple[str, ...] = (
@@ -30,8 +31,17 @@ FORBIDDEN_GUI_EAGER_TOP_LEVEL: tuple[str, ...] = (
     "pandas",
     "matplotlib",
     "torch",
+    "torchvision",
+    "ultralytics",
+    "scipy",
+    "sklearn",
+    "skimage",
+    "h5py",
+    "onnxruntime",
     "annolid.core.agent",
 )
+
+_QT_CHECKED_CMP_RE = re.compile(r"==\s*Qt\.(CheckState\.)?Checked\b")
 
 FORBIDDEN_INFRA_IMPORTS: tuple[str, ...] = (
     "annolid.gui",
@@ -433,15 +443,73 @@ def _check_io_and_security_call(node: ast.Call, rel: str) -> List[RatchetViolati
     return violations
 
 
+def _is_broad_silent_except_handler(node: ast.ExceptHandler) -> bool:
+    """Return True for broad ``except Exception/BaseException: pass`` (or ``...``)."""
+    if node.type is None:
+        return False
+    is_broad = (
+        isinstance(node.type, ast.Name)
+        and node.type.id in {"Exception", "BaseException"}
+    ) or (
+        isinstance(node.type, ast.Tuple)
+        and any(
+            isinstance(elt, ast.Name) and elt.id in {"Exception", "BaseException"}
+            for elt in node.type.elts
+        )
+    )
+    if not is_broad or len(node.body) != 1:
+        return False
+    stmt = node.body[0]
+    return isinstance(stmt, ast.Pass) or (
+        isinstance(stmt, ast.Expr)
+        and isinstance(stmt.value, ast.Constant)
+        and stmt.value.value is Ellipsis
+    )
+
+
+def _is_premature_worker_delete_later(node: ast.Call, rel: str) -> bool:
+    """Return True for non-QThread ``worker.finished*.connect(worker.deleteLater)``."""
+    if rel == "annolid/gui/controllers/inference_controller.py":
+        return False
+    func = node.func
+    if not (
+        isinstance(func, ast.Attribute)
+        and func.attr == "connect"
+        and isinstance(func.value, ast.Attribute)
+        and func.value.attr.startswith("finished")
+        and len(node.args) >= 1
+        and isinstance(node.args[0], ast.Attribute)
+        and node.args[0].attr == "deleteLater"
+    ):
+        return False
+    sig_obj = ast.unparse(func.value.value)
+    del_obj = ast.unparse(node.args[0].value)
+    return sig_obj == del_obj and "thread" not in sig_obj.lower()
+
+
 def _check_file(
     py_path: Path,
     *,
     repo_root: Path,
     max_function_loc: int,
+    max_module_loc: int = 2500,
 ) -> List[RatchetViolation]:
     rel = py_path.relative_to(repo_root).as_posix()
     violations: List[RatchetViolation] = []
     source = py_path.read_text(encoding="utf-8")
+    source_lines = source.splitlines()
+    if max_module_loc > 0 and len(source_lines) > max_module_loc:
+        violations.append(
+            RatchetViolation(
+                rule="module_too_long",
+                path=rel,
+                line=1,
+                message=(
+                    f"Module has {len(source_lines)} LOC "
+                    f"(must be <= {max_module_loc} LOC)."
+                ),
+            )
+        )
     try:
         tree = ast.parse(source, filename=rel)
     except SyntaxError as exc:
@@ -474,8 +542,26 @@ def _check_file(
                         message=f"Forbidden eager top-level import {mod!r} in annolid/gui/.",
                     )
                 )
+        if "Checked" in source:
+            for lineno, line in enumerate(source_lines, 1):
+                stripped = line.strip()
+                if stripped.startswith("#"):
+                    continue
+                if _QT_CHECKED_CMP_RE.search(stripped):
+                    violations.append(
+                        RatchetViolation(
+                            rule="pyside6_checked_comparison",
+                            path=rel,
+                            line=lineno,
+                            message=(
+                                "Avoid '== Qt.Checked' in PySide6; use "
+                                "checkbox.isChecked() instead."
+                            ),
+                        )
+                    )
 
     has_shell_token = "shell" in source
+    has_delete_later = "deleteLater" in source
     is_safe_torch_loader = rel == "annolid/utils/safe_torch_load.py"
 
     # 2. Single-pass AST structural, layer-import, concurrency, and safety ratchets.
@@ -582,15 +668,28 @@ def _check_file(
                                 ),
                             )
                         )
-        elif node_type is ast.ExceptHandler and node.type is None:
-            violations.append(
-                RatchetViolation(
-                    rule="bare_except",
-                    path=rel,
-                    line=node.lineno,
-                    message="Bare 'except:' clause is disallowed.",
+        elif node_type is ast.ExceptHandler:
+            if node.type is None:
+                violations.append(
+                    RatchetViolation(
+                        rule="bare_except",
+                        path=rel,
+                        line=node.lineno,
+                        message="Bare 'except:' clause is disallowed.",
+                    )
                 )
-            )
+            elif _is_broad_silent_except_handler(node):
+                violations.append(
+                    RatchetViolation(
+                        rule="broad_silent_except_pass",
+                        path=rel,
+                        line=node.lineno,
+                        message=(
+                            "Broad silent 'except Exception: pass' is disallowed; "
+                            "narrow the exception or log at debug level."
+                        ),
+                    )
+                )
         elif node_type is ast.Call:
             fn = node.func
             fn_type = type(fn)
@@ -600,6 +699,23 @@ def _check_file(
                 fn_name = fn.id
             else:
                 fn_name = ""
+
+            if (
+                has_delete_later
+                and fn_name == "connect"
+                and _is_premature_worker_delete_later(node, rel)
+            ):
+                violations.append(
+                    RatchetViolation(
+                        rule="premature_worker_delete_later",
+                        path=rel,
+                        line=node.lineno,
+                        message=(
+                            "Avoid connecting worker.finished directly to worker.deleteLater; "
+                            "retire workers via annolid.gui.qt_threads after thread.finished."
+                        ),
+                    )
+                )
 
             if fn_name not in _WATCHED_CALL_NAMES:
                 if has_shell_token and node.keywords:
@@ -725,6 +841,7 @@ def run_quality_ratchet(
     repo_root: Path,
     *,
     max_function_loc: int = 470,
+    max_module_loc: int = 2500,
 ) -> tuple[int, List[RatchetViolation]]:
     """Scan all non-vendored Python files under ``repo_root / 'annolid'``."""
     pkg_root = repo_root / "annolid"
@@ -750,6 +867,7 @@ def run_quality_ratchet(
                 py_path,
                 repo_root=repo_root,
                 max_function_loc=max_function_loc,
+                max_module_loc=max_module_loc,
             )
         )
     return files_checked, violations
@@ -771,6 +889,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Strict upper bound on function/method line span (default: 470).",
     )
     parser.add_argument(
+        "--max-module-loc",
+        type=int,
+        default=2500,
+        help="Strict upper bound on non-vendored module line count (default: 2500).",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="Emit machine-readable JSON output.",
@@ -780,6 +904,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     files_checked, violations = run_quality_ratchet(
         repo_root,
         max_function_loc=int(args.max_function_loc),
+        max_module_loc=int(args.max_module_loc),
     )
 
     if args.json:
@@ -789,6 +914,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "ok": len(violations) == 0,
                     "files_checked": files_checked,
                     "max_function_loc": int(args.max_function_loc),
+                    "max_module_loc": int(args.max_module_loc),
                     "violation_count": len(violations),
                     "violations": [v.to_dict() for v in violations],
                 },
