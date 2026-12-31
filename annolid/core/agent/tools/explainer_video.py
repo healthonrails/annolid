@@ -186,6 +186,10 @@ class AnnolidExplainerVideoTool(FunctionTool):
                     "maximum": 2.0,
                     "description": "Optional narration speed multiplier.",
                 },
+                "lang": {
+                    "type": "string",
+                    "description": "Optional language code override (e.g. 'en-us', 'zh', 'ja', 'fr', 'de', 'es').",
+                },
                 "fps": {
                     "type": "integer",
                     "minimum": 10,
@@ -199,6 +203,10 @@ class AnnolidExplainerVideoTool(FunctionTool):
                 "check_latex": {
                     "type": "boolean",
                     "description": "Verify every LaTeX expression parses cleanly in STIX mathtext (for validate).",
+                },
+                "check_tts": {
+                    "type": "boolean",
+                    "description": "Audit caption vs spoken TTS text, language lock, and pronunciation hazards (for validate).",
                 },
                 "overwrite": {
                     "type": "boolean",
@@ -318,6 +326,25 @@ class AnnolidExplainerVideoTool(FunctionTool):
                             )
                     payload["latex_issues"] = latex_issues
                     payload["ok"] = bool(audit.ok) and not latex_issues
+                if bool(kwargs.get("check_tts", False)):
+                    from annolid.services.tts_pronunciation import (
+                        audit_narration_pronunciation,
+                    )
+
+                    items = [
+                        {
+                            "id": f"{sc.id}/{b.id}",
+                            "caption": b.caption,
+                            "tts": b.tts,
+                        }
+                        for sc in spec.scenes
+                        for b in sc.beats
+                    ]
+                    payload["tts_audit"] = audit_narration_pronunciation(
+                        items,
+                        lang=kwargs.get("lang"),
+                        extra_pronunciations=spec.extra_pronunciations or None,
+                    )
                 return json.dumps(payload, indent=2, ensure_ascii=False)
 
             if action in ("preview", "render"):
@@ -375,6 +402,7 @@ class AnnolidExplainerVideoTool(FunctionTool):
                         if kwargs.get("speed") is not None
                         else None
                     ),
+                    lang=kwargs.get("lang"),
                     ribbon_style=kwargs.get("ribbon_style"),
                     ambient_motion=(
                         bool(kwargs["ambient_motion"])

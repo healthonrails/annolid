@@ -429,16 +429,46 @@ def synthesize_tutorial_voiceover(
         )
 
     # 3. Real voiceover synthesis via Annolid's shared Voice Service
+    from annolid.services.tts_pronunciation import (
+        detect_document_language,
+        normalize_tts_text,
+    )
     from annolid.services.voice_service import NarrationScene, narrate_scenes
 
-    narration_scenes = [
-        NarrationScene(
-            id=sc.id,
-            filename=f"vo_{idx:02d}.wav",
-            text=sc.narration or sc.subtitle or sc.title or f"Scene {idx}.",
-        )
+    explicit_lang = lang if lang is not None else spec.voice.lang
+    captions = [
+        sc.narration or sc.subtitle or sc.title or f"Scene {idx}."
         for idx, sc in enumerate(spec.scenes, start=1)
     ]
+    if explicit_lang and str(explicit_lang).strip().lower() != "auto":
+        effective_lang = str(explicit_lang).strip()
+    else:
+        effective_lang, _conf = detect_document_language(captions, fallback_lang="en")
+
+    extra_pron = spec.voice.extra_pronunciations or None
+    do_normalize = bool(spec.voice.normalize_pronunciations)
+
+    narration_scenes = []
+    for idx, (sc, cap) in enumerate(zip(spec.scenes, captions), start=1):
+        if sc.tts is not None and str(sc.tts).strip():
+            spoken = str(sc.tts).strip()
+        elif do_normalize:
+            spoken = normalize_tts_text(
+                cap,
+                lang=effective_lang,
+                extra_pronunciations=extra_pron,
+            )
+        else:
+            spoken = cap
+        narration_scenes.append(
+            NarrationScene(
+                id=sc.id,
+                filename=f"vo_{idx:02d}.wav",
+                text=spoken,
+                caption=cap,
+                subtitle=cap,
+            )
+        )
 
     resolved_prompt = prompt_path or spec.voice.prompt_path
     if resolved_prompt:
@@ -457,6 +487,7 @@ def synthesize_tutorial_voiceover(
         write_master_wav=True,
         write_srt=True,
         add_chimes=spec.voice.add_chimes if add_chimes is None else bool(add_chimes),
+        lock_document_language=True,
         progress_callback=progress_callback,
     )
     return _load_existing_voiceover_manifest(batch.manifest_path, spec)

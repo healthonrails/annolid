@@ -138,6 +138,25 @@ def _cmd_validate(args: argparse.Namespace) -> int:
         base_dir=spec_path.parent,
         check_assets=not bool(args.no_check_assets),
     )
+    tts_audit = None
+    if bool(getattr(args, "check_tts", False)):
+        from annolid.services.tts_pronunciation import audit_narration_pronunciation
+
+        items = [
+            {
+                "id": sc.id,
+                "caption": sc.narration or sc.subtitle or sc.title,
+                "tts": sc.tts,
+            }
+            for sc in spec.scenes
+        ]
+        tts_audit = audit_narration_pronunciation(
+            items,
+            lang=getattr(args, "lang", None) or spec.voice.lang,
+            extra_pronunciations=spec.voice.extra_pronunciations or None,
+            normalize=bool(spec.voice.normalize_pronunciations),
+        )
+
     payload = {
         "ok": len(errors) == 0,
         "spec_path": str(spec_path),
@@ -145,6 +164,9 @@ def _cmd_validate(args: argparse.Namespace) -> int:
         "scenes_count": len(spec.scenes),
         "errors": errors,
     }
+    if tts_audit is not None:
+        payload["tts_audit"] = tts_audit
+
     if args.json:
         print(json.dumps(payload, indent=2, ensure_ascii=False))
     elif errors:
@@ -156,6 +178,21 @@ def _cmd_validate(args: argparse.Namespace) -> int:
             f"Storyboard OK: {spec.title} ({len(spec.scenes)} scenes, "
             f"{spec.width}x{spec.height} @ {spec.fps} FPS, theme={spec.theme})"
         )
+        if tts_audit is not None:
+            print(
+                f"TTS Audit: document_lang={tts_audit['document_lang']} "
+                f"(conf={tts_audit['document_lang_confidence']:.2f}), "
+                f"warnings={tts_audit['warning_count']}"
+            )
+            for item in tts_audit["items"]:
+                print(
+                    f"  [{item['id']}] ({item['words']}w, lang={item['detected_lang']})"
+                )
+                print(f"    caption: {item['caption']}")
+                if item["spoken"] != item["caption"]:
+                    print(f"    spoken : {item['spoken']}")
+                for warn in item["warnings"]:
+                    print(f"    [TTS TIP] {warn}")
     return 0 if not errors else 1
 
 
@@ -426,6 +463,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-check-assets",
         action="store_true",
         help="Validate schema only without checking whether media files exist on disk.",
+    )
+    p_val.add_argument(
+        "--check-tts",
+        action="store_true",
+        help="Audit caption vs normalized TTS spoken text, document language, and pronunciation hazards.",
+    )
+    p_val.add_argument(
+        "--lang",
+        default=None,
+        help="Optional language code override for --check-tts audit (e.g. en-us, zh, fr).",
     )
     p_val.add_argument("--json", action="store_true", help="Output JSON.")
     p_val.set_defaults(_fn=_cmd_validate)

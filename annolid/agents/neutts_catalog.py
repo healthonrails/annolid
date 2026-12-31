@@ -240,6 +240,7 @@ _LATIN_STOPWORDS: Dict[str, frozenset[str]] = {
             "could",
             "should",
             "into",
+            "onto",
             "these",
             "those",
             "where",
@@ -259,6 +260,47 @@ _LATIN_STOPWORDS: Dict[str, frozenset[str]] = {
             "it's",
             "don't",
             "doesn't",
+            "is",
+            "of",
+            "to",
+            "it",
+            "at",
+            "by",
+            "be",
+            "we",
+            "our",
+            "now",
+            "let",
+            "see",
+            "how",
+            "why",
+            "one",
+            "two",
+            "three",
+            "step",
+            "click",
+            "open",
+            "run",
+            "use",
+            "uses",
+            "shows",
+            "each",
+            "every",
+            "over",
+            "under",
+            "first",
+            "next",
+            "then",
+            "also",
+            "just",
+            "more",
+            "only",
+            "all",
+            "out",
+            "without",
+            "while",
+            "straight",
+            "directly",
         }
     ),
     "fr": frozenset(
@@ -301,6 +343,17 @@ _LATIN_STOPWORDS: Dict[str, frozenset[str]] = {
             "d'un",
             "d'une",
             "l'on",
+            "le",
+            "du",
+            "au",
+            "ce",
+            "ces",
+            "notre",
+            "votre",
+            "leur",
+            "leurs",
+            "dont",
+            "sans",
         }
     ),
     "de": frozenset(
@@ -308,6 +361,16 @@ _LATIN_STOPWORDS: Dict[str, frozenset[str]] = {
             "der",
             "die",
             "das",
+            "dem",
+            "den",
+            "diesem",
+            "dieser",
+            "dieses",
+            "diesen",
+            "zum",
+            "zur",
+            "vom",
+            "bei",
             "und",
             "is" + "t",  # German stopword
             "nicht",
@@ -550,30 +613,55 @@ def detect_neutts_language(
     if cjk_hits >= 2:
         return "zh", 0.95
 
-    words = [w.lower() for w in _LATIN_WORD_RE.findall(raw)]
+    raw_words = _LATIN_WORD_RE.findall(raw)
+    words = [w.lower() for w in raw_words]
     if not words:
         return fallback, 0.0
 
     scores: Dict[str, float] = {
         code: 0.0 for code in ("en", "fr", "de", "es", "pt", "it")
     }
+    stopword_hits: Dict[str, int] = {
+        code: 0 for code in ("en", "fr", "de", "es", "pt", "it")
+    }
 
     for word in words:
         for code, vocab in _LATIN_STOPWORDS.items():
             if word in vocab:
                 scores[code] += 1.4
-        # Catch common elided French/Italian prefixes ("l'animal", "d'un", "dell'acqua").
+                stopword_hits[code] += 1
+        # Catch common elided French/Italian prefixes ("l'animal", "d'un", "dell'acqua"),
+        # while ignoring English possessives/plurals ("d's", "s's", "l's").
         if "'" in word:
-            prefix = word.split("'", 1)[0]
-            if prefix in {"l", "d", "j", "c", "qu", "n", "s"}:
-                scores["fr"] += 0.65
-            if prefix in {"dell", "nell", "all", "sull", "un"}:
-                scores["it"] += 0.9
+            prefix, suffix = word.split("'", 1)
+            if suffix and suffix != "s":
+                if prefix in {"l", "d", "j", "c", "qu", "n", "s"}:
+                    scores["fr"] += 0.65
+                if prefix in {"dell", "nell", "all", "sull", "un"}:
+                    scores["it"] += 0.9
 
+    # Ignore diacritics inside capitalized proper nouns (e.g. "Schrödinger's
+    # equation", "Poincaré map", "Bézier curve") ONLY when the text already has
+    # English stopword support and zero stopword support for the diacritic
+    # language, so German capitalized nouns ("Größe", "Änderungen") and
+    # sentence-initial accented words ("Écoutez") are preserved.
+    non_proper_text = " ".join(
+        w for w in raw_words if not (w[0].isupper() and w[1:].islower())
+    )
     for code, chars, weight in _DIACRITIC_HINTS:
-        hits = sum(raw.count(ch) for ch in chars)
+        scan_text = (
+            non_proper_text
+            if (stopword_hits["en"] > 0 and stopword_hits[code] == 0)
+            else raw
+        )
+        hits = sum(scan_text.count(ch) for ch in chars)
         if hits:
-            scores[code] += min(hits, 6) * weight
+            # Cap standalone diacritic score without stopword support so
+            # loanwords alone ("café", "naïve") do not overpower fallback.
+            boost = min(hits, 6) * weight
+            if stopword_hits[code] == 0 and code != fallback:
+                boost = min(boost, 1.2)
+            scores[code] += boost
 
     ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
     best_lang, best_score = ranked[0]

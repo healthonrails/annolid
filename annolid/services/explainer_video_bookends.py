@@ -317,14 +317,16 @@ def synthesize_bookend_outro_voice(
     prompt_path: str | None = None,
     speed: float | None = None,
     lang: str | None = None,
+    normalize_acronyms: bool = True,
+    extra_pronunciations: Mapping[str, str] | None = None,
 ) -> tuple[Path | None, float]:
     """Synthesize (or reuse cached) spoken sign-off WAV for the shared Outro segment.
 
     Returns ``(wav_path, duration_s)`` or ``(None, 0.0)`` when ``silent=True`` or
     ``text`` is empty.
     """
-    spoken = str(text or "").strip()
-    if silent or not spoken:
+    raw_text = str(text or "").strip()
+    if silent or not raw_text:
         return None, 0.0
 
     voice_dir = Path(out_dir).expanduser().resolve() / "voiceover"
@@ -332,7 +334,42 @@ def synthesize_bookend_outro_voice(
     meta_path = voice_dir / "bookend_outro_voice.meta.json"
 
     from annolid.services.explainer_video_narration import (
+        _effective_voice_signature,
         resolve_explainer_voice_settings,
+    )
+    from annolid.services.tts_pronunciation import (
+        detect_document_language,
+        is_english_language,
+        normalize_tts_text,
+    )
+
+    explicit_lang = (
+        str(lang).strip()
+        if (lang is not None and str(lang).strip().lower() not in {"", "auto"})
+        else None
+    )
+    # Never force a non-English phonemizer onto the built-in English sign-off,
+    # while preserving explicit or saved English accents such as ``en-gb``.
+    force_english_override = (
+        raw_text == DEFAULT_OUTRO_SPEECH
+        and explicit_lang is not None
+        and not is_english_language(explicit_lang)
+    )
+    if force_english_override:
+        eff_lang = "en"
+    elif explicit_lang:
+        eff_lang = explicit_lang
+    else:
+        eff_lang, _conf = detect_document_language([raw_text], fallback_lang="en")
+
+    spoken = (
+        normalize_tts_text(
+            raw_text,
+            lang=eff_lang,
+            extra_pronunciations=extra_pronunciations,
+        )
+        if normalize_acronyms
+        else raw_text
     )
 
     resolved = resolve_explainer_voice_settings(
@@ -342,16 +379,26 @@ def synthesize_bookend_outro_voice(
         voice=voice,
         prompt_path=prompt_path,
         speed=speed,
-        lang=lang,
+        lang=eff_lang if (explicit_lang or force_english_override) else lang,
     )
+    if raw_text == DEFAULT_OUTRO_SPEECH and not is_english_language(
+        str(resolved.get("lang", "") or "")
+    ):
+        resolved = dict(resolved)
+        resolved["lang"] = "en"
+    if (
+        str(resolved.get("engine", "")).strip().lower() == "neutts"
+        and bool(resolved.get("neutts_auto_detect_language", True))
+        and eff_lang
+    ):
+        resolved = dict(resolved)
+        resolved["lang"] = eff_lang
+        resolved["neutts_auto_detect_language"] = False
+
     key_payload = json.dumps(
         {
             "spoken": spoken,
-            "engine": resolved.get("engine"),
-            "voice": resolved.get("voice"),
-            "prompt_path": resolved.get("prompt_path"),
-            "speed": resolved.get("speed"),
-            "lang": resolved.get("lang"),
+            **_effective_voice_signature(resolved, silent=False),
         },
         sort_keys=True,
         ensure_ascii=False,

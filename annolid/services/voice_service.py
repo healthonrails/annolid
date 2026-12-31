@@ -63,7 +63,12 @@ _CHIME_FREQS_HZ: tuple[float, ...] = (
 
 @dataclass(frozen=True)
 class NarrationScene:
-    """Single narrated scene definition for batch voiceover and SRT generation."""
+    """Single narrated scene definition for batch voiceover and SRT generation.
+
+    ``text`` is synthesized by TTS; ``caption`` (or ``subtitle``) holds clean
+    viewer-facing display text written to ``captions.srt`` when distinct from
+    phonetically normalized ``text``.
+    """
 
     id: str
     text: str
@@ -71,6 +76,7 @@ class NarrationScene:
     lead_in_s: float = 0.45
     tail_pad_s: float = 0.65
     subtitle: str = ""
+    caption: str = ""
 
 
 @dataclass
@@ -112,6 +118,13 @@ class NarrationBatchResult:
     settings_used: Dict[str, Any] = field(default_factory=dict)
 
 
+_ABBREV_DOT_RE = re.compile(
+    r"\b(?:Dr|Prof|Mr|Mrs|Ms|St|vs|Fig|Figs|No|Eq|Ch|Sec|Vol|Inc|Ltd|Jr|Sr|e\.g|i\.e|et\s+al)\.",
+    re.IGNORECASE,
+)
+_ABBREV_SENTINEL = "\u0001"
+
+
 def chunk_text_for_speech(
     text: str,
     *,
@@ -120,15 +133,23 @@ def chunk_text_for_speech(
 ) -> List[str]:
     """Split arbitrary text into robust sentence-aware chunks for TTS synthesis.
 
-    Preserves sentence boundaries where possible, then falls back to clause
-    punctuation (``,``, ``;``, ``:``) and finally bounded word-safe slices.
+    Preserves sentence boundaries (both Latin ``. ! ?`` and CJK ``。 ！ ？``)
+    without breaking after common abbreviations (``Dr.``, ``vs.``, ``e.g.``),
+    then falls back to clause punctuation and bounded word-safe slices.
     """
     cleaned = " ".join(str(text or "").strip().split())
     if not cleaned:
         return []
 
-    sentence_parts = re.split(r"(?<=[.!?])\s+|\n+", cleaned)
-    sentence_parts = [part.strip() for part in sentence_parts if part.strip()]
+    protected = _ABBREV_DOT_RE.sub(
+        lambda m: m.group(0).replace(".", _ABBREV_SENTINEL), cleaned
+    )
+    sentence_parts = re.split(r"(?<=[.!?])\s+|(?<=[。！？])\s*|\n+", protected)
+    sentence_parts = [
+        part.replace(_ABBREV_SENTINEL, ".").strip()
+        for part in sentence_parts
+        if part.strip()
+    ]
     if not sentence_parts:
         sentence_parts = [cleaned]
 
@@ -138,7 +159,7 @@ def chunk_text_for_speech(
             chunks.append(sentence)
             continue
 
-        sub_parts = re.split(r"(?<=[,;:])\s+", sentence)
+        sub_parts = re.split(r"(?<=[,;:])\s+|(?<=[，；：])\s*", sentence)
         sub_parts = [part.strip() for part in sub_parts if part.strip()]
         if not sub_parts:
             sub_parts = [sentence]
@@ -149,6 +170,14 @@ def chunk_text_for_speech(
                 continue
 
             words = sub.split()
+            if len(words) <= 1:
+                # CJK or unspaced long clause: split cleanly by character budget.
+                for start in range(0, len(sub), fallback_chunk_chars):
+                    piece = sub[start : start + fallback_chunk_chars].strip()
+                    if piece:
+                        chunks.append(piece)
+                continue
+
             current: List[str] = []
             current_len = 0
             for word in words:
@@ -644,6 +673,7 @@ def _normalize_scene_item(item: Any, index: int) -> NarrationScene:
         lead_in_s = float(item.get("lead_in_s", 0.45))
         tail_pad_s = float(item.get("tail_pad_s", 0.65))
         subtitle = str(item.get("subtitle") or "").strip()
+        caption = str(item.get("caption") or "").strip()
         return NarrationScene(
             id=scene_id,
             text=text,
@@ -651,6 +681,7 @@ def _normalize_scene_item(item: Any, index: int) -> NarrationScene:
             lead_in_s=max(0.0, lead_in_s),
             tail_pad_s=max(0.0, tail_pad_s),
             subtitle=subtitle,
+            caption=caption,
         )
     raise ValueError(
         f"Unsupported narration scene entry at index {index}: {type(item).__name__}"
@@ -746,6 +777,10 @@ def narrate_scenes(
     write_srt: bool = True,
     add_chimes: bool = False,
     master_sample_rate: int = 44100,
+    normalize_pronunciations: bool = False,
+    extra_pronunciations: Optional[Mapping[str, str]] = None,
+    lock_document_language: bool = True,
+    max_retries: int = 0,
     cancel_check: Optional[Callable[[], bool]] = None,
     progress_callback: Optional[Callable[[int, int, str], None]] = None,
 ) -> NarrationBatchResult:
@@ -767,6 +802,37 @@ def narrate_scenes(
         lang=lang,
     )
 
+    from annolid.services.tts_pronunciation import (
+        detect_document_language,
+        normalize_tts_text,
+    )
+
+    # Lock one consistent language across the whole video script when auto-detect
+    # is active so a single sentence mentioning a European surname or acronym
+    # never flips a multilingual TTS engine into a different accent mid-video.
+    explicit_lang_requested = bool(lang and str(lang).strip().lower() != "auto")
+    effective_lang = str(resolved.get("lang", "en-us") or "en-us")
+    doc_lang, doc_conf = detect_document_language(
+        [s.caption or s.subtitle or s.text for s in scene_list],
+        fallback_lang=effective_lang,
+    )
+    norm_lang = (
+        doc_lang if (not explicit_lang_requested and doc_conf > 0.0) else effective_lang
+    )
+    if (
+        lock_document_language
+        and not explicit_lang_requested
+        and (
+            str(resolved.get("engine", "")).strip().lower() == "neutts"
+            and bool(resolved.get("neutts_auto_detect_language", True))
+        )
+    ):
+        locked_lang = doc_lang if doc_conf > 0.0 else effective_lang
+        resolved = dict(resolved)
+        resolved["lang"] = locked_lang
+        resolved["neutts_auto_detect_language"] = False
+        effective_lang = locked_lang
+
     out_root = Path(output_dir).expanduser()
     out_root.mkdir(parents=True, exist_ok=True)
 
@@ -774,6 +840,7 @@ def narrate_scenes(
     master_chunks: List[np.ndarray] = []
     cur_t = 0.0
     total_scenes = len(scene_list)
+    attempts = max(1, int(max_retries) + 1)
 
     for idx, scene in enumerate(scene_list):
         if cancel_check is not None and cancel_check():
@@ -784,13 +851,53 @@ def narrate_scenes(
                 total_scenes,
                 f"Synthesizing scene {idx + 1}/{total_scenes} ({scene.id})…",
             )
-        synth = synthesize_text(
-            scene.text,
-            settings=resolved,
-            sentence_pause_s=sentence_pause_s,
-            normalize_peak=normalize_peak,
-            cancel_check=cancel_check,
+        display_caption = scene.subtitle or scene.caption or scene.text
+        spoken_text = (
+            normalize_tts_text(
+                scene.text,
+                lang=norm_lang,
+                extra_pronunciations=extra_pronunciations,
+            )
+            if normalize_pronunciations
+            else scene.text
         )
+        last_exc: Optional[Exception] = None
+        synth: Optional[SpeechSynthesisResult] = None
+        for attempt in range(attempts):
+            try:
+                synth = synthesize_text(
+                    spoken_text,
+                    settings=resolved,
+                    sentence_pause_s=sentence_pause_s,
+                    normalize_peak=normalize_peak,
+                    cancel_check=cancel_check,
+                )
+                break
+            except (
+                ValueError,
+                TypeError,
+                KeyError,
+                ImportError,
+                ModuleNotFoundError,
+            ):
+                raise
+            except Exception as exc:
+                last_exc = exc
+                if attempt + 1 >= attempts or (
+                    cancel_check is not None and cancel_check()
+                ):
+                    raise
+                logger.warning(
+                    "Transient TTS error on scene %s (attempt %d/%d): %s; retrying",
+                    scene.id,
+                    attempt + 1,
+                    attempts,
+                    exc,
+                )
+        assert synth is not None or last_exc is not None
+        if synth is None:
+            raise last_exc  # pragma: no cover
+
         fname = scene.filename.strip() or f"vo_{idx + 1:02d}.wav"
         if not fname.lower().endswith(".wav"):
             fname = f"{fname}.wav"
@@ -824,10 +931,10 @@ def narrate_scenes(
                 audio_path=wav_path,
                 duration_s=round(dur_clip, 3),
                 sample_rate=synth.sample_rate,
-                text=scene.text,
+                text=spoken_text,
                 start_s=round(start_s, 3),
                 end_s=round(end_s, 3),
-                subtitle=scene.subtitle,
+                subtitle=display_caption,
             )
         )
 
@@ -884,7 +991,8 @@ def narrate_scenes(
                 "sample_rate": c.sample_rate,
                 "start_s": c.start_s,
                 "end_s": c.end_s,
-                "text": c.text,
+                "text": c.subtitle or c.text,
+                "spoken_text": c.text,
             }
             for c in clip_results
         ],

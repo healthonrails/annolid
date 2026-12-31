@@ -125,6 +125,25 @@ def _cmd_validate(args: argparse.Namespace) -> int:
                 latex_issues.append(
                     {"location": loc, "tex": tex, "error": str(chk["error"])}
                 )
+    tts_audit = None
+    if bool(getattr(args, "check_tts", False)):
+        from annolid.services.tts_pronunciation import audit_narration_pronunciation
+
+        items = [
+            {
+                "id": f"{sc.id}/{b.id}",
+                "caption": b.caption,
+                "tts": b.tts,
+            }
+            for sc in spec.scenes
+            for b in sc.beats
+        ]
+        tts_audit = audit_narration_pronunciation(
+            items,
+            lang=getattr(args, "lang", None),
+            extra_pronunciations=spec.extra_pronunciations or None,
+        )
+
     all_ok = audit.ok and not latex_issues
     payload = {
         "spec_path": str(spec_path),
@@ -134,6 +153,8 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     }
     if bool(getattr(args, "check_latex", False)):
         payload["latex_issues"] = latex_issues
+    if tts_audit is not None:
+        payload["tts_audit"] = tts_audit
     if args.json:
         print(json.dumps(payload, indent=2, ensure_ascii=False))
     else:
@@ -149,6 +170,20 @@ def _cmd_validate(args: argparse.Namespace) -> int:
             print(f"  [LATEX ERROR] {issue['location']}: {issue['error']}")
         for warn in audit.warnings:
             print(f"  [PEDAGOGY TIP] {warn}")
+        if tts_audit is not None:
+            print(
+                f"TTS Audit: document_lang={tts_audit['document_lang']} "
+                f"(conf={tts_audit['document_lang_confidence']:.2f}), "
+                f"warnings={tts_audit['warning_count']}"
+            )
+            for item in tts_audit["items"]:
+                if item["spoken"] != item["caption"] or item["warnings"]:
+                    print(f"  [{item['id']}]")
+                    print(f"    caption: {item['caption']}")
+                    if item["spoken"] != item["caption"]:
+                        print(f"    spoken : {item['spoken']}")
+                    for warn in item["warnings"]:
+                        print(f"    [TTS TIP] {warn}")
     return 0 if all_ok else 1
 
 
@@ -348,6 +383,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--check-latex",
         action="store_true",
         help="Verify every LaTeX expression parses cleanly in STIX mathtext without fallback.",
+    )
+    p_val.add_argument(
+        "--check-tts",
+        action="store_true",
+        help="Audit caption vs normalized TTS spoken text, document language, and pronunciation hazards.",
+    )
+    p_val.add_argument(
+        "--lang",
+        default=None,
+        help="Optional language code override for --check-tts audit (e.g. en-us, zh, fr).",
     )
     p_val.add_argument("--json", action="store_true", help="Output JSON.")
     p_val.set_defaults(_fn=_cmd_validate)

@@ -240,6 +240,12 @@ from annolid.services.explainer_video_narration import (
     resolve_explainer_voice_settings,
     synthesize_beat_narration,
 )
+from annolid.services.tts_pronunciation import (
+    PronunciationAuditItem,
+    audit_narration_pronunciation,
+    detect_document_language,
+    normalize_tts_text,
+)
 from annolid.services.tutorial_video_service import (
     VideoVerificationReport,
     format_chapter_timestamp,
@@ -1455,6 +1461,8 @@ def render_explainer_video(
             prompt_path=prompt_path,
             speed=speed,
             lang=lang,
+            normalize_acronyms=normalize_acronyms,
+            extra_pronunciations=extra_pronunciations,
         )
         if outro_voice_dur_s > 0.0:
             outro_s = max(outro_s, outro_voice_delay_s + outro_voice_dur_s + 0.95)
@@ -2023,6 +2031,11 @@ def run_explainer_cli_script(
     parser.add_argument(
         "--speed", type=float, default=None, help="Optional speech speed."
     )
+    parser.add_argument(
+        "--lang",
+        default=None,
+        help="Optional language code override (e.g. en-us, zh, ja, fr, de, es).",
+    )
     parser.add_argument("--fps", type=int, default=DEFAULT_FPS, help="Video FPS.")
     parser.add_argument("--crf", type=int, default=18, help="H.264 CRF quality.")
     parser.add_argument("--preset", default="medium", help="FFmpeg x264 preset.")
@@ -2048,27 +2061,46 @@ def run_explainer_cli_script(
         print(json.dumps(audit, indent=2, ensure_ascii=False))
         return 0
     if args.check_tts:
+        from annolid.services.tts_pronunciation import audit_narration_pronunciation
+
         specs = _coerce_scene_specs(scenes)
-        rows = []
-        for sc in specs:
-            for b in sc.beats:
-                spoken = (
-                    b.tts
-                    if b.tts is not None
-                    else normalize_tts_acronyms(
-                        b.caption, extra_pronunciations=extra_pronunciations
-                    )
-                )
-                rows.append(
-                    {
-                        "scene": sc.id,
-                        "beat": b.id,
-                        "words": len(b.caption.split()),
-                        "caption": b.caption,
-                        "spoken": spoken,
-                    }
-                )
-        print(json.dumps({"beats": rows, "audit": audit}, indent=2, ensure_ascii=False))
+        audit_items = [
+            {"id": f"{sc.id}/{b.id}", "caption": b.caption, "tts": b.tts}
+            for sc in specs
+            for b in sc.beats
+        ]
+        tts_audit = audit_narration_pronunciation(
+            audit_items,
+            lang=args.lang,
+            extra_pronunciations=extra_pronunciations,
+        )
+        rows = [
+            {
+                "scene": item["id"].split("/", 1)[0],
+                "beat": item["id"].split("/", 1)[1]
+                if "/" in item["id"]
+                else item["id"],
+                "words": item["words"],
+                "detected_lang": item["detected_lang"],
+                "caption": item["caption"],
+                "spoken": item["spoken"],
+                "warnings": item["warnings"],
+            }
+            for item in tts_audit["items"]
+        ]
+        print(
+            json.dumps(
+                {
+                    "document_lang": tts_audit["document_lang"],
+                    "document_lang_confidence": tts_audit["document_lang_confidence"],
+                    "tts_warnings": tts_audit["warnings"],
+                    "beats": rows,
+                    "audit": audit,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
         return 0
     for warn in audit["warnings"]:
         print(f"[pacing tip] {warn}", flush=True)
@@ -2084,6 +2116,7 @@ def run_explainer_cli_script(
             engine=args.engine,
             voice=args.voice,
             speed=args.speed,
+            lang=args.lang,
             extra_pronunciations=extra_pronunciations,
             progress_callback=lambda i, n, msg: print(f"[{i}/{n}] {msg}", flush=True),
         )
@@ -2107,6 +2140,8 @@ def run_explainer_cli_script(
                 engine=args.engine,
                 voice=args.voice,
                 speed=args.speed,
+                lang=args.lang,
+                extra_pronunciations=extra_pronunciations,
             )
         print(
             json.dumps(
@@ -2164,6 +2199,7 @@ def run_explainer_cli_script(
         engine=args.engine,
         voice=args.voice,
         speed=args.speed,
+        lang=args.lang,
         extra_pronunciations=extra_pronunciations,
         fps=int(args.fps),
         crf=int(args.crf),
@@ -2209,6 +2245,7 @@ __all__ = [
     "NotationItem",
     "NumberPlane",
     "PALETTES",
+    "PronunciationAuditItem",
     "RATE_FUNCTIONS",
     "RateFn",
     "STORY_KIND_STYLES",
@@ -2219,6 +2256,7 @@ __all__ = [
     "ValueKeyframe",
     "ValueTracker",
     "array_to_colormap_qimage",
+    "audit_narration_pronunciation",
     "audit_scene_beats",
     "beat_prog",
     "beat_pulse",
@@ -2242,6 +2280,7 @@ __all__ = [
     "compute_iterative_ct_reconstruction",
     "compute_radon_sinogram",
     "describe_explainer_voice",
+    "detect_document_language",
     "double_smooth",
     "draw_1d_signal_card",
     "draw_act_interlude",
@@ -2329,6 +2368,7 @@ __all__ = [
     "make_sphere_mesh",
     "make_torus_mesh",
     "normalize_tts_acronyms",
+    "normalize_tts_text",
     "overshoot",
     "qcol",
     "render_explainer_video",

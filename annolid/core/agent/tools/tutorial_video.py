@@ -204,6 +204,10 @@ class AnnolidTutorialVideoTool(FunctionTool):
                     "type": "boolean",
                     "description": "Verify referenced media files exist on disk during validate (default: true).",
                 },
+                "check_tts": {
+                    "type": "boolean",
+                    "description": "Audit caption vs spoken TTS text, language lock, and pronunciation hazards during validate.",
+                },
             },
             "required": ["action"],
         }
@@ -425,17 +429,33 @@ class AnnolidTutorialVideoTool(FunctionTool):
                     base_dir=spec_path.parent,
                     check_assets=bool(kwargs.get("check_assets", True)),
                 )
-                return json.dumps(
-                    {
-                        "ok": len(errors) == 0,
-                        "spec_path": str(spec_path),
-                        "title": spec.title,
-                        "scenes_count": len(spec.scenes),
-                        "errors": errors,
-                    },
-                    indent=2,
-                    ensure_ascii=False,
-                )
+                payload: dict[str, Any] = {
+                    "ok": len(errors) == 0,
+                    "spec_path": str(spec_path),
+                    "title": spec.title,
+                    "scenes_count": len(spec.scenes),
+                    "errors": errors,
+                }
+                if bool(kwargs.get("check_tts", False)):
+                    from annolid.services.tts_pronunciation import (
+                        audit_narration_pronunciation,
+                    )
+
+                    items = [
+                        {
+                            "id": sc.id,
+                            "caption": sc.narration or sc.subtitle or sc.title,
+                            "tts": sc.tts,
+                        }
+                        for sc in spec.scenes
+                    ]
+                    payload["tts_audit"] = audit_narration_pronunciation(
+                        items,
+                        lang=kwargs.get("lang") or spec.voice.lang,
+                        extra_pronunciations=spec.voice.extra_pronunciations or None,
+                        normalize=bool(spec.voice.normalize_pronunciations),
+                    )
+                return json.dumps(payload, indent=2, ensure_ascii=False)
 
             if action == "render":
                 raw_spec = str(kwargs.get("spec_path") or "").strip()

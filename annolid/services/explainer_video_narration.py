@@ -17,7 +17,17 @@ from typing import Any, Callable, Mapping, Sequence
 import wave
 
 from annolid.domain.tutorial_video import estimate_narration_duration_s
+from annolid.services.tts_pronunciation import (
+    _DECIMAL_RE as _DECIMAL_RE,
+    _DIGIT_WORDS as _DIGIT_WORDS,
+    _ENGLISH_ACRONYM_AND_UNIT_PATTERNS,
+    _speak_decimal as _speak_decimal,
+    detect_document_language,
+    normalize_tts_text,
+)
 from annolid.utils.atomic_io import atomic_write_json, atomic_write_text
+
+_DEFAULT_TTS_PATTERNS = _ENGLISH_ACRONYM_AND_UNIT_PATTERNS
 
 _DEFAULT_CHIME_FREQS: tuple[float, ...] = (
     523.25,
@@ -82,204 +92,30 @@ class BeatNarrationResult:
 # ---------------------------------------------------------------------------
 # Pronunciation normalization for TTS (clean display captions stay untouched)
 # ---------------------------------------------------------------------------
-_DIGIT_WORDS: dict[str, str] = {
-    "0": "zero",
-    "1": "one",
-    "2": "two",
-    "3": "three",
-    "4": "four",
-    "5": "five",
-    "6": "six",
-    "7": "seven",
-    "8": "eight",
-    "9": "nine",
-}
-
-# Ordered longest/most-specific patterns first. Word boundaries protect ordinary
-# English words (e.g., lowercase "map", "mapping", "capable").
-_DEFAULT_TTS_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (
-        re.compile(r"\bmAP@0\.5:0\.95\b"),
-        "M A-P at zero point five to zero point nine five",
-    ),
-    (re.compile(r"\bmAP@0\.50\b"), "M A-P at zero point five zero"),
-    (re.compile(r"\bmAP@0\.5\b"), "M A-P at zero point five"),
-    (re.compile(r"\bmAP\b"), "M A-P"),
-    (re.compile(r"\bIoU\b"), "I O U"),
-    (re.compile(r"\bPASCAL VOC\b"), "PASCAL V O C"),
-    (re.compile(r"\bR-CNN\b"), "R C N N"),
-    (re.compile(r"\bPR\s+curve\b"), "P R curve"),
-    (re.compile(r"\bAUROC\b"), "A U R O C"),
-    (re.compile(r"\bROC\b"), "R O C"),
-    (re.compile(r"\bAUC\b"), "A U C"),
-    (re.compile(r"\bOKS\b"), "O K S"),
-    (re.compile(r"\bNMS\b"), "N M S"),
-    (re.compile(r"\bAP\b"), "A-P"),
-    (re.compile(r"\bTP\b"), "T P"),
-    (re.compile(r"\bFP\b"), "F P"),
-    (re.compile(r"\bFN\b"), "F N"),
-    (re.compile(r"\bTN\b"), "T N"),
-    (re.compile(r"\bFPS\b"), "F P S"),
-    (re.compile(r"\bGPU\b"), "G P U"),
-    (re.compile(r"\bCPU\b"), "C P U"),
-    (re.compile(r"\bCNN\b"), "C N N"),
-    (re.compile(r"\bRNN\b"), "R N N"),
-    (re.compile(r"\bMLP\b"), "M L P"),
-    (re.compile(r"\bLLM\b"), "L L M"),
-    (re.compile(r"\bLLMs\b"), "L L Ms"),
-    (re.compile(r"\bVLM\b"), "V L M"),
-    (re.compile(r"\bVLMs\b"), "V L Ms"),
-    (re.compile(r"\bSGD\b"), "S G D"),
-    (re.compile(r"\bRGB\b"), "R G B"),
-    (re.compile(r"\bPDE\b"), "P D E"),
-    (re.compile(r"\bODE\b"), "O D E"),
-    (re.compile(r"\bPCA\b"), "P C A"),
-    (re.compile(r"\bSVD\b"), "S V D"),
-    (re.compile(r"\bFFT\b"), "F F T"),
-    (re.compile(r"\bDFT\b"), "D F T"),
-    (re.compile(r"\bKL\b"), "K L"),
-    (re.compile(r"\bGQA\b"), "G Q A"),
-    (re.compile(r"\bMHA\b"), "M H A"),
-    (re.compile(r"\bKV\b"), "K V"),
-    (re.compile(r"\bRoPE\b"), "rope"),
-    (re.compile(r"\bReLU\b"), "ray-loo"),
-    (re.compile(r"\bGELU\b"), "jay-loo"),
-    (re.compile(r"\bLoRA\b"), "low-rah"),
-    (re.compile(r"\bRLHF\b"), "R L H F"),
-    (re.compile(r"\bDPO\b"), "D P O"),
-    (re.compile(r"\bPPO\b"), "P P O"),
-    (re.compile(r"\bSFT\b"), "S F T"),
-    (re.compile(r"\bMCMC\b"), "M C M C"),
-    (re.compile(r"\bHMAC\b"), "H-mac"),
-    (re.compile(r"\bECDSA\b"), "E C D S A"),
-    (re.compile(r"\bAES\b"), "A E S"),
-    (re.compile(r"\bRSA\b"), "R S A"),
-    (re.compile(r"\bSHA\b"), "shah"),
-    (re.compile(r"\bPKI\b"), "P K I"),
-    (re.compile(r"\bCBC\b"), "C B C"),
-    (re.compile(r"\bGCM\b"), "G C M"),
-    (re.compile(r"\bECB\b"), "E C B"),
-    (re.compile(r"\bFP32\b"), "F P thirty two"),
-    (re.compile(r"\bFP16\b"), "F P sixteen"),
-    (re.compile(r"\bBF16\b"), "B F sixteen"),
-    (re.compile(r"\bINT8\b"), "int eight"),
-    (re.compile(r"\bNaN\b"), "not a number"),
-    (re.compile(r"\bNaNs\b"), "not a numbers"),
-    (re.compile(r"\bSRAM\b"), "S ram"),
-    (re.compile(r"\bHBM\b"), "H B M"),
-    (re.compile(r"\bLogSumExp\b"), "log sum exp"),
-    (re.compile(r"\bargmax\b"), "arg max"),
-    (re.compile(r"\bargmin\b"), "arg min"),
-    (re.compile(r"\bPyTorch\b"), "Pie Torch"),
-    (re.compile(r"\bAPI\b"), "A P I"),
-    (re.compile(r"\bCLI\b"), "C L I"),
-    (re.compile(r"\bJSON\b"), "jay-son"),
-    (re.compile(r"\bYAML\b"), "yammel"),
-    (re.compile(r"\bTCP\b"), "T C P"),
-    (re.compile(r"\bUDP\b"), "U D P"),
-    (re.compile(r"\bHTTP\b"), "H T T P"),
-    (re.compile(r"\bWi-Fi\b"), "Why Fie"),
-    (re.compile(r"\bMRI\b"), "M R I"),
-    (re.compile(r"\bEM\b"), "E M"),
-    (re.compile(r"\bRF\b"), "R F"),
-    (re.compile(r"\bAC\b"), "A C"),
-    (re.compile(r"\bDC\b"), "D C"),
-    (re.compile(r"\bGHz\b"), "gigahertz"),
-    (re.compile(r"\bMHz\b"), "megahertz"),
-    (re.compile(r"\bkHz\b"), "kilohertz"),
-    (re.compile(r"\bHz\b"), "hertz"),
-    (re.compile(r"\bm/s\b"), "meters per second"),
-    (re.compile(r"\b3D\b"), "three D"),
-    (re.compile(r"\b2D\b"), "two D"),
-    (re.compile(r"\b1D\b"), "one D"),
-    (re.compile(r"\bCT\b"), "C T"),
-    (re.compile(r"\bFBP\b"), "F B P"),
-    (re.compile(r"\bSART\b"), "S A R T"),
-    (re.compile(r"\bSIRT\b"), "S I R T"),
-    (re.compile(r"\bMBIR\b"), "M B I R"),
-    (re.compile(r"\bFDK\b"), "F D K"),
-    (re.compile(r"\bPCCT\b"), "P C C T"),
-    (re.compile(r"\bPSF\b"), "P S F"),
-    (re.compile(r"\bSNR\b"), "S N R"),
-    (re.compile(r"\bCNR\b"), "C N R"),
-    (re.compile(r"\bHU\b"), "Hounsfield units"),
-    (re.compile(r"\bkVp\b"), "kilovolts peak"),
-    (re.compile(r"\bmAs\b"), "milliampere seconds"),
-    (re.compile(r"\bmSv\b"), "millisieverts"),
-    (re.compile(r"\bCSIRO\b"), "C S I R O"),
-    (re.compile(r"\bPNAS\b"), "P N A S"),
-    (re.compile(r"\bX-rays\b"), "X rays"),
-    (re.compile(r"\bX-ray\b"), "X ray"),
-    (re.compile(r"\bEMI\b"), "E M I"),
-    (re.compile(r"\bRAF\b"), "R A F"),
-    (re.compile(r"\bDHSS\b"), "D H S S"),
-    (re.compile(r"(?<![\d.])1\s*°"), "1 degree"),
-    (re.compile(r"(?<=\d)\s*°"), " degrees"),
-    (re.compile(r"\bUV-Vis\b"), "U V Vis"),
-    (re.compile(r"\bNIR\b"), "near infrared"),
-    (re.compile(r"\bUV\b"), "U V"),
-    (re.compile(r"\bIR\b"), "infrared"),
-    (re.compile(r"\bLEDs\b"), "L E Dees"),
-    (re.compile(r"\bLED\b"), "L E D"),
-    (re.compile(r"\bSpO2\b"), "S P O two"),
-    (re.compile(r"\bHbO2\b"), "H B O two"),
-    (re.compile(r"\bCO2\b"), "C O two"),
-    (re.compile(r"\bDNA\b"), "D N A"),
-    (re.compile(r"\bRNA\b"), "R N A"),
-    (re.compile(r"\bpH\b"), "P H"),
-    (re.compile(r"\bOD600\b"), "O D six hundred"),
-    (re.compile(r"\bmol/L\b"), "moles per liter"),
-    (re.compile(r"(?<![\d.])1\s*nm\b"), "1 nanometer"),
-    (re.compile(r"(?<![\d.])1\s*cm\b"), "1 centimeter"),
-    (re.compile(r"(?<![\d.])1\s*mm\b"), "1 millimeter"),
-    (re.compile(r"(?<=\d)\s*nm\b"), " nanometers"),
-    (re.compile(r"(?<=\d)\s*cm\b"), " centimeters"),
-    (re.compile(r"(?<=\d)\s*mm\b"), " millimeters"),
-    (re.compile(r"(?<=\d)\s*mM\b"), " millimolar"),
-    (re.compile(r"(?<=\d)\s*μM\b"), " micromolar"),
-    (re.compile(r"(?<=\d)\s*%"), " percent"),
-    (re.compile(r"\blog10\b"), "log base ten"),
-    (re.compile(r"\bGT\b"), "ground truth"),
-    (re.compile(r"\s*[—–]\s*"), ", "),
-)
-
-_DECIMAL_RE = re.compile(r"(?<![A-Za-z0-9.])(\d+)\.(\d+)(?![A-Za-z0-9]|\.\d)")
-
-
-def _speak_decimal(match: re.Match[str]) -> str:
-    whole, frac = match.group(1), match.group(2)
-    whole_spoken = _DIGIT_WORDS.get(whole, whole)
-    frac_spoken = " ".join(_DIGIT_WORDS.get(ch, ch) for ch in frac)
-    return f"{whole_spoken} point {frac_spoken}"
-
-
 def normalize_tts_acronyms(
     text: str,
     *,
     extra_pronunciations: Mapping[str, str] | None = None,
     spell_decimals: bool = True,
+    lang: str | None = "en-us",
+    normalize_names: bool = True,
+    normalize_symbols: bool = True,
 ) -> str:
     """Convert clean technical caption text into phonemizer-friendly spoken text.
 
-    Leaves ``captions.srt`` untouched while preventing common Kokoro/espeak
-    mispronunciations such as ``mAP`` -> "em app", ``IoU`` -> "ee-oh-you", or
-    bare ``A`` reducing to a schwa.
+    Delegates to :func:`annolid.services.tts_pronunciation.normalize_tts_text`
+    so display captions stay untouched while acronyms, symbols, math operators,
+    units, decimals, and scientific names are pronounced cleanly in the target
+    language.
     """
-    out = str(text or "").strip()
-    if not out:
-        return ""
-    if extra_pronunciations:
-        for src, dst in extra_pronunciations.items():
-            if not src:
-                continue
-            pat = re.compile(rf"(?<!\w){re.escape(str(src))}(?!\w)")
-            out = pat.sub(str(dst), out)
-    for pat, repl in _DEFAULT_TTS_PATTERNS:
-        out = pat.sub(repl, out)
-    if spell_decimals:
-        out = _DECIMAL_RE.sub(_speak_decimal, out)
-    out = re.sub(r"\s{2,}", " ", out).strip()
-    return out
+    return normalize_tts_text(
+        text,
+        lang=lang,
+        extra_pronunciations=extra_pronunciations,
+        spell_decimals=spell_decimals,
+        normalize_names=normalize_names,
+        normalize_symbols=normalize_symbols,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -735,6 +571,20 @@ def synthesize_beat_narration(
     beats_dir = vo_dir / "beats"
     beats_dir.mkdir(parents=True, exist_ok=True)
 
+    # Detect document-level language across all captions so spoken normalization
+    # respects non-English scripts and NeuTTS never flips accent mid-video on a
+    # single beat containing a European surname or math notation.
+    all_captions = [b.caption for sc in scene_specs for b in sc.beats if b.caption]
+    explicit_lang_str = (
+        str(lang).strip()
+        if (lang is not None and str(lang).strip().lower() not in {"", "auto"})
+        else None
+    )
+    detected_doc_lang, _doc_conf = detect_document_language(
+        all_captions, fallback_lang=explicit_lang_str or "en"
+    )
+    norm_lang = explicit_lang_str or detected_doc_lang
+
     # Precompute spoken strings first so reuse_existing=True can hit an existing
     # timeline cleanly even in sandboxed environments where ~/.annolid is unreachable.
     spoken_only_map: dict[tuple[str, str], str] = {}
@@ -745,7 +595,9 @@ def synthesize_beat_narration(
                 if beat.tts is not None
                 else (
                     normalize_tts_acronyms(
-                        beat.caption, extra_pronunciations=extra_pronunciations
+                        beat.caption,
+                        extra_pronunciations=extra_pronunciations,
+                        lang=norm_lang,
                     )
                     if normalize_acronyms
                     else beat.caption
@@ -781,6 +633,19 @@ def synthesize_beat_narration(
             speed=speed,
             lang=lang,
         )
+        if (
+            explicit_lang_str is None
+            and str(resolved_settings.get("engine", "")).strip().lower() == "neutts"
+            and bool(resolved_settings.get("neutts_auto_detect_language", True))
+        ):
+            locked_lang = (
+                detected_doc_lang
+                if (_doc_conf > 0.0 and detected_doc_lang)
+                else str(resolved_settings.get("lang") or detected_doc_lang or "en")
+            )
+            resolved_settings = dict(resolved_settings)
+            resolved_settings["lang"] = locked_lang
+            resolved_settings["neutts_auto_detect_language"] = False
         voice_desc = describe_explainer_voice(resolved_settings)
 
     beat_spoken_map: dict[tuple[str, str], tuple[str, str]] = {}
@@ -1010,16 +875,18 @@ def synthesize_beat_narration(
     captions_path = out_root / "captions.srt"
 
     active_engine = str(resolved_settings.get("engine", "kokoro"))
-    active_voice = (
-        resolved_settings.get("pocket_voice")
-        if active_engine == "pocket"
-        else resolved_settings.get("voice", "")
-    )
-    active_speed = (
-        resolved_settings.get("pocket_speed", 1.0)
-        if active_engine == "pocket"
-        else resolved_settings.get("speed", 1.0)
-    )
+    if active_engine == "pocket":
+        active_voice = resolved_settings.get("pocket_voice", "")
+        active_speed = resolved_settings.get("pocket_speed", 1.0)
+    elif active_engine == "neutts":
+        ref_p = str(resolved_settings.get("neutts_ref_audio_path", "") or "").strip()
+        active_voice = (
+            Path(ref_p).name if ref_p else resolved_settings.get("neutts_speaker", "")
+        )
+        active_speed = resolved_settings.get("neutts_speed", 1.0)
+    else:
+        active_voice = resolved_settings.get("voice", "")
+        active_speed = resolved_settings.get("speed", 1.0)
     timeline: dict[str, Any] = {
         "schema_version": "1.0",
         "engine": active_engine,

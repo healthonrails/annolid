@@ -30,30 +30,33 @@ _GENERATION_LOCK = threading.Lock()
 # -----------------------------
 # Text cleanup for TTS
 # -----------------------------
-# Include more hyphen-like chars seen in PDF extraction:
+# Include hyphen-like chars seen in PDF line-break hyphenation:
 # - ASCII hyphen-minus: -
-# - hyphen: ‐ (U+2010)
-# - non-breaking hyphen: - (U+2011)
-# - figure dash: ‒ (U+2012)
-# - en dash: – (U+2013)
-# - em dash: — (U+2014)
-# - minus sign: − (U+2212)  (occasionally appears)
-_HYPHEN_CHARS = r"\-‐-‒–—−"
+# - Unicode hyphen: ‐ (U+2010)
+# - non-breaking hyphen: ‑ (U+2011)
+# Keep em-dash (—), en-dash (–), figure dash (‒), and minus (−) OUT of
+# word-joining rules so spaced parenthetical dashes ("polygon — all") NEVER
+# glue two separate words together into gibberish ("polygonall").
+_LINEBREAK_HYPHEN_CHARS = r"\-\u2010\u2011"
 
 # 1) Join hyphenation across line breaks: "gen-\n   eral" -> "general"
 _HYPHEN_LINEBREAK_RE = re.compile(
-    rf"(\w)[{_HYPHEN_CHARS}]\s*(?:\r?\n)+\s*(\w)",
+    rf"(\w)[{_LINEBREAK_HYPHEN_CHARS}]\s*(?:\r?\n)+\s*(\w)",
     re.UNICODE,
 )
 
 # Soft hyphen (discretionary hyphen)
 _SOFT_HYPHEN_RE = re.compile("\u00ad")
 
-# 2) Join hyphenation that survived flattening: "gen-   eral" -> "general"
-# Conservative: require the right side to start lowercase (common in hyphenated wraps).
+# 2) Join PDF hyphenation wraps that survived flattening: "gen-   eral" -> "general".
+# Require NO whitespace before the hyphen and 2+ spaces after so normal prose
+# hyphenated compounds or spaced dashes are never glued together.
 _HYPHEN_SPACES_RE = re.compile(
-    rf"(\b[A-Za-z]{{2,}})[{_HYPHEN_CHARS}]\s+([a-z][A-Za-z]{{1,}}\b)"
+    rf"(\b[A-Za-z]{{2,}})[{_LINEBREAK_HYPHEN_CHARS}]\s{{2,}}([a-z][A-Za-z]{{1,}}\b)"
 )
+
+# 3) Convert spaced or bare em/en dashes into natural spoken pauses.
+_EM_EN_DASH_RE = re.compile(r"\s*[—–]\s*")
 
 _WHITESPACE_RE = re.compile(r"\s+")
 
@@ -66,8 +69,9 @@ def _clean_text_for_tts(text: str) -> str:
         "gen-\\n  eral" -> "general"
         "sup-\\r\\nplying" -> "supplying"
     - Flatten remaining newlines -> spaces
-    - Join residual hyphen+spaces splits:
+    - Join residual multi-space PDF hyphen splits:
         "au-  dio" -> "audio"
+    - Convert em/en dashes into clean comma pauses instead of joining words
     - Normalize whitespace
     """
     text = (text or "").strip()
@@ -93,6 +97,9 @@ def _clean_text_for_tts(text: str) -> str:
     while prev != text:
         prev = text
         text = _HYPHEN_SPACES_RE.sub(r"\1\2", text)
+
+    # Turn em/en dashes into natural spoken pauses.
+    text = _EM_EN_DASH_RE.sub(", ", text)
 
     # Final whitespace normalization.
     text = _WHITESPACE_RE.sub(" ", text).strip()

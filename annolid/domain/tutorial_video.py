@@ -150,12 +150,18 @@ class VoiceConfig:
     add_chimes: bool = True
     sentence_pause_s: float = 0.25
     manifest_path: str | None = None
+    normalize_pronunciations: bool = True
+    extra_pronunciations: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
             "add_chimes": bool(self.add_chimes),
             "sentence_pause_s": float(self.sentence_pause_s),
         }
+        if not bool(self.normalize_pronunciations):
+            out["normalize_pronunciations"] = False
+        if self.extra_pronunciations:
+            out["extra_pronunciations"] = dict(self.extra_pronunciations)
         for key in (
             "profile",
             "engine",
@@ -179,6 +185,12 @@ class VoiceConfig:
             if speed_raw is not None and str(speed_raw).strip() != ""
             else None
         )
+        raw_extra = raw.get("extra_pronunciations") or {}
+        extra_map = (
+            {str(k): str(v) for k, v in raw_extra.items() if str(k).strip()}
+            if isinstance(raw_extra, Mapping)
+            else {}
+        )
         return cls(
             profile=_opt_str(raw.get("profile")),
             engine=_opt_str(raw.get("engine")),
@@ -189,6 +201,8 @@ class VoiceConfig:
             add_chimes=bool(raw.get("add_chimes", True)),
             sentence_pause_s=float(raw.get("sentence_pause_s", 0.25)),
             manifest_path=_opt_str(raw.get("manifest_path")),
+            normalize_pronunciations=bool(raw.get("normalize_pronunciations", True)),
+            extra_pronunciations=extra_map,
         )
 
 
@@ -448,6 +462,7 @@ class TutorialSceneSpec:
     title: str = ""
     subtitle: str = ""
     narration: str = ""
+    tts: str | None = None
     chapter_title: str = ""
     dark: bool | None = None
     duration_s: float | None = None
@@ -484,6 +499,8 @@ class TutorialSceneSpec:
             "subtitle": str(self.subtitle),
             "narration": str(self.narration),
         }
+        if self.tts is not None and str(self.tts).strip():
+            out["tts"] = str(self.tts).strip()
         if self.chapter_title:
             out["chapter_title"] = str(self.chapter_title)
         if self.dark is not None:
@@ -526,6 +543,7 @@ class TutorialSceneSpec:
             title=str(data.get("title") or "").strip(),
             subtitle=str(data.get("subtitle") or "").strip(),
             narration=str(data.get("narration") or "").strip(),
+            tts=_opt_str(data.get("tts")),
             chapter_title=str(data.get("chapter_title") or "").strip(),
             dark=None if dark_raw is None else bool(dark_raw),
             duration_s=None
@@ -641,6 +659,14 @@ class TutorialVideoSpec:
             TutorialSceneSpec.from_dict(item, index=i)
             for i, item in enumerate(raw_scenes, start=1)
         ]
+        voice_cfg = VoiceConfig.from_dict(data.get("voice"))
+        top_extra = data.get("extra_pronunciations")
+        if isinstance(top_extra, Mapping) and top_extra:
+            merged_extra = {
+                str(k): str(v) for k, v in top_extra.items() if str(k).strip()
+            }
+            merged_extra.update(voice_cfg.extra_pronunciations)
+            voice_cfg.extra_pronunciations = merged_extra
         return cls(
             schema_version=str(
                 data.get("schema_version") or TUTORIAL_VIDEO_SCHEMA_VERSION
@@ -657,7 +683,7 @@ class TutorialVideoSpec:
             preset=str(data.get("preset") or "medium").strip(),
             fade_s=float(data.get("fade_s", 0.30)),
             theme=str(data.get("theme") or "annolid_teal").strip().lower(),
-            voice=VoiceConfig.from_dict(data.get("voice")),
+            voice=voice_cfg,
             scenes=scenes,
             publish=PublishConfig.from_dict(data.get("publish")),
         )
