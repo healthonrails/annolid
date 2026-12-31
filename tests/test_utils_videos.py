@@ -310,6 +310,7 @@ def test_cancel_aware_ffmpeg_loop_does_not_timeout(tmp_path: Path, monkeypatch) 
         _ = bufsize
         return fake_proc
 
+    monkeypatch.setattr(videos_mod, "_resolve_ffmpeg_binary", lambda: "ffmpeg")
     monkeypatch.setattr(videos_mod.subprocess, "Popen", _fake_popen)
     monkeypatch.setattr(
         videos_mod.select,
@@ -333,8 +334,11 @@ def test_cancel_poll_interval_uses_environment_override(
     monkeypatch,
 ) -> None:
     monkeypatch.setenv("ANNOLID_FFMPEG_CANCEL_POLL_INTERVAL", "0.05")
-
     assert videos_mod._ffmpeg_cancel_poll_interval() == 0.05
+
+    for invalid in ("nan", "inf", "-inf", "0", "-1", "bogus"):
+        monkeypatch.setenv("ANNOLID_FFMPEG_CANCEL_POLL_INTERVAL", invalid)
+        assert videos_mod._ffmpeg_cancel_poll_interval() == 0.2
 
 
 def test_compress_and_rescale_video_emits_streaming_progress(
@@ -410,6 +414,7 @@ def test_compress_and_rescale_video_emits_streaming_progress(
         def kill(self):
             return None
 
+    monkeypatch.setattr(videos_mod, "_resolve_ffmpeg_binary", lambda: "ffmpeg")
     monkeypatch.setattr(
         videos_mod.subprocess,
         "Popen",
@@ -515,6 +520,7 @@ def test_windows_ffmpeg_progress_path_does_not_use_select(
         def kill(self):
             return None
 
+    monkeypatch.setattr(videos_mod, "_resolve_ffmpeg_binary", lambda: "ffmpeg")
     monkeypatch.setattr(
         videos_mod.subprocess,
         "Popen",

@@ -321,7 +321,7 @@ def _ffmpeg_cancel_poll_interval() -> float:
         interval = float(raw_value)
     except (TypeError, ValueError):
         return 0.2
-    if interval <= 0:
+    if not math.isfinite(interval) or interval <= 0:
         return 0.2
     return max(0.05, min(interval, 2.0))
 

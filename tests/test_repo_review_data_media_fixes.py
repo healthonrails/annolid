@@ -867,6 +867,7 @@ def test_utils_videos_posix_nonblocking_cancel_and_eof_handling(
 
     monkeypatch.setattr(videos_mod, "get_video_fps", lambda _p: 30.0)
     monkeypatch.setattr(videos_mod, "_probe_video_duration_ms", lambda _p: 10000)
+    monkeypatch.setattr(videos_mod, "_resolve_ffmpeg_binary", lambda: "ffmpeg")
     monkeypatch.setenv("ANNOLID_FFMPEG_CANCEL_POLL_INTERVAL", "0.02")
 
     # Spawn a real Python child that closes stderr (EOF), writes partial stdout
@@ -904,7 +905,7 @@ def test_utils_videos_posix_nonblocking_cancel_and_eof_handling(
 
     elapsed = time.perf_counter() - start_ts
     assert elapsed < 3.0, f"Cancel blocked for {elapsed:.2f}s"
-    assert created_procs
+    assert len(created_procs) == 1
     proc = created_procs[0]
     assert proc.poll() is not None
     assert proc.stdout is not None and proc.stdout.closed

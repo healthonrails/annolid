@@ -246,6 +246,7 @@ def test_compress_and_rescale_passes_progress_flags_for_streaming_popen(
         seen_cmds.append(list(cmd))
         return _FakeProc()
 
+    monkeypatch.setattr(videos_mod, "_resolve_ffmpeg_binary", lambda: "ffmpeg")
     monkeypatch.setattr(videos_mod.subprocess, "Popen", _fake_popen)
     monkeypatch.setattr(
         videos_mod.select,
