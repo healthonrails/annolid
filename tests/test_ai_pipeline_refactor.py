@@ -1191,8 +1191,8 @@ def test_adapter_error_isolation_start_failure_cleanup_and_image_mask_fidelity(
 
 def _make_sample_pdf(path: Path) -> Path:
     """Create a 3-page PDF: digital page 1, scanned image-only page 2, digital page 3."""
-    fitz = pytest.importorskip("fitz")
-    doc = fitz.open()
+    pymupdf = pytest.importorskip("pymupdf")
+    doc = pymupdf.open()
     try:
         # Page 1 (0-based idx 0): born-digital text (>= 20 chars)
         p0 = doc.new_page(width=360, height=240)
@@ -1205,7 +1205,7 @@ def _make_sample_pdf(path: Path) -> Path:
         img[30:70, 20:160] = 30
         ok, png_bytes = cv2.imencode(".png", img)
         assert ok
-        p1.insert_image(fitz.Rect(20, 20, 340, 220), stream=png_bytes.tobytes())
+        p1.insert_image(pymupdf.Rect(20, 20, 340, 220), stream=png_bytes.tobytes())
 
         # Page 3 (0-based idx 2): born-digital text (>= 20 chars)
         p2 = doc.new_page(width=360, height=240)

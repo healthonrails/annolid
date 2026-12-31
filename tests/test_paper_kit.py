@@ -382,9 +382,9 @@ def test_audit_title_and_style_catches_defects_and_preserves_adjacent_macros(
 def _write_valid_pdf(path: Path, text: str = "Axis 8pt", fontsize: float = 8.0) -> None:
     """Create a tiny valid 1-page vector PDF (7.2x3.5 in) for figure audit tests."""
     try:
-        import fitz  # type: ignore[import-not-found]
+        import pymupdf  # type: ignore[import-not-found]
 
-        doc = fitz.open()
+        doc = pymupdf.open()
         page = doc.new_page(width=7.2 * 72.0, height=3.5 * 72.0)
         page.insert_text((36, 72), text, fontsize=fontsize)
         doc.save(path)

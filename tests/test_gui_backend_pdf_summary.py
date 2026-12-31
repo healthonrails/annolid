@@ -48,7 +48,7 @@ def test_summarize_active_pdf_with_cache_emits_telemetry_and_reuses_cache(
             fitz_open_calls["count"] += 1
             return _Doc()
 
-    monkeypatch.setitem(sys.modules, "fitz", _FitzModule)
+    monkeypatch.setitem(sys.modules, "pymupdf", _FitzModule)
 
     def _state() -> dict[str, object]:
         return {
@@ -114,7 +114,7 @@ def test_summarize_active_pdf_with_cache_prefers_llm_summary_when_available(
             assert path == str(pdf_path)
             return _Doc()
 
-    monkeypatch.setitem(sys.modules, "fitz", _FitzModule)
+    monkeypatch.setitem(sys.modules, "pymupdf", _FitzModule)
 
     def _state() -> dict[str, object]:
         return {"ok": True, "has_pdf": True, "path": str(pdf_path)}
@@ -162,7 +162,7 @@ def test_summarize_active_pdf_with_cache_can_require_llm_summary(
             assert path == str(pdf_path)
             return _Doc()
 
-    monkeypatch.setitem(sys.modules, "fitz", _FitzModule)
+    monkeypatch.setitem(sys.modules, "pymupdf", _FitzModule)
 
     def _state() -> dict[str, object]:
         return {"ok": True, "has_pdf": True, "path": str(pdf_path)}

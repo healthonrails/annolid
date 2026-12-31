@@ -60,6 +60,7 @@ gui = [
 webengine = [
     # Embedded Chromium viewers (PDF reader, Three.js 3D viewer, embedded web/TensorBoard).
     "PySide6-Addons>=6.7.0",
+    "PySide6-WebEngine>=6.12.0",
 ]
 
 simulation = [
@@ -98,6 +99,7 @@ test = [
     "anyio>=4.0.0",
     "flake8>=7.0.0",
     "PySide6-Addons>=6.7.0",
+    "PySide6-WebEngine>=6.12.0",
     "scipy>=1.5.2",
     "scikit-learn>=1.7.2",
     'scikit-image>=0.20.0; python_version < "3.15"',
@@ -311,6 +313,7 @@ memory = [
 
 all = [
     "PySide6-Addons>=6.7.0",
+    "PySide6-WebEngine>=6.12.0",
     'mujoco>=3.0.0; python_version < "3.15"',
     "scipy>=1.5.2",
     "scikit-learn>=1.7.2",

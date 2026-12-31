@@ -100,7 +100,7 @@ def ocr_status(
         verify_checksums=verify_checksums,
     )
     ort_available = _module_available("onnxruntime")
-    fitz_available = _module_available("fitz")
+    pymupdf_available = _module_available("pymupdf") or _module_available("fitz")
     liteparse_available = _module_available("liteparse")
     layout_ready = bool(ort_available and model_info.get("layout_ready", False))
     active_backend = (
@@ -122,7 +122,7 @@ def ocr_status(
             "LayoutNet weights (`tablenet.onnx`) are not downloaded yet. "
             "Run `annolid-run ocr download --with-layout`."
         )
-    if not fitz_available:
+    if not pymupdf_available:
         warnings.append(
             'PyMuPDF is not installed (`pip install "annolid[pdf]"` needed for PDF OCR).'
         )
@@ -137,7 +137,7 @@ def ocr_status(
                 "install_hint": 'pip install "annolid[onnx]"',
             },
             "pymupdf": {
-                "available": fitz_available,
+                "available": pymupdf_available,
                 "install_hint": 'pip install "annolid[pdf]"',
             },
             "liteparse": {
@@ -197,6 +197,17 @@ def _load_rgb_array(
         elif arr.ndim == 3 and arr.shape[2] == 4:
             arr = arr[:, :, [2, 1, 0]] if is_bgr else arr[:, :, :3]
         return OcriaNanoOnnxEngine._ensure_rgb_uint8(arr), None
+
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        import io
+        from PIL import Image, ImageOps
+
+        raw_bytes = bytes(source)
+        if not raw_bytes:
+            raise ValueError("Empty image byte buffer supplied to OCR.")
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            img = ImageOps.exif_transpose(img)
+            return _pil_to_rgb_uint8(img), None
 
     if isinstance(source, (str, Path)):
         path = Path(source).expanduser()
@@ -590,8 +601,16 @@ def ocr_pdf(
             dpi=dpi,
         )
 
+    from annolid.core.media.pdf_render import import_pymupdf
+
     try:
-        import fitz  # type: ignore[import-not-found]
+        pymupdf = import_pymupdf(
+            required=True,
+            error_message=(
+                "PyMuPDF (pymupdf) is required for PDF OCR. "
+                'Install it with `pip install "annolid[pdf]"`.'
+            ),
+        )
     except ImportError as exc:
         raise RuntimeError(
             "PyMuPDF (pymupdf) is required for PDF OCR. "
@@ -611,7 +630,7 @@ def ocr_pdf(
     ocr_pages_count = 0
     digital_pages_count = 0
 
-    with fitz.open(str(path)) as doc:
+    with pymupdf.open(str(path)) as doc:
         if bool(getattr(doc, "needs_pass", False)):
             auth = getattr(doc, "authenticate", None)
             unlocked = bool(auth("")) if callable(auth) else False

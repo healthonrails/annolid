@@ -23,11 +23,9 @@ _PDF_LIKE_CACHE: dict[
 
 
 def _load_fitz():
-    try:
-        import fitz  # type: ignore[import-not-found]
-    except ModuleNotFoundError:
-        return None
-    return fitz
+    from annolid.core.media.pdf_render import import_pymupdf
+
+    return import_pymupdf(required=False)
 
 
 def _looks_like_generic_label(value: str | None) -> bool:
@@ -255,11 +253,11 @@ def _pdf_like_to_svg_and_labels_with_pymupdf(
     list[dict[str, object]],
     tuple[float, float, float, float] | None,
 ]:
-    fitz = _load_fitz()
-    if fitz is None:
-        raise ModuleNotFoundError("No module named 'fitz'")
+    pymupdf_mod = _load_fitz()
+    if pymupdf_mod is None:
+        raise ModuleNotFoundError("No module named 'pymupdf'")
 
-    document = fitz.open(path)
+    document = pymupdf_mod.open(path)
     try:
         if document.page_count < 1:
             raise ValueError(f"Vector document has no pages: {path}")

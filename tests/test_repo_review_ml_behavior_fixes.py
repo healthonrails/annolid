@@ -690,7 +690,7 @@ def test_frame_results_pdf_rgb_stop_race_and_numpy_sanitize(
         Matrix=lambda x, y: (x, y),
         open=lambda _p: _EncryptedDoc(),
     )
-    monkeypatch.setitem(sys.modules, "fitz", fake_fitz)
+    monkeypatch.setitem(sys.modules, "pymupdf", fake_fitz)
 
     rgb = fr.BasePdfPageProcessor.render_page_rgb(_FakePage(), dpi=72)
     assert rgb.shape == (4, 4, 3)

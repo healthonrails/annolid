@@ -387,8 +387,9 @@ def configure_qtwebengine_resource_paths() -> None:
     Set Qt WebEngine resource paths when running from source/venv/user-runtime layouts.
 
     This avoids startup warnings like "Qt WebEngine resources not found at ..."
-    and resolves ``QtWebEngineProcess`` when ``PySide6-Addons`` lives in an
-    isolated user-runtime directory alongside bundled ``PySide6-Essentials``.
+    and resolves ``QtWebEngineProcess`` when ``PySide6-Addons`` /
+    ``PySide6-WebEngine`` lives in an isolated user-runtime directory alongside
+    bundled ``PySide6-Essentials``.
     """
     candidates = _candidate_qt_webengine_paths()
     if not candidates:

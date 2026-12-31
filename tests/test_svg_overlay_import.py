@@ -235,13 +235,13 @@ def test_extract_pdf_text_labels_uses_cached_pdf_like_import(
             (0.0, 0.0, 100.0, 100.0),
         ),
     )
-    dummy_fitz = types.ModuleType("fitz")
+    dummy_pymupdf = types.ModuleType("pymupdf")
 
     def _open(*_args, **_kwargs):
-        raise AssertionError("fitz.open should not be called when cache is warm")
+        raise AssertionError("pymupdf.open should not be called when cache is warm")
 
-    dummy_fitz.open = _open  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "fitz", dummy_fitz)
+    dummy_pymupdf.open = _open  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "pymupdf", dummy_pymupdf)
 
     items = document_import._extract_pdf_text_labels(ai_path)
     assert items == [
@@ -484,7 +484,7 @@ def test_extract_pdf_text_labels_prefers_line_spans(
             return None
 
     fake_fitz = types.SimpleNamespace(open=lambda _path: _FakeDoc())
-    monkeypatch.setitem(sys.modules, "fitz", fake_fitz)
+    monkeypatch.setitem(sys.modules, "pymupdf", fake_fitz)
 
     items = _extract_pdf_text_labels(pdf_path)
 

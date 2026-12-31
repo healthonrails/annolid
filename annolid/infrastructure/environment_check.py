@@ -72,6 +72,7 @@ LEAN_DISALLOWED_OPTIONAL_MODULES: tuple[str, ...] = (
     "pyarrow",
     "tantivy",
     "fitz",
+    "pymupdf",
     "pyvips",
     "openslide",
     "ffpyplayer",

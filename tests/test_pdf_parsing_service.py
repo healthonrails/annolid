@@ -28,8 +28,8 @@ from annolid.services.pdf_parsing import (
 
 
 def _create_sample_pdf(path: Path) -> None:
-    fitz = pytest.importorskip("fitz")
-    doc = fitz.open()
+    pymupdf = pytest.importorskip("pymupdf")
+    doc = pymupdf.open()
     page1 = doc.new_page()
     page1.insert_text(
         (72, 72),
@@ -180,6 +180,7 @@ def test_extract_pdf_text_and_pages_fallback_to_pypdf(
             self.metadata = types.SimpleNamespace(title="Fallback Title")
 
     fake_pypdf = types.SimpleNamespace(PdfReader=_FakePdfReader)
+    monkeypatch.setitem(sys.modules, "pymupdf", None)
     monkeypatch.setitem(sys.modules, "fitz", None)
     monkeypatch.setitem(sys.modules, "pypdf", fake_pypdf)
 
@@ -267,9 +268,9 @@ def test_detect_document_language_variants() -> None:
 def test_encrypted_pdf_with_empty_user_password_extracts_and_repairs_via_pymupdf(
     tmp_path: Path, monkeypatch
 ) -> None:
-    fitz = pytest.importorskip("fitz")
+    pymupdf = pytest.importorskip("pymupdf")
     pdf_path = tmp_path / "restricted.pdf"
-    doc = fitz.open()
+    doc = pymupdf.open()
     page = doc.new_page()
     page.insert_text(
         (72, 72),
@@ -279,7 +280,7 @@ def test_encrypted_pdf_with_empty_user_password_extracts_and_repairs_via_pymupdf
     doc.set_toc([[1, "Abstract", 1]])
     doc.save(
         str(pdf_path),
-        encryption=fitz.PDF_ENCRYPT_AES_256,
+        encryption=pymupdf.PDF_ENCRYPT_AES_256,
         owner_pw="owner-secret",
         user_pw="",
     )
@@ -368,6 +369,7 @@ def test_pypdf_contract_handles_encryption_nested_outline_and_corrupt_pages(
         PdfReader=_ContractPdfReader,
         PdfWriter=_FailingPdfWriter,
     )
+    monkeypatch.setitem(sys.modules, "pymupdf", None)
     monkeypatch.setitem(sys.modules, "fitz", None)
     monkeypatch.setitem(sys.modules, "pypdf", fake_pypdf)
 

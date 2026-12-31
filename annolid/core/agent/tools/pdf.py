@@ -273,15 +273,20 @@ class ExtractPdfImagesTool(FunctionTool):
         dpi: int,
         overwrite: bool,
     ) -> tuple[list[str], int]:
+        from annolid.core.media.pdf_render import import_pymupdf
+
         try:
-            import fitz  # type: ignore
+            pymupdf = import_pymupdf(
+                required=True,
+                error_message="PDF image rendering requires pymupdf.",
+            )
         except ImportError as exc:
-            raise RuntimeError("PDF image rendering requires pymupdf (fitz).") from exc
+            raise RuntimeError("PDF image rendering requires pymupdf.") from exc
 
         written: list[str] = []
         scale = float(dpi) / 72.0
-        matrix = fitz.Matrix(scale, scale)
-        with fitz.open(str(pdf_path)) as doc:
+        matrix = pymupdf.Matrix(scale, scale)
+        with pymupdf.open(str(pdf_path)) as doc:
             total_pages = len(doc)
             if start_index >= total_pages:
                 return [], total_pages

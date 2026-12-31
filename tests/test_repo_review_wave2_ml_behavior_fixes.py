@@ -162,7 +162,7 @@ def test_shared_pdf_rgb_renderer_colorspace_and_fallbacks(
     from annolid.services.ocr_service import _render_fitz_page_rgb
 
     sentinel_rgb = object()
-    monkeypatch.setitem(sys.modules, "fitz", SimpleNamespace(csRGB=sentinel_rgb))
+    monkeypatch.setitem(sys.modules, "pymupdf", SimpleNamespace(csRGB=sentinel_rgb))
 
     calls: list[dict[str, Any]] = []
 

@@ -329,7 +329,10 @@ def test_pyproject_install_tiers_keep_heavy_ml_out_of_base() -> None:
     assert "gdown" not in base_names
     assert "pycocotools" in base_names
     assert extras["gui"] == ["PySide6-Essentials>=6.7.0"]
-    assert extras["webengine"] == ["PySide6-Addons>=6.7.0"]
+    assert extras["webengine"] == [
+        "PySide6-Addons>=6.7.0",
+        "PySide6-WebEngine>=6.12.0",
+    ]
     assert {"onnx", "scientific", "pdf", "model_downloads"}.issubset(extras)
 
 

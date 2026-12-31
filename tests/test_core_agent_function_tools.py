@@ -2215,7 +2215,7 @@ def test_extract_pdf_text_tool_uses_fitz_backend(tmp_path: Path, monkeypatch) ->
             del path
             return _FakeDoc([_FakePage("Intro"), _FakePage("Results")])
 
-    monkeypatch.setitem(sys.modules, "fitz", _FakeFitz)
+    monkeypatch.setitem(sys.modules, "pymupdf", _FakeFitz)
     tool = ExtractPdfTextTool(allowed_dir=tmp_path)
     pdf_path = tmp_path / "paper.pdf"
     pdf_path.write_bytes(b"%PDF-1.4 fake")
@@ -2263,7 +2263,7 @@ def test_open_pdf_tool_uses_extract_pdf_text_backend(
             del path
             return _FakeDoc([_FakePage("Page One"), _FakePage("Page Two")])
 
-    monkeypatch.setitem(sys.modules, "fitz", _FakeFitz)
+    monkeypatch.setitem(sys.modules, "pymupdf", _FakeFitz)
     tool = OpenPdfTool(allowed_dir=tmp_path)
     pdf_path = tmp_path / "paper.pdf"
     pdf_path.write_bytes(b"%PDF-1.4 fake")
@@ -2317,7 +2317,7 @@ def test_extract_pdf_images_tool_renders_pages(tmp_path: Path, monkeypatch) -> N
             del path
             return _FakeDoc([_FakePage(1), _FakePage(2)])
 
-    monkeypatch.setitem(sys.modules, "fitz", _FakeFitz)
+    monkeypatch.setitem(sys.modules, "pymupdf", _FakeFitz)
     tool = ExtractPdfImagesTool(allowed_dir=tmp_path)
     pdf_path = tmp_path / "paper.pdf"
     pdf_path.write_bytes(b"%PDF-1.4 fake")

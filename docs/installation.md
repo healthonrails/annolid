@@ -203,7 +203,7 @@ Pass `--build-arg USER_ID=$(id -u) --build-arg GROUP_ID=$(id -g)` (or set `ANNOL
 Useful extras currently defined in `pyproject.toml` include:
 
 - `gui`: lightweight Qt desktop bindings (`PySide6-Essentials`)
-- `webengine`: Qt WebEngine add-ons (`PySide6-Addons`) for embedded PDF.js, Three.js 3D, and web dashboards
+- `webengine`: Qt WebEngine add-ons (`PySide6-Addons`, `PySide6-WebEngine`) for embedded PDF.js, Three.js 3D, and web dashboards
 - `onnx`: ONNX Runtime for interactive SAM, TapNext, and VideoMT inference
 - `scientific`: `scipy`, `scikit-learn`, and `scikit-image` for clustering, PCA, and morphology
 - `pdf`: `pymupdf` for PDF rendering and page import

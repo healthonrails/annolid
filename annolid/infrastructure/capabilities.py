@@ -191,8 +191,16 @@ CAPABILITIES: dict[str, RuntimeCapability] = {
         approx_download_mb=240,
         dependencies=(
             RuntimeDependency(
-                "PySide6.QtWebEngineWidgets",
+                "PySide6.QtWebChannel",
                 "PySide6-Addons>=6.7.0",
+                alternative_imports=(
+                    "PyQt6.QtWebChannel",
+                    "PyQt5.QtWebChannel",
+                ),
+            ),
+            RuntimeDependency(
+                "PySide6.QtWebEngineWidgets",
+                "PySide6-WebEngine>=6.12.0",
                 alternative_imports=(
                     "PyQt6.QtWebEngineWidgets",
                     "PyQt5.QtWebEngineWidgets",
@@ -416,7 +424,7 @@ CAPABILITIES: dict[str, RuntimeCapability] = {
         approx_download_mb=120,
         dependencies=(
             RuntimeDependency("pocket_tts", "pocket-tts>=1.0.0"),
-            RuntimeDependency("fitz", "pymupdf"),
+            RuntimeDependency("pymupdf", "pymupdf", alternative_imports=("fitz",)),
             RuntimeDependency("sounddevice", "sounddevice>=0.4.6"),
             RuntimeDependency("librosa", "librosa>=0.10.1"),
             RuntimeDependency("numba", "numba>=0.60.0"),
@@ -430,7 +438,9 @@ CAPABILITIES: dict[str, RuntimeCapability] = {
         title="PDF Document Rendering",
         category="io",
         approx_download_mb=18,
-        dependencies=(RuntimeDependency("fitz", "pymupdf"),),
+        dependencies=(
+            RuntimeDependency("pymupdf", "pymupdf", alternative_imports=("fitz",)),
+        ),
         package_specs=("annolid[pdf]",),
         docs_url=INSTALL_DOCS_URL,
         description="PyMuPDF document rendering, page import, and vector extraction.",

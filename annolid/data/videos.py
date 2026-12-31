@@ -596,7 +596,7 @@ class PdfPageStackVideo:
     ``OCRia-nano-1``) using Annolid's standard canvas, seekbar, and
     ``AnnotationStore`` pipeline.
 
-    PyMuPDF (``fitz``) is imported lazily on instantiation so lean GUI installs
+    PyMuPDF (``pymupdf``) is imported lazily on instantiation so lean GUI installs
     without ``annolid[pdf]`` remain unaffected.
     """
 
@@ -612,8 +612,16 @@ class PdfPageStackVideo:
         if not self.pdf_path.is_file():
             raise FileNotFoundError(f"PDF file not found: {self.pdf_path}")
 
+        from annolid.core.media.pdf_render import import_pymupdf
+
         try:
-            import fitz  # type: ignore[import-not-found]
+            pymupdf = import_pymupdf(
+                required=True,
+                error_message=(
+                    "PyMuPDF (pymupdf) is required to open PDF documents on the canvas. "
+                    'Install it with `pip install "annolid[pdf]"`.'
+                ),
+            )
         except ImportError as exc:
             raise RuntimeError(
                 "PyMuPDF (pymupdf) is required to open PDF documents on the canvas. "
@@ -627,7 +635,7 @@ class PdfPageStackVideo:
         self._max_cached_pages = max(1, int(max_cached_pages or 8))
         self._page_cache: "OrderedDict[int, np.ndarray]" = OrderedDict()
 
-        doc = fitz.open(str(self.pdf_path))
+        doc = pymupdf.open(str(self.pdf_path))
         try:
             if bool(getattr(doc, "needs_pass", False)):
                 auth = getattr(doc, "authenticate", None)

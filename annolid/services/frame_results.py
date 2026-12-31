@@ -812,8 +812,16 @@ class BasePdfPageProcessor(ABC):
         if not self.pdf_path.is_file():
             raise FileNotFoundError(f"PDF file not found: {self.pdf_path}")
 
+        from annolid.core.media.pdf_render import import_pymupdf
+
         try:
-            import fitz  # type: ignore[import-not-found]
+            pymupdf = import_pymupdf(
+                required=True,
+                error_message=(
+                    "PyMuPDF (pymupdf) is required for PDF processing. "
+                    'Install it with `pip install "annolid[pdf]"`.'
+                ),
+            )
         except ImportError as exc:
             raise RuntimeError(
                 "PyMuPDF (pymupdf) is required for PDF processing. "
@@ -829,7 +837,7 @@ class BasePdfPageProcessor(ABC):
         end_i = start_i
         total_pages = 0
 
-        with fitz.open(str(self.pdf_path)) as doc:
+        with pymupdf.open(str(self.pdf_path)) as doc:
             if bool(getattr(doc, "needs_pass", False)):
                 auth = getattr(doc, "authenticate", None)
                 unlocked = bool(auth("")) if callable(auth) else False

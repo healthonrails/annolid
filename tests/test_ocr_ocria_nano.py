@@ -454,9 +454,9 @@ def test_download_ocria_models_checksum_verification(
 def test_ocr_pdf_auto_and_ocr_only_and_pdf_parsing_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    fitz = pytest.importorskip("fitz")
+    pymupdf = pytest.importorskip("pymupdf")
     pdf_path = tmp_path / "mixed.pdf"
-    doc = fitz.open()
+    doc = pymupdf.open()
     # Page 1: born-digital text layer
     p1 = doc.new_page(width=400, height=300)
     p1.insert_text(
@@ -471,7 +471,7 @@ def test_ocr_pdf_auto_and_ocr_only_and_pdf_parsing_fallback(
     )
     ok, png_bytes = cv2.imencode(".png", scan_img)
     assert ok
-    p2.insert_image(fitz.Rect(20, 20, 380, 260), stream=png_bytes.tobytes())
+    p2.insert_image(pymupdf.Rect(20, 20, 380, 260), stream=png_bytes.tobytes())
     doc.save(str(pdf_path))
     doc.close()
 

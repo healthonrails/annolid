@@ -176,9 +176,32 @@ def test_pin_abi_sensitive_specs_locks_pyside6_addons_to_essentials(
         lambda: "6.8.1",
     )
 
-    pinned = _pin_abi_sensitive_specs(("PySide6-Addons>=6.7.0", "pymupdf"))
+    pinned = _pin_abi_sensitive_specs(
+        ("PySide6-Addons>=6.7.0", "PySide6-WebEngine>=6.12.0", "pymupdf")
+    )
 
     assert pinned == ("PySide6-Addons==6.8.1", "pymupdf")
+
+    # On PySide6 <6.12, even a standalone PySide6-WebEngine request resolves to
+    # PySide6-Addons==<ver> (which bundles QtWebEngine on <6.12).
+    assert _pin_abi_sensitive_specs(("PySide6-WebEngine>=6.12.0",)) == (
+        "PySide6-Addons==6.8.1",
+    )
+
+    # On PySide6 6.12+, QtWebEngine lives in its own PySide6-WebEngine wheel
+    # with 4-part versions (e.g. 6.12.1.140 matching PySide6 6.12.1).
+    monkeypatch.setattr(
+        "annolid.infrastructure.capabilities._installed_pyside6_version",
+        lambda: "6.12.1",
+    )
+    pinned_612 = _pin_abi_sensitive_specs(
+        ("PySide6-Addons>=6.7.0", "PySide6-WebEngine>=6.12.0", "pymupdf")
+    )
+    assert pinned_612 == (
+        "PySide6-Addons==6.12.1",
+        "PySide6-WebEngine==6.12.1.*",
+        "pymupdf",
+    )
 
 
 def test_smart_install_plan_uses_linux_cpu_and_cuda12_wheel_indexes(
@@ -242,7 +265,7 @@ def test_install_capability_stream_streams_output_and_honors_cancellation(
             raise RuntimeInstallCancelledError("cancelled")
         if on_output is not None:
             on_output("Resolved 1 package in 12ms")
-        available.add("fitz")
+        available.add("pymupdf")
         return 0, "Resolved 1 package in 12ms"
 
     monkeypatch.setattr(

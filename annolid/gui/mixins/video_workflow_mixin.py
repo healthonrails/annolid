@@ -120,9 +120,9 @@ class VideoWorkflowMixin:
             is_pdf_document = Path(video_filename).suffix.lower() == ".pdf"
             if is_pdf_document:
                 try:
-                    import importlib.util
+                    from annolid.core.media.pdf_render import is_pymupdf_available
 
-                    if importlib.util.find_spec("fitz") is None:
+                    if not is_pymupdf_available():
                         from annolid.gui.runtime_installer import ensure_gui_capability
 
                         if not ensure_gui_capability(

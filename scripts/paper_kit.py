@@ -2537,9 +2537,12 @@ def audit_figures_print_scale(
 
     pdfs = sorted(figures_dir.glob("*.pdf"))
     try:
-        import fitz  # type: ignore[import-not-found]
+        import pymupdf  # type: ignore[import-not-found]
     except Exception:
-        fitz = None
+        try:
+            import fitz as pymupdf  # type: ignore[import-not-found]
+        except Exception:
+            pymupdf = None
 
     records: List[Dict[str, Any]] = []
     errors: List[str] = []
@@ -2569,9 +2572,9 @@ def audit_figures_print_scale(
                 if not synced:
                     errors.append(f"{pdf.name}: SHA-256 mismatch vs {arxiv_pdf}")
 
-        if fitz is not None:
+        if pymupdf is not None:
             try:
-                doc = fitz.open(pdf)
+                doc = pymupdf.open(pdf)
             except Exception as exc:
                 errors.append(f"{pdf.name}: unreadable PDF ({exc})")
                 records.append(rec)
@@ -2628,7 +2631,7 @@ def audit_figures_print_scale(
         if arxiv_figures_dir
         else None,
         "pdf_count": len(pdfs),
-        "pymupdf_available": fitz is not None,
+        "pymupdf_available": pymupdf is not None,
         "figures": records,
         "error_count": len(errors),
         "warning_count": len(warnings),

@@ -427,9 +427,9 @@ class OcriaPredictionAdapter(PredictionModelAdapter):
 
     @staticmethod
     def ensure_pdf_runtime(window: Any) -> bool:
-        import importlib.util
+        from annolid.core.media.pdf_render import is_pymupdf_available
 
-        if importlib.util.find_spec("fitz") is not None:
+        if is_pymupdf_available():
             return True
         from annolid.gui.runtime_installer import ensure_gui_capability
 

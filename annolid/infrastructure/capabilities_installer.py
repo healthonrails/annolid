@@ -180,7 +180,8 @@ def activate_user_runtime_site(site_dir: Path | None = None) -> Path | None:
 
     Keeping ``site_dir`` after bundled paths guarantees frozen core libraries
     (``annolid``, ``numpy``, ``cv2``, ``PySide6-Essentials``) are never shadowed,
-    while extending ``PySide6.__path__`` so ``PySide6-Addons`` modules resolve.
+    while extending ``PySide6.__path__`` so ``PySide6-Addons`` and
+    ``PySide6-WebEngine`` modules resolve.
     """
     caps = _capabilities_module(load=True)
     if not caps.frozen_user_runtime_enabled():
@@ -406,6 +407,13 @@ def _installed_pyside6_version() -> str | None:
     return None
 
 
+def _parse_version_major_minor(version_str: str) -> tuple[int, int] | None:
+    match = re.match(r"^\s*(\d+)\.(\d+)", str(version_str or ""))
+    if not match:
+        return None
+    return (int(match.group(1)), int(match.group(2)))
+
+
 def _pin_abi_sensitive_specs(package_specs: tuple[str, ...]) -> tuple[str, ...]:
     """Pin ABI-coupled Qt add-on wheels to the active PySide6-Essentials version."""
     pyside_ver_fn = _resolve_hook(
@@ -416,10 +424,25 @@ def _pin_abi_sensitive_specs(package_specs: tuple[str, ...]) -> tuple[str, ...]:
     pyside_ver = pyside_ver_fn()
     if not pyside_ver:
         return package_specs
+    major_minor = _parse_version_major_minor(pyside_ver)
     resolved: list[str] = []
+
+    def _append_unique(item: str) -> None:
+        if item not in resolved:
+            resolved.append(item)
+
     for spec in package_specs:
-        if spec.lower().startswith("pyside6-addons"):
-            resolved.append(f"PySide6-Addons=={pyside_ver}")
+        lower = spec.lower()
+        if lower.startswith("pyside6-addons"):
+            _append_unique(f"PySide6-Addons=={pyside_ver}")
+        elif lower.startswith("pyside6-webengine"):
+            # PySide6 6.12+ split QtWebEngine into PySide6-WebEngine using
+            # 4-part versions (e.g. 6.12.1.140 matching PySide6 6.12.1).
+            # Earlier PySide6 releases ship QtWebEngine inside PySide6-Addons.
+            if major_minor is None or major_minor >= (6, 12):
+                _append_unique(f"PySide6-WebEngine=={pyside_ver}.*")
+            else:
+                _append_unique(f"PySide6-Addons=={pyside_ver}")
         else:
             resolved.append(spec)
     return tuple(resolved)

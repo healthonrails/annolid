@@ -104,12 +104,13 @@ _CJK_NEWLINE_GAP_RE = re.compile(
 
 
 def _import_fitz() -> Any | None:
-    try:
-        import fitz  # type: ignore[import-not-found]
-    except Exception:
+    from annolid.core.media.pdf_render import import_pymupdf
+
+    pymupdf_mod = import_pymupdf(required=False)
+    if pymupdf_mod is None:
         return None
-    _silence_mupdf_diagnostics(fitz)
-    return fitz
+    _silence_mupdf_diagnostics(pymupdf_mod)
+    return pymupdf_mod
 
 
 def _silence_mupdf_diagnostics(fitz_mod: Any) -> None:

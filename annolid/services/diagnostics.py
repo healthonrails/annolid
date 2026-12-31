@@ -77,6 +77,7 @@ _INSPECTED_DISTRIBUTIONS: tuple[str, ...] = (
     "opencv-python",
     "PySide6-Essentials",
     "PySide6-Addons",
+    "PySide6-WebEngine",
     "PySide6",
     "qtpy",
     "pandas",
