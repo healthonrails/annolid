@@ -752,6 +752,13 @@ class PdfAnnotationOverlayMixin:
                         "Failed emitting reader_state_changed on speak finished: %s",
                         exc,
                     )
+                sync_fn = getattr(self, "_sync_reader_state_to_web", None)
+                if callable(sync_fn):
+                    sync_fn(
+                        self._reader_state,
+                        self._reader_current_index,
+                        self._reader_total,
+                    )
                 return
             self._reset_reader_state()
 
@@ -828,6 +835,7 @@ class PdfAnnotationOverlayMixin:
                 logger.debug("Failed highlighting web sentence chunk: %s", exc)
         if self._reader_total > 0:
             self._reader_current_index = self._reader_queue_offset + global_idx
+            self._reader_current_sentence = sentence_text
             try:
                 self.reader_state_changed.emit(
                     self._reader_state,
@@ -839,6 +847,15 @@ class PdfAnnotationOverlayMixin:
                     "Failed emitting reader_state_changed after web sentence chunk: %s",
                     exc,
                 )
+            sig = getattr(self, "reader_sentence_changed", None)
+            if sig is not None:
+                try:
+                    sig.emit(sentence_text)
+                except (AttributeError, RuntimeError, TypeError) as exc:
+                    logger.debug(
+                        "Failed emitting reader_sentence_changed: %s",
+                        exc,
+                    )
 
     @QtCore.Slot(int)
     def _on_speak_chunk(self, index: int) -> None:

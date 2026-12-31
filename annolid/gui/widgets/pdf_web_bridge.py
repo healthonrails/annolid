@@ -66,6 +66,7 @@ def _build_pdfjs_viewer_html(
     reader_enabled: bool = True,
     ocr_assist_enabled: bool = True,
     initial_ocr_pages: Optional[dict[str, object]] = None,
+    skip_fillers: bool = True,
 ) -> str:
     asset_base = str(asset_base_url or "").rstrip("/")
     css_url = f"{asset_base}/pdfjs/annolid_viewer.css"
@@ -85,13 +86,14 @@ def _build_pdfjs_viewer_html(
                 "pdfTitle": pdf_title,
                 "readerEnabled": bool(reader_enabled),
                 "ocrAssistEnabled": bool(ocr_assist_enabled),
+                "skipFillers": bool(skip_fillers),
                 "initialOcrPages": (
                     initial_ocr_pages if isinstance(initial_ocr_pages, dict) else {}
                 ),
             }
         )
     except Exception:
-        bootstrap_js = '{"assetBaseUrl":"","pdfKey":"","initialUserState":{},"pdfUrl":"","pdfBase64":"","pdfTitle":"","readerEnabled":true,"ocrAssistEnabled":true,"initialOcrPages":{}}'
+        bootstrap_js = '{"assetBaseUrl":"","pdfKey":"","initialUserState":{},"pdfUrl":"","pdfBase64":"","pdfTitle":"","readerEnabled":true,"ocrAssistEnabled":true,"skipFillers":true,"initialOcrPages":{}}'
     return f"""
 <!doctype html>
 <html>
@@ -110,6 +112,7 @@ def _build_pdfjs_viewer_html(
       window.__annolidPdfTitle = bootstrap.pdfTitle;
       window.__annolidReaderEnabled = bootstrap.readerEnabled !== false;
       window.__annolidOcrAssistEnabled = bootstrap.ocrAssistEnabled !== false;
+      window.__annolidSkipFillers = bootstrap.skipFillers !== false;
       window.__annolidOcrPages = (bootstrap.initialOcrPages && typeof bootstrap.initialOcrPages === "object") ? bootstrap.initialOcrPages : {{}};
     }})();
   </script>
@@ -122,6 +125,7 @@ def _build_pdfjs_viewer_html(
   <div id="annolidToolbar">
     <div class="annolid-toolbar-left">
       <button id="annolidMenuBtn" title="Menu" class="annolid-icon-btn">☰</button>
+      <button id="annolidOutlineBtn" title="Table of Contents" class="annolid-icon-btn">📑</button>
       <div id="annolidMenuPanel">
         <button data-action="resume" id="annolidResumeBtn" class="annolid-hidden">Resume reading</button>
         <button data-action="first-page">Go to first page</button>
@@ -138,14 +142,17 @@ def _build_pdfjs_viewer_html(
       <input id="annolidPageInput" type="number" value="1" min="1" />
       <button id="annolidNextPage" title="Next page">▶</button>
       <button id="annolidBookmarkBtn" title="Bookmark this page">☆</button>
-      <span>/ <span id="annolidTotalPages">-</span></span>
+      <span class="annolid-page-total">/ <span id="annolidTotalPages">-</span></span>
       <span class="annolid-sep"></span>
-      <button id="annolidZoomOut" title="Zoom out">-</button>
+      <button id="annolidZoomOut" title="Zoom out">−</button>
       <div id="annolidZoomLabel">125%</div>
       <button id="annolidZoomIn" title="Zoom in">+</button>
       <button id="annolidZoomReset" title="Reset zoom">100%</button>
       <button id="annolidZoomFit" title="Fit width">Fit</button>
       <button id="annolidRotate" title="Rotate 90°">⟳</button>
+      <button id="annolidFindBtn" title="Find in document (Ctrl+F)">🔍</button>
+      <button id="annolidReadPageBtn" class="annolid-primary-btn annolid-read-btn" data-reader-state="idle" title="Read aloud from the current page"><svg class="annolid-btn-svg" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="M4 2.75a.75.75 0 0 1 1.14-.64l8.25 5.25a.75.75 0 0 1 0 1.28l-8.25 5.25A.75.75 0 0 1 4 13.25V2.75z"/></svg><span>Read</span></button>
+      <button id="annolidPauseReadBtn" class="annolid-icon-btn annolid-hidden" title="Pause reading"><svg class="annolid-btn-svg" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><rect fill="currentColor" x="3.2" y="2.6" width="3.4" height="10.8" rx="1"/><rect fill="currentColor" x="9.4" y="2.6" width="3.4" height="10.8" rx="1"/></svg></button>
       <button id="annolidPrint" title="Print PDF">Print</button>
     </div>
     <div class="annolid-actions" id="annolidActionRow">
@@ -170,6 +177,20 @@ def _build_pdfjs_viewer_html(
       </div>
     </div>
   </div>
+  <div id="annolidFindBar" role="search" aria-label="Find in PDF">
+    <input id="annolidFindInput" type="search" placeholder="Find in document…" autocomplete="off" />
+    <span id="annolidFindCount" class="annolid-find-count"></span>
+    <button id="annolidFindPrev" title="Previous match (Shift+Enter)">▲</button>
+    <button id="annolidFindNext" title="Next match (Enter)">▼</button>
+    <button id="annolidFindClose" title="Close find (Esc)">✕</button>
+  </div>
+  <aside id="annolidOutlineDrawer" aria-label="Table of Contents">
+    <div class="annolid-outline-header">
+      <span>Contents</span>
+      <button id="annolidOutlineClose" title="Close contents">✕</button>
+    </div>
+    <div id="annolidOutlineList" class="annolid-outline-list"></div>
+  </aside>
   <div id="viewerContainer"></div>
   <div class="annolid-modal" id="annolidPreviewModal" role="dialog" aria-modal="true">
     <div class="annolid-modal-content" role="document">
@@ -1040,6 +1061,34 @@ class PdfWebBridgeMixin:
         except Exception as exc:
             logger.debug("Failed applying ocr_assist_enabled to PDF.js: %s", exc)
 
+    def _apply_skip_fillers_to_web(self) -> None:
+        if self._web_view is None or not self._pdfjs_active:
+            return
+        enabled_value = (
+            "true" if bool(getattr(self, "_skip_fillers", True)) else "false"
+        )
+        try:
+            self._web_view.page().runJavaScript(
+                "window.__annolidSetSkipFillers && "
+                f"window.__annolidSetSkipFillers({enabled_value});"
+            )
+        except Exception as exc:
+            logger.debug("Failed applying skip_fillers to PDF.js: %s", exc)
+
+    def _sync_reader_state_to_web(
+        self, state: str, current: int = 0, total: int = 0
+    ) -> None:
+        if self._web_view is None or not self._pdfjs_active:
+            return
+        state_js = _js_literal(str(state or "idle"))
+        try:
+            self._web_view.page().runJavaScript(
+                "window.__annolidSetReaderState && "
+                f"window.__annolidSetReaderState({state_js}, {int(current)}, {int(total)});"
+            )
+        except Exception as exc:
+            logger.debug("Failed syncing reader state to PDF.js: %s", exc)
+
     def _request_web_page_ocr(
         self, page_num: Optional[int] = None, *, force: bool = True
     ) -> None:
@@ -1069,6 +1118,17 @@ class PdfWebBridgeMixin:
                 self.page_changed.emit(self._current_page, self._web_total_pages)
             except (AttributeError, RuntimeError, TypeError) as exc:
                 logger.debug("Failed emitting page_changed for web view: %s", exc)
+
+    def _handle_web_zoom_changed(self, zoom_percent: int) -> None:
+        """Sync zoom percentage reported from PDF.js back to Python controls."""
+        pct = max(25, min(400, int(zoom_percent or 100)))
+        self._zoom = pct / 100.0
+        sig = getattr(self, "zoom_changed", None)
+        if sig is not None:
+            try:
+                sig.emit(pct)
+            except (AttributeError, RuntimeError, TypeError) as exc:
+                logger.debug("Failed emitting zoom_changed for web view: %s", exc)
 
     def _scroll_pdfjs_to_page(self, page_num: int) -> None:
         if self._web_view is None or not self._pdfjs_active:

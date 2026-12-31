@@ -32,6 +32,8 @@ class _OcrPdfPageTask(QtCore.QRunnable):
         pdf_key: str,
         cache_dir: Optional[Path],
         replace_existing: bool = True,
+        enable_layout: bool = True,
+        max_long_side: int = 1800,
     ) -> None:
         super().__init__()
         self._viewer = viewer
@@ -42,6 +44,8 @@ class _OcrPdfPageTask(QtCore.QRunnable):
         self._pdf_key = str(pdf_key or "")
         self._cache_dir = cache_dir
         self._replace_existing = bool(replace_existing)
+        self._enable_layout = bool(enable_layout)
+        self._max_long_side = max(0, int(max_long_side or 0))
 
     def _is_stale(self) -> bool:
         try:
@@ -62,6 +66,8 @@ class _OcrPdfPageTask(QtCore.QRunnable):
                 self._image_data_url,
                 page_num=self._page_num,
                 replace_existing=self._replace_existing,
+                enable_layout=self._enable_layout,
+                max_long_side=self._max_long_side,
             )
             if self._is_stale():
                 return
@@ -125,6 +131,12 @@ class _PdfReaderBridge(QtCore.QObject):
         if callable(handler):
             handler(int(currentPage), int(totalPages))
 
+    @QtCore.Slot(int)
+    def onZoomChanged(self, zoomPercent: int) -> None:  # noqa: N802
+        handler = getattr(self._viewer, "_handle_web_zoom_changed", None)
+        if callable(handler):
+            handler(int(zoomPercent))
+
     @QtCore.Slot(str, result="QVariant")
     def getUserState(self, pdfKey: str) -> object:  # noqa: N802 - Qt slot name
         return self._viewer._get_pdf_user_state(pdfKey)
@@ -154,6 +166,18 @@ class _PdfReaderBridge(QtCore.QObject):
         handler = getattr(self._viewer, "_handle_ocr_page_request", None)
         if callable(handler):
             handler(payload)
+
+    @QtCore.Slot()
+    def stopReader(self) -> None:  # noqa: N802
+        handler = getattr(self._viewer, "stop_reader", None)
+        if callable(handler):
+            handler()
+
+    @QtCore.Slot()
+    def togglePauseResume(self) -> None:  # noqa: N802
+        handler = getattr(self._viewer, "toggle_reader_pause_resume", None)
+        if callable(handler):
+            handler()
 
 
 __all__ = ["_OcrPdfPageTask", "_PdfReaderBridge", "_SpeakToken"]

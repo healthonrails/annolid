@@ -72,6 +72,7 @@ from annolid.gui.widgets.webengine_lifecycle import release_webengine_view
 from annolid.services.pdf_parsing import pdf_needs_repair_hint, repair_pdf
 from annolid.services.speech_highlighting import (
     TimedHighlightUnit,
+    is_speakable_text,
     normalize_speech_text,
 )
 from annolid.utils.logger import logger
@@ -126,9 +127,11 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
 
     selection_ready = QtCore.Signal(str)
     page_changed = QtCore.Signal(int, int)
+    zoom_changed = QtCore.Signal(int)
     controls_enabled_changed = QtCore.Signal(bool)
     bookmarks_changed = QtCore.Signal(list)
     reader_state_changed = QtCore.Signal(str, int, int)
+    reader_sentence_changed = QtCore.Signal(str)
     reader_availability_changed = QtCore.Signal(bool, str)
     reading_log_event = QtCore.Signal(dict)
     keyword_config_changed = QtCore.Signal(list, bool, bool)
@@ -147,7 +150,7 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
         self._reading_log: list[dict[str, object]] = []
         self._current_page = 0
         self._web_total_pages = 0
-        self._zoom = 1.5
+        self._zoom = 1.25
         self._rotation = 0
         self._thread_pool = QtCore.QThreadPool(self)
         self._web_view = None
@@ -203,13 +206,17 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
         self._web_channel = None
         self._reader_bridge = None
         self._reader_enabled = True
+        self._skip_fillers = True
         self._ocr_assist_enabled = True
         self._ocr_generation = 0
         self._ocr_in_flight: set[tuple[int, int]] = set()
+        self._ocr_pending_queue: list[dict[str, object]] = []
+        self._ocr_runtime_unavailable = False
         self._ocr_pages_cache: dict[int, dict[str, object]] = {}
         self._ocr_status_text = ""
         self._pdf_repair_attempted: set[str] = set()
         self._reader_state = "idle"
+        self._reader_current_sentence = ""
         self._reader_queue: list[str] = []
         self._reader_spans: list[list[int]] = []
         self._reader_pages: list[int] = []
@@ -300,6 +307,8 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
         self._pdf_path = source_path
         self._ocr_generation = int(getattr(self, "_ocr_generation", 0) or 0) + 1
         self._ocr_in_flight = set()
+        self._ocr_pending_queue = []
+        self._ocr_runtime_unavailable = False
         self._ocr_pages_cache = {}
         try:
             self._pdf_key = pdf_state_key(source_path)
@@ -349,12 +358,14 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
             if self._web_pdf_capable and not self._force_pdfjs:
                 logger.info(f"Loading PDF with QtWebEngine plugin: {path}")
                 self._pdfjs_active = False
+                self._set_controls_for_web(True)
                 self._load_web_embed_pdf(path)
                 self._load_bookmarks_from_path(path)
                 self._emit_reader_availability()
             else:
                 logger.info(f"Loading PDF with PDF.js viewer: {path}")
                 self._pdfjs_active = True
+                self._set_controls_for_web(True)
                 loaded = self._load_pdfjs_viewer(path)
                 if not loaded:
                     logger.error("Failed to load PDF.js viewer for %s.", path)
@@ -421,6 +432,7 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
             reader_enabled=bool(getattr(self, "_reader_enabled", True)),
             ocr_assist_enabled=bool(getattr(self, "_ocr_assist_enabled", True)),
             initial_ocr_pages=initial_ocr_pages,
+            skip_fillers=bool(getattr(self, "_skip_fillers", True)),
         )
         try:
             viewer_url = _register_pdfjs_http_viewer_html(html)
@@ -440,14 +452,95 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
             except Exception as exc:
                 logger.debug("Failed triggering PDF.js fit-to-width: %s", exc)
 
+    def go_to_page(self, page_num: int) -> None:
+        """Navigate to a 1-based page number inside PDF.js."""
+        target = max(1, int(page_num or 1))
+        total = self.page_count()
+        if total > 0:
+            target = min(target, total)
+        if self._web_view is not None and self._pdfjs_active:
+            try:
+                self._web_view.page().runJavaScript(
+                    f"window.__annolidGoToPage && window.__annolidGoToPage({target});"
+                )
+            except Exception as exc:
+                logger.debug("Failed navigating PDF.js to page %s: %s", target, exc)
+
     def _change_page(self, delta: int) -> None:
-        del delta
+        step = int(delta or 0)
+        if step == 0:
+            return
+        if self._web_view is not None and self._pdfjs_active:
+            try:
+                self._web_view.page().runJavaScript(
+                    f"window.__annolidChangePage && window.__annolidChangePage({step});"
+                )
+            except Exception as exc:
+                logger.debug("Failed changing PDF.js page by %s: %s", step, exc)
 
     def _set_zoom_factor(self, factor: float) -> None:
-        self._zoom = max(0.5, min(3.0, factor))
+        self._zoom = max(0.25, min(4.0, float(factor)))
+        if self._web_view is not None and self._pdfjs_active:
+            try:
+                self._web_view.page().runJavaScript(
+                    f"window.__annolidSetZoom && window.__annolidSetZoom({self._zoom:.4f});"
+                )
+            except Exception as exc:
+                logger.debug("Failed setting PDF.js zoom to %s: %s", self._zoom, exc)
 
     def _reset_zoom(self) -> None:
-        self._set_zoom_factor(1.5)
+        self._zoom = 1.0
+        if self._web_view is not None and self._pdfjs_active:
+            try:
+                self._web_view.page().runJavaScript(
+                    "window.__annolidZoomReset && window.__annolidZoomReset();"
+                )
+            except Exception as exc:
+                logger.debug("Failed resetting PDF.js zoom: %s", exc)
+
+    def read_current_page(self) -> None:
+        """Start reading aloud from the top of the currently visible PDF page."""
+        if not self._reader_enabled:
+            self.set_reader_enabled(True)
+        if self._web_view is not None and self._pdfjs_active:
+            try:
+                self._web_view.page().runJavaScript(
+                    "window.__annolidReadCurrentPage && window.__annolidReadCurrentPage();"
+                )
+            except Exception as exc:
+                logger.debug("Failed triggering PDF.js read_current_page: %s", exc)
+
+    def toggle_find_bar(self, open_bar: Optional[bool] = None) -> None:
+        """Open, close, or toggle the in-document PDF.js Find bar."""
+        if self._web_view is not None and self._pdfjs_active:
+            arg = "" if open_bar is None else ("true" if open_bar else "false")
+            try:
+                self._web_view.page().runJavaScript(
+                    f"window.__annolidToggleFind && window.__annolidToggleFind({arg});"
+                )
+            except Exception as exc:
+                logger.debug("Failed toggling PDF.js find bar: %s", exc)
+
+    def toggle_outline_panel(self, open_panel: Optional[bool] = None) -> None:
+        """Open, close, or toggle the PDF.js Table of Contents drawer."""
+        if self._web_view is not None and self._pdfjs_active:
+            arg = "" if open_panel is None else ("true" if open_panel else "false")
+            try:
+                self._web_view.page().runJavaScript(
+                    f"window.__annolidToggleOutline && window.__annolidToggleOutline({arg});"
+                )
+            except Exception as exc:
+                logger.debug("Failed toggling PDF.js outline drawer: %s", exc)
+
+    def skip_fillers_enabled(self) -> bool:
+        return bool(getattr(self, "_skip_fillers", True))
+
+    def set_skip_fillers_enabled(self, enabled: bool) -> None:
+        self._skip_fillers = bool(enabled)
+        self._apply_skip_fillers_to_web()
+
+    def current_reader_sentence(self) -> str:
+        return str(getattr(self, "_reader_current_sentence", "") or "")
 
     # ---- Reader controls -------------------------------------------------
     def reader_availability(self) -> tuple[bool, str]:
@@ -532,6 +625,11 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
                 )
             except (AttributeError, RuntimeError, TypeError) as exc:
                 logger.debug("Failed emitting reader_state_changed on pause: %s", exc)
+            self._sync_reader_state_to_web(
+                self._reader_state,
+                self._reader_current_index,
+                self._reader_total,
+            )
             return
         self._reader_pause_requested = True
         self._reader_stop_requested = False
@@ -570,6 +668,7 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
 
     def _reset_reader_state(self) -> None:
         self._reader_state = "idle"
+        self._reader_current_sentence = ""
         self._reader_queue = []
         self._reader_spans = []
         self._reader_pages = []
@@ -588,6 +687,17 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
             )
         except (AttributeError, RuntimeError, TypeError) as exc:
             logger.debug("Failed emitting reader_state_changed on reset: %s", exc)
+        self._sync_reader_state_to_web(
+            self._reader_state, self._reader_current_index, self._reader_total
+        )
+        sig = getattr(self, "reader_sentence_changed", None)
+        if sig is not None:
+            try:
+                sig.emit("")
+            except (AttributeError, RuntimeError, TypeError) as exc:
+                logger.debug(
+                    "Failed emitting reader_sentence_changed on reset: %s", exc
+                )
 
     def _handle_reader_click(self, payload: object) -> None:
         if not self._reader_enabled:
@@ -606,16 +716,28 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
         items = raw_sentences if use_sentences else payload.get("paragraphs")
         if not isinstance(items, list):
             return
+        skip_fillers = bool(getattr(self, "_skip_fillers", True))
+        raw_local_start = 0
+        if use_sentences:
+            try:
+                raw_local_start = int(payload.get("sentenceLocalStartIndex", 0) or 0)
+            except Exception:
+                raw_local_start = 0
         texts: list[str] = []
         spans_list: list[list[int]] = []
         slices_list: list[list[dict[str, int]]] = []
         pages: list[int] = []
-        for entry in items:
+        adjusted_local_start: Optional[int] = None
+        for raw_idx, entry in enumerate(items):
             if not isinstance(entry, dict):
                 continue
-            text = normalize_speech_text(str(entry.get("text", "")))
-            if not text:
+            text = normalize_speech_text(
+                str(entry.get("text", "")), strip_fillers=skip_fillers
+            )
+            if not text or not is_speakable_text(text):
                 continue
+            if adjusted_local_start is None and raw_idx >= raw_local_start:
+                adjusted_local_start = len(texts)
             texts.append(text)
             raw_spans = entry.get("spans") or []
             spans: list[int] = []
@@ -661,18 +783,19 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
             )
         except Exception:
             start_index = 0
-        local_start_index = 0
-        if use_sentences:
+        local_start_index = (
+            max(0, min(adjusted_local_start, len(texts) - 1))
+            if (use_sentences and adjusted_local_start is not None)
+            else 0
+        )
+        total = len(texts) if use_sentences else 0
+        if not use_sentences:
             try:
-                local_start_index = int(payload.get("sentenceLocalStartIndex", 0) or 0)
+                total = int(payload.get("total", 0))
             except Exception:
-                local_start_index = 0
-        try:
-            total = int(payload.get("sentenceTotal" if use_sentences else "total", 0))
-        except Exception:
-            total = 0
-        if total <= 0:
-            total = start_index + len(texts)
+                total = 0
+            if total <= 0:
+                total = start_index + len(texts)
 
         self._reader_queue = texts
         self._reader_spans = spans_list
@@ -695,6 +818,9 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
             )
         except (AttributeError, RuntimeError, TypeError) as exc:
             logger.debug("Failed emitting reader_state_changed on click: %s", exc)
+        self._sync_reader_state_to_web(
+            self._reader_state, self._reader_current_index, self._reader_total
+        )
         self._highlight_mode = "web-sentence" if use_sentences else "web-paragraph"
         start_local = 0
         if use_sentences:
@@ -744,11 +870,15 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
             )
         except (AttributeError, RuntimeError, TypeError) as exc:
             logger.debug("Failed emitting reader_state_changed on start: %s", exc)
+        self._sync_reader_state_to_web(
+            self._reader_state, self._reader_current_index, self._reader_total
+        )
 
     def _speak_text(self, text: str, *, chunks: Optional[list[str]] = None) -> None:
         """Kick off background speech for the provided text."""
-        cleaned = normalize_speech_text(text)
-        if not cleaned:
+        skip_fillers = bool(getattr(self, "_skip_fillers", True))
+        cleaned = normalize_speech_text(text, strip_fillers=skip_fillers)
+        if not cleaned or not is_speakable_text(cleaned):
             return
         if self._speaking:
             return
@@ -768,10 +898,19 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
         # Keep the public signal for downstream integrations if needed.
         self.selection_ready.emit(cleaned)
         normalized_chunks = (
-            [normalize_speech_text(c) for c in chunks] if chunks is not None else None
+            [normalize_speech_text(c, strip_fillers=skip_fillers) for c in chunks]
+            if chunks is not None
+            else None
         )
         self._thread_pool.start(
-            _SpeakTextTask(self, cleaned, merged, chunks=normalized_chunks, token=token)
+            _SpeakTextTask(
+                self,
+                cleaned,
+                merged,
+                chunks=normalized_chunks,
+                token=token,
+                strip_fillers=skip_fillers,
+            )
         )
 
     # ---- OCR assistance for PDF.js reading & highlighting --------------------
@@ -807,7 +946,14 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
         if not isinstance(payload, dict):
             return
         force = bool(payload.get("force", False))
+        background = bool(payload.get("background", False))
         if not force and not self.ocr_assist_enabled():
+            return
+        if (
+            background
+            and not force
+            and bool(getattr(self, "_ocr_runtime_unavailable", False))
+        ):
             return
         req_key = str(payload.get("pdfKey") or "").strip()
         if req_key and self._pdf_key and req_key != self._pdf_key:
@@ -825,14 +971,86 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
         generation = int(getattr(self, "_ocr_generation", 0) or 0)
         if not hasattr(self, "_ocr_in_flight") or self._ocr_in_flight is None:
             self._ocr_in_flight = set()
+        if not hasattr(self, "_ocr_pending_queue") or self._ocr_pending_queue is None:
+            self._ocr_pending_queue = []
+
+        key = (generation, page_num)
+        if key in self._ocr_in_flight:
+            return
+
+        priority = int(
+            payload.get("priority")
+            if payload.get("priority") is not None
+            else (0 if force else (10 if background else 2))
+        )
+        replace_existing = bool(
+            payload.get("replaceExisting")
+            if payload.get("replaceExisting") is not None
+            else True
+        )
+        enable_layout = bool(
+            payload.get("enableLayout")
+            if payload.get("enableLayout") is not None
+            else True
+        )
+        item: dict[str, object] = {
+            "generation": generation,
+            "pageNum": page_num,
+            "imageDataUrl": image_data_url,
+            "replaceExisting": replace_existing,
+            "enableLayout": enable_layout,
+            "background": background,
+            "force": force,
+            "priority": priority,
+            "reason": str(payload.get("reason") or "").strip(),
+        }
+
+        # Deduplicate queued pages (upgrade priority if a higher-priority request arrives).
+        for idx, queued in enumerate(self._ocr_pending_queue):
+            if (
+                int(queued.get("generation", -1)) == generation
+                and int(queued.get("pageNum", -1)) == page_num
+            ):
+                if priority < int(queued.get("priority", 99)):
+                    self._ocr_pending_queue[idx] = item
+                return
+
+        if len(self._ocr_in_flight) >= 1:
+            self._ocr_pending_queue.append(item)
+            cur_page = int(getattr(self, "_current_page", 0) or 0) + 1
+            self._ocr_pending_queue.sort(
+                key=lambda q: (
+                    int(q.get("priority", 10)),
+                    abs(int(q.get("pageNum", 1)) - cur_page),
+                    int(q.get("pageNum", 1)),
+                )
+            )
+            # Keep pending queue bounded to the 12 highest-priority pages.
+            if len(self._ocr_pending_queue) > 12:
+                self._ocr_pending_queue = self._ocr_pending_queue[:12]
+            return
+
+        self._start_ocr_page_item(item)
+
+    def _start_ocr_page_item(self, item: dict[str, object]) -> None:
+        generation = int(item.get("generation", 0) or 0)
+        page_num = int(item.get("pageNum", 0) or 0)
+        if page_num <= 0 or generation != int(getattr(self, "_ocr_generation", 0) or 0):
+            return
+        if not hasattr(self, "_ocr_in_flight") or self._ocr_in_flight is None:
+            self._ocr_in_flight = set()
         key = (generation, page_num)
         if key in self._ocr_in_flight:
             return
         self._ocr_in_flight.add(key)
 
-        reason = str(payload.get("reason") or "").strip()
-        status_suffix = f" ({reason})" if reason and reason != "manual" else ""
-        self._emit_ocr_status(f"Running OCR on page {page_num}{status_suffix}…")
+        reason = str(item.get("reason") or "").strip()
+        is_bg = bool(item.get("background", False))
+        if is_bg and reason == "background-layout":
+            self._emit_ocr_status(f"Analyzing layout on page {page_num} in background…")
+        else:
+            status_suffix = f" ({reason})" if reason and reason != "manual" else ""
+            self._emit_ocr_status(f"Running OCR on page {page_num}{status_suffix}…")
 
         cache_dir: Optional[Path] = None
         try:
@@ -844,13 +1062,38 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
             self,
             generation=generation,
             page_num=page_num,
-            image_data_url=image_data_url,
+            image_data_url=str(item.get("imageDataUrl") or ""),
             pdf_path=self._pdf_path,
             pdf_key=self._pdf_key,
             cache_dir=cache_dir,
-            replace_existing=True,
+            replace_existing=bool(item.get("replaceExisting", True)),
+            enable_layout=bool(item.get("enableLayout", True)),
+            max_long_side=1600 if is_bg else 2000,
         )
         self._thread_pool.start(task)
+
+    def _dispatch_next_queued_ocr(self) -> None:
+        queue = getattr(self, "_ocr_pending_queue", None)
+        if not isinstance(queue, list) or not queue:
+            return
+        in_flight = getattr(self, "_ocr_in_flight", None)
+        if isinstance(in_flight, set) and len(in_flight) >= 1:
+            return
+        current_gen = int(getattr(self, "_ocr_generation", 0) or 0)
+        cur_page = int(getattr(self, "_current_page", 0) or 0) + 1
+        queue.sort(
+            key=lambda q: (
+                int(q.get("priority", 10)),
+                abs(int(q.get("pageNum", 1)) - cur_page),
+                int(q.get("pageNum", 1)),
+            )
+        )
+        while queue:
+            nxt = queue.pop(0)
+            if int(nxt.get("generation", -1)) != current_gen:
+                continue
+            self._start_ocr_page_item(nxt)
+            return
 
     @QtCore.Slot(int, int, str)
     def _on_ocr_page_ready(
@@ -865,11 +1108,15 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
             payload = json.loads(payload_json)
         except Exception as exc:
             logger.debug("Invalid OCR payload JSON for page %s: %s", page_num, exc)
+            self._dispatch_next_queued_ocr()
             return
         if not isinstance(payload, dict):
+            self._dispatch_next_queued_ocr()
             return
         lines = payload.get("lines")
         line_count = len(lines) if isinstance(lines, list) else 0
+        blocks = payload.get("layoutBlocks")
+        block_count = len(blocks) if isinstance(blocks, list) else 0
         if not hasattr(self, "_ocr_pages_cache") or self._ocr_pages_cache is None:
             self._ocr_pages_cache = {}
         self._ocr_pages_cache[int(page_num)] = payload
@@ -884,11 +1131,18 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
                 logger.debug("Failed pushing OCR page %s to PDF.js: %s", page_num, exc)
         if line_count > 0:
             conf_pct = int(round(float(payload.get("meanConfidence") or 0.0) * 100.0))
-            self._emit_ocr_status(
-                f"OCR enhanced page {page_num} ({line_count} lines, {conf_pct}%)"
-            )
+            block_suffix = f", {block_count} blocks" if block_count > 0 else ""
+            if payload.get("replaceExisting") is False:
+                self._emit_ocr_status(
+                    f"Layout ready for page {page_num} ({block_count or line_count} blocks, {conf_pct}%)"
+                )
+            else:
+                self._emit_ocr_status(
+                    f"OCR enhanced page {page_num} ({line_count} lines{block_suffix}, {conf_pct}%)"
+                )
         else:
             self._emit_ocr_status(f"OCR found no text on page {page_num}.")
+        self._dispatch_next_queued_ocr()
 
     @QtCore.Slot(int, int, str)
     def _on_ocr_page_error(self, generation: int, page_num: int, message: str) -> None:
@@ -897,18 +1151,32 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
             in_flight.discard((int(generation), int(page_num)))
         if int(generation) != int(getattr(self, "_ocr_generation", 0) or 0):
             return
+        detail = str(message or "").strip() or "OCR error"
+        lowered = detail.lower()
+        runtime_missing = (
+            "onnxruntime" in lowered
+            or "not installed" in lowered
+            or "no module named" in lowered
+        )
+        if runtime_missing:
+            self._ocr_runtime_unavailable = True
+            queue = getattr(self, "_ocr_pending_queue", None)
+            if isinstance(queue, list):
+                queue.clear()
         if self._web_view is not None and self._pdfjs_active:
+            disable_bg_js = "true" if runtime_missing else "false"
             try:
                 self._web_view.page().runJavaScript(
                     "window.__annolidOnOcrPageFailed && "
-                    f"window.__annolidOnOcrPageFailed({int(page_num)});"
+                    f"window.__annolidOnOcrPageFailed({int(page_num)}, {disable_bg_js});"
                 )
             except Exception as exc:
                 logger.debug(
                     "Failed notifying PDF.js of OCR error on page %s: %s", page_num, exc
                 )
-        detail = str(message or "").strip() or "OCR error"
         self._emit_ocr_status(f"OCR page {page_num} failed: {detail[:120]}")
+        if not runtime_missing:
+            self._dispatch_next_queued_ocr()
 
     # ---- Public helpers for external controls ---------------------------------
     def next_page(self) -> None:
@@ -971,7 +1239,9 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
                 )
 
     def controls_enabled(self) -> bool:
-        return not self._web_mode_active
+        if self._web_mode_active:
+            return bool(self._pdfjs_active)
+        return False
 
     def is_web_mode(self) -> bool:
         return bool(self._use_web_engine and self._web_mode_active)
@@ -984,6 +1254,9 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
         except Exception as exc:
             logger.debug("Failed stopping speech during PDF viewer close: %s", exc)
         self._ocr_generation = int(getattr(self, "_ocr_generation", 0) or 0) + 1
+        pending_ocr = getattr(self, "_ocr_pending_queue", None)
+        if isinstance(pending_ocr, list):
+            pending_ocr.clear()
         try:
             timer = getattr(self, "_pdf_user_state_timer", None)
             if timer is not None and timer.isActive():
@@ -1019,10 +1292,10 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
         super().closeEvent(event)
 
     def _set_controls_for_web(self, web_mode: bool) -> None:
-        """Inform listeners whether fallback controls should be enabled."""
+        """Inform listeners whether PDF navigation/zoom controls are interactive."""
         self._web_mode_active = bool(web_mode)
         try:
-            self.controls_enabled_changed.emit(not self._web_mode_active)
+            self.controls_enabled_changed.emit(self.controls_enabled())
         except (AttributeError, RuntimeError, TypeError) as exc:
             logger.debug("Failed emitting controls_enabled_changed: %s", exc)
 

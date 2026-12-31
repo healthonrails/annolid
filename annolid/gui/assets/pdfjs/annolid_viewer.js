@@ -52,7 +52,19 @@
       };
       window.__annolidMarks = { tool: "select", color: "#ffb300", size: 10, undo: [], drawing: null };
       window.__annolidReaderEnabled = window.__annolidReaderEnabled || false;
+      window.__annolidReaderState = "idle";
+      window.__annolidSkipFillers = window.__annolidSkipFillers !== false;
       window.__annolidOcrAssistEnabled = window.__annolidOcrAssistEnabled !== false;
+      window.__annolidBgOcrInFlight = false;
+      window.__annolidBgOcrTimer = null;
+      window.__annolidPageTextQuality = {};
+      window.__annolidFindState = {
+        open: false,
+        query: "",
+        matches: [],
+        activeIndex: -1,
+        searchGen: 0,
+      };
       window.__annolidOcrPages = (window.__annolidOcrPages && typeof window.__annolidOcrPages === "object")
         ? window.__annolidOcrPages
         : {};
@@ -96,11 +108,17 @@
             entries.push({ idx, rawText: String(node.textContent || "") });
           }
           if (!entries.length) return [];
+          const stripFillers = window.__annolidSkipFillers !== false;
           if (typeof _speech.splitParagraphEntriesIntoSentences === "function") {
-            return _speech.splitParagraphEntriesIntoSentences(entries, resolvedPageNum);
+            return _speech.splitParagraphEntriesIntoSentences(entries, resolvedPageNum, stripFillers);
           }
-          const fallbackText = _annolidNormalizeText(entries.map((e) => e.rawText).join(" "));
-          return fallbackText
+          const fallbackText = (typeof _speech.cleanTextForSpeech === "function")
+            ? _speech.cleanTextForSpeech(entries.map((e) => e.rawText).join(" "), stripFillers)
+            : _annolidNormalizeText(entries.map((e) => e.rawText).join(" "));
+          const speakable = (typeof _speech.isSpeakableText === "function")
+            ? _speech.isSpeakableText(fallbackText)
+            : !!fallbackText;
+          return (fallbackText && speakable)
             ? [{ text: fallbackText, spans: spans.slice(), pageNum: resolvedPageNum }]
             : [];
         } catch (e) {
@@ -683,9 +701,62 @@
         function ensurePageEntry(pageNum) {
           const key = String(pageNum);
           if (!pagesToDraw[key]) {
-            pagesToDraw[key] = { pageKeywords: [], sentence: [], keywords: [], word: [] };
+            pagesToDraw[key] = { pageKeywords: [], findMatches: [], sentence: [], keywords: [], word: [] };
           }
           return pagesToDraw[key];
+        }
+
+        // In-document Find highlights (only drawn while the find bar has an active query)
+        const findState = window.__annolidFindState;
+        if (findState && findState.query && Array.isArray(findState.matches) && findState.matches.length) {
+          const activeMatch = (findState.activeIndex >= 0 && findState.activeIndex < findState.matches.length)
+            ? findState.matches[findState.activeIndex]
+            : null;
+          const allPages = window.__annolidPages || {};
+          const renderedKeys = Object.keys(allPages);
+          const qLower = findState.query.toLowerCase();
+          for (let i = 0; i < renderedKeys.length; i++) {
+            const pNum = parseInt(renderedKeys[i], 10) || 0;
+            if (!pNum) continue;
+            const st = allPages[renderedKeys[i]];
+            if (!st || !st.ttsCanvas || !st.pageDiv) continue;
+            const hasPageMatch = findState.matches.some((m) => m.pageNum === pNum);
+            if (!hasPageMatch) continue;
+            const spanEls = st.pageDiv.querySelectorAll(".textLayer span");
+            let occurrenceOnPage = 0;
+            const activeOccOnPage = (activeMatch && activeMatch.pageNum === pNum)
+              ? activeMatch.occurrenceOnPage
+              : -1;
+            for (let s = 0; s < spanEls.length; s++) {
+              const el = spanEls[s];
+              const rawText = String(el.textContent || "");
+              if (!rawText) continue;
+              const lowerText = rawText.toLowerCase();
+              const idx = parseInt(el.dataset && el.dataset.annolidIndex ? el.dataset.annolidIndex : "-1", 10);
+              if (idx < 0) continue;
+              let pos = 0;
+              while (true) {
+                const hit = lowerText.indexOf(qLower, pos);
+                if (hit < 0) break;
+                const isActive = (occurrenceOnPage === activeOccOnPage);
+                const subRects = _annolidGetSpanSubRangeRects(idx, hit, hit + qLower.length);
+                if (subRects.length) {
+                  const entry = ensurePageEntry(pNum);
+                  for (let r = 0; r < subRects.length; r++) {
+                    entry.findMatches.push({
+                      x: subRects[r].x,
+                      y: subRects[r].y,
+                      w: subRects[r].w,
+                      h: subRects[r].h,
+                      active: isActive,
+                    });
+                  }
+                }
+                occurrenceOnPage += 1;
+                pos = hit + Math.max(1, qLower.length);
+              }
+            }
+          }
         }
 
         // Persistent user keyword highlights across rendered pages (cached per page)
@@ -772,6 +843,23 @@
               ctx.moveTo(Math.max(0, r.x), r.y + r.h + 0.5);
               ctx.lineTo(r.x + r.w, r.y + r.h + 0.5);
               ctx.stroke();
+            }
+            ctx.restore();
+          }
+
+          // 0.5) In-document Find matches (emerald wash; active match bordered)
+          if (entry.findMatches && entry.findMatches.length) {
+            ctx.save();
+            for (let i = 0; i < entry.findMatches.length; i++) {
+              const r = entry.findMatches[i];
+              const pad = r.active ? 1.8 : 1.0;
+              ctx.fillStyle = r.active ? "rgba(76, 175, 80, 0.42)" : "rgba(129, 199, 132, 0.24)";
+              _annolidFillRoundedRect(ctx, Math.max(0, r.x - pad), Math.max(0, r.y - pad), r.w + pad * 2, r.h + pad * 2, 3);
+              if (r.active) {
+                ctx.strokeStyle = "rgba(46, 125, 50, 0.92)";
+                ctx.lineWidth = 1.6;
+                _annolidStrokeRoundedRect(ctx, Math.max(0, r.x - pad), Math.max(0, r.y - pad), r.w + pad * 2, r.h + pad * 2, 3);
+              }
             }
             ctx.restore();
           }
@@ -1131,6 +1219,9 @@
         try {
           document.body.classList.toggle("annolid-reader-enabled", window.__annolidReaderEnabled);
         } catch (e) { }
+      };
+      window.__annolidSetSkipFillers = function (enabled) {
+        window.__annolidSkipFillers = !!enabled;
       };
       window.__annolidScrollToPage = function (pageNum) {
         try {
@@ -1977,8 +2068,46 @@
         });
         if (!entries.length) return [];
         const pageWidth = Math.max(1, pageRect.width || state.width || 1);
-        // Build lines first, then partition into top wide band, columns, and bottom wide band.
+        const pageHeight = Math.max(1, pageRect.height || state.height || 1);
+        const ocrPage = window.__annolidOcrPages && window.__annolidOcrPages[String(pageNum)];
+        if (
+          ocrPage &&
+          ocrPage.replaceExisting === false &&
+          typeof _speech.attachOcrLayoutToDomEntries === "function"
+        ) {
+          _speech.attachOcrLayoutToDomEntries(entries, ocrPage, pageWidth, pageHeight);
+        }
+        // Build lines first, then partition into layout blocks / columns / spanning bands.
         const rawLines = _annolidBuildLinesFromEntries(entries);
+        // Propagate layout block IDs onto DOM-built lines in O(N) when enriched by OCR LayoutNet.
+        const entryByIdx = new Map();
+        for (let ei = 0; ei < entries.length; ei++) {
+          if (entries[ei] && entries[ei].idx >= 0) entryByIdx.set(entries[ei].idx, entries[ei]);
+        }
+        for (let li = 0; li < rawLines.length; li++) {
+          const ln = rawLines[li];
+          if (!ln || ln.ocrBlockId != null || !Array.isArray(ln.spans) || !ln.spans.length) continue;
+          const counts = new Map();
+          let bestBlk = null;
+          let bestCnt = 0;
+          let bestCls = "";
+          for (let si = 0; si < ln.spans.length; si++) {
+            const ent = entryByIdx.get(ln.spans[si]);
+            if (ent && ent.ocrBlockId != null) {
+              const c = (counts.get(ent.ocrBlockId) || 0) + 1;
+              counts.set(ent.ocrBlockId, c);
+              if (c > bestCnt) {
+                bestCnt = c;
+                bestBlk = ent.ocrBlockId;
+                if (ent.layoutClass) bestCls = ent.layoutClass;
+              }
+            }
+          }
+          if (bestBlk != null) {
+            ln.ocrBlockId = bestBlk;
+            if (bestCls && !ln.layoutClass) ln.layoutClass = bestCls;
+          }
+        }
         const colLines = _annolidGroupLinesIntoColumns(rawLines, pageWidth);
 
         const paragraphs = [];
@@ -2181,7 +2310,11 @@
         for (let p = pageNum; p <= totalPages; p++) {
           const existing = window.__annolidParagraphsByPage[String(p)];
           if (!existing || !existing.length) {
-            await _annolidBuildTextParagraphsForPage(p);
+            try {
+              await _annolidBuildTextParagraphsForPage(p);
+            } catch (pageErr) {
+              console.warn("Skipping text extraction failure on page", p, pageErr);
+            }
             await new Promise(r => setTimeout(r, 0));
           }
         }
@@ -2395,10 +2528,21 @@
         return closest;
       }
 
+      let _annolidLastReportedZoom = -1;
       function _annolidUpdateZoomLabel() {
-        if (!zoomLabel) return;
         const pct = Math.round(_annolidClampScale(scale) * 100);
-        zoomLabel.textContent = String(pct) + "%";
+        if (zoomLabel) {
+          zoomLabel.textContent = String(pct) + "%";
+        }
+        try {
+          if (pct !== _annolidLastReportedZoom) {
+            const bridge = window.__annolidBridge;
+            if (bridge && typeof bridge.onZoomChanged === "function") {
+              _annolidLastReportedZoom = pct;
+              bridge.onZoomChanged(pct);
+            }
+          }
+        } catch (e) { }
       }
 
       function _annolidCleanupObjectUrl() {
@@ -3831,18 +3975,27 @@
         const sentences = [];
         let sentenceCursor = 0;
         let startSentenceIdx = 0;
+        const stripFillers = window.__annolidSkipFillers !== false;
+        const cleanSpoken = (raw) => (typeof _speech.cleanTextForSpeech === "function")
+          ? _speech.cleanTextForSpeech(raw || "", stripFillers)
+          : _annolidNormalizeText(raw || "");
+        const isSpeakable = (raw) => (typeof _speech.isSpeakableText === "function")
+          ? _speech.isSpeakableText(raw || "")
+          : !!String(raw || "").trim();
         const splitFallback = (text) => {
-          const normalized = _annolidNormalizeText(text || "");
-          if (!normalized) return [];
+          const rawStr = String(text || "");
+          if (!rawStr.trim()) return [];
           const out = [];
           const ranges = (typeof window.__annolidSplitTextIntoSentenceRanges === "function")
-            ? (window.__annolidSplitTextIntoSentenceRanges(normalized) || [])
+            ? (window.__annolidSplitTextIntoSentenceRanges(rawStr) || [])
             : [];
           for (const r of ranges) {
-            const seg = _annolidNormalizeText(normalized.slice(r[0], r[1]));
-            if (seg) out.push(seg);
+            const seg = cleanSpoken(rawStr.slice(r[0], r[1]));
+            if (seg && isSpeakable(seg)) out.push(seg);
           }
-          return out.length ? out : [normalized];
+          if (out.length) return out;
+          const whole = cleanSpoken(rawStr);
+          return (whole && isSpeakable(whole)) ? [whole] : [];
         };
 
         remaining.forEach((p, idx) => {
@@ -3851,7 +4004,9 @@
           if (typeof window.__annolidSplitParagraphIntoSentences === "function") {
             const splits = window.__annolidSplitParagraphIntoSentences(p) || [];
             if (splits.length) {
-              splits.forEach((s) => paraSentences.push(s));
+              splits.forEach((s) => {
+                if (s && s.text && isSpeakable(s.text)) paraSentences.push(s);
+              });
             }
           }
           const pageForPara = (parseInt(p.pageNum || p.page || 0, 10) || defaultPageNum);
@@ -3864,7 +4019,7 @@
             }
           }
           if (!paraSentences.length) {
-            paraSentences.push({ text: p.text || "", spans: [], pageNum: pageForPara });
+            return;
           }
 
           if (isTargetParagraph && paraSentences.length && targetSpanIdx != null) {
@@ -3957,11 +4112,11 @@
                 ? _speech.buildJoinedSpanModel(trimmedInputs)
                 : null;
               const rebuilt = joined
-                ? _annolidNormalizeText(joined.combined)
-                : _annolidNormalizeText(
+                ? cleanSpoken(joined.combined)
+                : cleanSpoken(
                     trimmedInputs.map((x) => x.rawText.slice(x.startOffset, x.endOffset)).join(" ")
                   );
-              if (rebuilt) {
+              if (rebuilt && isSpeakable(rebuilt)) {
                 startSentence.text = rebuilt;
                 startSentence.spans = trimmedSlices.length ? trimmedSlices.map((s) => s.idx) : trimmedSpans;
                 startSentence.spanSlices = trimmedSlices.length ? trimmedSlices : null;
@@ -4507,10 +4662,42 @@
         } catch (e) { }
       };
 
-      // Expose render helpers for the Qt bridge.
+      // Expose render & reader helpers for the Qt bridge.
       window.__annolidEnsureRenderedThrough = _annolidEnsureRenderedThrough;
       window.__annolidGoToPage = _annolidGoToPage;
+      window.__annolidChangePage = function (delta) {
+        const cur = (typeof _annolidGetCurrentPageNum === "function") ? _annolidGetCurrentPageNum() : 1;
+        return _annolidGoToPage(cur + (parseInt(delta, 10) || 0));
+      };
       window.__annolidZoomFitWidth = _annolidZoomFitWidth;
+      window.__annolidSetZoom = function (newScale) {
+        const val = parseFloat(newScale);
+        if (!isFinite(val)) return;
+        _annolidRerenderAll(_annolidClampScale(val), rotation);
+      };
+      window.__annolidZoomReset = function () {
+        _annolidRerenderAll(1.0, rotation);
+      };
+      window.__annolidReadCurrentPage = async function (pageNum) {
+        const cur = (pageNum != null && parseInt(pageNum, 10) > 0)
+          ? parseInt(pageNum, 10)
+          : ((typeof _annolidGetCurrentPageNum === "function") ? _annolidGetCurrentPageNum() : 1);
+        const started = await window.__annolidStartReaderAtAnchor(cur, 0);
+        if (!started && window.__annolidOcrAssistEnabled) {
+          window.__annolidPendingOcrRead = {
+            pageNum: cur,
+            normX: 0,
+            normY: 0,
+            requestedAt: Date.now(),
+          };
+          await _annolidCapturePageForOcr(cur, {
+            force: true,
+            reason: "read-page-empty",
+            autoRead: true,
+          });
+        }
+        return started;
+      };
       window.__annolidRotate = function (delta) {
         const step = isFinite(delta) ? delta : 90;
         _annolidRerenderAll(scale, rotation + step);
@@ -4520,10 +4707,11 @@
         _annolidRerenderAll(scale, angle);
       };
 
-      window.__annolidHighlightParagraphByText = async function (pageNum, text) {
+      window.__annolidHighlightParagraphByText = async function (pageNum, text, options) {
         try {
           const p = Math.max(1, Math.min(total, parseInt(pageNum, 10) || 1));
           const wanted = _annolidNormalizeText(text || "");
+          const opts = (options && typeof options === "object") ? options : {};
           if (!wanted) return;
           await _annolidEnsureRenderedThrough(p);
           if (opts.sessionId != null && _annolidEnsureTtsState().sessionId !== Number(opts.sessionId)) {
@@ -4761,6 +4949,325 @@
       if (zoomFitBtn) zoomFitBtn.addEventListener("click", _annolidZoomFitWidth);
       if (rotateBtn) rotateBtn.addEventListener("click", () => _annolidRerenderAll(scale, rotation + 90));
       if (printBtn) printBtn.addEventListener("click", () => _annolidPrintPdf().catch(() => { }));
+      const readPageBtn = document.getElementById("annolidReadPageBtn");
+      const pauseReadBtn = document.getElementById("annolidPauseReadBtn");
+      const _SVG_PLAY = '<svg class="annolid-btn-svg" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="M4 2.75a.75.75 0 0 1 1.14-.64l8.25 5.25a.75.75 0 0 1 0 1.28l-8.25 5.25A.75.75 0 0 1 4 13.25V2.75z"/></svg>';
+      const _SVG_STOP = '<svg class="annolid-btn-svg" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><rect fill="currentColor" x="3.2" y="3.2" width="9.6" height="9.6" rx="1.6"/></svg>';
+      const _SVG_PAUSE = '<svg class="annolid-btn-svg" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><rect fill="currentColor" x="3.2" y="2.6" width="3.4" height="10.8" rx="1"/><rect fill="currentColor" x="9.4" y="2.6" width="3.4" height="10.8" rx="1"/></svg>';
+
+      function _annolidSyncReadToolbarButtons(state) {
+        const norm = String(state || "idle").trim().toLowerCase();
+        window.__annolidReaderState = norm;
+        const active = (norm === "reading" || norm === "paused");
+        if (readPageBtn) {
+          readPageBtn.classList.toggle("annolid-reading-active", active);
+          readPageBtn.setAttribute("data-reader-state", norm);
+          if (active) {
+            readPageBtn.innerHTML = _SVG_STOP + '<span>Stop</span>';
+            readPageBtn.title = "Stop reading aloud";
+          } else {
+            readPageBtn.innerHTML = _SVG_PLAY + '<span>Read</span>';
+            readPageBtn.title = "Read aloud from current page";
+          }
+        }
+        if (pauseReadBtn) {
+          pauseReadBtn.classList.toggle("annolid-hidden", !active);
+          if (norm === "paused") {
+            pauseReadBtn.innerHTML = _SVG_PLAY;
+            pauseReadBtn.title = "Resume reading";
+          } else {
+            pauseReadBtn.innerHTML = _SVG_PAUSE;
+            pauseReadBtn.title = "Pause reading";
+          }
+        }
+      }
+      window.__annolidSetReaderState = function (state, _current, _total) {
+        _annolidSyncReadToolbarButtons(state);
+      };
+      _annolidSyncReadToolbarButtons(window.__annolidReaderState || "idle");
+
+      if (readPageBtn) {
+        readPageBtn.addEventListener("click", () => {
+          const curState = String(window.__annolidReaderState || "idle").toLowerCase();
+          if (curState === "reading" || curState === "paused") {
+            const bridge = window.__annolidBridge;
+            if (bridge && typeof bridge.stopReader === "function") {
+              bridge.stopReader();
+            }
+            return;
+          }
+          if (typeof window.__annolidReadCurrentPage === "function") {
+            window.__annolidReadCurrentPage();
+          }
+        });
+      }
+      if (pauseReadBtn) {
+        pauseReadBtn.addEventListener("click", () => {
+          const bridge = window.__annolidBridge;
+          if (bridge && typeof bridge.togglePauseResume === "function") {
+            bridge.togglePauseResume();
+          }
+        });
+      }
+
+      // ---- In-document Find bar (Ctrl/Cmd+F) ----
+      const findBtn = document.getElementById("annolidFindBtn");
+      const findBar = document.getElementById("annolidFindBar");
+      const findInput = document.getElementById("annolidFindInput");
+      const findPrevBtn = document.getElementById("annolidFindPrev");
+      const findNextBtn = document.getElementById("annolidFindNext");
+      const findCloseBtn = document.getElementById("annolidFindClose");
+      const findCountEl = document.getElementById("annolidFindCount");
+
+      function _annolidUpdateFindCounter() {
+        const fs = window.__annolidFindState;
+        if (!findCountEl || !fs) return;
+        if (!fs.query) {
+          findCountEl.textContent = "";
+        } else if (!fs.matches.length) {
+          findCountEl.textContent = "0 / 0";
+        } else {
+          findCountEl.textContent = `${fs.activeIndex + 1} / ${fs.matches.length}`;
+        }
+      }
+
+      async function _annolidJumpToFindMatch(index) {
+        const fs = window.__annolidFindState;
+        if (!fs || !fs.matches.length) {
+          _annolidUpdateFindCounter();
+          if (window.__annolidRenderTts) window.__annolidRenderTts();
+          return;
+        }
+        const wrapped = ((index % fs.matches.length) + fs.matches.length) % fs.matches.length;
+        fs.activeIndex = wrapped;
+        _annolidUpdateFindCounter();
+        const match = fs.matches[wrapped];
+        if (match && match.pageNum) {
+          await _annolidEnsurePageAvailable(match.pageNum);
+          _annolidScrollToPage(match.pageNum, 0);
+          _annolidUpdateNavState();
+        }
+        if (window.__annolidRenderTts) window.__annolidRenderTts();
+      }
+
+      async function _annolidRunFind(rawQuery) {
+        const fs = window.__annolidFindState;
+        if (!fs) return;
+        const query = String(rawQuery || "").trim();
+        fs.searchGen = (fs.searchGen || 0) + 1;
+        const myGen = fs.searchGen;
+        fs.query = query;
+        fs.matches = [];
+        fs.activeIndex = -1;
+        if (!query) {
+          _annolidUpdateFindCounter();
+          if (window.__annolidRenderTts) window.__annolidRenderTts();
+          return;
+        }
+        const qLower = query.toLowerCase();
+        const found = [];
+        for (let p = 1; p <= total; p++) {
+          if (fs.searchGen !== myGen) return;
+          let pageText = "";
+          const state = window.__annolidPages && window.__annolidPages[String(p)];
+          if (state && state.pageDiv) {
+            const spans = state.pageDiv.querySelectorAll(".textLayer span");
+            if (spans && spans.length) {
+              const parts = [];
+              for (let s = 0; s < spans.length; s++) {
+                parts.push(String(spans[s].textContent || ""));
+              }
+              pageText = parts.join(" ");
+            }
+          }
+          if (!pageText && pdf && typeof pdf.getPage === "function") {
+            try {
+              const page = await pdf.getPage(p);
+              const tc = await page.getTextContent();
+              const items = (tc && Array.isArray(tc.items)) ? tc.items : [];
+              pageText = items.map((it) => String((it && it.str) || "")).join(" ");
+            } catch (e) {
+              pageText = "";
+            }
+          }
+          if (fs.searchGen !== myGen) return;
+          const lowerPage = pageText.toLowerCase();
+          let pos = 0;
+          let occ = 0;
+          while (true) {
+            const hit = lowerPage.indexOf(qLower, pos);
+            if (hit < 0) break;
+            found.push({ pageNum: p, occurrenceOnPage: occ });
+            occ += 1;
+            pos = hit + Math.max(1, qLower.length);
+            if (found.length >= 2000) break;
+          }
+          if (found.length >= 2000) break;
+        }
+        if (fs.searchGen !== myGen) return;
+        fs.matches = found;
+        if (found.length) {
+          const curPage = _annolidGetCurrentPageNum();
+          let startIdx = found.findIndex((m) => m.pageNum >= curPage);
+          if (startIdx < 0) startIdx = 0;
+          await _annolidJumpToFindMatch(startIdx);
+        } else {
+          _annolidUpdateFindCounter();
+          if (window.__annolidRenderTts) window.__annolidRenderTts();
+        }
+      }
+
+      function _annolidToggleFind(forceOpen) {
+        if (!findBar) return;
+        const fs = window.__annolidFindState;
+        const open = (forceOpen == null) ? !findBar.classList.contains("annolid-open") : !!forceOpen;
+        findBar.classList.toggle("annolid-open", open);
+        if (findBtn) findBtn.classList.toggle("annolid-active", open);
+        if (fs) fs.open = open;
+        if (open && findInput) {
+          try {
+            findInput.focus();
+            findInput.select();
+          } catch (e) { }
+        } else if (!open && fs) {
+          fs.query = "";
+          fs.matches = [];
+          fs.activeIndex = -1;
+          _annolidUpdateFindCounter();
+          if (window.__annolidRenderTts) window.__annolidRenderTts();
+        }
+      }
+      window.__annolidToggleFind = _annolidToggleFind;
+      window.__annolidRunFind = _annolidRunFind;
+
+      if (findBtn) findBtn.addEventListener("click", () => _annolidToggleFind());
+      if (findCloseBtn) findCloseBtn.addEventListener("click", () => _annolidToggleFind(false));
+      if (findPrevBtn) findPrevBtn.addEventListener("click", () => {
+        const fs = window.__annolidFindState;
+        if (fs && fs.matches.length) _annolidJumpToFindMatch(fs.activeIndex - 1);
+      });
+      if (findNextBtn) findNextBtn.addEventListener("click", () => {
+        const fs = window.__annolidFindState;
+        if (fs && fs.matches.length) _annolidJumpToFindMatch(fs.activeIndex + 1);
+      });
+      if (findInput) {
+        let findTimer = null;
+        findInput.addEventListener("input", () => {
+          if (findTimer) clearTimeout(findTimer);
+          findTimer = setTimeout(() => _annolidRunFind(findInput.value), 160);
+        });
+        findInput.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter") {
+            ev.preventDefault();
+            const fs = window.__annolidFindState;
+            if (fs && fs.query === String(findInput.value || "").trim() && fs.matches.length) {
+              _annolidJumpToFindMatch(fs.activeIndex + (ev.shiftKey ? -1 : 1));
+            } else {
+              _annolidRunFind(findInput.value);
+            }
+          } else if (ev.key === "Escape") {
+            ev.preventDefault();
+            _annolidToggleFind(false);
+          }
+        });
+      }
+
+      // ---- Table of Contents / Outline drawer ----
+      const outlineBtn = document.getElementById("annolidOutlineBtn");
+      const outlineDrawer = document.getElementById("annolidOutlineDrawer");
+      const outlineList = document.getElementById("annolidOutlineList");
+      const outlineCloseBtn = document.getElementById("annolidOutlineClose");
+      let _annolidOutlineLoaded = false;
+
+      async function _annolidResolveOutlineDestPage(dest) {
+        if (!dest || !pdf) return null;
+        try {
+          let resolved = dest;
+          if (typeof dest === "string" && typeof pdf.getDestination === "function") {
+            resolved = await pdf.getDestination(dest);
+          }
+          if (Array.isArray(resolved) && resolved.length) {
+            const ref = resolved[0];
+            if (typeof ref === "number") return ref + 1;
+            if (ref && typeof pdf.getPageIndex === "function") {
+              const idx = await pdf.getPageIndex(ref);
+              return idx + 1;
+            }
+          }
+        } catch (e) { }
+        return null;
+      }
+
+      async function _annolidPopulateOutline() {
+        if (_annolidOutlineLoaded || !outlineList) return;
+        _annolidOutlineLoaded = true;
+        outlineList.innerHTML = '<div class="annolid-outline-empty">Loading contents…</div>';
+        let items = null;
+        try {
+          if (pdf && typeof pdf.getOutline === "function") {
+            items = await pdf.getOutline();
+          }
+        } catch (e) {
+          items = null;
+        }
+        if (!Array.isArray(items) || !items.length) {
+          outlineList.innerHTML = '<div class="annolid-outline-empty">This PDF has no embedded table of contents.</div>';
+          return;
+        }
+        outlineList.innerHTML = "";
+        const frag = document.createDocumentFragment();
+        function renderNodes(nodes, depth) {
+          for (let i = 0; i < nodes.length; i++) {
+            const node = nodes[i];
+            if (!node) continue;
+            const title = String(node.title || "").trim();
+            if (title) {
+              const btn = document.createElement("button");
+              btn.className = "annolid-outline-item";
+              btn.style.paddingLeft = `${12 + Math.min(depth, 4) * 14}px`;
+              btn.textContent = title;
+              btn.title = title;
+              btn.addEventListener("click", async () => {
+                const targetPage = await _annolidResolveOutlineDestPage(node.dest);
+                if (targetPage && targetPage >= 1 && targetPage <= total) {
+                  await _annolidGoToPage(targetPage);
+                }
+              });
+              frag.appendChild(btn);
+            }
+            if (Array.isArray(node.items) && node.items.length) {
+              renderNodes(node.items, depth + 1);
+            }
+          }
+        }
+        renderNodes(items, 0);
+        outlineList.appendChild(frag);
+      }
+
+      function _annolidToggleOutline(forceOpen) {
+        if (!outlineDrawer) return;
+        const open = (forceOpen == null) ? !outlineDrawer.classList.contains("annolid-open") : !!forceOpen;
+        outlineDrawer.classList.toggle("annolid-open", open);
+        if (outlineBtn) outlineBtn.classList.toggle("annolid-active", open);
+        if (open) _annolidPopulateOutline();
+      }
+      window.__annolidToggleOutline = _annolidToggleOutline;
+
+      if (outlineBtn) outlineBtn.addEventListener("click", () => _annolidToggleOutline());
+      if (outlineCloseBtn) outlineCloseBtn.addEventListener("click", () => _annolidToggleOutline(false));
+
+      document.addEventListener("keydown", (ev) => {
+        const mod = ev.ctrlKey || ev.metaKey;
+        if (mod && String(ev.key || "").toLowerCase() === "f") {
+          ev.preventDefault();
+          _annolidToggleFind(true);
+        } else if (ev.key === "Escape") {
+          if (findBar && findBar.classList.contains("annolid-open")) {
+            _annolidToggleFind(false);
+          }
+        }
+      });
+
       _annolidUpdateNavState();
       // ---- OCR-assisted text layer & accurate word/sentence highlighting ----
       let _annolidMeasureCtx = null;
@@ -4907,35 +5414,55 @@
           const options = opts || {};
           const p = Math.max(1, Math.min(total, parseInt(pageNum, 10) || 1));
           const force = !!options.force;
+          const isBackground = !!options.background;
           if (!force && window.__annolidOcrRequestedPages && window.__annolidOcrRequestedPages[String(p)]) {
             return false;
           }
           const bridge = window.__annolidBridge || (await _annolidWaitForBridge(900));
           if (!bridge || typeof bridge.requestPageOcr !== "function") return false;
 
-          if (!window.__annolidOcrRequestedPages) window.__annolidOcrRequestedPages = {};
-          window.__annolidOcrRequestedPages[String(p)] = true;
-
           const page = await pdf.getPage(p);
           const baseVp = page.getViewport({ scale: 1, rotation: 0 });
           const maxDim = Math.max(1, baseVp.width || 1, baseVp.height || 1);
-          // Target ~180 DPI (2.5x of 72pt) bounded to <= 2400px longest side for crisp OCR + fast IPC.
-          const targetScale = Math.max(1.25, Math.min(2.5, 2400 / maxDim));
+          // Background OCR uses a faster 1550px target + 0.84 JPEG; manual/scanned uses crisp 2000px.
+          const maxSide = isBackground ? 1550 : 2000;
+          const maxScale = isBackground ? 2.0 : 2.35;
+          const jpegQuality = isBackground ? 0.84 : 0.90;
+          const targetScale = Math.max(1.15, Math.min(maxScale, maxSide / maxDim));
           const ocrVp = page.getViewport({ scale: targetScale, rotation: 0 });
           const offscreen = document.createElement("canvas");
+          if (typeof offscreen.toDataURL !== "function") return false;
           offscreen.width = Math.max(1, Math.round(ocrVp.width));
           offscreen.height = Math.max(1, Math.round(ocrVp.height));
           const octx = offscreen.getContext("2d");
           if (!octx) return false;
+
+          if (!window.__annolidOcrRequestedPages) window.__annolidOcrRequestedPages = {};
+          window.__annolidOcrRequestedPages[String(p)] = true;
+          if (isBackground) window.__annolidBgOcrInFlight = true;
+
           octx.fillStyle = "#ffffff";
           octx.fillRect(0, 0, offscreen.width, offscreen.height);
           await page.render({ canvasContext: octx, viewport: ocrVp }).promise;
-          const imageDataUrl = offscreen.toDataURL("image/jpeg", 0.92);
+          const imageDataUrl = offscreen.toDataURL("image/jpeg", jpegQuality);
+          if (!imageDataUrl || imageDataUrl.indexOf("data:image/") !== 0) {
+            delete window.__annolidOcrRequestedPages[String(p)];
+            if (isBackground) window.__annolidBgOcrInFlight = false;
+            return false;
+          }
+          const replaceExisting = (options.replaceExisting != null) ? !!options.replaceExisting : true;
+          const priority = (options.priority != null)
+            ? parseInt(options.priority, 10)
+            : (force ? 0 : (isBackground ? 10 : 2));
           bridge.requestPageOcr({
             pdfKey: annolidPdfKey || "",
             pageNum: p,
             imageDataUrl,
             force,
+            background: isBackground,
+            replaceExisting,
+            enableLayout: true,
+            priority,
             reason: String(options.reason || ""),
             autoRead: !!options.autoRead,
           });
@@ -4944,12 +5471,87 @@
           if (window.__annolidOcrRequestedPages) {
             delete window.__annolidOcrRequestedPages[String(pageNum)];
           }
+          if (opts && opts.background) window.__annolidBgOcrInFlight = false;
           if (window.__annolidPendingOcrRead && window.__annolidPendingOcrRead.pageNum === (parseInt(pageNum, 10) || 0)) {
             window.__annolidPendingOcrRead = null;
           }
           console.warn("Annolid OCR capture failed", e);
           return false;
         }
+      }
+
+      function _annolidPickNextBackgroundOcrPage() {
+        if (!window.__annolidOcrAssistEnabled || !total) return 0;
+        const cur = (typeof _annolidGetCurrentPageNum === "function") ? _annolidGetCurrentPageNum() : 1;
+        const ocrDone = window.__annolidOcrPages || {};
+        const ocrReq = window.__annolidOcrRequestedPages || {};
+        // Prioritize current page first, then spiral outward (cur+1, cur-1, cur+2, ...).
+        const candidates = [cur];
+        const maxRadius = Math.max(cur, total - cur);
+        for (let d = 1; d <= maxRadius; d++) {
+          if (cur + d <= total) candidates.push(cur + d);
+          if (cur - d >= 1) candidates.push(cur - d);
+        }
+        for (let i = 0; i < candidates.length; i++) {
+          const p = candidates[i];
+          if (ocrDone[String(p)] || ocrReq[String(p)]) continue;
+          return p;
+        }
+        return 0;
+      }
+
+      async function _annolidPumpBackgroundOcr() {
+        if (!window.__annolidOcrAssistEnabled) return;
+        if (window.__annolidBgOcrInFlight || zoomBusy) return;
+        const bridge = window.__annolidBridge;
+        if (!bridge || typeof bridge.requestPageOcr !== "function") return;
+        const nextP = _annolidPickNextBackgroundOcrPage();
+        if (!nextP) return;
+
+        let needsReplace = false;
+        let reason = "background-layout";
+        const cachedQ = window.__annolidPageTextQuality && window.__annolidPageTextQuality[String(nextP)];
+        if (cachedQ) {
+          needsReplace = !!cachedQ.needsOcr;
+          reason = needsReplace ? (cachedQ.reason || cachedQ.status || "scanned") : "background-layout";
+        } else if (typeof _speech.assessTextContentQuality === "function" && pdf && typeof pdf.getPage === "function") {
+          try {
+            const page = await pdf.getPage(nextP);
+            const tc = await page.getTextContent();
+            const q = _speech.assessTextContentQuality(tc);
+            if (window.__annolidPageTextQuality) window.__annolidPageTextQuality[String(nextP)] = q;
+            needsReplace = !!(q && q.needsOcr);
+            reason = needsReplace ? (q.reason || q.status || "scanned") : "background-layout";
+          } catch (e) {
+            needsReplace = true;
+            reason = "background";
+          }
+        }
+        const cur = (typeof _annolidGetCurrentPageNum === "function") ? _annolidGetCurrentPageNum() : 1;
+        const prio = (nextP === cur) ? (needsReplace ? 1 : 4) : (needsReplace ? 3 : (8 + Math.abs(nextP - cur)));
+        await _annolidCapturePageForOcr(nextP, {
+          force: false,
+          background: true,
+          replaceExisting: needsReplace,
+          priority: prio,
+          reason,
+          autoRead: false,
+        });
+      }
+
+      window.__annolidPumpBackgroundOcr = _annolidPumpBackgroundOcr;
+
+      function _annolidScheduleBackgroundOcr(delayMs) {
+        if (!window.__annolidOcrAssistEnabled) return;
+        if (window.__annolidBgOcrTimer) {
+          clearTimeout(window.__annolidBgOcrTimer);
+          window.__annolidBgOcrTimer = null;
+        }
+        const wait = Math.max(80, parseInt(delayMs == null ? 320 : delayMs, 10) || 320);
+        window.__annolidBgOcrTimer = setTimeout(() => {
+          window.__annolidBgOcrTimer = null;
+          _annolidPumpBackgroundOcr().catch(() => { });
+        }, wait);
       }
 
       async function _annolidTriggerClickReadAtPagePoint(pageNum, x, y, opts) {
@@ -5047,35 +5649,52 @@
 
       window.__annolidSetOcrAssistEnabled = function (enabled) {
         window.__annolidOcrAssistEnabled = !!enabled;
+        if (window.__annolidOcrAssistEnabled) {
+          _annolidScheduleBackgroundOcr(250);
+        } else if (window.__annolidBgOcrTimer) {
+          clearTimeout(window.__annolidBgOcrTimer);
+          window.__annolidBgOcrTimer = null;
+        }
       };
 
       window.__annolidRequestOcrForPage = async function (pageNum, force) {
         const target = parseInt(pageNum || 0, 10) || ((typeof _annolidGetCurrentPageNum === "function") ? _annolidGetCurrentPageNum() : 1);
         return await _annolidCapturePageForOcr(target, {
           force: force !== false,
+          replaceExisting: true,
+          priority: 0,
           reason: "manual",
           autoRead: false,
         });
       };
 
-      window.__annolidOnOcrPageFailed = function (pageNum) {
+      window.__annolidOnOcrPageFailed = function (pageNum, disableBackground) {
         const p = parseInt(pageNum, 10) || 0;
+        window.__annolidBgOcrInFlight = false;
         if (p > 0 && window.__annolidOcrRequestedPages) {
           delete window.__annolidOcrRequestedPages[String(p)];
         }
         if (window.__annolidPendingOcrRead && window.__annolidPendingOcrRead.pageNum === p) {
           window.__annolidPendingOcrRead = null;
         }
+        if (!disableBackground && window.__annolidOcrAssistEnabled) {
+          _annolidScheduleBackgroundOcr(900);
+        }
       };
 
       window.__annolidApplyOcrPage = async function (pageNum, payload) {
         try {
+          window.__annolidBgOcrInFlight = false;
           const p = Math.max(1, Math.min(total, parseInt(pageNum, 10) || 1));
-          if (!payload || typeof payload !== "object" || !Array.isArray(payload.lines)) return false;
+          if (!payload || typeof payload !== "object" || !Array.isArray(payload.lines)) {
+            _annolidScheduleBackgroundOcr(350);
+            return false;
+          }
           if (!payload.lines.length) {
             if (window.__annolidPendingOcrRead && window.__annolidPendingOcrRead.pageNum === p) {
               window.__annolidPendingOcrRead = null;
             }
+            _annolidScheduleBackgroundOcr(350);
             return false;
           }
           if (!window.__annolidOcrPages) window.__annolidOcrPages = {};
@@ -5085,9 +5704,13 @@
           if (state && state.pageDiv) {
             const textLayerDiv = state.pageDiv.querySelector(".textLayer");
             if (textLayerDiv) {
+              const existingSpans = textLayerDiv.querySelectorAll("span");
+              const shouldReplace = (payload.replaceExisting !== false) || !existingSpans || existingSpans.length < 4;
               const page = await pdf.getPage(p);
               const viewport = page.getViewport({ scale, rotation });
-              _annolidRenderOcrTextLayer(p, page, viewport, textLayerDiv, payload);
+              if (shouldReplace) {
+                _annolidRenderOcrTextLayer(p, page, viewport, textLayerDiv, payload);
+              }
               _annolidBuildParagraphsForPage(p);
               _annolidRebuildParagraphIndex();
               _annolidInvalidatePageKeywordCache(p);
@@ -5121,11 +5744,13 @@
               }
             }
           } else {
-            // Unrendered page: invalidate stale cached empty paragraphs so OCR lines are used.
+            // Unrendered page: invalidate stale cached paragraphs so OCR layout is used.
             delete window.__annolidParagraphsByPage[String(p)];
           }
+          _annolidScheduleBackgroundOcr(260);
           return true;
         } catch (e) {
+          window.__annolidBgOcrInFlight = false;
           console.warn("Failed applying OCR page layer", e);
           return false;
         }
@@ -5421,12 +6046,20 @@
           });
           if (window.__annolidOcrAssistEnabled && typeof _speech.assessTextContentQuality === "function") {
             const quality = _speech.assessTextContentQuality(textContent);
+            if (window.__annolidPageTextQuality) {
+              window.__annolidPageTextQuality[String(pageNum)] = quality;
+            }
             if (quality && quality.needsOcr) {
               _annolidCapturePageForOcr(pageNum, {
                 force: false,
+                background: false,
+                replaceExisting: true,
+                priority: 2,
                 reason: quality.reason || quality.status,
                 autoRead: false,
               });
+            } else {
+              _annolidScheduleBackgroundOcr(450);
             }
           }
         }
@@ -5485,6 +6118,7 @@
       await renderMore(2);
       await _annolidResumeFromSavedState(false);
       _annolidScheduleBackgroundRender(300);
+      _annolidScheduleBackgroundOcr(500);
       _annolidUpdatePersistenceButtons();
       if (container) {
         let scrollScheduled = false;
@@ -5494,6 +6128,7 @@
           requestAnimationFrame(() => {
             scrollScheduled = false;
             _annolidUpdateNavState();
+            _annolidScheduleBackgroundOcr(400);
             const nearBottom = container.scrollTop + container.clientHeight >= container.scrollHeight - 600;
             if (nearBottom) {
               renderMore(2);

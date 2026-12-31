@@ -146,10 +146,12 @@ class PdfManager(QtCore.QObject):
             viewer = PdfViewerWidget(self.window)
             viewer.page_changed.connect(self._on_page_changed)
             viewer.page_changed.connect(self._update_pdf_controls_page)
+            viewer.zoom_changed.connect(self._update_pdf_controls_zoom)
             viewer.controls_enabled_changed.connect(
                 self._on_pdf_controls_enabled_changed
             )
             viewer.reader_state_changed.connect(self._on_reader_state_changed)
+            viewer.reader_sentence_changed.connect(self._on_reader_sentence_changed)
             viewer.reader_availability_changed.connect(
                 self._on_reader_availability_changed
             )
@@ -160,9 +162,20 @@ class PdfManager(QtCore.QObject):
             self.pdf_viewer = viewer
         return self.pdf_viewer
 
+    @staticmethod
+    def _wrap_dock_scroll(
+        dock: QtWidgets.QDockWidget, inner: QtWidgets.QWidget
+    ) -> QtWidgets.QScrollArea:
+        scroll = QtWidgets.QScrollArea(dock)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        scroll.setWidget(inner)
+        return scroll
+
     def ensure_pdf_tts_dock(self) -> None:
         if self.pdf_tts_dock is None:
-            dock = QtWidgets.QDockWidget(self.window.tr("PDF Speech"), self.window)
+            dock = QtWidgets.QDockWidget(self.window.tr("Voice & TTS"), self.window)
             dock.setObjectName("PdfTtsDock")
             dock.setFeatures(
                 QtWidgets.QDockWidget.DockWidgetMovable
@@ -177,26 +190,22 @@ class PdfManager(QtCore.QObject):
                 )
             container = QtWidgets.QWidget(dock)
             lay = QtWidgets.QVBoxLayout(container)
-            lay.setContentsMargins(8, 8, 8, 8)
+            lay.setContentsMargins(6, 6, 6, 6)
             lay.setSpacing(6)
             lay.addWidget(controls, alignment=Qt.AlignTop)
             lay.addStretch(1)
             container.setLayout(lay)
-            container.setSizePolicy(
-                QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Maximum
-            )
-            dock.setWidget(container)
+            dock.setWidget(self._wrap_dock_scroll(dock, container))
             self.window.addDockWidget(Qt.RightDockWidgetArea, dock)
             self.pdf_tts_dock = dock
             self.pdf_tts_controls = controls
         if self.pdf_tts_dock is not None:
             self.pdf_tts_dock.show()
-            self.pdf_tts_dock.raise_()
         self._connect_file_list_signals()
 
     def ensure_pdf_controls_dock(self) -> None:
         if self.pdf_controls_dock is None:
-            dock = QtWidgets.QDockWidget(self.window.tr("PDF Controls"), self.window)
+            dock = QtWidgets.QDockWidget(self.window.tr("Page & View"), self.window)
             dock.setObjectName("PdfControlsDock")
             dock.setFeatures(
                 QtWidgets.QDockWidget.DockWidgetMovable
@@ -204,29 +213,23 @@ class PdfManager(QtCore.QObject):
                 | QtWidgets.QDockWidget.DockWidgetClosable
             )
             controls = PdfControlsWidget(dock)
-            container = QtWidgets.QWidget(dock)
-            layout = QtWidgets.QVBoxLayout(container)
-            layout.setContentsMargins(6, 6, 6, 6)
-            layout.setSpacing(4)
-            layout.addWidget(controls, alignment=Qt.AlignTop)
-            container.setLayout(layout)
-            container.setSizePolicy(
-                QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Maximum
-            )
-            dock.setWidget(container)
+            dock.setWidget(self._wrap_dock_scroll(dock, controls))
             self.window.addDockWidget(Qt.RightDockWidgetArea, dock)
             self.pdf_controls_dock = dock
             self.pdf_controls_widget = controls
             controls.previous_requested.connect(self._pdf_prev_page)
             controls.next_requested.connect(self._pdf_next_page)
+            controls.page_requested.connect(self._pdf_go_to_page)
             controls.rotation_requested.connect(self._pdf_rotate_clockwise)
             controls.reset_zoom_requested.connect(self._pdf_reset_zoom)
+            controls.fit_width_requested.connect(self._pdf_fit_width)
             controls.zoom_changed.connect(self._pdf_set_zoom)
+            controls.find_requested.connect(self._pdf_toggle_find)
+            controls.outline_requested.connect(self._pdf_toggle_outline)
             controls.ocr_pages_requested.connect(self._ocr_current_pdf_in_canvas)
 
         if self.pdf_controls_dock is not None:
             self.pdf_controls_dock.show()
-            self.pdf_controls_dock.raise_()
         self._sync_pdf_controls_state()
 
     def ensure_pdf_reader_dock(self) -> None:
@@ -239,22 +242,15 @@ class PdfManager(QtCore.QObject):
                 | QtWidgets.QDockWidget.DockWidgetClosable
             )
             controls = PdfReaderControlsWidget(dock)
-            container = QtWidgets.QWidget(dock)
-            layout = QtWidgets.QVBoxLayout(container)
-            layout.setContentsMargins(6, 6, 6, 6)
-            layout.setSpacing(4)
-            layout.addWidget(controls, alignment=Qt.AlignTop)
-            container.setLayout(layout)
-            container.setSizePolicy(
-                QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Maximum
-            )
-            dock.setWidget(container)
+            dock.setWidget(self._wrap_dock_scroll(dock, controls))
             self.window.addDockWidget(Qt.RightDockWidgetArea, dock)
             self.pdf_reader_dock = dock
             self.pdf_reader_controls = controls
 
             controls.reader_enabled_changed.connect(self._set_reader_enabled)
+            controls.skip_fillers_changed.connect(self._set_skip_fillers_enabled)
             controls.pdfjs_mode_requested.connect(self._set_reader_pdfjs_mode)
+            controls.read_page_requested.connect(self._read_current_pdf_page)
             controls.pause_resume_requested.connect(self._toggle_reader_pause_resume)
             controls.stop_requested.connect(self._stop_reader)
             controls.previous_requested.connect(self._reader_prev_sentence)
@@ -273,12 +269,11 @@ class PdfManager(QtCore.QObject):
 
         if self.pdf_reader_dock is not None:
             self.pdf_reader_dock.show()
-            self.pdf_reader_dock.raise_()
         self._sync_pdf_reader_state()
 
     def ensure_pdf_log_dock(self) -> None:
         if self.pdf_log_dock is None:
-            dock = QtWidgets.QDockWidget(self.window.tr("PDF Reading Log"), self.window)
+            dock = QtWidgets.QDockWidget(self.window.tr("Reading Log"), self.window)
             dock.setObjectName("PdfReadingLogDock")
             dock.setFeatures(
                 QtWidgets.QDockWidget.DockWidgetMovable
@@ -295,8 +290,41 @@ class PdfManager(QtCore.QObject):
 
         if self.pdf_log_dock is not None:
             self.pdf_log_dock.show()
-            self.pdf_log_dock.raise_()
         self._sync_pdf_log_entries()
+
+    def _organize_pdf_docks(self) -> None:
+        """Tabify PDF tool docks into a clean, uncluttered right sidebar."""
+        ordered = [
+            dock
+            for dock in (
+                self.pdf_reader_dock,
+                self.pdf_tts_dock,
+                self.pdf_controls_dock,
+                self.pdf_log_dock,
+            )
+            if isinstance(dock, QtWidgets.QDockWidget)
+        ]
+        if not ordered:
+            return
+        try:
+            set_tab_pos = getattr(self.window, "setTabPosition", None)
+            if callable(set_tab_pos):
+                set_tab_pos(Qt.RightDockWidgetArea, QtWidgets.QTabWidget.North)
+        except (AttributeError, RuntimeError, TypeError) as exc:
+            logger.debug("Failed setting right dock tab position: %s", exc)
+        anchor = ordered[0]
+        tabify = getattr(self.window, "tabifyDockWidget", None)
+        if callable(tabify):
+            for other in ordered[1:]:
+                try:
+                    tabify(anchor, other)
+                except (AttributeError, RuntimeError, TypeError) as exc:
+                    logger.debug("Failed tabifying PDF dock %s: %s", other, exc)
+        try:
+            anchor.show()
+            anchor.raise_()
+        except (AttributeError, RuntimeError) as exc:
+            logger.debug("Failed raising primary PDF reader dock: %s", exc)
 
     def _connect_file_list_signals(self) -> None:
         if self._pdf_file_signals_connected:
@@ -367,12 +395,13 @@ class PdfManager(QtCore.QObject):
 
             self._disable_labelme_file_selection()
             self._close_unrelated_docks_for_pdf()
+            self.ensure_pdf_reader_dock()
             self.ensure_pdf_tts_dock()
             # Pick a reasonable default TTS language/voice early so the dock reflects it immediately.
             self._auto_select_tts_from_pdf_language(str(candidate))
             self.ensure_pdf_controls_dock()
-            self.ensure_pdf_reader_dock()
             self.ensure_pdf_log_dock()
+            self._organize_pdf_docks()
             self._tighten_right_docks()
             try:
                 if self.pdf_viewer is not None:
@@ -473,7 +502,12 @@ class PdfManager(QtCore.QObject):
             dock = getattr(self.window, attr, None)
             if isinstance(dock, QtWidgets.QDockWidget) and dock.isVisible():
                 docks.append(dock)
-        for dock in (self.pdf_tts_dock, self.pdf_controls_dock, self.pdf_reader_dock):
+        for dock in (
+            self.pdf_tts_dock,
+            self.pdf_controls_dock,
+            self.pdf_reader_dock,
+            self.pdf_log_dock,
+        ):
             if isinstance(dock, QtWidgets.QDockWidget) and dock.isVisible():
                 docks.append(dock)
         if not docks:
@@ -500,8 +534,8 @@ class PdfManager(QtCore.QObject):
                 logger.debug("Failed computing PDF dock inner widget sizeHint: %s", exc)
             widths.append(int(hint) if hint else 0)
         target = max(widths) if widths else 0
-        # Clamp to a sane narrow default; users can still resize manually.
-        target = max(240, min(360, target + 16))
+        # Clamp to a comfortable narrow default; users can still resize manually.
+        target = max(280, min(360, target + 16))
         try:
             self.window.resizeDocks(docks, [target] * len(docks), Qt.Horizontal)
         except Exception:
@@ -510,6 +544,7 @@ class PdfManager(QtCore.QObject):
                 self.pdf_tts_dock,
                 self.pdf_controls_dock,
                 self.pdf_reader_dock,
+                self.pdf_log_dock,
             ):
                 try:
                     if dock is not None:
@@ -704,6 +739,22 @@ class PdfManager(QtCore.QObject):
         if self.pdf_viewer is not None:
             self.pdf_viewer.next_page()
 
+    def _pdf_go_to_page(self, page_num: int) -> None:
+        if self.pdf_viewer is not None:
+            self.pdf_viewer.go_to_page(page_num)
+
+    def _pdf_fit_width(self) -> None:
+        if self.pdf_viewer is not None:
+            self.pdf_viewer.fit_to_width()
+
+    def _pdf_toggle_find(self) -> None:
+        if self.pdf_viewer is not None:
+            self.pdf_viewer.toggle_find_bar()
+
+    def _pdf_toggle_outline(self) -> None:
+        if self.pdf_viewer is not None:
+            self.pdf_viewer.toggle_outline_panel()
+
     def _pdf_reset_zoom(self) -> None:
         if self.pdf_viewer is None:
             return
@@ -781,10 +832,14 @@ class PdfManager(QtCore.QObject):
         if self.pdf_controls_widget is not None:
             self.pdf_controls_widget.set_page_info(current, total)
 
+    def _update_pdf_controls_zoom(self, zoom_percent: int) -> None:
+        if self.pdf_controls_widget is not None:
+            self.pdf_controls_widget.set_zoom_percent(zoom_percent)
+
     def _on_pdf_controls_enabled_changed(self, enabled: bool) -> None:
         if self.pdf_controls_widget is not None:
             reason = (
-                self.window.tr("Navigation disabled in embedded browser mode.")
+                self.window.tr("Open a PDF in PDF.js mode to use page controls.")
                 if not enabled
                 else ""
             )
@@ -808,9 +863,11 @@ class PdfManager(QtCore.QObject):
         available, reason = viewer.reader_availability()
         controls.set_reader_available(available, reason=reason)
         controls.set_reader_enabled(viewer.reader_enabled())
+        controls.set_skip_fillers_enabled(viewer.skip_fillers_enabled())
         controls.set_pdfjs_checked(viewer.force_pdfjs_enabled())
         state, current, total = viewer.reader_state()
         controls.set_reader_state(state, current, total)
+        controls.set_current_sentence(viewer.current_reader_sentence())
         controls.set_keywords(viewer.highlight_keywords())
         controls.set_keyword_highlighting_enabled(viewer.keyword_highlighting_enabled())
         controls.set_auto_keywords_enabled(viewer.auto_keyword_highlighting_enabled())
@@ -858,6 +915,10 @@ class PdfManager(QtCore.QObject):
         if self.pdf_reader_controls is not None:
             self.pdf_reader_controls.set_reader_state(state, current, total)
 
+    def _on_reader_sentence_changed(self, sentence: str) -> None:
+        if self.pdf_reader_controls is not None:
+            self.pdf_reader_controls.set_current_sentence(sentence)
+
     def _on_reader_availability_changed(self, available: bool, reason: str) -> None:
         if self.pdf_reader_controls is not None:
             self.pdf_reader_controls.set_reader_available(available, reason=reason)
@@ -866,6 +927,14 @@ class PdfManager(QtCore.QObject):
     def _set_reader_enabled(self, enabled: bool) -> None:
         if self.pdf_viewer is not None:
             self.pdf_viewer.set_reader_enabled(enabled)
+
+    def _set_skip_fillers_enabled(self, enabled: bool) -> None:
+        if self.pdf_viewer is not None:
+            self.pdf_viewer.set_skip_fillers_enabled(enabled)
+
+    def _read_current_pdf_page(self) -> None:
+        if self.pdf_viewer is not None:
+            self.pdf_viewer.read_current_page()
 
     def _set_reader_pdfjs_mode(self, enabled: bool) -> None:
         if self.pdf_viewer is not None:

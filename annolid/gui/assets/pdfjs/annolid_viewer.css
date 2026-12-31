@@ -5,52 +5,108 @@ html, body {
       padding: 0;
       width: 100%;
       height: 100%;
-      background: #1e1e1e;
-      color: #eee;
+      background: #17191e;
+      color: #edf0f5;
       overflow: hidden;
       font: 13px "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
     }
     #viewerContainer {
       position: absolute;
-      top: 56px; left: 0; right: 0; bottom: 0;
+      top: 52px; left: 0; right: 0; bottom: 0;
       overflow: auto;
-      background: #1e1e1e;
+      background: #17191e;
+      scroll-behavior: smooth;
     }
 	    #annolidToolbar {
 	      position: fixed;
 	      top: 0;
 	      left: 0;
 	      right: 0;
+	      height: 52px;
 	      z-index: 9999;
 	      display: flex;
 	      align-items: center;
-	      gap: 10px;
-	      padding: 8px 12px;
-	      background: #3a3a3a;
-	      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-	      color: #f5f5f5;
+	      gap: 8px;
+	      padding: 6px 12px;
+	      background: #23262d;
+	      border-bottom: 1px solid rgba(255, 255, 255, 0.10);
+	      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.28);
+	      color: #f3f5f8;
 	      box-sizing: border-box;
 	      overflow: visible;
 	      user-select: none;
 	      -webkit-user-select: none;
 	    }
 	    #annolidToolbar button {
-	      background: #2f2f2f;
-	      color: #f5f5f5;
+	      background: #2e323c;
+	      color: #eef1f6;
 	      border: 1px solid rgba(255, 255, 255, 0.12);
-	      border-radius: 6px;
-	      padding: 5px 8px;
+	      border-radius: 7px;
+	      padding: 5px 9px;
 	      cursor: pointer;
-	      min-width: 32px;
+	      min-width: 30px;
+	      font-size: 12.5px;
+	      transition: background 0.14s ease, border-color 0.14s ease, transform 0.08s ease;
+	    }
+	    #annolidToolbar button:hover {
+	      background: #3a3f4c;
+	      border-color: rgba(255, 255, 255, 0.24);
+	    }
+	    #annolidToolbar button:active {
+	      transform: translateY(0.5px);
 	    }
 	    #annolidToolbar button:focus {
 	      outline: none;
-	      box-shadow: 0 0 0 2px rgba(25, 118, 210, 0.45);
+	      box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.48);
 	    }
     #annolidToolbar button.annolid-active {
-      background: #1976d2;
-      border-color: #1976d2;
-      color: white;
+      background: #2563eb;
+      border-color: #3b82f6;
+      color: #ffffff;
+    }
+    #annolidToolbar button.annolid-primary-btn {
+      background: #2563eb;
+      border-color: #3b82f6;
+      color: #ffffff;
+      font-weight: 600;
+      padding: 5px 11px;
+    }
+    #annolidToolbar button.annolid-primary-btn:hover {
+      background: #1d4ed8;
+      border-color: #60a5fa;
+    }
+    #annolidToolbar button.annolid-read-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      min-width: 70px;
+    }
+    #annolidToolbar button.annolid-read-btn.annolid-reading-active {
+      background: #dc2626;
+      border-color: #ef4444;
+      color: #ffffff;
+      box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.28);
+    }
+    #annolidToolbar button.annolid-read-btn.annolid-reading-active:hover {
+      background: #b91c1c;
+      border-color: #f87171;
+    }
+    #annolidToolbar button#annolidPauseReadBtn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 5px 8px;
+    }
+    .annolid-btn-svg {
+      display: inline-block;
+      flex: 0 0 auto;
+      vertical-align: middle;
+    }
+    .annolid-page-total {
+      font-size: 12px;
+      color: rgba(238, 241, 246, 0.78);
+      white-space: nowrap;
     }
     #annolidToolbar .annolid-sep {
       width: 1px;
@@ -612,4 +668,129 @@ html, body {
       border-radius: 4px;
       pointer-events: none;
       display: none;
+    }
+    #annolidFindBar {
+      position: fixed;
+      top: 58px;
+      right: 16px;
+      z-index: 12000;
+      display: none;
+      align-items: center;
+      gap: 6px;
+      padding: 7px 10px;
+      background: #23262d;
+      border: 1px solid rgba(255, 255, 255, 0.15);
+      border-radius: 10px;
+      box-shadow: 0 8px 28px rgba(0, 0, 0, 0.48);
+      color: #f3f5f8;
+    }
+    #annolidFindBar.annolid-open {
+      display: flex;
+    }
+    #annolidFindInput {
+      width: 210px;
+      background: #17191e;
+      color: #f5f7fa;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      border-radius: 7px;
+      padding: 5px 9px;
+      font-size: 12.5px;
+      outline: none;
+    }
+    #annolidFindInput:focus {
+      border-color: #3b82f6;
+      box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.30);
+    }
+    .annolid-find-count {
+      min-width: 44px;
+      text-align: center;
+      font-size: 12px;
+      color: rgba(243, 245, 248, 0.72);
+      white-space: nowrap;
+    }
+    #annolidFindBar button {
+      background: #2e323c;
+      color: #f3f5f8;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 6px;
+      padding: 4px 8px;
+      cursor: pointer;
+      font-size: 12px;
+    }
+    #annolidFindBar button:hover {
+      background: #3a3f4c;
+    }
+    #annolidOutlineDrawer {
+      position: fixed;
+      top: 52px;
+      left: 0;
+      bottom: 0;
+      width: 270px;
+      max-width: 78vw;
+      z-index: 11000;
+      display: none;
+      flex-direction: column;
+      background: #20232a;
+      border-right: 1px solid rgba(255, 255, 255, 0.12);
+      box-shadow: 6px 0 24px rgba(0, 0, 0, 0.42);
+      color: #eef1f6;
+    }
+    #annolidOutlineDrawer.annolid-open {
+      display: flex;
+    }
+    .annolid-outline-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 12px;
+      font-weight: 600;
+      font-size: 13px;
+      background: #262a33;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.10);
+    }
+    .annolid-outline-header button {
+      background: transparent;
+      color: rgba(238, 241, 246, 0.8);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 6px;
+      padding: 2px 7px;
+      cursor: pointer;
+    }
+    .annolid-outline-header button:hover {
+      background: rgba(255, 255, 255, 0.08);
+      color: #fff;
+    }
+    .annolid-outline-list {
+      flex: 1 1 auto;
+      overflow-y: auto;
+      padding: 8px 6px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .annolid-outline-item {
+      display: block;
+      width: 100%;
+      text-align: left;
+      background: transparent;
+      color: #e4e8f0;
+      border: 0;
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-size: 12.5px;
+      line-height: 1.35;
+      cursor: pointer;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .annolid-outline-item:hover {
+      background: rgba(59, 130, 246, 0.20);
+      color: #ffffff;
+    }
+    .annolid-outline-empty {
+      padding: 16px 12px;
+      font-size: 12.5px;
+      color: rgba(238, 241, 246, 0.65);
+      line-height: 1.45;
     }
