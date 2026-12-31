@@ -320,9 +320,20 @@ class LifecycleMixin:
             ("threejs_manager", "threejs_viewer"),
         ):
             manager = getattr(self, manager_attr, None)
-            viewer = (
-                getattr(manager, viewer_attr, None) if manager is not None else None
-            )
+            if manager is None:
+                continue
+            shutdown_fn = getattr(manager, "shutdown", None)
+            if callable(shutdown_fn):
+                try:
+                    shutdown_fn()
+                    continue
+                except (AttributeError, RuntimeError, TypeError) as exc:
+                    logger.debug(
+                        "Failed shutting down %s during cleanup: %s",
+                        manager_attr,
+                        exc,
+                    )
+            viewer = getattr(manager, viewer_attr, None)
             if viewer is not None:
                 try:
                     viewer.close()
@@ -333,6 +344,12 @@ class LifecycleMixin:
                         viewer_attr,
                         exc,
                     )
+        try:
+            from annolid.utils.audio_playback import stop_audio_playback
+
+            stop_audio_playback()
+        except Exception as exc:
+            logger.debug("Failed stopping audio playback during cleanup: %s", exc)
         screenshot_widget = getattr(self, "canvas_screenshot_widget", None)
         if screenshot_widget is not None:
             try:

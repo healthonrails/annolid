@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import threading
 from typing import Optional, TYPE_CHECKING
 
 from qtpy import QtCore
@@ -11,11 +12,32 @@ from annolid.utils.logger import logger
 if TYPE_CHECKING:  # pragma: no cover
     from annolid.gui.widgets.pdf_viewer_impl import PdfViewerWidget
 
+# Serialize background ONNX OCR calls so rapid page/PDF switches never pile up
+# duplicate inference sessions while still keeping QThreadPool interruptible.
+_OCR_DAEMON_LOCK = threading.Lock()
+
 
 class _SpeakToken:
     def __init__(self, session_id: int = 0) -> None:
         self.session_id = int(session_id)
-        self.cancelled = False
+        self._cancel_event = threading.Event()
+
+    @property
+    def cancelled(self) -> bool:
+        return self._cancel_event.is_set()
+
+    @cancelled.setter
+    def cancelled(self, value: bool) -> None:
+        if value:
+            self._cancel_event.set()
+        else:
+            self._cancel_event.clear()
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
+
+    def wait_cancelled(self, timeout: Optional[float] = None) -> bool:
+        return self._cancel_event.wait(timeout=timeout)
 
 
 class _OcrPdfPageTask(QtCore.QRunnable):
@@ -62,14 +84,48 @@ class _OcrPdfPageTask(QtCore.QRunnable):
                 save_pdf_ocr_page_cache,
             )
 
-            payload = ocr_pdf_viewer_page(
-                self._image_data_url,
-                page_num=self._page_num,
-                replace_existing=self._replace_existing,
-                enable_layout=self._enable_layout,
-                max_long_side=self._max_long_side,
+            # Run the blocking ONNX/layout inference on a daemon helper thread
+            # so QThreadPool::~QThreadPool() never blocks app shutdown if the
+            # user closes the window while background OCR is in flight.
+            done_event = threading.Event()
+            outcome: dict[str, object] = {}
+
+            def _run_ocr_daemon() -> None:
+                try:
+                    with _OCR_DAEMON_LOCK:
+                        if self._is_stale():
+                            return
+                        outcome["payload"] = ocr_pdf_viewer_page(
+                            self._image_data_url,
+                            page_num=self._page_num,
+                            replace_existing=self._replace_existing,
+                            enable_layout=self._enable_layout,
+                            max_long_side=self._max_long_side,
+                        )
+                except Exception as inner_exc:
+                    outcome["error"] = inner_exc
+                finally:
+                    done_event.set()
+
+            worker = threading.Thread(
+                target=_run_ocr_daemon,
+                name=f"annolid-pdf-ocr-p{self._page_num}",
+                daemon=True,
             )
+            worker.start()
+            while not done_event.wait(timeout=0.05):
+                if self._is_stale():
+                    return
+
             if self._is_stale():
+                return
+            if "error" in outcome:
+                err = outcome["error"]
+                if isinstance(err, Exception):
+                    raise err
+                raise RuntimeError(str(err))
+            payload = outcome.get("payload")
+            if not isinstance(payload, dict):
                 return
             if self._pdf_path is not None and payload.get("lines"):
                 try:

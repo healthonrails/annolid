@@ -882,3 +882,108 @@ def test_audio_playback_adapts_2d_mono_and_unsupported_device_rate_or_channels(
     mono_created["stream"].callback(mono_out, 128, None, None)
     assert np.isfinite(mono_out).all()
     audio_playback.stop_audio_playback()
+
+
+def test_blocking_audio_playback_stop_does_not_deadlock(monkeypatch):
+    import threading
+    import time
+
+    # 1) OutputStream path: blocking=True must release _STREAM_LOCK while waiting
+    #    so stop_audio_playback() immediately wakes the worker thread.
+    started_os = threading.Event()
+    stream_events: dict[str, bool] = {"stopped": False, "closed": False}
+
+    class _BlockingOutputStream:
+        def __init__(self, *, samplerate, channels, dtype, callback, finished_callback):
+            self.callback = callback
+            self.finished_callback = finished_callback
+
+        def start(self) -> None:
+            started_os.set()
+
+        def stop(self) -> None:
+            stream_events["stopped"] = True
+
+        def close(self) -> None:
+            stream_events["closed"] = True
+
+    fake_sd_stream = SimpleNamespace(
+        OutputStream=_BlockingOutputStream,
+        CallbackStop=StopIteration,
+        query_devices=lambda *_a, **_k: [
+            {"max_output_channels": 2, "default_samplerate": 24_000.0}
+        ],
+        play=lambda *_a, **_k: (_ for _ in ()).throw(
+            AssertionError("Should use OutputStream when available")
+        ),
+        stop=lambda: None,
+    )
+    monkeypatch.setattr(audio_playback, "_linux_has_audio_device", lambda: True)
+    monkeypatch.setattr(audio_playback, "sd", fake_sd_stream)
+
+    worker_result: list[bool] = []
+    t_stream = threading.Thread(
+        target=lambda: worker_result.append(
+            audio_playback.play_audio_buffer(
+                np.zeros(24_000, dtype=np.float32), 24_000, blocking=True
+            )
+        ),
+        daemon=True,
+    )
+    t_stream.start()
+    assert started_os.wait(2.0), "OutputStream never started"
+
+    t0 = time.perf_counter()
+    audio_playback.stop_audio_playback()
+    stop_elapsed = time.perf_counter() - t0
+    t_stream.join(timeout=2.0)
+
+    assert stop_elapsed < 0.5, f"stop_audio_playback() blocked for {stop_elapsed:.2f}s"
+    assert not t_stream.is_alive(), (
+        "blocking OutputStream playback did not wake on stop"
+    )
+    assert worker_result == [True]
+    assert stream_events["stopped"] is True and stream_events["closed"] is True
+
+    # 2) Fallback sd.play path (without OutputStream): blocking=True must NOT
+    #    hold _STREAM_LOCK across sd.play(..., blocking=True).
+    started_fb = threading.Event()
+    stopped_fb = threading.Event()
+
+    class _FallbackSD:
+        def query_devices(self, *_a, **_k):
+            return [{"max_output_channels": 2, "default_samplerate": 24_000.0}]
+
+        def play(self, _arr, _sr, blocking=False):
+            started_fb.set()
+            if blocking:
+                stopped_fb.wait(timeout=5.0)
+
+        def stop(self):
+            stopped_fb.set()
+
+    audio_playback.reset_audio_availability_cache()
+    monkeypatch.setattr(audio_playback, "sd", _FallbackSD())
+
+    fb_result: list[bool] = []
+    t_fb = threading.Thread(
+        target=lambda: fb_result.append(
+            audio_playback.play_audio_buffer(
+                np.zeros(24_000, dtype=np.float32), 24_000, blocking=True
+            )
+        ),
+        daemon=True,
+    )
+    t_fb.start()
+    assert started_fb.wait(2.0), "Fallback sd.play never started"
+
+    t1 = time.perf_counter()
+    audio_playback.stop_audio_playback()
+    fb_stop_elapsed = time.perf_counter() - t1
+    t_fb.join(timeout=2.0)
+
+    assert fb_stop_elapsed < 0.5, (
+        f"Fallback stop_audio_playback() blocked for {fb_stop_elapsed:.2f}s"
+    )
+    assert not t_fb.is_alive(), "Fallback blocking sd.play did not wake on stop"
+    assert fb_result == [True]

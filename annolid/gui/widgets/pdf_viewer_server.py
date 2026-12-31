@@ -311,6 +311,12 @@ class _PdfJsHttpRequestHandler(BaseHTTPRequestHandler):
             return
 
 
+class _PdfJsHttpServer(ThreadingHTTPServer):
+    request_queue_size = 64
+    daemon_threads = True
+    allow_reuse_address = True
+
+
 def _ensure_pdfjs_http_server() -> str:
     global _PDFJS_HTTP_SERVER, _PDFJS_HTTP_PORT, _PDFJS_HTTP_THREAD
     # Prime Qt's qwebchannel.js resource on the caller (typically GUI) thread
@@ -320,10 +326,14 @@ def _ensure_pdfjs_http_server() -> str:
         if _PDFJS_HTTP_SERVER is not None and _PDFJS_HTTP_PORT is not None:
             return f"http://127.0.0.1:{_PDFJS_HTTP_PORT}"
 
-        httpd = ThreadingHTTPServer(("127.0.0.1", 0), _PdfJsHttpRequestHandler)
+        httpd = _PdfJsHttpServer(("127.0.0.1", 0), _PdfJsHttpRequestHandler)
         _PDFJS_HTTP_SERVER = httpd
         _PDFJS_HTTP_PORT = int(getattr(httpd, "server_port", 0) or 0)
-        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread = threading.Thread(
+            target=httpd.serve_forever,
+            name="annolid-pdfjs-http",
+            daemon=True,
+        )
         thread.start()
         _PDFJS_HTTP_THREAD = thread
         logger.info(f"PDF.js local HTTP server started on 127.0.0.1:{_PDFJS_HTTP_PORT}")

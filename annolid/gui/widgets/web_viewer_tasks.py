@@ -843,44 +843,79 @@ class _WebSpeakTask(QtCore.QRunnable):
             def cancelled() -> bool:
                 return bool(self.token is not None and self.token.cancelled)
 
-            from concurrent.futures import ThreadPoolExecutor
+            import threading
 
             from annolid.agents.tts_router import synthesize_tts
             from annolid.utils.audio_playback import play_audio_buffer
 
             def synthesize(chunk: str):
+                if cancelled():
+                    return None
                 audio_data = synthesize_tts(chunk, self.tts_settings)
+                if cancelled():
+                    return None
                 if not audio_data:
                     raise RuntimeError("No audio returned by TTS engine.")
                 return audio_data
 
-            executor = ThreadPoolExecutor(max_workers=1)
-            try:
-                current_future = executor.submit(synthesize, chunks[0])
-                for idx in range(len(chunks)):
+            def _spawn_synth(chunk: str):
+                done = threading.Event()
+                box: dict[str, Any] = {}
+
+                def _worker() -> None:
+                    try:
+                        box["result"] = synthesize(chunk)
+                    except BaseException as inner_exc:
+                        box["error"] = inner_exc
+                    finally:
+                        done.set()
+
+                threading.Thread(
+                    target=_worker,
+                    name="annolid-web-tts-synth",
+                    daemon=True,
+                ).start()
+                return done, box
+
+            def _await_synth(job):
+                done, box = job
+                while not done.wait(timeout=0.05):
                     if cancelled():
-                        return
-                    samples, sample_rate = current_future.result()
-                    next_future = None
-                    if idx + 1 < len(chunks):
-                        next_future = executor.submit(synthesize, chunks[idx + 1])
-                    _safe_invoke_widget(
-                        self.widget,
-                        "_on_speak_status",
-                        QtCore.Q_ARG(
-                            str, f"Speaking selected text ({idx + 1}/{len(chunks)})…"
-                        ),
-                    )
-                    if cancelled():
-                        return
-                    played = play_audio_buffer(samples, int(sample_rate), blocking=True)
-                    if not played:
-                        raise RuntimeError("No usable audio device found.")
-                    if next_future is None:
-                        break
-                    current_future = next_future
-            finally:
-                executor.shutdown(wait=False, cancel_futures=True)
+                        return False, None
+                if cancelled():
+                    return False, None
+                if "error" in box:
+                    raise box["error"]
+                return True, box.get("result")
+
+            current_job = _spawn_synth(chunks[0])
+            for idx in range(len(chunks)):
+                if cancelled():
+                    return
+                ok, result = _await_synth(current_job)
+                if not ok or result is None or cancelled():
+                    return
+                samples, sample_rate = result
+                next_job = None
+                if idx + 1 < len(chunks) and not cancelled():
+                    next_job = _spawn_synth(chunks[idx + 1])
+                _safe_invoke_widget(
+                    self.widget,
+                    "_on_speak_status",
+                    QtCore.Q_ARG(
+                        str, f"Speaking selected text ({idx + 1}/{len(chunks)})…"
+                    ),
+                )
+                if cancelled():
+                    return
+                played = play_audio_buffer(samples, int(sample_rate), blocking=True)
+                if cancelled():
+                    return
+                if not played:
+                    raise RuntimeError("No usable audio device found.")
+                if next_job is None:
+                    break
+                current_job = next_job
 
             if not cancelled():
                 _safe_invoke_widget(

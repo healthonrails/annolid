@@ -1640,3 +1640,189 @@ if (!done) throw new Error("Async JS assertions did not settle");
     )
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
     assert "TOOLBAR_SETTINGS_POPOVER_JS_OK" in proc.stdout
+
+
+def test_pdf_speak_and_ocr_tasks_release_thread_pool_promptly_on_stop_and_close(
+    monkeypatch,
+) -> None:
+    import threading
+    import time
+
+    import numpy as np
+    from qtpy import QtCore, QtWidgets
+
+    from annolid.gui.widgets.pdf_speech_controller import _SpeakTextTask
+    from annolid.gui.widgets.pdf_viewer_bridge import _OcrPdfPageTask, _SpeakToken
+    from annolid.gui.widgets.pdf_viewer_impl import PdfViewerWidget
+    from annolid.utils import audio_playback
+
+    _app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+
+    monkeypatch.setattr(
+        "annolid.gui.widgets.pdf_viewer_impl._ensure_webengine_loaded", lambda: None
+    )
+    monkeypatch.setattr(
+        "annolid.gui.widgets.pdf_viewer_impl._WEBENGINE_AVAILABLE", False
+    )
+    monkeypatch.setattr(
+        "annolid.gui.widgets.pdf_web_bridge._ensure_webengine_loaded", lambda: None
+    )
+    monkeypatch.setattr(
+        "annolid.gui.widgets.pdf_web_bridge._WEBENGINE_AVAILABLE", False
+    )
+
+    viewer = PdfViewerWidget()
+
+    play_started = threading.Event()
+    play_stopped = threading.Event()
+    lookahead_started = threading.Event()
+    release_slow_workers = threading.Event()
+    ocr_started = threading.Event()
+
+    class _FakeSD:
+        def query_devices(self, *_a, **_k):
+            return [{"max_output_channels": 2, "default_samplerate": 24_000.0}]
+
+        def play(self, _arr, _sr, blocking=False):
+            play_started.set()
+            if blocking:
+                play_stopped.wait(timeout=10.0)
+
+        def stop(self):
+            play_stopped.set()
+
+    synth_calls = [0]
+
+    def _slow_synth(_chunk, _settings):
+        synth_calls[0] += 1
+        if synth_calls[0] == 1:
+            return (np.zeros(24_000, dtype=np.float32), 24_000)
+        lookahead_started.set()
+        release_slow_workers.wait(timeout=10.0)
+        return (np.zeros(24_000, dtype=np.float32), 24_000)
+
+    def _slow_ocr(*_args, **_kwargs):
+        ocr_started.set()
+        release_slow_workers.wait(timeout=10.0)
+        return {"pageNum": 1, "lines": []}
+
+    audio_playback.reset_audio_availability_cache()
+    monkeypatch.setattr(audio_playback, "_linux_has_audio_device", lambda: True)
+    monkeypatch.setattr(audio_playback, "sd", _FakeSD())
+    monkeypatch.setattr("annolid.agents.tts_router.synthesize_tts", _slow_synth)
+    monkeypatch.setattr(
+        "annolid.services.pdf_viewer_ocr.ocr_pdf_viewer_page", _slow_ocr
+    )
+
+    try:
+        token = _SpeakToken(session_id=1)
+        viewer._active_speak_token = token
+        viewer._speaking = True
+        viewer._reader_state = "reading"
+        viewer._thread_pool.start(
+            _SpeakTextTask(
+                viewer,
+                "First sentence. Second sentence.",
+                {"engine": "neutts"},
+                chunks=["First sentence.", "Second sentence."],
+                token=token,
+            )
+        )
+        viewer._thread_pool.start(
+            _OcrPdfPageTask(
+                viewer,
+                generation=viewer._ocr_generation,
+                page_num=1,
+                image_data_url="data:image/png;base64,AAAA",
+                pdf_path=None,
+                pdf_key="test-key",
+                cache_dir=None,
+            )
+        )
+
+        assert play_started.wait(3.0), "Blocking playback did not start"
+        assert lookahead_started.wait(3.0), "Lookahead synthesis did not start"
+        assert ocr_started.wait(3.0), "Background OCR task did not start"
+
+        t0 = time.perf_counter()
+        viewer.stop_reader()
+        viewer.close()
+        close_elapsed = time.perf_counter() - t0
+
+        assert close_elapsed < 1.5, f"PDF stop + close hung for {close_elapsed:.2f}s"
+        assert token.cancelled is True
+        assert viewer._thread_pool.waitForDone(500) is True
+        # Ensure no non-daemon background threads were leaked that would block exit.
+        live_non_daemon = [
+            t.name
+            for t in threading.enumerate()
+            if not t.daemon and t is not threading.main_thread()
+        ]
+        assert live_non_daemon == []
+    finally:
+        release_slow_workers.set()
+        play_stopped.set()
+        audio_playback.stop_audio_playback()
+        audio_playback.reset_audio_availability_cache()
+        QtCore.QCoreApplication.processEvents()
+
+
+def test_pdf_manager_shutdown_and_lifecycle_cleanup_dispose_popover_and_tts_workers(
+    monkeypatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from qtpy import QtCore, QtWidgets
+
+    from annolid.gui.mixins.lifecycle_mixin import LifecycleMixin
+    from annolid.gui.widgets.pdf_manager import PdfManager
+    from annolid.gui.widgets.pdf_viewer_server import _PdfJsHttpServer
+    from annolid.utils import audio_playback
+
+    _app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+
+    assert _PdfJsHttpServer.daemon_threads is True
+    assert _PdfJsHttpServer.allow_reuse_address is True
+
+    class _DummyWindow(LifecycleMixin, QtWidgets.QMainWindow):
+        def __init__(self) -> None:
+            super().__init__()
+            self.settings = QtCore.QSettings("AnnolidTest", "PdfShutdownTest")
+            self.viewer_stack = QtWidgets.QStackedWidget(self)
+            self.setCentralWidget(self.viewer_stack)
+            self.pdf_manager = PdfManager(self, self.viewer_stack)
+
+    win = _DummyWindow()
+    popover = win.pdf_manager.ensure_pdf_settings_popover()
+    assert popover.testAttribute(QtCore.Qt.WA_QuitOnClose) is False
+
+    shutdown_calls: list[int] = []
+    viewer_closed: list[bool] = []
+    audio_stopped: list[bool] = []
+
+    assert win.pdf_manager.pdf_tts_controls is not None
+    monkeypatch.setattr(
+        win.pdf_manager.pdf_tts_controls,
+        "shutdown_workers",
+        lambda timeout_ms=1500: shutdown_calls.append(int(timeout_ms)),
+    )
+    win.pdf_manager.pdf_viewer = SimpleNamespace(
+        close=lambda: viewer_closed.append(True)
+    )
+    monkeypatch.setattr(
+        audio_playback,
+        "stop_audio_playback",
+        lambda: audio_stopped.append(True),
+    )
+
+    popover.open_tab("voice")
+    assert popover.isVisible() is True
+
+    win.clean_up()
+
+    assert shutdown_calls == [500]
+    assert viewer_closed == [True]
+    assert audio_stopped == [True]
+    assert win.pdf_manager.pdf_settings_popover is None
+    assert popover.isVisible() is False
+    win.close()

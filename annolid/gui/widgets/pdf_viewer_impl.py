@@ -608,6 +608,13 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
                 self._clear_highlight()
                 self._reset_reader_state()
         else:
+            if self._speaking or self._active_speak_token is not None:
+                self._reader_stop_requested = True
+                self._reader_pause_requested = False
+                self._cancel_speaking()
+                self._speaking = False
+                self._active_speak_token = None
+                self._clear_highlight()
             self._reset_reader_state()
 
     def reader_next_sentence(self) -> None:
@@ -1278,12 +1285,53 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
         pending_ocr = getattr(self, "_ocr_pending_queue", None)
         if isinstance(pending_ocr, list):
             pending_ocr.clear()
+        in_flight_ocr = getattr(self, "_ocr_in_flight", None)
+        if isinstance(in_flight_ocr, set):
+            in_flight_ocr.clear()
+        pool = getattr(self, "_thread_pool", None)
+        if pool is not None:
+            clear_fn = getattr(pool, "clear", None)
+            if callable(clear_fn):
+                try:
+                    clear_fn()
+                except RuntimeError as exc:
+                    logger.debug(
+                        "Failed clearing PDF thread pool during close: %s", exc
+                    )
+            wait_fn = getattr(pool, "waitForDone", None)
+            if callable(wait_fn):
+                try:
+                    wait_fn(500)
+                except (RuntimeError, TypeError) as exc:
+                    logger.debug(
+                        "Failed waiting for PDF thread pool during close: %s", exc
+                    )
         try:
             timer = getattr(self, "_pdf_user_state_timer", None)
             if timer is not None and timer.isActive():
                 timer.stop()
         except (AttributeError, RuntimeError) as exc:
             logger.debug("Failed stopping PDF user state timer during close: %s", exc)
+        for aux_attr in ("_active_dictionary_dialog", "_scholar_dialog"):
+            dlg = getattr(self, aux_attr, None)
+            if dlg is not None:
+                try:
+                    dlg.close()
+                except (AttributeError, RuntimeError) as exc:
+                    logger.debug(
+                        "Failed closing %s during PDF viewer close: %s", aux_attr, exc
+                    )
+                setattr(self, aux_attr, None)
+        scholar_view = getattr(self, "_scholar_web_view", None)
+        if scholar_view is not None:
+            try:
+                release_webengine_view(scholar_view, None)
+            except Exception as exc:
+                logger.debug(
+                    "Failed releasing Scholar QWebEngineView during PDF viewer close: %s",
+                    exc,
+                )
+            self._scholar_web_view = None
         try:
             self._record_stop_event()
         except Exception as exc:

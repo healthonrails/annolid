@@ -947,6 +947,12 @@ def main(argv=None, *, config=None, filename=None):
     )
     app.setWindowIcon(annolid_icon)
     win = AnnolidWindow(config=config)
+    about_to_quit_cb = getattr(win, "_atexit_cleanup_callback", None)
+    if callable(about_to_quit_cb):
+        try:
+            app.aboutToQuit.connect(about_to_quit_cb)
+        except (AttributeError, RuntimeError, TypeError) as exc:
+            logger.debug("Failed connecting aboutToQuit cleanup callback: %s", exc)
     logger.info("Qt config file: %s" % win.settings.fileName())
 
     win.show()

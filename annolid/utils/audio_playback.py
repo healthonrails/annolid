@@ -35,6 +35,7 @@ _DISABLE_VALUES = {"1", "true", "yes", "on"}
 _STREAM_LOCK = threading.RLock()
 _CLOCK_LOCK = threading.Lock()
 _ACTIVE_STREAM = None
+_ACTIVE_DONE_EVENT: Optional[threading.Event] = None
 _PLAYBACK_GENERATION: int = 0
 _STREAM_STATE = {
     "active": False,
@@ -170,12 +171,16 @@ def _audio_stream_errors() -> tuple[type[BaseException], ...]:
 
 
 def _close_active_stream_locked() -> None:
-    global _ACTIVE_STREAM
+    global _ACTIVE_STREAM, _ACTIVE_DONE_EVENT
     stream = _ACTIVE_STREAM
     _ACTIVE_STREAM = None
+    done_event = _ACTIVE_DONE_EVENT
+    _ACTIVE_DONE_EVENT = None
     with _CLOCK_LOCK:
         _STREAM_STATE["active"] = False
         _STREAM_STATE["has_callback"] = False
+    if done_event is not None:
+        done_event.set()
     if stream is not None:
         stream_errors = _audio_stream_errors()
         try:
@@ -258,11 +263,13 @@ def get_audio_playback_elapsed_sec(
     return max(0.0, elapsed)
 
 
-def _start_output_stream_locked(arr: np.ndarray, sample_rate: int) -> bool:
-    global _ACTIVE_STREAM, _PLAYBACK_GENERATION
+def _start_output_stream_locked(
+    arr: np.ndarray, sample_rate: int
+) -> Optional[tuple[object, threading.Event, int]]:
+    global _ACTIVE_STREAM, _ACTIVE_DONE_EVENT, _PLAYBACK_GENERATION
     output_stream_cls = getattr(sd, "OutputStream", None)
     if output_stream_cls is None:
-        return False
+        return None
 
     channels = 1 if arr.ndim == 1 else int(arr.shape[1])
     total_frames = int(arr.shape[0])
@@ -281,6 +288,7 @@ def _start_output_stream_locked(arr: np.ndarray, sample_rate: int) -> bool:
     cursor = [0]
     _PLAYBACK_GENERATION += 1
     gen = _PLAYBACK_GENERATION
+    done_event = threading.Event()
     callback_stop_cls = getattr(sd, "CallbackStop", StopIteration)
 
     def _callback(outdata, frames, _time_info, _status) -> None:
@@ -334,6 +342,7 @@ def _start_output_stream_locked(arr: np.ndarray, sample_rate: int) -> bool:
         with _CLOCK_LOCK:
             if _STREAM_STATE["generation"] == gen:
                 _STREAM_STATE["active"] = False
+        done_event.set()
 
     try:
         stream = output_stream_cls(
@@ -358,15 +367,16 @@ def _start_output_stream_locked(arr: np.ndarray, sample_rate: int) -> bool:
                 }
             )
         _ACTIVE_STREAM = stream
+        _ACTIVE_DONE_EVENT = done_event
         stream.start()
-        return True
+        return stream, done_event, gen
     except Exception as exc:
         logger.debug(
             "OutputStream unavailable (%s); falling back to sounddevice.play.",
             exc,
         )
         _close_active_stream_locked()
-        return False
+        return None
 
 
 def _default_output_device_params() -> tuple[Optional[int], Optional[int]]:
@@ -506,33 +516,67 @@ def play_audio_buffer(samples, sample_rate: int, *, blocking: bool = False) -> b
         return False
 
     sr = int(sample_rate)
+    started_stream: Optional[tuple[object, threading.Event, int]] = None
+    fallback_cancel_event: Optional[threading.Event] = None
     with _STREAM_LOCK:
         _close_active_stream_locked()
         has_output_stream = getattr(sd, "OutputStream", None) is not None
-        if not blocking and has_output_stream:
-            if _start_output_stream_locked(arr, sr):
-                return True
-            for force_stereo in (False, True):
-                adapted = _adapt_audio_for_output_device(
-                    arr, sr, force_stereo_if_mono=force_stereo
-                )
-                if adapted is None:
-                    continue
-                adapted_arr, adapted_sr = adapted
-                if _start_output_stream_locked(adapted_arr, adapted_sr):
-                    logger.debug(
-                        "Audio OutputStream started after adapting %dHz/%dch -> %dHz/%dch.",
-                        sr,
-                        1 if arr.ndim == 1 else int(arr.shape[1]),
-                        adapted_sr,
-                        1 if adapted_arr.ndim == 1 else int(adapted_arr.shape[1]),
+        if has_output_stream:
+            started_stream = _start_output_stream_locked(arr, sr)
+            if started_stream is None:
+                for force_stereo in (False, True):
+                    adapted = _adapt_audio_for_output_device(
+                        arr, sr, force_stereo_if_mono=force_stereo
                     )
-                    return True
+                    if adapted is None:
+                        continue
+                    adapted_arr, adapted_sr = adapted
+                    started_stream = _start_output_stream_locked(
+                        adapted_arr, adapted_sr
+                    )
+                    if started_stream is not None:
+                        logger.debug(
+                            "Audio OutputStream started after adapting %dHz/%dch -> %dHz/%dch.",
+                            sr,
+                            1 if arr.ndim == 1 else int(arr.shape[1]),
+                            adapted_sr,
+                            1 if adapted_arr.ndim == 1 else int(adapted_arr.shape[1]),
+                        )
+                        break
+        if started_stream is None:
+            global _ACTIVE_DONE_EVENT
+            fallback_cancel_event = threading.Event()
+            _ACTIVE_DONE_EVENT = fallback_cancel_event
 
-        def _try_sd_play(play_arr: np.ndarray, play_sr: int) -> bool:
-            global _PLAYBACK_GENERATION
-            sd.play(play_arr, play_sr, blocking=blocking)
-            if not blocking:
+    if started_stream is not None:
+        stream, done_event, gen = started_stream
+        if blocking:
+            # Wait OUTSIDE _STREAM_LOCK so stop_audio_playback() can abort
+            # immediately from the GUI thread without deadlocking.
+            while not done_event.wait(timeout=0.05):
+                with _CLOCK_LOCK:
+                    still_active = bool(
+                        _STREAM_STATE["active"] and _STREAM_STATE["generation"] == gen
+                    )
+                if not still_active:
+                    break
+            with _STREAM_LOCK:
+                if _ACTIVE_STREAM is stream:
+                    _close_active_stream_locked()
+        return True
+
+    # Fallback path when OutputStream is unavailable. Run sd.play() OUTSIDE
+    # _STREAM_LOCK so stop_audio_playback() can call sd.stop() immediately even
+    # when blocking=True.
+    def _try_sd_play(play_arr: np.ndarray, play_sr: int) -> bool:
+        global _PLAYBACK_GENERATION
+        if fallback_cancel_event is not None and fallback_cancel_event.is_set():
+            return False
+        if not blocking:
+            with _STREAM_LOCK:
+                if fallback_cancel_event is not None and fallback_cancel_event.is_set():
+                    return False
+                sd.play(play_arr, play_sr, blocking=False)
                 _PLAYBACK_GENERATION += 1
                 now = time.perf_counter()
                 with _CLOCK_LOCK:
@@ -550,22 +594,46 @@ def play_audio_buffer(samples, sample_rate: int, *, blocking: bool = False) -> b
                     )
             return True
 
+        with _CLOCK_LOCK:
+            _PLAYBACK_GENERATION += 1
+            gen = _PLAYBACK_GENERATION
+            now = time.perf_counter()
+            _STREAM_STATE.update(
+                {
+                    "active": True,
+                    "has_callback": False,
+                    "generation": gen,
+                    "sample_rate": play_sr,
+                    "total_frames": int(play_arr.shape[0]),
+                    "frames_played": 0,
+                    "start_wall_s": now,
+                    "last_callback_wall_s": now,
+                }
+            )
         try:
-            return _try_sd_play(arr, sr)
-        except Exception as first_exc:  # pragma: no cover
-            last_exc: Exception = first_exc
-            for force_stereo in (False, True):
-                adapted = _adapt_audio_for_output_device(
-                    arr, sr, force_stereo_if_mono=force_stereo
-                )
-                if adapted is None:
-                    continue
-                try:
-                    return _try_sd_play(*adapted)
-                except Exception as retry_exc:
-                    last_exc = retry_exc
-            logger.warning("Audio playback failed and was skipped: %s", last_exc)
-            return False
+            sd.play(play_arr, play_sr, blocking=True)
+        finally:
+            with _CLOCK_LOCK:
+                if _STREAM_STATE["generation"] == gen:
+                    _STREAM_STATE["active"] = False
+        return True
+
+    try:
+        return _try_sd_play(arr, sr)
+    except Exception as first_exc:  # pragma: no cover
+        last_exc: Exception = first_exc
+        for force_stereo in (False, True):
+            adapted = _adapt_audio_for_output_device(
+                arr, sr, force_stereo_if_mono=force_stereo
+            )
+            if adapted is None:
+                continue
+            try:
+                return _try_sd_play(*adapted)
+            except Exception as retry_exc:
+                last_exc = retry_exc
+        logger.warning("Audio playback failed and was skipped: %s", last_exc)
+        return False
 
 
 def stop_audio_playback() -> None:

@@ -4,6 +4,7 @@ import contextlib
 import datetime
 import os
 from pathlib import Path
+import threading
 from typing import Dict, List, Mapping, Optional
 
 import numpy as np
@@ -12,6 +13,7 @@ from qtpy.QtCore import Signal
 
 from annolid.gui.qt_compat import is_signal_connected
 from annolid.gui.qt_threads import configure_worker_thread_stack
+from annolid.utils.logger import logger
 from qtpy.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -1648,42 +1650,27 @@ class TtsControlsWidget(QWidget):
             return
         self._prewarm_key = key
 
-        class _Runnable(QtCore.QRunnable):
-            def __init__(
-                self,
-                model: str,
-                ref_audio: str,
-                ref_text: str,
-                codec_repo: str,
-                device: str,
-                lang: str,
-            ) -> None:
-                super().__init__()
-                self._model = model
-                self._ref_audio = ref_audio
-                self._ref_text = ref_text
-                self._codec_repo = codec_repo
-                self._device = device
-                self._lang = lang
+        def _run_prewarm() -> None:  # pragma: no cover
+            try:
+                from annolid.agents.neutts_tts import prewarm
 
-            def run(self) -> None:  # pragma: no cover
-                try:
-                    from annolid.agents.neutts_tts import prewarm
+                prewarm(
+                    model=model,
+                    ref_audio_path=ref_audio,
+                    ref_text=ref_text,
+                    codec_repo=codec_repo,
+                    device=device,
+                    lang=lang,
+                )
+            except Exception as exc:
+                logger.debug("NeuTTS background prewarm skipped: %s", exc)
+                return
 
-                    prewarm(
-                        model=self._model,
-                        ref_audio_path=self._ref_audio,
-                        ref_text=self._ref_text,
-                        codec_repo=self._codec_repo,
-                        device=self._device,
-                        lang=self._lang,
-                    )
-                except Exception:
-                    return
-
-        QtCore.QThreadPool.globalInstance().start(
-            _Runnable(model, ref_audio, ref_text, codec_repo, device, lang)
-        )
+        threading.Thread(
+            target=_run_prewarm,
+            name="annolid-neutts-prewarm",
+            daemon=True,
+        ).start()
 
     def _prewarm_pocket_async(self) -> None:
         if _audio_disabled_by_env():
@@ -1705,20 +1692,20 @@ class TtsControlsWidget(QWidget):
 
         voice_spec = prompt_path or voice
 
-        class _Runnable(QtCore.QRunnable):
-            def __init__(self, voice_spec: str) -> None:
-                super().__init__()
-                self._voice_spec = voice_spec
+        def _run_pocket_prewarm() -> None:  # pragma: no cover
+            try:
+                from annolid.agents.pocket_tts import prewarm
 
-            def run(self) -> None:  # pragma: no cover
-                try:
-                    from annolid.agents.pocket_tts import prewarm
+                prewarm(voice_spec)
+            except Exception as exc:
+                logger.debug("Pocket TTS background prewarm skipped: %s", exc)
+                return
 
-                    prewarm(self._voice_spec)
-                except Exception:
-                    return
-
-        QtCore.QThreadPool.globalInstance().start(_Runnable(voice_spec))
+        threading.Thread(
+            target=_run_pocket_prewarm,
+            name="annolid-pocket-prewarm",
+            daemon=True,
+        ).start()
 
     def _record_voice_prompt(self) -> None:
         dialog = VoicePromptRecorderDialog(self)

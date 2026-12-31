@@ -1225,6 +1225,10 @@ class WebViewerWidget(QtWidgets.QWidget):
         self._closing = True
         if self._active_speak_token is not None:
             self._active_speak_token.cancelled = True
+            with contextlib.suppress(Exception):
+                from annolid.utils.audio_playback import stop_audio_playback
+
+                stop_audio_playback()
         for active_loop in list(self._active_event_loops):
             with contextlib.suppress(Exception):
                 if active_loop.isRunning():
@@ -2267,6 +2271,10 @@ class WebViewerWidget(QtWidgets.QWidget):
     def _cancel_speaking(self) -> None:
         if self._active_speak_token is not None:
             self._active_speak_token.cancelled = True
+            with contextlib.suppress(Exception):
+                from annolid.utils.audio_playback import stop_audio_playback
+
+                stop_audio_playback()
             self.status_changed.emit("Stopping speech…")
 
     @staticmethod

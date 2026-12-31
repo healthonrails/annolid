@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 import json
-from typing import TYPE_CHECKING, Dict, Optional
+import threading
+from typing import TYPE_CHECKING, Callable, Dict, Generic, Optional, TypeVar
 
 from qtpy import QtCore
 
@@ -21,6 +21,50 @@ from annolid.utils.tts_settings import get_tts_settings_snapshot
 
 if TYPE_CHECKING:  # pragma: no cover
     from annolid.gui.widgets.pdf_viewer_impl import PdfViewerWidget
+
+
+_T = TypeVar("_T")
+
+
+class _DaemonJob(Generic[_T]):
+    """Single-shot daemon thread job that never blocks Python atexit or QThreadPool."""
+
+    def __init__(
+        self,
+        fn: Callable[[], _T],
+        *,
+        name: str = "annolid-tts-synth",
+    ) -> None:
+        self._fn = fn
+        self._done = threading.Event()
+        self._result: Optional[_T] = None
+        self._error: Optional[BaseException] = None
+        self._thread = threading.Thread(target=self._run, name=name, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        try:
+            self._result = self._fn()
+        except BaseException as exc:
+            self._error = exc
+        finally:
+            self._done.set()
+
+    def wait(
+        self,
+        cancelled: Callable[[], bool],
+        *,
+        poll_interval_s: float = 0.05,
+    ) -> tuple[bool, Optional[_T]]:
+        """Wait for completion while aborting promptly when ``cancelled()`` turns True."""
+        while not self._done.wait(timeout=poll_interval_s):
+            if cancelled():
+                return False, None
+        if cancelled():
+            return False, None
+        if self._error is not None:
+            raise self._error
+        return True, self._result
 
 
 def build_tts_settings_snapshot() -> Dict[str, object]:
@@ -133,9 +177,11 @@ class _SpeakTextTask(QtCore.QRunnable):
                 def synthesize(
                     chunk: str,
                 ) -> Optional[tuple[object, int, int, list[tuple[int, int]]]]:
-                    if not is_speakable_text(chunk):
+                    if cancelled() or not is_speakable_text(chunk):
                         return None
                     audio_data = synthesize_tts(chunk, self.tts_settings)
+                    if cancelled():
+                        return None
                     if not audio_data:
                         detail = str(get_last_tts_error() or "").strip()
                         if detail:
@@ -169,29 +215,41 @@ class _SpeakTextTask(QtCore.QRunnable):
                         speech_segments,
                     )
 
-                executor = ThreadPoolExecutor(max_workers=1)
-                try:
-                    current_future = executor.submit(synthesize, indexed_chunks[0][1])
-                    for pos, (orig_idx, _chunk_text) in enumerate(indexed_chunks):
+                # Use genuine daemon threads rather than ThreadPoolExecutor so
+                # cancelled mid-flight TTS synthesis never stalls QThreadPool
+                # teardown or Python's concurrent.futures atexit join().
+                current_job = _DaemonJob(
+                    lambda c=indexed_chunks[0][1]: synthesize(c),
+                    name=f"annolid-pdf-tts-s{session_id}-c0",
+                )
+                for pos, (orig_idx, _chunk_text) in enumerate(indexed_chunks):
+                    if cancelled():
+                        return
+                    completed, result = current_job.wait(cancelled)
+                    if not completed or cancelled():
+                        return
+                    next_job: Optional[
+                        _DaemonJob[
+                            Optional[tuple[object, int, int, list[tuple[int, int]]]]
+                        ]
+                    ] = None
+                    if pos + 1 < len(indexed_chunks) and not cancelled():
+                        next_chunk_text = indexed_chunks[pos + 1][1]
+                        next_job = _DaemonJob(
+                            lambda c=next_chunk_text: synthesize(c),
+                            name=f"annolid-pdf-tts-s{session_id}-c{pos + 1}",
+                        )
+                    if result is not None:
+                        samples, sample_rate, duration_ms, speech_segments = result
+                        notify_chunk(orig_idx, duration_ms, speech_segments)
                         if cancelled():
                             return
-                        result = current_future.result()
-                        next_future = None
-                        if pos + 1 < len(indexed_chunks):
-                            next_future = executor.submit(
-                                synthesize, indexed_chunks[pos + 1][1]
-                            )
-                        if result is not None:
-                            samples, sample_rate, duration_ms, speech_segments = result
-                            notify_chunk(orig_idx, duration_ms, speech_segments)
-                            if cancelled():
-                                return
-                            play_audio_buffer(samples, sample_rate, blocking=True)
-                        if next_future is None:
-                            break
-                        current_future = next_future
-                finally:
-                    executor.shutdown(wait=False, cancel_futures=True)
+                        play_audio_buffer(samples, sample_rate, blocking=True)
+                        if cancelled():
+                            return
+                    if next_job is None:
+                        break
+                    current_job = next_job
             except Exception as exc:
                 if not cancelled():
                     logger.warning("PDF speech playback failed: %s", exc)
