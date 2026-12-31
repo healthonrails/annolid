@@ -532,6 +532,7 @@ def _bootstrap_behavior_per_class_intervals(
             y_t,
             y_p,
             labels=label_indices,
+            average=None,
             zero_division=0,
         )
         for idx, label in enumerate(labels):

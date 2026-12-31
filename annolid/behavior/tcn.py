@@ -651,6 +651,7 @@ def evaluate_tcn_predictions(
         y_true[mask],
         y_pred[mask],
         labels=labels,
+        average=None,
         zero_division=0,
     )
     per_class = {
