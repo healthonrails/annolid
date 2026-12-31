@@ -17,6 +17,8 @@ class PdfReaderControlsWidget(QtWidgets.QWidget):
     keywords_changed = QtCore.Signal(list)
     keyword_highlighting_changed = QtCore.Signal(bool)
     auto_keywords_changed = QtCore.Signal(bool)
+    ocr_assist_changed = QtCore.Signal(bool)
+    ocr_current_page_requested = QtCore.Signal()
 
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
@@ -123,6 +125,39 @@ class PdfReaderControlsWidget(QtWidgets.QWidget):
         self.keywords_edit.textChanged.connect(self._on_keywords_text_changed)
         layout.addWidget(self.keywords_edit)
 
+        ocr_separator = QtWidgets.QFrame(self)
+        ocr_separator.setFrameShape(QtWidgets.QFrame.HLine)
+        ocr_separator.setFrameShadow(QtWidgets.QFrame.Sunken)
+        layout.addWidget(ocr_separator)
+
+        ocr_title = QtWidgets.QLabel("OCR Text & Highlighting", self)
+        ocr_title.setStyleSheet("font-weight: 600;")
+        layout.addWidget(ocr_title)
+
+        self.ocr_assist_checkbox = QtWidgets.QCheckBox(
+            "Auto OCR scanned / low-quality pages", self
+        )
+        self.ocr_assist_checkbox.setChecked(True)
+        self.ocr_assist_checkbox.setToolTip(
+            "Automatically run OCRia-nano-1 when a PDF page has missing or garbled text "
+            "so click-to-read and word highlighting stay accurate."
+        )
+        self.ocr_assist_checkbox.toggled.connect(self._on_ocr_assist_toggled)
+        layout.addWidget(self.ocr_assist_checkbox)
+
+        self.ocr_page_button = QtWidgets.QPushButton("OCR Current Page", self)
+        self.ocr_page_button.setToolTip(
+            "Run OCRia-nano-1 on the current page to replace its text layer with "
+            "OCR word boxes for accurate reading and highlighting."
+        )
+        self.ocr_page_button.clicked.connect(self.ocr_current_page_requested.emit)
+        layout.addWidget(self.ocr_page_button)
+
+        self.ocr_status_label = QtWidgets.QLabel("", self)
+        self.ocr_status_label.setWordWrap(True)
+        self.ocr_status_label.setStyleSheet("color: #5f6368; font-size: 11px;")
+        layout.addWidget(self.ocr_status_label)
+
         layout.addStretch(1)
         self._set_controls_enabled(False, reason="PDF.js required")
 
@@ -153,6 +188,21 @@ class PdfReaderControlsWidget(QtWidgets.QWidget):
         if self._ignore_signals:
             return
         self.keywords_changed.emit(parse_keywords(text))
+
+    def _on_ocr_assist_toggled(self, _checked: bool) -> None:
+        if self._ignore_signals:
+            return
+        self.ocr_assist_changed.emit(bool(self.ocr_assist_checkbox.isChecked()))
+
+    def set_ocr_assist_enabled(self, enabled: bool) -> None:
+        self._ignore_signals = True
+        try:
+            self.ocr_assist_checkbox.setChecked(bool(enabled))
+        finally:
+            self._ignore_signals = False
+
+    def set_ocr_status(self, message: str) -> None:
+        self.ocr_status_label.setText(str(message or "").strip())
 
     def set_reader_state(
         self, state: str, current: int, total: int, *, unit_label: str = "Sentence"
@@ -237,6 +287,8 @@ class PdfReaderControlsWidget(QtWidgets.QWidget):
             self.tip_label,
             self.prev_button,
             self.next_button,
+            self.ocr_assist_checkbox,
+            self.ocr_page_button,
         ]
         for widget in widgets:
             widget.setEnabled(enabled)

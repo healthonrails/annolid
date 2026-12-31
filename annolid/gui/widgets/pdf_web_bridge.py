@@ -63,10 +63,14 @@ def _build_pdfjs_viewer_html(
     pdf_url: str,
     pdf_b64: str,
     pdf_title: str,
+    reader_enabled: bool = True,
+    ocr_assist_enabled: bool = True,
+    initial_ocr_pages: Optional[dict[str, object]] = None,
 ) -> str:
     asset_base = str(asset_base_url or "").rstrip("/")
     css_url = f"{asset_base}/pdfjs/annolid_viewer.css"
     polyfills_url = f"{asset_base}/pdfjs/annolid_viewer_polyfills.js"
+    qwebchannel_url = f"{asset_base}/pdfjs/qwebchannel.js"
     pdfjs_url = f"{asset_base}/pdfjs/pdf.min.js"
     speech_url = f"{asset_base}/pdfjs/annolid_pdf_speech.js"
     viewer_url = f"{asset_base}/pdfjs/annolid_viewer.js"
@@ -79,10 +83,15 @@ def _build_pdfjs_viewer_html(
                 "pdfUrl": pdf_url,
                 "pdfBase64": pdf_b64,
                 "pdfTitle": pdf_title,
+                "readerEnabled": bool(reader_enabled),
+                "ocrAssistEnabled": bool(ocr_assist_enabled),
+                "initialOcrPages": (
+                    initial_ocr_pages if isinstance(initial_ocr_pages, dict) else {}
+                ),
             }
         )
     except Exception:
-        bootstrap_js = '{"assetBaseUrl":"","pdfKey":"","initialUserState":{},"pdfUrl":"","pdfBase64":"","pdfTitle":""}'
+        bootstrap_js = '{"assetBaseUrl":"","pdfKey":"","initialUserState":{},"pdfUrl":"","pdfBase64":"","pdfTitle":"","readerEnabled":true,"ocrAssistEnabled":true,"initialOcrPages":{}}'
     return f"""
 <!doctype html>
 <html>
@@ -99,9 +108,12 @@ def _build_pdfjs_viewer_html(
       window.__annolidPdfUrl = bootstrap.pdfUrl;
       window.__annolidPdfBase64 = bootstrap.pdfBase64;
       window.__annolidPdfTitle = bootstrap.pdfTitle;
+      window.__annolidReaderEnabled = bootstrap.readerEnabled !== false;
+      window.__annolidOcrAssistEnabled = bootstrap.ocrAssistEnabled !== false;
+      window.__annolidOcrPages = (bootstrap.initialOcrPages && typeof bootstrap.initialOcrPages === "object") ? bootstrap.initialOcrPages : {{}};
     }})();
   </script>
-  <script src="qrc:///qtwebchannel/qwebchannel.js"></script>
+  <script src="{qwebchannel_url}"></script>
   <script src="{pdfjs_url}"></script>
   <script src="{speech_url}"></script>
   <script src="{viewer_url}"></script>
@@ -561,7 +573,7 @@ class PdfWebBridgeMixin:
         self._web_view.setHtml(html, base_url)
 
     def _on_web_load_finished(self, ok: bool) -> None:
-        """Check web load result; fallback to PyMuPDF on failure/blank page."""
+        """Check web load result; retry with PDF.js or report error on failure."""
         path = self._web_loading_path
         source_path = self._web_loading_source_path or path
         if path is None:
@@ -661,6 +673,7 @@ class PdfWebBridgeMixin:
                     self._web_loading_source_path = None
                     logger.info(f"QtWebEngine PDF.js viewer active for {path}")
                     self._apply_reader_enabled_to_web()
+                    self._apply_ocr_assist_enabled_to_web()
                     self._apply_keyword_config_to_web()
                     self.fit_to_width()
                     self._emit_reader_availability()
@@ -737,14 +750,13 @@ class PdfWebBridgeMixin:
     def _fallback_from_web(
         self, path: Path, reason: str, *, source_path: Optional[Path] = None
     ) -> None:
-        """Switch from web view to PyMuPDF and log why."""
+        """Retry with bundled PDF.js when switching from embed mode, else report error."""
         source_path = source_path or path
         if "invalid pdf structure" in str(reason or "").lower():
             repaired = self._attempt_repair_pdf(path, reason="pdfjs-invalid-structure")
             if repaired is not None:
                 path = repaired
-        # Try an in-place PDF.js viewer before giving up on the web engine.
-        pdfjs_loaded = False
+        # Try an in-place PDF.js viewer when switching away from the Chromium PDF plugin.
         if self._web_view is not None and not self._pdfjs_active:
             pdfjs_loaded = self._load_pdfjs_viewer(path)
             if pdfjs_loaded:
@@ -764,19 +776,28 @@ class PdfWebBridgeMixin:
         self._use_web_engine = False
         self._pdfjs_active = False
         try:
-            self._open_with_pymupdf(path, source_path=source_path)
-            logger.warning(f"Falling back to PyMuPDF for {path} ({reason})")
-        except Exception as exc:
-            self._stack.setCurrentIndex(0)
-            self._set_controls_for_web(False)
-            self.image_label.clear()
-            self.text_view.setPlainText("")
-            QtWidgets.QMessageBox.warning(
-                self,
-                "PDF Open Failed",
-                f"Unable to open PDF:\n{path.name}\n\nReason: {exc}",
+            detail = (
+                f"Unable to open PDF:\n{source_path.name}\n\n"
+                f"Reason: {reason}\n\n"
+                "QtWebEngine is required to view PDF files.\n"
+                'Install it with: pip install "annolid[webengine]" (PySide6-WebEngine).'
             )
-            logger.error("PyMuPDF fallback failed for %s: %s", path, exc)
+            if hasattr(self, "_show_webengine_unavailable"):
+                self._show_webengine_unavailable(detail)
+            else:
+                stack = getattr(self, "_stack", None)
+                if stack is not None:
+                    stack.setCurrentIndex(0)
+                self._set_controls_for_web(False)
+            logger.error("WebEngine PDF viewer failed for %s: %s", path, reason)
+            try:
+                QtWidgets.QMessageBox.warning(
+                    self,
+                    "PDF Open Failed",
+                    f"Unable to open PDF:\n{source_path.name}\n\nReason: {reason}",
+                )
+            except (RuntimeError, TypeError) as exc:
+                logger.debug("Skipping PDF failure message box: %s", exc)
         finally:
             self._web_loading_path = None
             self._web_loading_source_path = None
@@ -1004,6 +1025,35 @@ class PdfWebBridgeMixin:
             )
         except Exception as exc:
             logger.debug("Failed applying reader_enabled to PDF.js: %s", exc)
+
+    def _apply_ocr_assist_enabled_to_web(self) -> None:
+        if self._web_view is None or not self._pdfjs_active:
+            return
+        enabled_value = (
+            "true" if bool(getattr(self, "_ocr_assist_enabled", True)) else "false"
+        )
+        try:
+            self._web_view.page().runJavaScript(
+                "window.__annolidSetOcrAssistEnabled && "
+                f"window.__annolidSetOcrAssistEnabled({enabled_value});"
+            )
+        except Exception as exc:
+            logger.debug("Failed applying ocr_assist_enabled to PDF.js: %s", exc)
+
+    def _request_web_page_ocr(
+        self, page_num: Optional[int] = None, *, force: bool = True
+    ) -> None:
+        if self._web_view is None or not self._pdfjs_active:
+            return
+        target = int(page_num) if page_num is not None and int(page_num) > 0 else 0
+        force_js = "true" if force else "false"
+        try:
+            self._web_view.page().runJavaScript(
+                "window.__annolidRequestOcrForPage && "
+                f"window.__annolidRequestOcrForPage({target}, {force_js});"
+            )
+        except Exception as exc:
+            logger.debug("Failed requesting PDF.js page OCR capture: %s", exc)
 
     def _handle_web_page_changed(self, current_page: int, total_pages: int) -> None:
         """Sync page state reported from the PDF.js viewer back to Python."""

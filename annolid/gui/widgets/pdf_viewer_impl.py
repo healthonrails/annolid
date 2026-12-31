@@ -8,13 +8,12 @@ highlight/selection/bookmark/note/reading-anchor helpers live in
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Dict, Optional
 
 from qtpy import QtCore, QtGui, QtWidgets
-from annolid.gui.qt_threads import safe_single_shot
 
-from annolid.gui.qt_compat import palette_color_role
 from annolid.gui.widgets.pdf_annotation_overlay import PdfAnnotationOverlayMixin
 from annolid.gui.widgets.pdf_speech_controller import (
     _SpeakTextTask,
@@ -43,7 +42,11 @@ from annolid.gui.widgets.pdf_user_state import (
     serialize_pdf_state_for_js,
     toggle_page_bookmark,
 )
-from annolid.gui.widgets.pdf_viewer_bridge import _PdfReaderBridge, _SpeakToken
+from annolid.gui.widgets.pdf_viewer_bridge import (
+    _OcrPdfPageTask,
+    _PdfReaderBridge,
+    _SpeakToken,
+)
 from annolid.gui.widgets.pdf_viewer_server import (
     _ensure_pdfjs_http_server,
     _register_pdfjs_http_pdf,
@@ -114,7 +117,12 @@ _register_webengine_sync_listener(
 # NOTE: The PDF.js HTTP server and the Qt WebChannel bridge are implemented in
 # `annolid.gui.widgets.pdf_viewer_server` and `annolid.gui.widgets.pdf_viewer_bridge`.
 class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QWidget):
-    """PDF viewer that prefers an embedded browser (if available) with fallback rendering."""
+    """PDF viewer powered by embedded QtWebEngine and PDF.js."""
+
+    _WEBENGINE_UNAVAILABLE_MESSAGE = (
+        "QtWebEngine is required to view PDF files.\n"
+        'Install it with: pip install "annolid[webengine]" (PySide6-WebEngine).'
+    )
 
     selection_ready = QtCore.Signal(str)
     page_changed = QtCore.Signal(int, int)
@@ -124,10 +132,11 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
     reader_availability_changed = QtCore.Signal(bool, str)
     reading_log_event = QtCore.Signal(dict)
     keyword_config_changed = QtCore.Signal(list, bool, bool)
+    ocr_status_changed = QtCore.Signal(str)
 
     def __init__(self, parent: Optional[QtWidgets.QWidget] = None) -> None:
         super().__init__(parent)
-        self._doc = None
+        self.text_view: Optional[QtWidgets.QTextEdit] = None
         self._pdf_path: Optional[Path] = None
         self._pdf_key: str = ""
         self._pdf_user_state: dict[str, object] = {}
@@ -194,6 +203,11 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
         self._web_channel = None
         self._reader_bridge = None
         self._reader_enabled = True
+        self._ocr_assist_enabled = True
+        self._ocr_generation = 0
+        self._ocr_in_flight: set[tuple[int, int]] = set()
+        self._ocr_pages_cache: dict[int, dict[str, object]] = {}
+        self._ocr_status_text = ""
         self._pdf_repair_attempted: set[str] = set()
         self._reader_state = "idle"
         self._reader_queue: list[str] = []
@@ -222,40 +236,24 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
 
         self._stack = QtWidgets.QStackedWidget(self)
 
-        # Fallback: PyMuPDF-rendered pages + selectable text.
-        fallback_container = QtWidgets.QWidget(self)
-        fallback_layout = QtWidgets.QVBoxLayout(fallback_container)
-        fallback_layout.setContentsMargins(0, 0, 0, 0)
-        fallback_layout.setSpacing(6)
+        # Placeholder shown when QtWebEngine is unavailable or fails to load.
+        unavailable_container = QtWidgets.QWidget(self)
+        unavailable_layout = QtWidgets.QVBoxLayout(unavailable_container)
+        unavailable_layout.setContentsMargins(16, 16, 16, 16)
+        unavailable_layout.addStretch(1)
 
-        self.image_label = QtWidgets.QLabel(self)
-        self.image_label.setAlignment(QtCore.Qt.AlignCenter)
-        self.image_label.setBackgroundRole(palette_color_role("Base"))
-        self.image_label.setSizePolicy(
-            QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding
+        self._unavailable_label = QtWidgets.QLabel(
+            self._WEBENGINE_UNAVAILABLE_MESSAGE, self
         )
-        self.image_label.setMinimumSize(200, 200)
+        self._unavailable_label.setAlignment(QtCore.Qt.AlignCenter)
+        self._unavailable_label.setWordWrap(True)
+        self._unavailable_label.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+        unavailable_layout.addWidget(self._unavailable_label)
+        unavailable_layout.addStretch(1)
 
-        image_scroll = QtWidgets.QScrollArea(self)
-        image_scroll.setWidgetResizable(True)
-        image_scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
-        image_scroll.setWidget(self.image_label)
-        self._image_scroll = image_scroll
-        fallback_layout.addWidget(image_scroll, 3)
+        self._stack.addWidget(unavailable_container)
 
-        self.text_view = QtWidgets.QTextEdit(self)
-        self.text_view.setReadOnly(True)
-        self.text_view.setPlaceholderText(
-            "Select text on this page, then right-click to speak it."
-        )
-        self.text_view.selectionChanged.connect(self._on_text_selection_changed)
-        self.text_view.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
-        self.text_view.customContextMenuRequested.connect(self._show_context_menu)
-        fallback_layout.addWidget(self.text_view, 1)
-
-        self._stack.addWidget(fallback_container)
-
-        # Preferred: embedded web-based PDF viewer (Chromium).
+        # Embedded web-based PDF viewer (Chromium / PDF.js).
         self._init_web_view()
 
         layout.addWidget(self._stack, 1)
@@ -266,10 +264,29 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
             logger.info(
                 "QtWebEngine PDF plugin support appears disabled; PDF.js will be used instead."
             )
+        if self._use_web_engine and self._web_container is not None:
+            self._stack.setCurrentWidget(self._web_container)
+        self._emit_reader_availability()
+
+    def _show_webengine_unavailable(self, message: Optional[str] = None) -> None:
+        text = str(message or self._WEBENGINE_UNAVAILABLE_MESSAGE)
+        label = getattr(self, "_unavailable_label", None)
+        if label is not None:
+            try:
+                label.setText(text)
+            except (AttributeError, RuntimeError):
+                pass
+        stack = getattr(self, "_stack", None)
+        if stack is not None:
+            try:
+                stack.setCurrentIndex(0)
+            except (AttributeError, RuntimeError):
+                pass
+        self._set_controls_for_web(False)
         self._emit_reader_availability()
 
     def load_pdf(self, pdf_path: str) -> None:
-        """Load a PDF file and render the first page."""
+        """Load a PDF file and render it in QtWebEngine / PDF.js."""
         source_path = Path(pdf_path)
         if not source_path.exists():
             raise FileNotFoundError(f"PDF not found: {pdf_path}")
@@ -281,10 +298,30 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
         self._current_page = 0
         self._web_total_pages = 0
         self._pdf_path = source_path
+        self._ocr_generation = int(getattr(self, "_ocr_generation", 0) or 0) + 1
+        self._ocr_in_flight = set()
+        self._ocr_pages_cache = {}
         try:
             self._pdf_key = pdf_state_key(source_path)
         except Exception:
             self._pdf_key = ""
+        try:
+            from annolid.services.pdf_viewer_ocr import load_pdf_ocr_cache
+
+            self._ocr_pages_cache = load_pdf_ocr_cache(
+                source_path,
+                cache_dir=pdf_state_dir() / "ocr_cache",
+                pdf_key=self._pdf_key,
+            )
+        except Exception as exc:
+            logger.debug("Failed loading cached PDF OCR pages: %s", exc)
+            self._ocr_pages_cache = {}
+        if self._ocr_pages_cache:
+            self._emit_ocr_status(
+                f"Loaded OCR layer for {len(self._ocr_pages_cache)} cached page(s)."
+            )
+        else:
+            self._emit_ocr_status("")
         try:
             self._pdf_user_state = load_pdf_state(source_path)
         except Exception:
@@ -304,7 +341,6 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
             }
         )
 
-        # Preferred: QtWebEngine <embed> plugin when available; fallback to PDF.js.
         if self._use_web_engine and self._web_view is not None:
             self._stack.setCurrentWidget(self._web_container)
             self._set_controls_for_web(True)
@@ -321,28 +357,23 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
                 self._pdfjs_active = True
                 loaded = self._load_pdfjs_viewer(path)
                 if not loaded:
-                    logger.warning(
-                        "Failed to load PDF.js viewer; falling back to PyMuPDF."
-                    )
+                    logger.error("Failed to load PDF.js viewer for %s.", path)
                     self._use_web_engine = False
                     self._pdfjs_active = False
                     self._clear_bookmarks()
-                    self._open_with_pymupdf(path, source_path=source_path)
                     self._web_loading_path = None
                     self._web_loading_source_path = None
-                    return
+                    error_msg = f"Failed to load PDF.js viewer for {source_path.name}."
+                    self._show_webengine_unavailable(error_msg)
+                    raise RuntimeError(error_msg)
                 self._clear_bookmarks()
                 self._emit_reader_availability()
-            if self._doc is not None:
-                self._doc.close()
-                self._doc = None
             return
 
-        # Fallback: PyMuPDF rendering.
-        logger.info(f"Loading PDF with PyMuPDF fallback: {path}")
         self._pdfjs_active = False
         self._clear_bookmarks()
-        self._open_with_pymupdf(path, source_path=source_path)
+        self._show_webengine_unavailable()
+        raise RuntimeError(self._WEBENGINE_UNAVAILABLE_MESSAGE.replace("\n", " "))
 
     def _pdf_needs_repair_hint(self, path: Path) -> bool:
         return pdf_needs_repair_hint(path)
@@ -374,6 +405,12 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
         initial_state = (
             self._pdf_user_state if isinstance(self._pdf_user_state, dict) else {}
         )
+        initial_ocr_pages = {
+            str(page_num): payload
+            for page_num, payload in (
+                getattr(self, "_ocr_pages_cache", None) or {}
+            ).items()
+        }
         html = _build_pdfjs_viewer_html(
             asset_base_url=_ensure_pdfjs_http_server(),
             pdf_key=pdf_key,
@@ -381,6 +418,9 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
             pdf_url=pdf_url,
             pdf_b64=pdf_b64,
             pdf_title=path.name,
+            reader_enabled=bool(getattr(self, "_reader_enabled", True)),
+            ocr_assist_enabled=bool(getattr(self, "_ocr_assist_enabled", True)),
+            initial_ocr_pages=initial_ocr_pages,
         )
         try:
             viewer_url = _register_pdfjs_http_viewer_html(html)
@@ -389,78 +429,6 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
         except Exception as exc:
             logger.info(f"Failed to load PDF.js viewer: {exc}")
             return False
-
-    def _open_with_pymupdf(
-        self, path: Path, *, source_path: Optional[Path] = None
-    ) -> None:
-        """Render PDF pages using PyMuPDF fallback."""
-        try:
-            import fitz  # type: ignore[import]
-        except ImportError as exc:  # pragma: no cover - user-facing dialog
-            raise RuntimeError(
-                "PyMuPDF (pymupdf) is required to view PDF files."
-            ) from exc
-        try:
-            tools = getattr(fitz, "TOOLS", None)
-            if tools is not None:
-                disable_errors = getattr(tools, "mupdf_display_errors", None)
-                disable_warnings = getattr(tools, "mupdf_display_warnings", None)
-                if callable(disable_errors):
-                    disable_errors(False)
-                if callable(disable_warnings):
-                    disable_warnings(False)
-        except Exception as exc:
-            logger.debug("Failed silencing PyMuPDF display warnings/errors: %s", exc)
-
-        if self._doc is not None:
-            self._doc.close()
-            self._doc = None
-
-        open_path = path
-        try:
-            self._doc = fitz.open(str(open_path))
-        except Exception as first_exc:
-            repair_base = source_path or path
-            repaired = self._attempt_repair_pdf(
-                repair_base, reason="pymupdf-open-failure"
-            )
-            if repaired is None:
-                raise RuntimeError(
-                    f"Unable to open PDF via PyMuPDF: {first_exc}"
-                ) from first_exc
-            open_path = repaired
-            try:
-                self._doc = fitz.open(str(open_path))
-            except Exception as second_exc:
-                raise RuntimeError(
-                    "Unable to open PDF via PyMuPDF after repair "
-                    f"(first={first_exc}; repaired={second_exc})"
-                ) from second_exc
-        if self._doc.page_count == 0:
-            self._doc.close()
-            self._doc = None
-            raise ValueError("The selected PDF does not contain any pages.")
-
-        self._pdf_path = source_path or path
-        if not self._pdf_key:
-            try:
-                self._pdf_key = pdf_state_key(self._pdf_path)
-            except Exception:
-                self._pdf_key = ""
-        if not self._pdf_user_state:
-            try:
-                self._pdf_user_state = load_pdf_state(self._pdf_path)
-            except Exception:
-                self._pdf_user_state = {}
-
-        self._current_page = 0
-        self._stack.setCurrentIndex(0)
-        self._set_controls_for_web(False)
-        self._emit_reader_availability()
-        restored_zoom = self._restore_pymupdf_reading_state()
-        if not restored_zoom:
-            safe_single_shot(self, 0, self.fit_to_width)
-        self._render_current_page()
 
     def fit_to_width(self) -> None:
         """Fit the current PDF view to the available width."""
@@ -471,137 +439,15 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
                 )
             except Exception as exc:
                 logger.debug("Failed triggering PDF.js fit-to-width: %s", exc)
-            return
-        if self._doc is None:
-            return
-        scroll = getattr(self, "_image_scroll", None)
-        if scroll is None:
-            return
-        viewport = scroll.viewport()
-        if viewport is None:
-            return
-        view_w = max(0, int(viewport.width()))
-        if view_w <= 0:
-            safe_single_shot(self, 0, self.fit_to_width)
-            return
-        try:
-            page = self._doc.load_page(self._current_page)
-            rect = page.rect
-            page_w = float(rect.width)
-            page_h = float(rect.height)
-            if self._rotation % 180:
-                page_w = page_h
-            gutter = 24.0
-            target = max(1.0, float(view_w) - gutter)
-            if page_w <= 0:
-                return
-            scale = target / page_w
-            self._zoom = max(0.5, min(3.0, float(scale)))
-            self._render_current_page()
-        except Exception:
-            return
-
-    def _render_current_page(self) -> None:
-        """Render the current page and update text/labels."""
-        if self._doc is None:
-            return
-
-        # Only used in fallback mode.
-        page = self._doc.load_page(self._current_page)
-        try:
-            import fitz  # type: ignore[import]
-
-            matrix = fitz.Matrix(self._zoom, self._zoom)
-            if self._rotation:
-                matrix = matrix.prerotate(self._rotation)
-            pix = page.get_pixmap(matrix=matrix)
-        except Exception:
-            pix = page.get_pixmap()
-
-        fmt = QtGui.QImage.Format_RGBA8888 if pix.alpha else QtGui.QImage.Format_RGB888
-        image = QtGui.QImage(pix.samples, pix.width, pix.height, pix.stride, fmt).copy()
-        self.image_label.setPixmap(QtGui.QPixmap.fromImage(image))
-
-        text = (page.get_text("text") or "").strip()
-        self.text_view.setPlainText(text)
-        self.text_view.moveCursor(QtGui.QTextCursor.Start)
-        self._apply_idle_text_keyword_highlights()
-        self.page_changed.emit(self._current_page, self._doc.page_count)
-        self._schedule_pdf_user_state_save(
-            {
-                "reading": {
-                    "page": int(self._current_page),
-                    "zoom": float(self._zoom),
-                    "rotation": int(self._rotation),
-                }
-            }
-        )
 
     def _change_page(self, delta: int) -> None:
-        if self._doc is None:
-            return
-        target = self._current_page + delta
-        if target < 0 or target >= self._doc.page_count:
-            return
-        self._current_page = target
-        self._render_current_page()
+        del delta
 
     def _set_zoom_factor(self, factor: float) -> None:
-        if self._use_web_engine and self._stack.currentWidget() is self._web_container:
-            return
         self._zoom = max(0.5, min(3.0, factor))
-        self._render_current_page()
 
     def _reset_zoom(self) -> None:
         self._set_zoom_factor(1.5)
-
-    def _on_text_selection_changed(self) -> None:
-        pass
-
-    def _show_context_menu(self, position: QtCore.QPoint) -> None:
-        menu = self.text_view.createStandardContextMenu()
-        menu.insertSeparator(menu.actions()[0] if menu.actions() else None)
-        selected_text = self._selected_text()
-        lookup_action = QtWidgets.QAction("Look up in dictionary…", self)
-        lookup_action.setEnabled(bool(self._extract_single_word(selected_text)))
-        lookup_action.triggered.connect(
-            lambda: self._request_dictionary_lookup(
-                selected_text, global_pos=self.text_view.mapToGlobal(position)
-            )
-        )
-        menu.insertAction(menu.actions()[0] if menu.actions() else None, lookup_action)
-        lookup_save_action = QtWidgets.QAction("Look up and save to notes", self)
-        lookup_save_action.setEnabled(bool(self._extract_single_word(selected_text)))
-        lookup_save_action.triggered.connect(
-            lambda: self._request_dictionary_lookup(
-                selected_text,
-                global_pos=self.text_view.mapToGlobal(position),
-                save_to_notes=True,
-            )
-        )
-        menu.insertAction(
-            menu.actions()[0] if menu.actions() else None, lookup_save_action
-        )
-        explain_action = QtWidgets.QAction("Explain with Annolid Bot", self)
-        explain_action.setEnabled(bool(selected_text))
-        explain_action.triggered.connect(
-            lambda: self._request_bot_explanation(selected_text)
-        )
-        menu.insertAction(menu.actions()[0] if menu.actions() else None, explain_action)
-        speak_action = QtWidgets.QAction("Speak selection", self)
-        speak_action.setEnabled(self._has_selection() and not self._speaking)
-        speak_action.triggered.connect(self._request_speak_selection)
-        menu.insertAction(menu.actions()[0] if menu.actions() else None, speak_action)
-        bookmark_action = QtWidgets.QAction("Bookmark this page", self)
-        bookmark_action.triggered.connect(self._toggle_fallback_bookmark)
-        menu.insertAction(
-            menu.actions()[0] if menu.actions() else None, bookmark_action
-        )
-        note_action = QtWidgets.QAction("Add note…", self)
-        note_action.setEnabled(True)
-        note_action.triggered.connect(self._add_fallback_note)
-        menu.insertAction(menu.actions()[0] if menu.actions() else None, note_action)
-        menu.exec_(self.text_view.mapToGlobal(position))
 
     # ---- Reader controls -------------------------------------------------
     def reader_availability(self) -> tuple[bool, str]:
@@ -868,7 +714,12 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
         self._reader_state = "reading"
         self._reader_pause_requested = False
         self._reader_stop_requested = False
-        # Pre-scroll and highlight target sentence/page immediately while TTS synthesizes.
+        chunks = self._reader_queue[local_index:]
+        self._highlight_mode = (
+            "web-sentence" if self._web_sentence_span_groups else "web-paragraph"
+        )
+        self._speak_text(" ".join(chunks), chunks=chunks)
+        # Pre-scroll and highlight target sentence/page immediately with the active session ID.
         if self._web_view is not None and self._pdfjs_active:
             if self._web_sentence_span_groups:
                 self._highlight_web_sentence_chunk(0, duration_ms=0)
@@ -893,11 +744,6 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
             )
         except (AttributeError, RuntimeError, TypeError) as exc:
             logger.debug("Failed emitting reader_state_changed on start: %s", exc)
-        chunks = self._reader_queue[local_index:]
-        self._highlight_mode = (
-            "web-sentence" if self._web_sentence_span_groups else "web-paragraph"
-        )
-        self._speak_text(" ".join(chunks), chunks=chunks)
 
     def _speak_text(self, text: str, *, chunks: Optional[list[str]] = None) -> None:
         """Kick off background speech for the provided text."""
@@ -922,6 +768,142 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
             _SpeakTextTask(self, cleaned, merged, chunks=normalized_chunks, token=token)
         )
 
+    # ---- OCR assistance for PDF.js reading & highlighting --------------------
+    def ocr_assist_enabled(self) -> bool:
+        return bool(getattr(self, "_ocr_assist_enabled", True))
+
+    def set_ocr_assist_enabled(self, enabled: bool) -> None:
+        self._ocr_assist_enabled = bool(enabled)
+        self._apply_ocr_assist_enabled_to_web()
+
+    def ocr_status_text(self) -> str:
+        return str(getattr(self, "_ocr_status_text", "") or "")
+
+    def _emit_ocr_status(self, message: str) -> None:
+        text = str(message or "").strip()
+        self._ocr_status_text = text
+        try:
+            self.ocr_status_changed.emit(text)
+        except (AttributeError, RuntimeError, TypeError) as exc:
+            logger.debug("Failed emitting ocr_status_changed: %s", exc)
+
+    def ocr_current_page(self, *, force: bool = True) -> None:
+        """Request OCRia-nano-1 text & word-box extraction for the active PDF.js page."""
+        if not (
+            self._use_web_engine and self._web_view is not None and self._pdfjs_active
+        ):
+            return
+        page_num = int(self._current_page) + 1
+        self._emit_ocr_status(f"Capturing page {page_num} for OCR…")
+        self._request_web_page_ocr(page_num, force=force)
+
+    def _handle_ocr_page_request(self, payload: object) -> None:
+        if not isinstance(payload, dict):
+            return
+        force = bool(payload.get("force", False))
+        if not force and not self.ocr_assist_enabled():
+            return
+        req_key = str(payload.get("pdfKey") or "").strip()
+        if req_key and self._pdf_key and req_key != self._pdf_key:
+            return
+        try:
+            page_num = int(payload.get("pageNum") or 0)
+        except (TypeError, ValueError):
+            return
+        if page_num <= 0:
+            return
+        image_data_url = str(payload.get("imageDataUrl") or "").strip()
+        if not image_data_url:
+            return
+
+        generation = int(getattr(self, "_ocr_generation", 0) or 0)
+        if not hasattr(self, "_ocr_in_flight") or self._ocr_in_flight is None:
+            self._ocr_in_flight = set()
+        key = (generation, page_num)
+        if key in self._ocr_in_flight:
+            return
+        self._ocr_in_flight.add(key)
+
+        reason = str(payload.get("reason") or "").strip()
+        status_suffix = f" ({reason})" if reason and reason != "manual" else ""
+        self._emit_ocr_status(f"Running OCR on page {page_num}{status_suffix}…")
+
+        cache_dir: Optional[Path] = None
+        try:
+            cache_dir = pdf_state_dir() / "ocr_cache"
+        except Exception:
+            cache_dir = None
+
+        task = _OcrPdfPageTask(
+            self,
+            generation=generation,
+            page_num=page_num,
+            image_data_url=image_data_url,
+            pdf_path=self._pdf_path,
+            pdf_key=self._pdf_key,
+            cache_dir=cache_dir,
+            replace_existing=True,
+        )
+        self._thread_pool.start(task)
+
+    @QtCore.Slot(int, int, str)
+    def _on_ocr_page_ready(
+        self, generation: int, page_num: int, payload_json: str
+    ) -> None:
+        in_flight = getattr(self, "_ocr_in_flight", None)
+        if isinstance(in_flight, set):
+            in_flight.discard((int(generation), int(page_num)))
+        if int(generation) != int(getattr(self, "_ocr_generation", 0) or 0):
+            return
+        try:
+            payload = json.loads(payload_json)
+        except Exception as exc:
+            logger.debug("Invalid OCR payload JSON for page %s: %s", page_num, exc)
+            return
+        if not isinstance(payload, dict):
+            return
+        lines = payload.get("lines")
+        line_count = len(lines) if isinstance(lines, list) else 0
+        if not hasattr(self, "_ocr_pages_cache") or self._ocr_pages_cache is None:
+            self._ocr_pages_cache = {}
+        self._ocr_pages_cache[int(page_num)] = payload
+        if self._web_view is not None and self._pdfjs_active:
+            try:
+                js_payload = _js_literal(payload)
+                self._web_view.page().runJavaScript(
+                    "window.__annolidApplyOcrPage && "
+                    f"window.__annolidApplyOcrPage({int(page_num)}, {js_payload});"
+                )
+            except Exception as exc:
+                logger.debug("Failed pushing OCR page %s to PDF.js: %s", page_num, exc)
+        if line_count > 0:
+            conf_pct = int(round(float(payload.get("meanConfidence") or 0.0) * 100.0))
+            self._emit_ocr_status(
+                f"OCR enhanced page {page_num} ({line_count} lines, {conf_pct}%)"
+            )
+        else:
+            self._emit_ocr_status(f"OCR found no text on page {page_num}.")
+
+    @QtCore.Slot(int, int, str)
+    def _on_ocr_page_error(self, generation: int, page_num: int, message: str) -> None:
+        in_flight = getattr(self, "_ocr_in_flight", None)
+        if isinstance(in_flight, set):
+            in_flight.discard((int(generation), int(page_num)))
+        if int(generation) != int(getattr(self, "_ocr_generation", 0) or 0):
+            return
+        if self._web_view is not None and self._pdfjs_active:
+            try:
+                self._web_view.page().runJavaScript(
+                    "window.__annolidOnOcrPageFailed && "
+                    f"window.__annolidOnOcrPageFailed({int(page_num)});"
+                )
+            except Exception as exc:
+                logger.debug(
+                    "Failed notifying PDF.js of OCR error on page %s: %s", page_num, exc
+                )
+        detail = str(message or "").strip() or "OCR error"
+        self._emit_ocr_status(f"OCR page {page_num} failed: {detail[:120]}")
+
     # ---- Public helpers for external controls ---------------------------------
     def next_page(self) -> None:
         self._change_page(1)
@@ -930,11 +912,6 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
         self._change_page(-1)
 
     def page_count(self) -> int:
-        if self._doc is not None:
-            try:
-                return int(self._doc.page_count)
-            except Exception:
-                return 0
         return max(0, int(getattr(self, "_web_total_pages", 0) or 0))
 
     def current_page_index(self) -> int:
@@ -962,11 +939,6 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
                 )
             except Exception as exc:
                 logger.debug("Failed rotating PDF.js viewer clockwise: %s", exc)
-            return
-        if self._doc is None:
-            return
-        self._rotation = (self._rotation + 90) % 360
-        self._render_current_page()
 
     def pdfjs_active(self) -> bool:
         return bool(self._pdfjs_active)
@@ -1005,6 +977,7 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
             self._stop_speech_for_transition()
         except Exception as exc:
             logger.debug("Failed stopping speech during PDF viewer close: %s", exc)
+        self._ocr_generation = int(getattr(self, "_ocr_generation", 0) or 0) + 1
         try:
             timer = getattr(self, "_pdf_user_state_timer", None)
             if timer is not None and timer.isActive():
@@ -1021,10 +994,6 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
             logger.debug(
                 "Failed flushing PDF user state during PDF viewer close: %s", exc
             )
-        doc = getattr(self, "_doc", None)
-        if doc is not None:
-            doc.close()
-        self._doc = None
         try:
             view = getattr(self, "_web_view", None)
             profile = getattr(self, "_web_profile", None)

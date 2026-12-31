@@ -1,8 +1,12 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import json
+from pathlib import Path
+from typing import Optional, TYPE_CHECKING
 
 from qtpy import QtCore
+
+from annolid.utils.logger import logger
 
 if TYPE_CHECKING:  # pragma: no cover
     from annolid.gui.widgets.pdf_viewer_impl import PdfViewerWidget
@@ -12,6 +16,97 @@ class _SpeakToken:
     def __init__(self, session_id: int = 0) -> None:
         self.session_id = int(session_id)
         self.cancelled = False
+
+
+class _OcrPdfPageTask(QtCore.QRunnable):
+    """Background worker that runs OCRia-nano-1 on a rendered PDF.js page image."""
+
+    def __init__(
+        self,
+        viewer: "PdfViewerWidget",
+        *,
+        generation: int,
+        page_num: int,
+        image_data_url: str,
+        pdf_path: Optional[Path],
+        pdf_key: str,
+        cache_dir: Optional[Path],
+        replace_existing: bool = True,
+    ) -> None:
+        super().__init__()
+        self._viewer = viewer
+        self._generation = int(generation)
+        self._page_num = int(page_num)
+        self._image_data_url = str(image_data_url or "")
+        self._pdf_path = pdf_path
+        self._pdf_key = str(pdf_key or "")
+        self._cache_dir = cache_dir
+        self._replace_existing = bool(replace_existing)
+
+    def _is_stale(self) -> bool:
+        try:
+            return int(getattr(self._viewer, "_ocr_generation", -1)) != self._generation
+        except RuntimeError:
+            return True
+
+    def run(self) -> None:
+        if self._is_stale():
+            return
+        try:
+            from annolid.services.pdf_viewer_ocr import (
+                ocr_pdf_viewer_page,
+                save_pdf_ocr_page_cache,
+            )
+
+            payload = ocr_pdf_viewer_page(
+                self._image_data_url,
+                page_num=self._page_num,
+                replace_existing=self._replace_existing,
+            )
+            if self._is_stale():
+                return
+            if self._pdf_path is not None and payload.get("lines"):
+                try:
+                    save_pdf_ocr_page_cache(
+                        self._pdf_path,
+                        self._page_num,
+                        payload,
+                        cache_dir=self._cache_dir,
+                        pdf_key=self._pdf_key,
+                    )
+                except Exception as cache_exc:
+                    logger.debug(
+                        "Failed saving PDF OCR cache for page %s: %s",
+                        self._page_num,
+                        cache_exc,
+                    )
+            serialized = json.dumps(payload, ensure_ascii=False)
+            try:
+                QtCore.QMetaObject.invokeMethod(
+                    self._viewer,
+                    "_on_ocr_page_ready",
+                    QtCore.Qt.QueuedConnection,
+                    QtCore.Q_ARG(int, self._generation),
+                    QtCore.Q_ARG(int, self._page_num),
+                    QtCore.Q_ARG(str, serialized),
+                )
+            except RuntimeError:
+                pass
+        except Exception as exc:
+            if self._is_stale():
+                return
+            logger.warning("PDF viewer OCR failed for page %s: %s", self._page_num, exc)
+            try:
+                QtCore.QMetaObject.invokeMethod(
+                    self._viewer,
+                    "_on_ocr_page_error",
+                    QtCore.Qt.QueuedConnection,
+                    QtCore.Q_ARG(int, self._generation),
+                    QtCore.Q_ARG(int, self._page_num),
+                    QtCore.Q_ARG(str, str(exc)),
+                )
+            except RuntimeError:
+                pass
 
 
 class _PdfReaderBridge(QtCore.QObject):
@@ -53,5 +148,12 @@ class _PdfReaderBridge(QtCore.QObject):
     def openScholarCitations(self, payload: object) -> None:  # noqa: N802
         self._viewer._open_scholar_citations(payload)
 
+    @QtCore.Slot(object)
+    @QtCore.Slot("QVariant")
+    def requestPageOcr(self, payload: object) -> None:  # noqa: N802
+        handler = getattr(self._viewer, "_handle_ocr_page_request", None)
+        if callable(handler):
+            handler(payload)
 
-__all__ = ["_PdfReaderBridge", "_SpeakToken"]
+
+__all__ = ["_OcrPdfPageTask", "_PdfReaderBridge", "_SpeakToken"]

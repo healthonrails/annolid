@@ -398,12 +398,20 @@ def test_load_pdf_cancels_active_speech_session_before_switching(
 
     widget = PdfViewerWidget.__new__(PdfViewerWidget)
     QtWidgets.QWidget.__init__(widget)
-    widget._doc = None
+    widget.text_view = None
     widget._pdf_path = None
-    widget._web_view = None
+    widget._web_view = object()
     widget._web_profile = None
-    widget._use_web_engine = False
+    widget._web_container = QtWidgets.QWidget(widget)
+    widget._stack = QtWidgets.QStackedWidget(widget)
+    widget._stack.addWidget(widget._web_container)
+    widget._use_web_engine = True
+    widget._web_pdf_capable = False
+    widget._force_pdfjs = True
     widget._pdfjs_active = False
+    widget._web_mode_active = False
+    widget._web_loading_path = None
+    widget._web_loading_source_path = None
     widget._speak_session_id = 3
     widget._speaking = True
     token = _SpeakToken(session_id=3)
@@ -442,11 +450,14 @@ def test_load_pdf_cancels_active_speech_session_before_switching(
     widget._reading_log = []
     widget._pdf_user_state = {}
     widget._pdf_user_state_pending = None
+    widget._web_channel = None
 
     opened: list[Path] = []
     monkeypatch.setattr(widget, "_maybe_repair_pdf", lambda p, reason: p)
     monkeypatch.setattr(
-        widget, "_open_with_pymupdf", lambda p, source_path=None: opened.append(p)
+        widget,
+        "_load_pdfjs_viewer",
+        lambda p: opened.append(p) or True,
     )
     monkeypatch.setattr(widget, "_append_reading_log_event", lambda _e: None)
     monkeypatch.setattr(

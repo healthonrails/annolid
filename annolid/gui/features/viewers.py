@@ -167,17 +167,21 @@ class _LazySam3Manager:
 
 
 def ensure_pdf_manager(window):
-    manager = getattr(window, "pdf_manager", None)
-    if manager is not None:
-        return manager
     from annolid.gui.runtime_installer import ensure_gui_capability
+    from annolid.gui.widgets.pdf_web_bridge import _ensure_webengine_loaded
 
     parent = window if isinstance(window, QtWidgets.QWidget) else None
-    ensure_gui_capability(parent, "pdf", feature_title="PDF Reader & Page Import")
-    from annolid.gui.widgets.pdf_manager import PdfManager
+    if not _ensure_webengine_loaded():
+        if ensure_gui_capability(
+            parent, "webengine", feature_title="Embedded PDF Viewer"
+        ):
+            _ensure_webengine_loaded()
+    manager = getattr(window, "pdf_manager", None)
+    if manager is None:
+        from annolid.gui.widgets.pdf_manager import PdfManager
 
-    manager = PdfManager(window, window._viewer_stack)
-    window.pdf_manager = manager
+        manager = PdfManager(window, window._viewer_stack)
+        window.pdf_manager = manager
     return manager
 
 

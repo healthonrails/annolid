@@ -21,6 +21,7 @@ _PDFJS_HTTP_LOCK = threading.Lock()
 _PDFJS_HTTP_TOKENS: OrderedDict[str, Path] = OrderedDict()
 _PDFJS_HTTP_VIEWERS: OrderedDict[str, str] = OrderedDict()
 _PDFJS_HTTP_ASSET_CACHE: dict[str, tuple[int, bytes]] = {}
+_QWEBCHANNEL_JS_CACHE: Optional[bytes] = None
 
 _MAX_HTTP_PDF_TOKENS = 32
 _MAX_HTTP_VIEWER_TOKENS = 16
@@ -29,6 +30,7 @@ _ALLOWED_PDFJS_ASSETS = frozenset(
     {
         "pdf.worker.min.js",
         "pdf.min.js",
+        "qwebchannel.js",
         "annolid.worker.js",
         "annolid_pdf_speech.js",
         "annolid_viewer.js",
@@ -36,6 +38,40 @@ _ALLOWED_PDFJS_ASSETS = frozenset(
         "annolid_viewer.css",
     }
 )
+
+
+def _load_qwebchannel_js_bytes() -> Optional[bytes]:
+    """Read Qt's bundled ``:/qtwebchannel/qwebchannel.js`` resource for same-origin HTTP serving.
+
+    Chromium blocks ``<script src="qrc:///qtwebchannel/qwebchannel.js">`` from
+    ``http://127.0.0.1`` pages ("Not allowed to load local resource"). Serving the
+    exact bundled script on the viewer's own loopback origin keeps ``QWebChannel``
+    version-matched to the active Qt binding while satisfying Chromium's origin policy.
+    """
+    global _QWEBCHANNEL_JS_CACHE
+    with _PDFJS_HTTP_LOCK:
+        if _QWEBCHANNEL_JS_CACHE is not None:
+            return _QWEBCHANNEL_JS_CACHE
+
+    data: Optional[bytes] = None
+    try:
+        from qtpy import QtCore, QtWebChannel  # noqa: F401
+
+        qfile = QtCore.QFile(":/qtwebchannel/qwebchannel.js")
+        if qfile.open(QtCore.QIODevice.ReadOnly):
+            try:
+                raw = bytes(qfile.readAll())
+                if raw:
+                    data = raw
+            finally:
+                qfile.close()
+    except Exception as exc:
+        logger.debug("Unable to read :/qtwebchannel/qwebchannel.js resource: %s", exc)
+
+    if data is not None:
+        with _PDFJS_HTTP_LOCK:
+            _QWEBCHANNEL_JS_CACHE = data
+    return data
 
 
 def _pdfjs_asset_path(filename: str) -> Optional[Path]:
@@ -156,23 +192,29 @@ class _PdfJsHttpRequestHandler(BaseHTTPRequestHandler):
             if name not in _ALLOWED_PDFJS_ASSETS:
                 self.send_error(404)
                 return
-            try:
-                asset = _pdfjs_asset_path(name)
-                if asset is None:
+            if name == "qwebchannel.js":
+                payload = _load_qwebchannel_js_bytes()
+                if not payload:
                     self.send_error(404)
                     return
-                mtime_ns = int(asset.stat().st_mtime_ns)
-                with _PDFJS_HTTP_LOCK:
-                    cached = _PDFJS_HTTP_ASSET_CACHE.get(name)
-                if cached is None or cached[0] != mtime_ns:
-                    payload = asset.read_bytes()
-                    cached = (mtime_ns, payload)
+            else:
+                try:
+                    asset = _pdfjs_asset_path(name)
+                    if asset is None:
+                        self.send_error(404)
+                        return
+                    mtime_ns = int(asset.stat().st_mtime_ns)
                     with _PDFJS_HTTP_LOCK:
-                        _PDFJS_HTTP_ASSET_CACHE[name] = cached
-            except Exception:
-                self.send_error(404)
-                return
-            payload = cached[1]
+                        cached = _PDFJS_HTTP_ASSET_CACHE.get(name)
+                    if cached is None or cached[0] != mtime_ns:
+                        payload = asset.read_bytes()
+                        cached = (mtime_ns, payload)
+                        with _PDFJS_HTTP_LOCK:
+                            _PDFJS_HTTP_ASSET_CACHE[name] = cached
+                except Exception:
+                    self.send_error(404)
+                    return
+                payload = cached[1]
             content_type = (
                 "text/css" if name.endswith(".css") else "application/javascript"
             )
@@ -271,6 +313,9 @@ class _PdfJsHttpRequestHandler(BaseHTTPRequestHandler):
 
 def _ensure_pdfjs_http_server() -> str:
     global _PDFJS_HTTP_SERVER, _PDFJS_HTTP_PORT, _PDFJS_HTTP_THREAD
+    # Prime Qt's qwebchannel.js resource on the caller (typically GUI) thread
+    # before the HTTP worker thread serves requests.
+    _load_qwebchannel_js_bytes()
     with _PDFJS_HTTP_LOCK:
         if _PDFJS_HTTP_SERVER is not None and _PDFJS_HTTP_PORT is not None:
             return f"http://127.0.0.1:{_PDFJS_HTTP_PORT}"

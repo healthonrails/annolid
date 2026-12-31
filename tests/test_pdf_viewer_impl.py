@@ -23,17 +23,9 @@ class _DummyStack:
 
 class _DummyLabel:
     def __init__(self) -> None:
-        self.cleared = False
-
-    def clear(self) -> None:
-        self.cleared = True
-
-
-class _DummyTextView:
-    def __init__(self) -> None:
         self.text = ""
 
-    def setPlainText(self, text: str) -> None:  # noqa: N802 - Qt-style
+    def setText(self, text: str) -> None:  # noqa: N802 - Qt-style
         self.text = str(text)
 
 
@@ -112,9 +104,11 @@ def test_maybe_repair_pdf_skips_repair_when_no_hint(
     assert out == path
 
 
-def test_fallback_from_web_preserves_source_path_for_pymupdf(tmp_path: Path) -> None:
+def test_fallback_from_web_reports_webengine_error_without_pymupdf(
+    monkeypatch, tmp_path: Path
+) -> None:
     widget = PdfViewerWidget.__new__(PdfViewerWidget)
-    opened: list[tuple[Path, Path | None]] = []
+    warnings: list[tuple[str, str]] = []
 
     source = tmp_path / "source.pdf"
     source.write_bytes(b"%PDF-1.7\n%%EOF\n")
@@ -125,22 +119,75 @@ def test_fallback_from_web_preserves_source_path_for_pymupdf(tmp_path: Path) -> 
     widget._pdfjs_active = False
     widget._use_web_engine = True
     widget._stack = _DummyStack()
-    widget.image_label = _DummyLabel()
-    widget.text_view = _DummyTextView()
+    widget._unavailable_label = _DummyLabel()
     widget._web_loading_path = repaired
     widget._web_loading_source_path = source
     widget._load_pdfjs_viewer = lambda _path: False
     widget._set_controls_for_web = lambda _web_mode: None
+    widget._emit_reader_availability = lambda: None
     widget._attempt_repair_pdf = lambda _path, reason="": None
-    widget._open_with_pymupdf = lambda path, *, source_path=None: opened.append(
-        (path, source_path)
+
+    monkeypatch.setattr(
+        "annolid.gui.widgets.pdf_web_bridge.QtWidgets.QMessageBox.warning",
+        lambda _parent, title, text: warnings.append((str(title), str(text))),
     )
 
     widget._fallback_from_web(repaired, "PDF.js error", source_path=source)
 
-    assert opened == [(repaired, source)]
+    assert not hasattr(widget, "_open_with_pymupdf")
+    assert widget._use_web_engine is False
+    assert widget._pdfjs_active is False
+    assert widget._stack.index == 0
+    assert "source.pdf" in widget._unavailable_label.text
+    assert "PySide6-WebEngine" in widget._unavailable_label.text
+    assert warnings == [
+        (
+            "PDF Open Failed",
+            "Unable to open PDF:\nsource.pdf\n\nReason: PDF.js error",
+        )
+    ]
     assert widget._web_loading_path is None
     assert widget._web_loading_source_path is None
+
+
+def test_load_pdf_requires_qtwebengine_without_pymupdf_fallback(
+    monkeypatch, tmp_path: Path
+) -> None:
+    import pytest
+
+    widget = PdfViewerWidget.__new__(PdfViewerWidget)
+    pdf_path = tmp_path / "notes.pdf"
+    pdf_path.write_bytes(b"%PDF-1.7\n%%EOF\n")
+
+    widget._pdf_path = None
+    widget._web_view = None
+    widget._use_web_engine = False
+    widget._pdfjs_active = False
+    widget._stack = _DummyStack()
+    widget._unavailable_label = _DummyLabel()
+    widget._bookmarks = []
+    widget._reading_log = []
+    widget._pdf_user_state = {}
+    widget._pdf_user_state_pending = None
+    widget._pdf_repair_attempted = set()
+    widget._highlight_keywords = []
+    widget._keyword_highlighting_enabled = True
+    widget._auto_keyword_highlighting_enabled = False
+    widget._stop_speech_for_transition = lambda: None
+    widget._maybe_repair_pdf = lambda p, reason: p
+    widget._restore_keyword_highlight_state = lambda: None
+    widget._append_reading_log_event = lambda _event: None
+    widget._set_controls_for_web = lambda _web_mode: None
+    widget._emit_reader_availability = lambda: None
+    monkeypatch.setattr(
+        "annolid.gui.widgets.pdf_viewer_impl.load_pdf_state", lambda _p: {}
+    )
+
+    with pytest.raises(RuntimeError, match="annolid\\[webengine\\]"):
+        widget.load_pdf(str(pdf_path))
+
+    assert widget._stack.index == 0
+    assert "PySide6-WebEngine" in widget._unavailable_label.text
 
 
 def test_on_web_load_finished_pdfjs_success_sets_source_path(tmp_path: Path) -> None:
@@ -341,13 +388,128 @@ def test_build_pdfjs_viewer_html_uses_absolute_asset_urls() -> None:
         pdf_url="http://127.0.0.1:9999/pdf/abc",
         pdf_b64="",
         pdf_title="paper.pdf",
+        reader_enabled=True,
     )
 
     assert 'href="http://127.0.0.1:9999/pdfjs/annolid_viewer.css"' in html
     assert 'src="http://127.0.0.1:9999/pdfjs/annolid_viewer_polyfills.js"' in html
+    assert 'src="http://127.0.0.1:9999/pdfjs/qwebchannel.js"' in html
+    assert 'src="qrc:///qtwebchannel/qwebchannel.js"' not in html
     assert 'src="http://127.0.0.1:9999/pdfjs/pdf.min.js"' in html
     assert 'src="http://127.0.0.1:9999/pdfjs/annolid_viewer.js"' in html
     assert 'href="pdfjs/annolid_viewer.css"' not in html
+    assert '"readerEnabled": true' in html
+    assert "window.__annolidReaderEnabled = bootstrap.readerEnabled !== false;" in html
+
+
+def test_pdfjs_server_serves_same_origin_qwebchannel_js_in_process() -> None:
+    import io
+
+    from annolid.gui.widgets.pdf_viewer_server import (
+        _ALLOWED_PDFJS_ASSETS,
+        _PdfJsHttpRequestHandler,
+        _load_qwebchannel_js_bytes,
+    )
+
+    assert "qwebchannel.js" in _ALLOWED_PDFJS_ASSETS
+    data = _load_qwebchannel_js_bytes()
+    assert data is not None
+    assert b"QWebChannel" in data
+
+    handler = _PdfJsHttpRequestHandler.__new__(_PdfJsHttpRequestHandler)
+    handler.path = "/pdfjs/qwebchannel.js"
+    handler.headers = {}
+    handler.wfile = io.BytesIO()
+    status_box: list[int] = []
+    headers_out: dict[str, str] = {}
+
+    handler.send_response = lambda code, message=None: status_box.append(int(code))
+    handler.send_error = lambda code, message=None, explain=None: status_box.append(
+        int(code)
+    )
+    handler.send_header = lambda k, v: headers_out.__setitem__(k.lower(), str(v))
+    handler.end_headers = lambda: None
+    handler.do_GET()
+
+    assert status_box == [200]
+    assert headers_out["content-type"] == "application/javascript"
+    body = handler.wfile.getvalue()
+    assert body == data
+    assert b"QWebChannel" in body
+
+
+def test_pdf_reader_bridge_click_triggers_speech_pipeline() -> None:
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    _ = app
+    widget = PdfViewerWidget.__new__(PdfViewerWidget)
+    QtWidgets.QWidget.__init__(widget)
+    widget._use_web_engine = True
+    widget._web_view = object()
+    widget._pdfjs_active = True
+    widget._web_channel = object()
+    widget._reader_enabled = True
+    widget._speaking = False
+    widget._reader_state = "idle"
+    widget._reader_queue = []
+    widget._reader_spans = []
+    widget._reader_pages = []
+    widget._reader_queue_offset = 0
+    widget._reader_current_index = 0
+    widget._reader_total = 0
+    widget._reader_chunk_base = 0
+    widget._reader_pause_requested = False
+    widget._reader_stop_requested = False
+    widget._reader_pending_restart = None
+    widget._web_sentence_span_groups = []
+    widget._web_sentence_span_slices = []
+    widget._highlight_mode = None
+    widget._highlight_web_sentence_chunk = lambda *_args, **_kwargs: None
+
+    spoken: list[tuple[str, list[str] | None]] = []
+    widget._speak_text = lambda text, *, chunks=None: spoken.append((text, chunks))
+
+    bridge = _PdfReaderBridge(widget)
+    bridge.onParagraphClicked(
+        {
+            "startIndex": 0,
+            "total": 1,
+            "paragraphs": [
+                {
+                    "text": "First sentence. Second sentence.",
+                    "spans": [0],
+                    "pageNum": 1,
+                }
+            ],
+            "sentences": [
+                {"text": "First sentence.", "spans": [0], "pageNum": 1},
+                {"text": "Second sentence.", "spans": [0], "pageNum": 1},
+            ],
+            "sentenceStartIndex": 0,
+            "sentenceLocalStartIndex": 0,
+            "sentenceTotal": 2,
+        }
+    )
+
+    assert spoken == [
+        (
+            "First sentence. Second sentence.",
+            ["First sentence.", "Second sentence."],
+        )
+    ]
+    assert widget._reader_state == "reading"
+
+
+def test_build_pdfjs_viewer_html_respects_reader_enabled_flag() -> None:
+    html_disabled = _build_pdfjs_viewer_html(
+        asset_base_url="http://127.0.0.1:9999",
+        pdf_key="k",
+        initial_state={},
+        pdf_url="http://127.0.0.1:9999/pdf/abc",
+        pdf_b64="",
+        pdf_title="paper.pdf",
+        reader_enabled=False,
+    )
+    assert '"readerEnabled": false' in html_disabled
 
 
 def test_build_web_context_menu_falls_back_to_view_menu() -> None:

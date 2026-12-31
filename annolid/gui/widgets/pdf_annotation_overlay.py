@@ -21,7 +21,6 @@ from annolid.gui.widgets.pdf_user_state import (
     deep_merge_pdf_state,
     delete_pdf_state,
     extract_keyword_highlight_state,
-    extract_reading_position,
     extract_stopped_reading_anchor,
     merge_incoming_pdf_user_state,
     normalize_reading_log_event,
@@ -334,11 +333,17 @@ class PdfAnnotationOverlayMixin:
         return groups, sentences
 
     def _has_selection(self) -> bool:
-        cursor = self.text_view.textCursor()
+        text_view = getattr(self, "text_view", None)
+        if text_view is None:
+            return False
+        cursor = text_view.textCursor()
         return bool(cursor and cursor.hasSelection())
 
     def _selected_text(self) -> str:
-        cursor = self.text_view.textCursor()
+        text_view = getattr(self, "text_view", None)
+        if text_view is None:
+            return ""
+        cursor = text_view.textCursor()
         if not cursor or not cursor.hasSelection():
             return ""
         return cursor.selectedText().replace("\u2029", "\n").strip()
@@ -643,10 +648,13 @@ class PdfAnnotationOverlayMixin:
             )
 
     def _request_speak_selection(self) -> None:
+        text_view = getattr(self, "text_view", None)
+        if text_view is None:
+            return
         text = self._selected_text()
         if not text:
             return
-        cursor = self.text_view.textCursor()
+        cursor = text_view.textCursor()
         if cursor and cursor.hasSelection():
             self._selection_anchor_start = cursor.selectionStart()
             self._selection_anchor_end = cursor.selectionEnd()
@@ -754,7 +762,7 @@ class PdfAnnotationOverlayMixin:
         duration_ms: int = 0,
         speech_segments: Optional[Sequence[tuple[int, int]]] = None,
     ) -> None:
-        self._stop_word_highlight()
+        self._stop_word_highlight(clear_web_highlight=False)
         global_idx = self._reader_chunk_base + index
         span_indices: list[int] = []
         if 0 <= global_idx < len(self._web_sentence_span_groups):
@@ -1003,12 +1011,17 @@ class PdfAnnotationOverlayMixin:
             self._apply_web_highlight()
 
     def _apply_text_highlight(self) -> None:
-        if self._selection_anchor_start is None or self._selection_anchor_end is None:
+        text_view = getattr(self, "text_view", None)
+        if (
+            text_view is None
+            or self._selection_anchor_start is None
+            or self._selection_anchor_end is None
+        ):
             return
-        cursor = self.text_view.textCursor()
+        cursor = text_view.textCursor()
         cursor.setPosition(self._selection_anchor_start)
         cursor.setPosition(self._selection_anchor_end, QtGui.QTextCursor.KeepAnchor)
-        self.text_view.setTextCursor(cursor)
+        text_view.setTextCursor(cursor)
 
     def _apply_web_highlight(self) -> None:
         if self._web_view is None:
@@ -1042,7 +1055,12 @@ class PdfAnnotationOverlayMixin:
         self._active_text_keyword_spans = []
         self._apply_idle_text_keyword_highlights()
 
-    def _stop_word_highlight(self, *, clear_text_selections: bool = True) -> None:
+    def _stop_word_highlight(
+        self,
+        *,
+        clear_text_selections: bool = True,
+        clear_web_highlight: bool = True,
+    ) -> None:
         timer = self._word_highlight_timer
         if timer is not None:
             try:
@@ -1058,15 +1076,22 @@ class PdfAnnotationOverlayMixin:
         self._word_highlight_active_idx = -1
         self._word_highlight_started_at = 0.0
         if clear_text_selections:
-            try:
-                self.text_view.setExtraSelections([])
-            except (AttributeError, RuntimeError) as exc:
-                logger.debug("Failed clearing text extra selections: %s", exc)
-        if self._web_view is not None and self._highlight_mode in {
-            "web",
-            "web-sentence",
-            "web-paragraph",
-        }:
+            text_view = getattr(self, "text_view", None)
+            if text_view is not None:
+                try:
+                    text_view.setExtraSelections([])
+                except (AttributeError, RuntimeError) as exc:
+                    logger.debug("Failed clearing text extra selections: %s", exc)
+        if (
+            clear_web_highlight
+            and self._web_view is not None
+            and self._highlight_mode
+            in {
+                "web",
+                "web-sentence",
+                "web-paragraph",
+            }
+        ):
             try:
                 self._web_view.page().runJavaScript(
                     "window.__annolidClearWordHighlight && window.__annolidClearWordHighlight()"
@@ -1153,13 +1178,16 @@ class PdfAnnotationOverlayMixin:
                 logger.debug("Failed highlighting web word index %s: %s", unit, exc)
 
     def _scroll_text_to_position(self, position: int) -> None:
+        text_view = getattr(self, "text_view", None)
+        if text_view is None:
+            return
         try:
-            cursor = self.text_view.textCursor()
+            cursor = text_view.textCursor()
             cursor.setPosition(position)
-            self.text_view.setTextCursor(cursor)
-            self.text_view.ensureCursorVisible()
+            text_view.setTextCursor(cursor)
+            text_view.ensureCursorVisible()
         except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
-            logger.debug("Failed scrolling fallback text view to %s: %s", position, exc)
+            logger.debug("Failed scrolling text view to %s: %s", position, exc)
 
     def _set_text_tts_highlight(
         self,
@@ -1169,8 +1197,11 @@ class PdfAnnotationOverlayMixin:
         keyword_spans: Sequence[tuple[int, int]] = (),
         active_word_is_keyword: bool = False,
     ) -> None:
+        text_view = getattr(self, "text_view", None)
+        if text_view is None:
+            return
         try:
-            doc = self.text_view.document()
+            doc = text_view.document()
             selections: list[QtWidgets.QTextEdit.ExtraSelection] = []
             # 0) Page-level persistent user keyword highlights
             if bool(getattr(self, "_keyword_highlighting_enabled", True)):
@@ -1256,9 +1287,10 @@ class PdfAnnotationOverlayMixin:
     def _split_text_range_into_words(
         self, start: int, end: int
     ) -> list[tuple[int, int]]:
-        if start >= end:
+        text_view = getattr(self, "text_view", None)
+        if start >= end or text_view is None:
             return []
-        doc = self.text_view.document()
+        doc = text_view.document()
         cursor = QtGui.QTextCursor(doc)
         cursor.setPosition(start)
         cursor.setPosition(end, QtGui.QTextCursor.KeepAnchor)
@@ -1291,7 +1323,7 @@ class PdfAnnotationOverlayMixin:
 
     # ---- Bookmarks -----------------------------------------------------------
     def _load_bookmarks_from_path(self, path: Path) -> None:
-        """Load outlines using PyMuPDF; only used for the embed plugin path."""
+        """Load document outlines; only used for the embed plugin path."""
         bookmarks = extract_pdf_outline(path)
         self._bookmarks = bookmarks
         try:
@@ -1310,27 +1342,6 @@ class PdfAnnotationOverlayMixin:
         return list(self._bookmarks)
 
     # ---- Persistent reader state (progress, marks, notes, reading log) -------
-    def _restore_pymupdf_reading_state(self) -> bool:
-        """Apply persisted reading state in PyMuPDF fallback mode.
-
-        Returns True if a specific zoom level was restored (so fit-to-width should be skipped).
-        """
-        page_count: Optional[int] = None
-        if self._doc is not None:
-            try:
-                page_count = int(self._doc.page_count)
-            except (AttributeError, TypeError, ValueError):
-                page_count = None
-        page_index, rotation, zoom_factor = extract_reading_position(
-            self._pdf_user_state, page_count=page_count
-        )
-        self._current_page = page_index
-        self._rotation = rotation
-        if zoom_factor is not None:
-            self._zoom = zoom_factor
-            return True
-        return False
-
     @staticmethod
     def _deep_merge_state(
         dst: dict[str, object], src: dict[str, object]
@@ -1517,7 +1528,7 @@ class PdfAnnotationOverlayMixin:
         self._record_stop_event()
 
     def go_to_anchor(self, page_num: int, offset_frac: float = 0.0) -> None:
-        """Jump to a page/position for both PDF.js and PyMuPDF fallback."""
+        """Jump to a page/position in PDF.js."""
         page_num = int(page_num)
         offset_frac = float(offset_frac or 0.0)
         offset_frac = max(0.0, min(1.0, offset_frac))
@@ -1533,17 +1544,6 @@ class PdfAnnotationOverlayMixin:
                     offset_frac,
                     exc,
                 )
-            return
-        if self._doc is None:
-            return
-        target_index = max(0, page_num - 1)
-        try:
-            target_index = min(target_index, int(self._doc.page_count) - 1)
-        except (AttributeError, TypeError, ValueError) as exc:
-            logger.debug("Failed clamping target page index to doc.page_count: %s", exc)
-        if target_index != self._current_page:
-            self._current_page = target_index
-            self._render_current_page()
 
     def activate_log_entry(self, entry: dict[str, object]) -> None:
         """Activate a reading log entry (jump + optional UI focus)."""
@@ -1667,8 +1667,9 @@ class PdfAnnotationOverlayMixin:
         if self._pdf_path is None:
             return
         page_num = int(self._current_page) + 1
+        text_view = getattr(self, "text_view", None)
         try:
-            selected = self.text_view.textCursor().selectedText()
+            selected = text_view.textCursor().selectedText() if text_view else ""
             snippet = (selected or "").replace("\u2029", "\n").strip()
         except (AttributeError, RuntimeError):
             snippet = ""

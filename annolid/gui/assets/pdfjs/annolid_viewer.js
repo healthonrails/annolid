@@ -35,6 +35,7 @@
       window.__annolidTts = {
         sentenceIndices: [],
         sentenceSlices: null,
+        sentenceRects: null,
         wordIndex: null,
         wordRects: null,
         keywordRects: null,
@@ -42,7 +43,6 @@
         lastPages: [],
         activeMeta: null,
         rafId: 0,
-        timerId: null,
         sessionId: 0,
       };
       window.__annolidKeywordConfig = {
@@ -52,6 +52,13 @@
       };
       window.__annolidMarks = { tool: "select", color: "#ffb300", size: 10, undo: [], drawing: null };
       window.__annolidReaderEnabled = window.__annolidReaderEnabled || false;
+      window.__annolidOcrAssistEnabled = window.__annolidOcrAssistEnabled !== false;
+      window.__annolidOcrPages = (window.__annolidOcrPages && typeof window.__annolidOcrPages === "object")
+        ? window.__annolidOcrPages
+        : {};
+      window.__annolidOcrRequestedPages = {};
+      window.__annolidPendingOcrRead = null;
+      window.__annolidPageKeywordRectsCache = {};
       window.__annolidParagraphsByPage = {};
       window.__annolidParagraphs = [];
       window.__annolidParagraphOffsets = {};
@@ -464,10 +471,17 @@
         if (e0 <= s0) return [];
 
         const pageRect = pageDiv.getBoundingClientRect();
-        // Fast path for exact full-span highlight
+        // Fast path for exact full-span highlight (or full OCR word ignoring trailing copy-space)
+        const cachedMeta = _annolidGetSpanMeta(spanIdx);
         if (s0 === 0 && e0 >= len) {
-          const fullMeta = _annolidGetSpanMeta(spanIdx);
-          return fullMeta ? [fullMeta] : [];
+          return cachedMeta ? [cachedMeta] : [];
+        }
+        if (cachedMeta && cachedMeta.isOcrBox) {
+          const trimmedFull = text.trim();
+          const trimmedSlice = text.slice(s0, e0).trim();
+          if (trimmedFull && trimmedSlice === trimmedFull) {
+            return [cachedMeta];
+          }
         }
 
         // Exact DOM Range measurement across text nodes inside the span.
@@ -526,8 +540,26 @@
         }];
       }
 
+      function _annolidInvalidatePageKeywordCache(pageNum) {
+        if (!window.__annolidPageKeywordRectsCache) {
+          window.__annolidPageKeywordRectsCache = {};
+          return;
+        }
+        if (pageNum == null) {
+          window.__annolidPageKeywordRectsCache = {};
+        } else {
+          delete window.__annolidPageKeywordRectsCache[String(pageNum)];
+        }
+      }
+
       function _annolidCollectPageKeywordRects(pageNum, keywords) {
         if (!keywords || !keywords.length || typeof _speech.findKeywordRanges !== "function") return [];
+        const cacheKey = keywords.map((k) => String(k || "").toLowerCase()).join("\u0001");
+        const cacheMap = window.__annolidPageKeywordRectsCache || (window.__annolidPageKeywordRectsCache = {});
+        const cached = cacheMap[String(pageNum)];
+        if (cached && cached.key === cacheKey) {
+          return cached.rects;
+        }
         const state = window.__annolidPages && window.__annolidPages[String(pageNum)];
         if (!state || !state.pageDiv) return [];
         const spanEls = state.pageDiv.querySelectorAll(".textLayer span");
@@ -545,40 +577,31 @@
             for (let r = 0; r < subRects.length; r++) rects.push(subRects[r]);
           }
         }
+        cacheMap[String(pageNum)] = { key: cacheKey, rects };
         return rects;
       }
 
       function _annolidBuildSentenceWordModel(spanSlices, sentenceText, keywords, autoKeywords) {
         const nodes = window.__annolidSpans || [];
         const slices = Array.isArray(spanSlices) ? spanSlices : [];
-        const segments = [];
-        let combined = "";
+        const sliceInputs = [];
         for (let i = 0; i < slices.length; i++) {
           const sl = slices[i];
           if (!sl || !Number.isInteger(sl.idx)) continue;
           const node = nodes[sl.idx];
           if (!node) continue;
-          const raw = String(node.textContent || "");
-          const s0 = Math.max(0, Math.min(raw.length, parseInt(sl.startOffset || 0, 10) || 0));
-          const e0 = (sl.endOffset == null)
-            ? raw.length
-            : Math.max(s0, Math.min(raw.length, parseInt(sl.endOffset, 10) || 0));
-          const sub = raw.slice(s0, e0);
-          if (!sub.trim()) continue;
-          let sep = "";
-          if (combined) {
-            const prev = combined[combined.length - 1] || "";
-            const next = sub[0] || "";
-            const isCjkLikeFn = _speech.isCjkLike || (() => false);
-            if (!/\s/.test(prev) && !/\s/.test(next) && !(isCjkLikeFn(prev) && isCjkLikeFn(next))) {
-              sep = " ";
-            }
-          }
-          const cStart = combined.length + sep.length;
-          combined += sep + sub;
-          const cEnd = combined.length;
-          segments.push({ idx: sl.idx, rawStart: s0, rawEnd: e0, cStart, cEnd });
+          sliceInputs.push({
+            idx: sl.idx,
+            rawText: String(node.textContent || ""),
+            startOffset: sl.startOffset,
+            endOffset: sl.endOffset,
+          });
         }
+
+        const joined = (typeof _speech.buildJoinedSpanModel === "function")
+          ? _speech.buildJoinedSpanModel(sliceInputs)
+          : null;
+        const combined = joined ? joined.combined : "";
 
         const effectiveKeywords = (typeof _speech.parseKeywords === "function")
           ? _speech.parseKeywords(keywords || [])
@@ -594,20 +617,23 @@
         }
 
         function mapCombinedRangeToRects(rangeStart, rangeEnd) {
+          if (!joined) return [];
+          const mappedSlices = joined.mapRangeToSpanSlices(rangeStart, rangeEnd);
           const rects = [];
-          for (let i = 0; i < segments.length; i++) {
-            const seg = segments[i];
-            if (seg.cEnd <= rangeStart || seg.cStart >= rangeEnd) continue;
-            const localS = Math.max(0, rangeStart - seg.cStart);
-            const localE = Math.min(seg.cEnd - seg.cStart, rangeEnd - seg.cStart);
-            const subRects = _annolidGetSpanSubRangeRects(
-              seg.idx,
-              seg.rawStart + localS,
-              seg.rawStart + localE,
-            );
+          for (let i = 0; i < mappedSlices.length; i++) {
+            const ms = mappedSlices[i];
+            const subRects = _annolidGetSpanSubRangeRects(ms.idx, ms.startOffset, ms.endOffset);
             for (let r = 0; r < subRects.length; r++) rects.push(subRects[r]);
           }
           return rects;
+        }
+
+        const sentenceRects = [];
+        for (let i = 0; i < slices.length; i++) {
+          const sl = slices[i];
+          if (!sl || !Number.isInteger(sl.idx)) continue;
+          const rects = _annolidGetSpanSubRangeRects(sl.idx, sl.startOffset, sl.endOffset);
+          for (let r = 0; r < rects.length; r++) sentenceRects.push(rects[r]);
         }
 
         const kwRanges = (effectiveKeywords.length && typeof _speech.findKeywordRanges === "function")
@@ -630,18 +656,20 @@
           wordTokens.push({
             text: tok.text,
             weight: tok.weight,
+            baseWeight: tok.baseWeight != null ? tok.baseWeight : tok.weight,
             isKeyword: !!tok.isKeyword,
             pauseStrength: Number(tok.pauseStrength) || 0,
             rects,
           });
         }
-        return { keywordRects, wordTokens, effectiveKeywords };
+        return { sentenceRects, keywordRects, wordTokens, effectiveKeywords };
       }
 
       function _annolidRenderTts() {
         const tts = _annolidEnsureTtsState();
         const sentence = tts.sentenceIndices || [];
         const sentenceSlices = Array.isArray(tts.sentenceSlices) ? tts.sentenceSlices : null;
+        const cachedSentenceRects = Array.isArray(tts.sentenceRects) ? tts.sentenceRects : null;
         const wordIndex = (tts.wordIndex === 0 || tts.wordIndex) ? tts.wordIndex : null;
         const wordRects = Array.isArray(tts.wordRects) ? tts.wordRects : null;
         const keywordRects = Array.isArray(tts.keywordRects) ? tts.keywordRects : null;
@@ -660,7 +688,7 @@
           return pagesToDraw[key];
         }
 
-        // Persistent user keyword highlights across rendered pages
+        // Persistent user keyword highlights across rendered pages (cached per page)
         if (persistentKeywords.length) {
           const allPages = window.__annolidPages || {};
           const renderedKeys = Object.keys(allPages);
@@ -677,8 +705,13 @@
           }
         }
 
-        // Sentence highlight rects (prefer exact sub-span slices when available)
-        if (sentenceSlices && sentenceSlices.length) {
+        // Sentence highlight rects (prefer precomputed rects to avoid per-tick layout thrash)
+        if (cachedSentenceRects && cachedSentenceRects.length) {
+          for (let i = 0; i < cachedSentenceRects.length; i++) {
+            const r = cachedSentenceRects[i];
+            if (r && r.pageNum) ensurePageEntry(r.pageNum).sentence.push(r);
+          }
+        } else if (sentenceSlices && sentenceSlices.length) {
           for (let i = 0; i < sentenceSlices.length; i++) {
             const sl = sentenceSlices[i];
             const rects = _annolidGetSpanSubRangeRects(sl.idx, sl.startOffset, sl.endOffset);
@@ -746,6 +779,7 @@
           // 1) Active spoken sentence (soft warm yellow)
           if (entry.sentence.length) {
             ctx.save();
+            ctx.globalCompositeOperation = "multiply";
             ctx.fillStyle = "rgba(255, 214, 79, 0.24)";
             for (let i = 0; i < entry.sentence.length; i++) {
               const r = entry.sentence[i];
@@ -765,6 +799,7 @@
           // 2) Matched keywords in active sentence (crisp cyan/teal highlight + underline)
           if (entry.keywords.length) {
             ctx.save();
+            ctx.globalCompositeOperation = "multiply";
             ctx.fillStyle = "rgba(38, 198, 218, 0.34)";
             ctx.strokeStyle = "rgba(0, 131, 143, 0.88)";
             ctx.lineWidth = 1.8;
@@ -790,6 +825,7 @@
           // 3) Currently spoken word (vivid amber, or high-contrast spotlight if it is a keyword!)
           if (entry.word.length) {
             ctx.save();
+            ctx.globalCompositeOperation = "multiply";
             ctx.fillStyle = activeIsKeyword ? "rgba(255, 87, 34, 0.56)" : "rgba(255, 145, 0, 0.50)";
             ctx.strokeStyle = activeIsKeyword ? "rgba(230, 57, 0, 0.95)" : "rgba(230, 110, 0, 0.72)";
             ctx.lineWidth = activeIsKeyword ? 2.0 : 1.2;
@@ -909,6 +945,7 @@
         tts.activeIsKeyword = false;
 
         const model = _annolidBuildSentenceWordModel(slices, sentenceText, keywords, autoKw);
+        tts.sentenceRects = model.sentenceRects || null;
         tts.keywordRects = kwEnabled ? model.keywordRects : null;
         _annolidRenderTts();
 
@@ -932,6 +969,7 @@
           enabled: cfg.enabled !== false,
           autoKeywords: !!cfg.autoKeywords,
         };
+        _annolidInvalidatePageKeywordCache(null);
         const tts = _annolidEnsureTtsState();
         if (tts.sentenceSlices && tts.sentenceSlices.length) {
           const meta = tts.activeMeta || {};
@@ -941,6 +979,7 @@
             window.__annolidKeywordConfig.enabled ? window.__annolidKeywordConfig.keywords : [],
             window.__annolidKeywordConfig.enabled && window.__annolidKeywordConfig.autoKeywords,
           );
+          tts.sentenceRects = model.sentenceRects || null;
           tts.keywordRects = window.__annolidKeywordConfig.enabled ? model.keywordRects : null;
         }
         _annolidRenderTts();
@@ -1035,6 +1074,7 @@
         const tts = _annolidEnsureTtsState();
         tts.sentenceIndices = [];
         tts.sentenceSlices = null;
+        tts.sentenceRects = null;
         tts.keywordRects = null;
         tts.activeMeta = null;
         _annolidRenderTts();
@@ -1052,6 +1092,7 @@
         const tts = _annolidEnsureTtsState();
         tts.sentenceIndices = [];
         tts.sentenceSlices = null;
+        tts.sentenceRects = null;
         tts.wordIndex = null;
         tts.wordRects = null;
         tts.keywordRects = null;
@@ -1064,6 +1105,7 @@
         const tts = _annolidEnsureTtsState();
         tts.sentenceIndices = (indices && indices.length) ? indices : [];
         tts.sentenceSlices = null;
+        tts.sentenceRects = null;
         tts.wordIndex = null;
         tts.wordRects = null;
         tts.keywordRects = null;
@@ -1904,19 +1946,37 @@
         spans.forEach((span) => {
           const text = _annolidNormalizeText(span.textContent || "");
           if (!text) return;
-          const rect = span.getBoundingClientRect();
           const idx = parseInt(span.dataset.annolidIndex || "-1", 10);
-          entries.push({
-            idx,
-            text,
-            x: rect.left - pageRect.left,
-            y: rect.top - pageRect.top,
-            w: rect.width,
-            h: rect.height,
-          });
+          const cachedMeta = (idx >= 0 && window.__annolidSpanMeta) ? window.__annolidSpanMeta[idx] : null;
+          let x, y, w, h;
+          if (cachedMeta && cachedMeta.isOcrBox && isFinite(cachedMeta.w) && cachedMeta.w > 0) {
+            x = cachedMeta.x;
+            y = cachedMeta.y;
+            w = cachedMeta.w;
+            h = cachedMeta.h;
+          } else {
+            const rect = span.getBoundingClientRect();
+            x = rect.left - pageRect.left;
+            y = rect.top - pageRect.top;
+            w = rect.width;
+            h = rect.height;
+          }
+          const entry = { idx, text, x, y, w, h };
+          if (span.dataset && span.dataset.annolidOcrLine != null && span.dataset.annolidOcrLine !== "") {
+            const lid = parseInt(span.dataset.annolidOcrLine, 10);
+            if (!Number.isNaN(lid) && lid >= 0) entry.ocrLineId = lid;
+          }
+          if (span.dataset && span.dataset.annolidOcrBlock != null && span.dataset.annolidOcrBlock !== "") {
+            const bid = parseInt(span.dataset.annolidOcrBlock, 10);
+            if (!Number.isNaN(bid) && bid >= 0) entry.ocrBlockId = bid;
+          }
+          if (span.dataset && span.dataset.annolidOcrClass) {
+            entry.layoutClass = String(span.dataset.annolidOcrClass);
+          }
+          entries.push(entry);
         });
         if (!entries.length) return [];
-        const pageWidth = Math.max(1, pageRect.width || 1);
+        const pageWidth = Math.max(1, pageRect.width || state.width || 1);
         // Build lines first, then partition into top wide band, columns, and bottom wide band.
         const rawLines = _annolidBuildLinesFromEntries(entries);
         const colLines = _annolidGroupLinesIntoColumns(rawLines, pageWidth);
@@ -2055,7 +2115,50 @@
 
       async function _annolidBuildTextParagraphsForPage(pageNum) {
         if (!window.__annolidPdf) return;
-        if (window.__annolidParagraphsByPage[String(pageNum)]) return;
+        const existing = window.__annolidParagraphsByPage[String(pageNum)];
+        if (existing && existing.length) return;
+        // Prefer cached OCR lines when present for unrendered pages.
+        const ocrPage = window.__annolidOcrPages && window.__annolidOcrPages[String(pageNum)];
+        if (ocrPage && Array.isArray(ocrPage.lines) && ocrPage.lines.length) {
+          const normLines = [];
+          for (let i = 0; i < ocrPage.lines.length; i++) {
+            const ln = ocrPage.lines[i];
+            if (!ln || !Array.isArray(ln.bbox) || ln.bbox.length < 4) continue;
+            const text = _annolidNormalizeText(ln.text || "");
+            if (!text) continue;
+            const xMin = Number(ln.bbox[0]) * 1000;
+            const yMin = Number(ln.bbox[1]) * 1000;
+            const xMax = Number(ln.bbox[2]) * 1000;
+            const yMax = Number(ln.bbox[3]) * 1000;
+            normLines.push({
+              text,
+              spans: [],
+              xMin,
+              yMin,
+              xMax,
+              yMax,
+              yCenter: (yMin + yMax) * 0.5,
+              h: Math.max(1, yMax - yMin),
+              ocrLineId: ln.lineId != null ? Number(ln.lineId) : i,
+              ocrBlockId: ln.blockId != null ? Number(ln.blockId) : null,
+              layoutClass: ln.layoutClass || "",
+            });
+          }
+          if (normLines.length) {
+            const colGroups = (typeof _speech.groupLinesIntoColumns === "function")
+              ? _speech.groupLinesIntoColumns(normLines, 1000, true)
+              : [normLines];
+            const paragraphs = [];
+            for (let g = 0; g < colGroups.length; g++) {
+              const groupParas = (typeof _speech.linesToParagraphs === "function")
+                ? _speech.linesToParagraphs(colGroups[g], pageNum, true)
+                : [];
+              for (let k = 0; k < groupParas.length; k++) paragraphs.push(groupParas[k]);
+            }
+            window.__annolidParagraphsByPage[String(pageNum)] = paragraphs;
+            return;
+          }
+        }
         const page = await window.__annolidPdf.getPage(pageNum);
         const textContent = await page.getTextContent();
         const viewport1 = page.getViewport({ scale: 1, rotation: 0 });
@@ -2076,7 +2179,8 @@
       async function _annolidEnsureParagraphsFrom(pageNum) {
         const totalPages = window.__annolidTotalPages || 0;
         for (let p = pageNum; p <= totalPages; p++) {
-          if (!window.__annolidParagraphsByPage[String(p)]) {
+          const existing = window.__annolidParagraphsByPage[String(p)];
+          if (!existing || !existing.length) {
             await _annolidBuildTextParagraphsForPage(p);
             await new Promise(r => setTimeout(r, 0));
           }
@@ -3714,9 +3818,164 @@
       window.__annolidRequestSaveUserState = _annolidRequestSaveUserState;
       window.addEventListener("beforeunload", () => _annolidFlushSaveUserState());
 
+      function _annolidBuildSentencesPayload(remaining, defaultPageNum, targetOpts) {
+        const opts = targetOpts || {};
+        const targetSpanIdx = (opts.targetSpanIdx != null && Number.isInteger(opts.targetSpanIdx) && opts.targetSpanIdx >= 0)
+          ? opts.targetSpanIdx
+          : null;
+        const selSpanIdx = (opts.selSpanIdx != null) ? Number(opts.selSpanIdx) : -1;
+        const selOffsetIsChar = !!opts.selOffsetIsChar;
+        const selCharOffset = parseInt(opts.selCharOffset || 0, 10) || 0;
+        const selectedText = String(opts.selectedText || "");
+
+        const sentences = [];
+        let sentenceCursor = 0;
+        let startSentenceIdx = 0;
+        const splitFallback = (text) => {
+          const normalized = _annolidNormalizeText(text || "");
+          if (!normalized) return [];
+          const out = [];
+          const ranges = (typeof window.__annolidSplitTextIntoSentenceRanges === "function")
+            ? (window.__annolidSplitTextIntoSentenceRanges(normalized) || [])
+            : [];
+          for (const r of ranges) {
+            const seg = _annolidNormalizeText(normalized.slice(r[0], r[1]));
+            if (seg) out.push(seg);
+          }
+          return out.length ? out : [normalized];
+        };
+
+        remaining.forEach((p, idx) => {
+          const isTargetParagraph = (idx === 0);
+          const paraSentences = [];
+          if (typeof window.__annolidSplitParagraphIntoSentences === "function") {
+            const splits = window.__annolidSplitParagraphIntoSentences(p) || [];
+            if (splits.length) {
+              splits.forEach((s) => paraSentences.push(s));
+            }
+          }
+          const pageForPara = (parseInt(p.pageNum || p.page || 0, 10) || defaultPageNum);
+          if (!paraSentences.length) {
+            const segs = splitFallback(p.text || "");
+            if (segs.length) {
+              segs.forEach((seg) => {
+                paraSentences.push({ text: seg, spans: [], pageNum: pageForPara });
+              });
+            }
+          }
+          if (!paraSentences.length) {
+            paraSentences.push({ text: p.text || "", spans: [], pageNum: pageForPara });
+          }
+
+          if (isTargetParagraph && paraSentences.length && targetSpanIdx != null) {
+            let matched = -1;
+            // First prefer an exact slice offset match (handles multi-sentence single spans).
+            if (selOffsetIsChar && selSpanIdx === targetSpanIdx) {
+              for (let i = 0; i < paraSentences.length; i++) {
+                const slices = Array.isArray(paraSentences[i].spanSlices) ? paraSentences[i].spanSlices : [];
+                const hit = slices.some((sl) => (
+                  sl &&
+                  sl.idx === targetSpanIdx &&
+                  selCharOffset >= (parseInt(sl.startOffset || 0, 10) || 0) &&
+                  (sl.endOffset == null || selCharOffset <= (parseInt(sl.endOffset, 10) || 0))
+                ));
+                if (hit) {
+                  matched = i;
+                  break;
+                }
+              }
+            }
+            if (matched < 0) {
+              for (let i = 0; i < paraSentences.length; i++) {
+                const spans = Array.isArray(paraSentences[i].spans) ? paraSentences[i].spans : [];
+                if (spans.indexOf(targetSpanIdx) >= 0) {
+                  matched = i;
+                  break;
+                }
+              }
+            }
+            startSentenceIdx = sentenceCursor + Math.max(0, matched);
+          }
+
+          paraSentences.forEach((s) => sentences.push(s));
+          sentenceCursor += paraSentences.length;
+        });
+
+        const totalSentences = sentences.length;
+        if (startSentenceIdx < 0 || startSentenceIdx >= totalSentences) {
+          startSentenceIdx = 0;
+        }
+        // Start from the clicked word within the starting sentence when possible.
+        if (totalSentences && targetSpanIdx != null) {
+          try {
+            const startSentence = sentences[startSentenceIdx];
+            const spans = Array.isArray(startSentence.spans) ? startSentence.spans : [];
+            const pos = spans.indexOf(targetSpanIdx);
+            if (pos >= 0) {
+              const nodes = window.__annolidSpans || [];
+              const trimmedSpans = spans.slice(pos);
+              const origSlices = Array.isArray(startSentence.spanSlices)
+                ? startSentence.spanSlices.slice(pos)
+                : null;
+              const trimmedInputs = [];
+              const trimmedSlices = [];
+              for (let i = 0; i < trimmedSpans.length; i++) {
+                const spanIndex = trimmedSpans[i];
+                const node = nodes[spanIndex];
+                if (!node) continue;
+                const fullRaw = String(node.textContent || "");
+                const baseSlice = (origSlices && origSlices[i]) ? origSlices[i] : null;
+                let sliceStart = baseSlice ? (parseInt(baseSlice.startOffset || 0, 10) || 0) : 0;
+                const sliceEnd = (baseSlice && baseSlice.endOffset != null)
+                  ? Math.min(fullRaw.length, parseInt(baseSlice.endOffset, 10) || fullRaw.length)
+                  : fullRaw.length;
+                if (i === 0) {
+                  let cut = (selSpanIdx === targetSpanIdx && selOffsetIsChar)
+                    ? selCharOffset
+                    : sliceStart;
+                  if ((!selOffsetIsChar || cut >= sliceEnd) && selectedText) {
+                    const idx2 = fullRaw.toLowerCase().indexOf(selectedText.toLowerCase(), sliceStart);
+                    if (idx2 >= 0 && idx2 < sliceEnd) cut = idx2;
+                  }
+                  sliceStart = Math.max(sliceStart, Math.min(sliceEnd, cut));
+                }
+                if (sliceEnd > sliceStart && fullRaw.slice(sliceStart, sliceEnd).trim()) {
+                  trimmedInputs.push({
+                    idx: spanIndex,
+                    rawText: fullRaw,
+                    startOffset: sliceStart,
+                    endOffset: sliceEnd,
+                  });
+                  trimmedSlices.push({
+                    idx: spanIndex,
+                    startOffset: sliceStart,
+                    endOffset: sliceEnd,
+                  });
+                }
+              }
+              const joined = (typeof _speech.buildJoinedSpanModel === "function")
+                ? _speech.buildJoinedSpanModel(trimmedInputs)
+                : null;
+              const rebuilt = joined
+                ? _annolidNormalizeText(joined.combined)
+                : _annolidNormalizeText(
+                    trimmedInputs.map((x) => x.rawText.slice(x.startOffset, x.endOffset)).join(" ")
+                  );
+              if (rebuilt) {
+                startSentence.text = rebuilt;
+                startSentence.spans = trimmedSlices.length ? trimmedSlices.map((s) => s.idx) : trimmedSpans;
+                startSentence.spanSlices = trimmedSlices.length ? trimmedSlices : null;
+              }
+            }
+          } catch (e) { }
+        }
+        return { sentences, startSentenceIdx, totalSentences };
+      }
+
       window.__annolidStartReaderAtAnchor = async function (pageNum, offsetFrac) {
         try {
-          if (!window.__annolidBridge || typeof window.__annolidBridge.onParagraphClicked !== "function") return false;
+          const bridge = window.__annolidBridge || (await _annolidWaitForBridge(900));
+          if (!bridge || typeof bridge.onParagraphClicked !== "function") return false;
           const target = Math.max(1, Math.min(total, parseInt(pageNum, 10) || 1));
           const frac = isFinite(offsetFrac) ? Math.max(0, Math.min(1, offsetFrac)) : 0;
           if (window.__annolidScrollToAnchor) {
@@ -3752,10 +4011,15 @@
           }));
           if (!remaining.length) return false;
 
-          window.__annolidBridge.onParagraphClicked({
+          const built = _annolidBuildSentencesPayload(remaining, target, {});
+          bridge.onParagraphClicked({
             startIndex,
             total: window.__annolidParagraphTotal || (startIndex + remaining.length),
             paragraphs: remaining,
+            sentences: built.sentences,
+            sentenceStartIndex: 0,
+            sentenceLocalStartIndex: built.startSentenceIdx,
+            sentenceTotal: built.totalSentences,
           });
           return true;
         } catch (e) {
@@ -4177,7 +4441,7 @@
         return !!container.querySelector(`.page[data-page-number="${n}"]`);
       }
 
-      function _annolidResetContainerForJump(startPage) {
+      function _annolidResetRenderedState(startPage) {
         if (!container) return;
         renderEpoch += 1;
         renderChain = Promise.resolve();
@@ -4193,6 +4457,7 @@
         window.__annolidParagraphOffsets = {};
         window.__annolidParagraphTotal = 0;
         window.__annolidParagraphs = [];
+        _annolidInvalidatePageKeywordCache(null);
         renderFailureCounts = {};
         const pages = window.__annolidPages || {};
         Object.keys(pages).forEach((key) => {
@@ -4207,6 +4472,10 @@
           state.markCanvas = null;
           state.markCtx = null;
         });
+      }
+
+      function _annolidResetContainerForJump(startPage) {
+        _annolidResetRenderedState(startPage);
       }
 
       async function _annolidEnsurePageAvailable(pageNum) {
@@ -4257,6 +4526,9 @@
           const wanted = _annolidNormalizeText(text || "");
           if (!wanted) return;
           await _annolidEnsureRenderedThrough(p);
+          if (opts.sessionId != null && _annolidEnsureTtsState().sessionId !== Number(opts.sessionId)) {
+            return;
+          }
           const paras = _annolidBuildParagraphsForPage(p) || [];
           if (!paras.length) return;
 
@@ -4305,6 +4577,9 @@
           }
 
           await _annolidEnsureRenderedThrough(p);
+          if (opts.sessionId != null && _annolidEnsureTtsState().sessionId !== Number(opts.sessionId)) {
+            return;
+          }
           const paras = _annolidBuildParagraphsForPage(p) || [];
           if (!paras.length) {
             if (currentPage !== p) scrollPageFallback();
@@ -4388,34 +4663,7 @@
           scale = clamped;
           rotation = targetRotation;
 
-          renderEpoch += 1;
-          renderChain = Promise.resolve();
-          nextPage = 1;
-          container.innerHTML = "";
-          window.__annolidSpans = [];
-          window.__annolidSpanCounter = 0;
-          window.__annolidSpanMeta = {};
-          window.__annolidLinkTargets = {};
-          window.__annolidLinkTargetCounter = 0;
-          window.__annolidRenderedPages = 0;
-          const pages = window.__annolidPages || {};
-          Object.keys(pages).forEach((key) => {
-            const state = pages[key];
-            if (!state) return;
-            state.pageDiv = null;
-            state.width = 0;
-            state.height = 0;
-            state.dpr = 1;
-            state.ttsCanvas = null;
-            state.ttsCtx = null;
-            state.markCanvas = null;
-            state.markCtx = null;
-          });
-          window.__annolidParagraphsByPage = {};
-          window.__annolidParagraphOffsets = {};
-          window.__annolidParagraphTotal = 0;
-          window.__annolidParagraphs = [];
-          renderFailureCounts = {};
+          _annolidResetRenderedState(1);
 
           _annolidUpdateNavState();
           await _annolidEnsureRenderedThrough(anchor.pageNum);
@@ -4514,10 +4762,380 @@
       if (rotateBtn) rotateBtn.addEventListener("click", () => _annolidRerenderAll(scale, rotation + 90));
       if (printBtn) printBtn.addEventListener("click", () => _annolidPrintPdf().catch(() => { }));
       _annolidUpdateNavState();
+      // ---- OCR-assisted text layer & accurate word/sentence highlighting ----
+      let _annolidMeasureCtx = null;
+      function _annolidMeasureTextWidth(text, fontSizePx, fontFamily) {
+        try {
+          if (!_annolidMeasureCtx) {
+            const c = document.createElement("canvas");
+            _annolidMeasureCtx = c.getContext("2d");
+          }
+          if (!_annolidMeasureCtx) return 0;
+          _annolidMeasureCtx.font = `${Math.max(4, fontSizePx)}px ${fontFamily || "sans-serif"}`;
+          return Number(_annolidMeasureCtx.measureText(String(text || "")).width) || 0;
+        } catch (e) {
+          return 0;
+        }
+      }
+
+      function _annolidRetireTextLayerSpans(textLayerDiv) {
+        if (!textLayerDiv) return;
+        const oldSpans = textLayerDiv.querySelectorAll("span");
+        for (let i = 0; i < oldSpans.length; i++) {
+          const idx = parseInt(
+            (oldSpans[i].dataset && oldSpans[i].dataset.annolidIndex) || "-1",
+            10,
+          );
+          if (idx >= 0) {
+            if (window.__annolidSpans) window.__annolidSpans[idx] = null;
+            if (window.__annolidSpanMeta) delete window.__annolidSpanMeta[idx];
+          }
+        }
+        textLayerDiv.innerHTML = "";
+      }
+
+      function _annolidRenderOcrTextLayer(pageNum, page, viewport, textLayerDiv, ocrPayload) {
+        if (!textLayerDiv || !ocrPayload || !Array.isArray(ocrPayload.lines)) return 0;
+        _annolidRetireTextLayerSpans(textLayerDiv);
+
+        const vp0 = page.getViewport({ scale: 1, rotation: 0 });
+        const pageW0 = Math.max(1, Number(vp0.width) || 1);
+        const pageH0 = Math.max(1, Number(vp0.height) || 1);
+        const viewRot = _annolidNormalizeRotation(rotation);
+
+        function normBoxToViewportRect(bbox) {
+          if (!Array.isArray(bbox) || bbox.length < 4) return null;
+          const nx0 = Math.max(0, Math.min(1, Number(bbox[0]) || 0));
+          const ny0 = Math.max(0, Math.min(1, Number(bbox[1]) || 0));
+          const nx1 = Math.max(nx0, Math.min(1, Number(bbox[2]) || 0));
+          const ny1 = Math.max(ny0, Math.min(1, Number(bbox[3]) || 0));
+          if (nx1 <= nx0 || ny1 <= ny0) return null;
+          try {
+            const p0 = vp0.convertToPdfPoint(nx0 * pageW0, ny0 * pageH0);
+            const p1 = vp0.convertToPdfPoint(nx1 * pageW0, ny1 * pageH0);
+            const vr = viewport.convertToViewportRectangle([p0[0], p0[1], p1[0], p1[1]]);
+            const x = Math.min(vr[0], vr[2]);
+            const y = Math.min(vr[1], vr[3]);
+            const w = Math.abs(vr[2] - vr[0]);
+            const h = Math.abs(vr[3] - vr[1]);
+            if (isFinite(x) && isFinite(y) && w > 0.5 && h > 0.5) {
+              return { x, y, w, h };
+            }
+          } catch (e) { }
+          return {
+            x: nx0 * viewport.width,
+            y: ny0 * viewport.height,
+            w: Math.max(1, (nx1 - nx0) * viewport.width),
+            h: Math.max(1, (ny1 - ny0) * viewport.height),
+          };
+        }
+
+        const frag = document.createDocumentFragment();
+        let created = 0;
+        const lines = ocrPayload.lines;
+        for (let li = 0; li < lines.length; li++) {
+          const line = lines[li];
+          if (!line) continue;
+          const lineId = (line.lineId != null) ? Number(line.lineId) : li;
+          const blockId = (line.blockId != null) ? Number(line.blockId) : null;
+          const layoutClass = String(line.layoutClass || "");
+          const rawWords = (Array.isArray(line.words) && line.words.length)
+            ? line.words
+            : [{ text: line.text || "", bbox: line.bbox }];
+
+          for (let wi = 0; wi < rawWords.length; wi++) {
+            const wEntry = rawWords[wi];
+            const wordText = String((wEntry && wEntry.text) || "").trim();
+            if (!wordText) continue;
+            const rect = normBoxToViewportRect((wEntry && wEntry.bbox) || line.bbox);
+            if (!rect) continue;
+
+            const span = document.createElement("span");
+            const idx = window.__annolidSpanCounter || 0;
+            window.__annolidSpanCounter = idx + 1;
+            const isLastWord = (wi === rawWords.length - 1);
+            // Append single trailing space for smooth copy-paste while keeping exact
+            // unpadded pixel geometry in window.__annolidSpanMeta[idx].
+            span.textContent = isLastWord ? wordText : (wordText + " ");
+            span.dataset.annolidIndex = String(idx);
+            span.dataset.annolidOcr = "1";
+            span.dataset.annolidOcrLine = String(lineId);
+            if (blockId != null && !Number.isNaN(blockId)) {
+              span.dataset.annolidOcrBlock = String(blockId);
+            }
+            if (layoutClass) {
+              span.dataset.annolidOcrClass = layoutClass;
+            }
+
+            const fontSizePx = Math.max(6, Math.min(96, ((viewRot % 180) ? rect.w : rect.h) * 0.86));
+            span.style.left = rect.x + "px";
+            span.style.top = rect.y + "px";
+            span.style.height = rect.h + "px";
+            span.style.fontSize = fontSizePx.toFixed(2) + "px";
+            span.style.lineHeight = "1";
+            span.style.fontFamily = "sans-serif";
+            const naturalW = _annolidMeasureTextWidth(wordText, fontSizePx, "sans-serif");
+            const targetLen = (viewRot % 180) ? rect.h : rect.w;
+            if (naturalW > 0.5 && targetLen > 0.5) {
+              const sx = Math.max(0.2, Math.min(6.0, targetLen / naturalW));
+              span.style.transform = (viewRot % 360)
+                ? `rotate(${viewRot}deg) scaleX(${sx.toFixed(4)})`
+                : `scaleX(${sx.toFixed(4)})`;
+            } else if (viewRot % 360) {
+              span.style.transform = `rotate(${viewRot}deg)`;
+            }
+
+            window.__annolidSpans[idx] = span;
+            window.__annolidSpanMeta[idx] = {
+              pageNum,
+              x: rect.x,
+              y: rect.y,
+              w: rect.w,
+              h: rect.h,
+              isOcrBox: true,
+            };
+            frag.appendChild(span);
+            created += 1;
+          }
+        }
+        textLayerDiv.appendChild(frag);
+        return created;
+      }
+
+      async function _annolidCapturePageForOcr(pageNum, opts) {
+        try {
+          const options = opts || {};
+          const p = Math.max(1, Math.min(total, parseInt(pageNum, 10) || 1));
+          const force = !!options.force;
+          if (!force && window.__annolidOcrRequestedPages && window.__annolidOcrRequestedPages[String(p)]) {
+            return false;
+          }
+          const bridge = window.__annolidBridge || (await _annolidWaitForBridge(900));
+          if (!bridge || typeof bridge.requestPageOcr !== "function") return false;
+
+          if (!window.__annolidOcrRequestedPages) window.__annolidOcrRequestedPages = {};
+          window.__annolidOcrRequestedPages[String(p)] = true;
+
+          const page = await pdf.getPage(p);
+          const baseVp = page.getViewport({ scale: 1, rotation: 0 });
+          const maxDim = Math.max(1, baseVp.width || 1, baseVp.height || 1);
+          // Target ~180 DPI (2.5x of 72pt) bounded to <= 2400px longest side for crisp OCR + fast IPC.
+          const targetScale = Math.max(1.25, Math.min(2.5, 2400 / maxDim));
+          const ocrVp = page.getViewport({ scale: targetScale, rotation: 0 });
+          const offscreen = document.createElement("canvas");
+          offscreen.width = Math.max(1, Math.round(ocrVp.width));
+          offscreen.height = Math.max(1, Math.round(ocrVp.height));
+          const octx = offscreen.getContext("2d");
+          if (!octx) return false;
+          octx.fillStyle = "#ffffff";
+          octx.fillRect(0, 0, offscreen.width, offscreen.height);
+          await page.render({ canvasContext: octx, viewport: ocrVp }).promise;
+          const imageDataUrl = offscreen.toDataURL("image/jpeg", 0.92);
+          bridge.requestPageOcr({
+            pdfKey: annolidPdfKey || "",
+            pageNum: p,
+            imageDataUrl,
+            force,
+            reason: String(options.reason || ""),
+            autoRead: !!options.autoRead,
+          });
+          return true;
+        } catch (e) {
+          if (window.__annolidOcrRequestedPages) {
+            delete window.__annolidOcrRequestedPages[String(pageNum)];
+          }
+          if (window.__annolidPendingOcrRead && window.__annolidPendingOcrRead.pageNum === (parseInt(pageNum, 10) || 0)) {
+            window.__annolidPendingOcrRead = null;
+          }
+          console.warn("Annolid OCR capture failed", e);
+          return false;
+        }
+      }
+
+      async function _annolidTriggerClickReadAtPagePoint(pageNum, x, y, opts) {
+        const clickBridge = window.__annolidBridge || (await _annolidWaitForBridge(900));
+        if (!clickBridge || typeof clickBridge.onParagraphClicked !== "function") return false;
+        const options = opts || {};
+        let pageParas = window.__annolidParagraphsByPage[String(pageNum)];
+        if (!pageParas || !pageParas.length) {
+          pageParas = _annolidBuildParagraphsForPage(pageNum);
+          _annolidRebuildParagraphIndex();
+        }
+
+        let spanIdx = (options.spanIdx != null && Number.isInteger(options.spanIdx)) ? options.spanIdx : -1;
+        let paraIndex = -1;
+        if (spanIdx >= 0) {
+          paraIndex = _annolidFindParagraphIndexBySpan(pageNum, spanIdx);
+        }
+        if (paraIndex < 0 && isFinite(x) && isFinite(y)) {
+          paraIndex = _annolidFindParagraphIndexByPoint(pageNum, x, y);
+        }
+        if (paraIndex < 0) {
+          await _annolidBuildTextParagraphsForPage(pageNum);
+          await _annolidEnsureParagraphsFrom(pageNum);
+          const rebuilt = window.__annolidParagraphsByPage[String(pageNum)] || [];
+          if (rebuilt.length) {
+            const state = _annolidGetPageState(pageNum);
+            const h = (state && state.height > 0) ? state.height : 1;
+            const frac = isFinite(y) ? Math.max(0, Math.min(1, y / h)) : 0;
+            paraIndex = Math.max(0, Math.min(rebuilt.length - 1, Math.floor(frac * rebuilt.length)));
+          }
+        }
+        if (paraIndex < 0) return false;
+
+        // If we clicked by coordinates (e.g. post-OCR resume), locate closest span inside paragraph.
+        if (spanIdx < 0 && isFinite(x) && isFinite(y)) {
+          const para = (window.__annolidParagraphsByPage[String(pageNum)] || [])[paraIndex];
+          const pSpans = (para && Array.isArray(para.spans)) ? para.spans : [];
+          let bestIdx = -1;
+          let bestD = Infinity;
+          for (let i = 0; i < pSpans.length; i++) {
+            const m = _annolidGetSpanMeta(pSpans[i]);
+            if (!m) continue;
+            const dx = (x < m.x) ? (m.x - x) : ((x > m.x + m.w) ? (x - (m.x + m.w)) : 0);
+            const dy = (y < m.y) ? (m.y - y) : ((y > m.y + m.h) ? (y - (m.y + m.h)) : 0);
+            const d = dx + dy * 1.5;
+            if (d < bestD) {
+              bestD = d;
+              bestIdx = pSpans[i];
+            }
+          }
+          if (bestIdx >= 0) spanIdx = bestIdx;
+        }
+
+        await _annolidEnsureParagraphsFrom(pageNum);
+        const offset = window.__annolidParagraphOffsets[pageNum] || 0;
+        const startIndex = offset + paraIndex;
+        const remaining = window.__annolidParagraphs.slice(startIndex).map((p) => ({
+          text: p.text || "",
+          spans: p.spans || [],
+          pageNum: (parseInt(p.pageNum || p.page || 0, 10) || pageNum),
+        }));
+        if (!remaining.length) return false;
+
+        try {
+          if (typeof clickBridge.logEvent === "function") {
+            const anchor = (typeof _annolidGetScrollAnchor === "function") ? _annolidGetScrollAnchor() : null;
+            clickBridge.logEvent({
+              type: "dblclick_read",
+              label: "Read (double click)",
+              pageNum,
+              offsetFrac: (options.clickOffsetFrac || (anchor ? anchor.offsetFrac : 0) || 0),
+              snippet: options.selectedText || (remaining[0] && remaining[0].text ? String(remaining[0].text).slice(0, 160) : ""),
+            });
+          }
+        } catch (e) { }
+
+        const built = _annolidBuildSentencesPayload(remaining, pageNum, {
+          targetSpanIdx: (spanIdx >= 0) ? spanIdx : null,
+          selSpanIdx: options.selSpanIdx,
+          selOffsetIsChar: options.selOffsetIsChar,
+          selCharOffset: options.selCharOffset,
+          selectedText: options.selectedText,
+        });
+        clickBridge.onParagraphClicked({
+          startIndex,
+          total: window.__annolidParagraphTotal || (startIndex + remaining.length),
+          paragraphs: remaining,
+          sentences: built.sentences,
+          sentenceStartIndex: 0,
+          sentenceLocalStartIndex: built.startSentenceIdx,
+          sentenceTotal: built.totalSentences,
+        });
+        return true;
+      }
+
+      window.__annolidSetOcrAssistEnabled = function (enabled) {
+        window.__annolidOcrAssistEnabled = !!enabled;
+      };
+
+      window.__annolidRequestOcrForPage = async function (pageNum, force) {
+        const target = parseInt(pageNum || 0, 10) || ((typeof _annolidGetCurrentPageNum === "function") ? _annolidGetCurrentPageNum() : 1);
+        return await _annolidCapturePageForOcr(target, {
+          force: force !== false,
+          reason: "manual",
+          autoRead: false,
+        });
+      };
+
+      window.__annolidOnOcrPageFailed = function (pageNum) {
+        const p = parseInt(pageNum, 10) || 0;
+        if (p > 0 && window.__annolidOcrRequestedPages) {
+          delete window.__annolidOcrRequestedPages[String(p)];
+        }
+        if (window.__annolidPendingOcrRead && window.__annolidPendingOcrRead.pageNum === p) {
+          window.__annolidPendingOcrRead = null;
+        }
+      };
+
+      window.__annolidApplyOcrPage = async function (pageNum, payload) {
+        try {
+          const p = Math.max(1, Math.min(total, parseInt(pageNum, 10) || 1));
+          if (!payload || typeof payload !== "object" || !Array.isArray(payload.lines)) return false;
+          if (!payload.lines.length) {
+            if (window.__annolidPendingOcrRead && window.__annolidPendingOcrRead.pageNum === p) {
+              window.__annolidPendingOcrRead = null;
+            }
+            return false;
+          }
+          if (!window.__annolidOcrPages) window.__annolidOcrPages = {};
+          window.__annolidOcrPages[String(p)] = payload;
+
+          const state = _annolidGetPageState(p);
+          if (state && state.pageDiv) {
+            const textLayerDiv = state.pageDiv.querySelector(".textLayer");
+            if (textLayerDiv) {
+              const page = await pdf.getPage(p);
+              const viewport = page.getViewport({ scale, rotation });
+              _annolidRenderOcrTextLayer(p, page, viewport, textLayerDiv, payload);
+              _annolidBuildParagraphsForPage(p);
+              _annolidRebuildParagraphIndex();
+              _annolidInvalidatePageKeywordCache(p);
+              if (window.__annolidRenderTts) window.__annolidRenderTts();
+
+              // Re-anchor active speech highlight if it was targeting this page.
+              const tts = _annolidEnsureTtsState();
+              if (tts.activeMeta && tts.activeMeta.pageNum === p && tts.activeMeta.sentenceText) {
+                const nowMs = (typeof performance !== "undefined" && performance.now) ? performance.now() : Date.now();
+                const elapsed = tts.activeMeta.startedAt ? Math.max(0, nowMs - tts.activeMeta.startedAt) : 0;
+                window.__annolidHighlightSentenceByText(p, tts.activeMeta.sentenceText, {
+                  durationMs: tts.activeMeta.durationMs || 0,
+                  speechSegments: tts.activeMeta.speechSegments || null,
+                  initialElapsedMs: elapsed,
+                  keywords: tts.activeMeta.keywords,
+                  highlightKeywords: tts.activeMeta.highlightKeywords,
+                  autoKeywords: tts.activeMeta.autoKeywords,
+                  sessionId: tts.sessionId,
+                });
+              }
+
+              // Resume click-to-read if the user double-clicked this scanned page waiting for OCR.
+              const pending = window.__annolidPendingOcrRead;
+              if (pending && pending.pageNum === p) {
+                window.__annolidPendingOcrRead = null;
+                const px = (Number(pending.normX) || 0) * (state.width || viewport.width || 1);
+                const py = (Number(pending.normY) || 0) * (state.height || viewport.height || 1);
+                await _annolidTriggerClickReadAtPagePoint(p, px, py, {
+                  clickOffsetFrac: Number(pending.normY) || 0,
+                });
+              }
+            }
+          } else {
+            // Unrendered page: invalidate stale cached empty paragraphs so OCR lines are used.
+            delete window.__annolidParagraphsByPage[String(p)];
+          }
+          return true;
+        } catch (e) {
+          console.warn("Failed applying OCR page layer", e);
+          return false;
+        }
+      };
+
       if (container) {
         container.addEventListener("dblclick", async (ev) => {
           if (!window.__annolidReaderEnabled) return;
-          if (!window.__annolidBridge || typeof window.__annolidBridge.onParagraphClicked !== "function") return;
+          const clickBridge = window.__annolidBridge || (await _annolidWaitForBridge(900));
+          if (!clickBridge || typeof clickBridge.onParagraphClicked !== "function") return;
           if (window.__annolidMarks && window.__annolidMarks.tool && window.__annolidMarks.tool !== "select") return;
           const sel = window.getSelection ? window.getSelection() : null;
           // Capture double-click selection to start reading from the exact word position.
@@ -4530,7 +5148,7 @@
             if (sel && !sel.isCollapsed && sel.rangeCount) {
               selectedText = String(sel.toString() || "").trim();
               const range = sel.getRangeAt(0);
-              let node = range ? range.startContainer : null;
+              const node = range ? range.startContainer : null;
               let el = null;
               selOffsetIsChar = !!(node && node.nodeType === 3);
               if (node && node.nodeType === 3) el = node.parentElement;
@@ -4542,11 +5160,22 @@
                   if (closestSpan.dataset && closestSpan.dataset.annolidIndex) {
                     selSpanIdx = parseInt(closestSpan.dataset.annolidIndex, 10);
                   }
+                  // Accumulate character offset across preceding text nodes inside the span.
+                  if (selOffsetIsChar && range && typeof range.startOffset === "number") {
+                    let acc = 0;
+                    const walker = document.createTreeWalker(closestSpan, NodeFilter.SHOW_TEXT, null);
+                    let cur = null;
+                    while ((cur = walker.nextNode())) {
+                      if (cur === node) {
+                        acc += range.startOffset;
+                        break;
+                      }
+                      acc += (cur.nodeValue || "").length;
+                    }
+                    selCharOffset = acc;
+                  }
                 }
               }
-              selCharOffset = (
-                selOffsetIsChar && range && typeof range.startOffset === "number"
-              ) ? range.startOffset : 0;
             }
           } catch (e) {
             selectedText = "";
@@ -4556,28 +5185,18 @@
             selOffsetIsChar = false;
           }
           // Allow double-click to trigger reading even if the browser selects a word.
-          if (ev.type !== "dblclick" && sel && !sel.isCollapsed) return;
-          if (ev.type === "dblclick" && sel && !sel.isCollapsed) {
+          if (sel && !sel.isCollapsed) {
             try { sel.removeAllRanges(); } catch (e) { }
           }
           const pageDiv = ev.target && ev.target.closest ? ev.target.closest(".page") : null;
           if (!pageDiv) return;
           const pageNum = parseInt(pageDiv.getAttribute("data-page-number") || "0", 10);
           if (!pageNum) return;
-          let clickOffsetFrac = 0.0;
-          try {
-            const pageRect = pageDiv.getBoundingClientRect();
-            const y = ev.clientY - pageRect.top;
-            clickOffsetFrac = (pageRect.height > 0) ? Math.max(0, Math.min(1, y / pageRect.height)) : 0;
-          } catch (e) {
-            clickOffsetFrac = 0.0;
-          }
-
-          let pageParas = window.__annolidParagraphsByPage[String(pageNum)];
-          if (!pageParas || !pageParas.length) {
-            pageParas = _annolidBuildParagraphsForPage(pageNum);
-            _annolidRebuildParagraphIndex();
-          }
+          const pageRect = pageDiv.getBoundingClientRect();
+          const x = ev.clientX - pageRect.left;
+          const y = ev.clientY - pageRect.top;
+          const clickOffsetFrac = (pageRect.height > 0) ? Math.max(0, Math.min(1, y / pageRect.height)) : 0;
+          const clickNormX = (pageRect.width > 0) ? Math.max(0, Math.min(1, x / pageRect.width)) : 0;
 
           let spanIdx = -1;
           let spanEl = ev.target && ev.target.closest ? ev.target.closest(".textLayer span") : null;
@@ -4587,189 +5206,35 @@
           } else if (spanEl && spanEl.dataset && spanEl.dataset.annolidIndex) {
             spanIdx = parseInt(spanEl.dataset.annolidIndex, 10);
           }
-          let paraIndex = -1;
-          if (spanIdx >= 0) {
-            paraIndex = _annolidFindParagraphIndexBySpan(pageNum, spanIdx);
-          }
-          if (paraIndex < 0) {
-            const pageRect = pageDiv.getBoundingClientRect();
-            const x = ev.clientX - pageRect.left;
-            const y = ev.clientY - pageRect.top;
-            paraIndex = _annolidFindParagraphIndexByPoint(pageNum, x, y);
-            if (paraIndex < 0) {
-              // If textLayer spans are missing, fall back to PDF text extraction.
-              await _annolidBuildTextParagraphsForPage(pageNum);
-              await _annolidEnsureParagraphsFrom(pageNum);
-              const rebuilt = window.__annolidParagraphsByPage[String(pageNum)] || [];
-              if (rebuilt.length) {
-                const frac = pageRect.height > 0 ? Math.max(0, Math.min(1, y / pageRect.height)) : 0;
-                paraIndex = Math.max(0, Math.min(rebuilt.length - 1, Math.floor(frac * rebuilt.length)));
-              }
-            }
-          }
-          if (paraIndex < 0) return;
-          await _annolidEnsureParagraphsFrom(pageNum);
-          const offset = window.__annolidParagraphOffsets[pageNum] || 0;
-          const startIndex = offset + paraIndex;
-          const remaining = window.__annolidParagraphs.slice(startIndex).map((p) => ({
-            text: p.text || "",
-            spans: p.spans || [],
-            pageNum: (parseInt(p.pageNum || p.page || 0, 10) || pageNum),
-          }));
-          if (!remaining.length) return;
-          try {
-            const bridge = window.__annolidBridge;
-            if (bridge && typeof bridge.logEvent === "function") {
-              const anchor = (typeof _annolidGetScrollAnchor === "function") ? _annolidGetScrollAnchor() : null;
-              bridge.logEvent({
-                type: "dblclick_read",
-                label: "Read (double click)",
-                pageNum,
-                offsetFrac: (clickOffsetFrac || (anchor ? anchor.offsetFrac : 0) || 0),
-                snippet: selectedText || (remaining[0] && remaining[0].text ? String(remaining[0].text).slice(0, 160) : ""),
-              });
-            }
-          } catch (e) { }
-          const sentences = [];
-          const targetSpanIdx = (spanIdx >= 0 && Number.isInteger(spanIdx)) ? spanIdx : null;
-          let sentenceCursor = 0;
-          const splitFallback = (text) => {
-            const normalized = _annolidNormalizeText(text || "");
-            if (!normalized) return [];
-            const out = [];
-            const ranges = (typeof window.__annolidSplitTextIntoSentenceRanges === "function")
-              ? (window.__annolidSplitTextIntoSentenceRanges(normalized) || [])
-              : [];
-            for (const r of ranges) {
-              const seg = _annolidNormalizeText(normalized.slice(r[0], r[1]));
-              if (seg) out.push(seg);
-            }
-            return out.length ? out : [normalized];
-          };
-          let startSentenceIdx = 0;
-          remaining.forEach((p, idx) => {
-            const isTargetParagraph = (idx === 0);
-            const paraSentences = [];
-            if (typeof window.__annolidSplitParagraphIntoSentences === "function") {
-              const splits = window.__annolidSplitParagraphIntoSentences(p) || [];
-              if (splits.length) {
-                splits.forEach((s) => paraSentences.push(s));
-              }
-            }
-            const pageForPara = (parseInt(p.pageNum || p.page || 0, 10) || pageNum);
-            if (!paraSentences.length) {
-              const segs = splitFallback(p.text || "");
-              if (segs.length) {
-                segs.forEach((seg) => {
-                  paraSentences.push({
-                    text: seg,
-                    spans: [],
-                    pageNum: pageForPara,
-                  });
-                });
-              }
-            }
-            if (!paraSentences.length) {
-              paraSentences.push({
-                text: p.text || "",
-                spans: [],
-                pageNum: pageForPara,
-              });
-            }
 
-            if (isTargetParagraph && paraSentences.length) {
-              let matched = 0;
-              if (targetSpanIdx != null) {
-                for (let i = 0; i < paraSentences.length; i++) {
-                  const spans = Array.isArray(paraSentences[i].spans) ? paraSentences[i].spans : [];
-                  if (spans.indexOf(targetSpanIdx) >= 0) {
-                    matched = i;
-                    break;
-                  }
-                }
-              }
-              startSentenceIdx = sentenceCursor + matched;
-            }
-
-            paraSentences.forEach((s) => sentences.push(s));
-            sentenceCursor += paraSentences.length;
+          const started = await _annolidTriggerClickReadAtPagePoint(pageNum, x, y, {
+            spanIdx,
+            selSpanIdx,
+            selOffsetIsChar,
+            selCharOffset,
+            selectedText,
+            clickOffsetFrac,
           });
-
-          const totalSentences = sentences.length;
-          if (startSentenceIdx < 0 || startSentenceIdx >= totalSentences) {
-            startSentenceIdx = 0;
+          if (!started && window.__annolidOcrAssistEnabled) {
+            window.__annolidPendingOcrRead = {
+              pageNum,
+              normX: clickNormX,
+              normY: clickOffsetFrac,
+              requestedAt: Date.now(),
+            };
+            await _annolidCapturePageForOcr(pageNum, {
+              force: true,
+              reason: "dblclick-empty",
+              autoRead: true,
+            });
           }
-          // Start from the clicked word within the starting sentence when possible.
-          if (totalSentences && targetSpanIdx != null) {
-            try {
-              const startSentence = sentences[startSentenceIdx];
-              const spans = Array.isArray(startSentence.spans) ? startSentence.spans : [];
-              const pos = spans.indexOf(targetSpanIdx);
-              if (pos >= 0) {
-                const nodes = window.__annolidSpans || [];
-                const trimmedSpans = spans.slice(pos);
-                const origSlices = Array.isArray(startSentence.spanSlices)
-                  ? startSentence.spanSlices.slice(pos)
-                  : null;
-                const trimmedSlices = [];
-                const parts = [];
-                for (let i = 0; i < trimmedSpans.length; i++) {
-                  const spanIndex = trimmedSpans[i];
-                  const node = nodes[spanIndex];
-                  if (!node) continue;
-                  const fullRaw = String(node.textContent || "");
-                  const baseSlice = (origSlices && origSlices[i]) ? origSlices[i] : null;
-                  let sliceStart = baseSlice ? (parseInt(baseSlice.startOffset || 0, 10) || 0) : 0;
-                  const sliceEnd = baseSlice && baseSlice.endOffset != null
-                    ? Math.min(fullRaw.length, parseInt(baseSlice.endOffset, 10) || fullRaw.length)
-                    : fullRaw.length;
-                  if (i === 0) {
-                    // Prefer exact char offset from DOM selection, otherwise locate clicked word.
-                    let cut = (selSpanIdx === targetSpanIdx && selOffsetIsChar)
-                      ? (parseInt(selCharOffset, 10) || 0)
-                      : sliceStart;
-                    if ((!selOffsetIsChar || cut >= sliceEnd) && selectedText) {
-                      const idx2 = fullRaw.toLowerCase().indexOf(String(selectedText).toLowerCase(), sliceStart);
-                      if (idx2 >= 0 && idx2 < sliceEnd) cut = idx2;
-                    }
-                    sliceStart = Math.max(sliceStart, Math.min(sliceEnd, cut));
-                  }
-                  const raw = fullRaw.slice(sliceStart, sliceEnd);
-                  const t = _annolidNormalizeText(raw);
-                  if (t) {
-                    parts.push(t);
-                    trimmedSlices.push({
-                      idx: spanIndex,
-                      startOffset: sliceStart,
-                      endOffset: sliceEnd,
-                    });
-                  }
-                }
-                const rebuilt = _annolidNormalizeText(parts.join(" "));
-                if (rebuilt) {
-                  startSentence.text = rebuilt;
-                  startSentence.spans = trimmedSlices.length ? trimmedSlices.map((s) => s.idx) : trimmedSpans;
-                  startSentence.spanSlices = trimmedSlices.length ? trimmedSlices : null;
-                }
-              }
-            } catch (e) { }
-          }
-
-          window.__annolidBridge.onParagraphClicked({
-            startIndex,
-            total: window.__annolidParagraphTotal || (startIndex + remaining.length),
-            paragraphs: remaining,
-            sentences,
-            sentenceStartIndex: 0,
-            sentenceLocalStartIndex: startSentenceIdx,
-            sentenceTotal: totalSentences,
-          });
         });
       }
 
       async function renderPage(pageNum, epoch) {
         if (epoch !== renderEpoch) return;
         const page = await pdf.getPage(pageNum);
+        if (epoch !== renderEpoch) return;
         const viewport = page.getViewport({ scale, rotation });
 
         const pageDiv = document.createElement("div");
@@ -4806,10 +5271,12 @@
         const ctx = canvas.getContext("2d");
         if (epoch !== renderEpoch) return;
         await page.render({ canvasContext: ctx, viewport }).promise;
+        if (epoch !== renderEpoch) return;
         window.__annolidRenderedPages = (window.__annolidRenderedPages || 0) + 1;
 
         try {
           const annots = await page.getAnnotations({ intent: "display" });
+          if (epoch !== renderEpoch) return;
           annotationLayerDiv.innerHTML = "";
           (annots || []).forEach((a) => {
             if (!a || a.subtype !== "Link" || !a.rect) return;
@@ -4892,37 +5359,8 @@
           try { annotationLayerDiv.innerHTML = ""; } catch (e2) { }
         }
 
-        try {
-          const textContent = await page.getTextContent();
-          if (pdfjsLib.renderTextLayer) {
-            const task = pdfjsLib.renderTextLayer({
-              textContent,
-              container: textLayerDiv,
-              viewport,
-              textDivs: [],
-              enhanceTextSelection: false,
-            });
-            if (task && task.promise) {
-              await task.promise;
-            }
-          }
-        } catch (e) {
-          console.warn("PDF.js text layer failed", e);
-        }
-        const newSpans = Array.from(textLayerDiv.querySelectorAll("span"));
-        newSpans.forEach((span) => {
-          if (!span.dataset.annolidIndex) {
-            const nextIdx = window.__annolidSpanCounter || 0;
-            span.dataset.annolidIndex = String(nextIdx);
-            window.__annolidSpanCounter = nextIdx + 1;
-          }
-          const idx = parseInt(span.dataset.annolidIndex, 10);
-          if (!Number.isNaN(idx)) {
-            window.__annolidSpans[idx] = span;
-          }
-        });
-        _annolidBuildParagraphsForPage(pageNum);
-        _annolidRebuildParagraphIndex();
+        // Initialize page state & HiDPI canvases BEFORE building paragraphs so
+        // _annolidBuildParagraphsForPage immediately finds state.pageDiv.
         try {
           const state = _annolidGetPageState(pageNum);
           const ttsSetup = _annolidSetupHiDpiCanvas(ttsLayer, viewport.width, viewport.height);
@@ -4936,14 +5374,81 @@
           state.markCanvas = markLayer;
           state.markCtx = markSetup.ctx;
           _annolidBindMarkCanvas(state);
-          // Apply current tool mode to this newly created mark layer.
           const drawing = (window.__annolidMarks && window.__annolidMarks.tool) ? window.__annolidMarks.tool !== "select" : false;
           markLayer.style.pointerEvents = drawing ? "auto" : "none";
           markLayer.style.cursor = drawing ? "crosshair" : "default";
+        } catch (e) {
+          console.warn("Annolid page layer init failed", e);
+        }
+
+        const cachedOcr = window.__annolidOcrPages && window.__annolidOcrPages[String(pageNum)];
+        let usedOcrLayer = false;
+        if (cachedOcr && Array.isArray(cachedOcr.lines) && cachedOcr.lines.length && cachedOcr.replaceExisting !== false) {
+          _annolidRenderOcrTextLayer(pageNum, page, viewport, textLayerDiv, cachedOcr);
+          usedOcrLayer = true;
+        } else {
+          let textContent = null;
+          try {
+            textContent = await page.getTextContent();
+            if (epoch !== renderEpoch) return;
+            if (pdfjsLib.renderTextLayer) {
+              const task = pdfjsLib.renderTextLayer({
+                textContent,
+                container: textLayerDiv,
+                viewport,
+                textDivs: [],
+                enhanceTextSelection: false,
+              });
+              if (task && task.promise) {
+                await task.promise;
+              }
+            }
+          } catch (e) {
+            console.warn("PDF.js text layer failed", e);
+          }
+          if (epoch !== renderEpoch) return;
+          const newSpans = Array.from(textLayerDiv.querySelectorAll("span"));
+          newSpans.forEach((span) => {
+            if (!span.dataset.annolidIndex) {
+              const nextIdx = window.__annolidSpanCounter || 0;
+              span.dataset.annolidIndex = String(nextIdx);
+              window.__annolidSpanCounter = nextIdx + 1;
+            }
+            const idx = parseInt(span.dataset.annolidIndex, 10);
+            if (!Number.isNaN(idx)) {
+              window.__annolidSpans[idx] = span;
+            }
+          });
+          if (window.__annolidOcrAssistEnabled && typeof _speech.assessTextContentQuality === "function") {
+            const quality = _speech.assessTextContentQuality(textContent);
+            if (quality && quality.needsOcr) {
+              _annolidCapturePageForOcr(pageNum, {
+                force: false,
+                reason: quality.reason || quality.status,
+                autoRead: false,
+              });
+            }
+          }
+        }
+
+        if (epoch !== renderEpoch) return;
+        _annolidBuildParagraphsForPage(pageNum);
+        _annolidRebuildParagraphIndex();
+        _annolidInvalidatePageKeywordCache(pageNum);
+        try {
           _annolidRenderMarks(pageNum);
           if (window.__annolidRenderTts) window.__annolidRenderTts();
         } catch (e) {
-          console.warn("Annolid page layer init failed", e);
+          console.warn("Annolid page render refresh failed", e);
+        }
+        if (usedOcrLayer) {
+          try {
+            const bridge = window.__annolidBridge;
+            if (bridge && typeof bridge.onPageChanged === "function" && window.__annolidTotalPages) {
+              const cur = (typeof _annolidGetCurrentPageNum === "function") ? _annolidGetCurrentPageNum() : pageNum;
+              bridge.onPageChanged(parseInt(cur, 10) || 1, parseInt(window.__annolidTotalPages, 10) || 1);
+            }
+          } catch (e) { }
         }
       }
 

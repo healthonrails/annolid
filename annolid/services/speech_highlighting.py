@@ -1,7 +1,7 @@
 """Framework-agnostic speech segmentation, keyword matching, and highlight timing.
 
-Shared by PDF.js mode, PyMuPDF fallback reading mode, and future web/document
-speech readers. Contains zero Qt or optional ML/PDF dependencies.
+Shared by PDF.js mode and future web/document speech readers. Contains zero Qt
+or optional ML/PDF dependencies.
 """
 
 from __future__ import annotations

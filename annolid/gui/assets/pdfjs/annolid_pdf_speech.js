@@ -40,7 +40,9 @@
 
   const CJK_LEAD_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
   const CJK_LIKE_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af，。！？、；：“”‘’（）《》「」『』]/;
-  const WORD_TOKEN_RE = /[A-Za-z0-9\u00c0-\u024f\u0400-\u04ff]+(?:[-'\u2019][A-Za-z0-9\u00c0-\u024f\u0400-\u04ff]+)*|[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]/g;
+  const WORD_TOKEN_RE = /[A-Za-z0-9\u00c0-\u024f\u0370-\u03ff\u0400-\u04ff\u0590-\u05ff\u0600-\u06ff\u0900-\u097f\u0e00-\u0e7f]+(?:[-'\u2019][A-Za-z0-9\u00c0-\u024f\u0370-\u03ff\u0400-\u04ff\u0590-\u05ff\u0600-\u06ff\u0900-\u097f\u0e00-\u0e7f]+)*|[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]/g;
+  const PRINTABLE_LETTER_OR_DIGIT_RE = /[A-Za-z0-9\u00c0-\u024f\u0370-\u03ff\u0400-\u04ff\u0590-\u05ff\u0600-\u06ff\u0900-\u097f\u0e00-\u0e7f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]/;
+  const BAD_GLYPH_RE = /[\ufffd\ue000-\uf8ff\x00-\x08\x0b\x0c\x0e-\x1f]/;
 
   function isCjkChar(ch) {
     return !!(ch && CJK_LEAD_RE.test(ch));
@@ -277,6 +279,247 @@
     return out;
   }
 
+  function sortItemsByReadingRows(items, getPage, getY, getX, getH, down) {
+    const arr = Array.isArray(items) ? items.slice() : [];
+    if (arr.length <= 1) return arr;
+    const yDown = down !== false;
+    const annotated = arr.map((item, pos) => ({
+      item,
+      pos,
+      page: typeof getPage === "function" ? (Number(getPage(item)) || 0) : 0,
+      y: Number(getY(item)) || 0,
+      x: Number(getX(item)) || 0,
+      h: Math.max(0, Number(getH(item)) || 0),
+    }));
+    const heights = annotated.map((a) => a.h).filter((h) => isFinite(h) && h > 0);
+    const medH = median(heights) || 12;
+    const rowTol = Math.max(2, medH * 0.42);
+
+    // Strictly transitive two-phase row clustering: sort strictly by (page, y, pos),
+    // assign monotonic row band IDs, then sort strictly by (page, rowBand, x, pos).
+    annotated.sort((a, b) => {
+      if (a.page !== b.page) return a.page - b.page;
+      const dy = yDown ? (a.y - b.y) : (b.y - a.y);
+      if (dy !== 0) return dy;
+      return a.pos - b.pos;
+    });
+
+    let curPage = null;
+    let rowId = 0;
+    let rowRefY = 0;
+    for (let i = 0; i < annotated.length; i++) {
+      const a = annotated[i];
+      if (curPage === null || a.page !== curPage || Math.abs(a.y - rowRefY) > rowTol) {
+        curPage = a.page;
+        rowId += 1;
+        rowRefY = a.y;
+      } else {
+        rowRefY = (rowRefY * 0.7) + (a.y * 0.3);
+      }
+      a.rowId = rowId;
+    }
+
+    annotated.sort((a, b) => {
+      if (a.page !== b.page) return a.page - b.page;
+      if (a.rowId !== b.rowId) return a.rowId - b.rowId;
+      if (Math.abs(a.x - b.x) > 0.5) return a.x - b.x;
+      return a.pos - b.pos;
+    });
+    return annotated.map((a) => a.item);
+  }
+
+  function assessTextContentQuality(textContent) {
+    const items = (textContent && Array.isArray(textContent.items))
+      ? textContent.items
+      : (Array.isArray(textContent) ? textContent : []);
+    let nonWsChars = 0;
+    let printableChars = 0;
+    let badGlyphChars = 0;
+    let singleCharRuns = 0;
+    let tokenItems = 0;
+    const parts = [];
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      const raw = String((it && (it.str != null ? it.str : it.text)) || "");
+      if (!raw) continue;
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      tokenItems += 1;
+      if (trimmed.length === 1 && !isCjkChar(trimmed)) {
+        singleCharRuns += 1;
+      }
+      parts.push(trimmed);
+      for (let c = 0; c < raw.length; c++) {
+        const ch = raw[c];
+        if (/\s/.test(ch)) continue;
+        nonWsChars += 1;
+        if (BAD_GLYPH_RE.test(ch)) {
+          badGlyphChars += 1;
+        } else if (PRINTABLE_LETTER_OR_DIGIT_RE.test(ch)) {
+          printableChars += 1;
+        }
+      }
+    }
+    const joined = normalizeText(parts.join(" "));
+    WORD_TOKEN_RE.lastIndex = 0;
+    const words = joined.match(WORD_TOKEN_RE) || [];
+    const wordCount = words.length;
+    const printableRatio = nonWsChars > 0 ? (printableChars / nonWsChars) : 0;
+    const badGlyphRatio = nonWsChars > 0 ? (badGlyphChars / nonWsChars) : 0;
+    const singleCharRatio = tokenItems >= 16 ? (singleCharRuns / tokenItems) : 0;
+
+    if (nonWsChars === 0) {
+      return {
+        status: "empty",
+        needsOcr: true,
+        reason: "no embedded text layer",
+        charCount: nonWsChars,
+        wordCount,
+        printableRatio,
+        badGlyphRatio,
+      };
+    }
+    if (
+      badGlyphRatio >= 0.08 ||
+      wordCount === 0 ||
+      (nonWsChars >= 20 && printableRatio < 0.45)
+    ) {
+      return {
+        status: "garbled",
+        needsOcr: true,
+        reason: "garbled or missing font encoding",
+        charCount: nonWsChars,
+        wordCount,
+        printableRatio,
+        badGlyphRatio,
+      };
+    }
+    if (nonWsChars < 24 || wordCount < 4) {
+      return {
+        status: "sparse",
+        needsOcr: true,
+        reason: "sparse text (likely scanned page)",
+        charCount: nonWsChars,
+        wordCount,
+        printableRatio,
+        badGlyphRatio,
+      };
+    }
+    if (singleCharRatio >= 0.85 && wordCount >= 12 && printableRatio < 0.72) {
+      return {
+        status: "garbled",
+        needsOcr: true,
+        reason: "fragmented glyph encoding",
+        charCount: nonWsChars,
+        wordCount,
+        printableRatio,
+        badGlyphRatio,
+      };
+    }
+    return {
+      status: "good",
+      needsOcr: false,
+      reason: "",
+      charCount: nonWsChars,
+      wordCount,
+      printableRatio,
+      badGlyphRatio,
+    };
+  }
+
+  function buildJoinedSpanModel(sliceEntries) {
+    const entries = Array.isArray(sliceEntries) ? sliceEntries : [];
+    const segments = [];
+    let combined = "";
+    for (let i = 0; i < entries.length; i++) {
+      const item = entries[i];
+      if (!item || !Number.isInteger(item.idx)) continue;
+      const fullRaw = String(item.rawText != null ? item.rawText : (item.text || ""));
+      const s0 = Math.max(0, Math.min(fullRaw.length, parseInt(item.startOffset || 0, 10) || 0));
+      const e0 = (item.endOffset == null)
+        ? fullRaw.length
+        : Math.max(s0, Math.min(fullRaw.length, parseInt(item.endOffset, 10) || 0));
+      const sliceRaw = fullRaw.slice(s0, e0);
+      if (!sliceRaw.trim()) continue;
+
+      const leadMatch = /^\s*/.exec(sliceRaw);
+      const leadTrim = leadMatch ? leadMatch[0].length : 0;
+      const cleanedCore = sliceRaw.slice(leadTrim).trimEnd();
+      if (!cleanedCore) continue;
+      const coreRawStart = s0 + leadTrim;
+
+      // Strip soft hyphens while tracking exact raw character offsets for each emitted char.
+      const charRawOffsets = [];
+      let displayText = "";
+      for (let c = 0; c < cleanedCore.length; c++) {
+        const ch = cleanedCore[c];
+        if (ch === "\u00ad") continue;
+        displayText += (ch === "\u00a0") ? " " : ch;
+        charRawOffsets.push(coreRawStart + c);
+      }
+      if (!displayText) continue;
+
+      let sep = "";
+      if (combined) {
+        const prevTrim = combined.trimEnd();
+        const prevLast = prevTrim[prevTrim.length - 1] || "";
+        const nextFirst = displayText[0] || "";
+        if (
+          /([A-Za-z]{2,})[-\u2010\u2011\u2012\u2013]$/.test(prevTrim) &&
+          /^[a-z]/.test(nextFirst)
+        ) {
+          // De-hyphenate wrapped word and keep segment char offsets aligned.
+          const trimmedLen = prevTrim.length - 1;
+          combined = prevTrim.slice(0, trimmedLen);
+          if (segments.length) {
+            const prevSeg = segments[segments.length - 1];
+            const keepCount = Math.max(0, trimmedLen - prevSeg.cStart);
+            prevSeg.cEnd = prevSeg.cStart + keepCount;
+            prevSeg.charRawOffsets = prevSeg.charRawOffsets.slice(0, keepCount);
+          }
+        } else if (
+          !/\s/.test(prevLast) &&
+          !/\s/.test(nextFirst) &&
+          !(isCjkLike(prevLast) && isCjkLike(nextFirst))
+        ) {
+          sep = " ";
+        }
+      }
+
+      const cStart = combined.length + sep.length;
+      combined += sep + displayText;
+      const cEnd = combined.length;
+      segments.push({
+        idx: item.idx,
+        rawStart: coreRawStart,
+        rawEnd: coreRawStart + cleanedCore.length,
+        cStart,
+        cEnd,
+        charRawOffsets,
+      });
+    }
+
+    function mapRangeToSpanSlices(rangeStart, rangeEnd) {
+      const out = [];
+      for (let i = 0; i < segments.length; i++) {
+        const seg = segments[i];
+        if (seg.cEnd <= rangeStart || seg.cStart >= rangeEnd) continue;
+        const localS = Math.max(0, rangeStart - seg.cStart);
+        const localE = Math.min(seg.cEnd - seg.cStart, rangeEnd - seg.cStart);
+        if (localE <= localS) continue;
+        const offs = seg.charRawOffsets;
+        const rawS = (localS < offs.length) ? offs[localS] : seg.rawStart;
+        const rawE = (localE - 1 < offs.length) ? (offs[localE - 1] + 1) : seg.rawEnd;
+        if (rawE > rawS) {
+          out.push({ idx: seg.idx, startOffset: rawS, endOffset: rawE });
+        }
+      }
+      return out;
+    }
+
+    return { combined, segments, mapRangeToSpanSlices };
+  }
+
   function orderSpanIndicesForReading(indices, getMeta) {
     const raw = Array.isArray(indices) ? indices : [];
     const unique = [];
@@ -290,88 +533,33 @@
     if (unique.length <= 1 || typeof getMeta !== "function") return unique;
 
     const annotated = unique.map((idx, pos) => ({ idx, pos, meta: getMeta(idx) }));
-    const heights = annotated
-      .map((a) => (a.meta && isFinite(a.meta.h) && a.meta.h > 0) ? a.meta.h : 0)
-      .filter((h) => h > 0);
-    const medH = median(heights) || 12;
-    const sameRowTol = Math.max(2, medH * 0.45);
-
-    annotated.sort((a, b) => {
-      const ma = a.meta;
-      const mb = b.meta;
-      if (!ma || !mb) return a.pos - b.pos;
-      if ((ma.pageNum || 0) !== (mb.pageNum || 0)) {
-        return (ma.pageNum || 0) - (mb.pageNum || 0);
-      }
-      const ay = ma.y + (ma.h || 0) * 0.5;
-      const by = mb.y + (mb.h || 0) * 0.5;
-      if (Math.abs(ay - by) <= sameRowTol) {
-        if (Math.abs(ma.x - mb.x) > 0.5) return ma.x - mb.x;
-      }
-      if (Math.abs(ay - by) > sameRowTol) return ay - by;
-      return a.pos - b.pos;
-    });
-    return annotated.map((a) => a.idx);
+    const withMeta = annotated.filter((a) => !!a.meta);
+    const withoutMeta = annotated.filter((a) => !a.meta);
+    const sortedWithMeta = sortItemsByReadingRows(
+      withMeta,
+      (a) => a.meta.pageNum || 0,
+      (a) => a.meta.y + (a.meta.h || 0) * 0.5,
+      (a) => a.meta.x,
+      (a) => a.meta.h || 0,
+      true,
+    );
+    return sortedWithMeta.concat(withoutMeta).map((a) => a.idx);
   }
 
   function splitParagraphEntriesIntoSentences(spanEntries, pageNum) {
     const entries = Array.isArray(spanEntries) ? spanEntries : [];
     if (!entries.length) return [];
 
-    // Build exact character map from combined string back to each span's raw text offsets.
-    const parts = [];
-    let combined = "";
-    for (let i = 0; i < entries.length; i++) {
-      const item = entries[i];
-      if (!item || !Number.isInteger(item.idx)) continue;
-      const raw = String(item.rawText != null ? item.rawText : (item.text || ""));
-      // Trim only outer whitespace while recording its start offset inside raw.
-      const trimmedLeadMatch = /^\s*/.exec(raw);
-      const leadTrim = trimmedLeadMatch ? trimmedLeadMatch[0].length : 0;
-      const cleanedCore = raw.slice(leadTrim).trimEnd();
-      if (!cleanedCore) continue;
-      const coreRawEnd = leadTrim + cleanedCore.length;
-
-      // Join across spans, de-hyphenating word wraps cleanly while keeping char mapping.
-      let sep = "";
-      let dropPrevHyphen = false;
-      if (combined) {
-        const prevTrim = combined.trimEnd();
-        const prevLast = prevTrim[prevTrim.length - 1] || "";
-        const nextFirst = cleanedCore[0] || "";
-        if (
-          /([A-Za-z]{2,})[-\u2010\u2011\u2012\u2013]$/.test(prevTrim) &&
-          /^[a-z]/.test(nextFirst)
-        ) {
-          dropPrevHyphen = true;
-          combined = prevTrim.replace(/[-\u2010\u2011\u2012\u2013]$/, "");
-          if (parts.length) {
-            parts[parts.length - 1].end = combined.length;
-          }
-        } else if (!/\s/.test(prevLast) && !(isCjkLike(prevLast) && isCjkLike(nextFirst))) {
-          sep = " ";
-        }
-      }
-
-      const displayText = cleanedCore.replace(/\u00ad/g, "").replace(/\u00a0/g, " ");
-      const start = combined.length + sep.length;
-      combined += sep + displayText;
-      const end = combined.length;
-      parts.push({
-        idx: item.idx,
-        start,
-        end,
-        rawStart: leadTrim,
-        rawEnd: coreRawEnd,
-        rawLen: raw.length,
-        displayLen: displayText.length,
-        joinedHyphen: dropPrevHyphen,
-      });
-    }
-
-    if (!parts.length) return [];
+    const joined = buildJoinedSpanModel(entries);
+    const { combined, segments, mapRangeToSpanSlices } = joined;
+    if (!segments.length) return [];
     const resolvedPageNum = parseInt(pageNum || 0, 10) || 0;
-    const allSpans = parts.map((p) => p.idx);
+    const allSpans = segments.map((s) => s.idx);
+    const fullSlices = segments.map((s) => ({
+      idx: s.idx,
+      startOffset: s.rawStart,
+      endOffset: s.rawEnd,
+    }));
     const normalizedFull = normalizeText(combined);
     if (!normalizedFull) return [];
 
@@ -380,11 +568,7 @@
       return [{
         text: normalizedFull,
         spans: allSpans,
-        spanSlices: parts.map((p) => ({
-          idx: p.idx,
-          startOffset: p.rawStart,
-          endOffset: p.rawEnd,
-        })),
+        spanSlices: fullSlices,
         pageNum: resolvedPageNum,
       }];
     }
@@ -395,29 +579,12 @@
       const sEnd = ranges[r][1];
       const segText = normalizeText(combined.slice(sStart, sEnd));
       if (!segText) continue;
-      const groupSpans = [];
-      const spanSlices = [];
-      for (let j = 0; j < parts.length; j++) {
-        const p = parts[j];
-        if (p.end <= sStart || p.start >= sEnd) continue;
-        const localStart = Math.max(0, sStart - p.start);
-        const localEnd = Math.min(p.displayLen, sEnd - p.start);
-        const scale = p.displayLen > 0 ? ((p.rawEnd - p.rawStart) / p.displayLen) : 1;
-        const rawOffsetStart = Math.max(0, Math.min(p.rawLen, p.rawStart + Math.floor(localStart * scale)));
-        const rawOffsetEnd = Math.max(rawOffsetStart, Math.min(p.rawLen, p.rawStart + Math.ceil(localEnd * scale)));
-        groupSpans.push(p.idx);
-        spanSlices.push({
-          idx: p.idx,
-          startOffset: rawOffsetStart,
-          endOffset: rawOffsetEnd,
-        });
-      }
+      const spanSlices = mapRangeToSpanSlices(sStart, sEnd);
+      const groupSpans = spanSlices.map((sl) => sl.idx);
       sentences.push({
         text: segText,
         spans: groupSpans.length ? groupSpans : allSpans.slice(),
-        spanSlices: spanSlices.length
-          ? spanSlices
-          : parts.map((p) => ({ idx: p.idx, startOffset: p.rawStart, endOffset: p.rawEnd })),
+        spanSlices: spanSlices.length ? spanSlices : fullSlices,
         pageNum: resolvedPageNum,
       });
     }
@@ -426,11 +593,7 @@
       return [{
         text: normalizedFull,
         spans: allSpans,
-        spanSlices: parts.map((p) => ({
-          idx: p.idx,
-          startOffset: p.rawStart,
-          endOffset: p.rawEnd,
-        })),
+        spanSlices: fullSlices,
         pageNum: resolvedPageNum,
       }];
     }
@@ -548,7 +711,7 @@
     return resolved;
   }
 
-  function tokenSpeechWeight(word, trailingText) {
+  function tokenSpeechWeight(word, trailingText, includePause) {
     const text = String(word || "");
     if (!text) return 1.0;
     let cjkCount = 0;
@@ -559,16 +722,18 @@
       ? (cjkCount * 2.6 + (text.length - cjkCount) * 0.9)
       : Math.max(1.8, text.length * 0.85 + 0.8);
 
-    const trail = String(trailingText || "");
-    for (let i = 0; i < trail.length; i++) {
-      const ch = trail[i];
-      if (MAJOR_PAUSE.has(ch)) {
-        weight += 3.2;
-        break;
-      }
-      if (MINOR_PAUSE.has(ch)) {
-        weight += 1.6;
-        break;
+    if (includePause !== false) {
+      const trail = String(trailingText || "");
+      for (let i = 0; i < trail.length; i++) {
+        const ch = trail[i];
+        if (MAJOR_PAUSE.has(ch)) {
+          weight += 3.2;
+          break;
+        }
+        if (MINOR_PAUSE.has(ch)) {
+          weight += 1.6;
+          break;
+        }
       }
     }
     return Math.max(1.0, weight);
@@ -610,7 +775,8 @@
         start: cur.start,
         end: cur.end,
         text: cur.text,
-        weight: tokenSpeechWeight(cur.text, trailing),
+        weight: tokenSpeechWeight(cur.text, trailing, true),
+        baseWeight: tokenSpeechWeight(cur.text, trailing, false),
         isKeyword,
         pauseStrength: trailingPauseStrength(trailing),
       });
@@ -814,8 +980,12 @@
     const minStep = Math.max(20, parseInt(minIntervalMs == null ? 45 : minIntervalMs, 10) || 45);
     const maxUnits = Math.max(1, Math.floor(activeVoicedMs / minStep));
 
+    // When audio speechSegments already isolated silent pauses, prefer baseWeight
+    // (without synthetic punctuation-pause padding) so pre-punctuation words do not
+    // linger across voiced segments.
+    const useBaseWeight = segments.length > 1;
     let sampled = tokens;
-    let weights = tokens.map((t) => Math.max(0.1, Number(t.weight) || 1.0));
+    let weights = tokens.map((t) => Math.max(0.1, Number((useBaseWeight && t.baseWeight != null) ? t.baseWeight : t.weight) || 1.0));
     let pauses = tokens.map((t) => Number(t.pauseStrength) || 0);
     if (tokens.length > maxUnits) {
       sampled = [];
@@ -827,9 +997,12 @@
         const bEnd = Math.min(n, Math.max(bStart + 1, Math.floor(((b + 1) * n) / maxUnits)));
         let pick = bStart;
         let bucketWeight = 0;
+        let bucketPause = 0;
         let anyKw = false;
         for (let k = bStart; k < bEnd; k++) {
-          bucketWeight += Math.max(0.1, Number(tokens[k].weight) || 1.0);
+          const wVal = Number((useBaseWeight && tokens[k].baseWeight != null) ? tokens[k].baseWeight : tokens[k].weight) || 1.0;
+          bucketWeight += Math.max(0.1, wVal);
+          bucketPause = Math.max(bucketPause, Number(tokens[k].pauseStrength) || 0);
           if (tokens[k].isKeyword && !anyKw) {
             pick = k;
             anyKw = true;
@@ -837,7 +1010,7 @@
         }
         sampled.push(tokens[pick]);
         weights.push(bucketWeight);
-        pauses.push(0);
+        pauses.push(bucketPause);
       }
     }
 
@@ -1056,6 +1229,70 @@
       : [];
     if (!list.length) return [];
 
+    // Fast path for OCR-supplied spans that already carry exact detected line IDs:
+    // preserve OCR line boundaries and gutter splits verbatim instead of re-guessing.
+    const allHaveOcrLineId = list.every(
+      (e) => e.ocrLineId != null && Number.isInteger(Number(e.ocrLineId)) && Number(e.ocrLineId) >= 0,
+    );
+    if (allHaveOcrLineId) {
+      const grouped = new Map();
+      for (let i = 0; i < list.length; i++) {
+        const e = list[i];
+        const key = Number(e.ocrLineId);
+        if (!grouped.has(key)) grouped.set(key, []);
+        grouped.get(key).push(e);
+      }
+      const ocrLines = [];
+      grouped.forEach((items, lineId) => {
+        const sortedItems = items.slice().sort((a, b) => a.x - b.x);
+        let yMin = Infinity, yMax = -Infinity, xMin = Infinity, xMax = -Infinity, ySum = 0;
+        const spans = [];
+        const texts = [];
+        let blockId = null;
+        let layoutClass = "";
+        for (let i = 0; i < sortedItems.length; i++) {
+          const it = sortedItems[i];
+          spans.push(it.idx);
+          texts.push(it.text);
+          yMin = Math.min(yMin, it.y);
+          yMax = Math.max(yMax, it.y + (it.h || 0));
+          xMin = Math.min(xMin, it.x);
+          xMax = Math.max(xMax, it.x + (it.w || 0));
+          ySum += it.y + (it.h || 0) * 0.5;
+          if (blockId == null && it.ocrBlockId != null && Number.isInteger(Number(it.ocrBlockId))) {
+            blockId = Number(it.ocrBlockId);
+          }
+          if (!layoutClass && it.layoutClass) {
+            layoutClass = String(it.layoutClass);
+          }
+        }
+        const lineH = Math.max(1, yMax - yMin);
+        const kerningTol = Math.max(0.5, Math.min(2.5, lineH * 0.08));
+        ocrLines.push({
+          yCenter: sortedItems.length ? (ySum / sortedItems.length) : 0,
+          spans,
+          texts,
+          text: _joinLineItemsText(sortedItems, kerningTol),
+          yMin: isFinite(yMin) ? yMin : 0,
+          yMax: isFinite(yMax) ? yMax : 1,
+          xMin: isFinite(xMin) ? xMin : 0,
+          xMax: isFinite(xMax) ? xMax : 1,
+          h: isFinite(lineH) ? lineH : 1,
+          ocrLineId: lineId,
+          ocrBlockId: blockId,
+          layoutClass,
+        });
+      });
+      return sortItemsByReadingRows(
+        ocrLines,
+        null,
+        (l) => l.yCenter,
+        (l) => l.xMin,
+        (l) => l.h,
+        true,
+      );
+    }
+
     const typicalH = median(list.map((e) => e.h).filter((h) => isFinite(h) && h > 0)) || 12;
     const yTol = Math.max(2, typicalH * 0.95);
 
@@ -1202,16 +1439,14 @@
       }
     }
 
-    const medH = median(outLines.map((l) => l.h).filter((h) => isFinite(h) && h > 0)) || typicalH;
-    const sameRowTol = Math.max(2, medH * 0.35);
-    outLines.sort((a, b) => {
-      const dy = a.yCenter - b.yCenter;
-      if (Math.abs(dy) <= sameRowTol) {
-        if (Math.abs(a.xMin - b.xMin) > 0.5) return a.xMin - b.xMin;
-      }
-      return dy;
-    });
-    return outLines;
+    return sortItemsByReadingRows(
+      outLines,
+      null,
+      (l) => l.yCenter,
+      (l) => l.xMin,
+      (l) => l.h,
+      true,
+    );
   }
 
   function groupLinesIntoColumns(lines, pageWidth, yIncreasesDown) {
@@ -1222,21 +1457,14 @@
     if (!list.length) return [lines || []];
     const pw = isFinite(pageWidth) ? Math.max(1, pageWidth) : 1;
 
-    const sortLines = (arr) => {
-      const out = (arr || []).slice();
-      const medH = median(out.map(_lineHeight).filter((h) => h > 0));
-      const sameRowTol = Math.max(2, (medH || 0) * 0.35);
-      out.sort((a, b) => {
-        const ay = _lineYCenter(a);
-        const by = _lineYCenter(b);
-        const dy = down ? (ay - by) : (by - ay);
-        if (Math.abs(dy) <= sameRowTol) {
-          if (Math.abs((a.xMin || 0) - (b.xMin || 0)) > 0.5) return (a.xMin || 0) - (b.xMin || 0);
-        }
-        return dy;
-      });
-      return out;
-    };
+    const sortLines = (arr) => sortItemsByReadingRows(
+      arr || [],
+      null,
+      _lineYCenter,
+      (l) => l.xMin || 0,
+      _lineHeight,
+      down,
+    );
 
     const usable = list.filter((l) => {
       const w = _lineWidth(l);
@@ -1298,7 +1526,11 @@
       const overlapX = Math.min(lB.x1, rB.x1) - Math.max(lB.x0, rB.x0);
       const minW = Math.max(1, Math.min(Math.max(1, lB.x1 - lB.x0), Math.max(1, rB.x1 - rB.x0)));
       const overlapFrac = overlapX > 0 ? (overlapX / minW) : 0;
-      if (overlapFrac > 0.30 || Math.min(coverL, coverR) < 0.45) {
+      const cleanGutter = overlapFrac <= 0.08 && (rB.x0 - lB.x1) >= Math.max(12, pw * 0.02);
+      // Allow short trailing second columns (e.g. last page of a 2-column paper)
+      // when there is a clean whitespace gutter separating left and right columns.
+      const minCover = cleanGutter ? 0.12 : 0.45;
+      if (overlapFrac > 0.30 || Math.min(coverL, coverR) < minCover) {
         return null;
       }
 
@@ -1412,6 +1644,8 @@
           _lastYMin: line.yMin,
           _lastYMax: line.yMax,
           _lastH: lineH,
+          _ocrBlockId: line.ocrBlockId != null ? line.ocrBlockId : null,
+          _layoutClass: line.layoutClass || "",
         };
         continue;
       }
@@ -1422,6 +1656,24 @@
         : (current._lastYMin - line.yMax);
       const refLineH = Math.max(1, Math.min(current._lastH || colMedianH, colMedianH * 1.6));
       const gapLimit = Math.max(4, refLineH * 0.95);
+
+      // Respect explicit OCR layout block / heading transitions when available.
+      const lineBlockId = line.ocrBlockId != null ? line.ocrBlockId : null;
+      const lineLayoutClass = line.layoutClass || "";
+      const ocrBlockChanged = (
+        lineBlockId != null &&
+        current._ocrBlockId != null &&
+        lineBlockId !== current._ocrBlockId
+      );
+      const layoutClassChanged = !!(
+        lineLayoutClass &&
+        current._layoutClass &&
+        lineLayoutClass !== current._layoutClass
+      );
+      const headingScaleBreak = (
+        (lineH >= refLineH * 1.38 || (current._lastH || refLineH) >= lineH * 1.38) &&
+        gap >= -1
+      );
 
       // Disjoint horizontal columns on the same baseline should never merge.
       let disjointSameRow = false;
@@ -1451,7 +1703,14 @@
         gap >= -2
       );
 
-      if (disjointSameRow || gap > gapLimit || looksLikeNewIndentedPara) {
+      if (
+        disjointSameRow ||
+        ocrBlockChanged ||
+        layoutClassChanged ||
+        headingScaleBreak ||
+        gap > gapLimit ||
+        looksLikeNewIndentedPara
+      ) {
         paragraphs.push(current);
         current = {
           pageNum,
@@ -1466,6 +1725,8 @@
           _lastYMin: line.yMin,
           _lastYMax: line.yMax,
           _lastH: lineH,
+          _ocrBlockId: lineBlockId,
+          _layoutClass: lineLayoutClass,
         };
       } else {
         current.text = mergeHyphenated(current.text, lineText);
@@ -1479,6 +1740,8 @@
         current._lastYMin = line.yMin;
         current._lastYMax = line.yMax;
         current._lastH = lineH;
+        if (lineBlockId != null) current._ocrBlockId = lineBlockId;
+        if (lineLayoutClass) current._layoutClass = lineLayoutClass;
       }
     }
 
@@ -1489,6 +1752,8 @@
       delete paragraphs[i]._lastYMin;
       delete paragraphs[i]._lastYMax;
       delete paragraphs[i]._lastH;
+      delete paragraphs[i]._ocrBlockId;
+      delete paragraphs[i]._layoutClass;
     }
     return paragraphs;
   }
@@ -1662,6 +1927,8 @@
     mergeHyphenated,
     median,
     isNonBreakingPeriod,
+    assessTextContentQuality,
+    buildJoinedSpanModel,
     splitTextIntoSentenceRanges,
     orderSpanIndicesForReading,
     splitParagraphEntriesIntoSentences,

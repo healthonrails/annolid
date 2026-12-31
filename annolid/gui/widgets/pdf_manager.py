@@ -155,6 +155,7 @@ class PdfManager(QtCore.QObject):
             )
             viewer.reading_log_event.connect(self._on_reading_log_event)
             viewer.keyword_config_changed.connect(self._on_keyword_config_changed)
+            viewer.ocr_status_changed.connect(self._on_ocr_status_changed)
             self.viewer_stack.addWidget(viewer)
             self.pdf_viewer = viewer
         return self.pdf_viewer
@@ -264,6 +265,10 @@ class PdfManager(QtCore.QObject):
             )
             controls.auto_keywords_changed.connect(
                 self._set_auto_keyword_highlighting_enabled
+            )
+            controls.ocr_assist_changed.connect(self._set_ocr_assist_enabled)
+            controls.ocr_current_page_requested.connect(
+                self._ocr_current_pdf_page_in_viewer
             )
 
         if self.pdf_reader_dock is not None:
@@ -809,6 +814,8 @@ class PdfManager(QtCore.QObject):
         controls.set_keywords(viewer.highlight_keywords())
         controls.set_keyword_highlighting_enabled(viewer.keyword_highlighting_enabled())
         controls.set_auto_keywords_enabled(viewer.auto_keyword_highlighting_enabled())
+        controls.set_ocr_assist_enabled(viewer.ocr_assist_enabled())
+        controls.set_ocr_status(viewer.ocr_status_text())
 
     def _sync_pdf_log_entries(self) -> None:
         widget = self.pdf_log_widget
@@ -892,6 +899,37 @@ class PdfManager(QtCore.QObject):
     def _set_auto_keyword_highlighting_enabled(self, enabled: bool) -> None:
         if self.pdf_viewer is not None:
             self.pdf_viewer.set_auto_keyword_highlighting_enabled(enabled)
+
+    def _set_ocr_assist_enabled(self, enabled: bool) -> None:
+        if self.pdf_viewer is not None:
+            self.pdf_viewer.set_ocr_assist_enabled(enabled)
+
+    def _on_ocr_status_changed(self, message: str) -> None:
+        if self.pdf_reader_controls is not None:
+            self.pdf_reader_controls.set_ocr_status(message)
+
+    def _ocr_current_pdf_page_in_viewer(self) -> None:
+        viewer = self.pdf_viewer
+        if viewer is None:
+            return
+        try:
+            import importlib.util
+
+            if importlib.util.find_spec("onnxruntime") is None:
+                from annolid.gui.runtime_installer import ensure_gui_capability
+
+                parent = (
+                    self.window if isinstance(self.window, QtWidgets.QWidget) else None
+                )
+                if not ensure_gui_capability(
+                    parent,
+                    "ocr",
+                    feature_title="PDF OCR Reading & Highlighting",
+                ):
+                    return
+        except Exception as exc:
+            logger.debug("PDF viewer OCR capability precheck failed: %s", exc)
+        viewer.ocr_current_page(force=True)
 
     def _on_keyword_config_changed(
         self, keywords: list[str], enabled: bool, auto_enabled: bool

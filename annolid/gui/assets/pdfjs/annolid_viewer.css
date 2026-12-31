@@ -277,6 +277,8 @@ html, body {
       overflow: hidden;
       opacity: 1;
       user-select: text;
+      -webkit-text-fill-color: transparent;
+      color: transparent;
       -webkit-user-select: text;
       cursor: text;
       z-index: 10;
