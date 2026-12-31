@@ -1328,6 +1328,7 @@ def test_residual_r1_runtime_cli_tracker_tensorboard_and_realtime(
         model="yolo11n.pt",
         data="data.yaml",
         overrides={"cfg": "/tmp/evil.yaml", "MODE": "val", "lr0": 0.005},
+        yolo_cmd=["yolo"],
     )
     assert not any(tok.lower().startswith(("cfg=", "mode=")) for tok in stripped_cmd)
     assert "lr0=0.005" in stripped_cmd
@@ -1336,6 +1337,7 @@ def test_residual_r1_runtime_cli_tracker_tensorboard_and_realtime(
             model="yolo11n.pt",
             data="data.yaml",
             overrides={"optimizer": "SGD\nmode=val"},
+            yolo_cmd=["yolo"],
         )
     resumed_cmd = build_yolo_train_command(
         model="last.pt",
@@ -1343,6 +1345,7 @@ def test_residual_r1_runtime_cli_tracker_tensorboard_and_realtime(
         epochs=None,
         imgsz=None,
         resume=True,
+        yolo_cmd=["yolo"],
     )
     assert "resume=True" in resumed_cmd
     assert not any(tok.startswith("epochs=") for tok in resumed_cmd)
@@ -1899,6 +1902,7 @@ def test_second_pass_wave1_runtime_cli_inference_and_realtime(
         imgsz=640,
         batch=4,
         device="auto",
+        yolo_cmd=["yolo"],
     )
     assert "device=auto" not in cmd
     with pytest.raises(ValueError, match="remote URL"):
@@ -1906,6 +1910,7 @@ def test_second_pass_wave1_runtime_cli_inference_and_realtime(
             model="yolo11n.pt",
             data="data.yaml",
             overrides={"pretrained": "https://evil.example/weights.pt"},
+            yolo_cmd=["yolo"],
         )
 
     # 6. Direct .engine backend selection requires CUDA; export honors format= and CoreML half=True on CPU

@@ -983,6 +983,11 @@ class ProjectWizard(QtWidgets.QWizard):
 
         self.setWindowTitle("New Annolid Project")
         self.setWizardStyle(QtWidgets.QWizard.ModernStyle)
+        # Prevent Qt6 on macOS from probing CoreTypes.bundle via NSBundle when
+        # BackgroundPixmap is unset (avoids NSInvalidArgumentException in headless/sandboxed runs).
+        transparent_bg = QtGui.QPixmap(1, 1)
+        transparent_bg.fill(QtCore.Qt.transparent)
+        self.setPixmap(QtWidgets.QWizard.BackgroundPixmap, transparent_bg)
         self.setMinimumSize(800, 600)
 
         # Set up pages
