@@ -8,8 +8,8 @@ Contributions of every kind are welcome — from bug reports, documentation impr
 2. **Open an issue to align early.** If your issue or feature request is new, open a concise [GitHub Issue](https://github.com/healthonrails/annolid/issues). Many helpful contributions (documentation guides, workflow recipes, test cases) require little or no code.
 3. **Fork, branch, and submit a pull request.**
    - Fork the repository and create a focused feature/fix branch.
-   - Set up a local `.venv` with `uv venv .venv --python 3.11 && source .venv/bin/activate && uv pip install -e ".[gui,test]"`.
-   - Run targeted tests (`QT_QPA_PLATFORM=offscreen pytest -q ...`) and formatting/linting (`ruff check` / `ruff format --check`).
+   - Set up a local `.venv` with `uv venv .venv --python 3.14 && source .venv/bin/activate && uv pip install -e ".[gui,test]"`.
+   - Run targeted tests (`QT_QPA_PLATFORM=offscreen ANNOLID_DISABLE_BOT_AUTOSTART=1 pytest -q ...`), lean-install import checks (`pytest -q tests/test_lean_install_imports.py`), architectural checks (`python scripts/check_quality_ratchet.py`), and formatting/linting (`ruff check` / `ruff format --check`).
    - Open a pull request referencing the issue and enable **"Allow edits by maintainers"** so reviews go smoothly.
 
 ## Contributing to This Book & Docs

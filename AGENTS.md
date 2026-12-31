@@ -37,11 +37,12 @@ Priority order (never trade higher items for lower ones):
 - **Layer rules:** Interfaces call `services`/`infrastructure` facades, not each other and not `annolid.core.agent` directly from GUI widgets/dialogs; `domain` stays framework-agnostic; `infrastructure` never imports GUI code.
 
 **Key Subsystems**
-- `annolid/gui/` — `window_base.py`, `mixins/` (lifecycle, persistence, canvas, playback, label panel, shape editing), `widgets/` (`canvas.py`, `flags.py`, `timeline_panel.py`, dialogs), `controllers/`, `features/`.
-- `annolid/annotation/` & `annolid/io/` — LabelMe/COCO/YOLO/CSV/pose converters, `shape_io.py`, `svg_import.py`, `large_image/`.
-- `annolid/utils/` — `annotation_store.py` (`*_annotations.ndjson`), `atomic_io.py`, `safe_torch_load.py`, `llm_settings.py`, `devices.py`.
-- `annolid/tracker/`, `annolid/tracking/`, `annolid/segmentation/`, `annolid/postprocessing/` — point/VOS/SAM/YOLO trackers, pose filtering/evaluation, tracking reports.
-- `annolid/behavior/`, `annolid/colab/`, `annolid/sim2real/`, `annolid/core/agent/` — BORIS/IRR/TCN/cohort analytics, remote Colab execution, Sim-to-Real studio, Annolid Bot & tools.
+- `annolid/gui/` — `window_base.py`, `qt_threads.py` (`CallableTaskThread`, `NamedTaskThread`, `StudioTaskThread`, `retire_worker_thread`), `mixins/` (lifecycle, persistence, canvas, playback, label panel, shape editing), `widgets/` (`canvas.py`, `flags.py`, `timeline_panel.py`, dialogs & panel/tab mixins), `controllers/` (`_binding.py` `WindowControllerBase` + feature controllers), `features/`.
+- `annolid/detector/` — lean shared detection foundation (`base.py`, `checkpoints.py`, `text_prompt.py`, `tiling.py`, `countgd_runtime.py`, `grounding_dino.py`) and Annolid's `countgd/predict.py` wrapper.
+- `annolid/annotation/` & `annolid/io/` — LabelMe/COCO/YOLO/CSV/pose converters (`labelme2yolo.py` + `labelme2yolo_io.py` / `labelme2yolo_pose.py`), `shape_io.py`, `svg_import.py`, `large_image/`.
+- `annolid/utils/` — `annotation_store.py` (`*_annotations.ndjson`), `atomic_io.py`, `coerce.py` (`safe_float`, `safe_int`, `utc_now_iso`), `video_probe.py` (`open_video_capture`, `probe_video_metadata`, `seek_capture_frame`), `safe_torch_load.py`, `llm_settings.py`, `devices.py`.
+- `annolid/tracker/`, `annolid/tracking/`, `annolid/segmentation/`, `annolid/postprocessing/` — point/VOS/SAM/YOLO trackers (`dino_keypoint_tracker.py` + feature/refinement mixins, `yolos.py` + extractor/runner modules), pose filtering/evaluation, tracking reports.
+- `annolid/behavior/`, `annolid/colab/`, `annolid/sim2real/`, `annolid/core/agent/` — BORIS/IRR/TCN/cohort analytics, remote Colab execution, Sim-to-Real studio, Annolid Bot & tools (`annolid_run.py` + policy/sandbox modules).
 
 ---
 
@@ -63,7 +64,7 @@ Unless a task explicitly targets a bug in an Annolid wrapper inside one of these
 ## 4. Annolid-Specific Invariants & Footguns
 
 ### 4.1 Lean `annolid[gui]` & Frozen Bundle Boundaries
-- Core entrypoints (`annolid.main`, `annolid.engine.cli`, `annolid.gui.launcher`, `annolid.gui.app`, `annolid.gui.window_base`, `annolid.core.agent.tools`, `annolid.colab.service`, `annolid.sim2real`, `annolid.services.training_monitor_cli`) **must import cleanly without optional extras** (`torch`, `torchvision`, `ultralytics`, `matplotlib`, `scipy`, `sklearn`, `skimage`, `h5py`, `onnxruntime`, `transformers`, `diffusers`, `lancedb`, `fitz`, `gdown`, `tensorboard`, `openai`, `anthropic`, `sounddevice`, `librosa`, `pyvips`, `openslide`, `ffpyplayer`).
+- Core entrypoints (`annolid.main`, `annolid.engine.cli`, `annolid.gui.launcher`, `annolid.gui.app`, `annolid.gui.window_base`, `annolid.core.agent.tools`, `annolid.colab.service`, `annolid.sim2real`, `annolid.services.training_monitor_cli`) **must import cleanly without optional extras** (`torch`, `torchvision`, `ultralytics`, `matplotlib`, `scipy`, `sklearn`, `skimage`, `h5py`, `onnxruntime`, `transformers`, `diffusers`, `lancedb`, `pymupdf`/`fitz`, `gdown`, `tensorboard`, `openai`, `anthropic`, `sounddevice`, `librosa`, `pyvips`, `openslide`, `ffpyplayer`).
 - Keep `annolid/core/agent/tools/__init__.py` PEP 562 lazy (`__getattr__`).
 - Frozen desktop bundles (`annolid.spec` + `scripts/check_distribution_artifacts.py`) intentionally exclude ML stacks and `pandas`. Do not add eager top-level `pandas` or `matplotlib` imports to `annolid/gui/` modules; import lazily inside methods.
 - Whenever modifying dependencies/extras in `pyproject.toml`, keep `annolid/infrastructure/capabilities.py`, `annolid.spec` (if runtime assets change), and `uv.lock` synchronized.
@@ -78,11 +79,11 @@ Unless a task explicitly targets a bug in an Annolid wrapper inside one of these
 - Validate: dirty state, selection/visibility/checkbox state, file/frame switches, unsaved-change prompts, load/save transitions, Undo/Redo sync, and UI responsiveness.
 - **PySide6 checkbox gotcha:** `QCheckBox.stateChanged` emits an `int`, which does not reliably equal `Qt.CheckState.Checked` in PySide6 — use `checkbox.isChecked()` instead of `state == Qt.Checked`.
 - **Shortcuts:** Scope dock/panel `QShortcut`s with `Qt.WidgetWithChildrenShortcut` so they never hijack main-window `Ctrl+Z` / `Ctrl+S` / `Delete` shortcuts.
-- **Threading:** Never block the UI thread with network calls, package installs, or heavy loops; never mutate Qt widgets from worker threads; ensure worker `finally:` cleanup and `finished` signals fire even on cancel/error.
+- **Threading & Controllers:** Never block the UI thread with network calls, package installs, or heavy loops; never mutate Qt widgets from worker threads; ensure worker `finally:` cleanup and `finished` signals fire even on cancel/error. Reuse `annolid.gui.controllers._binding.WindowControllerBase` for new window controllers and `annolid.gui.qt_threads` (`CallableTaskThread`, `NamedTaskThread`, `StudioTaskThread`, `retire_worker_thread`) instead of ad-hoc `QThread` boilerplate.
 
 ### 4.4 ML, Tracking & Scientific Correctness
-- **Frame ranges:** `CV2Video.get_frames_between(start, end)` is half-open `[start, end)`, whereas tracker/UI `end_frame` is often inclusive or `-1` (meaning `total_frames - 1`). Normalize `end_frame` explicitly at entry boundaries.
-- **PyTorch hygiene:** Never call global `torch.set_grad_enabled(False)` (breaks training in the same session); scope inference with `with torch.inference_mode():`. Always load checkpoints via `annolid.utils.safe_torch_load.safe_torch_load(path, map_location=...)` (never raw `torch.load`, and do not pass `weights_only=`). Honor explicit `device="cpu"` requests.
+- **Frame ranges & media probing:** `CV2Video.get_frames_between(start, end)` is half-open `[start, end)`, whereas tracker/UI `end_frame` is often inclusive or `-1` (meaning `total_frames - 1`). Normalize `end_frame` explicitly at entry boundaries. Reuse `annolid.utils.video_probe` (`probe_video_metadata`, `open_video_capture`, `seek_capture_frame`) and `annolid.utils.coerce` (`safe_float`, `safe_int`, `utc_now_iso`) instead of duplicating capture-probing or coercion helpers.
+- **PyTorch & device hygiene:** Never call global `torch.set_grad_enabled(False)` (breaks training in the same session); scope inference with `with torch.inference_mode():`. Always load checkpoints via `annolid.utils.safe_torch_load.safe_torch_load(path, map_location=...)` (never raw `torch.load`, and do not pass `weights_only=`). Honor explicit `device="cpu"` requests and reuse `annolid.utils.devices` (`resolve_device_str`, `clear_device_cache`) rather than raw `torch.cuda.empty_cache()` or ad-hoc device probes.
 - **No data leakage / silent distortion:** Split train/val by `source_group` before oversampling; mask padded sequence steps (`-100`) in TCN training; split temporal smoothing across non-contiguous frame gaps; use word-boundary regexes (not bare substrings) for behavior/event classification.
 
 ### 4.5 Security & Agent Sandboxing
@@ -117,15 +118,15 @@ export ANNOLID_DISABLE_BOT_AUTOSTART=1
 
 | Surface Touched | Required Validation Commands |
 | --- | --- |
-| **Any Python change** | `.venv/bin/ruff format --check --config pyproject.toml annolid tests scripts`<br>`.venv/bin/ruff check --config pyproject.toml annolid tests scripts`<br>`.venv/bin/pytest -q <targeted_test_files>` |
-| **Core / GUI / CLI / agent tools imports** | `.venv/bin/pytest -q tests/test_lean_install_imports.py` (verifies zero optional-extra leakage) |
+| **Any Python change** | `.venv/bin/ruff format --check --config pyproject.toml annolid tests scripts`<br>`.venv/bin/ruff check --config pyproject.toml annolid tests scripts`<br>`.venv/bin/python scripts/check_quality_ratchet.py`<br>`.venv/bin/pytest -q <targeted_test_files>` |
+| **Core / GUI / CLI / agent tools imports** | `.venv/bin/pytest -q tests/test_lean_install_imports.py tests/test_module_exports_contracts.py` (verifies zero optional-extra leakage and public exports) |
 | **GUI widgets / dialogs / mixins** | Targeted GUI tests + check no eager `pandas`/`matplotlib` top-level imports |
 | **Dependencies / `pyproject.toml` / `annolid.spec` / release** | `uv lock --check`<br>`.venv/bin/python -m build --no-isolation --outdir /tmp/annolid_dist_check`<br>`.venv/bin/python scripts/check_distribution_artifacts.py /tmp/annolid_dist_check/*.whl /tmp/annolid_dist_check/*.tar.gz`<br>`.venv/bin/python -m twine check /tmp/annolid_dist_check/*.whl /tmp/annolid_dist_check/*.tar.gz`<br>*(clean `/tmp/annolid_dist_check` afterward)* |
 | **Shell scripts / installers** | `bash -n install.sh scripts/release.sh scripts/sync_docs_to_site_root.sh` |
 | **Docs / `mkdocs.yml` / `website/`** | `.venv/bin/python scripts/site_workflow.py check`<br>`NO_MKDOCS_2_WARNING=1 .venv/bin/mkdocs build --strict --clean --config-file mkdocs.yml -d /tmp/annolid_mkdocs_check && rm -rf /tmp/annolid_mkdocs_check` |
 | **High-risk / multi-subsystem / pre-release** | `source .venv/bin/activate && pytest --ignore=tests/test_sam3_prompt_transaction_contract.py` + `pytest tests/test_sam3_prompt_transaction_contract.py` + `pre-commit run --all-files` |
 
-Notes for pre-commit: hooks enforce `ruff check`, `ruff format`, trailing whitespace, EOF newline, YAML/TOML/JSON validity, large-file limits (`<=6 MB`), `codespell` (avoid typo-like short identifiers), and `gitleaks`.
+Notes for pre-commit & quality ratchet: `scripts/check_quality_ratchet.py` runs in a single stdlib-only pass to enforce layer boundaries, forbidden GUI eager imports, zero bare or broad silent `except: pass`, module (`<=2500` LOC) and function (`<470` LOC) caps, PySide6 `== Qt.Checked` avoidance, safe `torch.load`/`subprocess`/I/O patterns, and `QThread` hygiene. Pre-commit hooks additionally enforce `ruff check`, `ruff format`, trailing whitespace, EOF newline, YAML/TOML/JSON validity, large-file limits (`<=6 MB`), `codespell` (avoid typo-like short identifiers), and `gitleaks`.
 
 ---
 

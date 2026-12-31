@@ -30,6 +30,7 @@ Use this zoo to:
 | **Dense Multi-Animal Arenas & Repeated Objects** | *Drosophila*, mice, pellets (top-down) | CountGD (`checkpoint_best_regular.pth`), YOLO11s-seg | No (text/exemplar) or few-shot | `countgd_dense_counting` |
 | **Microscopy, Histology & Cell Segmentation** | Cells / tissue (microscopy) | MEDIAR Phase 1 & Phase 2 (`from_phase1.pth`, `from_phase2.pth`) | No | `mediar_microscopy_cell_seg` |
 | **Monocular Rearing Height & 3D Lifting** | Mouse, rat, fly (any) | Video Depth Anything Small (`video_depth_anything_vits.pth`) | No | `video_depth_anything_vits` |
+| **Canvas Image Creation, Frame Editing & Inpainting** | Any species / arena (any) | DreamLite2 Mobile INT8 ONNX (`dreamlite2-mobile-onnx-int8`, zero-PyTorch, auto-cached from GitHub Releases) | No (zero-shot) | `dreamlite2_mobile_onnx_int8` |
 | **Custom Arenas (EPM, Morris Water Maze, Y-Maze, Thermal)** | Mouse, rat, fly (any) | YOLO11s-seg / YOLO26s-pose + Sim-to-Real 3D bootstrapping | Few-shot (20–50 frames) or synthetic | `yolo11s_seg_finetune_base`, `yolo26s_pose_finetune_base` |
 
 ---
@@ -150,7 +151,7 @@ annolid-run model-zoo download tapnext_onnx_point_tracker
 ### 7. Dense Multi-Animal Counting, Microscopy & Monocular 3D Depth
 
 - **Dense small-animal / repeated object counting (e.g. *Drosophila* arenas, food pellets, pups):**
-  - [CountGD `checkpoint_best_regular.pth` (GitHub Release v1.2.0, 1.19 GB)](https://github.com/healthonrails/annolid/releases/download/v1.2.0/checkpoint_best_regular.pth)
+  - [CountGD `checkpoint_best_regular.pth` (GitHub Release v1.2.0, 1.19 GB, MD5 verified)](https://github.com/healthonrails/annolid/releases/download/v1.2.0/checkpoint_best_regular.pth) — self-contained checkpoint discovered automatically across `~/.annolid/models/countgd_dense_counting/`, `~/.annolid/models/`, and the user cache via Annolid's shared detector checkpoint resolver, with an offline wheel-bundled BERT tokenizer (no Hugging Face download required once cached). Supports text-only, single-box, and multi-box visual exemplar counting in the GUI (`CountGD` toggle), plus optional overlapping dense-scene tiling (`tile_grid` / `auto_tile`) and `count_summary()` in Python.
   - `annolid-run model-zoo download countgd_dense_counting`
 - **Microscopy & cell instance segmentation (brightfield / fluorescence / histology):**
   - [MEDIAR Phase 1 `from_phase1.pth` (Google Drive, MD5 verified)](https://drive.google.com/uc?id=168MtudjTMLoq9YGTyoD2Rjl_d3Gy6c_L) and [MEDIAR Phase 2 `from_phase2.pth` (Google Drive, MD5 verified)](https://drive.google.com/uc?id=1JJ2-QKTCk-G7sp5ddkqcifMxgnyOrXjx) (mirrored in the [shared Drive folder](https://drive.google.com/drive/folders/1t1eXxoSN2irKRBJ8I7i3LHkjdGev7whF?usp=sharing))
@@ -158,6 +159,9 @@ annolid-run model-zoo download tapnext_onnx_point_tracker
 - **Monocular video depth & 2D→3D behavioral lifting (rearing height, 3D arenas):**
   - [Video Depth Anything Small `video_depth_anything_vits.pth` (Hugging Face)](https://huggingface.co/depth-anything/Video-Depth-Anything-Small/resolve/main/video_depth_anything_vits.pth)
   - `annolid-run model-zoo download video_depth_anything_vits` (see [Video Depth Anything](video_depth_anything.md))
+- **Canvas image creation, video-frame editing & non-destructive mask inpainting (zero-PyTorch INT8 ONNX):**
+  - [DreamLite2 Mobile INT8 ONNX (`dreamlite2-onnx-v1`, GitHub Release, 1.39 GB total, SHA-256 verified)](https://github.com/healthonrails/annolid/releases/tag/dreamlite2-onnx-v1) — automatically downloaded and cached into `~/.annolid/models/dreamlite2-mobile-onnx-int8` on first use in **AI & Models → Image Editing…** (including empty-canvas **Create** mode) or CLI (`annolid-run predict image-edit`).
+  - `annolid-run model-zoo download dreamlite2_mobile_onnx_int8` (see [Canvas Image Creation & Video Frame Editing Tutorial](tutorials/canvas_video_frame_editing_tutorial.md))
 
 ---
 

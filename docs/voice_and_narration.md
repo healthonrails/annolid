@@ -12,14 +12,14 @@ You can open **Voice & Narration Studio** from any of four entry points:
 
 - **AI & Models → Voice & Narration Studio…**
 - **Settings → Voice & Narration Studio…**
-- Inside the **PDF Speech** dock, click **Voice Studio…**
+- Inside the PDF viewer toolbar, click the **Voice & TTS Settings** icon (or open the toolbar menu → **Voice & TTS settings**) to open the floating settings popover on the **Voice** tab, then click **Voice Studio…**
 - Inside **Settings → LLM / Bot Settings → Text-to-Speech**, click **Voice Studio & Profiles…**
 
 ### What You Can Do Inside the Studio
 
 1. **Tab 1 — Voice & Profiles:**
    - Choose an engine (`Auto`, `Kokoro`, `Pocket (Kyutai)`, `NeuTTS`, `gTTS`) and attach or microphone-record a reference voice prompt WAV (or `.mtv` for NeuTTS).
-   - For **NeuTTS**, Annolid automatically offers to install the optional `neutts` runtime package on first use, lets you browse and download built-in/sample voices across 9 languages (`en`, `fr`, `de`, `es`, `it`, `pt`, `ja`, `ko`, `zh`), and enables automatic per-utterance language detection (`Auto-detect language from text`) so multilingual PDFs and chats switch voices seamlessly.
+   - For **NeuTTS**, Annolid automatically offers to install the optional `neutts` runtime package on first use, lets you browse and download built-in/sample voices across 9 languages (`en`, `fr`, `de`, `es`, `it`, `pt`, `ja`, `ko`, `zh`), and enables automatic per-utterance language detection (`Auto-detect language from text`) so multilingual PDFs and chats switch voices seamlessly. When cloning a custom reference WAV with NeuTTS, click **Auto-Transcribe** (or let Annolid transcribe the reference clip locally on first synthesis); long or paused reference clips are automatically trimmed of excess silence for reliable speech generation.
    - Click **Test Voice** to hear a live sample immediately without leaving the dialog.
    - Click **Save…** to store reusable named profiles (stored atomically in `~/.annolid/voice_profiles.json`).
    - Click **Share…** to export a portable `.zip` bundle (which packages `voice_profile.json` + your custom reference prompt `.wav` with zero machine-local paths) or a clean `.json` file.
@@ -30,6 +30,14 @@ You can open **Voice & Narration Studio** from any of four entry points:
 3. **Tab 3 — Batch Narration & Captions:**
    - Write or load a multi-scene `.json`, `.md` (`## Scene Title` sections), or `.txt` (blank-line paragraphs) script.
    - Generate individual scene `.wav` files, a combined stereo `44.1 kHz` `master_audio.wav` (with optional subtle scene transition chimes), synchronized `captions.srt`, and `voiceover_manifest.json`.
+
+### Reading PDFs Aloud in the Integrated PDF Viewer
+
+Annolid's embedded QtWebEngine **PDF.js** viewer keeps the document full-width by default rather than pinning permanent right-side docks:
+
+- **Toolbar playback & navigation:** Use the toolbar **Play / Stop / Pause** icons, click any text block to start reading from that point, and toggle Find or Document Outline directly from the viewer.
+- **Floating on-demand settings popover:** Click the toolbar icons (or the toolbar menu) to open the floating popover across five tabs — **Reader** (read-aloud options, dot-leader filler skipping such as `....`, keyword highlights, and background OCR assist), **Voice** (engine, voice picker, NeuTTS voice cloning, and **Voice Studio…**), **View** (page jump, zoom, Find/Outline, and **OCR Pages (Annotate)**), **Log** (reading history and bookmarks), and **Files** (recent PDFs).
+- **Multi-column background OCR:** Background `OCRia-nano-1` layout analysis runs automatically in the PDF viewer to improve reading order and sentence highlighting on multi-column papers and scanned documents. Closing Annolid during active speech playback or background OCR cancels workers cleanly without hanging.
 
 ---
 

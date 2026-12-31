@@ -124,6 +124,8 @@ For full precedence rules, CLI `--run-config` templates, environment variables, 
 - [uv Setup](install_with_uv.md)
 - [One-Line Installer](one_line_install_choices.md)
 - [Workflows](workflows.md)
+- [Pretrained Model Zoo](model_zoo.md)
+- [Architecture Layers](architecture_layers.md)
 - [Project Health, Diff, Merge & Snapshots](project_health_and_annotation_ops.md)
 - [Featured Walkthrough (`mouse083_task1_annotator1`)](tutorials/mouse083_resident_intruder_showcase.md)
 - [Reporting and Statistics](reporting_and_statistics.md)
@@ -131,7 +133,17 @@ For full precedence rules, CLI `--run-config` templates, environment variables, 
 - [Simulation and FlyBody](simulation_flybody.md)
 - [Instance Body Part Segmentation](body_part_segmentation.md)
 - [DINOv3 Keypoint Tracking](dinov3_keypoint_tracking.md)
+- [Bidirectional Cutie Verification](bidirectional_cutie.md)
+- [Cutie Mask-Guided Pose ID Audit](cutie_pose_id_audit.md)
+- [YOLO & YOLOE Fine-Tuning and Inference](yolo_workflow.md)
+- [Pose Estimation Workflow](pose_estimation_workflow.md)
+- [DeepLabCut, SLEAP & Pose Interoperability](pose_interoperability.md)
+- [Keypoint-MoSeq Studio](keypoint_moseq.md)
 - [COCO Data Flow](coco_data_flow.md)
+- [Local OCR (`OCRia-nano-1`)](ocr_ocria_nano.md)
+- [Voice, TTS & Narration Studio](voice_and_narration.md)
+- [Tutorial Video Studio](tutorial_video_studio.md)
+- [Explainer Video Studio](explainer_video_studio.md)
 - [Tutorials](tutorials.md)
 - [Zone Analysis](zone_analysis.md)
 - [Identity Repair and Governor](identity_governor.md)
@@ -160,10 +172,14 @@ The current Zulip UI flow is part of the Annolid Bot dock and depends on the Zul
 
 ## Selected Repository Paths
 
-- GUI code: `annolid/gui/`
+- GUI code: `annolid/gui/` (`controllers/_binding.py`, `qt_threads.py`, `mixins/`, `features/`, `widgets/`)
 - Bot widget code: `annolid/gui/widgets/ai_chat_widget.py`
+- Shared detector & text-prompt stack: `annolid/detector/` (`base.py`, `checkpoints.py`, `text_prompt.py`, `tiling.py`, `countgd_runtime.py`, `grounding_dino.py`)
+- Shared lean utilities: `annolid/utils/` (`coerce.py`, `video_probe.py`, `devices.py`, `annotation_store.py`, `atomic_io.py`)
 - Agent/channel config schema: `annolid/core/agent/config/`
 - CLI plugin entry point: `annolid/engine/cli.py`
+- Quality & architecture ratchet: `scripts/check_quality_ratchet.py`
+- Lean-install & export contract tests: `tests/test_lean_install_imports.py`, `tests/test_module_exports_contracts.py`
 - Tutorial notebooks: `docs/tutorials/`
 - MkDocs config: `mkdocs.yml`
 

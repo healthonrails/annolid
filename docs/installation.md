@@ -206,7 +206,7 @@ Useful extras currently defined in `pyproject.toml` include:
 - `webengine`: Qt WebEngine add-ons (`PySide6-Addons`, `PySide6-WebEngine`) for embedded PDF.js, Three.js 3D, and web dashboards
 - `onnx`: ONNX Runtime for interactive SAM, TapNext, and VideoMT inference
 - `scientific`: `scipy`, `scikit-learn`, and `scikit-image` for clustering, PCA, and morphology
-- `pdf`: `pymupdf` for PDF rendering and page import
+- `pdf`: `pymupdf` for PDF text extraction, vector overlay import, and 200 DPI canvas OCR page stacks (install `webengine` for the integrated QtWebEngine PDF.js viewer)
 - `model_downloads`: `gdown` helper for Google Drive hosted checkpoints
 - `ml`: general ML/model runtime dependencies such as PyTorch, Transformers, Hugging Face Hub, ONNX Runtime, Hydra/OmegaConf, and COCO tooling
 - `test`: dependencies needed to import and run the default test collection
@@ -220,7 +220,7 @@ Useful extras currently defined in `pyproject.toml` include:
 - `onnx_gpu`: Windows/Linux ONNX Runtime CUDA provider
 - `large_image`: TIFF/OME-TIFF metadata and optional streaming backends (`tifffile`, `pyvips`, `openslide-python`)
 - `sam3`: SAM3-related dependencies
-- `image_editing`: diffusion/image-editing features
+- `image_editing`: ByteDance/DreamLite2 PyTorch runtime (`torch`, `diffusers`, `transformers>=5.16.1`, `safetensors`, `huggingface-hub`) for **DreamLite2 Base** (20-step dual-CFG) or local ONNX re-export. For lightweight zero-PyTorch **DreamLite2 Mobile** image creation and canvas frame inpainting, install the `image_editing_onnx` runtime capability (`annolid-run runtime install image_editing_onnx`, which installs `onnxruntime` + `tokenizers` and auto-caches the SHA-256 verified INT8 ONNX bundle from GitHub Releases on first use)
 - `text_to_speech`: read-aloud and narration features
 - `qwen3_embedding`: embedding-related utilities
 - `mediapipe`: MediaPipe-based workflows

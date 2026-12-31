@@ -50,8 +50,8 @@ If you already have a lab video with burned-in timestamps or a scanned/digital P
 ```python
 from pathlib import Path
 import cv2
-import fitz
 import numpy as np
+import pymupdf
 
 out = Path("/tmp/annolid_ocr_demo")
 out.mkdir(parents=True, exist_ok=True)
@@ -81,7 +81,7 @@ writer.release()
 
 # 2. Synthetic 3-page hybrid PDF (digital page 1, image-only scanned page 2, digital page 3)
 pdf_path = out / "protocol_demo.pdf"
-doc = fitz.open()
+doc = pymupdf.open()
 
 p0 = doc.new_page(width=540, height=360)
 p0.insert_text((36, 56), "BEHAVIORAL ASSAY PROTOCOL — COHORT B", fontsize=15)
@@ -93,7 +93,7 @@ cv2.putText(scan, "SCANNED LAB LOG: PAGE 2", (40, 110), cv2.FONT_HERSHEY_SIMPLEX
 cv2.putText(scan, "Dose: 2.5 mg/kg  Temp: 22.4 C", (40, 190), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (25, 25, 25), 2, cv2.LINE_AA)
 ok, png_buf = cv2.imencode(".png", scan)
 assert ok
-p1.insert_image(fitz.Rect(20, 20, 520, 340), stream=png_buf.tobytes())
+p1.insert_image(pymupdf.Rect(20, 20, 520, 340), stream=png_buf.tobytes())
 
 p2 = doc.new_page(width=540, height=360)
 p2.insert_text((36, 64), "SUMMARY TABLE — TRIAL DURATIONS", fontsize=14)
@@ -141,9 +141,9 @@ Annolid gives you two fast ways to OCR a multi-page PDF and inspect or edit ever
 
 1. Choose **File → Open PDF…** and open `/tmp/annolid_ocr_demo/protocol_demo.pdf`.
 2. Browse the document normally in Annolid's PDF viewer (for example, flip to Page 2, the scanned page).
-3. In the right-side **PDF Controls** dock, click **`OCR Pages (Annotate)`**.
+3. Open the floating toolbar settings popover (toolbar menu → **Page & View controls**, or click any toolbar settings icon and switch to the **View** tab) and click **`OCR Pages (Annotate)`**.
 4. Annolid automatically:
-   - Closes the PDF viewer docks and opens `protocol_demo.pdf` on the main canvas as a 200 DPI page stack (`Step Size = 1`),
+   - Closes the PDF viewer popover/panels and opens `protocol_demo.pdf` on the main canvas as a 200 DPI page stack (`Step Size = 1`),
    - Selects **`OCRia-nano-1 (ONNX OCR)`** in the AI dropdown,
    - Runs background OCR across all pages (`Page 1` and `Page 3` use PyMuPDF's instant born-digital text layer; `Page 2` runs OCRia-nano-1 ONNX automatically),
    - Saves per-page annotations to `protocol_demo/protocol_demo_annotations.ndjson` plus `protocol_demo_ocr.{md,csv,json}`, and

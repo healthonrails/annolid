@@ -100,6 +100,29 @@ Annolid now defines four top-level layers with explicit intent:
   - `annolid/gui/features/search.py`
   - `annolid/gui/features/timeline.py`
   - `AnnolidWindow` now composes these through `GuiFeatureDeps` and records typed feature state objects in `self.feature_states`.
+- Shared GUI controller and background worker foundations in place:
+  - `annolid/gui/controllers/_binding.py` (`WindowControllerBase`) provides the shared window-forwarding base inherited by 20+ GUI controllers.
+  - `annolid/gui/qt_threads.py` (`CallableTaskThread`, `NamedTaskThread`, `StudioTaskThread`, `retire_worker_thread`) centralizes background `QThread` execution and clean thread teardown across Studio dialogs and widgets.
+- Shared lean detector foundation in place (`annolid.detector`, lazy PEP 562 package exports, stdlib + NumPy at import time):
+  - `annolid/detector/base.py` (`BaseBoxDetector`, `TextPromptDetector`, image normalization/loading, optional `stop_event` dispatch).
+  - `annolid/detector/checkpoints.py` (`resolve_detector_checkpoint`, `bundled_bert_tokenizer_path`, `GROUNDING_DINO_SPECIAL_TOKEN_IDS`) unifying local, Model Zoo, and cache checkpoint lookup with atomic cancellable downloads.
+  - `annolid/detector/text_prompt.py` (`normalize_prompt_output_mode`, `normalize_prompt_boxes`, `extract_boxes_from_shapes`, `collect_detector_candidates`, `boxes_to_candidates`, `scored_boxes_to_candidates`).
+  - `annolid/detector/tiling.py` (`compute_tile_windows`, `offset_tile_candidates`, `run_tiled_detections`, `summarize_detections`) for overlapping tiled inference, seam NMS deduplication, and count summaries across `GroundingDINO` and `ObjectCounter` (CountGD).
+  - `annolid/detector/countgd_runtime.py` providing lean CountGD config parsing, token/score filtering, offline BERT config/tokenizer resolution, and backward-compatible re-exports.
+- Shared lean utility foundations in place:
+  - `annolid/utils/coerce.py` (`safe_float`, `safe_int`, `utc_now_iso`) for pure-stdlib numeric coercion and UTC ISO-8601 timestamps.
+  - `annolid/utils/video_probe.py` (`VideoMetadata`, `open_video_capture`, `probe_capture_metadata`, `probe_video_metadata`, `seek_capture_frame`) for centralized OpenCV video probing and frame seeking with deterministic `VideoCapture` cleanup.
+  - `annolid/utils/devices.py` (`resolve_device_str`, `clear_device_cache`) for unified PyTorch/ONNX device selection and cache release.
+- Decomposed domain, CLI, segmentation, and Studio dialog modules (preserving public entry-point facades and re-exports):
+  - Agent CLI tool: `annolid/core/agent/tools/annolid_run.py` delegates policy/validation to `annolid_run_policy.py` and execution/sandboxing to `annolid_run_sandbox.py`.
+  - CLI commands & parsers: `annolid/engine/cli_commands/behavior_ops.py` delegates to `behavior_ethogram_ops.py`, `tracking_analytics_ops.py`, and `pose_ops.py`; `parsers_tracking_pose.py` delegates to `parsers_tracking.py`, `parsers_body_parts.py`, and `parsers_pose.py`.
+  - YOLO segmentation runner: `annolid/segmentation/yolos.py` composes `yolo_result_extractors.py` and `yolo_video_runner.py`.
+  - DINO keypoint tracker: `annolid/tracking/dino_keypoint_tracker.py` composes `dino_keypoint_features.py` (`DinoKeypointFeatureMixin`) and `dino_keypoint_refinement.py` (`DinoKeypointRefinementMixin`), preserving lean zero-`torch` package imports.
+  - LabelMe → YOLO converter: `annolid/annotation/labelme2yolo.py` composes `labelme2yolo_io.py` (`Labelme2YoloIOMixin`) and `labelme2yolo_pose.py` (`Labelme2YoloPoseMixin`).
+  - Canvas & Studio dialogs: `annolid/gui/widgets/canvas_ai_prompts.py` composes `canvas_ai_async_jobs.py` and `canvas_sam_and_similarity.py`; `canvas.py` delegates to `canvas_interaction.py`, `canvas_painting.py`, `canvas_overlays.py`, `canvas_context_menu.py`, and `canvas_frame_edit_mixin.py`; `pose_workbench_dialog.py` composes `pose_workbench_tabs.py`; `train_model_dialog.py` composes `train_model_panels.py`, `train_model_dino_panel.py`, and `train_model_extra_panels.py`; `llm_settings_dialog.py` composes `llm_settings_provider_tabs.py`.
+  - PDF reader, background OCR & Voice/TTS stack: `annolid/gui/widgets/pdf_viewer_impl.py` composes `pdf_web_bridge.py`, `pdf_annotation_overlay.py`, `pdf_speech_controller.py`, and `pdf_viewer_bridge.py`, while `pdf_manager.py` hosts the toolbar-triggered floating `pdf_settings_popover.py` (`Reader`, `Voice`, `View`, `Log`, `Files` tabs) so the document fills the window by default. Interruptible daemon workers in `pdf_speech_controller.py`, `pdf_viewer_bridge.py`, and `annolid/agents/audio_playback.py` guarantee responsive app teardown, and `annolid/agents/neutts_tts.py` / `neutts_catalog.py` provide on-device NeuTTS multilingual synthesis and auto-transcribed voice cloning.
+- Preventive architecture & hygiene ratchet (`scripts/check_quality_ratchet.py`):
+  - Single-pass stdlib-only AST checker verifying layer boundaries, forbidden GUI eager imports, zero bare or broad silent `except: pass`, module (`<= 2500` LOC) and function (`< 470` LOC) caps, PySide6 `== Qt.Checked` avoidance, safe `torch.load` / `subprocess` / I/O usage, and `QThread` hygiene; paired with domain-organized test modules including consolidated `tests/test_lean_install_imports.py` and `tests/test_module_exports_contracts.py`.
 - Stable architecture wrappers in place:
   - `annolid.domain.*` re-exports canonical schema/event/track/keypoint/timeline/dataset types.
   - `annolid.services.*` exposes inference/training/export/search/tracking/agent APIs.
@@ -109,5 +132,6 @@ Annolid now defines four top-level layers with explicit intent:
 ## Next migration tranche
 
 - Keep moving remaining GUI modules toward `annolid.domain`, `annolid.services`, and `annolid.infrastructure` wrappers instead of direct `core` or `utils` imports.
+- Reuse `WindowControllerBase`, `annolid/gui/qt_threads.py`, `annolid/detector/` helpers, `annolid/utils/coerce.py`, `annolid/utils/video_probe.py`, and `annolid/utils/devices.py` when adding new features instead of introducing ad-hoc copies.
 - When new chat/tooling features are added, land them in the service/infrastructure facades first rather than importing `annolid.core.agent` from widgets or dialogs.
 - Keep `annolid/interfaces.*` as the public entry surfaces; avoid importing `annolid.interfaces` from the concrete GUI/CLI implementation modules themselves to prevent cycles.

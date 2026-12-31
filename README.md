@@ -61,6 +61,7 @@ Annolid combines a fast desktop annotation GUI (`annolid`), a composable CLI (`a
 | **Score behavior & publish reports** | Code BORIS-compatible ethograms with **Timeline** and **Flags**, discover unsupervised syllables in **Keypoint-MoSeq Studio**, compute calibrated kinematics, freezing, spatial zones, inter-rater reliability (IRR), and social hierarchy, and export self-contained **HTML5/SVG/Excel** reports. |
 | **Simulate 3D twins & Sim-to-Real** | Run offline Three.js + MuJoCo **Mouse**, **Rat v2 (NCAP)**, and ***Drosophila* FlyBody** digital twins, synthesize labeled datasets in **Sim-to-Real Studio**, and launch remote GPU training on **Google Colab**. |
 | **Audit, diff, merge & back up projects** | Run **Project Health Doctor**, compare runs with canvas ghost overlays, sync or merge dual-storage annotations, create leakage-free group splits, and back up with SHA-256 checksummed snapshots. |
+| **Create & edit images in canvas** | Generate new images directly onto an empty canvas or non-destructively edit/inpaint video frames with **ByteDance/DreamLite2** (auto-cached zero-PyTorch INT8 ONNX, distraction-free studio dock, brush masks, Before/After split wipe, and audio-preserving MP4 export). |
 | **Large images, depth & local OCR** | Navigate tiled TIFF / OME-TIFF slides with brain atlas overlays, estimate video depth (**Video Depth Anything**), and run local CPU OCR (**OCRia-nano-1**) on video overlays, PDFs, and images. |
 | **Assist workflows with Annolid Bot** | Open the in-app **Annolid Bot** dock for multimodal chat, typed `annolid-run` execution, sandboxed shell analysis, and optional **MCP** / cloud integrations. |
 
@@ -265,6 +266,7 @@ See the [Labeling Guide](docs/labeling_guide.md), [Legacy LabelMe Reference](ann
 | Multi-species 3D digital twins, neurocontrol & Sim-to-Real | [Multi-Species Digital Twins](docs/multi_species_digital_twins.md), [Mouse Simulator](docs/two_mice_simulation.md), [Sim-to-Real & Colab](docs/sim2real_colab_workflow.md) |
 | Project health doctor, run diff, merge & checksummed backups | [Project Health & Annotation Ops](docs/project_health_and_annotation_ops.md) |
 | Large TIFFs, atlas overlays & 3D brain reconstruction | [Large Image Guide](docs/large_image_guide.md), [Atlas Overlay Workflow](docs/atlas_overlay_workflow.md), [Brain 3D Reconstruction](docs/brain_3d_reconstruction.md) |
+| Canvas image creation & non-destructive video-frame editing | [Canvas Image Creation & Video Frame Editing (DreamLite2)](docs/tutorials/canvas_video_frame_editing_tutorial.md) |
 | Video depth, frame search, local OCR & voice studio | [Video Depth Anything](docs/video_depth_anything.md), [Behavior Embedding Search](docs/behavior_embedding_search.md), [Local OCR (`OCRia-nano-1`)](docs/ocr_ocria_nano.md), [Voice & Narration](docs/voice_and_narration.md) |
 | Google Colab remote GPU training & inference | [Google Colab Guide](docs/google_colab.md) |
 | Annolid Bot, skills, security & MCP integrations | [Agent and Automation](docs/agent_and_automation.md), [MCP](docs/mcp.md) |
@@ -299,8 +301,11 @@ export ANNOLID_DISABLE_BOT_AUTOSTART=1
 .venv/bin/python scripts/check_environment.py --mode repo
 .venv/bin/python scripts/check_quality_ratchet.py
 
-# Headless test suite with local line coverage (requires pytest-cov)
-.venv/bin/pytest --cov=annolid --cov-config=pyproject.toml --cov-report=term-missing \
+# Fast lean-install and module-export contract checks
+.venv/bin/pytest -q tests/test_lean_install_imports.py tests/test_module_exports_contracts.py
+
+# Headless test suite with parallel workers & local line coverage (requires pytest-xdist / pytest-cov)
+.venv/bin/pytest -n auto --cov=annolid --cov-config=pyproject.toml --cov-report=term-missing \
     --ignore=tests/test_sam3_prompt_transaction_contract.py
 ```
 

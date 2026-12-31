@@ -5,7 +5,7 @@ Annolid exposes two primary commands after installation:
 - **`annolid`** — launches the interactive Qt desktop GUI
 - **`annolid-run`** — runs tracking, training, Track QC, zone analysis, pose interoperability, Sim-to-Real, and HTML5 reporting from the terminal
 
-Annolid requires **Python 3.10+** (Python **3.11 or 3.12** is recommended for shared lab workstations).
+Annolid requires **Python 3.10+** (Python 3.10–3.15 is supported for the core/GUI workflow; **Python 3.14** is the recommended default for new environments).
 
 ```{tip}
 Looking for exhaustive installer flags, ONNX GPU troubleshooting, or air-gapped wheelhouse details? See the canonical [Installation Guide](https://annolid.com/portal/installation/), [One-Line Installer Choices](https://annolid.com/portal/one_line_install_choices/), and [uv Setup Guide](https://annolid.com/portal/install_with_uv/) on the Annolid Docs Portal.
@@ -62,7 +62,7 @@ annolid-run runtime install tracking sam3
 ```bash
 git clone --recurse-submodules https://github.com/healthonrails/annolid.git
 cd annolid
-uv venv .venv --python 3.11
+uv venv .venv --python 3.14
 source .venv/bin/activate
 uv pip install -e ".[gui]"
 ```
@@ -77,7 +77,7 @@ conda activate annolid-env
 annolid
 ```
 
-Need a different profile? Substitute `environment_no_GPU.yml` (CPU workstation), `environment_gpu.yml` (`annolid-gpu`, GPU tracking/training), or `environment_dev.yml` (`annolid-dev`, tests/lint/docs). For manual setup, use `conda create -n annolid-env -c conda-forge --override-channels python=3.11 pip ffmpeg git`.
+Need a different profile? Substitute `environment_no_GPU.yml` (CPU workstation), `environment_gpu.yml` (`annolid-gpu`, GPU tracking/training), or `environment_dev.yml` (`annolid-dev`, tests/lint/docs). For manual setup, use `conda create -n annolid-env -c conda-forge --override-channels python=3.14 pip ffmpeg git`.
 :::
 
 :::{tab-item} Air-Gapped / Offline
