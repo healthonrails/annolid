@@ -298,6 +298,40 @@ def isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return home
 
 
+# Process-level native/Qt runtime flags initialized lazily on first import or GUI boot.
+# Keep these intact once set while restoring every other env mutation after each test.
+_PERSISTENT_PROCESS_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "KMP_DUPLICATE_LIB_OK",
+        "PYTORCH_ENABLE_MPS_FALLBACK",
+        "OPENCV_AVFOUNDATION_SKIP_AUTH",
+        "YOLO_CONFIG_DIR",
+        "QTWEBENGINE_RESOURCES_PATH",
+        "QTWEBENGINE_LOCALES_PATH",
+        "QTWEBENGINEPROCESS_PATH",
+        "QTWEBENGINE_CHROMIUM_FLAGS",
+        "DYLD_FALLBACK_LIBRARY_PATH",
+    }
+)
+
+
+@pytest.fixture(autouse=True)
+def _restore_runtime_settings_env():
+    """Prevent GUI dialogs/settings helpers from leaking os.environ mutations across tests."""
+    before = dict(os.environ)
+    yield
+    for key in list(os.environ.keys()):
+        if key in _PERSISTENT_PROCESS_ENV_KEYS:
+            continue
+        if key not in before:
+            os.environ.pop(key, None)
+        elif os.environ.get(key) != before[key]:
+            os.environ[key] = before[key]
+    for key, val in before.items():
+        if key not in _PERSISTENT_PROCESS_ENV_KEYS and key not in os.environ:
+            os.environ[key] = val
+
+
 @pytest.fixture(autouse=True)
 def _cleanup_qt_test_widgets():
     before_keys = _snapshot_top_level_widget_keys()

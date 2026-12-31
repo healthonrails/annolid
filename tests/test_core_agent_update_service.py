@@ -81,11 +81,19 @@ def test_update_manager_service_transaction_includes_steps(tmp_path: Path) -> No
     assert "stage_artifact" in phases
 
 
+_AUTO_UPDATE_ENV_VARS = (
+    "ANNOLID_AUTO_UPDATE_ENABLED",
+    "ANNOLID_AUTO_UPDATE_CHANNEL",
+    "ANNOLID_AUTO_UPDATE_INTERVAL_SECONDS",
+    "ANNOLID_AUTO_UPDATE_JITTER_SECONDS",
+    "ANNOLID_AUTO_UPDATE_TIMEOUT_S",
+    "ANNOLID_AUTO_UPDATE_REQUIRE_SIGNATURE",
+)
+
+
 def test_auto_update_policy_disabled_by_default(monkeypatch) -> None:
-    monkeypatch.delenv("ANNOLID_AUTO_UPDATE_ENABLED", raising=False)
-    monkeypatch.delenv("ANNOLID_AUTO_UPDATE_CHANNEL", raising=False)
-    monkeypatch.delenv("ANNOLID_AUTO_UPDATE_INTERVAL_SECONDS", raising=False)
-    monkeypatch.delenv("ANNOLID_AUTO_UPDATE_JITTER_SECONDS", raising=False)
+    for key in _AUTO_UPDATE_ENV_VARS:
+        monkeypatch.delenv(key, raising=False)
     policy = AutoUpdatePolicy.from_env()
     assert policy.enabled is False
 
@@ -114,7 +122,8 @@ def test_auto_update_policy_from_config_and_env(monkeypatch) -> None:
     cfg.update.auto.timeout_s = 9.5
     cfg.update.auto.require_signature = True
     monkeypatch.setattr(auto_update_mod, "load_config", lambda: cfg)
-    monkeypatch.delenv("ANNOLID_AUTO_UPDATE_CHANNEL", raising=False)
+    for key in _AUTO_UPDATE_ENV_VARS:
+        monkeypatch.delenv(key, raising=False)
     policy = AutoUpdatePolicy.from_config_and_env()
     assert policy.enabled is True
     assert policy.channel == "beta"
