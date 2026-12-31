@@ -50,6 +50,7 @@ from annolid.agents.neutts_tts import (
     get_available_models as get_neutts_models,
     get_voice_catalog as get_neutts_voice_catalog,
     is_neutts_installed,
+    lookup_cached_reference_transcript,
     required_capability_for_model as neutts_required_capability,
 )
 from annolid.agents.pocket_tts import (
@@ -366,6 +367,37 @@ class _NeuTTSDownloadWorker(QtCore.QObject):
             self.finished.emit(None, str(exc))
 
 
+class _NeuTTSTranscribeWorker(QtCore.QObject):
+    """Background worker that transcribes a NeuTTS reference audio file locally."""
+
+    finished = QtCore.Signal(str, str)  # transcript, error message
+
+    def __init__(self, *, ref_audio_path: str) -> None:
+        super().__init__()
+        self._ref_audio_path = str(ref_audio_path or "")
+
+    @QtCore.Slot()
+    def run(self) -> None:
+        try:
+            from annolid.services.voice_service import (
+                transcribe_neutts_reference_audio,
+            )
+
+            text = transcribe_neutts_reference_audio(
+                self._ref_audio_path, use_cache=False
+            )
+            if not text:
+                self.finished.emit(
+                    "",
+                    "No local speech-to-text backend produced a transcript. "
+                    "Enter Ref text manually or add a sidecar .txt file.",
+                )
+                return
+            self.finished.emit(text, "")
+        except Exception as exc:
+            self.finished.emit("", str(exc))
+
+
 class _PromptPathRow(QWidget):
     """Prompt selector block with Browse, Record, and Clear actions."""
 
@@ -474,6 +506,8 @@ class TtsControlsWidget(QWidget):
         self._previewing = False
         self._download_thread: Optional[QtCore.QThread] = None
         self._download_worker: Optional[_NeuTTSDownloadWorker] = None
+        self._transcribe_thread: Optional[QtCore.QThread] = None
+        self._transcribe_worker: Optional[_NeuTTSTranscribeWorker] = None
         self._syncing_ui = False
         self._fallback_studio_dialog: Optional[QtWidgets.QDialog] = None
 
@@ -834,12 +868,23 @@ class TtsControlsWidget(QWidget):
         self.neutts_prompt_row.recordRequested.connect(self._record_voice_prompt)
         form.addRow("Ref audio:", self.neutts_prompt_row)
 
-        self.neutts_ref_text_edit = QLineEdit(self.page_neutts)
+        ref_text_row = QWidget(self.page_neutts)
+        ref_text_lay = QHBoxLayout(ref_text_row)
+        ref_text_lay.setContentsMargins(0, 0, 0, 0)
+        ref_text_lay.setSpacing(6)
+        self.neutts_ref_text_edit = QLineEdit(ref_text_row)
         self.neutts_ref_text_edit.setPlaceholderText(
-            "Reference transcript (or auto-loads sidecar .txt)"
+            "Reference transcript (blank = auto-transcribe on use)"
         )
         self.neutts_ref_text_edit.setText(self._neutts_ref_text)
-        form.addRow("Ref text:", self.neutts_ref_text_edit)
+        ref_text_lay.addWidget(self.neutts_ref_text_edit, 1)
+        self.btn_neutts_transcribe = QPushButton("Auto-Transcribe", ref_text_row)
+        self.btn_neutts_transcribe.setToolTip(
+            "Automatically transcribe the selected reference audio clip locally."
+        )
+        self.btn_neutts_transcribe.clicked.connect(self._on_neutts_transcribe_clicked)
+        ref_text_lay.addWidget(self.btn_neutts_transcribe)
+        form.addRow("Ref text:", ref_text_row)
 
         self.neutts_codec_combo = QComboBox(self.page_neutts)
         self.neutts_codec_combo.setEditable(True)
@@ -1375,6 +1420,66 @@ class TtsControlsWidget(QWidget):
             retire_thread(
                 dl_thread, dl_worker, wait_ms=max(0, int(timeout_ms)), delete_later=True
             )
+        tr_thread = self._transcribe_thread
+        tr_worker = self._transcribe_worker
+        self._transcribe_thread = None
+        self._transcribe_worker = None
+        if tr_worker is not None:
+            with contextlib.suppress(Exception):
+                tr_worker.finished.disconnect(self._on_neutts_transcribe_finished)
+        if tr_thread is not None:
+            retire_thread(
+                tr_thread, tr_worker, wait_ms=max(0, int(timeout_ms)), delete_later=True
+            )
+
+    def _on_neutts_transcribe_clicked(self) -> None:
+        if self._transcribe_thread is not None and self._transcribe_thread.isRunning():
+            self._refresh_status_badge(
+                override_text="Reference transcription is already running…", warn=True
+            )
+            return
+        ref_audio = (self._neutts_ref_audio_path or "").strip()
+        if not ref_audio or not Path(ref_audio).expanduser().is_file():
+            self._refresh_status_badge(
+                override_text="Select an existing reference audio file first.",
+                warn=True,
+            )
+            return
+        self.btn_neutts_transcribe.setEnabled(False)
+        self._refresh_status_badge(
+            override_text=f"Transcribing {Path(ref_audio).name}…"
+        )
+        from annolid.gui.qt_threads import anchor_thread
+
+        thread = configure_worker_thread_stack(QtCore.QThread())
+        worker = _NeuTTSTranscribeWorker(ref_audio_path=ref_audio)
+        worker.moveToThread(thread)
+        anchor_thread(thread, worker)
+        thread.started.connect(worker.run)
+        worker.finished.connect(self._on_neutts_transcribe_finished)
+        worker.finished.connect(thread.quit, QtCore.Qt.DirectConnection)
+        self._transcribe_thread = thread
+        self._transcribe_worker = worker
+        thread.start()
+
+    @QtCore.Slot(str, str)
+    def _on_neutts_transcribe_finished(self, transcript: str, error: str) -> None:
+        self.btn_neutts_transcribe.setEnabled(True)
+        self._transcribe_thread = None
+        self._transcribe_worker = None
+        if error:
+            self._refresh_status_badge(
+                override_text=f"Auto-transcribe failed: {error}", warn=True
+            )
+            return
+        clean_text = str(transcript or "").strip()
+        if clean_text:
+            self._neutts_ref_text = clean_text
+            self.neutts_ref_text_edit.setText(clean_text)
+            self._persist_settings()
+            self._refresh_status_badge(
+                override_text="Reference audio transcribed and saved."
+            )
 
     @QtCore.Slot(str, str)
     def _on_preview_finished(self, status: str, error: str) -> None:
@@ -1382,6 +1487,20 @@ class TtsControlsWidget(QWidget):
         self.btn_test_voice.setText("Test Voice")
         self._preview_thread = None
         self._preview_worker = None
+        if (
+            not error
+            and self._neutts_ref_audio_path
+            and not self.neutts_ref_text_edit.text().strip()
+        ):
+            cached = lookup_cached_reference_transcript(self._neutts_ref_audio_path)
+            if cached:
+                self._syncing_ui = True
+                try:
+                    self._neutts_ref_text = cached
+                    self.neutts_ref_text_edit.setText(cached)
+                finally:
+                    self._syncing_ui = False
+                self._persist_settings()
         if error:
             self._refresh_status_badge(
                 override_text=f"Preview failed: {error}", warn=True
@@ -1619,6 +1738,11 @@ class TtsControlsWidget(QWidget):
 
     def _on_neutts_prompt_changed(self, path: str) -> None:
         self._neutts_ref_audio_path = path
+        if path and not self.neutts_ref_text_edit.text().strip():
+            cached = lookup_cached_reference_transcript(path)
+            if cached:
+                self._neutts_ref_text = cached
+                self.neutts_ref_text_edit.setText(cached)
         self._persist_settings()
 
     def _on_pocket_prompt_changed(self, path: str) -> None:

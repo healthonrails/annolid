@@ -394,7 +394,7 @@ def synthesize_text(
         lang=lang,
     )
 
-    from annolid.agents.tts_router import synthesize_tts
+    from annolid.agents.tts_router import get_last_tts_error, synthesize_tts
 
     segments: List[np.ndarray] = []
     out_sr: Optional[int] = None
@@ -408,8 +408,10 @@ def synthesize_text(
             )
         audio = synthesize_tts(chunk, resolved)
         if not audio:
+            detail = get_last_tts_error()
+            suffix = f" ({detail})" if detail else ""
             raise RuntimeError(
-                f"TTS engine '{resolved['engine']}' returned no audio for chunk {idx}/{len(chunks)}."
+                f"TTS engine '{resolved['engine']}' returned no audio for chunk {idx}/{len(chunks)}.{suffix}"
             )
         raw_samples, sr = audio
         sr_int = int(sr)
@@ -944,6 +946,17 @@ def list_available_engines() -> Dict[str, Dict[str, Any]]:
             "install_hint": "Install ffmpeg on PATH",
         },
     }
+
+
+def transcribe_neutts_reference_audio(
+    ref_audio_path: str,
+    *,
+    use_cache: bool = True,
+) -> str:
+    """Transcribe a NeuTTS reference audio clip locally and cache its transcript."""
+    from annolid.agents.neutts_tts import transcribe_reference_audio
+
+    return transcribe_reference_audio(ref_audio_path, use_cache=use_cache)
 
 
 def list_neutts_voices(

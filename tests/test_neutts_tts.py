@@ -675,3 +675,113 @@ def test_neutts_voice_catalog_sample_download_cli_and_gui_ready_hook(
     assert gui_caps == ["neutts"]
 
     neutts_tts.clear_caches()
+
+
+def test_neutts_pause_trimming_auto_transcribe_cross_lingual_and_error_propagation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isolate_tts_store(tmp_path, monkeypatch)
+    neutts_tts.clear_caches()
+
+    # 1. Leading/trailing silence trimming and internal >1.4s pause collapsing
+    sr = 16000
+    t_speech = np.linspace(0.0, 0.5, int(sr * 0.5), endpoint=False)
+    speech = (0.3 * np.sin(2.0 * np.pi * 220.0 * t_speech)).astype(np.float32)
+    long_pause = np.zeros(int(sr * 2.5), dtype=np.float32)
+    lead_sil = np.zeros(int(sr * 0.6), dtype=np.float32)
+    raw = np.concatenate([lead_sil, speech, long_pause, speech, lead_sil])
+    cleaned, out_sr, modified = neutts_tts._prepare_reference_audio_for_cloning(raw, sr)
+    assert out_sr == sr
+    assert modified is True
+    # Original was 4.7s; after trimming silence + collapsing 2.5s pause -> ~1.55s
+    assert 1.1 < (cleaned.size / sr) < 2.1
+
+    # 2. Auto-transcribe when ref_text is blank + cross-lingual voice cloning
+    # (Chinese reference recording speaking an English sentence)
+    ref_wav = tmp_path / "zh_speaker.wav"
+    voice_service.write_wav_file(ref_wav, np.concatenate([speech, speech]), sr)
+
+    add_calls: list[dict] = []
+    infer_calls: list[dict] = []
+
+    class _FakeCrossLingualMini:
+        sample_rate = 24000
+
+        def __init__(self, telemetry: bool = False) -> None:
+            self.telemetry = telemetry
+
+        def add_voice(
+            self,
+            name: str,
+            audio,
+            transcript: str,
+            language: str | None = None,
+            save_as: str | None = None,
+        ) -> None:
+            add_calls.append(
+                {
+                    "name": name,
+                    "audio": audio,
+                    "transcript": transcript,
+                    "language": language,
+                    "save_as": save_as,
+                }
+            )
+            if save_as:
+                Path(save_as).write_bytes(b"MTV1-ZH")
+
+        def infer(
+            self, text: str, speaker: str | None = None, language: str | None = None
+        ) -> np.ndarray:
+            infer_calls.append({"text": text, "speaker": speaker, "language": language})
+            return np.full(1200, 0.2, dtype=np.float32)
+
+    fake_mod = ModuleType("neutts")
+    fake_mod.NeuTTSMini = _FakeCrossLingualMini  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "neutts", fake_mod)
+    monkeypatch.setattr(neutts_tts, "is_neutts_installed", lambda _m=None: True)
+    monkeypatch.setattr(
+        neutts_tts,
+        "_transcribe_with_transformers_whisper",
+        lambda _mono, **_kw: "你好，欢迎使用动物行为追踪系统。",
+    )
+
+    out = neutts_tts.text_to_speech(
+        "Hello, this is a test of Annolid voice synthesis.",
+        model="neutts-mini",
+        ref_audio_path=str(ref_wav),
+        ref_text="",
+        auto_install=False,
+    )
+    assert out is not None
+    assert len(add_calls) == 1
+    assert add_calls[0]["transcript"] == "你好，欢迎使用动物行为追踪系统。"
+    assert add_calls[0]["language"] == "zh"
+    assert infer_calls[-1]["language"] == "en"
+    # Transcript was cached on disk for immediate GUI autofill / reuse
+    assert (
+        neutts_tts.lookup_cached_reference_transcript(str(ref_wav))
+        == "你好，欢迎使用动物行为追踪系统。"
+    )
+
+    # 3. Actionable error propagation through voice_service.synthesize_text
+    missing_wav = tmp_path / "does_not_exist.wav"
+    with pytest.raises(RuntimeError) as exc_info:
+        voice_service.synthesize_text(
+            "First test chunk.",
+            settings={
+                "engine": "neutts",
+                "neutts_model": "neutts-mini",
+                "neutts_ref_audio_path": str(missing_wav),
+                "neutts_ref_text": "",
+            },
+        )
+    assert "reference voice file not found" in str(exc_info.value).lower()
+
+    # 4. Catalog excludes deprecated 'replaced_by' aliases and includes 'jun'
+    catalog_ids = {v.id for v in neutts_tts.get_voice_catalog(model="neutts-mini")}
+    assert "jun" in catalog_ids
+    assert "amelia" not in catalog_ids
+    assert "oscar" not in catalog_ids
+
+    neutts_tts.clear_caches()

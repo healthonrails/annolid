@@ -174,11 +174,23 @@ def build_tts_tab(dialog: Any) -> QtWidgets.QScrollArea:
     )
     nt_form.addRow("NeuTTS ref audio:", voice_prompt_row)
 
-    dialog.tts_neutts_ref_text_edit = QtWidgets.QLineEdit(dialog._tts_neutts_group)
+    ref_text_row = QtWidgets.QWidget(dialog._tts_neutts_group)
+    ref_text_lay = QtWidgets.QHBoxLayout(ref_text_row)
+    ref_text_lay.setContentsMargins(0, 0, 0, 0)
+    ref_text_lay.setSpacing(6)
+    dialog.tts_neutts_ref_text_edit = QtWidgets.QLineEdit(ref_text_row)
     dialog.tts_neutts_ref_text_edit.setPlaceholderText(
-        "Transcript matching reference audio (or sidecar .txt)"
+        "Transcript matching reference audio (blank = auto-transcribe)"
     )
-    nt_form.addRow("NeuTTS ref text:", dialog.tts_neutts_ref_text_edit)
+    ref_text_lay.addWidget(dialog.tts_neutts_ref_text_edit, 1)
+    dialog.tts_neutts_transcribe_btn = QtWidgets.QPushButton(
+        "Auto-Transcribe", ref_text_row
+    )
+    transcribe_slot = getattr(dialog, "_transcribe_neutts_ref_audio", None)
+    if callable(transcribe_slot):
+        dialog.tts_neutts_transcribe_btn.clicked.connect(transcribe_slot)
+    ref_text_lay.addWidget(dialog.tts_neutts_transcribe_btn)
+    nt_form.addRow("NeuTTS ref text:", ref_text_row)
 
     dialog.tts_neutts_codec_combo = QtWidgets.QComboBox(dialog._tts_neutts_group)
     dialog.tts_neutts_codec_combo.setEditable(True)

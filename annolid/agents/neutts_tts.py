@@ -59,6 +59,9 @@ from annolid.utils.logger import logger
 
 _MAX_REF_TEXT_BYTES = 64 * 1024
 _MAX_SAMPLE_AUDIO_BYTES = 15 * 1024 * 1024
+_MAX_MINI_CLONE_SECONDS = 18.0
+_MAX_INTERNAL_PAUSE_SECONDS = 1.4
+_COLLAPSED_PAUSE_SECONDS = 0.35
 _SAMPLE_VOICE_IDS: frozenset[str] = frozenset(v.id for v in BACKBONE_SAMPLE_VOICES)
 
 _MODEL_CACHE: Dict[Tuple[str, str, str, str], Any] = {}
@@ -67,7 +70,20 @@ _MODEL_LOCK = threading.Lock()
 _VOICE_CACHE: Dict[Tuple[Any, ...], Any] = {}
 _VOICE_LOCK = threading.Lock()
 
+_ASR_CACHE: Dict[str, Tuple[Any, Any]] = {}
+_ASR_LOCK = threading.Lock()
+
 _GENERATION_LOCK = threading.Lock()
+_LAST_ERROR_LOCAL = threading.local()
+
+
+def _set_last_error(message: str) -> None:
+    _LAST_ERROR_LOCAL.message = str(message or "").strip()
+
+
+def get_last_neutts_error() -> str:
+    """Return the most recent NeuTTS error message on the current thread."""
+    return str(getattr(_LAST_ERROR_LOCAL, "message", "") or "").strip()
 
 
 def clear_caches() -> None:
@@ -76,6 +92,9 @@ def clear_caches() -> None:
         _MODEL_CACHE.clear()
     with _VOICE_LOCK:
         _VOICE_CACHE.clear()
+    with _ASR_LOCK:
+        _ASR_CACHE.clear()
+    _set_last_error("")
 
 
 def _neutts_voice_cache_dir() -> Path:
@@ -200,8 +219,41 @@ def _read_bounded_text_file(path: Path) -> str:
         return ""
 
 
+def _transcript_cache_path(audio_path: Path) -> Path:
+    try:
+        resolved = audio_path.expanduser().resolve()
+        mtime_ns = int(resolved.stat().st_mtime_ns)
+    except OSError:
+        resolved = audio_path
+        mtime_ns = 0
+    digest = hashlib.sha256(
+        f"{resolved}|{mtime_ns}".encode("utf-8", errors="ignore")
+    ).hexdigest()[:20]
+    return _neutts_voice_cache_dir() / "transcripts" / f"{digest}.txt"
+
+
+def lookup_cached_reference_transcript(ref_audio_path: str) -> str:
+    """Return sidecar ``.txt`` or previously cached auto-transcript for ``ref_audio_path``."""
+    raw = str(ref_audio_path or "").strip()
+    if not raw:
+        return ""
+    try:
+        audio_path = Path(raw).expanduser()
+    except OSError:
+        return ""
+    sidecar = audio_path.with_suffix(".txt")
+    if sidecar.is_file():
+        txt = _read_bounded_text_file(sidecar)
+        if txt:
+            return txt
+    cache_file = _transcript_cache_path(audio_path)
+    if cache_file.is_file():
+        return _read_bounded_text_file(cache_file)
+    return ""
+
+
 def _resolve_ref_text(ref_text: str, ref_audio_path: str) -> str:
-    """Resolve reference transcript from inline text, a transcript file path, or sidecar ``.txt``."""
+    """Resolve reference transcript from inline text, a transcript file, sidecar ``.txt``, or cache."""
     text = str(ref_text or "").strip()
     if text:
         try:
@@ -214,15 +266,272 @@ def _resolve_ref_text(ref_text: str, ref_audio_path: str) -> str:
             pass
         return text
 
-    audio_raw = str(ref_audio_path or "").strip()
-    if audio_raw:
+    return lookup_cached_reference_transcript(ref_audio_path)
+
+
+def _load_reference_audio_mono(audio_path: Path) -> Optional[Tuple[np.ndarray, int]]:
+    """Decode a local audio file into contiguous mono float32 samples + sample rate."""
+    try:
+        import soundfile as sf  # type: ignore[import-not-found]
+
+        data, sr = sf.read(str(audio_path), dtype="float32", always_2d=True)
+        mono = np.ascontiguousarray(data.mean(axis=1), dtype=np.float32)
+        if mono.size > 0 and int(sr) > 0:
+            return mono, int(sr)
+    except Exception:
+        pass
+
+    try:
+        import librosa  # type: ignore[import-not-found]
+
+        mono, sr = librosa.load(str(audio_path), sr=None, mono=True)
+        arr = np.ascontiguousarray(np.asarray(mono, dtype=np.float32).reshape(-1))
+        if arr.size > 0 and int(sr) > 0:
+            return arr, int(sr)
+    except Exception:
+        pass
+
+    if audio_path.suffix.lower() == ".wav":
         try:
-            audio_path = Path(audio_raw).expanduser()
-            sidecar = audio_path.with_suffix(".txt")
-            if sidecar.is_file():
-                return _read_bounded_text_file(sidecar)
-        except OSError:
+            import wave
+
+            with wave.open(str(audio_path), "rb") as wf:
+                sr = int(wf.getframerate())
+                n_channels = int(wf.getnchannels())
+                sampwidth = int(wf.getsampwidth())
+                raw_bytes = wf.readframes(wf.getnframes())
+            if sampwidth == 2 and raw_bytes and sr > 0:
+                arr = np.frombuffer(raw_bytes, dtype="<i2").astype(np.float32) / 32768.0
+                if n_channels > 1:
+                    arr = arr.reshape(-1, n_channels).mean(axis=1)
+                return np.ascontiguousarray(arr, dtype=np.float32), sr
+        except Exception:
             pass
+    return None
+
+
+def _prepare_reference_audio_for_cloning(
+    mono: np.ndarray,
+    sample_rate: int,
+    *,
+    max_duration_s: Optional[float] = None,
+) -> Tuple[np.ndarray, int, bool]:
+    """Trim leading/trailing silence and collapse long pauses (>1.4s) for NeuTTS cloning.
+
+    Returns ``(processed_mono, sample_rate, was_modified)``.
+    """
+    arr = np.ascontiguousarray(np.asarray(mono, dtype=np.float32).reshape(-1))
+    sr = max(1, int(sample_rate))
+    if arr.size == 0:
+        return arr, sr, False
+
+    win = max(1, int(round(sr * 0.025)))  # 25 ms windows
+    n_win = arr.size // win
+    if n_win < 4:
+        return arr, sr, False
+
+    frames = arr[: n_win * win].reshape(n_win, win)
+    rms = np.sqrt(np.mean(frames * frames, axis=1))
+    peak_rms = float(np.max(rms))
+    if peak_rms <= 1e-6:
+        return arr, sr, False
+
+    thresh = max(0.004, peak_rms * 0.05)
+    active = rms > thresh
+    active_idx = np.flatnonzero(active)
+    if active_idx.size == 0:
+        return arr, sr, False
+
+    pad_wins = 4  # 100 ms edge padding
+    start_w = max(0, int(active_idx[0]) - pad_wins)
+    end_w = min(n_win, int(active_idx[-1]) + pad_wins + 1)
+
+    max_pause_wins = max(1, int(round(_MAX_INTERNAL_PAUSE_SECONDS / 0.025)))
+    keep_pause_wins = max(1, int(round(_COLLAPSED_PAUSE_SECONDS / 0.025)))
+
+    chunks: list[np.ndarray] = []
+    modified = start_w > 0 or end_w < n_win
+    w_idx = start_w
+    while w_idx < end_w:
+        if active[w_idx]:
+            run_end = w_idx + 1
+            while run_end < end_w and active[run_end]:
+                run_end += 1
+            chunks.append(arr[w_idx * win : run_end * win])
+            w_idx = run_end
+        else:
+            run_end = w_idx + 1
+            while run_end < end_w and not active[run_end]:
+                run_end += 1
+            gap_wins = run_end - w_idx
+            if gap_wins > max_pause_wins:
+                modified = True
+                half = keep_pause_wins // 2
+                chunks.append(arr[w_idx * win : (w_idx + half) * win])
+                chunks.append(
+                    arr[(run_end - (keep_pause_wins - half)) * win : run_end * win]
+                )
+            else:
+                chunks.append(arr[w_idx * win : run_end * win])
+            w_idx = run_end
+
+    out = np.concatenate(chunks) if chunks else arr
+    if max_duration_s is not None and max_duration_s > 0:
+        max_samples = int(round(sr * float(max_duration_s)))
+        if out.size > max_samples:
+            out = out[:max_samples]
+            modified = True
+
+    return np.ascontiguousarray(out, dtype=np.float32), sr, modified
+
+
+def _resample_to_16k(mono: np.ndarray, sample_rate: int) -> np.ndarray:
+    if sample_rate == 16000 or mono.size == 0:
+        return np.ascontiguousarray(mono, dtype=np.float32)
+    try:
+        import librosa  # type: ignore[import-not-found]
+
+        return np.ascontiguousarray(
+            librosa.resample(mono, orig_sr=sample_rate, target_sr=16000),
+            dtype=np.float32,
+        )
+    except Exception:
+        pass
+    try:
+        from scipy.signal import resample
+
+        target_len = max(1, int(round(mono.size * 16000.0 / float(sample_rate))))
+        return np.ascontiguousarray(resample(mono, target_len), dtype=np.float32)
+    except Exception:
+        # Pure-numpy linear interpolation fallback.
+        target_len = max(1, int(round(mono.size * 16000.0 / float(sample_rate))))
+        x_old = np.linspace(0.0, 1.0, mono.size, endpoint=False)
+        x_new = np.linspace(0.0, 1.0, target_len, endpoint=False)
+        return np.ascontiguousarray(np.interp(x_new, x_old, mono), dtype=np.float32)
+
+
+def _transcribe_with_transformers_whisper(
+    mono_16k: np.ndarray,
+    *,
+    model_id: str = "openai/whisper-tiny",
+) -> str:
+    import torch
+    from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
+
+    with _ASR_LOCK:
+        cached = _ASR_CACHE.get(model_id)
+        if cached is None:
+            processor = AutoProcessor.from_pretrained(model_id)
+            model = AutoModelForSpeechSeq2Seq.from_pretrained(model_id)
+            model.eval()
+            cached = (processor, model)
+            _ASR_CACHE[model_id] = cached
+        processor, model = cached
+
+        inputs = processor(mono_16k, sampling_rate=16000, return_tensors="pt")
+        gen_kwargs: Dict[str, Any] = {}
+        if getattr(model, "generation_config", None) is not None:
+            # Clear deprecated forced_decoder_ids if present so Whisper auto-detects language.
+            if getattr(model.generation_config, "forced_decoder_ids", None) is not None:
+                model.generation_config.forced_decoder_ids = None
+        with torch.inference_mode():
+            pred_ids = model.generate(inputs["input_features"], **gen_kwargs)
+        decoded = processor.batch_decode(
+            pred_ids,
+            skip_special_tokens=True,
+            clean_up_tokenization_spaces=False,
+        )
+        return str(decoded[0] if decoded else "").strip()
+
+
+def transcribe_reference_audio(
+    ref_audio_path: str,
+    *,
+    audio_samples: Optional[np.ndarray] = None,
+    sample_rate: Optional[int] = None,
+    use_cache: bool = True,
+) -> str:
+    """Automatically transcribe a voice-cloning reference audio clip locally.
+
+    Tries (1) sidecar/cached transcript, (2) ``moonshine_onnx``, (3) ``faster_whisper``
+    or ``whisper``, and (4) ``transformers`` ``openai/whisper-tiny`` (multilingual).
+    Caches successful transcripts atomically under ``~/.annolid/neutts_voices/transcripts/``.
+    """
+    src = Path(str(ref_audio_path or "").strip()).expanduser()
+    if not src.is_file():
+        return ""
+
+    if use_cache:
+        cached = lookup_cached_reference_transcript(str(src))
+        if cached:
+            return cached
+
+    # 1. moonshine_onnx (if installed)
+    if importlib.util.find_spec("moonshine_onnx") is not None:
+        try:
+            from annolid.agents.speech_recognition import transcribe_audio
+
+            out = transcribe_audio(str(src))
+            text = (
+                " ".join(out).strip()
+                if isinstance(out, list)
+                else str(out or "").strip()
+            )
+            if text:
+                if use_cache:
+                    cache_file = _transcript_cache_path(src)
+                    cache_file.parent.mkdir(parents=True, exist_ok=True)
+                    atomic_write_text(cache_file, text + "\n")
+                return text
+        except Exception as exc:
+            logger.debug("moonshine_onnx reference transcription failed: %s", exc)
+
+    # 2. faster_whisper (if installed)
+    if importlib.util.find_spec("faster_whisper") is not None:
+        try:
+            from faster_whisper import WhisperModel  # type: ignore[import-not-found]
+
+            with _ASR_LOCK:
+                fw = WhisperModel("tiny", device="cpu", compute_type="int8")
+                segments, _info = fw.transcribe(str(src))
+                text = " ".join(seg.text.strip() for seg in segments).strip()
+            if text:
+                if use_cache:
+                    cache_file = _transcript_cache_path(src)
+                    cache_file.parent.mkdir(parents=True, exist_ok=True)
+                    atomic_write_text(cache_file, text + "\n")
+                return text
+        except Exception as exc:
+            logger.debug("faster_whisper reference transcription failed: %s", exc)
+
+    # 3. transformers openai/whisper-tiny (already available when torch + transformers installed)
+    if (
+        importlib.util.find_spec("transformers") is not None
+        and importlib.util.find_spec("torch") is not None
+    ):
+        try:
+            if audio_samples is not None and sample_rate:
+                mono, sr = np.asarray(audio_samples, dtype=np.float32), int(sample_rate)
+            else:
+                loaded = _load_reference_audio_mono(src)
+                if loaded is None:
+                    return ""
+                mono, sr = loaded
+            mono_16k = _resample_to_16k(mono, sr)
+            text = _transcribe_with_transformers_whisper(mono_16k)
+            if text:
+                if use_cache:
+                    cache_file = _transcript_cache_path(src)
+                    cache_file.parent.mkdir(parents=True, exist_ok=True)
+                    atomic_write_text(cache_file, text + "\n")
+                return text
+        except Exception as exc:
+            logger.warning(
+                "Auto-transcription of NeuTTS reference audio '%s' failed: %s",
+                src.name,
+                exc,
+            )
+
     return ""
 
 
@@ -302,22 +611,24 @@ def _load_model(
                 classes = _import_neutts_classes()
 
         if not classes:
-            logger.warning(
-                "NeuTTS is optional. Install it via '%s' (see %s).",
-                NEUTTS_INSTALL_HINT,
-                NEUTTS_REPO_URL,
+            msg = (
+                f"NeuTTS is not installed. Install it via '{NEUTTS_INSTALL_HINT}' "
+                f"(see {NEUTTS_REPO_URL})."
             )
+            _set_last_error(msg)
+            logger.warning(msg)
             return None, family
 
         try:
             if family == "mini":
                 cls = classes.get("NeuTTSMini")
                 if cls is None:
-                    logger.warning(
+                    msg = (
                         "Installed neutts package does not expose NeuTTSMini; "
-                        "upgrade via '%s' or select a NeuTTS Air/Nano model.",
-                        NEUTTS_INSTALL_HINT,
+                        f"upgrade via '{NEUTTS_INSTALL_HINT}' or select a NeuTTS Air/Nano model."
                     )
+                    _set_last_error(msg)
+                    logger.warning(msg)
                     return None, family
                 init_kwargs = _filter_supported_kwargs(
                     cls.__init__, {"telemetry": False}
@@ -326,11 +637,12 @@ def _load_model(
             elif family == "2e":
                 cls = classes.get("NeuTTS2E")
                 if cls is None:
-                    logger.warning(
+                    msg = (
                         "Installed neutts package does not expose NeuTTS2E; "
-                        "upgrade via '%s'.",
-                        NEUTTS_INSTALL_HINT,
+                        f"upgrade via '{NEUTTS_INSTALL_HINT}'."
                     )
+                    _set_last_error(msg)
+                    logger.warning(msg)
                     return None, family
                 raw_kwargs: Dict[str, Any] = {"telemetry": False}
                 if "/" in model_str:
@@ -342,11 +654,12 @@ def _load_model(
             else:
                 cls = classes.get("NeuTTS") or classes.get("NeuTTSAir")
                 if cls is None:
-                    logger.warning(
+                    msg = (
                         "Installed neutts package does not expose NeuTTS/NeuTTSAir; "
-                        "install or upgrade via '%s'.",
-                        NEUTTS_INSTALL_HINT,
+                        f"install or upgrade via '{NEUTTS_INSTALL_HINT}'."
                     )
+                    _set_last_error(msg)
+                    logger.warning(msg)
                     return None, family
                 raw_kwargs = {
                     "backbone_repo": model_str,
@@ -357,11 +670,9 @@ def _load_model(
                 init_kwargs = _filter_supported_kwargs(cls.__init__, raw_kwargs)
                 instance = cls(**init_kwargs)
         except Exception as exc:
-            logger.warning(
-                "Failed to initialize NeuTTS (%s): %s",
-                model_str,
-                _format_hf_auth_hint(exc, model_str),
-            )
+            hint = _format_hf_auth_hint(exc, model_str)
+            _set_last_error(f"Failed to initialize NeuTTS ({model_str}): {hint}")
+            logger.warning("Failed to initialize NeuTTS (%s): %s", model_str, hint)
             return None, family
 
         _MODEL_CACHE[cache_key] = instance
@@ -549,11 +860,14 @@ def _register_mini_voice(
     ref_audio_path: str,
     ref_text: str,
     lang: Optional[str],
+    prepared_audio: Optional[Tuple[np.ndarray, int]] = None,
 ) -> Optional[str]:
     """Register (and cache as ``.mtv``) a custom cloned voice on ``NeuTTSMini``."""
     src = Path(ref_audio_path).expanduser()
     if not src.is_file():
-        logger.warning("NeuTTS reference voice file not found: %s", src)
+        msg = f"NeuTTS reference voice file not found: {src}"
+        _set_last_error(msg)
+        logger.warning(msg)
         return None
     resolved = src.resolve()
     try:
@@ -563,14 +877,24 @@ def _register_mini_voice(
 
     transcript = _resolve_ref_text(ref_text, str(resolved))
     if not transcript and resolved.suffix.lower() != ".mtv":
-        logger.warning(
-            "NeuTTS voice cloning requires the reference transcript (ref_text or sidecar %s).",
-            resolved.with_suffix(".txt").name,
+        msg = (
+            f"NeuTTS voice cloning requires the reference transcript for '{resolved.name}'. "
+            f"Enter Ref text, add a sidecar '{resolved.with_suffix('.txt').name}', "
+            "or click Auto-Transcribe."
         )
+        _set_last_error(msg)
+        logger.warning(msg)
         return None
 
+    # Always use the reference recording's own language for voice creation so
+    # cross-lingual cloning (e.g. Chinese voice speaking English) succeeds cleanly.
+    if transcript:
+        ref_lang, _conf = detect_neutts_language(transcript, fallback_lang=lang or "en")
+    else:
+        ref_lang = normalize_neutts_language(lang or "en") or "en"
+
     digest = hashlib.sha256(
-        f"{resolved}|{mtime_ns}|{transcript}|{lang or ''}".encode(
+        f"{resolved}|{mtime_ns}|{transcript}|{ref_lang}".encode(
             "utf-8", errors="ignore"
         )
     ).hexdigest()[:16]
@@ -583,27 +907,68 @@ def _register_mini_voice(
 
         add_voice = getattr(tts, "add_voice", None)
         if not callable(add_voice):
-            logger.warning(
-                "Installed NeuTTSMini instance does not support add_voice()."
-            )
+            msg = "Installed NeuTTSMini instance does not support add_voice()."
+            _set_last_error(msg)
+            logger.warning(msg)
             return None
 
         if resolved.suffix.lower() == ".mtv":
-            extra = _filter_supported_kwargs(add_voice, {"language": lang})
+            extra = _filter_supported_kwargs(add_voice, {"language": ref_lang})
             add_voice(voice_name, str(resolved), transcript, **extra)
         else:
             cache_dir = _neutts_voice_cache_dir()
             mtv_path = cache_dir / f"{voice_name}.mtv"
             if mtv_path.is_file():
-                extra = _filter_supported_kwargs(add_voice, {"language": lang})
+                extra = _filter_supported_kwargs(add_voice, {"language": ref_lang})
                 add_voice(voice_name, str(mtv_path), transcript, **extra)
             else:
                 cache_dir.mkdir(parents=True, exist_ok=True)
+                audio_input: Any = str(resolved)
+                cleaned_pair: Optional[Tuple[np.ndarray, int]] = prepared_audio
+                if cleaned_pair is not None:
+                    audio_input = cleaned_pair
+                elif resolved.suffix.lower() not in {".wav", ".flac", ".ogg"}:
+                    decoded = _load_reference_audio_mono(resolved)
+                    if decoded is not None:
+                        c_mono, c_sr, _mod = _prepare_reference_audio_for_cloning(
+                            decoded[0], decoded[1]
+                        )
+                        audio_input = (c_mono, c_sr)
                 extra = _filter_supported_kwargs(
                     add_voice,
-                    {"save_as": str(mtv_path), "language": lang},
+                    {"save_as": str(mtv_path), "language": ref_lang},
                 )
-                add_voice(voice_name, str(resolved), transcript, **extra)
+                try:
+                    add_voice(voice_name, audio_input, transcript, **extra)
+                except ValueError as first_err:
+                    # Retry once with silence-trimmed & pause-collapsed mono audio
+                    # when NeuTTS rejects a clip for long pauses or non-standard format.
+                    err_low = str(first_err).lower()
+                    if isinstance(audio_input, str) and (
+                        "pause" in err_low
+                        or "long" in err_low
+                        or "second" in err_low
+                        or "short" in err_low
+                    ):
+                        decoded = _load_reference_audio_mono(resolved)
+                        if decoded is not None:
+                            c_mono, c_sr, was_mod = (
+                                _prepare_reference_audio_for_cloning(
+                                    decoded[0],
+                                    decoded[1],
+                                    max_duration_s=_MAX_MINI_CLONE_SECONDS,
+                                )
+                            )
+                            if was_mod and c_mono.size > 0:
+                                add_voice(
+                                    voice_name, (c_mono, c_sr), transcript, **extra
+                                )
+                            else:
+                                raise
+                        else:
+                            raise
+                    else:
+                        raise
 
         _VOICE_CACHE[cache_key] = voice_name
         return voice_name
@@ -699,6 +1064,7 @@ def text_to_speech(
     """
     from annolid.agents.pocket_tts import _clean_text_for_tts
 
+    _set_last_error("")
     cleaned = _clean_text_for_tts(text)
     if not cleaned:
         return None
@@ -743,39 +1109,67 @@ def text_to_speech(
                     "Failed downloading NeuTTS sample voice '%s': %s", sample_id, exc
                 )
 
-    # Validate required reference inputs before loading heavyweight model weights.
+    # Validate required reference inputs (and auto-transcribe missing Ref text)
+    # before loading heavyweight model weights.
     resolved_transcript = ""
+    prepared_mini_audio: Optional[Tuple[np.ndarray, int]] = None
     if family == "backbone":
         if not ref_audio:
-            logger.warning(
-                "NeuTTS backbone model '%s' requires a reference audio (.wav), "
-                "pre-encoded codes (.pt), or a sample voice (%s).",
-                model,
-                ", ".join(sorted(_SAMPLE_VOICE_IDS)),
+            msg = (
+                f"NeuTTS backbone model '{model}' requires a reference audio (.wav), "
+                f"pre-encoded codes (.pt), or a sample voice ({', '.join(sorted(_SAMPLE_VOICE_IDS))})."
             )
+            _set_last_error(msg)
+            logger.warning(msg)
             return None
-        if not Path(ref_audio).expanduser().is_file():
-            logger.warning("NeuTTS reference voice file not found: %s", ref_audio)
+        src_path = Path(ref_audio).expanduser()
+        if not src_path.is_file():
+            msg = f"NeuTTS reference voice file not found: {ref_audio}"
+            _set_last_error(msg)
+            logger.warning(msg)
             return None
         resolved_transcript = _resolve_ref_text(ref_text, ref_audio)
+        if not resolved_transcript and src_path.suffix.lower() != ".pt":
+            resolved_transcript = transcribe_reference_audio(ref_audio)
         if not resolved_transcript:
-            logger.warning(
-                "NeuTTS backbone model '%s' requires reference transcript text "
-                "(ref_text or a matching sidecar .txt file).",
-                model,
+            msg = (
+                f"NeuTTS backbone model '{model}' requires the reference transcript "
+                f"(enter Ref text or add a sidecar '{src_path.with_suffix('.txt').name}')."
             )
+            _set_last_error(msg)
+            logger.warning(msg)
             return None
     elif family == "mini" and ref_audio:
         src_path = Path(ref_audio).expanduser()
         if not src_path.is_file():
-            logger.warning("NeuTTS reference voice file not found: %s", src_path)
+            msg = f"NeuTTS reference voice file not found: {src_path}"
+            _set_last_error(msg)
+            logger.warning(msg)
             return None
         resolved_transcript = _resolve_ref_text(ref_text, str(src_path))
         if not resolved_transcript and src_path.suffix.lower() != ".mtv":
-            logger.warning(
-                "NeuTTS voice cloning requires the reference transcript (ref_text or sidecar %s).",
-                src_path.with_suffix(".txt").name,
+            decoded = _load_reference_audio_mono(src_path)
+            if decoded is not None:
+                c_mono, c_sr, was_mod = _prepare_reference_audio_for_cloning(
+                    decoded[0], decoded[1], max_duration_s=_MAX_MINI_CLONE_SECONDS
+                )
+                if was_mod:
+                    prepared_mini_audio = (c_mono, c_sr)
+                resolved_transcript = transcribe_reference_audio(
+                    str(src_path),
+                    audio_samples=c_mono,
+                    sample_rate=c_sr,
+                )
+            else:
+                resolved_transcript = transcribe_reference_audio(str(src_path))
+        if not resolved_transcript and src_path.suffix.lower() != ".mtv":
+            msg = (
+                f"NeuTTS voice cloning requires the verbatim transcript of '{src_path.name}'. "
+                f"Enter Ref text, add a sidecar '{src_path.with_suffix('.txt').name}', "
+                "or click Auto-Transcribe."
             )
+            _set_last_error(msg)
+            logger.warning(msg)
             return None
 
     tts, family = _load_model(
@@ -799,6 +1193,7 @@ def text_to_speech(
                         ref_audio_path=ref_audio,
                         ref_text=resolved_transcript,
                         lang=resolved_lang,
+                        prepared_audio=prepared_mini_audio,
                     )
                     if cloned_name is None:
                         return None
@@ -842,11 +1237,9 @@ def text_to_speech(
                 )
                 wav = tts.infer(cleaned, ref_codes, resolved_transcript, **infer_kwargs)
     except Exception as exc:
-        logger.warning(
-            "NeuTTS synthesis failed (%s): %s",
-            model,
-            _format_hf_auth_hint(exc, model),
-        )
+        hint = _format_hf_auth_hint(exc, model)
+        _set_last_error(hint)
+        logger.warning("NeuTTS synthesis failed (%s): %s", model, hint)
         return None
 
     samples = _to_mono_float32(wav)
@@ -942,12 +1335,15 @@ __all__ = [
     "get_available_emotions",
     "get_available_models",
     "get_available_speakers",
+    "get_last_neutts_error",
     "get_voice_catalog",
     "is_neutts_installed",
+    "lookup_cached_reference_transcript",
     "normalize_neutts_language",
     "prewarm",
     "required_capability_for_model",
     "resolve_neutts_language_and_speaker",
     "speaker_language",
     "text_to_speech",
+    "transcribe_reference_audio",
 ]

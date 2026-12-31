@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+from pathlib import Path
 import shutil
 import threading
 from typing import Any, Dict, List, Optional
@@ -312,6 +313,15 @@ class LLMSettingsDialog(QtWidgets.QDialog):
         if dl_thread is not None:
             retire_thread(dl_thread, dl_worker, bridge=dl_bridge, wait_ms=1000)
 
+        tr_thread = getattr(self, "_neutts_transcribe_thread", None)
+        tr_worker = getattr(self, "_neutts_transcribe_worker", None)
+        tr_bridge = getattr(self, "_neutts_transcribe_bridge", None)
+        self._neutts_transcribe_thread = None
+        self._neutts_transcribe_worker = None
+        self._neutts_transcribe_bridge = None
+        if tr_thread is not None:
+            retire_thread(tr_thread, tr_worker, bridge=tr_bridge, wait_ms=1000)
+
     # ------------------------------------------------------------------ #
     # Tab builders
     # ------------------------------------------------------------------ #
@@ -601,6 +611,69 @@ class LLMSettingsDialog(QtWidgets.QDialog):
         )
         if path:
             self.tts_neutts_ref_audio_edit.setText(path)
+            if not self.tts_neutts_ref_text_edit.text().strip():
+                from annolid.agents.neutts_tts import (
+                    lookup_cached_reference_transcript,
+                )
+
+                cached = lookup_cached_reference_transcript(path)
+                if cached:
+                    self.tts_neutts_ref_text_edit.setText(cached)
+
+    @QtCore.Slot()
+    def _transcribe_neutts_ref_audio(self) -> None:
+        from annolid.gui.widgets.tts_controls import _NeuTTSTranscribeWorker
+
+        if getattr(self, "_neutts_transcribe_thread", None) is not None:
+            return
+        ref_audio = self.tts_neutts_ref_audio_edit.text().strip()
+        if not ref_audio or not Path(ref_audio).expanduser().is_file():
+            apply_status_label_tone(self.tts_status_label, "warning", font_size_px=11)
+            self.tts_status_label.setText(
+                "Select an existing NeuTTS reference audio file first."
+            )
+            return
+        self.tts_neutts_transcribe_btn.setEnabled(False)
+        apply_status_label_tone(self.tts_status_label, "muted", font_size_px=11)
+        self.tts_status_label.setText(f"Transcribing {Path(ref_audio).name}…")
+
+        from annolid.gui.qt_threads import attach_worker_to_thread
+
+        worker = _NeuTTSTranscribeWorker(ref_audio_path=ref_audio)
+        thread, bridge = attach_worker_to_thread(worker, owner=self)
+        thread.started.connect(worker.run)
+
+        def _done(transcript: str, error: str) -> None:
+            self._neutts_transcribe_thread = None
+            self._neutts_transcribe_worker = None
+            self._neutts_transcribe_bridge = None
+            if getattr(self, "_closing", False):
+                return
+            try:
+                self.tts_neutts_transcribe_btn.setEnabled(True)
+                if error:
+                    apply_status_label_tone(
+                        self.tts_status_label, "warning", font_size_px=11
+                    )
+                    self.tts_status_label.setText(f"Auto-transcribe failed: {error}")
+                    return
+                if transcript:
+                    self.tts_neutts_ref_text_edit.setText(transcript)
+                    apply_status_label_tone(
+                        self.tts_status_label, "success", font_size_px=11
+                    )
+                    self.tts_status_label.setText(
+                        "Reference audio transcribed into Ref text."
+                    )
+            except RuntimeError:
+                return
+
+        bridge.connect(worker.finished, _done, arity=2)
+        worker.finished.connect(thread.quit, QtCore.Qt.DirectConnection)
+        self._neutts_transcribe_thread = thread
+        self._neutts_transcribe_worker = worker
+        self._neutts_transcribe_bridge = bridge
+        thread.start()
 
     def _add_allowed_bot_folder(self) -> None:
         folder = QtWidgets.QFileDialog.getExistingDirectory(

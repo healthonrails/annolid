@@ -1,10 +1,22 @@
 from __future__ import annotations
 
+import threading
 from typing import Dict, Optional, Tuple
 
 import numpy as np
 
 from annolid.utils.logger import logger
+
+_LAST_TTS_ERROR_LOCAL = threading.local()
+
+
+def _set_last_tts_error(message: str) -> None:
+    _LAST_TTS_ERROR_LOCAL.message = str(message or "").strip()
+
+
+def get_last_tts_error() -> str:
+    """Return the most recent TTS synthesis error message on the current thread."""
+    return str(getattr(_LAST_TTS_ERROR_LOCAL, "message", "") or "").strip()
 
 
 def _adjust_audio_speed(
@@ -113,6 +125,7 @@ def _synthesize_neutts(
         DEFAULT_DEVICE,
         DEFAULT_EMOTION,
         DEFAULT_MODEL,
+        get_last_neutts_error,
         text_to_speech,
     )
 
@@ -132,6 +145,9 @@ def _synthesize_neutts(
         auto_install=auto_install,
     )
     if not audio:
+        detail = get_last_neutts_error()
+        if detail:
+            _set_last_tts_error(detail)
         return None
     samples, sample_rate = audio
     try:
@@ -182,6 +198,7 @@ def synthesize_tts(
 
     Supported engines: auto, kokoro, pocket, neutts, gtts.
     """
+    _set_last_tts_error("")
     settings: Dict[str, object] = dict(tts_settings or {})
     engine = str(settings.get("engine", "auto") or "auto").strip().lower()
     text = (text or "").strip()
@@ -208,12 +225,16 @@ def synthesize_tts(
             elif candidate == "gtts":
                 audio = _synthesize_gtts(text, settings)
             else:
-                logger.warning(f"Unknown TTS engine '{candidate}'.")
+                msg = f"Unknown TTS engine '{candidate}'."
+                _set_last_tts_error(msg)
+                logger.warning(msg)
                 return None
         except Exception as exc:
+            _set_last_tts_error(str(exc))
             logger.warning(f"TTS engine '{candidate}' failed: {exc}")
             audio = None
         if audio:
+            _set_last_tts_error("")
             return audio
 
     return None

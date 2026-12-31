@@ -140,6 +140,7 @@ MINI_VOICE_CATALOG: tuple[NeuTTSVoiceInfo, ...] = (
     NeuTTSVoiceInfo("junho", "Junho", "ko", "Male", "", family="mini"),
     NeuTTSVoiceInfo("wei", "Wei", "zh", "Male", "", family="mini"),
     NeuTTSVoiceInfo("lin", "Lin", "zh", "Female", "", family="mini"),
+    NeuTTSVoiceInfo("jun", "Jun", "zh", "Male", "", family="mini"),
 )
 
 EXPRESSIVE_VOICE_CATALOG: tuple[NeuTTSVoiceInfo, ...] = (
@@ -717,6 +718,8 @@ def _discover_package_mini_voices() -> List[NeuTTSVoiceInfo]:
         for voice_id, meta in entries:
             if not isinstance(meta, dict):
                 continue
+            if "replaced_by" in meta:
+                continue
             vid = str(voice_id).strip().lower()
             if not vid:
                 continue
@@ -733,7 +736,7 @@ def _discover_package_mini_voices() -> List[NeuTTSVoiceInfo]:
                     source="builtin",
                     downloaded=mtv_file.is_file(),
                     local_path=str(mtv_file) if mtv_file.is_file() else "",
-                    ref_text=str(meta.get("text", "") or ""),
+                    ref_text=str(meta.get("transcript") or meta.get("text") or ""),
                 )
             )
     return found
