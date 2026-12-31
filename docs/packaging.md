@@ -12,7 +12,7 @@ Annolid keeps core and desktop GUI installs small and fast to start, while insta
 | GUI | `pip install "annolid[gui]"` | Lean desktop annotation GUI (`PySide6-Essentials`). Embedded WebEngine/3D/PDF viewers and ML stacks install on demand when opened. |
 | WebEngine | `pip install "annolid[webengine]"` | `PySide6-Addons` and `PySide6-WebEngine` for embedded PDF.js, Three.js 3D, and embedded web dashboards (ABI-matched to the installed `PySide6-Essentials` version). |
 | Simulation | `pip install "annolid[simulation]"` | MuJoCo physics & SciPy biomechanics for Mouse Digital Twins, Rat NCAP, and FlyBody behavioral assays (uses the package-bundled sculpted mouse skin, 3 lab-strain fur textures, 9 organ meshes, and Three.js WebGL/3DGS assets automatically). |
-| ONNX | `pip install "annolid[onnx]"` | ONNX Runtime for interactive SAM, TapNext, and VideoMT inference. |
+| ONNX | `pip install "annolid[onnx]"` | ONNX Runtime for interactive SAM, TapNext, VideoMT, and zero-PyTorch DreamLite2 Mobile (`image_editing_onnx` with `tokenizers` + auto-cached INT8 weights from GitHub Releases). |
 | ML | `pip install "annolid[ml]"` | General model runtime tier: PyTorch, TorchVision, Transformers, Hugging Face Hub, ONNX Runtime, Hydra/OmegaConf, COCO tooling, and shared model helpers. |
 | Tracking | `pip install "annolid[tracking]"` | Maintained tracking workstation tier with PyTorch, ONNX Runtime, Cutie-style config dependencies, YOLO matching helpers, and related image/model utilities. |
 | Training | `pip install "annolid[training]"` | Training dashboard support such as TensorBoard. |

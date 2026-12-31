@@ -7,6 +7,7 @@ This page points to practical tutorial material that exists in the repository to
 | If you need to... | Use |
 | --- | --- |
 | Understand what to label, which shapes to use, and pitfalls to avoid | [Labeling Guide](labeling_guide.md) |
+| Generate images on a blank canvas or non-destructively edit/inpaint video frames (auto-cached DreamLite2 INT8 ONNX, studio dock, brush masks, Before/After wipe & audio-preserving MP4 export) | [Canvas Image Creation & Video Frame Editing with ByteDance/DreamLite2 (Step-by-Step Tutorial)](tutorials/canvas_video_frame_editing_tutorial.md) |
 | Reuse pretrained weights by behavioral paradigm or fine-tune on 20–50 frames | [Pretrained Model Zoo](model_zoo.md) |
 | Follow a complete worked real-data demo (polygons, 14 keypoints, QC, zones, report) | [Resident-Intruder End-to-End Walkthrough (`mouse083_task1_annotator1`)](tutorials/mouse083_resident_intruder_showcase.md) |
 | Train FastPose models, run ONNX/INT8 inference, benchmark vs. SLEAP, and build HTML reports | [FastPose Studio End-to-End GUI Tutorial (with generated dataset)](tutorials/fastpose_studio_tutorial.md) |
@@ -39,6 +40,7 @@ This page points to practical tutorial material that exists in the repository to
 ## Focused Markdown Tutorials
 
 - [Resident-Intruder End-to-End Walkthrough (`mouse083_task1_annotator1`)](tutorials/mouse083_resident_intruder_showcase.md)
+- [Canvas Image Creation & Video Frame Editing with ByteDance/DreamLite2 (Step-by-Step Tutorial)](tutorials/canvas_video_frame_editing_tutorial.md)
 - [FastPose Studio Tutorial: End-to-End Pose Training, Inference, Processing & Reports](tutorials/fastpose_studio_tutorial.md)
 - [Keypoint-MoSeq Studio Tutorial: Unsupervised Behavioral Syllable Discovery (GUI & CLI)](tutorials/keypoint_moseq_studio_tutorial.md)
 - [OCR Tutorial: Video Overlays, Multi-Page PDFs & Images with OCRia-nano-1](tutorials/ocr_video_pdf_tutorial.md)

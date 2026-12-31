@@ -165,7 +165,7 @@ Current supported extras:
 | `large_image` | TIFF/OME-TIFF metadata and optional region-streaming backends | You want large TIFF, BigTIFF, OME-TIFF, or virtual-slide style viewing without forcing those native libraries into every install. Leave it out for the default GUI install. |
 | `remote_video` | network/remote video decoding through `ffpyplayer` | You receive frames from Annolid's remote video player path. Leave it out for normal local video files and Python 3.14+ default installs. |
 | `sam3` | the SAM3-related segmentation workflow/features in Annolid | You want stronger promptable segmentation on difficult frames and plan to use SAM3 tools in the GUI/CLI pipeline. The installer also attempts the optional SAM-HQ dependency for this profile. |
-| `image_editing` | diffusion-based image editing/generation dependencies | You are preparing augmented training images (inpainting/background edits) as part of annotation or data curation. |
+| `image_editing` | ByteDance/DreamLite2 PyTorch runtime (`torch`, `diffusers`, `transformers>=5.16.1`) for DreamLite2 Base or custom ONNX conversion | You want 20-step dual-CFG DreamLite2 Base or local ONNX export. For lightweight zero-PyTorch DreamLite2 Mobile (empty-canvas Create + frame inpainting), run `annolid-run runtime install image_editing_onnx` instead—weights auto-download and cache from GitHub Releases on first use. |
 | `text_to_speech` | built-in narration/read-aloud features | You want captions/notes read aloud during review, accessibility workflows, or hands-free labeling sessions. |
 | `qwen3_embedding` | Qwen3-based embedding/multimodal utilities | You plan to run embedding-powered retrieval/comparison flows that rely on the Qwen3 stack. |
 | `annolid_bot` | bundled Annolid Bot integrations (WhatsApp + Google Drive/Calendar + MCP) | You want background services/integrations without installing each Bot extra individually. |
@@ -180,7 +180,7 @@ Current supported extras:
 - Common training workstation: add `yolo,training`.
 - Hosted AI chat providers: add `ai_chat`.
 - Accessibility or narrated review: add `text_to_speech`.
-- Data augmentation/image synthesis workflows: add `image_editing`.
+- Canvas image creation, video-frame inpainting & augmentation: run `annolid-run runtime install image_editing_onnx` (fast zero-PyTorch INT8 ONNX, auto-cached from GitHub Releases), or add `image_editing` for DreamLite2 Base PyTorch / custom ONNX export.
 - Remote network video decoding: add `remote_video`.
 - Realtime hardware/streaming workflows: add `realtime`.
 - Only install `qwen3_embedding` if you explicitly use those embedding features.
