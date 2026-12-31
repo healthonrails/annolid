@@ -118,7 +118,7 @@ export ANNOLID_DISABLE_BOT_AUTOSTART=1
 | Surface Touched | Required Validation Commands |
 | --- | --- |
 | **Any Python change** | `.venv/bin/ruff format --check --config pyproject.toml annolid tests scripts`<br>`.venv/bin/ruff check --config pyproject.toml annolid tests scripts`<br>`.venv/bin/pytest -q <targeted_test_files>` |
-| **Core / GUI / CLI / agent tools imports** | `.venv/bin/pytest -q tests/test_repo_review_fixes.py -k lean_install` (verifies zero optional-extra leakage) |
+| **Core / GUI / CLI / agent tools imports** | `.venv/bin/pytest -q tests/test_lean_install_imports.py` (verifies zero optional-extra leakage) |
 | **GUI widgets / dialogs / mixins** | Targeted GUI tests + check no eager `pandas`/`matplotlib` top-level imports |
 | **Dependencies / `pyproject.toml` / `annolid.spec` / release** | `uv lock --check`<br>`.venv/bin/python -m build --no-isolation --outdir /tmp/annolid_dist_check`<br>`.venv/bin/python scripts/check_distribution_artifacts.py /tmp/annolid_dist_check/*.whl /tmp/annolid_dist_check/*.tar.gz`<br>`.venv/bin/python -m twine check /tmp/annolid_dist_check/*.whl /tmp/annolid_dist_check/*.tar.gz`<br>*(clean `/tmp/annolid_dist_check` afterward)* |
 | **Shell scripts / installers** | `bash -n install.sh scripts/release.sh scripts/sync_docs_to_site_root.sh` |

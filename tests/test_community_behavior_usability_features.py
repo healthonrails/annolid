@@ -2382,7 +2382,7 @@ def test_project_hub_batch_runner_workspace_restore_and_threejs_3d(tmp_path: Pat
     assert tjs["bounds"]["max"][2] == 6.0
 
 
-def test_wave6_swap_ids_here_and_bidirectional_triage_dialog(tmp_path: Path):
+def test_swap_ids_here_and_bidirectional_triage_dialog(tmp_path: Path):
     import json
     from qtpy import QtWidgets
 
@@ -2470,7 +2470,7 @@ def test_wave6_swap_ids_here_and_bidirectional_triage_dialog(tmp_path: Path):
     dlg.close()
 
 
-def test_wave6_motif_montage_clip_replay_embeddings_and_pose_zone_features(
+def test_motif_montage_clip_replay_embeddings_and_pose_zone_features(
     tmp_path: Path,
 ):
     import json
@@ -2589,7 +2589,7 @@ def test_wave6_motif_montage_clip_replay_embeddings_and_pose_zone_features(
     dlg.close()
 
 
-def test_wave6_analysis_studio_exports_and_vfr_banner(tmp_path: Path):
+def test_analysis_studio_exports_and_vfr_banner(tmp_path: Path):
     from qtpy import QtWidgets
 
     from annolid.core.media.timing import VideoTimingReport
@@ -2635,7 +2635,7 @@ def test_wave6_analysis_studio_exports_and_vfr_banner(tmp_path: Path):
     host.close()
 
 
-def test_wave6_radial_undistortion_and_nor_engine_nose_orientation(tmp_path: Path):
+def test_radial_undistortion_and_nor_engine_nose_orientation(tmp_path: Path):
     import pandas as pd
     from qtpy import QtWidgets
 
@@ -2775,7 +2775,7 @@ def test_wave6_radial_undistortion_and_nor_engine_nose_orientation(tmp_path: Pat
     )
 
 
-def test_wave6_nwb_capability_stereo_calibration_and_threejs_3d_viewer():
+def test_nwb_capability_stereo_calibration_and_threejs_3d_viewer():
     import cv2
 
     from annolid.gui.widgets.threejs_viewer import ThreeJsViewerWidget
@@ -2886,7 +2886,7 @@ def test_wave6_nwb_capability_stereo_calibration_and_threejs_3d_viewer():
     assert "OrbitControls" in html
 
 
-def test_wave6_usv_spectral_whisperseg_onnx_and_project_dialog_nbo(
+def test_usv_spectral_whisperseg_onnx_and_project_dialog_nbo(
     tmp_path: Path, monkeypatch
 ):
     import sys
@@ -2967,7 +2967,7 @@ def test_wave6_usv_spectral_whisperseg_onnx_and_project_dialog_nbo(
     dlg.close()
 
 
-def test_wave6_residual_risks_calibration_nor_checkerboard_wav_and_xss(tmp_path: Path):
+def test_calibration_nor_checkerboard_wav_and_xss_edge_cases(tmp_path: Path):
     import json
     import wave
     import pandas as pd
@@ -3155,9 +3155,7 @@ def test_wave6_residual_risks_calibration_nor_checkerboard_wav_and_xss(tmp_path:
     assert "<script>bad()" not in safe_html
 
 
-def test_wave6_residual_risks_studio_exports_replay_and_vfr_race(
-    tmp_path: Path, monkeypatch
-):
+def test_studio_exports_replay_and_vfr_race_edge_cases(tmp_path: Path, monkeypatch):
     import time
     from qtpy import QtWidgets
 
