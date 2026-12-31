@@ -825,12 +825,14 @@ class Canvas(
             checkbox_flagged = False
             try:
                 main_window = self.window()
-                checkbox = getattr(
-                    getattr(main_window, "aiRectangle", None),
-                    "_useCountGDCheckbox",
-                    None,
-                )
-                checkbox_flagged = bool(checkbox and checkbox.isChecked())
+                ai_rect = getattr(main_window, "aiRectangle", None)
+                if ai_rect is not None and callable(
+                    getattr(ai_rect, "use_countgd", None)
+                ):
+                    checkbox_flagged = bool(ai_rect.use_countgd())
+                else:
+                    checkbox = getattr(ai_rect, "_useCountGDCheckbox", None)
+                    checkbox_flagged = bool(checkbox and checkbox.isChecked())
             except (AttributeError, RuntimeError, TypeError) as exc:
                 logger.debug("Failed reading CountGD checkbox state: %s", exc)
                 checkbox_flagged = False
@@ -841,16 +843,30 @@ class Canvas(
                         rect_shape.description = f"used_{description_text}"
                 else:
                     rect_shape.description = "used_countgd"
+                # Collect additional selected same-label rectangles for multi-exemplar counting
+                exemplar_shapes = [rect_shape]
+                rect_label_key = str(rect_label or "").strip().casefold()
+                for sel_shape in getattr(self, "selectedShapes", None) or []:
+                    if (
+                        sel_shape is rect_shape
+                        or getattr(sel_shape, "shape_type", None) != "rectangle"
+                    ):
+                        continue
+                    sel_label_key = (
+                        str(getattr(sel_shape, "label", "") or "").strip().casefold()
+                    )
+                    if not rect_label_key or sel_label_key == rect_label_key:
+                        exemplar_shapes.append(sel_shape)
                 self.createMode = "grounding_sam"
                 async_starter = getattr(
                     self.window(), "_start_exemplar_countgd_async", None
                 )
                 if callable(async_starter):
-                    async_starter(rect_label, [rect_shape])
+                    async_starter(rect_label, exemplar_shapes)
                 else:
                     self.predictAiRectangle(
                         rect_label,
-                        [rect_shape],
+                        exemplar_shapes,
                         is_polygon_output=True,
                         use_countgd=True,
                     )

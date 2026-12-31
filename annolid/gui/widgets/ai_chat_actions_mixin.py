@@ -446,9 +446,12 @@ class AIChatActionsMixin:
         try:
             prompt_text = str(text or "").strip()
             prompt_input.setText(prompt_text)
-            countgd_checkbox = getattr(widget, "_useCountGDCheckbox", None)
-            if countgd_checkbox is not None:
-                countgd_checkbox.setChecked(bool(use_countgd))
+            if callable(getattr(widget, "set_use_countgd", None)):
+                widget.set_use_countgd(bool(use_countgd))
+            else:
+                countgd_checkbox = getattr(widget, "_useCountGDCheckbox", None)
+                if countgd_checkbox is not None:
+                    countgd_checkbox.setChecked(bool(use_countgd))
             self.status_label.setText("AI text prompt updated by bot.")
         except Exception as exc:
             self.status_label.setText(f"Bot action failed: {exc}")
@@ -584,9 +587,12 @@ class AIChatActionsMixin:
                 )
                 return
             prompt_input.setText(prompt_text)
-            countgd_checkbox = getattr(widget, "_useCountGDCheckbox", None)
-            if countgd_checkbox is not None:
-                countgd_checkbox.setChecked(bool(use_countgd))
+            if callable(getattr(widget, "set_use_countgd", None)):
+                widget.set_use_countgd(bool(use_countgd))
+            else:
+                countgd_checkbox = getattr(widget, "_useCountGDCheckbox", None)
+                if countgd_checkbox is not None:
+                    countgd_checkbox.setChecked(bool(use_countgd))
 
             canvas = getattr(host, "canvas", None)
             before_count = len(getattr(canvas, "shapes", []) or [])

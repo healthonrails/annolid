@@ -2,17 +2,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import gc
 import hashlib
-import os
 import threading
 import time
 from typing import Callable
 
 import cv2
 import numpy as np
-from PIL import Image
 from qtpy import QtCore, QtWidgets
 
 from annolid.annotation.polygon_constraints import (
@@ -21,25 +18,31 @@ from annolid.annotation.polygon_constraints import (
 )
 from annolid.detector.base import call_with_optional_stop
 from annolid.detector.text_prompt import (
-    boxes_to_candidates,
+    candidates_to_rectangle_shapes,
     collect_detector_candidates,
+    extract_boxes_from_shapes,
     normalize_prompt_output_mode,
     resolve_prompt_default_label,
 )
-from annolid.gui.cursor_utils import set_widget_busy_cursor
-from annolid.gui.qt_threads import (
-    DEFAULT_WORKER_THREAD_STACK_SIZE,
-    configure_worker_thread_stack,
-)
 from annolid.gui.shape import MaskShape, Shape
-from annolid.gui.workers import FlexibleWorker
+from annolid.gui.widgets.canvas_ai_async_jobs import (
+    CanvasAiAsyncJobMixin,
+    TextPromptComputationResult as TextPromptComputationResult,
+    _ANCHORED_QT_WORKERS as _ANCHORED_QT_WORKERS,
+    _ANCHORED_QT_WORKERS_LOCK as _ANCHORED_QT_WORKERS_LOCK,
+    _PROMPT_WORKER_STACK_SIZE as _PROMPT_WORKER_STACK_SIZE,
+    _anchor_qt_worker as _anchor_qt_worker,
+    _release_anchored_qt_worker as _release_anchored_qt_worker,
+)
+from annolid.gui.widgets.canvas_sam_and_similarity import (
+    CanvasSamAndSimilarityMixin,
+)
 from annolid.utils.annotation_compat import (
     AI_MODELS as _DEFAULT_AI_MODELS,
     utils as _default_utils,
 )
 from annolid.utils.cancellation import (
     InferenceCancelledError,
-    ObservableStopEvent,
     is_stop_requested,
 )
 from annolid.utils.devices import clear_device_cache
@@ -53,53 +56,22 @@ from annolid.utils.prompts import (
     parse_text_prompt,
     sanitize_and_nms_box_candidates,
 )
-from annolid.utils.qt2cv import convert_qt_image_to_rgb_cv_image
+
+__all__ = [
+    "CanvasAiAsyncJobMixin",
+    "CanvasAiPromptMixin",
+    "CanvasSamAndSimilarityMixin",
+    "TextPromptComputationResult",
+    "_ANCHORED_QT_WORKERS",
+    "_ANCHORED_QT_WORKERS_LOCK",
+    "_PROMPT_WORKER_STACK_SIZE",
+    "_anchor_qt_worker",
+    "_release_anchored_qt_worker",
+]
 
 
-_PROMPT_WORKER_STACK_SIZE = DEFAULT_WORKER_THREAD_STACK_SIZE
-_ANCHORED_QT_WORKERS_LOCK = threading.Lock()
-_ANCHORED_QT_WORKERS_SEQ = 0
-_ANCHORED_QT_WORKERS: dict[int, tuple[QtCore.QThread, FlexibleWorker]] = {}
-
-
-def _anchor_qt_worker(thread: QtCore.QThread, worker: FlexibleWorker) -> int:
-    global _ANCHORED_QT_WORKERS_SEQ
-    with _ANCHORED_QT_WORKERS_LOCK:
-        _ANCHORED_QT_WORKERS_SEQ += 1
-        anchor_id = _ANCHORED_QT_WORKERS_SEQ
-        _ANCHORED_QT_WORKERS[anchor_id] = (thread, worker)
-    return anchor_id
-
-
-def _release_anchored_qt_worker(anchor_id: int) -> None:
-    with _ANCHORED_QT_WORKERS_LOCK:
-        entry = _ANCHORED_QT_WORKERS.pop(anchor_id, None)
-    if entry is not None:
-        thread, worker = entry
-        try:
-            worker.deleteLater()
-        except RuntimeError:
-            pass
-        try:
-            thread.deleteLater()
-        except RuntimeError:
-            pass
-
-
-@dataclass(frozen=True)
-class TextPromptComputationResult:
-    """Thread-safe output produced by background or synchronous text-prompt inference."""
-
-    shapes: list[Shape]
-    priorities: list[float]
-    conflicts_resolved: bool = False
-    warning_title: str | None = None
-    warning_message: str | None = None
-    cancelled: bool = False
-
-
-class CanvasAiPromptMixin:
-    """AI model lifecycle, text-prompt segmentation, and async worker orchestration."""
+class CanvasAiPromptMixin(CanvasAiAsyncJobMixin, CanvasSamAndSimilarityMixin):
+    """Mixin providing AI segmentation/detection model lifecycle and prompt orchestration."""
 
     def _canvas_ai_models(self):
         return _DEFAULT_AI_MODELS
@@ -510,14 +482,7 @@ class CanvasAiPromptMixin:
 
     @staticmethod
     def _extract_exemplar_boxes(rectangle_shapes) -> list[list[int]]:
-        exemplar_boxes: list[list[int]] = []
-        for rectangle_shape in rectangle_shapes or []:
-            x1 = int(min(rectangle_shape.points[0].x(), rectangle_shape.points[1].x()))
-            y1 = int(min(rectangle_shape.points[0].y(), rectangle_shape.points[1].y()))
-            x2 = int(max(rectangle_shape.points[0].x(), rectangle_shape.points[1].x()))
-            y2 = int(max(rectangle_shape.points[0].y(), rectangle_shape.points[1].y()))
-            exemplar_boxes.append([x1, y1, x2, y2])
-        return exemplar_boxes
+        return extract_boxes_from_shapes(rectangle_shapes, as_int=True)
 
     def _ensure_lazy_prompt_model(
         self,
@@ -1152,6 +1117,7 @@ class CanvasAiPromptMixin:
 
         raw_candidates: list[DetectionBoxCandidate] = []
         countgd_conf = float(box_threshold) if box_threshold is not None else 0.23
+        countgd_error: str | None = None
 
         if self._is_stop_requested(stop_event) or self._canvas_closing:
             return TextPromptComputationResult(shapes=[], priorities=[], cancelled=True)
@@ -1160,23 +1126,27 @@ class CanvasAiPromptMixin:
             query_text = (
                 parsed_prompt.phrases[0].query
                 if not parsed_prompt.is_empty
-                else str(prompt or "")
+                else str(prompt or "").strip()
             )
-            cgd_boxes = self._predict_similar_rectangles_from_boxes(
+            cgd_cands, countgd_error = self._collect_countgd_candidates(
                 exemplar_boxes=exemplar_boxes,
                 prompt=query_text,
+                target_label=default_label,
                 confidence_threshold=countgd_conf,
+                iou_threshold=iou_threshold,
+                fallback_score=max(countgd_conf, 0.5),
+                source="countgd_exemplar",
                 image_data=image_data,
                 stop_event=stop_event,
             )
-            raw_candidates.extend(
-                boxes_to_candidates(
-                    cgd_boxes,
-                    label=default_label,
-                    score=max(countgd_conf, 0.5),
-                    source="countgd_exemplar",
+            raw_candidates.extend(cgd_cands)
+            if not raw_candidates and countgd_error:
+                return TextPromptComputationResult(
+                    shapes=[],
+                    priorities=[],
+                    warning_title="CountGD unavailable",
+                    warning_message=countgd_error,
                 )
-            )
         else:
             if use_countgd:
                 phrases_for_cgd = (
@@ -1189,21 +1159,21 @@ class CanvasAiPromptMixin:
                         return TextPromptComputationResult(
                             shapes=[], priorities=[], cancelled=True
                         )
-                    cgd_boxes = self._predict_similar_rectangles_from_boxes(
+                    cgd_cands, phrase_err = self._collect_countgd_candidates(
                         exemplar_boxes=[],
                         prompt=phrase.query,
+                        target_label=phrase.label,
                         confidence_threshold=countgd_conf,
+                        iou_threshold=iou_threshold,
+                        fallback_score=max(countgd_conf, 0.45),
+                        source="countgd",
                         image_data=image_data,
                         stop_event=stop_event,
                     )
-                    raw_candidates.extend(
-                        boxes_to_candidates(
-                            cgd_boxes,
-                            label=phrase.label,
-                            score=max(countgd_conf, 0.45),
-                            source="countgd",
-                        )
-                    )
+                    if phrase_err:
+                        countgd_error = phrase_err
+                        break
+                    raw_candidates.extend(cgd_cands)
 
             if self._is_stop_requested(stop_event) or self._canvas_closing:
                 return TextPromptComputationResult(
@@ -1226,11 +1196,16 @@ class CanvasAiPromptMixin:
                     )
                 except ModuleNotFoundError as exc:
                     if not raw_candidates:
+                        warning_detail = str(exc)
+                        if countgd_error:
+                            warning_detail = (
+                                f"{warning_detail}\n\nCountGD: {countgd_error}"
+                            )
                         return TextPromptComputationResult(
                             shapes=[],
                             priorities=[],
                             warning_title="Missing GroundingDINO dependency",
-                            warning_message=str(exc),
+                            warning_message=warning_detail,
                         )
                     logger.warning("GroundingDINO unavailable: %s", exc)
 
@@ -1276,33 +1251,27 @@ class CanvasAiPromptMixin:
 
         if not candidates:
             logger.info("No candidate boxes found for prompt '%s'.", prompt)
+            if use_countgd and countgd_error:
+                return TextPromptComputationResult(
+                    shapes=[],
+                    priorities=[],
+                    warning_title="CountGD unavailable",
+                    warning_message=countgd_error,
+                    conflicts_resolved=True,
+                )
             return TextPromptComputationResult(
                 shapes=[], priorities=[], conflicts_resolved=True
             )
 
         if resolved_mode == "rectangle":
-            rect_labels = assign_instance_labels(
-                [cand.label for cand in candidates],
+            rect_shapes = candidates_to_rectangle_shapes(
+                candidates,
+                assign_instances=True,
                 use_group_id=use_group_id,
+                description="grounding_sam",
+                use_qpointf=True,
             )
-            rect_shapes: list[Shape] = []
-            rect_priorities: list[float] = []
-            for cand, (inst_label, inst_group_id) in zip(candidates, rect_labels):
-                x1, y1, x2, y2 = cand.bbox
-                rect_shape = Shape(
-                    label=inst_label,
-                    group_id=inst_group_id,
-                    shape_type="rectangle",
-                    flags={},
-                    description="grounding_sam",
-                )
-                rect_shape.addPoint(QtCore.QPointF(x1, y1))
-                rect_shape.addPoint(QtCore.QPointF(x2, y2))
-                rect_shape.other_data["score"] = str(cand.score)
-                rect_shape.other_data["detector_score"] = str(cand.score)
-                rect_shape.other_data["source"] = cand.source
-                rect_shapes.append(rect_shape)
-                rect_priorities.append(cand.score)
+            rect_priorities = [float(cand.score) for cand in candidates]
             return TextPromptComputationResult(
                 shapes=rect_shapes,
                 priorities=rect_priorities,
@@ -1359,555 +1328,3 @@ class CanvasAiPromptMixin:
         )
 
     compute_text_prompt_shapes.allow_force_thread_terminate = False
-
-    def _capture_prompt_frame_token(self) -> tuple | None:
-        if self.pixmap is None or self.pixmap.isNull():
-            return None
-        return (self._ai_model_image_signature_value(), self._ai_model_source_hint())
-
-    def is_text_prompt_running(self) -> bool:
-        return self._active_prompt_request_id is not None
-
-    def cancel_async_text_prompt(
-        self,
-        *,
-        wait_ms: int = 0,
-        reason: str = "cancelled",
-        notify_callback: bool = True,
-    ) -> bool:
-        """Cooperatively cancel any running background text-prompt job."""
-        had_active = self._active_prompt_request_id is not None or bool(
-            self._inflight_prompt_workers
-        )
-        active_id = self._active_prompt_request_id
-        self._active_prompt_request_id = None
-        set_widget_busy_cursor(self, False)
-
-        for _rid, (_thread, worker, cancel_event, _anchor_id) in list(
-            self._inflight_prompt_workers.items()
-        ):
-            cancel_event.set()
-            try:
-                worker.request_stop()
-            except (RuntimeError, AttributeError, TypeError):
-                logger.debug(
-                    "Failed to request stop on in-flight prompt worker during cancellation",
-                    exc_info=True,
-                )
-
-        pending_cb = (
-            self._prompt_callbacks.pop(active_id, None)
-            if active_id is not None
-            else None
-        )
-        self._prompt_callbacks.clear()
-        if notify_callback and pending_cb is not None:
-            _frame_token, _replace_existing, started_ts, cb = pending_cb
-            if callable(cb):
-                elapsed = max(0.0, time.perf_counter() - started_ts)
-                try:
-                    cb("cancelled", 0, elapsed, reason)
-                except Exception:
-                    logger.debug(
-                        "Prompt cancellation callback raised an error.", exc_info=True
-                    )
-
-        if wait_ms > 0 and self._inflight_prompt_workers:
-            deadline = time.perf_counter() + (float(wait_ms) / 1000.0)
-            for rid, (thread, _worker, _ev, anchor_id) in list(
-                self._inflight_prompt_workers.items()
-            ):
-                remaining_ms = max(
-                    1, int(round((deadline - time.perf_counter()) * 1000.0))
-                )
-                try:
-                    if thread.isRunning():
-                        thread.quit()
-                        thread.wait(remaining_ms)
-                    if not thread.isRunning():
-                        self._inflight_prompt_workers.pop(rid, None)
-                        self._mark_prompt_task_inactive(rid)
-                        _release_anchored_qt_worker(anchor_id)
-                except RuntimeError:
-                    self._inflight_prompt_workers.pop(rid, None)
-                    self._mark_prompt_task_inactive(rid)
-                    _release_anchored_qt_worker(anchor_id)
-        return had_active
-
-    def _has_other_running_prompt_workers(self, exclude_req_id: int) -> bool:
-        with self._prompt_lifecycle_lock:
-            if any(rid != exclude_req_id for rid in self._active_prompt_task_ids):
-                return True
-        for rid, (thread, _worker, _ev, _anchor_id) in list(
-            self._inflight_prompt_workers.items()
-        ):
-            if rid == exclude_req_id:
-                continue
-            try:
-                if thread.isRunning():
-                    return True
-            except RuntimeError:
-                continue
-        return False
-
-    def _cleanup_finished_prompt_threads(self) -> None:
-        removed_any = False
-        for rid, (thread, _worker, _ev, anchor_id) in list(
-            self._inflight_prompt_workers.items()
-        ):
-            try:
-                running = thread.isRunning()
-            except RuntimeError:
-                self._inflight_prompt_workers.pop(rid, None)
-                self._mark_prompt_task_inactive(rid)
-                _release_anchored_qt_worker(anchor_id)
-                removed_any = True
-                continue
-            if not running:
-                self._inflight_prompt_workers.pop(rid, None)
-                self._mark_prompt_task_inactive(rid)
-                _release_anchored_qt_worker(anchor_id)
-                removed_any = True
-        if removed_any:
-            self._maybe_finalize_deferred_close_release()
-
-    def _on_prompt_worker_finished(self, payload: object) -> None:
-        if not (isinstance(payload, tuple) and len(payload) == 2):
-            return
-        req_id, outcome = payload
-
-        worker_entry = self._inflight_prompt_workers.get(req_id)
-        cancel_event = worker_entry[2] if worker_entry is not None else None
-        if worker_entry is not None:
-            thread = worker_entry[0]
-            try:
-                thread.quit()
-            except RuntimeError:
-                pass
-
-        cb_entry = self._prompt_callbacks.pop(req_id, None)
-        if self._active_prompt_request_id == req_id:
-            self._active_prompt_request_id = None
-            set_widget_busy_cursor(self, False)
-
-        if cb_entry is None:
-            return
-
-        request_frame_token, replace_existing, started_ts, on_finished = cb_entry
-        elapsed = max(0.0, time.perf_counter() - started_ts)
-
-        if isinstance(outcome, BaseException):
-            logger.error(
-                "Background text-prompt segmentation failed: %s",
-                outcome,
-                exc_info=True,
-            )
-            if callable(on_finished):
-                on_finished("error", 0, elapsed, str(outcome))
-            return
-
-        if not isinstance(outcome, TextPromptComputationResult):
-            if callable(on_finished):
-                on_finished("error", 0, elapsed, "Unexpected worker result payload.")
-            return
-
-        if outcome.cancelled or self._is_stop_requested(cancel_event):
-            if callable(on_finished):
-                on_finished("cancelled", 0, elapsed, "cancelled")
-            return
-
-        current_token = self._capture_prompt_frame_token()
-        if current_token is None or current_token != request_frame_token:
-            logger.info(
-                "Discarding stale text-prompt segmentation result because the active frame changed."
-            )
-            if callable(on_finished):
-                on_finished("stale", 0, elapsed, "frame_changed")
-            return
-
-        created = self._apply_text_prompt_result(
-            outcome,
-            replace_existing=replace_existing,
-        )
-        if callable(on_finished):
-            on_finished("completed", created, elapsed, outcome.warning_message)
-
-    def start_async_text_prompt(
-        self,
-        prompt: str,
-        rectangle_shapes=None,
-        is_polygon_output: bool = True,
-        use_countgd: bool = False,
-        *,
-        box_threshold: float | None = None,
-        iou_threshold: float = 0.50,
-        output_mode: str | None = None,
-        replace_existing: bool = False,
-        use_group_id: bool = False,
-        on_finished: Callable[[str, int, float, str | None], None] | None = None,
-    ) -> bool:
-        """Launch text-prompt segmentation on a background QThread with stale-frame protection."""
-        if self.pixmap is None or self.pixmap.isNull():
-            logger.warning("Pixmap is not set yet")
-            return False
-
-        if self._canvas_closing:
-            return False
-
-        if self.is_text_prompt_running():
-            self.cancel_async_text_prompt(
-                wait_ms=0,
-                reason="superseded",
-                notify_callback=False,
-            )
-
-        qt_image = self.pixmap.toImage()
-        image_data = np.array(
-            convert_qt_image_to_rgb_cv_image(qt_image),
-            dtype=np.uint8,
-            copy=True,
-            order="C",
-        )
-        del qt_image
-        exemplar_boxes = (
-            self._extract_exemplar_boxes(rectangle_shapes)
-            if rectangle_shapes is not None
-            else None
-        )
-        polygon_epsilon = self._prompt_polygon_epsilon()
-        frame_token = self._capture_prompt_frame_token()
-
-        self._prompt_request_seq += 1
-        req_id = self._prompt_request_seq
-        cancel_event = ObservableStopEvent()
-        started_ts = time.perf_counter()
-
-        def _task_runner() -> tuple[int, object]:
-            try:
-                res = self.compute_text_prompt_shapes(
-                    image_data,
-                    prompt,
-                    exemplar_boxes=exemplar_boxes,
-                    is_polygon_output=is_polygon_output,
-                    use_countgd=use_countgd,
-                    box_threshold=box_threshold,
-                    iou_threshold=iou_threshold,
-                    output_mode=output_mode,
-                    use_group_id=use_group_id,
-                    polygon_epsilon=polygon_epsilon,
-                    resolve_conflicts=True,
-                    stop_event=cancel_event,
-                )
-                return (req_id, res)
-            except InferenceCancelledError:
-                return (
-                    req_id,
-                    TextPromptComputationResult(
-                        shapes=[], priorities=[], cancelled=True
-                    ),
-                )
-            except Exception as exc:
-                return (req_id, exc)
-            finally:
-                need_release = False
-                with self._prompt_lifecycle_lock:
-                    self._active_prompt_task_ids.discard(req_id)
-                    if (
-                        self._canvas_closing or self._pending_close_model_release
-                    ) and not self._active_prompt_task_ids:
-                        need_release = True
-                if need_release:
-                    self._try_release_prompt_models_if_idle(blocking=True)
-
-        _task_runner.allow_force_thread_terminate = False
-
-        thread = configure_worker_thread_stack(
-            QtCore.QThread(), _PROMPT_WORKER_STACK_SIZE
-        )
-        worker = FlexibleWorker(_task_runner)
-        worker.moveToThread(thread)
-        anchor_id = _anchor_qt_worker(thread, worker)
-
-        with self._prompt_lifecycle_lock:
-            if self._canvas_closing:
-                _release_anchored_qt_worker(anchor_id)
-                return False
-            self._active_prompt_task_ids.add(req_id)
-
-        self._active_prompt_request_id = req_id
-        self._inflight_prompt_workers[req_id] = (
-            thread,
-            worker,
-            cancel_event,
-            anchor_id,
-        )
-        self._prompt_callbacks[req_id] = (
-            frame_token,
-            bool(replace_existing),
-            started_ts,
-            on_finished,
-        )
-
-        thread.started.connect(worker.run)
-        worker.finished_signal.connect(thread.quit)
-        worker.finished_signal.connect(
-            self._on_prompt_worker_finished, QtCore.Qt.QueuedConnection
-        )
-        thread.finished.connect(
-            lambda aid=anchor_id: _release_anchored_qt_worker(aid),
-            QtCore.Qt.QueuedConnection,
-        )
-        thread.finished.connect(
-            self._cleanup_finished_prompt_threads, QtCore.Qt.QueuedConnection
-        )
-
-        set_widget_busy_cursor(self, True)
-        try:
-            thread.start()
-        except Exception:
-            self._inflight_prompt_workers.pop(req_id, None)
-            self._prompt_callbacks.pop(req_id, None)
-            if self._active_prompt_request_id == req_id:
-                self._active_prompt_request_id = None
-                set_widget_busy_cursor(self, False)
-            self._mark_prompt_task_inactive(req_id)
-            _release_anchored_qt_worker(anchor_id)
-            raise
-        return True
-
-    def predictAiRectangle(
-        self,
-        prompt,
-        rectangle_shapes=None,
-        is_polygon_output=True,
-        use_countgd=False,
-        *,
-        box_threshold=None,
-        iou_threshold=0.50,
-        output_mode=None,
-        replace_existing=False,
-        use_group_id=False,
-    ) -> int:
-        """
-        Predict bounding boxes and then polygons, masks, or boxes from a text prompt.
-
-        Returns the number of shapes finalized onto the canvas synchronously.
-        """
-        if self.pixmap is None or self.pixmap.isNull():
-            logger.warning("Pixmap is not set yet")
-            return 0
-
-        if self._inflight_prompt_workers:
-            self.cancel_async_text_prompt(wait_ms=2000, reason="sync_override")
-
-        qt_image = self.pixmap.toImage()
-        image_data = convert_qt_image_to_rgb_cv_image(qt_image)
-        exemplar_boxes = (
-            self._extract_exemplar_boxes(rectangle_shapes)
-            if rectangle_shapes is not None
-            else None
-        )
-        polygon_epsilon = self._prompt_polygon_epsilon()
-
-        result = self.compute_text_prompt_shapes(
-            image_data,
-            prompt,
-            exemplar_boxes=exemplar_boxes,
-            is_polygon_output=is_polygon_output,
-            use_countgd=use_countgd,
-            box_threshold=box_threshold,
-            iou_threshold=iou_threshold,
-            output_mode=output_mode,
-            use_group_id=use_group_id,
-            polygon_epsilon=polygon_epsilon,
-            resolve_conflicts=True,
-        )
-        return self._apply_text_prompt_result(
-            result,
-            replace_existing=replace_existing,
-        )
-
-    def loadSamPredictor(
-        self,
-    ):
-        """
-                The code requires Python version 3.8 or higher, along with PyTorch version 1.7 or higher,
-                as well as TorchVision version 0.8 or higher. To install these dependencies,
-                kindly refer to the instructions provided here. It's strongly recommended to install both PyTorch and TorchVision with CUDA support.
-        To install Segment Anything, run the following command in your terminal:
-        pip install git+https://github.com/facebookresearch/segment-anything.git
-
-        """
-        self._sam_last_load_error = None
-        if self.pixmap.isNull():
-            logger.warning("Pixmap is not set yet")
-            self._sam_last_load_error = "no_pixmap"
-            return
-        if not self.sam_predictor:
-            try:
-                import torch
-                from pathlib import Path
-                from segment_anything import sam_model_registry, SamPredictor
-                from annolid.utils.devices import has_gpu
-            except ImportError:
-                self._sam_last_load_error = "missing_dependency"
-                return
-            if not has_gpu() and not torch.cuda.is_available():
-                QtWidgets.QMessageBox.about(
-                    self,
-                    "GPU not available",
-                    """For optimal performance, it is recommended to \
-                                                use a GPU for running the Segment Anything model. \
-                                                    Running the model on a CPU will result \
-                                                        in significantly longer processing times.""",
-                )
-            here = (
-                Path(os.path.abspath(__file__)).parent.parent.parent
-                / "segmentation"
-                / "SAM"
-            )
-            cachedir = str(here)
-            os.makedirs(cachedir, exist_ok=True)
-            weight_file = os.path.join(cachedir, self.sam_config["weights"] + ".pth")
-            weight_urls = {
-                "vit_h": "https://dl.fbaipublicfiles.com/segment_anything/sam_vit_h_4b8939.pth",
-                "vit_l": "https://dl.fbaipublicfiles.com/segment_anything/sam_vit_l_0b3195.pth",
-                "vit_b": "https://dl.fbaipublicfiles.com/segment_anything/sam_vit_b_01ec64.pth",
-            }
-            if not os.path.isfile(weight_file):
-                torch.hub.download_url_to_file(
-                    weight_urls[self.sam_config["weights"]], weight_file
-                )
-            sam = sam_model_registry[self.sam_config["weights"]](checkpoint=weight_file)
-            if self.sam_config["device"] == "cuda" and torch.cuda.is_available():
-                sam.to(device="cuda")
-            self.sam_predictor = SamPredictor(sam)
-            self._sam_predictor_missing_logged = False
-        self.samEmbedding()
-
-    def samEmbedding(
-        self,
-    ):
-        image = convert_qt_image_to_rgb_cv_image(self.pixmap.toImage())
-        h, w, _ = image.shape
-        self.sam_image_scale = self.sam_config["maxside"] / max(h, w)
-        self.sam_image_scale = min(1, self.sam_image_scale)
-        image = cv2.resize(
-            image,
-            None,
-            fx=self.sam_image_scale,
-            fy=self.sam_image_scale,
-            interpolation=cv2.INTER_LINEAR,
-        )
-        self.sam_predictor.set_image(image)
-        self._sam_embedding_dirty = False
-        self.update()
-
-    def samPrompt(self, points, labels):
-        if self.pixmap.isNull():
-            logger.warning("Pixmap is not set yet")
-            return
-        if not self.sam_predictor:
-            if not self._sam_predictor_missing_logged:
-                logger.warning(
-                    "SAM predictor is not initialized; run 'Segment Anything' to load the model."
-                )
-                self._sam_predictor_missing_logged = True
-            return
-        if not hasattr(self, "sam_image_scale") or bool(
-            getattr(self, "_sam_embedding_dirty", False)
-        ):
-            try:
-                self.samEmbedding()
-            except Exception:
-                logger.exception("Failed to set SAM image embedding.")
-                return
-        masks, scores, logits = self.sam_predictor.predict(
-            point_coords=points * self.sam_image_scale,
-            point_labels=labels,
-            mask_input=self.sam_mask.logits[None, :, :]
-            if self.sam_mask.logits is not None
-            else None,
-            multimask_output=False,
-        )
-        self.sam_mask.logits = logits[np.argmax(scores), :, :]
-        mask = masks[np.argmax(scores), :, :]
-        self.sam_mask.setScaleMask(self.sam_image_scale, mask)
-
-    def _predict_similar_rectangles_from_boxes(
-        self,
-        exemplar_boxes: list[list[int]] | None = None,
-        prompt=None,
-        confidence_threshold: float = 0.23,
-        *,
-        image_data: np.ndarray,
-        stop_event: threading.Event | None = None,
-    ):
-        """Thread-safe CountGD prediction accepting pre-extracted exemplar boxes and RGB array."""
-        detected_boxes = []
-        if (
-            image_data is None
-            or self._is_stop_requested(stop_event)
-            or self._canvas_closing
-        ):
-            return detected_boxes
-        try:
-            from annolid.detector.countgd.predict import ObjectCounter
-
-            pil_img = Image.fromarray(image_data)
-            if self._countgd_counter is None:
-                self._ensure_lazy_prompt_model(
-                    "_countgd_counter",
-                    ObjectCounter,
-                    context="CountGD",
-                    stop_event=stop_event,
-                )
-            with self._prompt_inference_lock:
-                if (
-                    self._is_stop_requested(stop_event)
-                    or self._canvas_closing
-                    or self._countgd_counter is None
-                ):
-                    return []
-                boxes = list(exemplar_boxes or [])
-                detected_boxes = self._call_with_optional_stop(
-                    self._countgd_counter.count_objects,
-                    pil_img,
-                    text_prompt=prompt or "object",
-                    exemplar_image=pil_img if boxes else None,
-                    exemplar_boxes=boxes,
-                    confidence_threshold=confidence_threshold,
-                    stop_event=stop_event,
-                )
-        except InferenceCancelledError:
-            return []
-        except ImportError:
-            logger.warning(
-                "CountGD is not available. Install optional dependency and "
-                "its requirements to enable CountGD-assisted prompting."
-            )
-        except Exception as e:
-            logger.error(f"Error in CountGD: {e}")
-        return detected_boxes
-
-    def _predict_similar_rectangles(
-        self,
-        rectangle_shapes=None,
-        prompt=None,
-        confidence_threshold=0.23,
-        *,
-        image_data=None,
-    ):
-        """Predict more rectangle shapes without modifying self.shapes directly here."""
-        if image_data is None:
-            if not (self.pixmap and not self.pixmap.isNull()):
-                return []
-            qt_image = self.pixmap.toImage()
-            image_data = convert_qt_image_to_rgb_cv_image(qt_image)
-        exemplar_boxes = self._extract_exemplar_boxes(rectangle_shapes)
-        return self._predict_similar_rectangles_from_boxes(
-            exemplar_boxes=exemplar_boxes,
-            prompt=prompt,
-            confidence_threshold=confidence_threshold,
-            image_data=image_data,
-        )
