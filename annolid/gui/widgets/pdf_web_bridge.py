@@ -128,6 +128,12 @@ def _build_pdfjs_viewer_html(
       <button id="annolidOutlineBtn" title="Table of Contents" class="annolid-icon-btn">📑</button>
       <div id="annolidMenuPanel">
         <button data-action="resume" id="annolidResumeBtn" class="annolid-hidden">Resume reading</button>
+        <button data-action="panel-reader">Reader &amp; OCR settings</button>
+        <button data-action="panel-voice">Voice &amp; TTS settings</button>
+        <button data-action="panel-view">Page &amp; View controls</button>
+        <button data-action="panel-log">Reading log</button>
+        <button data-action="panel-files">Recent PDFs</button>
+        <span class="annolid-sep"></span>
         <button data-action="first-page">Go to first page</button>
         <button data-action="fit">Fit width</button>
         <button data-action="reset">Reset zoom</button>
@@ -156,6 +162,12 @@ def _build_pdfjs_viewer_html(
       <button id="annolidPrint" title="Print PDF">Print</button>
     </div>
     <div class="annolid-actions" id="annolidActionRow">
+      <div class="annolid-group annolid-settings-group" id="annolidSettingsGroup">
+        <button id="annolidReaderPanelBtn" class="annolid-panel-btn" data-panel="reader" title="Reader, Highlights &amp; OCR Settings"><svg class="annolid-btn-svg" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="M7.07 1.5h1.86l.35 1.72a4.9 4.9 0 0 1 1.18.49l1.48-.97 1.32 1.32-.97 1.48c.2.37.37.76.49 1.18l1.72.35v1.86l-1.72.35c-.12.42-.29.81-.49 1.18l.97 1.48-1.32 1.32-1.48-.97c-.37.2-.76.37-1.18.49l-.35 1.72H7.07l-.35-1.72a4.9 4.9 0 0 1-1.18-.49l-1.48.97-1.32-1.32.97-1.48a4.9 4.9 0 0 1-.49-1.18L1.5 8.93V7.07l1.72-.35c.12-.42.29-.81.49-1.18l-.97-1.48 1.32-1.32 1.48.97c.37-.2.76-.37 1.18-.49l.35-1.72zM8 5.6a2.4 2.4 0 1 0 0 4.8 2.4 2.4 0 0 0 0-4.8z"/></svg></button>
+        <button id="annolidVoicePanelBtn" class="annolid-panel-btn" data-panel="voice" title="Voice &amp; TTS Settings"><svg class="annolid-btn-svg" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="M2 6h2.7L8.4 3v10L4.7 10H2V6zm8.2-.9a.75.75 0 0 1 1.06 0 4.1 4.1 0 0 1 0 5.8.75.75 0 1 1-1.06-1.06 2.6 2.6 0 0 0 0-3.68.75.75 0 0 1 0-1.06zm2.1-2.1a.75.75 0 0 1 1.06 0 7 7 0 0 1 0 10 .75.75 0 1 1-1.06-1.06 5.5 5.5 0 0 0 0-7.88.75.75 0 0 1 0-1.06z"/></svg></button>
+        <button id="annolidLogPanelBtn" class="annolid-panel-btn" data-panel="log" title="Reading Log"><svg class="annolid-btn-svg" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="M8 1.75a6.25 6.25 0 1 0 0 12.5 6.25 6.25 0 0 0 0-12.5zM8 3.25a4.75 4.75 0 1 1 0 9.5 4.75 4.75 0 0 1 0-9.5zm-.65 1.75v3.35l2.45 1.45.7-.95-1.85-1.1V5h-1.3z"/></svg></button>
+        <button id="annolidFilesPanelBtn" class="annolid-panel-btn" data-panel="files" title="Recent PDFs"><svg class="annolid-btn-svg" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="M1.75 3A1.25 1.25 0 0 1 3 1.75h3.2c.4 0 .78.19 1.02.52l.73.98H13A1.25 1.25 0 0 1 14.25 4.5v7.75A1.25 1.25 0 0 1 13 13.5H3a1.25 1.25 0 0 1-1.25-1.25V3z"/></svg></button>
+      </div>
       <div class="annolid-group" data-overflow="auto" id="annolidMetaGroup">
         <button id="annolidNotesBtn" title="Notes and bookmarks">Notes</button>
       </div>

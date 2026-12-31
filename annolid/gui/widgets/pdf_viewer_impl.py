@@ -136,6 +136,7 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
     reading_log_event = QtCore.Signal(dict)
     keyword_config_changed = QtCore.Signal(list, bool, bool)
     ocr_status_changed = QtCore.Signal(str)
+    panel_toggle_requested = QtCore.Signal(str)
 
     def __init__(self, parent: Optional[QtWidgets.QWidget] = None) -> None:
         super().__init__(parent)
@@ -541,6 +542,26 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
 
     def current_reader_sentence(self) -> str:
         return str(getattr(self, "_reader_current_sentence", "") or "")
+
+    def _handle_panel_toggle_request(self, panel_key: str) -> None:
+        key = str(panel_key or "reader").strip().lower() or "reader"
+        sig = getattr(self, "panel_toggle_requested", None)
+        if sig is not None:
+            try:
+                sig.emit(key)
+            except (AttributeError, RuntimeError, TypeError) as exc:
+                logger.debug("Failed emitting panel_toggle_requested: %s", exc)
+
+    def set_active_panel_indicator(self, panel_key: str) -> None:
+        if self._web_view is None or not self._pdfjs_active:
+            return
+        key_js = _js_literal(str(panel_key or "").strip().lower())
+        try:
+            self._web_view.page().runJavaScript(
+                f"window.__annolidSetActivePanel && window.__annolidSetActivePanel({key_js});"
+            )
+        except Exception as exc:
+            logger.debug("Failed syncing active panel indicator to PDF.js: %s", exc)
 
     # ---- Reader controls -------------------------------------------------
     def reader_availability(self) -> tuple[bool, str]:

@@ -2710,6 +2710,21 @@
           case "resume":
             _annolidResumeFromSavedState(true);
             break;
+          case "panel-reader":
+            _annolidToggleSettingsPanel("reader");
+            break;
+          case "panel-voice":
+            _annolidToggleSettingsPanel("voice");
+            break;
+          case "panel-view":
+            _annolidToggleSettingsPanel("view");
+            break;
+          case "panel-log":
+            _annolidToggleSettingsPanel("log");
+            break;
+          case "panel-files":
+            _annolidToggleSettingsPanel("files");
+            break;
           case "first-page":
             _annolidGoToPage(1);
             break;
@@ -4951,6 +4966,35 @@
       if (printBtn) printBtn.addEventListener("click", () => _annolidPrintPdf().catch(() => { }));
       const readPageBtn = document.getElementById("annolidReadPageBtn");
       const pauseReadBtn = document.getElementById("annolidPauseReadBtn");
+      const panelButtons = {
+        reader: document.getElementById("annolidReaderPanelBtn"),
+        voice: document.getElementById("annolidVoicePanelBtn"),
+        log: document.getElementById("annolidLogPanelBtn"),
+        files: document.getElementById("annolidFilesPanelBtn"),
+      };
+      function _annolidToggleSettingsPanel(panelKey) {
+        const key = String(panelKey || "reader").trim().toLowerCase();
+        const bridge = window.__annolidBridge;
+        if (bridge && typeof bridge.togglePanel === "function") {
+          bridge.togglePanel(key);
+        }
+      }
+      window.__annolidSetActivePanel = function (panelKey) {
+        const active = String(panelKey || "").trim().toLowerCase();
+        Object.keys(panelButtons).forEach((k) => {
+          const btn = panelButtons[k];
+          if (btn) btn.classList.toggle("annolid-active", !!active && active === k);
+        });
+      };
+      Object.keys(panelButtons).forEach((k) => {
+        const btn = panelButtons[k];
+        if (btn) {
+          btn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            _annolidToggleSettingsPanel(k);
+          });
+        }
+      });
       const _SVG_PLAY = '<svg class="annolid-btn-svg" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="M4 2.75a.75.75 0 0 1 1.14-.64l8.25 5.25a.75.75 0 0 1 0 1.28l-8.25 5.25A.75.75 0 0 1 4 13.25V2.75z"/></svg>';
       const _SVG_STOP = '<svg class="annolid-btn-svg" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><rect fill="currentColor" x="3.2" y="3.2" width="9.6" height="9.6" rx="1.6"/></svg>';
       const _SVG_PAUSE = '<svg class="annolid-btn-svg" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><rect fill="currentColor" x="3.2" y="2.6" width="3.4" height="10.8" rx="1"/><rect fill="currentColor" x="9.4" y="2.6" width="3.4" height="10.8" rx="1"/></svg>';

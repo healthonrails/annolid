@@ -179,5 +179,11 @@ class _PdfReaderBridge(QtCore.QObject):
         if callable(handler):
             handler()
 
+    @QtCore.Slot(str)
+    def togglePanel(self, panelKey: str) -> None:  # noqa: N802
+        handler = getattr(self._viewer, "_handle_panel_toggle_request", None)
+        if callable(handler):
+            handler(str(panelKey or "reader"))
+
 
 __all__ = ["_OcrPdfPageTask", "_PdfReaderBridge", "_SpeakToken"]

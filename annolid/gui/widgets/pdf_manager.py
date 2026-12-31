@@ -10,6 +10,10 @@ from annolid.gui.widgets.pdf_viewer import PdfViewerWidget
 from annolid.gui.widgets.pdf_controls import PdfControlsWidget
 from annolid.gui.widgets.pdf_reader_controls import PdfReaderControlsWidget
 from annolid.gui.widgets.pdf_reading_log import PdfReadingLogWidget
+from annolid.gui.widgets.pdf_settings_popover import (
+    PdfRecentFilesPanel,
+    PdfSettingsPopover,
+)
 from annolid.gui.widgets.tts_controls import TtsControlsWidget
 from annolid.services.pdf_parsing import (
     detect_document_language,
@@ -45,6 +49,8 @@ class PdfManager(QtCore.QObject):
         self.pdf_reader_controls: Optional[PdfReaderControlsWidget] = None
         self.pdf_log_dock: Optional[QtWidgets.QDockWidget] = None
         self.pdf_log_widget: Optional[PdfReadingLogWidget] = None
+        self.pdf_settings_popover: Optional[PdfSettingsPopover] = None
+        self.pdf_recent_files_panel: Optional[PdfRecentFilesPanel] = None
         self._pdf_files: list[str] = []
         self._pdf_file_signals_connected = False
         self._hidden_docks: list[QtWidgets.QDockWidget] = []
@@ -158,9 +164,200 @@ class PdfManager(QtCore.QObject):
             viewer.reading_log_event.connect(self._on_reading_log_event)
             viewer.keyword_config_changed.connect(self._on_keyword_config_changed)
             viewer.ocr_status_changed.connect(self._on_ocr_status_changed)
+            viewer.panel_toggle_requested.connect(self.toggle_pdf_panel)
             self.viewer_stack.addWidget(viewer)
             self.pdf_viewer = viewer
         return self.pdf_viewer
+
+    def _build_reader_controls_widget(
+        self, parent: Optional[QtWidgets.QWidget]
+    ) -> PdfReaderControlsWidget:
+        controls = PdfReaderControlsWidget(parent)
+        controls.reader_enabled_changed.connect(self._set_reader_enabled)
+        controls.skip_fillers_changed.connect(self._set_skip_fillers_enabled)
+        controls.pdfjs_mode_requested.connect(self._set_reader_pdfjs_mode)
+        controls.read_page_requested.connect(self._read_current_pdf_page)
+        controls.pause_resume_requested.connect(self._toggle_reader_pause_resume)
+        controls.stop_requested.connect(self._stop_reader)
+        controls.previous_requested.connect(self._reader_prev_sentence)
+        controls.next_requested.connect(self._reader_next_sentence)
+        controls.keywords_changed.connect(self._set_highlight_keywords)
+        controls.keyword_highlighting_changed.connect(
+            self._set_keyword_highlighting_enabled
+        )
+        controls.auto_keywords_changed.connect(
+            self._set_auto_keyword_highlighting_enabled
+        )
+        controls.ocr_assist_changed.connect(self._set_ocr_assist_enabled)
+        controls.ocr_current_page_requested.connect(
+            self._ocr_current_pdf_page_in_viewer
+        )
+        return controls
+
+    def _build_tts_controls_widget(
+        self, parent: Optional[QtWidgets.QWidget]
+    ) -> tuple[QtWidgets.QWidget, TtsControlsWidget]:
+        controls = TtsControlsWidget(parent)
+        open_voice_fn = getattr(self.window, "open_voice_studio", None)
+        if callable(open_voice_fn):
+            controls.openVoiceStudioRequested.connect(
+                lambda: open_voice_fn(initial_tab="voice")
+            )
+        container = QtWidgets.QWidget(parent)
+        lay = QtWidgets.QVBoxLayout(container)
+        lay.setContentsMargins(6, 6, 6, 6)
+        lay.setSpacing(6)
+        lay.addWidget(controls, alignment=Qt.AlignTop)
+        lay.addStretch(1)
+        container.setLayout(lay)
+        return container, controls
+
+    def _build_page_controls_widget(
+        self, parent: Optional[QtWidgets.QWidget]
+    ) -> PdfControlsWidget:
+        controls = PdfControlsWidget(parent)
+        controls.previous_requested.connect(self._pdf_prev_page)
+        controls.next_requested.connect(self._pdf_next_page)
+        controls.page_requested.connect(self._pdf_go_to_page)
+        controls.rotation_requested.connect(self._pdf_rotate_clockwise)
+        controls.reset_zoom_requested.connect(self._pdf_reset_zoom)
+        controls.fit_width_requested.connect(self._pdf_fit_width)
+        controls.zoom_changed.connect(self._pdf_set_zoom)
+        controls.find_requested.connect(self._pdf_toggle_find)
+        controls.outline_requested.connect(self._pdf_toggle_outline)
+        controls.ocr_pages_requested.connect(self._ocr_current_pdf_in_canvas)
+        return controls
+
+    def _build_log_widget(
+        self, parent: Optional[QtWidgets.QWidget]
+    ) -> PdfReadingLogWidget:
+        widget = PdfReadingLogWidget(parent)
+        widget.entry_activated.connect(self._on_log_entry_activated)
+        widget.clear_requested.connect(self._clear_pdf_reading_log)
+        return widget
+
+    def ensure_pdf_settings_popover(self) -> PdfSettingsPopover:
+        """Create the on-demand floating PDF settings popover (kept hidden by default)."""
+        if self.pdf_settings_popover is None:
+            anchor = self.pdf_viewer or self.viewer_stack
+            popover = PdfSettingsPopover(self.window, anchor_widget=anchor)
+            popover.visibility_changed.connect(
+                self._on_settings_popover_visibility_changed
+            )
+
+            reader_controls = self._build_reader_controls_widget(popover)
+            tts_container, tts_controls = self._build_tts_controls_widget(popover)
+            page_controls = self._build_page_controls_widget(popover)
+            log_widget = self._build_log_widget(popover)
+            files_panel = PdfRecentFilesPanel(popover)
+            files_panel.pdf_selected.connect(self._open_recent_pdf_from_popover)
+            files_panel.open_pdf_requested.connect(self._trigger_open_pdf_dialog)
+
+            popover.set_tab_widget("reader", reader_controls, scrollable=True)
+            popover.set_tab_widget("voice", tts_container, scrollable=True)
+            popover.set_tab_widget("view", page_controls, scrollable=True)
+            popover.set_tab_widget("log", log_widget, scrollable=False)
+            popover.set_tab_widget("files", files_panel, scrollable=False)
+
+            self.pdf_settings_popover = popover
+            self.pdf_reader_controls = reader_controls
+            self.pdf_tts_controls = tts_controls
+            self.pdf_controls_widget = page_controls
+            self.pdf_log_widget = log_widget
+            self.pdf_recent_files_panel = files_panel
+        else:
+            self.pdf_settings_popover.set_anchor_widget(
+                self.pdf_viewer or self.viewer_stack
+            )
+
+        self._sync_pdf_reader_state()
+        self._sync_pdf_controls_state()
+        self._sync_pdf_log_entries()
+        self._sync_recent_files_panel()
+        return self.pdf_settings_popover
+
+    def toggle_pdf_panel(self, panel_key: str = "reader") -> bool:
+        """Toggle the floating PDF settings popover for ``panel_key``."""
+        popover = self.ensure_pdf_settings_popover()
+        return popover.toggle_tab(panel_key)
+
+    def open_pdf_panel(self, panel_key: str = "reader") -> None:
+        """Open the floating PDF settings popover on ``panel_key``."""
+        popover = self.ensure_pdf_settings_popover()
+        popover.open_tab(panel_key)
+
+    def close_pdf_settings_popover(self) -> None:
+        """Hide the floating PDF settings popover if open."""
+        popover = self.pdf_settings_popover
+        if popover is not None:
+            popover.close_popover()
+
+    def shutdown(self) -> None:
+        """Stop TTS/OCR workers, dispose the floating popover, and close the PDF viewer."""
+        controls = self.pdf_tts_controls
+        if controls is not None:
+            shutdown_fn = getattr(controls, "shutdown_workers", None)
+            if callable(shutdown_fn):
+                try:
+                    shutdown_fn(timeout_ms=500)
+                except (AttributeError, RuntimeError, TypeError) as exc:
+                    logger.debug(
+                        "Failed shutting down PDF TTS controls during shutdown: %s",
+                        exc,
+                    )
+        popover = self.pdf_settings_popover
+        if popover is not None:
+            self.pdf_settings_popover = None
+            try:
+                popover.dispose()
+                popover.deleteLater()
+            except (AttributeError, RuntimeError) as exc:
+                logger.debug(
+                    "Failed disposing PDF settings popover during shutdown: %s", exc
+                )
+        viewer = self.pdf_viewer
+        if viewer is not None:
+            try:
+                viewer.close()
+            except (AttributeError, RuntimeError, TypeError) as exc:
+                logger.debug("Failed closing PDF viewer during shutdown: %s", exc)
+
+    def _on_settings_popover_visibility_changed(
+        self, visible: bool, active_tab: str
+    ) -> None:
+        if self.pdf_viewer is not None:
+            self.pdf_viewer.set_active_panel_indicator(active_tab if visible else "")
+
+    def _open_recent_pdf_from_popover(self, pdf_path: str) -> None:
+        self.close_pdf_settings_popover()
+        if not pdf_path or not Path(pdf_path).exists():
+            self._remove_recent_pdf(pdf_path)
+            return
+        self.show_pdf_in_viewer(pdf_path)
+
+    def _trigger_open_pdf_dialog(self) -> None:
+        self.close_pdf_settings_popover()
+        for attr in ("openPdf", "open_pdf", "openFile"):
+            fn = getattr(self.window, attr, None)
+            if callable(fn):
+                try:
+                    fn()
+                    return
+                except Exception as exc:
+                    logger.debug("Failed triggering %s from PDF popover: %s", attr, exc)
+
+    def _sync_recent_files_panel(self) -> None:
+        panel = self.pdf_recent_files_panel
+        if panel is None:
+            return
+        self._prune_missing_recent_pdfs()
+        current = ""
+        if self.pdf_viewer is not None:
+            try:
+                current = str(self.pdf_viewer.current_pdf_path() or "").strip()
+            except Exception:
+                current = ""
+        panel.set_files(self._pdf_files, current_path=current)
 
     @staticmethod
     def _wrap_dock_scroll(
@@ -182,19 +379,7 @@ class PdfManager(QtCore.QObject):
                 | QtWidgets.QDockWidget.DockWidgetFloatable
                 | QtWidgets.QDockWidget.DockWidgetClosable
             )
-            controls = TtsControlsWidget(dock)
-            open_voice_fn = getattr(self.window, "open_voice_studio", None)
-            if callable(open_voice_fn):
-                controls.openVoiceStudioRequested.connect(
-                    lambda: open_voice_fn(initial_tab="voice")
-                )
-            container = QtWidgets.QWidget(dock)
-            lay = QtWidgets.QVBoxLayout(container)
-            lay.setContentsMargins(6, 6, 6, 6)
-            lay.setSpacing(6)
-            lay.addWidget(controls, alignment=Qt.AlignTop)
-            lay.addStretch(1)
-            container.setLayout(lay)
+            container, controls = self._build_tts_controls_widget(dock)
             dock.setWidget(self._wrap_dock_scroll(dock, container))
             self.window.addDockWidget(Qt.RightDockWidgetArea, dock)
             self.pdf_tts_dock = dock
@@ -212,21 +397,11 @@ class PdfManager(QtCore.QObject):
                 | QtWidgets.QDockWidget.DockWidgetFloatable
                 | QtWidgets.QDockWidget.DockWidgetClosable
             )
-            controls = PdfControlsWidget(dock)
+            controls = self._build_page_controls_widget(dock)
             dock.setWidget(self._wrap_dock_scroll(dock, controls))
             self.window.addDockWidget(Qt.RightDockWidgetArea, dock)
             self.pdf_controls_dock = dock
             self.pdf_controls_widget = controls
-            controls.previous_requested.connect(self._pdf_prev_page)
-            controls.next_requested.connect(self._pdf_next_page)
-            controls.page_requested.connect(self._pdf_go_to_page)
-            controls.rotation_requested.connect(self._pdf_rotate_clockwise)
-            controls.reset_zoom_requested.connect(self._pdf_reset_zoom)
-            controls.fit_width_requested.connect(self._pdf_fit_width)
-            controls.zoom_changed.connect(self._pdf_set_zoom)
-            controls.find_requested.connect(self._pdf_toggle_find)
-            controls.outline_requested.connect(self._pdf_toggle_outline)
-            controls.ocr_pages_requested.connect(self._ocr_current_pdf_in_canvas)
 
         if self.pdf_controls_dock is not None:
             self.pdf_controls_dock.show()
@@ -241,31 +416,11 @@ class PdfManager(QtCore.QObject):
                 | QtWidgets.QDockWidget.DockWidgetFloatable
                 | QtWidgets.QDockWidget.DockWidgetClosable
             )
-            controls = PdfReaderControlsWidget(dock)
+            controls = self._build_reader_controls_widget(dock)
             dock.setWidget(self._wrap_dock_scroll(dock, controls))
             self.window.addDockWidget(Qt.RightDockWidgetArea, dock)
             self.pdf_reader_dock = dock
             self.pdf_reader_controls = controls
-
-            controls.reader_enabled_changed.connect(self._set_reader_enabled)
-            controls.skip_fillers_changed.connect(self._set_skip_fillers_enabled)
-            controls.pdfjs_mode_requested.connect(self._set_reader_pdfjs_mode)
-            controls.read_page_requested.connect(self._read_current_pdf_page)
-            controls.pause_resume_requested.connect(self._toggle_reader_pause_resume)
-            controls.stop_requested.connect(self._stop_reader)
-            controls.previous_requested.connect(self._reader_prev_sentence)
-            controls.next_requested.connect(self._reader_next_sentence)
-            controls.keywords_changed.connect(self._set_highlight_keywords)
-            controls.keyword_highlighting_changed.connect(
-                self._set_keyword_highlighting_enabled
-            )
-            controls.auto_keywords_changed.connect(
-                self._set_auto_keyword_highlighting_enabled
-            )
-            controls.ocr_assist_changed.connect(self._set_ocr_assist_enabled)
-            controls.ocr_current_page_requested.connect(
-                self._ocr_current_pdf_page_in_viewer
-            )
 
         if self.pdf_reader_dock is not None:
             self.pdf_reader_dock.show()
@@ -280,13 +435,11 @@ class PdfManager(QtCore.QObject):
                 | QtWidgets.QDockWidget.DockWidgetFloatable
                 | QtWidgets.QDockWidget.DockWidgetClosable
             )
-            widget = PdfReadingLogWidget(dock)
+            widget = self._build_log_widget(dock)
             dock.setWidget(widget)
             self.window.addDockWidget(Qt.RightDockWidgetArea, dock)
             self.pdf_log_dock = dock
             self.pdf_log_widget = widget
-            widget.entry_activated.connect(self._on_log_entry_activated)
-            widget.clear_requested.connect(self._clear_pdf_reading_log)
 
         if self.pdf_log_dock is not None:
             self.pdf_log_dock.show()
@@ -395,14 +548,23 @@ class PdfManager(QtCore.QObject):
 
             self._disable_labelme_file_selection()
             self._close_unrelated_docks_for_pdf()
-            self.ensure_pdf_reader_dock()
-            self.ensure_pdf_tts_dock()
-            # Pick a reasonable default TTS language/voice early so the dock reflects it immediately.
+            # Hide any legacy right-side PDF docks so the document uses full width by default.
+            for dock in (
+                self.pdf_tts_dock,
+                self.pdf_controls_dock,
+                self.pdf_reader_dock,
+                self.pdf_log_dock,
+            ):
+                try:
+                    if dock is not None:
+                        dock.hide()
+                except (AttributeError, RuntimeError) as exc:
+                    logger.debug("Failed hiding PDF dock on open: %s", exc)
+            # Prepare floating on-demand settings popover (kept hidden until user clicks toolbar icons).
+            self.ensure_pdf_settings_popover()
+            self.close_pdf_settings_popover()
+            # Pick a reasonable default TTS language/voice early so Voice settings reflect it immediately.
             self._auto_select_tts_from_pdf_language(str(candidate))
-            self.ensure_pdf_controls_dock()
-            self.ensure_pdf_log_dock()
-            self._organize_pdf_docks()
-            self._tighten_right_docks()
             try:
                 if self.pdf_viewer is not None:
                     self.pdf_viewer.fit_to_width()
@@ -426,7 +588,8 @@ class PdfManager(QtCore.QObject):
             logger.debug("Failed enabling close action for PDF view: %s", exc)
 
     def close_pdf(self) -> None:
-        """Close PDF view, restore docks, and return to canvas."""
+        """Close PDF view, close floating popover, restore docks, and return to canvas."""
+        self.close_pdf_settings_popover()
         try:
             if self.pdf_viewer is not None:
                 self.pdf_viewer.stop_reader()
@@ -469,9 +632,10 @@ class PdfManager(QtCore.QObject):
             logger.debug("Failed showing PDF page status message: %s", exc)
 
     def _close_unrelated_docks_for_pdf(self) -> None:
-        """Hide docks not useful when viewing PDFs to reduce clutter."""
+        """Hide sidebar docks when viewing PDFs so the document fills the screen."""
         self._hidden_docks.clear()
         docks = [
+            getattr(self.window, "file_dock", None),
             getattr(self.window, "behavior_log_dock", None),
             getattr(self.window, "behavior_controls_dock", None),
             getattr(self.window, "flag_dock", None),
@@ -488,12 +652,6 @@ class PdfManager(QtCore.QObject):
                     self._hidden_docks.append(dock)
             except Exception:
                 continue
-
-        # Keep the file list visible for PDF navigation.
-        file_dock = getattr(self.window, "file_dock", None)
-        if file_dock is not None:
-            file_dock.show()
-            file_dock.raise_()
 
     def _tighten_right_docks(self) -> None:
         """Shrink the right dock area to fit PDF tools by default."""
@@ -687,10 +845,11 @@ class PdfManager(QtCore.QObject):
         return DEFAULT_VOICE
 
     def _populate_pdf_file_list(self) -> None:
+        self._prune_missing_recent_pdfs()
+        self._sync_recent_files_panel()
         widget = getattr(self.window, "fileListWidget", None)
         if widget is None:
             return
-        self._prune_missing_recent_pdfs()
         widget.clear()
         for path in self._pdf_files:
             name = Path(path).name

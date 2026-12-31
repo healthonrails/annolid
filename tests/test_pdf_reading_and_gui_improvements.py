@@ -484,6 +484,10 @@ def test_build_pdfjs_viewer_html_contains_find_outline_and_read_controls() -> No
     assert 'id="annolidFindBtn"' in html
     assert 'id="annolidReadPageBtn"' in html
     assert 'id="annolidPauseReadBtn"' in html
+    assert 'id="annolidReaderPanelBtn"' in html
+    assert 'id="annolidVoicePanelBtn"' in html
+    assert 'id="annolidLogPanelBtn"' in html
+    assert 'id="annolidFilesPanelBtn"' in html
     assert "annolid-btn-svg" in html
     assert 'id="annolidFindBar"' in html
     assert 'id="annolidOutlineDrawer"' in html
@@ -1385,3 +1389,254 @@ if (!done) throw new Error("Async JS assertions did not settle");
     )
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
     assert "MULTICOL_BG_OCR_PLAY_STOP_OK" in proc.stdout
+
+
+def test_pdf_floating_settings_popover_hides_sidebar_by_default_and_toggles_cleanly(
+    tmp_path: Path,
+) -> None:
+    _app()
+    win = QtWidgets.QMainWindow()
+    win.resize(1200, 800)
+    stack = QtWidgets.QStackedWidget(win)
+    win.setCentralWidget(stack)
+    win._set_active_view = lambda _view: None  # type: ignore[attr-defined]
+    file_dock = QtWidgets.QDockWidget("Files", win)
+    win.addDockWidget(QtCore.Qt.RightDockWidgetArea, file_dock)
+    file_dock.show()
+    win.file_dock = file_dock  # type: ignore[attr-defined]
+
+    manager = PdfManager(win, stack)  # type: ignore[arg-type]
+    web = _RecordingWebView()
+    viewer = PdfViewerWidget.__new__(PdfViewerWidget)
+    QtWidgets.QWidget.__init__(viewer, win)
+    viewer._use_web_engine = True
+    viewer._web_view = web
+    viewer._pdfjs_active = True
+    viewer._web_mode_active = True
+    viewer._web_total_pages = 5
+    viewer._current_page = 0
+    viewer._zoom = 1.25
+    viewer._reader_enabled = True
+    viewer._skip_fillers = True
+    viewer._ocr_assist_enabled = True
+    viewer._ocr_status_text = ""
+    viewer._reader_state = "idle"
+    viewer._reader_current_index = 0
+    viewer._reader_total = 0
+    viewer._reader_current_sentence = ""
+    viewer._highlight_keywords = []
+    viewer._keyword_highlighting_enabled = True
+    viewer._auto_keyword_highlighting_enabled = False
+    viewer._force_pdfjs = True
+    viewer._pdf_path = None
+    viewer._reading_log = []
+    viewer._web_channel = object()
+    manager.pdf_viewer = viewer
+    viewer.panel_toggle_requested.connect(manager.toggle_pdf_panel)
+
+    # 1) Default PDF view hides file_dock and creates NO visible sidebar docks; popover starts hidden.
+    manager._close_unrelated_docks_for_pdf()
+    popover = manager.ensure_pdf_settings_popover()
+    assert file_dock.isHidden() is True
+    assert manager.pdf_reader_dock is None
+    assert manager.pdf_tts_dock is None
+    assert manager.pdf_controls_dock is None
+    assert manager.pdf_log_dock is None
+    assert popover.isVisible() is False
+    assert manager.pdf_reader_controls is not None
+    assert manager.pdf_tts_controls is not None
+    assert manager.pdf_controls_widget is not None
+    assert manager.pdf_log_widget is not None
+
+    # 2) Clicking toolbar settings icon via _PdfReaderBridge opens popover & highlights active button.
+    bridge = _PdfReaderBridge(viewer)
+    assert bridge.metaObject().indexOfSlot("togglePanel(QString)") >= 0
+    bridge.togglePanel("voice")
+    assert popover.isVisible() is True
+    assert popover.active_tab() == "voice"
+    assert any('__annolidSetActivePanel("voice")' in s for s in web.page().scripts)
+
+    # Clicking another toolbar icon switches directly to that tab without closing.
+    bridge.togglePanel("reader")
+    assert popover.isVisible() is True
+    assert popover.active_tab() == "reader"
+    assert any('__annolidSetActivePanel("reader")' in s for s in web.page().scripts)
+
+    # Re-clicking the active toolbar icon dismisses the popover & clears toolbar highlight.
+    bridge.togglePanel("reader")
+    assert popover.isVisible() is False
+    assert any('__annolidSetActivePanel("")' in s for s in web.page().scripts)
+
+    # 3) Recent files panel lists existing PDFs cleanly.
+    sample_pdf = tmp_path / "lecture.pdf"
+    sample_pdf.write_bytes(b"%PDF-1.7\n%%EOF\n")
+    manager._pdf_files = [str(sample_pdf)]
+    manager._sync_recent_files_panel()
+    assert manager.pdf_recent_files_panel is not None
+    assert manager.pdf_recent_files_panel.list_widget.count() == 1
+    assert manager.pdf_recent_files_panel.list_widget.item(0).text() == "lecture.pdf"
+
+    # 4) Closing PDF closes any open popover and restores hidden file_dock.
+    manager.open_pdf_panel("log")
+    assert popover.isVisible() is True
+    manager.close_pdf()
+    assert popover.isVisible() is False
+    assert file_dock.isHidden() is False
+    win.close()
+
+
+def test_js_toolbar_settings_buttons_invoke_toggle_panel_and_highlight() -> None:
+    jsc = _find_jsc()
+    if not jsc:
+        pytest.skip("JavaScriptCore jsc unavailable")
+
+    script = rf"""
+const performance = {{ now: () => 1000 }};
+function requestAnimationFrame() {{ return 1; }}
+function cancelAnimationFrame() {{}}
+function setTimeout(cb, ms) {{
+  if ((Number(ms) || 0) <= 20) Promise.resolve().then(cb);
+  return 0;
+}}
+function clearTimeout() {{}}
+class MockCtx {{
+  save() {{}} restore() {{}} setTransform() {{}} clearRect() {{}}
+  fillRect() {{}} beginPath() {{}} moveTo() {{}} lineTo() {{}} quadraticCurveTo() {{}} closePath() {{}}
+  fill() {{}} stroke() {{}}
+}}
+class MockClassList {{
+  constructor() {{ this._set = new Set(); }}
+  add(...n) {{ n.forEach((x) => this._set.add(x)); }}
+  remove(...n) {{ n.forEach((x) => this._set.delete(x)); }}
+  toggle(n, f) {{ const on = (f == null) ? !this._set.has(n) : !!f; if (on) this._set.add(n); else this._set.delete(n); return on; }}
+  contains(n) {{ return this._set.has(n); }}
+}}
+class MockElement {{
+  constructor(tag) {{
+    this.tagName = String(tag || "div").toUpperCase();
+    this.nodeType = 1;
+    this.children = [];
+    this.childNodes = [];
+    this.dataset = {{}};
+    this.style = {{}};
+    this._attrs = {{}};
+    this._listeners = {{}};
+    this.classList = new MockClassList();
+    this.clientWidth = 600; this.clientHeight = 800; this.scrollHeight = 800; this.scrollTop = 0; this.offsetTop = 0;
+  }}
+  setAttribute(k, v) {{ this._attrs[k] = String(v); }}
+  getAttribute(k) {{ return this._attrs[k] || null; }}
+  appendChild(c) {{ this.children.push(c); return c; }}
+  addEventListener(t, fn) {{ (this._listeners[t] = this._listeners[t] || []).push(fn); }}
+  dispatchEvent(t, ev) {{ (this._listeners[t] || []).forEach((fn) => fn(ev || {{ target: this, preventDefault() {{}}, stopPropagation() {{}} }})); }}
+  getBoundingClientRect() {{ return {{ left: 0, top: 0, width: 600, height: 800 }}; }}
+  getContext() {{ return new MockCtx(); }}
+  querySelectorAll() {{ return []; }}
+  querySelector() {{ return null; }}
+}}
+const viewerContainer = new MockElement("div");
+const readerBtn = new MockElement("button");
+const voiceBtn = new MockElement("button");
+const logBtn = new MockElement("button");
+const filesBtn = new MockElement("button");
+const elementsById = {{
+  viewerContainer,
+  annolidReaderPanelBtn: readerBtn,
+  annolidVoicePanelBtn: voiceBtn,
+  annolidLogPanelBtn: logBtn,
+  annolidFilesPanelBtn: filesBtn,
+}};
+const docListeners = {{}};
+const document = {{
+  body: new MockElement("body"),
+  documentElement: {{ clientWidth: 800, clientHeight: 900 }},
+  readyState: "complete",
+  baseURI: "http://127.0.0.1:9999/viewer/tok",
+  createElement(t) {{ return new MockElement(t); }},
+  getElementById(id) {{ return elementsById[id] || null; }},
+  querySelector() {{ return null; }},
+  querySelectorAll() {{ return []; }},
+  addEventListener(t, fn) {{ (docListeners[t] = docListeners[t] || []).push(fn); }},
+}};
+const toggledPanels = [];
+const mockBridge = {{
+  togglePanel(k) {{ toggledPanels.push(k); }},
+  onPageChanged() {{}}, onZoomChanged() {{}},
+  getUserState(_k, cb) {{ if (cb) cb({{}}); }},
+  saveUserState() {{}}, clearUserState() {{}}, logEvent() {{}},
+}};
+function QWebChannel(_t, cb) {{ cb({{ objects: {{ annolidBridge: mockBridge }} }}); }}
+const window = {{
+  __annolidAssetBaseUrl: "http://127.0.0.1:9999",
+  __annolidPdfUrl: "http://127.0.0.1:9999/pdf/mock",
+  __annolidPdfBase64: "",
+  __annolidPdfTitle: "doc.pdf",
+  __annolidPdfKey: "",
+  __annolidOcrAssistEnabled: false,
+  qt: {{ webChannelTransport: {{}} }},
+  devicePixelRatio: 1,
+  innerWidth: 800, innerHeight: 900,
+  addEventListener() {{}},
+  getSelection() {{ return {{ rangeCount: 0, isCollapsed: true, toString: () => "" }}; }},
+}};
+const localStorage = {{ getItem: () => null, setItem() {{}}, removeItem() {{}} }};
+const navigator = {{ userAgent: "MockJSC" }};
+const console = {{ log() {{}}, warn() {{}}, error() {{}} }};
+const pdfjsLib = {{
+  GlobalWorkerOptions: {{}},
+  getDocument() {{
+    return {{
+      promise: Promise.resolve({{
+        numPages: 1,
+        getPage() {{
+          return Promise.resolve({{
+            getViewport({{ scale }}) {{ return {{ width: 600 * (scale || 1), height: 800 * (scale || 1) }}; }},
+            render() {{ return {{ promise: Promise.resolve() }}; }},
+            getAnnotations() {{ return Promise.resolve([]); }},
+            getTextContent() {{ return Promise.resolve({{ items: [] }}); }},
+          }});
+        }},
+      }}),
+    }};
+  }},
+  renderTextLayer() {{ return {{ promise: Promise.resolve() }}; }},
+}};
+
+load({json.dumps(str(_SPEECH_JS.resolve()))});
+load({json.dumps(str(_VIEWER_JS.resolve()))});
+
+async function run() {{
+  await (docListeners["DOMContentLoaded"] || [])[0]();
+  readerBtn.dispatchEvent("click");
+  voiceBtn.dispatchEvent("click");
+  logBtn.dispatchEvent("click");
+  filesBtn.dispatchEvent("click");
+  if (JSON.stringify(toggledPanels) !== JSON.stringify(["reader", "voice", "log", "files"])) {{
+    throw new Error("Unexpected toggled panels: " + JSON.stringify(toggledPanels));
+  }}
+  window.__annolidSetActivePanel("voice");
+  if (!voiceBtn.classList.contains("annolid-active") || readerBtn.classList.contains("annolid-active")) {{
+    throw new Error("Expected only voiceBtn active");
+  }}
+  window.__annolidSetActivePanel("");
+  if (voiceBtn.classList.contains("annolid-active")) {{
+    throw new Error("Expected active panel highlight cleared");
+  }}
+  print("TOOLBAR_SETTINGS_POPOVER_JS_OK");
+}}
+
+let done = false; let err = null;
+run().then(() => {{ done = true; }}).catch((e) => {{ err = e; done = true; }});
+if (typeof drainMicrotasks === "function") drainMicrotasks();
+if (err) throw err;
+if (!done) throw new Error("Async JS assertions did not settle");
+"""
+    proc = subprocess.run(
+        [jsc, "-e", script],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "TOOLBAR_SETTINGS_POPOVER_JS_OK" in proc.stdout

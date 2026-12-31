@@ -1486,22 +1486,16 @@ class MenuViewAnalysisMixin:
                 )
                 return
             self._window._set_active_view("pdf")
-            # Restore PDF helper docks if they were hidden while keeping loaded document.
-            for dock in (
-                getattr(pdf_manager, "pdf_tts_dock", None),
-                getattr(pdf_manager, "pdf_controls_dock", None),
-                getattr(pdf_manager, "pdf_reader_dock", None),
-                getattr(pdf_manager, "pdf_log_dock", None),
-            ):
-                try:
-                    if dock is not None:
-                        dock.show()
-                except Exception as exc:
-                    logger.debug("Failed showing PDF helper dock: %s", exc)
-                    continue
+            # Keep the PDF reader full-width by default (controls open on demand via toolbar icons).
+            close_popover = getattr(pdf_manager, "close_pdf_settings_popover", None)
+            if callable(close_popover):
+                close_popover()
             return
 
-        # Hide PDF view and related docks, but do not close/clear current PDF document.
+        # Hide PDF view, floating settings popover, and any docks without closing the loaded PDF.
+        close_popover = getattr(pdf_manager, "close_pdf_settings_popover", None)
+        if callable(close_popover):
+            close_popover()
         self._window._set_active_view("canvas")
         for dock in (
             getattr(pdf_manager, "pdf_tts_dock", None),
