@@ -1,12 +1,22 @@
+"""Core types and constants for ByteDance/DreamLite2 image editing in Annolid."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from PIL import Image
 
 from .errors import InvalidRequestError
+
+DREAMLITE2_REPO_ID = "ByteDance/DreamLite2"
+DREAMLITE2_REPO_URL = "https://huggingface.co/ByteDance/DreamLite2"
+DREAMLITE2_WEIGHTS_LICENSE = "CC BY-NC 4.0 (non-commercial use only)"
+DREAMLITE2_MAX_REFERENCE_IMAGES = 3
+
+DreamLite2Variant = Literal["mobile", "base"]
+VALID_DREAMLITE2_VARIANTS: Tuple[DreamLite2Variant, ...] = ("mobile", "base")
 
 ImageEditMode = Literal[
     "text_to_image",
@@ -15,28 +25,97 @@ ImageEditMode = Literal[
     "ref_image_edit",
 ]
 
-VALID_IMAGE_EDIT_MODES = (
+VALID_IMAGE_EDIT_MODES: Tuple[ImageEditMode, ...] = (
     "text_to_image",
     "image_to_image",
     "inpaint",
     "ref_image_edit",
 )
 
+# Native (height, width) buckets trained for DreamLite2 Edit & Compose.
+DREAMLITE2_RESOLUTION_BUCKETS: Tuple[Tuple[int, int], ...] = (
+    (1024, 1024),
+    (928, 1088),
+    (832, 1184),
+    (768, 1280),
+    (704, 1408),
+    (640, 1536),
+    (608, 1696),
+    (544, 1824),
+    (512, 2048),
+    (1088, 928),
+    (1184, 832),
+    (1280, 768),
+    (1408, 704),
+    (1536, 640),
+    (1696, 608),
+    (1824, 544),
+    (2048, 512),
+)
+
+
+@dataclass(frozen=True)
+class DreamLite2VariantSpec:
+    """Metadata and recommended defaults for a ByteDance/DreamLite2 checkpoint."""
+
+    name: DreamLite2Variant
+    label: str
+    subfolder: str
+    default_steps: int
+    cfg_free: bool
+    default_guidance_scale: float
+    default_text_guidance_scale: float
+    default_image_guidance_scale: float
+    description: str
+
+
+DREAMLITE2_VARIANTS: Dict[DreamLite2Variant, DreamLite2VariantSpec] = {
+    "mobile": DreamLite2VariantSpec(
+        name="mobile",
+        label="DreamLite2 Mobile (4-step, Fast, CFG-free)",
+        subfolder="DreamLite2-mobile",
+        default_steps=4,
+        cfg_free=True,
+        default_guidance_scale=1.0,
+        default_text_guidance_scale=1.0,
+        default_image_guidance_scale=1.0,
+        description=(
+            "Distilled 4-step CFG-free hybrid DiT (0.39B) for fast on-device "
+            "text-to-image, single-image editing, and multi-reference composition."
+        ),
+    ),
+    "base": DreamLite2VariantSpec(
+        name="base",
+        label="DreamLite2 Base (20-step, High Fidelity, Dual-CFG)",
+        subfolder="DreamLite2-base",
+        default_steps=20,
+        cfg_free=False,
+        default_guidance_scale=7.5,
+        default_text_guidance_scale=4.0,
+        default_image_guidance_scale=1.5,
+        description=(
+            "Full 20-step hybrid DiT (0.39B) with standard T2I CFG and "
+            "three-branch dual-CFG for instruction-guided image editing."
+        ),
+    ),
+}
+
 
 @dataclass(frozen=True)
 class ImageEditRequest:
-    """Model-agnostic image generation and editing request."""
+    """Image generation, editing, inpainting, and composition request for DreamLite2."""
 
     mode: ImageEditMode
     prompt: str
     negative_prompt: str = ""
 
-    width: int = 512
-    height: int = 512
-    steps: int = 20
-    cfg_scale: float = 7.0
+    width: Optional[int] = None
+    height: Optional[int] = None
+    steps: Optional[int] = None
+    cfg_scale: Optional[float] = None
+    text_guidance_scale: Optional[float] = None
+    image_guidance_scale: Optional[float] = None
     seed: Optional[int] = None
-    strength: float = 0.75
 
     init_image: Optional[Image.Image] = None
     mask_image: Optional[Image.Image] = None
@@ -45,23 +124,32 @@ class ImageEditRequest:
     num_images: int = 1
     mask_dilate: int = 0
     mask_feather: int = 0
-    preserve_unmasked: bool = False
+    preserve_unmasked: bool = True
     metadata: Dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         prompt = (self.prompt or "").strip()
         if not prompt:
             raise InvalidRequestError("prompt must be non-empty")
-        if int(self.width) <= 0 or int(self.height) <= 0:
-            raise InvalidRequestError("width and height must be positive")
-        if int(self.steps) <= 0:
+        if (self.width is None) != (self.height is None):
+            raise InvalidRequestError("width and height must be provided together")
+        if self.width is not None and self.height is not None:
+            if int(self.width) <= 0 or int(self.height) <= 0:
+                raise InvalidRequestError("width and height must be positive")
+        if self.steps is not None and int(self.steps) <= 0:
             raise InvalidRequestError("steps must be positive")
-        cfg = float(self.cfg_scale)
-        if not math.isfinite(cfg) or cfg < 0.0:
-            raise InvalidRequestError("cfg_scale must be finite and >= 0")
-        strength = float(self.strength)
-        if not math.isfinite(strength) or not (0.0 <= strength <= 1.0):
-            raise InvalidRequestError("strength must be between 0.0 and 1.0")
+
+        for field_name in (
+            "cfg_scale",
+            "text_guidance_scale",
+            "image_guidance_scale",
+        ):
+            val = getattr(self, field_name)
+            if val is not None:
+                numeric = float(val)
+                if not math.isfinite(numeric) or numeric < 0.0:
+                    raise InvalidRequestError(f"{field_name} must be finite and >= 0")
+
         if int(self.num_images) <= 0:
             raise InvalidRequestError("num_images must be positive")
         if int(self.mask_dilate) < 0:
@@ -98,7 +186,7 @@ class ImageEditRequest:
 
 @dataclass(frozen=True)
 class ImageEditResult:
-    """Output images and execution metadata from an image-editing backend."""
+    """Output images and execution metadata from DreamLite2 image editing."""
 
     images: List[Image.Image]
     meta: Dict[str, Any] = field(default_factory=dict)

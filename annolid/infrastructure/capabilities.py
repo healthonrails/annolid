@@ -362,18 +362,38 @@ CAPABILITIES: dict[str, RuntimeCapability] = {
     ),
     "image_editing": RuntimeCapability(
         name="image_editing",
-        title="Diffusion Image Editing",
+        title="DreamLite2 Image Editing",
         category="generative",
-        approx_download_mb=950,
+        approx_download_mb=1200,
         dependencies=(
             RuntimeDependency("torch", "torch>=2.5.0"),
-            RuntimeDependency("diffusers", "diffusers>=0.32.0"),
-            RuntimeDependency("accelerate", "accelerate>=0.27.0"),
+            RuntimeDependency("diffusers", "diffusers>=0.36.0"),
+            RuntimeDependency("transformers", "transformers>=5.16.1"),
             RuntimeDependency("safetensors", "safetensors>=0.4.0"),
+            RuntimeDependency("huggingface_hub", "huggingface-hub>=0.22.0"),
         ),
         package_specs=("annolid[image_editing]",),
         docs_url=INSTALL_DOCS_URL,
-        description="Diffusers image generation and inpainting runtime.",
+        description=(
+            "ByteDance/DreamLite2 hybrid DiT runtime for text-to-image, "
+            "instruction-guided image editing, mask inpainting, and multi-reference composition."
+        ),
+    ),
+    "image_editing_onnx": RuntimeCapability(
+        name="image_editing_onnx",
+        title="DreamLite2 ONNX Image Editing",
+        category="generative",
+        approx_download_mb=95,
+        dependencies=(
+            RuntimeDependency("onnxruntime", "onnxruntime>=1.23.2"),
+            RuntimeDependency("tokenizers", "tokenizers"),
+        ),
+        package_specs=("onnxruntime>=1.23.2", "tokenizers"),
+        docs_url=INSTALL_DOCS_URL,
+        description=(
+            "Lightweight zero-PyTorch ONNX Runtime backend for DreamLite2 canvas "
+            "frame editing and inpainting (auto-downloads cached ONNX weights from GitHub Releases)."
+        ),
     ),
     "embeddinggemma2_onnx": RuntimeCapability(
         name="embeddinggemma2_onnx",

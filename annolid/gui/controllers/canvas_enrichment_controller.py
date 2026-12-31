@@ -106,8 +106,36 @@ class CanvasEnrichmentController(WindowControllerBase):
             filename = Path(filename)
         win.imagePath = str(filename)
         win.filename = str(filename)
-        win.image = qimage
-        win.imageData = qimage
+
+        # Preserve original decoded frame and substitute any persisted DreamLite2 canvas edit.
+        frame_idx_int = int(frame_number)
+        reset_single = getattr(win, "_reset_single_image_edit_state", None)
+        if callable(reset_single):
+            reset_single(clear_original=True)
+        win._original_frame_qimage = qimage
+        win._original_frame_number = frame_idx_int
+        video_file_str = str(getattr(win, "video_file", None) or "")
+        win._original_frame_source_key = (
+            (video_file_str, frame_idx_int, "")
+            if video_file_str
+            else ("", None, str(win.imagePath or win.filename or ""))
+        )
+        display_qimage = qimage
+        compare_original_qimage = None
+        if bool(getattr(win, "video_file", None)) and bool(
+            getattr(win, "_show_edited_video_frames", True)
+        ):
+            get_store = getattr(win, "get_video_frame_edit_store", None)
+            store = get_store(create=False) if callable(get_store) else None
+            edit_entry = store.get_edit(frame_idx_int) if store is not None else None
+            if edit_entry is not None:
+                loaded_edit = QtGui.QImage(str(edit_entry.image_path))
+                if not loaded_edit.isNull():
+                    display_qimage = loaded_edit
+                    compare_original_qimage = qimage
+
+        win.image = display_qimage
+        win.imageData = display_qimage
         active_drag_fn = getattr(win, "_is_active_drag_scrubbing", None)
         if callable(active_drag_fn):
             is_scrubbing = bool(active_drag_fn())
@@ -121,11 +149,11 @@ class CanvasEnrichmentController(WindowControllerBase):
             display_frame = (
                 int(getattr(win, "frame_number", frame_number))
                 if is_scrubbing
-                else int(frame_number)
+                else frame_idx_int
             )
             sync_frame_jump(display_frame)
         if canvas is not None and callable(getattr(canvas, "loadPixmap", None)):
-            pixmap = QtGui.QPixmap.fromImage(qimage)
+            pixmap = QtGui.QPixmap.fromImage(display_qimage)
             defer_ai_sync = bool(
                 is_scrubbing
                 or getattr(win, "isPlaying", False)
@@ -135,6 +163,14 @@ class CanvasEnrichmentController(WindowControllerBase):
                 canvas.loadPixmap(pixmap, defer_ai_sync=defer_ai_sync)
             except TypeError:
                 canvas.loadPixmap(pixmap)
+            if compare_original_qimage is not None:
+                set_cmp = getattr(canvas, "setFrameComparePixmap", None)
+                if callable(set_cmp):
+                    set_cmp(QtGui.QPixmap.fromImage(compare_original_qimage))
+            else:
+                clear_cmp = getattr(canvas, "clearFrameCompare", None)
+                if callable(clear_cmp):
+                    clear_cmp()
         win._last_rendered_frame_number = int(frame_number)
         if getattr(win, "_pending_frame_seek", None) == int(frame_number):
             win._pending_frame_seek = None

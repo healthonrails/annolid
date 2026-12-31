@@ -5,17 +5,14 @@ from __future__ import annotations
 import ast
 import asyncio
 import csv
-import io
 import json
 import math
-import socket
 import struct
 import sys
 import types
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from urllib import error as urllib_error
 from urllib import request as urllib_request
 
 import cv2
@@ -1506,60 +1503,30 @@ def test_realtime_mediapipe_config_play_network_and_decision(
     )
 
 
-def test_openai_compat_dns_ssrf_redirect_downgrade_and_http_post_scheme(
-    monkeypatch: pytest.MonkeyPatch,
+def test_dreamlite2_model_source_path_traversal_and_variant_conflict_guards(
+    tmp_path: Path,
 ) -> None:
-    from annolid.image_editing.backends.openai_compat_backend import (
-        OpenAICompatImageBackend,
-        _SafeRedirectHandler,
-        _is_private_or_loopback_host,
+    from annolid.image_editing.hub import (
+        parse_model_source,
+        resolve_dreamlite2_model_dir,
     )
-    from annolid.image_editing.errors import ImageEditingError
 
-    monkeypatch.setattr(
-        socket,
-        "getaddrinfo",
-        lambda host, *_a, **_k: [
-            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 0))
-        ]
-        if host == "rebind.evil.test"
-        else [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))],
+    with pytest.raises(ValueError, match="Invalid"):
+        parse_model_source("ByteDance/DreamLite2/../secret")
+    with pytest.raises(ValueError, match="conflicts"):
+        parse_model_source("ByteDance/DreamLite2/DreamLite2-base", variant="mobile")
+
+    missing_local = tmp_path / "does_not_exist"
+    with pytest.raises(FileNotFoundError, match="local model directory not found"):
+        resolve_dreamlite2_model_dir(str(missing_local))
+
+    repo_id, variant, subfolder = parse_model_source(
+        "ByteDance/DreamLite2/DreamLite2-mobile"
     )
-    assert _is_private_or_loopback_host("rebind.evil.test") is True
-    assert _is_private_or_loopback_host("public.example.com") is False
-
-    handler = _SafeRedirectHandler(allow_private_targets=False)
-    req = urllib_request.Request("https://public.example.com/v1/images")
-    with pytest.raises(urllib_error.HTTPError, match="downgrade"):
-        handler.redirect_request(
-            req, io.BytesIO(), 302, "Found", {}, "http://public.example.com/v1/images"
-        )
-    with pytest.raises(urllib_error.HTTPError, match="private/loopback"):
-        handler.redirect_request(
-            req, io.BytesIO(), 302, "Found", {}, "https://rebind.evil.test/secret"
-        )
-
-    be = OpenAICompatImageBackend(model="m", base_url="https://public.example.com/v1")
-    with pytest.raises(ImageEditingError, match="only http:// and https://"):
-        be._http_post("file:///etc/passwd", body=b"{}", headers={})
-    with pytest.raises(ImageEditingError, match="private/loopback"):
-        be._http_post(
-            "https://rebind.evil.test/v1/images/generations", body=b"{}", headers={}
-        )
-
-    be_priv = OpenAICompatImageBackend(
-        model="m",
-        base_url="https://rebind.evil.test/v1",
-        allow_private_host=True,
-    )
-    monkeypatch.setattr(
-        be_priv, "_open_url", lambda req, *, allow_private: b'{"ok":true}'
-    )
-    assert (
-        be_priv._http_post(
-            "https://rebind.evil.test/v1/images/generations", body=b"{}", headers={}
-        )
-        == b'{"ok":true}'
+    assert (repo_id, variant, subfolder) == (
+        "ByteDance/DreamLite2",
+        "mobile",
+        "DreamLite2-mobile",
     )
 
 

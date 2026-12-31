@@ -172,7 +172,7 @@ class MenuAiToolsMixin:
                 "text": w.tr("Image &Editing…"),
                 "slot": w.openImageEditing,
                 "tip": w.tr(
-                    "Generate/edit images with Diffusers or stable-diffusion.cpp (supports Qwen-Image GGUF presets)"
+                    "Generate, edit, inpaint, and compose images with ByteDance/DreamLite2"
                 ),
                 "icon_path": here / "icons/image_editing.svg",
             },

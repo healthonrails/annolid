@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from qtpy import QtCore, QtWidgets
+from qtpy import QtCore, QtGui, QtWidgets
 import warnings
 
 from annolid.core.media.video import PlaybackClock, compute_playback_interval_ms
@@ -139,6 +139,7 @@ class PlaybackDrawMixin:
             or getattr(self, "_active_image_view", "canvas") != "canvas"
         )
         self.labelList.clear()
+        self.image = QtGui.QImage()
         self.filename = None
         self.imagePath = None
         self.imageData = None
@@ -158,6 +159,18 @@ class PlaybackDrawMixin:
             and viewer_stack.currentWidget() is not canvas
         ):
             viewer_stack.setCurrentWidget(canvas)
+        if canvas is not None:
+            for attr, args in (
+                ("setEditMaskTool", (None,)),
+                ("clearEditMask", ()),
+                ("setFrameComparePixmap", (None,)),
+            ):
+                fn = getattr(canvas, attr, None)
+                if callable(fn):
+                    try:
+                        fn(*args)
+                    except (RuntimeError, TypeError, AttributeError):
+                        pass
         try:
             self.canvas.resetState(clear_trails=clear_trails)
         except TypeError:

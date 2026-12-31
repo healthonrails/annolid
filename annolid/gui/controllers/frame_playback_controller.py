@@ -476,6 +476,22 @@ class FramePlaybackController(WindowControllerBase):
                     frame_number,
                     exc,
                 )
+        image_editing_dock = getattr(win, "image_editing_dock", None)
+        if image_editing_dock is not None and not bool(
+            getattr(win, "isPlaying", False)
+        ):
+            on_frame_changed = getattr(
+                image_editing_dock, "on_active_frame_changed", None
+            )
+            if callable(on_frame_changed):
+                try:
+                    on_frame_changed(int(frame_number))
+                except (RuntimeError, TypeError, ValueError, AttributeError) as exc:
+                    logger.debug(
+                        "Failed syncing image editing dock to frame %s: %s",
+                        frame_number,
+                        exc,
+                    )
 
     def on_seekbar_slider_pressed(self) -> None:
         win = self._window

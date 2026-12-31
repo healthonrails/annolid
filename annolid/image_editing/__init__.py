@@ -1,63 +1,107 @@
-"""Model-agnostic image editing & generation backends for Annolid."""
+"""ByteDance/DreamLite2 image generation, editing, and composition for Annolid."""
 
+from __future__ import annotations
+
+from .backend import (
+    DreamLite2Backend,
+    ProgressCallback,
+    create_backend,
+    list_backends,
+    resolve_dreamlite2_device,
+    resolve_dreamlite2_dtype,
+)
 from .errors import (
     BackendNotAvailableError,
-    ExternalCommandError,
+    EditCancelledError,
     ImageEditingError,
     InvalidRequestError,
 )
-from .factory import (
-    BUILTIN_BACKENDS,
-    StableDiffusionCppPresetConfig,
-    create_backend,
-    list_backends,
-    register_backend,
-    resolve_auto_backend,
-    unregister_backend,
+from .hub import (
+    get_variant_spec,
+    list_variants,
+    normalize_variant,
+    parse_model_source,
+    resolve_dreamlite2_model_dir,
 )
 from .mask_utils import (
     align_size_to_multiple,
     composite_inpaint_result,
-    mask_to_openai_rgba_png,
-    pil_to_png_bytes,
     prepare_edit_mask,
 )
-from .presets import (
-    StableDiffusionCppPreset,
-    get_stable_diffusion_cpp_preset,
-    list_stable_diffusion_cpp_presets,
-    register_stable_diffusion_cpp_preset,
-)
 from .types import (
+    DREAMLITE2_MAX_REFERENCE_IMAGES,
+    DREAMLITE2_REPO_ID,
+    DREAMLITE2_REPO_URL,
+    DREAMLITE2_RESOLUTION_BUCKETS,
+    DREAMLITE2_VARIANTS,
+    DREAMLITE2_WEIGHTS_LICENSE,
+    VALID_DREAMLITE2_VARIANTS,
     VALID_IMAGE_EDIT_MODES,
+    DreamLite2Variant,
+    DreamLite2VariantSpec,
     ImageEditMode,
     ImageEditRequest,
     ImageEditResult,
 )
 
 __all__ = [
-    "BUILTIN_BACKENDS",
+    "DREAMLITE2_MAX_REFERENCE_IMAGES",
+    "DREAMLITE2_REPO_ID",
+    "DREAMLITE2_REPO_URL",
+    "DREAMLITE2_RESOLUTION_BUCKETS",
+    "DREAMLITE2_VARIANTS",
+    "DREAMLITE2_WEIGHTS_LICENSE",
+    "VALID_DREAMLITE2_VARIANTS",
+    "VALID_IMAGE_EDIT_MODES",
     "BackendNotAvailableError",
-    "ExternalCommandError",
+    "DreamLite2Backend",
+    "DreamLite2OnnxExportConfig",
+    "DreamLite2OnnxExportReport",
+    "DreamLite2OnnxPipeline",
+    "DreamLite2Variant",
+    "DreamLite2VariantSpec",
+    "EditCancelledError",
     "ImageEditMode",
     "ImageEditRequest",
     "ImageEditResult",
     "ImageEditingError",
     "InvalidRequestError",
-    "StableDiffusionCppPreset",
-    "StableDiffusionCppPresetConfig",
-    "VALID_IMAGE_EDIT_MODES",
+    "ProgressCallback",
     "align_size_to_multiple",
     "composite_inpaint_result",
     "create_backend",
-    "get_stable_diffusion_cpp_preset",
+    "ensure_dreamlite2_onnx_bundle",
+    "export_dreamlite2_to_onnx",
+    "get_variant_spec",
+    "has_published_dreamlite2_onnx_release",
+    "is_dreamlite2_onnx_dir",
     "list_backends",
-    "list_stable_diffusion_cpp_presets",
-    "mask_to_openai_rgba_png",
-    "pil_to_png_bytes",
+    "list_variants",
+    "normalize_variant",
+    "parse_model_source",
     "prepare_edit_mask",
-    "register_backend",
-    "register_stable_diffusion_cpp_preset",
-    "resolve_auto_backend",
-    "unregister_backend",
+    "resolve_dreamlite2_device",
+    "resolve_dreamlite2_dtype",
+    "resolve_dreamlite2_model_dir",
 ]
+
+
+def __getattr__(name: str):
+    if name in {
+        "ensure_dreamlite2_onnx_bundle",
+        "has_published_dreamlite2_onnx_release",
+    }:
+        from . import onnx_hub
+
+        return getattr(onnx_hub, name)
+    if name in {
+        "DreamLite2OnnxExportConfig",
+        "DreamLite2OnnxExportReport",
+        "DreamLite2OnnxPipeline",
+        "export_dreamlite2_to_onnx",
+        "is_dreamlite2_onnx_dir",
+    }:
+        from . import dreamlite2
+
+        return getattr(dreamlite2, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

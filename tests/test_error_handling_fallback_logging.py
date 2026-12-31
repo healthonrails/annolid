@@ -559,9 +559,7 @@ def test_media_and_service_fallback_handlers_log_debug(
         apply_dino_head_control_state,
     )
     from annolid.gui.widgets.sam3_manager import Sam3Manager
-    from annolid.image_editing.backends.openai_compat_backend import (
-        OpenAICompatImageBackend,
-    )
+    from annolid.image_editing.backend import DreamLite2Backend
     from annolid.postprocessing import social_zone_metrics
     from annolid.realtime.config import Config
     from annolid.realtime.recorder import DetectionSegmentRecorder
@@ -684,13 +682,13 @@ def test_media_and_service_fallback_handlers_log_debug(
             )
             assert obj_id == 3
 
-            # 5) image_editing: OpenAICompatImageBackend.cancel()
-            backend = OpenAICompatImageBackend(model="gpt-image-1")
-            backend._active_resp = SimpleNamespace(
-                close=lambda: (_ for _ in ()).throw(OSError("socket closed"))
+            # 5) image_editing: DreamLite2Backend.unload()
+            backend = DreamLite2Backend(variant="mobile")
+            backend._pipe = SimpleNamespace(
+                unload=lambda: (_ for _ in ()).throw(RuntimeError("pipe unload error"))
             )
-            backend.cancel()
-            assert backend._cancel_requested is True
+            backend.unload()
+            assert backend._pipe is None
 
             # 6) postprocessing/social_zone_metrics.py: malformed visibility values
             assert social_zone_metrics._is_point_visible(
@@ -850,7 +848,7 @@ def test_media_and_service_fallback_handlers_log_debug(
         assert any("PIL TIFF handle" in msg for msg in debug_messages)
         assert any("DINO kpseg checkpoint" in msg for msg in debug_messages)
         assert any("QImage.sizeInBytes" in msg for msg in debug_messages)
-        assert any("OpenAI-compatible HTTP response" in msg for msg in debug_messages)
+        assert any("DreamLite2 pipeline unload()" in msg for msg in debug_messages)
         assert any("kp_visibility" in msg for msg in debug_messages)
         assert any("realtime network writer" in msg for msg in debug_messages)
         assert any("psutil" in msg for msg in debug_messages)

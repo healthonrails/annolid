@@ -1662,6 +1662,9 @@ class AnnolidWindowBase(
         self.filename = str(path)
         self.imagePath = str(image_path)
         self.imageData = embedded_image_data if embedded_image_data else image
+        reset_edit_state = getattr(self, "_reset_single_image_edit_state", None)
+        if callable(reset_edit_state):
+            reset_edit_state(clear_original=True)
         self._apply_large_image_metadata(
             image_path, backend_image_path, image_result, probed_large_image
         )
@@ -1711,6 +1714,9 @@ class AnnolidWindowBase(
             timings,
             file_started_at,
         )
+        sync_edit_dock = getattr(self, "_sync_image_editing_dock_state", None)
+        if callable(sync_edit_dock):
+            sync_edit_dock()
 
     def _resolve_is_large_tiff_path(self):
         return is_large_tiff_path

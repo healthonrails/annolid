@@ -1,8 +1,7 @@
-"""Model-agnostic image and mask preprocessing helpers for image editing."""
+"""Image sizing and mask preprocessing helpers for DreamLite2 editing."""
 
 from __future__ import annotations
 
-import io
 from typing import Tuple
 
 import numpy as np
@@ -13,10 +12,10 @@ def align_size_to_multiple(
     width: int,
     height: int,
     *,
-    multiple: int = 8,
-    minimum: int = 8,
+    multiple: int = 32,
+    minimum: int = 32,
 ) -> Tuple[int, int]:
-    """Round dimensions to a positive multiple required by latent diffusion models."""
+    """Round dimensions to a positive multiple required by DreamLite2 (32 px)."""
     step = max(1, int(multiple))
     floor = max(step, int(minimum))
     w = max(floor, int(round(int(width) / step)) * step)
@@ -69,29 +68,8 @@ def composite_inpaint_result(
     return Image.composite(fg, base, alpha)
 
 
-def mask_to_openai_rgba_png(mask_l: Image.Image) -> bytes:
-    """Encode an ``L`` mask (white = edit) as OpenAI-compatible RGBA PNG (alpha=0 = edit)."""
-    arr = np.asarray(mask_l.convert("L"), dtype=np.uint8)
-    h, w = arr.shape
-    rgba = np.zeros((h, w, 4), dtype=np.uint8)
-    # OpenAI /images/edits treats transparent pixels (alpha == 0) as editable regions.
-    rgba[..., 3] = 255 - arr
-    buf = io.BytesIO()
-    Image.fromarray(rgba, mode="RGBA").save(buf, format="PNG")
-    return buf.getvalue()
-
-
-def pil_to_png_bytes(image: Image.Image, *, mode: str = "RGB") -> bytes:
-    """Encode a PIL image to PNG bytes."""
-    buf = io.BytesIO()
-    image.convert(mode).save(buf, format="PNG")
-    return buf.getvalue()
-
-
 __all__ = [
     "align_size_to_multiple",
     "composite_inpaint_result",
-    "mask_to_openai_rgba_png",
-    "pil_to_png_bytes",
     "prepare_edit_mask",
 ]

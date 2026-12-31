@@ -5,7 +5,6 @@ import os
 from pathlib import Path
 from typing import Optional
 
-import imgviz
 from qtpy import QtCore, QtGui, QtWidgets
 from qtpy.QtCore import Qt
 
@@ -808,8 +807,15 @@ class MediaWorkflowMixin:
                 dock.show()
             dock.raise_()
 
-    def openImageEditing(self):
-        """Open or show the Image Editing dock widget."""
+    def openImageEditing(
+        self,
+        _checked: object = False,
+        *,
+        initial_mode: Optional[str] = None,
+        enable_mask_brush: bool = False,
+        hide_other_docks: bool = True,
+    ):
+        """Open or show the DreamLite2 Image Editing dock widget."""
         from annolid.gui.widgets.image_editing_widget import ImageEditingDockWidget
 
         dock = getattr(self, "image_editing_dock", None)
@@ -820,11 +826,442 @@ class MediaWorkflowMixin:
             self.image_editing_dock = dock
 
         if isinstance(dock, ImageEditingDockWidget):
-            dock.show_or_raise()
+            dock.show_or_raise(hide_other_docks=hide_other_docks)
+            if initial_mode:
+                dock.set_mode(initial_mode)
+            elif not dock._has_active_canvas_image():
+                # Empty canvas: land directly in Create mode so users can generate
+                # an image immediately without opening a file first.
+                dock.set_mode("text_to_image")
+            if enable_mask_brush and dock._has_active_canvas_image():
+                dock.set_mask_brush_active(True)
+            dock.refresh_canvas_frame_state()
         else:
             if dock.isHidden():
                 dock.show()
             dock.raise_()
+
+    # ------------------------------------------------------------------
+    # Non-destructive canvas video-frame editing & history
+    # ------------------------------------------------------------------
+    def get_video_frame_edit_store(self, *, create: bool = False):
+        """Return the per-video ``VideoFrameEditStore`` bound to the active video."""
+        video_file = getattr(self, "video_file", None)
+        if not video_file:
+            return None
+        results_folder = getattr(self, "video_results_folder", None)
+        from annolid.services.video_frame_edits import (
+            VideoFrameEditStore,
+            default_edit_storage_dir,
+        )
+
+        storage_dir = default_edit_storage_dir(
+            video_path=video_file,
+            video_results_folder=results_folder,
+        )
+        key = (str(Path(video_file).expanduser()), str(storage_dir))
+        cached_key = getattr(self, "_video_frame_edit_store_key", None)
+        cached_store = getattr(self, "_video_frame_edit_store", None)
+        if cached_store is not None and cached_key == key:
+            return cached_store
+        if not create and not (storage_dir / "manifest.json").is_file():
+            return None
+        store = VideoFrameEditStore(storage_dir, video_path=video_file)
+        self._video_frame_edit_store_key = key
+        self._video_frame_edit_store = store
+        return store
+
+    def is_showing_edited_video_frames(self) -> bool:
+        return bool(getattr(self, "_show_edited_video_frames", True))
+
+    def set_show_edited_video_frames(self, enabled: bool) -> None:
+        self._show_edited_video_frames = bool(enabled)
+        self._refresh_current_canvas_frame_display()
+
+    def _active_video_frame_index(self) -> Optional[int]:
+        if not getattr(self, "video_file", None):
+            return None
+        frame_num = getattr(self, "frame_number", None)
+        if frame_num is None:
+            return None
+        try:
+            idx = int(frame_num)
+        except (TypeError, ValueError):
+            return None
+        return idx if idx >= 0 else None
+
+    def _current_canvas_frame_source_key(self) -> tuple[str, Optional[int], str]:
+        video_file = str(getattr(self, "video_file", None) or "")
+        idx = self._active_video_frame_index()
+        if video_file and idx is not None:
+            return (video_file, idx, "")
+        img_path = str(
+            getattr(self, "imagePath", None) or getattr(self, "filename", None) or ""
+        )
+        return (video_file, idx, img_path)
+
+    def _reset_single_image_edit_state(self, *, clear_original: bool = True) -> None:
+        self._single_image_edit_undo_stack = []
+        self._single_image_edit_redo_stack = []
+        self._single_image_active_qimage = None
+        self._single_image_is_edited = False
+        if clear_original:
+            self._original_frame_qimage = None
+            self._original_frame_number = None
+            self._original_frame_source_key = None
+        canvas = getattr(self, "canvas", None)
+        if canvas is not None and callable(getattr(canvas, "clearFrameCompare", None)):
+            canvas.clearFrameCompare()
+
+    def _sync_canvas_frame_edit_source(self) -> tuple[str, Optional[int], str]:
+        key = self._current_canvas_frame_source_key()
+        prev_key = getattr(self, "_original_frame_source_key", None)
+        if prev_key is not None and prev_key != key:
+            self._reset_single_image_edit_state(clear_original=True)
+        self._original_frame_source_key = key
+        return key
+
+    def has_edited_video_frame(self, frame_index: Optional[int] = None) -> bool:
+        if frame_index is None:
+            self._sync_canvas_frame_edit_source()
+        idx = (
+            self._active_video_frame_index()
+            if frame_index is None
+            else int(frame_index)
+        )
+        if idx is not None:
+            store = self.get_video_frame_edit_store(create=False)
+            return bool(store is not None and store.has_edit(idx))
+        return bool(getattr(self, "_single_image_is_edited", False))
+
+    def _ensure_original_frame_qimage(self) -> Optional[QtGui.QImage]:
+        self._sync_canvas_frame_edit_source()
+        idx = self._active_video_frame_index()
+        orig = getattr(self, "_original_frame_qimage", None)
+        orig_idx = getattr(self, "_original_frame_number", None)
+        if (
+            isinstance(orig, QtGui.QImage)
+            and not orig.isNull()
+            and (idx is None or orig_idx == idx)
+        ):
+            return orig
+        current_img = getattr(self, "image", None)
+        if isinstance(current_img, QtGui.QImage) and not current_img.isNull():
+            copied = current_img.copy()
+            self._original_frame_qimage = copied
+            self._original_frame_number = idx
+            return copied
+        canvas = getattr(self, "canvas", None)
+        pm = getattr(canvas, "pixmap", None) if canvas is not None else None
+        if isinstance(pm, QtGui.QPixmap) and not pm.isNull():
+            copied = pm.toImage()
+            self._original_frame_qimage = copied
+            self._original_frame_number = idx
+            return copied
+        return None
+
+    def _apply_qimage_to_canvas_preserving_shapes(
+        self,
+        display_qimage: QtGui.QImage,
+        *,
+        original_qimage: Optional[QtGui.QImage] = None,
+    ) -> None:
+        if display_qimage is None or display_qimage.isNull():
+            return
+        self.image = display_qimage
+        self.imageData = display_qimage
+        canvas = getattr(self, "canvas", None)
+        if canvas is not None and callable(getattr(canvas, "loadPixmap", None)):
+            pm = QtGui.QPixmap.fromImage(display_qimage)
+            try:
+                canvas.loadPixmap(pm, clear_shapes=False, defer_ai_sync=True)
+            except TypeError:
+                canvas.loadPixmap(pm, clear_shapes=False)
+            set_cmp = getattr(canvas, "setFrameComparePixmap", None)
+            if callable(set_cmp):
+                if (
+                    original_qimage is not None
+                    and not original_qimage.isNull()
+                    and original_qimage is not display_qimage
+                ):
+                    set_cmp(QtGui.QPixmap.fromImage(original_qimage))
+                else:
+                    clear_cmp = getattr(canvas, "clearFrameCompare", None)
+                    if callable(clear_cmp):
+                        clear_cmp()
+        paint_fn = getattr(self, "paintCanvas", None)
+        if callable(paint_fn):
+            paint_fn()
+
+    def _refresh_current_canvas_frame_display(self) -> None:
+        idx = self._active_video_frame_index()
+        orig = self._ensure_original_frame_qimage()
+        if idx is not None:
+            store = self.get_video_frame_edit_store(create=False)
+            entry = (
+                store.get_edit(idx)
+                if store is not None and self.is_showing_edited_video_frames()
+                else None
+            )
+            if entry is not None:
+                edited_qimg = QtGui.QImage(str(entry.image_path))
+                if not edited_qimg.isNull():
+                    self._apply_qimage_to_canvas_preserving_shapes(
+                        edited_qimg, original_qimage=orig
+                    )
+                    self._sync_image_editing_dock_state()
+                    return
+            if orig is not None:
+                self._apply_qimage_to_canvas_preserving_shapes(
+                    orig, original_qimage=None
+                )
+            self._sync_image_editing_dock_state()
+            return
+
+        if self.is_showing_edited_video_frames() and bool(
+            getattr(self, "_single_image_is_edited", False)
+        ):
+            active_single = getattr(self, "_single_image_active_qimage", None)
+            if isinstance(active_single, QtGui.QImage) and not active_single.isNull():
+                self._apply_qimage_to_canvas_preserving_shapes(
+                    active_single, original_qimage=orig
+                )
+        elif orig is not None:
+            self._apply_qimage_to_canvas_preserving_shapes(orig, original_qimage=None)
+        self._sync_image_editing_dock_state()
+
+    def _sync_image_editing_dock_state(self) -> None:
+        dock = getattr(self, "image_editing_dock", None)
+        if dock is not None and callable(
+            getattr(dock, "refresh_canvas_frame_state", None)
+        ):
+            dock.refresh_canvas_frame_state()
+
+    def apply_edited_frame_to_canvas(
+        self,
+        image_path: str,
+        *,
+        preserve_annotations: bool = True,
+        prompt: str = "",
+        mode: str = "",
+        variant: str = "mobile",
+        seed: Optional[int] = None,
+    ) -> bool:
+        """Apply an edited image onto the active canvas frame non-destructively."""
+        if not preserve_annotations:
+            self.display_generated_image(image_path)
+            return True
+
+        from PIL import Image
+
+        src_path = Path(image_path)
+        if not src_path.is_file():
+            QtWidgets.QMessageBox.warning(
+                self,
+                self.tr("Apply edited frame failed"),
+                self.tr("Could not find edited image:\n%s") % image_path,
+            )
+            return False
+
+        orig_qimg = self._ensure_original_frame_qimage()
+        with Image.open(src_path) as im:
+            edited_pil = im.convert("RGB").copy()
+        if orig_qimg is not None and not orig_qimg.isNull():
+            target_sz = (int(orig_qimg.width()), int(orig_qimg.height()))
+            if edited_pil.size != target_sz:
+                edited_pil = edited_pil.resize(target_sz, Image.Resampling.LANCZOS)
+
+        idx = self._active_video_frame_index()
+        if idx is not None:
+            store = self.get_video_frame_edit_store(create=True)
+            assert store is not None
+            entry = store.apply_edit(
+                idx,
+                edited_pil,
+                prompt=prompt,
+                mode=mode,
+                variant=variant,
+                seed=seed,
+            )
+            edited_qimg = QtGui.QImage(str(entry.image_path))
+            if edited_qimg.isNull():
+                return False
+            self._show_edited_video_frames = True
+            self._apply_qimage_to_canvas_preserving_shapes(
+                edited_qimg, original_qimage=orig_qimg
+            )
+            bar = self.statusBar() if hasattr(self, "statusBar") else None
+            if bar is not None:
+                bar.showMessage(
+                    self.tr(
+                        "Applied DreamLite2 edit to video frame %d (annotations preserved)"
+                    )
+                    % idx
+                )
+            self._sync_image_editing_dock_state()
+            return True
+
+        # Standalone single-image mode (no video open): if the canvas is currently
+        # empty, load the generated image directly onto the canvas first.
+        if orig_qimg is None or orig_qimg.isNull():
+            self.display_generated_image(str(src_path))
+            return True
+
+        edited_qimg = QtGui.QImage(str(src_path))
+        if edited_qimg.isNull():
+            return False
+        if orig_qimg is not None and not orig_qimg.isNull():
+            if (edited_qimg.width(), edited_qimg.height()) != (
+                orig_qimg.width(),
+                orig_qimg.height(),
+            ):
+                edited_qimg = edited_qimg.scaled(
+                    orig_qimg.width(),
+                    orig_qimg.height(),
+                    Qt.IgnoreAspectRatio,
+                    Qt.SmoothTransformation,
+                )
+        undo_stack = getattr(self, "_single_image_edit_undo_stack", None)
+        if undo_stack is None:
+            undo_stack = []
+            self._single_image_edit_undo_stack = undo_stack
+        prev_img = getattr(self, "image", None)
+        prev_is_edited = bool(getattr(self, "_single_image_is_edited", False))
+        if isinstance(prev_img, QtGui.QImage) and not prev_img.isNull():
+            undo_stack.append((prev_img.copy(), prev_is_edited))
+            if len(undo_stack) > 16:
+                del undo_stack[:-16]
+        self._single_image_edit_redo_stack = []
+        self._single_image_active_qimage = edited_qimg
+        self._single_image_is_edited = True
+        self._show_edited_video_frames = True
+        self._apply_qimage_to_canvas_preserving_shapes(
+            edited_qimg, original_qimage=orig_qimg
+        )
+        self._sync_image_editing_dock_state()
+        return True
+
+    def can_undo_canvas_frame_edit(self) -> bool:
+        self._sync_canvas_frame_edit_source()
+        idx = self._active_video_frame_index()
+        if idx is not None:
+            store = self.get_video_frame_edit_store(create=False)
+            return bool(store is not None and store.can_undo(idx))
+        return bool(getattr(self, "_single_image_edit_undo_stack", None))
+
+    def can_redo_canvas_frame_edit(self) -> bool:
+        self._sync_canvas_frame_edit_source()
+        idx = self._active_video_frame_index()
+        if idx is not None:
+            store = self.get_video_frame_edit_store(create=False)
+            return bool(store is not None and store.can_redo(idx))
+        return bool(getattr(self, "_single_image_edit_redo_stack", None))
+
+    def undo_canvas_frame_edit(self) -> bool:
+        self._sync_canvas_frame_edit_source()
+        idx = self._active_video_frame_index()
+        if idx is not None:
+            store = self.get_video_frame_edit_store(create=False)
+            if store is None or not store.can_undo(idx):
+                return False
+            store.undo(idx)
+            self._refresh_current_canvas_frame_display()
+            return True
+
+        undo_stack = getattr(self, "_single_image_edit_undo_stack", None)
+        if not undo_stack:
+            return False
+        redo_stack = getattr(self, "_single_image_edit_redo_stack", None)
+        if redo_stack is None:
+            redo_stack = []
+            self._single_image_edit_redo_stack = redo_stack
+        cur = getattr(self, "image", None)
+        cur_is_edited = bool(getattr(self, "_single_image_is_edited", False))
+        if isinstance(cur, QtGui.QImage) and not cur.isNull():
+            redo_stack.append((cur.copy(), cur_is_edited))
+        popped = undo_stack.pop()
+        if isinstance(popped, tuple) and len(popped) == 2:
+            restored, restored_is_edited = popped
+        else:
+            restored, restored_is_edited = popped, bool(undo_stack)
+        self._single_image_active_qimage = restored
+        self._single_image_is_edited = bool(restored_is_edited)
+        orig = self._ensure_original_frame_qimage()
+        self._apply_qimage_to_canvas_preserving_shapes(
+            restored,
+            original_qimage=(orig if self._single_image_is_edited else None),
+        )
+        self._sync_image_editing_dock_state()
+        return True
+
+    def redo_canvas_frame_edit(self) -> bool:
+        self._sync_canvas_frame_edit_source()
+        idx = self._active_video_frame_index()
+        if idx is not None:
+            store = self.get_video_frame_edit_store(create=False)
+            if store is None or not store.can_redo(idx):
+                return False
+            store.redo(idx)
+            self._refresh_current_canvas_frame_display()
+            return True
+
+        redo_stack = getattr(self, "_single_image_edit_redo_stack", None)
+        if not redo_stack:
+            return False
+        undo_stack = getattr(self, "_single_image_edit_undo_stack", None)
+        if undo_stack is None:
+            undo_stack = []
+            self._single_image_edit_undo_stack = undo_stack
+        cur = getattr(self, "image", None)
+        cur_is_edited = bool(getattr(self, "_single_image_is_edited", False))
+        if isinstance(cur, QtGui.QImage) and not cur.isNull():
+            undo_stack.append((cur.copy(), cur_is_edited))
+        popped = redo_stack.pop()
+        if isinstance(popped, tuple) and len(popped) == 2:
+            restored, restored_is_edited = popped
+        else:
+            restored, restored_is_edited = popped, True
+        self._single_image_active_qimage = restored
+        self._single_image_is_edited = bool(restored_is_edited)
+        orig = self._ensure_original_frame_qimage()
+        self._apply_qimage_to_canvas_preserving_shapes(
+            restored,
+            original_qimage=(orig if self._single_image_is_edited else None),
+        )
+        self._sync_image_editing_dock_state()
+        return True
+
+    def revert_canvas_frame_edit(self) -> bool:
+        self._sync_canvas_frame_edit_source()
+        idx = self._active_video_frame_index()
+        if idx is not None:
+            store = self.get_video_frame_edit_store(create=False)
+            if store is None or not store.revert_frame(idx):
+                return False
+            self._refresh_current_canvas_frame_display()
+            bar = self.statusBar() if hasattr(self, "statusBar") else None
+            if bar is not None:
+                bar.showMessage(self.tr("Reverted video frame %d to original") % idx)
+            return True
+
+        if not bool(getattr(self, "_single_image_is_edited", False)):
+            return False
+        orig = getattr(self, "_original_frame_qimage", None)
+        if not isinstance(orig, QtGui.QImage) or orig.isNull():
+            return False
+        undo_stack = getattr(self, "_single_image_edit_undo_stack", None)
+        if undo_stack is None:
+            undo_stack = []
+            self._single_image_edit_undo_stack = undo_stack
+        cur = getattr(self, "image", None)
+        if isinstance(cur, QtGui.QImage) and not cur.isNull():
+            undo_stack.append((cur.copy(), True))
+        self._single_image_edit_redo_stack = []
+        self._single_image_active_qimage = orig
+        self._single_image_is_edited = False
+        self._apply_qimage_to_canvas_preserving_shapes(orig, original_qimage=None)
+        self._sync_image_editing_dock_state()
+        return True
 
     @QtCore.Slot(str)
     def display_generated_image(self, image_path: str) -> None:
@@ -840,14 +1277,92 @@ class MediaWorkflowMixin:
             )
             return
 
-        self.canvas.loadPixmap(pixmap, clear_shapes=True)
-        try:
-            self.imageData = imgviz.io.imread(image_path)
-        except Exception:
-            self.imageData = None
+        if hasattr(self, "large_image_backend"):
+            self.large_image_backend = None
+        if hasattr(self, "_active_image_view"):
+            self._active_image_view = "canvas"
+        if hasattr(self, "large_image_view") and hasattr(
+            self.large_image_view, "clear"
+        ):
+            try:
+                self.large_image_view.clear()
+            except (RuntimeError, AttributeError):
+                pass
+        viewer_stack = getattr(self, "_viewer_stack", None)
+        if viewer_stack is not None and hasattr(viewer_stack, "setCurrentWidget"):
+            try:
+                viewer_stack.setCurrentWidget(self.canvas)
+            except (RuntimeError, TypeError, AttributeError):
+                pass
+        if hasattr(self.canvas, "setEnabled"):
+            self.canvas.setEnabled(True)
+        for attr, args in (
+            ("setEditMaskTool", (None,)),
+            ("clearEditMask", ()),
+            ("setFrameComparePixmap", (None,)),
+        ):
+            fn = getattr(self.canvas, attr, None)
+            if callable(fn):
+                try:
+                    fn(*args)
+                except (RuntimeError, TypeError, AttributeError):
+                    pass
 
-        self.imagePath = image_path
-        self.filename = os.path.basename(image_path)
+        self.canvas.loadPixmap(pixmap, clear_shapes=True)
+        label_list = getattr(self, "labelList", None)
+        if label_list is not None and callable(getattr(label_list, "clear", None)):
+            try:
+                label_list.clear()
+            except (RuntimeError, AttributeError):
+                pass
+        self.image = pixmap.toImage()
+        # Store QImage (matching loadFile and _apply_qimage_to_canvas_preserving_shapes)
+        # so _get_pil_image_from_state(), subsequent edits/inpainting, and save work cleanly.
+        self.imageData = self.image
+
+        self.imagePath = str(image_path)
+        self.filename = str(image_path)
+        if hasattr(self, "labelFile"):
+            self.labelFile = None
+        self._reset_single_image_edit_state(clear_original=True)
+        self._sync_canvas_frame_edit_source()
+
+        if hasattr(self, "toggleActions") and callable(self.toggleActions):
+            try:
+                self.toggleActions(True)
+            except (RuntimeError, TypeError, AttributeError):
+                pass
+        actions = getattr(self, "actions", None)
+        save_as_action = (
+            getattr(actions, "saveAs", None) if actions is not None else None
+        )
+        if save_as_action is not None and hasattr(save_as_action, "setEnabled"):
+            try:
+                save_as_action.setEnabled(True)
+            except (RuntimeError, TypeError, AttributeError):
+                pass
+        if hasattr(self, "setClean") and callable(self.setClean):
+            try:
+                self.setClean()
+            except (RuntimeError, TypeError, AttributeError):
+                pass
+        if hasattr(self, "adjustScale") and callable(self.adjustScale):
+            try:
+                self.adjustScale(initial=True)
+            except (RuntimeError, TypeError, AttributeError):
+                pass
+        if hasattr(self, "paintCanvas") and callable(self.paintCanvas):
+            try:
+                self.paintCanvas()
+            except (RuntimeError, TypeError, AttributeError):
+                pass
+        if hasattr(self, "setWindowTitle") and callable(self.setWindowTitle):
+            try:
+                self.setWindowTitle(f"Annolid - {os.path.basename(image_path)}")
+            except (RuntimeError, TypeError, AttributeError):
+                pass
+
+        self._sync_image_editing_dock_state()
         if getattr(self, "caption_widget", None) is not None:
             self.caption_widget.set_image_path(image_path)
         bar = self.statusBar() if hasattr(self, "statusBar") else None

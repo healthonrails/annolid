@@ -148,6 +148,17 @@ class WindowLifecycleMixin:
             self.caption_widget.set_image_path("")
             self.caption_widget.set_video_context(None, None, None)
             self.caption_widget.set_video_segments([])
+        reset_edit = getattr(self, "_reset_single_image_edit_state", None)
+        if callable(reset_edit):
+            reset_edit(clear_original=True)
+        dock = getattr(self, "image_editing_dock", None)
+        if dock is not None:
+            set_mode = getattr(dock, "set_mode", None)
+            if callable(set_mode):
+                set_mode("text_to_image")
+        sync_edit = getattr(self, "_sync_image_editing_dock_state", None)
+        if callable(sync_edit):
+            sync_edit()
 
     def _closefile_reset_audio_and_slider_state(self) -> None:
         cleanup_audio = getattr(self, "_cleanup_audio_ui", None)

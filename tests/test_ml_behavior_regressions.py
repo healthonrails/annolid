@@ -194,88 +194,40 @@ def test_shared_pdf_rgb_renderer_colorspace_and_fallbacks(
 
 
 # ---------------------------------------------------------------------------
-# 4. DiffusersBackend: B004-free callable check, no duplicate _configure_pipe, EditCancelledError
+# 4. DreamLite2Backend: cached pipe reuse & cooperative EditCancelledError
 # ---------------------------------------------------------------------------
 
 
-def test_diffusers_backend_from_pipe_skip_reconfigure_and_cancel_error(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from PIL import Image
-    from annolid.image_editing.backends.diffusers_backend import (
-        DiffusersBackend,
-        EditCancelledError,
-    )
+def test_dreamlite2_backend_cached_pipe_reuse_and_cancel_error() -> None:
+    from annolid.image_editing.backend import DreamLite2Backend
+    from annolid.image_editing.errors import EditCancelledError
+    from annolid.image_editing.hub import get_variant_spec
     from annolid.image_editing.types import ImageEditRequest
 
-    configure_calls = 0
-    from_pretrained_calls = 0
+    backend = DreamLite2Backend(variant="mobile", device="cpu", dtype="float32")
+    spec = get_variant_spec("mobile")
 
-    class FakeSwitchedPipe:
-        def __init__(self) -> None:
-            self.to_called = False
-            self.pb_disabled = False
+    class _CancellingPipe:
+        def __call__(self, *, cancel_check=None, **_kw: Any):
+            backend.cancel()
+            if cancel_check is not None and cancel_check():
+                raise EditCancelledError("cancelled mid-step")
+            return []
 
-        def to(self, _device: str) -> None:
-            self.to_called = True
-            raise RuntimeError("accelerate hooks already attached")
+    pipe_obj = _CancellingPipe()
+    backend._pipe = pipe_obj
+    backend._resolved_spec = spec
+    backend._resolved_device = "cpu"
+    backend._resolved_dtype = "float32"
 
-        def set_progress_bar_config(self, disable: bool = False) -> None:
-            self.pb_disabled = disable
-
-        def __call__(self, prompt: str, callback_on_step_end=None, **_kw: Any):
-            if callback_on_step_end is not None:
-                callback_on_step_end(self, 0, 0, {})
-            return SimpleNamespace(images=[Image.new("RGB", (16, 16), (10, 20, 30))])
-
-    class FakeInpaintLoader:
-        @classmethod
-        def from_pipe(cls, existing: Any) -> FakeSwitchedPipe:
-            return FakeSwitchedPipe()
-
-        @classmethod
-        def from_pretrained(cls, *args: Any, **kwargs: Any) -> Any:
-            nonlocal from_pretrained_calls
-            from_pretrained_calls += 1
-            raise AssertionError(
-                "from_pretrained must not be triggered after from_pipe"
-            )
-
-    fake_diffusers = SimpleNamespace(
-        AutoPipelineForInpainting=FakeInpaintLoader,
-        DiffusionPipeline=FakeInpaintLoader,
-    )
-    monkeypatch.setitem(sys.modules, "diffusers", fake_diffusers)
-
-    backend = DiffusersBackend(model_id="fake/model", device="cpu")
-    orig_configure = backend._configure_pipe
-
-    def _counting_configure(pipe: Any, *, device: str) -> None:
-        nonlocal configure_calls
-        configure_calls += 1
-        orig_configure(pipe, device=device)
-
-    monkeypatch.setattr(backend, "_configure_pipe", _counting_configure)
-    backend._pipes["text_to_image"] = SimpleNamespace(kind="existing")
-    backend._pipe = backend._pipes["text_to_image"]
-
-    switched = backend._get_pipe("inpaint")
-    assert isinstance(switched, FakeSwitchedPipe)
-    assert switched.to_called is False
-    assert switched.pb_disabled is True
-    assert configure_calls == 0
-    assert from_pretrained_calls == 0
+    # Cached pipeline is returned directly without reloading.
+    got_pipe, got_spec, got_dev, got_dt = backend._get_pipe()
+    assert got_pipe is pipe_obj
+    assert got_spec == spec
+    assert (got_dev, got_dt) == ("cpu", "float32")
 
     # Cooperative cancellation raises EditCancelledError directly without wrapping.
-    class CancellingPipe:
-        def __call__(self, prompt: str, callback_on_step_end=None, **_kw: Any):
-            backend.cancel()
-            if callback_on_step_end is not None:
-                callback_on_step_end(self, 0, 0, {})
-            return SimpleNamespace(images=[])
-
-    backend._pipes["text_to_image"] = CancellingPipe()
-    req = ImageEditRequest(prompt="test", mode="text_to_image", width=16, height=16)
+    req = ImageEditRequest(prompt="test", mode="text_to_image", width=32, height=32)
     with pytest.raises(EditCancelledError):
         backend.run(req)
 
