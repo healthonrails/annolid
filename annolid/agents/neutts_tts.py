@@ -187,8 +187,8 @@ def _resolve_device(device: str) -> str:
         mps = getattr(torch.backends, "mps", None)
         if mps is not None and mps.is_available():
             return "mps"
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Unable to probe torch accelerator for NeuTTS: %s", exc)
     return "cpu"
 
 
@@ -278,8 +278,10 @@ def _load_reference_audio_mono(audio_path: Path) -> Optional[Tuple[np.ndarray, i
         mono = np.ascontiguousarray(data.mean(axis=1), dtype=np.float32)
         if mono.size > 0 and int(sr) > 0:
             return mono, int(sr)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug(
+            "soundfile decode failed for NeuTTS reference %s: %s", audio_path, exc
+        )
 
     try:
         import librosa  # type: ignore[import-not-found]
@@ -288,8 +290,10 @@ def _load_reference_audio_mono(audio_path: Path) -> Optional[Tuple[np.ndarray, i
         arr = np.ascontiguousarray(np.asarray(mono, dtype=np.float32).reshape(-1))
         if arr.size > 0 and int(sr) > 0:
             return arr, int(sr)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug(
+            "librosa decode failed for NeuTTS reference %s: %s", audio_path, exc
+        )
 
     if audio_path.suffix.lower() == ".wav":
         try:
@@ -305,8 +309,10 @@ def _load_reference_audio_mono(audio_path: Path) -> Optional[Tuple[np.ndarray, i
                 if n_channels > 1:
                     arr = arr.reshape(-1, n_channels).mean(axis=1)
                 return np.ascontiguousarray(arr, dtype=np.float32), sr
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(
+                "wave decode failed for NeuTTS reference %s: %s", audio_path, exc
+            )
     return None
 
 
@@ -395,8 +401,8 @@ def _resample_to_16k(mono: np.ndarray, sample_rate: int) -> np.ndarray:
             librosa.resample(mono, orig_sr=sample_rate, target_sr=16000),
             dtype=np.float32,
         )
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("librosa 16k resample failed for NeuTTS reference: %s", exc)
     try:
         from scipy.signal import resample
 
