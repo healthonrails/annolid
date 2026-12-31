@@ -30,6 +30,7 @@ OCR_CACHE_SCHEMA_VERSION = 1
 MAX_OCR_DATA_URL_BYTES = 20 * 1024 * 1024
 MAX_OCR_IMAGE_PIXELS = 25_000_000
 MAX_CACHED_OCR_PAGES = 256
+DEFAULT_OCR_MAX_LONG_SIDE = 1800
 
 _DATA_URL_RE = re.compile(
     r"^data:image/(?:png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=\s]+)$",
@@ -146,18 +147,197 @@ def decode_canvas_data_url_rgb(data_url: str) -> np.ndarray:
         return np.ascontiguousarray(np.asarray(rgb, dtype=np.uint8))
 
 
-def _line_block_id_map(result: Any) -> dict[int, int]:
-    """Map OCR line index -> layout block id when LayoutNet blocks are present."""
-    mapping: dict[int, int] = {}
-    blocks = getattr(result, "layout_blocks", ()) or ()
-    for block_idx, block in enumerate(blocks):
-        line_indices = getattr(block, "line_indices", ()) or ()
-        for line_idx in line_indices:
-            try:
-                mapping[int(line_idx)] = int(block_idx)
-            except (TypeError, ValueError):
-                continue
-    return mapping
+def _xy_cut_order_normalized_boxes(
+    boxes: list[list[float]],
+    indices: list[int],
+    *,
+    depth: int = 0,
+    max_depth: int = 8,
+) -> list[int]:
+    """Order normalized ``[x0, y0, x1, y1]`` boxes in multi-column reading order."""
+    if len(indices) <= 1 or depth >= max_depth:
+        return sorted(indices, key=lambda i: (boxes[i][1], boxes[i][0]))
+
+    rx0 = min(boxes[i][0] for i in indices)
+    rx1 = max(boxes[i][2] for i in indices)
+    rw = max(1e-6, rx1 - rx0)
+
+    spanning_thresh = rw * 0.62
+    wide_idxs = [i for i in indices if (boxes[i][2] - boxes[i][0]) >= spanning_thresh]
+    narrow_idxs = [i for i in indices if (boxes[i][2] - boxes[i][0]) < spanning_thresh]
+    if wide_idxs and len(narrow_idxs) >= 2:
+        wide_sorted = sorted(wide_idxs, key=lambda i: (boxes[i][1], boxes[i][0]))
+        bands: list[tuple[str, list[int]]] = []
+        remaining = list(narrow_idxs)
+        for w_idx in wide_sorted:
+            wy0, wy1 = boxes[w_idx][1], boxes[w_idx][3]
+            wh = max(1e-6, wy1 - wy0)
+            above: list[int] = []
+            later: list[int] = []
+            for n_idx in remaining:
+                ny_mid = 0.5 * (boxes[n_idx][1] + boxes[n_idx][3])
+                if ny_mid < wy0 + 0.25 * wh:
+                    above.append(n_idx)
+                else:
+                    later.append(n_idx)
+            if above:
+                bands.append(("region", above))
+            bands.append(("wide", [w_idx]))
+            remaining = later
+        if remaining:
+            bands.append(("region", remaining))
+        if len(bands) > 1:
+            out: list[int] = []
+            for kind, members in bands:
+                if kind == "wide" or len(members) <= 1:
+                    out.extend(members)
+                else:
+                    out.extend(
+                        _xy_cut_order_normalized_boxes(
+                            boxes, members, depth=depth + 1, max_depth=max_depth
+                        )
+                    )
+            return out
+
+    min_gutter = max(0.014 * rw, 0.012)
+    inset_cap = 0.008 * rw
+    x_intervals: list[tuple[float, float, int]] = []
+    for i in indices:
+        bx0, _, bx1, _ = boxes[i]
+        bw = max(0.0, bx1 - bx0)
+        inset = min(bw * 0.04, inset_cap)
+        x_intervals.append((bx0 + inset, max(bx0 + inset, bx1 - inset), i))
+    x_intervals.sort(key=lambda item: (item[0], item[1]))
+    clusters: list[tuple[float, float, list[int]]] = []
+    for x0, x1, idx in x_intervals:
+        if not clusters or (x0 - clusters[-1][1]) >= min_gutter:
+            clusters.append((x0, x1, [idx]))
+        else:
+            px0, px1, members = clusters[-1]
+            members.append(idx)
+            clusters[-1] = (px0, max(px1, x1), members)
+
+    if len(clusters) >= 2:
+        spans_y = [
+            (min(boxes[i][1] for i in grp), max(boxes[i][3] for i in grp))
+            for _, _, grp in clusters
+        ]
+        overlap_y = any(
+            min(spans_y[a][1], spans_y[b][1]) - max(spans_y[a][0], spans_y[b][0]) > 0.0
+            for a in range(len(spans_y))
+            for b in range(a + 1, len(spans_y))
+        )
+        if overlap_y:
+            out_cols: list[int] = []
+            for _, _, grp in clusters:
+                out_cols.extend(
+                    _xy_cut_order_normalized_boxes(
+                        boxes, grp, depth=depth + 1, max_depth=max_depth
+                    )
+                )
+            return out_cols
+
+    return sorted(indices, key=lambda i: (boxes[i][1], boxes[i][0]))
+
+
+def _infer_geometric_blocks(
+    lines_entries: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Infer multi-column paragraph blocks from normalized line boxes when LayoutNet is absent."""
+    if not lines_entries:
+        return []
+    boxes = [entry["bbox"] for entry in lines_entries]
+    order = _xy_cut_order_normalized_boxes(boxes, list(range(len(lines_entries))))
+    heights = sorted(max(1e-4, b[3] - b[1]) for b in boxes)
+    med_h = heights[len(heights) // 2] if heights else 0.015
+
+    blocks: list[dict[str, Any]] = []
+    cur_indices: list[int] = []
+    cur_bbox = [0.0, 0.0, 0.0, 0.0]
+    last_bbox = [0.0, 0.0, 0.0, 0.0]
+
+    def _flush() -> None:
+        if not cur_indices:
+            return
+        blocks.append(
+            {
+                "blockId": len(blocks),
+                "layoutClass": str(
+                    lines_entries[cur_indices[0]].get("layoutClass") or "Text"
+                ),
+                "bbox": [round(v, 6) for v in cur_bbox],
+                "lineIndices": list(cur_indices),
+            }
+        )
+
+    for idx in order:
+        b = boxes[idx]
+        if not cur_indices:
+            cur_indices = [idx]
+            cur_bbox = list(b)
+            last_bbox = list(b)
+            continue
+        gap_y = b[1] - last_bbox[3]
+        h_prev = max(1e-4, last_bbox[3] - last_bbox[1])
+        h_cur = max(1e-4, b[3] - b[1])
+        ov_x = min(b[2], cur_bbox[2]) - max(b[0], cur_bbox[0])
+        min_w = max(1e-4, min(b[2] - b[0], cur_bbox[2] - cur_bbox[0]))
+        same_col = (ov_x / min_w) >= 0.25
+        scale_jump = (h_cur >= h_prev * 1.4) or (h_prev >= h_cur * 1.4)
+        cls_prev = str(lines_entries[cur_indices[-1]].get("layoutClass") or "")
+        cls_cur = str(lines_entries[idx].get("layoutClass") or "")
+        cls_changed = bool(cls_prev and cls_cur and cls_prev != cls_cur)
+
+        if (
+            not same_col
+            or gap_y < -0.5 * min(h_prev, h_cur)
+            or gap_y > max(med_h * 1.15, h_prev * 1.05)
+            or scale_jump
+            or cls_changed
+        ):
+            _flush()
+            cur_indices = [idx]
+            cur_bbox = list(b)
+            last_bbox = list(b)
+        else:
+            cur_indices.append(idx)
+            cur_bbox = [
+                min(cur_bbox[0], b[0]),
+                min(cur_bbox[1], b[1]),
+                max(cur_bbox[2], b[2]),
+                max(cur_bbox[3], b[3]),
+            ]
+            last_bbox = list(b)
+    _flush()
+    return blocks
+
+
+def _resize_rgb_for_fast_ocr(
+    rgb: np.ndarray, *, max_long_side: int = DEFAULT_OCR_MAX_LONG_SIDE
+) -> np.ndarray:
+    """Downscale oversized page images cleanly before ONNX OCR (boxes stay normalized)."""
+    limit = int(max_long_side or 0)
+    if limit <= 0 or rgb.ndim < 2:
+        return rgb
+    h, w = int(rgb.shape[0]), int(rgb.shape[1])
+    longest = max(h, w)
+    if longest <= limit:
+        return rgb
+    scale = float(limit) / float(longest)
+    new_w = max(1, int(round(w * scale)))
+    new_h = max(1, int(round(h * scale)))
+    try:
+        import cv2
+
+        return np.ascontiguousarray(
+            cv2.resize(rgb, (new_w, new_h), interpolation=cv2.INTER_AREA)
+        )
+    except Exception:
+        from PIL import Image
+
+        with Image.fromarray(rgb) as pil_img:
+            resized = pil_img.resize((new_w, new_h), Image.Resampling.BILINEAR)
+            return np.ascontiguousarray(np.asarray(resized, dtype=np.uint8))
 
 
 def ocr_result_to_viewer_payload(
@@ -166,14 +346,15 @@ def ocr_result_to_viewer_payload(
     page_num: int,
     replace_existing: bool = True,
 ) -> dict[str, Any]:
-    """Convert an ``OCRPageResult`` into a normalized ``[0, 1]`` PDF.js OCR payload."""
+    """Convert an ``OCRPageResult`` into a reading-ordered normalized ``[0, 1]`` payload."""
     width = max(1, int(getattr(result, "width", 0) or 1))
     height = max(1, int(getattr(result, "height", 0) or 1))
-    block_ids = _line_block_id_map(result)
+    raw_lines = list(getattr(result, "lines", ()) or ())
+    raw_blocks = list(getattr(result, "layout_blocks", ()) or ())
 
-    lines_out: list[dict[str, Any]] = []
-    word_count = 0
-    for line_idx, line in enumerate(getattr(result, "lines", ()) or ()):
+    # Normalize each valid OCR line first, keyed by original index.
+    indexed_entries: dict[int, dict[str, Any]] = {}
+    for line_idx, line in enumerate(raw_lines):
         text = str(getattr(line, "text", "") or "").strip()
         if not text:
             continue
@@ -182,8 +363,7 @@ def ocr_result_to_viewer_payload(
             continue
 
         words_out: list[dict[str, Any]] = []
-        raw_words = getattr(line, "words", ()) or ()
-        for word in raw_words:
+        for word in getattr(line, "words", ()) or ():
             w_text = str(getattr(word, "text", "") or "").strip()
             if not w_text:
                 continue
@@ -195,21 +375,145 @@ def ocr_result_to_viewer_payload(
         if not words_out:
             words_out = _fallback_word_boxes(text, bbox_norm)
 
-        word_count += len(words_out)
         entry: dict[str, Any] = {
-            "lineId": len(lines_out),
+            "lineId": line_idx,
             "text": text,
             "bbox": bbox_norm,
             "words": words_out,
             "script": str(getattr(line, "script", "latin") or "latin"),
             "confidence": round(float(getattr(line, "confidence", 0.0) or 0.0), 4),
         }
-        if line_idx in block_ids:
-            entry["blockId"] = block_ids[line_idx]
         layout_cls = str(getattr(line, "layout_class", "") or "").strip()
         if layout_cls:
             entry["layoutClass"] = layout_cls
-        lines_out.append(entry)
+        indexed_entries[line_idx] = entry
+
+    lines_out: list[dict[str, Any]] = []
+    layout_blocks_out: list[dict[str, Any]] = []
+    word_count = 0
+
+    if raw_blocks:
+        # Order LayoutNet blocks in true multi-column academic reading order.
+        normalized_blocks: list[tuple[dict[str, Any], list[int]]] = []
+        for blk in raw_blocks:
+            blk_bbox = _normalize_bbox(getattr(blk, "bbox", ()), width, height)
+            member_orig = [
+                int(li)
+                for li in (getattr(blk, "line_indices", ()) or ())
+                if int(li) in indexed_entries
+            ]
+            if not member_orig:
+                continue
+            if blk_bbox is None:
+                xs0 = [indexed_entries[i]["bbox"][0] for i in member_orig]
+                ys0 = [indexed_entries[i]["bbox"][1] for i in member_orig]
+                xs1 = [indexed_entries[i]["bbox"][2] for i in member_orig]
+                ys1 = [indexed_entries[i]["bbox"][3] for i in member_orig]
+                blk_bbox = [min(xs0), min(ys0), max(xs1), max(ys1)]
+            cls_name = str(getattr(blk, "layout_class", "") or "Text").strip() or "Text"
+            normalized_blocks.append(
+                ({"layoutClass": cls_name, "bbox": blk_bbox}, member_orig)
+            )
+
+        headers = [
+            x for x in normalized_blocks if x[0]["layoutClass"].lower() == "pageheader"
+        ]
+        footers = [
+            x for x in normalized_blocks if x[0]["layoutClass"].lower() == "pagefooter"
+        ]
+        footnotes = [
+            x for x in normalized_blocks if x[0]["layoutClass"].lower() == "footnote"
+        ]
+        body = [
+            x
+            for x in normalized_blocks
+            if x[0]["layoutClass"].lower()
+            not in {"pageheader", "pagefooter", "footnote"}
+        ]
+        headers.sort(key=lambda x: (x[0]["bbox"][1], x[0]["bbox"][0]))
+        footers.sort(key=lambda x: (x[0]["bbox"][1], x[0]["bbox"][0]))
+        if len(body) > 1:
+            body_boxes = [x[0]["bbox"] for x in body]
+            order_b = _xy_cut_order_normalized_boxes(body_boxes, list(range(len(body))))
+            body = [body[i] for i in order_b]
+        if len(footnotes) > 1:
+            fn_boxes = [x[0]["bbox"] for x in footnotes]
+            order_f = _xy_cut_order_normalized_boxes(
+                fn_boxes, list(range(len(footnotes)))
+            )
+            footnotes = [footnotes[i] for i in order_f]
+
+        ordered_blocks = [*headers, *body, *footnotes, *footers]
+        seen_orig: set[int] = set()
+        for blk_meta, member_orig in ordered_blocks:
+            blk_id = len(layout_blocks_out)
+            emitted_line_ids: list[int] = []
+            # Sort lines inside the block top-to-bottom, left-to-right.
+            member_sorted = sorted(
+                member_orig,
+                key=lambda i: (
+                    indexed_entries[i]["bbox"][1],
+                    indexed_entries[i]["bbox"][0],
+                ),
+            )
+            for orig_i in member_sorted:
+                if orig_i in seen_orig:
+                    continue
+                seen_orig.add(orig_i)
+                entry = dict(indexed_entries[orig_i])
+                entry["lineId"] = len(lines_out)
+                entry["blockId"] = blk_id
+                if not entry.get("layoutClass"):
+                    entry["layoutClass"] = blk_meta["layoutClass"]
+                emitted_line_ids.append(entry["lineId"])
+                word_count += len(entry["words"])
+                lines_out.append(entry)
+            if emitted_line_ids:
+                layout_blocks_out.append(
+                    {
+                        "blockId": blk_id,
+                        "layoutClass": blk_meta["layoutClass"],
+                        "bbox": blk_meta["bbox"],
+                        "lineIds": emitted_line_ids,
+                    }
+                )
+
+        # Append any lines not covered by a layout block in reading order.
+        leftovers = [i for i in indexed_entries if i not in seen_orig]
+        if leftovers:
+            left_boxes = [indexed_entries[i]["bbox"] for i in leftovers]
+            left_order = _xy_cut_order_normalized_boxes(
+                left_boxes, list(range(len(leftovers)))
+            )
+            for pos in left_order:
+                entry = dict(indexed_entries[leftovers[pos]])
+                entry["lineId"] = len(lines_out)
+                word_count += len(entry["words"])
+                lines_out.append(entry)
+    else:
+        raw_list = list(indexed_entries.values())
+        geo_blocks = _infer_geometric_blocks(raw_list)
+        for blk in geo_blocks:
+            blk_id = len(layout_blocks_out)
+            emitted_line_ids = []
+            for local_idx in blk["lineIndices"]:
+                entry = dict(raw_list[local_idx])
+                entry["lineId"] = len(lines_out)
+                entry["blockId"] = blk_id
+                if not entry.get("layoutClass"):
+                    entry["layoutClass"] = blk["layoutClass"]
+                emitted_line_ids.append(entry["lineId"])
+                word_count += len(entry["words"])
+                lines_out.append(entry)
+            if emitted_line_ids:
+                layout_blocks_out.append(
+                    {
+                        "blockId": blk_id,
+                        "layoutClass": blk["layoutClass"],
+                        "bbox": blk["bbox"],
+                        "lineIds": emitted_line_ids,
+                    }
+                )
 
     mean_conf = float(getattr(result, "mean_confidence", 0.0) or 0.0)
     return {
@@ -219,9 +523,11 @@ def ocr_result_to_viewer_payload(
         "backend": str(getattr(result, "backend", "") or "ocria-nano-onnx"),
         "coordSpace": "normalized",
         "replaceExisting": bool(replace_existing),
+        "hasLayoutBlocks": bool(layout_blocks_out),
         "meanConfidence": round(mean_conf, 4),
         "lineCount": len(lines_out),
         "wordCount": int(word_count),
+        "layoutBlocks": layout_blocks_out,
         "lines": lines_out,
     }
 
@@ -231,20 +537,27 @@ def ocr_pdf_viewer_page(
     *,
     page_num: int,
     replace_existing: bool = True,
-    enable_layout: bool = False,
+    enable_layout: bool = True,
     auto_download: bool = True,
+    max_long_side: int = DEFAULT_OCR_MAX_LONG_SIDE,
     engine: Any = None,
     options: Any = None,
 ) -> dict[str, Any]:
-    """Run OCRia-nano-1 on a rendered PDF.js page image and return normalized boxes."""
+    """Run OCRia-nano-1 (+ LayoutNet when available) on a PDF.js page image."""
     if isinstance(image_source, str):
         rgb = decode_canvas_data_url_rgb(image_source)
     else:
         rgb = image_source
 
+    if isinstance(rgb, np.ndarray):
+        rgb = _resize_rgb_for_fast_ocr(rgb, max_long_side=max_long_side)
+
     from annolid.domain.ocr import OCROptions
     from annolid.services.ocr_service import get_cached_ocria_engine, ocr_image
 
+    want_layout = (
+        bool(enable_layout) if options is None else bool(options.enable_layout)
+    )
     opts = (
         options
         if options is not None
@@ -252,14 +565,30 @@ def ocr_pdf_viewer_page(
             backend="onnx",
             auto_download=bool(auto_download),
             split_gutters=True,
-            enable_layout=bool(enable_layout),
+            enable_layout=want_layout,
         )
     )
 
     with _VIEWER_OCR_LOCK:
         active_engine = engine
         if active_engine is None:
-            active_engine = get_cached_ocria_engine(opts)
+            try:
+                active_engine = get_cached_ocria_engine(opts)
+            except Exception as exc:
+                if want_layout and options is None:
+                    logger.debug(
+                        "LayoutNet unavailable for PDF viewer OCR (%s); falling back to geometric multi-column layout.",
+                        exc,
+                    )
+                    opts = OCROptions(
+                        backend="onnx",
+                        auto_download=bool(auto_download),
+                        split_gutters=True,
+                        enable_layout=False,
+                    )
+                    active_engine = get_cached_ocria_engine(opts)
+                else:
+                    raise
         result = ocr_image(rgb, options=opts, engine=active_engine)
 
     return ocr_result_to_viewer_payload(
@@ -378,6 +707,7 @@ def save_pdf_ocr_page_cache(
 
 
 __all__ = [
+    "DEFAULT_OCR_MAX_LONG_SIDE",
     "MAX_CACHED_OCR_PAGES",
     "MAX_OCR_DATA_URL_BYTES",
     "MAX_OCR_IMAGE_PIXELS",

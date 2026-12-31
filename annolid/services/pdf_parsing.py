@@ -12,6 +12,10 @@ import re
 import tempfile
 from typing import Any, Optional, Sequence
 
+from annolid.services.speech_highlighting import (
+    expand_pdf_ligatures,
+    strip_speech_filler_runs,
+)
 from annolid.utils.logger import logger
 
 _PDF_HEADER_SCAN_BYTES = 1024
@@ -100,6 +104,9 @@ _INLINE_HYPHEN_WRAP_RE = re.compile(
 _CJK_CHAR_CLASS = r"\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af"
 _CJK_NEWLINE_GAP_RE = re.compile(
     rf"([{_CJK_CHAR_CLASS}])[ \t]*\r?\n[ \t]*([{_CJK_CHAR_CLASS}])"
+)
+_TOC_DOT_LEADER_RE = re.compile(
+    r"\.{3,}|(?:\.\s+){2,}\.|[…⋯⋮·•‧․‥]{3,}|(?:[…·•]\s+){2,}[…·•]"
 )
 
 
@@ -256,8 +263,8 @@ def _extract_pypdf_outline(reader: Any) -> list[dict[str, object]]:
 
 
 def dehyphenate_pdf_text(text: str, *, merge_inline_space_hyphens: bool = False) -> str:
-    """Clean discretionary hyphens and line-wrap hyphenation artifacts in PDF text."""
-    value = str(text or "")
+    """Clean discretionary hyphens, ligatures, and line-wrap hyphenation in PDF text."""
+    value = expand_pdf_ligatures(str(text or ""))
     if not value:
         return ""
     value = value.replace("\u00ad", "").replace("\u2029", "\n").replace("\u00a0", " ")
@@ -272,6 +279,7 @@ def normalize_pdf_text(
     *,
     preserve_paragraphs: bool = True,
     merge_inline_space_hyphens: bool = False,
+    strip_dot_leaders: bool = True,
 ) -> str:
     """Normalize extracted PDF text while preserving paragraph structure when requested."""
     cleaned = dehyphenate_pdf_text(
@@ -280,6 +288,10 @@ def normalize_pdf_text(
     if not cleaned:
         return ""
     cleaned = cleaned.replace("\r\n", "\n").replace("\r", "\n")
+    if strip_dot_leaders:
+        cleaned = "\n".join(
+            strip_speech_filler_runs(line) for line in cleaned.splitlines()
+        )
     if not preserve_paragraphs:
         cleaned = _CJK_NEWLINE_GAP_RE.sub(r"\1\2", cleaned)
         return re.sub(r"\s+", " ", cleaned).strip()
@@ -495,7 +507,7 @@ def extract_pdf_text(
     pdf_path: Path | str,
     *,
     start_index: int = 0,
-    pages_limit: int = 20,
+    pages_limit: Optional[int] = 20,
     dehyphenate: bool = False,
     fallback_blocks_words: bool = False,
     join_separator: str = "\n\n",
@@ -503,8 +515,12 @@ def extract_pdf_text(
     ocr_dpi: int = 200,
     ocr_min_chars: int = 20,
     ocr_auto_download: bool = False,
+    strip_dot_leaders: bool = False,
 ) -> tuple[str, int, int, str]:
     """Extract text from a page range of ``pdf_path``.
+
+    Pass ``pages_limit=None`` (or ``<= 0``) to read all pages from ``start_index``
+    through the end of the PDF.
 
     Returns ``(text, pages_read, total_pages, backend)`` where ``backend`` is
     ``"pymupdf"``, ``"pymupdf+ocria-nano"``, or ``"pypdf"``. Raises
@@ -512,7 +528,7 @@ def extract_pdf_text(
     """
     path = Path(pdf_path)
     start_idx = max(0, int(start_index))
-    limit = max(1, int(pages_limit))
+    limit = None if (pages_limit is None or int(pages_limit) <= 0) else int(pages_limit)
 
     fitz = _import_fitz()
     if fitz is not None:
@@ -521,11 +537,22 @@ def extract_pdf_text(
             total_pages = _fitz_page_count(doc)
             if start_idx >= total_pages:
                 return "", 0, total_pages, "pymupdf"
-            end_idx = min(total_pages, start_idx + limit)
+            end_idx = (
+                total_pages if limit is None else min(total_pages, start_idx + limit)
+            )
             parts: list[str] = []
             used_ocr = False
             for idx in range(start_idx, end_idx):
-                page = _fitz_get_page(doc, idx)
+                try:
+                    page = _fitz_get_page(doc, idx)
+                except Exception:
+                    logger.debug(
+                        "Failed loading PyMuPDF page %d of %s; skipping page",
+                        idx + 1,
+                        path,
+                        exc_info=True,
+                    )
+                    continue
                 chunk = _extract_fitz_page_text(
                     page, fallback_blocks_words=fallback_blocks_words
                 )
@@ -542,6 +569,10 @@ def extract_pdf_text(
                         used_ocr = True
                 if dehyphenate:
                     chunk = dehyphenate_pdf_text(chunk)
+                if strip_dot_leaders:
+                    chunk = normalize_pdf_text(
+                        chunk, preserve_paragraphs=True, strip_dot_leaders=True
+                    )
                 parts.append(chunk)
             return (
                 join_separator.join(parts),
@@ -560,12 +591,16 @@ def extract_pdf_text(
     total_pages = len(reader.pages)
     if start_idx >= total_pages:
         return "", 0, total_pages, "pypdf"
-    end_idx = min(total_pages, start_idx + limit)
+    end_idx = total_pages if limit is None else min(total_pages, start_idx + limit)
     parts = []
     for idx in range(start_idx, end_idx):
         chunk = _extract_pypdf_page_text(reader.pages[idx])
         if dehyphenate:
             chunk = dehyphenate_pdf_text(chunk)
+        if strip_dot_leaders:
+            chunk = normalize_pdf_text(
+                chunk, preserve_paragraphs=True, strip_dot_leaders=True
+            )
         parts.append(chunk)
     return (
         join_separator.join(parts),
@@ -817,8 +852,11 @@ def extract_pdf_outline(pdf_path: Path | str) -> list[dict[str, object]]:
 
 def is_section_heading_candidate(line: str) -> bool:
     """Return True if a single line looks like a real document section heading."""
-    text = " ".join(str(line or "").split()).strip()
+    text = " ".join(expand_pdf_ligatures(str(line or "")).split()).strip()
     if len(text) < 3 or len(text) > 140:
+        return False
+    # Reject Table-of-Contents lines with dot/ellipsis leaders (e.g. "1. Intro ..... 4").
+    if _TOC_DOT_LEADER_RE.search(text):
         return False
     if text.endswith(".") and len(text.split()) > 5:
         return False

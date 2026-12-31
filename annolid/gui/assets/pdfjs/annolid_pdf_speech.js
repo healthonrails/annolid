@@ -43,6 +43,25 @@
   const WORD_TOKEN_RE = /[A-Za-z0-9\u00c0-\u024f\u0370-\u03ff\u0400-\u04ff\u0590-\u05ff\u0600-\u06ff\u0900-\u097f\u0e00-\u0e7f]+(?:[-'\u2019][A-Za-z0-9\u00c0-\u024f\u0370-\u03ff\u0400-\u04ff\u0590-\u05ff\u0600-\u06ff\u0900-\u097f\u0e00-\u0e7f]+)*|[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]/g;
   const PRINTABLE_LETTER_OR_DIGIT_RE = /[A-Za-z0-9\u00c0-\u024f\u0370-\u03ff\u0400-\u04ff\u0590-\u05ff\u0600-\u06ff\u0900-\u097f\u0e00-\u0e7f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]/;
   const BAD_GLYPH_RE = /[\ufffd\ue000-\uf8ff\x00-\x08\x0b\x0c\x0e-\x1f]/;
+  const PDF_LIGATURES = {
+    "\ufb00": "ff",
+    "\ufb01": "fi",
+    "\ufb02": "fl",
+    "\ufb03": "ffi",
+    "\ufb04": "ffl",
+    "\ufb05": "st",
+    "\ufb06": "st",
+  };
+  const PDF_LIGATURE_RE = /[\ufb00-\ufb06]/g;
+  const ZERO_WIDTH_RE = /[\u200b\u200c\u200d\u2060\ufeff]/g;
+  const SPACED_DOT_LEADER_RE = /(?:\.\s+){2,}\./g;
+  const CONSECUTIVE_DOTS_RE = /\.{2,}/g;
+  const UNICODE_DOT_LEADER_RE = /(?:[…⋯⋮·•‧․‥]\s*){2,}|[…⋯⋮]+/g;
+  const DECORATIVE_RULE_RE = /[_\-=~*─━═▪▫■□●○]{3,}/g;
+  const SPACED_DECORATIVE_RULE_RE = /(^|[^A-Za-z0-9])(?:[_\-=~*─━═]\s+){2,}[_\-=~*─━═](?=$|[^A-Za-z0-9])/g;
+  const INLINE_HYPHEN_WRAP_RE = /([A-Za-z]{2,})[-\u2010\u2011\u2012\u2013]\s+([a-z]{2,})/g;
+  const CLOSER_SPACE_RE = /([.!?。！？])\s+([”’"'\)\]\}）】》」』〉])/g;
+  const TOC_LINE_LEADER_RE = /\.{3,}|(?:\.\s+){2,}\.|[…⋯⋮·•‧․‥]{3,}|(?:[…·•]\s+){2,}[…·•]/;
 
   function isCjkChar(ch) {
     return !!(ch && CJK_LEAD_RE.test(ch));
@@ -69,13 +88,87 @@
     return !!(ch && /^[0-9]$/.test(ch));
   }
 
+  function expandPdfLigatures(text) {
+    const raw = String(text || "");
+    if (!raw) return "";
+    return raw
+      .replace(PDF_LIGATURE_RE, (ch) => PDF_LIGATURES[ch] || ch)
+      .replace(ZERO_WIDTH_RE, "");
+  }
+
+  function stripSpeechFillerRuns(text) {
+    let cleaned = String(text || "");
+    if (!cleaned) return "";
+    cleaned = cleaned.replace(SPACED_DOT_LEADER_RE, " ");
+    cleaned = cleaned.replace(CONSECUTIVE_DOTS_RE, " ");
+    cleaned = cleaned.replace(UNICODE_DOT_LEADER_RE, " ");
+    cleaned = cleaned.replace(DECORATIVE_RULE_RE, " ");
+    cleaned = cleaned.replace(SPACED_DECORATIVE_RULE_RE, "$1 ");
+    return cleaned;
+  }
+
+  function isSpeakableText(text) {
+    const cleaned = String(text || "").trim();
+    if (!cleaned) return false;
+    return PRINTABLE_LETTER_OR_DIGIT_RE.test(cleaned);
+  }
+
   function normalizeText(text) {
-    return String(text || "")
+    return expandPdfLigatures(text)
       .replace(/\u00ad/g, "")
       .replace(/\u00a0/g, " ")
       .replace(/\u2029/g, " ")
       .replace(/\s+/g, " ")
       .trim();
+  }
+
+  function cleanTextForSpeech(text, stripFillers) {
+    let cleaned = expandPdfLigatures(text)
+      .replace(/\u00ad/g, "")
+      .replace(/\u00a0/g, " ")
+      .replace(/\u2029/g, " ");
+    if (stripFillers !== false) {
+      cleaned = stripSpeechFillerRuns(cleaned);
+    }
+    cleaned = cleaned.replace(INLINE_HYPHEN_WRAP_RE, "$1$2");
+    cleaned = cleaned.replace(CLOSER_SPACE_RE, "$1$2");
+    return cleaned.replace(/\s+/g, " ").trim();
+  }
+
+  function isSpacedDotLeaderAt(text, dotIndex) {
+    if (!text || dotIndex < 0 || dotIndex >= text.length || text[dotIndex] !== ".") {
+      return false;
+    }
+    let dots = 1;
+    let pos = dotIndex - 1;
+    while (pos >= 0) {
+      let ws = 0;
+      while (pos >= 0 && /\s/.test(text[pos])) {
+        pos--;
+        ws++;
+      }
+      if (ws > 0 && pos >= 0 && text[pos] === ".") {
+        dots += 1;
+        pos--;
+        continue;
+      }
+      break;
+    }
+    pos = dotIndex + 1;
+    while (pos < text.length) {
+      let ws = 0;
+      while (pos < text.length && /\s/.test(text[pos])) {
+        pos++;
+        ws++;
+      }
+      if (ws > 0 && pos < text.length && text[pos] === ".") {
+        dots += 1;
+        pos++;
+        continue;
+      }
+      break;
+    }
+    return dots >= 3;
   }
 
   function joinTextSegments(prevText, nextText) {
@@ -135,7 +228,7 @@
     return Math.sqrt(sum / arr.length);
   }
 
-  function isNonBreakingPeriod(text, dotIndex) {
+  function isNonBreakingPeriod(text, dotIndex, sentenceStart) {
     if (!text || dotIndex < 0 || dotIndex >= text.length || text[dotIndex] !== ".") {
       return false;
     }
@@ -145,6 +238,26 @@
     // Decimals & version numbers: 3.14, 0.05, v1.2.3
     if (isDigit(prev) && isDigit(next)) return true;
     if (isDigit(next) && (!prev || !isAsciiAlnum(prev))) return true;
+
+    // Numbered heading / list prefix at the start of a line or sentence (e.g. "1. Introduction")
+    if (isDigit(prev) && (!next || /\s/.test(next))) {
+      let numStart = dotIndex - 1;
+      while (numStart > 0 && (isDigit(text[numStart - 1]) || text[numStart - 1] === ".")) {
+        numStart--;
+      }
+      const base = Math.max(0, parseInt(sentenceStart || 0, 10) || 0);
+      const prefixBefore = text.slice(base, numStart);
+      if ((!prefixBefore || prefixBefore.endsWith("\n") || /^\s+$/.test(prefixBefore)) && (dotIndex - numStart <= 8)) {
+        let probeHeading = dotIndex + 1;
+        while (probeHeading < text.length && /\s/.test(text[probeHeading])) probeHeading++;
+        if (probeHeading < text.length && isAsciiAlpha(text[probeHeading])) {
+          return true;
+        }
+      }
+    }
+
+    // Spaced dot leaders (". . . .") must not break TOC lines into single-dot chunks.
+    if (isSpacedDotLeaderAt(text, dotIndex)) return true;
 
     // Inline dotted identifiers / URLs / filenames: example.org, file.pdf
     if (isAsciiAlnum(prev) && isAsciiAlnum(next)) return true;
@@ -214,17 +327,21 @@
     for (let i = 0; i < n; i++) {
       const ch = s[i];
       if (!SENTENCE_END.has(ch)) continue;
-      if (ch === "." && isNonBreakingPeriod(s, i)) continue;
+      if (ch === "." && isNonBreakingPeriod(s, i, start)) continue;
 
       let end = i + 1;
       while (end < n && SENTENCE_END.has(s[end])) end++;
       const punctEnd = end;
 
-      // Ellipsis followed by lowercase continuation stays inside the sentence.
+      // Consecutive dot runs ("....", "...") should not break TOC lines
+      // ("Chapter 1 ...... 12") or mid-sentence ellipses ("Wait... really?").
       if (punctEnd - i >= 2 && /^\.+$/.test(s.slice(i, punctEnd))) {
         let probeEll = punctEnd;
         while (probeEll < n && /\s/.test(s[probeEll])) probeEll++;
-        if (probeEll < n && /^[a-z]$/.test(s[probeEll])) {
+        if (
+          (punctEnd - i >= 4) ||
+          (probeEll < n && (/^[a-z0-9]$/.test(s[probeEll])))
+        ) {
           i = punctEnd - 1;
           continue;
         }
@@ -546,7 +663,7 @@
     return sortedWithMeta.concat(withoutMeta).map((a) => a.idx);
   }
 
-  function splitParagraphEntriesIntoSentences(spanEntries, pageNum) {
+  function splitParagraphEntriesIntoSentences(spanEntries, pageNum, stripFillers) {
     const entries = Array.isArray(spanEntries) ? spanEntries : [];
     if (!entries.length) return [];
 
@@ -560,8 +677,9 @@
       startOffset: s.rawStart,
       endOffset: s.rawEnd,
     }));
-    const normalizedFull = normalizeText(combined);
-    if (!normalizedFull) return [];
+    const shouldStrip = stripFillers !== false;
+    const normalizedFull = cleanTextForSpeech(combined, shouldStrip);
+    if (!normalizedFull || !isSpeakableText(normalizedFull)) return [];
 
     const ranges = splitTextIntoSentenceRanges(combined);
     if (!ranges.length) {
@@ -577,8 +695,8 @@
     for (let r = 0; r < ranges.length; r++) {
       const sStart = ranges[r][0];
       const sEnd = ranges[r][1];
-      const segText = normalizeText(combined.slice(sStart, sEnd));
-      if (!segText) continue;
+      const segText = cleanTextForSpeech(combined.slice(sStart, sEnd), shouldStrip);
+      if (!segText || !isSpeakableText(segText)) continue;
       const spanSlices = mapRangeToSpanSlices(sStart, sEnd);
       const groupSpans = spanSlices.map((sl) => sl.idx);
       sentences.push({
@@ -590,12 +708,14 @@
     }
 
     if (!sentences.length) {
-      return [{
-        text: normalizedFull,
-        spans: allSpans,
-        spanSlices: fullSlices,
-        pageNum: resolvedPageNum,
-      }];
+      return isSpeakableText(normalizedFull)
+        ? [{
+            text: normalizedFull,
+            spans: allSpans,
+            spanSlices: fullSlices,
+            pageNum: resolvedPageNum,
+          }]
+        : [];
     }
     return sentences;
   }
@@ -1093,8 +1213,8 @@
   }
 
   function scoreTextSimilarity(wantedRaw, candidateRaw) {
-    const wanted = normalizeText(wantedRaw || "").toLowerCase();
-    const cand = normalizeText(candidateRaw || "").toLowerCase();
+    const wanted = cleanTextForSpeech(wantedRaw || "", true).toLowerCase();
+    const cand = cleanTextForSpeech(candidateRaw || "", true).toLowerCase();
     if (!wanted || !cand) return 0;
     if (cand === wanted) return 1.0;
     if (cand.indexOf(wanted) >= 0 || wanted.indexOf(cand) >= 0) {
@@ -1333,7 +1453,7 @@
       let best = null;
       let bestOverlap = 0;
       let bestDist = Infinity;
-      const scanStart = Math.max(0, lines.length - 8);
+      const scanStart = Math.max(0, lines.length - 24);
       for (let i = lines.length - 1; i >= scanStart; i--) {
         const cand = lines[i];
         if (!cand) continue;
@@ -1449,6 +1569,247 @@
     );
   }
 
+  function _mergeXClusters(items, minGap) {
+    if (!items || !items.length) return [];
+    const sorted = items.slice().sort((a, b) => (a.x0 - b.x0) || (a.x1 - b.x1));
+    const clusters = [];
+    for (let i = 0; i < sorted.length; i++) {
+      const it = sorted[i];
+      if (!clusters.length || (it.x0 - clusters[clusters.length - 1].x1) >= minGap) {
+        clusters.push({ x0: it.x0, x1: it.x1, members: [it.idx] });
+      } else {
+        const last = clusters[clusters.length - 1];
+        last.members.push(it.idx);
+        if (it.x1 > last.x1) last.x1 = it.x1;
+      }
+    }
+    return clusters.map((c) => c.members);
+  }
+
+  function _xyCutOrderBboxes(boxes, indices, yIncreasesDown, depth, maxDepth) {
+    const down = yIncreasesDown !== false;
+    const idxs = Array.isArray(indices) ? indices.slice() : [];
+    const d = depth || 0;
+    const limit = maxDepth || 8;
+    const sortVertical = (arr) => arr.sort((a, b) => {
+      const ya = down ? boxes[a].y0 : -boxes[a].y1;
+      const yb = down ? boxes[b].y0 : -boxes[b].y1;
+      if (Math.abs(ya - yb) > 1e-4) return ya - yb;
+      return boxes[a].x0 - boxes[b].x0;
+    });
+    if (idxs.length <= 1 || d >= limit) {
+      return sortVertical(idxs);
+    }
+
+    let rx0 = Infinity, rx1 = -Infinity;
+    for (let i = 0; i < idxs.length; i++) {
+      const b = boxes[idxs[i]];
+      if (b.x0 < rx0) rx0 = b.x0;
+      if (b.x1 > rx1) rx1 = b.x1;
+    }
+    const rw = Math.max(1e-6, rx1 - rx0);
+
+    // 1) Separate wide spanning blocks (titles, full-width figures/tables) into horizontal bands.
+    const spanningThresh = rw * 0.62;
+    const wideIdxs = [];
+    const narrowIdxs = [];
+    for (let i = 0; i < idxs.length; i++) {
+      const id = idxs[i];
+      if ((boxes[id].x1 - boxes[id].x0) >= spanningThresh) wideIdxs.push(id);
+      else narrowIdxs.push(id);
+    }
+    if (wideIdxs.length && narrowIdxs.length >= 2) {
+      sortVertical(wideIdxs);
+      const bands = [];
+      let remaining = narrowIdxs.slice();
+      for (let w = 0; w < wideIdxs.length; w++) {
+        const wId = wideIdxs[w];
+        const wb = boxes[wId];
+        const wh = Math.max(1e-6, wb.y1 - wb.y0);
+        const above = [];
+        const later = [];
+        for (let j = 0; j < remaining.length; j++) {
+          const nId = remaining[j];
+          const nb = boxes[nId];
+          const nyMid = 0.5 * (nb.y0 + nb.y1);
+          const isAbove = down
+            ? (nyMid < wb.y0 + 0.25 * wh)
+            : (nyMid > wb.y1 - 0.25 * wh);
+          if (isAbove) above.push(nId);
+          else later.push(nId);
+        }
+        if (above.length) bands.push({ kind: "region", members: above });
+        bands.push({ kind: "wide", members: [wId] });
+        remaining = later;
+      }
+      if (remaining.length) bands.push({ kind: "region", members: remaining });
+      if (bands.length > 1) {
+        const out = [];
+        for (let b = 0; b < bands.length; b++) {
+          const grp = bands[b];
+          if (grp.kind === "wide" || grp.members.length <= 1) {
+            for (let k = 0; k < grp.members.length; k++) out.push(grp.members[k]);
+          } else {
+            const sub = _xyCutOrderBboxes(boxes, grp.members, down, d + 1, limit);
+            for (let k = 0; k < sub.length; k++) out.push(sub[k]);
+          }
+        }
+        return out;
+      }
+    }
+
+    // 2) Detect clean multi-column vertical gutters (supports 2, 3, or N columns).
+    const minGutter = Math.max(0.014 * rw, rw > 20 ? 8.0 : 0.012);
+    const insetCap = 0.008 * rw;
+    const xItems = [];
+    for (let i = 0; i < idxs.length; i++) {
+      const id = idxs[i];
+      const b = boxes[id];
+      const bw = Math.max(0, b.x1 - b.x0);
+      const inset = Math.min(bw * 0.04, insetCap);
+      xItems.push({ x0: b.x0 + inset, x1: Math.max(b.x0 + inset, b.x1 - inset), idx: id });
+    }
+    const clusters = _mergeXClusters(xItems, minGutter);
+    if (clusters.length >= 2) {
+      const ySpans = clusters.map((grp) => {
+        let y0 = Infinity, y1 = -Infinity;
+        for (let i = 0; i < grp.length; i++) {
+          const b = boxes[grp[i]];
+          if (b.y0 < y0) y0 = b.y0;
+          if (b.y1 > y1) y1 = b.y1;
+        }
+        return { y0, y1 };
+      });
+      let hasVerticalOverlap = false;
+      for (let a = 0; a < ySpans.length && !hasVerticalOverlap; a++) {
+        for (let b = a + 1; b < ySpans.length; b++) {
+          if (Math.min(ySpans[a].y1, ySpans[b].y1) - Math.max(ySpans[a].y0, ySpans[b].y0) > 0) {
+            hasVerticalOverlap = true;
+            break;
+          }
+        }
+      }
+      if (hasVerticalOverlap) {
+        const outCols = [];
+        for (let c = 0; c < clusters.length; c++) {
+          const sub = _xyCutOrderBboxes(boxes, clusters[c], down, d + 1, limit);
+          for (let k = 0; k < sub.length; k++) outCols.push(sub[k]);
+        }
+        return outCols;
+      }
+    }
+
+    return sortVertical(idxs);
+  }
+
+  function orderLayoutBlocksForReading(blocks, yIncreasesDown) {
+    const list = Array.isArray(blocks) ? blocks.slice() : [];
+    if (list.length <= 1) return list;
+    const down = yIncreasesDown !== false;
+    const headers = [];
+    const footers = [];
+    const footnotes = [];
+    const body = [];
+    for (let i = 0; i < list.length; i++) {
+      const blk = list[i];
+      const cls = String((blk && blk.layoutClass) || "").trim().toLowerCase();
+      if (cls === "pageheader") headers.push(blk);
+      else if (cls === "pagefooter") footers.push(blk);
+      else if (cls === "footnote") footnotes.push(blk);
+      else body.push(blk);
+    }
+    const orderBucket = (bucket) => {
+      if (bucket.length <= 1) return bucket;
+      const boxes = bucket.map((b) => ({
+        x0: Number(b.xMin != null ? b.xMin : 0),
+        y0: Number(b.yMin != null ? b.yMin : 0),
+        x1: Number(b.xMax != null ? b.xMax : 0),
+        y1: Number(b.yMax != null ? b.yMax : 0),
+      }));
+      const order = _xyCutOrderBboxes(boxes, bucket.map((_, idx) => idx), down, 0, 8);
+      return order.map((idx) => bucket[idx]);
+    };
+    return orderBucket(headers)
+      .concat(orderBucket(body))
+      .concat(orderBucket(footnotes))
+      .concat(orderBucket(footers));
+  }
+
+  function attachOcrLayoutToDomEntries(domEntries, ocrPayload, pageWidth, pageHeight) {
+    const entries = Array.isArray(domEntries) ? domEntries : [];
+    if (!entries.length || !ocrPayload || typeof ocrPayload !== "object") return entries;
+    const pw = Math.max(1, Number(pageWidth) || 1);
+    const ph = Math.max(1, Number(pageHeight) || 1);
+
+    const blocks = Array.isArray(ocrPayload.layoutBlocks) && ocrPayload.layoutBlocks.length
+      ? ocrPayload.layoutBlocks
+      : [];
+    const lines = Array.isArray(ocrPayload.lines) ? ocrPayload.lines : [];
+    const targets = [];
+    if (blocks.length) {
+      for (let i = 0; i < blocks.length; i++) {
+        const b = blocks[i];
+        if (!b || !Array.isArray(b.bbox) || b.bbox.length < 4) continue;
+        targets.push({
+          blockId: b.blockId != null ? Number(b.blockId) : i,
+          layoutClass: String(b.layoutClass || ""),
+          x0: Number(b.bbox[0]),
+          y0: Number(b.bbox[1]),
+          x1: Number(b.bbox[2]),
+          y1: Number(b.bbox[3]),
+        });
+      }
+    } else {
+      for (let i = 0; i < lines.length; i++) {
+        const ln = lines[i];
+        if (!ln || !Array.isArray(ln.bbox) || ln.bbox.length < 4) continue;
+        targets.push({
+          blockId: ln.blockId != null ? Number(ln.blockId) : i,
+          layoutClass: String(ln.layoutClass || ""),
+          x0: Number(ln.bbox[0]),
+          y0: Number(ln.bbox[1]),
+          x1: Number(ln.bbox[2]),
+          y1: Number(ln.bbox[3]),
+        });
+      }
+    }
+    if (!targets.length) return entries;
+
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      if (!e || e.ocrBlockId != null) continue;
+      const nx0 = (Number(e.x) || 0) / pw;
+      const ny0 = (Number(e.y) || 0) / ph;
+      const nx1 = ((Number(e.x) || 0) + Math.max(1, Number(e.w) || 0)) / pw;
+      const ny1 = ((Number(e.y) || 0) + Math.max(1, Number(e.h) || 0)) / ph;
+      const cx = 0.5 * (nx0 + nx1);
+      const cy = 0.5 * (ny0 + ny1);
+      const eArea = Math.max(1e-7, (nx1 - nx0) * (ny1 - ny0));
+
+      let best = null;
+      let bestScore = 0;
+      for (let t = 0; t < targets.length; t++) {
+        const tb = targets[t];
+        const ix = Math.max(0, Math.min(nx1, tb.x1) - Math.max(nx0, tb.x0));
+        const iy = Math.max(0, Math.min(ny1, tb.y1) - Math.max(ny0, tb.y0));
+        const inter = ix * iy;
+        const containsCenter = (cx >= tb.x0 - 0.004 && cx <= tb.x1 + 0.004 && cy >= tb.y0 - 0.004 && cy <= tb.y1 + 0.004);
+        const score = (inter / eArea) + (containsCenter ? 0.5 : 0);
+        if (score > bestScore) {
+          bestScore = score;
+          best = tb;
+        }
+      }
+      if (best && bestScore >= 0.25) {
+        e.ocrBlockId = best.blockId;
+        if (best.layoutClass && !e.layoutClass) {
+          e.layoutClass = best.layoutClass;
+        }
+      }
+    }
+    return entries;
+  }
+
   function groupLinesIntoColumns(lines, pageWidth, yIncreasesDown) {
     const down = yIncreasesDown !== false;
     const list = Array.isArray(lines)
@@ -1465,6 +1826,152 @@
       _lineHeight,
       down,
     );
+
+    // 0) Layout-block fast path: when most lines carry OCRia LayoutNet / layout block IDs,
+    //    preserve block cohesion and order blocks via multi-column XY-Cut!
+    let withBlockCount = 0;
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].ocrBlockId != null && Number.isInteger(Number(list[i].ocrBlockId))) {
+        withBlockCount += 1;
+      }
+    }
+    if (withBlockCount >= Math.max(2, Math.ceil(list.length * 0.6))) {
+      const blockMap = new Map();
+      const orphanLines = [];
+      for (let i = 0; i < list.length; i++) {
+        const ln = list[i];
+        if (ln.ocrBlockId != null && Number.isInteger(Number(ln.ocrBlockId))) {
+          const key = Number(ln.ocrBlockId);
+          if (!blockMap.has(key)) blockMap.set(key, []);
+          blockMap.get(key).push(ln);
+        } else {
+          orphanLines.push(ln);
+        }
+      }
+      const blockObjects = [];
+      blockMap.forEach((blkLines, blkId) => {
+        const sortedBlk = sortLines(blkLines);
+        let xMin = Infinity, yMin = Infinity, xMax = -Infinity, yMax = -Infinity;
+        let layoutClass = "";
+        for (let i = 0; i < sortedBlk.length; i++) {
+          const l = sortedBlk[i];
+          const lx0 = isFinite(l.xMin) ? l.xMin : 0;
+          const lx1 = isFinite(l.xMax) ? l.xMax : lx0;
+          const ly0 = isFinite(l.yMin) ? l.yMin : _lineYCenter(l);
+          const ly1 = isFinite(l.yMax) ? l.yMax : ly0 + _lineHeight(l);
+          if (lx0 < xMin) xMin = lx0;
+          if (lx1 > xMax) xMax = lx1;
+          if (ly0 < yMin) yMin = ly0;
+          if (ly1 > yMax) yMax = ly1;
+          if (!layoutClass && l.layoutClass) layoutClass = String(l.layoutClass);
+        }
+        blockObjects.push({ blockId: blkId, xMin, yMin, xMax, yMax, layoutClass, lines: sortedBlk });
+      });
+      for (let i = 0; i < orphanLines.length; i++) {
+        const l = orphanLines[i];
+        const lx0 = isFinite(l.xMin) ? l.xMin : 0;
+        const lx1 = isFinite(l.xMax) ? l.xMax : lx0;
+        const ly0 = isFinite(l.yMin) ? l.yMin : _lineYCenter(l);
+        const ly1 = isFinite(l.yMax) ? l.yMax : ly0 + _lineHeight(l);
+        blockObjects.push({
+          blockId: -1 - i,
+          xMin: lx0,
+          yMin: ly0,
+          xMax: lx1,
+          yMax: ly1,
+          layoutClass: String(l.layoutClass || ""),
+          lines: [l],
+        });
+      }
+      const orderedBlocks = orderLayoutBlocksForReading(blockObjects, down);
+      return orderedBlocks.map((b) => b.lines);
+    }
+
+    // 1) Multi-column & spanning-band XY-Cut for native lines (handles 2-col, 3-col,
+    //    and papers with mid-page full-width figures/tables cleanly).
+    if (list.length >= 6) {
+      const lineBoxes = list.map((l) => {
+        const x0 = isFinite(l.xMin) ? l.xMin : 0;
+        const x1 = isFinite(l.xMax) ? l.xMax : x0;
+        const y0 = isFinite(l.yMin) ? l.yMin : _lineYCenter(l);
+        const y1 = isFinite(l.yMax) ? l.yMax : y0 + Math.max(1, _lineHeight(l));
+        return { x0, y0, x1, y1 };
+      });
+      // Detect clean 3+ columns or mid-page spanning bands via horizontal gutter projection.
+      const narrow = [];
+      const wide = [];
+      for (let i = 0; i < list.length; i++) {
+        if ((lineBoxes[i].x1 - lineBoxes[i].x0) >= pw * 0.62) wide.push(i);
+        else narrow.push(i);
+      }
+      if (narrow.length >= 4) {
+        const minGutter = Math.max(12, pw * 0.02);
+        const xItems = narrow.map((i) => ({
+          x0: lineBoxes[i].x0 + Math.min((lineBoxes[i].x1 - lineBoxes[i].x0) * 0.04, pw * 0.008),
+          x1: lineBoxes[i].x1 - Math.min((lineBoxes[i].x1 - lineBoxes[i].x0) * 0.04, pw * 0.008),
+          idx: i,
+        }));
+        const clusters = _mergeXClusters(xItems, minGutter);
+        const meaningfulCols = clusters.filter((c) => c.length >= 2);
+        if (meaningfulCols.length >= 2) {
+          // Verify vertical overlap between at least two columns so indented prose isn't split.
+          const ySpans = meaningfulCols.map((grp) => ({
+            y0: Math.min.apply(null, grp.map((i) => lineBoxes[i].y0)),
+            y1: Math.max.apply(null, grp.map((i) => lineBoxes[i].y1)),
+          }));
+          let overlapCols = false;
+          for (let a = 0; a < ySpans.length && !overlapCols; a++) {
+            for (let b = a + 1; b < ySpans.length; b++) {
+              if (Math.min(ySpans[a].y1, ySpans[b].y1) - Math.max(ySpans[a].y0, ySpans[b].y0) > 0) {
+                overlapCols = true;
+                break;
+              }
+            }
+          }
+          if (overlapCols) {
+            // Partition into bands around any wide spanning elements, then order each band's columns.
+            const wideSorted = wide.slice().sort((a, b) => (
+              down ? (lineBoxes[a].y0 - lineBoxes[b].y0) : (lineBoxes[b].y1 - lineBoxes[a].y1)
+            ));
+            const groups = [];
+            let remNarrow = narrow.slice();
+            const emitBandCols = (bandIdxs) => {
+              if (!bandIdxs.length) return;
+              const bxItems = bandIdxs.map((i) => ({
+                x0: lineBoxes[i].x0 + Math.min((lineBoxes[i].x1 - lineBoxes[i].x0) * 0.04, pw * 0.008),
+                x1: lineBoxes[i].x1 - Math.min((lineBoxes[i].x1 - lineBoxes[i].x0) * 0.04, pw * 0.008),
+                idx: i,
+              }));
+              const bClusters = _mergeXClusters(bxItems, minGutter);
+              for (let c = 0; c < bClusters.length; c++) {
+                groups.push(sortLines(bClusters[c].map((i) => list[i])));
+              }
+            };
+            for (let w = 0; w < wideSorted.length; w++) {
+              const wId = wideSorted[w];
+              const wb = lineBoxes[wId];
+              const wh = Math.max(1e-6, wb.y1 - wb.y0);
+              const above = [];
+              const later = [];
+              for (let j = 0; j < remNarrow.length; j++) {
+                const nId = remNarrow[j];
+                const nyMid = 0.5 * (lineBoxes[nId].y0 + lineBoxes[nId].y1);
+                const isAbove = down ? (nyMid < wb.y0 + 0.25 * wh) : (nyMid > wb.y1 - 0.25 * wh);
+                if (isAbove) above.push(nId);
+                else later.push(nId);
+              }
+              emitBandCols(above);
+              groups.push([list[wId]]);
+              remNarrow = later;
+            }
+            emitBandCols(remNarrow);
+            if (groups.length >= 2) {
+              return groups;
+            }
+          }
+        }
+      }
+    }
 
     const usable = list.filter((l) => {
       const w = _lineWidth(l);
@@ -1702,12 +2209,19 @@
         indentShift >= Math.max(10, refLineH * 0.9) &&
         gap >= -2
       );
+      // Keep Table of Contents entries (with dot leaders) as individual paragraphs
+      // so each chapter/section highlights and speaks cleanly instead of merging.
+      const tocLeaderBreak = (
+        TOC_LINE_LEADER_RE.test(current.text || "") ||
+        TOC_LINE_LEADER_RE.test(lineText || "")
+      );
 
       if (
         disjointSameRow ||
         ocrBlockChanged ||
         layoutClassChanged ||
         headingScaleBreak ||
+        tocLeaderBreak ||
         gap > gapLimit ||
         looksLikeNewIndentedPara
       ) {
@@ -1808,7 +2322,7 @@
       const r = rows[idx];
       let best = null;
       let bestDist = Infinity;
-      const scanStart = Math.max(0, lines.length - 8);
+      const scanStart = Math.max(0, lines.length - 24);
       for (let i = lines.length - 1; i >= scanStart; i--) {
         const cand = lines[i];
         const dist = Math.abs(r.yCenter - cand.yCenter);
@@ -1922,6 +2436,10 @@
   const api = {
     isCjkChar,
     isCjkLike,
+    expandPdfLigatures,
+    stripSpeechFillerRuns,
+    isSpeakableText,
+    cleanTextForSpeech,
     normalizeText,
     joinTextSegments,
     mergeHyphenated,
@@ -1941,6 +2459,8 @@
     scoreTextSimilarity,
     buildLinesFromDomEntries,
     groupLinesIntoColumns,
+    orderLayoutBlocksForReading,
+    attachOcrLayoutToDomEntries,
     linesToParagraphs,
     extractLinesFromTextContent,
     orderLinesForReading,

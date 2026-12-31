@@ -12,6 +12,7 @@ from annolid.gui.widgets.pdf_viewer_bridge import _SpeakToken
 from annolid.services.speech_highlighting import (
     analyze_audio_speech_segments,
     chunk_speech_text,
+    is_speakable_text,
     normalize_speech_text,
 )
 from annolid.utils.audio_playback import play_audio_buffer
@@ -37,6 +38,7 @@ class _SpeakTextTask(QtCore.QRunnable):
         tts_settings: Dict[str, object],
         chunks: Optional[list[str]] = None,
         token: Optional[_SpeakToken] = None,
+        strip_fillers: bool = True,
     ) -> None:
         super().__init__()
         self.widget = widget
@@ -44,12 +46,13 @@ class _SpeakTextTask(QtCore.QRunnable):
         self.tts_settings = tts_settings
         self.chunks = chunks
         self.token = token
+        self.strip_fillers = bool(strip_fillers)
 
     def run(self) -> None:  # pragma: no cover - involves audio
         session_id = int(getattr(self.token, "session_id", 0) or 0)
         try:
-            text = normalize_speech_text(self.text)
-            if not text:
+            text = normalize_speech_text(self.text, strip_fillers=self.strip_fillers)
+            if not text or not is_speakable_text(text):
                 return
             engine = (
                 str(self.tts_settings.get("engine", "kokoro") or "kokoro")
@@ -58,15 +61,22 @@ class _SpeakTextTask(QtCore.QRunnable):
             )
             max_chars = 600 if engine == "neutts" else 420
             if self.chunks:
-                raw_chunks = [normalize_speech_text(c) for c in self.chunks]
+                raw_chunks = [
+                    normalize_speech_text(c, strip_fillers=self.strip_fillers)
+                    for c in self.chunks
+                ]
                 indexed_chunks = [
                     (orig_idx, chunk)
                     for orig_idx, chunk in enumerate(raw_chunks)
-                    if chunk
+                    if chunk and is_speakable_text(chunk)
                 ]
             else:
                 split = self._chunk_text(text, max_chars=max_chars)
-                indexed_chunks = list(enumerate(split))
+                indexed_chunks = [
+                    (orig_idx, chunk)
+                    for orig_idx, chunk in enumerate(split)
+                    if chunk and is_speakable_text(chunk)
+                ]
             if not indexed_chunks:
                 return
 
@@ -113,14 +123,29 @@ class _SpeakTextTask(QtCore.QRunnable):
                     pass
 
             try:
-                from annolid.agents.tts_router import synthesize_tts
+                from annolid.agents import tts_router
+
+                synthesize_tts = tts_router.synthesize_tts
+                get_last_tts_error = getattr(
+                    tts_router, "get_last_tts_error", lambda: ""
+                )
 
                 def synthesize(
                     chunk: str,
-                ) -> tuple[object, int, int, list[tuple[int, int]]]:
+                ) -> Optional[tuple[object, int, int, list[tuple[int, int]]]]:
+                    if not is_speakable_text(chunk):
+                        return None
                     audio_data = synthesize_tts(chunk, self.tts_settings)
                     if not audio_data:
-                        raise RuntimeError("No audio returned by TTS engine")
+                        detail = str(get_last_tts_error() or "").strip()
+                        if detail:
+                            raise RuntimeError(detail)
+                        logger.debug(
+                            "Skipping non-voiced TTS chunk (%d chars): %r",
+                            len(chunk),
+                            chunk[:60],
+                        )
+                        return None
                     samples, sample_rate = audio_data
                     duration_ms = 0
                     try:
@@ -150,18 +175,18 @@ class _SpeakTextTask(QtCore.QRunnable):
                     for pos, (orig_idx, _chunk_text) in enumerate(indexed_chunks):
                         if cancelled():
                             return
-                        samples, sample_rate, duration_ms, speech_segments = (
-                            current_future.result()
-                        )
+                        result = current_future.result()
                         next_future = None
                         if pos + 1 < len(indexed_chunks):
                             next_future = executor.submit(
                                 synthesize, indexed_chunks[pos + 1][1]
                             )
-                        notify_chunk(orig_idx, duration_ms, speech_segments)
-                        if cancelled():
-                            return
-                        play_audio_buffer(samples, sample_rate, blocking=True)
+                        if result is not None:
+                            samples, sample_rate, duration_ms, speech_segments = result
+                            notify_chunk(orig_idx, duration_ms, speech_segments)
+                            if cancelled():
+                                return
+                            play_audio_buffer(samples, sample_rate, blocking=True)
                         if next_future is None:
                             break
                         current_future = next_future

@@ -183,6 +183,25 @@ _CJK_LIKE_RE = re.compile(
     r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af"
     r"，。！？、；：“”‘’（）《》「」『』]"
 )
+_PDF_LIGATURE_TABLE = str.maketrans(
+    {
+        "\ufb00": "ff",
+        "\ufb01": "fi",
+        "\ufb02": "fl",
+        "\ufb03": "ffi",
+        "\ufb04": "ffl",
+        "\ufb05": "st",
+        "\ufb06": "st",
+    }
+)
+_ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff]")
+# TOC dot leaders ("........", ". . . ."), ellipsis/middle-dot runs, and decorative rules.
+_SPACED_DOT_LEADER_RE = re.compile(r"(?:\.\s+){2,}\.")
+_CONSECUTIVE_DOTS_RE = re.compile(r"\.{2,}")
+_UNICODE_DOT_LEADER_RE = re.compile(r"(?:[…⋯⋮·•‧․‥]\s*){2,}|[…⋯⋮]+")
+_DECORATIVE_RULE_RE = re.compile(
+    r"[_\-=~*─━═▪▫■□●○]{3,}|(?<![A-Za-z0-9])(?:[_\-=~*─━═]\s+){2,}[_\-=~*─━═](?![A-Za-z0-9])"
+)
 _INLINE_HYPHEN_WRAP_RE = re.compile(
     r"([A-Za-z]{2,})[-\u2010\u2011\u2012\u2013]\s+([a-z]{2,})"
 )
@@ -227,14 +246,82 @@ class TimedHighlightUnit:
     is_keyword: bool = False
 
 
-def normalize_speech_text(text: str) -> str:
+def expand_pdf_ligatures(text: str) -> str:
+    """Expand common PDF typographic ligatures and strip zero-width artifacts."""
+    raw = str(text or "")
+    if not raw:
+        return ""
+    return _ZERO_WIDTH_RE.sub("", raw.translate(_PDF_LIGATURE_TABLE))
+
+
+def strip_speech_filler_runs(text: str) -> str:
+    """Remove dot leaders (``....``, ``. . . .``) and decorative divider runs.
+
+    Preserves single sentence-ending periods, decimal numbers (``3.14``),
+    abbreviations (``Fig. 1``, ``et al.``), and normal hyphenated compounds
+    (``non-linear``).
+    """
+    cleaned = str(text or "")
+    if not cleaned:
+        return ""
+    cleaned = _SPACED_DOT_LEADER_RE.sub(" ", cleaned)
+    cleaned = _CONSECUTIVE_DOTS_RE.sub(" ", cleaned)
+    cleaned = _UNICODE_DOT_LEADER_RE.sub(" ", cleaned)
+    cleaned = _DECORATIVE_RULE_RE.sub(" ", cleaned)
+    return cleaned
+
+
+def is_speakable_text(text: str) -> bool:
+    """Return True if ``text`` contains at least one speakable letter or digit."""
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return False
+    return any(ch.isalnum() for ch in cleaned)
+
+
+def normalize_speech_text(text: str, *, strip_fillers: bool = True) -> str:
     """Normalize PDF/DOM text for clean TTS synthesis without losing natural cadence."""
-    cleaned = str(text or "").replace("\u2029", "\n").replace("\u00ad", "")
+    cleaned = expand_pdf_ligatures(str(text or ""))
+    cleaned = cleaned.replace("\u2029", "\n").replace("\u00ad", "")
     cleaned = cleaned.replace("\u00a0", " ")
+    if strip_fillers:
+        cleaned = strip_speech_filler_runs(cleaned)
     cleaned = _INLINE_HYPHEN_WRAP_RE.sub(r"\1\2", cleaned)
     cleaned = _CLOSER_SPACE_RE.sub(r"\1\2", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return cleaned
+
+
+def _is_spaced_dot_leader_at(text: str, dot_index: int) -> bool:
+    """Return True if ``text[dot_index] == '.'`` belongs to a spaced dot leader (``. . .``)."""
+    n = len(text)
+    if dot_index < 0 or dot_index >= n or text[dot_index] != ".":
+        return False
+    # Count adjacent standalone dots separated solely by whitespace.
+    dots = 1
+    pos = dot_index - 1
+    while pos >= 0:
+        ws = 0
+        while pos >= 0 and text[pos].isspace():
+            pos -= 1
+            ws += 1
+        if ws > 0 and pos >= 0 and text[pos] == ".":
+            dots += 1
+            pos -= 1
+            continue
+        break
+    pos = dot_index + 1
+    while pos < n:
+        ws = 0
+        while pos < n and text[pos].isspace():
+            pos += 1
+            ws += 1
+        if ws > 0 and pos < n and text[pos] == ".":
+            dots += 1
+            pos += 1
+            continue
+        break
+    return dots >= 3
 
 
 def _is_cjk_char(ch: str) -> bool:
@@ -245,7 +332,7 @@ def _is_narration_lead(ch: str) -> bool:
     return _is_cjk_char(ch) or ch in {"（", "【", "“", "‘"}
 
 
-def _is_non_breaking_period(text: str, dot_index: int) -> bool:
+def _is_non_breaking_period(text: str, dot_index: int, sentence_start: int = 0) -> bool:
     """Return True if ``text[dot_index] == '.'`` should NOT end a sentence."""
     if dot_index < 0 or dot_index >= len(text) or text[dot_index] != ".":
         return False
@@ -259,6 +346,27 @@ def _is_non_breaking_period(text: str, dot_index: int) -> bool:
 
     # Leading decimal like .05
     if next_ch.isdigit() and (not prev_ch or not prev_ch.isalnum()):
+        return True
+
+    # Numbered heading / list prefix at the start of a line or sentence (e.g. "1. Introduction")
+    if prev_ch.isdigit() and (not next_ch or next_ch.isspace()):
+        num_start = dot_index - 1
+        while num_start > 0 and (
+            text[num_start - 1].isdigit() or text[num_start - 1] == "."
+        ):
+            num_start -= 1
+        prefix_before = text[sentence_start:num_start]
+        if (
+            not prefix_before or prefix_before.endswith("\n") or prefix_before.isspace()
+        ) and (dot_index - num_start <= 8):
+            probe_heading = dot_index + 1
+            while probe_heading < len(text) and text[probe_heading].isspace():
+                probe_heading += 1
+            if probe_heading < len(text) and text[probe_heading].isalpha():
+                return True
+
+    # Spaced dot leaders (". . . .") must not shatter TOC lines into single-dot chunks.
+    if _is_spaced_dot_leader_at(text, dot_index):
         return True
 
     # Domain names, file extensions, inline dotted identifiers: example.org/a.pdf
@@ -361,7 +469,7 @@ def split_text_into_sentence_ranges(text: str) -> list[tuple[int, int]]:
             i += 1
             continue
 
-        if ch == "." and _is_non_breaking_period(s, i):
+        if ch == "." and _is_non_breaking_period(s, i, sentence_start=start):
             i += 1
             continue
 
@@ -371,12 +479,15 @@ def split_text_into_sentence_ranges(text: str) -> list[tuple[int, int]]:
             end += 1
         punct_end = end
 
-        # Ellipsis ("..." followed by lowercase word) usually continues the sentence.
+        # Consecutive dot runs ("....", "...") should not break TOC lines
+        # ("Chapter 1 ...... 12") or mid-sentence ellipses ("Wait... really?").
         if punct_end - i >= 2 and all(c == "." for c in s[i:punct_end]):
             probe_ell = punct_end
             while probe_ell < n and s[probe_ell].isspace():
                 probe_ell += 1
-            if probe_ell < n and s[probe_ell].islower():
+            if (punct_end - i >= 4) or (
+                probe_ell < n and (s[probe_ell].islower() or s[probe_ell].isdigit())
+            ):
                 i = punct_end
                 continue
 
@@ -426,13 +537,13 @@ def split_text_into_sentence_ranges(text: str) -> list[tuple[int, int]]:
 
 
 def split_text_into_sentences(text: str) -> list[str]:
-    """Return normalized sentences extracted from ``text``."""
+    """Return normalized speakable sentences extracted from ``text``."""
     raw = str(text or "")
     ranges = split_text_into_sentence_ranges(raw)
     sentences: list[str] = []
     for start, end in ranges:
         seg = normalize_speech_text(raw[start:end])
-        if seg:
+        if seg and is_speakable_text(seg):
             sentences.append(seg)
     return sentences
 
@@ -441,17 +552,19 @@ def chunk_speech_text(text: str, *, max_chars: int = 420) -> list[str]:
     """Split text into TTS-friendly chunks without cutting words in half."""
     limit = max(40, int(max_chars))
     cleaned = normalize_speech_text(text)
-    if not cleaned:
+    if not cleaned or not is_speakable_text(cleaned):
         return []
     sentences = split_text_into_sentences(cleaned) or [cleaned]
 
     chunks: list[str] = []
     for sentence in sentences:
+        if not is_speakable_text(sentence):
+            continue
         if len(sentence) <= limit:
             chunks.append(sentence)
             continue
         chunks.extend(_split_long_sentence(sentence, limit))
-    return [c for c in chunks if c]
+    return [c for c in chunks if c and is_speakable_text(c)]
 
 
 def _split_long_sentence(sentence: str, max_chars: int) -> list[str]:
@@ -487,9 +600,10 @@ def group_web_spans_into_sentences(
     """
     paired: list[tuple[int, str]] = []
     for raw_text, raw_idx in zip(texts, indices):
-        cleaned = str(raw_text or "").replace("\u00ad", "").replace("\u00a0", " ")
+        cleaned = expand_pdf_ligatures(str(raw_text or ""))
+        cleaned = cleaned.replace("\u00ad", "").replace("\u00a0", " ")
         cleaned = re.sub(r"\s+", " ", cleaned).strip()
-        if not cleaned:
+        if not cleaned or not strip_speech_filler_runs(cleaned).strip():
             continue
         try:
             idx = int(raw_idx)
@@ -522,13 +636,17 @@ def group_web_spans_into_sentences(
     if not ranges:
         all_indices = [idx for idx, _ in paired]
         sentence = normalize_speech_text(combined)
-        return ([all_indices], [sentence], span_text_map) if sentence else ([], [], {})
+        return (
+            ([all_indices], [sentence], span_text_map)
+            if sentence and is_speakable_text(sentence)
+            else ([], [], {})
+        )
 
     groups: list[list[int]] = []
     sentences: list[str] = []
     for start, end in ranges:
         sentence = normalize_speech_text(combined[start:end])
-        if not sentence:
+        if not sentence or not is_speakable_text(sentence):
             continue
         group = [
             idx for idx, p_start, p_end in parts if p_end > start and p_start < end
@@ -1263,12 +1381,15 @@ __all__ = [
     "build_word_timing_schedule",
     "chunk_speech_text",
     "downsample_weighted_units",
+    "expand_pdf_ligatures",
     "extract_auto_keywords",
     "extract_word_tokens",
     "find_keyword_spans",
     "group_web_spans_into_sentences",
+    "is_speakable_text",
     "normalize_speech_text",
     "parse_keywords",
     "split_text_into_sentence_ranges",
     "split_text_into_sentences",
+    "strip_speech_filler_runs",
 ]

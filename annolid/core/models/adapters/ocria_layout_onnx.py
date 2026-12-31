@@ -689,6 +689,183 @@ def _decode_single_grid(
     )
 
 
+def _merge_x_intervals(
+    intervals: Sequence[tuple[float, float, int]],
+    min_gap: float,
+) -> list[list[int]]:
+    """Group item indices into disjoint vertical columns separated by >= ``min_gap``."""
+    if not intervals:
+        return []
+    ordered = sorted(intervals, key=lambda item: (item[0], item[1]))
+    clusters: list[tuple[float, float, list[int]]] = []
+    for x0, x1, idx in ordered:
+        if not clusters or (x0 - clusters[-1][1]) >= min_gap:
+            clusters.append((x0, x1, [idx]))
+        else:
+            prev_x0, prev_x1, members = clusters[-1]
+            members.append(idx)
+            clusters[-1] = (prev_x0, max(prev_x1, x1), members)
+    return [members for _, _, members in clusters]
+
+
+def _xy_cut_order_indices(
+    bboxes: Sequence[tuple[float, float, float, float]],
+    indices: Sequence[int],
+    *,
+    depth: int = 0,
+    max_depth: int = 8,
+) -> list[int]:
+    """Order 2D bounding boxes in natural multi-column reading order via XY-Cut.
+
+    Handles 1-column, 2-column, 3-column, and mixed spanning-header/figure +
+    multi-column layouts cleanly without interleaving across columns.
+    """
+    idxs = list(indices)
+    if len(idxs) <= 1 or depth >= max_depth:
+        idxs.sort(key=lambda i: (bboxes[i][1], bboxes[i][0]))
+        return idxs
+
+    rx0 = min(bboxes[i][0] for i in idxs)
+    rx1 = max(bboxes[i][2] for i in idxs)
+    rw = max(1e-6, rx1 - rx0)
+
+    # 1) Identify wide spanning blocks (e.g. Title, Abstract, full-width Figure/Table)
+    #    only when narrower column-like blocks also coexist in this region.
+    spanning_thresh = rw * 0.62
+    wide_idxs = [i for i in idxs if (bboxes[i][2] - bboxes[i][0]) >= spanning_thresh]
+    narrow_idxs = [i for i in idxs if (bboxes[i][2] - bboxes[i][0]) < spanning_thresh]
+
+    if wide_idxs and len(narrow_idxs) >= 2:
+        # Sort spanning elements top-to-bottom and partition narrow elements into
+        # horizontal bands strictly above / between / below them.
+        wide_sorted = sorted(wide_idxs, key=lambda i: (bboxes[i][1], bboxes[i][0]))
+        bands: list[tuple[str, list[int]]] = []
+        remaining = list(narrow_idxs)
+        for w_idx in wide_sorted:
+            wy0, wy1 = bboxes[w_idx][1], bboxes[w_idx][3]
+            wh = max(1e-6, wy1 - wy0)
+            above: list[int] = []
+            later: list[int] = []
+            for n_idx in remaining:
+                ny_mid = 0.5 * (bboxes[n_idx][1] + bboxes[n_idx][3])
+                if ny_mid < wy0 + 0.25 * wh:
+                    above.append(n_idx)
+                else:
+                    later.append(n_idx)
+            if above:
+                bands.append(("region", above))
+            bands.append(("wide", [w_idx]))
+            remaining = later
+        if remaining:
+            bands.append(("region", remaining))
+
+        # Only accept the horizontal band split if it actually made progress.
+        if len(bands) > 1:
+            ordered_out: list[int] = []
+            for kind, members in bands:
+                if kind == "wide" or len(members) <= 1:
+                    ordered_out.extend(members)
+                else:
+                    ordered_out.extend(
+                        _xy_cut_order_indices(
+                            bboxes, members, depth=depth + 1, max_depth=max_depth
+                        )
+                    )
+            return ordered_out
+
+    # 2) Detect clean vertical column gutters (supports 2, 3, or N columns).
+    min_gutter = max(0.014 * rw, 6.0 if rw > 20.0 else 0.012)
+    inset_cap = 0.008 * rw
+    x_intervals: list[tuple[float, float, int]] = []
+    for i in idxs:
+        bx0, _, bx1, _ = bboxes[i]
+        bw = max(0.0, bx1 - bx0)
+        inset = min(bw * 0.04, inset_cap)
+        x_intervals.append((bx0 + inset, max(bx0 + inset, bx1 - inset), i))
+
+    col_clusters = _merge_x_intervals(x_intervals, min_gutter)
+    if len(col_clusters) >= 2:
+        # Verify columns actually overlap vertically (not just indented single-column lines).
+        col_y_spans = [
+            (
+                min(bboxes[i][1] for i in grp),
+                max(bboxes[i][3] for i in grp),
+            )
+            for grp in col_clusters
+        ]
+        has_vertical_overlap = False
+        for a in range(len(col_y_spans)):
+            for b in range(a + 1, len(col_y_spans)):
+                ov = min(col_y_spans[a][1], col_y_spans[b][1]) - max(
+                    col_y_spans[a][0], col_y_spans[b][0]
+                )
+                if ov > 0.0:
+                    has_vertical_overlap = True
+                    break
+            if has_vertical_overlap:
+                break
+        if has_vertical_overlap:
+            ordered_cols: list[int] = []
+            for grp in col_clusters:
+                ordered_cols.extend(
+                    _xy_cut_order_indices(
+                        bboxes, grp, depth=depth + 1, max_depth=max_depth
+                    )
+                )
+            return ordered_cols
+
+    # 3) Fallback: clean top-to-bottom, left-to-right within the column/region.
+    idxs.sort(key=lambda i: (bboxes[i][1], bboxes[i][0]))
+    return idxs
+
+
+def order_layout_blocks_for_reading(
+    blocks: Sequence[OCRLayoutBlock],
+) -> list[OCRLayoutBlock]:
+    """Sort ``OCRLayoutBlock`` items in multi-column academic reading order.
+
+    Places ``PageHeader`` first, orders body/title/table/caption blocks via
+    recursive XY-Cut (preserving 2-column, 3-column, and spanning bands),
+    defers ``Footnote`` blocks cleanly after body columns, and places
+    ``PageFooter`` last.
+    """
+    items = list(blocks)
+    if len(items) <= 1:
+        return items
+
+    headers: list[OCRLayoutBlock] = []
+    footers: list[OCRLayoutBlock] = []
+    footnotes: list[OCRLayoutBlock] = []
+    body: list[OCRLayoutBlock] = []
+    for blk in items:
+        cls = str(blk.layout_class or "").strip().lower()
+        if cls == "pageheader":
+            headers.append(blk)
+        elif cls == "pagefooter":
+            footers.append(blk)
+        elif cls == "footnote":
+            footnotes.append(blk)
+        else:
+            body.append(blk)
+
+    headers.sort(key=lambda b: (b.bbox[1], b.bbox[0]))
+    footers.sort(key=lambda b: (b.bbox[1], b.bbox[0]))
+
+    ordered_body = body
+    if len(body) > 1:
+        body_boxes = [b.bbox for b in body]
+        order = _xy_cut_order_indices(body_boxes, list(range(len(body))))
+        ordered_body = [body[i] for i in order]
+
+    ordered_footnotes = footnotes
+    if len(footnotes) > 1:
+        fn_boxes = [b.bbox for b in footnotes]
+        fn_order = _xy_cut_order_indices(fn_boxes, list(range(len(footnotes))))
+        ordered_footnotes = [footnotes[i] for i in fn_order]
+
+    return [*headers, *ordered_body, *ordered_footnotes, *footers]
+
+
 def decode_layout_blocks(
     lines: Sequence[OCRLine],
     cls_logits: np.ndarray,
@@ -741,7 +918,7 @@ def decode_layout_blocks(
                 line_indices=tuple(ordered),
             )
         )
-    blocks.sort(key=lambda b: (b.bbox[1], b.bbox[0]))
+    blocks = order_layout_blocks_for_reading(blocks)
     return line_classes, blocks
 
 
@@ -855,4 +1032,5 @@ __all__ = [
     "decode_layout_blocks",
     "decode_tables",
     "detect_ruling_lines",
+    "order_layout_blocks_for_reading",
 ]
