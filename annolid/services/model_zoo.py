@@ -187,6 +187,12 @@ def _infer_backend_and_task(path: Path) -> tuple[str, str]:
         return "videomt", "video_object_segmentation"
     if "groundingdino" in lower:
         return "grounding_dino", "object_detection"
+    if (
+        "countgd" in lower
+        or "countgd" in full_lower
+        or "checkpoint_best_regular" in lower
+    ):
+        return "countgd", "object_detection"
     if "efficientvit" in lower or "sam" in lower:
         return "efficientvit_sam", "instance_segmentation"
     if "fastpose" in lower or "fast_pose" in lower:

@@ -42,11 +42,7 @@ from .bertwarper import (
 from .transformer import build_transformer
 from .utils import MLP, ContrastiveEmbed
 
-from .matcher import build_matcher
 import numpy as np
-import matplotlib.pyplot as plt
-from matplotlib.patches import Rectangle
-from ...groundingdino.util.visualizer import renorm
 
 
 def numpy_2_cv2(np_img):
@@ -61,6 +57,9 @@ def numpy_2_cv2(np_img):
 
 
 def vis_exemps(image, exemp, f_name):
+    import matplotlib.pyplot as plt
+    from matplotlib.patches import Rectangle
+
     plt.imshow(image)
     plt.gca().add_patch(
         Rectangle(
@@ -454,12 +453,19 @@ class GroundingDINO(nn.Module):
 
         if not cropped:
             features, poss = self.backbone(samples)
-            features_exemp, _ = self.backbone(exemplar_images)
-            combined_features = self.combine_features(features_exemp)
-            # Get visual exemplar tokens.
-            bs = len(exemplars)
-            num_exemplars = exemplars[0].shape[0]
+            bs = len(exemplars) if exemplars else 0
+            num_exemplars = exemplars[0].shape[0] if bs > 0 else 0
             if num_exemplars > 0:
+                if exemplar_images is None or exemplar_images is samples:
+                    features_exemp = features
+                else:
+                    if isinstance(exemplar_images, (list, torch.Tensor)):
+                        exemplar_images = nested_tensor_from_tensor_list(
+                            exemplar_images
+                        )
+                    features_exemp, _ = self.backbone(exemplar_images)
+                combined_features = self.combine_features(features_exemp)
+                # Get visual exemplar tokens.
                 exemplar_tokens = (
                     roi_align(
                         combined_features,
@@ -511,6 +517,8 @@ class GroundingDINO(nn.Module):
                         (exemp[3] - start_y) * scale_y,
                     ]
                 )
+
+                from ...groundingdino.util.visualizer import renorm
 
                 vis_exemps(
                     renorm(exemp_imgs[-1].cpu()).permute(1, 2, 0).numpy(),
@@ -1124,7 +1132,6 @@ class PostProcess(nn.Module):
 
 @MODULE_BUILD_FUNCS.registe_with_name(module_name="groundingdino")
 def build_groundingdino(args):
-    device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
     backbone = build_backbone(args)
     transformer = build_transformer(args)
 
@@ -1155,6 +1162,12 @@ def build_groundingdino(args):
         max_text_len=args.max_text_len,
     )
 
+    if getattr(args, "inference_only", False):
+        return model, None, None
+
+    from .matcher import build_matcher
+
+    device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
     matcher = build_matcher(args)
 
     # prepare weight dict

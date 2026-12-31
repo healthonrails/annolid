@@ -5,6 +5,8 @@
 # Licensed under the Apache License, Version 2.0 [see LICENSE for details]
 # ------------------------------------------------------------------------
 
+import inspect
+
 import torch
 from torch import nn
 from transformers.modeling_outputs import BaseModelOutputWithPoolingAndCrossAttentions
@@ -20,9 +22,23 @@ class BertModelWarper(nn.Module):
         self.encoder = bert_model.encoder
         self.pooler = bert_model.pooler
 
-        self.get_extended_attention_mask = bert_model.get_extended_attention_mask
-        self.invert_attention_mask = bert_model.invert_attention_mask
-        self.get_head_mask = bert_model.get_head_mask
+        self.get_extended_attention_mask = getattr(
+            bert_model, "get_extended_attention_mask", None
+        )
+        self.invert_attention_mask = getattr(bert_model, "invert_attention_mask", None)
+        self.get_head_mask = getattr(bert_model, "get_head_mask", None)
+        try:
+            self._embeddings_params = set(
+                inspect.signature(self.embeddings.forward).parameters
+            )
+        except (TypeError, ValueError):
+            self._embeddings_params = set()
+        try:
+            self._encoder_params = set(
+                inspect.signature(self.encoder.forward).parameters
+            )
+        except (TypeError, ValueError):
+            self._encoder_params = set()
 
     def forward(
         self,
@@ -63,16 +79,18 @@ class BertModelWarper(nn.Module):
         output_attentions = (
             output_attentions
             if output_attentions is not None
-            else self.config.output_attentions
+            else getattr(self.config, "output_attentions", False)
         )
         output_hidden_states = (
             output_hidden_states
             if output_hidden_states is not None
-            else self.config.output_hidden_states
+            else getattr(self.config, "output_hidden_states", False)
         )
-        return_dict = (
-            return_dict if return_dict is not None else self.config.use_return_dict
-        )
+        if return_dict is None:
+            if hasattr(self.config, "return_dict"):
+                return_dict = self.config.return_dict
+            else:
+                return_dict = getattr(self.config, "use_return_dict", True)
 
         if self.config.is_decoder:
             use_cache = use_cache if use_cache is not None else self.config.use_cache
@@ -106,11 +124,36 @@ class BertModelWarper(nn.Module):
         if token_type_ids is None:
             token_type_ids = torch.zeros(input_shape, dtype=torch.long, device=device)
 
+        # Prepare embeddings first so we know target dtype for additive attention masks
+        emb_kwargs = {
+            "input_ids": input_ids,
+            "position_ids": position_ids,
+            "token_type_ids": token_type_ids,
+            "inputs_embeds": inputs_embeds,
+        }
+        if "past_key_values_length" in self._embeddings_params:
+            emb_kwargs["past_key_values_length"] = past_key_values_length
+        elif "cache_length" in self._embeddings_params:
+            emb_kwargs["cache_length"] = past_key_values_length
+        embedding_output = self.embeddings(**emb_kwargs)
+
         # We can provide a self-attention mask of dimensions [batch_size, from_seq_length, to_seq_length]
         # ourselves in which case we just need to make it broadcastable to all heads.
-        extended_attention_mask: torch.Tensor = self.get_extended_attention_mask(
-            attention_mask, input_shape, device
-        )
+        if self.get_extended_attention_mask is not None:
+            extended_attention_mask: torch.Tensor = self.get_extended_attention_mask(
+                attention_mask, input_shape, device
+            )
+        else:
+            dtype = embedding_output.dtype
+            if attention_mask.dim() == 3:
+                extended_attention_mask = attention_mask[:, None, :, :]
+            elif attention_mask.dim() == 2:
+                extended_attention_mask = attention_mask[:, None, None, :]
+            else:
+                extended_attention_mask = attention_mask
+            extended_attention_mask = (
+                1.0 - extended_attention_mask.to(dtype=dtype)
+            ) * torch.finfo(dtype).min
 
         # If a 2D or 3D attention mask is provided for the cross-attention
         # we need to make broadcastable to [batch_size, num_heads, seq_length, seq_length]
@@ -121,41 +164,47 @@ class BertModelWarper(nn.Module):
             encoder_hidden_shape = (encoder_batch_size, encoder_sequence_length)
             if encoder_attention_mask is None:
                 encoder_attention_mask = torch.ones(encoder_hidden_shape, device=device)
-            encoder_extended_attention_mask = self.invert_attention_mask(
-                encoder_attention_mask
-            )
+            if self.invert_attention_mask is not None:
+                encoder_extended_attention_mask = self.invert_attention_mask(
+                    encoder_attention_mask
+                )
+            else:
+                dtype = embedding_output.dtype
+                if encoder_attention_mask.dim() == 3:
+                    enc_mask = encoder_attention_mask[:, None, :, :]
+                elif encoder_attention_mask.dim() == 2:
+                    enc_mask = encoder_attention_mask[:, None, None, :]
+                else:
+                    enc_mask = encoder_attention_mask
+                encoder_extended_attention_mask = (
+                    1.0 - enc_mask.to(dtype=dtype)
+                ) * torch.finfo(dtype).min
         else:
             encoder_extended_attention_mask = None
-        # if os.environ.get('IPDB_SHILONG_DEBUG', None) == 'INFO':
-        #     import ipdb; ipdb.set_trace()
 
-        # Prepare head mask if needed
-        # 1.0 in head_mask indicate we keep the head
-        # attention_probs has shape bsz x n_heads x N x N
-        # input head_mask has shape [num_heads] or [num_hidden_layers x num_heads]
-        # and head_mask is converted to shape [num_hidden_layers x batch x num_heads x seq_length x seq_length]
-        head_mask = self.get_head_mask(head_mask, self.config.num_hidden_layers)
+        enc_kwargs = {
+            "attention_mask": extended_attention_mask,
+            "encoder_hidden_states": encoder_hidden_states,
+            "encoder_attention_mask": encoder_extended_attention_mask,
+            "use_cache": use_cache,
+        }
+        if "head_mask" in self._encoder_params:
+            if self.get_head_mask is not None:
+                enc_kwargs["head_mask"] = self.get_head_mask(
+                    head_mask, self.config.num_hidden_layers
+                )
+            else:
+                enc_kwargs["head_mask"] = [None] * self.config.num_hidden_layers
+        if "past_key_values" in self._encoder_params:
+            enc_kwargs["past_key_values"] = past_key_values
+        if "output_attentions" in self._encoder_params:
+            enc_kwargs["output_attentions"] = output_attentions
+        if "output_hidden_states" in self._encoder_params:
+            enc_kwargs["output_hidden_states"] = output_hidden_states
+        if "return_dict" in self._encoder_params:
+            enc_kwargs["return_dict"] = return_dict
 
-        embedding_output = self.embeddings(
-            input_ids=input_ids,
-            position_ids=position_ids,
-            token_type_ids=token_type_ids,
-            inputs_embeds=inputs_embeds,
-            past_key_values_length=past_key_values_length,
-        )
-
-        encoder_outputs = self.encoder(
-            embedding_output,
-            attention_mask=extended_attention_mask,
-            head_mask=head_mask,
-            encoder_hidden_states=encoder_hidden_states,
-            encoder_attention_mask=encoder_extended_attention_mask,
-            past_key_values=past_key_values,
-            use_cache=use_cache,
-            output_attentions=output_attentions,
-            output_hidden_states=output_hidden_states,
-            return_dict=return_dict,
-        )
+        encoder_outputs = self.encoder(embedding_output, **enc_kwargs)
         sequence_output = encoder_outputs[0]
         pooled_output = (
             self.pooler(sequence_output) if self.pooler is not None else None
@@ -164,14 +213,28 @@ class BertModelWarper(nn.Module):
         if not return_dict:
             return (sequence_output, pooled_output) + encoder_outputs[1:]
 
-        return BaseModelOutputWithPoolingAndCrossAttentions(
-            last_hidden_state=sequence_output,
-            pooler_output=pooled_output,
-            past_key_values=encoder_outputs.past_key_values,
-            hidden_states=encoder_outputs.hidden_states,
-            attentions=encoder_outputs.attentions,
-            cross_attentions=encoder_outputs.cross_attentions,
-        )
+        output_kwargs = {
+            "last_hidden_state": sequence_output,
+            "pooler_output": pooled_output,
+        }
+        enc_hidden = getattr(encoder_outputs, "hidden_states", None)
+        if enc_hidden is not None:
+            output_kwargs["hidden_states"] = enc_hidden
+        enc_attns = getattr(encoder_outputs, "attentions", None)
+        if enc_attns is not None:
+            output_kwargs["attentions"] = enc_attns
+        enc_cross = getattr(encoder_outputs, "cross_attentions", None)
+        if enc_cross is not None:
+            output_kwargs["cross_attentions"] = enc_cross
+        if hasattr(encoder_outputs, "cache"):
+            enc_cache = encoder_outputs.cache
+            if enc_cache is not None:
+                output_kwargs["cache"] = enc_cache
+        elif hasattr(encoder_outputs, "past_key_values"):
+            enc_pkv = encoder_outputs.past_key_values
+            if enc_pkv is not None:
+                output_kwargs["past_key_values"] = enc_pkv
+        return BaseModelOutputWithPoolingAndCrossAttentions(**output_kwargs)
 
 
 class TextEncoderShell(nn.Module):
@@ -211,9 +274,14 @@ def generate_masks_with_special_tokens(tokenized, special_tokens_list, tokenizer
         .repeat(bs, 1, 1)
     )
     position_ids = torch.zeros((bs, num_token), device=input_ids.device)
+    previous_row = -1
     previous_col = 0
     for i in range(idxs.shape[0]):
         row, col = idxs[i]
+        row_i = int(row)
+        if row_i != previous_row:
+            previous_row = row_i
+            previous_col = 0
         if (col == 0) or (col == num_token - 1):
             attention_mask[row, col, col] = True
             position_ids[row, col] = 0
@@ -263,9 +331,14 @@ def generate_masks_with_special_tokens_and_transfer_map(
     )
     position_ids = torch.zeros((bs, num_token), device=input_ids.device)
     cate_to_token_mask_list = [[] for _ in range(bs)]
+    previous_row = -1
     previous_col = 0
     for i in range(idxs.shape[0]):
         row, col = idxs[i]
+        row_i = int(row)
+        if row_i != previous_row:
+            previous_row = row_i
+            previous_col = 0
         if (col == 0) or (col == num_token - 1):
             attention_mask[row, col, col] = True
             position_ids[row, col] = 0
@@ -283,6 +356,8 @@ def generate_masks_with_special_tokens_and_transfer_map(
 
     cate_to_token_mask_list = [
         torch.stack(cate_to_token_mask_listi, dim=0)
+        if cate_to_token_mask_listi
+        else torch.zeros((0, num_token), device=input_ids.device, dtype=torch.bool)
         for cate_to_token_mask_listi in cate_to_token_mask_list
     ]
 

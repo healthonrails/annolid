@@ -250,17 +250,19 @@
       "training_mode": "zero_shot",
       "recommended_imgsz": 800,
       "summary": "Multi-modal counting and detection checkpoint combining text prompts with optional visual exemplars for dense scenes such as multi-fly arenas, food pellets, pups, or repeated objects.",
-      "fine_tune_guide": "Toggle `Use CountGD` in the GUI Text Prompt toolbar and enter the target label (for example `drosophila` or `pellet`) to detect all instances at once.",
+      "fine_tune_guide": "Toggle `CountGD` in the GUI Text Prompt toolbar and enter the target label (for example `drosophila` or `pellet`)—or draw one or more exemplar rectangles—to detect all instances at once.",
       "artifacts": [
         {
           "file_name": "checkpoint_best_regular.pth",
           "url": "https://github.com/healthonrails/annolid/releases/download/v1.2.0/checkpoint_best_regular.pth",
           "size_mb": 1192.2,
+          "md5": "1492bfdd161ac1de471d0aafb32b174d",
           "source_type": "github_release",
           "relative_search_paths": [
+            "annolid/detector/countgd/checkpoint_best_regular.pth",
             "annolid/detector/countgd/checkpoints/checkpoint_best_regular.pth"
           ],
-          "note": "CountGD checkpoint hosted on Annolid v1.2.0 release."
+          "note": "Self-contained CountGD checkpoint (includes Swin-B + BERT weights) hosted on Annolid v1.2.0 release."
         }
       ],
       "preview_image": "docs/imgs/annolid_ui.png",

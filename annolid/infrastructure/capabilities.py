@@ -314,6 +314,29 @@ CAPABILITIES: dict[str, RuntimeCapability] = {
         docs_url=INSTALL_DOCS_URL,
         description="SAM3 promptable image and video segmentation runtime.",
     ),
+    "countgd": RuntimeCapability(
+        name="countgd",
+        title="CountGD Dense Object Counting",
+        category="models",
+        approx_download_mb=850,
+        dependencies=(
+            RuntimeDependency("torch", "torch>=2.5.0"),
+            RuntimeDependency("torchvision", "torchvision>=0.20.0"),
+            RuntimeDependency("transformers", "transformers>=4.45.1"),
+            RuntimeDependency("timm", "timm>=0.9.7"),
+        ),
+        package_specs=(
+            "torch>=2.5.0",
+            "torchvision>=0.20.0",
+            "transformers>=4.45.1",
+            "timm>=0.9.7",
+        ),
+        docs_url=INSTALL_DOCS_URL,
+        description=(
+            "CountGD multi-modal text and visual-exemplar dense counting "
+            "and open-vocabulary detection runtime."
+        ),
+    ),
     "yolo": RuntimeCapability(
         name="yolo",
         title="YOLO / YOLOE Detection & Pose",
