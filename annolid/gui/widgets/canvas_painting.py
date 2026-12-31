@@ -347,9 +347,17 @@ class CanvasPaintingMixin:
             has_pixmap = self.pixmap is not None and not self.pixmap.isNull()
             if has_pixmap:
                 p.drawPixmap(0, 0, self.pixmap)
+                draw_compare = getattr(
+                    self, "_draw_frame_compare_before_overlays", None
+                )
+                if callable(draw_compare):
+                    draw_compare(p)
 
             self.sam_mask.paint(p)
             self._draw_raster_overlays(p)
+            draw_frame_edits = getattr(self, "_draw_frame_edit_overlays", None)
+            if callable(draw_frame_edits):
+                draw_frame_edits(p)
             self._paint_crosshair(p, has_pixmap=has_pixmap)
 
             Shape.scale = self.scale

@@ -34,6 +34,7 @@ from annolid.gui.widgets.canvas_ai_prompts import (
     _release_anchored_qt_worker,
 )
 from annolid.gui.widgets.canvas_context_menu import build_canvas_context_menu
+from annolid.gui.widgets.canvas_frame_edit_mixin import CanvasFrameEditMixin
 from annolid.gui.widgets.canvas_interaction import (
     CURSOR_DEFAULT,
     CURSOR_DRAW,
@@ -95,6 +96,7 @@ _VALID_CREATE_MODES = frozenset(
 class Canvas(
     CanvasInteractionMixin,
     CanvasPaintingMixin,
+    CanvasFrameEditMixin,
     CanvasAiPromptMixin,
     CanvasOverlayMixin,
     SharedPolygonEditMixin,
@@ -110,6 +112,10 @@ class Canvas(
     edgeSelected = QtCore.Signal(bool)
     overlayLandmarkPairSelected = QtCore.Signal(str)
     behaviorOverlayChanged = QtCore.Signal()
+    editMaskChanged = QtCore.Signal()
+    editMaskToolChanged = QtCore.Signal(object)
+    editMaskBrushRadiusChanged = QtCore.Signal(int)
+    frameCompareSplitChanged = QtCore.Signal(float)
 
     CREATE, EDIT = 0, 1
 
@@ -254,6 +260,7 @@ class Canvas(
             show_behavior_overlay=show_behavior_overlay,
             behavior_overlay_position=behavior_overlay_position,
         )
+        self._init_frame_edit_state()
         self._patch_similarity_active = False
         self._patch_similarity_callback = None
         self._patch_similarity_pixmap = None
@@ -520,6 +527,8 @@ class Canvas(
         return self.mode == self.EDIT
 
     def setEditing(self, value=True):
+        if self.isEditMaskModeActive():
+            self.setEditMaskTool(None)
         self.mode = self.EDIT if value else self.CREATE
         if self.mode == self.EDIT:
             self.repaint()
@@ -1219,6 +1228,7 @@ class Canvas(
         self._clear_adjoining_source()
         self._clearSharedBoundaryReshape()
         self._patch_similarity_pixmap = None
+        self._reset_frame_edit_state()
         self._pca_map_pixmap = None
         self._depth_preview_pixmap = None
         self._flow_preview_pixmap = None

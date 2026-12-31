@@ -193,6 +193,9 @@ class AIChatManager(QtCore.QObject):
 
     def _on_dock_visibility_changed(self, visible: bool) -> None:
         if not visible and self._hid_unrelated_docks:
+            dock = self.ai_chat_dock
+            if dock is not None and not dock.isHidden():
+                return
             self._hid_unrelated_docks = False
             self.window.set_unrelated_docks_visible(True)
 

@@ -536,6 +536,85 @@ def _add_shape_operations_section(
         menu.addAction(sam3d_action)
 
 
+def _add_video_frame_edit_actions(menu: QtWidgets.QMenu, canvas, main_window) -> None:
+    """Append canvas video-frame editing actions powered by ByteDance/DreamLite2."""
+    if not hasattr(main_window, "openImageEditing"):
+        return
+    has_pixmap = bool(
+        getattr(canvas, "pixmap", None) is not None and not canvas.pixmap.isNull()
+    )
+    if not has_pixmap:
+        return
+
+    menu.addSeparator()
+    has_selected = bool(getattr(canvas, "selectedShapes", None))
+    has_mask = bool(
+        callable(getattr(canvas, "hasEditMask", None)) and canvas.hasEditMask()
+    )
+    if has_selected or has_mask:
+        edit_label = "Inpaint Selected Region (DreamLite2)…"
+        initial_mode = "inpaint"
+    else:
+        edit_label = "Edit Frame in Canvas (DreamLite2)…"
+        initial_mode = "image_to_image"
+
+    edit_action = QtWidgets.QAction(
+        canvas._icon("image_editing.svg"),
+        edit_label,
+        menu,
+    )
+    canvas._ensure_action_icon(
+        edit_action,
+        icon_filename="image_editing.svg",
+        fallback_standard=QtWidgets.QStyle.SP_FileDialogContentsView,
+    )
+    edit_action.triggered.connect(
+        lambda _checked=False, mode=initial_mode: main_window.openImageEditing(
+            initial_mode=mode
+        )
+    )
+    menu.addAction(edit_action)
+
+    if callable(getattr(canvas, "setEditMaskTool", None)):
+        mask_active = bool(
+            callable(getattr(canvas, "isEditMaskModeActive", None))
+            and canvas.isEditMaskModeActive()
+        )
+        brush_action = QtWidgets.QAction(
+            "Stop Edit Mask Brush" if mask_active else "Paint Edit Mask on Frame",
+            menu,
+        )
+        canvas._ensure_action_icon(
+            brush_action,
+            fallback_standard=QtWidgets.QStyle.SP_DialogApplyButton,
+        )
+        if mask_active:
+            brush_action.triggered.connect(lambda: canvas.setEditMaskTool(None))
+        else:
+            brush_action.triggered.connect(
+                lambda: main_window.openImageEditing(
+                    initial_mode="inpaint", enable_mask_brush=True
+                )
+            )
+        menu.addAction(brush_action)
+
+        if has_mask and callable(getattr(canvas, "clearEditMask", None)):
+            clear_mask_action = QtWidgets.QAction("Clear Painted Edit Mask", menu)
+            clear_mask_action.triggered.connect(lambda: canvas.clearEditMask())
+            menu.addAction(clear_mask_action)
+
+    has_edit_fn = getattr(main_window, "has_edited_video_frame", None)
+    revert_fn = getattr(main_window, "revert_canvas_frame_edit", None)
+    if callable(has_edit_fn) and callable(revert_fn) and has_edit_fn():
+        revert_action = QtWidgets.QAction("Revert Frame to Original", menu)
+        canvas._ensure_action_icon(
+            revert_action,
+            fallback_standard=QtWidgets.QStyle.SP_BrowserReload,
+        )
+        revert_action.triggered.connect(lambda: revert_fn())
+        menu.addAction(revert_action)
+
+
 def _add_negative_frame_action(menu: QtWidgets.QMenu, canvas, main_window) -> None:
     """Append negative-frame toggle action when supported by main_window."""
     if not hasattr(main_window, "toggleNegativeFrame"):
@@ -564,5 +643,6 @@ def build_canvas_context_menu(canvas, main_window) -> QtWidgets.QMenu:
     _add_draw_mode_sections(menu, canvas, main_window, actions)
     _add_sam3_session_actions(menu, canvas, main_window)
     _add_shape_operations_section(menu, canvas, main_window, actions)
+    _add_video_frame_edit_actions(menu, canvas, main_window)
     _add_negative_frame_action(menu, canvas, main_window)
     return menu

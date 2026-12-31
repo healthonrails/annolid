@@ -848,28 +848,46 @@ class AnnolidWindow(AnnolidWindowMixinBundle, AnnolidWindowBase):
     ) -> None:
         """Hide all docks except excluded ones for distraction-free viewing."""
         if not visible:
-            # Only save currently visible docks if we are hiding.
-            # Don't overwrite states if we're already in a "hidden" mode.
-            if not self._other_docks_states:
+            if getattr(self, "_hiding_unrelated_docks", False) or getattr(
+                self, "_restoring_unrelated_docks", False
+            ):
+                return
+            self._hiding_unrelated_docks = True
+            try:
+                # Only capture baseline states on the first hide so switching
+                # between focus docks (e.g. Annolid Bot -> Image Editing) keeps
+                # the user's original workspace restore snapshot intact.
+                save_baseline = not self._other_docks_states
                 for dock in self.findChildren(QtWidgets.QDockWidget):
                     if exclude and dock in exclude:
                         continue
                     if dock.isVisible():
-                        self._other_docks_states[dock] = True
+                        if save_baseline:
+                            self._other_docks_states[dock] = True
                         dock.hide()
+            finally:
+                self._hiding_unrelated_docks = False
         else:
+            # Ignore re-entrant restore fired synchronously while a sibling
+            # focus dock is actively hiding unrelated docks.
+            if getattr(self, "_hiding_unrelated_docks", False):
+                return
             # Restore previously hidden docks.
             restore_states = list(self._other_docks_states.items())
             # Clear first so re-entrant visibility changes can store fresh state
             # without being wiped after this restore pass.
             self._other_docks_states.clear()
-            for dock, was_visible in restore_states:
-                if was_visible:
-                    try:
-                        dock.show()
-                        dock.raise_()
-                    except (RuntimeError, Exception):
-                        continue
+            self._restoring_unrelated_docks = True
+            try:
+                for dock, was_visible in restore_states:
+                    if was_visible:
+                        try:
+                            dock.show()
+                            dock.raise_()
+                        except (RuntimeError, Exception):
+                            continue
+            finally:
+                self._restoring_unrelated_docks = False
 
 
 def _open_launch_target(win: AnnolidWindow, target: str) -> None:

@@ -443,6 +443,10 @@ class CanvasInteractionMixin:
         self.prevMovePoint = pos
         self.restoreCursor()
 
+        frame_edit_move = getattr(self, "_handle_frame_edit_mouse_move", None)
+        if callable(frame_edit_move) and frame_edit_move(ev, pos):
+            return
+
         # Drawing mode.
         if self.drawing():
             if self.createMode in ["ai_polygon", "ai_mask", "grounding_sam"]:
@@ -655,6 +659,9 @@ class CanvasInteractionMixin:
 
     def mousePressEvent(self, ev):
         pos = self.transformPos(event_pos_f(ev))
+        frame_edit_press = getattr(self, "_handle_frame_edit_mouse_press", None)
+        if callable(frame_edit_press) and frame_edit_press(ev, pos):
+            return
         if self._patch_similarity_active and ev.button() == QtCore.Qt.LeftButton:
             if not self.outOfPixmap(pos) and self._patch_similarity_callback:
                 try:
@@ -900,6 +907,9 @@ class CanvasInteractionMixin:
                 self.prevPoint = QtCore.QPointF(pos)
 
     def mouseReleaseEvent(self, ev):
+        frame_edit_release = getattr(self, "_handle_frame_edit_mouse_release", None)
+        if callable(frame_edit_release) and frame_edit_release(ev):
+            return
         if ev.button() == QtCore.Qt.RightButton:
             if self.createMode != "polygonSAM":
                 main_window = self.window()
@@ -1248,6 +1258,11 @@ class CanvasInteractionMixin:
             self.movingShape = True
 
     def keyPressEvent(self, ev):
+        if callable(
+            getattr(self, "_handle_frame_edit_key_press", None)
+        ) and self._handle_frame_edit_key_press(ev):
+            ev.accept()
+            return
         modifiers = ev.modifiers()
         key = ev.key()
         handled = False
