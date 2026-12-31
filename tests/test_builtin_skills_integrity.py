@@ -54,6 +54,9 @@ _NON_TOOL_PARAM_NAMES = frozenset(
 )
 
 
+_TOOL_NAME_HINT_RE = re.compile(r"\bdef\s+name\b|\bname\s*=")
+
+
 def _collect_registered_tool_names() -> set[str]:
     names: set[str] = set()
     roots = (
@@ -66,6 +69,8 @@ def _collect_registered_tool_names() -> set[str]:
             continue
         for py_path in sorted(root.rglob("*.py")):
             source = py_path.read_text(encoding="utf-8", errors="ignore")
+            if not _TOOL_NAME_HINT_RE.search(source):
+                continue
             try:
                 tree = ast.parse(source)
             except SyntaxError:

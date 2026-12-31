@@ -2255,7 +2255,7 @@ def test_qt_to_numpy_image_conversions_own_memory_and_preserve_rgb_on_temp_rvalu
         ):
             # Pass temporary rvalue QImage with zero caller reference retained.
             arr = converter(pixmap.toImage())
-            gc.collect()
+            gc.collect(0)
             # Allocate multi-MB buffer to exercise allocator page reuse before OpenCV read.
             _pressure = np.full((1024, 1024, 4), 0xAA, dtype=np.uint8)
             assert arr.flags["OWNDATA"] is True
@@ -2267,6 +2267,7 @@ def test_qt_to_numpy_image_conversions_own_memory_and_preserve_rgb_on_temp_rvalu
             resized = cv2.resize(arr, (320, 240))
             assert resized.shape == (240, 320, 3)
             del _pressure
+    gc.collect()
 
     gray16_fmt = getattr(QtGui.QImage, "Format_Grayscale16", None)
     if gray16_fmt is not None:

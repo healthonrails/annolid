@@ -129,6 +129,8 @@ def test_ci_workflow_runs_parallel_lint_environment_build_and_docs_jobs() -> Non
 
     build_runs = "\n".join(str(s.get("run") or "") for s in jobs["build"]["steps"])
     assert "pytest -o log_cli=false --durations=25" in build_runs
+    assert "pytest-xdist" in build_runs
+    assert "-n auto --dist loadfile" in build_runs
     assert "uv pip check" in build_runs
     assert 'uv pip install ".[sam3]"' in build_runs
     # Duplicate smoke rerun removed since those tests already run in base pytest.

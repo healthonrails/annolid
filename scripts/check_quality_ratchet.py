@@ -123,6 +123,32 @@ _REQUESTS_HTTP_METHODS = frozenset(
     {"get", "post", "put", "delete", "head", "patch", "request"}
 )
 _SAFE_YAML_LOADERS = frozenset({"SafeLoader", "CSafeLoader", "BaseLoader"})
+_IO_AND_SECURITY_CALL_NAMES = (
+    frozenset(
+        {
+            "open",
+            "write_text",
+            "read_text",
+            "load",
+            "loads",
+            "system",
+            "extractall",
+            "mktemp",
+            "urlopen",
+        }
+    )
+    | _REQUESTS_HTTP_METHODS
+)
+_WATCHED_CALL_NAMES = _IO_AND_SECURITY_CALL_NAMES | frozenset(
+    {
+        "QThread",
+        "get",
+        "set_grad_enabled",
+        "run",
+        "eval",
+        "exec",
+    }
+)
 
 
 def _is_text_write_mode_literal(value: object) -> str | None:
@@ -430,7 +456,13 @@ def _check_file(
         return violations
 
     # 1. Architecture & lean-install import boundaries.
-    if rel.startswith("annolid/gui/"):
+    is_gui = rel.startswith("annolid/gui/")
+    is_engine = rel.startswith("annolid/engine/")
+    is_infra = rel.startswith("annolid/infrastructure/")
+    is_domain = rel.startswith("annolid/domain/")
+    check_all_imports = is_gui or is_engine or is_infra or is_domain
+
+    if is_gui:
         for lineno, mod in _iter_top_level_imports(tree):
             hit = _matches_module(mod, FORBIDDEN_GUI_EAGER_TOP_LEVEL)
             if hit is not None:
@@ -442,58 +474,69 @@ def _check_file(
                         message=f"Forbidden eager top-level import {mod!r} in annolid/gui/.",
                     )
                 )
-        for lineno, mod in _iter_all_imports(tree):
-            if _matches_module(mod, ("annolid.interfaces",)) is not None:
-                violations.append(
-                    RatchetViolation(
-                        rule="gui_imports_interfaces",
-                        path=rel,
-                        line=lineno,
-                        message=f"Concrete GUI module must not import {mod!r}.",
-                    )
-                )
 
-    if rel.startswith("annolid/engine/"):
-        for lineno, mod in _iter_all_imports(tree):
-            if _matches_module(mod, ("annolid.interfaces",)) is not None:
-                violations.append(
-                    RatchetViolation(
-                        rule="engine_imports_interfaces",
-                        path=rel,
-                        line=lineno,
-                        message=f"Concrete engine/CLI module must not import {mod!r}.",
-                    )
-                )
+    has_shell_token = "shell" in source
+    is_safe_torch_loader = rel == "annolid/utils/safe_torch_load.py"
 
-    if rel.startswith("annolid/infrastructure/"):
-        for lineno, mod in _iter_all_imports(tree):
-            hit = _matches_module(mod, FORBIDDEN_INFRA_IMPORTS)
-            if hit is not None:
-                violations.append(
-                    RatchetViolation(
-                        rule="infrastructure_imports_gui",
-                        path=rel,
-                        line=lineno,
-                        message=f"Infrastructure module must not import GUI/Qt module {mod!r}.",
-                    )
-                )
-
-    if rel.startswith("annolid/domain/"):
-        for lineno, mod in _iter_all_imports(tree):
-            hit = _matches_module(mod, FORBIDDEN_DOMAIN_IMPORTS)
-            if hit is not None:
-                violations.append(
-                    RatchetViolation(
-                        rule="domain_layer_violation",
-                        path=rel,
-                        line=lineno,
-                        message=f"Domain module must stay framework-agnostic (imported {mod!r}).",
-                    )
-                )
-
-    # 2. AST structural, concurrency, and safety ratchets.
+    # 2. Single-pass AST structural, layer-import, concurrency, and safety ratchets.
     for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        node_type = type(node)
+        if check_all_imports and (
+            node_type is ast.Import or node_type is ast.ImportFrom
+        ):
+            if node_type is ast.Import:
+                mods = [alias.name for alias in node.names]
+            elif node.module:
+                mods = [node.module]
+            else:
+                mods = []
+            for mod in mods:
+                if is_gui and _matches_module(mod, ("annolid.interfaces",)) is not None:
+                    violations.append(
+                        RatchetViolation(
+                            rule="gui_imports_interfaces",
+                            path=rel,
+                            line=node.lineno,
+                            message=f"Concrete GUI module must not import {mod!r}.",
+                        )
+                    )
+                if (
+                    is_engine
+                    and _matches_module(mod, ("annolid.interfaces",)) is not None
+                ):
+                    violations.append(
+                        RatchetViolation(
+                            rule="engine_imports_interfaces",
+                            path=rel,
+                            line=node.lineno,
+                            message=f"Concrete engine/CLI module must not import {mod!r}.",
+                        )
+                    )
+                if (
+                    is_infra
+                    and _matches_module(mod, FORBIDDEN_INFRA_IMPORTS) is not None
+                ):
+                    violations.append(
+                        RatchetViolation(
+                            rule="infrastructure_imports_gui",
+                            path=rel,
+                            line=node.lineno,
+                            message=f"Infrastructure module must not import GUI/Qt module {mod!r}.",
+                        )
+                    )
+                if (
+                    is_domain
+                    and _matches_module(mod, FORBIDDEN_DOMAIN_IMPORTS) is not None
+                ):
+                    violations.append(
+                        RatchetViolation(
+                            rule="domain_layer_violation",
+                            path=rel,
+                            line=node.lineno,
+                            message=f"Domain module must stay framework-agnostic (imported {mod!r}).",
+                        )
+                    )
+        elif node_type is ast.FunctionDef or node_type is ast.AsyncFunctionDef:
             end_lineno = node.end_lineno or node.lineno
             span = end_lineno - node.lineno + 1
             if span >= max_function_loc:
@@ -508,22 +551,38 @@ def _check_file(
                         ),
                     )
                 )
-            for default_node in list(node.args.defaults) + [
-                d for d in node.args.kw_defaults if d is not None
-            ]:
-                if isinstance(default_node, (ast.List, ast.Dict, ast.Set)):
-                    violations.append(
-                        RatchetViolation(
-                            rule="mutable_default_arg",
-                            path=rel,
-                            line=default_node.lineno,
-                            message=(
-                                f"Function {node.name!r} uses a mutable default argument; "
-                                "use None and initialize inside the function."
-                            ),
+            defaults = node.args.defaults
+            kw_defaults = node.args.kw_defaults
+            if defaults or kw_defaults:
+                for default_node in defaults:
+                    if isinstance(default_node, (ast.List, ast.Dict, ast.Set)):
+                        violations.append(
+                            RatchetViolation(
+                                rule="mutable_default_arg",
+                                path=rel,
+                                line=default_node.lineno,
+                                message=(
+                                    f"Function {node.name!r} uses a mutable default argument; "
+                                    "use None and initialize inside the function."
+                                ),
+                            )
                         )
-                    )
-        elif isinstance(node, ast.ExceptHandler) and node.type is None:
+                for default_node in kw_defaults:
+                    if default_node is not None and isinstance(
+                        default_node, (ast.List, ast.Dict, ast.Set)
+                    ):
+                        violations.append(
+                            RatchetViolation(
+                                rule="mutable_default_arg",
+                                path=rel,
+                                line=default_node.lineno,
+                                message=(
+                                    f"Function {node.name!r} uses a mutable default argument; "
+                                    "use None and initialize inside the function."
+                                ),
+                            )
+                        )
+        elif node_type is ast.ExceptHandler and node.type is None:
             violations.append(
                 RatchetViolation(
                     rule="bare_except",
@@ -532,13 +591,35 @@ def _check_file(
                     message="Bare 'except:' clause is disallowed.",
                 )
             )
-        elif isinstance(node, ast.Call):
+        elif node_type is ast.Call:
             fn = node.func
-            fn_name = (
-                fn.attr
-                if isinstance(fn, ast.Attribute)
-                else (fn.id if isinstance(fn, ast.Name) else "")
-            )
+            fn_type = type(fn)
+            if fn_type is ast.Attribute:
+                fn_name = fn.attr
+            elif fn_type is ast.Name:
+                fn_name = fn.id
+            else:
+                fn_name = ""
+
+            if fn_name not in _WATCHED_CALL_NAMES:
+                if has_shell_token and node.keywords:
+                    for kw in node.keywords:
+                        if (
+                            kw.arg == "shell"
+                            and isinstance(kw.value, ast.Constant)
+                            and kw.value.value is True
+                        ):
+                            violations.append(
+                                RatchetViolation(
+                                    rule="subprocess_shell_true",
+                                    path=rel,
+                                    line=node.lineno,
+                                    message="Avoid shell=True; pass an explicit argv list with timeout=.",
+                                )
+                            )
+                            break
+                continue
+
             if fn_name == "QThread" and (node.args or node.keywords):
                 violations.append(
                     RatchetViolation(
@@ -551,7 +632,7 @@ def _check_file(
                         ),
                     )
                 )
-            if _is_sys_modules_annolid_get(node):
+            if fn_name == "get" and _is_sys_modules_annolid_get(node):
                 violations.append(
                     RatchetViolation(
                         rule="sys_modules_backpatch",
@@ -564,9 +645,9 @@ def _check_file(
                     )
                 )
             if (
-                rel != "annolid/utils/safe_torch_load.py"
-                and isinstance(fn, ast.Attribute)
-                and fn.attr == "load"
+                fn_name == "load"
+                and not is_safe_torch_loader
+                and fn_type is ast.Attribute
                 and isinstance(fn.value, ast.Name)
                 and fn.value.id == "torch"
             ):
@@ -582,8 +663,8 @@ def _check_file(
                     )
                 )
             if (
-                isinstance(fn, ast.Attribute)
-                and fn.attr == "set_grad_enabled"
+                fn_name == "set_grad_enabled"
+                and fn_type is ast.Attribute
                 and isinstance(fn.value, ast.Name)
                 and fn.value.id == "torch"
                 and node.args
@@ -602,8 +683,8 @@ def _check_file(
                     )
                 )
             if (
-                isinstance(fn, ast.Attribute)
-                and fn.attr == "run"
+                fn_name == "run"
+                and fn_type is ast.Attribute
                 and isinstance(fn.value, ast.Name)
                 and fn.value.id == "subprocess"
                 and not any(kw.arg == "timeout" for kw in node.keywords)
@@ -619,19 +700,22 @@ def _check_file(
                         ),
                     )
                 )
-            if isinstance(fn, ast.Name) and fn.id in {"eval", "exec"}:
+            if fn_type is ast.Name and fn_name in {"eval", "exec"}:
                 violations.append(
                     RatchetViolation(
                         rule="unsafe_eval_exec",
                         path=rel,
                         line=node.lineno,
                         message=(
-                            f"Direct builtin {fn.id}() is disallowed; use ast.literal_eval() "
+                            f"Direct builtin {fn_name}() is disallowed; use ast.literal_eval() "
                             "or the subprocess sandbox."
                         ),
                     )
                 )
-            violations.extend(_check_io_and_security_call(node, rel))
+            if fn_name in _IO_AND_SECURITY_CALL_NAMES or (
+                has_shell_token and node.keywords
+            ):
+                violations.extend(_check_io_and_security_call(node, rel))
 
     violations.sort(key=lambda v: (v.path, v.line, v.rule))
     return violations

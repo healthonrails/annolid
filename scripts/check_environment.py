@@ -81,6 +81,7 @@ _PY311_ONLY_STDLIB_IMPORTS: dict[str, set[str]] = {
     "enum": {"StrEnum"},
     "typing": {"Self"},
 }
+_PY311_IMPORT_TOKENS: tuple[str, ...] = ("tomllib", "UTC", "StrEnum", "Self")
 
 
 def _normalize_name(name: str) -> str:
@@ -862,8 +863,9 @@ def check_python_min_syntax(repo_root: Path) -> EnvironmentCheckItem:
         except SyntaxError as exc:
             issues.append(f"{rel}:{exc.lineno}: Python 3.10 syntax error: {exc.msg}")
             continue
-        for finding in _find_unguarded_py311_imports(tree):
-            issues.append(f"{rel}: {finding}")
+        if any(token in source for token in _PY311_IMPORT_TOKENS):
+            for finding in _find_unguarded_py311_imports(tree):
+                issues.append(f"{rel}: {finding}")
 
     details = {"checked_files": checked, "issues": issues}
     if issues:

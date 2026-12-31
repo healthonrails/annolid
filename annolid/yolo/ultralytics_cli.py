@@ -19,6 +19,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Union
 logger = logging.getLogger(__name__)
 
 _VALID_OVERRIDE_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SIGTERM_GRACE_SECONDS: float = 5.0
 
 
 def locate_yolo_cli() -> List[str]:
@@ -541,11 +542,11 @@ def run_yolo_cli(
             _terminate_process_tree(proc)
         if proc.poll() is None:
             try:
-                proc.wait(timeout=5)
+                proc.wait(timeout=_SIGTERM_GRACE_SECONDS)
             except subprocess.TimeoutExpired:
                 _force_kill_process_tree(proc)
                 try:
-                    proc.wait(timeout=5)
+                    proc.wait(timeout=_SIGTERM_GRACE_SECONDS)
                 except subprocess.TimeoutExpired:
                     logger.warning(
                         "YOLO CLI subprocess pid=%s did not exit after SIGKILL",

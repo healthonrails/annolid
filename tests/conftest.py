@@ -15,35 +15,60 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("MPLBACKEND", "Agg")
 # Prevent background Annolid Bot auto-start during test runs.
 os.environ.setdefault("ANNOLID_DISABLE_BOT_AUTOSTART", "1")
-# Ensure ~/.annolid writes never fail or pollute host HOME in read-only sandboxes/CI.
-_annolid_home = Path.home() / ".annolid"
+# Ensure ~/.annolid writes never fail or pollute host HOME in read-only sandboxes/CI,
+# and isolate each pytest-xdist worker into its own HOME/cache directory so parallel
+# workers never race on shared ~/.annolid or ~/.matplotlib state.
+_xdist_worker = os.environ.get("PYTEST_XDIST_WORKER", "").strip()
+_orig_home = Path.home()
+_annolid_home = _orig_home / ".annolid"
 _annolid_home_writable = False
-try:
-    if _annolid_home.exists():
-        _annolid_home_writable = os.access(_annolid_home, os.W_OK)
-    else:
-        _annolid_home_writable = os.access(_annolid_home.parent, os.W_OK)
-except OSError:
-    _annolid_home_writable = False
+if not _xdist_worker:
+    try:
+        if _annolid_home.exists():
+            _annolid_home_writable = os.access(_annolid_home, os.W_OK)
+        else:
+            _annolid_home_writable = os.access(_annolid_home.parent, os.W_OK)
+    except OSError:
+        _annolid_home_writable = False
 if not _annolid_home_writable:
-    _tmp_home_dir = Path(tempfile.gettempdir()) / f"annolid_test_home_{os.getpid()}"
+    # Preserve pre-populated PyTorch checkpoint caches (e.g. RAFT weights) when
+    # redirecting HOME/XDG_CACHE_HOME for sandbox or xdist worker isolation.
+    if not os.environ.get("TORCH_HOME"):
+        _orig_torch_cache = (
+            Path(os.environ.get("XDG_CACHE_HOME") or (_orig_home / ".cache")) / "torch"
+        )
+        if _orig_torch_cache.is_dir():
+            os.environ["TORCH_HOME"] = str(_orig_torch_cache)
+    _home_suffix = (
+        f"{_xdist_worker}_{os.getpid()}" if _xdist_worker else str(os.getpid())
+    )
+    _tmp_home_dir = Path(tempfile.gettempdir()) / f"annolid_test_home_{_home_suffix}"
     _tmp_home_dir.mkdir(parents=True, exist_ok=True)
+    (_tmp_home_dir / ".config").mkdir(parents=True, exist_ok=True)
+    (_tmp_home_dir / ".cache").mkdir(parents=True, exist_ok=True)
     os.environ["HOME"] = str(_tmp_home_dir)
+    if _xdist_worker:
+        os.environ["XDG_CONFIG_HOME"] = str(_tmp_home_dir / ".config")
+        os.environ["XDG_CACHE_HOME"] = str(_tmp_home_dir / ".cache")
     if os.name == "nt":
         os.environ["USERPROFILE"] = str(_tmp_home_dir)
 # Ensure matplotlib has a writable config/cache directory in read-only sandboxes/CI.
-if not os.environ.get("MPLCONFIGDIR"):
-    _default_mpl_dir = Path.home() / ".matplotlib"
+if not os.environ.get("MPLCONFIGDIR") or _xdist_worker:
     _mpl_writable = False
-    try:
-        if _default_mpl_dir.exists():
-            _mpl_writable = os.access(_default_mpl_dir, os.W_OK)
-        else:
-            _mpl_writable = os.access(_default_mpl_dir.parent, os.W_OK)
-    except OSError:
-        _mpl_writable = False
+    if not _xdist_worker:
+        _default_mpl_dir = Path.home() / ".matplotlib"
+        try:
+            if _default_mpl_dir.exists():
+                _mpl_writable = os.access(_default_mpl_dir, os.W_OK)
+            else:
+                _mpl_writable = os.access(_default_mpl_dir.parent, os.W_OK)
+        except OSError:
+            _mpl_writable = False
     if not _mpl_writable:
-        _tmp_mpl_dir = Path(tempfile.gettempdir()) / f"annolid_mpl_cache_{os.getpid()}"
+        _mpl_suffix = (
+            f"{_xdist_worker}_{os.getpid()}" if _xdist_worker else str(os.getpid())
+        )
+        _tmp_mpl_dir = Path(tempfile.gettempdir()) / f"annolid_mpl_cache_{_mpl_suffix}"
         _tmp_mpl_dir.mkdir(parents=True, exist_ok=True)
         os.environ["MPLCONFIGDIR"] = str(_tmp_mpl_dir)
 

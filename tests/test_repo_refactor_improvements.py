@@ -4040,7 +4040,10 @@ def test_wave4_zero_parented_qthreads_and_premature_worker_delete_later_repo_wid
         rel = py_path.relative_to(repo_root).as_posix()
         if any(rel.startswith(prefix) for prefix in vendored_prefixes):
             continue
-        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=rel)
+        text = py_path.read_text(encoding="utf-8")
+        if "QThread" not in text and "deleteLater" not in text:
+            continue
+        tree = ast.parse(text, filename=rel)
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
                 continue
@@ -4409,12 +4412,23 @@ def test_wave5_zero_functions_at_or_above_500_loc_repo_wide() -> None:
         rel = py_path.relative_to(repo_root).as_posix()
         if any(rel.startswith(prefix) for prefix in vendored_prefixes):
             continue
-        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=rel)
-        for node in ast.walk(tree):
+        text = py_path.read_text(encoding="utf-8")
+        if text.count("\n") + 1 < 500:
+            continue
+        tree = ast.parse(text, filename=rel)
+        stack: list[ast.AST] = list(tree.body)
+        while stack:
+            node = stack.pop()
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 loc = node.end_lineno - node.lineno + 1
                 if loc >= 500:
                     oversized.append(f"{rel}:{node.lineno}::{node.name} ({loc} LOC)")
+                stack.extend(node.body)
+            else:
+                for attr in ("body", "orelse", "finalbody", "handlers", "cases"):
+                    children = getattr(node, attr, None)
+                    if isinstance(children, list):
+                        stack.extend(children)
 
     assert oversized == [], f"Found functions >= 500 LOC: {oversized}"
 

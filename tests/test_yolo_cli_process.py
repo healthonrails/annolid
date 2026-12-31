@@ -122,7 +122,8 @@ def test_invalid_output_bytes_do_not_abort_logging():
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX signal handling")
-def test_sink_failure_kills_process_that_ignores_sigterm(processes):
+def test_sink_failure_kills_process_that_ignores_sigterm(processes, monkeypatch):
+    monkeypatch.setattr(cli, "_SIGTERM_GRACE_SECONDS", 0.2)
     script = (
         "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
         "print('ready', flush=True); time.sleep(60)"

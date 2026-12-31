@@ -623,12 +623,9 @@ def test_quality_ratchet_enforces_utf8_on_text_writes(tmp_path: Path) -> None:
     enc_violations = [v for v in violations if v.rule == "text_write_missing_encoding"]
     assert len(enc_violations) == 5
     assert [v.line for v in enc_violations] == [3, 5, 7, 9, 11]
-
-    # Verify the live repository itself has zero violations.
-    repo_root = Path(__file__).resolve().parents[1]
-    files_checked, repo_violations = ratchet.run_quality_ratchet(repo_root)
-    assert files_checked > 1000
-    assert repo_violations == []
+    # Live repository ratchet compliance is verified in
+    # tests/test_background_task_manager_and_ratchet.py::
+    # test_quality_ratchet_passes_live_repo_and_catches_all_regressions.
 
 
 def test_quality_ratchet_enforces_text_reads_and_security_rules(tmp_path: Path) -> None:

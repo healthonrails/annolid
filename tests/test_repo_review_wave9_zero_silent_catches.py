@@ -65,40 +65,53 @@ def _iter_non_vendored_py() -> list[tuple[Path, str]]:
     return files
 
 
+_QT_CHECKED_CMP_RE = re.compile(r"==\s*Qt\.(CheckState\.)?Checked\b")
+
+
 def test_repo_wide_zero_broad_silent_except_pass_in_non_vendored_annolid() -> None:
     offenders: list[str] = []
     files = _iter_non_vendored_py()
     assert len(files) >= 1000
     for path, rel in files:
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.ExceptHandler):
-                continue
-            is_broad = (
-                node.type is None
-                or (
-                    isinstance(node.type, ast.Name)
-                    and node.type.id in {"Exception", "BaseException"}
-                )
-                or (
-                    isinstance(node.type, ast.Tuple)
-                    and any(
-                        isinstance(elt, ast.Name)
-                        and elt.id in {"Exception", "BaseException"}
-                        for elt in node.type.elts
+        text = path.read_text(encoding="utf-8")
+        if "except" not in text or ("pass" not in text and "..." not in text):
+            continue
+        tree = ast.parse(text, filename=rel)
+        stack: list[ast.AST] = list(tree.body)
+        while stack:
+            node = stack.pop()
+            if isinstance(node, ast.ExceptHandler):
+                is_broad = (
+                    node.type is None
+                    or (
+                        isinstance(node.type, ast.Name)
+                        and node.type.id in {"Exception", "BaseException"}
+                    )
+                    or (
+                        isinstance(node.type, ast.Tuple)
+                        and any(
+                            isinstance(elt, ast.Name)
+                            and elt.id in {"Exception", "BaseException"}
+                            for elt in node.type.elts
+                        )
                     )
                 )
-            )
-            is_silent_body = len(node.body) == 1 and (
-                isinstance(node.body[0], ast.Pass)
-                or (
-                    isinstance(node.body[0], ast.Expr)
-                    and isinstance(node.body[0].value, ast.Constant)
-                    and node.body[0].value.value is Ellipsis
+                is_silent_body = len(node.body) == 1 and (
+                    isinstance(node.body[0], ast.Pass)
+                    or (
+                        isinstance(node.body[0], ast.Expr)
+                        and isinstance(node.body[0].value, ast.Constant)
+                        and node.body[0].value.value is Ellipsis
+                    )
                 )
-            )
-            if is_broad and is_silent_body:
-                offenders.append(f"{rel}:{node.lineno}")
+                if is_broad and is_silent_body:
+                    offenders.append(f"{rel}:{node.lineno}")
+                stack.extend(node.body)
+            else:
+                for attr in ("body", "orelse", "finalbody", "handlers", "cases"):
+                    children = getattr(node, attr, None)
+                    if isinstance(children, list):
+                        stack.extend(children)
     assert offenders == [], (
         f"Found {len(offenders)} broad silent except-pass handler(s): {offenders[:20]}"
     )
@@ -117,8 +130,9 @@ def test_repo_wide_non_vendored_module_loc_cap_and_ml_gui_hygiene() -> None:
         if len(lines) > 2500:
             over_cap.append(f"{rel} ({len(lines)} LOC)")
 
-        tree = ast.parse(text, filename=rel)
-        if rel.startswith("annolid/gui/"):
+        is_gui = rel.startswith("annolid/gui/")
+        if is_gui:
+            tree = ast.parse(text, filename=rel)
             for node in tree.body:
                 if isinstance(node, ast.Import):
                     for alias in node.names:
@@ -135,18 +149,22 @@ def test_repo_wide_non_vendored_module_loc_cap_and_ml_gui_hygiene() -> None:
                     ):
                         gui_forbidden.append(f"{rel}:{node.lineno}:{node.module}")
 
-        for lineno, line in enumerate(lines, 1):
-            stripped = line.strip()
-            if stripped.startswith("#"):
-                continue
-            if "torch.load(" in stripped and rel != "annolid/utils/safe_torch_load.py":
-                raw_torch_load.append(f"{rel}:{lineno}")
-            if "set_grad_enabled(False)" in stripped:
-                global_grad_false.append(f"{rel}:{lineno}")
-            if rel.startswith("annolid/gui/") and re.search(
-                r"==\s*Qt\.(CheckState\.)?Checked\b", stripped
-            ):
-                qt_checked_cmp.append(f"{rel}:{lineno}")
+        check_torch_load = (
+            "torch.load(" in text and rel != "annolid/utils/safe_torch_load.py"
+        )
+        check_grad_false = "set_grad_enabled(False)" in text
+        check_qt_checked = is_gui and "Checked" in text
+        if check_torch_load or check_grad_false or check_qt_checked:
+            for lineno, line in enumerate(lines, 1):
+                stripped = line.strip()
+                if stripped.startswith("#"):
+                    continue
+                if check_torch_load and "torch.load(" in stripped:
+                    raw_torch_load.append(f"{rel}:{lineno}")
+                if check_grad_false and "set_grad_enabled(False)" in stripped:
+                    global_grad_false.append(f"{rel}:{lineno}")
+                if check_qt_checked and _QT_CHECKED_CMP_RE.search(stripped):
+                    qt_checked_cmp.append(f"{rel}:{lineno}")
 
     assert over_cap == [], f"Files exceeding 2,500 LOC: {over_cap}"
     assert gui_forbidden == [], (

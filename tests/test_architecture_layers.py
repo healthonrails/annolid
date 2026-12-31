@@ -829,7 +829,10 @@ def test_gui_tree_does_not_import_core_agent_directly() -> None:
     repo_root = Path(__file__).resolve().parents[1]
     offenders: list[str] = []
     for path in sorted((repo_root / "annolid" / "gui").rglob("*.py")):
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        text = path.read_text(encoding="utf-8")
+        if "agent" not in text:
+            continue
+        tree = ast.parse(text, filename=str(path))
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom) and (node.module or "").startswith(
                 "annolid.core.agent"
@@ -871,7 +874,10 @@ def test_infrastructure_never_imports_gui_or_qt() -> None:
     forbidden_roots = {"qtpy", "PySide6", "PyQt5", "PyQt6"}
     offenders: list[str] = []
     for path in sorted((repo_root / "annolid" / "infrastructure").rglob("*.py")):
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        text = path.read_text(encoding="utf-8")
+        if not any(tok in text for tok in ("gui", "qtpy", "PySide6", "PyQt5", "PyQt6")):
+            continue
+        tree = ast.parse(text, filename=str(path))
         for node in ast.walk(tree):
             modules: list[str] = []
             if isinstance(node, ast.ImportFrom) and node.module:
@@ -895,7 +901,10 @@ def test_gui_and_engine_never_import_interfaces() -> None:
     offenders: list[str] = []
     for subdir in ("gui", "engine"):
         for path in sorted((repo_root / "annolid" / subdir).rglob("*.py")):
-            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            text = path.read_text(encoding="utf-8")
+            if "interfaces" not in text:
+                continue
+            tree = ast.parse(text, filename=str(path))
             for node in ast.walk(tree):
                 modules: list[str] = []
                 if isinstance(node, ast.ImportFrom) and node.module:
@@ -929,7 +938,23 @@ def test_domain_stays_framework_agnostic() -> None:
     }
     offenders: list[str] = []
     for path in sorted((repo_root / "annolid" / "domain").rglob("*.py")):
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        text = path.read_text(encoding="utf-8")
+        if not any(
+            tok in text
+            for tok in (
+                "qtpy",
+                "PySide6",
+                "PyQt5",
+                "PyQt6",
+                "torch",
+                "cv2",
+                "gui",
+                "interfaces",
+                "services",
+            )
+        ):
+            continue
+        tree = ast.parse(text, filename=str(path))
         for node in ast.walk(tree):
             modules: list[str] = []
             if isinstance(node, ast.ImportFrom) and node.module:

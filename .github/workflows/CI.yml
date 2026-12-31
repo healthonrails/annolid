@@ -234,14 +234,17 @@ jobs:
           # Avoid pulling huge CUDA runtime wheels in CI: install CPU-only PyTorch explicitly,
           # then install Annolid (and its declared dependencies) from pyproject.toml.
           uv pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
-          uv pip install ".[gui,test]" "pytest-cov>=5.0.0"
+          uv pip install ".[gui,test]" "pytest-cov>=5.0.0" "pytest-xdist>=3.6.0"
           uv pip check
 
       - name: Test with pytest (base)
+        env:
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
         run: |
           set -euo pipefail
           source .venv/bin/activate
-          pytest -o log_cli=false --durations=25 \
+          pytest -o log_cli=false --durations=25 -q -n auto --dist loadfile \
             --cov=annolid --cov-config=pyproject.toml --cov-report= \
             --ignore=tests/test_sam3_prompt_transaction_contract.py
 
