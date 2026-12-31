@@ -524,6 +524,135 @@
       "license": "OCRia-nano-1 Model License (OpenRAIL-M, LlamaIndex)",
       "citation": "LlamaIndex (2026), OCRia-nano-1 / LiteParse (huggingface.co/llamaindex/OCRia-nano-1)",
       "tags": ["ocr", "ocria-nano", "layoutnet", "tables", "onnx", "cpu", "pdf", "video", "timestamps", "multilingual", "huggingface", "zero-shot"]
+    },
+    {
+      "id": "dreamlite2_mobile_onnx_int8",
+      "name": "DreamLite2 Mobile (INT8 ONNX Canvas Video Frame Editor & Inpainter)",
+      "paradigm": "Canvas Video Frame Editing, Mask Inpainting & Augmentation",
+      "species": ["mouse", "rat", "vole", "fly", "zebrafish", "multi-species"],
+      "camera_view": "any",
+      "task": "image_editing",
+      "backend": "dreamlite2_onnx",
+      "classes": ["inpaint", "image_to_image", "ref_image_edit", "text_to_image"],
+      "training_mode": "zero_shot",
+      "recommended_imgsz": 512,
+      "summary": "Pre-converted 1.36 GiB zero-PyTorch ONNX Runtime bundle of ByteDance/DreamLite2-mobile (FP32 TAEF2 VAE, leaf-protected A8W8 INT8 U-DiT, and weight-only W8A32 INT8 Qwen3.5-0.8B). Automatically downloads, SHA-256 verifies, and caches into `~/.annolid/models/dreamlite2-mobile-onnx-int8` on first use in the Image Editing dock or CLI.",
+      "fine_tune_guide": "No training or manual download required: open `AI & Models -> Image Editing (DreamLite2)`, paint a mask or enter a prompt, and click Run. Annolid automatically downloads and caches the ONNX bundle from GitHub Releases.",
+      "artifacts": [
+        {
+          "file_name": "dreamlite2-mobile-onnx-int8--vae_encoder.onnx",
+          "local_path": "vae_encoder.onnx",
+          "url": "https://github.com/healthonrails/annolid/releases/download/dreamlite2-onnx-v1/dreamlite2-mobile-onnx-int8--vae_encoder.onnx",
+          "sha256": "7970dac299cf442b1b3822a031f69a8648c7f5caa5f6be68bf42290bf7a94ab9",
+          "size_mb": 5.13,
+          "source_type": "github_release",
+          "relative_search_paths": [
+            "dreamlite2-mobile-onnx-int8/vae_encoder.onnx"
+          ],
+          "note": "FP32 TAEF2 VAE encoder."
+        },
+        {
+          "file_name": "dreamlite2-mobile-onnx-int8--vae_decoder.onnx",
+          "local_path": "vae_decoder.onnx",
+          "url": "https://github.com/healthonrails/annolid/releases/download/dreamlite2-onnx-v1/dreamlite2-mobile-onnx-int8--vae_decoder.onnx",
+          "sha256": "84d2bc963b8b00d29eeb4effda8affe462cef6f2f8739f2a8a28886356ba4831",
+          "size_mb": 5.13,
+          "source_type": "github_release",
+          "relative_search_paths": [
+            "dreamlite2-mobile-onnx-int8/vae_decoder.onnx"
+          ],
+          "note": "FP32 TAEF2 VAE decoder."
+        },
+        {
+          "file_name": "dreamlite2-mobile-onnx-int8--transformer_down.onnx",
+          "local_path": "transformer_down.onnx",
+          "url": "https://github.com/healthonrails/annolid/releases/download/dreamlite2-onnx-v1/dreamlite2-mobile-onnx-int8--transformer_down.onnx",
+          "sha256": "f7de3f37961473f011eea7894ec0e5c19574dfc19d4244b1f3689bc16b1063ed",
+          "size_mb": 21.43,
+          "source_type": "github_release",
+          "relative_search_paths": [
+            "dreamlite2-mobile-onnx-int8/transformer_down.onnx"
+          ],
+          "note": "A8W8 INT8 DreamLite2 U-DiT Down wing."
+        },
+        {
+          "file_name": "dreamlite2-mobile-onnx-int8--transformer_core.onnx",
+          "local_path": "transformer_core.onnx",
+          "url": "https://github.com/healthonrails/annolid/releases/download/dreamlite2-onnx-v1/dreamlite2-mobile-onnx-int8--transformer_core.onnx",
+          "sha256": "cb004b191fc16582b7e549ed7c2cc791baab1b2e80d5832d135c5ea02415651e",
+          "size_mb": 379.51,
+          "source_type": "github_release",
+          "relative_search_paths": [
+            "dreamlite2-mobile-onnx-int8/transformer_core.onnx"
+          ],
+          "note": "A8W8 INT8 DreamLite2 U-DiT Core + Up wing."
+        },
+        {
+          "file_name": "dreamlite2-mobile-onnx-int8--text_encoder.onnx",
+          "local_path": "text_encoder.onnx",
+          "url": "https://github.com/healthonrails/annolid/releases/download/dreamlite2-onnx-v1/dreamlite2-mobile-onnx-int8--text_encoder.onnx",
+          "sha256": "64ff98e4c74431b92c7544b605aeba1b6f8e75b4dc1705a4d947024237d6fcd9",
+          "size_mb": 969.69,
+          "source_type": "github_release",
+          "relative_search_paths": [
+            "dreamlite2-mobile-onnx-int8/text_encoder.onnx"
+          ],
+          "note": "W8A32 INT8 + FP16-embedding Qwen3.5-0.8B text encoder."
+        },
+        {
+          "file_name": "dreamlite2-mobile-onnx-int8--tokenizer.json",
+          "local_path": "tokenizer/tokenizer.json",
+          "url": "https://github.com/healthonrails/annolid/releases/download/dreamlite2-onnx-v1/dreamlite2-mobile-onnx-int8--tokenizer.json",
+          "sha256": "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42",
+          "size_mb": 12.21,
+          "source_type": "github_release",
+          "relative_search_paths": [
+            "dreamlite2-mobile-onnx-int8/tokenizer/tokenizer.json"
+          ],
+          "note": "Pure-Rust tokenizers BPE vocabulary for Qwen3.5."
+        },
+        {
+          "file_name": "dreamlite2-mobile-onnx-int8--tokenizer_config.json",
+          "local_path": "tokenizer/tokenizer_config.json",
+          "url": "https://github.com/healthonrails/annolid/releases/download/dreamlite2-onnx-v1/dreamlite2-mobile-onnx-int8--tokenizer_config.json",
+          "sha256": "49e2b6e395f959f077f1e992b338919c0d4a9732fc6e613995e06557f843500c",
+          "size_mb": 0.02,
+          "source_type": "github_release",
+          "relative_search_paths": [
+            "dreamlite2-mobile-onnx-int8/tokenizer/tokenizer_config.json"
+          ],
+          "note": "Qwen3.5 tokenizer configuration."
+        },
+        {
+          "file_name": "dreamlite2-mobile-onnx-int8--chat_template.jinja",
+          "local_path": "tokenizer/chat_template.jinja",
+          "url": "https://github.com/healthonrails/annolid/releases/download/dreamlite2-onnx-v1/dreamlite2-mobile-onnx-int8--chat_template.jinja",
+          "sha256": "273d8e0e683b885071fb17e08d71e5f2a5ddfb5309756181681de4f5a1822d80",
+          "size_mb": 0.01,
+          "source_type": "github_release",
+          "relative_search_paths": [
+            "dreamlite2-mobile-onnx-int8/tokenizer/chat_template.jinja"
+          ],
+          "note": "Qwen3.5 prompt chat template."
+        },
+        {
+          "file_name": "dreamlite2-mobile-onnx-int8--onnx_manifest.json",
+          "local_path": "onnx_manifest.json",
+          "url": "https://github.com/healthonrails/annolid/releases/download/dreamlite2-onnx-v1/dreamlite2-mobile-onnx-int8--onnx_manifest.json",
+          "sha256": "939e479264c370f167db2573f517e0354f0a035646ce0b37db1a8c4c64dc9a3e",
+          "size_mb": 0.01,
+          "source_type": "github_release",
+          "relative_search_paths": [
+            "dreamlite2-mobile-onnx-int8/onnx_manifest.json"
+          ],
+          "note": "DreamLite2 ONNX bundle manifest."
+        }
+      ],
+      "preview_image": "docs/imgs/image_editing/01_workspace_and_dock.png",
+      "docs_path": "docs/tutorials/canvas_video_frame_editing_tutorial.md",
+      "license": "CC-BY-NC-4.0 (upstream ByteDance/DreamLite2, non-commercial use only)",
+      "citation": "ByteDance (2026), DreamLite2 (huggingface.co/ByteDance/DreamLite2)",
+      "tags": ["dreamlite2", "image-editing", "inpaint", "canvas", "video-editing", "onnx", "int8", "cpu", "zero-pytorch"]
     }
   ]
 }

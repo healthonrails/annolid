@@ -124,6 +124,16 @@ def _validate_safe_filename(file_name: str) -> str:
     return raw
 
 
+def _validate_safe_relpath(rel_path: str) -> Path:
+    raw = str(rel_path or "").strip()
+    if not raw or raw.startswith(("/", "\\")) or "\x00" in raw or "\\" in raw:
+        raise ValueError(f"Unsafe model relative path: {rel_path!r}")
+    path = Path(raw)
+    if path.is_absolute() or any(part in {"", ".", ".."} for part in path.parts):
+        raise ValueError(f"Unsafe model relative path: {rel_path!r}")
+    return path
+
+
 def _ensure_within_dir(target: Path, root: Path) -> Path:
     resolved_root = root.expanduser().resolve()
     resolved_target = target.expanduser().resolve()
@@ -156,6 +166,19 @@ def _safe_is_dir(path: Path) -> bool:
         return path.is_dir()
     except OSError:
         return False
+
+
+def _is_declared_artifact_path(path: Path) -> bool:
+    """Return True when ``path`` is an existing file (or ``.mlpackage`` dir) for a declared artifact."""
+    name = path.name
+    if not name or name.startswith(_IGNORED_WEIGHT_PREFIXES):
+        return False
+    lower = name.lower()
+    if lower.endswith(_IGNORED_WEIGHT_SUFFIXES):
+        return False
+    if path.suffix.lower() == ".mlpackage":
+        return _safe_is_dir(path)
+    return _safe_is_file(path)
 
 
 def _is_weight_path(path: Path) -> bool:
@@ -289,9 +312,19 @@ def _resolve_artifact_candidates(
     models_root: Path,
 ) -> list[Path]:
     file_name = artifact.file_name
+    local_rel: Path | None = None
+    if artifact.local_path:
+        try:
+            local_rel = _validate_safe_relpath(artifact.local_path)
+        except ValueError:
+            local_rel = None
     candidates: list[Path] = []
     if entry.local_dir:
+        if local_rel is not None:
+            candidates.append(Path(entry.local_dir) / local_rel)
         candidates.append(Path(entry.local_dir) / file_name)
+    if local_rel is not None:
+        candidates.append(models_root / entry.id / local_rel)
     candidates.append(models_root / entry.id / file_name)
     candidates.append(models_root / file_name)
     candidates.append(model_downloads_dir() / file_name)
@@ -305,6 +338,7 @@ def _resolve_artifact_candidates(
         if rel_path.is_absolute():
             candidates.append(rel_path)
         else:
+            candidates.append(models_root / rel_path)
             candidates.append(ws_dir / rel_path)
             candidates.append(_REPO_ROOT / rel_path)
             if rel_path.parts and rel_path.parts[0] == "annolid":
@@ -352,7 +386,7 @@ def _resolve_entry_status(
             for cand in _resolve_artifact_candidates(
                 entry, artifact, models_root=models_root
             ):
-                if _is_weight_path(cand):
+                if _is_declared_artifact_path(cand):
                     matched = cand.resolve()
                     break
             if matched is None:
@@ -814,8 +848,12 @@ def _download_single_artifact(
     progress_callback: ProgressCallback | None = None,
 ) -> tuple[Path, bool | None, bool]:
     file_name = _validate_safe_filename(artifact.file_name)
-    target = _ensure_within_dir(target_dir / file_name, target_dir)
-    target_dir.mkdir(parents=True, exist_ok=True)
+    if artifact.local_path:
+        rel_target = _validate_safe_relpath(artifact.local_path)
+        target = _ensure_within_dir(target_dir / rel_target, target_dir)
+    else:
+        target = _ensure_within_dir(target_dir / file_name, target_dir)
+    target.parent.mkdir(parents=True, exist_ok=True)
 
     if target.is_file() and not force:
         try:

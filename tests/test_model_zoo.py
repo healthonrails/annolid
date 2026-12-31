@@ -716,3 +716,64 @@ def test_list_zoo_models_tolerates_unreadable_probe_paths(
     monkeypatch.setattr(Path, "is_file", _flaky_is_file)
     statuses = model_zoo.list_zoo_models(models_dir=isolated_models_env)
     assert len(statuses) >= 10
+
+
+def test_dreamlite2_onnx_model_zoo_discovery_and_local_path_download(
+    isolated_models_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from annolid.image_editing.dreamlite2.onnx_export import (
+        is_complete_dreamlite2_onnx_dir,
+    )
+
+    # 1. Pre-existing onnx_hub bundle under models_dir/dreamlite2-mobile-onnx-int8
+    #    is detected by Model Zoo (including .json/.jinja declared artifacts).
+    hub_dir = isolated_models_env / "dreamlite2-mobile-onnx-int8"
+    (hub_dir / "tokenizer").mkdir(parents=True, exist_ok=True)
+    (hub_dir / "onnx_manifest.json").write_text(
+        json.dumps({"variant": "mobile", "precision": "int8"}), encoding="utf-8"
+    )
+    for rel in (
+        "vae_encoder.onnx",
+        "vae_decoder.onnx",
+        "transformer_down.onnx",
+        "transformer_core.onnx",
+        "text_encoder.onnx",
+        "tokenizer/tokenizer.json",
+        "tokenizer/tokenizer_config.json",
+        "tokenizer/chat_template.jinja",
+    ):
+        (hub_dir / rel).write_bytes(b"stub")
+
+    status = model_zoo.get_zoo_model(
+        "dreamlite2_mobile_onnx_int8", models_dir=isolated_models_env
+    )
+    assert status.installed is True
+    assert status.missing_files == ()
+    assert len(status.local_paths) == 9
+
+    # 2. Fresh Model Zoo download writes clean local_path layout usable by DreamLite2 ONNX.
+    import shutil
+
+    shutil.rmtree(hub_dir)
+    manifest_bytes = json.dumps({"variant": "mobile", "precision": "int8"}).encode(
+        "utf-8"
+    )
+
+    def _fake_open(req, timeout=120):
+        url = getattr(req, "full_url", str(req))
+        payload = manifest_bytes if url.endswith("onnx_manifest.json") else b"onnx-stub"
+        return _make_fake_urlopen(payload)(req, timeout=timeout)
+
+    monkeypatch.setattr("urllib.request.urlopen", _fake_open)
+    res = model_zoo.download_zoo_model(
+        "dreamlite2_mobile_onnx_int8",
+        models_dir=isolated_models_env,
+        verify_checksum=False,
+    )
+    assert is_complete_dreamlite2_onnx_dir(res.target_dir, variant="mobile")
+    assert (res.target_dir / "tokenizer" / "tokenizer.json").is_file()
+    assert (res.target_dir / "tokenizer" / "chat_template.jinja").is_file()
+    post_status = model_zoo.get_zoo_model(
+        "dreamlite2_mobile_onnx_int8", models_dir=isolated_models_env
+    )
+    assert post_status.installed is True

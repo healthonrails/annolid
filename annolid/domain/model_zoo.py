@@ -82,6 +82,7 @@ class ModelZooArtifact:
     source_type: str = "http"
     note: str = ""
     relative_search_paths: tuple[str, ...] = ()
+    local_path: str = ""
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ModelZooArtifact:
@@ -97,6 +98,7 @@ class ModelZooArtifact:
             source_type=_clean_str(data.get("source_type"), "http").lower(),
             note=_clean_str(data.get("note")),
             relative_search_paths=_clean_str_tuple(data.get("relative_search_paths")),
+            local_path=_clean_str(data.get("local_path")),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -117,6 +119,8 @@ class ModelZooArtifact:
             payload["note"] = self.note
         if self.relative_search_paths:
             payload["relative_search_paths"] = list(self.relative_search_paths)
+        if self.local_path:
+            payload["local_path"] = self.local_path
         return payload
 
 
