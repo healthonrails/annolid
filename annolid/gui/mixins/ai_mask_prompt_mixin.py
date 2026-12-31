@@ -188,6 +188,8 @@ class AiMaskPromptMixin:
             save_masked_image(per_mask, f"{safe_label}")
 
     def extract_visual_prompts_from_canvas(self) -> dict:
+        from annolid.detector.text_prompt import extract_box_from_shape
+
         bboxes = []
         cls_list = []
         labels = {
@@ -205,14 +207,10 @@ class AiMaskPromptMixin:
         for shape in self.canvas.shapes:
             if shape.shape_type != "rectangle":
                 continue
-            if not shape.points or len(shape.points) < 2:
+            box = extract_box_from_shape(shape, as_int=False, min_box_size=0.0)
+            if box is None:
                 continue
-
-            xs = [pt.x() if hasattr(pt, "x") else pt[0] for pt in shape.points]
-            ys = [pt.y() if hasattr(pt, "y") else pt[1] for pt in shape.points]
-            x1, y1 = min(xs), min(ys)
-            x2, y2 = max(xs), max(ys)
-            bboxes.append([x1, y1, x2, y2])
+            bboxes.append(box)
 
             cls_idx = self.class_mapping.get(shape.label, 0)
             cls_list.append(cls_idx)

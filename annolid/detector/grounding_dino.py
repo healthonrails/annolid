@@ -18,13 +18,18 @@ import numpy as np
 from annolid.detector.base import (
     BaseBoxDetector,
     call_with_optional_stop,
-    normalize_image_rgb_3ch,
+    image_hw,
+    load_image_rgb_array,
     stable_sigmoid,
+)
+from annolid.detector.checkpoints import (
+    GROUNDING_DINO_SPECIAL_TOKEN_IDS,
+    bundled_bert_tokenizer_path,
+    resolve_detector_checkpoint,
 )
 from annolid.utils.bbox import normalized_xywh_to_xyxy
 from annolid.utils.cancellation import (
     InferenceCancelledError,
-    cancellable_download_file,
     is_stop_requested,
 )
 from annolid.utils.numerics import normalize_imagenet_chw
@@ -40,7 +45,7 @@ __all__ = ["GroundingDINO"]
 
 logger = logging.getLogger(__name__)
 
-_SPECIAL_TOKEN_IDS: tuple[int, ...] = (101, 102, 1012, 1029)
+_SPECIAL_TOKEN_IDS: tuple[int, ...] = tuple(sorted(GROUNDING_DINO_SPECIAL_TOKEN_IDS))
 
 _BASE_MODEL_CONFIG: dict[str, Any] = {
     "batch_size": 1,
@@ -114,24 +119,33 @@ class GroundingDINO(BaseBoxDetector):
         self._text_inputs_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self.net: Any = None
 
-        if model_abs_path is None:
-            current_directory = Path(__file__).resolve().parent
-            onnx_model_name = f"{model_type}_quant.onnx"
-            preferred_path = current_directory / onnx_model_name
-            model_abs_path = cancellable_download_file(
-                self.remote_onnx_url + onnx_model_name,
-                str(preferred_path),
-                md5=self.onnx_md5,
-                stop_event=stop_event,
-                cache_subdir="grounding_dino",
-            )
+        current_directory = Path(__file__).resolve().parent
+        onnx_model_name = f"{model_type}_quant.onnx"
+        resolved_model_path = resolve_detector_checkpoint(
+            model_abs_path,
+            default_filename=onnx_model_name,
+            download_url=self.remote_onnx_url + onnx_model_name,
+            cache_subdir="grounding_dino",
+            local_dirs=(current_directory,),
+            model_zoo_id=(
+                "groundingdino_swinb_onnx"
+                if model_type == "groundingdino_swinb_cogcoor"
+                else None
+            ),
+            md5=(
+                self.onnx_md5 if model_type == "groundingdino_swinb_cogcoor" else None
+            ),
+            stop_event=stop_event,
+            detector_name="GroundingDINO",
+        )
+        self.checkpoint_path = resolved_model_path
 
         if is_stop_requested(stop_event):
             raise InferenceCancelledError("GroundingDINO initialization cancelled.")
 
         from annolid.inference.onnx_model import ONNXBaseModel
 
-        self.net = ONNXBaseModel(str(model_abs_path), stop_event=stop_event)
+        self.net = ONNXBaseModel(resolved_model_path, stop_event=stop_event)
         try:
             if is_stop_requested(stop_event):
                 raise InferenceCancelledError("GroundingDINO initialization cancelled.")
@@ -215,11 +229,11 @@ class GroundingDINO(BaseBoxDetector):
 
     def preprocess(
         self,
-        image: np.ndarray,
+        image: Any,
         text_prompt: str | None,
     ) -> tuple[np.ndarray, dict[str, Any], str]:
         """Resize/normalize image and tokenize/cache caption inputs for ONNX inference."""
-        rgb = normalize_image_rgb_3ch(image)
+        rgb = load_image_rgb_array(image, as_uint8=False)
         resized = cv2.resize(rgb, self.target_size, interpolation=cv2.INTER_LINEAR)
         blob = np.expand_dims(normalize_imagenet_chw(resized), 0).astype(np.float32)
 
@@ -305,7 +319,12 @@ class GroundingDINO(BaseBoxDetector):
         if parsed_prompt.is_empty and not str(text_prompt or "").strip():
             return []
 
-        blob, inputs, caption = self.preprocess(image, text_prompt)
+        rgb_input = (
+            load_image_rgb_array(image, as_uint8=False)
+            if isinstance(image, (str, Path))
+            else image
+        )
+        blob, inputs, caption = self.preprocess(rgb_input, text_prompt)
         if not caption or is_stop_requested(stop_event):
             return []
 
@@ -332,13 +351,7 @@ class GroundingDINO(BaseBoxDetector):
         if len(boxes_filt) == 0:
             return []
 
-        if hasattr(image, "shape"):
-            img_h, img_w = int(image.shape[0]), int(image.shape[1])
-        elif hasattr(image, "size"):
-            img_w, img_h = int(image.size[0]), int(image.size[1])
-        else:
-            arr = np.asarray(image)
-            img_h, img_w = int(arr.shape[0]), int(arr.shape[1])
+        img_h, img_w = image_hw(rgb_input)
         boxes = self._rescale_boxes(boxes_filt, img_h, img_w)
         raw_candidates: list[DetectionBoxCandidate] = []
         for box, (raw_phrase, raw_score) in zip(boxes, pred_phrases):
@@ -397,8 +410,7 @@ class GroundingDINO(BaseBoxDetector):
         """Load the bundled HuggingFace ``tokenizers.Tokenizer`` JSON."""
         from tokenizers import Tokenizer
 
-        cfg_name = text_encoder_type.replace("-", "_") + "_tokenizer.json"
-        cfg_file = Path(__file__).resolve().parent / "configs" / cfg_name
+        cfg_file = bundled_bert_tokenizer_path(text_encoder_type)
         return Tokenizer.from_file(str(cfg_file))
 
     @staticmethod

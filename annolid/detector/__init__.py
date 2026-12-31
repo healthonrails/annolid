@@ -7,7 +7,15 @@ from typing import Any
 
 _EXPORTS: dict[str, tuple[str, str]] = {
     "BaseBoxDetector": ("annolid.detector.base", "BaseBoxDetector"),
+    "DEFAULT_COUNTGD_CONF_THRESH": (
+        "annolid.detector.countgd_runtime",
+        "DEFAULT_CONF_THRESH",
+    ),
     "DetectionBoxCandidate": ("annolid.utils.prompts", "DetectionBoxCandidate"),
+    "GROUNDING_DINO_SPECIAL_TOKEN_IDS": (
+        "annolid.detector.checkpoints",
+        "GROUNDING_DINO_SPECIAL_TOKEN_IDS",
+    ),
     "GroundingDINO": ("annolid.detector.grounding_dino", "GroundingDINO"),
     "ObjectCounter": ("annolid.detector.countgd.predict", "ObjectCounter"),
     "TextPromptDetector": ("annolid.detector.base", "TextPromptDetector"),
@@ -19,32 +27,105 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "annolid.detector.text_prompt",
         "boxes_to_candidates",
     ),
+    "bundled_bert_tokenizer_path": (
+        "annolid.detector.checkpoints",
+        "bundled_bert_tokenizer_path",
+    ),
+    "candidates_to_rectangle_shapes": (
+        "annolid.detector.text_prompt",
+        "candidates_to_rectangle_shapes",
+    ),
     "collect_detector_candidates": (
         "annolid.detector.text_prompt",
         "collect_detector_candidates",
+    ),
+    "compute_tile_windows": (
+        "annolid.detector.tiling",
+        "compute_tile_windows",
+    ),
+    "extract_box_from_shape": (
+        "annolid.detector.text_prompt",
+        "extract_box_from_shape",
+    ),
+    "extract_boxes_from_shapes": (
+        "annolid.detector.text_prompt",
+        "extract_boxes_from_shapes",
+    ),
+    "image_hw": ("annolid.detector.base", "image_hw"),
+    "load_image_pil_rgb": ("annolid.detector.base", "load_image_pil_rgb"),
+    "load_image_rgb_array": ("annolid.detector.base", "load_image_rgb_array"),
+    "normalize_exemplar_boxes": (
+        "annolid.detector.text_prompt",
+        "normalize_prompt_boxes",
+    ),
+    "normalize_prompt_boxes": (
+        "annolid.detector.text_prompt",
+        "normalize_prompt_boxes",
     ),
     "normalize_prompt_output_mode": (
         "annolid.detector.text_prompt",
         "normalize_prompt_output_mode",
     ),
+    "offset_tile_candidates": (
+        "annolid.detector.tiling",
+        "offset_tile_candidates",
+    ),
+    "resolve_countgd_checkpoint_path": (
+        "annolid.detector.countgd_runtime",
+        "resolve_countgd_checkpoint_path",
+    ),
+    "resolve_detector_checkpoint": (
+        "annolid.detector.checkpoints",
+        "resolve_detector_checkpoint",
+    ),
     "resolve_prompt_default_label": (
         "annolid.detector.text_prompt",
         "resolve_prompt_default_label",
+    ),
+    "run_tiled_detections": (
+        "annolid.detector.tiling",
+        "run_tiled_detections",
+    ),
+    "scored_boxes_to_candidates": (
+        "annolid.detector.text_prompt",
+        "scored_boxes_to_candidates",
+    ),
+    "summarize_detections": (
+        "annolid.detector.tiling",
+        "summarize_detections",
     ),
 }
 
 __all__ = [
     "BaseBoxDetector",
+    "DEFAULT_COUNTGD_CONF_THRESH",
     "DetectionBoxCandidate",
+    "GROUNDING_DINO_SPECIAL_TOKEN_IDS",
     "GroundingDINO",
     "ObjectCounter",
     "TextPromptDetector",
     "bboxes_output_to_candidates",
     "boxes_to_candidates",
     "build_detector",
+    "bundled_bert_tokenizer_path",
+    "candidates_to_rectangle_shapes",
     "collect_detector_candidates",
+    "compute_tile_windows",
+    "extract_box_from_shape",
+    "extract_boxes_from_shapes",
+    "image_hw",
+    "load_image_pil_rgb",
+    "load_image_rgb_array",
+    "normalize_exemplar_boxes",
+    "normalize_prompt_boxes",
     "normalize_prompt_output_mode",
+    "offset_tile_candidates",
+    "resolve_countgd_checkpoint_path",
+    "resolve_detector_checkpoint",
     "resolve_prompt_default_label",
+    "run_tiled_detections",
+    "scored_boxes_to_candidates",
+    "summarize_detections",
 ]
 
 

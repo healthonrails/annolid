@@ -26,7 +26,10 @@ from PIL import Image
 
 from annolid.annotation.keypoints import save_labels
 from annolid.annotation.polygon_constraints import resolve_polygon_shape_conflicts
-from annolid.detector.base import accepts_stop_event as _accepts_stop_event
+from annolid.detector.base import (
+    accepts_stop_event as _accepts_stop_event,
+    load_image_rgb_array,
+)
 from annolid.gui.shape import Shape
 from annolid.utils.cancellation import (
     InferenceCancelledError,
@@ -274,37 +277,15 @@ def _normalize_image_input(image: Any) -> Tuple[Image.Image, np.ndarray]:
     """Coerce different image inputs into a contiguous RGB representation."""
     if image is None:
         raise ValueError("Florence-2 received an empty image.")
-
-    if isinstance(image, Image.Image):
-        pil_image = image.convert("RGB")
-        np_image = np.array(pil_image, dtype=np.uint8)
-    elif isinstance(image, np.ndarray):
-        np_image = image
-        if np_image.ndim == 2:
-            np_image = np.stack([np_image] * 3, axis=-1)
-        if np_image.ndim != 3:
-            raise ValueError(f"Unsupported numpy image shape: {np_image.shape}")
-        if np_image.shape[2] == 1:
-            np_image = np.repeat(np_image, 3, axis=2)
-        elif np_image.shape[2] >= 4:
-            np_image = np_image[:, :, :3]
-        np_image = np.ascontiguousarray(np_image.astype(np.uint8))
-        pil_image = Image.fromarray(np_image)
-    elif torch is not None and torch.is_tensor(image):
-        tensor = image.detach().cpu()
-        if tensor.ndim == 3 and tensor.shape[0] in (1, 3, 4):
-            tensor = tensor.permute(1, 2, 0)
-        np_image = tensor.numpy()
-        return _normalize_image_input(np_image)
-    else:
-        raise TypeError(f"Unsupported image type for Florence-2: {type(image)}")
-
-    if np_image.ndim != 3 or np_image.shape[2] != 3:
-        raise ValueError(
-            f"Florence-2 expects 3-channel RGB images, got {np_image.shape}"
-        )
-
-    return pil_image, np_image
+    try:
+        np_image = load_image_rgb_array(image, as_uint8=True)
+    except ValueError as exc:
+        raise ValueError(f"Unsupported image for Florence-2: {exc}") from exc
+    except TypeError as exc:
+        raise TypeError(
+            f"Unsupported image type for Florence-2: {type(image)}"
+        ) from exc
+    return Image.fromarray(np_image, mode="RGB"), np_image
 
 
 def _ensure_sdpa_flag(model: AutoModelForCausalLM) -> None:
@@ -605,6 +586,12 @@ class Florence2Predictor:
             self._dtype = None
         if had_model:
             clear_device_cache()
+
+    def __enter__(self) -> "Florence2Predictor":
+        return self
+
+    def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
+        self.close()
 
     @property
     def device(self) -> Optional[str]:

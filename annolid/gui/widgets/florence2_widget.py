@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import inspect
 import threading
 from typing import Any, Dict, Literal, Optional, Tuple
 from PIL import Image
 from qtpy import QtCore, QtGui, QtWidgets
 
+from annolid.detector.base import accepts_stop_event as _callable_accepts_stop_event
 from annolid.gui.cursor_utils import set_widget_busy_cursor
 from annolid.gui.workers import FlexibleWorker
 from annolid.utils.cancellation import (
@@ -25,17 +25,6 @@ from annolid.vision.florence_2 import (
 FlorenceResultPayload = Tuple["Florence2Request", Optional[Florence2Result]]
 
 _ANCHORED_FLORENCE_WORKERS: set[tuple[QtCore.QThread, QtCore.QObject]] = set()
-
-
-def _callable_accepts_stop_event(func: Any) -> bool:
-    try:
-        sig = inspect.signature(func)
-    except (TypeError, ValueError):
-        return False
-    params = sig.parameters
-    if "stop_event" in params:
-        return True
-    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 @dataclass(frozen=True)

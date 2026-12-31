@@ -7,8 +7,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from ..base import ModelCapabilities, ModelRequest, ModelResponse, RuntimeModel
-from annolid.detector.base import normalize_image_rgb_3ch
-from annolid.utils.devices import clear_device_cache
+from annolid.detector.base import load_image_rgb_array, normalize_image_rgb_3ch
+from annolid.utils.devices import clear_device_cache, resolve_torch_device
 
 logger = logging.getLogger(__name__)
 
@@ -77,14 +77,7 @@ class TorchvisionMaskRCNNAdapter(RuntimeModel):
             ) from exc
 
         self._torch = torch
-        if self._device_override:
-            self._device = torch.device(self._device_override)
-        elif torch.cuda.is_available():
-            self._device = torch.device("cuda")
-        elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-            self._device = torch.device("mps")
-        else:
-            self._device = torch.device("cpu")
+        self._device = resolve_torch_device(self._device_override, torch_module=torch)
 
         if self._model_factory is not None:
             model = self._model_factory()
@@ -166,17 +159,10 @@ class TorchvisionMaskRCNNAdapter(RuntimeModel):
         if request.image is not None:
             return request.image
         if request.image_path:
-            try:
-                import cv2  # type: ignore
-            except ImportError as exc:
-                raise ImportError(
-                    "OpenCV (cv2) is required to load image_path for TorchvisionMaskRCNNAdapter."
-                ) from exc
             path = Path(request.image_path)
-            img_bgr = cv2.imread(str(path))
-            if img_bgr is None:
+            if not path.is_file():
                 raise FileNotFoundError(f"Failed to read image: {path}")
-            return cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+            return load_image_rgb_array(path, as_uint8=True)
         raise ValueError(
             "TorchvisionMaskRCNNAdapter requires request.image or request.image_path."
         )
