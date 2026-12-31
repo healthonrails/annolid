@@ -752,6 +752,13 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
             return
         if self._speaking:
             return
+        merged = build_tts_settings_snapshot()
+        if str(merged.get("engine", "") or "").strip().lower() == "neutts":
+            from annolid.gui.widgets.tts_controls import ensure_neutts_gui_ready
+
+            if not ensure_neutts_gui_ready(self, merged):
+                self._reset_reader_state()
+                return
         self._speaking = True
         self._speak_session_id = int(getattr(self, "_speak_session_id", 0) or 0) + 1
         token = _SpeakToken(session_id=self._speak_session_id)
@@ -760,7 +767,6 @@ class PdfViewerWidget(PdfWebBridgeMixin, PdfAnnotationOverlayMixin, QtWidgets.QW
             self._start_highlight()
         # Keep the public signal for downstream integrations if needed.
         self.selection_ready.emit(cleaned)
-        merged = build_tts_settings_snapshot()
         normalized_chunks = (
             [normalize_speech_text(c) for c in chunks] if chunks is not None else None
         )

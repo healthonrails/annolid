@@ -433,6 +433,45 @@ CAPABILITIES: dict[str, RuntimeCapability] = {
         docs_url=INSTALL_DOCS_URL,
         description="Pocket-TTS local speech synthesis and PDF reader narration.",
     ),
+    "neutts": RuntimeCapability(
+        name="neutts",
+        title="NeuTTS On-Device Speech & Voice Cloning",
+        category="audio",
+        approx_download_mb=35,
+        dependencies=(
+            RuntimeDependency(
+                "neutts",
+                "neutts",
+                alternative_imports=("neuttsair",),
+            ),
+        ),
+        package_specs=("neutts",),
+        docs_url=INSTALL_DOCS_URL,
+        description=(
+            "Neuphonic NeuTTS on-device multilingual speech synthesis "
+            "(9 languages) and instant voice cloning."
+        ),
+    ),
+    "neutts_gguf": RuntimeCapability(
+        name="neutts_gguf",
+        title="NeuTTS GGUF Runtime (Air / Nano)",
+        category="audio",
+        approx_download_mb=85,
+        dependencies=(
+            RuntimeDependency(
+                "neutts",
+                "neutts",
+                alternative_imports=("neuttsair",),
+            ),
+            RuntimeDependency("llama_cpp", "llama-cpp-python"),
+        ),
+        package_specs=("neutts[llama]",),
+        docs_url=INSTALL_DOCS_URL,
+        description=(
+            "GGUF quantized backbone runtime (llama-cpp-python) for "
+            "NeuTTS Air and NeuTTS Nano voice cloning."
+        ),
+    ),
     "pdf": RuntimeCapability(
         name="pdf",
         title="PDF Document Rendering",

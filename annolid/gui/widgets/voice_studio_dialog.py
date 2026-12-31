@@ -1,7 +1,7 @@
 """Non-modal Voice & Narration Studio dialog for Annolid.
 
 Provides a single, easy-to-use workspace for:
-  1. Configuring TTS engines (Pocket/Kyutai, Kokoro, Chatterbox, gTTS) and
+  1. Configuring TTS engines (Pocket/Kyutai, Kokoro, NeuTTS, gTTS) and
      saving / exporting / importing portable shareable voice profile bundles.
   2. Speaking or exporting arbitrary text to `.wav` / `.mp3` / `.m4a`.
   3. Batch-synthesizing multi-scene voiceovers with synchronized `captions.srt`,
@@ -354,7 +354,7 @@ class VoiceStudioWidget(QtWidgets.QWidget):
         chips = [
             f"{info['label'].split(' ')[0]}: {'ready' if info['available'] else 'not installed'}"
             for key, info in engines.items()
-            if key in {"pocket", "kokoro", "chatterbox", "gtts", "ffmpeg"}
+            if key in {"pocket", "kokoro", "neutts", "gtts", "ffmpeg"}
         ]
         self.backend_status_label.setText("  |  ".join(chips))
 
@@ -585,6 +585,12 @@ class VoiceStudioWidget(QtWidgets.QWidget):
             return
         prof = str(self.speak_profile_combo.currentData() or "").strip() or None
         settings = None if prof else self.tts_controls.current_settings()
+        from annolid.gui.widgets.tts_controls import ensure_neutts_gui_ready
+
+        if not ensure_neutts_gui_ready(self, settings, profile=prof):
+            self.status_label.setText("NeuTTS installation cancelled.")
+            return
+        self._refresh_header_and_cli()
 
         self._start_job(
             "speak_preview",
@@ -609,6 +615,12 @@ class VoiceStudioWidget(QtWidgets.QWidget):
             return
         prof = str(self.speak_profile_combo.currentData() or "").strip() or None
         settings = None if prof else self.tts_controls.current_settings()
+        from annolid.gui.widgets.tts_controls import ensure_neutts_gui_ready
+
+        if not ensure_neutts_gui_ready(self, settings, profile=prof):
+            self.status_label.setText("NeuTTS installation cancelled.")
+            return
+        self._refresh_header_and_cli()
 
         self._start_job(
             "speak_export",
@@ -634,6 +646,12 @@ class VoiceStudioWidget(QtWidgets.QWidget):
 
         prof = str(self.narrate_profile_combo.currentData() or "").strip() or None
         settings = None if prof else self.tts_controls.current_settings()
+        from annolid.gui.widgets.tts_controls import ensure_neutts_gui_ready
+
+        if not ensure_neutts_gui_ready(self, settings, profile=prof):
+            self.status_label.setText("NeuTTS installation cancelled.")
+            return
+        self._refresh_header_and_cli()
         write_master = bool(self.chk_master_wav.isChecked())
         write_srt = bool(self.chk_write_srt.isChecked())
         add_chimes = bool(self.chk_add_chimes.isChecked())

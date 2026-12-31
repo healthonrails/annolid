@@ -303,6 +303,15 @@ class LLMSettingsDialog(QtWidgets.QDialog):
         if thread is not None:
             retire_thread(thread, worker, bridge=bridge, wait_ms=1000)
 
+        dl_thread = getattr(self, "_neutts_download_thread", None)
+        dl_worker = getattr(self, "_neutts_download_worker", None)
+        dl_bridge = getattr(self, "_neutts_download_bridge", None)
+        self._neutts_download_thread = None
+        self._neutts_download_worker = None
+        self._neutts_download_bridge = None
+        if dl_thread is not None:
+            retire_thread(dl_thread, dl_worker, bridge=dl_bridge, wait_ms=1000)
+
     # ------------------------------------------------------------------ #
     # Tab builders
     # ------------------------------------------------------------------ #
@@ -583,15 +592,15 @@ class LLMSettingsDialog(QtWidgets.QDialog):
         self._open_update_dialog(auto_prompt_update=True)
 
     @QtCore.Slot()
-    def _browse_chatterbox_voice_prompt(self) -> None:
+    def _browse_neutts_ref_audio(self) -> None:
         path, _ = QtWidgets.QFileDialog.getOpenFileName(
             self,
-            "Select Voice Prompt Audio",
+            "Select NeuTTS Reference Voice",
             os.path.expanduser("~"),
-            "Audio Files (*.wav *.flac *.mp3);;All Files (*)",
+            "Voice Prompt Files (*.wav *.flac *.mp3 *.ogg *.m4a *.mtv *.pt);;All Files (*)",
         )
         if path:
-            self.tts_chatterbox_voice_edit.setText(path)
+            self.tts_neutts_ref_audio_edit.setText(path)
 
     def _add_allowed_bot_folder(self) -> None:
         folder = QtWidgets.QFileDialog.getExistingDirectory(
@@ -655,12 +664,119 @@ class LLMSettingsDialog(QtWidgets.QDialog):
     def _collect_current_tts_form(self) -> Dict[str, Any]:
         return collect_tts_form(self)
 
+    def _install_or_download_neutts_voice(self) -> None:
+        from annolid.gui.widgets.llm_tts_tab import refresh_neutts_voice_choices
+        from annolid.gui.widgets.tts_controls import (
+            _NeuTTSDownloadWorker,
+            ensure_neutts_gui_ready,
+        )
+
+        if getattr(self, "_neutts_download_thread", None) is not None:
+            return
+        form_settings = self._collect_current_tts_form()
+        if not ensure_neutts_gui_ready(self, form_settings, force_neutts=True):
+            apply_status_label_tone(self.tts_status_label, "warning", font_size_px=11)
+            self.tts_status_label.setText("NeuTTS installation cancelled.")
+            return
+        refresh_neutts_voice_choices(self)
+
+        self.tts_neutts_download_btn.setEnabled(False)
+        apply_status_label_tone(self.tts_status_label, "muted", font_size_px=11)
+        self.tts_status_label.setText("Downloading / preparing NeuTTS voice…")
+
+        from annolid.gui.qt_threads import attach_worker_to_thread
+
+        worker = _NeuTTSDownloadWorker(
+            voice_id=str(form_settings.get("neutts_speaker", "") or ""),
+            model=str(
+                form_settings.get("neutts_model", "neutts-mini") or "neutts-mini"
+            ),
+            language=(
+                ""
+                if bool(form_settings.get("neutts_auto_detect_language", True))
+                else str(form_settings.get("lang", "") or "")
+            ),
+            codec_repo=str(
+                form_settings.get("neutts_codec_repo", "neuphonic/neucodec")
+                or "neuphonic/neucodec"
+            ),
+            device=str(form_settings.get("neutts_device", "auto") or "auto"),
+        )
+        thread, bridge = attach_worker_to_thread(worker, owner=self)
+        thread.started.connect(worker.run)
+
+        def _on_progress(msg: str) -> None:
+            if getattr(self, "_closing", False):
+                return
+            try:
+                self.tts_status_label.setText(str(msg))
+            except RuntimeError:
+                return
+
+        def _on_done(result: object, error: str) -> None:
+            self._neutts_download_thread = None
+            self._neutts_download_worker = None
+            self._neutts_download_bridge = None
+            if getattr(self, "_closing", False):
+                return
+            try:
+                self.tts_neutts_download_btn.setEnabled(True)
+                if error:
+                    apply_status_label_tone(
+                        self.tts_status_label, "warning", font_size_px=11
+                    )
+                    self.tts_status_label.setText(f"NeuTTS download failed: {error}")
+                    return
+                payload = result if isinstance(result, dict) else {}
+                refresh_neutts_voice_choices(
+                    self, select_speaker=str(payload.get("voice", "") or "") or None
+                )
+                if payload.get("ref_audio_path"):
+                    self.tts_neutts_ref_audio_edit.setText(
+                        str(payload["ref_audio_path"])
+                    )
+                if (
+                    payload.get("ref_text")
+                    and not self.tts_neutts_ref_text_edit.text().strip()
+                ):
+                    self.tts_neutts_ref_text_edit.setText(str(payload["ref_text"]))
+                apply_status_label_tone(
+                    self.tts_status_label, "success", font_size_px=11
+                )
+                self.tts_status_label.setText(
+                    str(payload.get("message") or "NeuTTS voice ready.")
+                )
+            except RuntimeError:
+                return
+
+        bridge.connect(worker.progress, _on_progress, arity=1)
+        bridge.connect(worker.finished, _on_done, arity=2)
+        worker.finished.connect(thread.quit, QtCore.Qt.DirectConnection)
+        self._neutts_download_thread = thread
+        self._neutts_download_worker = worker
+        self._neutts_download_bridge = bridge
+        thread.start()
+
     def _test_tts_voice(self) -> None:
-        from annolid.gui.widgets.tts_controls import _VoicePreviewWorker
+        from annolid.gui.widgets.llm_tts_tab import refresh_neutts_voice_choices
+        from annolid.gui.widgets.tts_controls import (
+            _VoicePreviewWorker,
+            ensure_neutts_gui_ready,
+        )
         from annolid.services.voice_service import DEFAULT_TEST_SAMPLE_TEXT
 
         if getattr(self, "_tts_preview_thread", None) is not None:
             return
+        form_settings = self._collect_current_tts_form()
+        if form_settings.get("engine") == "neutts":
+            if not ensure_neutts_gui_ready(self, form_settings):
+                apply_status_label_tone(
+                    self.tts_status_label, "warning", font_size_px=11
+                )
+                self.tts_status_label.setText("NeuTTS installation cancelled.")
+                return
+            refresh_neutts_voice_choices(self)
+
         self.tts_test_voice_button.setEnabled(False)
         apply_status_label_tone(self.tts_status_label, "muted", font_size_px=11)
         self.tts_status_label.setText("Synthesizing voice preview…")
@@ -668,7 +784,7 @@ class LLMSettingsDialog(QtWidgets.QDialog):
 
         worker = _VoicePreviewWorker(
             text=DEFAULT_TEST_SAMPLE_TEXT,
-            settings=self._collect_current_tts_form(),
+            settings=form_settings,
         )
         thread, bridge = attach_worker_to_thread(worker, owner=self)
         thread.started.connect(worker.run)

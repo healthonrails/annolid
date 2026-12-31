@@ -895,7 +895,7 @@ def build_starter_tutorial_spec(
             highlights=[
                 HighlightMetric("GUI + CLI", "Point-and-click or headless"),
                 HighlightMetric("Reproducible", "Declarative storyboard JSON"),
-                HighlightMetric("Voice Studio", "Pocket, Kokoro, or Chatterbox"),
+                HighlightMetric("Voice Studio", "Pocket, Kokoro, or NeuTTS"),
                 HighlightMetric("Auto QA", "Per-scene stills + ffprobe check"),
             ],
         ),

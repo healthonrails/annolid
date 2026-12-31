@@ -56,7 +56,7 @@ class _SpeakTextTask(QtCore.QRunnable):
                 .strip()
                 .lower()
             )
-            max_chars = 800 if engine == "chatterbox" else 420
+            max_chars = 600 if engine == "neutts" else 420
             if self.chunks:
                 raw_chunks = [normalize_speech_text(c) for c in self.chunks]
                 indexed_chunks = [

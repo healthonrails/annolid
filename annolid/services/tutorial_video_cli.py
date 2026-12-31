@@ -36,7 +36,7 @@ def _add_voice_override_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--engine",
-        choices=("auto", "pocket", "kokoro", "chatterbox", "gtts"),
+        choices=("auto", "pocket", "kokoro", "neutts", "gtts"),
         default=None,
         help="Override TTS engine (default: active Annolid PDF Speech setting).",
     )
@@ -48,7 +48,7 @@ def _add_voice_override_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--prompt",
         default=None,
-        help="Override reference voice prompt WAV path (Pocket or Chatterbox).",
+        help="Override reference voice prompt path (Pocket WAV or NeuTTS WAV/MTV/PT).",
     )
     parser.add_argument(
         "--speed",

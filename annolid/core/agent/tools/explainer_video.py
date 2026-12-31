@@ -169,7 +169,7 @@ class AnnolidExplainerVideoTool(FunctionTool):
                 },
                 "engine": {
                     "type": "string",
-                    "enum": ["auto", "pocket", "kokoro", "chatterbox", "gtts"],
+                    "enum": ["auto", "pocket", "kokoro", "neutts", "gtts"],
                     "description": "Optional TTS engine override.",
                 },
                 "voice": {

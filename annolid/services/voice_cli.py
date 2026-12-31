@@ -13,7 +13,9 @@ from typing import Optional, Sequence
 
 from annolid.services.voice_service import (
     DEFAULT_TEST_SAMPLE_TEXT,
+    download_neutts_voice_pack,
     export_speech_audio,
+    list_neutts_voices,
     load_narration_script,
     narrate_scenes,
     resolve_voice_settings,
@@ -39,19 +41,19 @@ def _add_voice_override_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--engine",
-        choices=("auto", "pocket", "kokoro", "chatterbox", "gtts"),
+        choices=("auto", "pocket", "kokoro", "neutts", "gtts"),
         default=None,
         help="Override TTS engine (default: active Annolid PDF Speech setting).",
     )
     parser.add_argument(
         "--voice",
         default=None,
-        help="Override built-in voice ID (e.g. Pocket 'alba'/'marius' or Kokoro 'af_sarah').",
+        help="Override built-in voice ID (e.g. Pocket 'alba'/'marius', Kokoro 'af_sarah', or NeuTTS 'arthur'/'emily').",
     )
     parser.add_argument(
         "--prompt",
         default=None,
-        help="Override reference voice prompt WAV path (Pocket or Chatterbox).",
+        help="Override reference voice prompt path (Pocket WAV or NeuTTS WAV/MTV/PT).",
     )
     parser.add_argument(
         "--speed",
@@ -77,8 +79,8 @@ def _cmd_status(args: argparse.Namespace) -> int:
     print(f"Engine       : {settings.get('engine')}")
     if settings.get("pocket_prompt_path"):
         print(f"Pocket Prompt: {settings.get('pocket_prompt_path')}")
-    if settings.get("chatterbox_voice_path"):
-        print(f"Chatterbox   : {settings.get('chatterbox_voice_path')}")
+    if settings.get("neutts_ref_audio_path"):
+        print(f"NeuTTS Ref   : {settings.get('neutts_ref_audio_path')}")
 
     warnings = summary.get("warnings") or []
     for warn in warnings:
@@ -281,12 +283,60 @@ def _cmd_profile_import(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_neutts_voices(args: argparse.Namespace) -> int:
+    voices = list_neutts_voices(model=args.model, language=str(args.lang or ""))
+    if args.json:
+        print(
+            json.dumps(
+                {"model": args.model or "default", "voices": voices},
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 0
+    if not voices:
+        print("No matching NeuTTS voices found.")
+        return 0
+    for item in voices:
+        status = "ready" if item.get("downloaded") else "downloadable"
+        accent = f", {item['accent']}" if item.get("accent") else ""
+        print(
+            f"  - {item['id']:10s} | {item['language_name']:10s} | "
+            f"{item.get('gender', '') or '-':6s}{accent} [{status}]"
+        )
+    return 0
+
+
+def _cmd_download_voice(args: argparse.Namespace) -> int:
+    def _progress(msg: str) -> None:
+        if not args.json:
+            print(msg, flush=True)
+
+    result = download_neutts_voice_pack(
+        str(args.voice or ""),
+        model=args.model,
+        language=str(args.lang or ""),
+        auto_install=not bool(args.no_auto_install),
+        activate=bool(args.activate),
+        progress_callback=_progress,
+    )
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        print(result.get("message", "NeuTTS voice ready."))
+        if result.get("ref_audio_path"):
+            print(f"  Ref audio: {result['ref_audio_path']}")
+        if result.get("activated"):
+            print("  Activated as Annolid's default voice.")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="annolid-run voice",
         description=(
             "Unified Annolid voice synthesis, multi-scene narration, and shareable "
-            "voice profiles (Pocket/Kyutai, Kokoro, Chatterbox, gTTS)."
+            "voice profiles (Pocket/Kyutai, Kokoro, NeuTTS, gTTS)."
         ),
     )
     sub = parser.add_subparsers(dest="voice_cmd", required=True)
@@ -297,6 +347,56 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_status.add_argument("--json", action="store_true", help="Emit JSON summary.")
     p_status.set_defaults(_handler=_cmd_status)
+
+    p_nv = sub.add_parser(
+        "neutts-voices",
+        help="List built-in and downloadable NeuTTS voices across supported languages.",
+    )
+    p_nv.add_argument(
+        "--model",
+        default=None,
+        help="NeuTTS model ID (e.g. neutts-mini, neutts-2e, neuphonic/neutts-air-q4-gguf).",
+    )
+    p_nv.add_argument(
+        "--lang",
+        default="",
+        help="Filter by language code (en, fr, de, es, it, pt, ja, ko, zh).",
+    )
+    p_nv.add_argument("--json", action="store_true", help="Emit JSON list.")
+    p_nv.set_defaults(_handler=_cmd_neutts_voices)
+
+    p_dl = sub.add_parser(
+        "download-voice",
+        help="Auto-install neutts if missing and download/prepare a NeuTTS model & voice.",
+    )
+    p_dl.add_argument(
+        "voice",
+        nargs="?",
+        default="",
+        help="Optional voice ID (e.g. arthur, nora, camille, haruka, wei, emily, dave).",
+    )
+    p_dl.add_argument(
+        "--model",
+        default=None,
+        help="NeuTTS model ID (default: active setting or neutts-mini).",
+    )
+    p_dl.add_argument(
+        "--lang",
+        default="",
+        help="Target language code (en, fr, de, es, it, pt, ja, ko, zh).",
+    )
+    p_dl.add_argument(
+        "--no-auto-install",
+        action="store_true",
+        help="Fail instead of auto-installing the neutts Python package if missing.",
+    )
+    p_dl.add_argument(
+        "--activate",
+        action="store_true",
+        help="Activate NeuTTS with the downloaded voice as Annolid's default engine.",
+    )
+    p_dl.add_argument("--json", action="store_true", help="Emit JSON status.")
+    p_dl.set_defaults(_handler=_cmd_download_voice)
 
     p_speak = sub.add_parser(
         "speak", help="Synthesize text to an audio file (.wav/.mp3/.m4a) or play aloud."
@@ -377,7 +477,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ps.add_argument(
         "--engine",
-        choices=("auto", "pocket", "kokoro", "chatterbox", "gtts"),
+        choices=("auto", "pocket", "kokoro", "neutts", "gtts"),
         default=None,
     )
     ps.add_argument("--voice", default=None)

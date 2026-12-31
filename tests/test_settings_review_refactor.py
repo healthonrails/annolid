@@ -713,26 +713,34 @@ def test_llm_settings_dialog_box_url_validation_tts_reload_and_closing_guard(
         dialog._open_box_auth_url()
         assert opened_urls == []
 
-        # TTS engine selection enables/disables engine groups and reloads all 4 Chatterbox fields
+        # TTS engine selection enables/disables engine groups and reloads all NeuTTS fields
         apply_tts_settings_to_form(
             dialog,
             {
-                "engine": "chatterbox",
-                "chatterbox_voice_path": "/voices/mouse.wav",
-                "chatterbox_dtype": "fp16",
-                "chatterbox_max_new_tokens": 2048,
-                "chatterbox_repetition_penalty": 1.35,
-                "chatterbox_apply_watermark": True,
+                "engine": "neutts",
+                "neutts_model": "neutts-2e",
+                "neutts_speaker": "emily",
+                "neutts_emotion": "happy",
+                "neutts_ref_audio_path": "/voices/mouse.wav",
+                "neutts_ref_text": "Reference sample from the lab.",
+                "neutts_codec_repo": "neuphonic/distill-neucodec",
+                "neutts_device": "cpu",
+                "neutts_speed": 1.15,
+                "neutts_auto_detect_language": False,
             },
         )
         collected = collect_tts_form(dialog)
-        assert collected["engine"] == "chatterbox"
-        assert collected["chatterbox_voice_path"] == "/voices/mouse.wav"
-        assert collected["chatterbox_dtype"] == "fp16"
-        assert collected["chatterbox_max_new_tokens"] == 2048
-        assert abs(float(collected["chatterbox_repetition_penalty"]) - 1.35) < 1e-6
-        assert collected["chatterbox_apply_watermark"] is True
-        assert dialog._tts_chatterbox_group.isEnabled() is True
+        assert collected["engine"] == "neutts"
+        assert collected["neutts_model"] == "neutts-2e"
+        assert collected["neutts_speaker"] == "emily"
+        assert collected["neutts_emotion"] == "happy"
+        assert collected["neutts_ref_audio_path"] == "/voices/mouse.wav"
+        assert collected["neutts_ref_text"] == "Reference sample from the lab."
+        assert collected["neutts_codec_repo"] == "neuphonic/distill-neucodec"
+        assert collected["neutts_device"] == "cpu"
+        assert abs(float(collected["neutts_speed"]) - 1.15) < 1e-6
+        assert collected["neutts_auto_detect_language"] is False
+        assert dialog._tts_neutts_group.isEnabled() is True
         assert dialog._tts_kokoro_group.isEnabled() is False
 
         # Voice Studio cancel must NOT prematurely save unsaved TTS edits

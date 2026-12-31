@@ -36,7 +36,7 @@ def _add_voice_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--engine",
-        choices=("auto", "pocket", "kokoro", "chatterbox", "gtts"),
+        choices=("auto", "pocket", "kokoro", "neutts", "gtts"),
         default=None,
         help="Override TTS engine (default: active Annolid PDF Speech setting).",
     )

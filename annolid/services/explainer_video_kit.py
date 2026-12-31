@@ -6,7 +6,7 @@ whiteboard lecture videos so every new explainer video automatically reuses:
 1. **Active Annolid PDF Speech / Voice Studio settings** (``~/.annolid/tts_settings.json``
    and named profiles in ``~/.annolid/voice_profiles.json`` via
    ``annolid.services.voice_service``) — supporting Kokoro, Pocket TTS (built-in
-   voices or custom voice prompt WAVs), and Chatterbox with zero hardcoded paths.
+   voices or custom voice prompt WAVs), and NeuTTS with zero hardcoded paths.
 2. **Pronunciation normalization for ML/scientific acronyms** (``mAP``, ``IoU``,
    ``AP``, ``TP/FP/FN``, ``PASCAL VOC``, ``mAP@0.5:0.95``, etc.) while keeping
    clean technical notation in ``captions.srt``.

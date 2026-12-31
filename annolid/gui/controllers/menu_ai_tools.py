@@ -267,7 +267,7 @@ class MenuAiToolsMixin:
                 "text": w.tr("&Voice && Narration Studio…"),
                 "slot": w.open_voice_studio,
                 "tip": w.tr(
-                    "Configure Pocket (Kyutai), Kokoro, Chatterbox, and gTTS voices, save/share portable voice profile bundles, preview speech, export WAV/MP3 audio, and generate multi-scene narration packs with SRT captions"
+                    "Configure Pocket (Kyutai), Kokoro, NeuTTS, and gTTS voices, save/share portable voice profile bundles, preview speech, export WAV/MP3 audio, and generate multi-scene narration packs with SRT captions"
                 ),
             },
             {

@@ -12,6 +12,12 @@ import tempfile
 from typing import Any, Dict, List, Mapping, Optional, Union
 import zipfile
 
+from annolid.agents.neutts_tts import (
+    DEFAULT_CODEC_REPO as NEUTTS_DEFAULT_CODEC_REPO,
+    DEFAULT_DEVICE as NEUTTS_DEFAULT_DEVICE,
+    DEFAULT_EMOTION as NEUTTS_DEFAULT_EMOTION,
+    DEFAULT_MODEL as NEUTTS_DEFAULT_MODEL,
+)
 from annolid.agents.pocket_tts import DEFAULT_VOICE as POCKET_DEFAULT_VOICE
 from annolid.utils.atomic_io import atomic_write_bytes, atomic_write_json
 
@@ -24,7 +30,9 @@ VOICE_BUNDLE_SCHEMA_VERSION = 1
 _MAX_IMPORT_JSON_BYTES = 1 * 1024 * 1024
 _MAX_IMPORT_PROMPT_BYTES = 50 * 1024 * 1024
 _MAX_IMPORT_TOTAL_BYTES = 100 * 1024 * 1024
-_ALLOWED_PROMPT_EXTENSIONS = frozenset({".wav", ".flac", ".mp3", ".ogg", ".m4a"})
+_ALLOWED_PROMPT_EXTENSIONS = frozenset(
+    {".wav", ".flac", ".mp3", ".ogg", ".m4a", ".mtv"}
+)
 _REMOTE_VOICE_PREFIXES = ("http://", "https://", "hf://", "ftp://")
 
 _DEFAULT_SETTINGS: Dict[str, Any] = {
@@ -35,15 +43,19 @@ _DEFAULT_SETTINGS: Dict[str, Any] = {
     "pocket_voice": POCKET_DEFAULT_VOICE,
     "pocket_prompt_path": "",
     "pocket_speed": 1.0,
-    "chatterbox_voice_path": "",
-    "chatterbox_dtype": "fp32",
-    "chatterbox_max_new_tokens": 1024,
-    "chatterbox_repetition_penalty": 1.2,
-    "chatterbox_apply_watermark": False,
+    "neutts_model": NEUTTS_DEFAULT_MODEL,
+    "neutts_speaker": "",
+    "neutts_emotion": NEUTTS_DEFAULT_EMOTION,
+    "neutts_ref_audio_path": "",
+    "neutts_ref_text": "",
+    "neutts_codec_repo": NEUTTS_DEFAULT_CODEC_REPO,
+    "neutts_device": NEUTTS_DEFAULT_DEVICE,
+    "neutts_speed": 1.0,
+    "neutts_auto_detect_language": True,
 }
 
 VOICE_SETTINGS_KEYS: tuple[str, ...] = tuple(_DEFAULT_SETTINGS.keys())
-_PROMPT_PATH_KEYS: tuple[str, ...] = ("pocket_prompt_path", "chatterbox_voice_path")
+_PROMPT_PATH_KEYS: tuple[str, ...] = ("pocket_prompt_path", "neutts_ref_audio_path")
 
 
 def _normalise_settings(settings: Dict[str, Any]) -> Dict[str, Any]:
@@ -159,26 +171,45 @@ def extract_voice_settings(raw: Mapping[str, Any]) -> Dict[str, Any]:
         merged["pocket_speed"] = float(merged.get("pocket_speed", 1.0))
     except (TypeError, ValueError):
         merged["pocket_speed"] = 1.0
-    merged["chatterbox_voice_path"] = str(
-        merged.get("chatterbox_voice_path", "") or ""
+    merged["neutts_model"] = (
+        str(
+            merged.get("neutts_model", NEUTTS_DEFAULT_MODEL) or NEUTTS_DEFAULT_MODEL
+        ).strip()
+        or NEUTTS_DEFAULT_MODEL
+    )
+    merged["neutts_speaker"] = str(merged.get("neutts_speaker", "") or "").strip()
+    merged["neutts_emotion"] = (
+        str(
+            merged.get("neutts_emotion", NEUTTS_DEFAULT_EMOTION)
+            or NEUTTS_DEFAULT_EMOTION
+        )
+        .strip()
+        .lower()
+        or NEUTTS_DEFAULT_EMOTION
+    )
+    merged["neutts_ref_audio_path"] = str(
+        merged.get("neutts_ref_audio_path", "") or ""
     ).strip()
-    merged["chatterbox_dtype"] = (
-        str(merged.get("chatterbox_dtype", "fp32") or "fp32").strip() or "fp32"
+    merged["neutts_ref_text"] = str(merged.get("neutts_ref_text", "") or "").strip()
+    merged["neutts_codec_repo"] = (
+        str(
+            merged.get("neutts_codec_repo", NEUTTS_DEFAULT_CODEC_REPO)
+            or NEUTTS_DEFAULT_CODEC_REPO
+        ).strip()
+        or NEUTTS_DEFAULT_CODEC_REPO
+    )
+    merged["neutts_device"] = (
+        str(merged.get("neutts_device", NEUTTS_DEFAULT_DEVICE) or NEUTTS_DEFAULT_DEVICE)
+        .strip()
+        .lower()
+        or NEUTTS_DEFAULT_DEVICE
     )
     try:
-        merged["chatterbox_max_new_tokens"] = int(
-            merged.get("chatterbox_max_new_tokens", 1024)
-        )
+        merged["neutts_speed"] = float(merged.get("neutts_speed", 1.0))
     except (TypeError, ValueError):
-        merged["chatterbox_max_new_tokens"] = 1024
-    try:
-        merged["chatterbox_repetition_penalty"] = float(
-            merged.get("chatterbox_repetition_penalty", 1.2)
-        )
-    except (TypeError, ValueError):
-        merged["chatterbox_repetition_penalty"] = 1.2
-    merged["chatterbox_apply_watermark"] = bool(
-        merged.get("chatterbox_apply_watermark", False)
+        merged["neutts_speed"] = 1.0
+    merged["neutts_auto_detect_language"] = bool(
+        merged.get("neutts_auto_detect_language", True)
     )
     return merged
 
@@ -224,14 +255,14 @@ def validate_prompt_paths(settings: Mapping[str, Any]) -> List[str]:
                 f"Pocket prompt file not found ({pocket_prompt}); will fall back to "
                 f"built-in voice '{settings.get('pocket_voice', POCKET_DEFAULT_VOICE)}'."
             )
-    if engine in {"chatterbox", "auto"}:
-        cb_prompt = str(settings.get("chatterbox_voice_path", "") or "").strip()
+    if engine in {"neutts", "auto"}:
+        nt_ref = str(settings.get("neutts_ref_audio_path", "") or "").strip()
         if (
-            cb_prompt
-            and not _is_remote_voice_spec(cb_prompt)
-            and not Path(cb_prompt).expanduser().is_file()
+            nt_ref
+            and not _is_remote_voice_spec(nt_ref)
+            and not Path(nt_ref).expanduser().is_file()
         ):
-            warnings.append(f"Chatterbox voice prompt file not found ({cb_prompt}).")
+            warnings.append(f"NeuTTS reference voice file not found ({nt_ref}).")
     return warnings
 
 
@@ -249,13 +280,25 @@ def describe_tts_settings(settings: Mapping[str, Any]) -> str:
         return f"Pocket (Kyutai) · {source} · {snap['pocket_speed']:.2f}×"
     if engine == "kokoro":
         return f"Kokoro · {snap['voice']} ({snap['lang']}) · {snap['speed']:.2f}×"
-    if engine == "chatterbox":
-        prompt = str(snap["chatterbox_voice_path"])
-        prompt_name = Path(prompt).name if prompt else "default"
-        return f"Chatterbox · {prompt_name} ({snap['chatterbox_dtype']})"
+    if engine == "neutts":
+        model = str(snap["neutts_model"])
+        ref_audio = str(snap["neutts_ref_audio_path"])
+        speaker = str(snap["neutts_speaker"])
+        if ref_audio:
+            source = f"clone: {Path(ref_audio).name}"
+        elif speaker:
+            source = f"speaker: {speaker}"
+        else:
+            source = "auto voice"
+        lang_tag = (
+            "auto-lang"
+            if bool(snap.get("neutts_auto_detect_language", True))
+            else str(snap["lang"])
+        )
+        return f"NeuTTS ({model}) · {source} ({lang_tag}) · {snap['neutts_speed']:.2f}×"
     if engine == "gtts":
         return f"gTTS · {snap['lang']}"
-    return f"Auto · Kokoro ({snap['voice']}) → Pocket ({snap['pocket_voice']})"
+    return f"Auto · Kokoro ({snap['voice']}) → Pocket ({snap['pocket_voice']}) → NeuTTS ({snap['neutts_model']})"
 
 
 # ---------------------------------------------------------------------------
@@ -391,7 +434,7 @@ def export_voice_profile_bundle(
     """Export a shareable voice profile as a portable ``.zip`` bundle or ``.json`` file.
 
     When exporting to ``.zip`` with ``include_prompt_audio=True`` (recommended), any
-    existing local voice prompt audio file (e.g. Pocket or Chatterbox reference WAV)
+    existing local voice prompt audio file (e.g. Pocket WAV or NeuTTS WAV/MTV)
     is copied into ``prompts/`` inside the archive and referenced via a portable
     relative path so zero machine-local paths are leaked.
     """

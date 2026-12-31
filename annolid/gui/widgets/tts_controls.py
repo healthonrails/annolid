@@ -38,6 +38,20 @@ from annolid.agents.kokoro_tts import (
     get_available_voices,
     get_suggested_languages,
 )
+from annolid.agents.neutts_tts import (
+    DEFAULT_CODEC_REPO as NEUTTS_DEFAULT_CODEC_REPO,
+    DEFAULT_DEVICE as NEUTTS_DEFAULT_DEVICE,
+    DEFAULT_EMOTION as NEUTTS_DEFAULT_EMOTION,
+    DEFAULT_MODEL as NEUTTS_DEFAULT_MODEL,
+    classify_model_family as classify_neutts_model_family,
+    get_available_codecs as get_neutts_codecs,
+    get_available_devices as get_neutts_devices,
+    get_available_emotions as get_neutts_emotions,
+    get_available_models as get_neutts_models,
+    get_voice_catalog as get_neutts_voice_catalog,
+    is_neutts_installed,
+    required_capability_for_model as neutts_required_capability,
+)
 from annolid.agents.pocket_tts import (
     DEFAULT_VOICE as POCKET_DEFAULT_VOICE,
     get_available_voices as get_pocket_voices,
@@ -268,6 +282,90 @@ class _VoicePreviewWorker(QtCore.QObject):
             self.finished.emit("", str(exc))
 
 
+def ensure_neutts_gui_ready(
+    parent: Optional[QtWidgets.QWidget],
+    settings: Optional[Mapping[str, object]] = None,
+    *,
+    profile: Optional[str] = None,
+    force_neutts: bool = False,
+) -> bool:
+    """Ensure the ``neutts`` package is installed on the GUI thread when NeuTTS is active."""
+    resolved: Mapping[str, object]
+    if settings is not None:
+        resolved = settings
+    elif profile:
+        prof = get_voice_profile(profile)
+        resolved = dict(prof.get("settings") or {}) if prof is not None else {}
+    else:
+        resolved = load_tts_settings()
+
+    engine = str(resolved.get("engine", "") or "").strip().lower()
+    if not force_neutts and engine != "neutts":
+        return True
+
+    model = (
+        str(
+            resolved.get("neutts_model", NEUTTS_DEFAULT_MODEL) or NEUTTS_DEFAULT_MODEL
+        ).strip()
+        or NEUTTS_DEFAULT_MODEL
+    )
+    if is_neutts_installed(model):
+        return True
+
+    from annolid.gui.runtime_installer import ensure_gui_capability
+
+    cap_name = neutts_required_capability(model)
+    return bool(
+        ensure_gui_capability(
+            parent,
+            cap_name,
+            feature_title=f"NeuTTS Speech & Voice Cloning ({model})",
+        )
+    )
+
+
+class _NeuTTSDownloadWorker(QtCore.QObject):
+    """Background worker that downloads/prepares a NeuTTS model and voice pack."""
+
+    progress = QtCore.Signal(str)
+    finished = QtCore.Signal(object, str)  # result dict, error message
+
+    def __init__(
+        self,
+        *,
+        voice_id: str,
+        model: str,
+        language: str,
+        codec_repo: str,
+        device: str,
+    ) -> None:
+        super().__init__()
+        self._voice_id = str(voice_id or "")
+        self._model = str(model or NEUTTS_DEFAULT_MODEL)
+        self._language = str(language or "")
+        self._codec_repo = str(codec_repo or NEUTTS_DEFAULT_CODEC_REPO)
+        self._device = str(device or NEUTTS_DEFAULT_DEVICE)
+
+    @QtCore.Slot()
+    def run(self) -> None:
+        try:
+            from annolid.services.voice_service import download_neutts_voice_pack
+
+            result = download_neutts_voice_pack(
+                self._voice_id,
+                model=self._model,
+                language=self._language,
+                codec_repo=self._codec_repo,
+                device=self._device,
+                auto_install=False,
+                activate=False,
+                progress_callback=lambda msg: self.progress.emit(str(msg)),
+            )
+            self.finished.emit(result, "")
+        except Exception as exc:
+            self.finished.emit(None, str(exc))
+
+
 class _PromptPathRow(QWidget):
     """Prompt selector block with Browse, Record, and Clear actions."""
 
@@ -280,9 +378,11 @@ class _PromptPathRow(QWidget):
         *,
         placeholder: str,
         dialog_title: str,
+        file_filter: str = "Audio Files (*.wav *.flac *.mp3 *.ogg *.m4a);;All Files (*)",
     ) -> None:
         super().__init__(parent)
         self._dialog_title = dialog_title
+        self._file_filter = file_filter
         self._path = ""
 
         layout = QVBoxLayout(self)
@@ -328,7 +428,7 @@ class _PromptPathRow(QWidget):
             self,
             self._dialog_title,
             str(Path.home()),
-            "Audio Files (*.wav *.flac *.mp3 *.ogg *.m4a);;All Files (*)",
+            self._file_filter,
         )
         if path:
             self.set_path(path)
@@ -367,31 +467,62 @@ class TtsControlsWidget(QWidget):
         self._settings = load_tts_settings()
         self._show_profiles = bool(show_profiles)
         self._show_studio_button = bool(show_studio_button)
-        self._prewarm_key: tuple[str, str] | None = None
+        self._prewarm_key: tuple[str, str, str, str, str] | None = None
         self._prewarm_pocket_key: tuple[str, str] | None = None
         self._preview_thread: Optional[QtCore.QThread] = None
         self._preview_worker: Optional[_VoicePreviewWorker] = None
         self._previewing = False
+        self._download_thread: Optional[QtCore.QThread] = None
+        self._download_worker: Optional[_NeuTTSDownloadWorker] = None
         self._syncing_ui = False
         self._fallback_studio_dialog: Optional[QtWidgets.QDialog] = None
 
         self._pocket_prompt_path = str(
             self._settings.get("pocket_prompt_path", "")
         ).strip()
-        self._chatterbox_voice_path = str(
-            self._settings.get("chatterbox_voice_path", "")
+        self._neutts_model = (
+            str(
+                self._settings.get("neutts_model", NEUTTS_DEFAULT_MODEL)
+                or NEUTTS_DEFAULT_MODEL
+            ).strip()
+            or NEUTTS_DEFAULT_MODEL
+        )
+        self._neutts_speaker = str(
+            self._settings.get("neutts_speaker", "") or ""
         ).strip()
-        self._chatterbox_dtype = (
-            str(self._settings.get("chatterbox_dtype", "fp32")).strip() or "fp32"
+        self._neutts_emotion = (
+            str(
+                self._settings.get("neutts_emotion", NEUTTS_DEFAULT_EMOTION)
+                or NEUTTS_DEFAULT_EMOTION
+            ).strip()
+            or NEUTTS_DEFAULT_EMOTION
         )
-        self._chatterbox_max_new_tokens = int(
-            self._settings.get("chatterbox_max_new_tokens", 1024)
+        self._neutts_ref_audio_path = str(
+            self._settings.get("neutts_ref_audio_path", "") or ""
+        ).strip()
+        self._neutts_ref_text = str(
+            self._settings.get("neutts_ref_text", "") or ""
+        ).strip()
+        self._neutts_codec_repo = (
+            str(
+                self._settings.get("neutts_codec_repo", NEUTTS_DEFAULT_CODEC_REPO)
+                or NEUTTS_DEFAULT_CODEC_REPO
+            ).strip()
+            or NEUTTS_DEFAULT_CODEC_REPO
         )
-        self._chatterbox_repetition_penalty = float(
-            self._settings.get("chatterbox_repetition_penalty", 1.2)
+        self._neutts_device = (
+            str(
+                self._settings.get("neutts_device", NEUTTS_DEFAULT_DEVICE)
+                or NEUTTS_DEFAULT_DEVICE
+            ).strip()
+            or NEUTTS_DEFAULT_DEVICE
         )
-        self._chatterbox_apply_watermark = bool(
-            self._settings.get("chatterbox_apply_watermark", False)
+        try:
+            self._neutts_speed = float(self._settings.get("neutts_speed", 1.0))
+        except (TypeError, ValueError):
+            self._neutts_speed = 1.0
+        self._neutts_auto_detect_language = bool(
+            self._settings.get("neutts_auto_detect_language", True)
         )
 
         self._build_ui()
@@ -463,7 +594,7 @@ class TtsControlsWidget(QWidget):
         self.engine_combo.addItem("Auto (Recommended)", "auto")
         self.engine_combo.addItem("Kokoro", "kokoro")
         self.engine_combo.addItem("Pocket (Kyutai)", "pocket")
-        self.engine_combo.addItem("Chatterbox", "chatterbox")
+        self.engine_combo.addItem("NeuTTS (Neuphonic)", "neutts")
         self.engine_combo.addItem("gTTS", "gtts")
         self.engine_combo.setToolTip("Select the text-to-speech engine.")
 
@@ -488,19 +619,19 @@ class TtsControlsWidget(QWidget):
         self.page_auto = QWidget(self)
         self.page_kokoro = QWidget(self)
         self.page_pocket = QWidget(self)
-        self.page_chatterbox = QWidget(self)
+        self.page_neutts = QWidget(self)
         self.page_gtts = QWidget(self)
 
         self.pages.addWidget(self.page_auto)
         self.pages.addWidget(self.page_kokoro)
         self.pages.addWidget(self.page_pocket)
-        self.pages.addWidget(self.page_chatterbox)
+        self.pages.addWidget(self.page_neutts)
         self.pages.addWidget(self.page_gtts)
 
         self._build_auto_page()
         self._build_kokoro_page()
         self._build_pocket_page()
-        self._build_chatterbox_page()
+        self._build_neutts_page()
         self._build_gtts_page()
 
         # --- Active summary + Test Voice + Voice Studio quick bar
@@ -535,7 +666,7 @@ class TtsControlsWidget(QWidget):
         layout = QVBoxLayout(self.page_auto)
         msg = QLabel(
             "Auto mode automatically picks the first available local or online TTS engine:\n"
-            "Kokoro → Pocket (Kyutai) → Chatterbox → gTTS.\n\n"
+            "Kokoro → Pocket (Kyutai) → NeuTTS → gTTS.\n\n"
             "Pick a specific engine above to customize voices, speed, or custom WAV voice prompts.",
             self.page_auto,
         )
@@ -641,62 +772,194 @@ class TtsControlsWidget(QWidget):
         self.pocket_voice_combo.currentTextChanged.connect(self._persist_settings)
         self.pocket_speed_spin.valueChanged.connect(self._persist_settings)
 
-    def _build_chatterbox_page(self) -> None:
-        layout = QVBoxLayout(self.page_chatterbox)
+    def _build_neutts_page(self) -> None:
+        layout = QVBoxLayout(self.page_neutts)
 
-        box = QGroupBox("Chatterbox Settings", self.page_chatterbox)
+        box = QGroupBox("NeuTTS Settings", self.page_neutts)
         layout.addWidget(box)
 
         form = QFormLayout(box)
         form.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
 
-        self.chatterbox_prompt_row = _PromptPathRow(
-            self.page_chatterbox,
-            placeholder="Voice prompt WAV (recommended)",
-            dialog_title="Select Voice Prompt Audio",
+        self.neutts_model_combo = QComboBox(self.page_neutts)
+        self.neutts_model_combo.setEditable(True)
+        self.neutts_model_combo.setInsertPolicy(QComboBox.NoInsert)
+        self.neutts_model_combo.addItems(get_neutts_models())
+        self.neutts_model_combo.setCurrentText(self._neutts_model)
+        form.addRow("Model:", self.neutts_model_combo)
+
+        self.neutts_speaker_combo = QComboBox(self.page_neutts)
+        self.neutts_speaker_combo.setEditable(True)
+        self.neutts_speaker_combo.setInsertPolicy(QComboBox.NoInsert)
+        if self.neutts_speaker_combo.lineEdit() is not None:
+            self.neutts_speaker_combo.lineEdit().setPlaceholderText(
+                "Auto (match detected language) or speaker ID"
+            )
+        form.addRow("Voice:", self.neutts_speaker_combo)
+
+        self.neutts_auto_detect_lang_check = QCheckBox(
+            "Auto-detect language from text (9 languages)", self.page_neutts
         )
-        self.chatterbox_prompt_row.set_path(self._chatterbox_voice_path)
-        self.chatterbox_prompt_row.pathChanged.connect(
-            self._on_chatterbox_prompt_changed
+        self.neutts_auto_detect_lang_check.setChecked(self._neutts_auto_detect_language)
+        self.neutts_auto_detect_lang_check.setToolTip(
+            "Automatically detect English, French, German, Spanish, Italian, "
+            "Portuguese, Japanese, Korean, or Chinese and match a native stock voice."
         )
-        self.chatterbox_prompt_row.recordRequested.connect(self._record_voice_prompt)
-        form.addRow("Prompt:", self.chatterbox_prompt_row)
+        form.addRow("Language:", self.neutts_auto_detect_lang_check)
 
-        self.chatterbox_dtype_combo = QComboBox(self.page_chatterbox)
-        self.chatterbox_dtype_combo.addItems(["fp32", "fp16", "q8", "q4", "q4f16"])
-        self.chatterbox_dtype_combo.setCurrentText(self._chatterbox_dtype)
-        form.addRow("Dtype:", self.chatterbox_dtype_combo)
+        self.neutts_emotion_combo = QComboBox(self.page_neutts)
+        self.neutts_emotion_combo.addItems(get_neutts_emotions())
+        self.neutts_emotion_combo.setCurrentText(self._neutts_emotion)
+        self.neutts_emotion_combo.setToolTip(
+            "Emotion label used with expressive models such as neutts-2e."
+        )
+        form.addRow("Emotion:", self.neutts_emotion_combo)
 
-        self.chatterbox_max_tokens_spin = QSpinBox(self.page_chatterbox)
-        self.chatterbox_max_tokens_spin.setRange(128, 4096)
-        self.chatterbox_max_tokens_spin.setSingleStep(128)
-        self.chatterbox_max_tokens_spin.setValue(self._chatterbox_max_new_tokens)
-        form.addRow("Max tokens:", self.chatterbox_max_tokens_spin)
+        self.neutts_speed_spin = QDoubleSpinBox(self.page_neutts)
+        self.neutts_speed_spin.setRange(0.5, 2.0)
+        self.neutts_speed_spin.setSingleStep(0.05)
+        self.neutts_speed_spin.setDecimals(2)
+        self.neutts_speed_spin.setSuffix("×")
+        self.neutts_speed_spin.setValue(self._neutts_speed)
+        form.addRow("Speed:", self.neutts_speed_spin)
 
-        self.chatterbox_rep_penalty_spin = QDoubleSpinBox(self.page_chatterbox)
-        self.chatterbox_rep_penalty_spin.setRange(1.0, 3.0)
-        self.chatterbox_rep_penalty_spin.setSingleStep(0.05)
-        self.chatterbox_rep_penalty_spin.setDecimals(2)
-        self.chatterbox_rep_penalty_spin.setValue(self._chatterbox_repetition_penalty)
-        form.addRow("Repetition:", self.chatterbox_rep_penalty_spin)
+        self.neutts_prompt_row = _PromptPathRow(
+            self.page_neutts,
+            placeholder="Optional voice clone (.wav, .mtv, or .pt)",
+            dialog_title="Select NeuTTS Reference Voice",
+            file_filter="Voice Prompt Files (*.wav *.flac *.mp3 *.ogg *.m4a *.mtv *.pt);;All Files (*)",
+        )
+        self.neutts_prompt_row.set_path(self._neutts_ref_audio_path)
+        self.neutts_prompt_row.pathChanged.connect(self._on_neutts_prompt_changed)
+        self.neutts_prompt_row.recordRequested.connect(self._record_voice_prompt)
+        form.addRow("Ref audio:", self.neutts_prompt_row)
 
-        self.chatterbox_watermark_check = QCheckBox(self.page_chatterbox)
-        self.chatterbox_watermark_check.setChecked(self._chatterbox_apply_watermark)
-        form.addRow("Watermark:", self.chatterbox_watermark_check)
+        self.neutts_ref_text_edit = QLineEdit(self.page_neutts)
+        self.neutts_ref_text_edit.setPlaceholderText(
+            "Reference transcript (or auto-loads sidecar .txt)"
+        )
+        self.neutts_ref_text_edit.setText(self._neutts_ref_text)
+        form.addRow("Ref text:", self.neutts_ref_text_edit)
+
+        self.neutts_codec_combo = QComboBox(self.page_neutts)
+        self.neutts_codec_combo.setEditable(True)
+        self.neutts_codec_combo.setInsertPolicy(QComboBox.NoInsert)
+        self.neutts_codec_combo.addItems(get_neutts_codecs())
+        self.neutts_codec_combo.setCurrentText(self._neutts_codec_repo)
+        self.neutts_codec_combo.setToolTip(
+            "Neural audio codec used with NeuTTS Air / Nano backbones."
+        )
+        form.addRow("Codec:", self.neutts_codec_combo)
+
+        self.neutts_device_combo = QComboBox(self.page_neutts)
+        self.neutts_device_combo.addItems(get_neutts_devices())
+        self.neutts_device_combo.setCurrentText(self._neutts_device)
+        form.addRow("Device:", self.neutts_device_combo)
+
+        dl_row = QHBoxLayout()
+        dl_row.setContentsMargins(0, 0, 0, 0)
+        dl_row.setSpacing(6)
+        self.btn_neutts_download = QPushButton(
+            "Install & Download Voice…", self.page_neutts
+        )
+        self.btn_neutts_download.setToolTip(
+            "Install the optional neutts package if needed and download/prepare the selected model and voice."
+        )
+        self.btn_neutts_download.clicked.connect(self._on_neutts_download_clicked)
+        dl_row.addWidget(self.btn_neutts_download)
+        dl_row.addStretch(1)
+        layout.addLayout(dl_row)
+
+        hint = QLabel(
+            "NeuTTS Mini runs on-device without PyTorch and auto-detects 9 languages; "
+            "selecting NeuTTS or downloading a voice will install 'neutts' on demand.",
+            self.page_neutts,
+        )
+        hint.setWordWrap(True)
+        hint.setEnabled(False)
+        layout.addWidget(hint)
 
         layout.addStretch(1)
 
-        self.chatterbox_dtype_combo.currentTextChanged.connect(self._persist_settings)
-        self.chatterbox_max_tokens_spin.valueChanged.connect(self._persist_settings)
-        self.chatterbox_rep_penalty_spin.valueChanged.connect(self._persist_settings)
-        self.chatterbox_watermark_check.toggled.connect(self._persist_settings)
+        self._populate_neutts_voices(
+            self._neutts_model, select_speaker=self._neutts_speaker
+        )
+        self._sync_neutts_model_dependent_controls()
+
+        self.neutts_model_combo.currentTextChanged.connect(
+            self._on_neutts_model_changed
+        )
+        self.neutts_speaker_combo.currentIndexChanged.connect(self._persist_settings)
+        self.neutts_speaker_combo.currentTextChanged.connect(self._persist_settings)
+        self.neutts_auto_detect_lang_check.toggled.connect(self._persist_settings)
+        self.neutts_emotion_combo.currentTextChanged.connect(self._persist_settings)
+        self.neutts_speed_spin.valueChanged.connect(self._persist_settings)
+        self.neutts_ref_text_edit.editingFinished.connect(self._persist_settings)
+        self.neutts_codec_combo.currentTextChanged.connect(self._persist_settings)
+        self.neutts_device_combo.currentTextChanged.connect(self._persist_settings)
+
+    def _populate_neutts_voices(
+        self, model: str, *, select_speaker: Optional[str] = None
+    ) -> None:
+        current = (
+            self._selected_neutts_speaker()
+            if select_speaker is None
+            else str(select_speaker or "").strip()
+        )
+        voices = get_neutts_voice_catalog(model=model)
+        self.neutts_speaker_combo.blockSignals(True)
+        try:
+            self.neutts_speaker_combo.clear()
+            self.neutts_speaker_combo.addItem("Auto (match detected language)", "")
+            for voice in voices:
+                self.neutts_speaker_combo.addItem(voice.display_label(), voice.id)
+            if current:
+                idx = self.neutts_speaker_combo.findData(current.lower())
+                if idx < 0:
+                    idx = self.neutts_speaker_combo.findData(current)
+                if idx >= 0:
+                    self.neutts_speaker_combo.setCurrentIndex(idx)
+                else:
+                    self.neutts_speaker_combo.setCurrentText(current)
+            else:
+                self.neutts_speaker_combo.setCurrentIndex(0)
+        finally:
+            self.neutts_speaker_combo.blockSignals(False)
+
+    def _selected_neutts_speaker(self) -> str:
+        text = self.neutts_speaker_combo.currentText().strip()
+        idx = self.neutts_speaker_combo.currentIndex()
+        if idx >= 0 and text == self.neutts_speaker_combo.itemText(idx).strip():
+            data = self.neutts_speaker_combo.itemData(idx)
+            if data is not None:
+                return str(data).strip()
+        if text.lower().startswith("auto ("):
+            return ""
+        return text
+
+    def _sync_neutts_model_dependent_controls(self) -> None:
+        model = self.neutts_model_combo.currentText().strip() or NEUTTS_DEFAULT_MODEL
+        family = classify_neutts_model_family(model)
+        self.neutts_emotion_combo.setEnabled(family == "2e")
+        self.neutts_codec_combo.setEnabled(family == "backbone")
+        self.neutts_auto_detect_lang_check.setEnabled(family != "2e")
+        if is_neutts_installed(model):
+            self.btn_neutts_download.setText("Download / Prepare Voice")
+        else:
+            self.btn_neutts_download.setText("Install NeuTTS & Download Voice…")
+
+    def _on_neutts_model_changed(self, _text: str = "") -> None:
+        model = self.neutts_model_combo.currentText().strip() or NEUTTS_DEFAULT_MODEL
+        self._populate_neutts_voices(model)
+        self._sync_neutts_model_dependent_controls()
+        self._persist_settings()
 
     def _build_gtts_page(self) -> None:
         layout = QVBoxLayout(self.page_gtts)
         msg = QLabel(
             "gTTS uses Google Text-to-Speech.\n"
             "This engine typically only needs the app’s global network settings.\n"
-            "Select Kokoro/Pocket/Chatterbox for local voices and prompts.",
+            "Select Kokoro/Pocket/NeuTTS for local voices and prompts.",
             self.page_gtts,
         )
         msg.setWordWrap(True)
@@ -726,15 +989,20 @@ class TtsControlsWidget(QWidget):
             "pocket_voice": pocket_voice,
             "pocket_speed": pocket_speed,
             "pocket_prompt_path": pocket_prompt_path,
-            "chatterbox_voice_path": (self._chatterbox_voice_path or "").strip(),
-            "chatterbox_dtype": self.chatterbox_dtype_combo.currentText().strip()
-            or "fp32",
-            "chatterbox_max_new_tokens": int(self.chatterbox_max_tokens_spin.value()),
-            "chatterbox_repetition_penalty": float(
-                self.chatterbox_rep_penalty_spin.value()
-            ),
-            "chatterbox_apply_watermark": bool(
-                self.chatterbox_watermark_check.isChecked()
+            "neutts_model": self.neutts_model_combo.currentText().strip()
+            or NEUTTS_DEFAULT_MODEL,
+            "neutts_speaker": self._selected_neutts_speaker(),
+            "neutts_emotion": self.neutts_emotion_combo.currentText().strip()
+            or NEUTTS_DEFAULT_EMOTION,
+            "neutts_ref_audio_path": (self._neutts_ref_audio_path or "").strip(),
+            "neutts_ref_text": self.neutts_ref_text_edit.text().strip(),
+            "neutts_codec_repo": self.neutts_codec_combo.currentText().strip()
+            or NEUTTS_DEFAULT_CODEC_REPO,
+            "neutts_device": self.neutts_device_combo.currentText().strip()
+            or NEUTTS_DEFAULT_DEVICE,
+            "neutts_speed": float(self.neutts_speed_spin.value()),
+            "neutts_auto_detect_language": bool(
+                self.neutts_auto_detect_lang_check.isChecked()
             ),
         }
 
@@ -755,18 +1023,31 @@ class TtsControlsWidget(QWidget):
             self.pocket_speed_spin.setValue(float(clean["pocket_speed"]))
             self._pocket_prompt_path = str(clean["pocket_prompt_path"])
             self.pocket_prompt_row.set_path(self._pocket_prompt_path)
-            self._chatterbox_voice_path = str(clean["chatterbox_voice_path"])
-            self.chatterbox_prompt_row.set_path(self._chatterbox_voice_path)
-            self.chatterbox_dtype_combo.setCurrentText(str(clean["chatterbox_dtype"]))
-            self.chatterbox_max_tokens_spin.setValue(
-                int(clean["chatterbox_max_new_tokens"])
+            self._neutts_model = str(clean["neutts_model"])
+            self.neutts_model_combo.setCurrentText(self._neutts_model)
+            self._neutts_speaker = str(clean["neutts_speaker"])
+            self._populate_neutts_voices(
+                self._neutts_model, select_speaker=self._neutts_speaker
             )
-            self.chatterbox_rep_penalty_spin.setValue(
-                float(clean["chatterbox_repetition_penalty"])
+            self._neutts_emotion = str(clean["neutts_emotion"])
+            self.neutts_emotion_combo.setCurrentText(self._neutts_emotion)
+            self._neutts_ref_audio_path = str(clean["neutts_ref_audio_path"])
+            self.neutts_prompt_row.set_path(self._neutts_ref_audio_path)
+            self._neutts_ref_text = str(clean["neutts_ref_text"])
+            self.neutts_ref_text_edit.setText(self._neutts_ref_text)
+            self._neutts_codec_repo = str(clean["neutts_codec_repo"])
+            self.neutts_codec_combo.setCurrentText(self._neutts_codec_repo)
+            self._neutts_device = str(clean["neutts_device"])
+            self.neutts_device_combo.setCurrentText(self._neutts_device)
+            self._neutts_speed = float(clean["neutts_speed"])
+            self.neutts_speed_spin.setValue(self._neutts_speed)
+            self._neutts_auto_detect_language = bool(
+                clean.get("neutts_auto_detect_language", True)
             )
-            self.chatterbox_watermark_check.setChecked(
-                bool(clean["chatterbox_apply_watermark"])
+            self.neutts_auto_detect_lang_check.setChecked(
+                self._neutts_auto_detect_language
             )
+            self._sync_neutts_model_dependent_controls()
         finally:
             self._syncing_ui = False
 
@@ -931,6 +1212,15 @@ class TtsControlsWidget(QWidget):
             )
             return
 
+        cur_settings = self.current_settings()
+        if cur_settings.get("engine") == "neutts":
+            if not ensure_neutts_gui_ready(self, cur_settings):
+                self._refresh_status_badge(
+                    override_text="NeuTTS installation cancelled.", warn=True
+                )
+                return
+            self._sync_neutts_model_dependent_controls()
+
         from annolid.services.voice_service import DEFAULT_TEST_SAMPLE_TEXT
 
         self._previewing = True
@@ -942,7 +1232,7 @@ class TtsControlsWidget(QWidget):
         thread = configure_worker_thread_stack(QtCore.QThread())
         worker = _VoicePreviewWorker(
             text=DEFAULT_TEST_SAMPLE_TEXT,
-            settings=self.current_settings(),
+            settings=cur_settings,
         )
         worker.moveToThread(thread)
         anchor_thread(thread, worker)
@@ -953,8 +1243,107 @@ class TtsControlsWidget(QWidget):
         self._preview_worker = worker
         thread.start()
 
+    def _on_neutts_download_clicked(self) -> None:
+        if self._download_thread is not None and self._download_thread.isRunning():
+            self._refresh_status_badge(
+                override_text="NeuTTS voice download is already in progress…", warn=True
+            )
+            return
+
+        cur = self.current_settings()
+        if not ensure_neutts_gui_ready(self, cur, force_neutts=True):
+            self._refresh_status_badge(
+                override_text="NeuTTS installation cancelled.", warn=True
+            )
+            return
+        self._sync_neutts_model_dependent_controls()
+
+        model = str(
+            cur.get("neutts_model", NEUTTS_DEFAULT_MODEL) or NEUTTS_DEFAULT_MODEL
+        )
+        voice_id = str(cur.get("neutts_speaker", "") or "")
+        lang = (
+            ""
+            if bool(cur.get("neutts_auto_detect_language", True))
+            else str(cur.get("lang", "") or "")
+        )
+        codec_repo = str(
+            cur.get("neutts_codec_repo", NEUTTS_DEFAULT_CODEC_REPO)
+            or NEUTTS_DEFAULT_CODEC_REPO
+        )
+        device = str(
+            cur.get("neutts_device", NEUTTS_DEFAULT_DEVICE) or NEUTTS_DEFAULT_DEVICE
+        )
+
+        self.btn_neutts_download.setEnabled(False)
+        self._refresh_status_badge(
+            override_text=f"Downloading / preparing NeuTTS ({model})…"
+        )
+
+        from annolid.gui.qt_threads import anchor_thread
+
+        thread = configure_worker_thread_stack(QtCore.QThread())
+        worker = _NeuTTSDownloadWorker(
+            voice_id=voice_id,
+            model=model,
+            language=lang,
+            codec_repo=codec_repo,
+            device=device,
+        )
+        worker.moveToThread(thread)
+        anchor_thread(thread, worker)
+        thread.started.connect(worker.run)
+        worker.progress.connect(self._on_neutts_download_progress)
+        worker.finished.connect(self._on_neutts_download_finished)
+        worker.finished.connect(thread.quit, QtCore.Qt.DirectConnection)
+        self._download_thread = thread
+        self._download_worker = worker
+        thread.start()
+
+    @QtCore.Slot(str)
+    def _on_neutts_download_progress(self, message: str) -> None:
+        self._refresh_status_badge(override_text=str(message or ""))
+
+    @QtCore.Slot(object, str)
+    def _on_neutts_download_finished(self, result: object, error: str) -> None:
+        self.btn_neutts_download.setEnabled(True)
+        self._download_thread = None
+        self._download_worker = None
+        self._sync_neutts_model_dependent_controls()
+        if error:
+            self._refresh_status_badge(
+                override_text=f"NeuTTS download failed: {error}", warn=True
+            )
+            return
+
+        payload = result if isinstance(result, dict) else {}
+        model = str(
+            payload.get("model", self.neutts_model_combo.currentText().strip())
+            or NEUTTS_DEFAULT_MODEL
+        )
+        voice_id = str(payload.get("voice", "") or "")
+        ref_audio = str(payload.get("ref_audio_path", "") or "")
+        ref_text = str(payload.get("ref_text", "") or "")
+
+        self._syncing_ui = True
+        try:
+            self._populate_neutts_voices(model, select_speaker=voice_id or None)
+            if ref_audio:
+                self._neutts_ref_audio_path = ref_audio
+                self.neutts_prompt_row.set_path(ref_audio)
+            if ref_text and not self.neutts_ref_text_edit.text().strip():
+                self._neutts_ref_text = ref_text
+                self.neutts_ref_text_edit.setText(ref_text)
+        finally:
+            self._syncing_ui = False
+
+        self._persist_settings()
+        self._refresh_status_badge(
+            override_text=str(payload.get("message") or "NeuTTS voice ready.")
+        )
+
     def shutdown_workers(self, timeout_ms: int = 1500) -> None:
-        """Stop any active preview playback and wait for or detach the preview thread."""
+        """Stop any active preview playback and wait for or detach background threads."""
         from annolid.gui.qt_threads import retire_thread
 
         with contextlib.suppress(Exception):
@@ -972,6 +1361,19 @@ class TtsControlsWidget(QWidget):
         if thread is not None:
             retire_thread(
                 thread, worker, wait_ms=max(0, int(timeout_ms)), delete_later=True
+            )
+        dl_thread = self._download_thread
+        dl_worker = self._download_worker
+        self._download_thread = None
+        self._download_worker = None
+        if dl_worker is not None:
+            with contextlib.suppress(Exception):
+                dl_worker.progress.disconnect(self._on_neutts_download_progress)
+            with contextlib.suppress(Exception):
+                dl_worker.finished.disconnect(self._on_neutts_download_finished)
+        if dl_thread is not None:
+            retire_thread(
+                dl_thread, dl_worker, wait_ms=max(0, int(timeout_ms)), delete_later=True
             )
 
     @QtCore.Slot(str, str)
@@ -1054,13 +1456,13 @@ class TtsControlsWidget(QWidget):
             "auto": self.page_auto,
             "kokoro": self.page_kokoro,
             "pocket": self.page_pocket,
-            "chatterbox": self.page_chatterbox,
+            "neutts": self.page_neutts,
             "gtts": self.page_gtts,
         }
         self.pages.setCurrentWidget(page_map.get(engine, self.page_kokoro))
 
-        if engine == "chatterbox":
-            self._prewarm_chatterbox_async()
+        if engine == "neutts":
+            self._prewarm_neutts_async()
         if engine == "pocket":
             self._prewarm_pocket_async()
 
@@ -1085,44 +1487,84 @@ class TtsControlsWidget(QWidget):
                 self.pocket_speed_spin.setValue(1.0)
                 self._pocket_prompt_path = ""
                 self.pocket_prompt_row.set_path("")
-            elif engine == "chatterbox":
-                self._chatterbox_voice_path = ""
-                self.chatterbox_prompt_row.set_path("")
-                self.chatterbox_dtype_combo.setCurrentText("fp32")
-                self.chatterbox_max_tokens_spin.setValue(1024)
-                self.chatterbox_rep_penalty_spin.setValue(1.2)
-                self.chatterbox_watermark_check.setChecked(False)
+            elif engine == "neutts":
+                self._neutts_model = NEUTTS_DEFAULT_MODEL
+                self.neutts_model_combo.setCurrentText(NEUTTS_DEFAULT_MODEL)
+                self._neutts_speaker = ""
+                self._populate_neutts_voices(NEUTTS_DEFAULT_MODEL, select_speaker="")
+                self._neutts_emotion = NEUTTS_DEFAULT_EMOTION
+                self.neutts_emotion_combo.setCurrentText(NEUTTS_DEFAULT_EMOTION)
+                self._neutts_ref_audio_path = ""
+                self.neutts_prompt_row.set_path("")
+                self._neutts_ref_text = ""
+                self.neutts_ref_text_edit.setText("")
+                self._neutts_codec_repo = NEUTTS_DEFAULT_CODEC_REPO
+                self.neutts_codec_combo.setCurrentText(NEUTTS_DEFAULT_CODEC_REPO)
+                self._neutts_device = NEUTTS_DEFAULT_DEVICE
+                self.neutts_device_combo.setCurrentText(NEUTTS_DEFAULT_DEVICE)
+                self._neutts_speed = 1.0
+                self.neutts_speed_spin.setValue(1.0)
+                self._neutts_auto_detect_language = True
+                self.neutts_auto_detect_lang_check.setChecked(True)
+                self._sync_neutts_model_dependent_controls()
         finally:
             self._syncing_ui = False
         self._persist_settings()
 
-    def _prewarm_chatterbox_async(self) -> None:
+    def _prewarm_neutts_async(self) -> None:
         if _audio_disabled_by_env():
             return
-        dtype = self.chatterbox_dtype_combo.currentText().strip() or "fp32"
-        voice_path = (self._chatterbox_voice_path or "").strip()
-        if voice_path and not Path(voice_path).expanduser().is_file():
-            return
-        key = (dtype, voice_path)
+        model = self.neutts_model_combo.currentText().strip() or NEUTTS_DEFAULT_MODEL
+        ref_audio = (self._neutts_ref_audio_path or "").strip()
+        if ref_audio and not Path(ref_audio).expanduser().is_file():
+            ref_audio = ""
+        ref_text = self.neutts_ref_text_edit.text().strip()
+        codec_repo = (
+            self.neutts_codec_combo.currentText().strip() or NEUTTS_DEFAULT_CODEC_REPO
+        )
+        device = self.neutts_device_combo.currentText().strip() or NEUTTS_DEFAULT_DEVICE
+        lang = self.language_combo.currentText().strip() or DEFAULT_LANG
+        key = (model, ref_audio, ref_text, codec_repo, device)
         if self._prewarm_key == key:
             return
         self._prewarm_key = key
 
         class _Runnable(QtCore.QRunnable):
-            def __init__(self, dtype: str, voice_path: str) -> None:
+            def __init__(
+                self,
+                model: str,
+                ref_audio: str,
+                ref_text: str,
+                codec_repo: str,
+                device: str,
+                lang: str,
+            ) -> None:
                 super().__init__()
-                self._dtype = dtype
-                self._voice_path = voice_path
+                self._model = model
+                self._ref_audio = ref_audio
+                self._ref_text = ref_text
+                self._codec_repo = codec_repo
+                self._device = device
+                self._lang = lang
 
             def run(self) -> None:  # pragma: no cover
                 try:
-                    from annolid.agents.chatterbox_tts import prewarm
+                    from annolid.agents.neutts_tts import prewarm
 
-                    prewarm(voice_wav_path=self._voice_path, dtype=self._dtype)
+                    prewarm(
+                        model=self._model,
+                        ref_audio_path=self._ref_audio,
+                        ref_text=self._ref_text,
+                        codec_repo=self._codec_repo,
+                        device=self._device,
+                        lang=self._lang,
+                    )
                 except Exception:
                     return
 
-        QtCore.QThreadPool.globalInstance().start(_Runnable(dtype, voice_path))
+        QtCore.QThreadPool.globalInstance().start(
+            _Runnable(model, ref_audio, ref_text, codec_repo, device, lang)
+        )
 
     def _prewarm_pocket_async(self) -> None:
         if _audio_disabled_by_env():
@@ -1165,7 +1607,7 @@ class TtsControlsWidget(QWidget):
             return
         path = dialog.recorded_path()
         if path:
-            self.chatterbox_prompt_row.set_path(path)
+            self.neutts_prompt_row.set_path(path)
 
     def _record_pocket_prompt(self) -> None:
         dialog = VoicePromptRecorderDialog(self)
@@ -1175,8 +1617,8 @@ class TtsControlsWidget(QWidget):
         if path:
             self.pocket_prompt_row.set_path(path)
 
-    def _on_chatterbox_prompt_changed(self, path: str) -> None:
-        self._chatterbox_voice_path = path
+    def _on_neutts_prompt_changed(self, path: str) -> None:
+        self._neutts_ref_audio_path = path
         self._persist_settings()
 
     def _on_pocket_prompt_changed(self, path: str) -> None:

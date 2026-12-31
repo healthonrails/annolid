@@ -7,7 +7,9 @@ import numpy as np
 from annolid.utils.logger import logger
 
 
-def _adjust_pocket_speed(samples: np.ndarray, speed: float) -> np.ndarray:
+def _adjust_audio_speed(
+    samples: np.ndarray, speed: float, *, engine_label: str = "TTS"
+) -> np.ndarray:
     if speed <= 0 or abs(speed - 1.0) < 1e-3:
         return samples
     arr = np.asarray(samples, dtype=np.float32)
@@ -25,8 +27,9 @@ def _adjust_pocket_speed(samples: np.ndarray, speed: float) -> np.ndarray:
         pass
     except Exception as exc:
         logger.warning(
-            "Pitch-preserving Pocket TTS speed adjustment via librosa failed; "
+            "Pitch-preserving %s speed adjustment via librosa failed; "
             "falling back to scipy resample: %s",
+            engine_label,
             exc,
         )
     try:
@@ -37,9 +40,13 @@ def _adjust_pocket_speed(samples: np.ndarray, speed: float) -> np.ndarray:
     try:
         resampled = resample(arr, target_len)
     except Exception as exc:
-        logger.warning("Pocket TTS speed adjustment failed: %s", exc)
+        logger.warning("%s speed adjustment failed: %s", engine_label, exc)
         return samples
     return np.asarray(resampled, dtype=np.float32)
+
+
+def _adjust_pocket_speed(samples: np.ndarray, speed: float) -> np.ndarray:
+    return _adjust_audio_speed(samples, speed, engine_label="Pocket TTS")
 
 
 def _synthesize_kokoro(
@@ -98,19 +105,43 @@ def _synthesize_pocket(
     return samples, sample_rate
 
 
-def _synthesize_chatterbox(
-    text: str, settings: Dict[str, object]
+def _synthesize_neutts(
+    text: str, settings: Dict[str, object], *, auto_install: bool = True
 ) -> Optional[Tuple[np.ndarray, int]]:
-    from annolid.agents.chatterbox_tts import text_to_speech
-
-    return text_to_speech(
-        text,
-        voice_wav_path=str(settings.get("chatterbox_voice_path", "")),
-        dtype=str(settings.get("chatterbox_dtype", "fp32")),
-        max_new_tokens=int(settings.get("chatterbox_max_new_tokens", 1024)),
-        repetition_penalty=float(settings.get("chatterbox_repetition_penalty", 1.2)),
-        apply_watermark=bool(settings.get("chatterbox_apply_watermark", False)),
+    from annolid.agents.neutts_tts import (
+        DEFAULT_CODEC_REPO,
+        DEFAULT_DEVICE,
+        DEFAULT_EMOTION,
+        DEFAULT_MODEL,
+        text_to_speech,
     )
+
+    audio = text_to_speech(
+        text,
+        model=str(settings.get("neutts_model", DEFAULT_MODEL) or DEFAULT_MODEL),
+        speaker=str(settings.get("neutts_speaker", "") or ""),
+        emotion=str(settings.get("neutts_emotion", DEFAULT_EMOTION) or DEFAULT_EMOTION),
+        ref_audio_path=str(settings.get("neutts_ref_audio_path", "") or ""),
+        ref_text=str(settings.get("neutts_ref_text", "") or ""),
+        codec_repo=str(
+            settings.get("neutts_codec_repo", DEFAULT_CODEC_REPO) or DEFAULT_CODEC_REPO
+        ),
+        device=str(settings.get("neutts_device", DEFAULT_DEVICE) or DEFAULT_DEVICE),
+        lang=str(settings.get("lang", "en-us") or "en-us"),
+        auto_detect_language=bool(settings.get("neutts_auto_detect_language", True)),
+        auto_install=auto_install,
+    )
+    if not audio:
+        return None
+    samples, sample_rate = audio
+    try:
+        speed = float(settings.get("neutts_speed", 1.0))
+    except (TypeError, ValueError):
+        speed = 1.0
+    samples = _adjust_audio_speed(samples, speed, engine_label="NeuTTS")
+    if samples.size == 0:
+        return None
+    return samples, sample_rate
 
 
 def _synthesize_gtts(
@@ -149,7 +180,7 @@ def synthesize_tts(
     """
     Synthesise audio for ``text`` using the configured TTS engine.
 
-    Supported engines: auto, kokoro, pocket, chatterbox, gtts.
+    Supported engines: auto, kokoro, pocket, neutts, gtts.
     """
     settings: Dict[str, object] = dict(tts_settings or {})
     engine = str(settings.get("engine", "auto") or "auto").strip().lower()
@@ -158,7 +189,7 @@ def synthesize_tts(
         return None
 
     if engine in {"", "auto"}:
-        engines = ("kokoro", "pocket", "chatterbox", "gtts")
+        engines = ("kokoro", "pocket", "neutts", "gtts")
     else:
         engines = (engine,)
 
@@ -168,8 +199,12 @@ def synthesize_tts(
                 audio = _synthesize_kokoro(text, settings)
             elif candidate == "pocket":
                 audio = _synthesize_pocket(text, settings)
-            elif candidate == "chatterbox":
-                audio = _synthesize_chatterbox(text, settings)
+            elif candidate == "neutts":
+                audio = _synthesize_neutts(
+                    text,
+                    settings,
+                    auto_install=(engine == "neutts"),
+                )
             elif candidate == "gtts":
                 audio = _synthesize_gtts(text, settings)
             else:

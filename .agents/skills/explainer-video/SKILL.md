@@ -133,7 +133,7 @@ Import directly from `annolid.services.explainer_video_kit` (re-exports all Mani
 
 ## 3. Automatic Annolid Defaults (Zero Hardcoded Paths)
 
-1. **Voice / PDF Speech settings**: Inherited automatically from `~/.annolid/tts_settings.json` and `~/.annolid/voice_profiles.json` (Kokoro, Pocket TTS + custom prompts, Chatterbox). Pass `profile=` / `engine=` / `voice=` / `prompt_path=` / `speed=` only when explicitly requested.
+1. **Voice / PDF Speech settings**: Inherited automatically from `~/.annolid/tts_settings.json` and `~/.annolid/voice_profiles.json` (Kokoro, Pocket TTS + custom prompts, NeuTTS). Pass `profile=` / `engine=` / `voice=` / `prompt_path=` / `speed=` only when explicitly requested.
 2. **Pronunciation Normalization + Per-Video Overrides**: `BeatSpec.tts=None` automatically normalizes common ML/scientific acronyms, units, percentages, and decimals while keeping crisp notation in `captions.srt`. Pass **topic- or video-specific acronyms, symbols, and proper nouns** locally via `extra_pronunciations={...}` (in `run_explainer_cli_script`, `render_explainer_video`, or `storyboard.json`) or per-beat `BeatSpec.tts=...` — never edit `explainer_video_narration.py` for an individual video. Always run `--check-tts` before synthesis to audit every spoken string in 0.1s!
 3. **Deadlock-Free Two-Pass FFmpeg + Broadcast Audio + Publishing Drafts**: Pass 1 raw RGB24 + master WAV (with cached outgoing transition frames); Pass 2 lossless `-c:v copy` + EBU R128 `loudnorm=I=-16:TP=-1.5:LRA=11` + soft English `mov_text` captions + `+faststart` + `youtube_description.txt` + `x_post.txt` + `README.txt` + `verify_tutorial_video`.
 

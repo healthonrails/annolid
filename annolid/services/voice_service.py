@@ -199,13 +199,17 @@ def resolve_voice_settings(
             # Explicit built-in voice override takes precedence unless prompt_path was also given.
             if prompt_path is None:
                 resolved["pocket_prompt_path"] = ""
+        elif active_engine == "neutts":
+            resolved["neutts_speaker"] = v
+            if prompt_path is None:
+                resolved["neutts_ref_audio_path"] = ""
         else:
             resolved["voice"] = v
 
     if prompt_path is not None:
         p_val = str(prompt_path).strip()
-        if active_engine == "chatterbox":
-            resolved["chatterbox_voice_path"] = p_val
+        if active_engine == "neutts":
+            resolved["neutts_ref_audio_path"] = p_val
         else:
             resolved["pocket_prompt_path"] = p_val
 
@@ -213,11 +217,19 @@ def resolve_voice_settings(
         sp = float(speed)
         if active_engine == "pocket":
             resolved["pocket_speed"] = sp
+        elif active_engine == "neutts":
+            resolved["neutts_speed"] = sp
         else:
             resolved["speed"] = sp
 
     if lang is not None and str(lang).strip():
-        resolved["lang"] = str(lang).strip()
+        lang_val = str(lang).strip()
+        if lang_val.lower() == "auto":
+            resolved["neutts_auto_detect_language"] = True
+        else:
+            resolved["lang"] = lang_val
+            if active_engine == "neutts":
+                resolved["neutts_auto_detect_language"] = False
 
     if fallback_on_missing_prompt:
         pocket_prompt = str(resolved.get("pocket_prompt_path", "") or "").strip()
@@ -892,7 +904,10 @@ def list_available_engines() -> Dict[str, Dict[str, Any]]:
     """Report availability of Annolid's optional TTS engines without heavy imports."""
     has_pocket = importlib.util.find_spec("pocket_tts") is not None
     has_kokoro = importlib.util.find_spec("kokoro_onnx") is not None
-    has_ort = importlib.util.find_spec("onnxruntime") is not None
+    has_neutts = (
+        importlib.util.find_spec("neutts") is not None
+        or importlib.util.find_spec("neuttsair") is not None
+    )
     has_gtts = importlib.util.find_spec("gtts") is not None
     has_sounddevice = importlib.util.find_spec("sounddevice") is not None
     has_ffmpeg = shutil.which("ffmpeg") is not None
@@ -908,10 +923,10 @@ def list_available_engines() -> Dict[str, Dict[str, Any]]:
             "available": has_kokoro,
             "install_hint": "pip install kokoro-onnx",
         },
-        "chatterbox": {
-            "label": "Chatterbox Turbo",
-            "available": has_ort,
-            "install_hint": "pip install onnxruntime transformers",
+        "neutts": {
+            "label": "NeuTTS (Neuphonic)",
+            "available": has_neutts,
+            "install_hint": "pip install neutts",
         },
         "gtts": {
             "label": "gTTS (online)",
@@ -929,6 +944,92 @@ def list_available_engines() -> Dict[str, Dict[str, Any]]:
             "install_hint": "Install ffmpeg on PATH",
         },
     }
+
+
+def list_neutts_voices(
+    *,
+    model: Optional[str] = None,
+    language: str = "",
+) -> list[Dict[str, Any]]:
+    """Return selectable NeuTTS voices with local readiness metadata."""
+    from annolid.agents.neutts_tts import DEFAULT_MODEL, get_voice_catalog
+
+    target_model = str(model or "").strip()
+    if not target_model:
+        target_model = str(
+            get_tts_settings_snapshot().get("neutts_model", DEFAULT_MODEL)
+            or DEFAULT_MODEL
+        )
+    return [
+        v.to_dict() for v in get_voice_catalog(model=target_model, language=language)
+    ]
+
+
+def download_neutts_voice_pack(
+    voice_id: str = "",
+    *,
+    model: Optional[str] = None,
+    language: str = "",
+    codec_repo: Optional[str] = None,
+    device: Optional[str] = None,
+    auto_install: bool = True,
+    activate: bool = False,
+    progress_callback: Optional[Callable[[str], None]] = None,
+) -> Dict[str, Any]:
+    """Ensure NeuTTS is installed and download/prepare the requested model & voice."""
+    from annolid.agents.neutts_tts import (
+        DEFAULT_CODEC_REPO,
+        DEFAULT_DEVICE,
+        DEFAULT_MODEL,
+        download_neutts_voice,
+    )
+    from annolid.utils.tts_settings import save_tts_settings
+
+    snap = get_tts_settings_snapshot()
+    target_model = (
+        str(model or snap.get("neutts_model", DEFAULT_MODEL) or DEFAULT_MODEL).strip()
+        or DEFAULT_MODEL
+    )
+    target_codec = (
+        str(
+            codec_repo
+            or snap.get("neutts_codec_repo", DEFAULT_CODEC_REPO)
+            or DEFAULT_CODEC_REPO
+        ).strip()
+        or DEFAULT_CODEC_REPO
+    )
+    target_device = (
+        str(
+            device or snap.get("neutts_device", DEFAULT_DEVICE) or DEFAULT_DEVICE
+        ).strip()
+        or DEFAULT_DEVICE
+    )
+    result = download_neutts_voice(
+        voice_id,
+        model=target_model,
+        language=language,
+        codec_repo=target_codec,
+        device=target_device,
+        auto_install=auto_install,
+        progress_callback=progress_callback,
+    )
+    if activate and result.get("ok"):
+        updates: Dict[str, Any] = {
+            "engine": "neutts",
+            "neutts_model": target_model,
+            "neutts_codec_repo": target_codec,
+            "neutts_device": target_device,
+            "neutts_speaker": str(result.get("voice", "") or ""),
+        }
+        if result.get("ref_audio_path"):
+            updates["neutts_ref_audio_path"] = str(result["ref_audio_path"])
+        if result.get("ref_text"):
+            updates["neutts_ref_text"] = str(result["ref_text"])
+        if language and str(language).strip().lower() != "auto":
+            updates["lang"] = str(language).strip()
+        save_tts_settings(updates)
+        result["activated"] = True
+    return result
 
 
 def voice_status_summary() -> Dict[str, Any]:
@@ -979,9 +1080,13 @@ def build_voice_cli_command(
             parts += ["--voice", str(snap["voice"]), "--lang", str(snap["lang"])]
             if abs(float(snap.get("speed", 1.0)) - 1.0) > 1e-3:
                 parts += ["--speed", f"{float(snap['speed']):.2f}"]
-        elif engine == "chatterbox":
-            if snap.get("chatterbox_voice_path"):
-                parts += ["--prompt", str(snap["chatterbox_voice_path"])]
+        elif engine == "neutts":
+            if snap.get("neutts_ref_audio_path"):
+                parts += ["--prompt", str(snap["neutts_ref_audio_path"])]
+            elif snap.get("neutts_speaker"):
+                parts += ["--voice", str(snap["neutts_speaker"])]
+            if abs(float(snap.get("neutts_speed", 1.0)) - 1.0) > 1e-3:
+                parts += ["--speed", f"{float(snap['neutts_speed']):.2f}"]
         elif engine == "gtts":
             parts += ["--lang", str(snap["lang"])]
     if out_path:

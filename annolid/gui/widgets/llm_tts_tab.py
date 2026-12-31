@@ -10,6 +10,19 @@ from annolid.agents.kokoro_tts import (
     get_available_voices as get_kokoro_voices,
     get_suggested_languages,
 )
+from annolid.agents.neutts_tts import (
+    DEFAULT_CODEC_REPO as NEUTTS_DEFAULT_CODEC_REPO,
+    DEFAULT_DEVICE as NEUTTS_DEFAULT_DEVICE,
+    DEFAULT_EMOTION as NEUTTS_DEFAULT_EMOTION,
+    DEFAULT_MODEL as NEUTTS_DEFAULT_MODEL,
+    classify_model_family as classify_neutts_model_family,
+    get_available_codecs as get_neutts_codecs,
+    get_available_devices as get_neutts_devices,
+    get_available_emotions as get_neutts_emotions,
+    get_available_models as get_neutts_models,
+    get_voice_catalog as get_neutts_voice_catalog,
+    is_neutts_installed,
+)
 from annolid.agents.pocket_tts import (
     get_available_voices as get_pocket_voices,
 )
@@ -39,12 +52,10 @@ def build_tts_tab(dialog: Any) -> QtWidgets.QScrollArea:
         "Engine && General", content_widget
     )
     dialog.tts_engine_combo = QtWidgets.QComboBox(general_group)
-    dialog.tts_engine_combo.addItem(
-        "Auto (Kokoro → Pocket → Chatterbox → gTTS)", "auto"
-    )
+    dialog.tts_engine_combo.addItem("Auto (Kokoro → Pocket → NeuTTS → gTTS)", "auto")
     dialog.tts_engine_combo.addItem("Kokoro (local voices)", "kokoro")
     dialog.tts_engine_combo.addItem("Pocket (Kyutai)", "pocket")
-    dialog.tts_engine_combo.addItem("Chatterbox Turbo (voice cloning)", "chatterbox")
+    dialog.tts_engine_combo.addItem("NeuTTS (on-device & voice cloning)", "neutts")
     dialog.tts_engine_combo.addItem("gTTS (online)", "gtts")
     general_form.addRow("Engine:", dialog.tts_engine_combo)
 
@@ -115,48 +126,78 @@ def build_tts_tab(dialog: Any) -> QtWidgets.QScrollArea:
     root_layout.addWidget(dialog._tts_pocket_group)
 
     # ------------------------------------------------------------------ #
-    # 4. Chatterbox Turbo
+    # 4. NeuTTS (Neuphonic)
     # ------------------------------------------------------------------ #
-    dialog._tts_chatterbox_group, cb_form = make_section_group(
-        "Chatterbox Turbo (Voice Cloning)", content_widget
+    dialog._tts_neutts_group, nt_form = make_section_group(
+        "NeuTTS (On-Device && Voice Cloning)", content_widget
     )
-    dialog.tts_chatterbox_voice_edit = QtWidgets.QLineEdit(dialog._tts_chatterbox_group)
-    dialog.tts_chatterbox_voice_edit.setPlaceholderText(
-        "Path to a short voice prompt WAV"
+    dialog.tts_neutts_model_combo = QtWidgets.QComboBox(dialog._tts_neutts_group)
+    dialog.tts_neutts_model_combo.setEditable(True)
+    dialog.tts_neutts_model_combo.setInsertPolicy(QtWidgets.QComboBox.NoInsert)
+    dialog.tts_neutts_model_combo.addItems(get_neutts_models())
+    nt_form.addRow("NeuTTS model:", dialog.tts_neutts_model_combo)
+
+    dialog.tts_neutts_speaker_combo = QtWidgets.QComboBox(dialog._tts_neutts_group)
+    dialog.tts_neutts_speaker_combo.setEditable(True)
+    dialog.tts_neutts_speaker_combo.setInsertPolicy(QtWidgets.QComboBox.NoInsert)
+    if dialog.tts_neutts_speaker_combo.lineEdit() is not None:
+        dialog.tts_neutts_speaker_combo.lineEdit().setPlaceholderText(
+            "Auto (match detected language) or speaker ID"
+        )
+    nt_form.addRow("NeuTTS voice:", dialog.tts_neutts_speaker_combo)
+
+    dialog.tts_neutts_auto_detect_lang_check = QtWidgets.QCheckBox(
+        "Auto-detect language from text (9 languages)", dialog._tts_neutts_group
+    )
+    dialog.tts_neutts_auto_detect_lang_check.setChecked(True)
+    nt_form.addRow("NeuTTS language:", dialog.tts_neutts_auto_detect_lang_check)
+
+    dialog.tts_neutts_emotion_combo = QtWidgets.QComboBox(dialog._tts_neutts_group)
+    dialog.tts_neutts_emotion_combo.addItems(get_neutts_emotions())
+    nt_form.addRow("NeuTTS emotion:", dialog.tts_neutts_emotion_combo)
+
+    dialog.tts_neutts_speed_spin = QtWidgets.QDoubleSpinBox(dialog._tts_neutts_group)
+    dialog.tts_neutts_speed_spin.setRange(0.5, 2.0)
+    dialog.tts_neutts_speed_spin.setSingleStep(0.05)
+    dialog.tts_neutts_speed_spin.setDecimals(2)
+    dialog.tts_neutts_speed_spin.setSuffix("×")
+    nt_form.addRow("NeuTTS speed:", dialog.tts_neutts_speed_spin)
+
+    dialog.tts_neutts_ref_audio_edit = QtWidgets.QLineEdit(dialog._tts_neutts_group)
+    dialog.tts_neutts_ref_audio_edit.setPlaceholderText(
+        "Optional voice clone audio (.wav/.mtv/.pt)"
     )
     voice_prompt_row = make_path_picker_row(
-        dialog.tts_chatterbox_voice_edit,
-        dialog._browse_chatterbox_voice_prompt,
-        parent=dialog._tts_chatterbox_group,
+        dialog.tts_neutts_ref_audio_edit,
+        dialog._browse_neutts_ref_audio,
+        parent=dialog._tts_neutts_group,
     )
-    cb_form.addRow("Chatterbox voice:", voice_prompt_row)
+    nt_form.addRow("NeuTTS ref audio:", voice_prompt_row)
 
-    dialog.tts_chatterbox_dtype_combo = QtWidgets.QComboBox(
-        dialog._tts_chatterbox_group
+    dialog.tts_neutts_ref_text_edit = QtWidgets.QLineEdit(dialog._tts_neutts_group)
+    dialog.tts_neutts_ref_text_edit.setPlaceholderText(
+        "Transcript matching reference audio (or sidecar .txt)"
     )
-    dialog.tts_chatterbox_dtype_combo.addItems(["fp32", "fp16", "q8", "q4", "q4f16"])
-    cb_form.addRow("Chatterbox dtype:", dialog.tts_chatterbox_dtype_combo)
+    nt_form.addRow("NeuTTS ref text:", dialog.tts_neutts_ref_text_edit)
 
-    dialog.tts_chatterbox_max_tokens_spin = QtWidgets.QSpinBox(
-        dialog._tts_chatterbox_group
-    )
-    dialog.tts_chatterbox_max_tokens_spin.setRange(128, 4096)
-    dialog.tts_chatterbox_max_tokens_spin.setSingleStep(128)
-    cb_form.addRow("Chatterbox max tokens:", dialog.tts_chatterbox_max_tokens_spin)
+    dialog.tts_neutts_codec_combo = QtWidgets.QComboBox(dialog._tts_neutts_group)
+    dialog.tts_neutts_codec_combo.setEditable(True)
+    dialog.tts_neutts_codec_combo.setInsertPolicy(QtWidgets.QComboBox.NoInsert)
+    dialog.tts_neutts_codec_combo.addItems(get_neutts_codecs())
+    nt_form.addRow("NeuTTS codec:", dialog.tts_neutts_codec_combo)
 
-    dialog.tts_chatterbox_rep_penalty_spin = QtWidgets.QDoubleSpinBox(
-        dialog._tts_chatterbox_group
-    )
-    dialog.tts_chatterbox_rep_penalty_spin.setRange(1.0, 3.0)
-    dialog.tts_chatterbox_rep_penalty_spin.setSingleStep(0.05)
-    dialog.tts_chatterbox_rep_penalty_spin.setDecimals(2)
-    cb_form.addRow("Chatterbox repetition:", dialog.tts_chatterbox_rep_penalty_spin)
+    dialog.tts_neutts_device_combo = QtWidgets.QComboBox(dialog._tts_neutts_group)
+    dialog.tts_neutts_device_combo.addItems(get_neutts_devices())
+    nt_form.addRow("NeuTTS device:", dialog.tts_neutts_device_combo)
 
-    dialog.tts_chatterbox_watermark_check = QtWidgets.QCheckBox(
-        "Apply audio watermark", dialog._tts_chatterbox_group
+    dialog.tts_neutts_download_btn = QtWidgets.QPushButton(
+        "Install / Download NeuTTS Voice…", dialog._tts_neutts_group
     )
-    cb_form.addRow("Chatterbox watermark:", dialog.tts_chatterbox_watermark_check)
-    root_layout.addWidget(dialog._tts_chatterbox_group)
+    download_slot = getattr(dialog, "_install_or_download_neutts_voice", None)
+    if callable(download_slot):
+        dialog.tts_neutts_download_btn.clicked.connect(download_slot)
+    nt_form.addRow("", dialog.tts_neutts_download_btn)
+    root_layout.addWidget(dialog._tts_neutts_group)
 
     # ------------------------------------------------------------------ #
     # Quick Actions
@@ -184,11 +225,70 @@ def build_tts_tab(dialog: Any) -> QtWidgets.QScrollArea:
     dialog.tts_engine_combo.currentIndexChanged.connect(
         lambda _idx: update_tts_engine_group_states(dialog)
     )
+    dialog.tts_neutts_model_combo.currentTextChanged.connect(
+        lambda _txt: refresh_neutts_voice_choices(dialog)
+    )
     update_tts_engine_group_states(dialog)
 
     dialog._tts_tab_widget = tab_widget
     dialog._tabs.addTab(tab_widget, "Text-to-Speech")
     return tab_widget
+
+
+def _selected_neutts_speaker_from_dialog(dialog: Any) -> str:
+    combo = dialog.tts_neutts_speaker_combo
+    text = combo.currentText().strip()
+    idx = combo.currentIndex()
+    if idx >= 0 and text == combo.itemText(idx).strip():
+        data = combo.itemData(idx)
+        if data is not None:
+            return str(data).strip()
+    if text.lower().startswith("auto ("):
+        return ""
+    return text
+
+
+def refresh_neutts_voice_choices(
+    dialog: Any, *, select_speaker: str | None = None
+) -> None:
+    """Populate the NeuTTS voice dropdown and dependent controls for the active model."""
+    model = dialog.tts_neutts_model_combo.currentText().strip() or NEUTTS_DEFAULT_MODEL
+    current = (
+        _selected_neutts_speaker_from_dialog(dialog)
+        if select_speaker is None
+        else str(select_speaker or "").strip()
+    )
+    voices = get_neutts_voice_catalog(model=model)
+    combo = dialog.tts_neutts_speaker_combo
+    combo.blockSignals(True)
+    try:
+        combo.clear()
+        combo.addItem("Auto (match detected language)", "")
+        for voice in voices:
+            combo.addItem(voice.display_label(), voice.id)
+        if current:
+            idx = combo.findData(current.lower())
+            if idx < 0:
+                idx = combo.findData(current)
+            if idx >= 0:
+                combo.setCurrentIndex(idx)
+            else:
+                combo.setCurrentText(current)
+        else:
+            combo.setCurrentIndex(0)
+    finally:
+        combo.blockSignals(False)
+
+    family = classify_neutts_model_family(model)
+    dialog.tts_neutts_emotion_combo.setEnabled(family == "2e")
+    dialog.tts_neutts_codec_combo.setEnabled(family == "backbone")
+    dialog.tts_neutts_auto_detect_lang_check.setEnabled(family != "2e")
+    if hasattr(dialog, "tts_neutts_download_btn"):
+        dialog.tts_neutts_download_btn.setText(
+            "Download / Prepare NeuTTS Voice"
+            if is_neutts_installed(model)
+            else "Install NeuTTS & Download Voice…"
+        )
 
 
 def update_tts_engine_group_states(dialog: Any) -> None:
@@ -197,17 +297,17 @@ def update_tts_engine_group_states(dialog: Any) -> None:
     is_auto = engine == "auto"
     kokoro_group = getattr(dialog, "_tts_kokoro_group", None)
     pocket_group = getattr(dialog, "_tts_pocket_group", None)
-    cb_group = getattr(dialog, "_tts_chatterbox_group", None)
+    nt_group = getattr(dialog, "_tts_neutts_group", None)
     if kokoro_group is not None:
         kokoro_group.setEnabled(is_auto or engine == "kokoro")
     if pocket_group is not None:
         pocket_group.setEnabled(is_auto or engine == "pocket")
-    if cb_group is not None:
-        cb_group.setEnabled(is_auto or engine == "chatterbox")
+    if nt_group is not None:
+        nt_group.setEnabled(is_auto or engine == "neutts")
 
 
 def apply_tts_settings_to_form(dialog: Any, settings: Mapping[str, Any]) -> None:
-    """Populate all TTS controls (including Chatterbox fields) from a settings mapping."""
+    """Populate all TTS controls (including NeuTTS fields) from a settings mapping."""
     defaults = dialog._tts_defaults
     current_engine = (
         str(settings.get("engine", defaults.get("engine", "auto")) or "auto")
@@ -231,34 +331,62 @@ def apply_tts_settings_to_form(dialog: Any, settings: Mapping[str, Any]) -> None
         float(settings.get("pocket_speed", defaults["pocket_speed"]))
     )
     dialog.tts_pocket_prompt_edit.setText(str(settings.get("pocket_prompt_path", "")))
-    dialog.tts_chatterbox_voice_edit.setText(
-        str(settings.get("chatterbox_voice_path", ""))
-    )
-    dialog.tts_chatterbox_dtype_combo.setCurrentText(
-        str(settings.get("chatterbox_dtype", defaults.get("chatterbox_dtype", "fp32")))
-    )
-    dialog.tts_chatterbox_max_tokens_spin.setValue(
-        int(
+    dialog.tts_neutts_model_combo.setCurrentText(
+        str(
             settings.get(
-                "chatterbox_max_new_tokens",
-                defaults.get("chatterbox_max_new_tokens", 1024),
+                "neutts_model", defaults.get("neutts_model", NEUTTS_DEFAULT_MODEL)
             )
+            or NEUTTS_DEFAULT_MODEL
         )
     )
-    dialog.tts_chatterbox_rep_penalty_spin.setValue(
-        float(
-            settings.get(
-                "chatterbox_repetition_penalty",
-                defaults.get("chatterbox_repetition_penalty", 1.2),
-            )
-        )
+    refresh_neutts_voice_choices(
+        dialog,
+        select_speaker=str(
+            settings.get("neutts_speaker", defaults.get("neutts_speaker", "")) or ""
+        ),
     )
-    dialog.tts_chatterbox_watermark_check.setChecked(
+    dialog.tts_neutts_auto_detect_lang_check.setChecked(
         bool(
             settings.get(
-                "chatterbox_apply_watermark",
-                defaults.get("chatterbox_apply_watermark", False),
+                "neutts_auto_detect_language",
+                defaults.get("neutts_auto_detect_language", True),
             )
+        )
+    )
+    dialog.tts_neutts_emotion_combo.setCurrentText(
+        str(
+            settings.get(
+                "neutts_emotion",
+                defaults.get("neutts_emotion", NEUTTS_DEFAULT_EMOTION),
+            )
+            or NEUTTS_DEFAULT_EMOTION
+        )
+    )
+    dialog.tts_neutts_speed_spin.setValue(
+        float(settings.get("neutts_speed", defaults.get("neutts_speed", 1.0)))
+    )
+    dialog.tts_neutts_ref_audio_edit.setText(
+        str(settings.get("neutts_ref_audio_path", "") or "")
+    )
+    dialog.tts_neutts_ref_text_edit.setText(
+        str(settings.get("neutts_ref_text", "") or "")
+    )
+    dialog.tts_neutts_codec_combo.setCurrentText(
+        str(
+            settings.get(
+                "neutts_codec_repo",
+                defaults.get("neutts_codec_repo", NEUTTS_DEFAULT_CODEC_REPO),
+            )
+            or NEUTTS_DEFAULT_CODEC_REPO
+        )
+    )
+    dialog.tts_neutts_device_combo.setCurrentText(
+        str(
+            settings.get(
+                "neutts_device",
+                defaults.get("neutts_device", NEUTTS_DEFAULT_DEVICE),
+            )
+            or NEUTTS_DEFAULT_DEVICE
         )
     )
     dialog.tts_lang_combo.setCurrentText(
@@ -280,14 +408,19 @@ def collect_tts_form(dialog: Any) -> Dict[str, Any]:
         "pocket_prompt_path": dialog.tts_pocket_prompt_edit.text().strip(),
         "lang": dialog.tts_lang_combo.currentText().strip() or defaults["lang"],
         "speed": float(dialog.tts_speed_spin.value()),
-        "chatterbox_voice_path": dialog.tts_chatterbox_voice_edit.text().strip(),
-        "chatterbox_dtype": dialog.tts_chatterbox_dtype_combo.currentText().strip()
-        or "fp32",
-        "chatterbox_max_new_tokens": int(dialog.tts_chatterbox_max_tokens_spin.value()),
-        "chatterbox_repetition_penalty": float(
-            dialog.tts_chatterbox_rep_penalty_spin.value()
-        ),
-        "chatterbox_apply_watermark": bool(
-            dialog.tts_chatterbox_watermark_check.isChecked()
+        "neutts_model": dialog.tts_neutts_model_combo.currentText().strip()
+        or NEUTTS_DEFAULT_MODEL,
+        "neutts_speaker": _selected_neutts_speaker_from_dialog(dialog),
+        "neutts_emotion": dialog.tts_neutts_emotion_combo.currentText().strip()
+        or NEUTTS_DEFAULT_EMOTION,
+        "neutts_speed": float(dialog.tts_neutts_speed_spin.value()),
+        "neutts_ref_audio_path": dialog.tts_neutts_ref_audio_edit.text().strip(),
+        "neutts_ref_text": dialog.tts_neutts_ref_text_edit.text().strip(),
+        "neutts_codec_repo": dialog.tts_neutts_codec_combo.currentText().strip()
+        or NEUTTS_DEFAULT_CODEC_REPO,
+        "neutts_device": dialog.tts_neutts_device_combo.currentText().strip()
+        or NEUTTS_DEFAULT_DEVICE,
+        "neutts_auto_detect_language": bool(
+            dialog.tts_neutts_auto_detect_lang_check.isChecked()
         ),
     }

@@ -61,7 +61,7 @@ class AnnolidTutorialVideoTool(FunctionTool):
         return (
             "Scaffold, validate, render, verify, and publish narrated 1080p step-by-step "
             "tutorial videos using Annolid's shared Tutorial Video Studio and active Voice "
-            "Service (Pocket/Kokoro/Chatterbox/gTTS). Actions: 'list_layouts', 'scaffold', "
+            "Service (Pocket/Kokoro/NeuTTS/gTTS). Actions: 'list_layouts', 'scaffold', "
             "'validate', 'render', 'verify', 'publish'."
         )
 
@@ -148,7 +148,7 @@ class AnnolidTutorialVideoTool(FunctionTool):
                 },
                 "engine": {
                     "type": "string",
-                    "enum": ["auto", "pocket", "kokoro", "chatterbox", "gtts"],
+                    "enum": ["auto", "pocket", "kokoro", "neutts", "gtts"],
                     "description": "TTS engine override (default: active Annolid PDF Speech setting).",
                 },
                 "voice": {

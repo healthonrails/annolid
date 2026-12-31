@@ -4,7 +4,7 @@ Annolid includes a reusable **Tutorial Video Studio** that turns declarative JSO
 
 Every video produced through the studio automatically bundles:
 
-- **Broadcast MP4** (`H.264 yuv420p` + `AAC stereo 44.1 kHz`, `+faststart`) voiced with your active [Voice & Narration Studio](voice_and_narration.md) settings (Pocket Kyutai custom prompt, Kokoro, Chatterbox, or gTTS).
+- **Broadcast MP4** (`H.264 yuv420p` + `AAC stereo 44.1 kHz`, `+faststart`) voiced with your active [Voice & Narration Studio](voice_and_narration.md) settings (Pocket Kyutai custom prompt, Kokoro, NeuTTS, or gTTS).
 - **Thumbnail** (`thumbnail.jpg`, `1280×720`) and synchronized **SRT captions** (`captions.srt`).
 - **Per-scene Visual QA stills** (`qa_stills/qa_01_*.jpg`) for rapid layout and spotlight alignment review.
 - **Automated stream & loudness audit** (`ffprobe` + `ffmpeg volumedetect`, plus optional `--deep-verify` EBU R128 / black / freeze / silence / A/V-drift quality gates).

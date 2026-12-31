@@ -2,7 +2,7 @@
 
 Annolid includes a unified voice platform shared across **PDF Speech**, **AI Chat**, **Web Reader**, **Caption Reader**, the **Voice & Narration Studio** desktop dialog, Python scripts, and the `annolid-run voice` CLI.
 
-Configure your preferred engine once—**Pocket (Kyutai)** (including custom voice prompt WAV cloning), **Kokoro**, **Chatterbox Turbo**, or **gTTS**—and reuse or share it anywhere in your lab.
+Configure your preferred engine once—**Pocket (Kyutai)** (including custom voice prompt WAV cloning), **Kokoro**, **NeuTTS** (`neuphonic/neutts` on-device multilingual & instant voice cloning), or **gTTS**—and reuse or share it anywhere in your lab.
 
 ---
 
@@ -18,7 +18,8 @@ You can open **Voice & Narration Studio** from any of four entry points:
 ### What You Can Do Inside the Studio
 
 1. **Tab 1 — Voice & Profiles:**
-   - Choose an engine (`Auto`, `Kokoro`, `Pocket (Kyutai)`, `Chatterbox`, `gTTS`) and attach or microphone-record a reference voice prompt WAV.
+   - Choose an engine (`Auto`, `Kokoro`, `Pocket (Kyutai)`, `NeuTTS`, `gTTS`) and attach or microphone-record a reference voice prompt WAV (or `.mtv` for NeuTTS).
+   - For **NeuTTS**, Annolid automatically offers to install the optional `neutts` runtime package on first use, lets you browse and download built-in/sample voices across 9 languages (`en`, `fr`, `de`, `es`, `it`, `pt`, `ja`, `ko`, `zh`), and enables automatic per-utterance language detection (`Auto-detect language from text`) so multilingual PDFs and chats switch voices seamlessly.
    - Click **Test Voice** to hear a live sample immediately without leaving the dialog.
    - Click **Save…** to store reusable named profiles (stored atomically in `~/.annolid/voice_profiles.json`).
    - Click **Share…** to export a portable `.zip` bundle (which packages `voice_profile.json` + your custom reference prompt `.wav` with zero machine-local paths) or a clean `.json` file.
@@ -39,6 +40,10 @@ Every voice feature works headlessly from the terminal using your active Annolid
 ```bash
 # 1. Inspect active voice settings, prompt health, installed backends, and profiles
 annolid-run voice status
+
+# 1b. List built-in and downloadable NeuTTS voices (or filter by language)
+annolid-run voice neutts-voices --model neutts-mini
+annolid-run voice download-voice arthur --model neutts-mini --activate
 
 # 2. Save your current Pocket (Kyutai) PDF Speech setup as a named profile
 annolid-run voice profile save lab-narrator --description "Pocket custom lab voice" --activate

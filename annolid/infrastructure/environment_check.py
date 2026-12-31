@@ -85,6 +85,7 @@ LEAN_DISALLOWED_OPTIONAL_MODULES: tuple[str, ...] = (
     "librosa",
     "numba",
     "pocket_tts",
+    "neutts",
     "PySide6.QtWebEngineWidgets",
 )
 

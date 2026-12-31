@@ -441,14 +441,20 @@ def _effective_voice_signature(
         "voice": str(resolved_settings.get("voice", "")),
         "pocket_voice": str(resolved_settings.get("pocket_voice", "")),
         "pocket_prompt_path": str(resolved_settings.get("pocket_prompt_path", "")),
-        "chatterbox_voice_path": str(
-            resolved_settings.get("chatterbox_voice_path", "")
+        "neutts_model": str(resolved_settings.get("neutts_model", "")),
+        "neutts_speaker": str(resolved_settings.get("neutts_speaker", "")),
+        "neutts_emotion": str(resolved_settings.get("neutts_emotion", "")),
+        "neutts_ref_audio_path": str(
+            resolved_settings.get("neutts_ref_audio_path", "")
         ),
-        "chatterbox_prompt_path": str(
-            resolved_settings.get("chatterbox_prompt_path", "")
+        "neutts_ref_text": str(resolved_settings.get("neutts_ref_text", "")),
+        "neutts_codec_repo": str(resolved_settings.get("neutts_codec_repo", "")),
+        "neutts_auto_detect_language": bool(
+            resolved_settings.get("neutts_auto_detect_language", True)
         ),
         "speed": resolved_settings.get("speed"),
         "pocket_speed": resolved_settings.get("pocket_speed"),
+        "neutts_speed": resolved_settings.get("neutts_speed"),
         "lang": str(resolved_settings.get("lang", "")),
     }
 
