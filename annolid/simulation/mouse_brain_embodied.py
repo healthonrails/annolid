@@ -613,12 +613,19 @@ def _shift_corrected_cv_r2(
         B = XtX_inv_Xt @ Y_mat[:n_tr]
         pred = Xte @ B
         yt = Y_mat[n_tr:]
-        out = np.zeros(Y_mat.shape[1], dtype=np.float64)
-        for j in range(Y_mat.shape[1]):
-            if np.std(yt[:, j]) > 1e-6 and np.std(pred[:, j]) > 1e-6:
-                r = float(np.corrcoef(yt[:, j], pred[:, j])[0, 1])
-                out[j] = max(0.0, r) ** 2
-        return out
+        yt_c = yt - yt.mean(axis=0, keepdims=True)
+        pr_c = pred - pred.mean(axis=0, keepdims=True)
+        yt_ss = np.sum(yt_c * yt_c, axis=0)
+        pr_ss = np.sum(pr_c * pr_c, axis=0)
+        denom = np.sqrt(yt_ss * pr_ss)
+        valid = (
+            (yt_ss > 1e-12 * yt.shape[0])
+            & (pr_ss > 1e-12 * pred.shape[0])
+            & (denom > 1e-12)
+        )
+        r = np.zeros(Y_mat.shape[1], dtype=np.float64)
+        np.divide(np.sum(yt_c * pr_c, axis=0), denom, out=r, where=valid)
+        return np.square(np.maximum(0.0, r))
 
     raw = eval_r2(Yz)
     # Deterministic evenly spaced circular shifts across [T/5, 4T/5] (zero MC jitter!)

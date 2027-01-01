@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import webbrowser
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -14,8 +15,13 @@ from annolid.colab import (
     ColabWorkflowService,
     SUPPORTED_ACCELERATORS,
 )
-from annolid.gui.qt_threads import StudioTaskThread, retire_worker_thread
-from annolid.gui.widgets.colab_dialog import (
+from annolid.gui.qt_threads import (
+    StudioTaskThread,
+    retire_worker_thread,
+    safe_single_shot,
+)
+from annolid.gui.widgets.colab_dialog_widgets import (
+    ColabAuthCodeDialog,
     ColabSignInDialog,
     _ColabMetricsChartWidget,
 )
@@ -38,6 +44,8 @@ from annolid.sim2real import (
     SimDatasetConfig,
     VideoEnvironmentProfile,
 )
+from annolid.utils.coerce import safe_float
+from annolid.utils.logger import logger
 
 
 _Sim2RealWorker = StudioTaskThread
@@ -45,6 +53,8 @@ _Sim2RealWorker = StudioTaskThread
 
 class Sim2RealStudioDialog(QtWidgets.QDialog):
     """Guided 5-step studio for Example Videos -> 3D Mouse/Fly Sim -> Colab Train/Iterate -> Reports."""
+
+    _auth_code_requested = QtCore.Signal(str, object, object)
 
     def __init__(
         self,
@@ -70,8 +80,11 @@ class Sim2RealStudioDialog(QtWidgets.QDialog):
             default_proj, colab_service=self._colab_service
         )
         self._worker: Optional[_Sim2RealWorker] = None
+        self._closed: bool = False
+        self._pending_auth_events: list[threading.Event] = []
         self._monitor_parser = ColabLogMonitorParser()
         self._action_buttons: list[QtWidgets.QAbstractButton] = []
+        self._auth_code_requested.connect(self._on_auth_code_requested)
 
         self._build_ui()
         self.project_dir_edit.setText(str(default_proj))
@@ -125,6 +138,7 @@ class Sim2RealStudioDialog(QtWidgets.QDialog):
         proj_browse_btn.clicked.connect(self._on_browse_project_dir)
         proj_load_btn = QtWidgets.QPushButton(self.tr("Load / Switch"))
         proj_load_btn.clicked.connect(self._on_load_project_clicked)
+        self._action_buttons.extend([proj_browse_btn, proj_load_btn])
         proj_row.addWidget(self.project_dir_edit, 1)
         proj_row.addWidget(proj_browse_btn)
         proj_row.addWidget(proj_load_btn)
@@ -583,6 +597,7 @@ class Sim2RealStudioDialog(QtWidgets.QDialog):
         self.live_chart.setMinimumHeight(210)
         self.live_log = QtWidgets.QPlainTextEdit()
         self.live_log.setReadOnly(True)
+        self.live_log.setMaximumBlockCount(1000)
         self.live_log.setPlaceholderText(
             self.tr(
                 "Live simulation, Colab GPU training, evaluation, and advisor logs appear here…"
@@ -615,6 +630,7 @@ class Sim2RealStudioDialog(QtWidgets.QDialog):
         )
         self.iter_table.horizontalHeader().setStretchLastSection(True)
         self.iter_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self.iter_table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
         self.iter_table.itemSelectionChanged.connect(self._on_iteration_selected)
         layout.addWidget(self.iter_table, 1)
 
@@ -659,6 +675,7 @@ class Sim2RealStudioDialog(QtWidgets.QDialog):
 
         rep_split = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
         self.report_browser = QtWidgets.QTextBrowser()
+        self.report_browser.setOpenExternalLinks(False)
         self.report_sheet_label = QtWidgets.QLabel(
             self.tr(
                 "Environment-vs-Simulation & Prediction contact sheets appear here."
@@ -712,6 +729,10 @@ class Sim2RealStudioDialog(QtWidgets.QDialog):
         worker.start()
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:  # noqa: N802
+        self._closed = True
+        for pending in list(self._pending_auth_events):
+            pending.set()
+        self._pending_auth_events.clear()
         worker = self._worker
         self._worker = None
         if worker is not None:
@@ -723,9 +744,42 @@ class Sim2RealStudioDialog(QtWidgets.QDialog):
                     "progressChanged",
                     "succeeded",
                     "failed",
+                    "finished",
                 ),
             )
         super().closeEvent(event)
+
+    @QtCore.Slot(str, object, object)
+    def _on_auth_code_requested(
+        self, auth_url: str, holder: object, done_event: object
+    ) -> None:
+        code_val: Optional[str] = None
+        try:
+            if not self._closed:
+                dlg = ColabAuthCodeDialog(auth_url=auth_url, parent=self)
+                if dlg.exec_() == QtWidgets.QDialog.Accepted:
+                    cleaned = dlg.authorization_code()
+                    if cleaned:
+                        code_val = cleaned
+        finally:
+            if isinstance(holder, dict):
+                holder["code"] = code_val
+            if isinstance(done_event, threading.Event):
+                done_event.set()
+
+    def _request_auth_code_from_worker(self, auth_url: str) -> Optional[str]:
+        if self._closed:
+            return None
+        done = threading.Event()
+        holder: dict[str, Optional[str]] = {"code": None}
+        self._pending_auth_events.append(done)
+        try:
+            self._auth_code_requested.emit(str(auth_url or ""), holder, done)
+            done.wait(timeout=300)
+            return holder.get("code")
+        finally:
+            if done in self._pending_auth_events:
+                self._pending_auth_events.remove(done)
 
     def _on_worker_log(self, line: str) -> None:
         self.live_log.appendPlainText(line)
@@ -746,9 +800,15 @@ class Sim2RealStudioDialog(QtWidgets.QDialog):
 
     def _on_worker_failed(self, exc: object) -> None:
         self._set_busy(False)
+        if isinstance(exc, InterruptedError):
+            self.status_label.setText(self.tr("Stopped by user"))
+            return
         self.status_label.setText(self.tr("Failed"))
         if isinstance(exc, ColabAuthRequiredError):
-            self._on_colab_sign_in_clicked()
+            reason = str(exc)
+            safe_single_shot(
+                self, 0, lambda r=reason: self._on_colab_sign_in_clicked(reason=r)
+            )
             return
         QtWidgets.QMessageBox.warning(
             self,
@@ -761,9 +821,15 @@ class Sim2RealStudioDialog(QtWidgets.QDialog):
             self._worker.request_cancel()
             self.status_label.setText(self.tr("Cancelling…"))
 
+    def _quick_colab_auth_status(self) -> dict[str, Any]:
+        try:
+            return self._colab_service.auth_status(include_cli_version=False)
+        except TypeError:
+            return self._colab_service.auth_status()
+
     def _refresh_colab_badge(self) -> None:
         try:
-            st = self._colab_service.auth_status()
+            st = self._quick_colab_auth_status()
             if (st.get("colab_cli") or {}).get("installed") or (
                 st.get("oauth_colab") or {}
             ).get("ready"):
@@ -773,21 +839,75 @@ class Sim2RealStudioDialog(QtWidgets.QDialog):
         except Exception:
             self.colab_status_label.setText(self.tr("Colab: Offline"))
 
-    def _on_colab_sign_in_clicked(self) -> None:
+    def _on_colab_sign_in_clicked(self, *, reason: str = "") -> None:
+        if self._closed:
+            return
+        if self._worker is not None and self._worker.isRunning():
+            QtWidgets.QMessageBox.information(
+                self,
+                self.tr("Colab Sign-In"),
+                self.tr(
+                    "Please wait for the active Sim-to-Real task to finish or stop it before signing in."
+                ),
+            )
+            return
+        status = {}
+        try:
+            status = self._quick_colab_auth_status()
+        except Exception as exc:
+            logger.debug("Failed probing quick Colab auth status: %s", exc)
         dlg = ColabSignInDialog(
-            auth_status=self._colab_service.auth_status(),
+            reason=reason
+            or self.tr(
+                "Sign in with your Google account to run Sim-to-Real training on Colab."
+            ),
+            auth_status=status,
+            allow_notebook_fallback=True,
             parent=self,
         )
-        if dlg.exec_() == QtWidgets.QDialog.Accepted:
-            method = dlg.selected_method()
-            try:
-                self._colab_service.auth.login(
-                    method=method,
-                    install_cli=dlg.should_install_cli(),
+        if dlg.exec_() != QtWidgets.QDialog.Accepted:
+            return
+        action = dlg.selected_action()
+        if action == "notebook":
+            idx = self.colab_backend_combo.findData("notebook")
+            if idx >= 0:
+                self.colab_backend_combo.setCurrentIndex(idx)
+            self.status_label.setText(
+                self.tr("Switched Colab backend to Drive / Notebook (.ipynb).")
+            )
+            return
+
+        def _login_work(log_callback, progress_callback, cancel_event):
+            _ = cancel_event
+            progress_callback(15, f"Signing in to Google Colab ({action})…")
+            login_fn = getattr(self._colab_service, "login", None)
+            if callable(login_fn):
+                return login_fn(
+                    method=action,
+                    include_drive=True,
+                    open_browser=True,
+                    install_cli_if_missing=(action in {"personal", "colab-cli"}),
+                    log_callback=log_callback,
+                    auth_code_callback=self._request_auth_code_from_worker,
                 )
-            except Exception as exc:
-                QtWidgets.QMessageBox.warning(self, self.tr("Colab Sign-In"), str(exc))
+            return self._colab_service.auth.login(
+                method=action,
+                include_drive=True,
+                open_browser=True,
+                install_cli_if_missing=(action in {"personal", "colab-cli"}),
+                log_callback=log_callback,
+                auth_code_callback=self._request_auth_code_from_worker,
+            )
+
+        def _on_login_done(_res: Any) -> None:
             self._refresh_colab_badge()
+            self.status_label.setText(self.tr("Colab sign-in complete."))
+
+        self._start_worker(
+            _login_work,
+            on_success=_on_login_done,
+            label=self.tr("Signing in to Google Colab…"),
+        )
 
     def _add_example_video_item(self, path_str: str) -> None:
         for i in range(self.videos_list.count()):
@@ -802,7 +922,37 @@ class Sim2RealStudioDialog(QtWidgets.QDialog):
             if self.videos_list.item(i).text().strip()
         ]
 
-    def _set_pixmap(self, label: QtWidgets.QLabel, path_str: str) -> None:
+    def _resolve_project_file_path(
+        self,
+        raw_path: str,
+        *,
+        allowed_suffixes: tuple[str, ...],
+    ) -> Optional[Path]:
+        text = str(raw_path or "").strip()
+        if not text:
+            return None
+        try:
+            project_root = self._service.project_dir.expanduser().resolve()
+            candidate = Path(text).expanduser().resolve()
+        except OSError:
+            return None
+        if not candidate.is_relative_to(project_root):
+            logger.warning(
+                "Ignoring Sim-to-Real artifact path outside project directory: %s",
+                text,
+            )
+            return None
+        if candidate.suffix.lower() not in allowed_suffixes or not candidate.is_file():
+            return None
+        return candidate
+
+    def _set_pixmap(
+        self,
+        label: QtWidgets.QLabel,
+        path_str: str,
+        *,
+        fallback_text: str = "",
+    ) -> None:
         if path_str and Path(path_str).is_file():
             pm = QtGui.QPixmap(path_str)
             if not pm.isNull():
@@ -815,6 +965,9 @@ class Sim2RealStudioDialog(QtWidgets.QDialog):
                     )
                 )
                 return
+        label.setPixmap(QtGui.QPixmap())
+        if fallback_text:
+            label.setText(fallback_text)
 
     def _populate_species_specific_controls(
         self, species: str, selected_scenarios: Optional[list[str]] = None
@@ -999,8 +1152,24 @@ class Sim2RealStudioDialog(QtWidgets.QDialog):
             for k, v in prof.match_rationale.items():
                 lines.append(f"  - {k}: {v}")
             self.profile_summary_text.setPlainText("\n".join(lines))
-            self._set_pixmap(self.bg_preview_label, prof.reference_background_path)
-            self._set_pixmap(self.sample_preview_label, prof.sample_montage_path)
+            bg_path = self._resolve_project_file_path(
+                prof.reference_background_path,
+                allowed_suffixes=(".png", ".jpg", ".jpeg", ".webp"),
+            )
+            sample_path = self._resolve_project_file_path(
+                prof.sample_montage_path,
+                allowed_suffixes=(".png", ".jpg", ".jpeg", ".webp"),
+            )
+            self._set_pixmap(
+                self.bg_preview_label,
+                str(bg_path) if bg_path else "",
+                fallback_text=self.tr("Reference Background"),
+            )
+            self._set_pixmap(
+                self.sample_preview_label,
+                str(sample_path) if sample_path else "",
+                fallback_text=self.tr("Example Frame Samples"),
+            )
 
         if isinstance(state.current_sim_config, dict):
             self._apply_sim_config_to_ui(
@@ -1027,30 +1196,48 @@ class Sim2RealStudioDialog(QtWidgets.QDialog):
                 str(it.get("status", "")),
                 str(ds.get("renderer", "—")),
                 str(ds.get("total_frames", "—")),
-                f"{val_m:.3f}" if val_m is not None else "—",
-                f"{float(ev.get('detection_coverage', 0.0)) * 100:.1f}%",
-                f"{float(ev.get('mean_confidence', 0.0)):.3f}",
-                f"{float(ev.get('temporal_iou_stability', 0.0)):.3f}",
-                f"{float(ev.get('sim2real_score', 0.0)):.3f}",
-                f"{float(delta):+.3f}" if delta is not None else "—",
+                f"{safe_float(val_m, 0.0):.3f}" if val_m is not None else "—",
+                f"{safe_float(ev.get('detection_coverage'), 0.0) * 100:.1f}%",
+                f"{safe_float(ev.get('mean_confidence'), 0.0):.3f}",
+                f"{safe_float(ev.get('temporal_iou_stability'), 0.0):.3f}",
+                f"{safe_float(ev.get('sim2real_score'), 0.0):.3f}",
+                f"{safe_float(delta, 0.0):+.3f}" if delta is not None else "—",
             ]
             for c_idx, txt in enumerate(vals):
                 self.iter_table.setItem(r_idx, c_idx, QtWidgets.QTableWidgetItem(txt))
         if iters:
             self.iter_table.selectRow(len(iters) - 1)
             self._render_advisor_for_iteration(iters[-1])
+        else:
+            self.advisor_text.clear()
 
-        # Load report preview if available
+        # Load report preview if available (strictly confined inside project_dir)
         rep_paths = state.report_paths or {}
-        md_path = str(rep_paths.get("markdown") or "")
-        if md_path and Path(md_path).is_file():
-            self.report_browser.setMarkdown(Path(md_path).read_text(encoding="utf-8"))
-        sheet = str(
+        md_resolved = self._resolve_project_file_path(
+            str(rep_paths.get("markdown") or ""),
+            allowed_suffixes=(".md", ".markdown", ".txt"),
+        )
+        if md_resolved is not None:
+            self.report_browser.setSearchPaths([str(md_resolved.parent)])
+            self.report_browser.setMarkdown(md_resolved.read_text(encoding="utf-8"))
+        else:
+            self.report_browser.clear()
+        sheet_raw = str(
             rep_paths.get("latest_prediction_overlay")
             or rep_paths.get("env_vs_sim_contact_sheet")
             or ""
         )
-        self._set_pixmap(self.report_sheet_label, sheet)
+        sheet_resolved = self._resolve_project_file_path(
+            sheet_raw,
+            allowed_suffixes=(".png", ".jpg", ".jpeg", ".webp"),
+        )
+        self._set_pixmap(
+            self.report_sheet_label,
+            str(sheet_resolved) if sheet_resolved else "",
+            fallback_text=self.tr(
+                "Environment-vs-Simulation & Prediction contact sheets appear here."
+            ),
+        )
 
     def _render_advisor_for_iteration(self, it: dict[str, Any]) -> None:
         adj = it.get("adjustment") or {}
@@ -1061,15 +1248,18 @@ class Sim2RealStudioDialog(QtWidgets.QDialog):
         ]
         if ev.get("keypoint_completeness") is not None:
             kp_line = (
-                f"Pose Landmarks: completeness={float(ev['keypoint_completeness']) * 100:.1f}%, "
-                f"mean_kps/inst={float(ev.get('mean_keypoints_per_instance') or 0.0):.2f}"
+                f"Pose Landmarks: completeness={safe_float(ev.get('keypoint_completeness'), 0.0) * 100:.1f}%, "
+                f"mean_kps/inst={safe_float(ev.get('mean_keypoints_per_instance'), 0.0):.2f}"
             )
             if ev.get("supervised_oks") is not None:
-                kp_line += f", OKS={float(ev['supervised_oks']):.3f}, PCK={float(ev.get('supervised_pck') or 0.0) * 100:.1f}%"
+                kp_line += (
+                    f", OKS={safe_float(ev.get('supervised_oks'), 0.0):.3f}, "
+                    f"PCK={safe_float(ev.get('supervised_pck'), 0.0) * 100:.1f}%"
+                )
             lines.append(kp_line)
         if ev.get("body_part_completeness") is not None:
             lines.append(
-                f"Body-Part Coverage: completeness={float(ev['body_part_completeness']) * 100:.1f}% "
+                f"Body-Part Coverage: completeness={safe_float(ev.get('body_part_completeness'), 0.0) * 100:.1f}% "
                 f"| parts={ev.get('per_part_coverage', {})}"
             )
         lines.extend(["", "Diagnosis:"])
@@ -1100,19 +1290,60 @@ class Sim2RealStudioDialog(QtWidgets.QDialog):
             self.project_dir_edit.setText(chosen)
             self._on_load_project_clicked()
 
+    def _reset_project_ui_state(self) -> None:
+        self.videos_list.clear()
+        self.profile_summary_text.clear()
+        self._set_pixmap(
+            self.bg_preview_label, "", fallback_text=self.tr("Reference Background")
+        )
+        self._set_pixmap(
+            self.sample_preview_label,
+            "",
+            fallback_text=self.tr("Example Frame Samples"),
+        )
+        self.sim_dataset_info.setText(self.tr("No synthetic dataset generated yet."))
+        self._set_pixmap(
+            self.sim_preview_label,
+            "",
+            fallback_text=self.tr("Preview appears here after generation"),
+        )
+        self.weights_edit.clear()
+        self.iter_table.setRowCount(0)
+        self.advisor_text.clear()
+        self.report_browser.clear()
+        self._set_pixmap(
+            self.report_sheet_label,
+            "",
+            fallback_text=self.tr(
+                "Environment-vs-Simulation & Prediction contact sheets appear here."
+            ),
+        )
+        self.live_log.clear()
+        self._monitor_parser.reset()
+        self.live_chart.set_points([])
+
     def load_project(
         self,
         project_dir: Optional[str | Path] = None,
         *,
         initial_video_paths: Optional[list[str]] = None,
     ) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            QtWidgets.QMessageBox.information(
+                self,
+                self.tr("Sim-to-Real Studio"),
+                self.tr(
+                    "Stop or finish the active task before switching Sim-to-Real projects."
+                ),
+            )
+            return
         if project_dir is not None and str(project_dir).strip():
             resolved = Path(project_dir).expanduser().resolve()
             self.project_dir_edit.setText(str(resolved))
             self._service = Sim2RealWorkflowService(
                 resolved, colab_service=self._colab_service
             )
-            self.videos_list.clear()
+            self._reset_project_ui_state()
             self._sync_ui_from_state()
             self.status_label.setText(self.tr(f"Loaded project: {resolved.name}"))
         if initial_video_paths:
@@ -1306,17 +1537,41 @@ class Sim2RealStudioDialog(QtWidgets.QDialog):
             )
 
     def _on_generate_report_clicked(self) -> None:
-        paths = self._service.write_report()
-        self._sync_ui_from_state()
-        self.status_label.setText(
-            self.tr(f"Report written: {Path(paths['markdown']).name}")
-        )
+        try:
+            paths = self._service.write_report()
+            self._sync_ui_from_state()
+            self.status_label.setText(
+                self.tr(f"Report written: {Path(paths['markdown']).name}")
+            )
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(
+                self, self.tr("Sim-to-Real Report Error"), str(exc)
+            )
 
     def _on_open_html_report(self) -> None:
-        state = self._service.load_state()
-        html_path = str((state.report_paths or {}).get("html") or "")
-        if not html_path or not Path(html_path).is_file():
-            paths = self._service.write_report()
-            html_path = paths.get("html", "")
-        if html_path and Path(html_path).is_file():
-            webbrowser.open(Path(html_path).resolve().as_uri())
+        try:
+            state = self._service.load_state()
+            html_resolved = self._resolve_project_file_path(
+                str((state.report_paths or {}).get("html") or ""),
+                allowed_suffixes=(".html", ".htm"),
+            )
+            if html_resolved is None:
+                paths = self._service.write_report()
+                html_resolved = self._resolve_project_file_path(
+                    str(paths.get("html") or ""),
+                    allowed_suffixes=(".html", ".htm"),
+                )
+            if html_resolved is not None:
+                webbrowser.open(html_resolved.as_uri())
+            else:
+                QtWidgets.QMessageBox.warning(
+                    self,
+                    self.tr("Sim-to-Real Report"),
+                    self.tr(
+                        "HTML report could not be resolved inside the active project directory."
+                    ),
+                )
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(
+                self, self.tr("Sim-to-Real Report Error"), str(exc)
+            )

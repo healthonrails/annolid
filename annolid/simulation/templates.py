@@ -7,6 +7,7 @@ from typing import Sequence
 from annolid.annotation.pose_schema import PoseSchema
 from annolid.simulation.mapping import simulation_mapping_from_dict
 from annolid.simulation.types import SimulationMapping
+from annolid.utils.atomic_io import atomic_write_text
 
 
 def generate_flybody_mapping_template(
@@ -174,12 +175,13 @@ def save_simulation_mapping_template(
             raise RuntimeError(
                 "PyYAML is required to save simulation mapping YAML files."
             ) from exc
-        output_path.write_text(
+        atomic_write_text(
+            output_path,
             yaml.safe_dump(payload, sort_keys=False),
             encoding="utf-8",
         )
         return output_path
-    output_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    atomic_write_text(output_path, json.dumps(payload, indent=2), encoding="utf-8")
     return output_path
 
 

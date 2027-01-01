@@ -330,3 +330,70 @@ def test_cli_and_agent_tool_smoke(
     res_str = asyncio.run(tool.execute(action="status", project_dir=str(proj)))
     parsed = json.loads(res_str)
     assert parsed["profile"]["species"] == "fly"
+
+
+def test_sim2real_reporting_analyzer_and_rle_hardening(tmp_path: Path) -> None:
+    from annolid.sim2real.analyzer import _infer_mouse_scene_profile
+    from annolid.sim2real.generators import _decode_segmentation_rle
+    from annolid.sim2real.models import Sim2RealIterationRecord
+    from annolid.sim2real.reporting import (
+        _build_inline_svg_chart,
+        _fmt_pct,
+        _image_to_data_uri,
+    )
+
+    # 1. NaN / Inf formatting and SVG chart safety
+    assert _fmt_pct(float("nan")) == "—"
+    assert _fmt_pct(float("inf")) == "—"
+    svg = _build_inline_svg_chart(
+        [
+            Sim2RealIterationRecord(
+                iteration=1,
+                status="completed",
+                evaluation={
+                    "sim2real_score": float("nan"),
+                    "detection_coverage": float("inf"),
+                },
+            )
+        ]
+    )
+    assert "nan" not in svg.lower()
+    assert "inf" not in svg.lower()
+
+    # 2. Image embedding enforces allowed_roots containment
+    allowed_dir = tmp_path / "proj"
+    allowed_dir.mkdir()
+    outside_img = tmp_path / "outside.png"
+    cv2.imwrite(str(outside_img), np.zeros((16, 16, 3), dtype=np.uint8))
+    assert _image_to_data_uri(str(outside_img), allowed_roots=[allowed_dir]) == ""
+
+    inside_img = allowed_dir / "inside.png"
+    cv2.imwrite(str(inside_img), np.zeros((16, 16, 3), dtype=np.uint8))
+    assert _image_to_data_uri(str(inside_img), allowed_roots=[allowed_dir]).startswith(
+        "data:image/png;base64,"
+    )
+
+    # 3. Token-based filename matching avoids substring false positives ("resident" != "side")
+    _arena, camera_view, _coat, _hs, _scens, _scale = _infer_mouse_scene_profile(
+        joined_names="resident_bright_background.mp4",
+        bg_gray=np.full((120, 160), 140, dtype=np.uint8),
+        has_wire_bars=False,
+        med_area=0.05,
+        subj_luma=50.0,
+        subj_spread=15.0,
+        lighting="default",
+        est_count=2,
+        motion_activity="moderate",
+        rationale={},
+    )
+    assert camera_view != "side"
+
+    # 4. RLE decoder rejects negative counts or mismatched pixel totals
+    with pytest.raises(ValueError, match="Invalid Three.js RLE"):
+        _decode_segmentation_rle(
+            {"width": 2, "height": 2, "rle": [[-1, 1, 1, 1], [5, 0, 0, 0]]}
+        )
+    with pytest.raises(ValueError, match="Invalid Three.js RLE"):
+        _decode_segmentation_rle(
+            {"width": 4, "height": 4, "rle": [[1, 1, 1, 1], [1, 0, 0, 0]]}
+        )

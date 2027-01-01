@@ -158,30 +158,38 @@ def apply_environment_photometry(
         out = cv2.addWeighted(gray_bgr, desat_w, out, 1.0 - desat_w, 0.0)
 
     # 3. Match radial vignette dropoff.
-    vig = float(profile.vignette_strength) * alpha
+    raw_vig = float(profile.vignette_strength)
+    vig = max(0.0, min(1.0, raw_vig)) * alpha if math.isfinite(raw_vig) else 0.0
     if vig > 0.04:
         h, w = out.shape[:2]
-        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
-        ny = (yy - 0.5 * h) / max(1.0, 0.5 * h)
-        nx = (xx - 0.5 * w) / max(1.0, 0.5 * w)
-        r2 = np.clip(nx * nx + ny * ny, 0.0, 2.0) / 2.0
+        r2 = _get_radial_r2_grid(h, w)
         gain = np.clip(1.0 - vig * 0.75 * r2, 0.35, 1.0)
         out = np.clip(out.astype(np.float32) * gain[:, :, None], 0.0, 255.0).astype(
             np.uint8
         )
 
     # 4. Mild optical defocus matching.
-    blur_sigma = float(profile.estimated_blur_sigma) * alpha
+    raw_blur = float(profile.estimated_blur_sigma)
+    blur_sigma = (
+        max(0.0, min(8.0, raw_blur)) * alpha if math.isfinite(raw_blur) else 0.0
+    )
     if dr > 0.0:
-        blur_sigma = max(0.0, blur_sigma + float(gen.uniform(-0.2, 0.35)) * dr)
+        blur_sigma = max(
+            0.0, min(8.0, blur_sigma + float(gen.uniform(-0.2, 0.35)) * dr)
+        )
     if blur_sigma >= 0.35:
         k = max(3, int(round(blur_sigma * 3.0)) | 1)
         out = cv2.GaussianBlur(out, (k, k), blur_sigma)
 
     # 5. Sensor noise matching.
-    noise_sigma = float(profile.estimated_noise_sigma) * alpha
+    raw_noise = float(profile.estimated_noise_sigma)
+    noise_sigma = (
+        max(0.0, min(20.0, raw_noise)) * alpha if math.isfinite(raw_noise) else 0.0
+    )
     if dr > 0.0:
-        noise_sigma = max(0.0, noise_sigma + float(gen.uniform(0.0, 3.0)) * dr)
+        noise_sigma = max(
+            0.0, min(20.0, noise_sigma + float(gen.uniform(0.0, 3.0)) * dr)
+        )
     if noise_sigma >= 0.8:
         noise = gen.normal(0.0, min(14.0, noise_sigma), size=out.shape).astype(
             np.float32
@@ -194,15 +202,52 @@ def apply_environment_photometry(
     return out
 
 
+_RADIAL_R2_CACHE: dict[tuple[int, int], np.ndarray] = {}
+_BG_IMAGE_CACHE: dict[str, tuple[int, np.ndarray]] = {}
+_BG_IMAGE_CACHE_MAX = 16
+
+
+def _get_radial_r2_grid(h: int, w: int) -> np.ndarray:
+    key = (int(h), int(w))
+    cached = _RADIAL_R2_CACHE.get(key)
+    if cached is not None:
+        return cached
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    ny = (yy - 0.5 * h) / max(1.0, 0.5 * h)
+    nx = (xx - 0.5 * w) / max(1.0, 0.5 * w)
+    r2 = (np.clip(nx * nx + ny * ny, 0.0, 2.0) / 2.0).astype(np.float32)
+    if len(_RADIAL_R2_CACHE) >= 16:
+        _RADIAL_R2_CACHE.pop(next(iter(_RADIAL_R2_CACHE)), None)
+    _RADIAL_R2_CACHE[key] = r2
+    return r2
+
+
+def _read_cached_background_image(path: Path) -> Optional[np.ndarray]:
+    if not path.is_file():
+        return None
+    try:
+        mtime_ns = int(path.stat().st_mtime_ns)
+    except OSError:
+        return None
+    key = str(path.resolve())
+    cached = _BG_IMAGE_CACHE.get(key)
+    if cached is not None and cached[0] == mtime_ns:
+        return cached[1]
+    img = cv2.imread(str(path), cv2.IMREAD_COLOR)
+    if img is None:
+        return None
+    if len(_BG_IMAGE_CACHE) >= _BG_IMAGE_CACHE_MAX:
+        _BG_IMAGE_CACHE.pop(next(iter(_BG_IMAGE_CACHE)), None)
+    _BG_IMAGE_CACHE[key] = (mtime_ns, img)
+    return img
+
+
 def load_reference_background(
     profile: Optional[VideoEnvironmentProfile],
 ) -> Optional[np.ndarray]:
     if profile is None or not profile.reference_background_path:
         return None
-    p = Path(profile.reference_background_path)
-    if not p.is_file():
-        return None
-    return cv2.imread(str(p), cv2.IMREAD_COLOR)
+    return _read_cached_background_image(Path(profile.reference_background_path))
 
 
 def load_reference_backgrounds(

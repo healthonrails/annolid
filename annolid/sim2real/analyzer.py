@@ -222,15 +222,24 @@ def _sample_frames_with_metadata(
             if sampling_mode == "diverse"
             else max_samples
         )
-        step = max(1, len(img_paths) // max(1, pool_limit))
-        pool_paths = img_paths[::step][:pool_limit]
+        pick_indices = (
+            np.linspace(
+                0, len(img_paths) - 1, num=max(1, pool_limit), dtype=int
+            ).tolist()
+            if len(img_paths) > pool_limit
+            else list(range(len(img_paths)))
+        )
         pool_frames: list[np.ndarray] = []
         pool_indices: list[int] = []
-        for idx_i, p in enumerate(pool_paths):
-            img = cv2.imread(str(p), cv2.IMREAD_COLOR)
+        seen_img_idx: set[int] = set()
+        for orig_idx in pick_indices:
+            if orig_idx in seen_img_idx:
+                continue
+            seen_img_idx.add(orig_idx)
+            img = cv2.imread(str(img_paths[orig_idx]), cv2.IMREAD_COLOR)
             if img is not None:
                 pool_frames.append(img)
-                pool_indices.append(idx_i * step)
+                pool_indices.append(int(orig_idx))
         if not pool_frames:
             raise ValueError(f"Failed to decode images in directory: {source_path}")
         h, w = pool_frames[0].shape[:2]
@@ -936,13 +945,14 @@ def _infer_fly_scene_profile(
     rationale: dict[str, str],
 ) -> tuple[str, str, str, str, list[str], float]:
     """Infer fly arena, camera view, coat, headstage, scenarios, and body scale."""
+    tokens = set(re.findall(r"[a-z0-9]+", joined_names))
     arena = "circular_open_field" if _detect_circular_arena(bg_gray) else "open_field"
-    if "side" in joined_names or "lateral" in joined_names:
+    if tokens.intersection({"side", "lateral", "sideview"}):
         camera_view = "walker/side"
         rationale["camera_view"] = (
             "Filename indicates lateral/side recording -> `walker/side`."
         )
-    elif "back" in joined_names or "rear" in joined_names:
+    elif tokens.intersection({"back", "rear", "posterior"}):
         camera_view = "walker/back"
         rationale["camera_view"] = "Filename indicates rear view -> `walker/back`."
     elif med_area > 0.04:
@@ -955,9 +965,9 @@ def _infer_fly_scene_profile(
         rationale["camera_view"] = (
             f"Arena/tracking fly footprint ({med_area:.4f}) -> `walker/track1`."
         )
-    if "flight" in joined_names or "takeoff" in joined_names:
+    if tokens.intersection({"flight", "takeoff", "flying"}):
         scenarios = ["escape_takeoff", "flight_imitation"]
-    elif "groom" in joined_names:
+    elif tokens.intersection({"groom", "grooming"}):
         scenarios = ["grooming", "walk_imitation"]
     else:
         scenarios = ["walk_imitation", "forage_walk", "grooming"]
@@ -974,13 +984,14 @@ def _infer_rat_scene_profile(
     rationale: dict[str, str],
 ) -> tuple[str, str, str, str, list[str], float]:
     """Infer rat arena, camera view, coat, headstage, scenarios, and body scale."""
-    if "bumpy" in joined_names or "terrain" in joined_names:
+    tokens = set(re.findall(r"[a-z0-9]+", joined_names))
+    if tokens.intersection({"bumpy", "terrain"}):
         arena = "bumpy_terrain"
         rationale["arena"] = "Bumpy terrain cue detected -> `bumpy_terrain`."
-    elif "treadmill" in joined_names or "belt" in joined_names:
+    elif tokens.intersection({"treadmill", "belt"}):
         arena = "treadmill"
         rationale["arena"] = "Treadmill cue detected -> `treadmill`."
-    elif "plus" in joined_names or "epm" in joined_names:
+    elif tokens.intersection({"plus", "epm"}) or "elevated_plus" in joined_names:
         arena = "elevated_plus_maze"
         rationale["arena"] = "Elevated plus maze cue detected -> `elevated_plus_maze`."
     elif _detect_circular_arena(bg_gray):
@@ -992,26 +1003,26 @@ def _infer_rat_scene_profile(
         arena = "open_field"
         rationale["arena"] = "Rectangular arena profile -> `open_field`."
 
-    if "ventral" in joined_names or "bottom" in joined_names:
+    if tokens.intersection({"ventral", "bottom"}):
         camera_view = "ventral"
         rationale["camera_view"] = "Ventral gait cue -> `ventral`."
-    elif "side" in joined_names or "lateral" in joined_names or "right" in joined_names:
+    elif tokens.intersection({"side", "lateral", "right", "sideview"}):
         camera_view = "track_right"
         rationale["camera_view"] = "Lateral/side view cue -> `track_right`."
-    elif "front" in joined_names:
+    elif tokens.intersection({"front", "frontal"}):
         camera_view = "track_front"
         rationale["camera_view"] = "Frontal view cue -> `track_front`."
-    elif "top" in joined_names or "overhead" in joined_names:
+    elif tokens.intersection({"top", "overhead", "topdown"}):
         camera_view = "track_top"
         rationale["camera_view"] = "Overhead camera cue -> `track_top`."
     else:
         camera_view = "oblique"
         rationale["camera_view"] = "Default 3D rat locomotion perspective -> `oblique`."
 
-    if "cinnamon" in joined_names or "brown" in joined_names:
+    if tokens.intersection({"cinnamon", "brown"}):
         coat_pair = "cinnamon"
         rationale["coat_pair"] = "Cinnamon coat cue -> `cinnamon`."
-    elif "gray" in joined_names or "grey" in joined_names:
+    elif tokens.intersection({"gray", "grey"}):
         coat_pair = "gray"
         rationale["coat_pair"] = "Gray coat cue -> `gray`."
     elif subj_luma > 135.0 and subj_spread < 24.0:
@@ -1025,9 +1036,9 @@ def _infer_rat_scene_profile(
 
     if arena == "bumpy_terrain":
         scenarios = ["bumpy_terrain", "trot", "walk"]
-    elif "bound" in joined_names or "gallop" in joined_names:
+    elif tokens.intersection({"bound", "bounding", "gallop", "galloping"}):
         scenarios = ["bound", "gait_transition", "trot"]
-    elif "ablat" in joined_names or "v0" in joined_names:
+    elif tokens.intersection({"ablation", "ablated", "v0"}) or "ablat" in joined_names:
         scenarios = ["v0_ablation_bound", "trot"]
     else:
         scenarios = ["trot", "walk", "gait_transition"]
@@ -1048,25 +1059,30 @@ def _infer_mouse_scene_profile(
     rationale: dict[str, str],
 ) -> tuple[str, str, str, str, list[str], float]:
     """Infer mouse arena, camera view, coat, headstage, scenarios, and body scale."""
-    if "home" in joined_names or "cage" in joined_names or has_wire_bars:
+    scene_tokens = set(re.findall(r"[a-z0-9]+", joined_names))
+    if (
+        scene_tokens.intersection({"home", "cage", "homecage"})
+        or "home_cage" in joined_names
+        or has_wire_bars
+    ):
         arena = "home_cage"
         rationale["arena"] = "Home-cage / wire-bar cues detected -> `home_cage`."
-    elif "plus" in joined_names or "epm" in joined_names:
+    elif scene_tokens.intersection({"plus", "epm"}) or "elevated_plus" in joined_names:
         arena = "elevated_plus_maze"
         rationale["arena"] = "Elevated plus maze cue detected -> `elevated_plus_maze`."
-    elif "y_maze" in joined_names or "ymaze" in joined_names:
+    elif "y_maze" in joined_names or "ymaze" in scene_tokens:
         arena = "y_maze"
         rationale["arena"] = "Y-maze cue detected -> `y_maze`."
-    elif "t_maze" in joined_names or "tmaze" in joined_names:
+    elif "t_maze" in joined_names or "tmaze" in scene_tokens:
         arena = "t_maze"
         rationale["arena"] = "T-maze cue detected -> `t_maze`."
     elif "three_chamber" in joined_names:
         arena = "three_chamber"
         rationale["arena"] = "Three-chamber cue detected -> `three_chamber`."
-    elif "barnes" in joined_names:
+    elif "barnes" in scene_tokens:
         arena = "barnes_maze"
         rationale["arena"] = "Barnes maze cue detected -> `barnes_maze`."
-    elif "novel" in joined_names or "object" in joined_names:
+    elif scene_tokens.intersection({"novel", "object"}):
         arena = "novel_object"
         rationale["arena"] = "Novel-object cue detected -> `novel_object`."
     elif _detect_light_dark_box(bg_gray):
@@ -1083,7 +1099,6 @@ def _infer_mouse_scene_profile(
         arena = "open_field"
         rationale["arena"] = "Rectangular arena profile -> `open_field`."
 
-    scene_tokens = set(re.findall(r"[a-z0-9]+", joined_names))
     if (
         scene_tokens.intersection({"ventral", "bottom", "gait"})
         or "bottom_up" in joined_names

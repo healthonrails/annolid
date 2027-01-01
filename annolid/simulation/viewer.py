@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import math
+import os
 import tempfile
 import time
 from pathlib import Path
@@ -10,12 +12,13 @@ from annolid.utils.logger import logger
 
 
 def _iter_records(path: Path) -> Iterable[Dict[str, Any]]:
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        payload = json.loads(line)
-        if isinstance(payload, dict):
-            yield payload
+    with path.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            payload = json.loads(line)
+            if isinstance(payload, dict):
+                yield payload
 
 
 def _point_from_shape(shape: Dict[str, Any]) -> Tuple[float, float, float] | None:
@@ -45,11 +48,10 @@ def _extract_frame_points(
             if not isinstance(coords, (list, tuple)) or len(coords) < 3:
                 continue
             try:
-                points[str(label)] = (
-                    float(coords[0]),
-                    float(coords[1]),
-                    float(coords[2]),
-                )
+                px, py, pz = float(coords[0]), float(coords[1]), float(coords[2])
+                if not (math.isfinite(px) and math.isfinite(py) and math.isfinite(pz)):
+                    continue
+                points[str(label)] = (px, py, pz)
             except (TypeError, ValueError):
                 continue
     if points:
@@ -323,16 +325,25 @@ def _normalize_mujoco_frames_to_yup(
         item = dict(frame)
         raw_pts = item.get("points")
         if isinstance(raw_pts, list):
-            item["points"] = [
-                {
-                    "label": str(pt.get("label") or ""),
-                    "x": round(float(pt["x"]) * world_scale, 5),
-                    "y": round(float(pt["z"]) * world_scale, 5),
-                    "z": round(-float(pt["y"]) * world_scale, 5),
-                }
-                for pt in raw_pts
-                if isinstance(pt, dict) and all(k in pt for k in ("x", "y", "z"))
-            ]
+            normalized_pts: list[dict[str, Any]] = []
+            for pt in raw_pts:
+                if not (isinstance(pt, dict) and all(k in pt for k in ("x", "y", "z"))):
+                    continue
+                try:
+                    px, py, pz = float(pt["x"]), float(pt["y"]), float(pt["z"])
+                except (TypeError, ValueError):
+                    continue
+                if not (math.isfinite(px) and math.isfinite(py) and math.isfinite(pz)):
+                    continue
+                normalized_pts.append(
+                    {
+                        "label": str(pt.get("label") or ""),
+                        "x": round(px * world_scale, 5),
+                        "y": round(pz * world_scale, 5),
+                        "z": round(-py * world_scale, 5),
+                    }
+                )
+            item["points"] = normalized_pts
         converted_frames.append(item)
     enriched["frames"] = converted_frames
     coord["units"] = "decimeters"
@@ -497,6 +508,11 @@ def export_simulation_view_payload(
         else Path(tempfile.gettempdir()) / "annolid_simulation_viewer"
     )
     target_dir.mkdir(parents=True, exist_ok=True)
+    if out_dir is None and os.name != "nt":
+        try:
+            os.chmod(target_dir, 0o700)
+        except OSError:
+            logger.debug("Failed setting 0o700 on simulation viewer cache dir")
     if out_dir is None:
         path_tag = hashlib.sha256(str(resolved_src).encode("utf-8")).hexdigest()[:10]
         out_path = target_dir / f"{source.stem}.{path_tag}.simulation-view.json"

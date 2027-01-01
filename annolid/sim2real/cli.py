@@ -313,7 +313,7 @@ def _apply_generate_overrides(
     if getattr(args, "mouse_subjects", None) is not None:
         cfg.mouse_subject_count = max(1, min(6, int(args.mouse_subjects)))
     if getattr(args, "body_scale", None) is not None:
-        cfg.mouse_body_scale = float(args.body_scale)
+        cfg.mouse_body_scale = max(0.75, min(1.35, float(args.body_scale)))
     if getattr(args, "rat_coat", None):
         cfg.rat_coat = str(args.rat_coat)
     if getattr(args, "rat_interface", None):
@@ -329,11 +329,20 @@ def _apply_generate_overrides(
     if getattr(args, "scenarios", None):
         cfg.scenarios = list(args.scenarios)
     if getattr(args, "frames_per_scenario", None) is not None:
-        cfg.frames_per_scenario = int(args.frames_per_scenario)
+        n_frames = int(args.frames_per_scenario)
+        if n_frames <= 0:
+            raise ValueError(f"--frames-per-scenario must be positive, got {n_frames}")
+        cfg.frames_per_scenario = n_frames
     if getattr(args, "width", None) is not None:
-        cfg.width = int(args.width)
+        width = int(args.width)
+        if width < 64:
+            raise ValueError(f"--width must be >= 64, got {width}")
+        cfg.width = width
     if getattr(args, "height", None) is not None:
-        cfg.height = int(args.height)
+        height = int(args.height)
+        if height < 64:
+            raise ValueError(f"--height must be >= 64, got {height}")
+        cfg.height = height
     if getattr(args, "seed", None) is not None:
         cfg.seed = int(args.seed)
     if getattr(args, "photometry_strength", None) is not None:

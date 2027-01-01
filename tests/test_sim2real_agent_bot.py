@@ -984,3 +984,96 @@ def test_sim2real_job_terminal_status_is_persisted_before_visible(
     recovered = Sim2RealJobManager().get(job_id, project_dir=str(proj))
     assert recovered is not None
     assert recovered["status"] == "completed"
+
+
+def test_sim2real_tool_hardening_job_id_traversal_state_paths_and_zero_params(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from annolid.sim2real import (
+        Sim2RealProjectState,
+        Sim2RealWorkflowService,
+        VideoEnvironmentProfile,
+    )
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret_img = outside / "secret.png"
+    secret_img.write_bytes(b"png")
+
+    proj = ws / "proj"
+    svc = Sim2RealWorkflowService(proj)
+    state = svc.load_state()
+    state.profile = VideoEnvironmentProfile(
+        example_videos=[],
+        species="mouse",
+        reference_background_path=str(secret_img),
+    ).to_dict()
+    svc.save_state(state)
+
+    mgr = Sim2RealJobManager()
+    tool = Sim2RealTool(allowed_dir=ws, job_manager=mgr)
+
+    # 1. Path traversal job_id must be rejected cleanly without disk access
+    bad_status = asyncio.run(
+        tool.execute(action="job_status", job_id="../../escape", project_dir=str(proj))
+    )
+    assert bad_status.startswith("Error:")
+    bad_cancel = json.loads(
+        asyncio.run(
+            tool.execute(action="cancel_job", job_id="../evil", project_dir=str(proj))
+        )
+    )
+    assert bad_cancel["ok"] is False
+
+    # 2. Persisted state containing outside reference_background_path must be blocked
+    #    both on synchronous report and background iterate pre-validation
+    rep_res = asyncio.run(tool.execute(action="report", project_dir=str(proj)))
+    assert rep_res.startswith("Error:")
+    bg_res = asyncio.run(
+        tool.execute(action="iterate", project_dir=str(proj), background=True)
+    )
+    assert bg_res.startswith("Error:")
+
+    # 3. _prune_locked must keep 'cancelling' jobs active
+    with mgr._lock:
+        mgr._jobs["s2r_cancel_keep"] = {
+            "job_id": "s2r_cancel_keep",
+            "status": "cancelling",
+            "updated_at": "2020-01-01T00:00:00+00:00",
+        }
+        for i in range(60):
+            mgr._jobs[f"s2r_done_{i:02d}"] = {
+                "job_id": f"s2r_done_{i:02d}",
+                "status": "completed",
+                "updated_at": f"2024-01-01T00:{i:02d}:00+00:00",
+            }
+        mgr._prune_locked()
+        assert "s2r_cancel_keep" in mgr._jobs
+
+    # 4. Zero numeric conf / target_score must not be swallowed by falsy `or`
+    captured: dict[str, Any] = {}
+
+    def _capture_loop(self_svc, **kwargs):
+        captured.update(kwargs)
+        return []
+
+    monkeypatch.setattr(Sim2RealWorkflowService, "run_loop", _capture_loop)
+    clean_proj = ws / "clean_proj"
+    Sim2RealWorkflowService(clean_proj).save_state(Sim2RealProjectState())
+    res_zero = json.loads(
+        asyncio.run(
+            tool.execute(
+                action="iterate",
+                project_dir=str(clean_proj),
+                conf=0.0,
+                target_score=0.0,
+                train_backend="local",
+            )
+        )
+    )
+    assert "iterations" in res_zero
+    assert captured["conf"] == 0.0
+    assert captured["target_score"] == 0.0

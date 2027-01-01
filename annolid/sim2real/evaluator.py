@@ -398,33 +398,60 @@ def _render_prediction_overlay_sheet(
     return str(output_path)
 
 
+def _canonical_eval_label(shape: Mapping[str, Any]) -> str:
+    raw = str(shape.get("display_label") or shape.get("label") or "").strip().lower()
+    if "_" in raw:
+        head, tail = raw.rsplit("_", 1)
+        if tail.isdigit() and head:
+            return head
+    return raw
+
+
 def _evaluate_supervised_pair(
     pred_shapes_by_stem: Mapping[str, list[dict[str, Any]]],
     gt_dir: Path,
+    *,
+    require_class_match: bool = False,
 ) -> tuple[Optional[float], Optional[float], Optional[float], Optional[float]]:
     gt_records = _collect_labelme_records(gt_dir)
     if not gt_records:
         return None, None, None, None
+    if not require_class_match:
+        distinct_gt_labels = {
+            _canonical_eval_label(sh)
+            for _jf, gt_data in gt_records
+            for sh in (gt_data.get("shapes") or [])
+            if isinstance(sh, Mapping) and _shape_bbox(sh) is not None
+        }
+        distinct_gt_labels.discard("")
+        if len(distinct_gt_labels) > 1:
+            require_class_match = True
     matched_ious: list[float] = []
     tp = 0
     fp = 0
     fn = 0
     for jf, gt_data in gt_records:
-        gt_boxes = [
-            b
+        gt_items = [
+            (_canonical_eval_label(sh), b)
             for sh in (gt_data.get("shapes") or [])
-            if (b := _shape_bbox(sh)) is not None
+            if isinstance(sh, Mapping) and (b := _shape_bbox(sh)) is not None
         ]
         pred_shapes = pred_shapes_by_stem.get(jf.stem) or []
-        pred_boxes = [b for sh in pred_shapes if (b := _shape_bbox(sh)) is not None]
-        if not gt_boxes and not pred_boxes:
+        pred_items = [
+            (_canonical_eval_label(sh), b)
+            for sh in pred_shapes
+            if isinstance(sh, Mapping) and (b := _shape_bbox(sh)) is not None
+        ]
+        if not gt_items and not pred_items:
             continue
         used_pred: set[int] = set()
-        for gb in gt_boxes:
+        for gt_lbl, gb in gt_items:
             best_iou = 0.0
             best_j = -1
-            for j, pb in enumerate(pred_boxes):
+            for j, (pred_lbl, pb) in enumerate(pred_items):
                 if j in used_pred:
+                    continue
+                if require_class_match and gt_lbl and pred_lbl and gt_lbl != pred_lbl:
                     continue
                 iou = _bbox_iou(gb, pb)
                 if iou > best_iou:
@@ -436,7 +463,7 @@ def _evaluate_supervised_pair(
                 tp += 1
             else:
                 fn += 1
-        fp += max(0, len(pred_boxes) - len(used_pred))
+        fp += max(0, len(pred_items) - len(used_pred))
 
     if tp + fp + fn == 0:
         return None, None, None, None
@@ -528,6 +555,7 @@ def evaluate_iteration_outputs(
     *,
     example_videos: Sequence[str | Path],
     prediction_dirs: Sequence[str | Path],
+    eval_video_paths: Optional[Sequence[str | Path]] = None,
     profile: Optional[VideoEnvironmentProfile] = None,
     training_output_dir: Optional[str | Path] = None,
     ground_truth_labelme_dir: Optional[str | Path] = None,
@@ -556,14 +584,11 @@ def evaluate_iteration_outputs(
 
     expected_kp_list = [str(k) for k in (expected_keypoints or ())]
     if not expected_kp_list and task_norm == "yolo_pose":
-        default_preset = (
-            "rat16"
-            if species_name == "rat"
-            else ("fly11" if species_name == "fly" else "mouse13")
-        )
+        from annolid.sim2real.exporters import resolve_species_pose_spec
+
         try:
             expected_kp_list = list(
-                get_mouse_pose_schema_spec(default_preset)["keypoints"]
+                resolve_species_pose_spec(species_name, "auto")["keypoints"]
             )
         except Exception:
             expected_kp_list = list(get_mouse_pose_schema_spec("mouse13")["keypoints"])
@@ -639,10 +664,20 @@ def evaluate_iteration_outputs(
     is_pose_mode = task_norm == "yolo_pose"
 
     resolved_videos = [Path(v).expanduser().resolve() for v in example_videos]
+    resolved_eval_videos = (
+        [Path(v).expanduser().resolve() for v in eval_video_paths]
+        if eval_video_paths
+        else []
+    )
     resolved_pred_dirs = [Path(d).expanduser().resolve() for d in prediction_dirs]
 
     for v_idx, pred_dir in enumerate(resolved_pred_dirs):
         src_video = resolved_videos[v_idx] if v_idx < len(resolved_videos) else None
+        overlay_video = (
+            resolved_eval_videos[v_idx]
+            if v_idx < len(resolved_eval_videos)
+            else src_video
+        )
         frame_records = _collect_labelme_records(pred_dir)
 
         prev_boxes: list[tuple[float, float, float, float]] = []
@@ -770,8 +805,8 @@ def evaluate_iteration_outputs(
                     cand = jf.parent / Path(img_name).name
                     if cand.is_file():
                         img_bgr = cv2.imread(str(cand), cv2.IMREAD_COLOR)
-                if img_bgr is None and src_video is not None:
-                    img_bgr = _read_video_frame(src_video, f_num)
+                if img_bgr is None and overlay_video is not None:
+                    img_bgr = _read_video_frame(overlay_video, f_num)
                 if img_bgr is not None:
                     caption = f"{src_video.name if src_video else pred_dir.name} | f{f_num} ({n_det} det)"
                     overlay_samples.append((img_bgr, shapes, caption))

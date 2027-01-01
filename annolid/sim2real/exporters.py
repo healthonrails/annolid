@@ -613,6 +613,12 @@ def export_coco_keypoints_dataset(
                     for poly in (inst.get("polygons") or [])
                     if len(poly) >= 3
                 ]
+                poly_area = 0.0
+                for seg in segs:
+                    if len(seg) >= 6:
+                        pts_arr = np.asarray(seg, dtype=np.float32).reshape(-1, 2)
+                        poly_area += abs(float(cv2.contourArea(pts_arr)))
+                ann_area = poly_area if poly_area > 0.0 else (bw * bh)
                 annotations.append(
                     {
                         "id": ann_id,
@@ -624,7 +630,7 @@ def export_coco_keypoints_dataset(
                             round(bw, 2),
                             round(bh, 2),
                         ],
-                        "area": round(bw * bh, 2),
+                        "area": round(ann_area, 2),
                         "iscrowd": 0,
                         "segmentation": segs,
                         "keypoints": flat_kps,
@@ -644,7 +650,11 @@ def export_coco_keypoints_dataset(
             "images": images,
             "annotations": annotations,
         }
-        ann_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        from annolid.utils.atomic_io import atomic_write_text
+
+        atomic_write_text(
+            ann_path, json.dumps(payload, indent=2) + "\n", encoding="utf-8"
+        )
         return ann_path
 
     _write_split("train", train_records)
@@ -661,8 +671,12 @@ def export_coco_keypoints_dataset(
         "flip_idx": flip_idx,
     }
     coco_spec_path = coco_dir / "coco_spec.yaml"
-    coco_spec_path.write_text(
-        yaml.safe_dump(spec_payload, sort_keys=False), encoding="utf-8"
+    from annolid.utils.atomic_io import atomic_write_text
+
+    atomic_write_text(
+        coco_spec_path,
+        yaml.safe_dump(spec_payload, sort_keys=False),
+        encoding="utf-8",
     )
     return coco_dir, coco_spec_path
 
@@ -822,6 +836,7 @@ def write_preview_assets(
         float(max(1, fps)),
         (first_w, first_h),
     )
+    writer_ok = bool(writer.isOpened())
     try:
         for idx, rec in enumerate(records):
             bgr = cv2.imread(str(rec["image_path"]), cv2.IMREAD_COLOR)
@@ -857,7 +872,8 @@ def write_preview_assets(
             )
             if blended.shape[1] != first_w or blended.shape[0] != first_h:
                 blended = cv2.resize(blended, (first_w, first_h))
-            writer.write(blended)
+            if writer_ok:
+                writer.write(blended)
             if idx in sample_indices:
                 p_out = preview_dir / f"preview_{len(preview_imgs) + 1:02d}.png"
                 cv2.imwrite(str(p_out), blended)
@@ -865,7 +881,8 @@ def write_preview_assets(
     finally:
         writer.release()
 
-    return preview_imgs, (str(video_path) if video_path.is_file() else "")
+    has_video = writer_ok and video_path.is_file() and video_path.stat().st_size > 0
+    return preview_imgs, (str(video_path) if has_video else "")
 
 
 def load_real_labelme_records(
@@ -928,7 +945,14 @@ def load_real_labelme_records(
                 }
             return _by_group[gid]
 
-        next_auto_gid = 1
+        explicit_gids: list[int] = []
+        for sh in payload.get("shapes") or []:
+            if isinstance(sh, Mapping) and sh.get("group_id") is not None:
+                try:
+                    explicit_gids.append(int(sh["group_id"]))
+                except (TypeError, ValueError):
+                    continue
+        next_auto_gid = max(explicit_gids, default=0) + 1
         for sh in payload.get("shapes") or []:
             if not isinstance(sh, Mapping):
                 continue
@@ -1118,6 +1142,7 @@ def finalize_generated_dataset(
         records, out_dir, fps=int(config.fps)
     )
 
+    exported_total = int(train_n) + int(val_n)
     manifest = {
         "schema_version": 1,
         "renderer": renderer,
@@ -1126,7 +1151,7 @@ def finalize_generated_dataset(
         "export_level": config.export_level,
         "pose_schema": config.pose_schema,
         "config": config.to_dict(),
-        "total_frames": len(records),
+        "total_frames": exported_total,
         "train_frames": train_n,
         "val_frames": val_n,
         "class_names": class_names,
@@ -1142,11 +1167,15 @@ def finalize_generated_dataset(
         "notes": notes,
     }
     manifest_path = out_dir / "dataset_manifest.json"
-    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    from annolid.utils.atomic_io import atomic_write_text
+
+    atomic_write_text(
+        manifest_path, json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+    )
 
     _emit(
         log_callback,
-        f"Dataset ready ({renderer}): {len(records)} frames ({train_n} train / {val_n} val), "
+        f"Dataset ready ({renderer}): {exported_total} frames ({train_n} train / {val_n} val), "
         f"classes={class_names}, keypoints={len(keypoint_names)} -> {data_yaml_path}",
     )
     return SimDatasetArtifact(
@@ -1158,7 +1187,7 @@ def finalize_generated_dataset(
         species=config.species,
         task=config.task,
         export_level=config.export_level,
-        total_frames=len(records),
+        total_frames=exported_total,
         train_frames=train_n,
         val_frames=val_n,
         class_names=class_names,

@@ -136,7 +136,8 @@ def _project_world_point_to_camera(
     depth = -float(cam_local[2])
     if depth <= 1e-6:
         return 0.0, 0.0, 0
-    f = 0.5 * float(height) / math.tan(math.radians(float(fovy_deg)) * 0.5)
+    fovy_safe = max(1e-3, min(179.9, float(fovy_deg)))
+    f = 0.5 * float(height) / math.tan(math.radians(fovy_safe) * 0.5)
     u = float(width) * 0.5 + f * (float(cam_local[0]) / depth)
     v = float(height) * 0.5 - f * (float(cam_local[1]) / depth)
     in_bounds = 0.0 <= u < float(width) and 0.0 <= v < float(height)
@@ -248,7 +249,20 @@ def render_flybody_scenarios(
                     segmentation=True,
                 )
                 geom_map = seg[:, :, 0]
-                valid_geom = (geom_map >= 0) & (geom_map < ngeom)
+                if seg.ndim == 3 and seg.shape[2] >= 2:
+                    try:
+                        import mujoco  # type: ignore
+
+                        geom_type = int(mujoco.mjtObj.mjOBJ_GEOM)
+                    except Exception:
+                        geom_type = 5
+                    valid_geom = (
+                        (seg[:, :, 1] == geom_type)
+                        & (geom_map >= 0)
+                        & (geom_map < ngeom)
+                    )
+                else:
+                    valid_geom = (geom_map >= 0) & (geom_map < ngeom)
                 coarse_map = np.zeros((int(height), int(width)), dtype=np.uint8)
                 coarse_map[valid_geom] = geom_to_part[geom_map[valid_geom]]
                 fg_mask = (coarse_map > 0).astype(np.uint8)
@@ -324,7 +338,11 @@ def render_flybody_scenarios(
         "frames": frames_meta,
     }
     manifest_path = out_root / "flybody_raw_manifest.json"
-    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    from annolid.utils.atomic_io import atomic_write_text
+
+    atomic_write_text(
+        manifest_path, json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+    )
     return manifest
 
 

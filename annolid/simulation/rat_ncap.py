@@ -471,8 +471,8 @@ def compute_spring_muscle_params(
     kf = (keq_arr * (poseq_arr - low_arr) + (tmax_f - tmax_e)) / span
     ke = (keq_arr * (high_arr - poseq_arr) + (tmax_e - tmax_f)) / span
     # Guard against near-zero denominator for extreme asymmetric inputs.
-    kf_safe = np.where(np.abs(kf) < 1e-9, np.sign(kf + 1e-12) * 1e-9, kf)
-    ke_safe = np.where(np.abs(ke) < 1e-9, np.sign(ke + 1e-12) * 1e-9, ke)
+    kf_safe = np.where(np.abs(kf) < 1e-9, np.where(kf >= 0.0, 1e-9, -1e-9), kf)
+    ke_safe = np.where(np.abs(ke) < 1e-9, np.where(ke >= 0.0, 1e-9, -1e-9), ke)
     cf = tmax_f / kf_safe - span
     ce = tmax_e / ke_safe - span
     return SpringMuscleParams(
@@ -746,46 +746,47 @@ class BurstingOscillatorUnit:
 
     def step(self, drive: float, syn_current: float, dt: float) -> float:
         """Advance oscillator state by `dt` seconds given brainstem `drive` in [0, 1]."""
+        dt_val = float(dt)
+        if not math.isfinite(dt_val) or dt_val <= 0.0:
+            raise ValueError(f"Oscillator dt must be finite and positive, got {dt!r}")
         d = float(np.clip(drive, 0.0, 1.0))
         # Higher drive lowers the effective quiet-to-active threshold (shortens stance/quiet phase),
         # increasing burst frequency across walk -> trot -> bound.
         quiet_thresh = self.quiet_bound_zero * (1.0 - 0.62 * d)
         active_thresh = self.active_bound_zero * (1.0 + 0.12 * d)
+        alpha_v = 1.0 - math.exp(-dt_val / max(self.voltage_time, 1e-4))
 
         if d < 0.03:
             # Below locomotion initiation threshold: stay quiescent in standing posture.
             target_v = -1.0
-            self.v += (dt / max(self.voltage_time, 1e-4)) * (target_v - self.v)
-            self.v = float(np.clip(self.v, -1.0, 1.0))
-            self.a += (dt / max(self.adaptation_time, 1e-4)) * (
-                self.quiet_bound_zero - self.a
+            self.v = float(np.clip(self.v + alpha_v * (target_v - self.v), -1.0, 1.0))
+            alpha_a = 1.0 - math.exp(-dt_val / max(self.adaptation_time, 1e-4))
+            self.a = float(
+                np.clip(self.a + alpha_a * (self.quiet_bound_zero - self.a), 0.0, 1.0)
             )
-            self.a = float(np.clip(self.a, 0.0, 1.0))
             self.value = _activation_locomotion4_flx(self.v) * self.activity_scale
             return self.value
 
         # Hysteretic relaxation switching modulated by synaptic input from interneurons/afferents.
         effective_a = self.a - 0.28 * float(syn_current)
         if self.v > 0.0:
-            # Active (swing) phase: adaptation rises toward 1.
-            da = (dt / max(self.active_time, 1e-4)) * (1.0 - self.a)
-            self.a = float(np.clip(self.a + da, 0.0, 1.0))
+            # Active (swing) phase: adaptation rises exponentially toward 1.
+            alpha_act = 1.0 - math.exp(-dt_val / max(self.active_time, 1e-4))
+            self.a = float(np.clip(self.a + alpha_act * (1.0 - self.a), 0.0, 1.0))
             if effective_a >= active_thresh:
                 target_v = -1.0
             else:
                 target_v = 1.0
         else:
-            # Quiet (stance) phase: adaptation decays toward 0 at a rate boosted by drive.
+            # Quiet (stance) phase: adaptation decays exponentially toward 0 at a rate boosted by drive.
             rate = (1.0 + 2.6 * d) / max(self.quiet_time, 1e-4)
-            da = -dt * rate * self.a
-            self.a = float(np.clip(self.a + da, 0.0, 1.0))
+            self.a = float(np.clip(self.a * math.exp(-dt_val * rate), 0.0, 1.0))
             if effective_a <= quiet_thresh:
                 target_v = 1.0
             else:
                 target_v = -1.0
 
-        self.v += (dt / max(self.voltage_time, 1e-4)) * (target_v - self.v)
-        self.v = float(np.clip(self.v, -1.0, 1.0))
+        self.v = float(np.clip(self.v + alpha_v * (target_v - self.v), -1.0, 1.0))
         self.value = _activation_locomotion4_flx(self.v) * self.activity_scale
         return self.value
 

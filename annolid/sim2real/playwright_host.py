@@ -12,6 +12,7 @@ from dataclasses import dataclass
 import functools
 import http.server
 import importlib.util
+import logging
 from pathlib import Path
 import socketserver
 import threading
@@ -20,6 +21,8 @@ from urllib.parse import urlencode
 
 import cv2
 import numpy as np
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "CHROMIUM_WEBGL_ARGS",
@@ -98,6 +101,7 @@ def capture_threejs_scenarios(
     on_scenario_start: Optional[Callable[[int, str], None]] = None,
     ready_selector: str = DEFAULT_DATASET_READY_SELECTOR,
     timeout_ms: int = DEFAULT_PAGE_TIMEOUT_MS,
+    cancel_event: Optional[threading.Event] = None,
     server_factory: Optional[
         Callable[[], tuple[_ThreadingTCPServer, str, threading.Thread]]
     ] = None,
@@ -122,7 +126,26 @@ def capture_threejs_scenarios(
                 page = browser.new_page(
                     viewport={"width": int(width), "height": int(height)}
                 )
+                # Restrict Chromium subresources strictly to the local asset server.
+                allowed_prefix = base_url.rstrip("/") + "/"
+                try:
+                    page.route(
+                        "**/*",
+                        lambda route: (
+                            route.continue_()
+                            if str(route.request.url).startswith(
+                                (allowed_prefix, "data:", "blob:", "about:")
+                            )
+                            else route.abort()
+                        ),
+                    )
+                except Exception as exc:
+                    logger.debug(
+                        "Unable to register Playwright localhost route guard: %s", exc
+                    )
                 for s_idx, scenario in enumerate(scenarios):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise InterruptedError("Three.js dataset capture cancelled.")
                     query_dict = dict(build_query(s_idx, scenario))
                     url = f"{base_url}/{scene_name}?{urlencode(query_dict)}"
                     if on_scenario_start is not None:
@@ -131,6 +154,10 @@ def capture_threejs_scenarios(
                     page.wait_for_selector(ready_selector, timeout=int(timeout_ms))
 
                     for f_idx in range(int(frames_per_scenario)):
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise InterruptedError(
+                                "Three.js dataset capture cancelled."
+                            )
                         cur_global_idx = global_frame_idx
                         global_frame_idx += 1
                         payload = page.evaluate(
@@ -160,8 +187,14 @@ def capture_threejs_scenarios(
                         )
             finally:
                 if page is not None:
-                    page.close()
-                browser.close()
+                    try:
+                        page.close()
+                    except Exception as exc:
+                        logger.debug("Ignoring Playwright page close error: %s", exc)
+                try:
+                    browser.close()
+                except Exception as exc:
+                    logger.debug("Ignoring Playwright browser close error: %s", exc)
     finally:
         server.shutdown()
         server.server_close()

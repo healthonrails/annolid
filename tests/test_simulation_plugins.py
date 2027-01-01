@@ -321,3 +321,84 @@ def test_flybody_plugin_connectome_rollout_writes_viewable_ndjson(
     assert viewer_payload["adapter"] == "flybody"
     assert len(viewer_payload["frames"]) == 5
     assert ["head", "thorax"] in viewer_payload["edges"]
+
+
+def test_simulation_runner_mouse_mujoco_template_validation_and_flybody_cli_scope(
+    tmp_path: Path,
+) -> None:
+    import argparse
+
+    from annolid.engine.models.flybody import FlyBodyPlugin
+
+    # 1. simulation_runner supports --backend mouse_mujoco mapping template
+    tpl_path = tmp_path / "mouse_map.json"
+    rc = annolid_run(
+        [
+            "predict",
+            "simulation_runner",
+            "--backend",
+            "mouse_mujoco",
+            "--template-keypoints",
+            "nose,neck,spine_mid",
+            "--write-mapping-template",
+            str(tpl_path),
+        ]
+    )
+    assert rc == 0
+    tpl_data = json.loads(tpl_path.read_text(encoding="utf-8"))
+    assert tpl_data["backend"] == "mouse_mujoco"
+    assert tpl_data["keypoint_to_site"]["nose"] == "kp_nose"
+
+    # 2. Numeric CLI parameter validation rejects non-positive fps and out-of-range ema-alpha
+    pose_path = tmp_path / "pose.json"
+    _write_json(
+        pose_path,
+        {
+            "version": "5.0",
+            "imagePath": "frame.png",
+            "imageHeight": 32,
+            "imageWidth": 64,
+            "shapes": [{"label": "nose", "shape_type": "point", "points": [[1, 2]]}],
+        },
+    )
+    with pytest.raises(ValueError, match="--fps"):
+        annolid_run(
+            [
+                "predict",
+                "simulation_runner",
+                "--backend",
+                "identity",
+                "--input",
+                str(pose_path),
+                "--mapping",
+                str(tpl_path),
+                "--fps",
+                "-5",
+            ]
+        )
+    with pytest.raises(ValueError, match="--ema-alpha"):
+        annolid_run(
+            [
+                "predict",
+                "simulation_runner",
+                "--backend",
+                "identity",
+                "--input",
+                str(pose_path),
+                "--mapping",
+                str(tpl_path),
+                "--ema-alpha",
+                "1.5",
+            ]
+        )
+
+    # 3. FlyBodyPlugin parser omits Rat-NCAP-only flags and redundant --backend
+    fb_parser = argparse.ArgumentParser()
+    FlyBodyPlugin().add_predict_args(fb_parser)
+    option_strings = {
+        opt for action in fb_parser._actions for opt in action.option_strings
+    }
+    assert "--backend" not in option_strings
+    assert "--ablation" not in option_strings
+    assert "--coat" not in option_strings
+    assert "--behavior" in option_strings

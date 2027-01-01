@@ -140,7 +140,12 @@ def _load_obj_mesh(path: Path, face_stride: int = 1) -> Tuple[np.ndarray, np.nda
             elif line.startswith("f "):
                 toks = line.split()[1:]
                 if len(toks) >= 3:
-                    idx = [int(t.split("/")[0]) - 1 for t in toks]
+                    n_verts = len(verts)
+                    idx: List[int] = []
+                    for t in toks:
+                        raw_i = int(t.split("/")[0])
+                        resolved_i = raw_i - 1 if raw_i > 0 else n_verts + raw_i
+                        idx.append(resolved_i)
                     for j in range(1, len(idx) - 1):
                         faces.append((idx[0], idx[j], idx[j + 1]))
     v_arr = np.asarray(verts, dtype=np.float32)
@@ -447,7 +452,7 @@ class MuJoCoSkinnedMouseRenderer:
             )
         self.asset_dir = resolved
 
-        with np.load(str(resolved / "mouse_body_skin.npz")) as npz:
+        with np.load(str(resolved / "mouse_body_skin.npz"), allow_pickle=False) as npz:
             self.skin_verts = np.asarray(npz["verts"], dtype=np.float32)
             self.skin_uv = np.asarray(npz["texcoords"], dtype=np.float32)
             self.skin_faces = np.asarray(npz["faces"], dtype=np.int32)
@@ -920,10 +925,15 @@ class MuJoCoSkinnedMouseRenderer:
                             cur_poses[0], t_sec, control_dt, model, data
                         )
                         cmds, states = [cmd0], [lbl0]
-                    else:
-                        assert social_policy is not None
+                    elif social_policy is not None:
                         cmds, states = social_policy.step(
                             cur_poses, cur_kps, t_sec, control_dt
+                        )
+                    else:
+                        raise ValueError(
+                            f"Task {task!r} is not supported by generate_mujoco_physics_dataset; "
+                            "supported atlas tasks: open_field, novel_object, foraging, "
+                            "elevated_plus_maze, t_maze, social_dyad."
                         )
                     step_mice_physics(
                         model, data, controllers, handles, cmds, control_dt=control_dt
@@ -1108,15 +1118,23 @@ class RatV2SkinnedRenderer:
         self.joint_index_by_name: Dict[str, int] = {
             nm: idx for idx, nm in enumerate(self.joint_names)
         }
-        # Topological order (parents before children)
+        # Topological order (parents before children) with cycle guard
         visited: List[int] = []
+        visited_set: set[int] = set()
         while len(visited) < self.num_joints:
+            progressed = False
             for ji in range(self.num_joints):
-                if ji in visited:
+                if ji in visited_set:
                     continue
                 p = self.joint_parent[ji]
-                if p < 0 or p in visited:
+                if p < 0 or p in visited_set:
                     visited.append(ji)
+                    visited_set.add(ji)
+                    progressed = True
+            if not progressed:
+                raise ValueError(
+                    "Cyclic joint hierarchy detected in skinned GLB skeleton."
+                )
         self._joint_topo_order = visited
         # glTF MAT4 accessors are column-major -> transpose each 4x4 block to row-major
         ibm_col = _read_accessor(int(skin["inverseBindMatrices"])).reshape(-1, 4, 4)

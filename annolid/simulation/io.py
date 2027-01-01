@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from annolid.annotation.pose_schema import PoseSchema
 from annolid.core.output.validate import validate_agent_record
 from annolid.simulation.types import Pose2DFrame, SimulationRunResult
+from annolid.utils.atomic_io import atomic_write_text
 
 
 def load_pose_schema(path: str | Path | None) -> Optional[PoseSchema]:
@@ -79,7 +81,11 @@ def write_simulation_ndjson(
         validate_agent_record(record)
         lines.append(json.dumps(record, separators=(",", ":")))
 
-    destination.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+    atomic_write_text(
+        destination,
+        "\n".join(lines) + ("\n" if lines else ""),
+        encoding="utf-8",
+    )
     return destination
 
 
@@ -87,11 +93,12 @@ def _read_pose_frames_ndjson(
     path: Path, *, pose_schema: PoseSchema | None
 ) -> List[Pose2DFrame]:
     frames: list[Pose2DFrame] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        payload = json.loads(line)
-        frames.append(_pose_frame_from_record(payload, pose_schema=pose_schema))
+    with path.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            payload = json.loads(line)
+            frames.append(_pose_frame_from_record(payload, pose_schema=pose_schema))
     return frames
 
 
@@ -197,9 +204,13 @@ def _extract_point(shape: Dict[str, Any]) -> Tuple[float, float] | None:
     if not isinstance(first, (list, tuple)) or len(first) < 2:
         return None
     try:
-        return float(first[0]), float(first[1])
+        x = float(first[0])
+        y = float(first[1])
     except (TypeError, ValueError):
         return None
+    if not (math.isfinite(x) and math.isfinite(y)):
+        return None
+    return x, y
 
 
 def _extract_score(shape: Dict[str, Any]) -> float | None:
@@ -212,9 +223,10 @@ def _extract_score(shape: Dict[str, Any]) -> float | None:
     if candidate is None:
         return None
     try:
-        return float(candidate)
+        val = float(candidate)
     except (TypeError, ValueError):
         return None
+    return val if math.isfinite(val) else None
 
 
 def _build_agent_output_record(

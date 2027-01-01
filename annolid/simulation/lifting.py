@@ -277,12 +277,13 @@ def _distort_normalized_and_jacobian(
 def load_depth_records(path: str | Path) -> Dict[int, Dict[str, Any]]:
     depth_path = Path(path).expanduser()
     records: Dict[int, Dict[str, Any]] = {}
-    for line in depth_path.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        payload = json.loads(line)
-        frame_index = int(payload.get("frame_index") or 0)
-        records[frame_index] = payload
+    with depth_path.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            payload = json.loads(line)
+            frame_index = int(payload.get("frame_index") or 0)
+            records[frame_index] = payload
     return records
 
 

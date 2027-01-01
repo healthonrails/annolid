@@ -3,17 +3,54 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
+import threading
 import time
 from typing import Any
+from urllib.parse import urlparse
 
 from annolid.utils.logger import logger
 
 
 FLYBODY_GITHUB_URL = "https://github.com/TuragaLab/flybody.git"
 _PROBE_CACHE_TTL_SECONDS = 120.0
+_PROBE_TIMEOUT_CACHE_TTL_SECONDS = 15.0
 _PROBE_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_PROBE_CACHE_LOCK = threading.Lock()
+_PYTHON_VERSION_RE = re.compile(r"^\d+\.\d+(?:\.\d+)?$")
+_SSH_GIT_URL_RE = re.compile(r"^git@[A-Za-z0-9._-]+:[A-Za-z0-9._/-]+(?:\.git)?$")
+
+
+def _venv_python_path(venv_dir: Path) -> Path:
+    if os.name == "nt":
+        return venv_dir / "Scripts" / "python.exe"
+    return venv_dir / "bin" / "python"
+
+
+def _validate_git_clone_url(repo_url: str) -> str:
+    url = str(repo_url or "").strip()
+    if (
+        not url
+        or url.startswith("-")
+        or any(ord(ch) < 32 or ch.isspace() for ch in url)
+    ):
+        raise ValueError(f"Invalid git repository URL: {repo_url!r}")
+    if _SSH_GIT_URL_RE.match(url):
+        return url
+    parsed = urlparse(url)
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        raise ValueError(
+            f"Only HTTPS or SSH git repository URLs are allowed, got: {repo_url!r}"
+        )
+    return url
+
+
+def clear_flybody_probe_cache() -> None:
+    """Clear cached FlyBody runtime probe results so subsequent checks re-probe."""
+    with _PROBE_CACHE_LOCK:
+        _PROBE_CACHE.clear()
 
 
 def resolve_local_flybody_repo() -> Path | None:
@@ -49,8 +86,7 @@ def repo_local_flybody_python(repo_root: str | Path | None = None) -> Path | Non
     )
     if root is None:
         return None
-    candidate = root / ".venv" / "bin" / "python"
-    return candidate
+    return _venv_python_path(root / ".venv")
 
 
 def flybody_runtime_python_candidates() -> list[Path]:
@@ -60,8 +96,8 @@ def flybody_runtime_python_candidates() -> list[Path]:
         candidates.append(repo_python)
     candidates.extend(
         [
-            default_flybody_runtime_venv() / "bin" / "python",
-            Path.cwd() / ".venv" / "bin" / "python",
+            _venv_python_path(default_flybody_runtime_venv()),
+            _venv_python_path(Path.cwd() / ".venv"),
             Path(sys.executable),
         ]
     )
@@ -77,7 +113,11 @@ def flybody_runtime_python_candidates() -> list[Path]:
 
 
 def build_clone_flybody_command(repo_url: str, destination: str | Path) -> list[str]:
-    return ["git", "clone", str(repo_url), str(Path(destination).expanduser())]
+    safe_url = _validate_git_clone_url(repo_url)
+    dest_str = str(Path(destination).expanduser())
+    if not dest_str or dest_str.startswith("-") or "\0" in dest_str:
+        raise ValueError(f"Invalid FlyBody clone destination: {destination!r}")
+    return ["git", "clone", "--", safe_url, dest_str]
 
 
 def build_setup_flybody_command(
@@ -87,16 +127,24 @@ def build_setup_flybody_command(
     venv_dir: str | Path,
     python_version: str = "3.12",
 ) -> list[str]:
+    py_ver = str(python_version or "").strip()
+    if not _PYTHON_VERSION_RE.match(py_ver):
+        raise ValueError(f"Invalid Python version specification: {python_version!r}")
+    flybody_str = str(Path(flybody_path).expanduser())
+    venv_str = str(Path(venv_dir).expanduser())
+    for label, val in (("flybody_path", flybody_str), ("venv_dir", venv_str)):
+        if not val or val.startswith("-") or "\0" in val:
+            raise ValueError(f"Invalid {label}: {val!r}")
     script_path = Path(repo_root).expanduser() / "scripts" / "setup_flybody_uv.sh"
     return [
         "bash",
         str(script_path),
         "--flybody-path",
-        str(Path(flybody_path).expanduser()),
+        flybody_str,
         "--venv-dir",
-        str(Path(venv_dir).expanduser()),
+        venv_str,
         "--python",
-        str(python_version),
+        py_ver,
     ]
 
 
@@ -147,13 +195,22 @@ def probe_flybody_runtime(
     python_executable: str | Path,
     *,
     timeout: float = 30.0,
+    force_refresh: bool = False,
 ) -> dict[str, Any]:
     python_path = str(Path(python_executable).expanduser())
-    cached = _PROBE_CACHE.get(python_path)
     now = time.monotonic()
-    if cached is not None and (now - cached[0]) < _PROBE_CACHE_TTL_SECONDS:
-        logger.info("Reusing cached FlyBody probe for %s", python_path)
-        return dict(cached[1])
+    if not force_refresh:
+        with _PROBE_CACHE_LOCK:
+            cached = _PROBE_CACHE.get(python_path)
+        if cached is not None:
+            ttl = (
+                _PROBE_TIMEOUT_CACHE_TTL_SECONDS
+                if cached[1].get("timed_out")
+                else _PROBE_CACHE_TTL_SECONDS
+            )
+            if (now - cached[0]) < ttl:
+                logger.info("Reusing cached FlyBody probe for %s", python_path)
+                return dict(cached[1])
     command = build_probe_flybody_command(python_executable)
     started = time.perf_counter()
     try:
@@ -171,7 +228,20 @@ def probe_flybody_runtime(
             "returncode": -1,
             "stderr": f"FlyBody runtime probe timed out after {float(timeout):.1f}s.",
             "ready": False,
+            "timed_out": True,
         }
+        with _PROBE_CACHE_LOCK:
+            _PROBE_CACHE[python_path] = (now, dict(payload))
+        return payload
+    except OSError as exc:
+        payload = {
+            "python": python_path,
+            "returncode": -1,
+            "stderr": f"Failed executing FlyBody runtime probe: {exc}",
+            "ready": False,
+        }
+        with _PROBE_CACHE_LOCK:
+            _PROBE_CACHE[python_path] = (now, dict(payload))
         return payload
     stdout = (completed.stdout or "").strip()
     stderr = (completed.stderr or "").strip()
@@ -186,7 +256,8 @@ def probe_flybody_runtime(
         payload["stderr"] = stderr
     payload["ready"] = bool(payload.get("ready")) and completed.returncode == 0
     frozen = dict(payload)
-    _PROBE_CACHE[python_path] = (now, frozen)
+    with _PROBE_CACHE_LOCK:
+        _PROBE_CACHE[python_path] = (now, frozen)
     logger.info(
         "FlyBody probe finished for %s in %.1fms (ready=%s, returncode=%s)",
         python_path,
@@ -197,7 +268,11 @@ def probe_flybody_runtime(
     return dict(frozen)
 
 
-def pick_ready_flybody_runtime() -> tuple[Path | None, dict[str, Any]]:
+def pick_ready_flybody_runtime(
+    *, force_refresh: bool = False
+) -> tuple[Path | None, dict[str, Any]]:
+    if force_refresh:
+        clear_flybody_probe_cache()
     best: dict[str, Any] = {}
     for candidate in flybody_runtime_python_candidates():
         if not candidate.exists():
@@ -210,7 +285,9 @@ def pick_ready_flybody_runtime() -> tuple[Path | None, dict[str, Any]]:
     return None, best
 
 
-def summarize_flybody_status() -> dict[str, Any]:
+def summarize_flybody_status(*, force_refresh: bool = False) -> dict[str, Any]:
+    if force_refresh:
+        clear_flybody_probe_cache()
     repo_root = resolve_local_flybody_repo()
     candidates = []
     ready = False

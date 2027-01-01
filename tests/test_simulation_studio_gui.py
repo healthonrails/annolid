@@ -646,3 +646,222 @@ def test_simulation_studio_background_digital_twin_pack_download(
         assert str(fake_pack_dir) in dlg.log_text.toPlainText()
     finally:
         dlg.close()
+
+
+def test_simulation_studio_defers_external_probe_and_controller_rejects_behavior_traversal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    app = _get_qapp()
+    from qtpy import QtWidgets
+
+    from annolid.gui.controllers.simulation_viewer_controller import (
+        SimulationViewerController,
+    )
+    from annolid.gui.widgets.simulation_studio_dialog import SimulationStudioDialog
+
+    # 1. Passing flybody_status_fn with auto_probe_external=True must still defer
+    #    probing off __init__ (no UI-thread freeze during construction).
+    probe_calls: list[int] = []
+
+    def _slow_probe():
+        probe_calls.append(1)
+        return {"ready": True, "repo_root": str(tmp_path)}
+
+    dlg = SimulationStudioDialog(
+        initial_output_dir=tmp_path / "runs",
+        flybody_status_fn=_slow_probe,
+        auto_probe_external=True,
+    )
+    try:
+        assert probe_calls == []
+        assert "All 8 Assays" in dlg.task_list.item(dlg.task_list.count() - 1).text()
+        dlg.show()
+        assert _pump_until(
+            app,
+            lambda: len(probe_calls) == 1 and not dlg._probe_in_flight,
+            timeout_sec=5.0,
+        )
+        assert dlg.flybody_badge.text() == "FlyBody: Ready"
+    finally:
+        dlg.close()
+
+    # 2. History table tolerates None / malformed numeric metrics without crashing
+    reports_dir = tmp_path / "bad_runs" / "reports"
+    reports_dir.mkdir(parents=True)
+    (reports_dir / "open_field_agouti_report.json").write_text(
+        json.dumps(
+            {
+                "metadata": {"task": "open_field", "strain": "agouti", "seed": None},
+                "metrics": {
+                    "task": "open_field",
+                    "duration_sec": None,
+                    "total_distance_m": None,
+                    "peak_speed_mps": None,
+                    "center_time_pct": None,
+                },
+                "ethogram_bouts": [
+                    {
+                        "subject": "mouse",
+                        "behavior": "walk",
+                        "start_sec": None,
+                        "stop_sec": 2.0,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    dlg2 = SimulationStudioDialog(
+        initial_output_dir=tmp_path / "bad_runs",
+        auto_probe_external=False,
+    )
+    try:
+        assert dlg2.history_table.rowCount() == 1
+    finally:
+        dlg2.close()
+
+    # 3. SimulationViewerController rejects path-traversal behavior strings
+    started: list[str] = []
+
+    class _DummyWin(QtWidgets.QMainWindow):
+        def _start_live_flybody_behavior_example(self, *, behavior: str, label: str):
+            started.append(behavior)
+
+    win = _DummyWin()
+    ctrl = SimulationViewerController(win)
+    try:
+        ctrl.handle_flybody_viewer_command("start", "../../etc/passwd")
+        assert started == []
+        ctrl.handle_flybody_viewer_command("start", "escape")
+        assert started == ["escape_takeoff"]
+        dummy_mgr = SimpleNamespace(
+            show_simulation_in_viewer=lambda *a, **k: None,
+            update_simulation_in_viewer=lambda *a, **k: None,
+        )
+        assert (
+            ctrl.start_live_flybody_process(
+                dummy_mgr,
+                behavior="../evil",
+                label="FlyBody",
+                pick_runtime_fn=lambda: (None, {}),
+            )
+            is False
+        )
+    finally:
+        win.close()
+
+
+def test_simulation_viewer_controller_async_status_dialogs_and_shutdown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    app = _get_qapp()
+    from qtpy import QtWidgets
+
+    from annolid.gui.controllers.simulation_viewer_controller import (
+        SimulationViewerController,
+    )
+
+    main_tid = threading.get_ident()
+    fly_probe_tids: list[int] = []
+    rat_probe_tids: list[int] = []
+    seen_texts: dict[str, str] = {}
+
+    class _HostWin(QtWidgets.QMainWindow):
+        def _flybody_runtime_summary_lines(self):
+            fly_probe_tids.append(threading.get_ident())
+            return [
+                f"Repo: {tmp_path}/flybody",
+                "Python: /usr/bin/python [ready]",
+            ], True
+
+    monkeypatch.setattr(
+        "annolid.gui.rat_ncap_support.summarize_rat_ncap_status",
+        lambda: (
+            rat_probe_tids.append(threading.get_ident())
+            or {
+                "repo_root": str(tmp_path / "rat-ncap"),
+                "rat_xml_path": None,
+                "mujoco_rat_ready": False,
+                "ready": True,
+                "candidates": [
+                    {
+                        "python": "/usr/bin/python",
+                        "ready": True,
+                        "mujoco_available": False,
+                    }
+                ],
+            }
+        ),
+    )
+
+    def _fake_exec(dlg: QtWidgets.QDialog) -> int:
+        # Probe must NOT have run synchronously before dialog.exec_() starts!
+        title = dlg.windowTitle()
+        if "FlyBody" in title:
+            assert fly_probe_tids == []
+            assert _pump_until(app, lambda: len(fly_probe_tids) == 1, timeout_sec=5.0)
+            edits = dlg.findChildren(QtWidgets.QPlainTextEdit)
+            assert _pump_until(
+                app,
+                lambda: bool(edits and "flybody" in edits[0].toPlainText()),
+                timeout_sec=5.0,
+            )
+            seen_texts["flybody"] = edits[0].toPlainText()
+            # Trigger Refresh button and verify a second background probe runs in-place
+            refresh_btns = [
+                b
+                for b in dlg.findChildren(QtWidgets.QPushButton)
+                if b.text() == "Refresh"
+            ]
+            assert len(refresh_btns) == 1
+            refresh_btns[0].click()
+            assert _pump_until(app, lambda: len(fly_probe_tids) == 2, timeout_sec=5.0)
+            assert _pump_until(
+                app, lambda: refresh_btns[0].isEnabled(), timeout_sec=5.0
+            )
+        elif "Rat NCAP" in title:
+            assert rat_probe_tids == []
+            assert _pump_until(app, lambda: len(rat_probe_tids) == 1, timeout_sec=5.0)
+            edits = dlg.findChildren(QtWidgets.QPlainTextEdit)
+            assert _pump_until(
+                app,
+                lambda: bool(edits and "rat-ncap" in edits[0].toPlainText()),
+                timeout_sec=5.0,
+            )
+            seen_texts["rat_ncap"] = edits[0].toPlainText()
+        dlg.done(QtWidgets.QDialog.Rejected)
+        return QtWidgets.QDialog.Rejected
+
+    monkeypatch.setattr(QtWidgets.QDialog, "exec_", _fake_exec)
+
+    win = _HostWin()
+    ctrl = SimulationViewerController(win)
+    try:
+        ctrl.show_flybody_status_dialog()
+        assert len(fly_probe_tids) == 2
+        assert all(tid != main_tid for tid in fly_probe_tids)
+        assert "flybody" in seen_texts["flybody"]
+
+        ctrl.show_rat_ncap_status_dialog()
+        assert len(rat_probe_tids) == 1
+        assert rat_probe_tids[0] != main_tid
+        assert "rat-ncap" in seen_texts["rat_ncap"]
+
+        # Tracked worker + shutdown drains active threads cleanly
+        gate = threading.Event()
+        finished_vals: list[str] = []
+        ctrl._start_tracked_worker(
+            lambda: (gate.wait(timeout=0.5), "ok")[1],
+            finished_vals.append,
+        )
+        assert len(ctrl._controller_workers()) >= 1
+        gate.set()
+        ctrl.shutdown()
+        assert ctrl._controller_workers() == []
+    finally:
+        ctrl.shutdown()
+        win.close()

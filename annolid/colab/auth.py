@@ -12,10 +12,12 @@ import threading
 import urllib.parse
 import webbrowser
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
-from annolid.core.agent.tools.google_auth import GoogleOAuthHelper
-from annolid.core.agent.tools.google_drive import GoogleDriveTool
+from annolid.infrastructure.google_auth import GoogleOAuthHelper
+
+if TYPE_CHECKING:
+    from annolid.core.agent.tools.google_drive import GoogleDriveTool
 
 logger = logging.getLogger(__name__)
 
@@ -55,25 +57,44 @@ class ColabAuthRequiredError(RuntimeError):
 
 
 def _load_configured_google_auth_paths() -> tuple[str, str, bool]:
-    """Read Google OAuth paths from ~/.annolid/config.json if available."""
-    try:
-        from annolid.core.agent.config.loader import load_config
+    """Read Google OAuth paths from ~/.annolid/config.json if available.
 
-        cfg = load_config()
-        gauth = getattr(getattr(cfg, "tools", None), "google_auth", None)
-        if gauth is not None:
+    Reads the JSON file directly so ``annolid.colab`` does not depend on
+    ``annolid.core.agent`` at import or initialization time.
+    """
+    cfg_path = Path.home() / ".annolid" / "config.json"
+    if not cfg_path.is_file():
+        return DEFAULT_GOOGLE_CREDENTIALS_FILE, DEFAULT_GOOGLE_TOKEN_FILE, False
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return DEFAULT_GOOGLE_CREDENTIALS_FILE, DEFAULT_GOOGLE_TOKEN_FILE, False
+        tools = raw.get("tools")
+        if not isinstance(tools, dict):
+            return DEFAULT_GOOGLE_CREDENTIALS_FILE, DEFAULT_GOOGLE_TOKEN_FILE, False
+        gauth = tools.get("google_auth")
+        if not isinstance(gauth, dict):
+            gauth = tools.get("googleAuth")
+        if isinstance(gauth, dict):
             creds = str(
-                getattr(gauth, "credentials_file", "")
+                gauth.get("credentials_file")
+                or gauth.get("credentialsFile")
                 or DEFAULT_GOOGLE_CREDENTIALS_FILE
             ).strip()
             token = str(
-                getattr(gauth, "token_file", "") or DEFAULT_GOOGLE_TOKEN_FILE
+                gauth.get("token_file")
+                or gauth.get("tokenFile")
+                or DEFAULT_GOOGLE_TOKEN_FILE
             ).strip()
-            allow = bool(getattr(gauth, "allow_interactive_auth", False))
-            return creds, token, allow
-    except (ImportError, OSError, ValueError, TypeError, AttributeError, RuntimeError):
+            allow_raw = (
+                gauth.get("allow_interactive_auth")
+                if "allow_interactive_auth" in gauth
+                else gauth.get("allowInteractiveAuth", False)
+            )
+            return creds, token, bool(allow_raw)
+    except (OSError, ValueError, TypeError, AttributeError):
         logger.debug(
-            "Failed reading configured Google auth paths from agent config",
+            "Failed reading configured Google auth paths from ~/.annolid/config.json",
             exc_info=True,
         )
     return DEFAULT_GOOGLE_CREDENTIALS_FILE, DEFAULT_GOOGLE_TOKEN_FILE, False
@@ -994,6 +1015,8 @@ class ColabAuthManager:
         allow_interactive_auth: Optional[bool] = None,
         allowed_local_roots: Optional[list[str | Path]] = None,
     ) -> GoogleDriveTool:
+        from annolid.core.agent.tools.google_drive import GoogleDriveTool
+
         return GoogleDriveTool(
             credentials_file=self.credentials_file,
             token_file=self.token_file,

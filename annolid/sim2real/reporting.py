@@ -4,11 +4,15 @@ import base64
 import html
 import json
 import logging
+import math
+import shlex
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
 import cv2
 import numpy as np
+
+from annolid.utils.atomic_io import atomic_write_text
 
 from .models import (
     Sim2RealIterationRecord,
@@ -18,6 +22,7 @@ from .models import (
 )
 
 logger = logging.getLogger(__name__)
+_MAX_EMBEDDED_IMAGE_BYTES = 15 * 1024 * 1024
 
 
 def _fmt_float(val: Any, digits: int = 3, default: str = "—") -> str:
@@ -33,18 +38,47 @@ def _fmt_pct(val: Any, default: str = "—") -> str:
     if val is None:
         return default
     try:
-        return f"{float(val) * 100.0:.1f}%"
+        fval = float(val)
     except (TypeError, ValueError):
         return default
+    if not math.isfinite(fval):
+        return default
+    return f"{fval * 100.0:.1f}%"
 
 
-def _image_to_data_uri(path_str: str) -> str:
+def _is_path_within_roots(
+    candidate: Path, allowed_roots: Sequence[Path] | None
+) -> bool:
+    if not allowed_roots:
+        return True
+    try:
+        resolved = candidate.expanduser().resolve()
+    except OSError:
+        return False
+    for root in allowed_roots:
+        try:
+            if resolved.is_relative_to(root.expanduser().resolve()):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _image_to_data_uri(
+    path_str: str, *, allowed_roots: Sequence[Path] | None = None
+) -> str:
     if not path_str:
         return ""
     p = Path(path_str)
-    if not p.is_file():
+    if not p.is_file() or not _is_path_within_roots(p, allowed_roots):
         return ""
-    raw = p.read_bytes()
+    try:
+        if p.stat().st_size > _MAX_EMBEDDED_IMAGE_BYTES:
+            logger.warning("Skipping oversized report image (>15 MB): %s", p)
+            return ""
+        raw = p.read_bytes()
+    except OSError:
+        return ""
     mime = "image/png" if p.suffix.lower() == ".png" else "image/jpeg"
     b64 = base64.b64encode(raw).decode("ascii")
     return f"data:{mime};base64,{b64}"
@@ -54,6 +88,8 @@ def _build_env_vs_sim_contact_sheet(
     profile: Optional[VideoEnvironmentProfile],
     iterations: Sequence[Sim2RealIterationRecord],
     output_path: Path,
+    *,
+    allowed_roots: Sequence[Path] | None = None,
 ) -> str:
     """Create side-by-side comparison sheet: real example samples vs matched 3D sim frames."""
     left_img = None
@@ -61,19 +97,27 @@ def _build_env_vs_sim_contact_sheet(
         profile
         and profile.sample_montage_path
         and Path(profile.sample_montage_path).is_file()
+        and _is_path_within_roots(Path(profile.sample_montage_path), allowed_roots)
     ):
         left_img = cv2.imread(profile.sample_montage_path, cv2.IMREAD_COLOR)
     elif (
         profile
         and profile.reference_background_path
         and Path(profile.reference_background_path).is_file()
+        and _is_path_within_roots(
+            Path(profile.reference_background_path), allowed_roots
+        )
     ):
         left_img = cv2.imread(profile.reference_background_path, cv2.IMREAD_COLOR)
 
     sim_previews: list[str] = []
     for it in reversed(iterations):
         ds = it.dataset or {}
-        imgs = list(ds.get("preview_images") or [])
+        imgs = [
+            str(p)
+            for p in (ds.get("preview_images") or [])
+            if p and _is_path_within_roots(Path(str(p)), allowed_roots)
+        ]
         if imgs:
             sim_previews = imgs
             break
@@ -139,14 +183,23 @@ def _pick_val_map50(ev: Mapping[str, Any]) -> Any:
 
 def _build_inline_svg_chart(iterations: Sequence[Sim2RealIterationRecord]) -> str:
     """Render a compact inline SVG line chart comparing Sim-to-Real score & coverage across iterations."""
-    points: list[tuple[int, float, float, float]] = []
+
+    def _finite_metric(raw: Any) -> Optional[float]:
+        if raw is None:
+            return None
+        try:
+            fval = float(raw)
+        except (TypeError, ValueError):
+            return None
+        return fval if math.isfinite(fval) else None
+
+    points: list[tuple[int, Optional[float], Optional[float], Optional[float]]] = []
     for it in iterations:
         ev = it.evaluation or {}
-        score = float(ev.get("sim2real_score") or 0.0)
-        cov = float(ev.get("detection_coverage") or 0.0)
-        val_m = _pick_val_map50(ev)
-        val_f = float(val_m) if val_m is not None else 0.0
-        points.append((int(it.iteration), score, cov, val_f))
+        score = _finite_metric(ev.get("sim2real_score"))
+        cov = _finite_metric(ev.get("detection_coverage"))
+        val_m = _finite_metric(_pick_val_map50(ev))
+        points.append((int(it.iteration), score, cov, val_m))
 
     if not points:
         return ""
@@ -162,7 +215,8 @@ def _build_inline_svg_chart(iterations: Sequence[Sim2RealIterationRecord]) -> st
             if len(points) == 1
             else pad_l + (idx / float(len(points) - 1)) * plot_w
         )
-        y = pad_t + (1.0 - max(0.0, min(1.0, val))) * plot_h
+        clamped = max(0.0, min(1.0, val)) if math.isfinite(val) else 0.0
+        y = pad_t + (1.0 - clamped) * plot_h
         return x, y
 
     grid_lines: list[str] = []
@@ -181,7 +235,11 @@ def _build_inline_svg_chart(iterations: Sequence[Sim2RealIterationRecord]) -> st
     ]
     paths: list[str] = []
     for label, col_idx, color in series_spec:
-        coords = [_xy(i, pt[col_idx]) for i, pt in enumerate(points)]
+        coords = [
+            _xy(i, pt[col_idx])
+            for i, pt in enumerate(points)
+            if pt[col_idx] is not None
+        ]
         poly = " ".join(f"{x:.1f},{y:.1f}" for x, y in coords)
         if len(coords) >= 2:
             paths.append(
@@ -239,14 +297,22 @@ def generate_sim2real_reports(
         if isinstance(it, Mapping)
     ]
 
+    allowed_roots = [proj_dir, rep_dir]
     env_vs_sim_path = _build_env_vs_sim_contact_sheet(
-        profile, iterations, rep_dir / "contact_sheet_env_vs_sim.png"
+        profile,
+        iterations,
+        rep_dir / "contact_sheet_env_vs_sim.png",
+        allowed_roots=allowed_roots,
     )
 
     latest_overlay = ""
     for it in reversed(iterations):
         cand = str((it.evaluation or {}).get("overlay_contact_sheet_path") or "")
-        if cand and Path(cand).is_file():
+        if (
+            cand
+            and Path(cand).is_file()
+            and _is_path_within_roots(Path(cand), allowed_roots)
+        ):
             latest_overlay = cand
             break
 
@@ -272,7 +338,8 @@ def generate_sim2real_reports(
         },
     }
     json_path = rep_dir / "sim2real_report.json"
-    json_path.write_text(
+    atomic_write_text(
+        json_path,
         json.dumps(json_payload, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
@@ -429,28 +496,29 @@ def generate_sim2real_reports(
             ]
         )
 
+    quoted_proj = shlex.quote(str(proj_dir))
     md_lines.extend(
         [
             "## 4. Reproducibility & Next Steps",
             "",
             "```bash",
-            f"annolid-run sim2real status --project {proj_dir}",
-            f"annolid-run sim2real iterate --project {proj_dir} --iterations 1 --gpu T4 --epochs 20",
-            f"annolid-run sim2real report --project {proj_dir}",
+            f"annolid-run sim2real status --project {quoted_proj}",
+            f"annolid-run sim2real iterate --project {quoted_proj} --iterations 1 --gpu T4 --epochs 20",
+            f"annolid-run sim2real report --project {quoted_proj}",
             "```",
             "",
         ]
     )
 
     md_path = rep_dir / "sim2real_report.md"
-    md_path.write_text("\n".join(md_lines), encoding="utf-8")
+    atomic_write_text(md_path, "\n".join(md_lines), encoding="utf-8")
 
     # ------------------------------------------------------------------ #
     # 3. Self-contained HTML report with embedded visual sheets & SVG
     # ------------------------------------------------------------------ #
     svg_chart = _build_inline_svg_chart(iterations)
-    env_uri = _image_to_data_uri(env_vs_sim_path)
-    ov_uri = _image_to_data_uri(latest_overlay)
+    env_uri = _image_to_data_uri(env_vs_sim_path, allowed_roots=allowed_roots)
+    ov_uri = _image_to_data_uri(latest_overlay, allowed_roots=allowed_roots)
 
     rows_html: list[str] = []
     for it in iterations:
@@ -528,7 +596,7 @@ def generate_sim2real_reports(
 </html>
 """
     html_path = rep_dir / "sim2real_report.html"
-    html_path.write_text(html_doc, encoding="utf-8")
+    atomic_write_text(html_path, html_doc, encoding="utf-8")
 
     return {
         "markdown": str(md_path),

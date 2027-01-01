@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import math
 from typing import Dict, Sequence
 
 from annolid.simulation.types import Pose2DFrame
@@ -48,9 +49,12 @@ def smooth_pose_frames(
             )
 
     if str(mode or "none").strip().lower() != "none":
+        fps_val = float(fps)
+        if not math.isfinite(fps_val) or fps_val <= 0.0:
+            raise ValueError(f"fps must be finite and positive, got {fps!r}")
         smoother = KeypointSmoother(
             mode=mode,
-            fps=float(fps),
+            fps=fps_val,
             ema_alpha=float(ema_alpha),
             min_score=float(min_score),
             one_euro_min_cutoff=float(one_euro_min_cutoff),

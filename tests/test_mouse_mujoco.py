@@ -568,3 +568,95 @@ def test_fpct_competition_and_tube_test_dominance_assays(tmp_path: Path) -> None
         ndjson_p = export_task_annolid_ndjson(wb, tmp_path / f"{task_name}_wb.ndjson")
         assert ndjson_p.is_file()
         assert task_name in ndjson_p.read_text(encoding="utf-8").splitlines()[0]
+
+
+def test_mouse_mujoco_input_validation_adapter_dt_and_atlas_safety(
+    tmp_path: Path,
+) -> None:
+    from annolid.simulation.adapters.identity import IdentitySimulationAdapter
+    from annolid.simulation.adapters.mouse_mujoco import MouseMuJoCoAdapter
+    from annolid.simulation.mouse_mujoco import MouseAgentSpec, build_mouse_mjcf
+    from annolid.simulation.mouse_mujoco_atlas import _load_obj_mesh
+    from annolid.simulation.mouse_mujoco_tasks import (
+        MouseBehaviorTaskConfig,
+        run_mouse_behavior_task,
+    )
+    from annolid.simulation.types import Pose2DFrame, Pose3DFrame
+
+    # Invalid & duplicate agent names rejected before MJCF XML emission
+    with pytest.raises(ValueError, match="Invalid mouse agent name"):
+        build_mouse_mjcf([MouseAgentSpec(name='bad"name', strain="agouti")])
+    with pytest.raises(ValueError, match="Duplicate mouse agent name"):
+        build_mouse_mjcf(
+            [
+                MouseAgentSpec(name="mouse_a", strain="agouti"),
+                MouseAgentSpec(name="mouse_a", strain="balbc"),
+            ]
+        )
+
+    # Non-positive / non-finite task timings rejected clearly
+    with pytest.raises(ValueError, match="duration_sec"):
+        run_mouse_behavior_task(
+            MouseBehaviorTaskConfig(task="open_field", duration_sec=0.0)
+        )
+    with pytest.raises(ValueError, match="control_dt"):
+        run_mouse_behavior_task(
+            MouseBehaviorTaskConfig(task="open_field", control_dt=-0.01)
+        )
+
+    # IdentitySimulationAdapter supports fit_3d cleanly
+    id_adapter = IdentitySimulationAdapter()
+    id_adapter.configure({"keypoint_to_site": {"nose": "kp_nose"}})
+    id_res = id_adapter.fit_3d(
+        [
+            Pose3DFrame(
+                frame_index=0,
+                video_name="demo.mp4",
+                timestamp_sec=0.0,
+                points={"nose": (1.0, 2.0, 3.0)},
+                scores={"nose": 1.0},
+            )
+        ]
+    )
+    assert id_res.frames[0].state["site_targets"]["kp_nose"] == [1.0, 2.0, 3.0]
+    id_adapter.close()
+
+    # MouseMuJoCoAdapter handles duplicate timestamps without 10,000x speed spike
+    mj_adapter = MouseMuJoCoAdapter()
+    mj_adapter.configure(
+        {
+            "keypoint_to_site": {"nose": "kp_nose", "spine_mid": "kp_spine_mid"},
+            "dry_run": True,
+        }
+    )
+    mj_res = mj_adapter.fit_2d(
+        [
+            Pose2DFrame(
+                frame_index=0,
+                image_height=480,
+                image_width=640,
+                video_name="demo.mp4",
+                timestamp_sec=0.5,
+                points={"nose": (0.05, 0.0), "spine_mid": (0.0, 0.0)},
+                scores={"nose": 1.0, "spine_mid": 1.0},
+            ),
+            Pose2DFrame(
+                frame_index=1,
+                image_height=480,
+                image_width=640,
+                video_name="demo.mp4",
+                timestamp_sec=0.5,
+                points={"nose": (0.06, 0.0), "spine_mid": (0.01, 0.0)},
+                scores={"nose": 1.0, "spine_mid": 1.0},
+            ),
+        ]
+    )
+    assert len(mj_res.frames) == 2
+    assert mj_res.frames[1].diagnostics["estimated_speed_mps"] < 5.0
+
+    # Relative negative OBJ face indices resolve cleanly
+    obj_path = tmp_path / "tri.obj"
+    obj_path.write_text("v 0 0 0\nv 1 0 0\nv 0 1 0\nf -3 -2 -1\n", encoding="utf-8")
+    verts, faces = _load_obj_mesh(obj_path)
+    assert verts.shape == (3, 3)
+    assert faces.tolist() == [[0, 1, 2]]

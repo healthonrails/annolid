@@ -25,6 +25,7 @@ from annolid.simulation.types import (
     SimulationFrameResult,
     SimulationRunResult,
 )
+from annolid.utils.logger import logger
 
 
 class RatNCAPAdapter(SimulationAdapter):
@@ -72,6 +73,10 @@ class RatNCAPAdapter(SimulationAdapter):
                 self._mujoco_data = mujoco.MjData(self._mujoco_model)
                 self._rat_xml_path = str(xml_path)
         except Exception:
+            logger.debug(
+                "Optional Rat NCAP MuJoCo initialization failed; falling back to pure-NumPy mode",
+                exc_info=True,
+            )
             self._mujoco_model = None
             self._mujoco_data = None
             self._rat_xml_path = None

@@ -14,9 +14,15 @@ from annolid.gui.flybody_support import (
     build_clone_flybody_command,
     build_live_flybody_command,
     build_setup_flybody_command,
+    clear_flybody_probe_cache,
     default_flybody_install_dir,
     pick_ready_flybody_runtime,
     summarize_flybody_status,
+)
+from annolid.gui.qt_threads import (
+    attach_worker_to_thread,
+    retire_thread,
+    safe_single_shot,
 )
 from annolid.gui.threejs_examples import (
     default_threejs_examples_dir,
@@ -24,6 +30,7 @@ from annolid.gui.threejs_examples import (
 )
 from annolid.gui.workers import FlexibleWorker
 from annolid.simulation import (
+    SUPPORTED_FLYBODY_BEHAVIORS,
     SimulationRunRequest,
     build_default_output_path,
     run_simulation_workflow,
@@ -35,10 +42,140 @@ __all__ = ["SimulationViewerController"]
 _LIVE_FLYBODY_EXAMPLE_STEPS = 96
 _LIVE_FLYBODY_EXAMPLE_SEED = 7
 _LIVE_FLYBODY_SUBPROCESS_TIMEOUT_SECONDS = 45.0
+_FLYBODY_BEHAVIOR_ALIASES: dict[str, str] = {
+    "escape": "escape_takeoff",
+}
+_ALLOWED_FLYBODY_BEHAVIORS: frozenset[str] = frozenset(SUPPORTED_FLYBODY_BEHAVIORS)
+
+
+def _normalize_flybody_behavior(behavior: str) -> str:
+    raw = str(behavior or "").strip()
+    mapped = _FLYBODY_BEHAVIOR_ALIASES.get(raw, raw)
+    if mapped not in _ALLOWED_FLYBODY_BEHAVIORS:
+        raise ValueError(f"Unsupported FlyBody behavior: {behavior!r}")
+    return mapped
 
 
 class SimulationViewerController(WindowControllerBase):
     """Coordinate FlyBody/Rat NCAP status dialogs, live rollouts, install, and 3D simulation runs."""
+
+    def _controller_workers(self) -> list[tuple[QtCore.QThread, Any]]:
+        win = self._window
+        workers = getattr(win, "_simulation_controller_workers", None)
+        if not isinstance(workers, list):
+            workers = []
+            win._simulation_controller_workers = workers
+        return workers
+
+    def _start_tracked_worker(
+        self,
+        task_fn: Callable[[], Any],
+        on_finish: Callable[[Any], None],
+        *,
+        owner: Any = None,
+    ) -> tuple[QtCore.QThread, Any]:
+        workers = self._controller_workers()
+        entry_holder: list[tuple[QtCore.QThread, Any]] = []
+
+        def _on_thread_done() -> None:
+            if entry_holder and entry_holder[0] in workers:
+                workers.remove(entry_holder[0])
+
+        worker = FlexibleWorker(task_fn)
+        thread, bridge = attach_worker_to_thread(
+            worker,
+            owner=owner if owner is not None else self._parent_qobject(),
+            on_thread_finished=_on_thread_done,
+        )
+        entry = (thread, bridge)
+        entry_holder.append(entry)
+        workers.append(entry)
+        bridge.connect(worker.finished_signal, on_finish, arity=1)
+        worker.finished_signal.connect(thread.quit, QtCore.Qt.DirectConnection)
+        thread.started.connect(worker.run)
+        thread.start()
+        return thread, bridge
+
+    def shutdown(self) -> None:
+        """Stop live FlyBody subprocesses and cooperatively retire active worker threads."""
+        self._teardown_live_flybody_process(announce=False)
+        workers = self._controller_workers()
+        active = list(workers)
+        workers.clear()
+        for thread, bridge in active:
+            retire_thread(
+                thread,
+                bridge=bridge,
+                wait_ms=1500,
+                error_context="Failed stopping simulation controller worker thread",
+            )
+
+    def _wire_async_status_probe(
+        self,
+        *,
+        dialog: QtWidgets.QDialog,
+        probe_fn: Callable[[bool], tuple[list[str], bool]],
+        status_label: QtWidgets.QLabel,
+        details: QtWidgets.QPlainTextEdit,
+        refresh_button: QtWidgets.QAbstractButton,
+        ready_text: str,
+        not_ready_text: str,
+    ) -> Callable[[bool], None]:
+        state: dict[str, Any] = {
+            "closed": False,
+            "in_flight": False,
+            "active": None,
+        }
+
+        def _start_probe(force_refresh: bool = False) -> None:
+            if state["closed"] or state["in_flight"]:
+                return
+            state["in_flight"] = True
+            refresh_button.setEnabled(False)
+            status_label.setText(self._tr("Status: Checking…"))
+
+            def _task() -> tuple[list[str], bool]:
+                return probe_fn(force_refresh)
+
+            def _finish(result: Any) -> None:
+                state["in_flight"] = False
+                state["active"] = None
+                if state["closed"]:
+                    return
+                refresh_button.setEnabled(True)
+                if isinstance(result, Exception):
+                    status_label.setText(not_ready_text)
+                    details.setPlainText(
+                        self._tr("Runtime probe failed:\n%1").replace("%1", str(result))
+                    )
+                    return
+                lines, ready = result
+                details.setPlainText("\n".join(lines))
+                status_label.setText(ready_text if ready else not_ready_text)
+
+            state["active"] = self._start_tracked_worker(
+                _task,
+                _finish,
+                owner=dialog,
+            )
+
+        def _on_dialog_finished(*_args: Any) -> None:
+            state["closed"] = True
+            active = state.get("active")
+            state["active"] = None
+            if active is not None:
+                thread, bridge = active
+                retire_thread(
+                    thread,
+                    bridge=bridge,
+                    wait_ms=0,
+                    error_context="Failed retiring status probe worker on dialog close",
+                )
+
+        dialog.finished.connect(_on_dialog_finished)
+        refresh_button.clicked.connect(lambda: _start_probe(True))
+        safe_single_shot(dialog, 0, lambda: _start_probe(False))
+        return _start_probe
 
     def start_live_flybody_example(self) -> None:
         self._win_method(
@@ -88,11 +225,16 @@ class SimulationViewerController(WindowControllerBase):
                 self.stop_live_flybody_example,
             )()
             return
+        try:
+            safe_behavior = _normalize_flybody_behavior(behavior or "walk_imitation")
+        except ValueError as exc:
+            logger.warning("Rejected invalid FlyBody viewer command: %s", exc)
+            return
         self._win_method(
             "_start_live_flybody_behavior_example",
             self.start_live_flybody_behavior_example,
         )(
-            behavior=behavior or "walk_imitation",
+            behavior=safe_behavior,
             label=self._tr("FlyBody Live Simulation"),
         )
 
@@ -129,11 +271,12 @@ class SimulationViewerController(WindowControllerBase):
 
     def show_flybody_status_dialog(self) -> None:
         win = self._window
-        lines, ready = self._win_method(
+        summary_fn = self._win_method(
             "_flybody_runtime_summary_lines",
             self.flybody_runtime_summary_lines,
-        )()
+        )
         dialog = QtWidgets.QDialog(self._parent_widget())
+        dialog.setAttribute(QtCore.Qt.WA_DeleteOnClose, True)
         dialog.setWindowTitle(self._tr("FlyBody Setup"))
         layout = QtWidgets.QVBoxLayout(dialog)
 
@@ -144,15 +287,12 @@ class SimulationViewerController(WindowControllerBase):
         summary_label.setWordWrap(True)
         layout.addWidget(summary_label)
 
-        status_label = QtWidgets.QLabel(
-            self._tr("Status: Ready") if ready else self._tr("Status: Setup Needed"),
-            dialog,
-        )
+        status_label = QtWidgets.QLabel(self._tr("Status: Checking…"), dialog)
         layout.addWidget(status_label)
 
         details = QtWidgets.QPlainTextEdit(dialog)
         details.setReadOnly(True)
-        details.setPlainText("\n".join(lines))
+        details.setPlainText(self._tr("Checking FlyBody runtime candidates…"))
         details.setMinimumHeight(180)
         layout.addWidget(details, 1)
 
@@ -172,18 +312,25 @@ class SimulationViewerController(WindowControllerBase):
         close_button = buttons.addButton(QtWidgets.QDialogButtonBox.Close)
         layout.addWidget(buttons)
 
-        refresh_button.clicked.connect(dialog.accept)
+        def _probe_flybody(force_refresh: bool) -> tuple[list[str], bool]:
+            if force_refresh:
+                clear_flybody_probe_cache()
+            return summary_fn()
+
+        self._wire_async_status_probe(
+            dialog=dialog,
+            probe_fn=_probe_flybody,
+            status_label=status_label,
+            details=details,
+            refresh_button=refresh_button,
+            ready_text=self._tr("Status: Ready"),
+            not_ready_text=self._tr("Status: Setup Needed"),
+        )
         open_button.clicked.connect(lambda: dialog.done(2))
         install_button.clicked.connect(lambda: dialog.done(3))
         close_button.clicked.connect(dialog.reject)
 
         result = dialog.exec_()
-        if result == QtWidgets.QDialog.Accepted:
-            self._win_method(
-                "show_flybody_status_dialog",
-                self.show_flybody_status_dialog,
-            )()
-            return
         if result == 2:
             open_example = getattr(win, "open_threejs_example", None)
             if callable(open_example):
@@ -196,22 +343,14 @@ class SimulationViewerController(WindowControllerBase):
             )()
 
     def show_rat_ncap_status_dialog(self) -> None:
-        from annolid.gui.rat_ncap_support import summarize_rat_ncap_status
+        from annolid.gui.rat_ncap_support import (
+            clear_rat_ncap_probe_cache,
+            summarize_rat_ncap_status,
+        )
 
         win = self._window
-        summary = summarize_rat_ncap_status()
-        lines = [
-            f"External rat-ncap repo: {summary.get('repo_root') or 'not configured (using built-in Rat NCAP)'}",
-            f"MuJoCo rat.xml: {summary.get('rat_xml_path') or 'not found (built-in 3D & NumPy physics active)'}",
-            f"MuJoCo Rat v2 physics ready: {bool(summary.get('mujoco_rat_ready'))}",
-        ]
-        for cand in summary.get("candidates") or []:
-            py = cand.get("python", "")
-            status = "ready" if cand.get("ready") else "not ready"
-            mj = "mujoco=yes" if cand.get("mujoco_available") else "mujoco=no"
-            lines.append(f"Python: {py} [{status}; {mj}]")
-
         dialog = QtWidgets.QDialog(self._parent_widget())
+        dialog.setAttribute(QtCore.Qt.WA_DeleteOnClose, True)
         dialog.setWindowTitle(self._tr("Rat NCAP Setup & Status"))
         layout = QtWidgets.QVBoxLayout(dialog)
 
@@ -225,22 +364,20 @@ class SimulationViewerController(WindowControllerBase):
         summary_label.setWordWrap(True)
         layout.addWidget(summary_label)
 
-        ready = bool(summary.get("ready"))
-        status_label = QtWidgets.QLabel(
-            self._tr("Status: Ready (Built-in Rat NCAP)")
-            if ready
-            else self._tr("Status: Check Python Environment"),
-            dialog,
-        )
+        status_label = QtWidgets.QLabel(self._tr("Status: Checking…"), dialog)
         layout.addWidget(status_label)
 
         details = QtWidgets.QPlainTextEdit(dialog)
         details.setReadOnly(True)
-        details.setPlainText("\n".join(lines))
+        details.setPlainText(self._tr("Checking Rat NCAP runtime environment…"))
         details.setMinimumHeight(160)
         layout.addWidget(details, 1)
 
         buttons = QtWidgets.QDialogButtonBox(dialog)
+        refresh_button = buttons.addButton(
+            self._tr("Refresh"),
+            QtWidgets.QDialogButtonBox.ActionRole,
+        )
         open_3d_btn = buttons.addButton(
             self._tr("Open Rat 3D Simulation"),
             QtWidgets.QDialogButtonBox.ActionRole,
@@ -252,6 +389,31 @@ class SimulationViewerController(WindowControllerBase):
         buttons.addButton(QtWidgets.QDialogButtonBox.Close)
         layout.addWidget(buttons)
 
+        def _probe_rat_ncap(force_refresh: bool) -> tuple[list[str], bool]:
+            if force_refresh:
+                clear_rat_ncap_probe_cache()
+            summary = summarize_rat_ncap_status()
+            lines = [
+                f"External rat-ncap repo: {summary.get('repo_root') or 'not configured (using built-in Rat NCAP)'}",
+                f"MuJoCo rat.xml: {summary.get('rat_xml_path') or 'not found (built-in 3D & NumPy physics active)'}",
+                f"MuJoCo Rat v2 physics ready: {bool(summary.get('mujoco_rat_ready'))}",
+            ]
+            for cand in summary.get("candidates") or []:
+                py = cand.get("python", "")
+                status = "ready" if cand.get("ready") else "not ready"
+                mj = "mujoco=yes" if cand.get("mujoco_available") else "mujoco=no"
+                lines.append(f"Python: {py} [{status}; {mj}]")
+            return lines, bool(summary.get("ready"))
+
+        self._wire_async_status_probe(
+            dialog=dialog,
+            probe_fn=_probe_rat_ncap,
+            status_label=status_label,
+            details=details,
+            refresh_button=refresh_button,
+            ready_text=self._tr("Status: Ready (Built-in Rat NCAP)"),
+            not_ready_text=self._tr("Status: Check Python Environment"),
+        )
         open_3d_btn.clicked.connect(lambda: dialog.done(2))
         open_payload_btn.clicked.connect(lambda: dialog.done(3))
         buttons.rejected.connect(dialog.reject)
@@ -284,8 +446,19 @@ class SimulationViewerController(WindowControllerBase):
         prepare_payload = prepare_payload_fn or vtm._prepare_live_flybody_view_payload
         read_tail = read_log_tail_fn or vtm._read_log_tail
 
-        base_dir = default_threejs_examples_dir()
-        payload_path = base_dir / f"flybody_live_{behavior}.json"
+        try:
+            behavior = _normalize_flybody_behavior(behavior)
+        except ValueError as exc:
+            logger.warning("Rejected invalid live FlyBody behavior: %s", exc)
+            return False
+
+        base_dir = default_threejs_examples_dir().resolve()
+        payload_path = (base_dir / f"flybody_live_{behavior}.json").resolve()
+        if not payload_path.is_relative_to(base_dir):
+            logger.warning(
+                "Rejected FlyBody payload path outside base_dir: %s", payload_path
+            )
+            return False
         if check_recent(payload_path, behavior=behavior, controller="connectome"):
             logger.info("Reusing cached live FlyBody example payload: %s", payload_path)
             manager.update_simulation_in_viewer(
@@ -310,23 +483,16 @@ class SimulationViewerController(WindowControllerBase):
         self._teardown_live_flybody_process(announce=False)
 
         progress = QtWidgets.QProgressDialog(
-            self._tr("Preparing live FlyBody simulation…"),
-            "",
+            self._tr(
+                "FlyBody 3D example is open. Live motion will replace it when ready."
+            ),
+            self._tr("Cancel"),
             0,
             0,
             self._parent_widget(),
         )
         progress.setWindowTitle(label)
-        progress.setCancelButton(None)
         progress.setMinimumDuration(0)
-        progress.setWindowModality(QtCore.Qt.WindowModal)
-        progress.setLabelText(
-            self._tr(
-                "FlyBody 3D example is open. Live motion will replace it when ready."
-            )
-        )
-
-        progress.setCancelButtonText(self._tr("Cancel"))
         progress.setWindowModality(QtCore.Qt.NonModal)
         progress.setAutoClose(False)
         progress.setAutoReset(False)
@@ -356,6 +522,22 @@ class SimulationViewerController(WindowControllerBase):
         win._flybody_live_timeout_timer = timeout_timer
         settled = False
 
+        def _stop_and_release_process() -> None:
+            try:
+                if process.state() != QtCore.QProcess.NotRunning:
+                    process.kill()
+                    wait_fn = getattr(process, "waitForFinished", None)
+                    if callable(wait_fn):
+                        wait_fn(1500)
+            except (RuntimeError, TypeError, AttributeError):
+                logger.debug("Failed terminating FlyBody QProcess", exc_info=True)
+            try:
+                process.deleteLater()
+            except (RuntimeError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed scheduling FlyBody QProcess deletion", exc_info=True
+                )
+
         def _cleanup_process() -> None:
             timeout_timer.stop()
             try:
@@ -371,12 +553,7 @@ class SimulationViewerController(WindowControllerBase):
                 win._flybody_live_progress = None
             if getattr(win, "_flybody_live_timeout_timer", None) is timeout_timer:
                 win._flybody_live_timeout_timer = None
-            try:
-                process.deleteLater()
-            except (RuntimeError, TypeError, AttributeError):
-                logger.debug(
-                    "Failed scheduling FlyBody QProcess deletion", exc_info=True
-                )
+            _stop_and_release_process()
             try:
                 timeout_timer.deleteLater()
             except (RuntimeError, TypeError, AttributeError):
@@ -406,8 +583,6 @@ class SimulationViewerController(WindowControllerBase):
             if settled or getattr(win, "_flybody_live_process", None) is not process:
                 return
             settled = True
-            if process.state() != QtCore.QProcess.NotRunning:
-                process.kill()
             detail = read_tail(log_path) or (
                 f"Timed out after {_LIVE_FLYBODY_SUBPROCESS_TIMEOUT_SECONDS:.0f}s."
             )
@@ -419,12 +594,22 @@ class SimulationViewerController(WindowControllerBase):
                 return
             settled = True
             _cleanup_process()
-            if process.state() != QtCore.QProcess.NotRunning:
-                process.kill()
             self._show_status_message(
                 self._tr("Canceled live FlyBody simulation startup."),
                 4000,
             )
+
+        def _on_error_occurred(proc_error: Any) -> None:
+            nonlocal settled
+            if settled or getattr(win, "_flybody_live_process", None) is not process:
+                return
+            if process.state() != QtCore.QProcess.NotRunning:
+                return
+            settled = True
+            detail = read_tail(log_path) or (
+                f"Failed to start FlyBody process (error={proc_error})."
+            )
+            _handle_failure(detail)
 
         def _on_finished(exit_code: int, exit_status: Any) -> None:
             nonlocal settled
@@ -461,6 +646,9 @@ class SimulationViewerController(WindowControllerBase):
         timeout_timer.timeout.connect(_on_timeout)
         progress.canceled.connect(_on_canceled)
         process.finished.connect(_on_finished)
+        err_sig = getattr(process, "errorOccurred", None)
+        if err_sig is not None:
+            err_sig.connect(_on_error_occurred)
         progress.show()
         timeout_timer.start(int(_LIVE_FLYBODY_SUBPROCESS_TIMEOUT_SECONDS * 1000.0))
         process.start()
@@ -496,6 +684,9 @@ class SimulationViewerController(WindowControllerBase):
             try:
                 if process.state() != QtCore.QProcess.NotRunning:
                     process.kill()
+                    wait_fn = getattr(process, "waitForFinished", None)
+                    if callable(wait_fn):
+                        wait_fn(1500)
                 process.deleteLater()
             except (RuntimeError, TypeError, AttributeError):
                 logger.debug(
@@ -519,6 +710,7 @@ class SimulationViewerController(WindowControllerBase):
 
         run_logged = run_logged_subprocess_fn or vtm._run_logged_subprocess
         dialog = QtWidgets.QDialog(self._parent_widget())
+        dialog.setAttribute(QtCore.Qt.WA_DeleteOnClose, True)
         dialog.setWindowTitle(self._tr("Install FlyBody (Optional)"))
         layout = QtWidgets.QFormLayout(dialog)
 
@@ -551,6 +743,24 @@ class SimulationViewerController(WindowControllerBase):
         ).expanduser()
         python_version = python_edit.text().strip() or "3.12"
 
+        try:
+            clone_cmd = build_clone_flybody_command(repo_url, dest)
+            setup_cmd = build_setup_flybody_command(
+                repo_root=Path.cwd(),
+                flybody_path=dest,
+                venv_dir=venv_dir,
+                python_version=python_version,
+            )
+        except ValueError as exc:
+            QtWidgets.QMessageBox.warning(
+                self._parent_widget(),
+                self._tr("Install FlyBody"),
+                self._tr("Invalid FlyBody install configuration:\n%1").replace(
+                    "%1", str(exc)
+                ),
+            )
+            return
+
         self._teardown_live_flybody_process(announce=False)
 
         progress = QtWidgets.QProgressDialog(
@@ -570,29 +780,18 @@ class SimulationViewerController(WindowControllerBase):
                 600.0, float(_LIVE_FLYBODY_SUBPROCESS_TIMEOUT_SECONDS)
             )
             if not dest.exists():
-                clone_cmd = build_clone_flybody_command(repo_url, dest)
                 run_logged(
                     clone_cmd,
                     cwd=str(Path.cwd()),
                     timeout_seconds=install_timeout_s,
                 )
-            setup_cmd = build_setup_flybody_command(
-                repo_root=Path.cwd(),
-                flybody_path=dest,
-                venv_dir=venv_dir,
-                python_version=python_version,
-            )
             run_logged(
                 setup_cmd,
                 cwd=str(Path.cwd()),
                 timeout_seconds=install_timeout_s,
             )
+            clear_flybody_probe_cache()
             return str(dest)
-
-        from annolid.gui.qt_threads import attach_worker_to_thread
-
-        worker = FlexibleWorker(_task)
-        thread, bridge = attach_worker_to_thread(worker, owner=self._parent_qobject())
 
         def _finish(result: Any) -> None:
             try:
@@ -618,11 +817,8 @@ class SimulationViewerController(WindowControllerBase):
                 ).replace("%1", str(result)),
             )
 
-        bridge.connect(worker.finished_signal, _finish, arity=1)
-        worker.finished_signal.connect(thread.quit, QtCore.Qt.DirectConnection)
-        thread.started.connect(worker.run)
         progress.show()
-        thread.start()
+        self._start_tracked_worker(_task, _finish)
 
     def open_simulation_3d_viewer(self) -> None:
         win = self._window
@@ -675,6 +871,7 @@ class SimulationViewerController(WindowControllerBase):
             return
 
         dialog = QtWidgets.QDialog(self._parent_widget())
+        dialog.setAttribute(QtCore.Qt.WA_DeleteOnClose, True)
         dialog.setWindowTitle(self._tr("Run Simulation to 3D Viewer"))
         layout = QtWidgets.QFormLayout(dialog)
 
@@ -859,11 +1056,6 @@ class SimulationViewerController(WindowControllerBase):
         def _task() -> str:
             return str(run_workflow(request))
 
-        from annolid.gui.qt_threads import attach_worker_to_thread
-
-        worker = FlexibleWorker(_task)
-        thread, bridge = attach_worker_to_thread(worker, owner=self._parent_qobject())
-
         def _finish(result: Any) -> None:
             try:
                 progress.close()
@@ -885,11 +1077,8 @@ class SimulationViewerController(WindowControllerBase):
                     3000,
                 )
 
-        bridge.connect(worker.finished_signal, _finish, arity=1)
-        worker.finished_signal.connect(thread.quit, QtCore.Qt.DirectConnection)
-        thread.started.connect(worker.run)
         progress.show()
-        thread.start()
+        self._start_tracked_worker(_task, _finish)
 
     def open_simulation_studio(
         self,

@@ -85,8 +85,29 @@ def _is_pid_alive(pid: int) -> bool:
         return False
 
 
+_SAFE_JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def _validate_job_id(job_id: str) -> str:
+    jid = str(job_id or "").strip()
+    if (
+        not jid
+        or "/" in jid
+        or "\\" in jid
+        or ".." in jid
+        or not _SAFE_JOB_ID_RE.match(jid)
+    ):
+        raise ValueError(f"Invalid Sim-to-Real job_id: {job_id!r}")
+    return jid
+
+
 def _job_record_path(project_dir: str | Path, job_id: str) -> Path:
-    return Path(project_dir).expanduser().resolve() / "sim2real_jobs" / f"{job_id}.json"
+    safe_jid = _validate_job_id(job_id)
+    jobs_dir = (Path(project_dir).expanduser().resolve() / "sim2real_jobs").resolve()
+    candidate = (jobs_dir / f"{safe_jid}.json").resolve()
+    if candidate.parent != jobs_dir:
+        raise ValueError(f"Invalid Sim-to-Real job_id path: {job_id!r}")
+    return candidate
 
 
 @dataclass
@@ -171,7 +192,7 @@ class Sim2RealJobManager:
                 if not record.get("error"):
                     record["error"] = (
                         f"Process {pid} exited before job completion. "
-                        "Inspect project_state.json or restart the step."
+                        "Inspect sim2real_state.json or restart the step."
                     )
         record["persisted_only"] = True
         return record
@@ -311,7 +332,11 @@ class Sim2RealJobManager:
         if len(self._jobs) < self._max_jobs:
             return
         finished = sorted(
-            (j for j in self._jobs.values() if j.status != "running"),
+            (
+                j
+                for j in self._jobs.values()
+                if j.status not in {"running", "cancelling"}
+            ),
             key=lambda j: float(j.ended_at or j.created_at),
         )
         while len(self._jobs) >= self._max_jobs and finished:
@@ -326,6 +351,8 @@ class Sim2RealJobManager:
         tail_lines: int = 40,
     ) -> dict[str, Any] | None:
         jid = str(job_id or "").strip()
+        if jid:
+            jid = _validate_job_id(jid)
         with self._lock:
             job = self._jobs.get(jid)
             if job is not None:
@@ -905,8 +932,8 @@ class Sim2RealTool(FunctionTool):
             )
         if kwargs.get("real_labeled_dir"):
             cfg.real_labeled_dir = self._check_read(str(kwargs["real_labeled_dir"]))
-        if kwargs.get("allow_fallback"):
-            cfg.allow_fallback = True
+        if kwargs.get("allow_fallback") is not None:
+            cfg.allow_fallback = bool(kwargs["allow_fallback"])
         return cfg
 
     def _run_preflight(self) -> dict[str, Any]:
@@ -1114,16 +1141,28 @@ class Sim2RealTool(FunctionTool):
         raw_proj = str(project_dir or "").strip()
         if raw_proj:
             proj_resolved = self._check_write(raw_proj)
-            state_file = Path(proj_resolved) / "project_state.json"
+            from annolid.sim2real.models import (
+                Sim2RealProjectState,
+                Sim2RealProjectStore,
+            )
+
+            state_file = Path(proj_resolved) / Sim2RealProjectStore.STATE_FILENAME
             if state_file.is_file():
                 try:
                     raw_state = json.loads(state_file.read_text(encoding="utf-8"))
-                    if isinstance(raw_state, dict):
-                        existing_videos = [
-                            str(v) for v in (raw_state.get("example_videos") or [])
-                        ]
                 except Exception:
-                    existing_videos = []
+                    raw_state = None
+                if isinstance(raw_state, dict):
+                    existing_videos = [
+                        str(v) for v in (raw_state.get("example_videos") or [])
+                    ]
+                    persisted_state = Sim2RealProjectState.from_dict(raw_state)
+                    self._validate_persisted_state_paths(
+                        persisted_state,
+                        check_weights=(action_name in {"iterate", "run_pipeline"}),
+                        check_videos=(action_name in {"iterate", "evaluate"}),
+                        check_artifacts=True,
+                    )
         else:
             proj_resolved = ""
 
@@ -1205,6 +1244,7 @@ class Sim2RealTool(FunctionTool):
         cfg: Any = None,
         check_weights: bool = False,
         check_videos: bool = False,
+        check_artifacts: bool = True,
     ) -> None:
         if cfg is not None and getattr(cfg, "real_labeled_dir", None):
             self._check_read(str(cfg.real_labeled_dir))
@@ -1214,6 +1254,36 @@ class Sim2RealTool(FunctionTool):
             for video_item in getattr(state, "example_videos", ()) or ():
                 if str(video_item or "").strip():
                     self._check_read(str(video_item))
+        if check_artifacts:
+            profile = getattr(state, "profile", None)
+            if isinstance(profile, dict):
+                for key in ("reference_background_path", "sample_montage_path"):
+                    val = str(profile.get(key) or "").strip()
+                    if val:
+                        self._check_read(val)
+                for bg_item in profile.get("reference_backgrounds") or ():
+                    val = str(bg_item or "").strip()
+                    if val:
+                        self._check_read(val)
+                for pv in profile.get("per_video_profiles") or ():
+                    if isinstance(pv, dict):
+                        val = str(pv.get("reference_background_path") or "").strip()
+                        if val:
+                            self._check_read(val)
+            for it in getattr(state, "iterations", ()) or ():
+                if not isinstance(it, dict):
+                    continue
+                ds = it.get("dataset")
+                if isinstance(ds, dict):
+                    for img in ds.get("preview_images") or ():
+                        val = str(img or "").strip()
+                        if val:
+                            self._check_read(val)
+                ev = it.get("evaluation")
+                if isinstance(ev, dict):
+                    ov = str(ev.get("overlay_contact_sheet_path") or "").strip()
+                    if ov:
+                        self._check_read(ov)
 
     def _execute_sync(
         self,
@@ -1331,10 +1401,19 @@ class Sim2RealTool(FunctionTool):
 
             model_name = str(kwargs.get("model") or "yolo").strip().lower()
             weights = self._resolve_weights_arg(kwargs.get("weights"))
+            self._validate_persisted_state_paths(
+                svc.load_state(), cfg=sim_cfg, check_weights=True, check_videos=False
+            )
             gt_dir = (
                 self._check_read(str(kwargs["ground_truth_labelme_dir"]))
                 if kwargs.get("ground_truth_labelme_dir")
                 else None
+            )
+            conf_val = float(kwargs["conf"]) if kwargs.get("conf") is not None else 0.25
+            target_score_val = (
+                float(kwargs["target_score"])
+                if kwargs.get("target_score") is not None
+                else 0.88
             )
             records = svc.run_loop(
                 iterations=int(kwargs.get("iterations") or 2),
@@ -1361,10 +1440,10 @@ class Sim2RealTool(FunctionTool):
                 batch=(
                     int(kwargs["batch"]) if kwargs.get("batch") is not None else None
                 ),
-                conf=float(kwargs.get("conf") or 0.25),
+                conf=conf_val,
                 eval_max_frames=int(kwargs.get("eval_max_frames") or 24),
                 ground_truth_labelme_dir=gt_dir,
-                target_score=float(kwargs.get("target_score") or 0.88),
+                target_score=target_score_val,
                 log_callback=log_callback,
                 progress_callback=progress_callback,
                 cancel_event=cancel_event,
@@ -1491,10 +1570,16 @@ class Sim2RealTool(FunctionTool):
                 batch=(
                     int(kwargs["batch"]) if kwargs.get("batch") is not None else None
                 ),
-                conf=float(kwargs.get("conf") or 0.25),
+                conf=(
+                    float(kwargs["conf"]) if kwargs.get("conf") is not None else 0.25
+                ),
                 eval_max_frames=int(kwargs.get("eval_max_frames") or 24),
                 ground_truth_labelme_dir=gt_dir,
-                target_score=float(kwargs.get("target_score") or 0.88),
+                target_score=(
+                    float(kwargs["target_score"])
+                    if kwargs.get("target_score") is not None
+                    else 0.88
+                ),
                 log_callback=log_callback,
                 progress_callback=progress_callback,
                 cancel_event=cancel_event,
@@ -1541,10 +1626,13 @@ class Sim2RealTool(FunctionTool):
                     else None
                 ),
                 keep_runtime=bool(kwargs.get("keep_runtime", False)),
-                conf=float(kwargs.get("conf") or 0.25),
+                conf=(
+                    float(kwargs["conf"]) if kwargs.get("conf") is not None else 0.25
+                ),
                 eval_max_frames=int(kwargs.get("eval_max_frames") or 24),
                 ground_truth_labelme_dir=gt_dir,
                 log_callback=log_callback,
+                cancel_event=cancel_event,
             )
             return ev.to_dict()
 
@@ -1556,6 +1644,8 @@ class Sim2RealTool(FunctionTool):
             }
 
         if action_name == "report":
+            state = svc.load_state()
+            self._validate_persisted_state_paths(state, check_artifacts=True)
             output_dir = (
                 self._check_write(str(kwargs["output_dir"]))
                 if kwargs.get("output_dir")

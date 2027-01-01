@@ -4,6 +4,7 @@ import importlib.util
 import json
 import logging
 import math
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -227,14 +228,20 @@ def _decode_segmentation_rle(
         empty = np.zeros((height, width), dtype=np.uint8)
         return empty, empty.copy(), empty.copy()
 
-    rle = np.asarray(raw_rle, dtype=np.int32).reshape(-1, 4)
+    rle = np.asarray(raw_rle, dtype=np.int64).reshape(-1, 4)
     counts = rle[:, 0]
+    expected_pixels = int(width) * int(height)
+    if (
+        expected_pixels <= 0
+        or np.any(counts < 0)
+        or int(np.sum(counts)) != expected_pixels
+    ):
+        raise ValueError(
+            f"Invalid Three.js RLE pixel counts: sum={int(np.sum(counts)) if counts.size else 0}, "
+            f"expected={expected_pixels}"
+        )
     colors = rle[:, 1:4].astype(np.uint8)
     flat_rgb = np.repeat(colors, counts, axis=0)
-    if flat_rgb.shape[0] != width * height:
-        raise ValueError(
-            f"Decoded Three.js RLE pixel count {flat_rgb.shape[0]} != {width * height}"
-        )
     id_img = flat_rgb.reshape(height, width, 3)
     track_map = id_img[:, :, 0].copy()
     fine_map = id_img[:, :, 1].copy()
@@ -1352,13 +1359,22 @@ def generate_fly_sim_dataset(
                 worker_script = (
                     Path(__file__).resolve().with_name("flybody_render_worker.py")
                 )
+                safe_behaviors = [
+                    str(b).strip()
+                    for b in behaviors
+                    if str(b).strip() and not str(b).strip().startswith("-")
+                ]
+                if not safe_behaviors:
+                    raise ValueError(
+                        f"No valid FlyBody behaviors provided: {behaviors!r}"
+                    )
                 cmd = [
                     flybody_py,
                     str(worker_script),
                     "--output",
                     str(raw_work_dir),
                     "--behaviors",
-                    *behaviors,
+                    *safe_behaviors,
                     "--frames-per-behavior",
                     str(int(config.frames_per_scenario)),
                     "--width",
@@ -1404,10 +1420,25 @@ def generate_fly_sim_dataset(
             w, h = int(config.width), int(config.height)
             n_flies = max(1, min(6, int(config.fly_subject_count)))
             raw_frames = list(raw_manifest.get("frames") or [])
+            raw_frame_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+
+            def _load_raw_pair(
+                frame_idx: int,
+            ) -> tuple[np.ndarray | None, np.ndarray | None]:
+                cached_pair = raw_frame_cache.get(frame_idx)
+                if cached_pair is not None:
+                    return cached_pair
+                rec = raw_frames[frame_idx]
+                img_bgr = cv2.imread(str(rec["image_path"]), cv2.IMREAD_COLOR)
+                pack = cv2.imread(str(rec["mask_path"]), cv2.IMREAD_UNCHANGED)
+                if img_bgr is None or pack is None:
+                    return None, None
+                if len(raw_frame_cache) < 32:
+                    raw_frame_cache[frame_idx] = (img_bgr, pack)
+                return img_bgr, pack
 
             for idx, rframe in enumerate(raw_frames):
-                raw_bgr = cv2.imread(str(rframe["image_path"]), cv2.IMREAD_COLOR)
-                packed = cv2.imread(str(rframe["mask_path"]), cv2.IMREAD_UNCHANGED)
+                raw_bgr, packed = _load_raw_pair(idx)
                 if raw_bgr is None or packed is None:
                     continue
                 coarse_map = packed[:, :, 0]
@@ -1435,10 +1466,7 @@ def generate_fly_sim_dataset(
                     for copy_idx in range(n_flies):
                         src_idx = (idx + copy_idx * 7) % len(raw_frames)
                         src_rec = raw_frames[src_idx]
-                        s_bgr = cv2.imread(str(src_rec["image_path"]), cv2.IMREAD_COLOR)
-                        s_pack = cv2.imread(
-                            str(src_rec["mask_path"]), cv2.IMREAD_UNCHANGED
-                        )
+                        s_bgr, s_pack = _load_raw_pair(src_idx)
                         if s_bgr is None or s_pack is None:
                             continue
                         s_coarse = s_pack[:, :, 0]
@@ -1545,6 +1573,9 @@ def generate_fly_sim_dataset(
             records = _render_procedural_fly_frames(
                 config, out_dir, profile, log_callback
             )
+        finally:
+            if raw_work_dir.exists():
+                shutil.rmtree(raw_work_dir, ignore_errors=True)
 
     return _finalize_generated_dataset(
         records=records,

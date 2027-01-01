@@ -25,6 +25,8 @@ from annolid.infrastructure.digital_twin_assets import (
     DigitalTwinOfflineError,
     get_cached_pack_dir,
 )
+from annolid.utils.coerce import safe_float, safe_int
+from annolid.utils.logger import logger
 from annolid.services.digital_twin_assets import (
     ensure_digital_twin_pack,
     list_digital_twin_packs,
@@ -97,7 +99,7 @@ MOUSE_TASK_READOUT_HINTS: Dict[str, str] = {
 FLYBODY_BEHAVIORS: Tuple[Tuple[str, str], ...] = (
     ("Walk Imitation", "walk_imitation"),
     ("Flight Imitation", "flight_imitation"),
-    ("Escape Response", "escape"),
+    ("Escape Takeoff", "escape_takeoff"),
     ("Grooming", "grooming"),
 )
 
@@ -358,6 +360,7 @@ def probe_simulation_runtimes(
     *,
     mesh_dir: str | Path | None = None,
     include_external_probes: bool = True,
+    force_refresh: bool = False,
     flybody_status_fn: Callable[[], Dict[str, Any]] | None = None,
 ) -> SimulationRuntimeStatus:
     """Probe available simulation runtimes without crashing on missing optional extras."""
@@ -392,6 +395,17 @@ def probe_simulation_runtimes(
         status.digital_twin_packs = {}
 
     if include_external_probes:
+        if force_refresh:
+            try:
+                from annolid.simulation.rat_ncap_support import (
+                    clear_rat_ncap_probe_cache,
+                )
+
+                clear_rat_ncap_probe_cache()
+            except (ImportError, OSError, RuntimeError) as exc:
+                logger.debug(
+                    "Could not clear Rat NCAP probe cache before refresh: %s", exc
+                )
         try:
             from annolid.simulation.rat_ncap_support import summarize_rat_ncap_status
 
@@ -830,8 +844,8 @@ def discover_simulation_runs(root_dir: str | Path) -> List[MouseSimulationRunSum
                 task=task,
                 strain=strain,
                 partner_strain=str(partner) if partner else None,
-                duration_sec=float(metrics.get("duration_sec") or 0.0),
-                seed=int(meta.get("seed") or 7),
+                duration_sec=safe_float(metrics.get("duration_sec"), 0.0),
+                seed=safe_int(meta.get("seed"), 7),
                 metrics=dict(metrics),
                 ethogram_bouts=list(bouts) if isinstance(bouts, list) else [],
                 report_path=rep,
@@ -916,51 +930,56 @@ def summarize_key_assay_readout(metrics: Mapping[str, Any]) -> str:
     task = str(metrics.get("task") or "")
     if task == "open_field":
         return (
-            f"Center {metrics.get('center_time_pct', 0):.1f}% | "
-            f"Thigmo {metrics.get('thigmotaxis_pct', 0):.1f}% | "
-            f"Rears {metrics.get('rear_bouts', 0)}"
+            f"Center {safe_float(metrics.get('center_time_pct'), 0.0):.1f}% | "
+            f"Thigmo {safe_float(metrics.get('thigmotaxis_pct'), 0.0):.1f}% | "
+            f"Rears {safe_int(metrics.get('rear_bouts'), 0)}"
         )
     if task == "novel_object":
         return (
-            f"DI {metrics.get('discrimination_index', 0):+.2f} | "
-            f"Novel {metrics.get('novel_investigation_sec', 0):.2f}s vs "
-            f"Fam {metrics.get('familiar_investigation_sec', 0):.2f}s"
+            f"DI {safe_float(metrics.get('discrimination_index'), 0.0):+.2f} | "
+            f"Novel {safe_float(metrics.get('novel_investigation_sec'), 0.0):.2f}s vs "
+            f"Fam {safe_float(metrics.get('familiar_investigation_sec'), 0.0):.2f}s"
         )
     if task == "foraging":
+        first_lat = metrics.get("first_pellet_latency_sec")
+        first_str = "-" if first_lat is None else f"{safe_float(first_lat, 0.0):.2f}s"
         return (
-            f"Pellets {metrics.get('pellets_collected', 0)}/"
-            f"{metrics.get('total_pellets', 0)} | "
-            f"First {metrics.get('first_pellet_latency_sec', '-')}"
+            f"Pellets {safe_int(metrics.get('pellets_collected'), 0)}/"
+            f"{safe_int(metrics.get('total_pellets'), 0)} | "
+            f"First {first_str}"
         )
     if task == "elevated_plus_maze":
         safe = "Safe" if metrics.get("stayed_on_maze", True) else "Fell"
         return (
-            f"Open {metrics.get('open_arm_time_pct', 0):.1f}% | "
-            f"Head-dips {metrics.get('head_dip_bouts', 0)} | {safe}"
+            f"Open {safe_float(metrics.get('open_arm_time_pct'), 0.0):.1f}% | "
+            f"Head-dips {safe_int(metrics.get('head_dip_bouts'), 0)} | {safe}"
         )
     if task == "t_maze":
         arm = metrics.get("chosen_arm") or "none"
         ok = "Correct" if metrics.get("correct_choice") else "Incorrect"
-        return f"Arm: {arm} ({ok}) | VTE {metrics.get('vte_duration_sec', 0):.2f}s"
+        return (
+            f"Arm: {arm} ({ok}) | "
+            f"VTE {safe_float(metrics.get('vte_duration_sec'), 0.0):.2f}s"
+        )
     if task == "social_dyad":
         return (
-            f"Nose-Nose {metrics.get('nose_to_nose_sec', 0):.2f}s | "
-            f"Anogenital {metrics.get('anogenital_sniff_sec', 0):.2f}s | "
-            f"Prox {metrics.get('social_proximity_pct', 0):.1f}%"
+            f"Nose-Nose {safe_float(metrics.get('nose_to_nose_sec'), 0.0):.2f}s | "
+            f"Anogenital {safe_float(metrics.get('anogenital_sniff_sec'), 0.0):.2f}s | "
+            f"Prox {safe_float(metrics.get('social_proximity_pct'), 0.0):.1f}%"
         )
     if task == "fpct_competition":
         return (
             f"Winner: {metrics.get('winner', 'draw')} | "
-            f"Block {float(metrics.get('block_displacement_x_m', 0.0)) * 100.0:+.1f} cm | "
+            f"Block {safe_float(metrics.get('block_displacement_x_m'), 0.0) * 100.0:+.1f} cm | "
             f"Harvest: {'Yes' if metrics.get('pellet_harvested') else 'No'}"
         )
     if task == "tube_test":
         return (
             f"Winner: {metrics.get('winner', 'draw')} | "
-            f"Push bouts {metrics.get('push_bouts', 0)} | "
-            f"Retreat {metrics.get('retreat_bouts', 0)}"
+            f"Push bouts {safe_int(metrics.get('push_bouts'), 0)} | "
+            f"Retreat {safe_int(metrics.get('retreat_bouts'), 0)}"
         )
-    return f"Dist {metrics.get('total_distance_m', 0):.2f} m"
+    return f"Dist {safe_float(metrics.get('total_distance_m'), 0.0):.2f} m"
 
 
 __all__ = [

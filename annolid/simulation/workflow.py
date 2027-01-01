@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -75,6 +76,11 @@ def build_default_output_path(
         else Path(tempfile.gettempdir()) / "annolid_simulation_runs"
     )
     target_dir.mkdir(parents=True, exist_ok=True)
+    if out_dir is None and os.name != "nt":
+        try:
+            os.chmod(target_dir, 0o700)
+        except OSError:
+            pass
     return target_dir / f"{source.stem}.{backend}.ndjson"
 
 

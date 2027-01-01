@@ -13,14 +13,21 @@ Annolid simulations:
 
 from __future__ import annotations
 
+import html
 from pathlib import Path
 import subprocess
+import tempfile
 import threading
+import time
 from typing import Any, Callable, Dict, List, Optional
 
 from qtpy import QtCore, QtGui, QtWidgets
 
-from annolid.gui.qt_threads import StudioTaskThread, retire_worker_thread
+from annolid.gui.qt_threads import (
+    StudioTaskThread,
+    retire_worker_thread,
+    safe_single_shot,
+)
 from annolid.gui.widgets.simulation_studio_widgets import (
     EthogramTimelineWidget,
     SimulationPreviewWidget,
@@ -61,6 +68,7 @@ from annolid.simulation import (
     build_default_output_path,
     run_simulation_workflow,
 )
+from annolid.utils.coerce import safe_float, safe_int
 from annolid.utils.logger import logger
 
 _TAB_KEY_TO_INDEX: Dict[str, int] = {
@@ -152,9 +160,8 @@ class SimulationStudioDialog(QtWidgets.QDialog):
         self._current_run: Optional[MouseSimulationRunSummary] = None
         self._history_runs: List[MouseSimulationRunSummary] = []
         self._runtime_status: SimulationRuntimeStatus = SimulationRuntimeStatus()
-        self._external_probe_pending: bool = (
-            self._auto_probe_external and self._flybody_status_fn is None
-        )
+        self._external_probe_pending: bool = bool(self._auto_probe_external)
+        self._probe_in_flight: bool = False
 
         self._build_ui()
 
@@ -305,7 +312,7 @@ class SimulationStudioDialog(QtWidgets.QDialog):
 
         self.refresh_status_btn = QtWidgets.QPushButton(self.tr("Refresh"), self)
         self.refresh_status_btn.clicked.connect(
-            lambda: self.refresh_runtime_status(include_external=True)
+            lambda: self._probe_external_runtime_async(force_refresh=True)
         )
         badges_col.addWidget(self.refresh_status_btn, 0, QtCore.Qt.AlignVCenter)
         header.addLayout(badges_col)
@@ -380,12 +387,14 @@ class SimulationStudioDialog(QtWidgets.QDialog):
             item.setToolTip(MOUSE_TASK_DESCRIPTIONS.get(task_id, ""))
             self.task_list.addItem(item)
         all_item = QtWidgets.QListWidgetItem(
-            self.tr("All 6 Assays (Full Neuroscience Suite)")
+            self.tr(
+                f"All {len(SUPPORTED_MOUSE_TASKS)} Assays (Full Neuroscience Suite)"
+            )
         )
         all_item.setData(QtCore.Qt.UserRole, "all")
         all_item.setToolTip(
             self.tr(
-                "Run all 6 closed-loop assays sequentially and write a suite summary."
+                f"Run all {len(SUPPORTED_MOUSE_TASKS)} closed-loop assays sequentially and write a suite summary."
             )
         )
         self.task_list.addItem(all_item)
@@ -463,8 +472,8 @@ class SimulationStudioDialog(QtWidgets.QDialog):
         self.mouse_mesh_dir_edit.setPlaceholderText(
             self.tr("Auto-discovered bundled/cached MuJoCo mouse skin assets")
         )
-        self.mouse_mesh_dir_edit.textChanged.connect(
-            lambda *_: self._refresh_blender_asset_badge()
+        self.mouse_mesh_dir_edit.editingFinished.connect(
+            self._refresh_blender_asset_badge
         )
         mesh_browse_btn = QtWidgets.QPushButton(self.tr("Browse…"), visual_group)
         mesh_browse_btn.clicked.connect(self._on_browse_mesh_dir)
@@ -736,8 +745,8 @@ class SimulationStudioDialog(QtWidgets.QDialog):
         lay.setSpacing(6)
 
         meta_lbl = QtWidgets.QLabel(
-            f"<b>Species:</b> {entry['species']} &nbsp;&bull;&nbsp; "
-            f"<b>Engine:</b> {entry['engine']}",
+            f"<b>Species:</b> {html.escape(str(entry['species']))} &nbsp;&bull;&nbsp; "
+            f"<b>Engine:</b> {html.escape(str(entry['engine']))}",
             card,
         )
         meta_lbl.setWordWrap(True)
@@ -1102,7 +1111,12 @@ class SimulationStudioDialog(QtWidgets.QDialog):
 
     def _set_busy(self, busy: bool, status: str = "") -> None:
         for btn in self._busy_buttons:
-            btn.setEnabled(not busy)
+            if btn is self.export_blender_btn:
+                btn.setEnabled(
+                    (not busy) and bool(self._runtime_status.blender_executable)
+                )
+            else:
+                btn.setEnabled(not busy)
         self.cancel_btn.setEnabled(busy)
         if status:
             self.status_label.setText(status)
@@ -1113,11 +1127,13 @@ class SimulationStudioDialog(QtWidgets.QDialog):
         super().showEvent(event)
         if self._external_probe_pending:
             self._external_probe_pending = False
-            QtCore.QTimer.singleShot(0, self._probe_external_runtime_async)
+            safe_single_shot(self, 0, self._probe_external_runtime_async)
 
-    def _probe_external_runtime_async(self) -> None:
-        if not self.isVisible():
+    def _probe_external_runtime_async(self, *, force_refresh: bool = False) -> None:
+        if not self.isVisible() or self._probe_in_flight:
             return
+        self._probe_in_flight = True
+        self.refresh_status_btn.setEnabled(False)
         mesh_dir = self.mouse_mesh_dir_edit.text().strip() or None
         flybody_fn = self._flybody_status_fn
 
@@ -1128,9 +1144,17 @@ class SimulationStudioDialog(QtWidgets.QDialog):
             cancel_event: threading.Event,
         ) -> SimulationRuntimeStatus:
             del log_callback, progress_callback, cancel_event
+            if force_refresh:
+                try:
+                    from annolid.gui.flybody_support import clear_flybody_probe_cache
+
+                    clear_flybody_probe_cache()
+                except (ImportError, OSError, RuntimeError) as exc:
+                    logger.debug("Could not clear FlyBody probe cache: %s", exc)
             return probe_simulation_runtimes(
                 mesh_dir=mesh_dir,
                 include_external_probes=True,
+                force_refresh=force_refresh,
                 flybody_status_fn=flybody_fn,
             )
 
@@ -1138,24 +1162,38 @@ class SimulationStudioDialog(QtWidgets.QDialog):
         self._active_workers.append(worker)
 
         def _done(result: Any) -> None:
-            if worker in self._active_workers:
-                self._active_workers.remove(worker)
             if isinstance(result, SimulationRuntimeStatus):
                 self._apply_runtime_status(result)
 
+        def _failed(exc: Any) -> None:
+            logger.debug("Async simulation runtime probe failed: %s", exc)
+
         def _cleanup() -> None:
+            self._probe_in_flight = False
+            self.refresh_status_btn.setEnabled(True)
             if worker in self._active_workers:
                 self._active_workers.remove(worker)
             worker.deleteLater()
 
         worker.succeeded.connect(_done)
+        worker.failed.connect(_failed)
         worker.finished.connect(_cleanup)
         worker.start()
 
-    def refresh_runtime_status(self, *, include_external: bool = True) -> None:
+    def refresh_runtime_status(
+        self, *, include_external: bool = True, force_refresh: bool = False
+    ) -> None:
+        if include_external and force_refresh:
+            try:
+                from annolid.gui.flybody_support import clear_flybody_probe_cache
+
+                clear_flybody_probe_cache()
+            except (ImportError, OSError, RuntimeError) as exc:
+                logger.debug("Could not clear FlyBody probe cache: %s", exc)
         status = probe_simulation_runtimes(
             mesh_dir=self.mouse_mesh_dir_edit.text().strip() or None,
             include_external_probes=include_external,
+            force_refresh=force_refresh,
             flybody_status_fn=self._flybody_status_fn,
         )
         self._apply_runtime_status(status)
@@ -1463,6 +1501,7 @@ class SimulationStudioDialog(QtWidgets.QDialog):
         )
         if chosen:
             self.mouse_mesh_dir_edit.setText(chosen)
+            self._refresh_blender_asset_badge()
 
     def _on_browse_mouse_out_dir(self) -> None:
         start = self.mouse_out_dir_edit.text().strip() or str(Path.cwd())
@@ -1507,18 +1546,38 @@ class SimulationStudioDialog(QtWidgets.QDialog):
     def _on_launch_live_viewer_clicked(self) -> None:
         req = self.build_mouse_request_from_ui()
         cmd = build_live_mouse_mujoco_viewer_command(req)
+        if len(cmd) > 1 and not Path(cmd[1]).is_file():
+            QtWidgets.QMessageBox.warning(
+                self,
+                self.tr("Interactive MuJoCo 3D Window"),
+                self.tr("Live viewer script not found:\n%1").replace("%1", cmd[1]),
+            )
+            return
         proc = QtCore.QProcess(self)
         proc.setWorkingDirectory(str(Path.cwd()))
         proc.setProgram(cmd[0])
         proc.setArguments(cmd[1:])
         self._viewer_processes.append(proc)
 
-        def _cleanup_proc(_code: int, _status: Any) -> None:
+        def _cleanup_proc(*_args: Any) -> None:
             if proc in self._viewer_processes:
                 self._viewer_processes.remove(proc)
             proc.deleteLater()
 
+        def _on_error(proc_error: Any) -> None:
+            self._append_log(
+                f"Interactive MuJoCo 3D viewer failed to start (error={proc_error})."
+            )
+            self.status_label.setText(
+                self.tr("Failed to start interactive MuJoCo 3D viewer.")
+            )
+            if proc.state() == QtCore.QProcess.NotRunning:
+                _cleanup_proc()
+
         proc.finished.connect(_cleanup_proc)
+        err_sig = getattr(proc, "errorOccurred", None)
+        if err_sig is not None:
+            err_sig.connect(_on_error)
         proc.start()
         self._append_log(f"Launched interactive MuJoCo 3D window: {' '.join(cmd)}")
         self.status_label.setText(
@@ -1545,25 +1604,52 @@ class SimulationStudioDialog(QtWidgets.QDialog):
         ) -> str:
             log_callback(f"Running Blender asset export: {' '.join(cmd)}")
             progress_callback(15, "Exporting deformable mouse skin in Blender…")
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=300,
-            )
-            if cancel_event.is_set():
-                raise InterruptedError("Blender export canceled.")
-            if proc.returncode != 0:
-                tail = (proc.stderr or proc.stdout or "").strip()[-800:]
-                raise RuntimeError(
-                    f"Blender export failed (exit {proc.returncode}):\n{tail}"
+            timeout_sec = 300.0
+            deadline = time.monotonic() + timeout_sec
+            with tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as log_file:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=log_file,
+                    stderr=subprocess.STDOUT,
+                    text=True,
                 )
+                try:
+                    while proc.poll() is None:
+                        if cancel_event.is_set():
+                            proc.terminate()
+                            try:
+                                proc.wait(timeout=3.0)
+                            except subprocess.TimeoutExpired:
+                                proc.kill()
+                                proc.wait(timeout=2.0)
+                            raise InterruptedError("Blender export canceled.")
+                        if time.monotonic() >= deadline:
+                            proc.terminate()
+                            try:
+                                proc.wait(timeout=3.0)
+                            except subprocess.TimeoutExpired:
+                                proc.kill()
+                                proc.wait(timeout=2.0)
+                            raise RuntimeError(
+                                f"Blender export timed out after {int(timeout_sec)}s."
+                            )
+                        time.sleep(0.1)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=2.0)
+                if proc.returncode != 0:
+                    log_file.seek(0)
+                    tail = log_file.read()[-1600:].strip()
+                    raise RuntimeError(
+                        f"Blender export failed (exit {proc.returncode}):\n{tail}"
+                    )
             progress_callback(100, "Blender skin assets exported.")
             return target_dir
 
         def _done(exported_dir: str) -> None:
             self.mouse_mesh_dir_edit.setText(exported_dir)
+            self._refresh_blender_asset_badge()
             self.refresh_runtime_status(include_external=False)
             self.status_label.setText(self.tr("Blender deformable skin assets ready."))
 
@@ -1769,10 +1855,14 @@ class SimulationStudioDialog(QtWidgets.QDialog):
             cells = [
                 MOUSE_TASK_DISPLAY_NAMES.get(run.task, run.task),
                 strain_txt,
-                f"{run.duration_sec:.1f}",
-                f"{float(run.metrics.get('total_distance_m', 0.0)):.3f}",
-                f"{float(run.metrics.get('peak_speed_mps', 0.0)):.3f}",
-                str(run.metrics.get("n_ethogram_bouts", len(run.ethogram_bouts))),
+                f"{safe_float(run.duration_sec, 0.0):.1f}",
+                f"{safe_float(run.metrics.get('total_distance_m'), 0.0):.3f}",
+                f"{safe_float(run.metrics.get('peak_speed_mps'), 0.0):.3f}",
+                str(
+                    safe_int(
+                        run.metrics.get("n_ethogram_bouts"), len(run.ethogram_bouts)
+                    )
+                ),
                 summarize_key_assay_readout(run.metrics),
             ]
             for col_idx, text in enumerate(cells):
@@ -1828,9 +1918,9 @@ class SimulationStudioDialog(QtWidgets.QDialog):
             lines.append(
                 f"{MOUSE_TASK_DISPLAY_NAMES.get(run.task, run.task):<28} "
                 f"{strain_txt:<16} "
-                f"{float(run.metrics.get('total_distance_m', 0.0)):>8.3f} "
-                f"{float(run.metrics.get('peak_speed_mps', 0.0)):>10.3f} "
-                f"{int(run.metrics.get('n_ethogram_bouts', len(run.ethogram_bouts))):>6d}  "
+                f"{safe_float(run.metrics.get('total_distance_m'), 0.0):>8.3f} "
+                f"{safe_float(run.metrics.get('peak_speed_mps'), 0.0):>10.3f} "
+                f"{safe_int(run.metrics.get('n_ethogram_bouts'), len(run.ethogram_bouts)):>6d}  "
                 f"{summarize_key_assay_readout(run.metrics)}"
             )
         self.comparison_text.setPlainText("\n".join(lines))
@@ -1849,6 +1939,7 @@ class SimulationStudioDialog(QtWidgets.QDialog):
                     "progressChanged",
                     "succeeded",
                     "failed",
+                    "finished",
                 ),
             )
         self._active_workers.clear()
@@ -1857,6 +1948,11 @@ class SimulationStudioDialog(QtWidgets.QDialog):
             try:
                 if proc.state() != QtCore.QProcess.NotRunning:
                     proc.terminate()
+                    wait_fn = getattr(proc, "waitForFinished", None)
+                    if callable(wait_fn) and not wait_fn(1500):
+                        proc.kill()
+                        wait_fn(500)
+                proc.deleteLater()
             except (RuntimeError, AttributeError):
                 logger.debug(
                     "Ignoring MuJoCo viewer process cleanup error", exc_info=True

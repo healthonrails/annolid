@@ -181,6 +181,9 @@ def _prepare_eval_clip(
             min(fps, 15.0),
             (width, height),
         )
+        if not writer.isOpened():
+            writer.release()
+            return source_path
         try:
             for fr in frames:
                 if fr.shape[1] != width or fr.shape[0] != height:
@@ -188,7 +191,11 @@ def _prepare_eval_clip(
                 writer.write(fr)
         finally:
             writer.release()
-        return out_clip if out_clip.is_file() else source_path
+        return (
+            out_clip
+            if (out_clip.is_file() and out_clip.stat().st_size > 0)
+            else source_path
+        )
     finally:
         cap.release()
 
@@ -426,8 +433,13 @@ class Sim2RealWorkflowService:
                 if proc.poll() is None:
                     proc.kill()
                     proc.wait(timeout=5.0)
-            out_f.seek(0)
-            err_f.seek(0)
+            max_tail_bytes = 65536
+            out_f.seek(0, 2)
+            out_size = out_f.tell()
+            out_f.seek(max(0, out_size - max_tail_bytes))
+            err_f.seek(0, 2)
+            err_size = err_f.tell()
+            err_f.seek(max(0, err_size - max_tail_bytes))
             return subprocess.CompletedProcess(
                 args=list(cmd),
                 returncode=int(proc.returncode or 0),
@@ -448,8 +460,11 @@ class Sim2RealWorkflowService:
         log_callback: LogCallback,
         cancel_event: Optional[threading.Event] = None,
     ) -> tuple[str, str]:
-        output_dir.mkdir(parents=True, exist_ok=True)
         model_norm = str(model or "yolo").strip().lower()
+        if model_norm in {"dino_kpseg", "keypoint_rcnn"}:
+            output_dir.mkdir(parents=True, exist_ok=True)
+        else:
+            output_dir.parent.mkdir(parents=True, exist_ok=True)
         if model_norm == "dino_kpseg":
             cmd = [
                 sys.executable,
@@ -506,6 +521,8 @@ class Sim2RealWorkflowService:
                 str(output_dir.parent),
                 "--name",
                 str(output_dir.name),
+                "--override",
+                "exist_ok=True",
             ]
             if weights:
                 cmd.extend(["--weights", str(weights)])
@@ -538,9 +555,13 @@ class Sim2RealWorkflowService:
         output_dir: Path,
         model: str = "yolo",
         task: str = "yolo_seg",
+        max_frames: int = 24,
+        species: str = "mouse",
         log_callback: LogCallback,
         cancel_event: Optional[threading.Event] = None,
     ) -> str:
+        from annolid.utils.atomic_io import atomic_write_text
+
         output_dir.mkdir(parents=True, exist_ok=True)
         model_norm = str(model or "yolo").strip().lower()
         if model_norm == "keypoint_rcnn":
@@ -578,20 +599,22 @@ class Sim2RealWorkflowService:
 
         if model_norm == "dino_kpseg":
             # Extract frames from video/folder and invoke dino_kpseg predict -> LabelMe JSONs
+            frame_limit = max(1, int(max_frames))
+            instance_label = f"{str(species or 'mouse').strip().lower() or 'mouse'}_1"
             frame_paths: list[Path] = []
             if source_path.is_dir():
                 frame_paths = sorted(
                     p
                     for p in source_path.iterdir()
                     if p.suffix.lower() in {".jpg", ".jpeg", ".png"}
-                )[:24]
+                )[:frame_limit]
             elif source_path.suffix.lower() in {".jpg", ".jpeg", ".png"}:
                 frame_paths = [source_path]
             else:
                 cap = cv2.VideoCapture(str(source_path))
                 idx = 0
                 try:
-                    while len(frame_paths) < 24:
+                    while len(frame_paths) < frame_limit:
                         ok, frame = cap.read()
                         if not ok or frame is None:
                             break
@@ -601,6 +624,8 @@ class Sim2RealWorkflowService:
                         idx += 1
                 finally:
                     cap.release()
+            succeeded_frames = 0
+            last_error = ""
             for f_i, fp in enumerate(frame_paths):
                 if cancel_event is not None and cancel_event.is_set():
                     raise InterruptedError("Local DINO-KpSeg inference cancelled.")
@@ -627,6 +652,7 @@ class Sim2RealWorkflowService:
                     cancel_message="Local DINO-KpSeg inference cancelled.",
                 )
                 if proc.returncode != 0 or not raw_out.is_file():
+                    last_error = (proc.stderr or proc.stdout or "").strip()[-400:]
                     continue
                 pred_data = json.loads(raw_out.read_text(encoding="utf-8"))
                 im = cv2.imread(str(fp), cv2.IMREAD_COLOR)
@@ -650,7 +676,7 @@ class Sim2RealWorkflowService:
                         {
                             "label": name,
                             "display_label": name,
-                            "instance_label": "mouse_1",
+                            "instance_label": instance_label,
                             "group_id": 1,
                             "shape_type": "point",
                             "points": [[float(xy[0]), float(xy[1])]],
@@ -659,7 +685,8 @@ class Sim2RealWorkflowService:
                         }
                     )
                 lm_out = output_dir / f"{fp.stem}.json"
-                lm_out.write_text(
+                atomic_write_text(
+                    lm_out,
                     json.dumps(
                         {
                             "version": "5.0.1",
@@ -675,10 +702,16 @@ class Sim2RealWorkflowService:
                     + "\n",
                     encoding="utf-8",
                 )
+                succeeded_frames += 1
                 try:
                     raw_out.unlink()
                 except OSError:
                     pass
+            if frame_paths and succeeded_frames == 0:
+                raise RuntimeError(
+                    f"Local DINO-KpSeg inference failed on all {len(frame_paths)} frame(s): "
+                    f"{last_error or 'no predictions written'}"
+                )
             return str(output_dir)
 
         cmd = [
@@ -772,12 +805,32 @@ class Sim2RealWorkflowService:
 
         resolved_weights = str(weights or "").strip()
         if not resolved_weights:
-            if state.best_weights_path and Path(state.best_weights_path).is_file():
+            best_iter_model = ""
+            if state.best_iteration is not None:
+                for prev in state.iterations or ():
+                    if int(prev.get("iteration", -1)) == int(state.best_iteration):
+                        best_iter_model = (
+                            str(prev.get("train_model") or "").strip().lower()
+                        )
+                        break
+            same_model = not best_iter_model or best_iter_model == model_norm
+            if (
+                same_model
+                and state.best_weights_path
+                and Path(state.best_weights_path).is_file()
+            ):
                 resolved_weights = state.best_weights_path
             else:
                 resolved_weights = _default_base_weights_for_task(
                     sim_config.task, model=model_norm
                 )
+        colab_weights = resolved_weights or None
+        if (
+            model_norm == "dino_kpseg"
+            and colab_weights
+            and Path(colab_weights).suffix.lower() in {".pt", ".pth"}
+        ):
+            colab_weights = None
 
         record = Sim2RealIterationRecord(
             iteration=iter_num,
@@ -850,7 +903,7 @@ class Sim2RealWorkflowService:
                 train_req = ColabTrainRequest(
                     model=model_norm,
                     dataset_path=dataset_input,
-                    weights=resolved_weights or None,
+                    weights=colab_weights,
                     epochs=int(epochs),
                     max_iterations=(
                         max(100, int(epochs) * 20)
@@ -922,6 +975,7 @@ class Sim2RealWorkflowService:
 
             # 3. Test trained weights on real example video(s)
             pred_dirs: list[str] = []
+            eval_clip_paths: list[Path] = []
             example_videos = list(state.example_videos or [])
             if example_videos and record.best_weights_path:
                 _emit_progress(
@@ -948,6 +1002,7 @@ class Sim2RealWorkflowService:
                     clip_path = _prepare_eval_clip(
                         src_vid, eval_clips_dir, max_frames=int(eval_max_frames)
                     )
+                    eval_clip_paths.append(clip_path)
                     pred_out = (
                         iter_dir
                         / "predictions"
@@ -995,6 +1050,8 @@ class Sim2RealWorkflowService:
                                 output_dir=pred_out,
                                 model=model_norm,
                                 task=sim_config.task,
+                                max_frames=int(eval_max_frames),
+                                species=sim_config.species,
                                 log_callback=log_callback,
                                 cancel_event=cancel_event,
                             )
@@ -1016,6 +1073,7 @@ class Sim2RealWorkflowService:
             evaluation = evaluate_iteration_outputs(
                 example_videos=example_videos,
                 prediction_dirs=pred_dirs,
+                eval_video_paths=eval_clip_paths or None,
                 profile=profile,
                 training_output_dir=record.train_output_dir,
                 ground_truth_labelme_dir=ground_truth_labelme_dir,
@@ -1317,14 +1375,19 @@ class Sim2RealWorkflowService:
         eval_dir = self.project_dir / "standalone_eval"
         eval_clips_dir = self.project_dir / "eval_clips"
         pred_dirs: list[str] = []
+        eval_clip_paths: list[Path] = []
         created_session_name: Optional[str] = None
         try:
             for v_idx, raw_vid in enumerate(example_videos):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("Sim-to-Real evaluation cancelled.")
                 src_vid = Path(raw_vid)
                 clip_path = _prepare_eval_clip(
                     src_vid, eval_clips_dir, max_frames=int(eval_max_frames)
                 )
+                eval_clip_paths.append(clip_path)
                 pred_out = eval_dir / f"video_{v_idx + 1:02d}_{src_vid.stem}"
+                is_last_eval = v_idx == len(example_videos) - 1
                 if train_backend == "colab":
                     pjob = self.colab.run_predict(
                         ColabPredictRequest(
@@ -1338,16 +1401,17 @@ class Sim2RealWorkflowService:
                             accelerator=accelerator,
                             backend=colab_backend,
                             session_name=session_name,
-                            keep_runtime=keep_runtime
-                            if v_idx == len(example_videos) - 1
-                            else True,
+                            keep_runtime=keep_runtime if is_last_eval else True,
                             output_dir=str(pred_out),
                         ),
                         log_callback=log_callback,
+                        cancel_event=cancel_event,
                     )
                     if pjob.session_name and not session_name:
                         session_name = pjob.session_name
                         created_session_name = pjob.session_name
+                    if is_last_eval and not keep_runtime:
+                        created_session_name = None
                     pred_dirs.append(pjob.local_output_dir or str(pred_out))
                 else:
                     pred_dirs.append(
@@ -1358,6 +1422,14 @@ class Sim2RealWorkflowService:
                             output_dir=pred_out,
                             model=model_norm,
                             task=task_name,
+                            max_frames=int(eval_max_frames),
+                            species=(
+                                cur_cfg.species
+                                if cur_cfg is not None
+                                else (
+                                    profile.species if profile is not None else "mouse"
+                                )
+                            ),
                             log_callback=log_callback,
                             cancel_event=cancel_event,
                         )
@@ -1379,9 +1451,22 @@ class Sim2RealWorkflowService:
                         exc_info=True,
                     )
 
+        expected_kps: Optional[list[str]] = None
+        if task_name == "yolo_pose":
+            from annolid.sim2real.exporters import resolve_species_pose_spec
+
+            sp = (
+                cur_cfg.species
+                if cur_cfg is not None
+                else (profile.species if profile is not None else "mouse")
+            )
+            ps = cur_cfg.pose_schema if cur_cfg is not None else "auto"
+            expected_kps = list(resolve_species_pose_spec(sp, ps)["keypoints"])
+
         return evaluate_iteration_outputs(
             example_videos=example_videos,
             prediction_dirs=pred_dirs,
+            eval_video_paths=eval_clip_paths or None,
             profile=profile,
             ground_truth_labelme_dir=ground_truth_labelme_dir,
             overlay_output_path=eval_dir / "prediction_overlays.png",
@@ -1394,6 +1479,7 @@ class Sim2RealWorkflowService:
             ),
             task=task_name,
             export_level=(cur_cfg.export_level if cur_cfg is not None else None),
+            expected_keypoints=expected_kps,
         )
 
     def write_report(self, output_dir: Optional[str | Path] = None) -> dict[str, str]:

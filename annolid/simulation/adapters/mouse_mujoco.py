@@ -104,13 +104,20 @@ class MouseMuJoCoAdapter(SimulationAdapter):
                 if abs(dx) > 1e-6 or abs(dy) > 1e-6:
                     yaw = math.atan2(dy, dx)
 
-            dt = (
+            default_fps = float(self._config.get("fps", 30.0) or 30.0)
+            fallback_dt = 1.0 / (
+                default_fps
+                if math.isfinite(default_fps) and default_fps > 0.0
+                else 30.0
+            )
+            raw_dt = (
                 float(obs.timestamp_sec) - prev_ts
                 if (obs.timestamp_sec is not None and prev_ts is not None)
-                else 1.0 / 30.0
+                else fallback_dt
             )
+            dt = raw_dt if (math.isfinite(raw_dt) and raw_dt > 1e-6) else fallback_dt
             speed = (
-                float(np.linalg.norm(root[:2] - prev_root[:2]) / max(dt, 1e-4))
+                float(np.linalg.norm(root[:2] - prev_root[:2]) / dt)
                 if prev_root is not None
                 else 0.0
             )
@@ -194,6 +201,10 @@ class MouseMuJoCoAdapter(SimulationAdapter):
             )
         )
         control_dt = float(initial_state.get("dt") or self._config.get("dt") or 0.02)
+        if not math.isfinite(control_dt) or control_dt <= 0.0:
+            raise ValueError(
+                f"control_dt must be finite and positive, got {control_dt!r}"
+            )
         seed = int(initial_state.get("seed", self._config.get("seed", 7)))
         mesh_dir = initial_state.get("mesh_dir") or self._config.get("mesh_dir")
         partner_mesh_dir = initial_state.get("partner_mesh_dir") or self._config.get(

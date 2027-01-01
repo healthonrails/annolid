@@ -307,3 +307,42 @@ def test_calibrated_wingbeat_pattern_respects_mujoco_joint_limits(
     assert cached.exists()
     reloaded = np.load(cached)
     assert np.allclose(pattern, reloaded)
+
+
+def test_fly_brain_spiking_warmup_accounting_and_partial_ablation() -> None:
+    spec = _walking_spec()
+    spiking_graph = build_spiking_fly_connectome(seed=7)
+    ctrl_intact = FlyBrainController(
+        spec,
+        behavior="walk_imitation",
+        connectome=spiking_graph,
+        dynamics="spiking",
+        seed=11,
+    )
+    ctrl_intact.warmup({"walker/touch": np.ones(6)}, duration_sec=0.04)
+    # Warmup must equilibrate neural voltages without inflating post-step spike counters.
+    assert ctrl_intact.diagnostics()["spiking"]["total_spikes"] == 0
+
+    for _ in range(15):
+        ctrl_intact.step({"walker/touch": np.ones(6)}, dt=0.002)
+    intact_spikes = ctrl_intact.diagnostics()["spiking"]["total_spikes"]
+    assert intact_spikes > 0
+
+    # Full ablation suppresses the targeted population completely; partial knockdown stays finite.
+    ctrl_partial = FlyBrainController(
+        spec,
+        behavior="walk_imitation",
+        connectome=spiking_graph,
+        dynamics="spiking",
+        seed=11,
+    )
+    ctrl_partial.set_ablation("DNp09_L", scale=0.5)
+    ctrl_partial.set_ablation("DNp09_R", scale=0.0)
+    ctrl_partial.warmup({"walker/touch": np.ones(6)}, duration_sec=0.04)
+    for _ in range(15):
+        act = ctrl_partial.step({"walker/touch": np.ones(6)}, dt=0.002)
+        assert np.all(np.isfinite(act))
+    diag = ctrl_partial.diagnostics()
+    assert diag["ablations"]["DNp09_R"] == 0.0
+    assert ctrl_partial.rate("DNp09_R") == 0.0
+    assert 0.0 <= ctrl_partial.rate("DNp09_L") <= 1.0

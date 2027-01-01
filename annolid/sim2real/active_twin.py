@@ -344,7 +344,8 @@ def diagnose_unlabeled_failure_regimes(
         raw_scores["face_wash_groom"] += (
             weight * compact_score * 0.75 * (0.5 + 0.5 * (1.0 - huddle_score))
         )
-        if obs.subject_count >= 3:
+        subj_cnt = int(round(_finite_or(obs.subject_count, 1.0)))
+        if subj_cnt >= 3:
             raw_scores["trimouse_identical_huddle"] += weight * (
                 0.45 + 0.85 * huddle_score
             )
@@ -542,48 +543,47 @@ def _estimate_part_heading(
         raise ValueError(
             f"probs must have shape (C, {m.shape[0]}, {m.shape[1]}), got {probs_arr.shape}."
         )
-    if int(np.count_nonzero(m)) < 12:
+    ys, xs = np.nonzero(m)
+    if ys.size < 12:
         return None
-    h, w = m.shape
-    yy, xx = np.mgrid[0:h, 0:w].astype(np.float64)
-    clean_probs = np.maximum(
-        np.nan_to_num(probs_arr, nan=0.0, posinf=0.0, neginf=0.0), 0.0
+    ys_f = ys.astype(np.float64)
+    xs_f = xs.astype(np.float64)
+    masked_probs = np.maximum(
+        np.nan_to_num(probs_arr[:, ys, xs], nan=0.0, posinf=0.0, neginf=0.0), 0.0
     )
 
-    ant_w = np.zeros((h, w), dtype=np.float64)
+    ant_w = np.zeros(ys.size, dtype=np.float64)
     for c in anterior_classes:
-        if 0 <= c < clean_probs.shape[0]:
-            ant_w += clean_probs[c]
-    ant_w = np.where(m, ant_w, 0.0)
+        if 0 <= c < masked_probs.shape[0]:
+            ant_w += masked_probs[c]
 
-    post_w = np.zeros((h, w), dtype=np.float64)
+    post_w = np.zeros(ys.size, dtype=np.float64)
     for c in posterior_classes:
-        if 0 <= c < clean_probs.shape[0]:
-            post_w += clean_probs[c]
-    post_w = np.where(m, post_w, 0.0)
+        if 0 <= c < masked_probs.shape[0]:
+            post_w += masked_probs[c]
 
     ant_mass = float(np.sum(ant_w))
     if not math.isfinite(ant_mass) or ant_mass < 1e-3:
         return None
-    ant_x = float(np.sum(xx * ant_w) / ant_mass)
-    ant_y = float(np.sum(yy * ant_w) / ant_mass)
+    ant_x = float(np.dot(xs_f, ant_w) / ant_mass)
+    ant_y = float(np.dot(ys_f, ant_w) / ant_mass)
 
     post_mass = float(np.sum(post_w))
     if math.isfinite(post_mass) and post_mass >= 1.5:
-        ref_x = float(np.sum(xx * post_w) / post_mass)
-        ref_y = float(np.sum(yy * post_w) / post_mass)
-    elif 0 <= torso_class < clean_probs.shape[0]:
-        tw = np.where(m, clean_probs[torso_class], 0.0)
+        ref_x = float(np.dot(xs_f, post_w) / post_mass)
+        ref_y = float(np.dot(ys_f, post_w) / post_mass)
+    elif 0 <= torso_class < masked_probs.shape[0]:
+        tw = masked_probs[torso_class]
         t_mass = float(np.sum(tw))
         if not math.isfinite(t_mass) or t_mass < 1e-3:
-            ref_x = float(np.mean(xx[m]))
-            ref_y = float(np.mean(yy[m]))
+            ref_x = float(np.mean(xs_f))
+            ref_y = float(np.mean(ys_f))
         else:
-            ref_x = float(np.sum(xx * tw) / t_mass)
-            ref_y = float(np.sum(yy * tw) / t_mass)
+            ref_x = float(np.dot(xs_f, tw) / t_mass)
+            ref_y = float(np.dot(ys_f, tw) / t_mass)
     else:
-        ref_x = float(np.mean(xx[m]))
-        ref_y = float(np.mean(yy[m]))
+        ref_x = float(np.mean(xs_f))
+        ref_y = float(np.mean(ys_f))
 
     vec = np.array([ant_x - ref_x, ant_y - ref_y], dtype=np.float64)
     norm = float(np.linalg.norm(vec))

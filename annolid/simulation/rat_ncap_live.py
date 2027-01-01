@@ -257,10 +257,14 @@ def main(argv: list[str] | None = None) -> int:
         seed=int(args.seed),
     )
     if args.out:
+        from annolid.utils.atomic_io import atomic_write_text
+
         out_path = Path(args.out).expanduser()
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(
-            json.dumps(payload, separators=(",", ":")), encoding="utf-8"
+        atomic_write_text(
+            out_path,
+            json.dumps(payload, separators=(",", ":")),
+            encoding="utf-8",
         )
     else:
         print(json.dumps(payload))

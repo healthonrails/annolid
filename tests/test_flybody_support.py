@@ -25,6 +25,7 @@ def test_build_clone_flybody_command_uses_repo_and_destination() -> None:
     assert cmd == [
         "git",
         "clone",
+        "--",
         "https://github.com/TuragaLab/flybody.git",
         "/tmp/flybody",
     ]
@@ -249,3 +250,55 @@ def test_summarize_flybody_status_reports_repo_and_candidates(
     assert summary["ready"] is True
     assert summary["candidates"][0]["python"] == str(py)
     assert summary["candidates"][0]["ready"] is True
+
+
+def test_build_clone_and_setup_flybody_reject_unsafe_inputs() -> None:
+    import pytest
+
+    with pytest.raises(ValueError, match="Invalid git repository URL"):
+        build_clone_flybody_command("--upload-pack=evil", "/tmp/flybody")
+    with pytest.raises(ValueError, match="HTTPS or SSH"):
+        build_clone_flybody_command("file:///etc/passwd", "/tmp/flybody")
+    with pytest.raises(ValueError, match="Invalid FlyBody clone destination"):
+        build_clone_flybody_command(
+            "https://github.com/TuragaLab/flybody.git", "-bad-dest"
+        )
+    with pytest.raises(ValueError, match="Invalid Python version"):
+        build_setup_flybody_command(
+            repo_root=Path("/repo"),
+            flybody_path=Path("/tmp/flybody"),
+            venv_dir=Path("/repo/.venv311"),
+            python_version="3.11; rm -rf /",
+        )
+
+
+def test_probe_flybody_runtime_handles_oserror_and_force_refresh(monkeypatch) -> None:
+    from annolid.gui.flybody_support import clear_flybody_probe_cache
+
+    calls = {"count": 0}
+
+    def _raise_oserror(*args, **kwargs):
+        calls["count"] += 1
+        raise OSError("not executable")
+
+    clear_flybody_probe_cache()
+    monkeypatch.setattr("annolid.gui.flybody_support.subprocess.run", _raise_oserror)
+
+    res = probe_flybody_runtime("/tmp/non_exec_python")
+    assert res["ready"] is False
+    assert "not executable" in res["stderr"]
+
+    class _OkResult:
+        returncode = 0
+        stdout = json.dumps({"ready": True})
+        stderr = ""
+
+    def _ok(*args, **kwargs):
+        calls["count"] += 1
+        return _OkResult()
+
+    monkeypatch.setattr("annolid.gui.flybody_support.subprocess.run", _ok)
+    refreshed = probe_flybody_runtime("/tmp/non_exec_python", force_refresh=True)
+    assert refreshed["ready"] is True
+    assert calls["count"] == 2
+    clear_flybody_probe_cache()

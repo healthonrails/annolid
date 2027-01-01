@@ -287,6 +287,33 @@ class LifecycleMixin:
                 self.ai_chat_manager.cleanup()
             except (AttributeError, RuntimeError, TypeError) as exc:
                 logger.debug("Failed cleaning up AI chat manager: %s", exc)
+        sim_ctrl = getattr(self, "_simulation_viewer_controller", None)
+        if sim_ctrl is not None and callable(getattr(sim_ctrl, "shutdown", None)):
+            try:
+                sim_ctrl.shutdown()
+            except (AttributeError, RuntimeError, TypeError) as exc:
+                logger.debug(
+                    "Failed shutting down simulation viewer controller during cleanup: %s",
+                    exc,
+                )
+        elif sim_ctrl is not None and callable(
+            getattr(sim_ctrl, "_teardown_live_flybody_process", None)
+        ):
+            try:
+                sim_ctrl._teardown_live_flybody_process(announce=False)
+            except (AttributeError, RuntimeError, TypeError) as exc:
+                logger.debug(
+                    "Failed stopping live FlyBody process during cleanup: %s", exc
+                )
+        elif getattr(self, "_flybody_live_process", None) is not None:
+            stop_flybody = getattr(self, "_stop_live_flybody_example", None)
+            if callable(stop_flybody):
+                try:
+                    stop_flybody()
+                except (AttributeError, RuntimeError, TypeError) as exc:
+                    logger.debug(
+                        "Failed stopping live FlyBody example during cleanup: %s", exc
+                    )
         closed_dialog_ids: set[int] = set()
         for dialog_attr in (
             "_training_dashboard_dialog",

@@ -111,16 +111,32 @@ def ensure_calibrated_wingbeat_path(
     cache_dir: str | Path | None = None,
 ) -> Path:
     """Materialize and cache the calibrated wingbeat `.npy` file for FlyBody WBPG."""
+    import os
+
     target_dir = (
         Path(cache_dir).expanduser()
         if cache_dir is not None
         else Path(tempfile.gettempdir()) / "annolid_flybody_cache"
     )
     target_dir.mkdir(parents=True, exist_ok=True)
+    if cache_dir is None and os.name != "nt":
+        try:
+            os.chmod(target_dir, 0o700)
+        except OSError:
+            pass
     out_path = target_dir / _CALIBRATED_WINGBEAT_FILENAME
     if not out_path.exists():
         pattern = build_calibrated_wingbeat_pattern(500)
-        np.save(out_path, pattern)
+        tmp_fd, tmp_name = tempfile.mkstemp(
+            dir=str(target_dir), prefix=".wingbeat_", suffix=".npy"
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            os.close(tmp_fd)
+            np.save(tmp_path, pattern)
+            os.replace(tmp_path, out_path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
     return out_path
 
 
@@ -1635,7 +1651,13 @@ class FlyBrainController:
         self._stimulations.clear()
         self.reset_plasticity()
 
-    def _integrate_neural_state(self, ext_drive: np.ndarray, total_dt: float) -> int:
+    def _integrate_neural_state(
+        self,
+        ext_drive: np.ndarray,
+        total_dt: float,
+        *,
+        record_spikes: bool = True,
+    ) -> int:
         has_ablation = bool(self._ablations)
         sd = self._state_dtype
         zero_s = sd.type(0.0)
@@ -1680,33 +1702,40 @@ class FlyBrainController:
                     np.clip(self._voltage + dt_s * dv, v_min, v_max),
                     v_reset,
                 ).astype(sd, copy=False)
-                spiked_idx = np.flatnonzero(self._voltage >= v_thresh)
+                raw_spiked_idx = np.flatnonzero(self._voltage >= v_thresh)
                 self._rates *= rate_decay
-                if spiked_idx.size > 0:
+                if raw_spiked_idx.size > 0:
+                    # Reset voltage and refractory timer for all threshold crossings so
+                    # knockdown-dropped neurons cannot immediately re-fire next substep.
+                    self._voltage[raw_spiked_idx] = v_reset
+                    self._refractory_rem[raw_spiked_idx] = ref_sec
                     if has_ablation:
-                        # Partial knockdown attenuates effective spike transmission
-                        scales = self._node_activity_scale[spiked_idx]
+                        # Partial knockdown attenuates effective spike transmission.
+                        scales = self._node_activity_scale[raw_spiked_idx]
                         keep = (scales >= 0.999) | (
-                            self._rng.random(spiked_idx.size) < scales
+                            self._rng.random(raw_spiked_idx.size) < scales
                         )
-                        spiked_idx = spiked_idx[keep]
-                if spiked_idx.size > 0:
-                    step_spikes += int(spiked_idx.size)
-                    self._voltage[spiked_idx] = v_reset
-                    self._refractory_rem[spiked_idx] = ref_sec
-                    self._rates[spiked_idx] = np.minimum(
-                        one_s, self._rates[spiked_idx] + spike_rate_jump
-                    )
-                    postsyn_mv = (
-                        self._weights.propagate_spikes(spiked_idx) * syn_scale
-                    ).astype(sd, copy=False)
-                    self._syn_conductance = np.clip(
-                        self._syn_conductance + postsyn_mv, g_min, g_max
-                    ).astype(sd, copy=False)
+                        spiked_idx = raw_spiked_idx[keep]
+                    else:
+                        spiked_idx = raw_spiked_idx
+                    if spiked_idx.size > 0:
+                        step_spikes += int(spiked_idx.size)
+                        self._rates[spiked_idx] = np.minimum(
+                            one_s, self._rates[spiked_idx] + spike_rate_jump
+                        )
+                        postsyn_mv = (
+                            self._weights.propagate_spikes(spiked_idx) * syn_scale
+                        ).astype(sd, copy=False)
+                        self._syn_conductance = np.clip(
+                            self._syn_conductance + postsyn_mv, g_min, g_max
+                        ).astype(sd, copy=False)
             if has_ablation:
-                self._rates *= self._node_activity_scale
+                self._rates = np.where(
+                    self._node_activity_scale <= zero_s, zero_s, self._rates
+                ).astype(sd, copy=False)
             self._last_step_spikes = step_spikes
-            self._total_spikes += step_spikes
+            if record_spikes:
+                self._total_spikes += step_spikes
             return step_spikes
 
         neural_substeps = max(1, int(math.ceil(total_dt / 0.001)))
@@ -1741,7 +1770,9 @@ class FlyBrainController:
             if wz0.size >= 3:
                 self._world_z_lp = wz0[:3].copy()
         ext_drive = self._encode_sensory_drive(obs, 0.001)
-        self._integrate_neural_state(ext_drive, max(0.002, float(duration_sec)))
+        self._integrate_neural_state(
+            ext_drive, max(0.002, float(duration_sec)), record_spikes=False
+        )
 
     _CELL_TYPE_ALIASES: ClassVar[Dict[str, str]] = {
         "FeCO_Load_L": "Tarsal_Contact_L",

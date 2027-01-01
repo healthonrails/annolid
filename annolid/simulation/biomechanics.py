@@ -812,65 +812,61 @@ def invert_spring_muscle_activations(
     saturated_count = 0
     total_entries = max(1, n_frames * dof)
 
+    # Vectorized (T, dof) exact KKT box-constrained spring-muscle inversion
+    y_mat = tau_req + dq * iface.kd[None, :]
+    xf_mat = np.maximum(0.0, q_arr - iface.low[None, :] + cf[None, :])
+    xe_mat = np.maximum(0.0, iface.high[None, :] - q_arr + ce[None, :])
+    a_mat = np.maximum(0.0, ke[None, :] * xe_mat)
+    b_mat = np.maximum(0.0, kf[None, :] * xf_mat)
+    denom_mat = a_mat * a_mat + b_mat * b_mat
+
+    infeasible_mask = (y_mat < -b_mat - 1e-9) | (y_mat > a_mat + 1e-9)
+    infeasible_count = int(np.sum(infeasible_mask))
+
+    lam_mat = np.where(
+        denom_mat > 1e-12,
+        (y_mat - (a_mat - b_mat) * c0) / np.maximum(denom_mat, 1e-12),
+        0.0,
+    )
+    e_opt = c0 + lam_mat * a_mat
+    f_opt = c0 - lam_mat * b_mat
+
+    e_clamped = np.clip(e_opt, 0.0, 1.0)
+    f_clamped = np.clip(f_opt, 0.0, 1.0)
+    zero_ab = (a_mat <= 1e-12) & (b_mat <= 1e-12)
+    e_out = (~zero_ab) & ((e_opt < 0.0) | (e_opt > 1.0))
+    f_out = (~zero_ab) & (~e_out) & ((f_opt < 0.0) | (f_opt > 1.0))
+
+    f_from_e = np.where(
+        b_mat > 1e-9,
+        np.clip((a_mat * e_clamped - y_mat) / np.maximum(b_mat, 1e-9), 0.0, 1.0),
+        c0,
+    )
+    e_from_f = np.where(
+        a_mat > 1e-9,
+        np.clip((y_mat + b_mat * f_clamped) / np.maximum(a_mat, 1e-9), 0.0, 1.0),
+        c0,
+    )
+    e_clamped = np.where(zero_ab, c0, np.where(f_out, e_from_f, e_clamped))
+    f_clamped = np.where(zero_ab, c0, np.where(e_out, f_from_e, f_clamped))
+
+    saturated_count = int(
+        np.sum(
+            (e_clamped <= 1e-9)
+            | (e_clamped >= 1.0 - 1e-9)
+            | (f_clamped <= 1e-9)
+            | (f_clamped >= 1.0 - 1e-9)
+        )
+    )
+    flx_seq[:] = f_clamped
+    ext_seq[:] = e_clamped
     for t in range(n_frames):
-        qt = q_arr[t]
-        dqt = dq[t]
-        # Spring torque needed before viscous damping term `-kd * dq`
-        y = tau_req[t] + iface.kd * dqt
-        # Non-negative tendon extensions matching NeuromechanicalInterface.compute_torque
-        xf = np.maximum(0.0, qt - iface.low + cf)
-        xe = np.maximum(0.0, iface.high - qt + ce)
-        a_coef = np.maximum(0.0, ke * xe)  # >= 0 coefficient on ext
-        b_coef = np.maximum(0.0, kf * xf)  # >= 0 coefficient on flx
-        denom = a_coef * a_coef + b_coef * b_coef
-
-        # Track pose-dependent feasibility envelope y in [-B_j(q), +A_j(q)]
-        infeasible_mask = (y < -b_coef - 1e-9) | (y > a_coef + 1e-9)
-        infeasible_count += int(np.sum(infeasible_mask))
-
-        # Exact unconstrained KKT projection of (c0, c0) onto A*ext - B*flx = y
-        lam = np.where(
-            denom > 1e-12, (y - (a_coef - b_coef) * c0) / np.maximum(denom, 1e-12), 0.0
+        tau_rec_t = iface.compute_torque(
+            q=q_arr[t], dq=dq[t], flx=flx_seq[t], ext=ext_seq[t]
         )
-        e_opt = c0 + lam * a_coef
-        f_opt = c0 - lam * b_coef
-
-        # Box-constraint projection onto [0, 1]^2 preserving exact torque whenever feasible
-        e_clamped = np.clip(e_opt, 0.0, 1.0)
-        f_clamped = np.clip(f_opt, 0.0, 1.0)
-        for j in range(dof):
-            aj = float(a_coef[j])
-            bj = float(b_coef[j])
-            yj = float(y[j])
-            if aj <= 1e-12 and bj <= 1e-12:
-                e_clamped[j] = c0
-                f_clamped[j] = c0
-                continue
-            if e_opt[j] < 0.0 or e_opt[j] > 1.0:
-                ej = float(e_clamped[j])
-                fj = float(np.clip((aj * ej - yj) / bj, 0.0, 1.0)) if bj > 1e-9 else c0
-                e_clamped[j] = ej
-                f_clamped[j] = fj
-            elif f_opt[j] < 0.0 or f_opt[j] > 1.0:
-                fj = float(f_clamped[j])
-                ej = float(np.clip((yj + bj * fj) / aj, 0.0, 1.0)) if aj > 1e-9 else c0
-                e_clamped[j] = ej
-                f_clamped[j] = fj
-
-        saturated_count += int(
-            np.sum(
-                (e_clamped <= 1e-9)
-                | (e_clamped >= 1.0 - 1e-9)
-                | (f_clamped <= 1e-9)
-                | (f_clamped >= 1.0 - 1e-9)
-            )
-        )
-        flx_seq[t] = f_clamped
-        ext_seq[t] = e_clamped
-        tau_rec_t = iface.compute_torque(q=qt, dq=dqt, flx=f_clamped, ext=e_clamped)
         tau_recon[t] = tau_rec_t
-        stiff_seq[t] = iface.effective_stiffness(flx=f_clamped, ext=e_clamped)
-        powers.append(compute_mechanical_power(tau_rec_t, dqt))
+        stiff_seq[t] = iface.effective_stiffness(flx=flx_seq[t], ext=ext_seq[t])
+        powers.append(compute_mechanical_power(tau_rec_t, dq[t]))
 
     residual_rmse = (
         float(np.sqrt(np.mean(np.square(tau_recon - tau_req))))
@@ -1351,7 +1347,8 @@ def infer_fly_descending_circuit_phenotype(
     wing_l = np.asarray(motor_trace.get("wing_yaw_left", ()), dtype=np.float64)
     wing_r = np.asarray(motor_trace.get("wing_yaw_right", ()), dtype=np.float64)
 
-    n = min([arr.size for arr in coxa.values() if arr.size > 0] or [0])
+    active_coxa_legs = [lg for lg in legs if coxa[lg].size >= 8]
+    n = min([coxa[lg].size for lg in active_coxa_legs] or [0])
     if n < 8:
         return {
             "inferred_circuit": "pair1_quiet_stance",
@@ -1362,6 +1359,12 @@ def infer_fly_descending_circuit_phenotype(
             "stroke_direction_score": 0.0,
             "confidence": 0.0,
         }
+
+    # Sanitize non-finite samples in active leg channels.
+    for lg in active_coxa_legs:
+        arr = coxa[lg]
+        if not np.all(np.isfinite(arr)):
+            coxa[lg] = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
 
     # 1. Wing activity check (DNg02 flight_tectulum: oscillatory or tonic airborne flight trim)
     wing_amp = 0.0
@@ -1396,9 +1399,10 @@ def infer_fly_descending_circuit_phenotype(
     )
 
     # 3. Antennal grooming signature (sustained elevated T1 coxa + T1 claw release + T2/T3 stance)
-    t1_coxa_mean = 0.5 * (
-        float(np.mean(coxa["T1_left"])) + float(np.mean(coxa["T1_right"]))
-    )
+    t1_vals = [
+        float(np.mean(coxa[lg])) for lg in ("T1_left", "T1_right") if coxa[lg].size >= 8
+    ]
+    t1_coxa_mean = float(np.mean(t1_vals)) if t1_vals else 0.0
     t1_claw_mean = (
         0.5 * (float(np.mean(claw["T1_left"])) + float(np.mean(claw["T1_right"])))
         if claw["T1_left"].size >= 8 and claw["T1_right"].size >= 8
@@ -1420,7 +1424,7 @@ def infer_fly_descending_circuit_phenotype(
     psd = np.zeros_like(freqs)
     band = (freqs >= 2.0) & (freqs <= min(25.0, 0.45 / step_dt))
     band_rms_vals: list[float] = []
-    for lg in legs:
+    for lg in active_coxa_legs:
         sig = coxa[lg][:n] - float(np.mean(coxa[lg][:n]))
         spec_lg = np.fft.rfft(sig)
         psd += np.abs(spec_lg) ** 2
@@ -1451,6 +1455,8 @@ def infer_fly_descending_circuit_phenotype(
     pair_phases: list[float] = []
     pair_plvs: list[float] = []
     for la, lb in tripod_pairs:
+        if coxa[la].size < n or coxa[lb].size < n:
+            continue
         off_ab, plv_ab = _circular_phase_offset(
             coxa[la][:n],
             coxa[lb][:n],

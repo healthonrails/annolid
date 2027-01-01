@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import argparse
 
-from annolid.engine.models.simulation_runner import SimulationRunnerPlugin
+from annolid.engine.models.simulation_runner import (
+    SimulationRunnerPlugin,
+    _add_simulation_predict_args,
+)
 from annolid.engine.registry import ModelPluginBase, register_model
 
 
@@ -32,6 +35,7 @@ class FlyBodyPlugin(ModelPluginBase):
             (
                 "--pose-schema",
                 "--depth-ndjson",
+                "--depth-sample-mode",
                 "--video-name",
                 "--template-keypoints",
             ),
@@ -51,18 +55,17 @@ class FlyBodyPlugin(ModelPluginBase):
                 "--seed",
                 "--smooth-mode",
                 "--max-gap-frames",
+                "--min-score",
+                "--ema-alpha",
                 "--fps",
             ),
         ),
     )
 
     def add_predict_args(self, parser: argparse.ArgumentParser) -> None:
-        SimulationRunnerPlugin().add_predict_args(parser)
-        for action in getattr(parser, "_actions", []):
-            if getattr(action, "dest", "") == "backend":
-                action.default = "flybody"
-                action.required = False
-                action.help = "Fixed to 'flybody' for this plugin."
+        _add_simulation_predict_args(
+            parser, include_backend=False, include_rat_ncap_args=False
+        )
 
     def predict(self, args: argparse.Namespace) -> int:
         args.backend = "flybody"

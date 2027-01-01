@@ -403,3 +403,74 @@ def test_gait_classifier_direct_cases() -> None:
         )
         == "bound"
     )
+
+
+def test_rat_ncap_numerical_stability_biomechanics_and_clone_validation() -> None:
+    import math
+
+    import numpy as np
+    import pytest
+
+    from annolid.simulation.biomechanics import (
+        infer_fly_descending_circuit_phenotype,
+        invert_spring_muscle_activations,
+    )
+    from annolid.simulation.rat_ncap import (
+        BurstingOscillatorUnit,
+        NeuromechanicalInterface,
+        compute_spring_muscle_params,
+    )
+    from annolid.simulation.rat_ncap_support import build_clone_rat_ncap_command
+
+    # Asymmetric spring params hitting kf ~ 0 / ke ~ 0 must not divide by zero
+    params = compute_spring_muscle_params(
+        low=[-1.0],
+        high=[1.0],
+        poseq=[0.0],
+        keq=[1.0],
+        trq_max_flx=[0.0],
+        trq_max_ext=[1.0 + 2e-12],
+    )
+    assert np.all(np.isfinite(params.cf))
+    assert np.all(np.isfinite(params.ce))
+
+    # BurstingOscillatorUnit uses exact exponential integration (stable even for large dt)
+    osc = BurstingOscillatorUnit(name="test_rg")
+    act = osc.step(drive=0.8, syn_current=0.0, dt=10.0)
+    assert math.isfinite(act) and 0.0 <= act <= 1.0
+    with pytest.raises(ValueError, match="dt"):
+        osc.step(drive=0.5, syn_current=0.0, dt=0.0)
+
+    # Missing leg channel in fly phenotype inference must not raise ValueError/NaN
+    pheno = infer_fly_descending_circuit_phenotype(
+        motor_trace={
+            "T1_left": [0.0, 0.5, 1.0, 0.5, 0.0],
+            "T2_right": [],
+            "wing_amp": [0.0, 0.0, 0.0, 0.0, 0.0],
+        },
+        dt=0.01,
+    )
+    assert isinstance(pheno, dict)
+    assert pheno["inferred_circuit"]
+    assert math.isfinite(float(pheno["tripod_phase_deg"]))
+
+    # Vectorized spring-muscle inversion returns bounded [0, 1] activations matching shape
+    iface = NeuromechanicalInterface("flexor_extensor")
+    q_seq = np.zeros((10, iface.dof), dtype=np.float64)
+    q_seq[:, 0] = np.linspace(-0.2, 0.2, 10)
+    inv = invert_spring_muscle_activations(q_seq=q_seq, dt=0.01, interface=iface)
+    af = np.asarray(inv["flx_activation"])
+    ae = np.asarray(inv["ext_activation"])
+    assert af.shape == (10, iface.dof) and ae.shape == (10, iface.dof)
+    assert np.all((af >= 0.0) & (af <= 1.0))
+    assert np.all((ae >= 0.0) & (ae <= 1.0))
+
+    # Rat NCAP git clone validation
+    cmd = build_clone_rat_ncap_command(
+        "https://github.com/example/rat-ncap.git", "/tmp/rat"
+    )
+    assert cmd[:3] == ["git", "clone", "--"]
+    with pytest.raises(ValueError, match="Invalid git repository URL"):
+        build_clone_rat_ncap_command("--upload-pack=evil", "/tmp/rat")
+    with pytest.raises(ValueError, match="HTTPS or SSH"):
+        build_clone_rat_ncap_command("file:///etc/passwd", "/tmp/rat")

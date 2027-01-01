@@ -1687,8 +1687,18 @@ def run_mouse_behavior_task(
         for idx in range(len(agents))
     ]
 
-    dt = max(0.004, float(cfg.control_dt))
-    n_steps = max(1, int(round(float(cfg.duration_sec) / dt)))
+    raw_dt = float(cfg.control_dt)
+    raw_duration = float(cfg.duration_sec)
+    if not math.isfinite(raw_dt) or raw_dt <= 0.0:
+        raise ValueError(
+            f"control_dt must be a finite positive number, got {cfg.control_dt!r}."
+        )
+    if not math.isfinite(raw_duration) or raw_duration <= 0.0:
+        raise ValueError(
+            f"duration_sec must be a finite positive number, got {cfg.duration_sec!r}."
+        )
+    dt = max(0.004, raw_dt)
+    n_steps = max(1, int(round(raw_duration / dt)))
 
     # Instantiate task policy or Allen whole-brain controller
     brain_controller = (
@@ -1985,8 +1995,12 @@ def run_mouse_behavior_task(
                 "novel_investigation_sec": round(t_nov, 3),
                 "familiar_investigation_sec": round(t_fam, 3),
                 "discrimination_index": round(di, 4),
-                "min_dist_novel_m": round(min_d_novel, 4),
-                "min_dist_familiar_m": round(min_d_familiar, 4),
+                "min_dist_novel_m": (
+                    round(min_d_novel, 4) if math.isfinite(min_d_novel) else None
+                ),
+                "min_dist_familiar_m": (
+                    round(min_d_familiar, 4) if math.isfinite(min_d_familiar) else None
+                ),
             }
         )
     elif task == "foraging":

@@ -695,7 +695,10 @@ def record_webgl_cinema_clip(
             jpg_bytes = _decode_data_url(data_url)
             proc.stdin.write(jpg_bytes)
             if qa_dir is not None and i in qa_set:
-                (qa_dir / f"{out_mp4.stem}_f{i:03d}.jpg").write_bytes(jpg_bytes)
+                qa_path = qa_dir / f"{out_mp4.stem}_f{i:03d}.jpg"
+                qa_tmp = qa_dir / f".{qa_path.name}.tmp"
+                qa_tmp.write_bytes(jpg_bytes)
+                qa_tmp.replace(qa_path)
         proc.stdin.close()
         rc = proc.wait(timeout=120)
         if stderr_thread is not None:
@@ -707,6 +710,13 @@ def record_webgl_cinema_clip(
             )
         tmp_mp4.replace(out_mp4)
         succeeded = True
+    except BrokenPipeError as exc:
+        if stderr_thread is not None:
+            stderr_thread.join(timeout=5.0)
+        stderr_tail = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
+        raise RuntimeError(
+            f"ffmpeg aborted while recording {out_mp4.name}: {stderr_tail or exc}"
+        ) from exc
     finally:
         if proc.stdin is not None and not proc.stdin.closed:
             try:
@@ -786,6 +796,9 @@ def capture_mouse_cinema_clips(
                 res, work_dir / f"{task}_{strain}_annolid.ndjson"
             )
             view_p = export_simulation_view_payload(ndjson_p, out_dir=work_dir)
+            old_url = payload_urls.get(task)
+            if old_url:
+                _unregister_threejs_http_model(old_url)
             payload_urls[task] = _register_threejs_http_model(view_p)
             data = json.loads(view_p.read_text(encoding="utf-8"))
             payload_data[task] = data

@@ -545,6 +545,22 @@ def build_mouse_mjcf(
     sensor_lines: list[str] = []
     exclude_lines: list[str] = []
 
+    seen_names: set[str] = set()
+    for spec in agents:
+        raw_name = str(getattr(spec, "name", "") or "")
+        if (
+            not raw_name
+            or not all(ch.isalnum() or ch in {"_", "-"} for ch in raw_name)
+            or not (raw_name[0].isalpha() or raw_name[0] == "_")
+            or len(raw_name) > 64
+        ):
+            raise ValueError(
+                f"Invalid mouse agent name for MJCF generation: {raw_name!r}"
+            )
+        if raw_name in seen_names:
+            raise ValueError(f"Duplicate mouse agent name in MJCF: {raw_name!r}")
+        seen_names.add(raw_name)
+
     for idx, spec in enumerate(agents):
         prefix = f"{spec.name}_" if len(agents) > 1 else ""
         strain = normalize_mouse_strain(spec.strain)
@@ -862,6 +878,22 @@ def compile_mouse_mj_model(xml: str, agents: Sequence[MouseAgentSpec]) -> Any:
     """Compile MJCF into ``MjModel``, attaching deformable Blender ``mouse_body_skin.npz`` when present."""
     mujoco = require_mujoco()
     skin_files: Dict[int, Path] = {}
+    seen_names: set[str] = set()
+    for spec in agents:
+        raw_name = str(getattr(spec, "name", "") or "")
+        if (
+            not raw_name
+            or not all(ch.isalnum() or ch in {"_", "-"} for ch in raw_name)
+            or not (raw_name[0].isalpha() or raw_name[0] == "_")
+            or len(raw_name) > 64
+        ):
+            raise ValueError(
+                f"Invalid mouse agent name for MJCF generation: {raw_name!r}"
+            )
+        if raw_name in seen_names:
+            raise ValueError(f"Duplicate mouse agent name in MJCF: {raw_name!r}")
+        seen_names.add(raw_name)
+
     for idx, spec in enumerate(agents):
         if spec.mesh_dir:
             cand = Path(spec.mesh_dir).expanduser().resolve() / "mouse_body_skin.npz"
@@ -906,7 +938,7 @@ def compile_mouse_mj_model(xml: str, agents: Sequence[MouseAgentSpec]) -> Any:
             if (not prefix or gname.startswith(prefix)) and short in hidden_parts:
                 geom.group = 4
 
-        with np.load(str(skin_npz)) as npz:
+        with np.load(str(skin_npz), allow_pickle=False) as npz:
             verts = np.asarray(npz["verts"], dtype=np.float32)
             texcoords = np.asarray(npz["texcoords"], dtype=np.float32)
             faces = np.asarray(npz["faces"], dtype=np.int32)

@@ -935,18 +935,20 @@ def _peak_transient_amp_fine(
     peak_ee = 1.0
     best_idx = 0
     best_all_idx = 0
-    for idx, t in enumerate(ts):
-        if t <= 0.0:
-            continue
-        E = _pure_numpy_expm_pade(J * float(t))
-        n_all = float(np.linalg.norm(E, ord=2))
-        n_e = float(np.linalg.norm(E[:n_ee, :n_ee], ord=2))
-        if n_all > peak_all:
-            peak_all = n_all
-            best_all_idx = idx
-        if n_e > peak_ee:
-            peak_ee = n_e
-            best_idx = idx
+    if n_grid > 1 and t_max_sec > 0.0:
+        dt_step = float(ts[1] - ts[0])
+        E_step = _pure_numpy_expm_pade(J * dt_step)
+        E = np.eye(J.shape[0], dtype=np.float64)
+        for idx in range(1, n_grid):
+            E = E @ E_step
+            n_all = float(np.linalg.norm(E, ord=2))
+            n_e = float(np.linalg.norm(E[:n_ee, :n_ee], ord=2))
+            if n_all > peak_all:
+                peak_all = n_all
+                best_all_idx = idx
+            if n_e > peak_ee:
+                peak_ee = n_e
+                best_idx = idx
 
     def _golden_refine(
         b_idx: int, cur_val: float, subblock: bool
@@ -1022,11 +1024,12 @@ def compute_connectome_spectral_diagnostics(
         np.linalg.norm(J - J.T, ord="fro")
         / max(float(np.linalg.norm(J, ord="fro")), 1e-12)
     )
-    resolvent_gain = (
-        float(np.linalg.norm(np.linalg.inv(-J), ord=2))
-        if hurwitz_stable
-        else float("inf")
-    )
+    if hurwitz_stable:
+        svals = np.linalg.svd(J, compute_uv=False)
+        min_sv = float(svals[-1]) if svals.size > 0 else 0.0
+        resolvent_gain = (1.0 / min_sv) if min_sv > 1e-15 else float("inf")
+    else:
+        resolvent_gain = float("inf")
 
     dale_viol: Optional[int] = (
         audit_ei_jacobian_dale_violations(
@@ -1291,15 +1294,26 @@ class SparseSynapticWeights:
     ) -> None:
         if spike_indices.size == 0:
             return
-        for pre_idx in spike_indices:
-            p = int(pre_idx)
-            s = int(self.indptr[p])
-            e = int(self.indptr[p + 1])
-            if s < e:
-                w = self.data[s:e]
-                if edge_mask is not None:
-                    w = w * edge_mask[s:e]
-                np.add.at(out_current, self.indices[s:e], w)
+        starts = self.indptr[spike_indices]
+        ends = self.indptr[spike_indices + 1]
+        lengths = ends - starts
+        total = int(np.sum(lengths))
+        if total <= 0:
+            return
+        nonzero = lengths > 0
+        starts = starts[nonzero]
+        lengths = lengths[nonzero]
+        # Vectorized CSR slice expansion + bincount accumulation.
+        base_offsets = np.repeat(starts, lengths)
+        group_starts = np.repeat(np.cumsum(lengths) - lengths, lengths)
+        edge_pos = base_offsets + (np.arange(total, dtype=np.int64) - group_starts)
+        dst = self.indices[edge_pos]
+        w = self.data[edge_pos]
+        if edge_mask is not None:
+            w = w * edge_mask[edge_pos]
+        out_current += np.bincount(
+            dst, weights=w, minlength=out_current.shape[0]
+        ).astype(out_current.dtype, copy=False)
 
 
 __all__ = [
