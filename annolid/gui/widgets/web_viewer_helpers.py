@@ -16,16 +16,21 @@ import sys
 import tempfile
 import time
 import urllib.parse
+import urllib.request
+import uuid
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 from qtpy import QtCore
 
 from annolid.utils.safe_http import (
+    build_http_request,
     is_blocked_internal_hostname,
     is_blocked_ip,
     normalize_ip,
     parse_ip_literal,
+    read_bounded,
+    safe_urlopen,
 )
 
 logger = logging.getLogger(__name__)
@@ -460,24 +465,32 @@ def _resolve_case_insensitive_local_file(path: Path) -> Optional[Path]:
 
 def _resolve_existing_local_file(value: str) -> Optional[Path]:
     text = str(value or "").strip()
-    if not text:
+    if not text or "\x00" in text:
         return None
-    direct = Path(text).expanduser()
-    if direct.exists() and direct.is_file():
-        return direct.resolve()
-    resolved_direct = _resolve_case_insensitive_local_file(direct)
-    if resolved_direct is not None:
-        return resolved_direct
+    try:
+        direct = Path(text).expanduser()
+        if direct.exists() and direct.is_file():
+            return direct.resolve()
+    except (OSError, ValueError):
+        direct = None
+    if direct is not None:
+        resolved_direct = _resolve_case_insensitive_local_file(direct)
+        if resolved_direct is not None:
+            return resolved_direct
     parsed = QtCore.QUrl(text)
     if parsed.isValid() and parsed.scheme().lower() == "file":
         local_text = str(parsed.toLocalFile() or "").strip()
-        if local_text:
-            candidate = Path(local_text).expanduser()
-            if candidate.exists() and candidate.is_file():
-                return candidate.resolve()
-            resolved_candidate = _resolve_case_insensitive_local_file(candidate)
-            if resolved_candidate is not None:
-                return resolved_candidate
+        if local_text and "\x00" not in local_text:
+            try:
+                candidate = Path(local_text).expanduser()
+                if candidate.exists() and candidate.is_file():
+                    return candidate.resolve()
+            except (OSError, ValueError):
+                candidate = None
+            if candidate is not None:
+                resolved_candidate = _resolve_case_insensitive_local_file(candidate)
+                if resolved_candidate is not None:
+                    return resolved_candidate
     return None
 
 
@@ -562,6 +575,48 @@ def _should_allow_webengine_navigation(
     return True
 
 
+def _should_allow_webengine_request(
+    target_url: str,
+    *,
+    first_party_url: str = "",
+) -> bool:
+    """Decide whether an embedded QtWebEngine subresource/network request may proceed.
+
+    Blocks cloud metadata endpoints unconditionally and blocks public web pages
+    from initiating subresource requests (fetch/XHR/img/script/iframe) to
+    private, internal, loopback, or local ``file://`` targets.
+    """
+    raw = str(target_url or "").strip()
+    if not raw:
+        return False
+    lowered = raw.lower()
+    if lowered == "about:blank" or lowered.startswith("about:blank#"):
+        return True
+
+    parsed = urllib.parse.urlparse(raw)
+    scheme = str(parsed.scheme or "").strip().lower()
+    if scheme in {"blob", "data", "chrome-extension", "devtools"}:
+        return True
+    if scheme == "file":
+        if _is_public_http_origin(first_party_url):
+            return False
+        return True
+    if scheme not in {"http", "https", "ws", "wss"}:
+        return False
+
+    hostname = str(parsed.hostname or "").strip().lower().rstrip(".")
+    if not hostname:
+        return False
+    if _is_cloud_metadata_host(hostname):
+        return False
+
+    if is_blocked_internal_hostname(
+        hostname, allow_loopback=False
+    ) and _is_public_http_origin(first_party_url):
+        return False
+    return True
+
+
 def _is_safe_external_browser_url(
     url: str,
     *,
@@ -593,9 +648,37 @@ def _is_safe_external_browser_url(
     return False
 
 
+def _build_unique_output_path(
+    output_dir: Path,
+    stem: str,
+    suffix: str,
+    *,
+    default_stem: str = "download",
+) -> Path:
+    """Return a non-colliding file path inside ``output_dir`` with UUID fallback."""
+    safe_stem = "".join(
+        ch if (ch.isalnum() or ch in {"-", "_"}) else "_"
+        for ch in str(stem or default_stem)
+    ).strip("._")
+    if not safe_stem:
+        safe_stem = default_stem
+    norm_suffix = str(suffix or "").strip()
+    if norm_suffix and not norm_suffix.startswith("."):
+        norm_suffix = f".{norm_suffix}"
+    path = output_dir / f"{safe_stem}{norm_suffix}"
+    if not path.exists():
+        return path
+    for idx in range(2, 1000):
+        candidate = output_dir / f"{safe_stem}_{idx}{norm_suffix}"
+        if not candidate.exists():
+            return candidate
+    return output_dir / f"{safe_stem}_{uuid.uuid4().hex[:8]}{norm_suffix}"
+
+
 def _prune_stale_web_images(
     directory: Path,
     *,
+    prefix: str = "annolid_web_image_",
     max_age_seconds: float = 86400.0,
     max_entries: int = 64,
 ) -> None:
@@ -610,12 +693,68 @@ def _prune_stale_web_images(
     for entry in entries:
         if checked >= max_entries:
             break
-        if not entry.name.startswith("annolid_web_image_"):
+        if not entry.name.startswith(prefix):
             continue
         checked += 1
         with contextlib.suppress(OSError):
             if entry.is_file() and entry.stat().st_mtime < cutoff:
                 entry.unlink()
+
+
+def _fetch_remote_context_image(
+    image_src: str,
+    *,
+    urlopen_func: Optional[Callable[..., Any]] = None,
+) -> tuple[str, str]:
+    """Fetch a remote context-menu image safely and persist it privately (0600)."""
+    src = str(image_src or "").strip()
+    if not src:
+        return "", "No image found at the clicked location."
+    try:
+        parsed = urllib.parse.urlparse(src)
+    except Exception:
+        return "", "Selected image URL is invalid."
+    scheme = str(parsed.scheme or "").strip().lower()
+    if scheme not in {"http", "https"}:
+        return "", f"Unsupported image URL scheme: {scheme or 'unknown'}"
+
+    try:
+        req = build_http_request(
+            src,
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                    "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+                )
+            },
+            allow_private=False,
+        )
+        with safe_urlopen(
+            req,
+            timeout=30,
+            allow_private=False,
+            urlopen_func=urlopen_func or urllib.request.urlopen,
+        ) as response:
+            content_type = (
+                str(response.headers.get("content-type") or "")
+                .split(";", 1)[0]
+                .strip()
+                .lower()
+            )
+            raw = read_bounded(
+                response,
+                _MAX_CONTEXT_MENU_IMAGE_BYTES,
+                label="Selected image",
+            )
+        if not raw:
+            return "", "Selected image URL returned no data."
+        if content_type and not content_type.startswith("image/"):
+            return "", "Selected URL did not return an image."
+        return _write_private_web_image(raw, content_type)
+    except ValueError as exc:
+        return "", str(exc)
+    except Exception as exc:
+        return "", f"Failed to fetch selected image: {exc}"
 
 
 def _write_private_web_image(
@@ -794,23 +933,50 @@ def _build_local_markdown_view_html(*, source_path: Path, markdown_text: str) ->
   <title>{title}</title>
   <style>
     :root {{
-      color-scheme: light;
+      color-scheme: light dark;
       --bg: #f4f6f8;
+      --bg-top: #f8fafc;
       --panel: #ffffff;
       --panel-strong: #fbfcfd;
       --text: #1f2937;
       --muted: #5b6472;
       --border: #d7dce3;
       --accent: #2563eb;
+      --toc-link: #0f172a;
+      --toc-hover-bg: #eff6ff;
+      --quote-text: #374151;
+      --table-head-bg: #f8fafc;
+      --table-zebra-bg: #fbfdff;
+      --img-border: #e5e7eb;
       --code-bg: #eef2f7;
       --shadow: 0 20px 60px rgba(15, 23, 42, 0.08);
+    }}
+    @media (prefers-color-scheme: dark) {{
+      :root {{
+        --bg: #0f172a;
+        --bg-top: #111827;
+        --panel: #1e293b;
+        --panel-strong: #172033;
+        --text: #e2e8f0;
+        --muted: #94a3b8;
+        --border: #334155;
+        --accent: #60a5fa;
+        --toc-link: #e2e8f0;
+        --toc-hover-bg: rgba(96, 165, 250, 0.14);
+        --quote-text: #cbd5e1;
+        --table-head-bg: #0f172a;
+        --table-zebra-bg: rgba(255, 255, 255, 0.03);
+        --img-border: #334155;
+        --code-bg: #0f172a;
+        --shadow: 0 20px 60px rgba(0, 0, 0, 0.35);
+      }}
     }}
     html, body {{
       margin: 0;
       min-height: 100%;
       background:
         radial-gradient(circle at top right, rgba(37, 99, 235, 0.08), transparent 28%),
-        linear-gradient(180deg, #f8fafc 0%, var(--bg) 100%);
+        linear-gradient(180deg, var(--bg-top) 0%, var(--bg) 100%);
       color: var(--text);
       font-family: "Avenir Next", "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif;
       line-height: 1.6;
@@ -893,7 +1059,7 @@ def _build_local_markdown_view_html(*, source_path: Path, markdown_text: str) ->
       gap: 6px;
     }}
     .annolid-markdown-toc .toc a {{
-      color: #0f172a;
+      color: var(--toc-link);
       text-decoration: none;
       border-radius: 8px;
       padding: 4px 6px;
@@ -901,7 +1067,7 @@ def _build_local_markdown_view_html(*, source_path: Path, markdown_text: str) ->
       line-height: 1.35;
     }}
     .annolid-markdown-toc .toc a:hover {{
-      background: #eff6ff;
+      background: var(--toc-hover-bg);
       color: var(--accent);
     }}
     .annolid-markdown-body {{
@@ -955,7 +1121,7 @@ def _build_local_markdown_view_html(*, source_path: Path, markdown_text: str) ->
       background: rgba(37, 99, 235, 0.05);
       padding: 0.75em 1em;
       border-radius: 10px;
-      color: #374151;
+      color: var(--quote-text);
     }}
     .annolid-markdown-body code {{
       background: var(--code-bg);
@@ -988,17 +1154,17 @@ def _build_local_markdown_view_html(*, source_path: Path, markdown_text: str) ->
       vertical-align: top;
     }}
     .annolid-markdown-body th {{
-      background: #f8fafc;
+      background: var(--table-head-bg);
       font-weight: 700;
     }}
     .annolid-markdown-body tr:nth-child(even) td {{
-      background: #fbfdff;
+      background: var(--table-zebra-bg);
     }}
     .annolid-markdown-body img {{
       max-width: 100%;
       height: auto;
       border-radius: 8px;
-      border: 1px solid #e5e7eb;
+      border: 1px solid var(--img-border);
     }}
     .annolid-markdown-plain {{
       white-space: pre-wrap;
@@ -1038,3 +1204,43 @@ def _build_local_markdown_view_html(*, source_path: Path, markdown_text: str) ->
 </body>
 </html>
     """.strip()
+
+
+__all__ = [
+    "_LOCAL_MARKDOWN_SUFFIXES",
+    "_MAX_CONTEXT_MENU_IMAGE_BYTES",
+    "_MAX_CONTEXT_MENU_IMAGE_DATA_URL_CHARS",
+    "_MAX_CONTEXT_MENU_IMAGE_PIXELS",
+    "_MAX_CONTEXT_MENU_IMAGE_URL_CHARS",
+    "_MAX_CONTEXT_MENU_TEXT_CHARS",
+    "_THIRD_PARTY_AD_ANALYTICS_DOMAINS",
+    "_build_local_markdown_view_html",
+    "_build_unique_output_path",
+    "_clamp_text",
+    "_console_source_domain",
+    "_decode_data_url",
+    "_extract_single_word",
+    "_fetch_remote_context_image",
+    "_format_suppressed_console_summary",
+    "_is_exact_arxiv_host",
+    "_is_exact_pmc_host",
+    "_is_ignorable_js_console_message",
+    "_is_local_markdown_path",
+    "_is_pdf_url",
+    "_is_safe_external_browser_url",
+    "_is_saveable_pdf_url",
+    "_is_third_party_ad_or_analytics_source",
+    "_mime_to_suffix",
+    "_prune_stale_web_images",
+    "_render_markdown_document",
+    "_resolve_case_insensitive_local_file",
+    "_resolve_existing_local_file",
+    "_resolve_omnibox_input",
+    "_resolve_pdf_download_url",
+    "_sanitize_context_menu_image_src",
+    "_sanitize_image_data_url",
+    "_sanitize_rendered_markdown_html",
+    "_should_allow_webengine_navigation",
+    "_should_allow_webengine_request",
+    "_write_private_web_image",
+]

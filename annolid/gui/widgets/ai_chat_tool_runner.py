@@ -680,6 +680,8 @@ class StreamingChatToolRunnerMixin:
             "find_forms": self._tool_gui_web_find_forms,
             "capture_screenshot": self._tool_gui_web_capture_screenshot,
             "describe_view": self._tool_gui_web_describe_view,
+            "get_state": self._tool_gui_web_get_state,
+            "save_current": self._tool_gui_web_save_current,
             "sleep_ms": lambda ms: asyncio.sleep(max(0, int(ms)) / 1000.0),
         }
 

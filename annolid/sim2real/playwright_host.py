@@ -117,10 +117,11 @@ def capture_threejs_scenarios(
                 headless=True,
                 args=list(CHROMIUM_WEBGL_ARGS),
             )
-            page = browser.new_page(
-                viewport={"width": int(width), "height": int(height)}
-            )
+            page = None
             try:
+                page = browser.new_page(
+                    viewport={"width": int(width), "height": int(height)}
+                )
                 for s_idx, scenario in enumerate(scenarios):
                     query_dict = dict(build_query(s_idx, scenario))
                     url = f"{base_url}/{scene_name}?{urlencode(query_dict)}"
@@ -158,8 +159,11 @@ def capture_threejs_scenarios(
                             )
                         )
             finally:
-                page.close()
+                if page is not None:
+                    page.close()
                 browser.close()
     finally:
         server.shutdown()
         server.server_close()
+        if _thread is not None and hasattr(_thread, "join"):
+            _thread.join(timeout=2.0)

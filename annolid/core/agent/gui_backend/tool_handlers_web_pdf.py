@@ -39,7 +39,11 @@ def web_get_dom_text(
     invoke_widget_json_slot: Callable[..., Dict[str, Any]],
     max_chars: int = 8000,
 ) -> Dict[str, Any]:
-    limit = max(200, min(int(max_chars or 8000), 200000))
+    limit, err = _coerce_bounded_int(
+        max_chars, default=8000, minimum=200, maximum=200000
+    )
+    if err:
+        return {"ok": False, "error": f"max_chars: {err}"}
     payload = invoke_widget_json_slot("bot_web_get_dom_text", QtCore.Q_ARG(int, limit))
     if "max_chars" not in payload:
         payload["max_chars"] = limit
@@ -58,7 +62,9 @@ def web_capture_screenshot(
     invoke_widget_json_slot: Callable[..., Dict[str, Any]],
     max_width: int = 1600,
 ) -> Dict[str, Any]:
-    limit = max(320, min(int(max_width or 1600), 4096))
+    limit, err = _coerce_bounded_int(max_width, default=1600, minimum=320, maximum=4096)
+    if err:
+        return {"ok": False, "error": f"max_width: {err}"}
     payload = invoke_widget_json_slot(
         "bot_web_capture_screenshot",
         QtCore.Q_ARG(int, limit),
@@ -73,7 +79,9 @@ def web_describe_view(
     invoke_widget_json_slot: Callable[..., Dict[str, Any]],
     max_width: int = 1600,
 ) -> Dict[str, Any]:
-    limit = max(320, min(int(max_width or 1600), 4096))
+    limit, err = _coerce_bounded_int(max_width, default=1600, minimum=320, maximum=4096)
+    if err:
+        return {"ok": False, "error": f"max_width: {err}"}
     payload = invoke_widget_json_slot(
         "bot_web_describe_view",
         QtCore.Q_ARG(int, limit),
@@ -99,7 +107,11 @@ def web_extract_structured(
     ]
     if not requested_fields:
         requested_fields = ["title", "summary"]
-    limit = max(200, min(int(max_chars or 9000), 50000))
+    limit, limit_err = _coerce_bounded_int(
+        max_chars, default=9000, minimum=200, maximum=50000
+    )
+    if limit_err:
+        return {"ok": False, "error": f"max_chars: {limit_err}"}
 
     state = dict(get_state() or {})
     if not bool(state.get("ok")) or not bool(state.get("has_page")):
@@ -187,11 +199,23 @@ def web_extract_structured(
             tok for tok in re.findall(r"[a-z0-9]+", lower_key) if len(tok) > 2
         ]
         best_line = ""
+        best_score = 0
+        key_prefix = " ".join(key_tokens)
         for idx, line in enumerate(line_index):
-            if key_tokens and not any(tok in line for tok in key_tokens):
+            if not key_tokens:
+                best_line = lines[idx]
+                break
+            hits = sum(1 for tok in key_tokens if tok in line)
+            if hits == 0:
                 continue
-            best_line = lines[idx]
-            break
+            score = hits * 10
+            if key_prefix and (f"{key_prefix}:" in line or f"{key_prefix}=" in line):
+                score += 15
+            elif any(f"{tok}:" in line or f"{tok}=" in line for tok in key_tokens):
+                score += 5
+            if score > best_score:
+                best_score = score
+                best_line = lines[idx]
         if not best_line and lines:
             best_line = lines[0]
         fields_out[key] = best_line[:500].strip()
@@ -248,7 +272,11 @@ def web_scroll(
     invoke_widget_json_slot: Callable[..., Dict[str, Any]],
     delta_y: int = 800,
 ) -> Dict[str, Any]:
-    value = int(delta_y or 0)
+    value, err = _coerce_bounded_int(
+        delta_y, default=800, minimum=-100000, maximum=100000
+    )
+    if err:
+        return {"ok": False, "error": f"delta_y: {err}"}
     payload = invoke_widget_json_slot("bot_web_scroll", QtCore.Q_ARG(int, value))
     if "delta_y" not in payload and "deltaY" not in payload:
         payload["delta_y"] = value
@@ -284,6 +312,8 @@ async def web_run_steps(
     capture_screenshot: Callable[[int], Dict[str, Any]],
     describe_view: Callable[[int], Dict[str, Any]],
     sleep_ms: Callable[[int], Any],
+    get_state: Callable[[], Dict[str, Any]] | None = None,
+    save_current: Callable[[], Dict[str, Any]] | None = None,
 ) -> Dict[str, Any]:
     if not isinstance(steps, list) or not steps:
         return {"ok": False, "error": "steps must be a non-empty list"}
@@ -365,6 +395,48 @@ async def web_run_steps(
             payload = (
                 {"ok": False, "error": arg_err} if arg_err else describe_view(width_val)
             )
+        elif action in {"get_state", "state"}:
+            if not callable(get_state):
+                payload = {"ok": False, "error": "get_state callback is unavailable"}
+            else:
+                payload = dict(get_state() or {})
+        elif action in {"save_current", "save"}:
+            if not callable(save_current):
+                payload = {"ok": False, "error": "save_current callback is unavailable"}
+            else:
+                payload = dict(save_current() or {})
+        elif action == "wait_for_load":
+            timeout_ms, arg_err = _coerce_bounded_int(
+                raw_step.get("wait_ms"), default=5000, minimum=100, maximum=30000
+            )
+            if arg_err:
+                payload = {"ok": False, "error": arg_err}
+            elif not callable(get_state):
+                sleep_result = sleep_ms(min(timeout_ms, 1200))
+                if inspect.isawaitable(sleep_result):
+                    await sleep_result
+                payload = {"ok": True, "wait_ms": min(timeout_ms, 1200)}
+            else:
+                elapsed_ms = 0
+                poll_ms = 100
+                last_state = dict(get_state() or {})
+                while (
+                    elapsed_ms < timeout_ms
+                    and bool(last_state.get("ok"))
+                    and bool(last_state.get("loading"))
+                ):
+                    step_sleep = min(poll_ms, timeout_ms - elapsed_ms)
+                    sleep_result = sleep_ms(step_sleep)
+                    if inspect.isawaitable(sleep_result):
+                        await sleep_result
+                    elapsed_ms += step_sleep
+                    last_state = dict(get_state() or {})
+                payload = {
+                    "ok": True,
+                    "waited_ms": elapsed_ms,
+                    "loading": bool(last_state.get("loading")),
+                    "url": str(last_state.get("url") or ""),
+                }
         elif action == "wait":
             wait_ms, arg_err = _coerce_bounded_int(
                 raw_step.get("wait_ms"), default=500, minimum=0, maximum=60000
@@ -417,9 +489,19 @@ def pdf_get_text(
     path: str = "",
 ) -> Dict[str, Any]:
     del path
-    limit = max(200, min(int(max_chars or 8000), 200000))
-    pages_limit = max(1, min(int(pages or 2), 5))
-    start_page_value = max(0, int(start_page or 0))
+    limit, err = _coerce_bounded_int(
+        max_chars, default=8000, minimum=200, maximum=200000
+    )
+    if err:
+        return {"ok": False, "error": f"max_chars: {err}"}
+    pages_limit, err = _coerce_bounded_int(pages, default=2, minimum=1, maximum=5)
+    if err:
+        return {"ok": False, "error": f"pages: {err}"}
+    start_page_value, err = _coerce_bounded_int(
+        start_page, default=0, minimum=0, maximum=100000
+    )
+    if err:
+        return {"ok": False, "error": f"start_page: {err}"}
     payload = invoke_widget_json_slot(
         "bot_pdf_get_text",
         QtCore.Q_ARG(int, limit),
@@ -441,8 +523,16 @@ def pdf_find_sections(
     max_sections: int = 20,
     max_pages: int = 12,
 ) -> Dict[str, Any]:
-    sections_limit = max(1, min(int(max_sections or 20), 200))
-    pages_limit = max(1, min(int(max_pages or 12), 100))
+    sections_limit, err = _coerce_bounded_int(
+        max_sections, default=20, minimum=1, maximum=200
+    )
+    if err:
+        return {"ok": False, "error": f"max_sections: {err}"}
+    pages_limit, err = _coerce_bounded_int(
+        max_pages, default=12, minimum=1, maximum=100
+    )
+    if err:
+        return {"ok": False, "error": f"max_pages: {err}"}
     payload = invoke_widget_json_slot(
         "bot_pdf_find_sections",
         QtCore.Q_ARG(int, sections_limit),

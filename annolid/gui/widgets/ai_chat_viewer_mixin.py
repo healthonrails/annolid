@@ -398,14 +398,17 @@ class AIChatViewerCitationsMixin:
 
     def _normalize_url_for_open(self, url: str) -> Optional[QtCore.QUrl]:
         value = str(url or "").strip()
-        if not value:
+        if not value or "\x00" in value:
             return None
         parsed = QtCore.QUrl(value)
         if parsed.isValid() and parsed.scheme().lower() in {"http", "https", "file"}:
             return parsed
-        local_path = Path(value).expanduser()
-        if local_path.exists() and local_path.is_file():
-            return QtCore.QUrl.fromLocalFile(str(local_path))
+        try:
+            local_path = Path(value).expanduser()
+            if local_path.exists() and local_path.is_file():
+                return QtCore.QUrl.fromLocalFile(str(local_path))
+        except (OSError, ValueError):
+            pass
         if "://" not in value:
             fallback = QtCore.QUrl(f"https://{value}")
             if fallback.isValid() and fallback.scheme().lower() in {"http", "https"}:
@@ -708,21 +711,36 @@ class AIChatViewerCitationsMixin:
 
         self.status_label.setText("Bot action failed: could not open Three.js content.")
 
-    @QtCore.Slot(int)
-    def bot_web_get_dom_text(self, max_chars: int) -> None:
+    def _run_web_manager_bot_action(
+        self,
+        action_name: str,
+        callback,
+        *,
+        ok_status: str,
+    ) -> Dict[str, Any]:
         manager = self._resolve_web_manager()
         if manager is None:
             payload = {"ok": False, "error": "Embedded web manager is unavailable."}
-            self._set_bot_action_result("web_get_dom_text", payload)
+            self._set_bot_action_result(action_name, payload)
             self.status_label.setText("Bot action failed: web manager unavailable.")
-            return
+            return payload
         try:
-            payload = manager.get_page_text(max_chars=int(max_chars))
+            payload = callback(manager)
         except Exception as exc:
             payload = {"ok": False, "error": str(exc)}
-        self._set_bot_action_result("web_get_dom_text", payload)
-        self.status_label.setText(
-            "Captured page text." if payload.get("ok") else "Bot action failed."
+        self._set_bot_action_result(action_name, payload)
+        if ok_status:
+            self.status_label.setText(
+                ok_status if payload.get("ok") else "Bot action failed."
+            )
+        return payload
+
+    @QtCore.Slot(int)
+    def bot_web_get_dom_text(self, max_chars: int) -> None:
+        self._run_web_manager_bot_action(
+            "web_get_dom_text",
+            lambda manager: manager.get_page_text(max_chars=int(max_chars)),
+            ok_status="Captured page text.",
         )
 
     @QtCore.Slot()
@@ -731,12 +749,16 @@ class AIChatViewerCitationsMixin:
         if manager is None:
             host = self.host_window_widget or self.window()
             if hasattr(host, "ensure_web_manager"):
+                import annolid.gui.widgets.web_viewer as _web_viewer_mod
+
                 payload = {
                     "ok": True,
-                    "webengine_available": False,
+                    "webengine_available": bool(_web_viewer_mod._WEBENGINE_AVAILABLE),
                     "has_page": False,
                     "url": "",
                     "title": "",
+                    "loading": False,
+                    "load_progress": 0,
                     "save_in_progress": False,
                     "last_saved_path": "",
                     "last_saved_kind": "",
@@ -756,38 +778,18 @@ class AIChatViewerCitationsMixin:
 
     @QtCore.Slot(int)
     def bot_web_capture_screenshot(self, max_width: int) -> None:
-        manager = self._resolve_web_manager()
-        if manager is None:
-            payload = {"ok": False, "error": "Embedded web manager is unavailable."}
-            self._set_bot_action_result("web_capture_screenshot", payload)
-            self.status_label.setText("Bot action failed: web manager unavailable.")
-            return
-        try:
-            payload = manager.capture_screenshot(max_width=int(max_width))
-        except Exception as exc:
-            payload = {"ok": False, "error": str(exc)}
-        self._set_bot_action_result("web_capture_screenshot", payload)
-        self.status_label.setText(
-            "Captured web screenshot." if payload.get("ok") else "Bot action failed."
+        self._run_web_manager_bot_action(
+            "web_capture_screenshot",
+            lambda manager: manager.capture_screenshot(max_width=int(max_width)),
+            ok_status="Captured web screenshot.",
         )
 
     @QtCore.Slot(int)
     def bot_web_describe_view(self, max_width: int) -> None:
-        manager = self._resolve_web_manager()
-        if manager is None:
-            payload = {"ok": False, "error": "Embedded web manager is unavailable."}
-            self._set_bot_action_result("web_describe_view", payload)
-            self.status_label.setText("Bot action failed: web manager unavailable.")
-            return
-        try:
-            payload = manager.describe_current_view(max_width=int(max_width))
-        except Exception as exc:
-            payload = {"ok": False, "error": str(exc)}
-        self._set_bot_action_result("web_describe_view", payload)
-        self.status_label.setText(
-            "Submitted screenshot for description."
-            if payload.get("ok")
-            else "Bot action failed."
+        self._run_web_manager_bot_action(
+            "web_describe_view",
+            lambda manager: manager.describe_current_view(max_width=int(max_width)),
+            ok_status="Submitted screenshot for description.",
         )
 
     @QtCore.Slot()
@@ -848,87 +850,45 @@ class AIChatViewerCitationsMixin:
 
     @QtCore.Slot(str)
     def bot_web_click(self, selector: str) -> None:
-        manager = self._resolve_web_manager()
-        if manager is None:
-            payload = {"ok": False, "error": "Embedded web manager is unavailable."}
-            self._set_bot_action_result("web_click", payload)
-            self.status_label.setText("Bot action failed: web manager unavailable.")
-            return
-        try:
-            payload = manager.click_selector(str(selector or ""))
-        except Exception as exc:
-            payload = {"ok": False, "error": str(exc)}
-        self._set_bot_action_result("web_click", payload)
-        self.status_label.setText(
-            "Clicked selector." if payload.get("ok") else "Bot action failed."
+        self._run_web_manager_bot_action(
+            "web_click",
+            lambda manager: manager.click_selector(str(selector or "")),
+            ok_status="Clicked selector.",
         )
 
     @QtCore.Slot(str, str, bool)
     def bot_web_type(self, selector: str, text: str, submit: bool) -> None:
-        manager = self._resolve_web_manager()
-        if manager is None:
-            payload = {"ok": False, "error": "Embedded web manager is unavailable."}
-            self._set_bot_action_result("web_type", payload)
-            self.status_label.setText("Bot action failed: web manager unavailable.")
-            return
-        try:
-            payload = manager.type_selector(
+        self._run_web_manager_bot_action(
+            "web_type",
+            lambda manager: manager.type_selector(
                 str(selector or ""), str(text or ""), submit=bool(submit)
-            )
-        except Exception as exc:
-            payload = {"ok": False, "error": str(exc)}
-        self._set_bot_action_result("web_type", payload)
-        self.status_label.setText(
-            "Typed into selector." if payload.get("ok") else "Bot action failed."
+            ),
+            ok_status="Typed into selector.",
         )
 
     @QtCore.Slot(int)
     def bot_web_scroll(self, delta_y: int) -> None:
-        manager = self._resolve_web_manager()
-        if manager is None:
-            payload = {"ok": False, "error": "Embedded web manager is unavailable."}
-            self._set_bot_action_result("web_scroll", payload)
-            self.status_label.setText("Bot action failed: web manager unavailable.")
-            return
-        try:
-            payload = manager.scroll_by(delta_y=int(delta_y))
-        except Exception as exc:
-            payload = {"ok": False, "error": str(exc)}
-        self._set_bot_action_result("web_scroll", payload)
-        self.status_label.setText(
-            "Scrolled page." if payload.get("ok") else "Bot action failed."
+        self._run_web_manager_bot_action(
+            "web_scroll",
+            lambda manager: manager.scroll_by(delta_y=int(delta_y)),
+            ok_status="Scrolled page.",
         )
 
     @QtCore.Slot()
     def bot_web_find_forms(self) -> None:
-        manager = self._resolve_web_manager()
-        if manager is None:
-            payload = {"ok": False, "error": "Embedded web manager is unavailable."}
-            self._set_bot_action_result("web_find_forms", payload)
-            self.status_label.setText("Bot action failed: web manager unavailable.")
-            return
-        try:
-            payload = manager.find_forms()
-        except Exception as exc:
-            payload = {"ok": False, "error": str(exc)}
-        self._set_bot_action_result("web_find_forms", payload)
-        self.status_label.setText(
-            "Inspected forms." if payload.get("ok") else "Bot action failed."
+        self._run_web_manager_bot_action(
+            "web_find_forms",
+            lambda manager: manager.find_forms(),
+            ok_status="Inspected forms.",
         )
 
     @QtCore.Slot()
     def bot_web_save_current(self) -> None:
-        manager = self._resolve_web_manager()
-        if manager is None:
-            payload = {"ok": False, "error": "Embedded web manager is unavailable."}
-            self._set_bot_action_result("web_save_current", payload)
-            self.status_label.setText("Bot action failed: web manager unavailable.")
-            return
-        try:
-            payload = manager.save_current_page()
-        except Exception as exc:
-            payload = {"ok": False, "error": str(exc)}
-        self._set_bot_action_result("web_save_current", payload)
+        payload = self._run_web_manager_bot_action(
+            "web_save_current",
+            lambda manager: manager.save_current_page(),
+            ok_status="",
+        )
         if payload.get("ok"):
             if payload.get("queued"):
                 self.status_label.setText("Saving web content in background...")
@@ -940,7 +900,8 @@ class AIChatViewerCitationsMixin:
                     else "Saved web content."
                 )
             return
-        self.status_label.setText("Bot action failed.")
+        if payload.get("error") != "Embedded web manager is unavailable.":
+            self.status_label.setText("Bot action failed.")
 
     @QtCore.Slot(int)
     def bot_set_frame(self, frame_index: int) -> None:

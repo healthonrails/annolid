@@ -284,8 +284,9 @@ class GuiWebRunStepsTool(FunctionTool):
     def description(self) -> str:
         return (
             "Run a sequence of embedded web actions for browser automation. "
-            "Supported actions: open_url, open_in_browser, get_text, click, type, "
-            "scroll, find_forms, capture_screenshot, describe_view, wait."
+            "Supported actions: open_url, open_in_browser, get_text, get_state, "
+            "click, type, scroll, find_forms, capture_screenshot, describe_view, "
+            "save_current, wait_for_load, wait."
         )
 
     @property

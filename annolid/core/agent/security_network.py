@@ -452,10 +452,20 @@ def contains_private_url_target(text: str) -> tuple[bool, str]:
 async def guard_public_httpx_request(request: object) -> None:
     """Reject an httpx request before it follows an unsafe redirect target."""
     url = str(getattr(request, "url", "") or "")
+    extensions = getattr(request, "extensions", None)
+    if isinstance(extensions, dict):
+        cached = extensions.get(_VALIDATED_TARGET_EXT_KEY)
+        if (
+            isinstance(cached, tuple)
+            and len(cached) == 2
+            and cached[0] == url
+            and isinstance(cached[1], tuple)
+            and cached[1]
+        ):
+            return
     ok, error, resolved_ips = await asyncio.to_thread(resolve_public_url_target, url)
     if not ok:
         raise ValueError(f"Blocked private or internal request target: {error}")
-    extensions = getattr(request, "extensions", None)
     if isinstance(extensions, dict) and resolved_ips:
         extensions[_VALIDATED_TARGET_EXT_KEY] = (url, resolved_ips)
 

@@ -1174,18 +1174,26 @@ class MenuViewAnalysisMixin:
             )
 
     def _open_help_url(self, url: str) -> None:
-        if not url:
+        target = str(url or "").strip()
+        if not target:
+            return
+        from annolid.gui.widgets.web_viewer_helpers import (
+            _is_safe_external_browser_url,
+        )
+
+        if not _is_safe_external_browser_url(target, allow_local_docs=False):
+            logger.warning("Blocked unsafe help URL: %s", target)
             return
         try:
-            ok = QtGui.QDesktopServices.openUrl(QtCore.QUrl(url))
+            ok = QtGui.QDesktopServices.openUrl(QtCore.QUrl(target))
             if ok:
                 return
         except Exception as exc:
-            logger.debug("QDesktopServices.openUrl failed for %s: %s", url, exc)
+            logger.debug("QDesktopServices.openUrl failed for %s: %s", target, exc)
         try:
-            webbrowser.open(url)
+            webbrowser.open(target)
         except Exception as exc:
-            logger.debug("webbrowser.open fallback failed for %s: %s", url, exc)
+            logger.debug("webbrowser.open fallback failed for %s: %s", target, exc)
 
     def _resolve_auto_update_runtime_options(self) -> tuple[str, float, bool]:
         return resolve_update_runtime_options(

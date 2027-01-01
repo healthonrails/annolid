@@ -16,12 +16,11 @@ from typing import Any, Dict, Optional
 from qtpy import QtCore
 
 from annolid.gui.widgets.web_viewer_helpers import (
-    _MAX_CONTEXT_MENU_IMAGE_BYTES,
+    _build_unique_output_path,
+    _fetch_remote_context_image,
     _is_exact_pmc_host,
-    _write_private_web_image,
 )
 from annolid.utils.safe_http import (
-    build_http_request,
     is_blocked_ip,
     normalize_ip,
     parse_ip_literal,
@@ -271,14 +270,12 @@ class _SavePdfTask(QtCore.QRunnable):
 
     @staticmethod
     def _unique_path(path: Path) -> Path:
-        if not path.exists():
-            return path
-        stem, suffix = path.stem, path.suffix
-        for idx in range(2, 1000):
-            candidate = path.with_name(f"{stem}_{idx}{suffix}")
-            if not candidate.exists():
-                return candidate
-        return path
+        return _build_unique_output_path(
+            path.parent,
+            path.stem,
+            path.suffix,
+            default_stem="download",
+        )
 
     @staticmethod
     def _is_pmc_host(parsed: urllib.parse.ParseResult) -> bool:
@@ -328,14 +325,27 @@ class _SavePdfTask(QtCore.QRunnable):
     def _looks_like_pdf_file(path: Path, content_type: str) -> bool:
         try:
             with path.open("rb") as handle:
-                header_bytes = handle.read(5)
-                if header_bytes == b"%PDF-":
-                    return True
-                preview = header_bytes + handle.read(251)
+                preview = handle.read(256)
         except Exception:
             return False
+        stripped = preview.lstrip(b"\xef\xbb\xbf \t\r\n")
+        if stripped.startswith(b"%PDF-"):
+            return True
         ctype = str(content_type or "").lower()
         return "application/pdf" in ctype and b"%PDF-" in preview
+
+    @staticmethod
+    def _chunk_is_obviously_non_pdf(chunk: bytes, content_type: str) -> bool:
+        stripped = chunk.lstrip(b"\xef\xbb\xbf \t\r\n")
+        if not stripped:
+            return False
+        if b"%PDF-" in stripped[:256]:
+            return False
+        lowered_head = stripped[:64].lower()
+        ctype = str(content_type or "").lower()
+        return ctype.startswith("text/html") or lowered_head.startswith(
+            (b"<!doctype html", b"<html", b"<?xml")
+        )
 
     @staticmethod
     def _extract_pmc_pow_params(html_text: str) -> dict[str, object]:
@@ -438,6 +448,143 @@ class _SavePdfTask(QtCore.QRunnable):
                 with contextlib.suppress(OSError):
                     temp_path.unlink(missing_ok=True)
 
+    def _download_with_pmc_pow_stdlib(
+        self,
+        *,
+        candidate_url: str,
+        source_url: str,
+        output_path: Path,
+        headers: dict[str, str],
+        max_challenge_html_bytes: int,
+    ) -> tuple[bool, str]:
+        """Stdlib IP-pinned PMC PoW fallback when optional ``httpx`` is unavailable."""
+        temp_path: Optional[Path] = None
+        try:
+            init_req = urllib.request.Request(  # noqa: S310 - validated by caller & safe_urlopen
+                candidate_url,
+                headers=dict(headers),
+                method="GET",
+            )
+            with safe_urlopen(
+                init_req,
+                timeout=60,
+                allow_private=False,
+                max_redirects=5,
+                urlopen_func=urllib.request.urlopen,
+            ) as initial:
+                content_type = str(initial.headers.get("Content-Type") or "").lower()
+                if content_type.startswith("application/pdf"):
+                    declared = _parse_content_length(initial.headers)
+                    if declared is not None and declared > self.max_bytes:
+                        raise ValueError(
+                            f"PDF is too large ({declared} bytes). Max is {self.max_bytes} bytes."
+                        )
+                    self._stream_urllib_pdf_atomically(
+                        initial, output_path=output_path, content_type=content_type
+                    )
+                    return True, ""
+                initial_bytes = read_bounded(
+                    initial,
+                    max_challenge_html_bytes,
+                    label="PMC challenge page",
+                )
+            initial_text = initial_bytes.decode("utf-8", errors="replace")
+            params = self._extract_pmc_pow_params(initial_text)
+            if not params:
+                return (
+                    False,
+                    "Failed to save PDF: no PMC challenge parameters found.",
+                )
+            challenge = str(params.get("challenge") or "").strip()
+            difficulty = int(params.get("difficulty") or 4)
+            cookie_name = str(params.get("cookie_name") or "").strip()
+            if not challenge or not cookie_name or difficulty > 6:
+                return (
+                    False,
+                    "Failed to save PDF: invalid PMC challenge parameters.",
+                )
+            nonce = self._solve_pmc_pow_nonce(challenge, difficulty)
+            solved_headers = dict(headers)
+            solved_headers["Cookie"] = f"{cookie_name}={challenge},{nonce}"
+            pdf_req = urllib.request.Request(  # noqa: S310 - validated by caller & safe_urlopen
+                candidate_url,
+                headers=solved_headers,
+                method="GET",
+            )
+            with safe_urlopen(
+                pdf_req,
+                timeout=60,
+                allow_private=False,
+                max_redirects=5,
+                urlopen_func=urllib.request.urlopen,
+            ) as response:
+                ctype = str(response.headers.get("Content-Type") or "").lower()
+                if not ctype.startswith("application/pdf"):
+                    return (
+                        False,
+                        f"Failed to save PDF: content-type '{ctype or 'unknown'}' not allowed",
+                    )
+                self._stream_urllib_pdf_atomically(
+                    response, output_path=output_path, content_type=ctype
+                )
+            return True, ""
+        except Exception as exc:
+            with contextlib.suppress(OSError):
+                if temp_path is not None and temp_path.exists():
+                    temp_path.unlink()
+            return False, f"Failed to save PDF: {exc}"
+
+    def _stream_urllib_pdf_atomically(
+        self,
+        response: Any,
+        *,
+        output_path: Path,
+        content_type: str,
+    ) -> None:
+        declared_length = _parse_content_length(getattr(response, "headers", None))
+        if declared_length is not None and declared_length > self.max_bytes:
+            raise ValueError(
+                f"PDF is too large ({declared_length} bytes). Max is {self.max_bytes} bytes."
+            )
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        temp_path: Optional[Path] = None
+        try:
+            temp_handle = tempfile.NamedTemporaryFile(
+                mode="wb",
+                delete=False,
+                dir=output_path.parent,
+                prefix=f".{output_path.name}.",
+                suffix=".part",
+            )
+            temp_path = Path(temp_handle.name)
+            size = 0
+            checked_header = False
+            with temp_handle as handle:
+                while True:
+                    chunk = response.read(8192)
+                    if not chunk:
+                        break
+                    if not checked_header:
+                        checked_header = True
+                        if self._chunk_is_obviously_non_pdf(chunk, content_type):
+                            raise ValueError("Downloaded file is not a valid PDF.")
+                    size += len(chunk)
+                    if size > self.max_bytes:
+                        raise ValueError(
+                            f"PDF is too large ({size} bytes). Max is {self.max_bytes} bytes."
+                        )
+                    handle.write(chunk)
+                handle.flush()
+                os.fsync(handle.fileno())
+            if size == 0 or not self._looks_like_pdf_file(temp_path, content_type):
+                raise ValueError("Downloaded file is not a valid PDF.")
+            os.replace(temp_path, output_path)
+            temp_path = None
+        finally:
+            if temp_path is not None:
+                with contextlib.suppress(OSError):
+                    temp_path.unlink(missing_ok=True)
+
     def _download_with_pmc_pow(
         self,
         *,
@@ -450,11 +597,6 @@ class _SavePdfTask(QtCore.QRunnable):
             return False, "Failed to save PDF: unsupported PMC host."
         host = str(parsed.hostname or "").strip().lower().rstrip(".")
 
-        try:
-            import httpx
-        except Exception as exc:
-            return False, f"Failed to save PDF: {exc}"
-
         headers = {
             "User-Agent": (
                 "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -465,6 +607,20 @@ class _SavePdfTask(QtCore.QRunnable):
             "Accept-Language": "en-US,en;q=0.9",
             "Referer": source_url,
         }
+        max_challenge_html_bytes = 2 * 1024 * 1024
+
+        try:
+            import httpx
+        except ImportError:
+            return self._download_with_pmc_pow_stdlib(
+                candidate_url=candidate_url,
+                source_url=source_url,
+                output_path=output_path,
+                headers=headers,
+                max_challenge_html_bytes=max_challenge_html_bytes,
+            )
+        except Exception as exc:
+            return False, f"Failed to save PDF: {exc}"
 
         def _guard_pmc_request(request: object) -> None:
             req_url = str(getattr(request, "url", "") or "")
@@ -489,7 +645,6 @@ class _SavePdfTask(QtCore.QRunnable):
         if pinned_transport is not None:
             client_kwargs["transport"] = pinned_transport
 
-        max_challenge_html_bytes = 2 * 1024 * 1024
         client_entered = False
         try:
             with httpx.Client(**client_kwargs) as client:
@@ -665,10 +820,19 @@ class _SavePdfTask(QtCore.QRunnable):
                         )
                         temp_path = Path(temp_handle.name)
                         with temp_handle as handle:
+                            checked_header = False
                             while True:
                                 chunk = response.read(8192)
                                 if not chunk:
                                     break
+                                if not checked_header:
+                                    checked_header = True
+                                    if self._chunk_is_obviously_non_pdf(
+                                        chunk, content_type
+                                    ):
+                                        raise ValueError(
+                                            "Downloaded file is not a valid PDF."
+                                        )
                                 size += len(chunk)
                                 if size > self.max_bytes:
                                     raise ValueError(
@@ -740,6 +904,7 @@ class _SavePdfTask(QtCore.QRunnable):
             QtCore.Q_ARG(str, saved_path),
             QtCore.Q_ARG(str, message),
             QtCore.Q_ARG(str, error),
+            QtCore.Q_ARG(str, self.download_url),
         )
 
 
@@ -759,46 +924,10 @@ class _FetchContextImageTask(QtCore.QRunnable):
         self.source_url = str(source_url or "").strip()
 
     def run(self) -> None:  # pragma: no cover - network + filesystem
-        image_path = ""
-        error = ""
-        try:
-            req = build_http_request(
-                self.image_src,
-                headers={
-                    "User-Agent": (
-                        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-                        "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-                    )
-                },
-                allow_private=False,
-            )
-            with safe_urlopen(
-                req,
-                timeout=30,
-                allow_private=False,
-                urlopen_func=urllib.request.urlopen,
-            ) as response:
-                content_type = (
-                    str(response.headers.get("content-type") or "")
-                    .split(";", 1)[0]
-                    .strip()
-                    .lower()
-                )
-                raw = read_bounded(
-                    response,
-                    _MAX_CONTEXT_MENU_IMAGE_BYTES,
-                    label="Selected image",
-                )
-            if not raw:
-                error = "Selected image URL returned no data."
-            elif content_type and not content_type.startswith("image/"):
-                error = "Selected URL did not return an image."
-            else:
-                image_path, error = _write_private_web_image(raw, content_type)
-        except ValueError as exc:
-            error = str(exc)
-        except Exception as exc:
-            error = f"Failed to fetch selected image: {exc}"
+        image_path, error = _fetch_remote_context_image(
+            self.image_src,
+            urlopen_func=urllib.request.urlopen,
+        )
 
         _safe_invoke_widget(
             self.widget,
@@ -983,3 +1112,12 @@ class _WebSpeakTask(QtCore.QRunnable):
         if current:
             chunks.append(" ".join(current))
         return [c for c in chunks if c.strip()]
+
+
+__all__ = [
+    "_FetchContextImageTask",
+    "_SavePdfTask",
+    "_SpeakToken",
+    "_WebSpeakTask",
+    "_build_pinned_sync_httpx_transport",
+]

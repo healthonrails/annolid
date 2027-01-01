@@ -1482,3 +1482,670 @@ def test_mcp_tool_wrapper_timeout_html_script_strip_and_dns_url_validation(
     assert _validate_mcp_server_url("https://rebind.example/mcp") == ""
     err = _validate_mcp_server_url("https://rebind.example/mcp", resolve_dns=True)
     assert "blocked private or internal" in err.lower()
+
+
+# ---------------------------------------------------------------------------
+# 7. Web Viewer Decomposition, UX, Leak & Safety Regressions
+# ---------------------------------------------------------------------------
+
+
+def test_web_viewer_dom_scripts_cover_aria_select_disabled_and_scan_budget() -> None:
+    from annolid.gui.widgets.web_viewer_dom import (
+        build_click_script,
+        build_context_menu_hit_test_script,
+        build_find_forms_script,
+        build_page_text_script,
+        build_scroll_script,
+        build_type_script,
+    )
+
+    page_js = build_page_text_script(1000)
+    assert "pendingIdx" in page_js
+    assert "searchbox" in page_js
+    assert "aria-label" in page_js
+    assert "selectedOptions" in page_js
+    assert "hitBudget" in page_js
+
+    click_js = build_click_script("42")
+    assert "aria-disabled" in click_js
+    assert "Element is disabled" in click_js
+
+    type_js = build_type_script("#country", "Canada", submit=True)
+    assert "HTMLSelectElement" in type_js
+    assert "Element is disabled" in type_js
+
+    assert "window.scrollBy(0, deltaY)" in build_scroll_script(250)
+    assert "document.forms" in build_find_forms_script()
+    hit_js = build_context_menu_hit_test_script(
+        10, 20, max_image_pixels=1024, max_data_url_chars=4096
+    )
+    assert "elementFromPoint" in hit_js
+
+
+def test_web_viewer_url_normalization_navigation_guard_and_null_byte_safety() -> None:
+    from annolid.gui.widgets.web_viewer_helpers import _resolve_existing_local_file
+
+    assert _resolve_existing_local_file("bad\x00path") is None
+
+    status_messages: list[str] = []
+    set_urls: list[str] = []
+
+    class _FakeLineEdit:
+        def __init__(self) -> None:
+            self.value = ""
+
+        def setText(self, text: str) -> None:
+            self.value = text
+
+    class _FakeWebView:
+        def setUrl(self, qurl) -> None:
+            set_urls.append(qurl.toString())
+
+    class _Signal:
+        @staticmethod
+        def emit(msg: str) -> None:
+            status_messages.append(msg)
+
+    class _FakeViewer:
+        _web_view = _FakeWebView()
+        _current_url = ""
+        _source_url = ""
+        url_edit = _FakeLineEdit()
+        status_changed = _Signal()
+
+        def _normalize_url(self, url: str):
+            return WebViewerWidget._normalize_url(self, url)
+
+        def _update_security_indicator(self, _url: str) -> None:
+            return None
+
+        def _update_nav_buttons(self) -> None:
+            return None
+
+    viewer = _FakeViewer()
+    assert viewer._normalize_url("about:blank").toString() == "about:blank"
+    assert viewer._normalize_url("https://").isEmpty() is True
+    assert viewer._normalize_url("bad\x00path").isEmpty() is True
+
+    # Cloud metadata targets must be blocked before mutating URL bar or calling setUrl.
+    assert (
+        WebViewerWidget.load_url(viewer, "http://169.254.169.254/latest/meta-data/")
+        is False
+    )
+    assert viewer._current_url == ""
+    assert viewer.url_edit.value == ""
+    assert set_urls == []
+    assert any("Blocked unsafe" in msg for msg in status_messages)
+
+    # about:blank loads cleanly.
+    assert WebViewerWidget.load_url(viewer, "about:blank") is True
+    assert set_urls == ["about:blank"]
+
+
+def test_web_viewer_pdf_save_cache_attribution_signal_guard_and_fast_fail(
+    tmp_path: Path,
+) -> None:
+    from annolid.gui.widgets.web_viewer_helpers import _build_unique_output_path
+    from annolid.gui.widgets.web_viewer_tasks import _SavePdfTask
+
+    # 1. PDF cache is keyed by the original download_url even if user navigated away.
+    messages: list[str] = []
+
+    class _Signal:
+        @staticmethod
+        def emit(msg: str) -> None:
+            messages.append(msg)
+
+    class _Button:
+        def __init__(self) -> None:
+            self.enabled = False
+
+        def setEnabled(self, value: bool) -> None:
+            self.enabled = value
+
+    class _FakeViewer:
+        _save_in_progress = True
+        _pending_save_download_url = "https://arxiv.org/pdf/2501.00001.pdf"
+        _saved_pdf_by_url: dict[str, str] = {}
+        _last_saved_path = ""
+        _last_saved_kind = ""
+        _current_url = "https://example.org/other-page"
+        save_pdf_button = _Button()
+        status_changed = _Signal()
+
+        def _current_target_url(self) -> str:
+            return self._current_url
+
+        @staticmethod
+        def _resolve_pdf_download_url(url: str) -> str:
+            return _resolve_pdf_download_url(url)
+
+        @staticmethod
+        def window():
+            return None
+
+    viewer = _FakeViewer()
+    saved_pdf = tmp_path / "2501.00001.pdf"
+    saved_pdf.write_bytes(b"%PDF-1.7 demo")
+    WebViewerWidget._on_pdf_saved_from_web(
+        viewer,
+        str(saved_pdf),
+        "Saved PDF: 2501.00001.pdf",
+        "",
+        "https://arxiv.org/pdf/2501.00001.pdf",
+    )
+    assert viewer._save_in_progress is False
+    assert viewer._pending_save_download_url == ""
+    assert viewer.save_pdf_button.enabled is True
+    assert viewer._saved_pdf_by_url == {
+        "https://arxiv.org/pdf/2501.00001.pdf": str(saved_pdf)
+    }
+    assert "https://example.org/other-page" not in viewer._saved_pdf_by_url
+
+    # 2. _try_save_pdf_from_viewer returns None instead of deadlocking when pdfPrintingFinished is absent.
+    class _PageNoSignal:
+        def printToPdf(self, _path: str) -> None:
+            raise AssertionError("printToPdf must not run without pdfPrintingFinished")
+
+    class _ViewNoSignal:
+        @staticmethod
+        def page():
+            return _PageNoSignal()
+
+    class _ViewerNoSignal:
+        _web_view = _ViewNoSignal()
+        _save_in_progress = False
+
+        @staticmethod
+        def _is_inline_pdf_context() -> bool:
+            return True
+
+    no_sig = _ViewerNoSignal()
+    assert (
+        WebViewerWidget._try_save_pdf_from_viewer(
+            no_sig,
+            source_url="https://example.org/a.pdf",
+            download_url="https://example.org/a.pdf",
+        )
+        is None
+    )
+    assert no_sig._save_in_progress is False
+
+    # 3. BOM-prefixed PDF header & early HTML chunk rejection.
+    bom_pdf = tmp_path / "bom.pdf"
+    bom_pdf.write_bytes(b"\xef\xbb\xbf  %PDF-1.5\n")
+    assert (
+        _SavePdfTask._looks_like_pdf_file(bom_pdf, "application/octet-stream") is True
+    )
+    assert (
+        _SavePdfTask._chunk_is_obviously_non_pdf(b"<!DOCTYPE html><html>", "text/html")
+        is True
+    )
+    assert (
+        _SavePdfTask._chunk_is_obviously_non_pdf(b"%PDF-1.7 binary", "application/pdf")
+        is False
+    )
+
+    # 4. Unique output path never collides or overwrites.
+    first = _build_unique_output_path(tmp_path, "paper", ".pdf")
+    first.write_bytes(b"1")
+    second = _build_unique_output_path(tmp_path, "paper", ".pdf")
+    assert second != first
+    assert second.name == "paper_2.pdf"
+
+
+def test_web_viewer_ux_load_progress_find_bar_and_markdown_dark_mode(
+    tmp_path: Path,
+) -> None:
+    from annolid.gui.widgets.web_viewer_helpers import _build_local_markdown_view_html
+
+    # Markdown view supports dark color scheme cleanly.
+    md = tmp_path / "guide.md"
+    md.write_text("# Dark Ready\n\nBody text.\n", encoding="utf-8")
+    rendered = _build_local_markdown_view_html(
+        source_path=md, markdown_text=md.read_text(encoding="utf-8")
+    )
+    assert "color-scheme: light dark" in rendered
+    assert "@media (prefers-color-scheme: dark)" in rendered
+
+    # Load progress, Stop/Reload toggle, and Find bar state transitions.
+    found_queries: list[tuple[str, object]] = []
+    stopped: list[bool] = []
+    statuses: list[str] = []
+
+    class _FakeProgressBar:
+        def __init__(self) -> None:
+            self.value = 0
+            self.visible = False
+
+        def setValue(self, v: int) -> None:
+            self.value = v
+
+        def setVisible(self, flag: bool) -> None:
+            self.visible = flag
+
+    class _FakeFindInput:
+        def __init__(self, text: str = "") -> None:
+            self._text = text
+            self.focused = False
+
+        def text(self) -> str:
+            return self._text
+
+        def setFocus(self) -> None:
+            self.focused = True
+
+        def selectAll(self) -> None:
+            return None
+
+    class _FakeFindBar:
+        def __init__(self) -> None:
+            self._visible = False
+
+        def setVisible(self, flag: bool) -> None:
+            self._visible = flag
+
+        def isVisible(self) -> bool:
+            return self._visible
+
+    class _FakeWebView:
+        def stop(self) -> None:
+            stopped.append(True)
+
+        def findText(self, query: str, *args) -> None:
+            found_queries.append((query, args))
+
+        def setFocus(self) -> None:
+            return None
+
+        def page(self):
+            return types.SimpleNamespace(title=lambda: "Example")
+
+        def url(self):
+            return types.SimpleNamespace(toString=lambda: "https://example.org")
+
+    class _Signal:
+        @staticmethod
+        def emit(msg: str) -> None:
+            statuses.append(msg)
+
+    class _FakeViewer:
+        _web_view = _FakeWebView()
+        _current_url = "https://example.org"
+        _source_url = ""
+        _is_loading = False
+        _load_progress = 0
+        _save_in_progress = False
+        _last_saved_path = ""
+        _last_saved_kind = ""
+        load_progress_bar = _FakeProgressBar()
+        find_bar = _FakeFindBar()
+        find_input = _FakeFindInput("annolid")
+        status_changed = _Signal()
+
+        def _update_reload_button_state(self) -> None:
+            return None
+
+        def _update_nav_buttons(self) -> None:
+            return None
+
+        def _is_saveable_pdf_url(self, _url: str) -> bool:
+            return False
+
+        def _hide_find_bar(self) -> None:
+            WebViewerWidget._hide_find_bar(self)
+
+        def _stop_loading(self) -> None:
+            WebViewerWidget._stop_loading(self)
+
+    v = _FakeViewer()
+    WebViewerWidget._on_load_progress(v, 45)
+    assert v._is_loading is True
+    assert v._load_progress == 45
+    assert v.load_progress_bar.visible is True
+    state = WebViewerWidget.get_state(v)
+    assert state["loading"] is True
+    assert state["load_progress"] == 45
+
+    # Esc closes Find bar first if open, otherwise stops page load.
+    WebViewerWidget._show_find_bar(v)
+    assert v.find_bar.isVisible() is True
+    WebViewerWidget._find_in_page(v, backward=False)
+    assert found_queries[-1][0] == "annolid"
+
+    WebViewerWidget._handle_escape_shortcut(v)
+    assert v.find_bar.isVisible() is False
+    assert stopped == []
+
+    WebViewerWidget._handle_escape_shortcut(v)
+    assert stopped == [True]
+    assert v._is_loading is False
+
+
+def test_web_manager_shutdown_and_ephemeral_profile_cache_cap() -> None:
+    configured: list[tuple[str, object]] = []
+
+    class _FakeProfileWithCap:
+        NoPersistentCookies = "no-cookies"
+        MemoryHttpCache = "mem-cache"
+
+        def setPersistentCookiesPolicy(self, policy) -> None:
+            configured.append(("cookies", policy))
+
+        def setHttpCacheType(self, kind) -> None:
+            configured.append(("cache", kind))
+
+        def setHttpCacheMaximumSize(self, size: int) -> None:
+            configured.append(("max_size", size))
+
+    profile = create_ephemeral_web_profile(
+        types.SimpleNamespace(QWebEngineProfile=_FakeProfileWithCap)
+    )
+    assert isinstance(profile, _FakeProfileWithCap)
+    assert any(k == "max_size" and v > 0 for k, v in configured)
+
+    events: list[str] = []
+
+    class _FakeViewer:
+        def close(self) -> None:
+            events.append("close")
+
+    class _FakeStack:
+        def removeWidget(self, _widget) -> None:
+            events.append("removeWidget")
+
+    manager = WebManager.__new__(WebManager)
+    manager.viewer_stack = _FakeStack()
+    manager.web_viewer = _FakeViewer()
+    manager.shutdown()
+    assert manager.web_viewer is None
+    assert events == ["removeWidget", "close"]
+    idle_state = manager.get_web_state()
+    assert idle_state["loading"] is False
+    assert idle_state["load_progress"] == 0
+
+
+def test_mcp_browser_scroll_zero_image_metadata_and_single_snapshot_eval(
+    monkeypatch,
+) -> None:
+    from annolid.core.agent.tools.mcp_browser import (
+        McpBrowserScrollTool,
+        McpBrowserTool,
+        _call_mcp_tool,
+    )
+
+    class _FakeTextContent:
+        def __init__(self, text: str) -> None:
+            self.text = text
+
+    class _FakeImageContent:
+        def __init__(self, mimeType: str = "image/png", data: str = "AAAA") -> None:
+            self.mimeType = mimeType
+            self.data = data
+
+    monkeypatch.setitem(
+        sys.modules,
+        "mcp",
+        types.SimpleNamespace(
+            types=types.SimpleNamespace(
+                TextContent=_FakeTextContent,
+                ImageContent=_FakeImageContent,
+            )
+        ),
+    )
+
+    # 1. delta_y=0 is a clean no-op and never starts/calls a session.
+    scroll_zero = json.loads(asyncio.run(McpBrowserScrollTool().execute(delta_y=0)))
+    assert scroll_zero["ok"] is True
+    assert scroll_zero["delta_y"] == 0
+
+    # 2. ImageContent blocks surface metadata without raw base64 bloat, and snapshot runs evaluate once.
+    class _Session:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        async def list_tools(self):
+            return types.SimpleNamespace(
+                tools=[types.SimpleNamespace(name="browser_evaluate")]
+            )
+
+        async def call_tool(self, name: str, args: dict):
+            del args
+            self.calls.append(name)
+            if name == "browser_evaluate":
+                return types.SimpleNamespace(
+                    content=[_FakeTextContent('"https://example.org"')]
+                )
+            if name == "browser_take_screenshot":
+                return types.SimpleNamespace(
+                    content=[_FakeImageContent("image/png", "HUGE_BASE64_PAYLOAD")]
+                )
+            return types.SimpleNamespace(
+                content=[_FakeTextContent("Page snapshot text")]
+            )
+
+    sess = _Session()
+    snap = asyncio.run(_call_mcp_tool(sess, "browser_snapshot"))
+    assert snap["ok"] is True
+    # Snapshot without filename checks live URL after capture (catches mid-flight redirects in 1 RPC).
+    assert sess.calls == ["browser_snapshot", "browser_evaluate"]
+    assert snap["message"].count(UNTRUSTED_WEB_CONTENT_BANNER) == 1
+
+    shot = asyncio.run(_call_mcp_tool(sess, "browser_take_screenshot"))
+    assert shot["ok"] is True
+    assert shot["image_count"] == 1
+    assert shot["image_mime_types"] == ["image/png"]
+    assert "HUGE_BASE64_PAYLOAD" not in json.dumps(shot)
+
+    # 3. Failed unified navigate does not include a misleading url field.
+    failed_nav = json.loads(
+        asyncio.run(
+            McpBrowserTool().execute(action="navigate", url="file:///etc/hosts")
+        )
+    )
+    assert failed_nav["ok"] is False
+    assert "url" not in failed_nav
+
+
+def test_tool_handlers_web_pdf_int_coercion_scoring_and_wait_for_load() -> None:
+    from annolid.core.agent.gui_backend.tool_handlers_web_pdf import (
+        pdf_find_sections,
+        pdf_get_text,
+        web_capture_screenshot,
+        web_describe_view,
+        web_get_dom_text,
+        web_scroll,
+    )
+
+    def _never_invoke(*_args, **_kwargs):
+        raise AssertionError("slot must not run on invalid int arguments")
+
+    assert (
+        web_get_dom_text(invoke_widget_json_slot=_never_invoke, max_chars="abc")["ok"]
+        is False
+    )
+    assert (
+        web_capture_screenshot(invoke_widget_json_slot=_never_invoke, max_width="wide")[
+            "ok"
+        ]
+        is False
+    )
+    assert (
+        web_describe_view(invoke_widget_json_slot=_never_invoke, max_width="bad")["ok"]
+        is False
+    )
+    assert (
+        web_scroll(invoke_widget_json_slot=_never_invoke, delta_y="down")["ok"] is False
+    )
+    assert (
+        pdf_get_text(invoke_widget_json_slot=_never_invoke, pages="two")["ok"] is False
+    )
+    assert (
+        pdf_find_sections(invoke_widget_json_slot=_never_invoke, max_pages="all")["ok"]
+        is False
+    )
+
+    # Structured extraction prefers highest-scoring multi-token / key:value line.
+    extracted = web_extract_structured(
+        get_state=lambda: {
+            "ok": True,
+            "has_page": True,
+            "title": "Weather",
+            "url": "https://example.org",
+        },
+        get_dom_text=lambda _n: {
+            "ok": True,
+            "text": ("Welcome to the wind station overview.\nWind Speed: 14 mph NW\n"),
+        },
+        fields=["wind speed"],
+    )
+    assert extracted["ok"] is True
+    assert extracted["fields"]["wind speed"] == "Wind Speed: 14 mph NW"
+
+    # web_run_steps supports get_state, save_current, and wait_for_load polling.
+    states = [
+        {"ok": True, "loading": True, "url": "https://example.org"},
+        {"ok": True, "loading": True, "url": "https://example.org"},
+        {"ok": True, "loading": False, "url": "https://example.org"},
+    ]
+    sleeps: list[int] = []
+
+    async def _sleep(ms: int) -> None:
+        sleeps.append(ms)
+
+    async def _open_url(url: str) -> dict:
+        return {"ok": True, "url": url}
+
+    res = asyncio.run(
+        web_run_steps(
+            steps=[
+                {"action": "wait_for_load", "wait_ms": 1000},
+                {"action": "get_state"},
+                {"action": "save_current"},
+            ],
+            stop_on_error=True,
+            max_steps=5,
+            open_url=_open_url,
+            open_in_browser=lambda u: {"ok": True, "url": u},
+            get_dom_text=lambda n: {"ok": True, "text": "", "max_chars": n},
+            click=lambda s: {"ok": True, "selector": s},
+            type_text=lambda s, t, sub: {"ok": True},
+            scroll=lambda d: {"ok": True, "delta_y": d},
+            find_forms=lambda: {"ok": True},
+            capture_screenshot=lambda w: {"ok": True},
+            describe_view=lambda w: {"ok": True},
+            get_state=lambda: states.pop(0) if len(states) > 1 else states[0],
+            save_current=lambda: {"ok": True, "kind": "html"},
+            sleep_ms=_sleep,
+        )
+    )
+    assert res["ok"] is True
+    assert sleeps == [100, 100]
+    assert res["results"][0]["result"]["loading"] is False
+    assert res["results"][1]["result"]["url"] == "https://example.org"
+    assert res["results"][2]["result"]["kind"] == "html"
+
+
+def test_playwright_host_closes_browser_when_new_page_fails_and_guard_uses_cached_ips(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    from annolid.core.agent.security_network import _VALIDATED_TARGET_EXT_KEY
+    from annolid.sim2real import playwright_host
+
+    # 1. guard_public_httpx_request skips redundant DNS resolution when extensions carry matching target.
+    dns_calls = 0
+
+    def _counting_resolve(url: str):
+        nonlocal dns_calls
+        dns_calls += 1
+        return True, "", ("93.184.216.34",)
+
+    monkeypatch.setattr(
+        "annolid.core.agent.security_network.resolve_public_url_target",
+        _counting_resolve,
+    )
+    req_cached = types.SimpleNamespace(
+        url="https://example.org/a",
+        extensions={
+            _VALIDATED_TARGET_EXT_KEY: ("https://example.org/a", ("93.184.216.34",))
+        },
+    )
+    asyncio.run(guard_public_httpx_request(req_cached))
+    assert dns_calls == 0
+
+    # Redirect changes request.url, so guard must re-resolve.
+    req_redirected = types.SimpleNamespace(
+        url="https://example.org/b",
+        extensions={
+            _VALIDATED_TARGET_EXT_KEY: ("https://example.org/a", ("93.184.216.34",))
+        },
+    )
+    asyncio.run(guard_public_httpx_request(req_redirected))
+    assert dns_calls == 1
+
+    # 2. capture_threejs_scenarios closes browser and server if browser.new_page() raises.
+    closed_events: list[str] = []
+
+    class _FakeBrowser:
+        def new_page(self, **_kwargs):
+            raise RuntimeError("new_page failed")
+
+        def close(self) -> None:
+            closed_events.append("browser.close")
+
+    class _FakePlaywrightCtx:
+        chromium = types.SimpleNamespace(launch=lambda **_kw: _FakeBrowser())
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+    class _FakeServer:
+        def shutdown(self) -> None:
+            closed_events.append("server.shutdown")
+
+        def server_close(self) -> None:
+            closed_events.append("server.server_close")
+
+    class _FakeThread:
+        def join(self, timeout=None) -> None:
+            del timeout
+            closed_events.append("thread.join")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "playwright",
+        types.SimpleNamespace(),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "playwright.sync_api",
+        types.SimpleNamespace(sync_playwright=lambda: _FakePlaywrightCtx()),
+    )
+
+    with pytest.raises(RuntimeError, match="new_page failed"):
+        playwright_host.capture_threejs_scenarios(
+            root_dir=tmp_path,
+            scene_name="scene.html",
+            scenarios=["s1"],
+            frames_per_scenario=1,
+            width=320,
+            height=240,
+            build_query=lambda _i, _s: {},
+            on_frame=lambda _f: None,
+            server_factory=lambda: (
+                _FakeServer(),
+                "http://127.0.0.1:9999",
+                _FakeThread(),
+            ),  # type: ignore[return-value]
+        )
+
+    assert closed_events == [
+        "browser.close",
+        "server.shutdown",
+        "server.server_close",
+        "thread.join",
+    ]

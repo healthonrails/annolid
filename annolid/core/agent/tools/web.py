@@ -14,7 +14,9 @@ from threading import Lock
 from typing import Any, ClassVar
 
 from annolid.core.agent.security_network import (
+    _VALIDATED_TARGET_EXT_KEY,
     public_httpx_client_kwargs,
+    resolve_public_url_target,
     validate_http_url_shape,
     validate_public_url_target,
 )
@@ -45,6 +47,26 @@ def _clean_tool_url(url: object) -> str:
 
 def _validate_public_web_url(url: str) -> tuple[bool, str]:
     return validate_public_url_target(url)
+
+
+def _resolve_public_web_url(url: str) -> tuple[bool, str, tuple[str, ...]]:
+    if _validate_public_web_url is validate_public_url_target:
+        return resolve_public_url_target(url)
+    ok, err = _validate_public_web_url(url)
+    return ok, err, ()
+
+
+def _stream_extensions_for_client(
+    client: Any,
+    url: str,
+    resolved_ips: tuple[str, ...],
+) -> dict[str, Any]:
+    if not resolved_ips:
+        return {}
+    module_name = str(getattr(type(client), "__module__", "") or "")
+    if not module_name.startswith("httpx"):
+        return {}
+    return {"extensions": {_VALIDATED_TARGET_EXT_KEY: (url, resolved_ips)}}
 
 
 class WebSearchTool(FunctionTool):
@@ -543,7 +565,9 @@ class WebFetchTool(FunctionTool):
     ) -> str:
         del kwargs
         clean_url = _clean_tool_url(url)
-        ok, err = await asyncio.to_thread(_validate_public_web_url, clean_url)
+        ok, err, resolved_ips = await asyncio.to_thread(
+            _resolve_public_web_url, clean_url
+        )
         if not ok:
             return json.dumps({"error": f"URL validation failed: {err}"})
 
@@ -578,6 +602,7 @@ class WebFetchTool(FunctionTool):
                         "Accept": self._FETCH_ACCEPT,
                         "Accept-Language": "en-US,en;q=0.9",
                     },
+                    **_stream_extensions_for_client(client, clean_url, resolved_ips),
                 ) as response:
                     final_url = str(response.url)
                     if final_url != clean_url:
@@ -722,7 +747,9 @@ class DownloadUrlTool(FunctionTool):
     ) -> str:
         del kwargs
         clean_url = _clean_tool_url(url)
-        ok, err = await asyncio.to_thread(_validate_public_web_url, clean_url)
+        ok, err, resolved_ips = await asyncio.to_thread(
+            _resolve_public_web_url, clean_url
+        )
         if not ok:
             return json.dumps({"error": f"URL validation failed: {err}"})
 
@@ -789,6 +816,7 @@ class DownloadUrlTool(FunctionTool):
                     "GET",
                     clean_url,
                     headers=headers,
+                    **_stream_extensions_for_client(client, clean_url, resolved_ips),
                 ) as response:
                     status_code = int(response.status_code)
                     final_url = str(response.url)

@@ -12,6 +12,7 @@ from qtpy import QtCore
 logger = logging.getLogger(__name__)
 
 _JS_JSON_ENVELOPE_PREFIX = "__annolid_json__:"
+_EPHEMERAL_HTTP_CACHE_MAX_BYTES = 50 * 1024 * 1024
 
 
 def wrap_js_expression_as_json(expression: str) -> str:
@@ -125,6 +126,9 @@ def create_ephemeral_web_profile(
         cache_kind = getattr(profile_cls, "MemoryHttpCache", None)
         if cache_kind is not None:
             profile.setHttpCacheType(cache_kind)
+        set_cache_max = getattr(profile, "setHttpCacheMaximumSize", None)
+        if callable(set_cache_max):
+            set_cache_max(_EPHEMERAL_HTTP_CACHE_MAX_BYTES)
         return profile
     except Exception:
         return None
@@ -188,3 +192,13 @@ def release_webengine_view(
     if profile is not None and page is None:
         with contextlib.suppress(Exception):
             profile.deleteLater()
+
+
+__all__ = [
+    "create_ephemeral_web_profile",
+    "decode_js_json_result",
+    "release_webengine_view",
+    "run_javascript_json",
+    "try_load_qtwebengine_widgets",
+    "wrap_js_expression_as_json",
+]

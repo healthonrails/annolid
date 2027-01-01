@@ -26,10 +26,9 @@ class WebManager(QtCore.QObject):
         self.web_viewer: Optional[WebViewerWidget] = None
 
     def ensure_web_viewer(self) -> WebViewerWidget:
-        if (
-            self.web_viewer is not None
-            and not self.web_viewer.webengine_available
-            and _ensure_webengine_loaded()
+        if self.web_viewer is not None and (
+            getattr(self.web_viewer, "_closing", False)
+            or (not self.web_viewer.webengine_available and _ensure_webengine_loaded())
         ):
             stale = self.web_viewer
             self.web_viewer = None
@@ -145,6 +144,8 @@ class WebManager(QtCore.QObject):
                 "has_page": False,
                 "url": "",
                 "title": "",
+                "loading": False,
+                "load_progress": 0,
                 "save_in_progress": False,
                 "last_saved_path": "",
                 "last_saved_kind": "",
@@ -183,3 +184,27 @@ class WebManager(QtCore.QObject):
                 "Failed restoring canvas view after closing web viewer",
                 exc_info=True,
             )
+
+    def shutdown(self) -> None:
+        """Deterministically close and release the embedded web viewer."""
+        viewer = self.web_viewer
+        self.web_viewer = None
+        if viewer is None:
+            return
+        try:
+            self.viewer_stack.removeWidget(viewer)
+        except (RuntimeError, TypeError, AttributeError):
+            logger.debug(
+                "Failed removing embedded web viewer from stack on shutdown",
+                exc_info=True,
+            )
+        try:
+            viewer.close()
+        except (RuntimeError, AttributeError):
+            logger.debug(
+                "Failed closing embedded web viewer on shutdown",
+                exc_info=True,
+            )
+
+
+__all__ = ["WebManager"]

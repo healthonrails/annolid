@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import contextlib
-import json
+import os
 import time
 import urllib.parse
 import urllib.request
@@ -17,6 +17,14 @@ from annolid.gui.widgets.bot_explain import (
     explain_selection_with_annolid_bot,
 )
 from annolid.gui.widgets.dictionary_lookup import DictionaryLookupTask
+from annolid.gui.widgets.web_viewer_dom import (
+    build_click_script,
+    build_context_menu_hit_test_script,
+    build_find_forms_script,
+    build_page_text_script,
+    build_scroll_script,
+    build_type_script,
+)
 from annolid.gui.widgets.web_viewer_helpers import (
     _LOCAL_MARKDOWN_SUFFIXES,
     _MAX_CONTEXT_MENU_IMAGE_BYTES,
@@ -26,10 +34,12 @@ from annolid.gui.widgets.web_viewer_helpers import (
     _MAX_CONTEXT_MENU_TEXT_CHARS,
     _THIRD_PARTY_AD_ANALYTICS_DOMAINS,
     _build_local_markdown_view_html,
+    _build_unique_output_path,
     _clamp_text,
     _console_source_domain,
     _decode_data_url,
     _extract_single_word,
+    _fetch_remote_context_image,
     _format_suppressed_console_summary,
     _is_ignorable_js_console_message,
     _is_local_markdown_path,
@@ -38,6 +48,7 @@ from annolid.gui.widgets.web_viewer_helpers import (
     _is_saveable_pdf_url as _helper_is_saveable_pdf_url,
     _is_third_party_ad_or_analytics_source,
     _mime_to_suffix,
+    _prune_stale_web_images,
     _render_markdown_document,
     _resolve_case_insensitive_local_file,
     _resolve_existing_local_file,
@@ -47,6 +58,10 @@ from annolid.gui.widgets.web_viewer_helpers import (
     _sanitize_image_data_url,
     _should_allow_webengine_navigation,
     _write_private_web_image,
+)
+from annolid.gui.widgets.web_viewer_page import (
+    build_annolid_request_interceptor_class,
+    build_annolid_webengine_page_class,
 )
 from annolid.gui.widgets.web_viewer_tasks import (
     _FetchContextImageTask,
@@ -70,11 +85,6 @@ from annolid.utils.citations import (
     upsert_entry,
 )
 from annolid.utils.logger import logger
-from annolid.utils.safe_http import (
-    build_http_request,
-    read_bounded,
-    safe_urlopen,
-)
 
 try:
     from qtpy import QtWebEngineWidgets  # type: ignore
@@ -88,340 +98,7 @@ _AnnolidWebEnginePage = None
 
 
 def _build_annolid_webengine_page_class():
-    class _Page(QtWebEngineWidgets.QWebEnginePage):
-        """Embedded browser page with compatibility helpers and noise filtering."""
-
-        def __init__(
-            self,
-            parent: Optional[QtCore.QObject] = None,
-            profile: Optional[QtCore.QObject] = None,
-            open_url_callback=None,
-        ) -> None:
-            if profile is not None:
-                try:
-                    super().__init__(profile, parent)
-                except Exception:
-                    super().__init__(parent)
-            else:
-                super().__init__(parent)
-            self._open_url_callback = open_url_callback
-            self._console_seen: dict[str, int] = {}
-            self._console_suppressed_by_domain: dict[str, int] = {}
-            self._console_last_cleanup = time.monotonic()
-            self._console_last_suppressed_emit = time.monotonic()
-            self._install_compat_scripts()
-            with contextlib.suppress(Exception):
-                self.featurePermissionRequested.connect(
-                    self._on_feature_permission_requested
-                )
-
-        def _on_feature_permission_requested(
-            self,
-            security_origin: QtCore.QUrl,
-            feature: object,
-        ) -> None:
-            page_cls = QtWebEngineWidgets.QWebEnginePage
-            policy_enum = getattr(page_cls, "PermissionPolicy", page_cls)
-            denied_policy = getattr(
-                policy_enum,
-                "PermissionDeniedByUser",
-                getattr(page_cls, "PermissionDeniedByUser", None),
-            )
-            if denied_policy is None:
-                return
-            with contextlib.suppress(Exception):
-                self.setFeaturePermission(security_origin, feature, denied_policy)
-
-        def acceptNavigationRequest(  # noqa: N802 - Qt override
-            self,
-            url: QtCore.QUrl,
-            navigationType: "QtWebEngineWidgets.QWebEnginePage.NavigationType",
-            isMainFrame: bool,
-        ) -> bool:
-            target = str(url.toString() if url is not None else "").strip()
-            current_url = ""
-            with contextlib.suppress(Exception):
-                current_qurl = self.url()
-                current_url = str(
-                    current_qurl.toString() if current_qurl is not None else ""
-                ).strip()
-            page_cls = QtWebEngineWidgets.QWebEnginePage
-            nav_enum = getattr(page_cls, "NavigationType", page_cls)
-            typed_value = getattr(
-                nav_enum,
-                "NavigationTypeTyped",
-                getattr(page_cls, "NavigationTypeTyped", None),
-            )
-            is_user_typed = bool(
-                typed_value is not None and navigationType == typed_value
-            )
-            if not _should_allow_webengine_navigation(
-                target,
-                current_url=current_url,
-                is_user_typed=is_user_typed,
-                is_main_frame=bool(isMainFrame),
-            ):
-                logger.warning(
-                    "QtWebEngine navigation blocked: %s (from %s)",
-                    target,
-                    current_url or "none",
-                )
-                return False
-            return super().acceptNavigationRequest(url, navigationType, isMainFrame)
-
-        def _install_compat_scripts(self) -> None:
-            # Add minimal polyfills for older QtWebEngine Chromium builds.
-            compat_js = r"""
-(() => {
-  // Polyfill crypto.randomUUID() for older Chromium builds used by QtWebEngine.
-  try {
-    const c = (typeof globalThis !== "undefined" && globalThis.crypto) ? globalThis.crypto : null;
-    if (c && typeof c.getRandomValues === "function" && typeof c.randomUUID !== "function") {
-      c.randomUUID = function randomUUID() {
-        const bytes = new Uint8Array(16);
-        c.getRandomValues(bytes);
-        bytes[6] = (bytes[6] & 0x0f) | 0x40; // RFC 4122 version 4
-        bytes[8] = (bytes[8] & 0x3f) | 0x80; // RFC 4122 variant
-        const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-        return (
-          hex.slice(0, 8) + "-" +
-          hex.slice(8, 12) + "-" +
-          hex.slice(12, 16) + "-" +
-          hex.slice(16, 20) + "-" +
-          hex.slice(20)
-        );
-      };
-    }
-  } catch (e) {}
-
-  // Polyfill .at() used by modern bundles.
-  const defineAt = (proto) => {
-    if (!proto || Object.prototype.hasOwnProperty.call(proto, "at")) return;
-    Object.defineProperty(proto, "at", {
-      value: function at(index) {
-        const len = this == null ? 0 : this.length >>> 0;
-        if (!len) return undefined;
-        let i = Number(index) || 0;
-        if (Number.isNaN(i)) i = 0;
-        if (i < 0) i += len;
-        if (i < 0 || i >= len) return undefined;
-        return this[i];
-      },
-      writable: true,
-      enumerable: false,
-      configurable: true
-    });
-  };
-  try {
-    defineAt(Array.prototype);
-    defineAt(String.prototype);
-    if (typeof Int8Array !== "undefined") defineAt(Int8Array.prototype);
-    if (typeof Uint8Array !== "undefined") defineAt(Uint8Array.prototype);
-    if (typeof Uint8ClampedArray !== "undefined") defineAt(Uint8ClampedArray.prototype);
-    if (typeof Int16Array !== "undefined") defineAt(Int16Array.prototype);
-    if (typeof Uint16Array !== "undefined") defineAt(Uint16Array.prototype);
-    if (typeof Int32Array !== "undefined") defineAt(Int32Array.prototype);
-    if (typeof Uint32Array !== "undefined") defineAt(Uint32Array.prototype);
-    if (typeof Float32Array !== "undefined") defineAt(Float32Array.prototype);
-    if (typeof Float64Array !== "undefined") defineAt(Float64Array.prototype);
-    if (typeof BigInt64Array !== "undefined") defineAt(BigInt64Array.prototype);
-    if (typeof BigUint64Array !== "undefined") defineAt(BigUint64Array.prototype);
-  } catch (e) {}
-
-  // Fallback for unsupported :modal selector in older selector engines.
-  try {
-    const proto = (typeof Element !== "undefined" && Element.prototype) ? Element.prototype : null;
-    const nativeMatches = proto && (proto.matches || proto.msMatchesSelector || proto.webkitMatchesSelector);
-    if (proto && typeof nativeMatches === "function" && !proto.__annolidModalCompatPatched) {
-      Object.defineProperty(proto, "__annolidModalCompatPatched", {
-        value: true, writable: false, enumerable: false, configurable: true
-      });
-      proto.matches = function patchedMatches(selector) {
-        try {
-          return nativeMatches.call(this, selector);
-        } catch (err) {
-          const raw = String(selector || "");
-          if (!raw || raw.indexOf(":modal") < 0) throw err;
-          const hasNotModal = /:not\(\s*:modal\s*\)/.test(raw);
-          const sanitized = raw
-            .replace(/:not\(\s*:modal\s*\)/g, "")
-            .replace(/:modal\b/g, "")
-            .trim();
-          if (!sanitized) {
-            return hasNotModal;
-          }
-          try {
-            const base = !!nativeMatches.call(this, sanitized);
-            if (!base) return false;
-            // We cannot reliably detect top-layer modal state on older engines.
-            // Treat :modal as false and :not(:modal) as true after base selector match.
-            return hasNotModal;
-          } catch (innerErr) {
-            throw err;
-          }
-        }
-      };
-    }
-  } catch (e) {}
-})();
-            """.strip()
-            try:
-                script = QtWebEngineWidgets.QWebEngineScript()
-                script.setName("annolid_polyfills")
-                script.setSourceCode(compat_js)
-                script.setInjectionPoint(
-                    QtWebEngineWidgets.QWebEngineScript.DocumentCreation
-                )
-                script.setWorldId(QtWebEngineWidgets.QWebEngineScript.MainWorld)
-                script.setRunsOnSubFrames(True)
-                self.scripts().insert(script)
-            except (RuntimeError, TypeError, AttributeError):
-                logger.debug(
-                    "Failed installing QtWebEngine compatibility polyfill script",
-                    exc_info=True,
-                )
-
-        def createWindow(  # noqa: N802 - Qt override
-            self,
-            windowType: "QtWebEngineWidgets.QWebEnginePage.WebWindowType",
-        ) -> "QtWebEngineWidgets.QWebEnginePage":
-            del windowType
-            try:
-                page = _AnnolidWebEnginePage(
-                    parent=self,
-                    profile=self.profile(),
-                    open_url_callback=self._open_url_callback,
-                )
-            except Exception:
-                page = _AnnolidWebEnginePage(
-                    parent=self,
-                    open_url_callback=self._open_url_callback,
-                )
-
-            disposed = {"done": False}
-
-            def _dispose_popup() -> None:
-                if disposed["done"]:
-                    return
-                disposed["done"] = True
-                with contextlib.suppress(Exception):
-                    page.deleteLater()
-
-            def _forward_url(url: QtCore.QUrl) -> None:
-                if disposed["done"]:
-                    return
-                scheme = str(url.scheme() if url is not None else "").strip().lower()
-                target = str(url.toString() if url is not None else "").strip()
-                if not target or target.lower() == "about:blank":
-                    return
-                origin_url = ""
-                with contextlib.suppress(Exception):
-                    current_qurl = self.url()
-                    origin_url = str(
-                        current_qurl.toString() if current_qurl is not None else ""
-                    ).strip()
-                # Only forward safe http(s) popup navigations; prevent remote
-                # pages from escalating popups to file://, metadata, or internal hosts.
-                if scheme in {"http", "https"} and _should_allow_webengine_navigation(
-                    target,
-                    current_url=origin_url,
-                    is_user_typed=False,
-                    is_main_frame=True,
-                ):
-                    callback = getattr(self, "_open_url_callback", None)
-                    if callable(callback):
-                        with contextlib.suppress(Exception):
-                            callback(target)
-                from annolid.gui.qt_threads import safe_single_shot
-
-                safe_single_shot(page, 0, _dispose_popup)
-
-            with contextlib.suppress(Exception):
-                page.urlChanged.connect(_forward_url)
-            # Reap orphan blank popups if urlChanged never fires.
-            with contextlib.suppress(Exception):
-                from annolid.gui.qt_threads import safe_single_shot
-
-                safe_single_shot(page, 5000, _dispose_popup)
-            return page
-
-        def _cleanup_console_seen(self) -> None:
-            now = time.monotonic()
-            if now - self._console_last_cleanup < 120:
-                return
-            if len(self._console_seen) > 500:
-                self._console_seen.clear()
-            if len(self._console_suppressed_by_domain) > 200:
-                self._console_suppressed_by_domain.clear()
-            self._console_last_cleanup = now
-
-        def _record_suppressed_console_message(self, source_id: str) -> None:
-            domain = _console_source_domain(source_id)
-            self._console_suppressed_by_domain[domain] = (
-                self._console_suppressed_by_domain.get(domain, 0) + 1
-            )
-            now = time.monotonic()
-            total = sum(self._console_suppressed_by_domain.values())
-            should_emit = total >= 50 or (
-                total >= 10 and (now - self._console_last_suppressed_emit) >= 90
-            )
-            if not should_emit:
-                return
-            summary = _format_suppressed_console_summary(
-                self._console_suppressed_by_domain
-            )
-            if summary:
-                logger.info(
-                    "QtWebEngine js: suppressed noisy console messages (top domains): %s",
-                    summary,
-                )
-            self._console_suppressed_by_domain.clear()
-            self._console_last_suppressed_emit = now
-
-        def javaScriptConsoleMessage(  # noqa: N802 - Qt override
-            self,
-            level: "QtWebEngineWidgets.QWebEnginePage.JavaScriptConsoleMessageLevel",
-            message: str,
-            lineNumber: int,
-            sourceID: str,
-        ) -> None:
-            msg = str(message or "").strip()
-            if _is_ignorable_js_console_message(msg, sourceID):
-                self._record_suppressed_console_message(sourceID)
-                return
-
-            self._cleanup_console_seen()
-            count = self._console_seen.get(msg, 0) + 1
-            self._console_seen[msg] = count
-            if count > 3:
-                if count == 4:
-                    logger.info("QtWebEngine js: suppressing repeated message: %s", msg)
-                return
-
-            try:
-                info_level = getattr(
-                    QtWebEngineWidgets.QWebEnginePage, "InfoMessageLevel", None
-                )
-                warning_level = getattr(
-                    QtWebEngineWidgets.QWebEnginePage, "WarningMessageLevel", None
-                )
-                if warning_level is not None and level == warning_level:
-                    logger.warning(
-                        "QtWebEngine js: %s (%s:%s)", msg, sourceID, lineNumber
-                    )
-                elif info_level is not None and level == info_level:
-                    logger.info("QtWebEngine js: %s (%s:%s)", msg, sourceID, lineNumber)
-                else:
-                    logger.error(
-                        "QtWebEngine js: %s (%s:%s)", msg, sourceID, lineNumber
-                    )
-            except (RuntimeError, TypeError, ValueError, AttributeError):
-                logger.debug(
-                    "Failed logging QtWebEngine JS console message", exc_info=True
-                )
-
-    _Page.__name__ = "_AnnolidWebEnginePage"
-    return _Page
+    return build_annolid_webengine_page_class(QtWebEngineWidgets)
 
 
 def _ensure_webengine_loaded() -> bool:
@@ -458,7 +135,7 @@ def _create_ephemeral_web_profile(
 
 
 class WebViewerWidget(QtWidgets.QWidget):
-    """Simple embedded browser for opening web pages inside the shared canvas stack."""
+    """Embedded browser for opening web pages and local docs in the canvas stack."""
 
     status_changed = QtCore.Signal(str)
     close_requested = QtCore.Signal()
@@ -471,8 +148,11 @@ class WebViewerWidget(QtWidgets.QWidget):
         self._web_view = None
         self._current_url = ""
         self._source_url = ""
+        self._is_loading = False
+        self._load_progress = 0
         self._thread_pool = QtCore.QThreadPool.globalInstance()
         self._save_in_progress = False
+        self._pending_save_download_url = ""
         self._saved_pdf_by_url: dict[str, str] = {}
         self._last_saved_path = ""
         self._last_saved_kind = ""
@@ -484,8 +164,10 @@ class WebViewerWidget(QtWidgets.QWidget):
         self._js_running = False
         self._closing = False
         self._active_event_loops: set[QtCore.QEventLoop] = set()
+        self._active_timers: set[QtCore.QTimer] = set()
         self._shortcuts: list[QtWidgets.QShortcut] = []
         self._web_profile = None
+        self._request_interceptor = None
         _ensure_webengine_loaded()
         self._build_ui()
 
@@ -500,11 +182,13 @@ class WebViewerWidget(QtWidgets.QWidget):
         """Apply navigation icon to button using theme or fallback."""
         icon = QtGui.QIcon.fromTheme(theme_icon)
         if icon.isNull():
+            button.setIcon(QtGui.QIcon())
             button.setText(fallback)
             font = button.font()
             font.setPointSize(14)
             button.setFont(font)
         else:
+            button.setText("")
             button.setIcon(icon)
             button.setIconSize(QtCore.QSize(18, 18))
 
@@ -532,8 +216,18 @@ class WebViewerWidget(QtWidgets.QWidget):
             self.security_icon.setText("ℹ")
             self.security_icon.setToolTip("Page information")
 
+    def _update_reload_button_state(self) -> None:
+        if not hasattr(self, "reload_button"):
+            return
+        if self._is_loading:
+            self.reload_button.setToolTip("Stop loading this page (Esc)")
+            self._apply_nav_icon(self.reload_button, "process-stop", "⏹")
+        else:
+            self.reload_button.setToolTip("Reload this page (Ctrl+R)")
+            self._apply_nav_icon(self.reload_button, "view-refresh", "↻")
+
     def _update_nav_buttons(self) -> None:
-        """Update navigation button states based on history."""
+        """Update navigation button states based on history and current page."""
         if self._web_view is not None:
             self.back_button.setEnabled(self._web_view.history().canGoBack())
             self.forward_button.setEnabled(self._web_view.history().canGoForward())
@@ -558,7 +252,8 @@ class WebViewerWidget(QtWidgets.QWidget):
             root.addWidget(placeholder, 1)
             return
 
-        # Create Chrome-style toolbar
+        # Theme-aware browser toolbar using Qt palette roles so light and dark
+        # themes stay legible without hardcoded light-only backgrounds.
         toolbar = QtWidgets.QWidget(self)
         toolbar.setObjectName("webViewerToolbar")
         toolbar_layout = QtWidgets.QHBoxLayout(toolbar)
@@ -571,58 +266,55 @@ class WebViewerWidget(QtWidgets.QWidget):
                 border: none;
                 border-radius: 4px;
                 padding: 4px;
-                color: #5f6368;
+                color: palette(window-text);
             }
             QToolButton:hover {
-                background-color: #e8eaed;
+                background-color: palette(midlight);
             }
             QToolButton:pressed {
-                background-color: #dfe0e0;
+                background-color: palette(mid);
             }
             QToolButton:disabled {
-                color: #9aa0a6;
+                color: palette(mid);
             }
         """
 
         self.back_button = QtWidgets.QToolButton(toolbar)
-        self.back_button.setToolTip("Go back")
+        self.back_button.setToolTip("Go back (Alt+Left)")
         self.back_button.setEnabled(False)
         self._apply_nav_icon(self.back_button, "go-previous", "←")
         self.back_button.setStyleSheet(nav_button_style)
         toolbar_layout.addWidget(self.back_button)
 
         self.forward_button = QtWidgets.QToolButton(toolbar)
-        self.forward_button.setToolTip("Go forward")
+        self.forward_button.setToolTip("Go forward (Alt+Right)")
         self.forward_button.setEnabled(False)
         self._apply_nav_icon(self.forward_button, "go-next", "→")
         self.forward_button.setStyleSheet(nav_button_style)
         toolbar_layout.addWidget(self.forward_button)
 
         self.reload_button = QtWidgets.QToolButton(toolbar)
-        self.reload_button.setToolTip("Reload this page")
-        self._apply_nav_icon(self.reload_button, "view-refresh", "↻")
         self.reload_button.setStyleSheet(nav_button_style)
+        self._update_reload_button_state()
         toolbar_layout.addWidget(self.reload_button)
 
         self.url_edit = QtWidgets.QLineEdit(toolbar)
-        self.url_edit.setPlaceholderText("Search or enter URL")
+        self.url_edit.setPlaceholderText("Search or enter URL (Ctrl+L)")
         self.url_edit.setObjectName("webViewerUrlEdit")
+        self.url_edit.setClearButtonEnabled(True)
         address_bar_style = """
             QLineEdit {
-                background-color: #f1f3f4;
-                border: none;
+                background-color: palette(alternate-base);
+                border: 1px solid palette(mid);
                 border-radius: 8px;
-                padding: 8px 12px;
+                padding: 6px 12px;
                 font-size: 13px;
-                color: #202124;
+                color: palette(text);
             }
             QLineEdit:focus {
-                background-color: #ffffff;
-                border: 2px solid #4285f4;
-                padding: 6px 10px;
-            }
-            QLineEdit:hover {
-                background-color: #e8eaed;
+                background-color: palette(base);
+                border: 2px solid palette(highlight);
+                padding: 5px 11px;
             }
         """
         self.url_edit.setStyleSheet(address_bar_style)
@@ -632,6 +324,12 @@ class WebViewerWidget(QtWidgets.QWidget):
         self.security_icon.setStyleSheet("padding: 2px;")
         self.security_icon.setVisible(False)
         toolbar_layout.addWidget(self.security_icon)
+
+        self.find_button = QtWidgets.QToolButton(toolbar)
+        self.find_button.setToolTip("Find in page (Ctrl+F)")
+        self._apply_nav_icon(self.find_button, "edit-find", "🔍")
+        self.find_button.setStyleSheet(nav_button_style)
+        toolbar_layout.addWidget(self.find_button)
 
         self.open_in_browser_button = QtWidgets.QToolButton(toolbar)
         self.open_in_browser_button.setToolTip("Open in default browser")
@@ -654,10 +352,66 @@ class WebViewerWidget(QtWidgets.QWidget):
 
         root.addWidget(toolbar, 0)
 
+        # Thin page-load progress bar directly below the navigation toolbar.
+        self.load_progress_bar = QtWidgets.QProgressBar(self)
+        self.load_progress_bar.setObjectName("webViewerLoadProgress")
+        self.load_progress_bar.setTextVisible(False)
+        self.load_progress_bar.setRange(0, 100)
+        self.load_progress_bar.setValue(0)
+        self.load_progress_bar.setFixedHeight(3)
+        self.load_progress_bar.setStyleSheet(
+            """
+            QProgressBar {
+                border: none;
+                background: transparent;
+            }
+            QProgressBar::chunk {
+                background-color: palette(highlight);
+            }
+            """
+        )
+        self.load_progress_bar.setVisible(False)
+        root.addWidget(self.load_progress_bar, 0)
+
+        # Inline Find-in-Page bar (opened on demand with Ctrl+F).
+        self.find_bar = QtWidgets.QWidget(self)
+        self.find_bar.setObjectName("webViewerFindBar")
+        find_layout = QtWidgets.QHBoxLayout(self.find_bar)
+        find_layout.setContentsMargins(8, 4, 8, 4)
+        find_layout.setSpacing(4)
+
+        self.find_input = QtWidgets.QLineEdit(self.find_bar)
+        self.find_input.setObjectName("webViewerFindInput")
+        self.find_input.setPlaceholderText("Find in page…")
+        self.find_input.setClearButtonEnabled(True)
+        find_layout.addWidget(self.find_input, 1)
+
+        self.find_prev_button = QtWidgets.QToolButton(self.find_bar)
+        self.find_prev_button.setToolTip("Previous match (Shift+Enter)")
+        self._apply_nav_icon(self.find_prev_button, "go-up", "↑")
+        self.find_prev_button.setStyleSheet(nav_button_style)
+        find_layout.addWidget(self.find_prev_button)
+
+        self.find_next_button = QtWidgets.QToolButton(self.find_bar)
+        self.find_next_button.setToolTip("Next match (Enter)")
+        self._apply_nav_icon(self.find_next_button, "go-down", "↓")
+        self.find_next_button.setStyleSheet(nav_button_style)
+        find_layout.addWidget(self.find_next_button)
+
+        self.find_close_button = QtWidgets.QToolButton(self.find_bar)
+        self.find_close_button.setToolTip("Close find bar (Esc)")
+        self._apply_nav_icon(self.find_close_button, "window-close", "✕")
+        self.find_close_button.setStyleSheet(nav_button_style)
+        find_layout.addWidget(self.find_close_button)
+
+        self.find_bar.setVisible(False)
+        root.addWidget(self.find_bar, 0)
+
         self._web_view = QtWebEngineWidgets.QWebEngineView(self)
         try:
             self._web_profile = _create_ephemeral_web_profile(self._web_view)
             if self._web_profile is not None:
+                self._configure_web_profile_guards(self._web_profile)
                 self._web_view.setPage(
                     _AnnolidWebEnginePage(
                         self._web_view,
@@ -704,23 +458,70 @@ class WebViewerWidget(QtWidgets.QWidget):
 
         self.back_button.clicked.connect(self._go_back)
         self.forward_button.clicked.connect(self._go_forward)
-        self.reload_button.clicked.connect(self._reload_page)
+        self.reload_button.clicked.connect(self._on_reload_or_stop_clicked)
         self.url_edit.returnPressed.connect(self._on_url_entered)
+        self.find_button.clicked.connect(self._show_find_bar)
         self.open_in_browser_button.clicked.connect(self.open_current_in_browser)
         self.save_pdf_button.clicked.connect(self._on_save_current_clicked)
         self.close_button.clicked.connect(self.close_requested.emit)
+        self.find_input.textChanged.connect(lambda _text: self._find_in_page())
+        self.find_input.returnPressed.connect(
+            lambda: self._find_in_page(backward=False)
+        )
+        self.find_next_button.clicked.connect(
+            lambda: self._find_in_page(backward=False)
+        )
+        self.find_prev_button.clicked.connect(lambda: self._find_in_page(backward=True))
+        self.find_close_button.clicked.connect(self._hide_find_bar)
         self._web_view.urlChanged.connect(self._on_url_changed)
+        self._web_view.loadStarted.connect(self._on_load_started)
+        self._web_view.loadProgress.connect(self._on_load_progress)
         self._web_view.loadFinished.connect(self._on_load_finished)
-        self._web_view.loadStarted.connect(
-            lambda: safe_single_shot(self, 0, self._update_nav_buttons)
-        )
-        self._web_view.loadFinished.connect(
-            lambda _ok=False: safe_single_shot(self, 0, self._update_nav_buttons)
-        )
         self._web_view.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
         self._web_view.customContextMenuRequested.connect(self._show_context_menu)
-        self._web_view.urlChanged.connect(self._update_nav_buttons)
         self._setup_shortcuts()
+
+    def _configure_web_profile_guards(self, profile: QtCore.QObject) -> None:
+        """Attach SSRF subresource interceptor and drive-by download blocker."""
+        try:
+            from qtpy import QtWebEngineCore  # type: ignore
+
+            interceptor_cls = build_annolid_request_interceptor_class(QtWebEngineCore)
+            set_interceptor = getattr(profile, "setUrlRequestInterceptor", None)
+            if interceptor_cls is not None and callable(set_interceptor):
+                interceptor = interceptor_cls(self)
+                set_interceptor(interceptor)
+                self._request_interceptor = interceptor
+        except Exception:
+            logger.debug(
+                "Failed installing QtWebEngine URL request interceptor",
+                exc_info=True,
+            )
+        try:
+            download_signal = getattr(profile, "downloadRequested", None)
+            if download_signal is not None and hasattr(download_signal, "connect"):
+                download_signal.connect(self._on_download_requested)
+        except Exception:
+            logger.debug(
+                "Failed connecting QtWebEngine downloadRequested guard",
+                exc_info=True,
+            )
+
+    def _on_download_requested(self, download_item: object) -> None:
+        """Cancel unsolicited drive-by browser downloads and notify the user."""
+        file_name = ""
+        with contextlib.suppress(Exception):
+            suggested = getattr(download_item, "suggestedFileName", None)
+            if callable(suggested):
+                file_name = str(suggested() or "").strip()
+        cancel_fn = getattr(download_item, "cancel", None)
+        if callable(cancel_fn):
+            with contextlib.suppress(Exception):
+                cancel_fn()
+        label = f" ({file_name})" if file_name else ""
+        self.status_changed.emit(
+            f"Blocked automatic download{label}. Use Save to download PDFs or pages safely."
+        )
 
     def _open_url_from_page(self, url: str) -> None:
         target = str(url or "").strip()
@@ -745,6 +546,7 @@ class WebViewerWidget(QtWidgets.QWidget):
         self._source_url = value
         self.url_edit.setText(value)
         self._update_security_indicator(value)
+        self._update_nav_buttons()
 
     def _load_markdown_source(self, path: Path) -> bool:
         if self._web_view is None:
@@ -763,7 +565,11 @@ class WebViewerWidget(QtWidgets.QWidget):
             base_url = QtCore.QUrl.fromLocalFile(
                 str(path.expanduser().resolve().parent)
             )
-            self._web_view.setHtml(html_text, base_url)
+            page = self._web_view.page()
+            if page is not None and hasattr(page, "setHtml"):
+                page.setHtml(html_text, base_url)
+            else:
+                self._web_view.setHtml(html_text, base_url)
             self._set_loaded_source_url(str(path.resolve()))
             return True
         except Exception as exc:
@@ -798,6 +604,76 @@ class WebViewerWidget(QtWidgets.QWidget):
         self._web_view.reload()
         safe_single_shot(self, 0, self._update_nav_buttons)
 
+    def _stop_loading(self) -> None:
+        if self._web_view is None:
+            return
+        with contextlib.suppress(Exception):
+            self._web_view.stop()
+        self._is_loading = False
+        self._load_progress = 0
+        if hasattr(self, "load_progress_bar"):
+            self.load_progress_bar.setVisible(False)
+            self.load_progress_bar.setValue(0)
+        self._update_reload_button_state()
+        self.status_changed.emit("Stopped loading.")
+
+    def _on_reload_or_stop_clicked(self) -> None:
+        if self._is_loading:
+            self._stop_loading()
+        else:
+            self._reload_page()
+
+    def _focus_url_bar(self) -> None:
+        if hasattr(self, "url_edit"):
+            self.url_edit.setFocus()
+            self.url_edit.selectAll()
+
+    def _show_find_bar(self) -> None:
+        if not hasattr(self, "find_bar"):
+            return
+        self.find_bar.setVisible(True)
+        self.find_input.setFocus()
+        self.find_input.selectAll()
+
+    def _hide_find_bar(self) -> None:
+        if hasattr(self, "find_bar"):
+            self.find_bar.setVisible(False)
+        if self._web_view is not None:
+            with contextlib.suppress(Exception):
+                self._web_view.findText("")
+            with contextlib.suppress(Exception):
+                self._web_view.setFocus()
+
+    def _find_in_page(self, *, backward: bool = False) -> None:
+        if self._web_view is None or not hasattr(self, "find_input"):
+            return
+        query = str(self.find_input.text() or "")
+        if not query:
+            with contextlib.suppress(Exception):
+                self._web_view.findText("")
+            return
+        flags = None
+        if backward and QtWebEngineWidgets is not None:
+            page_cls = getattr(QtWebEngineWidgets, "QWebEnginePage", None)
+            flag_enum = getattr(page_cls, "FindFlag", page_cls)
+            flags = getattr(
+                flag_enum,
+                "FindBackward",
+                getattr(page_cls, "FindBackward", None),
+            )
+        with contextlib.suppress(Exception):
+            if flags is not None:
+                self._web_view.findText(query, flags)
+            else:
+                self._web_view.findText(query)
+
+    def _handle_escape_shortcut(self) -> None:
+        if hasattr(self, "find_bar") and self.find_bar.isVisible():
+            self._hide_find_bar()
+            return
+        if self._is_loading:
+            self._stop_loading()
+
     def _setup_shortcuts(self) -> None:
         if self._web_view is None:
             return
@@ -814,6 +690,14 @@ class WebViewerWidget(QtWidgets.QWidget):
         _add_shortcut(QtGui.QKeySequence("Meta+="), self._zoom_in)
         _add_shortcut(QtGui.QKeySequence("Ctrl+0"), self._reset_zoom)
         _add_shortcut(QtGui.QKeySequence("Meta+0"), self._reset_zoom)
+        _add_shortcut(QtGui.QKeySequence.Find, self._show_find_bar)
+        _add_shortcut(QtGui.QKeySequence("Ctrl+L"), self._focus_url_bar)
+        _add_shortcut(QtGui.QKeySequence("Meta+L"), self._focus_url_bar)
+        _add_shortcut(QtGui.QKeySequence("Ctrl+R"), self._reload_page)
+        _add_shortcut(QtGui.QKeySequence("F5"), self._reload_page)
+        _add_shortcut(QtGui.QKeySequence("Alt+Left"), self._go_back)
+        _add_shortcut(QtGui.QKeySequence("Alt+Right"), self._go_forward)
+        _add_shortcut(QtGui.QKeySequence("Escape"), self._handle_escape_shortcut)
 
     def _adjust_zoom(self, delta: float) -> None:
         if self._web_view is None:
@@ -839,15 +723,23 @@ class WebViewerWidget(QtWidgets.QWidget):
 
     def _normalize_url(self, url: str) -> QtCore.QUrl:
         value = str(url or "").strip()
-        if not value:
+        if not value or "\x00" in value:
             return QtCore.QUrl()
-        local_path = Path(value).expanduser()
-        if local_path.exists() and local_path.is_file():
-            return QtCore.QUrl.fromLocalFile(str(local_path.resolve()))
+        if value.lower() == "about:blank":
+            return QtCore.QUrl("about:blank")
+        try:
+            local_path = Path(value).expanduser()
+            if local_path.exists() and local_path.is_file():
+                return QtCore.QUrl.fromLocalFile(str(local_path.resolve()))
+        except (OSError, ValueError):
+            pass
         if "://" not in value:
             value = f"https://{value}"
         parsed = QtCore.QUrl(value)
-        if parsed.scheme().lower() not in {"http", "https", "file"}:
+        scheme = parsed.scheme().lower()
+        if scheme not in {"http", "https", "file"}:
+            return QtCore.QUrl()
+        if scheme in {"http", "https"} and not str(parsed.host() or "").strip():
             return QtCore.QUrl()
         return parsed
 
@@ -855,7 +747,7 @@ class WebViewerWidget(QtWidgets.QWidget):
         if self._web_view is None:
             return False
         value = str(url or "").strip()
-        if not value:
+        if not value or "\x00" in value:
             return False
         local_path = _resolve_existing_local_file(value)
         if local_path is not None:
@@ -866,15 +758,26 @@ class WebViewerWidget(QtWidgets.QWidget):
             self._source_url = ""
             self.url_edit.setText(self._current_url)
             self._update_security_indicator(self._current_url)
+            self._update_nav_buttons()
             self._web_view.setUrl(parsed)
             return True
         parsed = self._normalize_url(value)
         if not parsed.isValid() or parsed.isEmpty():
             return False
-        self._current_url = parsed.toString()
+        target = parsed.toString()
+        if not _should_allow_webengine_navigation(
+            target,
+            current_url=str(self._current_url or "").strip(),
+            is_user_typed=True,
+            is_main_frame=True,
+        ):
+            self.status_changed.emit("Blocked unsafe navigation URL.")
+            return False
+        self._current_url = target
         self._source_url = ""
         self.url_edit.setText(self._current_url)
         self._update_security_indicator(self._current_url)
+        self._update_nav_buttons()
         self._web_view.setUrl(parsed)
         return True
 
@@ -908,21 +811,7 @@ class WebViewerWidget(QtWidgets.QWidget):
         parsed = urllib.parse.urlparse(str(source_url or "").strip())
         name = Path(urllib.parse.unquote(parsed.path or "")).name
         stem = Path(name).stem if name else ""
-        safe_stem = "".join(
-            ch if (ch.isalnum() or ch in {"-", "_"}) else "_"
-            for ch in str(stem or "page")
-        ).strip("._")
-        if not safe_stem:
-            safe_stem = "page"
-        file_name = f"{safe_stem}.html"
-        path = output_dir / file_name
-        if not path.exists():
-            return path
-        for idx in range(2, 1000):
-            candidate = output_dir / f"{safe_stem}_{idx}.html"
-            if not candidate.exists():
-                return candidate
-        return path
+        return _build_unique_output_path(output_dir, stem, ".html", default_stem="page")
 
     def _build_pdf_output_path(self, source_url: str) -> Path:
         output_dir = get_agent_workspace_path() / "downloads"
@@ -937,25 +826,16 @@ class WebViewerWidget(QtWidgets.QWidget):
                 with contextlib.suppress(Exception):
                     title = str(page.title() or "").strip()
             stem = title or "download"
-        safe_stem = "".join(
-            ch if (ch.isalnum() or ch in {"-", "_"}) else "_"
-            for ch in str(stem or "download")
-        ).strip("._")
-        if not safe_stem:
-            safe_stem = "download"
-        path = output_dir / f"{safe_stem}.pdf"
-        if not path.exists():
-            return path
-        for idx in range(2, 1000):
-            candidate = output_dir / f"{safe_stem}_{idx}.pdf"
-            if not candidate.exists():
-                return candidate
-        return path
+        return _build_unique_output_path(
+            output_dir, stem, ".pdf", default_stem="download"
+        )
 
     def _start_pdf_download(self, *, source_url: str, download_url: str) -> dict:
         output_dir = get_agent_workspace_path() / "downloads"
         self._save_in_progress = True
-        self.save_pdf_button.setEnabled(False)
+        self._pending_save_download_url = str(download_url or "").strip()
+        if hasattr(self, "save_pdf_button"):
+            self.save_pdf_button.setEnabled(False)
         self.status_changed.emit("Downloading PDF…")
         self._thread_pool.start(
             _SavePdfTask(
@@ -982,50 +862,87 @@ class WebViewerWidget(QtWidgets.QWidget):
         page = self._web_view.page()
         if page is None or not hasattr(page, "printToPdf"):
             return None
+        signal = getattr(page, "pdfPrintingFinished", None)
+        if signal is None or not hasattr(signal, "connect"):
+            return None
 
         output_path = self._build_pdf_output_path(download_url or source_url)
         output_text = str(output_path)
         self._save_in_progress = True
-        self.save_pdf_button.setEnabled(False)
+        self._pending_save_download_url = str(download_url or "").strip()
+        if hasattr(self, "save_pdf_button"):
+            self.save_pdf_button.setEnabled(False)
         self.status_changed.emit("Saving rendered PDF from viewer…")
 
-        signal = getattr(page, "pdfPrintingFinished", None)
         disconnected = False
+        watchdog = QtCore.QTimer(self)
+        watchdog.setSingleShot(True)
 
-        def _disconnect_finished() -> None:
+        def _cleanup_viewer_print() -> None:
             nonlocal disconnected
-            if disconnected:
-                return
-            disconnected = True
-            if signal is not None and hasattr(signal, "disconnect"):
-                with contextlib.suppress(Exception):
-                    signal.disconnect(_on_finished)
+            if not disconnected:
+                disconnected = True
+                if hasattr(signal, "disconnect"):
+                    with contextlib.suppress(Exception):
+                        signal.disconnect(_on_finished)
+            if hasattr(self, "_active_timers"):
+                self._active_timers.discard(watchdog)
+            with contextlib.suppress(Exception):
+                watchdog.stop()
+                watchdog.deleteLater()
+
+        def _fallback_to_download(notice: str) -> None:
+            self._save_in_progress = False
+            self._pending_save_download_url = ""
+            if hasattr(self, "save_pdf_button"):
+                self.save_pdf_button.setEnabled(True)
+            self.status_changed.emit(notice)
+            self._start_pdf_download(source_url=source_url, download_url=download_url)
 
         def _on_finished(file_path: str, success: bool) -> None:
-            _disconnect_finished()
+            if disconnected:
+                return
+            _cleanup_viewer_print()
+            if self._closing:
+                self._save_in_progress = False
+                self._pending_save_download_url = ""
+                return
             saved = str(file_path or output_text).strip()
             if success and saved and Path(saved).exists():
                 self._on_pdf_saved_from_web(
                     saved,
                     f"Saved PDF: {Path(saved).name}",
                     "",
+                    download_url,
                 )
                 return
-            self._save_in_progress = False
-            if hasattr(self, "save_pdf_button"):
-                self.save_pdf_button.setEnabled(True)
-            self.status_changed.emit(
+            _fallback_to_download(
                 "Viewer save failed; falling back to direct download."
             )
-            self._start_pdf_download(source_url=source_url, download_url=download_url)
+
+        def _on_timeout() -> None:
+            if disconnected:
+                return
+            _cleanup_viewer_print()
+            if self._closing:
+                self._save_in_progress = False
+                self._pending_save_download_url = ""
+                return
+            _fallback_to_download(
+                "Viewer PDF export timed out; falling back to direct download."
+            )
 
         try:
-            if signal is not None and hasattr(signal, "connect"):
-                signal.connect(_on_finished)
+            signal.connect(_on_finished)
+            watchdog.timeout.connect(_on_timeout)
+            if hasattr(self, "_active_timers"):
+                self._active_timers.add(watchdog)
+            watchdog.start(30_000)
             page.printToPdf(output_text)
         except Exception:
-            _disconnect_finished()
+            _cleanup_viewer_print()
             self._save_in_progress = False
+            self._pending_save_download_url = ""
             if hasattr(self, "save_pdf_button"):
                 self.save_pdf_button.setEnabled(True)
             return None
@@ -1183,8 +1100,21 @@ class WebViewerWidget(QtWidgets.QWidget):
         self._on_save_current_clicked()
 
     @QtCore.Slot(str, str, str)
-    def _on_pdf_saved_from_web(self, saved_path: str, message: str, error: str) -> None:
+    @QtCore.Slot(str, str, str, str)
+    def _on_pdf_saved_from_web(
+        self,
+        saved_path: str,
+        message: str,
+        error: str,
+        download_url: str = "",
+    ) -> None:
+        pending_url = str(
+            download_url
+            or getattr(self, "_pending_save_download_url", "")
+            or self._current_target_url()
+        ).strip()
         self._save_in_progress = False
+        self._pending_save_download_url = ""
         if hasattr(self, "save_pdf_button"):
             self.save_pdf_button.setEnabled(True)
         if error:
@@ -1193,7 +1123,7 @@ class WebViewerWidget(QtWidgets.QWidget):
         if not saved_path:
             self.status_changed.emit("Failed to save PDF.")
             return
-        resolved_source = self._resolve_pdf_download_url(self._current_target_url())
+        resolved_source = self._resolve_pdf_download_url(pending_url)
         if resolved_source:
             self._saved_pdf_by_url[resolved_source] = str(saved_path)
         self._last_saved_path = str(saved_path)
@@ -1216,19 +1146,36 @@ class WebViewerWidget(QtWidgets.QWidget):
             return
         self._current_url = ""
         self._source_url = ""
+        self._is_loading = False
+        self._load_progress = 0
+        if hasattr(self, "load_progress_bar"):
+            self.load_progress_bar.setVisible(False)
+            self.load_progress_bar.setValue(0)
+        if hasattr(self, "find_bar") and self.find_bar.isVisible():
+            self.find_bar.setVisible(False)
         self.url_edit.clear()
         self._update_security_indicator("")
+        self._update_reload_button_state()
+        self._update_nav_buttons()
         self._web_view.setUrl(QtCore.QUrl("about:blank"))
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
         """Release WebEngine page/profile in deterministic order."""
         self._closing = True
+        self._save_in_progress = False
+        self._pending_save_download_url = ""
+        self._is_loading = False
         if self._active_speak_token is not None:
             self._active_speak_token.cancelled = True
             with contextlib.suppress(Exception):
                 from annolid.utils.audio_playback import stop_audio_playback
 
                 stop_audio_playback()
+        for active_timer in list(self._active_timers):
+            with contextlib.suppress(Exception):
+                active_timer.stop()
+                active_timer.deleteLater()
+        self._active_timers.clear()
         for active_loop in list(self._active_event_loops):
             with contextlib.suppress(Exception):
                 if active_loop.isRunning():
@@ -1239,6 +1186,18 @@ class WebViewerWidget(QtWidgets.QWidget):
             profile = self._web_profile
             self._web_view = None
             self._web_profile = None
+            if profile is not None:
+                with contextlib.suppress(Exception):
+                    set_interceptor = getattr(profile, "setUrlRequestInterceptor", None)
+                    if callable(set_interceptor):
+                        set_interceptor(None)
+                with contextlib.suppress(Exception):
+                    download_signal = getattr(profile, "downloadRequested", None)
+                    if download_signal is not None and hasattr(
+                        download_signal, "disconnect"
+                    ):
+                        download_signal.disconnect(self._on_download_requested)
+            self._request_interceptor = None
             release_webengine_view(view, profile)
         finally:
             super().closeEvent(event)
@@ -1251,6 +1210,8 @@ class WebViewerWidget(QtWidgets.QWidget):
                 "has_page": False,
                 "url": "",
                 "title": "",
+                "loading": False,
+                "load_progress": 0,
             }
         page = self._web_view.page()
         title = ""
@@ -1273,6 +1234,8 @@ class WebViewerWidget(QtWidgets.QWidget):
             "has_page": bool(has_page),
             "url": str(self._source_url or current_url),
             "title": title,
+            "loading": bool(self._is_loading),
+            "load_progress": int(self._load_progress),
             "save_in_progress": bool(self._save_in_progress),
             "last_saved_path": str(self._last_saved_path or ""),
             "last_saved_kind": str(self._last_saved_kind or ""),
@@ -1306,6 +1269,9 @@ class WebViewerWidget(QtWidgets.QWidget):
         screenshot_dir = self._web_screenshot_dir()
         try:
             screenshot_dir.mkdir(parents=True, exist_ok=True)
+            with contextlib.suppress(OSError):
+                os.chmod(screenshot_dir, 0o700)
+            _prune_stale_web_images(screenshot_dir, prefix="web_view_")
         except Exception as exc:
             return {"ok": False, "error": f"Failed to prepare screenshot dir: {exc}"}
 
@@ -1318,6 +1284,8 @@ class WebViewerWidget(QtWidgets.QWidget):
             return {"ok": False, "error": f"Failed to save screenshot: {exc}"}
         if not saved:
             return {"ok": False, "error": "Failed to save screenshot image."}
+        with contextlib.suppress(OSError):
+            os.chmod(image_path, 0o600)
         return {
             "ok": True,
             "image_path": str(image_path),
@@ -1395,102 +1363,7 @@ class WebViewerWidget(QtWidgets.QWidget):
             return {"ok": False, "error": "Embedded web view is unavailable."}
 
         limit = max(200, min(int(max_chars or 8000), 200000))
-        # Read DOM in a single pass and batch `annolid-idx` writes afterward to
-        # prevent forced synchronous layout thrashing on complex pages.
-        script = f"""
-(() => {{
-  try {{
-    const interactiveTags = new Set(["A", "BUTTON", "INPUT", "TEXTAREA", "SELECT"]);
-    const skipTags = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "SVG", "TEMPLATE"]);
-    const blockTags = new Set([
-      "DIV", "P", "H1", "H2", "H3", "H4", "H5", "H6", "LI", "TR",
-      "ARTICLE", "SECTION", "NAV", "HEADER", "FOOTER", "MAIN", "ASIDE", "PRE"
-    ]);
-    const isInteractive = (el) => {{
-      const tag = el.tagName;
-      if (interactiveTags.has(tag)) return true;
-      const role = el.getAttribute("role");
-      if (role === "button" || role === "link" || role === "menuitem") return true;
-      if (el.onclick != null || el.getAttribute("tabindex") != null) return true;
-      return false;
-    }};
-
-    let nextId = 1;
-    const parts = [];
-    const pendingIdx = [];
-
-    const isVisible = (el) => {{
-      const style = window.getComputedStyle(el);
-      if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return false;
-      if (style.display !== "contents" && el.offsetWidth === 0 && el.offsetHeight === 0) return false;
-      return true;
-    }};
-
-    const traverse = (node) => {{
-      if (node.nodeType === Node.TEXT_NODE) {{
-        const val = node.textContent.replace(/\\s+/g, " ").trim();
-        if (val) parts.push(val + " ");
-        return;
-      }}
-      if (node.nodeType !== Node.ELEMENT_NODE) return;
-
-      const tag = node.tagName;
-      if (skipTags.has(tag)) return;
-      if (!isVisible(node)) return;
-
-      const interactive = isInteractive(node);
-      if (interactive) {{
-        const idx = nextId++;
-        pendingIdx.push([node, String(idx)]);
-        let roleDesc = tag.toLowerCase();
-        if (tag === "INPUT" || tag === "BUTTON") {{
-          const type = node.getAttribute("type");
-          if (type) roleDesc += ` type=${{type}}`;
-        }}
-        parts.push(`\\n[${{idx}}: ${{roleDesc}}] `);
-      }} else if (blockTags.has(tag)) {{
-        parts.push("\\n");
-      }}
-
-      for (let child = node.firstChild; child; child = child.nextSibling) {{
-        traverse(child);
-      }}
-
-      if (interactive) {{
-        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {{
-          const val = node.value || "";
-          const ph = node.getAttribute("placeholder") || "";
-          if (val) parts.push(` (value: "${{val}}")`);
-          else if (ph) parts.push(` (placeholder: "${{ph}}")`);
-        }}
-        parts.push("\\n");
-      }} else if (blockTags.has(tag)) {{
-        parts.push("\\n");
-      }}
-    }};
-
-    if (document.body) traverse(document.body);
-
-    for (let i = 0; i < pendingIdx.length; i++) {{
-      const [el, idxStr] = pendingIdx[i];
-      if (el.getAttribute("annolid-idx") !== idxStr) {{
-        el.setAttribute("annolid-idx", idxStr);
-      }}
-    }}
-
-    const rawText = parts.join("").replace(/\\n{{3,}}/g, "\\n\\n").trim();
-    const title = String((document && document.title) || "");
-    const href = String((window && window.location && window.location.href) || "");
-    const truncated = rawText.length > {limit};
-    const part = truncated ? rawText.slice(0, {limit}) : rawText;
-
-    return {{ ok: true, text: part, title, url: href, length: rawText.length, truncated }};
-  }} catch (e) {{
-    return {{ ok: false, error: String(e) }};
-  }}
-}})()
-        """.strip()
-        payload = self._run_js_sync(script)
+        payload = self._run_js_sync(build_page_text_script(limit))
         if not isinstance(payload, dict):
             return {"ok": False, "error": "Failed to read page text."}
         if payload.get("error"):
@@ -1513,36 +1386,7 @@ class WebViewerWidget(QtWidgets.QWidget):
         value = str(selector or "").strip()
         if not value:
             return {"ok": False, "error": "selector is required"}
-        selector_js = json.dumps(value)
-        script = f"""
-(() => {{
-  let selector = {selector_js};
-  if (/^\\d+$/.test(selector)) {{
-    selector = `[annolid-idx="${{selector}}"]`;
-  }}
-  let el = null;
-  try {{
-    el = document.querySelector(selector);
-  }} catch (err) {{
-    return {{ ok: false, error: "Invalid selector: " + String(err), selector }};
-  }}
-  if (!el) return {{ ok: false, error: "Element not found", selector }};
-  try {{ el.scrollIntoView({{ behavior: "instant", block: "center" }}); }} catch (e) {{}}
-  try {{
-    if (typeof el.click === "function") {{
-      el.click();
-    }} else {{
-      el.dispatchEvent(new MouseEvent("click", {{ bubbles: true, cancelable: true, view: window }}));
-    }}
-  }} catch (err) {{
-    return {{ ok: false, error: String(err), selector }};
-  }}
-  const tag = String(el.tagName || "").toLowerCase();
-  const text = String(el.innerText || el.textContent || "").trim();
-  return {{ ok: true, selector, tag, text: text.slice(0, 200) }};
-}})()
-        """.strip()
-        payload = self._run_js_sync(script)
+        payload = self._run_js_sync(build_click_script(value))
         if isinstance(payload, dict):
             return dict(payload)
         return {"ok": False, "error": "Failed to click selector."}
@@ -1551,113 +1395,21 @@ class WebViewerWidget(QtWidgets.QWidget):
         selector_value = str(selector or "").strip()
         if not selector_value:
             return {"ok": False, "error": "selector is required"}
-        selector_js = json.dumps(selector_value)
-        text_js = json.dumps(str(text or ""))
-        submit_js = "true" if bool(submit) else "false"
-        script = f"""
-(() => {{
-  let selector = {selector_js};
-  if (/^\\d+$/.test(selector)) {{
-    selector = `[annolid-idx="${{selector}}"]`;
-  }}
-  const value = {text_js};
-  const submit = {submit_js};
-  let el = null;
-  try {{
-    el = document.querySelector(selector);
-  }} catch (err) {{
-    return {{ ok: false, error: "Invalid selector: " + String(err), selector }};
-  }}
-  if (!el) return {{ ok: false, error: "Element not found", selector }};
-  try {{ el.focus(); }} catch (e) {{}}
-
-  const isInputLike = (
-    el instanceof HTMLInputElement ||
-    el instanceof HTMLTextAreaElement ||
-    el.isContentEditable
-  );
-  if (!isInputLike) {{
-    return {{ ok: false, error: "Element is not input-like", selector }};
-  }}
-
-  if (el instanceof HTMLInputElement) {{
-    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
-    if (setter) setter.call(el, value);
-    else el.value = value;
-  }} else if (el instanceof HTMLTextAreaElement) {{
-    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
-    if (setter) setter.call(el, value);
-    else el.value = value;
-  }} else if (el.isContentEditable) {{
-    el.textContent = value;
-  }}
-  el.dispatchEvent(new Event("input", {{ bubbles: true }}));
-  el.dispatchEvent(new Event("change", {{ bubbles: true }}));
-
-  let submitted = false;
-  if (submit) {{
-    const form = (el.form || el.closest("form"));
-    if (form) {{
-      try {{ form.requestSubmit ? form.requestSubmit() : form.submit(); submitted = true; }} catch (e) {{}}
-    }} else {{
-      try {{
-        el.dispatchEvent(new KeyboardEvent("keydown", {{ key: "Enter", bubbles: true }}));
-        el.dispatchEvent(new KeyboardEvent("keyup", {{ key: "Enter", bubbles: true }}));
-      }} catch (e) {{}}
-    }}
-  }}
-  return {{ ok: true, selector, typedChars: value.length, submitted }};
-}})()
-        """.strip()
-        payload = self._run_js_sync(script)
+        payload = self._run_js_sync(
+            build_type_script(selector_value, str(text or ""), submit=bool(submit))
+        )
         if isinstance(payload, dict):
             return dict(payload)
         return {"ok": False, "error": "Failed to type into selector."}
 
     def scroll_by(self, delta_y: int = 800) -> dict:
-        amount = int(delta_y or 0)
-        script = f"""
-(() => {{
-  const deltaY = {amount};
-  window.scrollBy(0, deltaY);
-  const y = Number(window.scrollY || window.pageYOffset || 0);
-  const total = Number(
-    (document && document.documentElement && document.documentElement.scrollHeight) ||
-    (document && document.body && document.body.scrollHeight) || 0
-  );
-  return {{ ok: true, deltaY, scrollY: y, scrollHeight: total }};
-}})()
-        """.strip()
-        payload = self._run_js_sync(script)
+        payload = self._run_js_sync(build_scroll_script(int(delta_y or 0)))
         if isinstance(payload, dict):
             return dict(payload)
         return {"ok": False, "error": "Failed to scroll page."}
 
     def find_forms(self) -> dict:
-        script = """
-(() => {
-  const forms = Array.from(document.forms || []).slice(0, 50).map((form, i) => {
-    const fields = Array.from(form.elements || []).slice(0, 200).map((el) => ({
-      name: String(el.name || ""),
-      id: String(el.id || ""),
-      type: String(el.type || el.tagName || "").toLowerCase(),
-      placeholder: String(el.placeholder || ""),
-      required: !!el.required
-    }));
-    return {
-      index: i,
-      id: String(form.id || ""),
-      name: String(form.name || ""),
-      method: String(form.method || "get").toLowerCase(),
-      action: String(form.action || ""),
-      fieldCount: fields.length,
-      fields
-    };
-  });
-  return { ok: true, count: forms.length, forms };
-})()
-        """.strip()
-        payload = self._run_js_sync(script)
+        payload = self._run_js_sync(build_find_forms_script())
         if isinstance(payload, dict):
             return dict(payload)
         return {"ok": False, "error": "Failed to inspect forms."}
@@ -1674,10 +1426,30 @@ class WebViewerWidget(QtWidgets.QWidget):
         if self._source_url and (not text or text == "about:blank"):
             self.url_edit.setText(self._source_url)
             self._update_security_indicator(self._source_url)
+            self._update_nav_buttons()
             return
         self._source_url = ""
         self.url_edit.setText(text)
         self._update_security_indicator(text)
+        self._update_nav_buttons()
+
+    def _on_load_started(self) -> None:
+        self._is_loading = True
+        self._load_progress = 5
+        if hasattr(self, "load_progress_bar"):
+            self.load_progress_bar.setValue(5)
+            self.load_progress_bar.setVisible(True)
+        self._update_reload_button_state()
+        safe_single_shot(self, 0, self._update_nav_buttons)
+
+    def _on_load_progress(self, progress: int) -> None:
+        clamped = max(0, min(100, int(progress or 0)))
+        self._load_progress = clamped
+        self._is_loading = 0 < clamped < 100
+        if hasattr(self, "load_progress_bar"):
+            self.load_progress_bar.setValue(clamped)
+            self.load_progress_bar.setVisible(self._is_loading)
+        self._update_reload_button_state()
 
     def _is_pdf_url(self, url: str) -> bool:
         return _helper_is_pdf_url(url)
@@ -1690,8 +1462,15 @@ class WebViewerWidget(QtWidgets.QWidget):
         return _helper_resolve_pdf_download_url(url)
 
     def _on_load_finished(self, ok: bool) -> None:
-        url = self._current_url
+        self._is_loading = False
+        self._load_progress = 100 if ok else 0
+        if hasattr(self, "load_progress_bar"):
+            self.load_progress_bar.setVisible(False)
+            self.load_progress_bar.setValue(0)
+        self._update_reload_button_state()
+        safe_single_shot(self, 0, self._update_nav_buttons)
 
+        url = self._current_url
         if self._is_saveable_pdf_url(url):
             self.status_changed.emit(
                 "PDF loaded. Use Save to download and open in Annolid PDF Viewer."
@@ -1789,8 +1568,6 @@ class WebViewerWidget(QtWidgets.QWidget):
                 if original is not None:
                     clipboard.setText(original)
 
-        from annolid.gui.qt_threads import safe_single_shot
-
         safe_single_shot(self, 120, consume)
 
     @QtCore.Slot(QtCore.QPoint)
@@ -1803,7 +1580,7 @@ class WebViewerWidget(QtWidgets.QWidget):
         global_pos = self._web_view.mapToGlobal(position)
 
         def show_menu(selection: object) -> None:
-            if self._web_view is None:
+            if self._closing or self._web_view is None:
                 return
             payload = selection if isinstance(selection, dict) else {}
             selected_text = _clamp_text(
@@ -1826,136 +1603,109 @@ class WebViewerWidget(QtWidgets.QWidget):
             )
             can_resolve_pdf_selection = self._is_inline_pdf_context()
             menu = self._build_web_context_menu()
-            menu.insertSeparator(menu.actions()[0] if menu.actions() else None)
+            try:
+                menu.insertSeparator(menu.actions()[0] if menu.actions() else None)
 
-            lookup_action = QtWidgets.QAction("Look up in dictionary…", self)
-            lookup_action.setEnabled(
-                bool(self._extract_single_word(selected_text))
-                or can_resolve_pdf_selection
-            )
-            lookup_action.triggered.connect(
-                lambda: self._resolve_context_selection(
-                    selected_text,
-                    lambda text: self._request_dictionary_lookup(
-                        text, global_pos=global_pos
-                    ),
-                    empty_message="Select exactly one word to look up.",
+                lookup_action = QtWidgets.QAction("Look up in dictionary…", menu)
+                lookup_action.setEnabled(
+                    bool(self._extract_single_word(selected_text))
+                    or can_resolve_pdf_selection
                 )
-            )
-            menu.insertAction(
-                menu.actions()[0] if menu.actions() else None, lookup_action
-            )
-
-            explain_action = QtWidgets.QAction("Explain with Annolid Bot", self)
-            explain_action.setEnabled(bool(selected_text) or can_resolve_pdf_selection)
-            explain_action.triggered.connect(
-                lambda: self._resolve_context_selection(
-                    selected_text,
-                    self._request_bot_explanation,
+                lookup_action.triggered.connect(
+                    lambda: self._resolve_context_selection(
+                        selected_text,
+                        lambda text: self._request_dictionary_lookup(
+                            text, global_pos=global_pos
+                        ),
+                        empty_message="Select exactly one word to look up.",
+                    )
                 )
-            )
-            menu.insertAction(
-                menu.actions()[0] if menu.actions() else None, explain_action
-            )
-
-            bib_entries = self._extract_bibtex_entries(selected_text)
-            add_citation_action = QtWidgets.QAction("Add Citation to BibTeX File", self)
-            add_citation_action.setEnabled(
-                bool(bib_entries) or can_resolve_pdf_selection
-            )
-            add_citation_action.triggered.connect(
-                lambda: self._resolve_context_selection(
-                    selected_text,
-                    self._add_selected_citation_to_bib,
-                    empty_message="No selected citation text detected.",
-                )
-            )
-            menu.insertAction(
-                menu.actions()[0] if menu.actions() else None, add_citation_action
-            )
-
-            describe_image_action = QtWidgets.QAction(
-                "Describe image with Annolid Bot", self
-            )
-            describe_image_action.setEnabled(bool(image_src or image_data_url))
-            describe_image_action.triggered.connect(
-                lambda: self._request_bot_image_description(
-                    image_src=image_src,
-                    image_data_url=image_data_url,
-                )
-            )
-            menu.insertAction(
-                menu.actions()[0] if menu.actions() else None, describe_image_action
-            )
-
-            speak_action = QtWidgets.QAction("Speak selection", self)
-            speak_action.setEnabled(
-                (bool(selected_text) or can_resolve_pdf_selection)
-                and not self._speaking
-            )
-            speak_action.triggered.connect(
-                lambda: self._resolve_context_selection(
-                    selected_text,
-                    self._speak_selected_text,
-                )
-            )
-            menu.insertAction(
-                menu.actions()[0] if menu.actions() else None, speak_action
-            )
-
-            if self._speaking:
-                stop_action = QtWidgets.QAction("Stop speaking", self)
-                stop_action.triggered.connect(self._cancel_speaking)
                 menu.insertAction(
-                    menu.actions()[0] if menu.actions() else None, stop_action
+                    menu.actions()[0] if menu.actions() else None, lookup_action
                 )
 
-            menu.exec_(global_pos)
+                explain_action = QtWidgets.QAction("Explain with Annolid Bot", menu)
+                explain_action.setEnabled(
+                    bool(selected_text) or can_resolve_pdf_selection
+                )
+                explain_action.triggered.connect(
+                    lambda: self._resolve_context_selection(
+                        selected_text,
+                        self._request_bot_explanation,
+                    )
+                )
+                menu.insertAction(
+                    menu.actions()[0] if menu.actions() else None, explain_action
+                )
+
+                bib_entries = self._extract_bibtex_entries(selected_text)
+                add_citation_action = QtWidgets.QAction(
+                    "Add Citation to BibTeX File", menu
+                )
+                add_citation_action.setEnabled(
+                    bool(bib_entries) or can_resolve_pdf_selection
+                )
+                add_citation_action.triggered.connect(
+                    lambda: self._resolve_context_selection(
+                        selected_text,
+                        self._add_selected_citation_to_bib,
+                        empty_message="No selected citation text detected.",
+                    )
+                )
+                menu.insertAction(
+                    menu.actions()[0] if menu.actions() else None, add_citation_action
+                )
+
+                describe_image_action = QtWidgets.QAction(
+                    "Describe image with Annolid Bot", menu
+                )
+                describe_image_action.setEnabled(bool(image_src or image_data_url))
+                describe_image_action.triggered.connect(
+                    lambda: self._request_bot_image_description(
+                        image_src=image_src,
+                        image_data_url=image_data_url,
+                    )
+                )
+                menu.insertAction(
+                    menu.actions()[0] if menu.actions() else None, describe_image_action
+                )
+
+                speak_action = QtWidgets.QAction("Speak selection", menu)
+                speak_action.setEnabled(
+                    (bool(selected_text) or can_resolve_pdf_selection)
+                    and not self._speaking
+                )
+                speak_action.triggered.connect(
+                    lambda: self._resolve_context_selection(
+                        selected_text,
+                        self._speak_selected_text,
+                    )
+                )
+                menu.insertAction(
+                    menu.actions()[0] if menu.actions() else None, speak_action
+                )
+
+                if self._speaking:
+                    stop_action = QtWidgets.QAction("Stop speaking", menu)
+                    stop_action.triggered.connect(self._cancel_speaking)
+                    menu.insertAction(
+                        menu.actions()[0] if menu.actions() else None, stop_action
+                    )
+
+                menu.exec_(global_pos)
+            finally:
+                with contextlib.suppress(RuntimeError, AttributeError):
+                    menu.deleteLater()
 
         try:
             run_javascript_json(
                 page,
-                f"""(() => {{
-  const x = {int(position.x())};
-  const y = {int(position.y())};
-  const sel = window.getSelection ? window.getSelection() : null;
-  const selectedText = (!sel || sel.isCollapsed) ? '' : String(sel.toString() || '');
-  let imageSrc = '';
-  let imageDataUrl = '';
-  try {{
-    let el = document.elementFromPoint(x, y);
-    if (el) {{
-      if (el.tagName !== 'IMG' && typeof el.closest === 'function') {{
-        el = el.closest('img');
-      }}
-      if (el && el.tagName === 'IMG') {{
-        const img = el;
-        imageSrc = String(img.currentSrc || img.src || '').trim();
-        try {{
-          const w = Number(img.naturalWidth || img.width || 0);
-          const h = Number(img.naturalHeight || img.height || 0);
-          if (w > 0 && h > 0) {{
-            if ((w * h) > {_MAX_CONTEXT_MENU_IMAGE_PIXELS}) {{
-              return {{ selectedText, imageSrc, imageDataUrl }};
-            }}
-            const canvas = document.createElement('canvas');
-            canvas.width = w;
-            canvas.height = h;
-            const ctx = canvas.getContext('2d');
-            if (ctx) {{
-              ctx.drawImage(img, 0, 0, w, h);
-              imageDataUrl = String(canvas.toDataURL('image/png') || '');
-              if (imageDataUrl.length > {_MAX_CONTEXT_MENU_IMAGE_DATA_URL_CHARS}) {{
-                imageDataUrl = '';
-              }}
-            }}
-          }}
-        }} catch (e) {{}}
-      }}
-    }}
-  }} catch (e) {{}}
-  return {{ selectedText, imageSrc, imageDataUrl }};
-}})()""",
+                build_context_menu_hit_test_script(
+                    position.x(),
+                    position.y(),
+                    max_image_pixels=_MAX_CONTEXT_MENU_IMAGE_PIXELS,
+                    max_data_url_chars=_MAX_CONTEXT_MENU_IMAGE_DATA_URL_CHARS,
+                ),
                 show_menu,
             )
         except Exception:
@@ -2032,7 +1782,9 @@ class WebViewerWidget(QtWidgets.QWidget):
         layout.setSpacing(8)
 
         view = QtWidgets.QTextBrowser(dialog)
-        view.setOpenExternalLinks(True)
+        view.setOpenExternalLinks(False)
+        view.setOpenLinks(False)
+        view.anchorClicked.connect(self._open_safe_dictionary_link)
         if error:
             view.setPlainText(str(error))
         else:
@@ -2053,6 +1805,13 @@ class WebViewerWidget(QtWidgets.QWidget):
         dialog.raise_()
         dialog.activateWindow()
         self._active_dictionary_dialog = dialog
+
+    def _open_safe_dictionary_link(self, url: QtCore.QUrl) -> None:
+        target = str(url.toString() if url is not None else "").strip()
+        if not _is_safe_external_browser_url(target, allow_local_docs=False):
+            self.status_changed.emit("Blocked unsafe external link in dictionary.")
+            return
+        QtGui.QDesktopServices.openUrl(url)
 
     def _request_bot_explanation(self, selected_text: str) -> None:
         ok, message = explain_selection_with_annolid_bot(
@@ -2143,51 +1902,10 @@ class WebViewerWidget(QtWidgets.QWidget):
                 return "", "Selected image is too large to process safely."
             return WebViewerWidget._write_temp_image_bytes(raw, mime)
 
-        try:
-            parsed = urllib.parse.urlparse(src)
-        except Exception:
-            return "", "Selected image URL is invalid."
-        scheme = str(parsed.scheme or "").strip().lower()
-        if scheme not in {"http", "https"}:
-            return "", f"Unsupported image URL scheme: {scheme or 'unknown'}"
-
-        try:
-            req = build_http_request(
-                src,
-                headers={
-                    "User-Agent": (
-                        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-                        "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-                    )
-                },
-                allow_private=False,
-            )
-            with safe_urlopen(
-                req,
-                timeout=30,
-                allow_private=False,
-                urlopen_func=urllib.request.urlopen,
-            ) as response:
-                content_type = (
-                    str(response.headers.get("content-type") or "")
-                    .split(";", 1)[0]
-                    .strip()
-                    .lower()
-                )
-                raw = read_bounded(
-                    response,
-                    _MAX_CONTEXT_MENU_IMAGE_BYTES,
-                    label="Selected image",
-                )
-            if not raw:
-                return "", "Selected image URL returned no data."
-            if content_type and not content_type.startswith("image/"):
-                return "", "Selected URL did not return an image."
-            return WebViewerWidget._write_temp_image_bytes(raw, content_type)
-        except ValueError as exc:
-            return "", str(exc)
-        except Exception as exc:
-            return "", f"Failed to fetch selected image: {exc}"
+        return _fetch_remote_context_image(
+            src,
+            urlopen_func=urllib.request.urlopen,
+        )
 
     @QtCore.Slot(str, str, str, str)
     def _on_context_image_fetched(
