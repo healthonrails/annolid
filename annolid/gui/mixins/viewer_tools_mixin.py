@@ -248,8 +248,10 @@ class ViewerToolsMixin:
         return manager
 
     def _show_flybody_static_example(self, manager) -> bool:
+        from annolid.gui.threejs_examples import default_threejs_examples_dir
+
         try:
-            base_dir = Path(tempfile.gettempdir()) / "annolid_threejs_examples"
+            base_dir = default_threejs_examples_dir()
             example_path = generate_threejs_example("flybody_simulation_json", base_dir)
         except Exception as exc:
             QtWidgets.QMessageBox.warning(
@@ -404,6 +406,11 @@ class ViewerToolsMixin:
         )
 
     def open_threejs_example(self, example_id: str):
+        from annolid.gui.threejs_examples import default_threejs_examples_dir
+        from annolid.gui.widgets.web_viewer_helpers import (
+            _is_safe_external_browser_url,
+        )
+
         manager = self._resolve_threejs_manager()
         if manager is None:
             QtWidgets.QMessageBox.warning(
@@ -413,7 +420,7 @@ class ViewerToolsMixin:
             )
             return
         try:
-            base_dir = Path(tempfile.gettempdir()) / "annolid_threejs_examples"
+            base_dir = default_threejs_examples_dir()
             example_path = generate_threejs_example(example_id, base_dir)
         except Exception as exc:
             QtWidgets.QMessageBox.warning(
@@ -446,9 +453,10 @@ class ViewerToolsMixin:
                     manager, "show_url_in_viewer"
                 ) and manager.show_url_in_viewer(url):
                     return
-                import webbrowser
+                if _is_safe_external_browser_url(url):
+                    import webbrowser
 
-                webbrowser.open(url)
+                    webbrowser.open(url)
                 return
 
             QtWidgets.QMessageBox.warning(

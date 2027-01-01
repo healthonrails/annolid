@@ -212,22 +212,22 @@ class ThreeJsZarrPayloadMixin:
             source_path=source_path,
             intensity_inverted=bool(intensity_inverted),
         )
-        points: list[dict[str, Any]] = []
         z_len, y_len, x_len = [int(v) for v in dense_volume.shape]
         z_scale = float(max(1, int(stride)) * float(spatial_spacing[0]))
         y_scale = float(max(1, int(stride)) * float(spatial_spacing[1]))
         x_scale = float(max(1, int(stride)) * float(spatial_spacing[2]))
         interleaved_detected = "interleaved" in str(source_path.stem or "").lower()
-        for idx, (z, y, x) in enumerate(coords):
-            points.append(
-                {
-                    "label": f"v{idx}",
-                    "x": float(min(int(x), x_len - 1) * x_scale),
-                    "y": float(-min(int(y), y_len - 1) * y_scale),
-                    "z": float(-min(int(z), z_len - 1) * z_scale),
-                    "confidence": float(values[idx]),
-                }
-            )
+        points = self._build_volume_points(
+            coords=coords,
+            values=values,
+            z_len=z_len,
+            y_len=y_len,
+            x_len=x_len,
+            z_scale=z_scale,
+            y_scale=y_scale,
+            x_scale=x_scale,
+            np_module=np,
+        )
 
         payload: dict[str, Any] = {
             "kind": "annolid-simulation-v1",
@@ -691,12 +691,60 @@ class ThreeJsZarrPayloadMixin:
             names = []
         return names
 
+    @staticmethod
+    def _build_volume_points(
+        *,
+        coords: Any,
+        values: Any,
+        z_len: int,
+        y_len: int,
+        x_len: int,
+        z_scale: float,
+        y_scale: float,
+        x_scale: float,
+        np_module: Any,
+    ) -> list[dict[str, Any]]:
+        if getattr(coords, "shape", (0,))[0] <= 0:
+            return []
+        np = np_module
+        xs = (np.minimum(coords[:, 2], x_len - 1).astype(np.float64) * x_scale).tolist()
+        ys = (
+            -np.minimum(coords[:, 1], y_len - 1).astype(np.float64) * y_scale
+        ).tolist()
+        zs = (
+            -np.minimum(coords[:, 0], z_len - 1).astype(np.float64) * z_scale
+        ).tolist()
+        confs = values.tolist()
+        return [
+            {
+                "label": f"v{idx}",
+                "x": x,
+                "y": y,
+                "z": z,
+                "confidence": conf,
+            }
+            for idx, (x, y, z, conf) in enumerate(zip(xs, ys, zs, confs))
+        ]
+
+    @staticmethod
+    def _extract_zarr_multiscales(attrs: Any) -> list[Any] | None:
+        """Extract OME-Zarr v0.4 (root ``multiscales``) or v0.5 (``ome.multiscales``)."""
+        if attrs is None:
+            return None
+        multiscales = attrs.get("multiscales")
+        if isinstance(multiscales, list) and multiscales:
+            return multiscales
+        ome = attrs.get("ome")
+        if isinstance(ome, dict):
+            ome_multiscales = ome.get("multiscales")
+            if isinstance(ome_multiscales, list) and ome_multiscales:
+                return ome_multiscales
+        return None
+
     def _zarr_multiscale_candidates(self, root: Any) -> list[tuple[Any, str, Any]]:
         attrs = getattr(root, "attrs", None)
-        if attrs is None:
-            return []
-        multiscales = attrs.get("multiscales")
-        if not isinstance(multiscales, list) or not multiscales:
+        multiscales = self._extract_zarr_multiscales(attrs)
+        if not multiscales:
             return []
         primary = multiscales[0]
         if not isinstance(primary, dict):
@@ -737,8 +785,8 @@ class ThreeJsZarrPayloadMixin:
     ) -> list[float]:
         spacing_by_axis: list[float] = [1.0 for _ in range(len(shape))]
         attrs = getattr(source, "attrs", None)
-        multiscales = attrs.get("multiscales") if attrs is not None else None
-        if isinstance(multiscales, list) and multiscales:
+        multiscales = cls._extract_zarr_multiscales(attrs)
+        if multiscales:
             primary = multiscales[0]
             if isinstance(primary, dict):
                 datasets = primary.get("datasets")

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -19,7 +18,10 @@ from annolid.gui.flybody_support import (
     pick_ready_flybody_runtime,
     summarize_flybody_status,
 )
-from annolid.gui.threejs_examples import generate_threejs_example
+from annolid.gui.threejs_examples import (
+    default_threejs_examples_dir,
+    generate_threejs_example,
+)
 from annolid.gui.workers import FlexibleWorker
 from annolid.simulation import (
     SimulationRunRequest,
@@ -282,8 +284,7 @@ class SimulationViewerController(WindowControllerBase):
         prepare_payload = prepare_payload_fn or vtm._prepare_live_flybody_view_payload
         read_tail = read_log_tail_fn or vtm._read_log_tail
 
-        base_dir = Path(tempfile.gettempdir()) / "annolid_threejs_examples"
-        base_dir.mkdir(parents=True, exist_ok=True)
+        base_dir = default_threejs_examples_dir()
         payload_path = base_dir / f"flybody_live_{behavior}.json"
         if check_recent(payload_path, behavior=behavior, controller="connectome"):
             logger.info("Reusing cached live FlyBody example payload: %s", payload_path)

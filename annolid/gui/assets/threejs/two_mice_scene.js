@@ -10320,11 +10320,41 @@ function disposeSceneResources() {
   controls.dispose();
   gui.destroy();
 }
-window.addEventListener('pagehide', disposeSceneResources, { once: true });
+let viewerActive = true;
+function shouldRunSceneLoop() {
+  return !sceneDisposed && viewerActive && !document.hidden;
+}
+
+function syncSceneLoop() {
+  if (DATASET_CAPTURE) return;
+  if (!shouldRunSceneLoop()) {
+    if (animationFrameId) {
+      cancelAnimationFrame(animationFrameId);
+      animationFrameId = 0;
+    }
+    return;
+  }
+  if (!animationFrameId) {
+    clock.getDelta();
+    animationFrameId = requestAnimationFrame(animate);
+  }
+}
+
+window.__annolidSetViewerActive = (active) => {
+  viewerActive = active !== false;
+  syncSceneLoop();
+};
+document.addEventListener('visibilitychange', syncSceneLoop);
+
+window.addEventListener('pagehide', () => {
+  document.removeEventListener('visibilitychange', syncSceneLoop);
+  disposeSceneResources();
+}, { once: true });
 
 function animate() {
+  animationFrameId = 0;
   if (sceneDisposed) return;
-  if (!DATASET_CAPTURE) animationFrameId = requestAnimationFrame(animate);
+  if (!DATASET_CAPTURE && !shouldRunSceneLoop()) return;
   if (!DATASET_CAPTURE) {
     const frameDt = Math.min(clock.getDelta(), 0.2);
     const simulationStart = performance.now();
@@ -10391,10 +10421,17 @@ function animate() {
   if (DATASET_CAPTURE) canvas.dataset.datasetReady = 'true';
   canvas.dataset.sceneReady = 'true';
   document.getElementById('scene-status').textContent = '';
+  if (!DATASET_CAPTURE && shouldRunSceneLoop()) {
+    animationFrameId = requestAnimationFrame(animate);
+  }
 }
 initFlyBrainMonitorUI();
 flyBrainRuntimeReady = true;
 if (FLY_BRAIN_DEFAULT) {
   syncFlyBrainMode();
 }
-animate();
+if (DATASET_CAPTURE) {
+  animate();
+} else {
+  syncSceneLoop();
+}

@@ -717,24 +717,52 @@ class ThreeJsTiffPayloadMixin:
             render_defaults["section_emphasis"] = "neutral"
         interleaved_detected = "interleaved" in str(path.stem or "").lower()
 
-        points: list[dict[str, Any]] = []
-        for idx, (z, y, x) in enumerate(coords):
-            point = {
-                "label": f"v{idx}",
-                "x": float(min(int(x), x_len - 1) * x_scale),
-                "y": float(-min(int(y), y_len - 1) * y_scale),
-                "z": float(-min(int(z), z_len - 1) * z_scale),
-                "confidence": float(values[idx]),
-            }
+        points: list[dict[str, Any]]
+        if coords.shape[0] > 0:
+            xs = (
+                np.minimum(coords[:, 2], x_len - 1).astype(np.float64) * x_scale
+            ).tolist()
+            ys = (
+                -np.minimum(coords[:, 1], y_len - 1).astype(np.float64) * y_scale
+            ).tolist()
+            zs = (
+                -np.minimum(coords[:, 0], z_len - 1).astype(np.float64) * z_scale
+            ).tolist()
+            confs = values.tolist()
             if is_label_volume and label_indices_i32 is not None:
-                label_index = int(label_indices_i32[int(z), int(y), int(x)])
-                point["label_index"] = int(label_index)
-                point["label_id"] = (
-                    int(label_id_lut[label_index - 1])
-                    if label_index > 0 and label_index <= len(label_id_lut)
-                    else int(label_index)
-                )
-            points.append(point)
+                label_idxs = label_indices_i32[
+                    coords[:, 0], coords[:, 1], coords[:, 2]
+                ].tolist()
+                lut_len = len(label_id_lut)
+                points = [
+                    {
+                        "label": f"v{idx}",
+                        "x": x,
+                        "y": y,
+                        "z": z,
+                        "confidence": conf,
+                        "label_index": lidx,
+                        "label_id": int(label_id_lut[lidx - 1])
+                        if 0 < lidx <= lut_len
+                        else lidx,
+                    }
+                    for idx, (x, y, z, conf, lidx) in enumerate(
+                        zip(xs, ys, zs, confs, label_idxs)
+                    )
+                ]
+            else:
+                points = [
+                    {
+                        "label": f"v{idx}",
+                        "x": x,
+                        "y": y,
+                        "z": z,
+                        "confidence": conf,
+                    }
+                    for idx, (x, y, z, conf) in enumerate(zip(xs, ys, zs, confs))
+                ]
+        else:
+            points = []
 
         payload: dict[str, Any] = {
             "kind": "annolid-simulation-v1",

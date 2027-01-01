@@ -845,10 +845,41 @@ wireControls();
 const clock = new THREE.Clock();
 let simAccum = 0;
 let animationFrameId = 0;
+let viewerActive = true;
+let sceneDisposed = false;
+const _ratTargetOffset = new THREE.Vector3(-0.22, 0.44, 0);
+const _ratTargetScratch = new THREE.Vector3();
+
+function shouldRunRatLoop() {
+  return !sceneDisposed && viewerActive && !document.hidden && Boolean(rat);
+}
+
+function syncRatLoop() {
+  if (DATASET_CAPTURE) return;
+  if (!shouldRunRatLoop()) {
+    if (animationFrameId) {
+      cancelAnimationFrame(animationFrameId);
+      animationFrameId = 0;
+    }
+    return;
+  }
+  if (!animationFrameId) {
+    clock.getDelta();
+    animationFrameId = requestAnimationFrame(animate);
+  }
+}
+
+window.__annolidSetViewerActive = (active) => {
+  viewerActive = active !== false;
+  syncRatLoop();
+};
+document.addEventListener('visibilitychange', syncRatLoop);
 
 function animate() {
+  animationFrameId = 0;
+  if (sceneDisposed) return;
+  if (!DATASET_CAPTURE && !shouldRunRatLoop()) return;
   if (!DATASET_CAPTURE) {
-    animationFrameId = requestAnimationFrame(animate);
     const frameDt = Math.min(clock.getDelta(), 0.1);
     if (!uiState.paused && !document.hidden) {
       simAccum += frameDt;
@@ -876,7 +907,8 @@ function animate() {
       showKeypoints: uiState.showKeypoints,
     });
     if (activeArena !== 'treadmill') {
-      controls.target.lerp(rat.root.position.clone().add(new THREE.Vector3(-0.22, 0.44, 0)), 0.08);
+      _ratTargetScratch.copy(rat.root.position).add(_ratTargetOffset);
+      controls.target.lerp(_ratTargetScratch, 0.08);
     }
     updateHudReadout(lastState);
     drawSpinalMonitor();
@@ -887,6 +919,9 @@ function animate() {
   canvas.dataset.sceneReady = 'true';
   const statusEl = document.getElementById('scene-status');
   if (statusEl) statusEl.textContent = '';
+  if (!DATASET_CAPTURE && shouldRunRatLoop()) {
+    animationFrameId = requestAnimationFrame(animate);
+  }
 }
 
 async function initScene() {
@@ -933,7 +968,11 @@ async function initScene() {
     });
   }
 
-  animate();
+  if (DATASET_CAPTURE) {
+    animate();
+  } else {
+    syncRatLoop();
+  }
 }
 
 initScene().catch(err => {
@@ -947,6 +986,8 @@ initScene().catch(err => {
 window.addEventListener(
   'pagehide',
   () => {
+    sceneDisposed = true;
+    document.removeEventListener('visibilitychange', syncRatLoop);
     if (animationFrameId) {
       cancelAnimationFrame(animationFrameId);
       animationFrameId = 0;

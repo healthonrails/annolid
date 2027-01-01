@@ -322,9 +322,13 @@ export function parsePLYBuffer(arrayBuffer) {
     if (kw === "format" && parts.length >= 2) {
       format = parts[1].toLowerCase();
     } else if (kw === "element" && parts.length >= 3) {
+      const elemCount = parseInt(parts[2], 10);
+      if (!Number.isInteger(elemCount) || elemCount < 0) {
+        throw new Error(`Invalid PLY element count: ${parts[2]}`);
+      }
       currentElem = {
         name: parts[1].toLowerCase(),
-        count: parseInt(parts[2], 10) || 0,
+        count: elemCount,
         properties: [],
       };
       elements.push(currentElem);
@@ -836,9 +840,12 @@ export function parseGLBBuffer(arrayBuffer, THREE) {
   }
 
   const rootGroup = new THREE.Group();
-  const buildNode = (nodeIdx) => {
+  const buildNode = (nodeIdx, ancestors = new Set()) => {
+    if (ancestors.has(nodeIdx)) return null;
     const nodeDef = gltf.nodes && gltf.nodes[nodeIdx];
     if (!nodeDef) return null;
+    const nextAncestors = new Set(ancestors);
+    nextAncestors.add(nodeIdx);
     const group = new THREE.Group();
     if (nodeDef.name) group.name = String(nodeDef.name);
     if (Array.isArray(nodeDef.matrix) && nodeDef.matrix.length === 16) {
@@ -925,7 +932,7 @@ export function parseGLBBuffer(arrayBuffer, THREE) {
     }
 
     for (const childIdx of nodeDef.children || []) {
-      const child = buildNode(childIdx);
+      const child = buildNode(childIdx, nextAncestors);
       if (child) group.add(child);
     }
     return group;

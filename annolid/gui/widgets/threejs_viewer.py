@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import contextlib
 import html
 import json
 import time
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, List, Optional
 from urllib.parse import parse_qs, urlparse
 
 from qtpy import QtCore, QtGui, QtWidgets
@@ -20,20 +21,63 @@ except Exception:
     QtWebEngineWidgets = None  # type: ignore
     _WEBENGINE_AVAILABLE = False
 
+try:
+    from qtpy import QtWebEngineCore  # type: ignore
+except Exception:
+    QtWebEngineCore = None  # type: ignore
+
+from annolid.gui.qt_threads import safe_single_shot
+from annolid.gui.threejs_support import supports_threejs_canvas
 from annolid.gui.widgets.threejs_viewer_server import (
     _ensure_threejs_http_server,
     _register_threejs_http_model,
+    _unregister_threejs_http_model,
+)
+from annolid.gui.widgets.web_viewer_helpers import (
+    _is_safe_external_browser_url,
+    _should_allow_webengine_navigation,
+)
+from annolid.gui.widgets.web_viewer_page import (
+    build_annolid_request_interceptor_class,
 )
 from annolid.gui.widgets.webengine_lifecycle import (
     create_ephemeral_web_profile,
     release_webengine_view,
     try_load_qtwebengine_widgets,
 )
-from annolid.gui.threejs_support import supports_threejs_canvas
 from annolid.utils.logger import logger
 
 _ThreeJsWebEnginePage = None
+_ThreeJsUrlRequestInterceptor = None
 
+_THREEJS_LOCAL_IMPORTMAP = json.dumps(
+    {
+        "imports": {
+            "three": "./threejs/three.module.min.js",
+            "three/addons/controls/OrbitControls.js": "./threejs/three_orbit_controls.min.js",
+            "three/examples/jsm/controls/OrbitControls.js": "./threejs/three_orbit_controls.min.js",
+            "three/addons/environments/RoomEnvironment.js": "./threejs/three_room_environment.min.js",
+            "three/examples/jsm/environments/RoomEnvironment.js": "./threejs/three_room_environment.min.js",
+            "three/addons/renderers/CSS2DRenderer.js": "./threejs/three_css2d_renderer.min.js",
+            "three/examples/jsm/renderers/CSS2DRenderer.js": "./threejs/three_css2d_renderer.min.js",
+            "three/": "https://esm.sh/three@0.182.0/",
+        }
+    }
+)
+_THREEJS_LOCAL_ROOT_IMPORTMAP = json.dumps(
+    {
+        "imports": {
+            "three": "/threejs/three.module.min.js",
+            "three/addons/controls/OrbitControls.js": "/threejs/three_orbit_controls.min.js",
+            "three/examples/jsm/controls/OrbitControls.js": "/threejs/three_orbit_controls.min.js",
+            "three/addons/environments/RoomEnvironment.js": "/threejs/three_room_environment.min.js",
+            "three/examples/jsm/environments/RoomEnvironment.js": "/threejs/three_room_environment.min.js",
+            "three/addons/renderers/CSS2DRenderer.js": "/threejs/three_css2d_renderer.min.js",
+            "three/examples/jsm/renderers/CSS2DRenderer.js": "/threejs/three_css2d_renderer.min.js",
+            "three/": "https://esm.sh/three@0.182.0/",
+        }
+    }
+)
 _THREEJS_IMPORTMAP = json.dumps(
     {
         "imports": {
@@ -43,19 +87,28 @@ _THREEJS_IMPORTMAP = json.dumps(
     }
 )
 
+_REALTIME_INFLIGHT_WATCHDOG_S = 1.5
+
 
 def _classify_threejs_navigation(
-    target_url: str, current_url: str
+    target_url: str,
+    current_url: str,
+    *,
+    is_main_frame: bool = True,
+    is_user_typed: bool = False,
 ) -> tuple[str, tuple[str, ...]]:
     """Classify a Three.js WebEngine navigation request without requiring QtWebEngine.
 
     Returns ``(decision, payload)`` where ``decision`` is one of:
     - ``"allow"``: delegate to normal WebEngine navigation
-    - ``"block"``: reject navigation (e.g., ``file://`` or untrusted ``annolid://``)
+    - ``"block"``: reject navigation (e.g., ``file://``, SSRF, or untrusted ``annolid://``)
     - ``"flybody"``: emit ``flybody_command_requested(action, behavior)`` and reject nav
     - ``"brain3d"``: emit ``region_picked(region_id)`` and reject nav
     """
-    parsed = urlparse(str(target_url or ""))
+    raw_target = str(target_url or "").strip()
+    if "\0" in raw_target:
+        return ("block", ())
+    parsed = urlparse(raw_target)
     scheme = (parsed.scheme or "").lower()
     if scheme == "annolid":
         cur_url = urlparse(str(current_url or ""))
@@ -88,6 +141,18 @@ def _classify_threejs_navigation(
     if scheme == "file":
         logger.warning("Blocked direct file:// navigation in Three.js viewer")
         return ("block", ())
+    if not _should_allow_webengine_navigation(
+        raw_target,
+        current_url=str(current_url or ""),
+        is_user_typed=bool(is_user_typed),
+        is_main_frame=bool(is_main_frame),
+    ):
+        logger.warning(
+            "Blocked unsafe navigation in Three.js viewer: %s (from %s)",
+            raw_target,
+            current_url or "none",
+        )
+        return ("block", ())
     return ("allow", ())
 
 
@@ -98,10 +163,65 @@ def _build_threejs_webengine_page_class():
 
         def __init__(self, *args, **kwargs) -> None:
             super().__init__(*args, **kwargs)
+            self._allow_next_set_html = False
             self._install_threejs_importmap_injector()
+            with contextlib.suppress(Exception):
+                self.featurePermissionRequested.connect(
+                    self._on_feature_permission_requested
+                )
+            with contextlib.suppress(Exception):
+                cert_signal = getattr(self, "certificateError", None)
+                if cert_signal is not None and hasattr(cert_signal, "connect"):
+                    cert_signal.connect(self._on_certificate_error)
+
+        def setHtml(  # noqa: N802 - Qt override
+            self,
+            html_content: str,
+            baseUrl: Optional[QtCore.QUrl] = None,
+        ) -> None:
+            # Arm a one-shot guard so Chromium's internal data:text/html
+            # navigation created by trusted setHtml() succeeds without opening
+            # arbitrary data:text/html navigations.
+            self._allow_next_set_html = True
+            super().setHtml(html_content, QtCore.QUrl() if baseUrl is None else baseUrl)
+
+        def setUrl(self, url: QtCore.QUrl) -> None:  # noqa: N802 - Qt override
+            self._allow_next_set_html = False
+            super().setUrl(url)
+
+        def _on_certificate_error(self, error: Any) -> None:
+            url_text = ""
+            with contextlib.suppress(Exception):
+                url_obj = error.url() if callable(getattr(error, "url", None)) else None
+                url_text = str(url_obj.toString() if url_obj is not None else "")
+            logger.warning(
+                "Three.js QtWebEngine rejected invalid TLS certificate for %s",
+                url_text or "unknown host",
+            )
+            reject_fn = getattr(error, "rejectCertificate", None)
+            if callable(reject_fn):
+                with contextlib.suppress(Exception):
+                    reject_fn()
+
+        def _on_feature_permission_requested(
+            self,
+            security_origin: QtCore.QUrl,
+            feature: object,
+        ) -> None:
+            page_cls = QtWebEngineWidgets.QWebEnginePage
+            policy_enum = getattr(page_cls, "PermissionPolicy", page_cls)
+            denied_policy = getattr(
+                policy_enum,
+                "PermissionDeniedByUser",
+                getattr(page_cls, "PermissionDeniedByUser", None),
+            )
+            if denied_policy is None:
+                return
+            with contextlib.suppress(Exception):
+                self.setFeaturePermission(security_origin, feature, denied_policy)
 
         def _install_threejs_importmap_injector(self) -> None:
-            """Inject an import map so external HTML can resolve bare `three` imports."""
+            """Inject a local-first import map so HTML can resolve bare `three` imports."""
             try:
                 script = QtWebEngineWidgets.QWebEngineScript()
                 script.setName("annolid_threejs_importmap")
@@ -111,9 +231,11 @@ def _build_threejs_webengine_page_class():
   try {{
     const hasImportMap = !!document.querySelector('script[type="importmap"]');
     if (hasImportMap) return;
+    const host = (window.location && window.location.hostname || '').toLowerCase();
+    const isLocal = host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
     const script = document.createElement('script');
     script.type = 'importmap';
-    script.textContent = {json.dumps(_THREEJS_IMPORTMAP)};
+    script.textContent = isLocal ? {json.dumps(_THREEJS_LOCAL_ROOT_IMPORTMAP)} : {json.dumps(_THREEJS_IMPORTMAP)};
     const head = document.head || document.documentElement;
     if (!head) return;
     head.insertBefore(script, head.firstChild);
@@ -161,16 +283,31 @@ def _build_threejs_webengine_page_class():
                     return
                 if url is None or not url.isValid() or url.isEmpty():
                     return
-                scheme = str(url.scheme() or "").strip().lower()
-                if scheme in {"http", "https"}:
+                target = str(url.toString() or "").strip()
+                if not target or target.lower() == "about:blank":
+                    return
+                origin_url = ""
+                with contextlib.suppress(Exception):
+                    current_qurl = self.url()
+                    origin_url = str(
+                        current_qurl.toString() if current_qurl is not None else ""
+                    ).strip()
+                if _is_safe_external_browser_url(
+                    target
+                ) and _should_allow_webengine_navigation(
+                    target,
+                    current_url=origin_url,
+                    is_user_typed=False,
+                    is_main_frame=True,
+                ):
                     QtGui.QDesktopServices.openUrl(url)
-                from annolid.gui.qt_threads import safe_single_shot
-
+                else:
+                    logger.warning(
+                        "Blocked unsafe popup URL in Three.js viewer: %s", target
+                    )
                 safe_single_shot(page, 0, _dispose_popup)
 
             page.urlChanged.connect(handle_url_changed)
-            from annolid.gui.qt_threads import safe_single_shot
-
             safe_single_shot(page, 5000, _dispose_popup)
             return page
 
@@ -181,8 +318,39 @@ def _build_threejs_webengine_page_class():
             is_main_frame: bool,
         ) -> bool:
             try:
+                target = str(url.toString() if url is not None else "").strip()
+                current_url = ""
+                with contextlib.suppress(Exception):
+                    current_qurl = self.url()
+                    current_url = str(
+                        current_qurl.toString() if current_qurl is not None else ""
+                    ).strip()
+                page_cls = QtWebEngineWidgets.QWebEnginePage
+                nav_enum = getattr(page_cls, "NavigationType", page_cls)
+                typed_value = getattr(
+                    nav_enum,
+                    "NavigationTypeTyped",
+                    getattr(page_cls, "NavigationTypeTyped", None),
+                )
+                is_user_typed = bool(
+                    typed_value is not None and nav_type == typed_value
+                )
+                allow_set_html = bool(self._allow_next_set_html)
+                if allow_set_html:
+                    self._allow_next_set_html = False
+                    if (
+                        bool(is_main_frame)
+                        and is_user_typed
+                        and target.lower().startswith("data:text/html")
+                    ):
+                        return super().acceptNavigationRequest(
+                            url, nav_type, is_main_frame
+                        )
                 decision, payload = _classify_threejs_navigation(
-                    url.toString(), self.url().toString()
+                    target,
+                    current_url,
+                    is_main_frame=bool(is_main_frame),
+                    is_user_typed=is_user_typed,
                 )
                 if decision == "flybody":
                     self.flybody_command_requested.emit(payload[0], payload[1])
@@ -204,7 +372,8 @@ def _build_threejs_webengine_page_class():
 
 
 def _ensure_webengine_loaded() -> bool:
-    global QtWebEngineWidgets, _WEBENGINE_AVAILABLE, _ThreeJsWebEnginePage
+    global QtWebEngineWidgets, QtWebEngineCore, _WEBENGINE_AVAILABLE
+    global _ThreeJsWebEnginePage, _ThreeJsUrlRequestInterceptor
     if (
         _WEBENGINE_AVAILABLE
         and QtWebEngineWidgets is not None
@@ -217,14 +386,27 @@ def _ensure_webengine_loaded() -> bool:
         _WEBENGINE_AVAILABLE = False
         return False
     QtWebEngineWidgets = loaded
+    if QtWebEngineCore is None:
+        with contextlib.suppress(Exception):
+            from qtpy import QtWebEngineCore as _qwe_core  # type: ignore
+
+            QtWebEngineCore = _qwe_core
     _WEBENGINE_AVAILABLE = True
     if _ThreeJsWebEnginePage is None:
         _ThreeJsWebEnginePage = _build_threejs_webengine_page_class()
+    if _ThreeJsUrlRequestInterceptor is None and QtWebEngineCore is not None:
+        _ThreeJsUrlRequestInterceptor = build_annolid_request_interceptor_class(
+            QtWebEngineCore
+        )
     return True
 
 
 if _WEBENGINE_AVAILABLE and QtWebEngineWidgets is not None:
     _ThreeJsWebEnginePage = _build_threejs_webengine_page_class()
+    if QtWebEngineCore is not None:
+        _ThreeJsUrlRequestInterceptor = build_annolid_request_interceptor_class(
+            QtWebEngineCore
+        )
 
 
 def _create_ephemeral_web_profile(
@@ -234,6 +416,27 @@ def _create_ephemeral_web_profile(
     if not _WEBENGINE_AVAILABLE:
         return None
     return create_ephemeral_web_profile(QtWebEngineWidgets)
+
+
+def _apply_threejs_webengine_security_settings(settings: Any) -> None:
+    """Disable high-risk QtWebEngine attributes across Qt5 and Qt6 enums."""
+    if settings is None or QtWebEngineWidgets is None:
+        return
+    settings_cls = getattr(QtWebEngineWidgets, "QWebEngineSettings", None)
+    if settings_cls is None:
+        return
+    attr_enum = getattr(settings_cls, "WebAttribute", settings_cls)
+    for attr_name in (
+        "LocalContentCanAccessRemoteUrls",
+        "LocalContentCanAccessFileUrls",
+        "JavascriptCanAccessClipboard",
+        "AllowRunningInsecureContent",
+        "AllowGeolocationOnInsecureOrigins",
+    ):
+        attr = getattr(attr_enum, attr_name, getattr(settings_cls, attr_name, None))
+        if attr is not None:
+            with contextlib.suppress(Exception):
+                settings.setAttribute(attr, False)
 
 
 class ThreeJsViewerWidget(QtWidgets.QWidget):
@@ -247,7 +450,13 @@ class ThreeJsViewerWidget(QtWidgets.QWidget):
         super().__init__(parent)
         self._web_view = None
         self._web_profile = None
+        self._url_request_interceptor = None
         self._current_path: Optional[Path] = None
+        self._active_model_url: Optional[str] = None
+        self._load_generation: int = 0
+        self._closing: bool = False
+        self._realtime_frame_inflight: bool = False
+        self._realtime_frame_sent_at: float = 0.0
         _ensure_webengine_loaded()
         self._build_ui()
 
@@ -294,7 +503,7 @@ class ThreeJsViewerWidget(QtWidgets.QWidget):
   <meta charset="utf-8" />
   <link rel="stylesheet" href="threejs/annolid_threejs_viewer.css" />
   <script type="importmap">
-    {_THREEJS_IMPORTMAP}
+    {_THREEJS_LOCAL_IMPORTMAP}
   </script>
   <script>
     window.__annolidThreeTitle = {escaped_title};
@@ -421,6 +630,7 @@ class ThreeJsViewerWidget(QtWidgets.QWidget):
         try:
             self._web_profile = _create_ephemeral_web_profile(self._web_view)
             if self._web_profile is not None:
+                self._attach_profile_security_guards(self._web_profile)
                 page = _ThreeJsWebEnginePage(self._web_profile, self._web_view)
             else:
                 page = _ThreeJsWebEnginePage(self._web_view)
@@ -433,33 +643,136 @@ class ThreeJsViewerWidget(QtWidgets.QWidget):
                 exc_info=True,
             )
         try:
-            settings = self._web_view.settings()
-            local_remote_attr = getattr(
-                QtWebEngineWidgets.QWebEngineSettings,
-                "LocalContentCanAccessRemoteUrls",
-                None,
-            )
-            local_file_attr = getattr(
-                QtWebEngineWidgets.QWebEngineSettings,
-                "LocalContentCanAccessFileUrls",
-                None,
-            )
-            if local_remote_attr is not None:
-                settings.setAttribute(local_remote_attr, False)
-            if local_file_attr is not None:
-                settings.setAttribute(local_file_attr, False)
+            _apply_threejs_webengine_security_settings(self._web_view.settings())
         except (RuntimeError, TypeError, AttributeError, ValueError):
             logger.debug(
-                "Failed configuring Three.js WebEngine local content attributes",
+                "Failed configuring Three.js WebEngine security attributes",
                 exc_info=True,
             )
         layout.addWidget(self._web_view, 1)
+
+    def _attach_profile_security_guards(self, profile: Any) -> None:
+        """Install SSRF request interceptor and block drive-by downloads on the profile."""
+        if _ThreeJsUrlRequestInterceptor is not None:
+            setter = getattr(profile, "setUrlRequestInterceptor", None)
+            if callable(setter):
+                try:
+                    interceptor = _ThreeJsUrlRequestInterceptor(profile)
+                    setter(interceptor)
+                    self._url_request_interceptor = interceptor
+                except Exception:
+                    logger.debug(
+                        "Failed attaching Three.js URL request interceptor",
+                        exc_info=True,
+                    )
+        dl_signal = getattr(profile, "downloadRequested", None)
+        if dl_signal is not None and hasattr(dl_signal, "connect"):
+            with contextlib.suppress(Exception):
+                dl_signal.connect(self._on_download_requested)
+
+    @staticmethod
+    def _on_download_requested(download: Any) -> None:
+        url_text = ""
+        with contextlib.suppress(Exception):
+            url_obj = (
+                download.url() if callable(getattr(download, "url", None)) else None
+            )
+            url_text = str(url_obj.toString() if url_obj is not None else "")
+        logger.warning(
+            "Blocked unexpected download in Three.js viewer: %s",
+            url_text or "unknown URL",
+        )
+        cancel_fn = getattr(download, "cancel", None)
+        if callable(cancel_fn):
+            with contextlib.suppress(Exception):
+                cancel_fn()
+
+    def _release_active_model_token(self, *, keep_url: Optional[str] = None) -> None:
+        old_url = getattr(self, "_active_model_url", None)
+        if old_url and old_url != keep_url:
+            _unregister_threejs_http_model(old_url)
+        if keep_url is None:
+            self._active_model_url = None
+
+    def _bump_load_generation(self) -> int:
+        gen = int(getattr(self, "_load_generation", 0)) + 1
+        self._load_generation = gen
+        return gen
+
+    def _run_js(self, code: str, callback=None) -> None:
+        if getattr(self, "_closing", False) or self._web_view is None:
+            return
+        try:
+            page = self._web_view.page()
+            if page is None:
+                return
+            if callback is None:
+                page.runJavaScript(code)
+            else:
+                page.runJavaScript(code, callback)
+        except (RuntimeError, AttributeError):
+            logger.debug(
+                "Ignored Three.js runJavaScript during teardown", exc_info=True
+            )
+
+    def set_viewer_active(self, active: bool) -> None:
+        """Pause or resume the embedded Three.js render loop to save GPU/CPU when hidden."""
+        flag = "true" if active else "false"
+        self._run_js(
+            f"if (window.__annolidSetViewerActive) window.__annolidSetViewerActive({flag});"
+        )
+
+    def showEvent(self, event: QtGui.QShowEvent) -> None:  # noqa: N802 - Qt override
+        super().showEvent(event)
+        self.set_viewer_active(True)
+
+    def hideEvent(self, event: QtGui.QHideEvent) -> None:  # noqa: N802 - Qt override
+        self.set_viewer_active(False)
+        super().hideEvent(event)
+
+    def _set_viewer_html(
+        self,
+        html_content: str,
+        base_url: Optional[QtCore.QUrl] = None,
+    ) -> None:
+        """Load trusted HTML through ``page.setHtml`` so the Python override runs."""
+        if self._web_view is None:
+            return
+        page = None
+        page_fn = getattr(self._web_view, "page", None)
+        if callable(page_fn):
+            with contextlib.suppress(Exception):
+                page = page_fn()
+        if page is not None and callable(getattr(page, "setHtml", None)):
+            if base_url is None:
+                page.setHtml(html_content)
+            else:
+                page.setHtml(html_content, base_url)
+            return
+        if base_url is None:
+            self._web_view.setHtml(html_content)
+        else:
+            self._web_view.setHtml(html_content, base_url)
+
+    def _set_viewer_url(self, qurl: QtCore.QUrl) -> None:
+        """Navigate through ``page.setUrl`` when available so guards stay synchronized."""
+        if self._web_view is None:
+            return
+        page = None
+        page_fn = getattr(self._web_view, "page", None)
+        if callable(page_fn):
+            with contextlib.suppress(Exception):
+                page = page_fn()
+        if page is not None and callable(getattr(page, "setUrl", None)):
+            page.setUrl(qurl)
+            return
+        self._web_view.setUrl(qurl)
 
     def init_viewer(
         self, enable_eye_control: bool = False, enable_hand_control: bool = False
     ) -> None:
         """Initialize the Three.js viewer HTML without loading a model."""
-        if self._web_view is None:
+        if getattr(self, "_closing", False) or self._web_view is None:
             return
         if self._current_path is not None:
             # If model is already loaded, just update control states
@@ -467,9 +780,11 @@ class ThreeJsViewerWidget(QtWidgets.QWidget):
             self.set_hand_control(enable_hand_control)
             return
 
+        self._release_active_model_token()
+        self._bump_load_generation()
         base = _ensure_threejs_http_server()
         base_url = QtCore.QUrl(base + "/")
-        html = self._build_viewer_html(
+        viewer_html = self._build_viewer_html(
             title="Real-time",
             model_url="",
             model_ext="",
@@ -478,30 +793,42 @@ class ThreeJsViewerWidget(QtWidgets.QWidget):
             enable_eye_control=enable_eye_control,
             enable_hand_control=enable_hand_control,
         )
-        self._web_view.setHtml(html, base_url)
+        self._set_viewer_html(viewer_html, base_url)
         logger.info("Initialized empty Three.js viewer for real-time mode")
 
     def update_realtime_data(
         self, qimage: QtGui.QImage, detections: List[dict]
     ) -> None:
         """Stream base64-encoded frame and detections to the Three.js canvas."""
-        if self._web_view is None:
+        if getattr(self, "_closing", False) or self._web_view is None:
             return
 
         import base64
         from qtpy.QtCore import QBuffer, QIODevice
 
+        has_image = qimage is not None and not qimage.isNull()
+        now = time.monotonic()
+        if has_image and getattr(self, "_realtime_frame_inflight", False):
+            sent_at = float(getattr(self, "_realtime_frame_sent_at", 0.0))
+            if (now - sent_at) < _REALTIME_INFLIGHT_WATCHDOG_S:
+                # Drop intermediate JPEG frame while the previous IPC decode is in flight.
+                return
+            self._realtime_frame_inflight = False
+
         base64_data = ""
         frame_width = 0
         frame_height = 0
-        if qimage is not None and not qimage.isNull():
+        if has_image:
             # Convert QImage to base64 JPEG
             frame_width = int(qimage.width())
             frame_height = int(qimage.height())
             buffer = QBuffer()
-            buffer.open(QIODevice.WriteOnly)
-            qimage.save(buffer, "JPG", 80)
-            base64_data = base64.b64encode(buffer.data().data()).decode("utf-8")
+            try:
+                buffer.open(QIODevice.WriteOnly)
+                qimage.save(buffer, "JPG", 80)
+                base64_data = base64.b64encode(buffer.data().data()).decode("utf-8")
+            finally:
+                buffer.close()
 
         # Prepare detections JSON
         # We only pass keys that Three.js logic expects: behavior, confidence, keypoints, keypoints_pixels
@@ -523,41 +850,38 @@ class ThreeJsViewerWidget(QtWidgets.QWidget):
             f"{self._js_literal(minimal_detections)}, {frame_width}, {frame_height});"
             "}"
         )
-        self._web_view.page().runJavaScript(js_code)
+        if base64_data:
+            self._realtime_frame_inflight = True
+            self._realtime_frame_sent_at = now
+
+            def _mark_done(_result: object = None) -> None:
+                self._realtime_frame_inflight = False
+
+            self._run_js(js_code, _mark_done)
+        else:
+            self._run_js(js_code)
 
     def zoom_view(self, factor: float) -> None:
         """Apply toolbar zoom to the embedded Three.js camera."""
-        if self._web_view is None:
-            return
         try:
             value = max(0.1, min(10.0, float(factor)))
         except Exception:
             value = 1.0
-        self._web_view.page().runJavaScript(
-            f"if (window.annolidZoomView) window.annolidZoomView({value});"
-        )
+        self._run_js(f"if (window.annolidZoomView) window.annolidZoomView({value});")
 
     def reset_view(self) -> None:
         """Reset the embedded Three.js camera for toolbar fit/original actions."""
-        if self._web_view is None:
-            return
-        self._web_view.page().runJavaScript(
-            "if (window.annolidResetView) window.annolidResetView();"
-        )
+        self._run_js("if (window.annolidResetView) window.annolidResetView();")
 
     def set_eye_control(self, enabled: bool) -> None:
         """Dynamically enable/disable eye control in the JS viewer."""
-        if self._web_view is None:
-            return
         js_code = f"window.__annolidEnableEyeControl = {str(enabled).lower()};"
-        self._web_view.page().runJavaScript(js_code)
+        self._run_js(js_code)
 
     def set_hand_control(self, enabled: bool) -> None:
         """Dynamically enable/disable hand control in the JS viewer."""
-        if self._web_view is None:
-            return
         js_code = f"window.__annolidEnableHandControl = {str(enabled).lower()};"
-        self._web_view.page().runJavaScript(js_code)
+        self._run_js(js_code)
 
     def load_model(
         self,
@@ -573,15 +897,18 @@ class ThreeJsViewerWidget(QtWidgets.QWidget):
             raise ValueError(
                 f"Unsupported Three.js canvas format: {path.suffix.lower() or '<none>'}"
             )
-        if self._web_view is None:
+        if getattr(self, "_closing", False) or self._web_view is None:
             raise RuntimeError("Qt WebEngine is unavailable")
 
         self._current_path = path
+        self._bump_load_generation()
         started = time.perf_counter()
         base = _ensure_threejs_http_server()
         model_url = _register_threejs_http_model(path)
+        self._release_active_model_token(keep_url=model_url)
+        self._active_model_url = model_url
         base_url = QtCore.QUrl(base + "/")
-        html = self._build_viewer_html(
+        viewer_html = self._build_viewer_html(
             title=path.name,
             model_url=model_url,
             model_ext=path.suffix.lower(),
@@ -590,7 +917,7 @@ class ThreeJsViewerWidget(QtWidgets.QWidget):
             pick_mode=pick_mode,
             object_region_map=object_region_map,
         )
-        self._web_view.setHtml(html, base_url)
+        self._set_viewer_html(viewer_html, base_url)
         self.status_changed.emit(f"Loaded 3D model: {path.name}")
         logger.info(
             "Loading Three.js canvas model: %s (%.1fms)",
@@ -608,22 +935,25 @@ class ThreeJsViewerWidget(QtWidgets.QWidget):
         path = Path(payload_path)
         if not path.exists():
             raise FileNotFoundError(f"Simulation payload not found: {path}")
-        if self._web_view is None:
+        if getattr(self, "_closing", False) or self._web_view is None:
             raise RuntimeError("Qt WebEngine is unavailable")
 
         started = time.perf_counter()
         self._current_path = path
+        self._bump_load_generation()
         base = _ensure_threejs_http_server()
         model_url = _register_threejs_http_model(path, asset_roots=asset_roots)
+        self._release_active_model_token(keep_url=model_url)
+        self._active_model_url = model_url
         base_url = QtCore.QUrl(base + "/")
-        html = self._build_viewer_html(
+        viewer_html = self._build_viewer_html(
             title=title,
             model_url=model_url,
             model_ext=".json",
             status_text=f"Loading simulation {title}…",
             hints_text="Play: animate frames | Slider: scrub | Drag: rotate | Wheel: zoom",
         )
-        self._web_view.setHtml(html, base_url)
+        self._set_viewer_html(viewer_html, base_url)
         self.status_changed.emit(f"Loaded simulation: {title}")
         logger.info(
             "Loading Three.js simulation payload: %s (prepared in %.1fms)",
@@ -641,20 +971,32 @@ class ThreeJsViewerWidget(QtWidgets.QWidget):
         path = Path(payload_path)
         if not path.exists():
             raise FileNotFoundError(f"Simulation payload not found: {path}")
-        if self._web_view is None:
+        if getattr(self, "_closing", False) or self._web_view is None:
             raise RuntimeError("Qt WebEngine is unavailable")
 
         self._current_path = path
+        generation = self._bump_load_generation()
         model_url = _register_threejs_http_model(path, asset_roots=asset_roots)
+        self._release_active_model_token(keep_url=model_url)
+        self._active_model_url = model_url
         page = self._web_view.page()
 
         def _apply_update(ready: object) -> None:
+            if (
+                getattr(self, "_closing", False)
+                or self._web_view is None
+                or int(getattr(self, "_load_generation", 0)) != generation
+            ):
+                return
             if ready is True:
                 js_code = (
                     "window.__annolidLoadSimulationPayloadFromUrl && "
                     f"window.__annolidLoadSimulationPayloadFromUrl({self._js_literal(model_url)}, {self._js_literal(title)});"
                 )
-                page.runJavaScript(js_code)
+                try:
+                    page.runJavaScript(js_code)
+                except (RuntimeError, AttributeError):
+                    return
                 self.status_changed.emit(f"Updated simulation: {title}")
                 return
             self.load_simulation_payload(path, title=title, asset_roots=asset_roots)
@@ -670,10 +1012,22 @@ class ThreeJsViewerWidget(QtWidgets.QWidget):
         return str(self._current_path)
 
     def load_url(self, url: str) -> None:
-        if self._web_view is None:
+        if getattr(self, "_closing", False) or self._web_view is None:
             raise RuntimeError("Qt WebEngine is unavailable")
-        self._web_view.setUrl(QtCore.QUrl(url))
-        self.status_changed.emit(f"Loading URL: {url}")
+        target = str(url or "").strip()
+        decision, _payload = _classify_threejs_navigation(
+            target,
+            "",
+            is_main_frame=True,
+            is_user_typed=True,
+        )
+        if not target or decision != "allow":
+            raise ValueError(f"Blocked unsafe URL in Three.js viewer: {target}")
+        self._current_path = None
+        self._release_active_model_token()
+        self._bump_load_generation()
+        self._set_viewer_url(QtCore.QUrl(target))
+        self.status_changed.emit(f"Loading URL: {target}")
 
     @staticmethod
     def build_3d_pose_skeleton_html(
@@ -694,8 +1048,8 @@ class ThreeJsViewerWidget(QtWidgets.QWidget):
         local_importmap = json.dumps(
             {
                 "imports": {
-                    "three": "./three.module.min.js",
-                    "three/examples/jsm/controls/OrbitControls.js": "./three_orbit_controls.min.js",
+                    "three": "./threejs/three.module.min.js",
+                    "three/examples/jsm/controls/OrbitControls.js": "./threejs/three_orbit_controls.min.js",
                 }
             }
         )
@@ -727,6 +1081,7 @@ const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x0f172a);
 const camera = new THREE.PerspectiveCamera(50, window.innerWidth / window.innerHeight, 0.1, 2000);
 const renderer = new THREE.WebGLRenderer({{ antialias: true }});
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
 renderer.setSize(window.innerWidth, window.innerHeight);
 document.body.appendChild(renderer.domElement);
 const controls = new OrbitControls(camera, renderer.domElement);
@@ -799,16 +1154,63 @@ renderPoseFrame(0);
 
 let lastTick = performance.now();
 const fps = Math.max(1, Number(DATA.fps) || 30);
+let rafId = 0;
+let viewerActive = true;
+
+function onResize() {{
+  const width = Math.max(1, window.innerWidth || 800);
+  const height = Math.max(1, window.innerHeight || 600);
+  camera.aspect = width / height;
+  camera.updateProjectionMatrix();
+  renderer.setSize(width, height);
+}}
+window.addEventListener('resize', onResize);
+
 function animate(now) {{
-  requestAnimationFrame(animate);
+  rafId = 0;
+  if (!viewerActive || document.hidden) return;
   if (playing && frames.length > 1 && (now - lastTick) >= (1000 / fps)) {{
     lastTick = now;
     renderPoseFrame((curIdx + 1) % frames.length);
   }}
   controls.update();
   renderer.render(scene, camera);
+  rafId = requestAnimationFrame(animate);
 }}
-requestAnimationFrame(animate);
+
+function syncRenderLoop() {{
+  if (!viewerActive || document.hidden) {{
+    if (rafId) {{
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }}
+    return;
+  }}
+  if (!rafId) {{
+    lastTick = performance.now();
+    rafId = requestAnimationFrame(animate);
+  }}
+}}
+
+window.__annolidSetViewerActive = (active) => {{
+  viewerActive = active !== false;
+  syncRenderLoop();
+}};
+document.addEventListener('visibilitychange', syncRenderLoop);
+
+window.addEventListener('beforeunload', () => {{
+  viewerActive = false;
+  if (rafId) cancelAnimationFrame(rafId);
+  window.removeEventListener('resize', onResize);
+  document.removeEventListener('visibilitychange', syncRenderLoop);
+  controls.dispose();
+  sphereGeo.dispose();
+  for (const s of spheres) s.material?.dispose?.();
+  lineGeo.dispose();
+  boneLines.material?.dispose?.();
+}}, {{ once: true }});
+
+syncRenderLoop();
 </script>
 </body>
 </html>"""
@@ -827,17 +1229,22 @@ requestAnimationFrame(animate);
         else:
             payload = dict(skeleton_payload)
         viewer_html = self.build_3d_pose_skeleton_html(payload, title=title)
-        if self._web_view is not None:
+        if not getattr(self, "_closing", False) and self._web_view is not None:
+            self._release_active_model_token()
+            self._bump_load_generation()
             base = _ensure_threejs_http_server()
-            self._web_view.setHtml(viewer_html, QtCore.QUrl(base + "/"))
+            self._set_viewer_html(viewer_html, QtCore.QUrl(base + "/"))
             self.status_changed.emit(f"Loaded 3D pose skeleton: {title}")
         return viewer_html
 
     def clear_model(self) -> None:
         self._current_path = None
-        if self._web_view is not None:
+        self._release_active_model_token()
+        self._bump_load_generation()
+        self._realtime_frame_inflight = False
+        if not getattr(self, "_closing", False) and self._web_view is not None:
             try:
-                self._web_view.setHtml("")
+                self._set_viewer_html("")
             except (RuntimeError, AttributeError):
                 logger.debug(
                     "Failed clearing Three.js WebEngine HTML",
@@ -846,11 +1253,16 @@ requestAnimationFrame(animate);
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
         """Release WebEngine page/profile in deterministic order."""
+        self._closing = True
+        self._bump_load_generation()
+        self._realtime_frame_inflight = False
+        self._release_active_model_token()
         try:
             view = self._web_view
             profile = self._web_profile
             self._web_view = None
             self._web_profile = None
+            self._url_request_interceptor = None
             release_webengine_view(view, profile)
         finally:
             super().closeEvent(event)

@@ -343,3 +343,144 @@ def test_swarm_visualizer_smoke_loads_latency_dom() -> None:
             app.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
             app.processEvents()
         gc.collect()
+
+
+def _invoke_server_handler(
+    method: str,
+    path: str,
+    *,
+    headers: dict[str, str] | None = None,
+    port: int = 9123,
+) -> tuple[int, dict[str, str], bytes]:
+    from email.message import Message
+    import io
+    from types import SimpleNamespace
+
+    handler = srv._ThreeJsRequestHandler.__new__(srv._ThreeJsRequestHandler)
+    handler.path = path
+    handler.command = method
+    handler.request_version = "HTTP/1.1"
+    msg = Message()
+    for key, val in (headers or {}).items():
+        msg[key] = val
+    handler.headers = msg  # type: ignore[assignment]
+    handler.server = SimpleNamespace(server_port=port)  # type: ignore[assignment]
+    handler.wfile = io.BytesIO()
+
+    codes: list[int] = []
+    out_headers: dict[str, str] = {}
+
+    def _send_response(code: int, message: str | None = None) -> None:
+        del message
+        codes.append(int(code))
+
+    def _send_header(key: str, val: str) -> None:
+        out_headers[key.lower()] = val
+
+    def _send_error(code: int, message: str | None = None) -> None:
+        del message
+        codes.append(int(code))
+
+    handler.send_response = _send_response  # type: ignore[method-assign]
+    handler.send_header = _send_header  # type: ignore[method-assign]
+    handler.end_headers = lambda: None  # type: ignore[method-assign]
+    handler.send_error = _send_error  # type: ignore[method-assign]
+    getattr(handler, f"do_{method}")()
+    return (codes[-1] if codes else 0), out_headers, handler.wfile.getvalue()
+
+
+def test_threejs_server_etag_304_mime_types_and_swarm_cap(tmp_path: Path) -> None:
+    # 1. Bundled asset returns ETag and honours If-None-Match -> 304 Not Modified.
+    status_200, hdrs_200, body_200 = _invoke_server_handler(
+        "GET", "/threejs/annolid_threejs_runtime.js"
+    )
+    assert status_200 == 200
+    assert body_200
+    etag = hdrs_200.get("etag", "")
+    assert etag.startswith('W/"')
+    assert hdrs_200.get("cache-control") == "no-cache"
+
+    status_304, hdrs_304, body_304 = _invoke_server_handler(
+        "GET",
+        "/threejs/annolid_threejs_runtime.js",
+        headers={"If-None-Match": etag},
+    )
+    assert status_304 == 304
+    assert hdrs_304.get("etag") == etag
+    assert body_304 == b""
+
+    # 2. Model MIME types cover jpg, csv, xyz, webp, glb accurately.
+    saved_tokens = dict(srv._THREEJS_HTTP_TOKENS)
+    saved_times = dict(srv._THREEJS_HTTP_TOKEN_CREATED_AT)
+    try:
+        for fname, expected_ct in [
+            ("photo.jpg", "image/jpeg"),
+            ("points.csv", "text/csv; charset=utf-8"),
+            ("points.xyz", "text/plain; charset=utf-8"),
+            ("tex.webp", "image/webp"),
+            ("mesh.glb", "model/gltf-binary"),
+        ]:
+            fpath = tmp_path / fname
+            fpath.write_bytes(b"data")
+            tok = f"tok_{fname}"
+            srv._THREEJS_HTTP_TOKENS[tok] = fpath
+            srv._THREEJS_HTTP_TOKEN_CREATED_AT[tok] = 1e18
+            st, hdrs, _ = _invoke_server_handler("GET", f"/model/{tok}/{fname}")
+            assert st == 200
+            assert hdrs.get("content-type") == expected_ct
+    finally:
+        srv._THREEJS_HTTP_TOKENS.clear()
+        srv._THREEJS_HTTP_TOKENS.update(saved_tokens)
+        srv._THREEJS_HTTP_TOKEN_CREATED_AT.clear()
+        srv._THREEJS_HTTP_TOKEN_CREATED_AT.update(saved_times)
+
+    # 3. Swarm state stays bounded at _SWARM_STATE_MAX_NODES.
+    srv.clear_swarm_state()
+    try:
+        cap = srv._SWARM_STATE_MAX_NODES
+        for idx in range(cap + 20):
+            srv.update_swarm_node(f"node_{idx}", "idle", f"task {idx}")
+        state = srv.get_swarm_state()
+        assert len(state) == cap
+        assert "node_0" not in state
+        assert f"node_{cap + 19}" in state
+    finally:
+        srv.clear_swarm_state()
+
+
+def test_shutdown_threejs_http_server_resets_state_cleanly(tmp_path: Path) -> None:
+    saved_server = srv._THREEJS_HTTP_SERVER
+    saved_port = srv._THREEJS_HTTP_PORT
+    saved_thread = srv._THREEJS_HTTP_THREAD
+    saved_tokens = dict(srv._THREEJS_HTTP_TOKENS)
+    saved_times = dict(srv._THREEJS_HTTP_TOKEN_CREATED_AT)
+    closed = {"shutdown": False, "server_close": False}
+
+    class _DummyServer:
+        def shutdown(self) -> None:
+            closed["shutdown"] = True
+
+        def server_close(self) -> None:
+            closed["server_close"] = True
+
+    try:
+        srv._THREEJS_HTTP_SERVER = _DummyServer()  # type: ignore[assignment]
+        srv._THREEJS_HTTP_PORT = 12345
+        srv._THREEJS_HTTP_THREAD = None
+        srv._THREEJS_HTTP_TOKENS["tok"] = tmp_path / "a.stl"
+        srv._THREEJS_HTTP_TOKEN_CREATED_AT["tok"] = 1e18
+
+        srv.shutdown_threejs_http_server()
+
+        assert closed == {"shutdown": True, "server_close": True}
+        assert srv._THREEJS_HTTP_SERVER is None
+        assert srv._THREEJS_HTTP_PORT is None
+        assert srv._THREEJS_HTTP_TOKENS == {}
+    finally:
+        srv._THREEJS_HTTP_SERVER = saved_server
+        srv._THREEJS_HTTP_PORT = saved_port
+        srv._THREEJS_HTTP_THREAD = saved_thread
+        srv._THREEJS_HTTP_TOKENS.clear()
+        srv._THREEJS_HTTP_TOKENS.update(saved_tokens)
+        srv._THREEJS_HTTP_TOKEN_CREATED_AT.clear()
+        srv._THREEJS_HTTP_TOKEN_CREATED_AT.update(saved_times)

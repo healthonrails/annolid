@@ -52,6 +52,7 @@ class _DummyWindow(QtWidgets.QWidget):
         self._status = _DummyStatusBar()
         self.actions = SimpleNamespace(close=None)
         self.picked_regions: list[str] = []
+        self.active_views: list[str] = []
 
     def statusBar(self):
         return self._status
@@ -59,8 +60,8 @@ class _DummyWindow(QtWidgets.QWidget):
     def set_unrelated_docks_visible(self, _visible: bool) -> None:
         return None
 
-    def _set_active_view(self, _view: str) -> None:
-        return None
+    def _set_active_view(self, view: str) -> None:
+        self.active_views.append(str(view))
 
     def _onBrain3DMeshRegionPicked(self, region_id: str) -> None:
         self.picked_regions.append(str(region_id or ""))
@@ -752,6 +753,14 @@ def test_build_tiff_simulation_payload_keeps_continuous_uint16_as_intensity(
     assert not payload["metadata"]["volume_label_id_lut"]
 
 
+def _create_zarr_array(root, name: str, *, shape, dtype: str, fill_value=0):
+    """Create a Zarr array across both Zarr v2 (`create_dataset`) and v3 (`create_array`)."""
+    create_array = getattr(root, "create_array", None)
+    if callable(create_array):
+        return create_array(name, shape=shape, dtype=dtype, fill_value=fill_value)
+    return root.create_dataset(name, shape=shape, dtype=dtype, fill_value=fill_value)
+
+
 @requires_zarr
 def test_build_zarr_simulation_payload_prefers_multiscale_level_for_large_data(
     tmp_path: Path,
@@ -782,8 +791,8 @@ def test_build_zarr_simulation_payload_prefers_multiscale_level_for_large_data(
             "axes": ["z", "y", "x"],
         }
     ]
-    root.create_dataset("0", shape=(400, 400, 400), dtype="f4", fill_value=0)
-    lvl1 = root.create_dataset("1", shape=(40, 40, 40), dtype="f4", fill_value=0)
+    _create_zarr_array(root, "0", shape=(400, 400, 400), dtype="f4", fill_value=0)
+    lvl1 = _create_zarr_array(root, "1", shape=(40, 40, 40), dtype="f4", fill_value=0)
     lvl1[10:30, 10:30, 10:30] = 8.0
 
     payload = manager._build_zarr_simulation_payload(zarr_path)
@@ -814,7 +823,9 @@ def test_build_zarr_simulation_payload_respects_axes_and_channel_selection(
             "axes": ["t", "c", "z", "y", "x"],
         }
     ]
-    arr = root.create_dataset("0", shape=(2, 3, 10, 10, 10), dtype="f4", fill_value=0)
+    arr = _create_zarr_array(
+        root, "0", shape=(2, 3, 10, 10, 10), dtype="f4", fill_value=0
+    )
     # Channel 1 carries the meaningful signal; channel 0 is flat.
     arr[0, 1, 2:8, 2:8, 2:8] = 10.0
     arr[0, 2, 2:8, 2:8, 2:8] = 2.0
@@ -825,6 +836,49 @@ def test_build_zarr_simulation_payload_respects_axes_and_channel_selection(
     assert payload["metadata"]["channel_index"] == 1
     assert payload["metadata"]["render_mode"] == "gaussian_splatting"
     assert payload["metadata"]["point_count"] > 0
+
+
+@requires_zarr
+def test_build_zarr_simulation_payload_supports_ome_zarr_v05_multiscales(
+    tmp_path: Path,
+) -> None:
+    _ensure_qapp()
+    window = _DummyWindow()
+    manager = ThreeJsManager(window, QtWidgets.QStackedWidget(window))
+
+    zarr_path = tmp_path / "brain_v05.zarr"
+    root = zarr.open_group(str(zarr_path), mode="w")
+    root.attrs["ome"] = {
+        "version": "0.5",
+        "multiscales": [
+            {
+                "datasets": [
+                    {
+                        "path": "s0",
+                        "coordinateTransformations": [
+                            {"type": "scale", "scale": [5.0, 2.5, 1.25]}
+                        ],
+                    }
+                ],
+                "axes": [
+                    {"name": "z", "type": "space"},
+                    {"name": "y", "type": "space"},
+                    {"name": "x", "type": "space"},
+                ],
+            }
+        ],
+    }
+    arr = _create_zarr_array(root, "s0", shape=(8, 8, 8), dtype="f4", fill_value=0)
+    arr[2:6, 2:6, 2:6] = 12.0
+
+    payload = manager._build_zarr_simulation_payload(zarr_path)
+
+    assert payload["metadata"]["source_dataset_path"] == "s0"
+    assert payload["metadata"]["voxel_spacing_zyx"] == [5.0, 2.5, 1.25]
+    assert payload["metadata"]["point_count"] > 0
+    first_pt = payload["frames"][0]["points"][0]
+    assert first_pt["label"] == "v0"
+    assert first_pt["x"] >= 0.0 and first_pt["y"] <= 0.0 and first_pt["z"] <= 0.0
 
 
 @requires_zarr
@@ -935,3 +989,100 @@ def test_build_zarr_simulation_payload_falls_back_when_candidate_read_fails(
 
     assert payload["metadata"]["ok"] is True
     assert call_order == ["0", "1"]
+
+
+def test_prebuilt_simulation_payload_fast_peek_handles_large_files(
+    tmp_path: Path,
+) -> None:
+    padding = "x" * (80 * 1024)
+    head_sim = tmp_path / "head_sim.json"
+    head_sim.write_text(
+        f'{{"kind":"annolid-simulation-v1","pad":"{padding}"}}',
+        encoding="utf-8",
+    )
+    tail_sim = tmp_path / "tail_sim.json"
+    tail_sim.write_text(
+        f'{{"pad":"{padding}","kind":"annolid-simulation-v1"}}',
+        encoding="utf-8",
+    )
+    non_sim = tmp_path / "other.json"
+    non_sim.write_text(
+        f'{{"kind":"something-else","pad":"{padding}"}}',
+        encoding="utf-8",
+    )
+    not_object = tmp_path / "array.json"
+    not_object.write_text(
+        f'["kind":"annolid-simulation-v1","{padding}"]',
+        encoding="utf-8",
+    )
+
+    assert ThreeJsManager._is_prebuilt_simulation_payload(head_sim) is True
+    assert ThreeJsManager._is_prebuilt_simulation_payload(tail_sim) is True
+    assert ThreeJsManager._is_prebuilt_simulation_payload(non_sim) is False
+    assert ThreeJsManager._is_prebuilt_simulation_payload(not_object) is False
+
+
+def test_threejs_manager_shutdown_and_cache_pruning(tmp_path: Path) -> None:
+    import os
+    import time
+
+    _ensure_qapp()
+    window = _DummyWindow()
+    stack = QtWidgets.QStackedWidget(window)
+    manager = ThreeJsManager(window, stack)
+
+    class _FakeViewer(QtWidgets.QWidget):
+        def __init__(self, parent=None) -> None:
+            super().__init__(parent)
+            self.active_states: list[bool] = []
+            self.closed = False
+
+        def set_viewer_active(self, active: bool) -> None:
+            self.active_states.append(bool(active))
+
+        def closeEvent(self, event) -> None:  # noqa: N802
+            self.closed = True
+            super().closeEvent(event)
+
+    fake_viewer = _FakeViewer(window)
+    stack.addWidget(fake_viewer)
+    manager.threejs_viewer = fake_viewer  # type: ignore[assignment]
+    manager._zarr_payload_cache["k"] = (1, tmp_path / "a.json")
+
+    manager.close_threejs()
+    assert fake_viewer.active_states == [False]
+    assert window.active_views[-1] == "canvas"
+
+    # Cache pruning removes expired and excess entries while keeping `keep_path`.
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    kept = cache_dir / "keep_threejs_payload.json"
+    kept.write_text("{}", encoding="utf-8")
+    expired = cache_dir / "expired_threejs_payload.json"
+    expired.write_text("{}", encoding="utf-8")
+    old_ts = time.time() - 10_000
+    os.utime(expired, (old_ts, old_ts))
+    extras: list[Path] = []
+    for idx in range(5):
+        item = cache_dir / f"extra_{idx}_threejs_payload.json"
+        item.write_text("{}", encoding="utf-8")
+        ts = time.time() - (50 - idx * 5)
+        os.utime(item, (ts, ts))
+        extras.append(item)
+
+    ThreeJsManager._prune_payload_cache_dir(
+        cache_dir, keep_path=kept, max_files=3, max_age_seconds=3600
+    )
+    assert kept.exists()
+    assert not expired.exists()
+    remaining_extras = [p for p in extras if p.exists()]
+    assert len(remaining_extras) == 2
+    assert extras[-1].exists() and extras[-2].exists()
+
+    # Shutdown releases viewer, clears caches, and blocks re-creation.
+    manager.shutdown()
+    assert manager.threejs_viewer is None
+    assert fake_viewer.closed is True
+    assert manager._zarr_payload_cache == {}
+    with pytest.raises(RuntimeError, match="shutting down"):
+        manager.ensure_threejs_viewer()

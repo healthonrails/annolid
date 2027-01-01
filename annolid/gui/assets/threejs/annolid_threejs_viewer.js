@@ -104,7 +104,10 @@ async function boot() {
     let rendererBackend = "webgl";
     const createRenderer = async () => {
       const maxPixelRatio = Math.min(Math.max(1, window.devicePixelRatio || 1), 2);
-      if (typeof navigator !== "undefined" && navigator.gpu) {
+      const allowRemoteWebGpu =
+        typeof window !== "undefined" &&
+        window.__annolidEnableExperimentalWebGpu === true;
+      if (allowRemoteWebGpu && typeof navigator !== "undefined" && navigator.gpu) {
         try {
           const webgpuModule = await importWithTimeout(
             "https://esm.sh/three@0.182.0/examples/jsm/renderers/webgpu/WebGPURenderer.js",
@@ -6451,45 +6454,51 @@ async function boot() {
               addLoadedObject(loadedScene);
             });
 
-        resolveGLTFLoader()
-          .then((GLTFLoader) => {
-            if (!GLTFLoader) throw new Error("GLTFLoader unavailable");
-            const loader = new GLTFLoader();
-            loader.load(
-              modelUrl,
-              (gltf) => {
-                const loadedScene = gltf.scene || new THREE.Group();
-                loadedScene.traverse((child) => {
-                  if (child && (child.isMesh || child.isPoints) && child.geometry) {
-                    sanitizeGeometryPositions(child.geometry);
-                  }
-                });
-                addLoadedObject(loadedScene);
-              },
-              undefined,
-              (err) => {
-                if (ext === "glb") {
-                  loadGlbOfflineFallback().catch((fbErr) => {
-                    setStatus(`Failed to load GLB: ${fbErr.message || err}`, "error");
-                  });
-                } else {
-                  setStatus(`Failed to load ${ext.toUpperCase()}: ${err}`, "error");
-                }
-              }
-            );
-          })
-          .catch((cdnErr) => {
-            if (ext === "glb") {
-              loadGlbOfflineFallback().catch((fbErr) => {
-                setStatus(`Failed to load GLB offline: ${fbErr.message || cdnErr}`, "error");
-              });
-            } else {
-              setStatus(
-                "Offline GLTF requires network access for external JSM loader; convert to binary .glb for offline viewing.",
-                "error"
-              );
-            }
+        if (ext === "glb" && typeof navigator !== "undefined" && navigator.onLine === false) {
+          loadGlbOfflineFallback().catch((fbErr) => {
+            setStatus(`Failed to load GLB offline: ${fbErr.message || fbErr}`, "error");
           });
+        } else {
+          resolveGLTFLoader()
+            .then((GLTFLoader) => {
+              if (!GLTFLoader) throw new Error("GLTFLoader unavailable");
+              const loader = new GLTFLoader();
+              loader.load(
+                modelUrl,
+                (gltf) => {
+                  const loadedScene = gltf.scene || new THREE.Group();
+                  loadedScene.traverse((child) => {
+                    if (child && (child.isMesh || child.isPoints) && child.geometry) {
+                      sanitizeGeometryPositions(child.geometry);
+                    }
+                  });
+                  addLoadedObject(loadedScene);
+                },
+                undefined,
+                (err) => {
+                  if (ext === "glb") {
+                    loadGlbOfflineFallback().catch((fbErr) => {
+                      setStatus(`Failed to load GLB: ${fbErr.message || err}`, "error");
+                    });
+                  } else {
+                    setStatus(`Failed to load ${ext.toUpperCase()}: ${err}`, "error");
+                  }
+                }
+              );
+            })
+            .catch((cdnErr) => {
+              if (ext === "glb") {
+                loadGlbOfflineFallback().catch((fbErr) => {
+                  setStatus(`Failed to load GLB offline: ${fbErr.message || cdnErr}`, "error");
+                });
+              } else {
+                setStatus(
+                  "Offline GLTF requires network access for external JSM loader; convert to binary .glb for offline viewing.",
+                  "error"
+                );
+              }
+            });
+        }
       } else if (ext === "csv" || ext === "xyz") {
         parseDelimitedPointCloud()
           .then((cloud) => {
@@ -6725,7 +6734,9 @@ async function boot() {
           const sphereMat = getCachedBasicMaterial(color.getHex(), 1.0);
 
           const points = [];
-          const aspect = videoPlane.scale.x / videoPlane.scale.y;
+          const aspect = (videoPlane && videoPlane.scale && videoPlane.scale.y > 0)
+            ? (videoPlane.scale.x / videoPlane.scale.y)
+            : (16 / 9);
 
           const frameW = Number(frameWidthArg || 0) > 0
             ? Number(frameWidthArg)
@@ -7083,10 +7094,15 @@ async function boot() {
     };
 
     let animationFrameId = 0;
+    let viewerActive = true;
     let previousTickTime = performance.now();
+    const shouldRenderLoopRun = () => viewerActive && !document.hidden;
+
     const tick = () => {
+      animationFrameId = 0;
+      if (!shouldRenderLoopRun()) return;
       const now = performance.now();
-      const dtMs = Math.max(1, now - previousTickTime);
+      const dtMs = Math.max(1, Math.min(250, now - previousTickTime));
       previousTickTime = now;
       frameTimeEmaMs = frameTimeEmaMs * 0.9 + dtMs * 0.1;
       updateAdaptiveRaymarchQuality();
@@ -7097,11 +7113,35 @@ async function boot() {
         });
       }
       renderer.render(scene, camera);
-      animationFrameId = window.requestAnimationFrame(tick);
+      if (shouldRenderLoopRun()) {
+        animationFrameId = window.requestAnimationFrame(tick);
+      }
     };
-    tick();
+
+    const syncViewerRenderLoop = () => {
+      if (!shouldRenderLoopRun()) {
+        if (animationFrameId) {
+          window.cancelAnimationFrame(animationFrameId);
+          animationFrameId = 0;
+        }
+        return;
+      }
+      if (!animationFrameId) {
+        previousTickTime = performance.now();
+        animationFrameId = window.requestAnimationFrame(tick);
+      }
+    };
+
+    window.__annolidSetViewerActive = (active) => {
+      viewerActive = active !== false;
+      syncViewerRenderLoop();
+    };
+    document.addEventListener("visibilitychange", syncViewerRenderLoop);
+    syncViewerRenderLoop();
 
     const disposeViewer = () => {
+      viewerActive = false;
+      document.removeEventListener("visibilitychange", syncViewerRenderLoop);
       stopVolumeSlicePlayback();
       stopSimulationPlayback();
       stopMoveDrag();
@@ -7122,6 +7162,7 @@ async function boot() {
       }
       if (animationFrameId) {
         window.cancelAnimationFrame(animationFrameId);
+        animationFrameId = 0;
       }
       controls.enabled = false;
       controls.dispose();

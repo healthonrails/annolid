@@ -627,6 +627,21 @@ class ToolingDialogsMixin:
         if hasattr(self, "tools"):
             self.tools.setVisible(mode == "canvas")
 
+        if mode != "threejs":
+            existing_threejs = getattr(self, "threejs_manager", None)
+            if existing_threejs is not None:
+                threejs_viewer = existing_threejs.viewer_widget()
+                set_active = getattr(threejs_viewer, "set_viewer_active", None)
+                if callable(set_active):
+                    try:
+                        set_active(False)
+                    except (RuntimeError, TypeError, AttributeError):
+                        logger.debug(
+                            "Failed pausing Three.js viewer when switching to %s",
+                            mode,
+                            exc_info=True,
+                        )
+
         if mode == "canvas":
             self.set_unrelated_docks_visible(True)
             self._viewer_stack.setCurrentIndex(0)
@@ -699,6 +714,15 @@ class ToolingDialogsMixin:
                     idx = stack.indexOf(viewer)
                     if idx != -1:
                         stack.setCurrentIndex(idx)
+                        set_active = getattr(viewer, "set_viewer_active", None)
+                        if callable(set_active):
+                            try:
+                                set_active(True)
+                            except (RuntimeError, TypeError, AttributeError):
+                                logger.debug(
+                                    "Failed resuming Three.js viewer on activation",
+                                    exc_info=True,
+                                )
                         return
                     logger.warning("ThreeJS viewer widget not found in stack.")
 

@@ -386,7 +386,13 @@
             if (!agent) return;
             selectedAgentId = id;
             detailsPanel.style.display = 'flex';
-            detailName.innerHTML = `${agent.role} <span style="font-size: 10px; opacity: 0.6;">(${id})</span>`;
+            detailName.textContent = '';
+            detailName.appendChild(document.createTextNode(`${agent.role} `));
+            const idSpan = document.createElement('span');
+            idSpan.style.fontSize = '10px';
+            idSpan.style.opacity = '0.6';
+            idSpan.textContent = `(${id})`;
+            detailName.appendChild(idSpan);
             detailRole.innerText = agent.role;
             detailStatus.innerText = agent.state;
             detailStatus.style.color = agent.state === 'active' ? '#33ff66' : '#aaa';
@@ -544,7 +550,9 @@
 
             const div = document.createElement('div');
             div.className = 'label';
-            div.innerHTML = `<strong>${role}</strong>`;
+            const roleStrong = document.createElement('strong');
+            roleStrong.textContent = role;
+            div.appendChild(roleStrong);
             div.style.borderColor = '#' + mat.color.getHexString();
             containerDiv.appendChild(div);
 
@@ -645,11 +653,55 @@
             isUserInteracting = false;
         }
 
+        function disposeAgentResources(agent) {
+            if (!agent) return;
+            if (agent.group) {
+                scene.remove(agent.group);
+                agent.group.traverse((child) => {
+                    if (child.geometry && child.geometry !== bodyGeo && child.geometry !== eyeScleraGeo && child.geometry !== eyePupilGeo && child.geometry !== ringGeometry) {
+                        child.geometry.dispose?.();
+                    }
+                    if (child.material && child.material !== eyeWhiteMat && child.material !== eyeBlackMat) {
+                        if (Array.isArray(child.material)) {
+                            child.material.forEach((m) => m?.dispose?.());
+                        } else {
+                            child.material.dispose?.();
+                        }
+                    }
+                });
+            }
+            if (agent.label && agent.label.element && agent.label.element.parentNode) {
+                agent.label.element.parentNode.removeChild(agent.label.element);
+            }
+            if (agent.line) {
+                scene.remove(agent.line);
+                agent.line.geometry?.dispose?.();
+                agent.line.material?.dispose?.();
+            }
+            if (agent.pulse) {
+                scene.remove(agent.pulse);
+                agent.pulse.geometry?.dispose?.();
+                agent.pulse.material?.dispose?.();
+            }
+            if (agent.collabLine) {
+                scene.remove(agent.collabLine);
+                agent.collabLine.geometry?.dispose?.();
+                agent.collabLine.material?.dispose?.();
+                agent.collabLine = null;
+            }
+        }
+
         // Simulation Loop
         const clock = new THREE.Clock();
+        let animationFrameId = 0;
+        let swarmIntervalId = 0;
+        let viewerActive = true;
+        const shouldRunLoop = () => viewerActive && !document.hidden;
+
         function animate() {
-            requestAnimationFrame(animate);
-            const delta = clock.getDelta();
+            animationFrameId = 0;
+            if (!shouldRunLoop()) return;
+            const delta = Math.min(0.1, clock.getDelta());
             const time = clock.getElapsedTime();
 
             if (isUserInteracting && Date.now() - lastUserInteractionTime > INTERACTION_COOLDOWN) {
@@ -733,14 +785,18 @@
                     cPos.needsUpdate = true;
                 } else if (agent.collabLine) {
                     scene.remove(agent.collabLine);
+                    agent.collabLine.geometry?.dispose?.();
+                    agent.collabLine.material?.dispose?.();
                     agent.collabLine = null;
                 }
             });
 
             renderer.render(scene, camera);
             labelRenderer.render(scene, camera);
+            if (shouldRunLoop()) {
+                animationFrameId = requestAnimationFrame(animate);
+            }
         }
-        animate();
 
         const roleColors = {
             "planner": 0x33ff66,
@@ -812,12 +868,11 @@
                     if (!stateIds.includes(id)) {
                         const timeSinceSeen = now - (agent.lastSeen || 0);
                         if (timeSinceSeen > 5000) {
-                            scene.remove(agent.group);
-                            scene.remove(agent.line);
-                            scene.remove(agent.pulse);
-                            if (agent.collabLine) scene.remove(agent.collabLine);
+                            disposeAgentResources(agent);
                             agents.delete(id);
-                            agentIds.splice(agentIds.indexOf(id), 1);
+                            const idx = agentIds.indexOf(id);
+                            if (idx >= 0) agentIds.splice(idx, 1);
+                            agentOffsets.delete(id);
                         } else {
                             // Ghost state
                             agent.state = 'idle';
@@ -905,7 +960,34 @@
 
             } catch (err) { console.error(err); }
         }
-        setInterval(fetchSwarmStatus, 800);
+        function syncSwarmActivity() {
+            if (!shouldRunLoop()) {
+                if (animationFrameId) {
+                    cancelAnimationFrame(animationFrameId);
+                    animationFrameId = 0;
+                }
+                if (swarmIntervalId) {
+                    clearInterval(swarmIntervalId);
+                    swarmIntervalId = 0;
+                }
+                return;
+            }
+            if (!animationFrameId) {
+                clock.getDelta();
+                animationFrameId = requestAnimationFrame(animate);
+            }
+            if (!swarmIntervalId) {
+                fetchSwarmStatus();
+                swarmIntervalId = setInterval(fetchSwarmStatus, 800);
+            }
+        }
+
+        window.__annolidSetViewerActive = (active) => {
+            viewerActive = active !== false;
+            syncSwarmActivity();
+        };
+        document.addEventListener('visibilitychange', syncSwarmActivity);
+        syncSwarmActivity();
 
         function onResize() {
             const { width, height } = getViewportSize();
@@ -917,7 +999,9 @@
         window.addEventListener('resize', onResize);
 
         function disposeScene() {
+            viewerActive = false;
             window.removeEventListener('resize', onResize);
+            document.removeEventListener('visibilitychange', syncSwarmActivity);
             if (swarmIntervalId) {
                 clearInterval(swarmIntervalId);
                 swarmIntervalId = 0;
@@ -928,24 +1012,29 @@
             }
             controls.enabled = false;
             controls.dispose();
-            particles.geometry.dispose();
-            particles.material.dispose();
+            starGeo.dispose();
+            starMat.dispose();
+            gridHelper.geometry?.dispose?.();
+            gridHelper.material?.dispose?.();
             nodeGeometry.dispose();
             ringGeometry.dispose();
+            bodyGeo.dispose();
+            eyeScleraGeo.dispose();
+            eyePupilGeo.dispose();
+            eyeWhiteMat.dispose();
+            eyeBlackMat.dispose();
             hubGeo.dispose();
             hubMat.dispose();
             agents.forEach((agent) => {
-                agent.mesh.material?.dispose?.();
-                agent.ring.material?.dispose?.();
-                agent.line.geometry?.dispose?.();
-                agent.line.material?.dispose?.();
+                disposeAgentResources(agent);
             });
+            agents.clear();
             // Avoid hard renderer/DOM teardown on Qt WebEngine unload. It can trigger
             // shared-image mailbox errors in Chromium's compositor during navigation.
             // Page destruction will reclaim these objects.
         }
 
-        window.addEventListener('beforeunload', disposeScene);
+        window.addEventListener('beforeunload', disposeScene, { once: true });
 
     </script>
 </body>

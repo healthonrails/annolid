@@ -1,5 +1,4 @@
 // --- Start of parser.worker.js (Batching Version) ---
-console.log("Worker script execution started (Batching).");
 
 // Define minimal THREE.Color first
 const THREE = {
@@ -91,24 +90,33 @@ function _buildOfflinePapaFallback() {
     };
 }
 
-try {
-    console.log("Worker attempting to import PapaParse...");
-    self.importScripts('https://cdnjs.cloudflare.com/ajax/libs/PapaParse/5.3.0/papaparse.min.js');
-    console.log("Worker PapaParse imported successfully. Papa =", typeof Papa);
-} catch (e) {
-    console.warn("Worker offline fallback: PapaParse CDN unavailable, using built-in CSV parser.", e);
-    self.Papa = _buildOfflinePapaFallback();
-}
-
 function workerLog(...args) { /* console.log(...args); */ }
 
-console.log("Worker setting up onmessage handler...");
+const _isLocalWorkerOrigin = (() => {
+    try {
+        const host = String((self.location && self.location.hostname) || '').toLowerCase();
+        return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+    } catch (_err) {
+        return true;
+    }
+})();
+
+if (_isLocalWorkerOrigin || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
+    self.Papa = _buildOfflinePapaFallback();
+} else {
+    try {
+        self.importScripts('https://cdnjs.cloudflare.com/ajax/libs/PapaParse/5.3.0/papaparse.min.js');
+    } catch (e) {
+        workerLog("Worker offline fallback: PapaParse CDN unavailable, using built-in CSV parser.", e);
+        self.Papa = _buildOfflinePapaFallback();
+    }
+}
 
 // --- Batch Configuration ---
 const BATCH_SIZE = 1 * 1000 * 1000; // Process 1 million points per batch
 
 self.onmessage = function (e) {
-    console.log("Worker onmessage received data.");
+    workerLog("Worker onmessage received data.");
     const { file, config } = e.data;
     const RESOLUTION = config.RESOLUTION;
     workerLog("Worker (Batching) received file:", file.name, "Size:", file.size);
@@ -119,7 +127,7 @@ self.onmessage = function (e) {
         return;
     }
 
-    console.log("Worker starting Papa.parse with step function...");
+    workerLog("Worker starting Papa.parse with step function...");
 
     // --- Batch Data Structures ---
     let batchPositions = [];
@@ -145,7 +153,7 @@ self.onmessage = function (e) {
     function sendBatch() {
         if (batchPointCounter === 0) return;
 
-        console.log(`Worker sending batch, ${batchPointCounter} points, total ${totalPointCounter}`);
+        workerLog(`Worker sending batch, ${batchPointCounter} points, total ${totalPointCounter}`);
         // Create TypedArrays from the batch data
         const positionsTyped = new Float32Array(batchPositions);
         const colorsTyped = new Uint8Array(batchColorsUint8);
@@ -238,7 +246,7 @@ self.onmessage = function (e) {
             }
         }, // End step handler
         complete: function () {
-            console.log("Worker Papa.parse complete callback triggered.");
+            workerLog("Worker Papa.parse complete callback triggered.");
             parseComplete = true; // Mark parsing as officially done
 
             // Send any remaining points in the last batch
@@ -265,7 +273,7 @@ self.onmessage = function (e) {
                 }
             });
 
-            console.log("Worker sent processing_complete message.");
+            workerLog("Worker sent processing_complete message.");
             const endTime = performance.now();
             workerLog('Worker parsing took ' + ((endTime - startTime) / 1000).toFixed(2) + ' seconds.');
 
@@ -276,8 +284,7 @@ self.onmessage = function (e) {
         } // End error handler
     }); // End Papa.parse
 
-    console.log("Worker Papa.parse setup complete (processing rows via step).");
+    workerLog("Worker Papa.parse setup complete (processing rows via step).");
 }; // End self.onmessage
 
-console.log("Worker script execution finished (waiting for messages).");
 // --- End of parser.worker.js ---

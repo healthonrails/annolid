@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import re
 import tempfile
 import time
 from pathlib import Path
@@ -32,6 +34,13 @@ __all__ = [
 ]
 
 
+_PREBUILT_SIMULATION_KIND_RE = re.compile(r'"kind"\s*:\s*"annolid-simulation-v1"')
+_PREBUILT_SIMULATION_FAST_PEEK_THRESHOLD_BYTES = 64 * 1024
+_PAYLOAD_CACHE_MAX_MEM_ENTRIES = 32
+_PAYLOAD_CACHE_MAX_DISK_FILES = 24
+_PAYLOAD_CACHE_MAX_AGE_SECONDS = 7 * 24 * 60 * 60
+
+
 class ThreeJsManager(ThreeJsTiffPayloadMixin, ThreeJsZarrPayloadMixin, QtCore.QObject):
     """Manage an embedded Three.js viewer in the shared stacked viewer area."""
 
@@ -48,10 +57,13 @@ class ThreeJsManager(ThreeJsTiffPayloadMixin, ThreeJsZarrPayloadMixin, QtCore.QO
         self.window = window
         self.viewer_stack = viewer_stack
         self.threejs_viewer: Optional[ThreeJsViewerWidget] = None
+        self._closing: bool = False
         self._zarr_payload_cache: dict[str, tuple[int, Path]] = {}
         self._tiff_payload_cache: dict[str, tuple[int, Path]] = {}
 
     def ensure_threejs_viewer(self) -> ThreeJsViewerWidget:
+        if self._closing:
+            raise RuntimeError("ThreeJsManager is shutting down.")
         if (
             self.threejs_viewer is not None
             and not self.threejs_viewer.webengine_available
@@ -157,6 +169,69 @@ class ThreeJsManager(ThreeJsTiffPayloadMixin, ThreeJsZarrPayloadMixin, QtCore.QO
     def _cache_filename_hash(cache_key: str) -> str:
         return hashlib.sha256(cache_key.encode("utf-8")).hexdigest()[:12]
 
+    @staticmethod
+    def _ensure_private_cache_dir(dirname: str) -> Path:
+        out_dir = Path(tempfile.gettempdir()) / dirname
+        out_dir.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt":
+            try:
+                os.chmod(out_dir, 0o700)
+            except OSError:
+                logger.debug("Failed setting 0o700 on cache dir %s", out_dir)
+        return out_dir
+
+    @staticmethod
+    def _prune_payload_cache_dir(
+        out_dir: Path,
+        *,
+        keep_path: Path | None = None,
+        max_files: int = _PAYLOAD_CACHE_MAX_DISK_FILES,
+        max_age_seconds: float = _PAYLOAD_CACHE_MAX_AGE_SECONDS,
+    ) -> None:
+        try:
+            entries: list[tuple[float, Path]] = []
+            now = time.time()
+            keep_resolved = keep_path.resolve() if keep_path is not None else None
+            for candidate in out_dir.glob("*_threejs_payload.json"):
+                if not candidate.is_file():
+                    continue
+                if keep_resolved is not None and candidate.resolve() == keep_resolved:
+                    continue
+                try:
+                    mtime = float(candidate.stat().st_mtime)
+                except OSError:
+                    continue
+                if max_age_seconds > 0 and (now - mtime) > max_age_seconds:
+                    try:
+                        candidate.unlink(missing_ok=True)
+                    except OSError:
+                        logger.debug("Failed removing expired cache %s", candidate)
+                    continue
+                entries.append((mtime, candidate))
+            allowed_extra = max(0, int(max_files) - (1 if keep_resolved else 0))
+            if len(entries) > allowed_extra:
+                entries.sort(key=lambda item: item[0])
+                for _mtime, stale in entries[: len(entries) - allowed_extra]:
+                    try:
+                        stale.unlink(missing_ok=True)
+                    except OSError:
+                        logger.debug("Failed pruning stale cache %s", stale)
+        except OSError:
+            logger.debug("Failed pruning payload cache directory %s", out_dir)
+
+    @staticmethod
+    def _store_bounded_cache_entry(
+        cache: dict[str, tuple[int, Path]],
+        key: str,
+        value: tuple[int, Path],
+    ) -> None:
+        if key in cache:
+            del cache[key]
+        cache[key] = value
+        while len(cache) > _PAYLOAD_CACHE_MAX_MEM_ENTRIES:
+            oldest_key = next(iter(cache))
+            cache.pop(oldest_key, None)
+
     def _resolve_zarr_simulation_payload(self, path: Path) -> Path:
         cache_key = str(path.resolve())
         mtime_ns = int(path.stat().st_mtime_ns)
@@ -164,8 +239,7 @@ class ThreeJsManager(ThreeJsTiffPayloadMixin, ThreeJsZarrPayloadMixin, QtCore.QO
         if cached is not None and int(cached[0]) == mtime_ns and cached[1].exists():
             return cached[1]
         payload = self._build_zarr_simulation_payload(path)
-        out_dir = Path(tempfile.gettempdir()) / "annolid_threejs_zarr"
-        out_dir.mkdir(parents=True, exist_ok=True)
+        out_dir = self._ensure_private_cache_dir("annolid_threejs_zarr")
         cache_hash = self._cache_filename_hash(cache_key)
         out_path = out_dir / f"{path.stem}_{cache_hash}_threejs_payload.json"
         atomic_write_text(
@@ -173,7 +247,10 @@ class ThreeJsManager(ThreeJsTiffPayloadMixin, ThreeJsZarrPayloadMixin, QtCore.QO
             json.dumps(payload, separators=(",", ":")),
             encoding="utf-8",
         )
-        self._zarr_payload_cache[cache_key] = (mtime_ns, out_path)
+        self._store_bounded_cache_entry(
+            self._zarr_payload_cache, cache_key, (mtime_ns, out_path)
+        )
+        self._prune_payload_cache_dir(out_dir, keep_path=out_path)
         return out_path
 
     def _resolve_tiff_simulation_payload(self, path: Path) -> Path:
@@ -204,8 +281,7 @@ class ThreeJsManager(ThreeJsTiffPayloadMixin, ThreeJsZarrPayloadMixin, QtCore.QO
         else:
             payload = self._build_tiff_simulation_payload(path)
             output_stem = path.stem
-        out_dir = Path(tempfile.gettempdir()) / "annolid_threejs_tiff"
-        out_dir.mkdir(parents=True, exist_ok=True)
+        out_dir = self._ensure_private_cache_dir("annolid_threejs_tiff")
         cache_hash = self._cache_filename_hash(cache_key)
         out_path = out_dir / (
             f"{output_stem}_{self._TIFF_PAYLOAD_CACHE_VERSION}_{cache_hash}_threejs_payload.json"
@@ -215,7 +291,10 @@ class ThreeJsManager(ThreeJsTiffPayloadMixin, ThreeJsZarrPayloadMixin, QtCore.QO
             json.dumps(payload, separators=(",", ":")),
             encoding="utf-8",
         )
-        self._tiff_payload_cache[cache_key] = (mtime_ns, out_path)
+        self._store_bounded_cache_entry(
+            self._tiff_payload_cache, cache_key, (mtime_ns, out_path)
+        )
+        self._prune_payload_cache_dir(out_dir, keep_path=out_path)
         return out_path
 
     def show_url_in_viewer(self, url: str) -> bool:
@@ -311,6 +390,23 @@ class ThreeJsManager(ThreeJsTiffPayloadMixin, ThreeJsZarrPayloadMixin, QtCore.QO
         if path.suffix.lower() != ".json":
             return False
         try:
+            file_size = int(path.stat().st_size)
+        except OSError:
+            return False
+        if file_size > _PREBUILT_SIMULATION_FAST_PEEK_THRESHOLD_BYTES:
+            try:
+                with path.open("rb") as fh:
+                    head = fh.read(8192).decode("utf-8", errors="ignore")
+                    if not head.lstrip().startswith("{"):
+                        return False
+                    if _PREBUILT_SIMULATION_KIND_RE.search(head):
+                        return True
+                    fh.seek(max(0, file_size - 4096))
+                    tail = fh.read(4096).decode("utf-8", errors="ignore")
+                    return bool(_PREBUILT_SIMULATION_KIND_RE.search(tail))
+            except OSError:
+                return False
+        try:
             payload = json.loads(path.read_text(encoding="utf-8"))
         except Exception:
             return False
@@ -323,12 +419,62 @@ class ThreeJsManager(ThreeJsTiffPayloadMixin, ThreeJsZarrPayloadMixin, QtCore.QO
 
     def close_threejs(self) -> None:
         """Close Three.js 3D view and return to canvas."""
+        viewer = self.threejs_viewer
+        if viewer is not None:
+            set_active = getattr(viewer, "set_viewer_active", None)
+            if callable(set_active):
+                try:
+                    set_active(False)
+                except (RuntimeError, TypeError, AttributeError):
+                    logger.debug(
+                        "Failed pausing Three.js viewer when returning to canvas",
+                        exc_info=True,
+                    )
         # Switch back to canvas.
         try:
             self.window._set_active_view("canvas")
         except (RuntimeError, TypeError, AttributeError):
             logger.debug(
                 "Failed switching back to canvas when closing Three.js viewer",
+                exc_info=True,
+            )
+
+    def shutdown(self) -> None:
+        """Deterministically release the embedded Three.js viewer on window teardown."""
+        self._closing = True
+        self._zarr_payload_cache.clear()
+        self._tiff_payload_cache.clear()
+        viewer = self.threejs_viewer
+        self.threejs_viewer = None
+        if viewer is None:
+            return
+        set_active = getattr(viewer, "set_viewer_active", None)
+        if callable(set_active):
+            try:
+                set_active(False)
+            except (RuntimeError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed pausing Three.js viewer during shutdown", exc_info=True
+                )
+        try:
+            viewer.close()
+        except (RuntimeError, TypeError, AttributeError):
+            logger.debug(
+                "Failed closing Three.js viewer during shutdown", exc_info=True
+            )
+        try:
+            if self.viewer_stack is not None:
+                self.viewer_stack.removeWidget(viewer)
+        except (RuntimeError, TypeError, AttributeError):
+            logger.debug(
+                "Failed removing Three.js viewer from stack during shutdown",
+                exc_info=True,
+            )
+        try:
+            viewer.deleteLater()
+        except (RuntimeError, TypeError, AttributeError):
+            logger.debug(
+                "Failed scheduling deletion for Three.js viewer during shutdown",
                 exc_info=True,
             )
 

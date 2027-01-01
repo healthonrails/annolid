@@ -3,7 +3,9 @@ from __future__ import annotations
 import html
 import json
 import math
+import os
 import re
+import tempfile
 import time
 from pathlib import Path
 from typing import Callable
@@ -30,6 +32,18 @@ def _safe_parse_xml_root(path: Path) -> ET.Element:
             "Refusing to parse XML containing DOCTYPE/ENTITY declarations."
         )
     return ET.fromstring(raw)  # noqa: S314 - bounded and DOCTYPE/ENTITY rejected above
+
+
+def default_threejs_examples_dir() -> Path:
+    """Return a private temp directory (0o700 on POSIX) for generated Three.js examples."""
+    base_dir = Path(tempfile.gettempdir()) / "annolid_threejs_examples"
+    base_dir.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        try:
+            os.chmod(base_dir, 0o700)
+        except OSError:
+            logger.debug("Failed setting 0o700 on examples dir %s", base_dir)
+    return base_dir
 
 
 THREEJS_EXAMPLE_IDS = (
@@ -217,7 +231,9 @@ def _build_rat_ncap_simulation_json(out: Path) -> Path:
         coat="black_hooded",
         seed=7,
     )
-    path.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+    atomic_write_text(
+        path, json.dumps(payload, separators=(",", ":")), encoding="utf-8"
+    )
     return path
 
 
@@ -441,7 +457,8 @@ def _resolve_or_generate_bundled_html(filename: str, out: Path, *, title: str) -
     # Fallback for slim package builds missing optional example assets.
     safe_title = html.escape(str(title or ""), quote=True)
     fallback = out / filename
-    fallback.write_text(
+    atomic_write_text(
+        fallback,
         "\n".join(
             [
                 "<!doctype html>",
@@ -627,7 +644,9 @@ def _build_flybody_simulation_json(out: Path) -> Path:
         payload["environment"]["floor"] = dict(floor_env)
         payload["environment"]["floor"]["position"] = [0.0, threejs_floor_y, 0.0]
 
-    path.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+    atomic_write_text(
+        path, json.dumps(payload, separators=(",", ":")), encoding="utf-8"
+    )
     return path
 
 
@@ -976,7 +995,7 @@ def _maybe_build_flybody_mesh_example(out: Path) -> str | None:
             "illum 2",
             "",
         ]
-    mtl_path.write_text("\n".join(mtl_lines), encoding="utf-8")
+    atomic_write_text(mtl_path, "\n".join(mtl_lines), encoding="utf-8")
 
     # --- Write OBJ file with mtllib + per-group usemtl directives ---
     lines = [
@@ -994,7 +1013,7 @@ def _maybe_build_flybody_mesh_example(out: Path) -> str | None:
         for face in group_faces:
             lines.append("f " + " ".join(str(index) for index in face))
 
-    out_path.write_text("\n".join(lines), encoding="utf-8")
+    atomic_write_text(out_path, "\n".join(lines), encoding="utf-8")
     logger.info(
         "Built FlyBody combined mesh with %d vertices, %d face groups in %.1fms",
         len(all_vertices),
@@ -1100,7 +1119,7 @@ def _maybe_build_flybody_mesh_parts(out: Path) -> list[dict[str, str]] | None:
                 lines.append(f"v {x:.6f} {y:.6f} {z:.6f}")
             for face in part_faces:
                 lines.append("f " + " ".join(str(index) for index in face))
-            out_path.write_text("\n".join(lines), encoding="utf-8")
+            atomic_write_text(out_path, "\n".join(lines), encoding="utf-8")
             rebuilt_parts += 1
         part = {"body": body_name, "path": out_path.name}
         part.update(_flybody_part_style(body_name))

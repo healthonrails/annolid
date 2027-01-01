@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import atexit
+import json
 import mimetypes
 import shutil
 import threading
@@ -9,7 +11,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import unquote, urlparse
-import json
 
 from annolid.gui.widgets._local_http_security import (
     allowed_loopback_cors_origin as _allowed_threejs_cors_origin,
@@ -26,45 +27,75 @@ _THREEJS_HTTP_ASSET_CACHE: dict[str, tuple[int, bytes]] = {}
 _THREEJS_HTTP_TOKEN_CREATED_AT: dict[str, float] = {}
 _THREEJS_HTTP_MAX_TOKENS = 512
 _THREEJS_HTTP_TOKEN_TTL_SECONDS = 6 * 60 * 60
-_THREEJS_ALLOWED_ASSETS = {
-    "annolid_3d_loaders.js",
-    "annolid_threejs_viewer.js",
-    "annolid_threejs_viewer.css",
-    "annolid_threejs_runtime.js",
-    "annolid_threejs_css2d.js",
-    "annolid_shaders.js",
-    "annolid_gaussian_splats.js",
-    "three.core.min.js",
-    "three.module.min.js",
-    "three_orbit_controls.min.js",
-    "three_room_environment.min.js",
-    "three_css2d_renderer.min.js",
-    "lil-gui.esm.min.js",
-    "points_3d.html",
-    "two_mice.html",
-    "fly_brain_mouse.html",
-    "two_mice_scene.js",
-    "two_mice_model.js",
-    "two_mice_arenas.js",
-    "two_mice_simulation.js",
-    "two_mice_control.js",
-    "two_mice_fly_brain.js",
-    "mouse_mujoco_viewer_bridge.js",
-    "rat_ncap.html",
-    "rat_ncap_scene.js",
-    "rat_ncap_circuit.js",
-    "rat_ncap_model.js",
-    "rat_v2_skin.glb",
-    "rat_blackhooded.jpg",
-    "rat_cinnamon.jpg",
-    "rat_gray.jpg",
-    "swarm_visualizer.html",
-    "parser.worker.js",
-}
+_THREEJS_ALLOWED_ASSETS = frozenset(
+    {
+        "annolid_3d_loaders.js",
+        "annolid_threejs_viewer.js",
+        "annolid_threejs_viewer.css",
+        "annolid_threejs_runtime.js",
+        "annolid_threejs_css2d.js",
+        "annolid_shaders.js",
+        "annolid_gaussian_splats.js",
+        "three.core.min.js",
+        "three.module.min.js",
+        "three_orbit_controls.min.js",
+        "three_room_environment.min.js",
+        "three_css2d_renderer.min.js",
+        "lil-gui.esm.min.js",
+        "points_3d.html",
+        "two_mice.html",
+        "fly_brain_mouse.html",
+        "two_mice_scene.js",
+        "two_mice_model.js",
+        "two_mice_arenas.js",
+        "two_mice_simulation.js",
+        "two_mice_control.js",
+        "two_mice_fly_brain.js",
+        "mouse_mujoco_viewer_bridge.js",
+        "rat_ncap.html",
+        "rat_ncap_scene.js",
+        "rat_ncap_circuit.js",
+        "rat_ncap_model.js",
+        "rat_v2_skin.glb",
+        "rat_blackhooded.jpg",
+        "rat_cinnamon.jpg",
+        "rat_gray.jpg",
+        "swarm_visualizer.html",
+        "parser.worker.js",
+    }
+)
 
 # Global Swarm State for 3D Visualizer
 _SWARM_STATE: dict[str, dict[str, Any]] = {}
 _SWARM_STATE_LOCK = threading.Lock()
+_SWARM_STATE_MAX_NODES = 256
+_CLIENT_DISCONNECT_ERRORS = (
+    BrokenPipeError,
+    ConnectionResetError,
+    ConnectionAbortedError,
+    OSError,
+)
+_EXTRA_MODEL_MIME_TYPES = {
+    ".stl": "model/stl",
+    ".obj": "model/obj",
+    ".mtl": "model/mtl",
+    ".ply": "model/ply",
+    ".glb": "model/gltf-binary",
+    ".gltf": "model/gltf+json",
+    ".json": "application/json",
+    ".csv": "text/csv; charset=utf-8",
+    ".xyz": "text/plain; charset=utf-8",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".bmp": "image/bmp",
+    ".tga": "image/x-tga",
+    ".ktx2": "image/ktx2",
+    ".dds": "image/vnd-ms.dds",
+    ".bin": "application/octet-stream",
+}
 
 
 def update_swarm_node(
@@ -78,6 +109,11 @@ def update_swarm_node(
 ) -> None:
     """Update the status, current task, thinking, and output of a specific swarm agent node."""
     with _SWARM_STATE_LOCK:
+        if node_id in _SWARM_STATE:
+            del _SWARM_STATE[node_id]
+        elif len(_SWARM_STATE) >= _SWARM_STATE_MAX_NODES:
+            oldest_key = next(iter(_SWARM_STATE))
+            _SWARM_STATE.pop(oldest_key, None)
         _SWARM_STATE[node_id] = {
             "status": status,
             "task": task,
@@ -101,27 +137,29 @@ def get_swarm_state() -> dict[str, dict[str, Any]]:
         return {k: dict(v) for k, v in _SWARM_STATE.items()}
 
 
-_THREEJS_ALLOWED_MODEL_SUFFIXES = {
-    ".stl",
-    ".obj",
-    ".mtl",
-    ".ply",
-    ".json",
-    ".glb",
-    ".gltf",
-    ".bin",
-    ".csv",
-    ".xyz",
-    ".png",
-    ".jpg",
-    ".jpeg",
-    ".bmp",
-    ".gif",
-    ".webp",
-    ".tga",
-    ".ktx2",
-    ".dds",
-}
+_THREEJS_ALLOWED_MODEL_SUFFIXES = frozenset(
+    {
+        ".stl",
+        ".obj",
+        ".mtl",
+        ".ply",
+        ".json",
+        ".glb",
+        ".gltf",
+        ".bin",
+        ".csv",
+        ".xyz",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".bmp",
+        ".gif",
+        ".webp",
+        ".tga",
+        ".ktx2",
+        ".dds",
+    }
+)
 
 
 def _prune_threejs_http_tokens(*, now_ts: float | None = None) -> None:
@@ -162,8 +200,21 @@ def _threejs_asset_path(filename: str) -> Optional[Path]:
 
 
 class _ThreeJsHttpServer(ThreadingHTTPServer):
+    allow_reuse_address = True
     request_queue_size = 64
     daemon_threads = True
+
+
+def _etag_matches(if_none_match: str | None, etag: str) -> bool:
+    raw = str(if_none_match or "").strip()
+    if not raw:
+        return False
+    if raw == "*":
+        return True
+    candidates = [part.strip() for part in raw.split(",") if part.strip()]
+    return etag in candidates or etag.removeprefix("W/") in [
+        cand.removeprefix("W/") for cand in candidates
+    ]
 
 
 def _parse_byte_range(
@@ -263,7 +314,10 @@ class _ThreeJsRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             if send_body:
-                self.wfile.write(payload)
+                try:
+                    self.wfile.write(payload)
+                except _CLIENT_DISCONNECT_ERRORS:
+                    return
             return
 
         if path.startswith("/threejs/"):
@@ -290,7 +344,20 @@ class _ThreeJsRequestHandler(BaseHTTPRequestHandler):
             except Exception:
                 self.send_error(404)
                 return
-            payload = cached[1]
+            mtime_ns, payload = cached
+            etag = f'W/"{mtime_ns:x}-{len(payload):x}"'
+            headers = getattr(self, "headers", None)
+            if_none_match = (
+                headers.get("If-None-Match") if headers is not None else None
+            )
+            if _etag_matches(if_none_match, etag):
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", "no-cache")
+                self._send_security_headers()
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             if name.endswith(".css"):
                 content_type = "text/css"
             elif name.endswith(".html"):
@@ -310,14 +377,15 @@ class _ThreeJsRequestHandler(BaseHTTPRequestHandler):
 
             self.send_response(200)
             self.send_header("Content-Type", content_type)
-            self.send_header("Cache-Control", "no-store")
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "no-cache")
             self._send_security_headers()
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             if send_body:
                 try:
                     self.wfile.write(payload)
-                except Exception:
+                except _CLIENT_DISCONNECT_ERRORS:
                     return
             return
 
@@ -411,25 +479,12 @@ class _ThreeJsRequestHandler(BaseHTTPRequestHandler):
             self.send_error(404)
             return
 
-        content_type, _ = mimetypes.guess_type(str(file_path))
+        suffix = file_path.suffix.lower()
+        content_type = _EXTRA_MODEL_MIME_TYPES.get(suffix)
         if not content_type:
-            suffix = file_path.suffix.lower()
-            if suffix == ".stl":
-                content_type = "model/stl"
-            elif suffix == ".obj":
-                content_type = "model/obj"
-            elif suffix == ".mtl":
-                content_type = "model/mtl"
-            elif suffix == ".ply":
-                content_type = "model/ply"
-            elif suffix == ".glb":
-                content_type = "model/gltf-binary"
-            elif suffix == ".gltf":
-                content_type = "model/gltf+json"
-            elif suffix in (".png", ".jpg", ".jpeg"):
-                content_type = f"image/{suffix[1:]}"
-            else:
-                content_type = "application/octet-stream"
+            content_type, _ = mimetypes.guess_type(str(file_path))
+        if not content_type:
+            content_type = "application/octet-stream"
 
         headers = getattr(self, "headers", None)
         range_header = headers.get("Range") if headers is not None else None
@@ -466,7 +521,7 @@ class _ThreeJsRequestHandler(BaseHTTPRequestHandler):
                                 break
                             self.wfile.write(chunk)
                             remaining -= len(chunk)
-                except Exception:
+                except _CLIENT_DISCONNECT_ERRORS:
                     return
             return
 
@@ -481,7 +536,7 @@ class _ThreeJsRequestHandler(BaseHTTPRequestHandler):
             try:
                 with file_path.open("rb") as f:
                     shutil.copyfileobj(f, self.wfile)
-            except Exception:
+            except _CLIENT_DISCONNECT_ERRORS:
                 return
 
 
@@ -494,13 +549,45 @@ def _ensure_threejs_http_server() -> str:
         httpd = _ThreeJsHttpServer(("127.0.0.1", 0), _ThreeJsRequestHandler)
         _THREEJS_HTTP_SERVER = httpd
         _THREEJS_HTTP_PORT = int(getattr(httpd, "server_port", 0) or 0)
-        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread = threading.Thread(
+            target=httpd.serve_forever,
+            name="annolid-threejs-http",
+            daemon=True,
+        )
         thread.start()
         _THREEJS_HTTP_THREAD = thread
         logger.info(
             "Three.js local HTTP server started on 127.0.0.1:%s", _THREEJS_HTTP_PORT
         )
         return f"http://127.0.0.1:{_THREEJS_HTTP_PORT}"
+
+
+def shutdown_threejs_http_server() -> None:
+    """Stop the local Three.js HTTP server and clear registered temporary tokens."""
+    global _THREEJS_HTTP_SERVER, _THREEJS_HTTP_PORT, _THREEJS_HTTP_THREAD
+    with _THREEJS_HTTP_LOCK:
+        httpd = _THREEJS_HTTP_SERVER
+        thread = _THREEJS_HTTP_THREAD
+        _THREEJS_HTTP_SERVER = None
+        _THREEJS_HTTP_PORT = None
+        _THREEJS_HTTP_THREAD = None
+        _THREEJS_HTTP_TOKENS.clear()
+        _THREEJS_HTTP_TOKEN_ASSET_ROOTS.clear()
+        _THREEJS_HTTP_TOKEN_CREATED_AT.clear()
+    if httpd is not None:
+        try:
+            httpd.shutdown()
+        except Exception:
+            logger.debug("Failed shutting down Three.js HTTP server", exc_info=True)
+        try:
+            httpd.server_close()
+        except Exception:
+            logger.debug("Failed closing Three.js HTTP server socket", exc_info=True)
+    if thread is not None and thread.is_alive():
+        thread.join(timeout=1.0)
+
+
+atexit.register(shutdown_threejs_http_server)
 
 
 def _register_threejs_http_model(
@@ -546,4 +633,5 @@ __all__ = [
     "_ensure_threejs_http_server",
     "_register_threejs_http_model",
     "_unregister_threejs_http_model",
+    "shutdown_threejs_http_server",
 ]
