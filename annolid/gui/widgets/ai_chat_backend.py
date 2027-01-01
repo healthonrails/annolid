@@ -473,6 +473,7 @@ class StreamingChatTask(
         *,
         tool_runs: Any,
         final_text: str,
+        extra_media_paths: Any = None,
         persist_on_last_assistant: bool = True,
     ) -> List[Dict[str, Any]]:
         """Detect generated images/videos, display them inline, and load primary media onto canvas."""
@@ -496,6 +497,7 @@ class StreamingChatTask(
             workspace=getattr(self, "workspace", None),
             allowed_read_roots=allowed_roots,
             exclude_paths=exclude_paths,
+            extra_media_paths=tuple(extra_media_paths or ()),
             turn_started_at=getattr(self, "_turn_started_at", None),
         )
         if not items:
@@ -1491,6 +1493,25 @@ class StreamingChatTask(
     def _tool_gui_rename_file(self, **kwargs: Any) -> Dict[str, Any]:
         return gui_rename_file_tool(**self._build_rename_file_kwargs(**kwargs))
 
+    def _persist_direct_reply_with_media(
+        self,
+        user_text: str,
+        assistant_text: str,
+        *,
+        extra_media_paths: Optional[List[str]] = None,
+    ) -> None:
+        if (
+            hasattr(self, "_surface_generated_media")
+            and not self._is_cancel_requested()
+        ):
+            self._surface_generated_media(
+                tool_runs=(),
+                final_text=assistant_text,
+                extra_media_paths=extra_media_paths,
+                persist_on_last_assistant=False,
+            )
+        self._persist_turn(user_text, assistant_text)
+
     def _run_ollama(self) -> None:
         run_chat_ollama(
             prompt=self.prompt,
@@ -1503,7 +1524,8 @@ class StreamingChatTask(
             emit_final=lambda message, is_error: self._emit_final(
                 message, is_error=is_error
             ),
-            persist_turn=lambda user_text, assistant_text: self._persist_turn(
+            persist_turn=lambda user_text,
+            assistant_text: self._persist_direct_reply_with_media(
                 user_text, assistant_text
             ),
         )
@@ -1514,21 +1536,49 @@ class StreamingChatTask(
         *,
         timeout_s: Optional[float] = None,
         max_tokens: int = 4096,
+        model_override: str = "",
     ) -> None:
-        user_prompt, text = run_chat_openai(
-            prompt=self.prompt,
-            image_path=self.image_path,
-            model=self.model,
-            provider_name=provider_name,
-            settings=self.settings,
-            load_history_messages=self._load_history_messages,
-            session_id=self.session_id,
-            timeout_s=timeout_s,
-            max_tokens=max_tokens,
-            emit_thinking=self._emit_thinking,
-            emit_chunk=self._emit_chunk,
+        import inspect as _inspect
+
+        cli_artifacts: List[str] = []
+        target_model = str(model_override or "").strip() or self.model
+        call_kwargs: Dict[str, Any] = {
+            "prompt": self.prompt,
+            "image_path": self.image_path,
+            "model": target_model,
+            "provider_name": provider_name,
+            "settings": self.settings,
+            "load_history_messages": self._load_history_messages,
+            "session_id": self.session_id,
+            "timeout_s": timeout_s,
+            "max_tokens": max_tokens,
+            "emit_thinking": self._emit_thinking,
+            "emit_chunk": self._emit_chunk,
+        }
+        optional_kwargs: Dict[str, Any] = {
+            "workspace": str(getattr(self, "workspace", "") or ""),
+            "cancel_event": getattr(self, "_cancel_event", None),
+            "emit_progress": self._emit_progress,
+            "emit_artifact": cli_artifacts.append,
+        }
+        try:
+            sig = _inspect.signature(run_chat_openai)
+            accepts_var_kw = any(
+                p.kind == _inspect.Parameter.VAR_KEYWORD
+                for p in sig.parameters.values()
+            )
+            for key, val in optional_kwargs.items():
+                if accepts_var_kw or key in sig.parameters:
+                    call_kwargs[key] = val
+        except (TypeError, ValueError):
+            call_kwargs.update(optional_kwargs)
+
+        user_prompt, text = run_chat_openai(**call_kwargs)
+        self._persist_direct_reply_with_media(
+            user_prompt,
+            text,
+            extra_media_paths=cli_artifacts,
         )
-        self._persist_turn(user_prompt, text)
         self._emit_final(text, is_error=False)
 
     def _run_gemini(self) -> None:
@@ -1541,7 +1591,7 @@ class StreamingChatTask(
             emit_thinking=self._emit_thinking,
             emit_chunk=self._emit_chunk,
         )
-        self._persist_turn(user_prompt, text)
+        self._persist_direct_reply_with_media(user_prompt, text)
         self._emit_final(text, is_error=False)
 
     # Collaborator hooks allowing PDF/video/provider/tool mixins to resolve

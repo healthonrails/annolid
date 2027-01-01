@@ -438,10 +438,14 @@ class StreamingChatProvidersMixin:
             "fallback_timeout_retry_seconds": self._fallback_timeout_retry_seconds,
             "fallback_retry_timeout_seconds": self._fallback_retry_timeout_seconds,
             "run_ollama": self._run_ollama,
-            "run_openai": lambda provider_name, timeout_s, max_tokens: self._run_openai(
+            "run_openai": lambda provider_name,
+            timeout_s,
+            max_tokens,
+            model_override="": self._run_openai(
                 provider_name=provider_name,
                 timeout_s=timeout_s,
                 max_tokens=max_tokens,
+                model_override=model_override,
             ),
             "run_gemini": self._run_gemini,
             "emit_progress": self._emit_progress,
@@ -472,7 +476,8 @@ class StreamingChatProvidersMixin:
             "emit_final": lambda message, is_error: self._emit_final(
                 message, is_error=is_error
             ),
-            "persist_turn": lambda user_text, assistant_text: self._persist_turn(
+            "persist_turn": lambda user_text,
+            assistant_text: self._persist_direct_reply_with_media(
                 user_text, assistant_text
             ),
         }
@@ -528,11 +533,12 @@ class StreamingChatProvidersMixin:
             self._emit_progress(
                 f"Using {resolve_cli_runtime_label(provider_kind_name)}"
             )
+            cli_needs_tools = self._should_include_agent_tools()
             await asyncio.to_thread(
                 self._run_openai,
                 provider_name=self.provider,
                 timeout_s=self._agent_loop_llm_timeout_seconds(
-                    prompt_needs_tools=False
+                    prompt_needs_tools=cli_needs_tools
                 ),
                 max_tokens=2400,
             )

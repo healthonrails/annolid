@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import inspect
 from typing import Any, Callable
 
+from annolid.core.agent.providers.antigravity_cli_provider import (
+    step_down_antigravity_model,
+)
 from annolid.core.agent.providers.call_runtime import sanitize_provider_error
 from annolid.utils.llm_settings import provider_kind
 
@@ -95,13 +99,42 @@ def run_provider_fallback(
             "anthropic",
         } and is_provider_timeout_error(original_error):
             retry_timeout_s = fallback_timeout_retry_seconds()
-            emit_progress("Provider timeout detected; running one bounded retry")
-            run_openai(provider, retry_timeout_s, 512)
+            stepped_model = ""
+            if kind == "antigravity_cli" and model:
+                candidate_model = step_down_antigravity_model(model)
+                if candidate_model and candidate_model != model:
+                    stepped_model = candidate_model
+            if stepped_model:
+                emit_progress(
+                    f"Provider timeout detected; running one bounded retry ({stepped_model})"
+                )
+            else:
+                emit_progress("Provider timeout detected; running one bounded retry")
+            if stepped_model:
+                try:
+                    sig = inspect.signature(run_openai)
+                    accepts_override = "model_override" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in sig.parameters.values()
+                    )
+                except (TypeError, ValueError):
+                    accepts_override = False
+                if accepts_override:
+                    run_openai(
+                        provider,
+                        retry_timeout_s,
+                        512,
+                        model_override=stepped_model,
+                    )
+                else:
+                    run_openai(provider, retry_timeout_s, 512)
+            else:
+                run_openai(provider, retry_timeout_s, 512)
             logger.info(
                 "annolid-bot turn stop session=%s provider=%s model=%s status=fallback_timeout_retry_ok",
                 session_id,
                 provider,
-                model,
+                stepped_model or model,
             )
             return
         if kind == "ollama":

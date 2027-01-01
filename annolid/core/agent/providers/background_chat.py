@@ -631,16 +631,21 @@ def run_antigravity_cli_chat(
     settings: Dict[str, Any],
     load_history_messages: Callable[[], List[Dict[str, Any]]],
     session_id: str = "",
+    workspace: str = "",
     cancel_event: Optional[ThreadEvent] = None,
     max_tokens: int = 4096,
     timeout_s: Optional[float] = None,
     emit_thinking: Optional[Callable[[str], None]] = None,
     emit_chunk: Optional[Callable[[str], None]] = None,
+    emit_progress: Optional[Callable[[str], None]] = None,
+    emit_artifact: Optional[Callable[[str], None]] = None,
 ) -> Tuple[str, str]:
     provider_key = str(provider_name or "antigravity_cli").strip().lower()
     provider_block = dict(settings.get(provider_key, {}) or {})
     if session_id:
         provider_block["session_id"] = session_id
+    if workspace and not str(provider_block.get("workdir") or "").strip():
+        provider_block["workdir"] = str(workspace)
     cfg = LLMConfig(provider=provider_key, model=model, params=provider_block)
     resolved = resolve_antigravity_cli(cfg)
     provider = AntigravityCLIProvider(resolved=resolved)
@@ -650,6 +655,14 @@ def run_antigravity_cli_chat(
         load_history_messages=load_history_messages,
         image_mode="path",
     )
+    effective_timeout = max(float(timeout_s or 0.0), 300.0)
+    extra_kwargs: Dict[str, Any] = {}
+    if cancel_event is not None:
+        extra_kwargs["cancel_event"] = cancel_event
+    if callable(emit_progress):
+        extra_kwargs["on_progress"] = emit_progress
+    if callable(emit_artifact):
+        extra_kwargs["on_artifact"] = emit_artifact
 
     async def _chat_once() -> str:
         return await _run_provider_text_request(
@@ -658,12 +671,10 @@ def run_antigravity_cli_chat(
             model=resolved.model,
             messages=messages,
             max_tokens=max_tokens,
-            timeout_s=timeout_s or 240.0,
+            timeout_s=effective_timeout,
             temperature=None,
-            extra_chat_kwargs={"cancel_event": cancel_event}
-            if cancel_event is not None
-            else None,
-            timeout_grace_s=15.0,
+            extra_chat_kwargs=extra_kwargs or None,
+            timeout_grace_s=25.0,
             emit_thinking=emit_thinking,
             emit_chunk=emit_chunk,
         )
@@ -671,9 +682,8 @@ def run_antigravity_cli_chat(
     try:
         text = asyncio.run(_chat_once())
     except asyncio.TimeoutError as exc:
-        limit = float(timeout_s) if timeout_s is not None else 240.0
         raise TimeoutError(
-            f"Antigravity CLI request timed out after {limit:.0f}s for {provider_key}:{resolved.model}."
+            f"Antigravity CLI request timed out after {effective_timeout:.0f}s for {provider_key}:{resolved.model}."
         ) from exc
     return user_prompt, text
 

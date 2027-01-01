@@ -54,6 +54,12 @@ def resolve_authorized_image_path(
         return None, f"Invalid image path: {exc}"
 
     roots: list[Path] = [ws, Path(tempfile.gettempdir()).resolve()]
+    brain_root = (Path.home() / ".gemini" / "antigravity" / "brain").expanduser()
+    try:
+        if brain_root.exists():
+            roots.append(brain_root.resolve())
+    except OSError:
+        pass
     for root in allowed_read_roots or ():
         root_text = str(root or "").strip()
         if root_text:
@@ -347,6 +353,7 @@ def extract_chat_generated_media(
     workspace: Optional[Path | str] = None,
     allowed_read_roots: Sequence[str | Path] = (),
     exclude_paths: Sequence[str | Path] = (),
+    extra_media_paths: Sequence[str | Path] = (),
     turn_started_at: Optional[float] = None,
     max_items: int = 8,
 ) -> list[Dict[str, Any]]:
@@ -360,6 +367,7 @@ def extract_chat_generated_media(
         workspace=workspace,
         allowed_read_roots=allowed_read_roots,
         exclude_paths=exclude_paths,
+        extra_media_paths=extra_media_paths,
         turn_started_at=turn_started_at,
         max_items=max_items,
     )

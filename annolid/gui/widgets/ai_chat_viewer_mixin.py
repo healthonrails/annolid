@@ -327,15 +327,30 @@ class AIChatViewerCitationsMixin:
             return
         try:
             loaded = False
-            if callable(load_file):
+            has_sidecar_labels = resolved.with_suffix(".json").exists()
+            prefer_display_generated = callable(display_gen) and not has_sidecar_labels
+            if prefer_display_generated:
+                display_gen(str(resolved))
+                loaded = True
+            elif callable(load_file):
                 ret = load_file(str(resolved))
                 loaded = ret is not False
+                if (
+                    loaded
+                    and callable(display_gen)
+                    and getattr(host, "canvas", None) is not None
+                    and not self._canvas_pixmap_ready()
+                ):
+                    display_gen(str(resolved))
             if not loaded and callable(display_gen):
                 display_gen(str(resolved))
                 loaded = True
             set_view = getattr(host, "_set_active_view", None)
             if callable(set_view):
                 set_view("canvas")
+            paint_canvas = getattr(host, "paintCanvas", None)
+            if callable(paint_canvas):
+                paint_canvas()
             if loaded:
                 self.status_label.setText(f"Opened image on canvas: {resolved.name}")
             else:

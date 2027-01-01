@@ -727,3 +727,345 @@ def test_video_poster_sibling_dark_frame_skip_async_ffmpeg_and_safe_open_guards(
         widget.shutdown()
         widget.deleteLater()
         app.processEvents()
+
+
+def test_antigravity_cli_stream_json_live_thinking_resume_and_brain_artifacts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+
+    from annolid.core.agent.providers import (
+        antigravity_cli_provider as agy_mod,
+    )
+    from annolid.utils.llm_settings import LLMConfig
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(agy_mod, "_ANNOLID_DIR", tmp_path / ".annolid")
+    monkeypatch.setattr(
+        agy_mod,
+        "_ANTIGRAVITY_CLI_SESSION_FILE",
+        tmp_path / ".annolid" / "antigravity_cli_sessions.json",
+    )
+
+    fake_agy = tmp_path / "agy"
+    fake_agy.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    fake_agy.chmod(0o755)
+
+    brain_dir = tmp_path / ".gemini" / "antigravity" / "brain" / "conv-live-1"
+    brain_dir.mkdir(parents=True, exist_ok=True)
+    brain_img = brain_dir / "mouse_diagram.png"
+    brain_img.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+
+    seen_cmds: List[List[str]] = []
+
+    class _FakePopen:
+        def __init__(self, cmd: List[str], **_kwargs: Any) -> None:
+            seen_cmds.append(list(cmd))
+            self.args = list(cmd)
+            self.pid = 88888
+            self.returncode = 0
+            self.stdin = io.StringIO()
+            self.stderr = io.StringIO("")
+            ndjson_lines = [
+                json.dumps(
+                    {
+                        "event": "init",
+                        "conversation_id": "conv-live-1",
+                        "init": {"model": "gemini-4-neon-xhigh"},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "conversation_id": "conv-live-1",
+                            "step_type": "thinking",
+                            "state": "ACTIVE",
+                            "text_delta": "Designing mouse figure...",
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "conversation_id": "conv-live-1",
+                            "step_type": "generate_image",
+                            "tool_name": "generate_image",
+                            "state": "ACTIVE",
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "conversation_id": "conv-live-1",
+                            "step_type": "agent_response",
+                            "state": "ACTIVE",
+                            "text_delta": "Image ready!",
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "event": "result",
+                        "result": {
+                            "conversation_id": "conv-live-1",
+                            "status": "SUCCESS",
+                            "response": "Image ready!",
+                            "usage": {
+                                "input_tokens": 50,
+                                "output_tokens": 12,
+                                "thinking_tokens": 20,
+                            },
+                        },
+                    }
+                ),
+            ]
+            self.stdout = io.StringIO("\n".join(ndjson_lines) + "\n")
+
+        def wait(self, timeout: Any = None) -> int:
+            del timeout
+            return self.returncode
+
+        def poll(self) -> int:
+            return self.returncode
+
+    monkeypatch.setattr(agy_mod.subprocess, "Popen", _FakePopen)
+
+    cfg = LLMConfig(
+        provider="antigravity_cli",
+        model="gemini-4-neon-xhigh",
+        params={
+            "cli_path": str(fake_agy),
+            "workdir": str(tmp_path),
+            "session_id": "gui:annolid_bot:test-agy",
+        },
+    )
+    provider = agy_mod.AntigravityCLIProvider(
+        resolved=agy_mod.resolve_antigravity_cli(cfg)
+    )
+
+    tokens: List[str] = []
+    progress: List[str] = []
+    artifacts: List[str] = []
+
+    resp1 = asyncio.run(
+        provider.chat(
+            messages=[
+                {"role": "user", "content": "Generate an image of a lab mouse"},
+            ],
+            timeout_seconds=300.0,
+            on_token=tokens.append,
+            on_progress=progress.append,
+            on_artifact=artifacts.append,
+        )
+    )
+
+    assert resp1.finish_reason == "stop"
+    assert resp1.content == "Image ready!"
+    assert resp1.reasoning_content == "Designing mouse figure..."
+    assert "<think>Designing mouse figure...</think>" in tokens
+    assert "Image ready!" in tokens
+    assert any("generate image" in p.lower() for p in progress)
+    assert str(brain_img.resolve()) in artifacts
+    assert "--output-format" in seen_cmds[0]
+    assert seen_cmds[0][seen_cmds[0].index("--output-format") + 1] == "stream-json"
+    assert "--conversation" not in seen_cmds[0]
+    # Print timeout leaves clean headroom under proc_timeout.
+    assert seen_cmds[0][seen_cmds[0].index("--print-timeout") + 1] == "290s"
+
+    # Follow-up turn in the same session resumes --conversation conv-live-1.
+    resp2 = asyncio.run(
+        provider.chat(
+            messages=[
+                {"role": "user", "content": "Generate an image of a lab mouse"},
+                {"role": "assistant", "content": "Image ready!"},
+                {"role": "user", "content": "Make it brighter"},
+            ],
+            timeout_seconds=300.0,
+            on_token=lambda _tok: None,
+        )
+    )
+    assert resp2.finish_reason == "stop"
+    assert "--conversation" in seen_cmds[1]
+    assert seen_cmds[1][seen_cmds[1].index("--conversation") + 1] == "conv-live-1"
+
+
+def test_antigravity_cli_timeout_step_down_and_direct_cli_canvas_display(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from qtpy import QtGui, QtWidgets
+
+    from annolid.core.agent.gui_backend.provider_fallback import run_provider_fallback
+    from annolid.core.agent.providers.antigravity_cli_provider import (
+        step_down_antigravity_model,
+    )
+    from annolid.gui.widgets import (
+        ai_chat_backend as backend_mod,
+        ai_chat_widget as ai_chat_widget_mod,
+    )
+    from annolid.gui.widgets.ai_chat_backend import StreamingChatTask
+    from annolid.gui.widgets.ai_chat_widget import AIChatWidget
+    from annolid.services.chat_session import (
+        AgentSessionManager,
+        PersistentSessionStore,
+    )
+    from annolid.utils import llm_settings as llm_mod
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(llm_mod, "_SETTINGS_DIR", tmp_path / ".annolid")
+    monkeypatch.setattr(
+        llm_mod, "_SETTINGS_FILE", tmp_path / ".annolid" / "llm_settings.json"
+    )
+    monkeypatch.setattr(llm_mod, "_GLOBAL_DOTENV_FILE", tmp_path / ".annolid" / ".env")
+
+    # 1. Effort step-down helper reduces xhigh -> high -> medium cleanly.
+    assert step_down_antigravity_model("gemini-4-neon-xhigh") == "gemini-4-neon-high"
+    assert step_down_antigravity_model("gemini-4-neon-high") == "gemini-4-neon-medium"
+    assert (
+        step_down_antigravity_model("gemini-4-carbon-high") == "gemini-4-carbon-medium"
+    )
+
+    # 2. Timeout fallback steps down Antigravity CLI model on bounded retry.
+    retry_calls: List[tuple[str, float, int, str]] = []
+    progress_msgs: List[str] = []
+    run_provider_fallback(
+        original_error=TimeoutError("Antigravity CLI request timed out after 300s."),
+        settings={
+            "provider_definitions": {"antigravity_cli": {"kind": "antigravity_cli"}}
+        },
+        provider="antigravity_cli",
+        model="gemini-4-neon-xhigh",
+        session_id="s-timeout",
+        fallback_timeout_retry_seconds=lambda: 300.0,
+        fallback_retry_timeout_seconds=lambda: 60.0,
+        run_ollama=lambda: None,
+        run_openai=lambda prov,
+        timeout_s,
+        max_tokens,
+        model_override="": retry_calls.append(
+            (prov, timeout_s, max_tokens, model_override)
+        ),
+        run_gemini=lambda: None,
+        emit_progress=progress_msgs.append,
+        emit_final=lambda *_a: None,
+        format_dependency_error=lambda s: s,
+        logger=SimpleNamespace(
+            info=lambda *_a, **_kw: None,
+            warning=lambda *_a, **_kw: None,
+            exception=lambda *_a, **_kw: None,
+        ),
+    )
+    assert retry_calls == [("antigravity_cli", 300.0, 512, "gemini-4-neon-high")]
+    assert any("gemini-4-neon-high" in msg for msg in progress_msgs)
+
+    # 3. Direct CLI _run_openai surfaces generated brain image AND displays it on canvas!
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    brain_dir = tmp_path / ".gemini" / "antigravity" / "brain" / "conv-canvas"
+    brain_dir.mkdir(parents=True, exist_ok=True)
+    gen_img = brain_dir / "rendered_mouse.png"
+    qimg = QtGui.QImage(48, 36, QtGui.QImage.Format_RGB888)
+    qimg.fill(QtGui.QColor("royalblue"))
+    assert qimg.save(str(gen_img), "PNG")
+
+    store = PersistentSessionStore(
+        AgentSessionManager(sessions_dir=tmp_path / "sessions")
+    )
+    monkeypatch.setattr(ai_chat_widget_mod, "get_chat_session_store", lambda: store)
+    monkeypatch.setattr(
+        ai_chat_widget_mod, "get_agent_workspace_path", lambda: tmp_path / "workspace"
+    )
+
+    displayed_on_canvas: List[str] = []
+    canvas_painted: List[bool] = []
+    views_switched: List[str] = []
+    fake_host = SimpleNamespace(
+        canvas=SimpleNamespace(pixmap=QtGui.QPixmap(), shapes=[]),
+        loadFile=lambda _p: None,
+        display_generated_image=lambda p: displayed_on_canvas.append(p),
+        _set_active_view=lambda v: views_switched.append(v),
+        paintCanvas=lambda: canvas_painted.append(True),
+    )
+
+    widget = AIChatWidget()
+    widget.canvas_widget = fake_host.canvas
+    widget.host_window_widget = fake_host
+    try:
+        widget.show()
+        widget._prepare_streaming_turn_ui("Generate an image of a mouse")
+        widget._chat_task_active = True
+        widget._active_turn_id = "turn-agy-img"
+
+        def _fake_run_chat_openai(**kwargs: Any) -> tuple[str, str]:
+            emit_art = kwargs.get("emit_artifact")
+            if callable(emit_art):
+                emit_art(str(gen_img))
+            return str(kwargs["prompt"]), "Done! Generated the mouse illustration."
+
+        monkeypatch.setattr(backend_mod, "run_chat_openai", _fake_run_chat_openai)
+        monkeypatch.setattr(
+            backend_mod,
+            "emit_chat_media",
+            lambda *, widget, items, turn_id="": widget.consume_outbound_chat_event(
+                encode_outbound_chat_event(
+                    OutboundChatEvent(
+                        direction="outbound",
+                        kind="media",
+                        text=json.dumps({"items": items}),
+                        turn_id=turn_id,
+                        event_id="m-agy",
+                    )
+                )
+            ),
+        )
+        monkeypatch.setattr(
+            backend_mod,
+            "emit_chat_final",
+            lambda *, widget, message, is_error, **_kw: widget.update_chat_response(
+                message, bool(is_error)
+            ),
+        )
+
+        task = StreamingChatTask(
+            prompt="Generate an image of a mouse",
+            widget=widget,
+            model="gemini-4-neon-xhigh",
+            provider="antigravity_cli",
+            settings={
+                "provider_definitions": {"antigravity_cli": {"kind": "antigravity_cli"}}
+            },
+            session_id=widget.session_id,
+            session_store=store,
+        )
+        task.workspace = tmp_path / "workspace"
+        task.turn_id = "turn-agy-img"
+        task._invoke_widget_slot = (  # type: ignore[method-assign]
+            lambda slot_name, _qarg: (
+                getattr(widget, slot_name)(str(gen_img.resolve())) or True
+            )
+        )
+
+        task._run_openai(provider_name="antigravity_cli", timeout_s=300.0)
+        app.processEvents()
+
+        # Generated image displayed on canvas via display_generated_image + canvas view active!
+        assert displayed_on_canvas == [str(gen_img.resolve())]
+        assert "canvas" in views_switched
+        assert canvas_painted == [True]
+
+        # Inline preview card shown in chat bubble AND persisted in session history!
+        bubbles = widget._iter_chat_bubbles()
+        assistant_bubble = bubbles[-1]
+        assert assistant_bubble.media_container.isVisible()
+        assert [m["path"] for m in assistant_bubble.media_items()] == [
+            str(gen_img.resolve())
+        ]
+        history = store.get_history(widget.session_id)
+        assistant_rows = [row for row in history if row.get("role") == "assistant"]
+        assert assistant_rows and assistant_rows[-1].get("media")
+    finally:
+        widget.shutdown()
+        widget.deleteLater()
+        app.processEvents()

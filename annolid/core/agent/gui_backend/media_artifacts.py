@@ -188,6 +188,18 @@ def _is_internal_temp_snapshot(path: Path, tempdir: Path) -> bool:
     return any(name.startswith(prefix) for prefix in _TEMP_SNAPSHOT_PREFIXES)
 
 
+def _default_agent_artifact_roots() -> List[Path]:
+    """Return trusted artifact directories used by external CLI runtimes (e.g. agy)."""
+    roots: List[Path] = []
+    brain_root = (Path.home() / ".gemini" / "antigravity" / "brain").expanduser()
+    try:
+        if brain_root.exists():
+            roots.append(brain_root.resolve())
+    except OSError:
+        pass
+    return roots
+
+
 def extract_generated_media_from_tool_runs(
     tool_runs: Sequence[Any],
     *,
@@ -195,13 +207,15 @@ def extract_generated_media_from_tool_runs(
     workspace: Optional[Path | str] = None,
     allowed_read_roots: Sequence[str | Path] = (),
     exclude_paths: Sequence[str | Path] = (),
+    extra_media_paths: Sequence[str | Path] = (),
     turn_started_at: Optional[float] = None,
     max_items: int = 8,
 ) -> List[Dict[str, Any]]:
     """Extract existing generated image/video artifacts from tool runs and final text."""
     ws = Path(workspace).expanduser().resolve() if workspace else None
     tempdir = Path(tempfile.gettempdir()).resolve()
-    allowed_roots: List[Path] = [tempdir]
+    brain_roots = _default_agent_artifact_roots()
+    allowed_roots: List[Path] = [tempdir, *brain_roots]
     if ws is not None:
         allowed_roots.append(ws)
     for root in allowed_read_roots or ():
@@ -304,7 +318,19 @@ def extract_generated_media_from_tool_runs(
                     require_fresh=require_fresh,
                 )
 
-    # Also capture explicit generated media paths cited in final_text (e.g., from exec/scripts).
+    # Capture explicit artifacts reported by external CLI runtimes (e.g. Antigravity CLI).
+    for raw_extra in extra_media_paths or ():
+        extra_str = str(raw_extra or "").strip()
+        if not extra_str:
+            continue
+        _add_candidate(
+            extra_str,
+            source_tool="cli_runtime",
+            auto_load=True,
+            require_fresh=False,
+        )
+
+    # Also capture explicit generated media paths cited in final_text (e.g., from exec/scripts/CLI).
     if final_text and len(items) < max_items:
         has_mutating_or_exec_tool = any(
             str(getattr(r, "name", "") or "").strip().lower() not in _SKIP_TOOL_NAMES
@@ -316,14 +342,23 @@ def extract_generated_media_from_tool_runs(
             )
             if resolved is None or _is_internal_temp_snapshot(resolved, tempdir):
                 continue
-            in_generated_dir = "generated_media" in resolved.parts or (
-                "videos" in resolved.parts and "output" in resolved.parts
+            in_generated_dir = (
+                "generated_media" in resolved.parts
+                or ("videos" in resolved.parts and "output" in resolved.parts)
+                or any(_is_within_root(resolved, br) for br in brain_roots)
             )
-            if has_mutating_or_exec_tool or in_generated_dir:
+            is_fresh_turn_artifact = turn_started_at is not None and _is_fresh_for_turn(
+                resolved
+            )
+            if has_mutating_or_exec_tool or in_generated_dir or is_fresh_turn_artifact:
                 _add_candidate(
                     str(resolved),
                     source_tool="assistant",
-                    auto_load=bool(in_generated_dir or has_mutating_or_exec_tool),
+                    auto_load=bool(
+                        in_generated_dir
+                        or has_mutating_or_exec_tool
+                        or is_fresh_turn_artifact
+                    ),
                     require_fresh=not in_generated_dir,
                 )
 

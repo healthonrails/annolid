@@ -128,9 +128,10 @@ def run_fast_provider_chat(
             load_history_messages=load_history,
             session_id=session_id,
             max_tokens=320 if include_image else 640,
-            timeout_s=max(float(timeout_s or 0.0), 240.0),
+            timeout_s=max(float(timeout_s or 0.0), 300.0),
             emit_thinking=emit_thinking,
             emit_chunk=emit_chunk,
+            emit_progress=emit_progress,
         )
         persist_turn(user_prompt, text)
         emit_final(text, False)
@@ -203,10 +204,14 @@ def run_openai_chat(
     settings: Dict[str, Any],
     load_history_messages: Callable[[], List[Dict[str, Any]]],
     session_id: str = "",
+    workspace: str = "",
+    cancel_event: Optional[Any] = None,
     timeout_s: Optional[float] = None,
     max_tokens: int = 4096,
     emit_thinking: Optional[Callable[[str], None]] = None,
     emit_chunk: Optional[Callable[[str], None]] = None,
+    emit_progress: Optional[Callable[[str], None]] = None,
+    emit_artifact: Optional[Callable[[str], None]] = None,
 ) -> Tuple[str, str]:
     kind = provider_kind(settings, provider_name)
     if kind == "codex_cli":
@@ -218,6 +223,7 @@ def run_openai_chat(
             settings=settings,
             load_history_messages=load_history_messages,
             session_id=session_id,
+            cancel_event=cancel_event,
             timeout_s=timeout_s,
             max_tokens=max_tokens,
             emit_thinking=emit_thinking,
@@ -232,10 +238,14 @@ def run_openai_chat(
             settings=settings,
             load_history_messages=load_history_messages,
             session_id=session_id,
-            timeout_s=max(float(timeout_s or 0.0), 240.0),
+            workspace=workspace,
+            cancel_event=cancel_event,
+            timeout_s=max(float(timeout_s or 0.0), 300.0),
             max_tokens=max_tokens,
             emit_thinking=emit_thinking,
             emit_chunk=emit_chunk,
+            emit_progress=emit_progress,
+            emit_artifact=emit_artifact,
         )
     if kind == "openai_codex":
         return run_openai_codex_chat(

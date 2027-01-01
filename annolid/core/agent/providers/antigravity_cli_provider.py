@@ -7,11 +7,13 @@ import os
 import re
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
-from threading import Event as ThreadEvent
+from threading import Event as ThreadEvent, Lock
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from annolid.utils.atomic_io import atomic_write_json
 from annolid.utils.llm_provider_catalog import (
     DEFAULT_ANTIGRAVITY_CLI,
     resolve_antigravity_cli_executable,
@@ -20,12 +22,45 @@ from annolid.utils.llm_settings import normalize_reasoning_effort
 from annolid.utils.logger import logger
 
 from .base import LLMProvider, LLMResponse, error_response_from_exception
-from .codex_cli_provider import _communicate_with_cancel
+from .codex_cli_provider import _communicate_with_cancel, _terminate_process_tree
 
 DEFAULT_ANTIGRAVITY_CLI_MODEL = "gemini-4-neon-xhigh"
 DEFAULT_ANTIGRAVITY_CLI_REASONING_EFFORT = "xhigh"
 MAX_ANTIGRAVITY_OUTPUT_BYTES = 2 * 1024 * 1024
 MAX_ANTIGRAVITY_IMAGE_BYTES = 20 * 1024 * 1024
+_ANNOLID_DIR = Path.home() / ".annolid"
+_ANTIGRAVITY_CLI_SESSION_FILE = _ANNOLID_DIR / "antigravity_cli_sessions.json"
+_INITIAL_ANNOLID_DIR = _ANNOLID_DIR
+_INITIAL_ANTIGRAVITY_CLI_SESSION_FILE = _ANTIGRAVITY_CLI_SESSION_FILE
+_ANTIGRAVITY_CLI_SESSION_LOCK = Lock()
+
+_STEP_DOWN_EFFORT_MAP: Dict[str, str] = {
+    "max": "xhigh",
+    "xhigh": "high",
+    "high": "medium",
+    "medium": "low",
+}
+
+_MEDIA_GEN_HINT_RE = re.compile(
+    r"\b(?:generate|create|draw|render|make|paint|illustrate|design|sketch)\b.{0,40}\b(?:image|picture|photo|illustration|diagram|figure|artwork|poster|sprite|icon|video)\b",
+    re.IGNORECASE,
+)
+
+_MEDIA_FILE_EXTS = frozenset(
+    {
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp",
+        ".gif",
+        ".bmp",
+        ".mp4",
+        ".mov",
+        ".mkv",
+        ".avi",
+        ".webm",
+    }
+)
 
 _MODEL_PREFIXES: Tuple[str, ...] = (
     "antigravity_cli/",
@@ -134,6 +169,194 @@ def normalize_antigravity_model_and_effort(
         return f"{lowered}-{fallback_effort}", ""
 
     return text, effort
+
+
+def step_down_antigravity_model(model: str) -> str:
+    """Return a faster one-tier-lower Antigravity model slug for timeout retries."""
+    slug, effort = normalize_antigravity_model_and_effort(model, "")
+    lowered = slug.lower()
+    for suffix, next_tier in (
+        ("-xhigh", "-high"),
+        ("-max", "-high"),
+        ("-high", "-medium"),
+        ("-medium", "-low"),
+    ):
+        if lowered.endswith(suffix):
+            base = lowered[: -len(suffix)]
+            supported = _EFFORT_SLUG_MODELS.get(base)
+            target_tier = next_tier.lstrip("-")
+            if supported is None or target_tier in supported:
+                return slug[: -len(suffix)] + next_tier
+    if effort and effort in _STEP_DOWN_EFFORT_MAP:
+        return slug
+    return slug
+
+
+def _session_file_path() -> Path:
+    if _ANTIGRAVITY_CLI_SESSION_FILE != _INITIAL_ANTIGRAVITY_CLI_SESSION_FILE:
+        return Path(_ANTIGRAVITY_CLI_SESSION_FILE)
+    if _ANNOLID_DIR != _INITIAL_ANNOLID_DIR:
+        return Path(_ANNOLID_DIR) / "antigravity_cli_sessions.json"
+    return Path.home() / ".annolid" / "antigravity_cli_sessions.json"
+
+
+def _session_map_key(*, session_id: str, model: str, workdir: str) -> str:
+    return f"{session_id}::{Path(workdir).expanduser().resolve()}::{model}"
+
+
+def _read_session_map_unlocked() -> Dict[str, str]:
+    session_file = _session_file_path()
+    try:
+        raw = session_file.read_text(encoding="utf-8")
+    except OSError:
+        return {}
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {
+        str(k).strip(): str(v).strip()
+        for k, v in data.items()
+        if str(k or "").strip() and str(v or "").strip()
+    }
+
+
+def _load_antigravity_conversation_id(
+    *, session_id: str, model: str, workdir: str
+) -> str:
+    if not session_id:
+        return ""
+    with _ANTIGRAVITY_CLI_SESSION_LOCK:
+        data = _read_session_map_unlocked()
+    return str(
+        data.get(_session_map_key(session_id=session_id, model=model, workdir=workdir))
+        or ""
+    ).strip()
+
+
+def _save_antigravity_conversation_id(
+    *, session_id: str, model: str, workdir: str, conversation_id: str
+) -> None:
+    if not session_id or not conversation_id:
+        return
+    with _ANTIGRAVITY_CLI_SESSION_LOCK:
+        data = _read_session_map_unlocked()
+        data[_session_map_key(session_id=session_id, model=model, workdir=workdir)] = (
+            conversation_id
+        )
+        atomic_write_json(
+            _session_file_path(),
+            data,
+            indent=2,
+            sort_keys=True,
+            ensure_ascii=True,
+            mode=0o600,
+        )
+
+
+def _delete_antigravity_conversation_id(
+    *, session_id: str, model: str, workdir: str
+) -> None:
+    if not session_id:
+        return
+    with _ANTIGRAVITY_CLI_SESSION_LOCK:
+        data = _read_session_map_unlocked()
+        key = _session_map_key(session_id=session_id, model=model, workdir=workdir)
+        if key in data:
+            data.pop(key, None)
+            atomic_write_json(
+                _session_file_path(),
+                data,
+                indent=2,
+                sort_keys=True,
+                ensure_ascii=True,
+                mode=0o600,
+            )
+
+
+def _collect_media_paths_from_obj(obj: Any) -> List[str]:
+    """Recursively collect existing or plausible media file paths from stream-json payloads."""
+    found: List[str] = []
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, str):
+            text = node.strip().strip(".,;:!?)")
+            if text.startswith("file://"):
+                text = text[7:]
+            if text and Path(text).suffix.lower() in _MEDIA_FILE_EXTS:
+                found.append(text)
+            return
+        if isinstance(node, Mapping):
+            for val in node.values():
+                _walk(val)
+            return
+        if isinstance(node, (list, tuple)):
+            for item in node:
+                _walk(item)
+
+    _walk(obj)
+    return found
+
+
+def _discover_brain_media_artifacts(
+    conversation_id: str,
+    *,
+    started_at: float,
+) -> List[str]:
+    """Find newly created image/video artifacts inside Antigravity's conversation brain dir."""
+    conv = str(conversation_id or "").strip()
+    if not conv or "/" in conv or "\\" in conv or ".." in conv:
+        return []
+    brain_dir = (Path.home() / ".gemini" / "antigravity" / "brain" / conv).expanduser()
+    try:
+        if not brain_dir.is_dir():
+            return []
+        discovered: List[Tuple[float, str]] = []
+        for entry in brain_dir.iterdir():
+            if entry.name.startswith("."):
+                continue
+            candidates: List[Path] = []
+            if entry.is_file():
+                candidates.append(entry)
+            elif entry.is_dir():
+                try:
+                    candidates.extend(p for p in entry.iterdir() if p.is_file())
+                except OSError:
+                    continue
+            for file_path in candidates:
+                if file_path.suffix.lower() not in _MEDIA_FILE_EXTS:
+                    continue
+                try:
+                    mtime = float(file_path.stat().st_mtime)
+                except OSError:
+                    continue
+                if mtime >= float(started_at) - 2.0:
+                    discovered.append((mtime, str(file_path.resolve())))
+        discovered.sort(key=lambda pair: pair[0])
+        return [path for _mtime, path in discovered]
+    except OSError:
+        return []
+
+
+def _extract_antigravity_thinking(obj: Mapping[str, Any]) -> str:
+    thinking_raw = (
+        obj.get("thinking")
+        or obj.get("reasoning")
+        or obj.get("reasoning_content")
+        or obj.get("thoughts")
+        or ""
+    )
+    if isinstance(thinking_raw, list):
+        return "\n\n".join(
+            str(item.get("text") if isinstance(item, Mapping) else item or "").strip()
+            for item in thinking_raw
+            if str(
+                item.get("text") if isinstance(item, Mapping) else item or ""
+            ).strip()
+        ).strip()
+    return str(thinking_raw or "").strip()
 
 
 @dataclass(frozen=True)
@@ -334,29 +557,178 @@ def _render_agy_prompt(
 
 
 def parse_antigravity_cli_json_envelope(stdout: str) -> Dict[str, Any]:
-    """Parse the JSON envelope emitted by `agy -p ... --output-format json`."""
+    """Parse the JSON envelope emitted by `agy -p ... --output-format json|stream-json`."""
     raw = str(stdout or "").strip()
     if not raw:
         return {}
     try:
         parsed = json.loads(raw)
         if isinstance(parsed, Mapping):
+            if parsed.get("event") == "result" and isinstance(
+                parsed.get("result"), Mapping
+            ):
+                return dict(parsed["result"])
             return dict(parsed)
     except json.JSONDecodeError:
         pass
 
-    # Fall back to scanning lines in reverse (handles warnings before JSON).
+    # Fall back to scanning NDJSON / warning-prefixed lines in reverse.
+    fallback_text_parts: List[str] = []
+    fallback_thinking_parts: List[str] = []
+    fallback_conv_id = ""
+    for line in raw.splitlines():
+        candidate = line.strip()
+        if not candidate.startswith("{"):
+            continue
+        try:
+            parsed = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(parsed, Mapping):
+            continue
+        ev_name = str(parsed.get("event") or "").strip().lower()
+        if ev_name == "init":
+            fallback_conv_id = (
+                str(parsed.get("conversation_id") or "").strip() or fallback_conv_id
+            )
+        elif ev_name == "step_update":
+            step = parsed.get("step_update")
+            if isinstance(step, Mapping):
+                fallback_conv_id = (
+                    str(step.get("conversation_id") or "").strip() or fallback_conv_id
+                )
+                t_delta = str(
+                    step.get("thinking_delta")
+                    or step.get("thought_delta")
+                    or step.get("reasoning_delta")
+                    or ""
+                )
+                if t_delta:
+                    fallback_thinking_parts.append(t_delta)
+                txt_delta = str(step.get("text_delta") or "")
+                if txt_delta:
+                    fallback_text_parts.append(txt_delta)
+
     for line in reversed(raw.splitlines()):
         candidate = line.strip()
         if not candidate.startswith("{"):
             continue
         try:
             parsed = json.loads(candidate)
-            if isinstance(parsed, Mapping):
-                return dict(parsed)
         except json.JSONDecodeError:
             continue
+        if not isinstance(parsed, Mapping):
+            continue
+        if parsed.get("event") == "result" and isinstance(
+            parsed.get("result"), Mapping
+        ):
+            out = dict(parsed["result"])
+            if fallback_thinking_parts and not _extract_antigravity_thinking(out):
+                out["thinking"] = "".join(fallback_thinking_parts)
+            return out
+        if "status" in parsed or "response" in parsed or "error" in parsed:
+            return dict(parsed)
+
+    if fallback_text_parts:
+        out = {
+            "status": "SUCCESS",
+            "response": "".join(fallback_text_parts),
+            "conversation_id": fallback_conv_id,
+        }
+        if fallback_thinking_parts:
+            out["thinking"] = "".join(fallback_thinking_parts)
+        return out
     return {}
+
+
+def _handle_antigravity_stream_line(
+    raw_line: str,
+    *,
+    state: Dict[str, Any],
+    on_text: Optional[Callable[[str], None]] = None,
+    on_thinking: Optional[Callable[[str], None]] = None,
+    on_progress: Optional[Callable[[str], None]] = None,
+    on_artifact: Optional[Callable[[str], None]] = None,
+) -> None:
+    """Process one NDJSON line from ``agy --output-format stream-json`` live."""
+    line = str(raw_line or "").strip()
+    if not line.startswith("{"):
+        return
+    try:
+        payload = json.loads(line)
+    except json.JSONDecodeError:
+        return
+    if not isinstance(payload, Mapping):
+        return
+
+    ev_name = str(payload.get("event") or "").strip().lower()
+    if ev_name == "init":
+        conv_id = str(payload.get("conversation_id") or "").strip()
+        if conv_id:
+            state["conversation_id"] = conv_id
+        return
+
+    if ev_name == "step_update":
+        step = payload.get("step_update")
+        if not isinstance(step, Mapping):
+            return
+        conv_id = str(step.get("conversation_id") or "").strip()
+        if conv_id:
+            state["conversation_id"] = conv_id
+        step_type = str(step.get("step_type") or "").strip().lower()
+
+        thinking_delta = str(
+            step.get("thinking_delta")
+            or step.get("thought_delta")
+            or step.get("reasoning_delta")
+            or ""
+        )
+        if not thinking_delta and step_type in {"thinking", "thought", "reasoning"}:
+            thinking_delta = str(step.get("text_delta") or step.get("text") or "")
+        if thinking_delta:
+            state["thinking_chunks"].append(thinking_delta)
+            if callable(on_thinking):
+                on_thinking(thinking_delta)
+
+        if step_type not in {"thinking", "thought", "reasoning"}:
+            text_delta = str(step.get("text_delta") or "")
+            if text_delta:
+                state["text_chunks"].append(text_delta)
+                if callable(on_text):
+                    on_text(text_delta)
+
+        if step_type and step_type not in {
+            "user_input",
+            "agent_response",
+            "thinking",
+            "thought",
+            "reasoning",
+        }:
+            tool_label = (
+                str(step.get("tool_name") or step.get("name") or step_type)
+                .strip()
+                .replace("_", " ")
+            )
+            step_state = str(step.get("state") or "").strip().lower()
+            if callable(on_progress) and step_state in {"", "active", "running"}:
+                progress_msg = f"Antigravity CLI: {tool_label}…"
+                if state.get("last_progress") != progress_msg:
+                    state["last_progress"] = progress_msg
+                    on_progress(progress_msg)
+            for candidate in _collect_media_paths_from_obj(step):
+                if candidate not in state["artifacts"]:
+                    state["artifacts"].append(candidate)
+                    if callable(on_artifact):
+                        on_artifact(candidate)
+        return
+
+    if ev_name == "result":
+        res = payload.get("result")
+        if isinstance(res, Mapping):
+            conv_id = str(res.get("conversation_id") or "").strip()
+            if conv_id:
+                state["conversation_id"] = conv_id
+            state["result_envelope"] = dict(res)
 
 
 def run_antigravity_cli_prompt(
@@ -369,10 +741,15 @@ def run_antigravity_cli_prompt(
     sandbox: str = "",
     image_paths: Sequence[str] = (),
     json_schema: Optional[Mapping[str, Any] | str] = None,
-    timeout_seconds: float = 240.0,
+    timeout_seconds: float = 300.0,
     cancel_event: Optional[ThreadEvent] = None,
     extra_dirs: Sequence[str] = (),
     allowed_read_roots: Optional[Sequence[str | Path]] = None,
+    conversation_id: str = "",
+    on_text: Optional[Callable[[str], None]] = None,
+    on_thinking: Optional[Callable[[str], None]] = None,
+    on_progress: Optional[Callable[[str], None]] = None,
+    on_artifact: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
     """Run a single headless `agy -p` turn using the user's signed-in Antigravity account."""
     resolved_cli = resolve_antigravity_cli_executable(cli_path)
@@ -387,6 +764,13 @@ def run_antigravity_cli_prompt(
         model, reasoning_effort
     )
     resolved_workdir = str(Path(workdir or os.getcwd()).expanduser().resolve())
+    use_stream_json = bool(
+        callable(on_text)
+        or callable(on_thinking)
+        or callable(on_progress)
+        or callable(on_artifact)
+    )
+    output_format = "stream-json" if use_stream_json else "json"
 
     cmd: List[str] = [
         resolved_cli,
@@ -395,9 +779,11 @@ def run_antigravity_cli_prompt(
         "--model",
         agy_model,
         "--output-format",
-        "json",
+        output_format,
         "--disable-slash-commands",
     ]
+    if str(conversation_id or "").strip():
+        cmd.extend(["--conversation", str(conversation_id).strip()])
     if str(sandbox or "").strip().lower() == "read-only":
         cmd.append("--sandbox")
     if agy_effort:
@@ -435,11 +821,38 @@ def run_antigravity_cli_prompt(
         )
         cmd.extend(["--json-schema", schema_text])
 
-    effective_timeout = max(30.0, float(timeout_seconds or 240.0))
-    cmd.extend(["--print-timeout", f"{int(effective_timeout)}s"])
+    effective_timeout = max(30.0, float(timeout_seconds or 300.0))
+    # Give agy slightly less than proc_timeout so it flushes its final JSON cleanly
+    # before Python enforces subprocess termination.
+    cli_print_timeout = max(20, int(effective_timeout - 10.0))
+    cmd.extend(["--print-timeout", f"{cli_print_timeout}s"])
+    proc_timeout = effective_timeout + 5.0
 
-    proc_timeout = effective_timeout + 20.0
-    if cancel_event is None:
+    turn_started_at = time.time()
+    stream_state: Dict[str, Any] = {
+        "conversation_id": str(conversation_id or "").strip(),
+        "text_chunks": [],
+        "thinking_chunks": [],
+        "artifacts": [],
+        "result_envelope": None,
+        "last_progress": "",
+    }
+
+    def _on_line(raw_line: str) -> None:
+        _handle_antigravity_stream_line(
+            raw_line,
+            state=stream_state,
+            on_text=on_text,
+            on_thinking=on_thinking,
+            on_progress=on_progress,
+            on_artifact=on_artifact,
+        )
+
+    popen_kwargs: Dict[str, Any] = {}
+    if os.name == "posix":
+        popen_kwargs["start_new_session"] = True
+
+    if cancel_event is None and not use_stream_json:
         completed = subprocess.run(  # noqa: S603 - pinned resolved executable, shell=False
             cmd,
             text=True,
@@ -456,6 +869,7 @@ def run_antigravity_cli_prompt(
             stderr=subprocess.PIPE,
             text=True,
             cwd=resolved_workdir,
+            **popen_kwargs,
         )
         try:
             stdout_s, stderr_s = _communicate_with_cancel(
@@ -463,11 +877,16 @@ def run_antigravity_cli_prompt(
                 prompt="",
                 timeout_seconds=proc_timeout,
                 cancel_event=cancel_event,
+                agent_label="Antigravity CLI",
+                on_stdout_line=_on_line if use_stream_json else None,
             )
         except Exception:
             if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=1.0)
+                _terminate_process_tree(proc, force=True)
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    pass
             raise
         completed = subprocess.CompletedProcess(
             cmd, proc.returncode, stdout=stdout_s, stderr=stderr_s
@@ -475,28 +894,24 @@ def run_antigravity_cli_prompt(
 
     stdout_capped = str(completed.stdout or "")[:MAX_ANTIGRAVITY_OUTPUT_BYTES]
     stderr_capped = str(completed.stderr or "")[:65536]
-    envelope = parse_antigravity_cli_json_envelope(stdout_capped)
+    envelope = (
+        dict(stream_state["result_envelope"])
+        if isinstance(stream_state.get("result_envelope"), Mapping)
+        else parse_antigravity_cli_json_envelope(stdout_capped)
+    )
 
     status = str(envelope.get("status") or "").strip().upper()
     structured = envelope.get("structured_output")
-    response_text = str(envelope.get("response") or "").strip()
-    thinking_raw = (
-        envelope.get("thinking")
-        or envelope.get("reasoning")
-        or envelope.get("reasoning_content")
-        or envelope.get("thoughts")
-        or ""
+    response_text = str(
+        envelope.get("response") or "".join(stream_state["text_chunks"]) or ""
+    ).strip()
+    thinking_text = (
+        _extract_antigravity_thinking(envelope)
+        or "".join(stream_state["thinking_chunks"]).strip()
     )
-    if isinstance(thinking_raw, list):
-        thinking_text = "\n\n".join(
-            str(item.get("text") if isinstance(item, Mapping) else item or "").strip()
-            for item in thinking_raw
-            if str(
-                item.get("text") if isinstance(item, Mapping) else item or ""
-            ).strip()
-        ).strip()
-    else:
-        thinking_text = str(thinking_raw or "").strip()
+    resolved_conv_id = str(
+        envelope.get("conversation_id") or stream_state.get("conversation_id") or ""
+    ).strip()
     error_text = str(envelope.get("error") or "").strip()
     usage = (
         dict(envelope.get("usage"))
@@ -504,12 +919,23 @@ def run_antigravity_cli_prompt(
         else {}
     )
 
+    artifact_paths: List[str] = list(stream_state["artifacts"])
+    for brain_media in _discover_brain_media_artifacts(
+        resolved_conv_id, started_at=turn_started_at
+    ):
+        if brain_media not in artifact_paths:
+            artifact_paths.append(brain_media)
+            if callable(on_artifact):
+                on_artifact(brain_media)
+
     if structured is not None:
         text = json.dumps(structured, ensure_ascii=False)
     else:
         text = response_text
 
-    if status == "SUCCESS" and text:
+    if (status == "SUCCESS" and text) or (
+        completed.returncode == 0 and text and status != "ERROR"
+    ):
         return {
             "text": text,
             "thinking": thinking_text,
@@ -517,21 +943,11 @@ def run_antigravity_cli_prompt(
             "model": agy_model,
             "effort": agy_effort,
             "usage": usage,
-            "conversation_id": str(envelope.get("conversation_id") or ""),
+            "conversation_id": resolved_conv_id,
             "duration_seconds": float(envelope.get("duration_seconds") or 0.0),
-            "raw": envelope,
-        }
-
-    if completed.returncode == 0 and text and status != "ERROR":
-        return {
-            "text": text,
-            "thinking": thinking_text,
-            "structured_output": structured,
-            "model": agy_model,
-            "effort": agy_effort,
-            "usage": usage,
-            "conversation_id": str(envelope.get("conversation_id") or ""),
-            "duration_seconds": float(envelope.get("duration_seconds") or 0.0),
+            "artifact_paths": artifact_paths,
+            "streamed_text": bool(stream_state["text_chunks"]),
+            "streamed_thinking": bool(stream_state["thinking_chunks"]),
             "raw": envelope,
         }
 
@@ -579,6 +995,8 @@ class AntigravityCLIProvider(LLMProvider):
         on_token: Optional[Callable[[str], None]] = None,
         cancel_event: Optional[ThreadEvent] = None,
         json_schema: Optional[Mapping[str, Any] | str] = None,
+        on_progress: Optional[Callable[[str], None]] = None,
+        on_artifact: Optional[Callable[[str], None]] = None,
     ) -> LLMResponse:
         del max_tokens, temperature
         cli_path = str(self._resolved.cli_path or DEFAULT_ANTIGRAVITY_CLI).strip()
@@ -604,17 +1022,81 @@ class AntigravityCLIProvider(LLMProvider):
             if model
             else self._resolved.reasoning_effort
         )
-        timeout_s = float(timeout_seconds) if timeout_seconds else 240.0
+        timeout_s = float(timeout_seconds) if timeout_seconds else 300.0
+        session_id = str(self._resolved.session_id or "").strip()
+        using_default_runner = self._runner is run_antigravity_cli_prompt
+        runtime_loop = asyncio.get_running_loop()
+
+        def _deliver_token(chunk: str) -> None:
+            if callable(on_token) and chunk:
+                try:
+                    on_token(chunk)
+                except Exception as exc:
+                    logger.debug("Antigravity CLI on_token callback failed: %s", exc)
+
+        def _on_live_text(delta: str) -> None:
+            if callable(on_token) and delta:
+                runtime_loop.call_soon_threadsafe(_deliver_token, delta)
+
+        def _on_live_thinking(delta: str) -> None:
+            if callable(on_token) and delta:
+                runtime_loop.call_soon_threadsafe(
+                    _deliver_token, f"<think>{delta}</think>"
+                )
+
+        def _on_live_progress(msg: str) -> None:
+            if callable(on_progress) and msg:
+                try:
+                    on_progress(msg)
+                except Exception as exc:
+                    logger.debug("Antigravity CLI progress callback failed: %s", exc)
+
+        def _on_live_artifact(path: str) -> None:
+            if callable(on_artifact) and path:
+                try:
+                    on_artifact(path)
+                except Exception as exc:
+                    logger.debug("Antigravity CLI artifact callback failed: %s", exc)
 
         with tempfile.TemporaryDirectory(prefix="annolid-agy-cli-") as tmpdir:
             image_paths = _extract_images_from_messages(messages, temp_dir=Path(tmpdir))
+            saved_conv_id = (
+                _load_antigravity_conversation_id(
+                    session_id=session_id,
+                    model=selected_model,
+                    workdir=self._resolved.workdir,
+                )
+                if using_default_runner and session_id
+                else ""
+            )
+            prompt_messages: Sequence[Mapping[str, Any]] = messages
+            if saved_conv_id:
+                latest_user = next(
+                    (
+                        m
+                        for m in reversed(messages)
+                        if str(m.get("role") or "").strip().lower() == "user"
+                    ),
+                    None,
+                )
+                if latest_user is not None:
+                    prompt_messages = [latest_user]
+
             prompt = _render_agy_prompt(
-                messages,
+                prompt_messages,
                 image_paths=image_paths,
                 tools=tools,
             )
-            try:
-                runner_kwargs: Dict[str, Any] = {
+            if session_id and _MEDIA_GEN_HINT_RE.search(prompt):
+                prompt = (
+                    f"{prompt}\n\n"
+                    "[Annolid Canvas Note: If you generate an image or video, "
+                    "include the exact absolute file path in your reply so Annolid "
+                    "can display it on the canvas immediately.]"
+                )
+
+            def _build_runner_kwargs(*, conv_id: str) -> Dict[str, Any]:
+                kwargs: Dict[str, Any] = {
                     "prompt": prompt,
                     "model": selected_model,
                     "reasoning_effort": effective_effort,
@@ -626,8 +1108,41 @@ class AntigravityCLIProvider(LLMProvider):
                     "timeout_seconds": timeout_s,
                 }
                 if cancel_event is not None:
-                    runner_kwargs["cancel_event"] = cancel_event
-                result = await asyncio.to_thread(self._runner, **runner_kwargs)
+                    kwargs["cancel_event"] = cancel_event
+                if using_default_runner:
+                    if conv_id:
+                        kwargs["conversation_id"] = conv_id
+                    if callable(on_token):
+                        kwargs["on_text"] = _on_live_text
+                        kwargs["on_thinking"] = _on_live_thinking
+                    if callable(on_progress):
+                        kwargs["on_progress"] = _on_live_progress
+                    if callable(on_artifact):
+                        kwargs["on_artifact"] = _on_live_artifact
+                return kwargs
+
+            try:
+                try:
+                    result = await asyncio.to_thread(
+                        self._runner, **_build_runner_kwargs(conv_id=saved_conv_id)
+                    )
+                except Exception:
+                    if not saved_conv_id:
+                        raise
+                    # Stale or expired conversation ID: clear and retry once fresh.
+                    _delete_antigravity_conversation_id(
+                        session_id=session_id,
+                        model=selected_model,
+                        workdir=self._resolved.workdir,
+                    )
+                    prompt = _render_agy_prompt(
+                        messages,
+                        image_paths=image_paths,
+                        tools=tools,
+                    )
+                    result = await asyncio.to_thread(
+                        self._runner, **_build_runner_kwargs(conv_id="")
+                    )
             except subprocess.TimeoutExpired:
                 return LLMResponse(
                     content=f"Antigravity CLI request timed out after {timeout_s:.0f}s.",
@@ -642,13 +1157,30 @@ class AntigravityCLIProvider(LLMProvider):
                     prefix=f"Error calling antigravity_cli:{selected_model}",
                 )
 
+        if callable(on_token):
+            # Yield one loop turn so call_soon_threadsafe stream callbacks drain first.
+            await asyncio.sleep(0)
+
+        conv_out = str((result or {}).get("conversation_id") or "").strip()
+        if using_default_runner and session_id and conv_out:
+            _save_antigravity_conversation_id(
+                session_id=session_id,
+                model=selected_model,
+                workdir=self._resolved.workdir,
+                conversation_id=conv_out,
+            )
+
         content = str((result or {}).get("text") or "")
         thinking = str((result or {}).get("thinking") or "").strip()
         usage = dict((result or {}).get("usage") or {})
-        if on_token is not None and thinking:
+        streamed_thinking = bool((result or {}).get("streamed_thinking", False))
+        streamed_text = bool((result or {}).get("streamed_text", False))
+        if on_token is not None and thinking and not streamed_thinking:
             on_token(f"<think>{thinking}</think>")
-        if on_token is not None and content:
+        if on_token is not None and content and not streamed_text:
             on_token(content)
+        for art in list((result or {}).get("artifact_paths") or ()):
+            _on_live_artifact(str(art))
         return LLMResponse(
             content=content,
             finish_reason="stop",
@@ -668,4 +1200,5 @@ __all__ = [
     "resolve_antigravity_cli",
     "resolve_antigravity_cli_executable",
     "run_antigravity_cli_prompt",
+    "step_down_antigravity_model",
 ]
