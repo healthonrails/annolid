@@ -480,13 +480,19 @@ class SwarmManager:
             result = await loop.run(swarm_prompt, **run_kwargs)
         except Exception as exc:
             turn_latency_ms = (time.perf_counter() - turn_started) * 1000.0
-            with suppress(Exception):
+            try:
                 update_swarm_node(
                     agent.name.lower(),
                     "idle",
                     "Awaiting Tasks",
                     output=f"[ERROR] {exc}",
                     turn_latency_ms=turn_latency_ms,
+                )
+            except (RuntimeError, OSError, ValueError, TypeError, AttributeError):
+                logger.debug(
+                    "Failed updating swarm visualizer error state for %s",
+                    agent.name,
+                    exc_info=True,
                 )
             return False, str(exc)
 
@@ -498,7 +504,7 @@ class SwarmManager:
             parts = content.split("</think>", 1)
             thinking_block = parts[0].replace("<think>", "").strip()
             clean_output = parts[1].strip()
-        with suppress(Exception):
+        try:
             update_swarm_node(
                 agent.name.lower(),
                 "idle",
@@ -514,6 +520,12 @@ class SwarmManager:
                     else clean_output
                 ),
                 turn_latency_ms=turn_latency_ms,
+            )
+        except (RuntimeError, OSError, ValueError, TypeError, AttributeError):
+            logger.debug(
+                "Failed updating swarm visualizer turn result for %s",
+                agent.name,
+                exc_info=True,
             )
         max_turn_chars = max(2000, int(getattr(self, "max_turn_output_chars", 24000)))
         if len(content) > max_turn_chars:

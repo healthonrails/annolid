@@ -247,7 +247,7 @@ async def capture_iteration_thinking(
         except Exception as exc:
             logger_obj.warning("on_event thinking_delta failed: %s", exc)
     elif on_progress is not None and not has_tool_calls:
-        await dispatch_progress(on_progress, iter_thinking)
+        await dispatch_progress(on_progress, f"<think>{iter_thinking}</think>")
     return iter_thinking
 
 
@@ -371,10 +371,12 @@ class StreamTokenProgressTracker:
 
         now = time.perf_counter()
         # Only forward thinking text through legacy `on_progress` when no
-        # structured `on_event` consumer is attached, and NEVER dump final
-        # answer `output_text` into the thinking/progress channel.
+        # structured `on_event` consumer is attached, and wrap in `<think>` tags
+        # so external bus channels strip private reasoning while visualizer hooks
+        # recognize it cleanly. NEVER dump final answer `output_text` here.
         if self._on_progress is not None and self._on_event is None:
-            progress_text = self._parser.thought_text.strip()
+            raw_thought = self._parser.thought_text.strip()
+            progress_text = f"<think>{raw_thought}</think>" if raw_thought else ""
             if progress_text and progress_text != self._last_progress_text:
                 if (
                     self._last_progress_at == 0.0
@@ -435,8 +437,9 @@ class StreamTokenProgressTracker:
                     },
                 )
         if self._on_progress is not None and self._on_event is None:
-            flushed_text = (
-                self._pending_progress_text or self._parser.thought_text.strip()
+            raw_thought = self._parser.thought_text.strip()
+            flushed_text = self._pending_progress_text or (
+                f"<think>{raw_thought}</think>" if raw_thought else ""
             )
             if flushed_text and flushed_text != self._last_progress_text:
                 self._schedule_progress(flushed_text)

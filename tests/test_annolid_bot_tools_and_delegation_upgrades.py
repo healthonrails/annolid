@@ -810,6 +810,27 @@ def test_residual_risk_fixes_streaming_cap_loop_cleanup_and_docker_sandbox_guard
         sbx._guard_command("cat /etc/passwd", str(ws), allow_container_tmp=True)
         is not None
     )
+    # Linux-style /tmp workspace sibling escapes must still be blocked even with allow_container_tmp=True.
+    linux_tmp_ws = Path("/tmp/annolid_ci_runner_dir/ws_case")
+    sbx_tmp = SandboxedExecTool(
+        working_dir=str(linux_tmp_ws), restrict_to_workspace=True
+    )
+    assert (
+        sbx_tmp._guard_command(
+            f"cat {linux_tmp_ws.parent / 'ws_case_outside.txt'}",
+            str(linux_tmp_ws),
+            allow_container_tmp=True,
+        )
+        is not None
+    )
+    assert (
+        sbx_tmp._guard_command(
+            "echo hi > /tmp/scratch_only.txt",
+            str(linux_tmp_ws),
+            allow_container_tmp=True,
+        )
+        is None
+    )
 
     anchored = ExecTool(working_dir=None, restrict_to_workspace=True)
     assert anchored._guard_command("ls", "/etc") is not None

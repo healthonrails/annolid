@@ -357,8 +357,8 @@ class ExecTool(FunctionTool):
                     )
                 if str(p) in self._BENIGN_DEVICE_PATHS or str(p).startswith("/dev/fd/"):
                     continue
-                if allow_container_tmp and (
-                    stripped == "/tmp" or stripped.startswith("/tmp/")
+                if allow_container_tmp and self._is_safe_container_tmp_path(
+                    stripped, p, workspace_root
                 ):
                     continue
                 if not self._is_within_root(p, workspace_root):
@@ -464,6 +464,26 @@ class ExecTool(FunctionTool):
     def _extract_absolute_paths(command: str) -> list[str]:
         """Extract absolute and home-relative paths from shell arguments."""
         return extract_absolute_paths(command)
+
+    @classmethod
+    def _is_safe_container_tmp_path(
+        cls,
+        stripped: str,
+        resolved: Path,
+        workspace_root: Path,
+    ) -> bool:
+        """Allow container ``/tmp`` scratch paths without masking host ``/tmp`` workspace escapes."""
+        if not (stripped == "/tmp" or stripped.startswith("/tmp/")):
+            return False
+        tmp_root = Path("/tmp").resolve()
+        if cls._is_within_root(workspace_root, tmp_root):
+            if resolved.name.startswith(workspace_root.name):
+                return False
+            if workspace_root.parent != tmp_root and cls._is_within_root(
+                resolved, workspace_root.parent
+            ):
+                return False
+        return True
 
     @staticmethod
     def _is_within_root(path: Path, root: Path) -> bool:
