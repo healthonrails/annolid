@@ -466,7 +466,7 @@ class SwarmManager:
             run_kwargs: Dict[str, Any] = {
                 "session_id": agent.session_id,
                 "system_prompt": agent.system_prompt,
-                "use_memory": True,
+                "use_memory": False,
                 "on_progress": _progress_cb,
                 "inbound_metadata": {"parent_id": previous_agent_name},
             }
@@ -637,7 +637,7 @@ class SwarmManager:
                     )
                     current_context = self._build_swarm_context(task)
 
-            for turn in range(max_turns):
+            for turn in range(max_turns if resolved_loops else 0):
                 if self._cancel_requested(local_cancel):
                     cancelled = True
                     break
@@ -919,6 +919,10 @@ class SwarmManager:
 
             if cancelled:
                 final_output = output + "\nSwarm cancelled by user."
+            elif not resolved_loops:
+                final_output = (
+                    output + "\nSwarm failed: no agent loops could be initialized."
+                )
             elif not completed:
                 final_output = output + "\nSwarm max turns reached."
                 timed_out = True

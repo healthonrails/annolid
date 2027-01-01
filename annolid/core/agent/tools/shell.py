@@ -48,9 +48,12 @@ class ExecTool(FunctionTool):
         self.deny_patterns = deny_patterns or list(DEFAULT_DENY_PATTERNS)
         self.allow_patterns = allow_patterns or []
         self.restrict_to_workspace = restrict_to_workspace
-        self._workspace_root = (
-            Path(working_dir).expanduser().resolve() if working_dir else None
-        )
+        if working_dir:
+            self._workspace_root: Path | None = Path(working_dir).expanduser().resolve()
+        elif restrict_to_workspace:
+            self._workspace_root = Path.cwd().resolve()
+        else:
+            self._workspace_root = None
 
     def _resolve_effective_cwd(self, working_dir: str | None) -> str:
         if not working_dir:
@@ -237,10 +240,15 @@ class ExecTool(FunctionTool):
         if guard_error:
             return guard_error
 
-        env: dict[str, str] | None = None
         if self.restrict_to_workspace:
             workspace_root = self._workspace_root or Path(cwd).expanduser().resolve()
             env = self._build_sanitized_env(workspace_root)
+        else:
+            env = build_sanitized_env(
+                None,
+                exact=self._SENSITIVE_ENV_EXACT,
+                substrings=self._SENSITIVE_ENV_SUBSTRINGS,
+            )
 
         try:
             proc = await asyncio.create_subprocess_shell(
@@ -266,7 +274,13 @@ class ExecTool(FunctionTool):
         except Exception as exc:
             return f"Error executing command: {exc}"
 
-    def _guard_command(self, command: str, cwd: str) -> str | None:
+    def _guard_command(
+        self,
+        command: str,
+        cwd: str,
+        *,
+        allow_container_tmp: bool = False,
+    ) -> str | None:
         cmd = command.strip()
         lower = cmd.lower()
         normalized_deny_lower = self._normalize_for_deny_scan(cmd).lower()
@@ -343,13 +357,21 @@ class ExecTool(FunctionTool):
                     )
                 if str(p) in self._BENIGN_DEVICE_PATHS or str(p).startswith("/dev/fd/"):
                     continue
+                if allow_container_tmp and (
+                    stripped == "/tmp" or stripped.startswith("/tmp/")
+                ):
+                    continue
                 if not self._is_within_root(p, workspace_root):
                     return (
                         "Error: Command blocked by safety guard "
                         "(path outside working dir)"
                     )
             for candidate in candidates:
-                env_path_error = self._check_env_path_escapes(candidate, workspace_root)
+                env_path_error = self._check_env_path_escapes(
+                    candidate,
+                    workspace_root,
+                    allow_container_tmp=allow_container_tmp,
+                )
                 if env_path_error:
                     return env_path_error
             if any(
@@ -386,7 +408,13 @@ class ExecTool(FunctionTool):
         )
 
     @classmethod
-    def _check_env_path_escapes(cls, command: str, workspace_root: Path) -> str | None:
+    def _check_env_path_escapes(
+        cls,
+        command: str,
+        workspace_root: Path,
+        *,
+        allow_container_tmp: bool = False,
+    ) -> str | None:
         """Block shell environment-variable expansions (e.g. $HOME, ${HOME}) escaping workspace."""
         var_union = "|".join(cls._ENV_PATH_VARS)
         # Complex parameter expansions such as ${HOME:-/etc} cannot be statically validated.
@@ -402,6 +430,9 @@ class ExecTool(FunctionTool):
             var_name = match.group("bvar") or match.group("svar") or ""
             rest = str(match.group("rest") or "")
             if var_name == "HOME":
+                if allow_container_tmp:
+                    # Inside Docker --tmpfs /tmp with HOME=/tmp, $HOME stays in container tmpfs.
+                    continue
                 base = str(Path.home())
             elif var_name in {"OLDPWD", "PWD"}:
                 return (

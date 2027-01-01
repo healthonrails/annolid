@@ -123,30 +123,9 @@ class UnifiedLLMProvider(LLMProvider):
 
     @staticmethod
     def _parse_tool_call_arguments(raw_args: Any) -> Dict[str, Any]:
-        if isinstance(raw_args, dict):
-            return dict(raw_args)
-        if isinstance(raw_args, str):
-            text = raw_args.strip()
-            if not text:
-                return {}
-            try:
-                parsed = json.loads(text)
-                if isinstance(parsed, dict):
-                    return dict(parsed)
-            except json.JSONDecodeError:
-                try:
-                    import json_repair  # type: ignore
+        from annolid.core.agent.tool_call_utils import normalize_tool_arguments
 
-                    repaired = json_repair.loads(text)
-                    if isinstance(repaired, dict):
-                        return dict(repaired)
-                except Exception as exc:
-                    logger.debug(
-                        "Failed to repair provider tool arguments: %s",
-                        sanitize_provider_error(exc),
-                    )
-            return {"_raw": raw_args}
-        return {"_raw": raw_args}
+        return normalize_tool_arguments(raw_args)
 
     def _resolved_provider_name(self, model: Optional[str] = None) -> str:
         # Respect explicit non-Anthropic gateways/providers (e.g. OpenRouter serving

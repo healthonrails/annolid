@@ -4,11 +4,13 @@ import asyncio
 import json
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
-from threading import Event as ThreadEvent, Lock
+from threading import Event as ThreadEvent, Lock, Thread
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from annolid.utils.atomic_io import atomic_write_json
@@ -224,6 +226,47 @@ def _run_codex_cli(
         raise RuntimeError("Codex CLI returned an empty response.")
 
 
+def _terminate_process_tree(
+    proc: subprocess.Popen[Any], *, force: bool = False
+) -> None:
+    """Terminate a child process and its POSIX process group when started in a new session."""
+    if os.name == "posix":
+        sig = signal.SIGKILL if force else signal.SIGTERM
+        try:
+            os.killpg(proc.pid, sig)
+            return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    try:
+        if force:
+            proc.kill()
+        else:
+            proc.terminate()
+    except OSError:
+        pass
+
+
+def _build_codex_subprocess_env(*, runtime: str, session_id: str) -> Dict[str, str]:
+    from annolid.core.agent.tools.shell_guard import build_sanitized_env
+
+    env = build_sanitized_env(base_env=os.environ)
+    for key, val in os.environ.items():
+        upper = key.upper()
+        if (
+            upper in {"OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_ORG_ID"}
+            or upper.startswith("CODEX_")
+            or upper.startswith("AZURE_OPENAI_")
+        ):
+            env[key] = val
+    if runtime == "acp":
+        env["ANNOLID_AGENT_RUNTIME"] = "acp"
+        env["ANNOLID_SHELL"] = "acp"
+        env["OPENCLAW_SHELL"] = "acp"
+        if session_id:
+            env["ANNOLID_ACP_SESSION_ID"] = session_id
+    return env
+
+
 def _invoke_codex_cli(
     *,
     cli_path: str,
@@ -239,13 +282,7 @@ def _invoke_codex_cli(
     sandbox: str,
     cancel_event: Optional[ThreadEvent],
 ) -> subprocess.CompletedProcess[str]:
-    env = dict(os.environ)
-    if runtime == "acp":
-        env["ANNOLID_AGENT_RUNTIME"] = "acp"
-        env["ANNOLID_SHELL"] = "acp"
-        env["OPENCLAW_SHELL"] = "acp"
-        if session_id:
-            env["ANNOLID_ACP_SESSION_ID"] = session_id
+    env = _build_codex_subprocess_env(runtime=runtime, session_id=session_id)
     if thread_id:
         cmd = [
             cli_path,
@@ -282,17 +319,9 @@ def _invoke_codex_cli(
         ]
     for image_path in images:
         cmd.extend(["--image", image_path])
-    if cancel_event is None:
-        return subprocess.run(  # noqa: S603 - executable is resolved with shutil.which
-            cmd,
-            input=prompt,
-            text=True,
-            capture_output=True,
-            timeout=timeout_seconds,
-            check=False,
-            cwd=workdir,
-            env=env,
-        )
+    popen_kwargs: Dict[str, Any] = {}
+    if os.name == "posix":
+        popen_kwargs["start_new_session"] = True
     proc = subprocess.Popen(  # noqa: S603 - executable is resolved with shutil.which
         cmd,
         stdin=subprocess.PIPE,
@@ -301,6 +330,7 @@ def _invoke_codex_cli(
         text=True,
         cwd=workdir,
         env=env,
+        **popen_kwargs,
     )
     try:
         stdout, stderr = _communicate_with_cancel(
@@ -308,15 +338,54 @@ def _invoke_codex_cli(
             prompt=prompt,
             timeout_seconds=timeout_seconds,
             cancel_event=cancel_event,
+            agent_label="Codex CLI",
         )
     except Exception:
         if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=1.0)
+            _terminate_process_tree(proc, force=True)
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
         raise
     return subprocess.CompletedProcess(
         cmd, proc.returncode, stdout=stdout, stderr=stderr
     )
+
+
+def _drain_text_stream_capped(
+    stream: Any,
+    *,
+    max_chars: int,
+    out_parts: List[str],
+    overflow_counter: List[int],
+) -> None:
+    """Drain a text pipe to EOF while retaining at most ``max_chars`` in memory."""
+    if stream is None:
+        return
+    kept = 0
+    chunk_size = 16384
+    try:
+        while True:
+            chunk = stream.read(chunk_size)
+            if not chunk:
+                break
+            remaining = max_chars - kept
+            if remaining > 0:
+                piece = chunk[:remaining]
+                out_parts.append(piece)
+                kept += len(piece)
+                if len(chunk) > remaining:
+                    overflow_counter[0] += len(chunk) - remaining
+            else:
+                overflow_counter[0] += len(chunk)
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
 
 
 def _communicate_with_cancel(
@@ -325,30 +394,112 @@ def _communicate_with_cancel(
     prompt: str,
     timeout_seconds: float,
     cancel_event: Optional[ThreadEvent],
+    agent_label: str = "Codex CLI",
+    max_stdout_chars: int = 2 * 1024 * 1024,
+    max_stderr_chars: int = 256 * 1024,
 ) -> tuple[str, str]:
-    deadline = timeout_seconds if timeout_seconds > 0 else None
+    """Stream-drain stdout/stderr with hard memory caps, cancel support, and process-group cleanup."""
+    stdout_parts: List[str] = []
+    stderr_parts: List[str] = []
+    stdout_overflow = [0]
+    stderr_overflow = [0]
+
+    stdout_thread = Thread(
+        target=_drain_text_stream_capped,
+        kwargs={
+            "stream": proc.stdout,
+            "max_chars": max(1024, int(max_stdout_chars)),
+            "out_parts": stdout_parts,
+            "overflow_counter": stdout_overflow,
+        },
+        daemon=True,
+    )
+    stderr_thread = Thread(
+        target=_drain_text_stream_capped,
+        kwargs={
+            "stream": proc.stderr,
+            "max_chars": max(1024, int(max_stderr_chars)),
+            "out_parts": stderr_parts,
+            "overflow_counter": stderr_overflow,
+        },
+        daemon=True,
+    )
+    stdout_thread.start()
+    stderr_thread.start()
+
+    stdin_thread: Optional[Thread] = None
+    if proc.stdin is not None:
+
+        def _write_stdin() -> None:
+            try:
+                if prompt:
+                    proc.stdin.write(prompt)  # type: ignore[union-attr]
+                    proc.stdin.flush()  # type: ignore[union-attr]
+            except (BrokenPipeError, OSError, ValueError):
+                pass
+            finally:
+                try:
+                    proc.stdin.close()  # type: ignore[union-attr]
+                except OSError:
+                    pass
+
+        stdin_thread = Thread(target=_write_stdin, daemon=True)
+        stdin_thread.start()
+
+    def _collect_streams() -> tuple[str, str]:
+        stdout_thread.join(timeout=2.0)
+        stderr_thread.join(timeout=2.0)
+        if stdin_thread is not None:
+            stdin_thread.join(timeout=0.5)
+        out_str = "".join(stdout_parts)
+        err_str = "".join(stderr_parts)
+        if stdout_overflow[0] > 0:
+            out_str += (
+                f"\n...[stdout capped at {max_stdout_chars} chars; "
+                f"discarded {stdout_overflow[0]} extra chars]"
+            )
+        if stderr_overflow[0] > 0:
+            err_str += (
+                f"\n...[stderr capped at {max_stderr_chars} chars; "
+                f"discarded {stderr_overflow[0]} extra chars]"
+            )
+        return out_str, err_str
+
+    deadline_ts = (
+        (time.monotonic() + float(timeout_seconds)) if timeout_seconds > 0 else None
+    )
     while True:
         if cancel_event is not None and cancel_event.is_set():
-            proc.terminate()
+            _terminate_process_tree(proc, force=False)
             try:
-                stdout, stderr = proc.communicate(timeout=1.0)
+                proc.wait(timeout=1.0)
             except subprocess.TimeoutExpired:
-                proc.kill()
-                stdout, stderr = proc.communicate()
-            raise RuntimeError("Codex CLI request cancelled.")
+                _terminate_process_tree(proc, force=True)
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    pass
+            _collect_streams()
+            raise RuntimeError(f"{agent_label} request cancelled.")
+        slice_timeout = 0.05
+        if deadline_ts is not None:
+            remaining = deadline_ts - time.monotonic()
+            if remaining <= 0:
+                _terminate_process_tree(proc, force=True)
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    pass
+                out_str, err_str = _collect_streams()
+                raise subprocess.TimeoutExpired(
+                    proc.args, timeout_seconds, out_str, err_str
+                )
+            slice_timeout = min(slice_timeout, max(0.01, remaining))
         try:
-            stdout, stderr = proc.communicate(input=prompt, timeout=0.2)
-            return stdout, stderr
-        except subprocess.TimeoutExpired as exc:
-            prompt = ""
-            if deadline is not None:
-                deadline -= 0.2
-                if deadline <= 0:
-                    proc.kill()
-                    stdout, stderr = proc.communicate()
-                    raise subprocess.TimeoutExpired(
-                        proc.args, timeout_seconds, stdout, stderr
-                    ) from exc
+            proc.wait(timeout=slice_timeout)
+            return _collect_streams()
+        except subprocess.TimeoutExpired:
+            continue
 
 
 def _strip_model_prefix(model: str) -> str:

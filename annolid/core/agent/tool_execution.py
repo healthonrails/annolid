@@ -63,6 +63,7 @@ from .tools.policy import (
     HIGH_RISK_TOOL_MESSAGING,
     HIGH_RISK_TOOL_RUNTIME_AUTOMATION,
     HIGH_RISK_TOOL_RUNTIME_EXEC,
+    canonicalize_tool_name,
     classify_destructive_tool_call,
 )
 from .web_prompt_utils import derive_web_lookup_prompt_from_messages
@@ -78,6 +79,9 @@ _COMPACTABLE_STRING_KEYS = (
     "content",
     "message",
     "stdout_tail",
+    "reply",
+    "last_response",
+    "result",
 )
 _COMPACTABLE_LIST_KEYS = (
     "results",
@@ -145,12 +149,18 @@ def reset_tool_execution_context(
 def tool_execution_context(
     context: ToolExecutionContext,
 ) -> Iterator[ToolExecutionContext]:
-    """Scope both ``ToolExecutionContext`` and legacy turn tool context safely."""
+    """Scope ``ToolExecutionContext``, turn tool context, and violation counts safely."""
+    from collections import OrderedDict
+
+    from .tools.function_registry import _TURN_VIOLATION_COUNTS
+
     ctx_token = set_tool_execution_context(context)
     turn_token = set_turn_tool_context(context.channel, context.chat_id)
+    viol_token = _TURN_VIOLATION_COUNTS.set(OrderedDict())
     try:
         yield context
     finally:
+        _TURN_VIOLATION_COUNTS.reset(viol_token)
         reset_turn_tool_context(turn_token)
         reset_tool_execution_context(ctx_token)
 
@@ -158,6 +168,7 @@ def tool_execution_context(
 _POLLING_EXEMPT_TOOL_NAMES = frozenset(
     {
         "coding_session_poll",
+        "coding_session_list",
         "gui_get_realtime_status",
         "list_tasks",
         "get_task_result",
@@ -170,18 +181,32 @@ def _is_polling_tool_cycle(tool_calls: Sequence[Mapping[str, Any]]) -> bool:
     if not tool_calls:
         return False
     for call in tool_calls:
-        name = str(call.get("name") or "").strip().lower()
+        name = canonicalize_tool_name(str(call.get("name") or ""))
         if name in _POLLING_EXEMPT_TOOL_NAMES:
             continue
-        if name == "exec_process":
-            args = call.get("arguments")
-            action = (
-                str(args.get("action") or "").strip().lower()
-                if isinstance(args, Mapping)
-                else ""
-            )
-            if action in {"poll", "status", "log", "list"}:
-                continue
+        args = call.get("arguments")
+        action = (
+            str(args.get("action") or "").strip().lower()
+            if isinstance(args, Mapping)
+            else ""
+        )
+        if name in {"exec_process", "annolid_job_process"} and action in {
+            "poll",
+            "status",
+            "log",
+            "list",
+        }:
+            continue
+        if name == "delegate_to_agent" and action in {
+            "poll",
+            "list_sessions",
+            "list_agents",
+        }:
+            continue
+        if name == "sim2real_workflow" and action in {"job_status", "list_jobs"}:
+            continue
+        if name == "google_colab" and action in {"status", "logs", "list_jobs"}:
+            continue
         return False
     return True
 
@@ -258,7 +283,7 @@ def build_tool_cycle_signature(
 ) -> Tuple[str, ...]:
     """Create a deterministic signature for detecting repeated identical tool cycles."""
     return tuple(
-        f"{call.get('name', '')}:{json.dumps(call.get('arguments', {}), ensure_ascii=False, sort_keys=True)}"
+        f"{canonicalize_tool_name(str(call.get('name', '')))}:{json.dumps(call.get('arguments', {}), ensure_ascii=False, sort_keys=True)}"
         for call in tool_calls
     )
 
@@ -375,6 +400,37 @@ def evaluate_high_risk_block_reason(
     return ""
 
 
+def _resolve_effective_tool_timeout_seconds(
+    *,
+    canonical_name: str,
+    args: Mapping[str, Any],
+    base_timeout: Optional[float],
+) -> Optional[float]:
+    """Honor explicit bounded wait timeouts on delegation/swarm tools without undercutting outer guard."""
+    if base_timeout is None:
+        return None
+    effective = float(base_timeout)
+    if canonical_name == "delegate_to_agent":
+        action = str(args.get("action") or "run").strip().lower()
+        if action == "run_batch" or bool(args.get("wait", False)):
+            try:
+                requested = float(args.get("timeout_s") or 300.0)
+            except (TypeError, ValueError):
+                requested = 300.0
+            requested = max(5.0, min(1800.0, requested))
+            effective = max(effective, requested + 15.0)
+    elif canonical_name == "get_task_result":
+        try:
+            wait_s = float(args.get("wait_seconds") or 0.0)
+        except (TypeError, ValueError):
+            wait_s = 0.0
+        if wait_s > 0.0:
+            effective = max(effective, min(120.0, wait_s) + 10.0)
+    elif canonical_name == "run_swarm":
+        effective = max(effective, 300.0)
+    return effective
+
+
 async def run_single_tool_call(
     *,
     tools: Any,
@@ -467,28 +523,38 @@ async def run_single_tool_call(
                         f"Tool '{name}' was denied by user confirmation "
                         f"({risk_reason}).{note_suffix}"
                     )
+        effective_timeout = _resolve_effective_tool_timeout_seconds(
+            canonical_name=canonical_name,
+            args=args,
+            base_timeout=tool_timeout_seconds,
+        )
         if block_reason:
             result = f"Error: {block_reason}"
         else:
-            if tool_timeout_seconds is not None:
+            if effective_timeout is not None:
                 result = await asyncio.wait_for(
                     tools.execute(name, args),
-                    timeout=tool_timeout_seconds,
+                    timeout=effective_timeout,
                 )
             else:
                 result = await tools.execute(name, args)
     except asyncio.TimeoutError:
-        result = (
-            f"Error: Tool '{name}' timed out after "
-            f"{float(tool_timeout_seconds or 0.0):.1f}s"
+        timeout_val = float(
+            _resolve_effective_tool_timeout_seconds(
+                canonical_name=canonical_name,
+                args=args,
+                base_timeout=tool_timeout_seconds,
+            )
+            or 0.0
         )
+        result = f"Error: Tool '{name}' timed out after {timeout_val:.1f}s"
         logger_obj.warning(
             "annolid-bot tool timeout session=%s model=%s iteration=%d tool=%s timeout_s=%.1f",
             session_id,
             model,
             iteration,
             name,
-            float(tool_timeout_seconds or 0.0),
+            timeout_val,
         )
     tool_elapsed_ms = (time.perf_counter() - tool_started) * 1000.0
     result_text = str(result)
@@ -631,9 +697,24 @@ async def execute_tool_cycle(
             }
         )
 
+    cancelled = False
     for is_parallel_batch, indices in batches:
         if _is_cancel_requested(cancel_event):
-            break
+            cancelled = True
+        if cancelled:
+            # Keep assistant(tool_calls) <-> tool message pairs strictly balanced.
+            for idx in indices:
+                call_id, name, canonical_name, args, _ = prepared[idx]
+                _record_result(
+                    call_id=call_id,
+                    name=name,
+                    canonical_name=canonical_name,
+                    args=args,
+                    result="Error: Cancelled by user.",
+                    tool_elapsed_ms=0.0,
+                    was_executed=False,
+                )
+            continue
         batch_tools = [prepared[i][1] for i in indices]
         await _emit_structured_event(
             on_event,
@@ -853,6 +934,19 @@ def build_default_llm_callable(
     return _call, model_name, provider_impl
 
 
+def _trim_head_tail(value: str, max_chars: int) -> str:
+    if len(value) <= max_chars:
+        return value
+    omitted = len(value) - max_chars
+    marker = f"\n...[truncated {omitted} middle chars]...\n"
+    usable = max(64, max_chars - len(marker))
+    head = int(usable * 0.6)
+    tail = max(0, usable - head)
+    if tail >= 64 and len(value) > head + tail:
+        return value[:head].rstrip() + marker + value[-tail:].lstrip()
+    return value[:max_chars]
+
+
 def compact_tool_result_for_llm(
     *,
     name: str,
@@ -873,7 +967,7 @@ def compact_tool_result_for_llm(
 
     if isinstance(payload, dict):
         mutated = False
-        # 1. Trim large string fields (prioritizing `text` for legacy contract).
+        # 1. Trim large string fields (preserving head + tail so errors/summaries remain visible).
         reserve = 400
         for key in _COMPACTABLE_STRING_KEYS:
             value = payload.get(key)
@@ -881,7 +975,7 @@ def compact_tool_result_for_llm(
                 continue
             max_field = max(1000, max_chars - reserve)
             if len(value) > max_field:
-                payload[key] = value[:max_field]
+                payload[key] = _trim_head_tail(value, max_field)
                 payload["truncated_for_llm"] = True
                 payload[f"original_{key}_length"] = len(value)
                 mutated = True
@@ -918,7 +1012,7 @@ def compact_tool_result_for_llm(
                     val = str(payload[key])
                     if len(val) > per_key_cap:
                         payload.setdefault(f"original_{key}_length", len(val))
-                        payload[key] = val[:per_key_cap]
+                        payload[key] = _trim_head_tail(val, per_key_cap)
                         payload["truncated_for_llm"] = True
                         mutated = True
                 serialized = json.dumps(payload, ensure_ascii=False)
@@ -954,11 +1048,27 @@ def is_concurrency_safe_tool_call(
     # Never run GUI bridge callbacks or shared browser-tab actions concurrently.
     if name.startswith("gui_") or name.startswith("mcp_browser"):
         return False
-    if name in HIGH_RISK_TOOL_RUNTIME_EXEC or name in HIGH_RISK_TOOL_RUNTIME_AUTOMATION:
+    if name in HIGH_RISK_TOOL_RUNTIME_AUTOMATION:
         return False
     if classify_destructive_tool_call(name, dict(args or {})) is not None:
         return False
     if bool(getattr(tool_obj, "destructive", False)):
+        return False
+    action = (
+        str(args.get("action") or "").strip().lower()
+        if isinstance(args, Mapping)
+        else ""
+    )
+    if name in {"exec_process", "annolid_job_process"}:
+        return action in {"poll", "status", "log", "list"}
+    if name in HIGH_RISK_TOOL_RUNTIME_EXEC:
+        return False
+    if name == "delegate_to_agent":
+        if action in {"list_agents", "poll", "list_sessions"}:
+            return True
+        if action in {"", "run"} and bool(args.get("wait", False)):
+            sandbox = str(args.get("sandbox") or "read-only").strip().lower()
+            return sandbox in {"", "read-only", "read_only", "readonly"}
         return False
     if bool(getattr(tool_obj, "read_only", False)):
         return True

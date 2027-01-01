@@ -718,9 +718,10 @@ class ExecStartTool(FunctionTool):
                 },
                 ensure_ascii=False,
             )
-        env: Optional[Dict[str, str]] = None
         if self._restrict_to_workspace and self._allowed_dir is not None:
             env = build_sanitized_env(self._allowed_dir)
+        else:
+            env = build_sanitized_env(None)
         try:
             session = await manager.start(
                 command=cmd,
@@ -747,13 +748,17 @@ class ExecStartTool(FunctionTool):
             "cwd": str(cwd_path),
         }
         if not background:
-            # Wait for completion and return output in one response.
-            while True:
-                polled = await manager.poll(session.session_id, wait_ms=50)
-                if not bool(polled.get("ok", False)):
-                    break
-                if not bool(polled.get("running", False)):
-                    break
+            # Wait for completion and return output in one response; terminate on cancel.
+            try:
+                while True:
+                    polled = await manager.poll(session.session_id, wait_ms=50)
+                    if not bool(polled.get("ok", False)):
+                        break
+                    if not bool(polled.get("running", False)):
+                        break
+            except asyncio.CancelledError:
+                await manager.kill(session.session_id)
+                raise
             log = await manager.log(session.session_id, tail_lines=400)
             polled = await manager.poll(session.session_id)
             payload.update(

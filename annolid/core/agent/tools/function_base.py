@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import difflib
 import json
 import math
 import re
 from abc import ABC, abstractmethod
 from typing import Any, ClassVar
+
+_INT_STR_RE = re.compile(r"^[+-]?\d+$")
 
 
 class FunctionTool(ABC):
@@ -53,6 +56,136 @@ class FunctionTool(ABC):
     async def execute(self, **kwargs: Any) -> str:
         raise NotImplementedError
 
+    def coerce_params(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Losslessly normalize common LLM argument quirks guided by the tool schema."""
+        if not isinstance(params, dict):
+            return params
+        schema = self.parameters or {}
+        if schema.get("type", "object") != "object":
+            return dict(params)
+        coerced = self._coerce_value(params, {**schema, "type": "object"})
+        return coerced if isinstance(coerced, dict) else dict(params)
+
+    @classmethod
+    def _allows_null(cls, schema: dict[str, Any]) -> bool:
+        t = schema.get("type")
+        if t == "null":
+            return True
+        if isinstance(t, list) and "null" in t:
+            return True
+        for combiner in ("oneOf", "anyOf"):
+            variants = schema.get(combiner)
+            if isinstance(variants, list) and any(
+                isinstance(v, dict) and cls._allows_null(v) for v in variants
+            ):
+                return True
+        return False
+
+    def _coerce_value(self, val: Any, schema: dict[str, Any]) -> Any:
+        if not isinstance(schema, dict):
+            return val
+        for combiner in ("oneOf", "anyOf"):
+            variants = schema.get(combiner)
+            if isinstance(variants, list) and variants:
+                # If already valid for any branch, leave untouched.
+                for branch in variants:
+                    if isinstance(branch, dict) and not self._validate(val, branch, ""):
+                        return val
+                for branch in variants:
+                    if not isinstance(branch, dict):
+                        continue
+                    candidate = self._coerce_value(val, branch)
+                    if not self._validate(candidate, branch, ""):
+                        return candidate
+                return val
+
+        t = schema.get("type")
+        target_types: list[str]
+        if isinstance(t, list):
+            target_types = [str(item) for item in t if isinstance(item, str)]
+        elif isinstance(t, str):
+            target_types = [t]
+        else:
+            target_types = []
+
+        if val is None:
+            return None
+
+        if "boolean" in target_types and isinstance(val, str):
+            low = val.strip().lower()
+            if low in {"true", "yes", "1"}:
+                return True
+            if low in {"false", "no", "0"}:
+                return False
+
+        if "integer" in target_types and not isinstance(val, bool):
+            if isinstance(val, str):
+                s = val.strip()
+                if _INT_STR_RE.match(s):
+                    return int(s)
+            elif isinstance(val, float) and math.isfinite(val) and val.is_integer():
+                return int(val)
+
+        if "number" in target_types and not isinstance(val, bool):
+            if isinstance(val, str):
+                s = val.strip()
+                if s:
+                    try:
+                        parsed_num = float(s)
+                        if math.isfinite(parsed_num):
+                            return parsed_num
+                    except ValueError:
+                        pass
+
+        if "array" in target_types and isinstance(val, str):
+            s = val.strip()
+            if s.startswith("[") and s.endswith("]"):
+                try:
+                    parsed_list = json.loads(s)
+                    if isinstance(parsed_list, list):
+                        val = parsed_list
+                except (ValueError, TypeError):
+                    pass
+
+        if "object" in target_types and isinstance(val, str):
+            s = val.strip()
+            if s.startswith("{") and s.endswith("}"):
+                try:
+                    parsed_obj = json.loads(s)
+                    if isinstance(parsed_obj, dict):
+                        val = parsed_obj
+                except (ValueError, TypeError):
+                    pass
+
+        if "object" in target_types and isinstance(val, dict):
+            props = schema.get("properties", {})
+            if not isinstance(props, dict):
+                props = {}
+            required = set(schema.get("required", []) or ())
+            out: dict[str, Any] = {}
+            for key, item_val in val.items():
+                prop_schema = props.get(key)
+                if isinstance(prop_schema, dict):
+                    # Drop explicit null on optional non-nullable parameters (frequent LLM habit).
+                    if (
+                        item_val is None
+                        and key not in required
+                        and not self._allows_null(prop_schema)
+                    ):
+                        continue
+                    out[key] = self._coerce_value(item_val, prop_schema)
+                else:
+                    out[key] = item_val
+            return out
+
+        if "array" in target_types and isinstance(val, list):
+            item_schema = schema.get("items")
+            if isinstance(item_schema, dict):
+                return [self._coerce_value(item, item_schema) for item in val]
+            return list(val)
+
+        return val
+
     def validate_params(self, params: dict[str, Any]) -> list[str]:
         if not isinstance(params, dict):
             return [f"parameters must be an object, got {type(params).__name__}"]
@@ -61,9 +194,60 @@ class FunctionTool(ABC):
             raise ValueError(f"Schema must be object type, got {schema.get('type')!r}")
         return self._validate(params, {**schema, "type": "object"}, "")
 
+    def format_schema_hint(self, invalid_keys: list[str] | None = None) -> str:
+        """Build a concise parameter hint to help models self-correct invalid tool calls."""
+        schema = self.parameters or {}
+        props = schema.get("properties", {})
+        if not isinstance(props, dict) or not props:
+            return ""
+        required = list(schema.get("required", []) or ())
+        prop_names = list(props.keys())
+        hints: list[str] = []
+        if invalid_keys:
+            suggestions: list[str] = []
+            for bad in invalid_keys[:3]:
+                matches = difflib.get_close_matches(
+                    str(bad), prop_names, n=2, cutoff=0.5
+                )
+                if matches:
+                    suggestions.append(f"{bad!r} -> {matches[0]!r}")
+            if suggestions:
+                hints.append("Did you mean: " + ", ".join(suggestions))
+        if required:
+            hints.append("required=[" + ", ".join(required[:8]) + "]")
+        optional = [k for k in prop_names if k not in required]
+        if optional:
+            suffix = ", ..." if len(optional) > 10 else ""
+            hints.append("optional=[" + ", ".join(optional[:10]) + suffix + "]")
+        return " (" + "; ".join(hints) + ")" if hints else ""
+
     def _validate(self, val: Any, schema: dict[str, Any], path: str) -> list[str]:
-        t = schema.get("type")
         label = path or "parameter"
+        all_of = schema.get("allOf")
+        if isinstance(all_of, list) and all_of:
+            combined_errors: list[str] = []
+            for branch in all_of:
+                if isinstance(branch, dict):
+                    combined_errors.extend(self._validate(val, branch, path))
+            if combined_errors:
+                return combined_errors
+        for combiner in ("oneOf", "anyOf"):
+            variants = schema.get(combiner)
+            if isinstance(variants, list) and variants:
+                branch_results = [
+                    self._validate(val, branch, path)
+                    for branch in variants
+                    if isinstance(branch, dict)
+                ]
+                matching = sum(1 for errs in branch_results if not errs)
+                if combiner == "anyOf" and matching == 0:
+                    return [f"{label} did not match any allowed schema variant"]
+                if combiner == "oneOf" and matching == 0:
+                    return [f"{label} did not match any allowed schema variant"]
+        if "const" in schema and val != schema["const"]:
+            return [f"{label} must equal {schema['const']!r}"]
+
+        t = schema.get("type")
         if isinstance(t, list):
             allowed_types = [str(item) for item in t if isinstance(item, str)]
             if val is None:

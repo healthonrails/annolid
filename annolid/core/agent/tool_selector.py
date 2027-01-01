@@ -199,10 +199,8 @@ VCS_INTENT_TOKENS: frozenset[str] = frozenset(
         "diff",
         "staged",
         "unstaged",
-        "pull",
-        "request",
-        "requests",
         "pr",
+        "prs",
         "merge",
         "rebase",
         "checkout",
@@ -365,6 +363,7 @@ COMPANION_TOOLS: Mapping[str, tuple[str, ...]] = {
     "coding_session_start": (
         "coding_session_poll",
         "coding_session_send",
+        "coding_session_list",
         "coding_session_close",
         "read_file",
     ),
@@ -373,7 +372,39 @@ COMPANION_TOOLS: Mapping[str, tuple[str, ...]] = {
         "coding_session_abort",
         "coding_session_close",
     ),
+    "coding_session_list": (
+        "coding_session_poll",
+        "coding_session_send",
+        "coding_session_close",
+    ),
+    "spawn": (
+        "get_task_result",
+        "list_tasks",
+        "cancel_task",
+    ),
+    "spawn_behavior_subagent": (
+        "get_task_result",
+        "list_tasks",
+        "cancel_task",
+    ),
+    "list_tasks": (
+        "get_task_result",
+        "cancel_task",
+    ),
+    "run_swarm": (
+        "read_file",
+        "list_tasks",
+    ),
 }
+
+
+def _has_vcs_intent(intent_tokens: Sequence[str], raw_text: str = "") -> bool:
+    if VCS_INTENT_TOKENS.intersection(intent_tokens):
+        return True
+    lowered = str(raw_text or "").lower()
+    return (
+        "pull request" in lowered or "pull requests" in lowered or "git pull" in lowered
+    )
 
 
 def _has_delegation_intent(query_tokens: Sequence[str]) -> bool:
@@ -719,7 +750,7 @@ def select_relevant_tool_definitions(
         web_intent = False
     fast_web_data_intent = has_fast_web_data_intent(intent_tokens)
     weather_intent = bool(WEATHER_INTENT_TOKENS.intersection(user_tokens))
-    vcs_intent = bool(VCS_INTENT_TOKENS.intersection(intent_tokens))
+    vcs_intent = _has_vcs_intent(intent_tokens, user_message_text)
     analytics_intent = bool(ANALYTICS_INTENT_TOKENS.intersection(intent_tokens))
 
     for entry in entries:

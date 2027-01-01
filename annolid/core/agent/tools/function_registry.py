@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from contextvars import ContextVar
 import difflib
+import inspect
 import logging
 import re
 from typing import Any, Iterable
@@ -9,6 +11,10 @@ from typing import Any, Iterable
 from .function_base import FunctionTool
 
 logger = logging.getLogger(__name__)
+
+_TURN_VIOLATION_COUNTS: ContextVar[OrderedDict[str, int] | None] = ContextVar(
+    "annolid_turn_workspace_violation_counts", default=None
+)
 
 
 _PATH_ARGUMENTS = (
@@ -37,8 +43,11 @@ _ABS_OR_HOME_PATH_RE = re.compile(r"(?P<path>(?:/|~/)(?:[^\s\"'`;|<>])+)")
 _WORKSPACE_VIOLATION_MARKERS = (
     "outside allowed directory",
     "outside allowed read roots",
+    "outside allowed roots",
+    "outside allowed workspace",
     "outside the configured workspace",
     "path outside working dir",
+    "working_dir_outside_workspace",
     "hard policy boundary",
 )
 _MAX_WORKSPACE_VIOLATION_SIGNATURES = 256
@@ -57,14 +66,27 @@ def _workspace_violation_signature(
         if _is_abs_or_home_path(value):
             return _normalize_signature_path(value)
 
-    if tool_name in {"exec", "exec_start"}:
+    if tool_name in {"exec", "exec_start", "annolid_run", "git_cli", "gh_cli"}:
         command = str(params.get("command") or params.get("cmd") or "")
         match = _ABS_OR_HOME_PATH_RE.search(command)
         if match:
             return _normalize_signature_path(match.group("path"))
+        argv = params.get("argv") or params.get("args")
+        if isinstance(argv, list):
+            for tok in argv:
+                tok_s = str(tok or "").strip()
+                if _is_abs_or_home_path(tok_s):
+                    return _normalize_signature_path(tok_s)
         working_dir = str(params.get("working_dir") or params.get("workdir") or "")
         if _is_abs_or_home_path(working_dir):
             return _normalize_signature_path(working_dir)
+    if tool_name == "cron":
+        attachments = params.get("attachment_paths")
+        if isinstance(attachments, list):
+            for raw in attachments:
+                raw_s = str(raw or "").strip()
+                if _is_abs_or_home_path(raw_s):
+                    return _normalize_signature_path(raw_s)
     return None
 
 
@@ -84,6 +106,12 @@ class FunctionToolRegistry:
         self._tools: dict[str, FunctionTool] = {}
         self._aliases: dict[str, str] = {}
         self._workspace_violation_counts: OrderedDict[str, int] = OrderedDict()
+        self._version: int = 0
+
+    @property
+    def version(self) -> int:
+        """Monotonic counter incremented whenever tools are registered or unregistered."""
+        return self._version
 
     @staticmethod
     def _normalize_tool_name(name: str) -> str:
@@ -141,16 +169,19 @@ class FunctionToolRegistry:
             if alias in self._aliases and not replace:
                 continue
             self._aliases[alias] = name
+        self._version += 1
         return True
 
     def unregister(self, name: str) -> None:
         canonical, _ = self._resolve_tool_name(name)
         if not canonical:
             return
-        self._tools.pop(canonical, None)
+        removed = self._tools.pop(canonical, None)
         for alias, target in list(self._aliases.items()):
             if target == canonical:
                 self._aliases.pop(alias, None)
+        if removed is not None:
+            self._version += 1
 
     def get(self, name: str) -> FunctionTool | None:
         canonical, _ = self._resolve_tool_name(name)
@@ -164,7 +195,36 @@ class FunctionToolRegistry:
         return list(self._tools.values())
 
     def reset_violation_counts(self) -> None:
+        turn_counts = _TURN_VIOLATION_COUNTS.get()
+        if turn_counts is not None:
+            turn_counts.clear()
         self._workspace_violation_counts.clear()
+
+    def _record_workspace_violation(self, signature: str) -> int:
+        store = _TURN_VIOLATION_COUNTS.get()
+        if store is None:
+            store = self._workspace_violation_counts
+        count = store.get(signature, 0) + 1
+        store[signature] = count
+        store.move_to_end(signature)
+        while len(store) > _MAX_WORKSPACE_VIOLATION_SIGNATURES:
+            store.popitem(last=False)
+        return count
+
+    @staticmethod
+    def _unexpected_execute_kwargs(
+        tool: FunctionTool, params: dict[str, Any]
+    ) -> list[str]:
+        try:
+            sig = inspect.signature(tool.execute)
+        except (TypeError, ValueError):
+            return []
+        if any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        ):
+            return []
+        accepted = set(sig.parameters.keys())
+        return [key for key in params.keys() if key not in accepted]
 
     def get_definitions(
         self,
@@ -181,16 +241,6 @@ class FunctionToolRegistry:
         return [
             tool.to_schema() for name, tool in self._tools.items() if name in allowed
         ]
-
-    def _record_workspace_violation(self, signature: str) -> int:
-        count = self._workspace_violation_counts.get(signature, 0) + 1
-        self._workspace_violation_counts[signature] = count
-        self._workspace_violation_counts.move_to_end(signature)
-        while (
-            len(self._workspace_violation_counts) > _MAX_WORKSPACE_VIOLATION_SIGNATURES
-        ):
-            self._workspace_violation_counts.popitem(last=False)
-        return count
 
     async def execute(self, name: str, params: dict[str, Any]) -> str:
         normalized_name = self._normalize_tool_name(name)
@@ -235,13 +285,28 @@ class FunctionToolRegistry:
             )
 
         try:
-            errors = tool.validate_params(params)
+            coercer = getattr(tool, "coerce_params", None)
+            effective_params = coercer(params) if callable(coercer) else dict(params)
+            errors = tool.validate_params(effective_params)
+            unexpected = self._unexpected_execute_kwargs(tool, effective_params)
+            if unexpected:
+                errors.extend(f"unexpected parameter {k}" for k in unexpected)
             if errors:
-                return f"Error: Invalid parameters for tool '{name}': " + "; ".join(
-                    errors
+                hint_fn = getattr(tool, "format_schema_hint", None)
+                bad_keys = list(unexpected)
+                for err in errors:
+                    if err.startswith("unexpected parameter "):
+                        bad_keys.append(
+                            err.removeprefix("unexpected parameter ").strip()
+                        )
+                schema_hint = hint_fn(bad_keys or None) if callable(hint_fn) else ""
+                return (
+                    f"Error: Invalid parameters for tool '{name}': "
+                    + "; ".join(errors)
+                    + schema_hint
                 )
-            result = await tool.execute(**params)
-            signature = _workspace_violation_signature(canonical_name, params)
+            result = await tool.execute(**effective_params)
+            signature = _workspace_violation_signature(canonical_name, effective_params)
             if signature and _is_workspace_violation_result(result):
                 count = self._record_workspace_violation(signature)
                 if count >= 3:

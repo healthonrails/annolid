@@ -168,6 +168,30 @@ class SubagentTask:
     skill_names: list[str] = field(default_factory=list)
 
 
+SUBAGENT_BLOCKED_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "spawn",
+        "spawn_behavior_subagent",
+        "list_tasks",
+        "get_task_result",
+        "cancel_task",
+        "run_swarm",
+        "draft_paper_swarm",
+        "message",
+        "cron",
+        "automation_schedule",
+        "delegate_to_agent",
+        "coding_session_start",
+        "coding_session_send",
+        "coding_session_poll",
+        "coding_session_list",
+        "coding_session_abort",
+        "coding_session_close",
+    }
+)
+_DEFAULT_MAX_CONCURRENT_SUBAGENTS = 6
+
+
 class SubagentManager:
     """Background subagent execution manager for long-running tool tasks."""
 
@@ -183,6 +207,7 @@ class SubagentManager:
         self._announce_callback = announce_callback
         self._workspace = Path(workspace) if workspace is not None else None
         self._max_iterations = max(1, int(max_iterations))
+        self._max_concurrent = _DEFAULT_MAX_CONCURRENT_SUBAGENTS
         self._running: Dict[str, asyncio.Task[str]] = {}
         self._tasks: Dict[str, SubagentTask] = {}
 
@@ -200,6 +225,12 @@ class SubagentManager:
         origin_chat_id: str = "direct",
     ) -> str:
         del runtime, provider, model, workspace
+        active_count = sum(1 for t in self._running.values() if not t.done())
+        if active_count >= self._max_concurrent:
+            return (
+                f"Error: Maximum concurrent subagents ({self._max_concurrent}) reached. "
+                "Wait for an active task via `get_task_result` or cancel one with `cancel_task`."
+            )
         meta = self._create_task(
             task=task,
             label=label,
@@ -415,8 +446,8 @@ class SubagentManager:
                 for task_id, task in self._tasks.items()
                 if task.status not in ("running", "queued")
             ]
-            remove_id = finished[0] if finished else next(iter(self._tasks))
-            self._tasks.pop(remove_id, None)
+            if finished:
+                self._tasks.pop(finished[0], None)
         self._tasks[meta.task_id] = meta
 
     async def _announce(self, meta: SubagentTask) -> None:
@@ -603,9 +634,25 @@ class RuntimeSessionRouter:
                 origin_chat_id=origin_chat_id,
             )
 
+    def _acp_session_allowed(self, session: Any) -> bool:
+        if self._workspace is None:
+            return True
+        session_ws = str(getattr(session, "workspace", "") or "").strip()
+        if not session_ws:
+            return True
+        try:
+            Path(session_ws).expanduser().resolve().relative_to(
+                self._workspace.expanduser().resolve()
+            )
+            return True
+        except (ValueError, OSError):
+            return False
+
     def list_tasks(self) -> Dict[str, Any]:
         rows: Dict[str, Any] = dict(self._subagent_manager.list_tasks())
-        rows.update(self._acp_manager.list_sessions())
+        for sid, session in self._acp_manager.list_sessions().items():
+            if self._acp_session_allowed(session):
+                rows[sid] = session
         return rows
 
     def get_task(self, task_id: str) -> Optional[Any]:
@@ -615,7 +662,10 @@ class RuntimeSessionRouter:
         task = self._subagent_manager.get_task(tid)
         if task is not None:
             return task
-        return self._acp_manager.list_sessions().get(tid)
+        session = self._acp_manager.list_sessions().get(tid)
+        if session is not None and self._acp_session_allowed(session):
+            return session
+        return None
 
     async def wait_task(self, task_id: str, timeout: Optional[float] = None) -> bool:
         tid = str(task_id or "").strip()
@@ -623,11 +673,24 @@ class RuntimeSessionRouter:
             return False
         if self._subagent_manager.get_task(tid) is not None:
             return await self._subagent_manager.wait(tid, timeout=timeout)
-        return tid in self._acp_manager.list_sessions()
+        session = self._acp_manager.list_sessions().get(tid)
+        if session is None or not self._acp_session_allowed(session):
+            return False
+        wait_for_turn = getattr(self._acp_manager, "wait_for_turn", None)
+        if callable(wait_for_turn):
+            wait_s = (
+                float(timeout) if timeout is not None and float(timeout) > 0 else 30.0
+            )
+            payload = await wait_for_turn(tid, min_turns=1, timeout_s=wait_s)
+            return not bool(payload.get("timed_out"))
+        return True
 
     async def cancel(self, task_id: str) -> bool:
         if self._subagent_manager.cancel(task_id):
             return True
+        session = self._acp_manager.list_sessions().get(str(task_id or "").strip())
+        if session is not None and not self._acp_session_allowed(session):
+            return False
         return await self._acp_manager.close(task_id)
 
 
@@ -668,21 +731,7 @@ async def build_subagent_tools_registry(
         registry.register(
             ListDirTool(allowed_dir=allowed_dir, allowed_read_roots=allowed_read_roots)
         )
-    for blocked in (
-        "spawn",
-        "spawn_behavior_subagent",
-        "run_swarm",
-        "draft_paper_swarm",
-        "message",
-        "cron",
-        "delegate_to_agent",
-        "coding_session_start",
-        "coding_session_send",
-        "coding_session_poll",
-        "coding_session_list",
-        "coding_session_abort",
-        "coding_session_close",
-    ):
+    for blocked in SUBAGENT_BLOCKED_TOOL_NAMES:
         registry.unregister(blocked)
     if tools_cfg is not None:
         from .tools.policy import resolve_allowed_tools

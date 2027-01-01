@@ -525,33 +525,43 @@ def run_chat_swarm_control_command(
 def get_chat_active_tasks_snapshot(
     *, drain_announcements: bool = True
 ) -> Dict[str, Any]:
-    """Return active swarms, background subagents, and recent completion announcements."""
+    """Return active swarms, background subagents, coding sessions, and announcements."""
+    from annolid.core.agent.coding_harness import list_active_coding_sessions
+
     swarms = list_active_swarms()
     subagents = list_tracked_subagent_tasks(include_finished=False)
+    coding_sessions = list_active_coding_sessions()
     announcements = drain_recent_subagent_announcements() if drain_announcements else []
     return {
         "ok": True,
         "swarms": swarms,
         "subagents": subagents,
+        "coding_sessions": coding_sessions,
         "announcements": announcements,
-        "active_count": len(swarms) + len(subagents),
+        "active_count": len(swarms) + len(subagents) + len(coding_sessions),
     }
 
 
 def cancel_chat_active_tasks(*, kind: str = "all", task_id: str = "") -> Dict[str, Any]:
-    """Cooperatively cancel active swarms and/or tracked background subagent tasks."""
+    """Cooperatively cancel active swarms, background subagents, and coding sessions."""
+    from annolid.core.agent.coding_harness import cancel_active_coding_session
+
     norm_kind = str(kind or "all").strip().lower()
     target = str(task_id or "").strip() or None
     cancelled_swarms: List[str] = []
     cancelled_subagents: List[str] = []
+    cancelled_coding: List[str] = []
     if norm_kind in {"all", "swarm", "swarms"}:
         cancelled_swarms = cancel_active_swarm(target)
     if norm_kind in {"all", "subagent", "subagents", "task", "tasks"}:
         cancelled_subagents = cancel_tracked_subagent_task(target)
-    total = len(cancelled_swarms) + len(cancelled_subagents)
+    if norm_kind in {"all", "coding", "delegation", "session", "sessions"}:
+        cancelled_coding = cancel_active_coding_session(target)
+    total = len(cancelled_swarms) + len(cancelled_subagents) + len(cancelled_coding)
     return {
         "ok": True,
         "cancelled_swarms": cancelled_swarms,
         "cancelled_subagents": cancelled_subagents,
+        "cancelled_coding_sessions": cancelled_coding,
         "total_cancelled": total,
     }

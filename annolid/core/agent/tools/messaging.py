@@ -331,10 +331,19 @@ class ListTasksTool(FunctionTool):
         for tid, meta in tasks.items():
             status = str(getattr(meta, "status", "unknown") or "unknown").upper()
             label = getattr(meta, "label", "Unnamed Task")
+            provider = str(getattr(meta, "provider", "") or "").strip()
             line = f"- [{status}] ID: {tid} | Label: {label}"
+            if provider:
+                line += f" | Agent: {provider}"
             if status not in {"RUNNING", "QUEUED"}:
-                err_text = str(getattr(meta, "error", "") or "").strip()
-                res_text = str(getattr(meta, "result", "") or "").strip()
+                err_text = str(
+                    getattr(meta, "error", "") or getattr(meta, "last_error", "") or ""
+                ).strip()
+                res_text = str(
+                    getattr(meta, "result", "")
+                    or getattr(meta, "last_response", "")
+                    or ""
+                ).strip()
                 if err_text and status in {"ERROR", "CANCELLED", "FAILED"}:
                     preview = " ".join(redact_with_vault_secrets(err_text).split())[
                         :140
@@ -368,8 +377,9 @@ class GetTaskResultTool(FunctionTool):
     @property
     def description(self) -> str:
         return (
-            "Fetch the status and full output (or error) of a background subagent "
-            "task by its ID, optionally waiting up to 30 seconds for completion."
+            "Fetch the status and full output (or error) of one or more background "
+            "subagent/ACP tasks by ID (`task_id` or `task_ids`), optionally waiting up "
+            "to 60 seconds for completion."
         )
 
     @property
@@ -379,25 +389,80 @@ class GetTaskResultTool(FunctionTool):
             "properties": {
                 "task_id": {
                     "type": "string",
-                    "description": "The ID of the background task (from spawn or list_tasks).",
+                    "description": "Single task ID (from spawn or list_tasks).",
+                },
+                "task_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of task IDs to await and retrieve together in one batch.",
                 },
                 "wait_seconds": {
                     "type": "number",
-                    "description": "Optional seconds to wait for a running task to finish (0-30).",
+                    "description": "Optional seconds to wait for running task(s) to finish (0-60).",
                     "default": 0.0,
                 },
                 "max_chars": {
                     "type": "integer",
-                    "description": "Maximum characters of result text to return (200-20000).",
+                    "description": "Maximum characters of result text to return per task (200-20000).",
                     "default": 4000,
                 },
             },
-            "required": ["task_id"],
+            "required": [],
         }
+
+    def _serialize_task_meta(
+        self, tid: str, meta: Any, *, limit: int
+    ) -> dict[str, Any]:
+        raw_res_val = (
+            getattr(meta, "result", "") or getattr(meta, "last_response", "") or ""
+        )
+        raw_err_val = (
+            getattr(meta, "error", "") or getattr(meta, "last_error", "") or ""
+        )
+        raw_result = redact_with_vault_secrets(str(raw_res_val))
+        raw_error = redact_with_vault_secrets(str(raw_err_val))
+        truncated = len(raw_result) > limit
+        return {
+            "ok": True,
+            "task_id": tid,
+            "label": str(getattr(meta, "label", "") or ""),
+            "profile": str(
+                getattr(meta, "profile", "") or getattr(meta, "provider", "") or ""
+            ),
+            "status": str(getattr(meta, "status", "unknown") or "unknown"),
+            "result": raw_result[:limit],
+            "truncated": truncated,
+            "error": raw_error[:1000],
+            "created_at": str(getattr(meta, "created_at", "") or ""),
+            "finished_at": str(
+                getattr(meta, "finished_at", "")
+                or getattr(meta, "updated_at", "")
+                or ""
+            ),
+        }
+
+    async def _fetch_one(
+        self, tid: str, *, wait_s: float, limit: int
+    ) -> dict[str, Any]:
+        if wait_s > 0.0 and self._wait_task_callback is not None:
+            try:
+                waited = self._wait_task_callback(tid, wait_s)
+                if asyncio.iscoroutine(waited):
+                    await waited
+            except Exception as exc:
+                return {"ok": False, "task_id": tid, "error": f"Wait failed: {exc}"}
+        try:
+            meta = self._get_task_callback(tid)  # type: ignore[misc]
+        except Exception as exc:
+            return {"ok": False, "task_id": tid, "error": f"Lookup failed: {exc}"}
+        if meta is None:
+            return {"ok": False, "task_id": tid, "error": f"Task '{tid}' not found."}
+        return self._serialize_task_meta(tid, meta, limit=limit)
 
     async def execute(
         self,
-        task_id: str,
+        task_id: str = "",
+        task_ids: list[str] | None = None,
         wait_seconds: float = 0.0,
         max_chars: int = 4000,
         **kwargs: Any,
@@ -407,12 +472,8 @@ class GetTaskResultTool(FunctionTool):
             return json.dumps(
                 {"ok": False, "error": "get_task_result callback not configured"}
             )
-        tid = str(task_id or "").strip()
-        if not tid:
-            return json.dumps({"ok": False, "error": "task_id cannot be empty"})
-
         try:
-            wait_s = max(0.0, min(30.0, float(wait_seconds or 0.0)))
+            wait_s = max(0.0, min(60.0, float(wait_seconds or 0.0)))
         except (TypeError, ValueError):
             wait_s = 0.0
         try:
@@ -420,47 +481,35 @@ class GetTaskResultTool(FunctionTool):
         except (TypeError, ValueError):
             limit = 4000
 
-        if wait_s > 0.0 and self._wait_task_callback is not None:
-            try:
-                waited = self._wait_task_callback(tid, wait_s)
-                if asyncio.iscoroutine(waited):
-                    await waited
-            except Exception as exc:
-                return json.dumps(
-                    {"ok": False, "task_id": tid, "error": f"Wait failed: {exc}"}
+        if isinstance(task_ids, list) and task_ids:
+            clean_ids = [
+                str(item).strip() for item in task_ids[:16] if str(item or "").strip()
+            ]
+            if not clean_ids:
+                return json.dumps({"ok": False, "error": "task_ids cannot be empty"})
+            results = list(
+                await asyncio.gather(
+                    *(
+                        self._fetch_one(tid, wait_s=wait_s, limit=limit)
+                        for tid in clean_ids
+                    )
                 )
-
-        try:
-            meta = self._get_task_callback(tid)
-        except Exception as exc:
-            return json.dumps(
-                {"ok": False, "task_id": tid, "error": f"Lookup failed: {exc}"}
             )
-
-        if meta is None:
+            found = sum(1 for row in results if row.get("ok"))
             return json.dumps(
                 {
-                    "ok": False,
-                    "task_id": tid,
-                    "error": f"Task '{tid}' not found.",
-                }
+                    "ok": found == len(results),
+                    "total": len(results),
+                    "found": found,
+                    "tasks": results,
+                },
+                ensure_ascii=False,
             )
 
-        raw_result = redact_with_vault_secrets(str(getattr(meta, "result", "") or ""))
-        raw_error = redact_with_vault_secrets(str(getattr(meta, "error", "") or ""))
-        truncated = len(raw_result) > limit
-        payload = {
-            "ok": True,
-            "task_id": tid,
-            "label": str(getattr(meta, "label", "") or ""),
-            "profile": str(getattr(meta, "profile", "") or ""),
-            "status": str(getattr(meta, "status", "unknown") or "unknown"),
-            "result": raw_result[:limit],
-            "truncated": truncated,
-            "error": raw_error[:1000],
-            "created_at": str(getattr(meta, "created_at", "") or ""),
-            "finished_at": str(getattr(meta, "finished_at", "") or ""),
-        }
+        tid = str(task_id or "").strip()
+        if not tid:
+            return json.dumps({"ok": False, "error": "task_id cannot be empty"})
+        payload = await self._fetch_one(tid, wait_s=wait_s, limit=limit)
         return json.dumps(payload, ensure_ascii=False)
 
 

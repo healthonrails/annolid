@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Any, ClassVar, Mapping, Optional, Sequence
@@ -21,10 +22,12 @@ from .common import (
     _normalize_allowed_read_roots,
     _resolve_read_path,
     _resolve_write_path,
+    get_turn_tool_context,
 )
 from .function_base import FunctionTool
 
 MAX_DELEGATION_FILES = 32
+MAX_BATCH_DELEGATION_TASKS = 8
 
 
 def _validate_delegation_sandbox(raw_sandbox: str) -> str:
@@ -110,14 +113,60 @@ def _resolve_delegation_workspace(
         "write",
         "workspace",
     }:
-        return str(_resolve_write_path(str(candidate), allowed_dir=allowed_dir))
-    return str(
-        _resolve_read_path(
+        resolved = _resolve_write_path(str(candidate), allowed_dir=allowed_dir)
+    else:
+        resolved = _resolve_read_path(
             str(candidate),
             allowed_dir=allowed_dir,
             allowed_read_roots=allowed_read_roots,
         )
-    )
+    if not resolved.exists() or not resolved.is_dir():
+        raise ValueError(f"Workspace directory does not exist: {resolved}")
+    return str(resolved)
+
+
+def _compose_structured_handoff(
+    *,
+    task: str,
+    goal: str = "",
+    invariants: Sequence[str] = (),
+    acceptance_check: str = "",
+    validated_files: Sequence[str] = (),
+) -> str:
+    sections: list[str] = [str(task or "").strip()]
+    if str(goal or "").strip():
+        sections.append(f"Goal:\n{str(goal).strip()}")
+    clean_invariants = [str(x).strip() for x in (invariants or ()) if str(x).strip()]
+    if clean_invariants:
+        sections.append(
+            "Invariants:\n" + "\n".join(f"- {item}" for item in clean_invariants)
+        )
+    if str(acceptance_check or "").strip():
+        sections.append(f"Acceptance Check:\n{str(acceptance_check).strip()}")
+    if validated_files:
+        sections.append(
+            "Relevant workspace files:\n"
+            + "\n".join(f"- {path}" for path in validated_files)
+        )
+    return "\n\n".join(s for s in sections if s)
+
+
+def _collect_extra_read_dirs(
+    validated_files: Sequence[str], resolved_workspace: str
+) -> list[str]:
+    ws = Path(resolved_workspace).expanduser().resolve()
+    extra: list[str] = []
+    seen: set[str] = set()
+    for raw in validated_files or ():
+        p = Path(str(raw)).expanduser().resolve()
+        parent = p if p.is_dir() else p.parent
+        if _is_within_root(parent, ws):
+            continue
+        parent_str = str(parent)
+        if parent_str not in seen:
+            seen.add(parent_str)
+            extra.append(parent_str)
+    return extra
 
 
 class DelegateToAgentTool(FunctionTool):
@@ -126,6 +175,7 @@ class DelegateToAgentTool(FunctionTool):
     _ACTIONS: ClassVar[set[str]] = {
         "list_agents",
         "run",
+        "run_batch",
         "send",
         "poll",
         "list_sessions",
@@ -156,6 +206,12 @@ class DelegateToAgentTool(FunctionTool):
         self._origin_channel = channel
         self._origin_chat_id = chat_id
 
+    def _resolve_origin_context(self) -> tuple[str, str]:
+        turn_ctx = get_turn_tool_context()
+        if turn_ctx is not None:
+            return turn_ctx
+        return self._origin_channel, self._origin_chat_id
+
     @property
     def name(self) -> str:
         return "delegate_to_agent"
@@ -180,9 +236,47 @@ class DelegateToAgentTool(FunctionTool):
                     "type": "string",
                     "enum": sorted(self._ACTIONS),
                     "description": (
-                        "Action: 'run' (delegate a task; default), 'list_agents' (discover installed agents), "
+                        "Action: 'run' (delegate a task; default), 'run_batch' (run up to 8 independent "
+                        "read-only tasks in parallel), 'list_agents' (discover installed agents), "
                         "'poll', 'send', 'list_sessions', 'abort', or 'close'."
                     ),
+                },
+                "check_health": {
+                    "type": "boolean",
+                    "description": "When action='list_agents', also probe CLI version and auth env readiness.",
+                },
+                "tasks": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "description": (
+                        "List of task objects ({task, agent?, label?, model?, workspace?, files?, sandbox?}) "
+                        "for action='run_batch'."
+                    ),
+                },
+                "max_parallel": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 6,
+                    "description": "Maximum concurrent external agents for action='run_batch' (default 3).",
+                },
+                "goal": {
+                    "type": "string",
+                    "description": "Optional explicit outcome/goal for structured handoff.",
+                },
+                "invariants": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional constraints/invariants the delegated agent must preserve.",
+                },
+                "acceptance_check": {
+                    "type": "string",
+                    "description": "Optional verification command or acceptance check for the delegated agent.",
+                },
+                "max_output_chars": {
+                    "type": "integer",
+                    "minimum": 500,
+                    "maximum": 50000,
+                    "description": "Optional maximum characters to include in `reply` when wait=true.",
                 },
                 "agent": {
                     "type": "string",
@@ -257,6 +351,13 @@ class DelegateToAgentTool(FunctionTool):
         session_id: str = "",
         message: str = "",
         tail_messages: int = 6,
+        check_health: bool = False,
+        tasks: Optional[list[dict[str, Any]]] = None,
+        max_parallel: int = 3,
+        goal: str = "",
+        invariants: Optional[list[str]] = None,
+        acceptance_check: str = "",
+        max_output_chars: Optional[int] = None,
         **kwargs: Any,
     ) -> str:
         # Accept `provider` as a natural alias for `agent`.
@@ -274,7 +375,10 @@ class DelegateToAgentTool(FunctionTool):
             )
 
         if action_name == "list_agents":
-            agents = discover_external_agents(custom_configs=self._external_agents_cfg)
+            agents = discover_external_agents(
+                custom_configs=self._external_agents_cfg,
+                check_health=bool(check_health),
+            )
             available = [row["name"] for row in agents if row.get("available")]
             return json.dumps(
                 {
@@ -287,6 +391,85 @@ class DelegateToAgentTool(FunctionTool):
             )
 
         manager = self._manager or get_coding_harness_manager()
+
+        if action_name == "run_batch":
+            batch_items = list(tasks or [])
+            if not batch_items:
+                return json.dumps(
+                    {
+                        "ok": False,
+                        "error": "action='run_batch' requires a non-empty `tasks` array.",
+                    },
+                    ensure_ascii=False,
+                )
+            if len(batch_items) > MAX_BATCH_DELEGATION_TASKS:
+                return json.dumps(
+                    {
+                        "ok": False,
+                        "error": (
+                            f"Too many batch tasks ({len(batch_items)}); "
+                            f"maximum is {MAX_BATCH_DELEGATION_TASKS}."
+                        ),
+                    },
+                    ensure_ascii=False,
+                )
+            sem = asyncio.Semaphore(max(1, min(6, int(max_parallel or 3))))
+
+            async def _run_item(idx: int, item: Any) -> dict[str, Any]:
+                if not isinstance(item, Mapping):
+                    return {
+                        "index": idx,
+                        "ok": False,
+                        "error": "Each batch task must be a JSON object.",
+                    }
+                async with sem:
+                    raw_out = await self.execute(
+                        action="run",
+                        agent=str(
+                            item.get("agent") or item.get("provider") or agent or "auto"
+                        ),
+                        task=str(item.get("task") or ""),
+                        label=str(item.get("label") or f"batch-{idx + 1}"),
+                        model=str(item.get("model") or model or ""),
+                        workspace=str(item.get("workspace") or workspace or ""),
+                        files=item.get("files")
+                        if isinstance(item.get("files"), list)
+                        else files,
+                        sandbox=str(item.get("sandbox") or sandbox or "read-only"),
+                        wait=True,
+                        timeout_s=float(item.get("timeout_s") or timeout_s or 300.0),
+                        goal=str(item.get("goal") or ""),
+                        invariants=item.get("invariants")
+                        if isinstance(item.get("invariants"), list)
+                        else None,
+                        acceptance_check=str(item.get("acceptance_check") or ""),
+                        max_output_chars=max_output_chars or 8000,
+                    )
+                    try:
+                        parsed = json.loads(raw_out)
+                        if isinstance(parsed, dict):
+                            parsed["index"] = idx
+                            return parsed
+                    except ValueError:
+                        pass
+                    return {"index": idx, "ok": False, "error": raw_out}
+
+            batch_results = list(
+                await asyncio.gather(
+                    *(_run_item(i, item) for i, item in enumerate(batch_items))
+                )
+            )
+            succeeded = sum(1 for r in batch_results if r.get("ok"))
+            return json.dumps(
+                {
+                    "ok": succeeded == len(batch_results),
+                    "total": len(batch_results),
+                    "succeeded": succeeded,
+                    "failed": len(batch_results) - succeeded,
+                    "results": batch_results,
+                },
+                ensure_ascii=False,
+            )
 
         if action_name == "list_sessions":
             rows = []
@@ -340,7 +523,13 @@ class DelegateToAgentTool(FunctionTool):
                         ensure_ascii=False,
                     )
                 prev_meta = manager.get_session(sid)
-                expected_turns = (int(prev_meta.turn_count) + 1) if prev_meta else 1
+                expected_turns = (
+                    (int(prev_meta.turn_count) + int(prev_meta.pending_messages) + 1)
+                    if prev_meta
+                    else 1
+                )
+                if prev_meta is not None and wait:
+                    prev_meta.turn_timeout_s = max(30.0, float(timeout_s))
                 ok = await manager.send_message(sid, msg)
                 if not ok:
                     return json.dumps(
@@ -469,23 +658,32 @@ class DelegateToAgentTool(FunctionTool):
                 ensure_ascii=False,
             )
 
-        handoff_prompt = task_text
-        if validated_files:
-            file_lines = "\n".join(f"- {path}" for path in validated_files)
-            handoff_prompt = f"{task_text}\n\nRelevant workspace files:\n{file_lines}"
-
-        meta = await manager.start_session(
-            task=handoff_prompt,
-            label=label or None,
-            provider=canonical_agent,
-            model=str(model or "").strip() or None,
-            workspace=resolved_workspace,
-            sandbox=validated_sandbox,
-            origin_channel=self._origin_channel,
-            origin_chat_id=self._origin_chat_id,
-            external_agents=self._external_agents_cfg or None,
-            turn_timeout_s=max(30.0, float(timeout_s)) if wait else None,
+        handoff_prompt = _compose_structured_handoff(
+            task=task_text,
+            goal=goal,
+            invariants=invariants or (),
+            acceptance_check=acceptance_check,
+            validated_files=validated_files,
         )
+        extra_read_dirs = _collect_extra_read_dirs(validated_files, resolved_workspace)
+        origin_channel, origin_chat_id = self._resolve_origin_context()
+
+        try:
+            meta = await manager.start_session(
+                task=handoff_prompt,
+                label=label or None,
+                provider=canonical_agent,
+                model=str(model or "").strip() or None,
+                workspace=resolved_workspace,
+                sandbox=validated_sandbox,
+                origin_channel=origin_channel,
+                origin_chat_id=origin_chat_id,
+                external_agents=self._external_agents_cfg or None,
+                extra_read_dirs=extra_read_dirs,
+                turn_timeout_s=max(30.0, float(timeout_s)) if wait else None,
+            )
+        except RuntimeError as exc:
+            return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
 
         if wait:
             payload = await manager.wait_for_turn(
@@ -494,9 +692,18 @@ class DelegateToAgentTool(FunctionTool):
                 timeout_s=float(timeout_s),
             )
             payload["agent"] = payload.get("provider", meta.provider)
-            payload["reply"] = payload.get("last_response", "")
+            reply_text = str(payload.get("last_response") or "")
+            if max_output_chars is not None:
+                cap = max(500, min(50000, int(max_output_chars)))
+                if len(reply_text) > cap:
+                    payload["reply_truncated"] = True
+                    payload["original_reply_chars"] = len(reply_text)
+                    reply_text = reply_text[:cap]
+            payload["reply"] = reply_text
             payload["completed"] = bool(
-                payload.get("status") == "idle" and not payload.get("timed_out")
+                payload.get("status") == "idle"
+                and not payload.get("timed_out")
+                and not payload.get("aborted")
             )
             if payload.get("timed_out"):
                 payload["poll_hint"] = (
@@ -552,6 +759,12 @@ class CodingSessionStartTool(FunctionTool):
     def set_context(self, channel: str, chat_id: str) -> None:
         self._origin_channel = channel
         self._origin_chat_id = chat_id
+
+    def _resolve_origin_context(self) -> tuple[str, str]:
+        turn_ctx = get_turn_tool_context()
+        if turn_ctx is not None:
+            return turn_ctx
+        return self._origin_channel, self._origin_chat_id
 
     @property
     def name(self) -> str:
@@ -621,6 +834,12 @@ class CodingSessionStartTool(FunctionTool):
                 f"Error: Unknown external agent `{chosen_provider}`. Supported built-in agents: "
                 f"{supported} (or configure a custom agent under `tools.external_agents`)."
             )
+        turn_ctx = get_turn_tool_context()
+        origin_channel, origin_chat_id = (
+            turn_ctx
+            if turn_ctx is not None
+            else (self._origin_channel, self._origin_chat_id)
+        )
         start_kwargs: dict[str, Any] = {
             "task": task,
             "label": label or None,
@@ -628,8 +847,8 @@ class CodingSessionStartTool(FunctionTool):
             "model": str(model or "").strip() or None,
             "workspace": resolved_workspace,
             "sandbox": validated_sandbox,
-            "origin_channel": self._origin_channel,
-            "origin_chat_id": self._origin_chat_id,
+            "origin_channel": origin_channel,
+            "origin_chat_id": origin_chat_id,
         }
         if self._external_agents_cfg:
             start_kwargs["external_agents"] = self._external_agents_cfg

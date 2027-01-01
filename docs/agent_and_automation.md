@@ -210,9 +210,10 @@ Annolid Bot includes first-class chat slash commands and runtime controls inspir
 - **Interactive Tool Approval Policy (`/approve`) & Inline Approval Card**:
   - Destructive tool calls display a non-blocking inline `ToolApprovalCard` in the chat dock with **Approve Once**, **Approve for Session**, **Deny**, and **Deny with Note** (feeding optional user guidance directly back to the agent turn without freezing the GUI).
   - `/approve`, `/approve mode <ask|auto-safe|read-only>`, and `/approve revoke <tool|all>` control destructive-tool confirmation behavior live in the chat dock.
-- **Active Tasks & Swarm Tray + Background Subagent Results (`get_task_result`)**:
-  - Running swarms and background subagents appear in a compact auto-hiding tray above the composer with live elapsed times, **3D View** (for swarms), **Stop All**, and completion announcements in the chat status bar.
-  - Agents can retrieve full secret-scrubbed outputs from background subagents via `get_task_result` (optionally awaiting completion with `wait_seconds`) or inspect compact previews via `list_tasks`.
+- **Active Tasks & Swarm Tray + Background Subagent & Agent-to-Agent Delegation (`delegate_to_agent`, `get_task_result`, `run_swarm`)**:
+  - Running swarms, background subagents, and external coding agent sessions appear in the active-tasks snapshot with cooperative cancellation and completion announcements.
+  - Agents can fan out independent read-only investigations in parallel via `delegate_to_agent(action="run_batch", tasks=[...])`, probe external CLI readiness with `check_health=true`, pass structured handoffs (`goal`, `invariants`, `acceptance_check`, `files`), and await single or multiple background tasks in one call via `get_task_result(task_id=... | task_ids=[...], wait_seconds=...)`.
+  - Tool execution losslessly coerces common LLM argument quirks (such as optional `null` fields and stringified numbers/booleans/JSON collections), provides typo-aware parameter hints, preserves head+tail error markers on large JSON outputs, and isolates external CLI auth environment variables from unrelated host secrets.
 - **Empty-Canvas Handling, Deduplicated Prompts & Generated Media Canvas Auto-Load**:
   - When the Annolid canvas is empty (no image or video loaded), auto-snapshot ignores the blank canvas instead of attaching an empty screenshot, and `gui_context` explicitly reports `canvas_empty=true`.
   - System-prompt composition deduplicates workspace instructions (`AGENTS.md`), `MEMORY.md`, skills summaries, and identity headers between GUI prompts and `AgentContextBuilder`.

@@ -388,19 +388,32 @@ class AnnolidRunSandboxMixin:
             )
             for flag, _has_eq in flag_pairs
         )
+
+        def _check_all_write_positionals(candidates: Sequence[str]) -> None:
+            for item in candidates:
+                text = str(item or "").strip()
+                if not text:
+                    continue
+                if self._looks_like_path_token(text, base_dir=base_dir):
+                    check_candidate(text, write_target=True)
+
         if subcommand == "annotations":
             if sub_action in {"compact", "relabel"} and len(positional_args) >= 3:
                 check_candidate(positional_args[2], write_target=True)
+                _check_all_write_positionals(positional_args[3:])
             elif (
                 sub_action in {"materialize", "snapshot"}
                 and len(positional_args) >= 3
                 and not has_explicit_output_flag
             ):
                 check_candidate(positional_args[2], write_target=True)
+                _check_all_write_positionals(positional_args[3:])
             elif sub_action in {"restore", "split"} and len(positional_args) >= 4:
                 check_candidate(positional_args[3], write_target=True)
+                _check_all_write_positionals(positional_args[4:])
             elif sub_action == "merge" and len(positional_args) >= 5:
                 check_candidate(positional_args[4], write_target=True)
+                _check_all_write_positionals(positional_args[5:])
         elif subcommand == "doctor":
             doctor_mutates = any(
                 self._matches_specific_long_flag(flag, "--fix", has_eq=has_eq)
@@ -409,6 +422,7 @@ class AnnolidRunSandboxMixin:
             )
             if doctor_mutates and len(positional_args) >= 2:
                 check_candidate(positional_args[1], write_target=True)
+                _check_all_write_positionals(positional_args[2:])
         elif (
             subcommand == "import-pose"
             and len(positional_args) >= 2
@@ -425,6 +439,7 @@ class AnnolidRunSandboxMixin:
             and not has_explicit_output_flag
         ):
             check_candidate(positional_args[1], write_target=True)
+            _check_all_write_positionals(positional_args[2:])
 
     def _validate_subcommand_specific_boundaries(
         self,
@@ -636,7 +651,15 @@ class AnnolidRunSandboxMixin:
                     )
 
         if subcommand == "video-studio":
-            verb = str(tokens[1] if len(tokens) > 1 else "").strip().lower()
+            verb = (
+                str(
+                    non_flag[1]
+                    if len(non_flag) > 1
+                    else (tokens[1] if len(tokens) > 1 else "")
+                )
+                .strip()
+                .lower()
+            )
             bundle_raw = ""
             out_dir_raw = ""
             receipt_raw = ""

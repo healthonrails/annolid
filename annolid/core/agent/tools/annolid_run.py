@@ -77,7 +77,17 @@ class AnnolidRunTool(AnnolidRunSandboxMixin, AnnolidRunPolicyMixin, FunctionTool
         }
 
     async def execute(self, **kwargs: Any) -> str:
-        argv = self._normalize_argv(kwargs.get("command"), kwargs.get("argv"))
+        try:
+            argv = self._normalize_argv(kwargs.get("command"), kwargs.get("argv"))
+        except ValueError as exc:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "argv": [],
+                    "error": str(exc),
+                },
+                ensure_ascii=False,
+            )
         allow_mutation = bool(kwargs.get("allow_mutation", False))
         is_mutating = self._is_mutating(argv)
         if is_mutating and not allow_mutation:
@@ -100,7 +110,7 @@ class AnnolidRunTool(AnnolidRunSandboxMixin, AnnolidRunPolicyMixin, FunctionTool
             self._validate_argv_paths(
                 argv, working_dir=working_dir, allow_mutation=allow_mutation
             )
-        except PermissionError as exc:
+        except (PermissionError, ValueError) as exc:
             return json.dumps(
                 {
                     "ok": False,

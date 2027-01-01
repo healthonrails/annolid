@@ -195,6 +195,10 @@ class MemorySetTool(FunctionTool):
                 }
             )
 
+        key_text = " ".join(key_text.splitlines()).strip()
+        value_text = " ".join(value_text.splitlines()).strip()
+        note_text = " ".join(note_text.splitlines()).strip()
+
         if key_text and value_text:
             line = f"- {key_text}: {value_text}"
         elif note_text:
@@ -208,6 +212,9 @@ class MemorySetTool(FunctionTool):
             )
 
         secret_hits = detect_secret_categories(line)
+        redacted_line = redact_with_vault_secrets(line)
+        if not secret_hits and redacted_line != line:
+            secret_hits = ["vault_secret"]
         if secret_hits:
             return json.dumps(
                 {
@@ -222,7 +229,7 @@ class MemorySetTool(FunctionTool):
                     ),
                 }
             )
-        line = redact_with_vault_secrets(line)
+        line = redacted_line
 
         existing = self._memory.read_long_term().rstrip()
         if key_text and value_text:

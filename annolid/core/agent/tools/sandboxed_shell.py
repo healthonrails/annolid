@@ -134,7 +134,9 @@ class SandboxedExecTool(ExecTool):
             docker_memory_limit=str(getattr(cfg, "memory_limit", "512m") or ""),
             docker_cpus_limit=str(getattr(cfg, "cpus_limit", "1.0") or ""),
             docker_ipc_none=bool(getattr(cfg, "ipc_none", True)),
+            docker_init=bool(getattr(cfg, "init", True)),
             allow_host_fallback=bool(getattr(cfg, "allow_host_fallback", False)),
+            docker_probe_timeout=float(getattr(cfg, "docker_probe_timeout", 5.0)),
         )
 
     @property
@@ -183,7 +185,11 @@ class SandboxedExecTool(ExecTool):
         self, command: str, working_dir: str | None = None, **kwargs: Any
     ) -> str:
         cwd = self._resolve_effective_cwd(working_dir)
-        guard_error = self._guard_command(command, cwd)
+        guard_error = self._guard_command(
+            command,
+            cwd,
+            allow_container_tmp=bool(self.docker_tmpfs_tmp),
+        )
         if guard_error:
             return guard_error
         if not is_digest_pinned_container_image(self.container_image):

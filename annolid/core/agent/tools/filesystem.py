@@ -153,7 +153,7 @@ class EditFileTool(FunctionTool):
             "type": "object",
             "properties": {
                 "path": {"type": "string"},
-                "old_text": {"type": "string"},
+                "old_text": {"type": "string", "minLength": 1},
                 "new_text": {"type": "string"},
                 "replace_all": {"type": "boolean"},
             },
@@ -169,6 +169,8 @@ class EditFileTool(FunctionTool):
         **kwargs: Any,
     ) -> str:
         del kwargs
+        if not old_text:
+            return "Error: old_text cannot be empty."
         try:
             file_path = _resolve_write_path(path, allowed_dir=self._allowed_dir)
             if not file_path.exists():

@@ -274,13 +274,18 @@ def _register_workspace_and_vcs_tools(
             container_image_override=exec_container_image,
         )
     )
-    exec_sandbox_mode = (
-        str(getattr(exec_cfg, "sandbox_mode", "host") or "host").strip().lower()
+    explicit_sandbox_mode = (
+        str(getattr(exec_cfg, "sandbox_mode", "") or "").strip().lower()
     )
-    if not restrict_runtime_to_workspace and exec_sandbox_mode == "host":
+    host_sessions_allowed = (
+        not restrict_runtime_to_workspace
+        and explicit_sandbox_mode in {"", "host"}
+        and (exec_cfg is None or bool(getattr(exec_cfg, "allow_host_fallback", True)))
+    )
+    if host_sessions_allowed:
         # Managed shell sessions run directly on the host and cannot provide a
         # real filesystem/container sandbox. Do not expose them under
-        # workspace-only or container-sandboxed execution modes.
+        # workspace-only or strict Docker-only (allow_host_fallback=False) modes.
         register_tool(ExecStartTool(allowed_dir=allowed_dir))
         register_tool(ExecProcessTool())
     register_tool(WebSearchTool())

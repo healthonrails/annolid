@@ -6,12 +6,13 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from threading import Event as ThreadEvent
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from threading import Event as ThreadEvent, Lock as ThreadLock
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence
 
 from annolid.core.agent.external_agents import (
     canonicalize_external_agent_name,
     default_model_for_external_agent,
+    delete_external_session_id,
     pick_default_external_agent,
     run_external_agent_turn,
 )
@@ -24,6 +25,57 @@ HarnessAnnounceCallback = Callable[[str, str, str, str, str], Awaitable[None] | 
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+_MAX_ACTIVE_CODING_SESSIONS = 16
+_ACTIVE_CODING_LOCK = ThreadLock()
+_ACTIVE_CODING_SESSIONS: Dict[
+    str, tuple["CodingHarnessManager", "CodingHarnessSession"]
+] = {}
+
+
+def list_active_coding_sessions() -> List[Dict[str, Any]]:
+    """Return a snapshot of active/running external coding agent sessions."""
+    with _ACTIVE_CODING_LOCK:
+        items = list(_ACTIVE_CODING_SESSIONS.items())
+    rows: List[Dict[str, Any]] = []
+    for sid, (_mgr, meta) in items:
+        if meta.status not in {"running", "queued"} and meta.pending_messages <= 0:
+            continue
+        rows.append(
+            {
+                "session_id": sid,
+                "label": meta.label,
+                "provider": meta.provider,
+                "status": meta.status,
+                "sandbox": meta.sandbox,
+                "workspace": meta.workspace,
+                "turn_count": meta.turn_count,
+                "pending_messages": meta.pending_messages,
+                "updated_at": meta.updated_at,
+            }
+        )
+    return rows
+
+
+def cancel_active_coding_session(session_id: Optional[str] = None) -> List[str]:
+    """Cooperatively signal cancellation for one or all active coding harness sessions."""
+    target = str(session_id or "").strip()
+    with _ACTIVE_CODING_LOCK:
+        items = list(_ACTIVE_CODING_SESSIONS.items())
+    cancelled: List[str] = []
+    for sid, (_mgr, meta) in items:
+        if target and sid != target:
+            continue
+        if meta.status in {"closed"}:
+            continue
+        meta.abort_requested = True
+        if meta.active_cancel_event is not None:
+            meta.active_cancel_event.set()
+            cancelled.append(sid)
+        elif meta.status == "running" or meta.pending_messages > 0:
+            cancelled.append(sid)
+    return cancelled
 
 
 @dataclass
@@ -42,13 +94,17 @@ class CodingHarnessSession:
     last_error: str = ""
     last_response: str = ""
     turn_count: int = 0
+    aborted_turns: int = 0
     pending_messages: int = 0
     inbox: asyncio.Queue[Optional[str]] = field(default_factory=asyncio.Queue)
     worker_task: Optional[asyncio.Task[None]] = None
     close_requested: bool = False
+    abort_requested: bool = False
     active_cancel_event: Optional[ThreadEvent] = None
     external_agents: Dict[str, Any] = field(default_factory=dict)
+    extra_read_dirs: List[str] = field(default_factory=list)
     turn_timeout_s: float = 600.0
+    state_event: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 class CodingHarnessManager:
@@ -116,6 +172,7 @@ class CodingHarnessManager:
         origin_channel: str = "cli",
         origin_chat_id: str = "direct",
         external_agents: Optional[Dict[str, Any]] = None,
+        extra_read_dirs: Sequence[str] = (),
         turn_timeout_s: Optional[float] = None,
     ) -> CodingHarnessSession:
         prompt = str(task or "").strip()
@@ -131,6 +188,7 @@ class CodingHarnessManager:
             origin_channel=origin_channel,
             origin_chat_id=origin_chat_id,
             external_agents=external_agents,
+            extra_read_dirs=extra_read_dirs,
             turn_timeout_s=turn_timeout_s,
         )
         meta.pending_messages += 1
@@ -150,8 +208,18 @@ class CodingHarnessManager:
         origin_channel: str = "cli",
         origin_chat_id: str = "direct",
         external_agents: Optional[Dict[str, Any]] = None,
+        extra_read_dirs: Sequence[str] = (),
         turn_timeout_s: Optional[float] = None,
     ) -> CodingHarnessSession:
+        async with self._lock:
+            open_sessions = [
+                row for row in self._sessions.values() if row.status != "closed"
+            ]
+            if len(open_sessions) >= _MAX_ACTIVE_CODING_SESSIONS:
+                raise RuntimeError(
+                    f"Maximum active coding sessions ({_MAX_ACTIVE_CODING_SESSIONS}) reached. "
+                    "Close an existing session before starting a new one."
+                )
         workspace_path = str(Path(workspace or ".").expanduser().resolve())
         session_id = f"code_{uuid.uuid4().hex[:8]}"
         display_label = str(label or "ACP Session").strip() or "ACP Session"
@@ -177,11 +245,18 @@ class CodingHarnessManager:
             status="idle",
             pending_messages=0,
             external_agents=dict(external_agents or {}),
+            extra_read_dirs=[
+                str(Path(d).expanduser().resolve())
+                for d in (extra_read_dirs or ())
+                if str(d or "").strip()
+            ],
             turn_timeout_s=resolved_timeout,
         )
         meta.worker_task = asyncio.create_task(self._run_session(meta))
         async with self._lock:
             self._sessions[session_id] = meta
+        with _ACTIVE_CODING_LOCK:
+            _ACTIVE_CODING_SESSIONS[session_id] = (self, meta)
         self._persist_meta(meta)
         return meta
 
@@ -217,6 +292,10 @@ class CodingHarnessManager:
             f"provider: {meta.provider}, sandbox: {meta.sandbox})."
         )
 
+    @staticmethod
+    def _notify_state(meta: CodingHarnessSession) -> None:
+        meta.state_event.set()
+
     async def wait_for_turn(
         self,
         session_id: str,
@@ -224,8 +303,10 @@ class CodingHarnessManager:
         min_turns: int = 1,
         timeout_s: float = 300.0,
     ) -> Dict[str, Any]:
-        """Wait until a coding harness session finishes the active turn or hits timeout."""
+        """Wait until a coding harness session finishes, aborts, closes, or hits timeout."""
         deadline = asyncio.get_running_loop().time() + max(0.5, float(timeout_s))
+        initial_meta = self.get_session(session_id)
+        initial_aborts = initial_meta.aborted_turns if initial_meta is not None else 0
         while True:
             meta = self.get_session(session_id)
             if meta is None:
@@ -234,19 +315,36 @@ class CodingHarnessManager:
                     "error": "session_not_found",
                     "session_id": session_id,
                 }
+            meta.state_event.clear()
+            if meta.status == "closed":
+                payload = await self.poll(session_id, tail_messages=6)
+                if meta.turn_count < int(min_turns):
+                    payload["aborted"] = True
+                return payload
+            if meta.aborted_turns > initial_aborts and meta.status == "idle":
+                payload = await self.poll(session_id, tail_messages=6)
+                payload["aborted"] = True
+                return payload
             if meta.status == "error" and meta.pending_messages == 0:
                 return await self.poll(session_id, tail_messages=6)
             if (
-                meta.status in {"idle", "closed"}
+                meta.status == "idle"
                 and meta.pending_messages == 0
                 and meta.turn_count >= int(min_turns)
             ):
                 return await self.poll(session_id, tail_messages=6)
-            if asyncio.get_running_loop().time() >= deadline:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
                 payload = await self.poll(session_id, tail_messages=6)
                 payload["timed_out"] = True
                 return payload
-            await asyncio.sleep(0.05)
+            try:
+                await asyncio.wait_for(
+                    meta.state_event.wait(),
+                    timeout=min(0.25, remaining),
+                )
+            except asyncio.TimeoutError:
+                continue
 
     async def send_message(self, session_id: str, message: str) -> bool:
         msg = str(message or "").strip()
@@ -300,34 +398,70 @@ class CodingHarnessManager:
             "tail_messages": tail,
         }
 
+    @staticmethod
+    def _drain_pending_messages(meta: CodingHarnessSession) -> int:
+        drained = 0
+        while True:
+            try:
+                item = meta.inbox.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if item is None:
+                # Re-queue close sentinel so worker exits cleanly.
+                meta.inbox.put_nowait(None)
+                break
+            drained += 1
+        meta.pending_messages = max(0, meta.pending_messages - drained)
+        return drained
+
     async def close(self, session_id: str) -> bool:
         meta = self.get_session(session_id)
         if meta is None:
             return False
         meta.close_requested = True
+        self._drain_pending_messages(meta)
         if meta.active_cancel_event is not None:
             meta.active_cancel_event.set()
         meta.updated_at = _now_iso()
         self._persist_meta(meta)
         await meta.inbox.put(None)
+        self._notify_state(meta)
         return True
 
     async def abort(self, session_id: str) -> bool:
         meta = self.get_session(session_id)
-        if meta is None or meta.active_cancel_event is None:
+        if meta is None:
             return False
-        meta.active_cancel_event.set()
+        drained = self._drain_pending_messages(meta)
+        has_active = meta.active_cancel_event is not None
+        if not has_active and drained == 0 and meta.status != "running":
+            return False
+        meta.abort_requested = True
+        if meta.active_cancel_event is not None:
+            meta.active_cancel_event.set()
+        elif drained > 0:
+            meta.aborted_turns += 1
         meta.updated_at = _now_iso()
         self._persist_meta(meta)
+        self._notify_state(meta)
         return True
 
     async def _run_session(self, meta: CodingHarnessSession) -> None:
         while True:
             message = await meta.inbox.get()
-            if message is None:
+            if message is None or meta.close_requested:
                 meta.status = "closed"
+                meta.pending_messages = 0
                 meta.updated_at = _now_iso()
                 self._persist_meta(meta)
+                self._notify_state(meta)
+                with _ACTIVE_CODING_LOCK:
+                    _ACTIVE_CODING_SESSIONS.pop(meta.session_id, None)
+                delete_external_session_id(
+                    agent=meta.provider,
+                    session_id=self._provider_session_id(meta.session_id),
+                    workdir=meta.workspace,
+                )
                 async with self._lock:
                     closed_ids = [
                         sid
@@ -340,6 +474,14 @@ class CodingHarnessManager:
                 return
 
             meta.pending_messages = max(0, meta.pending_messages - 1)
+            if meta.abort_requested:
+                meta.abort_requested = False
+                meta.aborted_turns += 1
+                meta.status = "idle"
+                meta.updated_at = _now_iso()
+                self._persist_meta(meta)
+                self._notify_state(meta)
+                continue
             meta.status = "running"
             meta.updated_at = _now_iso()
             self._append_transcript(meta.session_id, role="user", content=message)
@@ -390,6 +532,12 @@ class CodingHarnessManager:
                     or accepts_kwargs
                 ):
                     invoke_kwargs["workdir"] = meta.workspace
+                if meta.extra_read_dirs and (
+                    signature is None
+                    or "extra_read_dirs" in signature.parameters
+                    or accepts_kwargs
+                ):
+                    invoke_kwargs["extra_read_dirs"] = list(meta.extra_read_dirs)
                 if (
                     signature is None
                     or "cancel_event" in signature.parameters
@@ -409,7 +557,9 @@ class CodingHarnessManager:
                 )
                 await self._announce(meta, meta.last_response)
             except Exception as exc:
-                if cancel_event.is_set():
+                if cancel_event.is_set() or meta.abort_requested:
+                    meta.abort_requested = False
+                    meta.aborted_turns += 1
                     meta.status = "idle"
                     meta.last_error = ""
                     meta.last_response = ""
@@ -422,6 +572,7 @@ class CodingHarnessManager:
                 meta.active_cancel_event = None
                 meta.updated_at = _now_iso()
                 self._persist_meta(meta)
+                self._notify_state(meta)
 
     async def _announce(self, meta: CodingHarnessSession, text: str) -> None:
         if self._announce_callback is None:
@@ -462,6 +613,26 @@ class CodingHarnessManager:
             },
         )
 
+    def cleanup_orphaned_sync(self) -> int:
+        """Signal cancellation on active sessions and release global tracking on loop swap."""
+        cleaned = 0
+        for sid, meta in list(self._sessions.items()):
+            meta.close_requested = True
+            meta.abort_requested = True
+            if meta.active_cancel_event is not None:
+                meta.active_cancel_event.set()
+            if meta.status != "closed":
+                meta.status = "closed"
+                cleaned += 1
+            with _ACTIVE_CODING_LOCK:
+                _ACTIVE_CODING_SESSIONS.pop(sid, None)
+            delete_external_session_id(
+                agent=meta.provider,
+                session_id=self._provider_session_id(sid),
+                workdir=meta.workspace,
+            )
+        return cleaned
+
     @staticmethod
     def _provider_session_id(session_id: str) -> str:
         return f"acp:{session_id}"
@@ -498,6 +669,8 @@ def get_coding_harness_manager() -> CodingHarnessManager:
         and loop_id is not None
         and _HARNESS_MANAGER_LOOP_ID != loop_id
     ):
+        if _HARNESS_MANAGER is not None:
+            _HARNESS_MANAGER.cleanup_orphaned_sync()
         _HARNESS_MANAGER = CodingHarnessManager()
         _HARNESS_MANAGER_LOOP_ID = loop_id
     return _HARNESS_MANAGER

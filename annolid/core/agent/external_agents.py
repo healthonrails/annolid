@@ -19,11 +19,13 @@ from annolid.core.agent.providers.codex_cli_provider import (
     DEFAULT_CODEX_CLI_SANDBOX,
     _communicate_with_cancel,
     _normalize_sandbox,
+    _terminate_process_tree,
 )
 from annolid.utils.atomic_io import atomic_write_json
 from annolid.utils.logger import logger
 
 MAX_EXTERNAL_AGENT_OUTPUT_BYTES = 2 * 1024 * 1024
+_MAX_PERSISTED_EXTERNAL_SESSIONS = 256
 _SESSION_STATE_LOCK = Lock()
 
 
@@ -293,10 +295,88 @@ def _override_for_agent(
     }
 
 
+_AGENT_AUTH_ENV_ALLOWLIST: dict[str, tuple[str, ...]] = {
+    "codex_cli": ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_ORG_ID", "CODEX_"),
+    "claude_code": (
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_",
+    ),
+    "gemini_cli": (
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GOOGLE_CLOUD_PROJECT",
+        "GOOGLE_GENAI_USE_VERTEXAI",
+    ),
+    "antigravity": (
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "ANTIGRAVITY_LS_ADDRESS",
+        "ANTIGRAVITY_CSRF_TOKEN",
+    ),
+    "opencode": (
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "OPENCODE_",
+    ),
+}
+
+
+def _build_scoped_external_agent_env(
+    *,
+    agent: str,
+    env_extra: Mapping[str, str] | None = None,
+    override: Mapping[str, Any] | None = None,
+) -> dict[str, str]:
+    """Sanitize host env while preserving only the target agent's own auth env vars."""
+    from annolid.core.agent.tools.shell_guard import build_sanitized_env
+
+    env = build_sanitized_env(base_env=os.environ)
+    allow_patterns: list[str] = list(_AGENT_AUTH_ENV_ALLOWLIST.get(agent, ()))
+    if isinstance(override, Mapping):
+        custom_allow = override.get("env_allowlist")
+        if isinstance(custom_allow, (list, tuple)):
+            allow_patterns.extend(
+                str(item).strip().upper() for item in custom_allow if str(item).strip()
+            )
+    if allow_patterns:
+        for key, val in os.environ.items():
+            upper = key.upper()
+            for pat in allow_patterns:
+                if (pat.endswith("_") and upper.startswith(pat)) or upper == pat:
+                    env[key] = val
+                    break
+    if env_extra:
+        env.update({str(k): str(v) for k, v in env_extra.items()})
+    return env
+
+
+def _probe_cli_version(executable: str, timeout_s: float = 2.0) -> str:
+    if not executable:
+        return ""
+    try:
+        proc = subprocess.run(  # noqa: S603 - pinned resolved executable, shell=False
+            [executable, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+        out = (proc.stdout or proc.stderr or "").strip().splitlines()
+        return out[0][:120] if out else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
 def discover_external_agents(
     *,
     custom_configs: Mapping[str, Any] | None = None,
     preferred_order: Sequence[str] | None = None,
+    check_health: bool = False,
 ) -> list[dict[str, Any]]:
     """Inspect all built-in and configured external coding agents on this machine."""
     order: list[str] = []
@@ -324,6 +404,16 @@ def discover_external_agents(
         explicit_cli = str(
             override.get("cli_path") or override.get("command") or ""
         ).strip()
+        auth_patterns = _AGENT_AUTH_ENV_ALLOWLIST.get(name, ())
+        auth_env_present = [
+            k
+            for k in os.environ
+            if any(
+                (p.endswith("_") and k.upper().startswith(p)) or k.upper() == p
+                for p in auth_patterns
+            )
+            and str(os.environ.get(k) or "").strip()
+        ]
         if spec is not None:
             exe = _resolve_executable(
                 spec.executable_candidates, explicit_path=explicit_cli
@@ -333,46 +423,49 @@ def discover_external_agents(
             if name == "antigravity" and not available and ls_url:
                 transport = "conversation_service"
                 available = True
-            rows.append(
-                {
-                    "name": spec.name,
-                    "display_name": spec.display_name,
-                    "aliases": list(spec.aliases),
-                    "available": available,
-                    "transport": transport or "unavailable",
-                    "executable": exe,
-                    "endpoint": (ls_url if transport == "conversation_service" else ""),
-                    "default_model": str(
-                        override.get("default_model") or spec.default_model
-                    ),
-                    "supports_resume": spec.supports_resume,
-                    "sandbox_modes": list(spec.sandbox_modes),
-                    "description": spec.description,
-                    "install_hint": "" if available else spec.install_hint,
-                }
-            )
+            row: dict[str, Any] = {
+                "name": spec.name,
+                "display_name": spec.display_name,
+                "aliases": list(spec.aliases),
+                "available": available,
+                "transport": transport or "unavailable",
+                "executable": exe,
+                "endpoint": (ls_url if transport == "conversation_service" else ""),
+                "default_model": str(
+                    override.get("default_model") or spec.default_model
+                ),
+                "supports_resume": spec.supports_resume,
+                "sandbox_modes": list(spec.sandbox_modes),
+                "description": spec.description,
+                "install_hint": "" if available else spec.install_hint,
+            }
+            if check_health:
+                row["version"] = _probe_cli_version(exe) if (available and exe) else ""
+                row["auth_env_configured"] = bool(auth_env_present)
+            rows.append(row)
         else:
             exe = _resolve_executable((), explicit_path=explicit_cli or name)
-            rows.append(
-                {
-                    "name": name,
-                    "display_name": f"Custom Agent ({name})",
-                    "aliases": [name],
-                    "available": bool(exe),
-                    "transport": "cli" if exe else "unavailable",
-                    "executable": exe,
-                    "endpoint": "",
-                    "default_model": str(override.get("default_model") or ""),
-                    "supports_resume": False,
-                    "sandbox_modes": ["read-only", "workspace-write"],
-                    "description": "User-configured external coding CLI agent.",
-                    "install_hint": (
-                        ""
-                        if exe
-                        else f"Configure `tools.external_agents.{name}.cli_path` or install `{name}` on PATH."
-                    ),
-                }
-            )
+            row = {
+                "name": name,
+                "display_name": f"Custom Agent ({name})",
+                "aliases": [name],
+                "available": bool(exe),
+                "transport": "cli" if exe else "unavailable",
+                "executable": exe,
+                "endpoint": "",
+                "default_model": str(override.get("default_model") or ""),
+                "supports_resume": False,
+                "sandbox_modes": ["read-only", "workspace-write"],
+                "description": "User-configured external coding CLI agent.",
+                "install_hint": (
+                    ""
+                    if exe
+                    else f"Configure `tools.external_agents.{name}.cli_path` or install `{name}` on PATH."
+                ),
+            }
+            if check_health:
+                row["version"] = _probe_cli_version(exe) if exe else ""
+            rows.append(row)
     return rows
 
 
@@ -424,11 +517,21 @@ def _save_external_session_id(
                 data = {}
         except Exception:
             data = {}
-        data[_session_key(agent, session_id, workdir)] = str(remote_id).strip()
+        key = _session_key(agent, session_id, workdir)
+        data.pop(key, None)
+        data[key] = str(remote_id).strip()
+        while len(data) > _MAX_PERSISTED_EXTERNAL_SESSIONS:
+            oldest_key = next(iter(data))
+            data.pop(oldest_key, None)
         try:
             atomic_write_json(session_file, data, mode=0o600)
         except Exception:
             logger.debug("Failed to persist external agent session mapping.")
+
+
+def delete_external_session_id(*, agent: str, session_id: str, workdir: str) -> None:
+    """Remove a persisted remote session ID mapping when a coding session closes."""
+    _delete_external_session_id(agent=agent, session_id=session_id, workdir=workdir)
 
 
 def _delete_external_session_id(*, agent: str, session_id: str, workdir: str) -> None:
@@ -516,7 +619,15 @@ def _parse_cli_json_response(stdout: str) -> tuple[str, str]:
             or obj.get("threadId")
             or ""
         ).strip()
-        for key in ("result", "response", "text", "output", "content", "message"):
+        for key in (
+            "result",
+            "response",
+            "text",
+            "output",
+            "content",
+            "message",
+            "part",
+        ):
             val = obj.get(key)
             if isinstance(val, str):
                 cleaned = val if preserve_whitespace else val.strip()
@@ -528,6 +639,9 @@ def _parse_cli_json_response(stdout: str) -> tuple[str, str]:
                 )
                 if nested_text:
                     return nested_text, remote_id or nested_id
+        structured = obj.get("structured_output")
+        if isinstance(structured, (dict, list)) and structured:
+            return json.dumps(structured, ensure_ascii=False), remote_id
         return "", remote_id
 
     try:
@@ -569,6 +683,26 @@ def _parse_cli_json_response(stdout: str) -> tuple[str, str]:
     return raw, found_sid
 
 
+def _extract_cli_json_error(stdout: str) -> str:
+    """Detect structured CLI error envelopes (Claude is_error / Antigravity ERROR) even on exit 0."""
+    raw = str(stdout or "").strip()
+    if not raw or not raw.startswith("{"):
+        return ""
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return ""
+    if not isinstance(parsed, Mapping):
+        return ""
+    status = str(parsed.get("status") or "").strip().upper()
+    if parsed.get("is_error") is True or status in {"ERROR", "FAILED"}:
+        detail = str(
+            parsed.get("error") or parsed.get("result") or parsed.get("message") or ""
+        ).strip()
+        return detail or "External agent reported an error."
+    return ""
+
+
 def _run_subprocess_argv(
     cmd: Sequence[str],
     *,
@@ -577,24 +711,19 @@ def _run_subprocess_argv(
     cancel_event: Optional[ThreadEvent],
     stdin_text: str = "",
     env_extra: Mapping[str, str] | None = None,
+    agent: str = "",
+    agent_label: str = "External agent",
+    override: Mapping[str, Any] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    from annolid.core.agent.tools.shell_guard import build_sanitized_env
-
-    env = build_sanitized_env(base_env=os.environ)
-    if env_extra:
-        env.update({str(k): str(v) for k, v in env_extra.items()})
+    env = _build_scoped_external_agent_env(
+        agent=agent,
+        env_extra=env_extra,
+        override=override,
+    )
     argv = [str(part) for part in cmd]
-    if cancel_event is None:
-        return subprocess.run(  # noqa: S603 - pinned resolved executable, shell=False
-            argv,
-            input=stdin_text or None,
-            text=True,
-            capture_output=True,
-            timeout=timeout_seconds,
-            check=False,
-            cwd=workdir,
-            env=env,
-        )
+    popen_kwargs: Dict[str, Any] = {}
+    if os.name == "posix":
+        popen_kwargs["start_new_session"] = True
     proc = subprocess.Popen(  # noqa: S603 - pinned resolved executable, shell=False
         argv,
         stdin=subprocess.PIPE,
@@ -603,6 +732,7 @@ def _run_subprocess_argv(
         text=True,
         cwd=workdir,
         env=env,
+        **popen_kwargs,
     )
     try:
         stdout, stderr = _communicate_with_cancel(
@@ -610,11 +740,17 @@ def _run_subprocess_argv(
             prompt=stdin_text,
             timeout_seconds=timeout_seconds,
             cancel_event=cancel_event,
+            agent_label=agent_label,
+            max_stdout_chars=MAX_EXTERNAL_AGENT_OUTPUT_BYTES,
+            max_stderr_chars=256 * 1024,
         )
     except Exception:
         if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=1.0)
+            _terminate_process_tree(proc, force=True)
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
         raise
     return subprocess.CompletedProcess(
         argv, proc.returncode, stdout=stdout, stderr=stderr
@@ -798,6 +934,7 @@ def _build_cli_command(
     timeout_seconds: float,
     remote_session_id: str,
     override: Mapping[str, Any],
+    extra_read_dirs: Sequence[str] = (),
 ) -> tuple[list[str], str]:
     """Build (argv, stdin_text) for a non-Codex external agent CLI."""
     extra_args = [
@@ -807,6 +944,13 @@ def _build_cli_command(
     ]
     args_template = [
         str(tok) for tok in (override.get("args_template") or []) if str(tok).strip()
+    ]
+    clean_extra_dirs = [
+        str(Path(d).expanduser().resolve())
+        for d in (extra_read_dirs or ())
+        if str(d or "").strip()
+        and str(Path(d).expanduser().resolve())
+        != str(Path(workdir).expanduser().resolve())
     ]
     if args_template:
         subs = {
@@ -833,6 +977,8 @@ def _build_cli_command(
             "--add-dir",
             workdir,
         ]
+        for extra_dir in clean_extra_dirs:
+            cmd.extend(["--add-dir", extra_dir])
         if sandbox == "workspace-write":
             cmd.append("--dangerously-skip-permissions")
         else:
@@ -846,6 +992,8 @@ def _build_cli_command(
 
     if agent == "claude_code":
         cmd = [executable, "-p", prompt, "--output-format", "json"]
+        for extra_dir in clean_extra_dirs:
+            cmd.extend(["--add-dir", extra_dir])
         if remote_session_id:
             cmd.extend(["--resume", remote_session_id])
         if sandbox == "workspace-write":
@@ -920,6 +1068,7 @@ def run_external_agent_turn(
     session_id: str = "",
     runtime: str = "acp",
     workdir: str = "",
+    extra_read_dirs: Sequence[str] = (),
     cancel_event: Optional[ThreadEvent] = None,
     max_tokens: int = 4096,
     timeout_s: Optional[float] = 600.0,
@@ -975,13 +1124,27 @@ def run_external_agent_turn(
         resolved_model = str(model or "").strip() or default_model_for_external_agent(
             "codex_cli", custom_configs=custom_configs
         )
+
+        def _deduped_codex_history() -> List[Dict[str, Any]]:
+            rows = list(
+                load_history_messages() if callable(load_history_messages) else []
+            )
+            if (
+                rows
+                and str(rows[-1].get("role") or "").strip().lower() == "user"
+                and str(rows[-1].get("content") or "").strip()
+                == str(prompt or "").strip()
+            ):
+                rows = rows[:-1]
+            return rows
+
         return run_codex_cli_chat(
             prompt=prompt,
             image_path=image_path,
             model=resolved_model,
             provider_name="codex_cli",
             settings=codex_settings,
-            load_history_messages=load_history_messages or (lambda: []),
+            load_history_messages=_deduped_codex_history,
             session_id=session_id,
             runtime=runtime or "acp",
             cancel_event=cancel_event,
@@ -1061,6 +1224,7 @@ def run_external_agent_turn(
         timeout_seconds=timeout_seconds,
         remote_session_id=remote_sid,
         override=override,
+        extra_read_dirs=extra_read_dirs,
     )
     completed = _run_subprocess_argv(
         cmd,
@@ -1069,6 +1233,9 @@ def run_external_agent_turn(
         cancel_event=cancel_event,
         stdin_text=stdin_text,
         env_extra=env_extra,
+        agent=agent,
+        agent_label=display_name,
+        override=override,
     )
 
     # If resuming an expired remote session failed, retry once fresh.
@@ -1093,6 +1260,7 @@ def run_external_agent_turn(
             timeout_seconds=timeout_seconds,
             remote_session_id="",
             override=override,
+            extra_read_dirs=extra_read_dirs,
         )
         completed = _run_subprocess_argv(
             cmd,
@@ -1101,6 +1269,9 @@ def run_external_agent_turn(
             cancel_event=cancel_event,
             stdin_text=stdin_text,
             env_extra=env_extra,
+            agent=agent,
+            agent_label=display_name,
+            override=override,
         )
 
     # If a built-in CLI rejects a cosmetic formatting/timeout flag across CLI versions,
@@ -1116,11 +1287,15 @@ def run_external_agent_turn(
                 cancel_event=cancel_event,
                 stdin_text=stdin_text,
                 env_extra=env_extra,
+                agent=agent,
+                agent_label=display_name,
+                override=override,
             )
 
     stdout_capped = str(completed.stdout or "")[:MAX_EXTERNAL_AGENT_OUTPUT_BYTES]
     stderr_capped = str(completed.stderr or "")[:65536]
     text, new_remote_sid = _parse_cli_json_response(stdout_capped)
+    json_error = _extract_cli_json_error(stdout_capped)
     if spec is not None and spec.supports_resume and session_id and new_remote_sid:
         _save_external_session_id(
             agent=agent,
@@ -1129,8 +1304,8 @@ def run_external_agent_turn(
             remote_id=new_remote_sid,
         )
 
-    if completed.returncode != 0:
-        detail = text or stderr_capped.strip() or stdout_capped.strip()
+    if completed.returncode != 0 or json_error:
+        detail = json_error or text or stderr_capped.strip() or stdout_capped.strip()
         if _UNRECOGNIZED_FLAG_RE.search(f"{stderr_capped}\n{stdout_capped}"):
             guidance = (
                 f" Tip: customize flags for `{agent}` via "
@@ -1153,6 +1328,7 @@ __all__ = [
     "ExternalAgentSpec",
     "canonicalize_external_agent_name",
     "default_model_for_external_agent",
+    "delete_external_session_id",
     "discover_external_agents",
     "is_allowed_external_agent",
     "pick_default_external_agent",

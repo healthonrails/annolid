@@ -75,7 +75,7 @@ def parse_swarm_roles(task: str, agents: Optional[Sequence[str]] = None) -> List
     if spec_match:
         parsed = _split_role_list(spec_match.group(1))
         if parsed:
-            return parsed
+            return parsed[:8]
 
     # 2. Explicit "agents: Role1, Role2" pattern next.
     agents_match = re.search(
@@ -86,7 +86,7 @@ def parse_swarm_roles(task: str, agents: Optional[Sequence[str]] = None) -> List
     if agents_match:
         parsed = _split_role_list(agents_match.group(1))
         if parsed:
-            return parsed
+            return parsed[:8]
 
     # 3. Generic parenthetical fallback: require >= 2 comma-separated
     #    (or x/& delimited) roles so notes like "Fix bug (urgent)" do not
@@ -99,7 +99,7 @@ def parse_swarm_roles(task: str, agents: Optional[Sequence[str]] = None) -> List
             continue
         parsed = _split_role_list(raw_roles)
         if len(parsed) >= 2:
-            return parsed
+            return parsed[:8]
 
     return list(DEFAULT_SWARM_ROLES)
 
@@ -516,6 +516,12 @@ class SubagentSwarmOrchestrator:
         if isinstance(automation_tool, AutomationSchedulerTool):
             automation_tool.set_context(resolved_channel, resolved_chat_id)
 
+        for ext_name in ("delegate_to_agent", "coding_session_start"):
+            ext_tool = tools.get(ext_name)
+            setter = getattr(ext_tool, "set_context", None)
+            if callable(setter):
+                setter(resolved_channel, resolved_chat_id)
+
     def wire_tools(
         self,
         *,
@@ -647,6 +653,7 @@ class SubagentSwarmOrchestrator:
                     strict_runtime_tool_guard=self._strict_runtime_tool_guard(),
                     tool_permission_context=perm_ctx,
                     tool_approval_callback=self._tool_approval_callback(),
+                    max_selected_tools=self._max_selected_tools(),
                 )
 
             return _create()
@@ -709,6 +716,8 @@ class SubagentSwarmOrchestrator:
             "coding_session_start",
             "coding_session_send",
             "coding_session_poll",
+            "coding_session_list",
+            "coding_session_abort",
             "coding_session_close",
         }
     )

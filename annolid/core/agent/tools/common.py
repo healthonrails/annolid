@@ -98,9 +98,12 @@ def _resolve_read_path(
     allowed_dir: Path | None = None,
     allowed_read_roots: Sequence[str | Path] | None = None,
 ) -> Path:
+    roots = _normalize_allowed_read_roots(allowed_dir, allowed_read_roots)
+    direct = Path(str(path or "").strip()).expanduser().resolve()
+    if roots and any(_is_within_root(direct, root) for root in roots):
+        return direct
     normalized_path = _normalize_workspace_alias_path(path)
     resolved = Path(normalized_path).expanduser().resolve()
-    roots = _normalize_allowed_read_roots(allowed_dir, allowed_read_roots)
     if roots and not any(_is_within_root(resolved, root) for root in roots):
         allowed = ", ".join(str(root) for root in roots)
         raise PermissionError(

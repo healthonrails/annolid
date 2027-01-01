@@ -220,13 +220,20 @@ class CronTool(FunctionTool):
         email_content: str | None,
         attachment_paths: list[str] | None,
     ) -> str:
-        normalized_email_to = (
-            str(email_to or "").strip() or self._default_email_recipient()
-        )
+        explicit_email_to = str(email_to or "").strip()
+        normalized_email_subject = str(email_subject or "").strip()
         normalized_email_content = str(email_content or "").strip()
         normalized_attachments = self._normalize_attachment_paths(attachment_paths)
         direct_email_requested = bool(
-            normalized_email_to or normalized_email_content or normalized_attachments
+            explicit_email_to
+            or normalized_email_subject
+            or normalized_email_content
+            or normalized_attachments
+        )
+        normalized_email_to = (
+            explicit_email_to or self._default_email_recipient()
+            if direct_email_requested
+            else ""
         )
         ctx_channel, ctx_chat_id = self._resolve_context()
         if not message and not direct_email_requested:

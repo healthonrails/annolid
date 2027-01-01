@@ -77,6 +77,7 @@ _CAPABILITY_GUI: Set[str] = {
     "gui_segment_track_video",
     "gui_correct_tracking_ndjson",
     "gui_label_behavior_segments",
+    "gui_describe_video_behavior",
     "gui_process_video_behaviors",
     "gui_score_aggression_bouts",
     "gui_behavior_catalog",
@@ -212,7 +213,7 @@ _CAPABILITY_PROFILE_MAP: Mapping[str, Set[str]] = {
 
 
 TOOL_GROUPS: Mapping[str, Set[str]] = {
-    "group:runtime": {"exec", "exec_start", "exec_process"},
+    "group:runtime": {"exec", "exec_start", "exec_process", "annolid_job_process"},
     "group:fs": {
         "read_file",
         "write_file",
@@ -316,6 +317,7 @@ TOOL_GROUPS: Mapping[str, Set[str]] = {
         "gui_verify_citations",
         "gui_generate_annolid_tutorial",
         "gui_self_update",
+        "gui_describe_video_behavior",
     },
     "group:automation": {
         "cron",
@@ -367,13 +369,16 @@ TOOL_GROUPS: Mapping[str, Set[str]] = {
         "admin_eval_run",
         "admin_update_run",
     },
-    "group:memory": {"memory_search", "memory_get"},
+    "group:memory": {"memory_search", "memory_get", "memory_set"},
     "group:training": {
         "annolid_dataset_inspect",
         "annolid_dataset_prepare",
+        "annolid_train_models",
+        "annolid_train_help",
         "annolid_train_start",
         "annolid_eval_start",
         "annolid_eval_report",
+        "annolid_job_process",
         "sim2real_workflow",
         "google_colab",
     },
@@ -445,7 +450,7 @@ def classify_destructive_tool_call(
     args = params if isinstance(params, dict) else {}
     if canonical in {"exec", "exec_start"}:
         return "Execute a shell command on this machine"
-    if canonical == "exec_process":
+    if canonical in {"exec_process", "annolid_job_process"}:
         action = str(args.get("action") or "").strip().lower()
         if action in {"write", "submit", "kill"}:
             return "Send input to or terminate a running background process"
@@ -483,18 +488,51 @@ def classify_destructive_tool_call(
         return None
     if canonical == "delegate_to_agent":
         action = str(args.get("action") or "run").strip().lower()
-        agent = str(args.get("agent") or "").strip().lower().replace("-", "_")
+        raw_agent = str(args.get("agent") or args.get("provider") or "").strip().lower()
+        agent = raw_agent.replace("-", "_")
+        is_unsandboxed_agent = agent in {"opencode", "open_code", "opencode_cli"}
         sandbox = str(args.get("sandbox") or "read-only").strip().lower()
         if action in {"", "run"} and (
-            agent == "opencode"
+            is_unsandboxed_agent
             or sandbox not in {"", "read-only", "read_only", "readonly"}
         ):
             return "Delegate a task to an external coding agent with workspace write access"
+        if action == "run_batch":
+            tasks = args.get("tasks")
+            if is_unsandboxed_agent or sandbox not in {
+                "",
+                "read-only",
+                "read_only",
+                "readonly",
+            }:
+                return "Delegate batch tasks to external coding agents with workspace write access"
+            if isinstance(tasks, list):
+                for item in tasks:
+                    if not isinstance(item, dict):
+                        continue
+                    item_agent = (
+                        str(item.get("agent") or item.get("provider") or "")
+                        .strip()
+                        .lower()
+                        .replace("-", "_")
+                    )
+                    item_sandbox = (
+                        str(item.get("sandbox") or sandbox or "read-only")
+                        .strip()
+                        .lower()
+                    )
+                    if item_agent in {
+                        "opencode",
+                        "open_code",
+                        "opencode_cli",
+                    } or item_sandbox not in {"", "read-only", "read_only", "readonly"}:
+                        return "Delegate batch tasks to external coding agents with workspace write access"
         return None
     if canonical == "coding_session_start":
-        agent = str(args.get("agent") or "").strip().lower().replace("-", "_")
+        raw_agent = str(args.get("agent") or args.get("provider") or "").strip().lower()
+        agent = raw_agent.replace("-", "_")
         sandbox = str(args.get("sandbox") or "read-only").strip().lower()
-        if agent == "opencode" or sandbox not in {
+        if agent in {"opencode", "open_code", "opencode_cli"} or sandbox not in {
             "",
             "read-only",
             "read_only",
@@ -504,6 +542,16 @@ def classify_destructive_tool_call(
         return None
     if canonical == "coding_session_send":
         return "Send a follow-up prompt to an active external coding agent session"
+    if canonical == "spawn":
+        runtime = str(args.get("runtime") or "subagent").strip().lower()
+        if runtime == "acp":
+            raw_agent = (
+                str(args.get("provider") or args.get("agent") or "").strip().lower()
+            )
+            agent = raw_agent.replace("-", "_")
+            if agent in {"opencode", "open_code", "opencode_cli"}:
+                return "Spawn an external ACP agent without native CLI read-only sandboxing"
+        return None
     if canonical == "clawhub_install_skill":
         return "Download and install an external skill package into the workspace"
     if canonical in {"email", "message"}:
@@ -657,6 +705,17 @@ CONCURRENCY_SAFE_READ_ONLY_TOOLS: frozenset[str] = frozenset(
         "calculator",
         "list_tasks",
         "get_task_result",
+        "coding_session_poll",
+        "coding_session_list",
+        "extract_pdf_text",
+        "open_pdf",
+        "ocr_status",
+        "bibtex_list_entries",
+        "diff_annotation_runs",
+        "annolid_train_models",
+        "annolid_train_help",
+        "clawhub_search_skills",
+        "perception_router",
     }
 )
 

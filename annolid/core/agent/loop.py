@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, suppress
 import os
 from annolid.utils.logger import logger
 import re
@@ -1148,6 +1148,18 @@ class AgentLoop(AgentToolExecutionMixin):
         self._memory_store.clear_session(session_id)
 
     async def close(self) -> None:
+        subagent_mgr = self._subagent_manager
+        if subagent_mgr is not None:
+            list_fn = getattr(subagent_mgr, "list_tasks", None)
+            cancel_fn = getattr(subagent_mgr, "cancel", None)
+            if callable(list_fn) and callable(cancel_fn):
+                for tid, meta in list((list_fn() or {}).items()):
+                    if str(getattr(meta, "status", "") or "").lower() in {
+                        "running",
+                        "queued",
+                    }:
+                        with suppress(Exception):
+                            cancel_fn(tid)
         provider = self._provider_impl
         self._provider_impl = None
         if provider is not None:
@@ -1464,13 +1476,23 @@ class AgentLoop(AgentToolExecutionMixin):
         return parse_swarm_roles(task, agents=agents)
 
     async def _create_swarm_manager_and_run(
-        self, task: str, max_turns: int = 8, agents: list[str] | None = None
+        self,
+        task: str,
+        max_turns: int = 8,
+        agents: list[str] | None = None,
+        *,
+        mode: str = "round_robin",
+        resolve_budget: bool = True,
+        cancel_event: Optional[Any] = None,
     ) -> str:
         return await self._subagent_orchestrator.create_swarm_manager_and_run(
             task,
             max_turns=max_turns,
             agents=agents,
             loop_factory=self._build_subagent_loop_factory(),
+            mode=mode,
+            resolve_budget=resolve_budget,
+            cancel_event=cancel_event,
         )
 
     def _build_default_llm_callable(
