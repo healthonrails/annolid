@@ -19,6 +19,7 @@ from annolid.utils.llm_provider_catalog import (
 
 
 _SETTINGS_DIR = Path.home() / ".annolid"
+_DEFAULT_SETTINGS_DIR = _SETTINGS_DIR
 _SETTINGS_FILE = _SETTINGS_DIR / "llm_settings.json"
 _GLOBAL_DOTENV_FILE = _SETTINGS_DIR / ".env"
 _SETTINGS_DIR_MODE = 0o700
@@ -92,6 +93,7 @@ _DEFAULT_MODEL_FALLBACKS: Dict[str, str] = {
     "antigravity_cli": ANTIGRAVITY_CLI_DEFAULT_MODEL,
     "openrouter": "openai/gpt-4o-mini",
     "gemini": "gemini-2.5-flash",
+    "xai": "grok-4",
 }
 
 _VALID_PROVIDER_KINDS = frozenset(
@@ -588,6 +590,178 @@ def _provider_api_key_env_names(spec: Dict[str, Any]) -> List[str]:
     return [str(k).strip() for k in (fallback or []) if str(k).strip()]
 
 
+def _resolve_agent_vault_dir() -> Path:
+    """Resolve the agent config/secret-store directory (~/.annolid), honoring test overrides."""
+    if _SETTINGS_DIR != _DEFAULT_SETTINGS_DIR:
+        return Path(_SETTINGS_DIR)
+    if _SETTINGS_FILE.parent != _DEFAULT_SETTINGS_DIR:
+        return _SETTINGS_FILE.parent
+    return Path.home() / ".annolid"
+
+
+def _camel_to_snake_segment(segment: str) -> str:
+    text = str(segment or "").strip()
+    if not text:
+        return ""
+    out: List[str] = []
+    for idx, ch in enumerate(text):
+        if ch.isupper() and idx > 0 and text[idx - 1] != "_":
+            out.append("_")
+        out.append(ch.lower())
+    return "".join(out)
+
+
+def _agent_vault_provider_candidates(provider: str) -> Tuple[str, ...]:
+    norm = str(provider or "").strip().lower()
+    if not norm:
+        return ()
+    alias_map: Dict[str, Tuple[str, ...]] = {
+        "xai": ("xai", "grok"),
+        "grok": ("grok", "xai"),
+        "gemini": ("gemini", "google"),
+        "google": ("google", "gemini"),
+        "openai_compat": ("openai_compat", "custom"),
+    }
+    return alias_map.get(norm, (norm,))
+
+
+def resolve_agent_vault_provider_defaults(
+    provider: str,
+    *,
+    vault_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Resolve provider credentials/base_url/headers from agent config + Secret Vault.
+
+    Reads ``config.json`` and (only when local secret refs exist for ``provider``)
+    ``agent_secrets.json`` using pure stdlib without mutating ``os.environ``.
+    """
+    candidates = _agent_vault_provider_candidates(provider)
+    if not candidates:
+        return {}
+
+    data_dir = Path(vault_dir) if vault_dir is not None else _resolve_agent_vault_dir()
+    config_path = data_dir / "config.json"
+    try:
+        if not config_path.exists():
+            return {}
+        raw = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+
+    providers_raw = raw.get("providers")
+    matched_block: Dict[str, Any] = {}
+    if isinstance(providers_raw, dict):
+        by_snake = {
+            _camel_to_snake_segment(str(k)): v
+            for k, v in providers_raw.items()
+            if isinstance(v, dict)
+        }
+        for cand in candidates:
+            candidate_block = by_snake.get(cand)
+            if isinstance(candidate_block, dict):
+                matched_block = candidate_block
+                break
+
+    api_key = str(
+        matched_block.get("api_key") or matched_block.get("apiKey") or ""
+    ).strip()
+    base_url = str(
+        matched_block.get("api_base")
+        or matched_block.get("apiBase")
+        or matched_block.get("base_url")
+        or matched_block.get("baseUrl")
+        or ""
+    ).strip()
+    extra_headers: Dict[str, str] = {}
+    raw_headers = (
+        matched_block.get("extra_headers") or matched_block.get("extraHeaders") or {}
+    )
+    if isinstance(raw_headers, dict):
+        for h_key, h_val in raw_headers.items():
+            hk = str(h_key or "").strip()
+            hv = str(h_val or "").strip()
+            if hk and hv:
+                extra_headers[hk] = hv
+
+    # Resolve any secrets.refs targeting providers.<candidate>.*
+    secrets_raw = raw.get("secrets")
+    refs_raw = secrets_raw.get("refs") if isinstance(secrets_raw, dict) else None
+    if isinstance(refs_raw, dict) and refs_raw:
+        candidate_set = set(candidates)
+        matching_refs: List[Tuple[List[str], Dict[str, Any]]] = []
+        needs_local_store = False
+        for ref_path, ref_spec in refs_raw.items():
+            if not isinstance(ref_spec, dict):
+                continue
+            parts = [p for p in str(ref_path or "").split(".") if p]
+            if len(parts) < 3:
+                continue
+            if _camel_to_snake_segment(parts[0]) != "providers":
+                continue
+            if _camel_to_snake_segment(parts[1]) not in candidate_set:
+                continue
+            src = str(ref_spec.get("source") or "env").strip().lower() or "env"
+            if src in {"local", "store", "file"}:
+                needs_local_store = True
+            matching_refs.append((parts, ref_spec))
+
+        secret_store: Dict[str, str] = {}
+        if needs_local_store:
+            store_path = data_dir / "agent_secrets.json"
+            try:
+                if store_path.exists():
+                    loaded_store = json.loads(store_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded_store, dict):
+                        secret_store = {
+                            str(k): str(v)
+                            for k, v in loaded_store.items()
+                            if str(k or "").strip() and v is not None
+                        }
+            except (OSError, json.JSONDecodeError, TypeError, ValueError):
+                secret_store = {}
+
+        for parts, ref_spec in matching_refs:
+            src = str(ref_spec.get("source") or "env").strip().lower() or "env"
+            ref_name = str(
+                ref_spec.get("name")
+                or ref_spec.get("key")
+                or ref_spec.get("id")
+                or ref_spec.get("secret_name")
+                or ""
+            ).strip()
+            if not ref_name:
+                continue
+            resolved_val = ""
+            if src == "env":
+                if ref_name not in _SESSION_CLEARED_ENV_KEYS:
+                    resolved_val = str(os.getenv(ref_name) or "").strip()
+            elif src in {"local", "store", "file"}:
+                resolved_val = str(secret_store.get(ref_name) or "").strip()
+            if not resolved_val:
+                continue
+
+            field_key = _camel_to_snake_segment(parts[2])
+            if field_key == "api_key":
+                api_key = resolved_val
+            elif field_key in {"api_base", "base_url"}:
+                base_url = resolved_val
+            elif field_key == "extra_headers" and len(parts) >= 4:
+                header_name = ".".join(parts[3:]).strip()
+                if header_name:
+                    extra_headers[header_name] = resolved_val
+
+    result: Dict[str, Any] = {}
+    if api_key:
+        result["api_key"] = api_key
+    if base_url:
+        result["base_url"] = base_url
+    if extra_headers:
+        result["extra_headers"] = extra_headers
+    return result
+
+
 def _inject_env_defaults(
     settings: Dict[str, Any], provider: str, params: Dict[str, Any]
 ) -> Dict[str, Any]:
@@ -616,6 +790,15 @@ def _inject_env_defaults(
         openrouter_key = str(os.getenv("OPENROUTER_API_KEY") or "").strip()
         if openrouter_key:
             params["api_key"] = openrouter_key
+    if p_kind == "anthropic" and not params.get("api_key"):
+        env_key = str(os.getenv("ANTHROPIC_API_KEY") or "").strip()
+        if env_key:
+            params["api_key"] = env_key
+    if p_kind == "gemini" and not params.get("api_key"):
+        env_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+        if env_key:
+            params["api_key"] = env_key
+
     if p_kind in {
         "openai_compat",
         "openai_codex",
@@ -627,12 +810,37 @@ def _inject_env_defaults(
             value = str(os.getenv(env_base_url) or "").strip()
             if value:
                 params["base_url"] = value
-        if not params.get("base_url"):
-            default_base = str(spec.get("base_url_default") or "").strip()
-            if default_base:
-                params["base_url"] = default_base
-            elif p_kind == "gemini":
-                params["base_url"] = DEFAULT_GEMINI_OPENAI_BASE_URL
+
+    # Consult unified Agent Config + Secret Vault when api_key, explicit base_url,
+    # or extra_headers are missing from llm_settings.json and environment variables.
+    vault_defaults = resolve_agent_vault_provider_defaults(provider)
+    if vault_defaults:
+        if not params.get("api_key") and vault_defaults.get("api_key"):
+            params["api_key"] = str(vault_defaults["api_key"])
+        if not params.get("base_url") and vault_defaults.get("base_url"):
+            params["base_url"] = str(vault_defaults["base_url"])
+        vault_headers = vault_defaults.get("extra_headers")
+        if isinstance(vault_headers, dict) and vault_headers:
+            existing_headers = (
+                dict(params.get("extra_headers") or {})
+                if isinstance(params.get("extra_headers"), dict)
+                else {}
+            )
+            merged_headers = dict(vault_headers)
+            merged_headers.update(existing_headers)
+            params["extra_headers"] = merged_headers
+
+    if p_kind in {
+        "openai_compat",
+        "openai_codex",
+        "anthropic",
+        "gemini",
+    } and not params.get("base_url"):
+        default_base = str(spec.get("base_url_default") or "").strip()
+        if default_base:
+            params["base_url"] = default_base
+        elif p_kind == "gemini":
+            params["base_url"] = DEFAULT_GEMINI_OPENAI_BASE_URL
     if p_kind == "openai_codex":
         params["transport"] = _normalize_openai_codex_transport(
             params.get("transport"),
@@ -640,14 +848,6 @@ def _inject_env_defaults(
                 spec.get("transport_default") or _OPENAI_CODEX_DEFAULT_TRANSPORT
             ),
         )
-    if p_kind == "anthropic" and not params.get("api_key"):
-        env_key = str(os.getenv("ANTHROPIC_API_KEY") or "").strip()
-        if env_key:
-            params["api_key"] = env_key
-    if p_kind == "gemini" and not params.get("api_key"):
-        env_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
-        if env_key:
-            params["api_key"] = env_key
     return params
 
 
@@ -941,7 +1141,12 @@ def scrub_secrets_for_persistence(settings: Dict[str, Any]) -> Dict[str, Any]:
     return {}
 
 
-def has_provider_api_key(settings: Dict[str, Any], provider: str) -> bool:
+def has_provider_api_key(
+    settings: Dict[str, Any],
+    provider: str,
+    *,
+    include_agent_vault: bool = False,
+) -> bool:
     provider_key = str(provider or "").strip().lower()
     block = _provider_block(settings, provider_key)
     if isinstance(block, dict):
@@ -965,6 +1170,10 @@ def has_provider_api_key(settings: Dict[str, Any], provider: str) -> bool:
         base_url = str(block.get("base_url") or "").lower()
         if "openrouter" in base_url:
             return bool(str(os.getenv("OPENROUTER_API_KEY") or "").strip())
+    if include_agent_vault:
+        vault_defaults = resolve_agent_vault_provider_defaults(provider_key)
+        if str(vault_defaults.get("api_key") or "").strip():
+            return True
     return False
 
 
@@ -1297,6 +1506,7 @@ __all__ = [
     "provider_label",
     "remove_global_env_vars",
     "resolve_agent_runtime_config",
+    "resolve_agent_vault_provider_defaults",
     "resolve_llm_config",
     "save_llm_settings",
     "scrub_secrets_for_persistence",

@@ -9,6 +9,7 @@ from annolid.utils.llm_settings import normalize_reasoning_effort
 
 from ..tool_call_utils import normalize_tool_arguments
 from .base import LLMResponse, ToolCallRequest
+from .model_capabilities import resolve_model_capabilities
 
 NON_REASONING_EFFORT_PROVIDERS: frozenset[str] = frozenset(
     {
@@ -37,26 +38,50 @@ def apply_reasoning_effort(
     *,
     reasoning_effort: Any,
     provider_name: str,
+    model: str = "",
 ) -> str:
-    """Normalize and attach ``reasoning_effort`` to an OpenAI-compatible payload."""
+    """Normalize and attach model-compatible ``reasoning_effort`` to payload."""
     normalized = normalize_reasoning_effort(reasoning_effort)
-    if normalized and supports_reasoning_effort(provider_name):
-        payload["reasoning_effort"] = normalized
-        return normalized
-    return ""
+    if not normalized or not supports_reasoning_effort(provider_name):
+        return ""
+    if model:
+        caps = resolve_model_capabilities(provider=provider_name, model=model)
+        if caps.reasoning_mode in {"none", "always_on", "ollama_think"}:
+            return ""
+        if caps.reasoning_mode == "effort_xai_low_high":
+            if normalized in {"none"}:
+                return ""
+            mapped = "low" if normalized in {"minimal", "low"} else "high"
+            payload["reasoning_effort"] = mapped
+            return mapped
+    payload["reasoning_effort"] = normalized
+    return normalized
 
 
 def extract_openai_usage(usage_obj: Any) -> Dict[str, int]:
     """Normalize an OpenAI-compatible usage payload to an integer token dict."""
     if usage_obj is None:
         return {}
-    return {
+    out: Dict[str, int] = {
         "prompt_tokens": int(get_attr_or_key(usage_obj, "prompt_tokens", 0) or 0),
         "completion_tokens": int(
             get_attr_or_key(usage_obj, "completion_tokens", 0) or 0
         ),
         "total_tokens": int(get_attr_or_key(usage_obj, "total_tokens", 0) or 0),
     }
+    prompt_details = get_attr_or_key(usage_obj, "prompt_tokens_details", None)
+    if prompt_details is not None:
+        cached = int(get_attr_or_key(prompt_details, "cached_tokens", 0) or 0)
+        if cached > 0:
+            out["cached_tokens"] = cached
+    completion_details = get_attr_or_key(usage_obj, "completion_tokens_details", None)
+    if completion_details is not None:
+        reasoning_tokens = int(
+            get_attr_or_key(completion_details, "reasoning_tokens", 0) or 0
+        )
+        if reasoning_tokens > 0:
+            out["reasoning_tokens"] = reasoning_tokens
+    return out
 
 
 def accumulate_tool_call_deltas(
@@ -140,8 +165,10 @@ class OpenAIStreamAccumulator:
         first_choice = choices[0]
         delta = get_attr_or_key(first_choice, "delta", None)
         content = str(get_attr_or_key(delta, "content", "") or "")
-        # reasoning_content is sometimes in the delta for O1/O3 or DeepSeek
+        # reasoning_content is used by DeepSeek/xAI/vLLM; OpenRouter emits `reasoning`.
         reasoning = get_attr_or_key(delta, "reasoning_content", None)
+        if reasoning is None:
+            reasoning = get_attr_or_key(delta, "reasoning", None)
 
         if reasoning:
             if on_token is not None:

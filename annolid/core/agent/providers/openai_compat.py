@@ -19,7 +19,10 @@ from .call_runtime import (
     sanitize_provider_error,
     sanitize_tool_schemas,
 )
-from .model_capabilities import is_known_text_only_model
+from .model_capabilities import (
+    is_known_text_only_model,
+    resolve_model_capabilities,
+)
 from .openai_stream_utils import (
     apply_reasoning_effort,
     consume_openai_chat_stream,
@@ -153,6 +156,53 @@ class OpenAICompatResolved:
     api_key: str
     base_url: str
     reasoning_effort: str = ""
+    extra_headers: tuple[tuple[str, str], ...] = ()
+    session_id: str = ""
+
+
+def _extract_extra_headers(params: Dict[str, Any]) -> tuple[tuple[str, str], ...]:
+    raw = params.get("extra_headers")
+    if not isinstance(raw, dict):
+        return ()
+    return tuple(
+        (str(k).strip(), str(v).strip())
+        for k, v in sorted(raw.items())
+        if str(k).strip() and str(v or "").strip()
+    )
+
+
+def _normalize_request_model_name(provider_name: str, model: str) -> str:
+    text = str(model or "").strip()
+    if not text or "/" not in text:
+        return text
+    spec = find_by_name(provider_name)
+    if spec is None or spec.is_gateway:
+        return text
+    prefixes = [f"{spec.name}/"]
+    if spec.model_prefix:
+        prefixes.append(f"{spec.model_prefix}/")
+    for pfx in prefixes:
+        if text.lower().startswith(pfx.lower()):
+            return text[len(pfx) :]
+    return text
+
+
+def _should_retry_without_optional_param(exc: Exception, param_name: str) -> bool:
+    text = str(exc or "").lower()
+    if not text or param_name.lower() not in text:
+        return False
+    return any(
+        marker in text
+        for marker in (
+            "unsupported",
+            "unrecognized",
+            "unknown",
+            "not supported",
+            "not allowed",
+            "extra_forbidden",
+            "invalid_request_error",
+        )
+    )
 
 
 def resolve_openai_compat(config: LLMConfig) -> OpenAICompatResolved:
@@ -162,6 +212,8 @@ def resolve_openai_compat(config: LLMConfig) -> OpenAICompatResolved:
     api_key = str(params.get("api_key") or "").strip()
     base_url = str(params.get("base_url") or params.get("host") or "").strip()
     reasoning_effort = normalize_reasoning_effort(params.get("reasoning_effort"))
+    extra_headers = _extract_extra_headers(params)
+    session_id = str(params.get("session_id") or "").strip()
 
     gateway = find_gateway(
         provider_name=provider_name,
@@ -187,6 +239,8 @@ def resolve_openai_compat(config: LLMConfig) -> OpenAICompatResolved:
                 api_key=resolved_key,
                 base_url=base_url,
                 reasoning_effort=reasoning_effort,
+                extra_headers=extra_headers,
+                session_id=session_id,
             )
         else:
             raise ValueError(
@@ -237,6 +291,8 @@ def resolve_openai_compat(config: LLMConfig) -> OpenAICompatResolved:
         api_key=api_key,
         base_url=base_url,
         reasoning_effort=reasoning_effort,
+        extra_headers=extra_headers,
+        session_id=session_id,
     )
 
 
@@ -269,9 +325,17 @@ class OpenAICompatProvider(LLMProvider):
             raise ImportError(
                 "openai package is required for OpenAICompatProvider."
             ) from exc
+        headers = dict(self._resolved.extra_headers)
+        caps = resolve_model_capabilities(
+            provider=self._resolved.provider,
+            model=self._resolved.model,
+        )
+        if caps.supports_grok_conv_cache and self._resolved.session_id:
+            headers.setdefault("x-grok-conv-id", self._resolved.session_id)
         self._client = AsyncOpenAI(
             api_key=self._resolved.api_key,
             base_url=self._resolved.base_url,
+            default_headers=headers or None,
             # Retries are classified in LLMProvider.chat_with_retry so callers
             # get consistent bounds and Retry-After behavior across SDKs.
             max_retries=0,
@@ -326,29 +390,43 @@ class OpenAICompatProvider(LLMProvider):
     ) -> LLMResponse:
         client = self._ensure_client()
         try:
+            request_model = _normalize_request_model_name(
+                self._resolved.provider,
+                str(model or self._resolved.model),
+            )
+            caps = resolve_model_capabilities(
+                provider=self._resolved.provider,
+                model=request_model,
+            )
             payload: Dict[str, Any] = {
-                "model": model or self._resolved.model,
+                "model": request_model,
                 "messages": sanitize_openai_messages(list(messages)),
                 "max_tokens": int(max_tokens),
             }
-            if temperature is not None:
+            if temperature is not None and caps.supports_temperature:
                 payload["temperature"] = float(temperature)
             apply_reasoning_effort(
                 payload,
                 reasoning_effort=self._resolved.reasoning_effort,
                 provider_name=self._resolved.provider,
+                model=request_model,
             )
+            spec = find_by_name(self._resolved.provider) or find_by_model(request_model)
+            if spec is not None and spec.model_overrides:
+                lowered_model = request_model.lower()
+                for pattern, overrides in spec.model_overrides:
+                    if pattern in lowered_model:
+                        payload.update(dict(overrides))
+                        break
             if timeout_seconds is not None:
                 payload["timeout"] = float(timeout_seconds)
 
-            should_stream = bool(on_token) and not tools
+            should_stream = bool(on_token)
 
             if tools:
                 payload["tools"] = sanitize_tool_schemas(list(tools))
                 payload["tool_choice"] = "auto"
-                should_stream = False
 
-            request_model = str(model or self._resolved.model)
             request_messages = list(payload.get("messages") or [])
             model_cache_key = request_model.strip().lower()
             model_is_text_only = (
@@ -375,8 +453,22 @@ class OpenAICompatProvider(LLMProvider):
                     payload=payload,
                     should_stream=should_stream,
                     on_token=on_token,
+                    include_stream_usage=caps.supports_stream_usage,
                 )
             except Exception as exc:
+                if (
+                    "reasoning_effort" in payload
+                    and _should_retry_without_optional_param(exc, "reasoning_effort")
+                ):
+                    retry_payload = dict(payload)
+                    retry_payload.pop("reasoning_effort", None)
+                    return await self._send_payload(
+                        client=client,
+                        payload=retry_payload,
+                        should_stream=should_stream,
+                        on_token=on_token,
+                        include_stream_usage=caps.supports_stream_usage,
+                    )
                 request_messages = list(payload.get("messages") or [])
                 if not (
                     _should_retry_without_multimodal_content(
@@ -403,6 +495,7 @@ class OpenAICompatProvider(LLMProvider):
                     payload=retry_payload,
                     should_stream=should_stream,
                     on_token=on_token,
+                    include_stream_usage=caps.supports_stream_usage,
                 )
         except Exception as exc:
             return error_response_from_exception(
@@ -420,6 +513,7 @@ class OpenAICompatProvider(LLMProvider):
         payload: Dict[str, Any],
         should_stream: bool,
         on_token: Optional[Callable[[str], None]],
+        include_stream_usage: bool = False,
     ) -> LLMResponse:
         if not should_stream:
             completion = await client.chat.completions.create(**payload)
@@ -427,7 +521,19 @@ class OpenAICompatProvider(LLMProvider):
 
         stream_payload = dict(payload)
         stream_payload["stream"] = True
-        stream = await client.chat.completions.create(**stream_payload)
+        if include_stream_usage:
+            stream_payload["stream_options"] = {"include_usage": True}
+        try:
+            stream = await client.chat.completions.create(**stream_payload)
+        except Exception as exc:
+            if (
+                "stream_options" in stream_payload
+                and _should_retry_without_optional_param(exc, "stream_options")
+            ):
+                stream_payload.pop("stream_options", None)
+                stream = await client.chat.completions.create(**stream_payload)
+            else:
+                raise
         return await consume_openai_chat_stream(stream, on_token=on_token)
 
     async def close(self) -> None:
@@ -497,6 +603,8 @@ class OpenAICompatProvider(LLMProvider):
             content = ""
         finish_reason = str(self._get_value(choice, "finish_reason", "stop") or "stop")
         reasoning_content = self._get_value(message, "reasoning_content", None)
+        if reasoning_content is None:
+            reasoning_content = self._get_value(message, "reasoning", None)
         if (
             not str(content)
             and not tool_calls

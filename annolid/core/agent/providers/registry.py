@@ -166,7 +166,10 @@ PROVIDERS: Tuple[ProviderSpec, ...] = (
         keywords=("xai", "grok"),
         env_key="XAI_API_KEY",
         default_api_base="https://api.x.ai/v1",
-        model_prefix="xai",
+        detect_by_key_prefix="xai-",
+        detect_by_base_keyword="api.x.ai",
+        model_prefix="",
+        strip_model_prefix=True,
         skip_prefixes=("xai/", "openrouter/"),
     ),
     ProviderSpec(

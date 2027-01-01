@@ -1082,6 +1082,7 @@ def build_ollama_llm_callable(
                     logger=logger,
                 )
                 chunks: List[str] = []
+                thinking_chunks: List[str] = []
                 tool_calls_by_id: Dict[str, Dict[str, Any]] = {}
                 seen_signatures: set[str] = set()
                 done_reason = "stop"
@@ -1091,6 +1092,13 @@ def build_ollama_llm_callable(
                     done_reason = str(part.get("done_reason") or done_reason)
                     msg = part.get("message")
                     if isinstance(msg, dict):
+                        thinking = msg.get("thinking")
+                        if isinstance(thinking, str) and thinking:
+                            thinking_chunks.append(thinking)
+                            if callable(on_token):
+                                runtime_loop.call_soon_threadsafe(
+                                    _deliver_token, f"<think>{thinking}</think>"
+                                )
                         content = msg.get("content")
                         if isinstance(content, str) and content:
                             chunks.append(content)
@@ -1110,10 +1118,15 @@ def build_ollama_llm_callable(
                                 seen_signatures=seen_signatures,
                             )
                 content = "".join(chunks).strip()
+                reasoning_text = "".join(thinking_chunks).strip() or None
                 tool_calls = list(tool_calls_by_id.values())
                 return {
                     "done_reason": done_reason,
-                    "message": {"content": content, "tool_calls": tool_calls},
+                    "message": {
+                        "content": content,
+                        "thinking": reasoning_text,
+                        "tool_calls": tool_calls,
+                    },
                 }
             finally:
                 if not use_scoped_client:
@@ -1191,12 +1204,14 @@ def build_ollama_llm_callable(
                 )
                 if effective_tools is None:
                     ollama_mark_plain_mode(model_id)
+        msg_final = dict(response.get("message") or {})
+        reasoning_content = str(msg_final.get("thinking") or "").strip() or None
         return {
             "content": content,
             "tool_calls": tool_calls,
             "finish_reason": str(response.get("done_reason") or "stop"),
             "usage": {},
-            "reasoning_content": None,
+            "reasoning_content": reasoning_content,
         }
 
     return _call

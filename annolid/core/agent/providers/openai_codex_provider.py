@@ -7,6 +7,7 @@ from urllib.parse import urlparse, urlunparse
 from dataclasses import dataclass
 from typing import Any, AsyncGenerator, Callable, Dict, List, Optional, Sequence, Tuple
 
+from annolid.utils.llm_settings import normalize_reasoning_effort
 from annolid.utils.logger import logger
 
 from .base import (
@@ -26,6 +27,7 @@ class OpenAICodexResolved:
     base_url: str
     transport: str
     websocket_url: str
+    reasoning_effort: str = ""
 
 
 def resolve_openai_codex(config: Any) -> OpenAICodexResolved:
@@ -36,11 +38,13 @@ def resolve_openai_codex(config: Any) -> OpenAICodexResolved:
     websocket_url = _resolve_websocket_url(
         params.get("websocket_url"), base_url=base_url
     )
+    reasoning_effort = normalize_reasoning_effort(params.get("reasoning_effort"))
     return OpenAICodexResolved(
         model=model or "openai-codex/gpt-5.4",
         base_url=base_url,
         transport=transport,
         websocket_url=websocket_url,
+        reasoning_effort=reasoning_effort,
     )
 
 
@@ -115,6 +119,14 @@ class OpenAICodexProvider(LLMProvider):
             "tool_choice": "auto",
             "parallel_tool_calls": True,
         }
+        if (
+            self._resolved.reasoning_effort
+            and self._resolved.reasoning_effort != "none"
+        ):
+            body["reasoning"] = {
+                "effort": self._resolved.reasoning_effort,
+                "summary": "auto",
+            }
         if tools:
             body["tools"] = _convert_tools(tools)
 
@@ -490,7 +502,20 @@ def _split_tool_call_id(tool_call_id: Any) -> Tuple[str, Optional[str]]:
 
 
 def _prompt_cache_key(messages: Sequence[Dict[str, Any]]) -> str:
-    raw = json.dumps(list(messages), ensure_ascii=True, sort_keys=True)
+    """Derive a stable prefix cache key from system prompt + initial anchor turn."""
+    stable_prefix: List[Dict[str, Any]] = []
+    for msg in messages:
+        role = str(msg.get("role") or "")
+        if role == "system":
+            stable_prefix.append({"role": role, "content": msg.get("content")})
+        else:
+            # Include the first non-system message as conversation-root anchor so
+            # subsequent tool iterations and follow-up turns share the cache key.
+            stable_prefix.append({"role": role, "content": msg.get("content")})
+            break
+    raw = json.dumps(
+        stable_prefix or list(messages[:1]), ensure_ascii=True, sort_keys=True
+    )
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 

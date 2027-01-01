@@ -24,6 +24,7 @@ class ProviderRegistry:
         "antigravity_cli": ANTIGRAVITY_CLI_DEFAULT_MODEL,
         "openrouter": "openai/gpt-4o-mini",
         "gemini": "gemini-2.5-pro",
+        "xai": "grok-4",
     }
 
     def __init__(

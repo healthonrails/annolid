@@ -17,6 +17,7 @@ from .call_runtime import (
     sanitize_provider_error,
     sanitize_tool_schemas,
 )
+from .model_capabilities import resolve_model_capabilities
 from .openai_stream_utils import (
     apply_reasoning_effort,
     consume_openai_chat_stream,
@@ -175,9 +176,15 @@ class UnifiedLLMProvider(LLMProvider):
             raise ImportError(
                 "openai package is required for UnifiedLLMProvider."
             ) from exc
+        spec = self._provider_spec()
+        resolved_base = self.api_base or (
+            str(getattr(spec, "default_api_base", "") or "").strip() or None
+            if spec is not None
+            else None
+        )
         self._openai_client = AsyncOpenAI(
             api_key=self.api_key or "no-key",
-            base_url=self.api_base or None,
+            base_url=resolved_base,
             default_headers=(dict(self.extra_headers) if self.extra_headers else None),
             max_retries=0,
         )
@@ -429,6 +436,16 @@ class UnifiedLLMProvider(LLMProvider):
                 "completion_tokens": output_tokens,
                 "total_tokens": input_tokens + output_tokens,
             }
+            cache_read = int(
+                self._get_value(usage_obj, "cache_read_input_tokens", 0) or 0
+            )
+            if cache_read > 0:
+                usage["cached_tokens"] = cache_read
+            cache_create = int(
+                self._get_value(usage_obj, "cache_creation_input_tokens", 0) or 0
+            )
+            if cache_create > 0:
+                usage["cache_creation_tokens"] = cache_create
 
         return LLMResponse(
             content="".join(text_chunks),
@@ -452,29 +469,36 @@ class UnifiedLLMProvider(LLMProvider):
         on_token: Optional[Callable[[str], None]],
     ) -> LLMResponse:
         client = self._ensure_openai_client()
+        provider_name = self._resolved_provider_name(resolved_model)
+        caps = resolve_model_capabilities(
+            provider=provider_name,
+            model=resolved_model,
+        )
         payload: Dict[str, Any] = {
             "model": resolved_model,
             "messages": self._to_openai_messages(list(messages)),
             "max_tokens": int(max_tokens),
         }
-        if temperature is not None:
+        if temperature is not None and caps.supports_temperature:
             payload["temperature"] = float(temperature)
         apply_reasoning_effort(
             payload,
             reasoning_effort=self.reasoning_effort,
-            provider_name=self._resolved_provider_name(resolved_model),
+            provider_name=provider_name,
+            model=resolved_model,
         )
         if timeout_seconds is not None:
             payload["timeout"] = float(timeout_seconds)
         self._apply_model_overrides(resolved_model, payload)
-        should_stream = bool(on_token) and not tools
+        should_stream = bool(on_token)
         if tools:
             payload["tools"] = sanitize_tool_schemas(list(tools))
             payload["tool_choice"] = "auto"
-            should_stream = False
 
         if should_stream:
             payload["stream"] = True
+            if caps.supports_stream_usage:
+                payload["stream_options"] = {"include_usage": True}
             stream = await client.chat.completions.create(**payload)
             return await consume_openai_chat_stream(
                 stream,
@@ -484,6 +508,22 @@ class UnifiedLLMProvider(LLMProvider):
 
         completion = await client.chat.completions.create(**payload)
         return self._parse_response(completion)
+
+    @staticmethod
+    def _anthropic_thinking_budget(effort: str, max_tokens: int) -> Optional[int]:
+        budgets = {
+            "minimal": 1024,
+            "low": 2048,
+            "medium": 4096,
+            "high": 8192,
+            "xhigh": 16384,
+        }
+        target = budgets.get(str(effort or "").strip().lower())
+        if target is None:
+            return None
+        if max_tokens <= 1024:
+            return None
+        return min(target, max(1024, int(max_tokens) - 256))
 
     async def _chat_anthropic(
         self,
@@ -500,6 +540,15 @@ class UnifiedLLMProvider(LLMProvider):
         system_text, anthropic_messages = self._convert_messages_for_anthropic(messages)
         stripped_model = self._strip_known_model_prefix(resolved_model, "anthropic")
         stripped_model = self._strip_known_model_prefix(stripped_model, "claude")
+        caps = resolve_model_capabilities(
+            provider="anthropic",
+            model=stripped_model,
+        )
+        thinking_budget = (
+            self._anthropic_thinking_budget(self.reasoning_effort, int(max_tokens))
+            if caps.reasoning_mode == "anthropic_thinking"
+            else None
+        )
         payload: Dict[str, Any] = {
             "model": stripped_model,
             "messages": anthropic_messages,
@@ -507,7 +556,12 @@ class UnifiedLLMProvider(LLMProvider):
         }
         if system_text:
             payload["system"] = system_text
-        if temperature is not None:
+        if thinking_budget is not None:
+            payload["thinking"] = {
+                "type": "enabled",
+                "budget_tokens": thinking_budget,
+            }
+        elif temperature is not None:
             payload["temperature"] = float(temperature)
         if timeout_seconds is not None:
             payload["timeout"] = float(timeout_seconds)
