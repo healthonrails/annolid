@@ -168,9 +168,11 @@ Choose the workflow tab in the segmented mode bar:
 ### Recommended Settings for Clean Frame Inpainting
 
 1. **Prompt:** Describe what should appear in the edited area (or click a quick chip to seed it)—for example:
+
    ```text
    remove dark floor cable and blue tape, restore clean light bedding
    ```
+
 2. **Mask controls (Edit Mask card):**
    - **Expand (`2–8 px`):** Dilates the painted mask slightly so dark edges or shadows around cables/tethers are cleanly covered.
    - **Feather (`2–6 px`):** Softly blends the boundary transition.
