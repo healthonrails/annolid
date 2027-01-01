@@ -705,6 +705,22 @@ def test_dreamlite2_backend_all_modes_inpaint_composite_and_oom(
         def unload(self) -> None:
             unloaded.append(True)
 
+    class _FakeGenerator:
+        def __init__(self, device: str = "cpu") -> None:
+            self.device = device
+            self._seed = 0
+
+        def manual_seed(self, seed: int) -> _FakeGenerator:
+            self._seed = int(seed)
+            return self
+
+        def initial_seed(self) -> int:
+            return self._seed
+
+    fake_torch = ModuleType("torch")
+    fake_torch.Generator = _FakeGenerator
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
     backend = create_backend(variant="mobile", device="cpu", dtype="float32")
     backend._pipe = _FakePipe()
     backend._resolved_spec = get_variant_spec("mobile")
@@ -799,6 +815,8 @@ def test_dtype_resolution_and_missing_qwen35_guard(
     assert resolve_dreamlite2_dtype("auto", device="cpu") == "float32"
     assert resolve_dreamlite2_dtype("bf16", device="cpu") == "bfloat16"
 
+    monkeypatch.setitem(sys.modules, "diffusers", ModuleType("diffusers"))
+    monkeypatch.setitem(sys.modules, "safetensors", ModuleType("safetensors"))
     fake_transformers = ModuleType("transformers")
     monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
     be = DreamLite2Backend(variant="mobile", device="cpu", runtime="pytorch")

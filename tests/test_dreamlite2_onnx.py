@@ -11,9 +11,6 @@ import numpy as np
 from PIL import Image
 import pytest
 from qtpy import QtCore, QtWidgets
-from tokenizers import Tokenizer, models, pre_tokenizers
-import torch
-import transformers
 
 from annolid.engine.models.image_edit import ImageEditPlugin
 from annolid.gui.widgets.image_editing_widget import (
@@ -43,13 +40,6 @@ from annolid.image_editing.dreamlite2.onnx_pipeline import (
     build_flow_match_schedule,
     resolve_ort_providers,
 )
-from annolid.image_editing.dreamlite2.pipeline import DreamLite2MobilePipeline
-from annolid.image_editing.dreamlite2.pipeline_common import (
-    _configure_sampling_timesteps,
-    build_scheduler,
-)
-from annolid.image_editing.dreamlite2.taef2 import TAEF2Wrapper
-from annolid.image_editing.dreamlite2.transformer import DreamLite2Transformer2DModel
 from annolid.image_editing.errors import (
     BackendNotAvailableError,
     EditCancelledError,
@@ -58,15 +48,17 @@ from annolid.image_editing.errors import (
 from annolid.image_editing.types import ImageEditRequest
 
 
-def _make_mini_tokenizer(tmp_path: Path) -> transformers.PreTrainedTokenizerFast:
+def _make_mini_tokenizer(tmp_path: Path):
+    tokenizers = pytest.importorskip("tokenizers")
+    transformers = pytest.importorskip("transformers")
     vocab = {"<pad>": 0, "<unk>": 1, "<|im_start|>": 2, "<|im_end|>": 3}
     for (
         ch
     ) in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 \n:,.-()'\"":
         if ch not in vocab:
             vocab[ch] = len(vocab)
-    tok_raw = Tokenizer(models.BPE(vocab=vocab, merges=[]))
-    tok_raw.pre_tokenizer = pre_tokenizers.Split("", behavior="isolated")
+    tok_raw = tokenizers.Tokenizer(tokenizers.models.BPE(vocab=vocab, merges=[]))
+    tok_raw.pre_tokenizer = tokenizers.pre_tokenizers.Split("", behavior="isolated")
     tok_path = tmp_path / "mini_tok.json"
     tok_raw.save(str(tok_path))
     return transformers.PreTrainedTokenizerFast(
@@ -79,7 +71,25 @@ def _make_mini_pipeline(
     *,
     cfg_free: bool = True,
     interleaved: bool = False,
+    require_onnx: bool = True,
 ):
+    pytest.importorskip("torch")
+    pytest.importorskip("diffusers")
+    transformers = pytest.importorskip("transformers")
+    if not hasattr(transformers, "Qwen3_5Config") or not hasattr(
+        transformers, "Qwen3_5ForConditionalGeneration"
+    ):
+        pytest.skip("transformers>=5.16.1 with Qwen3_5 support required")
+    if require_onnx:
+        pytest.importorskip("onnx")
+        pytest.importorskip("onnxruntime")
+
+    from annolid.image_editing.dreamlite2.pipeline_common import build_scheduler
+    from annolid.image_editing.dreamlite2.taef2 import TAEF2Wrapper
+    from annolid.image_editing.dreamlite2.transformer import (
+        DreamLite2Transformer2DModel,
+    )
+
     tok = _make_mini_tokenizer(tmp_path)
     qcfg = transformers.Qwen3_5Config(
         text_config={
@@ -150,6 +160,13 @@ def _make_mini_pipeline(
 
 
 def test_flow_match_scheduler_numpy_matches_diffusers() -> None:
+    pytest.importorskip("torch")
+    pytest.importorskip("diffusers")
+    from annolid.image_editing.dreamlite2.pipeline_common import (
+        _configure_sampling_timesteps,
+        build_scheduler,
+    )
+
     sched = build_scheduler()
     for (h, w), steps in [((1024, 1024), 4), ((768, 1280), 8), ((512, 512), 20)]:
         _configure_sampling_timesteps(
@@ -525,7 +542,10 @@ def test_dreamlite2_gui_dock_onnx_controls_and_export_finish(
 def test_pytorch_pipeline_prompt_cache_skips_redundant_encoding(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    mini = _make_mini_pipeline(tmp_path, cfg_free=True)
+    torch = pytest.importorskip("torch")
+    mini = _make_mini_pipeline(tmp_path, cfg_free=True, require_onnx=False)
+    from annolid.image_editing.dreamlite2.pipeline import DreamLite2MobilePipeline
+
     pipe = object.__new__(DreamLite2MobilePipeline)
     pipe.tokenizer = mini.tokenizer
     pipe.text_encoder = mini.text_encoder
@@ -562,8 +582,9 @@ def test_pytorch_pipeline_prompt_cache_skips_redundant_encoding(
 def test_quantize_onnx_weight_only_int8_handles_outlier_activations(
     tmp_path: Path,
 ) -> None:
-    import onnx
-    import onnxruntime as ort
+    torch = pytest.importorskip("torch")
+    onnx = pytest.importorskip("onnx")
+    ort = pytest.importorskip("onnxruntime")
 
     torch.manual_seed(7)
     mlp = torch.nn.Sequential(
@@ -692,7 +713,8 @@ def test_check_sufficient_disk_space_guard(
 def test_resilient_ort_session_runtime_cpu_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import onnxruntime as ort
+    torch = pytest.importorskip("torch")
+    ort = pytest.importorskip("onnxruntime")
 
     class _AddOne(torch.nn.Module):
         def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -764,6 +786,7 @@ def test_onnx_pipeline_edit_input_validation_parity(tmp_path: Path) -> None:
 
 def test_onnx_unit_lower_solve_block_inversion_numerically_stable_64x64() -> None:
     """Verify 64x64 block-recursive unit lower-triangular solve avoids FP32 cancellation."""
+    torch = pytest.importorskip("torch")
     torch.manual_seed(0)
     # Entries O(0.5) on a full 64x64 chunk cause L^32 to overflow under Neumann series.
     a = torch.eye(64) + torch.tril(torch.randn(2, 4, 64, 64) * 0.5, diagonal=-1)

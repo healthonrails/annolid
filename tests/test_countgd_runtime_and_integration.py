@@ -366,7 +366,7 @@ def test_compute_tile_windows_and_offset_candidates() -> None:
 
 
 def test_object_counter_forward_contracts_real_scores_aliases_and_tiling() -> None:
-    import torch
+    torch = pytest.importorskip("torch")
     from annolid.detector.countgd.predict import ObjectCounter, _load_pil_rgb
 
     # _load_pil_rgb handles grayscale, 4-ch RGBA, and float [0, 1] arrays cleanly
@@ -506,10 +506,30 @@ def test_object_counter_forward_contracts_real_scores_aliases_and_tiling() -> No
 
 
 def test_countgd_bertwarper_handles_transformers_5x_and_empty_captions() -> None:
-    import torch
-    from annolid.detector.countgd.models.GroundingDINO.bertwarper import (
-        BertModelWarper,
-        generate_masks_with_special_tokens_and_transfer_map,
+    import importlib.util
+
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    # Load bertwarper.py directly so GroundingDINO/__init__.py does not pull in
+    # optional timm/Swin backbone dependencies on lean CI runners.
+    bertwarper_path = (
+        Path(__file__).resolve().parents[1]
+        / "annolid"
+        / "detector"
+        / "countgd"
+        / "models"
+        / "GroundingDINO"
+        / "bertwarper.py"
+    )
+    spec = importlib.util.spec_from_file_location(
+        "_annolid_test_countgd_bertwarper", bertwarper_path
+    )
+    assert spec is not None and spec.loader is not None
+    bertwarper_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bertwarper_mod)
+    BertModelWarper = bertwarper_mod.BertModelWarper
+    generate_masks_with_special_tokens_and_transfer_map = (
+        bertwarper_mod.generate_masks_with_special_tokens_and_transfer_map
     )
 
     # 1. Empty caption ([CLS], [SEP]) never crashes torch.stack([])
