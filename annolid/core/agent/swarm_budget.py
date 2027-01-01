@@ -158,19 +158,16 @@ def _load_swarm_budget_history_locked() -> None:
 
 
 def _persist_swarm_budget_history_locked() -> None:
+    from annolid.utils.atomic_io import atomic_write_text
+
     path = _get_swarm_budget_history_path()
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = path.parent / f"{path.name}.tmp"
         serialized = json.dumps(
             _serialize_swarm_budget_history(), indent=2, sort_keys=True
         )
-        tmp_path.write_text(serialized, encoding="utf-8")
-        tmp_path.replace(path)
+        atomic_write_text(path, serialized)
         backup_path = _swarm_budget_history_backup_path(path)
-        backup_tmp_path = backup_path.parent / f"{backup_path.name}.tmp"
-        backup_tmp_path.write_text(serialized, encoding="utf-8")
-        backup_tmp_path.replace(backup_path)
+        atomic_write_text(backup_path, serialized)
     except Exception as exc:
         logger.warning("Failed to persist swarm budget history to %s: %s", path, exc)
 
@@ -191,7 +188,8 @@ def classify_swarm_task(
     agent_count: int = 0,
 ) -> str:
     lower = str(task or "").lower()
-    if paper_context or _count_hits(lower, _SWARM_RESEARCH_HINTS) > 0:
+    non_review_research = tuple(h for h in _SWARM_RESEARCH_HINTS if h != "review")
+    if paper_context or _count_hits(lower, non_review_research) > 0:
         return "paper"
     if _count_hits(lower, _SWARM_BRAINSTORM_HINTS) > 0:
         return "brainstorm"

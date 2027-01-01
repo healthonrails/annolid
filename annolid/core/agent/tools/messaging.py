@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any, Awaitable, Callable
 
+from annolid.core.agent.security_redaction import redact_with_vault_secrets
 from annolid.services.behavior_agent import (
     list_behavior_subagent_profiles,
     resolve_behavior_subagent_profile,
@@ -327,10 +329,139 @@ class ListTasksTool(FunctionTool):
             return "No background tasks currently tracked."
         lines = []
         for tid, meta in tasks.items():
-            status = getattr(meta, "status", "unknown").upper()
+            status = str(getattr(meta, "status", "unknown") or "unknown").upper()
             label = getattr(meta, "label", "Unnamed Task")
-            lines.append(f"- [{status}] ID: {tid} | Label: {label}")
+            line = f"- [{status}] ID: {tid} | Label: {label}"
+            if status not in {"RUNNING", "QUEUED"}:
+                err_text = str(getattr(meta, "error", "") or "").strip()
+                res_text = str(getattr(meta, "result", "") or "").strip()
+                if err_text and status in {"ERROR", "CANCELLED", "FAILED"}:
+                    preview = " ".join(redact_with_vault_secrets(err_text).split())[
+                        :140
+                    ]
+                    line += f" | Error: {preview}"
+                elif res_text:
+                    preview = " ".join(redact_with_vault_secrets(res_text).split())[
+                        :140
+                    ]
+                    line += f" | Result: {preview}"
+            lines.append(line)
         return "\n".join(lines)
+
+
+class GetTaskResultTool(FunctionTool):
+    read_only = True
+
+    def __init__(
+        self,
+        get_task_callback: Callable[[str], Any] | None = None,
+        wait_task_callback: Callable[[str, float | None], Awaitable[bool] | bool]
+        | None = None,
+    ):
+        self._get_task_callback = get_task_callback
+        self._wait_task_callback = wait_task_callback
+
+    @property
+    def name(self) -> str:
+        return "get_task_result"
+
+    @property
+    def description(self) -> str:
+        return (
+            "Fetch the status and full output (or error) of a background subagent "
+            "task by its ID, optionally waiting up to 30 seconds for completion."
+        )
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "task_id": {
+                    "type": "string",
+                    "description": "The ID of the background task (from spawn or list_tasks).",
+                },
+                "wait_seconds": {
+                    "type": "number",
+                    "description": "Optional seconds to wait for a running task to finish (0-30).",
+                    "default": 0.0,
+                },
+                "max_chars": {
+                    "type": "integer",
+                    "description": "Maximum characters of result text to return (200-20000).",
+                    "default": 4000,
+                },
+            },
+            "required": ["task_id"],
+        }
+
+    async def execute(
+        self,
+        task_id: str,
+        wait_seconds: float = 0.0,
+        max_chars: int = 4000,
+        **kwargs: Any,
+    ) -> str:
+        del kwargs
+        if self._get_task_callback is None:
+            return json.dumps(
+                {"ok": False, "error": "get_task_result callback not configured"}
+            )
+        tid = str(task_id or "").strip()
+        if not tid:
+            return json.dumps({"ok": False, "error": "task_id cannot be empty"})
+
+        try:
+            wait_s = max(0.0, min(30.0, float(wait_seconds or 0.0)))
+        except (TypeError, ValueError):
+            wait_s = 0.0
+        try:
+            limit = max(200, min(20000, int(max_chars or 4000)))
+        except (TypeError, ValueError):
+            limit = 4000
+
+        if wait_s > 0.0 and self._wait_task_callback is not None:
+            try:
+                waited = self._wait_task_callback(tid, wait_s)
+                if asyncio.iscoroutine(waited):
+                    await waited
+            except Exception as exc:
+                return json.dumps(
+                    {"ok": False, "task_id": tid, "error": f"Wait failed: {exc}"}
+                )
+
+        try:
+            meta = self._get_task_callback(tid)
+        except Exception as exc:
+            return json.dumps(
+                {"ok": False, "task_id": tid, "error": f"Lookup failed: {exc}"}
+            )
+
+        if meta is None:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "task_id": tid,
+                    "error": f"Task '{tid}' not found.",
+                }
+            )
+
+        raw_result = redact_with_vault_secrets(str(getattr(meta, "result", "") or ""))
+        raw_error = redact_with_vault_secrets(str(getattr(meta, "error", "") or ""))
+        truncated = len(raw_result) > limit
+        payload = {
+            "ok": True,
+            "task_id": tid,
+            "label": str(getattr(meta, "label", "") or ""),
+            "profile": str(getattr(meta, "profile", "") or ""),
+            "status": str(getattr(meta, "status", "unknown") or "unknown"),
+            "result": raw_result[:limit],
+            "truncated": truncated,
+            "error": raw_error[:1000],
+            "created_at": str(getattr(meta, "created_at", "") or ""),
+            "finished_at": str(getattr(meta, "finished_at", "") or ""),
+        }
+        return json.dumps(payload, ensure_ascii=False)
 
 
 class CancelTaskTool(FunctionTool):
@@ -387,5 +518,6 @@ __all__ = [
     "SpawnTool",
     "SpawnBehaviorSubagentTool",
     "ListTasksTool",
+    "GetTaskResultTool",
     "CancelTaskTool",
 ]

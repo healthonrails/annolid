@@ -91,6 +91,7 @@ from .git import (
 from .memory import MemoryGetTool, MemorySearchTool, MemorySetTool
 from .messaging import (
     CancelTaskTool,
+    GetTaskResultTool,
     ListTasksTool,
     MessageTool,
     SpawnBehaviorSubagentTool,
@@ -156,6 +157,7 @@ __all__ = [
     "SpawnTool",
     "SpawnBehaviorSubagentTool",
     "ListTasksTool",
+    "GetTaskResultTool",
     "CancelTaskTool",
     "SwarmTool",
     "CronTool",

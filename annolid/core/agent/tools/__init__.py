@@ -105,6 +105,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "FrameData": (".base", "FrameData"),
     "FunctionTool": (".function_base", "FunctionTool"),
     "FunctionToolRegistry": (".function_registry", "FunctionToolRegistry"),
+    "GetTaskResultTool": (".messaging", "GetTaskResultTool"),
     "GoogleCalendarTool": (".calendar", "GoogleCalendarTool"),
     "GoogleColabTool": (".colab", "GoogleColabTool"),
     "GuiAnalyzeTrackingStatsTool": (

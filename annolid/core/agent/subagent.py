@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import logging
+import threading
+import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, Optional, Sequence
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence
 
 from .acp import ACPRuntimeManager
 from .external_agents import (
@@ -14,6 +17,7 @@ from .external_agents import (
     default_model_for_external_agent,
 )
 from .loop import AgentLoop
+from .security_redaction import redact_with_vault_secrets
 from .workspace_paths import WorkspacePathError, resolve_workspace_dir
 from annolid.services.behavior_agent.subagents import (
     BehaviorSubagentProfile,
@@ -31,6 +35,118 @@ from .tools import (
 AnnounceCallback = Callable[[str, str, str, str, str], Awaitable[None] | None]
 
 logger = logging.getLogger(__name__)
+
+_TRACKED_SUBAGENTS_LOCK = threading.Lock()
+_TRACKED_SUBAGENTS: Dict[str, Dict[str, Any]] = {}
+_RECENT_ANNOUNCEMENTS: deque[Dict[str, Any]] = deque(maxlen=50)
+
+
+def _register_tracked_subagent(
+    meta: "SubagentTask",
+    *,
+    cancel_fn: Optional[Callable[[], bool]] = None,
+) -> None:
+    with _TRACKED_SUBAGENTS_LOCK:
+        if len(_TRACKED_SUBAGENTS) >= 100:
+            finished_ids = [
+                tid
+                for tid, row in _TRACKED_SUBAGENTS.items()
+                if str(getattr(row.get("meta"), "status", "")).lower()
+                not in {"running", "queued"}
+            ]
+            evict_id = (
+                finished_ids[0] if finished_ids else next(iter(_TRACKED_SUBAGENTS))
+            )
+            _TRACKED_SUBAGENTS.pop(evict_id, None)
+        _TRACKED_SUBAGENTS[meta.task_id] = {
+            "meta": meta,
+            "cancel_fn": cancel_fn,
+            "started_monotonic": time.monotonic(),
+        }
+
+
+def _record_subagent_announcement(meta: "SubagentTask") -> Dict[str, Any]:
+    raw_preview = str(meta.result or meta.error or "").strip()
+    clean_preview = redact_with_vault_secrets(raw_preview)[:300]
+    entry = {
+        "task_id": meta.task_id,
+        "status": meta.status,
+        "label": meta.label,
+        "profile": meta.profile,
+        "preview": clean_preview,
+        "origin": f"{meta.origin_channel}:{meta.origin_chat_id}",
+        "finished_at": meta.finished_at,
+    }
+    with _TRACKED_SUBAGENTS_LOCK:
+        _RECENT_ANNOUNCEMENTS.append(entry)
+    return entry
+
+
+def list_tracked_subagent_tasks(
+    *, include_finished: bool = False
+) -> List[Dict[str, Any]]:
+    """Return snapshots of active (or all tracked) subagent tasks for UI/CLI status."""
+    now = time.monotonic()
+    rows: List[Dict[str, Any]] = []
+    with _TRACKED_SUBAGENTS_LOCK:
+        for tid, entry in list(_TRACKED_SUBAGENTS.items()):
+            meta = entry.get("meta")
+            if meta is None:
+                continue
+            status = str(getattr(meta, "status", "unknown") or "unknown").lower()
+            if not include_finished and status not in {"running", "queued"}:
+                continue
+            started = float(entry.get("started_monotonic") or now)
+            preview_src = str(
+                getattr(meta, "result", "") or getattr(meta, "error", "") or ""
+            ).strip()
+            rows.append(
+                {
+                    "task_id": tid,
+                    "label": str(getattr(meta, "label", "") or tid),
+                    "status": status,
+                    "profile": str(getattr(meta, "profile", "") or ""),
+                    "origin_channel": str(getattr(meta, "origin_channel", "") or ""),
+                    "origin_chat_id": str(getattr(meta, "origin_chat_id", "") or ""),
+                    "elapsed_s": round(max(0.0, now - started), 1),
+                    "created_at": str(getattr(meta, "created_at", "") or ""),
+                    "finished_at": str(getattr(meta, "finished_at", "") or ""),
+                    "preview": redact_with_vault_secrets(preview_src)[:200],
+                }
+            )
+    return rows
+
+
+def cancel_tracked_subagent_task(task_id: Optional[str] = None) -> List[str]:
+    """Thread-safely cancel a tracked running subagent task (or all if task_id is None)."""
+    target = str(task_id or "").strip()
+    candidates: List[tuple[str, Callable[[], bool]]] = []
+    with _TRACKED_SUBAGENTS_LOCK:
+        for tid, entry in list(_TRACKED_SUBAGENTS.items()):
+            if target and tid != target:
+                continue
+            meta = entry.get("meta")
+            status = str(getattr(meta, "status", "") or "").lower()
+            cancel_fn = entry.get("cancel_fn")
+            if status in {"running", "queued"} and callable(cancel_fn):
+                candidates.append((tid, cancel_fn))
+    cancelled: List[str] = []
+    for tid, cancel_fn in candidates:
+        try:
+            if cancel_fn():
+                cancelled.append(tid)
+        except Exception:
+            logger.debug("Failed cancelling tracked subagent %s", tid, exc_info=True)
+    return cancelled
+
+
+def drain_recent_subagent_announcements() -> List[Dict[str, Any]]:
+    """Pop and return recent subagent completion announcements for UI notification."""
+    drained: List[Dict[str, Any]] = []
+    with _TRACKED_SUBAGENTS_LOCK:
+        while _RECENT_ANNOUNCEMENTS:
+            drained.append(_RECENT_ANNOUNCEMENTS.popleft())
+    return drained
 
 
 @dataclass
@@ -95,6 +211,7 @@ class SubagentManager:
         self._remember_task(meta)
         bg = asyncio.create_task(self._run_subagent(meta))
         self._running[meta.task_id] = bg
+        _register_tracked_subagent(meta, cancel_fn=self._make_threadsafe_canceller(bg))
         bg.add_done_callback(lambda _: self._running.pop(meta.task_id, None))
         return (
             f"Subagent [{meta.label}] started (id: {meta.task_id}). "
@@ -125,8 +242,13 @@ class SubagentManager:
             origin_chat_id=origin_chat_id,
         )
         self._remember_task(meta)
-        inline_task = asyncio.create_task(self._run_subagent(meta, announce=False))
+        inline_task = asyncio.create_task(
+            self._run_subagent(meta, announce=False, reraise_cancel=True)
+        )
         self._running[meta.task_id] = inline_task
+        _register_tracked_subagent(
+            meta, cancel_fn=self._make_threadsafe_canceller(inline_task)
+        )
         try:
             result = await inline_task
             if meta.status != "ok":
@@ -135,6 +257,28 @@ class SubagentManager:
         finally:
             self._running.pop(meta.task_id, None)
             self._tasks.pop(meta.task_id, None)
+
+    @staticmethod
+    def _make_threadsafe_canceller(task: asyncio.Task[str]) -> Callable[[], bool]:
+        def _cancel() -> bool:
+            if task.done():
+                return False
+            try:
+                loop = task.get_loop()
+            except RuntimeError:
+                return False
+            if loop.is_closed():
+                return False
+            try:
+                running_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                running_loop = None
+            if running_loop is loop:
+                return bool(task.cancel())
+            loop.call_soon_threadsafe(task.cancel)
+            return True
+
+        return _cancel
 
     def get_task(self, task_id: str) -> Optional[SubagentTask]:
         return self._tasks.get(task_id)
@@ -174,6 +318,7 @@ class SubagentManager:
         meta: SubagentTask,
         *,
         announce: bool = True,
+        reraise_cancel: bool = False,
     ) -> str:
         loop: Any = None
         try:
@@ -182,6 +327,9 @@ class SubagentManager:
                 loop = await loop_or_coro
             else:
                 loop = loop_or_coro
+            cur_max_iter = getattr(loop, "max_iterations", None)
+            if isinstance(cur_max_iter, int) and cur_max_iter > self._max_iterations:
+                loop.max_iterations = self._max_iterations
             profile = resolve_behavior_subagent_profile(meta.profile)
             prompt = self._build_subagent_prompt(
                 meta.task,
@@ -201,6 +349,8 @@ class SubagentManager:
         except asyncio.CancelledError:
             meta.status = "cancelled"
             meta.error = "cancelled"
+            if reraise_cancel:
+                raise
             return "cancelled"
         except Exception as exc:  # pragma: no cover - defensive
             meta.status = "error"
@@ -270,13 +420,14 @@ class SubagentManager:
         self._tasks[meta.task_id] = meta
 
     async def _announce(self, meta: SubagentTask) -> None:
+        _record_subagent_announcement(meta)
         if self._announce_callback is None:
             return
         ret = self._announce_callback(
             meta.task_id,
             meta.status,
             meta.label,
-            meta.result or meta.error,
+            redact_with_vault_secrets(meta.result or meta.error),
             f"{meta.origin_channel}:{meta.origin_chat_id}",
         )
         if asyncio.iscoroutine(ret):
@@ -456,6 +607,23 @@ class RuntimeSessionRouter:
         rows: Dict[str, Any] = dict(self._subagent_manager.list_tasks())
         rows.update(self._acp_manager.list_sessions())
         return rows
+
+    def get_task(self, task_id: str) -> Optional[Any]:
+        tid = str(task_id or "").strip()
+        if not tid:
+            return None
+        task = self._subagent_manager.get_task(tid)
+        if task is not None:
+            return task
+        return self._acp_manager.list_sessions().get(tid)
+
+    async def wait_task(self, task_id: str, timeout: Optional[float] = None) -> bool:
+        tid = str(task_id or "").strip()
+        if not tid:
+            return False
+        if self._subagent_manager.get_task(tid) is not None:
+            return await self._subagent_manager.wait(tid, timeout=timeout)
+        return tid in self._acp_manager.list_sessions()
 
     async def cancel(self, task_id: str) -> bool:
         if self._subagent_manager.cancel(task_id):

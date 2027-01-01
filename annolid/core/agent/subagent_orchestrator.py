@@ -23,6 +23,7 @@ from .tools.function_builtin import (
     AutomationSchedulerTool,
     CancelTaskTool,
     CronTool,
+    GetTaskResultTool,
     ListTasksTool,
     MessageTool,
     SpawnBehaviorSubagentTool,
@@ -541,6 +542,7 @@ class SubagentSwarmOrchestrator:
                 SpawnBehaviorSubagentTool,
             )
             or isinstance(tools.get("list_tasks"), ListTasksTool)
+            or isinstance(tools.get("get_task_result"), GetTaskResultTool)
             or isinstance(tools.get("cancel_task"), CancelTaskTool)
         )
         if self._subagent_manager() is None and has_subagent_tool:
@@ -571,6 +573,11 @@ class SubagentSwarmOrchestrator:
         list_tasks_tool = tools.get("list_tasks")
         if isinstance(list_tasks_tool, ListTasksTool) and runtime_router is not None:
             list_tasks_tool._list_tasks_callback = runtime_router.list_tasks
+
+        get_task_tool = tools.get("get_task_result")
+        if isinstance(get_task_tool, GetTaskResultTool) and runtime_router is not None:
+            get_task_tool._get_task_callback = runtime_router.get_task
+            get_task_tool._wait_task_callback = runtime_router.wait_task
 
         cancel_task_tool = tools.get("cancel_task")
         if isinstance(cancel_task_tool, CancelTaskTool) and runtime_router is not None:
@@ -644,9 +651,30 @@ class SubagentSwarmOrchestrator:
 
             return _create()
 
+        def _announce_subagent_done(
+            task_id: str,
+            status: str,
+            label: str,
+            summary: str,
+            origin: str,
+        ) -> None:
+            preview = " ".join(str(summary or "").split())[:160]
+            logger.info(
+                "Subagent task completed id=%s status=%s label=%s origin=%s preview=%s",
+                task_id,
+                status,
+                label,
+                origin,
+                preview,
+            )
+
         workspace = self._workspace()
         workspace_path = Path(workspace) if workspace else None
-        return SubagentManager(loop_factory=_loop_factory, workspace=workspace_path)
+        return SubagentManager(
+            loop_factory=_loop_factory,
+            announce_callback=_announce_subagent_done,
+            workspace=workspace_path,
+        )
 
     def create_default_runtime_router(self) -> Optional[Any]:
         subagent_mgr = self._subagent_manager()
@@ -665,13 +693,51 @@ class SubagentSwarmOrchestrator:
             workspace=workspace_path,
         )
 
+    _SWARM_BLOCKED_TOOL_NAMES = frozenset(
+        {
+            "run_swarm",
+            "draft_paper_swarm",
+            "spawn",
+            "spawn_behavior_subagent",
+            "list_tasks",
+            "get_task_result",
+            "cancel_task",
+            "message",
+            "cron",
+            "automation_schedule",
+            "delegate_to_agent",
+            "coding_session_start",
+            "coding_session_send",
+            "coding_session_poll",
+            "coding_session_close",
+        }
+    )
+
+    def _clone_isolated_swarm_tools(self) -> Any:
+        """Clone parent registry into an isolated subset so swarm loops cannot clobber parent tools."""
+        from .tools.function_registry import FunctionToolRegistry
+
+        parent_tools = self._tools()
+        isolated = FunctionToolRegistry()
+        perm_ctx = self._tool_permission_context()
+        for tool_name in list(getattr(parent_tools, "tool_names", []) or []):
+            if str(tool_name).strip().lower() in self._SWARM_BLOCKED_TOOL_NAMES:
+                continue
+            if perm_ctx is not None and perm_ctx.blocks(tool_name):
+                continue
+            tool_obj = parent_tools.get(tool_name)
+            if tool_obj is not None:
+                isolated.register(tool_obj)
+        return isolated
+
     def build_subagent_loop_factory(self) -> Callable[[], Any]:
         def _loop_factory() -> Any:
-            # Give each swarm turn enough room to think and use tools so we
-            # don't force the outer swarm to burn extra turns on partial work.
+            # Give each swarm turn enough room to think and use tools while isolating
+            # its tool registry so swarm agents never overwrite parent callbacks or
+            # recursively re-enter run_swarm/spawn/cron.
             loop_cls = self._resolve_loop_cls()
             return loop_cls(
-                tools=self._tools(),
+                tools=self._clone_isolated_swarm_tools(),
                 llm_callable=self._llm_callable(),
                 model=self._model(),
                 max_iterations=min(self._max_iterations(), 5),
@@ -695,6 +761,9 @@ class SubagentSwarmOrchestrator:
         agents: Optional[List[str]] = None,
         *,
         loop_factory: Optional[Callable[[], Any]] = None,
+        mode: str = "round_robin",
+        resolve_budget: bool = True,
+        cancel_event: Optional[Any] = None,
     ) -> str:
         try:
             from .swarm import SwarmAgent, SwarmManager
@@ -715,12 +784,27 @@ class SubagentSwarmOrchestrator:
                 SwarmAgent(role, role, prompt, resolved_loop_factory)
             )
 
-        resolved_turns = resolve_swarm_turn_budget(
-            task,
-            max_turns,
-            agent_count=len(roles),
+        resolved_turns = (
+            resolve_swarm_turn_budget(
+                task,
+                max_turns,
+                agent_count=len(roles),
+            )
+            if resolve_budget
+            else max(1, int(max_turns))
         )
-        return await manager.run_swarm(task, max_turns=resolved_turns)
+        run_kwargs: Dict[str, Any] = {"max_turns": resolved_turns}
+        try:
+            import inspect as _inspect
+
+            sig = _inspect.signature(manager.run_swarm)
+            if "mode" in sig.parameters:
+                run_kwargs["mode"] = mode
+            if "cancel_event" in sig.parameters and cancel_event is not None:
+                run_kwargs["cancel_event"] = cancel_event
+        except (TypeError, ValueError):
+            pass
+        return await manager.run_swarm(task, **run_kwargs)
 
 
 __all__ = [

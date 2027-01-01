@@ -390,6 +390,7 @@ TOOL_GROUPS: Mapping[str, Set[str]] = {
         "spawn",
         "spawn_behavior_subagent",
         "list_tasks",
+        "get_task_result",
         "cancel_task",
         "run_swarm",
     },
@@ -524,6 +525,7 @@ class ResolvedToolPolicy:
 class ToolPermissionContext:
     deny_names: frozenset[str]
     deny_prefixes: tuple[str, ...] = ()
+    deny_globs: tuple[str, ...] = ()
 
     @classmethod
     def from_iterables(
@@ -531,6 +533,7 @@ class ToolPermissionContext:
         *,
         deny_names: Iterable[str] = (),
         deny_prefixes: Iterable[str] = (),
+        deny_globs: Iterable[str] = (),
     ) -> "ToolPermissionContext":
         deny_set = set()
         for name in deny_names:
@@ -548,6 +551,11 @@ class ToolPermissionContext:
                 for prefix in deny_prefixes
                 if str(prefix or "").strip()
             ),
+            deny_globs=tuple(
+                str(glob or "").strip().lower()
+                for glob in deny_globs
+                if str(glob or "").strip()
+            ),
         )
 
     def blocks(self, tool_name: str) -> bool:
@@ -561,13 +569,20 @@ class ToolPermissionContext:
                 return True
             if any(candidate.startswith(prefix) for prefix in self.deny_prefixes):
                 return True
+            if any(
+                fnmatch.fnmatchcase(candidate, glob_pat) for glob_pat in self.deny_globs
+            ):
+                return True
         return False
 
     def to_dict(self) -> Dict[str, object]:
-        return {
+        out: Dict[str, object] = {
             "deny_names": sorted(self.deny_names),
             "deny_prefixes": list(self.deny_prefixes),
         }
+        if self.deny_globs:
+            out["deny_globs"] = list(self.deny_globs)
+        return out
 
 
 HIGH_RISK_INTENT_MARKERS: frozenset[str] = frozenset(
@@ -636,6 +651,8 @@ CONCURRENCY_SAFE_READ_ONLY_TOOLS: frozenset[str] = frozenset(
         "annolid_eval_report",
         "annolid_novelty_check",
         "calculator",
+        "list_tasks",
+        "get_task_result",
     }
 )
 
@@ -795,11 +812,17 @@ def resolve_allowed_tools(
         for key, value in dict(getattr(tools_cfg, "by_provider", {}) or {}).items()
         if str(key or "").strip()
     }
+    # Layer provider-wide override first, then provider:model override on top so
+    # provider-level deny rules are preserved when a model-specific rule exists.
     candidates = [
-        f"{provider_key}:{model_key}",
         provider_key,
+        f"{provider_key}:{model_key}" if provider_key and model_key else "",
     ]
+    seen_override_keys: set[str] = set()
     for key in candidates:
+        if not key or key in seen_override_keys:
+            continue
+        seen_override_keys.add(key)
         override = overrides.get(key)
         if override is None:
             continue
@@ -812,7 +835,6 @@ def resolve_allowed_tools(
         effective_allow_patterns.extend(list(override.allow))
         effective_deny_patterns.extend(list(override.deny))
         source = key
-        break
 
     allowed = _apply_high_risk_guards(
         allowed=allowed,
@@ -845,19 +867,28 @@ def build_tool_permission_context(
     deny_names = all_names.difference(allowed)
 
     deny_prefixes: list[str] = []
+    deny_globs: list[str] = []
     policy_deny_patterns = list(getattr(resolved_policy, "deny_patterns", ()) or ())
     for raw in [*policy_deny_patterns, *list(extra_deny_patterns)]:
         pattern = str(raw or "").strip().lower()
         if not pattern:
             continue
-        # Keep a lightweight prefix set for simple fast checks.
-        if pattern.endswith("*") and pattern.count("*") == 1 and "?" not in pattern:
+        # Keep a lightweight prefix set for simple fast checks, plus full globs for wildcards.
+        if (
+            pattern.endswith("*")
+            and pattern.count("*") == 1
+            and "?" not in pattern
+            and "[" not in pattern
+        ):
             prefix = pattern[:-1].strip()
             if prefix:
                 deny_prefixes.append(prefix)
+        elif any(ch in pattern for ch in ("*", "?", "[")):
+            deny_globs.append(pattern)
     return ToolPermissionContext.from_iterables(
         deny_names=sorted(deny_names),
         deny_prefixes=deny_prefixes,
+        deny_globs=deny_globs,
     )
 
 

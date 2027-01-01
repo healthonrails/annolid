@@ -56,6 +56,7 @@ from .git import (
 from .memory import MemoryGetTool, MemorySearchTool, MemorySetTool
 from .messaging import (
     CancelTaskTool,
+    GetTaskResultTool,
     ListTasksTool,
     MessageTool,
     SpawnBehaviorSubagentTool,
@@ -462,6 +463,7 @@ def _register_messaging_and_email_tools(
     register_tool(SpawnTool(spawn_callback=spawn_callback))
     register_tool(SpawnBehaviorSubagentTool(spawn_callback=spawn_callback))
     register_tool(ListTasksTool())
+    register_tool(GetTaskResultTool())
     register_tool(CancelTaskTool())
     register_tool(SwarmTool())
     attachment_roots: list[str | Path] = []
