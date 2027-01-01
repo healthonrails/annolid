@@ -41,6 +41,7 @@ class AgentLoopResult:
     tool_runs: Sequence[AgentToolRun] = field(default_factory=tuple)
     media: Sequence[str] = field(default_factory=tuple)
     stopped_reason: str = "done"
+    thinking: str = ""
 
 
 @dataclass(frozen=True)
@@ -286,19 +287,22 @@ def persist_completed_turn_history(
     max_messages: int,
     sync_memory_layers: Callable[..., None],
     turn_id: str,
+    thinking: str = "",
 ) -> None:
     """Append the completed assistant (and if needed, user) messages to history."""
     tools_used = extract_tools_used(tool_runs)
     turn_messages: List[Dict[str, Any]] = []
     if not user_persisted_early:
         turn_messages.append({"role": "user", "content": user_message_text})
-    turn_messages.append(
-        {
-            "role": "assistant",
-            "content": str(final_content),
-            "tools_used": tools_used,
-        }
-    )
+    assistant_entry: Dict[str, Any] = {
+        "role": "assistant",
+        "content": str(final_content),
+        "tools_used": tools_used,
+    }
+    clean_thinking = str(thinking or "").strip()
+    if clean_thinking:
+        assistant_entry["thinking"] = clean_thinking
+    turn_messages.append(assistant_entry)
     memory_store.append_history(
         session_id,
         turn_messages,
@@ -710,9 +714,11 @@ def finalize_turn_outputs(
     empty_final_repair_used: bool,
     llm_total_ms: float,
     run_started: float,
+    thinking: str = "",
     logger_obj: Any = logger,
 ) -> AgentLoopResult:
     """Persist history/events, notify swarm visualizer, capture traces, and build result."""
+    clean_thinking = str(thinking or "").strip()
     if memory_enabled and (persist_on_empty_content or str(final_content).strip()):
         persist_completed_turn_history(
             memory_store,
@@ -724,6 +730,7 @@ def finalize_turn_outputs(
             max_messages=max_history_persist,
             sync_memory_layers=sync_memory_layers,
             turn_id=turn_id,
+            thinking=clean_thinking,
         )
     record_session_event(
         session_id=session_id,
@@ -756,6 +763,7 @@ def finalize_turn_outputs(
         tool_runs=tuple(tool_runs),
         media=tuple(messages_media),
         stopped_reason=stopped_reason,
+        thinking=clean_thinking,
     )
     capture_run_trace(
         session_id=session_id,

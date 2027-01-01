@@ -323,9 +323,10 @@ def build_chat_widget_stylesheet(is_dark: bool) -> str:
         }}
         QTextBrowser#thinkingView {{
             border: 1px solid {t["border_main"]};
-            border-radius: 8px;
+            border-left: 3px solid {t["subtitle_fg"]};
+            border-radius: 6px;
             background: rgba(128, 128, 128, 0.08);
-            padding: 6px 8px;
+            padding: 6px 10px;
         }}
         QLabel#sender {{
             color: {t["subtitle_fg"]};

@@ -189,6 +189,7 @@ from annolid.services.chat_session import (
     emit_chat_chunk,
     emit_chat_final,
     emit_chat_progress,
+    emit_chat_thinking,
     get_chat_session_store,
     load_chat_history_messages,
     persist_chat_turn,
@@ -325,6 +326,7 @@ class StreamingChatTask(
         runtime_cfg = resolve_agent_runtime_config(profile="playground")
         self.max_history_messages = int(runtime_cfg.max_history_messages)
         self._last_progress_update: str = ""
+        self._captured_thinking_chunks: List[str] = []
         self._cancel_event = Event()
         self._cancelled_notice_emitted = False
         self._live_web_fallback_attempted = False
@@ -402,6 +404,26 @@ class StreamingChatTask(
             return
         emit_chat_chunk(widget=self.widget, chunk=chunk, turn_id=self.turn_id)
 
+    def _emit_thinking(self, chunk: str) -> None:
+        if self._is_cancel_requested():
+            return
+        text = str(chunk or "")
+        if not text:
+            return
+        chunks = getattr(self, "_captured_thinking_chunks", None)
+        if isinstance(chunks, list):
+            chunks.append(text)
+        emit_chat_thinking(widget=self.widget, chunk=text, turn_id=self.turn_id)
+
+    def _handle_agent_loop_event(self, event: Dict[str, Any]) -> None:
+        if self._is_cancel_requested() or not isinstance(event, dict):
+            return
+        ev_type = str(event.get("type") or "").strip().lower()
+        if ev_type == "thinking_delta":
+            delta = str(event.get("delta") or "")
+            if delta:
+                self._emit_thinking(delta)
+
     def _emit_progress(self, update: str) -> None:
         if self._is_cancel_requested():
             return
@@ -444,6 +466,9 @@ class StreamingChatTask(
     ) -> None:
         if self._is_cancel_requested():
             return
+        captured_thinking = "".join(
+            getattr(self, "_captured_thinking_chunks", []) or []
+        ).strip()
         persist_chat_turn(
             user_text=user_text,
             assistant_text=assistant_text,
@@ -452,6 +477,7 @@ class StreamingChatTask(
             max_history_messages=self.max_history_messages,
             workspace_memory=self.workspace_memory,
             persist_session_history=persist_session_history,
+            thinking_text=captured_thinking,
         )
 
     async def _run_agent_loop_async(self) -> bool:
@@ -1357,6 +1383,7 @@ class StreamingChatTask(
             settings=self.settings,
             load_history_messages=self._load_history_messages,
             emit_chunk=self._emit_chunk,
+            emit_thinking=self._emit_thinking,
             emit_final=lambda message, is_error: self._emit_final(
                 message, is_error=is_error
             ),
@@ -1382,6 +1409,7 @@ class StreamingChatTask(
             session_id=self.session_id,
             timeout_s=timeout_s,
             max_tokens=max_tokens,
+            emit_thinking=self._emit_thinking,
         )
         self._persist_turn(user_prompt, text)
         self._emit_final(text, is_error=False)
@@ -1393,6 +1421,7 @@ class StreamingChatTask(
             model=self.model,
             provider_name=self.provider,
             settings=self.settings,
+            emit_thinking=self._emit_thinking,
         )
         self._persist_turn(user_prompt, text)
         self._emit_final(text, is_error=False)

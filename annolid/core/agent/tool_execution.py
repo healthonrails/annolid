@@ -1243,11 +1243,16 @@ async def handle_tool_calls_iteration(
 ) -> Tuple[bool, str, str, int, Optional[Tuple[str, ...]], float, int]:
     """Run one tool-calling iteration, returning stall state and timing counts."""
     if on_progress is not None:
-        progress_text = (
-            extract_think_fn(assistant_text)
-            or strip_think_fn(assistant_text)
-            or tool_hint_fn(tool_calls)
-        )
+        if on_event is not None:
+            # Structured event consumers already receive thinking on the dedicated
+            # `thinking_delta` channel; emit only the concise tool-call hint here.
+            progress_text = tool_hint_fn(tool_calls)
+        else:
+            progress_text = (
+                extract_think_fn(assistant_text)
+                or strip_think_fn(assistant_text)
+                or tool_hint_fn(tool_calls)
+            )
         if progress_text:
             try:
                 await dispatch_progress(on_progress, progress_text)

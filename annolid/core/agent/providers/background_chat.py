@@ -21,6 +21,7 @@ from annolid.utils.llm_settings import (
 )
 from annolid.utils.logger import logger
 
+from ..stream_progress import ThinkTagStreamParser, split_thinking_and_answer
 from ..tool_call_utils import sanitize_tool_call_requests, tool_names_from_schemas
 from .base import LLMProvider, raise_for_error_response
 from .call_runtime import sanitize_provider_error
@@ -245,6 +246,7 @@ async def _run_provider_text_request(
     temperature: Optional[float],
     extra_chat_kwargs: Optional[Dict[str, Any]] = None,
     timeout_grace_s: float = 0.0,
+    emit_thinking: Optional[Callable[[str], None]] = None,
 ) -> str:
     try:
         chat_kwargs: Dict[str, Any] = {
@@ -272,7 +274,17 @@ async def _run_provider_text_request(
             provider=provider_name,
             model=model,
         )
-        return str(response.content or "")
+        raw_content = str(response.content or "")
+        inline_thinking, clean_answer = split_thinking_and_answer(raw_content)
+        explicit_reasoning = str(
+            getattr(response, "reasoning_content", "") or ""
+        ).strip()
+        combined_thinking = "\n\n".join(
+            part for part in (explicit_reasoning, inline_thinking) if part
+        ).strip()
+        if combined_thinking and callable(emit_thinking):
+            emit_thinking(combined_thinking)
+        return clean_answer or raw_content
     finally:
         await _await_provider_close(provider)
 
@@ -287,6 +299,7 @@ def run_ollama_streaming_chat(
     emit_chunk: Callable[[str], None],
     emit_final: Callable[[str, bool], None],
     persist_turn: Callable[[str, str], None],
+    emit_thinking: Optional[Callable[[str], None]] = None,
 ) -> None:
     ollama_module = importlib.import_module("ollama")
 
@@ -318,19 +331,52 @@ def run_ollama_streaming_chat(
             messages=messages,
             logger=logger,
         )
-        full_response = ""
+        parser = ThinkTagStreamParser()
+        answer_chunks: List[str] = []
+        thinking_chunks: List[str] = []
         for part in stream:
-            if "message" in part and "content" in part["message"]:
-                chunk = str(part["message"]["content"] or "")
-                full_response += chunk
-                emit_chunk(chunk)
-            elif "error" in part:
+            if not isinstance(part, dict):
+                continue
+            if "error" in part:
                 emit_final(f"Stream error: {part['error']}", True)
                 return
+            msg = part.get("message")
+            if not isinstance(msg, dict):
+                continue
+            native_thinking = msg.get("thinking")
+            if isinstance(native_thinking, str) and native_thinking:
+                thinking_chunks.append(native_thinking)
+                if callable(emit_thinking):
+                    emit_thinking(native_thinking)
+            raw_chunk = str(msg.get("content") or "")
+            if raw_chunk:
+                thought_delta, output_delta = parser.feed(raw_chunk)
+                if thought_delta:
+                    thinking_chunks.append(thought_delta)
+                    if callable(emit_thinking):
+                        emit_thinking(thought_delta)
+                if output_delta:
+                    answer_chunks.append(output_delta)
+                    emit_chunk(output_delta)
 
+        thought_tail, output_tail = parser.flush()
+        if thought_tail:
+            thinking_chunks.append(thought_tail)
+            if callable(emit_thinking):
+                emit_thinking(thought_tail)
+        if output_tail:
+            answer_chunks.append(output_tail)
+            emit_chunk(output_tail)
+
+        full_response = "".join(answer_chunks)
         if not full_response.strip():
-            emit_final("No response from Ollama.", True)
-            return
+            fallback_thinking = "".join(thinking_chunks).strip()
+            if fallback_thinking:
+                full_response = fallback_thinking
+                emit_chunk(full_response)
+            else:
+                emit_final("No response from Ollama.", True)
+                return
         persist_turn(prompt, full_response)
         emit_final("", False)
     finally:
@@ -351,6 +397,7 @@ def run_openai_compat_chat(
     load_history_messages: Callable[[], List[Dict[str, Any]]],
     max_tokens: int = 4096,
     timeout_s: Optional[float] = None,
+    emit_thinking: Optional[Callable[[str], None]] = None,
 ) -> Tuple[str, str]:
     provider_key = str(provider_name or "openai").strip().lower()
     provider_block = dict(settings.get(provider_key, {}) or {})
@@ -384,6 +431,7 @@ def run_openai_compat_chat(
             max_tokens=max_tokens,
             timeout_s=timeout_s,
             temperature=temperature,
+            emit_thinking=emit_thinking,
         )
 
     try:
@@ -406,6 +454,7 @@ def run_openai_codex_chat(
     load_history_messages: Callable[[], List[Dict[str, Any]]],
     max_tokens: int = 4096,
     timeout_s: Optional[float] = None,
+    emit_thinking: Optional[Callable[[str], None]] = None,
 ) -> Tuple[str, str]:
     provider_key = str(provider_name or "openai_codex").strip().lower()
     provider_block = dict(settings.get(provider_key, {}) or {})
@@ -428,6 +477,7 @@ def run_openai_codex_chat(
             max_tokens=max_tokens,
             timeout_s=timeout_s,
             temperature=None,
+            emit_thinking=emit_thinking,
         )
 
     try:
@@ -453,6 +503,7 @@ def run_codex_cli_chat(
     cancel_event: Optional[ThreadEvent] = None,
     max_tokens: int = 4096,
     timeout_s: Optional[float] = None,
+    emit_thinking: Optional[Callable[[str], None]] = None,
 ) -> Tuple[str, str]:
     provider_key = str(provider_name or "codex_cli").strip().lower()
     provider_block = dict(settings.get(provider_key, {}) or {})
@@ -483,6 +534,7 @@ def run_codex_cli_chat(
             if cancel_event is not None
             else None,
             timeout_grace_s=5.0,
+            emit_thinking=emit_thinking,
         )
 
     try:
@@ -507,6 +559,7 @@ def run_antigravity_cli_chat(
     cancel_event: Optional[ThreadEvent] = None,
     max_tokens: int = 4096,
     timeout_s: Optional[float] = None,
+    emit_thinking: Optional[Callable[[str], None]] = None,
 ) -> Tuple[str, str]:
     provider_key = str(provider_name or "antigravity_cli").strip().lower()
     provider_block = dict(settings.get(provider_key, {}) or {})
@@ -535,6 +588,7 @@ def run_antigravity_cli_chat(
             if cancel_event is not None
             else None,
             timeout_grace_s=15.0,
+            emit_thinking=emit_thinking,
         )
 
     try:
@@ -557,6 +611,7 @@ def run_anthropic_chat(
     load_history_messages: Callable[[], List[Dict[str, Any]]],
     max_tokens: int = 4096,
     timeout_s: Optional[float] = None,
+    emit_thinking: Optional[Callable[[str], None]] = None,
 ) -> Tuple[str, str]:
     provider_key = str(provider_name or "anthropic").strip().lower()
     provider_block = dict(settings.get(provider_key, {}) or {})
@@ -586,11 +641,16 @@ def run_anthropic_chat(
         base_url = ""
 
     model_name = str(model or "claude-sonnet-4-5").strip() or "claude-sonnet-4-5"
+    reasoning_effort = normalize_reasoning_effort(
+        provider_block.get("reasoning_effort")
+        or (settings.get("agent") or {}).get("reasoning_effort")
+    )
     provider = UnifiedLLMProvider(
         provider_name="anthropic",
         api_key=api_key,
         api_base=base_url or None,
         default_model=model_name,
+        reasoning_effort=reasoning_effort or None,
     )
     user_prompt, messages = _build_provider_messages(
         prompt=prompt,
@@ -608,6 +668,7 @@ def run_anthropic_chat(
             max_tokens=max_tokens,
             timeout_s=timeout_s,
             temperature=0.7,
+            emit_thinking=emit_thinking,
         )
 
     try:
@@ -630,6 +691,7 @@ def run_gemini_chat(
     load_history_messages: Optional[Callable[[], List[Dict[str, Any]]]] = None,
     max_tokens: int = 4096,
     timeout_s: Optional[float] = None,
+    emit_thinking: Optional[Callable[[str], None]] = None,
 ) -> Tuple[str, str]:
     provider_key = str(provider_name or "gemini").strip().lower()
     config = dict(settings.get(provider_key, {}) or {})
@@ -703,6 +765,7 @@ def run_gemini_chat(
                 max_tokens=effective_max_tokens,
                 timeout_s=timeout_s,
                 temperature=0.7,
+                emit_thinking=emit_thinking,
             )
 
         try:
@@ -1158,7 +1221,12 @@ def build_ollama_llm_callable(
             msg.get("tool_calls"),
             allowed_tool_names=allowed_tool_names,
         )
-        content = extract_text(response)
+        # Keep thinking separate from visible content on tool-calling turns so
+        # reasoning isn't duplicated into both `content` and `reasoning_content`.
+        if tool_calls and not str(msg.get("content") or "").strip():
+            content = ""
+        else:
+            content = extract_text(response)
         logger.info(
             "annolid-bot ollama raw response model=%s done_reason=%s content_chars=%d tool_calls=%d",
             model_id,

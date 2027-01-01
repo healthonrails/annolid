@@ -77,6 +77,7 @@ from .session_store import (
     record_turn_snapshot,
     resolve_system_prompt_content,
 )
+from .stream_progress import capture_iteration_thinking
 from .subagent_orchestrator import SubagentSwarmOrchestrator, parse_swarm_roles
 from .tool_call_utils import strip_tool_call_markup
 from .tool_execution import (
@@ -483,6 +484,7 @@ class AgentLoop(AgentToolExecutionMixin):
                 recent_tool_cycle_signatures: List[tuple[str, ...]] = []
                 last_iteration = 0
                 last_raw_assistant_text = ""
+                thinking_blocks: List[str] = []
                 empty_final_repair_used = False
                 unknown_tool_recovery_used = False
 
@@ -526,16 +528,13 @@ class AgentLoop(AgentToolExecutionMixin):
                             if session_id and session_id.startswith("swarm:")
                             else "planner"
                         )
-                        stream_tracker = StreamTokenProgressTracker(
+                        stream_tracker = self._build_stream_tracker(
                             on_progress=on_progress,
                             on_chunk=on_chunk,
                             on_event=on_event,
-                            dispatch_progress=self._dispatch_progress,
-                            background_tasks=self._background_tasks,
-                            notify_visualizer=self._notify_swarm_visualizer,
+                            has_prior_thinking=bool(thinking_blocks),
                             active_node_id=active_node_id,
                             parent_id=parent_id,
-                            logger_obj=self._logger,
                         )
 
                         compaction = self._plan_context_compaction(messages)
@@ -579,6 +578,18 @@ class AgentLoop(AgentToolExecutionMixin):
                         last_raw_assistant_text = assistant_text
                         raw_extracted_calls = self._extract_tool_calls(response)
                         tool_calls = self._sanitize_tool_calls(raw_extracted_calls)
+                        iter_thinking = await self._capture_iteration_thinking(
+                            stream_tracker=stream_tracker,
+                            assistant_text=assistant_text,
+                            reasoning=reasoning,
+                            has_prior_thinking=bool(thinking_blocks),
+                            has_tool_calls=bool(tool_calls),
+                            active_node_id=active_node_id,
+                            on_event=on_event,
+                            on_progress=on_progress,
+                        )
+                        if iter_thinking:
+                            thinking_blocks.append(iter_thinking)
                         self._logger.info(
                             "annolid-bot profile iteration session=%s model=%s iteration=%d llm_ms=%.1f tool_calls=%d",
                             session_id,
@@ -713,6 +724,7 @@ class AgentLoop(AgentToolExecutionMixin):
                             empty_final_repair_used=empty_final_repair_used,
                             llm_total_ms=llm_total_ms,
                             run_started=run_started,
+                            thinking="\n\n".join(thinking_blocks).strip(),
                             logger_obj=self._logger,
                         )
                         return loop_result
@@ -741,6 +753,7 @@ class AgentLoop(AgentToolExecutionMixin):
                         tool_runs=tool_runs,
                         media=messages_media,
                         stopped_reason="cancelled",
+                        thinking="\n\n".join(thinking_blocks).strip(),
                     )
                     return loop_result
 
@@ -777,6 +790,7 @@ class AgentLoop(AgentToolExecutionMixin):
                     empty_final_repair_used=empty_final_repair_used,
                     llm_total_ms=llm_total_ms,
                     run_started=run_started,
+                    thinking="\n\n".join(thinking_blocks).strip(),
                     logger_obj=self._logger,
                 )
                 return loop_result
@@ -816,6 +830,55 @@ class AgentLoop(AgentToolExecutionMixin):
                     logger_obj=self._logger,
                 )
                 await self._disconnect_mcp()
+
+    def _build_stream_tracker(
+        self,
+        *,
+        on_progress: Optional[Callable[[str], Any]],
+        on_chunk: Optional[Callable[[str], Any]],
+        on_event: Optional[Callable[[Dict[str, Any]], Any]],
+        has_prior_thinking: bool,
+        active_node_id: str,
+        parent_id: str,
+    ) -> StreamTokenProgressTracker:
+        return StreamTokenProgressTracker(
+            on_progress=on_progress,
+            on_chunk=on_chunk,
+            on_event=on_event,
+            thinking_prefix="\n\n" if has_prior_thinking else "",
+            dispatch_progress=self._dispatch_progress,
+            background_tasks=self._background_tasks,
+            notify_visualizer=self._notify_swarm_visualizer,
+            active_node_id=active_node_id,
+            parent_id=parent_id,
+            logger_obj=self._logger,
+        )
+
+    async def _capture_iteration_thinking(
+        self,
+        *,
+        stream_tracker: StreamTokenProgressTracker,
+        assistant_text: str,
+        reasoning: str,
+        has_prior_thinking: bool,
+        has_tool_calls: bool,
+        active_node_id: str,
+        on_event: Optional[Callable[[Dict[str, Any]], Any]],
+        on_progress: Optional[Callable[[str], Any]],
+    ) -> str:
+        return await capture_iteration_thinking(
+            stream_tracker=stream_tracker,
+            assistant_text=assistant_text,
+            reasoning=reasoning,
+            has_prior_thinking=has_prior_thinking,
+            has_tool_calls=has_tool_calls,
+            active_node_id=active_node_id,
+            on_event=on_event,
+            on_progress=on_progress,
+            dispatch_progress=self._dispatch_progress,
+            extract_think_fn=self._extract_think,
+            logger_obj=self._logger,
+        )
 
     def _record_meta_learning_turn(
         self,

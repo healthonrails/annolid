@@ -1,11 +1,45 @@
 from __future__ import annotations
 
+import re
 import sys
+import time
 from datetime import datetime
-from typing import Optional
+from typing import Optional, Tuple
 
 from qtpy import QtCore, QtGui, QtWidgets
 from annolid.gui.qt_compat import palette_color_role
+
+_BUBBLE_THINK_BLOCK_RE = re.compile(
+    r"<(think|thinking|thought)>([\s\S]*?)</\1>",
+    re.IGNORECASE,
+)
+_BUBBLE_UNCLOSED_THINK_RE = re.compile(
+    r"<(think|thinking|thought)>([\s\S]*)$",
+    re.IGNORECASE,
+)
+
+
+def _split_embedded_thinking(text: str) -> Tuple[str, str]:
+    """Extract embedded `<think>`/`<thinking>`/`<thought>` blocks from raw text."""
+    raw = str(text or "")
+    if not raw or "<" not in raw:
+        return "", raw
+    thoughts: list[str] = []
+
+    def _collect(match: re.Match[str]) -> str:
+        body = str(match.group(2) or "").strip()
+        if body:
+            thoughts.append(body)
+        return ""
+
+    cleaned = _BUBBLE_THINK_BLOCK_RE.sub(_collect, raw)
+    unclosed = _BUBBLE_UNCLOSED_THINK_RE.search(cleaned)
+    if unclosed is not None:
+        tail = str(unclosed.group(2) or "").strip()
+        if tail:
+            thoughts.append(tail)
+        cleaned = cleaned[: unclosed.start()]
+    return "\n\n".join(thoughts).strip(), re.sub(r"\n{3,}", "\n\n", cleaned).strip()
 
 
 def _emoji_supported(text: str) -> bool:
@@ -33,6 +67,8 @@ def _symbol_text(preferred: str, fallback: str) -> str:
 
 class _ChatBubble(QtWidgets.QFrame):
     """Single chat bubble row with timestamp, collapsible thinking, and theme-aware styles."""
+
+    thinkingToggled = QtCore.Signal()
 
     def __init__(
         self,
@@ -70,6 +106,10 @@ class _ChatBubble(QtWidgets.QFrame):
         self._thinking_text = ""
         self._thinking_finished = False
         self._thinking_user_collapsed = False
+        self._thinking_user_expanded = False
+        self._thinking_is_placeholder = False
+        self._thinking_started_at: Optional[float] = None
+        self._thinking_elapsed_s: Optional[float] = None
         self._is_dark_theme = self._detect_dark_theme()
 
         self.setObjectName("chatBubble")
@@ -126,7 +166,6 @@ class _ChatBubble(QtWidgets.QFrame):
             doc_layout.documentSizeChanged.connect(self._sync_message_height)
 
         self.main_layout.addWidget(self.message_view)
-        self._render_markdown(self._raw_text)
 
         self.thinking_toggle_button: Optional[QtWidgets.QToolButton] = None
         self.thinking_view: Optional[QtWidgets.QTextBrowser] = None
@@ -168,6 +207,8 @@ class _ChatBubble(QtWidgets.QFrame):
                 thinking_layout.documentSizeChanged.connect(self._sync_thinking_height)
             self.thinking_view.hide()
             self.main_layout.insertWidget(thinking_insert_idx + 1, self.thinking_view)
+
+        self.set_text(self._raw_text)
 
         self.footer_layout = QtWidgets.QHBoxLayout()
         self.footer_layout.setContentsMargins(0, 4, 0, 0)
@@ -278,16 +319,49 @@ class _ChatBubble(QtWidgets.QFrame):
     def _apply_thinking_doc_styles(self, *, is_dark: bool) -> None:
         if self.thinking_doc is None:
             return
-        thinking_fg = "#AAB2BD" if is_dark else "#5f6368"
+        if is_dark:
+            thinking_fg = "#AEB6C2"
+            code_bg = "rgba(255, 255, 255, 0.08)"
+            code_fg = "#D6DCE5"
+            border_fg = "rgba(255, 255, 255, 0.16)"
+        else:
+            thinking_fg = "#525860"
+            code_bg = "rgba(0, 0, 0, 0.06)"
+            code_fg = "#2c3138"
+            border_fg = "rgba(0, 0, 0, 0.15)"
         self.thinking_doc.setDefaultStyleSheet(
             f"""
-            body, p, li, ul, ol {{
+            body, p, li, ul, ol, blockquote {{
                 color: {thinking_fg};
                 font-size: 12px;
-                line-height: 1.35;
+                line-height: 1.4;
             }}
             p {{ margin: 0 0 6px 0; }}
             p:last-child {{ margin-bottom: 0; }}
+            ul, ol {{ margin: 2px 0 6px 16px; }}
+            blockquote {{
+                margin: 4px 0;
+                padding-left: 8px;
+                border-left: 2px solid {border_fg};
+            }}
+            pre {{
+                font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, Courier, monospace;
+                font-size: 11px;
+                background: {code_bg};
+                color: {code_fg};
+                border: 1px solid {border_fg};
+                border-radius: 4px;
+                padding: 6px 8px;
+                margin: 4px 0;
+            }}
+            code {{
+                font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, Courier, monospace;
+                font-size: 11px;
+                background: {code_bg};
+                color: {code_fg};
+                padding: 1px 3px;
+                border-radius: 3px;
+            }}
             """
         )
 
@@ -369,7 +443,15 @@ class _ChatBubble(QtWidgets.QFrame):
         self._render_markdown(self._raw_text)
 
     def set_text(self, text: str) -> None:
-        self._raw_text = str(text or "")
+        raw = str(text or "")
+        if not self._is_user and "<" in raw:
+            embedded_thinking, clean_answer = _split_embedded_thinking(raw)
+            if embedded_thinking:
+                if not self._thinking_text or self._thinking_is_placeholder:
+                    self.set_thinking_text(embedded_thinking, in_progress=False)
+                    self.finish_thinking(collapse=True)
+                raw = clean_answer
+        self._raw_text = raw
         self._render_markdown(self._raw_text)
 
     def text(self) -> str:
@@ -465,22 +547,42 @@ class _ChatBubble(QtWidgets.QFrame):
         self._sync_message_height()
         self._sync_thinking_height()
 
-    def set_thinking_text(self, text: str, *, in_progress: bool = True) -> None:
+    def set_thinking_placeholder(self, text: str = "Thinking.") -> None:
+        """Show a transient loading indicator that auto-hides if no real thinking arrives."""
+        self.set_thinking_text(text, in_progress=True, is_placeholder=True)
+
+    def set_thinking_text(
+        self,
+        text: str,
+        *,
+        in_progress: bool = True,
+        is_placeholder: bool = False,
+    ) -> None:
         if self._is_user:
             return
         value = str(text or "").strip()
-        unchanged = value == self._thinking_text and (
-            not in_progress or not self._thinking_finished
+        if is_placeholder and self._thinking_text and not self._thinking_is_placeholder:
+            return
+        unchanged = (
+            value == self._thinking_text
+            and bool(is_placeholder) == self._thinking_is_placeholder
+            and (not in_progress or not self._thinking_finished)
         )
         self._thinking_text = value
+        self._thinking_is_placeholder = bool(is_placeholder)
         if in_progress:
             self._thinking_finished = False
+            if self._thinking_started_at is None and value:
+                self._thinking_started_at = time.monotonic()
+            self._thinking_elapsed_s = None
         if self.thinking_toggle_button is None or self.thinking_view is None:
             return
         if not value:
             self.thinking_toggle_button.hide()
             self.thinking_view.hide()
             return
+        bar = self.thinking_view.verticalScrollBar()
+        was_near_bottom = bar is None or int(bar.maximum() - bar.value()) <= 24
         if not unchanged and self.thinking_doc is not None:
             if hasattr(self.thinking_doc, "setMarkdown"):
                 self.thinking_doc.setMarkdown(value)
@@ -490,21 +592,36 @@ class _ChatBubble(QtWidgets.QFrame):
         if not self._thinking_user_collapsed:
             self.thinking_view.show()
         self._sync_thinking_height()
+        if (
+            in_progress
+            and was_near_bottom
+            and bar is not None
+            and self.thinking_view.isVisible()
+        ):
+            bar.setValue(bar.maximum())
         self._refresh_thinking_toggle_text()
 
     def finish_thinking(self, collapse: bool = True) -> None:
         if self._is_user:
             return
+        if self._thinking_started_at is not None and self._thinking_elapsed_s is None:
+            self._thinking_elapsed_s = max(
+                0.0, time.monotonic() - self._thinking_started_at
+            )
         self._thinking_finished = True
         if self.thinking_toggle_button is None or self.thinking_view is None:
             return
-        if not self._thinking_text:
+        if not self._thinking_text or self._thinking_is_placeholder:
+            self._thinking_text = ""
+            self._thinking_is_placeholder = False
             self.thinking_toggle_button.hide()
             self.thinking_view.hide()
+            self.thinkingToggled.emit()
             return
-        if collapse:
+        if collapse and not self._thinking_user_expanded:
             self.thinking_view.hide()
         self._refresh_thinking_toggle_text()
+        self.thinkingToggled.emit()
 
     def toggle_thinking_content(self) -> None:
         if self.thinking_view is None or self.thinking_toggle_button is None:
@@ -513,9 +630,11 @@ class _ChatBubble(QtWidgets.QFrame):
             return
         next_visible = not self.thinking_view.isVisible()
         self._thinking_user_collapsed = not next_visible
+        self._thinking_user_expanded = next_visible
         self.thinking_view.setVisible(next_visible)
         self._refresh_thinking_toggle_text()
         self._sync_thinking_height()
+        self.thinkingToggled.emit()
 
     def _refresh_thinking_toggle_text(self) -> None:
         if self.thinking_toggle_button is None:
@@ -525,7 +644,17 @@ class _ChatBubble(QtWidgets.QFrame):
         )
         chevron = "▼" if is_open else "▶"
         status = "finished" if self._thinking_finished else "running"
-        self.thinking_toggle_button.setText(f"{chevron} Thinking ({status})")
+        elapsed: Optional[float] = None
+        if self._thinking_finished:
+            elapsed = self._thinking_elapsed_s
+        elif self._thinking_started_at is not None:
+            elapsed = max(0.0, time.monotonic() - self._thinking_started_at)
+        if elapsed is not None and elapsed >= 1.0:
+            self.thinking_toggle_button.setText(
+                f"{chevron} Thinking ({status} · {int(round(elapsed))}s)"
+            )
+        else:
+            self.thinking_toggle_button.setText(f"{chevron} Thinking ({status})")
 
     def _speak(self) -> None:
         if callable(self._on_speak):

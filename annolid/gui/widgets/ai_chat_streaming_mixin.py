@@ -49,19 +49,55 @@ class AIChatStreamingMixin:
             return
         if self._current_response_bubble is None:
             return
-        lines: List[str] = []
-        if self.enable_progress_stream and self._progress_lines:
-            lines.extend(self._progress_lines[:32])
-        if not lines:
-            dots = "." * ((self._typing_tick % 3) + 1)
-            lines = [f"Thinking{dots}"]
         bubble = self._current_response_bubble
-        rendered = "\n\n".join(lines)
-        if getattr(bubble, "_thinking_text", "") == rendered:
+        thinking_parts = getattr(self, "_thinking_stream_parts", None) or []
+        reasoning_text = "".join(thinking_parts).strip()
+        step_lines: List[str] = []
+        if self.enable_progress_stream and self._progress_lines:
+            # _progress_lines stores newest first for unit-test compatibility;
+            # display steps chronologically (oldest -> newest) for readability.
+            step_lines = [
+                str(item).strip()
+                for item in reversed(self._progress_lines[:24])
+                if str(item or "").strip()
+            ]
+
+        sections: List[str] = []
+        if reasoning_text:
+            sections.append(reasoning_text)
+        if step_lines:
+            if reasoning_text:
+                sections.append("\n".join(f"- {step}" for step in step_lines))
+            else:
+                sections.append("\n\n".join(step_lines))
+
+        if not sections:
+            if self._has_streamed_response_chunk:
+                if getattr(bubble, "_thinking_is_placeholder", False):
+                    bubble.finish_thinking(collapse=True)
+                return
+            dots = "." * ((self._typing_tick % 3) + 1)
+            placeholder = f"Thinking{dots}"
+            if getattr(bubble, "_thinking_text", "") == placeholder and getattr(
+                bubble, "_thinking_is_placeholder", False
+            ):
+                bubble._refresh_thinking_toggle_text()
+                return
+            bubble.set_thinking_placeholder(placeholder)
+            safe_single_shot(self, 0, lambda b=bubble: self._reflow_single_bubble(b))
+            safe_single_shot(self, 0, self._scroll_to_bottom_if_following)
+            return
+
+        rendered = "\n\n---\n\n".join(sections) if len(sections) > 1 else sections[0]
+        if getattr(bubble, "_thinking_text", "") == rendered and not getattr(
+            bubble, "_thinking_is_placeholder", False
+        ):
+            bubble._refresh_thinking_toggle_text()
             return
         bubble.set_thinking_text(
             rendered,
             in_progress=True,
+            is_placeholder=False,
         )
         safe_single_shot(self, 0, lambda b=bubble: self._reflow_single_bubble(b))
         safe_single_shot(self, 0, self._scroll_to_bottom_if_following)
@@ -341,6 +377,7 @@ class AIChatStreamingMixin:
         self._latest_progress_text = ""
         self._has_streamed_response_chunk = False
         self._progress_lines = []
+        self._thinking_stream_parts = []
         assistant_name = self._assistant_display_name()
         self.status_label.setText("")
         self._current_response_bubble = self._add_bubble(
@@ -350,7 +387,7 @@ class AIChatStreamingMixin:
             allow_regenerate=True,
             allow_stop=True,
         )
-        self._current_response_bubble.set_thinking_text("Thinking.", in_progress=True)
+        self._current_response_bubble.set_thinking_placeholder("Thinking.")
         self.is_streaming_chat = True
         self.send_button.setEnabled(bool(self.prompt_text_edit.toPlainText().strip()))
         self.send_button.setToolTip("Queue follow-up message (Ctrl+Enter)")
@@ -442,6 +479,9 @@ class AIChatStreamingMixin:
         if event.kind == "chunk":
             self.stream_chat_chunk(event.text)
             return
+        if event.kind == "thinking":
+            self.stream_chat_thinking(event.text)
+            return
         if event.kind == "progress":
             self.stream_chat_progress(event.text)
             return
@@ -458,13 +498,27 @@ class AIChatStreamingMixin:
     def stream_chat_chunk(self, chunk: str) -> None:
         if self._current_response_bubble is None:
             return
+        bubble = self._current_response_bubble
         if not self._has_streamed_response_chunk:
             self._has_streamed_response_chunk = True
-            self._current_response_bubble.set_text("")
-        bubble = self._current_response_bubble
+            bubble.set_text("")
+            # Transition thinking to finished/collapsed once visible answer starts streaming.
+            bubble.finish_thinking(collapse=True)
         bubble.append_text(chunk)
         safe_single_shot(self, 0, lambda b=bubble: self._reflow_single_bubble(b))
         safe_single_shot(self, 0, self._scroll_to_bottom_if_following)
+
+    @QtCore.Slot(str)
+    def stream_chat_thinking(self, chunk: str) -> None:
+        delta = str(chunk or "")
+        if not delta or self._current_response_bubble is None:
+            return
+        parts = getattr(self, "_thinking_stream_parts", None)
+        if not isinstance(parts, list):
+            parts = []
+            self._thinking_stream_parts = parts
+        parts.append(delta)
+        self._render_progress_in_bubble()
 
     @QtCore.Slot(str)
     def stream_chat_progress(self, update: str) -> None:
@@ -477,7 +531,17 @@ class AIChatStreamingMixin:
             "loading tools and context",
             "prepared system prompt",
             "received model response",
+            "finalizing response",
+            "response ready",
+            "response failed",
         }
+        if text.lower() in {
+            "received model response",
+            "finalizing response",
+            "response ready",
+            "response failed",
+        }:
+            return
         parts = [part.strip() for part in text.splitlines() if part.strip()]
         if not parts:
             return
@@ -513,8 +577,8 @@ class AIChatStreamingMixin:
             )
             self._current_response_bubble = bubble
 
-        self._current_response_bubble.finish_thinking(collapse=True)
         if is_error:
+            self._current_response_bubble.finish_thinking(collapse=True)
             if self._has_streamed_response_chunk:
                 current = self._current_response_bubble.text()
                 self._current_response_bubble.set_text((current + "\n" + text).strip())
@@ -526,6 +590,7 @@ class AIChatStreamingMixin:
                 self.status_label.setText("Error")
         elif text:
             self._current_response_bubble.set_text(text)
+            self._current_response_bubble.finish_thinking(collapse=True)
             status = str(turn_status or "").strip().lower()
             if status == TURN_STATUS_CANCELLED:
                 self.status_label.setText("Cancelled")
@@ -534,6 +599,7 @@ class AIChatStreamingMixin:
             else:
                 self.status_label.setText("Done")
         else:
+            self._current_response_bubble.finish_thinking(collapse=True)
             self.status_label.setText("Done")
 
         self.is_streaming_chat = False
@@ -552,6 +618,7 @@ class AIChatStreamingMixin:
         self._current_response_bubble = None
         self._current_progress_bubble = None
         self._progress_lines = []
+        self._thinking_stream_parts = []
         self._last_final_message_text = text.strip()
         self._last_final_message_is_error = bool(is_error)
         self._last_final_message_ts = now

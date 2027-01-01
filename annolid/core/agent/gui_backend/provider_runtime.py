@@ -47,6 +47,7 @@ def run_fast_provider_chat(
     emit_chunk: Callable[[str], None],
     emit_final: Callable[[str, bool], None],
     persist_turn: Callable[[str, str], None],
+    emit_thinking: Optional[Callable[[str], None]] = None,
 ) -> None:
     image = image_path if include_image else ""
     load_history = load_history_messages if include_history else (lambda: [])
@@ -65,6 +66,7 @@ def run_fast_provider_chat(
             persist_turn=lambda user_text, assistant_text: persist_turn(
                 user_text, assistant_text
             ),
+            emit_thinking=emit_thinking,
         )
         return
     if kind == "openai_compat":
@@ -77,6 +79,7 @@ def run_fast_provider_chat(
             load_history_messages=load_history,
             max_tokens=320 if include_image else 640,
             timeout_s=timeout_s,
+            emit_thinking=emit_thinking,
         )
         persist_turn(user_prompt, text)
         emit_final(text, False)
@@ -91,6 +94,7 @@ def run_fast_provider_chat(
             load_history_messages=load_history,
             max_tokens=320 if include_image else 640,
             timeout_s=timeout_s,
+            emit_thinking=emit_thinking,
         )
         persist_turn(user_prompt, text)
         emit_final(text, False)
@@ -106,6 +110,7 @@ def run_fast_provider_chat(
             session_id=session_id,
             max_tokens=320 if include_image else 640,
             timeout_s=timeout_s,
+            emit_thinking=emit_thinking,
         )
         persist_turn(user_prompt, text)
         emit_final(text, False)
@@ -121,6 +126,7 @@ def run_fast_provider_chat(
             session_id=session_id,
             max_tokens=320 if include_image else 640,
             timeout_s=max(float(timeout_s or 0.0), 240.0),
+            emit_thinking=emit_thinking,
         )
         persist_turn(user_prompt, text)
         emit_final(text, False)
@@ -135,6 +141,7 @@ def run_fast_provider_chat(
             load_history_messages=load_history,
             max_tokens=320 if include_image else 640,
             timeout_s=timeout_s,
+            emit_thinking=emit_thinking,
         )
         persist_turn(user_prompt, text)
         emit_final(text, False)
@@ -146,6 +153,7 @@ def run_fast_provider_chat(
             model=model,
             provider_name=provider,
             settings=settings,
+            emit_thinking=emit_thinking,
         )
         persist_turn(user_prompt, text)
         emit_final(text, False)
@@ -163,6 +171,7 @@ def run_ollama_chat(
     emit_chunk: Callable[[str], None],
     emit_final: Callable[[str, bool], None],
     persist_turn: Callable[[str, str], None],
+    emit_thinking: Optional[Callable[[str], None]] = None,
 ) -> None:
     run_ollama_streaming_chat(
         prompt=prompt,
@@ -175,6 +184,7 @@ def run_ollama_chat(
         persist_turn=lambda user_text, assistant_text: persist_turn(
             user_text, assistant_text
         ),
+        emit_thinking=emit_thinking,
     )
 
 
@@ -189,6 +199,7 @@ def run_openai_chat(
     session_id: str = "",
     timeout_s: Optional[float] = None,
     max_tokens: int = 4096,
+    emit_thinking: Optional[Callable[[str], None]] = None,
 ) -> Tuple[str, str]:
     kind = provider_kind(settings, provider_name)
     if kind == "codex_cli":
@@ -202,6 +213,7 @@ def run_openai_chat(
             session_id=session_id,
             timeout_s=timeout_s,
             max_tokens=max_tokens,
+            emit_thinking=emit_thinking,
         )
     if kind == "antigravity_cli":
         return run_antigravity_cli_chat(
@@ -214,6 +226,7 @@ def run_openai_chat(
             session_id=session_id,
             timeout_s=max(float(timeout_s or 0.0), 240.0),
             max_tokens=max_tokens,
+            emit_thinking=emit_thinking,
         )
     if kind == "openai_codex":
         return run_openai_codex_chat(
@@ -225,6 +238,7 @@ def run_openai_chat(
             load_history_messages=load_history_messages,
             timeout_s=timeout_s,
             max_tokens=max_tokens,
+            emit_thinking=emit_thinking,
         )
     if kind == "anthropic":
         return run_anthropic_chat(
@@ -236,6 +250,7 @@ def run_openai_chat(
             load_history_messages=load_history_messages,
             timeout_s=timeout_s,
             max_tokens=max_tokens,
+            emit_thinking=emit_thinking,
         )
     return run_openai_compat_chat(
         prompt=prompt,
@@ -246,6 +261,7 @@ def run_openai_chat(
         load_history_messages=load_history_messages,
         timeout_s=timeout_s,
         max_tokens=max_tokens,
+        emit_thinking=emit_thinking,
     )
 
 
@@ -256,6 +272,7 @@ def run_gemini_provider_chat(
     model: str,
     provider_name: str,
     settings: Dict[str, Any],
+    emit_thinking: Optional[Callable[[str], None]] = None,
 ) -> Tuple[str, str]:
     return run_gemini_chat(
         prompt=prompt,
@@ -263,4 +280,5 @@ def run_gemini_provider_chat(
         model=model,
         provider_name=provider_name,
         settings=settings,
+        emit_thinking=emit_thinking,
     )

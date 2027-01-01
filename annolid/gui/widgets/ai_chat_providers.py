@@ -468,6 +468,7 @@ class StreamingChatProvidersMixin:
             "fast_mode_timeout_seconds": self._fast_mode_timeout_seconds,
             "emit_progress": self._emit_progress,
             "emit_chunk": self._emit_chunk,
+            "emit_thinking": self._emit_thinking,
             "emit_final": lambda message, is_error: self._emit_final(
                 message, is_error=is_error
             ),
@@ -608,6 +609,8 @@ class StreamingChatProvidersMixin:
                 sig = _inspect.signature(loop.run)
                 if "on_chunk" in sig.parameters:
                     loop_run_kwargs["on_chunk"] = self._emit_chunk
+                if "on_event" in sig.parameters:
+                    loop_run_kwargs["on_event"] = self._handle_agent_loop_event
                 if "cancel_event" in sig.parameters:
                     loop_run_kwargs["cancel_event"] = self._cancel_event
                 if "routine_recorder" in sig.parameters and active_recorder is not None:
@@ -623,6 +626,9 @@ class StreamingChatProvidersMixin:
                     if asyncio.iscoroutine(maybe_coro):
                         await maybe_coro
         self._raise_if_cancelled()
+        result_thinking = str(getattr(result, "thinking", "") or "").strip()
+        if result_thinking and not getattr(self, "_captured_thinking_chunks", None):
+            self._emit_thinking(result_thinking)
         self._emit_progress("Received model response")
         (
             text,

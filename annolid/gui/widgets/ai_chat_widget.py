@@ -203,6 +203,7 @@ class AIChatWidget(
         self._load_quick_actions_from_settings()
         self._current_progress_bubble: Optional[_ChatBubble] = None
         self._progress_lines: List[str] = []
+        self._thinking_stream_parts: List[str] = []
         self._last_final_message_text: str = ""
         self._last_final_message_is_error: bool = False
         self._last_final_message_ts: float = 0.0
@@ -1241,6 +1242,11 @@ class AIChatWidget(
         bubble.setSizePolicy(
             QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Minimum
         )
+        bubble.thinkingToggled.connect(
+            lambda b=bubble: safe_single_shot(
+                self, 0, lambda target=b: self._reflow_single_bubble(target)
+            )
+        )
         bubble.apply_layout_width(
             self._bubble_max_width() - 24, self._bubble_max_width()
         )
@@ -1647,7 +1653,7 @@ class AIChatWidget(
                     history_role=role,
                 )
             elif role == "assistant":
-                self._add_bubble(
+                bubble = self._add_bubble(
                     self._assistant_display_name(),
                     content,
                     is_user=False,
@@ -1656,6 +1662,11 @@ class AIChatWidget(
                     history_role=role,
                     allow_regenerate=True,
                 )
+                saved_thinking = str(msg.get("thinking") or "").strip()
+                if saved_thinking:
+                    bubble.set_thinking_text(saved_thinking, in_progress=False)
+                if getattr(bubble, "_thinking_text", ""):
+                    bubble.finish_thinking(collapse=True)
             elif role == "system":
                 self._add_bubble(
                     "System",

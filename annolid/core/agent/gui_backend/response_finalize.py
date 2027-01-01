@@ -147,10 +147,12 @@ def ensure_non_empty_final_text(text: str, *, provider: str, model: str) -> str:
 
 
 def sanitize_final_response_text(text: str) -> str:
+    from annolid.core.agent.stream_progress import strip_think_tags
+
     value = str(text or "").strip()
     if not value:
         return ""
-    value = re.sub(r"<think>[\s\S]*?</think>", "", value, flags=re.IGNORECASE)
+    value = strip_think_tags(value)
     value = re.sub(
         r"<\|tool_calls_section_begin\|>[\s\S]*?<\|tool_calls_section_end\|>",
         "",

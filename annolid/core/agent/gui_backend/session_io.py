@@ -26,6 +26,7 @@ from .turn_state import (
 
 logger = logging.getLogger(__name__)
 _CHUNK_EVENT_SEQ = itertools.count(1)
+_THINKING_EVENT_SEQ = itertools.count(1)
 _PROGRESS_EVENT_SEQ = itertools.count(1)
 
 
@@ -92,7 +93,7 @@ def decode_outbound_chat_event(payload_text: str) -> Optional[OutboundChatEvent]
         return None
     direction = str(payload.get("direction") or "").strip().lower() or "outbound"
     kind = str(payload.get("kind") or "").strip().lower()
-    if kind not in {"chunk", "progress", "final"}:
+    if kind not in {"chunk", "thinking", "progress", "final"}:
         return None
     return OutboundChatEvent(
         direction=direction,
@@ -150,6 +151,13 @@ def _emit_outbound_chat_event(widget: Any, event: OutboundChatEvent) -> None:
             QtCore.Qt.QueuedConnection,
             QtCore.Q_ARG(str, event.text),
         )
+    elif event.kind == "thinking":
+        QMetaObject.invokeMethod(
+            widget,
+            "stream_chat_thinking",
+            QtCore.Qt.QueuedConnection,
+            QtCore.Q_ARG(str, event.text),
+        )
     elif event.kind == "progress":
         QMetaObject.invokeMethod(
             widget,
@@ -178,6 +186,24 @@ def emit_chunk(*, widget: Any, chunk: str, turn_id: str = "") -> None:
             turn_id=str(turn_id or "").strip(),
             turn_status=TURN_STATUS_RUNNING,
             event_id=f"chunk-{seq}",
+        ),
+    )
+
+
+def emit_thinking(*, widget: Any, chunk: str, turn_id: str = "") -> None:
+    text = str(chunk or "")
+    if not text:
+        return
+    seq = next(_THINKING_EVENT_SEQ)
+    _emit_outbound_chat_event(
+        widget,
+        OutboundChatEvent(
+            direction="outbound",
+            kind="thinking",
+            text=text,
+            turn_id=str(turn_id or "").strip(),
+            turn_status=TURN_STATUS_RUNNING,
+            event_id=f"thinking-{seq}",
         ),
     )
 
@@ -354,16 +380,24 @@ def persist_turn(
     max_history_messages: int,
     workspace_memory: Any,
     persist_session_history: bool = True,
+    thinking_text: str = "",
 ) -> None:
     user_msg = _sanitize_persisted_turn_text(user_text)
     assistant_msg = _sanitize_persisted_turn_text(assistant_text)
+    clean_thinking = str(thinking_text or "").strip()
     if not user_msg and not assistant_msg:
         return
-    entries: List[Dict[str, str]] = []
+    entries: List[Dict[str, Any]] = []
     if user_msg:
         entries.append({"role": "user", "content": user_msg})
     if assistant_msg:
-        entries.append({"role": "assistant", "content": assistant_msg})
+        assistant_entry: Dict[str, Any] = {
+            "role": "assistant",
+            "content": assistant_msg,
+        }
+        if clean_thinking:
+            assistant_entry["thinking"] = clean_thinking
+        entries.append(assistant_entry)
 
     if persist_session_history and session_store and entries:
         try:
