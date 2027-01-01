@@ -54,12 +54,17 @@ def resolve_authorized_image_path(
         return None, f"Invalid image path: {exc}"
 
     roots: list[Path] = [ws, Path(tempfile.gettempdir()).resolve()]
-    brain_root = (Path.home() / ".gemini" / "antigravity" / "brain").expanduser()
-    try:
-        if brain_root.exists():
-            roots.append(brain_root.resolve())
-    except OSError:
-        pass
+    home = Path.home()
+    for candidate in (
+        home / ".gemini" / "antigravity-cli" / "brain",
+        home / ".gemini" / "antigravity" / "brain",
+    ):
+        try:
+            expanded = candidate.expanduser()
+            if expanded.exists():
+                roots.append(expanded.resolve())
+        except OSError:
+            continue
     for root in allowed_read_roots or ():
         root_text = str(root or "").strip()
         if root_text:

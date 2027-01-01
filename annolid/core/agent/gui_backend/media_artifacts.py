@@ -191,12 +191,17 @@ def _is_internal_temp_snapshot(path: Path, tempdir: Path) -> bool:
 def _default_agent_artifact_roots() -> List[Path]:
     """Return trusted artifact directories used by external CLI runtimes (e.g. agy)."""
     roots: List[Path] = []
-    brain_root = (Path.home() / ".gemini" / "antigravity" / "brain").expanduser()
-    try:
-        if brain_root.exists():
-            roots.append(brain_root.resolve())
-    except OSError:
-        pass
+    home = Path.home()
+    for candidate in (
+        home / ".gemini" / "antigravity-cli" / "brain",
+        home / ".gemini" / "antigravity" / "brain",
+    ):
+        try:
+            expanded = candidate.expanduser()
+            if expanded.exists():
+                roots.append(expanded.resolve())
+        except OSError:
+            continue
     return roots
 
 

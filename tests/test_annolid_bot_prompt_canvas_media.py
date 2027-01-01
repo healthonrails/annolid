@@ -751,7 +751,7 @@ def test_antigravity_cli_stream_json_live_thinking_resume_and_brain_artifacts(
     fake_agy.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
     fake_agy.chmod(0o755)
 
-    brain_dir = tmp_path / ".gemini" / "antigravity" / "brain" / "conv-live-1"
+    brain_dir = tmp_path / ".gemini" / "antigravity-cli" / "brain" / "conv-live-1"
     brain_dir.mkdir(parents=True, exist_ok=True)
     brain_img = brain_dir / "mouse_diagram.png"
     brain_img.write_bytes(b"\x89PNG\r\n\x1a\nfake")
@@ -873,8 +873,8 @@ def test_antigravity_cli_stream_json_live_thinking_resume_and_brain_artifacts(
     assert "--output-format" in seen_cmds[0]
     assert seen_cmds[0][seen_cmds[0].index("--output-format") + 1] == "stream-json"
     assert "--conversation" not in seen_cmds[0]
-    # Print timeout leaves clean headroom under proc_timeout.
-    assert seen_cmds[0][seen_cmds[0].index("--print-timeout") + 1] == "290s"
+    # Print timeout leaves clean headroom under proc_timeout and bumps media prompts to 420s.
+    assert seen_cmds[0][seen_cmds[0].index("--print-timeout") + 1] == "410s"
 
     # Follow-up turn in the same session resumes --conversation conv-live-1.
     resp2 = asyncio.run(
@@ -961,9 +961,9 @@ def test_antigravity_cli_timeout_step_down_and_direct_cli_canvas_display(
     assert retry_calls == [("antigravity_cli", 300.0, 512, "gemini-4-neon-high")]
     assert any("gemini-4-neon-high" in msg for msg in progress_msgs)
 
-    # 3. Direct CLI _run_openai surfaces generated brain image AND displays it on canvas!
+    # 3. Direct CLI _run_openai surfaces generated antigravity-cli brain image AND displays on canvas!
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
-    brain_dir = tmp_path / ".gemini" / "antigravity" / "brain" / "conv-canvas"
+    brain_dir = tmp_path / ".gemini" / "antigravity-cli" / "brain" / "conv-canvas"
     brain_dir.mkdir(parents=True, exist_ok=True)
     gen_img = brain_dir / "rendered_mouse.png"
     qimg = QtGui.QImage(48, 36, QtGui.QImage.Format_RGB888)
@@ -1069,3 +1069,110 @@ def test_antigravity_cli_timeout_step_down_and_direct_cli_canvas_display(
         widget.shutdown()
         widget.deleteLater()
         app.processEvents()
+
+
+def test_antigravity_cli_transcript_tailing_and_partial_timeout_image_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+
+    from annolid.core.agent.providers import antigravity_cli_provider as agy_mod
+    from annolid.services.chat_media_gen import resolve_authorized_image_path
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    fake_agy = tmp_path / "agy"
+    fake_agy.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    fake_agy.chmod(0o755)
+
+    conv_id = "conv-timeout-recover"
+    brain_dir = tmp_path / ".gemini" / "antigravity-cli" / "brain" / conv_id
+    logs_dir = brain_dir / ".system_generated" / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    saved_jpg = brain_dir / "happy_new_year_2027_robots.jpg"
+    saved_jpg.write_bytes(b"\xff\xd8\xff\xe0realjpegpayload")
+
+    # Verify resolve_authorized_image_path authorizes ~/.gemini/antigravity-cli/brain images.
+    auth_path, auth_err = resolve_authorized_image_path(
+        str(saved_jpg), workspace=tmp_path / "workspace"
+    )
+    assert auth_err == ""
+    assert auth_path == saved_jpg.resolve()
+
+    # Write a real-style transcript.jsonl containing planner thinking and subagent call.
+    transcript = logs_dir / "transcript.jsonl"
+    transcript.write_text(
+        json.dumps(
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "thinking": "Robots should hold 2, 0, 2, and 7 for New Year 2027.",
+                "tool_calls": [
+                    {
+                        "name": "invoke_subagent",
+                        "args": {"TypeName": '"image-generator"'},
+                    }
+                ],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    class _TimeoutAfterV1Popen:
+        def __init__(self, cmd: List[str], **_kwargs: Any) -> None:
+            self.args = list(cmd)
+            self.pid = 77777
+            self.returncode = 1
+            self.stdin = io.StringIO()
+            self.stderr = io.StringIO(
+                "E0101 generate_image.go:175 error generating image: context canceled\n"
+            )
+            self.stdout = io.StringIO(
+                "\n".join(
+                    [
+                        json.dumps({"event": "init", "conversation_id": conv_id}),
+                        json.dumps(
+                            {
+                                "event": "result",
+                                "result": {
+                                    "conversation_id": conv_id,
+                                    "status": "TIMEOUT",
+                                    "error": "print timeout exceeded",
+                                },
+                            }
+                        ),
+                    ]
+                )
+                + "\n"
+            )
+
+        def wait(self, timeout: Any = None) -> int:
+            del timeout
+            return self.returncode
+
+        def poll(self) -> int:
+            return self.returncode
+
+    monkeypatch.setattr(agy_mod.subprocess, "Popen", _TimeoutAfterV1Popen)
+
+    streamed_thoughts: List[str] = []
+    streamed_progress: List[str] = []
+    streamed_artifacts: List[str] = []
+
+    res = agy_mod.run_antigravity_cli_prompt(
+        prompt="generate a happy new year image with four cute robots",
+        model="gemini-4-neon-xhigh",
+        cli_path=str(fake_agy),
+        workdir=str(tmp_path),
+        timeout_seconds=300.0,
+        on_thinking=streamed_thoughts.append,
+        on_progress=streamed_progress.append,
+        on_artifact=streamed_artifacts.append,
+    )
+
+    assert res["recovered_on_timeout"] is True
+    assert str(saved_jpg.resolve()) in res["artifact_paths"]
+    assert str(saved_jpg.resolve()) in res["text"]
+    assert str(saved_jpg.resolve()) in streamed_artifacts
+    assert any("2, 0, 2, and 7" in t for t in streamed_thoughts)
+    assert any("generating image" in p.lower() for p in streamed_progress)

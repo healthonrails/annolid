@@ -300,6 +300,15 @@ def _collect_media_paths_from_obj(obj: Any) -> List[str]:
     return found
 
 
+def _antigravity_brain_roots() -> List[Path]:
+    """Return both Antigravity CLI and desktop brain root directories."""
+    home = Path.home()
+    return [
+        (home / ".gemini" / "antigravity-cli" / "brain").expanduser(),
+        (home / ".gemini" / "antigravity" / "brain").expanduser(),
+    ]
+
+
 def _discover_brain_media_artifacts(
     conversation_id: str,
     *,
@@ -309,35 +318,128 @@ def _discover_brain_media_artifacts(
     conv = str(conversation_id or "").strip()
     if not conv or "/" in conv or "\\" in conv or ".." in conv:
         return []
-    brain_dir = (Path.home() / ".gemini" / "antigravity" / "brain" / conv).expanduser()
-    try:
-        if not brain_dir.is_dir():
-            return []
-        discovered: List[Tuple[float, str]] = []
-        for entry in brain_dir.iterdir():
-            if entry.name.startswith("."):
+    discovered: List[Tuple[float, str]] = []
+    seen_paths: set[str] = set()
+    for brain_root in _antigravity_brain_roots():
+        brain_dir = brain_root / conv
+        try:
+            if not brain_dir.is_dir():
                 continue
-            candidates: List[Path] = []
-            if entry.is_file():
-                candidates.append(entry)
-            elif entry.is_dir():
-                try:
-                    candidates.extend(p for p in entry.iterdir() if p.is_file())
-                except OSError:
+            for entry in brain_dir.iterdir():
+                if entry.name.startswith("."):
                     continue
-            for file_path in candidates:
-                if file_path.suffix.lower() not in _MEDIA_FILE_EXTS:
-                    continue
-                try:
-                    mtime = float(file_path.stat().st_mtime)
-                except OSError:
-                    continue
-                if mtime >= float(started_at) - 2.0:
-                    discovered.append((mtime, str(file_path.resolve())))
-        discovered.sort(key=lambda pair: pair[0])
-        return [path for _mtime, path in discovered]
+                candidates: List[Path] = []
+                if entry.is_file():
+                    candidates.append(entry)
+                elif entry.is_dir():
+                    try:
+                        candidates.extend(p for p in entry.iterdir() if p.is_file())
+                    except OSError:
+                        continue
+                for file_path in candidates:
+                    if file_path.suffix.lower() not in _MEDIA_FILE_EXTS:
+                        continue
+                    try:
+                        st = file_path.stat()
+                        mtime = float(st.st_mtime)
+                        size = int(st.st_size)
+                    except OSError:
+                        continue
+                    if size <= 0 or mtime < float(started_at) - 2.0:
+                        continue
+                    resolved_str = str(file_path.resolve())
+                    if resolved_str not in seen_paths:
+                        seen_paths.add(resolved_str)
+                        discovered.append((mtime, resolved_str))
+        except OSError:
+            continue
+    discovered.sort(key=lambda pair: pair[0])
+    return [path for _mtime, path in discovered]
+
+
+def _poll_antigravity_transcript(
+    *,
+    conversation_id: str,
+    state: Dict[str, Any],
+    on_thinking: Optional[Callable[[str], None]] = None,
+    on_progress: Optional[Callable[[str], None]] = None,
+) -> None:
+    """Tail agy's transcript.jsonl for live thinking text and tool progress."""
+    conv = str(conversation_id or "").strip()
+    if not conv or "/" in conv or "\\" in conv or ".." in conv:
+        return
+    transcript_path: Optional[Path] = None
+    for brain_root in _antigravity_brain_roots():
+        cand = brain_root / conv / ".system_generated" / "logs" / "transcript.jsonl"
+        if cand.is_file():
+            transcript_path = cand
+            break
+    if transcript_path is None:
+        return
+    offset = int(state.get("transcript_offset") or 0)
+    try:
+        with transcript_path.open("r", encoding="utf-8", errors="replace") as fh:
+            if offset > 0:
+                fh.seek(offset)
+            raw_new = fh.read(262144)
+            new_offset = fh.tell()
     except OSError:
-        return []
+        return
+    if not raw_new:
+        return
+    # Only advance past complete newline-terminated JSONL lines.
+    last_nl = raw_new.rfind("\n")
+    if last_nl < 0:
+        return
+    complete_chunk = raw_new[: last_nl + 1]
+    consumed_bytes = len(complete_chunk.encode("utf-8", errors="replace"))
+    state["transcript_offset"] = min(new_offset, offset + consumed_bytes)
+
+    seen_thinking = state.setdefault("transcript_seen_thinking", set())
+    for raw_line in complete_chunk.splitlines():
+        line = raw_line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(row, Mapping):
+            continue
+        thinking = str(row.get("thinking") or "").strip()
+        if thinking and thinking not in seen_thinking:
+            seen_thinking.add(thinking)
+            prefix = "\n\n" if state["thinking_chunks"] else ""
+            piece = prefix + thinking
+            state["thinking_chunks"].append(piece)
+            if callable(on_thinking):
+                on_thinking(piece)
+        tool_calls = row.get("tool_calls")
+        if isinstance(tool_calls, list) and callable(on_progress):
+            for tc in tool_calls:
+                if not isinstance(tc, Mapping):
+                    continue
+                t_name = str(tc.get("name") or "").strip().lower()
+                if not t_name:
+                    continue
+                if t_name == "generate_image":
+                    msg = "Antigravity CLI: generating image…"
+                elif t_name == "invoke_subagent":
+                    args = tc.get("args")
+                    sub_type = ""
+                    if isinstance(args, Mapping):
+                        sub_type = (
+                            str(args.get("TypeName") or "").strip().strip('"').lower()
+                        )
+                    if sub_type == "image-generator":
+                        msg = "Antigravity CLI: generating image…"
+                    else:
+                        msg = f"Antigravity CLI: running {sub_type or 'subagent'}…"
+                else:
+                    msg = f"Antigravity CLI: {t_name.replace('_', ' ')}…"
+                if state.get("last_progress") != msg:
+                    state["last_progress"] = msg
+                    on_progress(msg)
 
 
 def _extract_antigravity_thinking(obj: Mapping[str, Any]) -> str:
@@ -848,10 +950,29 @@ def run_antigravity_cli_prompt(
             on_artifact=on_artifact,
         )
 
+    def _on_tick() -> None:
+        conv_now = str(stream_state.get("conversation_id") or "").strip()
+        if not conv_now:
+            return
+        _poll_antigravity_transcript(
+            conversation_id=conv_now,
+            state=stream_state,
+            on_thinking=on_thinking,
+            on_progress=on_progress,
+        )
+        for brain_media in _discover_brain_media_artifacts(
+            conv_now, started_at=turn_started_at
+        ):
+            if brain_media not in stream_state["artifacts"]:
+                stream_state["artifacts"].append(brain_media)
+                if callable(on_artifact):
+                    on_artifact(brain_media)
+
     popen_kwargs: Dict[str, Any] = {}
     if os.name == "posix":
         popen_kwargs["start_new_session"] = True
 
+    timed_out_exc: Optional[subprocess.TimeoutExpired] = None
     if cancel_event is None and not use_stream_json:
         completed = subprocess.run(  # noqa: S603 - pinned resolved executable, shell=False
             cmd,
@@ -879,6 +1000,24 @@ def run_antigravity_cli_prompt(
                 cancel_event=cancel_event,
                 agent_label="Antigravity CLI",
                 on_stdout_line=_on_line if use_stream_json else None,
+                on_tick=_on_tick if use_stream_json else None,
+            )
+            completed = subprocess.CompletedProcess(
+                cmd, proc.returncode, stdout=stdout_s, stderr=stderr_s
+            )
+        except subprocess.TimeoutExpired as exc:
+            timed_out_exc = exc
+            if proc.poll() is None:
+                _terminate_process_tree(proc, force=True)
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    pass
+            completed = subprocess.CompletedProcess(
+                cmd,
+                -1,
+                stdout=str(exc.stdout or ""),
+                stderr=str(exc.stderr or ""),
             )
         except Exception:
             if proc.poll() is None:
@@ -888,9 +1027,6 @@ def run_antigravity_cli_prompt(
                 except subprocess.TimeoutExpired:
                     pass
             raise
-        completed = subprocess.CompletedProcess(
-            cmd, proc.returncode, stdout=stdout_s, stderr=stderr_s
-        )
 
     stdout_capped = str(completed.stdout or "")[:MAX_ANTIGRAVITY_OUTPUT_BYTES]
     stderr_capped = str(completed.stderr or "")[:65536]
@@ -905,13 +1041,20 @@ def run_antigravity_cli_prompt(
     response_text = str(
         envelope.get("response") or "".join(stream_state["text_chunks"]) or ""
     ).strip()
+    resolved_conv_id = str(
+        envelope.get("conversation_id") or stream_state.get("conversation_id") or ""
+    ).strip()
+    if resolved_conv_id and use_stream_json:
+        _poll_antigravity_transcript(
+            conversation_id=resolved_conv_id,
+            state=stream_state,
+            on_thinking=on_thinking,
+            on_progress=on_progress,
+        )
     thinking_text = (
         _extract_antigravity_thinking(envelope)
         or "".join(stream_state["thinking_chunks"]).strip()
     )
-    resolved_conv_id = str(
-        envelope.get("conversation_id") or stream_state.get("conversation_id") or ""
-    ).strip()
     error_text = str(envelope.get("error") or "").strip()
     usage = (
         dict(envelope.get("usage"))
@@ -928,13 +1071,23 @@ def run_antigravity_cli_prompt(
             if callable(on_artifact):
                 on_artifact(brain_media)
 
+    existing_artifacts: List[str] = []
+    for path_str in artifact_paths:
+        try:
+            p_obj = Path(path_str)
+            if p_obj.is_file() and p_obj.stat().st_size > 0:
+                existing_artifacts.append(path_str)
+        except OSError:
+            continue
+
     if structured is not None:
         text = json.dumps(structured, ensure_ascii=False)
     else:
         text = response_text
 
-    if (status == "SUCCESS" and text) or (
-        completed.returncode == 0 and text and status != "ERROR"
+    if timed_out_exc is None and (
+        (status == "SUCCESS" and text)
+        or (completed.returncode == 0 and text and status != "ERROR")
     ):
         return {
             "text": text,
@@ -945,11 +1098,46 @@ def run_antigravity_cli_prompt(
             "usage": usage,
             "conversation_id": resolved_conv_id,
             "duration_seconds": float(envelope.get("duration_seconds") or 0.0),
-            "artifact_paths": artifact_paths,
+            "artifact_paths": existing_artifacts,
             "streamed_text": bool(stream_state["text_chunks"]),
             "streamed_thinking": bool(stream_state["thinking_chunks"]),
             "raw": envelope,
         }
+
+    # If a generated image/video was already saved to disk during this turn before a
+    # follow-up refinement timed out (e.g. v2 regeneration hitting --print-timeout),
+    # recover and return the completed artifact instead of discarding it!
+    is_timeout_failure = bool(
+        timed_out_exc is not None
+        or status == "TIMEOUT"
+        or "timeout" in error_text.lower()
+        or "timed out" in error_text.lower()
+        or "context canceled" in stderr_capped.lower()
+    )
+    if is_timeout_failure and existing_artifacts:
+        latest_art = existing_artifacts[-1]
+        recovered_text = (
+            f"Generated image saved at `{latest_art}`.\n\n"
+            "(A follow-up refinement step timed out, so Annolid loaded the completed output onto the canvas.)"
+        )
+        return {
+            "text": recovered_text,
+            "thinking": thinking_text,
+            "structured_output": None,
+            "model": agy_model,
+            "effort": agy_effort,
+            "usage": usage,
+            "conversation_id": resolved_conv_id,
+            "duration_seconds": float(envelope.get("duration_seconds") or 0.0),
+            "artifact_paths": existing_artifacts,
+            "streamed_text": False,
+            "streamed_thinking": bool(stream_state["thinking_chunks"]),
+            "recovered_on_timeout": True,
+            "raw": envelope,
+        }
+
+    if timed_out_exc is not None:
+        raise timed_out_exc
 
     detail = error_text or stderr_capped.strip() or stdout_capped.strip()
     if "authentication required" in detail.lower():
@@ -1088,11 +1276,14 @@ class AntigravityCLIProvider(LLMProvider):
                 tools=tools,
             )
             if session_id and _MEDIA_GEN_HINT_RE.search(prompt):
+                timeout_s = max(timeout_s, 420.0)
                 prompt = (
                     f"{prompt}\n\n"
-                    "[Annolid Canvas Note: If you generate an image or video, "
-                    "include the exact absolute file path in your reply so Annolid "
-                    "can display it on the canvas immediately.]"
+                    "[Annolid Canvas Note: Generate the requested image/video directly in a "
+                    "single pass with `generate_image` (do not inspect workspace directories "
+                    "or run multi-pass regenerations unless generation fails) and include the "
+                    "exact absolute file path in your reply so Annolid can display it on the "
+                    "canvas immediately.]"
                 )
 
             def _build_runner_kwargs(*, conv_id: str) -> Dict[str, Any]:

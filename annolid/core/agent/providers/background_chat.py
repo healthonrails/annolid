@@ -28,6 +28,7 @@ from .call_runtime import sanitize_provider_error
 from .ollama_runtime import is_tool_support_error, stream_ollama_chat
 from .antigravity_cli_provider import (
     AntigravityCLIProvider,
+    _MEDIA_GEN_HINT_RE,
     resolve_antigravity_cli,
     resolve_antigravity_cli_executable,
 )
@@ -656,6 +657,8 @@ def run_antigravity_cli_chat(
         image_mode="path",
     )
     effective_timeout = max(float(timeout_s or 0.0), 300.0)
+    if _MEDIA_GEN_HINT_RE.search(str(prompt or "")):
+        effective_timeout = max(effective_timeout, 420.0)
     extra_kwargs: Dict[str, Any] = {}
     if cancel_event is not None:
         extra_kwargs["cancel_event"] = cancel_event

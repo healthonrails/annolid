@@ -458,6 +458,7 @@ def _communicate_with_cancel(
     max_stdout_chars: int = 2 * 1024 * 1024,
     max_stderr_chars: int = 256 * 1024,
     on_stdout_line: Optional[Callable[[str], None]] = None,
+    on_tick: Optional[Callable[[], None]] = None,
 ) -> tuple[str, str]:
     """Stream-drain stdout/stderr with hard memory caps, cancel support, and process-group cleanup."""
     stdout_parts: List[str] = []
@@ -530,7 +531,15 @@ def _communicate_with_cancel(
     deadline_ts = (
         (time.monotonic() + float(timeout_seconds)) if timeout_seconds > 0 else None
     )
+    last_tick_at = 0.0
     while True:
+        now_mono = time.monotonic()
+        if callable(on_tick) and (now_mono - last_tick_at) >= 0.5:
+            last_tick_at = now_mono
+            try:
+                on_tick()
+            except Exception as exc:
+                logger.debug("%s on_tick callback failed: %s", agent_label, exc)
         if cancel_event is not None and cancel_event.is_set():
             _terminate_process_tree(proc, force=False)
             try:
