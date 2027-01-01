@@ -3,7 +3,8 @@ from __future__ import annotations
 import contextlib
 import logging
 import sys as sys
-from collections import OrderedDict
+import threading
+from collections import OrderedDict, deque
 import os
 from pathlib import Path
 from datetime import datetime
@@ -30,6 +31,7 @@ from annolid.services.chat_session import (
     AgentSessionManager,
     get_chat_session_store,
 )
+from annolid.gui.widgets.ai_chat_approval_card import ToolApprovalCard
 from annolid.gui.widgets.ai_chat_audio_controller import ChatAudioController
 from annolid.gui.widgets.ai_chat_backend import (
     StreamingChatTask as StreamingChatTask,
@@ -154,6 +156,12 @@ class AIChatWidget(
         self._pending_explicit_image_path: str = ""
         self._bot_action_result: Dict[str, Any] = {}
         self._approved_destructive_tools: set[str] = set()
+        self._inline_approval_lock = threading.Lock()
+        self._inline_approval_events: Dict[str, threading.Event] = {}
+        self._inline_approval_results: Dict[str, Dict[str, Any]] = {}
+        self._inline_approval_queue: deque[Dict[str, Any]] = deque()
+        self._active_inline_approval_id: str = ""
+        self._active_inline_approval_tool: str = ""
         self.session_id = self._new_startup_session_id()
         self._applying_theme_styles = False
         self.thread_pool = QThreadPool()
@@ -181,6 +189,9 @@ class AIChatWidget(
         self._chat_bus_timer = QtCore.QTimer(self)
         self._chat_bus_timer.setInterval(40)
         self._chat_bus_timer.timeout.connect(self._drain_outbound_bus_messages)
+        self._active_tasks_timer = QtCore.QTimer(self)
+        self._active_tasks_timer.setInterval(1500)
+        self._active_tasks_timer.timeout.connect(self.refresh_active_tasks_tray)
         self.enable_progress_stream = self._resolve_enable_progress_stream(
             self.llm_settings
         )
@@ -710,6 +721,50 @@ class AIChatWidget(
         self.suggested_chip_layout.setSpacing(6)
         self.suggested_chip_layout.addStretch(1)
         layout.addWidget(self.suggested_chip_scroll)
+
+        # 2. Compact live tray for active swarms and background subagents
+        self.active_tasks_tray_widget = QtWidgets.QFrame(self)
+        self.active_tasks_tray_widget.setObjectName("activeTasksTrayFrame")
+        self.active_tasks_tray_widget.setVisible(False)
+        tasks_row = QtWidgets.QHBoxLayout(self.active_tasks_tray_widget)
+        tasks_row.setContentsMargins(8, 4, 8, 4)
+        tasks_row.setSpacing(6)
+        self.active_tasks_label = QtWidgets.QLabel("", self.active_tasks_tray_widget)
+        self.active_tasks_label.setObjectName("chatStatusLabel")
+        self.active_tasks_label.setWordWrap(True)
+        tasks_row.addWidget(self.active_tasks_label, 1)
+        self.active_tasks_view_swarm_button = QtWidgets.QPushButton(
+            "3D View", self.active_tasks_tray_widget
+        )
+        self.active_tasks_view_swarm_button.setFixedHeight(22)
+        self.active_tasks_view_swarm_button.setVisible(False)
+        self.active_tasks_view_swarm_button.setToolTip(
+            "Open the 3D Swarm Visualizer for active agent swarms."
+        )
+        self.active_tasks_view_swarm_button.clicked.connect(
+            self._open_active_swarm_view
+        )
+        tasks_row.addWidget(self.active_tasks_view_swarm_button, 0)
+        self.active_tasks_stop_button = QtWidgets.QPushButton(
+            "Stop All", self.active_tasks_tray_widget
+        )
+        self.active_tasks_stop_button.setObjectName("stopButton")
+        self.active_tasks_stop_button.setFixedHeight(22)
+        self.active_tasks_stop_button.setToolTip(
+            "Cooperatively stop active swarms and background subagent tasks."
+        )
+        self.active_tasks_stop_button.clicked.connect(
+            self._stop_active_background_tasks
+        )
+        tasks_row.addWidget(self.active_tasks_stop_button, 0)
+        layout.addWidget(self.active_tasks_tray_widget)
+
+        # 2a. Non-blocking inline tool approval card (destructive actions)
+        self.tool_approval_card = ToolApprovalCard(self)
+        self.tool_approval_card.decision_made.connect(
+            self._on_inline_tool_approval_decision
+        )
+        layout.addWidget(self.tool_approval_card)
 
         # 2b. Compact inline progress bar for background behavior labeling / description
         self.behavior_progress_widget = QtWidgets.QFrame(self)
@@ -1342,7 +1397,9 @@ class AIChatWidget(
             "openai_compat",
             "anthropic",
             "gemini",
-        } and not has_provider_api_key(self.llm_settings, self.selected_provider):
+        } and not has_provider_api_key(
+            self.llm_settings, self.selected_provider, include_agent_vault=True
+        ):
             if kind == "openai_compat":
                 provider_cfg = self.llm_settings.get(self.selected_provider, {}) or {}
                 provider_def = (
@@ -1696,6 +1753,9 @@ class AIChatWidget(
         if task is not None and hasattr(task, "request_cancel"):
             with contextlib.suppress(Exception):
                 task.request_cancel()
+        if hasattr(self, "cancel_inline_tool_approval"):
+            with contextlib.suppress(Exception):
+                self.cancel_inline_tool_approval("Chat closed.")
         self._active_chat_task = None
         self._active_turn_id = ""
         self._chat_task_active = False
@@ -1710,6 +1770,7 @@ class AIChatWidget(
             "_typing_timer",
             "_chat_inbound_bus_timer",
             "_chat_bus_timer",
+            "_active_tasks_timer",
         ):
             timer = getattr(self, timer_attr, None)
             if timer is not None:
@@ -1724,6 +1785,99 @@ class AIChatWidget(
         with contextlib.suppress(Exception):
             self._cleanup_snapshots()
         return behavior_stopped
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        timer = getattr(self, "_active_tasks_timer", None)
+        if timer is not None and not timer.isActive():
+            timer.start()
+        self.refresh_active_tasks_tray()
+
+    def hideEvent(self, event) -> None:
+        timer = getattr(self, "_active_tasks_timer", None)
+        if timer is not None and timer.isActive():
+            timer.stop()
+        super().hideEvent(event)
+
+    def refresh_active_tasks_tray(self) -> Dict[str, Any]:
+        """Poll active swarms/subagents and surface recent completion announcements."""
+        try:
+            from annolid.services.chat_bot_commands import (
+                get_chat_active_tasks_snapshot,
+            )
+
+            snapshot = get_chat_active_tasks_snapshot(drain_announcements=True)
+        except Exception:
+            logger.debug("Failed refreshing active tasks tray", exc_info=True)
+            return {"ok": False, "active_count": 0, "swarms": [], "subagents": []}
+
+        swarms = list(snapshot.get("swarms") or [])
+        subagents = list(snapshot.get("subagents") or [])
+        announcements = list(snapshot.get("announcements") or [])
+
+        if announcements and hasattr(self, "status_label"):
+            latest = announcements[-1]
+            label = str(latest.get("label") or latest.get("task_id") or "task")
+            status = str(latest.get("status") or "done")
+            preview = str(latest.get("preview") or "").strip()
+            msg = f"Background task '{label}' finished ({status})"
+            if preview:
+                msg += f": {preview[:100]}"
+            self.status_label.setText(msg)
+
+        tray = getattr(self, "active_tasks_tray_widget", None)
+        if tray is None:
+            return snapshot
+
+        total = len(swarms) + len(subagents)
+        if total <= 0:
+            tray.setVisible(False)
+            return snapshot
+
+        parts: List[str] = []
+        for row in swarms[:2]:
+            mode = str(row.get("mode") or "swarm")
+            elapsed = row.get("elapsed_s", 0.0)
+            agents = ", ".join(row.get("agents") or [])
+            summary = f"Swarm [{mode}] ({elapsed}s)"
+            if agents:
+                summary += f" · {agents}"
+            parts.append(summary)
+        for row in subagents[:3]:
+            label = str(row.get("label") or row.get("task_id") or "subagent")
+            elapsed = row.get("elapsed_s", 0.0)
+            parts.append(f"Task: {label} ({elapsed}s)")
+        extra = total - (min(len(swarms), 2) + min(len(subagents), 3))
+        if extra > 0:
+            parts.append(f"+{extra} more")
+
+        self.active_tasks_label.setText(f"Active ({total}): " + "  |  ".join(parts))
+        self.active_tasks_view_swarm_button.setVisible(bool(swarms))
+        tray.setVisible(True)
+        return snapshot
+
+    def _open_active_swarm_view(self) -> None:
+        if hasattr(self, "bot_open_threejs_example"):
+            self.bot_open_threejs_example("swarm")
+
+    def _stop_active_background_tasks(self) -> Dict[str, Any]:
+        try:
+            from annolid.services.chat_bot_commands import cancel_chat_active_tasks
+
+            result = cancel_chat_active_tasks(kind="all")
+        except Exception as exc:
+            logger.debug("Failed cancelling active tasks", exc_info=True)
+            return {"ok": False, "error": str(exc)}
+        total = int(result.get("total_cancelled") or 0)
+        if hasattr(self, "status_label"):
+            if total > 0:
+                self.status_label.setText(
+                    f"Requested cancellation for {total} background task(s)."
+                )
+            else:
+                self.status_label.setText("No active background tasks to stop.")
+        self.refresh_active_tasks_tray()
+        return result
 
     def closeEvent(self, event) -> None:
         if not self.shutdown(wait_ms=5000):

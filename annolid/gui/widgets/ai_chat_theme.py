@@ -351,6 +351,22 @@ def build_chat_widget_stylesheet(is_dark: bool) -> str:
             border: 1px solid {t["border_main"]};
             border-radius: 12px;
         }}
+        QFrame#toolApprovalCard {{
+            background: {t["bg_main"]};
+            border: 1px solid {t["stop_border"]};
+            border-radius: 10px;
+        }}
+        QLabel#toolApprovalTitle {{
+            color: {t["fg_main"]};
+            font-size: 12px;
+            font-weight: 700;
+            background: transparent;
+        }}
+        QFrame#activeTasksTrayFrame {{
+            background: {t["bg_main"]};
+            border: 1px solid {t["border_main"]};
+            border-radius: 8px;
+        }}
         QLabel#chatStatusLabel {{
             color: {t["subtitle_fg"]};
             font-size: 11px;

@@ -29,6 +29,8 @@ Annolid supports two secret reference sources:
 
 At runtime, Annolid resolves secret refs and passes normal string values to the existing agent/provider/channel code. This means current features keep working without changing how Zulip, WhatsApp, email, or provider clients consume credentials.
 
+In addition, `resolve_llm_config()` consults `~/.annolid/config.json` and `~/.annolid/agent_secrets.json` as a fallback when a provider's API key, base URL, or custom headers are not set in `llm_settings.json` or environment variables (without mutating `os.environ`). Editing the Box OAuth client secret in **AI Model Settings -> Agent Runtime** also stores the secret in `~/.annolid/agent_secrets.json` (`0o600`) with a `local` secret ref rather than plaintext `config.json`.
+
 ## Recommended Flow
 
 For existing plaintext config:

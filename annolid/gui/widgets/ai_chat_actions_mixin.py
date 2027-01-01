@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import threading
 from typing import Any, Dict, List
 
 from qtpy import QtCore, QtGui, QtWidgets
@@ -123,6 +124,28 @@ class AIChatActionsMixin:
         args_preview = str(payload.get("args_preview") or "").strip()
         normalized_tool = tool_name.lower()
 
+        policy_mode = (
+            str(getattr(self, "_approval_policy_mode", "ask") or "ask").strip().lower()
+        )
+        if policy_mode == "read-only":
+            self._set_bot_action_result(
+                "tool_approval",
+                {
+                    "ok": True,
+                    "approved": False,
+                    "scope": "read-only",
+                    "tool": tool_name,
+                    "note": "Read-only approval policy active (/approve mode read-only).",
+                },
+            )
+            return
+        if policy_mode == "auto-safe":
+            self._set_bot_action_result(
+                "tool_approval",
+                {"ok": True, "approved": True, "scope": "auto-safe", "tool": tool_name},
+            )
+            return
+
         if normalized_tool and normalized_tool in self._approved_destructive_tools:
             self._set_bot_action_result(
                 "tool_approval",
@@ -167,6 +190,461 @@ class AIChatActionsMixin:
                 "tool_approval",
                 {"ok": True, "approved": False, "scope": "denied", "tool": tool_name},
             )
+
+    def register_inline_approval_waiter(self, request_id: str) -> threading.Event:
+        """Register a thread-safe wait event for a non-blocking inline approval."""
+        req_id = str(request_id or "").strip()
+        event = threading.Event()
+        lock = getattr(self, "_inline_approval_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._inline_approval_lock = lock
+        with lock:
+            events = getattr(self, "_inline_approval_events", None)
+            if events is None:
+                events = {}
+                self._inline_approval_events = events
+            results = getattr(self, "_inline_approval_results", None)
+            if results is None:
+                results = {}
+                self._inline_approval_results = results
+            results.pop(req_id, None)
+            events[req_id] = event
+        return event
+
+    def pop_inline_approval_result(self, request_id: str) -> Dict[str, Any]:
+        """Pop the resolved inline approval payload and clean up waiter state."""
+        req_id = str(request_id or "").strip()
+        lock = getattr(self, "_inline_approval_lock", None)
+        if lock is None:
+            return {}
+        with lock:
+            getattr(self, "_inline_approval_events", {}).pop(req_id, None)
+            payload = getattr(self, "_inline_approval_results", {}).pop(req_id, None)
+        return dict(payload) if isinstance(payload, dict) else {}
+
+    def _finish_inline_approval(self, request_id: str, payload: Dict[str, Any]) -> None:
+        req_id = str(request_id or "").strip()
+        self._set_bot_action_result("tool_approval", dict(payload))
+        lock = getattr(self, "_inline_approval_lock", None)
+        if lock is None:
+            return
+        with lock:
+            results = getattr(self, "_inline_approval_results", None)
+            if results is not None and req_id:
+                results[req_id] = dict(payload)
+            ev = getattr(self, "_inline_approval_events", {}).get(req_id)
+        if ev is not None:
+            ev.set()
+
+    def _present_next_inline_approval(self) -> None:
+        card = getattr(self, "tool_approval_card", None)
+        if card is None or card.is_pending:
+            return
+        queue = getattr(self, "_inline_approval_queue", None)
+        while queue:
+            item = queue.popleft()
+            req_id = str(item.get("request_id") or "").strip()
+            tool_name = str(item.get("tool_name") or "").strip()
+            normalized_tool = tool_name.lower()
+            reason = str(item.get("reason") or "Run a destructive action").strip()
+            args_preview = str(item.get("args_preview") or "").strip()
+
+            # Re-check policy/session cache in case a previous queued card granted session approval.
+            policy_mode = (
+                str(getattr(self, "_approval_policy_mode", "ask") or "ask")
+                .strip()
+                .lower()
+            )
+            if policy_mode == "read-only":
+                self._finish_inline_approval(
+                    req_id,
+                    {
+                        "ok": True,
+                        "approved": False,
+                        "scope": "read-only",
+                        "tool": tool_name,
+                        "note": "Read-only approval policy active (/approve mode read-only).",
+                    },
+                )
+                continue
+            if policy_mode == "auto-safe":
+                self._finish_inline_approval(
+                    req_id,
+                    {
+                        "ok": True,
+                        "approved": True,
+                        "scope": "auto-safe",
+                        "tool": tool_name,
+                    },
+                )
+                continue
+            if normalized_tool and normalized_tool in self._approved_destructive_tools:
+                self._finish_inline_approval(
+                    req_id,
+                    {
+                        "ok": True,
+                        "approved": True,
+                        "scope": "session",
+                        "tool": tool_name,
+                    },
+                )
+                continue
+
+            self._active_inline_approval_id = req_id
+            self._active_inline_approval_tool = tool_name
+            card.present_request(
+                tool_name=tool_name,
+                reason=reason,
+                args_preview=args_preview,
+            )
+            if hasattr(self, "status_label"):
+                self.status_label.setText(
+                    f"Action requires confirmation: {tool_name or 'tool'}"
+                )
+            return
+
+    @QtCore.Slot(str)
+    def request_inline_tool_approval_json(self, payload_json: str = "") -> None:
+        """Show the non-blocking inline approval card for a destructive agent tool."""
+        try:
+            payload = json.loads(str(payload_json or "{}"))
+        except Exception as exc:
+            self._set_bot_action_result(
+                "tool_approval",
+                {"ok": False, "approved": False, "error": f"Invalid payload: {exc}"},
+            )
+            return
+        if not isinstance(payload, dict):
+            self._set_bot_action_result(
+                "tool_approval",
+                {"ok": False, "approved": False, "error": "Invalid payload type."},
+            )
+            return
+
+        req_id = str(payload.get("request_id") or "").strip()
+        tool_name = str(payload.get("tool_name") or "").strip()
+        reason = str(payload.get("reason") or "Run a destructive action").strip()
+        args_preview = str(payload.get("args_preview") or "").strip()
+
+        card = getattr(self, "tool_approval_card", None)
+        if card is None:
+            # Fallback to modal dialog if the inline card widget is unavailable.
+            self.request_tool_approval_json(payload_json)
+            if req_id:
+                self._finish_inline_approval(
+                    req_id, self.get_bot_action_result("tool_approval")
+                )
+            return
+
+        queue = getattr(self, "_inline_approval_queue", None)
+        if queue is not None:
+            queue.append(
+                {
+                    "request_id": req_id,
+                    "tool_name": tool_name,
+                    "reason": reason,
+                    "args_preview": args_preview,
+                }
+            )
+            self._present_next_inline_approval()
+
+    @QtCore.Slot(bool, str, str)
+    def _on_inline_tool_approval_decision(
+        self, approved: bool, scope: str, note: str
+    ) -> None:
+        req_id = str(getattr(self, "_active_inline_approval_id", "") or "").strip()
+        tool_name = str(getattr(self, "_active_inline_approval_tool", "") or "").strip()
+        self._active_inline_approval_id = ""
+        self._active_inline_approval_tool = ""
+        normalized_tool = tool_name.lower()
+        clean_scope = str(scope or ("once" if approved else "denied")).strip()
+        clean_note = str(note or "").strip()
+
+        if approved and clean_scope == "session" and normalized_tool:
+            self._approved_destructive_tools.add(normalized_tool)
+
+        result: Dict[str, Any] = {
+            "ok": True,
+            "approved": bool(approved),
+            "scope": clean_scope,
+            "tool": tool_name,
+        }
+        if clean_note:
+            result["note"] = clean_note
+
+        self._finish_inline_approval(req_id, result)
+        if hasattr(self, "status_label"):
+            if approved:
+                self.status_label.setText(
+                    f"Approved {tool_name or 'tool'} ({clean_scope})."
+                )
+            else:
+                self.status_label.setText(
+                    f"Denied {tool_name or 'tool'}"
+                    + (f": {clean_note[:80]}" if clean_note else ".")
+                )
+        self._present_next_inline_approval()
+
+    @QtCore.Slot(str)
+    def cancel_inline_tool_approval(self, note: str = "Stopped by user.") -> None:
+        """Cancel any active or queued inline approval cards and unblock waiters."""
+        clean_note = str(note or "Stopped by user.").strip()
+        queue = getattr(self, "_inline_approval_queue", None)
+        queued_items: List[Dict[str, Any]] = []
+        if queue is not None:
+            while queue:
+                queued_items.append(queue.popleft())
+
+        card = getattr(self, "tool_approval_card", None)
+        if card is not None and card.is_pending:
+            card.cancel_pending(clean_note)
+
+        for item in queued_items:
+            req_id = str(item.get("request_id") or "").strip()
+            tool_name = str(item.get("tool_name") or "").strip()
+            self._finish_inline_approval(
+                req_id,
+                {
+                    "ok": True,
+                    "approved": False,
+                    "scope": "cancelled",
+                    "tool": tool_name,
+                    "note": clean_note,
+                },
+            )
+
+        # Unblock any remaining registered waiters defensively.
+        lock = getattr(self, "_inline_approval_lock", None)
+        if lock is not None:
+            with lock:
+                remaining_ids = list(
+                    getattr(self, "_inline_approval_events", {}).keys()
+                )
+            for req_id in remaining_ids:
+                self._finish_inline_approval(
+                    req_id,
+                    {
+                        "ok": True,
+                        "approved": False,
+                        "scope": "cancelled",
+                        "tool": "",
+                        "note": clean_note,
+                    },
+                )
+
+    @QtCore.Slot(str)
+    def bot_set_reasoning_effort(self, payload_json: str = "") -> None:
+        """Inspect or update reasoning/thinking effort live via `/think`."""
+        from annolid.utils.llm_settings import (
+            normalize_reasoning_effort,
+            save_llm_settings,
+        )
+
+        try:
+            payload = json.loads(str(payload_json or "{}"))
+        except (ValueError, TypeError):
+            payload = {}
+        raw_level = str(payload.get("level") or "").strip().lower()
+        provider = str(getattr(self, "selected_provider", "") or "").strip().lower()
+        settings = dict(getattr(self, "llm_settings", {}) or {})
+        provider_cfg = dict(settings.get(provider) or {}) if provider else {}
+        current = (
+            str(provider_cfg.get("reasoning_effort") or "default").strip() or "default"
+        )
+
+        if not raw_level or raw_level in {"status", "show"}:
+            self._set_bot_action_result(
+                "think",
+                {
+                    "ok": True,
+                    "level": current,
+                    "result": (
+                        f"## Reasoning Effort (`/think`)\n\n"
+                        f"- Provider: `{provider or 'unknown'}`\n"
+                        f"- Current effort: `{current}`\n"
+                        "- Valid levels: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `default`"
+                    ),
+                },
+            )
+            return
+
+        if raw_level in {"default", "auto", "clear", "reset"}:
+            normalized = ""
+            label = "default (model adaptive)"
+        elif raw_level in {"off", "none", "disabled"}:
+            normalized = "none"
+            label = "none (off)"
+        else:
+            normalized = normalize_reasoning_effort(raw_level)
+            if not normalized:
+                self._set_bot_action_result(
+                    "think",
+                    {
+                        "ok": False,
+                        "error": (
+                            f"Invalid reasoning level `{raw_level}`. "
+                            "Use one of: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `default`."
+                        ),
+                    },
+                )
+                return
+            label = normalized
+
+        if provider:
+            provider_cfg["reasoning_effort"] = normalized
+            settings[provider] = provider_cfg
+            self.llm_settings = settings
+            try:
+                save_llm_settings(settings)
+            except OSError as exc:
+                logger.debug("Could not persist reasoning_effort change: %s", exc)
+        if hasattr(self, "_refresh_header_chips"):
+            with contextlib.suppress(Exception):
+                self._refresh_header_chips()
+        self._set_bot_action_result(
+            "think",
+            {
+                "ok": True,
+                "level": normalized or "default",
+                "result": f"Set reasoning effort for `{provider or 'active provider'}` to **{label}**.",
+            },
+        )
+
+    @QtCore.Slot(str)
+    def bot_manage_approval_policy(self, payload_json: str = "") -> None:
+        """Inspect or update destructive-tool approval policy via `/approve`."""
+        try:
+            payload = json.loads(str(payload_json or "{}"))
+        except (ValueError, TypeError):
+            payload = {}
+        action = str(payload.get("action") or "status").strip().lower()
+        value = str(payload.get("value") or "").strip().lower()
+        mode = (
+            str(getattr(self, "_approval_policy_mode", "ask") or "ask").strip().lower()
+        )
+        approved_tools = sorted(
+            getattr(self, "_approved_destructive_tools", set()) or set()
+        )
+
+        if action in {"status", "list", "help"}:
+            self._set_bot_action_result(
+                "approve",
+                {
+                    "ok": True,
+                    "mode": mode,
+                    "approved_tools": approved_tools,
+                    "result": (
+                        "## Tool Approval Policy (`/approve`)\n\n"
+                        f"- Current mode: `{mode}` (`ask` | `auto-safe` | `read-only`)\n"
+                        f"- Session-approved tools: {', '.join(f'`{t}`' for t in approved_tools) or '(none)'}\n\n"
+                        "- `/approve mode ask`: prompt before destructive tools (default).\n"
+                        "- `/approve mode read-only`: automatically deny all destructive tools.\n"
+                        "- `/approve mode auto-safe`: allow destructive tools without prompting.\n"
+                        "- `/approve revoke <tool|all>`: clear session approvals."
+                    ),
+                },
+            )
+            return
+
+        if action == "mode":
+            if value not in {"ask", "auto-safe", "read-only"}:
+                self._set_bot_action_result(
+                    "approve",
+                    {
+                        "ok": False,
+                        "error": f"Invalid approval mode `{value}`. Choose `ask`, `auto-safe`, or `read-only`.",
+                    },
+                )
+                return
+            self._approval_policy_mode = value
+            self._set_bot_action_result(
+                "approve",
+                {
+                    "ok": True,
+                    "mode": value,
+                    "result": f"Approval policy mode set to **`{value}`**.",
+                },
+            )
+            return
+
+        if action == "revoke":
+            store = getattr(self, "_approved_destructive_tools", None)
+            if not isinstance(store, set):
+                self._approved_destructive_tools = set()
+                store = self._approved_destructive_tools
+            if not value or value == "all":
+                count = len(store)
+                store.clear()
+                msg = f"Revoked all ({count}) session tool approval(s)."
+            elif value in store:
+                store.discard(value)
+                msg = f"Revoked session approval for `{value}`."
+            else:
+                msg = f"Tool `{value}` was not in the session approval set."
+            self._set_bot_action_result("approve", {"ok": True, "result": msg})
+            return
+
+        self._set_bot_action_result(
+            "approve",
+            {"ok": False, "error": f"Unknown `/approve` action `{action}`."},
+        )
+
+    @QtCore.Slot(str)
+    def bot_manage_routine_recording(self, payload_json: str = "") -> None:
+        """Start or stop Learn-by-Watching routine recording on the chat widget."""
+        from annolid.services.chat_bot_commands import (
+            compile_and_save_routine_recorder,
+            create_routine_recorder,
+        )
+
+        try:
+            payload = json.loads(str(payload_json or "{}"))
+        except (ValueError, TypeError):
+            payload = {}
+        action = str(payload.get("action") or "").strip().lower()
+        name = str(payload.get("name") or "").strip()
+        workspace = str(payload.get("workspace") or "").strip() or None
+
+        if action == "record":
+            if not name:
+                self._set_bot_action_result(
+                    "routine",
+                    {"ok": False, "error": "Usage: `/routine record <name>`"},
+                )
+                return
+            recorder = create_routine_recorder(name=name)
+            self._active_routine_recorder = recorder
+            self._set_bot_action_result(
+                "routine",
+                {
+                    "ok": True,
+                    "slug": recorder.slug,
+                    "result": (
+                        f"Started recording routine **`{recorder.name}`** (`{recorder.slug}`).\n"
+                        "Run your normal prompts/tools in chat, then run `/routine stop` to compile it into a reusable `SKILL.md`."
+                    ),
+                },
+            )
+            return
+
+        if action == "stop":
+            recorder = getattr(self, "_active_routine_recorder", None)
+            if recorder is None:
+                self._set_bot_action_result(
+                    "routine",
+                    {"ok": False, "error": "No routine recording is currently active."},
+                )
+                return
+            self._active_routine_recorder = None
+            res = compile_and_save_routine_recorder(recorder, workspace=workspace)
+            self._set_bot_action_result("routine", res)
+            return
+
+        self._set_bot_action_result(
+            "routine",
+            {"ok": False, "error": f"Unsupported routine recording action `{action}`."},
+        )
 
     @QtCore.Slot(str, str, bool, int)
     def bot_list_shapes(

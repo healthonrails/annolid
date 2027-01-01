@@ -406,7 +406,202 @@ def _parse_dream_command(text: str) -> Dict[str, Any]:
     dream = _parse_slash_command_action_args(text, "/dream")
     if dream["kind"] not in {"empty", "parsed"}:
         return {}
+    if dream["kind"] == "empty":
+        return {"name": "dream_memory", "args": {"action": "run"}}
+    action = str(dream["action"] or "").strip().lower()
+    args_text = str(dream["args"] or "").strip()
+    if action in {"status", "state"}:
+        return {"name": "dream_memory", "args": {"action": "status"}}
+    if action in {"help"}:
+        return {"name": "dream_memory", "args": {"action": "help"}}
+    if action in {"dry-run", "dry_run", "preview", "--dry-run"}:
+        return {"name": "dream_memory", "args": {"action": "dry_run"}}
+    if action in {"run", "start", "sweep"}:
+        if "--dry-run" in args_text.lower() or "dry-run" in args_text.lower():
+            return {"name": "dream_memory", "args": {"action": "dry_run"}}
+        return {"name": "dream_memory", "args": {"action": "run"}}
+    if action in {"log", "history"}:
+        run_id = _extract_command_identifier(args_text)
+        return {"name": "dream_memory", "args": {"action": "log", "run_id": run_id}}
+    if action in {"restore", "rollback", "revert"}:
+        run_id = _extract_command_identifier(args_text)
+        return {"name": "dream_memory", "args": {"action": "restore", "run_id": run_id}}
     return {"name": "dream_memory", "args": {"action": "run"}}
+
+
+def _parse_remember_command(text: str) -> Dict[str, Any]:
+    trimmed = str(text or "").strip()
+    if not _matches_slash_prefix(trimmed, "/remember"):
+        return {}
+    note = trimmed[len("/remember") :].strip()
+    return {"name": "remember_slash", "args": {"note": note}}
+
+
+def _parse_memory_command(text: str) -> Dict[str, Any]:
+    for alias in ("/memory", "/mem"):
+        parsed = _parse_slash_command_action_args(text, alias)
+        if parsed["kind"] == "empty":
+            return {"name": "memory_slash", "args": {"action": "show"}}
+        if parsed["kind"] == "parsed":
+            action = str(parsed["action"] or "").strip().lower()
+            rest = str(parsed["args"] or "").strip()
+            if action in {"show", "list", "view"}:
+                return {
+                    "name": "memory_slash",
+                    "args": {"action": "show", "target": rest or "MEMORY.md"},
+                }
+            if action in {"search", "find", "grep"}:
+                return {
+                    "name": "memory_slash",
+                    "args": {"action": "search", "query": rest},
+                }
+            if action in {"forget", "delete", "remove", "rm"}:
+                return {
+                    "name": "memory_slash",
+                    "args": {"action": "forget", "query": rest},
+                }
+            if action in {"budget", "audit", "help"}:
+                return {"name": "memory_slash", "args": {"action": action}}
+            return {
+                "name": "memory_slash",
+                "args": {
+                    "action": "search",
+                    "query": f"{parsed['action']} {rest}".strip(),
+                },
+            }
+    return {}
+
+
+def _parse_think_command(text: str) -> Dict[str, Any]:
+    parsed = _parse_slash_command_action_args(text, "/think")
+    if parsed["kind"] == "empty":
+        return {"name": "think_slash", "args": {"level": ""}}
+    if parsed["kind"] == "parsed":
+        raw_level = f"{parsed['action']} {parsed['args']}".strip().lower()
+        return {"name": "think_slash", "args": {"level": raw_level}}
+    return {}
+
+
+def _split_slash_positional_and_kv(
+    raw_rest: str,
+) -> Tuple[List[str], Dict[str, str]]:
+    try:
+        tokens = shlex.split(raw_rest) if raw_rest else []
+    except ValueError:
+        tokens = raw_rest.split() if raw_rest else []
+    positional: List[str] = []
+    kv: Dict[str, str] = {}
+    for tok in tokens:
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            key = str(k).strip().lower()
+            if key:
+                kv[key] = _strip_wrapping_quotes(v)
+        else:
+            positional.append(_strip_wrapping_quotes(tok))
+    return positional, kv
+
+
+def _parse_routine_command(text: str) -> Dict[str, Any]:
+    parsed = _parse_slash_command_action_args(text, "/routine")
+    if parsed["kind"] == "empty":
+        return {"name": "routine_slash", "args": {"action": "list"}}
+    if parsed["kind"] != "parsed":
+        return {}
+    action = str(parsed["action"] or "").strip().lower()
+    rest = str(parsed["args"] or "").strip()
+    if action in {"list", "stop", "help"}:
+        return {"name": "routine_slash", "args": {"action": action, "name": rest}}
+    if action in {"record", "start"}:
+        return {"name": "routine_slash", "args": {"action": "record", "name": rest}}
+    if action in {"show", "delete", "remove", "rm"}:
+        return {
+            "name": "routine_slash",
+            "args": {"action": action, "name": _strip_wrapping_quotes(rest)},
+        }
+    if action in {"run", "dry-run", "dry_run", "preview"}:
+        pos, kv = _split_slash_positional_and_kv(rest)
+        name = _strip_wrapping_quotes(pos[0]) if pos else ""
+        return {
+            "name": "routine_slash",
+            "args": {
+                "action": "dry_run"
+                if action in {"dry-run", "dry_run", "preview"}
+                else "run",
+                "name": name,
+                "params": kv,
+            },
+        }
+    return {"name": "routine_slash", "args": {"action": "help"}}
+
+
+def _parse_swarm_command(text: str) -> Dict[str, Any]:
+    parsed = _parse_slash_command_action_args(text, "/swarm")
+    if parsed["kind"] == "empty":
+        return {"name": "swarm_slash", "args": {"action": "status"}}
+    if parsed["kind"] != "parsed":
+        return {}
+    action = str(parsed["action"] or "").strip().lower()
+    rest = str(parsed["args"] or "").strip()
+    if action in {"status", "help", "view"}:
+        return {"name": "swarm_slash", "args": {"action": action}}
+    if action in {"stop", "cancel"}:
+        return {
+            "name": "swarm_slash",
+            "args": {
+                "action": "stop",
+                "swarm_id": _extract_command_identifier(rest),
+            },
+        }
+    raw_full = f"{parsed['action']} {rest}".strip()
+    pos, kv = _split_slash_positional_and_kv(raw_full)
+    task_text = " ".join(pos).strip()
+    mode = str(kv.get("mode") or "chief_of_staff").strip().lower()
+    raw_agents = str(kv.get("agents") or "").strip()
+    agents = (
+        [a.strip() for a in raw_agents.split(",") if a.strip()] if raw_agents else None
+    )
+    max_turns = 8
+    if "turns" in kv or "max_turns" in kv:
+        try:
+            max_turns = max(
+                1, min(14, int(kv.get("turns") or kv.get("max_turns") or 8))
+            )
+        except ValueError:
+            max_turns = 8
+    return {
+        "name": "swarm_slash",
+        "args": {
+            "action": "run",
+            "task": task_text or raw_full,
+            "mode": mode,
+            "max_turns": max_turns,
+            "agents": agents,
+        },
+    }
+
+
+def _parse_approve_command(text: str) -> Dict[str, Any]:
+    parsed = _parse_slash_command_action_args(text, "/approve")
+    if parsed["kind"] == "empty":
+        return {"name": "approve_slash", "args": {"action": "status"}}
+    if parsed["kind"] != "parsed":
+        return {}
+    action = str(parsed["action"] or "").strip().lower()
+    rest = str(parsed["args"] or "").strip()
+    if action in {"status", "list", "help"}:
+        return {"name": "approve_slash", "args": {"action": action}}
+    if action == "mode":
+        return {
+            "name": "approve_slash",
+            "args": {"action": "mode", "value": rest.lower()},
+        }
+    if action in {"revoke", "clear", "reset"}:
+        return {
+            "name": "approve_slash",
+            "args": {"action": "revoke", "value": rest or "all"},
+        }
+    return {"name": "approve_slash", "args": {"action": "mode", "value": action}}
 
 
 def _parse_dreaming_command(text: str) -> Dict[str, Any]:
@@ -1144,6 +1339,87 @@ DIRECT_SLASH_COMMAND_SPECS: Tuple[SlashCommandSpec, ...] = (
         parser=_parse_split_command,
     ),
     SlashCommandSpec(
+        name="remember",
+        aliases=("remember",),
+        display="/remember",
+        description="Save a durable fact to MEMORY.md (Vault-safe: blocks raw secrets)",
+        insert="/remember ",
+        examples=(
+            "'/remember prefer_model=grok-4'",
+            "'/remember Always export YOLO pose datasets with 5 keypoints'",
+        ),
+        parser=_parse_remember_command,
+    ),
+    SlashCommandSpec(
+        name="memory",
+        aliases=("memory", "mem"),
+        display="/memory",
+        description="Inspect, search, forget, audit, or check budget of workspace memory",
+        insert="/memory ",
+        examples=(
+            "'/memory'",
+            "'/memory search tracking'",
+            "'/memory forget old_note'",
+            "'/memory audit'",
+        ),
+        parser=_parse_memory_command,
+    ),
+    SlashCommandSpec(
+        name="think",
+        aliases=("think",),
+        display="/think",
+        description="Inspect or set model reasoning/thinking effort (off|low|medium|high|xhigh)",
+        insert="/think ",
+        examples=(
+            "'/think'",
+            "'/think high'",
+            "'/think off'",
+        ),
+        parser=_parse_think_command,
+    ),
+    SlashCommandSpec(
+        name="swarm",
+        aliases=("swarm",),
+        display="/swarm",
+        description="Run a Chief-of-Staff multi-agent swarm, check status, stop, or open 3D view",
+        insert="/swarm ",
+        examples=(
+            "'/swarm status'",
+            "'/swarm stop'",
+            "'/swarm view'",
+            "'/swarm Audit tracking pipeline mode=chief_of_staff'",
+        ),
+        parser=_parse_swarm_command,
+    ),
+    SlashCommandSpec(
+        name="routine",
+        aliases=("routine",),
+        display="/routine",
+        description="Learn by Watching: record, compile to SKILL.md, dry-run, and replay routines",
+        insert="/routine ",
+        examples=(
+            "'/routine list'",
+            "'/routine record mouse_qc'",
+            "'/routine stop'",
+            "'/routine dry-run mouse_qc'",
+        ),
+        parser=_parse_routine_command,
+    ),
+    SlashCommandSpec(
+        name="approve",
+        aliases=("approve",),
+        display="/approve",
+        description="Inspect or change destructive-tool approval policy (ask|auto-safe|read-only)",
+        insert="/approve ",
+        examples=(
+            "'/approve'",
+            "'/approve mode ask'",
+            "'/approve mode read-only'",
+            "'/approve revoke all'",
+        ),
+        parser=_parse_approve_command,
+    ),
+    SlashCommandSpec(
         name="capabilities",
         aliases=("capabilities", "caps"),
         display="/capabilities",
@@ -1193,7 +1469,9 @@ def matches_slash_completion_search(search: str, query: str) -> bool:
     normalized_query = str(query or "").strip().lower().lstrip("/@")
     if not normalized_query:
         return True
-    return normalized_search.startswith(normalized_query)
+    if normalized_search.startswith(normalized_query):
+        return True
+    return normalized_query in normalized_search
 
 
 def parse_direct_slash_command(prompt: str) -> Dict[str, Any]:

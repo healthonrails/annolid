@@ -56,8 +56,11 @@ class AIChatStreamingMixin:
             dots = "." * ((self._typing_tick % 3) + 1)
             lines = [f"Thinking{dots}"]
         bubble = self._current_response_bubble
+        rendered = "\n\n".join(lines)
+        if getattr(bubble, "_thinking_text", "") == rendered:
+            return
         bubble.set_thinking_text(
-            "\n".join(lines),
+            rendered,
             in_progress=True,
         )
         safe_single_shot(self, 0, lambda b=bubble: self._reflow_single_bubble(b))
@@ -573,6 +576,9 @@ class AIChatStreamingMixin:
         if task is not None and hasattr(task, "request_cancel"):
             with contextlib.suppress(Exception):
                 task.request_cancel()
+        if hasattr(self, "cancel_inline_tool_approval"):
+            with contextlib.suppress(Exception):
+                self.cancel_inline_tool_approval("Stopped by user.")
         self.status_label.setText("Stopping...")
         if self._current_response_bubble is not None:
             self._current_response_bubble.set_stop_visible(False)

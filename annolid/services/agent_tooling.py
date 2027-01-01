@@ -5,8 +5,21 @@ from __future__ import annotations
 import asyncio
 import re
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
+
+_TOOL_POOL_CACHE_TTL_S = 30.0
+_SKILL_LOADER_CACHE_TTL_S = 15.0
+_TOOL_POOL_CACHE: dict[tuple[str, str, str, str], tuple[float, dict[str, Any]]] = {}
+_SKILL_LOADER_CACHE: dict[str, tuple[float, Any, dict[str, Any]]] = {}
+
+
+def clear_agent_capabilities_cache() -> None:
+    """Clear short-lived capability metadata caches used by interactive slash completion."""
+    _TOOL_POOL_CACHE.clear()
+    _SKILL_LOADER_CACHE.clear()
+
 
 _LEGACY_GWS_NAME_RE = re.compile(
     r"^(?:gws(?:$|[-_].*)|google_workspace(?:$|[-_].*))$",
@@ -268,13 +281,25 @@ def describe_agent_skill_pool(
     workspace: str | None = None,
     task_hint: str | None = None,
     top_k: int = 5,
+    use_cache: bool = False,
 ) -> dict[str, Any]:
     from annolid.core.agent.skills import AgentSkillsLoader
     from annolid.core.agent.utils import get_agent_workspace_path
 
     resolved_workspace = get_agent_workspace_path(workspace)
-    loader = AgentSkillsLoader(resolved_workspace)
-    pool = loader.describe_skill_pool()
+    ws_key = str(resolved_workspace)
+    now = time.monotonic()
+    loader = None
+    pool = None
+    if use_cache:
+        cached = _SKILL_LOADER_CACHE.get(ws_key)
+        if cached is not None and (now - cached[0]) <= _SKILL_LOADER_CACHE_TTL_S:
+            loader, pool = cached[1], cached[2]
+    if loader is None or pool is None:
+        loader = AgentSkillsLoader(resolved_workspace)
+        pool = loader.describe_skill_pool()
+        if use_cache:
+            _SKILL_LOADER_CACHE[ws_key] = (now, loader, pool)
     hint = str(task_hint or "").strip()
     suggested = (
         loader.suggest_skills_for_task_scored(hint, top_k=max(1, int(top_k)))
@@ -282,7 +307,7 @@ def describe_agent_skill_pool(
         else []
     )
     return {
-        "workspace": str(resolved_workspace),
+        "workspace": ws_key,
         "task_hint": hint,
         "skill_pool": pool,
         "suggested_skills": suggested,
@@ -297,17 +322,34 @@ def describe_agent_capabilities(
     task_hint: str | None = None,
     top_k: int = 5,
     config_path: str | None = None,
+    use_cache: bool = False,
 ) -> dict[str, Any]:
-    tool_pool = describe_agent_tool_pool(
-        workspace=workspace,
-        provider=provider,
-        model=model,
-        config_path=config_path,
+    pool_key = (
+        str(workspace or ""),
+        str(provider or ""),
+        str(model or ""),
+        str(config_path or ""),
     )
+    now = time.monotonic()
+    tool_pool: dict[str, Any] | None = None
+    if use_cache:
+        cached_tp = _TOOL_POOL_CACHE.get(pool_key)
+        if cached_tp is not None and (now - cached_tp[0]) <= _TOOL_POOL_CACHE_TTL_S:
+            tool_pool = dict(cached_tp[1])
+    if tool_pool is None:
+        tool_pool = describe_agent_tool_pool(
+            workspace=workspace,
+            provider=provider,
+            model=model,
+            config_path=config_path,
+        )
+        if use_cache:
+            _TOOL_POOL_CACHE[pool_key] = (now, dict(tool_pool))
     skill_pool = describe_agent_skill_pool(
         workspace=workspace,
         task_hint=task_hint,
         top_k=top_k,
+        use_cache=use_cache,
     )
     tool_pool, skill_pool = _sanitize_capability_payload(tool_pool, skill_pool)
     return {
@@ -326,6 +368,7 @@ def describe_agent_capabilities(
 
 
 __all__ = [
+    "clear_agent_capabilities_cache",
     "describe_agent_capabilities",
     "describe_agent_skill_pool",
     "describe_agent_tool_pool",

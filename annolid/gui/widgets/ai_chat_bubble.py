@@ -69,6 +69,7 @@ class _ChatBubble(QtWidgets.QFrame):
         self._syncing_thinking_height = False
         self._thinking_text = ""
         self._thinking_finished = False
+        self._thinking_user_collapsed = False
         self._is_dark_theme = self._detect_dark_theme()
 
         self.setObjectName("chatBubble")
@@ -468,6 +469,9 @@ class _ChatBubble(QtWidgets.QFrame):
         if self._is_user:
             return
         value = str(text or "").strip()
+        unchanged = value == self._thinking_text and (
+            not in_progress or not self._thinking_finished
+        )
         self._thinking_text = value
         if in_progress:
             self._thinking_finished = False
@@ -477,13 +481,14 @@ class _ChatBubble(QtWidgets.QFrame):
             self.thinking_toggle_button.hide()
             self.thinking_view.hide()
             return
-        if self.thinking_doc is not None:
+        if not unchanged and self.thinking_doc is not None:
             if hasattr(self.thinking_doc, "setMarkdown"):
                 self.thinking_doc.setMarkdown(value)
             else:
                 self.thinking_doc.setPlainText(value)
         self.thinking_toggle_button.show()
-        self.thinking_view.show()
+        if not self._thinking_user_collapsed:
+            self.thinking_view.show()
         self._sync_thinking_height()
         self._refresh_thinking_toggle_text()
 
@@ -506,7 +511,9 @@ class _ChatBubble(QtWidgets.QFrame):
             return
         if not self._thinking_text:
             return
-        self.thinking_view.setVisible(not self.thinking_view.isVisible())
+        next_visible = not self.thinking_view.isVisible()
+        self._thinking_user_collapsed = not next_visible
+        self.thinking_view.setVisible(next_visible)
         self._refresh_thinking_toggle_text()
         self._sync_thinking_height()
 

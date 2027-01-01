@@ -496,11 +496,18 @@ class AIChatSlashMixin:
     def _remove_capability_chip(self, kind: str, name: str) -> None:
         state = self._current_slash_capability_state()
         clean_prompt = str(state.get("clean_prompt") or "").strip()
-        skill_key = str(name or "").strip().lower()
+        kind_key = str(kind or "").strip().lower()
+        name_key = str(name or "").strip().lower()
         entries = [
             item
             for item in self._selected_capability_entries()
-            if str(item.get("name") or "").strip().lower() != skill_key
+            if not (
+                str(item.get("name") or "").strip().lower() == name_key
+                and (
+                    not kind_key
+                    or str(item.get("kind") or "").strip().lower() == kind_key
+                )
+            )
         ]
         skill_names = [
             str(item.get("name") or "").strip()
@@ -531,7 +538,10 @@ class AIChatSlashMixin:
         entries = [
             item
             for item in self._selected_capability_entries()
-            if str(item.get("name") or "").strip().lower() != skill_name.lower()
+            if not (
+                str(item.get("kind") or "").strip().lower() == "skill"
+                and str(item.get("name") or "").strip().lower() == skill_name.lower()
+            )
         ]
         entries.append({"kind": "skill", "name": skill_name})
         skill_names = [
@@ -568,6 +578,7 @@ class AIChatSlashMixin:
             return False
         source_kind = str(source.property("capability_kind") or "").strip().lower()
         source_name = str(source.property("capability_name") or "").strip()
+        target_kind = str(target.property("capability_kind") or "").strip().lower()
         target_name = str(target.property("capability_name") or "").strip()
         if not source_kind or not source_name or not target_name:
             return False
@@ -586,6 +597,10 @@ class AIChatSlashMixin:
                 idx
                 for idx, item in enumerate(entries)
                 if str(item.get("name") or "").strip().lower() == target_name.lower()
+                and (
+                    not target_kind
+                    or str(item.get("kind") or "").strip().lower() == target_kind
+                )
             ),
             -1,
         )
@@ -649,6 +664,7 @@ class AIChatSlashMixin:
                 model=self.selected_model,
                 task_hint=normalized_hint,
                 top_k=int(top_k),
+                use_cache=True,
             )
         except Exception as exc:
             logger.warning("Slash capability load failed: %s", exc)

@@ -592,16 +592,29 @@ class StreamingChatProvidersMixin:
         media = self._build_media_payload()
 
         try:
-            result = await loop.run(
-                self.prompt,
-                session_id=self.session_id,
-                channel="gui",
-                chat_id="annolid_bot",
-                media=media,
-                system_prompt=context.system_prompt,
-                skill_names=list(self.selected_skill_names or []),
-                on_progress=self._emit_progress,
-            )
+            loop_run_kwargs: Dict[str, Any] = {
+                "session_id": self.session_id,
+                "channel": "gui",
+                "chat_id": "annolid_bot",
+                "media": media,
+                "system_prompt": context.system_prompt,
+                "skill_names": list(self.selected_skill_names or []),
+                "on_progress": self._emit_progress,
+            }
+            active_recorder = getattr(self.widget, "_active_routine_recorder", None)
+            try:
+                import inspect as _inspect
+
+                sig = _inspect.signature(loop.run)
+                if "on_chunk" in sig.parameters:
+                    loop_run_kwargs["on_chunk"] = self._emit_chunk
+                if "cancel_event" in sig.parameters:
+                    loop_run_kwargs["cancel_event"] = self._cancel_event
+                if "routine_recorder" in sig.parameters and active_recorder is not None:
+                    loop_run_kwargs["routine_recorder"] = active_recorder
+            except (TypeError, ValueError):
+                pass
+            result = await loop.run(self.prompt, **loop_run_kwargs)
         finally:
             close_fn = getattr(loop, "close", None)
             if callable(close_fn):

@@ -184,13 +184,35 @@ Annolid and keep the CLI runtime's own input limits.
 
 Annolid Bot now supports phase-based Dreaming memory maintenance commands in chat:
 
-- `/dream` runs one full dreaming sweep over new `memory/HISTORY.md` entries (`light -> REM -> deep`).
-- `/dreaming status` shows cursor + latest run/phase status.
-- `/dreaming help` shows direct command help.
-- `/dream-log` shows the latest Dream run.
-- `/dream-log <run_id>` shows a specific run.
-- `/dream-restore` lists recent Dream runs.
-- `/dream-restore <run_id>` restores the pre-run memory snapshot.
+- `/dream` or `/dream run` runs one full dreaming sweep over new `memory/HISTORY.md` entries (`light -> REM -> deep`).
+- `/dream dry-run` previews candidate scores and proposed `MEMORY.md` promotions without modifying disk or advancing the cursor.
+- `/dream status` or `/dreaming status` shows cursor + latest run/phase status.
+- `/dream help` or `/dreaming help` shows direct command help.
+- `/dream log [run_id]` or `/dream-log [run_id]` shows the latest or a specific Dream run.
+- `/dream restore [run_id]` or `/dream-restore [run_id]` lists recent runs or restores the pre-run memory snapshot.
+
+## SOTA Bot Controls, Routines, Chief-of-Staff Swarms & Vault-vs-Memory Boundary
+
+Annolid Bot includes first-class chat slash commands and runtime controls inspired by frontier autonomous agents:
+
+- **Vault-vs-Memory Boundary (`/remember`, `/memory`)**:
+  - `/remember <note>` or `/remember key=value` saves durable facts atomically into `memory/MEMORY.md` while blocking raw API keys, bearer tokens, private keys, and URL credential parameters (directing credentials to the Secret Vault via `annolid-run agent-secrets-set`).
+  - `/memory` (`show`, `search <query>`, `forget <pattern>`, `budget`, `audit`) inspects, searches (including `DREAMS.md`), prunes, and security-audits workspace memory. Live user instructions always override historical memory.
+- **Model-Adaptive Reasoning (`/think`) & xAI Grok Support**:
+  - `/think [off|minimal|low|medium|high|xhigh|default]` updates reasoning effort live for the active provider.
+  - `annolid.core.agent.providers.model_capabilities` resolves per-model reasoning, temperature, streaming-with-tools, prompt-cache (`x-grok-conv-id` / stable Codex prefix keys), and token-usage telemetry across OpenAI, Anthropic, Gemini, Ollama, and xAI Grok (`grok-4`, `grok-4-fast-reasoning`, `grok-4-1-fast-reasoning`, `grok-code-fast-1`, `grok-3-mini`).
+- **Chief-of-Staff Parallel Swarms (`/swarm`)**:
+  - `SwarmManager` supports both `round_robin` and `chief_of_staff` modes with a shared `SwarmBlackboard` (plans, findings, artifacts, handoffs, verdicts), parallel specialist fan-out, isolated per-agent tool registries, and cooperative cancellation.
+  - Use `/swarm <task> [mode=chief_of_staff] [turns=N] [agents=Role1,Role2]`, `/swarm status`, `/swarm stop`, and `/swarm view`.
+- **Learn by Watching Routines (`/routine`)**:
+  - `/routine record <name>` captures ordered, secret-scrubbed tool trajectories during interactive chat turns; `/routine stop` compiles them into a parameterized JSON routine (`<workspace>/routines/<slug>.json`) and a safe-YAML `SKILL.md` (`<workspace>/skills/routine-<slug>/SKILL.md`).
+  - Inspect and replay with `/routine list`, `/routine show <name>`, `/routine dry-run <name> [key=value ...]`, `/routine run <name> [key=value ...]`, and `/routine delete <name>`.
+- **Interactive Tool Approval Policy (`/approve`) & Inline Approval Card**:
+  - Destructive tool calls display a non-blocking inline `ToolApprovalCard` in the chat dock with **Approve Once**, **Approve for Session**, **Deny**, and **Deny with Note** (feeding optional user guidance directly back to the agent turn without freezing the GUI).
+  - `/approve`, `/approve mode <ask|auto-safe|read-only>`, and `/approve revoke <tool|all>` control destructive-tool confirmation behavior live in the chat dock.
+- **Active Tasks & Swarm Tray + Background Subagent Results (`get_task_result`)**:
+  - Running swarms and background subagents appear in a compact auto-hiding tray above the composer with live elapsed times, **3D View** (for swarms), **Stop All**, and completion announcements in the chat status bar.
+  - Agents can retrieve full secret-scrubbed outputs from background subagents via `get_task_result` (optionally awaiting completion with `wait_seconds`) or inspect compact previews via `list_tasks`.
 
 Runtime artifacts:
 

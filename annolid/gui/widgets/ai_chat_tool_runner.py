@@ -7,6 +7,7 @@ import contextlib
 import json
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+import uuid
 
 from annolid.gui.realtime_launch import build_realtime_launch_payload
 from annolid.gui.widgets.ai_chat_prompts import (
@@ -351,13 +352,70 @@ class StreamingChatToolRunnerMixin:
             return False
         payload = build_tool_approval_payload(tool_name, args, reason)
         self._emit_progress(f"Waiting for confirmation: {payload['tool_name']}")
-        return bool(
-            await asyncio.to_thread(
-                self._invoke_widget_json_slot,
-                "request_tool_approval_json",
-                payload,
-            )
+        slot_result = await asyncio.to_thread(
+            self._invoke_widget_json_slot,
+            "request_tool_approval_json",
+            _qarg(str, json.dumps(payload, ensure_ascii=False)),
         )
+        if isinstance(slot_result, dict) and slot_result.get("transport_error"):
+            return False
+        return bool(slot_result)
+
+    async def _invoke_inline_destructive_tool_approval(
+        self, tool_name: str, args: Dict[str, Any], reason: str
+    ) -> Optional[Dict[str, Any]]:
+        """Invoke the non-blocking inline ToolApprovalCard when supported by the widget."""
+        widget = getattr(self, "widget", None)
+        if widget is None:
+            return None
+        if getattr(widget, "tool_approval_card", None) is None:
+            return None
+        register_waiter = getattr(widget, "register_inline_approval_waiter", None)
+        pop_result = getattr(widget, "pop_inline_approval_result", None)
+        if not callable(register_waiter) or not callable(pop_result):
+            return None
+        if self._is_cancel_requested():
+            return {"ok": True, "approved": False, "note": "Stopped by user."}
+
+        request_id = uuid.uuid4().hex
+        payload = build_tool_approval_payload(tool_name, args, reason)
+        payload["request_id"] = request_id
+        self._emit_progress(f"Waiting for confirmation: {payload['tool_name']}")
+        wait_event = register_waiter(request_id)
+        try:
+            invoked = await asyncio.to_thread(
+                self._invoke_widget_slot,
+                "request_inline_tool_approval_json",
+                _qarg(str, json.dumps(payload, ensure_ascii=False)),
+            )
+            if not invoked:
+                pop_result(request_id)
+                return {"ok": False, "approved": False}
+
+            def _wait_until_decided() -> bool:
+                while not wait_event.wait(0.05):
+                    if self._is_cancel_requested():
+                        self._invoke_widget_slot(
+                            "cancel_inline_tool_approval",
+                            _qarg(str, "Stopped by user."),
+                        )
+                        return False
+                return True
+
+            completed = await asyncio.to_thread(_wait_until_decided)
+            result = pop_result(request_id)
+            if not completed and not result:
+                return {"ok": True, "approved": False, "note": "Stopped by user."}
+            return result or {"ok": True, "approved": False}
+        except asyncio.CancelledError:
+            with contextlib.suppress(Exception):
+                self._invoke_widget_slot(
+                    "cancel_inline_tool_approval",
+                    _qarg(str, "Stopped by user."),
+                )
+            with contextlib.suppress(Exception):
+                pop_result(request_id)
+            raise
 
     def _build_media_payload(self) -> Optional[List[str]]:
         return build_media_payload(self.image_path)
@@ -512,7 +570,7 @@ class StreamingChatToolRunnerMixin:
                 workspace=self._get_workspace()
                 if hasattr(self, "_get_workspace")
                 else Path(self.workspace),
-                allowed_read_roots=getattr(self, "_allowed_read_roots", []) or [],
+                allowed_read_roots=self._resolve_effective_allowed_read_roots(),
                 resolve_video_path=self._resolve_video_path_for_gui_tool,
             )
         )
@@ -679,6 +737,12 @@ class StreamingChatToolRunnerMixin:
             "automation_schedule": self._tool_gui_automation_schedule,
             "cron": self._tool_gui_cron,
             "dream_memory": self._tool_gui_dream_memory,
+            "remember_slash": self._tool_gui_remember_slash,
+            "memory_slash": self._tool_gui_memory_slash,
+            "think_slash": self._tool_gui_think_slash,
+            "swarm_slash": self._tool_gui_swarm_slash,
+            "routine_slash": self._tool_gui_routine_slash,
+            "approve_slash": self._tool_gui_approve_slash,
             "open_track_dialog": self._tool_gui_open_track_dialog,
             "open_behavior_dialog": self._tool_gui_open_behavior_dialog,
             "open_sim2real_studio": self._tool_gui_open_sim2real_studio,
@@ -810,7 +874,7 @@ class StreamingChatToolRunnerMixin:
                 if hasattr(self, "_get_workspace")
                 else Path(self.workspace)
             ),
-            allowed_read_roots=getattr(self, "_allowed_read_roots", []) or [],
+            allowed_read_roots=self._resolve_effective_allowed_read_roots(),
         )
 
     def _tool_gui_compact_slash(
@@ -834,7 +898,7 @@ class StreamingChatToolRunnerMixin:
                 if hasattr(self, "_get_workspace")
                 else Path(self.workspace)
             ),
-            allowed_read_roots=getattr(self, "_allowed_read_roots", []) or [],
+            allowed_read_roots=self._resolve_effective_allowed_read_roots(),
         )
 
     def _tool_gui_diff_slash(
@@ -862,7 +926,7 @@ class StreamingChatToolRunnerMixin:
                 if hasattr(self, "_get_workspace")
                 else Path(self.workspace)
             ),
-            allowed_read_roots=getattr(self, "_allowed_read_roots", []) or [],
+            allowed_read_roots=self._resolve_effective_allowed_read_roots(),
         )
 
     def _tool_gui_materialize_slash(
@@ -890,7 +954,7 @@ class StreamingChatToolRunnerMixin:
                 if hasattr(self, "_get_workspace")
                 else Path(self.workspace)
             ),
-            allowed_read_roots=getattr(self, "_allowed_read_roots", []) or [],
+            allowed_read_roots=self._resolve_effective_allowed_read_roots(),
         )
 
     def _tool_gui_merge_slash(
@@ -922,7 +986,7 @@ class StreamingChatToolRunnerMixin:
                 if hasattr(self, "_get_workspace")
                 else Path(self.workspace)
             ),
-            allowed_read_roots=getattr(self, "_allowed_read_roots", []) or [],
+            allowed_read_roots=self._resolve_effective_allowed_read_roots(),
         )
 
     def _tool_gui_snapshot_slash(
@@ -952,7 +1016,7 @@ class StreamingChatToolRunnerMixin:
                 if hasattr(self, "_get_workspace")
                 else Path(self.workspace)
             ),
-            allowed_read_roots=getattr(self, "_allowed_read_roots", []) or [],
+            allowed_read_roots=self._resolve_effective_allowed_read_roots(),
         )
 
     def _tool_gui_split_slash(
@@ -986,7 +1050,7 @@ class StreamingChatToolRunnerMixin:
                 if hasattr(self, "_get_workspace")
                 else Path(self.workspace)
             ),
-            allowed_read_roots=getattr(self, "_allowed_read_roots", []) or [],
+            allowed_read_roots=self._resolve_effective_allowed_read_roots(),
         )
 
     def _tool_gui_open_agent_capabilities(self) -> Dict[str, Any]:
@@ -1419,6 +1483,172 @@ class StreamingChatToolRunnerMixin:
         self, *, action: str = "run", run_id: str = ""
     ) -> Dict[str, Any]:
         return run_chat_dream_action(action=action, run_id=run_id)
+
+    def _resolve_slash_workspace(self) -> Path:
+        if hasattr(self, "_get_workspace"):
+            try:
+                return Path(self._get_workspace())
+            except (OSError, RuntimeError, TypeError, ValueError) as exc:
+                logger.debug("Falling back to default workspace path: %s", exc)
+        return Path(
+            self._resolve_backend_attr(
+                "get_agent_workspace_path", get_agent_workspace_path
+            )()
+        )
+
+    def _resolve_effective_allowed_read_roots(self) -> List[Path]:
+        existing = getattr(self, "_allowed_read_roots", None)
+        if existing:
+            return [Path(p) for p in existing]
+        roots: List[Path] = []
+        if hasattr(self, "_pdf_search_roots"):
+            with contextlib.suppress(Exception):
+                roots.extend(Path(p) for p in self._pdf_search_roots())
+        if hasattr(self, "_vcs_read_roots"):
+            with contextlib.suppress(Exception):
+                roots.extend(Path(p) for p in self._vcs_read_roots())
+        return roots
+
+    async def _tool_gui_remember_slash(self, *, note: str = "") -> Dict[str, Any]:
+        from annolid.services.chat_bot_commands import run_chat_remember_command
+
+        return run_chat_remember_command(
+            note=note, workspace=self._resolve_slash_workspace()
+        )
+
+    async def _tool_gui_memory_slash(
+        self, *, action: str = "show", query: str = "", target: str = ""
+    ) -> Dict[str, Any]:
+        from annolid.services.chat_bot_commands import run_chat_memory_command
+
+        return run_chat_memory_command(
+            action=action,
+            query=query,
+            target=target,
+            workspace=self._resolve_slash_workspace(),
+        )
+
+    async def _tool_gui_think_slash(self, *, level: str = "") -> Dict[str, Any]:
+        if self.widget is None:
+            return {"ok": False, "error": "Chat widget is unavailable for `/think`."}
+        payload = {"level": str(level or "").strip().lower()}
+        res = await asyncio.to_thread(
+            self._invoke_widget_json_slot,
+            "bot_set_reasoning_effort",
+            _qarg(str, json.dumps(payload, ensure_ascii=False)),
+        )
+        if isinstance(res, dict) and not res.get("transport_error"):
+            return res
+        return {"ok": False, "error": "Failed to update reasoning effort."}
+
+    async def _tool_gui_approve_slash(
+        self, *, action: str = "status", value: str = ""
+    ) -> Dict[str, Any]:
+        if self.widget is None:
+            return {"ok": False, "error": "Chat widget is unavailable for `/approve`."}
+        payload = {
+            "action": str(action or "status").strip().lower(),
+            "value": str(value or "").strip().lower(),
+        }
+        res = await asyncio.to_thread(
+            self._invoke_widget_json_slot,
+            "bot_manage_approval_policy",
+            _qarg(str, json.dumps(payload, ensure_ascii=False)),
+        )
+        if isinstance(res, dict) and not res.get("transport_error"):
+            return res
+        return {"ok": False, "error": "Failed to update approval policy."}
+
+    async def _tool_gui_routine_slash(
+        self,
+        *,
+        action: str = "list",
+        name: str = "",
+        params: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        from annolid.services.chat_bot_commands import run_chat_routine_command
+
+        act = str(action or "list").strip().lower()
+        if act in {"record", "stop"}:
+            if self.widget is None:
+                return {
+                    "ok": False,
+                    "error": "Chat widget is unavailable for routine recording.",
+                }
+            payload = {
+                "action": act,
+                "name": str(name or "").strip(),
+                "workspace": str(self._resolve_slash_workspace()),
+            }
+            res = await asyncio.to_thread(
+                self._invoke_widget_json_slot,
+                "bot_manage_routine_recording",
+                _qarg(str, json.dumps(payload, ensure_ascii=False)),
+            )
+            if isinstance(res, dict) and not res.get("transport_error"):
+                return res
+            return {"ok": False, "error": "Failed to update routine recording."}
+
+        res = run_chat_routine_command(
+            action=act,
+            name=name,
+            params=params,
+            workspace=self._resolve_slash_workspace(),
+        )
+        if act == "run" and res.get("ok") and res.get("replay_prompt"):
+            # Re-queue the compiled replay prompt into the chat composer/runner.
+            if self.widget is not None:
+                self._invoke_widget_slot(
+                    "bot_set_chat_prompt",
+                    _qarg(str, str(res["replay_prompt"])),
+                )
+                self._invoke_widget_slot("bot_send_chat_prompt")
+                return {
+                    "ok": True,
+                    "result": (
+                        f"Queued learned routine `{res.get('slug')}` for execution:\n\n"
+                        f"{res['replay_prompt']}"
+                    ),
+                }
+        return res
+
+    async def _tool_gui_swarm_slash(
+        self,
+        *,
+        action: str = "status",
+        task: str = "",
+        mode: str = "chief_of_staff",
+        max_turns: int = 8,
+        agents: Optional[List[str]] = None,
+        swarm_id: str = "",
+    ) -> Dict[str, Any]:
+        from annolid.services.chat_bot_commands import run_chat_swarm_control_command
+
+        act = str(action or "status").strip().lower()
+        if act == "view":
+            return self._tool_gui_open_threejs_example("swarm")
+        if act in {"status", "stop", "help"}:
+            return run_chat_swarm_control_command(action=act, swarm_id=swarm_id)
+        if act == "run" and str(task or "").strip():
+            # Queue a clean swarm-tool prompt so AgentLoop invokes run_swarm with full policy & UI streaming.
+            agents_clause = f" with agents {', '.join(agents)}" if agents else ""
+            swarm_prompt = (
+                f"Use the `run_swarm` tool in mode='{mode}' (max_turns={int(max_turns)})"
+                f"{agents_clause} to accomplish this task: {task}"
+            )
+            if self.widget is not None:
+                self._invoke_widget_slot(
+                    "bot_set_chat_prompt", _qarg(str, swarm_prompt)
+                )
+                self._invoke_widget_slot("bot_send_chat_prompt")
+                return {
+                    "ok": True,
+                    "result": (
+                        f"Launched `{mode}` swarm (max_turns={int(max_turns)}) for: {task}"
+                    ),
+                }
+            return {"ok": True, "result": swarm_prompt}
+        return run_chat_swarm_control_command(action="help")
 
     @staticmethod
     def _annolid_project_root() -> Path:

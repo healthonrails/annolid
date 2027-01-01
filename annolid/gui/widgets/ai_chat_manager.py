@@ -267,7 +267,9 @@ class AIChatManager(QtCore.QObject):
         """Start bot session resources when the app launches."""
         if start_visible:
             dock, widget = self._ensure_dock()
-            self.window.addDockWidget(QtCore.Qt.RightDockWidgetArea, dock)
+            if not self._dock_added:
+                self.window.addDockWidget(QtCore.Qt.RightDockWidgetArea, dock)
+                self._dock_added = True
             widget.set_canvas(getattr(self.window, "canvas", None))
             widget.set_host_window(self.window)
             if not dock.isVisible():

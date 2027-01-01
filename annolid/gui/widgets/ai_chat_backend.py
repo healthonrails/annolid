@@ -481,11 +481,28 @@ class StreamingChatTask(
 
     async def _request_destructive_tool_approval(
         self, tool_name: str, args: Dict[str, Any], reason: str
-    ) -> bool:
+    ) -> bool | Dict[str, Any]:
+        inline_result = await self._invoke_inline_destructive_tool_approval(
+            tool_name, args, reason
+        )
+        if isinstance(inline_result, dict):
+            approved = bool(inline_result.get("approved", False))
+            note = str(inline_result.get("note") or "").strip()
+            if note:
+                return {"approved": approved, "note": note}
+            return approved
         if not await self._invoke_destructive_tool_approval(tool_name, args, reason):
             return False
-        result = get_chat_widget_action_result(self.widget, "tool_approval")
-        return bool(isinstance(result, dict) and result.get("approved", False))
+        result = get_chat_widget_action_result(
+            widget=self.widget, action_name="tool_approval"
+        )
+        if isinstance(result, dict):
+            approved = bool(result.get("approved", False))
+            note = str(result.get("note") or "").strip()
+            if note:
+                return {"approved": approved, "note": note}
+            return approved
+        return False
 
     def _build_agent_loop_instance(
         self,
@@ -936,7 +953,12 @@ class StreamingChatTask(
                 )
             ),
             invoke_configure_ai_text_prompt=lambda options: (
-                self._invoke_widget_json_slot("bot_configure_ai_text_prompt", options)
+                self._invoke_widget_json_slot(
+                    "bot_configure_ai_text_prompt",
+                    QtCore.Q_ARG(
+                        str, __import__("json").dumps(options, ensure_ascii=False)
+                    ),
+                )
             ),
         )
 

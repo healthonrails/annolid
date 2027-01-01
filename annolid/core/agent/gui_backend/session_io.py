@@ -26,6 +26,7 @@ from .turn_state import (
 
 logger = logging.getLogger(__name__)
 _CHUNK_EVENT_SEQ = itertools.count(1)
+_PROGRESS_EVENT_SEQ = itertools.count(1)
 
 
 @dataclass(frozen=True)
@@ -194,6 +195,7 @@ def emit_progress(
     text = str(update or "").strip()
     if not text or text == last_progress_update:
         return last_progress_update
+    seq = next(_PROGRESS_EVENT_SEQ)
     _emit_outbound_chat_event(
         widget,
         OutboundChatEvent(
@@ -204,6 +206,7 @@ def emit_progress(
             turn_status=normalize_turn_status(
                 str(turn_status or "").strip().lower(), default=TURN_STATUS_RUNNING
             ),
+            event_id=f"progress-{seq}",
         ),
     )
     return text

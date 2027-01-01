@@ -610,6 +610,100 @@ async def _handle_split_slash(
     return str(payload.get("error") or "Failed to split dataset by source group.")
 
 
+async def _handle_remember_slash(
+    args: Dict[str, Any], handlers: HandlerMap, run: RunCallable
+) -> str:
+    fn = handlers.get("remember_slash")
+    if fn is None:
+        return "Direct `/remember` command is unavailable in this runtime."
+    payload = await run(fn, note=str(args.get("note") or ""))
+    if payload.get("ok"):
+        return str(payload.get("result") or "Memory saved.")
+    return str(payload.get("error") or "Failed to save memory.")
+
+
+async def _handle_memory_slash(
+    args: Dict[str, Any], handlers: HandlerMap, run: RunCallable
+) -> str:
+    fn = handlers.get("memory_slash")
+    if fn is None:
+        return "Direct `/memory` command is unavailable in this runtime."
+    payload = await run(
+        fn,
+        action=str(args.get("action") or "show"),
+        query=str(args.get("query") or ""),
+        target=str(args.get("target") or ""),
+    )
+    if payload.get("ok"):
+        return str(payload.get("result") or "")
+    return str(payload.get("error") or "Failed to inspect memory.")
+
+
+async def _handle_think_slash(
+    args: Dict[str, Any], handlers: HandlerMap, run: RunCallable
+) -> str:
+    fn = handlers.get("think_slash")
+    if fn is None:
+        return "Direct `/think` command is unavailable in this runtime."
+    payload = await run(fn, level=str(args.get("level") or ""))
+    if payload.get("ok"):
+        return str(payload.get("result") or "Updated reasoning effort.")
+    return str(payload.get("error") or "Failed to update reasoning effort.")
+
+
+async def _handle_swarm_slash(
+    args: Dict[str, Any], handlers: HandlerMap, run: RunCallable
+) -> str:
+    fn = handlers.get("swarm_slash")
+    if fn is None:
+        return "Direct `/swarm` command is unavailable in this runtime."
+    payload = await run(
+        fn,
+        action=str(args.get("action") or "status"),
+        task=str(args.get("task") or ""),
+        mode=str(args.get("mode") or "chief_of_staff"),
+        max_turns=int(args.get("max_turns") or 8),
+        agents=args.get("agents"),
+        swarm_id=str(args.get("swarm_id") or ""),
+    )
+    if payload.get("ok"):
+        return str(payload.get("result") or "Swarm command completed.")
+    return str(payload.get("error") or "Failed to execute `/swarm` command.")
+
+
+async def _handle_routine_slash(
+    args: Dict[str, Any], handlers: HandlerMap, run: RunCallable
+) -> str:
+    fn = handlers.get("routine_slash")
+    if fn is None:
+        return "Direct `/routine` command is unavailable in this runtime."
+    payload = await run(
+        fn,
+        action=str(args.get("action") or "list"),
+        name=str(args.get("name") or ""),
+        params=dict(args.get("params") or {}),
+    )
+    if payload.get("ok"):
+        return str(payload.get("result") or "Routine command completed.")
+    return str(payload.get("error") or "Failed to execute `/routine` command.")
+
+
+async def _handle_approve_slash(
+    args: Dict[str, Any], handlers: HandlerMap, run: RunCallable
+) -> str:
+    fn = handlers.get("approve_slash")
+    if fn is None:
+        return "Direct `/approve` command is unavailable in this runtime."
+    payload = await run(
+        fn,
+        action=str(args.get("action") or "status"),
+        value=str(args.get("value") or ""),
+    )
+    if payload.get("ok"):
+        return str(payload.get("result") or "Approval policy updated.")
+    return str(payload.get("error") or "Failed to update approval policy.")
+
+
 WORKSPACE_CITATIONS_HANDLERS: Dict[str, CommandHandler] = {
     "clawhub_search_skills": _handle_clawhub_search_skills,
     "clawhub_install_skill": _handle_clawhub_install_skill,
@@ -623,6 +717,12 @@ WORKSPACE_CITATIONS_HANDLERS: Dict[str, CommandHandler] = {
     "automation_schedule": _handle_automation_schedule,
     "cron": _handle_cron,
     "dream_memory": _handle_dream_memory,
+    "remember_slash": _handle_remember_slash,
+    "memory_slash": _handle_memory_slash,
+    "think_slash": _handle_think_slash,
+    "swarm_slash": _handle_swarm_slash,
+    "routine_slash": _handle_routine_slash,
+    "approve_slash": _handle_approve_slash,
     "open_track_dialog": _handle_open_track_dialog,
     "open_behavior_dialog": _handle_open_behavior_dialog,
     "open_sim2real_studio": _handle_open_sim2real_studio,

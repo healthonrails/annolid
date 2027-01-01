@@ -81,8 +81,13 @@ Annolid now defines four top-level layers with explicit intent:
   - Used by the GUI chat backend for in-canvas shape selection/listing/edit actions instead of importing `core.agent.gui_backend.tool_handlers_shapes` directly.
 - Shared service in place: `annolid.services.chat_shape_files.*`
   - Used by the GUI chat backend for shape-file listing/relabel/delete actions instead of importing `core.agent.gui_backend.tool_handlers_shape_files` directly.
-- Shared service in place: `annolid.services.chat_agent_core.*`, `chat_backend_support.*`, `chat_devtools.*`, and `chat_manager_runtime.*`
-  - Used by the GUI chat backend, chat widget, and chat manager for provider state, tool registry/policy, GUI backend helper logic, dev-tool execution, and background messaging/channel runtime instead of importing `core.agent` modules directly from GUI code.
+- Shared service in place: `annolid.services.chat_agent_core.*`, `chat_backend_support.*`, `chat_bot_commands.*`, `chat_devtools.*`, and `chat_manager_runtime.*`
+  - Used by the GUI chat backend, chat widget, and chat manager for provider state, tool registry/policy, GUI backend helper logic, Vault-safe `/remember`/`/memory`/routine/swarm commands, dev-tool execution, and background messaging/channel runtime instead of importing `core.agent` modules directly from GUI code.
+- Core agent foundations in place:
+  - `annolid/core/agent/security_redaction.py`: unified stdlib-only secret detection and Vault-vs-Memory redaction guard shared across providers, diagnostics, bus, memory, dreaming, routines, and meta-learning.
+  - `annolid/core/agent/stream_progress.py`: ordered FIFO streaming progress, `<think>` tag parsing, and structured event dispatch extracted from `tool_execution.py`.
+  - `annolid/core/agent/routines.py`: Learn-by-Watching routine trajectory recorder, parameter generalizer, and safe-YAML `SKILL.md` compiler.
+  - `annolid/core/agent/providers/model_capabilities.py`: declarative model-capability resolver for xAI Grok, OpenAI, Anthropic, Gemini, and local Ollama/vLLM runtimes.
 - Infrastructure wrappers in place: `annolid.infrastructure.agent_config.*` and `agent_workspace.*`
   - Used by the chat backend, chat widget, settings dialog, web viewer, and chat manager for config/workspace access instead of importing `core.agent.config` and `core.agent.utils` directly from GUI code.
 - GUI chat surfaces migrated:
