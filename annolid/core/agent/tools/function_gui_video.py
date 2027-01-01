@@ -32,6 +32,84 @@ class GuiOpenVideoTool(FunctionTool):
         return await _run_callback(self._open_video_callback, **kwargs)
 
 
+class GuiOpenImageTool(FunctionTool):
+    def __init__(self, open_image_callback: Optional[ActionCallback] = None):
+        self._open_image_callback = open_image_callback
+
+    @property
+    def name(self) -> str:
+        return "gui_open_image"
+
+    @property
+    def description(self) -> str:
+        return (
+            "Open and load a local image file onto the Annolid canvas "
+            "(switches the main view to the canvas)."
+        )
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {"path": {"type": "string", "minLength": 1}},
+            "required": ["path"],
+        }
+
+    async def execute(self, **kwargs: Any) -> str:
+        return await _run_callback(self._open_image_callback, **kwargs)
+
+
+class GuiGenerateImageTool(FunctionTool):
+    def __init__(self, generate_image_callback: Optional[ActionCallback] = None):
+        self._generate_image_callback = generate_image_callback
+
+    @property
+    def name(self) -> str:
+        return "gui_generate_image"
+
+    @property
+    def description(self) -> str:
+        return (
+            "Generate an image from a text prompt using Gemini, OpenAI, or local "
+            "DreamLite2, save it under workspace/generated_media, display it in "
+            "chat, and load it directly onto the Annolid canvas."
+        )
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "prompt": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Text description of the image to generate.",
+                },
+                "provider": {
+                    "type": "string",
+                    "enum": ["auto", "gemini", "openai", "dreamlite2"],
+                    "description": "Image generation backend (default: 'auto').",
+                },
+                "model": {
+                    "type": "string",
+                    "description": "Optional provider-specific image model name.",
+                },
+                "output_path": {
+                    "type": "string",
+                    "description": "Optional destination path inside workspace.",
+                },
+                "load_to_canvas": {
+                    "type": "boolean",
+                    "description": "Automatically load the generated image onto the Annolid canvas (default: true).",
+                },
+            },
+            "required": ["prompt"],
+        }
+
+    async def execute(self, **kwargs: Any) -> str:
+        return await _run_callback(self._generate_image_callback, **kwargs)
+
+
 class GuiSetFrameTool(FunctionTool):
     def __init__(self, set_frame_callback: Optional[ActionCallback] = None):
         self._set_frame_callback = set_frame_callback

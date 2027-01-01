@@ -449,6 +449,8 @@ class StreamingChatToolRunnerMixin:
 
     def _build_gui_tool_handlers(self) -> Dict[str, Callable[..., Any]]:
         return {
+            "open_image": self._tool_gui_open_image,
+            "generate_image": self._tool_gui_generate_image,
             "open_video": self._tool_gui_open_video,
             "open_url": self._tool_gui_open_url,
             "open_in_browser": self._tool_gui_open_in_browser,
@@ -525,6 +527,74 @@ class StreamingChatToolRunnerMixin:
 
     def _get_shared_image_path(self) -> str:
         return str(self.image_path or "")
+
+    def _tool_gui_open_image(self, path: str) -> Dict[str, Any]:
+        from annolid.services.chat_media_gen import resolve_authorized_image_path
+
+        ws = (
+            self._get_workspace()
+            if hasattr(self, "_get_workspace")
+            else Path(self.workspace)
+        )
+        resolved, err = resolve_authorized_image_path(
+            path,
+            workspace=ws,
+            allowed_read_roots=self._resolve_effective_allowed_read_roots(),
+        )
+        if resolved is None:
+            return {"ok": False, "error": err}
+        if not self._invoke_widget_slot("bot_open_image", _qarg(str, str(resolved))):
+            return {"ok": False, "error": "Failed to load image onto Annolid canvas."}
+        loaded_set = getattr(self, "_canvas_loaded_media_paths", None)
+        if isinstance(loaded_set, set):
+            loaded_set.add(str(resolved))
+        return {
+            "ok": True,
+            "image_path": str(resolved),
+            "media_kind": "image",
+            "loaded_to_canvas": True,
+        }
+
+    def _tool_gui_generate_image(
+        self,
+        prompt: str,
+        provider: str = "auto",
+        model: str = "",
+        output_path: str = "",
+        load_to_canvas: bool = True,
+    ) -> Dict[str, Any]:
+        from annolid.services.chat_media_gen import generate_chat_image
+
+        ws = (
+            self._get_workspace()
+            if hasattr(self, "_get_workspace")
+            else Path(self.workspace)
+        )
+        self._emit_progress("Generating image…")
+        payload = generate_chat_image(
+            prompt=prompt,
+            provider=provider,
+            active_provider=str(getattr(self, "provider", "") or ""),
+            model=model,
+            settings=getattr(self, "settings", None),
+            workspace=ws,
+            output_path=output_path,
+            cancel_event=getattr(self, "_cancel_event", None),
+        )
+        if not payload.get("ok"):
+            return payload
+        image_path = str(payload.get("image_path") or "").strip()
+        loaded = False
+        if bool(load_to_canvas) and image_path and self.widget is not None:
+            loaded = bool(
+                self._invoke_widget_slot("bot_open_image", _qarg(str, image_path))
+            )
+            if loaded:
+                loaded_set = getattr(self, "_canvas_loaded_media_paths", None)
+                if isinstance(loaded_set, set):
+                    loaded_set.add(image_path)
+        payload["loaded_to_canvas"] = loaded
+        return payload
 
     def _tool_gui_describe_image(self, path: str, prompt: str = "") -> Dict[str, Any]:
         payload = describe_image_with_adapter(

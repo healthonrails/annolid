@@ -19,12 +19,14 @@ _LEGACY_UNMODIFIED_TEMPLATE_HASHES: Dict[str, frozenset[str]] = {
     "AGENTS.md": frozenset(
         {
             "18e6a46423d61e2168f507f3eeb0f5b93745368fcf1614e7023fdada78f61c55",
+            "710f1a4982676cd8c193938a1ec6e12f8f548b93b446775fe5a6eaf34f3ade96",
         }
     ),
     "TOOLS.md": frozenset(
         {
             "1ea2c84ac21af66fe3961d05ab7a48b74573eb6e5a72d4ed2b2c4c1f87ef6877",
             "c25c2e2e9aacf987ec6498f1a6cc265a7756f3748cd17ca40b7f18d593f96e34",
+            "6d737d59a4e2609fbfc5162fc081ab9ba97c0c5edcd26b972640dd94066073a5",
         }
     ),
 }

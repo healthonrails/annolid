@@ -295,7 +295,14 @@ class AIChatViewerCitationsMixin:
             self.status_label.setText("Bot action failed: video loader is unavailable.")
             return
         try:
-            open_video(from_video_list=True, video_path=path, programmatic_call=True)
+            open_video(
+                from_video_list=True,
+                video_path=path,
+                programmatic_call=True,
+            )
+            set_view = getattr(host, "_set_active_view", None)
+            if callable(set_view):
+                set_view("canvas")
             self.status_label.setText(f"Opened video: {os.path.basename(path)}")
         except Exception as exc:
             self.status_label.setText(f"Bot action failed: {exc}")
@@ -314,15 +321,27 @@ class AIChatViewerCitationsMixin:
             return
         host = self.host_window_widget or self.window()
         load_file = getattr(host, "loadFile", None)
-        if not callable(load_file):
+        display_gen = getattr(host, "display_generated_image", None)
+        if not callable(load_file) and not callable(display_gen):
             self.status_label.setText("Bot action failed: image loader is unavailable.")
             return
         try:
-            load_file(str(resolved))
+            loaded = False
+            if callable(load_file):
+                ret = load_file(str(resolved))
+                loaded = ret is not False
+            if not loaded and callable(display_gen):
+                display_gen(str(resolved))
+                loaded = True
             set_view = getattr(host, "_set_active_view", None)
             if callable(set_view):
                 set_view("canvas")
-            self.status_label.setText(f"Opened image on canvas: {resolved.name}")
+            if loaded:
+                self.status_label.setText(f"Opened image on canvas: {resolved.name}")
+            else:
+                self.status_label.setText(
+                    f"Bot action failed: unable to load {resolved.name}"
+                )
         except Exception as exc:
             self.status_label.setText(f"Bot action failed: {exc}")
 

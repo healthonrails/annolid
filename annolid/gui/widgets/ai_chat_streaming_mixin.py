@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import os
 import tempfile
 import time
@@ -193,7 +194,25 @@ class AIChatStreamingMixin:
         except Exception:
             return None
 
+    def _has_canvas_content(self) -> bool:
+        canvas = getattr(self, "canvas_widget", None)
+        if canvas is None:
+            host = getattr(self, "host_window_widget", None)
+            canvas = getattr(host, "canvas", None)
+        if canvas is None:
+            return False
+        if hasattr(canvas, "pixmap"):
+            pixmap = getattr(canvas, "pixmap", None)
+            if pixmap is not None and hasattr(pixmap, "isNull"):
+                if not pixmap.isNull():
+                    return True
+                return bool(getattr(canvas, "shapes", None))
+            return bool(getattr(canvas, "shapes", None))
+        return True
+
     def _snapshot_canvas_to_tempfile(self) -> Optional[str]:
+        if not self._has_canvas_content():
+            return None
         return self._snapshot_widget_to_tempfile(self.canvas_widget, "annolid_canvas_")
 
     def _snapshot_window_to_tempfile(self) -> Optional[str]:
@@ -236,6 +255,8 @@ class AIChatStreamingMixin:
                 f"Canvas snapshot attached: {os.path.basename(image_path)}",
                 is_user=False,
             )
+        else:
+            self.status_label.setText("Canvas is empty — nothing to attach.")
 
     def _share_window_now(self) -> None:
         image_path = self._snapshot_window_to_tempfile()
@@ -269,7 +290,14 @@ class AIChatStreamingMixin:
             image_path = self._snapshot_canvas_to_tempfile()
         if image_path:
             self.set_image_path(image_path)
-        return image_path
+            return image_path
+        # Canvas is empty (or auto-attach is off): ignore cleanly and clear
+        # any stale previous auto-snapshot instead of sending a blank/stale image.
+        if getattr(self, "image_path", ""):
+            self.image_path = ""
+            self._cleanup_snapshots()
+            self._update_shared_image_label("")
+        return None
 
     def _snapshot_host_track_fallback_model(self) -> str:
         host = getattr(self, "host_window_widget", None)
@@ -340,6 +368,7 @@ class AIChatStreamingMixin:
             pending = int(self._chat_message_bus.inbound.qsize()) + 1
             self.status_label.setText(f"Queued message ({pending} pending)")
 
+        resolved_chat_image = str(chat_image_path or "").strip()
         inbound_metadata = {
             "provider": self.selected_provider,
             "model": self.selected_model,
@@ -348,7 +377,7 @@ class AIChatStreamingMixin:
             "show_tool_trace": bool(self.tool_trace_checkbox.isChecked()),
             "enable_web_tools": bool(self.allow_web_tools_checkbox.isChecked()),
             "settings": dict(self.llm_settings or {}),
-            "image_path": str(chat_image_path or self.image_path or ""),
+            "image_path": resolved_chat_image,
             "host_track_fallback_model": self._snapshot_host_track_fallback_model(),
             "ui_prepared": bool(ui_prepared),
             "raw_prompt": raw_prompt,
@@ -361,11 +390,7 @@ class AIChatStreamingMixin:
             sender_id="gui_user",
             chat_id=self.session_id,
             content=clean_prompt,
-            media=(
-                [str(chat_image_path or self.image_path or "")]
-                if str(chat_image_path or self.image_path or "").strip()
-                else []
-            ),
+            media=[resolved_chat_image] if resolved_chat_image else [],
             metadata=inbound_metadata,
         )
         self._chat_message_bus.inbound.put_nowait(inbound)
@@ -482,6 +507,9 @@ class AIChatStreamingMixin:
         if event.kind == "thinking":
             self.stream_chat_thinking(event.text)
             return
+        if event.kind == "media":
+            self.stream_chat_media(event.text)
+            return
         if event.kind == "progress":
             self.stream_chat_progress(event.text)
             return
@@ -519,6 +547,23 @@ class AIChatStreamingMixin:
             self._thinking_stream_parts = parts
         parts.append(delta)
         self._render_progress_in_bubble()
+
+    @QtCore.Slot(str)
+    def stream_chat_media(self, payload_json: str) -> None:
+        if self._current_response_bubble is None:
+            return
+        try:
+            payload = json.loads(str(payload_json or "{}"))
+        except (ValueError, TypeError):
+            return
+        items = payload.get("items") if isinstance(payload, dict) else None
+        if not isinstance(items, list) or not items:
+            return
+        bubble = self._current_response_bubble
+        if hasattr(bubble, "set_media_items"):
+            bubble.set_media_items(items)
+            safe_single_shot(self, 0, lambda b=bubble: self._reflow_single_bubble(b))
+            safe_single_shot(self, 0, self._scroll_to_bottom_if_following)
 
     @QtCore.Slot(str)
     def stream_chat_progress(self, update: str) -> None:

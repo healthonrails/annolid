@@ -120,6 +120,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         ".function_gui_video",
         "GuiDescribeVideoBehaviorTool",
     ),
+    "GuiGenerateImageTool": (".function_gui_video", "GuiGenerateImageTool"),
     "GuiGetRealtimeStatusTool": (".function_gui_video", "GuiGetRealtimeStatusTool"),
     "GuiLabelBehaviorSegmentsTool": (
         ".function_gui_video",
@@ -129,6 +130,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "GuiListRealtimeLogsTool": (".function_gui_video", "GuiListRealtimeLogsTool"),
     "GuiListRealtimeModelsTool": (".function_gui_video", "GuiListRealtimeModelsTool"),
     "GuiOpenInBrowserTool": (".function_gui_web", "GuiOpenInBrowserTool"),
+    "GuiOpenImageTool": (".function_gui_video", "GuiOpenImageTool"),
     "GuiOpenPdfTool": (".function_gui_pdf", "GuiOpenPdfTool"),
     "GuiOpenSim2RealStudioTool": (
         ".function_gui_threejs",

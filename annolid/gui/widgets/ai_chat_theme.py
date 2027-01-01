@@ -328,6 +328,23 @@ def build_chat_widget_stylesheet(is_dark: bool) -> str:
             background: rgba(128, 128, 128, 0.08);
             padding: 6px 10px;
         }}
+        QFrame#bubbleMediaCard {{
+            border: 1px solid {t["border_main"]};
+            border-radius: 8px;
+            background: {t["bg_main"]};
+        }}
+        QPushButton#bubbleMediaLoadButton, QPushButton#bubbleMediaOpenButton {{
+            border: 1px solid {t["border_main"]};
+            border-radius: 6px;
+            padding: 2px 8px;
+            font-size: 11px;
+            font-weight: 600;
+            background: {t["bg_input"]};
+            color: {t["fg_main"]};
+        }}
+        QPushButton#bubbleMediaLoadButton:hover, QPushButton#bubbleMediaOpenButton:hover {{
+            background: {t["send_hover_bg"]};
+        }}
         QLabel#sender {{
             color: {t["subtitle_fg"]};
             font-size: 11px;

@@ -43,12 +43,12 @@ Concise routing guide for the Annolid agent tool stack (exact JSON parameter sch
 - Video: `video_info`, `video_sample_frames`, `video_segment`, `video_process_segments`, `video_segment_frame_grid`, `video_list_inference_models`, `video_run_model_inference`, `camera_snapshot`, `caption`
 - FFmpeg & Video Studios: `video_ffmpeg_process`, `annolid_tutorial_video` (`list_layouts`|`scaffold`|`validate`|`render`|`verify`|`publish`), `annolid_explainer_video` (`list_templates`|`scaffold`|`validate`|`preview`|`render`), `annolid_video_studio` (`list_presets`|`qc`|`repurpose`|`repurpose_chapters`|`burn_captions`|`trim_silence`|`merge`|`verify_receipt`|`approve_receipt`)
 - SAM3 & NDJSON repair: `sam3_agent_video_track` (also routed via `gui_segment_track_video(..., model_name="SAM3", mode="track")`), `gui_correct_tracking_ndjson` (fills empty `shapes`; supports `temporal_repair=true`, `expected_instance_count`, `output_ndjson_path`)
-- GUI context, video & AI: `gui_context`, `gui_shared_image_path`, `gui_open_video`, `gui_set_frame`, `gui_select_annotation_model`, `gui_set_ai_text_prompt`, `gui_run_ai_text_segmentation`, `gui_segment_track_video`, `gui_track_next_frames`
+- GUI context, media, video & AI: `gui_context`, `gui_shared_image_path`, `gui_open_image`, `gui_generate_image`, `gui_open_video`, `gui_set_frame`, `gui_select_annotation_model`, `gui_set_ai_text_prompt`, `gui_run_ai_text_segmentation`, `gui_segment_track_video`, `gui_track_next_frames`
 - GUI shapes: `gui_list_shapes`, `gui_select_shapes`, `gui_set_selected_shape_label`, `gui_delete_selected_shapes`, `gui_list_shapes_in_annotation`, `gui_relabel_shapes_in_annotation`, `gui_delete_shapes_in_annotation`
 - GUI behavior & stats: `gui_behavior_catalog`, `gui_label_behavior_segments`, `gui_process_video_behaviors`, `gui_score_aggression_bouts`, `gui_analyze_tracking_stats`
 - GUI web, citations, 3D, logs & realtime: `gui_open_url`, `gui_open_in_browser`, `gui_web_*` (DOM/extract/screenshot/describe/click/type/scroll/forms/save/steps), `gui_save_citation`, `gui_verify_citations`, `gui_arxiv_search`, `gui_open_threejs*`, `gui_*_log*`, `gui_*_realtime_*`, `gui_generate_annolid_tutorial`, `gui_self_update`
 
 ## Delegation, Swarms, Coding & Scheduling
 
-- Delegation: `delegate_to_agent` (Codex, Antigravity/`agy`, Claude Code, Gemini CLI, OpenCode), `coding_session_*`, `message`, `spawn`, `spawn_behavior_subagent`, `list_tasks`, `cancel_task`, `run_swarm`
+- Delegation: `delegate_to_agent` (Codex, Antigravity/`agy`, Claude Code, Gemini CLI, OpenCode), `coding_session_*`, `message`, `spawn`, `spawn_behavior_subagent`, `list_tasks`, `get_task_result`, `cancel_task`, `run_swarm`
 - Scheduling: `cron` (one-shot/recurring tasks and scheduled emails) and `automation_schedule` (e.g. `camera_check`).

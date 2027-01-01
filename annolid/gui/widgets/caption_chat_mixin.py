@@ -54,7 +54,25 @@ class CaptionChatMixin:
             logger.warning("Failed to capture widget snapshot: %s", exc)
             return None
 
+    def _has_canvas_content(self) -> bool:
+        canvas = getattr(self, "canvas_widget", None)
+        if canvas is None:
+            host = getattr(self, "host_window_widget", None)
+            canvas = getattr(host, "canvas", None)
+        if canvas is None:
+            return False
+        if hasattr(canvas, "pixmap"):
+            pixmap = getattr(canvas, "pixmap", None)
+            if pixmap is not None and hasattr(pixmap, "isNull"):
+                if not pixmap.isNull():
+                    return True
+                return bool(getattr(canvas, "shapes", None))
+            return bool(getattr(canvas, "shapes", None))
+        return True
+
     def _snapshot_canvas_to_tempfile(self) -> Optional[str]:
+        if not self._has_canvas_content():
+            return None
         return self._snapshot_widget_to_tempfile(self.canvas_widget, "annolid_canvas_")
 
     def _snapshot_window_to_tempfile(self) -> Optional[str]:
@@ -119,6 +137,9 @@ class CaptionChatMixin:
         if image_path:
             self.set_image_path(image_path)
             return image_path
+        if use_canvas and not use_window and getattr(self, "image_path", ""):
+            self.image_path = ""
+            self._update_shared_image_label("")
         return None
 
     def _resolve_image_for_description(self) -> Optional[str]:

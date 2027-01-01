@@ -5,6 +5,7 @@ import importlib as importlib
 import logging
 from pathlib import Path
 from threading import Event
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from qtpy import QtCore
@@ -188,6 +189,7 @@ from annolid.services.chat_session import (
     clear_chat_session as clear_chat_session_service,
     emit_chat_chunk,
     emit_chat_final,
+    emit_chat_media,
     emit_chat_progress,
     emit_chat_thinking,
     get_chat_session_store,
@@ -327,6 +329,9 @@ class StreamingChatTask(
         self.max_history_messages = int(runtime_cfg.max_history_messages)
         self._last_progress_update: str = ""
         self._captured_thinking_chunks: List[str] = []
+        self._captured_media_items: List[Dict[str, Any]] = []
+        self._canvas_loaded_media_paths: set[str] = set()
+        self._turn_started_at: float = time.time()
         self._cancel_event = Event()
         self._cancelled_notice_emitted = False
         self._live_web_fallback_attempted = False
@@ -415,6 +420,103 @@ class StreamingChatTask(
             chunks.append(text)
         emit_chat_thinking(widget=self.widget, chunk=text, turn_id=self.turn_id)
 
+    def _emit_media(self, items: List[Dict[str, Any]]) -> None:
+        if self._is_cancel_requested() or not items:
+            return
+        captured = getattr(self, "_captured_media_items", None)
+        if isinstance(captured, list):
+            existing_paths = {str(r.get("path") or "") for r in captured}
+            for item in items:
+                p = str(item.get("path") or "")
+                if p and p not in existing_paths:
+                    captured.append(dict(item))
+                    existing_paths.add(p)
+        emit_chat_media(widget=self.widget, items=items, turn_id=self.turn_id)
+
+    def _attach_media_to_last_assistant_history(
+        self, items: List[Dict[str, Any]]
+    ) -> None:
+        if not items or self.session_store is None:
+            return
+        try:
+            history = list(self.session_store.get_history(self.session_id) or [])
+            if not history:
+                return
+            for idx in range(len(history) - 1, -1, -1):
+                if str(history[idx].get("role") or "") == "assistant":
+                    clean_media = [
+                        {
+                            "path": str(item.get("path") or ""),
+                            "kind": str(item.get("kind") or ""),
+                            "label": str(item.get("label") or ""),
+                        }
+                        for item in items
+                        if str(item.get("path") or "").strip()
+                    ]
+                    if clean_media:
+                        updated = [dict(row) for row in history]
+                        updated[idx]["media"] = clean_media
+                        self.session_store.clear_history(self.session_id)
+                        self.session_store.append_history(
+                            self.session_id,
+                            updated,
+                            max_messages=self.max_history_messages,
+                        )
+                    return
+        except Exception:
+            logger.debug(
+                "Failed attaching media items to session history", exc_info=True
+            )
+
+    def _surface_generated_media(
+        self,
+        *,
+        tool_runs: Any,
+        final_text: str,
+        persist_on_last_assistant: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """Detect generated images/videos, display them inline, and load primary media onto canvas."""
+        from annolid.services.chat_media_gen import (
+            extract_chat_generated_media,
+            select_chat_primary_canvas_media,
+        )
+
+        allowed_roots = (
+            self._resolve_effective_allowed_read_roots()
+            if hasattr(self, "_resolve_effective_allowed_read_roots")
+            else []
+        )
+        exclude_paths: List[str] = []
+        input_img = str(getattr(self, "image_path", "") or "").strip()
+        if input_img:
+            exclude_paths.append(input_img)
+        items = extract_chat_generated_media(
+            tuple(tool_runs or ()),
+            final_text=str(final_text or ""),
+            workspace=getattr(self, "workspace", None),
+            allowed_read_roots=allowed_roots,
+            exclude_paths=exclude_paths,
+            turn_started_at=getattr(self, "_turn_started_at", None),
+        )
+        if not items:
+            return []
+        self._emit_media(items)
+        if persist_on_last_assistant:
+            self._attach_media_to_last_assistant_history(items)
+
+        primary = select_chat_primary_canvas_media(items)
+        if primary and self.widget is not None:
+            path_str = str(primary.get("path") or "").strip()
+            kind = str(primary.get("kind") or "").strip().lower()
+            loaded_set = getattr(self, "_canvas_loaded_media_paths", None)
+            already_loaded = isinstance(loaded_set, set) and path_str in loaded_set
+            if path_str and not already_loaded:
+                slot = "bot_open_video" if kind == "video" else "bot_open_image"
+                ok = self._invoke_widget_slot(slot, QtCore.Q_ARG(str, path_str))
+                if ok and isinstance(loaded_set, set):
+                    loaded_set.add(path_str)
+        return items
+
     def _handle_agent_loop_event(self, event: Dict[str, Any]) -> None:
         if self._is_cancel_requested() or not isinstance(event, dict):
             return
@@ -469,6 +571,7 @@ class StreamingChatTask(
         captured_thinking = "".join(
             getattr(self, "_captured_thinking_chunks", []) or []
         ).strip()
+        captured_media = list(getattr(self, "_captured_media_items", []) or [])
         persist_chat_turn(
             user_text=user_text,
             assistant_text=assistant_text,
@@ -478,6 +581,7 @@ class StreamingChatTask(
             workspace_memory=self.workspace_memory,
             persist_session_history=persist_session_history,
             thinking_text=captured_thinking,
+            media_items=captured_media or None,
         )
 
     async def _run_agent_loop_async(self) -> bool:
@@ -628,13 +732,25 @@ class StreamingChatTask(
         )
 
     def _tool_gui_open_video(self, path: str) -> Dict[str, Any]:
-        return open_chat_video_tool(
+        payload = open_chat_video_tool(
             path,
             resolve_video_path=self._resolve_video_path_for_gui_tool,
             invoke_open_video=lambda video_path: self._invoke_widget_slot(
                 "bot_open_video", QtCore.Q_ARG(str, str(video_path))
             ),
         )
+        if isinstance(payload, dict) and payload.get("ok"):
+            opened_path = str(
+                payload.get("video_path") or payload.get("path") or ""
+            ).strip()
+            if opened_path:
+                loaded_set = getattr(self, "_canvas_loaded_media_paths", None)
+                if isinstance(loaded_set, set):
+                    try:
+                        loaded_set.add(str(Path(opened_path).expanduser().resolve()))
+                    except OSError:
+                        loaded_set.add(opened_path)
+        return payload
 
     async def _tool_gui_open_url(self, url: str) -> Dict[str, Any]:
         return await open_chat_url_tool(

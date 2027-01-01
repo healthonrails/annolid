@@ -637,6 +637,15 @@ class StreamingChatProvidersMixin:
         ) = await self._finalize_agent_text_async(result, tools=context.tools)
         self._raise_if_cancelled()
         self._log_agent_result(result, used_recovery, used_direct_gui_fallback)
+        if (
+            hasattr(self, "_surface_generated_media")
+            and not self._is_cancel_requested()
+        ):
+            self._surface_generated_media(
+                tool_runs=getattr(result, "tool_runs", ()),
+                final_text=text,
+                persist_on_last_assistant=True,
+            )
         emit_result_fn(
             prompt=self.prompt,
             text=text,

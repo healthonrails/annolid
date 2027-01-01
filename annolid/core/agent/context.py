@@ -33,8 +33,10 @@ class AgentContextBuilder:
         self.workspace = Path(workspace)
         self.memory = AgentMemoryStore(self.workspace)
         self.skills = AgentSkillsLoader(self.workspace)
-        self._bootstrap_cache: Optional[str] = None
-        self._bootstrap_cache_sig: Optional[tuple[tuple[str, int, int], ...]] = None
+        self._bootstrap_cache: dict[tuple[str, ...], str] = {}
+        self._bootstrap_cache_sig: dict[
+            tuple[str, ...], tuple[tuple[str, int, int], ...]
+        ] = {}
         self._system_prompt_max_chars = self._read_int_env(
             "ANNOLID_AGENT_SYSTEM_PROMPT_MAX_CHARS",
             self.DEFAULT_SYSTEM_PROMPT_MAX_CHARS,
@@ -50,19 +52,38 @@ class AgentContextBuilder:
         self,
         skill_names: Optional[List[str]] = None,
         task_hint: Optional[str] = None,
+        *,
+        exclude_sections: Optional[Sequence[str]] = None,
+        exclude_bootstrap_files: Optional[Sequence[str]] = None,
+        omit_identity: bool = False,
     ) -> str:
         started = time.perf_counter()
+        excluded = {
+            str(item or "").strip().lower()
+            for item in (exclude_sections or ())
+            if str(item or "").strip()
+        }
         parts: List[str] = []
-        identity = self._get_identity()
-        parts.append(identity)
+        identity = "" if omit_identity else self._get_identity()
+        if identity:
+            parts.append(identity)
 
         t0 = time.perf_counter()
-        bootstrap = self._load_bootstrap_files()
+        bootstrap = (
+            ""
+            if "bootstrap" in excluded
+            else self._load_bootstrap_files(exclude_files=exclude_bootstrap_files)
+        )
         t1 = time.perf_counter()
         auto_skill_names: List[str] = []
         auto_skill_matches: List[Mapping[str, Any]] = []
         explicit_skill_names = [s for s in (skill_names or []) if str(s).strip()]
-        if not explicit_skill_names and task_hint and self._auto_skill_top_k > 0:
+        if (
+            "requested_skills" not in excluded
+            and not explicit_skill_names
+            and task_hint
+            and self._auto_skill_top_k > 0
+        ):
             auto_skill_matches = self.skills.suggest_skills_for_task_scored(
                 str(task_hint),
                 top_k=self._auto_skill_top_k,
@@ -73,10 +94,14 @@ class AgentContextBuilder:
                 if str(row.get("name") or "").strip()
             ]
 
-        memory_context = self.memory.get_memory_context()
+        memory_context = (
+            "" if "memory" in excluded else self.memory.get_memory_context()
+        )
         t2 = time.perf_counter()
 
-        always_skills = self.skills.get_always_skills()
+        always_skills = (
+            [] if "active_skills" in excluded else self.skills.get_always_skills()
+        )
         t3 = time.perf_counter()
         always_content = ""
         if always_skills:
@@ -85,13 +110,15 @@ class AgentContextBuilder:
 
         requested_content = ""
         resolved_skill_names = explicit_skill_names or auto_skill_names
-        if resolved_skill_names:
+        if resolved_skill_names and "requested_skills" not in excluded:
             requested_content = self.skills.load_skills_for_context(
                 resolved_skill_names
             )
         t5 = time.perf_counter()
 
-        skills_summary = self.skills.build_skills_summary()
+        skills_summary = (
+            "" if "skills_summary" in excluded else self.skills.build_skills_summary()
+        )
         t6 = time.perf_counter()
 
         section_map: dict[str, str] = {}
@@ -212,30 +239,26 @@ class AgentContextBuilder:
         return (
             "# Annolid Agent\n\n"
             "You are an Annolid assistant with tool access for annotation workflows.\n\n"
-            f"## Current Time\n{now} ({tz_name})\n\n"
-            "Use the following local datetime as source of truth for relative date "
-            f"phrases (today/tomorrow): {now_iso} (UTC{pretty_offset}).\n\n"
-            f"## Runtime\n{runtime}\n\n"
-            f"## Workspace\n{workspace_path}\n"
-            "You are operating within an isolated project sandbox. Do not attempt to read or modify files outside of this workspace path.\n\n"
-            f"## Memory\n- Long-term memory: {workspace_path}/memory/MEMORY.md\n"
-            f"- History log: {workspace_path}/memory/HISTORY.md (grep-searchable; each entry should start with [YYYY-MM-DD HH:MM]).\n\n"
-            "For camera checks in non-GUI channels, use `camera_snapshot` to probe and save a frame, "
-            "then use `email` with `attachment_paths` to send the saved snapshot.\n"
-            "Do not claim these tools are unavailable before trying them.\n"
-            "If a request needs tool-backed reading, browsing, file, GUI, or runtime "
-            "work, call the tool before answering. Do not end with a promise such "
-            'as "I\'ll check", "I\'ll read", or "I\'ll extract" unless the action '
-            "has already completed or a specific missing input blocks it.\n"
-            "Treat a clear user request as authorization to complete reversible "
-            "work now. For multi-step tasks, plan briefly, execute through "
-            "verification, and pause only for irreversible actions or an essential "
-            "unresolved choice.\n"
+            f"## Current Time\n{now} ({tz_name}) | {now_iso} (UTC{pretty_offset}) — "
+            "source of truth for relative dates.\n\n"
+            f"## Runtime & Workspace\n{runtime}\nWorkspace: {workspace_path}\n"
+            "Operate within your workspace and configured allowed read roots via built-in tools.\n\n"
+            "## Memory\n"
+            "- `memory/MEMORY.md` (long-term facts)\n"
+            "- `memory/HISTORY.md` (grep-searchable log, `[YYYY-MM-DD HH:MM]` entries)\n\n"
+            "## Operating Rules\n"
+            "- If the Annolid canvas is empty, ignore it and answer or act directly.\n"
+            "- When generating images or videos, report saved path(s) and load them onto the canvas when GUI tools exist.\n"
+            "- In non-GUI channels, use `camera_snapshot` + `email` (`attachment_paths`) for camera checks.\n"
+            "- Never claim tools are unavailable before trying them; run required tools before answering instead of promising future checks.\n"
+            "- Treat a clear user request as authorization to complete reversible work now; pause only for irreversible actions or essential unresolved choices.\n"
         )
 
-    def _bootstrap_signature(self) -> tuple[tuple[str, int, int], ...]:
+    def _bootstrap_signature(
+        self, filenames: Sequence[str]
+    ) -> tuple[tuple[str, int, int], ...]:
         sig: list[tuple[str, int, int]] = []
-        for filename in self.BOOTSTRAP_FILES:
+        for filename in filenames:
             p = self.workspace / filename
             try:
                 st = p.stat()
@@ -244,15 +267,29 @@ class AgentContextBuilder:
                 sig.append((filename, -1, -1))
         return tuple(sig)
 
-    def _load_bootstrap_files(self) -> str:
-        current_sig = self._bootstrap_signature()
+    def _load_bootstrap_files(
+        self, exclude_files: Optional[Sequence[str]] = None
+    ) -> str:
+        excluded_names = {
+            str(name or "").strip().lower()
+            for name in (exclude_files or ())
+            if str(name or "").strip()
+        }
+        filenames = tuple(
+            filename
+            for filename in self.BOOTSTRAP_FILES
+            if filename.lower() not in excluded_names
+        )
+        if not filenames:
+            return ""
+        current_sig = self._bootstrap_signature(filenames)
         if (
-            self._bootstrap_cache is not None
-            and self._bootstrap_cache_sig == current_sig
+            filenames in self._bootstrap_cache
+            and self._bootstrap_cache_sig.get(filenames) == current_sig
         ):
-            return self._bootstrap_cache
+            return self._bootstrap_cache[filenames]
         parts: List[str] = []
-        for filename in self.BOOTSTRAP_FILES:
+        for filename in filenames:
             p = self.workspace / filename
             if not p.exists():
                 continue
@@ -261,9 +298,10 @@ class AgentContextBuilder:
                 upgraded if upgraded is not None else p.read_text(encoding="utf-8")
             )
             parts.append(f"## {filename}\n\n{content}")
-        self._bootstrap_cache = "\n\n".join(parts)
-        self._bootstrap_cache_sig = self._bootstrap_signature()
-        return self._bootstrap_cache
+        joined = "\n\n".join(parts)
+        self._bootstrap_cache[filenames] = joined
+        self._bootstrap_cache_sig[filenames] = self._bootstrap_signature(filenames)
+        return joined
 
     _MAX_INLINE_MEDIA_BYTES: ClassVar[int] = 20 * 1024 * 1024
 
@@ -368,7 +406,7 @@ class AgentContextBuilder:
         ]
         if not present:
             return {}
-        divider_count = len(present)
+        divider_count = len(present) if identity else max(0, len(present) - 1)
         overhead = len(identity) + (divider_count * len(divider))
         available = max_chars - overhead
         if available <= 0:
@@ -412,7 +450,13 @@ class AgentContextBuilder:
             budget = budgets.get(name, len(raw))
             fitted[name] = self._truncate_section(raw, budget, name)
 
-        result = divider.join([identity, *[fitted[n] for n, _ in present if fitted[n]]])
+        def _join_sections() -> str:
+            chunks = [fitted[n] for n, _ in present if fitted.get(n)]
+            if identity:
+                return divider.join([identity, *chunks])
+            return divider.join(chunks)
+
+        result = _join_sections()
         if len(result) <= max_chars:
             return fitted
 
@@ -423,9 +467,7 @@ class AgentContextBuilder:
                 continue
             target = max(0, len(current) - overflow)
             fitted[name] = self._truncate_section(current, target, name)
-            result = divider.join(
-                [identity, *[fitted[n] for n, _ in present if fitted[n]]]
-            )
+            result = _join_sections()
             if len(result) <= max_chars:
                 break
             overflow = len(result) - max_chars

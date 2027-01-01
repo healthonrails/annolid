@@ -213,6 +213,10 @@ Annolid Bot includes first-class chat slash commands and runtime controls inspir
 - **Active Tasks & Swarm Tray + Background Subagent Results (`get_task_result`)**:
   - Running swarms and background subagents appear in a compact auto-hiding tray above the composer with live elapsed times, **3D View** (for swarms), **Stop All**, and completion announcements in the chat status bar.
   - Agents can retrieve full secret-scrubbed outputs from background subagents via `get_task_result` (optionally awaiting completion with `wait_seconds`) or inspect compact previews via `list_tasks`.
+- **Empty-Canvas Handling, Deduplicated Prompts & Generated Media Canvas Auto-Load**:
+  - When the Annolid canvas is empty (no image or video loaded), auto-snapshot ignores the blank canvas instead of attaching an empty screenshot, and `gui_context` explicitly reports `canvas_empty=true`.
+  - System-prompt composition deduplicates workspace instructions (`AGENTS.md`), `MEMORY.md`, skills summaries, and identity headers between GUI prompts and `AgentContextBuilder`.
+  - Generated images (`gui_generate_image` via Gemini, OpenAI, or local DreamLite2) and generated videos (`annolid_explainer_video`, `annolid_tutorial_video`, `annolid_video_studio`, `video_ffmpeg_process`) render as inline preview cards inside chat bubbles with one-click **Load to Canvas** / **Open** controls and automatically load onto the Annolid canvas (`gui_open_image` / `gui_open_video`).
 
 Runtime artifacts:
 

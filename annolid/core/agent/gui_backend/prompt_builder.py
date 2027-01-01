@@ -172,13 +172,22 @@ def build_compact_system_prompt(
     now_iso = local_now.isoformat(timespec="seconds")
     tool_names = _normalized_tool_names(inputs.available_tool_names)
 
-    parts: List[str] = [
-        "You are Annolid Bot. Be concise, practical, and return plain text answers."
-    ]
+    parts: List[str] = ["You are Annolid Bot. Be concise, practical, and clear."]
     parts.append(
         "Treat a clear user request as authorization to complete reversible work "
         "now. For multi-step tasks, plan briefly, execute through verification, "
         "and pause only for irreversible actions or an essential unresolved choice."
+    )
+    parts.append(
+        "## Canvas & Generated Media\n"
+        "- **Empty canvas:** If the Annolid canvas is empty (no image or video loaded), "
+        "ignore the empty canvas and fulfill the user's request directly. Do not ask "
+        "the user to load an image or refuse generation tasks just because the canvas is empty.\n"
+        "- **Generated images & videos:** When generating images (`gui_generate_image` or "
+        "DreamLite2 / `annolid-run predict image-edit`) or videos (`annolid_explainer_video`, "
+        "`annolid_tutorial_video`, `annolid_video_studio`, `video_ffmpeg_process`), always "
+        "return the saved file path(s) and load them onto the Annolid canvas "
+        "(`gui_open_image` / `gui_open_video`) so they display both in chat and on the canvas."
     )
     tooling_section = _build_tooling_section(
         tool_names=tool_names,
@@ -339,7 +348,11 @@ def build_compact_system_prompt(
         inputs.workspace / "memory" / "MEMORY.md", memory_limit
     )
     if memory_md:
-        parts.append(f"# Long-term Memory\n{memory_md}")
+        parts.append(
+            "# Long-term Memory\n"
+            "_Priority: live user prompt > active session > workspace files > MEMORY.md._\n\n"
+            f"{memory_md}"
+        )
 
     if inputs.include_workspace_docs:
         skills_dir = inputs.workspace / "skills"

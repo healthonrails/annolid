@@ -12,6 +12,7 @@ from annolid.core.agent.session_manager import (
 from annolid.core.agent.gui_backend.session_io import (
     emit_chunk as gui_emit_chunk,
     emit_final as gui_emit_final,
+    emit_media as gui_emit_media,
     emit_progress as gui_emit_progress,
     emit_thinking as gui_emit_thinking,
     load_history_messages as gui_load_history_messages,
@@ -67,6 +68,12 @@ def emit_chat_chunk(*, widget: Any, chunk: str, turn_id: str = "") -> None:
 
 def emit_chat_thinking(*, widget: Any, chunk: str, turn_id: str = "") -> None:
     gui_emit_thinking(widget=widget, chunk=chunk, turn_id=turn_id)
+
+
+def emit_chat_media(
+    *, widget: Any, items: list[dict[str, Any]], turn_id: str = ""
+) -> None:
+    gui_emit_media(widget=widget, items=items, turn_id=turn_id)
 
 
 def emit_chat_progress(
@@ -130,6 +137,7 @@ def persist_chat_turn(
     workspace_memory: Any,
     persist_session_history: bool = True,
     thinking_text: str = "",
+    media_items: list[dict[str, Any]] | None = None,
 ) -> None:
     gui_persist_turn(
         user_text=user_text,
@@ -140,6 +148,7 @@ def persist_chat_turn(
         workspace_memory=workspace_memory,
         persist_session_history=persist_session_history,
         thinking_text=thinking_text,
+        media_items=media_items,
     )
 
 
@@ -150,6 +159,7 @@ __all__ = [
     "delete_chat_history_message",
     "emit_chat_chunk",
     "emit_chat_final",
+    "emit_chat_media",
     "emit_chat_progress",
     "emit_chat_thinking",
     "get_chat_session_store",

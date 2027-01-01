@@ -1247,6 +1247,8 @@ class AIChatWidget(
                 self, 0, lambda target=b: self._reflow_single_bubble(target)
             )
         )
+        bubble.mediaLoadRequested.connect(self._on_bubble_media_load_requested)
+        bubble.mediaOpenExternalRequested.connect(self._on_bubble_media_open_external)
         bubble.apply_layout_width(
             self._bubble_max_width() - 24, self._bubble_max_width()
         )
@@ -1273,6 +1275,53 @@ class AIChatWidget(
     def resizeEvent(self, event: QtGui.QResizeEvent) -> None:
         super().resizeEvent(event)
         safe_single_shot(self, 0, self._reflow_chat_bubbles)
+
+    def _on_bubble_media_load_requested(self, path: str, kind: str) -> None:
+        media_path = str(path or "").strip()
+        if not media_path:
+            return
+        resolved = Path(media_path).expanduser()
+        if not resolved.exists() or not resolved.is_file():
+            self.status_label.setText(
+                f"Media file no longer exists: {resolved.name or media_path}"
+            )
+            return
+        if str(kind or "").strip().lower() == "video":
+            self.bot_open_video(str(resolved))
+        else:
+            self.bot_open_image(str(resolved))
+
+    def _on_bubble_media_open_external(self, path: str) -> None:
+        media_path = str(path or "").strip()
+        if not media_path:
+            return
+        resolved = Path(media_path).expanduser()
+        allowed_exts = {
+            ".png",
+            ".jpg",
+            ".jpeg",
+            ".webp",
+            ".gif",
+            ".bmp",
+            ".tif",
+            ".tiff",
+            ".mp4",
+            ".mov",
+            ".mkv",
+            ".avi",
+            ".webm",
+            ".m4v",
+        }
+        if (
+            not resolved.exists()
+            or not resolved.is_file()
+            or resolved.suffix.lower() not in allowed_exts
+        ):
+            self.status_label.setText(
+                f"Cannot open media file: {resolved.name or media_path}"
+            )
+            return
+        QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(resolved)))
 
     def _copy_message_text(self, text: str) -> None:
         clipboard = QtGui.QGuiApplication.clipboard()
@@ -1667,6 +1716,9 @@ class AIChatWidget(
                     bubble.set_thinking_text(saved_thinking, in_progress=False)
                 if getattr(bubble, "_thinking_text", ""):
                     bubble.finish_thinking(collapse=True)
+                saved_media = msg.get("media")
+                if isinstance(saved_media, list) and saved_media:
+                    bubble.set_media_items(saved_media)
             elif role == "system":
                 self._add_bubble(
                     "System",

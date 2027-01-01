@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import os
+from pathlib import Path
 import re
+import shutil
+import subprocess
 import sys
 import time
 from datetime import datetime
-from typing import Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from qtpy import QtCore, QtGui, QtWidgets
 from annolid.gui.qt_compat import palette_color_role
@@ -65,10 +69,52 @@ def _symbol_text(preferred: str, fallback: str) -> str:
     return str(preferred) if _emoji_supported(preferred) else str(fallback)
 
 
+_BUBBLE_POSTER_SIBLING_SUFFIXES = (
+    "_poster.png",
+    "_poster.jpg",
+    "_thumb.png",
+    "_thumb.jpg",
+    ".poster.png",
+)
+
+
+class _VideoPosterSignals(QtCore.QObject):
+    ready = QtCore.Signal(bytes)
+    finished = QtCore.Signal()
+
+
+class _VideoPosterRunnable(QtCore.QRunnable):
+    """Extract a single video poster PNG off the GUI thread via ffmpeg."""
+
+    def __init__(self, video_path: str, signals: _VideoPosterSignals) -> None:
+        super().__init__()
+        self._video_path = str(video_path or "")
+        self._signals = signals
+
+    def run(self) -> None:
+        png_bytes = b""
+        try:
+            png_bytes = _ChatBubble._extract_video_poster_png_with_ffmpeg(
+                self._video_path
+            )
+        finally:
+            try:
+                if png_bytes:
+                    self._signals.ready.emit(png_bytes)
+            except RuntimeError:
+                pass
+            try:
+                self._signals.finished.emit()
+            except RuntimeError:
+                pass
+
+
 class _ChatBubble(QtWidgets.QFrame):
     """Single chat bubble row with timestamp, collapsible thinking, and theme-aware styles."""
 
     thinkingToggled = QtCore.Signal()
+    mediaLoadRequested = QtCore.Signal(str, str)
+    mediaOpenExternalRequested = QtCore.Signal(str)
 
     def __init__(
         self,
@@ -110,6 +156,8 @@ class _ChatBubble(QtWidgets.QFrame):
         self._thinking_is_placeholder = False
         self._thinking_started_at: Optional[float] = None
         self._thinking_elapsed_s: Optional[float] = None
+        self._media_items: List[Dict[str, str]] = []
+        self._poster_signal_refs: List[_VideoPosterSignals] = []
         self._is_dark_theme = self._detect_dark_theme()
 
         self.setObjectName("chatBubble")
@@ -209,6 +257,14 @@ class _ChatBubble(QtWidgets.QFrame):
             self.main_layout.insertWidget(thinking_insert_idx + 1, self.thinking_view)
 
         self.set_text(self._raw_text)
+
+        self.media_container = QtWidgets.QWidget(self)
+        self.media_container.setObjectName("bubbleMediaContainer")
+        self.media_layout = QtWidgets.QVBoxLayout(self.media_container)
+        self.media_layout.setContentsMargins(0, 4, 0, 2)
+        self.media_layout.setSpacing(6)
+        self.media_container.hide()
+        self.main_layout.addWidget(self.media_container)
 
         self.footer_layout = QtWidgets.QHBoxLayout()
         self.footer_layout.setContentsMargins(0, 4, 0, 0)
@@ -655,6 +711,305 @@ class _ChatBubble(QtWidgets.QFrame):
             )
         else:
             self.thinking_toggle_button.setText(f"{chevron} Thinking ({status})")
+
+    @staticmethod
+    def _find_sibling_video_poster(video_path: str) -> Optional[Path]:
+        vp = Path(str(video_path or ""))
+        if not vp.name:
+            return None
+        for suffix in _BUBBLE_POSTER_SIBLING_SUFFIXES:
+            candidate = vp.with_name(f"{vp.stem}{suffix}")
+            if candidate.exists() and candidate.is_file():
+                return candidate
+        return None
+
+    @staticmethod
+    def _extract_video_poster_png_with_ffmpeg(video_path: str) -> bytes:
+        vp = Path(str(video_path or ""))
+        try:
+            if not vp.is_file() or vp.stat().st_size < 64:
+                return b""
+        except OSError:
+            return b""
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if not ffmpeg_bin:
+            return b""
+        for seek_args in (["-ss", "00:00:00.5"], []):
+            cmd = [
+                ffmpeg_bin,
+                "-v",
+                "error",
+                *seek_args,
+                "-i",
+                str(video_path),
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale=340:-2",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "png",
+                "pipe:1",
+            ]
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3.0,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                return b""
+            if proc.returncode == 0 and proc.stdout:
+                return bytes(proc.stdout)
+        return b""
+
+    @staticmethod
+    def _frame_is_near_black(frame: Any) -> bool:
+        try:
+            mean_val = float(frame.mean())
+            std_val = float(frame.std())
+            return mean_val < 8.0 and std_val < 6.0
+        except Exception:
+            return False
+
+    @staticmethod
+    def _load_video_poster_pixmap(video_path: str) -> Optional[QtGui.QPixmap]:
+        sibling = _ChatBubble._find_sibling_video_poster(video_path)
+        if sibling is not None:
+            pix = QtGui.QPixmap(str(sibling))
+            if not pix.isNull():
+                return pix
+        try:
+            from annolid.utils.video_probe import open_video_capture
+
+            cap = open_video_capture(video_path)
+            if cap is None:
+                return None
+            try:
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    return None
+                if _ChatBubble._frame_is_near_black(frame):
+                    try:
+                        total_frames = int(cap.get(7) or 0)
+                    except Exception:
+                        total_frames = 0
+                    if total_frames > 2:
+                        target_idx = min(15, max(1, int(total_frames * 0.15)))
+                        cap.set(1, float(target_idx))
+                        ok2, frame2 = cap.read()
+                        if ok2 and frame2 is not None:
+                            frame = frame2
+                height, width = frame.shape[:2]
+                if height <= 0 or width <= 0:
+                    return None
+                rgb = frame[:, :, ::-1].copy()
+                qimg = QtGui.QImage(
+                    rgb.data,
+                    width,
+                    height,
+                    int(rgb.strides[0]),
+                    QtGui.QImage.Format_RGB888,
+                )
+                pix = QtGui.QPixmap.fromImage(qimg.copy())
+                return pix if not pix.isNull() else None
+            finally:
+                cap.release()
+        except Exception:
+            return None
+
+    def _schedule_async_video_poster(
+        self,
+        *,
+        video_path: str,
+        badge_label: QtWidgets.QLabel,
+        vbox: QtWidgets.QVBoxLayout,
+        card: QtWidgets.QFrame,
+    ) -> None:
+        if not shutil.which("ffmpeg"):
+            return
+        signals = _VideoPosterSignals(self)
+        self._poster_signal_refs.append(signals)
+
+        def _on_poster_ready(png_bytes: bytes) -> None:
+            if not png_bytes:
+                return
+            pix = QtGui.QPixmap()
+            if not pix.loadFromData(png_bytes) or pix.isNull():
+                return
+            try:
+                scaled = pix.scaled(
+                    340,
+                    220,
+                    QtCore.Qt.KeepAspectRatio,
+                    QtCore.Qt.SmoothTransformation,
+                )
+                thumb_label = QtWidgets.QLabel(card)
+                thumb_label.setObjectName("bubbleMediaThumb")
+                thumb_label.setPixmap(scaled)
+                thumb_label.setAlignment(QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter)
+                thumb_label.setToolTip(video_path)
+                idx = vbox.indexOf(badge_label)
+                if idx >= 0:
+                    vbox.insertWidget(idx, thumb_label)
+                    badge_label.hide()
+                    badge_label.deleteLater()
+                else:
+                    vbox.insertWidget(0, thumb_label)
+                self.thinkingToggled.emit()
+            except RuntimeError:
+                return
+
+        def _on_finished() -> None:
+            try:
+                self._poster_signal_refs.remove(signals)
+            except (ValueError, RuntimeError):
+                pass
+
+        signals.ready.connect(_on_poster_ready)
+        signals.finished.connect(_on_finished)
+        QtCore.QThreadPool.globalInstance().start(
+            _VideoPosterRunnable(video_path, signals)
+        )
+
+    def media_items(self) -> List[Dict[str, str]]:
+        return [dict(item) for item in self._media_items]
+
+    def set_media_items(self, items: Sequence[Mapping[str, Any]]) -> None:
+        """Display inline generated image/video preview cards with Load-to-Canvas actions."""
+        if self._is_user:
+            return
+        existing_paths: set[str] = set()
+        for existing in self._media_items:
+            raw_existing = str(existing.get("path") or "").strip()
+            if raw_existing:
+                try:
+                    existing_paths.add(str(Path(raw_existing).expanduser().resolve()))
+                except OSError:
+                    existing_paths.add(raw_existing)
+        added = False
+        for raw in items or ():
+            if not isinstance(raw, Mapping):
+                continue
+            path_str = str(raw.get("path") or "").strip()
+            if not path_str:
+                continue
+            p = Path(path_str).expanduser()
+            if not p.exists() or not p.is_file():
+                continue
+            try:
+                canonical = str(p.resolve())
+            except OSError:
+                canonical = str(p)
+            if canonical in existing_paths:
+                continue
+            kind = str(raw.get("kind") or "").strip().lower()
+            if kind not in {"image", "video"}:
+                ext = p.suffix.lower()
+                if ext in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}:
+                    kind = "image"
+                elif ext in {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"}:
+                    kind = "video"
+                else:
+                    continue
+            label = str(raw.get("label") or p.name).strip() or p.name
+            entry = {"path": canonical, "kind": kind, "label": label}
+            self._media_items.append(entry)
+            existing_paths.add(canonical)
+            self._add_media_card_widget(entry)
+            added = True
+        if self._media_items:
+            self.media_container.show()
+        if added:
+            self.thinkingToggled.emit()
+
+    def _add_media_card_widget(self, item: Mapping[str, str]) -> None:
+        path_str = str(item.get("path") or "")
+        kind = str(item.get("kind") or "image")
+        label = str(item.get("label") or os.path.basename(path_str))
+
+        card = QtWidgets.QFrame(self.media_container)
+        card.setObjectName("bubbleMediaCard")
+        card.setFrameShape(QtWidgets.QFrame.StyledPanel)
+        vbox = QtWidgets.QVBoxLayout(card)
+        vbox.setContentsMargins(8, 8, 8, 8)
+        vbox.setSpacing(6)
+
+        preview_pixmap: Optional[QtGui.QPixmap] = None
+        if kind == "image":
+            pix = QtGui.QPixmap(path_str)
+            if not pix.isNull():
+                preview_pixmap = pix
+        elif kind == "video":
+            preview_pixmap = self._load_video_poster_pixmap(path_str)
+
+        if preview_pixmap is not None and not preview_pixmap.isNull():
+            scaled = preview_pixmap.scaled(
+                340,
+                220,
+                QtCore.Qt.KeepAspectRatio,
+                QtCore.Qt.SmoothTransformation,
+            )
+            thumb_label = QtWidgets.QLabel(card)
+            thumb_label.setObjectName("bubbleMediaThumb")
+            thumb_label.setPixmap(scaled)
+            thumb_label.setAlignment(QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter)
+            thumb_label.setToolTip(path_str)
+            vbox.addWidget(thumb_label)
+        else:
+            badge_prefix = (
+                _symbol_text("🎬", "[Video]")
+                if kind == "video"
+                else _symbol_text("🖼", "[Image]")
+            )
+            badge_label = QtWidgets.QLabel(f"{badge_prefix}  {label}", card)
+            badge_label.setObjectName("bubbleMediaBadge")
+            badge_label.setWordWrap(True)
+            vbox.addWidget(badge_label)
+            if kind == "video":
+                self._schedule_async_video_poster(
+                    video_path=path_str,
+                    badge_label=badge_label,
+                    vbox=vbox,
+                    card=card,
+                )
+
+        action_row = QtWidgets.QHBoxLayout()
+        action_row.setContentsMargins(0, 0, 0, 0)
+        action_row.setSpacing(6)
+
+        name_label = QtWidgets.QLabel(
+            f"{'Video' if kind == 'video' else 'Image'}: {label}", card
+        )
+        name_label.setObjectName("chatStatusLabel")
+        name_label.setToolTip(path_str)
+        action_row.addWidget(name_label, 1)
+
+        load_btn = QtWidgets.QPushButton("Load to Canvas", card)
+        load_btn.setObjectName("bubbleMediaLoadButton")
+        load_btn.setCursor(QtCore.Qt.PointingHandCursor)
+        load_btn.setFixedHeight(24)
+        load_btn.clicked.connect(
+            lambda _checked=False, p=path_str, k=kind: self.mediaLoadRequested.emit(
+                p, k
+            )
+        )
+        action_row.addWidget(load_btn, 0)
+
+        open_btn = QtWidgets.QPushButton("Open", card)
+        open_btn.setObjectName("bubbleMediaOpenButton")
+        open_btn.setCursor(QtCore.Qt.PointingHandCursor)
+        open_btn.setFixedHeight(24)
+        open_btn.clicked.connect(
+            lambda _checked=False, p=path_str: self.mediaOpenExternalRequested.emit(p)
+        )
+        action_row.addWidget(open_btn, 0)
+
+        vbox.addLayout(action_row)
+        self.media_layout.addWidget(card)
 
     def _speak(self) -> None:
         if callable(self._on_speak):

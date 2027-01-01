@@ -49,6 +49,8 @@ from .function_gui_video import (
     GuiSearchLogsTool,
     GuiListRealtimeLogsTool,
     GuiListRealtimeModelsTool,
+    GuiGenerateImageTool,
+    GuiOpenImageTool,
     GuiOpenVideoTool,
     GuiProcessVideoBehaviorsTool,
     GuiScoreAggressionBoutsTool,
@@ -88,6 +90,8 @@ def register_annolid_gui_tools(
     *,
     context_callback: Optional[ContextCallback] = None,
     image_path_callback: Optional[PathCallback] = None,
+    open_image_callback: Optional[ActionCallback] = None,
+    generate_image_callback: Optional[ActionCallback] = None,
     open_video_callback: Optional[ActionCallback] = None,
     open_url_callback: Optional[ActionCallback] = None,
     open_in_browser_callback: Optional[ActionCallback] = None,
@@ -154,6 +158,12 @@ def register_annolid_gui_tools(
     """Register GUI-only tools for Annolid Bot sessions."""
     registry.register(GuiContextTool(context_callback=context_callback))
     registry.register(GuiSharedImagePathTool(image_path_callback=image_path_callback))
+    if open_image_callback is not None:
+        registry.register(GuiOpenImageTool(open_image_callback=open_image_callback))
+    if generate_image_callback is not None:
+        registry.register(
+            GuiGenerateImageTool(generate_image_callback=generate_image_callback)
+        )
     registry.register(GuiOpenVideoTool(open_video_callback=open_video_callback))
     registry.register(GuiOpenUrlTool(open_url_callback=open_url_callback))
     registry.register(

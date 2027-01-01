@@ -44,11 +44,23 @@ def build_gui_context_payload(
             )()
         )
         host = getattr(widget, "host_window_widget", None)
+        canvas = getattr(widget, "canvas_widget", None) or getattr(host, "canvas", None)
+        canvas_pixmap = getattr(canvas, "pixmap", None)
+        has_canvas_pixmap = bool(
+            canvas_pixmap is not None
+            and hasattr(canvas_pixmap, "isNull")
+            and not canvas_pixmap.isNull()
+        )
+        has_canvas_media = has_canvas_pixmap
         if host is not None:
             for key in ("video_file", "filename", "frame_number"):
                 with_context = getattr(host, key, None)
                 if with_context not in (None, ""):
                     payload[key] = with_context
+                    if key in {"video_file", "filename"}:
+                        has_canvas_media = True
+        payload["has_canvas_media"] = bool(has_canvas_media)
+        payload["canvas_empty"] = not bool(has_canvas_media)
         web_state = web_state_getter()
         if isinstance(web_state, dict):
             payload["web"] = web_state

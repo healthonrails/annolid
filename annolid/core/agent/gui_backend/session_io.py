@@ -27,6 +27,7 @@ from .turn_state import (
 logger = logging.getLogger(__name__)
 _CHUNK_EVENT_SEQ = itertools.count(1)
 _THINKING_EVENT_SEQ = itertools.count(1)
+_MEDIA_EVENT_SEQ = itertools.count(1)
 _PROGRESS_EVENT_SEQ = itertools.count(1)
 
 
@@ -93,7 +94,7 @@ def decode_outbound_chat_event(payload_text: str) -> Optional[OutboundChatEvent]
         return None
     direction = str(payload.get("direction") or "").strip().lower() or "outbound"
     kind = str(payload.get("kind") or "").strip().lower()
-    if kind not in {"chunk", "thinking", "progress", "final"}:
+    if kind not in {"chunk", "thinking", "media", "progress", "final"}:
         return None
     return OutboundChatEvent(
         direction=direction,
@@ -158,6 +159,13 @@ def _emit_outbound_chat_event(widget: Any, event: OutboundChatEvent) -> None:
             QtCore.Qt.QueuedConnection,
             QtCore.Q_ARG(str, event.text),
         )
+    elif event.kind == "media":
+        QMetaObject.invokeMethod(
+            widget,
+            "stream_chat_media",
+            QtCore.Qt.QueuedConnection,
+            QtCore.Q_ARG(str, event.text),
+        )
     elif event.kind == "progress":
         QMetaObject.invokeMethod(
             widget,
@@ -204,6 +212,24 @@ def emit_thinking(*, widget: Any, chunk: str, turn_id: str = "") -> None:
             turn_id=str(turn_id or "").strip(),
             turn_status=TURN_STATUS_RUNNING,
             event_id=f"thinking-{seq}",
+        ),
+    )
+
+
+def emit_media(*, widget: Any, items: List[Dict[str, Any]], turn_id: str = "") -> None:
+    normalized = [dict(item) for item in (items or []) if isinstance(item, dict)]
+    if not normalized:
+        return
+    seq = next(_MEDIA_EVENT_SEQ)
+    _emit_outbound_chat_event(
+        widget,
+        OutboundChatEvent(
+            direction="outbound",
+            kind="media",
+            text=json.dumps({"items": normalized}, ensure_ascii=False),
+            turn_id=str(turn_id or "").strip(),
+            turn_status=TURN_STATUS_RUNNING,
+            event_id=f"media-{seq}",
         ),
     )
 
@@ -381,10 +407,20 @@ def persist_turn(
     workspace_memory: Any,
     persist_session_history: bool = True,
     thinking_text: str = "",
+    media_items: Optional[List[Dict[str, Any]]] = None,
 ) -> None:
     user_msg = _sanitize_persisted_turn_text(user_text)
     assistant_msg = _sanitize_persisted_turn_text(assistant_text)
     clean_thinking = str(thinking_text or "").strip()
+    normalized_media = [
+        {
+            "path": str(item.get("path") or ""),
+            "kind": str(item.get("kind") or ""),
+            "label": str(item.get("label") or ""),
+        }
+        for item in (media_items or [])
+        if isinstance(item, dict) and str(item.get("path") or "").strip()
+    ]
     if not user_msg and not assistant_msg:
         return
     entries: List[Dict[str, Any]] = []
@@ -397,6 +433,8 @@ def persist_turn(
         }
         if clean_thinking:
             assistant_entry["thinking"] = clean_thinking
+        if normalized_media:
+            assistant_entry["media"] = normalized_media
         entries.append(assistant_entry)
 
     if persist_session_history and session_store and entries:

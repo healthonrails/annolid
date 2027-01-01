@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass, field
+import inspect
 from pathlib import Path
 from threading import RLock
 import time
@@ -288,6 +289,7 @@ def persist_completed_turn_history(
     sync_memory_layers: Callable[..., None],
     turn_id: str,
     thinking: str = "",
+    media_items: Sequence[Mapping[str, Any]] = (),
 ) -> None:
     """Append the completed assistant (and if needed, user) messages to history."""
     tools_used = extract_tools_used(tool_runs)
@@ -302,6 +304,11 @@ def persist_completed_turn_history(
     clean_thinking = str(thinking or "").strip()
     if clean_thinking:
         assistant_entry["thinking"] = clean_thinking
+    normalized_media = [
+        dict(item) for item in (media_items or ()) if isinstance(item, Mapping)
+    ]
+    if normalized_media:
+        assistant_entry["media"] = normalized_media
     turn_messages.append(assistant_entry)
     memory_store.append_history(
         session_id,
@@ -324,14 +331,61 @@ def resolve_system_prompt_content(
     channel: Optional[str],
     chat_id: Optional[str],
 ) -> str:
-    """Compose explicit system prompt with workspace context builder and session metadata."""
+    """Compose explicit system prompt with workspace context builder without duplicating sections."""
     base_prompt = str(system_prompt or "").strip()
     if context_builder is None:
         return base_prompt
-    contextual = context_builder.build_system_prompt(
-        skill_names=skill_names,
-        task_hint=user_message_text,
-    )
+
+    exclude_sections: List[str] = []
+    exclude_bootstrap_files: List[str] = []
+    omit_identity = False
+    if base_prompt:
+        base_lower = base_prompt.lower()
+        # Avoid injecting duplicate identity/time, workspace instructions,
+        # MEMORY.md, or skills index when the caller already built them.
+        if (
+            "you are annolid bot" in base_lower
+            and "source of truth for relative time" in base_lower
+        ):
+            omit_identity = True
+        if "## agents.md" in base_lower:
+            exclude_sections.append("bootstrap")
+        elif "# workspace instructions" in base_lower:
+            # GUI compact prompt embeds AGENTS.md only; retain SOUL/USER/TOOLS/IDENTITY.
+            exclude_bootstrap_files.append("AGENTS.md")
+        if "# long-term memory" in base_lower or "\n# memory\n" in base_lower:
+            exclude_sections.append("memory")
+        if (
+            "available skills exist in workspace" in base_lower
+            or "\n# skills\n" in base_lower
+        ):
+            exclude_sections.append("skills_summary")
+
+    build_fn = context_builder.build_system_prompt
+    build_kwargs: Dict[str, Any] = {
+        "skill_names": skill_names,
+        "task_hint": user_message_text,
+    }
+    try:
+        sig = inspect.signature(build_fn)
+        params = sig.parameters
+        has_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+        if exclude_sections and ("exclude_sections" in params or has_var_kw):
+            build_kwargs["exclude_sections"] = exclude_sections
+        if exclude_bootstrap_files and (
+            "exclude_bootstrap_files" in params or has_var_kw
+        ):
+            build_kwargs["exclude_bootstrap_files"] = exclude_bootstrap_files
+        elif exclude_bootstrap_files and ("exclude_sections" in params or has_var_kw):
+            build_kwargs["exclude_sections"] = [*exclude_sections, "bootstrap"]
+        if omit_identity and ("omit_identity" in params or has_var_kw):
+            build_kwargs["omit_identity"] = True
+    except (TypeError, ValueError):
+        pass
+
+    contextual = build_fn(**build_kwargs)
     if channel and chat_id:
         contextual += (
             "\n\n## Current Session\n"

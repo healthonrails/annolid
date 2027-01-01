@@ -43,6 +43,8 @@ _CAPABILITY_REALTIME: Set[str] = {
 _CAPABILITY_GUI: Set[str] = {
     "gui_context",
     "gui_shared_image_path",
+    "gui_open_image",
+    "gui_generate_image",
     "gui_open_video",
     "gui_open_url",
     "gui_open_in_browser",
@@ -251,6 +253,8 @@ TOOL_GROUPS: Mapping[str, Set[str]] = {
     "group:ui": {
         "gui_context",
         "gui_shared_image_path",
+        "gui_open_image",
+        "gui_generate_image",
         "gui_open_video",
         "gui_open_url",
         "gui_open_in_browser",
