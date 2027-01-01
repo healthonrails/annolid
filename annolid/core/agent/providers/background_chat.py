@@ -235,6 +235,46 @@ def _build_provider_messages(
     return user_prompt, messages
 
 
+def _callable_accepts_kwarg(fn: Any, kwarg: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return True
+    if kwarg in sig.parameters:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+
+
+def _extract_native_gemini_parts(response_obj: Any) -> Tuple[List[str], List[str]]:
+    """Split native google-generativeai response parts into (thought_parts, text_parts)."""
+    thought_parts: List[str] = []
+    answer_parts: List[str] = []
+    candidates = getattr(response_obj, "candidates", None)
+    if isinstance(candidates, (list, tuple)) and candidates:
+        for cand in candidates:
+            content = getattr(cand, "content", None)
+            parts = getattr(content, "parts", None)
+            if not isinstance(parts, (list, tuple)):
+                continue
+            for part in parts:
+                part_text = str(getattr(part, "text", "") or "")
+                if not part_text:
+                    continue
+                if bool(getattr(part, "thought", False)):
+                    thought_parts.append(part_text)
+                else:
+                    answer_parts.append(part_text)
+        if thought_parts or answer_parts:
+            return thought_parts, answer_parts
+    try:
+        fallback_text = str(getattr(response_obj, "text", "") or "")
+    except Exception:
+        fallback_text = ""
+    if fallback_text:
+        answer_parts.append(fallback_text)
+    return thought_parts, answer_parts
+
+
 async def _run_provider_text_request(
     *,
     provider: LLMProvider,
@@ -247,6 +287,7 @@ async def _run_provider_text_request(
     extra_chat_kwargs: Optional[Dict[str, Any]] = None,
     timeout_grace_s: float = 0.0,
     emit_thinking: Optional[Callable[[str], None]] = None,
+    emit_chunk: Optional[Callable[[str], None]] = None,
 ) -> str:
     try:
         chat_kwargs: Dict[str, Any] = {
@@ -258,10 +299,30 @@ async def _run_provider_text_request(
         }
         chat_kwargs.update(dict(extra_chat_kwargs or {}))
         retry_call = getattr(provider, "chat_with_retry", None)
-        if callable(retry_call):
-            request = retry_call(**chat_kwargs)
-        else:
-            request = provider.chat(**chat_kwargs)
+        target_call = retry_call if callable(retry_call) else provider.chat
+        stream_parser: Optional[ThinkTagStreamParser] = None
+        streamed_thinking = False
+        if (
+            (callable(emit_thinking) or callable(emit_chunk))
+            and "on_token" not in chat_kwargs
+            and _callable_accepts_kwarg(target_call, "on_token")
+        ):
+            stream_parser = ThinkTagStreamParser()
+
+            def _on_stream_token(raw_token: str) -> None:
+                nonlocal streamed_thinking
+                assert stream_parser is not None
+                thought_delta, output_delta = stream_parser.feed(str(raw_token or ""))
+                if thought_delta:
+                    streamed_thinking = True
+                    if callable(emit_thinking):
+                        emit_thinking(thought_delta)
+                if output_delta and callable(emit_chunk):
+                    emit_chunk(output_delta)
+
+            chat_kwargs["on_token"] = _on_stream_token
+
+        request = target_call(**chat_kwargs)
         if timeout_s is not None and float(timeout_s) > 0:
             response = await asyncio.wait_for(
                 request,
@@ -269,6 +330,14 @@ async def _run_provider_text_request(
             )
         else:
             response = await request
+        if stream_parser is not None:
+            thought_tail, output_tail = stream_parser.flush()
+            if thought_tail:
+                streamed_thinking = True
+                if callable(emit_thinking):
+                    emit_thinking(thought_tail)
+            if output_tail and callable(emit_chunk):
+                emit_chunk(output_tail)
         raise_for_error_response(
             response,
             provider=provider_name,
@@ -282,7 +351,7 @@ async def _run_provider_text_request(
         combined_thinking = "\n\n".join(
             part for part in (explicit_reasoning, inline_thinking) if part
         ).strip()
-        if combined_thinking and callable(emit_thinking):
+        if combined_thinking and callable(emit_thinking) and not streamed_thinking:
             emit_thinking(combined_thinking)
         return clean_answer or raw_content
     finally:
@@ -398,6 +467,7 @@ def run_openai_compat_chat(
     max_tokens: int = 4096,
     timeout_s: Optional[float] = None,
     emit_thinking: Optional[Callable[[str], None]] = None,
+    emit_chunk: Optional[Callable[[str], None]] = None,
 ) -> Tuple[str, str]:
     provider_key = str(provider_name or "openai").strip().lower()
     provider_block = dict(settings.get(provider_key, {}) or {})
@@ -432,6 +502,7 @@ def run_openai_compat_chat(
             timeout_s=timeout_s,
             temperature=temperature,
             emit_thinking=emit_thinking,
+            emit_chunk=emit_chunk,
         )
 
     try:
@@ -455,6 +526,7 @@ def run_openai_codex_chat(
     max_tokens: int = 4096,
     timeout_s: Optional[float] = None,
     emit_thinking: Optional[Callable[[str], None]] = None,
+    emit_chunk: Optional[Callable[[str], None]] = None,
 ) -> Tuple[str, str]:
     provider_key = str(provider_name or "openai_codex").strip().lower()
     provider_block = dict(settings.get(provider_key, {}) or {})
@@ -478,6 +550,7 @@ def run_openai_codex_chat(
             timeout_s=timeout_s,
             temperature=None,
             emit_thinking=emit_thinking,
+            emit_chunk=emit_chunk,
         )
 
     try:
@@ -504,6 +577,7 @@ def run_codex_cli_chat(
     max_tokens: int = 4096,
     timeout_s: Optional[float] = None,
     emit_thinking: Optional[Callable[[str], None]] = None,
+    emit_chunk: Optional[Callable[[str], None]] = None,
 ) -> Tuple[str, str]:
     provider_key = str(provider_name or "codex_cli").strip().lower()
     provider_block = dict(settings.get(provider_key, {}) or {})
@@ -535,6 +609,7 @@ def run_codex_cli_chat(
             else None,
             timeout_grace_s=5.0,
             emit_thinking=emit_thinking,
+            emit_chunk=emit_chunk,
         )
 
     try:
@@ -560,6 +635,7 @@ def run_antigravity_cli_chat(
     max_tokens: int = 4096,
     timeout_s: Optional[float] = None,
     emit_thinking: Optional[Callable[[str], None]] = None,
+    emit_chunk: Optional[Callable[[str], None]] = None,
 ) -> Tuple[str, str]:
     provider_key = str(provider_name or "antigravity_cli").strip().lower()
     provider_block = dict(settings.get(provider_key, {}) or {})
@@ -589,6 +665,7 @@ def run_antigravity_cli_chat(
             else None,
             timeout_grace_s=15.0,
             emit_thinking=emit_thinking,
+            emit_chunk=emit_chunk,
         )
 
     try:
@@ -612,6 +689,7 @@ def run_anthropic_chat(
     max_tokens: int = 4096,
     timeout_s: Optional[float] = None,
     emit_thinking: Optional[Callable[[str], None]] = None,
+    emit_chunk: Optional[Callable[[str], None]] = None,
 ) -> Tuple[str, str]:
     provider_key = str(provider_name or "anthropic").strip().lower()
     provider_block = dict(settings.get(provider_key, {}) or {})
@@ -669,6 +747,7 @@ def run_anthropic_chat(
             timeout_s=timeout_s,
             temperature=0.7,
             emit_thinking=emit_thinking,
+            emit_chunk=emit_chunk,
         )
 
     try:
@@ -692,6 +771,7 @@ def run_gemini_chat(
     max_tokens: int = 4096,
     timeout_s: Optional[float] = None,
     emit_thinking: Optional[Callable[[str], None]] = None,
+    emit_chunk: Optional[Callable[[str], None]] = None,
 ) -> Tuple[str, str]:
     provider_key = str(provider_name or "gemini").strip().lower()
     config = dict(settings.get(provider_key, {}) or {})
@@ -766,6 +846,7 @@ def run_gemini_chat(
                 timeout_s=timeout_s,
                 temperature=0.7,
                 emit_thinking=emit_thinking,
+                emit_chunk=emit_chunk,
             )
 
         try:
@@ -875,24 +956,76 @@ def run_gemini_chat(
     if effective_timeout is not None:
         generate_kwargs["request_options"] = {"timeout": effective_timeout}
 
+    want_stream = callable(emit_thinking) or callable(emit_chunk)
+    stream_supported = False
     call_kwargs = dict(generate_kwargs)
     try:
         sig = inspect.signature(gm.generate_content)
         accepts_var_kw = any(
             p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
         )
+        stream_supported = accepts_var_kw or ("stream" in sig.parameters)
         if not accepts_var_kw:
             call_kwargs = {
                 k: v for k, v in generate_kwargs.items() if k in sig.parameters
             }
     except (TypeError, ValueError):
-        pass
+        stream_supported = False
+
+    use_stream = bool(want_stream and stream_supported)
+    if use_stream:
+        call_kwargs["stream"] = True
+
+    def _invoke_native_gemini() -> str:
+        result = gm.generate_content(content_input, **call_kwargs)
+        if (
+            use_stream
+            and hasattr(result, "__iter__")
+            and not isinstance(result, (str, bytes, dict))
+        ):
+            parser = ThinkTagStreamParser()
+            answer_chunks: List[str] = []
+            for chunk in result:
+                thought_parts, text_parts = _extract_native_gemini_parts(chunk)
+                for thought_piece in thought_parts:
+                    if callable(emit_thinking):
+                        emit_thinking(thought_piece)
+                for text_piece in text_parts:
+                    thought_delta, output_delta = parser.feed(text_piece)
+                    if thought_delta and callable(emit_thinking):
+                        emit_thinking(thought_delta)
+                    if output_delta:
+                        answer_chunks.append(output_delta)
+                        if callable(emit_chunk):
+                            emit_chunk(output_delta)
+            thought_tail, output_tail = parser.flush()
+            if thought_tail and callable(emit_thinking):
+                emit_thinking(thought_tail)
+            if output_tail:
+                answer_chunks.append(output_tail)
+                if callable(emit_chunk):
+                    emit_chunk(output_tail)
+            return "".join(answer_chunks)
+
+        thought_parts, text_parts = _extract_native_gemini_parts(result)
+        raw_answer = "".join(text_parts)
+        inline_thinking, clean_answer = split_thinking_and_answer(raw_answer)
+        explicit_thinking = "".join(thought_parts).strip()
+        combined_thinking = "\n\n".join(
+            part for part in (explicit_thinking, inline_thinking) if part
+        ).strip()
+        if combined_thinking and callable(emit_thinking):
+            emit_thinking(combined_thinking)
+        final_text = clean_answer or raw_answer
+        if final_text and callable(emit_chunk):
+            emit_chunk(final_text)
+        return final_text
 
     if effective_timeout is not None:
         executor = ThreadPoolExecutor(max_workers=1)
-        future = executor.submit(gm.generate_content, content_input, **call_kwargs)
+        future = executor.submit(_invoke_native_gemini)
         try:
-            result = future.result(timeout=effective_timeout)
+            text = future.result(timeout=effective_timeout)
         except FutureTimeoutError as exc:
             raise TimeoutError(
                 f"Provider request timed out after {effective_timeout:.0f}s for {provider_key}:{model_name}."
@@ -900,9 +1033,8 @@ def run_gemini_chat(
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
     else:
-        result = gm.generate_content(content_input, **call_kwargs)
+        text = _invoke_native_gemini()
 
-    text = str(getattr(result, "text", "") or "")
     return user_prompt, text
 
 

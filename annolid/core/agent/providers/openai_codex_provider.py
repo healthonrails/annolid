@@ -580,11 +580,20 @@ async def _consume_event_stream(
             content += delta
             if on_token and delta:
                 on_token(delta)
-        elif event_type == "response.reasoning_summary_text.delta":
+        elif event_type in {
+            "response.reasoning_summary_text.delta",
+            "response.reasoning_text.delta",
+            "response.reasoning.delta",
+        }:
             delta = str(event.get("delta") or "")
             reasoning_content += delta
             if on_token and delta:
                 on_token(f"<think>{delta}</think>")
+        elif event_type == "response.reasoning_summary_part.done":
+            if reasoning_content and not reasoning_content.endswith("\n"):
+                reasoning_content += "\n\n"
+                if on_token:
+                    on_token("<think>\n\n</think>")
         elif event_type == "response.function_call_arguments.delta":
             call_id = event.get("call_id")
             if call_id and call_id in tool_call_buffers:

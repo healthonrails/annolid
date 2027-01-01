@@ -27,6 +27,7 @@ from .openai_stream_utils import (
     apply_reasoning_effort,
     consume_openai_chat_stream,
     extract_openai_usage,
+    extract_reasoning_from_obj,
     get_attr_or_key,
 )
 from .registry import find_by_model, find_by_name, find_gateway
@@ -602,9 +603,7 @@ class OpenAICompatProvider(LLMProvider):
         if content is None:
             content = ""
         finish_reason = str(self._get_value(choice, "finish_reason", "stop") or "stop")
-        reasoning_content = self._get_value(message, "reasoning_content", None)
-        if reasoning_content is None:
-            reasoning_content = self._get_value(message, "reasoning", None)
+        reasoning_content = extract_reasoning_from_obj(message) or None
         if (
             not str(content)
             and not tool_calls

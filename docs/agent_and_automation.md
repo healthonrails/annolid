@@ -198,8 +198,9 @@ Annolid Bot includes first-class chat slash commands and runtime controls inspir
 - **Vault-vs-Memory Boundary (`/remember`, `/memory`)**:
   - `/remember <note>` or `/remember key=value` saves durable facts atomically into `memory/MEMORY.md` while blocking raw API keys, bearer tokens, private keys, and URL credential parameters (directing credentials to the Secret Vault via `annolid-run agent-secrets-set`).
   - `/memory` (`show`, `search <query>`, `forget <pattern>`, `budget`, `audit`) inspects, searches (including `DREAMS.md`), prunes, and security-audits workspace memory. Live user instructions always override historical memory.
-- **Model-Adaptive Reasoning (`/think`) & xAI Grok Support**:
+- **Model-Adaptive Reasoning (`/think`), Live Thinking Streaming & xAI Grok Support**:
   - `/think [off|minimal|low|medium|high|xhigh|default]` updates reasoning effort live for the active provider.
+  - Reasoning/thinking tokens stream live into the collapsible thinking drawer inside each assistant bubble across OpenAI-compatible providers (`reasoning_content`, `reasoning`, `thinking`, `reasoning_details`), Anthropic Messages SSE (`thinking_delta`), OpenAI Responses/Codex (`response.reasoning_*`), Codex CLI JSONL streams, native Gemini `part.thought` streams, and Ollama `message.thinking` / `<think>` tags — in both Agent Loop and fast/direct chat paths. Use **⚙ → Keep thinking expanded** to keep reasoning panels open after answers complete.
   - `annolid.core.agent.providers.model_capabilities` resolves per-model reasoning, temperature, streaming-with-tools, prompt-cache (`x-grok-conv-id` / stable Codex prefix keys), and token-usage telemetry across OpenAI, Anthropic, Gemini, Ollama, and xAI Grok (`grok-4`, `grok-4-fast-reasoning`, `grok-4-1-fast-reasoning`, `grok-code-fast-1`, `grok-3-mini`).
 - **Chief-of-Staff Parallel Swarms (`/swarm`)**:
   - `SwarmManager` supports both `round_robin` and `chief_of_staff` modes with a shared `SwarmBlackboard` (plans, findings, artifacts, handoffs, verdicts), parallel specialist fan-out, isolated per-agent tool registries, and cooperative cancellation.

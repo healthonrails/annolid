@@ -503,3 +503,534 @@ def test_gui_thinking_bus_chronological_order_auto_hide_collapse_and_history_rel
         widget.shutdown()
         widget.deleteLater()
         app.processEvents()
+
+
+def test_anthropic_streaming_thinking_text_and_tool_use() -> None:
+    from annolid.core.agent.providers.unified_provider import UnifiedLLMProvider
+
+    captured_payloads: List[Dict[str, Any]] = []
+
+    async def _fake_sse_events():
+        yield {
+            "type": "message_start",
+            "message": {"usage": {"input_tokens": 120, "cache_read_input_tokens": 20}},
+        }
+        yield {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "thinking", "thinking": ""},
+        }
+        yield {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "thinking_delta", "thinking": "Step 1. "},
+        }
+        yield {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "thinking_delta", "thinking": "Step 2."},
+        }
+        yield {
+            "type": "content_block_start",
+            "index": 1,
+            "content_block": {"type": "text", "text": ""},
+        }
+        yield {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {"type": "text_delta", "text": "Hello "},
+        }
+        yield {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {"type": "text_delta", "text": "Claude!"},
+        }
+        yield {
+            "type": "content_block_start",
+            "index": 2,
+            "content_block": {"type": "tool_use", "id": "tu_1", "name": "echo"},
+        }
+        yield {
+            "type": "content_block_delta",
+            "index": 2,
+            "delta": {"type": "input_json_delta", "partial_json": '{"value":'},
+        }
+        yield {
+            "type": "content_block_delta",
+            "index": 2,
+            "delta": {"type": "input_json_delta", "partial_json": ' "hi"}'},
+        }
+        yield {
+            "type": "message_delta",
+            "delta": {"stop_reason": "tool_use"},
+            "usage": {"output_tokens": 45},
+        }
+
+    class _FakeAnthropicMessages:
+        async def create(self, **kwargs: Any) -> Any:
+            captured_payloads.append(dict(kwargs))
+            return _fake_sse_events()
+
+    provider = UnifiedLLMProvider(
+        provider_name="anthropic",
+        api_key="test-ant-key",
+        default_model="claude-sonnet-4-5",
+        reasoning_effort="high",
+    )
+    provider._anthropic_client = types.SimpleNamespace(
+        messages=_FakeAnthropicMessages()
+    )
+
+    tokens: List[str] = []
+    resp = asyncio.run(
+        provider.chat(
+            messages=[{"role": "user", "content": "Test streaming"}],
+            max_tokens=4096,
+            on_token=tokens.append,
+        )
+    )
+
+    assert len(captured_payloads) == 1
+    assert captured_payloads[0]["stream"] is True
+    assert captured_payloads[0]["thinking"]["type"] == "enabled"
+    assert tokens == [
+        "<think>Step 1. </think>",
+        "<think>Step 2.</think>",
+        "Hello ",
+        "Claude!",
+    ]
+    assert resp.reasoning_content == "Step 1. Step 2."
+    assert resp.content == "Hello Claude!"
+    assert resp.finish_reason == "tool_use"
+    assert len(resp.tool_calls) == 1
+    assert resp.tool_calls[0].id == "tu_1"
+    assert resp.tool_calls[0].name == "echo"
+    assert resp.tool_calls[0].arguments == {"value": "hi"}
+    assert resp.usage == {
+        "prompt_tokens": 120,
+        "completion_tokens": 45,
+        "total_tokens": 165,
+        "cached_tokens": 20,
+    }
+
+    # Non-streaming mock fallback still emits both thinking and text to on_token.
+    class _NonStreamingMessages:
+        async def create(self, **kwargs: Any) -> Any:
+            del kwargs
+            return types.SimpleNamespace(
+                content=[
+                    types.SimpleNamespace(type="thinking", thinking="Offline chain"),
+                    types.SimpleNamespace(type="text", text="Offline reply"),
+                ],
+                stop_reason="end_turn",
+                usage=None,
+            )
+
+    provider._anthropic_client = types.SimpleNamespace(messages=_NonStreamingMessages())
+    fallback_tokens: List[str] = []
+    resp2 = asyncio.run(
+        provider.chat(
+            messages=[{"role": "user", "content": "Fallback"}],
+            on_token=fallback_tokens.append,
+        )
+    )
+    assert fallback_tokens == ["<think>Offline chain</think>", "Offline reply"]
+    assert resp2.reasoning_content == "Offline chain"
+    assert resp2.content == "Offline reply"
+
+
+def test_openai_compat_reasoning_details_thinking_and_codex_delta_variants() -> None:
+    from annolid.core.agent.providers.codex_cli_provider import (
+        _extract_codex_cli_reasoning_delta,
+    )
+    from annolid.core.agent.providers.openai_stream_utils import (
+        OpenAIStreamAccumulator,
+        extract_reasoning_from_obj,
+    )
+
+    # Priority order prevents double-counting when multiple fields exist on one delta.
+    assert (
+        extract_reasoning_from_obj(
+            {
+                "reasoning_content": "primary",
+                "reasoning_details": [{"text": "secondary"}],
+            }
+        )
+        == "primary"
+    )
+    assert (
+        extract_reasoning_from_obj(
+            {"reasoning_details": [{"type": "reasoning.text", "text": "OpenRouter "}]}
+        )
+        == "OpenRouter "
+    )
+    assert extract_reasoning_from_obj({"thinking": "Ollama compat"}) == "Ollama compat"
+
+    acc = OpenAIStreamAccumulator()
+    emitted: List[str] = []
+    chunks = [
+        {
+            "choices": [
+                {
+                    "delta": {
+                        "reasoning_details": [
+                            {"type": "reasoning.summary", "summary": "Plan 1. "}
+                        ]
+                    }
+                }
+            ]
+        },
+        {"choices": [{"delta": {"thinking": "Plan 2."}}]},
+        {"choices": [{"delta": {"content": "Final output"}, "finish_reason": "stop"}]},
+    ]
+    for ch in chunks:
+        acc.process_chunk(ch, on_token=emitted.append)
+    resp = acc.to_response()
+    assert emitted == [
+        "<think>Plan 1. </think>",
+        "<think>Plan 2.</think>",
+        "Final output",
+    ]
+    assert resp.reasoning_content == "Plan 1. Plan 2."
+    assert resp.content == "Final output"
+
+    # Codex Responses API handles reasoning_text.delta, reasoning.delta, and part break.
+    codex_tokens: List[str] = []
+
+    async def _fake_codex_variants():
+        yield {"type": "response.reasoning_text.delta", "delta": "Alpha"}
+        yield {"type": "response.reasoning_summary_part.done"}
+        yield {"type": "response.reasoning.delta", "delta": "Beta"}
+        yield {"type": "response.output_text.delta", "delta": "Answer"}
+        yield {"type": "response.completed", "response": {"status": "completed"}}
+
+    content, _calls, _reason, reasoning = asyncio.run(
+        _consume_event_stream(_fake_codex_variants(), on_token=codex_tokens.append)
+    )
+    assert content == "Answer"
+    assert reasoning == "Alpha\n\nBeta"
+    assert codex_tokens == [
+        "<think>Alpha</think>",
+        "<think>\n\n</think>",
+        "<think>Beta</think>",
+        "Answer",
+    ]
+
+    # Codex CLI JSONL reasoning extractor emits only incremental suffixes.
+    seen: Dict[str, str] = {}
+    assert (
+        _extract_codex_cli_reasoning_delta(
+            '{"type": "item.updated", "item": {"id": "r1", "type": "reasoning", "text": "Checking"}}',
+            seen_item_texts=seen,
+        )
+        == "Checking"
+    )
+    assert (
+        _extract_codex_cli_reasoning_delta(
+            '{"type": "item.completed", "item": {"id": "r1", "type": "reasoning", "text": "Checking files"}}',
+            seen_item_texts=seen,
+        )
+        == " files"
+    )
+    assert (
+        _extract_codex_cli_reasoning_delta(
+            '{"type": "item.completed", "item": {"id": "r1", "type": "reasoning", "text": "Checking files"}}',
+            seen_item_texts=seen,
+        )
+        == ""
+    )
+
+
+def test_direct_provider_text_request_and_native_gemini_stream_thinking_live(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+
+    from annolid.core.agent.providers.background_chat import (
+        _run_provider_text_request,
+        run_gemini_chat,
+    )
+    from annolid.core.agent.providers.base import LLMProvider, LLMResponse
+
+    class _StreamingProvider(LLMProvider):
+        def get_default_model(self) -> str:
+            return "reasoning-test"
+
+        async def chat(
+            self,
+            *,
+            messages: List[Dict[str, Any]],
+            tools: Optional[List[Dict[str, Any]]] = None,
+            model: Optional[str] = None,
+            max_tokens: int = 4096,
+            temperature: Optional[float] = 0.7,
+            timeout_seconds: Optional[float] = None,
+            on_token: Optional[Callable[[str], None]] = None,
+        ) -> LLMResponse:
+            del messages, tools, model, max_tokens, temperature, timeout_seconds
+            if callable(on_token):
+                on_token("<think>Live thought 1. </think>")
+                on_token("<think>Live thought 2.</think>")
+                on_token("Streamed ")
+                on_token("answer.")
+            return LLMResponse(
+                content="Streamed answer.",
+                reasoning_content="Live thought 1. Live thought 2.",
+                finish_reason="stop",
+            )
+
+    think_deltas: List[str] = []
+    answer_deltas: List[str] = []
+    final_text = asyncio.run(
+        _run_provider_text_request(
+            provider=_StreamingProvider(),
+            provider_name="openai",
+            model="reasoning-test",
+            messages=[{"role": "user", "content": "Hi"}],
+            max_tokens=512,
+            timeout_s=10.0,
+            temperature=0.7,
+            emit_thinking=think_deltas.append,
+            emit_chunk=answer_deltas.append,
+        )
+    )
+    # Thinking streamed live and NOT duplicated after completion.
+    assert think_deltas == ["Live thought 1. ", "Live thought 2."]
+    assert answer_deltas == ["Streamed ", "answer."]
+    assert final_text == "Streamed answer."
+
+    # Native google.generativeai stream=True extracts part.thought live.
+    captured_gem_kwargs: Dict[str, Any] = {}
+
+    class _FakeGenModel:
+        def __init__(self, model_name: str, **_kw: Any) -> None:
+            self.model_name = model_name
+
+        def generate_content(self, content_input: Any, **kwargs: Any) -> Any:
+            del content_input
+            captured_gem_kwargs.update(kwargs)
+            return iter(
+                [
+                    types.SimpleNamespace(
+                        candidates=[
+                            types.SimpleNamespace(
+                                content=types.SimpleNamespace(
+                                    parts=[
+                                        types.SimpleNamespace(
+                                            text="Gemini thought 1. ", thought=True
+                                        )
+                                    ]
+                                )
+                            )
+                        ]
+                    ),
+                    types.SimpleNamespace(
+                        candidates=[
+                            types.SimpleNamespace(
+                                content=types.SimpleNamespace(
+                                    parts=[
+                                        types.SimpleNamespace(
+                                            text="Gemini thought 2.", thought=True
+                                        ),
+                                        types.SimpleNamespace(
+                                            text="Visible ", thought=False
+                                        ),
+                                    ]
+                                )
+                            )
+                        ]
+                    ),
+                    types.SimpleNamespace(
+                        candidates=[
+                            types.SimpleNamespace(
+                                content=types.SimpleNamespace(
+                                    parts=[
+                                        types.SimpleNamespace(
+                                            text="Gemini reply.", thought=False
+                                        )
+                                    ]
+                                )
+                            )
+                        ]
+                    ),
+                ]
+            )
+
+    fake_genai = types.SimpleNamespace(
+        configure=lambda **_kw: None,
+        GenerativeModel=_FakeGenModel,
+    )
+    fake_google = types.SimpleNamespace(generativeai=fake_genai)
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+    monkeypatch.setitem(sys.modules, "google.generativeai", fake_genai)
+
+    gem_thoughts: List[str] = []
+    gem_chunks: List[str] = []
+    _prompt, gem_text = run_gemini_chat(
+        prompt="Explain",
+        image_path="",
+        model="gemini-2.5-pro",
+        provider_name="gemini",
+        settings={"gemini": {"api_key": "test-key"}},
+        emit_thinking=gem_thoughts.append,
+        emit_chunk=gem_chunks.append,
+    )
+    assert captured_gem_kwargs.get("stream") is True
+    assert gem_thoughts == ["Gemini thought 1. ", "Gemini thought 2."]
+    assert gem_chunks == ["Visible ", "Gemini reply."]
+    assert gem_text == "Visible Gemini reply."
+
+
+def test_gui_thinking_bus_batching_keep_expanded_and_multi_iteration_reopen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from qtpy import QtWidgets
+
+    from annolid.gui.widgets import ai_chat_widget as ai_chat_widget_mod
+    from annolid.gui.widgets.ai_chat_widget import AIChatWidget
+    from annolid.services.chat_session import (
+        AgentSessionManager,
+        PersistentSessionStore,
+    )
+    from annolid.utils import llm_settings as llm_mod
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(llm_mod, "_SETTINGS_DIR", tmp_path / ".annolid")
+    monkeypatch.setattr(
+        llm_mod, "_SETTINGS_FILE", tmp_path / ".annolid" / "llm_settings.json"
+    )
+    monkeypatch.setattr(llm_mod, "_GLOBAL_DOTENV_FILE", tmp_path / ".annolid" / ".env")
+
+    store = PersistentSessionStore(
+        AgentSessionManager(sessions_dir=tmp_path / "sessions")
+    )
+    monkeypatch.setattr(ai_chat_widget_mod, "get_chat_session_store", lambda: store)
+    monkeypatch.setattr(
+        ai_chat_widget_mod, "get_agent_workspace_path", lambda: tmp_path / "workspace"
+    )
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    widget = AIChatWidget()
+    try:
+        widget.show()
+        app.processEvents()
+
+        # 1. Coalesced bus drain preserves order + keep_thinking_expanded keeps panel open.
+        widget.keep_thinking_expanded_checkbox.setChecked(True)
+        widget._prepare_streaming_turn_ui("Deep analysis")
+        widget._chat_task_active = True
+        widget._active_turn_id = "turn-batch"
+        bubble = widget._current_response_bubble
+        assert bubble is not None
+
+        for idx, tok in enumerate(["Think ", "step ", "one. ", "Step ", "two."], 1):
+            widget.enqueue_outbound_bus_message(
+                encode_outbound_chat_event(
+                    OutboundChatEvent(
+                        direction="outbound",
+                        kind="thinking",
+                        text=tok,
+                        turn_id="turn-batch",
+                        event_id=f"tb-{idx}",
+                    )
+                )
+            )
+        widget._drain_outbound_bus_messages()
+        app.processEvents()
+        assert bubble._thinking_text == "Think step one. Step two."
+        assert bubble.thinking_view is not None and bubble.thinking_view.isVisible()
+        assert bubble.thinking_view.property("streaming") == "true"
+
+        for idx, tok in enumerate(["Final ", "answer."], 1):
+            widget.enqueue_outbound_bus_message(
+                encode_outbound_chat_event(
+                    OutboundChatEvent(
+                        direction="outbound",
+                        kind="chunk",
+                        text=tok,
+                        turn_id="turn-batch",
+                        event_id=f"cb-{idx}",
+                    )
+                )
+            )
+        widget.enqueue_outbound_bus_message(
+            encode_outbound_chat_event(
+                OutboundChatEvent(
+                    direction="outbound",
+                    kind="final",
+                    text="Final answer.",
+                    turn_id="turn-batch",
+                )
+            )
+        )
+        widget._drain_outbound_bus_messages()
+        app.processEvents()
+        assert bubble.text() == "Final answer."
+        # Keep-thinking-expanded keeps the panel open after finish!
+        assert bubble.thinking_view.isVisible()
+        assert bubble.thinking_view.property("streaming") == "false"
+        assert "finished" in bubble.thinking_toggle_button.text().lower()
+
+        # 2. Multi-iteration tool turn re-opens thinking on iter 2 and finishes on iter 2 answer.
+        widget.keep_thinking_expanded_checkbox.setChecked(False)
+        widget._prepare_streaming_turn_ui("Tool workflow")
+        widget._chat_task_active = True
+        widget._active_turn_id = "turn-multi"
+        bubble2 = widget._current_response_bubble
+        assert bubble2 is not None
+
+        widget.stream_chat_thinking("Iter 1 plan")
+        widget.stream_chat_chunk("Checking tool...")
+        app.processEvents()
+        assert bubble2.thinking_view is not None
+        assert not bubble2.thinking_view.isVisible()
+        assert "finished" in bubble2.thinking_toggle_button.text().lower()
+
+        widget.stream_chat_thinking("\n\nIter 2 synthesis")
+        app.processEvents()
+        assert bubble2.thinking_view.isVisible()
+        assert bubble2.thinking_view.property("streaming") == "true"
+        assert "running" in bubble2.thinking_toggle_button.text().lower()
+
+        widget.stream_chat_chunk(" Done.")
+        app.processEvents()
+        assert not bubble2.thinking_view.isVisible()
+        assert bubble2.thinking_view.property("streaming") == "false"
+        assert "finished" in bubble2.thinking_toggle_button.text().lower()
+    finally:
+        widget.shutdown()
+        widget.deleteLater()
+        app.processEvents()
+
+
+def test_tool_execution_anthropic_forwards_reasoning_effort() -> None:
+    from annolid.core.agent.providers.unified_provider import UnifiedLLMProvider
+    from annolid.core.agent.tool_execution import build_default_llm_callable
+    from annolid.utils.llm_settings import LLMConfig
+
+    _call, _model_name, provider_impl = build_default_llm_callable(
+        provider="anthropic",
+        model="claude-sonnet-4-5",
+        profile="playground",
+        default_temperature=0.5,
+        resolve_llm_config_fn=lambda **_kw: LLMConfig(
+            provider="anthropic",
+            model="claude-sonnet-4-5",
+            params={"api_key": "test-ant-key", "reasoning_effort": "high"},
+        ),
+        provider_kind_fn=lambda *_a, **_kw: "anthropic",
+        load_llm_settings_fn=lambda: {},
+        resolve_openai_compat_fn=lambda cfg: cfg,
+        resolve_openai_codex_fn=lambda cfg: cfg,
+        resolve_codex_cli_fn=lambda cfg: cfg,
+        resolve_antigravity_cli_fn=lambda cfg: cfg,
+        openai_compat_provider_cls=object,
+        openai_codex_provider_cls=object,
+        codex_cli_provider_cls=object,
+        antigravity_cli_provider_cls=object,
+        unified_llm_provider_cls=UnifiedLLMProvider,
+        raise_for_error_response_fn=lambda *_a, **_kw: None,
+        logger_obj=types.SimpleNamespace(warning=lambda *_a, **_kw: None),
+    )
+    assert isinstance(provider_impl, UnifiedLLMProvider)
+    assert provider_impl.reasoning_effort == "high"

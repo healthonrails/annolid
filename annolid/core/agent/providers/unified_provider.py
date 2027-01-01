@@ -22,6 +22,7 @@ from .openai_stream_utils import (
     apply_reasoning_effort,
     consume_openai_chat_stream,
     extract_openai_usage,
+    extract_reasoning_from_obj,
     get_attr_or_key,
 )
 from .registry import find_by_model, find_by_name, find_gateway
@@ -548,11 +549,166 @@ class UnifiedLLMProvider(LLMProvider):
         if converted_tools:
             payload["tools"] = converted_tools
             payload["tool_choice"] = {"type": "auto"}
+        if on_token is not None:
+            stream_payload = dict(payload)
+            stream_payload["stream"] = True
+            try:
+                stream_or_completion = await client.messages.create(**stream_payload)
+            except TypeError:
+                stream_or_completion = await client.messages.create(**payload)
+            if hasattr(stream_or_completion, "__aiter__"):
+                return await self._consume_anthropic_stream(
+                    stream_or_completion,
+                    on_token=on_token,
+                )
+            response = self._parse_anthropic_response(stream_or_completion)
+            if response.reasoning_content:
+                on_token(f"<think>{response.reasoning_content}</think>")
+            if response.content:
+                on_token(response.content)
+            return response
+
         completion = await client.messages.create(**payload)
-        response = self._parse_anthropic_response(completion)
-        if on_token and response.content:
-            on_token(response.content)
-        return response
+        return self._parse_anthropic_response(completion)
+
+    async def _consume_anthropic_stream(
+        self,
+        stream: Any,
+        *,
+        on_token: Optional[Callable[[str], None]] = None,
+    ) -> LLMResponse:
+        """Consume Anthropic Messages SSE stream events, emitting thinking and text live."""
+        text_chunks: List[str] = []
+        reasoning_chunks: List[str] = []
+        tool_blocks: Dict[int, Dict[str, Any]] = {}
+        finish_reason = "stop"
+        input_tokens = 0
+        output_tokens = 0
+        cache_read = 0
+        cache_create = 0
+
+        async for event in stream:
+            ev_type = str(self._get_value(event, "type", "") or "").strip()
+            if ev_type == "message_start":
+                msg_obj = self._get_value(event, "message", None)
+                usage_obj = self._get_value(msg_obj, "usage", None)
+                if usage_obj is not None:
+                    input_tokens = int(
+                        self._get_value(usage_obj, "input_tokens", input_tokens) or 0
+                    )
+                    output_tokens = int(
+                        self._get_value(usage_obj, "output_tokens", output_tokens) or 0
+                    )
+                    cache_read = int(
+                        self._get_value(
+                            usage_obj, "cache_read_input_tokens", cache_read
+                        )
+                        or 0
+                    )
+                    cache_create = int(
+                        self._get_value(
+                            usage_obj, "cache_creation_input_tokens", cache_create
+                        )
+                        or 0
+                    )
+            elif ev_type == "content_block_start":
+                raw_idx = self._get_value(event, "index", len(tool_blocks))
+                idx = int(raw_idx) if isinstance(raw_idx, int) else len(tool_blocks)
+                block = self._get_value(event, "content_block", None)
+                b_type = str(self._get_value(block, "type", "") or "").strip()
+                if b_type == "thinking":
+                    initial = str(self._get_value(block, "thinking", "") or "")
+                    if initial:
+                        reasoning_chunks.append(initial)
+                        if on_token is not None:
+                            on_token(f"<think>{initial}</think>")
+                elif b_type == "text":
+                    initial = str(self._get_value(block, "text", "") or "")
+                    if initial:
+                        text_chunks.append(initial)
+                        if on_token is not None:
+                            on_token(initial)
+                elif b_type == "tool_use":
+                    initial_input = self._get_value(block, "input", None)
+                    tool_blocks[idx] = {
+                        "id": str(self._get_value(block, "id", "") or f"call_{idx}"),
+                        "name": str(self._get_value(block, "name", "") or ""),
+                        "input": dict(initial_input)
+                        if isinstance(initial_input, dict)
+                        else {},
+                        "json_parts": [],
+                    }
+            elif ev_type == "content_block_delta":
+                raw_idx = self._get_value(event, "index", 0)
+                idx = int(raw_idx) if isinstance(raw_idx, int) else 0
+                delta = self._get_value(event, "delta", None)
+                d_type = str(self._get_value(delta, "type", "") or "").strip()
+                if d_type == "thinking_delta":
+                    thinking_piece = str(self._get_value(delta, "thinking", "") or "")
+                    if thinking_piece:
+                        reasoning_chunks.append(thinking_piece)
+                        if on_token is not None:
+                            on_token(f"<think>{thinking_piece}</think>")
+                elif d_type == "text_delta":
+                    text_piece = str(self._get_value(delta, "text", "") or "")
+                    if text_piece:
+                        text_chunks.append(text_piece)
+                        if on_token is not None:
+                            on_token(text_piece)
+                elif d_type == "input_json_delta":
+                    partial_json = str(self._get_value(delta, "partial_json", "") or "")
+                    if partial_json and idx in tool_blocks:
+                        tool_blocks[idx]["json_parts"].append(partial_json)
+            elif ev_type == "message_delta":
+                delta = self._get_value(event, "delta", None)
+                stop_reason = self._get_value(delta, "stop_reason", None)
+                if stop_reason:
+                    finish_reason = str(stop_reason)
+                usage_obj = self._get_value(event, "usage", None)
+                if usage_obj is not None:
+                    out_val = self._get_value(usage_obj, "output_tokens", None)
+                    if out_val is not None:
+                        output_tokens = int(out_val or 0)
+
+        tool_calls: List[ToolCallRequest] = []
+        for pos, idx in enumerate(sorted(tool_blocks)):
+            entry = tool_blocks[idx]
+            name = str(entry.get("name") or "").strip()
+            if not name:
+                continue
+            raw_json = "".join(entry.get("json_parts") or [])
+            args = (
+                self._parse_tool_call_arguments(raw_json)
+                if raw_json.strip()
+                else dict(entry.get("input") or {})
+            )
+            tool_calls.append(
+                ToolCallRequest(
+                    id=str(entry.get("id") or f"call_{pos}"),
+                    name=name,
+                    arguments=args,
+                )
+            )
+
+        usage: Dict[str, int] = {}
+        if input_tokens or output_tokens or cache_read or cache_create:
+            usage = {
+                "prompt_tokens": input_tokens,
+                "completion_tokens": output_tokens,
+                "total_tokens": input_tokens + output_tokens,
+            }
+            if cache_read > 0:
+                usage["cached_tokens"] = cache_read
+            if cache_create > 0:
+                usage["cache_creation_tokens"] = cache_create
+
+        return LLMResponse(
+            content="".join(text_chunks),
+            tool_calls=tool_calls,
+            finish_reason=finish_reason,
+            usage=usage,
+            reasoning_content="".join(reasoning_chunks) if reasoning_chunks else None,
+        )
 
     async def chat(
         self,
@@ -656,7 +812,7 @@ class UnifiedLLMProvider(LLMProvider):
 
         content = str(self._get_value(message, "content", "") or "")
         finish_reason = str(self._get_value(choice, "finish_reason", "stop") or "stop")
-        reasoning_content = self._get_value(message, "reasoning_content", None)
+        reasoning_content = extract_reasoning_from_obj(message) or None
         if (
             not content
             and not tool_calls

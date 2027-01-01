@@ -480,6 +480,23 @@ def run_antigravity_cli_prompt(
     status = str(envelope.get("status") or "").strip().upper()
     structured = envelope.get("structured_output")
     response_text = str(envelope.get("response") or "").strip()
+    thinking_raw = (
+        envelope.get("thinking")
+        or envelope.get("reasoning")
+        or envelope.get("reasoning_content")
+        or envelope.get("thoughts")
+        or ""
+    )
+    if isinstance(thinking_raw, list):
+        thinking_text = "\n\n".join(
+            str(item.get("text") if isinstance(item, Mapping) else item or "").strip()
+            for item in thinking_raw
+            if str(
+                item.get("text") if isinstance(item, Mapping) else item or ""
+            ).strip()
+        ).strip()
+    else:
+        thinking_text = str(thinking_raw or "").strip()
     error_text = str(envelope.get("error") or "").strip()
     usage = (
         dict(envelope.get("usage"))
@@ -495,6 +512,7 @@ def run_antigravity_cli_prompt(
     if status == "SUCCESS" and text:
         return {
             "text": text,
+            "thinking": thinking_text,
             "structured_output": structured,
             "model": agy_model,
             "effort": agy_effort,
@@ -507,6 +525,7 @@ def run_antigravity_cli_prompt(
     if completed.returncode == 0 and text and status != "ERROR":
         return {
             "text": text,
+            "thinking": thinking_text,
             "structured_output": structured,
             "model": agy_model,
             "effort": agy_effort,
@@ -624,13 +643,17 @@ class AntigravityCLIProvider(LLMProvider):
                 )
 
         content = str((result or {}).get("text") or "")
+        thinking = str((result or {}).get("thinking") or "").strip()
         usage = dict((result or {}).get("usage") or {})
+        if on_token is not None and thinking:
+            on_token(f"<think>{thinking}</think>")
         if on_token is not None and content:
             on_token(content)
         return LLMResponse(
             content=content,
             finish_reason="stop",
             usage=usage,
+            reasoning_content=thinking or None,
         )
 
 

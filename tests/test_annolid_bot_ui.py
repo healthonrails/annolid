@@ -228,7 +228,7 @@ def test_composer_options_attachments_history_and_stop_queue(
         actions = [
             act for act in widget.options_menu.actions() if not act.isSeparator()
         ]
-        assert len(actions) == 4
+        assert len(actions) == 5
         trace_action = actions[2]
         assert widget.tool_trace_checkbox.isChecked() is False
         assert trace_action.isChecked() is False
@@ -236,6 +236,12 @@ def test_composer_options_attachments_history_and_stop_queue(
         assert widget.tool_trace_checkbox.isChecked() is True
         widget.tool_trace_checkbox.setChecked(False)
         assert trace_action.isChecked() is False
+        keep_thinking_action = actions[3]
+        assert widget.keep_thinking_expanded_checkbox.isChecked() is False
+        keep_thinking_action.setChecked(True)
+        assert widget.keep_thinking_expanded_checkbox.isChecked() is True
+        widget.keep_thinking_expanded_checkbox.setChecked(False)
+        assert keep_thinking_action.isChecked() is False
 
         # 2. Image attachment shows pill; clear removes it; non-image appends path note.
         img_path = tmp_path / "frame_001.png"

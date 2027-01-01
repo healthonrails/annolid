@@ -112,8 +112,28 @@ class CodexCLIProvider(LLMProvider):
             sandbox=self._resolved.sandbox,
         )
         timeout_s = float(timeout_seconds) if timeout_seconds else 180.0
+        reasoning_parts: List[str] = []
+        runtime_loop = asyncio.get_running_loop()
+
+        def _deliver_token(chunk: str) -> None:
+            if callable(on_token) and chunk:
+                try:
+                    on_token(chunk)
+                except Exception as exc:
+                    logger.debug("Codex CLI on_token callback failed: %s", exc)
+
+        def _on_thinking(delta: str) -> None:
+            piece = str(delta or "")
+            if not piece:
+                return
+            reasoning_parts.append(piece)
+            if callable(on_token):
+                runtime_loop.call_soon_threadsafe(
+                    _deliver_token, f"<think>{piece}</think>"
+                )
+
         try:
-            runner_kwargs = {
+            runner_kwargs: Dict[str, Any] = {
                 # Pin the executable found during validation instead of resolving
                 # PATH a second time in the subprocess call.
                 "cli_path": resolved_cli_path,
@@ -128,6 +148,8 @@ class CodexCLIProvider(LLMProvider):
             }
             if cancel_event is not None:
                 runner_kwargs["cancel_event"] = cancel_event
+            if self._runner is _run_codex_cli:
+                runner_kwargs["on_thinking"] = _on_thinking
             content = await asyncio.to_thread(self._runner, **runner_kwargs)
         except subprocess.TimeoutExpired:
             return LLMResponse(
@@ -144,7 +166,12 @@ class CodexCLIProvider(LLMProvider):
 
         if on_token is not None and content:
             on_token(content)
-        return LLMResponse(content=content, finish_reason="stop")
+        reasoning_text = "".join(reasoning_parts).strip() or None
+        return LLMResponse(
+            content=content,
+            finish_reason="stop",
+            reasoning_content=reasoning_text,
+        )
 
 
 def _run_codex_cli(
@@ -159,6 +186,7 @@ def _run_codex_cli(
     runtime: str,
     sandbox: str = DEFAULT_CODEX_CLI_SANDBOX,
     cancel_event: Optional[ThreadEvent] = None,
+    on_thinking: Optional[Callable[[str], None]] = None,
 ) -> str:
     sandbox = _normalize_sandbox(sandbox)
     with tempfile.TemporaryDirectory(prefix="annolid-codex-cli-") as tmpdir:
@@ -168,6 +196,18 @@ def _run_codex_cli(
             model=model,
             workdir=workdir,
         )
+        seen_reasoning_items: Dict[str, str] = {}
+
+        def _handle_stdout_line(raw_line: str) -> None:
+            if not callable(on_thinking):
+                return
+            delta = _extract_codex_cli_reasoning_delta(
+                raw_line,
+                seen_item_texts=seen_reasoning_items,
+            )
+            if delta:
+                on_thinking(delta)
+
         completed = _invoke_codex_cli(
             cli_path=cli_path,
             prompt=prompt,
@@ -181,6 +221,7 @@ def _run_codex_cli(
             session_id=session_id,
             sandbox=sandbox,
             cancel_event=cancel_event,
+            on_stdout_line=_handle_stdout_line if callable(on_thinking) else None,
         )
         if completed.returncode != 0 and mapped_thread_id:
             _delete_codex_thread_id(
@@ -188,6 +229,7 @@ def _run_codex_cli(
                 model=model,
                 workdir=workdir,
             )
+            seen_reasoning_items.clear()
             completed = _invoke_codex_cli(
                 cli_path=cli_path,
                 prompt=prompt,
@@ -201,6 +243,7 @@ def _run_codex_cli(
                 session_id=session_id,
                 sandbox=sandbox,
                 cancel_event=cancel_event,
+                on_stdout_line=_handle_stdout_line if callable(on_thinking) else None,
             )
         output_text = ""
         if output_path.exists():
@@ -281,6 +324,7 @@ def _invoke_codex_cli(
     session_id: str,
     sandbox: str,
     cancel_event: Optional[ThreadEvent],
+    on_stdout_line: Optional[Callable[[str], None]] = None,
 ) -> subprocess.CompletedProcess[str]:
     env = _build_codex_subprocess_env(runtime=runtime, session_id=session_id)
     if thread_id:
@@ -339,6 +383,7 @@ def _invoke_codex_cli(
             timeout_seconds=timeout_seconds,
             cancel_event=cancel_event,
             agent_label="Codex CLI",
+            on_stdout_line=on_stdout_line,
         )
     except Exception:
         if proc.poll() is None:
@@ -359,17 +404,27 @@ def _drain_text_stream_capped(
     max_chars: int,
     out_parts: List[str],
     overflow_counter: List[int],
+    on_line: Optional[Callable[[str], None]] = None,
 ) -> None:
     """Drain a text pipe to EOF while retaining at most ``max_chars`` in memory."""
     if stream is None:
         return
     kept = 0
-    chunk_size = 16384
+    chunk_size = 4096 if callable(on_line) else 16384
+    line_buf = ""
     try:
         while True:
             chunk = stream.read(chunk_size)
             if not chunk:
                 break
+            if callable(on_line):
+                line_buf += chunk
+                while "\n" in line_buf:
+                    line, line_buf = line_buf.split("\n", 1)
+                    try:
+                        on_line(line)
+                    except Exception as exc:
+                        logger.debug("Codex CLI stdout line callback failed: %s", exc)
             remaining = max_chars - kept
             if remaining > 0:
                 piece = chunk[:remaining]
@@ -379,6 +434,11 @@ def _drain_text_stream_capped(
                     overflow_counter[0] += len(chunk) - remaining
             else:
                 overflow_counter[0] += len(chunk)
+        if callable(on_line) and line_buf.strip():
+            try:
+                on_line(line_buf)
+            except Exception as exc:
+                logger.debug("Codex CLI stdout tail callback failed: %s", exc)
     except (OSError, ValueError):
         pass
     finally:
@@ -397,6 +457,7 @@ def _communicate_with_cancel(
     agent_label: str = "Codex CLI",
     max_stdout_chars: int = 2 * 1024 * 1024,
     max_stderr_chars: int = 256 * 1024,
+    on_stdout_line: Optional[Callable[[str], None]] = None,
 ) -> tuple[str, str]:
     """Stream-drain stdout/stderr with hard memory caps, cancel support, and process-group cleanup."""
     stdout_parts: List[str] = []
@@ -411,6 +472,7 @@ def _communicate_with_cancel(
             "max_chars": max(1024, int(max_stdout_chars)),
             "out_parts": stdout_parts,
             "overflow_counter": stdout_overflow,
+            "on_line": on_stdout_line,
         },
         daemon=True,
     )
@@ -667,6 +729,72 @@ def _write_session_map_unlocked(data: Dict[str, str]) -> None:
         ensure_ascii=True,
         mode=0o600,
     )
+
+
+def _extract_codex_cli_reasoning_delta(
+    raw_line: str,
+    *,
+    seen_item_texts: Dict[str, str],
+) -> str:
+    """Extract incremental reasoning text from a single ``codex exec --json`` line."""
+    line = str(raw_line or "").strip()
+    if not line.startswith("{"):
+        return ""
+    try:
+        payload = json.loads(line)
+    except json.JSONDecodeError:
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+
+    ev_type = str(payload.get("type") or "").strip().lower()
+    if ev_type in {
+        "response.reasoning_summary_text.delta",
+        "response.reasoning_text.delta",
+        "response.reasoning.delta",
+        "reasoning.delta",
+    }:
+        return str(payload.get("delta") or payload.get("text") or "")
+
+    if ev_type in {"item.added", "item.updated", "item.completed"}:
+        item = payload.get("item")
+        if not isinstance(item, dict):
+            return ""
+        item_type = str(item.get("type") or "").strip().lower()
+        if item_type not in {"reasoning", "thinking"}:
+            return ""
+        text = str(item.get("text") or "")
+        if not text:
+            summary = item.get("summary")
+            if isinstance(summary, str):
+                text = summary
+            elif isinstance(summary, list):
+                parts: List[str] = []
+                for part in summary:
+                    if isinstance(part, str) and part:
+                        parts.append(part)
+                    elif isinstance(part, dict):
+                        val = str(part.get("text") or part.get("summary") or "")
+                        if val:
+                            parts.append(val)
+                text = "\n".join(parts)
+        if not text:
+            return ""
+        item_id = str(item.get("id") or f"item_{len(seen_item_texts)}")
+        prev = seen_item_texts.get(item_id, "")
+        if text == prev:
+            return ""
+        seen_item_texts[item_id] = text
+        if prev and text.startswith(prev):
+            return text[len(prev) :]
+        prefix = (
+            "\n\n"
+            if (seen_item_texts and prev == "" and len(seen_item_texts) > 1)
+            else ""
+        )
+        return prefix + text
+
+    return ""
 
 
 def _parse_thread_id(stdout: str) -> str:

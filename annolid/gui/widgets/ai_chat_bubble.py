@@ -154,6 +154,7 @@ class _ChatBubble(QtWidgets.QFrame):
         self._thinking_user_collapsed = False
         self._thinking_user_expanded = False
         self._thinking_is_placeholder = False
+        self._thinking_streaming_active = False
         self._thinking_started_at: Optional[float] = None
         self._thinking_elapsed_s: Optional[float] = None
         self._media_items: List[Dict[str, str]] = []
@@ -564,6 +565,10 @@ class _ChatBubble(QtWidgets.QFrame):
         self._syncing_thinking_height = True
         try:
             vp_width = self.thinking_view.viewport().width()
+            if vp_width <= 0:
+                vp_width = self.message_view.viewport().width()
+            if vp_width <= 0:
+                vp_width = max(120, self.width() - 32)
             if vp_width > 0:
                 self.thinking_doc.setTextWidth(float(vp_width))
             doc_height = int(self.thinking_doc.size().height())
@@ -645,6 +650,7 @@ class _ChatBubble(QtWidgets.QFrame):
             else:
                 self.thinking_doc.setPlainText(value)
         self.thinking_toggle_button.show()
+        self._set_thinking_streaming_style(bool(in_progress and not is_placeholder))
         if not self._thinking_user_collapsed:
             self.thinking_view.show()
         self._sync_thinking_height()
@@ -657,6 +663,21 @@ class _ChatBubble(QtWidgets.QFrame):
             bar.setValue(bar.maximum())
         self._refresh_thinking_toggle_text()
 
+    def _set_thinking_streaming_style(self, active: bool) -> None:
+        state = bool(active)
+        if state == self._thinking_streaming_active:
+            return
+        self._thinking_streaming_active = state
+        prop_val = "true" if state else "false"
+        for widget in (self.thinking_toggle_button, self.thinking_view):
+            if widget is None:
+                continue
+            widget.setProperty("streaming", prop_val)
+            style = widget.style()
+            if style is not None:
+                style.unpolish(widget)
+                style.polish(widget)
+
     def finish_thinking(self, collapse: bool = True) -> None:
         if self._is_user:
             return
@@ -665,6 +686,7 @@ class _ChatBubble(QtWidgets.QFrame):
                 0.0, time.monotonic() - self._thinking_started_at
             )
         self._thinking_finished = True
+        self._set_thinking_streaming_style(False)
         if self.thinking_toggle_button is None or self.thinking_view is None:
             return
         if not self._thinking_text or self._thinking_is_placeholder:
@@ -676,6 +698,9 @@ class _ChatBubble(QtWidgets.QFrame):
             return
         if collapse and not self._thinking_user_expanded:
             self.thinking_view.hide()
+        elif not collapse and not self._thinking_user_collapsed:
+            self.thinking_view.show()
+            self._sync_thinking_height()
         self._refresh_thinking_toggle_text()
         self.thinkingToggled.emit()
 

@@ -1526,6 +1526,7 @@ class StreamingChatTask(
             timeout_s=timeout_s,
             max_tokens=max_tokens,
             emit_thinking=self._emit_thinking,
+            emit_chunk=self._emit_chunk,
         )
         self._persist_turn(user_prompt, text)
         self._emit_final(text, is_error=False)
@@ -1538,6 +1539,7 @@ class StreamingChatTask(
             provider_name=self.provider,
             settings=self.settings,
             emit_thinking=self._emit_thinking,
+            emit_chunk=self._emit_chunk,
         )
         self._persist_turn(user_prompt, text)
         self._emit_final(text, is_error=False)

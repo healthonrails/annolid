@@ -118,10 +118,17 @@ class AIChatComposerMixin:
         self.allow_web_tools_checkbox.setChecked(True)
         self.allow_web_tools_checkbox.setVisible(False)
 
+        self.keep_thinking_expanded_checkbox = QtWidgets.QCheckBox(
+            "Keep thinking expanded", self
+        )
+        self.keep_thinking_expanded_checkbox.setChecked(False)
+        self.keep_thinking_expanded_checkbox.setVisible(False)
+
         layout.addWidget(self.attach_canvas_checkbox)
         layout.addWidget(self.attach_window_checkbox)
         layout.addWidget(self.tool_trace_checkbox)
         layout.addWidget(self.allow_web_tools_checkbox)
+        layout.addWidget(self.keep_thinking_expanded_checkbox)
 
         # Shared image label kept for backward compatibility; visible pill mirrors it.
         self.shared_image_label = QtWidgets.QLabel("", self)
@@ -138,6 +145,9 @@ class AIChatComposerMixin:
         )
         self.options_menu.addSeparator()
         self._bind_option_menu_action("Show tool call trace", self.tool_trace_checkbox)
+        self._bind_option_menu_action(
+            "Keep thinking expanded", self.keep_thinking_expanded_checkbox
+        )
         self._bind_option_menu_action(
             "Allow web & search tools", self.allow_web_tools_checkbox
         )

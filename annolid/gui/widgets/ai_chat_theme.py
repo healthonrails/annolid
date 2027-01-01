@@ -318,6 +318,9 @@ def build_chat_widget_stylesheet(is_dark: bool) -> str:
             text-align: left;
             padding: 2px 0;
         }}
+        QToolButton#thinkingToggleButton[streaming="true"] {{
+            color: {t["title_fg"]};
+        }}
         QToolButton#thinkingToggleButton:hover {{
             color: {t["fg_main"]};
         }}
@@ -327,6 +330,10 @@ def build_chat_widget_stylesheet(is_dark: bool) -> str:
             border-radius: 6px;
             background: rgba(128, 128, 128, 0.08);
             padding: 6px 10px;
+        }}
+        QTextBrowser#thinkingView[streaming="true"] {{
+            border-left: 3px solid {t["bubble_user_border"]};
+            background: rgba(128, 128, 128, 0.11);
         }}
         QFrame#bubbleMediaCard {{
             border: 1px solid {t["border_main"]};

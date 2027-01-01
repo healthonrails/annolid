@@ -58,6 +58,42 @@ def apply_reasoning_effort(
     return normalized
 
 
+def extract_reasoning_from_obj(obj: Any) -> str:
+    """Extract reasoning/thinking text from an OpenAI-compatible delta or message.
+
+    Checks ``reasoning_content`` (DeepSeek/xAI/vLLM), ``reasoning`` (OpenRouter),
+    ``thinking`` (Ollama/proxy servers), and ``reasoning_details`` (OpenRouter
+    structured reasoning blocks) in priority order to avoid double-counting.
+    """
+    if obj is None:
+        return ""
+    for field_name in ("reasoning_content", "reasoning", "thinking"):
+        val = get_attr_or_key(obj, field_name, None)
+        if isinstance(val, str) and val:
+            return val
+        if isinstance(val, dict):
+            nested = val.get("text") or val.get("summary") or val.get("thinking")
+            if isinstance(nested, str) and nested:
+                return nested
+    details = get_attr_or_key(obj, "reasoning_details", None)
+    if isinstance(details, (list, tuple)):
+        parts: List[str] = []
+        for item in details:
+            if isinstance(item, str) and item:
+                parts.append(item)
+                continue
+            text = (
+                get_attr_or_key(item, "text", None)
+                or get_attr_or_key(item, "summary", None)
+                or get_attr_or_key(item, "thinking", None)
+            )
+            if isinstance(text, str) and text:
+                parts.append(text)
+        if parts:
+            return "".join(parts)
+    return ""
+
+
 def extract_openai_usage(usage_obj: Any) -> Dict[str, int]:
     """Normalize an OpenAI-compatible usage payload to an integer token dict."""
     if usage_obj is None:
@@ -165,15 +201,14 @@ class OpenAIStreamAccumulator:
         first_choice = choices[0]
         delta = get_attr_or_key(first_choice, "delta", None)
         content = str(get_attr_or_key(delta, "content", "") or "")
-        # reasoning_content is used by DeepSeek/xAI/vLLM; OpenRouter emits `reasoning`.
-        reasoning = get_attr_or_key(delta, "reasoning_content", None)
-        if reasoning is None:
-            reasoning = get_attr_or_key(delta, "reasoning", None)
+        # Support DeepSeek/xAI/vLLM (`reasoning_content`), OpenRouter (`reasoning`
+        # or `reasoning_details`), and Ollama/proxy (`thinking`).
+        reasoning = extract_reasoning_from_obj(delta)
 
         if reasoning:
             if on_token is not None:
                 on_token(f"<think>{reasoning}</think>")
-            self.reasoning_chunks.append(str(reasoning))
+            self.reasoning_chunks.append(reasoning)
 
         if content:
             if on_token is not None:
@@ -244,6 +279,7 @@ __all__ = [
     "apply_reasoning_effort",
     "consume_openai_chat_stream",
     "extract_openai_usage",
+    "extract_reasoning_from_obj",
     "finalize_streamed_tool_calls",
     "get_attr_or_key",
     "supports_reasoning_effort",

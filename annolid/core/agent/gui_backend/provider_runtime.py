@@ -80,6 +80,7 @@ def run_fast_provider_chat(
             max_tokens=320 if include_image else 640,
             timeout_s=timeout_s,
             emit_thinking=emit_thinking,
+            emit_chunk=emit_chunk,
         )
         persist_turn(user_prompt, text)
         emit_final(text, False)
@@ -95,6 +96,7 @@ def run_fast_provider_chat(
             max_tokens=320 if include_image else 640,
             timeout_s=timeout_s,
             emit_thinking=emit_thinking,
+            emit_chunk=emit_chunk,
         )
         persist_turn(user_prompt, text)
         emit_final(text, False)
@@ -111,6 +113,7 @@ def run_fast_provider_chat(
             max_tokens=320 if include_image else 640,
             timeout_s=timeout_s,
             emit_thinking=emit_thinking,
+            emit_chunk=emit_chunk,
         )
         persist_turn(user_prompt, text)
         emit_final(text, False)
@@ -127,6 +130,7 @@ def run_fast_provider_chat(
             max_tokens=320 if include_image else 640,
             timeout_s=max(float(timeout_s or 0.0), 240.0),
             emit_thinking=emit_thinking,
+            emit_chunk=emit_chunk,
         )
         persist_turn(user_prompt, text)
         emit_final(text, False)
@@ -142,6 +146,7 @@ def run_fast_provider_chat(
             max_tokens=320 if include_image else 640,
             timeout_s=timeout_s,
             emit_thinking=emit_thinking,
+            emit_chunk=emit_chunk,
         )
         persist_turn(user_prompt, text)
         emit_final(text, False)
@@ -154,6 +159,7 @@ def run_fast_provider_chat(
             provider_name=provider,
             settings=settings,
             emit_thinking=emit_thinking,
+            emit_chunk=emit_chunk,
         )
         persist_turn(user_prompt, text)
         emit_final(text, False)
@@ -200,6 +206,7 @@ def run_openai_chat(
     timeout_s: Optional[float] = None,
     max_tokens: int = 4096,
     emit_thinking: Optional[Callable[[str], None]] = None,
+    emit_chunk: Optional[Callable[[str], None]] = None,
 ) -> Tuple[str, str]:
     kind = provider_kind(settings, provider_name)
     if kind == "codex_cli":
@@ -214,6 +221,7 @@ def run_openai_chat(
             timeout_s=timeout_s,
             max_tokens=max_tokens,
             emit_thinking=emit_thinking,
+            emit_chunk=emit_chunk,
         )
     if kind == "antigravity_cli":
         return run_antigravity_cli_chat(
@@ -227,6 +235,7 @@ def run_openai_chat(
             timeout_s=max(float(timeout_s or 0.0), 240.0),
             max_tokens=max_tokens,
             emit_thinking=emit_thinking,
+            emit_chunk=emit_chunk,
         )
     if kind == "openai_codex":
         return run_openai_codex_chat(
@@ -239,6 +248,7 @@ def run_openai_chat(
             timeout_s=timeout_s,
             max_tokens=max_tokens,
             emit_thinking=emit_thinking,
+            emit_chunk=emit_chunk,
         )
     if kind == "anthropic":
         return run_anthropic_chat(
@@ -251,6 +261,7 @@ def run_openai_chat(
             timeout_s=timeout_s,
             max_tokens=max_tokens,
             emit_thinking=emit_thinking,
+            emit_chunk=emit_chunk,
         )
     return run_openai_compat_chat(
         prompt=prompt,
@@ -262,6 +273,7 @@ def run_openai_chat(
         timeout_s=timeout_s,
         max_tokens=max_tokens,
         emit_thinking=emit_thinking,
+        emit_chunk=emit_chunk,
     )
 
 
@@ -273,6 +285,7 @@ def run_gemini_provider_chat(
     provider_name: str,
     settings: Dict[str, Any],
     emit_thinking: Optional[Callable[[str], None]] = None,
+    emit_chunk: Optional[Callable[[str], None]] = None,
 ) -> Tuple[str, str]:
     return run_gemini_chat(
         prompt=prompt,
@@ -281,4 +294,5 @@ def run_gemini_provider_chat(
         provider_name=provider_name,
         settings=settings,
         emit_thinking=emit_thinking,
+        emit_chunk=emit_chunk,
     )

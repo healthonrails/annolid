@@ -45,8 +45,14 @@ class AIChatStreamingMixin:
         self._typing_tick += 1
         self._render_progress_in_bubble()
 
-    def _render_progress_in_bubble(self) -> None:
-        if not self.is_streaming_chat:
+    def _should_auto_collapse_thinking(self) -> bool:
+        cb = getattr(self, "keep_thinking_expanded_checkbox", None)
+        if cb is not None and callable(getattr(cb, "isChecked", None)):
+            return not bool(cb.isChecked())
+        return True
+
+    def _render_progress_in_bubble(self, *, force: bool = False) -> None:
+        if not force and not self.is_streaming_chat:
             return
         if self._current_response_bubble is None:
             return
@@ -468,39 +474,27 @@ class AIChatStreamingMixin:
         if not self._chat_bus_timer.isActive():
             self._chat_bus_timer.start()
 
-    def _drain_outbound_bus_messages(self) -> None:
-        processed = 0
-        max_events_per_tick = 64
-        while processed < max_events_per_tick:
-            try:
-                outbound = self._chat_message_bus.outbound.get_nowait()
-            except asyncio.QueueEmpty:
-                self._chat_bus_timer.stop()
-                return
-            processed += 1
-            self.consume_outbound_chat_event(str(outbound.content or ""))
-        if self._chat_message_bus.outbound.qsize() <= 0:
-            self._chat_bus_timer.stop()
-
-    @QtCore.Slot(str)
-    def consume_outbound_chat_event(self, payload_text: str) -> None:
+    def _validate_outbound_chat_event(self, payload_text: str):
         event = decode_outbound_chat_event(payload_text)
         if event is None:
-            return
+            return None
         event_turn_id = str(getattr(event, "turn_id", "") or "").strip()
         active_turn_id = str(getattr(self, "_active_turn_id", "") or "").strip()
         if event_turn_id and active_turn_id and event_turn_id != active_turn_id:
-            return
+            return None
         if event_turn_id and not active_turn_id and not self._chat_task_active:
-            return
+            return None
         dedupe_key = str(getattr(event, "idempotency_key", "") or "").strip()
         if dedupe_key:
             if dedupe_key in self._seen_event_keys:
-                return
+                return None
             self._seen_event_keys[dedupe_key] = time.monotonic()
             self._seen_event_keys.move_to_end(dedupe_key)
             while len(self._seen_event_keys) > int(self._seen_event_key_limit):
                 self._seen_event_keys.popitem(last=False)
+        return event
+
+    def _dispatch_outbound_chat_event(self, event) -> None:
         if event.kind == "chunk":
             self.stream_chat_chunk(event.text)
             return
@@ -522,6 +516,56 @@ class AIChatStreamingMixin:
             turn_status=turn_status,
         )
 
+    def _drain_outbound_bus_messages(self) -> None:
+        processed = 0
+        max_events_per_tick = 64
+        pending_kind = ""
+        pending_parts: List[str] = []
+
+        def _flush_pending() -> None:
+            nonlocal pending_kind
+            if not pending_parts:
+                pending_kind = ""
+                return
+            combined = "".join(pending_parts)
+            pending_parts.clear()
+            kind = pending_kind
+            pending_kind = ""
+            if kind == "thinking":
+                self.stream_chat_thinking(combined)
+            elif kind == "chunk":
+                self.stream_chat_chunk(combined)
+
+        while processed < max_events_per_tick:
+            try:
+                outbound = self._chat_message_bus.outbound.get_nowait()
+            except asyncio.QueueEmpty:
+                _flush_pending()
+                self._chat_bus_timer.stop()
+                return
+            processed += 1
+            event = self._validate_outbound_chat_event(str(outbound.content or ""))
+            if event is None:
+                continue
+            if event.kind in {"thinking", "chunk"}:
+                if pending_kind and pending_kind != event.kind:
+                    _flush_pending()
+                pending_kind = event.kind
+                pending_parts.append(event.text)
+                continue
+            _flush_pending()
+            self._dispatch_outbound_chat_event(event)
+        _flush_pending()
+        if self._chat_message_bus.outbound.qsize() <= 0:
+            self._chat_bus_timer.stop()
+
+    @QtCore.Slot(str)
+    def consume_outbound_chat_event(self, payload_text: str) -> None:
+        event = self._validate_outbound_chat_event(payload_text)
+        if event is None:
+            return
+        self._dispatch_outbound_chat_event(event)
+
     @QtCore.Slot(str)
     def stream_chat_chunk(self, chunk: str) -> None:
         if self._current_response_bubble is None:
@@ -530,8 +574,11 @@ class AIChatStreamingMixin:
         if not self._has_streamed_response_chunk:
             self._has_streamed_response_chunk = True
             bubble.set_text("")
-            # Transition thinking to finished/collapsed once visible answer starts streaming.
-            bubble.finish_thinking(collapse=True)
+        # Transition active thinking to finished (collapsing unless user enabled
+        # keep-thinking-expanded) whenever answer text starts streaming, including
+        # after multi-iteration tool-call reasoning rounds.
+        if not getattr(bubble, "_thinking_finished", True):
+            bubble.finish_thinking(collapse=self._should_auto_collapse_thinking())
         bubble.append_text(chunk)
         safe_single_shot(self, 0, lambda b=bubble: self._reflow_single_bubble(b))
         safe_single_shot(self, 0, self._scroll_to_bottom_if_following)
@@ -546,7 +593,7 @@ class AIChatStreamingMixin:
             parts = []
             self._thinking_stream_parts = parts
         parts.append(delta)
-        self._render_progress_in_bubble()
+        self._render_progress_in_bubble(force=True)
 
     @QtCore.Slot(str)
     def stream_chat_media(self, payload_json: str) -> None:
@@ -622,8 +669,9 @@ class AIChatStreamingMixin:
             )
             self._current_response_bubble = bubble
 
+        collapse_thinking = self._should_auto_collapse_thinking()
         if is_error:
-            self._current_response_bubble.finish_thinking(collapse=True)
+            self._current_response_bubble.finish_thinking(collapse=collapse_thinking)
             if self._has_streamed_response_chunk:
                 current = self._current_response_bubble.text()
                 self._current_response_bubble.set_text((current + "\n" + text).strip())
@@ -635,7 +683,7 @@ class AIChatStreamingMixin:
                 self.status_label.setText("Error")
         elif text:
             self._current_response_bubble.set_text(text)
-            self._current_response_bubble.finish_thinking(collapse=True)
+            self._current_response_bubble.finish_thinking(collapse=collapse_thinking)
             status = str(turn_status or "").strip().lower()
             if status == TURN_STATUS_CANCELLED:
                 self.status_label.setText("Cancelled")
@@ -644,7 +692,7 @@ class AIChatStreamingMixin:
             else:
                 self.status_label.setText("Done")
         else:
-            self._current_response_bubble.finish_thinking(collapse=True)
+            self._current_response_bubble.finish_thinking(collapse=collapse_thinking)
             self.status_label.setText("Done")
 
         self.is_streaming_chat = False
@@ -663,6 +711,7 @@ class AIChatStreamingMixin:
         self._current_response_bubble = None
         self._current_progress_bubble = None
         self._progress_lines = []
+        self._thinking_stream_parts = []
         self._thinking_stream_parts = []
         self._last_final_message_text = text.strip()
         self._last_final_message_is_error = bool(is_error)

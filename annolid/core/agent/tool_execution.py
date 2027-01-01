@@ -848,6 +848,7 @@ def build_default_llm_callable(
                 api_base=base_url or None,
                 default_model=model_name,
                 extra_headers=cfg.params.get("extra_headers"),
+                reasoning_effort=cfg.params.get("reasoning_effort"),
             )
         else:
             try:

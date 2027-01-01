@@ -5,7 +5,6 @@ import sys
 import types
 from types import SimpleNamespace
 from pathlib import Path
-import subprocess
 
 import pytest
 
@@ -1167,33 +1166,40 @@ def test_codex_cli_runner_persists_and_resumes_thread_id(
     monkeypatch.setattr(codex_cli_mod, "_ANNOLID_DIR", tmp_path)
     monkeypatch.setattr(codex_cli_mod, "_CODEX_CLI_SESSION_FILE", session_file)
 
+    import io
+
     calls: list[list[str]] = []
 
-    def _fake_run(cmd, **kwargs):  # noqa: ANN001
-        calls.append(list(cmd))
-        assert kwargs["cwd"] == str(workspace)
-        if "resume" in cmd:
-            assert kwargs["env"]["ANNOLID_AGENT_RUNTIME"] == "acp"
-            assert kwargs["env"]["ANNOLID_SHELL"] == "acp"
-            assert kwargs["env"]["OPENCLAW_SHELL"] == "acp"
-            assert kwargs["env"]["ANNOLID_ACP_SESSION_ID"] == "gui:codex-session"
-        message_path = Path(cmd[cmd.index("--output-last-message") + 1])
-        message_path.write_text("cli reply", encoding="utf-8")
-        if "resume" in cmd:
-            return subprocess.CompletedProcess(
-                cmd,
-                0,
-                stdout='{"type":"turn.started"}\n',
-                stderr="",
+    class _FakePopen:
+        def __init__(self, cmd, **kwargs):  # noqa: ANN001
+            calls.append(list(cmd))
+            assert kwargs["cwd"] == str(workspace)
+            if "resume" in cmd:
+                assert kwargs["env"]["ANNOLID_AGENT_RUNTIME"] == "acp"
+                assert kwargs["env"]["ANNOLID_SHELL"] == "acp"
+                assert kwargs["env"]["OPENCLAW_SHELL"] == "acp"
+                assert kwargs["env"]["ANNOLID_ACP_SESSION_ID"] == "gui:codex-session"
+            message_path = Path(cmd[cmd.index("--output-last-message") + 1])
+            message_path.write_text("cli reply", encoding="utf-8")
+            self.args = list(cmd)
+            self.pid = 99999
+            self.returncode = 0
+            self.stdin = io.StringIO()
+            self.stdout = io.StringIO(
+                '{"type":"turn.started"}\n'
+                if "resume" in cmd
+                else '{"type":"thread.started","thread_id":"thread_123"}\n'
             )
-        return subprocess.CompletedProcess(
-            cmd,
-            0,
-            stdout='{"type":"thread.started","thread_id":"thread_123"}\n',
-            stderr="",
-        )
+            self.stderr = io.StringIO("")
 
-    monkeypatch.setattr(codex_cli_mod.subprocess, "run", _fake_run)
+        def wait(self, timeout=None):  # noqa: ANN001
+            del timeout
+            return self.returncode
+
+        def poll(self):
+            return self.returncode
+
+    monkeypatch.setattr(codex_cli_mod.subprocess, "Popen", _FakePopen)
 
     first = codex_cli_mod._run_codex_cli(
         cli_path="codex",
