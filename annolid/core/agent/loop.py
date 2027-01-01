@@ -172,7 +172,7 @@ class AgentLoop(AgentToolExecutionMixin):
         "or `web_fetch` first, and use MCP browser workflow as fallback: "
         "navigate to a search engine, type the query, snapshot/parse the results, "
         "then continue. For GUI web tasks, prefer `gui_web_run_steps`; "
-        "for visual description of the current web view, prefer `gui_web_describe_view`. "
+        "for visual description of the current web view, prefer `gui_web_describe_view` "
         "before claiming browsing limits. Do not reveal private chain-of-thought."
     )
     _BROWSER_WORKFLOW_TOOL_NAMES = BROWSER_WORKFLOW_TOOL_NAMES
@@ -340,6 +340,10 @@ class AgentLoop(AgentToolExecutionMixin):
         media: Optional[List[str]] = None,
         skill_names: Optional[List[str]] = None,
         on_progress: Optional[ProgressCallback] = None,
+        on_chunk: Optional[Callable[[str], Any]] = None,
+        on_event: Optional[Callable[[Dict[str, Any]], Any]] = None,
+        cancel_event: Optional[Any] = None,
+        routine_recorder: Optional[Any] = None,
         inbound_metadata: Optional[Mapping[str, Any]] = None,
     ) -> AgentLoopResult:
         async with self._mcp_run_guard():
@@ -354,6 +358,10 @@ class AgentLoop(AgentToolExecutionMixin):
                 media=media,
                 skill_names=skill_names,
                 on_progress=on_progress,
+                on_chunk=on_chunk,
+                on_event=on_event,
+                cancel_event=cancel_event,
+                routine_recorder=routine_recorder,
                 inbound_metadata=inbound_metadata,
             )
 
@@ -370,6 +378,10 @@ class AgentLoop(AgentToolExecutionMixin):
         media: Optional[List[str]] = None,
         skill_names: Optional[List[str]] = None,
         on_progress: Optional[ProgressCallback] = None,
+        on_chunk: Optional[Callable[[str], Any]] = None,
+        on_event: Optional[Callable[[Dict[str, Any]], Any]] = None,
+        cancel_event: Optional[Any] = None,
+        routine_recorder: Optional[Any] = None,
         inbound_metadata: Optional[Mapping[str, Any]] = None,
     ) -> AgentLoopResult:
         run_started = time.perf_counter()
@@ -417,9 +429,13 @@ class AgentLoop(AgentToolExecutionMixin):
             self.model,
         )
         with tool_execution_context(exec_ctx):
+            reset_violations = getattr(self._tools, "reset_violation_counts", None)
+            if callable(reset_violations):
+                reset_violations()
             connect_started = time.perf_counter()
             await self._connect_mcp()
             mcp_connect_ms = (time.perf_counter() - connect_started) * 1000.0
+            user_persisted_early = False
             try:
                 build_started = time.perf_counter()
                 user_message_text = str(user_message)
@@ -464,12 +480,23 @@ class AgentLoop(AgentToolExecutionMixin):
                 )
                 repeated_tool_cycles = 0
                 last_tool_cycle_signature: Optional[tuple[str, ...]] = None
+                recent_tool_cycle_signatures: List[tuple[str, ...]] = []
                 last_iteration = 0
                 last_raw_assistant_text = ""
                 empty_final_repair_used = False
                 unknown_tool_recovery_used = False
 
+                def _cancel_requested() -> bool:
+                    if cancel_event is None:
+                        return False
+                    checker = getattr(cancel_event, "is_set", None)
+                    return bool(checker()) if callable(checker) else bool(cancel_event)
+
                 for iteration in range(1, self._max_iterations + 1):
+                    if _cancel_requested():
+                        stopped_reason = "cancelled"
+                        final_content = "Stopped by user."
+                        break
                     last_iteration = iteration
                     iter_token = set_tool_execution_context(
                         exec_ctx.with_iteration(iteration)
@@ -501,6 +528,8 @@ class AgentLoop(AgentToolExecutionMixin):
                         )
                         stream_tracker = StreamTokenProgressTracker(
                             on_progress=on_progress,
+                            on_chunk=on_chunk,
+                            on_event=on_event,
                             dispatch_progress=self._dispatch_progress,
                             background_tasks=self._background_tasks,
                             notify_visualizer=self._notify_swarm_visualizer,
@@ -536,9 +565,15 @@ class AgentLoop(AgentToolExecutionMixin):
                             )
                         finally:
                             stream_tracker.flush()
+                            await stream_tracker.wait_drained()
                             llm_total_ms += (
                                 time.perf_counter() - llm_cycle_started
                             ) * 1000.0
+
+                        if _cancel_requested():
+                            stopped_reason = "cancelled"
+                            final_content = "Stopped by user."
+                            break
 
                         assistant_text, reasoning = apply_reasoning_content(response)
                         last_raw_assistant_text = assistant_text
@@ -584,6 +619,10 @@ class AgentLoop(AgentToolExecutionMixin):
                                 execute_tool_cycle_fn=self._execute_tool_cycle,
                                 repeated_tool_cycles=repeated_tool_cycles,
                                 last_tool_cycle_signature=last_tool_cycle_signature,
+                                recent_tool_cycle_signatures=recent_tool_cycle_signatures,
+                                on_event=on_event,
+                                cancel_event=cancel_event,
+                                routine_recorder=routine_recorder,
                                 logger_obj=self._logger,
                             )
                             if stalled:
@@ -592,6 +631,10 @@ class AgentLoop(AgentToolExecutionMixin):
                                 break
                             tool_exec_total_ms += cycle_exec_ms
                             tool_call_count += cycle_call_count
+                            if _cancel_requested():
+                                stopped_reason = "cancelled"
+                                final_content = "Stopped by user."
+                                break
                             continue
 
                         stripped_visible = self._strip_think(
@@ -676,6 +719,31 @@ class AgentLoop(AgentToolExecutionMixin):
                     finally:
                         reset_tool_execution_context(iter_token)
 
+                if stopped_reason == "cancelled":
+                    if memory_enabled and user_persisted_early and not tool_runs:
+                        from .session_store import rollback_early_user_turn
+
+                        rollback_early_user_turn(
+                            self._memory_store,
+                            session_id=session_id,
+                            user_message_text=user_message_text,
+                            final_text="",
+                            tool_runs=tool_runs,
+                            max_messages=self._history_persist_limit(),
+                            sync_memory_layers=self._sync_memory_layers,
+                            turn_id=turn_id,
+                            logger_obj=self._logger,
+                        )
+                    loop_result = AgentLoopResult(
+                        content=final_content or "Stopped by user.",
+                        messages=messages,
+                        iterations=last_iteration,
+                        tool_runs=tool_runs,
+                        media=messages_media,
+                        stopped_reason="cancelled",
+                    )
+                    return loop_result
+
                 if stopped_reason == "done":
                     stopped_reason = "max_iterations"
                     if not final_content:
@@ -712,6 +780,22 @@ class AgentLoop(AgentToolExecutionMixin):
                     logger_obj=self._logger,
                 )
                 return loop_result
+            except asyncio.CancelledError:
+                if memory_enabled and user_persisted_early and loop_result is None:
+                    from .session_store import rollback_early_user_turn
+
+                    rollback_early_user_turn(
+                        self._memory_store,
+                        session_id=session_id,
+                        user_message_text=user_message_text,
+                        final_text="",
+                        tool_runs=[],
+                        max_messages=self._history_persist_limit(),
+                        sync_memory_layers=self._sync_memory_layers,
+                        turn_id=turn_id,
+                        logger_obj=self._logger,
+                    )
+                raise
             finally:
                 emit_turn_profile_and_snapshot(
                     session_id=session_id,

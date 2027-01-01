@@ -718,6 +718,7 @@ class AgentMetaLearner:
         stale_discarded = 0
         paused_due_activity = False
         consumed_jobs: dict[str, str] = {}
+        batch_generation = current_generation
         for job_key, row, version_token in selected_jobs:
             if self.idle_scheduler_enabled and not force:
                 still_open, still_reason = self._is_idle_window_open()
@@ -733,7 +734,7 @@ class AgentMetaLearner:
                 consumed_jobs[job_key] = version_token
                 continue
             queued_generation = int(row.get("queued_generation") or 0)
-            if queued_generation < current_generation:
+            if queued_generation < batch_generation:
                 stale_discarded += 1
                 row["discarded_at"] = _now_iso()
                 self._append_history_event(
@@ -1163,11 +1164,19 @@ class AgentMetaLearner:
                 if skill_file.exists():
                     return ""
                 skill_dir.mkdir(parents=True, exist_ok=True)
+        from annolid.core.agent.security_redaction import redact_with_vault_secrets
+        from annolid.utils.atomic_io import atomic_write_text
+
+        safe_reason = redact_with_vault_secrets(reason)[:180]
         if not description:
             description = (
                 f"Use when `{tool_name}` repeatedly fails with similar errors. "
                 "Apply a structured diagnose-and-retry flow."
             )
+        safe_description = json.dumps(
+            redact_with_vault_secrets(" ".join(str(description).splitlines())).strip(),
+            ensure_ascii=False,
+        )
         if not content:
             content = (
                 f"## {title}\n\n"
@@ -1175,20 +1184,22 @@ class AgentMetaLearner:
                 "2. Validate path/session/URL preconditions before retrying.\n"
                 "3. Retry once with corrected arguments and reduced scope.\n"
                 "4. If it still fails, summarize the exact root error and propose the next best fallback tool.\n\n"
-                f"Observed failure pattern: `{reason[:180]}`\n\n"
+                f"Observed failure pattern: `{safe_reason}`\n\n"
                 "**Anti-pattern:** repeating identical tool calls without adjusting arguments or preconditions.\n"
             )
-        skill_file.write_text(
+        else:
+            content = redact_with_vault_secrets(content)
+        atomic_write_text(
+            skill_file,
             (
                 "---\n"
-                f"description: {description}\n"
+                f"description: {safe_description}\n"
                 "metadata:\n"
                 "  annolid:\n"
                 "    user_invocable: false\n"
                 "---\n\n"
                 f"{content}"
             ),
-            encoding="utf-8",
         )
         return name
 

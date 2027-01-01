@@ -6,6 +6,10 @@ import re
 from typing import Any
 
 from annolid.core.agent.memory import AgentMemoryStore
+from annolid.core.agent.security_redaction import (
+    detect_secret_categories,
+    redact_with_vault_secrets,
+)
 from annolid.core.agent.utils import get_agent_data_path
 
 from .function_base import FunctionTool
@@ -60,6 +64,21 @@ class MemorySearchTool(FunctionTool):
             top_k=max(1, int(top_k)),
             max_snippet_chars=max(80, int(max_snippet_chars)),
         )
+        if results:
+            try:
+                from annolid.core.agent.dream_memory import DreamMemoryManager
+
+                dream_mgr = DreamMemoryManager(self._memory.workspace)
+                for row in results[:3]:
+                    snippet = str(row.get("snippet") or "").strip()
+                    if snippet:
+                        dream_mgr.record_recall_hit(
+                            query=str(query or ""), snippet=snippet
+                        )
+            except (ImportError, OSError, ValueError, TypeError) as exc:
+                from annolid.utils.logger import logger
+
+                logger.debug("Skipping Dream recall telemetry update: %s", exc)
         return json.dumps(
             {
                 "query": str(query or ""),
@@ -187,6 +206,23 @@ class MemorySetTool(FunctionTool):
                     "path": "memory/MEMORY.md",
                 }
             )
+
+        secret_hits = detect_secret_categories(line)
+        if secret_hits:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "blocked_secret": True,
+                    "secret_categories": secret_hits,
+                    "path": "memory/MEMORY.md",
+                    "error": (
+                        "Refused to store credentials or secrets in persistent memory "
+                        "(Vault-vs-Memory boundary). Store credentials in the Secret Vault "
+                        "using `annolid-run agent-secrets-set` instead."
+                    ),
+                }
+            )
+        line = redact_with_vault_secrets(line)
 
         existing = self._memory.read_long_term().rstrip()
         if key_text and value_text:

@@ -7,7 +7,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set
 
 logger = logging.getLogger(__name__)
 
-_TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,96}$")
+_TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,96}$")
 _TOOL_CALL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _MARKDOWN_FENCE_RE = re.compile(
     r"^\s*```(?:json|JSON)?\s*\n?(.*?)\n?\s*```\s*$",
@@ -231,10 +231,12 @@ def sanitize_tool_call_requests(
         if allowed_names is not None and name not in allowed_names:
             continue
         arguments = normalize_tool_arguments(item.get("arguments"))
-        call_id = sanitize_tool_call_id(item.get("id"), default_index=len(cleaned))
+        raw_id = str(item.get("id") or "").strip()
+        call_id = sanitize_tool_call_id(raw_id, default_index=len(cleaned))
         if dedupe:
+            dedupe_id = call_id if raw_id else ""
             signature = (
-                f"{call_id}:{name}:"
+                f"{dedupe_id}:{name}:"
                 f"{json.dumps(arguments, ensure_ascii=False, sort_keys=True, default=str)}"
             )
             if signature in seen:

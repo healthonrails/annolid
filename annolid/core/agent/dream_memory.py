@@ -14,7 +14,10 @@ import re
 from typing import Any, Dict, List, Optional
 
 
-_STAMP_RE = re.compile(r"^\[(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2})\]\s+")
+from annolid.core.agent.security_redaction import redact_with_vault_secrets
+from annolid.utils.atomic_io import atomic_write_json, atomic_write_text
+
+_STAMP_RE = re.compile(r"^\[(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2})(?::\d{2})?\]\s+")
 _TOKEN_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9_-]{2,}")
 _MANAGED_BLOCK_RE_TEMPLATE = r"(?ms)^## {title} \(managed\)\n.*?(?=^## |\Z)"
 _STOPWORDS = {
@@ -164,33 +167,9 @@ class DreamMemoryManager:
         *,
         max_batch_entries: int = 50,
         initialize_cursor_to_end: bool = True,
+        dry_run: bool = False,
     ) -> DreamRunResult:
-        entries = self._read_history_entries()
-        if not self.cursor_file.exists():
-            initial = len(entries) if initialize_cursor_to_end else 0
-            self._write_cursor(initial)
-            self._write_ingestion_state(
-                {
-                    "cursor": initial,
-                    "history_entries": len(entries),
-                    "updated_at": _now_iso(),
-                    "initialized": True,
-                }
-            )
-            return DreamRunResult(
-                ok=True,
-                did_work=False,
-                status="initialized",
-                message=(
-                    "Dream cursor initialized at end of history."
-                    if initialize_cursor_to_end
-                    else "Dream cursor initialized at beginning of history."
-                ),
-                cursor_start=initial,
-                cursor_end=initial,
-            )
-
-        if not self._acquire_lock():
+        if not dry_run and not self._acquire_lock():
             return DreamRunResult(
                 ok=False,
                 did_work=False,
@@ -199,6 +178,32 @@ class DreamMemoryManager:
             )
 
         try:
+            entries = self._read_history_entries()
+            if not self.cursor_file.exists():
+                initial = len(entries) if initialize_cursor_to_end else 0
+                if not dry_run:
+                    self._write_cursor(initial)
+                    self._write_ingestion_state(
+                        {
+                            "cursor": initial,
+                            "history_entries": len(entries),
+                            "updated_at": _now_iso(),
+                            "initialized": True,
+                        }
+                    )
+                return DreamRunResult(
+                    ok=True,
+                    did_work=False,
+                    status="initialized",
+                    message=(
+                        "Dream cursor initialized at end of history."
+                        if initialize_cursor_to_end
+                        else "Dream cursor initialized at beginning of history."
+                    ),
+                    cursor_start=initial,
+                    cursor_end=initial,
+                )
+
             cursor_start = self._read_cursor()
             cursor_start = max(0, min(cursor_start, len(entries)))
             limit = max(1, int(max_batch_entries))
@@ -215,7 +220,6 @@ class DreamMemoryManager:
 
             cursor_end = cursor_start + len(pending)
             run_id = self._make_run_id(cursor_start=cursor_start, cursor_end=cursor_end)
-            snapshot_dir = self._snapshot_current_state(run_id)
 
             recall_store = self._read_json(
                 self.recall_store_file, default={"items": {}}
@@ -231,6 +235,50 @@ class DreamMemoryManager:
             if not isinstance(phase_signals.get("rem"), dict):
                 phase_signals["rem"] = {}
 
+            if dry_run:
+                _ = self._run_light_phase(
+                    pending=pending,
+                    recall_store=recall_store,
+                    phase_signals=phase_signals,
+                    run_id=run_id,
+                    write_artifacts=False,
+                )
+                rem_result = self._run_rem_phase(
+                    pending=pending,
+                    phase_signals=phase_signals,
+                    run_id=run_id,
+                    write_artifacts=False,
+                )
+                deep_result = self._run_deep_phase(
+                    recall_store=recall_store,
+                    phase_signals=phase_signals,
+                    run_id=run_id,
+                    write_artifacts=False,
+                )
+                promoted_preview = list(deep_result.get("promoted_snippets") or [])
+                preview_lines = (
+                    "\n".join(f"+ {item}" for item in promoted_preview[:10])
+                    if promoted_preview
+                    else "(no new MEMORY.md promotions qualify yet)"
+                )
+                return DreamRunResult(
+                    ok=True,
+                    did_work=False,
+                    status="dry_run",
+                    message=(
+                        f"Dream dry-run: would process {len(pending)} entries "
+                        f"(cursor {cursor_start}->{cursor_end}), "
+                        f"themes={len(rem_result.get('themes') or [])}, "
+                        f"proposed_promotions={deep_result['promoted_count']}.\n"
+                        f"{preview_lines}"
+                    ),
+                    run_id=run_id,
+                    cursor_start=cursor_start,
+                    cursor_end=cursor_end,
+                    processed_entries=len(pending),
+                )
+
+            snapshot_dir = self._snapshot_current_state(run_id)
             light_result = self._run_light_phase(
                 pending=pending,
                 recall_store=recall_store,
@@ -300,7 +348,8 @@ class DreamMemoryManager:
                 processed_entries=len(pending),
             )
         finally:
-            self._release_lock()
+            if not dry_run:
+                self._release_lock()
 
     def format_status(self) -> str:
         cursor = self._read_cursor()
@@ -324,10 +373,11 @@ class DreamMemoryManager:
     def format_help() -> str:
         return (
             "## Dreaming Help\n\n"
-            "- `/dream` or `/dreaming run`: execute one dreaming sweep.\n"
-            "- `/dream-log [run_id]`: inspect latest or selected run metadata.\n"
-            "- `/dream-restore [run_id]`: list runs or restore snapshot.\n"
-            "- `/dreaming status`: show cursor/phase status."
+            "- `/dream` or `/dream run`: execute one dreaming sweep (`light -> REM -> deep`).\n"
+            "- `/dream dry-run`: preview candidate promotions to `MEMORY.md` without writing.\n"
+            "- `/dream status` or `/dreaming status`: show cursor/phase status.\n"
+            "- `/dream log [run_id]` or `/dream-log [run_id]`: inspect latest or selected run.\n"
+            "- `/dream restore [run_id]` or `/dream-restore [run_id]`: list runs or restore snapshot."
         )
 
     def list_runs(self, *, limit: int = 20) -> List[Dict[str, Any]]:
@@ -450,6 +500,59 @@ class DreamMemoryManager:
         )
         return "\n".join(lines)
 
+    def record_recall_hit(self, *, query: str, snippet: str) -> None:
+        """Record a real memory_search recall hit to strengthen Deep Sleep promotion signals."""
+        clean_snippet = redact_with_vault_secrets(str(snippet or "").strip()).strip()
+        clean_query = (
+            redact_with_vault_secrets(str(query or "").strip()).strip().lower()
+        )
+        if not clean_snippet or not clean_query:
+            return
+        first_line = next(
+            (ln.strip() for ln in clean_snippet.splitlines() if ln.strip()), ""
+        )
+        normalized = self._normalize_memory_line(first_line) or first_line
+        if not normalized:
+            return
+        candidate_id = hashlib.sha1(
+            normalized.lower().encode("utf-8"), usedforsecurity=False
+        ).hexdigest()[:16]
+        recall_store = self._read_json(self.recall_store_file, default={"items": {}})
+        items = recall_store.setdefault("items", {})
+        if not isinstance(items, dict):
+            items = {}
+            recall_store["items"] = items
+        now_stamp = _now_iso()
+        day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        record = items.get(candidate_id)
+        if not isinstance(record, dict):
+            record = {
+                "id": candidate_id,
+                "snippet": normalized,
+                "first_seen": now_stamp,
+                "last_seen": now_stamp,
+                "recall_count": 0,
+                "unique_queries": [],
+                "days": [],
+                "token_count": len(_tokenize(normalized)),
+                "relevance_sum": 0.0,
+            }
+        record["last_seen"] = now_stamp
+        record["recall_count"] = int(record.get("recall_count", 0)) + 1
+        u_queries = list(record.get("unique_queries") or [])
+        if clean_query not in u_queries:
+            u_queries.append(clean_query)
+        record["unique_queries"] = u_queries[-50:]
+        days = list(record.get("days") or [])
+        if day not in days:
+            days.append(day)
+        record["days"] = sorted(days)[-90:]
+        record["relevance_sum"] = float(record.get("relevance_sum", 0.0)) + min(
+            1.0, 0.5 + 0.5 * self._concept_richness(normalized)
+        )
+        items[candidate_id] = record
+        self._write_json(self.recall_store_file, recall_store)
+
     def _run_light_phase(
         self,
         *,
@@ -457,11 +560,12 @@ class DreamMemoryManager:
         recall_store: Dict[str, Any],
         phase_signals: Dict[str, Any],
         run_id: str,
+        write_artifacts: bool = True,
     ) -> Dict[str, Any]:
         items = recall_store["items"]
         staged: List[Dict[str, Any]] = []
         for entry in pending:
-            normalized = entry.text.strip()
+            normalized = redact_with_vault_secrets(entry.text.strip()).strip()
             if not normalized:
                 continue
             candidate_id = hashlib.sha1(
@@ -516,11 +620,12 @@ class DreamMemoryManager:
                 + 1,
             }
 
-        self._write_managed_block(
-            self.dreams_file,
-            "Light Sleep",
-            self._render_light_block(run_id=run_id, staged=staged),
-        )
+        if write_artifacts:
+            self._write_managed_block(
+                self.dreams_file,
+                "Light Sleep",
+                self._render_light_block(run_id=run_id, staged=staged),
+            )
         return {
             "staged_count": len(staged),
             "candidate_ids": [row["id"] for row in staged[:20]],
@@ -532,6 +637,7 @@ class DreamMemoryManager:
         pending: List[HistoryEntry],
         phase_signals: Dict[str, Any],
         run_id: str,
+        write_artifacts: bool = True,
     ) -> Dict[str, Any]:
         token_counts: Dict[str, int] = {}
         for entry in pending:
@@ -548,7 +654,7 @@ class DreamMemoryManager:
         touched_candidates: set[str] = set()
         for entry in pending:
             candidate_id = hashlib.sha1(
-                entry.text.strip().lower().encode("utf-8"),
+                redact_with_vault_secrets(entry.text.strip()).lower().encode("utf-8"),
                 usedforsecurity=False,
             ).hexdigest()[:16]
             touched_candidates.add(candidate_id)
@@ -559,11 +665,12 @@ class DreamMemoryManager:
                 + 1,
             }
 
-        self._write_managed_block(
-            self.dreams_file,
-            "REM Sleep",
-            self._render_rem_block(run_id=run_id, themes=themes),
-        )
+        if write_artifacts:
+            self._write_managed_block(
+                self.dreams_file,
+                "REM Sleep",
+                self._render_rem_block(run_id=run_id, themes=themes),
+            )
         return {
             "theme_count": len(themes),
             "themes": themes,
@@ -576,6 +683,7 @@ class DreamMemoryManager:
         recall_store: Dict[str, Any],
         phase_signals: Dict[str, Any],
         run_id: str,
+        write_artifacts: bool = True,
     ) -> Dict[str, Any]:
         items = recall_store.get("items") if isinstance(recall_store, dict) else {}
         if not isinstance(items, dict):
@@ -597,7 +705,9 @@ class DreamMemoryManager:
         for candidate_id, record in items.items():
             if not isinstance(record, dict):
                 continue
-            snippet = str(record.get("snippet") or "").strip()
+            snippet = redact_with_vault_secrets(
+                str(record.get("snippet") or "").strip()
+            ).strip()
             if not snippet:
                 continue
             recall_count = max(0, int(record.get("recall_count", 0)))
@@ -662,25 +772,27 @@ class DreamMemoryManager:
                 continue
             promoted.append(row)
 
-        if promoted:
-            self._append_memory_entries([row["snippet"] for row in promoted])
-            self._write_phase_report(
-                "deep", run_id=run_id, promoted=promoted, ranked=ranked
-            )
+        if write_artifacts:
+            if promoted:
+                self._append_memory_entries([row["snippet"] for row in promoted])
+                self._write_phase_report(
+                    "deep", run_id=run_id, promoted=promoted, ranked=ranked
+                )
 
-        self._write_managed_block(
-            self.dreams_file,
-            "Deep Sleep",
-            self._render_deep_block(
-                run_id=run_id,
-                promoted=promoted,
-                top_ranked=ranked[:8],
-            ),
-        )
+            self._write_managed_block(
+                self.dreams_file,
+                "Deep Sleep",
+                self._render_deep_block(
+                    run_id=run_id,
+                    promoted=promoted,
+                    top_ranked=ranked[:8],
+                ),
+            )
         return {
             "promoted_count": len(promoted),
             "candidate_count": len(ranked),
             "promoted_ids": [str(row["id"]) for row in promoted[:20]],
+            "promoted_snippets": [str(row["snippet"]) for row in promoted[:20]],
             "thresholds": {
                 "min_score": _MIN_DEEP_SCORE,
                 "min_recall_count": _MIN_RECALL_COUNT,
@@ -836,16 +948,17 @@ class DreamMemoryManager:
     def _write_managed_block(self, path: Path, title: str, body: str) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         header = f"## {title} (managed)\n"
-        managed = header + body.strip() + "\n"
+        managed = redact_with_vault_secrets(header + body.strip() + "\n")
         text = path.read_text(encoding="utf-8") if path.exists() else ""
 
         pattern = re.compile(_MANAGED_BLOCK_RE_TEMPLATE.format(title=re.escape(title)))
         if pattern.search(text):
-            updated = pattern.sub(managed, text, count=1)
+            # Use lambda replacement so backslashes (LaTeX, Windows paths) never trigger re.error.
+            updated = pattern.sub(lambda _m: managed, text, count=1)
         else:
             prefix = text.rstrip()
             updated = (prefix + "\n\n" + managed).strip() + "\n"
-        path.write_text(updated, encoding="utf-8")
+        atomic_write_text(path, updated)
 
     def _render_light_block(self, *, run_id: str, staged: List[Dict[str, Any]]) -> str:
         lines = [
@@ -920,7 +1033,9 @@ class DreamMemoryManager:
             lines.append(f"- score={float(row['score']):.3f} {row['snippet']}")
         if not promoted:
             lines.append("- (none)")
-        target.write_text("\n".join(lines).strip() + "\n", encoding="utf-8")
+        atomic_write_text(
+            target, redact_with_vault_secrets("\n".join(lines).strip() + "\n")
+        )
 
     def _read_memory_lines(self) -> set[str]:
         if not self.memory_file.exists():
@@ -950,16 +1065,20 @@ class DreamMemoryManager:
                 continue
             seen_batch.add(normalized)
             unique_snippets.append(normalized)
-        lines = [f"- [{stamp}] {snippet}" for snippet in unique_snippets]
+        lines = [
+            f"- [{stamp}] {redact_with_vault_secrets(snippet)}"
+            for snippet in unique_snippets
+        ]
         if not lines:
             return
         if self.memory_file.exists():
             body = self.memory_file.read_text(encoding="utf-8").rstrip()
             merged = (body + "\n" + "\n".join(lines)).strip() + "\n"
-            self.memory_file.write_text(merged, encoding="utf-8")
+            atomic_write_text(self.memory_file, merged)
             return
-        self.memory_file.write_text(
-            "# Memory\n\n" + "\n".join(lines) + "\n", encoding="utf-8"
+        atomic_write_text(
+            self.memory_file,
+            "# Memory\n\n" + "\n".join(lines) + "\n",
         )
 
     def _write_ingestion_state(self, state: Dict[str, Any]) -> None:
@@ -1031,10 +1150,7 @@ class DreamMemoryManager:
 
     @staticmethod
     def _write_json(path: Path, payload: Dict[str, Any]) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-        )
+        atomic_write_json(path, payload, indent=2)
 
     def _acquire_lock(self) -> bool:
         now = datetime.now(timezone.utc)
@@ -1049,7 +1165,12 @@ class DreamMemoryManager:
             return self._try_create_lock(payload)
 
         try:
-            existing = json.loads(self.lock_file.read_text(encoding="utf-8"))
+            raw_text = self.lock_file.read_text(encoding="utf-8")
+            if not raw_text.strip():
+                age_s = max(0.0, now.timestamp() - self.lock_file.stat().st_mtime)
+                if age_s < 5.0:
+                    return False
+            existing = json.loads(raw_text)
             ts = _parse_iso(str(existing.get("acquired_at") or ""))
             if ts is not None:
                 if ts.tzinfo is None:
@@ -1058,16 +1179,29 @@ class DreamMemoryManager:
                 if age < 3600:
                     return False
         except (OSError, json.JSONDecodeError):
-            pass
+            try:
+                age_s = max(0.0, now.timestamp() - self.lock_file.stat().st_mtime)
+                if age_s < 5.0:
+                    return False
+            except OSError:
+                return False
 
         with contextlib.suppress(OSError):
             self.lock_file.unlink()
         return self._try_create_lock(payload)
 
     def _release_lock(self) -> None:
-        if self.lock_file.exists():
-            with contextlib.suppress(OSError):
-                self.lock_file.unlink()
+        if not self.lock_file.exists():
+            return
+        try:
+            existing = json.loads(self.lock_file.read_text(encoding="utf-8"))
+            owner_pid = int(existing.get("pid") or 0)
+            if owner_pid and owner_pid != int(os.getpid()):
+                return
+        except (OSError, json.JSONDecodeError, ValueError, TypeError):
+            pass
+        with contextlib.suppress(OSError):
+            self.lock_file.unlink()
 
     @staticmethod
     def _normalize_memory_line(text: str) -> str:

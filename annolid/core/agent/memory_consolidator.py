@@ -289,25 +289,42 @@ class SessionMemoryConsolidator:
         return strip_think_blocks(text)
 
     def remember(self, session_id: str, key: str, value: str) -> None:
-        self._store().set_fact(session_id, key, value)
+        from annolid.core.agent.security_redaction import (
+            contains_secret,
+            redact_with_vault_secrets,
+        )
+
+        key_text = str(key or "").strip()
+        val_text = str(value or "").strip()
+        raw_entry = f"{key_text}: {val_text}".strip()
+        if contains_secret(raw_entry):
+            val_text = redact_with_vault_secrets(val_text)
+        else:
+            val_text = redact_with_vault_secrets(val_text)
+        self._store().set_fact(session_id, key_text, val_text)
         workspace = self._workspace()
         if not workspace:
             return
         try:
             memory = AgentMemoryStore(Path(workspace))
             existing = memory.read_long_term().rstrip()
-            entry = f"- {str(key).strip()}: {str(value).strip()}".strip()
+            entry = f"- {key_text}: {val_text}".strip()
             if not entry or entry == "- :":
                 return
             if existing:
                 memory.write_long_term(existing + "\n" + entry + "\n")
             else:
                 memory.write_long_term(entry + "\n")
-        except Exception:
-            # Best-effort long-term persistence should not break the turn flow.
+        except OSError as exc:
+            self._logger.debug("Best-effort long-term memory write failed: %s", exc)
             return
 
     def persist_long_term_memory_note_from_user_text(self, text: str) -> None:
+        from annolid.core.agent.security_redaction import (
+            contains_secret,
+            redact_with_vault_secrets,
+        )
+
         workspace = self._workspace()
         if not workspace:
             return
@@ -317,7 +334,15 @@ class SessionMemoryConsolidator:
         note = str(match.group(1) or "").strip()
         if not note:
             return
-        line = f"- {note}"
+        if contains_secret(note):
+            self._logger.warning(
+                "Skipped auto-persisting user memory note because it matched secret patterns (use Secret Vault instead)."
+            )
+            return
+        scrubbed_note = redact_with_vault_secrets(note).strip()
+        if not scrubbed_note:
+            return
+        line = f"- {scrubbed_note}"
         try:
             memory = AgentMemoryStore(Path(workspace))
             existing = memory.read_long_term().rstrip()
@@ -328,7 +353,8 @@ class SessionMemoryConsolidator:
                 memory.write_long_term(existing + "\n" + line + "\n")
             else:
                 memory.write_long_term(line + "\n")
-        except Exception:
+        except OSError as exc:
+            self._logger.debug("Best-effort memory note persistence failed: %s", exc)
             return
 
     def history_persist_limit(self) -> int:

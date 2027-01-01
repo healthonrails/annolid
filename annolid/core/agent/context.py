@@ -34,6 +34,7 @@ class AgentContextBuilder:
         self.memory = AgentMemoryStore(self.workspace)
         self.skills = AgentSkillsLoader(self.workspace)
         self._bootstrap_cache: Optional[str] = None
+        self._bootstrap_cache_sig: Optional[tuple[tuple[str, int, int], ...]] = None
         self._system_prompt_max_chars = self._read_int_env(
             "ANNOLID_AGENT_SYSTEM_PROMPT_MAX_CHARS",
             self.DEFAULT_SYSTEM_PROMPT_MAX_CHARS,
@@ -97,7 +98,12 @@ class AgentContextBuilder:
         if bootstrap:
             section_map["bootstrap"] = bootstrap
         if memory_context:
-            section_map["memory"] = f"# Memory\n\n{memory_context}"
+            section_map["memory"] = (
+                "# Memory\n\n"
+                "_Priority: live user prompt > active session > workspace files > MEMORY.md > dreamed notes. "
+                "Never store secrets in memory; use the Secret Vault._\n\n"
+                f"{memory_context}"
+            )
         if always_content:
             section_map["active_skills"] = f"# Active Skills\n\n{always_content}"
         if requested_content:
@@ -227,8 +233,23 @@ class AgentContextBuilder:
             "unresolved choice.\n"
         )
 
+    def _bootstrap_signature(self) -> tuple[tuple[str, int, int], ...]:
+        sig: list[tuple[str, int, int]] = []
+        for filename in self.BOOTSTRAP_FILES:
+            p = self.workspace / filename
+            try:
+                st = p.stat()
+                sig.append((filename, int(st.st_mtime_ns), int(st.st_size)))
+            except OSError:
+                sig.append((filename, -1, -1))
+        return tuple(sig)
+
     def _load_bootstrap_files(self) -> str:
-        if self._bootstrap_cache is not None:
+        current_sig = self._bootstrap_signature()
+        if (
+            self._bootstrap_cache is not None
+            and self._bootstrap_cache_sig == current_sig
+        ):
             return self._bootstrap_cache
         parts: List[str] = []
         for filename in self.BOOTSTRAP_FILES:
@@ -241,7 +262,10 @@ class AgentContextBuilder:
             )
             parts.append(f"## {filename}\n\n{content}")
         self._bootstrap_cache = "\n\n".join(parts)
+        self._bootstrap_cache_sig = self._bootstrap_signature()
         return self._bootstrap_cache
+
+    _MAX_INLINE_MEDIA_BYTES: ClassVar[int] = 20 * 1024 * 1024
 
     def _build_user_content(
         self, text: str, media: Optional[List[str]]
@@ -253,6 +277,17 @@ class AgentContextBuilder:
             p = Path(path)
             mime, _ = mimetypes.guess_type(path)
             if not p.is_file() or not mime or not mime.startswith("image/"):
+                continue
+            try:
+                size = p.stat().st_size
+            except OSError:
+                continue
+            if size > self._MAX_INLINE_MEDIA_BYTES:
+                logger.warning(
+                    "Skipping inline media attachment exceeding 20 MiB limit: %s (%d bytes)",
+                    p.name,
+                    size,
+                )
                 continue
             b64 = base64.b64encode(p.read_bytes()).decode("utf-8")
             images.append(

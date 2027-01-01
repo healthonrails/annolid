@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from datetime import datetime
 
+from annolid.core.agent.security_redaction import redact_with_vault_secrets
+
 from .store import WorkspaceMemoryStore
 
 
@@ -12,7 +14,7 @@ def build_pre_compaction_flush_entry(
     archive_len: int,
     max_chars: int = 6000,
 ) -> str:
-    text = str(transcript or "").strip()
+    text = redact_with_vault_secrets(str(transcript or "").strip()).strip()
     if not text:
         return ""
     limited = text[: max(256, int(max_chars))].rstrip()

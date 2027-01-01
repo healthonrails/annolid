@@ -14,7 +14,7 @@ def run_chat_dream_action(*, action: str = "run", run_id: str = "") -> Dict[str,
     manager = DreamMemoryManager(workspace)
     normalized_action = str(action or "run").strip().lower()
 
-    if normalized_action == "run":
+    if normalized_action in {"run", "dry_run", "dry-run"}:
         cfg = load_config()
         dream_cfg = getattr(getattr(cfg, "agents", None), "defaults", None)
         dream_cfg = getattr(dream_cfg, "dream", None)
@@ -27,6 +27,7 @@ def run_chat_dream_action(*, action: str = "run", run_id: str = "") -> Dict[str,
         result = manager.run(
             max_batch_entries=max_batch_entries,
             initialize_cursor_to_end=initialize_cursor_to_end,
+            dry_run=(normalized_action in {"dry_run", "dry-run"}),
         )
         return {
             "ok": bool(result.ok),

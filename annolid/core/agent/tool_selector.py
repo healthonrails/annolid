@@ -679,13 +679,21 @@ def select_relevant_tool_definitions(
     if not user_tokens:
         return [dict(t) for t in default_tool_definitions]
 
-    # Use recent interaction context to improve follow-up turns.
+    # Use bounded recent interaction context so huge raw tool dumps do not pollute intent flags.
     tail_text_parts: List[str] = []
+    assistant_tail_parts: List[str] = []
     for msg in messages[-6:]:
         role = str(msg.get("role") or "")
-        if role in {"assistant", "tool"}:
-            tail_text_parts.append(str(msg.get("content") or ""))
+        if role == "assistant":
+            snippet = str(msg.get("content") or "")[:400]
+            tail_text_parts.append(snippet)
+            assistant_tail_parts.append(snippet)
+        elif role == "tool":
+            tail_text_parts.append(str(msg.get("content") or "")[:240])
     tail_tokens = tokenize_text(" ".join(tail_text_parts))
+    intent_tokens = list(
+        dict.fromkeys([*user_tokens, *tokenize_text(" ".join(assistant_tail_parts))])
+    )
     query_tokens = list(dict.fromkeys([*user_tokens, *tail_tokens]))
     exact_mentions = set(user_tokens)
     recent_tools = _extract_recent_tool_names(messages)
@@ -695,24 +703,24 @@ def select_relevant_tool_definitions(
 
     scored: List[tuple[int, Dict[str, Any]]] = []
     entries = list(tool_index) or compile_tool_index(tools)
-    sim2real_intent = _has_sim2real_intent(query_tokens)
-    delegation_intent = _has_delegation_intent(query_tokens)
-    web_intent = bool(WEB_INTENT_TOKENS.intersection(query_tokens))
-    if sim2real_intent and not _EXPLICIT_WEB_INTENT_TOKENS.intersection(query_tokens):
+    sim2real_intent = _has_sim2real_intent(intent_tokens)
+    delegation_intent = _has_delegation_intent(intent_tokens)
+    web_intent = bool(WEB_INTENT_TOKENS.intersection(intent_tokens))
+    if sim2real_intent and not _EXPLICIT_WEB_INTENT_TOKENS.intersection(intent_tokens):
         # Do not let "3d" in a 3D mouse simulation/training request trigger web-browser priority.
         web_intent = False
     if delegation_intent and not (
-        set(LIVE_WEB_INTENT_TOKENS).intersection(query_tokens)
+        set(LIVE_WEB_INTENT_TOKENS).intersection(intent_tokens)
         or {"web", "website", "url", "browser", "online", "internet"}.intersection(
-            query_tokens
+            intent_tokens
         )
     ):
         # Do not let generic "search" in a delegation prompt pull browser tools ahead of delegate_to_agent.
         web_intent = False
-    fast_web_data_intent = has_fast_web_data_intent(query_tokens)
-    weather_intent = bool(WEATHER_INTENT_TOKENS.intersection(query_tokens))
-    vcs_intent = bool(VCS_INTENT_TOKENS.intersection(query_tokens))
-    analytics_intent = bool(ANALYTICS_INTENT_TOKENS.intersection(query_tokens))
+    fast_web_data_intent = has_fast_web_data_intent(intent_tokens)
+    weather_intent = bool(WEATHER_INTENT_TOKENS.intersection(user_tokens))
+    vcs_intent = bool(VCS_INTENT_TOKENS.intersection(intent_tokens))
+    analytics_intent = bool(ANALYTICS_INTENT_TOKENS.intersection(intent_tokens))
 
     for entry in entries:
         score = score_tool_schema(
@@ -769,65 +777,67 @@ def select_relevant_tool_definitions(
     configured_cap = resolve_max_selected_tools(max_selected_tools)
     max_tools = min(configured_cap, max(3, len(scored)))
     selected = [schema for _, schema in scored[:max_tools]]
-    selected_names = {
-        str((schema.get("function") or {}).get("name") or "") for schema in selected
-    }
+
+    def _schema_name(schema: Mapping[str, Any]) -> str:
+        return str((schema.get("function") or {}).get("name") or "")
+
+    def _inject_protected_tool(
+        target_name: str,
+        *,
+        protected: set[str],
+        prefer_front: bool = False,
+        allow_replace: bool = True,
+    ) -> None:
+        current_names = {_schema_name(s).lower() for s in selected}
+        if target_name.lower() in current_names:
+            protected.add(target_name.lower())
+            return
+        candidate_schema = next(
+            (s for s in tools if _schema_name(s).lower() == target_name.lower()),
+            None,
+        )
+        if candidate_schema is None:
+            return
+        if len(selected) < max_tools:
+            if prefer_front:
+                selected.insert(0, candidate_schema)
+            else:
+                selected.append(candidate_schema)
+            protected.add(target_name.lower())
+            return
+        if not allow_replace or not selected:
+            return
+        for replace_idx in range(len(selected) - 1, -1, -1):
+            if _schema_name(selected[replace_idx]).lower() not in protected:
+                selected[replace_idx] = candidate_schema
+                protected.add(target_name.lower())
+                return
+
+    protected_slots: set[str] = set()
     has_read_file = (
         "read_file" in registered_tool_names
         if registered_tool_names is not None
-        else any(
-            str((schema.get("function") or {}).get("name") or "") == "read_file"
-            for schema in tools
-        )
+        else any(_schema_name(schema) == "read_file" for schema in tools)
     )
-    if has_read_file and "read_file" not in selected_names:
-        read_file_schema = next(
-            (
-                schema
-                for schema in tools
-                if str((schema.get("function") or {}).get("name") or "") == "read_file"
-            ),
-            None,
+    if has_read_file:
+        _inject_protected_tool(
+            "read_file",
+            protected=protected_slots,
+            allow_replace=weather_intent,
         )
-        if read_file_schema is not None:
-            if weather_intent and selected:
-                selected[-1] = read_file_schema
-                selected_names.add("read_file")
-            elif len(selected) < max_tools:
-                selected.append(read_file_schema)
-                selected_names.add("read_file")
-    if delegation_intent and "delegate_to_agent" not in selected_names:
-        delegate_schema = next(
-            (
-                schema
-                for schema in tools
-                if str((schema.get("function") or {}).get("name") or "")
-                == "delegate_to_agent"
-            ),
-            None,
+    if delegation_intent:
+        _inject_protected_tool(
+            "delegate_to_agent",
+            protected=protected_slots,
+            prefer_front=True,
         )
-        if delegate_schema is not None:
-            if len(selected) < max_tools:
-                selected.insert(0, delegate_schema)
-            elif selected:
-                selected[-1] = delegate_schema
-            selected_names.add("delegate_to_agent")
-    if sim2real_intent and "sim2real_workflow" not in selected_names:
-        sim2real_schema = next(
-            (
-                schema
-                for schema in tools
-                if str((schema.get("function") or {}).get("name") or "")
-                == "sim2real_workflow"
-            ),
-            None,
+    if sim2real_intent:
+        _inject_protected_tool(
+            "sim2real_workflow",
+            protected=protected_slots,
+            prefer_front=True,
         )
-        if sim2real_schema is not None:
-            if len(selected) < max_tools:
-                selected.insert(0, sim2real_schema)
-            elif selected:
-                selected[-1] = sim2real_schema
-            selected_names.add("sim2real_workflow")
+    selected_names = {_schema_name(schema) for schema in selected}
     if vcs_intent:
         tool_by_name = {
             str((schema.get("function") or {}).get("name") or ""): schema

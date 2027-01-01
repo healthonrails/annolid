@@ -29,6 +29,13 @@ from annolid.utils.logger import logger
 
 from .observability import emit_governance_event
 from .session_store import AgentToolRun
+from .stream_progress import (
+    StreamTokenProgressTracker,
+    ThinkTagStreamParser,
+    apply_reasoning_content,
+    extract_think_tags,
+    strip_think_tags,
+)
 from .tool_call_utils import (
     extract_tool_calls_from_response,
     normalize_tool_arguments,
@@ -148,105 +155,63 @@ def tool_execution_context(
         reset_tool_execution_context(ctx_token)
 
 
-class ThinkTagStreamParser:
-    """Incremental parser for `<think>...</think>` tags split across arbitrary chunks."""
+_POLLING_EXEMPT_TOOL_NAMES = frozenset(
+    {
+        "coding_session_poll",
+        "gui_get_realtime_status",
+        "list_tasks",
+        "get_task_result",
+    }
+)
 
-    _OPEN_TAG = "<think>"
-    _CLOSE_TAG = "</think>"
 
-    def __init__(self) -> None:
-        self._in_think = False
-        self._pending = ""
-        self._thought_chunks: List[str] = []
-        self._output_chunks: List[str] = []
-
-    @property
-    def thought_text(self) -> str:
-        return "".join(self._thought_chunks)
-
-    @property
-    def output_text(self) -> str:
-        return "".join(self._output_chunks)
-
-    @staticmethod
-    def _trailing_partial_tag_len(text: str, tag: str) -> int:
-        max_len = min(len(text), len(tag) - 1)
-        for length in range(max_len, 0, -1):
-            if text.endswith(tag[:length]):
-                return length
-        return 0
-
-    def feed(self, chunk: str) -> Tuple[str, str]:
-        raw = str(chunk or "")
-        if not raw:
-            return "", ""
-        buf = self._pending + raw
-        self._pending = ""
-        thought_delta: List[str] = []
-        output_delta: List[str] = []
-
-        while buf:
-            target = self._CLOSE_TAG if self._in_think else self._OPEN_TAG
-            idx = buf.find(target)
-            if idx >= 0:
-                prefix = buf[:idx]
-                if prefix:
-                    if self._in_think:
-                        self._thought_chunks.append(prefix)
-                        thought_delta.append(prefix)
-                    else:
-                        self._output_chunks.append(prefix)
-                        output_delta.append(prefix)
-                buf = buf[idx + len(target) :]
-                self._in_think = not self._in_think
+def _is_polling_tool_cycle(tool_calls: Sequence[Mapping[str, Any]]) -> bool:
+    """Return True when every call in a cycle is a legitimate polling status check."""
+    if not tool_calls:
+        return False
+    for call in tool_calls:
+        name = str(call.get("name") or "").strip().lower()
+        if name in _POLLING_EXEMPT_TOOL_NAMES:
+            continue
+        if name == "exec_process":
+            args = call.get("arguments")
+            action = (
+                str(args.get("action") or "").strip().lower()
+                if isinstance(args, Mapping)
+                else ""
+            )
+            if action in {"poll", "status", "log", "list"}:
                 continue
-
-            partial_len = self._trailing_partial_tag_len(buf, target)
-            if partial_len:
-                emit = buf[:-partial_len]
-                self._pending = buf[-partial_len:]
-            else:
-                emit = buf
-            if emit:
-                if self._in_think:
-                    self._thought_chunks.append(emit)
-                    thought_delta.append(emit)
-                else:
-                    self._output_chunks.append(emit)
-                    output_delta.append(emit)
-            break
-
-        return "".join(thought_delta), "".join(output_delta)
-
-    def flush(self) -> Tuple[str, str]:
-        if not self._pending:
-            return "", ""
-        leftover = self._pending
-        self._pending = ""
-        if self._in_think:
-            self._thought_chunks.append(leftover)
-            return leftover, ""
-        self._output_chunks.append(leftover)
-        return "", leftover
+        return False
+    return True
 
 
-def strip_think_tags(text: str | None) -> str:
-    """Remove ``<think>...</think>`` sections from model content."""
-    raw = str(text or "")
-    if not raw:
-        return ""
-    return re.sub(r"<think>[\s\S]*?</think>", "", raw).strip()
+def _is_cancel_requested(cancel_event: Any) -> bool:
+    if cancel_event is None:
+        return False
+    is_set = getattr(cancel_event, "is_set", None)
+    if callable(is_set):
+        try:
+            return bool(is_set())
+        except Exception:
+            return False
+    return bool(cancel_event)
 
 
-def extract_think_tags(text: str | None) -> str:
-    """Return concatenated ``<think>...</think>`` content when present."""
-    raw = str(text or "")
-    if not raw:
-        return ""
-    blocks = re.findall(r"<think>([\s\S]*?)</think>", raw)
-    if not blocks:
-        return ""
-    return "\n".join(str(block or "").strip() for block in blocks if block).strip()
+async def _emit_structured_event(
+    on_event: Optional[Callable[[Dict[str, Any]], Any]],
+    payload: Dict[str, Any],
+    *,
+    logger_obj: Any = logger,
+) -> None:
+    if on_event is None:
+        return
+    try:
+        outcome = on_event(payload)
+        if inspect.isawaitable(outcome):
+            await outcome
+    except Exception as exc:
+        logger_obj.debug("on_event callback failed: %s", exc)
 
 
 def format_tool_hint(tool_calls: Sequence[Mapping[str, Any]]) -> str:
@@ -425,11 +390,26 @@ async def run_single_tool_call(
     high_risk_block_reason_fn: Callable[..., str],
     tool_approval_callback: Optional[Callable[[str, Dict[str, Any], str], Any]],
     tool_timeout_seconds: Optional[float],
+    on_event: Optional[Callable[[Dict[str, Any]], Any]] = None,
+    cancel_event: Optional[Any] = None,
     logger_obj: Any = logger,
 ) -> Tuple[str, float, bool]:
     """Execute one tool call after permission, high-risk, approval, and timeout checks."""
     tool_started = time.perf_counter()
     block_reason = ""
+    if _is_cancel_requested(cancel_event):
+        return "Error: Cancelled by user.", 0.0, False
+    await _emit_structured_event(
+        on_event,
+        {
+            "type": "tool_call_start",
+            "iteration": iteration,
+            "tool": name,
+            "canonical_tool": canonical_name,
+            "args": dict(args),
+        },
+        logger_obj=logger_obj,
+    )
     try:
         if tool_permission_context is not None and (
             tool_permission_context.blocks(canonical_name)
@@ -450,13 +430,18 @@ async def run_single_tool_call(
                     risk_reason = f"Execute destructive tool '{canonical_name}'"
             if risk_reason:
                 approved = False
+                deny_note = ""
                 try:
                     decision = tool_approval_callback(
                         canonical_name, dict(args), risk_reason
                     )
                     if inspect.isawaitable(decision):
                         decision = await decision
-                    approved = bool(decision)
+                    if isinstance(decision, Mapping):
+                        approved = bool(decision.get("approved"))
+                        deny_note = str(decision.get("note") or "").strip()
+                    else:
+                        approved = bool(decision)
                 except Exception as exc:
                     logger_obj.warning(
                         "Destructive tool approval callback failed for %s; denying execution: %s",
@@ -473,12 +458,14 @@ async def run_single_tool_call(
                         details={
                             "session_id": session_id,
                             "risk_reason": risk_reason,
+                            **({"note": deny_note} if deny_note else {}),
                         },
                     )
                 if not approved:
+                    note_suffix = f" User note: {deny_note}" if deny_note else ""
                     block_reason = (
                         f"Tool '{name}' was denied by user confirmation "
-                        f"({risk_reason})."
+                        f"({risk_reason}).{note_suffix}"
                     )
         if block_reason:
             result = f"Error: {block_reason}"
@@ -504,7 +491,26 @@ async def run_single_tool_call(
             float(tool_timeout_seconds or 0.0),
         )
     tool_elapsed_ms = (time.perf_counter() - tool_started) * 1000.0
-    return str(result), tool_elapsed_ms, not bool(block_reason)
+    result_text = str(result)
+    status = (
+        "blocked"
+        if block_reason
+        else ("error" if result_text.lstrip().lower().startswith("error:") else "ok")
+    )
+    await _emit_structured_event(
+        on_event,
+        {
+            "type": "tool_call_end",
+            "iteration": iteration,
+            "tool": name,
+            "canonical_tool": canonical_name,
+            "status": status,
+            "elapsed_ms": round(tool_elapsed_ms, 1),
+            "preview": result_text[:200],
+        },
+        logger_obj=logger_obj,
+    )
+    return result_text, tool_elapsed_ms, not bool(block_reason)
 
 
 async def execute_tool_cycle(
@@ -527,6 +533,9 @@ async def execute_tool_cycle(
     run_single_tool_fn: Callable[..., Awaitable[Tuple[str, float, bool]]],
     compact_tool_result_fn: Callable[..., str],
     append_post_tool_guidance_fn: Callable[[List[Dict[str, Any]]], None],
+    on_event: Optional[Callable[[Dict[str, Any]], Any]] = None,
+    cancel_event: Optional[Any] = None,
+    routine_recorder: Optional[Any] = None,
     logger_obj: Any = logger,
 ) -> Tuple[float, int]:
     """Execute one LLM iteration's tool calls with read-only parallel batching."""
@@ -587,6 +596,18 @@ async def execute_tool_cycle(
                 result=result,
             )
         )
+        if routine_recorder is not None:
+            record_fn = getattr(routine_recorder, "record_step", None)
+            if callable(record_fn):
+                with suppress(Exception):
+                    record_fn(
+                        tool_name=canonical_name or name,
+                        arguments=dict(args),
+                        result=result,
+                        elapsed_ms=tool_elapsed_ms,
+                        success=was_executed
+                        and not str(result).lstrip().lower().startswith("error:"),
+                    )
         try:
             media_path = extract_snapshot_media_path(
                 name=canonical_name,
@@ -611,6 +632,19 @@ async def execute_tool_cycle(
         )
 
     for is_parallel_batch, indices in batches:
+        if _is_cancel_requested(cancel_event):
+            break
+        batch_tools = [prepared[i][1] for i in indices]
+        await _emit_structured_event(
+            on_event,
+            {
+                "type": "tool_batch_start",
+                "iteration": iteration,
+                "parallel": bool(is_parallel_batch and len(indices) > 1),
+                "tools": batch_tools,
+            },
+            logger_obj=logger_obj,
+        )
         if not is_parallel_batch:
             idx = indices[0]
             call_id, name, canonical_name, args, _ = prepared[idx]
@@ -622,6 +656,8 @@ async def execute_tool_cycle(
                 args=args,
                 executed_tools=executed_tools,
                 explicit_high_risk_intent=explicit_high_risk_intent,
+                on_event=on_event,
+                cancel_event=cancel_event,
             )
             _record_result(
                 call_id=call_id,
@@ -651,6 +687,8 @@ async def execute_tool_cycle(
                     args=item_args,
                     executed_tools=_snapshot_executed,
                     explicit_high_risk_intent=explicit_high_risk_intent,
+                    on_event=on_event,
+                    cancel_event=cancel_event,
                 )
 
         outcomes = await asyncio.gather(*(_run_bounded(i) for i in indices))
@@ -668,113 +706,6 @@ async def execute_tool_cycle(
 
     append_post_tool_guidance_fn(messages)
     return cycle_exec_ms, cycle_call_count
-
-
-class StreamTokenProgressTracker:
-    """Coordinate `<think>` parsing, throttled progress callbacks, and visualizer ticks."""
-
-    def __init__(
-        self,
-        *,
-        on_progress: Optional[Callable[[str], Any]],
-        dispatch_progress: Callable[[Callable[[str], Any], str], Awaitable[None]],
-        background_tasks: set[asyncio.Task[Any]],
-        notify_visualizer: Callable[..., None],
-        active_node_id: str,
-        parent_id: str,
-        logger_obj: Any = logger,
-    ) -> None:
-        self._parser = ThinkTagStreamParser()
-        self._on_progress = on_progress
-        self._dispatch_progress = dispatch_progress
-        self._background_tasks = background_tasks
-        self._notify_visualizer = notify_visualizer
-        self._active_node_id = active_node_id
-        self._parent_id = parent_id
-        self._logger = logger_obj
-        self._last_update = time.perf_counter()
-        self._last_progress_at = 0.0
-        self._last_progress_text = ""
-        self._pending_progress_text = ""
-        self._runtime_loop = asyncio.get_running_loop()
-
-    def _schedule_progress(self, text: str) -> None:
-        if self._on_progress is None or not text or text == self._last_progress_text:
-            return
-        self._last_progress_text = text
-        self._pending_progress_text = ""
-        self._last_progress_at = time.perf_counter()
-        progress_task = self._runtime_loop.create_task(
-            self._dispatch_progress(self._on_progress, text)
-        )
-        self._background_tasks.add(progress_task)
-        progress_task.add_done_callback(self._background_tasks.discard)
-
-        def _log_progress_failure(task: asyncio.Task[Any]) -> None:
-            if task.cancelled():
-                return
-            with suppress(Exception):
-                err = task.exception()
-                if err is not None:
-                    self._logger.warning("on_progress callback failed: %s", err)
-
-        progress_task.add_done_callback(_log_progress_failure)
-
-    def on_token(self, token: str) -> None:
-        raw_token = str(token or "")
-        if not raw_token:
-            return
-        thought_delta, output_delta = self._parser.feed(raw_token)
-        if not thought_delta and not output_delta:
-            return
-
-        now = time.perf_counter()
-        if self._on_progress is not None:
-            progress_text = (
-                self._parser.thought_text.strip() or self._parser.output_text.strip()
-            )
-            if progress_text and progress_text != self._last_progress_text:
-                if (
-                    self._last_progress_at == 0.0
-                    or (now - self._last_progress_at) >= 0.05
-                ):
-                    self._schedule_progress(progress_text)
-                else:
-                    self._pending_progress_text = progress_text
-
-        if now - self._last_update > 0.5:
-            self._last_update = now
-            current_thought = self._parser.thought_text
-            current_output = self._parser.output_text
-            short_thought = (
-                (current_thought[-100:] + "...")
-                if len(current_thought) > 100
-                else current_thought
-            )
-            short_output = (
-                (current_output[-100:] + "...")
-                if len(current_output) > 100
-                else current_output
-            )
-            self._notify_visualizer(
-                self._active_node_id,
-                "active",
-                f"Output: {short_output}" if short_output else "Thinking...",
-                thinking=short_thought,
-                parent=self._parent_id.lower() if self._parent_id else "",
-                context="streaming",
-            )
-
-    def flush(self) -> None:
-        self._parser.flush()
-        if self._on_progress is not None:
-            flushed_text = (
-                self._pending_progress_text
-                or self._parser.thought_text.strip()
-                or self._parser.output_text.strip()
-            )
-            if flushed_text and flushed_text != self._last_progress_text:
-                self._schedule_progress(flushed_text)
 
 
 def build_default_llm_callable(
@@ -1217,16 +1148,6 @@ def repair_tool_arguments_for_execution(
     return repaired, False
 
 
-def apply_reasoning_content(response: Dict[str, Any]) -> Tuple[str, str]:
-    """Wrap response ``reasoning_content`` into a leading ``<think>`` block when needed."""
-    assistant_text = str(response.get("content") or "")
-    reasoning = str(response.get("reasoning_content") or "").strip()
-    if reasoning and not assistant_text.startswith("<think>"):
-        assistant_text = f"<think>\n{reasoning}\n</think>\n\n{assistant_text}".strip()
-        response["content"] = assistant_text
-    return assistant_text, reasoning
-
-
 def notify_text_tools_visualizer(
     *,
     assistant_text: str,
@@ -1314,6 +1235,10 @@ async def handle_tool_calls_iteration(
     execute_tool_cycle_fn: Callable[..., Awaitable[Tuple[float, int]]],
     repeated_tool_cycles: int,
     last_tool_cycle_signature: Optional[Tuple[str, ...]],
+    recent_tool_cycle_signatures: Optional[List[Tuple[str, ...]]] = None,
+    on_event: Optional[Callable[[Dict[str, Any]], Any]] = None,
+    cancel_event: Optional[Any] = None,
+    routine_recorder: Optional[Any] = None,
     logger_obj: Any = logger,
 ) -> Tuple[bool, str, str, int, Optional[Tuple[str, ...]], float, int]:
     """Run one tool-calling iteration, returning stall state and timing counts."""
@@ -1337,19 +1262,38 @@ async def handle_tool_calls_iteration(
         context="tool",
     )
     tool_cycle_signature = build_tool_cycle_signature(tool_calls)
-    if tool_cycle_signature == last_tool_cycle_signature:
+    is_polling = _is_polling_tool_cycle(tool_calls)
+    if recent_tool_cycle_signatures is not None and not is_polling:
+        recent_tool_cycle_signatures.append(tool_cycle_signature)
+        if len(recent_tool_cycle_signatures) > 8:
+            del recent_tool_cycle_signatures[:-8]
+    oscillating = (
+        recent_tool_cycle_signatures is not None
+        and not is_polling
+        and len(recent_tool_cycle_signatures) >= 4
+        and recent_tool_cycle_signatures[-1] == recent_tool_cycle_signatures[-3]
+        and recent_tool_cycle_signatures[-2] == recent_tool_cycle_signatures[-4]
+        and recent_tool_cycle_signatures[-1] != recent_tool_cycle_signatures[-2]
+    )
+    if not is_polling and tool_cycle_signature == last_tool_cycle_signature:
         repeated_tool_cycles += 1
     else:
         repeated_tool_cycles = 0
         last_tool_cycle_signature = tool_cycle_signature
-    if repeated_tool_cycles >= 2:
+    if repeated_tool_cycles >= 2 or oscillating:
+        reason_text = (
+            "Agent tool loop stalled on oscillating tool calls (A-B-A-B). "
+            "Please revise the prompt or switch model."
+            if oscillating
+            else (
+                "Agent tool loop stalled on repeated identical tool calls. "
+                "Please revise the prompt or switch model."
+            )
+        )
         return (
             True,
             "repeated_tool_calls",
-            (
-                "Agent tool loop stalled on repeated identical tool calls. "
-                "Please revise the prompt or switch model."
-            ),
+            reason_text,
             repeated_tool_cycles,
             last_tool_cycle_signature,
             0.0,
@@ -1364,16 +1308,27 @@ async def handle_tool_calls_iteration(
             "tool_calls": [to_openai_tool_call_fn(tc) for tc in tool_calls],
         }
     )
-    cycle_exec_ms, cycle_call_count = await execute_tool_cycle_fn(
-        session_id=session_id,
-        iteration=iteration,
-        tool_calls=tool_calls,
-        messages=messages,
-        tool_runs=tool_runs,
-        media_list=media_list,
-        executed_tools=executed_tools,
-        explicit_high_risk_intent=explicit_high_risk_intent,
-    )
+    cycle_kwargs: Dict[str, Any] = {
+        "session_id": session_id,
+        "iteration": iteration,
+        "tool_calls": tool_calls,
+        "messages": messages,
+        "tool_runs": tool_runs,
+        "media_list": media_list,
+        "executed_tools": executed_tools,
+        "explicit_high_risk_intent": explicit_high_risk_intent,
+    }
+    try:
+        sig = inspect.signature(execute_tool_cycle_fn)
+        if "on_event" in sig.parameters:
+            cycle_kwargs["on_event"] = on_event
+        if "cancel_event" in sig.parameters:
+            cycle_kwargs["cancel_event"] = cancel_event
+        if "routine_recorder" in sig.parameters:
+            cycle_kwargs["routine_recorder"] = routine_recorder
+    except (TypeError, ValueError):
+        pass
+    cycle_exec_ms, cycle_call_count = await execute_tool_cycle_fn(**cycle_kwargs)
     if repeated_tool_cycles == 1:
         messages.append(
             {
@@ -1489,6 +1444,8 @@ class AgentToolExecutionMixin:
         args: Dict[str, Any],
         executed_tools: set[str],
         explicit_high_risk_intent: bool,
+        on_event: Optional[Callable[[Dict[str, Any]], Any]] = None,
+        cancel_event: Optional[Any] = None,
     ) -> tuple[str, float, bool]:
         """Execute a single tool call after policy, high-risk, and approval checks."""
         return await run_single_tool_call(
@@ -1505,6 +1462,8 @@ class AgentToolExecutionMixin:
             high_risk_block_reason_fn=self._high_risk_block_reason,
             tool_approval_callback=self._tool_approval_callback,
             tool_timeout_seconds=self._tool_timeout_seconds,
+            on_event=on_event,
+            cancel_event=cancel_event,
             logger_obj=self._logger,
         )
 
@@ -1519,6 +1478,9 @@ class AgentToolExecutionMixin:
         media_list: List[str],
         executed_tools: set[str],
         explicit_high_risk_intent: bool,
+        on_event: Optional[Callable[[Dict[str, Any]], Any]] = None,
+        cancel_event: Optional[Any] = None,
+        routine_recorder: Optional[Any] = None,
     ) -> tuple[float, int]:
         return await execute_tool_cycle(
             tools=self._tools,
@@ -1539,6 +1501,9 @@ class AgentToolExecutionMixin:
             run_single_tool_fn=self._run_single_tool_call,
             compact_tool_result_fn=self._compact_tool_result_for_llm,
             append_post_tool_guidance_fn=self._append_post_tool_guidance,
+            on_event=on_event,
+            cancel_event=cancel_event,
+            routine_recorder=routine_recorder,
             logger_obj=self._logger,
         )
 
@@ -1768,6 +1733,12 @@ class AgentToolExecutionMixin:
         allowed_tool_names: Optional[Sequence[str]] = None,
     ) -> List[Dict[str, Any]]:
         names = set(self._tools.tool_names)
+        aliases = getattr(self._tools, "_aliases", None)
+        if isinstance(aliases, Mapping):
+            for alias_name in aliases:
+                clean = sanitize_tool_name(alias_name)
+                if clean:
+                    names.add(clean)
         for name in allowed_tool_names or ():
             clean = sanitize_tool_name(name)
             if clean:
@@ -1792,11 +1763,12 @@ class AgentToolExecutionMixin:
     def _append_post_tool_guidance(self, messages: List[Dict[str, Any]]) -> None:
         if not self._interleave_post_tool_guidance:
             return
-        if messages:
-            last = messages[-1]
+        # Deduplicate across the full message list so multi-iteration turns
+        # do not repeatedly inject identical system guidance or bust KV caches.
+        for msg in messages:
             if (
-                str(last.get("role") or "") == "system"
-                and str(last.get("content") or "").strip()
+                str(msg.get("role") or "") == "system"
+                and str(msg.get("content") or "").strip()
                 == self._POST_TOOL_SYSTEM_GUIDANCE
             ):
                 return

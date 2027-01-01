@@ -8,6 +8,8 @@ import re
 from typing import Any, Dict, Iterable, List, Sequence
 
 from annolid.core.agent.observability import emit_governance_event
+from annolid.core.agent.security_redaction import redact_with_vault_secrets
+from annolid.utils.atomic_io import atomic_write_text
 
 from .memory_core import MemoryRetrievalPlugin, get_memory_retrieval_plugin
 
@@ -49,16 +51,17 @@ class WorkspaceMemoryStore:
 
     def append_today(self, content: str) -> None:
         path = self.get_today_file()
-        text = str(content or "").strip()
+        text = redact_with_vault_secrets(str(content or "").strip()).strip()
         if not text:
             return
         if path.exists():
             existing = path.read_text(encoding="utf-8")
-            path.write_text(
-                (existing.rstrip() + "\n\n" + text).strip() + "\n", encoding="utf-8"
+            atomic_write_text(
+                path,
+                (existing.rstrip() + "\n\n" + text).strip() + "\n",
             )
         else:
-            path.write_text(f"# {_today_str()}\n\n{text}\n", encoding="utf-8")
+            atomic_write_text(path, f"# {_today_str()}\n\n{text}\n")
         emit_governance_event(
             event_type="memory",
             action="append_today",
@@ -75,16 +78,18 @@ class WorkspaceMemoryStore:
         path = self.history_file
         if self._is_chat_transcript_dump(content):
             return
-        text = self._normalize_history_entry(content)
+        scrubbed = redact_with_vault_secrets(content)
+        text = self._normalize_history_entry(scrubbed)
         if not text:
             return
         if path.exists():
             existing = path.read_text(encoding="utf-8")
-            path.write_text(
-                (existing.rstrip() + "\n\n" + text).strip() + "\n", encoding="utf-8"
+            atomic_write_text(
+                path,
+                (existing.rstrip() + "\n\n" + text).strip() + "\n",
             )
         else:
-            path.write_text("# History\n\n" + text + "\n", encoding="utf-8")
+            atomic_write_text(path, "# History\n\n" + text + "\n")
         emit_governance_event(
             event_type="memory",
             action="append_history",
@@ -130,8 +135,8 @@ class WorkspaceMemoryStore:
         return ""
 
     def write_long_term(self, content: str) -> None:
-        text = str(content or "")
-        self.memory_file.write_text(text, encoding="utf-8")
+        text = redact_with_vault_secrets(str(content or ""))
+        atomic_write_text(self.memory_file, text)
         emit_governance_event(
             event_type="memory",
             action="write_long_term",
@@ -194,6 +199,11 @@ class WorkspaceMemoryStore:
             files.append(self.memory_file)
         if self.history_file.exists():
             files.append(self.history_file)
+        for dreams_name in ("DREAMS.md", "dreams.md"):
+            dreams_path = self.memory_dir / dreams_name
+            if dreams_path.exists():
+                files.append(dreams_path)
+                break
         files.extend(self.list_memory_files())
         return files
 
@@ -382,13 +392,16 @@ class WorkspaceMemoryStore:
             raw = raw.split("/", 1)[1]
         if "/" in raw:
             raise ValueError(
-                "Only MEMORY.md, HISTORY.md, or memory/YYYY-MM-DD.md are allowed."
+                "Only MEMORY.md, HISTORY.md, DREAMS.md, or memory/YYYY-MM-DD.md are allowed."
             )
-        if raw not in {"MEMORY.md", "HISTORY.md"} and not self._DAILY_FILE_RE.match(
-            raw
-        ):
+        if raw not in {
+            "MEMORY.md",
+            "HISTORY.md",
+            "DREAMS.md",
+            "dreams.md",
+        } and not self._DAILY_FILE_RE.match(raw):
             raise ValueError(
-                "Only MEMORY.md, HISTORY.md, or memory/YYYY-MM-DD.md are allowed."
+                "Only MEMORY.md, HISTORY.md, DREAMS.md, or memory/YYYY-MM-DD.md are allowed."
             )
         resolved = (self.memory_dir / raw).resolve()
         memory_root = self.memory_dir.resolve()

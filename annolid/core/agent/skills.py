@@ -622,7 +622,8 @@ class AgentSkillsLoader:
         scored: list[tuple[float, str]] = []
         for name, vec in self._embedding_cache_pairs:
             sim = self._cosine_similarity(query, vec)
-            scored.append((sim, name))
+            if sim >= 0.25:
+                scored.append((sim, name))
         scored.sort(key=lambda row: (-row[0], row[1].lower()))
         if not scored:
             return []
@@ -791,14 +792,29 @@ class AgentSkillsLoader:
                 seen_tags.add(key_t)
                 deduped_tags.append(key_t)
             out["tags"] = deduped_tags
-        out["user_invocable"] = bool(
-            out.get("user_invocable", out.get("user-invocable", True))
+
+        def _coerce_bool_flag(raw_val: Any, default: bool) -> bool:
+            if isinstance(raw_val, bool):
+                return raw_val
+            if raw_val is None:
+                return default
+            text = str(raw_val).strip().lower()
+            if text in {"1", "true", "yes", "on"}:
+                return True
+            if text in {"0", "false", "no", "off", ""}:
+                return False
+            return default
+
+        out["user_invocable"] = _coerce_bool_flag(
+            out.get("user_invocable", out.get("user-invocable", True)),
+            True,
         )
-        out["disable_model_invocation"] = bool(
+        out["disable_model_invocation"] = _coerce_bool_flag(
             out.get(
                 "disable_model_invocation",
                 out.get("disable-model-invocation", False),
-            )
+            ),
+            False,
         )
         out["command_dispatch"] = str(
             out.get("command_dispatch", out.get("command-dispatch", ""))
@@ -814,8 +830,6 @@ class AgentSkillsLoader:
     def _check_requirements(self, skill_meta: dict) -> bool:
         if not bool(skill_meta.get("__manifest_valid", True)):
             return False
-        if bool(skill_meta.get("always")):
-            return True
         allowed_os = skill_meta.get("os", [])
         if isinstance(allowed_os, str):
             allowed_os = [allowed_os]

@@ -10,6 +10,7 @@ class ContextCompactionDecision:
     trimmed_count: int = 0
     skipped_due_to_active_tasks: bool = False
     trimmed_chars: int = 0
+    masked_observations: int = 0
 
 
 def _estimate_message_chars(message: Mapping[str, Any]) -> int:
@@ -48,41 +49,51 @@ def _estimate_message_chars(message: Mapping[str, Any]) -> int:
     return total
 
 
+def _assistant_tool_call_ids(message: Mapping[str, Any]) -> List[str]:
+    tool_calls = message.get("tool_calls")
+    if not isinstance(tool_calls, Sequence) or isinstance(tool_calls, (str, bytes)):
+        return []
+    ids: List[str] = []
+    for call in tool_calls:
+        if isinstance(call, Mapping):
+            ids.append(str(call.get("id") or "").strip())
+    return ids
+
+
 def has_unresolved_tool_tasks(messages: Sequence[Mapping[str, Any]]) -> bool:
     """Return True if any assistant tool_call lacks a matching tool result message."""
-    pending_ids: set[str] = set()
-    saw_idless_tool_call = False
+    pending_counts: Dict[str, int] = {}
+    pending_idless = 0
     for message in messages:
         role = str(message.get("role") or "").strip().lower()
         if role == "assistant":
-            tool_calls = message.get("tool_calls")
-            if isinstance(tool_calls, Sequence):
-                for call in tool_calls:
-                    if not isinstance(call, Mapping):
-                        continue
-                    call_id = str(call.get("id") or "").strip()
-                    if call_id:
-                        pending_ids.add(call_id)
-                    else:
-                        # Conservative fallback for malformed/raw tool call records.
-                        saw_idless_tool_call = True
+            call_ids = _assistant_tool_call_ids(message)
+            for call_id in call_ids:
+                if call_id:
+                    pending_counts[call_id] = pending_counts.get(call_id, 0) + 1
+                else:
+                    pending_idless += 1
             continue
         if role == "tool":
             tool_call_id = str(message.get("tool_call_id") or "").strip()
-            if tool_call_id:
-                pending_ids.discard(tool_call_id)
-    return bool(pending_ids) or saw_idless_tool_call
+            if tool_call_id and pending_counts.get(tool_call_id, 0) > 0:
+                pending_counts[tool_call_id] -= 1
+                if pending_counts[tool_call_id] <= 0:
+                    pending_counts.pop(tool_call_id, None)
+            elif not tool_call_id and pending_idless > 0:
+                pending_idless -= 1
+    return bool(pending_counts) or pending_idless > 0
 
 
 def _drop_orphaned_tool_indices(
     materialized: Sequence[Mapping[str, Any]],
     kept_non_system: List[int],
 ) -> List[int]:
-    """Ensure compacted history never starts with or retains orphaned `tool` messages.
+    """Ensure compacted history has balanced assistant(tool_calls) <-> tool pairs.
 
-    OpenAI, Anthropic, and Codex APIs reject message histories where a `tool`
-    result appears without its originating `assistant` message containing the
-    matching `tool_calls` entry.
+    OpenAI, Anthropic, and Codex APIs reject BOTH:
+    - a `tool` result without its originating `assistant(tool_calls)` message, AND
+    - an `assistant(tool_calls)` message whose required `tool` result(s) are missing.
     """
     if not kept_non_system:
         return []
@@ -98,8 +109,7 @@ def _drop_orphaned_tool_indices(
     if not trimmed:
         return []
 
-    # Also filter any `tool` message whose tool_call_id has no preceding kept
-    # assistant tool_call (only when IDs are present on the tool message).
+    # Pass 1: Drop any `tool` message whose tool_call_id has no preceding kept assistant call.
     seen_assistant_call_ids: set[str] = set()
     saw_assistant_with_calls = False
     cleaned: List[int] = []
@@ -107,14 +117,12 @@ def _drop_orphaned_tool_indices(
         msg = materialized[idx]
         role = str(msg.get("role") or "").strip().lower()
         if role == "assistant":
-            tool_calls = msg.get("tool_calls")
-            if isinstance(tool_calls, Sequence) and tool_calls:
+            call_ids = _assistant_tool_call_ids(msg)
+            if call_ids:
                 saw_assistant_with_calls = True
-                for call in tool_calls:
-                    if isinstance(call, Mapping):
-                        call_id = str(call.get("id") or "").strip()
-                        if call_id:
-                            seen_assistant_call_ids.add(call_id)
+                for call_id in call_ids:
+                    if call_id:
+                        seen_assistant_call_ids.add(call_id)
             cleaned.append(idx)
             continue
         if role == "tool":
@@ -127,7 +135,82 @@ def _drop_orphaned_tool_indices(
             cleaned.append(idx)
             continue
         cleaned.append(idx)
-    return cleaned
+
+    # Pass 2: Drop any dangling `assistant(tool_calls)` whose matching `tool`
+    # responses are not all present later in `cleaned`, then prune any tools that
+    # belonged to dropped assistant messages.
+    if not cleaned:
+        return []
+    available_tool_ids: set[str] = set()
+    has_any_idless_tool = False
+    for idx in cleaned:
+        msg = materialized[idx]
+        if str(msg.get("role") or "").strip().lower() == "tool":
+            cid = str(msg.get("tool_call_id") or "").strip()
+            if cid:
+                available_tool_ids.add(cid)
+            else:
+                has_any_idless_tool = True
+
+    dropped_assistant_call_ids: set[str] = set()
+    balanced: List[int] = []
+    for idx in cleaned:
+        msg = materialized[idx]
+        role = str(msg.get("role") or "").strip().lower()
+        if role == "assistant":
+            call_ids = _assistant_tool_call_ids(msg)
+            if call_ids:
+                missing = any(
+                    (cid and cid not in available_tool_ids)
+                    or (not cid and not has_any_idless_tool)
+                    for cid in call_ids
+                )
+                if missing:
+                    for cid in call_ids:
+                        if cid:
+                            dropped_assistant_call_ids.add(cid)
+                    continue
+        elif role == "tool":
+            cid = str(msg.get("tool_call_id") or "").strip()
+            if cid and cid in dropped_assistant_call_ids:
+                continue
+        balanced.append(idx)
+
+    return balanced
+
+
+def _mask_older_tool_observations(
+    materialized: List[Dict[str, Any]],
+    kept_non_system: Sequence[int],
+    *,
+    preserve_recent_non_system: int = 4,
+    min_mask_chars: int = 1200,
+    preview_chars: int = 240,
+) -> int:
+    """Replace verbose older tool outputs with compact stubs to save context budget."""
+    if len(kept_non_system) <= preserve_recent_non_system:
+        return 0
+    protected = set(kept_non_system[-preserve_recent_non_system:])
+    masked_count = 0
+    for idx in kept_non_system:
+        if idx in protected:
+            continue
+        msg = materialized[idx]
+        if str(msg.get("role") or "").strip().lower() != "tool":
+            continue
+        content = msg.get("content")
+        if not isinstance(content, str) or len(content) < min_mask_chars:
+            continue
+        if content.startswith("[Earlier tool observation masked"):
+            continue
+        tool_name = str(msg.get("name") or "tool").strip()
+        preview = " ".join(content[:preview_chars].split())
+        msg["content"] = (
+            f"[Earlier tool observation masked: tool={tool_name}, "
+            f"original_chars={len(content)}] Preview: {preview}..."
+        )
+        masked_count += 1
+    return masked_count
 
 
 def plan_context_compaction(
@@ -192,8 +275,16 @@ def plan_context_compaction(
         kept_non_system = kept_non_system[-max_total:]
 
     kept_non_system = _drop_orphaned_tool_indices(materialized, kept_non_system)
+    masked_observations = 0
     if char_limit is not None and len(kept_non_system) > 1:
         system_chars = sum(msg_chars[idx] for idx in kept_system)
+        if system_chars + sum(msg_chars[idx] for idx in kept_non_system) > char_limit:
+            # First pass: mask verbose older tool outputs while preserving turn skeleton.
+            masked_observations = _mask_older_tool_observations(
+                materialized, kept_non_system
+            )
+            if masked_observations > 0:
+                msg_chars = [_estimate_message_chars(msg) for msg in materialized]
         while len(kept_non_system) > 1 and (
             system_chars + sum(msg_chars[idx] for idx in kept_non_system) > char_limit
         ):
@@ -203,12 +294,17 @@ def plan_context_compaction(
                 break
 
     if not kept_non_system and non_system_indices and max_total > len(kept_system):
-        # Fallback if the entire kept window consisted of tool messages from one
-        # huge call: keep the most recent non-tool message so the turn stays valid.
+        # Fallback: keep the most recent valid non-tool message WITHOUT dangling tool_calls
+        # so OpenAI/Anthropic/Codex APIs never reject the compacted payload with HTTP 400.
         for idx in reversed(non_system_indices):
-            if str(materialized[idx].get("role") or "").strip().lower() != "tool":
-                kept_non_system = [idx]
-                break
+            msg = materialized[idx]
+            role = str(msg.get("role") or "").strip().lower()
+            if role == "tool":
+                continue
+            if role == "assistant" and _assistant_tool_call_ids(msg):
+                continue
+            kept_non_system = [idx]
+            break
 
     kept_indices = sorted(set(kept_system + kept_non_system))
     compacted = [materialized[idx] for idx in kept_indices]
@@ -236,6 +332,7 @@ def plan_context_compaction(
         trimmed_count=trimmed,
         skipped_due_to_active_tasks=False,
         trimmed_chars=trimmed_chars,
+        masked_observations=masked_observations,
     )
 
 

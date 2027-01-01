@@ -367,10 +367,10 @@ async def build_initial_messages(
 ) -> List[Dict[str, Any]]:
     """Assemble initial system, memory, history, and user messages for a turn."""
     messages: List[Dict[str, Any]] = []
-    persist_long_term_note(user_message_text)
     memory_history: List[Dict[str, Any]] = []
     memory_facts: Dict[str, str] = {}
     if memory_enabled:
+        persist_long_term_note(user_message_text)
         memory_history = memory_store.get_history(session_id)
         memory_facts = memory_store.get_facts(session_id)
         if should_consolidate_memory(
