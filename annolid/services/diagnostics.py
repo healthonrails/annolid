@@ -50,17 +50,37 @@ _SECRET_KEY_MARKERS = (
 )
 
 _SECRET_TEXT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b"), "[REDACTED_API_KEY]"),
     (
-        re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b"),
+        re.compile(
+            r"(?i)\b(?:sk-(?:ant-|proj-|svcacct-|or-)?|xai-|nvapi-|gsk_)[A-Za-z0-9_-]{12,}\b"
+        ),
+        "[REDACTED_API_KEY]",
+    ),
+    (
+        re.compile(
+            r"\b(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,})\b"
+        ),
         "[REDACTED_GH_TOKEN]",
     ),
     (re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"), "[REDACTED_GOOGLE_KEY]"),
     (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED_AWS_KEY]"),
+    (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{12,}\b"), "[REDACTED_TOKEN]"),
+    (
+        re.compile(
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+        ),
+        "[REDACTED_PRIVATE_KEY]",
+    ),
     (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1[REDACTED_TOKEN]"),
     (
         re.compile(r"(?i)(https?://[^/\s:@]+:)([^/\s@]+)(@)"),
         r"\1[REDACTED_PASS]\3",
+    ),
+    (
+        re.compile(
+            r"(?i)([?&](?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|token|key|secret|password|auth)=)([^&#\s]+)"
+        ),
+        r"\1[REDACTED]",
     ),
     (
         re.compile(

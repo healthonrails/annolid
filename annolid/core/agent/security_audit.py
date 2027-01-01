@@ -293,16 +293,19 @@ def _audit_private_filesystem_permissions(
         "google_oauth_credentials.json",
         "google_oauth_token.json",
     ):
-        default_oauth_path = config_dir / default_oauth_name
-        if default_oauth_path not in oauth_paths_seen:
-            oauth_paths_seen.add(default_oauth_path)
-            private_state_candidates.append(
-                (
-                    "google-oauth-file-permissions",
-                    "Google OAuth credentials/token file",
-                    default_oauth_path,
+        oauth_candidates = [config_dir / default_oauth_name]
+        if config_dir.name != "agent":
+            oauth_candidates.append(config_dir / "agent" / default_oauth_name)
+        for default_oauth_path in oauth_candidates:
+            if default_oauth_path not in oauth_paths_seen:
+                oauth_paths_seen.add(default_oauth_path)
+                private_state_candidates.append(
+                    (
+                        "google-oauth-file-permissions",
+                        "Google OAuth credentials/token file",
+                        default_oauth_path,
+                    )
                 )
-            )
 
     for check_id, label, file_path in private_state_candidates:
         if (
@@ -564,11 +567,13 @@ def _audit_tool_policy_and_updates(
         or "group:messaging" in allow_patterns
         or bool((_MESSAGING_TOOLS | _AUTOMATION_TOOLS).intersection(allow_patterns))
     )
+    emitted_runtime_messaging_finding = False
     if (
         not bool(agent_cfg.agents.defaults.strict_runtime_tool_guard)
         and requested_runtime
         and requested_messaging_or_automation
     ):
+        emitted_runtime_messaging_finding = True
         findings.append(
             SecurityFinding(
                 check_id="runtime-with-messaging-or-automation",
@@ -601,8 +606,10 @@ def _audit_tool_policy_and_updates(
             getattr(agent_cfg.tools, "exec", None), findings
         )
 
-    if allowed & _RUNTIME_EXEC_TOOLS and allowed & (
-        _MESSAGING_TOOLS | _AUTOMATION_TOOLS
+    if (
+        not emitted_runtime_messaging_finding
+        and allowed & _RUNTIME_EXEC_TOOLS
+        and allowed & (_MESSAGING_TOOLS | _AUTOMATION_TOOLS)
     ):
         findings.append(
             SecurityFinding(
@@ -712,6 +719,56 @@ def _audit_mcp_servers(agent_cfg: Any, findings: List[SecurityFinding]) -> None:
                 )
 
 
+def _audit_provider_transports(agent_cfg: Any, findings: List[SecurityFinding]) -> None:
+    """Flag non-loopback plaintext HTTP endpoints for configured LLM providers."""
+    providers_cfg = getattr(agent_cfg, "providers", None)
+    if providers_cfg is None:
+        return
+    from dataclasses import fields, is_dataclass
+    from urllib.parse import urlparse
+
+    if isinstance(providers_cfg, dict):
+        items = sorted(providers_cfg.items(), key=lambda kv: str(kv[0]))
+    elif is_dataclass(providers_cfg):
+        items = sorted(
+            (
+                (f.name, getattr(providers_cfg, f.name, None))
+                for f in fields(providers_cfg)
+            ),
+            key=lambda kv: kv[0],
+        )
+    elif hasattr(providers_cfg, "__dict__"):
+        items = sorted(
+            (
+                (name, val)
+                for name, val in vars(providers_cfg).items()
+                if not str(name).startswith("_")
+            ),
+            key=lambda kv: kv[0],
+        )
+    else:
+        return
+
+    for name, p_cfg in items:
+        api_base = str(getattr(p_cfg, "api_base", "") or "").strip()
+        if not api_base or not api_base.lower().startswith("http://"):
+            continue
+        host = str(urlparse(api_base).hostname or "").strip().lower()
+        if host and not is_loopback_host(host):
+            findings.append(
+                SecurityFinding(
+                    check_id=f"provider-plaintext-http-{name}",
+                    severity="medium",
+                    summary=f"LLM provider '{name}' uses plaintext HTTP on a non-loopback host.",
+                    details=f"providers.{name}.api_base={api_base}",
+                    recommendation=(
+                        "Use https:// for remote LLM API endpoints so API keys and "
+                        "prompts stay encrypted in transit."
+                    ),
+                )
+            )
+
+
 def run_agent_security_audit(
     *,
     config_path: Path,
@@ -721,7 +778,11 @@ def run_agent_security_audit(
     agent_cfg = load_config(config_path)
     raw_payload = read_raw_agent_config(config_path)
     secrets_cfg = SecretsConfig.from_dict(raw_payload.get("secrets"))
-    secret_store_path = get_secret_store_path()
+    default_store_path = get_secret_store_path()
+    local_candidate = config_path.parent / "agent_secrets.json"
+    secret_store_path = (
+        local_candidate if local_candidate.exists() else default_store_path
+    )
     secret_store = load_secret_store(secret_store_path)
     sessions_dir = config_path.parent / "sessions"
     posture = inspect_secret_posture(
@@ -764,6 +825,7 @@ def run_agent_security_audit(
     allowed = set(resolved_policy.allowed_tools)
     _audit_tool_policy_and_updates(agent_cfg, allowed=allowed, findings=findings)
     _audit_mcp_servers(agent_cfg, findings)
+    _audit_provider_transports(agent_cfg, findings)
 
     severity_rank = {"high": 3, "medium": 2, "low": 1}
     findings_sorted = sorted(

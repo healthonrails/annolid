@@ -12,6 +12,7 @@ from annolid.gui.widgets.settings_ui_shared import (
     make_hint_label,
     make_section_group,
 )
+from annolid.infrastructure.agent_config import save_agent_secret_ref_on_config
 from annolid.services.agent_update import (
     get_update_history,
     resolve_update_runtime_options,
@@ -543,8 +544,12 @@ def persist_agent_config_from_dialog(
         dialog._agent_config.tools.box.client_id = (
             dialog.box_client_id_edit.text().strip()
         )
-        dialog._agent_config.tools.box.client_secret = (
-            dialog.box_client_secret_edit.text().strip()
+        box_client_secret = dialog.box_client_secret_edit.text().strip()
+        dialog._agent_config.tools.box.client_secret = box_client_secret
+        save_agent_secret_ref_on_config(
+            dialog._agent_config,
+            path="tools.box.client_secret",
+            value=box_client_secret,
         )
         dialog._agent_config.tools.box.redirect_uri = (
             dialog.box_redirect_uri_edit.text().strip()

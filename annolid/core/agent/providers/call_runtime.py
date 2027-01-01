@@ -8,6 +8,8 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Dict, List, Mapping, Optional
 
+from annolid.core.agent.security_redaction import redact_secrets
+
 
 ERROR_DETAIL_LIMIT = 2000
 RETRYABLE_STATUS_CODES = frozenset({408, 409, 429})
@@ -43,41 +45,6 @@ TRANSIENT_ERROR_MARKERS = (
     "timeout",
     "too many requests",
 )
-_SECRET_SUBSTITUTIONS = (
-    (
-        re.compile(
-            r"(?i)\b(authorization)\b(\s*[:=]\s*)(?:bearer\s+)?"
-            r"([^\s,;\"']+)"
-        ),
-        r"\1\2<redacted>",
-    ),
-    (
-        re.compile(
-            r"(?i)\b(api[_ -]?key(?:\s+provided)?|access[_ -]?token|"
-            r"refresh[_ -]?token|password|secret)\b"
-            r"(\s*[:=]\s*)[\"']?([^\s,;\"'&]+)"
-        ),
-        r"\1\2<redacted>",
-    ),
-    (
-        re.compile(r"(?i)([?&](?:api[_-]?key|access[_-]?token|token|key)=)([^&#\s]+)"),
-        r"\1<redacted>",
-    ),
-    (
-        re.compile(r"(?i)(https?://[^:/\s]+:)([^@\s/]+)(@)"),
-        r"\1<redacted>\3",
-    ),
-    (
-        re.compile(
-            r"(?i)\b(?:sk-(?:ant-|proj-|svcacct-|or-)?|nvapi-|ghp_|gsk_|xai-)[a-z0-9_-]{12,}\b"
-        ),
-        "<redacted>",
-    ),
-    (
-        re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"),
-        "<redacted>",
-    ),
-)
 _PROVIDER_MESSAGE_KEYS = frozenset(
     {"content", "name", "role", "tool_call_id", "tool_calls"}
 )
@@ -96,9 +63,7 @@ class ProviderErrorDetails:
 
 def sanitize_provider_error(value: Any, *, limit: int = ERROR_DETAIL_LIMIT) -> str:
     """Return bounded provider error text with common credential shapes redacted."""
-    text = str(value or "").strip()
-    for pattern, replacement in _SECRET_SUBSTITUTIONS:
-        text = pattern.sub(replacement, text)
+    text = redact_secrets(str(value or "").strip(), replacement="<redacted>")
     max_chars = max(128, int(limit))
     if len(text) > max_chars:
         text = f"{text[:max_chars]}…"

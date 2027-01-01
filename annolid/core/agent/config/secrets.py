@@ -17,18 +17,35 @@ SENSITIVE_LEAF_KEYS = frozenset(
         "apikey",
         "app_secret",
         "appsecret",
+        "authorization",
         "client_secret",
         "clientsecret",
+        "cookie",
         "bridge_token",
         "bridgetoken",
         "password",
+        "private_key",
+        "privatekey",
         "refresh_token",
         "refreshtoken",
         "secret",
         "token",
         "verify_token",
         "verifytoken",
+        "x_api_key",
+        "x-api-key",
     }
+)
+
+_SENSITIVE_ENV_MARKERS = (
+    "api_key",
+    "apikey",
+    "secret",
+    "token",
+    "password",
+    "passwd",
+    "private_key",
+    "authorization",
 )
 
 
@@ -129,8 +146,25 @@ def save_secret_store(
 
 
 def is_sensitive_path(path: str) -> bool:
-    leaf = str(path or "").split(".")[-1].strip().lower()
-    return leaf in SENSITIVE_LEAF_KEYS
+    parts = [p.strip().lower() for p in str(path or "").split(".") if p.strip()]
+    if not parts:
+        return False
+    leaf = parts[-1]
+    leaf_norm = leaf.replace("-", "_")
+    if leaf in SENSITIVE_LEAF_KEYS or leaf_norm in SENSITIVE_LEAF_KEYS:
+        return True
+    parent = parts[-2].replace("-", "_") if len(parts) >= 2 else ""
+    if parent in {"extra_headers", "extraheaders", "headers"}:
+        if any(
+            marker in leaf_norm
+            for marker in ("auth", "key", "token", "secret", "cookie")
+        ):
+            return True
+    if parent == "env" and any(
+        marker in leaf_norm for marker in _SENSITIVE_ENV_MARKERS
+    ):
+        return True
+    return False
 
 
 def iter_sensitive_config_values(

@@ -618,11 +618,13 @@ class AgentBusService:
         *,
         preserve_private_host: bool = False,
     ) -> str:
+        from annolid.core.agent.security_redaction import redact_url_query_secrets
+
         text = str(raw_url or "").strip()
         if "://" not in text:
             return text
         with suppress(Exception):
-            parts = urlsplit(text)
+            parts = urlsplit(redact_url_query_secrets(text, replacement="<redacted>"))
             netloc = str(parts.netloc or "")
             safe_netloc = cls._strip_url_credentials(netloc)
             host = str(parts.hostname or "")
@@ -666,6 +668,8 @@ class AgentBusService:
         *,
         preserve_private_hosts: bool = False,
     ) -> str:
+        from annolid.core.agent.security_redaction import redact_secrets
+
         raw = str(text or "")
         if not raw:
             return ""
@@ -673,13 +677,14 @@ class AgentBusService:
             r"\b(?:https?|rtsp|rtsps|rtp|udp|tcp|srt)://[^\s<>\]\[)\"']+",
             re.IGNORECASE,
         )
-        return pattern.sub(
+        url_redacted = pattern.sub(
             lambda m: cls._redact_sensitive_url(
                 m.group(0),
                 preserve_private_host=preserve_private_hosts,
             ),
             raw,
         )
+        return redact_secrets(url_redacted, replacement="<redacted>")
 
     @staticmethod
     def _strip_url_credentials(netloc: str) -> str:
