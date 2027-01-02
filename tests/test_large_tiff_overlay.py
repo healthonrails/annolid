@@ -467,6 +467,42 @@ def test_tile_scheduler_preserves_inflight_tile_on_pan_and_drops_prereset() -> N
         threading.Event().wait(0.05)
         assert scheduler.take_completed() == {}
         assert "C" not in cache
+
+        # A tile that already finished into _completed before take_completed() runs
+        # must be promoted and reused on the next schedule() without duplicate loading.
+        cache.clear()
+        load_calls: list[str] = []
+
+        def _counting_load(key: str) -> str:
+            load_calls.append(key)
+            return f"tile:{key}"
+
+        reuse_scheduler = TileRequestScheduler(
+            cache_get=cache.get,
+            cache_put=cache.__setitem__,
+            load_tile=_counting_load,
+            async_load=True,
+            max_workers=1,
+        )
+        try:
+            assert reuse_scheduler.schedule(["D"]) == {}
+            for _ in range(100):
+                if reuse_scheduler.stats().loads_completed >= 1:
+                    break
+                threading.Event().wait(0.01)
+            assert reuse_scheduler.stats().loads_completed == 1
+            assert "D" not in cache  # Still waiting in _completed, not yet polled.
+
+            ready = reuse_scheduler.schedule(["D"], prime_keys=["D"])
+            assert ready == {"D": "tile:D"}
+            assert cache["D"] == "tile:D"
+            assert load_calls == ["D"]
+            stats_after = reuse_scheduler.stats()
+            assert stats_after.loads_started == 1
+            assert stats_after.loads_completed == 1
+            assert stats_after.cache_hits == 1
+        finally:
+            reuse_scheduler.shutdown()
     finally:
         release.set()
         scheduler.shutdown()

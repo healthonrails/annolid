@@ -1501,15 +1501,31 @@ def test_tiled_image_view_tile_scheduler_reuses_cached_tiles(tmp_path: Path) -> 
         _ensure_qapp().processEvents()
 
         view.set_backend(backend)
+        app = _ensure_qapp()
+        import threading
+        import time
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            app.processEvents()
+            view._poll_pending_tile_results()
+            if view.tile_scheduler_stats()["raster"]["outstanding_requests"] == 0:
+                view._poll_pending_tile_results()
+                break
+            threading.Event().wait(0.01)
+
         first_stats = view.tile_scheduler_stats()["raster"]
 
+        assert first_stats["outstanding_requests"] == 0
         assert first_stats["loads_completed"] >= 1
 
         view.refresh_visible_tiles()
         second_stats = view.tile_scheduler_stats()["raster"]
 
         assert second_stats["cache_hits"] > first_stats["cache_hits"]
+        assert second_stats["loads_started"] == first_stats["loads_started"]
         assert second_stats["loads_completed"] == first_stats["loads_completed"]
+        assert second_stats["outstanding_requests"] == 0
     finally:
         view.close()
 

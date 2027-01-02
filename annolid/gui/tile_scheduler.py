@@ -172,6 +172,8 @@ class TileRequestScheduler:
         self, key: K, *, generation: int, prefetch: bool, force_sync: bool
     ) -> T | None:
         cached = self._cache_get(key)
+        completed_tile: T | None = None
+        has_completed = False
         with self._lock:
             if prefetch:
                 self._stats.prefetch_requests += 1
@@ -180,12 +182,25 @@ class TileRequestScheduler:
             if cached is not None:
                 self._stats.cache_hits += 1
                 return cached
-            pending_entry = self._pending.get(key)
-            if pending_entry is not None:
-                # Keep an in-flight tile eligible for the latest viewport generation
-                # so panning doesn't drop a tile that is still visible when it completes.
-                self._pending[key] = (generation, pending_entry[1])
-                return None
+            completed_entry = self._completed.pop(key, None)
+            if completed_entry is not None:
+                comp_generation, comp_tile = completed_entry
+                if comp_generation >= self._reset_generation:
+                    self._stats.cache_hits += 1
+                    completed_tile = comp_tile
+                    has_completed = True
+                else:
+                    self._stats.stale_skips += 1
+            if not has_completed:
+                pending_entry = self._pending.get(key)
+                if pending_entry is not None:
+                    # Keep an in-flight tile eligible for the latest viewport generation
+                    # so panning doesn't drop a tile that is still visible when it completes.
+                    self._pending[key] = (generation, pending_entry[1])
+                    return None
+        if has_completed:
+            self._cache_put(key, completed_tile)  # type: ignore[arg-type]
+            return completed_tile
         if not self._async_load or force_sync or self._executor is None:
             with self._lock:
                 self._stats.loads_started += 1
@@ -212,6 +227,15 @@ class TileRequestScheduler:
         def _on_done(
             done: Future[T], *, tile_key: K = key, tile_generation: int = generation
         ) -> None:
+            cancelled = done.cancelled()
+            tile: T | None = None
+            has_tile = False
+            if not cancelled:
+                try:
+                    tile = done.result()
+                    has_tile = True
+                except Exception:
+                    has_tile = False
             with self._lock:
                 pending = self._pending.get(tile_key)
                 if pending is not None and pending[1] is done:
@@ -222,18 +246,10 @@ class TileRequestScheduler:
                 if effective_generation < self._reset_generation:
                     self._stats.stale_skips += 1
                     return
-            if done.cancelled():
-                return
-            try:
-                tile = done.result()
-            except Exception:
-                return
-            with self._lock:
-                if effective_generation < self._reset_generation:
-                    self._stats.stale_skips += 1
+                if cancelled or not has_tile:
                     return
                 self._stats.loads_completed += 1
-                self._completed[tile_key] = (effective_generation, tile)
+                self._completed[tile_key] = (effective_generation, tile)  # type: ignore[assignment]
 
         future.add_done_callback(_on_done)
         return None
