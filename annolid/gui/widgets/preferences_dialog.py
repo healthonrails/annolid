@@ -874,9 +874,10 @@ class PreferencesDialog(QtWidgets.QDialog):
             dcfg = depth_mgr.resolved_depth_config()
         else:
             dcfg = (getattr(w, "_config", None) or {}).get("video_depth_anything", {})
+        depth_device = str(dcfg.get("device") or "auto")
         self._set_tool_summary(
             "depth",
-            f"encoder: {dcfg.get('encoder', 'vits')} · input: {dcfg.get('input_size', 518)}px",
+            f"encoder: {dcfg.get('encoder', 'vits')} · input: {dcfg.get('input_size', 518)}px · device: {depth_device}",
         )
 
         # SAM 3D

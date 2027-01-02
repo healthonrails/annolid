@@ -1,15 +1,12 @@
 from __future__ import annotations
 
-import base64
 from dataclasses import dataclass
-import io
 import json
 import math
 from pathlib import Path
 from typing import Any, Dict, Mapping, Sequence, Tuple
 
 import numpy as np
-from PIL import Image
 
 from annolid.simulation.types import Pose2DFrame, Pose3DFrame
 
@@ -279,11 +276,15 @@ def load_depth_records(path: str | Path) -> Dict[int, Dict[str, Any]]:
     records: Dict[int, Dict[str, Any]] = {}
     with depth_path.open("r", encoding="utf-8") as handle:
         for line in handle:
-            if not line.strip():
+            stripped = line.strip()
+            if not stripped:
                 continue
-            payload = json.loads(line)
-            frame_index = int(payload.get("frame_index") or 0)
-            records[frame_index] = payload
+            payload = json.loads(stripped)
+            if not isinstance(payload, Mapping):
+                continue
+            raw_idx = payload.get("frame_index")
+            frame_index = int(raw_idx) if raw_idx is not None else 0
+            records[frame_index] = dict(payload)
     return records
 
 
@@ -1068,31 +1069,9 @@ def _weighted_median(values: Sequence[float], weights: Sequence[float]) -> float
 
 
 def _decode_depth_map(record: Mapping[str, Any]) -> np.ndarray:
-    depth_map = dict((record.get("otherData") or {}).get("depth_map") or {})
-    encoded = str(depth_map.get("image_data") or "")
-    if not encoded:
-        raise ValueError("Depth record is missing otherData.depth_map.image_data")
-    scale = dict(depth_map.get("scale") or {})
-    d_min = float(scale.get("min", 0.0))
-    d_max = float(scale.get("max", 1.0))
-    payload = base64.b64decode(encoded)
-    with Image.open(io.BytesIO(payload)) as image:
-        raw_arr = np.array(image)
-    if raw_arr.size == 0:
-        raise ValueError("Decoded depth map is empty")
-    if raw_arr.ndim == 3:
-        raw_arr = raw_arr[..., 0]
-    if raw_arr.dtype == np.uint8:
-        max_val = 255.0
-    elif raw_arr.dtype == np.uint16:
-        max_val = 65535.0
-    elif np.issubdtype(raw_arr.dtype, np.floating):
-        max_val = 1.0
-    else:
-        max_val = 65535.0 if float(np.max(raw_arr)) > 255.0 else 255.0
-    quantized = raw_arr.astype(np.float32, copy=False)
-    depth = (quantized / max_val) * (d_max - d_min) + d_min
-    return depth
+    from annolid.utils.depth_io import decode_depth_record
+
+    return decode_depth_record(record)
 
 
 def _sample_depth(

@@ -115,6 +115,7 @@ Optional outputs include:
 - `<video_stem>_vis.mp4` when `save_depth_video=True`
 - `depth_frames/` when `save_depth_frames=True`
 - `point_clouds/*.csv` when `save_point_clouds=True`
+- `point_clouds/*.ply` when `save_point_cloud_ply=True`
 - `<video_stem>_depths.npz` when `save_npz=True`
 - `<video_stem>_depths_exr/` when `save_exr=True`
 
@@ -151,15 +152,18 @@ depth = (np.asarray(image, dtype=np.float32) / 65535.0) * (
 | Setting | Effect |
 | --- | --- |
 | Encoder | `vits`, `vitb`, or `vitl`; larger encoders can preserve more detail but use more memory. |
+| Device | `auto` (CUDA/MPS when available), `cpu`, `cuda`, or `mps`. Choose `cpu` to avoid GPU OOM. |
 | Max resolution | Downscales each frame so the longer side does not exceed this value before inference. |
 | Max frames | Limits how many frames are processed; `-1` means unlimited. |
 | Target FPS | Samples frames to a target FPS; `-1` keeps the source rate. |
+| Output directory | Optional custom directory for `depth.ndjson` and rendered outputs (defaults beside the video). |
 | Metric depth model | Uses `metric_video_depth_anything_*` checkpoints and metric-depth scaling. |
 | FP32 inference | Forces float32 inference; Annolid also forces FP32 on non-CUDA devices for stable values. |
-| Grayscale overlay | Uses grayscale rendering for GUI preview and saved depth frames. |
+| Grayscale overlay | Uses grayscale rendering for GUI overlays, live preview, and saved depth frames. |
+| Show live preview overlay | Updates the canvas live while streaming inference runs. |
 | Save depth video | Writes `<video_stem>_vis.mp4`. |
 | Save depth frames | Writes rendered PNGs under `depth_frames/`. |
-| Save point clouds | Writes XYZ-intensity CSV files under `point_clouds/`. |
+| Save point cloud CSVs / PLYs | Writes XYZ-intensity CSV and/or binary PLY files under `point_clouds/` using the configured focal lengths (`fx`, `fy`). |
 | Save NPZ / EXR | Writes array stacks for downstream processing; EXR requires `OpenEXR` and `Imath`. |
 
 ## Troubleshooting

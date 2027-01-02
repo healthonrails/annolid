@@ -1,9 +1,7 @@
 from __future__ import annotations
 
-import base64
 from collections import OrderedDict
 import contextlib
-import io
 import json
 from pathlib import Path
 import re
@@ -11,11 +9,11 @@ import threading
 from typing import Dict, Optional, Tuple
 
 import cv2
-import imageio
 import numpy as np
 from qtpy import QtCore, QtGui, QtWidgets
 
 from annolid.gui.managers.settings_manager import (
+    coerce_setting_bool,
     read_qsettings_json_dict,
     write_qsettings_json_dict,
 )
@@ -24,14 +22,35 @@ from annolid.gui.qt_threads import (
     configure_worker_thread_stack,
     retire_thread,
 )
-from annolid.gui.workers import FlexibleWorker
 from annolid.gui.widgets.depth_settings_dialog import DepthSettingsDialog
+from annolid.gui.workers import FlexibleWorker
+from annolid.utils.cancellation import InferenceCancelledError
+from annolid.utils.coerce import safe_float
+from annolid.utils.depth_io import colorize_depth_map, decode_depth_record
 from annolid.utils.logger import logger
 from annolid.utils.qt2cv import convert_qt_image_to_rgb_cv_image
 
 _MAX_DEPTH_OVERLAY_CACHE = 16
 _DEPTH_PERCENTILE_MAX_SAMPLES = 65536
 _DEPTH_FRAME_INDEX_BYTES_RE = re.compile(rb'"frame_index"\s*:\s*(-?\d+)')
+
+
+def _ndjson_matches_video(ndjson_path: Path, video_name: str) -> bool:
+    """Return True if the first JSON record in ``ndjson_path`` belongs to ``video_name`` (or omits it)."""
+    try:
+        with ndjson_path.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                payload = json.loads(stripped)
+                if not isinstance(payload, dict):
+                    return False
+                rec_video = str(payload.get("video_name") or "").strip()
+                return (not rec_video) or (rec_video == video_name)
+    except (OSError, ValueError, UnicodeDecodeError):
+        return False
+    return False
 
 
 class DepthManager(QtCore.QObject):
@@ -48,12 +67,16 @@ class DepthManager(QtCore.QObject):
         self._depth_record_offsets: Dict[int, int] = {}
         self._depth_ndjson_file: Optional[Path] = None
         self._depth_overlay_cache: OrderedDict[
-            Tuple[int, int, int, Optional[int]], np.ndarray
+            Tuple[int, int, int, Optional[int], bool], np.ndarray
         ] = OrderedDict()
         self._overlay_visible: bool = True
         self._video_depth_worker = None
         self._video_depth_worker_thread: Optional[QtCore.QThread] = None
         self._active_output_dir: str = ""
+        self._active_video_file: Optional[Path] = None
+        self._run_generation: int = 0
+        self._active_worker_generation: Optional[int] = None
+        self._stop_requested: bool = False
         self._depth_preview_active = False
         self._preview_lock = threading.Lock()
         self._pending_live_preview: Optional[dict] = None
@@ -75,11 +98,22 @@ class DepthManager(QtCore.QObject):
             self._video_depth_worker_thread
             and self._video_depth_worker_thread.isRunning()
         ):
-            QtWidgets.QMessageBox.information(
+            reply = QtWidgets.QMessageBox.question(
                 w,
-                w.tr("Already running"),
-                w.tr("Video Depth Anything is already processing a video."),
+                w.tr("Video Depth Anything Running"),
+                w.tr(
+                    "Video Depth Anything is already processing a video.\n"
+                    "Do you want to stop the active run?"
+                ),
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+                QtWidgets.QMessageBox.No,
             )
+            if reply == QtWidgets.QMessageBox.Yes:
+                self.stop()
+                with contextlib.suppress(Exception):
+                    w.statusBar().showMessage(
+                        w.tr("Video Depth Anything stopped."), 3000
+                    )
             return
 
         video_path = Path(w.video_file).expanduser().resolve()
@@ -88,23 +122,39 @@ class DepthManager(QtCore.QObject):
                 w.canvas.setDepthPreviewOverlay(None)
 
         depth_cfg = self.resolved_depth_config()
-        encoder = depth_cfg.get("encoder", "vits")
+        encoder = str(depth_cfg.get("encoder", "vits") or "vits").strip()
+        raw_device = str(depth_cfg.get("device", "auto") or "auto").strip()
+        device = (
+            None if (not raw_device or raw_device.lower() == "auto") else raw_device
+        )
         input_size = depth_cfg.get("input_size", 518)
         max_res = depth_cfg.get("max_res", 1280)
         max_len = depth_cfg.get("max_len", -1)
         target_fps = depth_cfg.get("target_fps", -1)
-        metric = depth_cfg.get("metric", False)
-        fp32 = depth_cfg.get("fp32", False)
-        grayscale = depth_cfg.get("grayscale", False)
-        save_npz = depth_cfg.get("save_npz", False)
-        save_exr = depth_cfg.get("save_exr", False)
-        streaming = depth_cfg.get("streaming", True)
-        save_depth_video = depth_cfg.get("save_depth_video", False)
-        save_depth_frames = depth_cfg.get("save_depth_frames", False)
-        include_region_labels = depth_cfg.get("include_region_labels", False)
-        show_preview = depth_cfg.get("show_preview", True)
+        metric = coerce_setting_bool(depth_cfg.get("metric"), False)
+        fp32 = coerce_setting_bool(depth_cfg.get("fp32"), False)
+        grayscale = coerce_setting_bool(depth_cfg.get("grayscale"), False)
+        save_npz = coerce_setting_bool(depth_cfg.get("save_npz"), False)
+        save_exr = coerce_setting_bool(depth_cfg.get("save_exr"), False)
+        streaming = coerce_setting_bool(depth_cfg.get("streaming"), True)
+        save_depth_video = coerce_setting_bool(depth_cfg.get("save_depth_video"), False)
+        save_depth_frames = coerce_setting_bool(
+            depth_cfg.get("save_depth_frames"), False
+        )
+        save_point_clouds = coerce_setting_bool(
+            depth_cfg.get("save_point_clouds"), False
+        )
+        save_point_cloud_ply = coerce_setting_bool(
+            depth_cfg.get("save_point_cloud_ply"), False
+        )
+        include_region_labels = coerce_setting_bool(
+            depth_cfg.get("include_region_labels"), False
+        )
+        show_preview = coerce_setting_bool(depth_cfg.get("show_preview"), True)
+        focal_length_x = safe_float(depth_cfg.get("focal_length_x"), 470.4)
+        focal_length_y = safe_float(depth_cfg.get("focal_length_y"), 470.4)
 
-        custom_output = depth_cfg.get("output_dir")
+        custom_output = str(depth_cfg.get("output_dir") or "").strip()
         output_dir = (
             Path(custom_output).expanduser().resolve()
             if custom_output
@@ -113,6 +163,11 @@ class DepthManager(QtCore.QObject):
         output_dir.mkdir(parents=True, exist_ok=True)
 
         from annolid.depth import run_video_depth_anything as depth_run
+
+        self._run_generation += 1
+        run_gen = self._run_generation
+        self._active_worker_generation = run_gen
+        self._stop_requested = False
 
         worker = FlexibleWorker(
             depth_run,
@@ -128,15 +183,21 @@ class DepthManager(QtCore.QObject):
             grayscale=grayscale,
             save_npz=save_npz,
             save_exr=save_exr,
+            focal_length_x=focal_length_x,
+            focal_length_y=focal_length_y,
             streaming=streaming,
-            save_point_clouds=depth_cfg.get("save_point_clouds", False),
+            save_point_clouds=save_point_clouds,
+            save_point_cloud_ply=save_point_cloud_ply,
             include_region_labels=include_region_labels,
+            device=device,
             progress_callback=None,
             preview_callback=None,
             save_depth_video=save_depth_video,
             save_depth_frames=save_depth_frames,
         )
+        worker._annolid_run_generation = run_gen
         self._active_output_dir = str(output_dir)
+        self._active_video_file = video_path
         self._depth_preview_active = bool(show_preview)
         with self._preview_lock:
             self._pending_live_preview = None
@@ -197,8 +258,27 @@ class DepthManager(QtCore.QObject):
             merged.update(cfg_block)
         return merged
 
+    def _is_grayscale_overlay_enabled(self) -> bool:
+        try:
+            cfg = self.resolved_depth_config()
+        except Exception:
+            return False
+        return coerce_setting_bool(cfg.get("grayscale"), False)
+
+    def invalidate_overlay_cache(self, *, refresh: bool = False) -> None:
+        """Drop rendered depth overlay cache entries and optionally repaint the active frame."""
+        self._depth_overlay_cache.clear()
+        if not refresh:
+            return
+        frame_num = getattr(self.window, "frame_number", None)
+        if frame_num is not None and not self.is_live_running():
+            with contextlib.suppress(Exception):
+                self.update_overlay_for_frame(int(frame_num))
+
     def configure_video_depth_settings(self) -> None:
         current = self.resolved_depth_config()
+        prev_output_dir = str(current.get("output_dir") or "").strip()
+        prev_grayscale = coerce_setting_bool(current.get("grayscale"), False)
         dialog = DepthSettingsDialog(
             parent=self.window,
             config=current,
@@ -212,14 +292,32 @@ class DepthManager(QtCore.QObject):
             "video_depth_anything",
             self.window._config["video_depth_anything"],
         )
+        new_output_dir = str(values.get("output_dir") or "").strip()
+        new_grayscale = coerce_setting_bool(values.get("grayscale"), False)
+        if new_output_dir != prev_output_dir and getattr(
+            self.window, "video_file", None
+        ):
+            self.load_depth_ndjson_records()
+            self.invalidate_overlay_cache(refresh=True)
+        elif new_grayscale != prev_grayscale:
+            self.invalidate_overlay_cache(refresh=True)
         with contextlib.suppress(Exception):
             bar = self.window.statusBar()
             if bar is not None:
                 bar.showMessage(self.window.tr("Depth settings updated."), 2500)
 
     # ------------------------------------------------------------------ overlays and ndjson
-    def stop(self, timeout_ms: int = 3000) -> None:
+    def stop(self, timeout_ms: int = 3000, *, restore_canvas: bool = True) -> None:
         """Cooperatively stop an active background depth worker."""
+        was_preview_active = bool(self._depth_preview_active)
+        self._stop_requested = True
+        self._run_generation += 1
+        self._active_worker_generation = None
+        self._depth_preview_active = False
+        with self._preview_lock:
+            self._pending_live_preview = None
+            self._live_preview_queued = False
+
         worker = self._video_depth_worker
         worker_thread = self._video_depth_worker_thread
         if worker is not None:
@@ -231,6 +329,9 @@ class DepthManager(QtCore.QObject):
             retire_thread(
                 worker_thread, worker, wait_ms=int(timeout_ms), delete_later=True
             )
+        if restore_canvas and was_preview_active:
+            with contextlib.suppress(Exception):
+                self._restore_canvas_frame()
 
     def clear(self) -> None:
         """Stop active depth processing and clear indexed records, caches, and canvas overlay."""
@@ -238,12 +339,18 @@ class DepthManager(QtCore.QObject):
             self._video_depth_worker_thread is not None
             and self._video_depth_worker_thread.isRunning()
         ):
-            self.stop()
+            self.stop(restore_canvas=False)
+        else:
+            self._run_generation += 1
+            self._active_worker_generation = None
+            self._stop_requested = False
+            self._depth_preview_active = False
         self._depth_ndjson_records = {}
         self._depth_record_offsets = {}
         self._depth_ndjson_file = None
+        self._active_output_dir = ""
+        self._active_video_file = None
         self._depth_overlay_cache.clear()
-        self._depth_preview_active = False
         with self._preview_lock:
             self._pending_live_preview = None
             self._live_preview_queued = False
@@ -467,7 +574,8 @@ class DepthManager(QtCore.QObject):
                 target_h, target_w = int(pixmap.height()), int(pixmap.width())
         record_override = self._depth_ndjson_records.get(frame_idx)
         record_token = id(record_override) if record_override is not None else None
-        cache_key = (frame_idx, target_h, target_w, record_token)
+        grayscale = self._is_grayscale_overlay_enabled()
+        cache_key = (frame_idx, target_h, target_w, record_token, grayscale)
         cached = self._depth_overlay_cache.get(cache_key)
         if cached is not None:
             self._depth_overlay_cache.move_to_end(cache_key)
@@ -489,6 +597,7 @@ class DepthManager(QtCore.QObject):
                 int(overlay.shape[0]),
                 int(overlay.shape[1]),
                 record_token,
+                grayscale,
             )
             self._depth_overlay_cache[cache_key] = overlay
             self._depth_overlay_cache[resolved_key] = overlay
@@ -507,8 +616,24 @@ class DepthManager(QtCore.QObject):
             return False
 
     # ------------------------------------------------------------------ internals
+    def _is_stale_sender(self) -> bool:
+        sender = self.sender()
+        if sender is None:
+            return False
+        sender_gen = getattr(sender, "_annolid_run_generation", None)
+        if sender_gen is not None and sender_gen != self._run_generation:
+            return True
+        if (
+            self._video_depth_worker is not None
+            and sender is not self._video_depth_worker
+        ):
+            return True
+        return False
+
     @QtCore.Slot(int)
     def _on_depth_progress(self, percent: int) -> None:
+        if self._is_stale_sender():
+            return
         with contextlib.suppress(Exception):
             self.window.statusBar().showMessage(
                 self.window.tr("Video Depth Anything %d%%") % int(percent), 2000
@@ -516,6 +641,8 @@ class DepthManager(QtCore.QObject):
 
     @QtCore.Slot(object)
     def _handle_depth_preview(self, payload: object) -> None:
+        if self._is_stale_sender():
+            return
         if payload is None:
             with self._preview_lock:
                 payload = self._pending_live_preview
@@ -570,75 +697,70 @@ class DepthManager(QtCore.QObject):
 
     def _set_depth_preview_frame(self, frame_index: int) -> None:
         self.window.frame_number = frame_index
-        if hasattr(self.window, "seekbar") and self.window.seekbar is not None:
-            blocker = QtCore.QSignalBlocker(self.window.seekbar)
-            blocker.__enter__()
-            self.window.seekbar.setValue(frame_index)
-            blocker.__exit__(None, None, None)
+        seekbar = getattr(self.window, "seekbar", None)
+        if seekbar is not None:
+            with QtCore.QSignalBlocker(seekbar):
+                seekbar.setValue(frame_index)
 
     def _depth_ndjson_path(self) -> Optional[Path]:
         if not self.window.video_file:
             return None
-        video_path = Path(self.window.video_file)
-        return video_path.parent / video_path.stem / "depth.ndjson"
+        video_path = Path(self.window.video_file).expanduser()
+        default_path = video_path.parent / video_path.stem / "depth.ndjson"
+
+        # 1. Prefer the active output directory produced for this exact video.
+        if self._active_output_dir and self._active_video_file is not None:
+            try:
+                if video_path.resolve() == self._active_video_file:
+                    active_candidate = Path(self._active_output_dir) / "depth.ndjson"
+                    if active_candidate.is_file():
+                        return active_candidate
+            except OSError:
+                pass
+
+        # 2. Prefer the canonical per-video sidecar path when present.
+        if default_path.is_file():
+            return default_path
+
+        # 3. Fall back to a configured custom output directory if it matches this video.
+        try:
+            custom_output = str(
+                self.resolved_depth_config().get("output_dir") or ""
+            ).strip()
+        except Exception:
+            custom_output = ""
+        if custom_output:
+            custom_candidate = (
+                Path(custom_output).expanduser().resolve() / "depth.ndjson"
+            )
+            if custom_candidate.is_file() and _ndjson_matches_video(
+                custom_candidate, video_path.name
+            ):
+                return custom_candidate
+
+        return default_path
 
     def _build_depth_overlay(
         self, frame_rgb: Optional[np.ndarray], depth_map: np.ndarray
     ) -> np.ndarray:
         _ = frame_rgb
-        depth = np.asarray(depth_map, dtype=np.float32)
-        flat = depth.ravel()
-        if flat.size > _DEPTH_PERCENTILE_MAX_SAMPLES:
-            stride = max(1, flat.size // _DEPTH_PERCENTILE_MAX_SAMPLES)
-            sample = flat[::stride]
-        else:
-            sample = flat
-        finite = sample if np.isfinite(sample).all() else sample[np.isfinite(sample)]
-        if finite.size == 0:
-            d_min, d_max = 0.0, 1.0
-        else:
-            d_min, d_max = (float(v) for v in np.percentile(finite, (1.0, 99.0)))
-            if d_max - d_min < 1e-6:
-                d_min = float(finite.min())
-                d_max = float(finite.max())
-                if d_max - d_min < 1e-6:
-                    d_max = d_min + 1e-6
-        clipped = np.clip(
-            np.nan_to_num(depth, nan=d_min, posinf=d_max, neginf=d_min),
-            d_min,
-            d_max,
+        grayscale = self._is_grayscale_overlay_enabled()
+        rgba, _, _ = colorize_depth_map(
+            depth_map,
+            grayscale=grayscale,
+            alpha=200,
+            max_samples=_DEPTH_PERCENTILE_MAX_SAMPLES,
         )
-        inv_span = 255.0 / (d_max - d_min + 1e-9)
-        vis_u8 = np.clip((clipped - d_min) * inv_span, 0.0, 255.0).astype(np.uint8)
-        color_bgr = cv2.applyColorMap(vis_u8, cv2.COLORMAP_INFERNO)
-        h, w = color_bgr.shape[:2]
-        rgba = np.empty((h, w, 4), dtype=np.uint8)
-        rgba[..., :3] = color_bgr[..., ::-1]
-        rgba[..., 3] = 200
         return rgba
 
     def _load_depth_overlay_from_record(
         self, record: Dict[str, object], frame_rgb: Optional[np.ndarray] = None
     ) -> Optional[np.ndarray]:
-        depth_info = (record.get("otherData") or {}).get("depth_map")
-        if not depth_info:
-            return None
-        image_data = depth_info.get("image_data")
-        if not image_data:
-            return None
-        scale = depth_info.get("scale") or {}
-        d_min = float(scale.get("min", 0.0))
-        d_max = float(scale.get("max", 1.0))
         try:
-            img_bytes = base64.b64decode(image_data)
-        except Exception:
+            depth = decode_depth_record(record)
+        except (ValueError, TypeError, OSError):
+            logger.debug("Skipping malformed depth overlay record.", exc_info=True)
             return None
-        buffer = io.BytesIO(img_bytes)
-        quantized = imageio.imread(buffer)
-        if quantized.ndim == 3:
-            quantized = quantized[..., 0]
-        quantized = quantized.astype(np.float32)
-        depth = quantized * ((d_max - d_min) / 65535.0) + d_min
         height, width = self._resolve_target_shape(record, frame_rgb, depth.shape[:2])
         if height <= 0 or width <= 0:
             return None
@@ -657,16 +779,43 @@ class DepthManager(QtCore.QObject):
             return None
 
     def _restore_canvas_frame(self) -> None:
-        if not self.window.filename:
+        filename = getattr(self.window, "filename", None)
+        canvas = getattr(self.window, "canvas", None)
+        load_predict = getattr(self.window, "loadPredictShapes", None)
+
+        if filename:
+            qimg = QtGui.QImage(str(filename))
+            if not qimg.isNull():
+                if canvas is not None:
+                    canvas.loadPixmap(QtGui.QPixmap.fromImage(qimg), clear_shapes=False)
+                if callable(load_predict):
+                    load_predict(self.window.frame_number, filename)
+                return
+
+        # Live video mode without extracted disk frame images: request frame reload.
+        frame_num = getattr(self.window, "frame_number", None)
+        if (
+            getattr(self.window, "video_loader", None) is not None
+            and frame_num is not None
+            and callable(getattr(self.window, "set_frame_number", None))
+        ):
+            self.window.set_frame_number(int(frame_num))
             return
-        qimg = QtGui.QImage(self.window.filename)
-        if qimg.isNull():
-            return
-        self.window.canvas.loadPixmap(QtGui.QPixmap.fromImage(qimg), clear_shapes=False)
-        self.window.loadPredictShapes(self.window.frame_number, self.window.filename)
+
+        cached_image = getattr(self.window, "image", None)
+        if (
+            isinstance(cached_image, QtGui.QImage)
+            and not cached_image.isNull()
+            and canvas is not None
+        ):
+            canvas.loadPixmap(QtGui.QPixmap.fromImage(cached_image), clear_shapes=False)
+            if callable(load_predict) and filename:
+                load_predict(frame_num, filename)
 
     @QtCore.Slot(object)
     def _on_video_depth_finished(self, result: object) -> None:
+        if self._is_stale_sender():
+            return
         self._handle_video_depth_finished(
             result,
             output_dir=self._active_output_dir,
@@ -681,6 +830,17 @@ class DepthManager(QtCore.QObject):
         worker_thread: Optional[QtCore.QThread],
     ) -> None:
         was_preview_active = bool(self._depth_preview_active)
+        was_stopped = bool(
+            self._stop_requested
+            or (
+                self._video_depth_worker is not None
+                and getattr(self._video_depth_worker, "is_stopped", lambda: False)()
+            )
+        )
+        completed_video = self._active_video_file
+        self._stop_requested = False
+        self._active_worker_generation = None
+
         with self._preview_lock:
             self._pending_live_preview = None
             self._live_preview_queued = False
@@ -693,6 +853,20 @@ class DepthManager(QtCore.QObject):
         if worker_thread is not None:
             retire_thread(worker_thread, worker, wait_ms=3000, delete_later=True)
         self._depth_preview_active = False
+
+        if (
+            was_stopped
+            or result == "Stopped"
+            or isinstance(result, InferenceCancelledError)
+        ):
+            if was_preview_active:
+                with contextlib.suppress(Exception):
+                    self._restore_canvas_frame()
+            with contextlib.suppress(Exception):
+                self.window.statusBar().showMessage(
+                    self.window.tr("Video Depth Anything cancelled."), 3000
+                )
+            return
 
         if isinstance(result, Exception):
             if was_preview_active:
@@ -708,12 +882,27 @@ class DepthManager(QtCore.QObject):
             )
             return
 
-        self.load_depth_ndjson_records()
-        self._restore_canvas_frame()
-        frame_num = getattr(self.window, "frame_number", None)
-        if frame_num is not None:
-            with contextlib.suppress(Exception):
-                self.update_overlay_for_frame(int(frame_num))
+        matches_open_video = True
+        open_video = getattr(self.window, "video_file", None)
+        if completed_video is not None:
+            if not open_video:
+                matches_open_video = False
+            else:
+                try:
+                    matches_open_video = (
+                        Path(open_video).expanduser().resolve() == completed_video
+                    )
+                except OSError:
+                    matches_open_video = True
+
+        if matches_open_video:
+            self.load_depth_ndjson_records()
+            self._restore_canvas_frame()
+            frame_num = getattr(self.window, "frame_number", None)
+            if frame_num is not None:
+                with contextlib.suppress(Exception):
+                    self.update_overlay_for_frame(int(frame_num))
+
         QtWidgets.QMessageBox.information(
             self.window,
             self.window.tr("Video Depth Anything"),

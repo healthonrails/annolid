@@ -525,6 +525,12 @@ class WindowLifecycleMixin:
         except Exception as exc:
             logger.debug("Failed stopping optical flow worker on close: %s", exc)
         try:
+            depth_mgr = getattr(self, "depth_manager", None)
+            if depth_mgr is not None and callable(getattr(depth_mgr, "stop", None)):
+                depth_mgr.stop(timeout_ms=2000, restore_canvas=False)
+        except Exception as exc:
+            logger.debug("Failed stopping depth worker on close: %s", exc)
+        try:
             cancel_large_img = getattr(self, "_cancelLargeImageOptimization", None)
             if callable(cancel_large_img):
                 cancel_large_img(wait_ms=200)

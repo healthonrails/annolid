@@ -237,6 +237,11 @@ def _apply_depth(window, profile: SettingsProfile) -> None:
         "video_depth_anything",
         window._config["video_depth_anything"],
     )
+    manager = getattr(window, "depth_manager", None)
+    if manager is not None and callable(
+        getattr(manager, "invalidate_overlay_cache", None)
+    ):
+        manager.invalidate_overlay_cache(refresh=True)
 
 
 def _apply_sam3d(window, profile: SettingsProfile) -> None:

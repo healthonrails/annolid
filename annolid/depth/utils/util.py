@@ -28,15 +28,31 @@ def compute_scale_and_shift(
     return compute_scale_and_shift_full(prediction, target, mask)
 
 
+def _valid_masked_arrays(
+    prediction: np.ndarray,
+    target: np.ndarray,
+    mask: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return finite, positively weighted ``(pred, tgt, weight)`` float64 1D views."""
+    pred = np.asarray(prediction, dtype=np.float64)
+    tgt = np.asarray(target, dtype=np.float64)
+    m = np.asarray(mask, dtype=np.float64)
+    valid = (m > 0.0) & np.isfinite(m) & np.isfinite(pred) & np.isfinite(tgt)
+    if not np.any(valid):
+        empty = np.empty(0, dtype=np.float64)
+        return empty, empty, empty
+    return pred[valid], tgt[valid], m[valid]
+
+
 def compute_scale(
     prediction: np.ndarray,
     target: np.ndarray,
     mask: np.ndarray,
 ) -> float:
     """Fit scale-only least-squares factor ``scale * prediction ~= target``."""
-    pred = np.asarray(prediction, dtype=np.float32)
-    tgt = np.asarray(target, dtype=np.float32)
-    m = np.asarray(mask, dtype=np.float32)
+    pred, tgt, m = _valid_masked_arrays(prediction, target, mask)
+    if pred.size == 0:
+        return 0.0
 
     a_00 = float(np.sum(m * pred * pred))
     b_0 = float(np.sum(m * pred * tgt))
@@ -49,9 +65,9 @@ def compute_scale_and_shift_full(
     mask: np.ndarray,
 ) -> tuple[float, float]:
     """Fit full 2-parameter affine alignment ``(scale, shift)`` with singular guard."""
-    pred = np.asarray(prediction, dtype=np.float32)
-    tgt = np.asarray(target, dtype=np.float32)
-    m = np.asarray(mask, dtype=np.float32)
+    pred, tgt, m = _valid_masked_arrays(prediction, target, mask)
+    if pred.size == 0:
+        return 1.0, 0.0
 
     a_00 = float(np.sum(m * pred * pred))
     a_01 = float(np.sum(m * pred))
@@ -64,7 +80,8 @@ def compute_scale_and_shift_full(
     if abs(det) > _MIN_DET:
         scale = (a_11 * b_0 - a_01 * b_1) / det
         shift = (-a_01 * b_0 + a_00 * b_1) / det
-        return float(scale), float(shift)
+        if np.isfinite(scale) and np.isfinite(shift):
+            return float(scale), float(shift)
     return 1.0, 0.0
 
 
@@ -81,11 +98,14 @@ def get_interpolate_frames(
     if n == 0:
         return []
     if n == 1:
-        return [0.5 * frame_list_pre[0] + 0.5 * frame_list_post[0]]
+        pre = np.asarray(frame_list_pre[0], dtype=np.float32)
+        post = np.asarray(frame_list_post[0], dtype=np.float32)
+        return [0.5 * pre + 0.5 * post]
 
     step = 1.0 / float(n - 1)
     weights = [0.0, *(i * step for i in range(1, n - 1)), 1.0]
     return [
-        pre * (1.0 - w) + post * w
+        np.asarray(pre, dtype=np.float32) * (1.0 - w)
+        + np.asarray(post, dtype=np.float32) * w
         for pre, post, w in zip(frame_list_pre, frame_list_post, weights)
     ]

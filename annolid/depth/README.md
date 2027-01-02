@@ -62,6 +62,7 @@ The tool always writes to the directory you pass as `output_dir`. Within that di
 - `<video_stem>_vis.mp4` (if `save_depth_video=True`) – a short MP4 where depth maps are rendered with the inferno palette (or grayscale if you asked for it).
 - `depth_frames/depth_00000.png` (if `save_depth_frames=True`) – per-frame PNGs with either palette colors or grayscale values.
 - `point_clouds/point_0000.csv` (if `save_point_clouds=True`) – XYZ-intensity CSVs. Columns are `x,y,z,intensity`, followed by an optional `region` column (if you enabled `include_region_labels` and annotated regions exist) and `red,green,blue` when color data is available.
+- `point_clouds/point_0000.ply` (if `save_point_cloud_ply=True`) – binary PLY point clouds with RGB colors and depth intensity.
 - `*_depths.npz` (if `save_npz=True`) and/or `*_depths_exr/*` (if `save_exr=True`) – compressed NumPy or EXR stacks for downstream processing.
 
 You can decode a depth map like this:
