@@ -700,10 +700,11 @@ class ThreeJsViewerWidget(QtWidgets.QWidget):
         return gen
 
     def _run_js(self, code: str, callback=None) -> None:
-        if getattr(self, "_closing", False) or self._web_view is None:
+        web_view = getattr(self, "_web_view", None)
+        if getattr(self, "_closing", False) or web_view is None:
             return
         try:
-            page = self._web_view.page()
+            page = web_view.page()
             if page is None:
                 return
             if callback is None:
@@ -718,9 +719,12 @@ class ThreeJsViewerWidget(QtWidgets.QWidget):
     def set_viewer_active(self, active: bool) -> None:
         """Pause or resume the embedded Three.js render loop to save GPU/CPU when hidden."""
         flag = "true" if active else "false"
-        self._run_js(
-            f"if (window.__annolidSetViewerActive) window.__annolidSetViewerActive({flag});"
-        )
+        js_code = f"if (window.__annolidSetViewerActive) window.__annolidSetViewerActive({flag});"
+        run_js = getattr(self, "_run_js", None)
+        if callable(run_js):
+            run_js(js_code)
+        else:
+            ThreeJsViewerWidget._run_js(self, js_code)
 
     def showEvent(self, event: QtGui.QShowEvent) -> None:  # noqa: N802 - Qt override
         super().showEvent(event)
@@ -867,21 +871,39 @@ class ThreeJsViewerWidget(QtWidgets.QWidget):
             value = max(0.1, min(10.0, float(factor)))
         except Exception:
             value = 1.0
-        self._run_js(f"if (window.annolidZoomView) window.annolidZoomView({value});")
+        js_code = f"if (window.annolidZoomView) window.annolidZoomView({value});"
+        run_js = getattr(self, "_run_js", None)
+        if callable(run_js):
+            run_js(js_code)
+        else:
+            ThreeJsViewerWidget._run_js(self, js_code)
 
     def reset_view(self) -> None:
         """Reset the embedded Three.js camera for toolbar fit/original actions."""
-        self._run_js("if (window.annolidResetView) window.annolidResetView();")
+        js_code = "if (window.annolidResetView) window.annolidResetView();"
+        run_js = getattr(self, "_run_js", None)
+        if callable(run_js):
+            run_js(js_code)
+        else:
+            ThreeJsViewerWidget._run_js(self, js_code)
 
     def set_eye_control(self, enabled: bool) -> None:
         """Dynamically enable/disable eye control in the JS viewer."""
         js_code = f"window.__annolidEnableEyeControl = {str(enabled).lower()};"
-        self._run_js(js_code)
+        run_js = getattr(self, "_run_js", None)
+        if callable(run_js):
+            run_js(js_code)
+        else:
+            ThreeJsViewerWidget._run_js(self, js_code)
 
     def set_hand_control(self, enabled: bool) -> None:
         """Dynamically enable/disable hand control in the JS viewer."""
         js_code = f"window.__annolidEnableHandControl = {str(enabled).lower()};"
-        self._run_js(js_code)
+        run_js = getattr(self, "_run_js", None)
+        if callable(run_js):
+            run_js(js_code)
+        else:
+            ThreeJsViewerWidget._run_js(self, js_code)
 
     def load_model(
         self,

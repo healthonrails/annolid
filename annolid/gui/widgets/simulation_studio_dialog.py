@@ -1144,16 +1144,9 @@ class SimulationStudioDialog(QtWidgets.QDialog):
             cancel_event: threading.Event,
         ) -> SimulationRuntimeStatus:
             del log_callback, progress_callback, cancel_event
-            if force_refresh:
-                try:
-                    from annolid.gui.flybody_support import clear_flybody_probe_cache
-
-                    clear_flybody_probe_cache()
-                except (ImportError, OSError, RuntimeError) as exc:
-                    logger.debug("Could not clear FlyBody probe cache: %s", exc)
-            return probe_simulation_runtimes(
+            return self._invoke_runtime_probe(
                 mesh_dir=mesh_dir,
-                include_external_probes=True,
+                include_external=True,
                 force_refresh=force_refresh,
                 flybody_status_fn=flybody_fn,
             )
@@ -1180,9 +1173,14 @@ class SimulationStudioDialog(QtWidgets.QDialog):
         worker.finished.connect(_cleanup)
         worker.start()
 
-    def refresh_runtime_status(
-        self, *, include_external: bool = True, force_refresh: bool = False
-    ) -> None:
+    @staticmethod
+    def _invoke_runtime_probe(
+        *,
+        mesh_dir: Optional[str],
+        include_external: bool,
+        force_refresh: bool,
+        flybody_status_fn: Optional[Callable[[], Dict[str, Any]]],
+    ) -> SimulationRuntimeStatus:
         if include_external and force_refresh:
             try:
                 from annolid.gui.flybody_support import clear_flybody_probe_cache
@@ -1190,9 +1188,29 @@ class SimulationStudioDialog(QtWidgets.QDialog):
                 clear_flybody_probe_cache()
             except (ImportError, OSError, RuntimeError) as exc:
                 logger.debug("Could not clear FlyBody probe cache: %s", exc)
-        status = probe_simulation_runtimes(
-            mesh_dir=self.mouse_mesh_dir_edit.text().strip() or None,
+            try:
+                return probe_simulation_runtimes(
+                    mesh_dir=mesh_dir,
+                    include_external_probes=include_external,
+                    force_refresh=True,
+                    flybody_status_fn=flybody_status_fn,
+                )
+            except TypeError:
+                # Preserve compatibility with 3-kwarg test doubles/hooks that
+                # predate the optional force_refresh parameter.
+                pass
+        return probe_simulation_runtimes(
+            mesh_dir=mesh_dir,
             include_external_probes=include_external,
+            flybody_status_fn=flybody_status_fn,
+        )
+
+    def refresh_runtime_status(
+        self, *, include_external: bool = True, force_refresh: bool = False
+    ) -> None:
+        status = self._invoke_runtime_probe(
+            mesh_dir=self.mouse_mesh_dir_edit.text().strip() or None,
+            include_external=include_external,
             force_refresh=force_refresh,
             flybody_status_fn=self._flybody_status_fn,
         )
